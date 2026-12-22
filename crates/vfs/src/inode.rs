@@ -819,6 +819,19 @@ pub trait Inode: Any + Send + Sync {
         self.metadata().perm & (S_ISUID | S_ISGID) != 0
     }
 
+    /// Whether the filesystem itself takes the privileges away from a file
+    /// that changes.
+    fn sheds_itself(&self) -> bool {
+        false
+    }
+
+    /// Whether what is made in the directory gets the lists that the default
+    /// access control list of it says. A filesystem that is told only of the
+    /// permissions, and sees to the lists itself, says no.
+    fn hands_down_acls(&self) -> bool {
+        true
+    }
+
     /// Reads a regular file. Holes and the range past the end read as
     /// zeros and nothing, respectively.
     fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize> {
@@ -1300,6 +1313,12 @@ pub trait Inode: Any + Send + Sync {
     /// NUL, as `listxattr` returns them.
     fn listxattr(&self) -> Result<Vec<u8>> {
         Ok(Vec::new())
+    }
+
+    /// Whether an extended attribute may have a name outside the namespaces
+    /// that the kernel knows.
+    fn takes_any_xattr(&self) -> bool {
+        false
     }
 
     /// Sets attribute `name` to `value`. `flags` is `XATTR_CREATE` (fail

@@ -112,6 +112,18 @@ impl Body {
         Ok((body, filled))
     }
 
+    /// A copy of `bytes`, as [`Body::fill`] makes it.
+    pub fn copy(bytes: &[u8]) -> Result<Body> {
+        if bytes.is_empty() {
+            return Ok(Body::default());
+        }
+        let mut fill = |done: usize, dst: &mut [u8]| {
+            dst.copy_from_slice(&bytes[done..done + dst.len()]);
+            Ok(dst.len())
+        };
+        Body::fill(bytes.len(), &mut fill).map(|(body, _)| body)
+    }
+
     /// Hands the bytes to `visit` in order, a piece at a time.
     pub fn each(&self, mut visit: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
         let (mut start, mut left) = (self.start, self.len);

@@ -1249,7 +1249,11 @@ fn new_node<'a>(
     }
     let mut acls = Acls::default();
     if kind.file_type() != FileType::Symlink {
-        match dir.inode().acl(AclKind::Default)? {
+        let default = match dir.inode().hands_down_acls() {
+            true => dir.inode().acl(AclKind::Default)?,
+            false => None,
+        };
+        match default {
             Some(default) => (acls, perm) = default.inherited(kind, perm),
             None if dir.inode().heeds_umask() => perm &= !caller.fs.umask(),
             None => {}

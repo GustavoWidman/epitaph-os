@@ -20,9 +20,9 @@ use ::fuse::{
 use abi::{Errno, FallocFlags, OpenFlags, Timespec};
 use cred::{Capability, Cred};
 use vfs::{
-    ahead::Nearby, Access, Arrival, Cached, Created, Dev, DirEntry, FileType, FileUsage, Inode,
-    Metadata, NewNode, Page, Refresh, RenameMode, SetAttr, Shown, Tag, TimeSet, Told, Watcher,
-    WriteAt, S_ISGID, S_ISUID,
+    ahead::Nearby, Access, Acl, AclKind, Arrival, Cached, Created, Dev, DirEntry, FileType,
+    FileUsage, Inode, Metadata, NewNode, Page, Refresh, RenameMode, SetAttr, Shown, Tag, TimeSet,
+    Told, Watcher, WriteAt, S_ISGID, S_ISUID,
 };
 
 use super::{
@@ -88,6 +88,11 @@ struct State {
     unsettled: usize,
     /// The server does not know the times of the last changes yet.
     owes_times: bool,
+    /// The access control list, for a server that knows them, once it was
+    /// asked.
+    rights: Option<Option<Arc<Acl>>>,
+    /// Whether the file has capabilities, once the server was asked.
+    has_caps: Option<bool>,
     /// How many lookups the server counts.
     lookups: u64,
     /// For the message that they are over. The root needs none.
@@ -132,6 +137,8 @@ impl Node {
                 version: 0,
                 unsettled: 0,
                 owes_times: false,
+                rights: None,
+                has_caps: None,
                 lookups: 0,
                 ticket: (entry.node != ROOT).then(Ticket::default),
             }),
@@ -245,6 +252,26 @@ impl Node {
     /// Whether nothing of the file changed after change number `asked_at`.
     pub fn is_as_of(&self, asked_at: u64) -> bool {
         self.state.lock().version <= asked_at
+    }
+
+    pub fn knows_caps(&self) -> Option<bool> {
+        self.state.lock().has_caps
+    }
+
+    pub fn set_has_caps(&self, has_caps: Option<bool>) {
+        self.state.lock().has_caps = has_caps;
+    }
+
+    pub fn known_rights(&self) -> Option<Option<Arc<Acl>>> {
+        self.state.lock().rights.clone()
+    }
+
+    pub fn set_rights(&self, acl: Option<Arc<Acl>>) {
+        self.state.lock().rights = Some(acl);
+    }
+
+    pub fn forget_rights(&self) {
+        self.state.lock().rights = None;
     }
 
     pub fn has_set_id(&self) -> bool {
@@ -494,7 +521,7 @@ impl Node {
             is_new = true;
         }
         let allowed = || match checks_modes {
-            true => self.metadata().permits(cred, access),
+            true => self.permits(cred, access),
             false if self.metadata().perm & 0o111 == 0 => Err(Errno::EACCES),
             false => Ok(()),
         };
@@ -763,6 +790,10 @@ impl State {
         if own & STATX_CTIME != 0 {
             self.attr.ctime = old.ctime;
         }
+        if old.ctime != attr.ctime {
+            self.has_caps = None;
+        }
+        self.rights = None;
         self.until = until;
         self.stale = 0;
         self.version = version;
@@ -906,7 +937,46 @@ impl Inode for Node {
         if self.file_type != FileType::Regular {
             return false;
         }
-        self.has_set_id()
+        // Who runs the file finds out, and no write asks if the server takes
+        // the privileges away.
+        self.has_set_id() || self.connection.sheds_privileges() || self.has_caps()
+    }
+
+    fn sheds_itself(&self) -> bool {
+        self.connection.sheds_privileges()
+    }
+
+    fn hands_down_acls(&self) -> bool {
+        false
+    }
+
+    fn acl(&self, kind: AclKind) -> Result<Option<Arc<Acl>>> {
+        self.list(kind)
+    }
+
+    fn set_acl(&self, kind: AclKind, acl: Option<Arc<Acl>>, keeps_group_id: bool) -> Result<()> {
+        self.set_list(kind, acl, keeps_group_id)
+    }
+
+    fn getxattr(&self, name: &[u8]) -> Result<Vec<u8>> {
+        self.value(name)
+    }
+
+    fn listxattr(&self) -> Result<Vec<u8>> {
+        self.value_names()
+    }
+
+    fn setxattr(&self, name: &[u8], value: &[u8], flags: u32) -> Result<()> {
+        self.set_value(name, value, flags)
+    }
+
+    /// What a name means is for the server to say.
+    fn takes_any_xattr(&self) -> bool {
+        true
+    }
+
+    fn removexattr(&self, name: &[u8]) -> Result<()> {
+        self.remove_value(name)
     }
 
     fn tag(&self) -> Option<&Tag> {

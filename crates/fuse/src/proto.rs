@@ -379,6 +379,7 @@ pub const GETATTR_FH: u32 = 1 << 0;
 pub const OPEN_KILL_SUIDGID: u32 = 1 << 0;
 pub const RELEASE_FLOCK_UNLOCK: u32 = 1 << 1;
 pub const LK_FLOCK: u32 = 1 << 0;
+pub const SETXATTR_ACL_KILL_SGID: u32 = 1 << 0;
 /// The write comes out of the page cache, and its handle is a guess.
 pub const WRITE_CACHE: u32 = 1 << 0;
 pub const WRITE_LOCKOWNER: u32 = 1 << 1;

@@ -17,9 +17,9 @@ use ::fuse::{
 use abi::{Errno, FallocFlags, OpenFlags, Personality};
 use cred::{Capability, Cred};
 use vfs::{
-    ahead::Nearby, inotify::Identity, Access, Arrival, Cached, Created, DirEntry, DirectIo,
-    FileType, FileUsage, Flow, Inode, Metadata, Page, Refresh, SetAttr, Shown, Tag, Told, Watcher,
-    WriteAt, PAGE_SIZE,
+    ahead::Nearby, inotify::Identity, Access, Acl, AclKind, Arrival, Cached, Created, DirEntry,
+    DirectIo, FileType, FileUsage, Flow, Inode, Metadata, Page, Refresh, SetAttr, Shown, Tag, Told,
+    Watcher, WriteAt, PAGE_SIZE,
 };
 
 use super::{
@@ -293,6 +293,30 @@ impl Inode for View {
 
     fn privileged(&self) -> bool {
         self.node.privileged()
+    }
+
+    fn sheds_itself(&self) -> bool {
+        self.node.sheds_itself()
+    }
+
+    fn acl(&self, kind: AclKind) -> Result<Option<Arc<Acl>>> {
+        self.node.list(kind)
+    }
+
+    fn getxattr(&self, name: &[u8]) -> Result<Vec<u8>> {
+        self.node.value(name)
+    }
+
+    fn listxattr(&self) -> Result<Vec<u8>> {
+        self.node.value_names()
+    }
+
+    fn setxattr(&self, name: &[u8], value: &[u8], flags: u32) -> Result<()> {
+        self.node.set_value(name, value, flags)
+    }
+
+    fn removexattr(&self, name: &[u8]) -> Result<()> {
+        self.node.remove_value(name)
     }
 
     fn above(&self) -> Result<Arc<dyn Inode>> {
