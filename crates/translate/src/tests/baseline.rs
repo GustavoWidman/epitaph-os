@@ -10,11 +10,10 @@ const REGISTERS: [(u32, u32); 4] = [(0, 1), (8, 0), (16, 1), (24, 0)];
 
 /// Instructions of the list that the decoder still refuses.
 const MISSING: &[&str] = &[
-    "fabd", "facge", "facgt", "fcvt", "fcvtas", "fcvtau", "fcvtl", "fcvtms", "fcvtmu", "fcvtn",
-    "fcvtns", "fcvtnu", "fcvtps", "fcvtpu", "fcvtxn", "fmaxnmp", "fmaxnmv", "fmaxp", "fmaxv",
-    "fminnmp", "fminnmv", "fminp", "fminv", "fmulx", "frecpe", "frecps", "frecpx", "frsqrte",
-    "frsqrts", "pmul", "pmull", "rbit", "scvtf", "sqabs", "sqdmlal", "sqdmlsl", "sqdmulh",
-    "sqdmull", "sqneg", "sqrdmulh", "suqadd", "ucvtf", "urecpe", "ursqrte", "usqadd",
+    "fcvt", "fcvtas", "fcvtau", "fcvtl", "fcvtms", "fcvtmu", "fcvtn", "fcvtns", "fcvtnu", "fcvtps",
+    "fcvtpu", "fcvtxn", "fmulx", "frecpe", "frecps", "frecpx", "frsqrte", "frsqrts", "pmul",
+    "pmull", "rbit", "scvtf", "sqabs", "sqdmlal", "sqdmlsl", "sqdmulh", "sqdmull", "sqneg",
+    "sqrdmulh", "suqadd", "ucvtf", "urecpe", "ursqrte", "usqadd",
 ];
 
 #[test]

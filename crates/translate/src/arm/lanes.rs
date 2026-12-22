@@ -77,6 +77,17 @@ fn precision(b: &Builder, v: Value, bits: u8) -> Value {
     b.default_nan(b.low(value, 96 - bits), 96 - bits)
 }
 
+/// The operation of a pairwise or across-vector instruction on two lanes:
+/// bit 13 marks FMAXP and FMINP, bit 12 alone FADDP, and neither the
+/// forms that prefer a number to a quiet NaN. Bit 23 selects the minimum.
+fn combine(b: &Builder, w: u32, x: Value, y: Value, bits: u8) -> Value {
+    if w & (3 << 12) == 1 << 12 {
+        b.float(Float::Add, bits, x, y)
+    } else {
+        super::floating::extreme(b, x, y, bits, w & 1 << 23 != 0, w & 1 << 13 == 0)
+    }
+}
+
 pub(super) fn floating(b: &Builder, i: &Word, dst: u8, x: u8, y: u8) -> Option<()> {
     let bits = if i.bit(22) { 64 } else { 32 };
     let input = |r, k| get(b, r, k, bits);
@@ -98,13 +109,35 @@ pub(super) fn floating(b: &Builder, i: &Word, dst: u8, x: u8, y: u8) -> Option<(
                 super::floating::extreme(b, input(x, k), input(y, k), bits, i.bit(23), !i.bit(12))
             });
         }
-        _ if w & 0xbfa0fc00 == 0x2e20d400 || w & 0xffbffc00 == 0x7e30d800 => {
-            let n = count(i, bits)?;
-            write(b, dst, bits, n, |k| {
-                let r = if 2 * k < n { x } else { y };
-                let start = 2 * k % n;
-                b.float(Float::Add, bits, input(r, start), input(r, start + 1))
+        // FABD
+        _ if w & 0xbfa0fc00 == 0x2ea0d400 => {
+            write(b, dst, bits, count(i, bits)?, |k| {
+                b.low(
+                    b.float(Float::Sub, bits, input(x, k), input(y, k)),
+                    bits - 1,
+                )
             });
+        }
+        // FADDP, FMAXP, FMINP and the number forms, of vectors and of the
+        // two lanes of a scalar.
+        _ if matches!(w & 0xbf20fc00, 0x2e20c400 | 0x2e20d400 | 0x2e20f400)
+            || matches!(w & 0xff3ffc00, 0x7e30c800 | 0x7e30f800)
+            || w & 0xffbffc00 == 0x7e30d800 =>
+        {
+            // A scalar's one result takes the two lanes of its source.
+            let n = if i.bit(28) { 1 } else { count(i, bits)? };
+            write(b, dst, bits, n, |k| {
+                let r = if n == 1 || 2 * k < n { x } else { y };
+                let start = if n == 1 { 0 } else { 2 * k % n };
+                let (a, c) = (input(r, start), input(r, start + 1));
+                combine(b, w, a, c, bits)
+            });
+        }
+        // FMAXV, FMINV and the number forms reduce four lanes in pairs.
+        _ if matches!(w & 0xff7ffc00, 0x6e30c800 | 0x6e30f800) => {
+            let pair = |k| combine(b, w, input(x, k), input(x, k + 1), bits);
+            let (low, high) = (pair(0), pair(2));
+            write(b, dst, bits, 1, |_| combine(b, w, low, high, bits));
         }
         _ if matches!(
             w & 0xbfbffc00,

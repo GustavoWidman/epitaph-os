@@ -111,18 +111,21 @@ pub(super) fn extreme(
 }
 
 /// FCMEQ, FCMGE and FCMGT produce an all-ones mask for each true lane.
+/// FACGE and FACGT compare the magnitudes.
 pub(super) fn compare_lanes(b: &Builder, i: &Word, dst: u8, x: u8, y: u8, bits: u8) -> Option<()> {
     if bits == 64 && !i.bit(30) {
         return None;
     }
     let scalar = i.bit(28);
+    let magnitude = if i.bit(11) { bits - 1 } else { bits };
     let mut invalid = Imm(0);
     for half in 0..2 {
         let mut result = Imm(0);
         if half == 0 || !scalar && i.bit(30) {
             for bit in (0..if scalar { bits } else { 64 }).step_by(bits as usize) {
                 let lane = |r| b.low(b.alu(Shr, Reg(r + half), Imm(bit.into())), bits);
-                let [a, c] = [lane(x), lane(y)].map(|v| b.arm_input(v, bits, Imm(1)));
+                let [a, c] =
+                    [lane(x), lane(y)].map(|v| b.arm_input(b.low(v, magnitude), bits, Imm(1)));
                 let [greater, equal, unordered] = b.float_order(bits, c, a);
                 let yes = if !i.bit(29) {
                     for v in [a, c] {

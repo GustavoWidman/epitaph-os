@@ -280,7 +280,9 @@ fn conversions_and_comparisons(
             condition_flags(b, i, enabled)
         }
         _ if matches!(w & 0xbfa0fc00, 0x0e20e400 | 0x2e20e400 | 0x2ea0e400)
-            || matches!(w & 0xffa0fc00, 0x5e20e400 | 0x7e20e400 | 0x7ea0e400) =>
+            || matches!(w & 0xffa0fc00, 0x5e20e400 | 0x7e20e400 | 0x7ea0e400)
+            || matches!(w & 0xbfa0fc00, 0x2e20ec00 | 0x2ea0ec00)
+            || matches!(w & 0xffa0fc00, 0x7e20ec00 | 0x7ea0ec00) =>
         {
             compare_lanes(b, i, dst, x, y, bits)?
         }
