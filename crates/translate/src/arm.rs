@@ -1,6 +1,7 @@
 //! A64 base encodings, Arm DDI 0602. Register 31 denotes SP only where
 //! the encoding names it. Elsewhere a read gives zero and a write vanishes.
 
+mod convert;
 mod elements;
 mod floating;
 mod halving;
