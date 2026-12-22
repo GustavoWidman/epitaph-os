@@ -1,11 +1,35 @@
 //! The users that exist only while a service with `DynamicUser=` runs.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::Hasher;
+
+use siphasher::sip::SipHasher24;
 
 use crate::name::Name;
 
 /// The range systemd takes their numbers from.
 const RANGE: std::ops::RangeInclusive<u32> = 61184..=65519;
+
+/// The longest name that a login record has room for.
+const NAME_MAX: usize = 31;
+
+/// The name of the user of `unit` if `User=` gives none: that of the unit
+/// without its instance and type, or a hash of it if no user may have that.
+pub fn user_name(unit: &Name) -> String {
+    let prefix = unit.prefix();
+    let starts = |first: char| first.is_ascii_alphabetic() || first == '_';
+    let allowed = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
+    if prefix.starts_with(starts) && prefix.bytes().all(allowed) && prefix.len() <= NAME_MAX {
+        return prefix.to_string();
+    }
+    // The key of systemd's user_from_unit_name, for the same names.
+    let mut hash = SipHasher24::new_with_key(&[
+        0x58, 0x1a, 0xaf, 0xe6, 0x28, 0x58, 0x4e, 0x96, 0xb4, 0x4e, 0xf5, 0x3b, 0x8c, 0x92, 0x07,
+        0xec,
+    ]);
+    hash.write(prefix.as_bytes());
+    format!("_du{:016x}", hash.finish())
+}
 
 /// Those there are, by name.
 #[derive(Default)]
@@ -54,6 +78,22 @@ mod tests {
     use super::*;
 
     const NOBODY: fn(u32) -> bool = |_| false;
+
+    #[test]
+    fn a_user_is_named_after_its_unit() {
+        let name = |unit: &str| user_name(&Name::new(unit));
+        assert_eq!(name("web.service"), "web");
+        assert_eq!(name("web-1@a.service"), "web-1");
+        assert_eq!(name("_x.socket"), "_x");
+        let longest = "a".repeat(NAME_MAX);
+        assert_eq!(name(&format!("{longest}.service")), longest);
+        for unit in ["a.b.service", "1a.service", "-a.service", "a\\x20b.service"] {
+            let hashed = name(unit);
+            let digits = hashed.strip_prefix("_du").unwrap();
+            assert!(digits.len() == 16 && hashed != name("other.name.service"));
+        }
+        assert!(name(&format!("a{longest}.service")).starts_with("_du"));
+    }
 
     #[test]
     fn two_users_never_have_one_number() {

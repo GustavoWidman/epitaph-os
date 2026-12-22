@@ -219,6 +219,10 @@ fn a_dynamic_user_is_confined() {
     assert!(sandbox.remove_ipc && sandbox.restrict_suid_sgid && exec.no_new_privileges);
     assert!(exec.is_private(DirectoryKind::State));
     assert!(!exec.is_private(DirectoryKind::Runtime));
+    assert_eq!(
+        (&exec.user, &exec.group),
+        (&Some("a".into()), &Some("a".into()))
+    );
 
     let mut plan = Plan::new(&start(&exec)).unwrap();
     assert!(plan.required);
