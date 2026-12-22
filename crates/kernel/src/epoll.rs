@@ -28,14 +28,14 @@
 mod list;
 
 use alloc::{
-    collections::BTreeMap,
+    collections::{btree_map::Entry, BTreeMap},
     string::String,
     sync::{Arc, Weak},
     vec,
     vec::Vec,
 };
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use core::{fmt::Write, ops::Bound};
+use core::{fmt::Write, ops::Bound, ptr};
 
 use abi::{EpollEvent, EpollFlags, Errno};
 use vfs::{FileOps, OpenFile, PollEvents, PollHead, Watcher};
@@ -146,12 +146,36 @@ pub struct Epoll {
     uid: u32,
     /// Held by `epoll_ctl` from the first of its steps to the last.
     changing: Mutex<()>,
-    /// The epolls that this one went into; some may no longer have it.
-    outer: IrqSpinLock<Vec<Weak<Epoll>>>,
+    /// The epolls that this one is in.
+    outer: IrqSpinLock<Near>,
     state: IrqSpinLock<State>,
     gate: Arc<Gate>,
     /// `epoll_wait` callers, `poll` on the epoll and outer epolls watch it.
     head: Arc<Head>,
+}
+
+/// Epolls next to another, by their addresses, each with how many interests
+/// lie between the two.
+#[derive(Default)]
+struct Near(BTreeMap<usize, (Weak<Epoll>, u32)>);
+
+impl Near {
+    fn add(&mut self, epoll: &Arc<Epoll>) {
+        let address = Arc::as_ptr(epoll) as usize;
+        let new = || (Arc::downgrade(epoll), 0);
+        self.0.entry(address).or_insert_with(new).1 += 1;
+    }
+
+    /// Takes one interest between the two away.
+    fn remove(&mut self, epoll: &Epoll) {
+        let address = ptr::from_ref(epoll) as usize;
+        if let Entry::Occupied(mut near) = self.0.entry(address) {
+            near.get_mut().1 -= 1;
+            if near.get().1 == 0 {
+                near.remove();
+            }
+        }
+    }
 }
 
 struct State {
@@ -166,6 +190,8 @@ struct Interest {
     epoll: Weak<Epoll>,
     gate: Arc<Gate>,
     file: Weak<OpenFile>,
+    /// The epoll that the file is, if it is one.
+    inner: Option<Weak<Epoll>>,
     key: Key,
     head: Arc<dyn PollHead>,
     /// The requested events with `ERR` and `HUP`, and the flags. A one-shot
@@ -328,7 +354,7 @@ impl Epoll {
         Arc::new(Epoll {
             uid,
             changing: Mutex::new(()),
-            outer: IrqSpinLock::new(Vec::new()),
+            outer: IrqSpinLock::default(),
             state: IrqSpinLock::new(State {
                 interest: BTreeMap::new(),
                 ready: List::new(),
@@ -404,6 +430,7 @@ impl Epoll {
             epoll: Arc::downgrade(self),
             gate: self.gate.clone(),
             file: Arc::downgrade(file),
+            inner: inner.as_ref().map(Arc::downgrade),
             key,
             head: head.clone(),
             events: AtomicU32::new(events),
@@ -417,7 +444,7 @@ impl Epoll {
         });
         self.state.lock().interest.insert(key, interest.clone());
         if let Some(inner) = inner {
-            inner.outer.lock().push(Arc::downgrade(self));
+            inner.outer.lock().add(self);
         }
         let watcher: Arc<dyn Watcher> = interest.clone();
         file.on_release(watcher.clone());
@@ -515,14 +542,23 @@ impl Epoll {
     /// Takes an interest that no head calls any more out of both lists.
     fn forget(&self, interest: &Arc<Interest>) {
         let mut state = self.settled();
-        if state
-            .interest
-            .get(&interest.key)
-            .is_some_and(|current| Arc::ptr_eq(current, interest))
-        {
-            state.interest.remove(&interest.key);
-        }
         state.take_off(interest);
+        let current = state.interest.get(&interest.key);
+        // It may be out already, and another in its place.
+        if !current.is_some_and(|current| Arc::ptr_eq(current, interest)) {
+            return;
+        }
+        state.interest.remove(&interest.key);
+        drop(state);
+        self.leave(interest);
+    }
+
+    /// The epoll of `interest`, if that is in one, is in this one by one
+    /// interest less. For whoever took `interest` out of those of this epoll.
+    fn leave(&self, interest: &Interest) {
+        if let Some(inner) = interest.inner.as_ref().and_then(Weak::upgrade) {
+            inner.outer.lock().remove(self);
+        }
     }
 
     /// Whether `inner` may go into this epoll: `ELOOP` if this one is in
@@ -544,12 +580,9 @@ impl Epoll {
 
     /// The epolls that this one is in.
     fn around(self: &Arc<Self>) -> Vec<Arc<Epoll>> {
-        let outer = core::mem::take(&mut *self.outer.lock());
-        let mut outer: Vec<Arc<Epoll>> = outer.iter().filter_map(Weak::upgrade).collect();
-        once_each(&mut outer);
-        outer.retain(|outer| outer.inside().iter().any(|inner| Arc::ptr_eq(inner, self)));
-        *self.outer.lock() = outer.iter().map(Arc::downgrade).collect();
-        outer
+        let outer = self.outer.lock();
+        let epolls = outer.0.values();
+        epolls.filter_map(|(epoll, _)| epoll.upgrade()).collect()
     }
 
     /// Hands up to `max` ready interests' events to `emit` and returns
@@ -737,6 +770,7 @@ impl FileOps for Epoll {
                 file.forget_release(&watcher);
             }
             self.state.lock().take_off(&interest);
+            self.leave(&interest);
             sched::reschedule_if_needed();
         }
         // No head calls any of them any more. The last ones called hold on to

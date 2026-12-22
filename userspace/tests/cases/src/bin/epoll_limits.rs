@@ -3,12 +3,15 @@
 use std::fs;
 use std::io::{pipe, PipeReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use cases::ev::{EpollEvent, EPOLLIN, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD};
 use cases::identity::{become_user, expect, must};
 use cases::ipc::with_limit;
+use cases::memory::available;
 use cases::raw::{call, Sys, EEXIST, EINVAL, ENOSPC};
-use cases::sys;
+use cases::{fail, sys};
 
 const LIMIT: &str = "fs/epoll/max_user_watches";
 const USER: u32 = 4321;
@@ -145,7 +148,32 @@ fn many_ready() {
     expect(got, want, "the ready ones");
 }
 
+/// An epoll that many others were around, one after another, keeps nothing
+/// of them.
+fn gone_ones() {
+    const ROUNDS: usize = 50_000;
+    const LITTLE: u64 = 5 << 10;
+    let inner = Epoll::new();
+    let round = || must(Epoll::new().add(inner.0.as_raw_fd()), "nest");
+    (0..1000).for_each(|_| round());
+    let before = available();
+    (0..ROUNDS).for_each(|_| round());
+    // Linux frees them once no CPU can still read them, which takes a while.
+    let end = Instant::now() + Duration::from_secs(8);
+    loop {
+        let taken = before.saturating_sub(available());
+        if taken <= LITTLE {
+            return;
+        }
+        if Instant::now() > end {
+            fail(format!("{ROUNDS} epolls that are gone keep {taken} kB"));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn main() {
     interests();
     many_ready();
+    gone_ones();
 }
