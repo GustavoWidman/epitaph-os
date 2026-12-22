@@ -695,6 +695,15 @@ fn exec_condition_skips_without_failing() {
     let world = started("ExecCondition=/exit 1\nExecStart=/daemon");
     assert_eq!(world.state("a.service"), "inactive (dead)");
     assert_eq!(world.result("a.service"), "exec-condition");
+    assert_eq!(world.last_result(), Some(JobResult::Done));
+    let world = started(
+        "ExecCondition=/exit 1\nExecStart=/daemon\nExecStopPost=/true post\nRestart=always",
+    );
+    assert_eq!(
+        world.started,
+        ["a.service: /exit 1", "a.service: /true post"]
+    );
+    assert_eq!(world.state("a.service"), "inactive (dead)");
     let world = started("ExecCondition=/exit 255\nExecStart=/daemon");
     assert_eq!(world.state("a.service"), "failed (failed)");
 }
