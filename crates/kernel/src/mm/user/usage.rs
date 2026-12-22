@@ -261,7 +261,7 @@ impl AddressSpace {
 
     /// How many pages the tables take that translate user addresses.
     pub fn table_pages(&self) -> u64 {
-        paging::user_tables(self.root().table())
+        1 + self.root().tables()
     }
 
     /// What of `vma`, one of the mappings here, is in memory.
