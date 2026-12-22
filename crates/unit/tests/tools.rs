@@ -887,6 +887,11 @@ impl System for Machine {
     fn identity(&self) -> &Identity {
         &self.identity
     }
+
+    // A process that a service started itself.
+    fn unit_of(&self, pid: Pid) -> Option<Name> {
+        (pid == 555).then(|| Name::new("web.service"))
+    }
 }
 
 #[test]
@@ -1105,6 +1110,31 @@ fn status_tells_what_a_unit_is_doing() {
     // A process ID stands for its unit.
     let by_pid = ask(&mut world, "status 100");
     assert!(by_pid.out.starts_with("● web.service"), "{}", by_pid.out);
+}
+
+#[test]
+fn status_finds_the_unit_of_any_process() {
+    let mut world = system();
+    let child = ask(&mut world, "status 555");
+    assert_eq!(child.status, 0, "{}", child.err);
+    assert!(child.out.starts_with("● web.service"), "{}", child.out);
+    // The service manager is in the scope that systemd names for it.
+    let manager = ask(&mut world, "status 1");
+    assert_eq!(manager.status, 0, "{}", manager.err);
+    assert!(
+        manager.out.starts_with(
+            "● init.scope - System and Service Manager\n     \
+                  Loaded: loaded\n     \
+                  Active: active (running)\n   \
+                Main PID: 1 ("
+        ),
+        "{}",
+        manager.out
+    );
+    assert_eq!(ask(&mut world, "status init.scope").out, manager.out);
+    let both = ask(&mut world, "status web 1");
+    assert!(both.out.starts_with("● web.service"), "{}", both.out);
+    assert!(both.out.contains("\n\n● init.scope"), "{}", both.out);
 }
 
 #[test]
