@@ -58,7 +58,7 @@ impl fmt::Display for X86ExceptionMetadata {
 }
 
 unsafe extern "C" {
-    fn exception_stub_nmi();
+    fn x86_64_nmi_entry();
     fn exception_stub_double_fault();
     fn x86_64_trap_stubs();
     fn x86_64_debug_entry();
@@ -106,7 +106,7 @@ impl contract::Exceptions for Exceptions {
         }
         let own_stack: [(u8, unsafe extern "C" fn()); 3] = [
             (DEBUG_VECTOR, x86_64_debug_entry),
-            (NMI_VECTOR, exception_stub_nmi),
+            (NMI_VECTOR, x86_64_nmi_entry),
             (DOUBLE_FAULT_VECTOR, exception_stub_double_fault),
         ];
         for (vector, stub) in own_stack {

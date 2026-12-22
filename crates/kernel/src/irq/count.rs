@@ -17,6 +17,8 @@ const SOFT: [&str; 10] = [
 #[repr(align(64))]
 struct Counts {
     hard: [AtomicU64; HARD],
+    #[cfg(target_arch = "x86_64")]
+    nmi: AtomicU64,
     receive: AtomicU64,
     local: AtomicU64,
 }
@@ -24,6 +26,8 @@ struct Counts {
 static COUNTS: [Counts; MAX_CPUS] = [const {
     Counts {
         hard: [const { AtomicU64::new(0) }; HARD],
+        #[cfg(target_arch = "x86_64")]
+        nmi: AtomicU64::new(0),
         receive: AtomicU64::new(0),
         local: AtomicU64::new(0),
     }
@@ -37,6 +41,10 @@ pub fn kick() {
 }
 pub fn console() {
     hard(2);
+}
+#[cfg(target_arch = "x86_64")]
+pub fn nmi() {
+    COUNTS[percpu::this().id].nmi.fetch_add(1, Relaxed);
 }
 pub(super) fn of_device(slot: usize) {
     hard(LOCAL.len() + slot);
@@ -109,6 +117,14 @@ pub fn interrupts() -> String {
                 None => writeln!(out, "  PCI-MSI  msi-{slot}"),
             };
         }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let _ = write!(out, "{:>4}:", "NMI");
+        for id in percpu::online().iter() {
+            let _ = write!(out, " {:10}", COUNTS[id].nmi.load(Relaxed));
+        }
+        out.push_str("  Non-maskable interrupts\n");
     }
     out
 }
