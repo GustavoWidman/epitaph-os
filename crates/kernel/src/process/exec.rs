@@ -158,6 +158,7 @@ pub fn execve(
     let number = frame.syscall_number();
     *frame = TrapFrame::new_user(image.entry.as_u64(), image.stack_pointer.as_u64());
     frame.set_syscall_number(number);
+    thread.store_bypass.exec(frame);
     tell_tracer(&current, frame, old_tid);
     Ok(())
 }

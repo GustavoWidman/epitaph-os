@@ -763,6 +763,9 @@ const PR_GET_CHILD_SUBREAPER: u32 = 37;
 const PR_SET_NO_NEW_PRIVS: u32 = 38;
 const PR_GET_NO_NEW_PRIVS: u32 = 39;
 const PR_CAP_AMBIENT: u32 = 47;
+const PR_GET_SPECULATION_CTRL: u32 = 52;
+const PR_SET_SPECULATION_CTRL: u32 = 53;
+const PR_SPEC_STORE_BYPASS: u64 = 0;
 const PR_SET_PTRACER: u32 = 0x5961_6d61;
 const PR_SET_PTRACER_ANY: u64 = u64::MAX;
 const PR_SET_MM_ARG_START: u64 = 8;
@@ -774,7 +777,7 @@ const SIGRTMAX: u64 = 64;
 
 /// The process controls Linux programs use. Every other option fails with
 /// `EINVAL`, as an option Linux does not know does.
-pub fn prctl(option: u32, [arg2, arg3, arg4, arg5]: [u64; 4]) -> Result {
+pub fn prctl(frame: &mut TrapFrame, option: u32, [arg2, arg3, arg4, arg5]: [u64; 4]) -> Result {
     let thread = current();
     let process = thread.process();
     let controls = &process.controls;
@@ -851,6 +854,14 @@ pub fn prctl(option: u32, [arg2, arg3, arg4, arg5]: [u64; 4]) -> Result {
         PR_GET_SECUREBITS => cred::securebits(),
         PR_SET_SECUREBITS => cred::set_securebits(arg2),
         PR_CAP_AMBIENT if [arg4, arg5] == [0, 0] => cred::ambient(arg2, arg3),
+        PR_GET_SPECULATION_CTRL if [arg3, arg4, arg5] == [0; 3] => match arg2 {
+            PR_SPEC_STORE_BYPASS => Ok(thread.thread().store_bypass.shown()),
+            _ => Err(Errno::ENODEV),
+        },
+        PR_SET_SPECULATION_CTRL if [arg4, arg5] == [0; 2] => match arg2 {
+            PR_SPEC_STORE_BYPASS => thread.thread().store_bypass.set(arg3, frame).map(|()| 0),
+            _ => Err(Errno::ENODEV),
+        },
         PR_SET_PTRACER => {
             let exception = match arg2 {
                 0 => None,

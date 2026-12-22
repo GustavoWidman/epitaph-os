@@ -5,12 +5,16 @@ use ptrace::{CallSide, RestartCode};
 
 use super::Aarch64;
 use crate::{
-    arch::{contract::user, Arch, Cpu, SignalDelivery, SignalReturn},
+    arch::{contract::user, Arch, Cpu, SignalDelivery, SignalReturn, StoreBypass},
     mm::user::Access,
     process::signal,
     profile::Interrupted,
     uaccess,
 };
+
+/// `SSBS`: loads may run ahead of earlier stores with unknown addresses. A CPU
+/// that does not have it ignores it.
+const PSTATE_SSBS: u64 = 1 << 12;
 
 /// An instruction that the CPU does not know or may not run. Before Armv8.4
 /// that is also what a read of an ID register gives.
@@ -183,6 +187,13 @@ impl user::TrapFrame for TrapFrame {
             self.pstate |= PSTATE_SS;
         }
     }
+
+    fn set_store_bypass(&mut self, allowed: bool) {
+        self.pstate &= !PSTATE_SSBS;
+        if allowed {
+            self.pstate |= PSTATE_SSBS;
+        }
+    }
 }
 
 /// The FP/SIMD registers and `TPIDR_EL0`. The layout is the one
@@ -254,6 +265,10 @@ impl user::User for Aarch64 {
 
     fn hwcaps() -> [u64; 3] {
         super::features::hwcaps()
+    }
+
+    fn store_bypass() -> StoreBypass {
+        super::features::store_bypass()
     }
 
     fn least_signal_stack() -> u64 {

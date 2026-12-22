@@ -12,7 +12,7 @@ pub use contract::{
     paging::{Entries, Paging, Reach},
     platform::{CpuStart, Platform},
     serial::{Input, Names as SerialNames, Serial},
-    user::{SignalDelivery, SignalReturn, TrapFrame as UserFrame, User},
+    user::{SignalDelivery, SignalReturn, StoreBypass, TrapFrame as UserFrame, User},
     Arch,
 };
 

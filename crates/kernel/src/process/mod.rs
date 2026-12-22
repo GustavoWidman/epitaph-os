@@ -13,6 +13,7 @@
 //! process.
 
 pub mod alarm;
+pub mod bypass;
 mod clone;
 mod compare;
 pub mod coredump;
@@ -1687,6 +1688,7 @@ pub struct Thread {
     /// What `set_mempolicy` set, as `syscall::numa` packs it.
     pub policy: AtomicU64,
     pub timer_slack: TimerSlack,
+    pub store_bypass: bypass::Choice,
     /// Made when a pidfd first names the thread.
     end: IrqSpinLock<Option<Arc<ThreadEnd>>>,
     /// The CPU time the thread was last said to have spent.
@@ -1762,6 +1764,7 @@ impl Thread {
             io_context: Once::new(),
             policy: AtomicU64::new(0),
             timer_slack: TimerSlack::new(),
+            store_bypass: bypass::Choice::default(),
             end: IrqSpinLock::new(None),
             shown_time: IrqSpinLock::new(Split::default()),
             faults: FaultCounter::new(),

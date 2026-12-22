@@ -24,6 +24,18 @@ pub struct SignalReturn {
     pub altstack: SigaltStack,
 }
 
+/// Whether loads may run ahead of earlier stores with unknown addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreBypass {
+    /// The CPUs do not do it.
+    Never,
+    /// They do, and the kernel cannot keep them from it, or not for one
+    /// thread.
+    Always,
+    /// [`TrapFrame::set_store_bypass`] says so for each thread.
+    ByThread,
+}
+
 /// Entering user mode, and the user state a task carries between entries.
 pub trait User {
     /// The registers an entry from user space saves at the top of the
@@ -86,6 +98,9 @@ pub trait User {
     /// What a program learns of the CPU from `AT_HWCAP`, `AT_HWCAP2` and
     /// `AT_HWCAP3`.
     fn hwcaps() -> [u64; 3];
+
+    /// What the CPUs that are up do about it.
+    fn store_bypass() -> StoreBypass;
 
     /// The size of a stack that a signal frame of this CPU fits on, which is
     /// `AT_MINSIGSTKSZ`.
@@ -185,4 +200,8 @@ pub trait TrapFrame: Sized {
     fn steps(&self) -> bool;
 
     fn set_steps(&mut self, steps: bool);
+
+    /// Lets loads run ahead of earlier stores with unknown addresses, or not.
+    /// It does nothing unless [`User::store_bypass`] has it by thread.
+    fn set_store_bypass(&mut self, allowed: bool);
 }

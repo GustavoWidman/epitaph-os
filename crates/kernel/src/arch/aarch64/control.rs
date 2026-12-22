@@ -22,6 +22,11 @@ const SCTLR_UCT: u64 = 1 << 15;
 /// `IESB` and `ITFSB`: an exception to EL1 first waits for the errors and the
 /// tag faults of what came before.
 const SCTLR_SYNC_ERRORS: u64 = 1 << 21 | 1 << 37;
+/// `DSSBS`: what `PSTATE.SSBS` is after an exception to EL1. It stays clear, so
+/// that no load of the kernel runs ahead of an earlier store with an unknown
+/// address.
+#[cfg(feature = "ktest")]
+const SCTLR_DSSBS: u64 = 1 << 44;
 /// Clear, an exception to EL1 sets `PSTATE.PAN`.
 const SCTLR_SPAN: u64 = 1 << 23;
 /// `PSTATE.PAN` holds for pages too that EL0 may only run.
@@ -38,6 +43,9 @@ const CPACR: u64 = 0b11 << 20;
 const CNTKCTL_EL0VCTEN: u64 = 1 << 1;
 
 const MMFR1_PAN_SHIFT: u64 = 20;
+const PFR1_SSBS_SHIFT: u64 = 4;
+/// The level of `SSBS` with an instruction that writes the bit.
+const SSBS_WRITABLE: u64 = 2;
 const DFR0_PMUVER_SHIFT: u64 = 8;
 const PMUVER_NOT_ARM: u64 = 0xf;
 const PFR0_AMU_SHIFT: u64 = 44;
@@ -71,6 +79,8 @@ struct Features {
     event_counters: bool,
     /// Counters of activity, with `AMUSERENR_EL0`.
     activity_counters: bool,
+    /// `PSTATE.SSBS` and an instruction to write it.
+    ssbs: bool,
     /// Programs may see `CTR_EL0` as it is.
     plain_cache_type: bool,
 }
@@ -83,6 +93,7 @@ impl Features {
             pan: field(read!("id_aa64mmfr1_el1"), MMFR1_PAN_SHIFT) != 0,
             event_counters: event_counters != 0 && event_counters != PMUVER_NOT_ARM,
             activity_counters: field(read!("id_aa64pfr0_el1"), PFR0_AMU_SHIFT) != 0,
+            ssbs: field(read!("id_aa64pfr1_el1"), PFR1_SSBS_SHIFT) >= SSBS_WRITABLE,
             plain_cache_type: cache_type() == read!("ctr_el0"),
         }
     }
@@ -137,17 +148,28 @@ pub(super) fn init_cpu() {
             // msr pan, #1
             asm!(".inst 0xd500419f", options(nostack, preserves_flags));
         }
+        if features.ssbs {
+            // msr ssbs, #0, for what runs before the first exception. Some
+            // CPUs go on with the old value for a while without the barriers
+            // (Arm's erratum 3194386).
+            asm!(
+                ".inst 0xd503403f",
+                "dsb nsh",
+                "isb",
+                options(nostack, preserves_flags)
+            );
+        }
     }
 }
 
 /// Turns on what a reset may leave on and no program may have: `SCTLR_EL1.UMA`,
-/// SVE and SME, the timers, and the counters.
+/// SVE and SME, the timers, and the counters; and `DSSBS`.
 #[cfg(feature = "ktest")]
 fn leave_unknown(features: &Features) {
     let sctlr = read!("sctlr_el1");
     // SAFETY: the bits only concern programs, and none runs yet.
     unsafe {
-        write!("sctlr_el1", sctlr | 1 << 9);
+        write!("sctlr_el1", sctlr | 1 << 9 | SCTLR_DSSBS);
         write!("cpacr_el1", 0b11u64 << 16 | 0b11 << 24);
         write!("cntkctl_el1", 0x303u64);
         write!("tpidrro_el0", u64::MAX);
@@ -165,7 +187,13 @@ fn leave_unknown(features: &Features) {
 #[cfg(feature = "ktest")]
 pub(crate) fn unlike_written() -> Option<&'static str> {
     let features = Features::read();
+    // PSTATE.SSBS, in the place it has in SPSR_EL1.
+    let ssbs = match features.ssbs {
+        true => read!("S3_3_C4_C2_6"),
+        false => 0,
+    };
     [
+        ("pstate.ssbs", ssbs, 0),
         ("sctlr_el1", read!("sctlr_el1"), features.sctlr()),
         ("cpacr_el1", read!("cpacr_el1"), CPACR),
         ("cntkctl_el1", read!("cntkctl_el1"), CNTKCTL_EL0VCTEN),

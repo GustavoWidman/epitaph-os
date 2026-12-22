@@ -931,6 +931,7 @@ fn status(pid: Pid, view: &PidNs, names: &UserNs) -> Result<Vec<u8>> {
          NoNewPrivs:\t{}\n\
          Seccomp:\t{}\n\
          Seccomp_filters:\t{}\n\
+         Speculation_Store_Bypass:\t{}\n\
          Cpus_allowed:\t1\n\
          Cpus_allowed_list:\t0\n\
          Mems_allowed:\t1\n\
@@ -962,6 +963,7 @@ fn status(pid: Pid, view: &PidNs, names: &UserNs) -> Result<Vec<u8>> {
         u8::from(thread.is_some_and(Thread::no_new_privs)),
         thread.map_or(0, |thread| thread.seccomp_mode() as u8),
         thread.map_or(0, Thread::seccomp_filter_count),
+        thread.map_or("unknown", |thread| thread.store_bypass.name()),
         switches.voluntary,
         switches.involuntary,
     );

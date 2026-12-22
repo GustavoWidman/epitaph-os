@@ -16,7 +16,7 @@ use ptrace::{
 };
 
 use crate::{
-    arch::{contract::user, SignalDelivery, SignalReturn},
+    arch::{contract::user, SignalDelivery, SignalReturn, StoreBypass},
     mm::USER_END,
 };
 
@@ -195,6 +195,8 @@ impl user::TrapFrame for TrapFrame {
             self.rflags |= RFLAGS_TF;
         }
     }
+
+    fn set_store_bypass(&mut self, _allowed: bool) {}
 }
 
 /// The registers that only programs use, and `FS_BASE`.
@@ -271,6 +273,10 @@ impl user::User for X86_64 {
             FEATURES.store(features, Ordering::Relaxed);
         }
         [features.into(), 0, 0]
+    }
+
+    fn store_bypass() -> StoreBypass {
+        StoreBypass::Always
     }
 
     fn least_signal_stack() -> u64 {

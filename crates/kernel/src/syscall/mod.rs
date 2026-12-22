@@ -449,7 +449,7 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::capget => cred::capget(a0, a1),
         Sysno::capset => cred::capset(a0, a1),
         Sysno::ptrace => ptrace::ptrace(a0, a1 as i32, a2, a3),
-        Sysno::prctl => process::prctl(a0 as u32, [a1, a2, a3, a4]),
+        Sysno::prctl => process::prctl(frame, a0 as u32, [a1, a2, a3, a4]),
         Sysno::bpf => bpf::bpf(a0 as u32, a1, a2 as u32),
         Sysno::seccomp => seccomp::seccomp(a0 as u32, a1, a2),
         Sysno::lsm_list_modules => system::lsm_list_modules(a0, a1, a2 as u32),
