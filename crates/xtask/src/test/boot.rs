@@ -1154,17 +1154,17 @@ impl<'a> Driver<'a> {
                     }
                 }
                 Step::Expect {
-                    regex,
+                    pattern,
                     timeout,
                     line,
                 } => {
                     let unread = &text[self.consumed.min(text.len())..];
-                    match regex.find(unread) {
-                        Some(found) => self.consumed += found.end(),
+                    match pattern.find_end(unread) {
+                        Some(end) => self.consumed += end,
                         None if now.duration_since(self.step_since) > scaled(*timeout) => {
                             self.failure = Some(format!(
                                 "line {line}: no output matched /{}/ within {} s{}",
-                                regex.as_str().trim_start_matches("(?m)"),
+                                pattern.as_str(),
                                 scaled(*timeout).as_secs_f64(),
                                 last_line(unread)
                             ));
