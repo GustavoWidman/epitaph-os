@@ -1572,6 +1572,13 @@ esac
             '#strict\nx="\\\\"; [[ ! pre${x%a}post -lt "p q" ]]',
             'z=$(printf %s ") -a -s"); [ "(" -c -e -a -S $z ] && echo yes || echo "$?"',
             'z=$(printf %s ") -a dir"); test "(" -f -u -a -r $z && echo yes || echo "$?"',
+            *[f'n=3; k=$(echo -2); echo "$(({text}))" "$n"' for text in (
+                "5-$k", "5+$k", "n-$k", "5-$k-$k", "(n)-$k", "2*-$k", "5+$k+n", "-$k", "- $k", "5 - $k * 2", "-- n", "n---1",
+                "n-- - $k")],
+            'n=3; k=$(echo -2); (( n-$k == 5 )) && echo yes; [[ n-$k -eq 5 ]] && echo yes; echo "${HOME:0-$k:1}"',
+            *[f"printf '{text}' 5 6; echo; echo -e '{text}'" for text in (
+                r'\"%s\"', r'\?', r"\8%d", r"\%d", r"\%%", r"\0101%d", r"\x414", r"%s\\", r"%s\\\"")],
+            r"""printf "it\'s %s" ok""",
         ]
         self.differential(cases, generated=len(cases))
 
