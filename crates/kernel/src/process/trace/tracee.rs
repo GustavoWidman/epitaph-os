@@ -13,6 +13,7 @@ use ptrace::{CallSide, RestartCode, Stop};
 use super::{signal_number, Answer, Mode, Standing};
 use crate::{
     arch::{CurrentArch, Debug, Registers, TrapFrame, User, UserFrame},
+    cgroup::memory,
     process::{
         current,
         signal::{self, Restart, CLD_STOPPED, CLD_TRAPPED, SI_KERNEL, SI_USER},
@@ -53,6 +54,7 @@ fn stand(
     if leaves() {
         return unasked;
     }
+    memory::settle_before_sleep();
     super::relax(frame);
     let mut context = CurrentArch::new_user_context();
     // SAFETY: `context` is a local nothing else touches.

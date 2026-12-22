@@ -21,6 +21,7 @@ use bpf::SeccompData;
 use vfs::{FileOps, OpenFile, PollEvents, PollHead, Watcher};
 
 use crate::{
+    cgroup::memory,
     mm::PAGE_SIZE,
     poll::{self, Head},
     process::{
@@ -153,6 +154,7 @@ impl Notifier {
     /// Leaves `call` of the calling thread to the supervisor, and waits for
     /// the answer. A signal interrupts that.
     pub fn ask(&self, call: &SeccompData) -> Result<Answer, Errno> {
+        memory::settle_before_sleep();
         let current = current();
         let task = current.task();
         let id = {

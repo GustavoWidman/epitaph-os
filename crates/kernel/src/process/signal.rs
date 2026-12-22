@@ -27,6 +27,7 @@ use super::{
 };
 use crate::{
     arch::{CurrentArch, SignalDelivery, TrapFrame, User, UserFrame},
+    cgroup::memory,
     exec::HOST_PERSONALITY,
     kprintln, log,
     mm::VirtAddr,
@@ -1235,7 +1236,7 @@ pub fn interrupted(restart: Restart) -> Errno {
 
 /// Waits on `queue` until `ready` returns a value or `deadline` passes
 /// (`Ok(None)`), or a signal interrupts the wait (`EINTR`, restarting as
-/// `restart` says).
+/// `restart` says). The caller holds nothing.
 pub fn wait<T>(
     queue: &WaitQueue,
     deadline: Option<Instant>,
@@ -1247,6 +1248,28 @@ pub fn wait<T>(
 
 /// [`wait`] for one that may end up to `slack` after `deadline`.
 pub fn wait_within<T>(
+    queue: &WaitQueue,
+    deadline: Option<Instant>,
+    slack: Duration,
+    restart: Restart,
+    ready: impl FnMut() -> Option<T>,
+) -> Result<Option<T>, Errno> {
+    memory::settle_before_sleep();
+    sleep_on(queue, deadline, slack, restart, ready)
+}
+
+/// [`wait`] for a caller that may hold what others need to make room in
+/// memory.
+pub fn wait_holding<T>(
+    queue: &WaitQueue,
+    deadline: Option<Instant>,
+    restart: Restart,
+    ready: impl FnMut() -> Option<T>,
+) -> Result<Option<T>, Errno> {
+    sleep_on(queue, deadline, Duration::ZERO, restart, ready)
+}
+
+fn sleep_on<T>(
     queue: &WaitQueue,
     deadline: Option<Instant>,
     slack: Duration,
@@ -1268,6 +1291,7 @@ pub fn wait_within<T>(
 
 /// Sleeps until `end`, or until a signal interrupts the sleep.
 pub fn sleep(end: End, restart: Restart) -> Result<(), Errno> {
+    memory::settle_before_sleep();
     if wall::sleep_until_woken(end, pending) {
         Err(interrupted(restart))
     } else {

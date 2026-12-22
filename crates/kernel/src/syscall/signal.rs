@@ -8,6 +8,7 @@ use abi::{Errno, KernelSigaction, Personality, SigaltStack, Siginfo, Signal};
 use super::{time::deadline_after, time::read_duration, Result};
 use crate::{
     arch::TrapFrame,
+    cgroup::memory,
     process::{
         self, current,
         signal::{self, bit, Message, Restart, SIG_DFL, SIG_IGN, SI_TKILL, SI_USER, UNBLOCKABLE},
@@ -129,6 +130,7 @@ pub fn rt_sigsuspend(mask: u64, set_size: u64) -> Result {
 
 /// `pause`: waits until a signal is taken.
 pub fn pause() -> Result {
+    memory::settle_before_sleep();
     sched::sleep_until_woken(None, signal::pending);
     Err(signal::interrupted(Restart::NoHandler))
 }
@@ -152,6 +154,7 @@ pub fn rt_sigtimedwait(set: u64, info: u64, timeout: u64, set_size: u64) -> Resu
         if deadline.is_some_and(|deadline| crate::time::now() >= deadline) {
             return Err(Errno::EAGAIN);
         }
+        memory::settle_before_sleep();
         // Unblock the awaited signals for the wait only, so sending one
         // wakes the thread.
         let saved = signal::change_mask(current().thread(), |signals| {

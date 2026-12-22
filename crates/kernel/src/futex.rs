@@ -20,6 +20,7 @@ use abi::{futex::*, Errno, Pod};
 use vfs::{Line, PollEvents, Watcher};
 
 use crate::{
+    cgroup::memory,
     mm::VirtAddr,
     process::{
         self,
@@ -167,6 +168,7 @@ pub fn wait(
     deadline: Deadline,
     restart: Restart,
 ) -> Result<u64, Errno> {
+    memory::settle_before_sleep();
     let ticket = enqueue(
         address,
         key,
@@ -198,6 +200,7 @@ pub struct Wanted {
 /// was woken.
 pub fn wait_any(words: &[Wanted], deadline: Deadline) -> Result<u64, Errno> {
     let mut tickets: Vec<Arc<Ticket>> = Vec::with_capacity(words.len());
+    memory::settle_before_sleep();
     // Takes every ticket back, so that nobody can wake another, and returns
     // the last that was woken.
     let leave = |tickets: &[Arc<Ticket>]| {

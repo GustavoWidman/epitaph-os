@@ -279,7 +279,8 @@ impl Mapped {
             self.idle.wait_until(idle);
             return Ok(());
         }
-        let waited = signal::wait(&self.idle, None, Restart::Sys, idle);
+        // To make room in memory may take a write to this very disk.
+        let waited = signal::wait_holding(&self.idle, None, Restart::Sys, idle);
         waited.map(|_| ()).inspect_err(|_| self.release())
     }
 

@@ -18,6 +18,7 @@ use super::{
     Result,
 };
 use crate::{
+    cgroup::memory,
     pipe::{self, Claim},
     process::file,
     uaccess,
@@ -109,6 +110,7 @@ fn copy(input: &mut End, output: &mut End, len: usize, nonblocking: bool) -> Res
             false => copy_from_file(input, output, len, nonblocking),
         };
     }
+    memory::wait_for_room(len.min(CHUNK))?;
     let mut buf = vec![0u8; len.min(CHUNK)];
     let mut done = 0;
     while done < len {
@@ -365,6 +367,7 @@ pub(crate) fn tee_files(input: &OpenFile, output: &OpenFile, len: u64, flags: u3
     }
     let nonblocking = flags & SPLICE_F_NONBLOCK != 0 || input.nonblocking() || output.nonblocking();
     let len = (len as usize).min(CHUNK);
+    memory::wait_for_room(len)?;
     let mut buf = vec![0u8; len];
     let room = pipe::room(output, nonblocking)?;
     let read = pipe::peek(input, &mut buf[..len.min(room)], nonblocking)?;
@@ -394,6 +397,7 @@ pub fn vmsplice(fd: i32, iov: u64, count: u64, flags: u32) -> Result {
         return Err(Errno::EBADF);
     }
     let nonblocking = flags & SPLICE_F_NONBLOCK != 0;
+    memory::wait_for_room(len.min(CHUNK))?;
     let mut buf = vec![0u8; len.min(CHUNK)];
     let mut done = 0;
     let mut source = Cursor::new(&vectors);

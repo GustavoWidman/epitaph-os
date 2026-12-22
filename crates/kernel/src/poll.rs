@@ -14,6 +14,7 @@ use abi::Errno;
 use vfs::{PollEvents, PollHead, Watcher, Watchers};
 
 use crate::{
+    cgroup::memory,
     percpu,
     process::signal::{self, Restart},
     sched::{self, Task},
@@ -168,9 +169,13 @@ impl Head {
         if !sched::may_wait() {
             return Err(Errno::EAGAIN);
         }
+        // Not once it watches, as it may be the only one to hear of a change.
+        if restart.is_some() {
+            memory::settle_before_sleep();
+        }
         let watcher: Arc<dyn Watcher> = sched::current();
         self.watch(watcher.clone(), events);
-        let result = block_until(end, restart, ready);
+        let result = sleep_until_ready(end, restart, ready);
         self.unwatch(&watcher);
         result
     }
@@ -272,7 +277,8 @@ impl Watcher for Task {
 /// Blocks the calling task, which already watches every head that can
 /// make `ready` change, until `ready` returns a value. `Ok(None)` once
 /// `deadline` passes. With `restart`, a signal interrupts the wait with
-/// `EINTR`; without, only for a kernel thread, nothing does.
+/// `EINTR`, and the task holds nothing; without, only for a kernel thread,
+/// nothing does.
 pub fn block<T>(
     deadline: Option<Instant>,
     restart: Option<Restart>,
@@ -285,9 +291,19 @@ pub fn block<T>(
 pub fn block_until<T>(
     end: impl Into<End>,
     restart: Option<Restart>,
+    ready: impl FnMut() -> Option<T>,
+) -> Result<Option<T>, Errno> {
+    if restart.is_some() {
+        memory::settle_before_sleep();
+    }
+    sleep_until_ready(end.into(), restart, ready)
+}
+
+fn sleep_until_ready<T>(
+    end: End,
+    restart: Option<Restart>,
     mut ready: impl FnMut() -> Option<T>,
 ) -> Result<Option<T>, Errno> {
-    let end = end.into();
     let task = sched::current();
     let interrupted = || restart.is_some() && signal::pending();
     loop {
