@@ -363,6 +363,18 @@ impl<S: BlockSource> Filesystem<S> {
             && (number == 0 || (le32(block, 0) == 0 && le16(block, 4) as usize == block.len()))
     }
 
+    /// Checks that block `number`, which the index of `dir` names as a leaf,
+    /// is none of the index. Without checksums, whose tail ends the entries
+    /// of a leaf earlier, a leaf that lost all its names looks the same as
+    /// an index node.
+    pub(crate) fn check_leaf(&self, dir: &Inode, number: u64, block: &[u8]) -> Result<(), Error> {
+        let has_tail = self.sb.csum_seed.is_some();
+        if self.is_index_block(dir, number, block) && (number == 0 || has_tail) {
+            return Err(Error::Corrupt("htree leaf"));
+        }
+        Ok(())
+    }
+
     /// Calls `f` with each leaf block's number and verified entries from
     /// block `first` on, skipping holes and index blocks, until it returns
     /// `false`.
@@ -495,9 +507,7 @@ impl<S: BlockSource> Filesystem<S> {
         let path = &mut path[..=levels];
         for _ in 0..dir.size.div_ceil(self.sb.block_size as u64) {
             let block = self.dir_block(dir, leaf)?;
-            if self.is_index_block(dir, leaf, &block) {
-                return Err(Error::Corrupt("htree leaf"));
-            }
+            self.check_leaf(dir, leaf, &block)?;
             let mut found = None;
             walk(
                 self.leaf_entries(dir, &block)?,
