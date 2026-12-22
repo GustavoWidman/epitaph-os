@@ -19,6 +19,7 @@ use crate::initramfs::{
     build_disk_initramfs, build_initramfs, build_services_initramfs, build_test_initramfs,
     test_initramfs_path, TestFile,
 };
+use crate::installed;
 use crate::linux_modules::{self, DISK, FILTER, USER, XTABLES};
 use crate::nix_store;
 use crate::nixos::{self, System};
@@ -96,6 +97,7 @@ fn parts(kernel: Kernel, kind: BootKind) -> (KernelBuild, Initramfs) {
             | Image::ServerEpitaph,
         )
         | BootKind::Crash(_) => (KernelBuild::Default, Initramfs::Disk),
+        BootKind::Installed => unreachable!("its disk holds its kernels"),
         BootKind::Image(Image::Default) => (KernelBuild::Default, Initramfs::Default),
         BootKind::Exception(_) => (KernelBuild::Ktest, Initramfs::Default),
     }
@@ -162,7 +164,13 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
     for target in targets {
         fs::create_dir_all(test_dir(target))
             .map_err(|err| format!("failed to create {}: {err}", test_dir(target).display()))?;
-        let boots: Vec<&Boot> = boots.iter().filter(|boot| boot.target == target).collect();
+        let (installed, boots): (Vec<&Boot>, Vec<&Boot>) = boots
+            .iter()
+            .filter(|boot| boot.target == target)
+            .partition(|boot| boot.kind == BootKind::Installed);
+        if !installed.is_empty() {
+            installed::build(target, flavor)?;
+        }
         let needs = |initramfs, kernel: Option<Kernel>| {
             boots.iter().any(|boot| {
                 boot.kernels().into_iter().any(|k| {
@@ -177,7 +185,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
             boots.iter().any(|boot| match boot.kind {
                 BootKind::Image(image) => image.disk_path(target).as_ref() == Some(&disk),
                 BootKind::Crash(_) => disk == disk_image_path(target),
-                BootKind::Exception(_) => false,
+                BootKind::Exception(_) | BootKind::Installed => false,
             })
         };
         if let Some(image) = Image::NixosLogin

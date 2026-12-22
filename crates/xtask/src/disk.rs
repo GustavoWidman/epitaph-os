@@ -387,14 +387,71 @@ pub(crate) fn write_table(image: &Path, block: u64) -> Result<(), String> {
     for at in [0, len - GPT_BYTES] {
         file.write_all_at(&zeros, at).map_err(failed)?;
     }
-    let root = Partition {
+    write_gpt(image, block, &[root_partition(len - GPT_BYTES)])
+}
+
+fn root_partition(end: u64) -> Partition<'static> {
+    Partition {
         name: "Epitaph root",
         kind: gpt::partition_types::LINUX_FS,
         start: GPT_BYTES,
-        end: len - GPT_BYTES,
+        end,
         guid: Some(ROOT_PARTUUID),
+    }
+}
+
+/// The label of the ESP of [`add_esp`].
+const ESP_LABEL: &str = "EPITAPHESP";
+const ESP_BYTES: u64 = 512 * MIB;
+
+/// Gives the disk at `image`, as [`write_disk`] made it, an ESP after its
+/// root, with each `(file, path)` of `files` at that path.
+pub(crate) fn add_esp(image: &Path, files: &[(&Path, &str)]) -> Result<(), String> {
+    let failed = |err| format!("failed to add an ESP to {}: {err}", image.display());
+    let file = File::options().write(true).open(image).map_err(failed)?;
+    let start = file.metadata().map_err(failed)?.len() - GPT_BYTES;
+    let end = start + ESP_BYTES;
+    // The backup GPT of the disk without the ESP.
+    file.write_all_at(&vec![0; GPT_BYTES as usize], start)
+        .map_err(failed)?;
+    // mkfs.fat takes all that is left of the file.
+    file.set_len(end).map_err(failed)?;
+    run_command(
+        Command::new("mkfs.fat")
+            .args(["-F", "32", "-n", ESP_LABEL, "--offset"])
+            .arg((start / 512).to_string())
+            .arg(image),
+        "format the ESP",
+    )?;
+    let fat = format!("{}@@{start}", path_as_str(image)?);
+    let mut made = Vec::new();
+    for (source, path) in files {
+        for (at, _) in path.match_indices('/').skip(1) {
+            let dir = format!("::{}", &path[..at]);
+            if !made.contains(&dir) {
+                run_command(
+                    Command::new("mmd").args(["-i", &fat, &dir]),
+                    &format!("make {dir} on the ESP"),
+                )?;
+                made.push(dir);
+            }
+        }
+        run_command(
+            Command::new("mcopy")
+                .args(["-i", &fat, path_as_str(source)?])
+                .arg(format!("::{path}")),
+            &format!("copy {} to the ESP", source.display()),
+        )?;
+    }
+    file.set_len(end + GPT_BYTES).map_err(failed)?;
+    let esp = Partition {
+        name: "ESP",
+        kind: gpt::partition_types::EFI,
+        start,
+        end,
+        guid: None,
     };
-    write_gpt(image, block, &root)
+    write_gpt(image, 512, &[root_partition(start), esp])
 }
 
 /// An independent log volume, retained while the system disk is replaced.
@@ -410,7 +467,7 @@ pub(crate) fn journal_volume(image: &Path) -> Result<(), String> {
         end: GPT_BYTES + bytes,
         guid: None,
     };
-    write_gpt(image, 512, &part)?;
+    write_gpt(image, 512, &[part])?;
     make_filesystem(image, GPT_BYTES, bytes, &Tree::new(), &["-L", "journal"])?;
     Ok(())
 }
@@ -1112,13 +1169,13 @@ pub(crate) fn test_esp(image: &Path) -> Result<(), String> {
     write_gpt(
         image,
         512,
-        &Partition {
+        &[Partition {
             name: "Test ESP",
             kind: gpt::partition_types::EFI,
             start: GPT_BYTES,
             end: GPT_BYTES + bytes,
             guid: Some("ebecbf01-74dd-42c7-a22e-5d33bbe233af"),
-        },
+        }],
     )
 }
 

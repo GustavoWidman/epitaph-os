@@ -2,7 +2,8 @@
 # /init of the disk boot's initramfs. It loads the modules under
 # /lib/modules when the kernel takes modules, mounts the partition that
 # root= on the kernel's command line names read-write, and switches to it,
-# where /init is the runner, the manager or NixOS stage 2. The name is a device, or
+# where /init is the runner, the manager or NixOS stage 2, or to the NixOS
+# system that init= names, as NixOS's own initrd does. The name is a device, or
 # PARTUUID=, UUID= or LABEL= with the partition or filesystem identifier. A
 # step that fails aborts the disk suite in the result protocol of
 # docs/testing.md and powers off, so the boot fails at once with the reason.
@@ -40,9 +41,13 @@ if [ -e /proc/modules ]; then
 fi
 
 root=/dev/vda1
+init=
 for option in $(cat /proc/cmdline); do
     case $option in
+    # NixOS's own initrd has the name in an fstab.
+    root=fstab) ;;
     root=*) root=${option#root=} ;;
+    init=/nix/store/*/init) init=${option#init=} ;;
     esac
 done
 
@@ -58,7 +63,7 @@ mount -t tmpfs tmpfs /newroot/tmp || abort "cannot mount a tmpfs on /newroot/tmp
 
 # On a NixOS disk /init is a link. The usual stage 2 reads
 # /proc/cmdline first and skips all its early mounts if /proc/1 exists.
-if [ -L /newroot/init ]; then
+if [ -L /newroot/init ] || [ -n "$init" ]; then
     mkdir -p /dev/pts /dev/shm /run || abort "cannot make early mount points"
     mount -t devpts -o nosuid,noexec,mode=620,ptmxmode=0666,gid=3 devpts /dev/pts ||
         abort "cannot mount devpts"
@@ -75,6 +80,11 @@ if [ -L /newroot/init ]; then
 else
     # The test runner mounts devtmpfs, devpts and proc itself.
     umount /proc
+fi
+if [ -n "$init" ]; then
+    IN_NIXOS_SYSTEMD_STAGE1=true chroot /newroot "${init%/init}/prepare-root" ||
+        abort "cannot activate ${init%/init}"
+    exec switch_root /newroot "$init"
 fi
 # Absolute profile links only resolve after the switch.
 if [ -L /newroot/init ] && [ "$(readlink /newroot/init)" = /usr/lib/epitaph/init ]; then

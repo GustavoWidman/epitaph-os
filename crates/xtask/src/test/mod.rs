@@ -10,6 +10,7 @@ mod catalog;
 mod crash;
 mod expect;
 mod hang;
+mod installed;
 mod journal;
 mod net;
 mod profile;

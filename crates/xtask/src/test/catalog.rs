@@ -823,6 +823,8 @@ pub(crate) enum BootKind {
     Exception(ExceptionKind),
     /// Two boots of one disk with a kill between them.
     Crash(Crash),
+    /// A machine that boots NixOS and Epitaph in turn from its own disk.
+    Installed,
 }
 
 impl BootKind {
@@ -936,7 +938,7 @@ impl Boot<'_> {
         match self.kind {
             BootKind::Image(image) => image.disk_path(self.target).is_some(),
             BootKind::Exception(_) => false,
-            BootKind::Crash(_) => true,
+            BootKind::Crash(_) | BootKind::Installed => true,
         }
     }
 
@@ -945,6 +947,7 @@ impl Boot<'_> {
         match self.kind {
             BootKind::Image(image) => format!("boot::{}", image.as_str()),
             BootKind::Exception(kind) => format!("exception::{}", kind.as_str()),
+            BootKind::Installed => "boot::nixos-installed".to_string(),
             BootKind::Crash(crash) => {
                 let disk = match crash.disk {
                     DiskDevice::VirtioBlk => String::new(),
@@ -1261,6 +1264,20 @@ pub(crate) fn boots<'a>(
                 }));
             }
             if kernel == Kernel::Epitaph {
+                boots.push(Boot {
+                    kernel,
+                    target,
+                    accel,
+                    cpus: DEFAULT_CPUS,
+                    disk: DiskDevice::VirtioBlk,
+                    kind: BootKind::Installed,
+                    scripts: Vec::new(),
+                    expected: Vec::new(),
+                    only: Vec::new(),
+                    without: Vec::new(),
+                    shared: Vec::new(),
+                    variant: Variant::default(),
+                });
                 boots.extend(ExceptionKind::ALL.into_iter().map(|kind| Boot {
                     kernel,
                     target,

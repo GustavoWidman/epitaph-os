@@ -91,7 +91,7 @@ pub(crate) const DIRECTORIES: [(&str, u32); 15] = [
 /// The profile NixOS boots.
 const PROFILE: &str = "nix/var/nix/profiles/system";
 /// Where the image keeps what is not of the NixOS system.
-const PROGRAMS: &str = "usr/lib/epitaph";
+pub(crate) const PROGRAMS: &str = "usr/lib/epitaph";
 
 pub(crate) fn disk_path(target: Target, system: System) -> PathBuf {
     build_dir(target).join(format!("{}.img", system.suite()))

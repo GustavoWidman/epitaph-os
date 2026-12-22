@@ -848,6 +848,16 @@ cargo xtask bench user::bench_ip_programs --arch aarch64 --rounds 5
 
 The timing test runs only when named. It puts both endpoints in one group. Each sample sends and receives 8,000 32-byte datagrams on a connected socket (`udp`) and as many on an unconnected one (`send_to`). It transfers 32 MiB of TCP in 16 KiB writes, each read before the next. The three settings take turns going first over nine samples. Each boot reports median rates, nanoseconds per transfer and the median of the differences from the bare group within each sample. Separate loops report the packet and byte deltas of both hooks for UDP, one-way TCP and TCP request and reply, excluding TCP setup and close. The egress program's machine code size shows whether Linux compiled it. Run on an idle host.
 
+### The installed machine
+
+```sh
+nix develop -c cargo xtask test nixos-installed --kernel epitaph
+```
+
+`boot::nixos-installed` takes one machine, with systemd-boot, an ESP and an ext4 root, through [the life of an installation](installed.md) in 14 boots. NixOS installs Epitaph with `switch-to-configuration`, as `nixos-rebuild` does. Epitaph switches to a second generation, starts it and crashes once after it was confirmed. The journal then has to have the last lines before the crash. The same generation of NixOS starts from the menu of systemd-boot. Then come generations whose init exits, whose kernel panics and whose `multi-user.target` never comes, after each of which NixOS has to return. At the end systemd-boot cannot rename Epitaph's entry, as with firmware that cannot write to the ESP.
+
+`tests/nixos/installed.nix` has the generations and `tests/nixos/installed.sh` the steps, which run on both systems and check what started, what the other system left and what a switch changed. `crates/xtask/src/test/installed.rs` has the order of the boots. After each one the host checks the root with `e2fsck -fn`, on a copy whose journal was replayed if the boot crashed. The build also checks that a generation does not evaluate if its half for Epitaph does not.
+
 ### A server test
 
 A shell script `userspace/tests/server/<name>.sh` is the test `server::<name>`. `nixos/server.nix` adds to the system of the `nixos` boot what a server runs, with systemd and all that asks it for things over D-Bus: logind, oomd, resolvconf, dhcpcd, timesyncd, dbus-broker, PostgreSQL, Prometheus with its exporters and the Alertmanager, Loki, Vector, Tailscale, Docker and Podman. `server::failed` names every unit that did not start, with the end of its journal. The others each put a service to its use: `server::session` logs in over SSH and looks for the session and the user's own systemd, `server::metrics` asks Prometheus for what the node exporter read of the kernel, `server::logs` follows a line from the journal through Vector into Loki and back, `server::docker` and `server::podman` run, connect and stop containers, `server::coredump` has systemd-coredump keep the core of a program that crashes and say where that was, and `server::network` checks what dhcpcd made of DHCP and of a router's advertisement.

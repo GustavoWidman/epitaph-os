@@ -30,7 +30,7 @@ pub(crate) fn create_fat_image(image_path: &Path, content_bytes: u64) -> Result<
         end: esp_end,
         guid: None,
     };
-    write_gpt(image_path, 512, &esp)?;
+    write_gpt(image_path, 512, &[esp])?;
 
     let mtools_image = mtools_image_arg(image_path)?;
     run_command(

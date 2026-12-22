@@ -161,6 +161,7 @@ fn run_once(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
             return report;
         }
         BootKind::Crash(crash) => return super::crash::run(boot, crash, work_dir, log),
+        BootKind::Installed => return super::installed::run(boot, work_dir, log),
     };
     let _ = fs::write(log, &output);
     let elapsed = start.elapsed();
@@ -181,7 +182,7 @@ fn run_once(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
 /// A running QEMU, its console and stderr arriving on `rx`.
 pub(super) struct Session {
     pub(super) child: Child,
-    stdin: ChildStdin,
+    pub(super) stdin: ChildStdin,
     pub(super) rx: mpsc::Receiver<QemuOutput>,
     /// The machine's gdbstub, when it runs Epitaph.
     gdb: Option<GdbSocket>,
@@ -513,12 +514,6 @@ impl Session {
                 ]);
             }
         }
-        let gdb = (kernel == Kernel::Epitaph).then(GdbSocket::new);
-        if let Some(gdb) = &gdb {
-            command.args(gdb.args()?);
-        }
-        let monitor = Monitor::new();
-        command.args(monitor.args()?);
         if let Some(card) = card {
             command.args(card.args());
         }
@@ -528,6 +523,17 @@ impl Session {
         if matches!(boot.kind, BootKind::Image(Image::Scsi | Image::Net)) {
             command = behind_bridges(&command, boot.target);
         }
+        Self::launch(command, kernel)
+    }
+
+    /// Starts QEMU as `command` has it, for a machine that runs `kernel`.
+    pub(super) fn launch(mut command: Command, kernel: Kernel) -> Result<Self, String> {
+        let gdb = (kernel == Kernel::Epitaph).then(GdbSocket::new);
+        if let Some(gdb) = &gdb {
+            command.args(gdb.args()?);
+        }
+        let monitor = Monitor::new();
+        command.args(monitor.args()?);
         command
             .args(HEADLESS)
             .stdin(Stdio::piped())
