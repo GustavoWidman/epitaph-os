@@ -98,7 +98,7 @@ fn parts(kernel: Kernel, kind: BootKind) -> (KernelBuild, Initramfs) {
             | Image::ServerEpitaph,
         )
         | BootKind::Crash(_) => (KernelBuild::Default, Initramfs::Disk),
-        BootKind::Installed => unreachable!("its disk holds its kernels"),
+        BootKind::Installed(_) => unreachable!("its disk holds its kernels"),
         BootKind::Image(Image::Default) => (KernelBuild::Default, Initramfs::Default),
         BootKind::Exception(_) => (KernelBuild::Ktest, Initramfs::Default),
     }
@@ -168,7 +168,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
         let (installed, boots): (Vec<&Boot>, Vec<&Boot>) = boots
             .iter()
             .filter(|boot| boot.target == target)
-            .partition(|boot| boot.kind == BootKind::Installed);
+            .partition(|boot| matches!(boot.kind, BootKind::Installed(_)));
         if !installed.is_empty() {
             installed::build(target, flavor)?;
         }
@@ -186,7 +186,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
             boots.iter().any(|boot| match boot.kind {
                 BootKind::Image(image) => image.disk_path(target).as_ref() == Some(&disk),
                 BootKind::Crash(crash) => disk == crash.root.image_path(target),
-                BootKind::Exception(_) | BootKind::Installed => false,
+                BootKind::Exception(_) | BootKind::Installed(_) => false,
             })
         };
         if let Some(image) = Image::NixosLogin

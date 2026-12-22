@@ -1,11 +1,14 @@
 # The generations of the `nixos-installed` boot, a machine with systemd-boot.
 # `plain` is NixOS alone, `one` and `two` have Epitaph beside it. Epitaph
 # fails in each of the others in a way of its own, while NixOS starts from all
-# of them. The boots are in crates/xtask/src/test/installed.rs.
+# of them. `newer` and `hangs` have another release of Epitaph. The boots are in
+# crates/xtask/src/test/installed.rs.
 {
   target,
   # What `cargo xtask package` makes.
   package,
+  # The same with a kernel and a loader of other bytes.
+  release,
   # The directory of an `initrd` for Linux that mounts the root.
   initrd,
 }:
@@ -48,8 +51,12 @@ let
     };
 
     networking.hostName = "installed";
-    networking.useDHCP = false;
+    networking.usePredictableInterfaceNames = false;
+    networking.useDHCP = true;
     services.openssh.enable = true;
+    # The host asks for the greeting several times a second.
+    services.openssh.settings.PerSourcePenalties = false;
+    services.nginx.enable = true;
     documentation.enable = false;
     system.stateVersion = "26.05";
 
@@ -62,19 +69,24 @@ let
       unitConfig.DefaultDependencies = false;
       # The test itself switches.
       restartIfChanged = false;
-      serviceConfig.Type = "oneshot";
+      serviceConfig = {
+        Type = "oneshot";
+        StandardOutput = "journal+console";
+      };
       path = [
         config.nix.package.out
+        config.programs.ssh.package
         pkgs.coreutils
         pkgs.diffutils
         pkgs.gnugrep
         pkgs.iproute2
+        pkgs.iptables
+        pkgs.nftables
         pkgs.util-linux
         "/run/current-system/sw"
       ];
       script = ''
-        ${pkgs.runtimeShell} ${./installed.sh} 2>&1 | tee /dev/console
-        exit "''${PIPESTATUS[0]}"
+        exec ${pkgs.runtimeShell} ${./installed.sh}
       '';
     };
   };
@@ -104,22 +116,40 @@ let
     # It comes after the module's own checks.
     boot.epitaph.confirm = "touch /run/host-check";
   };
+  other = { lib, ... }: { boot.epitaph.package = lib.mkForce (builtins.storePath release); };
+  # Has the script stand in for the service manager.
+  init = pkgs: script: ''
+    ln -sfn ${pkgs.runCommandLocal "other-programs" { } ''
+      mkdir "$out"
+      ln -s ${pkgs.writeShellScript "init" script} "$out/init"
+    ''} "$out/epitaph-programs"
+  '';
+  # multi-user.target never comes.
+  waits = { lib, pkgs, ... }: {
+    imports = [ installed ];
+    boot.epitaph.deadline = lib.mkForce 30;
+    boot.epitaph.configuration.systemd.services.forever = {
+      requiredBy = [ "multi-user.target" ];
+      before = [ "multi-user.target" ];
+      serviceConfig = {
+        Type = "oneshot";
+        TimeoutStartSec = "infinity";
+        ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
+      };
+    };
+  };
 in
 rec {
   systems = host.linkFarm "nixos-installed" {
     plain = machine "plain" { };
     one = machine "one" installed;
     two = machine "two" installed;
+    newer = machine "newer" { imports = [ installed other ]; };
 
     # The service manager ends as soon as it starts.
     exits = machine "exits" ({ lib, pkgs, ... }: {
       imports = [ installed ];
-      boot.epitaph.configuration.system.systemBuilderCommands = lib.mkAfter ''
-        ln -sfn ${pkgs.runCommandLocal "exiting-programs" { } ''
-          mkdir "$out"
-          ln -s ${pkgs.writeShellScript "init" "exit 0"} "$out/init"
-        ''} "$out/epitaph-programs"
-      '';
+      boot.epitaph.configuration.system.systemBuilderCommands = lib.mkAfter (init pkgs "exit 0");
     });
 
     panics = machine "panics" {
@@ -132,19 +162,11 @@ rec {
       };
     };
 
-    # multi-user.target never comes.
-    waits = machine "waits" ({ lib, pkgs, ... }: {
-      imports = [ installed ];
+    waits = machine "waits" waits;
+    hangs = machine "hangs" ({ lib, pkgs, ... }: {
+      imports = [ installed other ];
       boot.epitaph.deadline = lib.mkForce 30;
-      boot.epitaph.configuration.systemd.services.forever = {
-        requiredBy = [ "multi-user.target" ];
-        before = [ "multi-user.target" ];
-        serviceConfig = {
-          Type = "oneshot";
-          TimeoutStartSec = "infinity";
-          ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
-        };
-      };
+      boot.epitaph.configuration.system.systemBuilderCommands = lib.mkAfter (init pkgs "while :; do :; done");
     });
   };
 
