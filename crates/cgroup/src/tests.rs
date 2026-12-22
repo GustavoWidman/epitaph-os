@@ -691,3 +691,94 @@ fn a_group_takes_so_many_programs() {
     assert_eq!(attach(64), Err(Errno::E2BIG));
     assert_eq!(Sharing::from_flags(3), Err(Errno::EINVAL));
 }
+
+#[test]
+fn a_link_holds_a_program_beside_others() {
+    let mut tree = tree();
+    let a = make(&mut tree, ROOT, "a");
+    let b = make(&mut tree, a, "b");
+    let [one, two] = [1, 2].map(filter);
+    let hook = Hook::Device;
+    let run = |tree: &Tree<Id>, id| -> Vec<u32> {
+        let all = tree.effective_filters(id, hook);
+        all.iter().map(|filter| filter.id).collect()
+    };
+    let several = Sharing::Several;
+    tree.attach_link(a, hook, one.clone(), 7, 0).unwrap();
+    tree.attach_link(a, hook, one.clone(), 8, 2).unwrap();
+    let late = tree.attach_link(a, hook, one.clone(), 9, 2);
+    assert_eq!(late, Err(Errno::ESTALE));
+    tree.attach_filter(a, hook, one.clone(), None, several, 0)
+        .unwrap();
+    assert_eq!(run(&tree, b), [1, 1, 1]);
+
+    // Only the link lets go of what it holds.
+    tree.detach_filter(a, hook, Some(&one), 0).unwrap();
+    let again = tree.detach_filter(a, hook, Some(&one), 0);
+    assert_eq!(again, Err(Errno::ENOENT));
+    tree.replace_link(a, hook, two.clone(), 7).unwrap();
+    assert_eq!(run(&tree, b), [2, 1]);
+    assert_eq!(tree.filters(a, hook).unwrap().sharing, several);
+    tree.detach_link(a, hook, 7).unwrap();
+    assert_eq!(tree.detach_link(a, hook, 7), Err(Errno::ENOENT));
+    let gone = tree.replace_link(a, hook, one.clone(), 7);
+    assert_eq!(gone, Err(Errno::ENOENT));
+    tree.detach_link(a, hook, 8).unwrap();
+    assert!(run(&tree, b).is_empty());
+
+    // A link shares, so it stays out where programs do not.
+    tree.attach_filter(a, hook, one.clone(), None, Sharing::Overridable, 0)
+        .unwrap();
+    let beside = tree.attach_link(a, hook, two.clone(), 9, 0);
+    assert_eq!(beside, Err(Errno::EPERM));
+    tree.attach_link(b, hook, two.clone(), 9, 0).unwrap();
+    assert_eq!(run(&tree, b), [2]);
+    tree.remove(a, b"b").unwrap();
+    assert_eq!(tree.detach_link(b, hook, 9), Err(Errno::ENODEV));
+}
+
+#[test]
+fn a_program_fits_the_hook_it_was_made_for() {
+    use bpf::socket::Kind;
+    let kinds = [
+        Kind::Create,
+        Kind::Release,
+        Kind::Bind4,
+        Kind::Bind6,
+        Kind::Connect4,
+        Kind::Connect6,
+        Kind::Send4,
+        Kind::Send6,
+    ];
+    let hooks = kinds.map(Hook::Socket).into_iter();
+    let hooks: Vec<Hook> = hooks
+        .chain([Hook::Ingress, Hook::Egress, Hook::Device])
+        .collect();
+    let allow = [[0xb7, 0, 0, 0, 1, 0, 0, 0], [0x95, 0, 0, 0, 0, 0, 0, 0]];
+    let allow = allow.map(bpf::device::Instruction::decode).to_vec();
+    let mut tree = tree();
+    for (nth, kind) in kinds.into_iter().enumerate() {
+        let program = bpf::socket::Program::check(allow.clone(), kind, |_| None).unwrap();
+        let program = Program::Socket(program);
+        for &hook in &hooks {
+            assert_eq!(program.fits(hook), hook == Hook::Socket(kind));
+        }
+        let filter = Arc::new(Filter {
+            id: nth as u32,
+            program,
+            name: [0; 16],
+            uid: 0,
+            loaded: 0,
+        });
+        let hook = Hook::Socket(kind);
+        tree.attach_filter(ROOT, hook, filter, None, Sharing::Alone, 0)
+            .unwrap();
+    }
+    // Each hook has a list of its own.
+    for hook in hooks {
+        let count = usize::from(matches!(hook, Hook::Socket(_)));
+        assert_eq!(tree.effective_filters(ROOT, hook).len(), count);
+    }
+    let unfit = bpf::socket::Program::check(allow, Kind::Filter, |_| None).unwrap();
+    assert!(!Program::Socket(unfit).fits(Hook::Socket(Kind::Filter)));
+}

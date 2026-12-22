@@ -5,6 +5,7 @@ mod maps;
 use alloc::{collections::BTreeMap, format, string::String, sync::Arc, sync::Weak, vec::Vec};
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use ::bpf::socket::Kind;
 use ::bpf::{
     device::{self, Instruction, Refused, MAX_INSTRUCTIONS},
     skb,
@@ -34,6 +35,11 @@ const PROG_QUERY: u32 = 16;
 const DEVICE_PROGRAM: u32 = 15;
 const TO_DEVICES: u32 = 6;
 const SKB_PROGRAM: u32 = 8;
+/// `BPF_PROG_TYPE_SOCKET_FILTER`, `BPF_PROG_TYPE_CGROUP_SOCK` and
+/// `BPF_PROG_TYPE_CGROUP_SOCK_ADDR`.
+const FILTER_PROGRAM: u32 = 1;
+const SOCKET_PROGRAM: u32 = 9;
+const ADDRESS_PROGRAM: u32 = 18;
 
 fn hook(kind: u32) -> Result<Hook> {
     match kind {
@@ -48,6 +54,11 @@ fn program_type(program: &Program) -> u32 {
     match program {
         Program::Packet(_) => SKB_PROGRAM,
         Program::Device(_) => DEVICE_PROGRAM,
+        Program::Socket(program) => match program.kind() {
+            Kind::Filter => FILTER_PROGRAM,
+            Kind::Create | Kind::Release => SOCKET_PROGRAM,
+            _ => ADDRESS_PROGRAM,
+        },
     }
 }
 

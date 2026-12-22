@@ -89,9 +89,7 @@ impl DatagramCache {
             return Some(true);
         }
         if self.0.as_ref().is_none_or(|d| {
-            d.stamp != stamp
-                || d.flow != *flow
-                || d.action.as_ref().is_some_and(|a| !a.valid())
+            d.stamp != stamp || d.flow != *flow || d.action.as_ref().is_some_and(|a| !a.valid())
         }) {
             self.resolve(chain, stamp, flow)?;
         }
@@ -247,12 +245,7 @@ impl PacketFilters {
     }
 
     #[inline]
-    pub fn send_udp(
-        &self,
-        cache: &mut DatagramCache,
-        flow: &Flow,
-        length: usize,
-    ) -> Option<bool> {
+    pub fn send_udp(&self, cache: &mut DatagramCache, flow: &Flow, length: usize) -> Option<bool> {
         cache.allows(&self.egress, flow, length)
     }
 
