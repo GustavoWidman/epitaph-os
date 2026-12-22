@@ -4,14 +4,7 @@
 //! Each keeps the bytes it has left in `x2`, so a data abort inside one
 //! resumes at a fixup that returns them with the faulting address.
 
-use core::arch::asm;
-
 use crate::uaccess::Copied;
-
-/// `ID_AA64MMFR1_EL1.PAN`.
-const MMFR1_PAN_SHIFT: u64 = 20;
-/// `SCTLR_EL1.SPAN`: when clear, an exception to EL1 sets `PSTATE.PAN`.
-const SCTLR_SPAN: u64 = 1 << 23;
 
 #[cfg(not(test))]
 core::arch::global_asm!(
@@ -115,31 +108,6 @@ unsafe extern "C" {
     fn aarch64_user_copy_from_bytes(dst: *mut u8, src: *const u8, len: usize) -> Copied;
     fn aarch64_user_copy_to(dst: *mut u8, src: *const u8, len: usize) -> Copied;
     fn aarch64_user_copy_to_bytes(dst: *mut u8, src: *const u8, len: usize) -> Copied;
-}
-
-/// Turns on PAN when the CPU has it, and has every exception to EL1 turn
-/// it back on. Runs on each CPU.
-pub(super) fn init_cpu() {
-    let mmfr1: u64;
-    unsafe {
-        asm!("mrs {}, id_aa64mmfr1_el1", out(reg) mmfr1, options(nomem, nostack, preserves_flags))
-    };
-    if (mmfr1 >> MMFR1_PAN_SHIFT) & 0xf == 0 {
-        return;
-    }
-    unsafe {
-        asm!(
-            "mrs {tmp}, sctlr_el1",
-            "bic {tmp}, {tmp}, {span}",
-            "msr sctlr_el1, {tmp}",
-            // msr pan, #1
-            ".inst 0xd500419f",
-            "isb",
-            tmp = out(reg) _,
-            span = in(reg) SCTLR_SPAN,
-            options(nostack, preserves_flags)
-        );
-    }
 }
 
 /// Copies `len` bytes from user memory at `src` to `dst`, 32 at a time.

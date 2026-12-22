@@ -21,6 +21,8 @@ use crate::{
 /// Debug exceptions of the kernel's own stay off.
 const MDSCR_SS: u64 = 1;
 const MDSCR_MDE: u64 = 1 << 15;
+/// Programs have no use of the channel to a debugger of the machine's.
+const MDSCR_TDCC: u64 = 1 << 12;
 /// The size of `NT_ARM_TLS`: the register, and one that only programs with
 /// SME have.
 const TLS_SIZE: usize = 16;
@@ -251,6 +253,7 @@ pub(super) fn init_cpu() {
 }
 
 fn write_mdscr(value: u64) {
+    let value = value | MDSCR_TDCC;
     // SAFETY: it only concerns user mode, as `KDE` stays clear.
     unsafe { asm!("msr mdscr_el1, {}", "isb", in(reg) value, options(nostack, preserves_flags)) };
 }

@@ -20,7 +20,12 @@ aarch64_secondary_start:
     msr ttbr1_el1, x2
     ldp x5, x2, [x0, #32]
     ldp x3, x4, [x0, #48]
-    isb
+    // TCR2_EL1, where the CPU has it, may have the tables mean something else.
+    mrs x6, S3_0_C0_C7_3
+    tst x6, #0xf
+    b.eq 1f
+    msr S3_0_C2_C0_3, xzr
+1:  isb
     tlbi vmalle1
     dsb nsh
     isb
