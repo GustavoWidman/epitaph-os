@@ -12,9 +12,11 @@ use std::os::unix::fs::{chroot, symlink, MetadataExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use unit::root::{verdict, Root, Verdict};
+use unit::root::{verdict, Extension, Root, Verdict};
 
 use crate::sys;
 
@@ -29,6 +31,9 @@ const PROGRAMS: &str = "usr/lib/epitaph";
 
 /// How long the device may take, as systemd waits for one.
 const PATIENCE: Duration = Duration::from_secs(90);
+
+/// The seconds until the kernel resets the machine.
+const TRIAL: &str = "/proc/sys/kernel/epitaph_trial";
 
 pub fn run() -> ! {
     let error = match start() {
@@ -149,11 +154,20 @@ fn events() -> io::Result<OwnedFd> {
 
 /// Runs e2fsck on the device while nothing has it mounted.
 fn check(arguments: &[&str], device: &str) -> Result<(), String> {
-    let status = Command::new(CHECKER)
+    let mut checker = Command::new(CHECKER)
         .args(arguments)
         .arg(device)
-        .status()
+        .spawn()
         .map_err(|error| format!("cannot run {CHECKER}: {error}"))?;
+    let process = checker.id();
+    let (ended, end) = channel();
+    let status = thread::scope(|scope| {
+        scope.spawn(move || extend(process, &end));
+        let status = checker.wait();
+        drop(ended);
+        status
+    })
+    .map_err(|error| format!("cannot wait for {CHECKER}: {error}"))?;
     match verdict(status.code()) {
         Verdict::Mount => Ok(()),
         Verdict::Restart => {
@@ -166,6 +180,32 @@ fn check(arguments: &[&str], device: &str) -> Result<(), String> {
             Err(format!("cannot restart: {}", io::Error::last_os_error()))
         }
         Verdict::Fail => Err(format!("e2fsck on {device} ended with {status}")),
+    }
+}
+
+/// Moves the deadline of the boot on while `process` works, until the other
+/// end of `end` goes. If the kernel does not say what it did, in
+/// `/proc/PID/io` or `/proc/PID/stat`, the deadline runs on.
+fn extend(process: u32, end: &Receiver<()>) {
+    let left = fs::read_to_string(TRIAL)
+        .ok()
+        .and_then(|left| left.trim().parse().ok());
+    let Some(mut extension) = left.and_then(Extension::new) else {
+        return;
+    };
+    let begin = Instant::now();
+    let read = |name| fs::read_to_string(format!("/proc/{process}/{name}"));
+    while end.recv_timeout(Duration::from_secs(1)) == Err(RecvTimeoutError::Timeout) {
+        // Its calls that read and write, and its CPU time.
+        let (Ok(io), Ok(stat)) = (read("io"), read("stat")) else {
+            continue;
+        };
+        if let Some(seconds) = extension.renew(io + &stat, begin.elapsed()) {
+            if let Err(error) = fs::write(TRIAL, seconds.to_string()) {
+                say(4, &format!("cannot extend the deadline: {error}"));
+                return;
+            }
+        }
     }
 }
 

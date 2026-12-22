@@ -132,7 +132,7 @@ The second command cancels a first boot of Epitaph that has not happened yet. A 
 
 ## Root filesystem
 
-The initramfs has two programs, Epitaph's init under the name `epitaph-root` and the generation's e2fsck. The first waits for the uevent of the device that `fileSystems."/"` names, for at most 90 seconds, and runs e2fsck as NixOS's initrd does. If that corrects errors that need a restart, or leaves some, the boot fails. Then it mounts the root with the configured options and starts the service manager of the generation. It writes to the kernel's log how long it took.
+The initramfs has two programs, Epitaph's init under the name `epitaph-root` and the generation's e2fsck. The first waits for the uevent of the device that `fileSystems."/"` names, for at most 90 seconds, and runs e2fsck as NixOS's initrd does. While e2fsck reads, writes or computes, the deadline of the boot stands still, for an hour at most, so a large disk that has to be checked is not reset halfway. If e2fsck corrects errors that need a restart, or leaves some, the boot fails. Then it mounts the root with the configured options and starts the service manager of the generation. It writes to the kernel's log how long it took.
 
 The service manager mounts the other filesystems, `/boot` among them, from `/etc/fstab`.
 

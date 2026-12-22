@@ -1,7 +1,9 @@
 //! The root filesystem of an installed machine.
 
+use std::time::Duration;
 use unit::mount::READ_ONLY;
-use unit::root::{verdict, Root, Verdict};
+
+use unit::root::{verdict, Extension, Root, Verdict};
 
 const SYSTEM: &str = "epitaph.system=/nix/store/x-system";
 
@@ -57,6 +59,23 @@ fn policy_of_the_check() {
     assert_eq!(check("fsck.mode=force"), Some(vec!["-p", "-f"]));
     assert_eq!(check("fsck.repair=yes"), Some(vec!["-y"]));
     assert_eq!(check("fsck.repair=no"), Some(vec!["-n"]));
+}
+
+#[test]
+fn the_deadline_waits_for_a_check_that_gets_on() {
+    assert!(Extension::new(0).is_none());
+    let mut extension = Extension::new(290).unwrap();
+    let mut renew =
+        |work: &str, seconds| extension.renew(work.to_string(), Duration::from_secs(seconds));
+    assert_eq!(renew("syscr: 5", 1), Some(290));
+    assert_eq!(renew("syscr: 6", 2), Some(290));
+    // The disk does not answer.
+    assert_eq!(renew("syscr: 6", 3), None);
+    assert_eq!(renew("syscr: 6", 200), None);
+    assert_eq!(renew("syscr: 7", 201), Some(290));
+    // It turns in a circle.
+    assert_eq!(renew("syscr: 900", 3599), Some(290));
+    assert_eq!(renew("syscr: 901", 3600), None);
 }
 
 #[test]
