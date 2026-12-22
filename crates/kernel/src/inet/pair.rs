@@ -19,6 +19,7 @@ use alloc::{
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use net::{tcp::Seq, Bytes};
+use order::store_first;
 use spin::Once;
 
 use super::tcp::TcpSocket;
@@ -234,7 +235,7 @@ impl End {
     /// then.
     pub fn call_below(&self, unread: usize) {
         let call = &self.outward().reader.0.call_below;
-        call.store(unread.max(1), Ordering::SeqCst);
+        store_first(call, unread.max(1));
     }
 
     /// Has the other end tell its window in a segment when its program reads,
@@ -242,7 +243,7 @@ impl End {
     /// read before.
     pub fn goes_by_segments(&self) {
         let call = &self.outward().reader.0.call_below;
-        call.store(SEGMENTS, Ordering::SeqCst);
+        store_first(call, SEGMENTS);
     }
 
     /// Gives the other end its next bytes, which come back if it takes no more.
@@ -298,7 +299,7 @@ impl End {
     #[inline]
     pub fn read_to(&self, next: Seq, unread: usize) -> Wish {
         let reader = &self.inward().reader.0;
-        reader.next.store(next.0, Ordering::SeqCst);
+        store_first(&reader.next, next.0);
         let call = reader.call_below.load(Ordering::SeqCst);
         if call == 0 || unread >= call {
             return Wish::Nothing;
