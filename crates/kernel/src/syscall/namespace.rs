@@ -107,7 +107,10 @@ pub fn setns(fd: i32, kinds: u64) -> Result {
     };
     let current = current();
     let thread = current.thread();
-    let mut cred = thread.cred();
+    // What the thread may do is up to who it is now, also in a user namespace
+    // that it goes into with the same call.
+    let own = thread.cred();
+    let mut cred = own.clone();
     let mut new = (*thread.namespaces()).clone();
     let mut root = None;
     let mut time = None;
@@ -117,11 +120,11 @@ pub fn setns(fd: i32, kinds: u64) -> Result {
                 if cred.user_ns == ns || !process::is_alone() || process::shares_fs(thread) {
                     return Err(Errno::EINVAL);
                 }
-                cred = Arc::new(cred.join_user_ns(&ns)?);
+                cred = Arc::new(own.join_user_ns(&ns)?);
             }
             Namespace::Mount(mounts) => {
-                may_enter(&cred, mounts.owner())?;
-                cred.require_here(Capability::SysChroot)?;
+                may_enter(&own, &cred.user_ns, mounts.owner())?;
+                own.require_in(&cred.user_ns, Capability::SysChroot)?;
                 if process::shares_fs(thread) {
                     return Err(Errno::EINVAL);
                 }
@@ -130,26 +133,26 @@ pub fn setns(fd: i32, kinds: u64) -> Result {
             }
             // For its children: a process stays in the one it was made in.
             Namespace::Pid(ns) => {
-                may_enter(&cred, ns.owner())?;
+                may_enter(&own, &cred.user_ns, ns.owner())?;
                 if !ns.is_within(current.process().pid_ns()) {
                     return Err(Errno::EINVAL);
                 }
                 new.pids = ns;
             }
             Namespace::Uts(ns) => {
-                may_enter(&cred, &ns.origin.owner)?;
+                may_enter(&own, &cred.user_ns, &ns.origin.owner)?;
                 new.uts = ns;
             }
             Namespace::Ipc(ns) => {
-                may_enter(&cred, &ns.origin.owner)?;
+                may_enter(&own, &cred.user_ns, &ns.origin.owner)?;
                 new.ipc = ns;
             }
             Namespace::Cgroup(ns) => {
-                may_enter(&cred, &ns.origin.owner)?;
+                may_enter(&own, &cred.user_ns, &ns.origin.owner)?;
                 new.cgroup = ns;
             }
             Namespace::Net(ns) => {
-                may_enter(&cred, &ns.origin.owner)?;
+                may_enter(&own, &cred.user_ns, &ns.origin.owner)?;
                 new.net = ns;
             }
             Namespace::Time(ns) => {
@@ -157,7 +160,7 @@ pub fn setns(fd: i32, kinds: u64) -> Result {
                 if !process::is_alone() {
                     return Err(Errno::EUSERS);
                 }
-                may_enter(&cred, &ns.origin.owner)?;
+                may_enter(&own, &cred.user_ns, &ns.origin.owner)?;
                 time = Some(ns);
             }
         }
@@ -180,11 +183,11 @@ pub fn setns(fd: i32, kinds: u64) -> Result {
     Ok(0)
 }
 
-/// `EPERM` unless `cred` has `CAP_SYS_ADMIN` over what `owner` owns and in
-/// its own user namespace.
-fn may_enter(cred: &Cred, owner: &UserNs) -> Result<()> {
+/// `EPERM` unless a thread with `cred` that is to be in `joined` has
+/// `CAP_SYS_ADMIN` over that and over what `owner` owns.
+fn may_enter(cred: &Cred, joined: &UserNs, owner: &UserNs) -> Result<()> {
     cred.require_in(owner, Capability::SysAdmin)?;
-    cred.require_here(Capability::SysAdmin)
+    cred.require_in(joined, Capability::SysAdmin)
 }
 
 fn type_bit(kind: cred::NsKind) -> u32 {

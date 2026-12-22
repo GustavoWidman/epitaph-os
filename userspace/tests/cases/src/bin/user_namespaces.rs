@@ -9,8 +9,8 @@ use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use cases::identity::{
-    all_caps, become_user, become_user_with, expect, install, isolated, report_if_asked, run,
-    Identity,
+    all_caps, become_user, become_user_with, cap, expect, install, isolated, report_if_asked, run,
+    Identity, CAP_SYS_CHROOT, GROUP, USER,
 };
 use cases::namespaces::*;
 use cases::raw::*;
@@ -463,6 +463,40 @@ fn together() {
     });
 }
 
+/// One call goes into a user namespace and into others that belong to the
+/// host, for who has the right to both where it comes from.
+fn together_with_the_hosts() {
+    let (ours, theirs) = turns();
+    let child = sys::spawn(|| {
+        must(unshare(CLONE_NEWNS | CLONE_NEWUTS), "unshare");
+        must(unshare(CLONE_NEWUSER), "unshare");
+        theirs.pass();
+        0
+    });
+    ours.take();
+    let process = child.to_string();
+    must(put(&process, "uid_map", "0 0 1"), "uid_map");
+    let pidfd = must(call(Sys::pidfd_open, [child as u64, 0]), "pidfd_open");
+    let enter = |kinds| call(Sys::setns, [pidfd, kinds]);
+    let kinds = CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWUTS;
+    isolated(|| {
+        must(enter(kinds), "setns");
+        for kind in ["user", "mnt", "uts"] {
+            expect(namespace("self", kind), namespace(&process, kind), kind);
+        }
+    });
+    // What it is to be inside does not count. The owner of a user namespace
+    // may do everything in it, so this is another user.
+    isolated(|| {
+        let kept = all_caps() & !cap(CAP_SYS_CHROOT);
+        become_user_with(USER, GROUP, &[], kept);
+        expect(enter(kinds), Err(EPERM), "without CAP_SYS_CHROOT");
+        must(enter(CLONE_NEWUSER | CLONE_NEWUTS), "without the mounts");
+    });
+    ours.give();
+    expect(sys::wait(child), 0, "the child");
+}
+
 /// A namespace is for a process of one thread that has its places to
 /// itself.
 fn refused() {
@@ -589,6 +623,7 @@ fn main() {
     mapped();
     nested();
     together();
+    together_with_the_hosts();
     refused();
     limits();
     must(umount(HERE, MNT_DETACH), "umount");
