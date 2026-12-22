@@ -827,6 +827,40 @@ fn a_timer_counts_from_its_last_try_if_the_unit_never_ran() {
 }
 
 #[test]
+fn a_timer_without_a_span_does_not_start_its_unit_in_a_loop() {
+    let service = "[Unit]\nDefaultDependencies=no\nConditionPathExists=/x\n\
+                   StartLimitIntervalSec=10\nStartLimitBurst=5\n\
+                   [Service]\nType=oneshot\nExecStart=/true";
+    for base in ["OnUnitActiveSec", "OnUnitInactiveSec"] {
+        let timer = format!("[Unit]\nDefaultDependencies=no\n[Timer]\nOnActiveSec=5\n{base}=0");
+        let units = [("a.timer", timer.as_str()), ("a.service", service)];
+        let mut world = World::new(&units);
+        world.start("a.timer");
+        // It starts again at once until that is too often, and then waits.
+        world.pass(5.0);
+        assert_eq!(world.started.len(), 5, "{base}");
+        let said = world.log.len();
+        world.pass(5.0);
+        assert_eq!(world.started.len(), 5, "{base}");
+        assert!(world.log.len() - said <= 20, "{base}: {:?}", world.log);
+        assert_eq!(world.state("a.timer"), "active (waiting)");
+        // The limit no longer counts the first starts.
+        world.pass(6.0);
+        assert_eq!(world.started.len(), 10, "{base}");
+
+        // A condition that does not hold is looked at once a second.
+        let mut world = World::new(&units);
+        world.holds = false;
+        world.start("a.timer");
+        world.pass(7.0);
+        assert!(world.started.is_empty());
+        world.holds = true;
+        world.pass(1.0);
+        assert!(!world.started.is_empty(), "{base}");
+    }
+}
+
+#[test]
 fn a_connection_whose_instance_does_not_start_is_closed() {
     let service = DAEMON.replace("[Service]", "ConditionPathExists=/x\n[Service]");
     let mut world = World::new(&[
