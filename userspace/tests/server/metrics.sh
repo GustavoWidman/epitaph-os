@@ -31,7 +31,11 @@ is 'node_disk_writes_completed_total{device="vda"} > bool 0' 1 || failed=1
 is 'node_network_up{device=~"en.*|eth0"}' 1 || failed=1
 is 'node_systemd_unit_state{name="nginx.service", state="active"}' 1 || failed=1
 is 'count(count by (cpu) (node_cpu_seconds_total))' "$(nproc)" || failed=1
-is 'count(node_cpu_online == 1) > bool 0' 1 || failed=1
+# The exporter shows no CPU's state when cpu0 has no file for it, as on x86.
+cpus=/sys/devices/system/cpu
+online='0 series'
+[ ! -e $cpus/cpu0/online ] || online=$(cat $cpus/cpu[0-9]*/online | grep -cx 1)
+is 'count(node_cpu_online == 1)' "$online" || failed=1
 is 'node_network_carrier_changes_total{device="lo"}' 0 || failed=1
 is 'node_forks_total > bool node_processes_pids' 1 || failed=1
 is 'node_filefd_allocated > bool 0' 1 || failed=1
