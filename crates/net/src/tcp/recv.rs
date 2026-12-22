@@ -5,6 +5,7 @@ use alloc::{collections::VecDeque, vec::Vec};
 
 use super::seq::Seq;
 use crate::bytes::{Bytes, Payload};
+use buffer::Buffer;
 
 /// The most out-of-order pieces kept; past it, new ones are dropped, so
 /// tiny segments cannot pin more bookkeeping than data.
@@ -17,6 +18,11 @@ const MAX_AHEAD: usize = 512;
 const COALESCE: usize = 512;
 /// The room of a buffer that gathers short pieces.
 const GATHER: usize = 4096;
+/// About what a piece takes besides its buffer.
+const PIECE: usize = 64;
+/// Once the pieces keep more than they may, one is copied if its buffer is more
+/// than this many times as long.
+const WASTE: usize = 2;
 
 #[derive(Default)]
 pub struct ReceiveQueue {
@@ -25,13 +31,51 @@ pub struct ReceiveQueue {
     /// Pieces past the next expected byte, by sequence, disjoint.
     ahead: VecDeque<(Seq, Bytes)>,
     ahead_len: usize,
+    /// The memory that the pieces keep, more than their bytes: each has the
+    /// whole buffer that its packet came in.
+    ready_kept: usize,
+    ahead_kept: usize,
+    /// How much they may keep before short ones are copied, if there is a limit.
+    limit: Option<usize>,
     dropped: bool,
     /// Where the latest out-of-order piece started, for the first SACK
     /// block.
     latest: Option<Seq>,
 }
 
+/// What `piece` adds to the memory that is kept, between two others. Those in
+/// the same buffer keep it once, as far as they are next to each other.
+fn kept(before: Option<&Bytes>, piece: &Bytes, after: Option<&Bytes>) -> usize {
+    let shares = |other: Option<&Bytes>| other.is_some_and(|other| other.shares_with(piece));
+    match shares(before) || shares(after) {
+        true => PIECE,
+        false => PIECE + piece.capacity(),
+    }
+}
+
 impl ReceiveQueue {
+    /// Lets the pieces keep `limit` bytes of memory, about: past it, a piece
+    /// that would keep much more than its bytes is copied out of its buffer.
+    pub fn limit(&mut self, limit: usize) {
+        self.limit = Some(limit);
+    }
+
+    /// The memory that the pieces keep.
+    fn kept(&self) -> usize {
+        self.ready_kept + self.ahead_kept
+    }
+
+    /// Whether there is no room to keep `more`.
+    fn is_past(&self, more: usize) -> bool {
+        self.limit.is_some_and(|limit| self.kept() + more > limit)
+    }
+
+    /// Whether `piece` would keep memory that there is no room for.
+    fn is_wasteful(&self, piece: &Bytes) -> bool {
+        let capacity = piece.capacity();
+        capacity > WASTE * piece.len() && self.is_past(capacity)
+    }
+
     /// Bytes ready for the program.
     pub fn ready(&self) -> usize {
         self.ready_len
@@ -78,6 +122,8 @@ impl ReceiveQueue {
             }
             let (start, mut piece) = self.ahead.pop_front().expect("a front");
             self.ahead_len -= piece.len();
+            let next_piece = self.ahead.front().map(|(_, piece)| piece);
+            self.ahead_kept -= kept(None, &piece, next_piece);
             let overlap = expected.since(start);
             if overlap >= piece.len() {
                 continue;
@@ -100,6 +146,7 @@ impl ReceiveQueue {
 
     fn push_ready(&mut self, mut piece: Bytes) {
         self.ready_len += piece.len();
+        let mut gathers = false;
         if piece.len() <= COALESCE {
             if let Some(last) = self.ready.back_mut() {
                 let short = last.len() <= COALESCE;
@@ -109,12 +156,24 @@ impl ReceiveQueue {
                 }
                 piece.advance(taken);
                 if short {
-                    let mut gather = Vec::with_capacity(GATHER);
+                    gathers = true;
+                    let room = if self.is_past(GATHER) {
+                        COALESCE
+                    } else {
+                        GATHER
+                    };
+                    let mut gather = Vec::with_capacity(room);
                     gather.extend_from_slice(piece.as_slice());
                     piece = Bytes::from_vec(gather);
                 }
             }
         }
+        if !gathers && self.is_wasteful(&piece) {
+            if let Some(copy) = copied(&piece) {
+                piece = copy;
+            }
+        }
+        self.ready_kept += kept(self.ready.back(), &piece, None);
         self.ready.push_back(piece);
     }
 
@@ -137,8 +196,19 @@ impl ReceiveQueue {
                         self.dropped = true;
                         return;
                     }
-                    let part = piece.slice(cursor.since(start)..gap_end.since(start));
+                    let mut part = piece.slice(cursor.since(start)..gap_end.since(start));
+                    if self.is_wasteful(&part) {
+                        // The peer sends again what there is no memory for.
+                        let Some(copy) = copied(&part) else {
+                            self.dropped = true;
+                            return;
+                        };
+                        part = copy;
+                    }
                     self.ahead_len += part.len();
+                    let held = |index: usize| self.ahead.get(index).map(|(_, piece)| piece);
+                    let before = index.checked_sub(1).and_then(held);
+                    self.ahead_kept += kept(before, &part, held(index));
                     self.ahead.insert(index, (cursor, part));
                     index += 1;
                     cursor = gap_end;
@@ -156,6 +226,7 @@ impl ReceiveQueue {
         if front.len() <= max {
             let piece = self.ready.pop_front().expect("a front");
             self.ready_len -= piece.len();
+            self.ready_kept -= kept(None, &piece, self.ready.front());
             return Some(piece);
         }
         let piece = front.slice(0..max);
@@ -167,6 +238,7 @@ impl ReceiveQueue {
     /// Puts back what [`Self::take`] returned last.
     pub fn put_back(&mut self, piece: Bytes) {
         self.ready_len += piece.len();
+        self.ready_kept += kept(None, &piece, self.ready.front());
         self.ready.push_front(piece);
     }
 
@@ -190,6 +262,7 @@ impl ReceiveQueue {
         let dropped = self.ready_len;
         self.ready.clear();
         self.ready_len = 0;
+        self.ready_kept = 0;
         dropped
     }
 
@@ -235,6 +308,13 @@ impl ReceiveQueue {
             Some((*start, end))
         })
     }
+}
+
+/// `piece` in a buffer of its own, `None` if there is no memory for it.
+fn copied(piece: &Bytes) -> Option<Bytes> {
+    let mut copy = Buffer::try_new(piece.len())?;
+    copy.extend(piece);
+    Some(copy.freeze())
 }
 
 #[cfg(test)]
@@ -292,6 +372,134 @@ mod tests {
         assert_eq!(queue.ready(), data.len());
         assert!(queue.ready.len() <= 2 + 2 * data.len() / GATHER);
         assert_eq!(drain(&mut queue), data);
+    }
+
+    /// `data` as it comes in a packet, in a buffer of `capacity`.
+    fn received(data: &[u8], capacity: usize) -> Payload {
+        let mut buffer = Vec::with_capacity(capacity);
+        buffer.extend_from_slice(&[0; 54]);
+        buffer.extend_from_slice(data);
+        let end = buffer.len();
+        Payload::from_bytes(Bytes::from_vec(buffer).slice(54..end))
+    }
+
+    /// The memory of the buffers that `queue` has pieces of.
+    fn memory(queue: &ReceiveQueue) -> usize {
+        let ahead = queue.ahead.iter().map(|(_, piece)| piece);
+        let mut buffers: Vec<&Bytes> = Vec::new();
+        for piece in queue.ready.iter().chain(ahead) {
+            if !buffers.iter().any(|other| other.shares_with(piece)) {
+                buffers.push(piece);
+            }
+        }
+        buffers.iter().map(|piece| piece.capacity()).sum()
+    }
+
+    const LIMIT: usize = 256 << 10;
+
+    #[test]
+    fn short_pieces_ahead_keep_little() {
+        for capacity in [2048, 65536] {
+            let mut queue = ReceiveQueue::default();
+            queue.limit(LIMIT);
+            for at in 0..1000 {
+                queue.insert(Seq(0), Seq(1 + 2 * at), received(b"x", capacity));
+            }
+            assert_eq!(queue.held(), MAX_AHEAD);
+            assert!(memory(&queue) <= LIMIT + MAX_AHEAD, "{}", memory(&queue));
+        }
+    }
+
+    #[test]
+    fn short_pieces_in_order_keep_little() {
+        let mut queue = ReceiveQueue::default();
+        queue.limit(LIMIT);
+        let data = [7; COALESCE + 1];
+        for at in 0..LIMIT / data.len() {
+            let at = Seq((at * data.len()) as u32);
+            queue.insert(at, at, received(&data, 65536));
+        }
+        let most = LIMIT + queue.held();
+        assert!(memory(&queue) <= most, "{}", memory(&queue));
+    }
+
+    #[test]
+    fn gathered_pieces_keep_little() {
+        let mut queue = ReceiveQueue::default();
+        queue.limit(LIMIT);
+        let mut at = Seq(0);
+        while queue.held() < LIMIT {
+            for length in [1, 1, COALESCE + 1] {
+                at = at + queue.insert(at, at, received(&[7; COALESCE + 1][..length], 65536));
+            }
+        }
+        let most = LIMIT + 2 * queue.held();
+        assert!(memory(&queue) <= most, "{}", memory(&queue));
+    }
+
+    #[test]
+    fn full_segments_stay_where_they_are() {
+        let mut queue = ReceiveQueue::default();
+        queue.limit(LIMIT);
+        let data = [7; 1448];
+        for at in 0..LIMIT / data.len() {
+            let packet = received(&data, 2048);
+            let whole = packet.pieces()[0].clone();
+            let at = Seq((at * data.len()) as u32);
+            queue.insert(at, at, packet);
+            assert!(queue.ready.back().unwrap().shares_with(&whole));
+        }
+    }
+
+    /// The memory that `queue` counts, from the start.
+    fn counted(queue: &ReceiveQueue) -> usize {
+        fn all<'a>(pieces: impl Iterator<Item = &'a Bytes>) -> usize {
+            let mut last = None;
+            pieces
+                .map(|piece| kept(last.replace(piece), piece, None))
+                .sum()
+        }
+        all(queue.ready.iter()) + all(queue.ahead.iter().map(|(_, piece)| piece))
+    }
+
+    #[test]
+    fn counts_what_it_keeps() {
+        let mut state = 1u32;
+        let mut random = |below: usize| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as usize % below
+        };
+        let data: Vec<u8> = (0..60_000).map(|n| (n % 251) as u8).collect();
+        for limit in [0, 20_000, usize::MAX / 2] {
+            let mut queue = ReceiveQueue::default();
+            queue.limit(limit);
+            let (mut next, mut read) = (0, 0);
+            while read < data.len() {
+                let ahead = [0, 0, random(9000)][random(3)];
+                let start = (next + ahead).min(data.len());
+                let end = (start + 1 + random(3000)).min(data.len());
+                let packet = received(&data[start..end], end - start + 54 + random(9000));
+                // Two pieces of one buffer.
+                let half = (end - start) / 2;
+                let mut parts = Payload::new();
+                if let Some(whole) = packet.pieces().first() {
+                    parts.push(whole.slice(0..half));
+                    parts.push(whole.slice(half..whole.len()));
+                }
+                next += queue.insert(Seq(next as u32), Seq(start as u32), parts);
+                assert_eq!(queue.kept(), counted(&queue));
+                if let Some(piece) = queue.take(1 + random(4000)) {
+                    if random(4) == 0 {
+                        queue.put_back(piece);
+                    } else {
+                        assert_eq!(*piece, data[read..read + piece.len()]);
+                        read += piece.len();
+                    }
+                }
+                assert_eq!(queue.kept(), counted(&queue));
+            }
+            assert_eq!(queue.kept(), 0);
+        }
     }
 
     #[test]

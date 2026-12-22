@@ -255,11 +255,23 @@ impl Bytes {
         self.buffer.is_some_and(|buffer| shares(buffer) == 1)
     }
 
-    /// How many bytes fit behind these in the buffer.
-    fn room(&self) -> usize {
+    /// The size of the whole buffer, which these keep however few they are.
+    #[inline]
+    pub fn capacity(&self) -> usize {
         // SAFETY: a share keeps the buffer.
         let capacity = |buffer: NonNull<Header>| unsafe { buffer.as_ref().capacity };
-        ((self.buffer.map_or(0, capacity) & !OF_BLOCK) - self.end) as usize
+        (self.buffer.map_or(0, capacity) & !OF_BLOCK) as usize
+    }
+
+    /// Whether these and `other` are in the same buffer.
+    #[inline]
+    pub fn shares_with(&self, other: &Bytes) -> bool {
+        self.buffer.is_some() && self.buffer == other.buffer
+    }
+
+    /// How many bytes fit behind these in the buffer.
+    fn room(&self) -> usize {
+        self.capacity() - self.end as usize
     }
 
     /// Appends as many bytes of `data` in place as the buffer has room for, if
@@ -469,6 +481,17 @@ mod tests {
         }
         assert_eq!(buffer.room(), 0);
         buffer.freeze()
+    }
+
+    #[test]
+    fn slices_keep_the_whole() {
+        let whole = Bytes::copy_from(&data(5000));
+        let slice = whole.slice(10..11);
+        assert_eq!(slice.capacity(), 5000);
+        assert!(slice.shares_with(&whole));
+        assert!(!slice.shares_with(&Bytes::copy_from(&whole)));
+        assert_eq!(Bytes::default().capacity(), 0);
+        assert!(!Bytes::default().shares_with(&Bytes::default()));
     }
 
     #[test]
