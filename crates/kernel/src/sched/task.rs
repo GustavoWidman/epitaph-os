@@ -318,10 +318,9 @@ impl Task {
         self.state.store(state as u8, Ordering::Release);
     }
 
-    /// Sets the state with a full barrier, so loads after it cannot pass
-    /// it.
+    /// Sets the state before the loads that come after it.
     pub(super) fn set_state_fenced(&self, state: State) {
-        self.state.swap(state as u8, Ordering::SeqCst);
+        store_first(&self.state, state as u8);
     }
 
     /// Counts a switch away from the task, which `waits` or not.
