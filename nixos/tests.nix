@@ -478,9 +478,9 @@ in
     };
   };
 
-  # A login on the serial line hangs it up first, and Linux then drops what
-  # the line has yet to send, which may be a result of the tests.
-  systemd.services."serial-getty@".serviceConfig.TTYVHangup = false;
+  # A login on the serial line drops what the line has yet to send, which may
+  # be a result of the tests.
+  systemd.services."serial-getty@".unitConfig.ConditionPathExists = "!/tests";
 
   # Says when nginx takes connections, in time since the kernel started.
   systemd.services.listening = {
