@@ -9,6 +9,8 @@
 //!   starts with `/`, a Unix socket, sends the text, and prints the answer.
 //! - `peer keep` counts its starts in a file that the manager holds for it
 //!   from one to the next.
+//! - `peer look <path>` looks for the path until it is ended, and says so
+//!   each time it may not.
 //! - `peer bus <unit> <masked>` drives the manager over its private socket.
 
 mod bus;
@@ -71,6 +73,7 @@ fn main() -> ExitCode {
         ["last"] => crowd::last(),
         ["asks"] => crowd::asks(),
         ["store", who] => crowd::store(who),
+        ["look", path] => look(path),
         _ => Err(io::Error::other(
             "usage: peer answer | room | ask | keep | bus",
         )),
@@ -294,6 +297,16 @@ fn send_fd(socket: &impl AsRawFd, bytes: &[u8], fd: RawFd) -> io::Result<()> {
     match unsafe { sendmsg(socket.as_raw_fd(), &message, 0) } {
         ..0 => Err(io::Error::last_os_error()),
         _ => Ok(()),
+    }
+}
+
+fn look(path: &str) -> io::Result<()> {
+    println!("looks");
+    loop {
+        match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => println!("{error}"),
+            _ => {}
+        }
     }
 }
 
