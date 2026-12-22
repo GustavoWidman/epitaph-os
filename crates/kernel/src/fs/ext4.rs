@@ -3768,6 +3768,10 @@ impl Inode for Node {
         Ok((written, end))
     }
 
+    fn may_not_wait(&self) -> bool {
+        true
+    }
+
     fn direct_alignment(&self) -> Option<u64> {
         self.data().ok()?;
         Some(u64::from(self.shared.device.disk.logical()))

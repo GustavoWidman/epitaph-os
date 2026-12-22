@@ -764,6 +764,12 @@ pub trait Inode: Any + Send + Sync {
         Err(Errno::EINVAL)
     }
 
+    /// Whether a read or write of this regular file can be told to fail
+    /// rather than wait, as `RWF_NOWAIT` does.
+    fn may_not_wait(&self) -> bool {
+        false
+    }
+
     /// The alignment `O_DIRECT` I/O on this file needs of its offsets,
     /// lengths and user buffers, when the file reads and writes its disk
     /// directly; `None` when `O_DIRECT` goes through the page cache.
