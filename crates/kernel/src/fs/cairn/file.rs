@@ -13,7 +13,7 @@ use super::{
     disk::Disk,
     node::Node,
     report,
-    volume::ROUNDS,
+    volume::Rounds,
     PAGE,
 };
 use crate::{
@@ -538,10 +538,10 @@ impl Node {
         }
         make_room((range.end - range.start) as usize);
         let mut first = Lookup::Absent;
-        let mut rounds = 0;
+        let (mut rounds, mut is_last) = (Rounds::default(), false);
         let loaded = loop {
             let mut batch = Batch::new(&self.shared.device);
-            let loaded = if rounds == ROUNDS {
+            let loaded = if is_last {
                 let mut volume = self.shared.volume.write_at_last();
                 loop {
                     let loaded = self.load_with(&volume, &mut batch, range.clone(), &mut first);
@@ -566,7 +566,10 @@ impl Node {
                 Ok(None) => break Ok(()),
                 Err(err) => break Err(err),
             };
-            rounds += 1;
+            is_last = !rounds.go_on(&absent);
+            if is_last {
+                continue;
+            }
             // The pages before it are there or on their way. Who must not wait
             // for a page waits for this: if it only failed, nobody would have
             // the disk read the leaf, and it would fail each time.

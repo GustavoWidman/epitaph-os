@@ -175,8 +175,9 @@ pub fn reclaim_of(account: Option<&Account>, want: usize) -> usize {
     )
 }
 
-/// Forgets about `want` pages' worth of inodes that nothing holds, and
-/// returns how many pages that may free.
+/// Forgets about `want` pages' worth of inodes that nothing holds, then of
+/// what the filesystems know of their disks, and returns how many pages that
+/// may free.
 pub fn forget_unused(want: usize) -> usize {
     in_turn(want, ext4::forget_unused, cairn::forget_unused)
 }
