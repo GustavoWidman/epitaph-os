@@ -446,7 +446,7 @@ fn a_mount_on_a_directory_that_moved_out_leads_nowhere_either() {
 }
 
 #[test]
-fn a_mount_that_moves_keeps_its_place_in_the_list() {
+fn a_mount_is_found_by_its_id_wherever_it_moves() {
     let world = World::new();
     world.mkdir("/place").unwrap();
     for (minor, dir) in [(2, "/older"), (3, "/newer")] {
@@ -459,9 +459,15 @@ fn a_mount_that_moves_keeps_its_place_in_the_list() {
         world.mounts.visit_roots(|at| ids.push(at.mount_id()));
         ids
     };
+    let found = |id| world.mounts.listed_root(id).map(|at| at.mount_id());
     let (older, place) = (world.lookup("/older"), world.lookup("/place"));
     let (older, before) = (older.unwrap(), ids());
     assert!(before.is_sorted());
     world.mounts.move_mount(&older, &place.unwrap()).unwrap();
     assert_eq!(ids(), before);
+    assert!(before.iter().all(|&id| found(id) == Some(id)));
+    let id = older.mount_id();
+    world.mounts.unmount(older, false).unwrap();
+    assert_eq!(found(id), None);
+    assert_eq!(ids().len(), before.len() - 1);
 }

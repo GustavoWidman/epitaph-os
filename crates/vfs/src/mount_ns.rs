@@ -264,6 +264,16 @@ impl MountNs {
         }
     }
 
+    /// The root of the mount `id` of the tree, as [`Self::visit_roots`]
+    /// shows it.
+    pub fn listed_root(&self, id: u64) -> Option<Path> {
+        let mounts = self.mounts.lock();
+        let at = mounts.binary_search_by_key(&id, |it| it.id).ok()?;
+        let mount = mounts[at].listed();
+        let dentry = mount.root.clone();
+        Some(Path { mount, dentry })
+    }
+
     /// What `/` is to a process that enters the namespace.
     pub fn root(&self) -> Path {
         let root = self.root.get().and_then(Weak::upgrade);

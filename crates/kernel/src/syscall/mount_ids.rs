@@ -190,12 +190,7 @@ pub(super) fn show_unique(statx: &mut Statx, mask: u32) {
 
 /// The mount `id` of `ns`, for who sees it from `root` or has a say there.
 fn mount_in(ns: &MountNs, root: &Path, id: u64) -> Result<Path> {
-    let mut found = None;
-    ns.visit_roots(|at| {
-        if unique(at.mount_id()) == id {
-            found = Some(at.for_look());
-        }
-    });
+    let found = id.checked_sub(UNIQUE).and_then(|id| ns.listed_root(id));
     let found = found.ok_or(Errno::ENOENT)?;
     if found.is_under(root) || administers(ns) {
         Ok(found)
