@@ -99,9 +99,27 @@ pub(super) struct Promised {
     /// Of those in [`Unsaved::writing`]. What comes beside them meanwhile is a
     /// row of its own.
     writing: Rows,
+    /// Whether a write is on its way that found a promise for the first page.
+    /// It marks the page dirty without another one.
+    is_relied_on: bool,
 }
 
 impl Promised {
+    /// Keeps the promise of the first page of a file that is an item, once a
+    /// writeback has stored the page, if it is dirty again or about to be: it
+    /// has no block then.
+    fn keep_first(&mut self, is_dirty: bool) {
+        if is_dirty || self.is_relied_on {
+            let mut first = PageSet::new();
+            first.insert(0..1);
+            self.dirty.add(&Rows::of(first));
+        }
+    }
+
+    fn has(&self, index: u64) -> bool {
+        self.dirty.pages.contains(index) || self.writing.pages.contains(index)
+    }
+
     pub(super) fn len(&self) -> usize {
         self.dirty.pages.len() + self.writing.pages.len()
     }
@@ -144,8 +162,9 @@ impl Node {
     fn mark_dirty(&self, pages: Range<u64>, rows: &Rows) {
         let added = {
             let mut unsaved = self.unsaved.lock();
-            if rows.count != 0 {
+            if pages.start == 0 || rows.count != 0 {
                 let mut promised = self.promised.lock();
+                promised.is_relied_on = false;
                 let old = promised.dirty.promise().and(rows.promise());
                 promised.dirty.add(rows);
                 let new = promised.dirty.promise();
@@ -192,6 +211,18 @@ impl Node {
         process::count_disk_write(gone as u64 * PAGE, true);
     }
 
+    /// Ends a write that [`Node::promise`] readied and that marked nothing
+    /// dirty.
+    fn gave_up(&self) {
+        let unsaved = self.unsaved.lock();
+        self.change_promised(|promised| {
+            promised.is_relied_on = false;
+            if !unsaved.dirty.contains(0) {
+                promised.dirty.remove(0..1);
+            }
+        });
+    }
+
     /// Makes a `change` to the promised pages, and to what the volume knows of
     /// them.
     fn change_promised(&self, change: impl FnOnce(&mut Promised)) {
@@ -215,9 +246,11 @@ impl Node {
         let one = self.writeback.lock();
         let pages = {
             let mut unsaved = self.unsaved.lock();
-            unsaved.writing = core::mem::take(&mut unsaved.dirty);
-            let mut promised = self.promised.lock();
-            promised.writing = core::mem::take(&mut promised.dirty);
+            if !unsaved.dirty.is_empty() {
+                unsaved.writing = core::mem::take(&mut unsaved.dirty);
+                let mut promised = self.promised.lock();
+                promised.writing = core::mem::take(&mut promised.dirty);
+            }
             unsaved.writing.clone()
         };
         if pages.is_empty() && self.is_stored() {
@@ -306,9 +339,17 @@ impl Node {
                 if after != before {
                     *sent = Some(after);
                 }
+                let is_item = matches!(volume.place(self.id, 0), Ok(Place::Inline(_)));
                 drop(volume);
                 if is_promised {
-                    self.change_promised(|promised| promised.writing.remove(run));
+                    let unsaved = self.unsaved.lock();
+                    let is_first_dirty = unsaved.dirty.contains(0);
+                    self.change_promised(|promised| {
+                        promised.writing.remove(run.clone());
+                        if is_item && run.start == 0 {
+                            promised.keep_first(is_first_dirty);
+                        }
+                    });
                 }
             }
         }
@@ -371,10 +412,13 @@ impl Node {
         {
             let mut unsaved = self.unsaved.lock();
             let taken = core::mem::take(&mut unsaved.writing);
+            let is_first_dirty = unsaved.dirty.contains(0);
             self.change_promised(|promised| {
                 let left = core::mem::take(&mut promised.writing);
                 if again {
                     promised.dirty.add(&left);
+                } else if left.pages.contains(0) {
+                    promised.keep_first(is_first_dirty);
                 }
             });
             WRITING.fetch_sub(taken.len(), Ordering::Relaxed);
@@ -660,17 +704,21 @@ impl Node {
     /// `io`.
     fn promise(&self, range: Range<u64>) -> Result<Rows, Errno> {
         // A dirty page has a block or the promise of one.
-        let is_dirty = |index| self.unsaved.lock().dirty.contains(index);
-        if range.end - range.start == 1 && is_dirty(range.start) {
-            return Ok(Rows::default());
+        if range.end - range.start == 1 {
+            let unsaved = self.unsaved.lock();
+            if unsaved.dirty.contains(range.start) {
+                self.promised.lock().is_relied_on = range.start == 0;
+                return Ok(Rows::default());
+            }
         }
-        self.shared.with_room(|volume| {
+        let promised = self.shared.with_room(|volume| {
             let mut pages = self.holes(volume, range.clone())?;
             if pages.is_empty() {
                 return Ok(Ok(Rows::default()));
             }
             {
-                let promised = self.promised.lock();
+                let mut promised = self.promised.lock();
+                promised.is_relied_on = range.start == 0 && promised.has(0);
                 for rows in [&promised.dirty, &promised.writing] {
                     for run in rows.pages.runs(range.clone()) {
                         pages.remove(run);
@@ -683,7 +731,11 @@ impl Node {
                 true => Ok(rows),
                 false => Err(more),
             })
-        })
+        });
+        if promised.is_err() {
+            self.gave_up();
+        }
+        promised
     }
 
     /// The pages of `range` that have no blocks in the volume.
@@ -978,6 +1030,7 @@ impl Node {
         let new = promised.promise();
         self.shared.volume.promise_instead(old, new);
         if written == 0 {
+            self.gave_up();
             result?;
             return Err(Errno::EFAULT);
         }

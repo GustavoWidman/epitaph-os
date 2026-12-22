@@ -42,6 +42,7 @@ pub(super) const TESTS: &[Test] = &[
     ("full", full),
     ("full_of_small_files", full_of_small_files),
     ("promises_hold", promises_hold),
+    ("promised_beside_a_writeback", promised_beside_a_writeback),
     ("trims", trims),
     ("trims_among_writers", trims_among_writers),
     ("reads_beside_a_checkpoint", reads_beside_a_checkpoint),
@@ -1101,6 +1102,56 @@ fn promises_hold() -> TestResult {
     check(
         contents(&mut volume, &[b"filler"])? == data,
         "a file differs after the volume was full",
+    )
+}
+
+/// A small file that is written while its writeback runs has a block promised
+/// for what it holds then, as the writeback stores it as an item.
+fn promised_beside_a_writeback() -> TestResult {
+    const ROUNDS: usize = 2000;
+    /// The flusher writes the file back on its own now and then, between the
+    /// last write and the look at what is promised.
+    const BY_THE_FLUSHER: usize = 5;
+    let (fs, _disk) = mount(empty()?)?;
+    let small = file(&fs.root(), b"small", b"")?;
+    let free = || {
+        fs.stats()
+            .map(|stats| stats.free_blocks)
+            .ok_or("no statfs counts")
+    };
+    let mut without = 0;
+    for _ in 0..ROUNDS {
+        small
+            .write_at(WriteAt::End, b"first")
+            .map_err(|_| "writing failed")?;
+        let is_written = Arc::new(AtomicBool::new(false));
+        let join = Join::new();
+        let (other, written) = (small.clone(), is_written.clone());
+        join.spawn(move || {
+            let result = other.fsync(false).map_err(|_| "fsync failed");
+            written.store(true, Ordering::Release);
+            result
+        })?;
+        for _ in 0..PAGE_SIZE / 2 {
+            if is_written.load(Ordering::Acquire) {
+                break;
+            }
+            small
+                .write_at(WriteAt::End, b"+")
+                .map_err(|_| "writing failed")?;
+        }
+        join.wait(1)?;
+        // The page is dirty after this, with a block promised to it.
+        small
+            .write_at(WriteAt::End, b"last")
+            .map_err(|_| "writing failed")?;
+        let before = free()?;
+        resize(&small, 0)?;
+        without += usize::from(free()? != before + 1);
+    }
+    check(
+        without <= BY_THE_FLUSHER,
+        "a dirty page has neither a block nor the promise of one",
     )
 }
 
