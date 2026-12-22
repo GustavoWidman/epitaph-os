@@ -4,7 +4,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
 use core::ops::Range;
-use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
 use abi::{FallocFlags, OpenFlags, Seals, Timespec};
 use spin::Mutex;
@@ -657,6 +657,14 @@ pub trait Inode: Any + Send + Sync {
     /// mode and access list is told there. Nothing else decides who may
     /// search it but [`Inode::lends`], which may be asked once for all.
     fn known(&self) -> Option<&Known> {
+        None
+    }
+
+    /// How many references to the inode belong to callers that are removing a
+    /// name of it, for a filesystem that frees a file at once if nobody else
+    /// has it. Each looks at no more than what the inode keeps in memory once
+    /// the name is gone.
+    fn leaving(&self) -> Option<&AtomicUsize> {
         None
     }
 

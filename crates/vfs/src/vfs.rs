@@ -905,6 +905,7 @@ impl Vfs {
         }
         {
             let _moving = parent.dir.dentry.move_entries();
+            let _leaving = parent.dir.dentry.leaving(&child.dentry);
             if remove_dir {
                 parent.dir.inode().rmdir(&name)?;
             } else {
@@ -1087,6 +1088,7 @@ impl Vfs {
         {
             let _moving = old.dir.dentry.move_entries();
             let _there = moves_dir_across.then(|| new.dir.dentry.move_entries());
+            let _leaving = replaced.and_then(|replaced| new.dir.dentry.leaving(&replaced.dentry));
             let (from, to) = (old.dir.inode(), new.dir.inode());
             from.rename(old_name, to, new_name, mode)?;
             if let Some(replaced) = replaced {
