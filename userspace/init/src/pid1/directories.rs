@@ -16,7 +16,8 @@ use unit::words::Environment;
 
 use super::failure::{Failure, Step, CREDENTIALS};
 use super::stage::make_link;
-use crate::{held, sys};
+use crate::held::{self, Trust};
+use crate::sys;
 
 /// Where the credentials of a unit are.
 pub fn credentials_directory(unit: &str) -> String {
@@ -84,7 +85,7 @@ pub fn directories(
 /// user they belong to exists only while the service runs, and somebody else
 /// may have its number next.
 fn hide(path: &str) -> io::Result<()> {
-    let held = held::reach(Path::new(path), Some(0o700))?;
+    let held = held::reach(Path::new(path), Some(0o700), Trust::Owner)?;
     let found = held.metadata()?;
     if (found.uid(), found.gid()) != (0, 0) {
         chown(held.path(), Some(0), Some(0))?;
@@ -129,7 +130,7 @@ fn one(path: &str, mode: u32, kind: DirectoryKind, (uid, gid): (u32, u32)) -> io
         // Whatever keeps this from working fails below too, or does not matter.
         let _ = appear(Path::new(path), mode, (uid, gid));
     }
-    let directory = held::reach(Path::new(path), Some(mode))?;
+    let directory = held::reach(Path::new(path), Some(mode), Trust::Root)?;
     let found = directory.metadata()?;
     if is_given && (found.uid(), found.gid()) != (uid, gid) {
         directory.give(uid, gid)?;
@@ -145,7 +146,7 @@ fn appear(path: &Path, mode: u32, (uid, gid): (u32, u32)) -> io::Result<()> {
     let (Some(above), Some(name)) = (path.parent(), path.file_name()) else {
         return Ok(());
     };
-    let above = held::reach(above, Some(0o755))?;
+    let above = held::reach(above, Some(0o755), Trust::Root)?;
     let place = above.path().join(name);
     // Where others can rename files the other name would not be safe.
     let found = above.metadata()?;

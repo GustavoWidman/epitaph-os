@@ -247,15 +247,37 @@ pub fn walk(top: Held, mut name: PathBuf, visitor: &mut impl Visitor) -> io::Res
     outcome
 }
 
+/// Where a file is or is to be, inside a directory that is held, so that its
+/// path leads there whatever the users on the way to it do.
+pub struct Place {
+    pub path: PathBuf,
+    _above: Held,
+}
+
+impl Place {
+    /// Finds the directory `path` is in as [`reach`] does, with that mode for
+    /// all that it makes.
+    pub fn find(path: &Path, make: Option<u32>, trust: Trust) -> io::Result<Place> {
+        let above = path.parent().unwrap_or(Path::new("/"));
+        let above = reach(above, make, trust)?;
+        Ok(Place {
+            // `/` itself is in no directory.
+            path: path
+                .file_name()
+                .map_or(PathBuf::from("/"), |name| above.path().join(name)),
+            _above: above,
+        })
+    }
+}
+
 /// Removes what is at the absolute `path` with all that is in it, but nothing
 /// that is mounted there. Fails where a link that a user could have put there
 /// leads on: at one that is not root's or is in a directory that is not.
 pub fn remove(path: &Path) -> io::Result<()> {
-    let (Some(above), Some(name)) = (path.parent(), path.file_name()) else {
+    if path.file_name().is_none() {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
-    };
-    let above = find(above, None, Trust::Directories)?;
-    remove_at(&above.path().join(name))
+    }
+    remove_at(&Place::find(path, None, Trust::Anyone)?.path)
 }
 
 /// The same for a `path` by way of a directory that is held.
@@ -288,25 +310,24 @@ pub fn remove_at(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Holds the directory at the absolute `path`. Fails where a user could have
-/// chosen the way: at a link that is not root's, and at what another user has
-/// in a directory that is not root's. With `make`, directories that are
-/// missing are made, the last with that mode.
-pub fn reach(path: &Path, make: Option<u32>) -> io::Result<Held> {
-    find(path, make, Trust::Owner)
-}
-
-/// What to go into in a directory that is a user's.
-#[derive(Clone, Copy, PartialEq)]
-enum Trust {
-    /// What is that user's.
+/// Which directories to go into in one that is a user's, besides the user's
+/// own. A link that is there is never followed, whoever it belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trust {
     Owner,
-    /// Any directory. Nobody can move one of another user's to another place,
-    /// so it is below the path that it has been found at.
-    Directories,
+    /// Those of root too. A user can neither make a directory of root's nor
+    /// move one there: to move a directory into another takes the right to
+    /// write to it. So root has put it below that user's directory.
+    Root,
+    /// Any. For the same reason it is where its owner or root wanted it.
+    Anyone,
 }
 
-fn find(path: &Path, make: Option<u32>, trust: Trust) -> io::Result<Held> {
+/// Holds the directory at the absolute `path`. Fails where a user could have
+/// chosen the way: at a link that is not root's, and at what is in a user's
+/// directory without being trusted there. With `make`, directories that are
+/// missing are made, the last with that mode.
+pub fn reach(path: &Path, make: Option<u32>, trust: Trust) -> io::Result<Held> {
     let mut ahead: Vec<OsString> = names(path);
     let mut here = Held::open("/")?;
     let mut links = 0;
@@ -330,7 +351,11 @@ fn find(path: &Path, make: Option<u32>, trust: Trust) -> io::Result<Held> {
             (next, _) => next?,
         };
         let (above, found) = (here.metadata()?, next.metadata()?);
-        let trusted = made || (trust == Trust::Directories && found.is_dir());
+        let trusted = match trust {
+            Trust::Owner => made,
+            Trust::Root => made || found.uid() == 0,
+            Trust::Anyone => true,
+        } && found.is_dir();
         if above.uid() != 0 && above.uid() != found.uid() && !trusted {
             return Err(refused("on the way is another user's file"));
         }
