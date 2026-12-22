@@ -24,6 +24,7 @@ const MODERN: RangeInclusive<u16> = 0x1040..=0x107f;
 /// The types of virtio devices that the kernel has drivers for.
 pub const NETWORK: u32 = 1;
 pub const BLOCK: u32 = 2;
+pub const CONSOLE: u32 = 3;
 pub const ENTROPY: u32 = 4;
 pub const SCSI: u32 = 8;
 

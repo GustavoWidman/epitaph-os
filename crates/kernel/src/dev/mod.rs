@@ -15,7 +15,7 @@ use crate::{
     netdev::tun::TunFile,
     process::signal,
     sched,
-    terminal::{console, job, pty, vt, TerminalFile},
+    terminal::{console, hvc, job, pty, vt, TerminalFile},
 };
 
 /// A device node devfs creates, with the directory its name has, if it has
@@ -197,6 +197,7 @@ impl SpecialFiles for Devices {
             crate::kcov::DEV => Arc::new(crate::kcov::Kcov::default()),
             console::DEV => Arc::new(console::open()),
             console::SERIAL => Arc::new(console::open_serial(flags)?),
+            hvc::DEV => Arc::new(hvc::open(flags)?),
             Dev {
                 major: 4,
                 minor: minor @ 0..=63,
