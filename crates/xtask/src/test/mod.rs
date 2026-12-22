@@ -593,7 +593,7 @@ const PAIRS: [[&str; 2]; 7] = [
 /// Measurements that judge nothing and take long, and boots that need the
 /// monitor to drive a local console. Run these only when a filter names
 /// them.
-const OPT_IN: [&str; 10] = [
+const OPT_IN: [&str; 11] = [
     "bench_ip_programs",
     "screen_panic",
     "vt_login",
@@ -604,6 +604,7 @@ const OPT_IN: [&str; 10] = [
     "memory_bench",
     "memory_idle",
     "swap::timings",
+    "swap::crypt_timings",
 ];
 
 /// Exercise both DMA directions, carrier and the driver's public settings.
