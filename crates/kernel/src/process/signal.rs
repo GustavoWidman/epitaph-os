@@ -10,7 +10,10 @@
 //! the personality's signal frame for the handler.
 
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
-use core::{sync::atomic::Ordering, time::Duration};
+use core::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use abi::{
     native::translation::INTERRUPTED, Errno, KernelSigaction, Pod, SigactionFlags, SigaltStack,
@@ -22,8 +25,8 @@ use landlock::Scope;
 use vfs::PollEvents;
 
 use super::{
-    coredump, current, exit, limits::Counted, timers::Shot, trace, translation, Current, Group,
-    Life, Notice, Pid, Process, Thread, ThreadSignals, NSIG, SS_DISABLE,
+    coredump, current, exit, limits::Counted, timers::Shot, trace, translation, with_thread,
+    Current, Group, Life, Notice, Pid, Process, Thread, ThreadSignals, NSIG, SS_DISABLE,
 };
 use crate::{
     arch::{CurrentArch, SignalDelivery, TrapFrame, User, UserFrame},
@@ -32,7 +35,7 @@ use crate::{
     kprintln, log,
     mm::VirtAddr,
     sched::{self, Task, WaitQueue},
-    sync::SpinLock,
+    sync::{Show, SpinLock},
     time::{
         self,
         wall::{self, End},
@@ -251,6 +254,16 @@ impl Queued {
         let is_sent_by_kill = self.message.info.si_code == SI_USER;
         let is_standard = self.message.signal().0 < FIRST_REALTIME;
         self.message.shot.is_none() && (is_standard || is_sent_by_kill)
+    }
+}
+
+impl Show for Pending {
+    /// The set.
+    type Sign = AtomicU64;
+
+    #[inline(always)]
+    fn show(&self, sign: &AtomicU64) {
+        sign.store(self.set, Ordering::Release);
     }
 }
 
@@ -1124,15 +1137,47 @@ fn tell_of_change(watcher: &Arc<Process>, (pid, uid): (Pid, u32), code: i32, sta
 
 /// Whether the calling thread has something that must interrupt a wait:
 /// what [`has_arrived`] says, or work it was left.
+#[inline]
 pub fn pending() -> bool {
-    current().thread().work.has_any() || has_arrived()
+    with_thread(|thread| thread.work.has_any() || has_come_to(thread))
 }
 
 /// Whether a signal that the calling thread does not block is there, or it
 /// is to stop, freeze or exit.
+///
+/// Every wait that a signal interrupts asks, up to three times, so while the
+/// answer is no it takes no lock. What there is to look at, and who changes it:
+///
+/// * The signals of the thread and those that it blocks, on the sign of
+///   [`Thread::with_signals`], which is the only way to them: whoever sends,
+///   takes, puts back or drops a signal of the thread, the thread itself and
+///   its tracer when they change the mask, and the end of the thread.
+/// * The signals of the process, on the sign of `Process::pending`, for the
+///   same reasons.
+/// * Whether the process runs, on the sign of `Process::state`: `SIGKILL`, a
+///   stop, `SIGCONT`, `exit_group`, a core dump and the end.
+/// * Flags of their own: `exit_requested` of an `execve` in another thread and
+///   of a worker's job that is given up, what a tracer has due, the freezer's
+///   and that of work left for the thread.
+///
+/// A waiter cannot miss any of it. It marks itself blocked, passes a full
+/// barrier (`sched::prepare_to_block`, or that of a wait queue) and then looks.
+/// Whoever changes something has it on the sign, or in the flag, before it
+/// calls [`wake`], `sched::interrupt` or `sched::wake`, which pass a full
+/// barrier and then look at the mark. Of the two that come after the barriers
+/// at least one finds what the other wrote: the waiter the change, and stays
+/// awake, or the other the mark, and wakes the waiter, which looks again.
+///
+/// Who sends a signal wakes only a thread that lets it through. It has the
+/// signal on the sign before it takes the lock of the mask, and the thread
+/// changes the mask under that lock before it looks. So the sender finds the
+/// new mask, or the thread took the lock after it and finds the signal.
 pub fn has_arrived() -> bool {
-    let current = current();
-    let thread = current.thread();
+    with_thread(has_come_to)
+}
+
+/// [`has_arrived`] for `thread`, which is the caller.
+fn has_come_to(thread: &Thread) -> bool {
     if thread.exit_requested.load(Ordering::Acquire) {
         return true;
     }
@@ -1161,11 +1206,14 @@ fn deliverable(thread: &Thread) -> bool {
             || set & !thread.process().signal_handlers().caught() != 0)
 }
 
-/// The pending signals that `thread` does not block.
+/// The pending signals that `thread`, which is the caller, does not block. The
+/// mask stays the same meanwhile: only the thread changes it, and its tracer
+/// while the thread stands still.
 fn unblocked(thread: &Thread) -> u64 {
-    let (mask, own) = thread.with_signals(|signals| (signals.mask, signals.pending.set()));
-    let shared = thread.process().pending.lock().set();
-    (own | shared) & !mask
+    let signs = thread.signals.sign();
+    let own = signs.pending.load(Ordering::Acquire);
+    let shared = thread.process().pending.sign().load(Ordering::Acquire);
+    (own | shared) & !signs.mask.load(Ordering::Acquire)
 }
 
 /// Whether the program of the calling `thread`, which a translator runs, has a
