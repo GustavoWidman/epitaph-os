@@ -7,6 +7,7 @@ use std::time::Duration;
 use clap::ValueEnum;
 
 use super::expect::{self, Script};
+use super::installed::Life;
 use crate::commands::{scaled, DiskDevice, Machine, DEFAULT_CPUS, DEFAULT_MEMORY};
 use crate::disk::{disk_image_path, store_image_path, RootFs};
 use crate::nixos::{self, System};
@@ -905,7 +906,7 @@ pub(crate) enum BootKind {
     /// Two boots of one disk with a kill between them.
     Crash(Crash),
     /// A machine that boots NixOS and Epitaph in turn from its own disk.
-    Installed,
+    Installed(Life),
 }
 
 impl BootKind {
@@ -1028,7 +1029,7 @@ impl Boot<'_> {
         match self.kind {
             BootKind::Image(image) => image.disk_path(self.target).is_some(),
             BootKind::Exception(_) => false,
-            BootKind::Crash(_) | BootKind::Installed => true,
+            BootKind::Crash(_) | BootKind::Installed(_) => true,
         }
     }
 
@@ -1037,7 +1038,7 @@ impl Boot<'_> {
         match self.kind {
             BootKind::Image(image) => format!("boot::{}", image.as_str()),
             BootKind::Exception(kind) => format!("exception::{}", kind.as_str()),
-            BootKind::Installed => "boot::nixos-installed".to_string(),
+            BootKind::Installed(life) => format!("boot::{}", life.as_str()),
             BootKind::Crash(crash) => {
                 let disk = match crash.disk {
                     DiskDevice::VirtioBlk => String::new(),
@@ -1376,20 +1377,20 @@ pub(crate) fn boots<'a>(
                 }));
             }
             if kernel == Kernel::Epitaph {
-                boots.push(Boot {
+                boots.extend(Life::ALL.map(|life| Boot {
                     kernel,
                     target,
                     accel,
                     cpus: DEFAULT_CPUS,
                     disk: DiskDevice::VirtioBlk,
-                    kind: BootKind::Installed,
+                    kind: BootKind::Installed(life),
                     scripts: Vec::new(),
                     expected: Vec::new(),
                     only: Vec::new(),
                     without: Vec::new(),
                     shared: Vec::new(),
                     variant: Variant::default(),
-                });
+                }));
                 boots.extend(ExceptionKind::ALL.into_iter().map(|kind| Boot {
                     kernel,
                     target,

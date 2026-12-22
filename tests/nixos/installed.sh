@@ -1,6 +1,7 @@
 # One step of the `nixos-installed` boot: checks what the machine started, and
 # leads to the next step. crates/xtask/src/test/installed.rs has their order.
 set -eux
+exec 2>&1
 : > /run/installed-test
 test=/var/lib/installed-test
 profile=/nix/var/nix/profiles/system
@@ -58,10 +59,21 @@ logged() {
         grep "^installed: $1 runs on $2," >/dev/null
 }
 
-# to GENERATION ACTION: as nixos-rebuild does once the system is built.
+# admin COMMAND...: over SSH, by the address that others have.
+admin() {
+    address=$(ip -4 -o addr show eth0 | sed 's/.* inet \([0-9.]*\).*/\1/')
+    ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 \
+        -i $test/key "root@$address" "$@"
+}
+
+# to GENERATION ACTION: as nixos-rebuild does once the system is built. In the
+# life that leaves Epitaph it runs in an SSH session, as with a deployment.
 to() {
-    nix-env -p $profile --set "$(readlink "$test/systems/$1")"
-    $profile/bin/switch-to-configuration "$2" 2>&1 | tee /tmp/switch
+    system=$(readlink "$test/systems/$1")
+    [ "$2" = test ] || nix-env -p $profile --set "$system"
+    by=
+    ! grep -q leave /etc/installed-life || by=admin
+    $by "$system/bin/switch-to-configuration" "$2" 2>&1 | tee /tmp/switch
     test "${PIPESTATUS[0]}" = 0
 }
 
@@ -69,6 +81,89 @@ next() {
     echo "$1" > $test/step
     sync
     echo "installed: $step passed"
+}
+
+# The service manager writes to the console when that has room, and a crash
+# leaves no time for it. So this line goes there directly. stty waits until
+# the port has sent it.
+crash() {
+    journalctl --sync
+    echo "installed: $step passed" > /dev/console
+    stty -F /dev/console "$(stty -F /dev/console -g)"
+    echo c > /proc/sysrq-trigger
+    sleep infinity
+}
+
+# The units that are up.
+up() {
+    systemctl list-units --state=active --plain --no-legend \
+        --type=service,socket,timer,path,target,mount | cut -d ' ' -f 1 | sort
+}
+
+# remember: what `runs` compares with.
+remember() {
+    readlink /proc/1/exe > /run/manager
+    up > /run/up
+    cat /run/up
+}
+
+# runs GENERATION: that the switch to it left the machine whole and
+# open to its administrator.
+runs() {
+    test "$(cat /etc/test-generation)" = "$1"
+    system=$(readlink "$test/systems/$1")
+    [ "$1" = plain ] || system=$(readlink "$system/epitaph")
+    test "$(readlink /run/current-system)" = "$system"
+    systemctl --failed --no-legend --plain | tee /tmp/failed
+    test ! -s /tmp/failed
+    systemctl is-active sshd nginx dhcpcd nscd dbus systemd-logind systemd-udevd multi-user.target
+    admin cat /etc/test-generation | grep -qx "$1"
+    # All that was up before still is, but for what only Epitaph has.
+    only='^$'
+    [ "$1" != plain ] || only='^(epitaph-confirm|nftables|register-nix-paths|systemd-tmpfiles-setup.*)\.service$'
+    up | comm -13 - /run/up | { grep -Ev -e "$only" || :; } | tee /tmp/missing
+    test ! -s /tmp/missing
+    # The firewall is that of the generation, and no other is left.
+    nft list tables
+    if [ "$1" = plain ]; then
+        # To leave Epitaph is no crash.
+        test "$(cat /var/lib/epitaph/crashes)" = 0
+        iptables -C INPUT -j nixos-fw
+        iptables -S nixos-fw | grep -q 'dport 22 '
+        fails nft list table inet nixos-fw
+    else
+        # A switch between two generations of Epitaph does not confirm again.
+        [ "$1" != one ] || test "$(cat /var/lib/epitaph/crashes)" = 1
+        nft list table inet nixos-fw | grep -q 'dport'
+        # NixOS leaves the chain, but nothing goes there.
+        fails iptables -C INPUT -j nixos-fw
+    fi
+    test "$(cat /proc/sys/kernel/epitaph_trial)" = 0
+    test "$(readlink /proc/1/exe)" = "$(cat /run/manager)"
+}
+
+# After a boot that failed: the host measures until it has sshd's greeting, and
+# has to get there before the step ends. sshd logs that it cannot read the reply.
+answered() {
+    until journalctl --no-pager -b -t sshd -t sshd-session | grep -q ': invalid format'; do
+        sleep 0.1
+    done
+}
+
+# prefers KIND: which system the next start is.
+prefers() {
+    case $1 in
+        nixos) fails grep '^preferred' /boot/loader/loader.conf ;;
+        epitaph)
+            chosen=$(sed -n 's/^preferred //p' /boot/loader/loader.conf)
+            test "$chosen" = "$(cat /var/lib/epitaph/chosen)"
+            # One file, with a try.
+            ls "$entries/${chosen%.conf}"* | tee /tmp/files
+            test "$(wc -l < /tmp/files)" = 1
+            grep -q '+1\(-[0-9]*\)\?\.conf$' /tmp/files
+            ;;
+    esac
+    grep '^default nixos-' /boot/loader/loader.conf
 }
 
 # What a switch that fails must leave as it was.
@@ -81,12 +176,14 @@ case $step in
     install)
         started linux plain
         rm $entries/plain.conf
+        ssh-keygen -q -t ed25519 -N "" -f $test/key
+        install -D -m 600 $test/key.pub /root/.ssh/authorized_keys
         to one switch
         test "$(cat /etc/test-generation)" = one
         # Nothing is known of the firmware yet, so NixOS stays the default.
         fails grep preferred /boot/loader/loader.conf
         ls $entries/epitaph-*+1*.conf
-        next first
+        next "$(cat /etc/installed-life)"
         ;;
     first)
         started epitaph one
@@ -113,12 +210,8 @@ case $step in
         started epitaph two
         confirmed
         next crashed
-        # What this script prints goes through a pipe to `tee`, which can
-        # still have it when the sync is over.
-        echo "installed: the last words before the crash" | systemd-cat
-        journalctl --sync
-        echo c > /proc/sysrq-trigger
-        sleep infinity
+        echo "installed: the last words before the crash"
+        crash
         ;;
     crashed)
         # A boot that was good starts Epitaph again, however it ends.
@@ -140,6 +233,7 @@ case $step in
         ;;
     exits)
         started linux exits
+        answered
         logged first epitaph
         logged crashed epitaph
         # The power goes while a switch arms the entry that failed: the file
@@ -155,17 +249,20 @@ case $step in
     twice)
         # The second boot failed as well, and took the try all the same.
         started linux exits
+        answered
         ls "$entries/$(basename "$(cat /var/lib/epitaph/chosen)" .conf)+0-2.conf"
         to panics boot
         next panics
         ;;
     panics)
         started linux panics
+        answered
         to waits boot
         next waits
         ;;
     waits)
         started linux waits
+        answered
         next stays
         ;;
     stays)
@@ -191,6 +288,78 @@ case $step in
         to two boot
         grep -q "did not lower the count" /tmp/switch
         fails grep preferred /boot/loader/loader.conf
+        next end
+        systemctl --no-block poweroff
+        exit 0
+        ;;
+
+    # The other life: Epitaph leaves the configuration and comes back.
+    leave)
+        started epitaph one
+        confirmed
+        remember
+        # `test` leaves the boot loader alone.
+        cp /boot/loader/loader.conf /tmp/loader.conf
+        to plain test
+        runs plain
+        cmp /tmp/loader.conf /boot/loader/loader.conf
+        to one test
+        runs one
+        cmp /tmp/loader.conf /boot/loader/loader.conf
+        # What a deployment does whose module is gone, and then its rollback.
+        to plain switch
+        runs plain
+        prefers nixos
+        to one switch
+        runs one
+        prefers epitaph
+        to plain switch
+        runs plain
+        prefers nixos
+        to one boot
+        prefers epitaph
+        to plain boot
+        prefers nixos
+        next left
+        crash
+        ;;
+    left)
+        started linux plain
+        prefers nixos
+        next stayed
+        ;;
+    stayed)
+        started linux plain
+        to one switch
+        test "$(cat /etc/test-generation)" = one
+        prefers epitaph
+        next returned
+        ;;
+    returned)
+        started epitaph one
+        confirmed
+        remember
+        cat /proc/uptime
+        # Another release waits for the next start.
+        to newer switch
+        runs newer
+        prefers epitaph
+        next newer
+        ;;
+    newer)
+        started epitaph newer
+        confirmed
+        remember
+        to hangs switch
+        test "$(cat /etc/test-generation)" = hangs
+        test "$(readlink /proc/1/exe)" = "$(cat /run/manager)"
+        prefers epitaph
+        next hung
+        ;;
+    hung)
+        # Not what ran before: NixOS of the generation that hung.
+        started linux hangs
+        answered
         next end
         systemctl --no-block poweroff
         exit 0

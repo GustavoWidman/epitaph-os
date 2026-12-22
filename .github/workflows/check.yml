@@ -96,6 +96,7 @@ jobs:
               --skip crash --skip boot::nixos --skip boot::nixos-mixed
               --skip boot::nixos-mixed-bash --skip boot::nixos-fallback
               --skip boot::nixos-beside --skip boot::nixos-installed
+              --skip boot::nixos-installed-leave
           - arch: x86_64
             root: disk
             kernel: both
@@ -108,7 +109,7 @@ jobs:
             kernel: both
             scale: 2
             suffix: " (installed)"
-            filters: nixos-installed
+            filters: nixos-installed nixos-installed-leave
             key: "-installed"
           - arch: x86_64
             root: disk
@@ -140,6 +141,7 @@ jobs:
               --skip crash --skip boot::nixos --skip boot::nixos-mixed
               --skip boot::nixos-mixed-bash --skip boot::nixos-fallback
               --skip boot::nixos-beside --skip boot::nixos-installed
+              --skip boot::nixos-installed-leave
           - arch: aarch64
             root: disk
             kernel: epitaph

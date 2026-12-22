@@ -48,7 +48,16 @@ pub(crate) fn build(target: Target, flavor: Flavor) -> Result<(), String> {
     fs::create_dir(&initrd)
         .and_then(|()| fs::copy(&initramfs, initrd.join("initrd")))
         .map_err(|err| format!("failed to make {}: {err}", initrd.display()))?;
-    let (programs, initrd) = (add(&programs)?, add(&initrd)?);
+    // Another release, which works the same: nothing reads the last byte.
+    let release = dir.join("release");
+    package(target, &[], flavor, &release)?;
+    for name in ["kernel.elf", "loader.efi", "lib/epitaph/init"] {
+        let file = release.join(name);
+        fs::read(&file)
+            .and_then(|bytes| fs::write(&file, [&bytes[..], &[0]].concat()))
+            .map_err(|err| format!("failed to change {}: {err}", file.display()))?;
+    }
+    let (programs, release, initrd) = (add(&programs)?, add(&release)?, add(&initrd)?);
 
     let arguments = [
         "--impure",
@@ -60,6 +69,9 @@ pub(crate) fn build(target: Target, flavor: Flavor) -> Result<(), String> {
         "--argstr",
         "package",
         &programs,
+        "--argstr",
+        "release",
+        &release,
         "--argstr",
         "initrd",
         &initrd,
