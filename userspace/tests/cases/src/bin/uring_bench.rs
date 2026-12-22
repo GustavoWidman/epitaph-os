@@ -1,6 +1,7 @@
 //! What operations cost through a ring beside the plain calls: nothing at
-//! all, a cached read of 4 KiB, one at a time and 32 to a call, the same made
-//! by workers, and a round trip over a socket. The numbers are not judged: the
+//! all, 32 of that in a chain, a cached read of 4 KiB, one at a time and 32 to a
+//! call, the same made by workers, a read and a poll that wait until there is
+//! something, and a round trip over a socket. The numbers are not judged: the
 //! test passes whenever it runs to the end.
 
 use std::fs::File;
@@ -39,6 +40,14 @@ fn main() {
             through(CALLS, batch, nop),
         );
     }
+    let link = |at: u64| match (at + 1) % u64::from(BATCH) {
+        0 => nop(at),
+        _ => nop(at).with(sqe::IO_LINK),
+    };
+    nanos(
+        &format!("uring_nop_chain_{BATCH}"),
+        through(CALLS, BATCH, link),
+    );
 
     must(std::fs::write(PATH, vec![7; BLOCK * BLOCKS as usize]), PATH);
     let file = must(File::open(PATH), PATH);
@@ -68,6 +77,8 @@ fn main() {
     }
     must(std::fs::remove_file(PATH), "remove");
 
+    nanos("uring_woken_read", woken(false));
+    nanos("uring_woken_poll", woken(true));
     nanos("uring_plain_echo", plain_echo());
     nanos("uring_echo", echo());
 }
@@ -89,6 +100,31 @@ fn through(calls: u32, batch: u32, sqe: impl Fn(u64) -> Sqe) -> f64 {
         }
     });
     per_call / f64::from(batch)
+}
+
+/// Microseconds for a read of an empty pipe, or a poll of it, to be made, to
+/// wait, and to end once something is written.
+fn woken(is_poll: bool) -> f64 {
+    const POLL_IN: u32 = 1;
+    let (mut reader, mut writer) = must(std::io::pipe(), "pipe");
+    let ring = Ring::with(8, setup::SINGLE_ISSUER | setup::DEFER_TASKRUN);
+    let mut buf = [0; MESSAGE];
+    let waits = match is_poll {
+        true => Sqe::new(Op::POLL_ADD, 1).on(&reader).op_flags(POLL_IN),
+        false => Sqe::new(Op::READ, 1).on(&reader).into(&mut buf),
+    };
+    let mut taken = [0; MESSAGE];
+    least_micros_per(SLOW_CALLS, || {
+        ring.push(waits);
+        expect(ring.enter(1, 0, 0), Ok(1), "io_uring_enter");
+        must(writer.write_all(&[1; MESSAGE]), "write");
+        must(ring.enter(0, 1, enter::GETEVENTS), "wait");
+        let cqe = ring.peek();
+        expect(cqe.is_some_and(|cqe| cqe.res > 0), true, "it is woken");
+        if is_poll {
+            must(reader.read_exact(&mut taken), "read");
+        }
+    })
 }
 
 /// Runs `client` with the end of a socket whose other end `server` has in a
