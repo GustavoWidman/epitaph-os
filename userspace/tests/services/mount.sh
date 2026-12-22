@@ -32,6 +32,19 @@ systemctl start run-new-file.mount || fail "run-new-file.mount did not start"
 same "the file that is mounted" "$(cat /run/new/file)" text
 systemctl stop run-new-file.mount
 
+# What a unit asks for its processes does nothing for the call that mounts, and
+# that is said.
+printf '%s\n' '[Mount]' What=tmpfs Where=/run/asking Type=tmpfs Environment=A=1 LimitNOFILE=64 \
+    KillMode=process PrivateTmp=no > /run/systemd/system/run-asking.mount
+systemctl daemon-reload
+systemctl start run-asking.mount || fail "run-asking.mount did not start"
+grep -q ' /run/asking tmpfs ' /proc/mounts || fail "$(cat /proc/mounts)"
+property run-asking.mount SettingsNotApplied "Environment KillMode LimitNOFILE"
+systemctl restart run-asking.mount
+same "reports in the log" "$(journalctl -u run-asking.mount -o cat |
+    grep -c 'settings not applied: Environment, KillMode, LimitNOFILE')" 1
+systemctl stop run-asking.mount
+
 # Mounts on top of each other go together.
 systemctl start run-extra.mount
 mount -t tmpfs none /run/extra

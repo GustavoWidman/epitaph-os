@@ -1009,13 +1009,35 @@ impl Mount {
             "SloppyOptions" | "LazyUnmount" | "ReadWriteOnly" | "ForceUnmount" => {
                 return Ok(Outcome::NotApplied);
             }
-            _ => match self.kill.set(key, value)? {
-                Outcome::Unknown => return self.exec.set(key, value, scope),
-                outcome => return Ok(outcome),
-            },
+            _ => return only_read(&mut self.kill, &mut self.exec, key, value, scope),
         }
         Ok(Outcome::Applied)
     }
+}
+
+/// Reads a setting of `systemd.exec(5)` or `systemd.kill(5)` for a mount or
+/// swap unit. The manager makes the system calls of those itself, in a process
+/// of its own that it ends with `SIGKILL`, so no such setting is applied. One
+/// that keeps a service from loading is no more than that here: no program
+/// would run with the wrong identity or files.
+fn only_read(
+    kill: &mut service::Kill,
+    exec: &mut exec::Exec,
+    key: &str,
+    value: &str,
+    scope: &Scope<'_>,
+) -> Result<Outcome, String> {
+    let before = (kill.clone(), exec.clone());
+    let outcome = match kill.set(key, value)? {
+        Outcome::Unknown => exec.set(key, value, scope)?,
+        outcome => outcome,
+    };
+    let asks = !value.is_empty() && (&before.0, &before.1) != (&*kill, &*exec);
+    Ok(match outcome {
+        Outcome::Applied | Outcome::Partly(_) if asks => Outcome::NotApplied,
+        Outcome::Refused(_) => Outcome::NotApplied,
+        outcome => outcome,
+    })
 }
 
 /// The section of a unit's type.
