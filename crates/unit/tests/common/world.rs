@@ -83,6 +83,8 @@ pub struct World {
     pub forgotten: Vec<String>,
     /// Encoded `io.systemd.ManagedOOM` update frames emitted by the manager.
     pub managed_oom_updates: Vec<Vec<u8>>,
+    /// What the bus was told when the system had started.
+    pub startup: Vec<dbus::Message>,
     pub signals: Vec<(String, i32)>,
     /// The signals queued for a process, with their values.
     pub queued: Vec<(Pid, i32, i32)>,
@@ -145,6 +147,7 @@ impl World {
             removed: Vec::new(),
             forgotten: Vec::new(),
             managed_oom_updates: Vec::new(),
+            startup: Vec::new(),
             signals: Vec::new(),
             queued: Vec::new(),
             frozen: Vec::new(),
@@ -201,6 +204,7 @@ impl World {
             | Action::UnitChanged(_)
             | Action::Reloading(_)
             | Action::UnitFilesChanged => {}
+            Action::StartupFinished => self.startup.extend(self.manager.bus_signals(&action)),
             Action::ReadMounts => return Some(Event::Mounts(self.table.whole())),
             Action::ManagedOomUpdate(unit) => {
                 if let Some(frame) = self.manager.managed_oom_update_message(unit) {

@@ -4,7 +4,7 @@
 use std::os::fd::OwnedFd;
 use std::rc::Rc;
 
-use dbus::Value::{Array, Bool, ObjectPath, String as Str, Struct, Variant, I32, U32};
+use dbus::Value::{Array, Bool, ObjectPath, String as Str, Struct, Variant, I32, U32, U64};
 use dbus::{field, Message, Signature, Value};
 
 use super::introspect::{
@@ -772,6 +772,24 @@ impl<F: Files> Manager<F> {
             }
             Action::Reloading(on) => vec![signal("Reloading", vec![Bool(*on)])],
             Action::UnitFilesChanged => vec![signal("UnitFilesChanged", vec![])],
+            Action::StartupFinished => {
+                let boot = self.boot;
+                let [initrd, userspace, finish] =
+                    [boot.initrd, boot.userspace, boot.finish].map(|clock| clock.monotonic);
+                let kernel = if initrd > 0 { initrd } else { userspace };
+                // The times of the firmware and the boot loader, which nobody
+                // measures, of the kernel, the initramfs and the manager, and
+                // of all of them.
+                let times = [
+                    0,
+                    0,
+                    kernel,
+                    userspace.saturating_sub(kernel),
+                    finish.saturating_sub(userspace),
+                    finish,
+                ];
+                vec![signal("StartupFinished", times.map(U64).to_vec())]
+            }
             Action::UnitChanged(id) => {
                 let Some(entry) = self.units.get(*id) else {
                     return Vec::new();
