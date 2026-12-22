@@ -14,7 +14,7 @@ use crate::journal::{matches, Filter, Identity, Journal, Output};
 use crate::load::Files;
 use crate::manager::{Active, JobResult, Manager, Pid, Request, UnitId};
 use crate::name::{Kind, Name};
-use crate::value::{format_size, format_span, Exit, Usec, INFINITY, MSEC, SEC};
+use crate::value::{boolean, format_size, format_span, Exit, Usec, INFINITY, MSEC, SEC};
 
 /// What a tool prints and the status it ends with.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -88,7 +88,8 @@ struct Options {
     all: bool,
     quiet: bool,
     no_block: bool,
-    no_legend: bool,
+    /// What `--legend=` says. Without it `--quiet` leaves the legend out.
+    legend: Option<bool>,
     plain: bool,
     reverse: bool,
     value: bool,
@@ -98,6 +99,13 @@ struct Options {
     properties: Vec<String>,
     states: Vec<String>,
     types: Vec<String>,
+}
+
+impl Options {
+    /// Whether a list has its column headers and the count below.
+    fn legend(&self) -> bool {
+        self.legend.unwrap_or(!self.quiet)
+    }
 }
 
 /// What the cgroup of a unit counted, where the kernel counts it.
@@ -132,7 +140,7 @@ pub fn other_manager(arguments: &[String]) -> bool {
         match arg.as_str() {
             "--" => break,
             "--user" | "--machine" => return true,
-            "--property" | "--type" | "--state" | "--lines" | "--job-mode" => {
+            "--property" | "--type" | "--state" | "--lines" | "--job-mode" | "--legend" => {
                 rest.next();
             }
             _ if arg.starts_with("--machine=") => return true,
@@ -171,7 +179,7 @@ pub fn lacks(arguments: &[String]) -> bool {
 
 /// The words that are neither options nor their values, the verb first.
 fn words(arguments: &[String]) -> impl Iterator<Item = &str> {
-    const VALUED: [&str; 14] = [
+    const VALUED: [&str; 15] = [
         "--type",
         "--state",
         "--property",
@@ -180,6 +188,7 @@ fn words(arguments: &[String]) -> impl Iterator<Item = &str> {
         "--signal",
         "--kill-whom",
         "--job-mode",
+        "--legend",
         "--root",
         "--image",
         "--preset-mode",
@@ -432,7 +441,13 @@ fn options(arguments: &[String]) -> Result<(Options, Vec<String>), String> {
                 "-q" | "--quiet" => options.quiet = true,
                 "-f" | "--force" => options.force += 1,
                 "--no-block" => options.no_block = true,
-                "--no-legend" | "--legend" => options.no_legend = true,
+                "--no-legend" => options.legend = Some(false),
+                "--legend" => {
+                    let text = value()?;
+                    let legend = boolean(&text)
+                        .ok_or_else(|| format!("Failed to parse --legend= argument: {text}"))?;
+                    options.legend = Some(legend);
+                }
                 "--plain" => options.plain = true,
                 "--reverse" => options.reverse = true,
                 "--value" => options.value = true,
@@ -797,7 +812,7 @@ impl Query {
         let count = rows.len();
         let mut out = String::new();
         let header = [" ", "UNIT", "LOAD", "ACTIVE", "SUB", "DESCRIPTION"].map(str::to_string);
-        let legend = !options.no_legend;
+        let legend = options.legend();
         let rows: Vec<[String; 6]> = legend.then_some(header).into_iter().chain(rows).collect();
         table(&rows, options.plain, &mut out);
         if legend {
@@ -815,10 +830,9 @@ impl Query {
 
     fn list_jobs<F: Files>(&self, manager: &mut Manager<F>) -> Reply {
         let jobs = manager.jobs();
+        let legend = self.options.legend();
         let mut out = String::new();
-        if jobs.is_empty() {
-            out.push_str("No jobs running.\n");
-        } else {
+        if !jobs.is_empty() {
             let header = ["JOB", "UNIT", "TYPE", "STATE"].map(str::to_string);
             let rows = jobs.iter().map(|job| {
                 let state = if job.running { "running" } else { "waiting" };
@@ -829,9 +843,14 @@ impl Query {
                     state.to_string(),
                 ]
             });
-            let rows: Vec<[String; 4]> = std::iter::once(header).chain(rows).collect();
+            let header = legend.then_some(header);
+            let rows: Vec<[String; 4]> = header.into_iter().chain(rows).collect();
             table(&rows, true, &mut out);
-            let _ = writeln!(out, "\n{} jobs listed.", jobs.len());
+            if legend {
+                let _ = writeln!(out, "\n{} jobs listed.", jobs.len());
+            }
+        } else if legend {
+            out.push_str("No jobs running.\n");
         }
         Reply {
             out,

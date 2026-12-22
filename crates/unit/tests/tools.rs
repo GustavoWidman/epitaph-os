@@ -1372,6 +1372,42 @@ fn units_and_their_dependencies_are_listed() {
 }
 
 #[test]
+fn a_list_has_a_legend_unless_it_is_asked_without() {
+    let mut world = world(&[(
+        "slow.service",
+        "[Service]\nType=notify\nExecStart=/daemon\n",
+    )]);
+    let none = ask(&mut world, "list-jobs --no-legend");
+    assert_eq!(none.out, "");
+    world.start("slow.service");
+    for (line, legend) in [
+        ("list-jobs", true),
+        ("list-jobs --legend=yes", true),
+        ("list-jobs --legend true", true),
+        ("list-jobs --no-legend", false),
+        ("list-jobs --legend=no", false),
+        ("list-jobs --legend false", false),
+        ("list-jobs -q", false),
+        ("list-jobs -q --legend=yes", true),
+        ("list-units --legend=yes", true),
+        ("list-units --legend no", false),
+        ("list-units --quiet", false),
+    ] {
+        let reply = ask(&mut world, line);
+        let lines: Vec<&str> = reply.out.lines().collect();
+        let header = lines[0].contains("UNIT");
+        assert_eq!(header, legend, "{line}: {}", reply.out);
+        let footer = lines.iter().any(|line| line.contains("listed."));
+        assert_eq!(footer, legend, "{line}: {}", reply.out);
+        assert!(reply.out.contains("slow.service"), "{line}: {}", reply.out);
+    }
+    assert_eq!(
+        call("list-jobs --legend=perhaps"),
+        Err("Failed to parse --legend= argument: perhaps".to_string())
+    );
+}
+
+#[test]
 fn a_client_hears_why_its_request_was_refused() {
     let mut world = world(&[
         (
