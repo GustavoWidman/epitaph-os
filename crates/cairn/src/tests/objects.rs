@@ -867,6 +867,18 @@ fn a_log_cannot_free_more_than_the_volume_has() -> Result<()> {
     Ok(())
 }
 
+/// A crash can leave the last root in the cache of the disk. What it set free
+/// is not written before it is durable.
+#[test]
+fn a_mount_for_writing_flushes_first() -> Result<()> {
+    let fs = format_disk(Disk::default())?;
+    let mut fs = mount(fs.disk)?;
+    fs.disk.fail_flush = true;
+    assert_eq!(fs.release_orphans(), Err(Error::Io));
+    assert!(fs.has_failed());
+    Ok(())
+}
+
 #[test]
 fn a_superblock_says_which_volume_it_is() -> Result<()> {
     let label = [b'x'; LABEL];

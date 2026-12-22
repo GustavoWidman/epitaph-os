@@ -33,6 +33,7 @@ pub(super) const TESTS: &[Test] = &[
     ("read_write", read_write),
     ("unlinked_while_open", unlinked_while_open),
     ("synced_survives", synced_survives),
+    ("found_in_the_log", found_in_the_log),
     ("mapped_pages", mapped_pages),
     ("holes", holes),
     ("unwritten_ends", unwritten_ends),
@@ -529,6 +530,34 @@ fn synced_survives() -> TestResult {
         )?;
     }
     Ok(())
+}
+
+/// A mount after a crash that left the disk its power finds records that
+/// only the cache of the disk has. An `fsync` of what they say makes them
+/// durable.
+fn found_in_the_log() -> TestResult {
+    let (fs, disk) = mount(empty()?)?;
+    fs.sync().map_err(|_| "sync failed")?;
+    let durable = disk.durable.lock().clone();
+    let data = pattern(3, 3 * PAGE_SIZE);
+    let new = file(&fs.root(), b"new", &data)?;
+    new.fsync(false).map_err(|_| "fsync failed")?;
+    let written = disk.written.lock().clone();
+
+    let (device, disk) = device_of(written, true);
+    *disk.durable.lock() = durable;
+    let fs = cairnfs::mount(device, String::from("ram"), false)
+        .map_err(|_| "the volume did not mount after a crash")?;
+    let new = fs
+        .root()
+        .lookup(b"new")
+        .map_err(|_| "the mount did not read the log")?;
+    new.fsync(false).map_err(|_| "fsync failed after a crash")?;
+    let mut volume = open(disk.durable.lock().clone())?;
+    check(
+        contents(&mut volume, &[b"new"])? == data,
+        "an fsync did not make durable what a mount found",
+    )
 }
 
 /// A mapping reads the pages of a file, and stores through it are written
