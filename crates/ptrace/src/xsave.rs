@@ -29,6 +29,9 @@ const MXCSR: Range<usize> = 24..32;
 /// What is of the x87 besides those.
 const X87_PARTS: [Range<usize>; 2] = [0..24, 32..160];
 const SSE_PART: Range<usize> = 160..416;
+/// The x87 control word of a new program, the only register besides MXCSR
+/// that is not zero in one: every exception is masked.
+pub const FCW_DEFAULT: u16 = 0x037f;
 /// The kernel notes in an image for a debugger what the header may name.
 const NOTE: usize = 464;
 /// The header: what is there, and 56 bytes that are zero. The CPU looks at
@@ -72,9 +75,36 @@ impl Layout {
 
     /// What a debugger sees of the registers in `saved`.
     pub fn read(&self, saved: &[u8]) -> Vec<u8> {
+        let mut image = self.registers(saved);
+        image[NOTE..][..8].copy_from_slice(&self.features.to_le_bytes());
+        image
+    }
+
+    /// The part of [`Self::read`] that `FXSAVE` knows.
+    pub fn read_fxsave(&self, saved: &[u8]) -> Vec<u8> {
+        let mut image = self.registers(saved);
+        image.truncate(FXSAVE_SIZE);
+        image
+    }
+
+    /// The registers of `saved`. Of those that its header leaves out, which
+    /// are as in a new program, the CPU has not written the bytes: what is
+    /// there is from before. MXCSR it writes and loads whatever the header
+    /// says.
+    fn registers(&self, saved: &[u8]) -> Vec<u8> {
         let mut image = saved[..self.size].to_vec();
         image[NOTE..FXSAVE_SIZE].fill(0);
-        image[NOTE..][..8].copy_from_slice(&self.features.to_le_bytes());
+        let missing = self.features & !features_of(saved);
+        if missing & X87 != 0 {
+            X87_PARTS.into_iter().for_each(|part| image[part].fill(0));
+            image[..2].copy_from_slice(&FCW_DEFAULT.to_le_bytes());
+        }
+        if missing & SSE != 0 {
+            image[SSE_PART].fill(0);
+        }
+        for bit in PARTS.filter(|bit| missing & 1 << bit != 0) {
+            image[self.parts[bit].clone()].fill(0);
+        }
         image
     }
 
@@ -173,6 +203,38 @@ mod tests {
         // All but what is no register.
         saved[416..FXSAVE_SIZE].fill(0);
         assert_eq!(fresh, saved);
+    }
+
+    #[test]
+    fn a_debugger_sees_nothing_from_before() {
+        let layout = Layout::new(X87 | SSE | AVX, place);
+        let mut saved = filled(layout.size());
+        for there in 0..8 {
+            set_features(&mut saved, there);
+            let image = layout.read(&saved);
+            let has = |bits: u64| there & bits != 0;
+            for (part, is_there) in [
+                (2..24, has(X87)),
+                (32..160, has(X87)),
+                (24..32, true),
+                (160..416, has(SSE)),
+                (576..832, has(AVX)),
+            ] {
+                let want = match is_there {
+                    true => saved[part.clone()].to_vec(),
+                    false => vec![0; part.len()],
+                };
+                assert_eq!(image[part], want, "of {there:b}");
+            }
+            let fcw = if has(X87) {
+                [saved[0], saved[1]]
+            } else {
+                [0x7f, 0x03]
+            };
+            assert_eq!(image[..2], fcw);
+            assert_eq!(features_of(&image), there);
+            assert_eq!(layout.read_fxsave(&saved)[..NOTE], image[..NOTE]);
+        }
     }
 
     #[test]
