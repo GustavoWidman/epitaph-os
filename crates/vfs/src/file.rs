@@ -810,6 +810,14 @@ impl OpenFile {
         }
     }
 
+    /// Whether the kernel object behind the file is a `T`.
+    pub fn is_ops<T: FileOps>(&self) -> bool {
+        self.ops().is_some_and(|ops| {
+            let ops: &dyn Any = &**ops;
+            ops.is::<T>()
+        })
+    }
+
     /// The kernel object behind the file if it is a `T`.
     pub fn ops_as<T: FileOps>(&self) -> Option<Arc<T>> {
         let ops: Arc<dyn Any + Send + Sync> = self.ops()?.clone();

@@ -18,8 +18,8 @@ use crate::{
     power,
     process::{
         self, alarm::Setting, coredump::Dumpable, cputime::CpuTimer, current, persona, signal,
-        trace::access::Exception, CloneArgs, Event, Events, ExitStatus, Group, Named, Pid, Process,
-        Selector, Usage, WaitOptions, Waited, RLIMIT_COUNT, RLIMIT_NOFILE,
+        trace::access::Exception, with_thread, CloneArgs, Event, Events, ExitStatus, Group, Named,
+        Pid, Process, Selector, Usage, WaitOptions, Waited, RLIMIT_COUNT, RLIMIT_NOFILE,
     },
     sched,
     terminal::job,
@@ -69,7 +69,7 @@ pub fn getpid() -> Result {
 }
 
 pub fn getppid() -> Result {
-    Ok(current().process().own_ppid() as u64)
+    Ok(with_thread(|thread| thread.process().own_ppid()) as u64)
 }
 
 pub fn gettid() -> Result {

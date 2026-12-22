@@ -302,9 +302,18 @@ pub fn block_until<T>(
 fn sleep_until_ready<T>(
     end: End,
     restart: Option<Restart>,
+    ready: impl FnMut() -> Option<T>,
+) -> Result<Option<T>, Errno> {
+    sched::with_current(|task| block_as(task, end, restart, ready))
+}
+
+/// [`sleep_until_ready`] for `task`, which is the caller.
+fn block_as<T>(
+    task: &Task,
+    end: End,
+    restart: Option<Restart>,
     mut ready: impl FnMut() -> Option<T>,
 ) -> Result<Option<T>, Errno> {
-    let task = sched::current();
     let interrupted = || restart.is_some() && signal::pending();
     loop {
         // Cleared before the check, so a wake during the check is kept.

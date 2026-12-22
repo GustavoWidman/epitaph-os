@@ -259,8 +259,15 @@ pub fn current() -> Arc<Task> {
     }
 }
 
-/// Runs `f` on the task running on this CPU, which stays the caller
-/// wherever it goes on if `f` blocks.
+/// Runs `f` on the task running on this CPU, which is the caller, for less than
+/// a reference to it costs.
+///
+/// `f` may block and go on elsewhere, and still has the right task: it runs on
+/// that task's own stack, so whenever any of it runs, the task does, and what
+/// runs is not freed. One that ends in `f` never comes back to it. The borrow
+/// cannot get out of `f` to where that does not hold: `f` has to take one of
+/// any lifetime, so neither what it returns nor what it leaves elsewhere can
+/// have it in it. Who needs the task for longer takes [`current`].
 #[inline(always)]
 pub(crate) fn with_current<R>(f: impl FnOnce(&Task) -> R) -> R {
     let task = percpu::this().current.load(Ordering::Acquire);
@@ -686,9 +693,18 @@ pub fn sleep_until_woken(deadline: Option<Instant>, woken: impl FnMut() -> bool)
 pub fn sleep_within(
     deadline: Option<Instant>,
     slack: Duration,
+    woken: impl FnMut() -> bool,
+) -> bool {
+    with_current(|task| sleep_as(task, deadline, slack, woken))
+}
+
+/// [`sleep_within`] for `task`, which is the caller.
+fn sleep_as(
+    task: &Task,
+    deadline: Option<Instant>,
+    slack: Duration,
     mut woken: impl FnMut() -> bool,
 ) -> bool {
-    let task = current();
     loop {
         if woken() {
             return true;
@@ -698,12 +714,12 @@ pub fn sleep_within(
         }
         #[cfg(feature = "ktest")]
         pause::come_to(pause::Point::Looked);
-        prepare_to_block(&task);
+        prepare_to_block(task);
         #[cfg(feature = "ktest")]
         pause::come_to(pause::Point::Marked);
-        let sleeper = deadline.map(|deadline| Sleeper::add(&task, deadline, slack));
+        let sleeper = deadline.map(|deadline| Sleeper::add(&current(), deadline, slack));
         if woken() {
-            cancel_block(&task);
+            cancel_block(task);
             if let Some(sleeper) = sleeper {
                 sleeper.remove();
             }
