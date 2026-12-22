@@ -700,6 +700,48 @@ fn an_orphan_does_not_wait_for_a_shut_window() {
     }
 }
 
+/// What is left of a window below its scale reads as none, and the data that
+/// was to fill it got lost.
+#[test]
+fn a_window_that_shut_over_lost_data() {
+    // With the last whole segment, a multiple of the scale.
+    let tail = 88;
+    let mss = 1448;
+    let config = Config {
+        receive_buffer: 11 * mss + tail,
+        nodelay: true,
+        ..config()
+    };
+    let mut net = Net::new(v4(1), v4(2), config, Faults::default(), 75);
+    let (client, server) = handshake(&mut net);
+    let mut lost = false;
+    net.filter = Some(Box::new(move |from_a, seen| {
+        let drop = from_a && !lost && seen.len == tail;
+        lost |= drop;
+        drop
+    }));
+    let data = pattern(11 * mss + tail, 76);
+    let mut written = 0;
+    net.act(true, |host, now, out| {
+        host.write(now, client, &data, &mut written, out)
+    });
+    net.run(Duration::from_millis(100), |_| false);
+    let info = net.a.conn(client).info(net.now);
+    assert_eq!(
+        (info.snd_wnd, info.unacked),
+        (0, 1),
+        "the case did not come up"
+    );
+    let mut got = Vec::new();
+    let done = net.run(Duration::from_secs(3600), |net| {
+        net.b.conn(server).readable() == data.len()
+    });
+    net.act(false, |host, now, out| {
+        host.read(now, server, &mut got, out)
+    });
+    assert!(done && got == data, "got {} of {}", got.len(), data.len());
+}
+
 /// Both ends have more to say than the other has room for, and one of them
 /// said more than that. Each refuses what the other sends and says so, but not
 /// for ever.
