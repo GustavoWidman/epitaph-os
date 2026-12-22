@@ -1,0 +1,173 @@
+//! Where a kernel puts what it needs before it can allocate memory. Who
+//! starts one can ask the same of the memory map that it is about to pass on.
+
+use core::ops::Range;
+
+use ram::Runs;
+
+use crate::{memory_type_is_ram, EfiMemoryDescriptor, PAGE_SIZE, RAM_END};
+
+/// The kernel's notes on a frame, in bytes.
+pub const FRAME_NOTE_SIZE: usize = 16;
+
+/// Pages below 1 MiB that the kernel keeps for code that a CPU runs in real
+/// mode.
+pub const LOW_PAGES: usize = 4;
+const LOW_END: usize = 0x10_0000 / PAGE_SIZE as usize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    NoRam,
+    /// No range is long enough for the notes on all frames.
+    NoRoomForNotes,
+}
+
+/// What a kernel takes of the memory in a map, by page number.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Layout {
+    /// The RAM that it uses.
+    pub frames: Runs,
+    /// Where the notes on each of their pages go.
+    pub notes: Range<usize>,
+    /// [`LOW_PAGES`] below 1 MiB, if the firmware left any.
+    pub low: Option<Range<usize>>,
+}
+
+impl Layout {
+    pub fn of(
+        memory_map: impl Iterator<Item = EfiMemoryDescriptor> + Clone,
+    ) -> Result<Self, Error> {
+        let memory_map = in_reach(memory_map);
+        let frames = Runs::of(
+            memory_map
+                .clone()
+                .filter(|range| memory_type_is_ram(range.memory_type))
+                .map(|range| pages(&range)),
+        );
+        if frames.frames() == 0 {
+            return Err(Error::NoRam);
+        }
+        let wanted = (frames.frames() * FRAME_NOTE_SIZE).div_ceil(PAGE_SIZE as usize);
+
+        let usable = memory_map
+            .filter(EfiMemoryDescriptor::is_usable)
+            .map(|range| pages(&range));
+        let notes = usable
+            .clone()
+            .find(|range| range.len() >= wanted)
+            .map(|range| range.start..range.start + wanted)
+            .ok_or(Error::NoRoomForNotes)?;
+        let mut usable = usable;
+        let low = usable.find_map(|range| {
+            // The page at address 0 is no use to code that tells it from none.
+            let range = range.start.max(1)..range.end.min(LOW_END);
+            [range.start, notes.end]
+                .map(|start| start..start + LOW_PAGES)
+                .into_iter()
+                .find(|run| {
+                    run.start >= range.start
+                        && run.end <= range.end
+                        && (run.end <= notes.start || run.start >= notes.end)
+                })
+        });
+        Ok(Self { frames, notes, low })
+    }
+}
+
+/// The ranges of `memory_map` as far as they lie below [`RAM_END`].
+pub fn in_reach(
+    memory_map: impl Iterator<Item = EfiMemoryDescriptor> + Clone,
+) -> impl Iterator<Item = EfiMemoryDescriptor> + Clone {
+    memory_map.filter_map(|mut range| {
+        let len = range.end().min(RAM_END).checked_sub(range.physical_start)?;
+        range.page_count = len / PAGE_SIZE;
+        Some(range)
+    })
+}
+
+fn pages(range: &EfiMemoryDescriptor) -> Range<usize> {
+    let page = |address: u64| (address / PAGE_SIZE) as usize;
+    page(range.physical_start)..page(range.end())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        MEMORY_TYPE_KERNEL_IMAGE, UEFI_MEMORY_TYPE_CONVENTIONAL as FREE,
+        UEFI_MEMORY_TYPE_RESERVED as RESERVED,
+    };
+
+    fn layout(ranges: &[(u32, Range<u64>)]) -> Result<Layout, Error> {
+        Layout::of(
+            ranges
+                .iter()
+                .map(|(memory_type, pages)| EfiMemoryDescriptor {
+                    memory_type: *memory_type,
+                    physical_start: pages.start * PAGE_SIZE,
+                    page_count: pages.end - pages.start,
+                    ..Default::default()
+                }),
+        )
+    }
+
+    #[test]
+    fn takes_the_first_range_that_is_long_enough() {
+        // 0x8000 frames take 0x80 pages.
+        let found = layout(&[
+            (RESERVED, 0..1),
+            (FREE, 0x1000..0x107f),
+            (MEMORY_TYPE_KERNEL_IMAGE, 0x107f..0x2000),
+            (FREE, 0x2000..0x9000),
+        ]);
+        assert_eq!(
+            found,
+            Ok(Layout {
+                frames: Runs::of(core::iter::once(0x1000..0x9000)),
+                notes: 0x2000..0x2080,
+                low: None,
+            })
+        );
+    }
+
+    #[test]
+    fn notes_neither_wide_holes_nor_what_is_out_of_reach() {
+        const TIB: u64 = 1 << 28;
+        let end = RAM_END / PAGE_SIZE;
+        // A page of notes for each of the two pieces in reach.
+        let found = layout(&[
+            (FREE, 8 * TIB..8 * TIB + 0x100),
+            (FREE, end - 0x100..end + 0x9000),
+            (FREE, end + TIB..end + 2 * TIB),
+        ]);
+        assert_eq!(
+            found,
+            Ok(Layout {
+                frames: Runs::of(
+                    [8 * TIB..8 * TIB + 0x100, end - 0x100..end]
+                        .map(|run| run.start as usize..run.end as usize)
+                        .into_iter()
+                ),
+                notes: 8 * TIB as usize..8 * TIB as usize + 2,
+                low: None,
+            })
+        );
+    }
+
+    #[test]
+    fn fails_without_room() {
+        assert_eq!(layout(&[(RESERVED, 0..9)]), Err(Error::NoRam));
+        let pieces = [(FREE, 0..0x7f), (FREE, 0x7f81..0x8000)];
+        assert_eq!(layout(&pieces), Err(Error::NoRoomForNotes));
+    }
+
+    #[test]
+    fn keeps_low_pages_beside_the_notes() {
+        let low = |ranges: &[(u32, Range<u64>)]| layout(ranges).unwrap().low;
+        // Not the first page, and not where the notes are.
+        assert_eq!(low(&[(FREE, 0..0x9f)]), Some(1..5));
+        assert_eq!(low(&[(FREE, 0x10..0x9f)]), Some(0x11..0x15));
+        assert_eq!(low(&[(FREE, 0..4), (FREE, 0x50..0x9f)]), Some(0x50..0x54));
+        assert_eq!(low(&[(FREE, 0x9e..0xa0), (FREE, 0x100..0x200)]), None);
+    }
+}

@@ -4,18 +4,8 @@ use core::arch::{asm, global_asm, x86_64::__cpuid};
 
 use uefi::{cstr16, CStr16, Status};
 
-use crate::paging::Access;
-
 pub(crate) const KERNEL_PATH: &CStr16 = cstr16!(r"\EFI\epitaph\kernel-x86_64.elf");
 pub(crate) const INITRAMFS_PATH: &CStr16 = cstr16!(r"\EFI\epitaph\initramfs-x86_64.cpio");
-
-const PRESENT: u64 = 1 << 0;
-const WRITABLE: u64 = 1 << 1;
-const USER: u64 = 1 << 2;
-const HUGE: u64 = 1 << 7;
-const GLOBAL: u64 = 1 << 8;
-const NO_EXECUTE: u64 = 1 << 63;
-const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 
 const CR0_WP: u64 = 1 << 16;
 const IA32_EFER: u32 = 0xc000_0080;
@@ -34,38 +24,6 @@ pub(crate) fn prepare() -> Result<bool, Status> {
 /// The identity map lives in the low slots of the kernel root itself.
 pub(crate) fn identity_root(kernel_root: u64) -> Result<u64, Status> {
     Ok(kernel_root)
-}
-
-pub(crate) const fn table_entry(table: u64) -> u64 {
-    table | PRESENT | WRITABLE | USER
-}
-
-/// Every leaf is global: the kernel's half stays mapped whatever address space
-/// runs.
-pub(crate) const fn leaf_entry(phys: u64, level: usize, access: Access) -> u64 {
-    let mut entry = phys | PRESENT | GLOBAL;
-    if level > 1 {
-        entry |= HUGE;
-    }
-    if access.writable {
-        entry |= WRITABLE;
-    }
-    if !access.executable {
-        entry |= NO_EXECUTE;
-    }
-    entry
-}
-
-pub(crate) const fn is_present(entry: u64) -> bool {
-    entry & PRESENT != 0
-}
-
-pub(crate) const fn is_table(entry: u64, level: usize) -> bool {
-    is_present(entry) && level > 1 && entry & HUGE == 0
-}
-
-pub(crate) const fn entry_address(entry: u64) -> u64 {
-    entry & ADDRESS_MASK
 }
 
 global_asm!(

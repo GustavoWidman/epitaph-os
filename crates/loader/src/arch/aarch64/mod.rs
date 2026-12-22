@@ -1,51 +1,13 @@
 use core::arch::{asm, global_asm};
 
+use epitaph_boot::tables::{aarch64_tcr, AARCH64_MAIR};
 use uefi::{cstr16, println, CStr16, Status};
 
-use crate::paging::{allocate_table, Access};
+use crate::paging::allocate_table;
 
 pub(crate) const KERNEL_PATH: &CStr16 = cstr16!(r"\EFI\epitaph\kernel-aarch64.elf");
 pub(crate) const INITRAMFS_PATH: &CStr16 = cstr16!(r"\EFI\epitaph\initramfs-aarch64.cpio");
 
-const VALID: u64 = 1 << 0;
-const TABLE_OR_PAGE: u64 = 1 << 1;
-const ATTR_INDEX_NORMAL: u64 = 0 << 2;
-const AP_READ_ONLY: u64 = 1 << 7;
-const SH_INNER: u64 = 0b11 << 8;
-const ACCESS_FLAG: u64 = 1 << 10;
-const PXN: u64 = 1 << 53;
-const UXN: u64 = 1 << 54;
-const ADDRESS_MASK: u64 = 0x0000_ffff_ffff_f000;
-
-const MAIR_NORMAL_WB: u64 = 0xff;
-const MAIR_DEVICE_NGNRE: u64 = 0x04;
-const MAIR_NORMAL_NC: u64 = 0x44;
-/// The kernel's page tables name these by their places.
-const MAIR: u64 = MAIR_NORMAL_WB | (MAIR_DEVICE_NGNRE << 8) | (MAIR_NORMAL_NC << 16);
-
-const TCR_T0SZ: u64 = 16;
-const TCR_T1SZ: u64 = 16 << 16;
-const TCR_IRGN0_WBWA: u64 = 0b01 << 8;
-const TCR_ORGN0_WBWA: u64 = 0b01 << 10;
-const TCR_SH0_INNER: u64 = 0b11 << 12;
-const TCR_TG0_4K: u64 = 0b00 << 14;
-const TCR_IRGN1_WBWA: u64 = 0b01 << 24;
-const TCR_ORGN1_WBWA: u64 = 0b01 << 26;
-const TCR_SH1_INNER: u64 = 0b11 << 28;
-const TCR_TG1_4K: u64 = 0b10 << 30;
-const TCR_IPS_SHIFT: u64 = 32;
-const TCR_BASE: u64 = TCR_T0SZ
-    | TCR_T1SZ
-    | TCR_IRGN0_WBWA
-    | TCR_ORGN0_WBWA
-    | TCR_SH0_INNER
-    | TCR_TG0_4K
-    | TCR_IRGN1_WBWA
-    | TCR_ORGN1_WBWA
-    | TCR_SH1_INNER
-    | TCR_TG1_4K;
-/// The highest PARange the 48-bit descriptor format can express.
-const PA_RANGE_48_BITS: u64 = 0b101;
 const TGRAN4_UNSUPPORTED: u64 = 0xf;
 
 /// Checks that the loader runs where it can get the kernel to EL1, with 4 KiB
@@ -89,36 +51,6 @@ fn has_plain_el2() -> bool {
 /// TTBR0 gets its own root; its slots point at the direct map's tables.
 pub(crate) fn identity_root(_kernel_root: u64) -> Result<u64, Status> {
     allocate_table()
-}
-
-pub(crate) const fn table_entry(table: u64) -> u64 {
-    table | VALID | TABLE_OR_PAGE
-}
-
-pub(crate) const fn leaf_entry(phys: u64, level: usize, access: Access) -> u64 {
-    let mut entry = phys | VALID | ATTR_INDEX_NORMAL | SH_INNER | ACCESS_FLAG | UXN;
-    if level == 1 {
-        entry |= TABLE_OR_PAGE;
-    }
-    if !access.writable {
-        entry |= AP_READ_ONLY;
-    }
-    if !access.executable {
-        entry |= PXN;
-    }
-    entry
-}
-
-pub(crate) const fn is_present(entry: u64) -> bool {
-    entry & VALID != 0
-}
-
-pub(crate) const fn is_table(entry: u64, level: usize) -> bool {
-    is_present(entry) && level > 1 && entry & TABLE_OR_PAGE != 0
-}
-
-pub(crate) const fn entry_address(entry: u64) -> u64 {
-    entry & ADDRESS_MASK
 }
 
 // Translation is switched off while MAIR, TCR and both TTBRs change, so the
@@ -188,9 +120,17 @@ pub(crate) fn sync_code(code: &[u8]) {
 }
 
 pub(crate) fn enter_kernel(entry: u64, boot_info: u64, kernel_root: u64, identity_root: u64) -> ! {
-    let ips = (read_mmfr0() & 0xf).min(PA_RANGE_48_BITS);
-    let tcr = TCR_BASE | (ips << TCR_IPS_SHIFT);
-    unsafe { loader_enter_kernel(boot_info, entry, identity_root, kernel_root, tcr, MAIR) }
+    let tcr = aarch64_tcr(read_mmfr0());
+    unsafe {
+        loader_enter_kernel(
+            boot_info,
+            entry,
+            identity_root,
+            kernel_root,
+            tcr,
+            AARCH64_MAIR,
+        )
+    }
 }
 
 fn read_mmfr0() -> u64 {

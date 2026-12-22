@@ -6,8 +6,6 @@ mod arch;
 #[cfg(target_os = "uefi")]
 mod boot;
 #[cfg(target_os = "uefi")]
-mod elf;
-#[cfg(target_os = "uefi")]
 mod paging;
 
 #[cfg(target_os = "uefi")]

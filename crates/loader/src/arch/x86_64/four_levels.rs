@@ -10,12 +10,11 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use epitaph_boot::PAGE_SIZE;
 use uefi::{
     boot::{self, AllocateType, MemoryType},
     println, Status,
 };
-
-use crate::paging::PAGE_SIZE;
 
 const CR4_LA57: u64 = 1 << 12;
 
