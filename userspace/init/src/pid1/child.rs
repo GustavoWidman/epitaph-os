@@ -210,10 +210,7 @@ fn mount(
     mode: u32,
     programs: &Programs,
 ) -> Result<(), Failure> {
-    let _ = fs::DirBuilder::new()
-        .recursive(true)
-        .mode(mode)
-        .create(place);
+    make_place(what, place, options, mode);
     let doing = || format!("mount {what} on {place}");
     let direct = unit::mount::options(options).filter(|_| !kind.is_empty() && kind != "auto");
     let Some(direct) = direct else {
@@ -236,6 +233,39 @@ fn mount(
         sys::mount(what, place, kind, call.flags as _, data).step(32, doing)?;
     }
     Ok(())
+}
+
+/// Makes what the mount needs to be there, as far as it can: the call that
+/// mounts says what is missing.
+fn make_place(what: &str, place: &str, options: &str, mode: u32) {
+    let make = |path: &str| {
+        let _ = fs::DirBuilder::new()
+            .recursive(true)
+            .mode(mode)
+            .create(path);
+    };
+    let has = |name: &str| options.split(',').any(|option| option == name);
+    let is_bind = has("bind") || has("rbind");
+    if is_bind && fs::metadata(what).is_ok_and(|source| !source.is_dir()) {
+        if let Some(parent) = Path::new(place).parent().and_then(Path::to_str) {
+            make(parent);
+        }
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode & 0o666)
+            .open(place);
+        return;
+    }
+    make(place);
+    if is_bind {
+        make(what);
+    }
+    for option in options.split(',') {
+        if let Some(("upperdir" | "workdir", path)) = option.split_once('=') {
+            make(path);
+        }
+    }
 }
 
 fn execute(program: &str, arguments: &[String], environment: &Environment) -> Failure {
