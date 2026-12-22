@@ -291,6 +291,10 @@ impl Cache {
             }
             EPOCH.fetch_add(1, Ordering::SeqCst);
             self.collect();
+            if !self.retired.is_empty() {
+                // A thread can be in a loop that never leaves its unit.
+                self.threads.interrupt();
+            }
         }
     }
 

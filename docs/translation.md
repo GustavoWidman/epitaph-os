@@ -452,6 +452,9 @@ Invalidation removes the affected roots from the index,
 clears cached targets on all threads and redirects links to exit stubs.
 It then advances the epoch. Until the last thread in an earlier epoch
 returns, the code, recovery sites, counters and exit tokens stay live.
+Threads that run code at that time get an empty notification, at which a
+loop returns to the dispatcher, as a loop within a retired unit would
+otherwise go on with the old instructions forever.
 The [arena](../userspace/translator/src/arena.rs) coalesces their spans
 for reuse once the dispatcher can no longer return to them. On exhaustion,
 the dispatcher requests a poll from threads that could retain old code.
