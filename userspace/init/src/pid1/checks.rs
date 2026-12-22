@@ -185,7 +185,8 @@ fn virtualization(argument: &str) -> bool {
     let flagged = processor
         .lines()
         .any(|line| line.starts_with("flags") && line.contains(" hypervisor"));
-    let machine = vendor.contains("QEMU") || flagged;
+    let machine =
+        vendor.contains("QEMU") || flagged || in_device_tree(Path::new("/proc/device-tree"));
     match argument {
         "vm" => machine && !container,
         "container" => container,
@@ -194,6 +195,15 @@ fn virtualization(argument: &str) -> bool {
         "qemu" => machine,
         argument => boolean(argument).is_some_and(|wanted| wanted == (machine || container)),
     }
+}
+
+/// Whether the device tree at `tree` is that of a virtual machine: it names a
+/// hypervisor, QEMU's configuration device or the machine that has no name.
+fn in_device_tree(tree: &Path) -> bool {
+    let qemu = |entry: fs::DirEntry| entry.file_name().to_string_lossy().contains("fw-cfg");
+    tree.join("hypervisor/compatible").exists()
+        || fs::read_dir(tree).is_ok_and(|entries| entries.flatten().any(qemu))
+        || fs::read(tree.join("compatible")).is_ok_and(|text| text == b"linux,dummy-virt\0")
 }
 
 type Order = fn(Ordering) -> bool;
