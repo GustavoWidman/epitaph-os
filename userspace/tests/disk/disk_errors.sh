@@ -5,6 +5,7 @@
 # fails, and the filesystem and the root work on.
 fail() { echo "$*" >&2; exit 1; }
 
+mountpoint -q /sys || mount -t sysfs none /sys
 spare=$(findfs LABEL=spare) || fail "no disk is labelled spare"
 at=/tmp/spare
 mkdir $at && mount -t ext4 "$spare" $at || fail "cannot mount $spare"

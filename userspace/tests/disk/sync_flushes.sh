@@ -3,6 +3,7 @@
 # device tells.
 set -eu
 PATH=/nix/profile/disk:/nix/profile/bin:/bin
+mountpoint -q /sys || mount -t sysfs none /sys
 fail() { echo "$*"; exit 1; }
 image=/flushed.img
 mkdir /flushed /over
