@@ -111,6 +111,14 @@ pub(crate) fn to_user(mut buf: u64) -> impl FnMut(&[u8]) -> vfs::Result<usize> {
     }
 }
 
+/// How many of `count` bytes go to or from `file` in one piece at most.
+fn most_at_once(file: &OpenFile, count: usize) -> usize {
+    match count > IO_CHUNK {
+        true => file.longest_message().max(IO_CHUNK),
+        false => IO_CHUNK,
+    }
+}
+
 /// Reads up to `count` bytes of `file`, from `offset` on or from its own
 /// position, and hands them to `sink`. A file that only comes up short at
 /// its end is read to there, and any other once, as it may have no more for
@@ -122,7 +130,7 @@ fn read_to(
     sink: &mut dyn FnMut(&[u8]) -> vfs::Result<usize>,
 ) -> Result {
     let count = (count as usize).min(MAX_COUNT);
-    let most = file.longest_message().max(IO_CHUNK);
+    let most = most_at_once(file, count);
     let mut done = 0;
     loop {
         let len = (count - done).min(most);
@@ -347,7 +355,7 @@ fn write_from(
             Some(at) => file.pwrite_as(flags, &vfs::gathered(len, gather)?, at),
         }
     };
-    let most = file.longest_message().max(IO_CHUNK);
+    let most = most_at_once(file, count);
     let mut write = || {
         let mut done = 0;
         loop {

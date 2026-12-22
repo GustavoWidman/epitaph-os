@@ -19,6 +19,7 @@ use super::{
 };
 use crate::{
     cgroup::memory,
+    mm::asked,
     pipe::{self, Claim},
     process::file,
     uaccess,
@@ -110,8 +111,10 @@ fn copy(input: &mut End, output: &mut End, len: usize, nonblocking: bool) -> Res
             false => copy_from_file(input, output, len, nonblocking),
         };
     }
-    memory::wait_for_room(len.min(CHUNK))?;
-    let mut buf = vec![0u8; len.min(CHUNK)];
+    // One write is one message to some files, which may be long.
+    let room = len.min(CHUNK.max(output.file.longest_message()));
+    memory::wait_for_room(room)?;
+    let mut buf = asked::filled(0, room)?;
     let mut done = 0;
     while done < len {
         let blocking_ends = nonblocking || done > 0;
@@ -219,18 +222,19 @@ fn copy_from_file(
 ) -> Result<usize> {
     let to_itself = !output.pipe && input.file.shares_data_with(output.file);
     let mut buffer = Vec::new();
+    // A file of messages gives one for each read that has room for it.
+    let most = FILE_CHUNK.max(input.file.longest_message());
     let mut done = 0;
     while done < len {
         let blocking_ends = nonblocking || done > 0;
-        let want = (len - done).min(FILE_CHUNK);
+        let want = (len - done).min(most);
         let step = output.room(want, blocking_ends).and_then(|want| {
             let mut sink = |bytes: &[u8]| {
                 if !to_itself {
                     return output.write(bytes);
                 }
                 buffer.clear();
-                let room = buffer.try_reserve(bytes.len());
-                room.map_err(|_| Errno::ENOMEM)?;
+                asked::grow(&mut buffer, bytes.len())?;
                 buffer.extend_from_slice(bytes);
                 output.write(&buffer)
             };
