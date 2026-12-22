@@ -497,6 +497,49 @@ fn notify_reload_goes_through_a_signal_and_two_messages() {
 }
 
 #[test]
+fn a_reload_may_begin_and_end_in_one_message() {
+    let mut world = started("Type=notify-reload\nExecStart=/daemon");
+    world.notify("a.service", "READY=1");
+    world.request(Request::Reload, "a.service", JobMode::Replace);
+    world.notify("a.service", "RELOADING=1\nREADY=1\nMONOTONIC_USEC=10000000");
+    assert_eq!(world.state("a.service"), "active (running)");
+    assert_eq!(world.last_result(), Some(JobResult::Done));
+    world.request(Request::Reload, "a.service", JobMode::Replace);
+    world.notify("a.service", "RELOADING=1\nMONOTONIC_USEC=10000000");
+    world.notify("a.service", "RELOADING=1\nREADY=1\nMONOTONIC_USEC=10000000");
+    assert_eq!(world.state("a.service"), "active (running)");
+}
+
+#[test]
+fn a_reload_has_one_timeout_for_both_of_its_steps() {
+    let mut world = started("Type=notify-reload\nExecStart=/daemon\nTimeoutStartSec=10");
+    world.notify("a.service", "READY=1");
+    world.request(Request::Reload, "a.service", JobMode::Replace);
+    world.pass(6.0);
+    world.notify("a.service", "RELOADING=1\nMONOTONIC_USEC=16000000");
+    world.pass(3.0);
+    assert_eq!(world.state("a.service"), "reloading (reload-notify)");
+    world.pass(1.0);
+    assert_eq!(world.state("a.service"), "active (running)");
+    assert_eq!(world.last_result(), Some(JobResult::Failed));
+}
+
+#[test]
+fn a_service_may_stop_in_the_middle_of_a_reload() {
+    for told in ["", "RELOADING=1\nMONOTONIC_USEC=10000000"] {
+        let mut world = started("Type=notify-reload\nExecStart=/daemon");
+        world.notify("a.service", "READY=1");
+        world.request(Request::Reload, "a.service", JobMode::Replace);
+        world.notify("a.service", told);
+        world.notify("a.service", "STOPPING=1");
+        assert_eq!(world.state("a.service"), "deactivating (stop-sigterm)");
+        world.exit("a.service", Exit::SUCCESS);
+        assert_eq!(world.state("a.service"), "inactive (dead)");
+        assert_eq!(world.result("a.service"), "success");
+    }
+}
+
+#[test]
 fn idle_starts_while_another_job_is_running() {
     for output in ["journal", "tty"] {
         let mut world = World::new(&[

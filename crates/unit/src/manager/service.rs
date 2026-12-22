@@ -1333,7 +1333,11 @@ impl<F: Files> Manager<F> {
         if watched && (message.watchdog || message.watchdog_usec.is_some()) {
             self.arm_watchdog(unit);
         }
-        if message.stopping && self.service_state(unit).phase == Phase::Running {
+        let stops = matches!(
+            self.service_state(unit).phase,
+            Phase::Running | Phase::ReloadSignal | Phase::ReloadNotify
+        );
+        if message.stopping && stops {
             let timeout = self.service(unit).stop_timeout;
             self.set_phase(unit, Phase::StopSigterm, timeout);
         }
@@ -1346,7 +1350,12 @@ impl<F: Files> Manager<F> {
                     self.start_commands(unit, Phase::StartPost);
                     return;
                 }
-                Phase::ReloadNotify if !message.reloading => {
+                Phase::ReloadNotify => {
+                    self.enter_running(unit, Outcome::Success);
+                    return;
+                }
+                // It says at once that the reload began and ended.
+                Phase::ReloadSignal if message.reloading => {
                     self.enter_running(unit, Outcome::Success);
                     return;
                 }
@@ -1356,7 +1365,12 @@ impl<F: Files> Manager<F> {
         if message.reloading {
             let timeout = self.service(unit).start_timeout();
             match phase {
-                Phase::ReloadSignal => self.set_phase(unit, Phase::ReloadNotify, timeout),
+                Phase::ReloadSignal => {
+                    // The time for the whole reload runs from the signal.
+                    let deadline = self.service_state(unit).deadline;
+                    self.set_phase(unit, Phase::ReloadNotify, timeout);
+                    self.service_state_mut(unit).deadline = deadline;
+                }
                 // A reload of its own accord.
                 Phase::Running if !message.ready => {
                     self.set_phase(unit, Phase::ReloadNotify, timeout);
