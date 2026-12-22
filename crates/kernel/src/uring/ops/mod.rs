@@ -378,6 +378,13 @@ impl Memory {
                 taken: taken @ None,
             } => {
                 let buffers = ring.take_buffer(*id, *most, *is_bundle)?;
+                // Some operations never touch the bytes that they count.
+                if !buffers.are_in_reach() {
+                    return Err(match is_bundle {
+                        true => Errno::EFAULT,
+                        false => Errno::ENOBUFS,
+                    });
+                }
                 self.vectors = match buffers.one(*most) {
                     Some(vector) => Vectors::one(vector.iov_base, vector.iov_len),
                     None => Vectors::Several(buffers.vectors(*most)),
