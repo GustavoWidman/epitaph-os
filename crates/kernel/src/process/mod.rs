@@ -95,7 +95,7 @@ use crate::{
         },
         VirtAddr, PAGE_SIZE,
     },
-    namespace::{Identity, Namespaces, PidNs},
+    namespace::{Identity, Namespaces, NetNs, PidNs},
     poll::Head,
     profile::{self, Work},
     sched::{self, with_current, Split, Task, WaitQueue},
@@ -1031,6 +1031,15 @@ impl Process {
             let mut users = threads.iter().filter_map(|task| task.user());
             users.find_map(Thread::live_mm)
         })
+    }
+
+    /// The network namespace of the first thread, unless that has ended. It
+    /// may end meanwhile, and leave the last of its other namespaces here,
+    /// whose mounts take more than the lock of the threads allows.
+    pub fn net(&self) -> Option<NetNs> {
+        let first = |threads: &[Arc<Task>]| threads.first()?.user()?.live_namespaces();
+        let namespaces = self.with_threads(first)?;
+        Some(namespaces.net.clone())
     }
 
     /// What the process is called: its first thread, or that one's last name
