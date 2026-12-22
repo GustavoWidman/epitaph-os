@@ -11,7 +11,7 @@ use dbus::Value;
 use dbus::Value::{Bool, Bytes, Struct, I32, U32, U64};
 
 use super::properties::{bind_rules, optional, row, string, strings, Table};
-use crate::config::exec::{Directories, DirectoryKind, Exec, COREDUMP_FILTER};
+use crate::config::exec::{Directories, DirectoryKind, Exec};
 use crate::config::resources::DevicePolicy;
 use crate::config::sandbox::{
     family_name, Place, PrivateTmp, PrivateUsers, Propagation, ProtectControlGroups,
@@ -149,6 +149,11 @@ pub(super) const DIRECTORY_LINKS: Table<Exec> = directory_links! {
     "LogsDirectorySymlink" => Logs,
 };
 
+/// Next to the settings is the filter of processes without one.
+pub(super) const CORE_DUMPS: Table<Exec, u64> = &[row("CoredumpFilter", "t", |it, own| {
+    U64(it.coredump_filter.unwrap_or(*own))
+})];
+
 pub(super) const EXEC: Table<Exec> = &[
     row("Environment", "as", |it, _| environment(&it.environment)),
     row("EnvironmentFiles", "a(sb)", |it, _| {
@@ -172,9 +177,6 @@ pub(super) const EXEC: Table<Exec> = &[
         string(format!("{optional}{}", directory.path))
     }),
     row("UMask", "u", |it, _| U32(it.umask)),
-    row("CoredumpFilter", "t", |it, _| {
-        U64(it.coredump_filter.unwrap_or(COREDUMP_FILTER))
-    }),
     row("LogExtraFields", "aay", |it, _| {
         let fields = it.log_extra_fields.iter();
         let fields = fields.map(|field| Value::Bytes(field.clone().into_bytes()));

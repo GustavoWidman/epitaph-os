@@ -754,6 +754,23 @@ fn a_socket_the_manager_provides_has_an_empty_list_of_addresses() {
     assert_eq!(socket["Listen"], Array("(ss)".into(), Vec::new()));
 }
 
+/// The kernel may be built with another filter than what `default` stands for.
+#[test]
+fn a_service_without_a_filter_of_core_dumps_has_that_of_the_manager() {
+    let service = |settings: &str| {
+        format!("[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/a\n{settings}")
+    };
+    let mut world = World::new(&[
+        ("own.service", &service("")),
+        ("default.service", &service("CoredumpFilter=default")),
+    ]);
+    for (name, filter) in [("own.service", 0x23), ("default.service", 0x33)] {
+        world.start(name);
+        let service = unit(&world, name, "Service");
+        assert_eq!(service["CoredumpFilter"], U64(filter), "{name}");
+    }
+}
+
 #[test]
 fn timer_clocks_are_distinct() {
     let mut world = World::new(&[

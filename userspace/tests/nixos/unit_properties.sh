@@ -331,4 +331,5 @@ UNIT
 systemctl daemon-reload
 systemctl start props-core.service
 same "the filter of core dumps" "$(cat /run/props-core)" 00000012
-same "without a filter" "$(show CoredumpFilter props.service)" 0x33
+own=$(cat /proc/1/coredump_filter)
+same "without a filter" "$(show CoredumpFilter props.service)" "$(printf '%#x' "0x$own")"
