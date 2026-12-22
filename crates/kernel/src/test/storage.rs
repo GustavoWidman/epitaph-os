@@ -11,7 +11,7 @@ use core::{
     time::Duration,
 };
 
-use abi::Errno;
+use abi::{Errno, FallocFlags};
 use ext4::craft::{Builder, DirFormat, Options, Piece, ROOT};
 use vfs::{ahead::Nearby, Dev, FileOps, FileSystem, FileType, Page, PAGE_SIZE};
 use virtio::{Descriptor, Layout, Segment as Buffer, SplitQueue, DESC_F_NEXT, DESC_F_WRITE};
@@ -55,6 +55,9 @@ pub(super) const TESTS: &[Test] = &[
     ("ext4_read_write", ext4_read_write),
     ("ext4_commit_under_way", ext4_commit_under_way),
     ("ext4_unlinked_while_open", ext4_unlinked_while_open),
+    ("ext4_room_beside_others", ext4_room_beside_others),
+    ("ext4_inode_beside_others", ext4_inode_beside_others),
+    ("ext4_too_large_for_a_commit", ext4_too_large_for_a_commit),
     ("ext4_short_of_memory", ext4_short_of_memory),
     ("kernel_waits_for_memory", kernel_waits_for_memory),
     ("loop_short_of_memory", loop_short_of_memory),
@@ -1202,6 +1205,230 @@ fn ext4_unlinked_while_open() -> TestResult {
         after.free_blocks == before.free_blocks && after.free_files == before.free_files,
         "the last reference went and the file's space did not come back",
     )
+}
+
+/// Runs `work` with `hook` at the points where a search for room can lose to
+/// others, for as long as it is the calling thread that comes to them.
+fn with_pauses<T>(
+    hook: impl Fn(ext4fs::pause::Point) + Send + Sync + 'static,
+    work: impl FnOnce() -> T,
+) -> T {
+    let me = sched::current().id();
+    ext4fs::pause::set(Some(Arc::new(move |point| {
+        if sched::current().id() == me {
+            hook(point);
+        }
+    })));
+    let result = work();
+    ext4fs::pause::set(None);
+    result
+}
+
+/// A thread that does a thing when it is told to.
+struct Other {
+    wanted: AtomicUsize,
+    done: AtomicUsize,
+    over: AtomicBool,
+    join: Arc<Join>,
+}
+
+impl Other {
+    fn start(
+        mut work: impl FnMut() -> TestResult + Send + 'static,
+    ) -> Result<Arc<Self>, &'static str> {
+        let other = Arc::new(Self {
+            wanted: AtomicUsize::new(0),
+            done: AtomicUsize::new(0),
+            over: AtomicBool::new(false),
+            join: Join::new(),
+        });
+        let told = other.clone();
+        other.join.spawn(move || {
+            loop {
+                // What it was told to do before the end is still done.
+                let over = told.over.load(Ordering::Acquire);
+                if told.done.load(Ordering::Relaxed) < told.wanted.load(Ordering::Acquire) {
+                    work()?;
+                    told.done.fetch_add(1, Ordering::Release);
+                } else if over {
+                    return Ok(());
+                } else {
+                    sched::sleep(Duration::from_millis(1));
+                }
+            }
+        })?;
+        Ok(other)
+    }
+
+    /// Has it work once more, and gives it a moment for that. It is not
+    /// through by then if it waits for the caller.
+    fn work(&self) {
+        let goal = self.wanted.fetch_add(1, Ordering::Release) + 1;
+        let end = time::now() + Duration::from_millis(200);
+        while self.done.load(Ordering::Acquire) < goal && time::now() < end {
+            sched::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn end(&self) -> TestResult {
+        self.over.store(true, Ordering::Release);
+        self.join.wait(1)
+    }
+}
+
+/// Makes a file of `len` bytes at `name` and removes it.
+fn make_and_remove(root: &Arc<dyn vfs::Inode>, name: &[u8], len: u64) -> Result<(), Errno> {
+    let file = root.create(name, new_node(vfs::NodeKind::Regular))?;
+    let made = file.fallocate(FallocFlags(0), 0, len);
+    drop(file);
+    root.unlink(name)?;
+    made
+}
+
+/// A file finds room on a disk that has it for this file and three others at
+/// any time, though somebody else makes and removes three whenever the caller
+/// is about to try: once it has its turn to commit, then after each commit.
+fn ext4_room_beside_others() -> TestResult {
+    use ext4fs::pause::Point;
+    /// A quarter of the disk finds no room beside three of them, for what is
+    /// kept for extents, until a commit gives the blocks of one back.
+    const FILES: u64 = 4;
+
+    for tries in [1, usize::MAX] {
+        let (device, _) = ram_device(writable_image(), 128);
+        let fs = ext4fs::mount(device, String::from("ram"), false)
+            .map_err(|_| "the image did not mount read-write")?;
+        let root = fs.root();
+        fs.sync().map_err(|_| "sync failed")?;
+        let free = fs.stats().ok_or("no statfs counts")?.free_blocks;
+        let len = free / FILES * PAGE;
+        let three = {
+            let root = root.clone();
+            move |name: &[u8]| (1..FILES).try_for_each(|_| make_and_remove(&root, name, len))
+        };
+
+        let mine = root
+            .create(b"mine", new_node(vfs::NodeKind::Regular))
+            .map_err(|_| "create failed")?;
+        three(b"first").map_err(|_| "no room on an empty disk")?;
+        let other = Other::start(move || three(b"other").map_err(|_| "the others found no room"))?;
+        let turns = Arc::new(AtomicUsize::new(0));
+        let hook = {
+            let (fs, other, turns) = (fs.clone(), other.clone(), turns.clone());
+            move |point| match point {
+                // Somebody else commits first.
+                Point::NoRoom => drop(fs.sync()),
+                Point::Turn if turns.fetch_add(1, Ordering::Relaxed) < tries => other.work(),
+                Point::Turn => {}
+            }
+        };
+        let made = with_pauses(hook, || mine.fallocate(FallocFlags(0), 0, len));
+        drop(mine);
+        let removed = root.unlink(b"mine");
+        other.end()?;
+        check(
+            turns.load(Ordering::Relaxed) != 0,
+            "the file found room without a commit",
+        )?;
+        check(made.is_ok(), "no room beside files that others remove")?;
+        check(removed.is_ok(), "unlink failed")?;
+        fs.unmounted();
+    }
+    Ok(())
+}
+
+/// An inode that comes back goes to the one who waits for it, not to one who
+/// asks for it later.
+fn ext4_inode_beside_others() -> TestResult {
+    use ext4fs::pause::Point;
+
+    let image = Builder::new(Options {
+        blocks: 768,
+        inodes_per_group: 32,
+        ..Options::default()
+    });
+    let (device, _) = ram_device(image.finish(), 128);
+    let fs = ext4fs::mount(device, String::from("ram"), false)
+        .map_err(|_| "the image did not mount read-write")?;
+    let root = fs.root();
+    let create = |name: &[u8]| {
+        root.create(name, new_node(vfs::NodeKind::Regular))
+            .map(drop)
+    };
+    let mut files = 0;
+    while create(format!("file-{files}").as_bytes()).is_ok() {
+        files += 1;
+    }
+    check(files > 1, "no inode on an empty disk")?;
+
+    // The other gets the inode of the caller's file in the end.
+    let other = {
+        let root = root.clone();
+        Other::start(move || {
+            let made = root.create(b"other", new_node(vfs::NodeKind::Regular));
+            check(made.is_ok(), "the other found no inode")
+        })?
+    };
+    let hook = {
+        let (root, other) = (root.clone(), other.clone());
+        let turns = AtomicUsize::new(0);
+        move |point| match point {
+            Point::NoRoom => drop(root.unlink(b"file-0")),
+            Point::Turn if turns.fetch_add(1, Ordering::Relaxed) == 0 => other.work(),
+            Point::Turn => {}
+        }
+    };
+    let made = with_pauses(hook, || create(b"mine"));
+    // The other may be anywhere on its way to the commit that it waits for.
+    let removed = root.unlink(b"file-1");
+    other.end()?;
+    check(made.is_ok(), "somebody else took the inode")?;
+    check(removed.is_ok(), "unlink failed")?;
+    fs.unmounted();
+    Ok(())
+}
+
+/// A file that is larger than all that a commit can give back fails without
+/// one.
+fn ext4_too_large_for_a_commit() -> TestResult {
+    let (device, _) = ram_device(writable_image(), 128);
+    let fs = ext4fs::mount(device, String::from("ram"), false)
+        .map_err(|_| "the image did not mount read-write")?;
+    let root = fs.root();
+    fs.sync().map_err(|_| "sync failed")?;
+    let free = fs.stats().ok_or("no statfs counts")?.free_blocks;
+    let len = free / 4 * PAGE;
+
+    // One removed file is open, and the blocks of another wait for a commit.
+    let open = root
+        .create(b"open", new_node(vfs::NodeKind::Regular))
+        .map_err(|_| "create failed")?;
+    open.fallocate(FallocFlags(0), 0, len)
+        .map_err(|_| "no room on an empty disk")?;
+    root.unlink(b"open").map_err(|_| "unlink failed")?;
+    make_and_remove(&root, b"gone", len).map_err(|_| "no room beside another file")?;
+
+    let large = root
+        .create(b"large", new_node(vfs::NodeKind::Regular))
+        .map_err(|_| "create failed")?;
+    let turns = Arc::new(AtomicUsize::new(0));
+    let hook = {
+        let turns = turns.clone();
+        move |point| {
+            if point == ext4fs::pause::Point::Turn {
+                turns.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    };
+    let made = with_pauses(hook, || large.fallocate(FallocFlags(0), 0, free * PAGE));
+    check(made == Err(Errno::ENOSPC), "a file larger than the room")?;
+    check(
+        turns.load(Ordering::Relaxed) == 1,
+        "commits for room that they cannot make",
+    )?;
+    drop((open, large));
+    fs.unmounted();
+    Ok(())
 }
 
 /// Runs `work` while no memory is left for the contents of files.
