@@ -1,6 +1,7 @@
 [workspace]
 exclude = ["userspace/tests/cairn-loads", "crates/cairn/fuzz"]
 members = [
+  "crates/aes",
   "crates/abi",
   "crates/activation",
   "crates/ata",
