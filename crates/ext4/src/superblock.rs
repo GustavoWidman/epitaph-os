@@ -87,6 +87,8 @@ pub(crate) struct Superblock {
     pub block_shift: u32,
     pub blocks_count: u64,
     pub reserved_blocks: u64,
+    /// The user and the group that may allocate them, beside root.
+    pub reserved_for: (u32, u32),
     pub first_data_block: u32,
     pub blocks_per_group: u32,
     pub inodes_per_group: u32,
@@ -261,6 +263,7 @@ impl Superblock {
             block_shift,
             blocks_count,
             reserved_blocks,
+            reserved_for: (le16(b, 0x50).into(), le16(b, 0x52).into()),
             first_data_block,
             blocks_per_group,
             inodes_per_group,

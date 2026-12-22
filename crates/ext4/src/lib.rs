@@ -232,8 +232,10 @@ pub struct Stats {
     /// The free blocks that the next commit frees: no call hands them out
     /// before it.
     pub uncommitted_blocks: u64,
-    /// Blocks only the reserved user may allocate.
+    /// Blocks kept for root and the user and the group in `reserved_for`:
+    /// [`Filesystem::keep_blocks`] keeps them from the others.
     pub reserved_blocks: u64,
+    pub reserved_for: (u32, u32),
     pub inodes: u32,
     /// The sum of the group descriptors' free inode counts.
     pub free_inodes: u32,
@@ -251,6 +253,8 @@ pub struct Filesystem<S: BlockSource> {
     source: S,
     sb: Superblock,
     free_blocks: u64,
+    /// How many of them allocations have to leave.
+    kept_blocks: u64,
     free_inodes: u32,
     /// What a mounted filesystem keeps to write; `None` for [`open`].
     ///
@@ -383,6 +387,7 @@ impl<S: BlockSource> Filesystem<S> {
             source,
             sb,
             free_blocks: 0,
+            kept_blocks: 0,
             free_inodes: 0,
             state: None,
             verified: Verified::new(),
@@ -425,6 +430,7 @@ impl<S: BlockSource> Filesystem<S> {
             free_blocks: self.free_blocks,
             uncommitted_blocks: self.uncommitted_blocks(),
             reserved_blocks: self.sb.reserved_blocks,
+            reserved_for: self.sb.reserved_for,
             inodes: self.sb.inodes_count,
             free_inodes: self.free_inodes,
             name_max: dir::NAME_MAX as u32,

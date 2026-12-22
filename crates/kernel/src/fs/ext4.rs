@@ -57,12 +57,12 @@ use alloc::{
 };
 use core::{
     ops::{Deref, Range},
-    sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering},
     time::Duration,
 };
 
 use abi::{Errno, FallocFlags, Timespec};
-use cred::FILE_CAPS_XATTR;
+use cred::{Capability, Cred, FILE_CAPS_XATTR};
 use ext4::{BlockSource, Error, Filesystem, Options};
 use vfs::{
     ahead::{Faults, Marks, Nearby, Reads},
@@ -413,6 +413,7 @@ mod mounted {
 
     impl Drop for Writer<'_> {
         fn drop(&mut self) {
+            self.keep_blocks(0);
             self.mounted
                 .space
                 .store(Space::new(&self.stats()).0, Ordering::Release);
@@ -471,6 +472,11 @@ struct Shared {
     mounts: AtomicUsize,
     /// Whether a new file gets the group of its directory in any case.
     grpid: AtomicBool,
+    /// The blocks reserved for root, and the user and the group that may
+    /// take them too.
+    root_blocks: u64,
+    resuid: AtomicU32,
+    resgid: AtomicU32,
 }
 
 impl Shared {
@@ -479,6 +485,41 @@ impl Shared {
         if let Some(grpid) = options.grpid {
             self.grpid.store(grpid, Ordering::Relaxed);
         }
+        if let Some(uid) = options.resuid {
+            self.resuid.store(uid, Ordering::Relaxed);
+        }
+        if let Some(gid) = options.resgid {
+            self.resgid.store(gid, Ordering::Relaxed);
+        }
+    }
+
+    /// How many free blocks the calling thread has to leave: those reserved
+    /// for root, unless it is privileged or the user or in the group that
+    /// may take them. The kernel's own threads may.
+    fn kept_from_caller(&self) -> u64 {
+        let may_take = |cred: &Arc<Cred>| {
+            let gid = self.resgid.load(Ordering::Relaxed);
+            cred.fsuid == self.resuid.load(Ordering::Relaxed)
+                || gid != 0 && cred.in_group(gid)
+                || cred.capable(Capability::SysResource)
+        };
+        let is_program = self.root_blocks != 0 && sched::current().user().is_some();
+        match is_program && !process::with_cred(may_take) {
+            true => self.root_blocks,
+            false => 0,
+        }
+    }
+
+    /// The filesystem for a change that takes blocks nobody reserved, of
+    /// which it leaves those that are not the caller's to take. The next
+    /// one to write it is free of that.
+    fn write_as_caller(&self) -> mounted::Writer<'_> {
+        let kept = self.kept_from_caller();
+        let mut fs = self.fs.write();
+        if kept != 0 {
+            fs.keep_blocks(kept + self.reserved.load(Ordering::Relaxed));
+        }
+        fs
     }
 
     fn writable(&self) -> Result<(), Errno> {
@@ -727,14 +768,15 @@ impl Shared {
 
     /// Promises `blocks` blocks to pages that have none yet, if the
     /// filesystem has them beside its other promises and a margin for the
-    /// extent tree blocks their writeback may need, as Linux keeps one.
+    /// extent tree blocks their writeback may need, as Linux keeps one, and
+    /// beside what is kept from the caller.
     /// `None` when it may have them after a commit.
     fn reserve(&self, fs: &Filesystem<Source>, blocks: u64) -> Result<Option<()>, Errno> {
         if blocks == 0 {
             return Ok(Some(()));
         }
         let stats = fs.stats();
-        let margin = (stats.blocks / 50).clamp(16, 4096);
+        let margin = (stats.blocks / 50).clamp(16, 4096) + self.kept_from_caller();
         let promised = self
             .reserved
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |promised| {
@@ -1278,6 +1320,7 @@ fn start(
     read_only: bool,
     options: MountOptions,
 ) -> Result<Arc<Ext4Fs>, Errno> {
+    let stats = fs.stats();
     let shared = Arc::new(Shared {
         block_size: u64::from(fs.block_size()),
         fs: mounted::Mounted::new(fs),
@@ -1299,6 +1342,9 @@ fn start(
         stop: AtomicBool::new(false),
         mounts: AtomicUsize::new(1),
         grpid: AtomicBool::new(false),
+        root_blocks: stats.reserved_blocks,
+        resuid: AtomicU32::new(stats.reserved_for.0),
+        resgid: AtomicU32::new(stats.reserved_for.1),
     });
     shared.configure(&options);
     match run(&shared) {
@@ -1335,6 +1381,9 @@ pub struct MountOptions {
     noload: bool,
     /// `grpid`: a new file gets the group of its directory.
     grpid: Option<bool>,
+    /// The user and the group that may take the blocks reserved for root.
+    resuid: Option<u32>,
+    resgid: Option<u32>,
 }
 
 impl MountOptions {
@@ -1376,7 +1425,15 @@ impl MountOptions {
             "inode_readahead_blks" => n == 0 || n.is_power_of_two() && n <= 1 << 30,
             "journal_ioprio" => n <= 7,
             "mb_optimize_scan" => n <= 1,
-            "resuid" | "resgid" => n != u32::MAX,
+            "resuid" | "resgid" if n == u32::MAX => false,
+            "resuid" => {
+                self.resuid = Some(n);
+                true
+            }
+            "resgid" => {
+                self.resgid = Some(n);
+                true
+            }
             "sb" if n != 1 => {
                 log!(
                     Error,
@@ -2774,7 +2831,7 @@ impl Node {
         };
         let _changes = self.shared.changes.read();
         let moved = {
-            let mut fs = self.shared.fs.write();
+            let mut fs = self.shared.write_as_caller();
             let moved = fs.uninline(self.ino, now()).map_err(report)?;
             let raw = fs.unlinked_inode(self.ino).map_err(report)?;
             self.changed(&fs, raw, true);
@@ -4089,7 +4146,7 @@ impl Inode for Node {
         };
         self.shared.room_for_names()?;
         let child = {
-            let mut fs = self.shared.fs.write();
+            let mut fs = self.shared.write_as_caller();
             let raw = fs.create(self.ino, name, new, now()).map_err(report)?;
             self.shared.refresh(&fs, self.ino);
             self.name(name, Some(raw.ino));
@@ -4114,7 +4171,7 @@ impl Inode for Node {
             xattrs: &stored_acls(&node.acls),
         };
         let file = {
-            let mut fs = self.shared.fs.write();
+            let mut fs = self.shared.write_as_caller();
             let raw = fs.create_unnamed(self.ino, new, now()).map_err(report)?;
             let file = Node::insert(&self.shared, &fs, raw);
             file.keep_acls(node.acls);
@@ -4133,7 +4190,7 @@ impl Inode for Node {
         let target = self.of(inode)?;
         self.shared.room_for_names()?;
         {
-            let mut fs = self.shared.fs.write();
+            let mut fs = self.shared.write_as_caller();
             let first = target.raw.lock().links == 0;
             if first && !target.linkable.load(Ordering::Relaxed) {
                 return Err(Errno::ENOENT);
@@ -4213,7 +4270,7 @@ impl Inode for Node {
             self.write_back_source(old_name, target, new_name)?;
         }
         {
-            let mut fs = self.shared.fs.write();
+            let mut fs = self.shared.write_as_caller();
             let moved = self.named(&fs, old_name)?.ok_or(Errno::ENOENT)?;
             let other = target.named(&fs, new_name)?;
             let replaced = fs
@@ -4310,7 +4367,7 @@ impl Inode for Node {
         // As on Linux, the bit stays when a list goes away.
         let drops_group_id = kind == AclKind::Access && acl.is_some() && !keeps_group_id;
         {
-            let mut fs = self.shared.fs.write();
+            let mut fs = self.shared.write_as_caller();
             let now = now();
             let mut acls = self.acls_in(&fs)?;
             let old = self.raw().perm();
@@ -4361,7 +4418,7 @@ impl Inode for Node {
             _ => return Err(Errno::EINVAL),
         };
         {
-            let mut fs = self.shared.fs.write();
+            let mut fs = self.shared.write_as_caller();
             self.file_caps.store(FILE_CAPS_UNKNOWN, Ordering::Release);
             match fs.set_xattr(self.ino, name, value, how, now()) {
                 Ok(()) => {}
