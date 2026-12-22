@@ -8,4 +8,10 @@ pid=$(cat /run/escaped)
 shown() { systemctl status escape.service | grep -q "$pid sleep 1000"; }
 until_ shown
 systemctl stop escape.service
-[ ! -e "/proc/$pid" ] || fail "the process is still there"
+# A group is empty once its last process ends, a moment before the manager
+# collects that.
+state=$(sed -n 's/^State:[[:space:]]*//p' "/proc/$pid/status" 2> /dev/null)
+case $state in
+    "" | Z*) ;;
+    *) fail "the process is still there: $state" ;;
+esac
