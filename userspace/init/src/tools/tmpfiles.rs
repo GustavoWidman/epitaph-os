@@ -705,7 +705,11 @@ impl Run<'_> {
         } else if source.is_dir() {
             fs::DirBuilder::new().mode(0o700).create(to)
         } else {
-            File::create_new(to)
+            // Its mode comes last, when the owner is right.
+            let mut options = OpenOptions::new();
+            let options = options.write(true).create_new(true).mode(0o600);
+            options
+                .open(to)
                 .and_then(|mut file| io::copy(&mut File::open(from)?, &mut file).map(drop))
         };
         let exists = match made {

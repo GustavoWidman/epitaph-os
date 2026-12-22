@@ -142,6 +142,32 @@ fn writing_does_not_wait_for_a_reader() {
 }
 
 #[test]
+fn a_copy_is_private_until_it_is_whole() {
+    let root = scratch("copy");
+    let source = root.join("source");
+    let name = c_string(&source.to_string_lossy());
+    // SAFETY: `name` outlives the call.
+    check(unsafe { libc::mkfifo(name.as_ptr(), 0o640) }).unwrap();
+    std::thread::scope(|scope| {
+        let copy = scope.spawn(|| apply(&root, "C /copy - - - - /source"));
+        // The copy waits for somebody to write into the FIFO.
+        let made = loop {
+            match fs::metadata(root.join("copy")) {
+                Ok(made) => break made,
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        };
+        assert_eq!(made.mode() & 0o077, 0);
+        fs::write(&source, "secret").unwrap();
+        assert_eq!(copy.join().unwrap(), [""; 0]);
+    });
+    let copy = root.join("copy");
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "secret");
+    assert_eq!(fs::metadata(copy).unwrap().mode() & 0o777, 0o640);
+    held::remove(&root).unwrap();
+}
+
+#[test]
 fn cleaning_can_keep_the_first_level() {
     let root = scratch("level");
     fs::create_dir_all(root.join("t/a/b")).unwrap();
