@@ -408,6 +408,7 @@ impl Init {
         let seed = u64::from_str_radix(host.boot_id.get(..16).unwrap_or("0"), 16).unwrap_or(0);
         let (complaints, complain) = sys::socket_pair(libc::SOCK_DGRAM)?;
         let mut manager = Manager::new(loader, generated, seed);
+        manager.configure_log(&setup::system_conf(), &command_line);
         manager.set_boot(Boot {
             initrd: initrd_began(),
             userspace,

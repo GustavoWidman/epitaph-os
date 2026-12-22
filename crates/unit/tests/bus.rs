@@ -1111,6 +1111,21 @@ mod calls {
         assert_eq!(level(&mut world), shown("debug"));
     }
 
+    #[test]
+    fn the_log_level_starts_as_it_is_configured() {
+        let mut world = World::new(&[]);
+        let conf = "[Manager]\nLogLevel=warning\n";
+        world.manager.configure_log(conf, "quiet");
+        assert!(world.manager.logs(4) && !world.manager.logs(5));
+        // The command line has the last word, unless it makes no sense.
+        world
+            .manager
+            .configure_log(conf, "systemd.log_level=3 quiet");
+        assert!(world.manager.logs(3) && !world.manager.logs(4));
+        world.manager.configure_log(conf, "systemd.log_level=loud");
+        assert!(world.manager.logs(4) && !world.manager.logs(5));
+    }
+
     fn dict(value: &Value) -> BTreeMap<&str, &Value> {
         let Array(signature, entries) = value else {
             panic!("{value:?}")
