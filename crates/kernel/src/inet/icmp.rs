@@ -606,6 +606,18 @@ pub struct RawSocket {
 }
 
 impl RawSocket {
+    /// How much is in `queue`, which Linux does not say of one that only
+    /// pings.
+    pub fn queued(&self, queue: super::Held) -> Result<i32, Errno> {
+        if self.ping {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        Ok(match queue {
+            super::Held::Received => self.state.lock().inbox.next_len() as i32,
+            super::Held::Sent => 0,
+        })
+    }
+
     pub fn new(family: Family, protocol: u8, owner: Owner, net: NetNs) -> Arc<RawSocket> {
         RawSocket::of(family, protocol, false, owner, net)
     }

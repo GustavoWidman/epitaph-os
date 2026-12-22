@@ -11,6 +11,7 @@ use super::{
     Outcome, Stage,
 };
 use crate::{
+    inet::Held,
     process::workers::Class,
     syscall::{
         inet::Source,
@@ -586,6 +587,8 @@ pub(super) fn command(sqe: &Sqe) -> Result<Action> {
     plain(How::Here, move |context| {
         let socket = AnySocket::of(context.file()).map_err(|_| Errno::EOPNOTSUPP)?;
         match command {
+            SOCKET_URING_OP_SIOCINQ => socket.queued(Held::Received),
+            SOCKET_URING_OP_SIOCOUTQ => socket.queued(Held::Sent),
             SOCKET_URING_OP_GETSOCKOPT if level != SocketOption::SOL_SOCKET.0 => {
                 Err(Errno::EOPNOTSUPP)
             }

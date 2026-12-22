@@ -163,6 +163,15 @@ impl AnySocket {
         })
     }
 
+    /// How much is in `queue`, which Linux says of the sockets of the network
+    /// alone.
+    pub fn queued(&self, queue: crate::inet::Held) -> Result {
+        match self {
+            AnySocket::Inet(socket) => Ok(socket.queued(queue)? as u64),
+            _ => Err(Errno::EOPNOTSUPP),
+        }
+    }
+
     /// Whether what is sent through it has no bounds between its pieces.
     pub fn is_stream(&self) -> bool {
         match self {

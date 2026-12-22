@@ -1884,6 +1884,17 @@ impl TcpSocket {
         Some((connection.readable() + usize::from(connection.fin_received())) as u32)
     }
 
+    /// How much is in `queue`; `EINVAL` for one that listens.
+    pub fn queued(&self, queue: super::Held) -> Result<i32, Errno> {
+        if self.listening() {
+            return Err(Errno::EINVAL);
+        }
+        Ok(match queue {
+            super::Held::Received => self.readable_bytes() as i32,
+            super::Held::Sent => self.info().send_queue as i32,
+        })
+    }
+
     /// The bytes ready to read, for `FIONREAD`.
     pub fn readable_bytes(&self) -> usize {
         let state = self.look();
@@ -2995,11 +3006,9 @@ impl FileOps for TcpSocket {
                 uaccess::write(arg, &i32::from(self.look().at_mark()))?;
                 Ok(0)
             }
-            Ioctl::TIOCOUTQ | Ioctl::FIONREAD | Ioctl::SIOCOUTQNSD if self.listening() => {
-                Err(Errno::EINVAL)
-            }
+            Ioctl::SIOCOUTQNSD if self.listening() => Err(Errno::EINVAL),
             Ioctl::TIOCOUTQ => {
-                uaccess::write(arg, &self.info().send_queue)?;
+                uaccess::write(arg, &self.queued(super::Held::Sent)?)?;
                 Ok(0)
             }
             Ioctl::SIOCOUTQNSD => {
@@ -3007,7 +3016,7 @@ impl FileOps for TcpSocket {
                 Ok(0)
             }
             Ioctl::FIONREAD => {
-                uaccess::write(arg, &(self.readable_bytes() as i32))?;
+                uaccess::write(arg, &self.queued(super::Held::Received)?)?;
                 Ok(0)
             }
             _ => ioctl::ioctl(&self.net, cmd, arg, ioctl::Scope::Inet),

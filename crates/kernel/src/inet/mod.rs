@@ -1883,7 +1883,25 @@ pub enum Socket {
     Raw(Arc<icmp::RawSocket>),
 }
 
+/// Bytes that a socket holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Held {
+    /// Those to read next, as `SIOCINQ` counts them.
+    Received,
+    /// Those that are not gone yet, as `SIOCOUTQ` counts them.
+    Sent,
+}
+
 impl Socket {
+    /// How much is in `queue`.
+    pub fn queued(&self, queue: Held) -> Result<i32, Errno> {
+        match self {
+            Socket::Tcp(socket) => socket.queued(queue),
+            Socket::Udp(socket) => Ok(socket.queued(queue)),
+            Socket::Raw(socket) => socket.queued(queue),
+        }
+    }
+
     pub fn of(file: &OpenFile) -> Option<Socket> {
         if let Some(socket) = file.ops_as::<tcp::TcpSocket>() {
             return Some(Socket::Tcp(socket));
