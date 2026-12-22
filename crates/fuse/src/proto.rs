@@ -245,6 +245,16 @@ macro_rules! opcodes {
         pub enum Opcode {
             $($name = $number,)*
         }
+
+        impl Opcode {
+            /// The bit that stands for the request in a set of them.
+            pub const fn bit(self) -> u64 {
+                1 << self as u32
+            }
+        }
+
+        // `CUSE_INIT`, which is 4096, is not among them.
+        $(const _: () = assert!($number < u64::BITS);)*
     };
 }
 
