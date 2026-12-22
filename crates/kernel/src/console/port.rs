@@ -7,7 +7,8 @@
 //! does: early in the boot, with `keep_bootcon` on the command line, and from
 //! the moment the machine is about to stop. So does a message that finds the
 //! queue full. A report from a kernel that may hang sends what waits, and
-//! then goes to the port directly.
+//! then goes to the port directly. None of them waits for long: a port that
+//! takes no byte for a while counts as one that is not there, until it does.
 //!
 //! A machine that emulates the port may take bytes as fast as they are
 //! written, and interrupt for more at once. The CPU that serves that would do
@@ -98,6 +99,14 @@ const GAP: Duration = Duration::from_micros(1);
 /// The longest a full FIFO takes at the speeds that consoles have.
 pub(crate) const LAST_BYTES: Duration = Duration::from_millis(100);
 
+/// How long a port may go without room before it counts as stuck. The other
+/// end of an emulated one is a program, which its host may keep from reading.
+const STUCK_AFTER: Duration = Duration::from_secs(1);
+/// How often to look for room before there is a clock, for about as long.
+const LOOKS: u32 = 1 << 20;
+/// The port has had no room for longer than [`STUCK_AFTER`].
+static STUCK: AtomicBool = AtomicBool::new(false);
+
 /// How long a machine that is about to stop waits for whoever has the port.
 /// Nothing hangs, but a host may pause a virtual CPU for longer than
 /// [`take_over`] would wait, and what it sends then would run into the rest.
@@ -110,10 +119,12 @@ fn serial() -> &'static impl Serial {
 /// What the tests ask of the port.
 #[cfg(feature = "ktest")]
 pub(crate) mod tap {
-    use core::sync::atomic::{AtomicU32, AtomicU8, AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
     /// How many of the next interrupts are to be lost.
     pub(crate) static LOSE: AtomicU32 = AtomicU32::new(0);
+    /// The transmitter is never to have room.
+    pub(crate) static CLOG: AtomicBool = AtomicBool::new(false);
 
     const SIZE: usize = 256 << 10;
     static BYTES: [AtomicU8; SIZE] = [const { AtomicU8::new(0) }; SIZE];
@@ -185,12 +196,50 @@ pub(super) fn lock() -> Guard {
     PORT.lock()
 }
 
+/// How many bytes [`put`] takes at once. It takes them all for a port that is
+/// stuck, and sends none.
+fn room() -> usize {
+    let room = serial().room();
+    #[cfg(feature = "ktest")]
+    let room = match tap::CLOG.load(Ordering::Relaxed) {
+        true => 0,
+        false => room,
+    };
+    match room {
+        0 if STUCK.load(Ordering::Relaxed) => usize::MAX,
+        0 => 0,
+        _ => {
+            STUCK.store(false, Ordering::Relaxed);
+            room
+        }
+    }
+}
+
+/// Waits until the transmitter has room, but not for one that got stuck: the
+/// caller may be a panic that is to restart the machine.
+fn wait_for_room() -> usize {
+    let start = time::runs().then(time::now);
+    let mut looks = 0;
+    loop {
+        let room = room();
+        if room > 0 {
+            return room;
+        }
+        looks += 1;
+        let is_stuck = match start {
+            Some(start) => time::now().saturating_duration_since(start) > STUCK_AFTER,
+            None => looks > LOOKS,
+        };
+        STUCK.store(is_stuck, Ordering::Relaxed);
+        relax();
+    }
+}
+
 /// Fills the transmitter from the queue, with no more than `most` bytes.
 fn fill(most: usize) {
-    let serial = serial();
     let mut left = most;
     while left > 0 {
-        let room = serial.room().min(left);
+        let room = room().min(left);
         if room == 0 {
             return;
         }
@@ -205,6 +254,9 @@ fn fill(most: usize) {
 }
 
 fn put(byte: u8) {
+    if STUCK.load(Ordering::Relaxed) {
+        return;
+    }
     #[cfg(feature = "ktest")]
     tap::take(byte);
     LAST.store(byte, Ordering::Relaxed);
@@ -218,7 +270,7 @@ fn drain() {
         if QUEUE.is_empty() {
             return;
         }
-        relax();
+        wait_for_room();
     }
 }
 
@@ -226,11 +278,8 @@ fn drain() {
 pub(super) fn send(bytes: impl IntoIterator<Item = u8>) {
     let mut room = 0;
     for byte in bytes {
-        while room == 0 {
-            room = serial().room();
-            if room == 0 {
-                relax();
-            }
+        if room == 0 {
+            room = wait_for_room();
         }
         put(byte);
         room -= 1;
@@ -439,8 +488,8 @@ pub(super) fn add_to_message(mut text: &[u8]) {
 
 /// Sends some of a full queue, by polling.
 fn make_room() {
+    wait_for_room();
     fill(serial().fifo());
-    relax();
 }
 
 pub(super) fn end_message() {
