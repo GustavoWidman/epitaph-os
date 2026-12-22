@@ -664,6 +664,26 @@ fn a_service_may_stop_in_the_middle_of_a_reload() {
 }
 
 #[test]
+fn a_stop_during_a_reload_does_not_run_the_stop_commands() {
+    let rest = "ExecStart=/daemon\nExecStop=/true stop\nExecStopPost=/true post";
+    for (settings, state) in [
+        ("ExecReload=/daemon 2", "reloading (reload)"),
+        ("Type=notify-reload", "reloading (reload-signal)"),
+    ] {
+        let mut world = started(&format!("{settings}\n{rest}"));
+        world.notify("a.service", "READY=1");
+        world.request(Request::Reload, "a.service", JobMode::Replace);
+        assert_eq!(world.state("a.service"), state);
+        world.stop("a.service");
+        assert!(world.running("a.service").is_empty());
+        assert_eq!(world.state("a.service"), "inactive (dead)");
+        assert_eq!(world.result("a.service"), "success");
+        assert!(!world.started.contains(&"a.service: /true stop".to_string()));
+        assert_eq!(world.started.last().unwrap(), "a.service: /true post");
+    }
+}
+
+#[test]
 fn another_process_may_say_that_the_service_is_ready() {
     let settings = "Type=notify\nRemainAfterExit=yes\nExecStart=/fork";
     let mut world = started(&format!("{settings}\nNotifyAccess=all"));
