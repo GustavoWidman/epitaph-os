@@ -8,6 +8,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use ::cgroup::{memory::Kind, Effect, File, Id, ROOT};
 use abi::{AtFlags, OpenFlags, WatchMask, AT_FDCWD};
+use cred::UserNs;
 use vfs::{
     inotify::Instance, Caller, Cred, Dev, Errno, FdTable, FileSystem, FsContext, OpenFile, Path,
     Vfs,
@@ -21,9 +22,9 @@ use crate::{
         memory, with_tree,
     },
     dev,
-    mm::{frame, PAGE_SIZE},
+    mm::{frame, user::AddressSpace, PAGE_SIZE},
     namespace::{CgroupNs, Namespaces},
-    process::{self, init::orphan, membership::Birthplace, pid, Process},
+    process::{self, init::orphan, membership::Birthplace, pid, Mm, Process},
     sched::Task,
     sync::IrqSpinLock,
 };
@@ -31,6 +32,7 @@ use crate::{
 pub(super) const TESTS: &[Test] = &[
     ("fork_meets_changes", fork_meets_changes),
     ("fork_into_a_group", fork_into_a_group),
+    ("forks_out_of_memory", forks_out_of_memory),
     ("races", races),
     ("memory_races", memory_races),
 ];
@@ -139,10 +141,15 @@ struct Still {
 impl Still {
     /// One that is in no group and that nothing finds.
     fn new(world: &World) -> Result<Still> {
+        Still::with(world, None)
+    }
+
+    /// The same, in the address space `mm`.
+    fn with(world: &World, mm: Option<Arc<Mm>>) -> Result<Still> {
         let number = pid::allocate().map_err(|_| "no id is free")?;
         let (files, fs) = (world.files.clone(), world.fs.clone());
         let namespaces = Namespaces::initial(world.vfs.mounts().clone());
-        let (process, task) = orphan(&number, files, fs, namespaces, || crate::sched::exit)
+        let (process, task) = orphan(&number, mm, files, fs, namespaces, || crate::sched::exit)
             .map_err(|_| "no kernel stack")?;
         Ok(Still {
             process,
@@ -177,9 +184,13 @@ impl Still {
         with_tree(|tree| self.process.move_to(tree, id));
     }
 
-    /// Exits, and is reaped.
+    /// Exits, and is reaped. The scheduler lets go of one that a signal woke
+    /// with interrupts masked, so the last places of the thread wait for that.
     fn end(self) {
         self.process.remove_thread(&self.task, self.thread(), false);
+        while Arc::strong_count(&self.task) > 1 {
+            crate::sched::yield_now();
+        }
         process::release(&self.process);
         drop(self.number);
     }
@@ -188,14 +199,20 @@ impl Still {
 /// A process of the group at `path`, which it makes.
 fn parent_in(world: &World, path: &str) -> Result<(Still, Id)> {
     let id = world.create(path)?;
-    let directory = world.open(path, OpenFlags::O_DIRECTORY)?;
-    let root = Still::new(world)?;
-    let parent = Still::new(world)?;
-    root.fork(Some(&directory))?
-        .add_process(root.thread(), &parent.process, &parent.task);
-    root.end();
+    let parent = process_in(world, path, None)?;
     check(parent.group() == id, "a fork missed the group it named")?;
     Ok((parent, id))
+}
+
+/// A process of the group at `path`, in the address space `mm`.
+fn process_in(world: &World, path: &str, mm: Option<Arc<Mm>>) -> Result<Still> {
+    let directory = world.open(path, OpenFlags::O_DIRECTORY)?;
+    let root = Still::new(world)?;
+    let process = Still::with(world, mm)?;
+    root.fork(Some(&directory))?
+        .add_process(root.thread(), &process.process, &process.task);
+    root.end();
+    Ok(process)
 }
 
 /// A child is where its parent is when it joins, and shares what came over
@@ -272,6 +289,54 @@ fn fork_into_a_group() -> TestResult {
     check(killed, "a child outlives the kill of its group")?;
     child.end();
     parent.end();
+    for group in ["/a", "/b"] {
+        world.remove(group).map_err(|_| "a group stays busy")?;
+    }
+    Ok(())
+}
+
+/// A group that runs out of memory ends a process along with what it is
+/// forking, and so it does those that share its memory. The rest of the
+/// group goes on, unless all of it ends as a whole.
+fn forks_out_of_memory() -> TestResult {
+    let world = World::new()?;
+    world.control(ROOT, b"+memory")?;
+    let a = world.create("/a")?;
+    world.create("/b")?;
+    let space = || {
+        AddressSpace::new()
+            .map(|space| Some(Mm::new(space, UserNs::INITIAL)))
+            .map_err(|_| "no memory for an address space")
+    };
+    for whole in [false, true] {
+        let value: &[u8] = if whole { b"1" } else { b"0" };
+        with_tree(|tree| tree.write(a, File::MemoryOomGroup, value).map(drop))
+            .map_err(|_| "a group does not say whether it ends as a whole")?;
+        let shared = space()?;
+        let victim = process_in(&world, "/a", shared.clone())?;
+        let first = victim.process.oom.set(1000, true);
+        first.map_err(|_| "a process cannot be made to end first")?;
+        let parents = [
+            (victim, true),
+            (process_in(&world, "/b", shared)?, true),
+            (process_in(&world, "/a", space()?)?, whole),
+            (process_in(&world, "/b", space()?)?, false),
+        ];
+        let mut forks = Vec::new();
+        for (parent, _) in &parents {
+            forks.push(parent.fork(None)?);
+        }
+        memory::run_out(&parents[0].0.process);
+        let mut right = true;
+        for (place, (parent, ends)) in forks.into_iter().zip(&parents) {
+            let child = Still::new(&world)?;
+            let ended = place.add_process(parent.thread(), &child.process, &child.task);
+            right &= ended == *ends;
+            child.end();
+        }
+        parents.into_iter().for_each(|(parent, _)| parent.end());
+        check(right, "a fork did not end just when its parent did")?;
+    }
     for group in ["/a", "/b"] {
         world.remove(group).map_err(|_| "a group stays busy")?;
     }
