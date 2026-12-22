@@ -8,6 +8,7 @@ use core::{
 };
 
 use ::swap::AREAS as MOST_AREAS;
+use order::store_first;
 
 use super::{area, drop_clean, frame_of, write_out, Pushed, TABLE};
 use crate::{
@@ -111,7 +112,7 @@ fn run() {
             sched::sleep(HOPELESS_WAIT);
             HOPELESS.store(false, Ordering::Relaxed);
         }
-        ASKED.store(false, Ordering::Release);
+        store_first(&ASKED, false);
         sched::memory_stall(make_room);
     }
 }

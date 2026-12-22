@@ -15,6 +15,7 @@ use core::{
 };
 
 use abi::{uring::*, Errno};
+use order::store_first;
 use vfs::PollEvents;
 
 use super::{Result, Ring};
@@ -140,7 +141,7 @@ impl Poller {
         let mut last = time::now();
         while !self.is_gone() {
             // Before the look at what there is to do.
-            self.is_called.store(false, Ordering::SeqCst);
+            store_first(&self.is_called, false);
             if self.work() {
                 last = time::now();
             }
