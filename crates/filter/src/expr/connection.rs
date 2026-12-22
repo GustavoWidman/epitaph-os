@@ -202,7 +202,10 @@ impl Ct {
                 let average = count(true).checked_div(count(false));
                 registers.put64(self.reg, average.unwrap_or(0));
             }
-            Key::Zone => registers.set16(self.reg, conn.zone),
+            Key::Zone => {
+                let zone = self.reply.map_or(conn.zone.id, |reply| conn.zone.of(reply));
+                registers.set16(self.reg, zone);
+            }
         }
         Some(())
     }
@@ -263,7 +266,7 @@ impl Notrack {
 
     pub fn apply(context: &mut Context) {
         let track = &mut context.meta.track;
-        if track.conn.is_none() && track.state == State::Unknown {
+        if track.is_open() {
             track.state = State::Untracked;
         }
     }

@@ -140,8 +140,8 @@ impl Space {
             return false;
         };
         let taken = self
-            .find(&reply, now)
-            .is_some_and(|(conn, _)| conn.original != own.original);
+            .find_numbered(&reply, own.zone, own.zone.of(true), now)
+            .is_some_and(|(conn, _)| conn.original != own.original || conn.zone != own.zone);
         if taken {
             self.statistics
                 .own()
@@ -202,7 +202,7 @@ impl Space {
                 return Some(tuple);
             }
         } else if range.has(flag::ADDRESSES) {
-            *address_mut(&mut source, end) = self.choose_address(&tuple, range, end);
+            *address_mut(&mut source, end) = self.choose_address(&tuple, conn.zone.id, range, end);
         }
         let mut tuple = source;
         if !range.has(flag::ANY_RANDOM) {
@@ -243,7 +243,7 @@ impl Space {
     }
 
     /// An address of the range, the same for the same ends.
-    fn choose_address(&self, tuple: &Tuple, range: &Range, end: End) -> Address {
+    fn choose_address(&self, tuple: &Tuple, zone: u16, range: &Range, end: End) -> Address {
         let old = match end {
             End::Source => tuple.src,
             End::Destination => tuple.dst,
@@ -263,7 +263,7 @@ impl Space {
         if range.has(flag::PERSISTENT) {
             key.dst = 0;
         }
-        let hash = self.hash(&key);
+        let hash = self.hash(&key, zone);
         let wide = u128::from(hash) << 64 | u128::from(hash.rotate_left(29) ^ 0x9e37);
         match (range.most - range.least).checked_add(1) {
             Some(count) => range.least + wide % count,

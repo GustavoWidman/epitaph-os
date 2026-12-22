@@ -74,6 +74,10 @@ fn line(out: &mut String, conn: &Conn, now: Instant, counted: bool) -> core::fmt
     }
     for reply in [false, true] {
         ends(out, conn.tuple(reply))?;
+        if conn.zone.only == Some(reply) {
+            let name = if reply { "zone-reply" } else { "zone-orig" };
+            write!(out, "{name}={} ", conn.zone.id)?;
+        }
         if counted {
             let counter = &conn.counters[usize::from(reply)];
             let (packets, bytes) = (&counter.packets, &counter.bytes);
@@ -87,12 +91,11 @@ fn line(out: &mut String, conn: &Conn, now: Instant, counted: bool) -> core::fmt
         };
         out.push_str(flag);
     }
-    writeln!(
-        out,
-        "mark={} zone={} use=2",
-        conn.mark.load(Relaxed),
-        conn.zone
-    )
+    write!(out, "mark={} ", conn.mark.load(Relaxed))?;
+    if conn.zone.only.is_none() {
+        write!(out, "zone={} ", conn.zone.id)?;
+    }
+    writeln!(out, "use=2")
 }
 
 fn ends(out: &mut String, tuple: &Tuple) -> core::fmt::Result {

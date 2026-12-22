@@ -94,10 +94,12 @@ impl Tuple {
         )
     }
 
+    /// The hash of its packets in the zone with the number `zone`.
     #[inline]
-    pub fn hash(&self, secret: &Secret) -> u64 {
+    pub fn hash(&self, zone: u16, secret: &Secret) -> u64 {
         let ports = u64::from(self.sport) << 48
             | u64::from(self.dport) << 32
+            | u64::from(zone) << 16
             | u64::from(self.protocol) << 1
             | u64::from(self.v6);
         if self.v6 {

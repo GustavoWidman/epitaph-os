@@ -8,7 +8,11 @@ use core::{
 
 use net::Instant;
 
-use super::{tcp::Tcp, tuple::Tuple};
+use super::{
+    tcp::Tcp,
+    tuple::Tuple,
+    zone::{change, Zone},
+};
 use crate::lock::Lock;
 
 /// `IPS_*`, what is true of a connection.
@@ -48,7 +52,9 @@ pub struct Conn {
     /// that began the connection knows of it.
     pub reply: Tuple,
     pub id: u32,
-    pub zone: u16,
+    pub zone: Zone,
+    /// The changes that listeners hear of, bits of [`change`].
+    pub events: u16,
     pub start: Instant,
     /// When it was made, on the clock on the wall.
     pub born: u64,
@@ -71,7 +77,8 @@ impl Conn {
             original,
             reply,
             id,
-            zone: 0,
+            zone: Zone::default(),
+            events: change::ALL,
             start: now,
             born: clock,
             died: AtomicU64::new(0),
@@ -96,6 +103,7 @@ impl Conn {
             reply,
             id: self.id,
             zone: self.zone,
+            events: self.events,
             start: self.start,
             born: self.born,
             died: copy(&self.died),
