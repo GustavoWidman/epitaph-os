@@ -66,6 +66,10 @@ fn settings_become_the_files_of_the_group() {
         ("MemoryMax=50%", "memory.max", "4294967296"),
         ("MemoryMax=1G\nMemoryMax=infinity", "memory.max", "max"),
         ("MemoryHigh=1G", "memory.high", "1073741824"),
+        ("", "memory.swap.max", "max"),
+        ("MemorySwapMax=0", "memory.swap.max", "0"),
+        ("MemorySwapMax=64M", "memory.swap.max", "67108864"),
+        ("MemorySwapMax=0\nMemorySwapMax=", "memory.swap.max", "max"),
         ("", "memory.oom.group", "0"),
         ("OOMPolicy=kill", "memory.oom.group", "1"),
         // 15% of what the machine can have.
@@ -92,6 +96,7 @@ fn what_makes_no_sense_changes_nothing() {
         "MemoryMax=0",
         "MemoryMax=lots",
         "MemoryMax=%",
+        "MemorySwapMax=some",
         "TasksMax=0",
         "TasksMax=5M",
         "OOMPolicy=panic",
@@ -116,6 +121,7 @@ fn a_group_gets_the_controllers_its_limits_need() {
         ("CPUQuota=10%", vec![Cpu, Memory, Pids]),
         ("MemoryAccounting=no", vec![Pids]),
         ("MemoryAccounting=no\nMemoryMax=1M", vec![Memory, Pids]),
+        ("MemoryAccounting=no\nMemorySwapMax=0", vec![Memory, Pids]),
         ("MemoryAccounting=no\nOOMPolicy=kill", vec![Memory, Pids]),
         // The default limit of tasks needs its controller.
         ("MemoryAccounting=no\nTasksAccounting=no", vec![Pids]),

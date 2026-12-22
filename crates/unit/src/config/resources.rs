@@ -218,6 +218,8 @@ pub struct Resources {
     pub memory_high: u64,
     /// Where its processes end.
     pub memory_max: u64,
+    /// How much of its memory may be in swap.
+    pub memory_swap_max: u64,
     pub memory_accounting: bool,
     pub memory_pressure: Pressure,
     pub cpu_pressure: Pressure,
@@ -249,6 +251,7 @@ impl Default for Resources {
             cpu_period: 100 * MSEC,
             memory_high: INFINITY,
             memory_max: INFINITY,
+            memory_swap_max: INFINITY,
             memory_accounting: true,
             memory_pressure: Pressure::default(),
             cpu_pressure: Pressure::default(),
@@ -298,6 +301,7 @@ pub const NOT_APPLIED: &[&str] = &[
     "StartupMemoryHigh",
     "StartupMemoryLow",
     "StartupMemoryMax",
+    "StartupMemorySwapMax",
 ];
 
 impl Resources {
@@ -421,12 +425,16 @@ impl Resources {
             "MemoryHigh" => self.memory_high = memory(value)?,
             "MemoryMax" => self.memory_max = memory(value)?,
             "MemoryAccounting" => self.memory_accounting = flag(value)?,
-            // No limit of swap space is exceeded where there is none.
-            "MemorySwapMax"
-            | "MemoryZSwapMax"
-            | "MemoryZSwapWriteback"
-            | "StartupMemorySwapMax"
-            | "StartupMemoryZSwapMax" => {}
+            "MemorySwapMax" => {
+                // None at all is a limit too.
+                let bytes = amount(value, host.memory).ok_or("not an amount of memory")?;
+                self.memory_swap_max = match bytes {
+                    INFINITY => INFINITY,
+                    bytes => bytes / PAGE * PAGE,
+                };
+            }
+            // The kernel does not compress what goes to swap.
+            "MemoryZSwapMax" | "MemoryZSwapWriteback" | "StartupMemoryZSwapMax" => {}
             "TasksMax" => {
                 self.tasks_max = match value {
                     "" => None,
@@ -680,7 +688,12 @@ impl Resources {
         let needs = |controller| match controller {
             Controller::Cpu => self.cpu_weight.is_some() || limited(&["cpu.max"]),
             Controller::Memory => {
-                let files = ["memory.high", "memory.max", "memory.oom.group"];
+                let files = [
+                    "memory.high",
+                    "memory.max",
+                    "memory.swap.max",
+                    "memory.oom.group",
+                ];
                 self.memory_accounting || limited(&files)
             }
             Controller::Pids => self.tasks_accounting || limited(&["pids.max"]),
@@ -692,7 +705,7 @@ impl Resources {
 
     /// What the files of the unit's group have to say. Without any setting
     /// that is what those of a new group do.
-    pub fn files(&self) -> [(&'static str, String); 6] {
+    pub fn files(&self) -> [(&'static str, String); 7] {
         let limit = |limit: u64| match limit {
             INFINITY => "max".to_string(),
             limit => limit.to_string(),
@@ -716,6 +729,7 @@ impl Resources {
             ("cpu.max", quota),
             ("memory.high", limit(self.memory_high)),
             ("memory.max", limit(self.memory_max)),
+            ("memory.swap.max", limit(self.memory_swap_max)),
             ("memory.oom.group", u8::from(together).to_string()),
             ("pids.max", limit(self.tasks_max.unwrap_or(INFINITY))),
         ]

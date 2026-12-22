@@ -8,5 +8,6 @@ CPUWeight=250
 CPUQuota=50%
 MemoryHigh=48M
 MemoryMax=64M
+MemorySwapMax=0
 TasksMax=8
 OOMPolicy=kill

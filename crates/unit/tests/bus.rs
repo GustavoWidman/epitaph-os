@@ -167,6 +167,7 @@ fn signature(name: &str) -> &'static str {
         "CPUWeight"
         | "MemoryHigh"
         | "MemoryMax"
+        | "MemorySwapMax"
         | "TasksMax"
         | "MemoryCurrent"
         | "MemoryPeak"
@@ -447,6 +448,7 @@ fn mount_and_slice() {
     assert_eq!(slice["Slice"], string("app.slice"));
     assert_eq!(slice["MemoryHigh"], U64(4 << 20));
     assert_eq!(slice["MemoryMax"], U64(INFINITY));
+    assert_eq!(slice["MemorySwapMax"], U64(INFINITY));
     assert_eq!(slice["CPUWeight"], U64(250));
     assert_eq!(slice["TasksMax"], U64(INFINITY));
 }

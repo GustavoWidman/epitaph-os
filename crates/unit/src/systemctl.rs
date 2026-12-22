@@ -867,6 +867,7 @@ fn print_usage(resources: &Resources, usage: &Usage, line: &mut dyn FnMut(&str, 
         let parts = [
             ("high", resources.memory_high),
             ("max", resources.memory_max),
+            ("swap max", resources.memory_swap_max),
             ("peak", usage.memory_peak.unwrap_or(INFINITY)),
         ];
         let parts: Vec<String> = parts
