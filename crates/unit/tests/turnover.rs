@@ -6,7 +6,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use common::world::World;
-use unit::manager::Event;
+use unit::manager::{Action, Event};
+use unit::name::Name;
 use unit::value::{Exit, SEC};
 
 /// Counts the bytes each thread holds.
@@ -47,6 +48,48 @@ fn forget_records(world: &mut World) {
     world.limited = Vec::new();
     world.managed_oom_updates = Vec::new();
     world.journal = unit::journal::Journal::new(1 << 20);
+}
+
+/// The answer to what a unit asked for can come when it is gone.
+#[test]
+fn a_late_answer_for_a_unit_that_is_gone_does_nothing() {
+    let socket = "[Unit]\nDefaultDependencies=no\n[Socket]\nListenStream=/run/a\nAccept=yes";
+    let path = "[Unit]\nDefaultDependencies=no\n[Path]\nPathExists=/a";
+    for (name, text) in [("a.path", path), ("a.socket", socket)] {
+        let mut world = World::new(&[(name, text)]);
+        let unit = world.manager.ask(&Name::new(name));
+        world.tree.remove(&format!("/etc/systemd/system/{name}"));
+        world.manager.handle(world.clock, Event::DaemonReload);
+        assert_eq!(world.manager.find(&Name::new(name)), None);
+        let problem = "gone".to_string();
+        let answers = match name {
+            "a.path" => vec![
+                Event::PathChanged {
+                    unit,
+                    holds: true,
+                    changed: true,
+                },
+                Event::Unwatched { unit, problem },
+            ],
+            _ => vec![
+                Event::Listening {
+                    unit,
+                    result: Ok(()),
+                },
+                Event::Accepted {
+                    unit,
+                    connection: 7,
+                    peer: None,
+                },
+            ],
+        };
+        let mut actions = Vec::new();
+        for answer in answers {
+            actions.extend(world.manager.handle(world.clock, answer));
+        }
+        let closed = |action: &Action| matches!(action, Action::CloseConnection(7));
+        assert_eq!(actions.iter().any(closed), name == "a.socket");
+    }
 }
 
 #[test]
