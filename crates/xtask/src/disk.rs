@@ -1231,10 +1231,13 @@ fn e2fsck(fs: &str, flags: &str, statuses: &[i32]) -> Result<(), String> {
         .lines()
         .filter(|line| !line.trim().is_empty())
         .collect();
+    // Why it could not go on is there, and not among what it found.
+    let stderr = String::from_utf8_lossy(&output.stderr);
     Err(format!(
-        "e2fsck {flags} {fs} failed with {}: {}",
+        "e2fsck {flags} {fs} failed with {}: {}: {}",
         output.status,
-        lines[..lines.len().min(12)].join("; ")
+        lines[..lines.len().min(12)].join("; "),
+        stderr.trim()
     ))
 }
 
