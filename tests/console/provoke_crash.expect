@@ -1,0 +1,10 @@
+# Root can have the kernel panic, by the name that Linux has for it.
+boot default
+kernel epitaph
+options panic=1
+timeout 10
+expect # $
+send mount -t debugfs none /sys/kernel/debug; echo PANIC > /sys/kernel/debug/provoke-crash/DIRECT
+expect ^lkdtm: Performing direct entry PANIC$\n^Epitaph panic: dumptest at .*$
+expect ^Epitaph resets in 1 s$
+reset
