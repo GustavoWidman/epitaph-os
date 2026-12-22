@@ -29,6 +29,7 @@ mod dir;
 mod extent;
 mod inode;
 mod ops;
+mod search;
 mod trim;
 mod xattr;
 
@@ -43,6 +44,7 @@ use crate::{le16, le32, set16, set32, BlockDevice, BlockSource, Error, Filesyste
 use crate::{Time, Xattr};
 use bitmap::Runs;
 pub use commit::{Checkpoint, Commit};
+use search::Longest;
 use trim::Trims;
 pub use trim::{Trim, Trimming};
 
@@ -198,6 +200,7 @@ pub(crate) struct State {
     freed: Runs,
     in_flight: Option<InFlight>,
     trims: Trims,
+    longest: Longest,
     /// Descriptors written in this transaction, until their bitmap
     /// checksums are finalized. Inode lookups reuse the parsed fields.
     pub(crate) dirty_groups: BTreeMap<u32, Group>,
@@ -454,6 +457,7 @@ impl<S: BlockDevice> Filesystem<S> {
             freed: Runs::default(),
             in_flight: None,
             trims: Trims::default(),
+            longest: Longest::new(self.sb.groups),
             dirty_groups: BTreeMap::new(),
             journal,
             orphans,

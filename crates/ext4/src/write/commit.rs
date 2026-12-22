@@ -310,6 +310,7 @@ impl<S: BlockDevice> Filesystem<S> {
             }
         }
         self.worth_trimming(&freed);
+        self.forget_longest(&freed);
         Ok(())
     }
 

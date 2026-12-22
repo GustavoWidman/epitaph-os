@@ -8,7 +8,7 @@ pub mod churn;
 pub mod cut;
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::Command;
 use std::rc::Rc;
@@ -36,6 +36,8 @@ pub struct Mem {
     pub fail_read: Rc<Cell<Option<usize>>>,
     /// What it fails with.
     pub read_error: Rc<Cell<Error>>,
+    /// The 4 KiB pages that a read has to wait for, until one does.
+    pub cold: Rc<RefCell<BTreeSet<u64>>>,
 }
 
 impl Mem {
@@ -46,6 +48,7 @@ impl Mem {
             fail_at: Rc::new(RefCell::new(None)),
             fail_read: Rc::new(Cell::new(None)),
             read_error: Rc::new(Cell::new(Error::Io)),
+            cold: Rc::default(),
         }
     }
 
@@ -80,12 +83,17 @@ impl BlockSource for Mem {
         if fail == Some(0) {
             return Err(self.read_error.get());
         }
+        self.cold.borrow_mut().remove(&(offset / 4096));
         let image = self.image.borrow();
         let start = offset as usize;
         image
             .get(start..start + len)
             .map(<[u8]>::to_vec)
             .ok_or(Error::Io)
+    }
+
+    fn is_at_hand(&self, offset: u64) -> bool {
+        !self.cold.borrow().contains(&(offset / 4096))
     }
 }
 

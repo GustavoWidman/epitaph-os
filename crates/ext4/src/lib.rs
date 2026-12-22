@@ -125,6 +125,12 @@ pub trait BlockSource {
     /// `len` bytes at byte `offset` of the filesystem. Both are multiples
     /// of 1024 and the range never crosses a 4096-byte boundary.
     fn read(&self, offset: u64, len: usize) -> Result<Self::Bytes, Error>;
+
+    /// Whether the bytes at `offset` are in memory, so that a read of them
+    /// waits for no disk.
+    fn is_at_hand(&self, _offset: u64) -> bool {
+        true
+    }
 }
 
 /// A source the filesystem can also write: metadata through the journal
