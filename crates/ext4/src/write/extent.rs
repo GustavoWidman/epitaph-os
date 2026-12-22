@@ -6,12 +6,16 @@
 //! freeing the difference. Every index key then equals its child's first
 //! key, as e2fsck wants. Appending to the last leaf, the common case of a
 //! growing file, changes that leaf in place instead.
+//!
+//! A file mapped by direct and indirect blocks, which ext3 left, is a list
+//! of extents too. The first change of its map writes it back as a tree and
+//! reuses the indirect blocks; Linux reads either.
 
 use alloc::vec::Vec;
 
 use crate::crc::crc32c;
 use crate::data::{EXTENT_LEN, EXTENT_MAGIC, INIT_MAX_LEN};
-use crate::inode::Inode;
+use crate::inode::{Inode, EXTENTS_FL};
 use crate::{le16, le32, set16, set32, BlockSource, Error, Filesystem};
 
 /// The longest unwritten extent; an initialized one may be one longer.
@@ -48,6 +52,17 @@ impl Extent {
             && self.unwritten == next.unwritten
             && self.len + next.len <= self.max_len()
     }
+}
+
+/// What a walk of an inode's direct and indirect blocks has found.
+struct BlockMap {
+    extents: Vec<Extent>,
+    nodes: Vec<u64>,
+    /// The logical block that the next pointer to data maps.
+    logical: u64,
+    /// How many more blocks a sound map can name: no more than the
+    /// filesystem has.
+    left: u64,
 }
 
 /// Merges the neighbours of `extents` that continue each other.
@@ -175,8 +190,12 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(entries)
     }
 
-    /// Every extent of `inode` in order, and every block of its tree.
+    /// Every extent of `inode` in order, and every block of its tree, or of
+    /// its block map.
     pub(crate) fn load_extents(&self, inode: &Inode) -> Result<(Vec<Extent>, Vec<u64>), Error> {
+        if !inode.has_extents() {
+            return self.load_block_map(inode);
+        }
         let root = &inode.block;
         if le16(root, 0) != EXTENT_MAGIC {
             return Err(Error::Corrupt("extent header"));
@@ -236,6 +255,58 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(())
     }
 
+    /// The runs of blocks that the 12 direct and 3 indirect pointers of
+    /// `inode` map, and its indirect blocks.
+    fn load_block_map(&self, inode: &Inode) -> Result<(Vec<Extent>, Vec<u64>), Error> {
+        let mut map = BlockMap {
+            extents: Vec::new(),
+            nodes: Vec::new(),
+            logical: 0,
+            left: self.sb.blocks_count,
+        };
+        for i in 0..15 {
+            let depth = (i as u32).saturating_sub(11);
+            self.collect_map(le32(&inode.block, 4 * i), depth, &mut map)?;
+        }
+        Ok((map.extents, map.nodes))
+    }
+
+    /// Adds to `map` what `pointer`, `depth` indirect blocks above the
+    /// data, maps.
+    fn collect_map(&self, pointer: u32, depth: u32, map: &mut BlockMap) -> Result<(), Error> {
+        let pointers = self.sb.block_size / 4;
+        if pointer == 0 {
+            map.logical += u64::from(pointers).pow(depth);
+            return Ok(());
+        }
+        let physical = u64::from(pointer);
+        if physical <= self.sb.first_data_block as u64 || physical >= self.sb.blocks_count {
+            return Err(Error::Corrupt("block location"));
+        }
+        map.left = map
+            .left
+            .checked_sub(1)
+            .ok_or(Error::Corrupt("block map loop"))?;
+        if depth > 0 {
+            map.nodes.push(physical);
+            let node = self.read_block(physical)?.to_vec();
+            return (0..pointers as usize)
+                .try_for_each(|i| self.collect_map(le32(&node, 4 * i), depth - 1, map));
+        }
+        let extent = Extent {
+            logical: map.logical,
+            len: 1,
+            physical,
+            unwritten: false,
+        };
+        match map.extents.last_mut() {
+            Some(last) if last.joins(&extent) => last.len += 1,
+            _ => map.extents.push(extent),
+        }
+        map.logical += 1;
+        Ok(())
+    }
+
     fn ready_to_free_each(&mut self, blocks: &[u64]) -> Result<(), Error> {
         blocks
             .iter()
@@ -249,8 +320,8 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// Writes `extents` as `inode`'s tree, reusing the blocks `old` of the
-    /// tree it replaces and allocating or freeing the difference near
-    /// `goal`. Updates `i_block` and `i_blocks`; the caller writes the
+    /// tree or block map it replaces and allocating or freeing the
+    /// difference. Updates `i_block` and `i_blocks`; the caller writes the
     /// inode. The tree stays as it was when there is no room for a larger
     /// one, or on any other failure.
     pub(crate) fn store_extents(
@@ -342,6 +413,7 @@ impl<S: BlockSource> Filesystem<S> {
         for (i, entry) in entries.iter().enumerate() {
             root[EXTENT_LEN * (i + 1)..EXTENT_LEN * (i + 2)].copy_from_slice(entry);
         }
+        inode.flags |= EXTENTS_FL;
         inode.block = root;
         Ok(())
     }
@@ -351,6 +423,9 @@ impl<S: BlockSource> Filesystem<S> {
     /// that changes one block or the root only. `false` when it does not
     /// fit that way.
     fn append_extent(&mut self, inode: &mut Inode, extent: Extent) -> Result<bool, Error> {
+        if !inode.has_extents() {
+            return Ok(false);
+        }
         let depth = le16(&inode.block, 6);
         let mut path_block = None;
         let mut node = inode.block.to_vec();
@@ -460,7 +535,9 @@ impl<S: BlockSource> Filesystem<S> {
         end: u64,
     ) -> Result<(), Error> {
         let (extents, nodes) = self.load_extents(inode)?;
-        if !extents.iter().any(|e| e.logical < end && e.end() > start) {
+        // A block map may have indirect blocks that map nothing.
+        let bare = extents.is_empty() && !nodes.is_empty();
+        if !bare && !extents.iter().any(|e| e.logical < end && e.end() > start) {
             return Ok(());
         }
         let mut kept = Vec::with_capacity(extents.len() + 1);
@@ -499,6 +576,7 @@ impl<S: BlockSource> Filesystem<S> {
                 self.release_blocks(node, 1)?;
             }
             inode.blocks = inode.blocks.saturating_sub(nodes.len() as u64 * spb);
+            inode.flags |= EXTENTS_FL;
             inode.block = super::inode::empty_extent_root();
         } else {
             self.store_extents(inode, &kept, nodes)?;

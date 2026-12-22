@@ -2,6 +2,7 @@
 //! operation failing in turn, the filesystem must be as it was before the
 //! operation, and take it once nothing fails.
 
+mod common;
 mod rw;
 
 use std::collections::BTreeSet;
@@ -25,6 +26,9 @@ enum Layout {
     Indexed,
     /// In the inode, with room for a short name only.
     Inline,
+    /// One full block that direct pointers map, as they and indirect blocks
+    /// map every other directory and file.
+    BlockMap,
 }
 
 /// What fails.
@@ -61,6 +65,9 @@ fn long(tag: u8) -> Vec<u8> {
 
 /// An image with the directories of [`Names`].
 fn image(layout: Layout) -> Vec<u8> {
+    if let Layout::BlockMap = layout {
+        return block_mapped();
+    }
     let inline = match layout {
         Layout::Inline => ",inline_data",
         _ => "",
@@ -91,7 +98,7 @@ fn image(layout: Layout) -> Vec<u8> {
             .unwrap();
         let fillers = match layout {
             Layout::Block | Layout::Inline => 0,
-            Layout::FullBlock => 3,
+            Layout::FullBlock | Layout::BlockMap => 3,
             Layout::Indexed => 90,
         };
         for i in 0..fillers {
@@ -102,6 +109,35 @@ fn image(layout: Layout) -> Vec<u8> {
     }
     fs.unmount().unwrap();
     let image = fs.source().bytes();
+    assert_clean(&image);
+    image
+}
+
+/// The same with block maps, as mke2fs makes them without `extent`.
+fn block_mapped() -> Vec<u8> {
+    let mut big = rw::pattern(1, 200 * 1024);
+    for hole in big.chunks_mut(2048) {
+        hole[..1024].fill(0);
+    }
+    let fillers = [0, 1, 2].map(|i| format!("{i:0>255}"));
+    let mut tree: Vec<(String, &[u8])> = Vec::new();
+    for dir in ["d", "e"] {
+        for name in ["f", "g"] {
+            tree.push((format!("{dir}/{name}"), b"small"));
+        }
+        tree.push((format!("{dir}/big"), &big));
+        tree.push((format!("{dir}/s/"), b""));
+        tree.extend(
+            fillers
+                .iter()
+                .map(|name| (format!("{dir}/{name}"), &b""[..])),
+        );
+    }
+    let tree: Vec<_> = tree.iter().map(|(name, data)| (&name[..], *data)).collect();
+    let features = "none,has_journal,ext_attr,dir_index,filetype,sparse_super,metadata_csum";
+    let args = ["-b", "1024", "-I", "256", "-J", "size=1", "-O", features];
+    let mut image = rw::mkfs_tree(8 * MIB, &args, &tree);
+    common::patch_superblock(&mut image, |sb| sb[0x60] |= 0x40);
     assert_clean(&image);
     image
 }
@@ -476,8 +512,18 @@ fn names_in_an_inode() {
 }
 
 #[test]
+fn names_in_a_block_map() {
+    names(Layout::BlockMap);
+}
+
+#[test]
 fn the_last_name_and_what_it_frees() {
-    for layout in [Layout::Block, Layout::Indexed, Layout::Inline] {
+    for layout in [
+        Layout::Block,
+        Layout::Indexed,
+        Layout::Inline,
+        Layout::BlockMap,
+    ] {
         let mut check = Check::new(layout);
         for name in [&b"f"[..], b"big"] {
             check.atomic("remove", &|fs, at_| {
@@ -528,7 +574,7 @@ fn the_last_name_and_what_it_frees() {
 
 #[test]
 fn attributes_and_contents() {
-    for layout in [Layout::Block, Layout::Inline] {
+    for layout in [Layout::Block, Layout::Inline, Layout::BlockMap] {
         let mut check = Check::new(layout);
         for len in [10, 400] {
             for name in [&b"f"[..], b"s"] {
