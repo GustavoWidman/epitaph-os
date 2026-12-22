@@ -5,7 +5,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use crate::held::Held;
+use crate::held::{self, Held};
 
 /// A user and a group, whose objects go.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -92,7 +92,7 @@ pub fn remove_directories(directories: &[String]) {
     match unsafe { libc::fork() } {
         0 => {
             for directory in directories {
-                let _ = fs::remove_dir_all(directory);
+                let _ = held::remove(Path::new(directory));
             }
             // SAFETY: ends this process without running what its parent
             // registered.
@@ -100,7 +100,7 @@ pub fn remove_directories(directories: &[String]) {
         }
         -1 => {
             for directory in directories {
-                let _ = fs::remove_dir_all(directory);
+                let _ = held::remove(Path::new(directory));
             }
         }
         // Nobody waits for it but the loop that takes every child.
