@@ -162,6 +162,10 @@ impl MemoryObject for FileObject {
         Some(self.path())
     }
 
+    fn open_file(&self) -> Option<&Arc<OpenFile>> {
+        Some(&self.file)
+    }
+
     fn inode(&self) -> Option<&Arc<dyn Inode>> {
         Some(&self.inode)
     }

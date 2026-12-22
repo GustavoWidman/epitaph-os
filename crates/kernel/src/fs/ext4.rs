@@ -68,8 +68,8 @@ use vfs::{
     ahead::{Faults, Marks, Nearby, Reads},
     flags, Acl, AclKind, Acls, Arrival, Cached, Dev, DirEntry, DirectIo, FileSystem, FileType,
     FileUsage, FsStats, Handle, Inode, Known, Metadata, NewNode, Page, PageSet, PollEvents,
-    RenameMode, SetAttr, TimeSet, Watcher, WriteAt, PAGE_SIZE, S_ISGID, S_ISUID, XATTR_CREATE,
-    XATTR_REPLACE,
+    RenameMode, SetAttr, TimeSet, Told, Watcher, WriteAt, WriteErrors, PAGE_SIZE, S_ISGID, S_ISUID,
+    XATTR_CREATE, XATTR_REPLACE,
 };
 
 use crate::{
@@ -1726,8 +1726,8 @@ struct Node {
     read_until: AtomicI64,
     pages: Pages,
     unsaved: SpinLock<Unsaved>,
-    /// A writeback lost data: the next `fsync` fails.
-    failed: AtomicBool,
+    /// The writebacks that lost data, for each `fsync` that has not told.
+    lost: WriteErrors,
     /// The file's dirty blocks that are holes, each with a block reserved:
     /// writeback gives them blocks, in runs as long as they allow.
     delayed: SpinLock<PageSet>,
@@ -1832,7 +1832,7 @@ impl Node {
             read_until: AtomicI64::new(0),
             pages: Pages::of_file(),
             unsaved: SpinLock::new(Unsaved::new(shared.block_size)),
-            failed: AtomicBool::new(false),
+            lost: WriteErrors::default(),
             delayed: SpinLock::new(PageSet::new()),
             writeback: Mutex::new(()),
             changed: AtomicU64::new(sequence),
@@ -2374,7 +2374,7 @@ impl Node {
                 let mut kept = self.mtime.lock();
                 *kept = kept.or(mtime);
             }
-            Err(_) => self.failed.store(true, Ordering::Release),
+            Err(_) => self.lost.record(),
         }
         self.unlisted();
         result
@@ -3749,12 +3749,16 @@ impl Inode for Node {
         Ok(())
     }
 
-    fn fsync(&self, datasync: bool) -> vfs::Result<()> {
+    fn told(&self) -> Told {
+        self.lost.told()
+    }
+
+    fn fsync_told(&self, datasync: bool, told: &Told) -> vfs::Result<()> {
         if self.raw.lock().file_type() != ext4::FileType::Regular {
             return self.shared.commit();
         }
         let written = self.write_back();
-        if self.failed.swap(false, Ordering::AcqRel) {
+        if self.lost.tell(told) {
             return Err(Errno::EIO);
         }
         written?;

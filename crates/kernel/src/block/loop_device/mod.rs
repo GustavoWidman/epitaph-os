@@ -26,7 +26,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use cred::Capability;
 use spin::Once;
 use uevent::Action;
-use vfs::{Dev, FileOps, FileType, Inode, OpenFile, PollEvents, Result};
+use vfs::{Dev, FileOps, FileType, Inode, OpenFile, PollEvents, Result, Told};
 
 use super::{
     file::Users, Backend, BlockDevice, BlockFile, Disk, Features, Limits, Media, MAX_LOGICAL_BLOCK,
@@ -80,6 +80,8 @@ struct Binding {
 struct Backing {
     file: Arc<OpenFile>,
     inode: Arc<dyn Inode>,
+    /// What a flush was told of data the file lost.
+    told: Arc<Told>,
     block: Option<Arc<BlockFile>>,
     /// The disk under the file, including the device of a mounted filesystem.
     below: Option<Arc<BlockDevice>>,
@@ -225,6 +227,7 @@ impl Backing {
         }
         let inode = file.holder().ok_or(Errno::EINVAL)?;
         Ok(Self {
+            told: Arc::new(inode.told()),
             file,
             inode,
             block,
@@ -246,7 +249,7 @@ impl Backing {
     fn flush(&self) -> Result<()> {
         match &self.block {
             Some(block) => block.device.flush(),
-            None => self.inode.fsync(false),
+            None => self.inode.fsync_told(false, &self.told),
         }
     }
 

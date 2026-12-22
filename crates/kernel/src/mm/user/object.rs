@@ -95,6 +95,11 @@ pub trait MemoryObject: Send + Sync {
         None
     }
 
+    /// The open file that was mapped, if these are the pages of one.
+    fn open_file(&self) -> Option<&alloc::sync::Arc<vfs::OpenFile>> {
+        None
+    }
+
     /// The inode whose pages these are, which may be of another filesystem
     /// than the file.
     fn inode(&self) -> Option<&alloc::sync::Arc<dyn vfs::Inode>> {

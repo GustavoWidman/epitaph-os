@@ -20,7 +20,7 @@ use crate::path::{Path, STATX_ATTRS_KNOWN, STATX_BASIC_STATS};
 use crate::xattr::SocketXattrs;
 use crate::{
     Access, Cred, Dev, DirectIo, Errno, FileType, Inode, Metadata, Result, SetAttr, SleepyMutex,
-    TimeSet, WriteAt, PAGE_SIZE,
+    TimeSet, Told, WriteAt, PAGE_SIZE,
 };
 
 /// Appends the next bytes that a program writes to a buffer, which has room
@@ -543,6 +543,8 @@ pub struct OpenFile {
     /// What held the data of a regular file when it was opened, if another
     /// filesystem does.
     backing: Option<Arc<dyn Inode>>,
+    /// What it was told of data the file lost.
+    told: Told,
 }
 
 /// Where a write with `flags` goes: to the end with `O_APPEND`, otherwise to
@@ -726,6 +728,10 @@ impl OpenFile {
     fn new(path: Option<Path>, io: Io, flags: OpenFlags) -> OpenFile {
         local_count().fetch_add(1, Ordering::Relaxed);
         OpenFile {
+            told: path
+                .as_ref()
+                .map(|path| path.inode().told())
+                .unwrap_or_default(),
             path,
             io,
             flags: AtomicU32::new(flags.0 & !OPEN_ONLY),
@@ -1267,6 +1273,13 @@ impl OpenFile {
         Ok(written)
     }
 
+    /// Makes the file durable, as [`Inode::fsync_told`] says. Data that was
+    /// lost fails this once for each description that was open.
+    pub fn fsync(&self, datasync: bool) -> Result<()> {
+        let path = self.path.as_ref().ok_or(Errno::EINVAL)?;
+        path.inode().fsync_told(datasync, &self.told)
+    }
+
     /// Makes a write durable before it returns when its flags ask:
     /// `O_SYNC` with the metadata, `O_DSYNC` the data. On a file with no
     /// direct path to its disk, `O_DIRECT` is taken as `O_DSYNC`: the data
@@ -1275,9 +1288,9 @@ impl OpenFile {
     fn sync_written(&self, flags: OpenFlags, inode: &Arc<dyn Inode>) -> Result<()> {
         let direct = flags.contains(OpenFlags::O_DIRECT) && inode.direct_alignment().is_none();
         if flags.contains(OpenFlags::O_SYNC) {
-            inode.fsync(false)
+            inode.fsync_told(false, &self.told)
         } else if flags.contains(OpenFlags::O_DSYNC) || direct {
-            inode.fsync(true)
+            inode.fsync_told(true, &self.told)
         } else {
             Ok(())
         }

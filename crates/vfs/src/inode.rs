@@ -12,7 +12,7 @@ use spin::Mutex;
 use crate::ahead::Nearby;
 use crate::inotify::Identity;
 use crate::names::Known;
-use crate::{Access, Acl, AclKind, Acls, Cred, Errno, FileOps, Page, Path, Result, Watcher};
+use crate::{Access, Acl, AclKind, Acls, Cred, Errno, FileOps, Page, Path, Result, Told, Watcher};
 
 pub const S_ISUID: u32 = 0o4000;
 pub const S_ISGID: u32 = 0o2000;
@@ -919,8 +919,22 @@ pub trait Inode: Any + Send + Sync {
 
     /// Makes the file's data and metadata durable. With `datasync`, only
     /// the metadata needed to read the data back, as `fdatasync` asks.
-    fn fsync(&self, _datasync: bool) -> Result<()> {
+    /// Fails if data was lost that `told` has not heard of, whoever wrote
+    /// it.
+    fn fsync_told(&self, _datasync: bool, _told: &Told) -> Result<()> {
         Ok(())
+    }
+
+    /// [`Inode::fsync_told`] for one who made the file: any data lost
+    /// since is news.
+    fn fsync(&self, datasync: bool) -> Result<()> {
+        self.fsync_told(datasync, &Told::default())
+    }
+
+    /// Of the data lost so far, what someone who opens the file now has no
+    /// need to hear from an `fsync`.
+    fn told(&self) -> Told {
+        Told::default()
     }
 
     /// `fallocate`: gives the range room, or takes or zeroes what is there,
