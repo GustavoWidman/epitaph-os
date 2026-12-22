@@ -1245,6 +1245,17 @@ impl Turn {
             taken.is_ok().then(|| Some(Turn))
         })
     }
+
+    /// Gives the turn back, and has those that waited for one run first. A
+    /// program that never rests would otherwise take what it freed before they
+    /// have a CPU.
+    fn give_back(self) {
+        let others_wait = TURNS.waiting.any_queued();
+        drop(self);
+        if others_wait {
+            sched::yield_now();
+        }
+    }
 }
 
 impl Drop for Turn {
@@ -1253,6 +1264,27 @@ impl Drop for Turn {
         TURNS.taken.fetch_sub(1, Ordering::Release);
         TURNS.waiting.wake_all();
     }
+}
+
+/// Has the caller take a turn, do `work` and give the turn back.
+#[cfg(feature = "ktest")]
+pub(crate) fn with_turn(work: impl FnOnce()) {
+    TURNS.taken.fetch_add(1, Ordering::Acquire);
+    let turn = Turn;
+    work();
+    turn.give_back();
+}
+
+/// Has the caller wait among those that want a turn, until `is_over`.
+#[cfg(feature = "ktest")]
+pub(crate) fn wait_for_turn(is_over: impl Fn() -> bool) {
+    TURNS.waiting.wait_until(|| is_over().then_some(()));
+}
+
+/// Whether somebody waits for a turn.
+#[cfg(feature = "ktest")]
+pub(crate) fn turn_is_awaited() -> bool {
+    TURNS.waiting.any_queued()
 }
 
 /// Has memory of `short` go until it has enough, or `thread`, the caller,
@@ -1275,6 +1307,9 @@ fn relieve(thread: &Thread, short: Short, holds: Holds) -> Result<(), Errno> {
             Room::Soon if rest(thread, SOON) => {}
             Room::Soon => return Err(Errno::EINTR),
         }
+    }
+    if let Some(turn) = turn {
+        turn.give_back();
     }
     Ok(())
 }

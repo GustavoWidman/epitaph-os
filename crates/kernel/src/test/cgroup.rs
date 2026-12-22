@@ -27,8 +27,9 @@ use crate::{
     dev,
     mm::{frame, user::AddressSpace, PAGE_SIZE},
     namespace::{CgroupNs, Namespaces},
+    percpu::{self, CpuSet},
     process::{self, init::orphan, membership::Birthplace, pid, Mm, Process},
-    sched::Task,
+    sched::{self, Task},
     sync::IrqSpinLock,
 };
 
@@ -39,6 +40,7 @@ pub(super) const TESTS: &[Test] = &[
     ("races", races),
     ("memory_races", memory_races),
     ("object_races", object_races),
+    ("turn_goes_on", turn_goes_on),
 ];
 
 type Result<T> = core::result::Result<T, &'static str>;
@@ -630,4 +632,40 @@ fn object_races() -> TestResult {
         crate::sched::yield_now();
     }
     Ok(())
+}
+
+/// A thread that waits for a turn at making room runs before the one that
+/// gives it back goes on, when both have the same CPU.
+fn turn_goes_on() -> TestResult {
+    let here = CpuSet(1 << percpu::this().id);
+    sched::set_affinity(&sched::current(), here);
+    let result = give_turn_to_another(here);
+    sched::set_affinity(&sched::current(), CpuSet::ALL);
+    result
+}
+
+fn give_turn_to_another(here: CpuSet) -> TestResult {
+    let (is_over, ran) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let join = Join::new();
+    join.spawn_on(here, {
+        let (is_over, ran) = (is_over.clone(), ran.clone());
+        move || {
+            memory::wait_for_turn(|| is_over.load(Ordering::Acquire));
+            ran.store(true, Ordering::Release);
+            Ok(())
+        }
+    })?;
+    while !memory::turn_is_awaited() {
+        sched::yield_now();
+    }
+    memory::with_turn(|| is_over.store(true, Ordering::Release));
+    let was_first = ran.load(Ordering::Acquire);
+    join.wait(1)?;
+    check(
+        was_first,
+        "who gave its turn back went on before who waited",
+    )
 }
