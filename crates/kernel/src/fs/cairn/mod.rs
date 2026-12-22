@@ -112,13 +112,15 @@ fn errno(err: Error) -> Errno {
         Error::TooLarge => Errno::EFBIG,
         Error::Memory => Errno::ENOMEM,
         Error::NotEmpty => Errno::ENOTEMPTY,
+        // Whoever can get this one reads the leaf and tries again.
+        Error::Absent(_) => Errno::EIO,
     }
 }
 
 /// The errno a crate error becomes. One that says the disk is damaged or out
 /// of reach goes to the console too.
 fn report(err: Error) -> Errno {
-    if matches!(err, Error::Io | Error::Corrupt) {
+    if matches!(err, Error::Io | Error::Corrupt | Error::Absent(_)) {
         log!(Error, "Epitaph cairn: {err:?}");
     }
     errno(err)
@@ -474,9 +476,9 @@ impl Shared {
     /// the `io` lock of a file and nothing that comes after it.
     fn with_room<T>(
         &self,
-        attempt: impl Fn(&Volume<Disk>) -> Result<Result<T, Promise>, Errno>,
+        attempt: impl Fn(&Volume<Disk>) -> cairn::Result<Result<T, Promise>>,
     ) -> Result<T, Errno> {
-        let first = attempt(&self.volume.read())?;
+        let first = self.volume.look(&attempt)?;
         if let Ok(done) = first {
             return Ok(done);
         }
@@ -489,7 +491,7 @@ impl Shared {
             let _one = self.committing.lock();
             self.reap();
         }
-        let second = attempt(&self.volume.read())?;
+        let second = self.volume.look(&attempt)?;
         let more = match second {
             Ok(done) => return Ok(done),
             Err(more) => more,
@@ -499,7 +501,8 @@ impl Shared {
         if !volume.make_room(all).map_err(report)? {
             return Err(Errno::ENOSPC);
         }
-        attempt(&volume)?.map_err(|_| Errno::ENOSPC)
+        let last = volume.look(&attempt).map_err(report)?;
+        last.map_err(|_| Errno::ENOSPC)
     }
 
     /// Frees the orphans that nothing holds any more. One that the volume has
@@ -582,7 +585,7 @@ impl Shared {
     }
 
     /// Takes the newest copy of inode `id` into its node, if one is cached.
-    fn refresh(&self, volume: &Volume<Disk>, id: u64) {
+    fn refresh(&self, volume: &mut Volume<Disk>, id: u64) {
         let node = self.nodes.lock().get(&id).cloned();
         if let Some(node) = node {
             node.changed(volume, false);
@@ -925,7 +928,7 @@ fn holder_of(device: &Arc<BlockDevice>) -> Option<Arc<Shared>> {
 /// is read-only and the other is not.
 fn join(shared: Arc<Shared>, read_only: bool) -> Result<Arc<CairnFs>, Errno> {
     let root = match shared.read_only.load(Ordering::Relaxed) == read_only {
-        true => Node::get(&shared, cairn::ROOT).map_err(report),
+        true => Node::get(&shared, cairn::ROOT),
         false => Err(Errno::EBUSY),
     };
     match root {
@@ -1006,7 +1009,7 @@ fn start(
         is_gone: AtomicBool::new(false),
         gone: sched::WaitQueue::new(),
     });
-    let root = Node::get(&shared, cairn::ROOT).map_err(report)?;
+    let root = Node::get(&shared, cairn::ROOT)?;
     let thread = shared.clone();
     if sched::spawn("cairn-flush", move || flusher(thread)).is_err() {
         let nodes = core::mem::take(&mut *shared.nodes.lock());
@@ -1053,8 +1056,8 @@ impl FileSystem for CairnFs {
             };
         }
         let node = Node::get(&self.shared, id).map_err(|err| match err {
-            Error::Missing => Errno::ESTALE,
-            err => report(err),
+            Errno::ENOENT => Errno::ESTALE,
+            err => err,
         })?;
         if node.is_named() {
             return Ok(node);

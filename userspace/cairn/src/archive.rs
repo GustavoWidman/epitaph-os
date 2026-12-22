@@ -65,7 +65,7 @@ fn put(
     };
     let mut parent = ROOT;
     for part in parts {
-        parent = match volume.lookup(parent, part) {
+        parent = match volume.look(|volume| volume.lookup(parent, part)) {
             Err(Error::Missing) => {
                 volume.create(parent, part, &New::of(Kind::Directory, PERM), &[])?
             }
@@ -83,7 +83,7 @@ fn put(
     };
     if kind == Kind::Directory {
         // An entry for a file in it may have come before its own.
-        if let Ok(id) = volume.lookup(parent, name) {
+        if let Ok(id) = volume.look(|volume| volume.lookup(parent, name)) {
             return own(volume, id, entry);
         }
     }
@@ -92,7 +92,10 @@ fn put(
     if let Some(&id) = linked.get(&key).filter(|_| has_links) {
         volume.link(id, parent, name)?;
         // One of the names has the contents.
-        if kind == Kind::File && !entry.data.is_empty() && volume.inode(id)?.size == 0 {
+        if kind == Kind::File
+            && !entry.data.is_empty()
+            && volume.look(|volume| volume.inode(id))?.size == 0
+        {
             write(volume, id, entry.data)?;
         }
         return own(volume, id, entry);
@@ -137,7 +140,7 @@ fn write(volume: &mut Volume<impl Device>, id: u64, data: &[u8]) -> cairn::Resul
     if start < data.len() {
         return volume.write(id, start, &data[start..]);
     }
-    match volume.inode(id)?.size == data.len() {
+    match volume.look(|volume| volume.inode(id))?.size == data.len() {
         true => Ok(()),
         false => volume.truncate(id, data.len()),
     }

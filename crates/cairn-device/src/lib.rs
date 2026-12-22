@@ -2,6 +2,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+use alloc::boxed::Box;
+
 const SECTORS: u32 = 8;
 
 pub trait Device {
@@ -48,5 +51,20 @@ pub enum Error {
     /// The tree would take more memory than it may.
     Memory,
     NotEmpty,
+    /// Leaves of the tree that are not in memory are needed first. Nothing
+    /// has changed.
+    Absent(Box<Absent>),
 }
+
+/// A key of the tree: an object, a kind of item and where the item is.
+pub type Place = (u64, u8, u64);
+
+/// Which leaves are needed: those that have the keys from `low` to `high`, of
+/// which the first is not in memory.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Absent {
+    pub low: Place,
+    pub high: Place,
+}
+
 pub type Result<T> = core::result::Result<T, Error>;

@@ -48,7 +48,7 @@ const RECORD_OVERHEAD: usize = RECORD_HEADER + 4; // trailing checksum
 const PIECE: usize = 1 << 20;
 const MAGIC: &[u8; 8] = b"CAIRN005";
 
-pub use cairn_device::{Device, Error, Result};
+pub use cairn_device::{Absent, Device, Error, Result};
 
 /// The CRC-32C of what has the CRC-32C `sum` with `bytes` after it. The
 /// host library finds the CPU's instructions by itself, the kernel's waits
@@ -680,6 +680,25 @@ impl<D: Device> Volume<D> {
             .load(&mut fs.disk, &fs.space, header.root, most_memory)?;
         fs.replay()?;
         Ok(fs)
+    }
+
+    /// Does what only reads, and reads the leaves of the tree that it needs.
+    ///
+    /// What takes the volume shared fails with [`Error::Absent`] if a leaf is
+    /// not in memory. This is for who has the volume alone.
+    pub fn look<T>(&mut self, mut look: impl FnMut(&Self) -> Result<T>) -> Result<T> {
+        loop {
+            match look(self) {
+                Err(Error::Absent(absent)) => self.fetch(&absent)?,
+                result => return result,
+            }
+        }
+    }
+
+    /// Reads leaves that somebody needs. A mount reads all of them, so there
+    /// is none to read.
+    pub fn fetch(&mut self, _: &Absent) -> Result<()> {
+        Ok(())
     }
 
     fn writable(&self) -> Result<()> {

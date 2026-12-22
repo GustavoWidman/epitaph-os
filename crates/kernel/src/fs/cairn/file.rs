@@ -1,11 +1,11 @@
 //! The content of files: the pages in memory, and their way from the disk
 //! and back.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{ops::Range, sync::atomic::Ordering};
 
 use abi::Errno;
-use cairn::{Kind, Place, Promise, Volume, SECTOR};
+use cairn::{Absent, Error, Kind, Place, Promise, Volume, SECTOR};
 use vfs::{Inode, Page, PageSet, Told, WriteAt, PAGE_SIZE};
 
 use super::{
@@ -27,6 +27,9 @@ const SECTORS_PER_PAGE: u64 = (PAGE_SIZE / SECTOR) as u64;
 const RUN: u64 = cairn::MOST_STORED as u64;
 /// The most when memory is short. Still no part of the log.
 const SHORT_RUN: u64 = cairn::LEAST_STORED as u64;
+
+/// A page, and the leaves of the tree without which nobody knows where it is.
+type Missing = (u64, Box<Absent>);
 
 /// The cached pages of a file that differ from the disk.
 #[derive(Default)]
@@ -359,7 +362,9 @@ impl Node {
         if self.is_gone() {
             return Ok(());
         }
-        let old = volume.inode(self.id).map_err(report)?;
+        let old = volume
+            .look(|volume| volume.inode(self.id))
+            .map_err(report)?;
         let mtime = *self.mtime.lock();
         let is_other = old.size as u64 != size;
         if is_other || mtime.is_some_and(|mtime| old.mtime != mtime) {
@@ -525,15 +530,27 @@ impl Node {
         }
         make_room((range.end - range.start) as usize);
         let mut first = Lookup::Absent;
-        let mut batch = Batch::new(&self.shared.device);
-        let loaded = {
-            // The blocks a file loses are not used again before a checkpoint,
-            // and a page that is read from one that is does not have its
-            // checksum. So the lock is not held while the disk reads.
-            let volume = self.shared.volume.read();
-            self.load_with(&volume, &mut batch, range.clone(), &mut first)
+        let loaded = loop {
+            let mut batch = Batch::new(&self.shared.device);
+            let loaded = {
+                // The blocks a file loses are not used again before a
+                // checkpoint, and a page that is read from one that is does
+                // not have its checksum. So the lock is not held while the
+                // disk reads.
+                let volume = self.shared.volume.read();
+                self.load_with(&volume, &mut batch, range.clone(), &mut first)
+            };
+            batch.submit();
+            let (index, absent) = match loaded {
+                Ok(Some(missing)) => missing,
+                Ok(None) => break Ok(()),
+                Err(err) => break Err(err),
+            };
+            // The pages before it are there or on their way.
+            if let Err(err) = self.shared.volume.fetch(&absent) {
+                break Err((index, err));
+            }
         };
-        batch.submit();
         match loaded {
             Err((index, err)) if index == range.start => Err(err),
             // No read stands behind a page that came from memory.
@@ -544,14 +561,14 @@ impl Node {
 
     /// Adds the reads for [`Node::load`] to `batch`, and puts what the slot
     /// of the first page holds in `first`. An error comes with the page it is
-    /// about.
+    /// about, and so do leaves of the tree that are not in memory.
     fn load_with(
         &self,
         volume: &Volume<Disk>,
         batch: &mut Batch<'_>,
         range: Range<u64>,
         first: &mut Lookup,
-    ) -> Result<(), (u64, Errno)> {
+    ) -> Result<Option<Missing>, (u64, Errno)> {
         let done = batch.completion();
         let mut row = Row::default();
         let mut index = range.start;
@@ -564,22 +581,22 @@ impl Node {
                 index += 1;
                 continue;
             }
-            let place = volume.place(self.id, index as usize);
-            let place = place.map_err(|err| (index, report(err)))?;
-            let (block, sums) = match place {
-                Place::Disk(block, sums) => (block, sums),
-                Place::Memory(bytes) => {
+            let (block, sums) = match volume.place(self.id, index as usize) {
+                Err(Error::Absent(absent)) => return Ok(Some((index, absent))),
+                Err(err) => return Err((index, report(err))),
+                Ok(Place::Disk(block, sums)) => (block, sums),
+                Ok(Place::Memory(bytes)) => {
                     self.put(index, bytes, &mut row, range.end)?;
                     index += 1;
                     continue;
                 }
-                Place::Inline(bytes) => {
+                Ok(Place::Inline(bytes)) => {
                     let bytes = if index == 0 { bytes } else { &[] };
                     self.put(index, bytes, &mut row, range.end)?;
                     index += 1;
                     continue;
                 }
-                Place::Hole(count) => {
+                Ok(Place::Hole(count)) => {
                     let end = range.end.min(index.saturating_add(count as u64));
                     for index in index..end {
                         self.put(index, &[], &mut row, range.end)?;
@@ -612,7 +629,7 @@ impl Node {
                 index += 1;
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Puts a page with `bytes`, and zeros after them, in the empty slot at
@@ -742,11 +759,11 @@ impl Node {
     }
 
     /// The pages of `range` that have no blocks in the volume.
-    fn holes(&self, volume: &Volume<Disk>, range: Range<u64>) -> Result<PageSet, Errno> {
+    fn holes(&self, volume: &Volume<Disk>, range: Range<u64>) -> cairn::Result<PageSet> {
         let mut holes = PageSet::new();
         let mut index = range.start;
         while index < range.end {
-            let place = volume.place(self.id, index as usize).map_err(report)?;
+            let place = volume.place(self.id, index as usize)?;
             let (is_hole, count) = match place {
                 Place::Inline(_) => (true, u64::MAX),
                 Place::Hole(count) => (true, count as u64),
@@ -773,49 +790,51 @@ impl Node {
             return Ok(None);
         }
         let pages = size.div_ceil(PAGE);
-        let volume = self.shared.volume.read();
-        let mut index = from / PAGE;
-        let mut found: Option<Range<u64>> = None;
-        let mut places = 0;
-        while index < pages && places < PLACES {
-            let place = volume.place(self.id, index as usize).map_err(report)?;
-            let (is_data, count) = match place {
-                Place::Inline(bytes) => (index == 0 && !bytes.is_empty(), 1),
-                Place::Hole(count) => (false, count as u64),
-                Place::Memory(_) => (true, 1),
-                Place::Disk(_, sums) => (true, sums.len() as u64),
-            };
-            let run = index..pages.min(index.saturating_add(count));
-            index = run.end;
-            let data = match is_data {
-                true => Some(run),
-                // Dirty pages count as data in holes.
-                false => {
-                    let unsaved = self.unsaved.lock();
-                    let sets = [&unsaved.dirty, &unsaved.writing];
-                    let first = |set: &PageSet| set.runs(run.clone()).next();
-                    sets.into_iter()
-                        .filter_map(first)
-                        .min_by_key(|range| range.start)
+        let found = self.shared.volume.look(|volume| {
+            let mut index = from / PAGE;
+            let mut found: Option<Range<u64>> = None;
+            let mut places = 0;
+            while index < pages && places < PLACES {
+                let place = volume.place(self.id, index as usize)?;
+                let (is_data, count) = match place {
+                    Place::Inline(bytes) => (index == 0 && !bytes.is_empty(), 1),
+                    Place::Hole(count) => (false, count as u64),
+                    Place::Memory(_) => (true, 1),
+                    Place::Disk(_, sums) => (true, sums.len() as u64),
+                };
+                let run = index..pages.min(index.saturating_add(count));
+                index = run.end;
+                let data = match is_data {
+                    true => Some(run),
+                    // Dirty pages count as data in holes.
+                    false => {
+                        let unsaved = self.unsaved.lock();
+                        let sets = [&unsaved.dirty, &unsaved.writing];
+                        let first = |set: &PageSet| set.runs(run.clone()).next();
+                        sets.into_iter()
+                            .filter_map(first)
+                            .min_by_key(|range| range.start)
+                    }
+                };
+                let Some(data) = data else {
+                    match found {
+                        Some(_) => break,
+                        None => continue,
+                    }
+                };
+                let start = match &found {
+                    Some(found) if found.end != data.start => break,
+                    Some(found) => found.start,
+                    None => data.start,
+                };
+                found = Some(start..data.end);
+                places += 1;
+                if data.end < index {
+                    break;
                 }
-            };
-            let Some(data) = data else {
-                match found {
-                    Some(_) => break,
-                    None => continue,
-                }
-            };
-            let start = match &found {
-                Some(found) if found.end != data.start => break,
-                Some(found) => found.start,
-                None => data.start,
-            };
-            found = Some(start..data.end);
-            places += 1;
-            if data.end < index {
-                break;
             }
-        }
+            Ok(found)
+        })?;
         Ok(found.map(|found| from.max(found.start * PAGE)..size.min(found.end * PAGE)))
     }
 

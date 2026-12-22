@@ -170,23 +170,25 @@ fn stored_acls(acls: &Acls) -> Vec<(&'static [u8], Vec<u8>)> {
 
 impl Node {
     /// Inode `id`, the one already in use if there is one.
-    pub(super) fn get(shared: &Arc<Shared>, id: u64) -> Result<Arc<Node>, Error> {
+    pub(super) fn get(shared: &Arc<Shared>, id: u64) -> Result<Arc<Node>, Errno> {
         if let Some(node) = shared.nodes.lock().get(&id) {
             return Ok(node.clone());
         }
-        Node::insert(shared, &shared.volume.read(), id)
+        shared
+            .volume
+            .look(|volume| Node::insert(shared, volume, id))
     }
 
     /// The node of the inode `id`, as `volume` has it, made from it unless
     /// one is cached. Which generation changed the inode last is not known
     /// any more, so it is taken to be the next.
-    fn insert(shared: &Arc<Shared>, volume: &Volume<Disk>, id: u64) -> Result<Arc<Node>, Error> {
+    fn insert(shared: &Arc<Shared>, volume: &Volume<Disk>, id: u64) -> cairn::Result<Arc<Node>> {
         let raw = volume.inode(id)?;
         let blocks = match raw.kind {
             Kind::File => volume.blocks(id)?,
             _ => 0,
         };
-        let knows_acls = match volume.attributes(id).next() {
+        let knows_acls = match volume.attributes(id).next().transpose()? {
             Some(_) => ACLS_UNKNOWN,
             None => ACLS_NONE,
         };
@@ -274,17 +276,20 @@ impl Node {
     /// Takes the inode as a change left it in `volume`, and records the
     /// generation that will have it as the file's latest change, and as its
     /// latest change of the data's shape with `data`.
-    pub(super) fn changed(&self, volume: &Volume<Disk>, data: bool) {
+    pub(super) fn changed(&self, volume: &mut Volume<Disk>, data: bool) {
+        let raw = volume.look(|volume| volume.inode(self.id));
         // One that is gone has nothing to be recorded any more.
-        let Ok(raw) = volume.inode(self.id) else {
+        if matches!(raw, Err(Error::Missing)) {
             return;
-        };
+        }
         let generation = volume.generation() + 1;
         self.changed.store(generation, Ordering::Release);
         if data {
             self.data_changed.store(generation, Ordering::Release);
         }
-        *self.raw.lock() = raw;
+        if let Ok(raw) = raw {
+            *self.raw.lock() = raw;
+        }
         self.read_until.store(0, Ordering::Relaxed);
     }
 
@@ -312,14 +317,14 @@ impl Node {
     }
 
     /// What `name` stands for in `volume`.
-    fn named(&self, volume: &Volume<Disk>, name: &[u8]) -> Result<Option<u64>, Errno> {
+    fn named(&self, volume: &Volume<Disk>, name: &[u8]) -> cairn::Result<Option<u64>> {
         if let Some(id) = self.names.lock().get(name).copied() {
             return Ok(id);
         }
         match volume.lookup(self.id, name) {
             Ok(id) => Ok(Some(id)),
             Err(Error::Missing) => Ok(None),
-            Err(err) => Err(report(err)),
+            Err(err) => Err(err),
         }
     }
 
@@ -367,27 +372,37 @@ impl Node {
     }
 
     /// The access control lists of the file, for a caller that holds the
-    /// lock of the volume.
-    fn acls_in(&self, volume: &Volume<Disk>) -> Result<Acls, Errno> {
+    /// lock of the volume, or what is wrong with those that it has.
+    fn acls_in(&self, volume: &Volume<Disk>) -> cairn::Result<Result<Acls, Errno>> {
         match self.knows_acls.load(Ordering::Acquire) {
-            ACLS_NONE => return Ok(Acls::default()),
+            ACLS_NONE => return Ok(Ok(Acls::default())),
             ACLS_UNKNOWN => {}
-            _ => return Ok(self.acls.lock().clone()),
+            _ => return Ok(Ok(self.acls.lock().clone())),
         }
         let mut acls = Acls::default();
         for attribute in volume.attributes(self.id) {
-            let (name, value) = attribute.map_err(report)?;
+            let (name, value) = attribute?;
             let Some(kind) = AclKind::of_xattr(name) else {
                 continue;
             };
-            let acl = Acl::from_xattr(value)?.map(Arc::new);
+            let acl = match Acl::from_xattr(value) {
+                Ok(acl) => acl.map(Arc::new),
+                Err(err) => return Ok(Err(err)),
+            };
             match kind {
                 AclKind::Access => acls.access = acl,
                 AclKind::Default => acls.default = acl,
             }
         }
         self.keep_acls(acls.clone());
-        Ok(acls)
+        Ok(Ok(acls))
+    }
+
+    fn has_attribute(&self, volume: &Volume<Disk>, name: &[u8]) -> cairn::Result<bool> {
+        match volume.attribute(self.id, name) {
+            Err(Error::Missing) => Ok(false),
+            value => value.map(|_| true),
+        }
     }
 
     /// Keeps `acls`, which the file has, for a caller that holds the lock of
@@ -454,11 +469,13 @@ impl Node {
             None => volume.unnamed(&new),
         }
         .map_err(report)?;
-        let made = Node::insert(&self.shared, &volume, id).map_err(report)?;
+        let made = volume
+            .look(|volume| Node::insert(&self.shared, volume, id))
+            .map_err(report)?;
         made.keep_acls(node.acls);
         match name {
             Some(name) => {
-                self.changed(&volume, false);
+                self.changed(&mut volume, false);
                 self.name(name, Some(id));
             }
             None => drop(self.shared.orphans.lock().insert(id)),
@@ -471,8 +488,12 @@ impl Node {
         let _changing = self.known.changing(name);
         {
             let mut volume = self.shared.to_change()?;
-            let id = volume.lookup(self.id, name).map_err(report)?;
-            let raw = volume.inode(id).map_err(report)?;
+            let (id, raw) = volume
+                .look(|volume| {
+                    let id = volume.lookup(self.id, name)?;
+                    Ok((id, volume.inode(id)?))
+                })
+                .map_err(report)?;
             match (raw.kind == Kind::Directory, directory) {
                 (true, false) => return Err(Errno::EISDIR),
                 (false, true) => return Err(Errno::ENOTDIR),
@@ -481,7 +502,7 @@ impl Node {
             self.losing_a_name(&mut volume, id, raw, |volume, keep| {
                 volume.unlink(self.id, name, keep)
             })?;
-            self.changed(&volume, false);
+            self.changed(&mut volume, false);
             self.name(name, None);
         }
         self.shared.after_change();
@@ -535,15 +556,14 @@ impl Node {
         target: &Node,
         new_name: &[u8],
     ) -> Result<(), Errno> {
-        let source = {
-            let volume = self.shared.volume.read();
-            match (
-                self.named(&volume, old_name)?,
-                target.named(&volume, new_name)?,
-            ) {
-                (Some(source), Some(_)) => source,
-                _ => return Ok(()),
-            }
+        let names = self.shared.volume.look(|volume| {
+            Ok((
+                self.named(volume, old_name)?,
+                target.named(volume, new_name)?,
+            ))
+        })?;
+        let (Some(source), Some(_)) = names else {
+            return Ok(());
         };
         let node = self.shared.nodes.lock().get(&source).cloned();
         if let Some(node) = node {
@@ -610,7 +630,7 @@ impl Inode for Node {
             volume
                 .update(self.id, |inode| (inode.flags, inode.ctime) = (flags, now))
                 .map_err(report)?;
-            self.changed(&volume, false);
+            self.changed(&mut volume, false);
         }
         self.shared.after_change();
         Ok(())
@@ -650,7 +670,7 @@ impl Inode for Node {
             if volume.update(self.id, |inode| inode.atime = now).is_err() {
                 return;
             }
-            self.changed(&volume, false);
+            self.changed(&mut volume, false);
         }
         // Whoever changes something next does it for one that cannot wait.
         if sched::may_wait() {
@@ -734,7 +754,9 @@ impl Inode for Node {
         if attr.size.is_none() || changes_more {
             let mut volume = self.shared.to_change()?;
             if let Some(perm) = attr.perm {
-                let mut acls = self.acls_in(&volume)?;
+                let mut acls = volume
+                    .look(|volume| self.acls_in(volume))
+                    .map_err(report)??;
                 if acls.access.is_some() {
                     acls.set_perm(perm);
                     self.store_acl(&mut volume, AclKind::Access, &acls)?;
@@ -759,7 +781,7 @@ impl Inode for Node {
             if attr.mtime.is_some() {
                 *self.mtime.lock() = None;
             }
-            self.changed(&volume, false);
+            self.changed(&mut volume, false);
         }
         self.shared.after_change();
         Ok(())
@@ -1048,16 +1070,19 @@ impl Inode for Node {
         // Never cached: a rename of this directory would have to change it.
         let find = || match self.id {
             cairn::ROOT => Ok(cairn::ROOT),
-            id => match self.shared.volume.read().names(id).next() {
-                Some(parent) => Ok(parent.map_err(report)?.0),
-                None => Err(Errno::ENOENT),
-            },
+            id => {
+                let parent = self.shared.volume.look(|volume| {
+                    let name = volume.names(id).next().transpose()?;
+                    Ok(name.map(|(parent, _)| parent))
+                });
+                parent?.ok_or(Errno::ENOENT)
+            }
         };
         loop {
             let id = find()?;
             let node = Node::get(&self.shared, id);
             if find()? == id {
-                return Ok(node.map_err(report)?);
+                return Ok(node?);
             }
         }
     }
@@ -1068,22 +1093,21 @@ impl Inode for Node {
             let cached = self.names.lock().get(name).copied();
             let id = match cached {
                 Some(id) => id,
-                None => {
-                    // What is cached changes only with the volume.
-                    let volume = self.shared.volume.read();
-                    let id = self.named(&volume, name)?;
+                None => self.shared.volume.look(|volume| {
+                    let id = self.named(volume, name)?;
                     // One without a name is empty for good.
                     if !self.is_named() {
-                        return Err(Errno::ENOENT);
+                        return Ok(None);
                     }
+                    // What is cached changes only with the volume.
                     self.name(name, id);
-                    id
-                }
+                    Ok(id)
+                })?,
             };
             let node = Node::get(&self.shared, id.ok_or(Errno::ENOENT)?);
             // Without the name the inode may be gone.
             if self.names.lock().get(name) == Some(&id) {
-                return Ok(node.map_err(report)?);
+                return Ok(node?);
             }
         }
     }
@@ -1114,12 +1138,12 @@ impl Inode for Node {
                 return Err(Errno::ENOENT);
             }
             volume.link(target.id, self.id, name).map_err(report)?;
-            target.changed(&volume, false);
+            target.changed(&mut volume, false);
             if first {
                 target.linkable.store(false, Ordering::Relaxed);
                 self.shared.orphans.lock().remove(&target.id);
             }
-            self.changed(&volume, false);
+            self.changed(&mut volume, false);
             self.name(name, Some(target.id));
         }
         self.shared.after_change();
@@ -1163,16 +1187,24 @@ impl Inode for Node {
         }
         {
             let mut volume = self.shared.to_change()?;
-            let moved = self.named(&volume, old_name)?.ok_or(Errno::ENOENT)?;
-            let other = target.named(&volume, new_name)?;
+            let (moved, other) = volume
+                .look(|volume| {
+                    Ok((
+                        self.named(volume, old_name)?,
+                        target.named(volume, new_name)?,
+                    ))
+                })
+                .map_err(report)?;
+            let moved = moved.ok_or(Errno::ENOENT)?;
             let rename = |volume: &mut Volume<Disk>, keep: bool| {
                 let flags = flags | if keep { cairn::RENAME_KEEP } else { 0 };
                 volume.rename_over(self.id, old_name, target.id, new_name, flags, owner)
             };
             match other.filter(|&id| id != moved && flags == 0) {
                 Some(id) => {
-                    let raw = volume.inode(id).map_err(report)?;
-                    let from = volume.inode(moved).map_err(report)?.kind;
+                    let (raw, from) = volume
+                        .look(|volume| Ok((volume.inode(id)?, volume.inode(moved)?.kind)))
+                        .map_err(report)?;
                     match (from == Kind::Directory, raw.kind == Kind::Directory) {
                         (true, false) => return Err(Errno::ENOTDIR),
                         (false, true) => return Err(Errno::EISDIR),
@@ -1182,19 +1214,20 @@ impl Inode for Node {
                 }
                 None => rename(&mut volume, false).map_err(report)?,
             }
-            self.changed(&volume, false);
-            target.changed(&volume, false);
-            self.shared.refresh(&volume, moved);
+            self.changed(&mut volume, false);
+            target.changed(&mut volume, false);
+            self.shared.refresh(&mut volume, moved);
             if other != Some(moved) {
                 let left = match mode {
                     RenameMode::Replace | RenameMode::NoReplace => None,
                     RenameMode::Exchange => other,
                     RenameMode::Whiteout { .. } => {
-                        Some(volume.lookup(self.id, old_name).map_err(report)?)
+                        let left = volume.look(|volume| volume.lookup(self.id, old_name));
+                        Some(left.map_err(report)?)
                     }
                 };
                 if let Some(id) = left {
-                    self.shared.refresh(&volume, id);
+                    self.shared.refresh(&mut volume, id);
                 }
                 self.name(old_name, left);
                 target.name(new_name, Some(moved));
@@ -1206,34 +1239,40 @@ impl Inode for Node {
 
     fn readdir(&self, cookie: u64, emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> vfs::Result<()> {
         self.dir()?;
-        let volume = self.shared.volume.read();
-        if !self.is_named() {
-            return Ok(());
-        }
-        for entry in volume.list(self.id, cookie).map_err(report)? {
-            let entry = entry.map_err(report)?;
-            let more = emit(DirEntry {
-                ino: entry.id,
-                file_type: file_type(entry.kind),
-                name: entry.name,
-                next: entry.position + 1,
-            });
-            if !more {
-                break;
+        let mut next = cookie;
+        self.shared.volume.look(|volume| {
+            if !self.is_named() {
+                return Ok(());
             }
-        }
-        Ok(())
+            // After a leaf that was not there it goes on behind the last
+            // entry that the caller has.
+            for entry in volume.list(self.id, next)? {
+                let entry = entry?;
+                next = entry.position + 1;
+                let more = emit(DirEntry {
+                    ino: entry.id,
+                    file_type: file_type(entry.kind),
+                    name: entry.name,
+                    next,
+                });
+                if !more {
+                    break;
+                }
+            }
+            Ok(())
+        })
     }
 
     fn readlink(&self) -> vfs::Result<Vec<u8>> {
         if self.kind != Kind::Symlink {
             return Err(Errno::EINVAL);
         }
-        match self.shared.volume.read().place(self.id, 0) {
-            Ok(cairn::Place::Inline(target)) => Ok(target.to_vec()),
-            Ok(_) => Err(report(Error::Corrupt)),
-            Err(err) => Err(report(err)),
-        }
+        self.shared
+            .volume
+            .look(|volume| match volume.place(self.id, 0)? {
+                cairn::Place::Inline(target) => Ok(target.to_vec()),
+                _ => Err(Error::Corrupt),
+            })
     }
 
     fn privileged(&self) -> bool {
@@ -1242,11 +1281,14 @@ impl Inode for Node {
         }
         match self.file_caps.load(Ordering::Acquire) {
             FILE_CAPS_UNKNOWN => {
-                let volume = self.shared.volume.read();
-                let has = volume.attribute(self.id, FILE_CAPS_XATTR).is_ok();
-                let known = if has { FILE_CAPS_SOME } else { FILE_CAPS_NONE };
-                self.file_caps.store(known, Ordering::Release);
-                has
+                let has = self.shared.volume.look(|volume| {
+                    let has = self.has_attribute(volume, FILE_CAPS_XATTR)?;
+                    let known = if has { FILE_CAPS_SOME } else { FILE_CAPS_NONE };
+                    self.file_caps.store(known, Ordering::Release);
+                    Ok(has)
+                });
+                // One that nobody can read may give privileges.
+                has.unwrap_or(true)
             }
             known => known == FILE_CAPS_SOME,
         }
@@ -1256,8 +1298,8 @@ impl Inode for Node {
         if self.knows_acls.load(Ordering::Acquire) == ACLS_NONE {
             return Ok(None);
         }
-        let volume = self.shared.volume.read();
-        Ok(self.acls_in(&volume)?.get(kind).cloned())
+        let acls = self.shared.volume.look(|volume| self.acls_in(volume))??;
+        Ok(acls.get(kind).cloned())
     }
 
     fn set_acl(
@@ -1274,7 +1316,9 @@ impl Inode for Node {
         let drops_group_id = kind == AclKind::Access && acl.is_some() && !keeps_group_id;
         {
             let mut volume = self.shared.to_change()?;
-            let mut acls = self.acls_in(&volume)?;
+            let mut acls = volume
+                .look(|volume| self.acls_in(volume))
+                .map_err(report)??;
             let old = u32::from(self.raw.lock().perm);
             let mut perm = acls.set(kind, acl, old);
             if drops_group_id {
@@ -1291,36 +1335,41 @@ impl Inode for Node {
                     }
                 })
                 .map_err(report)?;
-            self.changed(&volume, false);
+            self.changed(&mut volume, false);
         }
         self.shared.after_change();
         Ok(())
     }
 
     fn getxattr(&self, name: &[u8]) -> vfs::Result<Vec<u8>> {
-        let volume = self.shared.volume.read();
-        match volume.attribute(self.id, name) {
-            Ok(value) => Ok(value.to_vec()),
-            Err(Error::Missing) => Err(Errno::ENODATA),
-            Err(err) => Err(report(err)),
-        }
+        let value = self
+            .shared
+            .volume
+            .look(|volume| match volume.attribute(self.id, name) {
+                Err(Error::Missing) => Ok(None),
+                value => value.map(|value| Some(value.to_vec())),
+            });
+        value?.ok_or(Errno::ENODATA)
     }
 
     fn listxattr(&self) -> vfs::Result<Vec<u8>> {
-        let volume = self.shared.volume.read();
-        let mut names = Vec::new();
-        for attribute in volume.attributes(self.id) {
-            names.extend_from_slice(attribute.map_err(report)?.0);
-            names.push(0);
-        }
-        Ok(names)
+        self.shared.volume.look(|volume| {
+            let mut names = Vec::new();
+            for attribute in volume.attributes(self.id) {
+                names.extend_from_slice(attribute?.0);
+                names.push(0);
+            }
+            Ok(names)
+        })
     }
 
     fn setxattr(&self, name: &[u8], value: &[u8], flags: u32) -> vfs::Result<()> {
         self.shared.room_for_names()?;
         {
             let mut volume = self.shared.to_change()?;
-            let exists = volume.attribute(self.id, name).is_ok();
+            let exists = volume
+                .look(|volume| self.has_attribute(volume, name))
+                .map_err(report)?;
             match flags {
                 0 => {}
                 XATTR_CREATE if exists => return Err(Errno::EEXIST),
@@ -1332,7 +1381,7 @@ impl Inode for Node {
             volume
                 .set_attribute(self.id, name, Some(value))
                 .map_err(report)?;
-            self.changed(&volume, false);
+            self.changed(&mut volume, false);
         }
         self.shared.after_change();
         Ok(())
@@ -1347,7 +1396,7 @@ impl Inode for Node {
                 Err(Error::Missing) => return Err(Errno::ENODATA),
                 Err(err) => return Err(errno(err)),
             }
-            self.changed(&volume, false);
+            self.changed(&mut volume, false);
         }
         self.shared.after_change();
         Ok(())
