@@ -506,7 +506,8 @@ impl Shared {
 
     /// Commits unless the transaction `sequence` is durable already, as a
     /// commit that ran while this one waited may have made it; returns
-    /// whether this call committed. `None` commits whatever runs.
+    /// whether this call committed. `None` commits whatever runs, and as
+    /// often as it takes to free the orphans that nothing holds.
     fn commit_through(&self, sequence: Option<u32>) -> Result<bool, Errno> {
         let _one = self.committing.lock();
         if !self.fs.read().writable() {
@@ -518,9 +519,19 @@ impl Shared {
                 return Ok(false);
             }
         }
-        if !self.read_only.load(Ordering::Relaxed) {
-            self.reap();
+        let mut committed = false;
+        loop {
+            let more = !self.read_only.load(Ordering::Relaxed) && self.reap();
+            committed |= self.commit_running()?;
+            if !more || sequence.is_some() {
+                return Ok(committed);
+            }
         }
+    }
+
+    /// Commits the running transaction, if it holds anything, for
+    /// [`Shared::commit_through`].
+    fn commit_running(&self) -> Result<bool, Errno> {
         self.checkpoint_if_needed()?;
         let commit = {
             let _changes = self.changes.write();
@@ -777,41 +788,19 @@ impl Shared {
         }
     }
 
-    /// Frees the orphans that nothing holds any more.
-    fn reap(&self) {
-        let doomed: Vec<Arc<Node>> = {
-            let mut orphans = self.orphans.lock();
-            if orphans.is_empty() {
-                return;
-            }
-            let mut nodes = self.nodes.lock();
-            let mut dirty = self.dirty.lock();
-            let doomed: Vec<u32> = orphans
-                .iter()
-                .copied()
-                .filter(|ino| {
-                    nodes.get(ino).is_some_and(|node| {
-                        let holders = 1 + usize::from(dirty.contains_key(ino));
-                        node.raw.lock().links == 0 && Arc::strong_count(node) == holders
-                    })
-                })
-                .collect();
-            for ino in &doomed {
-                orphans.remove(ino);
-            }
-            doomed
-                .iter()
-                .filter_map(|ino| {
-                    dirty.remove(ino);
-                    nodes.remove(ino)
-                })
-                .collect()
-        };
-        if doomed.is_empty() {
-            return;
+    /// Frees orphans that nothing holds any more, until the running
+    /// transaction is as large as the journal likes them. Returns whether
+    /// it stopped there, with some perhaps left for the next transaction.
+    fn reap(&self) -> bool {
+        if self.orphans.lock().is_empty() {
+            return false;
         }
+        // From the choice of an inode to its end, so that nobody finds it
+        // in between.
         let mut fs = self.fs.write();
-        for node in doomed {
+        let mut next = 0;
+        while let Some(node) = self.take_doomed(next) {
+            next = node.ino + 1;
             node.forget_dirty(0..u64::MAX);
             if let Err(err) = fs.release(node.ino, now()) {
                 log!(
@@ -820,7 +809,27 @@ impl Shared {
                     node.ino
                 );
             }
+            if fs.pending_blocks() > fs.transaction_limit() {
+                return true;
+            }
         }
+        false
+    }
+
+    /// Takes the first orphan from inode `from` on that has no links and
+    /// that nothing holds out of the tables.
+    fn take_doomed(&self, from: u32) -> Option<Arc<Node>> {
+        let mut orphans = self.orphans.lock();
+        let mut nodes = self.nodes.lock();
+        let mut dirty = self.dirty.lock();
+        let ino = orphans.range(from..).copied().find(|ino| {
+            nodes
+                .get(ino)
+                .is_some_and(|node| node.raw.lock().links == 0 && !is_held(node, &dirty))
+        })?;
+        orphans.remove(&ino);
+        dirty.remove(&ino);
+        nodes.remove(&ino)
     }
 
     /// The inode `ino` lost its last link: frees it at once if nothing
@@ -829,10 +838,9 @@ impl Shared {
     fn unlinked(&self, fs: &mut Filesystem<Source>, ino: u32) -> Result<(), Errno> {
         let (in_use, unused) = {
             let mut nodes = self.nodes.lock();
-            let in_use = nodes.get(&ino).is_some_and(|node| {
-                let holders = 1 + usize::from(self.dirty.lock().contains_key(&ino));
-                Arc::strong_count(node) > holders
-            });
+            let in_use = nodes
+                .get(&ino)
+                .is_some_and(|node| is_held(node, &self.dirty.lock()));
             // Under the same lock, so that nobody finds it any more.
             (in_use, if in_use { None } else { nodes.remove(&ino) })
         };
@@ -944,6 +952,12 @@ impl Shared {
         let nodes = core::mem::take(&mut *self.nodes.lock());
         drop(nodes);
     }
+}
+
+/// Whether anything but the tables of [`Shared`], whose dirty files are
+/// `dirty`, holds `node`.
+fn is_held(node: &Arc<Node>, dirty: &BTreeMap<u32, Arc<Node>>) -> bool {
+    Arc::strong_count(node) > 1 + usize::from(dirty.contains_key(&node.ino))
 }
 
 /// Runs the flusher of `shared`: a commit every [`COMMIT_INTERVAL`] that
@@ -1346,12 +1360,18 @@ impl FileSystem for Ext4Fs {
         else {
             return Err(Errno::ESTALE);
         };
-        self.shared.reap();
+        // Until the end, so that the inode is not freed under this.
         let fs = self.shared.fs.read();
         let raw = fs.inode_made_with(ino, generation).map_err(report)?;
         let raw = raw.ok_or(Errno::ESTALE)?;
         // One without a name is there for as long as somebody has it open.
-        if raw.links == 0 && !self.shared.nodes.lock().contains_key(&ino) {
+        let is_open = || {
+            let nodes = self.shared.nodes.lock();
+            nodes
+                .get(&ino)
+                .is_some_and(|node| is_held(node, &self.shared.dirty.lock()))
+        };
+        if raw.links == 0 && !is_open() {
             return Err(Errno::ESTALE);
         }
         Ok(Node::insert(&self.shared, &fs, raw))
