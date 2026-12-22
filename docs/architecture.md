@@ -874,7 +874,7 @@ A write goes to pages like one to an ext4 file, and shares its counts and its th
 
 After the first write or flush that the disk fails, nothing more is written until the volume is mounted again: later records would build on what is missing. Changes fail with `EROFS`, `fsync` and `sync` with `EIO`, and what was read or can be read stays readable. The disk has every change up to the last flush that worked.
 
-An object that loses its last name while somebody has it open becomes an orphan of the volume. The first commit after the last holder lets go frees it, and so does the next read-write mount after a crash. Files made with `O_TMPFILE` are orphans until they get a name.
+An object that loses its last name while somebody has it open becomes an orphan of the volume. The first commit after the last holder lets go frees it, and so does the next read-write mount after a crash. Files made with `O_TMPFILE` are orphans until they get a name. A file with extents in more than 256 leaves becomes one even if nobody has it open, and is freed in parts. Each part of up to 256 leaves is a change of its own, and others have the volume while the disk reads the leaves for the next.
 
 `O_DIRECT` asks for the same alignment as on ext4 and goes through the page cache, as every page that is read or written has a checksum. When a write returns, the volume has the data. `fallocate` can only punch holes, and gives `EOPNOTSUPP` for the rest. `FS_IOC_FIEMAP` and swap files are not supported.
 
