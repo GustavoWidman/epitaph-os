@@ -64,6 +64,21 @@ impl DynamicUsers {
         Some(id)
     }
 
+    /// Every user there is, with its number.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, u32)> {
+        self.0.iter().map(|(name, user)| (name.as_str(), user.id))
+    }
+
+    /// The number of the user `name`, if it is there.
+    pub fn id(&self, name: &str) -> Option<u32> {
+        self.0.get(name).map(|user| user.id)
+    }
+
+    /// The user with the number `id`, if it is there.
+    pub fn name(&self, id: u32) -> Option<&str> {
+        self.iter().find(|user| user.1 == id).map(|user| user.0)
+    }
+
     /// `unit` runs no more.
     pub fn release(&mut self, unit: &Name) {
         self.0.retain(|_, user| {

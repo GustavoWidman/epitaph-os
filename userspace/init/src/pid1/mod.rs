@@ -610,13 +610,12 @@ impl Init {
                 self.say(None, 3, text);
             }
         }
-        match varlink::listen() {
-            Ok(listener) => {
-                self.add_or_say(Source::VarlinkListener(listener));
-            }
-            Err(error) => {
-                let text = format!("cannot listen on the ManagedOOM varlink socket: {error}");
-                self.say(None, 3, text);
+        for path in varlink::SOCKETS {
+            match varlink::listen(path) {
+                Ok(listener) => {
+                    self.add_or_say(Source::VarlinkListener(listener));
+                }
+                Err(error) => self.say(None, 3, format!("cannot listen on {path}: {error}")),
             }
         }
         match Paths::new(vec![(
