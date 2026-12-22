@@ -19,7 +19,7 @@ use crate::mount_ns::MountNs;
 use crate::propagation;
 use crate::{
     Access, Dev, Errno, FileSystem, FileType, FileUsage, Inode, Metadata, MountFlags, Result,
-    SetAttr, TimeSet, S_ISGID,
+    SetAttr, TimeSet, PATH_MAX, S_ISGID,
 };
 
 /// A location in the tree: a dentry as seen through a mount.
@@ -819,10 +819,14 @@ impl FsContext {
         if cwd.is_unlinked() {
             return Err(Errno::ENOENT);
         }
-        Ok(match cwd.name_and_reach(&root) {
+        let name = match cwd.name_and_reach(&root) {
             (name, true) => name,
             (name, false) => [b"(unreachable)", name.as_slice()].concat(),
-        })
+        };
+        match name.len() < PATH_MAX {
+            true => Ok(name),
+            false => Err(Errno::ENAMETOOLONG),
+        }
     }
 }
 

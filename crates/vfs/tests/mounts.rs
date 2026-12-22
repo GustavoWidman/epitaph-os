@@ -219,6 +219,22 @@ fn an_open_file_names_its_path() {
 }
 
 #[test]
+fn getcwd_gives_no_name_that_no_call_would_take() {
+    let world = World::new();
+    let name = "n".repeat(204);
+    for _ in 0..19 {
+        world.mkdir(&name).unwrap();
+        world.chdir(&name).unwrap();
+    }
+    world.mkdir(&name[..199]).unwrap();
+    world.chdir(&name[..199]).unwrap();
+    assert_eq!(world.fs.getcwd().unwrap().len(), 4095);
+    world.mkdir("m").unwrap();
+    world.chdir("m").unwrap();
+    assert_eq!(world.fs.getcwd(), Err(Errno::ENAMETOOLONG));
+}
+
+#[test]
 fn getcwd_follows_renames_and_fails_once_removed() {
     let world = World::new();
     world.mkdir("/a").unwrap();
