@@ -1,7 +1,7 @@
 //! What operations cost through a ring beside the plain calls: nothing at
-//! all, a cached read of 4 KiB, one at a time and 32 to a call, and a round
-//! trip over a socket. The numbers are not judged: the test passes whenever
-//! it runs to the end.
+//! all, a cached read of 4 KiB, one at a time and 32 to a call, the same made
+//! by workers, and a round trip over a socket. The numbers are not judged: the
+//! test passes whenever it runs to the end.
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -12,11 +12,14 @@ use std::os::unix::net::UnixStream;
 use cases::bench::{self, least_micros_per};
 use cases::identity::{expect, must};
 use cases::raw::{call, Sys};
-use cases::uring::{enter, register, setup, Op, Ring, Sqe};
+use cases::uring::{enter, register, setup, sqe, Op, Ring, Sqe};
 
 const BLOCK: usize = 4096;
 const BLOCKS: u64 = 64;
 const CALLS: u32 = 16_000;
+/// Fewer calls, so that slow requests fit the time of the test on an emulated
+/// CPU.
+const SLOW_CALLS: u32 = 2000;
 const BATCH: u32 = 32;
 const PATH: &str = "/tmp/uring-bench";
 
@@ -31,7 +34,10 @@ fn main() {
     nanos("uring_plain_null", null);
     let nop = |at: u64| Sqe::nop(at);
     for batch in [1, BATCH] {
-        nanos(&format!("uring_nop_batch_{batch}"), through(batch, nop));
+        nanos(
+            &format!("uring_nop_batch_{batch}"),
+            through(CALLS, batch, nop),
+        );
     }
 
     must(std::fs::write(PATH, vec![7; BLOCK * BLOCKS as usize]), PATH);
@@ -55,7 +61,10 @@ fn main() {
     };
     for batch in [1, BATCH] {
         let name = format!("uring_read_4kib_batch_{batch}");
-        nanos(&name, through(batch, read));
+        nanos(&name, through(CALLS, batch, read));
+        let job = |at| read(at).with(sqe::ASYNC);
+        let name = format!("uring_job_4kib_batch_{batch}");
+        nanos(&name, through(SLOW_CALLS, batch, job));
     }
     must(std::fs::remove_file(PATH), "remove");
 
@@ -63,11 +72,11 @@ fn main() {
     nanos("uring_echo", echo());
 }
 
-/// Microseconds per request, `batch` of them to a call.
-fn through(batch: u32, sqe: impl Fn(u64) -> Sqe) -> f64 {
+/// Microseconds per request over `calls` of them, `batch` to a call.
+fn through(calls: u32, batch: u32, sqe: impl Fn(u64) -> Sqe) -> f64 {
     let ring = Ring::with(batch, setup::SINGLE_ISSUER | setup::DEFER_TASKRUN);
     let mut at = 0;
-    let per_call = least_micros_per(CALLS / batch, || {
+    let per_call = least_micros_per(calls / batch, || {
         for _ in 0..batch {
             ring.push(sqe(at));
             at += 1;
