@@ -1,3 +1,5 @@
+mod four_levels;
+
 use core::arch::{asm, global_asm, x86_64::__cpuid};
 
 use uefi::{cstr16, CStr16, Status};
@@ -15,19 +17,16 @@ const GLOBAL: u64 = 1 << 8;
 const NO_EXECUTE: u64 = 1 << 63;
 const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 
-const CR4_LA57: u64 = 1 << 12;
 const CR0_WP: u64 = 1 << 16;
 const IA32_EFER: u32 = 0xc000_0080;
 const EFER_NXE: u64 = 1 << 11;
 const CPUID_EXT_FEATURES: u32 = 0x8000_0001;
 const CPUID_EDX_PDPE1GB: u32 = 1 << 26;
 
-/// Checks that the CPU can run the kernel's tables and reports whether
-/// 1 GiB pages are available.
+/// Gets ready for the kernel's tables and reports whether 1 GiB pages are
+/// available.
 pub(crate) fn prepare() -> Result<bool, Status> {
-    if read_cr4() & CR4_LA57 != 0 {
-        return Err(Status::UNSUPPORTED);
-    }
+    four_levels::prepare()?;
     let features = __cpuid(CPUID_EXT_FEATURES);
     Ok(features.edx & CPUID_EDX_PDPE1GB != 0)
 }
@@ -91,14 +90,9 @@ pub(crate) fn enter_kernel(entry: u64, boot_info: u64, kernel_root: u64, _identi
         let cr0: u64;
         asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
         asm!("mov cr0, {}", in(reg) cr0 | CR0_WP, options(nostack, preserves_flags));
+        four_levels::enter(boot_info, entry, kernel_root);
         loader_enter_kernel(boot_info, entry, kernel_root)
     }
-}
-
-fn read_cr4() -> u64 {
-    let cr4: u64;
-    unsafe { asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags)) };
-    cr4
 }
 
 unsafe fn rdmsr(msr: u32) -> u64 {

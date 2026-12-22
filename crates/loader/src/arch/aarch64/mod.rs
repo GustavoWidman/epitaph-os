@@ -1,6 +1,6 @@
 use core::arch::{asm, global_asm};
 
-use uefi::{cstr16, CStr16, Status};
+use uefi::{cstr16, println, CStr16, Status};
 
 use crate::paging::{allocate_table, Access};
 
@@ -55,10 +55,13 @@ pub(crate) fn prepare() -> Result<bool, Status> {
     unsafe {
         asm!("mrs {}, CurrentEL", out(reg) current_el, options(nomem, nostack, preserves_flags))
     };
-    if (current_el >> 2) & 0b11 != 1 {
+    let level = (current_el >> 2) & 0b11;
+    if level != 1 {
+        println!("the firmware runs at exception level {level}, and the kernel needs level 1");
         return Err(Status::UNSUPPORTED);
     }
     if (read_mmfr0() >> 28) & 0xf == TGRAN4_UNSUPPORTED {
+        println!("the CPU has no pages of 4 KiB, which the kernel needs");
         return Err(Status::UNSUPPORTED);
     }
     Ok(true)
