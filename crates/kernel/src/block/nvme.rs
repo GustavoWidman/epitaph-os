@@ -63,6 +63,8 @@ const CSTS_READY: u32 = 1;
 const CSTS_FATAL: u32 = 1 << 1;
 const CSTS_SHUTDOWN: u32 = 0b11 << 2;
 const CSTS_SHUTDOWN_DONE: u32 = 0b10 << 2;
+/// What the registers of a controller read as that was unplugged.
+const GONE: u32 = u32::MAX;
 
 const ADMIN_ENTRIES: u16 = 32;
 /// The largest read or write, in sectors: 512 KiB.
@@ -349,13 +351,24 @@ impl Controller {
         Duration::from_millis(self.capabilities.ready_timeout_ms().max(500))
     }
 
+    /// Waits until `done` holds of the controller's status, and returns that.
+    /// `None` if it takes longer than `limit`, or at once if the controller is
+    /// gone.
+    fn wait_for(&self, limit: Duration, done: impl Fn(u32) -> bool) -> Option<u32> {
+        let mut status = GONE;
+        let ended = poll(limit, || {
+            status = self.read(CSTS);
+            status == GONE || done(status)
+        });
+        Some(status).filter(|&status| ended && status != GONE)
+    }
+
     /// Stops the controller, which then reaches no memory.
     fn disable(&self) -> Result<(), &'static str> {
         self.write(CC, self.read(CC) & !CC_ENABLE);
-        match poll(self.ready_timeout(), || self.read(CSTS) & CSTS_READY == 0) {
-            true => Ok(()),
-            false => Err("the controller does not stop"),
-        }
+        self.wait_for(self.ready_timeout(), |status| status & CSTS_READY == 0)
+            .map(drop)
+            .ok_or("the controller does not stop")
     }
 
     /// Resets the controller and starts it with an empty admin queue.
@@ -369,11 +382,11 @@ impl Controller {
             self.write(register + 4, (address >> 32) as u32);
         }
         self.write(CC, CC_ENTRY_SIZES | CC_ENABLE);
-        poll(self.ready_timeout(), || {
-            self.read(CSTS) & (CSTS_READY | CSTS_FATAL) != 0
+        let status = self.wait_for(self.ready_timeout(), |status| {
+            status & (CSTS_READY | CSTS_FATAL) != 0
         });
-        match self.read(CSTS) & (CSTS_READY | CSTS_FATAL) {
-            CSTS_READY => Ok(()),
+        match status {
+            Some(status) if status & CSTS_FATAL == 0 => Ok(()),
             _ => Err("the controller does not start"),
         }
     }
@@ -394,7 +407,7 @@ impl Controller {
         let mut done = None;
         poll(ADMIN_TIMEOUT, || {
             done = admin.pair.complete();
-            done.is_some()
+            done.is_some() || self.read(CSTS) == GONE
         });
         let done = done.ok_or("an admin command never ended")?;
         self.ring_completion(0, admin.pair.head());
@@ -754,12 +767,12 @@ impl Driver for Namespace {
         poll(DRAIN_TIMEOUT, idle);
         controller.write(CC, controller.read(CC) | CC_SHUTDOWN);
         let limit = controller.shutdown.get().copied();
-        let done = poll(limit.unwrap_or(SHUTDOWN_TIMEOUT), || {
-            controller.read(CSTS) & CSTS_SHUTDOWN == CSTS_SHUTDOWN_DONE
+        let done = controller.wait_for(limit.unwrap_or(SHUTDOWN_TIMEOUT), |status| {
+            status & CSTS_SHUTDOWN == CSTS_SHUTDOWN_DONE
         });
         match done {
-            true => kprintln!("Epitaph nvme{} shut down", controller.index),
-            false => log!(
+            Some(_) => kprintln!("Epitaph nvme{} shut down", controller.index),
+            None => log!(
                 Warning,
                 "Epitaph nvme{} did not shut down in time",
                 controller.index

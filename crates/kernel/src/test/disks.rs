@@ -6,13 +6,14 @@ use core::time::Duration;
 
 use abi::Errno;
 
-use super::{check, Test, TestResult};
+use super::{check, storage::ram_device_with, Test, TestResult};
 use crate::{
     block::{self, nvme, virtio_scsi, watchdog, Batch, BlockDevice, Op, Segment, SECTOR_SIZE},
     device::poll,
     mm::{self, frame, PAGE_SIZE},
     sched,
     sync::IrqSpinLock,
+    time,
 };
 
 pub(super) const TESTS: &[Test] = &[
@@ -25,6 +26,10 @@ pub(super) const TESTS: &[Test] = &[
     (
         "a_command_lost_every_time_fails",
         a_command_lost_every_time_fails,
+    ),
+    (
+        "an_unplugged_controller_is_given_up",
+        an_unplugged_controller_is_given_up,
     ),
     // The last one, as the first NVMe disk is gone after it.
     (
@@ -131,6 +136,32 @@ fn a_command_lost_every_time_fails() -> TestResult {
         read_losing(0)? == [Ok(()), Ok(())],
         "a disk does not work after a read that failed",
     )
+}
+
+/// A controller is unplugged with a read under way. The read fails, and
+/// neither that nor the end of the machine waits for the controller.
+fn an_unplugged_controller_is_given_up() -> TestResult {
+    const AT_ONCE: Duration = Duration::from_millis(500);
+    let (driver, controller) = nvme::simulated::unplugged()?;
+    let (device, _) = ram_device_with(Vec::new(), PAGE_SIZE as u64, |disk| {
+        disk.driver = block::Backend::Hardware(driver.clone());
+    });
+    let page = crate::dma::Shared::new(PAGE_SIZE)?;
+    let segment = Segment {
+        phys: page.address(0),
+        len: PAGE_SIZE as u32,
+    };
+    let mut batch = Batch::new(&device);
+    batch.read(0, segment).map_err(|_| "a read was refused")?;
+    let read = batch.submit();
+    let start = time::now();
+    let busy = controller.check(&|_| true);
+    check(time::now() < start + AT_ONCE, "its reset waits for it")?;
+    check(!busy, "a command is still under way")?;
+    check(read.wait() == Err(Errno::EIO), "the read succeeds")?;
+    let start = time::now();
+    driver.shut_down(block::Shutdown::Restart);
+    check(time::now() < start + AT_ONCE, "its shutdown waits for it")
 }
 
 /// The controller loses the first read of a new disk, for its partitions. Its
