@@ -10,6 +10,7 @@ pub mod config;
 pub mod defaults;
 pub mod devices;
 pub mod dynamic;
+pub mod entries;
 pub mod file;
 pub mod generate;
 pub mod install;

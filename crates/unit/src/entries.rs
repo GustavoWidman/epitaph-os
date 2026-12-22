@@ -1,0 +1,137 @@
+//! Which kernel systemd-boot would start by itself, from its files on the
+//! EFI system partition, for a start of that kernel without the firmware.
+
+use crate::pattern;
+
+/// On the command line of a kernel that was started this way. systemd-boot did
+/// not see that start, and took no try from the entry.
+pub const MARK: &str = "epitaph.kexec";
+
+/// A file in `loader/entries`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    /// The name of the file without its count of tries, in small letters, as
+    /// systemd-boot compares it.
+    pub id: String,
+    /// The tries that are left, if they are counted.
+    tries: Option<u32>,
+    /// The program that it starts.
+    program: String,
+    options: String,
+}
+
+/// What `kexec_file_load` takes for an entry. The paths start at the
+/// partition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Kernel {
+    pub kernel: String,
+    pub initramfs: String,
+    /// Whether the entry names the initramfs, which must be there then.
+    pub needs_initramfs: bool,
+    pub command_line: String,
+}
+
+/// The settings in a file of systemd-boot.
+fn settings(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    text.lines().filter_map(|line| {
+        let line = line.trim();
+        let (key, value) = line.split_once(char::is_whitespace)?;
+        (!key.starts_with('#')).then_some((key, value.trim()))
+    })
+}
+
+/// The name of an entry's file as its id and the tries that are left:
+/// `x+1-2.conf` is the entry `x.conf`, with one try left after two.
+fn id(file: &str) -> Option<(String, Option<u32>)> {
+    let stem = file.strip_suffix(".conf")?;
+    let counted = stem.rsplit_once('+').and_then(|(name, count)| {
+        let (left, done) = count.split_once('-').unwrap_or((count, "0"));
+        done.parse::<u32>().ok()?;
+        Some((name, left.parse().ok()?))
+    });
+    let (name, tries) = match counted {
+        Some((name, left)) => (name, Some(left)),
+        None => (stem, None),
+    };
+    Some((format!("{name}.conf").to_lowercase(), tries))
+}
+
+impl Entry {
+    /// Reads the file of the name `file`. One that starts nothing is no entry.
+    pub fn parse(file: &str, text: &str) -> Option<Entry> {
+        let (id, tries) = id(file)?;
+        let program = settings(text).find(|(key, _)| matches!(*key, "linux" | "efi" | "uki"))?;
+        let options: Vec<&str> = settings(text)
+            .filter(|(key, _)| *key == "options")
+            .map(|(_, value)| value)
+            .collect();
+        Some(Entry {
+            id,
+            tries,
+            program: program.1.to_string(),
+            options: options.join(" "),
+        })
+    }
+
+    /// The files that Epitaph's loader would read for the entry on `arch`, and
+    /// the command line that it would pass. Fails for an entry of another
+    /// system, which this kernel cannot start.
+    pub fn kernel(&self, arch: &str) -> Result<Kernel, String> {
+        let own = || self.options.split(' ').take_while(|&word| word != "--");
+        let path = |key: &str| {
+            own()
+                .filter_map(|word| word.strip_prefix(key)?.strip_prefix('='))
+                .last()
+                .map(|path| path.replace('\\', "/"))
+        };
+        let program = self.program.replace('\\', "/").to_lowercase();
+        let kernel = path("epitaph.kernel");
+        if kernel.is_none() && !program.starts_with("/efi/epitaph/") {
+            return Err(format!(
+                "The default boot entry {} does not start Epitaph, and only the firmware can \
+                 start another system. Use systemctl reboot.",
+                self.id
+            ));
+        }
+        let initramfs = path("epitaph.initramfs");
+        let mut words: Vec<&str> = self.options.split(' ').collect();
+        words.insert(own().count(), MARK);
+        Ok(Kernel {
+            kernel: kernel.unwrap_or_else(|| format!("/EFI/epitaph/kernel-{arch}.elf")),
+            needs_initramfs: initramfs.is_some(),
+            initramfs: initramfs.unwrap_or_else(|| format!("/EFI/epitaph/initramfs-{arch}.cpio")),
+            command_line: words.join(" "),
+        })
+    }
+}
+
+/// The entry that systemd-boot starts with `config` as its `loader.conf`:
+/// the preferred one if it has a try left, else the default one. Fails where
+/// that depends on more than those two, as on the order of the menu.
+pub fn default<'a>(config: &str, entries: &'a [Entry]) -> Result<&'a Entry, String> {
+    for (key, needs_try) in [("preferred", true), ("default", false)] {
+        let Some((_, glob)) = settings(config).filter(|(name, _)| *name == key).last() else {
+            continue;
+        };
+        if glob.starts_with('@') {
+            return Err(format!(
+                "loader.conf has {key} {glob}, which only systemd-boot can tell the entry of."
+            ));
+        }
+        let glob = glob.to_lowercase();
+        let mut matching = entries
+            .iter()
+            .filter(|entry| !needs_try || entry.tries != Some(0))
+            .filter(|entry| pattern::matches(&glob, &entry.id));
+        match (matching.next(), matching.next()) {
+            (Some(entry), None) => return Ok(entry),
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "Several boot entries match {key} {glob} in loader.conf, refusing to guess."
+                ));
+            }
+            (None, _) => {}
+        }
+    }
+    Err("loader.conf names no boot entry that is there, refusing to guess.".to_string())
+}

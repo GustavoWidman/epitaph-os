@@ -147,6 +147,16 @@ fn a_verb_that_takes_nothing_is_refused_with_an_argument() {
 }
 
 #[test]
+fn only_this_managers_kexec_needs_a_kernel() {
+    for line in ["kexec", "kexec -f", "kexec -ff", "--no-block kexec"] {
+        assert!(systemctl::needs_kernel(&words(line)), "{line}");
+    }
+    for line in ["reboot", "kexec now", "kexec -M box", "start kexec"] {
+        assert!(!systemctl::needs_kernel(&words(line)), "{line}");
+    }
+}
+
+#[test]
 fn forced_twice_asks_nobody_to_end_the_system() {
     for (line, action) in [
         ("reboot -ff", EmergencyAction::RebootForce),

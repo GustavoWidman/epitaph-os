@@ -1085,6 +1085,12 @@ fn a_loaded_kernel_starts_in_place_of_a_restart() {
         call("--force kexec", true),
         system(EmergencyAction::KexecForce)
     );
+    let needs_kernel = |line: &str| {
+        let arguments: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+        systemctl::needs_kernel(&arguments)
+    };
+    assert!(needs_kernel("--no-block kexec") && needs_kernel("kexec -f"));
+    assert!(!needs_kernel("reboot") && !needs_kernel("start kexec") && !needs_kernel(""));
     // The kernel was unloaded since, and the units have stopped.
     assert_eq!(
         call("--force kexec", false),

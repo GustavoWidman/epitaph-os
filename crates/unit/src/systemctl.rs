@@ -497,6 +497,11 @@ pub fn immediate(arguments: &[String]) -> Option<EmergencyAction> {
     }
 }
 
+/// Whether the call starts the loaded kernel, which there must be then.
+pub fn needs_kernel(arguments: &[String]) -> bool {
+    !other_manager(arguments) && options(arguments).is_ok_and(|(_, words)| words == ["kexec"])
+}
+
 /// Reads the arguments of `systemctl`, without its own name. While a kernel is
 /// loaded, `reboot` starts that one, as with systemd, unless it is forced.
 pub fn parse(arguments: &[String], kernel_is_loaded: bool) -> Result<Call, String> {

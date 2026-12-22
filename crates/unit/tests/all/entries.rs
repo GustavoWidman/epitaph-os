@@ -1,0 +1,97 @@
+//! The kernel that `systemctl kexec` starts.
+
+use unit::entries::{default, Entry, Kernel};
+
+const EPITAPH: &str = "title Epitaph (NixOS)\nversion 3\nsort-key epitaph\n\
+    linux /EFI/epitaph/aa-loader.efi\n\
+    options epitaph.kernel=/EFI/epitaph/bb-kernel.elf \
+    epitaph.initramfs=/EFI/epitaph/cc-initramfs.cpio epitaph.entry=epitaph-one root=/dev/vda2 \
+    epitaph.trial=300 panic=5\n";
+const NIXOS: &str = "title NixOS\nlinux /EFI/nixos/linux.efi\ninitrd /EFI/nixos/initrd.efi\n\
+    options init=/nix/store/x/init quiet\n";
+const CONFIG: &str = "timeout 5\ndefault nixos-1.conf\npreferred epitaph-one.conf\n";
+
+fn chosen(config: &str, files: &[(&str, &str)]) -> Result<String, String> {
+    let entries: Vec<Entry> = files
+        .iter()
+        .filter_map(|(name, text)| Entry::parse(name, text))
+        .collect();
+    default(config, &entries).map(|entry| entry.id.clone())
+}
+
+#[test]
+fn an_entry_is_preferred_while_it_has_tries() {
+    let started = |name| chosen(CONFIG, &[(name, EPITAPH), ("nixos-1.conf", NIXOS)]).unwrap();
+    assert_eq!(started("epitaph-one+1.conf"), "epitaph-one.conf");
+    assert_eq!(started("epitaph-one+1-2.conf"), "epitaph-one.conf");
+    assert_eq!(started("epitaph-one.conf"), "epitaph-one.conf");
+    assert_eq!(started("epitaph-one+0-1.conf"), "nixos-1.conf");
+    assert_eq!(started("epitaph-two+1.conf"), "nixos-1.conf");
+}
+
+#[test]
+fn the_default_needs_no_try() {
+    let files = [("Epitaph-One+0-1.conf", EPITAPH), ("nixos-1.conf", NIXOS)];
+    let started = |config| chosen(config, &files);
+    assert_eq!(started("default epitaph-*").unwrap(), "epitaph-one.conf");
+    let last = "default nixos-1.conf\n# default x\ndefault\tEPITAPH-ONE.conf";
+    assert_eq!(started(last).unwrap(), "epitaph-one.conf");
+}
+
+#[test]
+fn nothing_is_guessed() {
+    let files = [
+        ("epitaph-one+1.conf", EPITAPH),
+        ("epitaph-two+1.conf", EPITAPH),
+        ("empty.conf", "title Nothing"),
+        ("epitaph-one+1.conf.new", EPITAPH),
+    ];
+    for config in [
+        "",
+        "default gone.conf",
+        "default empty.conf",
+        "default @saved",
+        "default epitaph-*",
+    ] {
+        assert!(chosen(config, &files).is_err(), "{config}");
+    }
+}
+
+#[test]
+fn an_entry_of_an_installed_machine() {
+    let entry = Entry::parse("epitaph-one+1.conf", EPITAPH).unwrap();
+    assert_eq!(
+        entry.kernel("x86_64"),
+        Ok(Kernel {
+            kernel: "/EFI/epitaph/bb-kernel.elf".into(),
+            initramfs: "/EFI/epitaph/cc-initramfs.cpio".into(),
+            needs_initramfs: true,
+            command_line: "epitaph.kernel=/EFI/epitaph/bb-kernel.elf \
+                epitaph.initramfs=/EFI/epitaph/cc-initramfs.cpio epitaph.entry=epitaph-one \
+                root=/dev/vda2 epitaph.trial=300 panic=5 epitaph.kexec"
+                .into(),
+        })
+    );
+}
+
+#[test]
+fn an_entry_without_names_has_the_default_files() {
+    let text = "efi \\EFI\\epitaph\\loader-aarch64.efi\noptions root=/dev/vda1\n\
+        options ro -- epitaph.kernel=/x a\n";
+    let kernel = Entry::parse("e.conf", text).unwrap().kernel("aarch64");
+    assert_eq!(
+        kernel,
+        Ok(Kernel {
+            kernel: "/EFI/epitaph/kernel-aarch64.elf".into(),
+            initramfs: "/EFI/epitaph/initramfs-aarch64.cpio".into(),
+            needs_initramfs: false,
+            command_line: "root=/dev/vda1 ro epitaph.kexec -- epitaph.kernel=/x a".into(),
+        })
+    );
+}
+
+#[test]
+fn another_system_is_refused() {
+    let entry = Entry::parse("nixos-1.conf", NIXOS).unwrap();
+    assert!(entry.kernel("x86_64").unwrap_err().contains("nixos-1.conf"));
+}

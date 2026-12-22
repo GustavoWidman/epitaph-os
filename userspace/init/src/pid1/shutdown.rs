@@ -21,11 +21,6 @@ const LAST_WORDS: Duration = Duration::from_secs(5);
 /// What cannot be unmounted, as it is where this process or the kernel is.
 const KEPT: [&str; 5] = ["/", "/proc", "/sys", "/dev", "/run"];
 
-/// Whether the kernel has another one ready to start.
-pub fn kernel_is_loaded() -> bool {
-    fs::read_to_string("/sys/kernel/kexec_loaded").is_ok_and(|text| text.trim() == "1")
-}
-
 /// Ends every process, unmounts every filesystem and switches the machine
 /// off, or starts it again.
 pub fn end(action: EmergencyAction, log: &mut Log, manager: &Units) -> ! {
