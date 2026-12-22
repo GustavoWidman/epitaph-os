@@ -14,7 +14,7 @@ use crate::process::signal;
 use crate::profile::Interrupted;
 
 use super::{
-    apic, debug, fpu, gdt,
+    apic, debug, firmware, fpu, gdt,
     idt::{self, IdtEntry, InterruptFrame, SavedRegisters, SyncUnsafeCell},
     uaccess,
     user::TrapFrame,
@@ -181,6 +181,12 @@ extern "C" fn x86_64_trap(frame: &mut TrapFrame) {
     }
     if !frame.is_from_user() {
         if vector == PAGE_FAULT_VECTOR && uaccess::fixup(frame, read_cr2()) {
+            return;
+        }
+        let kind = Exceptions.classify(vector).as_str();
+        let what = format_args!("{kind} fault_addr={:#x}", read_cr2());
+        if let Some(status) = crate::firmware::fault(frame.rip, &what) {
+            firmware::end_call(frame, status);
             return;
         }
         report_kernel_exception(frame);

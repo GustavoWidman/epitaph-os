@@ -44,6 +44,7 @@ order.workspace = true
 overlay.workspace = true
 cpio.workspace = true
 cred.workspace = true
+efi.workspace = true
 epitaph-boot.workspace = true
 pressure.workspace = true
 ram.workspace = true

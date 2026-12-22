@@ -55,6 +55,9 @@ impl PageFlags {
     /// A device's memory, such as a screen's: it is not cached, and the CPU
     /// may put writes to it together and off.
     pub const COMBINE: Self = Self(1 << 5);
+    /// A page that only the kernel reaches, in the user half of a root. No
+    /// other root may find it in the TLB.
+    pub const PRIVATE: Self = Self(1 << 6);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0

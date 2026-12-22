@@ -83,6 +83,9 @@ impl Paging for Aarch64 {
             if !flags.contains(PageFlags::EXECUTE) {
                 entry |= PXN;
             }
+            if flags.contains(PageFlags::PRIVATE) {
+                entry |= NOT_GLOBAL;
+            }
         }
         entry
     }

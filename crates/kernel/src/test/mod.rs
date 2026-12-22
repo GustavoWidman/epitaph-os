@@ -13,6 +13,7 @@ mod disks;
 mod dma;
 mod exec;
 mod file_map;
+mod firmware;
 mod mapper;
 mod memory;
 mod mm;
@@ -65,6 +66,7 @@ const SUITES: &[(&str, &[Test])] = &[
     ("ahci", block::ahci::test::TESTS),
     ("disks", disks::TESTS),
     ("dma", dma::TESTS),
+    ("firmware", firmware::TESTS),
     ("net", net::TESTS),
     ("virtio_net", virtio_net::test::TESTS),
     ("unix", unix::TESTS),

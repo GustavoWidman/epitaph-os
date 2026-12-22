@@ -82,6 +82,7 @@ clock = { path = "crates/clock" }
 coredump = { path = "crates/coredump" }
 cpio = { path = "crates/cpio" }
 cred = { path = "crates/cred" }
+efi = { path = "crates/efi" }
 epitaph-boot = { path = "crates/boot" }
 errata = { path = "crates/errata" }
 ipc = { path = "crates/ipc" }

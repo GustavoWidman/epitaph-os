@@ -25,6 +25,7 @@ pub mod eventfd;
 pub mod exception;
 pub mod exec;
 pub mod fatal;
+pub mod firmware;
 pub mod fs;
 pub mod futex;
 pub mod inet;
@@ -110,6 +111,7 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
     };
     initrd::init(boot_info);
     log::init();
+    firmware::init(boot_info);
     CurrentArch::serial().init();
     // A failure of what follows needs the way to reset the machine.
     power::init(boot_info.rsdp_addr);

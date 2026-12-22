@@ -69,11 +69,11 @@ impl Paging for X86_64 {
         if flags.contains(PageFlags::WRITE) {
             entry |= WRITABLE;
         }
-        entry |= if flags.contains(PageFlags::USER) {
-            USER
-        } else {
-            GLOBAL
-        };
+        if flags.contains(PageFlags::USER) {
+            entry |= USER;
+        } else if !flags.contains(PageFlags::PRIVATE) {
+            entry |= GLOBAL;
+        }
         if !flags.contains(PageFlags::EXECUTE) {
             entry |= NO_EXECUTE;
         }
