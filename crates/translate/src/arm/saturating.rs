@@ -1,7 +1,7 @@
 //! Instructions that clamp to the range of their destination and set
 //! FPSR.QC when they do.
 
-use super::lanes::{get, narrow};
+use super::lanes::{count, get, narrow, write};
 use super::*;
 
 /// Accumulate FPSR.QC.
@@ -64,5 +64,50 @@ pub(super) fn narrowing(b: &Builder, i: &Word, dst: u8, x: u8) -> Option<()> {
         packed = b.alu(Or, packed, b.alu(Shl, v, Imm(u64::from(k * width))));
     }
     narrow(b, i, dst, packed);
+    Some(())
+}
+
+/// Addition or subtraction of two lanes of the same signedness, clamped
+/// to their width. The overflow is visible at the width even when the
+/// lane is as wide as a temporary.
+pub(super) fn add(b: &Builder, x: Value, y: Value, width: u8, unsigned: bool, sub: bool) -> Value {
+    let sign = width - 1;
+    let result = b.low(b.alu(if sub { Sub } else { Add }, x, y), width);
+    let (overflow, limit) = if unsigned {
+        if sub {
+            (b.alu(Less, x, y), Imm(0))
+        } else {
+            (b.alu(Less, result, x), Imm(mask(width)))
+        }
+    } else {
+        let of_signs = b.alu(Xor, x, y);
+        let other = if sub {
+            of_signs
+        } else {
+            b.alu(Xor, of_signs, Imm(u64::MAX))
+        };
+        (
+            b.bit(b.alu(And, other, b.alu(Xor, x, result)), sign),
+            b.alu(Add, Imm(mask(sign)), b.bit(x, sign)),
+        )
+    };
+    saturated(b, overflow);
+    b.select(overflow, limit, result)
+}
+
+pub(super) fn decode(b: &Builder, i: &Word, dst: u8, x: u8, y: u8) -> Option<()> {
+    // Three registers of the same size, vector or scalar.
+    if i.0 & 0x8f20_0400 != 0x0e20_0400 {
+        return None;
+    }
+    let opcode = i.field(11, 5);
+    if opcode != 0x01 && opcode != 0x05 {
+        return None;
+    }
+    let width = 8 << i.field(22, 2);
+    write(b, dst, width, count(i, width)?, |k| {
+        let (a, c) = (get(b, x, k, width), get(b, y, k, width));
+        add(b, a, c, width, i.bit(29), opcode == 0x05)
+    });
     Some(())
 }
