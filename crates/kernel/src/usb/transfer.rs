@@ -185,26 +185,28 @@ impl Peripheral {
     /// the report is there or the device is gone: the controller has the
     /// address of its memory.
     pub(super) fn interrupt(&self, ep: Endpoint) -> Result<Report> {
+        let memory = Shared::new(usize::from(self.pipe(ep.dci())?.lock().packet))?;
+        Ok(Report {
+            transfer: self.ask(ep, &memory)?,
+            memory,
+            ep,
+        })
+    }
+    fn ask(&self, ep: Endpoint, memory: &Shared) -> Result<Arc<Transfer>> {
         let mut pipe = self.pipe(ep.dci())?.lock();
-        let memory = Shared::new(usize::from(pipe.packet))?;
         let td = xhci::normal(
             [(memory.address(0), u32::from(pipe.packet))].into_iter(),
             pipe.packet.into(),
             pipe.packet,
         )
         .ok_or("invalid interrupt size")?;
-        let transfer = self.host.submit(
+        self.host.submit(
             &mut pipe.ring,
             self.slot,
             ep.dci(),
             &td,
             super::host::Notify::Topology,
-        )?;
-        Ok(Report {
-            memory,
-            transfer,
-            ep,
-        })
+        )
     }
 }
 
@@ -234,5 +236,10 @@ impl Report {
             }
         }
         Some(data)
+    }
+    /// Asks for the next report once this one is there, into the same memory.
+    pub(super) fn ask_again(&mut self, dev: &Peripheral) -> Result<()> {
+        self.transfer = dev.ask(self.ep, &self.memory)?;
+        Ok(())
     }
 }
