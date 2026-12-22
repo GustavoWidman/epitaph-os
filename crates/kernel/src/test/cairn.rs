@@ -35,6 +35,7 @@ pub(super) const TESTS: &[Test] = &[
     ("gone_beside_a_writeback", gone_beside_a_writeback),
     ("synced_beside_removals", synced_beside_removals),
     ("large_files_go", large_files_go),
+    ("ends_a_truncation", ends_a_truncation),
     ("synced_survives", synced_survives),
     ("found_in_the_log", found_in_the_log),
     ("mapped_pages", mapped_pages),
@@ -573,10 +574,16 @@ fn synced_beside_removals() -> TestResult {
         .map_err(|_| "the volume did not become read-only")
 }
 
+/// How many extents a file has in the tests that count as large.
+const EXTENTS: usize = 1200;
+/// The size that they truncate it to, in the middle of a page with data.
+const CUT: u64 = 200 * PAGE + 1;
+const PAGE: u64 = PAGE_SIZE as u64;
+
 /// A large file is freed in parts, whichever way it lost its last name, by the
-/// next sync after nobody has it open. Others change the volume meanwhile.
+/// next sync after nobody has it open. So is what it loses when it becomes
+/// shorter, before the call returns. Others change the volume meanwhile.
 fn large_files_go() -> TestResult {
-    const EXTENTS: usize = 1200;
     let (fs, disk) = mount(empty()?)?;
     let root = fs.root();
     fs.limit_leaves(256 << 10);
@@ -641,7 +648,23 @@ fn large_files_go() -> TestResult {
         drop(held);
         fs.sync().map_err(|_| "sync failed")?;
         let is_free = free(&fs)? > before + EXTENTS / 2;
-        check(is_free, "a closed file keeps its blocks")
+        check(is_free, "a closed file keeps its blocks")?;
+
+        let cut = scattered(b"cut")?;
+        let before = free(&fs)?;
+        resize(&cut, CUT)?;
+        let is_free = free(&fs)? > before + EXTENTS / 2;
+        check(is_free, "a truncated file keeps its blocks")?;
+        let last = 2 * (EXTENTS as u64 - 1) * PAGE;
+        resize(&cut, last + 1)?;
+        let mut bytes = [1; 2];
+        let read = cut.read_at(CUT - 1, &mut bytes);
+        check(
+            read == Ok(2) && bytes == *b"x\0",
+            "a file was cut too short",
+        )?;
+        let read = cut.read_at(last, &mut byte);
+        check(read == Ok(1) && byte == [0], "a file has what was cut")
     };
     let gone = gone();
     is_over.store(true, Ordering::Release);
@@ -658,6 +681,47 @@ fn large_files_go() -> TestResult {
         volume.release_orphans() == Ok(0),
         "a large file was left for the next mount",
     )
+}
+
+/// A volume that a crash left halfway through a truncation ends it once it can
+/// be written, also for who has had the file open before that.
+fn ends_a_truncation() -> TestResult {
+    let mut volume = open(empty()?)?;
+    volume.at_once = 2;
+    let id = (|| {
+        let id = volume.file(cairn::ROOT, b"cut", b"")?;
+        for i in 0..EXTENTS {
+            volume.write(id, 2 * i * PAGE_SIZE, b"xy")?;
+        }
+        Ok::<_, cairn::Error>(id)
+    })()
+    .map_err(|_| "a file was not made")?;
+    let part = volume.truncate_part(id, CUT as usize);
+    check(part == Ok(false), "the file is not large")?;
+    volume.fsync(id).map_err(|_| "fsync failed")?;
+
+    let (device, _disk) = device_of(volume.into_device(), true);
+    let fs = cairnfs::mount(device, String::from("ram"), true)
+        .map_err(|_| "the volume did not mount for reading")?;
+    let root = fs.root();
+    let file = root.lookup(b"cut").map_err(|_| "a name is missing")?;
+    check(
+        file.metadata().size > CUT,
+        "a mount for reading cut the file",
+    )?;
+    let mut bytes = [0; 2];
+    let read = file.read_at(CUT - 1, &mut bytes);
+    check(read == Ok(2) && bytes == *b"xy", "the file reads wrong")?;
+
+    fs.remount(false).map_err(|_| "remounting failed")?;
+    check(file.metadata().size == CUT, "the truncation did not end")?;
+    check(
+        file.read_at(CUT, &mut bytes) == Ok(0),
+        "the file has bytes after its end",
+    )?;
+    resize(&file, CUT + 1)?;
+    let read = file.read_at(CUT - 1, &mut bytes);
+    check(read == Ok(2) && bytes == *b"x\0", "a file has what was cut")
 }
 
 /// What `fsync` returned for is there after a power cut, with the names of

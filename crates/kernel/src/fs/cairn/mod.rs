@@ -40,7 +40,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -170,6 +170,9 @@ struct Shared {
     /// The orphans that something held when they lost their last name, or
     /// that have no name yet.
     orphans: SpinLock<BTreeSet<u64>>,
+    /// How many files are becoming shorter, which takes several changes for a
+    /// large one. The volume does not become read-only between two of them.
+    truncating: AtomicUsize,
     /// Wakes the flusher before its interval ends.
     kick: AtomicBool,
     /// Files the flusher writes back at once, without a commit.
@@ -216,6 +219,17 @@ impl Shared {
         let volume = self.volume.write_anyway();
         self.writable()?;
         Ok(volume)
+    }
+
+    /// The volume for the next part of a change that began with
+    /// [`to_change`](Self::to_change). Who makes the volume read-only waits for
+    /// [`truncating`](Self::truncating), but not for ever.
+    fn to_go_on(&self) -> Result<Writer<'_>, Errno> {
+        let volume = self.volume.write_anyway();
+        match self.read_only.load(Ordering::Relaxed) || self.has_failed() {
+            true => Err(Errno::EROFS),
+            false => Ok(volume),
+        }
     }
 
     /// Makes all changes durable that the volume has.
@@ -321,9 +335,10 @@ impl Shared {
 
     /// Writes everything out and takes a checkpoint, once nothing changes the
     /// volume any more but a writeback or a commit on its way. Waits a while
-    /// for who keeps unlinked inodes, and leaves those for the next mount, or
-    /// with `wait_for_all` fails with `EBUSY`. A file that cannot be written
-    /// back keeps nothing else from the disk; its error comes at the end.
+    /// for who keeps unlinked inodes or truncates a large file, and leaves
+    /// those for the next mount, or with `wait_for_all` fails with `EBUSY`. A
+    /// file that cannot be written back keeps nothing else from the disk; its
+    /// error comes at the end.
     fn close(&self, wait_for_all: bool) -> Result<(), Errno> {
         let give_up = time::now() + ORPHAN_WAIT;
         let mut written = Ok(());
@@ -337,7 +352,9 @@ impl Shared {
                 let over = time::now() >= give_up;
                 // One who changes the volume still may leave an orphan.
                 let mut volume = self.volume.write_anyway();
-                if self.orphans.lock().is_empty() || (over && !wait_for_all) {
+                let is_idle =
+                    self.orphans.lock().is_empty() && self.truncating.load(Ordering::Acquire) == 0;
+                if is_idle || (over && !wait_for_all) {
                     if !volume.is_saved() {
                         volume.checkpoint().map_err(report)?;
                     }
@@ -1016,6 +1033,7 @@ fn start(
         saved: SpinLock::new(time::now()),
         dirty: SpinLock::new(BTreeMap::new()),
         orphans: SpinLock::new(BTreeSet::new()),
+        truncating: AtomicUsize::new(0),
         kick: AtomicBool::new(false),
         soon: SpinLock::new(BTreeSet::new()),
         flusher: sched::WaitQueue::new(),
@@ -1209,8 +1227,19 @@ impl FileSystem for CairnFs {
         if shared.device.read_only() || shared.has_failed() {
             return Err(Errno::EROFS);
         }
-        let orphans = shared.volume.write_anyway().release_orphans();
-        orphans.map_err(report)?;
+        // Somebody may have a file open that a crash left halfway through a
+        // truncation.
+        let mut volume = shared.volume.write_anyway();
+        let cut = volume.look(|volume| volume.truncations()).map_err(report)?;
+        let released = volume.release_orphans();
+        drop(volume);
+        for id in cut {
+            let node = shared.nodes.lock().get(&id).cloned();
+            if let Some(node) = node {
+                node.follow_size();
+            }
+        }
+        released.map_err(report)?;
         shared.read_only.store(false, Ordering::Relaxed);
         Ok(())
     }
