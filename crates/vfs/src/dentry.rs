@@ -250,7 +250,7 @@ impl Dentry {
         }) {
             return Ok(dentry);
         }
-        let _entries = self.keep_entries();
+        let _entries = self.keep_entries()?;
         let inode = self.inode.lookup(name)?;
         Ok(self.instantiate(name, inode))
     }
@@ -298,19 +298,20 @@ impl Dentry {
         Some(dentry)
     }
 
-    /// Keeps others from changing the entries of the directory.
-    pub(crate) fn keep_entries(&self) -> Entries<'_> {
-        self.entries.lock()
+    /// Keeps others from changing the entries of the directory. `EINTR` once
+    /// the caller is killed while it waits for one who does.
+    pub(crate) fn keep_entries(&self) -> Result<Entries<'_>> {
+        self.entries.lock_killable()
     }
 
     /// [`Dentry::keep_entries`] for who moves or removes some of them.
-    pub(crate) fn move_entries(&self) -> Moving<'_> {
-        let entries = self.keep_entries();
+    pub(crate) fn move_entries(&self) -> Result<Moving<'_>> {
+        let entries = self.keep_entries()?;
         self.moves.fetch_add(1, Ordering::AcqRel);
-        Moving {
+        Ok(Moving {
             directory: self,
             _entries: entries,
-        }
+        })
     }
 
     /// Tells the watches on the file and on its directory that `event`
