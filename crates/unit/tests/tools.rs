@@ -585,6 +585,7 @@ fn only_authenticated_metadata_can_identify_the_sender() {
         "_PID=1",
         "_UID=0",
         "_GID=0",
+        "_SYSTEMD_CGROUP=/init.scope",
         "_SYSTEMD_UNIT=init.scope",
         "UNIT=a.service",
     ] {

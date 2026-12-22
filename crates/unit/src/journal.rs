@@ -244,6 +244,11 @@ impl Record<'_> {
             emit("PRIORITY", decimal(&mut buf, entry.priority));
         }
         entry.metadata(identity, &mut emit);
+        if entry.origin == Origin::Manager {
+            // journalctl -u finds what is said of a unit by this group.
+            emit("_SYSTEMD_CGROUP", b"/init.scope");
+            emit("_SYSTEMD_SLICE", b"-.slice");
+        }
         if let Some(process) = &self.process {
             process.fields(emit);
         }
