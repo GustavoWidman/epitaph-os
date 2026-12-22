@@ -799,7 +799,7 @@ impl Connection {
             if self.snd_una != self.snd_max {
                 out.count(Counter::Timeout);
             }
-            events |= self.retransmit_timeout(now);
+            events |= self.retransmit_timeout(now, out);
             if self.state == State::Closed {
                 return events;
             }
@@ -860,7 +860,7 @@ impl Connection {
         }
     }
 
-    fn retransmit_timeout(&mut self, now: Instant) -> Events {
+    fn retransmit_timeout(&mut self, now: Instant, out: &mut impl Output) -> Events {
         if self.snd_una == self.snd_max {
             return Events::NONE;
         }
@@ -870,7 +870,14 @@ impl Connection {
             State::SynReceived => SYNACK_RETRIES,
             _ => MAX_RETRIES,
         };
-        if self.retries > limit {
+        // A peer that shut its window over data on its way is alive as long as
+        // it answers.
+        let is_shut = self.snd_wnd == 0 && self.state.synchronized() && !self.orphaned;
+        let gives_up = match is_shut {
+            true => now.since(self.stats.last_ack_received) > 2 * MAX_RTO,
+            false => self.retries > limit,
+        };
+        if gives_up {
             return self.finish(Some(Error::TimedOut));
         }
         self.backoff += 1;
@@ -886,6 +893,11 @@ impl Connection {
         self.rtt_sample = None;
         self.stats.total_retrans += 1;
         self.rto_at = Some(now + self.rto());
+        if self.snd_wnd == 0 && self.state.synchronized() {
+            // Nothing else goes into a shut window, and the answer to this
+            // says when it is open.
+            self.retransmit_hole(now, self.snd_una, out);
+        }
         Events::NONE
     }
 
