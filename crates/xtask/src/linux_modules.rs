@@ -21,16 +21,26 @@ const fn ciphers(target: Target) -> &'static [&'static str] {
     }
 }
 
+/// Modules that Linux 6.18 has by another name, which it is asked for where a
+/// kernel does not have the first.
+const OLD_NAMES: [(&str, &str); 1] = [("aes", "aes_generic")];
+
 /// What the disk boots load before they mount their disk, after the
 /// [`ciphers`]: the device mapper, the PCI transport of virtio, the drivers of
 /// every disk a test boots from and ext4; and for the network boot, which
 /// boots the same initramfs, the virtio network driver and the packet sockets
-/// DHCP uses; and for the store boot the interfaces and overlays of containers
-/// and tunnels, and what lists sockets.
-const DISK: [&str; 42] = [
+/// DHCP uses; for the xfstests boot the targets of the device mapper that lose
+/// and log writes, and the format of quota files; and for the store boot the
+/// interfaces and overlays of containers and tunnels, and what lists sockets.
+const DISK: [&str; 47] = [
     "dm_mod",
     "dm_crypt",
     "dm_zero",
+    "dm_flakey",
+    "dm_log_writes",
+    "dm_snapshot",
+    "dm_thin_pool",
+    "quota_v2",
     "sch_codel",
     "sch_fq",
     "sch_fq_codel",
@@ -256,10 +266,14 @@ fn load_order(dep: &str, builtin: &str, wanted: &[&str]) -> Result<Vec<String>, 
         .map(|(file, deps)| (file.trim(), deps.split_whitespace().collect()))
         .collect();
     let mut order = Vec::new();
+    let file_of = |name: &str| needs.keys().find(|file| module_name(file) == name);
+    let built_in = |name: &str| builtin.lines().any(|file| module_name(file) == name);
     for &name in wanted {
-        if let Some(file) = needs.keys().find(|file| module_name(file) == name) {
+        let old = OLD_NAMES.iter().find(|(new, _)| *new == name);
+        let names = [Some(name), old.map(|&(_, old)| old)];
+        if let Some(file) = names.into_iter().flatten().find_map(file_of) {
             visit(file, &needs, &mut order);
-        } else if !builtin.lines().any(|file| module_name(file) == name) {
+        } else if !names.into_iter().flatten().any(built_in) {
             return Err(format!(
                 "the Linux kernel has no module {name}, built in or not"
             ));
@@ -357,6 +371,17 @@ kernel/drivers/block/virtio_blk.ko.xz: kernel/drivers/virtio/virtio.ko.xz kernel
         for dep in ["crc16", "mbcache", "jbd2"] {
             assert!(at(dep) < at("ext4"), "{dep} after ext4: {order:?}");
         }
+    }
+
+    #[test]
+    fn a_module_with_an_older_name_loads_by_that() {
+        let old = "kernel/crypto/aes_generic.ko.xz:\n";
+        let file = "kernel/crypto/aes_generic.ko.xz".to_string();
+        assert_eq!(load_order(old, "", &["aes"]).unwrap(), [file]);
+        let both = format!("{old}kernel/crypto/aes.ko.xz:\n");
+        let file = "kernel/crypto/aes.ko.xz".to_string();
+        assert_eq!(load_order(&both, "", &["aes"]).unwrap(), [file]);
+        assert!(load_order("", "", &["aes"]).is_err());
     }
 
     #[test]
