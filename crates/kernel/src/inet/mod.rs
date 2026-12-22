@@ -188,6 +188,9 @@ pub struct Common {
     /// one host leave through, zero for that of their route.
     pub unicast_if: u32,
     pub unicast_if6: u32,
+    /// `IPV6_PKTINFO`: likewise for what a UDP or ping socket sends to groups
+    /// too.
+    pub sticky_if6: u32,
     /// `SO_DONTROUTE`: only hosts on the socket's own links are reached.
     pub dont_route: bool,
     pub keepalive: bool,
@@ -356,6 +359,18 @@ impl Tells {
     /// `IPV6_RECVPATHMTU`: with what MTU a datagram was too long to send
     /// whole.
     pub const PATH_MTU: Tells = Tells(1 << 13);
+    /// `IP_RECVFRAGSIZE` and `IPV6_RECVFRAGSIZE`: how long the longest
+    /// fragment of the datagram was.
+    pub const FRAGMENT: Tells = Tells(1 << 14);
+    pub const FRAGMENT6: Tells = Tells(1 << 15);
+    /// `IP_RECVOPTS` and `IP_RETOPTS`: the options of the IP header, which no
+    /// datagram here is told to have.
+    pub const OPTIONS: Tells = Tells(1 << 16);
+    pub const RETURN_OPTIONS: Tells = Tells(1 << 17);
+    /// `IPV6_2292PKTINFO` and `IPV6_2292HOPLIMIT`: the same as `INFO6` and
+    /// `HOP_LIMIT` under older names.
+    pub const OLD_INFO6: Tells = Tells(1 << 18);
+    pub const OLD_HOP_LIMIT: Tells = Tells(1 << 19);
 
     pub fn has(self, one: Tells) -> bool {
         self.0 & one.0 != 0
@@ -387,6 +402,8 @@ pub struct Arrival {
     pub tos: u8,
     /// The length of each datagram, if it is several that came as one.
     pub segment: Option<u16>,
+    /// The length of its longest fragment, zero if it came whole.
+    pub fragment: u32,
     /// When it came to the socket, if that was to tell so.
     pub at: Option<Duration>,
 }
@@ -403,6 +420,7 @@ impl Arrival {
             ttl: datagram.ttl,
             tos: datagram.tos,
             segment: None,
+            fragment: datagram.longest as u32,
             at: None,
         }
     }
@@ -469,6 +487,7 @@ impl Default for Common {
             port_range: 0,
             unicast_if: 0,
             unicast_if6: 0,
+            sticky_if6: 0,
             dont_route: false,
             keepalive: false,
             broadcast: false,
@@ -642,6 +661,9 @@ impl Common {
     /// address the route has, to `dst` depends on.
     pub fn flow(&self, protocol: u8, src: SocketAddr, dst: SocketAddr) -> Flow {
         let mut oif = self.device;
+        if oif == 0 && dst.is_ipv6() && protocol != ip::TCP {
+            oif = self.sticky_if6;
+        }
         let mut source = Some(src.ip()).filter(|ip| !ip.is_unspecified() && !ip.is_multicast());
         if dst.ip().is_multicast() {
             if let SocketAddr::V6(addr) = dst {

@@ -8,8 +8,9 @@ use abi::{socket::*, Cmsghdr, Errno, Msghdr, Pod, SocketOption};
 
 use super::{
     inet::{
-        IPPROTO_IP, IPPROTO_IPV6, IPPROTO_UDP, IPV6_DONTFRAG, IPV6_HOPLIMIT, IPV6_PKTINFO,
-        IPV6_TCLASS, IP_PKTINFO, IP_TOS, IP_TTL, SO_MARK, SO_RXQ_OVFL, UDP_GRO, UDP_SEGMENT,
+        IPPROTO_IP, IPPROTO_IPV6, IPPROTO_UDP, IPV6_2292HOPLIMIT, IPV6_2292PKTINFO, IPV6_DONTFRAG,
+        IPV6_HOPLIMIT, IPV6_PKTINFO, IPV6_RECVFRAGSIZE, IPV6_TCLASS, IP_PKTINFO, IP_RECVFRAGSIZE,
+        IP_TOS, IP_TTL, SO_MARK, SO_RXQ_OVFL, UDP_GRO, UDP_SEGMENT,
     },
     Result,
 };
@@ -89,12 +90,16 @@ pub(super) fn asked(net: &Net, family: Family, given: super::net::Control) -> Re
             },
             (IPPROTO_IP, IP_TOS) if data.len() == 1 => asked.tos = Some(data[0]),
             (IPPROTO_IP, IP_TOS) => asked.tos = byte(0)?,
-            (IPPROTO_IPV6, IPV6_PKTINFO) if family == Family::V6 && data.len() >= 20 => {
+            (IPPROTO_IPV6, IPV6_PKTINFO | IPV6_2292PKTINFO)
+                if family == Family::V6 && data.len() >= 20 =>
+            {
                 let source = Ipv6Addr::from(<[u8; 16]>::try_from(&data[..16]).expect("16 bytes"));
                 asked.source = Some(net::ip::unmap(source.into()));
                 asked.device = index(&data[16..20]).or(asked.device);
             }
-            (IPPROTO_IPV6, IPV6_HOPLIMIT) if family == Family::V6 => asked.ttl = byte(-1)?,
+            (IPPROTO_IPV6, IPV6_HOPLIMIT | IPV6_2292HOPLIMIT) if family == Family::V6 => {
+                asked.ttl = byte(-1)?
+            }
             (IPPROTO_IPV6, IPV6_TCLASS) if family == Family::V6 => asked.tos = byte(-1)?,
             (IPPROTO_IPV6, IPV6_DONTFRAG) if family == Family::V6 => {
                 asked.whole6 = Some(match number()? {
@@ -167,10 +172,13 @@ pub(super) fn told(net: &Net, options: &Common, arrival: &Arrival) -> Vec<Contro
             tell(IPPROTO_IP, IP_TOS, vec![arrival.tos]);
         }
     }
-    if tells.has(Tells::INFO6) {
+    let info = || {
         let mut info = net::ip::map(arrival.to).octets().to_vec();
         info.extend(arrival.index.to_ne_bytes());
-        tell(IPPROTO_IPV6, IPV6_PKTINFO, info);
+        info
+    };
+    if tells.has(Tells::INFO6) {
+        tell(IPPROTO_IPV6, IPV6_PKTINFO, info());
     }
     if arrival.to.is_ipv6() {
         if tells.has(Tells::HOP_LIMIT) {
@@ -178,6 +186,12 @@ pub(super) fn told(net: &Net, options: &Common, arrival: &Arrival) -> Vec<Contro
         }
         if tells.has(Tells::CLASS) {
             tell(IPPROTO_IPV6, IPV6_TCLASS, number(arrival.tos));
+        }
+        if tells.has(Tells::OLD_INFO6) {
+            tell(IPPROTO_IPV6, IPV6_2292PKTINFO, info());
+        }
+        if tells.has(Tells::OLD_HOP_LIMIT) {
+            tell(IPPROTO_IPV6, IPV6_2292HOPLIMIT, number(arrival.ttl));
         }
     }
     let (want, level, kind, family) = if arrival.to.is_ipv4() {
@@ -199,6 +213,13 @@ pub(super) fn told(net: &Net, options: &Common, arrival: &Arrival) -> Vec<Contro
         let (address, len) =
             super::inet::encode(family, core::net::SocketAddr::new(arrival.to, arrival.port));
         tell(level, kind, address[..len].to_vec());
+    }
+    let (want, kind) = match family {
+        Family::V4 => (Tells::FRAGMENT, IP_RECVFRAGSIZE),
+        Family::V6 => (Tells::FRAGMENT6, IPV6_RECVFRAGSIZE),
+    };
+    if tells.has(want) && arrival.fragment != 0 {
+        tell(level, kind, arrival.fragment.to_ne_bytes().to_vec());
     }
     told
 }

@@ -18,6 +18,7 @@ use core::{
 use abi::{Errno, Ioctl};
 use net::{
     bytes::{Checksum, HEAD},
+    checksum::Sum,
     conf::V4,
     exception,
     icmp::{Error, Quoted},
@@ -474,6 +475,9 @@ impl RawSockets {
 /// nothing.
 pub const RAW_PROTOCOL: u8 = 255;
 
+/// Where the header of ICMP has its checksum.
+const ICMP_CHECKSUM: u32 = 2;
+
 fn echo_request(family: Family) -> u8 {
     match family {
         Family::V4 => icmp::v4::ECHO_REQUEST,
@@ -552,6 +556,9 @@ struct State {
     last: Last,
     /// `IP_HDRINCL` and `IPV6_HDRINCL`: sends bring their own IP header.
     hdrincl: bool,
+    /// `IPV6_CHECKSUM`: where in what it sends the stack puts the checksum,
+    /// which what it receives has to have too.
+    checksum_at: Option<u32>,
     /// `ICMP_FILTER` or `ICMP6_FILTER`: a set bit blocks that type.
     icmp_filter: [u32; 8],
     filter: Filter,
@@ -626,6 +633,7 @@ impl RawSocket {
                 inbox: Inbox::default(),
                 last: Last::default(),
                 hdrincl: protocol == RAW_PROTOCOL,
+                checksum_at: (protocol == ip::ICMPV6).then_some(ICMP_CHECKSUM),
                 icmp_filter: [0; 8],
                 filter: Filter::default(),
                 errors: Errors::default(),
@@ -760,6 +768,15 @@ impl RawSocket {
             {
                 return false;
             }
+            // That of ICMP was looked at before.
+            if state.checksum_at.is_some() && !self.is_icmp() {
+                let mut sum = Sum::new();
+                sum.add_pseudo(datagram.src, datagram.dst, self.protocol, data.len());
+                sum.add_payload(data);
+                if sum.finish() != 0 {
+                    return true;
+                }
+            }
             let limit = state.options.receive_buffer.unwrap_or(DEFAULT_BUFFER);
             if blocked || !self.group.receive(datagram, index) {
                 return true;
@@ -836,16 +853,21 @@ impl RawSocket {
     /// socket's protocol; as `asked`. A ping socket sends echo requests
     /// only, with its own ident.
     pub fn send(&self, data: &[u8], to: Option<SocketAddr>, asked: &Asked) -> Result<usize, Errno> {
-        let (local, dst, options, hdrincl, seen) = {
+        let (local, dst, options, hdrincl, checksum_at, seen) = {
             let state = self.state.lock();
             let dst = match to {
                 Some(to) => super::destination(to).ip(),
                 None => state.remote.ok_or(Errno::EDESTADDRREQ)?,
             };
             let source = asked.source.filter(|source| !source.is_unspecified());
-            let options = asked.over(state.options);
+            let mut options = asked.over(state.options);
+            if !self.ping {
+                options.sticky_if6 = 0;
+            }
             let seen = state.options.seen(state.local);
-            (source.or(state.local), dst, options, state.hdrincl, seen)
+            let local = source.or(state.local);
+            let checksum_at = state.checksum_at;
+            (local, dst, options, state.hdrincl, checksum_at, seen)
         };
         if dst.is_ipv6() != (self.family == Family::V6) {
             return Err(Errno::EINVAL);
@@ -913,7 +935,7 @@ impl RawSocket {
         };
         let sender = self.sender(&options, &path, seen);
         let mut out = Queue::new(&self.net);
-        if self.is_icmp() {
+        if self.protocol == ip::ICMP || checksum_at == Some(ICMP_CHECKSUM) && self.is_icmp() {
             if data.len() < icmp::HEADER {
                 // Too short to carry the checksum the stack fills in.
                 return Err(Errno::EINVAL);
@@ -926,7 +948,17 @@ impl RawSocket {
             let payload = Payload::from_bytes(Bytes::copy_from(&data[icmp::HEADER..]));
             send(route, header, payload, sender, &mut out);
         } else {
-            let packet = plain(&route, self.protocol, Bytes::copy_from(data));
+            let mut data = data.to_vec();
+            if let Some(at) = checksum_at {
+                let at = at as usize;
+                let field = data.get_mut(at..at + 2).ok_or(Errno::EINVAL)?;
+                field.fill(0);
+                let mut sum = Sum::new();
+                sum.add_pseudo(route.src, route.dst, self.protocol, data.len());
+                sum.add(&data);
+                data[at..at + 2].copy_from_slice(&sum.finish().to_be_bytes());
+            }
+            let packet = plain(&route, self.protocol, Bytes::from_vec(data));
             out.send_from(packet, sender);
         }
         out.send()?;
@@ -1115,6 +1147,14 @@ impl RawSocket {
             inode: self.inode.ino,
             v6: self.family == Family::V6,
         }
+    }
+
+    pub fn checksum_at(&self) -> Option<u32> {
+        self.state.lock().checksum_at
+    }
+
+    pub fn set_checksum_at(&self, at: Option<u32>) {
+        self.state.lock().checksum_at = at;
     }
 
     pub fn hdrincl(&self) -> bool {

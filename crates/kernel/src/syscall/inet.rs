@@ -99,6 +99,10 @@ pub(super) const UDP_GRO: u32 = 104;
 pub(super) const IP_TOS: u32 = 1;
 pub(super) const IP_TTL: u32 = 2;
 const IP_HDRINCL: u32 = 3;
+const IP_RECVOPTS: u32 = 6;
+const IP_RETOPTS: u32 = 7;
+const IP_PKTOPTIONS: u32 = 9;
+pub(super) const IP_RECVFRAGSIZE: u32 = 25;
 pub(super) const IP_ORIGDSTADDR: u32 = 20;
 pub(super) const IPV6_ORIGDSTADDR: u32 = 74;
 pub(super) const SO_RXQ_OVFL: u32 = 40;
@@ -134,9 +138,14 @@ const IPV6_JOIN_GROUP: u32 = 20;
 const IPV6_LEAVE_GROUP: u32 = 21;
 const IPV6_MTU_DISCOVER: u32 = 23;
 const IPV6_MTU: u32 = 24;
+pub(super) const IPV6_2292PKTINFO: u32 = 2;
+const IPV6_2292PKTOPTIONS: u32 = 6;
+pub(super) const IPV6_2292HOPLIMIT: u32 = 8;
+const IPV6_CHECKSUM: u32 = 7;
 const IPV6_RECVPATHMTU: u32 = 60;
 const IPV6_PATHMTU: u32 = 61;
 pub(super) const IPV6_DONTFRAG: u32 = 62;
+pub(super) const IPV6_RECVFRAGSIZE: u32 = 77;
 const IPV6_RECVERR: u32 = 25;
 const IPV6_V6ONLY: u32 = 26;
 const IPV6_HDRINCL: u32 = 36;
@@ -550,6 +559,56 @@ fn mtu_info(to: Option<SocketAddr>, device: u32, mtu: u32) -> Vec<u8> {
     [&info[..], &mtu.to_ne_bytes()].concat()
 }
 
+/// `IP_PKTOPTIONS`, or `IPV6_2292PKTOPTIONS` for `six`: how the SYN of an
+/// accepted connection came, as far as the options that a receive of datagrams
+/// heeds ask for it.
+fn packet_options(tcp: &TcpSocket, six: bool, room: OptionRoom) -> Result {
+    let options = tcp.options();
+    let common = options.common;
+    let (local, peer) = (tcp.local_address().ip(), tcp.peer_address());
+    let peer = peer.map_or(tcp.family.any(), |peer| peer.ip());
+    let mut told = Vec::new();
+    let mut tell = |tells: Tells, kind: u32, data: Vec<u8>| {
+        let level = if six { IPPROTO_IPV6 } else { IPPROTO_IP };
+        if common.tells.has(tells) {
+            told.push(crate::netdev::socket::Control { level, kind, data });
+        }
+    };
+    if six {
+        // The address is that of the peer, as Linux has it once data came.
+        let (index, address) = match common.multicast6.index {
+            0 => (common.sticky_if6, Ipv6Addr::UNSPECIFIED),
+            index => (index, net::ip::map(peer)),
+        };
+        let info = [&address.octets()[..], &index.to_ne_bytes()].concat();
+        let class = if peer.is_ipv6() {
+            options.arrived_tos
+        } else {
+            0
+        };
+        let hops = int(common.multicast6.hops.into());
+        tell(Tells::INFO6, IPV6_PKTINFO, info.clone());
+        tell(Tells::HOP_LIMIT, IPV6_HOPLIMIT, hops.clone());
+        tell(Tells::CLASS, IPV6_TCLASS, int(class.into()));
+        tell(Tells::OLD_INFO6, IPV6_2292PKTINFO, info);
+        tell(Tells::OLD_HOP_LIMIT, IPV6_2292HOPLIMIT, hops);
+    } else {
+        let address = match local {
+            IpAddr::V4(local) => local.octets(),
+            IpAddr::V6(_) => [0; 4],
+        };
+        let info = [common.multicast.index.to_ne_bytes(), address, address].concat();
+        tell(Tells::INFO, IP_PKTINFO, info);
+        tell(Tells::TTL, IP_TTL, int(common.multicast.hops.into()));
+        tell(Tells::TOS, IP_TOS, int(options.arrived_tos.into()));
+    }
+    let mut header: Msghdr = abi::Pod::zeroed();
+    header.msg_control = room.address;
+    header.msg_controllen = room.bytes()? as u64;
+    control::write(&mut header, &told)?;
+    room.write(&[], header.msg_controllen as usize)
+}
+
 /// The name of the device a socket is bound to, for `SO_BINDTODEVICE`:
 /// empty when it is not.
 fn bound_device(socket: &Socket) -> Vec<u8> {
@@ -713,6 +772,13 @@ fn buffers(socket: &Socket) -> (usize, usize) {
     )
 }
 
+/// Whether `name` is an option that only raw sockets of IPv6 have, and `raw` is
+/// one: they take these at the level of raw sockets too.
+fn of_raw_v6(raw: &RawSocket, name: u32) -> bool {
+    let known = matches!(name, IPV6_CHECKSUM | IPV6_HDRINCL);
+    known && raw.family == Family::V6 && !raw.ping
+}
+
 /// The error for an option that `socket` does not have: a raw socket of
 /// another protocol than ICMP has no filter for its messages.
 fn unknown_option(socket: &Socket, level: u32, name: u32) -> Errno {
@@ -758,6 +824,14 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
         }
         (IPPROTO_IP, ORIGINAL_DST) => return original_destination(&socket, Family::V4, room),
         (IPPROTO_IPV6, ORIGINAL_DST) => return original_destination(&socket, Family::V6, room),
+        (IPPROTO_IP, IP_PKTOPTIONS) | (IPPROTO_IPV6, IPV6_2292PKTOPTIONS) => {
+            let six = level == IPPROTO_IPV6;
+            if let Socket::Tcp(tcp) = &socket {
+                if !six || tcp.family == Family::V6 {
+                    return packet_options(tcp, six, room);
+                }
+            }
+        }
         _ => {}
     }
     let options = common(&socket);
@@ -871,9 +945,8 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             IP_TOS => int(options.tos.into()),
             IP_TTL => int(options.ttl.into()),
             IP_MTU => int(path_mtu(&socket)? as i64),
-            IP_PKTINFO | IP_RECVTTL | IP_RECVTOS | IP_ORIGDSTADDR => {
-                int(options.tells.has(told_by(level, name)).into())
-            }
+            IP_PKTINFO | IP_RECVTTL | IP_RECVTOS | IP_ORIGDSTADDR | IP_RECVFRAGSIZE
+            | IP_RECVOPTS | IP_RETOPTS => int(options.tells.has(told_by(level, name)).into()),
             IP_FREEBIND => int(options.freebind.into()),
             IP_TRANSPARENT => int(options.transparent.into()),
             IP_MTU_DISCOVER => int(options.discover as i64),
@@ -891,11 +964,11 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             IP_MSFILTER | MCAST_MSFILTER => return multicast::get(&socket, false, name, room),
             _ => return Err(Errno::ENOPROTOOPT),
         },
+        (IPPROTO_IPV6 | SOL_RAW, Socket::Raw(raw)) if of_raw_v6(raw, name) => match name {
+            IPV6_HDRINCL => int(raw.hdrincl().into()),
+            _ => int(raw.checksum_at().map_or(-1, i64::from)),
+        },
         (IPPROTO_IPV6, _) if socket.family() == Family::V6 => match name {
-            IPV6_HDRINCL => match &socket {
-                Socket::Raw(raw) if !raw.ping => int(raw.hdrincl().into()),
-                _ => return Err(Errno::ENOPROTOOPT),
-            },
             IPV6_UNICAST_IF => options.unicast_if6.to_be_bytes().to_vec(),
             IPV6_V6ONLY => int(options.v6only.into()),
             IPV6_ADDR_PREFERENCES => int(options.preferences.bits().into()),
@@ -911,7 +984,9 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             IPV6_MULTICAST_ALL => int(options.multicast6.all.into()),
             MCAST_MSFILTER => return multicast::get(&socket, true, name, room),
             IPV6_RECVPKTINFO | IPV6_RECVHOPLIMIT | IPV6_RECVTCLASS | IPV6_ORIGDSTADDR
-            | IPV6_RECVPATHMTU => int(options.tells.has(told_by(level, name)).into()),
+            | IPV6_RECVPATHMTU | IPV6_RECVFRAGSIZE | IPV6_2292PKTINFO | IPV6_2292HOPLIMIT => {
+                int(options.tells.has(told_by(level, name)).into())
+            }
             IPV6_FREEBIND => int(options.freebind.into()),
             IPV6_TRANSPARENT => int(options.transparent.into()),
             IPV6_MTU_DISCOVER => int(options.discover6 as i64),
@@ -956,10 +1031,16 @@ fn told_by(level: u32, name: u32) -> Tells {
         (IPPROTO_IPV6, IPV6_ORIGDSTADDR) => Tells::DESTINATION6,
         (IPPROTO_IP, IP_PKTINFO) => Tells::INFO,
         (IPPROTO_IP, IP_RECVTTL) => Tells::TTL,
+        (IPPROTO_IP, IP_RECVFRAGSIZE) => Tells::FRAGMENT,
+        (IPPROTO_IP, IP_RECVOPTS) => Tells::OPTIONS,
+        (IPPROTO_IP, IP_RETOPTS) => Tells::RETURN_OPTIONS,
         (IPPROTO_IP, _) => Tells::TOS,
         (_, IPV6_RECVPKTINFO) => Tells::INFO6,
         (_, IPV6_RECVHOPLIMIT) => Tells::HOP_LIMIT,
         (_, IPV6_RECVPATHMTU) => Tells::PATH_MTU,
+        (_, IPV6_2292PKTINFO) => Tells::OLD_INFO6,
+        (_, IPV6_2292HOPLIMIT) => Tells::OLD_HOP_LIMIT,
+        (_, IPV6_RECVFRAGSIZE) => Tells::FRAGMENT6,
         _ => Tells::CLASS,
     }
 }
@@ -1379,7 +1460,11 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                     };
                     set_common(&socket, |options| options.multicast.hops = ttl);
                 }
-                IP_PKTINFO | IP_RECVTTL | IP_RECVTOS | IP_ORIGDSTADDR => {
+                IP_RECVFRAGSIZE if matches!(socket, Socket::Tcp(_)) => {
+                    return Err(Errno::EINVAL);
+                }
+                IP_PKTINFO | IP_RECVTTL | IP_RECVTOS | IP_ORIGDSTADDR | IP_RECVFRAGSIZE
+                | IP_RECVOPTS | IP_RETOPTS => {
                     let on = flag()?;
                     let tells = told_by(level, name);
                     set_common(&socket, |options| options.tells.set(tells, on));
@@ -1425,6 +1510,18 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 _ => return Err(Errno::ENOPROTOOPT),
             }
         }
+        (IPPROTO_IPV6 | SOL_RAW, Socket::Raw(raw)) if of_raw_v6(raw, name) => {
+            if length < 4 {
+                return Err(Errno::EINVAL);
+            }
+            let number = read_int(value, length)?;
+            let of_icmp = u32::from(raw.protocol) == IPPROTO_ICMPV6 && level == IPPROTO_IPV6;
+            match name {
+                IPV6_HDRINCL => raw.set_hdrincl(number != 0),
+                _ if of_icmp || number > 0 && number % 2 != 0 => return Err(Errno::EINVAL),
+                _ => raw.set_checksum_at(u32::try_from(number).ok()),
+            }
+        }
         (IPPROTO_IPV6, _) if socket.family() == Family::V6 => {
             // A whole `int` or more, unlike the options of IPv4.
             let number = || match length {
@@ -1433,10 +1530,16 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
             };
             let flag = || number().map(|value| value != 0);
             match name {
-                IPV6_HDRINCL => match &socket {
-                    Socket::Raw(raw) if !raw.ping => raw.set_hdrincl(flag()?),
-                    _ => return Err(Errno::ENOPROTOOPT),
-                },
+                IPV6_PKTINFO => {
+                    if length < 20 {
+                        return Err(Errno::EINVAL);
+                    }
+                    let index: u32 = uaccess::read(value + 16)?;
+                    if ![0, index].contains(&common(&socket).device) {
+                        return Err(Errno::EINVAL);
+                    }
+                    set_common(&socket, |options| options.sticky_if6 = index);
+                }
                 IPV6_UNICAST_IF => unicast_if(&socket, value, length, true)?,
                 IPV6_V6ONLY => {
                     let on = flag()?;
@@ -1522,7 +1625,7 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                     set_common(&socket, |options| options.whole6 = on);
                 }
                 IPV6_RECVPKTINFO | IPV6_RECVHOPLIMIT | IPV6_RECVTCLASS | IPV6_ORIGDSTADDR
-                | IPV6_RECVPATHMTU => {
+                | IPV6_RECVPATHMTU | IPV6_RECVFRAGSIZE | IPV6_2292PKTINFO | IPV6_2292HOPLIMIT => {
                     let on = flag()?;
                     let tells = told_by(level, name);
                     set_common(&socket, |options| options.tells.set(tells, on));

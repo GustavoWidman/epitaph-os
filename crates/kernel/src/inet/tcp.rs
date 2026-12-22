@@ -163,6 +163,9 @@ pub struct Options {
     /// `TCP_NOTSENT_LOWAT`: the socket takes no more once this much of what
     /// it has was not sent, unless zero.
     pub notsent_lowat: u32,
+    /// The type of service or class of the SYN that made an accepted
+    /// connection.
+    pub arrived_tos: u8,
 }
 
 impl Default for Options {
@@ -184,6 +187,7 @@ impl Default for Options {
             window_clamp: 0,
             quickack: true,
             notsent_lowat: 0,
+            arrived_tos: 0,
         }
     }
 }
@@ -2485,11 +2489,22 @@ impl TcpSocket {
             )
         };
         let tables = &self.net.inet;
+        // As on Linux, how a SYN came is where multicast has its options.
+        let mut common = options.common;
+        let datagram = arrived.datagram;
+        let v4 = datagram.dst.is_ipv4();
+        let of_v4 = v4.then_some(&mut common.multicast);
+        for multicast in of_v4.into_iter().chain([&mut common.multicast6]) {
+            multicast.index = arrived.index;
+            multicast.hops = datagram.ttl;
+        }
         let child = TcpSocket::with(
             self.family,
             &self.net,
             Options {
+                common,
                 fastopen: 0,
+                arrived_tos: datagram.tos,
                 ..options
             },
             group,
