@@ -184,6 +184,12 @@ impl Reading {
     }
 }
 
+/// What `journalctl` prints when the reader of the log in memory refuses
+/// what it is asked. The last line says where the rest is to be had.
+pub fn refusal(problem: &str) -> String {
+    format!("{problem}\njournalctl: this reads the log in memory; for journal files see epitaph.journal-writer")
+}
+
 /// The manager has one sequence per boot. A checkpoint from an older
 /// boot resumes at the first entry still available.
 fn after_cursor(text: &str, boot_id: &str) -> Option<u64> {

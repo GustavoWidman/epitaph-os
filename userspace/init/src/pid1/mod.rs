@@ -49,7 +49,7 @@ use unit::config::exec::{DirectoryKind, Stream as Output};
 use unit::config::{Condition, EmergencyAction, JobMode};
 use unit::dynamic::DynamicUsers;
 use unit::journal::{Identity, Journal, Process, SourceTime};
-use unit::journalctl::Reading;
+use unit::journalctl::{refusal, Reading};
 use unit::load::snapshot::Snapshot;
 use unit::load::{Loader, SEARCH_PATH};
 use unit::manager::{
@@ -1428,7 +1428,7 @@ impl Init {
                 }
             }
             match Reading::parse(arguments, &self.host.boot_id, sys::clock().realtime) {
-                Err(problem) => client.answer(&Reply::refused(problem)),
+                Err(problem) => client.answer(&Reply::refused(refusal(&problem))),
                 Ok(None) if self.log.writer.as_ref().is_some_and(|w| w.enabled) => {
                     client.answer(&Reply::refused("Invalid parameter"))
                 }
