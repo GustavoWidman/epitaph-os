@@ -19,7 +19,7 @@ use unit::specifier::{Context, Host, User};
 use unit::tmpfiles::{self, device, path_matches, Item, Kind, DIRECTORIES};
 use unit::words;
 
-use crate::held::{self, gather, Held, Visitor};
+use crate::held::{self, gather, Held, Place, Trust, Visitor};
 use crate::sys::{self, c_string, check};
 use crate::users;
 
@@ -373,27 +373,9 @@ fn problem(text: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, text)
 }
 
-/// Where an item is, inside a directory that is held, so that its path leads
-/// there whatever the users on the way to it do.
-struct Place {
-    path: PathBuf,
-    _above: Held,
-}
-
-impl Place {
-    /// Finds the directory `path` is in, or makes it with `make`.
-    fn find(path: &str, make: bool) -> io::Result<Place> {
-        let path = Path::new(path);
-        let above = path.parent().unwrap_or(Path::new("/"));
-        let above = held::reach(above, make.then_some(0o755))?;
-        Ok(Place {
-            // `/` itself is in no directory.
-            path: path
-                .file_name()
-                .map_or(PathBuf::from("/"), |name| above.path().join(name)),
-            _above: above,
-        })
-    }
+/// Finds the directory that `path` is in, or makes it with `make`.
+fn place(path: &str, make: bool) -> io::Result<Place> {
+    Place::find(Path::new(path), make.then_some(0o755), Trust::Owner)
 }
 
 /// A concurrent creator may win between make_way and the exclusive create.
@@ -461,7 +443,7 @@ impl Run<'_> {
     ) -> io::Result<()> {
         let mut outcome = Ok(());
         for name in self.matches(item) {
-            let done = Place::find(&name, false).and_then(|place| act(self, &place.path, &name));
+            let done = place(&name, false).and_then(|place| act(self, &place.path, &name));
             gather(&mut outcome, done);
         }
         outcome
@@ -493,7 +475,7 @@ impl Run<'_> {
                 continue;
             };
             if found.is_dir() && item.kind != Kind::Remove {
-                let place = Place::find(&name, false)?;
+                let place = place(&name, false)?;
                 let held = Held::open(&place.path)?;
                 Cleaner::new(self.items, &held, None, false, true)?.clean(held, &name)?;
             }
@@ -583,7 +565,7 @@ impl Run<'_> {
         let path = item.path.as_str();
         match item.kind {
             Kind::File => {
-                let place = Place::find(path, true)?;
+                let place = place(path, true)?;
                 let path = &place.path;
                 let new = self.make_way(item, path, |kind| kind.is_file())?;
                 if new || item.force {
@@ -630,7 +612,7 @@ impl Run<'_> {
                 run.adjust_held(item, &held, false, 0)
             }),
             Kind::Directory | Kind::EmptiedDirectory => {
-                let place = Place::find(path, true)?;
+                let place = place(path, true)?;
                 let path = &place.path;
                 let mut new = self.make_way(item, path, |kind| kind.is_dir())?;
                 if new {
@@ -648,7 +630,7 @@ impl Run<'_> {
                 false => Ok(()),
             }),
             Kind::Pipe => {
-                let place = Place::find(path, true)?;
+                let place = place(path, true)?;
                 let path = &place.path;
                 let mut new = self.make_way(item, path, |kind| kind.is_fifo())?;
                 if new {
@@ -660,7 +642,7 @@ impl Run<'_> {
                 self.adjust(item, path, new, 0o644)
             }
             Kind::Device { block } => {
-                let place = Place::find(path, true)?;
+                let place = place(path, true)?;
                 let path = &place.path;
                 let mut new = self.make_way(item, path, |kind| match block {
                     true => kind.is_block_device(),
@@ -689,7 +671,7 @@ impl Run<'_> {
                 if item.if_target && !above.join(target).exists() {
                     return Ok(());
                 }
-                let place = Place::find(path, true)?;
+                let place = place(path, true)?;
                 let path = &place.path;
                 if fs::read_link(path).is_ok_and(|held| held == Path::new(target)) {
                     return self.adjust(item, path, false, 0);
@@ -711,7 +693,7 @@ impl Run<'_> {
                 if !Path::new(source).exists() {
                     return Ok(());
                 }
-                let place = Place::find(path, true)?;
+                let place = place(path, true)?;
                 let path = &place.path;
                 if item.replace {
                     let kind = fs::symlink_metadata(source)?.file_type();

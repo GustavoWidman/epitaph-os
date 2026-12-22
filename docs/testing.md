@@ -961,6 +961,8 @@ nix develop -c cargo xtask test nixos::home_manager nixos-systemd::home_manager 
 
 `nixos::clean` runs `systemctl clean` on a service with a dynamic user, directories of every kind and links between them, under Epitaph's manager and under systemd. Only what the call names may go, the targets of links must stay, and a unit that runs or has nothing to clean must be refused with systemd's words. With a `TimeoutCleanSec=` that is too short, `CleanResult` must say so. Epitaph's manager must also refuse to clean by way of a user's link.
 
+`nixos::nested_directories` starts a service three times whose directories are one of its user's and one two levels below that, with a directory of root's between them. Then the service gets a dynamic user and loses it again, and must find its state each time. `nixos-systemd` expects the same of systemd.
+
 `nixos::bus` checks that PID 1 owns `org.freedesktop.systemd1` on dbus-broker. It runs `hostnamectl hostname` and `timedatectl show -p CanNTP` to exercise activation and unit property reads. `nixos::bus_access` runs `busctl` as the test user, looks up nginx and checks that `StartUnit` returns `org.freedesktop.DBus.Error.AccessDenied`.
 
 `nixos::machined` runs `machinectl list`, checks that `systemd-machined` is an active service of type `dbus` and gives the `mymachines` name service two seconds to answer a lookup for an unknown machine.
