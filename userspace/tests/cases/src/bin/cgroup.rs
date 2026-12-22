@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{DirEntryExt, MetadataExt, PermissionsExt};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 
@@ -32,8 +32,31 @@ fn main() {
     races();
 }
 
+/// The files of `group`, which nobody looked for, have the inode numbers that
+/// its listing says, and keep what they are given.
+fn numbers(group: &Group) {
+    let listing = fs::read_dir(group.at("")).unwrap_or_else(|err| fail(err));
+    let listed: Vec<_> = listing.filter_map(Result::ok).collect();
+    for entry in &listed {
+        let status = || entry.metadata().unwrap_or_else(|err| fail(err)).ino();
+        expect(
+            (status(), status()),
+            (entry.ino(), entry.ino()),
+            "inode numbers",
+        );
+    }
+    let path = group.at("cgroup.max.depth");
+    let changed = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    changed.unwrap_or_else(|err| fail(err));
+    let mode = || fs::metadata(&path).map_or(0, |status| status.mode() & 0o7777);
+    expect(mode(), 0o600, "the mode it was given");
+    let changed = fs::set_permissions(&path, fs::Permissions::from_mode(0o644));
+    changed.unwrap_or_else(|err| fail(err));
+}
+
 fn files() {
     let group = Group::new("files", "");
+    numbers(&group);
     let mode = |group: &Group, file: &str| {
         let path = group.at(file);
         fs::metadata(&path)
