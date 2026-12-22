@@ -27,6 +27,7 @@ pub(super) const TESTS: &[Test] = &[
     ("fork", fork),
     ("returns_memory", returns_memory),
     ("cow_returns_memory", cow_returns_memory),
+    ("scan_skips_holes", || in_new_space(scan_skips_holes)),
 ];
 
 fn returns_memory() -> TestResult {
@@ -517,4 +518,25 @@ fn cow_returns_memory() -> TestResult {
         mm::settled_stats().free_bytes == baseline,
         "free memory did not return to its starting value after the forks",
     )
+}
+
+/// A look for pages to send to swap takes as long as the tables are many,
+/// however much a program reserves around them.
+fn scan_skips_holes(space: &mut AddressSpace) -> TestResult {
+    const RESERVED: u64 = 1 << 40;
+    const BUDGET: u64 = 512;
+    let pages = RESERVED / PAGE;
+    let base = anonymous(space, Placement::Anywhere, pages, RW, Sharing::Private)?;
+    for offset in [0, RESERVED / 2 + 5 * PAGE, RESERVED - PAGE] {
+        space
+            .copy_to_user(at(base, offset), b"here")
+            .map_err(|_| "writing to a page failed")?;
+    }
+    let mut out = Vec::new();
+    let mut looks = 1;
+    while !space.scan(BUDGET, None, &mut out).wrapped {
+        looks += 1;
+        check(looks < 10, "a scan went through addresses without tables")?;
+    }
+    check(out.is_empty(), "a page went to swap at the first look")
 }
