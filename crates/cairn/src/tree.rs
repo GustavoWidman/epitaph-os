@@ -13,6 +13,17 @@ pub(super) const MAX_VALUE: usize = BLOCK;
 const HEADER: usize = 5; // level, length
 const POINTER: usize = 16; // block, checksum, generation
 const FANOUT: usize = (NODE - HEADER) / (KEY + POINTER);
+/// The bytes of items that a leaf takes at least between two splits.
+///
+/// A leaf splits at the first item that starts in its second half. With the
+/// largest item, of `LARGEST` bytes, just added to a full leaf, the left part
+/// has less than `(NODE - HEADER + LARGEST) / 2 + LARGEST` bytes, and the
+/// right part has less than that. This is what is left up to a full leaf. So
+/// items with `n` bytes in all that go to one leaf, and to those that come of
+/// it, split `1 + n / SPLIT` times at most, the first time for what was there
+/// before. One item alone never makes more than one leaf.
+pub(super) const SPLIT: usize = (NODE - HEADER - LARGEST) / 2 - LARGEST;
+const LARGEST: usize = ITEM_HEADER + MAX_VALUE;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(super) struct Key(pub u64, pub u8, pub u64);
@@ -76,16 +87,54 @@ pub(super) struct Tree {
 }
 
 impl Tree {
-    /// The leaves, and how many nodes a checkpoint would write now: those
-    /// that changed and every level above.
-    pub fn nodes(&self) -> (usize, usize) {
-        let mut nodes = self.changed;
-        let mut level = self.leaves.len();
-        while level > 1 {
-            level = level.div_ceil(FANOUT);
-            nodes += level;
+    /// The leaves that have or would have the keys of `range`.
+    fn under(&self, (low, high): (Key, Key)) -> impl Iterator<Item = &Leaf> {
+        self.leaves
+            .range(self.lower(low)..=high)
+            .map(|(_, leaf)| leaf)
+    }
+
+    pub fn leaves_of(&self, range: (Key, Key)) -> usize {
+        self.under(range).count()
+    }
+
+    /// How many leaves come at most when items with `bytes` in all go to
+    /// `range`. One with room for all of them does not split. See [`SPLIT`].
+    pub fn splits(&self, range: (Key, Key), bytes: usize) -> usize {
+        let is_short = |leaf: &&Leaf| HEADER + leaf.bytes + bytes > NODE;
+        match self.under(range).filter(is_short).count() {
+            0 => 0,
+            full => full + bytes / SPLIT,
         }
-        (self.leaves.len(), nodes)
+    }
+
+    /// The nodes above this many leaves.
+    fn above(mut leaves: usize) -> usize {
+        let mut nodes = 0;
+        while leaves > 1 {
+            leaves = leaves.div_ceil(FANOUT);
+            nodes += leaves;
+        }
+        nodes
+    }
+
+    /// How many nodes a checkpoint writes at most after a change of up to
+    /// `touched` leaves that adds up to `added` ones: every leaf that changed
+    /// and all levels above.
+    pub fn written(&self, touched: usize, added: usize) -> usize {
+        let leaves = self.leaves.len();
+        (self.changed + touched).min(leaves) + added + Self::above(leaves + added)
+    }
+
+    /// How many places have to be free for a checkpoint after a change that
+    /// adds up to `added` leaves, and for another one after `spare` leaves
+    /// changed or came. The first gives back those of the nodes it replaces,
+    /// so a leaf that the change only touches does not count.
+    pub fn lasting(&self, added: usize, spare: usize) -> usize {
+        let leaves = self.leaves.len() + added;
+        let first = self.changed + added + Self::above(leaves);
+        let second = spare.min(leaves + 1) + Self::above(leaves + 1);
+        (first + second).saturating_sub(self.obsolete.len())
     }
 
     pub fn is_changed(&self) -> bool {

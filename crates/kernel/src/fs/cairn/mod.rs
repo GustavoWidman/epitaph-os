@@ -401,7 +401,8 @@ impl Shared {
         attempt()?.ok_or(Errno::ENOSPC)
     }
 
-    /// Frees the orphans that nothing holds any more.
+    /// Frees the orphans that nothing holds any more. One that the volume has
+    /// no room to free stays for the next time.
     fn reap(&self) {
         if self.orphans.lock().is_empty() {
             return;
@@ -436,12 +437,18 @@ impl Shared {
         };
         for node in doomed {
             node.forget_dirty(0..u64::MAX);
-            if let Err(err) = volume.release(node.id) {
-                log!(
+            match volume.release(node.id) {
+                Ok(()) => {}
+                // It waits for the room that others leave.
+                Err(Error::Full) => {
+                    self.orphans.lock().insert(node.id);
+                    self.nodes.lock().insert(node.id, node);
+                }
+                Err(err) => log!(
                     Error,
                     "Epitaph cairn: freeing inode {} failed: {err:?}",
                     node.id
-                );
+                ),
             }
         }
     }

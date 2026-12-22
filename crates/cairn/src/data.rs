@@ -7,6 +7,8 @@
 use super::*;
 
 const EXTENT_HEADER: usize = 4 + 8; // block, birth generation
+/// The item of an extent of one block.
+pub(super) const EXTENT_ITEM: usize = tree::ITEM_HEADER + EXTENT_HEADER + 4;
 pub(super) const INLINE_LIMIT: usize = BLOCK - 1;
 /// Writes from this size on go to new blocks instead of the log.
 pub(super) const DIRECT: usize = 64 * 1024;
@@ -327,6 +329,9 @@ impl<D: Device> Volume<D> {
 
     /// Writes to a file what somebody put in it at an earlier time, or
     /// leaves its times as they are if they are right already.
+    ///
+    /// Blocks that the file has can always be written again, up to
+    /// [`MOST_STORED`] in one call. A full volume keeps them in their place.
     pub fn store(&mut self, id: u64, offset: usize, data: &[u8], time: Option<i64>) -> Result<()> {
         self.writable()?;
         let mut inode = self.inode(id)?;
@@ -360,7 +365,10 @@ impl<D: Device> Volume<D> {
             None
         };
         if let Some(mut v) = old.clone().filter(|_| inode.size <= INLINE_LIMIT) {
-            self.reserve(0, end.saturating_sub(size), end > size)?;
+            match end > size {
+                false => self.reserve(Needs::IN_PLACE)?,
+                true => self.reserve(Needs::ITEM)?,
+            }
             v.truncate(inode.size);
             v[offset..end].copy_from_slice(data);
             changes.push((inline, Some(v)));
@@ -379,12 +387,14 @@ impl<D: Device> Volume<D> {
             stay: false,
         };
         self.settle(id, start, last, &write)?;
-        match self.reserve(last - start + usize::from(head), 0, true) {
+        let first = if head { 0 } else { start };
+        let blocks = last - start + usize::from(head);
+        match self.reserve(Needs::data(id, first, last, blocks)) {
             Err(Error::Full) if old.is_none() => {
                 write.stay = true;
                 self.settle(id, start, last, &write)?;
                 let holes = self.holes(id, start, last)?;
-                self.reserve(holes, 0, holes != 0)?;
+                self.reserve(Needs::data(id, start, last, holes))?;
             }
             result => result?,
         }
@@ -524,8 +534,13 @@ impl<D: Device> Volume<D> {
         let mut changes = Vec::new();
         let inline = Key(id, INLINE, 0);
         if size <= INLINE_LIMIT {
-            // A block of data that moves into an item takes more of a node.
-            self.reserve(0, size, size > old)?;
+            // Data that moves from a block to an item takes more of a node
+            // than the extent did.
+            self.reserve(match size {
+                _ if size <= old && old <= INLINE_LIMIT => Needs::IN_PLACE,
+                0 => Needs::REMOVAL,
+                _ => Needs::ITEM,
+            })?;
             let mut bytes = vec![0; size];
             self.read(id, 0, &mut bytes)?;
             if old > INLINE_LIMIT {
@@ -533,7 +548,7 @@ impl<D: Device> Volume<D> {
             }
             changes.push((inline, Some(bytes)));
         } else if old <= INLINE_LIMIT {
-            self.reserve(1, 0, true)?;
+            self.reserve(Needs::data(id, 0, 1, 1))?;
             let mut bytes = vec![0; old];
             self.read(id, 0, &mut bytes)?;
             changes.push((inline, None));
@@ -553,7 +568,7 @@ impl<D: Device> Volume<D> {
                 };
                 self.settle(id, keep - 1, keep, &write)?;
             }
-            self.reserve(0, 0, false)?;
+            self.reserve(Needs::REMOVAL)?;
             self.unmap(id, keep, old.div_ceil(BLOCK), &mut changes)?;
             // PAGE updates the checksums of the retained slice.
             if part && self.extent(id, keep - 1)?.is_some() {
@@ -562,7 +577,7 @@ impl<D: Device> Volume<D> {
                 changes.push((Key(id, PAGE, keep as u64 - 1), Some(page)));
             }
         } else {
-            self.reserve(0, 0, false)?;
+            self.reserve(Needs::IN_PLACE)?;
         }
         inode.size = size;
         inode.mtime = self.now;
@@ -609,7 +624,16 @@ impl<D: Device> Volume<D> {
             };
             self.settle(id, from / BLOCK, from / BLOCK + 1, &write)?;
         }
-        self.reserve(0, 0, false)?;
+        // A hole inside an extent leaves two. Any other takes items away or
+        // shortens them.
+        let splits = first < last
+            && self
+                .extent(id, first)?
+                .is_some_and(|(key, e, pos)| pos != 0 && last < key.2 as usize + e.count());
+        self.reserve(match splits {
+            true => Needs::ITEM,
+            false => Needs::REMOVAL,
+        })?;
         // They go after the cut in the record, which copies the checksums of
         // what it leaves of an extent.
         let mut pages = Vec::new();
@@ -643,7 +667,7 @@ impl<D: Device> Volume<D> {
                 return Ok(());
             }
             start = stop;
-            self.reserve(0, 0, false)?;
+            self.reserve(Needs::REMOVAL)?;
         }
     }
 
