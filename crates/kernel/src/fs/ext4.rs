@@ -563,8 +563,12 @@ impl Shared {
     /// Commits unless the transaction `sequence` is durable already, as a
     /// commit that ran while this one waited may have made it; returns
     /// whether this call committed. `None` commits whatever runs, and as
-    /// often as it takes to free the orphans that nothing holds.
+    /// often as it takes to free the orphans that nothing holds. `EAGAIN`
+    /// for a caller that must not wait.
     fn commit_through(&self, sequence: Option<u32>) -> Result<bool, Errno> {
+        if !sched::may_wait() {
+            return Err(Errno::EAGAIN);
+        }
         let _one = self.committing.lock();
         if !self.fs.read().writable() {
             return Ok(false);
@@ -742,11 +746,16 @@ impl Shared {
         result
     }
 
-    /// Commits when the transaction nears what the journal holds. Called
-    /// with no lock held, after a change.
+    /// Commits when the transaction nears what the journal holds, or has the
+    /// flusher do it for a caller that must not wait. Called with no lock
+    /// held, after a change.
     fn after_change(&self) {
-        if self.fs.full() {
-            let _ = self.commit();
+        if !self.fs.full() {
+            return;
+        }
+        match sched::may_wait() {
+            true => drop(self.commit()),
+            false => self.kick(),
         }
     }
 
@@ -831,9 +840,6 @@ impl Shared {
         let first = attempt(&self.fs.read())?;
         if let Some(done) = first {
             return Ok(done);
-        }
-        if !sched::may_wait() {
-            return Err(Errno::EAGAIN);
         }
         self.commit_through(None)?;
         attempt(&self.fs.read())?.ok_or(Errno::ENOSPC)
@@ -1859,6 +1865,10 @@ impl Unsaved {
         self.dirty.contains(index) || self.writing.contains(index)
     }
 
+    fn is_empty(&self) -> bool {
+        self.dirty.is_empty() && self.writing.is_empty()
+    }
+
     fn any_in(&self, range: Range<u64>) -> bool {
         [&self.dirty, &self.writing]
             .iter()
@@ -2424,8 +2434,16 @@ impl Node {
 
     /// Starts writing the file back as [`Node::write_back`] does: gives
     /// the holes blocks and sends the dirty pages to the disk, without
-    /// waiting for them. `None` when the file had nothing to write.
+    /// waiting for them. `None` when the file had nothing to write, and
+    /// `EAGAIN` when it had for a caller that must not wait.
     fn start_write_back(&self) -> Result<Option<Writeback<'_>>, Errno> {
+        if !sched::may_wait() {
+            let clean = self.unsaved.lock().is_empty() && self.mtime.lock().is_none();
+            return match clean {
+                true => Ok(None),
+                false => Err(Errno::EAGAIN),
+            };
+        }
         let one = self.writeback.lock();
         let indexes = {
             let mut unsaved = self.unsaved.lock();
@@ -2509,29 +2527,30 @@ impl Node {
     }
 
     /// Ends a writeback that came to `result`, and returns it. What it took
-    /// is clean, or, when the disk was full, dirty again for a later try.
-    /// Any other failure is the next `fsync`'s to tell too.
+    /// is clean, or dirty again when a later try may do better, with more
+    /// room on the disk or in memory. Any other failure is the next
+    /// `fsync`'s to tell too.
     fn settle(&self, result: Result<(), Errno>, mtime: Option<ext4::Time>) -> Result<(), Errno> {
+        let again = matches!(result, Err(Errno::ENOSPC | Errno::ENOMEM));
         {
             let mut unsaved = self.unsaved.lock();
             let taken = core::mem::take(&mut unsaved.writing);
             WRITING.fetch_sub(taken.len(), Ordering::Relaxed);
-            let full = result == Err(Errno::ENOSPC);
-            if full {
+            if again {
                 let before = unsaved.dirty.len();
                 unsaved.dirty.union(&taken);
                 DIRTY.fetch_add(unsaved.dirty.len() - before, Ordering::Relaxed);
             }
             if let Some(blocks) = &mut unsaved.blocks {
                 let taken = core::mem::take(&mut blocks.writing);
-                if full {
+                if again {
                     blocks.dirty.union(&taken);
                 }
             }
         }
         match result {
             Ok(()) => {}
-            Err(Errno::ENOSPC) => {
+            Err(_) if again => {
                 let mut kept = self.mtime.lock();
                 *kept = kept.or(mtime);
             }
@@ -2539,6 +2558,28 @@ impl Node {
         }
         self.unlisted();
         result
+    }
+
+    /// Writes the file back and commits what `fsync`, or `fdatasync` with
+    /// `datasync`, needs of it, for [`Inode::fsync_told`].
+    fn sync_to_disk(&self, datasync: bool, told: &Told) -> Result<(), Errno> {
+        if self.raw.lock().file_type() != ext4::FileType::Regular {
+            return self.shared.commit();
+        }
+        let written = self.write_back();
+        if self.lost.tell(told) {
+            return Err(Errno::EIO);
+        }
+        written?;
+        let changed = match datasync {
+            true => &self.data_changed,
+            false => &self.changed,
+        };
+        let sequence = sequence_of(changed.load(Ordering::Acquire));
+        match self.shared.commit_through(sequence)? {
+            true => Ok(()),
+            false => self.shared.flush_data(),
+        }
     }
 
     /// Takes the file off the list of files to write back, unless it
@@ -3342,10 +3383,7 @@ impl Inode for Node {
             };
             self.changed(&fs, raw, false);
         }
-        // Whoever changes something next does it for one that cannot wait.
-        if sched::may_wait() {
-            self.shared.after_change();
-        }
+        self.shared.after_change();
     }
 
     fn statx_fields(&self, mask: u32, stat: &mut abi::Statx) {
@@ -3939,24 +3977,10 @@ impl Inode for Node {
         self.lost.told()
     }
 
+    /// Waits even for a write that must not, as on Linux: its data is in
+    /// the page cache by then, and only the disk is left to wait for.
     fn fsync_told(&self, datasync: bool, told: &Told) -> vfs::Result<()> {
-        if self.raw.lock().file_type() != ext4::FileType::Regular {
-            return self.shared.commit();
-        }
-        let written = self.write_back();
-        if self.lost.tell(told) {
-            return Err(Errno::EIO);
-        }
-        written?;
-        let changed = match datasync {
-            true => &self.data_changed,
-            false => &self.changed,
-        };
-        let sequence = sequence_of(changed.load(Ordering::Acquire));
-        match self.shared.commit_through(sequence)? {
-            true => Ok(()),
-            false => self.shared.flush_data(),
-        }
+        sched::patiently(|| self.sync_to_disk(datasync, told))
     }
 
     fn fallocate(&self, mode: FallocFlags, offset: u64, len: u64) -> vfs::Result<()> {
