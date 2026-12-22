@@ -61,7 +61,7 @@ impl Shared {
         if self.commits_waiting.load(Ordering::Relaxed) != 0 {
             sched::sleep(GIVE_WAY);
         }
-        let _one = self.committing.lock();
+        let _one = self.turn();
         let source = Source {
             device: self.device.clone(),
             discards: true,

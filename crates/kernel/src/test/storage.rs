@@ -32,6 +32,7 @@ use crate::{
     pci::Function,
     sched,
     sync::IrqSpinLock,
+    time,
     virtio_pci::{self, Transport},
 };
 
@@ -52,6 +53,7 @@ pub(super) const TESTS: &[Test] = &[
     ("ext4_failing_disk", ext4_failing_disk),
     ("ext4_read_only", ext4_read_only),
     ("ext4_read_write", ext4_read_write),
+    ("ext4_commit_under_way", ext4_commit_under_way),
     ("ext4_unlinked_while_open", ext4_unlinked_while_open),
     ("ext4_short_of_memory", ext4_short_of_memory),
     ("kernel_waits_for_memory", kernel_waits_for_memory),
@@ -1037,6 +1039,134 @@ fn ext4_read_write() -> TestResult {
         fs.lookup(&root, b"many").ok().flatten().is_none(),
         "a removed directory is still on disk",
     )
+}
+
+/// While the disk is busy with a commit that a full transaction started,
+/// changes go on, but only until the next transaction is full.
+fn ext4_commit_under_way() -> TestResult {
+    /// Without a journal a transaction takes 4096 blocks, and a directory
+    /// changes a block and a quarter: two transactions hold fewer than this.
+    const DIRS: usize = 7500;
+    const EACH: usize = 100;
+    const LONGEST: Duration = Duration::from_secs(20);
+    /// Keeps the writes it gets for itself while it is told to.
+    struct Slow {
+        ram: Arc<RamDisk>,
+        slow: AtomicBool,
+        kept: IrqSpinLock<Vec<Request>>,
+    }
+    impl Driver for Slow {
+        fn submit(&self, requests: Vec<Request>) {
+            let (kept, served) = requests
+                .into_iter()
+                .partition(|it| it.op != Op::Read && self.slow.load(Ordering::Acquire));
+            self.kept.lock().extend::<Vec<_>>(kept);
+            self.ram.submit(served);
+        }
+    }
+    /// Lets the disk go on however the test ends.
+    struct GoesOn(Arc<Slow>);
+    impl Drop for GoesOn {
+        fn drop(&mut self) {
+            self.0.slow.store(false, Ordering::Release);
+            let kept = core::mem::take(&mut *self.0.kept.lock());
+            self.0.ram.submit(kept);
+        }
+    }
+    let within = |what: &'static str, is_so: &dyn Fn() -> bool| {
+        let end = time::now() + LONGEST;
+        while !is_so() {
+            check(time::now() < end, what)?;
+            sched::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    };
+
+    let mut builder = Builder::new(Options {
+        block_size: 1024,
+        blocks: 16384,
+        inodes_per_group: 4096,
+        ..Options::default()
+    });
+    for i in 0..DIRS / EACH {
+        builder.dir(ROOT, format!("{i}").as_bytes(), DirFormat::Linear);
+    }
+    let image = builder.finish();
+    let size = image.len() as u64;
+    let ram = Arc::new(RamDisk {
+        bytes: IrqSpinLock::new(image),
+        limits: spin::Once::new(),
+        served: IrqSpinLock::new(Vec::new()),
+    });
+    let driver = Arc::new(Slow {
+        ram: ram.clone(),
+        slow: AtomicBool::new(false),
+        kept: IrqSpinLock::new(Vec::new()),
+    });
+    let (device, _) = ram_device_with(Vec::new(), size, |disk| {
+        disk.driver = crate::block::Backend::Hardware(driver.clone());
+    });
+    let fs = ext4fs::mount(device, String::from("ram"), false)
+        .map_err(|_| "the image did not mount read-write")?;
+
+    driver.slow.store(true, Ordering::Release);
+    let busy = GoesOn(driver.clone());
+    let made = Arc::new(AtomicUsize::new(0));
+    let maker = Join::new();
+    {
+        let (root, made) = (fs.root(), made.clone());
+        maker.spawn(move || {
+            for i in 0..DIRS / EACH {
+                let dir = root
+                    .lookup(format!("{i}").as_bytes())
+                    .map_err(|_| "a directory of the image is missing")?;
+                for j in 0..EACH {
+                    dir.create(
+                        format!("{j}").as_bytes(),
+                        new_node(vfs::NodeKind::Directory),
+                    )
+                    .map_err(|_| "mkdir failed")?;
+                    made.fetch_add(1, Ordering::Release);
+                    // As a program does that goes back to user space.
+                    sched::yield_now();
+                }
+            }
+            Ok(())
+        })?;
+    }
+    let so_far = || made.load(Ordering::Acquire);
+    within("a full transaction started no commit", &|| {
+        !driver.kept.lock().is_empty()
+    })?;
+    let before = so_far();
+    within("changes waited for the disk", &|| {
+        so_far() >= before + 5 * EACH
+    })?;
+    let last = AtomicUsize::new(before);
+    within("changes never stopped", &|| {
+        sched::sleep(Duration::from_millis(100));
+        last.swap(so_far(), Ordering::Relaxed) == so_far()
+    })?;
+    check(so_far() < DIRS, "a transaction grew past its limit")?;
+    drop(busy);
+    maker.wait(1)?;
+    fs.unmounted();
+    drop(fs);
+
+    let image = core::mem::take(&mut *ram.bytes.lock());
+    let fs = ext4::Filesystem::open(ImageSource(&image), ext4::Options { read_only: true })
+        .map_err(|_| "the image did not open after unmounting")?;
+    let root = fs.root().map_err(|_| "no root")?;
+    for i in 0..DIRS / EACH {
+        let entry = fs.lookup(&root, format!("{i}").as_bytes());
+        let entry = entry.ok().flatten().ok_or("a directory is missing")?;
+        let dir = fs.inode(entry.ino).map_err(|_| "no inode")?;
+        check(
+            usize::from(dir.links) == 2 + EACH,
+            "a directory made meanwhile is not on the disk",
+        )?;
+    }
+    Ok(())
 }
 
 /// A file unlinked while open keeps its data until the last reference

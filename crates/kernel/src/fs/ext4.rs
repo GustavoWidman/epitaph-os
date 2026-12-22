@@ -381,8 +381,17 @@ mod mounted {
             Space(self.space.load(Ordering::Acquire))
         }
 
+        /// Whether the transaction is as large as it may get.
         pub(super) fn full(&self) -> bool {
             self.pending.load(Ordering::Acquire) > self.limit.load(Ordering::Relaxed)
+        }
+
+        /// Whether the transaction is three quarters of the way there. A
+        /// commit that starts now has the last quarter as its time to write
+        /// the transaction before anyone waits.
+        pub(super) fn filling(&self) -> bool {
+            let limit = self.limit.load(Ordering::Relaxed);
+            self.pending.load(Ordering::Acquire) > limit - limit / 4
         }
     }
 
@@ -451,6 +460,9 @@ struct Shared {
     /// One commit, checkpoint or step of a trim on its way to the disk at a
     /// time.
     committing: Mutex<()>,
+    /// Those that found the transaction full. Woken when a commit took it
+    /// out, and when `committing` is free.
+    room: sched::WaitQueue,
     /// Whether the filesystem takes changes; see [`Shared::freeze`].
     freezing: freeze::Freezing,
     /// How many wait to commit, which a trim lets go first.
@@ -478,6 +490,8 @@ struct Shared {
     orphans: SpinLock<BTreeSet<u32>>,
     /// Wakes the flusher before its interval ends.
     kick: AtomicBool,
+    /// Has it commit what there is and write no file back.
+    filling: AtomicBool,
     /// Files the flusher writes back at once, without a commit.
     soon: SpinLock<BTreeSet<u32>>,
     flusher: sched::WaitQueue,
@@ -495,6 +509,20 @@ struct Shared {
     root_blocks: u64,
     resuid: AtomicU32,
     resgid: AtomicU32,
+}
+
+/// `committing`, held.
+struct Turn<'a> {
+    /// Some until it is dropped.
+    one: Option<MutexGuard<'a, ()>>,
+    room: &'a sched::WaitQueue,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.one = None;
+        self.room.wake_all();
+    }
 }
 
 impl Shared {
@@ -593,11 +621,27 @@ impl Shared {
     }
 
     /// Waits for `committing`, ahead of the next step of a trim.
-    fn turn_to_commit(&self) -> MutexGuard<'_, ()> {
+    fn turn_to_commit(&self) -> Turn<'_> {
         self.commits_waiting.fetch_add(1, Ordering::Relaxed);
-        let one = self.committing.lock();
+        let one = self.turn();
         self.commits_waiting.fetch_sub(1, Ordering::Relaxed);
         one
+    }
+
+    /// Waits for `committing`.
+    fn turn(&self) -> Turn<'_> {
+        Turn {
+            one: Some(self.committing.lock()),
+            room: &self.room,
+        }
+    }
+
+    /// [`Shared::turn`] if that needs no wait.
+    fn try_turn(&self) -> Option<Turn<'_>> {
+        Some(Turn {
+            one: Some(self.committing.try_lock()?),
+            room: &self.room,
+        })
     }
 
     /// [`Shared::commit_through`] for a caller that holds `committing`.
@@ -629,6 +673,7 @@ impl Shared {
         let Some(commit) = commit else {
             return Ok(false);
         };
+        self.room.wake_all();
         let data = self.data_writes.load(Ordering::Acquire);
         let written = commit.write(&self.source());
         self.fs
@@ -784,7 +829,7 @@ impl Shared {
         loop {
             self.write_out()?;
             {
-                let _one = self.committing.lock();
+                let _one = self.turn();
                 self.reap();
                 let mut fs = self.fs.write();
                 if !fs.writable() {
@@ -892,16 +937,47 @@ impl Shared {
         })
     }
 
-    /// Commits when the transaction nears what the journal holds, or has the
-    /// flusher do it for a caller that must not wait. Called with no lock
-    /// held, after a change.
+    /// Has the flusher commit once the transaction nears its limit, and
+    /// waits for room at the limit, unless the caller must not wait. Called
+    /// with no lock held, after a change.
     fn after_change(&self) {
-        if !self.fs.full() {
+        if !self.fs.filling() {
             return;
         }
-        match sched::may_wait() {
-            true => drop(self.commit()),
-            false => self.kick(),
+        match self.fs.full() && sched::may_wait() {
+            true => self.wait_for_room(),
+            false => {
+                if !self.filling.swap(true, Ordering::AcqRel) {
+                    self.flusher.wake_all();
+                }
+            }
+        }
+    }
+
+    /// Waits until a commit took the full transaction out, not until it is
+    /// on the disk, or commits if nobody does: the caller may be the flusher,
+    /// or the flusher busy with files. It waits longest while the
+    /// transaction before is still being written, or a checkpoint has to
+    /// make room in the log.
+    fn wait_for_room(&self) {
+        self.commits_waiting.fetch_add(1, Ordering::Relaxed);
+        let turn = self.room.wait_until(|| match self.fs.full() {
+            true => self.try_turn().map(Some),
+            false => Some(None),
+        });
+        self.commits_waiting.fetch_sub(1, Ordering::Relaxed);
+        if turn.is_some() && !self.read_only.load(Ordering::Relaxed) {
+            // An error is for the next change and the next `fsync` to tell.
+            let _ = self.commit_in_turn(None);
+        }
+    }
+
+    /// Commits for [`Shared::after_change`], unless that has been done.
+    fn commit_filling(&self) -> Result<(), Errno> {
+        let _one = self.turn_to_commit();
+        match self.fs.filling() {
+            true => self.commit_in_turn(None).map(drop),
+            false => Ok(()),
         }
     }
 
@@ -1352,35 +1428,51 @@ fn first_doomed(
 /// something changed, and whenever a writer kicks it. Between commits it
 /// writes back the files [`Shared::write_back_soon`] names.
 fn flusher(shared: Arc<Shared>) {
+    /// What it was woken for.
+    enum Work {
+        Everything,
+        Transaction,
+        Files,
+    }
     let mut deadline = time::now() + COMMIT_INTERVAL;
     loop {
-        let commit = shared
+        let work = shared
             .flusher
             .wait_until_deadline(Some(deadline), || {
                 if shared.kick.swap(false, Ordering::AcqRel) || shared.stop.load(Ordering::Acquire)
                 {
-                    return Some(true);
+                    return Some(Work::Everything);
                 }
-                (!shared.soon.lock().is_empty()).then_some(false)
+                if shared.filling.swap(false, Ordering::AcqRel) {
+                    return Some(Work::Transaction);
+                }
+                (!shared.soon.lock().is_empty()).then_some(Work::Files)
             })
-            .unwrap_or(true);
+            .filter(|_| time::now() < deadline)
+            .unwrap_or(Work::Everything);
         if shared.stop.load(Ordering::Acquire) {
             return;
         }
-        let soon = core::mem::take(&mut *shared.soon.lock());
-        let commit = commit || time::now() >= deadline;
-        if commit {
-            deadline = time::now() + COMMIT_INTERVAL;
-        }
-        if shared.read_only.load(Ordering::Relaxed) {
-            continue;
-        }
-        if !commit {
-            // An error is the file's next `fsync`'s to tell.
-            let _ = shared.write_back_files(&Vec::from_iter(soon));
-            continue;
-        }
-        if let Err(err) = shared.sync() {
+        let read_only = shared.read_only.load(Ordering::Relaxed);
+        let committed = match work {
+            Work::Files => {
+                let soon = core::mem::take(&mut *shared.soon.lock());
+                if read_only {
+                    continue;
+                }
+                // An error is the file's next `fsync`'s to tell.
+                let _ = shared.write_back_files(&Vec::from_iter(soon));
+                continue;
+            }
+            Work::Transaction if read_only => continue,
+            Work::Transaction => shared.commit_filling(),
+            Work::Everything => {
+                shared.soon.lock().clear();
+                deadline = time::now() + COMMIT_INTERVAL;
+                shared.sync()
+            }
+        };
+        if let Err(err) = committed {
             log!(
                 Error,
                 "Epitaph ext4: commit on {} failed: {err:?}",
@@ -1712,6 +1804,7 @@ fn start(
         read_only: AtomicBool::new(read_only),
         lost: WriteErrors::default(),
         committing: Mutex::new(()),
+        room: sched::WaitQueue::new(),
         freezing: freeze::Freezing::new(),
         commits_waiting: AtomicUsize::new(0),
         discard: AtomicBool::new(false),
@@ -1722,6 +1815,7 @@ fn start(
         reserved: AtomicU64::new(0),
         orphans: SpinLock::new(BTreeSet::new()),
         kick: AtomicBool::new(false),
+        filling: AtomicBool::new(false),
         soon: SpinLock::new(BTreeSet::new()),
         flusher: sched::WaitQueue::new(),
         waves: sched::WaitQueue::new(),

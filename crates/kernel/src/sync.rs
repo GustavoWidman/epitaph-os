@@ -664,6 +664,14 @@ impl<T> Mutex<T> {
         });
         MutexGuard { lock: self }
     }
+
+    /// Takes the lock if that needs no wait.
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
+        self.locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+            .then(|| MutexGuard { lock: self })
+    }
 }
 
 pub struct MutexGuard<'a, T> {
