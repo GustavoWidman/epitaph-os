@@ -1,10 +1,108 @@
 //! What `systemctl` makes of its command line.
 
 use unit::manager::Request;
-use unit::systemctl::{self, Call};
+use unit::systemctl::{self, lacks, now, reloads, Call};
 
 fn words(line: &str) -> Vec<String> {
     line.split_whitespace().map(str::to_string).collect()
+}
+
+#[test]
+fn only_verbs_and_options_without_an_answer_here_are_left() {
+    for line in [
+        "list-unit-files",
+        "--type=service list-unit-files nginx*",
+        "enable nginx.service",
+        "is-enabled a",
+        "list-timers --all",
+        "kill --signal=HUP a",
+        "start --wait a",
+        "-o json list-units",
+    ] {
+        assert!(lacks(&words(line)), "{line}");
+    }
+    for line in [
+        "start a",
+        "-i reboot",
+        "status a --no-pager",
+        "show a -p Id",
+        "start",
+        "show a -p",
+        "start a/b",
+    ] {
+        assert!(!lacks(&words(line)), "{line}");
+    }
+}
+
+#[test]
+fn now_is_the_change_of_the_files_and_then_a_job() {
+    let split = |line: &str| now(&words(line));
+    for (line, files, job) in [
+        ("enable --now a b", "enable a b", "start a b"),
+        ("--now reenable a", "reenable a", "start a"),
+        ("disable --now -q a", "disable -q a", "stop a -q"),
+        (
+            "mask --now --runtime --no-block a",
+            "mask --runtime --no-block a",
+            "stop a --no-block",
+        ),
+        (
+            "enable --now /etc/x/a.service b@.service c@d.service",
+            "enable /etc/x/a.service b@.service c@d.service",
+            "start a.service c@d.service",
+        ),
+    ] {
+        assert_eq!(split(line), Some((words(files), words(job))), "{line}");
+    }
+    for line in [
+        "enable a",
+        "start --now a",
+        "enable --now --global a",
+        "enable --now --root=/mnt a",
+        "enable --now --image=/x a",
+    ] {
+        assert_eq!(split(line), None, "{line}");
+    }
+}
+
+#[test]
+fn a_change_of_unit_files_is_followed_by_a_reload() {
+    for line in [
+        "enable a",
+        "--now disable a",
+        "reenable a",
+        "preset a",
+        "preset-all",
+        "--runtime mask a",
+        "unmask a",
+        "link /etc/a.service",
+        "revert a",
+        "add-wants b.target a",
+        "add-requires b.target a",
+        "set-default b.target",
+        "edit a",
+        "--preset-mode full -qt service enable a",
+    ] {
+        assert!(reloads(&words(line)), "{line}");
+    }
+    for line in [
+        "start enable",
+        "-t mask list-unit-files",
+        "-qt mask list-unit-files",
+        "--state enabled list-unit-files",
+        "is-enabled a",
+        "list-unit-files",
+        "enable --no-reload a",
+        "enable --global a",
+        "enable --root=/mnt a",
+        "enable --root /mnt a",
+        "enable --image=/x a",
+        "daemon-reload",
+    ] {
+        assert!(!reloads(&words(line)), "{line}");
+    }
+    let split = now(&words("--preset-mode full enable --now a"));
+    assert_eq!(split.map(|(_, job)| job), Some(words("start a")));
 }
 
 #[test]

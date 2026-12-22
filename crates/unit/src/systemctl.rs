@@ -155,6 +155,121 @@ pub fn other_manager(arguments: &[String]) -> bool {
     false
 }
 
+const UNKNOWN_VERB: &str = "Unknown command verb";
+const UNKNOWN_OPTION: &str = "unrecognized option";
+
+/// Whether the command line has a verb or an option the manager does not
+/// answer itself. systemd's `systemctl` does, on the unit files or over the
+/// manager's D-Bus socket.
+pub fn lacks(arguments: &[String]) -> bool {
+    parse(arguments).is_err_and(|problem| {
+        problem.starts_with(UNKNOWN_VERB) || problem.starts_with(UNKNOWN_OPTION)
+    })
+}
+
+/// The words that are neither options nor their values, the verb first.
+fn words(arguments: &[String]) -> impl Iterator<Item = &str> {
+    const VALUED: [&str; 14] = [
+        "--type",
+        "--state",
+        "--property",
+        "--output",
+        "--lines",
+        "--signal",
+        "--kill-whom",
+        "--job-mode",
+        "--root",
+        "--image",
+        "--preset-mode",
+        "--what",
+        "--message",
+        "--drop-in",
+    ];
+    let mut rest = arguments.iter().map(String::as_str);
+    std::iter::from_fn(move || loop {
+        let argument = rest.next()?;
+        if !argument.starts_with('-') {
+            return Some(argument);
+        }
+        let takes_next = match argument.strip_prefix("--") {
+            Some(_) => VALUED.contains(&argument),
+            // The last of `-qt` takes what follows, `-tservice` has it.
+            None => argument[1..]
+                .find(['t', 'p', 'P', 'o', 'n', 's'])
+                .is_some_and(|at| at + 2 == argument.len()),
+        };
+        if takes_next {
+            rest.next();
+        }
+    })
+}
+
+/// Whether systemd's `systemctl` has the manager read the unit files again
+/// once it has done this. Working on the files itself it leaves that out.
+pub fn reloads(arguments: &[String]) -> bool {
+    let elsewhere = |argument: &String| {
+        argument == "--global" || argument.starts_with("--root") || argument.starts_with("--image")
+    };
+    let kept = |argument: &String| argument == "--no-reload" || elsewhere(argument);
+    !arguments.iter().any(kept)
+        && matches!(
+            words(arguments).next(),
+            Some(
+                "enable"
+                    | "disable"
+                    | "reenable"
+                    | "preset"
+                    | "preset-all"
+                    | "mask"
+                    | "unmask"
+                    | "link"
+                    | "revert"
+                    | "add-wants"
+                    | "add-requires"
+                    | "set-default"
+                    | "edit"
+            )
+        )
+}
+
+/// `enable --now` and its like: the command line without `--now` for
+/// systemd's client, which changes the unit files, and then what to ask the
+/// manager. There is no systemd for the client to ask.
+pub fn now(arguments: &[String]) -> Option<(Vec<String>, Vec<String>)> {
+    let elsewhere = |argument: &String| {
+        argument == "--global" || argument.starts_with("--root") || argument.starts_with("--image")
+    };
+    if !arguments.iter().any(|argument| argument == "--now") || arguments.iter().any(elsewhere) {
+        return None;
+    }
+    let files: Vec<String> = arguments
+        .iter()
+        .filter(|argument| *argument != "--now")
+        .cloned()
+        .collect();
+    let mut words = words(&files);
+    let verb = match words.next()? {
+        "enable" | "reenable" => "start",
+        "disable" | "mask" => "stop",
+        _ => return None,
+    };
+    // A unit may be named by the file it is linked from, and a template has
+    // nothing to start.
+    let units = words
+        .map(|unit| unit.rsplit('/').next().unwrap_or(unit))
+        .filter(|unit| !unit.contains("@."));
+    let flags = files
+        .iter()
+        .filter(|argument| matches!(argument.as_str(), "--no-block" | "-q" | "--quiet"));
+    let job: Vec<String> = [verb]
+        .into_iter()
+        .chain(units)
+        .map(str::to_string)
+        .chain(flags.cloned())
+        .collect();
+    Some((files, job))
+}
+
 /// Reads the arguments of `systemctl`, without its own name.
 pub fn parse(arguments: &[String]) -> Result<Call, String> {
     let (options, words) = options(arguments)?;
@@ -232,7 +347,7 @@ pub fn parse(arguments: &[String]) -> Result<Call, String> {
         "is-active" => query(QueryKind::IsActive),
         "is-failed" => query(QueryKind::IsFailed),
         "is-system-running" => query(QueryKind::IsSystemRunning),
-        _ => return Err(format!("Unknown command verb '{verb}'.")),
+        _ => return Err(format!("{UNKNOWN_VERB} '{verb}'.")),
     })
 }
 
@@ -308,8 +423,8 @@ fn options(arguments: &[String]) -> Result<(Options, Vec<String>), String> {
                 }
                 // These ask for what is done anyway.
                 "-l" | "--full" | "--no-pager" | "--system" | "--no-ask-password" | "-r"
-                | "--recursive" | "--no-wall" | "--no-warn" => {}
-                _ => return Err(format!("unrecognized option '{flag}'")),
+                | "--recursive" | "--no-wall" | "--no-warn" | "-i" => {}
+                _ => return Err(format!("{UNKNOWN_OPTION} '{flag}'")),
             }
         }
     }
