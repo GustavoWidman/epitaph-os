@@ -17,10 +17,11 @@ use crate::{
         cputime::CpuClock,
         current,
         signal::{self, Restart, Resume},
+        slack,
     },
     time::{
         self,
-        wall::{self, Deadline},
+        wall::{self, Deadline, End},
         Instant,
     },
     uaccess,
@@ -232,19 +233,23 @@ pub fn clock_nanosleep(id: i32, flags: u32, request: u64, remaining: u64) -> Res
         return sleep(time::now() + request, remaining);
     }
     // An absolute sleep restarts as it was, with the same end.
-    signal::sleep(clock.deadline(request), Restart::NoHandler)?;
+    let end = clock.deadline(request).within(slack::own());
+    signal::sleep(end, Restart::NoHandler)?;
     Ok(0)
 }
 
 /// A relative sleep until `deadline`. A signal with a handler ends it with
 /// `EINTR` and the time left in `remaining`; one without, such as a stop
-/// and continue, resumes it through `restart_syscall` with the same end.
+/// and continue, resumes it through `restart_syscall` with the same end. Both
+/// count from the latest end that the thread's slack allows, as on Linux.
 fn sleep(deadline: Instant, remaining: u64) -> Result {
-    match sleep_until(deadline) {
+    let slack = slack::own();
+    let until = deadline + slack;
+    match sleep_until(Deadline::At(deadline).within(slack), until) {
         Ok(()) => Ok(0),
         Err(errno) => {
             if remaining != 0 {
-                let left = deadline.saturating_duration_since(time::now());
+                let left = until.saturating_duration_since(time::now());
                 uaccess::write(remaining, &timespec(left))?;
             }
             Err(errno)
@@ -252,11 +257,9 @@ fn sleep(deadline: Instant, remaining: u64) -> Result {
     }
 }
 
-fn sleep_until(until: Instant) -> Result<()> {
-    signal::sleep(
-        Deadline::At(until),
-        Restart::Resume(Resume::Sleep { until }),
-    )
+/// Sleeps until `end`, or until `until` if a stop interrupts it.
+fn sleep_until(end: End, until: Instant) -> Result<()> {
+    signal::sleep(end, Restart::Resume(Resume::Sleep { until }))
 }
 
 /// `restart_syscall`: goes on with the call that a signal without a handler
@@ -264,7 +267,7 @@ fn sleep_until(until: Instant) -> Result<()> {
 pub fn restart_syscall() -> Result {
     match current().thread().take_resume() {
         None => Err(Errno::EINTR),
-        Some(Resume::Sleep { until }) => sleep_until(until).map(|()| 0),
+        Some(Resume::Sleep { until }) => sleep_until(Deadline::At(until).into(), until).map(|()| 0),
         Some(Resume::Poll { fds, count, until }) => poll::poll_until(fds, count, Some(until)),
         Some(Resume::Futex {
             address,

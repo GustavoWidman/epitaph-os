@@ -1,10 +1,38 @@
-//! How late a thread lets its timers be. It is kept and passed on as Linux
-//! does; timers here fire as soon as they are due, which any slack allows.
+//! How late a thread lets the ends of its sleeps be, so that one interrupt
+//! serves several of them. A thread of a real-time policy has no slack.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+
+use super::current;
+use crate::time::{self, Instant};
 
 /// What Linux gives the first process, in nanoseconds.
 const DEFAULT: u64 = 50_000;
+/// The most that the length of a wait for files adds.
+const MOST: Duration = Duration::from_millis(100);
+
+/// The slack of the calling thread's sleeps.
+pub fn own() -> Duration {
+    Duration::from_nanos(current().thread().timer_slack.get())
+}
+
+/// That of its waits for files until `deadline`: a thousandth of the time
+/// left if that is more, and five times as much for a nice thread.
+pub fn of_poll(deadline: Option<Instant>) -> Duration {
+    let own = own();
+    let Some(deadline) = deadline.filter(|_| !own.is_zero()) else {
+        return own;
+    };
+    let left = deadline.saturating_duration_since(time::now());
+    let part = match current().task().nice() > 0 {
+        true => 200,
+        false => 1000,
+    };
+    own.max((left / part).min(MOST))
+}
 
 pub struct TimerSlack {
     slack: AtomicU64,
@@ -13,7 +41,7 @@ pub struct TimerSlack {
 }
 
 impl TimerSlack {
-    pub fn new() -> TimerSlack {
+    pub(super) fn new() -> TimerSlack {
         TimerSlack {
             slack: AtomicU64::new(DEFAULT),
             first: AtomicU64::new(DEFAULT),
@@ -31,6 +59,15 @@ impl TimerSlack {
             slack => slack,
         };
         self.slack.store(slack, Ordering::Relaxed);
+    }
+
+    /// Follows a change of the thread's policy.
+    pub fn follow(&self, is_realtime: bool) {
+        if is_realtime {
+            self.slack.store(0, Ordering::Relaxed);
+        } else if self.get() == 0 {
+            self.set(0);
+        }
     }
 
     /// Begins with the slack of the thread that makes this one.

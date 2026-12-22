@@ -1,5 +1,8 @@
 use alloc::{collections::VecDeque, sync::Arc};
-use core::sync::atomic::{fence, AtomicUsize, Ordering};
+use core::{
+    sync::atomic::{fence, AtomicUsize, Ordering},
+    time::Duration,
+};
 
 use super::{cancel_block, current, prepare_to_block, schedule, wake, Sleeper, Task};
 use crate::{
@@ -52,6 +55,17 @@ impl WaitQueue {
     pub fn wait_until_deadline<T>(
         &self,
         deadline: Option<Instant>,
+        condition: impl FnMut() -> Option<T>,
+    ) -> Option<T> {
+        self.wait_within(deadline, Duration::ZERO, condition)
+    }
+
+    /// `wait_until_deadline` for a wait that may end up to `slack` later, as
+    /// [`super::sleep_within`] does.
+    pub fn wait_within<T>(
+        &self,
+        deadline: Option<Instant>,
+        slack: Duration,
         mut condition: impl FnMut() -> Option<T>,
     ) -> Option<T> {
         let Some(deadline) = deadline else {
@@ -66,7 +80,7 @@ impl WaitQueue {
                 return None;
             }
             self.enqueue(&task);
-            let sleeper = Sleeper::add(&task, deadline);
+            let sleeper = Sleeper::add(&task, deadline, slack);
             if let Some(value) = condition() {
                 self.remove(&task);
                 sleeper.remove();

@@ -28,7 +28,7 @@ pub mod pid;
 pub mod rseq;
 pub mod seccomp;
 pub mod signal;
-mod slack;
+pub mod slack;
 pub mod timers;
 pub mod trace;
 pub mod translation;

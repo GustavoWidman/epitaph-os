@@ -16,10 +16,10 @@ use crate::{
     process::{
         current, persona,
         signal::{self, Restart, Resume},
-        with_files, work,
+        slack, with_files, work,
     },
     sched, time,
-    time::Instant,
+    time::{wall::Deadline, Instant},
     uaccess,
 };
 
@@ -70,7 +70,8 @@ fn wait(targets: &mut [Target], deadline: Option<Instant>, restart: Restart) -> 
             Some(head)
         })
         .collect();
-    let result = work::through(|| poll::block(deadline, Some(restart), || scan(targets)));
+    let end = Deadline::from(deadline).within(slack::of_poll(deadline));
+    let result = work::through(|| poll::block_until(end, Some(restart), || scan(targets)));
     for head in &heads {
         head.unwatch(&watcher);
     }

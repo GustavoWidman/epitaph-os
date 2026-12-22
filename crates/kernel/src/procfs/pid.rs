@@ -1,7 +1,12 @@
 //! `/proc/<pid>`: one directory per process.
 
 use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
-use core::{fmt::Write, ops::Range, sync::atomic::Ordering};
+use core::{
+    fmt::Write,
+    num::{IntErrorKind, ParseIntError},
+    ops::Range,
+    sync::atomic::Ordering,
+};
 
 use abi::{Errno, OpenFlags, Signal};
 use cred::{Capability, Cred, Extent, IdKind, UserNs};
@@ -62,6 +67,7 @@ pub(super) enum File {
     ThreadStat,
     TimensOffsets,
     Timers,
+    TimerSlack,
     UidMap,
     Wchan,
 }
@@ -128,6 +134,7 @@ const ENTRIES: &[(&str, Kind)] = &[
     ("task", Kind::Tasks),
     ("timens_offsets", Kind::File(File::TimensOffsets)),
     ("timers", Kind::File(File::Timers)),
+    ("timerslack_ns", Kind::File(File::TimerSlack)),
     ("uid_map", Kind::File(File::UidMap)),
     ("wchan", Kind::File(File::Wchan)),
 ];
@@ -143,10 +150,10 @@ const THREAD_ENTRIES: &[(&str, Kind)] = &[
 impl Kind {
     /// Whether only a process has the entry, and no thread alone.
     fn is_of_process(self) -> bool {
-        use File::{CoreFilter, Mountstats, TimensOffsets, Timers};
+        use File::{CoreFilter, Mountstats, TimensOffsets, TimerSlack, Timers};
         matches!(
             self,
-            Kind::Tasks | Kind::File(CoreFilter | Mountstats | Timers | TimensOffsets)
+            Kind::Tasks | Kind::File(CoreFilter | Mountstats | TimerSlack | Timers | TimensOffsets)
         )
     }
 }
@@ -290,6 +297,7 @@ pub(super) fn permissions(file: File) -> u32 {
         | File::Stack
         | File::Syscall
         | File::ThreadIo => 0o400,
+        File::TimerSlack => 0o666,
         file if writable(file) => 0o644,
         _ => 0o444,
     }
@@ -580,6 +588,10 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs, opener: &Cred) -> Result<
         File::Status => status(pid, view, &opener.user_ns),
         File::TimensOffsets => Ok(time_for_children(pid)?.offsets().into_bytes()),
         File::Timers => Ok(process(pid)?.show_timers().into_bytes()),
+        File::TimerSlack => with_slack(pid, |task| {
+            let slack = task.user().map_or(0, |thread| thread.timer_slack.get());
+            Ok(format!("{slack}\n").into_bytes())
+        }),
     }
 }
 
@@ -595,6 +607,7 @@ pub(super) fn writable(file: File) -> bool {
             | File::GidMap
             | File::Setgroups
             | File::TimensOffsets
+            | File::TimerSlack
     )
 }
 
@@ -612,6 +625,17 @@ fn id_map(pid: Pid, kind: IdKind, reader: &UserNs) -> Result<String> {
         let _ = writeln!(out, "{inside:>10} {outside:>10} {count:>10}");
     }
     Ok(out)
+}
+
+/// Lets `f` at a process whose first thread the caller is, or whose user
+/// namespace it may set priorities in.
+fn with_slack<R>(pid: Pid, f: impl FnOnce(&Task) -> Result<R>) -> Result<R> {
+    with_task(pid, |process, task| {
+        if !Arc::ptr_eq(task, current().task()) {
+            process::cred().require_in(&process.cred().user_ns, Capability::SysNice)?;
+        }
+        f(task)
+    })
 }
 
 /// Who writes to a file, and where.
@@ -667,6 +691,18 @@ pub(super) fn write(pid: Pid, file: File, data: &[u8], writing: Writing) -> Resu
             thread.set_comm(data);
             Ok(())
         }),
+        File::TimerSlack => {
+            let slack = unsigned(data)?;
+            with_slack(pid, |task| {
+                if let Some(thread) = task.user() {
+                    thread.timer_slack.set(slack);
+                    thread
+                        .timer_slack
+                        .follow(task.scheduling().policy.is_realtime());
+                }
+                Ok(())
+            })
+        }
         File::CoreFilter => {
             let filter = Filter::parse(data).ok_or(Errno::EINVAL)?;
             let mm = process(pid)?.memory().ok_or(Errno::ESRCH)?;
@@ -686,15 +722,19 @@ pub(super) fn write(pid: Pid, file: File, data: &[u8], writing: Writing) -> Resu
 /// Linux's `kstrtou32_from_user` copies room for a sign, 32 binary
 /// digits and a newline. For loginuid it takes the digits in decimal.
 fn loginuid(data: &[u8]) -> Result<u32> {
-    let data = &data[..data.len().min(34)];
+    let number = unsigned(&data[..data.len().min(34)])?;
+    u32::try_from(number).map_err(|_| Errno::ERANGE)
+}
+
+/// A decimal number as `kstrtoull` reads it.
+fn unsigned(data: &[u8]) -> Result<u64> {
     let data = data.split(|&byte| byte == 0).next().unwrap_or_default();
     let data = data.strip_suffix(b"\n").unwrap_or(data);
     let text = core::str::from_utf8(data).map_err(|_| Errno::EINVAL)?;
-    let number = text.parse::<u64>().map_err(|err| match err.kind() {
-        core::num::IntErrorKind::PosOverflow => Errno::ERANGE,
+    text.parse().map_err(|err: ParseIntError| match err.kind() {
+        IntErrorKind::PosOverflow => Errno::ERANGE,
         _ => Errno::EINVAL,
-    })?;
-    u32::try_from(number).map_err(|_| Errno::ERANGE)
+    })
 }
 
 /// Reads the arguments of `pid` at `offset`. A process that ends has none.

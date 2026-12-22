@@ -24,7 +24,7 @@ use crate::{
     process::{
         self,
         signal::{self, Restart},
-        Mm,
+        slack, Mm,
     },
     sched::{self, Task},
     sync::IrqSpinLock,
@@ -174,7 +174,9 @@ pub fn wait(
         bitset,
         Sleeper::Task(sched::current()),
     )?;
-    wall::sleep_until_woken(deadline, || !ticket.is_queued() || signal::pending());
+    wall::sleep_until_woken(deadline.within(slack::own()), || {
+        !ticket.is_queued() || signal::pending()
+    });
     if !dequeue(&ticket) {
         Ok(0)
     } else if signal::pending() {
@@ -214,7 +216,7 @@ pub fn wait_any(words: &[Wanted], deadline: Deadline) -> Result<u64, Errno> {
             Err(error) => return leave(&tickets).ok_or(error),
         }
     }
-    wall::sleep_until_woken(deadline, || {
+    wall::sleep_until_woken(deadline.within(slack::own()), || {
         tickets.iter().any(|ticket| !ticket.is_queued()) || signal::pending()
     });
     match leave(&tickets) {
