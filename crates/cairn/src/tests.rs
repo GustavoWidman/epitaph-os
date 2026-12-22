@@ -154,6 +154,7 @@ impl<D: Device> Volume<D> {
     /// that look at the volume themselves.
     pub(super) fn calm(&mut self) {
         if drops() {
+            assert!(self.tree.counts());
             // One that cannot be read stays away.
             let _ = self.load_all();
         }

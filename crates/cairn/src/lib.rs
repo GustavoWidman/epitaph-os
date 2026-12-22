@@ -343,14 +343,6 @@ impl Promise {
         self.rows.saturating_add(blocks)
     }
 
-    /// How much memory the items take that it becomes. A row can be a whole
-    /// file that is an item, or else has an extent for each block at most.
-    fn memory(self) -> usize {
-        let extent = tree::memory(data::EXTENT_ITEM - tree::ITEM_HEADER);
-        let rows = self.rows.saturating_mul(tree::memory(BLOCK));
-        rows.saturating_add(self.blocks.saturating_mul(extent))
-    }
-
     /// Both together.
     pub fn and(self, other: Self) -> Self {
         Self {
@@ -512,9 +504,10 @@ pub struct Volume<D> {
     /// What the caller has promised to store and has not yet. Changes that
     /// need its room fail with [`Error::Full`].
     pub promised: Promise,
-    /// How much memory the tree may take, which stays in memory as a whole.
-    /// Changes that make it larger fail with [`Error::Full`] beyond that. One
-    /// that others were promised never does.
+    /// How much memory the index of the tree may take, which has a little for
+    /// each leaf and stays in memory as a whole. Changes that make it larger
+    /// fail with [`Error::Full`] beyond that. One that others were promised
+    /// never does.
     pub most_memory: usize,
     /// The time of the changes to come, in nanoseconds since 1970.
     pub now: i64,
@@ -601,7 +594,7 @@ impl<D: Device> Volume<D> {
 
     /// Bytes that stay in memory until the next checkpoint.
     pub fn held(&self) -> usize {
-        self.pages.len() * BLOCK + self.pending.items.len()
+        self.pages.len() * BLOCK + self.pending.items.len() + self.memory() - self.clean()
     }
 
     /// A count that grows with each block a file gets and shrinks with each
@@ -661,7 +654,7 @@ impl<D: Device> Volume<D> {
         Self::mount_within(disk, usize::MAX)
     }
 
-    /// Mounts a volume whose tree takes no more memory than
+    /// Mounts a volume whose index takes no more memory than
     /// [`most_memory`](Self::most_memory), or fails with [`Error::Memory`].
     pub fn mount_within(mut disk: D, most_memory: usize) -> Result<Self> {
         let (slot, is_double, header) = Self::superblock(&mut disk)?;
@@ -822,13 +815,32 @@ impl<D: Device> Volume<D> {
         }
     }
 
-    /// About how much memory the tree takes.
+    /// About how much memory the leaves of the tree take that are there now.
     pub fn memory(&self) -> usize {
         self.tree.memory()
     }
 
+    /// How much of it [`drop_clean`](Self::drop_clean) can give back.
+    pub fn clean(&self) -> usize {
+        self.tree.clean()
+    }
+
+    /// About how much memory the index takes, which has every leaf.
+    pub fn index(&self) -> usize {
+        self.tree.index()
+    }
+
+    /// Lets go of leaves of the tree that the disk has too, first of those
+    /// that nobody used for longest, until they gave back `want` bytes.
+    /// Returns how many they did. Whoever needs one of them reads it again.
+    /// Allocates nothing.
+    pub fn drop_clean(&mut self, want: usize) -> usize {
+        self.tree.drop_clean(want)
+    }
+
     fn has_memory(&self, promised: Promise) -> bool {
-        self.memory().saturating_add(promised.memory()) <= self.most_memory
+        let more = Tree::index_of(promised.leaves());
+        self.index().saturating_add(more) <= self.most_memory
     }
 
     /// The places for nodes that a change with these `needs` keeps, if there

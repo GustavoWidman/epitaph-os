@@ -263,7 +263,10 @@ In the kernel, `ktest::cairn` mounts volumes from a disk in memory that keeps
 what a flush made durable apart from what was only written, fails writes on
 request and has bits flipped under it. Each test reads the disk back with the
 crate alone. That disk also wipes what it is told to discard, and can take its
-time with it while files are written to a nearly full volume. The `cairn` boot runs a system on a volume, and the crash tests
+time with it while files are written to a nearly full volume. One test has a
+tree four times as large as its leaves may be, whose leaves go while files are
+read and written; it prints how often a reader had to keep the volume for itself
+to get what it needs. The `cairn` boot runs a system on a volume, and the crash tests
 named `crash::epitaph-epitaph::cairn::<workload>-<n>` cut its power. There
 `cairn-check` must find no fault before recovery, but for a record at the end
 of the log that is not whole, and none at all after it.
