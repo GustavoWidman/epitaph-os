@@ -1356,6 +1356,7 @@ fn meminfo() -> String {
     let shared = memory::in_use(Kind::Shared);
     let buffers: usize = block::devices().iter().map(|disk| disk.cache.len()).sum();
     let slabs = tally::pages(Use::Slabs);
+    let reclaimable = caches::reclaimable_pages() as u64;
     // The fixed block of each online CPU occupies whole pages of the heap.
     // Its interrupt stack has its own allocation under KernelStack.
     let per_cpu = size_of::<percpu::PerCpu>().div_ceil(mm::PAGE_SIZE);
@@ -1375,9 +1376,9 @@ fn meminfo() -> String {
         ("Writeback", pages(caches::writeback_pages() as u64)),
         ("AnonPages", pages(memory::in_use(Kind::Private))),
         ("Shmem", pages(shared)),
-        ("KReclaimable", 0),
-        ("Slab", pages(slabs)),
-        ("SReclaimable", 0),
+        ("KReclaimable", pages(reclaimable)),
+        ("Slab", pages(slabs + reclaimable)),
+        ("SReclaimable", pages(reclaimable)),
         ("SUnreclaim", pages(slabs)),
         ("KernelStack", pages(tally::pages(Use::Stacks))),
         ("PageTables", pages(tally::pages(Use::Tables))),
@@ -1391,7 +1392,10 @@ fn meminfo() -> String {
             "VmallocTotal",
             kib(mm::SCATTERED_END - mm::KERNEL_DYNAMIC_START),
         ),
-        ("VmallocUsed", pages(tally::pages(Use::Buffers))),
+        (
+            "VmallocUsed",
+            pages(tally::pages(Use::Buffers).saturating_sub(reclaimable)),
+        ),
         ("VmallocChunk", 0),
         ("Percpu", pages((per_cpu * percpu::all().count()) as u64)),
         // There is no reserved contiguous memory area.

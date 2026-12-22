@@ -175,6 +175,12 @@ pub fn reclaim_of(account: Option<&Account>, want: usize) -> usize {
     )
 }
 
+/// How many pages filesystems keep of what they have on their disks besides
+/// files, and could give back.
+pub fn reclaimable_pages() -> usize {
+    cairn::reclaimable() / PAGE_SIZE
+}
+
 /// Forgets about `want` pages' worth of inodes that nothing holds, then of
 /// what the filesystems know of their disks, and returns how many pages that
 /// may free.
