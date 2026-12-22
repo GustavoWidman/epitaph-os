@@ -46,6 +46,7 @@ pub(super) const TESTS: &[Test] = &[
     ("refused_cuts", refused_cuts),
     ("mounted_during_an_unmount", mounted_during_an_unmount),
     ("changed_after_a_remount", changed_after_a_remount),
+    ("synced_during_a_remount", synced_during_a_remount),
     ("bad_data", bad_data),
     ("short_of_memory", cairn_short_of_memory),
 ];
@@ -1162,6 +1163,37 @@ fn changed_after_a_remount() -> TestResult {
         contents(&mut volume, &[b"cut"])? == data,
         "a file differs on the disk",
     )
+}
+
+/// Who asks for everything to be durable while the volume becomes read-only
+/// waits for its last checkpoint.
+fn synced_during_a_remount() -> TestResult {
+    let (fs, disk) = mount(empty()?)?;
+    file(&fs.root(), b"name", b"data")?;
+    disk.holds_writes.store(true, Ordering::Relaxed);
+    let join = Join::new();
+    let turned = fs.clone();
+    join.spawn(move || {
+        turned
+            .remount(true)
+            .map_err(|_| "the volume did not become read-only")
+    })?;
+    let is_waiting = waits_for(|| !disk.held.lock().is_empty());
+    let is_synced = Arc::new(AtomicBool::new(false));
+    let (synced, done) = (fs.clone(), is_synced.clone());
+    join.spawn(move || {
+        let result = synced.sync().map_err(|_| "sync failed");
+        done.store(true, Ordering::Release);
+        result
+    })?;
+    // Long enough for one that does not wait.
+    sched::sleep(Duration::from_millis(20));
+    let came_early = is_synced.load(Ordering::Acquire);
+    disk.holds_writes.store(false, Ordering::Relaxed);
+    disk.release();
+    join.wait(2)?;
+    check(is_waiting, "no write of the checkpoint waited")?;
+    check(!came_early, "a sync did not wait for the checkpoint")
 }
 
 /// Data that went bad on the disk is an error, not what the file has, and
