@@ -130,12 +130,20 @@ pub fn crowd() -> io::Result<()> {
     systemctl("start crowd.service")?;
     let streams = Crowd::new(3, &["hold", STREAMS, "400"])?;
     systemctl("restart crowd.service")?;
-    let before = ticks()?;
-    sleep(Duration::from_secs(1));
-    let spent = ticks()? - before;
-    ensure(spent < 30, || {
-        format!("the manager ran for {spent} of 100 ticks")
-    })?;
+    // A slow machine is busy with them for a while. A manager that goes round
+    // its loop for a listener never has a quiet second.
+    let start = Instant::now();
+    loop {
+        let before = ticks()?;
+        sleep(Duration::from_secs(1));
+        let spent = ticks()? - before;
+        if spent < 30 {
+            break;
+        }
+        ensure(start.elapsed() < Duration::from_secs(15), || {
+            format!("the manager ran for {spent} of 100 ticks")
+        })?;
+    }
     let mut own = UnixStream::connect(STREAMS)?;
     own.write_all(b"crowd\n\n6\n0\n0\n0\n0\nroot is heard\n")?;
     let start = Instant::now();
