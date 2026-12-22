@@ -257,16 +257,18 @@ pub fn swapon(path: Path, flags: u32) -> Result<(), Errno> {
 }
 
 /// `EPERM` for a device that takes no writes, and `EINVAL` for one whose
-/// blocks are larger than a page, or for a loop device, whether the area is
-/// the device or a file on it: its driver reads and writes a file through
-/// pages it allocates, which memory that runs short cannot wait for.
+/// blocks are larger than a page, or for one that is a loop device or made
+/// of one, whether the area is the device or a file on it: the driver of a
+/// loop device reads and writes a file through pages it allocates, which
+/// memory that runs short cannot wait for.
 fn check(device: &BlockDevice) -> Result<(), Errno> {
     if device.read_only() {
         return Err(Errno::EPERM);
     }
-    if device.disk.loop_device().is_some() {
-        return Err(Errno::EINVAL);
-    }
+    device.disk.visit(&mut |disk| match disk.loop_device() {
+        Some(_) => Err(Errno::EINVAL),
+        None => Ok(()),
+    })?;
     if u64::from(device.disk.logical()) > PAGE_SIZE as u64 {
         return Err(Errno::EINVAL);
     }
