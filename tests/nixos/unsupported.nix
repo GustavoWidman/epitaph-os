@@ -1,0 +1,61 @@
+# What nixos/installed/unsupported.nix says of some machines. The result lists
+# the machines of which it says something else.
+{ eval }:
+let
+  disk = device: fsType: more: { inherit device fsType; } // more;
+  part = "/dev/disk/by-uuid/0a";
+  on = path: value: { fileSystems.${path} = value; };
+  # The part of each message to expect, with `!` before that of a warning.
+  machines = {
+    plain = [ { } ];
+    root-lvm = [ (on "/" (disk "/dev/mapper/vg-root" "ext4" { })) "initramfs sets up LVM, RAID or LUKS" ];
+    root-raid = [ (on "/" (disk "/dev/md0" "ext4" { })) "initramfs sets up LVM, RAID or LUKS" ];
+    nix = [ (on "/nix" (disk part "ext4" { })) ''"/nix" only after activation'' ];
+    nix-bound = [ (on "/nix" (disk "/data/nix" "none" { options = [ "bind" ]; })) ''"/nix" only after activation'' ];
+    var = [ (on "/var" (disk part "ext4" { })) ''"/var" only after activation'' ];
+    needed = [ (on "/persist" (disk part "ext4" { neededForBoot = true; })) ''"/persist" only after activation'' ];
+    log = [ (on "/var/log" (disk part "ext4" { })) ];
+    home = [ (on "/home" (disk part "ext4" { })) ];
+    esp = [ (on "/boot" (disk part "vfat" { })) ];
+    bound = [ (on "/srv" (disk "/data" "none" { options = [ "bind" ]; })) ];
+    memory = [ (on "/scratch" (disk "tmpfs" "tmpfs" { })) ];
+    xfs = [ (on "/home" (disk part "xfs" { })) ''"/home", as it has no xfs'' ];
+    xfs-nofail = [ (on "/home" (disk part "xfs" { options = [ "nofail" ]; })) ];
+    xfs-noauto = [ (on "/home" (disk part "xfs" { options = [ "noauto" ]; })) ];
+    nfs = [ (on "/net" (disk "host:/x" "nfs" { })) ''"/net", as it has no nfs'' ];
+    data-lvm = [ (on "/data" (disk "/dev/mapper/vg-data" "ext4" { })) "on Epitaph sets up LVM, RAID or LUKS volumes at boot" ];
+    crypttab = [ { environment.etc.crypttab.text = "data /dev/sdb1 /key"; } "!/etc/crypttab" ];
+    zfs = [
+      { boot.supportedFilesystems.zfs = true; networking.hostId = "deadbeef"; boot.zfs.extraPools = [ "tank" ]; }
+      "!no ZFS"
+    ];
+    swap = [ { swapDevices = [ { device = "/dev/sda3"; } ]; } ];
+    swap-encrypted = [
+      { swapDevices = [ { device = "/dev/sda3"; randomEncryption.enable = true; } ]; }
+    ];
+    bond = [ { networking.bonds.bond0.interfaces = [ "eth0" ]; } "!networking.bonds" ];
+    module = [
+      ({ config, ... }: { boot.extraModulePackages = [ config.boot.kernelPackages.v4l2loopback ]; })
+      "!boot.extraModulePackages"
+    ];
+  };
+  root = { lib, ... }: {
+    fileSystems."/" = lib.mkDefault { device = "/dev/disk/by-label/root"; fsType = "ext4"; };
+    system.stateVersion = "26.05";
+  };
+  check = name: machine:
+    let
+      inherit (eval [ root (builtins.head machine) ]) config lib;
+      said = import ../../nixos/installed/unsupported.nix { inherit config lib; };
+      messages = map (it: it.message) (lib.filter (it: !it.assertion) said.assertions)
+        ++ map (text: "!${text}") said.warnings;
+      expected = builtins.tail machine;
+      isRight = wanted: message:
+        lib.hasPrefix "!" wanted == lib.hasPrefix "!" message
+        && lib.hasInfix (lib.removePrefix "!" wanted) message;
+    in
+    if lib.length messages == lib.length expected && lib.all lib.id (lib.zipListsWith isRight expected messages)
+    then [ ]
+    else [ { inherit name messages; } ];
+in
+builtins.concatLists (builtins.attrValues (builtins.mapAttrs check machines))

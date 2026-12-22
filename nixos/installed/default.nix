@@ -13,6 +13,7 @@ let
   system = extendModules {
     modules = [
       ../epitaph.nix
+      ./unsupported.nix
       cfg.configuration
       inner
     ];

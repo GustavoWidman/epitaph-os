@@ -170,6 +170,14 @@ rec {
     });
   };
 
+  # The machines of which the module says something else than it should.
+  unsupported = import ./unsupported.nix {
+    eval = modules: epitaph.lib.nixos {
+      system = builtins.currentSystem;
+      inherit target modules;
+    };
+  };
+
   # NixOS evaluates and Epitaph's half does not.
   unusable = machine "unusable" {
     imports = [ installed ];

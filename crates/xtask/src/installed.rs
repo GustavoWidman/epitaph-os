@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 use crate::commands::{package, Flavor};
 use crate::disk::{add_esp, write_disk, write_file, Size, MIB};
@@ -78,6 +78,7 @@ pub(crate) fn build(target: Target, flavor: Flavor) -> Result<(), String> {
     ];
     let systems = nix_store::build_with(&[&arguments[..], &["systems"]].concat())?;
     refuses(&arguments)?;
+    names_the_unsupported(&arguments)?;
 
     let mut tree = Tree::new();
     for (name, permissions) in DIRECTORIES {
@@ -169,13 +170,7 @@ fn add(dir: &Path) -> Result<String, String> {
 /// A generation whose half for Epitaph does not evaluate is none at all:
 /// nixos-rebuild ends before it changes the machine.
 fn refuses(arguments: &[&str]) -> Result<(), String> {
-    let output = Command::new("nix")
-        .current_dir(workspace_root())
-        .arg("eval")
-        .args(arguments)
-        .arg("unusable.drvPath")
-        .output()
-        .map_err(|err| format!("failed to start nix eval: {err}"))?;
+    let output = eval(arguments, &["unusable.drvPath"])?;
     let said = String::from_utf8_lossy(&output.stderr);
     if output.status.success() || !said.contains("Epitaph's half is unusable") {
         return Err(format!(
@@ -183,4 +178,28 @@ fn refuses(arguments: &[&str]) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// The module says of each machine of `tests/nixos/unsupported.nix` what
+/// Epitaph has not, and nothing of one that has nothing of the kind.
+fn names_the_unsupported(arguments: &[&str]) -> Result<(), String> {
+    let output = eval(arguments, &["unsupported", "--json"])?;
+    let wrong = String::from_utf8_lossy(&output.stdout);
+    match output.status.success() && wrong.trim() == "[]" {
+        true => Ok(()),
+        false => Err(format!(
+            "the module says something else of some machines: {wrong}{}",
+            String::from_utf8_lossy(&output.stderr)
+        )),
+    }
+}
+
+fn eval(arguments: &[&str], what: &[&str]) -> Result<Output, String> {
+    Command::new("nix")
+        .current_dir(workspace_root())
+        .arg("eval")
+        .args(arguments)
+        .args(what)
+        .output()
+        .map_err(|err| format!("failed to start nix eval: {err}"))
 }

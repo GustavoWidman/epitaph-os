@@ -1,0 +1,52 @@
+# What a machine may have that Epitaph has not. A boot that cannot work is an
+# assertion, and what would be missing from one that works is a warning. This
+# looks at Epitaph's half of the machine, so boot.epitaph.configuration can
+# leave out there what only NixOS has.
+{ config, lib, ... }:
+let
+  types = [
+    "auto" "cairn" "cgroup2" "configfs" "debugfs" "devpts" "devtmpfs" "ext4"
+    "hugetlbfs" "mqueue" "overlay" "proc" "ramfs" "sysfs" "tmpfs" "tracefs" "vfat"
+  ];
+  # The initramfs mounts the root alone. The programs and the state that
+  # activation reads have to be there.
+  early = [ "/nix" "/nix/store" "/etc" "/usr" "/var" "/var/lib" "/var/lib/nixos" ];
+
+  has = fs: option: lib.elem option fs.options;
+  filesystems = lib.attrValues config.fileSystems;
+  others = lib.filter (fs: fs.mountPoint != "/") filesystems;
+  required = lib.filter (fs: !has fs "noauto" && !has fs "nofail") others;
+  isBound = fs: has fs "bind" || has fs "rbind";
+  isMapped = fs: lib.any (prefix: lib.hasPrefix prefix (toString fs.device))
+    [ "/dev/mapper/" "/dev/dm-" "/dev/md" "/dev/disk/by-id/dm-" "/dev/disk/by-id/md-" ];
+  at = fs: ''fileSystems."${fs.mountPoint}"'';
+
+  hasZfs = config.boot.zfs.enabled or false;
+  modules = lib.subtractLists
+    (lib.optional hasZfs config.boot.zfs.modulePackage)
+    config.boot.extraModulePackages;
+
+  refuse = found: message: map (fs: { assertion = false; message = message fs; }) found;
+  optional = "Give it the option nofail or noauto, or leave it out in boot.epitaph.configuration.";
+in
+{
+  assertions =
+    refuse (lib.filter (fs: lib.elem fs.mountPoint early || fs.neededForBoot) others) (fs:
+      "Epitaph mounts ${at fs} only after activation, which needs it. It has to be a part of the root filesystem.")
+    ++ refuse (lib.filter (fs: fs.mountPoint == "/" && isMapped fs) filesystems) (fs:
+      "Nothing in Epitaph's initramfs sets up LVM, RAID or LUKS volumes, so it cannot mount ${at fs} from ${fs.device}.")
+    ++ refuse (lib.filter isMapped required) (fs:
+      "Nothing on Epitaph sets up LVM, RAID or LUKS volumes at boot, so it cannot mount ${at fs} from ${fs.device}. ${optional}")
+    ++ refuse (lib.filter (fs: !isBound fs && !lib.elem fs.fsType types) required) (fs:
+      "Epitaph cannot mount ${at fs}, as it has no ${fs.fsType}. ${optional}");
+
+  warnings =
+    lib.optional hasZfs
+      "Epitaph has no ZFS: the datasets of the pools are not mounted on it."
+    ++ lib.optional (config.environment.etc ? crypttab)
+      "Epitaph does not read /etc/crypttab: its volumes stay closed."
+    ++ lib.optional (config.networking.bonds != { })
+      "Epitaph has no bonded network links: networking.bonds has no effect on it."
+    ++ lib.optional (modules != [ ])
+      "Epitaph loads no modules: the drivers of boot.extraModulePackages are missing on it.";
+}
