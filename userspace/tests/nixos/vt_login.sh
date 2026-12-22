@@ -2,11 +2,11 @@
 set -eu
 [ ! -e /proc/modules ] || exit 77
 export PATH=/run/current-system/sw/bin:$PATH
-if [ "$(cat /proc/1/comm)" = systemd ]; then
-    systemctl start getty@tty1.service getty@tty2.service
-else
-    for n in 1 2 3 4 5 6; do systemctl is-active "getty@tty$n.service"; done
-fi
+for i in $(seq 200); do
+    if systemctl is-active --quiet getty@tty1.service; then break; fi
+    sleep 0.05
+done
+systemctl is-active getty@tty1.service
 printf 'visitor:keyboard\n' | chpasswd
 trap 'passwd -l visitor' EXIT
 echo "vt-test login" > /dev/console

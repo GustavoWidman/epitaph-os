@@ -1010,7 +1010,10 @@ impl Console {
     fn include(&mut self, name: &str) {
         match name {
             "user::vt" => self.key = true,
-            "user::console_throughput" | "store::kbd" => {}
+            "user::console_throughput"
+            | "store::kbd"
+            | "nixos::vt_switch"
+            | "nixos-systemd::vt_switch" => {}
             "nixos::vt_login" | "nixos-systemd::vt_login" => self.login = true,
             SCREEN_PANIC => self.panic = true,
             _ => return,

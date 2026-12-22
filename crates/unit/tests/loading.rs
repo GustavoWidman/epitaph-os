@@ -3,6 +3,7 @@
 mod common;
 
 use std::cell::RefCell;
+use std::path::Path;
 use std::rc::Rc;
 
 use common::Tree;
@@ -929,6 +930,27 @@ fn consoles_get_a_login() {
     assert_eq!(links.len(), 1);
     assert!(matches!(&links[0], Generated::Link { path, .. }
         if path == "getty.target.wants/serial-getty@ttyS0.service"));
+}
+
+#[test]
+fn virtual_consoles_get_a_login_if_logind_starts_none() {
+    let template = "/etc/systemd/system/getty@.service";
+    let paths = |logind: Option<&str>| -> Vec<String> {
+        generate::local_getty(logind.map(Path::new), template)
+            .into_iter()
+            .map(|unit| match unit {
+                Generated::Link { path, target } if target == template => path,
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    };
+    let six: Vec<String> = (1..=6)
+        .map(|n| format!("getty.target.wants/getty@tty{n}.service"))
+        .collect();
+    assert_eq!(paths(None), six);
+    assert_eq!(paths(Some("/dev/null")), six);
+    let unit = "/nix/store/systemd/systemd-logind.service";
+    assert_eq!(paths(Some(unit)), [""; 0]);
 }
 
 #[test]
