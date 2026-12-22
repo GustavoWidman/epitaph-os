@@ -3,7 +3,10 @@
 //! maps the start code one to one, and where to go once the MMU is on.
 
 #[cfg(not(test))]
-core::arch::global_asm!(include_str!("../../asm/aarch64_secondary.S"));
+core::arch::global_asm!(
+    include_str!("../../../../boot/asm/aarch64_leave_el2.S"),
+    include_str!("../../asm/aarch64_secondary.S")
+);
 
 use core::{
     arch::asm,
