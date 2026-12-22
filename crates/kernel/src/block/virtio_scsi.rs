@@ -24,7 +24,7 @@ use crate::{
     device::{self, Device, What},
     irq::Handler,
     log,
-    mm::PAGE_SIZE,
+    mm::{physical_runs, PAGE_SIZE},
     pci::Function,
     percpu,
     sync::IrqSpinLock,
@@ -200,6 +200,18 @@ struct Config {
     max_lun: u32,
 }
 
+#[cfg(feature = "ktest")]
+static FIRST: Once<Arc<Host>> = Once::new();
+
+/// The units that the first target of the first host lists in an answer of
+/// up to `len` bytes.
+#[cfg(feature = "ktest")]
+pub(crate) fn units_listed_in(len: usize) -> Option<Vec<u16>> {
+    let command = scsi::report_luns(len as u32);
+    let listed = FIRST.get()?.run(address(0, 0), command, len).ok()?;
+    Some(scsi::luns(&listed))
+}
+
 /// Brings up the virtio SCSI host `function` and adds its disks.
 pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static str> {
     let transport = Transport::new(function)?;
@@ -254,6 +266,8 @@ pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static st
         })
         .collect::<Result<Vec<_>, &'static str>>()?;
     host.queues.call_once(|| queues);
+    #[cfg(feature = "ktest")]
+    FIRST.call_once(|| host.clone());
     host.transport.driver_ok();
     watchdog::watch(host.clone());
     let number = super::next_host();
@@ -275,14 +289,14 @@ impl Probe {
         let buffer = vec![0u8; len];
         let answer = Arc::new(Once::new());
         let done = Completion::new();
-        let segment = (len > 0).then(|| Segment {
-            phys: bus_address(buffer.as_ptr()),
+        let segments = physical_runs(&buffer).map(|(phys, len)| Segment {
+            phys: phys.as_u64(),
             len: len as u32,
         });
         host.submit(vec![Command {
             unit,
             cdb,
-            data: Data::Borrowed(segment.into_iter().collect()),
+            data: Data::Borrowed(segments.collect()),
             reads: true,
             owner: Owner::Probe {
                 answer: answer.clone(),
