@@ -389,7 +389,7 @@ impl Ring {
                     Some(self.registered(file, tag)?)
                 }
             };
-            let old = self.files.lock().put(offset + at, node)?;
+            let old = self.files.lock().put(offset + at, &node)?;
             drop(old);
             Ok(())
         };
@@ -402,7 +402,7 @@ impl Ring {
         as_many(count, |at| {
             let vector: Iovec = uaccess::read(data.wrapping_add(u64::from(at) * 16))?;
             let node = self.registered_buffer(vector, read_tag(tags, at)?)?;
-            let old = self.buffers.lock().put(offset + at, node)?;
+            let old = self.buffers.lock().put(offset + at, &node)?;
             drop(old);
             Ok(())
         })
@@ -419,7 +419,7 @@ impl Ring {
             let fd: i32 = uaccess::read(address)?;
             let file = process::file(fd)?;
             let node = self.registered(file, 0)?;
-            let slot = self.files.lock().add(node)?;
+            let slot = self.files.lock().add(&node)?;
             uaccess::write(address, &slot).inspect_err(|_| {
                 let _ = self.close_registered(slot);
             })

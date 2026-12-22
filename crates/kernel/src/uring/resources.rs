@@ -112,10 +112,11 @@ impl<T> Table<T> {
         self.nodes.get(at as usize)?.clone()
     }
 
-    /// Puts `node` at `at`, and returns what was there.
-    pub fn put(&mut self, at: u32, node: Slot<T>) -> Result<Slot<T>> {
+    /// Puts `node` at `at`, and returns what was there. The caller keeps one
+    /// without a place, whose end may wait, until it holds no lock.
+    pub fn put(&mut self, at: u32, node: &Slot<T>) -> Result<Slot<T>> {
         let slot = self.nodes.get_mut(at as usize).ok_or(Errno::EINVAL)?;
-        let old = core::mem::replace(slot, node);
+        let old = core::mem::replace(slot, node.clone());
         match (slot.is_some(), old.is_some()) {
             (true, _) => self.slots.fill(at),
             (false, true) => self.slots.empty(at),
@@ -124,10 +125,11 @@ impl<T> Table<T> {
         Ok(old)
     }
 
-    /// Puts `node` in a free slot and returns which; `ENFILE` without one.
-    pub fn add(&mut self, node: Arc<Node<T>>) -> Result<u32> {
+    /// Puts `node` in a free slot and returns which; `ENFILE` without one,
+    /// where the caller keeps it as with [`Table::put`].
+    pub fn add(&mut self, node: &Arc<Node<T>>) -> Result<u32> {
         let at = self.slots.find().ok_or(Errno::ENFILE)?;
-        self.nodes[at as usize] = Some(node);
+        self.nodes[at as usize] = Some(node.clone());
         self.slots.fill(at);
         Ok(at)
     }
@@ -228,14 +230,15 @@ impl Ring {
             }
             Place::Any => {
                 let node = self.registered(open()?, 0)?;
-                self.files.lock().add(node).map(u64::from)
+                let slot = self.files.lock().add(&node)?;
+                Ok(slot.into())
             }
             Place::At(at) => {
                 if self.files.lock().len() == 0 {
                     return Err(Errno::ENXIO);
                 }
-                let node = self.registered(open()?, 0)?;
-                let old = self.files.lock().put(at, Some(node))?;
+                let node = Some(self.registered(open()?, 0)?);
+                let old = self.files.lock().put(at, &node)?;
                 drop(old);
                 Ok(0)
             }
@@ -261,7 +264,7 @@ impl Ring {
             let mut files = self.files.lock();
             match files.len() {
                 0 => return Err(Errno::ENXIO),
-                _ => files.put(at, None)?,
+                _ => files.put(at, &None)?,
             }
         };
         old.map(|_| 0).ok_or(Errno::EBADF)
