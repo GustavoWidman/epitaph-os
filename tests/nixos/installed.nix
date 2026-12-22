@@ -111,7 +111,8 @@ let
       conflicts = [ "shutdown.target" ];
       before = [ "shutdown.target" ];
       restartIfChanged = false;
-      serviceConfig.Type = "exec";
+      # It counts as up from then on, also for a step that takes longer.
+      serviceConfig = { Type = "exec"; RemainAfterExit = true; };
       path = [ "/run/current-system/sw" pkgs.coreutils ];
       script = ''
         sleep 60
