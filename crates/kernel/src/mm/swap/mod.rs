@@ -444,7 +444,8 @@ const MOST_READ: usize = 1 << MOST_CLUSTER;
 /// after it as `/proc/sys/vm/page-cluster` says, of those that are named
 /// and not in memory, while the machine is not short of memory: what is
 /// read ahead and not used is the first to go again. Waits for memory for
-/// the page itself. Called with nothing held.
+/// the page itself. The caller holds no lock of an address space, but may
+/// hold others, as a copy to or from user memory faults under them.
 pub fn read(entry: Entry) -> Result<(), Fault> {
     let Some(area) = area(entry.area()) else {
         return Ok(());
@@ -452,7 +453,7 @@ pub fn read(entry: Entry) -> Result<(), Fault> {
     let first = loop {
         match frame::alloc_frame(Purpose::Program) {
             Some(frame) => break frame,
-            None => match memory::wait_for_some() {
+            None => match memory::wait_for_some(memory::Holds::Something) {
                 Waited::Enough => {}
                 // Its end gives memory back, and may have to let go of a
                 // futex that others wait for first.

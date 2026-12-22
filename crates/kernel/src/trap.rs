@@ -8,7 +8,7 @@ use abi::Signal;
 
 use crate::{
     arch::{Arch, Cpu, CurrentArch, TrapFrame},
-    cgroup::memory::{self, Waited},
+    cgroup::memory::{self, Holds, Waited},
     mm::{
         user::{Access, Fault},
         VirtAddr, USER_END,
@@ -48,7 +48,7 @@ pub(crate) fn user_page_fault(frame: &mut TrapFrame, address: u64, access: Acces
         Ok(()) => None,
         // The thread faults again, and then there is a page for it, unless it
         // ends first.
-        Err(Fault::OutOfMemory) if memory::wait_for_some() != Waited::Never => None,
+        Err(Fault::OutOfMemory) if memory::wait_for_some(Holds::Nothing) != Waited::Never => None,
         Err(Fault::Bus | Fault::Missing) => Some((Signal::SIGBUS, BUS_ADRERR)),
         Err(Fault::OutOfMemory) => Some((Signal::SIGKILL, signal::SI_KERNEL)),
         Err(Fault::Unmapped) => Some((Signal::SIGSEGV, SEGV_MAPERR)),
@@ -110,7 +110,7 @@ fn exit_to_user(frame: &mut TrapFrame, mut restart: Option<Restart>, mut from_ca
         }
         work::run();
         // What cannot be settled waits until the group uses more.
-        let _ = memory::settle();
+        let _ = memory::settle(Holds::Nothing);
         signal::deliver(frame, restart.take());
         rseq::settle(frame, from_code);
         trace::tense(frame);

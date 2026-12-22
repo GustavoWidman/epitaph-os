@@ -56,7 +56,7 @@ use self::{attr::XattrTarget, remote::Direction};
 
 use crate::{
     arch::{TrapFrame, UserFrame},
-    cgroup::memory,
+    cgroup::memory::{self, Holds},
     exec::HOST_PERSONALITY,
     log,
     process::{
@@ -75,7 +75,7 @@ pub(crate) type Result<T = u64> = core::result::Result<T, Errno>;
 /// kernel. `EINTR` for a thread that is on its way out, and `ENOMEM` as
 /// [`memory::settle`].
 pub(crate) fn between_steps() -> Result<()> {
-    memory::settle()?;
+    memory::settle(Holds::Nothing)?;
     crate::sched::reschedule_if_needed();
     match crate::process::signal::is_killed(current().thread()) {
         true => Err(Errno::EINTR),
