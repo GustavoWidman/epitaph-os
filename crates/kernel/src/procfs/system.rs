@@ -383,7 +383,14 @@ static SYS_NET_NETFILTER: Table = Table {
         ("nf_conntrack_acct", connection_number!(Accounting)),
         (
             "nf_conntrack_buckets",
-            Entry::NetSetting(netfilter::proc_buckets, netfilter::set_fixed),
+            Entry::NetSetting(netfilter::proc_buckets, |net, text| {
+                let count = u32::try_from(conf::parse(text)?).map_err(|_| abi::Errno::EINVAL)?;
+                // Of another namespace the file is only for reading.
+                netfilter::set_buckets(net, count).map_err(|err| match err {
+                    abi::Errno::EOPNOTSUPP => abi::Errno::EPERM,
+                    err => err,
+                })
+            }),
         ),
         ("nf_conntrack_checksum", connection_number!(Checksum)),
         (
