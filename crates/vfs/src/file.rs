@@ -1159,10 +1159,10 @@ impl OpenFile {
     /// Whether a read or write can be told to fail rather than wait, as
     /// `RWF_NOWAIT` does.
     pub fn may_not_wait(&self) -> bool {
-        match &self.io {
-            Io::Path => false,
-            Io::Inode(_) => true,
-            Io::Ops(_, ops) => ops.poll_head().is_some() || ops.is_endless(),
+        match (&self.io, &self.path) {
+            (Io::Inode(_), Some(path)) => path.inode().may_not_wait(),
+            (Io::Ops(_, ops), _) => ops.poll_head().is_some() || ops.is_endless(),
+            _ => false,
         }
     }
 
