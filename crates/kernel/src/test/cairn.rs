@@ -32,6 +32,7 @@ use crate::{
 pub(super) const TESTS: &[Test] = &[
     ("read_write", read_write),
     ("unlinked_while_open", unlinked_while_open),
+    ("gone_beside_a_writeback", gone_beside_a_writeback),
     ("synced_survives", synced_survives),
     ("found_in_the_log", found_in_the_log),
     ("mapped_pages", mapped_pages),
@@ -488,6 +489,37 @@ fn unlinked_while_open() -> TestResult {
         volume.lookup(cairn::ROOT, b"doomed") == Err(cairn::Error::Missing),
         "the unlinked file is on the disk",
     )
+}
+
+/// After a `sync` the blocks of files that nobody has any more are free, even
+/// if another thread writes files back meanwhile.
+fn gone_beside_a_writeback() -> TestResult {
+    let (fs, _disk) = mount(empty()?)?;
+    let root = fs.root();
+    let data = pattern(3, 4 * PAGE_SIZE);
+    let free = |fs: &cairnfs::CairnFs| {
+        fs.sync().map_err(|_| "sync failed")?;
+        fs.stats()
+            .map(|stats| stats.free_blocks)
+            .ok_or("no statfs counts")
+    };
+    let before = free(&fs)?;
+    let mut least = before;
+    for _ in 0..20 {
+        // Enough for a checkpoint between two of the waves they go in.
+        for _ in 0..300 {
+            let gone = file(&root, b"gone", &data)?;
+            root.unlink(b"gone").map_err(|_| "unlink failed")?;
+            drop(gone);
+        }
+        let join = Join::new();
+        let other = fs.clone();
+        join.spawn(move || other.sync().map_err(|_| "sync failed"))?;
+        least = least.min(free(&fs)?);
+        join.wait(1)?;
+    }
+    // A few nodes more or less, but not the blocks of ten files.
+    check(least + 40 > before, "files that are gone keep their blocks")
 }
 
 /// What `fsync` returned for is there after a power cut, with the names of

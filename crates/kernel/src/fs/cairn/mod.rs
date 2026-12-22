@@ -29,7 +29,7 @@
 //! flusher frees it once nothing holds it, and a mount for writing frees
 //! those that a crash left.
 //!
-//! The order of the locks: a file's `io`, a file's `writeback`,
+//! The order of the locks: a file's `io`, `walking`, a file's `writeback`,
 //! `committing`, the volume, then the spinlocks. `trimming` comes before the
 //! volume, and nobody takes it with another lock held.
 
@@ -148,6 +148,10 @@ struct Shared {
     /// Whether it is about to become read-only. It takes no change any more,
     /// but commits and writebacks go on until the last checkpoint is done.
     closing: AtomicBool,
+    /// Held by who writes several files back, for as long as it holds their
+    /// nodes. After a walk over the dirty files, no other keeps one from being
+    /// freed that lost its last name and its last user before.
+    walking: Mutex<()>,
     /// One flush or checkpoint at a time, which those who wait for it share.
     committing: Mutex<()>,
     /// One step of a trim at a time.
@@ -352,8 +356,7 @@ impl Shared {
     /// Writes back every file with dirty pages or times, and waits for the
     /// writebacks others have in flight.
     fn write_back_all(&self) -> Result<(), Errno> {
-        let nodes: Vec<Arc<Node>> = self.dirty.lock().values().cloned().collect();
-        self.write_back_files(&nodes)
+        self.write_back_files(|dirty| dirty.keys().copied().collect())
     }
 
     /// Has the flusher write the file `id` back now.
@@ -362,22 +365,40 @@ impl Shared {
         self.flusher.wake_all();
     }
 
-    /// Writes back `nodes`, which are in the order of their numbers.
+    /// Writes back the files that `pick` takes of those that have to be, in the
+    /// order of their numbers.
     ///
     /// The files go in waves, each file's data sent before the wave waits
     /// for any, so their writes reach the disk together. A wave holds its
     /// files' writeback locks, taken in that order like every other holder of
     /// more than one.
-    fn write_back_files(&self, nodes: &[Arc<Node>]) -> Result<(), Errno> {
+    fn write_back_files(
+        &self,
+        pick: impl FnOnce(&BTreeMap<u64, Arc<Node>>) -> Vec<u64>,
+    ) -> Result<(), Errno> {
+        let ids = {
+            let _walking = self.walking.lock();
+            pick(&self.dirty.lock())
+        };
         let mut result = Ok(());
-        for wave in nodes.chunks(WRITEBACK_WAVE) {
-            let mut pending = Vec::with_capacity(wave.len());
-            for node in wave {
-                pending.extend(node.start_write_back());
-            }
-            for started in pending {
-                if let Err(err) = started.finish() {
-                    result = Err(err);
+        for wave in ids.chunks(WRITEBACK_WAVE) {
+            {
+                let _walking = self.walking.lock();
+                // One that is not listed any more is written.
+                let nodes: Vec<Arc<Node>> = {
+                    let dirty = self.dirty.lock();
+                    wave.iter()
+                        .filter_map(|id| dirty.get(id).cloned())
+                        .collect()
+                };
+                let mut pending = Vec::with_capacity(nodes.len());
+                for node in &nodes {
+                    pending.extend(node.start_write_back());
+                }
+                for started in pending {
+                    if let Err(err) = started.finish() {
+                        result = Err(err);
+                    }
                 }
             }
             self.after_change();
@@ -697,14 +718,8 @@ fn flusher(shared: Arc<Shared>) {
             continue;
         }
         if !commit {
-            let nodes: Vec<Arc<Node>> = {
-                let dirty = shared.dirty.lock();
-                soon.iter()
-                    .filter_map(|id| dirty.get(id).cloned())
-                    .collect()
-            };
             // An error is the file's next `fsync`'s to tell.
-            let _ = shared.write_back_files(&nodes);
+            let _ = shared.write_back_files(|_| soon.into_iter().collect());
             continue;
         }
         if let Err(err) = shared.sync() {
@@ -832,13 +847,11 @@ pub(super) fn write_back_of(account: Option<&Account>) {
         if shared.writable().is_err() {
             continue;
         }
-        let dirty: Vec<Arc<Node>> = {
-            let dirty = shared.dirty.lock();
-            let mine = dirty.values().filter(|node| node.has_pages_of(account));
-            mine.cloned().collect()
-        };
         // An error is the file's next `fsync`'s to tell.
-        let _ = shared.write_back_files(&dirty);
+        let _ = shared.write_back_files(|dirty| {
+            let mine = dirty.iter().filter(|(_, node)| node.has_pages_of(account));
+            mine.map(|(&id, _)| id).collect()
+        });
     }
 }
 
@@ -976,6 +989,7 @@ fn start(
         source,
         read_only: AtomicBool::new(read_only),
         closing: AtomicBool::new(false),
+        walking: Mutex::new(()),
         committing: Mutex::new(()),
         trimming: Mutex::new(()),
         saved: SpinLock::new(time::now()),
