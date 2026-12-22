@@ -22,8 +22,8 @@ use landlock::Scope;
 use vfs::PollEvents;
 
 use super::{
-    coredump, current, exit, limits::Counted, timers::Shot, trace, translation, Current, Life,
-    Notice, Pid, Process, Thread, ThreadSignals, NSIG, SS_DISABLE,
+    coredump, current, exit, limits::Counted, timers::Shot, trace, translation, Current, Group,
+    Life, Notice, Pid, Process, Thread, ThreadSignals, NSIG, SS_DISABLE,
 };
 use crate::{
     arch::{CurrentArch, SignalDelivery, TrapFrame, User, UserFrame},
@@ -526,8 +526,9 @@ impl Message {
         }
     }
 
-    /// The signal for one of several processes.
-    fn to_several(self) -> Message {
+    /// The signal for one of several processes, which is for those that it is
+    /// making as well.
+    pub fn to_several(self) -> Message {
         Message { wide: true, ..self }
     }
 
@@ -663,6 +664,16 @@ pub(super) fn forget_shot(process: &Process, shot: Shot) {
 pub fn send_thread(task: &Arc<Task>, message: impl Into<Message>) -> Result<(), Errno> {
     let thread = task.user().expect("a signal goes to a user thread");
     generate(thread.process(), Some(task), message.into()).map(|_| ())
+}
+
+/// Sends `message` to every process in `group`, whoever calls.
+pub fn send_to_group(group: Group, message: impl Into<Message>) {
+    let message = message.into().to_several();
+    super::for_each(|process| {
+        if process.group() == group {
+            let _ = send_process(process, message);
+        }
+    });
 }
 
 /// Sends `message` to every process in group `pgid` that the caller may

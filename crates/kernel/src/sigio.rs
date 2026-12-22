@@ -15,7 +15,9 @@ use vfs::{AccessMode, FileType, OpenFile, PollEvents, PollHead, Watcher};
 use crate::{
     process::{
         self,
-        signal::{self, POLL_ERR, POLL_HUP, POLL_IN, POLL_MSG, POLL_OUT, POLL_PRI, SI_KERNEL},
+        signal::{
+            self, Message, POLL_ERR, POLL_HUP, POLL_IN, POLL_MSG, POLL_OUT, POLL_PRI, SI_KERNEL,
+        },
         Pid, Process,
     },
     sched::Task,
@@ -195,9 +197,18 @@ impl Delivery {
         else {
             return;
         };
+        let to_several = matches!(owner, Owner::Group(_));
         let send = |process: &Arc<Process>| {
-            if by.may_signal(process) && signal::send_process(process, info).is_err() {
-                let _ = signal::send_process(process, signal::info(Signal::SIGIO, SI_KERNEL));
+            let send = |info: Siginfo| {
+                let message = Message::from(info);
+                let message = match to_several {
+                    true => message.to_several(),
+                    false => message,
+                };
+                signal::send_process(process, message)
+            };
+            if by.may_signal(process) && send(info).is_err() {
+                let _ = send(signal::info(Signal::SIGIO, SI_KERNEL));
             }
         };
         match owner {
