@@ -211,6 +211,44 @@ pub(crate) fn is_host_busy() -> bool {
     HOST_IS_BUSY.is_on(time::now().as_nanos())
 }
 
+/// How often each CPU woke an idle one to look for work.
+#[cfg(feature = "ktest")]
+pub(crate) static KICKS: [core::sync::atomic::AtomicU64; percpu::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; percpu::MAX_CPUS];
+
+/// Makes a thread that runs `body` on `cpus`, and returns what queues it on the
+/// calling CPU and tells nobody.
+#[cfg(feature = "ktest")]
+pub(crate) fn quiet(
+    cpus: crate::percpu::CpuSet,
+    body: impl FnOnce() + Send + 'static,
+) -> Result<impl FnOnce(), crate::mm::paging::MapError> {
+    use super::{exit, new_task, report, Next, TASK_STACK_PAGES};
+
+    let body = move || {
+        body();
+        exit as Next
+    };
+    let task = new_task("quiet", None, cpus, TASK_STACK_PAGES, body)?;
+    report::remember(&task);
+    Ok(move || {
+        let cpu = percpu::this();
+        add_quietly(cpu, &mut cpu.sched.lock(), task);
+    })
+}
+
+/// Queues `task`, which is new, on `cpu`, this one, whose state `sched` is.
+#[cfg(feature = "ktest")]
+fn add_quietly(cpu: &PerCpu, sched: &mut super::CpuSched, task: alloc::sync::Arc<super::Task>) {
+    let now = time::now();
+    task.set_cpu(cpu.id);
+    task.set_state(super::State::Runnable);
+    task.queued.wait(now);
+    pressure::queued(cpu.id, &task, now);
+    sched.add(task);
+    sched.show(cpu);
+}
+
 /// Makes a thread that runs `body`, and returns what queues it on the calling
 /// CPU and tells nobody, while `other`, which is idle, is about to halt. A CPU
 /// does so if it looks for idle ones before `other` is on their list, which the
@@ -222,7 +260,7 @@ pub(crate) fn unheard(
     other: usize,
     body: impl FnOnce() + Send + 'static,
 ) -> Result<impl FnOnce(), crate::mm::paging::MapError> {
-    use super::{exit, new_task, report, Next, State, TASK_STACK_PAGES, TICK};
+    use super::{exit, new_task, report, Next, TASK_STACK_PAGES, TICK};
     use crate::{percpu::CpuSet, smp};
 
     let cpus = CpuSet((1 << percpu::this().id) | (1 << other));
@@ -242,12 +280,6 @@ pub(crate) fn unheard(
         while time::now() < queued {
             spin_loop();
         }
-        let now = time::now();
-        task.set_cpu(cpu.id);
-        task.set_state(State::Runnable);
-        task.queued.wait(now);
-        pressure::queued(cpu.id, &task, now);
-        sched.add(task);
-        sched.show(cpu);
+        add_quietly(cpu, &mut sched, task);
     })
 }
