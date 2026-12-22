@@ -17,7 +17,7 @@ use super::{
     poller::{self, Poller},
     register::register_ring,
     resources::Table,
-    Left, Result, Ring, RingFile, Room,
+    Left, Result, Ring, RingFile, Room, Stock, User,
 };
 use crate::{
     mm::{user::KernelPages, PAGE_SIZE},
@@ -74,7 +74,8 @@ impl Ring {
         let is_own = layout.flags & IORING_SETUP_NO_MMAP != 0;
         let (ring_pages, sqe_pages) = (layout.ring_pages(), layout.sqe_pages());
         let pages = (ring_pages + sqe_pages) as u64;
-        let room = Room::take(pages * PAGE_SIZE as u64 + size_of::<Ring>() as u64)?;
+        let user = User::of_caller();
+        let room = Room::take(&user, pages * PAGE_SIZE as u64 + size_of::<Ring>() as u64)?;
         let (rings, sqes) = match is_own {
             true => (
                 Area::of_user(params.cq_off.user_addr, ring_pages)?,
@@ -115,7 +116,7 @@ impl Ring {
             rings,
             sqes,
             submissions: IrqSpinLock::new(Default::default()),
-            completions: Completions::new(),
+            completions: Completions::new(&user),
             head: Arc::new(Head::new()),
             is_watched: AtomicBool::new(false),
             pending: IrqSpinLock::new(Default::default()),
@@ -137,6 +138,8 @@ impl Ring {
             poller,
             cred: cred.map(Into::into),
             is_closed: AtomicBool::new(false),
+            stock: Stock::new(&user),
+            user,
             _room: room,
         });
         if let Some(poller) = &ring.poller {

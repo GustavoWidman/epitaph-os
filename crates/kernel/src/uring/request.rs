@@ -162,7 +162,14 @@ pub struct Request {
     is_orphan: AtomicBool,
     body: IrqSpinLock<Option<Body>>,
     timer: IrqSpinLock<Option<TimerKey>>,
-    _room: Option<Room>,
+    /// The bytes that it has of the ring's stock.
+    room: u64,
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        self.ring.stock.give(self.room);
+    }
 }
 
 impl Ring {
@@ -180,11 +187,11 @@ impl Ring {
         let most = 16384 + 4 * self.layout.cq_entries as usize;
         let bytes = size_of::<Request>() as u64 + WAITING_BYTES + Entry::bytes(rest.len());
         let room = match self.pending.lock().len() < most {
-            true => Room::take(bytes),
+            true => self.stock.take(bytes),
             false => Err(Errno::EAGAIN),
         };
-        let refusal = room.as_ref().err().copied();
-        let request = Request::new(self, entry.name, entry.cred, file.as_ref(), room.ok());
+        let bytes = room.map_or(0, |()| bytes);
+        let request = Request::new(self, entry.name, entry.cred, file.as_ref(), bytes);
         let guard = guard.map(|guard| self.guard(&request, guard));
         let Ok(action) = entry.action else {
             unreachable!("one that cannot be made has not to wait");
@@ -199,7 +206,7 @@ impl Ring {
             outcome: None,
             _room: entry.room,
         };
-        if let Some(refusal) = refusal {
+        if let Err(refusal) = room {
             return request.conclude(body, Outcome::error(refusal));
         }
         request.go_on(body, Some(flow));
@@ -212,7 +219,7 @@ impl Ring {
     /// Starts the timeout `entry` that is linked to `head`.
     fn guard(self: &Arc<Self>, head: &Arc<Request>, entry: Entry) -> Arc<Request> {
         self.hold(1);
-        let request = Request::new(self, entry.name, None, None, None);
+        let request = Request::new(self, entry.name, None, None, 0);
         let action = match entry.action {
             Ok(Action::Timeout(timeout)) => Action::Timeout(timeout.for_head(head)),
             _ => unreachable!("only a timeout guards a request"),
@@ -239,7 +246,7 @@ impl Request {
         name: Name,
         cred: Option<Arc<Cred>>,
         file: Option<&FileRef>,
-        room: Option<Room>,
+        room: u64,
     ) -> Arc<Request> {
         let request = Arc::new(Request {
             ring: ring.clone(),
@@ -258,7 +265,7 @@ impl Request {
             is_orphan: AtomicBool::new(false),
             body: IrqSpinLock::new(None),
             timer: IrqSpinLock::new(None),
-            _room: room,
+            room,
         });
         ring.pending.lock().insert(request.clone());
         request
