@@ -7,6 +7,7 @@ use abi::Errno;
 
 use super::{
     cpu::Settings,
+    cpuset::Cpuset,
     file::File,
     memory::{self, Memory},
     Group, Id, Pids, Result, Tree, ROOT,
@@ -21,15 +22,19 @@ impl Controllers {
     pub const CPU: Controllers = Controllers(1);
     pub const MEMORY: Controllers = Controllers(2);
     pub const PIDS: Controllers = Controllers(4);
+    pub const CPUSET: Controllers = Controllers(8);
     /// Each with its name, in the order Linux lists them.
-    const NAMED: [(Controllers, &'static str); 3] = [
+    const NAMED: [(Controllers, &'static str); 4] = [
+        (Controllers::CPUSET, "cpuset"),
         (Controllers::CPU, "cpu"),
         (Controllers::MEMORY, "memory"),
         (Controllers::PIDS, "pids"),
     ];
     /// The controllers that tell the threads of one process apart, so that
     /// a group's own processes may compete with its children.
-    const THREADED: Controllers = Controllers(Controllers::CPU.0 | Controllers::PIDS.0);
+    const THREADED: Controllers = Controllers::CPU
+        .with(Controllers::PIDS)
+        .with(Controllers::CPUSET);
 
     pub const fn with(self, other: Controllers) -> Controllers {
         Controllers(self.0 | other.0)
@@ -270,6 +275,10 @@ impl<T: Clone> Tree<T> {
             }
             if changed.contains(Controllers::MEMORY) {
                 group.memory = Memory::new();
+            }
+            if changed.contains(Controllers::CPUSET) {
+                group.cpuset = Cpuset::with(group.cpuset.effective());
+                self.share_cpus(child);
             }
         }
         Ok((enable, disable))

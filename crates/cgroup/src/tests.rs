@@ -838,3 +838,179 @@ fn a_program_fits_the_hook_it_was_made_for() {
     let unfit = bpf::socket::Program::check(allow, Kind::Filter, |_| None).unwrap();
     assert!(!Program::Socket(unfit).fits(Hook::Socket(Kind::Filter)));
 }
+
+/// A tree of a machine with four CPUs, whose groups can have some of them.
+fn cpuset_tree() -> Tree<Id> {
+    let mut tree = Tree::new(ROOT, ALL.with(Controllers::CPUSET)).with_cpus(0b1111);
+    give(&mut tree, ROOT, "+cpuset").unwrap();
+    tree
+}
+
+#[test]
+fn cpus_are_some_of_those_of_the_group_above() {
+    let mut tree = cpuset_tree();
+    let a = make(&mut tree, ROOT, "a");
+    give(&mut tree, a, "+cpuset").unwrap();
+    let b = make(&mut tree, a, "b");
+    let both = |tree: &Tree<Id>| {
+        [a, b].map(|id| {
+            let text = read(tree, id, File::CpusetCpusEffective);
+            assert_eq!(text, cpuset::list(tree.cpus(id)));
+            text
+        })
+    };
+    assert_eq!(both(&tree), ["0-3\n", "0-3\n"]);
+    assert_eq!(
+        write(&mut tree, b, File::CpusetCpus, "1-2"),
+        Ok(Effect::Cpus)
+    );
+    assert_eq!(both(&tree), ["0-3\n", "1-2\n"]);
+    assert_eq!(
+        write(&mut tree, a, File::CpusetCpus, "2-3"),
+        Ok(Effect::Cpus)
+    );
+    assert_eq!(both(&tree), ["2-3\n", "2\n"]);
+    // Nothing that the group asks for is there, so it has all there is.
+    assert_eq!(write(&mut tree, a, File::CpusetCpus, "3"), Ok(Effect::Cpus));
+    assert_eq!(both(&tree), ["3\n", "3\n"]);
+    assert_eq!(read(&tree, b, File::CpusetCpus), "1-2\n");
+    assert_eq!(
+        write(&mut tree, a, File::CpusetCpus, "\n"),
+        Ok(Effect::Cpus)
+    );
+    assert_eq!(both(&tree), ["0-3\n", "1-2\n"]);
+    assert_eq!(read(&tree, a, File::CpusetCpus), "\n");
+    // A new group begins with what the one above has.
+    let c = make(&mut tree, b, "c");
+    assert_eq!(tree.cpus(c), 0b0110);
+    assert_eq!(
+        write(&mut tree, b, File::CpusetCpus, "2,1"),
+        Ok(Effect::Nothing)
+    );
+}
+
+#[test]
+fn groups_without_cpuset_use_what_the_nearest_above_has() {
+    let mut tree = cpuset_tree();
+    let a = make(&mut tree, ROOT, "a");
+    let b = make(&mut tree, a, "b");
+    write(&mut tree, a, File::CpusetCpus, "1").unwrap();
+    assert!(!tree.has(b, File::CpusetCpusEffective));
+    assert_eq!(tree.cpus(b), 0b0010);
+    write(&mut tree, a, File::CpusetCpus, "0-1").unwrap();
+    give(&mut tree, a, "+cpuset").unwrap();
+    write(&mut tree, b, File::CpusetCpus, "0").unwrap();
+    assert_eq!(tree.cpus(b), 0b0001);
+    give(&mut tree, a, "-cpuset").unwrap();
+    assert_eq!(tree.cpus(b), 0b0011);
+    give(&mut tree, a, "+cpuset").unwrap();
+    assert_eq!(read(&tree, b, File::CpusetCpus), "\n");
+}
+
+#[test]
+fn a_group_asks_for_what_there_is_or_for_nothing() {
+    let mut tree = cpuset_tree();
+    let a = make(&mut tree, ROOT, "a");
+    tree.join(a, ONE);
+    for (file, effect) in [
+        (File::CpusetCpus, Effect::Cpus),
+        (File::CpusetMems, Effect::Nothing),
+    ] {
+        assert_eq!(write(&mut tree, a, file, "0"), Ok(effect));
+        assert_eq!(read(&tree, a, file), "0\n");
+        assert_eq!(write(&mut tree, a, file, ""), Ok(effect));
+        assert_eq!(read(&tree, a, file), "\n");
+    }
+    assert_eq!(
+        write(&mut tree, a, File::CpusetCpus, "4"),
+        Err(Errno::ERANGE)
+    );
+    assert_eq!(
+        write(&mut tree, a, File::CpusetMems, "1"),
+        Err(Errno::EINVAL)
+    );
+}
+
+#[test]
+fn the_root_only_shows_what_the_machine_has() {
+    let mut tree = cpuset_tree();
+    let a = make(&mut tree, ROOT, "a");
+    for file in File::all().filter(|file| file.controller() == Controllers::CPUSET) {
+        let shown = match file {
+            File::CpusetCpusEffective => Some("0-3\n"),
+            File::CpusetMemsEffective => Some("0\n"),
+            _ => None,
+        };
+        assert_eq!(tree.has(ROOT, file), shown.is_some(), "{file:?}");
+        assert!(tree.has(a, file));
+        if let Some(shown) = shown {
+            assert_eq!(read(&tree, ROOT, file), shown);
+            assert_eq!(write(&mut tree, ROOT, file, "0"), Err(Errno::EINVAL));
+        }
+    }
+}
+
+#[test]
+fn exclusive_cpus_go_down_and_to_one_group() {
+    let mut tree = cpuset_tree();
+    let a = make(&mut tree, ROOT, "a");
+    let b = make(&mut tree, ROOT, "b");
+    give(&mut tree, a, "+cpuset").unwrap();
+    let c = make(&mut tree, a, "c");
+    let exclusive =
+        |tree: &mut Tree<Id>, id, text| write(tree, id, File::CpusetCpusExclusive, text);
+    exclusive(&mut tree, c, "1-2").unwrap();
+    let effective = File::CpusetCpusExclusiveEffective;
+    assert_eq!(read(&tree, c, effective), "\n");
+    exclusive(&mut tree, a, "2-3").unwrap();
+    assert_eq!(read(&tree, a, effective), "2-3\n");
+    assert_eq!(read(&tree, c, effective), "2\n");
+    assert_eq!(read(&tree, c, File::CpusetCpusExclusive), "1-2\n");
+    assert_eq!(exclusive(&mut tree, b, "0,3"), Err(Errno::EINVAL));
+    exclusive(&mut tree, b, "0").unwrap();
+    // No group takes all that another asks for.
+    exclusive(&mut tree, b, "").unwrap();
+    write(&mut tree, b, File::CpusetCpus, "0-1").unwrap();
+    assert_eq!(exclusive(&mut tree, a, "0-1"), Err(Errno::EINVAL));
+    // One may ask for less than another has for its own.
+    write(&mut tree, b, File::CpusetCpus, "3").unwrap();
+    exclusive(&mut tree, b, "1").unwrap();
+    assert_eq!(tree.cpus(a), 0b1111);
+}
+
+#[test]
+fn a_partition_is_an_invalid_one() {
+    let mut tree = cpuset_tree();
+    let a = make(&mut tree, ROOT, "a");
+    let b = make(&mut tree, ROOT, "b");
+    give(&mut tree, a, "+cpuset").unwrap();
+    let c = make(&mut tree, a, "c");
+    let file = File::CpusetCpusPartition;
+    assert_eq!(read(&tree, a, file), "member\n");
+    assert_eq!(write(&mut tree, a, file, "leaf"), Err(Errno::EINVAL));
+    tree.take_changed();
+    assert_eq!(write(&mut tree, a, file, "root\n"), Ok(Effect::Nothing));
+    assert_eq!(tree.take_changed(), [(a, file)]);
+    let empty = "invalid (cpuset.cpus and cpuset.cpus.exclusive are empty)\n";
+    assert_eq!(read(&tree, a, file), format!("root {empty}"));
+    write(&mut tree, a, file, "isolated").unwrap();
+    assert_eq!(read(&tree, a, file), format!("isolated {empty}"));
+    write(&mut tree, a, File::CpusetCpus, "0-1").unwrap();
+    assert_eq!(
+        read(&tree, a, file),
+        "isolated invalid (Parent unable to distribute cpu downstream)\n"
+    );
+    write(&mut tree, b, File::CpusetCpus, "1").unwrap();
+    assert_eq!(
+        read(&tree, a, file),
+        "isolated invalid (Cpu list in cpuset.cpus not exclusive)\n"
+    );
+    write(&mut tree, c, File::CpusetCpus, "0").unwrap();
+    write(&mut tree, c, file, "root").unwrap();
+    assert_eq!(
+        read(&tree, c, file),
+        "root invalid (Invalid cpu list in cpuset.cpus.exclusive)\n"
+    );
+    write(&mut tree, a, file, "member").unwrap();
+    assert_eq!(read(&tree, a, file), "member\n");
+}

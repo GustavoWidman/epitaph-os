@@ -35,6 +35,8 @@ use crate::{
 pub(super) const TESTS: &[Test] = &[
     ("fork_meets_changes", fork_meets_changes),
     ("fork_into_a_group", fork_into_a_group),
+    ("forks_meet_cpus", forks_meet_cpus),
+    ("changes_meet_cpus", changes_meet_cpus),
     ("forks_out_of_memory", forks_out_of_memory),
     ("races", races),
     ("memory_races", memory_races),
@@ -116,11 +118,29 @@ impl World {
         with_tree(|tree| match tree.write(id, File::SubtreeControl, change)? {
             Effect::Control(enabled, disabled) => {
                 cgroup::control(tree, id, (enabled, disabled), &self.cred);
-                Ok(())
+                Ok(cgroup::processes_within(tree, id))
             }
             _ => Err(Errno::EINVAL),
         })
+        .map(cgroup::grant_each)
         .map_err(|_| "the controller stays as it is")
+    }
+
+    /// Has group `id` ask for `cpus`, which takes a user thread otherwise.
+    fn allow(&self, id: Id, cpus: CpuSet) -> TestResult {
+        self.ask(id, cpus).map(cgroup::grant_each)
+    }
+
+    /// The first half of that: the processes that are to be granted them.
+    fn ask(&self, id: Id, cpus: CpuSet) -> Result<Vec<Arc<Process>>> {
+        let list = ::cgroup::cpuset::list(cpus.0);
+        with_tree(
+            |tree| match tree.write(id, File::CpusetCpus, list.as_bytes())? {
+                Effect::Cpus => Ok(cgroup::processes_within(tree, id)),
+                _ => Err(Errno::EINVAL),
+            },
+        )
+        .map_err(|_| "the group does not get other CPUs")
     }
 
     /// Whether the group at `path` counts `pids` threads and says
@@ -294,6 +314,122 @@ fn fork_into_a_group() -> TestResult {
     check(killed, "a child outlives the kill of its group")?;
     child.end();
     parent.end();
+    for group in ["/a", "/b"] {
+        world.remove(group).map_err(|_| "a group stays busy")?;
+    }
+    Ok(())
+}
+
+/// A child has the CPUs that its group has when it joins, also if those are
+/// others than when the fork began, and other ones after that too.
+fn forks_meet_cpus() -> TestResult {
+    let online = percpu::online();
+    let Some(last) = online.iter().last().filter(|last| *last > 0) else {
+        // There is only one set of CPUs to have.
+        return Ok(());
+    };
+    let (first, last) = (CpuSet(1), CpuSet(1 << last));
+    let world = World::new()?;
+    world.control(ROOT, b"+cpuset")?;
+    let (parent, a) = parent_in(&world, "/a")?;
+    let b = world.create("/b")?;
+    let has = |process: &Still, cpus| process.task.affinity().intersect(online) == cpus;
+    check(has(&parent, online), "a group begins with too few CPUs")?;
+
+    let place = parent.fork(None)?;
+    let child = Still::new(&world)?;
+    world.allow(a, first)?;
+    check(has(&parent, first), "a process keeps CPUs its group lost")?;
+    check(
+        has(&child, online),
+        "a child has CPUs before it has a group",
+    )?;
+    place.add_process(parent.thread(), &child.process, &child.task);
+    check(has(&child, first), "a child has CPUs its group lost")?;
+    world.allow(a, last)?;
+    check(
+        has(&parent, last) && has(&child, last),
+        "a change misses who is in the group",
+    )?;
+
+    let place = child.fork(None)?;
+    let grandchild = Still::new(&world)?;
+    world.allow(b, first)?;
+    child.move_to(b);
+    place.add_process(child.thread(), &grandchild.process, &grandchild.task);
+    check(
+        has(&child, first) && has(&grandchild, first),
+        "who moved does not have the CPUs of the new group",
+    )?;
+    child.move_to(ROOT);
+    check(has(&child, online), "the root lacks a CPU")?;
+
+    for process in [grandchild, child, parent] {
+        process.end();
+    }
+    for group in ["/a", "/b"] {
+        world.remove(group).map_err(|_| "a group stays busy")?;
+    }
+    Ok(())
+}
+
+/// Between the processes that a writer grants the CPUs of their group, others
+/// write, fork, move, and end along with their group. Everybody has the CPUs
+/// of the group it is in once the first writer is done.
+fn changes_meet_cpus() -> TestResult {
+    let online = percpu::online();
+    let Some(last) = online.iter().last().filter(|last| *last > 0) else {
+        // There is only one set of CPUs to have.
+        return Ok(());
+    };
+    let (first, last) = (CpuSet(1), CpuSet(1 << last));
+    let world = World::new()?;
+    world.control(ROOT, b"+cpuset")?;
+    let (parent, a) = parent_in(&world, "/a")?;
+    let (gone, _) = parent_in(&world, "/a/c")?;
+    let b = world.create("/b")?;
+    world.allow(b, first)?;
+    let sibling = Still::child_of(&parent, &world)?;
+    let mover = Still::child_of(&parent, &world)?;
+    let has = |process: &Still, cpus| process.task.affinity().intersect(online) == cpus;
+
+    let (done, waiting): (Vec<_>, Vec<_>) = world
+        .ask(a, first)?
+        .into_iter()
+        .partition(|process| Arc::ptr_eq(process, &parent.process));
+    check(
+        (done.len(), waiting.len()) == (1, 3),
+        "a change misses who is in the group",
+    )?;
+    cgroup::grant_each(done);
+    check(
+        has(&parent, first) && has(&sibling, online),
+        "a grant reaches more than its process",
+    )?;
+    let child = Still::child_of(&sibling, &world)?;
+    check(has(&child, first), "a child has CPUs its group lost")?;
+
+    world.allow(a, last)?;
+    mover.move_to(b);
+    gone.end();
+    world
+        .remove("/a/c")
+        .map_err(|_| "a group without processes stays")?;
+    cgroup::grant_each(waiting);
+    check(
+        [&parent, &sibling, &child]
+            .into_iter()
+            .all(|it| has(it, last)),
+        "the writer that began first wins",
+    )?;
+    check(
+        has(&mover, first),
+        "who moved has the CPUs of its old group",
+    )?;
+
+    for process in [mover, child, sibling, parent] {
+        process.end();
+    }
     for group in ["/a", "/b"] {
         world.remove(group).map_err(|_| "a group stays busy")?;
     }

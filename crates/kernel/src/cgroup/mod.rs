@@ -32,7 +32,7 @@ use self::files::Dir;
 use crate::{
     mm::PAGE_SIZE,
     namespace::CgroupNs,
-    percpu,
+    percpu::{self, CpuSet},
     process::{
         self,
         signal::{self, SI_KERNEL},
@@ -60,8 +60,9 @@ pub fn with_tree<R>(f: impl FnOnce(&mut Tree) -> R) -> R {
         let root = Dir::new(ROOT, 0o555, 0, 0, None);
         let controllers = Controllers::CPU
             .with(Controllers::MEMORY)
-            .with(Controllers::PIDS);
-        IrqSpinLock::new(Tree::new(root, controllers))
+            .with(Controllers::PIDS)
+            .with(Controllers::CPUSET);
+        IrqSpinLock::new(Tree::new(root, controllers).with_cpus(percpu::online().0))
     });
     let (result, changed) = {
         let mut tree = tree.lock();
@@ -97,7 +98,7 @@ pub fn controllers() -> String {
 
 /// Every process in group `id` or below it. Call it with the hierarchy, so
 /// that none moves meanwhile.
-fn processes_within(tree: &Tree, id: Id) -> Vec<Arc<Process>> {
+pub(crate) fn processes_within(tree: &Tree, id: Id) -> Vec<Arc<Process>> {
     let mut found = Vec::new();
     process::for_each(|process| {
         let group = process.membership().group();
@@ -245,6 +246,38 @@ pub fn place(tree: &Tree, id: Id) -> Option<Place> {
     })
 }
 
+/// The CPUs that the tasks of group `id` may run on.
+pub fn cpus(tree: &Tree, id: Id) -> CpuSet {
+    match id {
+        ROOT => CpuSet::ALL,
+        id => CpuSet(tree.cpus(id)),
+    }
+}
+
+/// Has `processes`, those of a group whose CPUs changed, run on what their
+/// groups have now. The hierarchy is free between any two of them, for there
+/// may be many. Nobody is left with other CPUs than those of its group: a
+/// grant reads them anew, so the last of several writers wins for every
+/// process, and who forks or moves meanwhile takes them from the hierarchy.
+pub(crate) fn grant_each(processes: Vec<Arc<Process>>) {
+    for process in processes {
+        with_tree(|tree| process.grant(tree));
+    }
+}
+
+/// What `/proc/<pid>/cpuset` shows of `process` to the caller: the group that
+/// its CPUs are those of. `ESRCH` once it is reaped and its group is gone.
+pub fn cpuset_of(process: &Process) -> Result<Vec<u8>, Errno> {
+    let from = CgroupNs::current().root();
+    with_tree(|tree| {
+        let group = process.membership().group();
+        tree.path(group, from)?;
+        let group = tree.nearest_with(group, Controllers::CPUSET);
+        tree.path(group.unwrap_or(ROOT), from)
+    })
+    .ok_or(Errno::ESRCH)
+}
+
 /// Who does something to a group: for a file of it, whoever opened that.
 pub struct Doer<'a> {
     pub cred: &'a Cred,
@@ -285,7 +318,12 @@ fn write(id: Id, file: File, data: &[u8], doer: &Doer) -> Result<(), Errno> {
             }
             Effect::Control(enabled, disabled) => {
                 control(tree, id, (enabled, disabled), &process::cred());
+                // Those that come to have it ask for nothing yet.
+                if disabled.contains(Controllers::CPUSET) {
+                    within = processes_within(tree, id);
+                }
             }
+            Effect::Cpus => within = processes_within(tree, id),
             Effect::Cpu => tree.handle(id).cpu().configure(tree.cpu(id)),
             Effect::Memory => {
                 account = tree.handle(id).memory();
@@ -303,19 +341,22 @@ fn write(id: Id, file: File, data: &[u8], doer: &Doer) -> Result<(), Errno> {
             _ => memory::enforce(&account),
         }
     }
-    for process in within {
-        if effect == Effect::Kill {
-            let _ = signal::send_process(&process, signal::info(Signal::SIGKILL, SI_KERNEL));
-        } else {
-            process.regroup();
+    match effect {
+        Effect::Cpus | Effect::Control(..) => grant_each(within),
+        Effect::Kill => {
+            for process in within {
+                let _ = signal::send_process(&process, signal::info(Signal::SIGKILL, SI_KERNEL));
+            }
         }
+        _ => within.iter().for_each(|process| process.regroup()),
     }
     Ok(())
 }
 
 /// Has the groups directly below group `id`, whose files are to be those of
 /// whoever has `cred`, controlled by the first of two sets of controllers
-/// from now on, and no longer by the second.
+/// from now on, and no longer by the second. If `cpuset` is one of those,
+/// [`grant_each`] must follow.
 pub(crate) fn control(
     tree: &Tree,
     id: Id,
@@ -363,11 +404,29 @@ fn attach(id: Id, data: &[u8], doer: &Doer, thread: bool) -> Result<(), Errno> {
         if thread && from != id {
             return Err(Errno::EOPNOTSUPP);
         }
+        if tree.cpus(from) != tree.cpus(id) {
+            check_schedule(&process)?;
+        }
         process.move_to(tree, id);
         Ok(process)
     })?;
     process.regroup();
     Ok(())
+}
+
+/// Whether the caller may give `process` other CPUs. `EPERM` if a thread of
+/// it has a capability that the caller lacks.
+fn check_schedule(process: &Process) -> Result<(), Errno> {
+    let own = process::cred();
+    let outranked = |thread: &process::Thread| own.is_outranked_by(&thread.own_cred());
+    let refused = process.with_threads(|tasks| {
+        let mut users = tasks.iter().filter_map(|task| task.user());
+        users.any(outranked)
+    });
+    match refused {
+        true => Err(Errno::EPERM),
+        false => Ok(()),
+    }
 }
 
 /// The process of the thread the caller knows as `tid`, or its own for 0.
