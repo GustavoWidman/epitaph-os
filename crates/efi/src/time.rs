@@ -24,7 +24,45 @@ const DAY: u64 = 86_400;
 /// The years a clock may show. None before 1970 can be told in seconds since.
 const YEARS: core::ops::RangeInclusive<u16> = 1970..=9999;
 
+/// Bits of `daylight`: whether the zone has summer time, and whether it is.
+const HAS_SUMMER: u8 = 1 << 0;
+const IS_SUMMER: u8 = 1 << 1;
+
 impl Time {
+    /// The time of a clock that shows this month and day, and this hour,
+    /// minute and second. `None` if there is none.
+    pub fn new(year: u16, [month, day]: [u8; 2], [hour, minute, second]: [u8; 3]) -> Option<Self> {
+        let time = Self {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            zone: NO_ZONE,
+            ..Self::default()
+        };
+        time.unix_seconds().map(|_| time)
+    }
+
+    /// The day of the week, from Sunday, which is 0.
+    pub fn weekday(&self) -> u8 {
+        // The first day of 1970 was a Thursday.
+        let days = self.unix_seconds().unwrap_or(0) / DAY;
+        ((days + 4) % 7) as u8
+    }
+
+    /// The day of the year, of which the first is 0.
+    pub fn day_of_year(&self) -> u16 {
+        let days = self.unix_seconds().unwrap_or(0) / DAY;
+        (days - days_before_year(self.year.max(1970))) as u16
+    }
+
+    /// Whether it is summer time, if the firmware knows.
+    pub fn is_summer(&self) -> Option<bool> {
+        (self.daylight & HAS_SUMMER != 0).then_some(self.daylight & IS_SUMMER != 0)
+    }
+
     /// The seconds since 1970, or `None` for what is no time.
     pub fn unix_seconds(&self) -> Option<u64> {
         let fits = YEARS.contains(&self.year)
@@ -138,6 +176,29 @@ mod tests {
         }
         assert_eq!(Time::from_unix_seconds(253_402_300_800), None);
         assert_eq!(Time::from_unix_seconds(u64::MAX), None);
+    }
+
+    #[test]
+    fn days_are_counted() {
+        let day = |year, date| Time::new(year, date, [1, 2, 3]).unwrap();
+        let first = day(1970, [1, 1]);
+        assert_eq!((first.weekday(), first.day_of_year()), (4, 0));
+        let leap = day(2000, [2, 29]);
+        assert_eq!((leap.weekday(), leap.day_of_year()), (2, 59));
+        let last = day(2024, [12, 31]);
+        assert_eq!((last.weekday(), last.day_of_year()), (2, 365));
+        assert_eq!(Time::new(2023, [2, 29], [0; 3]), None);
+    }
+
+    #[test]
+    fn summer_time_may_be_unknown() {
+        for (daylight, summer) in [(0, None), (1, Some(false)), (3, Some(true)), (2, None)] {
+            let time = Time {
+                daylight,
+                ..Time::default()
+            };
+            assert_eq!(time.is_summer(), summer);
+        }
     }
 
     #[test]

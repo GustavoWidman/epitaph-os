@@ -17,6 +17,16 @@ pub const ATTRIBUTES: u32 = (1 << 7) - 1;
 /// with less.
 pub const NAME_BYTES: usize = 512;
 
+/// The room for variables that Linux leaves free on a PC: there is firmware
+/// that never starts again when it runs out.
+pub const RESERVE: u64 = 5 << 10;
+
+/// Whether `reserve` bytes stay free of the `left` when `size` more are taken.
+/// It is for the firmware to refuse what does not fit at all.
+pub fn leaves(reserve: u64, left: u64, size: u64) -> bool {
+    left.wrapping_sub(size) >= reserve
+}
+
 /// A variable: its name, which ends with a zero, and whose it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Variable {
@@ -266,6 +276,15 @@ mod tests {
         assert!(!variable.is_removable());
         variable.vendor = Guid::LINUX_CRASH;
         assert!(variable.is_removable());
+    }
+
+    #[test]
+    fn the_reserve_stays_free() {
+        assert!(leaves(RESERVE, 10_000, 4_880));
+        assert!(!leaves(RESERVE, 10_000, 4_881));
+        assert!(!leaves(RESERVE, 10_000, 10_000));
+        assert!(leaves(RESERVE, 10_000, 10_001));
+        assert!(leaves(0, 1, 1));
     }
 
     #[test]
