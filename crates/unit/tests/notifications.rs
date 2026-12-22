@@ -53,3 +53,22 @@ fn stored_descriptors_go_by_a_name_that_fits_among_others() {
         assert_eq!(Notification::parse(text).store, wanted, "{text}");
     }
 }
+
+#[test]
+fn a_flood_of_bad_notifications_leaves_the_log_alone() {
+    let service = "[Unit]\nDefaultDependencies=no\n[Service]\nNotifyAccess=main\n\
+                   ExecStart=/daemon";
+    let mut world = World::new(&[("a.service", service)]);
+    let refusals = |world: &World| {
+        let is_one = |line: &&String| line.contains("ignored a notification");
+        world.log.iter().filter(is_one).count()
+    };
+    for run in 1..=2 {
+        world.start("a.service");
+        for _ in 0..1000 {
+            world.notify_from("a.service", 4, "STATUS=flood");
+        }
+        assert_eq!(refusals(&world), 10 * run);
+        world.stop("a.service");
+    }
+}
