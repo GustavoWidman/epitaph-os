@@ -1,13 +1,14 @@
 //! `timer_create` and its relatives: every way to tell of a timer, the
 //! clocks, overruns, signals that are ignored or belong to a timer that has
-//! been set again, what `fork` and `execve` leave, and how many there may
-//! be.
+//! been set again, what `fork` and `execve` leave, how many there may be, and
+//! what is left of one whose process ends.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use cases::identity::{become_user, expect, isolated, must, GROUP, USER};
+use cases::namespaces::{unshare, CLONE_NEWPID};
 use cases::raw::{at, call, text, Sys, EAGAIN, EFAULT, EINVAL, EOPNOTSUPP};
 use cases::signals::{block, pending, take, take_within, SI_TIMER};
 use cases::{fail, sys};
@@ -431,6 +432,80 @@ fn limit() {
     });
 }
 
+const SIGKILL: i32 = 9;
+
+/// A repeating timer whose signal ends the process, and goes on to run out
+/// while that ends.
+fn to_the_end() {
+    let ended_by = |signal: i32, interval: i64| {
+        let child = sys::spawn(|| {
+            start(create(MONOTONIC, signal, 0), MS, interval);
+            thread::sleep(Duration::from_secs(20));
+            0
+        });
+        sys::term_signal(sys::wait(child))
+    };
+    expect(ended_by(SIGKILL, MS), Some(SIGKILL), "a timer's SIGKILL");
+    for _ in 0..20 {
+        let ended = ended_by(OTHER_RT, 1_000);
+        expect(ended, Some(OTHER_RT), "a timer's signal without a handler");
+    }
+
+    let child = sys::spawn(|| {
+        let main = must(call(Sys::gettid, []), "gettid") as i32;
+        let sibling = thread::spawn(move || {
+            let id = create_with(MONOTONIC, SIGEV_THREAD_ID, SIGKILL, main, 0);
+            start(must(id, "a timer for a sibling"), MS, MS);
+            thread::sleep(Duration::from_secs(20));
+        });
+        let _ = sibling.join();
+        0
+    });
+    let ended = sys::term_signal(sys::wait(child));
+    expect(ended, Some(SIGKILL), "a timer's SIGKILL to a sibling");
+}
+
+/// A process with a repeating timer is killed at any point of its period.
+fn killed_at_any_time() {
+    let rounds = if cases::emulated() { 50 } else { 300 };
+    for round in 0..rounds {
+        let (ready, tell) = sys::pipe_pair();
+        let child = sys::spawn(|| {
+            sys::set_handler(OTHER_RT, count as *const () as usize, sys::SA_RESTART);
+            start(create(MONOTONIC, OTHER_RT, 0), MS, MS);
+            let _ = sys::write_all(tell, b".");
+            loop {
+                thread::sleep(Duration::from_secs(1));
+            }
+        });
+        let mut byte = 0u8;
+        // SAFETY: `byte` has room for the one read, and the child is this
+        // process's own to kill.
+        unsafe {
+            sys::read(ready, (&raw mut byte).cast(), 1);
+            thread::sleep(Duration::from_micros(900 + round % 20 * 10));
+            sys::kill(child, SIGKILL);
+            sys::close(ready);
+            sys::close(tell);
+        }
+        let ended = sys::term_signal(sys::wait(child));
+        expect(ended, Some(SIGKILL), "the end of a process with a timer");
+    }
+}
+
+/// The first process of a namespace is spared its own SIGKILL.
+fn spared() {
+    isolated(|| {
+        must(unshare(CLONE_NEWPID), "unshare");
+        isolated(|| {
+            let id = create(MONOTONIC, SIGKILL, 0);
+            start(id, MS, MS);
+            thread::sleep(Duration::from_millis(5));
+            delete(id);
+        });
+    });
+}
+
 fn main() {
     block(&[SIGALRM, RT]);
     single_shots();
@@ -443,4 +518,7 @@ fn main() {
     listing();
     refusals();
     limit();
+    to_the_end();
+    killed_at_any_time();
+    spared();
 }
