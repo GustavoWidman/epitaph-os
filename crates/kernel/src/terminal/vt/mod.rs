@@ -320,10 +320,7 @@ pub(super) fn ioctl(tty: &Arc<Terminal>, cmd: u32, arg: u64) -> vfs::Result<u64>
         | KDSETLED
         | KDSETMODE
         | KDSKBMODE
-        | KDSKBENT
-        | KDSKBSENT
         | KDSKBDIACR
-        | KDKBDREP
         | KDSKBMETA
         | KDSKBLED
         | PIO_UNIMAP
@@ -333,6 +330,11 @@ pub(super) fn ioctl(tty: &Arc<Terminal>, cmd: u32, arg: u64) -> vfs::Result<u64>
         | KDSKBDIACRUC);
     if mutates && !permit {
         return Err(Errno::EPERM);
+    }
+    // What keys send and how they repeat is the same on every console, where
+    // others log in.
+    if matches!(cmd, KDSKBENT | KDSKBSENT | KDKBDREP) {
+        process::require(cred::Capability::SysTtyConfig)?;
     }
     match cmd {
         VT_OPENQRY..=VT_SETACTIVATE | VT_GETCONSIZECSRPOS => return switch::ioctl(tty, cmd, arg),

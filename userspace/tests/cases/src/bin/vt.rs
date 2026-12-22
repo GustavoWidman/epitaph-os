@@ -11,6 +11,11 @@ const KDGETMODE: u64 = 0x4b3b;
 const KDSETMODE: u64 = 0x4b3a;
 const KDGKBMODE: u64 = 0x4b44;
 const KDSKBMODE: u64 = 0x4b45;
+const KDGKBENT: u64 = 0x4b46;
+const KDSKBENT: u64 = 0x4b47;
+const KDGKBSENT: u64 = 0x4b48;
+const KDSKBSENT: u64 = 0x4b49;
+const KDKBDREP: u64 = 0x4b52;
 const EVIOCGID: u64 = 0x80084502;
 
 const VT_AUTO: u16 = 0;
@@ -27,6 +32,7 @@ fn main() {
     let (rows, cols) = size(front);
     assert!(rows > 0 && cols > 0);
     assert_eq!(size(other), (rows, cols));
+    shared_keys();
     let saved = termios(other);
     make_raw(other);
     write(other, b"\x1b[2;3H\x1b[6n").unwrap();
@@ -38,6 +44,44 @@ fn main() {
     keyboard(front);
     close(other);
     close(front);
+}
+
+/// The owner of a console sets its keyboard's mode, but not what the keys of
+/// every console do. The requests would leave all as it is. The console hangs
+/// up as its session ends, so it is one that nothing else here uses.
+fn shared_keys() {
+    use cases::{
+        identity,
+        raw::{call, Sys},
+        sys,
+    };
+    let try_all = |tty: i32| {
+        let mode = get(tty, KDGKBMODE).unwrap();
+        let mut entry = [0, 30, 0, 0u8];
+        control(tty, KDGKBENT, entry.as_mut_ptr() as u64).unwrap();
+        let mut string = [0u8; 513];
+        control(tty, KDGKBSENT, string.as_mut_ptr() as u64).unwrap();
+        let mut repeat = [0i32; 2];
+        [
+            control(tty, KDSKBMODE, mode as u64),
+            control(tty, KDSKBENT, entry.as_ptr() as u64),
+            control(tty, KDSKBSENT, string.as_ptr() as u64),
+            control(tty, KDKBDREP, repeat.as_mut_ptr() as u64),
+        ]
+        .map(|result| result.err())
+    };
+    let child = sys::spawn(|| {
+        const EPERM: Option<i32> = Some(1);
+        call(Sys::setsid, [0; 1]).unwrap();
+        let tty = open("/dev/tty62", O_RDWR).unwrap();
+        let own = call(Sys::getpid, [0; 1]).unwrap();
+        assert_eq!(get(tty, TIOCGSID), Ok(own as i32));
+        assert_eq!(try_all(tty), [None; 4], "as root");
+        identity::become_user(1000, 1000, &[]);
+        assert_eq!(try_all(tty), [None, EPERM, EPERM, EPERM], "as a user");
+        0
+    });
+    assert_eq!(sys::wait(child), 0);
 }
 
 fn switching(front: i32, other: i32) {
