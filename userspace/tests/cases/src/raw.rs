@@ -145,6 +145,7 @@ numbers! {
     migrate_pages 256 238
     mincore 27 232
     mlock 149 228
+    mlockall 151 230
     mkdirat 258 34
     mknodat 259 33
     mmap 9 222
@@ -167,6 +168,7 @@ numbers! {
     msgrcv 70 188
     msgsnd 69 189
     munlock 150 229
+    munlockall 152 231
     munmap 11 215
     name_to_handle_at 303 264
     nanosleep 35 101

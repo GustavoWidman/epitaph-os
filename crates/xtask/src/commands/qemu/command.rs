@@ -249,6 +249,7 @@ pub(crate) fn run_qemu(options: &RunOptions) -> Result<(), String> {
         faults: None,
         boots: true,
         flushes: true,
+        mib_a_second: None,
     };
     let root = root.as_deref().map(|image| Drive {
         id: "root",

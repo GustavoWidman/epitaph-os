@@ -12,7 +12,7 @@
 
 use std::ffi::c_int;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -20,8 +20,10 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use cases::bench::report;
 use cases::corefile::{self, CoreFile};
 use cases::groups::{spawn_in, Group};
+use cases::kernel_log::KernelLog;
 use cases::memory::{
     self, check, fault, Region, MAP_ANONYMOUS, MAP_PRIVATE, PAGE, PROT_READ, PROT_RW, SIGBUS,
 };
@@ -135,6 +137,7 @@ fn run(case: &str, disk: &str, seed: u64, steps: Option<usize>) {
         "encrypted" => encrypted(disk),
         "timings" => timings(disk),
         "crypt_timings" => crypt_timings(disk),
+        "hog" => hog(disk),
         _ => fail(format!("no case {case}")),
     }
 }
@@ -504,6 +507,333 @@ fn freed(what: &str, before: u64) {
             "{what}: {before} kB of swap were unused before and {after} kB after"
         ));
     }
+}
+
+/// The programs beside the hog, how often each answers, and how many answers
+/// of each are kept.
+const SERVICES: usize = 20;
+const EACH: Duration = Duration::from_millis(100);
+const ANSWERS: usize = 1500;
+
+/// What the processes of [`hog`] say of themselves.
+#[repr(C)]
+struct Told {
+    /// How many MiB the hog has.
+    held: AtomicU64,
+    is_over: AtomicU32,
+    ready: AtomicU32,
+    /// The longest answer of a service, and the latest that the locked
+    /// sleeper was, as [`noted`] keeps them.
+    longest: AtomicU64,
+    late: AtomicU64,
+    /// How often the reader had to wait for a page of its file.
+    read_again: AtomicU64,
+    /// How many answers each service gave, and how many µs each took from
+    /// when it was due.
+    answers: [AtomicU32; SERVICES],
+    took: [[AtomicU32; ANSWERS]; SERVICES],
+}
+
+/// The time all CPUs spent in the kernel, and at all.
+fn cpu_times() -> [f64; 2] {
+    let text = fs::read_to_string("/proc/stat").unwrap_or_default();
+    let line = text.lines().next().unwrap_or_default();
+    let times: Vec<f64> = line
+        .split_whitespace()
+        .filter_map(|it| it.parse().ok())
+        .collect();
+    [times[2], times.iter().take(8).sum()]
+}
+
+fn has_ended(pid: sys::Pid) -> bool {
+    // SAFETY: no status is asked for.
+    unsafe { sys::waitpid(pid, std::ptr::null_mut(), sys::WNOHANG) == pid }
+}
+
+/// Keeps the longest time in `most`, in µs, above when that was, in ms after
+/// `epoch`.
+fn note(most: &AtomicU64, took: u32, epoch: Instant) {
+    let now = epoch.elapsed().as_millis() as u64;
+    most.fetch_max(u64::from(took) << 32 | now, Ordering::SeqCst);
+}
+
+/// What [`note`] kept: how many ms it was, and when, in seconds after what is
+/// `before` after the epoch.
+fn noted(most: &AtomicU64, before: Duration) -> [f64; 2] {
+    let most = most.load(Ordering::SeqCst);
+    let when = (most & u64::from(u32::MAX)) as f64 / 1000.0;
+    [(most >> 32) as f64 / 1000.0, when - before.as_secs_f64()]
+}
+
+/// Answers ten times a second as the service `me`, each time with `part`
+/// pages of memory and as many of `file`, while five times as many lie idle.
+fn serve(told: &Told, me: usize, file: &File, part: usize, epoch: Instant) {
+    let bytes = part * PAGE;
+    let of_file = (me * bytes) as u64;
+    let args = [0, bytes as u64, 1, 1, file.as_raw_fd() as u64, of_file];
+    let mapped = call(Sys::mmap, args).unwrap_or_else(|errno| fail(format!("mmap: {errno}")));
+    let (used, idle) = (private(part), private(5 * part));
+    fill(&idle, 0..idle.pages, 8);
+    fill(&used, 0..part, 7);
+    told.ready.fetch_add(1, Ordering::SeqCst);
+    let mut due = Instant::now() + EACH * me as u32 / SERVICES as u32;
+    for round in 0..ANSWERS {
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        if told.is_over.load(Ordering::SeqCst) != 0 {
+            break;
+        }
+        for page in 0..part {
+            used.set(page, round as u8);
+            // SAFETY: the file is mapped there, and nobody shortens it.
+            unsafe { ((mapped as usize + page * PAGE) as *const u8).read_volatile() };
+        }
+        let took = due.elapsed().as_micros() as u32;
+        note(&told.longest, took, epoch);
+        told.took[me][round].store(took, Ordering::SeqCst);
+        told.answers[me].store(round as u32 + 1, Ordering::SeqCst);
+        due = (due + EACH).max(Instant::now());
+    }
+}
+
+/// Sleeps with its memory locked, has the kernel allocate some, and tells
+/// how much longer than the sleep the two took at most.
+fn sleep_locked(told: &Told, epoch: Instant) {
+    while told.is_over.load(Ordering::SeqCst) == 0 {
+        let before = Instant::now();
+        std::thread::sleep(EACH);
+        let mut text = [0; 4096];
+        let read = File::open("/proc/self/stat").and_then(|mut stat| stat.read(&mut text));
+        read.unwrap_or_else(|err| fail(format!("/proc/self/stat: {err}")));
+        let late = before.elapsed().saturating_sub(EACH).as_micros() as u32;
+        note(&told.late, late, epoch);
+    }
+}
+
+/// Maps `file`, reads a word of each of its `pages` ten times a second, as a
+/// program uses its code, and tells how often it had to wait for one that had
+/// gone. Its own memory is locked, so that nothing else makes it wait.
+fn read_mapped(told: &Told, file: &File, pages: usize) {
+    let args = [0, (pages * PAGE) as u64, 1, 1, file.as_raw_fd() as u64, 0];
+    let mapped = call(Sys::mmap, args).unwrap_or_else(|errno| fail(format!("mmap: {errno}")));
+    let look = || {
+        for page in 0..pages {
+            // SAFETY: the file is mapped there, and nobody shortens it.
+            unsafe { ((mapped as usize + page * PAGE) as *const u8).read_volatile() };
+        }
+    };
+    look();
+    let before = waits();
+    told.ready.fetch_add(1, Ordering::SeqCst);
+    while told.is_over.load(Ordering::SeqCst) == 0 {
+        std::thread::sleep(EACH);
+        look();
+    }
+    told.read_again.store(waits() - before, Ordering::SeqCst);
+}
+
+/// The major faults of the caller.
+fn waits() -> u64 {
+    let text = fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let rest = text.rsplit_once(") ").map_or("", |(_, rest)| rest);
+    let field = rest.split(' ').nth(9).and_then(|field| field.parse().ok());
+    field.unwrap_or_else(|| fail(format!("the major faults in {text:?}")))
+}
+
+/// Takes memory for as long as it lives.
+fn take_all(told: &Told) -> ! {
+    let step = pages_of(memory()) / 24;
+    loop {
+        let more = private(step);
+        for part in 0..step.div_ceil(256) {
+            let first = part * 256;
+            fill(&more, first..(first + 256).min(step), 9);
+            told.held.fetch_add(1, Ordering::SeqCst);
+        }
+        std::mem::forget(more);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A program takes all memory and swap, on a disk that is slower than it,
+/// while small ones answer ten times a second. It must end soon after the
+/// swap is full, and nobody else may, or wait long.
+fn hog(disk: &str) {
+    const LOOK: Duration = Duration::from_millis(500);
+    const LONGEST: Duration = Duration::from_secs(40);
+    let area = Area::on(disk, 0);
+    must_lock();
+    let shared = Region::anonymous(size_of::<Told>().div_ceil(PAGE), memory::MAP_SHARED);
+    // SAFETY: the pages are there until the case ends, and only used as this.
+    let told = unsafe { &*shared.at.cast::<Told>() };
+    let part = pages_of(memory()) / 512;
+    const FILE: &str = "/hog-file";
+    fs::write(FILE, vec![5; part * PAGE * SERVICES])
+        .unwrap_or_else(|err| fail(format!("{FILE}: {err}")));
+    let file = File::open(FILE).unwrap_or_else(|err| fail(format!("{FILE}: {err}")));
+    let services = [(); SERVICES];
+    let (epoch, mut me) = (Instant::now(), 0);
+    let services = services.map(|()| {
+        let service = sys::spawn(|| {
+            end_with_parent();
+            unlock();
+            serve(told, me, &file, part, epoch);
+            0
+        });
+        me += 1;
+        service
+    });
+    const CODE: &str = "/hog-code";
+    let read = 8 * part;
+    fs::write(CODE, vec![6; read * PAGE]).unwrap_or_else(|err| fail(format!("{CODE}: {err}")));
+    let code = File::open(CODE).unwrap_or_else(|err| fail(format!("{CODE}: {err}")));
+    let reader = sys::spawn(|| {
+        end_with_parent();
+        lock_all(MCL_CURRENT);
+        read_mapped(told, &code, read);
+        0
+    });
+    until("the services are ready", || {
+        told.ready.load(Ordering::SeqCst) == SERVICES as u32 + 1
+    });
+    let answers = || {
+        told.answers
+            .each_ref()
+            .map(|it| it.load(Ordering::SeqCst) as usize)
+    };
+    let mut log = KernelLog::from_now();
+    let sleeper = sys::spawn(|| {
+        end_with_parent();
+        must_lock();
+        sleep_locked(told, epoch);
+        0
+    });
+    std::thread::sleep(Duration::from_secs(1));
+
+    let quiet = answers();
+    for most in [&told.longest, &told.late] {
+        most.store(0, Ordering::SeqCst);
+    }
+    let (cpu_before, start, began) = (cpu_times(), Instant::now(), epoch.elapsed());
+    let before = [vmstat("pswpin"), vmstat("pswpout")];
+    let taker = sys::spawn(|| {
+        end_with_parent();
+        unlock();
+        take_all(told)
+    });
+    let moved = || [vmstat("pswpin") - before[0], vmstat("pswpout") - before[1]];
+    let mut available = Vec::new();
+    let mut looked = start;
+    let mut has_gone = false;
+    while start.elapsed() < LONGEST && !has_gone {
+        std::thread::sleep(Duration::from_millis(5));
+        has_gone = has_ended(taker);
+        if has_gone || looked.elapsed() >= LOOK {
+            looked = Instant::now();
+            available.push(meminfo("MemAvailable") / 1024);
+            eprintln!(
+                "{:.2} s: {} MiB taken, {:?} pages in and out, {} kB free, {} kB of files, {} kB of swap free",
+                start.elapsed().as_secs_f64(),
+                told.held.load(Ordering::SeqCst),
+                moved(),
+                meminfo("MemFree"),
+                meminfo("Cached"),
+                meminfo("SwapFree"),
+            );
+        }
+    }
+    let ended = start.elapsed().as_secs_f64();
+    let (cpu, [pages_in, pages_out]) = (cpu_times(), moved());
+    if !has_gone {
+        // SAFETY: a signal to a child that nobody has reaped.
+        unsafe { sys::kill(taker, SIGKILL) };
+        sys::wait(taker);
+    }
+    // The services get back to work.
+    std::thread::sleep(Duration::from_secs(1));
+    told.is_over.store(1, Ordering::SeqCst);
+    let killed = services
+        .map(sys::wait)
+        .iter()
+        .filter(|&&it| it != 0)
+        .count();
+    let others = [sleeper, reader].map(sys::wait);
+    let read_again = told.read_again.load(Ordering::SeqCst);
+
+    let mut took: Vec<f64> = Vec::new();
+    for ((of_me, answers), quiet) in told.took.iter().zip(answers()).zip(quiet) {
+        let of_me = of_me[quiet.min(answers)..answers].iter();
+        took.extend(of_me.map(|it| f64::from(it.load(Ordering::SeqCst)) / 1000.0));
+    }
+    took.sort_by(f64::total_cmp);
+    available.sort_unstable();
+    let over = took.iter().filter(|&&took| took > 1000.0).count();
+    let [longest, longest_at] = noted(&told.longest, began);
+    let [late, late_at] = noted(&told.late, began);
+    let system = 100.0 * (cpu[0] - cpu_before[0]) / (cpu[1] - cpu_before[1]);
+    let mut bench = report();
+    for (name, value, unit) in [
+        ("ended", ended, "s"),
+        ("answers", took.len() as f64, "answers"),
+        ("answer_median", took[took.len() / 2], "ms"),
+        ("answer_longest", longest, "ms"),
+        ("answer_longest_at", longest_at, "s"),
+        ("answers_over_1s", over as f64, "answers"),
+        ("locked_late", late, "ms"),
+        ("locked_late_at", late_at, "s"),
+        ("read_again", read_again as f64 / read as f64, "times"),
+        ("pages_in", pages_in as f64, "pages"),
+        ("pages_out", pages_out as f64, "pages"),
+        ("system", system, "%"),
+        (
+            "available_median",
+            available[available.len() / 2] as f64,
+            "MiB",
+        ),
+    ] {
+        bench(&format!("swap_hog_{name}"), value, unit);
+    }
+    let _ = fs::remove_file(FILE);
+    let _ = fs::remove_file(CODE);
+    check("whether the hog ended by itself", has_gone, true);
+    check("the services that ended with it", killed, 0);
+    check("the locked sleeper and the reader", others, [0; 2]);
+    if pages_in > pages_out / 10 {
+        fail(format!(
+            "{pages_in} pages came back from swap of the {pages_out} that went there"
+        ));
+    }
+    if read_again > read as u64 / 4 {
+        fail(format!(
+            "the reader waited {read_again} times for one of its {read} pages"
+        ));
+    }
+    let own = log.killed("Out of memory", taker, "swap");
+    if own < 1024 {
+        fail(format!("the hog had {own} kB in memory"));
+    }
+    area.off();
+}
+
+/// Keeps the caller's memory from going to swap, and the caller from ending
+/// for memory.
+fn must_lock() {
+    lock_all(MCL_CURRENT | MCL_FUTURE);
+}
+
+const MCL_CURRENT: u64 = 1;
+const MCL_FUTURE: u64 = 2;
+
+fn lock_all(which: u64) {
+    let _ = fs::write("/proc/self/oom_score_adj", "-1000");
+    call(Sys::mlockall, [which])
+        .unwrap_or_else(|errno| fail(format!("mlockall failed with {errno}")));
+}
+
+/// Undoes [`must_lock`].
+fn unlock() {
+    let _ = fs::write("/proc/self/oom_score_adj", "0");
+    call(Sys::munlockall, [])
+        .unwrap_or_else(|errno| fail(format!("munlockall failed with {errno}")));
 }
 
 // The cases without a swap area.
