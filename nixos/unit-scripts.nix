@@ -4,7 +4,7 @@
 # whose unit has changed. Leave user and initrd units alone.
 { config, lib, pkgs, ... }:
 let
-  enabled = config.boot.epitaph.compiled.enable;
+  enabled = with config.boot.epitaph.compiled; enable && serviceScripts;
   compile = source:
     let
       closure = pkgs.closureInfo { rootPaths = [ source ]; };
@@ -23,6 +23,12 @@ let
     '';
 in
 {
+  options.boot.epitaph.compiled.serviceScripts = lib.mkOption {
+    type = lib.types.bool;
+    default = true;
+    description = "Whether the manager runs the shell scripts of services as programs of its own, where it can, instead of in Bash.";
+  };
+
   options.environment.etc = lib.mkOption {
     type = lib.types.attrsOf (lib.types.submodule ({ name, ... }: {
       options.source = lib.mkOption {
