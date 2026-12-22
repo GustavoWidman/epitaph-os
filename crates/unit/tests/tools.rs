@@ -1993,3 +1993,33 @@ fn since_takes_the_times_systemd_takes() {
         );
     }
 }
+
+#[test]
+fn until_bounds_the_log_from_above() {
+    let mut journal = Journal::new(1 << 20);
+    for second in [10, 20, 30] {
+        let mut entry = entry("web.service", 6, &second.to_string());
+        entry.clock.realtime = second * SEC;
+        journal.submit(entry.into(), |_, _| {});
+    }
+    let printed = |line: &str| {
+        let arguments: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+        let mut reading = read_arguments(&arguments, &"0".repeat(32), 40 * SEC)?.unwrap();
+        let mut messages = Vec::new();
+        for number in reading.start(&journal)..journal.range().end {
+            let entry = journal.get(number).unwrap();
+            if reading.takes(entry) {
+                messages.push(String::from_utf8_lossy(&entry.message).into_owned());
+            }
+        }
+        Ok::<_, String>(messages)
+    };
+    assert_eq!(printed("--until @20").unwrap(), ["10", "20"]);
+    assert_eq!(printed("-U -15s").unwrap(), ["10", "20"]);
+    assert_eq!(printed("--since=@15 --until=@25").unwrap(), ["20"]);
+    assert_eq!(printed("--until=@20 -n 1").unwrap(), ["20"]);
+    assert_eq!(
+        printed("--since=@25 --until=@15"),
+        Err("--since= must be before --until=.".to_string())
+    );
+}
