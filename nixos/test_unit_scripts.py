@@ -979,7 +979,8 @@ esac
         ]
 
         def run(argv, sig, group):
-            with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            # A buffer would keep what came with the first line from communicate().
+            with subprocess.Popen(argv, bufsize=0, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   env={"PATH": str(self.bin)}, start_new_session=True) as process:
                 try:
                     ready = process.stderr.readline()
