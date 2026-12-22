@@ -420,8 +420,11 @@ from the same page. A blocked root registers a generation under the map
 lock and waits on a private futex after releasing both locks. Returning
 calls advance the generation before waking waiters. A 10 ms timeout
 allows signal and mapping checks during an indefinitely blocked call.
-Indirect requests such as ring submissions reserve
-all writable code pages for the duration of the call. Asynchronous
+Indirect requests such as `ioctl` and ring submissions can write to any
+page and take any time. For the duration of such a call all writable
+code pages stay writable, and new units from them are checked ones, so
+that no thread waits for another's call. After the call each gives way
+to an ordinary unit within 64 entries. Asynchronous
 writes after the call returns still require kernel coordination.
 
 A dispatcher publishes the current epoch in its thread slot and checks

@@ -181,6 +181,65 @@ static int during_read(void) {
     return 0;
 }
 
+// A call that waits for a ring can write to any page, and here does so to
+// the one with the code. New code has to run there meanwhile, as only that
+// ends the call.
+extern unsigned alarm(unsigned);
+static int ring;
+static void *blocked_enter(void *unused) {
+    (void)unused;
+    enum { IO_URING_ENTER=426, GETEVENTS=1 };
+    __atomic_store_n(&reading,1,__ATOMIC_RELEASE);
+    return (void *)(word)(syscall(IO_URING_ENTER,ring,1,1,GETEVENTS,0,0)!=1);
+}
+static int during_enter(function run) {
+    enum { IO_URING_SETUP=425, READ=22, RW=3, SHARED=1 };
+    // struct io_uring_params: the offsets of both rings begin at 40 and 80.
+    uint params[30]={0};
+    ring=syscall(IO_URING_SETUP,4,params);
+    if (ring<0) return 50;
+    unsigned char *rings=mmap(0,PAGE,RW,SHARED,ring,0);
+    uint *entry=mmap(0,PAGE,RW,SHARED,ring,0x10000000);
+    unsigned char *done=mmap(0,PAGE,RW,SHARED,ring,0x8000000);
+    if (rings==(void *)-1 || entry==(void *)-1 || done==(void *)-1 || pipe(channel)) return 51;
+    entry[0]=READ;
+    entry[1]=channel[0];
+    *(word *)(entry+2)=-1UL;
+    *(word *)(entry+4)=(word)(code+8);
+    entry[6]=4;
+    ((uint *)(rings+params[16]))[0]=0;
+    __atomic_store_n((uint *)(rings+params[11]),1,__ATOMIC_RELEASE);
+    __atomic_store_n(&reading,0,__ATOMIC_RELEASE);
+    code[8]=0;
+    word waiter;
+    alarm(30);
+    if (pthread_create(&waiter,0,blocked_enter,0)) return 52;
+    while (!__atomic_load_n(&reading,__ATOMIC_ACQUIRE)) {}
+    usleep(20000);
+    for (uint i=100;i<110;i++) {
+        code[1]=instruction(i);
+        publish(code+1);
+        for (uint n=0;n<CALLS;n++) if (run()!=i) return 53;
+    }
+    uint data=0x9abc;
+    if (code[8] || write(channel[1],&data,4)!=4) return 54;
+    void *error;
+    if (pthread_join(waiter,&error) || error) return 55;
+    alarm(0);
+    int result=*(int *)(done+params[25]+8);
+    if (result!=4 || code[8]!=data) return 56;
+    // The page can be protected again, and stores to it still count.
+    for (uint i=110;i<120;i++) {
+        code[1]=instruction(i);
+        publish(code+1);
+        for (uint n=0;n<4*CALLS;n++) if (run()!=i) return 57;
+    }
+    initialize(code,19);
+    close(channel[0]);
+    close(channel[1]);
+    return close(ring);
+}
+
 int main(void){
     code=mmap(0,PAGE,RWX,PRIVATE_ANON,-1,0);
     if (code==(void *)-1) return 1;
@@ -235,6 +294,9 @@ int main(void){
     int copied=during_read();
     if (copied) return copied;
     if (run()!=19) return 49;
+    int entered=during_enter(run);
+    if (entered) return entered;
+    if (run()!=19) return 58;
     // Force a kernel copy to the same page through the EFAULT retry path.
 #ifdef __aarch64__
     enum { CLOCK_GETTIME = 113 };
