@@ -5,6 +5,7 @@ use std::ffi::c_int;
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, Instant};
 
 use cases::identity::{expect, must};
 use cases::ipc::{catch, expect_success, interrupt, until_asleep, Waiting};
@@ -15,6 +16,8 @@ use cases::sys;
 const PATH: &str = "/tmp/lock-waiters";
 const WAITERS: usize = 8;
 const ROUNDS: usize = 300;
+/// How long a lock is handed around.
+const ROUND: Duration = Duration::from_secs(1);
 const EDEADLK: i32 = 35;
 
 const F_SETLKW: u64 = 7;
@@ -173,6 +176,25 @@ fn deadlock() {
     expect_success(third, "the one behind it");
 }
 
+/// Those who only hand one lock around never wait in a circle, whoever of them
+/// comes first when it is let go.
+fn handed_around() {
+    let children = [(); 4].map(|()| {
+        sys::spawn(|| {
+            let file = open();
+            let start = Instant::now();
+            while start.elapsed() < ROUND {
+                must(lock(&file, F_WRLCK, 0, 1), "a lock");
+                must(lock(&file, F_UNLCK, 0, 1), "an unlock");
+            }
+            0
+        })
+    });
+    for child in children {
+        expect_success(child, "one of those that hand a lock around");
+    }
+}
+
 /// A signal ends a wait as the lock is let go, and the next one gets it.
 fn signals() {
     catch(sys::SIGUSR1, 0);
@@ -210,6 +232,7 @@ fn main() {
     one_by_one();
     readers();
     deadlock();
+    handed_around();
     signals();
     let _ = std::fs::remove_file(PATH);
 }
