@@ -158,8 +158,13 @@ struct Shared {
     soon: SpinLock<BTreeSet<u64>>,
     flusher: sched::WaitQueue,
     stop: AtomicBool,
-    /// The mounts of it in the tree.
+    /// The mounts of it in the tree. One that has none left never gets
+    /// another: its last unmount shuts it down.
     mounts: AtomicUsize,
+    /// Whether the last unmount is over and has let go of the device, and
+    /// where a mount of the same device waits for that.
+    is_gone: AtomicBool,
+    gone: sched::WaitQueue,
 }
 
 impl Shared {
@@ -548,6 +553,25 @@ impl Shared {
         forgotten
     }
 
+    /// Counts one mount more, unless the last is gone.
+    fn join(&self) -> bool {
+        let more = |mounts| (mounts > 0).then_some(mounts + 1);
+        self.mounts
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, more)
+            .is_ok()
+    }
+
+    /// Takes one mount off. With the last the filesystem shuts down and lets
+    /// go of the device.
+    fn leave(&self) {
+        if self.mounts.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.shut_down();
+            self.claim.lock().take();
+            self.is_gone.store(true, Ordering::Release);
+            self.gone.wake_all();
+        }
+    }
+
     /// Stops the flusher, writes everything out and takes a checkpoint.
     fn shut_down(&self) {
         self.stop.store(true, Ordering::Release);
@@ -772,35 +796,58 @@ pub(super) fn identify(bytes: &[u8]) -> Option<([u8; 16], &[u8])> {
 /// Mounts the volume on `device`. A read-write mount needs a writable disk
 /// (`EACCES`), and frees the orphans that a crash left. A read-only mount
 /// writes nothing, as the changes that only the log has are in memory once
-/// it is read. The same device mounted again is the same filesystem.
-/// `EINVAL` for a device without a volume.
+/// it is read. The same device mounted again is the same filesystem, or a
+/// new one after the last unmount of that, which it waits for. `EINVAL` for a
+/// device without a volume.
 pub fn mount(
     device: Arc<BlockDevice>,
     source: String,
     read_only: bool,
 ) -> Result<Arc<CairnFs>, Errno> {
-    let _one = MOUNTING.lock();
-    let existing = {
-        let mut mounted = MOUNTED.lock();
-        mounted.retain(|shared| shared.strong_count() > 0);
-        mounted.iter().filter_map(Weak::upgrade).find(|shared| {
-            Arc::ptr_eq(&shared.device, &device) && shared.mounts.load(Ordering::Relaxed) > 0
-        })
-    };
-    if let Some(shared) = existing {
-        if shared.read_only.load(Ordering::Relaxed) != read_only {
-            return Err(Errno::EBUSY);
+    let _one = loop {
+        let one = MOUNTING.lock();
+        let Some(shared) = holder_of(&device) else {
+            break one;
+        };
+        if shared.join() {
+            return join(shared, read_only);
         }
-        let root = Node::get(&shared, cairn::ROOT).map_err(report)?;
-        shared.mounts.fetch_add(1, Ordering::Relaxed);
-        return Ok(Arc::new(CairnFs { shared, root }));
-    }
+        // Other volumes can be mounted meanwhile.
+        drop(one);
+        shared
+            .gone
+            .wait_until(|| shared.is_gone.load(Ordering::Acquire).then_some(()));
+    };
     if !read_only && device.read_only() {
         return Err(Errno::EACCES);
     }
     let claim = BlockFile::open(device, true)?;
     let volume = open(&claim.device, read_only)?;
     start(volume, claim, source, read_only)
+}
+
+/// The filesystem that has the claim on `device`, mounted or shutting down.
+fn holder_of(device: &Arc<BlockDevice>) -> Option<Arc<Shared>> {
+    MOUNTED.lock().retain(|shared| shared.strong_count() > 0);
+    mounted().into_iter().find(|shared| {
+        Arc::ptr_eq(&shared.device, device) && !shared.is_gone.load(Ordering::Acquire)
+    })
+}
+
+/// Another mount of `shared`, which counts it already. `EBUSY` if one of them
+/// is read-only and the other is not.
+fn join(shared: Arc<Shared>, read_only: bool) -> Result<Arc<CairnFs>, Errno> {
+    let root = match shared.read_only.load(Ordering::Relaxed) == read_only {
+        true => Node::get(&shared, cairn::ROOT).map_err(report),
+        false => Err(Errno::EBUSY),
+    };
+    match root {
+        Ok(root) => Ok(Arc::new(CairnFs { shared, root })),
+        Err(err) => {
+            shared.leave();
+            Err(err)
+        }
+    }
 }
 
 /// Opens the volume on `device` for [`mount`]. Its own function, so that its
@@ -867,6 +914,8 @@ fn start(
         flusher: sched::WaitQueue::new(),
         stop: AtomicBool::new(false),
         mounts: AtomicUsize::new(1),
+        is_gone: AtomicBool::new(false),
+        gone: sched::WaitQueue::new(),
     });
     let root = Node::get(&shared, cairn::ROOT).map_err(report)?;
     let thread = shared.clone();
@@ -1029,9 +1078,6 @@ impl FileSystem for CairnFs {
     }
 
     fn unmounted(&self) {
-        if self.shared.mounts.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.shared.shut_down();
-            self.shared.claim.lock().take();
-        }
+        self.shared.leave();
     }
 }
