@@ -79,7 +79,7 @@ use crate::{
     },
     cgroup::memory::{self, Account},
     log,
-    mm::{code, Row},
+    mm::{contents, Row},
     process,
     sched::{self, WaitQueue},
     sync::{Mutex, MutexGuard, ReadGuard, RwLock, SpinLock, SpinLockGuard, WriteGuard},
@@ -158,10 +158,9 @@ impl Deref for Bytes {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        // SAFETY: the range lies inside the page, which the Arc keeps alive.
         // The crate reads only under the filesystem's lock, which every
         // write of metadata holds exclusively.
-        unsafe { core::slice::from_raw_parts(self.page.as_ptr().add(self.start), self.len) }
+        contents::bytes(&self.page, self.start..self.start + self.len)
     }
 }
 
@@ -2740,9 +2739,8 @@ impl Node {
                 // Inline data fits in the inode, so in page 0.
                 let page = Arc::new(Page::new()?);
                 let len = (raw.size as usize).min(PAGE_SIZE);
-                // SAFETY: the page is new and no one else sees it yet.
-                let bytes = unsafe { core::slice::from_raw_parts_mut(page.as_ptr(), len) };
-                fs.read_inline(&raw, 0, bytes).map_err(report)?;
+                contents::fill(&page, 0..len, |bytes| fs.read_inline(&raw, 0, bytes))
+                    .map_err(report)?;
                 self.pages.insert(index, page);
                 if index == range.start {
                     slot = self.pages.get(index);
@@ -2781,15 +2779,10 @@ impl Node {
             for at in 0..blocks_per_page as usize {
                 let block = first + at as u64;
                 let zero = || {
-                    // SAFETY: the block lies inside the page, which only
-                    // this load writes until it is ready.
-                    unsafe {
-                        core::ptr::write_bytes(
-                            page.as_ptr().add(at * block_size as usize),
-                            0,
-                            block_size as usize,
-                        )
-                    }
+                    let start = at * block_size as usize;
+                    contents::fill(&page, start..start + block_size as usize, |bytes| {
+                        bytes.fill(0)
+                    });
                 };
                 if block >= file_blocks {
                     zero();
@@ -2893,14 +2886,9 @@ impl Node {
             let at = offset + done as u64;
             let (index, within) = (at / PAGE, (at % PAGE) as usize);
             let chunk = (PAGE_SIZE - within).min(len - done);
-            let piece = self.page(index, wanted.clone()).and_then(|page| {
-                // SAFETY: the range lies inside the page, which the Arc
-                // keeps alive. A writer may store into it meanwhile; the
-                // reader sees the old bytes or the new, as on Linux.
-                let piece =
-                    unsafe { core::slice::from_raw_parts(page.as_ptr().add(within), chunk) };
-                sink(piece)
-            });
+            let piece = self
+                .page(index, wanted.clone())
+                .and_then(|page| sink(contents::bytes(&page, within..within + chunk)));
             match piece {
                 Ok(taken) => {
                     done += taken;
@@ -3216,9 +3204,7 @@ impl Node {
         let page = self.page(index, index..index + 1)?;
         let within = (start % PAGE) as usize;
         let len = (end - start) as usize;
-        // SAFETY: the range lies inside the page, which the Arc keeps alive.
-        unsafe { core::ptr::write_bytes(page.as_ptr().add(within), 0, len) };
-        code::written(&page, within..within + len);
+        contents::fill(&page, within..within + len, |bytes| bytes.fill(0));
         let bs = self.shared.block_size;
         for block in start / bs..end.min(self.size()).div_ceil(bs) {
             let mapped = {
@@ -3694,26 +3680,17 @@ impl Inode for Node {
                     // enters the cache, with no zeroes first.
                     let fresh = memory::patiently(|| row.page(index, last + 1))?;
                     let fresh = Arc::new(fresh);
-                    // SAFETY: no one else sees the new page yet.
-                    let bytes =
-                        unsafe { core::slice::from_raw_parts_mut(fresh.as_ptr(), PAGE_SIZE) };
-                    if fill(at, bytes)? < PAGE_SIZE {
+                    let whole = 0..PAGE_SIZE;
+                    if contents::fill(&fresh, whole.clone(), |bytes| fill(at, bytes))? < PAGE_SIZE {
                         return Ok(());
                     }
                     let page = if self.pages.insert(index, fresh.clone()) {
                         fresh
                     } else {
                         let cached = self.pages.get_or_zero(index)?;
-                        // SAFETY: both pages are whole and alive; readers
-                        // of the cached one see the old bytes or the new.
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                fresh.as_ptr(),
-                                cached.as_ptr(),
-                                PAGE_SIZE,
-                            )
-                        };
-                        code::written(&cached, 0..PAGE_SIZE);
+                        contents::fill(&cached, whole.clone(), |bytes| {
+                            bytes.copy_from_slice(contents::bytes(&fresh, whole))
+                        });
                         cached
                     };
                     pages.push(page);
@@ -3725,17 +3702,9 @@ impl Inode for Node {
                 } else {
                     self.page(index, index..last + 1)?
                 };
-                // SAFETY: the range lies inside the page, which the Arc keeps
-                // alive. Readers see the old bytes or the new.
-                let bytes = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        page.as_ptr().add((from - start) as usize),
-                        want,
-                    )
-                };
-                let filled = fill(at, bytes)?.min(want);
                 let start = (from - start) as usize;
-                code::written(&page, start..start + filled);
+                let filled =
+                    contents::fill(&page, start..start + want, |bytes| fill(at, bytes))?.min(want);
                 pages.push(page);
                 written = at + filled;
                 if filled < want {

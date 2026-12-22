@@ -3,6 +3,7 @@
 
 mod cache;
 pub mod code;
+pub mod contents;
 pub mod frame;
 mod heap;
 pub mod paging;
