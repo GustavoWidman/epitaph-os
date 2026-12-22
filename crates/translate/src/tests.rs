@@ -572,6 +572,7 @@ fn long_string_blocks_stop_at_an_instruction_boundary() {
 }
 
 mod arm_simd;
+mod base;
 mod cases;
 mod half;
 mod hardware;
