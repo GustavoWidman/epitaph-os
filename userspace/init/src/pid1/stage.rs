@@ -12,6 +12,7 @@ use unit::config::sandbox::Propagation;
 use unit::mount_table;
 use unit::mounts::{below, Entry, Plan, State, What, CREDENTIALS, EMPTY, OS_RELEASE, STAGE};
 
+use crate::held::{Place, Trust};
 use crate::namespaces::{self as ns, Attributes};
 use crate::sys::{self, c_string, check};
 
@@ -439,16 +440,14 @@ fn devices(target: &str) -> io::Result<()> {
 }
 
 /// Makes a link at `path` to `target`, a path of the service's, unless it is
-/// there.
+/// there. Fails if a user's link is on the way.
 pub fn make_link(target: &str, path: &str) -> io::Result<()> {
-    if let Some((parent, _)) = path.rsplit_once('/') {
-        make_directory(parent)?;
-    }
+    let place = Place::find(Path::new(path), Some(0o755), Trust::Root)?;
     let seen = below(path, STAGE).unwrap_or(path);
     let target = relative(target, seen);
-    match symlink(&target, path) {
+    match symlink(&target, &place.path) {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            match fs::read_link(path).is_ok_and(|found| found == Path::new(&target)) {
+            match fs::read_link(&place.path).is_ok_and(|found| found == Path::new(&target)) {
                 true => Ok(()),
                 false => Err(error),
             }
