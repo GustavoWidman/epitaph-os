@@ -1,6 +1,7 @@
 //! Where memory comes from on a machine with several nodes. All memory is
 //! one node here, node 0, so each policy that Linux takes means the same.
 
+use alloc::string::String;
 use core::sync::atomic::Ordering;
 
 use abi::Errno;
@@ -19,6 +20,18 @@ const MPOL_WEIGHTED_INTERLEAVE: u32 = 6;
 const MODE_FLAGS: u32 = 0xe000;
 const MPOL_F_STATIC_NODES: u32 = 1 << 15;
 const MPOL_F_RELATIVE_NODES: u32 = 1 << 14;
+const MPOL_F_NUMA_BALANCING: u32 = 1 << 13;
+
+/// What `numa_maps` calls each mode.
+const MODES: [&str; 7] = [
+    "default",
+    "prefer",
+    "bind",
+    "interleave",
+    "local",
+    "prefer (many)",
+    "weighted interleave",
+];
 
 const MPOL_F_NODE: u32 = 1;
 const MPOL_F_ADDR: u32 = 2;
@@ -80,6 +93,28 @@ fn policy(mode: u32, mask: u64, bits: u64) -> Result<u64> {
         true => Ok(u64::from(node) << 32 | u64::from(flags | mode)),
         false => Err(Errno::EINVAL),
     }
+}
+
+/// How `numa_maps` tells a policy that [`policy`] made.
+pub fn policy_text(policy: u64) -> String {
+    let (flags, mode) = (policy as u32 & MODE_FLAGS, policy as u32 & !MODE_FLAGS);
+    let mut text = String::from(MODES[mode as usize]);
+    let mut separator = '=';
+    for (flag, name) in [
+        (MPOL_F_STATIC_NODES, "static"),
+        (MPOL_F_RELATIVE_NODES, "relative"),
+        (MPOL_F_NUMA_BALANCING, "balancing"),
+    ] {
+        if flags & flag != 0 {
+            text.push(separator);
+            text.push_str(name);
+            separator = '|';
+        }
+    }
+    if policy >> 32 != 0 {
+        text.push_str(":0");
+    }
+    text
 }
 
 pub fn set_mempolicy(mode: u32, mask: u64, bits: u64) -> Result {

@@ -227,6 +227,74 @@ fn write_details(out: &mut Lines, space: &AddressSpace, vma: &Vma) {
     );
 }
 
+/// `/proc/<pid>/numa_maps` of a thread whose memory policy reads `policy`:
+/// how much of each mapping the only node has.
+pub(super) fn numa_maps(mm: &Mm, policy: &str) -> Vec<u8> {
+    let root = caller_root();
+    let mut out = Vec::new();
+    for_each_mapping(mm, |space, vma| {
+        let mut line = format!("{:08x} {policy}", vma.start.as_u64()).into_bytes();
+        match vma.name {
+            VmaName::Heap => line.extend_from_slice(b" heap"),
+            VmaName::Stack => line.extend_from_slice(b" stack"),
+            _ => {
+                let (.., name) = describe(vma, &root);
+                if name.starts_with(b"/") {
+                    line.extend_from_slice(b" file=");
+                    escape(&mut line, &name);
+                }
+            }
+        }
+        // What the kernel itself lends a program is on no node.
+        let usage = match vma.name {
+            VmaName::Vdso | VmaName::Vvar => Usage::default(),
+            _ => space.usage(vma),
+        };
+        line.extend_from_slice(pages_text(&usage).as_bytes());
+        line.push(b'\n');
+        out.append(&mut line);
+    });
+    out
+}
+
+/// What a line of `numa_maps` says of the pages in memory.
+fn pages_text(usage: &Usage) -> String {
+    let (all, anonymous, dirty) = (
+        usage.resident().pages,
+        usage.anonymous.pages,
+        usage.dirty.pages,
+    );
+    let mut text = String::new();
+    if all == 0 {
+        return text;
+    }
+    for (name, count, shown) in [
+        ("anon", anonymous, anonymous != 0),
+        ("dirty", dirty, dirty != 0),
+        ("mapped", all, all != anonymous && all != dirty),
+        ("mapmax", usage.most_mappings, usage.most_mappings > 1),
+        ("N0", all, true),
+        ("kernelpagesize_kB", kib(1), true),
+    ] {
+        if shown {
+            let _ = write!(text, " {name}={count}");
+        }
+    }
+    text
+}
+
+/// Adds `name` with an octal number for what separates the fields of a line.
+fn escape(line: &mut Vec<u8>, name: &[u8]) {
+    for &byte in name {
+        match byte {
+            b'\n' | b'\t' | b'=' | b' ' => {
+                line.extend_from_slice(format!("\\{byte:03o}").as_bytes());
+            }
+            _ => line.push(byte),
+        }
+    }
+}
+
 /// `/proc/<pid>/smaps_rollup`: the sum over all mappings.
 pub(super) fn smaps_rollup(mm: &Mm) -> String {
     let (mut start, mut end) = (None, 0);

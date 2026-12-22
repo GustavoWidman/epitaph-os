@@ -181,6 +181,8 @@ pub struct Usage {
     /// the entries that name it.
     pub swap: u64,
     pub swap_pss: u64,
+    /// How many mappings have the page that the most have.
+    pub most_mappings: u64,
 }
 
 /// Pages, and what they come to when each is divided among the mappings
@@ -226,6 +228,7 @@ impl AddAssign for Usage {
         self.locked += other.locked;
         self.swap += other.swap;
         self.swap_pss += other.swap_pss;
+        self.most_mappings = self.most_mappings.max(other.most_mappings);
     }
 }
 
@@ -283,6 +286,7 @@ impl AddressSpace {
             }
             let kind = memory::kind_of(frame);
             let mappings = mappings(frame, kind);
+            usage.most_mappings = usage.most_mappings.max(mappings);
             let dirty = match (&vma.backing, kind) {
                 (_, Some(Kind::Private | Kind::Shared)) => true,
                 (_, None) | (Backing::Anonymous, _) => false,

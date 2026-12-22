@@ -24,6 +24,7 @@ use crate::{
 
 pub(super) struct Opened {
     inode: ProcInode,
+    pid: Pid,
     file: File,
     mm: Weak<Mm>,
     /// The auxiliary vector, which outlives the memory.
@@ -37,7 +38,7 @@ impl Opened {
         let mm = match pid::mm_for(pid, file) {
             Ok(mm) => Some(mm),
             // Tables of nothing are empty.
-            Err(Errno::ESRCH) if matches!(file, File::Maps | File::Smaps) => None,
+            Err(Errno::ESRCH) if matches!(file, File::Maps | File::NumaMaps | File::Smaps) => None,
             Err(err) => return Err(err),
         };
         let auxv = match (file, &mm) {
@@ -46,6 +47,7 @@ impl Opened {
         };
         Ok(Opened {
             inode: inode.clone(),
+            pid,
             file,
             mm: mm.as_ref().map_or_else(Weak::new, Arc::downgrade),
             auxv,
@@ -102,6 +104,13 @@ impl FileOps for Opened {
             }
             (File::Environ, None) => Ok(0),
             (File::Environ, Some(mm)) => Ok(pid::read_strings(&mm, self.file, offset, buf)),
+            (File::NumaMaps, mm) => self.text.read_at(offset, buf, || {
+                self.inode.live()?;
+                match mm {
+                    Some(mm) => Ok(memory::numa_maps(&mm, &pid::policy(self.pid)?)),
+                    None => Ok(Vec::new()),
+                }
+            }),
             (File::SmapsRollup, mm) => self.text.read_at(offset, buf, || {
                 self.inode.live()?;
                 let mm = mm.ok_or(Errno::ESRCH)?;

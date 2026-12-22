@@ -689,7 +689,7 @@ impl Inode for ProcInode {
                 return recent::open(pid, number).map(Some);
             }
             Node::File(File::Pid(pid, file)) => {
-                use pid::File::{Auxv, Environ, Maps, Mem, PageMap, Smaps, SmapsRollup};
+                use pid::File::{Auxv, Environ, Maps, Mem, NumaMaps, PageMap, Smaps, SmapsRollup};
                 match file {
                     Mem => {
                         let mm = pid::mm_for(pid, file)?;
@@ -699,7 +699,7 @@ impl Inode for ProcInode {
                         let mm = pid::mm_for(pid, file)?;
                         return Ok(Some(Arc::new(thread::PageMap::of(&mm))));
                     }
-                    Auxv | Environ | Maps | Smaps | SmapsRollup => {
+                    Auxv | Environ | Maps | NumaMaps | Smaps | SmapsRollup => {
                         let opened = memory_files::Opened::of(self, pid, file, cred)?;
                         return Ok(Some(Arc::new(opened)));
                     }
