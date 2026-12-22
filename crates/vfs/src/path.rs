@@ -707,6 +707,12 @@ pub struct FsContext {
     heat: Heat,
 }
 
+impl Drop for FsContext {
+    fn drop(&mut self) {
+        crate::ending();
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Places {
     pub root: Path,

@@ -28,7 +28,7 @@ pub use self::{
     time::{Clock, TimeNs},
     uts::{Name, UtsNs, NAME_MAX},
 };
-use crate::{ipc, process::Process};
+use crate::{ipc, process::Process, sync};
 
 /// What a thread sees the system through.
 #[derive(Clone)]
@@ -107,6 +107,12 @@ pub fn link_of_ended(index: usize, process: &Process, cred: &Cred) -> Option<Nam
         "pid" => Some(Namespace::Pid(process.pid_ns().clone())),
         "user" => Some(Namespace::User(cred.user_ns.clone())),
         _ => None,
+    }
+}
+
+impl Drop for Namespaces {
+    fn drop(&mut self) {
+        sync::check_unlocked();
     }
 }
 

@@ -58,6 +58,9 @@ pub struct PerCpu {
     /// Set with `need_resched` when a limit of the running task's groups
     /// leaves it no time on this CPU.
     pub(crate) starved: AtomicBool,
+    /// How many [`crate::sync::SpinLock`]s the CPU has.
+    #[cfg(debug_assertions)]
+    pub(crate) spinlocks: AtomicU32,
     /// The `Rank` of the running task. It changes under `sched`.
     pub(crate) rank: AtomicU8,
     pub(crate) current: AtomicPtr<Task>,
@@ -150,6 +153,8 @@ pub fn create(id: usize, hardware_id: u64) -> &'static PerCpu {
         traced: AtomicPtr::new(null_mut()),
         need_resched: AtomicBool::new(false),
         starved: AtomicBool::new(false),
+        #[cfg(debug_assertions)]
+        spinlocks: AtomicU32::new(0),
         rank: AtomicU8::new(0),
         current: AtomicPtr::new(null_mut()),
         sched: IrqSpinLock::new(CpuSched::new(id)),

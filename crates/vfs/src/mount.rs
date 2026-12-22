@@ -209,6 +209,7 @@ impl Deref for Mounted {
 
 impl Drop for Mounted {
     fn drop(&mut self) {
+        crate::ending();
         self.ruled.unmounted();
         // The dentries in the table would hold its inodes on.
         names::forget_below(&self.root);
@@ -234,6 +235,7 @@ static ENDED: Mutex<Vec<MountNs>> = Mutex::new(Vec::new());
 pub(crate) struct TreeLock(Option<MutexGuard<'static, ()>>);
 
 pub(crate) fn tree() -> TreeLock {
+    crate::ending();
     TreeLock(Some(TREE.lock()))
 }
 

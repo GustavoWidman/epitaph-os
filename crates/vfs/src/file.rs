@@ -1608,6 +1608,7 @@ impl OpenFile {
 
 impl Drop for OpenFile {
     fn drop(&mut self) {
+        crate::ending();
         local_count().fetch_sub(1, Ordering::Relaxed);
         for hook in core::mem::take(&mut *self.release_hooks.lock()).into_values() {
             hook.released();
