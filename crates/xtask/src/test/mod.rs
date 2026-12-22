@@ -728,6 +728,36 @@ mod tests {
     }
 
     #[test]
+    fn a_kernel_test_runs_only_in_the_ordinary_boots() {
+        let scripts = catalog::scripts().unwrap();
+        let select = |filter: &str| {
+            let all = catalog::boots(
+                &[(Target::Aarch64, Accel::Tcg)],
+                &[Kernel::Epitaph],
+                &scripts,
+                &catalog::Suites::load().unwrap(),
+            );
+            let mut ids: Vec<_> = select(all, &[filter.into()]).iter().map(Boot::id).collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(
+            select("mm::heap_churn"),
+            [
+                "epitaph-aarch64-smp1-boot-ktest",
+                "epitaph-aarch64-smp4-boot-ktest"
+            ]
+        );
+        assert_eq!(
+            select("console::late_cpu"),
+            [
+                "epitaph-aarch64-smp1-console-late_cpu",
+                "epitaph-aarch64-smp4-console-late_cpu"
+            ]
+        );
+    }
+
+    #[test]
     fn filters_match_whole_segments_in_a_row() {
         assert!(matches("ktest::mm::heap_churn", "mm"));
         assert!(matches("ktest::mm::heap_churn", "ktest::mm"));
