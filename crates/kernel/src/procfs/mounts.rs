@@ -13,16 +13,26 @@ pub(super) fn changes() -> u64 {
     current().thread().namespaces().mounts.changes()
 }
 
+/// Adds the type of the filesystem at `mount`, with whose files it shows.
+fn push_kind(out: &mut Lines, mount: &Path) {
+    out.push(mount.filesystem_name());
+    if let Some(subtype) = mount.filesystem().subtype() {
+        out.push(".");
+        out.push_name(subtype.as_bytes(), FIELD);
+    }
+}
+
 /// `/proc/<pid>/mounts`, as seen from `root`.
 pub(super) fn table(mounts: &MountNs, root: &Path, piece: &mut Piece) {
     seen_from(mounts, root, piece, |out, mount, at| {
         out.push_name(&mount.filesystem_source(), SOURCE);
         out.push(" ");
         out.push_name(at, FIELD);
+        out.push(" ");
+        push_kind(out, mount);
         let _ = writeln!(
             out,
-            " {} {}{}{} 0 0",
-            mount.filesystem_name(),
+            " {}{}{} 0 0",
             mode(mount.read_only()),
             held(mount),
             mount.filesystem().options()
@@ -37,7 +47,9 @@ pub(super) fn stats(mounts: &MountNs, root: &Path, piece: &mut Piece) {
         out.push_name(&mount.filesystem_source(), SOURCE);
         out.push(" mounted on ");
         out.push_name(at, FIELD);
-        let _ = writeln!(out, " with fstype {}", mount.filesystem_name());
+        out.push(" with fstype ");
+        push_kind(out, mount);
+        out.push("\n");
     });
 }
 
@@ -58,12 +70,13 @@ pub(super) fn info(mounts: &MountNs, root: &Path, piece: &mut Piece) {
         out.push_name(at, FIELD);
         let _ = write!(
             out,
-            " {}{}{} - {} ",
+            " {}{}{} - ",
             mode(mount.mount_flags().contains(MountFlags::RDONLY)),
             held(mount),
             shared(mount, root),
-            mount.filesystem_name(),
         );
+        push_kind(out, mount);
+        out.push(" ");
         out.push_name(&mount.filesystem_source(), SOURCE);
         let _ = writeln!(
             out,

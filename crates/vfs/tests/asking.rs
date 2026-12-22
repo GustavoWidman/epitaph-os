@@ -1,0 +1,338 @@
+//! A filesystem that asks somebody else: it decides over access itself, is
+//! told of each opening and closing, and lists its directories with offsets
+//! of its own.
+
+use std::sync::{Arc, Mutex};
+
+use abi::{OpenFlags, WatchMask, AT_FDCWD};
+use vfs::{
+    inotify::{Identity, Instance},
+    Access, Created, Cred, Dev, DirEntry, Errno, FileSystem, FileType, FileUsage, Inode, Metadata,
+    MountFlags, NameLock, NewNode, Refresh, Result, SetAttr, Shown, Whence, WriteAt,
+};
+
+mod common;
+use common::{getdents, user, World, CREAT, RDONLY, RDWR};
+
+type Log = Arc<Mutex<Vec<String>>>;
+
+struct Far {
+    names: NameLock,
+    root: Arc<Node>,
+}
+
+struct Node {
+    log: Log,
+    file_type: FileType,
+    /// The one file of the root.
+    file: Option<Arc<Node>>,
+    size: Mutex<u64>,
+    refuses: Mutex<bool>,
+    usage: FileUsage,
+}
+
+/// One opening of a node.
+struct View {
+    node: Arc<Node>,
+    how: &'static str,
+}
+
+fn node(log: &Log, file_type: FileType, file: Option<Arc<Node>>) -> Arc<Node> {
+    Arc::new(Node {
+        log: log.clone(),
+        file_type,
+        file,
+        size: Mutex::new(0),
+        refuses: Mutex::default(),
+        usage: FileUsage::default(),
+    })
+}
+
+impl Node {
+    fn say(&self, what: impl Into<String>) {
+        self.log.lock().unwrap().push(what.into());
+    }
+
+    fn view(&self, how: &'static str) -> Option<Arc<dyn Inode>> {
+        let node = node(&self.log, self.file_type, self.file.clone());
+        Some(Arc::new(View { node, how }))
+    }
+}
+
+impl FileSystem for Far {
+    fn root(&self) -> Arc<dyn Inode> {
+        self.root.clone()
+    }
+
+    fn name_lock(&self) -> Option<&NameLock> {
+        Some(&self.names)
+    }
+
+    fn dev(&self) -> Dev {
+        Dev::new(0, 77)
+    }
+
+    fn name(&self) -> &'static str {
+        "far"
+    }
+}
+
+impl Inode for Node {
+    /// Nobody but root gets anywhere by these bits.
+    fn metadata(&self) -> Metadata {
+        Metadata {
+            size: *self.size.lock().unwrap(),
+            is_decided_elsewhere: true,
+            ..Metadata::kept_by_kernel(5, self.file_type, 0o1000)
+        }
+    }
+
+    fn setattr(&self, _attr: &SetAttr) -> Result<()> {
+        Ok(())
+    }
+
+    fn refresh(&self, _mask: u32, _how: Refresh) -> Result<Shown> {
+        *self.size.lock().unwrap() = 100;
+        Ok(Shown::All)
+    }
+
+    fn decides(&self, cred: &Cred, access: Access) -> Option<Result<()>> {
+        self.say(format!("decide {}", access.bits()));
+        Some(match cred.fsuid {
+            13 => Err(Errno::EACCES),
+            _ => Ok(()),
+        })
+    }
+
+    fn heeds_umask(&self) -> bool {
+        false
+    }
+
+    fn open_view(&self, _flags: OpenFlags) -> Result<Option<Arc<dyn Inode>>> {
+        self.say("open");
+        match *self.refuses.lock().unwrap() {
+            true => Err(Errno::ESTALE),
+            false => Ok(self.view("opened")),
+        }
+    }
+
+    fn usage(&self) -> Option<&FileUsage> {
+        Some(&self.usage)
+    }
+
+    fn writer_closed(&self) {
+        self.say("written");
+    }
+
+    fn lookup(&self, name: &[u8]) -> Result<Arc<dyn Inode>> {
+        match (&self.file, name) {
+            (Some(file), b"file") => Ok(file.clone()),
+            (Some(_), _) => Err(Errno::ENOENT),
+            (None, _) => Err(Errno::ENOTDIR),
+        }
+    }
+
+    fn create_open(&self, _: &[u8], made: NewNode<'_>, _: OpenFlags) -> Result<Created> {
+        self.say(format!("create {:o}", made.perm));
+        let inode = node(&self.log, FileType::Regular, None);
+        let view = inode.view("created");
+        Ok(Created { inode, view })
+    }
+}
+
+impl Inode for View {
+    fn metadata(&self) -> Metadata {
+        self.node.metadata()
+    }
+
+    fn setattr(&self, attr: &SetAttr) -> Result<()> {
+        self.node.say(format!("resize {:?}", attr.size));
+        Ok(())
+    }
+
+    fn refresh(&self, mask: u32, how: Refresh) -> Result<Shown> {
+        self.node.refresh(mask, how)
+    }
+
+    fn identity(&self) -> Identity {
+        self.node.identity()
+    }
+
+    fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let how = self.how.as_bytes();
+        buf[..how.len()].copy_from_slice(how);
+        Ok(how.len())
+    }
+
+    fn write_at(&self, _at: WriteAt, buf: &[u8]) -> Result<(usize, u64)> {
+        Ok((buf.len(), buf.len() as u64))
+    }
+
+    fn descriptor_closed(&self, _table: u64) -> Result<()> {
+        self.node.say("flush");
+        Err(Errno::EDQUOT)
+    }
+
+    fn list_itself(
+        &self,
+        offset: u64,
+        room: usize,
+        emit: &mut dyn FnMut(DirEntry<'_>) -> bool,
+    ) -> Option<Result<()>> {
+        self.node.say(format!("list {room}"));
+        let all = [
+            (&b"."[..], Some(FileType::Directory), 1 << 63),
+            (b"file", None, 7),
+        ];
+        let from = match offset {
+            0 => 0,
+            0x8000_0000_0000_0000 => 1,
+            _ => 2,
+        };
+        for (name, file_type, next) in all[from..].iter().copied() {
+            let entry = DirEntry {
+                ino: 5,
+                file_type,
+                name,
+                next,
+            };
+            if !emit(entry) {
+                break;
+            }
+        }
+        Some(Ok(()))
+    }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        self.node.say("release");
+    }
+}
+
+fn world() -> (World, Log) {
+    let world = World::new();
+    world.mkdir("/far").unwrap();
+    let log = Log::default();
+    let file = node(&log, FileType::Regular, None);
+    let root = node(&log, FileType::Directory, Some(file));
+    let at = world.lookup("/far").unwrap();
+    let flags = MountFlags::default();
+    let names = NameLock::new();
+    world
+        .mounts
+        .mount(&at, Arc::new(Far { root, names }), flags)
+        .unwrap();
+    (world, log)
+}
+
+fn said(log: &Log) -> Vec<String> {
+    std::mem::take(&mut *log.lock().unwrap())
+}
+
+#[test]
+fn the_filesystem_decides_and_not_the_mode() {
+    let (world, log) = world();
+    let open = |uid| {
+        let caller = &world.as_user(&user(uid));
+        world.vfs.openat(caller, AT_FDCWD, b"/far/file", RDWR, 0)
+    };
+    assert_eq!(open(13), Err(Errno::EACCES));
+    assert_eq!(said(&log), ["decide 1"]);
+    open(12).unwrap();
+    assert_eq!(said(&log), ["decide 1", "decide 6", "open"]);
+}
+
+#[test]
+fn who_only_asks_is_told_apart() {
+    let (world, log) = world();
+    let file = world.lookup("/far/file").unwrap();
+    said(&log);
+    world.vfs.access(&file, &user(12), Access::READ).unwrap();
+    assert_eq!(said(&log), ["decide 12"]);
+    world.chdir("/far").unwrap();
+    assert_eq!(said(&log), ["decide 9"]);
+}
+
+#[test]
+fn each_opening_has_a_view_of_its_own() {
+    let (world, log) = world();
+    let fd = world.open("/far/file", RDWR, 0).unwrap();
+    let copy = world.files.dup(fd).unwrap();
+    said(&log);
+    let mut buf = [0; 16];
+    assert_eq!(world.file(fd).read(&mut buf), Ok(6));
+    assert_eq!(&buf[..6], b"opened");
+    world.file(fd).truncate(3).unwrap();
+    assert_eq!(said(&log), ["resize Some(3)"]);
+    // Every descriptor that closes is told, and the last one ends the view.
+    assert_eq!(world.files.close(copy), Err(Errno::EDQUOT));
+    assert_eq!(said(&log), ["flush"]);
+    assert_eq!(world.files.close(fd), Err(Errno::EDQUOT));
+    assert_eq!(said(&log), ["flush", "written", "release"]);
+    assert_eq!(world.files.close(fd), Err(Errno::EBADF));
+}
+
+#[test]
+fn nobody_hears_of_a_file_that_was_not_opened() {
+    let (world, log) = world();
+    let file = world.lookup("/far/file").unwrap();
+    let any: &dyn std::any::Any = &**file.inode();
+    let node = any.downcast_ref::<Node>().unwrap();
+    let watches = Instance::new(1, || {}).unwrap();
+    watches.watch(&file, WatchMask::IN_ALL_EVENTS).unwrap();
+    *node.refuses.lock().unwrap() = true;
+    said(&log);
+    assert_eq!(world.open("/far/file", RDWR, 0), Err(Errno::ESTALE));
+    assert_eq!(said(&log), ["decide 1", "decide 6", "open"]);
+    assert_eq!(watches.read(&mut [0; 64]), None);
+    // It does not count as open for writing either.
+    let running = file.run().unwrap();
+    // A program that runs is not opened, as that could empty it.
+    let empties = RDWR | OpenFlags::O_TRUNC;
+    assert_eq!(world.open("/far/file", empties, 0), Err(Errno::ETXTBSY));
+    assert_eq!(said(&log), ["decide 1", "decide 6"]);
+    drop(running);
+    *node.refuses.lock().unwrap() = false;
+    let fd = world.open("/far/file", RDWR, 0).unwrap();
+    assert_eq!(file.run().err(), Some(Errno::ETXTBSY));
+    let _ = world.files.close(fd);
+    file.run().unwrap();
+}
+
+#[test]
+fn a_file_can_be_open_as_it_is_made() {
+    let (world, log) = world();
+    let fd = world.open("/far/new", RDWR | CREAT, 0o666).unwrap();
+    // The umask is the filesystem's to take.
+    assert_eq!(said(&log), ["decide 1", "decide 3", "create 666"]);
+    let mut buf = [0; 16];
+    assert_eq!(world.file(fd).read(&mut buf), Ok(7));
+    assert_eq!(&buf[..7], b"created");
+}
+
+#[test]
+fn the_end_is_asked_for_and_other_places_are_not() {
+    let (world, _) = world();
+    let fd = world.open("/far/file", RDONLY, 0).unwrap();
+    let file = world.file(fd);
+    assert_eq!(file.seek(5, Whence::Set), Ok(5));
+    assert_eq!(file.path().unwrap().metadata().size, 0);
+    assert_eq!(file.seek(0, Whence::End), Ok(100));
+}
+
+#[test]
+fn a_listing_keeps_the_offsets_it_is_given() {
+    let (world, log) = world();
+    let flags = RDONLY | OpenFlags::O_DIRECTORY;
+    let fd = world.open("/far", flags, 0).unwrap();
+    let file = world.file(fd);
+    said(&log);
+    let first = getdents(&file, 32).unwrap();
+    assert_eq!(said(&log), ["list 32"]);
+    assert_eq!((&*first[0].name, first[0].off), (".", i64::MIN));
+    let second = getdents(&file, 32).unwrap();
+    assert_eq!((&*second[0].name, second[0].off), ("file", 7));
+    assert_eq!(second[0].file_type, 0);
+    assert_eq!(getdents(&file, 32).unwrap(), []);
+}

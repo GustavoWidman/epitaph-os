@@ -309,19 +309,25 @@ impl FdTable {
     }
 
     /// Calls `hook` from here on for every descriptor the table closes, the
-    /// ones it holds at its end included. The first call sets it, for good.
+    /// ones it holds at its end included, after the filesystem has heard of
+    /// it. The first call sets it, for good.
     pub fn on_close(&self, hook: CloseHook) {
         self.close_hook.call_once(|| hook);
     }
 
-    /// Lets go of files taken out of the table, without its lock held.
-    fn closed(&self, files: impl IntoIterator<Item = Arc<OpenFile>>) {
+    /// Lets go of files taken out of the table, without its lock held. They
+    /// are closed whatever the error is, which is the first.
+    fn closed(&self, files: impl IntoIterator<Item = Arc<OpenFile>>) -> Result<()> {
         let hook = self.close_hook.get();
+        let number = core::ptr::from_ref(self).addr() as u64;
+        let mut result = Ok(());
         for file in files {
+            result = result.and(file.descriptor_closed(number));
             if let Some(hook) = hook {
                 hook(self, &file);
             }
         }
+        result
     }
 
     /// An unshared copy for `fork` without `CLONE_FILES`. Both tables
@@ -434,15 +440,15 @@ impl FdTable {
     /// descriptor past the limit.
     pub fn insert_at(&self, fd: i32, file: Arc<OpenFile>, cloexec: bool) -> Result<i32> {
         let replaced = self.put_at(&mut self.inner.lock(), fd, file, cloexec)?;
-        self.closed(replaced);
+        // Who closes a file to put another in its place hears no error.
+        let _ = self.closed(replaced);
         Ok(fd)
     }
 
     pub fn close(&self, fd: i32) -> Result<()> {
         let fd = usize::try_from(fd).map_err(|_| Errno::EBADF)?;
         let removed = self.take(&mut self.inner.lock(), fd);
-        self.closed([removed.ok_or(Errno::EBADF)?]);
-        Ok(())
+        self.closed([removed.ok_or(Errno::EBADF)?])
     }
 
     /// Closes every open descriptor from `first` to `last`, both included,
@@ -481,7 +487,7 @@ impl FdTable {
                 first = fd + 1;
             }
             drop(table);
-            self.closed(removed.into_iter().flatten());
+            let _ = self.closed(removed.into_iter().flatten());
         }
     }
 
@@ -522,7 +528,7 @@ impl FdTable {
             let file = self.get(old)?;
             self.put_at(&mut table, new, file, cloexec)?
         };
-        self.closed(replaced);
+        let _ = self.closed(replaced);
         Ok(new)
     }
 
@@ -573,6 +579,6 @@ impl Drop for FdTable {
         let files = open
             .all()
             .filter_map(|fd| self.place(fd)?.0.lock().file.take());
-        self.closed(files);
+        let _ = self.closed(files);
     }
 }

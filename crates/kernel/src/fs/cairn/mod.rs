@@ -1241,6 +1241,7 @@ impl FileSystem for CairnFs {
         Some(FsStats {
             magic: MAGIC,
             block_size: PAGE,
+            transfer_size: None,
             blocks: usage.total as u64,
             free_blocks: (usage.free as u64).saturating_sub(promised),
             available_blocks: (usage.available as u64).saturating_sub(promised),

@@ -39,11 +39,15 @@ static LISTED: Mutex<VecDeque<Weak<Node>>> = Mutex::new(VecDeque::new());
 #[derive(Clone)]
 struct Entry {
     name: Box<[u8]>,
-    file_type: FileType,
+    /// `None` if the layer does not tell.
+    file_type: Option<FileType>,
     /// `None` for what is in the upper layer: whether the number is that of
     /// the file it was copied from takes a lookup to know.
     ino: Option<u64>,
 }
+
+/// The type and the number of an [`Entry`].
+type Found = (Option<FileType>, Option<u64>);
 
 /// The entries of a merged directory, by the hashes of their names.
 pub struct Listing {
@@ -69,7 +73,7 @@ impl Listing {
                 key,
                 Entry {
                     name: name.into(),
-                    file_type,
+                    file_type: Some(file_type),
                     ino: None,
                 },
             ),
@@ -87,7 +91,7 @@ struct Step {
 
 struct Raw {
     name: Range<usize>,
-    file_type: FileType,
+    file_type: Option<FileType>,
     ino: u64,
     next: u64,
 }
@@ -236,7 +240,7 @@ impl Node {
         let shared = &self.shared;
         let body = self.body();
         // Without a type: there is none, whatever is below.
-        let mut merged: BTreeMap<Vec<u8>, Option<(FileType, Option<u64>)>> = BTreeMap::new();
+        let mut merged: BTreeMap<Vec<u8>, Option<Found>> = BTreeMap::new();
         for real in body.upper.iter().chain(&*body.lower) {
             for listed in real.list(shared.reader())? {
                 if merged.contains_key(&listed.name) {
@@ -317,8 +321,11 @@ impl Node {
 }
 
 /// Whether an entry of this type may stand for the absence of its name.
-fn may_be_whiteout(body: &Body, file_type: FileType) -> bool {
-    file_type == FileType::CharDevice || body.marked && file_type == FileType::Regular
+fn may_be_whiteout(body: &Body, file_type: Option<FileType>) -> bool {
+    match file_type {
+        Some(FileType::CharDevice) | None => true,
+        Some(file_type) => body.marked && file_type == FileType::Regular,
+    }
 }
 
 impl Shared {

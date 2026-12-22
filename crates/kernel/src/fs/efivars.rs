@@ -225,6 +225,7 @@ impl FileSystem for Variables {
         Some(FsStats {
             magic: MAGIC,
             block_size: 1,
+            transfer_size: None,
             blocks: total,
             free_blocks: left,
             available_blocks: left.saturating_sub(firmware::variable_reserve()),
@@ -352,7 +353,7 @@ impl Inode for Root {
         for file in files {
             let entry = DirEntry {
                 ino: file.ino,
-                file_type: FileType::Regular,
+                file_type: Some(FileType::Regular),
                 name: &file.name,
                 next: file.ino + 1,
             };

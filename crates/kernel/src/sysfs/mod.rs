@@ -387,6 +387,7 @@ impl Inode for Node {
             uid: uid.unwrap_or(0),
             gid: gid.unwrap_or(0),
             may_have_acl: false,
+            is_decided_elsewhere: false,
             rdev: Dev::default(),
             size: self.size(),
             blocks: 0,
@@ -496,7 +497,7 @@ impl Inode for Node {
         for (place, name, node) in listed {
             let more = emit(DirEntry {
                 ino: node.ino(),
-                file_type: node.file_type(),
+                file_type: Some(node.file_type()),
                 name: name.as_bytes(),
                 next: place,
             });

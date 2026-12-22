@@ -70,7 +70,7 @@ impl Inode for Layer {
         if cookie == 0 {
             emit(DirEntry {
                 ino: 2,
-                file_type: FileType::Symlink,
+                file_type: Some(FileType::Symlink),
                 name: LINK,
                 next: 1,
             });

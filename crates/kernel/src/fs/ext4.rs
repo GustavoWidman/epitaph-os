@@ -2321,6 +2321,7 @@ impl FileSystem for Ext4Fs {
         Some(FsStats {
             magic: EXT4_SUPER_MAGIC,
             block_size: u64::from(stats.block_size),
+            transfer_size: None,
             blocks: match self.shared.minixdf.load(Ordering::Relaxed) {
                 true => stats.blocks,
                 false => stats.blocks.saturating_sub(stats.own_blocks),
@@ -4514,6 +4515,7 @@ impl Inode for Node {
             nlink: u32::from(raw.links),
             uid: raw.uid,
             gid: raw.gid,
+            is_decided_elsewhere: false,
             may_have_acl: matches!(
                 self.knows_acls.load(Ordering::Acquire),
                 ACLS_UNKNOWN | ACLS_ACCESS
@@ -5321,7 +5323,7 @@ impl Inode for Node {
         fs.read_dir(&raw, cookie, &mut |entry| {
             emit(DirEntry {
                 ino: u64::from(entry.ino),
-                file_type: file_type(entry.file_type),
+                file_type: Some(file_type(entry.file_type)),
                 name: entry.name,
                 next: entry.next,
             })

@@ -18,7 +18,8 @@ use crate::{
 };
 
 /// The most a `read` or `write` moves before it looks at the limits of the
-/// caller's memory, or through a buffer of the kernel.
+/// caller's memory, or through a buffer of the kernel. A longer message goes
+/// in one piece.
 const IO_CHUNK: usize = 1 << 20;
 /// The most one call moves, Linux's `MAX_RW_COUNT`.
 pub(crate) const MAX_COUNT: usize = 0x7fff_f000;
@@ -121,9 +122,10 @@ fn read_to(
     sink: &mut dyn FnMut(&[u8]) -> vfs::Result<usize>,
 ) -> Result {
     let count = (count as usize).min(MAX_COUNT);
+    let most = file.longest_message().max(IO_CHUNK);
     let mut done = 0;
     loop {
-        let len = (count - done).min(IO_CHUNK);
+        let len = (count - done).min(most);
         let read = match offset {
             None => file.read_to(len, sink),
             Some(offset) => offset
@@ -345,10 +347,11 @@ fn write_from(
             Some(at) => file.pwrite_as(flags, &vfs::gathered(len, gather)?, at),
         }
     };
+    let most = file.longest_message().max(IO_CHUNK);
     let mut write = || {
         let mut done = 0;
         loop {
-            let len = (count - done).min(IO_CHUNK);
+            let len = (count - done).min(most);
             match piece(done, len) {
                 Ok(written) => {
                     done += written;

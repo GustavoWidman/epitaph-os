@@ -38,6 +38,9 @@ pub(crate) fn may_follow(cred: &Cred, dir: &Path, link: &Path) -> Result<()> {
     if PROTECTED_SYMLINKS.load(Ordering::Relaxed) == 0 {
         return Ok(());
     }
+    if !dir.inode().heeds_sticky() {
+        return Ok(());
+    }
     let dir = dir.metadata();
     let is_shared = dir.perm & (S_ISVTX | OTHERS_WRITE) == S_ISVTX | OTHERS_WRITE;
     match is_shared && is_strange(cred, &dir, &link.metadata()) {
@@ -55,7 +58,7 @@ pub(crate) fn may_open_instead(cred: &Cred, dir: &Path, file: &Path) -> Result<(
         FileType::Fifo => PROTECTED_FIFOS.load(Ordering::Relaxed),
         _ => 1,
     };
-    if level == 0 {
+    if level == 0 || !dir.inode().heeds_sticky() {
         return Ok(());
     }
     let dir = dir.metadata();

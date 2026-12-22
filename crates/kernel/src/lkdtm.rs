@@ -86,7 +86,7 @@ impl Inode for Directory {
         if pos == 0 {
             emit(DirEntry {
                 ino: DIRECT_INO,
-                file_type: FileType::Regular,
+                file_type: Some(FileType::Regular),
                 name: DIRECT,
                 next: 1,
             });
