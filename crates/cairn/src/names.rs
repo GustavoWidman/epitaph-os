@@ -384,7 +384,9 @@ impl<D: Device> Volume<D> {
         }
         self.reserve(Needs::NAMES)?;
         let large = match target {
-            Some((id, ..)) if flags != RENAME_EXCHANGE && !keep && self.is_large(id)? => Some(id),
+            Some((id, ..)) if flags != RENAME_EXCHANGE && !keep && self.goes_in_parts(id)? => {
+                Some(id)
+            }
             _ => None,
         };
 
@@ -459,7 +461,8 @@ impl<D: Device> Volume<D> {
     }
 
     /// Takes a name away. An object without any is freed, or stays for
-    /// [`release`](Self::release) to free if `keep` says that it is in use.
+    /// [`release`](Self::release) to free if `keep` says so, as it is in use
+    /// or [large](Self::is_large).
     pub fn unlink(&mut self, parent: u64, name: &[u8], keep: bool) -> Result<()> {
         self.writable()?;
         let large = self.attempt(|fs| fs.take_name(parent, name, keep))?;
@@ -473,7 +476,7 @@ impl<D: Device> Volume<D> {
         let (id, key) = (entry.id, Key(parent, NAME, entry.position));
         self.check_empty(id)?;
         self.reserve(Needs::REMOVAL)?;
-        let large = !keep && self.is_large(id)?;
+        let large = !keep && self.goes_in_parts(id)?;
         let mut changes = vec![(key, None)];
         self.drop_name(id, parent, name, keep || large, &mut changes)?;
         changes.push(self.touch(parent)?);
@@ -481,11 +484,11 @@ impl<D: Device> Volume<D> {
         Ok(large.then_some(id))
     }
 
-    /// Whether an object would go with its last name and has more content
-    /// than one record can set free. It loses the name first, so that a
-    /// crash in between leaves no part of a file under it.
-    fn is_large(&self, id: u64) -> Result<bool> {
-        Ok(self.inode(id)?.links == 1 && self.step(id, 0)?.is_some())
+    /// Whether an object would go with its last name and is large. It loses
+    /// the name first, so that a crash in between leaves no part of a file
+    /// under it.
+    fn goes_in_parts(&self, id: u64) -> Result<bool> {
+        Ok(self.inode(id)?.links == 1 && self.is_large(id))
     }
 
     /// What takes the parent item of a name away and the object with it if
@@ -521,13 +524,61 @@ impl<D: Device> Volume<D> {
         }
     }
 
+    /// Whether an object has extents in more than [`at_once`](Self::at_once)
+    /// leaves, so that it takes several records to free it. Needs no leaf.
+    pub fn is_large(&self, id: u64) -> bool {
+        self.last_part(id).is_some()
+    }
+
+    /// The block that the last part of a large object begins with.
+    fn last_part(&self, id: u64) -> Option<usize> {
+        let range = (Key(id, EXTENT, 0), Key(id, EXTENT, u64::MAX));
+        let key = self.tree.last_of(range, self.at_once)?;
+        Some(key.2 as usize)
+    }
+
+    /// Fails with [`Error::Absent`] unless the leaves are in memory that the
+    /// next [`shrink`](Self::shrink) of an object needs, or its release if it
+    /// is not large.
+    pub fn need_to_shrink(&self, id: u64) -> Result<()> {
+        self.inode(id)?;
+        match self.last_part(id) {
+            Some(block) => self
+                .tree
+                .need(Key(id, EXTENT, block as u64), Key(id, EXTENT, u64::MAX)),
+            None => self.tree.need(Key(id, 0, 0), Key(id, u8::MAX, u64::MAX)),
+        }
+    }
+
+    /// Frees the last part of a large object without a name that nothing
+    /// uses, in one record, and returns whether there was one. Others may
+    /// have the volume between two parts, before
+    /// [`release`](Self::release) frees the rest.
+    pub fn shrink(&mut self, id: u64) -> Result<bool> {
+        self.writable()?;
+        let inode = self.look(|fs| fs.inode(id))?;
+        if inode.links != 0 {
+            return Err(Error::Invalid);
+        }
+        let Some(block) = self.last_part(id) else {
+            return Ok(false);
+        };
+        // A damaged volume may have extents past the end of the file, where
+        // no part makes it shorter.
+        if block >= inode.size.div_ceil(BLOCK) {
+            return Err(Error::Corrupt);
+        }
+        self.attempt(|fs| fs.resize(id, block * BLOCK))?;
+        Ok(true)
+    }
+
     /// Frees an object without a name, once nothing uses it.
     pub fn release(&mut self, id: u64) -> Result<()> {
         self.writable()?;
         if self.look(|fs| fs.inode(id))?.links != 0 {
             return Err(Error::Invalid);
         }
-        self.cut(id, 0)?;
+        while self.shrink(id)? {}
         self.attempt(|fs| {
             fs.reserve(Needs::REMOVAL)?;
             let mut changes = vec![(Key(0, ORPHAN, id), None)];

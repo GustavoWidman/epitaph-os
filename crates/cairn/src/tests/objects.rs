@@ -767,16 +767,19 @@ fn large_overwrites_of_a_full_volume_stay_in_place() -> Result<()> {
     Ok(())
 }
 
+/// A file with as many extents of one block each as fill some leaves.
+fn sparse(fs: &mut Volume<Disk>, name: &[u8]) -> Result<u64> {
+    let id = fs.file(ROOT, name, b"")?;
+    for i in 0..2500 {
+        fs.write(id, 2 * i * BLOCK, &[1])?;
+    }
+    assert!(fs.is_large(id));
+    Ok(id)
+}
+
 #[test]
 fn files_of_many_extents_go_in_steps() -> Result<()> {
     let mut fs = format_disk(Disk::default())?;
-    let sparse = |fs: &mut Volume<Disk>, name: &[u8]| -> Result<u64> {
-        let id = fs.file(ROOT, name, b"")?;
-        for i in 0..200 {
-            fs.write(id, 2 * i * BLOCK, &[1])?;
-        }
-        Ok(id)
-    };
     fs.checkpoint()?;
     let free = fs.usage().free;
     let id = sparse(&mut fs, b"cut")?;
@@ -798,6 +801,46 @@ fn files_of_many_extents_go_in_steps() -> Result<()> {
     assert_eq!(fs.usage().free, free);
     assert_eq!(fs.inode(removed), Err(Error::Missing));
     assert_eq!(fs.inode(replaced), Err(Error::Missing));
+    Ok(())
+}
+
+/// So nobody waits long for the volume, nor is much of the tree in memory.
+#[test]
+fn large_files_go_a_few_leaves_at_a_time() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    fs.checkpoint()?;
+    let free = fs.usage().free;
+    let id = sparse(&mut fs, b"large")?;
+    fs.unlink(ROOT, b"large", true)?;
+    fs.checkpoint()?;
+    let extents = (Key(id, EXTENT, 0), Key(id, EXTENT, u64::MAX));
+    let mut fs = Volume::mount(fs.disk)?;
+    let mut leaves = fs.tree.leaves_of(extents);
+    assert!(leaves > 3 * fs.at_once, "{leaves}");
+    let mut parts = 0;
+    while fs.shrink(id)? {
+        parts += 1;
+        let left = fs.tree.leaves_of(extents);
+        assert!(
+            (1..=fs.at_once + 1).contains(&(leaves - left)),
+            "{left} of {leaves}"
+        );
+        leaves = left;
+        // The first leaf has what is asked for of the inode.
+        let most = (fs.at_once + 3) * 2 * tree::NODE;
+        assert!(drops() || fs.memory() <= most, "{}", fs.memory());
+        // Others have the volume, and a crash leaves the rest to a mount.
+        fs.update(ROOT, |inode| inode.mtime += 1)?;
+        fs.fsync(ROOT)?;
+        let mut crashed = mount(fs.disk.clone())?;
+        assert_eq!(crashed.release_orphans()?, 1);
+        crashed.checkpoint()?;
+        assert_eq!(mount(crashed.disk)?.usage().free, free);
+    }
+    assert!(parts >= 2, "{parts}");
+    fs.release(id)?;
+    fs.checkpoint()?;
+    assert_eq!(mount(fs.disk)?.usage().free, free);
     Ok(())
 }
 
@@ -831,10 +874,7 @@ fn forge(fs: &mut Volume<Disk>, changes: &[Change]) -> Result<()> {
 #[test]
 fn extents_past_the_end_of_a_file_are_damage() -> Result<()> {
     let mut fs = format_disk(Disk::default())?;
-    let id = fs.file(ROOT, b"x", b"")?;
-    for i in 0..200 {
-        fs.write(id, 2 * i * BLOCK, &[1])?;
-    }
+    let id = sparse(&mut fs, b"x")?;
     fs.checkpoint()?;
     let short = Inode {
         size: 2 * BLOCK,
