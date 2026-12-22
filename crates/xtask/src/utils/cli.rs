@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use clap::{Parser, Subcommand};
 
 use crate::test;
@@ -42,6 +44,11 @@ impl Cli {
                 destination,
                 force,
             } => commands::flash(target, &destination, force),
+            CommandLine::Package {
+                target,
+                directory,
+                part,
+            } => commands::package(target, &part, Flavor::Release, &directory),
             CommandLine::Run(options) => commands::run_qemu(&options),
             CommandLine::Test(options) => test::run(options),
             CommandLine::Bench(options) => test::bench(options),
@@ -65,6 +72,14 @@ enum CommandLine {
         destination: String,
         #[arg(long)]
         force: bool,
+    },
+    #[command(about = "Build what an installed machine takes, into a directory")]
+    Package {
+        target: Target,
+        directory: PathBuf,
+        /// Build this part alone. Repeat for more.
+        #[arg(long, value_enum)]
+        part: Vec<commands::Part>,
     },
     #[command(about = "Build the boot image and run it in QEMU")]
     Run(commands::RunOptions),

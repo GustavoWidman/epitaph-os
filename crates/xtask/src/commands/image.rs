@@ -97,7 +97,7 @@ pub(crate) fn assemble(
 
 /// Writes what the loader needs of `kernel` to `loadable`. The firmware reads
 /// the whole file into memory, at no great speed.
-fn write_loadable(kernel: &Path, loadable: &Path) -> Result<(), String> {
+pub(super) fn write_loadable(kernel: &Path, loadable: &Path) -> Result<(), String> {
     let file =
         fs::read(kernel).map_err(|err| format!("failed to read {}: {err}", kernel.display()))?;
     fs::write(loadable, loadable_kernel(&file)?)

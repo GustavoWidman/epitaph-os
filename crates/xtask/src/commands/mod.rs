@@ -2,6 +2,7 @@ pub(crate) mod build;
 mod flash;
 pub(crate) mod image;
 mod lint;
+mod package;
 mod qemu;
 
 use crate::platform::Target;
@@ -10,6 +11,7 @@ pub(crate) use self::build::Flavor;
 pub(crate) use self::flash::flash;
 pub(crate) use self::image::image;
 pub(crate) use self::lint::lint;
+pub(crate) use self::package::{package, Part};
 pub(crate) use self::qemu::{
     behind_bridges, boot_disk_args, drive_args, linux_command, null_drive_args,
     prepare_firmware_vars, prepare_runtime_image, qemu_command, run_exception_test, run_qemu,
