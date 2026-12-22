@@ -1,18 +1,24 @@
 //! Names in the lines of `/proc`: each file escapes the bytes that would end
 //! a field or a line of it, and shows any other as it is.
 
-use std::ffi::OsStr;
+use std::ffi::{CString, OsStr};
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use cases::fail;
 use cases::memory::{Region, MAP_PRIVATE, PAGE, PROT_READ};
 use cases::namespaces::{inside, mount, must};
+use cases::raw::{at, call, Sys};
 
 const HERE: &str = "/tmp/escaped";
+const MS_BIND: u64 = 4096;
 
+/// What the tables of mounts escape in the path of a mount.
+const PATH: &[u8] = b" \t\n\\";
+/// And in what is mounted.
+const SOURCE: &[u8] = b" \t\n\\#";
 /// What `maps` escapes.
 const LINE: &[u8] = b"\n";
 
@@ -22,6 +28,9 @@ fn main() {
         must(mount("tmpfs", HERE, "tmpfs", 0), "a place for the test");
         for name in names() {
             maps(&name);
+            if str::from_utf8(&name).is_ok() {
+                mounts(&name);
+            }
         }
     });
 }
@@ -65,6 +74,57 @@ fn has(file: &str, what: &[&[u8]]) {
 
 fn place(name: &[u8]) -> PathBuf {
     PathBuf::from(HERE).join(OsStr::from_bytes(name))
+}
+
+fn attach(source: &[u8], target: &Path, kind: &str, flags: u64) {
+    let c = |bytes: &[u8]| must(CString::new(bytes), "a name");
+    let (source, target, kind) = (
+        c(source),
+        c(target.as_os_str().as_bytes()),
+        c(kind.as_bytes()),
+    );
+    let args = [at(&source), at(&target), at(&kind), flags, 0];
+    must(call(Sys::mount, args), "mount");
+}
+
+fn detach(target: &Path) {
+    let target = must(CString::new(target.as_os_str().as_bytes()), "a name");
+    must(call(Sys::umount2, [at(&target), 0]), "umount");
+}
+
+/// A mount of `name` on `name`, and one that shows a directory `name`.
+fn mounts(name: &[u8]) {
+    let target = place(name);
+    let shown = place(b"shown");
+    must(fs::create_dir(&target), "mkdir");
+    must(fs::create_dir(&shown), "mkdir");
+    attach(name, &target, "tmpfs", 0);
+    let on = [HERE.as_bytes(), b"/", &escaped(name, PATH)].concat();
+    let of = escaped(name, SOURCE);
+    has("/proc/self/mountinfo", &[b" / ", &on, b" rw"]);
+    has("/proc/self/mountinfo", &[b" - tmpfs ", &of, b" rw"]);
+    has("/proc/self/mounts", &[b"\n", &of, b" ", &on, b" tmpfs rw"]);
+    has(
+        "/proc/self/mountstats",
+        &[
+            b"\ndevice ",
+            &of,
+            b" mounted on ",
+            &on,
+            b" with fstype tmpfs\n",
+        ],
+    );
+    detach(&target);
+
+    attach(target.as_os_str().as_bytes(), &shown, "", MS_BIND);
+    let part = escaped(name, PATH);
+    has(
+        "/proc/self/mountinfo",
+        &[b" /", &part, b" /tmp/escaped/shown "],
+    );
+    detach(&shown);
+    must(fs::remove_dir(&target), "rmdir");
+    must(fs::remove_dir(&shown), "rmdir");
 }
 
 /// A mapping of a file called `name`.
