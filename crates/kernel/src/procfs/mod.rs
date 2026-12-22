@@ -1039,6 +1039,12 @@ impl FileOps for Opened {
 
     // Linux's proc_loginuid_write checks the position but leaves it alone.
     fn advances_on_write(&self) -> bool {
+        // Whoever has a request fail reads through the same descriptor
+        // whether it did.
+        #[cfg(feature = "kcov")]
+        if let Node::File(File::Pid(_, pid::File::FailNth)) = self.inode.node {
+            return false;
+        }
         !matches!(
             self.inode.node,
             Node::File(File::Pid(_, pid::File::LoginUid))

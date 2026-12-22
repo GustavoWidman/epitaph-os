@@ -141,6 +141,8 @@ impl Inode for Root {
             lkdtm::NAME if self.debugs => Ok(Arc::new(lkdtm::Directory::new())),
             #[cfg(all(feature = "kcov", target_arch = "x86_64"))]
             crate::kcov::NAME if self.debugs => Ok(Arc::new(crate::kcov::Node::new())),
+            #[cfg(feature = "kcov")]
+            crate::faults::NAME if self.debugs => Ok(Arc::new(crate::faults::Directory::new())),
             _ => Err(Errno::ENOENT),
         }
     }

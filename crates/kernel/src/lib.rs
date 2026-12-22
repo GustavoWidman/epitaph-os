@@ -24,6 +24,8 @@ pub mod eventfd;
 pub mod exception;
 pub mod exec;
 pub mod fatal;
+#[cfg(feature = "kcov")]
+mod faults;
 pub mod fs;
 pub mod futex;
 pub mod inet;
@@ -157,6 +159,8 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
         netdev::init();
     });
     random::start();
+    #[cfg(feature = "kcov")]
+    faults::init();
 
     if let Err(err) = sched::spawn_large("init", finish_boot) {
         fail(format_args!("cannot start the init thread: {err:?}"));

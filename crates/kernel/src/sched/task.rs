@@ -134,6 +134,9 @@ pub struct Task {
     pub(crate) closing: IrqSpinLock<Option<VecDeque<Arc<OpenFile>>>>,
     #[cfg(all(feature = "kcov", target_arch = "x86_64"))]
     pub(crate) traced: crate::kcov::Traced,
+    /// Which of its requests for memory is to fail.
+    #[cfg(feature = "kcov")]
+    pub(crate) fail_nth: failing::Countdown,
     user: Option<Thread>,
 }
 
@@ -204,6 +207,8 @@ impl Task {
             closing: IrqSpinLock::new(None),
             #[cfg(all(feature = "kcov", target_arch = "x86_64"))]
             traced: crate::kcov::Traced::new(),
+            #[cfg(feature = "kcov")]
+            fail_nth: failing::Countdown::new(),
             user,
         }
     }
@@ -242,6 +247,8 @@ impl Task {
             closing: IrqSpinLock::new(None),
             #[cfg(all(feature = "kcov", target_arch = "x86_64"))]
             traced: crate::kcov::Traced::new(),
+            #[cfg(feature = "kcov")]
+            fail_nth: failing::Countdown::new(),
             user: None,
         }
     }

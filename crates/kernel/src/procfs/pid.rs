@@ -34,10 +34,14 @@ pub(super) enum File {
     Comm,
     CoreFilter,
     Environ,
+    #[cfg(feature = "kcov")]
+    FailNth,
     GidMap,
     Io,
     Limits,
     LoginUid,
+    #[cfg(feature = "kcov")]
+    MakeItFail,
     Maps,
     Mem,
     Mountinfo,
@@ -96,12 +100,16 @@ const ENTRIES: &[(&str, Kind)] = &[
     ("cwd", Kind::Link(Link::Cwd)),
     ("environ", Kind::File(File::Environ)),
     ("exe", Kind::Link(Link::Exe)),
+    #[cfg(feature = "kcov")]
+    ("fail-nth", Kind::File(File::FailNth)),
     ("fd", Kind::Fds),
     ("fdinfo", Kind::FdInfos),
     ("gid_map", Kind::File(File::GidMap)),
     ("io", Kind::File(File::Io)),
     ("limits", Kind::File(File::Limits)),
     ("loginuid", Kind::File(File::LoginUid)),
+    #[cfg(feature = "kcov")]
+    ("make-it-fail", Kind::File(File::MakeItFail)),
     ("maps", Kind::File(File::Maps)),
     ("mem", Kind::File(File::Mem)),
     ("mountinfo", Kind::File(File::Mountinfo)),
@@ -548,6 +556,13 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs, opener: &Cred) -> Result<
             comm.push(b'\n');
             Ok(comm)
         }
+        #[cfg(feature = "kcov")]
+        File::FailNth => with_task(pid, |_, task| {
+            Ok(format!("{}\n", task.fail_nth.left()).into_bytes())
+        }),
+        // Nothing fails by chance.
+        #[cfg(feature = "kcov")]
+        File::MakeItFail => Ok(b"0\n".to_vec()),
         File::CoreFilter => {
             let Some(mm) = process(pid)?.memory() else {
                 return Ok(Vec::new());
@@ -585,6 +600,10 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs, opener: &Cred) -> Result<
 
 /// Whether `file` takes writes.
 pub(super) fn writable(file: File) -> bool {
+    #[cfg(feature = "kcov")]
+    if matches!(file, File::FailNth | File::MakeItFail) {
+        return true;
+    }
     matches!(
         file,
         File::Comm
@@ -672,6 +691,25 @@ pub(super) fn write(pid: Pid, file: File, data: &[u8], writing: Writing) -> Resu
             let mm = process(pid)?.memory().ok_or(Errno::ESRCH)?;
             mm.core.set_filter(filter);
             Ok(())
+        }
+        #[cfg(feature = "kcov")]
+        File::FailNth => {
+            let nth = match numeral::integer(numeral::trimmed(data)?)? {
+                ..0 => return Err(Errno::EINVAL),
+                nth => u32::try_from(nth).map_err(|_| Errno::ERANGE)?,
+            };
+            with_task(pid, |_, task| {
+                task.fail_nth.set(nth);
+                Ok(())
+            })
+        }
+        #[cfg(feature = "kcov")]
+        File::MakeItFail => {
+            process::require(Capability::SysResource)?;
+            match numeral::integer(numeral::trimmed(data)?)? {
+                0 => Ok(()),
+                _ => Err(Errno::EINVAL),
+            }
         }
         File::OomScoreAdj => {
             let value = numeral::int(numeral::trimmed(data)?)?;
