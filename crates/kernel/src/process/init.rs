@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
     arch::{CurrentArch, User},
-    cmdline, exec, fs, inotify, log,
+    cmdline, epoll, exec, fs, inotify, log,
     mm::paging::MapError,
     namespace::{Identity, Namespaces},
     percpu::CpuSet,
@@ -31,6 +31,7 @@ const INIT_ENV: [&[u8]; 3] = [b"PATH=/bin:/sbin", b"HOME=/root", b"TERM=vt100"];
 pub fn start_init() {
     work::start_orphans();
     let (vfs, rdinit) = fs::init();
+    epoll::init();
     inotify::init();
     let number = pid::allocate().expect("no process has taken an id");
     debug_assert_eq!(number.get(), 1);

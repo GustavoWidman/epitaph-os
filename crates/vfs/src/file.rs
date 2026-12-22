@@ -1,6 +1,7 @@
 //! Open file descriptions.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -16,6 +17,7 @@ use spin::{Mutex, Once};
 use crate::cpus::{self, Apart};
 use crate::inode::holder_of;
 use crate::inotify;
+use crate::line::address_of;
 use crate::path::{Path, STATX_ATTRS_KNOWN, STATX_BASIC_STATS};
 use crate::xattr::SocketXattrs;
 use crate::{
@@ -527,8 +529,9 @@ pub struct OpenFile {
     offset: SleepyMutex<u64>,
     /// What the kernel keeps with the description, once it needs to.
     attachment: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
-    /// What hears of the description going away: `epoll` interests in it.
-    release_hooks: Mutex<Vec<Arc<dyn Watcher>>>,
+    /// What hears of the description going away, by its address: `epoll`
+    /// interests in it.
+    release_hooks: Mutex<BTreeMap<usize, Arc<dyn Watcher>>>,
     /// What gives up the locks it holds when it goes away.
     unlock: Once<fn(&OpenFile)>,
     /// What the Landlock domain of the thread that opened the file left it,
@@ -750,7 +753,7 @@ impl OpenFile {
             flags: AtomicU32::new(flags.0 & !OPEN_ONLY),
             offset: SleepyMutex::new(0),
             attachment: Mutex::new(None),
-            release_hooks: Mutex::new(Vec::new()),
+            release_hooks: Mutex::new(BTreeMap::new()),
             unlock: Once::new(),
             rights: !Fs(0),
             writes: false,
@@ -810,7 +813,7 @@ impl OpenFile {
     /// Calls `hook.released()` when the description goes away, unless
     /// `forget_release` takes the hook back first.
     pub fn on_release(&self, hook: Arc<dyn Watcher>) {
-        self.release_hooks.lock().push(hook);
+        self.release_hooks.lock().insert(address_of(&hook), hook);
     }
 
     /// Calls `unlock` when the description goes away. The first call sets
@@ -820,9 +823,7 @@ impl OpenFile {
     }
 
     pub fn forget_release(&self, hook: &Arc<dyn Watcher>) {
-        self.release_hooks
-            .lock()
-            .retain(|other| !same_watcher(other, hook));
+        self.release_hooks.lock().remove(&address_of(hook));
     }
 
     /// The location it was opened by; `None` for an anonymous description.
@@ -1555,7 +1556,7 @@ impl OpenFile {
 impl Drop for OpenFile {
     fn drop(&mut self) {
         local_count().fetch_sub(1, Ordering::Relaxed);
-        for hook in core::mem::take(&mut *self.release_hooks.lock()) {
+        for hook in core::mem::take(&mut *self.release_hooks.lock()).into_values() {
             hook.released();
         }
         if let Some(unlock) = self.unlock.get() {
