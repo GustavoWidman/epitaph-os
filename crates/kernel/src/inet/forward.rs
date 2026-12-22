@@ -93,7 +93,10 @@ fn log_martian(config: &Config, link: &Link, datagram: &Datagram) {
 
 /// Whether the source of a packet of `flow`, which came over `link` and goes
 /// out `oif` unless it is for this machine, may be there: `rp_filter`, and
-/// without it only that it is no address of this machine. IPv6 asks nothing.
+/// without it only that it is no address of this machine. As in Linux, the
+/// route to the source counts without `rp_filter` too when the routes or
+/// rules are not only those of the addresses, and for a packet that goes back
+/// where it came from. IPv6 asks nothing.
 pub fn valid_source(config: &Config, link: &Link, flow: &Flow, oif: Option<u32>) -> bool {
     const STRICT: i32 = 1;
     let Some(src) = flow.src else {
@@ -104,8 +107,10 @@ pub fn valid_source(config: &Config, link: &Link, flow: &Flow, oif: Option<u32>)
     }
     let shared = &config.conf4;
     let filter = shared.rp_filter(&link.conf4);
-    let own = |addr| config.is_local(addr) && !shared.on(&link.conf4, V4::AcceptLocal);
-    if filter == 0 {
+    let accepts_local = shared.on(&link.conf4, V4::AcceptLocal);
+    let own = |addr| config.is_local(addr) && !accepts_local;
+    let returns = oif == Some(link.index()) && shared.on(&link.conf4, V4::SendRedirects);
+    if filter == 0 && !returns && (accepts_local || !config.routes.decide_sources()) {
         return !own(src);
     }
     let marked = shared.on(&link.conf4, V4::SrcValidMark);
@@ -120,8 +125,9 @@ pub fn valid_source(config: &Config, link: &Link, flow: &Flow, oif: Option<u32>)
         Ok(route) if route.kind == RouteKind::Unicast => {
             filter != STRICT || route.passes(link.index())
         }
-        Ok(route) if route.kind == RouteKind::Local => !own(src),
-        _ => false,
+        Ok(route) if route.kind == RouteKind::Local => accepts_local,
+        Ok(_) => false,
+        Err(_) => filter == 0,
     }
 }
 

@@ -214,6 +214,8 @@ pub struct Rules {
     /// Every rule takes every packet and looks in a table: nothing but the
     /// destination decides, as with the rules there are at boot.
     plain: bool,
+    /// A rule came or went since boot.
+    custom: bool,
 }
 
 impl Rules {
@@ -227,7 +229,11 @@ impl Rules {
         if !v6 {
             list.push(rule(32767, table::DEFAULT));
         }
-        Rules { list, plain: true }
+        Rules {
+            list,
+            plain: true,
+            custom: false,
+        }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Rule> {
@@ -237,6 +243,11 @@ impl Rules {
     /// Whether more than the destination decides a route.
     pub fn is_plain(&self) -> bool {
         self.plain
+    }
+
+    /// Whether they are other than those there are at boot, or once were.
+    pub fn are_custom(&self) -> bool {
+        self.custom
     }
 
     /// The priority Linux gives a rule added without one: one before the
@@ -284,6 +295,7 @@ impl Rules {
     }
 
     fn changed(&mut self) {
+        self.custom = true;
         self.plain = self.list.iter().all(|rule| {
             let Action::Lookup(_) = rule.action else {
                 return false;
