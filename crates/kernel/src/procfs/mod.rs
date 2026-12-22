@@ -638,7 +638,7 @@ impl Inode for ProcInode {
         }
         Ok(Some(Arc::new(Opened {
             inode: self.clone(),
-            text: Text::default(),
+            text: Text::new(cred),
             seen: AtomicU64::new(self.node.changes()),
             opener: Opener {
                 cred: process::cred(),
@@ -952,6 +952,10 @@ impl FileOps for Opened {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        use pid::File::{Cmdline, Environ};
+        if let Node::File(File::Pid(pid, file @ (Cmdline | Environ))) = self.inode.live()? {
+            return pid::read_strings(pid, file, offset, buf);
+        }
         self.text.read_at(offset, buf, || {
             self.inode
                 .live()?

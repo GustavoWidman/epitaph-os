@@ -499,7 +499,7 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs, opener: &Cred) -> Result<
             };
             Ok(format!("{value}").into_bytes())
         }
-        File::Mem | File::PageMap => Err(Errno::EIO),
+        File::Mem | File::PageMap | File::Cmdline | File::Environ => Err(Errno::EIO),
         File::Personality => traceable(pid, |_, task| {
             let thread = task.user().ok_or(Errno::ENOENT)?;
             let persona = thread.persona.load(Ordering::Relaxed);
@@ -524,14 +524,6 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs, opener: &Cred) -> Result<
                 Err(_) => b"0".to_vec(),
             })
         }),
-        File::Cmdline => {
-            let mm = mm(pid).ok();
-            Ok(mm.map_or_else(Vec::new, |mm| user_bytes(&mm, |image| image.args.clone())))
-        }
-        File::Environ => {
-            let mm = mm_for(pid, file)?;
-            Ok(user_bytes(&mm, |image| image.env.clone()))
-        }
         File::Cgroup => {
             let mut text = b"0::".to_vec();
             text.extend(cgroup::path_of(&*process(pid)?)?);
@@ -699,28 +691,28 @@ fn loginuid(data: &[u8]) -> Result<u32> {
     u32::try_from(number).map_err(|_| Errno::ERANGE)
 }
 
-/// The bytes of the range `range` picks out of the image, read from the
-/// process's memory as it is now.
-fn user_bytes(
-    mm: &Mm,
-    range: impl FnOnce(&crate::mm::user::Image) -> core::ops::Range<u64>,
-) -> Vec<u8> {
-    let range = mm.with(|space| range(space.image()));
-    let len = range.end.saturating_sub(range.start) as usize;
-    // `PR_SET_MM` makes it as long as it likes.
-    let mut bytes = Vec::new();
-    if bytes.try_reserve_exact(len).is_err() {
-        return bytes;
-    }
-    bytes.resize(len, 0u8);
-    // Pages in swap or of files come in.
-    let read = mm.by_page(range.start, len, |space, at, part| {
-        space.copy_from_user(VirtAddr::new(at), &mut bytes[part])
+/// Reads the arguments or the environment of `pid`, whichever `file` is, at
+/// `offset` from the process's memory as it is now: as much as fits in `buf`
+/// up to the first page that is gone.
+pub(super) fn read_strings(pid: Pid, file: File, offset: u64, buf: &mut [u8]) -> Result<usize> {
+    let mm = match file {
+        File::Environ => mm_for(pid, file)?,
+        // A process that ends has none.
+        _ => match mm(pid) {
+            Ok(mm) => mm,
+            Err(_) => return Ok(0),
+        },
+    };
+    let strings = mm.with(|space| match file {
+        File::Environ => space.image().env.clone(),
+        _ => space.image().args.clone(),
     });
-    match read == len {
-        true => bytes,
-        false => Vec::new(),
-    }
+    let start = strings.start.saturating_add(offset);
+    let len = strings.end.saturating_sub(start).min(buf.len() as u64);
+    // Pages in swap or of files come in.
+    Ok(mm.by_page(start, len as usize, |space, at, part| {
+        space.copy_from_user(VirtAddr::new(at), &mut buf[part])
+    }))
 }
 
 /// The name of `task`, or the one that the first thread of `process` left.
