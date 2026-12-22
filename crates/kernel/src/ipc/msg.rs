@@ -32,6 +32,10 @@ pub struct Queues {
     pub count: Limit,
 }
 
+/// What a receiver's wait ends with when `IPC_SET` changes the queue. Nothing
+/// else ends a call for a message with it.
+const ASK_AGAIN: Errno = Errno::EAGAIN;
+
 /// A queue with those who wait for it.
 struct Shared {
     state: IrqSpinLock<State>,
@@ -42,7 +46,16 @@ struct State {
     /// Those who wait for room, in the order they came.
     senders: Vec<Arc<Sender>>,
     removed: bool,
+    /// How often `IPC_SET` changed the queue, and with it who may use it.
+    changes: u64,
     times: Times,
+}
+
+/// A queue that the calling thread may use, unless it changed since.
+struct Allowed {
+    queue: Arc<Shared>,
+    /// [`State::changes`] when it was allowed.
+    changes: u64,
 }
 
 /// A thread that waits for a message.
@@ -157,6 +170,7 @@ impl Queues {
                 queue: Queue::default(),
                 senders: Vec::new(),
                 removed: false,
+                changes: 0,
                 times,
             }),
         };
@@ -164,16 +178,50 @@ impl Queues {
         table.insert(self.count.count(), perm, Arc::new(queue))
     }
 
-    fn access(&self, id: i32, want: u32) -> Result<Arc<Shared>, Errno> {
+    fn access(&self, id: i32, want: u32) -> Result<Allowed, Errno> {
         let cred = current().thread().cred();
         let mut table = self.table.lock();
         let (_, queue) = table.access(id, &cred, want)?;
-        Ok(queue.clone())
+        let changes = queue.state.lock().changes;
+        Ok(Allowed {
+            queue: queue.clone(),
+            changes,
+        })
+    }
+
+    /// Has `f` use queue `id`, which `allowed` came from. If the queue changed
+    /// since, the thread needs the permission `want` again.
+    fn with<R>(
+        &self,
+        id: i32,
+        want: u32,
+        allowed: &mut Allowed,
+        f: impl FnOnce(&mut State) -> Result<R, Errno>,
+    ) -> Result<R, Errno> {
+        loop {
+            {
+                let mut state = allowed.queue.state.lock();
+                if state.removed {
+                    return Err(Errno::EIDRM);
+                }
+                if state.changes == allowed.changes {
+                    return f(&mut state);
+                }
+            }
+            let again = self.access(id, want);
+            allowed.changes = again
+                .map_err(|err| match err {
+                    // It was removed meanwhile.
+                    Errno::EINVAL => Errno::EIDRM,
+                    err => err,
+                })?
+                .changes;
+        }
     }
 
     /// `msgsnd`: waits for room in the queue, or fails with `EAGAIN`.
     pub fn send(&self, id: i32, message: Message, nowait: bool) -> Result<(), Errno> {
-        let queue = self.access(id, WRITE)?;
+        let mut allowed = self.access(id, WRITE)?;
         let len = message.data.len();
         let mut message = Some(message);
         let mut send = |state: &mut State| {
@@ -193,7 +241,7 @@ impl Queues {
             len,
             woken: WaitQueue::new(),
         });
-        let sent = queue.with(|state| match send(state) {
+        let sent = self.with(id, WRITE, &mut allowed, |state| match send(state) {
             None if nowait => Err(Errno::EAGAIN),
             None => {
                 state.senders.push(me.clone());
@@ -204,9 +252,12 @@ impl Queues {
         let (sent, refused) = match sent {
             Some(sent) => sent,
             None => {
-                let look = || queue.with(|state| Ok(send(state))).transpose();
+                let look = || {
+                    let sent = self.with(id, WRITE, &mut allowed, |state| Ok(send(state)));
+                    sent.transpose()
+                };
                 let sent = signal::wait(&me.woken, None, Restart::Never, look);
-                let mut state = queue.state.lock();
+                let mut state = allowed.queue.state.lock();
                 state.senders.retain(|sender| !Arc::ptr_eq(sender, &me));
                 drop(state);
                 sent?.expect("there is no deadline")?
@@ -223,13 +274,29 @@ impl Queues {
 
     /// `msgrcv`: waits for a message `how` asks for, or fails with `ENOMSG`.
     pub fn receive(&self, id: i32, how: Receive, nowait: bool) -> Result<Message, Errno> {
-        let queue = self.access(id, READ)?;
+        let mut allowed = self.access(id, READ)?;
+        loop {
+            match self.receive_once(id, &mut allowed, how, nowait) {
+                Err(ASK_AGAIN) => {}
+                outcome => return outcome,
+            }
+        }
+    }
+
+    /// [`Queues::receive`], or [`ASK_AGAIN`].
+    fn receive_once(
+        &self,
+        id: i32,
+        allowed: &mut Allowed,
+        how: Receive,
+        nowait: bool,
+    ) -> Result<Message, Errno> {
         let pid = current().process().pid();
         let receiver = Arc::new(Receiver {
             pid,
             message: Waiter::new(),
         });
-        let taken = queue.with(|state| match state.queue.take(how)? {
+        let taken = self.with(id, READ, allowed, |state| match state.queue.take(how)? {
             Some(message) => {
                 (state.times.receiver, state.times.received) = (pid, now());
                 Ok(Some((message, state.fitting())))
@@ -245,7 +312,9 @@ impl Queues {
             return Ok(message);
         }
         receiver.message.wait(None, || {
-            let cancelled = queue.with(|state| Ok(state.queue.cancel(&receiver)));
+            let cancelled = allowed
+                .queue
+                .with(|state| Ok(state.queue.cancel(&receiver)));
             // Without the queue, its removal finished the receiver.
             cancelled.unwrap_or(false)
         })
@@ -253,8 +322,8 @@ impl Queues {
 
     /// `MSG_COPY`: message number `at`, which stays in the queue.
     pub fn copy(&self, id: i32, at: usize, max: usize) -> Result<Message, Errno> {
-        let queue = self.access(id, READ)?;
-        queue.with(|state| state.queue.copy(at, max))
+        let mut allowed = self.access(id, READ)?;
+        self.with(id, READ, &mut allowed, |state| state.queue.copy(at, max))
     }
 
     /// The id of the queue in the place `index`.
@@ -274,7 +343,7 @@ impl Queues {
     /// one gets.
     pub fn set(&self, id: i32, uid: u32, gid: u32, mode: u32, room: u64) -> Result<(), Errno> {
         let cred = current().thread().cred();
-        let senders = {
+        let (receivers, senders) = {
             let mut table = self.table.lock();
             let (perm, queue) = table.own(id, &cred)?;
             if room > self.room.get() && !cred.capable(Capability::SysResource) {
@@ -283,8 +352,14 @@ impl Queues {
             perm.change(uid, gid, mode);
             let mut state = queue.state.lock();
             (state.times.room, state.times.changed) = (room, now());
-            state.fitting()
+            state.changes += 1;
+            (state.queue.release(), state.fitting())
         };
+        // Who waits for a message may not be allowed to any more. Who waits
+        // for room asks once there is some.
+        for receiver in receivers {
+            receiver.message.finish(Err(ASK_AGAIN));
+        }
         wake(senders);
         Ok(())
     }
@@ -298,12 +373,12 @@ impl Queues {
             table.own(id, &cred)?;
             table.remove(id)?
         };
-        let (rest, senders) = {
+        let (mut rest, senders) = {
             let mut state = queue.state.lock();
             state.removed = true;
             (core::mem::take(&mut state.queue), state.senders.clone())
         };
-        for receiver in rest.end() {
+        for receiver in rest.release() {
             receiver.message.finish(Err(Errno::EIDRM));
         }
         wake(senders);
