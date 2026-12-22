@@ -1,0 +1,318 @@
+//! Changes of names in directories that others change too: each waits for no
+//! more than it has to, and none for good.
+
+mod common;
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
+
+use abi::{AtFlags, Errno, AT_FDCWD};
+use common::{
+    sleep::{sleep_as_tasks_do, until, Killable, PATIENCE},
+    World, RDONLY,
+};
+use vfs::{
+    Change, Dev, FileSystem, FileType, Inode, Metadata, MountFlags, NameLock, NewNode, RenameMode,
+    Result, SetAttr, SleepyMutex, RENAME_EXCHANGE, RENAME_NOREPLACE,
+};
+
+/// A filesystem of a root and the directories `a` and `b` in it, with locks
+/// of their own. What is made in `a` or `b`, or renamed, is so once somebody
+/// says so.
+struct Slow {
+    root: Arc<Directory>,
+    name_lock: NameLock,
+}
+
+#[derive(Default)]
+struct Directory {
+    below: Vec<(&'static [u8], Arc<Directory>)>,
+    entries: SleepyMutex<()>,
+    is_asked: AtomicBool,
+    answers: AtomicBool,
+    /// Whether [`Directory::lookup`] waits until somebody else holds what it
+    /// found, and how often it did.
+    is_contested: bool,
+    contests: AtomicUsize,
+    is_held: AtomicBool,
+    is_ready: AtomicBool,
+}
+
+struct File;
+
+impl FileSystem for Slow {
+    fn root(&self) -> Arc<dyn Inode> {
+        self.root.clone()
+    }
+    fn name_lock(&self) -> Option<&NameLock> {
+        Some(&self.name_lock)
+    }
+    fn dev(&self) -> Dev {
+        Dev::new(0, 7)
+    }
+    fn name(&self) -> &'static str {
+        "slow"
+    }
+}
+
+impl Inode for Directory {
+    fn metadata(&self) -> Metadata {
+        Metadata::kept_by_kernel(1, FileType::Directory, 0o777)
+    }
+    fn setattr(&self, _attr: &SetAttr) -> Result<()> {
+        Err(Errno::EPERM)
+    }
+    fn entries(&self) -> Option<&SleepyMutex<()>> {
+        Some(&self.entries)
+    }
+    fn lookup(&self, name: &[u8]) -> Result<Arc<dyn Inode>> {
+        let found = self.below.iter().find(|(there, _)| *there == name);
+        let found = found.ok_or(Errno::ENOENT)?.1.clone();
+        if self.is_contested {
+            self.is_held.store(false, Ordering::SeqCst);
+            self.contests.fetch_add(1, Ordering::SeqCst);
+            until(|| self.is_held.load(Ordering::SeqCst));
+        }
+        Ok(found)
+    }
+    fn create(&self, _name: &[u8], _node: NewNode<'_>) -> Result<Arc<dyn Inode>> {
+        if self.below.is_empty() {
+            self.is_asked.store(true, Ordering::SeqCst);
+            until(|| self.answers.load(Ordering::SeqCst));
+        }
+        Ok(Arc::new(File))
+    }
+    fn rmdir(&self, _name: &[u8]) -> Result<()> {
+        Ok(())
+    }
+    fn rename(&self, _: &[u8], _: &Arc<dyn Inode>, _: &[u8], _: RenameMode) -> Result<()> {
+        self.is_asked.store(true, Ordering::SeqCst);
+        until(|| self.answers.load(Ordering::SeqCst));
+        Ok(())
+    }
+    fn ready_change(&self, _change: Change) -> Result<()> {
+        self.is_ready.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+impl Inode for File {
+    fn metadata(&self) -> Metadata {
+        Metadata::kept_by_kernel(2, FileType::Regular, 0o666)
+    }
+    fn setattr(&self, _attr: &SetAttr) -> Result<()> {
+        Err(Errno::EPERM)
+    }
+}
+
+/// A world with a [`Slow`] at `/slow`, the root of that and its `b`.
+fn slow(is_contested: bool) -> (Arc<World>, Arc<Directory>, Arc<Directory>) {
+    sleep_as_tasks_do();
+    let world = Arc::new(World::new());
+    world.mkdir("/slow").unwrap();
+    let b = Arc::new(Directory::default());
+    let below: [(&'static [u8], _); 2] = [(b"a", Arc::default()), (b"b", b.clone())];
+    let root = Arc::new(Directory {
+        below: below.into(),
+        is_contested,
+        ..Directory::default()
+    });
+    let slow = Slow {
+        root: root.clone(),
+        name_lock: NameLock::new(),
+    };
+    let place = world.lookup("/slow").unwrap();
+    let flags = MountFlags::default();
+    world.mounts.mount(&place, Arc::new(slow), flags).unwrap();
+    (world, root, b)
+}
+
+/// Runs `meanwhile` while a file is being made in `/slow/b`.
+fn while_made(meanwhile: impl FnOnce(&Arc<World>)) {
+    let (world, _, busy) = slow(false);
+    let maker = {
+        let world = world.clone();
+        thread::spawn(move || world.mkdir("/slow/b/new"))
+    };
+    until(|| busy.is_asked.load(Ordering::SeqCst));
+    meanwhile(&world);
+    assert!(!maker.is_finished());
+    busy.answers.store(true, Ordering::SeqCst);
+    assert_eq!(maker.join().unwrap(), Ok(()));
+}
+
+/// A directory that gets a name meanwhile is waited for, and whoever does
+/// keeps nobody from the directory it is in.
+#[test]
+fn who_waits_for_a_directory_holds_no_other() {
+    let calls: [fn(&World) -> Result<()>; 2] = [
+        |world| world.rmdir("/slow/b"),
+        |world| world.rename("/slow/a", "/slow/b", 0),
+    ];
+    for call in calls {
+        while_made(|world| {
+            let waiter = {
+                let world = world.clone();
+                Killable::spawn(move || call(&world))
+            };
+            until(|| waiter.is_asleep());
+            let (done, made) = mpsc::channel();
+            {
+                let world = world.clone();
+                thread::spawn(move || done.send(world.mkdir("/slow/new")).unwrap());
+            }
+            let made = made.recv_timeout(PATIENCE);
+            assert_eq!(made.expect("nobody holds the parent"), Ok(()));
+            assert!(waiter.is_asleep());
+            waiter.kill();
+            assert_eq!(waiter.join(), Err(Errno::EINTR));
+        });
+    }
+}
+
+/// What takes long to ready is so before the turn to rename it comes, though
+/// another file of the directory moves meanwhile.
+#[test]
+fn who_waits_to_rename_is_ready() {
+    let (world, root, b) = slow(false);
+    let rename = |old: &'static str, new: &'static str| {
+        let world = world.clone();
+        Killable::spawn(move || world.rename(old, new, 0))
+    };
+    let first = rename("/slow/a", "/slow/new-a");
+    until(|| root.is_asked.load(Ordering::SeqCst));
+    let second = rename("/slow/b", "/slow/new-b");
+    until(|| b.is_ready.load(Ordering::SeqCst));
+    until(|| second.is_asleep());
+    root.answers.store(true, Ordering::SeqCst);
+    assert_eq!((first.join(), second.join()), (Ok(()), Ok(())));
+}
+
+/// Somebody else has the directory each time it is looked up.
+#[test]
+fn who_finds_a_directory_busy_gets_it_in_the_end() {
+    let (world, root, b) = slow(true);
+    let remover = Killable::spawn(move || world.rmdir("/slow/b"));
+    let mut contests = 0;
+    while !remover.is_finished() {
+        if root.contests.load(Ordering::SeqCst) == contests {
+            thread::yield_now();
+            continue;
+        }
+        contests += 1;
+        assert!(contests < 100, "it tries forever");
+        let held = b.entries.lock();
+        root.is_held.store(true, Ordering::SeqCst);
+        until(|| remover.is_asleep());
+        drop(held);
+    }
+    assert_eq!(remover.join(), Ok(()));
+}
+
+/// Calls that each need directories the others hold, from both ends.
+#[test]
+fn nobody_waits_for_good() {
+    const THREADS: usize = 4;
+    const ROUNDS: usize = 20000;
+    sleep_as_tasks_do();
+    let world = Arc::new(World::new());
+    for dir in ["/a", "/b", "/a/x", "/b/x", "/a/x/y"] {
+        world.mkdir(dir).unwrap();
+    }
+    let calls: [fn(&World) -> Result<()>; 10] = [
+        |world| world.rename("/a/x", "/b/x", 0),
+        |world| world.rename("/b/x", "/a/x", 0),
+        |world| world.rename("/a", "/b", RENAME_EXCHANGE),
+        |world| world.rename("/a/x", "/b/x", RENAME_EXCHANGE),
+        |world| world.rename("/a/x/y", "/b/y", RENAME_NOREPLACE),
+        |world| world.rename("/b/y", "/a/x/y", 0),
+        |world| world.rmdir("/a/x"),
+        |world| world.rmdir("/a/x/y"),
+        |world| world.mkdir("/a/x"),
+        |world| world.mkdir("/a/x/y"),
+    ];
+    let ended = Arc::new(AtomicUsize::new(0));
+    for thread in 0..THREADS {
+        let (world, ended) = (world.clone(), ended.clone());
+        thread::spawn(move || {
+            for round in 0..ROUNDS {
+                let _ = calls[(round * (2 * thread + 1) + round / 7) % calls.len()](&world);
+            }
+            ended.fetch_add(1, Ordering::SeqCst);
+        });
+    }
+    until(|| ended.load(Ordering::SeqCst) == THREADS);
+}
+
+/// The names of a file in two directories come and go at the same time. Its
+/// links and the room of its names stay right.
+#[test]
+fn names_in_two_directories_are_counted() {
+    const ROUNDS: usize = 20000;
+    sleep_as_tasks_do();
+    let world = World::new();
+    world.mkdir("/small").unwrap();
+    let place = world.lookup("/small").unwrap();
+    let flags = MountFlags::default();
+    world.mounts.mount(&place, world.tmpfs(77), flags).unwrap();
+    world.mkdir("/small/a").unwrap();
+    world.mkdir("/small/b").unwrap();
+    world.write_file("/small/file", b"");
+    let free = || {
+        let place = world.lookup("/small").unwrap();
+        place.filesystem().stats().unwrap().free_files
+    };
+    let before = free();
+    thread::scope(|scope| {
+        for name in ["/small/a/file", "/small/b/file"] {
+            let world = &world;
+            scope.spawn(move || {
+                for _ in 0..ROUNDS {
+                    world.link("/small/file", name).unwrap();
+                    world.unlink(name).unwrap();
+                }
+            });
+        }
+    });
+    assert_eq!(world.stat("/small/file").unwrap().nlink, 1);
+    assert_eq!(free(), before);
+}
+
+/// A file whose last name goes gets no other: one of the two calls fails.
+#[test]
+fn a_file_without_names_gets_none() {
+    sleep_as_tasks_do();
+    let world = World::new();
+    for round in 0..5000 {
+        world.write_file("/file", b"");
+        let held = world.open("/file", RDONLY, 0).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let link = || {
+            barrier.wait();
+            let flags = AtFlags::AT_EMPTY_PATH;
+            let caller = world.caller();
+            world
+                .vfs
+                .linkat(&caller, held, b"", AT_FDCWD, b"/dir/link", flags)
+        };
+        if round == 0 {
+            world.mkdir("/dir").unwrap();
+        }
+        let linked = thread::scope(|scope| {
+            let linked = scope.spawn(link);
+            barrier.wait();
+            world.unlink("/file").unwrap();
+            linked.join().unwrap()
+        });
+        let links = world.file(held).path().unwrap().stat().nlink;
+        match linked {
+            Ok(()) => {
+                assert_eq!(links, 1);
+                world.unlink("/dir/link").unwrap();
+            }
+            Err(err) => assert_eq!((err, links), (Errno::ENOENT, 0)),
+        }
+        world.files.close(held).unwrap();
+    }
+}

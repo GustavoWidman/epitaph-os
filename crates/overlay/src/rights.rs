@@ -11,8 +11,8 @@ use alloc::{sync::Arc, vec::Vec};
 
 use cred::{Capability, Cred};
 use vfs::{
-    flags, Access, Errno, FileType, Metadata, NewNode, Path, RenameMode, Result, SetAttr, TimeSet,
-    S_ISVTX,
+    directories, flags, Access, Errno, FileSystem, FileType, Inode, Metadata, NewNode, Path,
+    RenameMode, Result, SetAttr, TimeSet, S_ISVTX,
 };
 
 use crate::{layer::Real, marks::Prefix};
@@ -59,7 +59,8 @@ impl Mounter {
     }
 
     /// Whether the mounter may take the name of `entry` in `dir` away.
-    fn may_remove(&self, dir: &Real, entry: &Real) -> Result<()> {
+    fn may_remove(&self, dir: &Real, entry: &Arc<dyn Inode>) -> Result<()> {
+        let entry = dir.at(entry.clone());
         let (dir_meta, meta) = (dir.metadata(), entry.metadata());
         if meta.lacks_owner() {
             return Err(Errno::EOVERFLOW);
@@ -77,7 +78,7 @@ impl Mounter {
 
     pub fn create(&self, dir: &Real, name: &[u8], node: NewNode<'_>) -> Result<Real> {
         self.may_add(dir)?;
-        Ok(dir.at(dir.inode.create(name, node)?))
+        Ok(dir.at(directories::create(&dir.inode, name, node)?))
     }
 
     /// Makes a file without a name in the filesystem of `dir`.
@@ -92,19 +93,17 @@ impl Mounter {
         if flags::has(&*file.inode, flags::PROTECTED) || file.metadata().lacks_owner() {
             return Err(Errno::EPERM);
         }
-        dir.inode.link(name, &file.inode)
+        directories::link(fs_of(dir), &file.inode, &dir.inode, name)
     }
 
     pub fn unlink(&self, dir: &Real, name: &[u8]) -> Result<()> {
-        let entry = dir.child(name, None)?.ok_or(Errno::ENOENT)?;
-        self.may_remove(dir, &entry)?;
-        dir.inode.unlink(name)
+        let may = |entry: &_| self.may_remove(dir, entry);
+        directories::unlink(fs_of(dir), &dir.inode, name, may)
     }
 
     pub fn rmdir(&self, dir: &Real, name: &[u8]) -> Result<()> {
-        let entry = dir.child(name, None)?.ok_or(Errno::ENOENT)?;
-        self.may_remove(dir, &entry)?;
-        dir.inode.rmdir(name)
+        let may = |entry: &_| self.may_remove(dir, entry);
+        directories::rmdir(fs_of(dir), &dir.inode, name, may)
     }
 
     /// Gives entry `name` of `from` the name `new_name` in `to`.
@@ -116,21 +115,23 @@ impl Mounter {
         new_name: &[u8],
         mode: RenameMode,
     ) -> Result<()> {
-        let moved = from.child(name, None)?.ok_or(Errno::ENOENT)?;
-        self.may_remove(from, &moved)?;
-        let there = to.child(new_name, None)?;
-        match &there {
-            Some(_) if mode.spares_target() => return Err(Errno::EEXIST),
-            Some(there) => self.may_remove(to, there)?,
-            None => self.may_add(to)?,
-        }
-        if !from.is(to) {
-            let comes_back = there.filter(|_| mode == RenameMode::Exchange);
-            for real in [Some(moved), comes_back].iter().flatten() {
-                self.may_change_parent(real)?;
+        let may = |moved: &Arc<dyn Inode>, there: Option<&Arc<dyn Inode>>| {
+            self.may_remove(from, moved)?;
+            match there {
+                Some(_) if mode.spares_target() => return Err(Errno::EEXIST),
+                Some(there) => self.may_remove(to, there)?,
+                None => self.may_add(to)?,
             }
-        }
-        from.inode.rename(name, &to.inode, new_name, mode)
+            if !from.is(to) {
+                let comes_back = there.filter(|_| mode == RenameMode::Exchange);
+                for inode in [Some(moved), comes_back].into_iter().flatten() {
+                    self.may_change_parent(&from.at(inode.clone()))?;
+                }
+            }
+            Ok(())
+        };
+        let places = ((&from.inode, name), (&to.inode, new_name));
+        directories::rename(fs_of(from), places.0, places.1, mode, may)
     }
 
     /// Whether the mounter may move `real` to another directory, which
@@ -207,4 +208,9 @@ impl Mounter {
         }
         Ok(())
     }
+}
+
+/// The filesystem of the layer that `real` is in.
+fn fs_of(real: &Real) -> &dyn FileSystem {
+    &**real.layer.root.filesystem()
 }

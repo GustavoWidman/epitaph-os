@@ -28,8 +28,8 @@ use abi::{AtFlags, Errno, Seals, Timespec, WatchMask, AT_FDCWD};
 use overlay::{options::Asked, Overlay};
 use spin::Once;
 use vfs::{
-    tmpfs::Tmpfs, unpack_initramfs, Acls, Caller, Cred, Dev, FdTable, FileSystem, FsContext, Host,
-    Inode, MountFlags, MountNs, NewNode, NodeKind, Page, Path, Vfs,
+    directories, tmpfs::Tmpfs, unpack_initramfs, Acls, Caller, Cred, Dev, FdTable, FileSystem,
+    FsContext, Host, Inode, MountFlags, MountNs, NewNode, NodeKind, Page, Path, Vfs,
 };
 
 use crate::{
@@ -182,7 +182,8 @@ fn mount_devfs(vfs: &Vfs, host: Arc<dyn Host>) -> vfs::Result<()> {
             }
             None => (root.clone(), node.name),
         };
-        dir.create(
+        directories::create(
+            &dir,
             name,
             NewNode {
                 kind: NodeKind::CharDevice(node.dev),
@@ -250,12 +251,7 @@ pub fn add_char(device: &crate::device::Device) {
 
 pub fn remove_char(device: &crate::device::Device) {
     if let (Some((dir, name)), Some((dev, _, _))) = (char_location(device, false), device.node()) {
-        if dir
-            .lookup(name.as_bytes())
-            .is_ok_and(|node| node.metadata().rdev == dev)
-        {
-            let _ = dir.unlink(name.as_bytes());
-        }
+        remove(&dir, name, dev);
     }
 }
 
@@ -275,15 +271,20 @@ pub fn add_block(device: &block::BlockDevice) -> vfs::Result<()> {
 
 /// Removes a device node if it still names this device.
 pub fn remove_block(device: &block::BlockDevice) {
-    let Some(fs) = DEVFS.get() else { return };
-    let root = fs.root();
-    let name = device.name.as_bytes();
-    if root
-        .lookup(name)
-        .is_ok_and(|inode| inode.metadata().rdev == device.dev)
-    {
-        let _ = root.unlink(name);
+    if let Some(fs) = DEVFS.get() {
+        remove(&fs.root(), &device.name, device.dev);
     }
+}
+
+/// Removes the node `name` of `dir` if it is still that of the device `dev`.
+fn remove(dir: &Arc<dyn Inode>, name: &str, dev: Dev) {
+    let Some(fs) = DEVFS.get() else { return };
+    let is_own = |node: &Arc<dyn Inode>| match node.metadata().rdev == dev {
+        true => Ok(()),
+        false => Err(Errno::ENOENT),
+    };
+    check_unlocked();
+    let _ = directories::unlink(&**fs, dir, name.as_bytes(), is_own);
 }
 
 fn make(
@@ -299,7 +300,9 @@ fn make(
         gid: 0,
         acls: Acls::default(),
     };
-    let inode = dir.create(name.as_bytes(), node)?;
+    // Seldom does it wait for the directory, and a driver may have called it.
+    check_unlocked();
+    let inode = directories::create(dir, name.as_bytes(), node)?;
     let mut event = WatchMask::IN_CREATE;
     if matches!(kind, NodeKind::Directory) {
         event |= WatchMask::IN_ISDIR;

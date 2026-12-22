@@ -23,6 +23,7 @@ pub mod ahead;
 mod confine;
 mod cpus;
 mod dentry;
+pub mod directories;
 mod fdtable;
 mod file;
 pub mod flags;
