@@ -31,7 +31,10 @@ use super::{
     tally::{self, Use},
     PhysAddr, VirtAddr, PAGE_SIZE, PHYS_OFFSET,
 };
-use crate::sync::IrqSpinLock;
+use crate::{
+    cgroup::memory::{self, Kind},
+    sync::IrqSpinLock,
+};
 
 /// The sizes of small objects. Above 128 bytes there are four to a doubling,
 /// so that an object wastes a fifth of its memory at most.
@@ -428,12 +431,16 @@ fn alloc_large(layout: Layout) -> Option<VirtAddr> {
     if pages == 1 {
         let page = frame::alloc_frame(Purpose::Kernel)?;
         tally::add(Use::Buffers, 1);
+        memory::charge_block(page, Kind::Buffer, 1);
         return Some(page.to_virt());
     }
     let order = pages.next_power_of_two().trailing_zeros() as usize;
     let block = (order <= MAX_ORDER).then(|| frame::alloc_frames_once(order));
     let (buffer, taken) = match block.flatten() {
-        Some(block) => (block.to_virt(), 1 << order),
+        Some(block) => {
+            memory::charge_block(block, Kind::Buffer, 1 << order);
+            (block.to_virt(), 1 << order)
+        }
         None if pages <= scattered::MAX_PAGES => (scattered::alloc(pages)?, pages),
         None => return None,
     };

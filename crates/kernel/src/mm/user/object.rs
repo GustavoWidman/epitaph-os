@@ -6,12 +6,11 @@ use core::{
 };
 
 use abi::Errno;
-use cgroup::memory::Kind;
 use vfs::{ahead::Nearby, Serial};
 
 use super::Fault;
 use crate::{
-    cgroup::memory,
+    cgroup::memory::{self, Charge, Kind},
     mm::{
         frame::{self, Purpose},
         PhysAddr, PAGE_SIZE,
@@ -286,6 +285,8 @@ pub(super) fn copy_frame(frame: PhysAddr) -> Option<PhysAddr> {
 #[derive(Default)]
 pub struct KernelPages {
     frames: Vec<PhysAddr>,
+    /// Those that others have too are charged with them.
+    charge: Charge,
     /// The objects of a program that the pages came from. They go on counting
     /// as mapped, so that nobody seals a file that the kernel writes to.
     sources: Option<DropInTask<Vec<Arc<dyn MemoryObject>>>>,
@@ -293,21 +294,13 @@ pub struct KernelPages {
 }
 
 impl KernelPages {
-    /// `count` zeroed pages.
+    /// `count` zeroed pages, which the group of the calling process pays for.
     pub fn new(count: usize) -> Option<KernelPages> {
         let mut pages = KernelPages::default();
         for _ in 0..count {
             pages.frames.push(frame::alloc_zeroed_frames(0)?);
         }
-        Some(pages)
-    }
-
-    /// The same, charged to the control group of the calling process.
-    pub fn charged(count: usize) -> Option<KernelPages> {
-        let pages = KernelPages::new(count)?;
-        for &frame in &pages.frames {
-            memory::charge(frame, Kind::Buffer);
-        }
+        pages.charge = Charge::new(Kind::Buffer, count);
         Some(pages)
     }
 

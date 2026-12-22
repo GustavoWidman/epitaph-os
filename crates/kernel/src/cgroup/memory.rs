@@ -457,6 +457,45 @@ pub fn charge_block(first: PhysAddr, kind: Kind, pages: u32) {
     }
 }
 
+/// Takes back what [`charge_block`] noted at `first`, for `pages` pages that
+/// are not a block of the frame allocator, or are about to lose the note.
+pub fn uncharge_block(first: PhysAddr, pages: u32) {
+    let info = frame::page_info(first);
+    if info.note() != 0 {
+        uncharge(info.note(), pages);
+        info.set_note(0);
+    }
+}
+
+/// Pages of the kernel's own memory that are charged to the group of the
+/// process that had them made, for as long as this is there.
+#[derive(Default)]
+pub struct Charge {
+    /// The account, or 0.
+    number: u32,
+    pages: u32,
+    kind: Option<Kind>,
+}
+
+impl Charge {
+    pub fn new(kind: Kind, pages: usize) -> Charge {
+        let pages = pages as u32;
+        Charge {
+            number: take_for_kernel(kind, pages),
+            pages,
+            kind: Some(kind),
+        }
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        if let (Some(kind), 1..) = (self.kind, self.number) {
+            give(self.number, kind, self.pages);
+        }
+    }
+}
+
 /// [`charge`] for `pages` new pages in a row from `first`, or for none of
 /// them and `false` if a limit of the group is in the way.
 pub fn charge_row(first: PhysAddr, pages: u32, kind: Kind) -> bool {
