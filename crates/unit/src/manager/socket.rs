@@ -502,6 +502,12 @@ impl<F: Files> Manager<F> {
         if accept {
             let ended = down && self.units[service].job.is_none();
             if ended {
+                // It has one still if it never got to start.
+                if let State::Service(state) = &mut self.units[service].state {
+                    if let Some(connection) = state.connection.take() {
+                        self.actions.push(Action::CloseConnection(connection));
+                    }
+                }
                 self.forget(&[service].into());
                 let state = self.socket_state(unit);
                 state.connections = state.connections.saturating_sub(1);

@@ -670,3 +670,23 @@ fn a_timer_counts_from_its_last_try_if_the_unit_never_ran() {
         assert_eq!(world.started.len(), 1, "{base}");
     }
 }
+
+#[test]
+fn a_connection_whose_instance_does_not_start_is_closed() {
+    let service = DAEMON.replace("[Service]", "ConditionPathExists=/x\n[Service]");
+    let mut world = World::new(&[
+        (
+            "a.socket",
+            &socket("ListenStream=/run/a\nAccept=yes\nMaxConnections=1"),
+        ),
+        ("a@.service", &service),
+    ]);
+    world.holds = false;
+    world.start("a.socket");
+    for _ in 0..3 {
+        world.connect("a.socket");
+        assert!(world.open_connections.is_empty());
+        assert_eq!(world.property("a.socket", "NConnections"), "0");
+        assert_eq!(world.state("a.socket"), "active (listening)");
+    }
+}
