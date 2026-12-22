@@ -110,6 +110,9 @@ pub struct Task {
     dozes: AtomicBool,
     /// Set while a call of the task's must not wait; see `sched::attempt`.
     pub(super) impatient: AtomicBool,
+    /// In how many scopes the task is where nobody pays for what it has the
+    /// kernel allocate; see `cgroup::memory::ForAll`.
+    for_all: AtomicU32,
     pub(super) time: Counter,
     /// Set for a kernel thread whose time in `/proc/stat` is that of deferred
     /// work.
@@ -201,6 +204,7 @@ impl Task {
             woken: AtomicBool::new(false),
             dozes: AtomicBool::new(false),
             impatient: AtomicBool::new(false),
+            for_all: AtomicU32::new(0),
             time: Counter::new(),
             deferred: AtomicBool::new(false),
             shared: Shared::default(),
@@ -240,6 +244,7 @@ impl Task {
             woken: AtomicBool::new(false),
             dozes: AtomicBool::new(false),
             impatient: AtomicBool::new(false),
+            for_all: AtomicU32::new(0),
             time: Counter::new(),
             deferred: AtomicBool::new(false),
             shared: Shared::default(),
@@ -257,6 +262,19 @@ impl Task {
             traced: crate::kcov::Traced::new(),
             user: None,
         }
+    }
+
+    /// Enters a scope of [`Task::works_for_all`], or leaves one. Only the task
+    /// itself does.
+    pub(crate) fn work_for_all(&self, enters: bool) {
+        let scopes = self.for_all.load(Ordering::Relaxed);
+        let scopes = if enters { scopes + 1 } else { scopes - 1 };
+        self.for_all.store(scopes, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub(crate) fn works_for_all(&self) -> bool {
+        self.for_all.load(Ordering::Relaxed) != 0
     }
 
     pub fn id(&self) -> TaskId {

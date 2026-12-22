@@ -14,9 +14,11 @@
 //!
 //! Of the kernel's own memory, stacks, page tables, large buffers and what it
 //! shares with a program are charged to the group of the process that has them
-//! made. What an interrupt or a thread of the kernel takes is charged to
-//! nobody, and so are heap objects and what a disk filesystem keeps besides
-//! the contents of files.
+//! made, and so are heap objects. A CPU takes the bytes of those from a page
+//! that it charged ahead, and each object keeps who paid for it. What an
+//! interrupt or a thread of the kernel takes is charged to nobody, and so is
+//! what a disk filesystem keeps besides the contents of files, which the
+//! machine takes back when it needs to and a group could not.
 //!
 //! A machine that runs short of memory is settled the same way, by whoever
 //! took some of the last pages, over all that there is.
@@ -28,6 +30,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
+    marker::PhantomData,
     ptr::null_mut,
     sync::atomic::{
         AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering,
@@ -37,7 +40,7 @@ use core::{
 
 use abi::{Errno, Signal};
 use cgroup::{
-    memory::{Event, SwapEvent, BATCH, NO_LIMIT},
+    memory::{Bytes, Event, Loose, SwapEvent, BATCH, NO_LIMIT},
     Id,
 };
 
@@ -46,7 +49,7 @@ use crate::{
     fs::caches,
     irq, log,
     mm::{
-        frame, swap,
+        self, frame, swap,
         user::{AddressSpace, Fault},
         PhysAddr, PAGE_SIZE,
     },
@@ -73,6 +76,8 @@ pub struct Owner {
     group: Id,
     /// How many [`Payer`]s have the account.
     payers: AtomicU32,
+    /// What the account's pages have beside its objects.
+    loose: Loose,
     /// Where the look for its pages to send to swap goes on.
     pub hand: swap::Hand,
 }
@@ -139,6 +144,7 @@ pub fn open(group: Id, above: Option<Arc<Account>>) -> Option<Arc<Account>> {
         number: AtomicU32::new(0),
         group,
         payers: AtomicU32::new(0),
+        loose: Loose::new(),
         hand: swap::Hand::default(),
     };
     let account = Account::new(owner, above, percpu::all().count());
@@ -191,6 +197,8 @@ fn enter(account: &Arc<Account>) -> Entry {
 pub fn close(account: &Account) {
     debug_assert_eq!(account.owner.payers.load(Ordering::Relaxed), 0);
     empty_stocks(account);
+    let number = account.owner.number();
+    mm::empty_bytes(|ahead| ahead == number);
     if account.retire() {
         forget(account);
     }
@@ -341,7 +349,8 @@ const fn kind_in(note: u32) -> Option<Kind> {
         3 => Some(Kind::Shared),
         4 => Some(Kind::Stack),
         5 => Some(Kind::Table),
-        _ => Some(Kind::Buffer),
+        6 => Some(Kind::Buffer),
+        _ => Some(Kind::Object),
     }
 }
 
@@ -371,7 +380,7 @@ pub fn in_use(kind: Kind) -> u64 {
 /// that are free and not kept back, those of files but for what programs run
 /// of them, and what filesystems can read again.
 pub fn available() -> u64 {
-    let free = crate::mm::stats().free_bytes / PAGE_SIZE as u64;
+    let free = mm::stats().free_bytes / PAGE_SIZE as u64;
     let files = in_use(Kind::File);
     let running = Short::Machine.spared().min(files / 2);
     let known = caches::reclaimable_pages() as u64;
@@ -439,14 +448,107 @@ fn give(number: u32, kind: Kind, pages: u32) {
 /// [`take`] for memory of the kernel's own, as whoever runs on this CPU:
 /// nobody pays for what an interrupt does, whoever it interrupts.
 fn take_for_kernel(kind: Kind, pages: u32) -> u32 {
-    if !percpu::ready() || irq::on_stack() {
+    if !percpu::ready() {
         return 0;
     }
+    with_payer(|thread| take(thread, kind, pages)).unwrap_or(0)
+}
+
+/// Runs `f` on the thread whose group pays for what the kernel allocates on
+/// this CPU, if there is one.
+#[inline(always)]
+fn with_payer<R>(f: impl FnOnce(&Thread) -> R) -> Option<R> {
     let task = percpu::this().current.load(Ordering::Relaxed);
     // SAFETY: the scheduler keeps the running task. There is none yet while
     // the first ones are made.
-    let thread = unsafe { task.as_ref() }.and_then(Task::user);
-    thread.map_or(0, |thread| take(thread, kind, pages))
+    let task = unsafe { task.as_ref() }?;
+    let thread = task.user().filter(|_| !task.works_for_all())?;
+    (!irq::on_stack()).then(|| f(thread))
+}
+
+/// Takes the `size` bytes of a small object from what this CPU has `ahead`,
+/// whatever the limits. Returns the number of the account that pays, which the
+/// object keeps, or 0.
+#[inline(always)]
+pub fn take_bytes(ahead: &Bytes, size: u32) -> u32 {
+    with_payer(|thread| take_bytes_of(thread, ahead, size)).unwrap_or(0)
+}
+
+#[inline(always)]
+fn take_bytes_of(thread: &Thread, ahead: &Bytes, size: u32) -> u32 {
+    let payer = thread.process().membership().payer();
+    match payer.number.load(Ordering::Relaxed) {
+        0 => 0,
+        number if ahead.take(number, size) => number,
+        _ => take_of_page(thread, ahead, size),
+    }
+}
+
+#[inline(never)]
+fn take_of_page(thread: &Thread, ahead: &Bytes, size: u32) -> u32 {
+    let number = take(thread, Kind::Object, 1);
+    if number != 0 {
+        if let Some((other, bytes)) = ahead.take_of_page(number, size) {
+            loosen(other, bytes);
+        }
+    }
+    number
+}
+
+/// Gives back the `size` bytes of an object that account `number` paid for,
+/// to what this CPU has `ahead` if the caller may change that.
+#[inline(always)]
+pub fn give_bytes(ahead: Option<&Bytes>, number: u32, size: u32) {
+    match ahead.and_then(|ahead| ahead.put(number, size)) {
+        Some(0) => {}
+        Some(pages) => give(number, Kind::Object, pages),
+        None => loosen(number, size),
+    }
+}
+
+/// [`take_bytes`] as `thread`, whoever calls.
+#[cfg(feature = "ktest")]
+pub(crate) fn take_object_of(thread: &Thread, size: u32) -> u32 {
+    mm::with_bytes(|ahead| take_bytes_of(thread, ahead, size)).unwrap_or(0)
+}
+
+/// Gives back what [`take_object_of`] took.
+#[cfg(feature = "ktest")]
+pub(crate) fn give_object(number: u32, size: u32) {
+    if number != 0 && mm::with_bytes(|ahead| give_bytes(Some(ahead), number, size)).is_none() {
+        give_bytes(None, number, size);
+    }
+}
+
+/// Gives back `bytes` of account `number` that no CPU keeps. Whole pages do
+/// not stay with this CPU either, as the group may be gone.
+#[inline(never)]
+pub fn loosen(number: u32, bytes: u32) {
+    let account = held(number);
+    let pages = account.owner.loose.add(bytes);
+    if pages > 0 {
+        account.remove(percpu::this().id, Kind::Object, pages.into());
+        give_back(Some((number, pages)));
+    }
+}
+
+/// While it is there, nobody pays for what the kernel allocates for the
+/// calling thread. For what works for everyone and that a group could not give
+/// back, such as what a filesystem on a disk keeps besides the contents of
+/// files. It stays with the thread.
+pub struct ForAll(PhantomData<*const ()>);
+
+impl ForAll {
+    pub fn begin() -> ForAll {
+        sched::with_current(|task| task.work_for_all(true));
+        ForAll(PhantomData)
+    }
+}
+
+impl Drop for ForAll {
+    fn drop(&mut self) {
+        sched::with_current(|task| task.work_for_all(false));
+    }
 }
 
 /// Charges the block at `first`, `pages` pages of the kernel's own memory,
@@ -1513,7 +1615,7 @@ fn badness(process: &Process, total: u64) -> Option<i64> {
 
 /// The pages of the machine.
 fn all_pages() -> u64 {
-    crate::mm::stats().total_bytes / PAGE_SIZE as u64
+    mm::stats().total_bytes / PAGE_SIZE as u64
 }
 
 /// What `/proc/<pid>/oom_score` says: 0 for a process that is spared, and

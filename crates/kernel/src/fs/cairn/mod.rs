@@ -58,7 +58,7 @@ use super::{
 };
 use crate::{
     block::{pages::Pages, BlockDevice, BlockFile},
-    cgroup::memory::Account,
+    cgroup::memory::{Account, ForAll},
     log, sched,
     sync::{Mutex, SpinLock},
     time::{self, Instant},
@@ -1024,6 +1024,7 @@ pub fn mount(
         return Err(Errno::EACCES);
     }
     let claim = BlockFile::open(device, true)?;
+    let _for_all = ForAll::begin();
     let volume = open(&claim.device, read_only)?;
     start(volume, claim, source, read_only)
 }
