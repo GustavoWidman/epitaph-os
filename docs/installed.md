@@ -61,6 +61,14 @@ The kernel resets the machine when the deadline passes, [as in a boot on trial](
 
 After a failed boot the machine starts NixOS on every restart. It does not try Epitaph again until the next `nixos-rebuild switch` or `boot`, even of the same configuration.
 
+How long the machine is away after a failed boot is a sum:
+
+- The reset. A panic takes five seconds. A service manager that runs restarts the machine in order before the deadline. Anything else takes until `boot.epitaph.deadline`, counted from the start of the kernel.
+- The firmware and the menu of systemd-boot, as at every start.
+- The boot of NixOS until the network is up and OpenSSH listens.
+
+The deadline bounds only the first part, and only once the kernel has its timer. Before the loader takes over from the firmware, the firmware's own watchdog of five minutes applies. Between the two nothing resets the machine, and somebody has to turn it off and on. NixOS starts then, because the try is spent.
+
 A confirmed boot has no deadline. If it crashes later, the machine starts Epitaph again. After three boots in a row that were confirmed and did not end in a shutdown, the fourth one does not get its try back, and the next start is NixOS unless that boot shuts down in order.
 
 ### Removing Epitaph
