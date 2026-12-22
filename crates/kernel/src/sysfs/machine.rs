@@ -241,11 +241,48 @@ const NODES: &[File<()>] = &[
     File::fixed("possible", "0\n"),
 ];
 
+/// The note that Linux has about its build under the name that `uname` gives
+/// here as well: `LINUX_ELFNOTE_BUILD_SALT`, with an empty string.
+#[repr(C, align(4))]
+struct SaltNote {
+    sizes: [u32; 2],
+    kind: u32,
+    name: [u8; 8],
+    salt: [u8; 4],
+}
+
+#[used]
+#[unsafe(link_section = ".note.Linux")]
+static SALT: SaltNote = SaltNote {
+    sizes: [6, 1],
+    kind: 0x100,
+    name: *b"Linux\0\0\0",
+    salt: [0; 4],
+};
+
+/// The ELF notes of the kernel's own file, of which the linker makes the one
+/// with the build ID.
+fn notes() -> &'static [u8] {
+    unsafe extern "C" {
+        static __notes_start: u8;
+        static __notes_end: u8;
+    }
+    let (start, end) = (&raw const __notes_start, &raw const __notes_end);
+    // SAFETY: the linker script puts both around one section that nothing
+    // writes to.
+    unsafe { core::slice::from_raw_parts(start, end.offset_from_unsigned(start)) }
+}
+
 const KERNEL: &[File<()>] = &[
     File::fixed("address_bits", "64\n"),
     File::fixed("cpu_byteorder", "little\n"),
     // Programs may have capabilities of their own.
     File::fixed("fscaps", "1\n"),
+    File {
+        name: "notes",
+        read: Read::Bytes(|_| notes().to_vec(), |_| notes().len() as u64),
+        write: None,
+    },
     File::text("uevent_seqnum", |_| Ok(format!("{}\n", uevent::last()))),
 ];
 

@@ -691,7 +691,7 @@ A file without a path, such as a pipe end, still has an inode for `fstat` and `s
 
 The file attribute calls and `FS_IOC_GETFLAGS` and `FS_IOC_SETFLAGS` share the immutable, append-only, nodump and noatime flags of ext4 and tmpfs. Changing either of the first two also requires `CAP_LINUX_IMMUTABLE`. `statx` reports creation time and the attributes the filesystem supports. On ext4 it also reports direct I/O alignment on request.
 
-sysfs shows [the devices of the machine](#devices-as-programs-see-them).
+sysfs shows [the devices of the machine](#devices-as-programs-see-them). `/sys/kernel/notes` has the ELF notes of the kernel's file: the build ID that the linker makes of its contents, which tells two builds apart, and the empty build salt that Linux has under its name.
 
 ## Overlayfs
 

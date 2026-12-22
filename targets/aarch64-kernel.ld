@@ -33,6 +33,14 @@ SECTIONS
     *(.got .got.*)
   } :rodata
 
+  /* What /sys/kernel/notes gives. */
+  .notes : ALIGN(4) {
+    __notes_start = .;
+    KEEP(*(.note.gnu.build-id))
+    KEEP(*(.note.Linux))
+    __notes_end = .;
+  } :rodata
+
   .data : ALIGN(4K) {
     *(.data .data.*)
   } :data
