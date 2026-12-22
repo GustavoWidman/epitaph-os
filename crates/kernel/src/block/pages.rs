@@ -361,7 +361,8 @@ impl Pages {
         let Some(mut slots) = self.slots.try_lock() else {
             return 0;
         };
-        self.sweep(&mut slots, want, &|_| true, keep)
+        let mut visits = 2 * slots.len();
+        self.sweep(&mut slots, want, &mut visits, &|_| true, keep)
     }
 
     /// How many pages a look goes over before it lets go of the lock, which
@@ -492,8 +493,34 @@ impl Pages {
         want: usize,
         keep: &dyn Fn(u64) -> bool,
     ) -> usize {
+        let mut slots = self.slots.lock();
+        let mut visits = 2 * slots.len();
+        self.sweep(
+            &mut slots,
+            want,
+            &mut visits,
+            &|page| is_of(page, account),
+            keep,
+        )
+    }
+
+    /// A step of [`Pages::reclaim_of`], for a caller that lets go of a lock
+    /// between two: at most [`Pages::AT_ONCE`] of the `visits` that are left,
+    /// each of which is one page looked at. Twice the length of the file goes
+    /// around it as often as a whole reclaim does.
+    pub fn reclaim_step(
+        &self,
+        account: Option<&Account>,
+        want: usize,
+        visits: &mut usize,
+        keep: &dyn Fn(u64) -> bool,
+    ) -> usize {
+        let mut now = Self::AT_ONCE.min(*visits);
+        let later = *visits - now;
         let mine = |page: &Page| is_of(page, account);
-        self.sweep(&mut self.slots.lock(), want, &mine, keep)
+        let dropped = self.sweep(&mut self.slots.lock(), want, &mut now, &mine, keep);
+        *visits = later + now;
+        dropped
     }
 
     /// Up to `want` pages charged to `account` or below it, or of all, that a
@@ -518,27 +545,29 @@ impl Pages {
             .collect()
     }
 
-    /// The sweep of [`Pages::reclaim`], over the pages that `wanted` names.
+    /// The sweep of [`Pages::reclaim`], over the pages that `wanted` names, for
+    /// as long as `visits` are left. A file without pages takes all of them.
     fn sweep(
         &self,
         slots: &mut PageMap<Slot>,
         want: usize,
+        visits: &mut usize,
         wanted: &dyn Fn(&Page) -> bool,
         keep: &dyn Fn(u64) -> bool,
     ) -> usize {
-        // Twice around at most, one slot at a time, so that it allocates
-        // nothing: it may run because an allocation failed.
+        // One slot at a time, so that it allocates nothing: it may run because
+        // an allocation failed.
         let mut cursor = self.hand.load(Ordering::Relaxed);
-        let mut visits = 2 * slots.len();
         let mut dropped = 0;
-        while dropped < want && visits > 0 {
-            visits -= 1;
+        while dropped < want && *visits > 0 {
+            *visits -= 1;
             let Some(index) = slots
                 .range(cursor..u64::MAX)
                 .next()
                 .or_else(|| slots.range(0..u64::MAX).next())
                 .map(|(index, _)| index)
             else {
+                *visits = 0;
                 break;
             };
             cursor = index + 1;

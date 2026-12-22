@@ -1238,24 +1238,30 @@ pub fn reclaim_of(account: Option<&Account>, want: usize) -> usize {
     let mut dropped = 0;
     for shared in mounted() {
         let mut from = Some(0);
+        // The file it is at, and how many looks at its pages are left.
+        let (mut at, mut visits) = (None, 0);
         while let Some(first) = from {
             if dropped >= want {
                 return dropped;
             }
-            // Others may have the table in between, as a large file takes long.
-            let next = {
-                let nodes = shared.nodes.lock();
-                let next = nodes
-                    .range(first..)
-                    .find(|(_, node)| node.pages.has_of(account));
-                next.map(|(&ino, node)| (ino, node.clone()))
-            };
-            let Some((ino, node)) = next else {
+            // Others may have the table between two steps. No file is held
+            // meanwhile: one removed then would count as in use, and its blocks
+            // come back too late for a writer that waits for them.
+            let nodes = shared.nodes.lock();
+            let mut rest = nodes.range(first..);
+            let Some((&ino, node)) = rest.find(|(_, node)| node.pages.has_of(account)) else {
                 break;
             };
+            if at.replace(ino) != Some(ino) {
+                visits = 2 * node.pages.len();
+            }
             let keep = |index| node.unsaved.lock().contains(index);
-            dropped += node.pages.reclaim_of(account, want - dropped, &keep);
-            from = ino.checked_add(1);
+            let left = want - dropped;
+            dropped += node.pages.reclaim_step(account, left, &mut visits, &keep);
+            from = match visits {
+                0 => ino.checked_add(1),
+                _ => Some(ino),
+            };
         }
         if account.is_none() && dropped < want {
             if let Some(nodes) = shared.nodes.try_lock() {
