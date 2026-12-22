@@ -8,7 +8,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 
 use common::{
-    sleep::{sleep_as_tasks_do, until, PATIENCE},
+    sleep::{sleep_as_tasks_do, until, Killable, PATIENCE},
     World,
 };
 use vfs::{
@@ -119,5 +119,25 @@ fn names_of_another_filesystem_change() {
         });
         let changed = changed.recv_timeout(PATIENCE);
         changed.expect("the filesystem of `/` waits for no other");
+    });
+}
+
+/// Who waits for the lock of the names, and who for that of the entries.
+#[test]
+fn whoever_is_killed_waits_no_longer() {
+    let calls: [fn(&World) -> Result<()>; 4] = [
+        |world| world.unlink("/stuck/other"),
+        |world| world.rename("/stuck/other", "/stuck/third", 0),
+        |world| world.stat("/stuck/other").map(drop),
+        |world| world.mkdir("/stuck/no"),
+    ];
+    while_stuck(|world| {
+        for call in calls {
+            let world = world.clone();
+            let waiter = Killable::spawn(move || call(&world));
+            until(|| waiter.is_asleep());
+            waiter.kill();
+            assert_eq!(waiter.join(), Err(Errno::EINTR));
+        }
     });
 }
