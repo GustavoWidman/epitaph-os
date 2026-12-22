@@ -39,7 +39,7 @@ On NixOS, `switch-to-configuration` does what it always did. On Epitaph, `switch
 
 ## Boot entries
 
-After NixOS writes its entries, `nixos/installed/entries.py` gives each generation that has a half for Epitaph an entry of its own. Entries and files go once no generation names them. The kernel, the loader and the initramfs are in `/EFI/epitaph`, named by their contents, so that generations share them. Each file is written beside its final name, synced and renamed. Before a copy the script checks that the ESP has room for it with 1 MiB to spare. If it has none for the new generation, the switch fails and the machine starts NixOS.
+After NixOS writes its entries, `nixos/installed/entries.py` gives each generation that has a half for Epitaph an entry of its own. Entries and files go once no generation names them. The kernel, the loader and the initramfs are in `/EFI/epitaph`, named by their contents, so that generations share them. Each of the files is written beside its final name, synced and renamed. Before a copy the script checks that the ESP has room for it with 1 MiB to spare. If it has none for the new generation, the switch fails and the machine starts NixOS.
 
 ### The count
 
@@ -50,6 +50,8 @@ The name of an entry, such as `epitaph-0123+1.conf`, says that it has one try le
 3. Once the boot is good, `epitaph-confirm.service` gives it back.
 
 So nothing has to work for the machine to return to NixOS: not the kernel, not the disk, not the program that would have noticed. NixOS then stays until the next `switch` or `boot`.
+
+The second number counts the boots of an entry. That number stays when the entry gets its try back: `epitaph-0123+0-1.conf` becomes `epitaph-0123+1-1.conf`, and the next boot makes that `epitaph-0123+0-2.conf`. The new file is on the disk before the old one goes. If the power goes in between, both are there, and the next boot still takes the try, as it meets no file with the name it needs. The name of an entry also has the hash of its contents, so a file that was cut short is not given a try. The new file needs a free cluster on the ESP. If there is none, the entry stays without a try and the machine starts NixOS next.
 
 This needs firmware that can rename a file on the ESP. systemd-boot starts the entry even if it cannot, and then a boot that fails would repeat for ever. So the first switch leaves NixOS the default and selects Epitaph for one boot with an EFI variable. When that boot is confirmed, the service looks at the entry's name. If the count fell, it notes so in `/var/lib/epitaph/counts` and prefers Epitaph from then on. If not, NixOS stays the default, and the journal and each switch say so. Epitaph then starts with `bootctl set-oneshot`, which NixOS can do. Remove the file to test again, for example after an update of the firmware.
 
