@@ -1067,7 +1067,7 @@ fn status_tells_what_a_unit_is_doing() {
     world.pass(90.0);
     let reply = ask(&mut world, "status web");
     assert_eq!(reply.status, 0);
-    let since = "2027-01-15 08:00:00 UTC";
+    let since = "Fri 2027-01-15 08:00:00 UTC";
     assert_eq!(
         reply.out,
         format!(

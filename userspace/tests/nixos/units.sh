@@ -5,12 +5,16 @@ check() {
 systemctl status nginx --no-pager > /tmp/said || { cat /tmp/said; echo "status $?"; exit 1; }
 check '● nginx.service - Nginx Web Server'
 check ' Loaded: loaded (.*/nginx.service'
-check ' Active: active (running) since '
+check ' Active: active (running) since [MTWFS][a-z][a-z] 20[0-9][0-9]-[0-9-]* [0-9:]* [^ ]*; '
 check " Main PID: $(cat /run/nginx/nginx.pid) (nginx)"
 check 'nginx: worker process'
 
 journalctl -u sshd --no-pager > /tmp/said
 check 'sshd\[[0-9]*\]: Server listening on 0.0.0.0 port 22'
+# It takes the date that systemctl prints.
+since=$(systemctl show -P InactiveExitTimestamp sshd)
+journalctl -u sshd --since "$since" --no-pager > /tmp/said
+check 'Server listening on 0.0.0.0 port 22'
 # Status is public, but its log lines have the same readers as journalctl.
 systemctl status sshd -n 100 --no-pager > /tmp/said
 check 'Server listening on 0.0.0.0 port 22'

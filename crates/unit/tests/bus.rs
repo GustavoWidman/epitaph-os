@@ -742,13 +742,13 @@ fn timer_clocks_are_distinct() {
     );
     assert_eq!(
         world.property("a.timer", "NextElapseUSecRealtime"),
-        "2027-01-15 08:01:00 UTC"
+        "Fri 2027-01-15 08:01:00 UTC"
     );
     assert_eq!(world.property("a.timer", "LastTriggerUSec"), "");
     world.pass(3.);
     assert_eq!(
         world.property("a.timer", "LastTriggerUSec"),
-        "2027-01-15 08:00:03 UTC"
+        "Fri 2027-01-15 08:00:03 UTC"
     );
     let timer = unit(&world, "a.timer", "Timer");
     assert_eq!(timer["LastTriggerUSec"], U64(world.clock.realtime));

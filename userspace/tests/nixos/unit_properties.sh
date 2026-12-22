@@ -159,10 +159,11 @@ done
 date_is() {
     said=$(show "$1" "$2")
     case $said in
-    *20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]\ [0-9][0-9]:[0-9][0-9]:[0-9][0-9]\ *) ;;
+    [MTWFS][a-z][a-z]\ 20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]\ [0-9][0-9]:[0-9][0-9]:[0-9][0-9]\ *) ;;
     *) fail "$1 of $2 is no date: '$said'" ;;
     esac
     same "$1 of $2" "$(date -d "$said" +%s)" "$3"
+    same "the weekday of $1 of $2" "${said%% *}" "$(LC_ALL=C date -d "@$3" +%a)"
 }
 seconds() { echo $(($(timer "$1" "${2:-props}" | cut -d' ' -f2) / 1000000)); }
 date_is NextElapseUSecRealtime props.timer "$(seconds NextElapseUSecRealtime)"
