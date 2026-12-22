@@ -239,8 +239,10 @@ impl Unit {
     }
 
     fn add_boot_order(&mut self, barriers: Barriers) {
+        // emergency.target takes the place of sysinit.target. That ends the
+        // starts of all that requires it and stops what is up already.
+        self.add_dep(Dep::Requires, Name::new(SYSINIT));
         if barriers == Barriers::Systemd || self.systemd_barriers {
-            self.add_dep(Dep::Requires, Name::new(SYSINIT));
             self.add_dep(Dep::After, Name::new(SYSINIT));
             if self.name.kind() == Kind::Service {
                 self.add_dep(Dep::After, Name::new("basic.target"));
