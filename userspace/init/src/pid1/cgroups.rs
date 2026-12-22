@@ -344,22 +344,40 @@ impl Cgroups {
             .is_some_and(|group| fs::write(format!("{}/cgroup.kill", group.path), "1").is_ok())
     }
 
-    /// Removes the group of a unit. One with processes stays.
-    pub fn remove(&mut self, unit: &Name, epoll: &sys::Epoll) {
-        let Some(group) = self.units.get_mut(unit).filter(|group| group.path != ROOT) else {
-            return;
+    /// Removes the group of a unit. Returns whether it is gone: one with
+    /// processes stays.
+    pub fn remove(&mut self, unit: &Name, epoll: &sys::Epoll) -> bool {
+        let Some(group) = self.units.get(unit).filter(|group| group.path != ROOT) else {
+            return true;
         };
-        // Forget the old token before rmdir can wake its watchers. Even
-        // a successful removal need not close the last inherited handle.
-        for file in [group.events.take(), group.memory.take()]
-            .into_iter()
-            .flatten()
-        {
-            epoll.remove(&file);
-        }
-        if remove(&group.path).is_ok() {
+        let gone = match remove(&group.path) {
+            Ok(()) => true,
+            // The slice it was in took it along.
+            Err(error) => error.kind() == ErrorKind::NotFound,
+        };
+        if gone {
+            // Its files may be open elsewhere too, and stay in the event loop.
+            self.unwatch(unit, epoll);
             self.units.remove(unit);
         }
+        gone
+    }
+
+    /// Takes the files of a unit's group out of the event loop. Those of a unit
+    /// that ended would wake it when the group goes.
+    pub fn unwatch(&mut self, unit: &Name, epoll: &sys::Epoll) {
+        let group = self.units.get_mut(unit).filter(|group| group.path != ROOT);
+        let files = group.map(|group| [group.events.take(), group.memory.take()]);
+        for file in files.into_iter().flatten().flatten() {
+            epoll.remove(&file);
+        }
+    }
+
+    /// The file to watch for the end of the processes that a unit left.
+    pub fn watch(&mut self, unit: &Name) -> Option<RawFd> {
+        let group = self.units.get_mut(unit)?;
+        group.events = File::open(format!("{}/cgroup.events", group.path)).ok();
+        group.events.as_ref().map(AsRawFd::as_raw_fd)
     }
 }
 

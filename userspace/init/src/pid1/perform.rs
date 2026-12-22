@@ -407,10 +407,14 @@ impl Init {
         self.log.attribution.stopped(name);
         self.log.journal.stopped(name.as_str());
         if let Some(token) = self.groups.remove(name) {
-            self.sources.remove(&token);
-            self.account(name);
+            if let Some(Source::Group(_)) = self.sources.remove(&token) {
+                self.account(name);
+            }
         }
-        self.cgroups.remove(name, &self.epoll);
+        self.cgroups.unwatch(name, &self.epoll);
+        if !self.cgroups.remove(name, &self.epoll) {
+            self.watch_leftover(name);
+        }
         self.credential_readers.remove(name);
         let _ = fs::remove_dir_all(directories::credentials_directory(name.as_str()));
         for (kind, directory) in directories {
@@ -423,6 +427,35 @@ impl Init {
             self.disown(claims);
         }
         self.dynamic_users.release(name);
+    }
+
+    /// Waits for the last process that a unit left behind, as `KillMode=process`
+    /// lets it, to remove its group then.
+    fn watch_leftover(&mut self, name: &Name) {
+        let Some(events) = self.cgroups.watch(name) else {
+            return;
+        };
+        let Ok(token) = self.add(Source::Leftover(name.clone())) else {
+            return;
+        };
+        self.groups.insert(name.clone(), token);
+        let watched = self.epoll.add(&events, libc::EPOLLPRI, token);
+        // It may have ended before there was somebody to tell.
+        if watched.is_err() || self.clear_leftover(name) {
+            self.sources.remove(&token);
+            self.groups.remove(name);
+        }
+    }
+
+    /// Removes the group of a unit that ended once it is empty. Returns whether
+    /// it is gone. That of a slice may be in use again by now.
+    pub(super) fn clear_leftover(&mut self, name: &Name) -> bool {
+        let unit = self
+            .manager
+            .find(name)
+            .filter(|_| name.kind() == Kind::Slice);
+        let is_over = unit.is_none_or(|unit| self.manager.state(unit).is_down());
+        is_over && self.cgroups.is_empty(name) && self.cgroups.remove(name, &self.epoll)
     }
 
     /// Removes the IPC objects of a user and a group, if one of the units
@@ -802,9 +835,18 @@ impl Init {
     }
 
     fn prepare_group(&mut self, unit: UnitId, group: &Group) -> io::Result<()> {
-        if group.name.kind() != Kind::Slice && !self.groups.contains_key(&group.name) {
+        let name = &group.name;
+        let token = self.groups.get(name);
+        let left =
+            token.filter(|token| matches!(self.sources.get(token), Some(Source::Leftover(_))));
+        if let Some(token) = left.copied() {
+            self.sources.remove(&token);
+            self.groups.remove(name);
+            self.cgroups.unwatch(name, &self.epoll);
+        }
+        if name.kind() != Kind::Slice && !self.groups.contains_key(name) {
             let token = self.add(Source::Group(unit))?;
-            self.groups.insert(group.name.clone(), token);
+            self.groups.insert(name.clone(), token);
         }
         self.limit(group)
     }
