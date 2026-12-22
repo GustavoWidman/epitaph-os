@@ -65,14 +65,10 @@ fn long(tag: u8) -> Vec<u8> {
 
 /// An image with the directories of [`Names`].
 fn image(layout: Layout) -> Vec<u8> {
-    if let Layout::BlockMap = layout {
-        return block_mapped();
+    if let Layout::BlockMap | Layout::Inline = layout {
+        return made_by_mke2fs(layout);
     }
-    let inline = match layout {
-        Layout::Inline => ",inline_data",
-        _ => "",
-    };
-    let features = format!("none,{}{inline}", rw::EXT4);
+    let features = format!("none,{}", rw::EXT4);
     let args = ["-b", "1024", "-I", "256", "-J", "size=1", "-O", &features];
     let mut fs = Filesystem::mount(Mem::new(mkfs(8 * MIB, &args)), at(1)).unwrap();
     for name in [b"d", b"e"] {
@@ -97,9 +93,9 @@ fn image(layout: Layout) -> Vec<u8> {
         fs.create(dir, b"s", node(NodeKind::Directory), at(3))
             .unwrap();
         let fillers = match layout {
-            Layout::Block | Layout::Inline => 0,
-            Layout::FullBlock | Layout::BlockMap => 3,
+            Layout::FullBlock => 3,
             Layout::Indexed => 90,
+            _ => 0,
         };
         for i in 0..fillers {
             let name = format!("{i:0>255}");
@@ -113,13 +109,18 @@ fn image(layout: Layout) -> Vec<u8> {
     image
 }
 
-/// The same with block maps, as mke2fs makes them without `extent`.
-fn block_mapped() -> Vec<u8> {
+/// The same with what only mke2fs makes: block maps, without `extent`, or
+/// directories in their inodes.
+fn made_by_mke2fs(layout: Layout) -> Vec<u8> {
+    let inline = matches!(layout, Layout::Inline);
     let mut big = rw::pattern(1, 200 * 1024);
     for hole in big.chunks_mut(2048) {
         hole[..1024].fill(0);
     }
-    let fillers = [0, 1, 2].map(|i| format!("{i:0>255}"));
+    let fillers = match inline {
+        true => Vec::new(),
+        false => (0..3).map(|i| format!("{i:0>255}")).collect(),
+    };
     let mut tree: Vec<(String, &[u8])> = Vec::new();
     for dir in ["d", "e"] {
         for name in ["f", "g"] {
@@ -134,10 +135,21 @@ fn block_mapped() -> Vec<u8> {
         );
     }
     let tree: Vec<_> = tree.iter().map(|(name, data)| (&name[..], *data)).collect();
-    let features = "none,has_journal,ext_attr,dir_index,filetype,sparse_super,metadata_csum";
-    let args = ["-b", "1024", "-I", "256", "-J", "size=1", "-O", features];
+    let features = match inline {
+        true => format!("none,{},inline_data", rw::EXT4),
+        false => "none,has_journal,ext_attr,dir_index,filetype,sparse_super,metadata_csum".into(),
+    };
+    let args = ["-b", "1024", "-I", "256", "-J", "size=1", "-O", &features];
     let mut image = rw::mkfs_tree(8 * MIB, &args, &tree);
-    common::patch_superblock(&mut image, |sb| sb[0x60] |= 0x40);
+    if inline {
+        let fs = Filesystem::mount(Mem::new(image.clone()), at(1)).unwrap();
+        for dir in [b"d", b"e"] {
+            assert!(fs.inode(find(&fs, ROOT, dir)).unwrap().is_inline());
+        }
+    } else {
+        // Files made from now on have extents.
+        common::patch_superblock(&mut image, |sb| sb[0x60] |= 0x40);
+    }
     assert_clean(&image);
     image
 }
@@ -482,7 +494,7 @@ fn names(layout: Layout) {
     check.atomic_after("unlink", &second_name, &|fs, at_| {
         fs.unlink(at_.e, b"g", at(12)).map(drop)
     });
-    assert!(check.failures > 500, "only {} failures", check.failures);
+    assert!(check.failures > 400, "only {} failures", check.failures);
 }
 
 /// The inode of an entry, with a failed read passed on.

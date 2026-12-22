@@ -246,3 +246,48 @@ fn a_tree_that_repeats_a_block_is_an_error() {
     let cut = fs.truncate(ino, 5000, rw::at(4)).map(drop);
     assert!(matches!(cut, Err(Error::Corrupt(_))), "{cut:?}");
 }
+
+/// The entries of a directory in its inode are no block pointers, though
+/// they look like some: `..` in the root and the free space after it read
+/// as blocks 2 and 56. An entry that cannot move them to a block leaves
+/// both alone.
+#[test]
+fn entries_in_an_inode_are_not_taken_for_blocks() {
+    let features = "none,ext_attr,filetype,extent,inline_data";
+    let args = ["-b", "1024", "-I", "256", "-O", features];
+    let image = rw::mkfs_tree(8 << 20, &args, &[("dir/", b"")]);
+    let mut fs = Filesystem::mount(rw::Mem::new(image), rw::at(1)).unwrap();
+    let root = fs.root().unwrap();
+    let dir = fs.lookup(&root, b"dir").unwrap().unwrap().ino;
+    for (name, value) in [(&b"user.a"[..], &[7; 28][..]), (b"user.b", b"")] {
+        fs.set_xattr(dir, name, value, ext4::XattrSet::Any, rw::at(2))
+            .unwrap();
+    }
+    let inode = fs.inode(dir).unwrap();
+    assert!(inode.is_inline());
+    let (area, len, _) = fs.resident_extent(&inode, true).unwrap().unwrap();
+    fs.unmount().unwrap();
+    let mut image = fs.source().bytes();
+
+    // Both attributes share a value, so that they need more room than the
+    // inode has once they are laid out again.
+    let area = &mut image[area as usize..][..len as usize];
+    let entry = |area: &[u8], name: u8| {
+        let mut words = (0..area.len() - 16).step_by(4);
+        words
+            .find(|&at| area[at..at + 2] == [1, 1] && area[at + 16] == name)
+            .expect("the entry of an attribute")
+    };
+    let (a, b) = (entry(area, b'a'), entry(area, b'b'));
+    area.copy_within(a + 2..a + 12, b + 2);
+
+    let mut fs = Filesystem::mount(rw::Mem::new(image), rw::at(3)).unwrap();
+    let free = fs.stats().free_blocks;
+    let node = rw::Rig::new_node(ext4::NodeKind::Regular);
+    let made = fs.create(dir, b"file", node, rw::at(4)).map(drop);
+    assert_eq!(made, Err(Error::NoSpace));
+    assert_eq!(fs.stats().free_blocks, free);
+    let inode = fs.inode(dir).unwrap();
+    assert!(inode.is_inline());
+    assert!(fs.lookup(&inode, b"file").unwrap().is_none());
+}

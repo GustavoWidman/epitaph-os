@@ -343,7 +343,10 @@ impl<S: BlockSource> Filesystem<S> {
                 .dir_uninline(dir)
                 .and_then(|()| self.dir_add(dir, name, ino, file_type));
             if added.is_err() {
-                self.remove_extents(dir, 0, u32::MAX as u64)?;
+                // It has blocks only once its entries are out of the inode.
+                if !dir.is_inline() {
+                    self.remove_extents(dir, 0, u32::MAX as u64)?;
+                }
                 *dir = before;
             }
             return added;

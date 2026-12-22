@@ -208,8 +208,12 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// Every extent of `inode` in order, and every block of its tree, or of
-    /// its block map.
+    /// its block map. An error if `i_block` holds something else, such as
+    /// inline data or the target of a symlink.
     pub(crate) fn load_extents(&self, inode: &Inode) -> Result<(Vec<Extent>, Vec<u64>), Error> {
+        if !self.has_data_blocks(inode) {
+            return Err(Error::Corrupt("inode without a block map"));
+        }
         if !inode.has_extents() {
             return self.load_block_map(inode);
         }
