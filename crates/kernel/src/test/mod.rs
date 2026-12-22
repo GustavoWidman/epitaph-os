@@ -21,6 +21,7 @@ mod sched;
 mod smp;
 mod storage;
 mod uaccess;
+mod unix;
 mod user_mm;
 mod walk;
 
@@ -52,6 +53,7 @@ const SUITES: &[(&str, &[Test])] = &[
     ("disks", disks::TESTS),
     ("dma", dma::TESTS),
     ("net", net::TESTS),
+    ("unix", unix::TESTS),
     ("console", console::TESTS),
 ];
 
