@@ -1,6 +1,7 @@
 //! What reading, opening and writing a file costs four processes, each with
-//! one of its own, before and after somebody watches 8192 other files for
-//! every event. Each prints a line `bench <name> <value> ns` to
+//! one of its own, while nobody watches anything, while somebody hears of
+//! every event in another filesystem, and while somebody watches 8192 other
+//! files for every event. Each prints a line `bench <name> <value> ns` to
 //! /dev/console, where it lands in the boot's log on any kernel. The numbers
 //! are not judged: the test passes whenever it runs to the end.
 
@@ -9,11 +10,15 @@ use std::os::unix::fs::FileExt;
 
 use cases::bench::{self, by_processes};
 use cases::cpu;
+use cases::fanotify::{Fanotify, BY_ALL, FAN_MARK_FILESYSTEM};
 use cases::identity::must;
 use cases::ipc::with_limit;
+use cases::namespaces::{mount, umount};
 use cases::watches::*;
 
 const PLACE: &str = "/tmp/inotify_bench";
+/// Another filesystem.
+const ELSEWHERE: &str = "/tmp/inotify_bench/elsewhere";
 const WATCHES: usize = 8192;
 const PROCESSES: usize = 4;
 
@@ -55,6 +60,14 @@ fn main() {
         must(fs::write(own_file(of), [b'x'; 16]), "a file");
     }
     time("unwatched");
+    must(fs::create_dir_all(ELSEWHERE), ELSEWHERE);
+    must(mount("tmpfs", ELSEWHERE, "tmpfs", 0), "a tmpfs");
+    {
+        let group = Fanotify::open(BY_ALL);
+        group.mark(FAN_MARK_FILESYSTEM, IN_ALL_EVENTS.into(), ELSEWHERE);
+        time("others_filesystem_watched");
+    }
+    must(umount(ELSEWHERE, 0), "unmount it");
     with_limit("fs/inotify/max_user_watches", &WATCHES.to_string(), || {
         let notify = Inotify::open();
         for at in 0..WATCHES {
