@@ -63,12 +63,13 @@ fn stop(console: &str) -> Option<Vec<u64>> {
     Some(at.into_iter().chain(places(calls)).collect())
 }
 
-/// An address in each call that the return addresses in `calls` follow.
+/// An address in each call that the return addresses in `calls` follow. A 0
+/// among them follows no call.
 pub(crate) fn places(calls: &str) -> impl Iterator<Item = u64> + '_ {
     calls
         .split_whitespace()
         .filter_map(address)
-        .map(|call| call - 1)
+        .filter_map(|call| call.checked_sub(1))
 }
 
 fn address(text: &str) -> Option<u64> {
@@ -90,6 +91,7 @@ mod tests {
             Some(vec![0xff1f])
         );
         assert_eq!(stop("Epitaph stopped at 0xff10\n"), Some(vec![0xff10]));
+        assert_eq!(stop("Epitaph stopped in 0x0 0xff20\n"), Some(vec![0xff1f]));
         assert_eq!(stop("/ # "), None);
     }
 
