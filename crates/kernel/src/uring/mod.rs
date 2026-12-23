@@ -552,6 +552,11 @@ impl Attached {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        let lives = |ring: &Weak<Ring>| ring.strong_count() > 0;
+        !self.rings.lock().iter().any(lives) && self.registered.lock().iter().all(Option::is_none)
+    }
+
     fn remember(&self, ring: &Arc<Ring>) {
         let mut rings = self.rings.lock();
         let known = |one: &Weak<Ring>| core::ptr::eq(one.as_ptr(), Arc::as_ptr(ring));

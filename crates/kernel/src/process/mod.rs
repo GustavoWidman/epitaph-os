@@ -32,6 +32,7 @@ pub mod seccomp;
 pub mod signal;
 pub mod slack;
 mod speculation;
+pub mod survey;
 pub(crate) mod table;
 pub mod timers;
 pub mod trace;

@@ -461,6 +461,10 @@ impl Process {
         Ok(id)
     }
 
+    pub fn has_timers(&self) -> bool {
+        !self.timers.0.lock().timers.is_empty()
+    }
+
     fn timer(&self, id: i32) -> Result<Arc<PosixTimer>, Errno> {
         let table = self.timers.0.lock();
         table.timers.get(&id).cloned().ok_or(Errno::EINVAL)

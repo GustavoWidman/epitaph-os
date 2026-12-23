@@ -410,6 +410,11 @@ pub struct TerminalFile {
 }
 
 impl TerminalFile {
+    /// Whether the terminal is a line out of the machine, and no screen or pty.
+    pub fn is_on_line(&self) -> bool {
+        matches!(self.terminal.line, Line::Serial | Line::Host(_))
+    }
+
     /// Opens `terminal`. The leader of a session without a controlling
     /// terminal that may read it gets it as its own, unless `flags` or
     /// `keep_off` say not to.

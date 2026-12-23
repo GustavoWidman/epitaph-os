@@ -36,6 +36,10 @@ impl Choice {
         self.0.load(Ordering::Relaxed).into()
     }
 
+    pub fn is_default(&self) -> bool {
+        self.get() == PR_SPEC_ENABLE
+    }
+
     pub(super) fn inherit(&self, parent: &Choice) {
         self.0
             .store(parent.0.load(Ordering::Relaxed), Ordering::Relaxed);

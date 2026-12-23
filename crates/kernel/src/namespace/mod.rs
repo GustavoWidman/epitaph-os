@@ -74,7 +74,8 @@ const INITIAL_PID: u64 = 0xeffffffc;
 /// The number of the next namespace, past those that Linux keeps for the
 /// initial ones. Many calls tell a namespace by its number, so none may come
 /// a second time, which it does not in the life of a machine.
-static NEXT: AtomicU64 = AtomicU64::new(0xf000_0000 + 200);
+static NEXT: AtomicU64 = AtomicU64::new(FIRST_NEW);
+const FIRST_NEW: u64 = 0xf000_0000 + 200;
 
 pub fn next_inode() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
@@ -285,6 +286,11 @@ impl Namespace {
             Namespace::Net(_) => "net",
             Namespace::Time(_) => "time",
         }
+    }
+
+    /// Whether it is of those that the kernel starts with.
+    pub fn is_initial(&self) -> bool {
+        self.inode() < FIRST_NEW
     }
 
     pub fn inode(&self) -> u64 {

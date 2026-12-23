@@ -56,6 +56,11 @@ const ROOT_DEV: Dev = Dev::new(0, 1);
 const DEVFS_DEV: Dev = Dev::new(0, 2);
 const MEMFD_DEV: Dev = Dev::new(0, 4);
 
+/// Whether `path` is in what the kernel unpacked its initramfs into.
+pub fn is_initramfs(path: &Path) -> bool {
+    path.dev() == ROOT_DEV
+}
+
 /// The VFS; `init` must have run.
 pub fn vfs() -> &'static Vfs {
     &VFS.get().expect("the VFS is not mounted yet").0

@@ -19,6 +19,12 @@ pub struct Held {
 }
 
 impl Held {
+    pub fn is_empty(&self) -> bool {
+        [&self.thread, &self.process, &self.session]
+            .into_iter()
+            .all(Option::is_none)
+    }
+
     /// The keyrings the first thread of a new process starts with: the
     /// session's.
     pub fn for_process(&self) -> Held {

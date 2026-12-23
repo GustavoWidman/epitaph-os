@@ -99,6 +99,12 @@ impl Contexts {
         }))
     }
 
+    /// Those that lost their ring count, as their requests go on.
+    pub fn is_empty(&self) -> bool {
+        let names = self.0.lock();
+        names.known.is_empty() && names.lost.is_empty()
+    }
+
     pub fn get(&self, id: u64) -> Result<Arc<Context>, Errno> {
         let names = self.0.lock();
         names.known.get(&id).cloned().ok_or(Errno::EINVAL)

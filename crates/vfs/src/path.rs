@@ -854,6 +854,20 @@ impl FsContext {
         });
     }
 
+    /// The root, the working directory and the umask, which is all that a
+    /// program has here.
+    pub fn all(&self) -> (Path, Path, u32) {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let FsContext {
+            places: _,
+            copies: _,
+            is_shared: _,
+            heat: _,
+        } = self;
+        let Places { root, cwd, umask } = self.look(Places::clone);
+        (root, cwd, umask)
+    }
+
     pub fn root(&self) -> Path {
         self.look(|places| places.root.clone())
     }

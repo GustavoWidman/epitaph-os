@@ -1,0 +1,145 @@
+//! `/sys/kernel/epitaph_handover` names what stands in the way of a start of
+//! the next kernel under running programs. What it says of the first process
+//! has to agree with that one's files in `/proc`. Linux has no such file.
+
+use std::fs;
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::process::{Command, Stdio};
+use std::thread::sleep;
+use std::time::Duration;
+
+use cases::{
+    fail,
+    ip_bpf::{instruction, load_for},
+    namespaces::must,
+    netlink,
+    nftables::{Batch, NETLINK_NETFILTER},
+    turns::is_epitaph,
+};
+
+const FILE: &str = "/sys/kernel/epitaph_handover";
+/// `BPF_PROG_TYPE_SOCKET_FILTER`
+const SOCKET_FILTER: u32 = 1;
+const OTHER: &str = "it is not the first process";
+
+/// The lines about the process `pid`, without its number and name.
+fn lines(pid: u32) -> Vec<String> {
+    let name = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap();
+    let start = format!("{pid} {}: ", name.trim_end());
+    fs::read_to_string(FILE)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix(&start))
+        .map(String::from)
+        .collect()
+}
+
+/// Looks at the first process here and there, which it does not wait for.
+fn compare() -> Result<(), String> {
+    let first = lines(1);
+    let check = |line: &str, is_so: bool| match first.iter().any(|one| one == line) {
+        says if says == is_so => Ok(()),
+        _ => Err(format!("{line}: that should be {is_so}, in {first:?}")),
+    };
+    check(OTHER, false)?;
+
+    let mounts = fs::read_to_string("/proc/1/mounts").unwrap();
+    for mount in mounts.lines() {
+        let fields: Vec<&str> = mount.split(' ').collect();
+        let (place, kind) = (fields[1], fields[2]);
+        if place != "/" && !place.contains('\\') && kind != "devtmpfs" {
+            check(&format!("{place} is mounted"), true)?;
+        }
+    }
+
+    for file in fs::read_dir("/proc/1/fd").unwrap() {
+        let file = file.unwrap();
+        let Ok(target) = fs::read_link(file.path()) else {
+            continue;
+        };
+        let number = file.file_name().into_string().unwrap();
+        let target = target.to_string_lossy();
+        let is_line = ["/dev/console", "/dev/ttyS", "/dev/ttyAMA", "/dev/hvc"]
+            .iter()
+            .any(|line| target.starts_with(line));
+        let line = format!("descriptor {number} is not on a serial line");
+        check(&line, !is_line)?;
+    }
+
+    let status = fs::read_to_string("/proc/1/status").unwrap();
+    let field = |name: &str| {
+        let line = status.lines().find_map(|line| line.strip_prefix(name));
+        line.unwrap().trim().to_string()
+    };
+    check("it has more than one thread", field("Threads:") != "1")?;
+    check("seccomp filters its calls", field("Seccomp:") != "0")?;
+    check("it is traced", field("TracerPid:") != "0")
+}
+
+/// What no process has for itself is told with the first one.
+fn look_at_machine() {
+    let look_for = |line: &str| {
+        let first = lines(1);
+        if !first.iter().any(|one| one == line) {
+            fail(format!("{line}: that should be in {first:?}"));
+        }
+    };
+    let give_nothing = [instruction(0xb7, 0, 0, 0, 0), instruction(0x95, 0, 0, 0, 0)];
+    let program = must(load_for(SOCKET_FILTER, 0, &give_nothing), "BPF_PROG_LOAD");
+    look_for("there are BPF programs");
+    cases::supervise::close(program);
+
+    let socket = netlink::open_of(NETLINK_NETFILTER, 0);
+    let added = Batch::new().table().send(&socket);
+    look_for("there are rules of a packet filter");
+    let removed = Batch::new().forget().send(&socket);
+    if added.iter().chain(&removed).any(|&error| error != 0) {
+        fail(format!(
+            "a table came with {added:?} and went with {removed:?}"
+        ));
+    }
+}
+
+fn main() {
+    if std::env::args().nth(1).as_deref() == Some("wait") {
+        let _ = std::io::stdin().read(&mut [0]);
+        return;
+    }
+    cases::namespaces::with_sys(|| {
+        if !is_epitaph() {
+            return;
+        }
+        let mode = fs::metadata(FILE).unwrap().permissions().mode() & 0o777;
+        if mode != 0o400 {
+            fail(format!("the survey has the mode {mode:o}"));
+        }
+
+        let own = lines(std::process::id());
+        if own != [OTHER] {
+            fail(format!("of this process the survey says {own:?}"));
+        }
+        let mut child = Command::new("/proc/self/exe")
+            .arg("wait")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let of_child = lines(child.id());
+        if of_child != [OTHER] {
+            fail(format!("of a child the survey says {of_child:?}"));
+        }
+        drop(child.stdin.take());
+        child.wait().unwrap();
+
+        look_at_machine();
+
+        let mut tries = 0;
+        while let Err(difference) = compare() {
+            tries += 1;
+            if tries == 20 {
+                fail(difference);
+            }
+            sleep(Duration::from_millis(50));
+        }
+    });
+}
