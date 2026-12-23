@@ -107,7 +107,7 @@ fn family(writer: &mut Writer, header: Header, id: &u16) -> bool {
             for (index, &cmd) in commands.iter().enumerate() {
                 out.nested(index as u16 + 1, |out| {
                     out.u32(OPERATION_ID, cmd.into());
-                    let admin = *id == ethtool::ID && cmd == ethtool::LINKMODES_SET;
+                    let admin = *id == ethtool::ID && ethtool::changes(cmd);
                     out.u32(
                         OPERATION_FLAGS,
                         if admin { flags | UNS_ADMIN_PERM } else { flags },

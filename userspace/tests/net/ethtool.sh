@@ -23,4 +23,14 @@ check() {
 }
 check
 check --disable-netlink
+# Received segments are merged until somebody turns that off.
+merges() {
+    ethtool -k eth0 | grep -qx "generic-receive-offload: $1"
+    ethtool --disable-netlink -k eth0 | grep -qx "generic-receive-offload: $1"
+}
+merges on
+ethtool -K eth0 gro off
+merges off
+ethtool --disable-netlink -K eth0 gro on
+merges on
 ethtool -S eth0 >/dev/console

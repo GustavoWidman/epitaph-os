@@ -76,7 +76,7 @@ pub fn receive(port: &Port, frame: Payload, offload: &vnet::Header) {
 /// checksum of one of its segments was wrong, so [`Merger`] has none in it that
 /// it did not check, or the card. A frame with a wrong one arrives by itself.
 pub fn receive_all(port: &Port, frames: impl ExactSizeIterator<Item = (Payload, vnet::Header)>) {
-    if frames.len() < 2 {
+    if frames.len() < 2 || !port.merges() {
         for (frame, offload) in frames {
             receive(port, frame, &offload);
         }

@@ -448,6 +448,8 @@ pub struct Port {
     advertised: AtomicBool,
     /// An administrator chose the address of the card.
     chosen_mac: AtomicBool,
+    /// The segments that its card receives are merged.
+    merges: AtomicBool,
 }
 
 /// A link in its namespace. One that moves, or gets another name or
@@ -525,6 +527,7 @@ impl Port {
             solicitations: AtomicU32::new(0),
             advertised: AtomicBool::new(false),
             chosen_mac: AtomicBool::new(false),
+            merges: AtomicBool::new(true),
         }
     }
 
@@ -644,6 +647,15 @@ impl Port {
         if let Some(place) = self.place.get() {
             place.net.link_changed(place.index);
         }
+    }
+
+    /// Whether the segments that its card receives are merged.
+    pub fn merges(&self) -> bool {
+        self.merges.load(Ordering::Relaxed)
+    }
+
+    pub fn set_merges(&self, on: bool) {
+        self.merges.store(on, Ordering::Relaxed);
     }
 
     /// The bytes `frame` has on this link.
