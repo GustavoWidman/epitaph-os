@@ -238,6 +238,7 @@ mod tests {
                 ..tcp::Header::default()
             },
             payload: Payload::from_bytes(Bytes::from_vec(alloc::vec![0; data])),
+            size: None,
         }
     }
 

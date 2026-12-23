@@ -278,13 +278,26 @@ impl Output for alloc::collections::VecDeque<Packet> {
 pub struct Segment {
     pub header: tcp::Header,
     pub payload: Payload,
+    /// How long the data of each segment was that this one stands for, but for
+    /// the last one, if it stands for several.
+    pub size: Option<u16>,
 }
 
 impl Segment {
     /// The TCP segment a datagram carries.
     pub fn parse(datagram: &Datagram) -> Result<Segment> {
         let (header, payload) = datagram.tcp()?;
-        Ok(Segment { header, payload })
+        Ok(Segment {
+            header,
+            payload,
+            size: datagram.packet.gso,
+        })
+    }
+
+    /// How many segments it stands for.
+    pub fn count(&self) -> u32 {
+        let size = self.size.map_or(usize::MAX, usize::from);
+        self.payload.len().div_ceil(size.max(1)).max(1) as u32
     }
 
     pub fn seq(&self) -> Seq {

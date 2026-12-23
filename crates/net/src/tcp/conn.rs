@@ -1108,7 +1108,7 @@ impl Connection {
 
     /// Processes one segment for this connection.
     pub fn input(&mut self, now: Instant, segment: &Segment, out: &mut impl Output) -> Events {
-        self.stats.segs_in += 1;
+        self.stats.segs_in += segment.count();
         let events = match self.state {
             State::Closed => Events::NONE,
             State::SynSent => self.input_syn_sent(now, segment, out),
@@ -1778,10 +1778,11 @@ impl Connection {
             }
             let length = payload.len();
             self.is_seen = false;
-            self.stats.data_segs_in += 1;
+            self.stats.data_segs_in += segment.count();
             self.stats.last_data_received = now;
-            let is_end = length < self.rcv_mss as usize || segment.has(Flags::PSH);
-            self.rcv_mss = self.rcv_mss.max(length.min(self.adv_mss as usize) as u32);
+            let sent_as = segment.size.map_or(length, |size| length.min(size.into()));
+            let is_end = sent_as < self.rcv_mss as usize || segment.has(Flags::PSH);
+            self.rcv_mss = self.rcv_mss.max(sent_as.min(self.adv_mss as usize) as u32);
             let in_order = seq == self.rcv_nxt;
             let had_gap = self.receive.has_gap();
             if had_gap {
@@ -2478,6 +2479,39 @@ mod tests {
         tx.output(now, &mut sent);
         assert_eq!(sent.len(), count);
         sent.into_iter().map(segment).collect()
+    }
+
+    /// A receiver knows of a super-segment what it knows of the segments it is
+    /// cut into: how many came, and how long the sender makes them.
+    #[test]
+    fn a_super_segment_counts_as_its_segments() {
+        const SIZE: usize = 1000;
+        let config = Config {
+            segment_limit: 64 << 10,
+            ..Config::default()
+        };
+        let received = |is_cut: bool| {
+            let (mut tx, mut rx) = connected(config);
+            tx.mss = SIZE;
+            // Until something comes it is taken for what the ends agreed on.
+            rx.rcv_mss = 1;
+            let data = [42; 4 * SIZE + 1];
+            assert_eq!(tx.write(&data, false), data.len());
+            let mut sent = Vec::new();
+            tx.output(Instant(0), &mut sent);
+            assert_eq!((sent.len(), sent[0].gso), (1, Some(SIZE as u16)));
+            if is_cut {
+                sent = crate::gso::segment(&sent[0], SIZE).unwrap();
+            }
+            for packet in sent {
+                rx.input(Instant(0), &segment(packet), &mut Vec::new());
+            }
+            let info = rx.info(Instant(0));
+            (info.segs_in, info.data_segs_in, info.rcv_mss)
+        };
+        let (_, data_segments, size) = received(false);
+        assert_eq!((data_segments, size), (5, SIZE as u32));
+        assert_eq!(received(false), received(true));
     }
 
     fn stamp(segment: &mut Segment, value: u32) {
