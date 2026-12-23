@@ -9,8 +9,8 @@ use abi::{
 };
 use cred::{Capability, FileCaps, IdKind, FILE_CAPS_XATTR};
 use vfs::{
-    Access, AclKind, Cached, Caller, Dev, FileType, FsStats, Inode, OpenFile, Path, TimeSet,
-    S_ISVTX,
+    Access, AclKind, Cached, Caller, Dev, FileOps, FileType, FsStats, Inode, OpenFile, Path,
+    TimeSet, S_ISVTX,
 };
 
 use super::{read_path, with_caller, Result};
@@ -307,8 +307,7 @@ pub(crate) fn sync_file(file: &OpenFile, datasync: bool) -> Result {
         FileType::BlockDevice => file
             .ops_as::<crate::block::BlockFile>()
             .ok_or(Errno::ENXIO)?
-            .device
-            .flush()?,
+            .sync()?,
         FileType::Regular | FileType::Directory => file.fsync(datasync)?,
         _ => return Err(Errno::EINVAL),
     }

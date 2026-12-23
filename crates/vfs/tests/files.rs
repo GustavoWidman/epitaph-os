@@ -850,3 +850,72 @@ fn an_open_and_a_lease_cannot_pass_each_other() {
         world.files.close(fd).unwrap();
     }
 }
+
+/// A disk of 1000 bytes that counts how often it is made durable.
+struct Disk {
+    syncs: std::sync::atomic::AtomicUsize,
+    fails: bool,
+}
+
+impl vfs::FileOps for Disk {
+    fn read(&self, _: &vfs::OpenFile, _: &mut [u8]) -> vfs::Result<usize> {
+        Err(vfs::Errno::ESPIPE)
+    }
+    fn write(&self, _: &vfs::OpenFile, _: &[u8]) -> vfs::Result<usize> {
+        Err(vfs::Errno::ESPIPE)
+    }
+    fn size(&self) -> Option<u64> {
+        Some(1000)
+    }
+    fn write_at(&self, offset: u64, buf: &[u8]) -> vfs::Result<usize> {
+        match 1000u64.saturating_sub(offset) {
+            0 if !buf.is_empty() => Err(vfs::Errno::ENOSPC),
+            room => Ok(buf.len().min(room as usize)),
+        }
+    }
+    fn sync(&self) -> vfs::Result<()> {
+        self.syncs
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match self.fails {
+            true => Err(vfs::Errno::EIO),
+            false => Ok(()),
+        }
+    }
+    fn poll(&self, _: &vfs::OpenFile) -> vfs::PollEvents {
+        vfs::PollEvents::OUT
+    }
+}
+
+#[test]
+fn a_disk_is_durable_after_a_write_that_asks_for_it() {
+    use abi::OpenFlags;
+    let open = |flags, fails| {
+        let disk = std::sync::Arc::new(Disk {
+            syncs: Default::default(),
+            fails,
+        });
+        let file = vfs::OpenFile::anonymous(disk.clone(), OpenFlags::O_RDWR | flags).unwrap();
+        let syncs = move || disk.syncs.swap(0, std::sync::atomic::Ordering::Relaxed);
+        (file, syncs)
+    };
+    for flags in [OpenFlags::O_DSYNC, OpenFlags::O_SYNC] {
+        let (file, syncs) = open(flags, false);
+        assert_eq!((file.write(&[1; 10]), syncs()), (Ok(10), 1));
+        assert_eq!((file.pwrite(&[1; 10], 0), syncs()), (Ok(10), 1));
+        // A short write, one of nothing and one that fails.
+        assert_eq!((file.pwrite(&[1; 10], 995), syncs()), (Ok(5), 1));
+        assert_eq!((file.pwrite(&[], 0), syncs()), (Ok(0), 0));
+        assert_eq!(
+            (file.pwrite(&[1; 10], 1000), syncs()),
+            (Err(vfs::Errno::ENOSPC), 0)
+        );
+        // For one write of a file that does not ask.
+        let (file, syncs) = open(OpenFlags::empty(), false);
+        assert_eq!((file.write(&[1; 10]), syncs()), (Ok(10), 0));
+        assert_eq!((file.write_as(flags, &[1; 10]), syncs()), (Ok(10), 1));
+        // The write is lost with the flush, and the offset stays.
+        let (file, syncs) = open(flags, true);
+        assert_eq!((file.write(&[1; 10]), syncs()), (Err(vfs::Errno::EIO), 1));
+        assert_eq!(file.seek(0, vfs::Whence::Cur), Ok(0));
+    }
+}
