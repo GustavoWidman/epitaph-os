@@ -1,4 +1,4 @@
-//! What a terminal leaves to the next kernel.
+//! What a terminal leaves to the next kernel, and how that goes on with it.
 
 use abi::{Flow, LocalFlags, Winsize};
 use handover::{
@@ -77,4 +77,61 @@ fn has_its_settings() {
     assert_eq!(now.window, [24, 80, 1, 2]);
     assert_eq!(now.foreground, 7);
     assert!(now.is_stopped && now.is_stopped_by_call);
+}
+
+fn goes_on(old: &Tty) -> Tty {
+    let left = old.recorded().unwrap();
+    let mut new = Tty::serial();
+    new.go_on_as(&left).unwrap();
+    assert_eq!(new.recorded().unwrap(), left);
+    new
+}
+
+#[test]
+fn goes_on_with_its_lines() {
+    let mut tty = Tty::serial();
+    type_keys(&mut tty, b"one\nthr");
+    tty.set_foreground_group(Some(7));
+    tty.flow(Flow::TCOOFF).unwrap();
+    let mut new = goes_on(&tty);
+    type_keys(&mut new, b"ee\n");
+    let mut line = [0; 16];
+    assert_eq!(new.read(&mut line), Read::Done(4));
+    assert_eq!(line[..4], *b"one\n");
+    assert_eq!(new.read(&mut line), Read::Done(6));
+    assert_eq!(line[..6], *b"three\n");
+}
+
+#[test]
+fn goes_on_without_lines() {
+    let mut tty = Tty::serial();
+    let mut termios = tty.termios2();
+    termios.termios.c_lflag &= !LocalFlags::ICANON.0;
+    (termios.c_ispeed, termios.c_ospeed) = (9600, 9600);
+    tty.set_termios2(termios);
+    type_keys(&mut tty, b"abc");
+    let mut new = goes_on(&tty);
+    assert_eq!(new.termios2(), tty.termios2());
+    assert_eq!(new.read(&mut [0; 4]), Read::Done(3));
+    // A hangup goes back to what it was first.
+    new.hang_up();
+    assert_eq!(new.termios(), Tty::serial().termios());
+}
+
+#[test]
+fn takes_no_input_that_no_kernel_records() {
+    let mut raw = Tty::serial().recorded().unwrap();
+    raw.input = Typed::Raw(Bytes(b"a".to_vec()));
+    let mut many = Tty::serial().recorded().unwrap();
+    many.input = Typed::Lines(Lines {
+        lines: vec![Bytes(vec![b'a'; 4097])],
+        editing: Bytes(Vec::new()),
+        start_column: 0,
+        is_literal_next: false,
+    });
+    for left in [raw, many] {
+        let mut tty = Tty::serial();
+        assert!(tty.go_on_as(&left).is_err());
+        assert_eq!(tty.recorded(), Tty::serial().recorded());
+    }
 }
