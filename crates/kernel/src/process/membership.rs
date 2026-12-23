@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use abi::Errno;
 use vfs::OpenFile;
 
-use super::{Pid, Process, Thread};
+use super::{table, Pid, Process, Thread};
 use crate::{
     cgroup::{self, memory::Payer, Doer, Id, Members, ROOT},
     process::signal,
@@ -107,12 +107,18 @@ impl Process {
         })
     }
 
+    /// Makes `task` the first thread of the process, which nobody forked.
+    pub(crate) fn begin_with(&self, task: &Arc<Task>) {
+        add(&mut self.threads.lock(), task);
+    }
+
     /// Takes `task`, which is ending, out of the threads; reports whether
     /// it was the last. The process stays counted until it is reaped. A thread
     /// that `lingers` keeps its number until its tracer has collected it.
     pub(crate) fn remove_thread(&self, task: &Arc<Task>, thread: &Thread, lingers: bool) -> bool {
         self.with_place(|threads, place| {
             threads.retain(|other| !Arc::ptr_eq(other, task));
+            table::leave(thread.tid());
             if thread.tid() != self.pid && !lingers {
                 self.pid_ns().let_go(thread.tid());
             }
@@ -137,12 +143,14 @@ impl Process {
         })
     }
 
-    /// Gives `thread`, the only one, the id of the process, whose first
+    /// Gives `task`, the only one, the id of the process, whose first
     /// thread ended.
-    pub(super) fn inherit_pid(&self, thread: &Thread) {
+    pub(crate) fn inherit_pid(&self, task: &Arc<Task>) {
+        let thread = task.user().expect("a user task");
         // Under the lock of the search that opens a pidfd for a thread id,
         // so that none comes to name the id the thread gives up.
         self.with_place(|_, place| {
+            table::inherit(thread.tid(), self.pid, task);
             self.pid_ns().let_go(thread.tid());
             thread.tid.store(self.pid, Ordering::Relaxed);
             thread.finish_end();
@@ -313,7 +321,7 @@ impl Birthplace {
     }
 
     /// Adds `task` to the process of the calling `thread`.
-    pub(super) fn add_thread(mut self, thread: &Thread, task: &Arc<Task>) {
+    pub(crate) fn add_thread(mut self, thread: &Thread, task: &Arc<Task>) {
         thread.process.with_place(|threads, place| {
             enter(threads, thread, task);
             if let Some(tree) = place.tree {
@@ -387,8 +395,15 @@ impl Birthplace {
 fn enter(threads: &mut Vec<Arc<Task>>, thread: &Thread, task: &Arc<Task>) {
     let user = task.user().expect("a user task");
     user.inherit_limits(thread);
-    threads.push(task.clone());
+    add(threads, task);
     user.process().follow_time(task);
+}
+
+/// Adds `task`, which is new, to `threads`, and has its id name it.
+fn add(threads: &mut Vec<Arc<Task>>, task: &Arc<Task>) {
+    let user = task.user().expect("a user task");
+    threads.push(task.clone());
+    table::enter(user.tid(), task);
 }
 
 impl Drop for Birthplace {

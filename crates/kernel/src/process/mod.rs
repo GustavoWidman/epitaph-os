@@ -20,7 +20,7 @@ mod compare;
 pub mod coredump;
 pub mod cputime;
 mod cred;
-mod exec;
+pub(crate) mod exec;
 mod exit;
 pub(crate) mod group;
 pub(crate) mod init;
@@ -32,6 +32,7 @@ pub mod seccomp;
 pub mod signal;
 pub mod slack;
 mod speculation;
+pub(crate) mod table;
 pub mod timers;
 pub mod trace;
 pub mod translation;
@@ -596,7 +597,7 @@ pub struct Process {
     /// The threads of a stopped process sleep here.
     resumed: WaitQueue,
     /// `execve` waits here for the other threads to go.
-    thread_exited: WaitQueue,
+    pub(crate) thread_exited: WaitQueue,
     /// Announces `IN` whenever a signal is queued for the process or one
     /// of its threads; signalfd readers and pollers watch it.
     signal_head: Arc<Head>,
@@ -1748,6 +1749,8 @@ pub struct Thread {
     pub branches: branches::Choice,
     /// Made when a pidfd first names the thread.
     end: IrqSpinLock<Option<Arc<ThreadEnd>>>,
+    /// Its places in the table of threads.
+    places: table::Places,
     /// The CPU time the thread was last said to have spent.
     shown_time: IrqSpinLock<Split>,
     faults: FaultCounter,
@@ -1830,6 +1833,7 @@ impl Thread {
             store_bypass: bypass::Choice::default(),
             branches: branches::Choice::default(),
             end: IrqSpinLock::new(None),
+            places: table::Places::default(),
             shown_time: IrqSpinLock::new(Split::default()),
             faults: FaultCounter::new(),
             io: IoCounter::new(),
