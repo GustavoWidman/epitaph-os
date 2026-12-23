@@ -1459,7 +1459,10 @@ fn meminfo(out: &mut Lines) {
         ),
         (
             "VmallocUsed",
-            pages(tally::pages(Use::Buffers).saturating_sub(reclaimable)),
+            pages(
+                tally::pages(Use::Buffers).saturating_sub(reclaimable)
+                    + caches::held_pages() as u64,
+            ),
         ),
         ("VmallocChunk", 0),
         ("Percpu", pages((per_cpu * percpu::all().count()) as u64)),
