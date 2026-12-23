@@ -6,6 +6,8 @@
 //! handler takes no lock that anything else takes, and leaves the message to
 //! the interrupt that it sends to its own CPU.
 
+#[cfg(feature = "ktest")]
+use core::{arch::asm, ptr};
 use core::{
     hint::spin_loop,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
@@ -18,6 +20,10 @@ use super::{
     context::IA32_GS_BASE,
     cpu::{inb, outb, read_msr},
 };
+#[cfg(feature = "ktest")]
+use super::{control, cpu::Cpu};
+#[cfg(feature = "ktest")]
+use crate::arch::Cpu as _;
 use crate::{
     fatal, irq, log,
     percpu::{self, MAX_CPUS},
@@ -113,4 +119,37 @@ fn report_on(cpu: usize) {
         );
     }
     log!(Emergency, "Dazed and confused, but trying to continue");
+}
+
+/// Has this CPU take an NMI with `base` in GS, as if a program had written it
+/// and the NMI came before the `swapgs` of an entry. The NMI has to count for
+/// this CPU and leave `base` there.
+#[cfg(feature = "ktest")]
+pub(crate) fn strikes_with(base: u64) -> Result<(), &'static str> {
+    const PATIENCE: u32 = 10_000_000;
+    let interrupts = Cpu.disable_interrupts();
+    let me = percpu::this();
+    let before = irq::count::nmis(me.id);
+    let outcome = control::with_fsgsbase(|| {
+        // SAFETY: nothing up to the second write looks for the data of this CPU.
+        unsafe { asm!("wrgsbase {}", in(reg) base, options(nostack, preserves_flags)) };
+        apic::send_nmi_to_self();
+        let mut patience = PATIENCE;
+        while irq::count::nmis(me.id) == before && patience != 0 {
+            patience -= 1;
+            spin_loop();
+        }
+        let after: u64;
+        // SAFETY: the first reads the base, the second gives the kernel its own.
+        unsafe {
+            asm!("rdgsbase {}", "wrgsbase {}", out(reg) after, in(reg) ptr::from_ref(me), options(nostack, preserves_flags))
+        };
+        match (patience, after == base) {
+            (0, _) => Err("an NMI did not count for its CPU"),
+            (_, false) => Err("an NMI changed the base of GS"),
+            _ => Ok(()),
+        }
+    });
+    Cpu.restore_interrupts(interrupts);
+    outcome.unwrap_or(Ok(()))
 }

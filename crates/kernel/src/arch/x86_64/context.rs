@@ -31,6 +31,7 @@ impl Context for X86_64 {
         leaks::init_cpu();
         cpu::write_msr(IA32_GS_BASE, percpu as u64);
         cpu::write_msr(IA32_KERNEL_GS_BASE, 0);
+        local.set_percpu(percpu);
     }
 
     fn percpu_base() -> usize {

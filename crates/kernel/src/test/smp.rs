@@ -74,6 +74,8 @@ pub(super) const TESTS: &[Test] = &[
     ("own_value", own_value),
     ("work_stealing", work_stealing),
     ("interrupt_stack", interrupt_stack),
+    #[cfg(target_arch = "x86_64")]
+    ("nmi_with_any_base", nmi_with_any_base),
 ];
 
 /// Has every CPU wait with its interrupts masked for a lock that is taken.
@@ -1278,4 +1280,29 @@ fn interrupt_stack() -> TestResult {
         ran_at < top && ran_at > top - room / 8,
         "an interrupt was served away from the top of its stack",
     )
+}
+
+/// An NMI finds the data of its CPU whatever a program made the base of GS:
+/// nothing, an address of its own, that of the data of any CPU, others in the
+/// upper half.
+#[cfg(target_arch = "x86_64")]
+fn nmi_with_any_base() -> TestResult {
+    use crate::arch::x86_64::nmi::strikes_with;
+
+    let online = percpu::online();
+    let join = Join::new();
+    for cpu in online.iter() {
+        join.spawn_on(only(cpu), move || {
+            [0, 0x7000_0000, 0xffff_8000_0000_0000, u64::MAX]
+                .into_iter()
+                .chain(
+                    online
+                        .iter()
+                        .filter_map(percpu::get)
+                        .map(|cpu| ptr::from_ref(cpu) as u64),
+                )
+                .try_for_each(strikes_with)
+        })?;
+    }
+    join.wait(online.len())
 }

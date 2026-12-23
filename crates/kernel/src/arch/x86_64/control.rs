@@ -35,9 +35,7 @@ const CR4_OSXSAVE: u64 = 1 << 18;
 const CR4_SMEP: u64 = 1 << 20;
 /// It touches none but after `stac`.
 const CR4_SMAP: u64 = 1 << 21;
-/// Programs may write the base of GS. The entry of an NMI takes a base in the
-/// upper half for the kernel's, so it stays clear.
-#[cfg(feature = "ktest")]
+/// Programs may write the base of GS.
 const CR4_FSGSBASE: u64 = 1 << 16;
 
 pub(super) const IA32_EFER: u32 = 0xc000_0080;
@@ -52,6 +50,8 @@ const EFER: u64 = 1 << 0 | 1 << 8 | 1 << 10 | 1 << 11;
 /// ECX of CPUID leaf 1.
 const CPUID_XSAVE: u32 = 1 << 26;
 /// EBX of CPUID leaf 7.
+#[cfg(feature = "ktest")]
+const CPUID_FSGSBASE: u32 = 1 << 0;
 const CPUID_SMEP: u32 = 1 << 7;
 const CPUID_SMAP: u32 = 1 << 20;
 
@@ -85,6 +85,33 @@ fn cr4() -> u64 {
         | has(features & CPUID_SMAP != 0, CR4_SMAP)
 }
 
+/// Runs before the first exception. With `CR4.FSGSBASE` those that have a stack
+/// of their own take the GS base of the kernel from its top, and they have none
+/// before the CPU's tables are loaded.
+pub(super) fn take_from_firmware() {
+    let cr4 = read_cr4();
+    if cr4 & CR4_FSGSBASE != 0 {
+        // SAFETY: the kernel does not count on the bit.
+        unsafe { write_cr4(cr4 & !CR4_FSGSBASE) };
+    }
+}
+
+/// Runs `test` while programs of this CPU could write the base of GS, if it has
+/// the instructions for that. Interrupts are masked.
+#[cfg(feature = "ktest")]
+pub(super) fn with_fsgsbase<T>(test: impl FnOnce() -> T) -> Option<T> {
+    if extended_features().0 & CPUID_FSGSBASE == 0 {
+        return None;
+    }
+    let cr4 = read_cr4();
+    // SAFETY: the kernel does not count on the bit, and no program runs.
+    unsafe { write_cr4(cr4 | CR4_FSGSBASE) };
+    let result = test();
+    // SAFETY: the value was there.
+    unsafe { write_cr4(cr4) };
+    Some(result)
+}
+
 /// Runs on each CPU, once the kernel's address space is there.
 pub(super) fn init_cpu() {
     #[cfg(feature = "ktest")]
@@ -107,7 +134,6 @@ pub(super) fn init_cpu() {
 /// programs count on.
 #[cfg(feature = "ktest")]
 fn leave_on() {
-    const CPUID_FSGSBASE: u32 = 1 << 0;
     const CPUID_UMIP: u32 = 1 << 2;
     /// EDX of CPUID leaf 0x80000001.
     const CPUID_FFXSR: u32 = 1 << 25;

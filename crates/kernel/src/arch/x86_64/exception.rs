@@ -14,7 +14,7 @@ use crate::process::signal;
 use crate::profile::Interrupted;
 
 use super::{
-    apic, debug, firmware, fpu, gdt,
+    apic, control, debug, firmware, fpu, gdt,
     idt::{self, IdtEntry, InterruptFrame, SavedRegisters, SyncUnsafeCell},
     uaccess,
     user::TrapFrame,
@@ -94,6 +94,7 @@ impl contract::Exceptions for Exceptions {
     type Code = u8;
 
     fn install(self) {
+        control::take_from_firmware();
         gdt::load_early();
         let idt = unsafe { &mut *IDT.0.get() };
         for (vector, entry) in idt.iter_mut().enumerate() {

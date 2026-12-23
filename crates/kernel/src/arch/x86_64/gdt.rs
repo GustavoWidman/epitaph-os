@@ -28,6 +28,10 @@ pub(super) const NMI_IST: u8 = 2;
 pub(super) const DEBUG_IST: u8 = 3;
 pub(super) const MACHINE_CHECK_IST: u8 = 4;
 const IST_STACK_PAGES: usize = 4;
+/// What each of these stacks keeps free above the first push: the address of
+/// the CPU's block, where an entry finds it whatever the GS base is, and
+/// nothing, as the CPU aligns the stack to 16 bytes.
+const IST_STACK_HEAD: usize = 16;
 const TSS_WORDS: usize = 26;
 
 /// Each CPU's GDT and TSS, in writable memory: the CPU marks the TSS
@@ -69,8 +73,9 @@ impl CpuLocal {
             ist_stacks,
         };
         for (index, stack) in (1..).zip(&local.ist_stacks) {
-            local.set_tss_u64(ist_word(index), stack.top() as u64);
+            local.set_tss_u64(ist_word(index), (stack.top() - IST_STACK_HEAD) as u64);
         }
+        local.set_percpu(0);
         // No I/O permission bitmap: the offset points past the TSS limit.
         unsafe { (*local.tss.get())[TSS_WORDS - 1] = (size_of::<[u32; TSS_WORDS]>() as u32) << 16 };
         local
@@ -91,6 +96,16 @@ impl CpuLocal {
         gdt[TSS_INDEX + 1] = tss >> 32;
         load_gdt(gdt.as_ptr(), size_of_val(gdt));
         unsafe { asm!("ltr {:x}", in(reg) TSS_SELECTOR, options(nostack, preserves_flags)) };
+    }
+
+    /// Has an exception with a stack of its own take `percpu` for the GS base.
+    pub(super) fn set_percpu(&self, percpu: usize) {
+        for stack in &self.ist_stacks {
+            let head = (stack.top() - IST_STACK_HEAD) as *mut usize;
+            // SAFETY: the word is aligned and on the stack, which starts below
+            // it, and only the entries of the CPU that owns `self` read it.
+            unsafe { head.write_volatile(percpu) };
+        }
     }
 
     pub(super) fn set_rsp0(&self, top: usize) {
