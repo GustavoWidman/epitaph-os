@@ -1008,6 +1008,8 @@ nix develop -c cargo xtask test nixos::home_manager nixos-systemd::home_manager 
 
 `nixos::log_level` reads and sets the level with `systemctl log-level` under both managers and counts what the manager writes about a service at each.
 
+`nixos::unit_messages` compares what the journal has of services, a socket and a target that start, end, fail and are skipped with systemd's words in their order, and finds the lines by `MESSAGE_ID=`, `JOB_RESULT=`, `UNIT_RESULT=`, `EXIT_STATUS=` and `INVOCATION_ID=`. `nixos-systemd` expects the same of systemd.
+
 `nixos::removed_units` removes the files of units that run, failed or are referred to, reloads, and expects `systemctl list-units --all` to keep the same ones under both managers.
 
 `nixos::wait` runs `systemctl start --wait` and `restart --wait` under both managers on units that end well and badly. The call has to stay until they are done and exit with how they went.
