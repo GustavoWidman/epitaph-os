@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 use core::{
     ops::{BitOr, Deref, DerefMut, Range},
     slice,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 use ::swap::Entry as SwapEntry;
@@ -107,6 +107,32 @@ pub fn kernel_root() -> PhysAddr {
     PhysAddr::new(KERNEL_ROOT.load(Ordering::Relaxed))
 }
 
+/// Whether there is an allocator to take tables from.
+fn has_memory() -> bool {
+    kernel_root().as_u64() != 0
+}
+
+/// Tables in the kernel's image, one of each level below the root. A kernel
+/// that stops before it has memory reaches the serial port through them, to say
+/// why, and the registers that reset the machine.
+static SPARE_TABLES: [SpareTable; LEVELS - 1] = [const { SpareTable::new() }; LEVELS - 1];
+static SPARES_TAKEN: AtomicUsize = AtomicUsize::new(0);
+
+#[repr(C, align(4096))]
+struct SpareTable([AtomicU64; ENTRIES_PER_TABLE]);
+
+impl SpareTable {
+    const fn new() -> SpareTable {
+        SpareTable([const { AtomicU64::new(0) }; ENTRIES_PER_TABLE])
+    }
+}
+
+fn spare_table() -> Option<PhysAddr> {
+    let spare = SPARE_TABLES.get(SPARES_TAKEN.fetch_add(1, Ordering::Relaxed))?;
+    let virt = VirtAddr::new(spare.0.as_ptr() as u64);
+    translate(CurrentArch::active_kernel_root(), virt)
+}
+
 /// The entry that maps the page in `frame`, which programs find as it is if
 /// they may run it.
 fn leaf_entry(frame: PhysAddr, flags: PageFlags) -> u64 {
@@ -131,6 +157,10 @@ pub fn map(
     };
     if root != kernel_root() {
         return LeafTable::make_from(root, virt, allocate_user_table, || {}).and_then(place);
+    }
+    if !has_memory() {
+        let root = CurrentArch::active_kernel_root();
+        return LeafTable::make_from(root, virt, spare_table, || {}).and_then(place);
     }
     // What a reclaim frees may be mapped in the kernel half, whose lock it
     // then takes, so it runs without the lock.

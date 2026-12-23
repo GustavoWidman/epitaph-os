@@ -116,7 +116,7 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
     fatal::init();
     let skipped = match mm::init(boot_info) {
         Ok(skipped) => skipped,
-        Err(err) => fail(err),
+        Err(err) => fail_without_memory(boot_info, err),
     };
     log::init();
     firmware::init(boot_info);
@@ -270,6 +270,16 @@ impl core::fmt::Display for Panic<'_> {
         }
         Ok(())
     }
+}
+
+/// Stops a kernel that has no allocator. It reaches the serial port and what
+/// resets the machine all the same, if it has the direct map to find them by.
+fn fail_without_memory(boot_info: &BootInfo, reason: mm::InitError) -> ! {
+    if boot_info.phys_offset == mm::PHYS_OFFSET {
+        CurrentArch::serial().init(boot_info.rsdp_addr);
+        power::init(boot_info.rsdp_addr);
+    }
+    fail(reason)
 }
 
 fn fail(reason: impl core::fmt::Display) -> ! {
