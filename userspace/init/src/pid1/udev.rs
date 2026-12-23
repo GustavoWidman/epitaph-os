@@ -1,13 +1,11 @@
 //! Device units from the records udev publishes after applying its rules.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use unit::manager::{Device, Event};
-use unit::name::{Kind, Name};
-use unit::value::boolean;
-use unit::words;
+use unit::manager::Event;
+use unit::udev::Records;
 
 pub const DATA: &str = "/run/udev/data";
 
@@ -34,80 +32,14 @@ fn syspath(key: &str) -> Option<PathBuf> {
             format!("/sys/{bus}/{name}"),
         ]
         .into_iter()
-        .find(|path| std::path::Path::new(path).exists())?
+        .find(|path| Path::new(path).exists())?
     };
     fs::canonicalize(path).ok()
 }
 
-fn record(devices: &mut BTreeMap<Name, Device>, key: &str, data: &str) {
-    // G tags persist across events. Newer databases distinguish the Q tags
-    // set by the current event, even when the last one has been dropped.
-    let current = data
-        .lines()
-        .any(|line| line.starts_with("Q:") || line == "V:1");
-    let tag = if current { "Q:systemd" } else { "G:systemd" };
-    if !data.lines().any(|line| line == tag) {
-        return;
-    }
-    let Some(path) = syspath(key) else { return };
-    let Some(primary) = path.to_str().and_then(|s| Name::from_path(s, Kind::Device)) else {
-        return;
-    };
-    let property = |prefix: &str| {
-        data.lines()
-            .find_map(|line| line.strip_prefix(prefix))
-            .unwrap_or("")
-    };
-    let ready = boolean(property("E:SYSTEMD_READY=")) != Some(false);
-    let mut alias = |s: &str| {
-        if let Some(name) = Name::from_path(s, Kind::Device) {
-            devices
-                .entry(name)
-                .or_insert(Device {
-                    ready,
-                    wants: Vec::new(),
-                })
-                .ready |= ready;
-        }
-    };
-    if let Ok(uevent) = fs::read_to_string(path.join("uevent")) {
-        if let Some(node) = uevent
-            .lines()
-            .find_map(|line| line.strip_prefix("DEVNAME="))
-        {
-            alias(&format!("/dev/{node}"));
-        }
-    }
-    for link in data.lines().filter_map(|line| line.strip_prefix("S:")) {
-        alias(&format!("/dev/{link}"));
-    }
-    for path in words::split(property("E:SYSTEMD_ALIAS=")).unwrap_or_default() {
-        alias(&path);
-    }
-    let mut wants = Vec::new();
-    if ready {
-        // Remove quotes but retain the escape sequences in unit names.
-        let value = property("E:SYSTEMD_WANTS=").replace('\\', "\\\\");
-        for word in words::split(&value).unwrap_or_default() {
-            let Some(unit) = Name::parse(&word).or_else(|| Name::parse(&format!("{word}.service")))
-            else {
-                continue;
-            };
-            if unit.is_template() {
-                wants.extend(unit.with_instance(primary.stem()));
-            } else {
-                wants.push(unit);
-            }
-        }
-    }
-    devices.insert(primary, Device { ready, wants });
-}
-
-/// Keep the names of each tagged record together. Replacing one record
-/// drops its old aliases without dropping another device's claim on a link.
 #[derive(Default)]
 pub struct Database {
-    records: BTreeMap<String, BTreeMap<Name, Device>>,
+    records: Records,
 }
 
 impl Database {
@@ -140,26 +72,12 @@ impl Database {
             if key.starts_with('.') {
                 continue;
             }
-            let mut devices = BTreeMap::new();
-            if let Ok(data) = fs::read_to_string(PathBuf::from(DATA).join(&key)) {
-                record(&mut devices, &key, &data);
-            }
-            if devices.is_empty() {
-                self.records.remove(&key);
-            } else {
-                self.records.insert(key, devices);
-            }
+            let data = fs::read_to_string(PathBuf::from(DATA).join(&key)).ok();
+            let path = || syspath(&key);
+            let uevent = |device: &Path| fs::read_to_string(device.join("uevent")).ok();
+            self.records
+                .read(key.clone(), data.as_deref(), path, uevent);
         }
-        let mut devices = BTreeMap::<Name, Device>::new();
-        for (name, device) in self.records.values().flatten() {
-            devices
-                .entry(name.clone())
-                .and_modify(|other| {
-                    other.ready |= device.ready;
-                    other.wants.extend(device.wants.iter().cloned());
-                })
-                .or_insert_with(|| device.clone());
-        }
-        Event::Udev(devices)
+        Event::Udev(self.records.devices())
     }
 }
