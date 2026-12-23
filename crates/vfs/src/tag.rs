@@ -1,6 +1,6 @@
 //! What is kept in an inode for those who know a file by its object.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// A number that nothing else has or had, unlike an address, which goes to
 /// something new once nothing is there. It is given when somebody first asks
@@ -42,7 +42,19 @@ impl Serial {
 #[derive(Default)]
 pub struct Tag {
     pub serial: Serial,
-    /// The events that watches on the object want, for
-    /// [`notify`](crate::notify) alone to change.
+    /// The events that watches and marks on the object want, for
+    /// [`notify`](crate::notify) alone to change, as is the next one.
     pub(crate) wanted: AtomicU32,
+    /// Whether they were told that the object is deleted.
+    pub(crate) is_over: AtomicBool,
+}
+
+impl Drop for Tag {
+    /// Whatever still wants something let the object go.
+    #[inline]
+    fn drop(&mut self) {
+        if *self.wanted.get_mut() != 0 {
+            crate::notify::evicted();
+        }
+    }
 }

@@ -342,11 +342,34 @@ pub enum Flow {
 
 /// What a filesystem calls one of its files for as long as the file is there,
 /// whatever names it has, and no file after it: `struct file_handle`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Handle {
     /// `FILEID_*`, which says what the bytes are.
     pub kind: i32,
     pub bytes: Vec<u8>,
+}
+
+impl Handle {
+    /// `FILEID_INO64_GEN`: an inode number and a generation, which a file gets
+    /// whose filesystem finds none by its handle.
+    const INO64_GENERATION: i32 = 0x81;
+
+    /// A handle that tells `inode` from other files, whether or not its
+    /// filesystem finds files by theirs.
+    pub fn of(inode: &dyn Inode) -> Handle {
+        let handle = inode.handle();
+        handle.unwrap_or_else(|| Handle::numbered(inode.metadata().ino))
+    }
+
+    /// The handle of a file that has nothing but a number.
+    pub fn numbered(inode: u64) -> Handle {
+        let mut bytes = inode.to_ne_bytes().to_vec();
+        bytes.extend_from_slice(&[0; 4]);
+        Handle {
+            kind: Handle::INO64_GENERATION,
+            bytes,
+        }
+    }
 }
 
 /// How much of a range of a file is in memory, in pages.
@@ -597,6 +620,11 @@ impl FileUsage {
         self.add(1)
     }
 
+    /// Whether somebody has the file open for writing.
+    pub(crate) fn is_written(&self) -> bool {
+        self.write_count.load(Ordering::Acquire) > 0
+    }
+
     pub(crate) fn stop_writing(&self) {
         self.write_count.fetch_sub(1, Ordering::Release);
     }
@@ -726,6 +754,13 @@ pub trait Inode: Any + Send + Sync {
 
     /// The `st_dev` of the object, if it is not that of its filesystem.
     fn dev(&self) -> Option<Dev> {
+        None
+    }
+
+    /// The number of the filesystem the object is in, for a mark on the whole
+    /// of it to hear of what happens where nobody says how the object was
+    /// reached. Every filesystem that finds files by their handles tells.
+    fn filesystem(&self) -> Option<Dev> {
         None
     }
 

@@ -155,11 +155,16 @@ pub const CREAT: OpenFlags = OpenFlags::O_CREAT;
 
 impl World {
     pub fn new() -> World {
+        World::on(Dev::new(0, 1))
+    }
+
+    /// A world whose root filesystem has the number `dev`.
+    pub fn on(dev: Dev) -> World {
         // Small, so that names push each other out.
         vfs::init_names(1 << 16);
         let clock = Arc::new(FakeClock(AtomicI64::new(1_000_000)));
         let special = Arc::new(Special::default());
-        let root = Tmpfs::new(Dev::new(0, 1), clock.clone(), 0o755);
+        let root = Tmpfs::new(dev, clock.clone(), 0o755);
         let vfs = Vfs::new(root, Arc::new(SpecialHandle(special.clone())));
         let fs = FsContext::new(vfs.root());
         let mounts = vfs.mounts().clone();

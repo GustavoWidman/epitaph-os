@@ -357,6 +357,7 @@ fn make(
     notify::tell(WatchMask::IN_CREATE, || {
         Happened::in_directory(&**dir, name.as_bytes())
             .of_directory(matches!(kind, NodeKind::Directory))
+            .of(&*inode)
     });
     Ok(inode)
 }

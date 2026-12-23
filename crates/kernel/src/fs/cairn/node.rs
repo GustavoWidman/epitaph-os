@@ -639,6 +639,10 @@ impl Inode for Node {
         Some(&self.tag)
     }
 
+    fn filesystem(&self) -> Option<Dev> {
+        Some(self.shared.device.dev)
+    }
+
     fn known(&self) -> Option<&Known> {
         (self.kind == Kind::Directory).then_some(&self.known)
     }
