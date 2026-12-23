@@ -1,6 +1,6 @@
 //! Linux PSI's per-CPU sample buckets and fixed-point load averages.
 
-use alloc::{vec, vec::Vec};
+use alloc::{collections::TryReserveError, vec, vec::Vec};
 use core::fmt;
 
 use super::{Reading, State, States, COUNTS, IOWAIT, MEMSTALL, RUNNING, STATES};
@@ -29,6 +29,17 @@ impl Totals {
             last: vec![[0; STATES]; cpus],
             ns: [0; STALLS],
         }
+    }
+
+    /// The same if there is memory for it.
+    pub fn try_new(cpus: usize) -> Result<Self, TryReserveError> {
+        let mut last = Vec::new();
+        last.try_reserve_exact(cpus)?;
+        last.resize(cpus, [0; STATES]);
+        Ok(Self {
+            last,
+            ns: [0; STALLS],
+        })
     }
 
     /// Skip counters accrued while accounting was disabled.

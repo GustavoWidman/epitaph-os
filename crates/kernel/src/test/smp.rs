@@ -10,8 +10,9 @@ use core::{
     time::Duration,
 };
 
+use abi::{Errno, OpenFlags};
 use order::store_first;
-use vfs::{PollEvents, SleepyMutex};
+use vfs::{OpenFile, PollEvents, SleepyMutex};
 
 use super::{check, sched::Join, Test, TestResult};
 use crate::{
@@ -67,6 +68,7 @@ pub(super) const TESTS: &[Test] = &[
     ("sleepy_mutex", sleepy_mutex),
     ("sleepy_mutex_in_order", sleepy_mutex_in_order),
     ("sleepy_mutex_without_memory", sleepy_mutex_without_memory),
+    ("pressure_without_memory", pressure_without_memory),
     ("tlb_shootdown", tlb_shootdown),
     ("barrier_waits", barrier_waits),
     ("root_in_use", root_in_use),
@@ -392,6 +394,53 @@ fn sleepy_mutex_without_memory() -> TestResult {
     join.wait(MANY_WAITERS + 1)?;
     let total = *lock.lock();
     check(total == MANY_WAITERS, "a waiter did not get the lock")
+}
+
+/// The sampler of pressure looks at every group and tells of a stall while
+/// there is no memory, which is when programs that set a trigger want to hear
+/// of it. Setting one more fails then, and works later.
+fn pressure_without_memory() -> TestResult {
+    if !source::kept() {
+        return Ok(());
+    }
+    let open = || {
+        let opened = psi::machine()
+            .open(
+                pressure::Resource::Memory,
+                &cred::Cred::root(),
+                psi::Interface::Proc,
+            )
+            .map_err(|_| "cannot open the pressure of memory")?;
+        OpenFile::anonymous(opened, OpenFlags::O_RDWR).map_err(|_| "no open file")
+    };
+    // A look every 10 ms, as less than a tick, 4 ms on aarch64, counts for
+    // nothing.
+    let set = |file: &OpenFile| file.write(b"some 10000 100000\0");
+    let file = open()?;
+    check(set(&file).is_ok(), "cannot set a trigger")?;
+    // More than the list of triggers has room for.
+    let mut others = Vec::new();
+    for _ in 0..64 {
+        others.push(open()?);
+    }
+    let mut refused = None;
+    let mut is_told = false;
+    without_memory(|| {
+        refused = others
+            .iter()
+            .find_map(|file| Some((file, set(file).err()?)));
+        sched::memory_stall(|| {
+            let end = time::now() + PATIENCE;
+            while !is_told && time::now() < end {
+                sched::yield_now();
+                is_told = file.poll().contains(PollEvents::PRI);
+            }
+        });
+    })?;
+    check(is_told, "nobody told of the stall")?;
+    let (file, error) = refused.ok_or("room for every trigger")?;
+    check(error == Errno::ENOMEM, "another error than ENOMEM")?;
+    check(set(file).is_ok(), "no trigger after a refusal")
 }
 
 /// CPUs that share a lock never see what one that has it alone is in the

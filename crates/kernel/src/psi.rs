@@ -8,7 +8,11 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::{
+    mem,
+    ops::Bound,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use abi::Errno;
 use cgroup::{Id, ROOT};
@@ -89,16 +93,25 @@ fn sample() {
             clock.set(States::NONE);
             tick = at + PERIOD - at % PERIOD;
         }
-        let groups: Vec<_> = GROUPS.lock().values().filter_map(Weak::upgrade).collect();
         let mut deadline = tick;
-        for group in groups {
+        let mut last = Bound::Unbounded;
+        while let Some((id, group)) = group_after(last) {
             group.sample(due, &mut deadline);
+            last = Bound::Excluded(id);
         }
         let until = (deadline != u64::MAX).then(|| Instant::from_nanos(deadline));
         SAMPLER.wait_until_deadline(until, || {
             CHANGED.swap(false, Ordering::Acquire).then_some(())
         });
     }
+}
+
+/// The group that comes after another by its id. The sampler goes from one to
+/// the next because it takes no memory: it runs when there is none, too.
+fn group_after(last: Bound<Id>) -> Option<(Id, Arc<Monitor>)> {
+    let groups = GROUPS.lock();
+    let mut rest = groups.range((last, Bound::Unbounded));
+    rest.find_map(|(id, group)| Some((*id, group.upgrade()?)))
 }
 
 pub fn machine() -> &'static Arc<Monitor> {
@@ -127,6 +140,9 @@ struct Data {
     // waiting for this group's scheduler watch.
     next: u64,
     triggers: Vec<Registration>,
+    // Where the sampler puts the signals it is about to give. It has room
+    // for one of each trigger, since the sampler takes no memory.
+    raised: Vec<Arc<Signal>>,
 }
 
 struct Registration {
@@ -151,6 +167,7 @@ impl Monitor {
                 fast: None,
                 next: 0,
                 triggers: Vec::new(),
+                raised: Vec::new(),
             }),
         });
         GROUPS.lock().insert(id, Arc::downgrade(&monitor));
@@ -274,7 +291,7 @@ impl Monitor {
         if data.next != 0 {
             *deadline = (*deadline).min(data.next);
         }
-        let mut signals = Vec::new();
+        let mut signals = mem::take(&mut data.raised);
         let Data {
             avg,
             fast,
@@ -303,7 +320,14 @@ impl Monitor {
             }
         }
         drop(data);
-        notify(signals, PollEvents::PRI);
+        for signal in signals.drain(..) {
+            signal.head.notify(PollEvents::PRI);
+        }
+        // Who set a trigger since then made room for all of them.
+        let mut data = self.data.lock();
+        if data.raised.capacity() < signals.capacity() {
+            data.raised = signals;
+        }
     }
 
     pub fn open(
@@ -396,7 +420,13 @@ impl FileOps for Opened {
             return Err(Errno::EBUSY);
         }
         let limit = Threshold::parse(self.resource, input, self.fast).ok_or(Errno::EINVAL)?;
+        let room = data.triggers.len() + 1;
         asked::grow(&mut data.triggers, 1)?;
+        asked::grow(&mut data.raised, room)?;
+        if self.fast && data.fast.is_none() {
+            let totals = Totals::try_new(percpu::all().count());
+            data.fast = Some(totals.map_err(|_| Errno::ENOMEM)?);
+        }
         let at = now();
         let value = if self.fast {
             if self.monitor.enabled() {
@@ -404,9 +434,7 @@ impl FileOps for Opened {
                 watch.set(watch.states() | States::of(limit.state));
                 source::rearm(watch);
             }
-            let fast = data
-                .fast
-                .get_or_insert_with(|| Totals::new(percpu::all().count()));
+            let fast = data.fast.as_mut().expect("made above");
             fast.collect(|cpu| source::read(self.monitor.group.as_deref(), cpu, at));
             fast.time(limit.state)
         } else {
