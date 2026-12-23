@@ -69,6 +69,11 @@ impl<'a> Extent<'a> {
     }
 }
 
+/// The CRC-32C of each block.
+fn sums<B: Block>(blocks: &[B]) -> Vec<u32> {
+    blocks.iter().map(|block| crc(block.bytes())).collect()
+}
+
 /// Where the content of a file is from one block of it on.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Place<'a> {
@@ -213,7 +218,7 @@ impl<D: Device> Volume<D> {
                 self.commit(|fs| fs.disk.write_blocks(block, run.to_vec()))?;
                 changes.push((
                     Key(id, NEW, index as u64),
-                    Some(self.descriptor(block, run)?),
+                    Some(self.descriptor(block, &sums(run))?),
                 ));
             }
             index += count;
@@ -223,13 +228,11 @@ impl<D: Device> Volume<D> {
         Ok(())
     }
 
-    fn descriptor(&self, block: u32, data: &[D::Block]) -> Result<Vec<u8>> {
-        let mut v = Vec::with_capacity(EXTENT_HEADER + 4 * data.len());
+    fn descriptor(&self, block: u32, sums: &[u32]) -> Result<Vec<u8>> {
+        let mut v = Vec::with_capacity(EXTENT_HEADER + 4 * sums.len());
         v.extend(block.to_le_bytes());
         v.extend((self.next_generation()?).to_le_bytes());
-        for block in data {
-            v.extend(crc(block.bytes()).to_le_bytes());
-        }
+        v.extend(sums.iter().flat_map(|sum| sum.to_le_bytes()));
         Ok(v)
     }
 
@@ -956,11 +959,12 @@ impl<D: Device> Volume<D> {
                 value,
                 data,
             } = change;
+            let sums = data.as_ref().map_or(Vec::new(), |data| sums(&data.blocks));
             if !replay {
                 match &data {
                     Some(data) => {
-                        self.pending
-                            .data(key, value.as_deref().unwrap_or_default(), data)
+                        let value = value.as_deref().unwrap_or_default();
+                        self.pending.data(key, value, data, &sums);
                     }
                     None => self.pending.item(key, value.as_deref()),
                 }
@@ -977,7 +981,7 @@ impl<D: Device> Volume<D> {
                     if replay {
                         self.space.claim(block, count as u32)?;
                     }
-                    let v = self.descriptor(block, &data.blocks)?;
+                    let v = self.descriptor(block, &sums)?;
                     // No durable root knows the blocks.
                     self.keep_blocks(block, data.blocks, 0);
                     key.1 = EXTENT;
@@ -1016,9 +1020,9 @@ impl<D: Device> Volume<D> {
                         return Err(Error::Corrupt);
                     }
                     let block = e.block + pos as u32;
-                    let sums = &mut v[EXTENT_HEADER + 4 * pos..];
-                    for (sum, block) in sums.as_chunks_mut::<4>().0.iter_mut().zip(&data.blocks) {
-                        *sum = crc(block.bytes()).to_le_bytes();
+                    let old = v[EXTENT_HEADER + 4 * pos..].as_chunks_mut::<4>().0;
+                    for (old, new) in old.iter_mut().zip(sums) {
+                        *old = new.to_le_bytes();
                     }
                     self.keep_blocks(block, data.blocks, self.next_generation()?);
                     continue;

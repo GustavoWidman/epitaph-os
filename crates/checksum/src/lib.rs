@@ -122,18 +122,30 @@ unsafe fn add_byte(mut crc: u32, byte: u8) -> u32 {
 /// first part, continued so over the length of the rest, XORed with that of
 /// the rest from zero on.
 fn pass_part(crc: u32) -> u32 {
+    pass(&PASSED, crc)
+}
+
+/// Continues `crc` over 4096 zero bytes, the size of a block. So the standard
+/// CRC-32C of a text with a block after it is that of the text, continued so,
+/// XORed with that of the block.
+pub fn pass_block(crc: u32) -> u32 {
+    pass(&PASSED_BLOCK, crc)
+}
+
+fn pass(tables: &[[u32; 256]; 4], crc: u32) -> u32 {
     let bytes = crc.to_le_bytes();
-    PASSED[0][bytes[0] as usize]
-        ^ PASSED[1][bytes[1] as usize]
-        ^ PASSED[2][bytes[2] as usize]
-        ^ PASSED[3][bytes[3] as usize]
+    tables[0][bytes[0] as usize]
+        ^ tables[1][bytes[1] as usize]
+        ^ tables[2][bytes[2] as usize]
+        ^ tables[3][bytes[3] as usize]
 }
 
 /// What [`pass_part`] makes of each value of each byte of a CRC. As it is
 /// linear, that of a whole one is their XOR.
-static PASSED: [[u32; 256]; 4] = passed_tables();
+static PASSED: [[u32; 256]; 4] = passed_tables(PART);
+static PASSED_BLOCK: [[u32; 256]; 4] = passed_tables(4096);
 
-const fn passed_tables() -> [[u32; 256]; 4] {
+const fn passed_tables(len: usize) -> [[u32; 256]; 4] {
     let step = crc32c_tables()[0];
     let mut tables = [[0u32; 256]; 4];
     let mut k = 0;
@@ -142,7 +154,7 @@ const fn passed_tables() -> [[u32; 256]; 4] {
         while bit < 8 {
             let mut crc = 1u32 << (8 * k + bit);
             let mut passed = 0;
-            while passed < PART {
+            while passed < len {
                 crc = step[(crc & 0xff) as usize] ^ (crc >> 8);
                 passed += 1;
             }
@@ -273,6 +285,16 @@ mod tests {
                     assert_eq!(fast, by_tables(seed, part), "start {start} len {len}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_block_comes_after_a_text() {
+        let data: Vec<u8> = (0..5000u32).map(|i| ((i * i) >> 3) as u8).collect();
+        for len in [0, 1, 500, 904] {
+            let (text, block) = data[..len + 4096].split_at(len);
+            let both = pass_block(standard_crc32c(text)) ^ standard_crc32c(block);
+            assert_eq!(both, standard_crc32c(&data[..len + 4096]));
         }
     }
 
