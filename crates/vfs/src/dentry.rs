@@ -55,8 +55,9 @@ pub(crate) struct Dentry {
     /// Whether a mount shows only what is under it, or did.
     is_top: AtomicBool,
     /// How many mounts of the table sit on this dentry, through any mount
-    /// of its filesystem; changed under the table's lock, so a lookup that
-    /// reads 0 needs no look at the table.
+    /// of its filesystem, and one more if its inode awaits visitors. Changed
+    /// under the table's lock, so a lookup that reads 0 needs no look at the
+    /// table.
     mounted: AtomicUsize,
 }
 
@@ -112,6 +113,7 @@ impl Dentry {
         entry: bool,
     ) -> Arc<Dentry> {
         let file_type = inode.metadata().file_type;
+        let awaits_visitors = inode.awaits_visitors();
         Arc::new(Dentry {
             file_type,
             number: match file_type {
@@ -126,7 +128,8 @@ impl Dentry {
             unlinked: AtomicBool::new(false),
             entry,
             is_top: AtomicBool::new(false),
-            mounted: AtomicUsize::new(0),
+            // Has walks stop here and ask, at no cost to others.
+            mounted: AtomicUsize::new(awaits_visitors.into()),
         })
     }
 

@@ -2,19 +2,77 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use abi::{resolve::*, AtFlags, OpenFlags, AT_FDCWD};
+use abi::{resolve::*, AtFlags, OpenFlags, Timespec, AT_FDCWD};
 use common::*;
 use cred::NsKind;
 use vfs::tmpfs::Tmpfs;
-use vfs::{Automount, Dev, Errno, FileSystem, Inode, MountFlags, MountNs, NameLock, OpenChecks};
-use vfs::{Path, Result};
+use vfs::{
+    Acls, DirEntry, Host, Metadata, NameLock, NewNode, NodeKind, Path, Result, SetAttr, Way,
+};
+use vfs::{Automount, Dev, Errno, FileSystem, Inode, MountFlags, MountNs, OpenChecks};
+
+/// A directory that awaits visitors, or in which each name does.
+struct Place {
+    inode: Arc<dyn Inode>,
+    is_shelf: bool,
+    names: Mutex<BTreeMap<Vec<u8>, Arc<Place>>>,
+}
+
+impl Place {
+    fn new(inode: Arc<dyn Inode>, is_shelf: bool) -> Arc<Place> {
+        Arc::new(Place {
+            inode,
+            is_shelf,
+            names: Mutex::default(),
+        })
+    }
+}
+
+impl Inode for Place {
+    fn metadata(&self) -> Metadata {
+        self.inode.metadata()
+    }
+
+    fn setattr(&self, attr: &SetAttr) -> Result<()> {
+        self.inode.setattr(attr)
+    }
+
+    fn awaits_visitors(&self) -> bool {
+        !self.is_shelf
+    }
+
+    fn lookup(&self, name: &[u8]) -> Result<Arc<dyn Inode>> {
+        let names = self.names.lock().unwrap();
+        Ok(names.get(name).ok_or(Errno::ENOENT)?.clone())
+    }
+
+    fn create(&self, name: &[u8], node: NewNode<'_>) -> Result<Arc<dyn Inode>> {
+        let made = Place::new(self.inode.create(name, node)?, false);
+        let mut names = self.names.lock().unwrap();
+        names.insert(name.to_vec(), made.clone());
+        Ok(made)
+    }
+
+    fn rmdir(&self, name: &[u8]) -> Result<()> {
+        self.inode.rmdir(name)?;
+        self.names.lock().unwrap().remove(name);
+        Ok(())
+    }
+
+    fn readdir(&self, cookie: u64, emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> Result<()> {
+        self.inode.readdir(cookie, emit)
+    }
+}
 
 /// Mounts a tmpfs on its root for whoever asks, or does what it is told.
 struct Trigger {
-    under: Arc<Tmpfs>,
+    under: Arc<Place>,
+    names: NameLock,
+    dev: Dev,
     mounts: Arc<MountNs>,
     root: Mutex<Option<Path>>,
     inside: Arc<Tmpfs>,
@@ -25,13 +83,13 @@ struct Trigger {
 }
 
 impl Automount for Trigger {
-    fn arrive(&self, root: &Path, wants: bool) -> Result<bool> {
+    fn arrive(&self, root: &Path, wants: bool) -> Result<Way> {
         self.arrived.fetch_add(1, Ordering::Relaxed);
         if root.is_covered() {
-            return Ok(false);
+            return Ok(Way::In);
         }
         if !wants {
-            return Ok(true);
+            return Ok(Way::On);
         }
         self.asked.fetch_add(1, Ordering::Relaxed);
         if let Some(err) = *self.fails.lock().unwrap() {
@@ -42,21 +100,21 @@ impl Automount for Trigger {
             self.mounts
                 .mount(&root, self.inside.clone(), MountFlags::default())?;
         }
-        Ok(false)
+        Ok(Way::In)
     }
 }
 
 impl FileSystem for Trigger {
     fn root(&self) -> Arc<dyn Inode> {
-        self.under.root()
+        self.under.clone()
     }
 
     fn name_lock(&self) -> Option<&NameLock> {
-        self.under.name_lock()
+        Some(&self.names)
     }
 
     fn dev(&self) -> Dev {
-        self.under.dev()
+        self.dev
     }
 
     fn name(&self) -> &'static str {
@@ -103,7 +161,9 @@ fn waiting() -> (World, Arc<Trigger>) {
     world.mounts.unmount(top, false).unwrap();
 
     let trigger = Arc::new(Trigger {
-        under: world.tmpfs(2),
+        under: Place::new(world.tmpfs(2).root(), false),
+        names: NameLock::new(),
+        dev: Dev::new(0, 2),
         mounts: world.mounts.clone(),
         root: Mutex::default(),
         inside,
@@ -304,4 +364,180 @@ fn a_copy_of_the_namespace_asks_and_uses_too() {
     assert!(root.is_used_above());
     drop(inside);
     assert!(!root.is_used_above());
+}
+
+/// Makes each name that is missing in its root, and mounts an empty tmpfs
+/// there for whoever wants one.
+struct Shelf {
+    root: Arc<Place>,
+    names: NameLock,
+    mounts: Arc<MountNs>,
+    /// Says "back" the first time that somebody comes to a name.
+    turns_back: AtomicBool,
+    makes_nothing: AtomicBool,
+    missed: AtomicUsize,
+    asked: AtomicUsize,
+}
+
+impl Automount for Shelf {
+    fn arrive(&self, place: &Path, wants: bool) -> Result<Way> {
+        if self.turns_back.swap(false, Ordering::Relaxed) {
+            self.root.rmdir(&place.name())?;
+            return Ok(Way::Back);
+        }
+        if place.is_covered() || !wants {
+            return Ok(Way::On);
+        }
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        let inside = Tmpfs::new(Dev::new(0, 9), Arc::new(Clock), 0o755);
+        self.mounts.mount(place, inside, MountFlags::default())?;
+        Ok(Way::In)
+    }
+
+    fn makes_names(&self, dir: &Path) -> bool {
+        dir.is_mount_root()
+    }
+
+    fn miss(&self, _: &Path, name: &[u8]) -> Result<()> {
+        self.missed.fetch_add(1, Ordering::Relaxed);
+        if self.makes_nothing.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let node = NewNode {
+            kind: NodeKind::Directory,
+            perm: 0o755,
+            uid: 0,
+            gid: 0,
+            acls: Acls::default(),
+        };
+        self.root.create(name, node).map(drop)
+    }
+}
+
+struct Clock;
+
+impl Host for Clock {
+    fn now(&self) -> Timespec {
+        Timespec::default()
+    }
+}
+
+impl FileSystem for Shelf {
+    fn root(&self) -> Arc<dyn Inode> {
+        self.root.clone()
+    }
+
+    fn name_lock(&self) -> Option<&NameLock> {
+        Some(&self.names)
+    }
+
+    fn dev(&self) -> Dev {
+        Dev::new(0, 8)
+    }
+
+    fn name(&self) -> &'static str {
+        "shelf"
+    }
+
+    fn automount(&self) -> Option<&dyn Automount> {
+        Some(self)
+    }
+}
+
+impl Shelf {
+    /// How many names were made, and how many mounts.
+    fn count(&self) -> (usize, usize) {
+        let [missed, asked] = [&self.missed, &self.asked].map(|it| it.load(Ordering::Relaxed));
+        (missed, asked)
+    }
+}
+
+/// A root with a shelf at `/shelf`.
+fn shelved() -> (World, Arc<Shelf>) {
+    let world = World::new();
+    world.mkdir("/shelf").unwrap();
+    let shelf = Arc::new(Shelf {
+        root: Place::new(world.tmpfs(8).root(), true),
+        names: NameLock::new(),
+        mounts: world.mounts.clone(),
+        turns_back: AtomicBool::new(false),
+        makes_nothing: AtomicBool::new(false),
+        missed: AtomicUsize::new(0),
+        asked: AtomicUsize::new(0),
+    });
+    let at = world.lookup("/shelf").unwrap();
+    let mounts = &world.mounts;
+    mounts
+        .mount(&at, shelf.clone(), MountFlags::default())
+        .unwrap();
+    (world, shelf)
+}
+
+#[test]
+fn a_missing_name_is_made_for_who_looks() {
+    let (world, shelf) = shelved();
+    world.stat("/shelf").unwrap();
+    assert_eq!(shelf.count(), (0, 0));
+    world.lstat("/shelf/one").unwrap();
+    assert_eq!(shelf.count(), (1, 0));
+    world.stat("/shelf/one").unwrap();
+    assert_eq!(shelf.count(), (1, 0));
+    world.open("/shelf/one", RDONLY, 0).unwrap();
+    assert_eq!(shelf.count(), (1, 1));
+    world.write_file("/shelf/two/file", b"inside");
+    assert_eq!(shelf.count(), (2, 2));
+    // Nothing is made below, nor in what is mounted.
+    assert_eq!(world.stat("/shelf/two/none").err(), Some(Errno::ENOENT));
+    assert_eq!(world.stat("/none").err(), Some(Errno::ENOENT));
+    assert_eq!(shelf.count(), (2, 2));
+}
+
+#[test]
+fn who_makes_a_name_does_not_have_it_made() {
+    let (world, shelf) = shelved();
+    world.mkdir("/shelf/one").unwrap();
+    assert_eq!(world.rmdir("/shelf/two").err(), Some(Errno::ENOENT));
+    let _ = world.open("/shelf/three", CREAT | WRONLY, 0o644);
+    assert_eq!(shelf.count(), (0, 0));
+    // What is there is visited.
+    let opened = world.open("/shelf/one", CREAT | WRONLY, 0o644);
+    assert_eq!(opened.err(), Some(Errno::EISDIR));
+    assert_eq!(shelf.count(), (0, 1));
+}
+
+#[test]
+fn a_name_that_went_is_looked_up_again() {
+    let (world, shelf) = shelved();
+    world.mkdir("/shelf/one").unwrap();
+    shelf.turns_back.store(true, Ordering::Relaxed);
+    world.open("/shelf/one", RDONLY, 0).unwrap();
+    assert_eq!(shelf.count(), (1, 1));
+}
+
+#[test]
+fn a_name_that_never_comes_ends_like_a_ring_of_links() {
+    let (world, shelf) = shelved();
+    shelf.makes_nothing.store(true, Ordering::Relaxed);
+    assert_eq!(world.stat("/shelf/one").err(), Some(Errno::ELOOP));
+    assert_eq!(shelf.count(), (41, 0));
+}
+
+#[test]
+fn rules_that_keep_a_walk_on_its_mount_make_no_name() {
+    let (world, shelf) = shelved();
+    let dir = world.open("/shelf", RDONLY, 0).unwrap();
+    let checks = OpenChecks {
+        resolve: RESOLVE_NO_XDEV,
+        ..OpenChecks::default()
+    };
+    let caller = world.caller();
+    let open = |name: &[u8]| world.vfs.open_within(&caller, dir, name, RDONLY, 0, checks);
+    assert_eq!(open(b"one").err(), Some(Errno::EXDEV));
+    world.mkdir("/shelf/one").unwrap();
+    assert_eq!(open(b"one").err(), Some(Errno::EXDEV));
+    assert_eq!(shelf.count(), (0, 0));
+
+    let (world, _trigger) = waiting();
+    let missing = open_within(&world, "/none", RESOLVE_NO_XDEV);
+    assert_eq!(missing.err(), Some(Errno::ENOENT));
 }

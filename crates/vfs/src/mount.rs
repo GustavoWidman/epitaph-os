@@ -410,11 +410,6 @@ impl Mount {
         if !Arc::ptr_eq(&root, &fs.root) {
             fs.show_part(&root);
         }
-        // Has walks look here for a mount, and so ask for one, at no cost to
-        // those that never come by.
-        if fs.automount().is_some() && !root.may_be_mountpoint() {
-            root.count_mount(true);
-        }
         Arc::new(Mount {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             fs,

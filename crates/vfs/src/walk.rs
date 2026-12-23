@@ -10,7 +10,7 @@ use abi::resolve::*;
 use crate::names::{self, Goal, Reached, Rest};
 use crate::path::{FsContext, Path};
 use crate::{
-    shared_dirs, Access, Cred, Errno, FileType, MountFlags, Result, MAX_SYMLINKS, NAME_MAX,
+    shared_dirs, Access, Cred, Errno, FileType, MountFlags, Result, Way, MAX_SYMLINKS, NAME_MAX,
     PATH_MAX,
 };
 
@@ -160,6 +160,9 @@ impl Role {
 pub(crate) enum Visit {
     /// Has it mounted, and goes there.
     Ask,
+    /// The same, for a name that is made if it is missing: nobody else is to
+    /// make it.
+    Make,
     /// Goes on to what is mounted, once none comes or goes.
     Look,
     /// Goes on to what is mounted, without waiting: for a name that is about
@@ -266,36 +269,63 @@ impl<'a> Walk<'a> {
     #[inline]
     fn enter(&self, path: Path, visit: Visit) -> Result<Path> {
         match path.dentry.may_be_mountpoint() {
-            true => self.descend(path, visit),
+            true => self.descend(path, visit)?.ok_or(Errno::ENOENT),
             false => Ok(path),
         }
     }
 
+    /// The same where there may be a mount. `None` if the name of a place is
+    /// to be looked up again.
     #[inline(never)]
-    fn descend(&self, mut path: Path, visit: Visit) -> Result<Path> {
+    fn descend(&self, mut path: Path, visit: Visit) -> Result<Option<Path>> {
         loop {
-            let stays = visit == Visit::Pass || self.arrive(&path, visit)?;
+            let way = match visit {
+                Visit::Pass => Way::On,
+                _ => self.arrive(&path, visit)?,
+            };
+            if way == Way::Back {
+                self.count_question()?;
+                return Ok(None);
+            }
             path = match path.covering() {
                 Some(mount) => mount.root_path(),
-                None if stays => return Ok(path),
+                None if way == Way::On => return Ok(Some(path)),
                 None => {
-                    self.asked.set(self.asked.get() + 1);
-                    self.check_links()?;
+                    self.count_question()?;
                     continue;
                 }
             };
         }
     }
 
-    /// Whether the walk stays at `path` if nothing is mounted there. At the
-    /// root of a mount that waits for a visitor, it is one.
-    fn arrive(&self, path: &Path, visit: Visit) -> Result<bool> {
-        match path.mount.fs.automount() {
-            Some(_) if !path.is_mount_root() => Ok(true),
+    /// Which way the walk goes from `path`, where something may be mounted
+    /// for it.
+    fn arrive(&self, path: &Path, visit: Visit) -> Result<Way> {
+        let automount = path.mount.fs.automount();
+        match automount.filter(|_| path.inode().awaits_visitors()) {
             Some(_) if self.rules & RESOLVE_NO_XDEV != 0 => Err(Errno::EXDEV),
-            Some(automount) => automount.arrive(path, visit == Visit::Ask),
-            None => Ok(true),
+            Some(automount) => automount.arrive(path, visit != Visit::Look),
+            None => Ok(Way::On),
         }
+    }
+
+    /// Has entry `name` of `dir` made where the filesystem does that for who
+    /// comes. `ENOENT` where it does not.
+    #[cold]
+    fn miss(&self, dir: &Path, name: &[u8]) -> Result<()> {
+        let automount = dir.mount.fs.automount();
+        match automount.filter(|automount| automount.makes_names(dir)) {
+            Some(_) if self.rules & RESOLVE_NO_XDEV != 0 => return Err(Errno::EXDEV),
+            Some(automount) => automount.miss(dir, name)?,
+            None => return Err(Errno::ENOENT),
+        }
+        self.count_question()
+    }
+
+    /// The walk had something mounted.
+    fn count_question(&self) -> Result<()> {
+        self.asked.set(self.asked.get() + 1);
+        self.check_links()
     }
 
     fn check_links(&self) -> Result<()> {
@@ -545,14 +575,26 @@ impl<'a> Walk<'a> {
         match component {
             b"." => Ok(dir.clone()),
             b".." => self.up(dir, visit),
-            name => {
-                let dentry = names::lookup(&dir.dentry, name, || dir.dentry.lookup(name))?;
+            name => loop {
+                let found = names::lookup(&dir.dentry, name, || dir.dentry.lookup(name));
+                let dentry = match found {
+                    Err(Errno::ENOENT) if matches!(visit, Visit::Ask | Visit::Look) => {
+                        self.miss(dir, name)?;
+                        continue;
+                    }
+                    found => found?,
+                };
                 let child = Path {
                     mount: dir.mount.clone(),
                     dentry,
                 };
-                self.cross(dir, self.enter(child, visit)?)
-            }
+                if !child.dentry.may_be_mountpoint() {
+                    return Ok(child);
+                }
+                if let Some(child) = self.descend(child, visit)? {
+                    return self.cross(dir, child);
+                }
+            },
         }
     }
 
