@@ -371,12 +371,13 @@ fn reclass(task: &Arc<Task>, new: Scheduling, lent: Rank) {
         if task.cpu() != cpu.id {
             continue;
         }
-        let now = time::now();
+        let moment = sched.moment();
+        let now = moment.now;
         let runs = ptr::eq(cpu.current.load(Ordering::Relaxed), Arc::as_ptr(task));
         let mut queued = None;
         let mut starving = Starving::default();
         if runs {
-            sched.charge(task, now);
+            sched.charge(task, moment);
             starving = sched.leave(task);
         } else if task.state() == State::Runnable {
             queued = sched.remove(task);

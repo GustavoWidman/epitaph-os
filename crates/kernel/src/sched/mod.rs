@@ -56,7 +56,7 @@ pub use wait::WaitQueue;
 
 use ::{
     cgroup::cpu::RunQueue,
-    sched::{Policy, Rank},
+    sched::{Policy, Rank, Stolen},
 };
 
 use crate::{
@@ -118,6 +118,8 @@ pub(crate) struct CpuSched {
     times: cputime::CpuTimes,
     /// Nanoseconds of interrupts that `times` leaves out.
     served: u64,
+    /// What the host took that nobody is charged for.
+    stolen: Stolen,
     /// The tasks asleep that wait for a disk and went to sleep here.
     disk_waits: u32,
     /// The waits that ended on this CPU: nanoseconds and number.
@@ -152,6 +154,7 @@ impl CpuSched {
             switched_at: Instant::from_nanos(0),
             times: cputime::CpuTimes::ZERO,
             served: 0,
+            stolen: Stolen::NONE,
             disk_waits: 0,
             waited: 0,
             arrivals: 0,
@@ -530,7 +533,7 @@ fn rouse_locked(task: &Arc<Task>) -> bool {
             if waited {
                 // SAFETY: the current task stays the CPU's until it switches,
                 // for which it needs the lock of this.
-                sched.disk_answered(unsafe { &*current }, now);
+                sched.disk_answered(unsafe { &*current });
             }
             pressure::dequeued(home, task, now);
         }
@@ -572,7 +575,8 @@ fn waiting(cpu: &PerCpu) -> usize {
 /// know: it is idle, or is to switch to the task sooner than its timer comes.
 fn enqueue(cpu: &PerCpu, task: Arc<Task>) {
     let mut sched = cpu.sched.lock();
-    let now = time::now();
+    let moment = sched.moment();
+    let now = moment.now;
     task.set_cpu(cpu.id);
     task.set_state(State::Runnable);
     task.queued.wait(now);
@@ -598,7 +602,7 @@ fn enqueue(cpu: &PerCpu, task: Arc<Task>) {
         was_empty
     } else if rank == Rank::ORDINARY && running == Rank::ORDINARY {
         let ends = sched.slice_end.filter(|_| !was_empty);
-        let switches = sched.meet_equal(cpu, task, now);
+        let switches = sched.meet_equal(cpu, task, moment);
         switches || sched.slice_end != ends && sched.slice_end < Some(sched.armed)
     } else {
         sched.add(task);
@@ -624,18 +628,18 @@ impl CpuSched {
     /// Queues the ordinary `task` on `cpu`, whose state this is and which runs
     /// another one. If `task` is further behind, it goes first, though not
     /// before the other has run for a while. Reports whether it goes first at
-    /// once. The caller took the time `now` under the lock.
-    fn meet_equal(&mut self, cpu: &PerCpu, task: Arc<Task>, now: Instant) -> bool {
+    /// once. The caller took the `moment` under the lock.
+    fn meet_equal(&mut self, cpu: &PerCpu, task: Arc<Task>, moment: stolen_time::Moment) -> bool {
         // SAFETY: the current task stays the CPU's until it switches, for
         // which it needs the lock of this.
         let current = unsafe { &*cpu.current.load(Ordering::Relaxed) };
         let waits = task.scheduling().policy == Policy::Batch;
-        self.charge(current, now);
+        self.charge(current, moment);
         if !self.add_next_to(current, task) || waits {
             return false;
         }
         let due = self.began + GUARD;
-        if due <= now {
+        if due <= moment.now {
             cpu.ask_to_switch();
             return true;
         }
@@ -825,9 +829,11 @@ pub(crate) fn on_timer_interrupt(user: bool) {
     let mut sched = cpu.sched.lock();
     // SAFETY: the current task stays this CPU's until it switches.
     let current = unsafe { &*cpu.current.load(Ordering::Relaxed) };
-    let ticked = sched.tick(current, now, user);
+    let moment = sched.moment();
+    let now = moment.now;
+    let ticked = sched.tick(current, moment, user);
     if current.is_placed() {
-        sched.charge(current, now);
+        sched.charge(current, moment);
         sched.ration(cpu, current, now);
     }
     // A slice that ends while nothing waits ends once something does.
@@ -952,8 +958,9 @@ fn switch(yields: bool) {
     // The CPU's reference to the current task moves to the queue (if it
     // stays runnable) and to `previous`.
     let prev = unsafe { Arc::from_raw(prev) };
-    let now = time::now();
-    sched.charge(&prev, now);
+    let moment = sched.moment();
+    let now = moment.now;
+    sched.charge(&prev, moment);
     if prev_state == State::Running && !prev_idle {
         prev.set_state(State::Runnable);
         if stays {
