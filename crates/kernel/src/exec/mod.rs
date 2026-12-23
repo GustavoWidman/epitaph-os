@@ -10,9 +10,12 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
 use abi::{Errno, Personality};
 
-use crate::mm::{
-    user::{layout::Layout, AddressSpace, MemoryObject, Placement},
-    VirtAddr,
+use crate::{
+    cgroup::memory,
+    mm::{
+        user::{layout::Layout, AddressSpace, MemoryObject, Placement},
+        VirtAddr,
+    },
 };
 
 pub use self::{elf::build_id, strings::Strings};
@@ -143,7 +146,7 @@ pub fn load(
         Some(_) => args.layout.below_translator(),
         None => args.layout,
     };
-    let mut address_space = AddressSpace::with_layout(layout)?;
+    let mut address_space = memory::patiently(|| AddressSpace::with_layout(layout))?;
     let mut load = |file: &dyn ExecFile, path: &[u8], role| {
         elf::load(&mut address_space, file, path, personality, role)
     };

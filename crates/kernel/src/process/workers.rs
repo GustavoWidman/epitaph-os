@@ -419,7 +419,8 @@ fn start_thread(
         end();
         sched::exit as sched::Next
     };
-    let task = sched::new_user_task("worker", thread, cpus, body).ok()?;
+    let stack = sched::user_stack().ok()?;
+    let task = sched::new_user_task("worker", stack, thread, cpus, body);
     process.add_helper(&task);
     sched::wake(&task);
     Some(task)

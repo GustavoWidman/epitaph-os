@@ -17,6 +17,7 @@ use super::{
 };
 use crate::{
     arch::{CurrentArch, TrapFrame, User, UserFrame},
+    cgroup::memory,
     mm::VirtAddr,
     namespace::{self, PidNs},
     pidfd::{self, PidFd},
@@ -183,13 +184,13 @@ pub fn clone(frame: &mut TrapFrame, mut args: CloneArgs) -> Result<Pid, Errno> {
     let mm = if args.has(CloneFlags::CLONE_VM) {
         mm
     } else {
-        mm.fork()?
+        memory::patiently(|| mm.fork())?
     };
     let files = thread.files();
     let files = if args.has(CloneFlags::CLONE_FILES) {
         files
     } else {
-        Arc::new(files.try_fork()?)
+        Arc::new(memory::patiently(|| files.try_fork())?)
     };
     let fs = thread.fs();
     let fs = if args.has(CloneFlags::CLONE_FS) {
@@ -209,6 +210,7 @@ pub fn clone(frame: &mut TrapFrame, mut args: CloneArgs) -> Result<Pid, Errno> {
         }
         false => namespaces,
     };
+    let stack = memory::patiently(|| sched::user_stack().map_err(|_| Errno::ENOMEM))?;
     let pid_ns = &namespaces.pids;
     if sibling && pid_ns != parent.pid_ns() {
         return Err(Errno::EINVAL);
@@ -345,10 +347,8 @@ pub fn clone(frame: &mut TrapFrame, mut args: CloneArgs) -> Result<Pid, Errno> {
         child_frame.set_sp(args.stack);
     }
 
-    let task = sched::new_user_task("user", child, current.task().affinity(), move || {
-        start_child(child_frame)
-    })
-    .map_err(|_| Errno::ENOMEM)?;
+    let cpus = current.task().affinity();
+    let task = sched::new_user_task("user", stack, child, cpus, move || start_child(child_frame));
 
     // Nothing fails from here on, so nobody finds a child that never runs.
     FORKS.fetch_add(1, Ordering::Relaxed);
