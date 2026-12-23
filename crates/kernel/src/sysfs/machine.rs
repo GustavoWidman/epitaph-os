@@ -59,6 +59,8 @@ const BUILTINS: &[&str] = &[
     "ebt_vlan",
     "evdev",
     "ext4",
+    "fou",
+    "fou6",
     "gre",
     "hid",
     "hid_generic",

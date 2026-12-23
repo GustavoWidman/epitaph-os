@@ -2,6 +2,8 @@
 //! lists the requests each family understands.
 
 mod ethtool;
+mod fou;
+
 use abi::{Errno, Pod, Taskstats};
 use cred::Capability;
 use net::netlink::{
@@ -84,6 +86,8 @@ fn family(writer: &mut Writer, header: Header, id: &u16) -> bool {
         )
     } else if *id == ethtool::ID {
         (ethtool::NAME, ethtool::VERSION, 0, 0, CAN_DO)
+    } else if *id == fou::ID {
+        (fou::NAME, fou::VERSION, fou::LAST_ATTRIBUTE, 0, CAN_DO)
     } else {
         let flags = CAN_DO | CAN_DUMP;
         (NAME, VERSION, LAST_ATTRIBUTE, GET_FAMILY, flags)
@@ -99,19 +103,21 @@ fn family(writer: &mut Writer, header: Header, id: &u16) -> bool {
         out.u32(HEADER_SIZE, 0);
         out.u32(MOST_ATTRIBUTES, max);
         out.nested(OPERATIONS, |out| {
-            let commands = if *id == ethtool::ID {
-                &ethtool::COMMANDS[..]
-            } else {
-                core::slice::from_ref(&command)
+            let commands = match *id {
+                ethtool::ID => &ethtool::COMMANDS[..],
+                fou::ID => &fou::COMMANDS[..],
+                _ => core::slice::from_ref(&command),
             };
             for (index, &cmd) in commands.iter().enumerate() {
                 out.nested(index as u16 + 1, |out| {
                     out.u32(OPERATION_ID, cmd.into());
-                    let admin = *id == ethtool::ID && ethtool::changes(cmd);
-                    out.u32(
-                        OPERATION_FLAGS,
-                        if admin { flags | UNS_ADMIN_PERM } else { flags },
-                    );
+                    let more = match (*id, cmd) {
+                        (ethtool::ID, cmd) if ethtool::changes(cmd) => UNS_ADMIN_PERM,
+                        (fou::ID, fou::GET) => CAN_DUMP,
+                        (fou::ID, _) => ADMIN_ONLY,
+                        _ => 0,
+                    };
+                    out.u32(OPERATION_FLAGS, flags | more);
                 });
             }
         });
@@ -135,6 +141,9 @@ pub(super) fn request(
     if header.kind == ethtool::ID {
         return ethtool::request(net, asker, request);
     }
+    if header.kind == fou::ID {
+        return fou::request(net, asker, request);
+    }
     if header.kind == TASKSTATS {
         return taskstats(asker, request);
     }
@@ -155,7 +164,7 @@ pub(super) fn request(
     if dump {
         return Ok(Answer::Dump(Dump::new(
             reply,
-            alloc::vec![CONTROLLER, TASKSTATS, ethtool::ID],
+            alloc::vec![CONTROLLER, TASKSTATS, ethtool::ID, fou::ID],
             family,
         )));
     }
@@ -165,12 +174,21 @@ pub(super) fn request(
         (_, Some(NAME)) => CONTROLLER,
         (_, Some(TASK_NAME)) => TASKSTATS,
         (_, Some(ethtool::NAME)) => ethtool::ID,
-        (Some(id @ (CONTROLLER | TASKSTATS | ethtool::ID)), None) => id,
+        (_, Some(fou::NAME)) => fou::ID,
+        (Some(id @ (CONTROLLER | TASKSTATS | ethtool::ID | fou::ID)), None) => id,
         _ => return Err(Errno::ENOENT.into()),
     };
     let mut writer = Writer::new(usize::MAX);
     family(&mut writer, reply, &id);
     Ok(Answer::Reply(writer.into_bytes()))
+}
+
+/// Whether the one who asks, and the one who made the socket, may administer
+/// the network of the whole machine: `GENL_ADMIN_PERM`.
+fn is_admin(asker: &Asker) -> bool {
+    let opener = asker.rights.opener.as_ref();
+    process::capable(Capability::NetAdmin)
+        && opener.is_none_or(|opener| opener.capable(Capability::NetAdmin))
 }
 
 /// `TASKSTATS_CMD_GET` for one thread. There is no answer for a whole
@@ -184,9 +202,7 @@ fn taskstats(asker: &Asker, request: &Message) -> Result<Answer> {
     if body.command != GET_TASK {
         return Err(Errno::EOPNOTSUPP.into());
     }
-    let may_ask = process::capable(Capability::NetAdmin);
-    let opener = asker.rights.opener.as_ref();
-    if !may_ask || opener.is_some_and(|opener| !opener.capable(Capability::NetAdmin)) {
+    if !is_admin(asker) {
         return Err(Errno::EPERM.into());
     }
     let pid = Attributes::new(rest).u32(PID)?.ok_or(Errno::EOPNOTSUPP)?;

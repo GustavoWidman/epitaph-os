@@ -26,6 +26,7 @@ pub mod diag;
 pub mod errors;
 pub mod filter;
 pub mod forward;
+pub mod fou;
 pub mod icmp;
 pub mod mib;
 pub mod multicast;
@@ -778,6 +779,7 @@ pub struct Tables {
     pub raw: icmp::RawSockets,
     pub groups: multicast::Memberships,
     pub tunnels: outer::Tunnels,
+    pub fou: fou::Ports,
     pub range: ports::Range,
     pub unprivileged: ports::Unprivileged,
     pub settings: settings::Settings,
@@ -859,6 +861,7 @@ pub fn end_some(net: &Net) -> bool {
 pub fn end(net: &Net) {
     net.netfilter.end();
     net.inet.groups.end(net);
+    net.inet.fou.end();
 }
 
 /// The stack's clock.

@@ -27,6 +27,20 @@ pub trait Tunnel: Send + Sync {
     /// Takes a datagram, or several of one sender whose length
     /// `arrival.segment` says.
     fn receive(&self, message: Message);
+
+    /// Whether datagrams of IPv6 may come without a checksum.
+    fn takes_unsummed(&self) -> bool {
+        false
+    }
+}
+
+/// The datagrams that a socket takes: those to `local`, and only those from
+/// `remote` and by the interface `device` if it has them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bound {
+    pub local: SocketAddr,
+    pub remote: Option<SocketAddr>,
+    pub device: u32,
 }
 
 /// A socket bound to every address of `net`, which it does not keep going.
@@ -64,15 +78,51 @@ impl Socket {
         port: u16,
         tunnel: Arc<dyn Tunnel>,
     ) -> Result<Socket, Errno> {
+        let every = Bound {
+            local: SocketAddr::new(family.any(), port),
+            remote: None,
+            device: 0,
+        };
+        Socket::bind(net, family, every, tunnel)
+    }
+
+    /// The same for a part of what comes to the port: `EADDRNOTAVAIL` if the
+    /// address is none of the machine's, and what a route gives if there is
+    /// none to the peer.
+    pub fn bind(
+        net: &Net,
+        family: Family,
+        bound: Bound,
+        tunnel: Arc<dyn Tunnel>,
+    ) -> Result<Socket, Errno> {
         let socket = Arc::new_cyclic(|me| UdpSocket {
             tunnel: Some(tunnel),
             ..UdpSocket::bare(me, family, Owner::default(), net.clone())
         });
-        socket.state.lock().options.v6only = family == Family::V6;
-        socket.bind(SocketAddr::new(family.any(), port))?;
+        let own = bound.local.ip();
+        if !own.is_unspecified() && !net.is_local(own) {
+            return Err(Errno::EADDRNOTAVAIL);
+        }
+        {
+            let mut state = socket.state.lock();
+            state.options.v6only = family == Family::V6;
+            state.options.device = bound.device;
+        }
+        socket.bind(bound.local)?;
         let local = socket.state.lock().local;
-        let port = local.map_or(port, |local| local.port());
-        Ok(Socket { socket, port })
+        let port = local.map_or(bound.local.port(), |local| local.port());
+        let socket = Socket { socket, port };
+        if bound.remote.is_some() {
+            socket.socket.connect(bound.remote)?;
+        }
+        Ok(socket)
+    }
+
+    /// The address it takes datagrams for: of one with a peer, that of the
+    /// way there.
+    pub fn local(&self) -> IpAddr {
+        let local = self.socket.state.lock().local;
+        local.map_or(self.socket.family.any(), |local| local.ip())
     }
 
     pub fn port(&self) -> u16 {
