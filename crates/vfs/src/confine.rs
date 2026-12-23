@@ -13,7 +13,7 @@ use cred::Cred;
 use landlock::{Anchor, Domain, Fs, Moved, Object, Pin, Refer};
 use spin::Mutex;
 
-use crate::inotify::Identity;
+use crate::notify::Identity;
 use crate::path::Path;
 use crate::{AccessMode, Errno, FileType, Inode, RenameMode, Result};
 

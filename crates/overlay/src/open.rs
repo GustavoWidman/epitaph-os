@@ -6,7 +6,7 @@ use core::ops::Range;
 use abi::{FallocFlags, OpenFlags};
 use spin::Mutex;
 use vfs::{
-    ahead::Nearby, inotify::Identity, same_object, Access, Acl, AclKind, Arrival, Cached, Change,
+    ahead::Nearby, notify::Identity, same_object, Access, Acl, AclKind, Arrival, Cached, Change,
     Dev, DirectIo, FileType, FileUsage, Flow, Inode, Known, Metadata, Page, Refresh, Result,
     SetAttr, Shown, Tag, Told, Watcher, WriteAt,
 };

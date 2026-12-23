@@ -18,7 +18,7 @@ use cgroup::{Controllers, File, Id, ROOT};
 use cred::Cred;
 use spin::Once;
 use vfs::{
-    inotify, Dev, DirEntry, FileOps, FileSystem, FileType, FsStats, Handle, Inode, Metadata,
+    notify, Dev, DirEntry, FileOps, FileSystem, FileType, FsStats, Handle, Inode, Metadata,
     NameLock, NewNode, NodeKind, OpenFile, Path, PollEvents, PollHead, RenameMode, Result, SetAttr,
     Tag, Watcher, Xattrs, PAGE_SIZE,
 };
@@ -351,9 +351,9 @@ impl Dir {
             node.changes.fetch_add(1, Ordering::Release);
             node.head.notify(PollEvents::PRI | PollEvents::ERR);
         }
-        inotify::entry(self, WatchMask::IN_MODIFY, file.name().as_bytes());
+        notify::entry(self, WatchMask::IN_MODIFY, file.name().as_bytes());
         if let Some(node) = &node {
-            inotify::inode(&**node, WatchMask::IN_MODIFY);
+            notify::inode(&**node, WatchMask::IN_MODIFY);
         }
     }
 }

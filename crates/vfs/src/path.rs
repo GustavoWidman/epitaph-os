@@ -492,7 +492,7 @@ impl Path {
         }
     }
 
-    /// Tells the [`inotify`] watches on the file and on its directory that
+    /// Tells the [`notify`] watches on the file and on its directory that
     /// `event` happened to it.
     #[inline]
     pub fn tell(&self, event: WatchMask) {

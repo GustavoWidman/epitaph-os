@@ -43,6 +43,6 @@ impl Serial {
 pub struct Tag {
     pub serial: Serial,
     /// The events that watches on the object want, for
-    /// [`inotify`](crate::inotify) alone to change.
+    /// [`notify`](crate::notify) alone to change.
     pub(crate) wanted: AtomicU32,
 }

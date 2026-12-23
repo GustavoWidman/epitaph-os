@@ -24,7 +24,7 @@ use abi::{Errno, FallocFlags, OpenFlags, Personality};
 use cred::{Capability, Cred};
 use spin::Once;
 use vfs::{
-    ahead::Nearby, inotify::Identity, Access, Acl, AclKind, Arrival, Cached, Created, DirEntry,
+    ahead::Nearby, notify::Identity, Access, Acl, AclKind, Arrival, Cached, Created, DirEntry,
     DirectIo, FileType, FileUsage, Flow, Inode, Lock, LockRequest, Metadata, Page, PollEvents,
     PollHead, Refresh, SetAttr, Shown, Tag, Told, Watcher, WriteAt, PAGE_SIZE,
 };

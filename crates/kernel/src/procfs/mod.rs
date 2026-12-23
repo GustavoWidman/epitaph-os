@@ -44,7 +44,7 @@ use abi::{Errno, Timespec};
 use cred::{Capability, NsKind};
 use net::conf::Whose;
 use vfs::{
-    inotify::Identity, Access, Cred, Dev, DirEntry, FileOps, FileSystem, FileType, Inode, Metadata,
+    notify::Identity, Access, Cred, Dev, DirEntry, FileOps, FileSystem, FileType, Inode, Metadata,
     NameLock, NewNode, OpenFile, Path, PollEvents, PollHead, Result, SetAttr,
 };
 

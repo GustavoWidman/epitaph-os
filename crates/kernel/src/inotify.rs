@@ -1,12 +1,12 @@
 //! `inotify`: the descriptor through which a program reads what happened to
-//! the files it watches. The watches themselves are [`vfs::inotify`]'s.
+//! the files it watches. The watches themselves are [`vfs::notify`]'s.
 
 use alloc::{sync::Arc, vec::Vec};
 use core::{fmt, sync::atomic::Ordering};
 
 use abi::{Errno, Ioctl, WatchMask};
 use vfs::{
-    inotify::{Instance, LIMITS},
+    notify::{Instance, LIMITS},
     FileOps, OpenFile, Path, PollEvents, PollHead,
 };
 

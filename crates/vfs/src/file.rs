@@ -17,7 +17,7 @@ use spin::{Mutex, Once};
 use crate::cpus::{self, Apart};
 use crate::hooks::Hooks;
 use crate::inode::{holder_of, same_object};
-use crate::inotify;
+use crate::notify;
 use crate::path::{Path, STATX_ATTRS_KNOWN, STATX_BASIC_STATS, STATX_SIZE};
 use crate::position::Position;
 use crate::xattr::SocketXattrs;
@@ -188,7 +188,7 @@ pub trait FileOps: Send + Sync + Any {
         None
     }
 
-    /// Whether the [`inotify`](crate::inotify) watches on the file hear of
+    /// Whether the [`notify`](crate::notify) watches on the file hear of
     /// its opening, use and closing. Not for a file that stands for a new
     /// one at each opening, where they would tell one program of another.
     fn watched(&self) -> bool {
@@ -1093,7 +1093,7 @@ impl OpenFile {
         Ok(())
     }
 
-    /// Tells the [`inotify`](crate::inotify) watches that the file was
+    /// Tells the [`notify`](crate::notify) watches that the file was
     /// opened.
     pub(crate) fn opened(&self) {
         self.tell(WatchMask::IN_OPEN);
@@ -1120,7 +1120,7 @@ impl OpenFile {
 
     /// Records that a system call read `bytes` bytes through the description:
     /// in the file's access time, if its mount keeps them, and with the
-    /// [`inotify`](crate::inotify) watches, if it read any.
+    /// [`notify`](crate::notify) watches, if it read any.
     #[inline]
     pub fn accessed(&self, bytes: usize) {
         self.move_access_time();
@@ -1157,7 +1157,7 @@ impl OpenFile {
     /// Tells the watches on the file and on its directory of `event`.
     #[inline]
     fn tell(&self, event: WatchMask) {
-        if inotify::wanted(event) {
+        if notify::wanted(event) {
             if let Some(path) = self.watched_path() {
                 path.tell(event);
             }
@@ -1169,7 +1169,7 @@ impl OpenFile {
     /// directory may not know when somebody uses a device in it.
     #[inline]
     fn tell_use(&self, event: WatchMask) {
-        if !inotify::wanted(event) {
+        if !notify::wanted(event) {
             return;
         }
         match self.watched_path() {

@@ -19,7 +19,7 @@ use core::cell::Cell;
 use abi::{Errno, Timespec};
 use places::At;
 use vfs::{
-    inotify::Identity, Access, Dev, DirEntry, FileOps, FileSystem, FileType, Inode, Metadata,
+    notify::Identity, Access, Dev, DirEntry, FileOps, FileSystem, FileType, Inode, Metadata,
     NameLock, NewNode, NodeKind, OpenFile, PollEvents, RenameMode, Result, SetAttr, WriteAt,
 };
 

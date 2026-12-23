@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use abi::{OpenFlags, Timespec, WatchMask, AT_FDCWD};
 use vfs::{
-    inotify::{Identity, Instance},
+    notify::{Identity, Instance},
     Access, Acls, Created, Cred, Dev, DirEntry, Errno, FileSystem, FileType, FileUsage, Flow,
     Inode, Metadata, MountFlags, NameLock, NewNode, NodeKind, Refresh, Result, SetAttr, Shown,
     TimeSet, Whence, WriteAt,

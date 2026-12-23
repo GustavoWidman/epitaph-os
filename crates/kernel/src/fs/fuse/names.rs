@@ -22,7 +22,7 @@ use ::fuse::{
 };
 use abi::{Errno, OpenFlags};
 use cred::Capability;
-use vfs::{inotify, Created, Inode, NewNode, NodeKind, RenameMode, S_ISVTX};
+use vfs::{notify, Created, Inode, NewNode, NodeKind, RenameMode, S_ISVTX};
 
 use super::{
     connection::{Turn, Turns},
@@ -668,7 +668,7 @@ impl Node {
         node.forget_names();
         self.name_is_gone(name);
         if node.metadata().nlink == 0 {
-            inotify::forgotten(node);
+            notify::forgotten(node);
         }
         Ok(())
     }
