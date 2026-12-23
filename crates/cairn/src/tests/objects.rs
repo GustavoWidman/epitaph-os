@@ -1469,3 +1469,37 @@ fn a_record_has_an_inode_once_for_writes_of_the_same_time() -> Result<()> {
     assert_eq!(fs.inode(id)?.generation, generation);
     Ok(())
 }
+
+#[test]
+fn holes_are_the_blocks_without_a_place() -> Result<()> {
+    for seed in 0..40 {
+        let mut rng = Rng(seed + 1);
+        let mut fs = format_disk(Disk::default())?;
+        let id = fs.file(ROOT, b"x", b"inline")?;
+        assert_eq!(fs.next_hole(id, 0, 9)?, Some(0..9));
+        assert_eq!(fs.next_hole(id, 3, 3)?, None);
+        for _ in 0..12 {
+            fs.write(
+                id,
+                rng.below(60) * BLOCK,
+                &vec![1; (1 + rng.below(4)) * BLOCK],
+            )?;
+            fs.punch(id, rng.below(60) * BLOCK, rng.below(4) * BLOCK)?;
+        }
+        let (start, end) = (rng.below(30), 30 + rng.below(40));
+        let mut found = Vec::new();
+        let mut index = start;
+        while let Some(hole) = fs.next_hole(id, index, end)? {
+            assert!(!hole.is_empty() && hole.end <= end);
+            index = hole.end;
+            found.extend(hole);
+        }
+        let is_hole = |&index: &usize| {
+            let place = fs.place(id, index).unwrap();
+            matches!(place, Place::Hole(_) | Place::Inline(_))
+        };
+        let holes: Vec<usize> = (start..end).filter(is_hole).collect();
+        assert_eq!(found, holes, "seed {seed}");
+    }
+    Ok(())
+}
