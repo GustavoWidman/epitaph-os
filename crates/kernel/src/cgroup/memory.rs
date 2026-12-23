@@ -1915,6 +1915,18 @@ fn standing(process: &Process, now: Instant) -> Standing {
     }
 }
 
+/// `/proc/sys/vm/panic_on_oom`: 1 has the machine panic rather than end a
+/// process when it is out of memory, and 2 also when a group is at its limit.
+pub static PANIC: AtomicU32 = AtomicU32::new(0);
+
+fn panic_if_asked(short: Short) {
+    match (PANIC.load(Ordering::Relaxed), short) {
+        (0, _) | (1, Short::Group(_)) => {}
+        (1, Short::Machine) => panic!("Out of memory: system-wide panic_on_oom is enabled"),
+        _ => panic!("Out of memory: compulsory panic_on_oom is enabled"),
+    }
+}
+
 /// Ends the process of `short` whose end frees the most, and with it the
 /// group that says it ends as a whole. Waits for nothing, and ends nobody
 /// while the memory of another is on its way back, or once there is room for
@@ -1944,6 +1956,7 @@ fn end_one(short: Short, pages: u64) -> Room {
         .filter(|(standing, process)| *standing != Standing::Lost && may_end(process));
     let scored = candidates.filter_map(|one| Some((badness(&one.1, total)?, one)));
     let Some((_, (standing, victim))) = scored.max_by_key(|&(score, _)| score) else {
+        panic_if_asked(short);
         short.count(Event::Out);
         return Room::Never;
     };
@@ -1957,6 +1970,7 @@ fn end_one(short: Short, pages: u64) -> Room {
     if short.excess(pages) == 0 {
         return Room::Made;
     }
+    panic_if_asked(short);
     short.count(Event::Out);
     let (path, whole) = with_tree(|tree| {
         let of = victim.membership().group();
