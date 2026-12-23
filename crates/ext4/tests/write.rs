@@ -4,8 +4,10 @@
 
 mod rw;
 
+use std::slice::from_ref;
+
 use ext4::{
-    Error, Filesystem, NewNode, NodeKind, Rename, Xattr, XattrSet, CHANGEABLE_FLAGS,
+    Error, Filesystem, NewNode, NodeKind, Rename, Run, Xattr, XattrSet, CHANGEABLE_FLAGS,
     FILE_BLOCKS_MAX,
 };
 use rw::churn::{churn, churn_dirs};
@@ -1099,4 +1101,57 @@ fn a_file_with_the_last_block_can_be_read_and_removed() {
         fs.unmount().unwrap();
         assert_clean(&dev.bytes());
     }
+}
+
+/// Where the blocks `first..first + count` of file `ino` are, as the inode
+/// alone tells.
+fn in_place(rig: &Rig, ino: u32, first: u64, count: u64) -> Option<Vec<Run>> {
+    let inode = rig.fs.inode(ino).unwrap();
+    let range = first..first + count;
+    inode.written_runs(from_ref(&range), &rig.fs.data_blocks())
+}
+
+/// What the inode alone says of blocks that hold data is what a writeback gets
+/// that takes the filesystem to change it.
+#[test]
+fn blocks_that_hold_data_are_found_without_a_change() {
+    let mut rig = Rig::mount(ext4_image(32 * MIB, &[]));
+    let ino = rig.create(ROOT, b"f", NodeKind::Regular).unwrap();
+    const BLOCK: u64 = 4096;
+    rig.write(ino, 0, &rw::pattern(1, 8 * BLOCK as usize))
+        .unwrap();
+    rig.write(ino, 12 * BLOCK, &rw::pattern(2, 4 * BLOCK as usize))
+        .unwrap();
+    let ranges = [1..3, 5..8, 13..16];
+    let given = rig.fs.allocate_ranges(ino, &ranges, 0).unwrap();
+    assert!(given.iter().all(|run| !run.unwritten && !run.fresh));
+    let inode = rig.fs.inode(ino).unwrap();
+    let alone = inode.written_runs(&ranges, &rig.fs.data_blocks());
+    assert_eq!(alone, Some(given));
+
+    // A hole, one at the end of data, and one after the last block.
+    for (first, count) in [(9, 1), (7, 2), (15, 2), (40, 1)] {
+        assert_eq!(in_place(&rig, ino, first, count), None, "{first}");
+    }
+    // Blocks that read as zeros until their data is there.
+    rig.fs.allocate_unwritten(ino, 8, 4).unwrap();
+    assert_eq!(in_place(&rig, ino, 8, 1), None);
+    assert_eq!(in_place(&rig, ino, 6, 4), None);
+    assert!(in_place(&rig, ino, 6, 2).is_some());
+    // Damage that leads out of the filesystem is not followed.
+    let inode = rig.fs.inode(ino).unwrap();
+    assert_eq!(inode.written_runs(from_ref(&(1..2)), &(1..2)), None);
+}
+
+/// The inode has no room for the whole map of a file in many pieces.
+#[test]
+fn the_inode_does_not_know_the_blocks_of_a_file_in_many_pieces() {
+    let mut rig = Rig::mount(ext4_image(32 * MIB, &[]));
+    let ino = rig.create(ROOT, b"f", NodeKind::Regular).unwrap();
+    for piece in 0..5u64 {
+        assert_eq!(in_place(&rig, ino, 0, 1).is_some(), piece > 0);
+        rig.write(ino, piece * 2 * 4096, &rw::pattern(piece as u32, 4096))
+            .unwrap();
+    }
+    assert_eq!(in_place(&rig, ino, 0, 1), None);
 }

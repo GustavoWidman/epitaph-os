@@ -328,7 +328,7 @@ fn ext4_time(time: Timespec) -> ext4::Time {
 /// read guard.
 mod mounted {
     use core::ops::{Deref, DerefMut};
-    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     use ext4::Filesystem;
 
@@ -345,6 +345,7 @@ mod mounted {
         limit: AtomicUsize,
         /// The last durable transaction, as [`sequence_value`] stores it.
         committed: AtomicU64,
+        takes_changes: AtomicBool,
     }
 
     /// The available count and whether a commit can return blocks must
@@ -377,6 +378,7 @@ mod mounted {
                 pending: AtomicUsize::new(fs.pending_blocks()),
                 limit: AtomicUsize::new(fs.transaction_limit()),
                 committed: AtomicU64::new(sequence_value(fs.committed_sequence())),
+                takes_changes: AtomicBool::new(fs.takes_changes()),
                 fs: RwLock::new(fs),
             }
         }
@@ -402,6 +404,11 @@ mod mounted {
         pub(super) fn has_committed(&self, sequence: u32) -> bool {
             let committed = sequence_of(self.committed.load(Ordering::Acquire));
             committed.is_some_and(|committed| !after(sequence, committed))
+        }
+
+        /// See [`Filesystem::takes_changes`].
+        pub(super) fn takes_changes(&self) -> bool {
+            self.takes_changes.load(Ordering::Acquire)
         }
 
         /// Whether the transaction is as large as it may get.
@@ -462,6 +469,9 @@ mod mounted {
             self.mounted
                 .committed
                 .store(sequence_value(self.committed_sequence()), Ordering::Release);
+            self.mounted
+                .takes_changes
+                .store(self.takes_changes(), Ordering::Release);
         }
     }
 }
@@ -471,6 +481,8 @@ struct Shared {
     block_size: u64,
     /// Whether inodes keep more than the seconds of their times.
     nanoseconds: bool,
+    /// Where files may have their data.
+    data_blocks: Range<u64>,
     fs: mounted::Mounted,
     device: Arc<BlockDevice>,
     name_lock: NameLock,
@@ -2043,6 +2055,7 @@ fn start(
     let shared = Arc::new(Shared {
         block_size: u64::from(fs.block_size()),
         nanoseconds: fs.has_nanoseconds(),
+        data_blocks: fs.data_blocks(),
         fs: mounted::Mounted::new(fs),
         device: claim.device.clone(),
         name_lock: NameLock::new(),
@@ -3787,10 +3800,32 @@ impl Node {
         Ok(())
     }
 
+    /// Where the blocks of `ranges` are if all of them hold data, so new data
+    /// can take its place and the filesystem stays as it is. Nobody who changes
+    /// it is waited for. That needs the whole map in the inode; `None` for a
+    /// larger one. The caller keeps others from freeing the blocks, by
+    /// `writeback` or `io`.
+    fn written_blocks(&self, ranges: &[Range<u64>]) -> Option<Vec<ext4::Run>> {
+        let shared = &self.shared;
+        let is_promised = || {
+            let delayed = self.delayed.lock();
+            let mut each = ranges.iter();
+            each.any(|range| delayed.runs(range.clone()).next().is_some())
+        };
+        if !shared.fs.takes_changes() || is_promised() {
+            return None;
+        }
+        self.raw().written_runs(ranges, &shared.data_blocks)
+    }
+
     /// Where the blocks of `ranges` are, their holes given new ones, which
     /// read as zeros until they are marked written. Their delayed pages need
-    /// none any more.
+    /// none any more. The caller keeps others from freeing the blocks, as for
+    /// [`Node::written_blocks`].
     fn give_blocks(&self, ranges: &[Range<u64>]) -> Result<Vec<ext4::Run>, Errno> {
+        if let Some(runs) = self.written_blocks(ranges) {
+            return Ok(runs);
+        }
         self.shared.change(|fs| {
             let runs = fs.allocate_ranges(self.ino, ranges, 0);
             // The blocks it got before it failed are the file's too.
@@ -3865,14 +3900,16 @@ impl Node {
     /// has more extents than fit there may have them all the same.
     fn has_blocks(&self, range: Range<u64>) -> bool {
         let raw = self.raw.lock();
+        let Some(extents) = raw.extents(&self.shared.data_blocks) else {
+            return false;
+        };
         let mut at = range.start;
-        while at < range.end {
-            let Some(run) = raw.extent_at(at) else {
-                return false;
-            };
-            at = run.logical + run.len;
+        for run in extents.filter(|run| run.logical + run.len > range.start) {
+            if run.logical <= at {
+                at = run.logical + run.len;
+            }
         }
-        true
+        at >= range.end
     }
 
     /// The runs of `range` that no block is mapped to.
