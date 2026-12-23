@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use super::cputime::compute;
 use super::identity::must;
+use super::namespaces::{mount, umount};
 use super::raw::{at, call, text, Sys, EBUSY};
 use super::supervise::{close, end_with_parent, poll, until, PATIENCE, POLLPRI};
 use super::{cpu, fail, sys};
@@ -199,6 +200,20 @@ pub fn hog(group: &Group, pinned: bool) -> sys::Pid {
     });
     cpu::set_affinity(&cpus).unwrap_or_else(|err| fail(format!("the CPUs again: {err}")));
     hog
+}
+
+/// Has Linux go by the weight of a group alone. Since 7.3 it gives a group its
+/// weight once for each CPU that its tasks could keep busy, and may count two
+/// busy tasks as one for as long as they run.
+pub fn weigh_alone() {
+    let dir = "/tmp/debugfs";
+    must(fs::create_dir_all(dir), dir);
+    must(mount("debugfs", dir, "debugfs", 0), "a mount of debugfs");
+    let mode = format!("{dir}/sched/cgroup_mode");
+    if fs::exists(&mode).unwrap_or(false) {
+        must(fs::write(&mode, "smp"), "the mode of the weights");
+    }
+    must(umount(dir, 0), "the end of debugfs");
 }
 
 /// What each group used within `time`.
