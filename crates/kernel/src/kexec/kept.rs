@@ -133,7 +133,8 @@ fn goes_on_in(run: &Run, next: &Run) -> bool {
         && (!has_frames(run) || run.frame + count == next.frame)
 }
 
-fn has_frames(run: &Run) -> bool {
+/// Whether `run` is no guard.
+pub fn has_frames(run: &Run) -> bool {
     !run.marks.contains(RunMarks::GUARD)
 }
 

@@ -8,7 +8,7 @@ use core::{
 use abi::Errno;
 use vfs::{ahead::Nearby, Serial};
 
-use super::Fault;
+use super::{arrive::KeptPages, Fault};
 use crate::{
     cgroup::memory::{self, Charge, Kind},
     mm::{
@@ -103,6 +103,11 @@ pub trait MemoryObject: Send + Sync {
 
     /// The file whose pages these are.
     fn file(&self) -> Option<&vfs::Path> {
+        None
+    }
+
+    /// The pages, if the last kernel left them.
+    fn kept(&self) -> Option<&KeptPages> {
         None
     }
 
