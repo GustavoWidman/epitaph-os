@@ -1162,6 +1162,13 @@ impl CairnFs {
         self.shared.save_if(|| true)
     }
 
+    /// Takes a checkpoint with the volume, as a change does that finds no room
+    /// or fills the log.
+    pub(crate) fn take_checkpoint_in_a_change(&self) -> Result<(), Errno> {
+        let mut volume = self.shared.to_change()?;
+        volume.checkpoint().map_err(report)
+    }
+
     /// Writes all files back, without a flush of the disk.
     pub(crate) fn write_back(&self) -> Result<(), Errno> {
         self.shared.write_back_all()

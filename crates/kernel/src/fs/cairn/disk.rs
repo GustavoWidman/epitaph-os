@@ -368,6 +368,11 @@ impl Device for Disk {
         let _ = self.0.finish_discards();
     }
 
+    /// The caller has the volume, so the thread it waits for must get through
+    /// without that and all else that the caller may hold. It only needs the
+    /// disk and memory. An allocation that finds none runs
+    /// `caches::reclaim_at_once`, which passes over whatever is locked and
+    /// writes nothing back.
     fn wait_until(&mut self, is_over: &dyn Fn() -> bool) {
         self.0.saving.wait_until(|| is_over().then_some(()));
     }
