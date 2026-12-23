@@ -384,6 +384,33 @@ fn the_newest_copy_of_an_inode_stays() {
     }
 }
 
+/// A look at a copy finds what became of the file since it was read: that it
+/// has other links, that it is gone, or that its number is another file's.
+#[test]
+fn a_copy_is_brought_up_to_date() {
+    let mut fs = mount(&image());
+    let file = make(&fs, ROOT, b"file", NodeKind::Regular);
+    let beside = make(&fs, ROOT, b"beside", NodeKind::Regular);
+    let copy = fs.inode(file).unwrap();
+    let latest = |fs: &Fs, copy: &Inode| fs.latest_copy(copy.clone()).unwrap();
+    // Another inode of its block changes.
+    fs.link(ROOT, b"other", beside, at(12)).unwrap();
+    assert_eq!(latest(&fs, &copy), Some(copy.clone()));
+    fs.link(ROOT, b"second", file, at(13)).unwrap();
+    assert_eq!(latest(&fs, &copy).map(|inode| inode.links), Some(2));
+    fs.commit().unwrap();
+    let copy = fs.inode(file).unwrap();
+    assert_eq!(latest(&fs, &copy), Some(copy.clone()));
+    fs.unlink(ROOT, b"file", at(14)).unwrap();
+    fs.unlink(ROOT, b"second", at(15)).unwrap();
+    assert_eq!(latest(&fs, &copy), None);
+    fs.release(file, at(16)).unwrap();
+    assert_eq!(latest(&fs, &copy), None);
+    let next = make(&fs, ROOT, b"next", NodeKind::Directory);
+    assert_eq!(next, file, "the number is not used again");
+    assert_eq!(latest(&fs, &copy), None);
+}
+
 /// A directory gets another name in its parent while a file is made in it.
 /// Whichever copy of it comes last, the one that knows its blocks stays.
 #[test]

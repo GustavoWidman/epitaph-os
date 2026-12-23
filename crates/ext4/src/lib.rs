@@ -550,6 +550,34 @@ impl<S: BlockSource> Filesystem<S> {
         }
     }
 
+    /// `copy`, which the caller just read, as the file is by now. `None` if it
+    /// is gone: it has no name any more, or its number is another file's.
+    /// Reads nothing from the disk.
+    pub fn latest_copy(&self, copy: Inode) -> Result<Option<Inode>, Error> {
+        let generation = copy.generation;
+        let block = copy.place >> self.sb.block_shift;
+        let state = self.state.as_ref();
+        let (latest, as_of) = state
+            .map(|state| state.latest_inodes(block))
+            .unwrap_or_default();
+        // An edit leaves the block in the transaction, whose end is not beside
+        // the caller.
+        let edited = latest.filter(|_| as_of.0 != copy.as_of.0);
+        let inode = match edited {
+            None => copy,
+            Some(bytes) => {
+                let start = (copy.place - (block << self.sb.block_shift)) as usize;
+                let raw = &bytes[start..start + self.sb.inode_size as usize];
+                match inode::parse(&self.sb, (copy.ino, copy.place, as_of), raw, true) {
+                    Err(Error::Corrupt(inode::UNUSED)) => return Ok(None),
+                    inode => inode?,
+                }
+            }
+        };
+        let is_there = inode.links != 0 && inode.generation == generation;
+        Ok(is_there.then_some(inode))
+    }
+
     /// Where inode `ino` is on the disk, in bytes, and whether it may be in
     /// use.
     fn inode_slot(&self, ino: u32) -> Result<(u64, bool), Error> {
