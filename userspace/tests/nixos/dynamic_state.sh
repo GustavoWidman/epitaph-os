@@ -11,6 +11,7 @@ fail() {
     exit 1
 }
 trap 'systemctl stop kept.service kept@one.service kept@two.service || true
+    chattr -i $state/sub/file 2>/dev/null || true
     rm -rf $units/kept.service $units/kept@.service /var/lib/kept "$state"
     systemctl daemon-reload' EXIT
 mkdir -p $units
@@ -49,24 +50,44 @@ systemctl start kept.service || fail "it did not start with the state of 1234"
 said=$(found)
 [ "$said" = "62196 62196:62196 62196:62196 62196:62196 kept more " ] || fail "of 1234: $said"
 
+# systemd keeps state of its own making under nobody's number and maps that to
+# the service's, which only it can do: here it becomes the service's.
+leave 65534
+systemctl start kept.service || fail "it did not start with the state of nobody"
+said=$(found)
+case $said in
+"62196 62196:62196 62196:62196 62196:62196 kept more ") ;;
+"62196 65534:65534 65534:65534 65534:65534 kept more ") ;;
+*) fail "of nobody: $said" ;;
+esac
+
+# What cannot be handed over keeps the service from starting, and is handed
+# over at the next start that can.
+leave 1234
+chattr +i $state/sub/file
+! systemctl start kept.service || fail "it started with what it cannot own"
+[ "$(stat -c %u $state)" = 1234 ] || fail "the state is called $(stat -c %u $state)'s"
+chattr -i $state/sub/file
+systemctl reset-failed kept.service
+systemctl start kept.service || fail "it did not start once it could"
+said=$(found)
+[ "$said" = "62196 62196:62196 62196:62196 62196:62196 kept more " ] || fail "after that: $said"
+
 # The instances of a template share one user while they run together.
 rm -rf /var/lib/kept "$state"
 cat > $units/kept@.service <<UNIT
 [Service]
 DynamicUser=yes
 StateDirectory=kept/%i
-ExecStart=$bin/sleep 600
+ExecStart=$bin/sh -c '$bin/id -u > /var/lib/kept/%i/uid; exec $bin/sleep 600'
 UNIT
 systemctl daemon-reload
 systemctl start kept@one.service kept@two.service
 for instance in one two; do
     tries=0
-    until pid=$(systemctl show -P MainPID kept@$instance.service) &&
-        [ "$(stat -c %u "/proc/$pid")" = 62196 ]; do
+    until [ "$(cat $state/$instance/uid 2> /dev/null)" = 62196 ]; do
         tries=$((tries + 1))
-        [ $tries -lt 100 ] || fail "$instance runs as $(stat -c %u "/proc/$pid")"
+        [ $tries -lt 100 ] || fail "$instance ran as $(cat $state/$instance/uid)"
         sleep 0.1
     done
-    [ "$(stat -c %u $state/$instance)" = 62196 ] ||
-        fail "$instance has the state of $(stat -c %u $state/$instance)"
 done
