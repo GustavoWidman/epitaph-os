@@ -2911,6 +2911,9 @@ struct Node {
     /// The second until which reads leave the access time as it is, or 0
     /// for one that has to look. Whatever changes the inode resets it.
     read_until: AtomicI64,
+    /// Those of [`vfs::flags::SYNCHRONOUS`] that `raw` has, for writes to ask
+    /// without its lock.
+    synchrony: AtomicU32,
     pages: Pages,
     unsaved: SpinLock<Unsaved>,
     /// The writebacks that lost data, for each `fsync` that has not told.
@@ -3039,6 +3042,7 @@ impl Node {
             ino,
             directory: raw.file_type() == ext4::FileType::Directory,
             size: AtomicU64::new(raw.size),
+            synchrony: AtomicU32::new(raw.flags & vfs::flags::SYNCHRONOUS),
             raw: SpinLock::new(raw),
             mtime: SpinLock::new(None),
             read_until: AtomicI64::new(0),
@@ -4726,7 +4730,11 @@ impl Inode for Node {
         let _io = self.alone();
         let mut fs = self.shared.fs.write();
         let old = self.raw.lock().flags;
-        if flags & !ext4::CHANGEABLE_FLAGS & !old != 0 {
+        let only_of_directories = match self.directory {
+            true => 0,
+            false => vfs::flags::DIRSYNC,
+        };
+        if flags & (!ext4::CHANGEABLE_FLAGS | only_of_directories) & !old != 0 {
             return Err(Errno::EOPNOTSUPP);
         }
         let changes = (old ^ flags) & ext4::CHANGEABLE_FLAGS != 0;
@@ -4734,7 +4742,9 @@ impl Inode for Node {
             return Err(Errno::EPERM);
         }
         let raw = fs.set_flags(self.ino, flags, now()).map_err(report)?;
+        let synchrony = raw.flags & vfs::flags::SYNCHRONOUS;
         self.changed(&fs, raw, false);
+        self.synchrony.store(synchrony, Ordering::Relaxed);
         drop(fs);
         self.shared.after_change();
         Ok(())
@@ -5263,6 +5273,10 @@ impl Inode for Node {
 
     fn told(&self) -> Told {
         self.lost.told()
+    }
+
+    fn synchrony(&self) -> u32 {
+        self.synchrony.load(Ordering::Relaxed)
     }
 
     /// Waits even for a write that must not, as on Linux: it is made by then,

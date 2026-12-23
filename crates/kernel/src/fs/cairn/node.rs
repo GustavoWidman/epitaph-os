@@ -8,7 +8,7 @@ use alloc::{
 };
 use core::{
     ops::Range,
-    sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering},
 };
 
 use abi::{Errno, FallocFlags, Timespec};
@@ -40,9 +40,7 @@ use crate::{
 
 const SECOND: i64 = 1_000_000_000;
 /// The flags that `chattr` can change. The others mean nothing here.
-const CHANGEABLE_FLAGS: u32 = flags::COMMON;
-/// Those that what is made in a directory has from it.
-const INHERITED_FLAGS: u32 = flags::NODUMP | flags::NOATIME;
+const CHANGEABLE_FLAGS: u32 = flags::COMMON | flags::SYNCHRONOUS;
 /// What [`Node`] knows about a file's capabilities.
 const FILE_CAPS_UNKNOWN: u8 = 0;
 const FILE_CAPS_NONE: u8 = 1;
@@ -71,6 +69,9 @@ pub(super) struct Node {
     /// The second until which reads leave the access time as it is, or 0
     /// for one that has to look. Whatever changes the inode resets it.
     read_until: AtomicI64,
+    /// Those of [`flags::SYNCHRONOUS`] that `raw` has, for writes to ask
+    /// without its lock.
+    synchrony: AtomicU32,
     pub(super) pages: Pages,
     pub(super) unsaved: SpinLock<Unsaved>,
     /// The writebacks that lost data, for each `fsync` that has not told.
@@ -203,6 +204,7 @@ impl Node {
             id,
             kind: raw.kind,
             size: AtomicU64::new(raw.size as u64),
+            synchrony: AtomicU32::new(raw.flags & flags::SYNCHRONOUS),
             raw: SpinLock::new(raw),
             mtime: SpinLock::new(None),
             blocks: AtomicU64::new(blocks as u64),
@@ -459,7 +461,7 @@ impl Node {
         let new = New {
             kind,
             perm: node.perm as u16,
-            flags: self.raw.lock().flags & INHERITED_FLAGS,
+            flags: self.raw.lock().flags & inherited_flags(kind),
             uid: node.uid,
             gid: node.gid,
             rdev: u32::try_from(rdev.encode()).map_err(|_| Errno::EINVAL)?,
@@ -611,6 +613,18 @@ impl DirectIo for DirectRead {
     }
 }
 
+/// The flags that what is made in a directory has from it, if it is of
+/// `kind`.
+fn inherited_flags(kind: Kind) -> u32 {
+    flags::NODUMP
+        | flags::NOATIME
+        | match kind {
+            Kind::Directory => flags::SYNCHRONOUS,
+            Kind::File => flags::SYNC,
+            _ => 0,
+        }
+}
+
 impl Inode for Node {
     fn open(&self, _cred: &Cred) -> vfs::Result<Option<Arc<dyn FileOps>>> {
         self.shared.is_up()?;
@@ -638,7 +652,8 @@ impl Inode for Node {
         {
             let mut volume = self.shared.to_change()?;
             let old = self.raw.lock().flags;
-            if flags & !CHANGEABLE_FLAGS != 0 {
+            let only_of_directories = flags & flags::DIRSYNC != 0 && self.kind == Kind::File;
+            if flags & !CHANGEABLE_FLAGS != 0 || only_of_directories {
                 return Err(Errno::EOPNOTSUPP);
             }
             if old != flags && old & flags & flags::IMMUTABLE != 0 {
@@ -649,6 +664,8 @@ impl Inode for Node {
                 .update(self.id, |inode| (inode.flags, inode.ctime) = (flags, now))
                 .map_err(report)?;
             self.changed(&mut volume, false);
+            let synchrony = flags & flags::SYNCHRONOUS;
+            self.synchrony.store(synchrony, Ordering::Relaxed);
         }
         self.shared.after_change();
         Ok(())
@@ -1048,6 +1065,10 @@ impl Inode for Node {
 
     fn told(&self) -> Told {
         self.lost.told()
+    }
+
+    fn synchrony(&self) -> u32 {
+        self.synchrony.load(Ordering::Relaxed)
     }
 
     /// Waits even for a write that must not, as on Linux: it is made by then,

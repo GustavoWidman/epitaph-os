@@ -499,7 +499,9 @@ impl Path {
         self.dentry.tell(event);
     }
 
-    /// Changes attributes of the file, and tells of it.
+    /// Changes attributes of the file, and tells of it. A new size of a
+    /// synchronous file is on the disk then, as on Linux; an owner, a mode or
+    /// a time is not.
     pub(crate) fn change(&self, attr: &SetAttr) -> Result<()> {
         self.change_through(&**self.inode(), attr)
     }
@@ -522,7 +524,10 @@ impl Path {
         if let Some(event) = event_of(attr) {
             self.tell(event);
         }
-        Ok(())
+        match attr.size {
+            Some(_) => self.settle(),
+            None => Ok(()),
+        }
     }
 
     /// `readlink` on the located file itself.

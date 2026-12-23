@@ -600,16 +600,17 @@ fn is_durable(flags: OpenFlags) -> bool {
 }
 
 /// What a write as `flags` say makes durable before it returns: with
-/// `O_SYNC` the metadata too (`false`), with `O_DSYNC` the data (`true`). On a
-/// file with no direct path to its disk, `O_DIRECT` is taken as `O_DSYNC`: the
-/// data goes through the page cache, but is on the disk when the write
-/// returns.
+/// `O_SYNC` the metadata too (`false`), with `O_DSYNC` or to a synchronous file
+/// the data (`true`). On a file with no direct path to its disk, `O_DIRECT` is
+/// taken as `O_DSYNC`: the data goes through the page cache, but is on the disk
+/// when the write returns.
 fn wanted_sync(flags: OpenFlags, inode: &Arc<dyn Inode>) -> Option<bool> {
-    let direct = flags.contains(OpenFlags::O_DIRECT) && inode.direct_alignment().is_none();
     if flags.contains(OpenFlags::O_SYNC) {
         return Some(false);
     }
-    (flags.contains(OpenFlags::O_DSYNC) || direct).then_some(true)
+    let direct = || flags.contains(OpenFlags::O_DIRECT) && inode.direct_alignment().is_none();
+    let synchronous = || inode.synchrony() & crate::flags::SYNC != 0;
+    (flags.contains(OpenFlags::O_DSYNC) || synchronous() || direct()).then_some(true)
 }
 
 /// Where a write with `flags` goes: to the end with `O_APPEND`, otherwise to
@@ -1323,8 +1324,8 @@ impl OpenFile {
         }
         let inode = self.positional(offset, |access| access.writable())?;
         self.direct(inode, offset as u64, len)?;
-        let more = OpenFlags::O_APPEND | OpenFlags::O_DSYNC | OpenFlags::O_SYNC;
-        match flags.intersects(more) {
+        let does_more = flags.contains(OpenFlags::O_APPEND) || wanted_sync(flags, inode).is_some();
+        match does_more {
             true => Ok(None),
             false => inode.start_direct_write(offset as u64, len, fill),
         }
@@ -1535,6 +1536,14 @@ impl OpenFile {
         match wanted_sync(flags, inode) {
             None => Ok(()),
             Some(datasync) => inode.fsync_told(datasync, &self.told),
+        }
+    }
+
+    /// Makes a `fallocate` of the file durable as a write to it would be.
+    pub fn sync_allocated(&self) -> Result<()> {
+        match &self.path {
+            Some(path) => self.sync_written(self.flags(), path.inode()),
+            None => Ok(()),
         }
     }
 

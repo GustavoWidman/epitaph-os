@@ -6,10 +6,16 @@ use abi::WatchMask;
 use cred::Capability;
 
 pub const COMPRESSED: u32 = 0x4;
+/// Changes of the file are on the disk when the call returns.
+pub const SYNC: u32 = 0x8;
 pub const IMMUTABLE: u32 = 0x10;
 pub const APPEND: u32 = 0x20;
 pub const NODUMP: u32 = 0x40;
 pub const NOATIME: u32 = 0x80;
+/// So are those of the names in the directory.
+pub const DIRSYNC: u32 = 0x1_0000;
+/// What makes a file or a directory synchronous.
+pub const SYNCHRONOUS: u32 = SYNC | DIRSYNC;
 /// Nobody may replace, remove or rename a file with one of these, nor change
 /// its mode, owner or attributes.
 pub const PROTECTED: u32 = IMMUTABLE | APPEND;
@@ -56,6 +62,30 @@ impl Path {
             self.inode().set_file_flags(flags)?;
         }
         self.tell(WatchMask::IN_ATTRIB);
-        Ok(())
+        self.settle()
     }
+
+    /// Puts what changed of the file on the disk if it is synchronous. The
+    /// caller holds no lock and no change, so that others who wait for the
+    /// disk share the way there. An error leaves the change in memory.
+    pub fn settle(&self) -> Result<()> {
+        match self.inode().synchrony() & SYNC {
+            0 => Ok(()),
+            _ => put_on_disk(&**self.inode()),
+        }
+    }
+}
+
+/// [`Path::settle`] for a change of the names in `dirs`: with one that is
+/// synchronous, the names in all of them are on the disk.
+pub(crate) fn settle_names(dirs: &[&Path]) -> Result<()> {
+    if dirs.iter().all(|dir| dir.inode().synchrony() == 0) {
+        return Ok(());
+    }
+    dirs.iter().try_for_each(|dir| put_on_disk(&**dir.inode()))
+}
+
+/// Data that was lost before is for the `fsync` of those who wrote it.
+fn put_on_disk(inode: &dyn Inode) -> Result<()> {
+    inode.fsync_told(false, &inode.told())
 }

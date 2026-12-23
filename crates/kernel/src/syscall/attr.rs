@@ -49,9 +49,10 @@ fn lookup(caller: &Caller, dirfd: i32, path: &[u8], flags: AtFlags) -> Result<Pa
 
 /// The flags of `struct file_attr` that every filesystem with flags has, each
 /// beside its number there.
-const XFLAGS: [(u32, u64); 4] = [
+const XFLAGS: [(u32, u64); 5] = [
     (vfs::flags::IMMUTABLE, 0x8),
     (vfs::flags::APPEND, 0x10),
+    (vfs::flags::SYNC, 0x20),
     (vfs::flags::NOATIME, 0x40),
     (vfs::flags::NODUMP, 0x80),
 ];
@@ -94,7 +95,8 @@ pub fn file_attr(dirfd: i32, name: u64, buf: u64, size: u64, flags: u32, set: bo
             return Err(Errno::EOPNOTSUPP);
         }
         let asked = XFLAGS.iter().filter(|&&(_, xflag)| xflags & xflag != 0);
-        let flags = asked.fold(old & !vfs::flags::COMMON, |flags, &(flag, _)| flags | flag);
+        let known = XFLAGS.iter().fold(0, |flags, &(flag, _)| flags | flag);
+        let flags = asked.fold(old & !known, |flags, &(flag, _)| flags | flag);
         at.set_file_flags(&process::cred(), flags)?;
     } else {
         let has = XFLAGS.iter().filter(|&&(flag, _)| old & flag != 0);
@@ -453,6 +455,7 @@ pub(crate) fn allocate(file: &OpenFile, mode: u32, offset: i64, len: i64) -> Res
         let inode = vfs::holder_of(inode);
         process::for_each_mm(|mm| mm.with(|space| space.file_punched(&inode, pages.clone())));
     }
+    file.sync_allocated()?;
     Ok(0)
 }
 
@@ -933,6 +936,7 @@ pub(crate) fn write_attribute(location: &Path, name: &[u8], value: &[u8], flags:
         location.inode().setxattr(name, value, flags)?;
     }
     location.tell(WatchMask::IN_ATTRIB);
+    location.settle()?;
     Ok(0)
 }
 
@@ -950,5 +954,6 @@ pub fn removexattr(target: XattrTarget, name: u64) -> Result {
         location.inode().removexattr(&name)?;
     }
     location.tell(WatchMask::IN_ATTRIB);
+    location.settle()?;
     Ok(0)
 }

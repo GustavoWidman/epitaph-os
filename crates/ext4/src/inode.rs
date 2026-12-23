@@ -43,7 +43,8 @@ pub(crate) const CASEFOLD_FL: u32 = 0x4000_0000;
 pub const VISIBLE_FLAGS: u32 = 0x725b_dfff;
 /// Those of them that [`Filesystem::set_flags`](crate::Filesystem::set_flags)
 /// changes.
-pub const CHANGEABLE_FLAGS: u32 = COMPR_FL | IMMUTABLE_FL | APPEND_FL | NODUMP_FL | NOATIME_FL;
+pub const CHANGEABLE_FLAGS: u32 =
+    COMPR_FL | SYNC_FL | IMMUTABLE_FL | APPEND_FL | NODUMP_FL | NOATIME_FL | DIRSYNC_FL;
 
 /// The flags that a new inode of `file_type` gets from its directory, which
 /// has `flags`.

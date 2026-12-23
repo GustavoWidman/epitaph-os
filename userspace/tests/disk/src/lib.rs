@@ -2,6 +2,8 @@
 //! xtask writes from the same words, and the hash xtask checks written
 //! files with.
 
+pub mod changes;
+
 /// The length of `/fixtures/random`.
 pub const RANDOM_BYTES: u64 = 100 * 1024 * 1024;
 pub const RANDOM_PATH: &str = "/fixtures/random";
