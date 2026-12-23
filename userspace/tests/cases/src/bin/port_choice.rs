@@ -1,7 +1,8 @@
 //! Which ports the system picks. `connect` takes those with the parity of
 //! the lowest port of the range first and `bind` the others, so that many
 //! connections leave ports for `bind`. A port picked for `bind` is shared
-//! with nobody, whatever the reuse options say, and the ports of datagram
+//! with nobody, whatever the reuse options say. A peer cannot tell from the
+//! ports it sees how many connections others got, and the ports of datagram
 //! sockets cannot be guessed from each other.
 
 use std::collections::BTreeSet;
@@ -188,6 +189,46 @@ fn own_range() {
     });
 }
 
+/// The ports that one peer sees do not tell how many connections others got.
+fn peers_apart() {
+    const OTHERS: usize = 200;
+    // Two peers in 65,536 share a count, so one round may show it.
+    const ROUNDS: usize = 3;
+    isolated(|| {
+        must(unshare(CLONE_NEWNET).map_err(from_code), "unshare");
+        let mut lo = IfReq::named("lo");
+        lo.set_int(IFF_UP);
+        let fd = must(socket(AF_INET, SOCK_DGRAM), "a socket");
+        must(ioctl_ifreq(&fd, SIOCSIFFLAGS, &mut lo), "lo up");
+        let (low, high) = (32768, 60999);
+        must(fs::write(RANGE, format!("{low} {high}")), RANGE);
+        let steps: Vec<i32> = (0..ROUNDS as u8)
+            .map(|round| {
+                let listener = |host| {
+                    let at = SocketAddr::from((Ipv4Addr::new(127, 0, 1 + round, host), 30000));
+                    must(TcpListener::bind(at), "a listener")
+                };
+                let (one, other) = (listener(1), listener(2));
+                // The peer closes first, so no port stays taken here.
+                let port = |server: &TcpListener| {
+                    let to = must(server.local_addr(), "its address");
+                    let near = must(TcpStream::connect(to), "connect");
+                    drop(must(server.accept(), "accept"));
+                    i32::from(must(near.local_addr(), "getsockname").port())
+                };
+                let before = port(&one);
+                for _ in 0..OTHERS {
+                    port(&other);
+                }
+                (port(&one) - before).rem_euclid(high - low + 1)
+            })
+            .collect();
+        // Each connection goes on by up to 8 ports of its half.
+        let near = steps.iter().filter(|&&step| step <= 16).count();
+        expect(near >= ROUNDS - 1, true, &format!("the steps {steps:?}"));
+    });
+}
+
 /// Of 32 datagram sockets hardly any two in a row have neighbouring ports.
 fn datagrams() {
     let sockets: Vec<_> = (0..32)
@@ -214,5 +255,6 @@ fn main() {
         }
     }
     own_range();
+    peers_apart();
     datagrams();
 }

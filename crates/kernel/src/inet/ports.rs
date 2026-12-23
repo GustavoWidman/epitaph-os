@@ -202,10 +202,14 @@ pub enum Taker<'a, S> {
     Datagram,
 }
 
+/// How far the ports that connections took have come, on the whole machine.
+/// Peers whose hashes choose the same count share it, and each can tell from
+/// its ports how many connections the others got, so there are as many counts as
+/// Linux has: they take 256 KiB.
+static TAKEN: [AtomicU32; 1 << 16] = [const { AtomicU32::new(0) }; 1 << 16];
+
 pub struct Ports<S> {
     shards: Box<[IrqSpinLock<Vec<Entry<S>>>]>,
-    /// How far the ports that connections took have come.
-    hint: AtomicU32,
     used_up: UsedUp,
 }
 
@@ -213,7 +217,6 @@ impl<S> Default for Ports<S> {
     fn default() -> Ports<S> {
         Ports {
             shards: (0..SHARDS).map(|_| IrqSpinLock::default()).collect(),
-            hint: AtomicU32::new(0),
             used_up: UsedUp::default(),
         }
     }
@@ -263,8 +266,11 @@ impl<S> Ports<S> {
                 // and go on by a random distance past those tried.
                 let step = if own { 1 } else { 2 };
                 let local = SocketAddr::new(entry.addr, 0);
-                let peer = sent_hash(local, entry.remote.unwrap_or(local), Sent::Ports);
-                let start = peer.wrapping_add(self.hint.fetch_add(step, Ordering::Relaxed));
+                let hash = sent_hash(local, entry.remote.unwrap_or(local), Sent::Ports);
+                // The ports show the lower bits.
+                let peer = hash as u32;
+                let count = &TAKEN[(hash >> 32) as usize % TAKEN.len()];
+                let start = peer.wrapping_add(count.fetch_add(step, Ordering::Relaxed));
                 let order = match own {
                     true => Order::Turn,
                     false if self.used_up.holds(peer, now) => Order::Swapped,
@@ -274,7 +280,7 @@ impl<S> Ports<S> {
                 self.take_first(entry, ports, |_, held| shares(held))?
                     .inspect(|&(port, tried)| {
                         let further = (tried as u32).max((random >> 32) as u32 % 8);
-                        self.hint.fetch_add(further * step, Ordering::Relaxed);
+                        count.fetch_add(further * step, Ordering::Relaxed);
                         if order == Order::Halves && (port - low) % 2 != 0 {
                             self.used_up.note(peer, now());
                         }

@@ -906,7 +906,7 @@ impl TcpSocket {
                 .tcp
                 .update(port, self, |entry| entry.remote = Some(remote))?;
         }
-        let ts_offset = sent_hash(local, remote, Sent::Timestamps);
+        let ts_offset = sent_hash(local, remote, Sent::Timestamps) as u32;
         let config = state.options.config(path);
         let sender = state.sender();
         let start = now();
@@ -2512,7 +2512,7 @@ impl TcpSocket {
         let mut state = child.state.lock();
         let config = options.config(path);
         let iss = begin.unwrap_or_else(|| initial_sequence(local, remote));
-        let ts_offset = sent_hash(local, remote, Sent::Timestamps);
+        let ts_offset = sent_hash(local, remote, Sent::Timestamps) as u32;
         let connection = Connection::accept(config, local, remote, segment, iss, ts_offset, now());
         let begins = connection.begins();
         state.phase = Phase::Connected(connection);
