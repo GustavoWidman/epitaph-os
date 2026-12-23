@@ -2,9 +2,9 @@
 //! counts what it is asked to send, fed hostile frames and floods through
 //! the receive path, and the configuration snapshot every CPU reads.
 
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use core::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
@@ -20,7 +20,7 @@ use net::{
     wire::{
         arp,
         ethernet::{self, ethertype, Mac},
-        ndp,
+        ipv4, ndp,
         protocol::UDP,
         tcp::{self, Flags},
     },
@@ -31,12 +31,17 @@ use spin::Once;
 use super::{check, sched::Join, Test, TestResult};
 use crate::{
     arch::{Arch, Cpu, CurrentArch},
-    inet::tcp::Count,
-    mm,
+    inet::{
+        self,
+        tcp::{Count, Data, SendFlags, TcpSocket},
+        Family, Owner,
+    },
+    irq, mm,
     namespace::{skip_inodes, Net, NetNs},
     netdev::{
         self, above::bridge_of, bridge, config, doorbell::Bell, ethernet as link, flags, links,
-        macvlan, neighbor, wireguard, Address, Device, Frame, Interface, Offloads, ETHERNET_MTU,
+        macvlan, neighbor, wireguard, Address, Device, Frame, Interface, Offloads, Port,
+        ETHERNET_MTU,
     },
     percpu::{self, CpuSet},
     process::work,
@@ -74,6 +79,17 @@ pub(super) const TESTS: &[Test] = &[
     ("merged_segments_pass_through", merged_segments_pass_through),
     ("merged_segments_too_big", merged_segments_too_big),
     ("card_leaves_with_segments", card_leaves_with_segments),
+    ("segments_leave_in_order", segments_leave_in_order),
+    ("order_on_two_cpus", order_on_two_cpus),
+    ("turn_of_a_task_is_bounded", turn_of_a_task_is_bounded),
+    (
+        "turn_of_an_interrupt_is_bounded",
+        turn_of_an_interrupt_is_bounded,
+    ),
+    ("turn_ends_without_a_route", turn_ends_without_a_route),
+    ("turn_of_a_dropped_queue_ends", turn_of_a_dropped_queue_ends),
+    ("acknowledgments_that_wait", acknowledgments_that_wait),
+    ("reset_leaves_last", reset_leaves_last),
 ];
 
 const MAC: Mac = Mac([0x02, 0, 0, 0, 0, 0x01]);
@@ -1259,5 +1275,427 @@ fn card_leaves_with_segments() -> TestResult {
     check(
         port.stats().rx_packets > COUNT as u64,
         "frames were not counted",
+    )
+}
+
+/// How long the segments of a [`Talk`] are.
+const MSS: usize = 1000;
+/// Linux's initial window, in segments.
+const WINDOW: usize = 10;
+
+/// A segment that a connection sent.
+#[derive(Clone)]
+struct Sent {
+    header: tcp::Header,
+    length: usize,
+}
+
+impl Sent {
+    fn end(&self) -> u32 {
+        self.header.seq.wrapping_add(self.length as u32)
+    }
+}
+
+type Answer = Box<dyn Fn(&Peer, &Sent) + Send + Sync>;
+
+/// A card with a peer behind it that takes a connection. It is given each
+/// segment with data while its sender still delivers, as an interrupt between
+/// two of them is.
+struct Peer {
+    port: Once<Arc<Port>>,
+    sent: IrqSpinLock<Vec<Sent>>,
+    on_data: Answer,
+}
+
+impl Peer {
+    /// Sends `length` bytes at `seq` of its own data and acknowledges `ack`.
+    fn say(&self, to: &tcp::Header, flags: Flags, ack: u32, seq: u32, length: usize) {
+        let options = tcp::Options {
+            mss: flags.has(Flags::SYN).then_some(MSS as u16),
+            ..tcp::Options::default()
+        };
+        let header = tcp::Header {
+            src_port: to.dst_port,
+            dst_port: to.src_port,
+            seq,
+            ack,
+            flags,
+            window: u16::MAX,
+            options,
+            ..tcp::Header::default()
+        };
+        let mut bytes = [0; tcp::MAX_HEADER];
+        let front = header.emit(&mut bytes);
+        let route = ip::Route {
+            src: PEER.into(),
+            dst: ADDRESS.into(),
+            ttl: 64,
+            tos: 0,
+            dont_fragment: true,
+            offload: false,
+        };
+        let data = Payload::from_bytes(Bytes::copy_from(&vec![7; length]));
+        let packet = ip::build(&route, ip::TCP, &bytes[..front], 16, data);
+        self.receive(&frame(MAC, ethertype::IPV4, &packet.to_wire()));
+    }
+
+    fn acknowledge(&self, sent: &Sent) {
+        self.say(&sent.header, Flags::ACK, sent.end(), 1, 0);
+    }
+
+    fn receive(&self, frame: &[u8]) {
+        if let Some(port) = self.port.get() {
+            let frame = Payload::from_bytes(Bytes::copy_from(frame));
+            link::receive(port, frame, &vnet::Header::default());
+        }
+    }
+
+    /// The segments with data, how many bytes they have together and whether
+    /// each begins where one before it ended, or earlier.
+    fn data(&self) -> (Vec<Sent>, usize, bool) {
+        let mut data = self.sent.lock().clone();
+        data.retain(|sent| sent.length > 0);
+        let Some(first) = data.first().map(|sent| sent.header.seq) else {
+            return (data, 0, true);
+        };
+        let (mut end, mut in_order) = (0, true);
+        for sent in &data {
+            in_order &= sent.header.seq.wrapping_sub(first) as usize <= end;
+            end = end.max(sent.end().wrapping_sub(first) as usize);
+        }
+        (data, end, in_order)
+    }
+}
+
+impl Device for Peer {
+    fn transmit(&self, frame: Frame) {
+        let packet = frame.packet.to_wire();
+        if frame.header.ethertype != ethertype::IPV4 || packet[9] != ip::TCP {
+            return;
+        }
+        let segment = &packet[ipv4::HEADER..];
+        let Ok(header) = tcp::Header::parse(segment, segment.len()) else {
+            return;
+        };
+        if header.flags.has(Flags::SYN) {
+            let ack = header.seq.wrapping_add(1);
+            return self.say(&header, Flags::SYN | Flags::ACK, ack, 0, 0);
+        }
+        let length = segment.len() - header.header_len;
+        let sent = Sent { header, length };
+        self.sent.lock().push(sent.clone());
+        if length > 0 {
+            (self.on_data)(self, &sent);
+        }
+    }
+
+    fn offloads(&self) -> Offloads {
+        Offloads::default()
+    }
+
+    fn set_receive_mode(&self, _promiscuous: bool, _all_multicast: bool) {}
+}
+
+/// A connection to a [`Peer`].
+struct Talk {
+    peer: Arc<Peer>,
+    net: NetNs,
+    index: u32,
+    socket: Arc<TcpSocket>,
+}
+
+impl Talk {
+    fn new(on_data: Answer) -> Result<Talk, &'static str> {
+        let peer = Arc::new(Peer {
+            port: Once::new(),
+            sent: IrqSpinLock::new(Vec::new()),
+            on_data,
+        });
+        let card = netdev::add_ethernet(peer.clone(), MAC, ETHERNET_MTU, ETHERNET_MTU);
+        peer.port.call_once(|| card.port.clone());
+        card.set_carrier(true);
+        let origin = config::Origin {
+            port: 0,
+            seq: 0,
+            echo: false,
+        };
+        let net = NetNs::new(&cred::Cred::root()).map_err(|_| "no new namespace")?;
+        let moved = links::relocate(&card, &net, None, origin).map_err(|_| "it did not move")?;
+        net.change(|draft| {
+            draft.add_address(Address::permanent(
+                moved.index,
+                moved.name,
+                IpAddr::V4(ADDRESS),
+                16,
+            ))
+        })
+        .map_err(|_| "the card takes no address")?;
+        let socket = TcpSocket::opened(
+            Family::V4,
+            Owner::default(),
+            net.clone(),
+            Arc::default(),
+            None,
+        );
+        let talk = Talk {
+            peer,
+            net,
+            index: moved.index,
+            socket,
+        };
+        talk.raise(true)?;
+        let _ = talk.socket.connect(SocketAddr::from((PEER, 80)), true);
+        Ok(talk)
+    }
+
+    /// Has the card up or down, and knows the peer's address if it is up.
+    fn raise(&self, is_up: bool) -> TestResult {
+        let wanted = if is_up { flags::UP } else { 0 };
+        self.net
+            .change(|draft| draft.set_flags(self.index, wanted))
+            .map_err(|_| "the card does not go up or down")?;
+        self.peer.receive(&arp_frame(&arp::Message {
+            operation: arp::Operation::Request,
+            sender_mac: PEER_MAC,
+            sender_ip: PEER,
+            target_mac: Mac::default(),
+            target_ip: ADDRESS,
+        }));
+        Ok(())
+    }
+
+    fn send(&self, length: usize) -> TestResult {
+        let flags = SendFlags {
+            dont_wait: true,
+            ..SendFlags::default()
+        };
+        let written = self.socket.send(Data::Slice(&vec![0; length]), flags, true);
+        check(written == Ok(length), "the connection took no data")
+    }
+
+    /// Waits until `length` bytes left, and checks that they did in order.
+    fn finish(&self, length: usize) -> TestResult {
+        let end = time::now() + Duration::from_secs(20);
+        while self.peer.data().1 < length && time::now() < end {
+            sched::sleep(Duration::from_millis(1));
+        }
+        let (_, sent, in_order) = self.peer.data();
+        check(in_order, "a segment left before one built earlier")?;
+        check(sent == length, "segments stay with nobody to deliver them")
+    }
+}
+
+impl Drop for Talk {
+    fn drop(&mut self) {
+        self.socket.release();
+    }
+}
+
+/// What an acknowledgment lets a connection send leaves after what the
+/// connection is still sending.
+fn segments_leave_in_order() -> TestResult {
+    let is_first = AtomicBool::new(true);
+    let talk = Talk::new(Box::new(move |peer, sent| {
+        if is_first.swap(false, Ordering::Relaxed) {
+            peer.acknowledge(sent);
+        }
+    }))?;
+    talk.send(2 * WINDOW * MSS)?;
+    let (sent, _, in_order) = talk.peer.data();
+    check(sent.len() > WINDOW, "the acknowledgment let nothing go")?;
+    check(in_order, "a segment left before one built earlier")
+}
+
+/// One CPU writes while another brings acknowledgments.
+fn order_on_two_cpus() -> TestResult {
+    const LENGTH: usize = 4 << 20;
+    const PIECE: usize = 64 << 10;
+    let talk = Arc::new(Talk::new(Box::new(|_, _| {}))?);
+    let join = Join::new();
+    let (writer, ends) = (talk.clone(), time::now() + Duration::from_secs(20));
+    join.spawn(move || {
+        let (piece, mut left) = (vec![0; PIECE], LENGTH);
+        while left > 0 && time::now() < ends {
+            let flags = SendFlags {
+                dont_wait: true,
+                ..SendFlags::default()
+            };
+            let data = Data::Slice(&piece[..left.min(PIECE)]);
+            match writer.socket.send(data, flags, true) {
+                Ok(taken) => left -= taken,
+                Err(_) => sched::sleep(Duration::from_micros(50)),
+            }
+        }
+        check(left == 0, "the writer did not get through")
+    })?;
+    let reader = talk.clone();
+    join.spawn(move || {
+        let (mut seen, mut read) = (0, 0);
+        while read < LENGTH && time::now() < ends {
+            let new = reader.peer.sent.lock()[seen..].to_vec();
+            seen += new.len();
+            // Each on its own, so that they come while the other CPU sends.
+            for sent in new.iter().filter(|sent| sent.length > 0) {
+                read += sent.length;
+                irq::with_room(|| reader.peer.acknowledge(sent));
+            }
+            if new.is_empty() {
+                sched::sleep(Duration::from_micros(20));
+            }
+        }
+        Ok(())
+    })?;
+    join.wait(2)?;
+    talk.finish(LENGTH)
+}
+
+/// How far a turn may go past its bound: as long as one packet may be.
+const PACKET: usize = 64 << 10;
+
+/// A system call ends though each segment that it sends brings an
+/// acknowledgment, which lets two more go. The rest leaves in order.
+fn turn_of_a_task_is_bounded() -> TestResult {
+    const LENGTH: usize = 900 * MSS;
+    let talk = Talk::new(Box::new(|peer, sent| peer.acknowledge(sent)))?;
+    talk.send(LENGTH)?;
+    let sent = talk.peer.data().1;
+    check(sent > WINDOW * MSS, "the acknowledgments let nothing go")?;
+    let most = WINDOW * MSS + (256 << 10) + PACKET;
+    check(sent <= most, "a system call sends for others without end")?;
+    talk.finish(LENGTH)
+}
+
+/// The same for an acknowledgment that finds nobody sending.
+fn turn_of_an_interrupt_is_bounded() -> TestResult {
+    const LENGTH: usize = 900 * MSS;
+    static ANSWERS: AtomicBool = AtomicBool::new(false);
+    ANSWERS.store(false, Ordering::Relaxed);
+    let talk = Talk::new(Box::new(|peer, sent| {
+        if ANSWERS.load(Ordering::Relaxed) {
+            peer.acknowledge(sent);
+        }
+    }))?;
+    talk.send(LENGTH)?;
+    let (window, before, _) = talk.peer.data();
+    let last = window.last().ok_or("nothing left")?;
+    check(before == WINDOW * MSS, "the initial window is another")?;
+    ANSWERS.store(true, Ordering::Relaxed);
+    irq::with_room(|| talk.peer.acknowledge(last));
+    let sent = talk.peer.data().1 - before;
+    // It acknowledges a window, so twice that may go. Each segment of it that
+    // is acknowledged leaves a packet of two, of which it delivers sixteen.
+    let most = 2 * WINDOW * MSS + 16 * 2 * MSS;
+    check(
+        sent > 2 * WINDOW * MSS,
+        "the acknowledgments let nothing go",
+    )?;
+    check(sent <= most, "an interrupt sends for others without end")?;
+    talk.finish(LENGTH)
+}
+
+/// The turn ends with packets that go nowhere. Once there is a way, a timeout
+/// sends them again.
+fn turn_ends_without_a_route() -> TestResult {
+    const LENGTH: usize = 2 * WINDOW * MSS;
+    let talk = Talk::new(Box::new(|peer, sent| peer.acknowledge(sent)))?;
+    talk.raise(false)?;
+    talk.send(LENGTH)?;
+    check(talk.peer.data().1 == 0, "a card that is down took data")?;
+    talk.raise(true)?;
+    talk.finish(LENGTH)
+}
+
+/// A queue that is dropped takes its packets along, but not the turn.
+fn turn_of_a_dropped_queue_ends() -> TestResult {
+    const LENGTH: usize = 2 * WINDOW * MSS;
+    static ANSWERS: AtomicBool = AtomicBool::new(false);
+    ANSWERS.store(false, Ordering::Relaxed);
+    let talk = Talk::new(Box::new(|peer, sent| {
+        if ANSWERS.load(Ordering::Relaxed) {
+            peer.acknowledge(sent);
+        }
+    }))?;
+    talk.send(LENGTH)?;
+    let first = talk.peer.data().0.swap_remove(0).header;
+    ANSWERS.store(true, Ordering::Relaxed);
+    let local = SocketAddr::from((ADDRESS, first.src_port));
+    let key = (local, SocketAddr::from((PEER, first.dst_port)));
+    // It goes again in smaller segments.
+    let mut out = inet::Queue::new(&talk.net);
+    check(
+        inet::tcp::too_big(key, first.seq, MSS - 100, &mut out),
+        "the connection did not send its first segment",
+    )?;
+    drop(out);
+    talk.finish(LENGTH)
+}
+
+/// Of acknowledgments that wait, the newest stands for those that say less.
+/// Those that say the same once more all leave, as the peer counts them.
+fn acknowledgments_that_wait() -> TestResult {
+    const SEGMENTS: usize = 400;
+    const LENGTH: usize = 100;
+    const AGAIN: usize = 100;
+    /// After how many segments the first one comes again. Linux's
+    /// `TCP_MAX_QUICKACKS` is one more: the next ones are acknowledged at once.
+    const QUICK: usize = 15;
+    /// From how many on that wait one takes the place of another.
+    const MANY: usize = 64;
+    let is_first = AtomicBool::new(true);
+    let talk = Talk::new(Box::new(move |peer, sent| {
+        if !is_first.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let (header, ack) = (&sent.header, sent.header.seq);
+        for index in 0..SEGMENTS {
+            let seq = 1 + (index * LENGTH) as u32;
+            peer.say(header, Flags::ACK, ack, seq, LENGTH);
+            if index % QUICK == 0 {
+                peer.say(header, Flags::ACK, ack, 1, LENGTH);
+            }
+        }
+        for _ in 0..AGAIN {
+            peer.say(header, Flags::ACK, ack, 1, LENGTH);
+        }
+    }))?;
+    talk.send(2 * MSS)?;
+    let last = 1 + (SEGMENTS * LENGTH) as u32;
+    let bare = || -> (Vec<Sent>, Vec<Sent>) {
+        let sent = talk.peer.sent.lock().clone();
+        let bare = sent.into_iter().filter(|sent| sent.length == 0);
+        bare.partition(|sent| sent.header.ack == last)
+    };
+    // The backlog's thread may go on with the turn.
+    let end = time::now() + Duration::from_secs(5);
+    while bare().0.len() < AGAIN && time::now() < end {
+        sched::sleep(Duration::from_millis(1));
+    }
+    let (all, more) = bare();
+    check(more.len() + 1 >= MANY, "no acknowledgment waited")?;
+    // Those that say the same twice stay.
+    let most = MANY + SEGMENTS.div_ceil(QUICK);
+    check(more.len() <= most, "the acknowledgments pile up")?;
+    check(all.len() >= AGAIN, "duplicates were taken for one")
+}
+
+/// A connection that is reset while its data leaves ends after that.
+fn reset_leaves_last() -> TestResult {
+    static TALK: IrqSpinLock<Option<Arc<TcpSocket>>> = IrqSpinLock::new(None);
+    let talk = Talk::new(Box::new(|_, _| {
+        let socket = TALK.lock().take();
+        if let Some(socket) = socket {
+            socket.release();
+        }
+    }))?;
+    talk.socket
+        .set_options(|options| options.common.linger = Some(0));
+    *TALK.lock() = Some(talk.socket.clone());
+    talk.send(WINDOW * MSS)?;
+    let (_, sent, in_order) = talk.peer.data();
+    check(in_order && sent == WINDOW * MSS, "the reset overtook data")?;
+    let last = talk.peer.sent.lock().last().map(|sent| sent.header.flags);
+    check(
+        last.is_some_and(|flags| flags.has(Flags::RST)),
+        "the reset did not leave last",
     )
 }
