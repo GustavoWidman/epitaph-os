@@ -30,7 +30,7 @@ systemctl start autofs.service || told "it does not start"
 
 # Whoever goes to a name has it mounted, and nobody else.
 [ -z "$(ls $hidden)" ] || told "a name shows before a visit: $(ls $hidden)"
-[ "$(ls $shown | sort | xargs)" = "broken scratch source" ] || told "names are missing: $(ls $shown)"
+[ "$(ls $shown | sort | xargs)" = "broken scratch source tree" ] || told "names are missing: $(ls $shown)"
 ls -l $shown > /dev/null
 stat $path > /dev/null
 for at in $shown/source $shown/scratch $path; do

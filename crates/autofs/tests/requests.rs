@@ -18,6 +18,17 @@ fn ask(table: &mut Table, token: u32, user: u32) {
     table.make(Kind::Missing, &token.to_ne_bytes(), new);
 }
 
+fn ask_for(table: &mut Table, kind: Kind, token: u32, name: &str) {
+    let new = New {
+        token,
+        user: 0,
+        requester: Requester::default(),
+        owner: (0, 0),
+        signal: token,
+    };
+    table.make(kind, name.as_bytes(), new);
+}
+
 fn write(table: &mut Table, token: u32) -> bool {
     let is_there = table.to_write(token).is_some();
     if is_there {
@@ -182,4 +193,25 @@ fn all_end_with_the_daemon() {
         assert_eq!(table.leave(token), None);
     }
     fill(&mut table, 7, 1);
+}
+
+#[test]
+fn an_expiry_is_for_all_that_is_below() {
+    let mut table = Table::default();
+    ask_for(&mut table, Kind::Expire, 1, "a/b");
+    ask_for(&mut table, Kind::Missing, 2, "c");
+    let found = |name: &str| table.find_expiry(name.as_bytes());
+    for name in ["a/b", "a/b/c", "a/b/c/d"] {
+        assert_eq!(found(name), Some(1), "{name}");
+    }
+    for name in ["", "a", "a/bc", "a/c", "c", "c/d"] {
+        assert_eq!(found(name), None, "{name}");
+    }
+    let is_near = |name: &str| table.has_near(name.as_bytes());
+    for name in ["a", "a/b", "a/b/c", "c"] {
+        assert!(is_near(name), "{name}");
+    }
+    for name in ["a/bc", "a/a", "b", "c/d", "d"] {
+        assert!(!is_near(name), "{name}");
+    }
 }

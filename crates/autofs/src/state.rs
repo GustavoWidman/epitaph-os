@@ -10,6 +10,8 @@ use crate::{
 
 /// Does not look at when a mount was last used: `AUTOFS_EXP_IMMEDIATE`.
 const IMMEDIATE: u32 = 1;
+/// Offers the mounts below a name one by one: `AUTOFS_EXP_LEAVES`.
+const LEAVES: u32 = 2;
 /// Nor at whether somebody uses it: `AUTOFS_EXP_FORCED`.
 const FORCED: u32 = 4;
 
@@ -31,7 +33,7 @@ pub enum There {
 /// mounted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Visit<'a> {
-    /// Of the place, empty for the root.
+    /// Of the place, from the root on, and empty for the root.
     pub name: &'a [u8],
     pub there: There,
     /// Something is to be mounted for them.
@@ -88,6 +90,11 @@ impl Place {
         let before = core::mem::replace(&mut self.timeout, own);
         // Linux tells the one of the others for one that is never idle.
         before.filter(|&before| before != 0).unwrap_or(others)
+    }
+
+    /// Has it idle after as long as `other`, which it is below.
+    pub fn follow(&mut self, other: &Place) {
+        self.timeout = other.timeout;
     }
 
     /// Someone uses the place, or what is mounted there.
@@ -166,8 +173,10 @@ impl<S: Clone> State<S> {
         }
     }
 
+    /// The request that changes what is at the place.
     fn pending(&self, visit: &Visit) -> Option<(u32, Kind)> {
-        self.requests.find(visit.name)
+        let expiry = || Some((self.requests.find_expiry(visit.name)?, Kind::Expire));
+        self.requests.find(visit.name).or_else(expiry)
     }
 
     /// Whether someone who comes like that would make a new request.
@@ -213,6 +222,12 @@ impl<S: Clone> State<S> {
     /// somebody uses the mount.
     pub fn heeds_use(how: u32) -> bool {
         how & FORCED == 0
+    }
+
+    /// Whether `how` has the mounts below a name expire one by one, and not
+    /// all of them with the name.
+    pub fn takes_leaves(how: u32) -> bool {
+        how & LEAVES != 0
     }
 
     /// The daemon wants to unmount what is mounted at `place`, called `name`,

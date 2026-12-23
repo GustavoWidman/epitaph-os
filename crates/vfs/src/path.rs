@@ -155,6 +155,14 @@ impl Path {
         })
     }
 
+    /// Whether anybody but the caller, who has this one location, is at the
+    /// file itself: stands in the directory, has it open or walks through.
+    /// Only for a filesystem that keeps out of the table of names, which holds
+    /// what it knows.
+    pub fn is_held(&self) -> bool {
+        self.dentry.is_held()
+    }
+
     /// Whether anything is mounted on the mount that this is in.
     pub fn has_mounts(&self) -> bool {
         self.mount.has_children()

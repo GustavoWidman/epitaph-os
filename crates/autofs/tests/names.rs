@@ -79,3 +79,13 @@ fn a_listing_goes_on_whatever_comes_and_goes() {
     assert_eq!(listed(&names, 1, 9), [(2, "link".into()), (3, "a".into())]);
     assert_eq!(listed(&names, 3, 9), []);
 }
+
+#[test]
+fn a_path_leads_through_directories() {
+    let names = some();
+    assert_eq!(names.find_at(ROOT, b"a"), Some(&directory(2)));
+    assert_eq!(names.find_at(ROOT, b"a/b"), Some(&directory(3)));
+    for path in ["", "b", "a/", "a/b/c", "link/b"] {
+        assert_eq!(names.find_at(ROOT, path.as_bytes()), None, "{path}");
+    }
+}

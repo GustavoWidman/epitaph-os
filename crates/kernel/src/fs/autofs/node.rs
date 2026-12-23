@@ -39,9 +39,11 @@ pub(super) struct Node {
     own: Option<Own>,
     /// Where a symlink leads.
     target: Vec<u8>,
-    /// What it is called in the root, which never changes, if something is
-    /// mounted on it once somebody comes. Empty for the root itself.
-    pub awaits: Option<Vec<u8>>,
+    /// Of the directory it is in.
+    parent: u64,
+    /// What it is called, from the root on, which never changes. Empty for a
+    /// root that something is mounted on, and `None` for one with names.
+    pub name: Option<Vec<u8>>,
 }
 
 /// A [`Node`] in the tree of names.
@@ -67,7 +69,8 @@ impl Node {
             file_type: FileType::Directory,
             own: None,
             target: Vec::new(),
-            awaits: is_place.then(Vec::new),
+            parent: ROOT,
+            name: is_place.then(Vec::new),
         }
     }
 
@@ -89,6 +92,12 @@ impl Node {
         self.file_type == FileType::Symlink
     }
 
+    /// Whether something is mounted on it once somebody comes, and not only
+    /// below it.
+    pub fn is_place(&self) -> bool {
+        self.parent == ROOT && self.name.is_some()
+    }
+
     /// Whether something is in it.
     pub fn is_filled(&self) -> bool {
         !self.autofs.names.lock().is_empty(self.number)
@@ -96,10 +105,11 @@ impl Node {
 
     /// Whether it still has its name.
     pub fn is_there(&self) -> bool {
-        match &self.awaits {
+        match &self.name {
             Some(name) if !self.is_root() => {
+                let name = name.rsplit(|&byte| byte == b'/').next().unwrap_or(name);
                 let names = self.autofs.names.lock();
-                let there = names.find(ROOT, name);
+                let there = names.find(self.parent, name);
                 there.is_some_and(|there| there.0.number == self.number)
             }
             _ => true,
@@ -110,6 +120,14 @@ impl Node {
     pub fn name_from(&self, place: u64) -> Option<(u64, Vec<u8>)> {
         let mut some = self.autofs.names.lock().list(self.number, place, 1);
         some.pop().map(|(next, name, _)| (next, name))
+    }
+
+    /// What `name` in it is called from the root on.
+    fn path_to(&self, name: &[u8]) -> Vec<u8> {
+        match &self.name {
+            Some(own) => [own, name].join(&b'/'),
+            None => name.to_vec(),
+        }
     }
 
     fn remove(&self, name: &[u8], is_directory: bool) -> Result<()> {
@@ -140,8 +158,9 @@ impl Inode for Node {
         self.own().attributes.set(attr)
     }
 
+    /// Below a place too, where whoever comes waits while it goes.
     fn awaits_visitors(&self) -> bool {
-        self.awaits.is_some()
+        self.name.is_some()
     }
 
     /// Only the daemon changes the names.
@@ -180,14 +199,14 @@ impl Inode for Node {
         };
         let root = &self.autofs.root.attributes;
         let root = root.metadata(ROOT, FileType::Directory, Dev::new(0, 0));
-        let is_place = self.is_root() && self.awaits.is_none();
         let new = Arc::new(Node {
             autofs: self.autofs.clone(),
             number: self.autofs.next_number(),
             file_type: node.kind.file_type(),
             own: Some(Own::new(perm, root.uid, root.gid)),
             target,
-            awaits: is_place.then(|| name.to_vec()),
+            parent: self.number,
+            name: self.autofs.shown.is_indirect().then(|| self.path_to(name)),
         });
         let entry = Entry(new.clone());
         self.autofs.names.lock().add(self.number, name, entry)?;

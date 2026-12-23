@@ -130,8 +130,9 @@ in
   services.dbus.implementation = "broker";
   systemd.sockets.dbus.wantedBy = [ "sockets.target" ];
 
-  # The `automount` test starts it. Its maps have names that show before a
-  # visit and names that do not, and one whole path.
+  # The `automount` tests start it. Its maps have names that show before a
+  # visit and names that do not, one with mounts only below it, three deep, and
+  # one whole path.
   services.autofs = {
     enable = true;
     autoMaster =
@@ -140,6 +141,7 @@ in
           source -fstype=bind :/run/automount-source
           scratch -fstype=tmpfs,mode=0755 :tmpfs
           broken -fstype=bind :/run/automount-missing
+          tree /one -fstype=bind :/run/automount-source /two -fstype=tmpfs,mode=0755 :/tmpfs /two/three -fstype=tmpfs,mode=0755 :/tmpfs /two/three/four -fstype=bind :/run/automount-source
         '';
         paths = pkgs.writeText "auto.paths" ''
           /run/automount-path -fstype=bind :/run/automount-source

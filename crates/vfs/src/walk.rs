@@ -303,7 +303,10 @@ impl<'a> Walk<'a> {
     fn arrive(&self, path: &Path, visit: Visit) -> Result<Way> {
         let automount = path.mount.fs.automount();
         match automount.filter(|_| path.inode().awaits_visitors()) {
-            Some(_) if self.rules & RESOLVE_NO_XDEV != 0 => Err(Errno::EXDEV),
+            Some(automount) if self.rules & RESOLVE_NO_XDEV != 0 => {
+                let goes_on = automount.is_on_the_way(path);
+                goes_on.then_some(Way::On).ok_or(Errno::EXDEV)
+            }
             Some(automount) => automount.arrive(path, visit != Visit::Look),
             None => Ok(Way::On),
         }
