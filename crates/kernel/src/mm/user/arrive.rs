@@ -75,6 +75,11 @@ impl KeptPages {
         self.len
     }
 
+    /// The frame of the first page, if that is there.
+    pub fn first(&self) -> Option<PhysAddr> {
+        self.get(0)
+    }
+
     /// The frame of page `index`, if that is there.
     fn get(&self, index: u64) -> Option<PhysAddr> {
         let after = self.runs.partition_point(|run| run.page <= index);

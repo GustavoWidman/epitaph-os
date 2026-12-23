@@ -33,6 +33,7 @@ use crate::{
         Task,
     },
     sync::IrqSpinLock,
+    vdso,
 };
 
 const NANOS: i128 = 1_000_000_000;
@@ -220,6 +221,14 @@ fn change<R>(change: impl FnOnce(&mut State) -> Result<(R, bool), Errno>) -> Res
 /// on when.
 pub fn is_settable(wall: Duration) -> bool {
     wall.as_secs() <= LAST_SECOND
+}
+
+/// Has every vDSO compute the time as the kernel does, after there is another
+/// one.
+pub fn tell_vdso() {
+    // Whoever changes the clock holds this.
+    let _state = STATE.lock();
+    vdso::update(params());
 }
 
 /// Sets the clock to `wall`.
