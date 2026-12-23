@@ -13,6 +13,14 @@ ended() {
 }
 trap 'ended $?' EXIT
 
+# away reboot|poweroff: the end of a step that passed. The service manager then
+# stops this unit, which is no failure of the step.
+away() {
+    trap '' TERM
+    systemctl --no-block "$1"
+    exit 0
+}
+
 # fails COMMAND: as `set -e` does not end the script at a `!`.
 fails() {
     if "$@"; then return 1; fi
@@ -394,8 +402,7 @@ case $step in
         started epitaph one
         confirmed
         next end
-        systemctl --no-block poweroff
-        exit 0
+        away poweroff
         ;;
 
     # The life in which a boot fails before anyone confirmed it, again and again.
@@ -472,8 +479,7 @@ case $step in
         grep -q "did not lower the count" /tmp/switch
         fails grep preferred /boot/loader/loader.conf
         next end
-        systemctl --no-block poweroff
-        exit 0
+        away poweroff
         ;;
 
     # The life in which Epitaph leaves the configuration and comes back.
@@ -563,8 +569,7 @@ case $step in
         grep -A 1 '^installed: ' /tmp/status | grep -q 'its boot failed'
         test "$(readlink -f $profile)" = "$(readlink $test/systems/hangs)"
         next end
-        systemctl --no-block poweroff
-        exit 0
+        away poweroff
         ;;
 
     # The machine that hangs, where no crash may start Epitaph again.
@@ -600,9 +605,8 @@ case $step in
         started linux strict
         answered
         next end
-        systemctl --no-block poweroff
-        exit 0
+        away poweroff
         ;;
     *) false ;;
 esac
-systemctl --no-block reboot
+away reboot
