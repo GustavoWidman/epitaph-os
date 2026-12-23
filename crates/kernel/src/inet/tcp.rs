@@ -962,7 +962,10 @@ impl TcpSocket {
         match choice {
             Choice::Automatic => state.port = Some(self.counted(state)),
             Choice::Asked => {
-                (tables.tcp).update(port, self, |held| held.remote = Some(remote))?;
+                (tables.tcp).update(port, self, |held| {
+                    held.remote = Some(remote);
+                    held.hold.addr = local.ip();
+                })?;
             }
         }
         let ts_offset = sent_hash(local, remote, Sent::Timestamps) as u32;
@@ -2140,13 +2143,18 @@ impl TcpSocket {
             pair.close();
         }
         let address = state.address();
+        let ports = &self.net.inet.tcp;
+        let was_connected = state.hashed.is_some();
         if let Some(key) = state.hashed.take() {
             self.net.inet.connections.remove(key, self);
         }
         if !state.keeps_port() {
             if let (Some(held), Some(local)) = (state.port.take(), address) {
-                self.net.inet.tcp.remove(local, self, held);
+                ports.remove(local, self, held);
             }
+        } else if let Some(bound) = state.local.filter(|_| was_connected) {
+            // It has the port as it was bound again.
+            let _ = ports.update(bound.port(), self, |held| held.hold.addr = bound.ip());
         }
         if let Some(key) = state.timer.take() {
             timer::cancel(key);

@@ -160,6 +160,38 @@ fn group() {
     }
 }
 
+/// A TCP connection has the port at its own address alone.
+fn stream() {
+    let listener = must(open(SOCK_STREAM, false, HERE, 0), "bind");
+    must(listen(&listener, 1), "listen");
+    let to = must(local_addr(&listener), "an address");
+    let socket = must(open(SOCK_STREAM, false, ANY, PORT), "bind");
+    let free = |address| open(SOCK_STREAM, false, address, PORT).is_ok();
+    expect(
+        [free(HERE), free(ELSEWHERE)],
+        [false, false],
+        "before connect",
+    );
+    must(connect(&socket, to), "connect");
+    expect(name(&socket), (HERE, PORT), "a connection's name");
+    expect(
+        [free(HERE), free(ELSEWHERE)],
+        [false, true],
+        "a connection's port",
+    );
+    // A connection that nobody took leaves the socket as it was bound.
+    drop(socket);
+    drop(listener);
+    let socket = must(open(SOCK_STREAM, false, ANY, PORT + 2), "bind");
+    expect(connect(&socket, to).is_err(), true, "connect to nobody");
+    let free = |address| open(SOCK_STREAM, false, address, PORT + 2).is_ok();
+    expect(
+        [free(HERE), free(ELSEWHERE)],
+        [false, false],
+        "after a connection that nobody took",
+    );
+}
+
 fn main() {
     let machine = Machine::new();
     machine.address("lo", "fd00::9/128");
@@ -169,5 +201,6 @@ fn main() {
         narrow(ANY6, HERE6, ELSEWHERE6);
         group();
         chosen();
+        stream();
     });
 }
