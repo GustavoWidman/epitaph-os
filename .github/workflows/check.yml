@@ -286,6 +286,11 @@ jobs:
           EPITAPH_TIMEOUT_SCALE: "4"
           EPITAPH_SHARED_HOST: "1"
         run: cargo xtask test rust --kernel epitaph --jobs 2
+      - name: Lint a program for Epitaph
+        run: >-
+          nix develop .#epitaph --command cargo clippy --locked
+          --manifest-path userspace/tests/rust/Cargo.toml --target-dir userspace/tests/target
+          --target x86_64-unknown-epitaph -- --deny warnings
       - name: Keep the boot logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

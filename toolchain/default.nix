@@ -58,6 +58,29 @@ let
     done
     exec ${rust}/bin/rustc "$@"
   '';
+  # cargo-clippy has Cargo call the clippy-driver beside itself, which knows
+  # neither the targets nor their standard library.
+  clippy = pkgs.runCommand "clippy" { } ''
+    mkdir -p $out/bin
+    cp ${rust}/bin/cargo-clippy $out/bin/
+    cp ${driver} $out/bin/clippy-driver
+    # Where it looks for the compiler's library.
+    ln -s ${rust}/lib $out/lib
+  '';
+  driver = pkgs.writeShellScript "clippy-driver" ''
+    for arg in "$@"; do
+      case "$arg" in
+        *-unknown-epitaph)
+          rustc=$1
+          shift
+          export RUST_TARGET_PATH=${sysroot} RUSTC_BOOTSTRAP=1
+          exec ${pkgs.python3}/bin/python3 ${./cfg.py} rustc \
+            ${rust}/bin/clippy-driver "$rustc" -Zunstable-options --sysroot ${sysroot} "$@"
+          ;;
+      esac
+    done
+    exec ${rust}/bin/clippy-driver "$@"
+  '';
   runner = pkgs.writeShellScript "build-script" ''
     exec ${pkgs.python3}/bin/python3 ${./cfg.py} build "$@"
   '';
@@ -79,7 +102,7 @@ let
 in pkgs.mkShell {
   packages = [ rust ];
   shellHook = ''
-    export PATH=${compiler}/bin:$PATH
+    export PATH=${compiler}/bin:${clippy}/bin:$PATH
     export RUSTC=${compiler}/bin/rustc RUSTC_WRAPPER=
     # Cargo's host runner supplies the target environment for build scripts.
     export RUSTC_BOOTSTRAP=1 CARGO_UNSTABLE_TARGET_APPLIES_TO_HOST=true

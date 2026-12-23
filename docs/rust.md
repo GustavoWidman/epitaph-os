@@ -10,6 +10,8 @@ cargo build --target aarch64-unknown-epitaph
 cargo build --target x86_64-unknown-epitaph
 ```
 
+`cargo check`, `cargo test --no-run` and `cargo clippy` take the same `--target`.
+
 To run it, use another terminal at the checkout.
 
 ```sh
