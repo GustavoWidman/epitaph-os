@@ -241,6 +241,8 @@ pub fn statmount(request: u64, buf: u64, size: u64, flags: u32) -> Result {
     let (ns, root) = request.namespace(Errno::EPERM)?;
     let mount = mount_in(&ns, &root, request.id)?;
     let (head, texts) = describe(&mount, &ns, &root, request.param);
+    // An unmount waits for this, but not for the program's memory.
+    drop(mount);
     let fixed = size_of::<Statmount>() as u64;
     if !texts.is_empty() && fixed + texts.len() as u64 > size {
         return Err(Errno::EOVERFLOW);
@@ -360,9 +362,11 @@ pub fn listmount(request: u64, ids: u64, room: u64, flags: u32) -> Result {
         return Err(Errno::EINVAL);
     }
     let (ns, root) = request.namespace(Errno::ENOENT)?;
-    let top = match request.id {
-        ROOT => root,
-        id => mount_in(&ns, &root, id)?,
+    // Looked up anew for each piece, since an unmount waits for this but not
+    // for the program's memory.
+    let top = || match request.id {
+        ROOT => Ok(root.clone()),
+        id => mount_in(&ns, &root, id),
     };
     let back = flags & LISTMOUNT_REVERSE != 0;
     let mut next = match after.checked_sub(UNIQUE) {
@@ -377,6 +381,11 @@ pub fn listmount(request: u64, ids: u64, room: u64, flags: u32) -> Result {
         let most = AT_ONCE.min((room - told) as usize);
         some.clear();
         let from = next;
+        let top = match top() {
+            // It was there for what the program has already.
+            Err(_) if told != 0 => break,
+            top => top?,
+        };
         let look = |mount: &Path| {
             let id = mount.mount_id();
             if unique(id) != request.id && mount.is_under(&top) {
@@ -389,6 +398,7 @@ pub fn listmount(request: u64, ids: u64, room: u64, flags: u32) -> Result {
             true => ns.visit_roots_back_from(from, look),
             false => ns.visit_roots_from(from, look),
         }
+        drop(top);
         uaccess::copy_to_user(ids.wrapping_add(told * size_of::<u64>() as u64), &some)?;
         let count = some.len() / size_of::<u64>();
         told += count as u64;
