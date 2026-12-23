@@ -160,13 +160,26 @@ impl<S: BlockSource> Filesystem<S> {
         }
     }
 
-    /// A leaf read from the transaction is already trusted. A hundred
-    /// edits to the same leaf need just one checksum, before commit.
-    fn changed_leaf(&self, dir: &Inode, physical: u64) -> Result<(), Error> {
-        if self.csum() {
-            self.running()?.txn.changed_leaf(physical, dir.csum_seed);
+    /// [`Filesystem::edit`] for the leaf of `dir` in block `physical`. A leaf
+    /// read from the transaction is already trusted. A hundred edits to the
+    /// same leaf need just one checksum, before commit.
+    fn edit_leaf<R>(
+        &self,
+        dir: &Inode,
+        physical: u64,
+        edit: impl FnOnce(&mut [u8]) -> R,
+    ) -> Result<R, Error> {
+        if !self.csum() {
+            return self.edit(physical, edit);
         }
-        Ok(())
+        let txn = &self.running()?.txn;
+        let edit = match txn.edit_leaf(physical, dir.csum_seed, edit) {
+            Ok(done) => return Ok(done),
+            Err(edit) => edit,
+        };
+        self.ready(physical)?;
+        let done = txn.edit_leaf(physical, dir.csum_seed, edit);
+        Ok(done.unwrap_or_else(|_| unreachable!("the block was brought")))
     }
 
     /// Finds room and inserts in one pass. Take a writable copy only if
@@ -202,13 +215,12 @@ impl<S: BlockSource> Filesystem<S> {
         let Some((at, used, len)) = space else {
             return Ok(false);
         };
-        self.edit(physical, |block| {
+        self.edit_leaf(dir, physical, |block| {
             if used != 0 {
                 set16(block, at + 4, used as u16);
             }
             put_entry(block, at + used, ino, len, name, file_type);
         })?;
-        self.changed_leaf(dir, physical)?;
         Ok(true)
     }
 
@@ -773,14 +785,13 @@ impl<S: BlockSource> Filesystem<S> {
     ) -> Result<Undo, Error> {
         match region {
             Region::Block(physical) => {
-                let old = self.edit(physical, |block| {
+                let old = self.edit_leaf(dir, physical, |block| {
                     let head = &mut block[at..at + ENTRY_HEAD];
                     let mut old = [0; ENTRY_HEAD];
                     old.copy_from_slice(head);
                     edit(head);
                     old
                 })?;
-                self.changed_leaf(dir, physical)?;
                 Ok(Undo::Head(physical, at, old))
             }
             Region::Inline(0) => {

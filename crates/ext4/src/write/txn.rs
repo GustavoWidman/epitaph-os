@@ -95,11 +95,22 @@ impl<L: Locks> Txn<L> {
         });
     }
 
-    /// Notes that block `block`, a directory leaf that the transaction has,
-    /// needs its checksum, with `seed`, at the commit.
-    pub(super) fn changed_leaf(&self, block: u64, seed: u32) {
+    /// [`Txn::edit`] for a directory leaf, which gets its checksum, with
+    /// `seed`, at the commit.
+    pub(super) fn edit_leaf<R, F: FnOnce(&mut [u8]) -> R>(
+        &self,
+        block: u64,
+        seed: u32,
+        edit: F,
+    ) -> Result<R, F> {
         self.part(block)
-            .with(|part| part.leaves.insert(block, seed));
+            .with(|part| match part.blocks.get_mut(&block) {
+                Some(bytes) => {
+                    part.leaves.insert(block, seed);
+                    Ok(edit(&mut Arc::make_mut(bytes)[..]))
+                }
+                None => Err(edit),
+            })
     }
 
     /// Drops the copies of `blocks`, which were freed.
