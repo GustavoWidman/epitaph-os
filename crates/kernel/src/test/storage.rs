@@ -60,6 +60,11 @@ pub(super) const TESTS: &[Test] = &[
     ("ext4_inode_beside_others", ext4_inode_beside_others),
     ("ext4_names_beside_others", ext4_names_beside_others),
     ("ext4_names_beside_a_remount", ext4_names_beside_a_remount),
+    ("ext4_lookup_beside_create", ext4_lookup_beside_create),
+    ("ext4_handle_beside_removal", ext4_handle_beside_removal),
+    ("ext4_commit_beside_names", ext4_commit_beside_names),
+    ("ext4_claim_beside_names", ext4_claim_beside_names),
+    ("ext4_promise_beside_names", ext4_promise_beside_names),
     ("ext4_too_large_for_a_commit", ext4_too_large_for_a_commit),
     ("ext4_short_of_memory", ext4_short_of_memory),
     ("kernel_waits_for_memory", kernel_waits_for_memory),
@@ -1413,20 +1418,28 @@ impl Other {
         Ok(other)
     }
 
-    /// Has it work once more, and gives it a moment for that. It is not
-    /// through by then if it waits for the caller.
-    fn work(&self) {
+    /// Has it work once more, and gives it a moment for that. Returns whether
+    /// it is through by then, which it is not if it waits for the caller.
+    fn work(&self) -> bool {
         let goal = self.wanted.fetch_add(1, Ordering::Release) + 1;
         let end = time::now() + Duration::from_millis(200);
         while self.done.load(Ordering::Acquire) < goal && time::now() < end {
             sched::sleep(Duration::from_millis(1));
         }
+        self.done.load(Ordering::Acquire) >= goal
     }
 
     fn end(&self) -> TestResult {
         self.over.store(true, Ordering::Release);
         self.join.wait(1)
     }
+}
+
+/// A new disk in memory, mounted to write.
+fn small_disk() -> Result<Arc<ext4fs::Ext4Fs>, &'static str> {
+    let (device, _) = ram_device(writable_image(), 128);
+    ext4fs::mount(device, String::from("ram"), false)
+        .map_err(|_| "the image did not mount read-write")
 }
 
 /// Makes a file of `len` bytes at `name` and removes it.
@@ -1471,8 +1484,10 @@ fn ext4_room_beside_others() -> TestResult {
             move |point| match point {
                 // Somebody else commits first.
                 Point::NoRoom => drop(fs.sync()),
-                Point::Turn if turns.fetch_add(1, Ordering::Relaxed) < tries => other.work(),
-                Point::Turn | Point::Transaction => {}
+                Point::Turn if turns.fetch_add(1, Ordering::Relaxed) < tries => {
+                    other.work();
+                }
+                _ => {}
             }
         };
         let made = with_pauses(hook, || mine.fallocate(FallocFlags(0), 0, len));
@@ -1532,8 +1547,10 @@ fn ext4_inode_beside_others() -> TestResult {
         let turns = AtomicUsize::new(0);
         move |point| match point {
             Point::NoRoom => drop(root.unlink(b"file-0")),
-            Point::Turn if turns.fetch_add(1, Ordering::Relaxed) == 0 => other.work(),
-            Point::Turn | Point::Transaction => {}
+            Point::Turn if turns.fetch_add(1, Ordering::Relaxed) == 0 => {
+                other.work();
+            }
+            _ => {}
         }
     };
     let made = with_pauses(hook, || create(b"mine"));
@@ -1666,6 +1683,265 @@ fn ext4_names_beside_a_remount() -> TestResult {
         check(root.lookup(b"file").is_ok(), "the file is gone")?;
         check(root.lookup(b"dir").is_ok(), "the directory is gone")?;
     }
+    fs.unmounted();
+    Ok(())
+}
+
+/// A name that is made while somebody looks for it on the disk is there for
+/// everybody after that: the look does not leave behind that there is none.
+fn ext4_lookup_beside_create() -> TestResult {
+    use ext4fs::pause::Point;
+    let fs = small_disk()?;
+    let root = fs.root();
+    let other = {
+        let root = root.clone();
+        Other::start(move || {
+            let made = root.create(b"new", new_node(vfs::NodeKind::Regular));
+            made.map(drop).map_err(|_| "create failed")
+        })?
+    };
+    let hook = {
+        let other = other.clone();
+        move |point| {
+            if point == Point::Looked {
+                other.work();
+            }
+        }
+    };
+    let found = with_pauses(hook, || root.lookup(b"new"));
+    other.end()?;
+    check(
+        found.is_ok() || found.err() == Some(Errno::ENOENT),
+        "the lookup failed",
+    )?;
+    check(root.lookup(b"new").is_ok(), "a new name is not there")?;
+    fs.unmounted();
+    Ok(())
+}
+
+/// A file that goes between the read of its inode and the look for its node is
+/// gone for who asked for it, by its handle or by its name. The next file with
+/// its number is another one.
+fn ext4_handle_beside_removal() -> TestResult {
+    use ext4fs::pause::Point;
+    for (by_name, is_reused) in [(false, false), (false, true), (true, false), (true, true)] {
+        let fs = small_disk()?;
+        let root = fs.root();
+        let old = root.create(b"old", new_node(vfs::NodeKind::Regular));
+        let old = old.map_err(|_| "create failed")?;
+        let (ino, handle) = (old.metadata().ino, old.handle().ok_or("no handle")?);
+        drop(old);
+        fs.sync().map_err(|_| "sync failed")?;
+        ext4fs::forget_unused(usize::MAX);
+
+        let other = {
+            let root = root.clone();
+            Other::start(move || {
+                root.unlink(b"old").map_err(|_| "unlink failed")?;
+                if is_reused {
+                    let made = root.create(b"new", new_node(vfs::NodeKind::Directory));
+                    made.map_err(|_| "mkdir failed")?;
+                }
+                Ok(())
+            })?
+        };
+        let hook = {
+            let (other, is_first) = (other.clone(), AtomicBool::new(true));
+            move |point| {
+                if point == Point::Found && is_first.swap(false, Ordering::Relaxed) {
+                    other.work();
+                }
+            }
+        };
+        let found = with_pauses(hook, || match by_name {
+            true => root.lookup(b"old"),
+            false => fs.by_handle(&handle),
+        });
+        other.end()?;
+        let gone = if by_name {
+            Errno::ENOENT
+        } else {
+            Errno::ESTALE
+        };
+        check(found.err() == Some(gone), "a file that is gone was found")?;
+        if !is_reused {
+            let made = root.create(b"new", new_node(vfs::NodeKind::Directory));
+            made.map_err(|_| "mkdir failed")?;
+        }
+        let new = root.lookup(b"new").map_err(|_| "no new directory")?;
+        let new = new.metadata();
+        check(new.ino == ino, "the number was not used again")?;
+        check(
+            new.file_type == vfs::FileType::Directory,
+            "a new directory is the file that had its number",
+        )?;
+        fs.unmounted();
+    }
+    Ok(())
+}
+
+/// A commit waits for a change of names that has begun.
+fn ext4_commit_beside_names() -> TestResult {
+    use ext4fs::pause::Point;
+    let fs = small_disk()?;
+    let root = fs.root();
+    fs.sync().map_err(|_| "sync failed")?;
+    let other = {
+        let fs = fs.clone();
+        Other::start(move || fs.sync().map_err(|_| "sync failed"))?
+    };
+    let has_come_between = Arc::new(AtomicBool::new(false));
+    let shared = Arc::new(AtomicUsize::new(0));
+    let hook = {
+        let (other, between, shared) = (other.clone(), has_come_between.clone(), shared.clone());
+        move |point| {
+            if point == Point::Beside {
+                shared.fetch_add(1, Ordering::Relaxed);
+                between.fetch_or(other.work(), Ordering::Relaxed);
+            }
+        }
+    };
+    let changed = with_pauses(hook, || -> Result<(), Errno> {
+        root.create(b"file", new_node(vfs::NodeKind::Regular))?;
+        root.create(b"dir", new_node(vfs::NodeKind::Directory))?;
+        root.rename(b"file", &root, b"moved", vfs::RenameMode::Replace)?;
+        root.unlink(b"moved")?;
+        root.rmdir(b"dir")
+    });
+    other.end()?;
+    check(changed.is_ok(), "a change failed")?;
+    check(
+        shared.load(Ordering::Relaxed) == 5,
+        "a change had the filesystem alone on an empty disk",
+    )?;
+    check(
+        !has_come_between.load(Ordering::Relaxed),
+        "a transaction ended in the middle of a change",
+    )?;
+    fs.unmounted();
+    Ok(())
+}
+
+/// The length in pages of the longest file that `fs` has room for.
+fn longest_file(fs: &ext4fs::Ext4Fs) -> Result<u64, &'static str> {
+    let root = fs.root();
+    fs.sync().map_err(|_| "sync failed")?;
+    let mut pages = fs.stats().ok_or("no statfs counts")?.free_blocks;
+    let file = root.create(b"probe", new_node(vfs::NodeKind::Regular));
+    let file = file.map_err(|_| "create failed")?;
+    while file.fallocate(FallocFlags(0), 0, pages * PAGE).is_err() {
+        pages -= 1;
+        check(pages != 0, "no room on an empty disk")?;
+    }
+    drop(file);
+    root.unlink(b"probe").map_err(|_| "unlink failed")?;
+    fs.sync().map_err(|_| "sync failed")?;
+    Ok(pages)
+}
+
+/// Who claims what a commit frees gets it all, though a change of names that
+/// may take a block of it is just about to begin.
+fn ext4_claim_beside_names() -> TestResult {
+    use ext4fs::pause::Point;
+    let fs = small_disk()?;
+    let root = fs.root();
+    let mine = root.create(b"mine", new_node(vfs::NodeKind::Regular));
+    let mine = mine.map_err(|_| "create failed")?;
+    let pages = longest_file(&fs)?;
+    // So that the file needs the commit, and names do not.
+    make_and_remove(&root, b"first", pages / 2 * PAGE).map_err(|_| "no room for half")?;
+
+    let me = sched::current().id();
+    let claims = Arc::new(AtomicBool::new(false));
+    let is_over = Arc::new(AtomicBool::new(false));
+    let wait_for = |flag: &AtomicBool| {
+        let end = time::now() + Duration::from_millis(500);
+        while !flag.load(Ordering::Acquire) && time::now() < end {
+            sched::sleep(Duration::from_millis(1));
+        }
+    };
+    let other = Other::start(move || {
+        let made = mine.fallocate(FallocFlags(0), 0, pages * PAGE);
+        check(made.is_ok(), "somebody else took what was claimed")
+    })?;
+    ext4fs::pause::set(Some({
+        let (claims, is_over, other) = (claims.clone(), is_over.clone(), other.clone());
+        let is_first = AtomicBool::new(true);
+        Arc::new(move |point| match (point, sched::current().id() == me) {
+            (Point::Share, true) if is_first.swap(false, Ordering::Relaxed) => {
+                other.wanted.fetch_add(1, Ordering::Release);
+                wait_for(&claims);
+            }
+            // It has claimed what it needs.
+            (Point::Turn, false) if !claims.swap(true, Ordering::AcqRel) => wait_for(&is_over),
+            _ => {}
+        })
+    }));
+    // It waits for its turn, and may find no room after the file.
+    let made = root.create(b"dir", new_node(vfs::NodeKind::Directory));
+    is_over.store(true, Ordering::Release);
+    let ended = other.end();
+    ext4fs::pause::set(None);
+    ended?;
+    check(claims.load(Ordering::Relaxed), "the file claimed nothing")?;
+    check(
+        made.is_ok() || made.err() == Some(Errno::ENOSPC),
+        "mkdir failed",
+    )?;
+    fs.unmounted();
+    Ok(())
+}
+
+/// Written data is not promised the blocks that a change of names, which has
+/// begun, may still take.
+fn ext4_promise_beside_names() -> TestResult {
+    use ext4fs::pause::Point;
+    let fs = small_disk()?;
+    let root = fs.root();
+    let made = root.create(b"written", new_node(vfs::NodeKind::Regular));
+    let written = made.map_err(|_| "create failed")?;
+    let pages = longest_file(&fs)?;
+    // The last few of what fits are written, the rest is another file's.
+    const LAST: u64 = 8;
+    let rest = root.create(b"rest", new_node(vfs::NodeKind::Regular));
+    let rest = rest.map_err(|_| "create failed")?;
+    rest.fallocate(FallocFlags(0), 0, (pages - LAST) * PAGE)
+        .map_err(|_| "no room for the rest")?;
+    let other = {
+        let written = written.clone();
+        Other::start(move || {
+            let page = [1; PAGE as usize];
+            for index in 0..LAST {
+                match written.write_at(vfs::WriteAt::Offset(index * PAGE), &page) {
+                    Ok(_) | Err(Errno::ENOSPC) => {}
+                    Err(_) => return Err("a write failed"),
+                }
+            }
+            Ok(())
+        })?
+    };
+    let shared = Arc::new(AtomicBool::new(false));
+    let is_promised = Arc::new(AtomicBool::new(false));
+    let hook = {
+        let (other, shared, promised) = (other.clone(), shared.clone(), is_promised.clone());
+        move |point| {
+            if point == Point::Beside && !shared.swap(true, Ordering::Relaxed) {
+                promised.store(other.work(), Ordering::Relaxed);
+            }
+        }
+    };
+    let made = with_pauses(hook, || {
+        root.create(b"dir", new_node(vfs::NodeKind::Directory))
+    });
+    other.end()?;
+    check(made.is_ok(), "mkdir failed")?;
+    check(shared.load(Ordering::Relaxed), "mkdir was alone")?;
+    check(
+        !is_promised.load(Ordering::Relaxed),
+        "data was promised the blocks of a change",
+    )?;
+    let synced = written.fsync(false);
+    check(synced.is_ok(), "written data found no room")?;
     fs.unmounted();
     Ok(())
 }

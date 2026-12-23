@@ -70,8 +70,8 @@ use vfs::{
     ahead::{Faults, Marks, Nearby, Reads},
     flags, Acl, AclKind, Acls, Arrival, Cached, Dev, DirEntry, DirectIo, FileSystem, FileType,
     FileUsage, FsStats, Handle, Inode, Known, Metadata, NameLock, NewNode, Page, PageSet,
-    PollEvents, RenameMode, SetAttr, Tag, TimeSet, Told, TrimRange, Watcher, WriteAt, WriteErrors,
-    PAGE_SIZE, S_ISGID, S_ISUID, XATTR_CREATE, XATTR_REPLACE,
+    PollEvents, RenameMode, SetAttr, SleepyMutex, Tag, TimeSet, Told, TrimRange, Watcher, WriteAt,
+    WriteErrors, PAGE_SIZE, S_ISGID, S_ISUID, XATTR_CREATE, XATTR_REPLACE,
 };
 
 use crate::{
@@ -353,6 +353,8 @@ mod mounted {
         committed: AtomicU64,
         /// How many transactions were taken out to be written.
         taken: AtomicU64,
+        /// How many change names beside each other.
+        sharers: AtomicU64,
     }
 
     /// The available count and whether a commit can return blocks must
@@ -376,6 +378,13 @@ mod mounted {
             (promised == 0 && self.0 & Self::UNCOMMITTED == 0)
                 || promised + NAME_CHANGE_BLOCKS <= self.0 & !Self::UNCOMMITTED
         }
+
+        /// This, with no more available than `before` had, as others may have
+        /// taken more since the counts were read.
+        fn at_most(&self, before: u64) -> u64 {
+            let available = |space: u64| space & !Self::UNCOMMITTED;
+            (self.0 | before) & Self::UNCOMMITTED | available(self.0).min(available(before))
+        }
     }
 
     impl Mounted {
@@ -387,6 +396,7 @@ mod mounted {
                 limit: AtomicUsize::new(fs.transaction_limit()),
                 committed: AtomicU64::new(sequence_value(fs.committed_sequence())),
                 taken: AtomicU64::new(0),
+                sharers: AtomicU64::new(0),
                 fs: RwLock::new(fs),
             }
         }
@@ -400,6 +410,24 @@ mod mounted {
                 mounted: self,
                 fs: self.fs.write(),
             }
+        }
+
+        /// The filesystem for a change of names beside others.
+        pub(super) fn share(&self) -> Sharer<'_> {
+            let fs = self.fs.read();
+            let others = self.sharers.fetch_add(1, Ordering::SeqCst);
+            Sharer {
+                mounted: self,
+                at_once: others + 1,
+                fs,
+            }
+        }
+
+        /// The most blocks that those who change names beside each other may
+        /// still take. Whoever compares it with what is free asks this first:
+        /// one that is not counted any more has taken its blocks.
+        pub(super) fn blocks_for_names(&self) -> u64 {
+            self.sharers.load(Ordering::SeqCst) * NAME_CHANGE_BLOCKS
         }
 
         pub(super) fn space(&self) -> Space {
@@ -434,6 +462,53 @@ mod mounted {
         pub(super) fn filling(&self) -> bool {
             let limit = self.limit.load(Ordering::Relaxed);
             self.pending.load(Ordering::Acquire) > limit - limit / 4
+        }
+    }
+
+    /// The filesystem, shared, for a change of names.
+    pub(super) struct Sharer<'a> {
+        mounted: &'a Mounted,
+        /// How many there were with this one when it came.
+        at_once: u64,
+        fs: ReadGuard<'a, Filesystem<Source>>,
+    }
+
+    impl Sharer<'_> {
+        /// Whether each of those who are here finds the blocks and the inode
+        /// that it may need, beside `promised` blocks and an inode for who
+        /// waits for one. Those who come later ask for themselves.
+        pub(super) fn has_room(&self, promised: u64) -> bool {
+            let stats = self.stats();
+            promised + self.at_once * NAME_CHANGE_BLOCKS <= stats.takeable_blocks()
+                && self.at_once < u64::from(stats.free_inodes)
+        }
+    }
+
+    impl Deref for Sharer<'_> {
+        type Target = Filesystem<Source>;
+
+        fn deref(&self) -> &Self::Target {
+            &self.fs
+        }
+    }
+
+    impl Drop for Sharer<'_> {
+        fn drop(&mut self) {
+            // Of those here, any may come last, so each only takes from what
+            // is there and adds to what is pending. A block that a change gave
+            // back counts again once somebody has the filesystem alone.
+            let space = Space::new(&self.stats());
+            let _ = self
+                .mounted
+                .space
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |before| {
+                    let space = space.at_most(before);
+                    (space != before).then_some(space)
+                });
+            self.mounted
+                .pending
+                .fetch_max(self.pending_blocks(), Ordering::AcqRel);
+            self.mounted.sharers.fetch_sub(1, Ordering::SeqCst);
         }
     }
 
@@ -586,7 +661,7 @@ impl Drop for Turn<'_> {
     }
 }
 
-/// Where a search for room can lose to others, for tests to have it lose.
+/// Where others can come between two steps, for tests to have them come.
 pub(crate) mod pause {
     #[derive(Clone, Copy, PartialEq)]
     pub(crate) enum Point {
@@ -596,6 +671,14 @@ pub(crate) mod pause {
         Turn,
         /// It is about to look for room in the transaction.
         Transaction,
+        /// It is about to ask for the filesystem with others.
+        Share,
+        /// It has the filesystem with others, and room beside them.
+        Beside,
+        /// A name was looked for on the disk, and the answer is not kept yet.
+        Looked,
+        /// An inode was read that has no node yet.
+        Found,
     }
 
     #[cfg(feature = "ktest")]
@@ -660,6 +743,27 @@ impl Drop for Claim<'_> {
     }
 }
 
+/// The directories whose names a change changes, which holds their `io` in this
+/// order.
+type Dirs<'a> = [Option<&'a Node>; 2];
+
+/// The blocks that a change of names leaves, beside those promised.
+#[derive(Clone, Copy, Default)]
+struct Left {
+    /// Those that are not the caller's to take.
+    kept: u64,
+    /// The claimed ones are the caller's own, so it need not leave them.
+    has_turn: bool,
+}
+
+/// `done`, or `None` if the transaction had no room for it.
+fn fits<T>(done: Result<T, Error>) -> Result<Option<T>, Errno> {
+    match done {
+        Err(Error::TransactionFull) => Ok(None),
+        done => done.map(Some).map_err(report),
+    }
+}
+
 /// Whether the calling thread is about to end.
 fn is_killed() -> bool {
     let task = sched::current();
@@ -703,6 +807,20 @@ impl Shared {
         }
     }
 
+    /// The filesystem for a change of names beside others that leaves alone
+    /// `kept` blocks, beside those promised. `None` where somebody claims
+    /// blocks, or where there may be too few for all who change names: there
+    /// it has to have the filesystem alone, and what it lacks is lacking.
+    fn beside_others(&self, kept: u64) -> Option<mounted::Sharer<'_>> {
+        let fs = self.fs.share();
+        // With the filesystem in hand: who claims blocks waits for those who
+        // had it before. A promise is made first and then looks for those who
+        // are here, so one of the two sees the other.
+        let is_claimed = self.claimed.load(Ordering::SeqCst) != 0;
+        let promised = self.reserved.load(Ordering::SeqCst);
+        (!is_claimed && fs.has_room(promised + kept)).then_some(fs)
+    }
+
     /// The filesystem for a change that takes blocks nobody reserved, of
     /// which it leaves those that are not the caller's to take. The next
     /// one to write it is free of that.
@@ -719,6 +837,16 @@ impl Shared {
         if kept != 0 {
             fs.keep_blocks(kept + self.reserved.load(Ordering::Relaxed));
         }
+    }
+
+    /// Has the change of names that `fs` is for leave the blocks that `left`
+    /// says, and those promised.
+    fn leave(&self, fs: &mut Filesystem<Source>, left: Left) {
+        let claimed = match left.has_turn {
+            true => 0,
+            false => self.claimed.load(Ordering::Relaxed),
+        };
+        fs.keep_blocks(left.kept + claimed + self.reserved.load(Ordering::Relaxed));
     }
 
     fn writable(&self) -> Result<(), Errno> {
@@ -1221,13 +1349,18 @@ impl Shared {
     ///
     /// It waits no longer than it takes for its turn to commit, though others
     /// may find room before it time and again.
+    ///
+    /// `attempt` gets to know whether it is to stay within the limit of the
+    /// transaction, and is one of [`Shared::try_names`] and
+    /// [`Shared::try_alone`].
     fn in_transaction<T>(
         &self,
-        attempt: impl Fn(&mut Filesystem<Source>) -> Result<T, Error>,
+        attempt: impl Fn(bool) -> Result<Option<T>, Errno>,
     ) -> Result<T, Errno> {
         for _ in 0..WAITS_FOR_TRANSACTION {
             let taken = self.fs.taken();
-            if let Some(done) = self.try_names(true, &attempt)? {
+            pause::come_to(pause::Point::Transaction);
+            if let Some(done) = attempt(true)? {
                 return Ok(done);
             }
             if !sched::may_wait() {
@@ -1248,36 +1381,64 @@ impl Shared {
     /// next ones fail with them.
     fn in_own_turn<T>(
         &self,
-        attempt: impl Fn(&mut Filesystem<Source>) -> Result<T, Error>,
+        attempt: impl Fn(bool) -> Result<Option<T>, Errno>,
     ) -> Result<T, Errno> {
-        if let Some(done) = self.try_names(true, &attempt)? {
+        pause::come_to(pause::Point::Transaction);
+        if let Some(done) = attempt(true)? {
             return Ok(done);
         }
         match self.commit_once() {
             Err(err) if self.fs.full() => return Err(err),
             _ => {}
         }
-        let done = self.try_names(false, &attempt)?;
-        done.ok_or(Errno::EAGAIN)
+        pause::come_to(pause::Point::Transaction);
+        attempt(false)?.ok_or(Errno::EAGAIN)
     }
 
-    /// Has `attempt` change names, within the limit of the transaction if it
-    /// `is_limited`. `None` if there is no room for it.
+    /// Has `attempt` change the names of `dirs`, beside others that change
+    /// those of other directories if there is room for all, else alone. It
+    /// leaves the blocks that `left` says, and stays within the limit of the
+    /// transaction if it `is_limited`. `None` if that has no room for it.
     fn try_names<T>(
         &self,
         is_limited: bool,
-        attempt: &impl Fn(&mut Filesystem<Source>) -> Result<T, Error>,
+        dirs: Dirs<'_>,
+        left: Left,
+        attempt: impl Fn(&Filesystem<Source>) -> Result<T, Error>,
     ) -> Result<Option<T>, Errno> {
-        pause::come_to(pause::Point::Transaction);
+        if is_limited {
+            let _names = dirs.map(|dir| dir.map(|dir| dir.io.write()));
+            pause::come_to(pause::Point::Share);
+            if let Some(fs) = self.beside_others(left.kept) {
+                self.writable()?;
+                pause::come_to(pause::Point::Beside);
+                let done = fits(attempt(&fs))?;
+                if done.is_some() {
+                    return Ok(done);
+                }
+                // Others may have the room that it lacks only for as long as
+                // they run. Alone it sees whether a commit has to bring it.
+            }
+        }
+        self.try_alone(is_limited, |fs| {
+            self.leave(fs, left);
+            attempt(fs)
+        })
+    }
+
+    /// [`Shared::try_names`] for a change that has the filesystem to itself.
+    /// Nobody else looks at a directory meanwhile.
+    fn try_alone<T>(
+        &self,
+        is_limited: bool,
+        attempt: impl Fn(&mut Filesystem<Source>) -> Result<T, Error>,
+    ) -> Result<Option<T>, Errno> {
         let mut fs = self.fs.write();
         // A remount waits for no change of names. This one may have waited
         // for room until after the last commit.
         self.writable()?;
         fs.limit_transaction(is_limited);
-        match attempt(&mut fs) {
-            Err(Error::TransactionFull) => Ok(None),
-            result => result.map(Some).map_err(report),
-        }
+        fits(attempt(&mut fs))
     }
 
     /// Waits until a commit took the running transaction out, if `taken` were
@@ -1341,14 +1502,23 @@ impl Shared {
         }
         let stats = fs.stats();
         let lacks = blocks + spare_blocks(&stats) + self.kept_from_caller();
+        let has_room = |promised: u64| {
+            let names = self.fs.blocks_for_names();
+            promised + claimed + lacks + names <= fs.stats().takeable_blocks()
+        };
         let promised = self
             .reserved
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |promised| {
-                let free = stats.takeable_blocks();
-                (promised + claimed + lacks <= free).then_some(promised + blocks)
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |promised| {
+                has_room(promised).then_some(promised + blocks)
             });
         match promised {
-            Ok(_) => Ok(Tried::Done(())),
+            // Those who change names from here on see the promise. One that did
+            // not is counted now, or has taken its blocks.
+            Ok(promised) if has_room(promised) => Ok(Tried::Done(())),
+            Ok(_) => {
+                self.unreserve(blocks);
+                Ok(Tried::Lacks(lacks))
+            }
             Err(promised) => self.after_commit(&stats, promised, lacks),
         }
     }
@@ -1387,18 +1557,18 @@ impl Shared {
         })
     }
 
-    /// Makes `change`, a change of names that may need a new inode, tried
-    /// again as [`Shared::after_commits`] while it finds none free, or no
-    /// block: an unlinked file keeps its inode until a commit. A failed try
-    /// must leave the filesystem whole. The caller holds none of the locks a
-    /// commit takes, nor a writeback lock.
+    /// Makes `change`, a change of the names of `dirs` that may need a new
+    /// inode, tried again as [`Shared::after_commits`] while it finds none
+    /// free, or no block: an unlinked file keeps its inode until a commit. A
+    /// failed try must leave the filesystem whole. The caller holds none of the
+    /// locks a commit takes, nor a writeback lock.
     fn change_names<T>(
         &self,
-        change: impl Fn(&mut Filesystem<Source>) -> Result<T, Error>,
+        dirs: Dirs<'_>,
+        change: impl Fn(&Filesystem<Source>) -> Result<T, Error>,
     ) -> Result<T, Errno> {
         let kept = self.kept_from_caller();
-        let attempt = |fs: &mut Filesystem<Source>, has_turn: bool| {
-            self.keep_blocks(fs, kept);
+        let attempt = |fs: &Filesystem<Source>, has_turn: bool| {
             // The last inode is for who waits for one.
             let is_claimed = !has_turn && self.claimed.load(Ordering::Relaxed) != 0;
             if is_claimed && fs.stats().free_inodes <= 1 {
@@ -1409,7 +1579,11 @@ impl Shared {
                 result => result.map(Tried::Done),
             }
         };
-        let first = self.in_transaction(|fs| attempt(fs, false));
+        let try_it = |is_limited: bool, has_turn: bool| {
+            let left = Left { kept, has_turn };
+            self.try_names(is_limited, dirs, left, |fs| attempt(fs, has_turn))
+        };
+        let first = self.in_transaction(|is_limited| try_it(is_limited, false));
         let lacks = match first? {
             Tried::Done(done) => return Ok(done),
             Tried::Lacks(blocks) => blocks,
@@ -1419,7 +1593,7 @@ impl Shared {
         }
         self.after_commits(
             lacks,
-            || self.in_own_turn(|fs| attempt(fs, true)),
+            || self.in_own_turn(|is_limited| try_it(is_limited, true)),
             |_| {
                 // Blocks are no help to a change that lacks an inode.
                 let has_inodes = self.fs.read().stats().free_inodes != 0;
@@ -2887,7 +3061,13 @@ struct Node {
     tag: Tag,
     /// Serializes the changes to the file's data and size, and holds them
     /// off while a direct transfer finds its blocks.
+    ///
+    /// Of a directory it keeps the names as they are, for who looks at them on
+    /// the disk: such a look and what is kept of it are one hold. Taken before
+    /// the lock of the filesystem, and not across a wait for a commit.
     io: RwLock<()>,
+    /// See [`Inode::entries`].
+    entries: SleepyMutex<()>,
     /// Direct transfers on their way to or from the file's blocks, which
     /// no change may free meanwhile. Grows only under `io`.
     direct: AtomicUsize,
@@ -2971,6 +3151,7 @@ impl Node {
         found: ext4::Inode,
         right: impl Fn(&Arc<Node>) -> bool,
     ) -> Result<Option<Arc<Node>>, Error> {
+        pause::come_to(pause::Point::Found);
         let mut nodes = shared.nodes.lock();
         if let Some(node) = nodes.get(&found.ino) {
             return Ok(right(node).then(|| node.clone()));
@@ -3033,6 +3214,7 @@ impl Node {
             known: Known::default(),
             tag: Tag::default(),
             io: RwLock::new(()),
+            entries: SleepyMutex::new(()),
             direct: AtomicUsize::new(0),
             direct_done: WaitQueue::new(),
             landings: SpinLock::new(Vec::new()),
@@ -3049,7 +3231,7 @@ impl Node {
     }
 
     /// Keeps what `name` stands for, for a caller that holds the lock of the
-    /// filesystem.
+    /// filesystem, and `io` unless it has the filesystem alone.
     fn name(&self, name: &[u8], ino: Option<u32>) {
         let mut names = self.names.lock();
         if let Some(entry) = names.get_mut(name) {
@@ -5267,6 +5449,7 @@ impl Inode for Node {
         self.dir()?;
         // Never cached: a rename of this directory would have to change it.
         let find = || {
+            let _names = self.io.read();
             let fs = self.shared.fs.read();
             let entry = fs.lookup(&self.raw(), b"..").map_err(report)?;
             Ok(entry.ok_or(Errno::ENOENT)?.ino)
@@ -5280,16 +5463,24 @@ impl Inode for Node {
         }
     }
 
+    fn entries(&self) -> Option<&SleepyMutex<()>> {
+        self.directory.then_some(&self.entries)
+    }
+
     fn lookup(&self, name: &[u8]) -> vfs::Result<Arc<dyn Inode>> {
         self.dir()?;
+        let mut has_waited = false;
         loop {
             let cached = self.names.lock().get(name).copied();
             let ino = match cached {
                 Some(ino) => ino,
                 None => {
-                    // What is cached changes only with the directory.
+                    // Until the answer is kept: what is cached changes only
+                    // with the directory.
+                    let _names = self.io.read();
                     let fs = self.shared.fs.read();
                     let entry = fs.lookup(&self.raw(), name).map_err(report)?;
+                    pause::come_to(pause::Point::Looked);
                     let ino = entry.map(|entry| entry.ino);
                     self.name(name, ino);
                     ino
@@ -5297,8 +5488,16 @@ impl Inode for Node {
             };
             let node = Node::get(&self.shared, ino.ok_or(Errno::ENOENT)?);
             // Without the name the number may be free, or another file's.
-            if self.names.lock().get(name) == Some(&ino) {
-                return Ok(node.map_err(report)?);
+            if self.names.lock().get(name) != Some(&ino) {
+                continue;
+            }
+            match node {
+                // Who takes the name away does that before it says so here.
+                Err(_) if !has_waited => {
+                    drop(self.io.read());
+                    has_waited = true;
+                }
+                node => return Ok(node.map_err(report)?),
             }
         }
     }
@@ -5326,12 +5525,12 @@ impl Inode for Node {
             xattrs: &stored_acls(&node.acls),
         };
         self.shared.room_for_names()?;
-        let child = self.shared.change_names(|fs| {
+        let child = self.shared.change_names([Some(self), None], |fs| {
             let made = fs.create(self.ino, name, new, now())?;
             self.changed(fs, made.dir, false);
-            self.name(name, Some(made.inode.ino));
             let child = Node::insert(&self.shared, fs, made.inode);
             child.keep_acls(node.acls.clone());
+            self.name(name, Some(child.ino));
             Ok(child)
         })?;
         self.shared.after_change();
@@ -5351,7 +5550,7 @@ impl Inode for Node {
             gid,
             xattrs: &stored_acls(&node.acls),
         };
-        let file = self.shared.change_names(|fs| {
+        let file = self.shared.change_names([None; 2], |fs| {
             let raw = fs.create_unnamed(self.ino, new, now())?;
             let file = Node::insert(&self.shared, fs, raw);
             file.keep_acls(node.acls.clone());
@@ -5387,7 +5586,8 @@ impl Inode for Node {
             self.name(name, Some(target.ino));
             Ok(())
         };
-        self.shared.in_transaction(link)?;
+        self.shared
+            .in_transaction(|is_limited| self.shared.try_alone(is_limited, link))?;
         self.shared.after_change();
         Ok(())
     }
@@ -5397,13 +5597,18 @@ impl Inode for Node {
         self.dir()?;
         self.shared.writable()?;
         let _changing = self.known.changing(name);
-        let unlink = |fs: &mut Filesystem<Source>| {
+        let unlink = |fs: &Filesystem<Source>| {
             let gone = fs.unlink(self.ino, name, now())?;
             self.changed(fs, gone.dir, false);
             self.name(name, None);
             self.shared.lost_name(fs, gone.inode)
         };
-        self.shared.in_transaction(unlink)?;
+        self.shared.in_transaction(|is_limited| {
+            let dirs = [Some(self), None];
+            // It takes no blocks.
+            let left = Left::default();
+            self.shared.try_names(is_limited, dirs, left, unlink)
+        })?;
         self.shared.after_change();
         Ok(())
     }
@@ -5413,13 +5618,18 @@ impl Inode for Node {
         self.dir()?;
         self.shared.writable()?;
         let _changing = self.known.changing(name);
-        let rmdir = |fs: &mut Filesystem<Source>| {
+        let rmdir = |fs: &Filesystem<Source>| {
             let gone = fs.rmdir(self.ino, name, now())?;
             self.changed(fs, gone.dir, false);
             self.name(name, None);
             self.shared.lost_name(fs, gone.inode)
         };
-        self.shared.in_transaction(rmdir)?;
+        self.shared.in_transaction(|is_limited| {
+            let dirs = [Some(self), None];
+            // It takes no blocks.
+            let left = Left::default();
+            self.shared.try_names(is_limited, dirs, left, rmdir)
+        })?;
         self.shared.after_change();
         Ok(())
     }
@@ -5452,7 +5662,8 @@ impl Inode for Node {
         if !mode.spares_target() && mode != RenameMode::Exchange {
             self.write_back_source(old_name, target, new_name)?;
         }
-        self.shared.change_names(|fs| {
+        let other = (!core::ptr::eq(self, target)).then_some(target);
+        self.shared.change_names([Some(self), other], |fs| {
             let renamed = fs.rename(self.ino, old_name, target.ino, new_name, how, now())?;
             // Nothing changed if both names were of one file.
             let Some(renamed) = renamed else {
@@ -5475,7 +5686,9 @@ impl Inode for Node {
     }
 
     fn readdir(&self, cookie: u64, emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> vfs::Result<()> {
-        // What the inode says holds only while nothing changes the disk.
+        // What the inode says holds only while nothing changes the directory.
+        // `emit` waits for nothing that somebody else holds.
+        let _names = self.io.read();
         let fs = self.shared.fs.read();
         let raw = self.raw();
         fs.read_dir(&raw, cookie, &mut |entry| {

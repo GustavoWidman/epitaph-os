@@ -35,6 +35,8 @@ impl Node {
     /// The first extent that has bytes of `start..end`, or where the
     /// extended attributes are.
     fn next_extent(&self, start: u64, end: u64, xattrs: bool) -> Result<Option<Extent>> {
+        // The blocks of a directory change with its names.
+        let _names = self.directory.then(|| self.io.read());
         let fs = self.shared.fs.read();
         let raw = self.raw();
         if xattrs || raw.is_inline() {
