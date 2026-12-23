@@ -1039,9 +1039,9 @@ pub enum Sent {
 
 /// A keyed hash of a connection's addresses that others may see: it tells them
 /// nothing of the hash of any other connection.
-pub fn sent_hash(local: SocketAddr, remote: SocketAddr, sent: Sent) -> u32 {
+pub fn sent_hash(local: SocketAddr, remote: SocketAddr, sent: Sent) -> u64 {
     let ends = Ends::new(local, remote, sent as u32);
-    keys().sent.shown(ends.words()) as u32
+    keys().sent.shown(ends.words())
 }
 
 /// Which of the limiter's slots a peer has.
@@ -1054,7 +1054,7 @@ fn peer_hash(peer: IpAddr) -> u32 {
 /// hash of the connection's addresses.
 pub fn initial_sequence(local: SocketAddr, remote: SocketAddr) -> net::tcp::Seq {
     let clock = (crate::time::now().as_nanos() / 4000) as u32;
-    net::tcp::Seq(clock.wrapping_add(sent_hash(local, remote, Sent::Sequence)))
+    net::tcp::Seq(clock.wrapping_add(sent_hash(local, remote, Sent::Sequence) as u32))
 }
 
 impl Net {
