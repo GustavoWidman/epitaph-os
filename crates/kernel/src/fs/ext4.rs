@@ -3485,10 +3485,14 @@ impl Node {
         for done in self.landings_in(&indexes) {
             let _ = done.wait();
         }
-        let mut held = Vec::with_capacity(indexes.len());
+        let mut held: Vec<Arc<Page>> = Vec::with_capacity(indexes.len());
+        // The page that `held` ends with.
+        let mut last: Option<u64> = None;
+        let mut found = Look::default();
         let mut fresh = false;
         for run in &runs {
             fresh |= run.unwritten;
+            let end = ((run.logical + run.len) * bs).div_ceil(PAGE);
             for at in 0..run.len {
                 sched::reschedule_if_needed();
                 let offset = (run.logical + at) * bs;
@@ -3496,22 +3500,37 @@ impl Node {
                 if !indexes.contains(index) {
                     continue;
                 }
-                let Lookup::Ready(page) = self.pages.get(index) else {
-                    result = Err(Errno::EIO);
+                if last != Some(index) {
+                    if last.map(|last| last + 1) != Some(index) {
+                        found = Look::default();
+                    }
+                    last = None;
+                    let page = match found.ready(&self.pages, index, end) {
+                        Some(page) => page,
+                        None => {
+                            found = Look::default();
+                            let Lookup::Ready(page) = self.pages.get(index) else {
+                                result = Err(Errno::EIO);
+                                continue;
+                            };
+                            page
+                        }
+                    };
+                    held.push(page);
+                    last = Some(index);
+                }
+                let Some(page) = held.last() else {
                     continue;
                 };
-
                 if let Err(err) = batch.page(
                     Op::Write,
                     (run.physical + at) * bs / SECTOR_SIZE,
-                    &page,
+                    page,
                     (offset % PAGE) as usize,
                     bs as usize,
                 ) {
                     result = Err(err);
-                    continue;
                 }
-                held.push(page);
             }
         }
         Ok(Some(Writeback {
