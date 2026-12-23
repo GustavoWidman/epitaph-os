@@ -137,6 +137,23 @@ impl Machine {
         machine
     }
 
+    /// The machine that the process `pid` is on.
+    pub fn of(pid: i32) -> Machine {
+        let before = Machine::entered();
+        let path = format!("/proc/{pid}/ns/net");
+        let namespace = must(File::open(&path), &path);
+        must(
+            call(Sys::setns, [namespace.as_raw_fd() as u64, CLONE_NEWNET]),
+            "setns",
+        );
+        let machine = Machine {
+            namespace,
+            netlink: netlink::open(0),
+        };
+        must(machine.leave(&before), "setns");
+        machine
+    }
+
     fn entered() -> File {
         let path = "/proc/self/ns/net";
         must(File::open(path), path)

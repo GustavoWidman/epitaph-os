@@ -10,12 +10,13 @@ use std::time::Duration;
 
 use cases::fail;
 use cases::identity::expect;
-use cases::namespaces::must;
+use cases::namespaces::{must, turns, unshare, CLONE_NEWNET, CLONE_NEWUSER};
 use cases::net::*;
 use cases::netlink::*;
 use cases::networks::*;
 use cases::packet::{self, ETH_P_IP, ETH_P_IPV6, QUIET_MS, WAIT_MS};
 use cases::raw::{call, Sys};
+use cases::sys;
 use cases::tunnel::{carries, checksum, datagram};
 use cases::turns::is_epitaph;
 
@@ -1120,13 +1121,7 @@ fn calls() {
     let made = try_tunnel(&machine, "t", LEFT, RIGHT, &[]);
     expect(made, 0, "a tunnel");
     let socket = must(machine.on(|| UdpSocket::bind("0.0.0.0:0")), "a socket");
-    let ask = |what: u64, name: &str, parm: &mut Vec<u8>| {
-        let mut request = [0u8; 40];
-        request[..name.len()].copy_from_slice(name.as_bytes());
-        request[16..24].copy_from_slice(&(parm.as_mut_ptr() as u64).to_ne_bytes());
-        let arguments = [socket.as_raw_fd() as u64, what, request.as_ptr() as u64];
-        call(Sys::ioctl, arguments).map(|_| ())
-    };
+    let ask = |what: u64, name: &str, parm: &mut Vec<u8>| ask_by(&socket, what, name, parm);
     let mut told = vec![0; 52];
     must(ask(SIOCGETTUNNEL, "t", &mut told), "SIOCGETTUNNEL");
     let mut expected = parm("t", IPIP, LEFT, RIGHT, 0);
@@ -1160,6 +1155,56 @@ fn calls() {
     let mut taken = parm("seven", IPV6, LEFT, RIGHT, 0);
     let taken = ask(SIOCCHGTUNNEL, "seven", &mut taken);
     expect(taken, Err(EEXIST), "the ends of another");
+}
+
+/// Call `what` for the interface `name` of the machine of `socket`.
+fn ask_by(socket: &UdpSocket, what: u64, name: &str, parm: &mut [u8]) -> Result<(), i32> {
+    let mut request = [0u8; 40];
+    request[..name.len()].copy_from_slice(name.as_bytes());
+    request[16..24].copy_from_slice(&(parm.as_mut_ptr() as u64).to_ne_bytes());
+    let arguments = [socket.as_raw_fd() as u64, what, request.as_ptr() as u64];
+    call(Sys::ioctl, arguments).map(|_| ())
+}
+
+/// Somebody who may change only the machine that has the outer packets of a
+/// tunnel makes no interfaces on the one that the tunnel is on.
+fn calls_from_below() {
+    let above = Machine::new();
+    let socket = must(above.on(|| UdpSocket::bind("0.0.0.0:0")), "a socket");
+    let (own, others) = turns();
+    let pid = sys::spawn(|| {
+        must(unshare(CLONE_NEWUSER | CLONE_NEWNET), "unshare");
+        others.pass();
+        let there = Ipv4Addr::new(10, 0, 3, 1);
+        let made = ask_by(
+            &socket,
+            SIOCADDTUNNEL,
+            "t",
+            &mut parm("u", IPIP, LEFT, there, 0),
+        );
+        expect(made, Ok(()), "a tunnel by way of another");
+        let gone = ask_by(
+            &socket,
+            SIOCDELTUNNEL,
+            "t",
+            &mut parm("", IPIP, LEFT, RIGHT, 0),
+        );
+        expect(gone, Ok(()), "that one goes");
+        others.pass();
+        0
+    });
+    own.take();
+    let below = Machine::of(pid);
+    let made = try_tunnel(&below, "t", LEFT, RIGHT, &[]);
+    expect(made, 0, "a tunnel");
+    let there = above.fd().to_ne_bytes();
+    let moved = below.change("t", &[(IFLA_NET_NS_FD, &there)]);
+    expect(moved, 0, "a tunnel that moves");
+    own.pass();
+    expect(above.names(), vec!["lo".to_string()], "what is above");
+    expect(below.names().contains(&"u".into()), true, "the one below");
+    own.give();
+    expect(sys::wait(pid), 0, "the other");
 }
 
 /// What a machine has of the family `fou` of generic netlink.
@@ -1435,6 +1480,7 @@ fn main() {
         ("frames", frames),
         ("gre_over_v6", gre_over_v6),
         ("calls", calls),
+        ("calls_from_below", calls_from_below),
         ("ports", ports),
         ("in_udp", in_udp),
     ]);

@@ -100,7 +100,7 @@ pub fn ioctl(net: &Net, cmd: u32, name: &[u8], link: Option<&Link>, at: u64) -> 
         found.ok_or(Errno::ENOENT)
     };
     let shown: Arc<Interface> = match (cmd, interface) {
-        (SIOCADDTUNNEL, _) => add(below, net, flavor, parm)?,
+        (SIOCADDTUNNEL, _) => add(below, flavor, parm)?,
         (_, None) => match (find(), cmd) {
             (Err(_), SIOCGETTUNNEL) => {
                 // Nothing is known of the interface that is not there.
@@ -133,10 +133,11 @@ pub fn ioctl(net: &Net, cmd: u32, name: &[u8], link: Option<&Link>, at: u64) -> 
     Ok(0)
 }
 
-/// Makes the tunnel that `parm` asks for in `net`, with its outer packets in
-/// `below`.
-fn add(below: &Net, net: &Net, flavor: Flavor, parm: &[u8]) -> Result<Arc<Interface>, Errno> {
-    let port = tunnel::port(below, flavor, settings(flavor, parm, None)?);
+/// Makes the tunnel that `parm` asks for in `net`, with its outer packets
+/// there too. The interface that was asked may be in another namespace, over
+/// which the caller has no rights.
+fn add(net: &Net, flavor: Flavor, parm: &[u8]) -> Result<Arc<Interface>, Errno> {
+    let port = tunnel::port(net, flavor, settings(flavor, parm, None)?);
     let What::Tunnel(tunnel) = port.what() else {
         return Err(Errno::EINVAL);
     };
