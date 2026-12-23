@@ -919,6 +919,8 @@ pub(crate) enum Workload {
     /// Files of many times what a kernel writes back at once, appended, some
     /// of them made durable.
     Large,
+    /// Names that threads change at the same time.
+    Names,
 }
 
 impl Workload {
@@ -926,6 +928,7 @@ impl Workload {
         match self {
             Self::Mixed => "mixed",
             Self::Journal => "journal",
+            Self::Names => "names",
             Self::Datasync => "datasync",
             Self::CopyUp => "copy_up",
             Self::Loop => "loop",
@@ -948,15 +951,18 @@ const CAIRN_CRASHES: [(Workload, u64); 5] = [
 /// The crash tests of each kernel pair, workload and disk, by seed: each
 /// kernel's own crashes, each replaying the other's, and Linux's own as a
 /// baseline.
-const CRASHES: [(Kernel, Kernel, Workload, DiskDevice, u64); 25] = {
+const CRASHES: [(Kernel, Kernel, Workload, DiskDevice, u64); 28] = {
     use DiskDevice::{Nvme, VirtioBlk, VirtioScsi};
     use Kernel::{Epitaph, Linux};
-    use Workload::{CopyUp, Datasync, Journal, Large, Loop, Luks, Mixed, Trim};
+    use Workload::{CopyUp, Datasync, Journal, Large, Loop, Luks, Mixed, Names, Trim};
     [
         (Epitaph, Epitaph, Mixed, VirtioBlk, 3),
         (Epitaph, Epitaph, Mixed, VirtioScsi, 1),
         (Epitaph, Epitaph, Mixed, Nvme, 1),
         (Epitaph, Epitaph, Journal, VirtioBlk, 2),
+        (Epitaph, Epitaph, Names, VirtioBlk, 2),
+        (Epitaph, Linux, Names, VirtioBlk, 1),
+        (Linux, Linux, Names, VirtioBlk, 1),
         (Epitaph, Epitaph, Datasync, VirtioBlk, 2),
         (Epitaph, Epitaph, CopyUp, VirtioBlk, 2),
         (Epitaph, Linux, Mixed, VirtioBlk, 2),

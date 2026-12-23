@@ -7,7 +7,9 @@
 //! makes batches of small files, renames, mode changes and removals across
 //! many directories, each batch made durable by `fsync` of one of its files
 //! and the directories it touched, or by `syncfs`, so commits pile up in
-//! the log until it fills and is checkpointed. `datasync` rewrites files in
+//! the log until it fills and is checkpointed. `names` has threads change
+//! the names of their own directories and of a shared one at the same time.
+//! `datasync` rewrites files in
 //! place and appends to them, through the page cache or `O_DIRECT`, with
 //! `fdatasync` after each change. `copy_up` changes files of the lower
 //! layer of overlays, each of which is copied to the upper layer first.
@@ -122,7 +124,7 @@ fn write(rng: &mut Rng, console: &mut File, workload: &str, kernel: &str) {
             "creating a directory",
         );
     }
-    if workload == "journal" {
+    if matches!(workload, "journal" | "names") {
         for d in 0..JOURNAL_DIRS {
             must(
                 fs::create_dir(format!("{ROOT}/j{d}")),
@@ -151,6 +153,7 @@ fn write(rng: &mut Rng, console: &mut File, workload: &str, kernel: &str) {
             mixed(rng, console, kernel == "linux");
         }
         "journal" => journal(rng, console),
+        "names" => names(rng, console),
         "datasync" => datasync(rng, console),
         "copy_up" => copy_up(rng, console),
         "large" => {
@@ -445,6 +448,64 @@ fn journal(rng: &mut Rng, console: &mut File) {
             }
         }
     }
+}
+
+/// Threads that make, move and remove names at the same time, each in a
+/// directory of its own and in one that all have. A file is reported once it
+/// and its name are durable.
+fn names(rng: &mut Rng, console: &File) {
+    let shared = format!("{ROOT}/j0");
+    let start = Instant::now();
+    thread::scope(|scope| {
+        for thread in 0..DIRS {
+            let (mut rng, shared) = (Rng(rng.word() | 1), &shared);
+            let mut console = must(console.try_clone(), "the console");
+            scope.spawn(move || {
+                let own = format!("{ROOT}/d{thread}");
+                let mut loose: Vec<Loose> = Vec::new();
+                let mut n = 0;
+                while start.elapsed() < WRITING {
+                    n += 1;
+                    let dir = [&own, shared][rng.below(2)];
+                    match rng.below(8) {
+                        0 if !loose.is_empty() => {
+                            let file = loose.swap_remove(rng.below(loose.len()));
+                            must(fs::remove_file(&file.path), "removing");
+                        }
+                        1 | 2 if !loose.is_empty() => {
+                            let pick = rng.below(loose.len());
+                            let to = format!("{dir}/r{thread}-{n}");
+                            must(fs::rename(&loose[pick].path, &to), "renaming");
+                            loose[pick].path = to;
+                        }
+                        3 => {
+                            // It grows below one directory and goes from the other.
+                            let (from, to) = (format!("{own}/m{n}"), format!("{shared}/m{thread}"));
+                            must(fs::create_dir(&from), "creating a directory");
+                            must(File::create(format!("{from}/file")), "creating");
+                            must(fs::rename(&from, &to), "renaming a directory");
+                            must(fs::remove_file(format!("{to}/file")), "removing");
+                            must(fs::remove_dir(&to), "removing a directory");
+                        }
+                        4 if !loose.is_empty() => {
+                            let file = loose.swap_remove(rng.below(loose.len()));
+                            let handle = must(File::open(&file.path), "opening");
+                            must(handle.sync_all(), "fsync");
+                            sync_dir(parent(&file.path));
+                            say_synced(&mut console, &file.path, &file.data);
+                        }
+                        _ => {
+                            let len = rng.below(3000);
+                            let path = format!("{dir}/f{thread}-{n}");
+                            let data = rng.bytes(len);
+                            must(fs::write(&path, &data), &format!("writing {path}"));
+                            loose.push(Loose { path, data });
+                        }
+                    }
+                }
+            });
+        }
+    });
 }
 
 /// Files whose names are durable first, then changed in place and at
