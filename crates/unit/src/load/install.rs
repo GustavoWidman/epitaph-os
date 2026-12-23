@@ -271,6 +271,10 @@ impl<F: Files> Loader<F> {
     /// What the manager itself writes is not on the disk yet when it reads it,
     /// and nobody else changes it.
     pub(super) fn written(&self, unit: &Unit) -> u64 {
+        // Without a file it is as it was made, with nothing written.
+        if unit.source.is_none() && unit.drop_ins.is_empty() {
+            return 0;
+        }
         let mut hasher = DefaultHasher::new();
         for path in unit.source.iter().chain(&unit.drop_ins) {
             let own = [TRANSIENT, RUNTIME_CONTROL, PERSISTENT_CONTROL]
