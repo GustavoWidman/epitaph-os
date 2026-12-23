@@ -15,7 +15,7 @@ use crate::{
     process::workers::Class,
     syscall::{
         inet::Source,
-        net::{open_socket, AnySocket, Control, Name, OptionLength, OptionRoom},
+        net::{open_socket, write_received, AnySocket, Control, Name, OptionLength, OptionRoom},
         rw::{self, Vectors},
     },
     uaccess,
@@ -397,20 +397,7 @@ impl Message {
     ) -> Result {
         let mut header = self.header;
         let received = socket.receive_message(file, vectors, &mut header, flags)?;
-        // The rest of it is the program's to change meanwhile.
-        let at = |offset: usize| self.address.wrapping_add(offset as u64);
-        uaccess::write(
-            at(core::mem::offset_of!(Msghdr, msg_namelen)),
-            &header.msg_namelen,
-        )?;
-        uaccess::write(
-            at(core::mem::offset_of!(Msghdr, msg_controllen)),
-            &header.msg_controllen,
-        )?;
-        uaccess::write(
-            at(core::mem::offset_of!(Msghdr, msg_flags)),
-            &header.msg_flags,
-        )?;
+        write_received(self.address, &header)?;
         Ok(received)
     }
 
