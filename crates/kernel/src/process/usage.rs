@@ -91,6 +91,28 @@ impl IoCounter {
         }
     }
 
+    pub fn of(io: Io) -> IoCounter {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let Io {
+            disk_read,
+            disk_written,
+            cancelled,
+            read,
+            written,
+            reads,
+            writes,
+        } = io;
+        IoCounter {
+            disk_read: AtomicU64::new(disk_read),
+            disk_written: AtomicU64::new(disk_written),
+            cancelled: AtomicU64::new(cancelled),
+            read: AtomicU64::new(read),
+            written: AtomicU64::new(written),
+            reads: AtomicU64::new(reads),
+            writes: AtomicU64::new(writes),
+        }
+    }
+
     fn get(&self) -> Io {
         Io {
             disk_read: self.disk_read.load(Ordering::Relaxed),
@@ -194,6 +216,14 @@ impl FaultCounter {
         FaultCounter {
             minor: AtomicU64::new(0),
             major: AtomicU64::new(0),
+        }
+    }
+
+    pub fn of(faults: Faults) -> FaultCounter {
+        let Faults { minor, major } = faults;
+        FaultCounter {
+            minor: AtomicU64::new(minor),
+            major: AtomicU64::new(major),
         }
     }
 

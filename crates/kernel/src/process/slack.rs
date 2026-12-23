@@ -58,6 +58,12 @@ impl TimerSlack {
         [slack, first].map(|slack| slack.load(Ordering::Relaxed))
     }
 
+    /// The opposite of [`TimerSlack::recorded`].
+    pub(super) fn arrived(slacks: [u64; 2]) -> TimerSlack {
+        let [slack, first] = slacks.map(AtomicU64::new);
+        TimerSlack { slack, first }
+    }
+
     /// Changes it to `slack`, or with 0 back to the first.
     pub fn set(&self, slack: u64) {
         let slack = match slack {

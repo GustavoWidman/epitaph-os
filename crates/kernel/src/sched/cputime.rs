@@ -24,7 +24,7 @@ use ::sched::Rank;
 
 use super::{
     stolen_time::{self, Moment},
-    CpuSched, Task,
+    CpuSched, Switches, Task,
 };
 use crate::{
     percpu::{self, PerCpu},
@@ -65,6 +65,17 @@ impl Split {
     pub fn add(&mut self, other: Split) {
         self.user += other.user;
         self.system += other.system;
+    }
+
+    /// A sample that this may be said of: as much time, and as many ticks of
+    /// each kind as fit in it.
+    pub fn sample(self) -> Sample {
+        let ticks = |nanos: u64| nanos / TICK.as_nanos() as u64;
+        Sample {
+            ran: self.total(),
+            user_ticks: ticks(self.user),
+            system_ticks: ticks(self.system),
+        }
     }
 
     /// Moves on to what `sample` says: the two add up to the time it has
@@ -138,6 +149,14 @@ impl Counter {
             system_ticks: self.system_ticks.load(Ordering::Relaxed),
         }
     }
+
+    /// Starts from `sample`, for a task that has not run.
+    fn start_from(&self, sample: Sample) {
+        self.ran.store(sample.ran, Ordering::Relaxed);
+        self.user_ticks.store(sample.user_ticks, Ordering::Relaxed);
+        self.system_ticks
+            .store(sample.system_ticks, Ordering::Relaxed);
+    }
 }
 
 /// The time of the tasks of a process together, while it has somebody look at
@@ -150,6 +169,14 @@ pub struct Sum {
 }
 
 impl Sum {
+    pub fn of(sample: Sample) -> Sum {
+        Sum {
+            ran: AtomicU64::new(sample.ran),
+            user_ticks: AtomicU64::new(sample.user_ticks),
+            system_ticks: AtomicU64::new(sample.system_ticks),
+        }
+    }
+
     pub fn sample(&self) -> Sample {
         Sample {
             ran: self.ran.load(Ordering::Relaxed),
@@ -463,6 +490,13 @@ impl Task {
     /// deferred work of interrupts, count as that of such work.
     pub fn count_as_deferred(&self) {
         self.deferred.store(true, Ordering::Relaxed);
+    }
+
+    /// Has the task, which has not run, count on from what it spent under the
+    /// last kernel.
+    pub fn count_on_from(&self, spent: Sample, switches: Switches) {
+        self.time.start_from(spent);
+        self.start_switches_from(switches);
     }
 
     /// What the task spent until now. It does not go back when the host tells

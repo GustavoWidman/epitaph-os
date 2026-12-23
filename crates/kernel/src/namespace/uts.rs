@@ -6,6 +6,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::Errno;
 use cred::{Cred, NsKind};
+use handover::parts::Machine;
 
 use super::Origin;
 use crate::{process::current, procfs, sync::IrqSpinLock};
@@ -34,6 +35,12 @@ impl UtsNs {
     /// The calling thread's.
     pub fn current() -> Arc<UtsNs> {
         current().thread().namespaces().uts.clone()
+    }
+
+    /// Has the names that the last kernel `left`.
+    pub fn go_on_as(&self, left: &Machine) -> Result<(), Errno> {
+        self.host.set(&left.host_name.0)?;
+        self.domain.set(&left.domain_name.0)
     }
 
     /// A new one for a thread with `cred`, with the names that this has.

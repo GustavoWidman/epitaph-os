@@ -308,6 +308,14 @@ impl CpuTimer {
         }
     }
 
+    /// What the timer counts of `time`.
+    fn used(self, time: Split) -> u64 {
+        match self {
+            CpuTimer::Virtual => time.user,
+            CpuTimer::Prof => time.total(),
+        }
+    }
+
     /// The nanoseconds `sample` has on the timer's clock.
     fn clock(self, sample: Sample) -> u64 {
         self.kind().of(sample)
@@ -352,6 +360,28 @@ impl Account {
             watched: AtomicBool::new(limit.rlim_cur != RLIM_INFINITY),
             sum: Sum::default(),
             next: Next::never(),
+        }
+    }
+
+    /// That of a process whose limit is `limit`, and what it used under the
+    /// last kernel: `ended` are its threads that ended, and `own` is the one
+    /// that goes on.
+    pub(super) fn arrived(limit: Rlimit, ended: &Usage, own: &Usage, children: Usage) -> Account {
+        let mut shown = ended.time;
+        shown.add(own.time);
+        let state = State {
+            ended: ended.time.sample(),
+            shown,
+            ended_events: ended.events,
+            most_resident: ended.most_resident,
+            children,
+            timers: Default::default(),
+            watches: BTreeMap::new(),
+        };
+        Account {
+            sum: Sum::of(state.ended),
+            state: IrqSpinLock::new(state),
+            ..Account::new(limit)
         }
     }
 
@@ -438,17 +468,30 @@ impl Process {
         let used = self.cpu_time();
         CpuTimer::ALL.map(|timer| {
             let Setting { value, interval } = self.cpu_timer(timer);
-            let used = match timer {
-                CpuTimer::Virtual => used.user,
-                CpuTimer::Prof => used.total(),
-            };
             let next = match value {
                 Duration::ZERO => 0,
-                left => used + left.as_nanos() as u64,
+                left => timer.used(used) + left.as_nanos() as u64,
             };
             let interval = interval.as_nanos() as u64;
             handover::parts::Timer { next, interval }
         })
+    }
+
+    /// The opposite of [`Process::recorded_cpu_timers`], for a process that
+    /// has none and whose threads are those that it has.
+    pub(super) fn go_on_with_recorded_cpu_timers(&self, left: &[handover::parts::Timer; 2]) {
+        let used = self.cpu_time();
+        let sample = self.sample(Task::time);
+        let timers = CpuTimer::ALL.map(|timer| {
+            let handover::parts::Timer { next, interval } = left[timer as usize];
+            let left = next.saturating_sub(timer.used(used));
+            let due = timer.clock(sample).saturating_add(left);
+            Timer {
+                interval,
+                due: (next != 0).then_some(due),
+            }
+        });
+        self.change_watches(None, |state| state.timers = timers);
     }
 
     /// Sets a timer, or takes it back for a zero value, and returns the old
