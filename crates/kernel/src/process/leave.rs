@@ -4,7 +4,7 @@ mod files;
 mod process;
 mod thread;
 
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc};
 use core::sync::atomic::Ordering;
 
 use abi::Errno;
@@ -106,8 +106,9 @@ fn space(
 }
 
 /// What a machine without a program leaves, whose names are in `uts`.
+#[cfg(feature = "handover")]
 pub fn nothing(uts: &UtsNs) -> Holding {
-    Holding::new(machine_only(uts), Kept::default(), Vec::new())
+    Holding::new(machine_only(uts), Kept::default(), Default::default())
 }
 
 /// The record of a machine without a program, whose names are in `uts`.

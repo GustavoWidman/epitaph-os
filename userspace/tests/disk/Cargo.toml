@@ -41,5 +41,9 @@ name = "kexec"
 path = "src/kexec.rs"
 
 [[bin]]
+name = "goes_on"
+path = "src/goes_on.rs"
+
+[[bin]]
 name = "direct_reads"
 path = "src/direct_reads.rs"

@@ -10,7 +10,7 @@
 //! to look at: the records must agree, and nothing may have been lost or
 //! written where it does not belong.
 
-use std::ffi::{c_char, c_int, c_long, c_ulong, c_void, CStr, CString};
+use std::ffi::{c_char, c_int, c_long, c_ulong, c_void, CStr};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::ops::RangeInclusive;
@@ -28,6 +28,7 @@ use cases::fail;
 use cases::memory::{Region, MADV_DONTNEED, MAP_PRIVATE};
 use disk::device::{Aligned, O_DIRECT};
 use disk::fnv64;
+use disk::kexec::{self, CMD_KEXEC, KEEP_PROGRAMS};
 use disk::written::{must, Rng, PAGE};
 
 /// The start that runs the tests.
@@ -64,10 +65,7 @@ const DIR: &str = "/kexec";
 const LOAD: Duration = Duration::from_millis(500);
 const MIB: usize = 1 << 20;
 
-const CMD_KEXEC: c_int = 0x4558_4543;
 const UNLOAD: c_ulong = 1;
-/// Epitaph's own: programs go on under the next kernel.
-const KEEP_PROGRAMS: c_ulong = 1 << 31;
 const EOPNOTSUPP: i32 = 95;
 /// What the kernel's log has before the reason that they cannot.
 const NOT_KEPT: &str = "cannot keep programs under the next kernel: ";
@@ -195,7 +193,7 @@ fn start() {
     LEAVES.store(true, Ordering::Relaxed);
     note_leaving(number);
     // SAFETY: it takes no pointer.
-    unsafe { reboot(CMD_KEXEC) };
+    unsafe { reboot(CMD_KEXEC as c_int) };
     let why = io::Error::last_os_error();
     say(&format!("start {} failed: {why}", number + 1));
     std::process::exit(1);
@@ -214,7 +212,7 @@ fn start_damaged(number: u32) -> ! {
         "loading a kernel",
     );
     // SAFETY: it takes no pointer.
-    unsafe { reboot(CMD_KEXEC) };
+    unsafe { reboot(CMD_KEXEC as c_int) };
     let why = io::Error::last_os_error();
     fail(format!("start {} failed: {why}", number + 1));
 }
@@ -651,20 +649,7 @@ fn load_with(kernel: &File, initramfs: &str, number: u32, flags: c_ulong) -> io:
     // Before the arguments of the first process, if there are any.
     let at = options.iter().position(|&option| option == "--");
     options.insert(at.unwrap_or(options.len()), &own);
-    let line = CString::new(options.join(" ")).expect("a command line has no zero");
-    let initramfs = open(initramfs);
-    // SAFETY: the pointer and the length are those of the command line.
-    let result = unsafe {
-        syscall(
-            SYS_KEXEC_FILE_LOAD,
-            kernel.as_raw_fd(),
-            initramfs.as_raw_fd(),
-            line.as_bytes_with_nul().len(),
-            line.as_ptr(),
-            flags,
-        )
-    };
-    done(result as c_int)
+    kexec::load(kernel, &open(initramfs), &options.join(" "), flags)
 }
 
 fn unload() {
