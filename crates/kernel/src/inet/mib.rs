@@ -15,8 +15,7 @@ use super::{
     ports::SHARDS,
     proc::{tcp_sockets, TCP_SECTIONS},
     stats::{Stat, Stats},
-    tcp::{Row, TcpSocket, PARTS},
-    udp::UdpSocket,
+    tcp::Row,
     Family,
 };
 use crate::{
@@ -31,38 +30,6 @@ fn table(out: &mut Lines, name: &str, rows: &[(&str, i64)]) {
     let numbers: Vec<String> = rows.iter().map(|(_, n)| format!("{n}")).collect();
     let _ = writeln!(out, "{name}: {}", names.join(" "));
     let _ = writeln!(out, "{name}: {}", numbers.join(" "));
-}
-
-/// Has `visit` see every connection that has a socket.
-fn of_connections(net: &Net, mut visit: impl FnMut(&TcpSocket)) {
-    let list = |part, from| Ok(net.inet.connections.some(part, from, MOST));
-    let _ = ByKey::default().on((0..PARTS).enumerate(), list, |_, _, row| {
-        if let Row::Open(socket) = row {
-            visit(&socket);
-        }
-        true
-    });
-}
-
-/// Has `visit` see every UDP socket.
-fn of_udp(net: &Net, mut visit: impl FnMut(&UdpSocket)) {
-    let list = |shard, from| net.inet.udp.sockets_from(shard, from, MOST);
-    Walk::default().on(SHARDS, list, |socket| {
-        visit(&socket);
-        true
-    });
-}
-
-/// The established connections there are.
-fn established(net: &Net) -> usize {
-    const ESTABLISHED: u8 = 1;
-    const CLOSE_WAIT: u8 = 8;
-    let there = |state| matches!(state, ESTABLISHED | CLOSE_WAIT);
-    let mut count = 0;
-    of_connections(net, |socket| {
-        count += usize::from(there(socket.proc_entry().state));
-    });
-    count
 }
 
 /// The ICMP types that `snmp` names, in its order, and their numbers.
@@ -119,6 +86,9 @@ pub fn snmp(net: &Net, out: &mut Lines) {
     let stats = &net.inet.stats;
     let get = |stat| stats.get(false, stat) as i64;
     let timeouts = net.inet.reassembler(false).lock().timeouts as i64;
+    // One that comes and goes between the two reads must not leave fewer than
+    // none.
+    let established = get(Stat::TcpEstablished) - get(Stat::TcpEstablishedOver);
     let forwards = net.config().conf4.all.get(V4::Forwarding) != 0;
     table(
         out,
@@ -192,7 +162,7 @@ pub fn snmp(net: &Net, out: &mut Lines) {
             ("PassiveOpens", get(Stat::TcpPassiveOpens)),
             ("AttemptFails", get(Stat::TcpAttemptFails)),
             ("EstabResets", get(Stat::TcpEstablishedResets)),
-            ("CurrEstab", established(net) as i64),
+            ("CurrEstab", established.max(0)),
             ("InSegs", get(Stat::TcpIn)),
             ("OutSegs", get(Stat::TcpOut)),
             ("RetransSegs", get(Stat::TcpRetransmitted)),
@@ -338,41 +308,46 @@ pub fn netstat(net: &Net, out: &mut Lines) {
 }
 
 /// The internet sockets that are in use, of one family.
+#[derive(Clone, Copy, Default)]
 struct Used {
     tcp: usize,
     /// Connections that nobody has open.
     orphans: usize,
     udp: usize,
     raw: usize,
+    /// The bytes that TCP and UDP sockets have in their queues.
+    tcp_bytes: usize,
+    udp_bytes: usize,
 }
 
 impl Used {
-    fn of(net: &Net, family: Family) -> Used {
-        let v6 = family == Family::V6;
-        let mut used = Used {
-            tcp: 0,
-            orphans: 0,
-            udp: 0,
-            raw: 0,
-        };
-        of_udp(net, |socket| {
-            used.udp += usize::from(socket.family == family);
+    /// Those of IPv4 and of IPv6.
+    fn of(net: &Net) -> [Used; 2] {
+        let mut both = [Used::default(); 2];
+        let place = |family| usize::from(family == Family::V6);
+        let udp = |shard, from| net.inet.udp.sockets_from(shard, from, MOST);
+        Walk::default().on(SHARDS, udp, |socket| {
+            let used = &mut both[place(socket.family)];
+            used.udp += 1;
+            used.udp_bytes += socket.buffered();
+            true
         });
         let raw = |_, from| net.inet.raw.sockets_from(from, MOST);
         Walk::default().on(1, raw, |socket| {
-            used.raw += usize::from(socket.family == family);
+            both[place(socket.family)].raw += 1;
             true
         });
         let tcp = |section, from| Ok(tcp_sockets(net, section, from));
         let _ = ByKey::default().on((0..TCP_SECTIONS).enumerate(), tcp, |_, _, row| {
             if let Some(Row::Open(socket)) = row {
-                let line = socket.proc_entry();
-                used.tcp += usize::from(line.v6 == v6);
-                used.orphans += usize::from(line.v6 == v6 && line.inode == 0);
+                let used = &mut both[place(socket.family)];
+                used.tcp += 1;
+                used.orphans += usize::from(socket.proc_entry().inode == 0);
+                used.tcp_bytes += socket.buffered();
             }
             true
         });
-        used
+        both
     }
 }
 
@@ -384,17 +359,15 @@ fn pieces(net: &Net, v6: bool) -> (usize, usize) {
 
 /// `/proc/net/sockstat`
 pub fn sockstat(net: &Net, out: &mut Lines) {
-    let (v4, v6) = (Used::of(net, Family::V4), Used::of(net, Family::V6));
+    let [v4, v6] = Used::of(net);
     let all = |used: &Used| used.tcp - used.orphans + used.udp + used.raw;
     let (pieces, held) = pieces(net, false);
     let tcp = v4.tcp + v6.tcp;
     // Both families share each protocol's memory budget. Charge what
     // the queues hold, in pages, without touching a counter on enqueue.
     let pages = |bytes: usize| bytes.div_ceil(crate::mm::PAGE_SIZE);
-    let (mut tcp_held, mut udp_held) = (0, 0);
-    of_connections(net, |socket| tcp_held += socket.buffered());
-    of_udp(net, |socket| udp_held += socket.buffered());
-    let (tcp_mem, udp_mem) = (pages(tcp_held), pages(udp_held));
+    let tcp_mem = pages(v4.tcp_bytes + v6.tcp_bytes);
+    let udp_mem = pages(v4.udp_bytes + v6.udp_bytes);
     let _ = write!(
         out,
         "sockets: used {}\n\
@@ -413,7 +386,7 @@ pub fn sockstat(net: &Net, out: &mut Lines) {
 
 /// `/proc/net/sockstat6`
 pub fn sockstat6(net: &Net, out: &mut Lines) {
-    let used = Used::of(net, Family::V6);
+    let [_, used] = Used::of(net);
     let (pieces, held) = pieces(net, true);
     let _ = write!(
         out,
