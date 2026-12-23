@@ -7,6 +7,7 @@ mod fault;
 mod file;
 mod gaps;
 pub mod layout;
+pub mod leave;
 mod object;
 mod remains;
 mod swap;

@@ -1,34 +1,160 @@
 //! What a kernel leaves to the next one of its programs, read again in the
 //! same kernel.
 
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
 use core::ops::Range;
 
 use abi::Errno;
+use cred::UserNs;
 use epitaph_boot::UEFI_MEMORY_TYPE_CONVENTIONAL;
+use handover::{
+    parts::{Contents, Owner, Run, RunMarks},
+    Record,
+};
+use vfs::{OpenFile, Vfs};
 
-use super::{check, memory::Memory as Before, Test, TestResult};
+use super::{check, file_map, memory::Memory as Before, Test, TestResult};
 use crate::{
     kexec::{
+        kept::Kept,
         memory::{scarce, Memory, Supply},
         programs::{Holding, Programs},
     },
-    mm::{self, left::Left, PhysAddr, PAGE_SIZE},
+    mm::{
+        self,
+        frame::{self, FrameState},
+        left::Left,
+        paging,
+        user::{
+            AddressSpace, Advice, Backing, FileObject, Placement, Protection, Sharing, VmaName,
+        },
+        PhysAddr, VirtAddr, PAGE_SIZE, USER_END,
+    },
     namespace::UtsNs,
-    process,
+    process::{self, Mm},
+    vdso,
 };
+
+const PAGE: u64 = PAGE_SIZE as u64;
 
 pub(super) const TESTS: &[Test] = &[
     ("marks_what_somebody_owns", marks_what_somebody_owns),
+    ("marks_the_pages_of_a_program", marks_the_pages_of_a_program),
     ("damage_is_seen", damage_is_seen),
     (
         "no_memory_leaves_all_as_it_was",
         no_memory_leaves_all_as_it_was,
     ),
+    (
+        "no_memory_leaves_a_program_alone",
+        no_memory_leaves_a_program_alone,
+    ),
+    ("names_every_page_once", names_every_page_once),
+    ("a_page_nobody_keeps_is_seen", a_page_nobody_keeps_is_seen),
 ];
 
+fn machine() -> Record {
+    process::leave::machine_only(&UtsNs::initial())
+}
+
 fn holding() -> Holding {
-    Holding::new(process::leave::record(&UtsNs::initial()))
+    Holding::new(machine(), Kept::default(), Vec::new())
+}
+
+/// The memory of a program with a page of each kind.
+struct Program {
+    mm: Arc<Mm>,
+    vfs: Vfs,
+    /// Of two pages, then one that was never written.
+    file: VirtAddr,
+}
+
+/// The pages that the file has, and those that its mapping covers.
+const FILE_PAGES: u64 = 3;
+const FILE_MAPPED: u64 = 4;
+
+impl Program {
+    fn new() -> Result<Self, &'static str> {
+        let vfs = file_map::tree();
+        let file = file_map::create_in(&vfs, b"file")?;
+        let len = (FILE_PAGES * PAGE) as i64;
+        file.truncate(len).map_err(|_| "sizing the file failed")?;
+        let mut space = AddressSpace::new().map_err(|_| "no memory for an address space")?;
+        let file = Self::fill(&mut space, file).map_err(|_| "filling the memory failed")?;
+        let mm = Mm::new(space, UserNs::INITIAL);
+        Ok(Self { mm, vfs, file })
+    }
+
+    fn fill(space: &mut AddressSpace, file: Arc<OpenFile>) -> Result<VirtAddr, Errno> {
+        let rw = Protection::READ.union(Protection::WRITE);
+        let private = |space: &mut AddressSpace, placement, pages, protection| {
+            space.map(
+                placement,
+                pages * PAGE_SIZE,
+                protection,
+                Sharing::Private,
+                Backing::Anonymous,
+                VmaName::Anonymous,
+            )
+        };
+        let start = private(space, Placement::Anywhere, 16, rw)?;
+        let at = |page: u64| VirtAddr::new(start.as_u64() + page * PAGE);
+        // The second half is a mapping of its own, right behind the first.
+        let all = rw.union(Protection::EXEC);
+        private(space, Placement::Fixed(at(8)), 8, all)?;
+        for page in [0, 1, 6, 7, 8, 9] {
+            space.copy_to_user(at(page), b"private")?;
+        }
+        // Zeroes, which have no page of their own.
+        space.copy_from_user(at(2), &mut [0])?;
+        space.advise(at(3).as_u64()..at(5).as_u64(), Advice::Guard)?;
+
+        let object = FileObject::new(file, false)?;
+        let backing = Backing::Object {
+            object: Arc::new(object),
+            first_page: 0,
+        };
+        let file = space.map(
+            Placement::Anywhere,
+            FILE_MAPPED as usize * PAGE_SIZE,
+            rw,
+            Sharing::Private,
+            backing,
+            VmaName::Anonymous,
+        )?;
+        // The first page stays the file's, the second one is a copy, and the
+        // third one shows a hole.
+        space.copy_from_user(file, &mut [0])?;
+        space.copy_to_user(VirtAddr::new(file.as_u64() + PAGE), b"copy")?;
+        space.copy_from_user(VirtAddr::new(file.as_u64() + 2 * PAGE), &mut [0])?;
+        let code = vdso::map(space, false, Placement::Anywhere)?;
+        space.copy_from_user(code, &mut [0])?;
+        Ok(file)
+    }
+
+    fn holding(&self) -> Result<Holding, Errno> {
+        process::leave::memory(self.mm.clone(), &self.vfs.root(), machine())
+    }
+
+    /// Each page that is in place, with its frame.
+    fn pages(&self) -> Vec<(VirtAddr, PhysAddr)> {
+        let mut pages = Vec::new();
+        self.mm.with(|space| {
+            let (start, end) = (VirtAddr::new(0), VirtAddr::new(USER_END));
+            paging::leaves(space.root().table(), start, end, |leaf| {
+                pages.push((leaf.virt, leaf.frame()));
+            });
+        });
+        pages
+    }
+
+    /// How many owners each of those has.
+    fn owners(&self) -> Vec<u32> {
+        let pages = self.pages().into_iter();
+        pages
+            .map(|(_, frame)| frame::page_info(frame).refcount())
+            .collect()
+    }
 }
 
 fn page() -> Result<Memory, &'static str> {
@@ -43,6 +169,21 @@ fn page() -> Result<Memory, &'static str> {
 
 fn leave(page: &mut Memory) -> Result<Programs, &'static str> {
     Programs::leave(holding(), page).map_err(|_| "leaving no program failed")
+}
+
+/// What `record` says of page `page` of `owner`.
+fn named(record: &Record, owner: &Owner, page: u64) -> Result<Option<Run>, &'static str> {
+    let runs = record.runs.iter().filter(|runs| runs.owner == *owner);
+    let runs = runs.flat_map(|runs| runs.runs.iter());
+    let mut has = runs.filter(|run| (run.page..run.page + u64::from(run.count)).contains(&page));
+    let first = has.next().map(|run| Run {
+        page,
+        frame: run.frame + (page - run.page),
+        count: 1,
+        marks: run.marks,
+    });
+    check(has.next().is_none(), "a page is there twice")?;
+    Ok(first)
 }
 
 fn read(page: &Memory) -> Result<Left<'static>, handover::Error> {
@@ -65,10 +206,20 @@ fn joined(frames: impl Iterator<Item = Range<u64>>) -> Option<Vec<Range<u64>>> {
     Some(all)
 }
 
-/// The frames that are not free are those that have an owner, and no others.
 fn marks_what_somebody_owns() -> TestResult {
+    marks_what_is_owned(holding())
+}
+
+fn marks_the_pages_of_a_program() -> TestResult {
+    let program = Program::new()?;
+    let holding = program.holding();
+    marks_what_is_owned(holding.map_err(|_| "the program cannot be kept")?)
+}
+
+/// The frames that are not free are those that have an owner, and no others.
+fn marks_what_is_owned(holding: Holding) -> TestResult {
     let mut page = page()?;
-    let programs = leave(&mut page)?;
+    let programs = Programs::leave(holding, &mut page).map_err(|_| "leaving it failed")?;
     let left = read(&page).map_err(|_| "it cannot be read")?;
     let owned = joined(programs.marked()).ok_or("a frame has two owners")?;
     let mut end = 0;
@@ -105,24 +256,120 @@ fn damage_is_seen() -> TestResult {
     check(is_whole(), "it cannot be read any more")
 }
 
-/// Every request for memory on the way fails once, and each one after it.
 fn no_memory_leaves_all_as_it_was() -> TestResult {
     let mut page = page()?;
     drop(leave(&mut page)?);
     let before = Before::now();
+    each_request_fails(&mut page, || Ok(holding()), || before.is_back())
+}
+
+fn no_memory_leaves_a_program_alone() -> TestResult {
+    let program = Program::new()?;
+    let mut page = page()?;
+    let first = program
+        .holding()
+        .map_err(|_| "the program cannot be kept")?;
+    drop(Programs::leave(first, &mut page).map_err(|_| "leaving it failed")?);
+    let owners = program.owners();
+    let before = Before::now();
+    let is_back = || {
+        before.is_back()?;
+        check(program.owners() == owners, "a page has other owners")
+    };
+    each_request_fails(&mut page, || program.holding(), is_back)
+}
+
+/// Every request for memory on the way fails once, and each one after it.
+fn each_request_fails(
+    page: &mut Memory,
+    holding: impl Fn() -> Result<Holding, Errno>,
+    is_back: impl Fn() -> TestResult,
+) -> TestResult {
     for granted in 0..1000 {
         scarce::after(granted);
-        let result = Programs::leave(holding(), &mut page);
+        let result = holding().and_then(|holding| Programs::leave(holding, page));
         scarce::after(usize::MAX);
         match result {
-            Err(Errno::ENOMEM) => before.is_back()?,
+            Err(Errno::ENOMEM) => is_back()?,
             Err(_) => return Err("another error than ENOMEM"),
             Ok(programs) => {
                 drop(programs);
-                before.is_back()?;
+                is_back()?;
                 return check(granted > 4, "memory was asked for too rarely");
             }
         }
     }
     Err("it never has enough memory")
+}
+
+/// Whoever has only the record finds each page that the program has in place,
+/// and those of the file that it has not touched.
+fn names_every_page_once() -> TestResult {
+    let program = Program::new()?;
+    let holding = program.holding();
+    let holding = holding.map_err(|_| "the program cannot be kept")?;
+    let record = holding.record();
+    let space = &record.spaces[0];
+    let own = Owner::Space(space.number);
+    let mut own_pages = 0;
+    for (virt, frame) in program.pages() {
+        let at = virt.as_u64();
+        let mut mappings = space.mappings.iter();
+        let mapping = mappings.find(|mapping| (mapping.start..mapping.end).contains(&at));
+        let mapping = mapping.ok_or("a page is in no mapping")?;
+        let index = mapping.first_page + (at - mapping.start) / PAGE;
+        let of_program = named(record, &own, at / PAGE)?;
+        own_pages += u64::from(of_program.is_some());
+        let of_object = match mapping.object {
+            0 => None,
+            object => named(record, &Owner::Object(object), index)?,
+        };
+        let is_named = match (of_program.or(of_object), frame::page_info(frame).state()) {
+            (Some(run), FrameState::Kept) => run.marks == RunMarks::GUARD,
+            (None, FrameState::Kept) => true,
+            (Some(run), _) => run.frame == frame.pfn() as u64,
+            (None, _) => false,
+        };
+        check(is_named, "the record does not name what is in place")?;
+    }
+    let runs = |owner: &Owner| -> u64 {
+        let of_owner = record.runs.iter().filter(|runs| runs.owner == *owner);
+        let runs = of_owner.flat_map(|runs| runs.runs.iter());
+        runs.map(|run| u64::from(run.count)).sum()
+    };
+    check(runs(&own) == own_pages, "a page that is not in place")?;
+    // Six that were written, two guards, and the copy of one of the file.
+    check(own_pages == 9, "not the pages that were written")?;
+    for object in &record.objects {
+        let pages = match &object.contents {
+            Contents::File(name) => {
+                check(name.0 == b"/file", "the file has another name")?;
+                check(object.len == FILE_PAGES * PAGE, "another length")?;
+                // All but the hole.
+                FILE_PAGES - 1
+            }
+            Contents::Vdso(_) => object.len / PAGE,
+        };
+        let has = runs(&Owner::Object(object.number));
+        check(has == pages, "not all pages of an object")?;
+    }
+    check(record.objects.len() == 2, "not the file and the vDSO")
+}
+
+/// A page that came after the others were kept stands for one of a kind that
+/// nobody knows of.
+fn a_page_nobody_keeps_is_seen() -> TestResult {
+    let program = Program::new()?;
+    let mut page = page()?;
+    let holding = program.holding();
+    let holding = holding.map_err(|_| "the program cannot be kept")?;
+    let last = VirtAddr::new(program.file.as_u64() + (FILE_PAGES - 1) * PAGE);
+    let written = program.mm.with(|space| space.copy_to_user(last, b"new"));
+    written.map_err(|_| "writing the page failed")?;
+    let result = Programs::leave(holding, &mut page);
+    check(result.err() == Some(Errno::EIO), "nobody missed the page")?;
+    let again = program.holding();
+    let again = again.map_err(|_| "the program cannot be kept again")?;
+    let result = Programs::leave(again, &mut page);
+    check(result.is_ok(), "it fails with the page as well")
 }

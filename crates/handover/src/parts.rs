@@ -83,6 +83,8 @@ fields! {
 
     pub struct Space {
         pub number: u32,
+        /// The name of the file with its program, or nothing.
+        pub executable: Bytes,
         pub stack_top: u64,
         /// What the stack leaves free below its strings.
         pub below_strings: u64,
@@ -176,6 +178,8 @@ fields! {
     /// An open file, which several descriptors may name.
     pub struct File {
         pub number: u32,
+        /// What it was opened as, such as `/dev/console`.
+        pub name: Bytes,
         pub terminal: u32,
         /// `O_*`.
         pub flags: u32,
