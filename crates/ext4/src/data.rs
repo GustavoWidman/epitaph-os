@@ -46,6 +46,11 @@ fn extent(entry: &[u8]) -> Run {
     }
 }
 
+/// The room for entries that extent tree node `node` has after its header.
+fn node_entries(node: &[u8]) -> &[[u8; EXTENT_LEN]] {
+    node[EXTENT_LEN..].as_chunks().0
+}
+
 /// What one extent tree node says about the logical block sought.
 enum Step {
     Found(Mapping, bool),
@@ -313,6 +318,48 @@ impl<S: BlockSource> Filesystem<S> {
         }
     }
 
+    /// Checks that the entries of an extent tree node, `depth` levels above
+    /// the leaves, are in order, and that the data of a leaf is where files
+    /// have theirs.
+    fn check_order(&self, entries: &[[u8; EXTENT_LEN]], depth: u16) -> Result<(), Error> {
+        if depth > 0 {
+            let starts = entries.iter().map(|entry| le32(entry, 0));
+            return match starts.is_sorted_by(|a, b| a < b) {
+                true => Ok(()),
+                false => Err(Error::Corrupt("extent index order")),
+            };
+        }
+        let mut end = 0;
+        for run in entries.iter().map(|entry| extent(entry)) {
+            if run.len == 0 || run.logical < end {
+                return Err(Error::Corrupt("extent order"));
+            }
+            end = run.logical + run.len;
+            self.data_block(run.physical, run.len)?;
+        }
+        Ok(())
+    }
+
+    /// Checks the checksum of a block of `inode`'s extent tree and the order
+    /// of its `entries` entries, once for as long as the block stays as it
+    /// is. The header must have been checked.
+    pub(crate) fn check_extents(
+        &self,
+        inode: &Inode,
+        bytes: &crate::Bytes<S::Bytes>,
+        entries: usize,
+    ) -> Result<(), Error> {
+        self.check_once(bytes, |node| {
+            let tail = EXTENT_LEN * (le16(node, 4) as usize + 1);
+            if self.sb.csum_seed.is_some()
+                && crc32c(inode.csum_seed, &node[..tail]) != le32(node, tail)
+            {
+                return Err(Error::Checksum("extent block"));
+            }
+            self.check_order(&node_entries(node)[..entries], le16(node, 6))
+        })
+    }
+
     /// Checks extent tree node `node` (the root in `i_block` when `depth` is
     /// `None`) and finds `block` in it. Every entry must lie inside `range`,
     /// in order, so a node reached through two parents fails under one.
@@ -329,10 +376,10 @@ impl<S: BlockSource> Filesystem<S> {
         if le16(node, 0) != EXTENT_MAGIC {
             return Err(Error::Corrupt("extent header"));
         }
-        let entries = le16(node, 2) as usize;
+        let count = le16(node, 2) as usize;
         let max = le16(node, 4) as usize;
         let node_depth = le16(node, 6);
-        if max > (node.len() - EXTENT_LEN) / EXTENT_LEN || entries > max {
+        if max > (node.len() - EXTENT_LEN) / EXTENT_LEN || count > max {
             return Err(Error::Corrupt("extent header"));
         }
         match depth {
@@ -340,87 +387,53 @@ impl<S: BlockSource> Filesystem<S> {
             Some(depth) if node_depth != depth => return Err(Error::Corrupt("extent depth")),
             _ => {}
         }
-        if (depth.is_some() || node_depth > 0) && entries == 0 {
-            return Err(Error::Corrupt("empty extent node"));
+        let entries = &node_entries(node)[..count];
+        match bytes {
+            Some(bytes) => self.check_extents(inode, bytes, count)?,
+            None => self.check_order(entries, node_depth)?,
         }
-        if let Some(bytes) = bytes.filter(|_| self.sb.csum_seed.is_some()) {
-            let tail = EXTENT_LEN * (max + 1);
-            let sum = le32(node, tail);
-            self.verify(bytes, "extent block", |node| {
-                crc32c(inode.csum_seed, &node[..tail]) == sum
-            })?;
-        }
-        let entry = |i: usize| &node[EXTENT_LEN * (i + 1)..EXTENT_LEN * (i + 2)];
+        let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
+            return match depth.is_some() || node_depth > 0 {
+                true => Err(Error::Corrupt("empty extent node")),
+                false => Ok(Step::Hole { next: high }),
+            };
+        };
+        let start = |entry: &[u8; EXTENT_LEN]| u64::from(le32(entry, 0));
+        // The entries from `after` on start past the block.
+        let after = entries.partition_point(|entry| start(entry) <= block);
+        let next = entries.get(after).map_or(high, start);
+        let before = after.checked_sub(1).map(|at| &entries[at]);
 
         if node_depth > 0 {
-            let mut chosen = None;
-            let mut previous = None;
-            for i in 0..entries {
-                let start = le32(entry(i), 0) as u64;
-                if start < low
-                    || start >= high
-                    || previous.is_some_and(|previous| start <= previous)
-                {
-                    return Err(Error::Corrupt("extent index order"));
-                }
-                previous = Some(start);
-                if start <= block {
-                    chosen = Some(i);
-                }
+            if start(first) < low || start(last) >= high {
+                return Err(Error::Corrupt("extent index order"));
             }
-            let Some(i) = chosen else {
-                return Ok(Step::Hole {
-                    next: le32(entry(0), 0) as u64,
-                });
+            let Some(entry) = before else {
+                return Ok(Step::Hole { next });
             };
-            let e = entry(i);
-            let child = le32(e, 4) as u64 | (le16(e, 8) as u64) << 32;
-            let child_high = if i + 1 < entries {
-                le32(entry(i + 1), 0) as u64
-            } else {
-                high
-            };
+            let child = le32(entry, 4) as u64 | (le16(entry, 8) as u64) << 32;
             return Ok(Step::Child {
                 block: self.data_block(child, 1)?,
                 depth: node_depth - 1,
-                range: (le32(e, 0) as u64, child_high),
+                range: (start(entry), next),
             });
         }
 
-        let mut found = None;
-        let mut next = high;
-        let mut previous_end = low;
-        for i in 0..entries {
-            let Run {
-                logical: start,
-                physical,
-                len,
-                unwritten,
-                ..
-            } = extent(entry(i));
-            if len == 0 || start < previous_end || start + len > high {
-                return Err(Error::Corrupt("extent order"));
-            }
-            previous_end = start + len;
-            let physical = self.data_block(physical, len)?;
-            if found.is_none() && next == high {
-                if (start..start + len).contains(&block) {
-                    found = Some((
-                        Mapping {
-                            physical: Some(physical + (block - start)),
-                            len: start + len - block,
-                        },
-                        unwritten,
-                    ));
-                } else if start > block {
-                    next = start;
-                }
-            }
+        let last = extent(last);
+        if start(first) < low || last.logical + last.len > high {
+            return Err(Error::Corrupt("extent order"));
         }
-        Ok(match found {
-            Some((mapping, unwritten)) => Step::Found(mapping, unwritten),
-            None => Step::Hole { next },
-        })
+        let run = before.map(|entry| extent(entry));
+        let Some(run) = run.filter(|run| block < run.logical + run.len) else {
+            return Ok(Step::Hole { next });
+        };
+        let physical = self.data_block(run.physical, run.len)?;
+        let into = block - run.logical;
+        let mapping = Mapping {
+            physical: Some(physical + into),
+            len: run.len - into,
+        };
+        Ok(Step::Found(mapping, run.unwritten))
     }
 
     fn map_indirect(&self, inode: &Inode, block: u64, end: u64) -> Result<Mapping, Error> {
