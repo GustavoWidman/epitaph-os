@@ -31,6 +31,7 @@ extern crate alloc;
 mod input;
 pub mod line;
 mod output;
+mod record;
 mod termios;
 
 use core::time::Duration;

@@ -42,6 +42,10 @@ impl Lines {
         self.lines.is_empty()
     }
 
+    pub(crate) fn all(&self) -> impl ExactSizeIterator<Item = &[u8]> {
+        self.lines.iter().map(Vec::as_slice)
+    }
+
     /// Takes what fits in `buf` of the first line, if there is one.
     pub(crate) fn read(&mut self, buf: &mut [u8]) -> Option<usize> {
         let line = self.lines.front_mut()?;
