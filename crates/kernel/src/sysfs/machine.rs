@@ -63,6 +63,7 @@ const BUILTINS: &[&str] = &[
     "hid_generic",
     "igb",
     "inet_diag",
+    "ip6_tunnel",
     "ip6t_REJECT",
     "ip6t_rpfilter",
     "ip_set",

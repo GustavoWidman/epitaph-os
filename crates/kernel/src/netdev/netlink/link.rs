@@ -239,8 +239,8 @@ fn describe(
             Kind::Bare => {
                 if let What::Tunnel(tunnel) = interface.what() {
                     let [local, remote] = tunnel.addresses();
-                    out.bytes(ifla::ADDRESS, &local);
-                    out.bytes(ifla::BROADCAST, &remote);
+                    out.bytes(ifla::ADDRESS, local.as_bytes());
+                    out.bytes(ifla::BROADCAST, remote.as_bytes());
                 }
             }
             kind => {
