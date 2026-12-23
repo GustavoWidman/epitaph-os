@@ -213,6 +213,10 @@ impl ext4::BlockDevice for Source {
         until_sent(|| self.device.cache.write_many(&self.device, blocks))
     }
 
+    fn write_in_place(&self, blocks: &[(u64, &[u8])]) -> Result<(), Error> {
+        until_sent(|| self.device.cache.write_kept(&self.device, blocks))
+    }
+
     fn flush(&self) -> Result<(), Error> {
         until_sent(|| self.device.flush())
     }
@@ -222,6 +226,10 @@ impl ext4::BlockDevice for Source {
     }
 
     fn discard(&self, runs: &[(u64, u64)]) -> Result<(), Error> {
+        for &(start, len) in runs {
+            let pages = start / PAGE..(start + len).div_ceil(PAGE);
+            self.device.cache.forget(pages);
+        }
         if !self.discards {
             return Ok(());
         }

@@ -150,6 +150,13 @@ pub trait BlockDevice: BlockSource {
     /// the source return the new bytes. Nothing is durable before `flush`.
     fn write(&self, blocks: &[(u64, &[u8])]) -> Result<(), Error>;
 
+    /// Writes as `write` does what a commit or a checkpoint brings to its
+    /// place. The filesystem had these blocks in memory and reads them from
+    /// the source from here on, so a source that caches can keep them.
+    fn write_in_place(&self, blocks: &[(u64, &[u8])]) -> Result<(), Error> {
+        self.write(blocks)
+    }
+
     /// Returns once every write that returned is durable.
     fn flush(&self) -> Result<(), Error>;
 
@@ -163,7 +170,9 @@ pub trait BlockDevice: BlockSource {
     /// Tells the device that the byte ranges of `runs`, each a start and a
     /// length, hold nothing worth keeping, and returns once it knows. Freed
     /// blocks are discarded after the transaction that freed them is
-    /// durable; a device without discard ignores it.
+    /// durable, and before anything else gets them; a device without discard
+    /// ignores it. A source that caches drops what it has of them: a file
+    /// that gets the blocks writes its data past the source.
     fn discard(&self, _runs: &[(u64, u64)]) -> Result<(), Error> {
         Ok(())
     }

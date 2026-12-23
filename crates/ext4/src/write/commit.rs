@@ -50,6 +50,8 @@ pub struct Checkpoint {
 /// checkpoint's blocks and the journal superblock that empties the log.
 struct Ordered {
     blocks: Vec<BlockWrite>,
+    /// Whether the blocks go to their places, not to the log.
+    in_place: bool,
     seal: Option<BlockWrite>,
 }
 
@@ -60,8 +62,10 @@ impl Ordered {
             .iter()
             .map(|(at, bytes)| (*at, &bytes[..]))
             .collect();
-        if !list.is_empty() {
-            device.write(&list)?;
+        match self.in_place {
+            _ if list.is_empty() => {}
+            true => device.write_in_place(&list)?,
+            false => device.write(&list)?,
         }
         device.flush()?;
         if let Some((at, bytes)) = &self.seal {
@@ -232,6 +236,7 @@ impl<S: BlockDevice> Filesystem<S> {
                 sequence: None,
                 writes: Ordered {
                     blocks: writes,
+                    in_place: true,
                     seal: None,
                 },
                 freed: runs,
@@ -265,6 +270,7 @@ impl<S: BlockDevice> Filesystem<S> {
             sequence: Some(logged.sequence),
             writes: Ordered {
                 blocks: logged.blocks,
+                in_place: false,
                 seal: Some(logged.commit),
             },
             freed: runs,
@@ -351,6 +357,7 @@ impl<S: BlockDevice> Filesystem<S> {
         Ok(Some(Checkpoint {
             writes: Ordered {
                 blocks,
+                in_place: true,
                 seal: Some(seal),
             },
         }))

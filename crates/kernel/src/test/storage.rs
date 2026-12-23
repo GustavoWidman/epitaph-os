@@ -50,6 +50,7 @@ pub(super) const TESTS: &[Test] = &[
     ("device_short_of_memory", device_short_of_memory),
     ("reads_beside_writes", reads_beside_writes),
     ("forgets_a_range", forgets_a_range),
+    ("writes_that_stay", writes_that_stay),
     ("direct_in_single_frames", direct_in_single_frames),
     ("ext4_htree_lookups", ext4_htree_lookups),
     ("ext4_extents_and_holes", ext4_extents_and_holes),
@@ -64,6 +65,7 @@ pub(super) const TESTS: &[Test] = &[
     ("ext4_inode_beside_others", ext4_inode_beside_others),
     ("ext4_too_large_for_a_commit", ext4_too_large_for_a_commit),
     ("ext4_short_of_memory", ext4_short_of_memory),
+    ("ext4_blocks_for_others", ext4_blocks_for_others),
     ("kernel_waits_for_memory", kernel_waits_for_memory),
     ("loop_short_of_memory", loop_short_of_memory),
     ("ext4_corrupt_metadata", ext4_corrupt_metadata),
@@ -1937,6 +1939,130 @@ fn forgets_a_range() -> TestResult {
         )?;
     }
     Ok(())
+}
+
+/// Whole pages of writes that are to stay are in the device cache once the
+/// disk has them, and are the first to go when memory is short. No others
+/// stay: not a part of a page, and nothing of a journal.
+fn writes_that_stay() -> TestResult {
+    /// Pages of one shard of the cache, which rows of 16 pages share.
+    const APART: u64 = 16 * 32;
+    let (device, ram) = ram_device(pattern(5, 8 * APART as usize * PAGE_SIZE), 128);
+    let cache = &device.cache;
+    let data = pattern(6, PAGE_SIZE);
+    let mut back = vec![0u8; PAGE_SIZE];
+    for index in [0, APART] {
+        for _ in 0..2 {
+            let read = cache.read(&device, index * PAGE, &mut back);
+            read.map_err(|_| "a read failed")?;
+        }
+    }
+    let at = |index: u64| index * APART * PAGE;
+    let kept = [
+        (at(2), &data[..]),
+        (at(3), &data[..]),
+        (at(4), &data[..512]),
+    ];
+    let written = cache.write_kept(&device, &kept);
+    written.map_err(|_| "a write failed")?;
+    let written = cache.write_many(&device, &[(at(5), &data)]);
+    written.map_err(|_| "a write of a journal failed")?;
+    let has = |pages: [bool; 6]| (0..).zip(pages).all(|(at, is)| cache.has(at * APART) == is);
+    check(
+        has([true, true, true, true, false, false]),
+        "other pages than the whole ones stayed",
+    )?;
+    ram.served.lock().clear();
+    let read = cache.read(&device, at(3), &mut back);
+    check(read.is_ok() && back == data, "a page that stayed differs")?;
+    check(ram.served.lock().is_empty(), "it was read from the disk")?;
+
+    // What was only written goes before what somebody read.
+    cache.forget(0..u64::MAX);
+    for index in [0, APART] {
+        let read = cache.read(&device, index * PAGE, &mut back);
+        read.map_err(|_| "a read failed")?;
+        check(cache.has(index), "a page that was read is not there")?;
+    }
+    let written = cache.write_kept(&device, &kept[..2]);
+    written.map_err(|_| "a second write failed")?;
+    check(cache.reclaim(2) == 2, "two pages did not go")?;
+    // Looked at by their number, as a look counts as a use.
+    check(
+        has([true, true, false, false, false, false]),
+        "pages that somebody read went first",
+    )
+}
+
+/// Blocks of directories are in the device cache once a checkpoint wrote
+/// them, so nobody reads them from the disk. When the directories are gone
+/// and a file has the blocks, the cache has nothing old of them.
+fn ext4_blocks_for_others() -> TestResult {
+    const DIRS: usize = 40;
+    let (device, ram) = ram_device(writable_image(), 128);
+    let fs = ext4fs::mount(device.clone(), b"ram".to_vec(), false)
+        .map_err(|_| "the image did not mount read-write")?;
+    let root = fs.root();
+    // A remount writes every block to its place.
+    let checkpoint = || {
+        fs.remount(true).map_err(|_| "remount read-only failed")?;
+        fs.remount(false).map_err(|_| "remount read-write failed")
+    };
+    let name = |i: usize| format!("dir-{i}").into_bytes();
+    for i in 0..DIRS {
+        root.create(&name(i), new_node(vfs::NodeKind::Directory))
+            .map_err(|_| "a directory was not made")?;
+    }
+    checkpoint()?;
+    // A block of a directory starts with an entry of 12 bytes for `.`.
+    let of_dirs: Vec<u64> = (0..)
+        .zip(ram.bytes.lock().chunks(PAGE_SIZE))
+        .filter(|(_, page)| page[4..9] == [12, 0, 1, 2, b'.'])
+        .map(|(index, _)| index)
+        .collect();
+    let in_cache = of_dirs.iter().filter(|&&at| device.cache.has(at)).count();
+    check(in_cache >= DIRS, "the new directories left the cache")?;
+    ram.served.lock().clear();
+    for i in 0..DIRS {
+        root.rmdir(&name(i)).map_err(|_| "a directory did not go")?;
+    }
+    let was_read = ram.served.lock().iter().any(|&(op, ..)| op == Op::Read);
+    check(!was_read, "a directory was read again")?;
+    fs.sync().map_err(|_| "sync failed")?;
+
+    // A file that takes what is free gets their blocks.
+    let free = fs.stats().ok_or("no statfs counts")?.free_blocks as usize;
+    let mut data = pattern(7, free * PAGE_SIZE);
+    let file = root
+        .create(b"file", new_node(vfs::NodeKind::Regular))
+        .map_err(|_| "a file was not made")?;
+    let mut size = 0;
+    for page in data.chunks(PAGE_SIZE) {
+        match file.write_at(vfs::WriteAt::Offset(size as u64), page) {
+            Ok((PAGE_SIZE, _)) => size += PAGE_SIZE,
+            Err(Errno::ENOSPC) => break,
+            _ => return Err("the file was not written"),
+        }
+    }
+    data.truncate(size);
+    fs.sync().map_err(|_| "a second sync failed")?;
+    checkpoint()?;
+    let disk = ram.bytes.lock().clone();
+    let page = |at: u64| &disk[at as usize * PAGE_SIZE..][..PAGE_SIZE];
+    let is_data = |at: &&u64| data.chunks(PAGE_SIZE).any(|part| part == page(**at));
+    check(
+        of_dirs.iter().filter(is_data).count() >= DIRS / 2,
+        "the file did not get the blocks",
+    )?;
+    let mut back = vec![0u8; PAGE_SIZE];
+    for &at in &of_dirs {
+        let read = device.cache.read(&device, at * PAGE, &mut back);
+        read.map_err(|_| "a read of the device failed")?;
+        check(back == page(at), "the device cache has an old block")?;
+    }
+    let mut back = vec![0u8; data.len()];
+    let read = file.read_at(0, &mut back);
+    check(read == Ok(data.len()) && back == data, "the file differs")
 }
 
 /// Files go, and their directory is read from the disk for it, when there
