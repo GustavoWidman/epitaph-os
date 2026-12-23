@@ -11,6 +11,7 @@
 //! table. If a part of the machine does not come to rest, the machine resets
 //! through the firmware, as the next kernel's memory would not be safe from it.
 
+pub(crate) mod kept;
 mod load;
 pub(crate) mod memory;
 pub(crate) mod programs;
@@ -192,8 +193,8 @@ fn find_programs() -> Result<Holding, Errno> {
         }
         return Err(Errno::EBUSY);
     }
-    let record = process::leave::record(&UtsNs::current());
-    Ok(Holding::new(record))
+    let current = process::current();
+    process::leave::programs(current.process(), &UtsNs::current())
 }
 
 /// The firmware started this kernel on the boot CPU, and the next one must

@@ -9,8 +9,8 @@
 //! what the allocator does between now and the start of the next kernel**:
 //! each frame with a bit has a reference that keeps it.
 
-use alloc::vec::Vec;
-use core::ops::Range;
+use alloc::{sync::Arc, vec::Vec};
+use core::{mem, ops::Range};
 
 use abi::Errno;
 use epitaph_boot::{
@@ -19,62 +19,62 @@ use epitaph_boot::{
 use handover::{
     bitmap,
     page::{self, Handover, Piece, Place, LISTED},
-    parts::{RunMarks, Runs},
     section::{Sink, Sum},
-    Record, Why,
+    Record, Surroundings, Why,
 };
 
-use super::memory::{list_of, Memory, Supply};
+use super::{
+    kept::{frames_of, Kept},
+    memory::{list_of, Memory, Supply},
+};
 use crate::{
     log,
-    mm::{self, frame, left, PhysAddr, PAGE_SIZE},
+    mm::{self, left, user, PhysAddr, PAGE_SIZE, USER_END},
+    process::Mm,
     sched::reschedule_if_needed,
 };
 
 const PAGE: u64 = PAGE_SIZE as u64;
 const WORD: usize = size_of::<u64>();
 
-/// A record that has a reference to each frame that it names.
-pub struct Holding(Record);
+/// A record that has a reference to each frame that it names, and the address
+/// spaces that those are from.
+pub struct Holding {
+    record: Record,
+    spaces: Vec<Arc<Mm>>,
+}
 
 impl Holding {
-    /// `record` has no pages yet.
-    pub fn new(record: Record) -> Self {
+    /// `record` has no pages yet, and gets those in `kept`.
+    pub fn new(mut record: Record, mut kept: Kept, spaces: Vec<Arc<Mm>>) -> Self {
         assert!(record.runs.is_empty(), "a record with frames of others");
-        Self(record)
+        record.runs = kept.take();
+        Self { record, spaces }
     }
 
     pub fn record(&self) -> &Record {
-        &self.0
+        &self.record
     }
 
     /// The frames of all runs, by number.
     fn frames(&self) -> impl Iterator<Item = Range<u64>> + '_ {
-        self.0.runs.iter().flat_map(frames_of)
+        self.record.runs.iter().flat_map(frames_of)
     }
 }
 
 impl Drop for Holding {
     fn drop(&mut self) {
-        for frame in self.frames().flatten() {
-            frame::put_frames(PhysAddr::from_pfn(frame as usize));
-        }
+        drop(Kept::of(mem::take(&mut self.record.runs)));
     }
-}
-
-fn frames_of(runs: &Runs) -> impl Iterator<Item = Range<u64>> + '_ {
-    let with_frames = |run: &&handover::parts::Run| !run.marks.contains(RunMarks::GUARD);
-    let runs = runs.runs.iter().filter(with_frames);
-    runs.map(|run| run.frame..run.frame + u64::from(run.count))
 }
 
 /// Everything that the next kernel reads. It gives all of it back when it is
 /// dropped, and then all is as if it had not been.
 pub struct Programs {
     holding: Holding,
-    /// Those of the record, those of the bitmap, and the lists of each.
-    #[cfg_attr(not(feature = "ktest"), expect(dead_code, reason = "it keeps them"))]
-    parts: [Memory; 4],
+    bitmap: Bitmap,
+    /// Those of the record, and the lists of its pages and of the bitmap's.
+    others: [Memory; 3],
 }
 
 impl Programs {
@@ -94,7 +94,6 @@ impl Programs {
         for frames in holding.frames().chain(own) {
             bitmap.mark(frames)?;
         }
-        let Bitmap { memory: bitmap, .. } = bitmap;
         let place = |list: &Memory, sum| Place {
             sum,
             list: list.pieces()[0].phys,
@@ -102,38 +101,56 @@ impl Programs {
         let handover = Handover {
             machine: Machine::THIS.number(),
             record: place(&lists[0], record_sum),
-            bitmap: place(&lists[1], sum_of(&bitmap)),
+            bitmap: place(&lists[1], sum_of(&bitmap.memory)),
         };
         handover.write(page.page(0));
         let [of_record, of_bitmap] = lists;
         let programs = Self {
             holding,
-            parts: [record, bitmap, of_record, of_bitmap],
+            bitmap,
+            others: [record, of_record, of_bitmap],
         };
         programs.check(page)?;
         Ok(programs)
     }
 
+    /// Reads it all as the next kernel will, and looks at the programs once
+    /// more: whatever they have in place has to be among it.
     fn check(&self, page: &Memory) -> Result<(), Errno> {
+        let is_marked = |frame| self.bitmap.has(frame);
         let again = left::Left::at(mm::boot_info(), page.pieces()[0].phys)
             .and_then(|left| left.record())
-            .map_err(|why| refused(&why))?;
-        match again == *self.holding.record() {
-            true => Ok(()),
-            false => Err(refused(&"the record reads as another one")),
+            .map_err(errno_of)?;
+        if again != *self.holding.record() {
+            return Err(refused(&"the record reads as another one"));
         }
+        if !self.marked().flatten().all(is_marked) {
+            return Err(refused(&"a page of the record is not kept"));
+        }
+        if !again.processes.is_empty() {
+            // No frame is there twice, or its mark would have failed.
+            let around = Surroundings {
+                user_end: USER_END,
+                take: &mut |frame| is_marked(frame),
+            };
+            again.check(around).map_err(errno_of)?;
+        }
+        let spaces = &self.holding.spaces;
+        spaces
+            .iter()
+            .try_for_each(|mm| user::leave::check(mm, is_marked))
     }
 
-    /// The frames that have a bit in the bitmap.
-    #[cfg(feature = "ktest")]
+    /// The frames that have to have a bit in the bitmap, and no others.
     pub fn marked(&self) -> impl Iterator<Item = Range<u64>> + '_ {
-        let own = self.parts.iter().flat_map(frames_in);
+        let own = self.others.iter().chain([&self.bitmap.memory]);
+        let own = own.flat_map(frames_in);
         self.holding.frames().chain(own)
     }
 }
 
 /// Says why, and gives what the program gets.
-fn refused(why: &dyn core::fmt::Display) -> Errno {
+pub(crate) fn refused(why: &dyn core::fmt::Display) -> Errno {
     log!(Error, "Epitaph cannot leave its programs: {why}");
     Errno::EIO
 }
@@ -217,6 +234,17 @@ impl Bitmap {
         let mut bitmap = Self { memory, pages };
         bitmap.mark(end as u64..len * u64::from(u8::BITS))?;
         Ok(bitmap)
+    }
+
+    fn has(&self, frame: u64) -> bool {
+        let mut words = bitmap::bits_of(frame..frame + 1);
+        words.all(|(index, bits)| {
+            let page = self.pages.get(index * WORD / PAGE_SIZE);
+            page.is_some_and(|page| {
+                let words = self.memory.bytes(*page).as_chunks::<WORD>().0;
+                u64::from_le_bytes(words[index % (PAGE_SIZE / WORD)]) & bits != 0
+            })
+        })
     }
 
     /// Fails if one of the frames has a mark already: it would have two

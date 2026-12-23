@@ -39,11 +39,20 @@ impl Host for Zero {
     }
 }
 
+/// A tmpfs with nothing in it.
+pub(super) fn tree() -> Vfs {
+    let root = Tmpfs::new(Dev::new(0, 99), Arc::new(Zero), 0o755);
+    Vfs::new(root as Arc<dyn FileSystem>, Arc::new(dev::Devices))
+}
+
 /// A file of two pages, `first` at the start of each, in a tmpfs of its
 /// own.
 fn create(first: &[u8]) -> Result<Arc<OpenFile>, &'static str> {
-    let root = Tmpfs::new(Dev::new(0, 99), Arc::new(Zero), 0o755);
-    let vfs = Vfs::new(root.clone() as Arc<dyn FileSystem>, Arc::new(dev::Devices));
+    create_in(&tree(), first)
+}
+
+/// The same with the name `/file` in `vfs`.
+pub(super) fn create_in(vfs: &Vfs, first: &[u8]) -> Result<Arc<OpenFile>, &'static str> {
     let (fs, files, cred) = (
         FsContext::new(vfs.root()),
         FdTable::new(0),

@@ -6,6 +6,7 @@ use core::{ops::Range, slice};
 
 use abi::Errno;
 use epitaph_boot::{tables, BootRange};
+use handover::Bytes;
 use kexec::Taken;
 
 use crate::{
@@ -24,13 +25,34 @@ pub const STEP: u64 = 1 << 20;
 
 /// An empty list with room for `count`, so that adding those does not fail.
 pub fn list_of<T>(count: usize) -> Result<Vec<T>, Errno> {
+    let mut list = Vec::new();
+    make_room(&mut list, count)?;
+    Ok(list)
+}
+
+/// Has `list` take `more` without another request for memory.
+pub fn make_room<T>(list: &mut Vec<T>, more: usize) -> Result<(), Errno> {
+    if list.capacity() - list.len() >= more {
+        return Ok(());
+    }
     #[cfg(feature = "ktest")]
     if scarce::is_refused() {
         return Err(Errno::ENOMEM);
     }
-    let mut list = Vec::new();
-    list.try_reserve_exact(count).map_err(|_| Errno::ENOMEM)?;
-    Ok(list)
+    list.try_reserve(more).map_err(|_| Errno::ENOMEM)
+}
+
+pub fn push<T>(list: &mut Vec<T>, item: T) -> Result<(), Errno> {
+    make_room(list, 1)?;
+    list.push(item);
+    Ok(())
+}
+
+/// A copy of `bytes` for a record.
+pub fn bytes_of(bytes: &[u8]) -> Result<Bytes, Errno> {
+    let mut copy = list_of(bytes.len())?;
+    copy.extend_from_slice(bytes);
+    Ok(Bytes(copy))
 }
 
 /// Memory that a test has run out at a chosen point.

@@ -23,7 +23,7 @@ use spin::Once;
 
 use crate::{
     mm::{
-        user::{AddressSpace, KernelPages, Placement, VmaName},
+        user::{AddressSpace, KernelPages, MemoryObject, Placement, VmaName},
         VirtAddr, PAGE_SIZE,
     },
     time::{self, Params},
@@ -109,6 +109,11 @@ const CLOCK_GETTIME: &[u32] = &[
     0x0000_e4b8, // mov eax, 228
     0xc305_0f00, // the rest of it; syscall; ret
 ];
+
+/// The version of [`Data`], for a kernel that goes on with the page of
+/// another one. It goes up with a change to a field that is there. One that is
+/// new comes behind them and leaves it.
+const LAYOUT: u32 = 1;
 
 struct Vdso {
     /// The data page, then the image.
@@ -218,6 +223,14 @@ impl Vdso {
         };
         space.map_vdso(pages.clone(), self.image_pages, self.sigreturn, placement)
     }
+}
+
+/// If `serial` is of the pages that programs of the initial time namespace
+/// map: the version of the data page, and the length of all of them.
+pub fn recorded(serial: u64) -> Option<(u32, u64)> {
+    let vdso = get().ok()?;
+    let len = (vdso.pages.len() * PAGE_SIZE) as u64;
+    (vdso.pages.serial() == serial).then_some((LAYOUT, len))
 }
 
 /// Maps the vDSO into the address space of a new image and returns where its

@@ -52,6 +52,7 @@ fn space() -> Space {
     const RX: Protection = Protection::READ.with(Protection::EXECUTE);
     Space {
         number: 1,
+        executable: bytes(b"/bin/init"),
         stack_top: 0x7fff_f000,
         below_strings: 0x1000,
         mmap_top: 0x7000_0000,
@@ -287,6 +288,7 @@ fn machine_and_program() -> Record {
         files: [(1, 0o2), (2, 0o2001)]
             .map(|(number, flags)| File {
                 number,
+                name: bytes(b"/dev/console"),
                 terminal: 1,
                 flags,
             })
