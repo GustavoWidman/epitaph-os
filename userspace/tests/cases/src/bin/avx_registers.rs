@@ -22,7 +22,7 @@ mod x86_64 {
             x86_64::{__cpuid_count, _xgetbv},
         },
         ffi::{c_int, c_ulong},
-        sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
+        sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
         thread,
     };
 
@@ -339,25 +339,27 @@ mod x86_64 {
     /// Signals that interrupt whatever a thread does.
     fn at_any_time() {
         CHANGE.store(NOTHING, Relaxed);
-        let done = AtomicBool::new(false);
+        let last = HANDLED.load(Relaxed) + 200;
+        let is_over = || HANDLED.load(Relaxed) >= last;
         // SAFETY: only asks.
         let pid = unsafe { sys::getpid() } as u64;
         let tid = call(Sys::gettid, [0]).expect("gettid");
         thread::scope(|scope| {
+            // A signal that comes before the handler of the last one returns
+            // has it run again at once, so the thread may not get to do
+            // anything until the signals end by themselves.
             scope.spawn(|| {
-                while !done.load(Relaxed) {
+                while !is_over() {
                     must(call(Sys::tgkill, [pid, tid, sys::SIGUSR1 as u64]), "tgkill");
                     thread::yield_now();
                 }
             });
             let mine = Vectors::of(2);
             let mut vectors = mine.clone();
-            let before = HANDLED.load(Relaxed);
-            while HANDLED.load(Relaxed) < before + 200 {
+            while !is_over() {
                 vectors.through(5000, Sys::sched_yield.number() as u64, [0; 3]);
                 expect(vectors == mine, true, "between signals");
             }
-            done.store(true, Relaxed);
         });
     }
 
