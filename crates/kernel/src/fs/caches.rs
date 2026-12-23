@@ -5,7 +5,10 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use vfs::PAGE_SIZE;
+use vfs::{
+    dirty::{Limits, Thresholds},
+    PAGE_SIZE,
+};
 
 use super::{cairn, clock::Clocked, ext4, fuse, vfat};
 use crate::{
@@ -29,13 +32,23 @@ pub fn dirty_pages() -> usize {
     DIRTY.load(Ordering::Relaxed) + fuse::dirty_pages()
 }
 
-/// The dirty pages of every file on a disk, and how many there could be:
-/// those and free memory. Those of servers are left out, as who writes to a
-/// disk must not wait for a server.
-pub(super) fn dirty_and_dirtyable() -> (usize, usize) {
-    let free = (mm::stats().free_bytes / PAGE) as usize;
-    let dirty = DIRTY.load(Ordering::Relaxed);
-    (dirty, free + dirty)
+/// Those of them that wait for a disk. Who writes to a disk must not wait for
+/// a server, so no more than these hold a writer back.
+pub(super) fn dirty_for_disks() -> usize {
+    DIRTY.load(Ordering::Relaxed)
+}
+
+/// The settings of how many pages may be dirty.
+pub static DIRTY_LIMITS: Limits = Limits::new();
+
+/// How many pages may be dirty, of those that are and free memory. Dirty
+/// pages cannot be dropped for room, so memory that programs hold does not
+/// count.
+pub fn dirty_thresholds() -> Thresholds {
+    let stats = mm::stats();
+    let dirtyable = (stats.free_bytes / PAGE) as usize + dirty_pages();
+    let reserve = stats.total_bytes / PAGE / LEAST_FREE;
+    DIRTY_LIMITS.thresholds(dirtyable, reserve as usize)
 }
 
 /// Frees memory when it runs low, so that the cache can have `pages` more:
@@ -43,7 +56,7 @@ pub(super) fn dirty_and_dirtyable() -> (usize, usize) {
 /// what others just read ahead is among them.
 pub(super) fn make_room(pages: usize) {
     let stats = mm::stats();
-    if stats.free_bytes > stats.total_bytes / 32 {
+    if stats.free_bytes > stats.total_bytes / LEAST_FREE {
         return;
     }
     let choice = Choice::new(None);
@@ -99,6 +112,10 @@ pub fn drop_unused(choice: &Choice, want: usize) -> usize {
 
 /// The most pages that [`drop_unused`] wants from a sweep.
 const MOST_SWEPT: usize = 1024;
+
+/// The part of all memory that stays free: [`make_room`] drops clean pages
+/// below it, and dirty ones take none of it.
+const LEAST_FREE: u64 = 32;
 
 /// How many pages [`make_room`] frees at least, which pays for the look.
 const LEAST_ROOM: usize = 32;

@@ -24,6 +24,7 @@ mod confine;
 mod cpus;
 mod dentry;
 pub mod directories;
+pub mod dirty;
 mod fdtable;
 mod file;
 pub mod flags;

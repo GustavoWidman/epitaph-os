@@ -53,7 +53,7 @@ use cairn::{Error, Promise, Volume};
 use vfs::{Dev, FileSystem, FsStats, Handle, Inode, NameLock, TrimRange, WriteErrors, PAGE_SIZE};
 
 use super::{
-    caches::{dirty_and_dirtyable, make_room},
+    caches::{dirty_for_disks, dirty_thresholds, make_room},
     clock::{Clock, Clocked, InMemory},
     mounts::{self, Found, Mount, Mounts, OnDisk},
 };
@@ -483,18 +483,16 @@ impl Shared {
         }
     }
 
-    /// Holds back a writer of `node` while dirty pages pass a fifth of the
-    /// memory they could take, free memory and themselves, by having it
-    /// write its own back, and wakes the flusher past a tenth. Dirty pages
-    /// cannot be dropped for room, so memory that programs hold does not
-    /// count.
+    /// Holds back a writer of `node` while there are more dirty pages than
+    /// may wait for the disk, by having it write its own back, and wakes the
+    /// flusher before that.
     fn throttle(&self, node: &Node, pages: usize) {
-        let (dirty, dirtyable) = dirty_and_dirtyable();
-        if dirty > dirtyable / 5 && sched::may_wait() {
+        let (dirty, limits) = (dirty_for_disks(), dirty_thresholds());
+        if dirty > limits.most && sched::may_wait() {
             let _ = node.write_back();
             self.after_data();
             self.kick();
-        } else if dirty > dirtyable / 10 {
+        } else if dirty > limits.background {
             self.kick();
         }
         make_room(pages);
@@ -502,8 +500,7 @@ impl Shared {
 
     /// Whether [`Shared::throttle`] would hold a writer back.
     fn throttles(&self) -> bool {
-        let (dirty, dirtyable) = dirty_and_dirtyable();
-        dirty > dirtyable / 5
+        dirty_for_disks() > dirty_thresholds().most
     }
 
     /// Makes sure that there is room for a change of names or attributes
