@@ -93,6 +93,11 @@ pub(crate) fn named(dirfd: i32, path: &[u8], flags: AtFlags) -> Result<Path> {
     with_caller(|caller| vfs().lookup(caller, dirfd, path, flags))
 }
 
+/// Like [`named`], and has a mount that waits for a visitor get one.
+fn visited(dirfd: i32, path: &[u8], flags: AtFlags) -> Result<Path> {
+    with_caller(|caller| vfs().visit(caller, dirfd, path, flags))
+}
+
 /// `umount2`: takes the mount at `target` out of the tree; `EBUSY` while
 /// it is in use, unless `MNT_DETACH` lets it go once it no longer is.
 pub fn umount2(target: u64, flags: u32) -> Result {
@@ -150,11 +155,11 @@ pub fn mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -> Re
     }
     let mounts = may_mount()?;
     may_rearrange()?;
-    let from = || named(AT_FDCWD, &read_path(source)?, AtFlags::empty());
+    let from = |flags| visited(AT_FDCWD, &read_path(source)?, flags);
     if flags & MS_REMOUNT != 0 {
         remount(&mounts, &at, flags, &options)?;
     } else if flags & MS_BIND != 0 {
-        mounts.bind(&from()?, &at, flags & MS_REC != 0)?;
+        mounts.bind(&from(AtFlags::empty())?, &at, flags & MS_REC != 0)?;
     } else if flags & PROPAGATION != 0 {
         if flags & !(PROPAGATION | MS_REC | MS_SILENT) != 0 {
             return Err(Errno::EINVAL);
@@ -162,7 +167,7 @@ pub fn mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -> Re
         let to = propagation(flags & PROPAGATION)?;
         mounts.set_propagation(&at, to, flags & MS_REC != 0)?;
     } else if flags & MS_MOVE != 0 {
-        mounts.move_mount(&from()?, &at)?;
+        mounts.move_mount(&from(AtFlags::AT_NO_AUTOMOUNT)?, &at)?;
     } else {
         // Runtimes leave `MS_REC` from a propagation they set afterwards.
         if flags & !(QUALIFIERS | MS_REC) != 0 {
@@ -394,8 +399,8 @@ fn may_show(
 /// has the caller's, which goes to `old` under it.
 pub fn pivot_root(new: u64, old: u64) -> Result {
     let mounts = may_mount()?;
-    let new = named(AT_FDCWD, &read_path(new)?, AtFlags::empty())?;
-    let old = named(AT_FDCWD, &read_path(old)?, AtFlags::empty())?;
+    let new = visited(AT_FDCWD, &read_path(new)?, AtFlags::empty())?;
+    let old = visited(AT_FDCWD, &read_path(old)?, AtFlags::empty())?;
     may_rearrange()?;
     let root = current().thread().fs().root();
     mounts.pivot_root(&root, &new, &old)?;
@@ -443,7 +448,7 @@ fn open_mounts(dirfd: i32, path: u64, flags: u32, attr: u64, size: u64) -> Resul
         cred.require_here(Capability::SysAdmin)?;
     }
     let mounts = if clone { Some(may_mount()?) } else { None };
-    let found = named(dirfd, &read_path(path)?, AtFlags(at))?;
+    let found = visited(dirfd, &read_path(path)?, AtFlags(at))?;
     let change = match attr {
         0 => None,
         _ => mount_change(attr, size, clone)?,
@@ -485,11 +490,12 @@ fn counted_mounts(cred: &Cred) -> Result<(u64, NsCount)> {
 }
 
 const MOVE_MOUNT_F_SYMLINKS: u32 = 0x01;
+const MOVE_MOUNT_F_AUTOMOUNTS: u32 = 0x02;
 const MOVE_MOUNT_F_EMPTY_PATH: u32 = 0x04;
 const MOVE_MOUNT_T_SYMLINKS: u32 = 0x10;
+const MOVE_MOUNT_T_AUTOMOUNTS: u32 = 0x20;
 const MOVE_MOUNT_T_EMPTY_PATH: u32 = 0x40;
-/// `MOVE_MOUNT_F_AUTOMOUNTS` and `MOVE_MOUNT_T_AUTOMOUNTS` change nothing,
-/// as nothing mounts itself. `MOVE_MOUNT_SET_GROUP` fails.
+/// `MOVE_MOUNT_SET_GROUP` fails.
 const MOVE_MOUNT_BENEATH: u32 = 0x200;
 const MOVE_MOUNT_MASK: u32 = 0x77 | MOVE_MOUNT_BENEATH;
 
@@ -500,23 +506,33 @@ pub fn move_mount(from_dirfd: i32, from: u64, to_dirfd: i32, to: u64, flags: u32
     if flags & !MOVE_MOUNT_MASK != 0 {
         return Err(Errno::EINVAL);
     }
-    let find = |dirfd, path, links, empty| {
+    let find = |dirfd, path, links, automounts, empty| {
         let mut at = AtFlags::empty();
         if flags & links == 0 {
             at |= AtFlags::AT_SYMLINK_NOFOLLOW;
         }
+        if flags & automounts == 0 {
+            at |= AtFlags::AT_NO_AUTOMOUNT;
+        }
         if flags & empty != 0 {
             at |= AtFlags::AT_EMPTY_PATH;
         }
-        named(dirfd, &read_path(path)?, at)
+        visited(dirfd, &read_path(path)?, at)
     };
     let from = find(
         from_dirfd,
         from,
         MOVE_MOUNT_F_SYMLINKS,
+        MOVE_MOUNT_F_AUTOMOUNTS,
         MOVE_MOUNT_F_EMPTY_PATH,
     )?;
-    let to = find(to_dirfd, to, MOVE_MOUNT_T_SYMLINKS, MOVE_MOUNT_T_EMPTY_PATH)?;
+    let to = find(
+        to_dirfd,
+        to,
+        MOVE_MOUNT_T_SYMLINKS,
+        MOVE_MOUNT_T_AUTOMOUNTS,
+        MOVE_MOUNT_T_EMPTY_PATH,
+    )?;
     may_rearrange()?;
     match flags & MOVE_MOUNT_BENEATH {
         0 => mounts.move_mount(&from, &to)?,
@@ -622,7 +638,10 @@ pub fn fspick(dirfd: i32, path: u64, flags: u32) -> Result {
     if flags & FSPICK_EMPTY_PATH != 0 {
         at |= AtFlags::AT_EMPTY_PATH;
     }
-    let found = named(dirfd, &read_path(path)?, at)?;
+    if flags & FSPICK_NO_AUTOMOUNT != 0 {
+        at |= AtFlags::AT_NO_AUTOMOUNT;
+    }
+    let found = visited(dirfd, &read_path(path)?, at)?;
     if !found.is_mount_root() {
         return Err(Errno::EINVAL);
     }
@@ -933,7 +952,7 @@ pub fn mount_setattr(dirfd: i32, path: u64, flags: u32, attr: u64, size: u64) ->
         return Err(Errno::EINVAL);
     }
     if let Some(change) = mount_change(attr, size, false)? {
-        let found = named(dirfd, &read_path(path)?, AtFlags(flags & allowed.0))?;
+        let found = visited(dirfd, &read_path(path)?, AtFlags(flags & allowed.0))?;
         change.apply(&found, flags & AT_RECURSIVE != 0)?;
     }
     Ok(0)

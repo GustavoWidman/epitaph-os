@@ -89,7 +89,7 @@ fn split(command: u32) -> Result<(u32, u32)> {
 
 fn lookup(path: u64) -> Result<Path> {
     let path = read_path(path)?;
-    with_caller(|caller| vfs().lookup(caller, AT_FDCWD, &path, AtFlags::empty()))
+    with_caller(|caller| vfs().visit(caller, AT_FDCWD, &path, AtFlags::empty()))
 }
 
 /// Whether Linux has `command` wait for a frozen filesystem.
