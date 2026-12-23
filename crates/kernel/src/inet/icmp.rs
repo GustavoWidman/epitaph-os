@@ -162,6 +162,7 @@ fn returned(net: &Net, quoted: &Quoted, verdict: Verdict, report: &Report, out: 
         ip::UDP => {
             let data = &report.quote[quoted.payload_at..];
             super::udp::returned(net, (local, remote), verdict, report, data);
+            super::outer::returned(net, quoted, report);
         }
         ip::TCP if !verdict.too_big && verdict.error != Errno::EPROTO => {
             let key = (local, super::scoped(remote, report.arrival.index));
@@ -215,6 +216,7 @@ pub fn too_big(quoted: &Quoted, quote: &[u8], mtu: usize, index: u32, out: &mut 
             ports
                 .lookup(local.port(), local.ip(), remote, None, |_| true)
                 .is_some()
+                || super::outer::sent(net, quoted, quote, index)
         }
         protocol => {
             !net.inet.raw.of(family_of(quoted.dst), protocol).is_empty()

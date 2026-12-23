@@ -17,7 +17,7 @@ use net::{
     icmp::{Error, Quoted},
     ip::{self, Datagram},
     route::Flow,
-    tunnel::{key, Ends, Gre, Sort, Table, FRAME, GRE_MOST},
+    tunnel::{key, protocol_behind_udp, Ends, Gre, Sort, Table, FRAME, GRE_MOST},
     wire::protocol,
     Packet,
 };
@@ -274,7 +274,7 @@ pub fn input(datagram: &Datagram, index: u32, meta: &Meta, out: &Queue) -> bool 
     true
 }
 
-/// What an outer packet has behind its header of IP.
+/// What an outer packet has behind its headers of IP and UDP.
 pub struct Inside {
     pub protocol: u8,
     /// Where that begins in what came back of the packet.
@@ -287,14 +287,27 @@ pub struct Inside {
 /// that it did not get there.
 fn sender_of(net: &Net, quoted: &Quoted, quote: &[u8], index: u32) -> Option<(Arc<Port>, Inside)> {
     net.inet.tunnels.shards.get()?;
-    let (protocol, at) = (quoted.protocol, quoted.upper_at());
+    let udp = quoted.protocol == protocol::UDP;
+    let (protocol, at) = match udp {
+        true => {
+            let at = quoted.payload_at;
+            (protocol_behind_udp(*quote.get(at)?), at)
+        }
+        false => (quoted.protocol, quoted.upper_at()),
+    };
     let gre = match protocol {
         protocol::GRE => Some(Gre::parse(quote.get(at..)?).ok()?),
         _ => None,
     };
     let ends = (quoted.dst, quoted.src);
     let port = find(net, ends, protocol, gre.as_ref(), index)?;
-    Some((port, Inside { protocol, at, gre }))
+    let ports = udp.then(|| (quoted.source_port(), quoted.destination_port()));
+    let What::Tunnel(tunnel) = port.what() else {
+        return None;
+    };
+    let inside = Inside { protocol, at, gre };
+    let sent = tunnel.settings().udp.sends(ports);
+    sent.then_some((port, inside))
 }
 
 /// Whether a tunnel sent the outer packet of `quoted`, of which `quote` is

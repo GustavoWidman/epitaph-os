@@ -20,6 +20,7 @@ use core::{
 use abi::Errno;
 use net::{
     bytes::View,
+    checksum::Sum,
     conf::V6,
     gso,
     icmp::{Error, Quoted},
@@ -29,7 +30,7 @@ use net::{
     tunnel::{self, Abilities, Embedding, Ends, Fit, Heard, Inner, Outer, Sort, Wrapping},
     wire::{
         ethernet::{self, ethertype, Header, Mac},
-        ipv4, ipv6, protocol,
+        ipv4, ipv6, protocol, udp,
     },
     Packet,
 };
@@ -193,6 +194,65 @@ pub struct Settings {
     /// The [`ip6_flags`] that `wrapping` has no place for.
     pub flags: u32,
     pub gre: Gre,
+    pub udp: Udp,
+}
+
+/// The header of UDP between the outer one and what is behind that, for
+/// machines on the way that spread or pass nothing else: `ip link add ... encap
+/// fou`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Udp {
+    /// `TUNNEL_ENCAP_*`: whether there is one.
+    pub kind: u16,
+    /// Zero for one that each connection has of its own.
+    pub source: u16,
+    pub destination: u16,
+    /// `TUNNEL_ENCAP_FLAG_*`
+    pub flags: u16,
+}
+
+impl Udp {
+    /// The packet follows the header at once, `TUNNEL_ENCAP_FOU`.
+    pub const DIRECT: u16 = 1;
+    /// It follows a header of its own, `TUNNEL_ENCAP_GUE`.
+    pub const GUE: u16 = 2;
+    /// It has a checksum, over IPv4 and over IPv6.
+    const CHECKSUM: u16 = 0x1;
+    const CHECKSUM_V6: u16 = 0x2;
+
+    fn is_on(&self) -> bool {
+        self.kind != 0
+    }
+
+    fn len(&self) -> usize {
+        match self.is_on() {
+            true => udp::HEADER,
+            false => 0,
+        }
+    }
+
+    /// Whether what goes out is in datagrams with the source and destination
+    /// `ports`, or in none for `None`.
+    pub fn sends(&self, ports: Option<(u16, u16)>) -> bool {
+        match ports {
+            None => !self.is_on(),
+            Some((source, destination)) => {
+                self.is_on()
+                    && destination == self.destination
+                    && [0, source].contains(&self.source)
+            }
+        }
+    }
+
+    fn is_summed(&self, v6: bool) -> bool {
+        self.flags
+            & if v6 {
+                Self::CHECKSUM_V6
+            } else {
+                Self::CHECKSUM
+            }
+            != 0
+    }
 }
 
 /// What the headers of GRE have, in and out: flags of [`net::tunnel`], and
@@ -247,7 +307,7 @@ impl Settings {
             (IpAddr::V6(_), None) => ipv6::HEADER,
             (IpAddr::V6(_), Some(_)) => ipv6::HEADER + tunnel::LIMIT,
         };
-        outer + self.headers_inside()
+        outer + self.udp.len() + self.headers_inside()
     }
 
     /// Those of them that follow the outer ones.
@@ -470,6 +530,7 @@ impl Tunnel {
         if way(before) != way(&after) {
             return Some(self.usual_mtu());
         }
+        // Linux does not look at a header of UDP here.
         let [had, has] = [before, &after].map(Settings::headers_inside);
         let mtu = interface.link()?.mtu;
         (had != has).then(|| (mtu + had).saturating_sub(has).max(MIN_MTU))
@@ -681,6 +742,10 @@ impl Tunnel {
         if way.leads_to(&self.net, port) {
             return None;
         }
+        let source = settings
+            .udp
+            .is_on()
+            .then(|| self.port_for(&settings, &packet));
         let headers = settings.headers(limit);
         let own = port.link()?.mtu;
         let fit = match &inner {
@@ -720,6 +785,13 @@ impl Tunnel {
             if self.flavor.is_gre() {
                 self.add_gre(&mut packet, &settings, &link);
             }
+            let protocol = match source {
+                Some(source) => {
+                    add_udp(&mut packet, &settings.udp, source, (way.source(), remote));
+                    protocol::UDP
+                }
+                None => protocol,
+            };
             match remote {
                 IpAddr::V4(remote) => {
                     self.add_header(&mut packet, &outer, &way, remote, protocol)?;
@@ -764,6 +836,19 @@ impl Tunnel {
         let mut bytes = [0; tunnel::GRE_MOST];
         let len = header.emit(&mut bytes, |sum| sum.add_view(&View::new(&[], packet)));
         packet.prepend(&bytes[..len]);
+    }
+
+    /// The port that `packet` is sent from in a header of UDP. Those of a
+    /// connection have the same, so that they take the same way.
+    fn port_for(&self, settings: &Settings, packet: &Packet) -> u16 {
+        if settings.udp.source != 0 {
+            return settings.udp.source;
+        }
+        let (low, high) = self.net.inet.range.get();
+        let hash = tunnel::flow(packet.front()).map_or(0, |(from, to)| {
+            inet::sent_hash(from, to, inet::Sent::Tunnel)
+        });
+        low + (((hash >> 32) * u64::from(high - low)) >> 32) as u16
     }
 
     /// Whether a packet with the header `gre` has what those of the other end
@@ -929,6 +1014,32 @@ impl Tunnel {
         }
         Some(Frame::new(header, packet))
     }
+}
+
+/// Puts the header of UDP that `settings` ask for in front of `packet`, which
+/// is sent from the port `source` and between the addresses `ends`.
+fn add_udp(packet: &mut Packet, settings: &Udp, source: u16, ends: (IpAddr, IpAddr)) {
+    let length = udp::HEADER + packet.len();
+    let mut header = udp::Header {
+        src_port: source,
+        dst_port: settings.destination,
+        length,
+        checksum: 0,
+    };
+    let mut bytes = [0; udp::HEADER];
+    header.emit(&mut bytes);
+    if settings.is_summed(ends.0.is_ipv6()) {
+        let mut sum = Sum::new();
+        sum.add_pseudo(ends.0, ends.1, protocol::UDP, length);
+        sum.add_view(&View::new(&bytes, packet));
+        // Zero says that there is none.
+        header.checksum = match sum.finish() {
+            0 => u16::MAX,
+            sum => sum,
+        };
+        header.emit(&mut bytes);
+    }
+    packet.prepend(&bytes);
 }
 
 /// Whether the interface of `port` has an address behind the same end as

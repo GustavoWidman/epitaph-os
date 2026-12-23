@@ -1126,9 +1126,9 @@ Tunnels put packets into others and take them out again in the kernel: `ipip`, `
 
 Each wrap and each unwrap is a hop of the CPU's backlog. So tunnels in one another need no stack, and a packet that somebody wrapped a thousand times is a thousand turns in the queue that all others wait in too. At an MTU of 1500 a tunnel makes some 45 packets of a super-segment. So frames wait to enter one until fewer than 64 others are on their way: a few streams do not fill the queue that the whole CPU has. A packet enters five tunnels at most on its way through a machine, and none whose route leads back into the same one. The tunnels of a namespace are in shards by the address of the other end, so that a packet looks at the few that share one, whose number an administrator can choose but nobody on the wire.
 
-`ip fou` opens UDP ports that take the header of a datagram off a packet inside it. They are sockets that the kernel has for itself (`inet::udp::tunnel`), and what comes to one goes on as if it had come without the header.
+`encap fou` puts a header of UDP before what is inside, from a port that each connection has of its own, and `ip fou` opens ports that take it off again. They are sockets that the kernel has for itself (`inet::udp::tunnel`), and what comes to one goes on as if it had come without the header. Errors about such packets find their tunnel through the header too, also behind one of GRE, which Linux leaves out.
 
-What tunnels here do not do is refused with `EOPNOTSUPP` and words that say what it was: tunnels whose ends come with each packet (`external`), ISATAP, MPLS, headers of UDP that a tunnel puts before what is inside, GUE, ERSPAN, FOU ports for other protocols than these, and `gre` without another end or to a multicast group.
+What tunnels here do not do is refused with `EOPNOTSUPP` and words that say what it was: tunnels whose ends come with each packet (`external`), ISATAP, MPLS, GUE, ERSPAN, FOU ports for other protocols than these, and `gre` without another end or to a multicast group.
 
 ## The service manager
 
