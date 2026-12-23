@@ -244,7 +244,6 @@ pub fn forward(
     }
     if out.is_filtered(Hook::Postrouting, v6) {
         crossing.hook = Hook::Postrouting;
-        crossing.iif = None;
         if out.pass(config, crossing, &mut datagram, meta) == Passage::Stopped {
             return;
         }
