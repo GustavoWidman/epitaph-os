@@ -15,7 +15,9 @@ use crate::nix_store::{self, closure, registration};
 use crate::nixos::{DIRECTORIES, PROGRAMS};
 use crate::platform::Target;
 use crate::tree::{add_store_path, Node, Tree};
-use crate::utils::{build_dir, path_as_str, required_env, side_by_side, workspace_root};
+use crate::utils::{
+    build_dir, path_as_str, required_env, run_command, side_by_side, workspace_root,
+};
 
 /// What it writes: profiles, journals and Nix's database.
 const ROOM: u64 = 512 * MIB;
@@ -167,16 +169,12 @@ pub(crate) fn build(target: Target, flavor: Flavor) -> Result<(), String> {
     )
 }
 
+/// Copies `from` with the files that links in it name, writable also if they
+/// are from the store.
 fn copy(from: &Path, to: &Path) -> Result<(), String> {
-    let status = Command::new("cp")
-        .arg("-R")
-        .args([from, to])
-        .status()
-        .map_err(|err| format!("failed to start cp: {err}"))?;
-    match status.success() {
-        true => Ok(()),
-        false => Err(format!("failed to copy {}", from.display())),
-    }
+    let action = format!("copy of {}", from.display());
+    run_command(Command::new("cp").arg("-RL").args([from, to]), &action)?;
+    run_command(Command::new("chmod").args(["-R", "u+w"]).arg(to), &action)
 }
 
 /// The store path of a copy of `dir`.
