@@ -40,6 +40,7 @@ use abi::{Errno, Ioctl, Signal, Ucred};
 use buffer::Bytes;
 use cred::{Capability, UserNs};
 use landlock::{Domain, Scope};
+use spin::Once;
 use vfs::{FileOps, OpenFile, OwnedInode, Path, PollEvents, PollHead};
 
 use crate::{
@@ -163,9 +164,9 @@ impl Kind {
     }
 }
 
-/// A socket name as a program spells it.
+/// A socket name as a program spells it. Messages share that of their sender.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum Address<T = Vec<u8>> {
+pub enum Address<T = Arc<[u8]>> {
     #[default]
     Unnamed,
     /// A filesystem path, without its NUL.
@@ -179,8 +180,8 @@ impl Address<&[u8]> {
     pub fn owned(self) -> Address {
         match self {
             Self::Unnamed => Address::Unnamed,
-            Self::Path(path) => Address::Path(path.to_vec()),
-            Self::Abstract(name) => Address::Abstract(name.to_vec()),
+            Self::Path(path) => Address::Path(path.into()),
+            Self::Abstract(name) => Address::Abstract(name.into()),
         }
     }
 }
@@ -443,7 +444,6 @@ impl Default for Settings {
 
 struct State {
     role: Role,
-    address: Address,
     /// The socket inode of a path the socket is bound to.
     bound: Option<Path>,
     queue: VecDeque<Message>,
@@ -640,6 +640,9 @@ pub struct Socket {
     net: NetNs,
     /// The Landlock domain of the thread that made it.
     domain: Option<Domain>,
+    /// Set as the socket is bound, under the lock of its state, and never
+    /// changed after that.
+    address: Once<Address>,
     state: IrqSpinLock<State>,
     /// What the datagrams it sent that nobody has read take of their queues.
     outstanding: Arc<AtomicUsize>,
@@ -787,10 +790,10 @@ impl Socket {
             kind,
             net,
             domain: process::cred().domain.clone(),
+            address: Once::new(),
             outstanding: Arc::new(AtomicUsize::new(0)),
             state: IrqSpinLock::new(State {
                 role: Role::Unconnected,
-                address: Address::Unnamed,
                 bound: None,
                 queue: VecDeque::new(),
                 queued: 0,
@@ -855,7 +858,7 @@ impl Socket {
     /// its abstract name, which no rule on files could allow. One that is the
     /// peer already was in reach when it became that.
     fn may_reach(&self, other: &Arc<Socket>) -> Result<(), Errno> {
-        if !matches!(other.state.lock().address, Address::Abstract(_)) {
+        if !matches!(other.address.get(), Some(Address::Abstract(_))) {
             return Ok(());
         }
         let scope = Scope::LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET;
@@ -877,20 +880,21 @@ impl Socket {
     /// stands for it. `EADDRINUSE` if that stands for another, and `EINVAL` if
     /// it has an address, which another thread may have given it.
     ///
-    /// Who finds it by `key` waits for its state before it learns the address,
-    /// on which it depends who may reach it.
+    /// It has the address before the lock of the names goes, so that who finds
+    /// it by `key` sees that: it says who may reach the socket.
     fn claim(&self, key: Key, address: Address, bound: Option<Path>) -> Result<(), Errno> {
         let mut state = self.state.lock();
-        if !matches!(state.address, Address::Unnamed) {
+        if self.is_named() {
             return Err(Errno::EINVAL);
         }
-        match NAMES.lock().entry(key) {
+        let mut names = NAMES.lock();
+        match names.entry(key) {
             Entry::Occupied(taken) if taken.get().strong_count() > 0 => {
                 return Err(Errno::EADDRINUSE);
             }
             entry => entry.insert_entry(self.me.clone()),
         };
-        state.address = address;
+        self.address.call_once(|| address);
         state.bound = bound;
         Ok(())
     }
@@ -918,14 +922,14 @@ impl Socket {
         address: Address,
         make_node: impl FnOnce(&[u8]) -> Result<Path, Errno>,
     ) -> Result<(), Errno> {
-        if !matches!(self.state.lock().address, Address::Unnamed) {
+        if self.is_named() {
             return Err(Errno::EINVAL);
         }
         match address {
             Address::Unnamed => {
                 let bound = Cell::new(Ok(()));
                 unused_name(UNUSED_NAMES, |name| {
-                    let address = Address::Abstract(name.to_vec());
+                    let address = Address::Abstract(name.into());
                     bound.set(self.claim(self.abstract_key(name), address, None));
                     bound.get() != Err(Errno::EADDRINUSE)
                 })?;
@@ -947,11 +951,7 @@ impl Socket {
     /// Gives a socket without a name one if it is to be told who sends to
     /// it: such a socket expects answers.
     fn autobind(&self) -> Result<(), Errno> {
-        let is_due = {
-            let state = self.state.lock();
-            matches!(state.address, Address::Unnamed) && state.settings.passes.sender()
-        };
-        if !is_due {
+        if self.is_named() || !self.state.lock().settings.passes.sender() {
             return Ok(());
         }
         match self.bind(Address::Unnamed, |_| Err(Errno::EINVAL)) {
@@ -962,7 +962,11 @@ impl Socket {
     }
 
     pub fn address(&self) -> Address {
-        self.state.lock().address.clone()
+        self.address.get().cloned().unwrap_or_default()
+    }
+
+    fn is_named(&self) -> bool {
+        self.address.get().is_some()
     }
 
     pub fn peer_address(&self) -> Result<Address, Errno> {
@@ -978,10 +982,10 @@ impl Socket {
         if !self.kind.connected() {
             return Err(Errno::EOPNOTSUPP);
         }
-        let mut state = self.state.lock();
-        if matches!(state.address, Address::Unnamed) {
+        if !self.is_named() {
             return Err(Errno::EINVAL);
         }
+        let mut state = self.state.lock();
         match &mut state.role {
             Role::Unconnected => {
                 state.role = Role::Listening {
@@ -1018,12 +1022,13 @@ impl Socket {
         // It is in the namespace of who connects, as on Linux.
         let server = Socket::new(self.kind, self.net.clone());
         let passes = target.settings().passes;
-        let address = target.address();
+        if let Some(address) = target.address.get() {
+            server.address.call_once(|| address.clone());
+        }
         {
             let mut state = server.state.lock();
             state.settings.passes = passes;
             state.waiting = true;
-            state.address = address;
             state.role = Role::Connected(self.this());
             state.peer = Some(client.clone());
         }
@@ -1292,10 +1297,10 @@ impl Socket {
         if let (Kind::Datagram, Some(target)) = (self.kind, &to) {
             self.may_reach(target)?;
         }
-        // Snapshot the destination, limits and source name together.
-        // Never hold both sockets' locks. Each retry still checks for
-        // shutdown and changes to the sender's credential options.
-        let (target, settings, from) = {
+        // Snapshot the destination and limits together. Never hold both
+        // sockets' locks. Each retry still checks for shutdown and changes
+        // to the sender's credential options.
+        let (target, settings) = {
             let mut state = self.state.lock();
             let target = if self.kind == Kind::SeqPacket {
                 if let Some(error) = state.error.take() {
@@ -1309,14 +1314,14 @@ impl Socket {
             } else {
                 return Err(Errno::ENOTCONN);
             };
-            (target, state.settings, state.address.clone())
+            (target, state.settings)
         };
         let limit = settings.send_buffer as usize;
         let length = data.len();
         if length > limit.saturating_sub(32) {
             return Err(Errno::EMSGSIZE);
         }
-        let mut message = Self::message(data, ancillary, from);
+        let mut message = Self::message(data, ancillary, self.address());
         let charge = message.cost();
         if !self.kind.connected() {
             self.outstanding.fetch_add(charge, Ordering::Relaxed);
@@ -1677,7 +1682,7 @@ impl Socket {
             state.closed = true;
             state.read_shut = true;
             state.write_shut = true;
-            let key = self.key(&state.address, state.bound.as_ref());
+            let key = self.key(&self.address(), state.bound.as_ref());
             state.queued = 0;
             (
                 core::mem::replace(&mut state.role, Role::Unconnected),
@@ -1873,7 +1878,7 @@ impl Socket {
                 state: number,
                 ino: self.inode.ino,
                 uid: self.inode.metadata().uid,
-                address: state.address.clone(),
+                address: self.address(),
                 file: None,
                 peer: None,
                 pending: Vec::new(),
