@@ -340,7 +340,7 @@ fn send(net: &Net, told: &Told) {
     };
     let src = match group {
         IpAddr::V4(_) => config
-            .select_source(index, group)
+            .own_source(index, group)
             .unwrap_or(Ipv4Addr::UNSPECIFIED.into()),
         IpAddr::V6(_) => config
             .addresses_of(index)

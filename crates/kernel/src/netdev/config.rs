@@ -776,13 +776,28 @@ impl Config {
         }
     }
 
-    /// An address of interface `index` to send to `dst` from, of the same
+    /// An address to send to `dst` from by interface `index`, of the same
     /// family: one of the scope `dst` needs before others, and one in the
-    /// subnet of `dst` before others, else the first.
+    /// subnet of `dst` before others, else the first. An interface without one
+    /// of IPv4 borrows that of another, the loopback interface before others.
     pub fn select_source(&self, index: u32, dst: IpAddr) -> Option<IpAddr> {
         if let IpAddr::V6(dst) = dst {
             return self.select_v6(index, dst, Preferences::default());
         }
+        let own = self.own_source(index, dst);
+        own.or_else(|| {
+            self.addresses
+                .iter()
+                .filter(|a| a.addr.is_ipv4() && !ip_is_loopback(a.addr))
+                .filter(|a| a.scope < scope::LINK && a.flags & address_flags::SECONDARY == 0)
+                .min_by_key(|a| a.ifindex)
+                .map(|a| a.addr)
+        })
+    }
+
+    /// The address of IPv4 that interface `index` itself has to send to `dst`
+    /// from.
+    pub fn own_source(&self, index: u32, dst: IpAddr) -> Option<IpAddr> {
         self.addresses_of(index)
             .filter(|a| a.addr.is_ipv4())
             .filter(|a| !ip_is_loopback(a.addr) || ip_is_loopback(dst) || index == LOOPBACK)
