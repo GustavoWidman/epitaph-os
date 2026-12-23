@@ -227,13 +227,16 @@ int main(int argc, char **argv) {
     if (count != 4) return 6;
     int fds[2];
     char byte;
-    if (pipe(fds) || setitimer(0, timer, 0)) return 7;
-    if (read(fds[0], &byte, 1) != -1 || *__errno_location() != 4 || count != 5) return 8;
+    // It repeats, since the first alarm may come before the read begins.
+    long repeated[4] = {0, 100000, 0, 20000}, never[4] = {0, 0, 0, 0};
+    if (pipe(fds) || setitimer(0, repeated, 0)) return 7;
+    if (read(fds[0], &byte, 1) != -1 || *__errno_location() != 4 || count < 5) return 8;
+    if (setitimer(0, never, 0)) return 9;
 #ifdef __x86_64__
     for (word i = 0; i < sizeof(from); i++) from[i] = 1 + (i & 127);
     // The page has to be there, so that the fault is one of its protection.
     *(volatile unsigned char *)(to + 4096) = 0;
-    if (mprotect(to + 4096, 4096, 1)) return 9;
+    if (mprotect(to + 4096, 4096, 1)) return 12;
     unsigned char *src = from, *dst = to;
     word remaining = sizeof(from);
     __asm__ volatile("rep movsb" : "+S"(src), "+D"(dst), "+c"(remaining) :: "memory");
