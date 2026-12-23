@@ -180,9 +180,11 @@ const XTABLES: [&str; 73] = [
     "xt_tcpudp",
 ];
 /// What the user boot loads: the packet sockets its tests open, the interfaces
-/// they make, overlay, FUSE and configfs mounts, some extensions of iptables, and
-/// what lists sockets.
-pub(crate) const USER: [&str; 34] = [
+/// they make, overlay, FUSE and configfs mounts, some extensions of iptables,
+/// what lists sockets, and the virtio console.
+pub(crate) const USER: [&str; 36] = [
+    "virtio_pci",
+    "virtio_console",
     "xhci_pci",
     "usbhid",
     "hid_generic",

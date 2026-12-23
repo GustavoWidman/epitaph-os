@@ -4,15 +4,19 @@
 
 use alloc::{boxed::Box, format, sync::Arc, vec::Vec};
 use core::{
+    hint::spin_loop,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
 use abi::Errno;
 
-use super::{terminal, Port, PAGES, PATIENCE};
+use super::{finish_on, terminal, Port, Shown, PAGES, PATIENCE};
 use crate::{
+    arch::{Arch, Cpu, CurrentArch},
     dma::{self, Shared},
+    log,
+    mm::PAGE_SIZE,
     mmio::Registers,
     pci::Function,
     sched,
@@ -26,6 +30,8 @@ pub(crate) const TESTS: &[Test] = &[
     ("full_queue", full_queue),
     ("silent_host", silent_host),
     ("read_at_last", read_at_last),
+    ("finish", finish),
+    ("finish_unread", finish_unread),
 ];
 
 type Written = Result<usize, Errno>;
@@ -62,6 +68,11 @@ impl Simulated {
 
     /// Reads what is in the queue, and interrupts.
     fn read(&mut self, out: &mut Vec<u8>) {
+        self.read_quietly(out);
+        self.terminal.take_from_host();
+    }
+
+    fn read_quietly(&mut self, out: &mut Vec<u8>) {
         let [table, available, used] =
             [QUEUE_DESC, QUEUE_DRIVER, QUEUE_DEVICE].map(|at| self.registers.load::<u64>(at));
         while dma::device_load::<u16>(available + 2) != self.seen {
@@ -74,7 +85,13 @@ impl Simulated {
             self.seen = self.seen.wrapping_add(1);
             dma::device_store(used + 2, self.seen);
         }
-        self.terminal.take_from_host();
+    }
+
+    /// Has the host see the log from here on, but without the thread.
+    fn show_log(&self) {
+        if let Line::Host(host) = &self.terminal.line {
+            *host.shown.lock() = Some(Shown::new(log::end()));
+        }
     }
 }
 
@@ -200,4 +217,52 @@ fn read_at_last() -> TestResult {
         is_over.load(Ordering::Acquire),
         "nobody heard that the host has read",
     )
+}
+
+/// The end of the machine sends more of the output than the queue has room
+/// for, and what the log says, with no interrupt and no thread of the console.
+fn finish() -> TestResult {
+    const MARK: &str = "ktest: the last words of the log";
+    let mut host = Simulated::new()?;
+    let wanted = fill(&host.terminal)?;
+    check(wanted.len() > PAGES as usize * PAGE_SIZE, "all of it fits")?;
+    host.show_log();
+    log!(Info, "{MARK}");
+    let mut got = Vec::new();
+    let terminal = host.terminal.clone();
+    let took = masked(|| finish_on(&terminal, || host.read_quietly(&mut got)));
+    check(took < PATIENCE, "it waits on")?;
+    let line = format!("{MARK}\r\n").into_bytes();
+    let at = got.windows(line.len()).position(|part| part == line);
+    let at = at.ok_or("the log was not sent")?;
+    got.drain(at..at + line.len());
+    // Other messages may have come.
+    let digits = got.into_iter().filter(u8::is_ascii_digit);
+    check(digits.take(wanted.len()).eq(wanted), "output was lost")
+}
+
+/// A host that reads nothing holds up the end of the machine once, though
+/// interrupts are off.
+fn finish_unread() -> TestResult {
+    let host = Simulated::new()?;
+    fill(&host.terminal)?;
+    let first = finish_masked(&host.terminal);
+    check(first >= PATIENCE, "it did not wait")?;
+    check(first < PATIENCE + SOON, "it waits on")?;
+    check(finish_masked(&host.terminal) < SOON, "it waits again")
+}
+
+/// How long the end of the machine takes if the host reads nothing.
+fn finish_masked(terminal: &Terminal) -> Duration {
+    masked(|| finish_on(terminal, spin_loop))
+}
+
+/// How long `run` takes with interrupts off.
+fn masked(run: impl FnOnce()) -> Duration {
+    let interrupts_enabled = CurrentArch::cpu().disable_interrupts();
+    let start = time::now();
+    run();
+    let took = time::now().saturating_duration_since(start);
+    CurrentArch::cpu().restore_interrupts(interrupts_enabled);
+    took
 }

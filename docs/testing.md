@@ -1226,7 +1226,9 @@ Two of its numbers differ from Linux's by a lot, and neither is a regression. A 
 
 `disk::host_console` has a virtio console whose other end is a socket of xtask. The test says on the serial port what the host is to do. The host pastes 64 KiB before anybody reads, sends back as much in pieces, goes away while the guest writes on, and comes back. The bytes must be the same in both directions, and a thread that polls must not wake up for a host that is gone. `console::host_console` boots Epitaph with `console=hvc0` and no serial port, and types into the shell there.
 
-QEMU takes what the guest sends even if nobody reads it, and drops what the socket has no room for. So the `ktest::hvc` tests play the device themselves, and leave its queue full: a writer waits and loses nothing, one that is not to wait gets `EAGAIN`, and `/dev/console` gives up after a second.
+`user::last_words` checks that the last messages are not lost when the machine goes off. It has a boot of its own, `boot::last_words`, with `console=hvc0` beside the serial port. The runner writes a hundred messages to `/dev/kmsg` and powers off without waiting. On a Linux host xtask stops the main thread of QEMU before that for half a second, so that the device takes nothing: four messages are in its queue then, and the thread that follows the log has yet to send the rest. The CPUs of the guest have threads of their own and run on. A guest that sends no more once it has asked for power off loses most of them. xtask reads what came from the log that QEMU keeps of the console.
+
+QEMU takes what the guest sends even if nobody reads it, and drops what the socket has no room for. So the `ktest::hvc` tests play the device themselves, and leave its queue full: a writer waits and loses nothing, one that is not to wait gets `EAGAIN`, and `/dev/console` gives up after a second. The end of the machine sends the rest without an interrupt, and takes a second for a host that reads nothing.
 
 ### A console test
 
