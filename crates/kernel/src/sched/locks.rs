@@ -28,8 +28,10 @@ fn line_of(address: usize) -> &'static IrqSpinLock<Waiters<Task>> {
     &WAITERS[(mixed >> 32) as usize % LINES]
 }
 
-/// Has the waiters of the VFS sleep.
+/// Has the waiters of the VFS sleep, and those of the spinlocks of other
+/// crates do what the kernel's own do.
 pub fn init() {
+    lock::set_relax(sync::relax);
     vfs::set_sleep(vfs::Sleep {
         wait: wait_for,
         wake: wake_one,

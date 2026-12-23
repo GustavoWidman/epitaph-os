@@ -37,6 +37,7 @@ members = [
   "crates/klog",
   "crates/landlock",
   "crates/loader",
+  "crates/lock",
   "crates/mapper",
   "crates/net",
   "crates/nvme",
@@ -97,6 +98,7 @@ ipc = { path = "crates/ipc" }
 keys = { path = "crates/keys" }
 klog = { path = "crates/klog" }
 landlock = { path = "crates/landlock" }
+lock = { path = "crates/lock" }
 order = { path = "crates/order" }
 overlay = { path = "crates/overlay" }
 pi = { path = "crates/pi" }

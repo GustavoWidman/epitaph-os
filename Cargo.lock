@@ -1219,6 +1219,7 @@ dependencies = [
  "keys",
  "klog",
  "landlock",
+ "lock",
  "mapper",
  "net",
  "nvme",
@@ -1313,6 +1314,13 @@ dependencies = [
  "epitaph-boot",
  "smbios",
  "uefi",
+]
+
+[[package]]
+name = "lock"
+version = "0.0.0"
+dependencies = [
+ "spin",
 ]
 
 [[package]]
