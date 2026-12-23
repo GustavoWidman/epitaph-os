@@ -576,7 +576,7 @@ impl Mapped {
 
     /// The table as programs see it.
     pub fn test_line(&self) -> String {
-        let mut reply = ::mapper::Reply::new(4096).expect("memory for a table");
+        let mut reply = ::mapper::Reply::new(Vec::with_capacity(4096));
         if let Some(table) = self.table() {
             table.write(&mut reply, true);
         }

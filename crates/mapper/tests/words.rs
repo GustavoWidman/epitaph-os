@@ -258,7 +258,7 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
 
 #[test]
 fn an_answer_is_laid_out_as_linux_does() {
-    let mut reply = Reply::new(4096).unwrap();
+    let mut reply = Reply::new(Vec::with_capacity(4096));
     for (start, line) in [(0, "7:0 0"), (8, "")] {
         reply.table(Extent { start, sectors: 8 }, "linear", |out| {
             out.write_str(line).unwrap();
@@ -272,7 +272,7 @@ fn an_answer_is_laid_out_as_linux_does() {
     assert_eq!(u32_at(bytes, 48 + 20) as usize, bytes.len());
     assert!(!reply.is_full());
 
-    let mut reply = Reply::new(4096).unwrap();
+    let mut reply = Reply::new(Vec::with_capacity(4096));
     for (name, uuid) in [("one", "CRYPT-1"), ("two", "")] {
         reply.device(&Listed {
             dev: 0xfd00,
@@ -291,7 +291,7 @@ fn an_answer_is_laid_out_as_linux_does() {
     assert_eq!(u32_at(bytes, 8), 32);
     assert_eq!(u32_at(bytes, 32 + 8), 0);
 
-    let mut reply = Reply::new(4096).unwrap();
+    let mut reply = Reply::new(Vec::with_capacity(4096));
     for (name, version) in TARGETS {
         reply.target(name, version);
     }
@@ -304,7 +304,7 @@ fn an_answer_is_laid_out_as_linux_does() {
 #[test]
 fn an_answer_keeps_to_its_room() {
     for room in 0..120 {
-        let mut reply = Reply::new(room).unwrap();
+        let mut reply = Reply::new(Vec::with_capacity(room));
         let at = reply.bytes().as_ptr();
         for start in [0, 8] {
             reply.table(Extent { start, sectors: 8 }, "linear", |out| {
