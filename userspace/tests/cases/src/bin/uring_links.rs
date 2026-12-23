@@ -27,6 +27,8 @@ const LINK_UPDATE: u32 = 1 << 4;
 const ETIME_SUCCESS: u32 = 1 << 5;
 const MULTISHOT: u32 = 1 << 6;
 
+const CANCEL_ALL: u32 = 1 << 0;
+
 const LINK: u8 = sqe::IO_LINK;
 const HARD: u8 = sqe::IO_HARDLINK;
 const DRAIN: u8 = sqe::IO_DRAIN;
@@ -433,6 +435,52 @@ fn removed_timeouts() {
     expect(ring.run(remove.op_flags(1 << 9)), -EINVAL, "its flags");
 }
 
+/// A timeout that has run out is there no more to remove, update or cancel,
+/// also while its thread has yet to see to the result.
+fn spent_timeouts() {
+    let flags = setup::SINGLE_ISSUER | setup::DEFER_TASKRUN | setup::TASKRUN_FLAG;
+    let ring = &Ring::with(8, flags);
+    let run_out = || {
+        until("a timeout that runs out", || {
+            ring.flags() & sq::TASKRUN != 0
+        });
+    };
+    let (now, short, long) = (Time::millis(0), Time::millis(5), Time::millis(60_000));
+    let remove = Sqe::new(Op::TIMEOUT_REMOVE, 9).at(1, 0);
+    let update = remove.off(long.address()).op_flags(UPDATE);
+    let cancel = Sqe::new(Op::ASYNC_CANCEL, 9).at(1, 0);
+    for (late, what) in [(remove, "remove"), (update, "update"), (cancel, "cancel")] {
+        ring.start(&[timeout(1, &now, 0, 0)]);
+        run_out();
+        ring.start(&[late]);
+        let want = vec![(9, -ENOENT), (1, -ETIME)];
+        expect(order(ring, 2), want, what);
+
+        // Another of the same name is there.
+        ring.start(&[timeout(1, &now, 0, 0)]);
+        run_out();
+        ring.start(&[timeout(1, &long, 0, 0), late]);
+        expect(order(ring, 2), vec![(9, 0), (1, -ETIME)], what);
+        if what == "update" {
+            ring.start(&[remove]);
+            expect(order(ring, 1), vec![(9, 0)], "remove the updated one");
+        }
+        expect(order(ring, 1), vec![(1, -ECANCELED)], what);
+    }
+
+    // One that repeats goes on.
+    ring.start(&[timeout(1, &short, 0, MULTISHOT)]);
+    run_out();
+    ring.start(&[remove]);
+    let want = vec![(9, -ENOENT), (1, -ETIME)];
+    expect(order(ring, 2), want, "remove one that repeats");
+    expect(order(ring, 1), vec![(1, -ETIME)], "it goes on");
+    run_out();
+    ring.start(&[cancel.op_flags(CANCEL_ALL)]);
+    let want = vec![(9, 0), (1, -ETIME)];
+    expect(order(ring, 2), want, "cancel all of the name");
+}
+
 /// The nanoseconds of a time may be more than a second, but not less than
 /// nothing.
 fn odd_times() {
@@ -588,6 +636,7 @@ fn main() {
     deferred_timeouts();
     multishot_timeouts();
     removed_timeouts();
+    spent_timeouts();
     odd_times();
     updated_clocks();
     linked_timeouts();

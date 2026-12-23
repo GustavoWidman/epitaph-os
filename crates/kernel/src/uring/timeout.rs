@@ -222,7 +222,7 @@ impl Removal {
     }
 
     pub fn run(&self, ring: &Arc<Ring>) -> Result {
-        let is_meant = |request: &Request| request.op() == self.op && !request.is_called_off();
+        let is_meant = |request: &Request| request.op() == self.op && !request.is_spent();
         let request = ring
             .find(Some(self.user_data), is_meant)
             .ok_or(Errno::ENOENT)?;

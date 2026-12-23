@@ -68,7 +68,7 @@ impl Ring {
         // The timeout linked to a request goes when that does.
         let is_meant = |request: &Request| {
             request.op() != Op::LINK_TIMEOUT
-                && !request.is_called_off()
+                && !request.is_spent()
                 && target.means(&request.known())
         };
         if !target.is_all() {
