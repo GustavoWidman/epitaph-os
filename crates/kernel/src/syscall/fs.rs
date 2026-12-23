@@ -692,6 +692,11 @@ pub fn ioctl(fd: i32, cmd: u32, arg: u64) -> Result {
         Ioctl::EXT4_IOC_SHUTDOWN if !is_device(&file) => {
             shut_down(file.path().ok_or(Errno::ENOTTY)?, arg)
         }
+        Ioctl::EXT4_IOC_CHECKPOINT if !is_device(&file) => {
+            let path = file.path().ok_or(Errno::ENOTTY)?;
+            crate::fs::ext4::checkpoint(&**path.inode(), arg)?;
+            Ok(0)
+        }
         Ioctl::FS_IOC_GETFSLABEL | Ioctl::FS_IOC_SETFSLABEL if !is_device(&file) => {
             let sets = Ioctl(cmd) == Ioctl::FS_IOC_SETFSLABEL;
             label(file.path().ok_or(Errno::ENOTTY)?, sets, arg)

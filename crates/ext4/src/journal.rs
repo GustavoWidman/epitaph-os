@@ -152,6 +152,21 @@ impl Journal {
         Ok(physical + (logical - start) as u64)
     }
 
+    /// Where the log is on the disk: the bytes that each run of it starts at
+    /// and has.
+    pub(crate) fn log_runs(&self) -> Vec<(u64, u64)> {
+        let bs = self.block_size as u64;
+        let runs = self.runs.iter().filter_map(|&(start, physical, len)| {
+            let from = start.max(self.first);
+            let end = (start + len).min(self.maxlen);
+            (from < end).then(|| {
+                let at = physical + u64::from(from - start);
+                (at * bs, u64::from(end - from) * bs)
+            })
+        });
+        runs.collect()
+    }
+
     /// The log block after `block`, wrapping from the end to `s_first`.
     fn next(&self, block: u32) -> u32 {
         if block + 1 >= self.maxlen {

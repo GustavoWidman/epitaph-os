@@ -93,11 +93,13 @@ use super::{
     clock::{Clock, Clocked, InMemory},
 };
 
+mod checkpoint;
 mod fiemap;
 mod freeze;
 mod shift;
 mod shutdown;
 mod trim;
+pub use checkpoint::checkpoint;
 pub use fiemap::{fiemap, physical_block, start_swap};
 
 const PAGE: u64 = PAGE_SIZE as u64;

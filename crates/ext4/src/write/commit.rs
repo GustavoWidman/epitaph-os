@@ -133,6 +133,17 @@ impl<S: BlockSource> Filesystem<S> {
         self.state.as_ref().map_or(0, |state| state.committed.len())
     }
 
+    /// The bytes on the disk where each run of the journal's log starts and
+    /// how many it has, for whoever erases an empty one.
+    pub fn log_runs(&self) -> Result<Vec<(u64, u64)>, Error> {
+        let state = self.state.as_ref().ok_or(Error::Invalid)?;
+        let journal = state.journal.as_ref().ok_or(Error::Invalid)?;
+        match journal.is_empty() {
+            true => Ok(journal.log_runs()),
+            false => Err(Error::Invalid),
+        }
+    }
+
     /// Whether the log lacks room for a transaction of the running one's
     /// size or [`Filesystem::transaction_limit`], whichever is larger, so
     /// a checkpoint should come before the next commit. A commit that finds
