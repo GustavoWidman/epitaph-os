@@ -3,8 +3,11 @@
 //! belongs to whoever reads or polls it: after `fork` the child reads its
 //! own signals through the same file.
 
-use alloc::{format, string::String, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicU64, Ordering};
+use alloc::{sync::Arc, vec::Vec};
+use core::{
+    fmt,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use abi::{Errno, Pod, Siginfo, SignalfdSiginfo};
 use vfs::{FileOps, OpenFile, PollEvents, PollHead};
@@ -126,8 +129,8 @@ impl FileOps for SignalFd {
     }
 
     /// The current set of signals the descriptor can read.
-    fn fdinfo(&self) -> String {
-        format!("sigmask:\t{:016x}\n", self.mask())
+    fn fdinfo(&self, out: &mut dyn fmt::Write) -> fmt::Result {
+        writeln!(out, "sigmask:\t{:016x}", self.mask())
     }
 
     fn name(&self) -> Vec<u8> {

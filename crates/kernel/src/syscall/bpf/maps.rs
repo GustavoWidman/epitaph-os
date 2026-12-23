@@ -1,8 +1,9 @@
 //! Array, hash and longest-prefix maps held by descriptors and loaded programs.
 
-use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{
     cmp::Reverse,
+    fmt,
     ops::Bound,
     sync::atomic::{AtomicU32, AtomicU64, Ordering},
 };
@@ -317,8 +318,8 @@ impl FileOps for Table {
     fn name(&self) -> Vec<u8> {
         b"anon_inode:bpf-map".to_vec()
     }
-    fn fdinfo(&self) -> String {
-        format!("map_type:\t{}\nkey_size:\t{}\nvalue_size:\t{}\nmax_entries:\t{}\nmap_flags:\t{:#x}\nmap_id:\t{}\nfrozen:\t{}\n", self.kind(), self.key, self.value, self.limit, self.flags, self.id, u32::from(*self.frozen.lock()))
+    fn fdinfo(&self, out: &mut dyn fmt::Write) -> fmt::Result {
+        write!(out, "map_type:\t{}\nkey_size:\t{}\nvalue_size:\t{}\nmax_entries:\t{}\nmap_flags:\t{:#x}\nmap_id:\t{}\nfrozen:\t{}\n", self.kind(), self.key, self.value, self.limit, self.flags, self.id, u32::from(*self.frozen.lock()))
     }
 }
 

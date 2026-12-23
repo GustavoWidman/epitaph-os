@@ -7,6 +7,7 @@ use abi::Errno;
 use cred::{Capability, Cred};
 
 use crate::{
+    cgroup::memory::patiently,
     mm::bytes_taken,
     process::{Counted, TEXT_BYTES},
     sched,
@@ -93,12 +94,12 @@ impl Text {
     }
 
     /// Reads at `offset` into `buf`, from what `write` returns if the text
-    /// has to be written.
+    /// has to be written. It is asked again for a while if it finds no memory.
     pub fn read_at(
         &self,
         offset: u64,
         buf: &mut [u8],
-        write: impl FnOnce() -> Result<Vec<u8>, Errno>,
+        write: impl FnMut() -> Result<Vec<u8>, Errno>,
     ) -> Result<usize, Errno> {
         let mut last = self.last.lock();
         let goes_on = offset != 0 && offset == last.end;
@@ -107,7 +108,7 @@ impl Text {
         }
         if !goes_on || last.held.is_none() {
             *last = Last {
-                text: write()?,
+                text: patiently(write)?,
                 ..Last::default()
             };
         }
@@ -152,7 +153,7 @@ impl Text {
         let mut len = 0;
         while len < buf.len() && !last.is_over {
             if last.used == last.text.len() {
-                match write(last.next) {
+                match patiently(|| write(last.next)) {
                     Ok(Some((text, next))) => {
                         last.text = text;
                         last.next = next;

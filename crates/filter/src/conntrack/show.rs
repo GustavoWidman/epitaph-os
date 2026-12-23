@@ -51,17 +51,17 @@ impl Space {
     }
 
     /// A line for each connection.
-    pub fn list(&self, now: Instant) -> String {
+    pub fn list(&self, now: Instant, out: &mut impl Write) {
         let counted = self.settings.is_on(Setting::Accounting);
-        let mut out = String::new();
         for conn in self.all().filter(|conn| !conn.is_expired(now)) {
-            let _ = line(&mut out, &conn, now, counted);
+            if line(out, &conn, now, counted).is_err() {
+                return;
+            }
         }
-        out
     }
 }
 
-fn line(out: &mut String, conn: &Conn, now: Instant, counted: bool) -> core::fmt::Result {
+fn line(out: &mut impl Write, conn: &Conn, now: Instant, counted: bool) -> core::fmt::Result {
     let (family, number) = match conn.original.v6 {
         false => ("ipv4", 2),
         true => ("ipv6", 10),
@@ -89,7 +89,7 @@ fn line(out: &mut String, conn: &Conn, now: Instant, counted: bool) -> core::fmt
             true if conn.has(status::ASSURED) => "[ASSURED] ",
             _ => "",
         };
-        out.push_str(flag);
+        out.write_str(flag)?;
     }
     write!(out, "mark={} ", conn.mark.load(Relaxed))?;
     if conn.zone.only.is_none() {
@@ -98,7 +98,7 @@ fn line(out: &mut String, conn: &Conn, now: Instant, counted: bool) -> core::fmt
     writeln!(out, "use=2")
 }
 
-fn ends(out: &mut String, tuple: &Tuple) -> core::fmt::Result {
+fn ends(out: &mut impl Write, tuple: &Tuple) -> core::fmt::Result {
     if tuple.v6 {
         for (name, address) in [("src", tuple.src), ("dst", tuple.dst)] {
             write!(out, "{name}=")?;
@@ -106,7 +106,7 @@ fn ends(out: &mut String, tuple: &Tuple) -> core::fmt::Result {
                 let colon = if at == 0 { "" } else { ":" };
                 write!(out, "{colon}{part:04x}")?;
             }
-            out.push(' ');
+            out.write_char(' ')?;
         }
     } else {
         let address = |address| Ipv4Addr::from_bits(address as u32);

@@ -3,12 +3,13 @@
 
 use alloc::{
     collections::BTreeMap,
-    format,
-    string::String,
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::{
+    fmt,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use abi::{Errno, OpenFlags};
 use cgroup::devices::{Hook, Program};
@@ -121,9 +122,10 @@ impl FileOps for Link {
         b"anon_inode:bpf_link".to_vec()
     }
 
-    fn fdinfo(&self) -> String {
+    fn fdinfo(&self, out: &mut dyn fmt::Write) -> fmt::Result {
         let program = self.filter.lock().id;
-        format!(
+        write!(
+            out,
             "link_type:\tcgroup\nlink_id:\t{}\nprog_tag:\t{:016x}\nprog_id:\t{program}\n\
              cgroup_id:\t{}\nattach_type:\t{}\n",
             self.id,

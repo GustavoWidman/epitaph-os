@@ -858,8 +858,7 @@ impl Desk<'_> {
     }
 
     /// `/proc/keys`: the keys the thread may view.
-    pub fn table(&mut self) -> String {
-        let mut out = String::new();
+    pub fn table(&mut self, out: &mut impl Write) {
         let ns = &self.cred.user_ns;
         let own = possessed(&self.own_rings(), self.cred);
         for key in self.state.keys() {
@@ -890,7 +889,6 @@ impl Desk<'_> {
                 _ => writeln!(out, ": {}", body.payload.len()),
             };
         }
-        out
     }
 }
 

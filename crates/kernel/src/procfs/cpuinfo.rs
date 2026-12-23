@@ -3,10 +3,11 @@
 use alloc::string::String;
 use core::fmt::Write;
 
+use super::text::Lines;
 use crate::percpu;
 
 #[cfg(target_arch = "x86_64")]
-pub(super) fn show() -> String {
+pub(super) fn show(out: &mut Lines) {
     use core::arch::x86_64::__cpuid;
 
     let leaf0 = __cpuid(0);
@@ -43,7 +44,6 @@ pub(super) fn show() -> String {
     let vendor = String::from_utf8_lossy(&vendor);
     let cpus = percpu::online();
     let count = cpus.len();
-    let mut out = String::new();
     for cpu in cpus.iter().filter_map(percpu::get) {
         let id = cpu.id;
         let _ = write!(
@@ -65,7 +65,6 @@ pub(super) fn show() -> String {
             cpu.hardware_id
         );
     }
-    out
 }
 
 /// What the CPU has for programs, as Linux names it. Left out is what only a
@@ -132,7 +131,7 @@ fn flags() -> String {
 }
 
 #[cfg(target_arch = "aarch64")]
-pub(super) fn show() -> String {
+pub(super) fn show(out: &mut Lines) {
     use crate::arch::aarch64::features;
     use abi::aarch64::hwcap::FEATURES;
 
@@ -146,7 +145,6 @@ pub(super) fn show() -> String {
             names.push_str(feature.name);
         }
     }
-    let mut out = String::new();
     for id in percpu::online().iter() {
         let midr = features::midr(id);
         let _ = write!(
@@ -166,5 +164,4 @@ pub(super) fn show() -> String {
             midr & 0xf,
         );
     }
-    out
 }

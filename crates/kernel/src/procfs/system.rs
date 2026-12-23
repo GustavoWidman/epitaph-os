@@ -64,35 +64,35 @@ pub(super) static ROOT: Table = Table {
         ("cgroups", Entry::File(cgroup::controllers)),
         ("cmdline", Entry::File(cmdline)),
         ("consoles", Entry::File(crate::terminal::console::consoles)),
-        ("cpuinfo", Entry::File(cpuinfo::show)),
+        ("cpuinfo", Entry::Lines(cpuinfo::show)),
         ("devices", Entry::File(devices)),
         ("misc", Entry::File(misc)),
-        ("diskstats", Entry::File(diskstats)),
+        ("diskstats", Entry::Lines(diskstats)),
         ("filesystems", Entry::File(filesystems)),
         (
             "key-users",
-            Entry::File(|| keys::ALL.users(&process::user_ns())),
+            Entry::Lines(|out| keys::ALL.users(&process::user_ns(), out)),
         ),
-        ("interrupts", Entry::File(crate::irq::count::interrupts)),
-        ("keys", Entry::File(keys::table)),
+        ("interrupts", Entry::Lines(crate::irq::count::interrupts)),
+        ("keys", Entry::Lines(keys::table)),
         ("kmsg", Entry::Own(|| Ok(Arc::new(syslog::File::open()?)))),
         ("loadavg", Entry::File(loadavg)),
         ("locks", Entry::Long(locks::table)),
-        ("meminfo", Entry::File(meminfo)),
-        ("partitions", Entry::File(partitions)),
+        ("meminfo", Entry::Lines(meminfo)),
+        ("partitions", Entry::Lines(partitions)),
         ("pressure", Entry::Dir(&PRESSURE)),
         #[cfg(feature = "profile")]
         ("profile", Entry::Control(String::new, profile::control)),
-        ("schedstat", Entry::File(schedstat)),
-        ("softirqs", Entry::File(crate::irq::count::softirqs)),
-        ("stat", Entry::File(stat)),
-        ("swaps", Entry::Names(swaps)),
+        ("schedstat", Entry::Lines(schedstat)),
+        ("softirqs", Entry::Lines(crate::irq::count::softirqs)),
+        ("stat", Entry::Lines(stat)),
+        ("swaps", Entry::Lines(swaps)),
         ("sys", Entry::Dir(&SYS)),
         ("sysrq-trigger", Entry::Trigger(sysrq::trigger)),
         ("sysvipc", Entry::Dir(&SYSVIPC)),
         ("uptime", Entry::File(uptime)),
         ("version", Entry::File(version)),
-        ("vmstat", Entry::File(vmstat)),
+        ("vmstat", Entry::Lines(vmstat)),
     ],
 };
 
@@ -144,10 +144,10 @@ type NetFile = (&'static str, NetText);
 /// What a file of `/proc/<pid>/net` says.
 #[derive(Clone, Copy)]
 pub(super) enum NetText {
-    Plain(fn(&Net) -> String),
+    Plain(fn(&Net, &mut Lines)),
     /// With the users that things belong to, as a user namespace names them:
     /// that of who opened the file.
-    Named(fn(&Net, &UserNs) -> String),
+    Named(fn(&Net, &UserNs, &mut Lines)),
     /// The same of a table that can be long.
     Long(fn(&Net, &UserNs, &mut Piece)),
 }
@@ -176,7 +176,7 @@ pub(super) static NET: [NetFile; 33] = {
         ("packet", Named(netdev::packet::proc)),
         (
             "psched",
-            Plain(|_| String::from("000003e8 00000040 000f4240 3b9aca00\n")),
+            Plain(|_, out| out.push("000003e8 00000040 000f4240 3b9aca00\n")),
         ),
         ("raw", Long(inet::proc::raw4)),
         ("raw6", Long(inet::proc::raw6)),
@@ -783,7 +783,10 @@ static SYS_KERNEL: Table = Table {
         (
             "core_pattern",
             Entry::NamesControl(
-                || [&coredump::pattern()[..], b"\n"].concat(),
+                |out| {
+                    out.push_bytes(&coredump::pattern());
+                    out.push("\n");
+                },
                 coredump::set_pattern,
             ),
         ),
@@ -1077,9 +1080,8 @@ pub(super) fn is_swaps(ino: u64) -> bool {
 }
 
 /// `/proc/swaps`: each swap area, with its size and use in KiB.
-fn swaps() -> Vec<u8> {
+fn swaps(out: &mut Lines) {
     let root = super::pid::caller_root();
-    let mut out = Lines::default();
     out.push("Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");
     mm::swap::for_each_area_in_place(|area| {
         let (size, used) = area.size();
@@ -1099,7 +1101,6 @@ fn swaps() -> Vec<u8> {
             width = 40usize.saturating_sub(named).max(1),
         );
     });
-    out.into_bytes()
 }
 
 /// Nobody counts what all programs together asked for, which the third way
@@ -1314,12 +1315,11 @@ fn uptime_seconds() -> (u64, u32) {
     (uptime.as_secs(), uptime.subsec_millis() / 10)
 }
 
-fn vmstat() -> String {
+fn vmstat(out: &mut Lines) {
     let faults = process::faults();
     let [input, output] = block::paging();
     let shared = memory::in_use(Kind::Shared);
     let buffers: usize = block::devices().iter().map(|disk| disk.cache.len()).sum();
-    let mut out = String::new();
     for (name, value) in [
         (
             "nr_free_pages",
@@ -1350,7 +1350,6 @@ fn vmstat() -> String {
     ] {
         let _ = writeln!(out, "{name} {value}");
     }
-    out
 }
 
 /// How many pages programs asked for. Whoever may write to a private mapping
@@ -1369,7 +1368,7 @@ fn committed(shared: u64) -> u64 {
     total
 }
 
-fn meminfo() -> String {
+fn meminfo(out: &mut Lines) {
     let stats = mm::stats();
     let swap = mm::swap::stats();
     let kib = |bytes: u64| bytes / 1024;
@@ -1381,7 +1380,6 @@ fn meminfo() -> String {
     // The fixed block of each online CPU occupies whole pages of the heap.
     // Its interrupt stack has its own allocation under KernelStack.
     let per_cpu = size_of::<percpu::PerCpu>().div_ceil(mm::PAGE_SIZE);
-    let mut out = String::new();
     for (name, value) in [
         ("MemTotal", kib(stats.total_bytes)),
         ("MemFree", kib(stats.free_bytes)),
@@ -1442,7 +1440,6 @@ fn meminfo() -> String {
         };
         let _ = writeln!(out, "{:<16}{value:>8}{unit}", format!("{name}:"));
     }
-    out
 }
 
 /// Linux's version 17 of the scheduler's counts: for each CPU that is up,
@@ -1451,8 +1448,8 @@ fn meminfo() -> String {
 /// them, which Linux keeps only while `kernel.sched_schedstats` is set,
 /// are zero as they are there by default. There are no scheduling domains
 /// to list.
-fn schedstat() -> String {
-    let mut out = format!("version 17\ntimestamp {}\n", time::jiffies());
+fn schedstat(out: &mut Lines) {
+    let _ = write!(out, "version 17\ntimestamp {}\n", time::jiffies());
     for cpu in percpu::all() {
         let times = sched::queue_times(cpu);
         let _ = writeln!(
@@ -1461,7 +1458,6 @@ fn schedstat() -> String {
             cpu.id, times.ran, times.waited, times.runs
         );
     }
-    out
 }
 
 /// Ticks in user mode, of nice tasks, in the kernel, idle, waiting for a
@@ -1473,7 +1469,7 @@ fn cpu_line(ticks: [u64; 7]) -> String {
 }
 
 /// CPU time in the clock ticks of `/proc/stat`, 100 a second.
-fn stat() -> String {
+fn stat(out: &mut Lines) {
     let boot = (time::realtime().as_secs()).saturating_sub(Clock::Boottime.now().as_secs());
     let processes = process::forks();
     let online = percpu::online();
@@ -1498,11 +1494,11 @@ fn stat() -> String {
         })
         .collect();
     let all = array::from_fn(|kind| times.iter().map(|(_, ticks)| ticks[kind]).sum());
-    let mut out = format!("cpu  {}\n", cpu_line(all));
+    let _ = writeln!(out, "cpu  {}", cpu_line(all));
     for (id, ticks) in times {
         let _ = writeln!(out, "cpu{id} {}", cpu_line(ticks));
     }
-    crate::irq::count::stat(&mut out, false);
+    crate::irq::count::stat(out, false);
     let switches: u64 = online
         .iter()
         .filter_map(percpu::get)
@@ -1518,8 +1514,7 @@ fn stat() -> String {
          procs_blocked {}\n",
         tasks.runnable, tasks.waiting_for_io
     );
-    crate::irq::count::stat(&mut out, true);
-    out
+    crate::irq::count::stat(out, true);
 }
 
 fn uptime() -> String {
@@ -1621,8 +1616,8 @@ fn misc() -> String {
 }
 
 /// Every block device and its size in KiB.
-fn partitions() -> String {
-    let mut out = String::from("major minor  #blocks  name\n\n");
+fn partitions(out: &mut Lines) {
+    out.push("major minor  #blocks  name\n\n");
     for device in block::devices() {
         if device.sectors() == 0 {
             continue;
@@ -1636,12 +1631,10 @@ fn partitions() -> String {
             device.name,
         );
     }
-    out
 }
 
 /// Every block device's requests, in Linux's 17 columns after the name.
-fn diskstats() -> String {
-    let mut out = String::new();
+fn diskstats(out: &mut Lines) {
     for device in block::devices() {
         let _ = write!(
             out,
@@ -1652,7 +1645,6 @@ fn diskstats() -> String {
             device.stats().line()
         );
     }
-    out
 }
 
 /// A random UUID in its text form, as `uuid` gives a new one per read.

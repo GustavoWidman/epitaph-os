@@ -68,9 +68,17 @@ impl<'a> Thread<'a> {
         String::from_utf8(text[..text.len() - 1].to_vec()).unwrap()
     }
 
+    /// `/proc/keys` as the thread reads it.
+    fn table(&mut self) -> String {
+        let mut table = String::new();
+        self.at().table(&mut table);
+        table
+    }
+
     /// The keys and bytes of user `uid` against the quota.
     fn used(&self, uid: u32) -> String {
-        let all = self.keys.users(&self.cred.user_ns);
+        let mut all = String::new();
+        self.keys.users(&self.cred.user_ns, &mut all);
         let start = format!("{uid:5}: ");
         let line = all.lines().find(|line| line.starts_with(&start));
         line.map_or(String::new(), |line| {
@@ -345,10 +353,7 @@ fn what_nobody_makes_leaves_a_negative_key() {
         panic!("the keyring has {there:?}");
     };
     assert_eq!(one.describe(negative), "user;1000;1000;3f010000;new");
-    assert!(one
-        .at()
-        .table()
-        .contains(&format!("{negative:08x} I--Q-N-")));
+    assert!(one.table().contains(&format!("{negative:08x} I--Q-N-")));
     assert_eq!(one.read(negative), Err(Errno::ENOKEY));
     let linked = one.at().link_to(negative, SESSION);
     assert_eq!(linked, Err(Errno::ENOKEY));
@@ -401,10 +406,10 @@ fn the_table_shows_what_one_may_view() {
     let key = one.add("seen", "data", SESSION).unwrap();
     one.at().set_timeout(key, 120).unwrap();
     let line = format!("{key:08x} I--Q---     1   2m 3f010000  1000  1000 user      seen: 4\n");
-    let table = one.at().table();
+    let table = one.table();
     assert!(table.contains(&line), "{table}");
     let mut other = Thread::new(&keys, 1001);
-    assert_eq!(other.at().table(), "");
+    assert_eq!(other.table(), "");
 }
 
 #[test]

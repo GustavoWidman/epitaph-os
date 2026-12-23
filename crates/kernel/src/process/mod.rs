@@ -53,7 +53,7 @@ use core::{
 };
 
 use ::cred::{Cred, UserNs};
-use abi::{KernelSigaction, Personality, Pod, Rlimit, SigaltStack, Signal};
+use abi::{Errno, KernelSigaction, Personality, Pod, Rlimit, SigaltStack, Signal};
 use spin::Once;
 use vfs::{FdTable, ForCall, FsContext, OpenFile, PollEvents, PollHead, Serial, Watcher};
 
@@ -92,6 +92,7 @@ use crate::{
     futex,
     ipc::sem::Undo,
     mm::{
+        asked,
         tlb::{self, Root, Scope},
         user::{
             self, Access, AddressSpace, Advice, Fault, Faulted, Missing, Outcome, Remains, Resident,
@@ -1081,13 +1082,19 @@ impl Process {
 
     /// The children that `task`, a thread of the process, forked or that
     /// count as its own, by their numbers in `ns`.
-    pub fn children_of(&self, task: &Arc<Task>, ns: &PidNs) -> Vec<Pid> {
-        let children = self.family.lock().children.clone();
+    pub fn children_of(&self, task: &Arc<Task>, ns: &PidNs) -> Result<Vec<Pid>, Errno> {
+        let children = {
+            let family = self.family.lock();
+            asked::list(family.children.len(), family.children.iter().cloned())?
+        };
         let own = |child: &&Arc<Process>| {
             parent_thread(child).is_some_and(|parent| Arc::ptr_eq(&parent, task))
         };
         let numbers = children.iter().filter(own);
-        numbers.map(|child| child.identity.shown(ns)).collect()
+        asked::list(
+            children.len(),
+            numbers.map(|child| child.identity.shown(ns)),
+        )
     }
 
     /// The user registers of `task`, a thread of the process that sleeps in

@@ -1,8 +1,11 @@
 //! `eventfd`: a 64-bit counter as a file. A write adds to it; a read takes
 //! all of it, or one in semaphore mode, and waits while it is zero.
 
-use alloc::{format, string::String, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicU64, Ordering};
+use alloc::{sync::Arc, vec::Vec};
+use core::{
+    fmt,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use abi::Errno;
 use vfs::{FileOps, OpenFile, PollEvents, PollHead};
@@ -121,9 +124,10 @@ impl FileOps for EventFd {
     }
 
     /// The count is hexadecimal even though the identifier is decimal.
-    fn fdinfo(&self) -> String {
+    fn fdinfo(&self, out: &mut dyn fmt::Write) -> fmt::Result {
         let count = *self.count.lock();
-        format!(
+        write!(
+            out,
             "eventfd-count: {count:16x}\neventfd-id: {}\neventfd-semaphore: {}\n",
             self.id,
             u8::from(self.semaphore)

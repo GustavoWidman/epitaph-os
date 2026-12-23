@@ -85,7 +85,9 @@ fn answer(world: &World, port: u16, mark: u32) -> (Outcome, Datagram, Meta) {
 }
 
 fn list(world: &World) -> String {
-    world.space.list(world.machine.now())
+    let mut list = String::new();
+    world.space.list(world.machine.now(), &mut list);
+    list
 }
 
 #[test]

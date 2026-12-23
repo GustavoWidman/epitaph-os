@@ -3,8 +3,11 @@
 mod links;
 mod maps;
 
-use alloc::{collections::BTreeMap, format, string::String, sync::Arc, sync::Weak, vec::Vec};
-use core::sync::atomic::{AtomicU32, Ordering};
+use alloc::{collections::BTreeMap, format, sync::Arc, sync::Weak, vec::Vec};
+use core::{
+    fmt,
+    sync::atomic::{AtomicU32, Ordering},
+};
 
 use ::bpf::socket::Kind;
 use ::bpf::{
@@ -245,8 +248,9 @@ impl FileOps for ProgramFile {
         b"anon_inode:bpf-prog".to_vec()
     }
 
-    fn fdinfo(&self) -> String {
-        format!(
+    fn fdinfo(&self, out: &mut dyn fmt::Write) -> fmt::Result {
+        write!(
+            out,
             "prog_type:\t{}\nprog_jited:\t0\nprog_id:\t{}\n",
             program_type(&self.0.program),
             self.0.id

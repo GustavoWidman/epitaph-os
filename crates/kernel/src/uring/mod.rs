@@ -43,7 +43,10 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::{
+    fmt,
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+};
 
 use abi::{uring::*, Errno, Personality};
 use cred::{Capability, Cred};
@@ -501,8 +504,8 @@ impl FileOps for RingFile {
         b"anon_inode:[io_uring]".to_vec()
     }
 
-    fn fdinfo(&self) -> String {
-        self.0.describe()
+    fn fdinfo(&self, out: &mut dyn fmt::Write) -> fmt::Result {
+        out.write_str(&self.0.describe())
     }
 }
 

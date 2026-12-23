@@ -8,8 +8,11 @@
 //! lasts as long as it has queues, unless it is to persist. A file belongs
 //! to the network namespace it was opened in, and its device starts there.
 
-use alloc::{collections::VecDeque, format, string::String, sync::Arc, sync::Weak, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use alloc::{collections::VecDeque, sync::Arc, sync::Weak, vec::Vec};
+use core::{
+    fmt,
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering},
+};
 
 use abi::Errno;
 use buffer::Bytes;
@@ -816,11 +819,11 @@ impl FileOps for TunFile {
         self.close();
     }
 
-    fn fdinfo(&self) -> String {
-        let interface = self.port().ok().and_then(|port| port.interface());
-        interface.map_or_else(String::new, |interface| {
-            format!("iff:\t{}\n", interface.name)
-        })
+    fn fdinfo(&self, out: &mut dyn fmt::Write) -> fmt::Result {
+        match self.port().ok().and_then(|port| port.interface()) {
+            Some(interface) => writeln!(out, "iff:\t{}", interface.name),
+            None => Ok(()),
+        }
     }
 }
 
