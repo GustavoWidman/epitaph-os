@@ -16,6 +16,7 @@ mod directories;
 mod failure;
 mod file_calls;
 mod firewall;
+mod generators;
 mod leftovers;
 mod log;
 mod mains;
@@ -42,7 +43,7 @@ mod writer;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, PipeReader, Read};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
@@ -121,6 +122,8 @@ enum Source {
     Notify(OwnedFd),
     /// New processes say here why they cannot become their program.
     Complaints(OwnedFd),
+    /// What the generators that run for a reload say.
+    Generators(PipeReader),
     Syslog(OwnedFd),
     Native(OwnedFd),
     Prefetch(File),
@@ -241,6 +244,8 @@ struct Init {
     turns: Turns,
     epoll: Epoll,
     sources: HashMap<u64, Source>,
+    /// The generators that run for a reload.
+    generating: Option<generators::Generating>,
     last_token: u64,
     client_places: Quota,
     stream_places: Quota,
@@ -295,6 +300,8 @@ struct Init {
 
 /// Internal `argv[0]` used when the PAM helper execs back into this binary.
 pub const PAM_RESUME: &str = pam::RESUME_NAME;
+pub const GENERATORS: &str = generators::NAME;
+pub use generators::helper as run_generators;
 
 /// Resumes a service child after the PAM helper opened its session.
 pub fn resume_pam(arguments: &[String]) -> ! {
@@ -433,12 +440,15 @@ impl Init {
         let log = Log::new(identity, &command_line, &settings, &mut problems);
         let writer = log.writer.is_some();
         let environments = setup::environments(&settings);
-        let generating = sys::clock();
-        problems.extend(setup::generate(writer, &environments.manager));
-        let generated = sys::clock();
         for (name, value) in &environments.manager {
             std::env::set_var(name, value);
         }
+        let generating = sys::clock();
+        let generators_see = generators::environment_of(&environments.services, &host, first_boot);
+        let (generators_said, wrong) =
+            generators::at_boot(writer, &environments.manager, &generators_see);
+        problems.extend(wrong);
+        let generated = sys::clock();
 
         let paths = setup::unit_paths(&environments.manager);
         let mut loader =
@@ -518,6 +528,7 @@ impl Init {
             dynamic_users: DynamicUsers::default(),
             paths: HashMap::new(),
             automounts: HashMap::new(),
+            generating: None,
             end: None,
         };
         init.open_sources(complaints)?;
@@ -543,6 +554,9 @@ impl Init {
                     report.to_string_lossy()
                 ),
             );
+        }
+        for line in generators_said {
+            init.say(None, line.priority, line.text);
         }
         for problem in problems {
             init.say(None, 4, problem);
@@ -720,6 +734,7 @@ impl Init {
             | Source::Automount(_, fd)
             | Source::Main { process: fd, .. }
             | Source::Executed { pipe: fd, .. } => (fd, libc::EPOLLIN),
+            Source::Generators(output) => (output, libc::EPOLLIN),
             Source::Stream(stream) => (&stream.socket, libc::EPOLLIN),
             Source::BusPeer(peer) => (&peer.socket, peer.interest()),
             Source::VarlinkPeer(peer) => (&peer.socket, libc::EPOLLIN),
@@ -805,6 +820,7 @@ impl Init {
         let deadline = due
             .into_iter()
             .chain(self.bus.deadline())
+            .chain(self.generators_deadline())
             .chain(self.trial_check.map(|check| check.next))
             .chain(watchdog)
             .chain(self.resting.iter().map(|(_, until)| *until))
@@ -842,6 +858,12 @@ impl Init {
         }
         if self.unreaped {
             self.reap();
+        }
+        let is_over = |deadline| deadline <= sys::clock().monotonic;
+        if self.generators_deadline().is_some_and(is_over) {
+            let line = generators::Said::timed_out();
+            self.say(None, line.priority, line.text);
+            self.finish_generators(true);
         }
         for (token, events) in ready {
             self.ready(token, events);
@@ -1026,6 +1048,12 @@ impl Init {
                 }
             }
             Source::Complaints(fd) => self.read_complaints(fd),
+            Source::Generators(output) => {
+                keep = self.hear_generators();
+                if !keep {
+                    self.epoll.remove(output);
+                }
+            }
             Source::Syslog(fd) | Source::Native(fd) => {
                 let Init {
                     log,
@@ -1253,7 +1281,10 @@ impl Init {
     fn signalled(&mut self, signal: i32) {
         let (unit, mode) = match signal {
             libc::SIGCHLD => return self.reap(),
-            libc::SIGHUP => return self.reload(),
+            libc::SIGHUP => {
+                self.reload();
+                return;
+            }
             // What containers and Ctrl-Alt-Del ask for, as systemd has it.
             libc::SIGINT => ("reboot.target", JobMode::ReplaceIrreversibly),
             libc::SIGTERM => return,
@@ -1292,27 +1323,10 @@ impl Init {
         self.manager.set_barriers(barriers);
     }
 
-    fn reload(&mut self) {
-        let settings = setup::system_settings();
-        let kernel = kernel(self.inherited_limits, &self.host);
-        let (defaults, unsupported) = settings.unit_defaults(&kernel);
-        self.manager.set_unit_defaults(defaults);
-        let environments = setup::environments(&settings);
-        self.environment = environments.services;
-        let watchdog = self.manager.watchdog().configure(&settings);
-        for problem in unsupported.into_iter().chain(watchdog) {
-            self.say(None, 4, problem);
-        }
-        let writer = self.log.writer.as_ref().is_some_and(|w| w.enabled);
-        for problem in setup::generate(writer, &environments.manager) {
-            self.say(None, 4, problem);
-        }
-        self.events.push_back(Event::DaemonReload);
-    }
-
     /// Takes in the children that have ended, after what they said before.
     fn reap(&mut self) {
         let mut ended = Vec::new();
+        let mut generated = None;
         self.unreaped = true;
         for _ in 0..EXITS {
             let Some((pid, exit)) = sys::reap() else {
@@ -1320,6 +1334,10 @@ impl Init {
                 break;
             };
             if self.writer_reaped(pid, exit) {
+                continue;
+            }
+            if self.is_generators_helper(pid) {
+                generated = Some(exit == Exit::SUCCESS);
                 continue;
             }
             // Without a unit it is an orphan, and the group of its unit
@@ -1330,6 +1348,9 @@ impl Init {
             } else {
                 self.log.attribution.forget(pid);
             }
+        }
+        if let Some(ran) = generated {
+            self.finish_generators(ran);
         }
         if ended.is_empty() {
             return;
@@ -1660,9 +1681,13 @@ impl Init {
                 }
             }
             Call::DaemonReload => {
-                self.reload();
-                self.catch_up();
-                client.answer(&Reply::default());
+                if self.reload() {
+                    self.catch_up();
+                    client.answer(&Reply::default());
+                } else {
+                    client.state = State::Reloading;
+                    self.await_reload(generators::Asker::Control(token));
+                }
             }
             Call::System(action) => {
                 self.end = Some(action);

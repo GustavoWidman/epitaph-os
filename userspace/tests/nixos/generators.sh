@@ -21,6 +21,20 @@ check() {
 show() { systemctl show -P "$1" -- "$2"; }
 wants() { show Wants "$1" | tr ' ' '\n' | grep "$2" || true; }
 
+# Without a generator a reload starts no process: no number is used but the one
+# of `systemctl`. systemd always has generators of its own.
+numbers() {
+    before=$(sh -c 'echo $$')
+    "$@"
+    echo $(($(sh -c 'echo $$') - before))
+}
+fewest() {
+    for _ in 1 2 3 4 5; do numbers "$@"; done | sort -n | head -n 1
+}
+if [ "$(cat /proc/1/comm)" != systemd ]; then
+    check "processes of a reload" "$(fewest systemctl daemon-reload)" "$(($(fewest true) + 1))"
+fi
+
 # The logins on the consoles and the mounts of /etc/fstab.
 serial=$(wants getty.target '^serial-getty@')
 test -n "$serial" || { echo "no serial getty is wanted: $(show Wants getty.target)"; exit 1; }

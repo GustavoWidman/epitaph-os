@@ -31,6 +31,8 @@ pub struct Client {
 pub enum State {
     /// The request has not arrived in full.
     Asking,
+    /// Its reload waits for the generators.
+    Reloading,
     Journal,
     /// Its jobs have not all ended.
     Waiting {

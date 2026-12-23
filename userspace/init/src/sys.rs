@@ -11,6 +11,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use unit::journal::SourceTime;
 use unit::manager::{Clock, InheritedLimits, Pid};
@@ -35,6 +36,15 @@ pub fn parent_user_namespace(namespace: &impl AsRawFd) -> io::Result<OwnedFd> {
 
 /// Renames a file, unless there is one with the new name.
 pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    rename_at(from, to, libc::RENAME_NOREPLACE)
+}
+
+/// Puts each of two files in the place of the other, at once.
+pub fn exchange(one: &str, other: &str) -> io::Result<()> {
+    rename_at(one.as_ref(), other.as_ref(), libc::RENAME_EXCHANGE)
+}
+
+fn rename_at(from: &Path, to: &Path, flags: libc::c_uint) -> io::Result<()> {
     let [from, to] = [from, to].map(|path| CString::new(path.as_os_str().as_bytes()));
     let (from, to) = (from?, to?);
     // The system call itself: older musl has no wrapper for it.
@@ -46,7 +56,7 @@ pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
             from.as_ptr(),
             libc::AT_FDCWD,
             to.as_ptr(),
-            libc::RENAME_NOREPLACE,
+            flags,
         )
     };
     match result {
@@ -64,6 +74,30 @@ pub fn pidfd_open(pid: Pid) -> io::Result<OwnedFd> {
 /// Whether the process has ended, be it reaped or not.
 pub fn has_ended(process: &OwnedFd) -> bool {
     is_readable(process)
+}
+
+/// Waits until one of `fds` has something to read, or `timeout` is over.
+pub fn wait_readable(fds: &[RawFd], timeout: Duration) {
+    let mut polls: Vec<_> = fds
+        .iter()
+        .map(|&fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    // Up to the next millisecond, so that a wait that is nearly over still is
+    // one.
+    let milliseconds = timeout.as_micros().div_ceil(1000);
+    let milliseconds = i32::try_from(milliseconds).unwrap_or(i32::MAX);
+    // SAFETY: the array outlives the call and has the length given.
+    unsafe {
+        libc::poll(
+            polls.as_mut_ptr(),
+            polls.len() as libc::nfds_t,
+            milliseconds,
+        )
+    };
 }
 
 pub fn is_readable(fd: &OwnedFd) -> bool {
@@ -691,6 +725,36 @@ pub fn limits() -> InheritedLimits {
         unsafe { libc::getrlimit(resource as _, &mut limit) };
         (limit.rlim_cur, limit.rlim_max)
     })
+}
+
+/// Gives a child the descriptor limits that systemd's generators have: at most
+/// 1024 open files, with room up to what the manager takes for itself. It is
+/// the same before and after the manager takes that.
+pub fn lower_file_limit() -> io::Result<()> {
+    raise_file_limit()?;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` outlives the call.
+    check(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) })?;
+    limit.rlim_cur = limit.rlim_cur.min(1024);
+    set_file_limit(&limit)
+}
+
+/// Has the programs that this process becomes keep none of the descriptors
+/// but the three standard ones.
+pub fn keep_standard_descriptors() -> io::Result<()> {
+    // SAFETY: no pointers.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3,
+            u32::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    };
+    check(result as i32).map(drop)
 }
 
 /// Gives a child the limits that the manager began with.

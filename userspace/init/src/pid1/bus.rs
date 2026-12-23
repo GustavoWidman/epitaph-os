@@ -16,6 +16,7 @@ use unit::value::Usec;
 
 use super::cgroups::Headroom;
 use super::file_calls::{Held, Return};
+use super::generators::Asker;
 use super::{owner_of, sockets, unit_behind, Init, Source};
 use crate::sys;
 
@@ -572,15 +573,38 @@ impl Init {
         }
         match event {
             Event::DaemonReload => {
-                self.reload();
-                self.catch_up();
-                self.bus_reply(client, Ok(None));
+                if self.reload() {
+                    self.catch_up();
+                    self.bus_reply(client, Ok(None));
+                } else {
+                    self.defer_reload_reply(token);
+                }
             }
             Event::ResetFailed(_) => {
                 self.handle(event);
                 self.bus_reply(client, Ok(None));
             }
             _ => self.handle(event),
+        }
+    }
+
+    /// Keeps what the reply to a reload needs until generators have run: the
+    /// peer may make other calls meanwhile.
+    fn defer_reload_reply(&mut self, token: u64) {
+        let Some(Source::BusPeer(peer)) = self.sources.get_mut(&token) else {
+            return;
+        };
+        match peer.pending.take() {
+            Some(Pending::Call {
+                serial,
+                destination,
+                ..
+            }) => self.await_reload(Asker::Bus {
+                token,
+                destination,
+                serial,
+            }),
+            other => peer.pending = other,
         }
     }
 
