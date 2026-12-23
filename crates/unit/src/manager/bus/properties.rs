@@ -335,7 +335,10 @@ impl<F: Files> Manager<F> {
             }
             // One the manager provides has no addresses of its own, and
             // `list-sockets` asks for them of every socket.
-            _ if kind == Kind::Socket => reader.read(ADDRESSES, &Vec::new(), &()),
+            _ if kind == Kind::Socket => {
+                reader.read(ADDRESSES, &Vec::new(), &());
+                reader.read(PROVIDED, &(), &());
+            }
             (Body::Timer(timer), State::Timer(state)) => {
                 reader.read(TIMER, timer, &());
                 reader.read(Self::TIMERS, self, &unit);
@@ -876,6 +879,14 @@ const ADDRESSES: Table<Vec<Listen>> = &[row("Listen", "a(ss)", |listen, _| {
         |address: &Listen| Struct(vec![string(address.kind()), string(address.to_string())]);
     Value::Array("(ss)".into(), listen.iter().map(fields).collect())
 })];
+
+/// It starts no instances, so it has none to count.
+const PROVIDED: Table<()> = &[
+    row("Accept", "b", |_, _| Bool(false)),
+    row("NAccepted", "u", |_, _| U32(0)),
+    row("NConnections", "u", |_, _| U32(0)),
+    row("NRefused", "u", |_, _| U32(0)),
+];
 
 const SOCKET: Table<Socket, SocketState> = &[
     row("Accept", "b", |it, _| Bool(it.accept)),
