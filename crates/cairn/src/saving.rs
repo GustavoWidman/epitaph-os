@@ -21,9 +21,9 @@ const DURABLE: u8 = 2;
 const FAILED: u8 = 3;
 
 /// What a checkpoint has yet to write.
-pub struct Saving {
+pub struct Saving<B> {
     /// Data that the new root has in its blocks.
-    pub(super) pages: Pages,
+    pub(super) pages: Pages<B>,
     /// Whether that waits for a record which no flush has made durable yet.
     pub(super) needs_flush: bool,
     /// The superblock that is written first, and what both get.
@@ -32,8 +32,8 @@ pub struct Saving {
     state: AtomicU8,
 }
 
-impl Saving {
-    pub(super) fn new(pages: Pages, needs_flush: bool, slot: u32, header: Vec<u8>) -> Self {
+impl<B: Block> Saving<B> {
+    pub(super) fn new(pages: Pages<B>, needs_flush: bool, slot: u32, header: Vec<u8>) -> Self {
         Self {
             pages,
             needs_flush,
@@ -46,7 +46,7 @@ impl Saving {
     /// Has the new root durable when it returns. Only the first caller writes
     /// something. If two did, one could still write this superblock when the
     /// other is at the next. So all others wait for the first.
-    pub fn write(&self, disk: &mut impl Device) -> Result<()> {
+    pub fn write(&self, disk: &mut impl Device<Block = B>) -> Result<()> {
         if self.begin() {
             let result = self.send(disk);
             self.end(result.is_ok());
@@ -68,7 +68,7 @@ impl Saving {
             .is_ok()
     }
 
-    pub(super) fn send(&self, disk: &mut impl Device) -> Result<()> {
+    pub(super) fn send(&self, disk: &mut impl Device<Block = B>) -> Result<()> {
         // A new root can commit fresh blocks directly. Only in-place writes
         // need a durable log to repair the old root after a cut.
         if self.needs_flush {

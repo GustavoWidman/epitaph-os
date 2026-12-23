@@ -86,12 +86,12 @@ impl Prefix {
     }
 }
 
-struct Scan<'a> {
-    disk: &'a mut dyn Device,
+struct Scan<'a, D> {
+    disk: &'a mut D,
     report: &'a mut Report,
 }
 
-impl Scan<'_> {
+impl<D: Device> Scan<'_, D> {
     fn read(&mut self, sector: u64, bytes: &mut [u8]) -> bool {
         if self.disk.read_sectors(sector, bytes).is_err() {
             self.report

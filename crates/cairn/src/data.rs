@@ -48,11 +48,11 @@ impl<'a> Extent<'a> {
     }
 
     /// What sets the blocks from `start` on free.
-    pub fn free(&self, start: usize) -> Change {
+    pub fn free(&self, start: usize) -> Item {
         self.free_part(start, self.count())
     }
 
-    fn free_part(&self, start: usize, end: usize) -> Change {
+    fn free_part(&self, start: usize, end: usize) -> Item {
         (
             Key(0, FREE, u64::from(self.block) + start as u64),
             Some(((end - start) as u32).to_le_bytes().to_vec()),
@@ -104,23 +104,58 @@ impl Write {
     }
 }
 
+/// Data to store.
+enum Source<'a, B> {
+    Bytes(&'a [u8]),
+    /// This many bytes of the blocks.
+    Blocks(&'a [B], usize),
+}
+
+impl<B> Clone for Source<'_, B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<B> Copy for Source<'_, B> {}
+
+impl<'a, B: Block> Source<'a, B> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Bytes(bytes) => bytes.len(),
+            Self::Blocks(_, len) => *len,
+        }
+    }
+
+    /// Bytes `start..end`, which are in one block.
+    fn part(&self, start: usize, end: usize) -> &'a [u8] {
+        match self {
+            Self::Bytes(bytes) => &bytes[start..end],
+            Self::Blocks(blocks, _) => {
+                let first = start / BLOCK * BLOCK;
+                &blocks[start / BLOCK].bytes()[start - first..end - first]
+            }
+        }
+    }
+}
+
 impl<D: Device> Volume<D> {
-    pub(super) fn cancel_allocations(&mut self, changes: &[Change]) -> Result<()> {
+    pub(super) fn cancel_allocations(&mut self, changes: &Changes<D::Block>) -> Result<()> {
         // One overwrite may have reserved runs in several extents.
         // None of these changes has reached the log or tree. But a device
         // may still be writing direct data, so nobody gets those blocks
         // before the flush of a checkpoint.
-        for (key, value) in changes {
-            let mut bytes = value.as_deref().unwrap_or_default();
-            match key.1 {
+        for change in &changes.0 {
+            let mut bytes = change.value.as_deref().unwrap_or_default();
+            match change.key.1 {
                 NEW => {
                     let e = Extent::parse(bytes)?;
                     self.space.retire(e.block, e.count() as u32)?;
                 }
                 LOGGED => {
                     let block = u32le(&mut bytes)?;
-                    self.space
-                        .release(block, bytes.len().div_ceil(BLOCK) as u32);
+                    let count = change.data.as_ref().map_or(0, |data| data.blocks.len());
+                    self.space.release(block, count as u32);
                 }
                 _ => {}
             }
@@ -128,17 +163,28 @@ impl<D: Device> Volume<D> {
         Ok(())
     }
 
-    /// Gives `data` blocks from the block `index` of a file on.
+    /// Copies `bytes` to blocks in memory.
+    pub(super) fn data(&mut self, bytes: &[u8]) -> Result<Data<D::Block>> {
+        let blocks = bytes.chunks(BLOCK).map(|bytes| self.disk.block(bytes));
+        Ok(Data {
+            blocks: blocks.collect::<Result<_>>()?,
+            len: bytes.len(),
+        })
+    }
+
+    /// Gives `blocks` a place each from the block `index` of a file on. The
+    /// file has the first `len` bytes of them, which end in the last.
     pub(super) fn allocate(
         &mut self,
         id: u64,
         mut index: usize,
-        mut data: &[u8],
+        mut blocks: &[D::Block],
+        mut len: usize,
         logged: bool,
-        changes: &mut Vec<Change>,
+        changes: &mut Changes<D::Block>,
     ) -> Result<()> {
-        while !data.is_empty() {
-            let want = data.len().min(RUN).div_ceil(BLOCK);
+        while !blocks.is_empty() {
+            let want = blocks.len().min(RUN / BLOCK);
             let (block, count) = match self.space.allocate(want as u32, self.keep) {
                 Ok(run) => run,
                 Err(err) => {
@@ -147,40 +193,38 @@ impl<D: Device> Volume<D> {
                 }
             };
             let count = count as usize;
-            let (bytes, rest) = data.split_at(data.len().min(count * BLOCK));
+            let (run, rest) = blocks.split_at(count);
+            let bytes = len.min(count * BLOCK);
             if logged {
-                let mut v = Vec::with_capacity(4 + count * BLOCK);
-                v.extend(block.to_le_bytes());
-                v.extend(bytes);
-                changes.push((Key(id, LOGGED, index as u64), Some(v)));
-            } else {
-                let mut padded;
-                let bytes = if bytes.len().is_multiple_of(BLOCK) {
-                    bytes
-                } else {
-                    padded = Vec::with_capacity(count * BLOCK);
-                    padded.extend(bytes);
-                    padded.resize(count * BLOCK, 0);
-                    &padded
+                let data = Data {
+                    blocks: run.to_vec(),
+                    len: bytes,
                 };
-                self.commit(|fs| fs.disk.write(block, bytes))?;
+                changes.push_data(
+                    Key(id, LOGGED, index as u64),
+                    block.to_le_bytes().to_vec(),
+                    data,
+                );
+            } else {
+                self.commit(|fs| fs.disk.write_blocks(block, run.to_vec()))?;
                 changes.push((
                     Key(id, NEW, index as u64),
-                    Some(self.descriptor(block, bytes)?),
+                    Some(self.descriptor(block, run)?),
                 ));
             }
             index += count;
-            data = rest;
+            blocks = rest;
+            len -= bytes;
         }
         Ok(())
     }
 
-    fn descriptor(&self, block: u32, data: &[u8]) -> Result<Vec<u8>> {
-        let mut v = Vec::with_capacity(EXTENT_HEADER + 4 * (data.len() / BLOCK));
+    fn descriptor(&self, block: u32, data: &[D::Block]) -> Result<Vec<u8>> {
+        let mut v = Vec::with_capacity(EXTENT_HEADER + 4 * data.len());
         v.extend(block.to_le_bytes());
         v.extend((self.next_generation()?).to_le_bytes());
-        for page in data.as_chunks::<BLOCK>().0 {
-            v.extend(crc(page).to_le_bytes());
+        for block in data {
+            v.extend(crc(block.bytes()).to_le_bytes());
         }
         Ok(v)
     }
@@ -382,14 +426,35 @@ impl<D: Device> Volume<D> {
         time: Option<i64>,
         is_promised: bool,
     ) -> Result<()> {
-        self.attempt(|fs| fs.store_part(id, offset, data, time, is_promised))
+        self.attempt(|fs| fs.store_part(id, offset, Source::Bytes(data), time, is_promised))
+    }
+
+    /// [`store`](Self::store) for data from the block `start` of a file on that
+    /// is in blocks of the device already, of which the file gets the first
+    /// `len` bytes. They end in the last block. Nothing is copied on the way to
+    /// the blocks of the file.
+    pub fn store_blocks(
+        &mut self,
+        id: u64,
+        start: usize,
+        blocks: &[D::Block],
+        len: usize,
+        time: Option<i64>,
+        is_promised: bool,
+    ) -> Result<()> {
+        if len.div_ceil(BLOCK) != blocks.len() {
+            return Err(Error::Invalid);
+        }
+        let offset = start.checked_mul(BLOCK).ok_or(Error::TooLarge)?;
+        let source = Source::Blocks(blocks, len);
+        self.attempt(|fs| fs.store_part(id, offset, source, time, is_promised))
     }
 
     fn store_part(
         &mut self,
         id: u64,
         offset: usize,
-        data: &[u8],
+        data: Source<'_, D::Block>,
         time: Option<i64>,
         is_promised: bool,
     ) -> Result<()> {
@@ -399,7 +464,7 @@ impl<D: Device> Volume<D> {
         if inode.kind != Kind::File {
             return Err(Error::Invalid);
         }
-        if data.is_empty() {
+        if data.len() == 0 {
             return Ok(());
         }
         let end = offset
@@ -411,7 +476,7 @@ impl<D: Device> Volume<D> {
             inode.mtime = time;
             inode.ctime = inode.ctime.max(time);
         }
-        let mut changes = Vec::new();
+        let mut changes = Changes::new();
         let inline = Key(id, INLINE, 0);
         let old = if size <= INLINE_LIMIT {
             let old = self.tree.get(inline)?.ok_or(Error::Corrupt)?;
@@ -431,7 +496,7 @@ impl<D: Device> Volume<D> {
                 true => self.reserve(Needs::ITEM)?,
             }
             v.truncate(inode.size);
-            v[offset..end].copy_from_slice(data);
+            v[offset..end].copy_from_slice(data.part(0, end - offset));
             changes.push((inline, Some(v)));
             changes.push(self.inode_change(id, inode)?);
             return self.record(changes);
@@ -472,58 +537,74 @@ impl<D: Device> Volume<D> {
             result => result?,
         }
 
-        let mut padded;
-        let buf = if offset.is_multiple_of(BLOCK) && end.is_multiple_of(BLOCK) {
-            data
-        } else {
-            padded = vec![0; (last - start) * BLOCK];
-            match &old {
-                Some(old) if start == 0 => padded[..BLOCK].copy_from_slice(old),
-                Some(_) => {}
-                None => {
-                    if !offset.is_multiple_of(BLOCK) {
-                        padded[..BLOCK].copy_from_slice(&self.page(id, start)?);
-                    }
-                    if !end.is_multiple_of(BLOCK) && end < size {
-                        padded[(last - start - 1) * BLOCK..]
-                            .copy_from_slice(&self.page(id, last - 1)?);
-                    }
+        let mut blocks = Vec::with_capacity(last - start);
+        for index in start..last {
+            let at = index * BLOCK;
+            // What the write has of the block.
+            let (low, high) = (offset.max(at), end.min(at + BLOCK));
+            let bytes = data.part(low - offset, high - offset);
+            let is_whole = low == at && (high == at + BLOCK || high >= size);
+            blocks.push(match (is_whole, &data) {
+                (true, Source::Blocks(blocks, _)) => blocks[index - start].clone(),
+                (true, Source::Bytes(_)) => self.disk.block(bytes)?,
+                (false, _) => {
+                    let mut block = match &old {
+                        Some(old) if index == 0 => old.clone(),
+                        Some(_) => vec![0; BLOCK],
+                        None => self.page(id, index)?,
+                    };
+                    block[low - at..high - at].copy_from_slice(bytes);
+                    self.disk.block(&block)?
                 }
-            }
-            padded[offset % BLOCK..][..data.len()].copy_from_slice(data);
-            &padded
-        };
+            });
+        }
         if let Some(old) = &old {
             changes.push((inline, None));
             if head {
-                self.allocate(id, 0, &old[..size], true, &mut changes)?;
+                let old = self.data(&old[..size])?;
+                self.allocate(id, 0, &old.blocks, old.len, true, &mut changes)?;
             }
         }
         // New blocks are filled up with zeros past the end of the file.
-        let used = if end >= size {
-            end - start * BLOCK
-        } else {
-            buf.len()
+        let used = match end >= size {
+            true => end - start * BLOCK,
+            false => (last - start) * BLOCK,
         };
         let mut index = start;
         while index < last {
-            let part = |count: usize| &buf[(index - start) * BLOCK..][..count * BLOCK];
-            let new = |count: usize| {
-                let at = (index - start) * BLOCK;
-                &buf[at..used.min(at + count * BLOCK)]
-            };
+            let at = index - start;
+            let part = |count: usize| &blocks[at..at + count];
+            let len = |count: usize| (used - at * BLOCK).min(count * BLOCK);
             let Some((key, e, pos)) = self.extent(id, index)? else {
                 let count = self.next_extent(id, index, last)? - index;
-                self.allocate(id, index, new(count), write.logged, &mut changes)?;
+                self.allocate(
+                    id,
+                    index,
+                    part(count),
+                    len(count),
+                    write.logged,
+                    &mut changes,
+                )?;
                 index += count;
                 continue;
             };
             let count = (last - index).min(e.count() - pos);
             if write.replaces(key.2 as usize, e.count()) {
                 self.unmap(id, index, index + count, &mut changes)?;
-                self.allocate(id, index, new(count), write.logged, &mut changes)?;
+                self.allocate(
+                    id,
+                    index,
+                    part(count),
+                    len(count),
+                    write.logged,
+                    &mut changes,
+                )?;
             } else {
-                changes.push((Key(id, PAGE, index as u64), Some(part(count).to_vec())));
+                let data = Data {
+                    blocks: part(count).to_vec(),
+                    len: count * BLOCK,
+                };
+                changes.push_data(Key(id, PAGE, index as u64), Vec::new(), data);
             }
             index += count;
         }
@@ -532,7 +613,13 @@ impl<D: Device> Volume<D> {
     }
 
     /// Takes the blocks `start..end` out of a file.
-    fn unmap(&self, id: u64, start: usize, end: usize, changes: &mut Vec<Change>) -> Result<()> {
+    fn unmap(
+        &self,
+        id: u64,
+        start: usize,
+        end: usize,
+        changes: &mut Changes<D::Block>,
+    ) -> Result<()> {
         if start >= end {
             return Ok(());
         }
@@ -627,7 +714,7 @@ impl<D: Device> Volume<D> {
                 return Ok(());
             }
             fs.reserve(Needs::REMOVAL)?;
-            fs.record(vec![(item, None)])
+            fs.record([(item, None)].into())
         });
         self.failed |= given_up.is_err();
     }
@@ -648,7 +735,7 @@ impl<D: Device> Volume<D> {
     pub(super) fn resize(&mut self, id: u64, size: usize, goal: Option<usize>) -> Result<()> {
         let mut inode = self.inode(id)?;
         let old = inode.size;
-        let mut changes = Vec::new();
+        let mut changes = Changes::new();
         let truncation = Key(0, ORPHAN, id);
         if inode.links != 0 {
             match goal {
@@ -683,9 +770,8 @@ impl<D: Device> Volume<D> {
             let mut bytes = vec![0; old];
             self.copy(id, 0, &mut bytes)?;
             changes.push((inline, None));
-            if old != 0 {
-                self.allocate(id, 0, &bytes, true, &mut changes)?;
-            }
+            let data = self.data(&bytes)?;
+            self.allocate(id, 0, &data.blocks, data.len, true, &mut changes)?;
         } else if size < old {
             let keep = size.div_ceil(BLOCK);
             let part = !size.is_multiple_of(BLOCK);
@@ -705,7 +791,8 @@ impl<D: Device> Volume<D> {
             if part && self.extent(id, keep - 1)?.is_some() {
                 let mut page = self.page(id, keep - 1)?;
                 page[size % BLOCK..].fill(0);
-                changes.push((Key(id, PAGE, keep as u64 - 1), Some(page)));
+                let data = self.data(&page)?;
+                changes.push_data(Key(id, PAGE, keep as u64 - 1), Vec::new(), data);
             }
         } else {
             self.reserve(Needs::IN_PLACE)?;
@@ -802,7 +889,7 @@ impl<D: Device> Volume<D> {
                 }
             }
         }
-        let mut changes = Vec::new();
+        let mut changes = Changes::new();
         self.unmap(id, start, stop, &mut changes)?;
         // They go after the cut in the record, which copies the checksums of
         // what it leaves of an extent.
@@ -811,10 +898,11 @@ impl<D: Device> Volume<D> {
             if self.extent(id, index)?.is_some() {
                 let mut page = self.page(id, index)?;
                 page[from % BLOCK..][..to - from].fill(0);
-                changes.push((Key(id, PAGE, index as u64), Some(page)));
+                let data = self.data(&page)?;
+                changes.push_data(Key(id, PAGE, index as u64), Vec::new(), data);
             }
         }
-        if !changes.is_empty() {
+        if !changes.0.is_empty() {
             inode.mtime = self.now;
             inode.ctime = self.now;
             changes.push(self.inode_change(id, inode)?);
@@ -831,26 +919,45 @@ impl<D: Device> Volume<D> {
         Ok(e.check(&buf))
     }
 
-    pub(super) fn apply(&mut self, changes: Vec<Change>, replay: bool) -> Result<()> {
-        for (mut key, value) in changes {
+    /// Has `data` in memory for the blocks from `block` on. It goes there once
+    /// the record `after` is durable.
+    fn keep_blocks(&mut self, block: u32, data: Vec<D::Block>, after: u64) {
+        for (block, data) in (block..).zip(data) {
+            self.pages.insert(block, data, after);
+        }
+    }
+
+    pub(super) fn apply(&mut self, changes: Changes<D::Block>, replay: bool) -> Result<()> {
+        for change in changes.0 {
+            let Change {
+                mut key,
+                value,
+                data,
+            } = change;
             if !replay {
-                self.pending.item(key, value.as_deref());
+                match &data {
+                    Some(data) => {
+                        self.pending
+                            .data(key, value.as_deref().unwrap_or_default(), data)
+                    }
+                    None => self.pending.item(key, value.as_deref()),
+                }
             }
             match key.1 {
                 LOGGED => {
-                    let data = value.ok_or(Error::Corrupt)?;
-                    let mut bytes = data.as_slice();
-                    let block = u32le(&mut bytes)?;
-                    if bytes.is_empty() || bytes.len() > RUN {
+                    let data = data.ok_or(Error::Corrupt)?;
+                    let block = u32le(&mut value.as_deref().ok_or(Error::Corrupt)?)?;
+                    let count = data.blocks.len();
+                    if count == 0 || count > RUN / BLOCK {
                         return Err(Error::Corrupt);
                     }
-                    let count = bytes.len().div_ceil(BLOCK);
                     self.given = self.given.wrapping_add(count as u64);
                     if replay {
                         self.space.claim(block, count as u32)?;
                     }
-                    let run = self.cache_run(block, data, 4, 0, replay);
-                    let v = self.descriptor(block, &run[4..])?;
+                    let v = self.descriptor(block, &data.blocks)?;
+                    // No durable root knows the blocks.
+                    self.keep_blocks(block, data.blocks, 0);
                     key.1 = EXTENT;
                     self.tree.set(key, Some(&v))?;
                     continue;
@@ -873,20 +980,20 @@ impl<D: Device> Volume<D> {
                     continue;
                 }
                 PAGE => {
-                    let data = value.ok_or(Error::Corrupt)?;
+                    let data = data.ok_or(Error::Corrupt)?;
                     let (key, e, pos) =
                         self.extent(key.0, key.2 as usize)?.ok_or(Error::Corrupt)?;
-                    let (pages, tail) = data.as_chunks::<BLOCK>();
-                    if pages.is_empty() || !tail.is_empty() || pos + pages.len() > e.count() {
+                    let count = data.blocks.len();
+                    if count == 0 || data.len != count * BLOCK || pos + count > e.count() {
                         return Err(Error::Corrupt);
                     }
                     let block = e.block + pos as u32;
                     let v = self.tree.edit(key)?;
-                    for (i, page) in pages.iter().enumerate() {
+                    for (i, block) in data.blocks.iter().enumerate() {
                         let at = EXTENT_HEADER + 4 * (pos + i);
-                        v[at..at + 4].copy_from_slice(&crc(page).to_le_bytes());
+                        v[at..at + 4].copy_from_slice(&crc(block.bytes()).to_le_bytes());
                     }
-                    self.cache_run(block, data, 0, self.next_generation()?, replay);
+                    self.keep_blocks(block, data.blocks, self.next_generation()?);
                     continue;
                 }
                 INODE => self.next = self.next.max(key.0.checked_add(1).ok_or(Error::Corrupt)?),

@@ -10,6 +10,8 @@ use std::{
 struct Image(File, u32);
 
 impl Device for Image {
+    type Block = cairn_device::HeapBlock;
+
     fn blocks(&self) -> u32 {
         self.1
     }

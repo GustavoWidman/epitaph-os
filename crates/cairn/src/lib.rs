@@ -63,7 +63,7 @@ const PIECE: usize = 1 << 20;
 const ANY_MAGIC: &[u8] = b"CAIRN";
 const MAGIC: &[u8; 8] = b"CAIRN006";
 
-pub use cairn_device::{Absent, Device, Error, Result};
+pub use cairn_device::{Absent, Block, Device, Error, HeapBlock, Result};
 
 /// The CRC-32C of what has the CRC-32C `sum` with `bytes` after it. The
 /// host library finds the CPU's instructions by itself, the kernel's waits
@@ -106,21 +106,84 @@ const NEW: u8 = 8;
 const FREE: u8 = 9;
 const PAGE: u8 = 10;
 const LOGGED: u8 = 11;
-type Change = (Key, Option<Vec<u8>>);
+/// An item and what it becomes, or `None` if it goes.
+type Item = (Key, Option<Vec<u8>>);
 
-// Keep data in the page cache until a barrier needs a contiguous record.
-// A checkpoint can commit fresh allocations without assembling that record.
-#[derive(Default)]
-struct Pending {
+/// Data for blocks that follow each other.
+struct Data<B> {
+    blocks: Vec<B>,
+    /// How many bytes of them, all but a part of the last. Zeros follow.
+    len: usize,
+}
+
+struct Change<B> {
+    key: Key,
+    value: Option<Vec<u8>>,
+    /// What comes after the value in a record.
+    data: Option<Data<B>>,
+}
+
+struct Changes<B>(Vec<Change<B>>);
+
+impl<B> Changes<B> {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn push(&mut self, (key, value): Item) {
+        self.0.push(Change {
+            key,
+            value,
+            data: None,
+        });
+    }
+
+    fn push_data(&mut self, key: Key, value: Vec<u8>, data: Data<B>) {
+        self.0.push(Change {
+            key,
+            value: Some(value),
+            data: Some(data),
+        });
+    }
+
+    fn extend(&mut self, items: impl IntoIterator<Item = Item>) {
+        items.into_iter().for_each(|item| self.push(item));
+    }
+}
+
+impl<B, const N: usize> From<[Item; N]> for Changes<B> {
+    fn from(items: [Item; N]) -> Self {
+        let mut changes = Self::new();
+        changes.extend(items);
+        changes
+    }
+}
+
+/// What the next record gets. Data stays where it is until a barrier needs
+/// the record. A checkpoint can commit fresh allocations without one.
+struct Pending<B> {
     items: Vec<u8>,
-    runs: Vec<(usize, Arc<Vec<u8>>, usize)>,
+    /// Blocks with the number of bytes that the record has of each, and where
+    /// in `items` they come.
+    blocks: Vec<(usize, B, usize)>,
     data_len: usize,
     // Where the inodes of the record are. A later version takes the place of
     // an earlier one: of a record only its end matters.
     inodes: BTreeMap<u64, usize>,
 }
 
-impl Pending {
+impl<B> Default for Pending<B> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            blocks: Vec::new(),
+            data_len: 0,
+            inodes: BTreeMap::new(),
+        }
+    }
+}
+
+impl<B: Block> Pending<B> {
     fn item(&mut self, key: Key, value: Option<&[u8]>) {
         if key.1 == INODE {
             match (value, self.inodes.get(&key.0)) {
@@ -140,78 +203,72 @@ impl Pending {
         key.encode(&mut self.items);
         self.items
             .extend(value.map_or(u32::MAX, |v| v.len() as u32).to_le_bytes());
-        if !matches!(key.1, PAGE | LOGGED) {
-            if let Some(v) = value {
-                self.items.extend(v);
-            }
-        }
+        self.items.extend(value.unwrap_or_default());
     }
 
-    fn data(&mut self, run: Arc<Vec<u8>>, len: usize) {
-        self.runs.push((self.items.len(), run, len));
-        self.data_len += len;
+    /// An item with `value` and the bytes of `data` after it.
+    fn data(&mut self, key: Key, value: &[u8], data: &Data<B>) {
+        key.encode(&mut self.items);
+        let len = value.len() + data.len;
+        self.items.extend((len as u32).to_le_bytes());
+        self.items.extend(value);
+        for (index, block) in data.blocks.iter().enumerate() {
+            let len = (data.len - index * BLOCK).min(BLOCK);
+            self.blocks.push((self.items.len(), block.clone(), len));
+        }
+        self.data_len += data.len;
     }
 
     fn size(&self) -> usize {
         RECORD_OVERHEAD + self.items.len() + self.data_len
     }
 
-    fn encode(&self, mut put: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    /// Adds the slices to `parts` that make its part of the record.
+    fn encode<'a>(&'a self, parts: &mut Vec<&'a [u8]>) {
         let mut start = 0;
-        for (at, data, len) in &self.runs {
-            put(&self.items[start..*at])?;
-            put(&data[..*len])?;
+        for (at, block, len) in &self.blocks {
+            if start != *at {
+                parts.push(&self.items[start..*at]);
+            }
+            parts.push(&block.bytes()[..*len]);
             start = *at;
         }
-        put(&self.items[start..])
+        parts.push(&self.items[start..]);
     }
 
     fn clear(&mut self) {
         self.items.clear();
-        self.runs.clear();
+        self.blocks.clear();
         self.data_len = 0;
         self.inodes.clear();
     }
 }
 
-/// Where a record goes: to the log from an offset of the ring on, a piece
-/// at a time.
-struct Output<'a, D> {
-    disk: &'a mut D,
-    at: u32,
-    sum: u32,
-    piece: &'a mut Vec<u8>,
-}
-
-impl<D: Device> Output<'_, D> {
-    fn put(&mut self, mut bytes: &[u8]) -> Result<()> {
-        self.sum = crc_on(self.sum, bytes);
-        while !bytes.is_empty() {
-            let room = PIECE - self.piece.len();
-            let (part, rest) = bytes.split_at(bytes.len().min(room));
-            self.piece.extend_from_slice(part);
-            bytes = rest;
-            if self.piece.len() == PIECE {
-                self.send()?;
+/// Writes `parts`, which are whole sectors together, to the log from the
+/// offset `at` of the ring on.
+fn write_ring(disk: &mut impl Device, mut at: u32, parts: &[&[u8]]) -> Result<()> {
+    let room = |at: u32| PIECE.min((LOG - at) as usize * SECTOR);
+    let mut piece = Vec::with_capacity(parts.len());
+    let mut left = room(at);
+    for part in parts {
+        let mut part = *part;
+        while !part.is_empty() {
+            let (first, rest) = part.split_at(part.len().min(left));
+            piece.push(first);
+            left -= first.len();
+            part = rest;
+            if left == 0 {
+                disk.write_parts(LOG_START + u64::from(at), &piece)?;
+                piece.clear();
+                at = (at + (room(at) / SECTOR) as u32) % LOG;
+                left = room(at);
             }
         }
-        Ok(())
     }
-
-    fn send(&mut self) -> Result<()> {
-        let len = self.piece.len().next_multiple_of(SECTOR);
-        self.piece.resize(len, 0);
-        let sectors = (len / SECTOR) as u32;
-        let split = (LOG - self.at).min(sectors) as usize * SECTOR;
-        for (at, part) in [(self.at, &self.piece[..split]), (0, &self.piece[split..])] {
-            if !part.is_empty() {
-                self.disk.write_sectors(LOG_START + u64::from(at), part)?;
-            }
-        }
-        self.at = (self.at + sectors) % LOG;
-        self.piece.clear();
-        Ok(())
+    if !piece.is_empty() {
+        disk.write_parts(LOG_START + u64::from(at), &piece)?;
     }
+    Ok(())
 }
 
 struct Super {
@@ -315,24 +372,6 @@ pub struct Usage {
     /// What of that new data can have. The rest is for the nodes that a
     /// checkpoint writes and for emptying a full volume.
     pub available: usize,
-}
-
-fn changes(mut body: &[u8]) -> Result<Vec<Change>> {
-    let mut changes = Vec::new();
-    while !body.is_empty() {
-        let key = Key::decode(&mut body)?;
-        let n = u32le(&mut body)?;
-        let value = if n == u32::MAX {
-            None
-        } else {
-            Some(take(&mut body, n as usize)?.to_vec())
-        };
-        if !(INODE..=LOGGED).contains(&key.1) {
-            return Err(Error::Corrupt);
-        }
-        changes.push((key, value));
-    }
-    Ok(changes)
 }
 
 /// Data that somebody holds in memory for files and stores later, all of it
@@ -511,13 +550,13 @@ impl Needs {
     }
 }
 
-pub struct Volume<D> {
+pub struct Volume<D: Device> {
     disk: D,
     tree: Tree,
     space: Space,
-    pages: Pages,
+    pages: Pages<D::Block>,
     /// The checkpoint under way.
-    saving: Option<Arc<Saving>>,
+    saving: Option<Arc<Saving<D::Block>>>,
     /// The superblock that is known to be durable, or will be with the next
     /// flush. The other one is written first.
     slot: u32,
@@ -532,8 +571,7 @@ pub struct Volume<D> {
     head: u32,
     used: u32,
     chain: u32,
-    pending: Pending,
-    buffer: Vec<u8>,
+    pending: Pending<D::Block>,
     failed: bool,
     // Places for nodes that the change under way leaves free.
     keep: u32,
@@ -577,7 +615,6 @@ impl<D: Device> Volume<D> {
             used: 0,
             chain: 0,
             pending: Pending::default(),
-            buffer: Vec::new(),
             failed: false,
             keep: 0,
             given: 0,
@@ -645,9 +682,13 @@ impl<D: Device> Volume<D> {
     /// Bytes that stay in memory until the next checkpoint, or the end of the
     /// one under way.
     pub fn held(&self) -> usize {
+        self.held_data() + self.pending.items.len() + self.memory() - self.clean()
+    }
+
+    /// What of that is data in blocks of the device.
+    pub fn held_data(&self) -> usize {
         let saving = self.saving.as_ref().map_or(0, |saving| saving.pages.len());
-        (self.pages.len() + saving) * BLOCK + self.pending.items.len() + self.memory()
-            - self.clean()
+        (self.pages.len() + saving) * BLOCK
     }
 
     /// A count that grows with each block a file gets and shrinks with each
@@ -969,14 +1010,15 @@ impl<D: Device> Volume<D> {
 
     // A record starts at a sector boundary. Several changes can share the
     // record up to a durability barrier. Never rewrite a flushed tail sector.
-    fn record(&mut self, changes: Vec<Change>) -> Result<()> {
+    fn record(&mut self, changes: Changes<D::Block>) -> Result<()> {
         if let Err(err) = self.tree.need_for(&changes) {
             // Nobody takes blocks before the leaves are there. If one does,
             // they come back.
             #[cfg(test)]
             assert!(!changes
+                .0
                 .iter()
-                .any(|(key, _)| [NEW, LOGGED].contains(&key.1)));
+                .any(|change| [NEW, LOGGED].contains(&change.key.1)));
             self.cancel_allocations(&changes)?;
             return Err(err);
         }
@@ -1004,25 +1046,50 @@ impl<D: Device> Volume<D> {
             return Err(Error::Full);
         }
         let generation = self.next_generation()?;
-        let mut output = Output {
-            disk: &mut self.disk,
-            at: (self.head + self.used) % LOG,
-            sum: 0,
-            piece: &mut self.buffer,
-        };
-        output.put(&(size as u32).to_le_bytes())?;
-        output.put(&generation.to_le_bytes())?;
-        output.put(&self.chain.to_le_bytes())?;
-        self.pending.encode(|bytes| output.put(bytes))?;
-        self.chain = output.sum;
-        output.put(&self.chain.to_le_bytes())?;
-        if !output.piece.is_empty() {
-            output.send()?;
-        }
+        let mut header = [0; RECORD_HEADER];
+        header[..4].copy_from_slice(&(size as u32).to_le_bytes());
+        header[4..12].copy_from_slice(&generation.to_le_bytes());
+        header[12..].copy_from_slice(&self.chain.to_le_bytes());
+        let mut parts = Vec::with_capacity(2 * self.pending.blocks.len() + 4);
+        parts.push(&header[..]);
+        self.pending.encode(&mut parts);
+        let sum = parts.iter().fold(0, |sum, part| crc_on(sum, part));
+        let bytes = sum.to_le_bytes();
+        parts.push(&bytes);
+        parts.push(&[0; SECTOR][..size.next_multiple_of(SECTOR) - size]);
+        write_ring(&mut self.disk, (self.head + self.used) % LOG, &parts)?;
+        self.chain = sum;
         self.pending.clear();
         self.generation += 1;
         self.used += sectors;
         Ok(())
+    }
+
+    /// The changes that the record has whose items are `body`.
+    fn changes(&mut self, mut body: &[u8]) -> Result<Changes<D::Block>> {
+        let mut changes = Changes::new();
+        while !body.is_empty() {
+            let key = Key::decode(&mut body)?;
+            if !(INODE..=LOGGED).contains(&key.1) {
+                return Err(Error::Corrupt);
+            }
+            let n = u32le(&mut body)?;
+            if n == u32::MAX {
+                changes.push((key, None));
+                continue;
+            }
+            let mut data = take(&mut body, n as usize)?;
+            let value = match key.1 {
+                PAGE => &[],
+                LOGGED => take(&mut data, 4)?,
+                _ => core::mem::take(&mut data),
+            };
+            match key.1 {
+                PAGE | LOGGED => changes.push_data(key, value.to_vec(), self.data(data)?),
+                _ => changes.push((key, Some(value.to_vec()))),
+            }
+        }
+        Ok(changes)
     }
 
     fn replay(&mut self) -> Result<()> {
@@ -1054,8 +1121,8 @@ impl<D: Device> Volume<D> {
             if sum != u32le(&mut &record[size - 4..])? {
                 break;
             }
-            let changes = changes(&record[RECORD_HEADER..size - 4])?;
-            for (key, value) in &changes {
+            let changes = self.changes(&record[RECORD_HEADER..size - 4])?;
+            for Change { key, value, .. } in &changes.0 {
                 if key.1 == NEW && !self.valid_data(value.as_deref().ok_or(Error::Corrupt)?)? {
                     return Ok(());
                 }
@@ -1086,26 +1153,6 @@ impl<D: Device> Volume<D> {
             fs.write_log()?;
             fs.disk.flush()
         })
-    }
-
-    /// Keeps `data` from `start` on for the blocks from `block` on. It goes
-    /// there once the record `after` is durable.
-    fn cache_run(
-        &mut self,
-        block: u32,
-        mut data: Vec<u8>,
-        start: usize,
-        after: u64,
-        replay: bool,
-    ) -> Arc<Vec<u8>> {
-        let len = data.len();
-        data.resize(start + (len - start).next_multiple_of(BLOCK), 0);
-        let run = Arc::new(data);
-        if !replay {
-            self.pending.data(run.clone(), len);
-        }
-        self.pages.insert(block, &run, start, after);
-        run
     }
 
     /// Bytes that the next checkpoint has to send to blocks of files.
@@ -1170,7 +1217,7 @@ impl<D: Device> Volume<D> {
     /// Until then no blocks come back, and nobody should call
     /// [`log`](Self::log) or [`fsync`](Self::fsync): what needs either ends the
     /// checkpoint first and waits for the device with the volume.
-    pub fn begin_checkpoint(&mut self) -> Result<Arc<Saving>> {
+    pub fn begin_checkpoint(&mut self) -> Result<Arc<Saving<D::Block>>> {
         self.writable()?;
         self.finish_checkpoint()?;
         self.tree.tidy();
@@ -1192,9 +1239,9 @@ impl<D: Device> Volume<D> {
 
     /// Goes on from the new root once [`Saving::write`] is over. If the volume
     /// did so before, as a change needed it, this does nothing.
-    pub fn end_checkpoint(&mut self, saving: &Arc<Saving>) -> Result<()> {
+    pub fn end_checkpoint(&mut self, saving: &Arc<Saving<D::Block>>) -> Result<()> {
         self.writable()?;
-        let is_mine = |mine: &mut Arc<Saving>| Arc::ptr_eq(mine, saving);
+        let is_mine = |mine: &mut Arc<Saving<D::Block>>| Arc::ptr_eq(mine, saving);
         let Some(saving) = self.saving.take_if(is_mine) else {
             return Ok(());
         };
@@ -1212,7 +1259,7 @@ impl<D: Device> Volume<D> {
         })
     }
 
-    fn save(&mut self) -> Result<Arc<Saving>> {
+    fn save(&mut self) -> Result<Arc<Saving<D::Block>>> {
         // The new nodes may need what a trim has.
         if self.space.places() < self.nodes(&Needs::IN_PLACE) {
             self.settle_discards();

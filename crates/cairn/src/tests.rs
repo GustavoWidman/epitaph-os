@@ -18,6 +18,8 @@ struct Disk {
     unreadable: Option<u32>,
 }
 impl Device for Disk {
+    type Block = HeapBlock;
+
     fn blocks(&self) -> u32 {
         self.capacity.unwrap_or(BASE + 32768)
     }
@@ -410,6 +412,8 @@ impl Power {
 }
 
 impl Device for Power {
+    type Block = HeapBlock;
+
     fn blocks(&self) -> u32 {
         self.recovered.disk.blocks()
     }
@@ -783,9 +787,10 @@ fn blocks_of_a_cancelled_write_wait_for_a_checkpoint() -> Result<()> {
         ..Disk::default()
     })?;
     let free = fs.space.free();
-    let mut changes = Vec::new();
+    let mut changes = Changes::new();
     // No `reserve` before it, so it runs out of blocks halfway.
-    let full = fs.allocate(ROOT, 0, &vec![7; 512 * BLOCK], false, &mut changes);
+    let data = fs.data(&vec![7; 512 * BLOCK])?;
+    let full = fs.allocate(ROOT, 0, &data.blocks, data.len, false, &mut changes);
     assert_eq!(full, Err(Error::Full));
     assert!(!fs.disk.writes.is_empty());
     assert_eq!((fs.space.free(), fs.space.unused()), (0, free));

@@ -139,6 +139,8 @@ impl Sectors {
 }
 
 impl Device for Sectors {
+    type Block = cairn::HeapBlock;
+
     fn blocks(&self) -> u32 {
         LOG_BLOCKS + DATA_BLOCKS
     }

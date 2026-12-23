@@ -8,47 +8,45 @@
 
 use super::*;
 
-struct Page {
-    /// One run of blocks that came together, and where the page is in it.
-    /// Each page has it, so that a later write can replace a part of a run.
-    run: Arc<Vec<u8>>,
-    at: usize,
+struct Page<B> {
+    data: B,
     /// The record that has to be durable before the data goes to its block,
     /// or zero.
     after: u64,
     sent: bool,
 }
 
-impl Page {
+impl<B> Page<B> {
     fn may_go(&self, durable: u64) -> bool {
         !self.sent && self.after <= durable
     }
-
-    fn data(&self) -> &[u8] {
-        &self.run[self.at..self.at + BLOCK]
-    }
 }
 
-#[derive(Default)]
-pub(super) struct Pages {
-    pages: BTreeMap<u32, Page>,
+pub(super) struct Pages<B> {
+    pages: BTreeMap<u32, Page<B>>,
     /// How many are still to be sent.
     waiting: usize,
 }
 
-impl Pages {
-    /// Has the pages of `run` from `start` on for the blocks from `block` on.
-    pub fn insert(&mut self, block: u32, run: &Arc<Vec<u8>>, start: usize, after: u64) {
-        for (i, at) in (start..run.len()).step_by(BLOCK).enumerate() {
-            let page = Page {
-                run: run.clone(),
-                at,
-                after,
-                sent: false,
-            };
-            let old = self.pages.insert(block + i as u32, page);
-            self.waiting += usize::from(old.is_none_or(|old| old.sent));
+impl<B> Default for Pages<B> {
+    fn default() -> Self {
+        Self {
+            pages: BTreeMap::new(),
+            waiting: 0,
         }
+    }
+}
+
+impl<B: Block> Pages<B> {
+    /// Has `data` for `block`.
+    pub fn insert(&mut self, block: u32, data: B, after: u64) {
+        let page = Page {
+            data,
+            after,
+            sent: false,
+        };
+        let old = self.pages.insert(block, page);
+        self.waiting += usize::from(old.is_none_or(|old| old.sent));
     }
 
     pub fn remove(&mut self, blocks: core::ops::Range<u32>) {
@@ -64,7 +62,7 @@ impl Pages {
     }
 
     pub fn get(&self, block: u32) -> Option<&[u8]> {
-        self.pages.get(&block).map(Page::data)
+        self.pages.get(&block).map(|page| page.data.bytes())
     }
 
     pub fn len(&self) -> usize {
@@ -94,12 +92,12 @@ impl Pages {
     /// the flush after the first write.
     pub fn send(
         &mut self,
-        disk: &mut impl Device,
+        disk: &mut impl Device<Block = B>,
         durable: u64,
         from: u32,
         most: usize,
     ) -> Result<Option<u32>> {
-        let may_go = |page: &Page| page.may_go(durable);
+        let may_go = |page: &Page<B>| page.may_go(durable);
         let next = self.write_some(disk, from, most, may_go)?;
         for (_, page) in self
             .pages
@@ -115,51 +113,36 @@ impl Pages {
     }
 
     /// Writes all that is still to be sent, for a root that has it.
-    pub fn write(&self, disk: &mut impl Device) -> Result<()> {
+    pub fn write(&self, disk: &mut impl Device<Block = B>) -> Result<()> {
         self.write_some(disk, 0, usize::MAX, |page| !page.sent)?;
         Ok(())
     }
 
     /// Writes the pages that `goes` says from the block `from` on, up to
-    /// `most` bytes, and returns the block of the next one.
+    /// `most` bytes, and returns the block of the next one. Neighbours go
+    /// together.
     fn write_some(
         &self,
-        disk: &mut impl Device,
+        disk: &mut impl Device<Block = B>,
         from: u32,
         most: usize,
-        goes: impl Fn(&Page) -> bool,
+        goes: impl Fn(&Page<B>) -> bool,
     ) -> Result<Option<u32>> {
         let mut sent = 0;
-        let mut merged = Vec::new();
         let mut pages = self
             .pages
             .range(from..)
             .filter(|(_, page)| goes(page))
             .peekable();
         while let Some((&block, first)) = pages.next_if(|_| sent < most) {
-            let mut end = first.at + BLOCK;
             let mut next = block + 1;
-            merged.clear();
+            let mut run = vec![first.data.clone()];
             let last = block + (PIECE / BLOCK) as u32;
             while let Some((_, other)) = pages.next_if(|(&b, _)| b == next && b < last) {
                 next += 1;
-                if merged.is_empty() && Arc::ptr_eq(&first.run, &other.run) && other.at == end {
-                    end += BLOCK;
-                } else {
-                    if merged.is_empty() {
-                        merged.extend_from_slice(&first.run[first.at..end]);
-                    }
-                    merged.extend_from_slice(other.data());
-                }
+                run.push(other.data.clone());
             }
-            disk.write(
-                block,
-                if merged.is_empty() {
-                    &first.run[first.at..end]
-                } else {
-                    &merged
-                },
-            )?;
+            disk.write_blocks(block, run)?;
             sent += (next - block) as usize * BLOCK;
         }
         Ok(pages.peek().map(|(&block, _)| block))

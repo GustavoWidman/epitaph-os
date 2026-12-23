@@ -1,8 +1,8 @@
 //! The disk under a volume, as the `cairn` crate uses one.
 //!
 //! The crate says where the order of writes matters by flushes only. So a
-//! write goes to the disk from pages of its own and nobody waits for it, and
-//! a flush waits for all writes before it first. A write or flush that fails
+//! write goes to the disk from pages that nobody changes any more, nobody
+//! waits for it, and a flush waits for all writes before it first. A write or flush that fails
 //! makes everything after it fail: only a fresh mount can tell what the disk
 //! has.
 
@@ -19,10 +19,13 @@ use vfs::{Page, PAGE_SIZE};
 use crate::{
     block::{cache, Batch, BlockDevice, Completion, Op},
     log,
-    mm::{self, Row},
+    mm::{self, contents, Row},
     sched::WaitQueue,
     sync::SpinLock,
 };
+
+const SECTORS_PER_BLOCK: u64 = (cairn::BLOCK / SECTOR) as u64;
+const _: () = assert!(cairn::BLOCK == PAGE_SIZE);
 
 /// The most that goes to the disk in one batch.
 const PIECE: usize = 1 << 20;
@@ -35,6 +38,30 @@ const MOST_UNDER_WAY: usize = 32 << 20;
 /// How many while data goes to the places it has, in many small writes. A
 /// flush waits for all of them, and a slow disk does some hundred a second.
 const SCATTERED_UNDER_WAY: usize = 1 << 20;
+
+/// A page with a block of data. The volume holds it until its place on the
+/// disk has the data, which comes from this very page.
+#[derive(Clone)]
+pub(super) struct Block(Arc<Page>);
+
+impl Block {
+    fn with(page: Arc<Page>, data: &[u8]) -> Block {
+        cache::store(&page, 0, data);
+        contents::fill(&page, data.len()..PAGE_SIZE, |rest| rest.fill(0));
+        Block(page)
+    }
+}
+
+impl cairn::Block for Block {
+    fn bytes(&self) -> &[u8] {
+        contents::bytes(&self.0, 0..PAGE_SIZE)
+    }
+
+    fn copy(data: &[u8]) -> cairn::Result<Block> {
+        let page = Page::uninit().map_err(|_| Error::Io)?;
+        Ok(Block::with(Arc::new(page), data))
+    }
+}
 
 /// A write whose pages have to stay until the disk has them.
 struct Write {
@@ -226,19 +253,22 @@ impl Writes {
         Ok(Arc::new(page))
     }
 
-    /// Sends `data`, of whole sectors, to the disk from `sector` on. When
-    /// memory is short, a part goes out first and gives its pages to the
-    /// next.
-    fn send(&self, sector: u64, data: &[u8]) -> Result<(), Errno> {
-        let count = data.len().div_ceil(PAGE_SIZE) as u64;
+    /// Sends `parts`, whole sectors together, to the disk from `sector` on.
+    /// When memory is short, some of it goes out first and gives its pages to
+    /// the next.
+    fn send(&self, sector: u64, parts: &[&[u8]]) -> Result<(), Errno> {
+        let len: usize = parts.iter().map(|part| part.len()).sum();
+        let count = len.div_ceil(PAGE_SIZE) as u64;
+        let mut parts = parts.iter();
+        let mut part: &[u8] = &[];
         let mut row = Row::default();
         let mut batch = Batch::new(&self.device);
         let mut pages = Vec::with_capacity(count as usize);
         // Where the pages of the batch start.
         let mut start = sector;
-        for (index, bytes) in data.chunks(PAGE_SIZE).enumerate() {
-            let at = sector + (index * (PAGE_SIZE / SECTOR)) as u64;
-            let page = match row.page(index as u64, count) {
+        for index in 0..count {
+            let at = sector + index * (PAGE_SIZE / SECTOR) as u64;
+            let page = match row.page(index, count) {
                 Ok(page) => Arc::new(page),
                 Err(_) => {
                     if !pages.is_empty() {
@@ -246,14 +276,24 @@ impl Writes {
                         self.submit(part, start..at, core::mem::take(&mut pages));
                         start = at;
                     }
-                    self.page(&mut row, index as u64, count)?
+                    self.page(&mut row, index, count)?
                 }
             };
-            cache::store(&page, 0, bytes);
-            batch.page(Op::Write, at, &page, 0, bytes.len())?;
+            let size = PAGE_SIZE.min(len - index as usize * PAGE_SIZE);
+            let mut done = 0;
+            while done < size {
+                if part.is_empty() {
+                    part = parts.next().expect("they have `len` bytes");
+                }
+                let (bytes, rest) = part.split_at(part.len().min(size - done));
+                cache::store(&page, done, bytes);
+                done += bytes.len();
+                part = rest;
+            }
+            batch.page(Op::Write, at, &page, 0, size)?;
             pages.push(page);
         }
-        let end = sector + (data.len() / SECTOR) as u64;
+        let end = sector + (len / SECTOR) as u64;
         self.submit(batch, start..end, pages);
         Ok(())
     }
@@ -312,7 +352,17 @@ impl Disk {
     }
 }
 
+impl Disk {
+    /// Waits while too much is under way, and fails if a write did before.
+    fn before_write(&self) -> cairn::Result<()> {
+        self.0.wait_below(MOST_UNDER_WAY);
+        self.0.result().map_err(|_| Error::Io)
+    }
+}
+
 impl Device for Disk {
+    type Block = Block;
+
     fn blocks(&self) -> u32 {
         u32::try_from(self.0.device.bytes() / cairn::BLOCK as u64).unwrap_or(u32::MAX)
     }
@@ -329,7 +379,7 @@ impl Device for Disk {
     fn read_each(&mut self, places: &mut [(u32, &mut [u8])]) -> cairn::Result<()> {
         let most = places.iter().map(|(_, data)| data.len()).max();
         for places in places.chunks_mut(PIECE / most.unwrap_or(PIECE).clamp(1, PIECE)) {
-            let sector = |block: u32| u64::from(block) * (cairn::BLOCK / SECTOR) as u64;
+            let sector = |block: u32| u64::from(block) * SECTORS_PER_BLOCK;
             let mut places: Vec<_> = places
                 .iter_mut()
                 .map(|(block, data)| (sector(*block), &mut **data))
@@ -341,11 +391,34 @@ impl Device for Disk {
 
     fn write_sectors(&mut self, sector: u64, data: &[u8]) -> cairn::Result<()> {
         for (index, piece) in data.chunks(PIECE).enumerate() {
-            self.0.wait_below(MOST_UNDER_WAY);
-            self.0.result().map_err(|_| Error::Io)?;
             let at = sector + (index * (PIECE / SECTOR)) as u64;
-            self.0.send(at, piece).map_err(|_| Error::Io)?;
+            self.write_parts(at, &[piece])?;
         }
+        Ok(())
+    }
+
+    fn write_parts(&mut self, sector: u64, parts: &[&[u8]]) -> cairn::Result<()> {
+        self.before_write()?;
+        self.0.send(sector, parts).map_err(|_| Error::Io)
+    }
+
+    fn block(&mut self, data: &[u8]) -> cairn::Result<Block> {
+        let page = self.0.page(&mut Row::default(), 0, 1);
+        Ok(Block::with(page.map_err(|_| Error::Io)?, data))
+    }
+
+    fn write_blocks(&mut self, block: u32, blocks: Vec<Block>) -> cairn::Result<()> {
+        self.before_write()?;
+        let first = u64::from(block) * SECTORS_PER_BLOCK;
+        let mut batch = Batch::new(&self.0.device);
+        let mut at = first;
+        for block in &blocks {
+            let added = batch.page(Op::Write, at, &block.0, 0, PAGE_SIZE);
+            added.map_err(|_| Error::Io)?;
+            at += SECTORS_PER_BLOCK;
+        }
+        let pages = blocks.into_iter().map(|block| block.0).collect();
+        self.0.submit(batch, first..at, pages);
         Ok(())
     }
 
@@ -354,7 +427,7 @@ impl Device for Disk {
     }
 
     fn discard(&mut self, runs: &[(u32, u32)]) -> cairn::Result<()> {
-        let sectors = |blocks: u32| u64::from(blocks) * (cairn::BLOCK / SECTOR) as u64;
+        let sectors = |blocks: u32| u64::from(blocks) * SECTORS_PER_BLOCK;
         let runs = runs
             .iter()
             .map(|&(block, count)| (sectors(block), sectors(count)));

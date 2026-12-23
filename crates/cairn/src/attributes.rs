@@ -83,6 +83,6 @@ impl<D: Device> Volume<D> {
             _ => Needs::REMOVAL,
         })?;
         inode.ctime = self.now;
-        self.record(vec![(key, item), self.inode_change(id, inode)?])
+        self.record([(key, item), self.inode_change(id, inode)?].into())
     }
 }

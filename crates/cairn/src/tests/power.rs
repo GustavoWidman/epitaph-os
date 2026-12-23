@@ -99,6 +99,8 @@ fn location(sector: u64) -> (u64, usize) {
 }
 
 impl Device for Image {
+    type Block = HeapBlock;
+
     fn blocks(&self) -> u32 {
         self.capacity
     }
@@ -224,7 +226,7 @@ impl Request {
 
 /// What another thread writes of a checkpoint, a request at a time.
 struct UnderWay {
-    saving: Arc<Saving>,
+    saving: Arc<Saving<HeapBlock>>,
     requests: VecDeque<Step>,
     /// The generation of its root.
     generation: u64,
@@ -241,6 +243,8 @@ enum Step {
 struct Recorder(VecDeque<Step>);
 
 impl Device for Recorder {
+    type Block = HeapBlock;
+
     fn blocks(&self) -> u32 {
         unreachable!()
     }
@@ -378,6 +382,8 @@ impl Sim {
 }
 
 impl Device for Sim {
+    type Block = HeapBlock;
+
     fn blocks(&self) -> u32 {
         self.stable.capacity
     }
