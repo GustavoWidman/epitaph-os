@@ -494,7 +494,7 @@ impl context::Host for Machine<'_> {
         Some(Lookup {
             kind: found.route.kind.rtm(),
             oif: found.hop.oif,
-            passes: found.route.passes(device),
+            passes: found.passes(device),
             length: found.route.dst.len(),
         })
     }

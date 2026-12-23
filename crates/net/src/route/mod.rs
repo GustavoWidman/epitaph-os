@@ -12,9 +12,9 @@
 
 mod rule;
 mod sweep;
-mod trie;
+pub(crate) mod trie;
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
 use core::{
     cmp::{Ordering, Reverse},
     mem,
@@ -23,8 +23,10 @@ use core::{
 
 pub use rule::{Action, Flow, Interface, Refusal, Rule, Rules, PROTOCOL_KERNEL as RULE_AT_BOOT};
 use sweep::Leaving;
-pub use sweep::{Budget, Sweep};
+pub use sweep::{Budget, News, Sweep};
 use trie::{Key, Trie};
+
+use crate::nexthop::Leads;
 
 /// Table ids.
 pub mod table {
@@ -182,9 +184,9 @@ pub struct Hop {
     pub weight: u16,
 }
 
-/// The most hops IPv6 routes join to, so that a message that lists them has
-/// a length its attributes can hold.
-const MOST_HOPS: usize = 1024;
+/// The most hops that IPv6 routes join to and that a group of nexthops has,
+/// so that a message that lists them has a length its attributes can hold.
+pub const MOST_HOPS: usize = 1024;
 
 /// `RTAX_*`, the metrics of a route.
 pub mod rtax {
@@ -202,8 +204,12 @@ pub type Metrics = [u32; rtax::MAX + 1];
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Extra {
     /// Every hop of a route with more than one, the first included.
-    pub hops: Vec<Hop>,
+    pub hops: Arc<[Hop]>,
     pub metrics: Metrics,
+    /// The nexthop object whose hops the route has, zero for its own.
+    pub nexthop: u32,
+    /// That nexthop drops what it gets.
+    pub blackhole: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -267,12 +273,15 @@ impl Route {
 
     /// Gives the route `hops`, which are one at least.
     pub fn set_hops(&mut self, hops: &[Hop]) {
-        let first = hops[0];
-        self.gateway = first.gateway;
-        self.oif = first.oif;
-        self.onlink = first.onlink;
+        self.set_first(hops[0]);
         let several = if hops.len() > 1 { hops } else { &[] };
-        self.change_extra(|extra| extra.hops = several.to_vec());
+        self.change_extra(|extra| extra.hops = several.into());
+    }
+
+    fn set_first(&mut self, hop: Hop) {
+        self.gateway = hop.gateway;
+        self.oif = hop.oif;
+        self.onlink = hop.onlink;
     }
 
     pub fn metrics(&self) -> &Metrics {
@@ -282,6 +291,36 @@ impl Route {
 
     pub fn set_metrics(&mut self, metrics: Metrics) {
         self.change_extra(|extra| extra.metrics = metrics);
+    }
+
+    /// The id of the nexthop object the route names, zero for none.
+    pub fn nexthop(&self) -> u32 {
+        self.extra.as_ref().map_or(0, |extra| extra.nexthop)
+    }
+
+    /// Whether the nexthop object the route names drops what it gets.
+    pub fn is_blackhole(&self) -> bool {
+        self.extra.as_ref().is_some_and(|extra| extra.blackhole)
+    }
+
+    /// Has the route go by nexthop object `id`, which leads to `leads`. One
+    /// that drops packets shows as on interface `loopback`.
+    pub fn follow(&mut self, id: u32, leads: &Leads, loopback: u32) {
+        let several = match leads {
+            Leads::Hops(hops) => {
+                self.set_first(hops[0]);
+                Some(hops).filter(|hops| hops.len() > 1)
+            }
+            Leads::Blackhole => {
+                (self.gateway, self.oif, self.onlink) = (None, loopback, false);
+                None
+            }
+        };
+        self.change_extra(|extra| {
+            extra.hops = several.cloned().unwrap_or_default();
+            extra.nexthop = id;
+            extra.blackhole = *leads == Leads::Blackhole;
+        });
     }
 
     fn change_extra(&mut self, change: impl FnOnce(&mut Extra)) {
@@ -305,7 +344,10 @@ impl Route {
     /// Whether IPv6 takes the hop of `other` as one more of this route.
     fn joins(&self, other: &Route) -> bool {
         [self, other].iter().all(|route| {
-            route.kind == Kind::Unicast && route.gateway.is_some() && route.protocol != protocol::RA
+            route.kind == Kind::Unicast
+                && route.gateway.is_some()
+                && route.protocol != protocol::RA
+                && route.nexthop() == 0
         })
     }
 
@@ -398,6 +440,8 @@ pub struct Selector {
     pub scope: Option<u8>,
     /// Those that are not zero count.
     pub metrics: Metrics,
+    /// The nexthop object it goes by.
+    pub nexthop: Option<u32>,
 }
 
 impl Selector {
@@ -416,6 +460,7 @@ impl Selector {
             protocol: None,
             scope: None,
             metrics: Metrics::default(),
+            nexthop: None,
         }
     }
 
@@ -434,7 +479,13 @@ impl Selector {
         };
         let mut metrics = self.metrics.iter().zip(route.metrics());
         let several = route.several();
-        let hops = if !self.hops.is_empty() {
+        let hops = if self.nexthop.is_some() {
+            self.nexthop == Some(route.nexthop())
+        } else if route.nexthop() != 0 {
+            // IPv6 does not look at what else is said of the hop.
+            let named = self.gateway.is_some() || self.oif.is_some() || !self.hops.is_empty();
+            !named || self.dst.addr.is_ipv6()
+        } else if !self.hops.is_empty() {
             self.hops.len() == several.len() && self.hops.iter().zip(several).all(same)
         } else if self.dst.addr.is_ipv4() {
             self.matches_hop(&route.first_hop())
@@ -562,6 +613,28 @@ pub struct Found<'a> {
     pub hop: Hop,
     /// The source address it prefers.
     pub source: Option<IpAddr>,
+    /// Where the nexthop object that the route names leads, if the route is
+    /// still to follow that.
+    leads: Option<&'a Leads>,
+}
+
+impl Found<'_> {
+    /// Whether some hop of the route leaves by interface `oif`.
+    pub fn passes(&self, oif: u32) -> bool {
+        match self.leads {
+            Some(Leads::Hops(hops)) => hops.iter().any(|hop| hop.oif == oif),
+            Some(Leads::Blackhole) => false,
+            None => self.route.passes(oif),
+        }
+    }
+
+    /// Whether a nexthop object drops what the route gets.
+    fn is_blackhole(&self) -> bool {
+        match self.leads {
+            Some(leads) => *leads == Leads::Blackhole,
+            None => self.route.is_blackhole(),
+        }
+    }
 }
 
 /// Every table, and the rules that lead to them.
@@ -681,6 +754,8 @@ impl Tables {
         let result = change(list);
         if list.is_empty() {
             routes.remove(dst.key());
+            self.tables
+                .retain(|table| !table.v4.is_empty() || !table.v6.is_empty());
         }
         result
     }
@@ -759,10 +834,15 @@ impl Tables {
                 return Ok(Some(inserted));
             }
             let known = |hop: Hop| {
-                let mut known = same.iter().flat_map(Route::hops);
+                let own = same.iter().filter(|route| route.nexthop() == 0);
+                let mut known = own.flat_map(Route::hops);
                 known.any(|k| (k.gateway, k.oif) == (hop.gateway, hop.oif))
             };
-            if same.contains(&route) || v6 && route.hops().any(known) {
+            let twice = match route.nexthop() {
+                0 => route.hops().any(known),
+                id => same.iter().any(|route| route.nexthop() == id),
+            };
+            if same.contains(&route) || v6 && twice {
                 return Err(Error::Exists);
             }
             let sibling = same.iter().position(|r| v6 && r.joins(&route));
@@ -796,7 +876,8 @@ impl Tables {
             .iter()
             .position(|route| selector.matches(route))
             .ok_or(Error::NotFound)?;
-        let named = selector.dst.addr.is_ipv6() && selector.gateway.is_some();
+        let whole = list[at].nexthop() != 0;
+        let named = selector.dst.addr.is_ipv6() && selector.gateway.is_some() && !whole;
         Ok(self.change(selector.table, selector.dst, |list| {
             let (gone, kept): (Vec<Hop>, Vec<Hop>) =
                 list[at].hops().partition(|hop| selector.matches_hop(hop));
@@ -808,6 +889,28 @@ impl Tables {
             list[at].set_hops(&kept);
             removed
         }))
+    }
+
+    /// Offers `visit` the routes that name one of the nexthop objects `ids`,
+    /// until it fails.
+    pub fn each_by_nexthop<E>(
+        &self,
+        ids: &BTreeSet<u32>,
+        mut visit: impl FnMut(&Route) -> Result<(), E>,
+    ) -> Result<(), E> {
+        for id in self.ids(0) {
+            for v6 in [false, true] {
+                let mut result = Ok(());
+                self.each(id, v6, None, |_, route| {
+                    if ids.contains(&route.nexthop()) {
+                        result = visit(route);
+                    }
+                    result.is_ok()
+                });
+                result?;
+            }
+        }
+        Ok(())
     }
 
     /// Removes the routes to `dst` in table `id` that `gone` picks, and returns
@@ -826,7 +929,7 @@ impl Tables {
     /// The way `flow` goes over `route`, unless that is about to go.
     #[inline]
     fn way<'a>(
-        &self,
+        &'a self,
         route: &'a Route,
         flow: &Flow,
         usable: impl Fn(u32) -> bool,
@@ -836,7 +939,12 @@ impl Tables {
         }
         let hop = route.choose(flow, usable)?;
         let source = route.prefsrc;
-        Some(Found { route, hop, source })
+        Some(Found {
+            route,
+            hop,
+            source,
+            leads: None,
+        })
     }
 
     /// The way `flow` goes: the tables its rules lead to in order, in each
@@ -874,6 +982,9 @@ impl Tables {
                     found.route.kind != Kind::Throw && suppress.is_none_or(|most| length > most)
                 })
         })?;
+        if found.is_blackhole() {
+            return Err(NoRoute::Blackhole);
+        }
         match found.route.kind {
             Kind::Blackhole => Err(NoRoute::Blackhole),
             Kind::Unreachable => Err(NoRoute::Host),
@@ -1441,6 +1552,94 @@ mod tests {
         finish(&mut tables, Sweep::Sources(lost));
         let sources: Vec<_> = all(&tables).iter().map(|route| route.prefsrc).collect();
         assert_eq!(sources, [Some(v4_source), None, Some(kept), None]);
+    }
+
+    /// Has the routes follow nexthop `id`, or go with it, and returns what is
+    /// told of that.
+    fn follow(tables: &mut Tables, id: u32, leads: Option<Leads>) -> Vec<News> {
+        let mut told = Vec::new();
+        tables.sweep(Sweep::Nexthops {
+            leads: Arc::new([(id, leads)].into()),
+            loopback: 1,
+            is_told: true,
+        });
+        let mut budget = Budget {
+            looks: usize::MAX,
+            changes: usize::MAX,
+        };
+        assert!(tables.go_on(&mut budget, |news| told.push(news)));
+        told
+    }
+
+    #[test]
+    fn routes_follow_their_nexthop() {
+        for six in [false, true] {
+            let mut tables = Tables::new();
+            let (dst, to) = match six {
+                false => (prefix(v4(10, 0, 0, 0), 8), v4(10, 1, 1, 1)),
+                true => (prefix(v6("fd00::"), 8), v6("fd00::1")),
+            };
+            let by = |id: u32, oif: u32| {
+                let mut route = unicast(dst, None, 0, 1024);
+                route.follow(id, &Leads::Hops([hop(to, oif, 1)].into()), 1);
+                route
+            };
+            tables.insert(by(7, 2), Insert::ADD).unwrap();
+            let same = tables.insert(by(7, 2), Insert::APPEND);
+            assert_eq!(same, Err(Error::Exists));
+            // One with a hop of its own stays apart from it.
+            let own = unicast(dst, Some(to), 3, 1024);
+            tables.insert(own.clone(), Insert::APPEND).unwrap();
+            assert_eq!(all(&tables).len(), 2);
+            let leads = Leads::Hops([hop(to, 5, 1)].into());
+            let changed = follow(&mut tables, 7, Some(leads));
+            assert_eq!(changed, [News::Changed(by(7, 5))]);
+            let hole = Some(Leads::Blackhole);
+            assert!(follow(&mut tables, 8, hole.clone()).is_empty());
+            let mut selector = Selector::new(table::MAIN, dst);
+            selector.nexthop = Some(8);
+            assert_eq!(tables.delete(&selector), Err(Error::NotFound));
+            selector.nexthop = None;
+            selector.oif = Some(3);
+            if !six {
+                assert_eq!(tables.delete(&selector), Ok(own));
+            } else {
+                assert_eq!(tables.take(table::MAIN, dst, |route| *route == own), [own]);
+            }
+
+            let flow = Flow::to(to);
+            assert_eq!(tables.lookup(&flow, |_| true).unwrap().hop.oif, 5);
+            follow(&mut tables, 7, hole);
+            let refused = tables.lookup(&flow, |_| true).err();
+            assert_eq!(refused, Some(NoRoute::Blackhole));
+            assert!(all(&tables)[0].is_blackhole());
+            // Linux says nothing of an IPv4 route that goes with its nexthop.
+            let gone = follow(&mut tables, 7, None);
+            assert_eq!(gone.len(), usize::from(six));
+            assert!(all(&tables).is_empty());
+        }
+    }
+
+    #[test]
+    fn routes_share_the_hops_of_their_nexthop() {
+        let hops = |oif| Leads::Hops([2, 3].map(|n| hop(v4(10, 1, 1, n), oif, 1)).into());
+        let (first, second) = (hops(2), hops(3));
+        let mut tables = Tables::new();
+        for n in 0..4 {
+            let mut route = unicast(prefix(v4(10, n / 2, 0, 0), 16), None, 0, n.into());
+            route.follow(7, &first, 1);
+            tables.insert(route, Insert::ADD).unwrap();
+        }
+        let shared = |tables: &Tables, leads: &Leads| {
+            let Leads::Hops(hops) = leads else {
+                return false;
+            };
+            let routes = all(tables);
+            routes.len() == 4 && routes.iter().all(|r| core::ptr::eq(r.several(), &**hops))
+        };
+        assert!(shared(&tables, &first));
+        assert_eq!(follow(&mut tables, 7, Some(second.clone())).len(), 4);
+        assert!(shared(&tables, &second));
     }
 
     #[test]

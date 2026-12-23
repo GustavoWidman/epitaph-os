@@ -376,16 +376,29 @@ pub mod netnsa {
 /// Attributes of a nexthop, `NHA_*`.
 pub mod nha {
     pub const ID: u16 = 1;
+    pub const GROUP: u16 = 2;
+    pub const GROUP_TYPE: u16 = 3;
+    pub const BLACKHOLE: u16 = 4;
     pub const OIF: u16 = 5;
+    pub const GATEWAY: u16 = 6;
+    pub const ENCAP_TYPE: u16 = 7;
+    pub const ENCAP: u16 = 8;
     pub const GROUPS: u16 = 9;
     pub const MASTER: u16 = 10;
     pub const FDB: u16 = 11;
+    pub const RES_GROUP: u16 = 12;
     pub const RES_BUCKET: u16 = 13;
     pub const OP_FLAGS: u16 = 14;
+    pub const HW_STATS_ENABLE: u16 = 16;
 
     /// The flags a request may have in `OP_FLAGS`: for the counts of the
     /// kernel and for those of the hardware.
     pub const KNOWN_OP_FLAGS: u32 = 0x3;
+    /// In the `OP_FLAGS` of an answer: a group's reserved field is zero.
+    pub const RESERVED_ZERO: u32 = 1 << 31;
+    /// `NEXTHOP_GRP_TYPE_RES`: a group whose packets keep to their nexthop
+    /// when others change, the last type there is.
+    pub const RESILIENT: u16 = 1;
     /// In `RES_BUCKET`.
     pub const BUCKET_INDEX: u16 = 1;
     pub const BUCKET_NEXTHOP: u16 = 3;
@@ -401,6 +414,7 @@ pub mod group {
     pub const IPV6_ADDRESS: u32 = 9;
     pub const IPV6_ROUTE: u32 = 11;
     pub const IPV6_RULE: u32 = 19;
+    pub const NEXTHOP: u32 = 32;
     pub const IPV4_MULTICAST: u32 = 37;
     pub const IPV6_MULTICAST: u32 = 38;
     /// `RTNLGRP_MAX`.
@@ -1084,7 +1098,9 @@ pub struct AttributeWriter<'a>(&'a mut Room);
 
 impl AttributeWriter<'_> {
     pub fn bytes(&mut self, kind: u16, value: &[u8]) {
-        let length = (ATTRIBUTE + value.len()) as u16;
+        let length = ATTRIBUTE + value.len();
+        debug_assert!(length <= usize::from(u16::MAX), "attribute {kind} is long");
+        let length = length as u16;
         self.0.extend(length.to_ne_bytes());
         self.0.extend(kind.to_ne_bytes());
         self.0.extend_from_slice(value);

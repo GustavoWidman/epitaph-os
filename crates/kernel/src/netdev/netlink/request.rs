@@ -148,8 +148,10 @@ fn change_or_get(
         kind::GET_STATS => return stats::get(net, asker.strict, request, reply),
         kind::GET_NAMESPACE => return namespace::get(net, asker, request, reply),
         kind::NEW_NAMESPACE => namespace::add(net, request)?,
-        kind::GET_NEXTHOP | kind::DEL_NEXTHOP => nexthop::find(request)?,
-        kind::GET_NEXTHOP_BUCKET => nexthop::find_bucket(request)?,
+        kind::GET_NEXTHOP => return nexthop::get(net, request, reply),
+        kind::GET_NEXTHOP_BUCKET => nexthop::find_bucket(net, request)?,
+        kind::NEW_NEXTHOP => nexthop::add(net, request, origin)?,
+        kind::DEL_NEXTHOP => nexthop::delete(net, request, origin)?,
         kind::SET_LINK | kind::DEL_LINK if bridges => bridge::change_link(net, request)?,
         kind::NEW_NEIGHBOR | kind::DEL_NEIGHBOR if bridges => {
             bridge::change_station(net, request)?;
@@ -361,7 +363,7 @@ fn dump(net: &Net, asker: &Asker, family: u8, request: &Message, header: Header)
         kind::GET_STATS => stats::dump(strict, request, header),
         kind::GET_NAMESPACE => namespace::dump(net, asker, request, header),
         kind::GET_NEXTHOP => nexthop::dump(request, header),
-        kind::GET_NEXTHOP_BUCKET => nexthop::dump_buckets(request, header),
+        kind::GET_NEXTHOP_BUCKET => nexthop::dump_buckets(net, request, header),
         _ => return Err(Errno::EOPNOTSUPP.into()),
     };
     Ok(dump.unwrap_or_else(|mut refused| {
@@ -423,6 +425,11 @@ pub fn notification(config: &Config, change: &Change, origin: Option<Origin>) ->
             let new = matches!(change, Change::NewRule(..));
             rule::message(out, by(new, kind::NEW_RULE), config, *v6, r);
             of(*v6, (group::IPV4_RULE, group::IPV6_RULE))
+        }
+        Change::NewNexthop(nexthop) | Change::DelNexthop(nexthop) => {
+            let new = matches!(change, Change::NewNexthop(_));
+            nexthop::message(out, by(new, kind::NEW_NEXTHOP), nexthop);
+            group::NEXTHOP
         }
     };
     (writer.into_bytes(), group)

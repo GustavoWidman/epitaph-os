@@ -32,8 +32,9 @@ use core::{
 use abi::Errno;
 use net::{
     conf::{Shared, Values4, Values6, Whose, V4, V6},
+    nexthop::{self, Leads, Nexthop, Nexthops},
     route::{
-        self, protocol, rtax, scope, table, Budget, Flow, Found, Insert, Kind as RouteKind,
+        self, protocol, rtax, scope, table, Budget, Flow, Found, Insert, Kind as RouteKind, News,
         NoRoute, Prefix, Route, Rule, Selector, Sweep,
     },
     slaac,
@@ -407,6 +408,17 @@ pub enum Change {
     /// A routing rule, of IPv6 or not.
     NewRule(bool, Rule),
     DelRule(bool, Rule),
+    NewNexthop(Nexthop),
+    DelNexthop(Nexthop),
+}
+
+impl From<News> for Change {
+    fn from(news: News) -> Change {
+        match news {
+            News::Gone(route) => Change::DelRoute(route),
+            News::Changed(route) => Change::NewRoute(route),
+        }
+    }
 }
 
 /// The netlink request that made a change.
@@ -480,8 +492,8 @@ fn go_on(routes: &mut route::Tables, rest: &mut Rest) -> Vec<(LinkedList<Change>
             match step {
                 Step::Tell(change) => changes.push_back(*change),
                 Step::Sweep => {
-                    let gone = |route| changes.push_back(Change::DelRoute(route));
-                    is_over = routes.go_on(&mut budget, gone);
+                    let tell = |news| changes.push_back(Change::from(news));
+                    is_over = routes.go_on(&mut budget, tell);
                     if !is_over {
                         steps.push_front(Step::Sweep);
                         break;
@@ -514,6 +526,8 @@ pub struct Config {
     /// order added.
     pub addresses: Vec<Address>,
     pub routes: route::Tables,
+    /// The nexthop objects that routes may name.
+    pub nexthops: Nexthops,
     /// Routes a router advertised, and when they end.
     pub timed_routes: Vec<(Route, Option<net::Instant>)>,
     /// The neighbors this machine answers for, by interface.
@@ -663,7 +677,9 @@ impl Config {
                 return self.on_link(flow.dst, oif);
             }
         }
-        let Found { route, hop, source } = match self.find(flow) {
+        let Found {
+            route, hop, source, ..
+        } = match self.find(flow) {
             Ok(found) => found,
             // Who names the interface needs no route to send over IPv4.
             Err(_) if own && flow.oif != 0 => return self.on_link(flow.dst, flow.oif),
@@ -1009,6 +1025,102 @@ impl Draft {
     pub fn add_rule(&mut self, v6: bool, rule: Rule) {
         self.config.routes.rules_mut(v6).add(rule.clone());
         self.tell(Change::NewRule(v6, rule));
+    }
+
+    /// An id for a nexthop whose request names none.
+    pub fn take_nexthop_id(&mut self) -> u32 {
+        self.config.nexthops.take_id()
+    }
+
+    /// Adds `nexthop`, or replaces the one with its id, which the routes
+    /// that name it or a group it is in follow, unless one does not `agree`
+    /// with the nexthops as they are by then.
+    pub fn add_nexthop<E: From<nexthop::Error>>(
+        &mut self,
+        nexthop: Nexthop,
+        create: bool,
+        replace: bool,
+        agree: impl Fn(&Config, &Route) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let id = nexthop.id;
+        let known = self.config.nexthops.get(id).is_some();
+        self.config
+            .nexthops
+            .insert(nexthop.clone(), create, replace)?;
+        self.tell(Change::NewNexthop(nexthop));
+        if !known {
+            return Ok(());
+        }
+        let nexthops = &self.config.nexthops;
+        let mut ids: BTreeSet<u32> = nexthops.groups_of(id).into_iter().collect();
+        ids.insert(id);
+        let config = &self.config;
+        (config.routes).each_by_nexthop(&ids, |route| agree(config, route))?;
+        let leads = |id| (id, nexthops.leads(id).cloned());
+        let leads = ids.into_iter().map(leads).collect();
+        self.sweep_nexthops(leads, true);
+        Ok(())
+    }
+
+    /// Removes nexthop `id`, with the routes that name it and the groups it
+    /// was the last member of, for a request: `ENOENT` if there is none.
+    pub fn delete_nexthop(&mut self, id: u32) -> Result<(), Errno> {
+        let removed = self.remove_nexthops(&[id]);
+        if removed.gone.is_empty() {
+            return Err(Errno::ENOENT);
+        }
+        for nexthop in removed.gone {
+            self.tell(Change::DelNexthop(nexthop));
+        }
+        for group in removed.changed {
+            if let Some(group) = self.config.nexthops.get(group).cloned() {
+                self.tell(Change::NewNexthop(group));
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_nexthops(&mut self, ids: &[u32]) -> nexthop::Removed {
+        let nexthops = &mut self.config.nexthops;
+        let removed = nexthops.remove(ids);
+        if !removed.gone.is_empty() {
+            let gone = removed.gone.iter().map(|nexthop| (nexthop.id, None));
+            let changed = removed.changed.iter();
+            let changed = changed.map(|&id| (id, nexthops.leads(id).cloned()));
+            let leads = gone.chain(changed).collect();
+            self.sweep_nexthops(leads, false);
+        }
+        removed
+    }
+
+    /// Has the routes that name one of the nexthops in `leads` lead where it
+    /// does, or go if it did. Those that change `are_told` of.
+    fn sweep_nexthops(&mut self, leads: BTreeMap<u32, Option<Leads>>, are_told: bool) {
+        let loopback = super::LOOPBACK;
+        let timed = &mut self.config.timed_routes;
+        timed.retain_mut(|(route, _)| match leads.get(&route.nexthop()) {
+            None => true,
+            Some(None) => false,
+            Some(Some(leads)) => {
+                route.follow(route.nexthop(), leads, loopback);
+                true
+            }
+        });
+        self.sweep(Sweep::Nexthops {
+            leads: Arc::new(leads),
+            loopback,
+            is_told: are_told,
+        });
+    }
+
+    /// Takes away the nexthops by interface `index`, which has gone down or
+    /// lost its carrier. As on Linux, only their IPv6 routes are told of.
+    fn flush_nexthops(&mut self, index: u32) {
+        let by = |nexthop: &Nexthop| nexthop.oif() == Some(index);
+        let gone: Vec<u32> = (self.config.nexthops.list(by).iter())
+            .map(|nexthop| nexthop.id)
+            .collect();
+        self.remove_nexthops(&gone);
     }
 
     /// Removes the first routing rule `matches` picks.
@@ -1391,7 +1503,8 @@ impl Draft {
                 (false, true) => {
                     self.drop_v6_addresses(index, false);
                     self.sweep_routes(true, move |route| {
-                        route.dst.addr().is_ipv6() && route.passes(index)
+                        let own = route.dst.addr().is_ipv6() && route.nexthop() == 0;
+                        own && route.passes(index)
                     });
                 }
                 (true, false) if link.is_up() => {
@@ -1528,8 +1641,8 @@ impl Draft {
     /// longer depend on sweeps.
     fn settle(&mut self, id: u32, dst: Prefix) {
         let steps = &mut self.steps;
-        let gone = |route| steps.push_back(Step::Tell(Box::new(Change::DelRoute(route))));
-        self.config.routes.settle(id, dst, gone);
+        let tell = |news| steps.push_back(Step::Tell(Box::new(Change::from(news))));
+        self.config.routes.settle(id, dst, tell);
     }
 
     /// Takes away what there is when the last hold of a namespace goes.
@@ -1550,9 +1663,14 @@ impl Draft {
     /// routes: they still name this machine.
     fn bring_down(&mut self, link: &Link) {
         let index = link.index();
+        self.flush_nexthops(index);
         let up = self.up_besides(index);
         self.sweep_routes(true, move |route| {
             let own = route.kind == RouteKind::Local && route.dst.addr().is_ipv4();
+            // The nexthops by the link are gone, and those left are by others.
+            if route.nexthop() != 0 && !route.is_blackhole() {
+                return false;
+            }
             // A route with another way stays while that way is open.
             let others = route.several().iter().any(|hop| up.contains(&hop.oif));
             route.passes(index) && !own && !others
@@ -1777,11 +1895,13 @@ impl Draft {
         self.forget_sources(gone);
         let is_ipv4 = |a: &Address| a.addr.is_ipv4();
         if gone.iter().any(is_ipv4) && !self.config.addresses_of(index).any(is_ipv4) {
-            // A route with another way stays while that way is open.
+            // A route with another way stays while that way is open, and one
+            // that names a nexthop object as long as that is there.
             let up = self.up_besides(index);
             self.sweep_routes(true, move |route| {
-                let others = route.several().iter().any(|hop| up.contains(&hop.oif));
-                route.dst.addr().is_ipv4() && route.passes(index) && !others
+                let own = route.dst.addr().is_ipv4() && route.nexthop() == 0;
+                let mut hops = route.several().iter();
+                own && route.passes(index) && hops.all(|hop| !up.contains(&hop.oif))
             });
             self.sweep(Sweep::Hops {
                 oif: index,
@@ -2495,11 +2615,19 @@ impl Net {
         let mut published = self.config.published.lock();
         if let Some(config) = published.current().map(|config| Config::clone(config)) {
             let probes = config.addresses_of(index).any(|a| a.dad.is_some());
+            let cut = (config.link(index)).is_some_and(|link| !link.interface.carrier());
+            let by = |nexthop: &Nexthop| nexthop.oif() == Some(index);
+            let cut = cut && !config.nexthops.list(by).is_empty();
             let steps = LinkedList::from([Step::Tell(Box::new(Change::Link(index)))]);
             self.advance(&mut published, config, Some((steps, None)));
-            if probes {
+            if cut || probes {
                 drop(published);
-                let _ = self.change(|draft| draft.carrier_changed(index));
+                let _ = self.change(|draft| {
+                    if cut {
+                        draft.flush_nexthops(index);
+                    }
+                    draft.carrier_changed(index)
+                });
             }
         }
     }

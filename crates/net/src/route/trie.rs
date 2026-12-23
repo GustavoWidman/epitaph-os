@@ -42,7 +42,7 @@ impl Key {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Node<T> {
     bits: u128,
     len: u8,
@@ -213,7 +213,7 @@ impl<T: Clone> Node<T> {
 }
 
 /// Values by prefix.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Trie<T> {
     root: Option<Arc<Node<T>>>,
 }
@@ -389,6 +389,23 @@ mod tests {
             }
             assert!(trie.is_empty());
         }
+    }
+
+    #[test]
+    fn keys_of_one_length_come_in_their_order() {
+        let mut trie = Trie::default();
+        let ids = [70_000u32, 3, 1 << 31, 16, 15, u32::MAX, 0, 17];
+        for id in ids {
+            trie.entry(key(u128::from(id) << 94, 34), || id);
+        }
+        let mut sorted = ids.to_vec();
+        sorted.sort_unstable();
+        let mut found = Vec::new();
+        trie.walk(0, |_, &id| {
+            found.push(id);
+            true
+        });
+        assert_eq!(found, sorted);
     }
 
     #[test]
