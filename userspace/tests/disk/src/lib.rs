@@ -383,3 +383,31 @@ pub mod device {
         }
     }
 }
+
+/// How one kernel starts the next.
+pub mod kexec {
+    use std::ffi::{c_ulong, CString};
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::AsRawFd;
+
+    use cases::raw::{call, Sys};
+
+    pub const CMD_KEXEC: u64 = 0x4558_4543;
+    /// Epitaph's own: programs go on under the next kernel.
+    pub const KEEP_PROGRAMS: c_ulong = 1 << 31;
+
+    /// Loads `kernel`, which gets `initramfs` and the command line `line`.
+    pub fn load(kernel: &File, initramfs: &File, line: &str, flags: c_ulong) -> io::Result<()> {
+        let line = CString::new(line).expect("a command line has no zero");
+        let args = [
+            kernel.as_raw_fd() as u64,
+            initramfs.as_raw_fd() as u64,
+            line.as_bytes_with_nul().len() as u64,
+            line.as_ptr() as u64,
+            flags,
+        ];
+        let loaded = call(Sys::kexec_file_load, args);
+        loaded.map(drop).map_err(io::Error::from_raw_os_error)
+    }
+}

@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 use super::build::{image_path, initramfs_path, kernel_path, other_kernel_path, PROXY_BENCH};
 use super::catalog::{
     Boot, BootKind, Image, Kernel, CONSOLE_TEST, DAMAGE_TEST, FULL_STORE_TEST, KEXEC_DISKS,
-    NO_SCREEN, RESTART_TEST, SCREEN_PANIC, SHUTDOWN_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
-    SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, XFSTESTS_DISKS,
+    NO_SCREEN, PROGRAM_TEST, RESTART_TEST, SCREEN_PANIC, SHUTDOWN_TEST, SWAP_DISK_MIB,
+    SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND,
+    XFSTESTS_DISKS,
 };
 use super::expect::{Script, Step};
 use super::hang;
@@ -156,22 +157,8 @@ fn run_once(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
             });
             return report;
         }
-        BootKind::Image(Image::Kexec) if boot.expected.iter().any(|it| it == DAMAGE_TEST) => {
-            let mut ordinary = boot.clone();
-            ordinary.expected.retain(|name| name != DAMAGE_TEST);
-            let mut report = run_once(&ordinary, work_dir, log);
-            if report.interrupted {
-                return report;
-            }
-            let start = Instant::now();
-            let log = log.with_extension("damage.log");
-            let result = run_damaged(ordinary, &work_dir.join("damage"), &log);
-            let name = DAMAGE_TEST.to_string();
-            report.results.push(match result {
-                Ok(()) => Raw::pass(name, start.elapsed()),
-                Err(why) => Raw::fail(name, Some(start.elapsed()), why),
-            });
-            return report;
+        BootKind::Image(Image::Kexec) if boot.expected.iter().any(|it| has_own_machine(it)) => {
+            return run_kexec_apart(boot, work_dir, log);
         }
         BootKind::Image(image) => {
             let mut report = match Session::start(boot, work_dir) {
@@ -207,16 +194,64 @@ fn run_once(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
     }
 }
 
-/// Has the second kernel of the machine leave a damaged bitmap to the third,
-/// which must stop with the reason and before it has an allocator, as any page
-/// that it writes to may be a program's.
-fn run_damaged(mut boot: Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
-    const STARTS: &str = "Epitaph starts the next kernel";
-    const STOPS: &str =
-        "Epitaph boot failed: the last kernel left something else: bitmap: wrong checksum";
-    /// What a kernel prints once it has one.
-    const ENTERED: &str = "Epitaph kernel entered";
-    boot.variant.options = Some("epitaph.handover=damaged".to_string());
+/// Whether the test `name` of the kexec boot is not of the machine that the
+/// others look at.
+fn has_own_machine(name: &str) -> bool {
+    [DAMAGE_TEST, PROGRAM_TEST].contains(&name)
+}
+
+/// Runs the tests of the kexec boot that have a machine of their own after
+/// the others.
+fn run_kexec_apart(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
+    let mut ordinary = boot.clone();
+    ordinary.expected.retain(|name| !has_own_machine(name));
+    let mut report = match ordinary.expected.is_empty() {
+        true => Report {
+            results: Vec::new(),
+            tail: None,
+            interrupted: false,
+        },
+        false => run_once(&ordinary, work_dir, log),
+    };
+    type Run = fn(&Boot, &Path, &Path) -> Result<(), String>;
+    let runs: [(&str, Run); 2] = [(DAMAGE_TEST, run_damaged), (PROGRAM_TEST, run_program)];
+    for (name, run) in runs {
+        if report.interrupted || !boot.expected.iter().any(|it| it == name) {
+            continue;
+        }
+        let start = Instant::now();
+        let short = name.trim_start_matches("kexec::");
+        let log = log.with_extension(format!("{short}.log"));
+        let name = name.to_string();
+        let result = run(&ordinary, &work_dir.join(short), &log);
+        report.results.push(match result {
+            Ok(()) => Raw::pass(name, start.elapsed()),
+            Err(why) => Raw::fail(name, Some(start.elapsed()), why),
+        });
+    }
+    report
+}
+
+/// Has the first process go on under one kernel after another. It looks
+/// itself whether it has all that it had, and says so in the end.
+fn run_program(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const DONE: &str = "kexec: the program went on under 10 kernels";
+    // If it fails, the machine is off at once.
+    let options = "init=/libexec/goes_on epitaph.handover=programs panic=1";
+    run_until(boot, options, DONE, work_dir, log).map(drop)
+}
+
+/// Boots `boot` with the `options` until it prints `last`, and returns what
+/// it printed, which goes to `log` as well.
+fn run_until(
+    boot: &Boot,
+    options: &str,
+    last: &str,
+    work_dir: &Path,
+    log: &Path,
+) -> Result<String, String> {
+    let mut boot = boot.clone();
+    boot.variant.options = Some(options.to_string());
     let mut machine = Session::start(&boot, work_dir)?;
     let (mut console, mut stderr) = (Vec::new(), String::new());
     let result = wait_for_serial_contains(
@@ -225,14 +260,26 @@ fn run_damaged(mut boot: Boot, work_dir: &Path, log: &Path) -> Result<(), String
         Instant::now() + scaled(boot.time_limit()),
         &mut console,
         &mut stderr,
-        STOPS.as_bytes(),
+        last.as_bytes(),
     );
     let _ = machine.child.kill();
     let _ = machine.child.wait();
-    let text = String::from_utf8_lossy(&console);
+    let text = String::from_utf8_lossy(&console).into_owned();
     fs::write(log, format!("{text}{stderr}"))
         .map_err(|err| format!("failed to write {}: {err}", log.display()))?;
-    result?;
+    result.map(|_| text)
+}
+
+/// Has the second kernel of the machine leave a damaged bitmap to the third,
+/// which must stop with the reason and before it has an allocator, as any page
+/// that it writes to may be a program's.
+fn run_damaged(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const STARTS: &str = "Epitaph starts the next kernel";
+    const STOPS: &str =
+        "Epitaph boot failed: the last kernel left something else: bitmap: wrong checksum";
+    /// What a kernel prints once it has one.
+    const ENTERED: &str = "Epitaph kernel entered";
+    let text = run_until(boot, "epitaph.handover=damaged", STOPS, work_dir, log)?;
     let kernels: Vec<&str> = text.split(STARTS).collect();
     let entered: Vec<bool> = kernels.iter().map(|it| it.contains(ENTERED)).collect();
     match entered[..] {
@@ -602,7 +649,8 @@ impl Session {
         )
         .then(|| "systemd.tty.term.console=dumb".to_string());
         let kexec = boot.kind == BootKind::Image(Image::Kexec);
-        let first = kexec.then(|| "init=/libexec/kexec".to_string());
+        // Its third kernel leaves a record without a program, whatever runs.
+        let first = kexec.then(|| "init=/libexec/kexec epitaph.handover=nothing".to_string());
         let more = boot.variant.options.clone();
         let options = root.into_iter().chain(tests).chain(without);
         // The services fixture is no NixOS system, which would have journal

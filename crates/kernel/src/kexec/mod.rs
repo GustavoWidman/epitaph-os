@@ -193,7 +193,9 @@ pub fn start() -> Errno {
 /// What the next kernel gets to go on with. `EBUSY` if there is something
 /// that it cannot take, which the log names.
 fn find_programs() -> Result<Holding, Errno> {
-    if cfg!(feature = "handover") {
+    // Tests of the way alone, with whatever runs.
+    #[cfg(feature = "handover")]
+    if let Some("nothing" | "damaged") = cmdline::value("epitaph.handover") {
         return Ok(process::leave::nothing(&UtsNs::current()));
     }
     let in_the_way = process::survey::report()?;
