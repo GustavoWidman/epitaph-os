@@ -124,7 +124,12 @@ pub mod ifla {
     pub const PROTO_DOWN: u16 = 39;
     pub const GSO_MAX_SEGS: u16 = 40;
     pub const GSO_MAX_SIZE: u16 = 41;
+    pub const GRO_MAX_SIZE: u16 = 58;
+    pub const TSO_MAX_SIZE: u16 = 59;
+    pub const TSO_MAX_SEGS: u16 = 60;
     pub const ALLMULTI: u16 = 61;
+    pub const GSO_IPV4_MAX_SIZE: u16 = 63;
+    pub const GRO_IPV4_MAX_SIZE: u16 = 64;
 }
 
 /// Attributes in `IFLA_LINKINFO`, and in its `IFLA_INFO_DATA` for a `veth`.

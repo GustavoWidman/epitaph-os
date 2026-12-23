@@ -18,6 +18,13 @@ use cases::packet::{bound, receive as receive_frame};
 const IFLA_TXQLEN: u16 = 13;
 const IFLA_IFALIAS: u16 = 20;
 const IFLA_GROUP: u16 = 27;
+const IFLA_NUM_TX_QUEUES: u16 = 31;
+const IFLA_NUM_RX_QUEUES: u16 = 32;
+const IFLA_GSO_MAX_SEGS: u16 = 40;
+const IFLA_GSO_MAX_SIZE: u16 = 41;
+const IFLA_GRO_MAX_SIZE: u16 = 58;
+const IFLA_GSO_IPV4_MAX_SIZE: u16 = 63;
+const IFLA_GRO_IPV4_MAX_SIZE: u16 = 64;
 const RTM_DELLINK: u16 = 17;
 
 const NDA_DST: u16 = 1;
@@ -473,7 +480,55 @@ fn addresses() {
     );
 }
 
+/// A link can be made again from what a report of it said, which is how the
+/// tests of Docker put its bridge back.
+fn again() {
+    let machine = Machine::new();
+    let told = [
+        IFLA_ADDRESS,
+        IFLA_MTU,
+        IFLA_TXQLEN,
+        IFLA_GROUP,
+        IFLA_NUM_TX_QUEUES,
+        IFLA_NUM_RX_QUEUES,
+        IFLA_GSO_MAX_SEGS,
+        IFLA_GSO_MAX_SIZE,
+        IFLA_GRO_MAX_SIZE,
+        IFLA_GSO_IPV4_MAX_SIZE,
+        IFLA_GRO_IPV4_MAX_SIZE,
+    ];
+    for kind in ["bridge", "dummy"] {
+        expect(machine.add(kind, "it", &[], &[]), 0, kind);
+        let read = || {
+            let link = machine.link("it");
+            told.map(|what| link.attr(16, what).unwrap_or_else(|| panic!("no {what}")))
+        };
+        let first = read();
+        expect(machine.remove("it"), 0, "its end");
+        let same: Vec<_> = told
+            .into_iter()
+            .zip(first.iter().map(Vec::as_slice))
+            .collect();
+        expect(machine.add(kind, "it", &[], &same), 0, "the same again");
+        expect(read(), first.clone(), "what it is like");
+        expect(machine.change("it", &same), 0, "a change to the same");
+
+        let much = [
+            (IFLA_GSO_MAX_SEGS, 65536u32),
+            (IFLA_GSO_MAX_SIZE, 8 * 65535 + 1),
+            (IFLA_GRO_MAX_SIZE, 8 * 65535 + 1),
+        ];
+        for (what, value) in much {
+            let asked = [(what, &value.to_ne_bytes()[..])];
+            expect(machine.change("it", &asked), -EINVAL, "too much");
+        }
+        expect(read(), first, "what it is like after that");
+        expect(machine.remove("it"), 0, "its end");
+    }
+}
+
 fn main() {
+    again();
     dummies();
     addresses();
     vlans();
