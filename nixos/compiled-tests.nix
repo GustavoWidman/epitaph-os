@@ -282,6 +282,7 @@ in
     '')
   ]);
 
+  boot.epitaph.translator.saveForLogins = true;
   # Exercise both ways to declare the scratch tmpfs on direct boots.
   boot.tmp.useTmpfs = lib.mkDefault (!server);
   fileSystems."/tmp" = lib.mkIf (!config.boot.tmp.useTmpfs) {
