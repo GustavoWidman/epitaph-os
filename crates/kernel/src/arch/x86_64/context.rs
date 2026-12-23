@@ -7,7 +7,8 @@ use super::{cpu, exception, gdt, leaks, user, X86_64};
 use crate::arch::contract::context::Context;
 
 pub(super) const IA32_GS_BASE: u32 = 0xc000_0101;
-const IA32_KERNEL_GS_BASE: u32 = 0xc000_0102;
+/// The base that the next `swapgs` loads: the program's while the kernel runs.
+pub(super) const IA32_KERNEL_GS_BASE: u32 = 0xc000_0102;
 
 unsafe extern "C" {
     fn x86_64_switch_context(save: *mut usize, next: usize);

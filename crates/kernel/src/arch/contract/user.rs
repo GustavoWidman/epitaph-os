@@ -57,7 +57,8 @@ pub trait User {
     type TrapFrame: TrapFrame;
 
     /// The user state that lives in the CPU while the task runs and in the
-    /// task while it does not: FPU and SIMD registers and the TLS base.
+    /// task while it does not: FPU and SIMD registers, the TLS base, and
+    /// that of GS on `x86_64`.
     type UserContext: Send;
 
     /// The state a new program starts with: an empty FPU and no TLS.
@@ -104,6 +105,27 @@ pub trait User {
 
     /// Sets the TLS base `context` restores.
     fn set_context_tls(context: &mut Self::UserContext, tls: u64);
+
+    /// The running thread's base of GS, the other segment through which a
+    /// program on `x86_64` reaches data of its own. `EINVAL` elsewhere.
+    fn gs_base() -> Result<u64, Errno> {
+        Err(Errno::EINVAL)
+    }
+
+    /// `EPERM` for a base that is no user address.
+    fn set_gs_base(_base: u64) -> Result<(), Errno> {
+        Err(Errno::EINVAL)
+    }
+
+    /// The base of GS that `context` restores.
+    fn context_gs_base(_context: &Self::UserContext) -> Result<u64, Errno> {
+        Err(Errno::EINVAL)
+    }
+
+    /// Sets the base of GS that `context` restores, as [`Self::set_gs_base`].
+    fn set_context_gs_base(_context: &mut Self::UserContext, _base: u64) -> Result<(), Errno> {
+        Err(Errno::EINVAL)
+    }
 
     /// Which registers programs have, as the bits of `XCR0`. Only `x86_64`
     /// has calls that tell.

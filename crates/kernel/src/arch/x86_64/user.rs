@@ -1,9 +1,14 @@
 #[cfg(not(test))]
 core::arch::global_asm!(include_str!("../../asm/x86_64_trap.asm"));
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::{
+    arch::asm,
+    mem::offset_of,
+    sync::atomic::{AtomicU32, Ordering},
+};
 
 use super::{
+    context::IA32_KERNEL_GS_BASE,
     control,
     cpu::{read_msr, write_msr},
     fpu::{self, Area},
@@ -18,8 +23,9 @@ use ptrace::{
 };
 
 use crate::{
-    arch::{contract::user, BranchGuesses, SignalDelivery, SignalReturn, StoreBypass},
+    arch::{contract::user, Arch, BranchGuesses, Cpu, SignalDelivery, SignalReturn, StoreBypass},
     mm::USER_END,
+    percpu::{self, PerCpu},
 };
 
 const IA32_STAR: u32 = 0xc000_0081;
@@ -199,10 +205,53 @@ impl user::TrapFrame for TrapFrame {
     fn set_store_bypass(&mut self, _allowed: bool) {}
 }
 
-/// The registers that only programs use, and `FS_BASE`.
+/// The registers that only programs use, and the bases of FS and GS.
 pub struct UserContext {
     pub(super) registers: Area,
     pub(super) tls: u64,
+    pub(super) gs_base: u64,
+}
+
+/// `CpuLocal::gs_base` of the CPU that runs the caller, in one instruction, as
+/// the task may move to another CPU between two. The CPU itself has this base
+/// or 0: a program may load a segment into GS, and the base of each is 0.
+fn known_gs_base() -> u64 {
+    let base: u64;
+    // SAFETY: GS is the CPU's block.
+    unsafe {
+        asm!(
+            "mov {}, gs:[{}]",
+            out(reg) base,
+            const offset_of!(PerCpu, arch.gs_base),
+            options(readonly, nostack, preserves_flags),
+        )
+    };
+    base
+}
+
+/// The program's base of GS. Only a program that has one makes the CPU tell.
+fn read_gs_base() -> u64 {
+    if known_gs_base() == 0 {
+        return 0;
+    }
+    let enabled = X86_64::cpu().disable_interrupts();
+    let base = read_msr(IA32_KERNEL_GS_BASE);
+    percpu::this().arch.gs_base.store(base, Ordering::Relaxed);
+    X86_64::cpu().restore_interrupts(enabled);
+    base
+}
+
+/// Gives the program `base`, a user address. The entry of an NMI takes one in
+/// the upper half for the kernel's. After [`read_gs_base`], or for 0, it writes
+/// nothing if the CPU has the base already.
+fn write_gs_base(base: u64) {
+    if known_gs_base() == base {
+        return;
+    }
+    let enabled = X86_64::cpu().disable_interrupts();
+    write_msr(IA32_KERNEL_GS_BASE, base);
+    percpu::this().arch.gs_base.store(base, Ordering::Relaxed);
+    X86_64::cpu().restore_interrupts(enabled);
 }
 
 impl user::User for X86_64 {
@@ -213,6 +262,7 @@ impl user::User for X86_64 {
         UserContext {
             registers: Area::new(),
             tls: 0,
+            gs_base: 0,
         }
     }
 
@@ -221,6 +271,7 @@ impl user::User for X86_64 {
         let context = unsafe { &mut *context };
         context.registers.save();
         context.tls = read_msr(IA32_FS_BASE);
+        context.gs_base = read_gs_base();
     }
 
     unsafe fn update_user_context(context: *mut UserContext) {
@@ -229,6 +280,7 @@ impl user::User for X86_64 {
         // SAFETY: the caller's.
         unsafe { context.registers.update() };
         context.tls = read_msr(IA32_FS_BASE);
+        context.gs_base = read_gs_base();
     }
 
     unsafe fn restore_user_context(context: *const UserContext) {
@@ -236,6 +288,7 @@ impl user::User for X86_64 {
         let context = unsafe { &*context };
         context.registers.load();
         write_msr(IA32_FS_BASE, context.tls);
+        write_gs_base(context.gs_base);
     }
 
     fn takes_tls(tls: u64) -> bool {
@@ -256,6 +309,31 @@ impl user::User for X86_64 {
 
     fn set_context_tls(context: &mut UserContext, tls: u64) {
         context.tls = tls;
+    }
+
+    fn gs_base() -> Result<u64, Errno> {
+        Ok(read_gs_base())
+    }
+
+    fn set_gs_base(base: u64) -> Result<(), Errno> {
+        if base >= USER_END {
+            return Err(Errno::EPERM);
+        }
+        read_gs_base();
+        write_gs_base(base);
+        Ok(())
+    }
+
+    fn context_gs_base(context: &UserContext) -> Result<u64, Errno> {
+        Ok(context.gs_base)
+    }
+
+    fn set_context_gs_base(context: &mut UserContext, base: u64) -> Result<(), Errno> {
+        if base >= USER_END {
+            return Err(Errno::EPERM);
+        }
+        context.gs_base = base;
+        Ok(())
     }
 
     fn register_features() -> u64 {
