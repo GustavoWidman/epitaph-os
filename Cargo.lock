@@ -1163,7 +1163,7 @@ dependencies = [
 
 [[package]]
 name = "kernel"
-version = "0.237.0"
+version = "0.238.0"
 dependencies = [
  "abi",
  "aes",
