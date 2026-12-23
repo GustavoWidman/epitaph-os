@@ -1442,3 +1442,30 @@ fn stored_blocks_are_not_copied() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn a_record_has_an_inode_once_for_writes_of_the_same_time() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    let id = fs.file(ROOT, b"x", &[1; 8 * BLOCK])?;
+    let inode = Key(id, INODE, 0);
+    let write = |fs: &mut Volume<Disk>, index: usize, time: i64| -> Result<usize> {
+        fs.tree.replaced.clear();
+        fs.store(id, index * BLOCK, &[2; BLOCK], Some(time), false)?;
+        Ok(fs.tree.replaced.iter().filter(|&&key| key == inode).count())
+    };
+    assert_eq!(write(&mut fs, 0, 50)?, 1);
+    assert_eq!(write(&mut fs, 1, 50)?, 0);
+    assert_eq!(write(&mut fs, 2, 51)?, 1);
+    // The next record needs it again, whatever ended the one before.
+    fs.log()?;
+    assert_eq!(write(&mut fs, 3, 51)?, 1);
+    assert_eq!(write(&mut fs, 4, 51)?, 0);
+    fs.checkpoint()?;
+    assert_eq!(write(&mut fs, 5, 51)?, 1);
+    fs.fsync(id)?;
+    let generation = fs.generation();
+    let fs = Volume::mount(fs.into_device())?;
+    assert_eq!(fs.inode(id)?.mtime, 51);
+    assert_eq!(fs.inode(id)?.generation, generation);
+    Ok(())
+}

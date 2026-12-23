@@ -484,7 +484,8 @@ impl<D: Device> Volume<D> {
         is_promised: bool,
     ) -> Result<()> {
         self.writable()?;
-        let mut inode = self.inode(id)?;
+        let before = self.inode(id)?;
+        let mut inode = before;
         let size = inode.size;
         if inode.kind != Kind::File {
             return Err(Error::Invalid);
@@ -625,7 +626,11 @@ impl<D: Device> Volume<D> {
             }
             index += count;
         }
-        changes.push(self.inode_change(id, inode)?);
+        // Another write of the same record may have said all of it.
+        inode.generation = self.next_generation()?;
+        if inode != before {
+            changes.push(self.inode_change(id, inode)?);
+        }
         self.record(changes)
     }
 
