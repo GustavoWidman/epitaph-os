@@ -524,6 +524,47 @@ fn take_tops(
     result
 }
 
+/// Takes the tunnels away whose outer packets are those of `net`, wherever
+/// their interfaces are, up to [`TOGETHER`] in one part.
+fn dismantle_tunnels(net: &Net) {
+    let mut some = Vec::new();
+    net.inet.tunnels.for_each(|port| {
+        some.push(port);
+        if some.len() == TOGETHER {
+            take_tunnels(&mem::take(&mut some));
+        }
+    });
+    take_tunnels(&some);
+}
+
+/// Takes the tunnels of `ports` away, after what stands on them: those of one
+/// namespace in one change of it.
+fn take_tunnels(ports: &[Arc<Port>]) {
+    let moving = moving();
+    let mut left = Vec::new();
+    for port in ports {
+        while let Ok(true) = thin(port) {
+            rest();
+        }
+        left.extend(port.interface());
+    }
+    while let Some(first) = left.first().cloned() {
+        let is_here = |tunnel: &Arc<Interface>| tunnel.net == first.net;
+        let (here, others) = left.into_iter().partition(is_here);
+        let _ = take_tops(&first.net, here, &mut Vec::new());
+        left = others;
+        rest();
+    }
+    // Until its interface is gone, packets may still go by a tunnel.
+    for port in ports {
+        if let What::Tunnel(tunnel) = port.what() {
+            tunnel.end();
+        }
+    }
+    drop(moving);
+    rest();
+}
+
 /// Adds to `tops` what stands on `port` and has nothing on itself, up to
 /// [`TOGETHER`].
 fn gather(port: &Port, tops: &mut Vec<Arc<Interface>>) {
@@ -675,10 +716,7 @@ fn rest() {
 /// whose outer packets were those of `net`. It takes a hold to put one there,
 /// so none comes. In between others may run and change their interfaces.
 pub fn end(net: &Net) {
-    net.inet.tunnels.for_each(|tunnel| {
-        let _ = take_apart(&tunnel, None);
-        rest();
-    });
+    dismantle_tunnels(net);
     while let Some(link) = next_to_go(net) {
         let port = &link.interface.port;
         match port.what() {
