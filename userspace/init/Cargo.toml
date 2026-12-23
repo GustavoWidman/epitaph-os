@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 activation = { path = "../../crates/activation" }
 abi = { path = "../../crates/abi" }
+autofs = { path = "../../crates/autofs" }
 bpf = { path = "../../crates/bpf" }
 dbus = { path = "../../crates/dbus" }
 epitaph = { path = "../epitaph" }

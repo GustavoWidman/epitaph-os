@@ -117,7 +117,8 @@ pub fn filesystem(kind: &str, flags: u64, options: &str) -> io::Result<OwnedFd> 
     })
 }
 
-/// A copy of the mount at `path`, with those below it.
+/// A copy of the mount at `path`, with those below it. An automount stays as
+/// it is.
 pub fn copy(path: &str) -> io::Result<OwnedFd> {
     const CLONE: libc::c_uint = 1;
     const RECURSIVE: libc::c_uint = 0x8000;
@@ -129,7 +130,7 @@ pub fn copy(path: &str) -> io::Result<OwnedFd> {
             libc::SYS_open_tree,
             libc::AT_FDCWD,
             path.as_ptr(),
-            CLONE | RECURSIVE | CLOEXEC,
+            CLONE | RECURSIVE | CLOEXEC | libc::AT_NO_AUTOMOUNT as libc::c_uint,
         )
     })
 }
@@ -152,7 +153,8 @@ pub fn attach(mount: &OwnedFd, path: &str) -> io::Result<()> {
     check(result as i32).map(drop)
 }
 
-/// Changes the mount at `path`. `EINVAL` if there is none.
+/// Changes the mount at `path`. `EINVAL` if there is none. That of an
+/// automount is no visit: a service would wait for every one of the machine.
 pub fn change(path: &str, attributes: Attributes) -> io::Result<()> {
     let path = c_string(path);
     // SAFETY: the structure is the kernel's and outlives the call, as the
@@ -162,7 +164,7 @@ pub fn change(path: &str, attributes: Attributes) -> io::Result<()> {
             libc::SYS_mount_setattr,
             libc::AT_FDCWD,
             path.as_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
+            libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT,
             &raw const attributes,
             size_of::<Attributes>(),
         )

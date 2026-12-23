@@ -4,6 +4,7 @@
 //! nobody knows, a value that makes no sense and a setting the manager does
 //! not apply each leave a [`Notice`], and none of them is dropped in silence.
 
+mod automount;
 pub mod exec;
 pub mod networks;
 pub mod program;
@@ -13,6 +14,7 @@ pub mod service;
 pub mod socket;
 mod swap_unit;
 pub mod trigger;
+pub use automount::Automount;
 pub use swap_unit::Swap;
 
 use std::collections::BTreeMap;
@@ -374,7 +376,7 @@ pub struct Install {
     pub default_instance: Option<String>,
 }
 
-/// A `.mount` or `.automount`'s own settings.
+/// A `.mount`'s own settings.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Mount {
     pub what: String,
@@ -415,6 +417,7 @@ pub enum Body {
     Scope(Box<ScopeConfig>),
     Socket(Box<Socket>),
     Mount(Box<Mount>),
+    Automount(Box<Automount>),
     Swap(Box<Swap>),
     Timer(Box<Timer>),
     Path(Box<PathWatch>),
@@ -530,6 +533,7 @@ impl Unit {
                 place: name.path().unwrap_or_default(),
                 ..Mount::default()
             })),
+            Kind::Automount => Body::Automount(Box::new(Automount::new(&name))),
             Kind::Swap => Body::Swap(Box::default()),
             Kind::Timer => Body::Timer(Box::default()),
             Kind::Path => Body::Path(Box::default()),
@@ -1022,6 +1026,7 @@ impl Unit {
             Body::Path(path) => path.set(key, value, scope),
             Body::Swap(swap) => swap.set(key, value, scope),
             Body::Mount(mount) => mount.set(key, value, scope),
+            Body::Automount(automount) => automount.set(key, value, scope),
             Body::Provided | Body::Plain => Ok(Outcome::Unknown),
         }
     }
@@ -1133,12 +1138,8 @@ impl Unit {
                     mount.place
                 )),
             },
-            Body::Provided | Body::Plain => match name.kind() {
-                Kind::Automount => {
-                    Some(format!("{} units are not supported", name.kind().suffix()))
-                }
-                _ => None,
-            },
+            Body::Automount(automount) => automount.check(name),
+            Body::Provided | Body::Plain => None,
         };
         if let Some(problem) = problem {
             self.load = Load::Bad(problem);

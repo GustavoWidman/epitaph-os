@@ -142,6 +142,15 @@ impl Unit {
                     self.add_mount_order(&mount.kind, &mount.options);
                 }
             }
+            Body::Automount(automount) => {
+                self.add_triggered();
+                paths.push(parent(&automount.place));
+                if defaults {
+                    self.add_dep(Dep::Before, Name::new("local-fs.target"));
+                    self.add_dep(Dep::After, Name::new("local-fs-pre.target"));
+                    self.until_unmounted();
+                }
+            }
             Body::Plain if self.name.kind() == Kind::Slice => self.add_parent_slice(),
             Body::Provided | Body::Plain => {}
         }
@@ -216,13 +225,14 @@ impl Unit {
         }
     }
 
-    /// The unit a socket, timer or path unit starts.
+    /// The unit a socket, timer, path or automount unit starts.
     pub fn triggered(&self) -> Option<Name> {
         let named = match &self.body {
             Body::Socket(socket) if socket.accept => return None,
             Body::Socket(socket) => &socket.service,
             Body::Timer(timer) => &timer.unit,
             Body::Path(path) => &path.unit,
+            Body::Automount(_) => return Some(self.name.with_kind(Kind::Mount)),
             _ => return None,
         };
         match named {
@@ -261,11 +271,15 @@ impl Unit {
         self.add_dep(Dep::Conflicts, shutdown);
     }
 
-    fn add_mount_order(&mut self, kind: &str, options: &str) {
-        let has = |option: &str| options.split(',').any(|it| it == option);
+    fn until_unmounted(&mut self) {
         let umount = Name::new("umount.target");
         self.add_dep(Dep::Before, umount.clone());
         self.add_dep(Dep::Conflicts, umount);
+    }
+
+    fn add_mount_order(&mut self, kind: &str, options: &str) {
+        let has = |option: &str| options.split(',').any(|it| it == option);
+        self.until_unmounted();
         // Nothing waits for a mount that may fail.
         let required = kind == "swap" || !has("nofail");
         if is_network(kind, options) {
