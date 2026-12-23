@@ -13,9 +13,13 @@
 
 extern crate alloc;
 
+mod window;
+
 use alloc::collections::BTreeMap;
 
 use abi::Errno;
+
+pub use window::Window;
 
 /// An id in the initial namespace, or a number in another.
 pub type Pid = i32;

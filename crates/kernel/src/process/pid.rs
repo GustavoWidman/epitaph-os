@@ -6,6 +6,7 @@
 use alloc::vec::Vec;
 
 use abi::Errno;
+use pids::Window;
 
 use super::{Pid, PROCESSES};
 use crate::{
@@ -24,12 +25,15 @@ struct Numbers {
     /// Ids given to processes and threads that are still being made, which
     /// no search of the process table finds.
     unborn: Vec<Pid>,
+    /// Where a search for free ids looks.
+    window: Window,
 }
 
 static NUMBERS: IrqSpinLock<Numbers> = IrqSpinLock::new(Numbers {
     next: 1,
     free_until: PID_MAX,
     unborn: Vec::new(),
+    window: Window::new(),
 });
 
 /// An id for a process or thread that is being made. It must live until
@@ -112,7 +116,7 @@ pub(crate) fn claim(pid: Pid) -> Result<NewPid, Errno> {
     }
     let mut numbers = NUMBERS.lock();
     let mut taken = false;
-    numbers.for_each_used(|used| taken |= used == pid);
+    for_each_used(&numbers.unborn, |used| taken |= used == pid);
     if taken {
         return Err(Errno::EEXIST);
     }
@@ -140,46 +144,44 @@ pub(crate) fn set_next(pid: Pid) -> Pid {
 
 impl Numbers {
     /// Moves `next` to the first free id at or above it, if there is one
-    /// below the highest, and `free_until` to the first used one after it.
+    /// below the highest, and `free_until` to the first used one after it, or
+    /// to one before that if it is far.
     fn find_free(&mut self) {
-        let mut used = Vec::new();
-        self.for_each_used(|pid| {
-            if pid >= self.next {
-                used.push(pid);
+        loop {
+            self.window.open(self.next);
+            let window = &mut self.window;
+            for_each_used(&self.unborn, |pid| window.mark(pid));
+            let free = self.window.free();
+            self.next = free.start.min(PID_MAX);
+            self.free_until = free.end.min(PID_MAX);
+            if !free.is_empty() || self.next == PID_MAX {
+                return;
             }
-        });
-        used.sort_unstable();
-        self.free_until = PID_MAX;
-        for pid in used {
-            if pid > self.next {
-                self.free_until = pid;
-                break;
-            }
-            self.next = pid + 1;
         }
     }
+}
 
-    fn for_each_used(&self, mut f: impl FnMut(Pid)) {
-        self.unborn.iter().copied().for_each(&mut f);
-        let processes = PROCESSES.lock();
-        processes.pids().for_each(&mut f);
-        for process in processes.all() {
-            let group = process.group();
-            f(group.pgid);
-            f(group.sid);
-            process
-                .state
-                .lock()
-                .lingering
+/// Calls `f` with every id that names something, the ones in `unborn` too.
+fn for_each_used(unborn: &[Pid], mut f: impl FnMut(Pid)) {
+    unborn.iter().copied().for_each(&mut f);
+    let processes = PROCESSES.lock();
+    processes.pids().for_each(&mut f);
+    for process in processes.all() {
+        let group = process.group();
+        f(group.pgid);
+        f(group.sid);
+        process
+            .state
+            .lock()
+            .lingering
+            .iter()
+            .copied()
+            .for_each(&mut f);
+        process.with_threads(|threads| {
+            threads
                 .iter()
-                .copied()
-                .for_each(&mut f);
-            process.with_threads(|threads| {
-                threads
-                    .iter()
-                    .filter_map(|task| task.user())
-                    .for_each(|thread| f(thread.tid()));
-            });
-        }
+                .filter_map(|task| task.user())
+                .for_each(|thread| f(thread.tid()));
+        });
     }
 }
