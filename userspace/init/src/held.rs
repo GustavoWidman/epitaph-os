@@ -77,10 +77,12 @@ impl Held {
         entries.map(|entry| Ok(entry?.file_name())).collect()
     }
 
-    /// Gives the directory and all in it to a user, following no link.
+    /// Gives the directory and all in it to a user, following no link. The
+    /// directory comes last: once it has the owner, all in it has, even if
+    /// this was cut short before.
     pub fn give(&self, uid: u32, gid: u32) -> io::Result<()> {
-        self.chown(Some(uid), Some(gid))?;
-        Held(self.0.try_clone()?).each_below(|file| file.chown(Some(uid), Some(gid)))
+        Held(self.0.try_clone()?).each_below(|file| file.chown(Some(uid), Some(gid)))?;
+        self.chown(Some(uid), Some(gid))
     }
 
     /// Does something about each file below the directory.
