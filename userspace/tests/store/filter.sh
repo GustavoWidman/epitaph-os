@@ -130,6 +130,49 @@ stream left right 10.83.2.2 store_masqueraded
 $router nft flush ruleset
 is "an empty ruleset" "$($router nft list ruleset)" ""
 
+# Before it leaves, a packet that crosses is still known by the interface it
+# came by. One of the router itself came by none, which is no group either.
+$router sh -c 'echo 1 > /proc/sys/net/ipv6/conf/all/forwarding'
+for name in left right; do
+    net=fd83:$([ $name = left ] && echo 1 || echo 2)
+    ip -n router address add $net::1/64 dev to-$name nodad
+    ip -n $name address add $net::2/64 dev eth0 nodad
+    ip -n $name route add default via $net::1
+done
+ip -n router link set to-left group 7
+$router ipset create came hash:net,iface
+$router ipset add came 10.83.1.0/24,to-left
+$router iptables -t mangle -A POSTROUTING -p icmp -m set --match-set came src,src
+$router nft -f - <<'RULES'
+table inet leaving {
+	chain look {
+		iifname "to-left" iif "to-left" iifgroup 7 iiftype ether oifname "to-right" counter comment "crossed"
+		iifname != "to-left" iif != "to-left" oifname "to-right" counter comment "own"
+		iifgroup != 7 counter comment "grouped"
+	}
+
+	chain postrouting {
+		type filter hook postrouting priority srcnat; policy accept;
+		icmp type echo-request jump look
+		icmpv6 type echo-request jump look
+	}
+}
+RULES
+for run in "$left" "$router"; do
+    for to in 10.83.2.2 fd83:2::2; do
+        $run ping -c 1 -W 5 $to > /dev/null || fail "no answer from $to"
+    done
+done
+is "what leaves" "$($router nft list chain inet leaving look \
+    | sed -n 's/.*packets \([0-9]*\) .*comment \(.*\)/\2 \1/p' | paste -sd ' ')" \
+    '"crossed" 2 "own" 2 "grouped" 0'
+is "what leaves by a set" "$($router iptables -t mangle -L POSTROUTING -vnx \
+    | awk '/match-set came/ { print $1 }')" 1
+$router iptables -t mangle -F POSTROUTING
+$router ipset destroy came
+$router nft delete table inet leaving
+ip -n router link set to-left group default
+
 # A blocklist, which goes to the kernel as one message of megabytes.
 {
     echo "table ip blocklist { set blocked { type ipv4_addr; size 60000; elements = {"
