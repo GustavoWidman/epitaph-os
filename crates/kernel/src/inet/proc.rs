@@ -4,6 +4,7 @@ use alloc::{string::String, sync::Arc, vec::Vec};
 use core::{
     fmt::Write,
     net::{IpAddr, SocketAddr},
+    ops::Bound,
     str::FromStr,
 };
 
@@ -12,7 +13,7 @@ use cred::UserNs;
 
 use super::{
     ports::SHARDS,
-    tcp::{Row, TcpSocket, BUCKETS},
+    tcp::{Row, TcpSocket, PARTS},
 };
 use crate::{
     namespace::Net,
@@ -103,15 +104,24 @@ fn write_line(piece: &mut Piece, line: SocketLine, names: &UserNs, v6: bool, udp
 }
 
 /// The sections of [`tcp_sockets`].
-pub(super) const TCP_SECTIONS: usize = SHARDS + BUCKETS;
+pub(super) const TCP_SECTIONS: usize = SHARDS + PARTS;
+
+/// Sockets with their keys in a section, for a [`ByKey`](crate::walk::ByKey):
+/// a hash of a connection's ends, or a place in the port table. Nothing is in
+/// the places of those that are not wanted.
+type Keyed = Vec<(u64, Option<Row>)>;
 
 /// The listeners of `net`, then the connections: those of one section from
-/// place `from` on, for a [`Walk`](crate::walk::Walk).
-pub(super) fn tcp_sockets(net: &Net, section: usize, from: usize) -> Vec<Option<Row>> {
+/// `from` on.
+pub(super) fn tcp_sockets(net: &Net, section: usize, from: Bound<u64>) -> Keyed {
     // A listener is in the port table alone; a connection, accepted ones
     // too, is in the connection table.
-    if let Some(bucket) = section.checked_sub(SHARDS) {
-        return net.inet.connections.some(bucket, from, MOST);
+    if let Some(part) = section.checked_sub(SHARDS) {
+        let rows = net.inet.connections.some(part, from, MOST);
+        return rows
+            .into_iter()
+            .map(|(hash, row)| (hash, Some(row)))
+            .collect();
     }
     in_ports(net, section, from, |socket| socket.listening())
 }
@@ -119,7 +129,7 @@ pub(super) fn tcp_sockets(net: &Net, section: usize, from: usize) -> Vec<Option<
 /// The sockets of `net` in a section of the port table that neither listen nor
 /// have a connection, as [`tcp_sockets`] gives the others. `/proc/net/tcp` has
 /// none of them, as on Linux.
-pub(super) fn bound_tcp_sockets(net: &Net, shard: usize, from: usize) -> Vec<Option<Row>> {
+pub(super) fn bound_tcp_sockets(net: &Net, shard: usize, from: Bound<u64>) -> Keyed {
     in_ports(net, shard, from, |socket| socket.is_closed())
 }
 
@@ -127,19 +137,28 @@ pub(super) fn bound_tcp_sockets(net: &Net, shard: usize, from: usize) -> Vec<Opt
 fn in_ports(
     net: &Net,
     shard: usize,
-    from: usize,
+    from: Bound<u64>,
     wanted: impl Fn(&TcpSocket) -> bool,
-) -> Vec<Option<Row>> {
-    let sockets = net.inet.tcp.sockets_from(shard, from, MOST);
+) -> Keyed {
+    let from = match from {
+        Bound::Unbounded => 0,
+        Bound::Included(place) => place,
+        Bound::Excluded(place) => place + 1,
+    };
+    let sockets = net.inet.tcp.sockets_from(shard, from as usize, MOST);
     let row = |socket: Arc<TcpSocket>| wanted(&socket).then_some(Row::Open(socket));
-    sockets.into_iter().map(|socket| row(socket?)).collect()
+    let rows = sockets.into_iter().map(|socket| socket.and_then(row));
+    (from..).zip(rows).collect()
 }
 
 fn tcp(net: &Net, names: &UserNs, piece: &mut Piece, v6: bool) {
     write_header(piece, v6, false);
-    let list = |section, from| tcp_sockets(net, section, from);
-    piece.sections(TCP_SECTIONS, list, |piece, row| {
-        write_line(piece, row.line(), names, v6, false);
+    let list = |section, from| Ok(tcp_sockets(net, section, from));
+    let sections = (0..TCP_SECTIONS).enumerate();
+    piece.by_key(sections, list, |piece, _, _, row| {
+        if let Some(row) = row {
+            write_line(piece, row.line(), names, v6, false);
+        }
     });
 }
 

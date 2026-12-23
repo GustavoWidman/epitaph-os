@@ -8,10 +8,11 @@
 //! alone, so that nobody takes the room of the machine's connections. Past a
 //! limit a connection ends at once, as on Linux.
 
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeSet, sync::Arc, vec::Vec};
 use core::{
     mem,
     net::SocketAddr,
+    ops::Bound,
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
@@ -20,6 +21,7 @@ use abi::Errno;
 use net::{
     bytes::Transmit,
     ip::Route,
+    map::{Map, Place, Room},
     tcp::{
         waiting::{Reply, Waiting},
         Segment, Seq,
@@ -35,7 +37,7 @@ use crate::{
         proc::SocketLine,
         Family, Queue, Seen, Sender, Table,
     },
-    mm::{self, asked},
+    mm,
     namespace::Net,
     sched::timer::{self, Expiry, TimerKey},
     sync::IrqSpinLock,
@@ -45,18 +47,18 @@ use crate::{
 /// interface it is on as its scope, if it is one of a link.
 pub type Key = (SocketAddr, SocketAddr);
 
-pub const BUCKETS: usize = 256;
+pub const PARTS: usize = 256;
 
 /// The share of memory that closed connections of all namespaces but the first
 /// may take, and what one takes at most, its places in the tables included.
 const SHARE: u64 = 64;
 const COST: u64 = 512;
 
-/// How many closed connections one timer interrupt ends in a bucket, and how
-/// many at a time under its lock.
+/// How many closed connections one timer interrupt ends in a part, and how many
+/// at a time under its lock.
 const ROUND: usize = 64;
 const STEP: usize = 16;
-/// How far apart the rounds are that a bucket needs for its closed connections,
+/// How far apart the rounds are that a part needs for its closed connections,
 /// unless one did not do.
 const SPACING: Duration = Duration::from_secs(1);
 const SOON: Duration = Duration::from_millis(1);
@@ -249,33 +251,35 @@ pub enum Choice {
     Asked,
 }
 
-#[derive(Default)]
-struct Bucket {
-    held: Vec<(Key, Held)>,
-    /// Runs when the first of its closed connections is over, or earlier.
-    timer: Option<TimerKey>,
-}
-
-impl Bucket {
-    fn place(&self, key: Key) -> Option<usize> {
-        self.held.iter().position(|(held, _)| *held == key)
-    }
-
-    fn get(&self, key: Key) -> Option<&Held> {
-        self.held
-            .iter()
-            .find(|(held, _)| *held == key)
-            .map(|(_, held)| held)
-    }
-
-    fn closed(&mut self, key: Key) -> Option<&mut Closed> {
-        let place = self.place(key)?;
-        match &mut self.held[place].1 {
+impl Held {
+    fn closed(&mut self) -> Option<&mut Closed> {
+        match self {
             Held::Closed(closed) => Some(closed),
             Held::Open(_) => None,
         }
     }
+}
 
+fn has(key: Key) -> impl Fn(&(Key, Held)) -> bool {
+    move |(held, _)| *held == key
+}
+
+/// The connections whose hashes choose this part, for which one CPU at a time
+/// works. The lock and what it guards have their cache lines to themselves.
+#[derive(Default)]
+#[repr(align(128))]
+struct Part(IrqSpinLock<Inner>);
+
+#[derive(Default)]
+struct Inner {
+    map: Map<(Key, Held)>,
+    /// When the wait of each closed connection is over, with its hash.
+    ends: BTreeSet<(net::Instant, u64)>,
+    /// Runs at the first of those, or earlier.
+    timer: Option<TimerKey>,
+}
+
+impl Inner {
     fn arm(&mut self, net: &Net, index: usize, at: net::Instant) {
         let at = kernel_instant(at);
         if let Some(key) = self.timer {
@@ -286,7 +290,7 @@ impl Bucket {
         }
         let round = Round {
             net: net.clone(),
-            bucket: index,
+            part: index,
         };
         self.timer = Some(timer::arm(at, Arc::new(round)));
     }
@@ -346,14 +350,14 @@ impl Drop for Count {
 }
 
 pub struct Connections {
-    buckets: Box<[IrqSpinLock<Bucket>]>,
+    parts: Box<[Part]>,
     closed: Count,
 }
 
 impl Default for Connections {
     fn default() -> Connections {
         Connections {
-            buckets: (0..BUCKETS).map(|_| IrqSpinLock::default()).collect(),
+            parts: (0..PARTS).map(|_| Part::default()).collect(),
             closed: Count::new(Some(&SHARED)),
         }
     }
@@ -368,24 +372,39 @@ impl Connections {
         }
     }
 
-    fn index(&self, key: Key) -> usize {
-        flow_hash(key.0, key.1, Table::Connections) as usize % BUCKETS
+    fn hash(key: Key) -> u64 {
+        flow_hash(key.0, key.1, Table::Connections)
     }
 
-    fn bucket(&self, key: Key) -> &IrqSpinLock<Bucket> {
-        &self.buckets[self.index(key)]
+    /// The number of the part for `hash`, whose first bits choose the chain
+    /// there.
+    fn index(hash: u64) -> usize {
+        hash as usize % PARTS
+    }
+
+    #[inline]
+    fn part(&self, hash: u64) -> &IrqSpinLock<Inner> {
+        &self.parts[Connections::index(hash)].0
+    }
+
+    /// Gives a part the array of chains that it `wants`, which nobody waits for
+    /// while it is made. Without memory for it the part stays as it is.
+    fn fit(part: &IrqSpinLock<Inner>, wants: Option<usize>) {
+        if let Some(room) = wants.and_then(Room::new) {
+            let spent = part.lock().map.grow(room);
+            drop(spent);
+        }
     }
 
     pub fn find(&self, key: Key) -> Option<Arc<TcpSocket>> {
-        match self.bucket(key).lock().get(key)? {
-            Held::Open(socket) => Some(socket.clone()),
-            Held::Closed(_) => None,
-        }
+        self.see(key)?.ok()
     }
 
     /// Looks at the connection, open or closed.
     pub fn see(&self, key: Key) -> Option<Result<Arc<TcpSocket>, Seen>> {
-        Some(match self.bucket(key).lock().get(key)? {
+        let hash = Connections::hash(key);
+        let part = self.part(hash).lock();
+        Some(match &part.map.get(hash, has(key))?.1 {
             Held::Open(socket) => Ok(socket.clone()),
             Held::Closed(closed) => Err(closed.seen()),
         })
@@ -394,27 +413,36 @@ impl Connections {
     /// Finds whom `segment` is for. A closed connection deals with it here,
     /// except that the caller has to look for a listener that begins another.
     pub fn receive(&self, key: Key, segment: &Segment, resists: bool, out: &mut Queue) -> Found {
-        let mut bucket = self.bucket(key).lock();
-        let Some(place) = bucket.place(key) else {
+        let hash = Connections::hash(key);
+        let mut guard = self.part(hash).lock();
+        let part = &mut *guard;
+        let Some((_, held)) = part.map.get_mut(hash, has(key)) else {
             return Found::Nobody;
         };
-        let closed = match &mut bucket.held[place].1 {
+        let closed = match held {
             Held::Open(socket) => return Found::Open(socket.clone()),
             Held::Closed(closed) => closed,
         };
+        let before = closed.waiting.until();
         let reply = closed.waiting.input(now(), segment, resists);
+        let until = closed.waiting.until();
+        if until != before {
+            // Never earlier, so the timer can stay.
+            part.ends.remove(&(before, hash));
+            part.ends.insert((until, hash));
+        }
         match reply {
             Reply::Nothing => return Found::Done,
             Reply::Begin(iss) => return Found::Begin(iss),
             Reply::Acknowledge => {
                 let acknowledgment = closed.acknowledge(key);
-                drop(bucket);
+                drop(guard);
                 acknowledgment.send(out);
                 return Found::Done;
             }
             Reply::End | Reply::Reset => {}
         }
-        drop(bucket);
+        drop(guard);
         self.end(&out.net.inet.tcp, key);
         match reply {
             Reply::Reset => Found::Refused,
@@ -424,9 +452,12 @@ impl Connections {
 
     /// Has a closed connection answer a segment that no listener took.
     pub fn acknowledge(&self, key: Key, out: &mut Queue) {
+        let hash = Connections::hash(key);
         let acknowledgment = {
-            let mut bucket = self.bucket(key).lock();
-            bucket.closed(key).map(|closed| closed.acknowledge(key))
+            let mut part = self.part(hash).lock();
+            let held = part.map.get_mut(hash, has(key));
+            held.and_then(|(_, held)| held.closed())
+                .map(|closed| closed.acknowledge(key))
         };
         if let Some(acknowledgment) = acknowledgment {
             acknowledgment.send(out);
@@ -435,16 +466,16 @@ impl Connections {
 
     /// Whether a new connection may have the addresses `key`.
     pub fn is_free(&self, net: &Net, key: Key, choice: Choice) -> bool {
-        match self.bucket(key).lock().get(key) {
+        let hash = Connections::hash(key);
+        match self.part(hash).lock().map.get(hash, has(key)) {
             None => true,
-            Some(Held::Open(_)) => false,
-            Some(Held::Closed(closed)) => closed.gives_way(net, key, choice),
+            Some((_, Held::Open(_))) => false,
+            Some((_, Held::Closed(closed))) => closed.gives_way(net, key, choice),
         }
     }
 
     /// Puts `socket` in the table under `key`. A closed connection there that
-    /// gives way comes back, for [`Connections::replaced`]. `ENOMEM` if there is
-    /// no memory for one more.
+    /// gives way comes back, for [`Connections::replaced`].
     pub fn add(
         &self,
         net: &Net,
@@ -452,31 +483,53 @@ impl Connections {
         socket: Arc<TcpSocket>,
         choice: Choice,
     ) -> Result<Option<Closed>, Errno> {
-        let mut bucket = self.bucket(key).lock();
-        let Some(place) = bucket.place(key) else {
-            asked::grow(&mut bucket.held, 1)?;
-            bucket.held.push((key, Held::Open(socket)));
+        let hash = Connections::hash(key);
+        let place = Place::new(hash, (key, Held::Open(socket)));
+        let mut guard = self.part(hash).lock();
+        let part = &mut *guard;
+        let Some((_, held)) = part.map.get_mut(hash, has(key)) else {
+            part.map.put(place);
+            let wants = part.map.wants();
+            drop(guard);
+            Connections::fit(self.part(hash), wants);
             return Ok(None);
         };
-        match &bucket.held[place].1 {
+        match held {
             Held::Closed(closed) if closed.gives_way(net, key, choice) => {}
             _ => return Err(Errno::EADDRNOTAVAIL),
         }
-        match mem::replace(&mut bucket.held[place].1, Held::Open(socket)) {
-            Held::Closed(closed) => Ok(Some(*closed)),
+        match mem::replace(held, place.into_value().1) {
+            Held::Closed(closed) => {
+                part.ends.remove(&(closed.waiting.until(), hash));
+                Ok(Some(*closed))
+            }
             Held::Open(_) => unreachable!("only a closed one gives way"),
         }
     }
 
     pub fn remove(&self, key: Key, socket: *const TcpSocket) {
-        let mut bucket = self.bucket(key).lock();
-        let is_it = |(held, connection): &(Key, Held)| {
-            matches!(connection, Held::Open(open) if Arc::as_ptr(open) == socket) && *held == key
+        self.take(
+            key,
+            |held| matches!(held, Held::Open(open) if Arc::as_ptr(open) == socket),
+        );
+    }
+
+    /// Takes the connection out if it `is` the one that is meant.
+    fn take(&self, key: Key, is: impl Fn(&Held) -> bool) -> Option<Held> {
+        let hash = Connections::hash(key);
+        let (held, wants) = {
+            let mut guard = self.part(hash).lock();
+            let part = &mut *guard;
+            let (_, held) = part
+                .map
+                .remove(hash, |(other, held)| *other == key && is(held))?;
+            if let Held::Closed(closed) = &held {
+                part.ends.remove(&(closed.waiting.until(), hash));
+            }
+            (held, part.map.wants())
         };
-        // Those that end a namespace take the last ones first.
-        if let Some(place) = bucket.held.iter().rposition(is_it) {
-            bucket.held.swap_remove(place);
-        }
+        Connections::fit(self.part(hash), wants);
+        Some(held)
     }
 
     /// Makes room for one more closed connection, unless there are `most` in
@@ -494,26 +547,24 @@ impl Connections {
     /// Puts `closed`, for which there is room, in the place of the socket that
     /// has the addresses `key`.
     pub fn close(&self, net: &Net, key: Key, closed: Box<Closed>) {
-        let index = self.index(key);
+        let hash = Connections::hash(key);
         let until = closed.waiting.until();
-        let mut bucket = self.buckets[index].lock();
-        let place = bucket.place(key).expect("the socket is there");
-        let socket = mem::replace(&mut bucket.held[place].1, Held::Closed(closed));
-        bucket.arm(net, index, until);
-        drop(bucket);
+        let mut guard = self.part(hash).lock();
+        let part = &mut *guard;
+        let (_, held) = part
+            .map
+            .get_mut(hash, has(key))
+            .expect("the socket is there");
+        let socket = mem::replace(held, Held::Closed(closed));
+        part.ends.insert((until, hash));
+        part.arm(net, Connections::index(hash), until);
+        drop(guard);
         drop(socket);
     }
 
     /// Ends the wait of a closed connection.
     pub fn end(&self, ports: &Ports<TcpSocket>, key: Key) {
-        let over = {
-            let mut bucket = self.bucket(key).lock();
-            let place = bucket.place(key);
-            place
-                .filter(|&place| matches!(bucket.held[place].1, Held::Closed(_)))
-                .map(|place| bucket.held.swap_remove(place).1)
-        };
-        if let Some(Held::Closed(closed)) = over {
+        if let Some(Held::Closed(closed)) = self.take(key, |held| matches!(held, Held::Closed(_))) {
             self.replaced(ports, key, *closed);
         }
     }
@@ -526,46 +577,53 @@ impl Connections {
         }
     }
 
-    /// The connections in `bucket` from place `from` on, at most `most`.
-    pub fn some(&self, bucket: usize, from: usize, most: usize) -> Vec<Option<Row>> {
-        let bucket = self.buckets[bucket].lock();
-        let some = bucket.held.iter().skip(from).take(most);
-        some.map(|(key, held)| Some(held.row(*key))).collect()
+    /// Connections of a part with their hashes, from the hash `from` on in the
+    /// order of those: `most` or a few more, as those with one hash come
+    /// together. If they are fewer there are no more.
+    pub fn some(&self, part: usize, from: Bound<u64>, most: usize) -> Vec<(u64, Row)> {
+        let part = self.parts[part].0.lock();
+        part.map
+            .some(from, most, |(key, held)| Some(held.row(*key)))
     }
 
     /// The connection, open or closed, as a list shows it.
     pub fn row(&self, key: Key) -> Option<Row> {
-        self.bucket(key).lock().get(key).map(|held| held.row(key))
+        let hash = Connections::hash(key);
+        let part = self.part(hash).lock();
+        part.map.get(hash, has(key)).map(|(_, held)| held.row(key))
     }
 
     /// Ends up to `most` connections of a network namespace that is over, and
     /// reports whether there are more. The ports are nobody's any more.
     pub fn end_some(&self, most: usize) -> bool {
         let mut left = most;
-        for bucket in self.buckets.iter() {
-            loop {
+        for part in self.parts.iter() {
+            let (mut from, mut is_last) = (0, false);
+            while !is_last {
                 if left == 0 {
                     return true;
                 }
-                let mut locked = bucket.lock();
-                if let Some(key) = locked.timer.take() {
+                let mut some = Vec::with_capacity(left);
+                let mut inner = part.0.lock();
+                if let Some(key) = inner.timer.take() {
                     timer::cancel(key);
                 }
-                let Some((key, held)) = locked.held.last() else {
-                    break;
-                };
-                left -= 1;
-                if let Held::Open(socket) = held {
-                    let (key, socket) = (*key, socket.clone());
-                    drop(locked);
-                    socket.abort();
-                    self.remove(key, Arc::as_ptr(&socket));
-                    continue;
+                is_last = inner.map.page(&mut from, &mut left, |_, (key, held)| {
+                    let socket = match held {
+                        Held::Open(socket) => Some(socket.clone()),
+                        Held::Closed(_) => None,
+                    };
+                    some.push((*key, socket));
+                });
+                drop(inner);
+                for (key, socket) in some {
+                    if let Some(socket) = socket {
+                        socket.abort();
+                    }
+                    if let Some(Held::Closed(_)) = self.take(key, |_| true) {
+                        self.closed.remove();
+                    }
                 }
-                let closed = locked.held.pop();
-                drop(locked);
-                drop(closed);
-                self.closed.remove();
             }
         }
         false
@@ -595,68 +653,60 @@ impl Closed {
     }
 }
 
-/// A closed connection that left the table.
-type Over = (Key, Box<Closed>);
-
-/// Ends the closed connections of a bucket whose time is up.
+/// Ends the closed connections of a part whose time is up.
 struct Round {
     net: Net,
-    bucket: usize,
+    part: usize,
 }
 
 impl Round {
-    /// Takes up to [`STEP`] of them out of the bucket, from place `from` on.
-    fn step(&self, from: &mut usize) -> ([Option<Over>; STEP], usize) {
+    /// Takes up to [`STEP`] of them out of the part, and says whether others may
+    /// be over too.
+    fn step(&self) -> bool {
+        let inet = &self.net.inet;
+        let part = &inet.connections.parts[self.part].0;
         let (mut over, mut count) = ([const { None }; STEP], 0);
         let now = now();
-        let mut bucket = self.net.inet.connections.buckets[self.bucket].lock();
-        while count < STEP && *from < bucket.held.len() {
-            let is_over = matches!(&bucket.held[*from].1, Held::Closed(closed)
-                if closed.waiting.until() <= now);
-            if !is_over {
-                *from += 1;
-                continue;
-            }
-            if let (key, Held::Closed(closed)) = bucket.held.swap_remove(*from) {
-                over[count] = Some((key, closed));
-                count += 1;
+        let mut guard = part.lock();
+        let inner = &mut *guard;
+        while count < STEP {
+            let Some(&(until, hash)) = inner.ends.first().filter(|(until, _)| *until <= now) else {
+                break;
+            };
+            inner.ends.pop_first();
+            over[count] = inner.map.remove(
+                hash,
+                |(_, held)| matches!(held, Held::Closed(closed) if closed.waiting.until() == until),
+            );
+            count += 1;
+        }
+        let wants = inner.map.wants();
+        drop(guard);
+        Connections::fit(part, wants);
+        for (key, held) in over.into_iter().flatten() {
+            if let Held::Closed(closed) = held {
+                inet.connections.replaced(&inet.tcp, key, *closed);
             }
         }
-        (over, count)
+        count == STEP
     }
 }
 
 impl Expiry for Round {
     fn expire(self: Arc<Self>, key: TimerKey) {
-        let connections = &self.net.inet.connections;
-        let mut from = 0;
-        let mut is_done = false;
-        for _ in 0..ROUND / STEP {
-            let (over, count) = self.step(&mut from);
-            for (key, closed) in over.into_iter().flatten() {
-                connections.replaced(&self.net.inet.tcp, key, *closed);
-            }
-            if count < STEP {
-                is_done = true;
-                break;
-            }
-        }
-        let mut bucket = connections.buckets[self.bucket].lock();
-        if bucket.timer != Some(key) {
+        let are_more = (0..ROUND / STEP).all(|_| self.step());
+        let mut inner = self.net.inet.connections.parts[self.part].0.lock();
+        if inner.timer != Some(key) {
             // Another is armed, or the namespace is over.
             return;
         }
-        bucket.timer = None;
-        let ends = bucket.held.iter().filter_map(|(_, held)| match held {
-            Held::Closed(closed) => Some(closed.waiting.until()),
-            Held::Open(_) => None,
-        });
-        if let Some(next) = ends.min() {
-            let next = match is_done {
-                true => next.max(now() + SPACING),
-                false => now() + SOON,
+        inner.timer = None;
+        if let Some(&(next, _)) = inner.ends.first() {
+            let next = match are_more {
+                true => now() + SOON,
+                false => next.max(now() + SPACING),
             };
-            bucket.arm(&self.net, self.bucket, next);
+            inner.arm(&self.net, self.part, next);
         }
     }
 }
