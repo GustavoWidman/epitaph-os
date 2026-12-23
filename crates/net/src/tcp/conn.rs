@@ -997,6 +997,11 @@ impl Connection {
                 self.persist_at = Some(now + self.probe_interval());
             }
         }
+        // The time may have become longer since the timer was set.
+        let patience = self.last_heard + self.config.keep_idle;
+        if due(self.keepalive_at) && self.keepalive_probes == 0 && patience > now {
+            self.keepalive_at = Some(patience);
+        }
         if due(self.keepalive_at) {
             self.keepalive_at = None;
             if u32::from(self.keepalive_probes) >= self.config.keep_count {

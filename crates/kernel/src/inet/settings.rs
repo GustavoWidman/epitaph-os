@@ -38,6 +38,11 @@ pub struct Settings {
     /// `tcp_abort_on_overflow`: not 0 to reset a connection that finds the
     /// accept queue full, instead of having it try again.
     pub tcp_abort_on_overflow: AtomicI32,
+    /// `tcp_keepalive_time` and `tcp_keepalive_intvl` in seconds, and
+    /// `tcp_keepalive_probes`, for sockets that do not set their own.
+    pub tcp_keepalive_time: AtomicI32,
+    pub tcp_keepalive_intvl: AtomicI32,
+    pub tcp_keepalive_probes: AtomicI32,
     /// `tcp_migrate_req`: 1 to migrate queued and half-open connections of a
     /// closed or shut down `SO_REUSEPORT` listener to another in its group.
     pub tcp_migrate_req: AtomicI32,
@@ -80,6 +85,9 @@ impl Default for Settings {
             hash_policy6: AtomicI32::new(0),
             ttl: AtomicI32::new(super::DEFAULT_TTL.into()),
             tcp_abort_on_overflow: AtomicI32::new(0),
+            tcp_keepalive_time: AtomicI32::new(7200),
+            tcp_keepalive_intvl: AtomicI32::new(75),
+            tcp_keepalive_probes: AtomicI32::new(9),
             tcp_migrate_req: AtomicI32::new(0),
             tcp_orphan_retries: AtomicI32::new(0),
             tcp_max_tw_buckets: AtomicI32::new(super::tcp::default_limit()),

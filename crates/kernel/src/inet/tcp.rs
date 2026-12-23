@@ -18,7 +18,7 @@ use alloc::{
 use core::{
     net::{IpAddr, SocketAddr},
     ops::Range,
-    sync::atomic::{AtomicBool, AtomicU8, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering},
     time::Duration,
 };
 
@@ -41,7 +41,9 @@ use super::{
     now,
     pair::{self, End, Given, Pair, Wish},
     ports::{Held, Hold, Holder, ReuseportGroup, Taker},
-    scoped, starts,
+    scoped,
+    settings::Settings,
+    starts,
     stats::Stat,
     Common, Family, Origin, Owner, Path, Queue, Seen, Sender, SEGMENT_LIMIT,
 };
@@ -88,9 +90,11 @@ pub struct Options {
     pub common: Common,
     pub nodelay: bool,
     pub cork: bool,
-    pub keep_idle: Duration,
-    pub keep_interval: Duration,
-    pub keep_count: u32,
+    /// When keepalive probes go, each as the network namespace says unless the
+    /// program does.
+    pub keep_idle: Option<Duration>,
+    pub keep_interval: Option<Duration>,
+    pub keep_count: Option<u8>,
     pub defer_accept: u32,
     pub syn_count: u32,
     pub max_segment: u32,
@@ -117,9 +121,9 @@ impl Default for Options {
             common: Common::default(),
             nodelay: false,
             cork: false,
-            keep_idle: config.keep_idle,
-            keep_interval: config.keep_interval,
-            keep_count: config.keep_count,
+            keep_idle: None,
+            keep_interval: None,
+            keep_count: None,
             defer_accept: 0,
             syn_count: config.syn_retries,
             max_segment: 0,
@@ -146,8 +150,31 @@ impl Options {
         }
     }
 
+    /// After how long without a word from the peer a keepalive probe goes, how
+    /// long after it the next one, and how many without an answer.
+    pub fn keep(&self, settings: &Settings) -> (Duration, Duration, u32) {
+        let number = |value: &AtomicI32| value.load(Ordering::Relaxed) as u32;
+        let time = |value| Duration::from_secs(number(value).into());
+        (
+            self.keep_idle
+                .unwrap_or_else(|| time(&settings.tcp_keepalive_time)),
+            self.keep_interval
+                .unwrap_or_else(|| time(&settings.tcp_keepalive_intvl)),
+            self.keep_count
+                .map_or_else(|| number(&settings.tcp_keepalive_probes), u32::from),
+        )
+    }
+
+    /// [`Self::keep`] as a connection goes by it. A setting can be 0, and with
+    /// a peer that answers the timer would go off again at once for ever.
+    fn keep_times(&self, settings: &Settings) -> (Duration, Duration, u32) {
+        let (idle, interval, count) = self.keep(settings);
+        (idle.max(LEAST_KEEP), interval.max(LEAST_KEEP), count)
+    }
+
     /// The connection's configuration for packets that take `path`.
-    fn config(&self, path: Path) -> Config {
+    fn config(&self, path: Path, settings: &Settings) -> Config {
+        let (keep_idle, keep_interval, keep_count) = self.keep_times(settings);
         Config {
             mtu: path.mtu,
             advmss: path.advmss as u32,
@@ -158,9 +185,9 @@ impl Options {
             nodelay: self.nodelay,
             cork: self.cork,
             keepalive: self.common.keepalive,
-            keep_idle: self.keep_idle,
-            keep_interval: self.keep_interval,
-            keep_count: self.keep_count,
+            keep_idle,
+            keep_interval,
+            keep_count,
             syn_retries: self.syn_count,
             // Each run of the timer looks at the setting.
             orphan_retries: 0,
@@ -240,6 +267,10 @@ impl Listen {
 /// How often a deferred connection finds the accept queue full before it ends:
 /// as often as a SYN-ACK is sent again.
 const MAX_DEFERRALS: u8 = 5;
+
+/// The shortest time between two keepalive probes, and the shortest that a
+/// socket can ask for.
+const LEAST_KEEP: Duration = Duration::from_secs(1);
 
 /// The listener of a connection not yet in an accept queue.
 struct Parent {
@@ -1000,7 +1031,7 @@ impl TcpSocket {
                 })?;
             }
         }
-        let config = state.options.config(path);
+        let config = state.options.config(path, &self.net.inet.settings);
         let sender = state.sender();
         let start = now();
         let connection = Connection::connect(config, local, remote, iss, ts_offset, start);
@@ -1765,6 +1796,11 @@ impl TcpSocket {
         self.state.lock().options
     }
 
+    /// [`Options::keep`] in the network namespace of the socket.
+    pub fn keep(&self) -> (Duration, Duration, u32) {
+        self.options().keep(&self.net.inet.settings)
+    }
+
     /// TCP_FASTOPEN controls a listener's queue, including before listen.
     pub fn set_fastopen(&self, backlog: i32) -> Result<(), Errno> {
         let mut state = self.state.lock();
@@ -1848,7 +1884,7 @@ impl TcpSocket {
             change(&mut state.options);
             let options = state.options;
             if let Phase::Connected(connection) = &mut state.phase {
-                let config = options.config(Path {
+                let path = Path {
                     v6: connection.remote().ip().is_ipv6(),
                     gateway: false,
                     hop_limit: connection
@@ -1864,7 +1900,8 @@ impl TcpSocket {
                     device: 0,
                     source: None,
                     oif: 0,
-                });
+                };
+                let config = options.config(path, &self.net.inet.settings);
                 connection.config.nodelay = config.nodelay;
                 connection.config.user_timeout = config.user_timeout;
                 if quick_ack {
@@ -2645,7 +2682,7 @@ impl TcpSocket {
             groups,
         );
         let mut state = child.state.lock();
-        let config = options.config(path);
+        let config = options.config(path, &self.net.inet.settings);
         let (iss, ts_offset) = starts(local, remote);
         let iss = begin.unwrap_or(iss);
         let connection = Connection::accept(config, local, remote, segment, iss, ts_offset, now());
@@ -2952,11 +2989,14 @@ impl Expiry for TcpSocket {
                 state.timer = None;
             }
             let is_orphan = state.orphan.is_some();
+            let settings = &self.net.inet.settings;
+            let keep = state.options.keep_times(settings);
             let Phase::Connected(connection) = &mut state.phase else {
                 return;
             };
-            let retries = &self.net.inet.settings.tcp_orphan_retries;
-            connection.config.orphan_retries = retries.load(Ordering::Relaxed) as u32;
+            let config = &mut connection.config;
+            config.orphan_retries = settings.tcp_orphan_retries.load(Ordering::Relaxed) as u32;
+            (config.keep_idle, config.keep_interval, config.keep_count) = keep;
             let at = now();
             let is_silent = is_orphan && connection.tries_again(at);
             let events = if is_silent && orphans::are_too_many(connection.weight(at), at) {

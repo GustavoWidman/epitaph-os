@@ -1006,9 +1006,9 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
                 TCP_INQ => int(options.common.tells.has(Tells::TCP_INQ).into()),
                 TCP_NODELAY => int(options.nodelay.into()),
                 TCP_CORK => int(options.cork.into()),
-                TCP_KEEPIDLE => int(options.keep_idle.as_secs() as i64),
-                TCP_KEEPINTVL => int(options.keep_interval.as_secs() as i64),
-                TCP_KEEPCNT => int(options.keep_count.into()),
+                TCP_KEEPIDLE => int(tcp.keep().0.as_secs() as i64),
+                TCP_KEEPINTVL => int(tcp.keep().1.as_secs() as i64),
+                TCP_KEEPCNT => int(tcp.keep().2.into()),
                 TCP_SYNCNT => int(options.syn_count.into()),
                 TCP_DEFER_ACCEPT => int(options.defer_accept.into()),
                 TCP_USER_TIMEOUT => int(options.user_timeout.into()),
@@ -1441,15 +1441,15 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 TCP_CORK => tcp.set_options(|options| options.cork = number != 0),
                 TCP_KEEPIDLE => {
                     let idle = seconds(1, 32767)?;
-                    tcp.set_options(|options| options.keep_idle = idle);
+                    tcp.set_options(|options| options.keep_idle = Some(idle));
                 }
                 TCP_KEEPINTVL => {
                     let interval = seconds(1, 32767)?;
-                    tcp.set_options(|options| options.keep_interval = interval);
+                    tcp.set_options(|options| options.keep_interval = Some(interval));
                 }
                 TCP_KEEPCNT => {
                     seconds(1, 127)?;
-                    tcp.set_options(|options| options.keep_count = number as u32);
+                    tcp.set_options(|options| options.keep_count = Some(number as u8));
                 }
                 TCP_SYNCNT => {
                     seconds(1, 127)?;
