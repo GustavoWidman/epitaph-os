@@ -1,6 +1,9 @@
-//! Writes to a disk itself rather than to a file on it: one that says it is
+//! Writes to a disk itself rather than to a file on it. One that says it is
 //! durable empties the disk's own cache, however it says so, as the flush
-//! counters of a loop device and of the spare disk tell.
+//! counters of a loop device and of the spare disk tell. One that the disk did
+//! not take fails the `fsync` of everyone who had the disk open, once each,
+//! and of one who opens it later only if nobody was told, even where the write
+//! itself had failed: block 9 of /bad-write on the spare disk does not write.
 
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
@@ -8,6 +11,7 @@ use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::process::Command;
 
+use cases::aio::{Context, Iocb, PWRITE};
 use cases::fail;
 use cases::identity::{expect, must};
 use cases::raw::{call, Sys};
@@ -17,11 +21,13 @@ use disk::device::{counters, whole, Aligned, O_DIRECT};
 const IMAGE: &str = "/raw-disk-writes.img";
 const IMAGE_BYTES: u64 = 1 << 20;
 const BLOCK: usize = 4096;
+const BAD_BLOCK: usize = 9;
 const RWF_DSYNC: u32 = 2;
 const RWF_SYNC: u32 = 4;
 const O_DSYNC: i32 = 0o10000;
 const O_SYNC: i32 = 0o4010000;
 const F_SETFL: u64 = 4;
+const EIO: i32 = 5;
 
 fn run(tool: &str, args: &[&str]) -> String {
     let output = must(
@@ -126,11 +132,105 @@ fn number(path: &str) -> (u64, u64) {
     ((number >> 8) & 0xfff, number & 0xff)
 }
 
+fn synced(file: &File) -> Result<(), Option<i32>> {
+    file.sync_all().map_err(|err| err.raw_os_error())
+}
+
+#[derive(Debug, Clone, Copy)]
+enum By {
+    Pwrite,
+    Vectors,
+    Ring,
+    Aio,
+}
+
+/// Writes the block that the disk does not take. Epitaph writes it at once and
+/// so says it here already, Linux at the next `fsync`.
+fn lose(file: &File, at: u64, by: By) {
+    let data = [1; BLOCK];
+    let fd = file.as_raw_fd();
+    let plain = |result: Result<u64, i32>| result.map_or_else(|err| -err, |done| done as i32);
+    let done = match by {
+        By::Pwrite => {
+            let args = [fd as u64, data.as_ptr() as u64, BLOCK as u64, at];
+            plain(call(Sys::pwrite64, args))
+        }
+        By::Vectors => {
+            let (first, second) = data.split_at(BLOCK / 2);
+            let vectors = [Vector::of(first), Vector::of(second)];
+            let args = [fd as u64, vectors.as_ptr() as u64, 2, at, 0];
+            plain(call(Sys::pwritev, args))
+        }
+        By::Ring => Ring::new(1).run(Sqe::new(Op::WRITE, 1).on(file).from(&data).off(at)),
+        By::Aio => {
+            let context = Context::new(1);
+            let write = Iocb::new(PWRITE, fd, 1).with(data.as_ptr(), BLOCK, at as i64);
+            must(context.submit(&mut [write]), "io_submit");
+            let done = context.results(1)[0].1 as i32;
+            must(context.destroy(), "io_destroy");
+            done
+        }
+    };
+    if ![BLOCK as i32, -EIO].contains(&done) {
+        fail(format!("a write to the bad block by {by:?}: {done}"));
+    }
+}
+
+fn lost_writes() {
+    let disk = run("findfs", &["LABEL=spare"]);
+    let blocks = run("debugfs", &["-R", "blocks /bad-write", &disk]);
+    let bad = blocks.split_whitespace().nth(BAD_BLOCK);
+    let Some(bad) = bad.and_then(|block| block.parse::<u64>().ok()) else {
+        fail(format!("the blocks of /bad-write: {blocks}"))
+    };
+    let bad = bad * BLOCK as u64;
+
+    let (writer, other) = (open(&disk, 0), open(&disk, 0));
+    expect(synced(&other), Ok(()), "fsync before");
+    lose(&writer, bad, By::Pwrite);
+    expect(synced(&writer), Err(Some(EIO)), "fsync by the writer");
+    expect(synced(&writer), Ok(()), "the writer again");
+    expect(synced(&other), Err(Some(EIO)), "fsync by the other");
+    expect(synced(&other), Ok(()), "the other again");
+    let late = open(&disk, 0);
+    expect(
+        synced(&late),
+        Ok(()),
+        "fsync of one opened after it was told",
+    );
+
+    lose(&writer, bad, By::Pwrite);
+    let latest = open(&disk, 0);
+    for (file, name) in [(&latest, "latest"), (&late, "late"), (&writer, "writer")] {
+        let result = file.sync_data().map_err(|err| err.raw_os_error());
+        expect(result, Err(Some(EIO)), &format!("fdatasync by the {name}"));
+        expect(synced(file), Ok(()), &format!("the {name} again"));
+    }
+
+    for by in [By::Vectors, By::Ring, By::Aio] {
+        lose(&writer, bad, by);
+        let what = format!("fsync after a write by {by:?}");
+        expect(synced(&writer), Err(Some(EIO)), &what);
+        expect(synced(&writer), Ok(()), &format!("the next {what}"));
+    }
+
+    // A write past the page cache is told of at once, and only then.
+    let direct = open(&disk, O_DIRECT);
+    let mut data = Aligned::new(BLOCK);
+    data.fill(1);
+    let written = direct
+        .write_at(&data, bad)
+        .map_err(|err| err.raw_os_error());
+    expect(written, Err(Some(EIO)), "a direct write");
+    expect(synced(&direct), Ok(()), "fsync after a direct write");
+}
+
 fn main() {
     // Where findfs looks for the disks.
     if !Path::new("/sys/block").exists() {
         run("mount", &["-t", "sysfs", "none", "/sys"]);
     }
+    lost_writes();
     on_loop_disk();
     let disk = run("findfs", &["LABEL=spare"]);
     durable_writes(&disk, whole(number(&disk)), 0);

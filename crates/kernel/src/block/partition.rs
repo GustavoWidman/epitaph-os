@@ -5,6 +5,7 @@ use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::{fmt::Write, sync::atomic::AtomicBool};
 
 use abi::Errno;
+use vfs::WriteErrors;
 
 use super::{file, publish, withdraw, BlockDevice, Cache, Numbers, SECTOR_SIZE};
 use crate::{
@@ -191,6 +192,7 @@ fn partition(
         removed: AtomicBool::new(false),
         swap: AtomicBool::new(false),
         cache: Cache::new(),
+        lost: WriteErrors::default(),
         stats: Arc::default(),
     })
 }

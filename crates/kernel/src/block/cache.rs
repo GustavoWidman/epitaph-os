@@ -45,6 +45,16 @@ pub fn page_address(page: &Page, offset: usize) -> u64 {
     PhysAddr::from_direct(page.as_ptr() as u64 + offset as u64).as_u64()
 }
 
+/// Sends the writes of `batch` and waits for them. The next `fsync` of the
+/// disk itself hears of data that it did not take.
+fn finish(device: &BlockDevice, batch: Batch<'_>) -> Result<(), Errno> {
+    let written = batch.submit().wait();
+    if written.is_err() {
+        device.lost.record(Errno::EIO);
+    }
+    written
+}
+
 impl Cache {
     pub fn new() -> Cache {
         Cache {
@@ -207,7 +217,7 @@ impl Cache {
             )?;
             at += len as u64;
         }
-        batch.submit().wait()
+        finish(device, batch)
     }
 
     /// Writes each `(offset, bytes)` of `writes`, whole pages or whole
@@ -305,7 +315,7 @@ impl Cache {
                         Ok(page) => page,
                         // The pages of the writes so far serve again.
                         Err(_) => {
-                            mem::replace(&mut writing, batch()).submit().wait()?;
+                            finish(device, mem::replace(&mut writing, batch()))?;
                             self.settle(pages, &Ok(()));
                             kept = 1;
                             mm::kept_page()?
@@ -317,7 +327,7 @@ impl Cache {
             store(&page, within, data);
             writing.page(Op::Write, offset / SECTOR_SIZE, &page, within, data.len())?;
         }
-        writing.submit().wait()
+        finish(device, writing)
     }
 
     /// Sweeps the cache for pages to drop under memory pressure; see

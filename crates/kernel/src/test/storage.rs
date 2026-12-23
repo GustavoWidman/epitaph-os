@@ -357,6 +357,7 @@ pub(super) fn ram_device_with(
         removed: Default::default(),
         swap: Default::default(),
         cache: Cache::new(),
+        lost: Default::default(),
         stats: Default::default(),
     });
     (device, ram)
