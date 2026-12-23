@@ -10,7 +10,7 @@ use core::ops::Range;
 
 use epitaph_boot::{
     elf::{KernelImage, Machine, NOTE_HANDOVER},
-    map::{place_for_notes, FRAME_NOTE_SIZE},
+    map::{place_for_notes, BOOT_INFO_ROOM, FRAME_NOTE_SIZE},
     memory_type_is_loaded, EfiMemoryDescriptor, BOOT_INFO_VERSION, PAGE_SIZE,
     UEFI_MEMORY_TYPE_CONVENTIONAL,
 };
@@ -138,11 +138,14 @@ pub fn with_kernel(
 /// The addresses that no part of the next kernel may have, so that it finds a
 /// place for its notes on frames wherever else its parts are. `kept` is what
 /// it cannot have for them anyway. It may note more on a frame than this
-/// kernel does: there is room for twice as much if the memory has it.
+/// kernel does: there is room for twice as much if the memory has it. The
+/// pages that it keeps behind them matter more than that.
 pub fn room_for_notes(map: &[EfiMemoryDescriptor], kept: Vec<Taken>) -> Option<Range<u64>> {
     let map = with_kernel(map, kept).ok()?;
-    let place = |note_size| place_for_notes(map.iter().copied(), note_size);
-    let pages = place(2 * FRAME_NOTE_SIZE).or_else(|| place(FRAME_NOTE_SIZE))?;
+    let pages = [BOOT_INFO_ROOM, 0]
+        .into_iter()
+        .flat_map(|behind| [2 * FRAME_NOTE_SIZE, FRAME_NOTE_SIZE].map(|size| (size, behind)))
+        .find_map(|(size, behind)| place_for_notes(map.iter().copied(), size, behind))?;
     Some(pages.start as u64 * PAGE_SIZE..pages.end as u64 * PAGE_SIZE)
 }
 

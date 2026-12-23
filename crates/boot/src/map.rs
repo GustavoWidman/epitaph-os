@@ -10,6 +10,11 @@ use crate::{memory_type_is_ram, EfiMemoryDescriptor, PAGE_SIZE, RAM_END};
 /// The kernel's notes on a frame, in bytes.
 pub const FRAME_NOTE_SIZE: usize = 16;
 
+/// How many pages a kernel keeps behind its notes on frames, for what it tells
+/// a next kernel that takes over its programs: by then no other memory is sure
+/// to be free in one piece.
+pub const BOOT_INFO_ROOM: usize = (1 << 20) / PAGE_SIZE as usize;
+
 /// Pages below 1 MiB that the kernel keeps for code that a CPU runs in real
 /// mode.
 pub const LOW_PAGES: usize = 4;
@@ -49,6 +54,9 @@ pub struct Layout {
     pub frames: Runs,
     /// Where the notes on each of their pages go.
     pub notes: Range<usize>,
+    /// [`BOOT_INFO_ROOM`] right behind them, or none if no range is long
+    /// enough for both.
+    pub room: Range<usize>,
     /// [`LOW_PAGES`] below 1 MiB, if the firmware left any.
     pub low: Option<Range<usize>>,
 }
@@ -63,41 +71,55 @@ impl Layout {
             return Err(Error::NoRam);
         }
         let mut usable = usable(memory_map);
-        let notes = first_long_enough(usable.clone(), &frames, FRAME_NOTE_SIZE)
+        let place = |behind| {
+            let place = first_long_enough(usable.clone(), &frames, FRAME_NOTE_SIZE, behind)?;
+            let end = place.end - behind;
+            Some((place.start..end, end..place.end))
+        };
+        let (notes, room) = place(BOOT_INFO_ROOM)
+            .or_else(|| place(0))
             .ok_or(Error::NoRoomForNotes)?;
         let low = usable.find_map(|range| {
             // The page at address 0 is no use to code that tells it from none.
             let range = range.start.max(1)..range.end.min(LOW_END);
-            [range.start, notes.end]
+            [range.start, room.end]
                 .map(|start| start..start + LOW_PAGES)
                 .into_iter()
                 .find(|run| {
                     run.start >= range.start
                         && run.end <= range.end
-                        && (run.end <= notes.start || run.start >= notes.end)
+                        && (run.end <= notes.start || run.start >= room.end)
                 })
         });
-        Ok(Self { frames, notes, low })
+        Ok(Self {
+            frames,
+            notes,
+            room,
+            low,
+        })
     }
 }
 
 /// Where a kernel that has `note_size` bytes to note on a frame puts its
-/// notes, by page number, if there is a place for them.
+/// notes with `behind` pages behind them, by page number, if there is a place
+/// for them.
 pub fn place_for_notes(
     memory_map: impl Iterator<Item = EfiMemoryDescriptor> + Clone,
     note_size: usize,
+    behind: usize,
 ) -> Option<Range<usize>> {
     let memory_map = in_reach(memory_map);
     let frames = frames(memory_map.clone());
-    first_long_enough(usable(memory_map), &frames, note_size)
+    first_long_enough(usable(memory_map), &frames, note_size, behind)
 }
 
 fn first_long_enough(
     mut usable: impl Iterator<Item = Range<usize>>,
     frames: &Runs,
     note_size: usize,
+    behind: usize,
 ) -> Option<Range<usize>> {
-    let wanted = (frames.frames() * note_size).div_ceil(PAGE_SIZE as usize);
+    let wanted = (frames.frames() * note_size).div_ceil(PAGE_SIZE as usize) + behind;
     let range = usable.find(|range| range.len() >= wanted)?;
     Some(range.start..range.start + wanted)
 }
@@ -154,11 +176,11 @@ mod tests {
 
     #[test]
     fn takes_the_first_range_that_is_long_enough() {
-        // 0x8000 frames take 0x80 pages.
+        // 0x8000 frames take 0x80 pages, with 0x100 behind them.
         let found = layout(&[
             (RESERVED, 0..1),
-            (FREE, 0x1000..0x107f),
-            (MEMORY_TYPE_KERNEL_IMAGE, 0x107f..0x2000),
+            (FREE, 0x1000..0x117f),
+            (MEMORY_TYPE_KERNEL_IMAGE, 0x117f..0x2000),
             (FREE, 0x2000..0x9000),
         ]);
         assert_eq!(
@@ -166,9 +188,22 @@ mod tests {
             Ok(Layout {
                 frames: Runs::of(core::iter::once(0x1000..0x9000)),
                 notes: 0x2000..0x2080,
+                room: 0x2080..0x2180,
                 low: None,
             })
         );
+    }
+
+    #[test]
+    fn does_without_the_room_behind_the_notes() {
+        let found = layout(&[
+            (FREE, 0x1000..0x107f),
+            (MEMORY_TYPE_KERNEL_IMAGE, 0x107f..0x8000),
+            (FREE, 0x8000..0x8171),
+        ]);
+        let found = found.unwrap();
+        assert_eq!(found.notes, 0x1000..0x1072);
+        assert!(found.room.is_empty());
     }
 
     #[test]
@@ -190,6 +225,7 @@ mod tests {
                         .into_iter()
                 ),
                 notes: 8 * TIB as usize..8 * TIB as usize + 2,
+                room: 8 * TIB as usize + 2..8 * TIB as usize + 2,
                 low: None,
             })
         );
@@ -237,6 +273,9 @@ mod tests {
         assert_eq!(low(&[(FREE, 0..0x9f)]), Some(1..5));
         assert_eq!(low(&[(FREE, 0x10..0x9f)]), Some(0x11..0x15));
         assert_eq!(low(&[(FREE, 0..4), (FREE, 0x50..0x9f)]), Some(0x50..0x54));
+        // Nor where the room behind them is, which is longer than all of it.
+        assert_eq!(low(&[(FREE, 0..0x200)]), None);
+        assert_eq!(low(&[(FREE, 0..8), (FREE, 0x10..0x200)]), Some(1..5));
         assert_eq!(low(&[(FREE, 0x9e..0xa0), (FREE, 0x100..0x200)]), None);
     }
 }
