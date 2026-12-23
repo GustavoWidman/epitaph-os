@@ -152,6 +152,11 @@ pub(crate) mod tap {
         super::QUEUE.is_empty()
     }
 
+    /// Whether some CPU has the timer that looks after the port.
+    pub(crate) fn is_watched() -> bool {
+        super::TIMER.load(Ordering::Relaxed) != super::TIMER_OFF
+    }
+
     /// Keeps the port from everyone.
     pub(crate) fn lock() -> super::Guard {
         super::lock()
@@ -553,8 +558,12 @@ impl Expiry for Watch {
             let mut sender = SENDER.load(Ordering::Relaxed);
             if !comes && sender != NOBODY {
                 sender = send_some();
+                // The interrupt may just be late, on a CPU that masks them. Left
+                // on with nothing for it to send, it would come for ever.
                 if sender == INTERRUPT {
                     serial().start_sending();
+                } else {
+                    serial().stop_sending();
                 }
             }
             let next = match (sender, comes) {

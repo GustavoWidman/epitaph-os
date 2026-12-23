@@ -53,6 +53,12 @@ pub fn kicks(cpu: usize) -> u64 {
     COUNTS[cpu].hard(1)
 }
 
+/// How many interrupts of the serial port `cpu` took.
+#[cfg(feature = "ktest")]
+pub fn consoles(cpu: usize) -> u64 {
+    COUNTS[cpu].hard(2)
+}
+
 pub(super) fn of_device(slot: usize) {
     hard(LOCAL.len() + slot);
 }
