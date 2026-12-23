@@ -37,6 +37,9 @@ pub struct Kept {
     /// `SO_LINGER`, as it was set.
     linger: [i32; 2],
     pub priority: u32,
+    /// The index of the interface that `SO_BINDTODEVICE` names, or zero. A
+    /// packet socket gets its frames from the one its address names.
+    pub device: u32,
 }
 
 impl Kept {

@@ -341,6 +341,14 @@ impl AnySocket {
         }
     }
 
+    /// The index of the interface the socket is bound to, zero for none.
+    fn device(&self) -> u32 {
+        match self {
+            AnySocket::Inet(socket) => inet::device(socket),
+            _ => self.kept().map_or(0, |kept| kept.device),
+        }
+    }
+
     fn keep(&self, change: impl Fn(&mut Kept)) {
         match self {
             AnySocket::Unix(socket) => socket.set(|settings| change(&mut settings.kept)),
@@ -373,6 +381,10 @@ impl AnySocket {
                 let priority = inet::set_priority(self.net(), value, length)?;
                 self.keep(|kept| kept.priority = priority);
             }
+            _ if inet::binds_device(option.0) => {
+                let device = inet::read_device(self.net(), option.0, value, length, self.device())?;
+                self.keep(|kept| kept.device = device);
+            }
             _ if Kept::is_switch(option) => {
                 let on = int()? != 0;
                 self.keep(|kept| kept.switch(option, on));
@@ -395,6 +407,9 @@ impl AnySocket {
             }
             if let Some(bytes) = self.kept().and_then(|kept| kept.get(name)) {
                 return room.fill(&bytes);
+            }
+            if inet::binds_device(name.0) {
+                return inet::tell_device(self.net(), name.0, self.device(), room);
             }
             let has_peer = matches!(self, AnySocket::Unix(_));
             match name {

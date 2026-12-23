@@ -41,6 +41,7 @@ use crate::{
         Arrival, Asked, BufferSize, Common, Discover, Family, Owner, Socket, Tells,
     },
     namespace::Net,
+    netdev::NAME_SIZE,
     process::{self, capable, cred},
     stamp::Stamps,
     uaccess,
@@ -640,19 +641,64 @@ fn packet_options(tcp: &TcpSocket, six: bool, room: OptionRoom) -> Result {
     room.write(&[], header.msg_controllen as usize)
 }
 
-/// The name of the device a socket is bound to, for `SO_BINDTODEVICE`:
-/// empty when it is not.
-fn bound_device(socket: &Socket) -> Vec<u8> {
-    let index = common(socket).device;
-    let config = socket.net().config();
-    match config.link(index) {
-        Some(link) if index != 0 => {
-            let mut name = link.interface.name.as_bytes().to_vec();
-            name.push(0);
-            name
+/// The index of the interface a socket is bound to, zero for none.
+pub(super) fn device(socket: &Socket) -> u32 {
+    common(socket).device
+}
+
+/// Whether `option` of `SOL_SOCKET` binds a socket to an interface.
+pub(super) fn binds_device(option: u32) -> bool {
+    matches!(option, SO_BINDTODEVICE | SO_BINDTOIFINDEX)
+}
+
+/// Reads the value of an option that [`binds_device`]: the index of the
+/// interface, zero for none. From the interface `bound`, unless that is
+/// zero, only who may have raw sockets takes a socket away.
+pub(super) fn read_device(
+    net: &Net,
+    option: u32,
+    value: u64,
+    length: u32,
+    bound: u32,
+) -> Result<u32> {
+    let device = if option == SO_BINDTOIFINDEX {
+        read_int(value, length)?
+    } else {
+        let mut name = [0u8; NAME_SIZE];
+        let take = (length as usize).min(name.len() - 1);
+        uaccess::copy_from_user(value, &mut name[..take])?;
+        let end = name.iter().position(|&byte| byte == 0).unwrap_or(take);
+        match &name[..end] {
+            b"" => 0,
+            name => net.config().link_named(name).ok_or(Errno::ENODEV)?.index() as i32,
         }
-        _ => Vec::new(),
+    };
+    if bound != 0 && !net.allows(Capability::NetRaw) {
+        return Err(Errno::EPERM);
     }
+    u32::try_from(device).map_err(|_| Errno::EINVAL)
+}
+
+/// Tells of the interface `bound` to a reader of an option that
+/// [`binds_device`].
+pub(super) fn tell_device(net: &Net, option: u32, bound: u32, room: OptionRoom) -> Result {
+    if option == SO_BINDTOIFINDEX {
+        return room.fill(&int(bound.into()));
+    }
+    let length = room.bytes()?;
+    if bound == 0 {
+        return room.write(&[], 0);
+    }
+    if length < NAME_SIZE {
+        return Err(Errno::EINVAL);
+    }
+    let mut name = {
+        let config = net.config();
+        let link = config.link(bound).ok_or(Errno::ENODEV)?;
+        link.interface.name.as_bytes().to_vec()
+    };
+    name.push(0);
+    room.write(&name, name.len())
 }
 
 /// Binds `socket` to the interface of `address`, an address of a link that it
@@ -920,8 +966,6 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             }
             name if Stamps::timestamping(name) => options.stamps.flags().to_vec(),
             name if Stamps::have(name) => int(options.stamps.is_on(name).into()),
-            SO_BINDTODEVICE => bound_device(&socket),
-            SO_BINDTOIFINDEX => int(options.device.into()),
             SO_MARK => int(options.mark as i32 as i64),
             name => match SocketOption(name) {
                 SocketOption::SO_TYPE => int(kind(&socket).into()),
@@ -1297,28 +1341,8 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 let on = flag()?;
                 set_common(&socket, |options| options.stamps.set(name, on));
             }
-            SO_BINDTODEVICE | SO_BINDTOIFINDEX => {
-                let device = if name == SO_BINDTOIFINDEX {
-                    u32::try_from(read_int(value, length)?).map_err(|_| Errno::EINVAL)?
-                } else {
-                    let mut name = [0u8; 16];
-                    let take = (length as usize).min(name.len());
-                    uaccess::copy_from_user(value, &mut name[..take])?;
-                    let end = name.iter().position(|&byte| byte == 0).unwrap_or(take);
-                    match &name[..end] {
-                        b"" => 0,
-                        name => socket
-                            .net()
-                            .config()
-                            .link_named(name)
-                            .ok_or(Errno::ENODEV)?
-                            .index(),
-                    }
-                };
-                let bound = common(&socket).device;
-                if bound != 0 && bound != device && !socket.net().allows(Capability::NetRaw) {
-                    return Err(Errno::EPERM);
-                }
+            option if binds_device(option) => {
+                let device = read_device(socket.net(), option, value, length, device(&socket))?;
                 bind_device(&socket, device)?;
             }
             SO_MARK => {
