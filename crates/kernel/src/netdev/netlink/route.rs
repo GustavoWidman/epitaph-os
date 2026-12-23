@@ -583,8 +583,8 @@ fn check_v6(config: &Config, table: u32, hop: &mut Hop) -> Result<()> {
     up(config, hop.oif)
 }
 
-/// The interface `gateway` is on, for a route of `table`, which must be `oif`
-/// unless that is zero.
+/// The interface `gateway` is on, for a route of `table`, which must be
+/// `oif` unless that is zero.
 fn next_hop(config: &Config, table: u32, gateway: IpAddr, oif: u32) -> Option<u32> {
     let found = config.routes.on_link(table, gateway, oif)?;
     Some(found.hop.oif)

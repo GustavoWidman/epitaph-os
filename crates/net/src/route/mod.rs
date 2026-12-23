@@ -845,6 +845,17 @@ impl Tables {
     /// route with several hops, those count whose interface is `usable`.
     #[inline]
     pub fn lookup(&self, flow: &Flow, usable: impl Fn(u32) -> bool) -> Result<Found<'_>, NoRoute> {
+        self.lookup_among(flow, |_| true, usable)
+    }
+
+    /// `lookup` that passes over the routes that do not `count`.
+    #[inline]
+    fn lookup_among(
+        &self,
+        flow: &Flow,
+        count: impl Fn(&Route) -> bool,
+        usable: impl Fn(u32) -> bool,
+    ) -> Result<Found<'_>, NoRoute> {
         let v6 = flow.dst.is_ipv6();
         let bits = bits(flow.dst);
         let found = self.rules(v6).find(flow, |id, suppress| {
@@ -852,7 +863,7 @@ impl Tables {
                 .family(v6)
                 .find(bits, |list| {
                     list.iter().find_map(|route| {
-                        if route.tos != 0 && route.tos != flow.tos {
+                        if route.tos != 0 && route.tos != flow.tos || !count(route) {
                             return None;
                         }
                         self.way(route, flow, &usable)
@@ -884,31 +895,34 @@ impl Tables {
         })
     }
 
-    /// The route on whose link `gateway` is, as table `id` has it or else
-    /// the rules, through `oif` unless zero. Linux refuses a gateway
-    /// route without one. The routes of table `id` that lead further say
-    /// nothing about a link.
+    /// The route on whose link `gateway` is, for a route of table `id`,
+    /// through `oif` unless zero. Linux refuses a gateway route without
+    /// one. That table counts first and then the rules, but an IPv4 route
+    /// of the main table goes by the rules alone. IPv4 passes over routes
+    /// with a gateway of their own, so that one may lead by an address of
+    /// this machine that it covers itself.
     pub fn on_link(&self, id: u32, gateway: IpAddr, oif: u32) -> Option<Found<'_>> {
+        let v6 = gateway.is_ipv6();
         let flow = Flow {
             oif,
             ..Flow::to(gateway)
         };
-        let is_near = |found: &Found| {
+        let near = |route: &Route| v6 || route.scope >= scope::LINK;
+        let direct = |found: &Found| {
             found.hop.gateway.is_none() && matches!(found.route.kind, Kind::Unicast | Kind::Local)
         };
-        let v6 = gateway.is_ipv6();
-        let own = self.table(id).and_then(|table| {
+        let table = self.table(id).filter(|_| v6 || id != table::MAIN);
+        let own = table.and_then(|table| {
             table.family(v6).find(bits(gateway), |list| {
-                list.iter().find_map(|route| {
-                    if !v6 && route.scope < scope::LINK {
-                        return None;
-                    }
-                    self.way(route, &flow, |_| true)
-                })
+                list.iter()
+                    .filter(|route| near(route))
+                    .find_map(|route| self.way(route, &flow, |_| true))
             })
         });
-        own.filter(is_near)
-            .or_else(|| self.lookup(&flow, |_| true).ok().filter(is_near))
+        own.filter(direct).or_else(|| {
+            let found = self.lookup_among(&flow, near, |_| true).ok();
+            found.filter(direct)
+        })
     }
 }
 
@@ -1481,6 +1495,26 @@ mod tests {
             .unwrap();
         assert_eq!(on_link(&tables, 9, v4(10, 0, 2, 2), 0), Some(2));
         assert_eq!(on_link(&tables, 9, v6("fd00::2"), 0), Some(2));
+        // A route that covers its own gateway is no way to it, in any table.
+        for id in [table::MAIN, 9] {
+            let around = Route {
+                table: id,
+                ..unicast(prefix(v4(10, 0, 2, 0), 28), Some(v4(10, 0, 2, 15)), 2, 0)
+            };
+            tables.insert(around, Insert::ADD).unwrap();
+        }
+        for id in [table::MAIN, 9] {
+            assert_eq!(on_link(&tables, id, v4(10, 0, 2, 15), 2), Some(2));
+            assert_eq!(on_link(&tables, id, v4(10, 0, 2, 2), 2), Some(2));
+        }
+        assert_eq!(on_link(&tables, table::MAIN, v4(10, 0, 2, 255), 2), None);
+        // A route of IPv6 with a gateway hides the wider ones of its table.
+        let link = unicast(prefix(v6("fd00::"), 64), None, 2, 1024);
+        let around = unicast(prefix(v6("fd00::"), 96), Some(v6("fd00::1")), 2, 1024);
+        tables.insert(link, Insert::ADD).unwrap();
+        assert_eq!(on_link(&tables, 9, v6("fd00::1"), 2), Some(2));
+        tables.insert(around, Insert::ADD).unwrap();
+        assert_eq!(on_link(&tables, table::MAIN, v6("fd00::1"), 2), None);
     }
 
     /// Lookups among as many routes as a full table of a small provider has,
