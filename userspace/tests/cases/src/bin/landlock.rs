@@ -418,6 +418,7 @@ fn scopes() {
     limited("scopes", || {
         let before = must(errno(UnixDatagram::unbound()), "a socket");
         must(errno(before.connect_addr(&name("landlock-mail"))), "mail");
+        let early = must(errno(UnixDatagram::unbound()), "a socket");
         Rules::new(0, 0, ABSTRACT_SOCKET | SIGNAL).enforce();
         expect(signal(me), Err(EPERM), "a signal to a process outside");
         // SAFETY: plain libc call.
@@ -433,6 +434,8 @@ fn scopes() {
         let fresh = must(errno(UnixDatagram::unbound()), "a socket");
         let sent = errno(fresh.send_to_addr(b"x", &name("landlock-mail")));
         expect(sent, Err(EPERM), "a datagram to one");
+        let sent = errno(early.send_to_addr(b"x", &name("landlock-mail")));
+        expect(sent, Err(EPERM), "one from a socket of before");
         expect(errno(before.send(b"x")), Ok(1), "one over an old way");
         let again = errno(before.send_to_addr(b"x", &name("landlock-mail")));
         expect(again, Ok(1), "and by the name");

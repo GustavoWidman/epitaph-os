@@ -1,4 +1,5 @@
-//! A datagram receiver connected to one sender refuses a different peer at connect.
+//! A datagram receiver connected to one sender refuses a different peer, at connect
+//! and for one datagram.
 
 use cases::net::must_fail;
 use cases::raw::EPERM;
@@ -17,6 +18,11 @@ fn main() {
             third.connect_addr(&name),
             EPERM,
             "connect to someone else's peer",
+        );
+        must_fail(
+            third.send_to_addr(b"x", &name),
+            EPERM,
+            "a datagram to someone else's peer",
         );
     }
 }
