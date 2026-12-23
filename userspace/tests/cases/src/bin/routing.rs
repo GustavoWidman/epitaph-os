@@ -1082,6 +1082,15 @@ fn strict() {
         .all(|route| route.attr(12, RTA_OIF).as_deref() == Some(&index));
     expect(by_left && !found.is_empty(), true, "the routes by one link");
 
+    // A table that is not there, which the end of the dump tells.
+    for (family, name) in [(AF_INET, "ipv4"), (AF_INET6, "ipv6")] {
+        body[0] = family as u8;
+        let ask = request(&body).attr(RTA_TABLE, &4711u32.to_ne_bytes());
+        let why = format!("{name}: FIB table does not exist");
+        let refused = refused_dump(&here.netlink, ask);
+        expect(refused, (ENOENT, why), "a table that is not there");
+    }
+
     // A gateway no link leads to.
     let (_, to) = octets("10.50.0.0".parse().unwrap());
     let mut body = rtmsg(AF_INET as u8, 16);

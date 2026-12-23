@@ -850,6 +850,19 @@ pub struct Writer {
     flags: u16,
 }
 
+/// Adds what an error says besides its number: words for a person, and
+/// where in the request the attribute to blame starts.
+fn explain(room: &mut Room, why: Option<&str>, offset: Option<u32>) {
+    const MESSAGE: u16 = 1;
+    const OFFSET: u16 = 2;
+    if let Some(why) = why {
+        AttributeWriter(room).string(MESSAGE, why.as_bytes());
+    }
+    if let Some(offset) = offset {
+        AttributeWriter(room).u32(OFFSET, offset);
+    }
+}
+
 impl Writer {
     pub fn new(limit: usize) -> Writer {
         Writer {
@@ -911,8 +924,6 @@ impl Writer {
         offset: Option<u32>,
         capped: bool,
     ) {
-        const MESSAGE: u16 = 1;
-        const OFFSET: u16 = 2;
         let quote = error != 0 && !capped;
         let mut flags = if quote { 0 } else { flags::CAPPED };
         if why.is_some() || offset.is_some() {
@@ -929,25 +940,34 @@ impl Writer {
             let length = if quote { request.whole.len() } else { HEADER };
             room.extend_from_slice(&request.whole[..length]);
             room.pad();
-            if let Some(why) = why {
-                AttributeWriter(room).string(MESSAGE, why.as_bytes());
-            }
-            if let Some(offset) = offset {
-                AttributeWriter(room).u32(OFFSET, offset);
-            }
+            explain(room, why, offset);
         });
     }
 
-    /// Ends a dump: `NLMSG_DONE` with zero, or with the negative error that
-    /// the dump failed with.
-    pub fn done(&mut self, seq: u32, port: u32, status: i32) -> bool {
+    /// Ends a dump: `NLMSG_DONE` with `error`, zero unless the dump was
+    /// refused or failed, and what `acknowledge` says of one.
+    pub fn done(
+        &mut self,
+        seq: u32,
+        port: u32,
+        error: i32,
+        why: Option<&str>,
+        offset: Option<u32>,
+    ) -> bool {
+        let mut flags = flags::MULTI;
+        if why.is_some() || offset.is_some() {
+            flags |= flags::ACK_TLVS;
+        }
         let header = Header {
             kind: kind::DONE,
-            flags: flags::MULTI,
+            flags,
             seq,
             port,
         };
-        self.raw(header, |room| room.extend(status.to_ne_bytes()))
+        self.raw(header, |room| {
+            room.extend((-error).to_ne_bytes());
+            explain(room, why, offset);
+        })
     }
 
     fn raw(&mut self, header: Header, fill: impl FnOnce(&mut Room)) -> bool {
@@ -1209,7 +1229,7 @@ mod tests {
         let mut writer = Writer::new(usize::MAX);
         writer.message(REQUEST, &AddressBody::default(), |_| ());
         writer.mark(flags::DUMP_INTR);
-        writer.done(7, 42, 0);
+        writer.done(7, 42, 0, None, None);
         let bytes = writer.into_bytes();
         let marks = messages(&bytes).map(|one| one.header.flags & flags::DUMP_INTR != 0);
         assert_eq!(marks.collect::<Vec<_>>(), [false, true]);
@@ -1237,6 +1257,23 @@ mod tests {
             assert_eq!(word(message.body(), 0) as i32, -error);
             assert_eq!(&message.body()[4..], &bytes[..quoted]);
         }
+    }
+
+    #[test]
+    fn ends_of_dumps() {
+        let mut writer = Writer::new(usize::MAX);
+        writer.done(7, 42, 0, None, None);
+        writer.done(8, 42, 22, Some("no"), Some(20));
+        let bytes = writer.into_bytes();
+        let ends: Vec<_> = messages(&bytes).collect();
+        assert!(ends.iter().all(|end| end.header.kind == kind::DONE));
+        assert_eq!((ends[0].header.seq, ends[0].header.port), (7, 42));
+        assert_eq!(ends[0].header.flags, flags::MULTI);
+        assert_eq!(ends[0].body(), [0; 4]);
+        assert_eq!(ends[1].header.flags, flags::MULTI | flags::ACK_TLVS);
+        assert_eq!(word(ends[1].body(), 0) as i32, -22);
+        assert_eq!(ends[1].body()[4..12], *b"\x07\0\x01\0no\0\0");
+        assert_eq!(ends[1].body()[12..], *b"\x08\0\x02\0\x14\0\0\0");
     }
 
     #[test]

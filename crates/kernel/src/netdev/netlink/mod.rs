@@ -602,10 +602,15 @@ impl NetlinkSocket {
 
     /// Runs one request; false when a dump answers it.
     fn request(&self, port: u32, rights: &Rights, message: &Message) -> Result<bool, Refused> {
+        let (strict, explained) = {
+            let state = self.state.lock();
+            (state.strict, state.ext_ack)
+        };
         let asker = Asker {
             port,
             rights,
-            strict: self.state.lock().strict,
+            strict,
+            explained,
         };
         let answer = match self.protocol {
             Protocol::Route => request::request(&self.net, &asker, message),

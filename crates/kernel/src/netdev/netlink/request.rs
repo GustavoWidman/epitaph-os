@@ -33,7 +33,7 @@ pub enum Answer {
 }
 
 /// Why a request fails: the error, and more of it for a person to read.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Refused {
     pub errno: Errno,
     pub why: Option<&'static str>,
@@ -80,6 +80,8 @@ pub struct Asker<'a> {
     /// Dumps list only what their requests name, and fail for one that
     /// names something they do not know: `NETLINK_GET_STRICT_CHK`.
     pub strict: bool,
+    /// Failures come with words for a person: `NETLINK_EXT_ACK`.
+    pub explained: bool,
 }
 
 /// Runs `request` on `net`, or fails as it is refused: only who has rights
@@ -114,7 +116,7 @@ pub fn request(net: &Net, asker: &Asker, request: &Message) -> Result<Answer> {
             flags: nlm::MULTI,
             ..reply
         };
-        return dump(net, asker.strict, family, request, header).map(Answer::Dump);
+        return dump(net, asker, family, request, header).map(Answer::Dump);
     }
     if get {
         return change_or_get(net, asker, request, origin, reply);
@@ -237,7 +239,7 @@ pub(super) fn unsupported(attributes: &Attributes, kinds: &[u16]) -> Result<()> 
 
 /// Writes the messages of a dump that fit; true when all are written. It
 /// fails when what the dump is about is gone.
-type Fill = Box<dyn FnMut(&Net, &mut Writer, Header) -> core::result::Result<bool, Errno> + Send>;
+type Fill = Box<dyn FnMut(&Net, &mut Writer, Header) -> Result<bool> + Send>;
 
 /// A dump under way, and how far it got.
 pub struct Dump {
@@ -260,13 +262,22 @@ impl Dump {
     /// whose end then has the error.
     pub(super) fn of_one(
         header: Header,
-        fill: impl FnMut(&Net, &mut Writer, Header) -> core::result::Result<bool, Errno>
+        mut fill: impl FnMut(&Net, &mut Writer, Header) -> core::result::Result<bool, Errno>
             + Send
             + 'static,
     ) -> Dump {
         Dump {
             header,
-            fill: Box::new(fill),
+            fill: Box::new(move |net, writer, header| Ok(fill(net, writer, header)?)),
+        }
+    }
+
+    /// The dump of a request that is wrong, whose end tells why, as Linux
+    /// does: it looks at a request when it writes the first messages.
+    fn refused(header: Header, refused: Refused) -> Dump {
+        Dump {
+            header,
+            fill: Box::new(move |_, _, _| Err(refused)),
         }
     }
 
@@ -318,19 +329,22 @@ impl Dump {
     pub fn fill(&mut self, net: &Net, room: Vec<u8>) -> (Vec<u8>, bool) {
         let mut writer = Writer::within(room);
         let filled = (self.fill)(net, &mut writer, self.header);
-        let status = match filled {
-            Ok(_) => 0,
-            Err(errno) => -(errno as i32),
+        let (is_last, error, why, offset) = match filled {
+            Ok(is_last) => (is_last, 0, None, None),
+            Err(refused) => (true, refused.errno as i32, refused.why, refused.offset),
         };
-        let is_last = filled != Ok(false) && writer.is_empty();
-        let ended = is_last && writer.done(self.header.seq, self.header.port, status);
+        let (seq, port) = (self.header.seq, self.header.port);
+        let ended = is_last && writer.is_empty() && writer.done(seq, port, error, why, offset);
         (writer.into_bytes(), ended)
     }
 }
 
-fn dump(net: &Net, strict: bool, family: u8, request: &Message, header: Header) -> Result<Dump> {
+/// The dump that answers `request`: an error if nothing of its type can be
+/// listed.
+fn dump(net: &Net, asker: &Asker, family: u8, request: &Message, header: Header) -> Result<Dump> {
+    let strict = asker.strict;
     let bridges = u32::from(family) == AF_BRIDGE;
-    match request.header.kind {
+    let dump = match request.header.kind {
         kind::GET_QDISC | kind::GET_CLASS => super::traffic::dump(request, header),
         kind::GET_LINK if bridges => bridge::dump_links(strict, request, header),
         kind::GET_NEIGHBOR if bridges => bridge::dump_stations(net, strict, request, header),
@@ -341,8 +355,14 @@ fn dump(net: &Net, strict: bool, family: u8, request: &Message, header: Header) 
         kind::GET_NEIGHBOR => neighbor::dump(strict, family, request, header),
         kind::GET_RULE => rule::dump(strict, family, request, header),
         kind::GET_STATS => stats::dump(strict, request, header),
-        _ => Err(Errno::EOPNOTSUPP.into()),
-    }
+        _ => return Err(Errno::EOPNOTSUPP.into()),
+    };
+    Ok(dump.unwrap_or_else(|mut refused| {
+        if !asker.explained {
+            (refused.why, refused.offset) = (None, None);
+        }
+        Dump::refused(header, refused)
+    }))
 }
 
 pub(super) fn with(header: Header, kind: u16) -> Header {

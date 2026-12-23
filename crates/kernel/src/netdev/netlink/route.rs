@@ -196,8 +196,15 @@ pub(super) fn dump(
             config.link(oif).ok_or(Errno::ENODEV)?;
         }
         let boot = [table::LOCAL, table::MAIN, table::DEFAULT, 0].contains(&table);
-        if !boot && !config.routes.has_table(table) && is_v6(family).is_ok() {
-            return refuse(Errno::ENOENT, "FIB table does not exist");
+        if !boot && !config.routes.has_table(table) {
+            let why = match is_v6(family) {
+                Ok(false) => Some("ipv4: FIB table does not exist"),
+                Ok(true) => Some("ipv6: FIB table does not exist"),
+                Err(_) => None,
+            };
+            if let Some(why) = why {
+                return refuse(Errno::ENOENT, why);
+            }
         }
         if table != 0 || oif != 0 || body.protocol != 0 || body.kind != 0 {
             header.flags |= nlm::DUMP_FILTERED;
