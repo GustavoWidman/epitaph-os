@@ -1995,6 +1995,17 @@ impl Preference {
         self.value.load(Ordering::Relaxed)
     }
 
+    /// It in the form that the next kernel reads, with the least value.
+    pub fn recorded(&self) -> [i32; 2] {
+        let Preference {
+            value,
+            least,
+            // For a process that ends.
+            end: _,
+        } = self;
+        [value, least].map(|value| value.load(Ordering::Relaxed))
+    }
+
     /// Takes a new value. `EACCES` for one that takes privilege.
     pub fn set(&self, value: i32, privileged: bool) -> Result<(), Errno> {
         if !(SPARED..=1000).contains(&value) {

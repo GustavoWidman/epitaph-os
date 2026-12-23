@@ -27,7 +27,7 @@ use super::{
     ExitStatus, Life, Mm, Pid, Process, Thread,
 };
 use crate::{
-    arch::{CurrentArch, Debug, Registers, TrapFrame, User},
+    arch::{CurrentArch, Debug, Registers, TrapFrame},
     cgroup, fs, log,
     mm::{
         user::{AddressSpace, Backing, Protection, Sharing, Traits, Vma, VmaName},
@@ -221,14 +221,9 @@ struct Standing {
 impl Standing {
     /// The calling thread, which entered the kernel with `frame`.
     fn own(task: &Arc<Task>, frame: &TrapFrame) -> Standing {
-        let mut frame = *frame;
-        trace::relax(&mut frame);
-        let mut context = CurrentArch::new_user_context();
-        // SAFETY: `context` is a local nothing else touches.
-        unsafe { CurrentArch::save_user_context(&mut context) };
         Standing {
             task: task.clone(),
-            registers: Box::new(Registers { frame, context }),
+            registers: trace::own_registers(frame),
         }
     }
 

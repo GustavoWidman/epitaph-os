@@ -232,8 +232,7 @@ fields! {
         /// for, with theirs.
         pub ended: Usage,
         pub children: Usage,
-        /// The most bytes in memory: of itself in the address spaces that it
-        /// left, and of any of those children.
+        /// The most bytes in memory: of itself, and of any of those children.
         pub most_resident: [u64; 2],
         pub descriptors: Vec<Descriptor>,
     }

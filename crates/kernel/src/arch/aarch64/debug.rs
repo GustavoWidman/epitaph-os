@@ -1,18 +1,20 @@
 //! The debug registers, and what a debugger reads and writes of a thread.
 
 use alloc::vec::Vec;
-use core::arch::asm;
+use core::{arch::asm, array};
 
 use abi::{
     aarch64::{UserFpsimdState, UserPtRegs},
     ptrace::NoteType,
     Errno, Pod, Siginfo, Signal,
 };
+use handover::{parts::Aarch64Registers, Record};
 use ptrace::aarch64::{checked_pstate, DebugRegisters, Kind};
 
-use super::Aarch64;
+use super::{user::UserContext, Aarch64};
 use crate::{
     arch::contract::debug::{Debug, Registers, Request, Shape},
+    kexec::memory::push,
     mm::USER_END,
     process::signal,
 };
@@ -137,6 +139,28 @@ impl Debug for Aarch64 {
             .as_bytes()
             .to_vec(),
         }
+    }
+
+    fn record(
+        registers: &Registers<Aarch64>,
+        thread: i32,
+        record: &mut Record,
+    ) -> Result<(), Errno> {
+        let Registers { frame, context } = registers;
+        // Without `..`, as whoever adds a register has to see to it here.
+        let UserContext { v, fpsr, fpcr, tls } = context;
+        let mut general = [0; 34];
+        general[..31].copy_from_slice(&frame.x);
+        general[31..].copy_from_slice(&[frame.sp, frame.pc, frame.pstate]);
+        let registers = Aarch64Registers {
+            thread,
+            general,
+            thread_pointer: *tls,
+            vectors: array::from_fn(|half| (v[half / 2] >> (64 * (half % 2))) as u64),
+            fpsr: *fpsr as u32,
+            fpcr: *fpcr as u32,
+        };
+        push(&mut record.aarch64_registers, registers)
     }
 
     fn write_set(

@@ -1,4 +1,5 @@
 use abi::{ptrace::NoteType, Errno, Siginfo};
+use handover::Record;
 
 use super::user::User;
 
@@ -70,6 +71,10 @@ pub trait Debug: User {
         registers: &Registers<Self>,
         breakpoints: &Self::Breakpoints,
     ) -> alloc::vec::Vec<u8>;
+
+    /// Adds `registers` to `record`, as those of the thread `thread`, for the
+    /// next kernel to go on with.
+    fn record(registers: &Registers<Self>, thread: i32, record: &mut Record) -> Result<(), Errno>;
 
     /// Sets the start of register set `note`, which exists, to `bytes`: a
     /// whole number of units, no more than the set has.

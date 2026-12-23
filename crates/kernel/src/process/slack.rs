@@ -52,6 +52,12 @@ impl TimerSlack {
         self.slack.load(Ordering::Relaxed)
     }
 
+    /// Both in the form that the next kernel reads.
+    pub(super) fn recorded(&self) -> [u64; 2] {
+        let TimerSlack { slack, first } = self;
+        [slack, first].map(|slack| slack.load(Ordering::Relaxed))
+    }
+
     /// Changes it to `slack`, or with 0 back to the first.
     pub fn set(&self, slack: u64) {
         let slack = match slack {

@@ -39,7 +39,7 @@ pub use self::tracer::{attach, detach, interrupt, listen, resume, trace_me, trac
 use super::{current, Pid, Thread};
 use crate::namespace::PidNs;
 use crate::{
-    arch::{Breakpoints, CurrentArch, Debug, Registers, TrapFrame, UserFrame},
+    arch::{Breakpoints, CurrentArch, Debug, Registers, TrapFrame, User, UserFrame},
     sched::{self, Task},
     sync::IrqSpinLock,
 };
@@ -350,6 +350,17 @@ pub(crate) fn relax(frame: &mut TrapFrame) {
             frame.set_steps(false);
         }
     });
+}
+
+/// What the calling thread, which entered the kernel with `frame`, has in its
+/// registers.
+pub(super) fn own_registers(frame: &TrapFrame) -> Box<Registers> {
+    let mut frame = *frame;
+    relax(&mut frame);
+    let mut context = CurrentArch::new_user_context();
+    // SAFETY: `context` is a local nothing else touches.
+    unsafe { CurrentArch::save_user_context(&mut context) };
+    Box::new(Registers { frame, context })
 }
 
 /// Has the calling thread, which goes back to user mode with `frame`, step

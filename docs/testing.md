@@ -495,7 +495,7 @@ grep -h 'kexec: start' build/test-logs/*kexec*.log
 
 `user::kexec_refusals` checks the errors of `kexec_file_load`, `user::sysctl_kexec_load_disabled` the setting `kernel.kexec_load_disabled`, which stays for the rest of the boot, and `ktest::disks::every_bus_master_can_stop` that every device that may write to memory, but for the screen, has a driver.
 
-`ktest::programs` has a kernel leave what the next one needs to go on with programs, and reads it again in the same kernel. The frames that the bitmap marks must be those that somebody in it owns, each once. A wrong bit in any page of it must be seen. Every request for memory on the way fails in turn, after which as much memory must be free as before.
+`ktest::programs` has a kernel leave what the next one needs to go on with programs, and reads it again in the same kernel. The frames that the bitmap marks must be those that somebody in it owns, each once. A wrong bit in any page of it must be seen. Every request for memory on the way fails in turn, after which as much memory must be free as before and every page of the program has the owners it had. A process that has changed whatever it can must be in the record with all of it.
 
 ### The net boot
 
