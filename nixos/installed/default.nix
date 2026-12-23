@@ -35,7 +35,11 @@ let
       efi.canTouchEfiVariables = lib.mkForce false;
     };
     environment.systemPackages = [ status ];
-    boot.kernelParams = lib.optional (!cfg.journal) "epitaph.journal-writer=0";
+    boot.kernelParams =
+      lib.optional (!cfg.journal) "epitaph.journal-writer=0"
+      # The kernel has no zram, and zram-generator writes a swap unit before it
+      # finds that out. The boot would wait for a device that never appears.
+      ++ lib.optional config.services.zram-generator.enable "systemd.zram=0";
     system.systemBuilderCommands = ''
       ln -s ${programs config} "$out/epitaph-programs"
       ln -s ${config.hardware.firmware}/lib/firmware "$out/firmware"

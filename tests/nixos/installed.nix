@@ -208,6 +208,18 @@ rec {
     boot.loader.systemd-boot.configurationLimit = 1;
   };
 
+  # Evaluates if the boot entry of a machine with zramSwap turns zram-generator off.
+  zram = (machine "zram" {
+    imports = [ installed ];
+    zramSwap.enable = true;
+    boot.epitaph.configuration = { config, lib, ... }: {
+      assertions = [ {
+        assertion = lib.elem "systemd.zram=0" config.boot.kernelParams;
+        message = "zram-generator is on for a kernel without zram";
+      } ];
+    };
+  }).outPath;
+
   # Evaluates if the service that confirms a boot gets the number of restarts.
   restarts = map ({ expected, set }: (machine "restarts" {
     imports = [ installed ];

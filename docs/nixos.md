@@ -98,6 +98,14 @@ The snapshot preserves the link names and targets as well as the contents of uni
 
 A switch reloads the mount units that changed. The manager then remounts them with their new options, so what is on them stays in use.
 
+### Generators
+
+The manager makes the units of `/etc/fstab` and of the consoles itself, and runs the programs that `systemd.generators` and `systemd.packages` put in `/etc/systemd/system-generators`, such as Podman's for [Quadlet](https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html). It runs them at boot and on every `daemon-reload` as systemd does: all at once, with the three output directories, the variables that systemd sets (after those of the environment generators, through which `systemd.generatorPath` and `systemd.generatorEnvironment` arrive), and everything but `/sys`, `/run`, `/proc`, `/dev/shm` and a `/tmp` of their own read-only. What the environment generators print reaches the generators only, not the services, which differs from systemd. They have 90 seconds together. Then they and everything they started are ended, and what they wrote by then counts. The journal has what each printed and how it failed. systemd's own other generators are not run.
+
+A boot waits for them before it loads any unit. A reload does not hold up the manager: it goes on with the units it has, so calls made in between act on the old definitions, where systemd would hold them. `daemon-reload` returns once the new units are in place. One asked for while generators run is answered by another run after that one.
+
+A link to `/dev/null` or an empty file in `/run/systemd/system-generators` or `/etc/systemd/system-generators` masks the generator of that name, the built-in `systemd-fstab-generator`, `systemd-getty-generator`, `systemd-debug-generator` and `systemd-run-generator` included. On the kernel's command line `systemd.mask=`, `systemd.wants=`, `systemd.debug_shell`, `systemd.run=` and the runlevel words such as `rescue` or `emergency` do what they do with systemd. `systemd.break=` and units from credentials are not read.
+
 ### Swap
 
 Set `swapDevices` as usual, for example `swapDevices = [ { device = "/var/lib/swapfile"; size = 256; priority = 10; } ];` for a 256 MiB file on the ext4 root. NixOS supplies a service to create the file. A device given by `label` must already have a swap header. Epitaph puts its link under `/dev/disk/by-label` when it finds the device. On Linux, udev supplies the link. An area with `randomEncryption.enable = true` has to be a partition: a file with a `size` needs a loop disk under the volume, and Epitaph takes no swap on one.
@@ -588,4 +596,4 @@ Set `users.users.alice.linger = true;` to start Alice's manager at boot and keep
 
 ## What does not work
 
-The only generators are those for `/etc/fstab` and gettys.
+Of systemd's own generators only those for `/etc/fstab`, the gettys and the command line are there: none finds partitions by their GPT type, and none reads `/etc/crypttab` or its like. There is no zram.

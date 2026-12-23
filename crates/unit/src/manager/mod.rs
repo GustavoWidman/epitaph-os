@@ -613,6 +613,8 @@ pub enum Event {
         result: Result<(), String>,
     },
     DaemonReload,
+    /// Generators run, after which a `DaemonReload` comes.
+    Generating,
     /// A call changed the links or files of units on the disk.
     UnitFilesChanged,
     /// The executor ran a oneshot's main command in process.
@@ -913,6 +915,8 @@ pub struct Manager<F> {
     barriers: Barriers,
     starts_inhibited: bool,
     client_environment: crate::words::Environment,
+    /// Whether it was announced that a reload is on the way.
+    reloading: bool,
     units: Table,
     /// Units that were just added, whose dependencies are still to be linked.
     fresh: Vec<UnitId>,
@@ -968,6 +972,7 @@ impl<F: Files> Manager<F> {
             inherited: [(INFINITY, INFINITY); LIMITS.len()],
             starts_inhibited: false,
             client_environment: BTreeMap::new(),
+            reloading: false,
             units: Table::new(),
             fresh: Vec::new(),
             names: HashMap::new(),
@@ -1281,8 +1286,14 @@ impl<F: Files> Manager<F> {
                 self.files_changed = true;
                 self.actions.push(Action::UnitFilesChanged);
             }
-            Event::DaemonReload => {
+            Event::Generating => {
+                self.reloading = true;
                 self.actions.push(Action::Reloading(true));
+            }
+            Event::DaemonReload => {
+                if !std::mem::take(&mut self.reloading) {
+                    self.actions.push(Action::Reloading(true));
+                }
                 self.reload_files();
                 self.actions.push(Action::Reloading(false));
             }

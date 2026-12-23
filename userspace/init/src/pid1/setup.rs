@@ -340,6 +340,36 @@ pub fn unit_paths(manager: &Environment) -> Vec<String> {
 const PROGRAMS: &str = "/run/current-system/sw/bin:/usr/bin:/usr/sbin:/bin:/sbin";
 const EARLY: &str = "/run/systemd/generator.early";
 const GENERATED: &str = "/run/systemd/generator";
+const LATE: &str = "/run/systemd/generator.late";
+
+/// The three directories that generators write into.
+pub struct Directories {
+    pub normal: &'static str,
+    pub early: &'static str,
+    pub late: &'static str,
+}
+
+impl Directories {
+    /// Where units are read from.
+    pub const LIVE: Directories = Directories {
+        normal: GENERATED,
+        early: EARLY,
+        late: LATE,
+    };
+
+    /// In the order generators are told of them.
+    pub fn all(&self) -> [&'static str; 3] {
+        [self.normal, self.early, self.late]
+    }
+}
+
+/// Where they write while the units of the last run are still read.
+pub const STAGING: &str = "/run/systemd/generator.new";
+pub const STAGED: Directories = Directories {
+    normal: "/run/systemd/generator.new/normal",
+    early: "/run/systemd/generator.new/early",
+    late: "/run/systemd/generator.new/late",
+};
 
 /// The journal and its sockets belong to PID 1 for the whole boot.
 const JOURNAL: &[&str] = &[
@@ -390,14 +420,14 @@ ExecStop=journalctl --smart-relinquish-var
 TimeoutSec=90s
 ";
 
-fn names_in(directory: &str) -> Vec<String> {
+pub fn names_in(directory: &str) -> Vec<String> {
     let entries = fs::read_dir(directory).into_iter().flatten().flatten();
     entries
         .filter_map(|entry| entry.file_name().into_string().ok())
         .collect()
 }
 
-fn generator_at(path: &str) -> Found {
+pub fn generator_at(path: &str) -> Found {
     let Ok(metadata) = fs::metadata(path) else {
         return Found::Neither;
     };
@@ -412,10 +442,10 @@ fn generator_at(path: &str) -> Found {
 }
 
 /// Writes the units that come from `/etc/fstab`, from the consoles, from the
-/// kernel's command line and from the manager itself. Returns what was wrong
-/// in them.
-pub fn generate(writer: bool, environment: &Environment) -> Vec<String> {
-    for directory in [EARLY, GENERATED] {
+/// kernel's command line and from the manager itself into `directories`,
+/// which are emptied first. Returns what was wrong in them.
+pub fn generate(writer: bool, environment: &Environment, directories: &Directories) -> Vec<String> {
+    for directory in directories.all() {
         let _ = fs::remove_dir_all(directory);
     }
     // A mask of a built-in generator, or a program of its name, stands in its
@@ -478,8 +508,8 @@ pub fn generate(writer: bool, environment: &Environment) -> Vec<String> {
         }
         fs::File::create(path)?.write_all(text.as_bytes())
     };
-    let early = early.into_iter().map(|unit| (EARLY, unit));
-    let normal = units.into_iter().map(|unit| (GENERATED, unit));
+    let early = early.into_iter().map(|unit| (directories.early, unit));
+    let normal = units.into_iter().map(|unit| (directories.normal, unit));
     for (directory, unit) in early.chain(normal) {
         let result = match &unit {
             Generated::File { path, text } => write(directory, path, text),

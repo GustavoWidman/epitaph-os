@@ -30,6 +30,9 @@ fn main() -> ExitCode {
         pid1::run();
     }
     let arguments: Vec<String> = arguments.collect();
+    if name == pid1::GENERATORS {
+        pid1::run_generators(&arguments);
+    }
     if name == pid1::PAM_RESUME {
         pid1::resume_pam(&arguments);
     }

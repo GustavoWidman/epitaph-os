@@ -97,6 +97,7 @@ pub(crate) fn build(target: Target, flavor: Flavor) -> Result<(), String> {
     }
     names_the_unsupported(&arguments)?;
     passes_the_restarts(&arguments)?;
+    turns_zram_off(&arguments)?;
 
     let mut tree = Tree::new();
     for (name, permissions) in DIRECTORIES {
@@ -217,6 +218,15 @@ fn names_the_unsupported(arguments: &[&str]) -> Result<(), String> {
             "the module says something else of some machines: {wrong}{}",
             String::from_utf8_lossy(&output.stderr)
         )),
+    }
+}
+
+/// The boot entry keeps zram-generator from setting up a swap area.
+fn turns_zram_off(arguments: &[&str]) -> Result<(), String> {
+    let output = eval(arguments, &["zram", "--json"])?;
+    match output.status.success() {
+        true => Ok(()),
+        false => Err(String::from_utf8_lossy(&output.stderr).into_owned()),
     }
 }
 
