@@ -6,7 +6,7 @@
 use std::fs::{self, File};
 use std::hint::black_box;
 use std::io::{self, Read, Write};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
@@ -26,7 +26,8 @@ use cases::namespaces::{
 };
 use cases::net::{recv, MSG_DONTWAIT};
 use cases::netlink::{open_of, Request, NLM_F_DUMP};
-use cases::networks::Machine;
+use cases::networks::{Machine, RTA_EXPIRES, RTA_PRIORITY};
+use cases::nftables::{self, Batch};
 use cases::raw::{at, call, text, Sys, CWD, EINVAL, ENOLCK, ENOMEM, ENOSPC};
 use disk::written::{must, Rng};
 
@@ -35,7 +36,7 @@ const SIGKILL: i32 = 9;
 const FSCONFIG_SET_STRING: u64 = 1;
 
 /// How a program takes memory.
-const HOGS: [&str; 17] = [
+const HOGS: [&str; 19] = [
     "touch",
     "threads",
     "read",
@@ -52,6 +53,8 @@ const HOGS: [&str; 17] = [
     "dumps",
     "locks",
     "routes",
+    "copies",
+    "sets",
     "messages",
 ];
 /// The role of a program that ends at once.
@@ -109,6 +112,14 @@ const RLIMIT_STACK: u64 = 3;
 /// How many routes go with an interface: a list of all in one piece takes more
 /// than is left.
 const ROUTES: u32 = 10_000;
+/// How many routes of a kind there are where a change of one copies the list of
+/// them, which takes most of what the kernel keeps for itself in one piece.
+const COPIED: u32 = 15_000;
+const LOOPBACK: &str = "lo";
+/// How many numbers a set of nftables has, and how many fit into a message: a
+/// table to find them takes more in one piece than is left.
+const NUMBERS: u32 = 66_000;
+const PER_MESSAGE: u32 = 4000;
 /// How many threads change the names of one directory.
 const NAMERS: usize = 600;
 const RLIMIT_NOFILE: u64 = 7;
@@ -561,26 +572,72 @@ fn send_nowhere(message: &[u8], len: u64) -> i32 {
 /// has no room for, takes most of the memory and shuts the interface down,
 /// with which they go. Then takes what is left.
 fn take_by_routes(total: usize) {
+    let machine = alone();
+    let to = |n| (Ipv4Addr::from(0x0a00_0000 + n).into(), None);
+    machine.routes_with(LOOPBACK, (0..ROUTES).map(to));
+    let lines = || machine.on(|| count_lines("/proc/self/net/route"));
+    let before = lines();
+    if before <= ROUTES as usize {
+        fail(format!("{before} lines for {ROUTES} routes"));
+    }
+    let held = take_all_but(LEFT_FOR_LISTS);
+    machine.lower(LOOPBACK);
+    let left = lines();
+    if left != 1 {
+        fail(format!("{left} lines once the routes are gone"));
+    }
+    take(total, "touch");
+    drop(held);
+}
+
+/// Gives an interface in a network of its own many routes of the kinds that a
+/// change of one copies: those to one destination, with other metrics, and
+/// those that end. Then adds more of each while another thread takes what is
+/// left.
+fn take_by_copies(total: usize) {
+    let machine = alone();
+    let to_one = |n| (Ipv4Addr::from(0x0a00_0000).into(), Some((RTA_PRIORITY, n)));
+    let ending = |n: u32| {
+        let to = Ipv6Addr::from((0xfd77 << 112) + u128::from(n));
+        (to.into(), Some((RTA_EXPIRES, 900)))
+    };
+    machine.routes_with(LOOPBACK, (0..COPIED).map(to_one));
+    machine.routes_with(LOOPBACK, (0..COPIED).map(ending));
+    let _held = take_all_but(LEFT);
+    thread::scope(|scope| {
+        scope.spawn(|| take(total, "touch"));
+        for n in COPIED..=u32::MAX {
+            machine.routes_with(LOOPBACK, [to_one(n), ending(n)]);
+        }
+    });
+}
+
+/// A network of its own that belongs to an ordinary user, with an interface
+/// that is up. The kernel of a disk need not have any other kind.
+fn alone() -> Machine {
     become_user(NOBODY, NOBODY, &[]);
     must_call(unshare(CLONE_NEWUSER | CLONE_NEWNET), "unshare");
     let machine = Machine::new();
-    // The kernel of a disk need not have any other kind.
-    let interface = "lo";
-    machine.raise(interface);
-    machine.routes(
-        interface,
-        (0..ROUTES).map(|n| Ipv4Addr::from(0x0a00_0000 + n).into()),
-    );
-    let table = "/proc/self/net/route";
-    let lines = machine.on(|| count_lines(table));
-    if lines <= ROUTES as usize {
-        fail(format!("{lines} lines for {ROUTES} routes"));
+    machine.raise(LOOPBACK);
+    machine
+}
+
+/// Gives a set of nftables in a network of its own many numbers, takes most of
+/// the memory and adds one more, which comes in or is refused. Then takes what
+/// is left.
+fn take_by_sets(total: usize) {
+    let machine = alone();
+    Batch::new().table().set("many").load(&machine);
+    for first in (0..NUMBERS).step_by(PER_MESSAGE as usize) {
+        let numbers = first..NUMBERS.min(first + PER_MESSAGE);
+        Batch::new().numbers("many", numbers).load(&machine);
     }
+    let socket = nftables::open(&machine);
     let held = take_all_but(LEFT_FOR_LISTS);
-    machine.lower(interface);
-    let lines = machine.on(|| count_lines(table));
-    if lines != 1 {
-        fail(format!("{lines} lines once the routes are gone"));
+    let one = NUMBERS..NUMBERS + 1;
+    let errors = Batch::new().numbers("many", one).send(&socket);
+    if !matches!(errors[..], [0 | ENOMEM]) {
+        fail(format!("one more number: {errors:?}"));
     }
     take(total, "touch");
     drop(held);
@@ -611,6 +668,8 @@ fn hog(how: &str) -> ! {
         "dumps" => take_by_dumps(total),
         "locks" => take_by_locks(total),
         "routes" => take_by_routes(total),
+        "copies" => take_by_copies(total),
+        "sets" => take_by_sets(total),
         "messages" => take_by_messages(total),
         _ => take(total, how),
     }
