@@ -8,7 +8,7 @@ use core::{
 };
 
 use epitaph_boot::{
-    map::{self, Layout, FRAME_NOTE_SIZE},
+    map::{self, Layout, FRAME_NOTE_SIZE, LOW_PAGES},
     memory_type_is_ram, EfiMemoryDescriptor, RAM_END, UEFI_MEMORY_TYPE_BOOT_SERVICES_CODE,
     UEFI_MEMORY_TYPE_LOADER_CODE,
 };
@@ -367,6 +367,23 @@ pub(super) fn take_back(range: Range<usize>) -> bool {
         return false;
     }
     frames.add_range(range.start, range.end);
+    frames.set_low();
+    true
+}
+
+/// Has whoever calls own the frame `pfn`, which is usable RAM and which the
+/// last kernel had in use for a program. `false` if it is somebody's already.
+pub(super) fn go_on_with(pfn: usize) -> bool {
+    let mut frames = FRAMES.lock();
+    let first = LOW_RUN.load(Ordering::Relaxed);
+    let is_kept_back = first != 0 && (first..first + LOW_PAGES).contains(&pfn);
+    let info = entry_of(pfn).filter(|info| info.state() == FrameState::Reserved);
+    let Some(info) = info.filter(|_| !is_kept_back) else {
+        return false;
+    };
+    info.set(FrameState::Allocated, 0);
+    info.refcount.store(1, Ordering::Release);
+    frames.total_pages += 1;
     frames.set_low();
     true
 }
