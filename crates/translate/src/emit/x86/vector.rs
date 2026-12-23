@@ -75,7 +75,6 @@ impl X86 {
             unreachable!()
         };
         let flush = self.flush_enabled();
-        self.arm_control(true);
         let double = op.bits == 64;
         let prefix = if double { 0xf2 } else { 0xf3 };
         for (xmm, r) in [(0, c), (1, a), (2, b)] {
@@ -86,8 +85,7 @@ impl X86 {
         let opcode = 0xb9 | u8::from(negate) << 2 | u8::from(subtract) << 1;
         self.code
             .extend([0xc4, 0xe2, 0x71 | u8::from(double) << 7, opcode, 0xc2]);
-        self.arm_control(false);
-        // Integer classification cannot perturb the caller's MXCSR.
+        // Integer classification leaves the guest's exceptions alone.
         self.code
             .extend([0x66, if double { 0x48 } else { 0x40 }, 0x0f, 0x7e, 0xc0]);
         self.code

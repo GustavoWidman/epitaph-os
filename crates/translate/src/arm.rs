@@ -3,6 +3,7 @@
 
 mod bits;
 mod clamped;
+mod control;
 mod convert;
 mod doubling;
 mod elements;
@@ -267,9 +268,21 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
                 (crate::FPCR, CONTROL)
             };
             if i.bit(21) {
-                put(b, d, Reg(slot))
+                let mut value = Reg(slot);
+                if b.hosted && slot == crate::FPSR {
+                    value = b.alu(Or, value, control::raised(b));
+                }
+                put(b, d, value)
             } else {
-                b.write(slot, b.alu(And, reg(d), Imm(mask)))
+                let value = b.alu(And, reg(d), Imm(mask));
+                if b.hosted {
+                    if slot == crate::FPSR {
+                        control::clear(b);
+                    } else {
+                        control::round(b, value);
+                    }
+                }
+                b.write(slot, value)
             }
         }
         _ if w & 0xffffffe0 == 0xd53bd040 => put(b, d, Reg(TLS)),

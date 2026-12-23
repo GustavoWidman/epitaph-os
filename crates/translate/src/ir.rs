@@ -226,6 +226,9 @@ pub(super) struct Builder {
     pub(super) guest: Arch,
     pub(super) relocatable: bool,
     pub(super) native_sse: bool,
+    /// An x86 host keeps the rounding mode and the exceptions of an Arm
+    /// guest in its own control word.
+    pub(super) hosted: bool,
     pub(super) guest_bit_counts: bool,
     pub(super) exit: Cell<Option<Exit>>,
     predicate: Cell<Option<Value>>,
@@ -246,6 +249,7 @@ impl Builder {
             guest,
             relocatable: false,
             native_sse: false,
+            hosted: false,
             guest_bit_counts: false,
             exit: Cell::new(None),
             predicate: Cell::new(None),

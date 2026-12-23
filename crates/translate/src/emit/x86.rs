@@ -27,11 +27,17 @@ pub(super) struct X86 {
     exits: Option<Vec<usize>>,
     locals: [Option<u8>; 2],
     sse: bool,
+    /// The host's control word follows FPCR.
+    arm: bool,
 }
 
 impl X86 {
     pub(super) fn with_sse(mut self, enabled: bool) -> Self {
         self.sse = enabled;
+        self
+    }
+    pub(super) fn with_arm(mut self, enabled: bool) -> Self {
+        self.arm = enabled;
         self
     }
     pub(super) fn new(nodes: &[super::Node]) -> Self {
@@ -295,19 +301,17 @@ impl Machine for X86 {
         self.assemble_frame(size, enter)
     }
     fn arm_next_lane(&mut self) {
-        self.accumulate_status();
+        self.arm_flushed(Self::accumulate_status);
     }
     fn arm_environment(&mut self, enter: bool) {
-        self.arm_control(enter);
+        self.arm_flushed(|m| m.arm_control(enter));
     }
     fn compare_fast(&mut self, c: crate::simd::Comparison) -> Option<usize> {
         if self.epilogue.is_none() || c.guest != Arch::Arm {
             return None;
         }
         let slow = self.flush_enabled();
-        self.arm_control(true);
         self.compare_scalar(c);
-        self.arm_control(false);
         let done = self.jump(false);
         self.patch(slow, self.code.len());
         Some(done)
@@ -315,6 +319,8 @@ impl Machine for X86 {
     fn environment(&mut self, enter: bool) {
         if self.sse {
             self.sse_environment(enter);
+        } else if self.arm {
+            self.arm_gate(enter);
         }
     }
     fn link(&mut self) -> usize {
