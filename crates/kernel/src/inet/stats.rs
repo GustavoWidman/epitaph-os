@@ -72,6 +72,9 @@ pub enum Stat {
 
     TcpActiveOpens,
     TcpPassiveOpens,
+    /// Connections that came to be established and those that are so no more.
+    TcpEstablished,
+    TcpEstablishedOver,
     /// Connections that failed before they were there, and reset ones.
     TcpAttemptFails,
     TcpEstablishedResets,

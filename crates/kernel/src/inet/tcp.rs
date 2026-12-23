@@ -303,6 +303,8 @@ struct State {
     /// The program picked the port, which is the socket's until it is closed.
     /// Any other port is free once the connection is over.
     chosen: bool,
+    /// The connection counts as one that is established.
+    counted: bool,
     /// The socket is in the connection table under this key.
     hashed: Option<Key>,
     options: Options,
@@ -607,6 +609,7 @@ impl TcpSocket {
                 local: None,
                 port: None,
                 chosen: false,
+                counted: false,
                 hashed: None,
                 options,
                 local_path: None,
@@ -1978,9 +1981,26 @@ impl TcpSocket {
         ready
     }
 
+    /// Counts the connection once it is established, and once it is not so any
+    /// more. As on Linux it is until this end closes it.
+    fn tally(&self, state: &mut State) {
+        let is_there = matches!(&state.phase, Phase::Connected(connection)
+            if matches!(connection.state(), TcpState::Established | TcpState::CloseWait));
+        if is_there != state.counted {
+            state.counted = is_there;
+            let stat = match is_there {
+                true => Stat::TcpEstablished,
+                false => Stat::TcpEstablishedOver,
+            };
+            self.net.inet.stats.count(false, stat);
+        }
+    }
+
     /// Arms the timer for the connection's next deadline, unless one at
-    /// or before it is armed already; an early expiry re-arms.
+    /// or before it is armed already; an early expiry re-arms. Whatever changes
+    /// the state of the connection comes through here or [`TcpSocket::forget`].
     fn arm(&self, state: &mut State) {
+        self.tally(state);
         let Phase::Connected(connection) = &state.phase else {
             return;
         };
@@ -2115,6 +2135,7 @@ impl TcpSocket {
 
     /// Leaves the tables once the connection is over.
     fn forget(&self, state: &mut State) {
+        self.tally(state);
         if let Some(pair) = &state.pair {
             pair.close();
         }
