@@ -1049,11 +1049,13 @@ A shell script `userspace/tests/services/<name>.sh` is the test `services::<name
 
 The simulated manager in `crates/unit/tests/all/transactions.rs` checks that a missing node waits for a path event with only its job timeout, that cancellation and timeout release the watch, and that udev readiness and wants apply even when the path and the database record arrive in different orders.
 
-`user::automounts` is a daemon of its own for autofs and its visitors. It goes through which calls ask for the mount and which take the directory as it is, a mount that fails, one that is asked for by several at once, an idle one and one in use, also in a copied mount namespace, a pipe that is full, a visitor that is killed, and a daemon that ends and one that takes over. On Linux the module comes with the initramfs.
+`user::automounts` is a daemon of its own for autofs and its visitors. It goes through which calls ask for the mount and which take the directory as it is, a mount that fails, one that is asked for by several at once, an idle one and one in use, also in a copied mount namespace, a pipe that is full, a visitor that is killed, and a daemon that ends and one that takes over. On Linux the module comes with the initramfs. `user::automount_names` does the same with the names of an indirect one: who asks for a missing name and who may make one, a symlink and directories instead of a mount, names that are asked for side by side, the idle one of several and timeouts of single names. On Epitaph it also checks that one user with more requests than the daemon gets to see does not keep it from another.
 
 `services::automount` checks the automount of an entry in `/etc/fstab` and those of unit files: which visit mounts it, that it goes away when idle and stays while in use, a failure and the next try, a stop, conditions, the mounts of a service and a working directory below one, and an unmount by somebody else. It skips on a Linux kernel that has autofs as a module.
 
 `nixos::automount` and `nixos-systemd::automount` do the same with an entry of `/etc/fstab` on NixOS, once for each PID 1, with visits from a service and from its mount namespace.
+
+`nixos::automount_daemon` and `nixos-systemd::automount_daemon` run the daemon of `services.autofs` with maps whose names show before a visit, whose names do not, and with a whole path, for bind mounts and a tmpfs. They check what mounts a name, what goes when idle, and that a daemon that is killed leaves its mounts to the next.
 
 `services::swap` gets a blank 16 MiB virtio disk at `/dev/vda`, and skips on a Linux kernel whose `virtio_blk` is a module, since the services initramfs carries no modules. It checks the error for a missing header, runs `mkswap`, starts and stops the unit and checks that PID 1 notices an external `swapon` and `swapoff`.
 
