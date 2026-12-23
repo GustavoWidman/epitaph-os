@@ -410,6 +410,7 @@ constants! {
     /// `ioctl` request numbers: of terminals, of files in general, of
     /// sockets and of `/dev/random`.
     pub struct Ioctl(u32);
+    FIBMAP = 1;
     FIGETBSZ = 2;
     TCGETS = 0x5401;
     TCSETS = 0x5402;
