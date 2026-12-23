@@ -7,7 +7,7 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use spin::{Mutex, MutexGuard};
+use lock::{Mutex, MutexGuard};
 
 /// What a task has for the line it is in. Only who has that line to itself
 /// changes it.
