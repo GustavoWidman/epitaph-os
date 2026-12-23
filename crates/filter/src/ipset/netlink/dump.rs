@@ -20,7 +20,7 @@ pub struct Dump {
     proto: u8,
     flags: u32,
     now: u64,
-    entries: Vec<Entry>,
+    entries: LinkedList<Entry>,
     cursor: Cursor,
 }
 
@@ -36,13 +36,12 @@ impl Dump {
         h: Header,
         proto: u8,
         flags: u32,
-        entries: Vec<Named>,
+        entries: LinkedList<Named>,
         host: &dyn Host,
     ) -> Self {
         let now = host.now().0;
         let entries = entries
             .into_iter()
-            .rev()
             .map(|named| {
                 let set = named.slot.get();
                 if set.config.timeout.is_some() {
@@ -76,7 +75,7 @@ impl Dump {
 
     /// True when only NLMSG_DONE remains to be sent.
     pub fn fill(&mut self, writer: &mut Writer) -> bool {
-        while let Some(entry) = self.entries.last() {
+        while let Some(entry) = self.entries.front() {
             let mut cursor = self.cursor;
             let mut done = true;
             let body = Generic {
@@ -106,7 +105,7 @@ impl Dump {
                 return false;
             }
             if done {
-                self.entries.pop();
+                self.entries.pop_front();
                 self.cursor = Cursor::default();
             } else {
                 self.cursor = cursor;
@@ -174,7 +173,8 @@ impl Entry {
         let mut left = if c.flags & COMMENT != 0 { 8 } else { 20 };
         if c.list() {
             let state = self.set.state.lock();
-            for (member, e) in state.members.iter().skip(cursor.position as usize) {
+            for member in state.members.from(cursor.position as usize) {
+                let (member, e) = &**member;
                 if left == 0 {
                     return false;
                 }

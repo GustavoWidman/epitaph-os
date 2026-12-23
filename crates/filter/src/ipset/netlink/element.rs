@@ -295,7 +295,7 @@ impl Set {
             state
                 .members
                 .iter()
-                .position(|(entry, _)| entry.slot.index == s.index)
+                .position(|member| member.0.slot.index == s.index)
         };
         let found = position(&slot);
         let at = if let Some(r) = reference {
@@ -322,11 +322,8 @@ impl Set {
             command::TEST => found.map(|_| ()).ok_or(EXIST),
             command::DEL => {
                 if let Some(i) = found {
-                    let (_, e) = state.members.remove(i);
-                    if state.members.len() <= state.members.capacity() / 4 {
-                        state.members.shrink_to_fit();
-                    }
-                    self.forget(&mut state, &e);
+                    let member = state.members.remove(i);
+                    self.forget(&mut state, &member.1);
                 } else if !exist {
                     return Err(EXIST);
                 }
@@ -349,18 +346,14 @@ impl Set {
                 self.budget.change(old, e.cost(), self.limit)?;
                 state.cost = state.cost - old + e.cost();
                 if let Some(i) = found {
-                    state.members[i].1 = e;
+                    let named = state.members[i].0.clone();
+                    state.members[i] = Arc::new((named, e));
                 } else {
-                    state.members.insert(
-                        at,
-                        (
-                            Named {
-                                name: name.into(),
-                                slot,
-                            },
-                            e,
-                        ),
-                    );
+                    let named = Named {
+                        name: name.into(),
+                        slot,
+                    };
+                    state.members.insert(at, Arc::new((named, e)));
                     state.count += 1;
                 }
                 Ok(())

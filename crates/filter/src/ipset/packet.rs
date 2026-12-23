@@ -92,7 +92,8 @@ impl Slot {
             if options.flags & flag::SKIP_SUBCOUNTER_UPDATE != 0 {
                 sub.flags |= flag::SKIP_COUNTER_UPDATE;
             }
-            for (member, e) in &state.members {
+            for member in state.members.iter() {
+                let (member, e) = &**member;
                 if e.expired(now) {
                     continue;
                 }

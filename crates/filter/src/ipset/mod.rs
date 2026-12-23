@@ -8,12 +8,17 @@
 //! of rules. Packets can change a set at any time.
 
 use abi::Errno;
-use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
+use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, LinkedList},
+    sync::Arc,
+    vec::Vec,
+};
 use core::sync::atomic::{
     AtomicU64, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
 };
-use net::{hash::Secret, map::Map};
+use net::{hash::Secret, map::Map, pieces::Pieces};
 
 use crate::lock::{Lock, PerCpu};
 
@@ -342,7 +347,7 @@ struct State {
     count: u32,
     cost: usize,
     prefixes: BTreeMap<Prefix, usize>,
-    members: Vec<(Named, Element)>,
+    members: Pieces<Arc<(Named, Element)>>,
 }
 
 struct Set {
@@ -421,7 +426,8 @@ impl Set {
         if self.config.list() {
             let mut state = self.state.lock();
             let mut members = core::mem::take(&mut state.members);
-            members.retain(|(_, e)| {
+            members.retain(|member| {
+                let (_, e) = &**member;
                 if flush || e.expired(now) {
                     self.forget(&mut state, e);
                     false
@@ -429,9 +435,6 @@ impl Set {
                     true
                 }
             });
-            if members.len() <= members.capacity() / 4 {
-                members.shrink_to_fit();
-            }
             state.members = members;
         }
         self.purge_parts(now, flush, 0, 1);
@@ -581,6 +584,7 @@ impl Slot {
     }
 }
 
+#[derive(Clone)]
 struct Named {
     name: Box<[u8]>,
     slot: Arc<Slot>,
@@ -588,7 +592,7 @@ struct Named {
 
 #[derive(Default)]
 pub struct Sets {
-    slots: Lock<Vec<Option<Named>>>,
+    slots: Lock<Pieces<Option<Named>>>,
     budget: Arc<Budget>,
 }
 
