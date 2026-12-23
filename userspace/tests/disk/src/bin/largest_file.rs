@@ -23,6 +23,7 @@ use disk::device::{Aligned, O_DIRECT};
 const IMAGE: &str = "/largest-file.img";
 const ROOT: &str = "/largest-file";
 const FILE: &str = "/largest-file/file";
+const SOURCE: &str = "/largest-file/source";
 const PAGE: u64 = 4096;
 
 fn run(tool: &str, args: &[&str]) {
@@ -63,6 +64,27 @@ fn check(file: &File, round: u8, offset: u64, most: u64, what: &str) {
     expect(held == bytes(round, offset, most - offset), true, what);
 }
 
+/// Copies from offset 100 of another file to `offset` of `file`, as far as the
+/// kernel takes `len` bytes, and returns how many those are and what ended it.
+fn copy(file: &File, data: &[u8], offset: u64) -> (u64, Result<u64, i32>) {
+    const FROM: u64 = 100;
+    let mut options = File::options();
+    let source = options.read(true).write(true).create(true).truncate(true);
+    let source = must(source.open(SOURCE), "the source");
+    must(source.write_all_at(data, FROM), "the source");
+    let (mut from, mut to) = (FROM, offset);
+    loop {
+        let left = data.len() as u64 - (to - offset);
+        let input = [source.as_raw_fd() as u64, &raw mut from as u64];
+        let output = [file.as_raw_fd() as u64, &raw mut to as u64];
+        let args = [input[0], input[1], output[0], output[1], left, 0];
+        let copied = call(Sys::copy_file_range, args);
+        if left == 0 || !matches!(copied, Ok(1..)) {
+            return (to - offset, copied);
+        }
+    }
+}
+
 /// Writes across the end `most` in each way, and returns the last round and
 /// where it began.
 fn cross(most: u64) -> (u8, u64) {
@@ -92,6 +114,15 @@ fn cross(most: u64) -> (u8, u64) {
             expect(must(at_position.stream_position(), "lseek"), most, &what);
             check(&file, round, most - before, most, &what);
             expect(outcome(at_position.write(&data)), Err(EFBIG), "write at it");
+
+            round += 1;
+            if is_new {
+                must(file.set_len(0), "ftruncate");
+            }
+            let data = bytes(round, most - before, before + behind);
+            let copied = copy(&file, &data, most - before);
+            expect(copied, (before, Err(EFBIG)), &format!("a copy {what}"));
+            check(&file, round, most - before, most, &what);
         }
     }
 
@@ -187,6 +218,7 @@ fn main() {
         check(&file, round, start, most, "another mount");
         drop(file);
         must(fs::remove_file(FILE), "remove the file");
+        must(fs::remove_file(SOURCE), "remove the source");
         run("umount", &[ROOT]);
     }
     with_the_last_block();

@@ -18,8 +18,8 @@ use vfs::{
     ahead::{Faults, Marks, Nearby, Reads},
     flags, AccessTimes, Acl, AclKind, Acls, Arrival, Cached, Dev, DirEntry, DirectIo, FileOps,
     FileType, FileUsage, Handle, Inode, Known, Metadata, NewNode, NodeKind, Page, PageSet,
-    RenameMode, SetAttr, Tag, TimeSet, Told, Watcher, WriteAt, WriteErrors, PAGE_SIZE, S_ISGID,
-    S_ISUID, XATTR_CREATE, XATTR_REPLACE,
+    RenameMode, RunSink, SetAttr, Tag, TimeSet, Told, Watcher, WriteAt, WriteErrors, PAGE_SIZE,
+    S_ISGID, S_ISUID, XATTR_CREATE, XATTR_REPLACE,
 };
 
 use super::{
@@ -855,6 +855,10 @@ impl Inode for Node {
     ) -> vfs::Result<usize> {
         self.shared.is_up()?;
         self.read_pieces(offset, len, sink)
+    }
+
+    fn read_runs(&self, offset: u64, len: usize, sink: &mut RunSink<'_>) -> vfs::Result<usize> {
+        self.read_page_runs(offset, len, sink)
     }
 
     fn next_data(&self, from: u64) -> vfs::Result<Option<Range<u64>>> {

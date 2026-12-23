@@ -99,6 +99,52 @@ impl End<'_> {
             None => self.file.write(buf),
         }
     }
+
+    /// Whether it takes the pieces of several pages with one write: a file
+    /// that is written through its pages.
+    fn takes_runs(&self) -> bool {
+        let direct = self.file.flags().contains(OpenFlags::O_DIRECT);
+        !self.pipe && self.file.ops().is_none() && !direct
+    }
+
+    /// Writes `pieces` one after another and returns how many of their bytes
+    /// the file took: with one write, which a file that is open with `O_SYNC`
+    /// makes durable once. A file that became `O_DIRECT` since
+    /// [`End::takes_runs`] takes them one by one.
+    fn write_run(&mut self, pieces: &[&[u8]]) -> Result<usize> {
+        let len = pieces.iter().map(|piece| piece.len()).sum();
+        let mut fill = |done, to: &mut [u8]| Ok(vfs::copy_pieces(pieces, done, to));
+        let flags = self.file.flags();
+        let written = match &self.offset {
+            Some(offset) => self.file.pwrite_from(flags, len, **offset, &mut fill),
+            None => self.file.write_from(flags, len, &mut fill),
+        };
+        let Some(written) = written else {
+            return self.write_each(pieces);
+        };
+        let written = written?;
+        self.taken(written);
+        Ok(written)
+    }
+
+    /// Writes `pieces` with a write for each, up to the first that is not
+    /// taken whole. An error after some bytes were written reports those bytes.
+    fn write_each(&mut self, pieces: &[&[u8]]) -> Result<usize> {
+        let mut done = 0;
+        for piece in pieces {
+            match self.write(piece) {
+                Ok(written) => {
+                    done += written;
+                    if written < piece.len() {
+                        break;
+                    }
+                }
+                Err(err) if done == 0 => return Err(err),
+                Err(_) => break,
+            }
+        }
+        Ok(done)
+    }
 }
 
 /// Copies up to `len` bytes from `input` to `output`. Once some bytes
@@ -213,8 +259,11 @@ fn copy_from_position(
 
 /// Copies from a file that is not a pipe: the output writes each piece
 /// straight from the file's pages, with no buffer between them, and
-/// `/dev/null` takes them without a copy at all. Only a file that is copied to
-/// itself has them go through a buffer, as a page cannot be copied onto itself.
+/// `/dev/null` takes them without a copy at all. Another file takes the pieces
+/// of several pages with one write, while they are held without a lock, so two
+/// files may be copied to each other at the same time. Only a file that is
+/// copied to itself has them go through a buffer, as a page cannot be copied
+/// onto itself.
 fn copy_from_file(
     input: &mut End,
     output: &mut End,
@@ -227,6 +276,7 @@ fn copy_from_file(
         return Ok(sent);
     }
     let to_itself = !output.pipe && input.file.shares_data_with(output.file);
+    let in_runs = !to_itself && output.takes_runs();
     let mut buffer = Vec::new();
     // A file of messages gives one for each read that has room for it.
     let most = FILE_CHUNK.max(input.file.longest_message());
@@ -245,6 +295,10 @@ fn copy_from_file(
                 output.write(&buffer)
             };
             let taken = match &input.offset {
+                Some(offset) if in_runs => {
+                    let mut sink = |pieces: &[&[u8]]| output.write_run(pieces);
+                    input.file.pread_runs(want, **offset, &mut sink)?
+                }
                 Some(offset) => input.file.pread_to(want, **offset, &mut sink)?,
                 None => input.file.read_to(want, &mut sink)?,
             };

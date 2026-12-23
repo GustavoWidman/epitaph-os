@@ -18,7 +18,7 @@ use core::{
 };
 
 use abi::Errno;
-use vfs::{Page, PageMap};
+use vfs::{Page, PageMap, RunSink, PAGE_SIZE};
 
 use super::{cache::page_address, Completion};
 use crate::{
@@ -51,7 +51,7 @@ impl Load {
     fn is_good(&self) -> bool {
         self.done.succeeded()
             && self.sum.is_none_or(|sum| {
-                sum == !checksum::crc32c(!0, contents::bytes(&self.page, 0..vfs::PAGE_SIZE))
+                sum == !checksum::crc32c(!0, contents::bytes(&self.page, 0..PAGE_SIZE))
             })
     }
 }
@@ -120,6 +120,62 @@ impl Look {
     pub fn is_empty(&self, index: u64) -> bool {
         self.empty.contains(&index)
     }
+}
+
+/// Hands `sink` the `len` bytes at `offset` of a file whose pages `page`
+/// finds, those of up to [`TOGETHER`] pages at a time, which are held
+/// meanwhile. Ends where `sink` takes fewer bytes than it was given, or at an
+/// error, which only a read of nothing returns.
+pub fn hand_out(
+    offset: u64,
+    len: usize,
+    mut page: impl FnMut(u64) -> Result<Arc<Page>, Errno>,
+    sink: &mut RunSink<'_>,
+) -> Result<usize, Errno> {
+    let mut done = 0;
+    while done < len {
+        let mut held: [Option<(Arc<Page>, Range<usize>)>; TOGETHER] = [const { None }; TOGETHER];
+        let mut wanted = 0;
+        let mut failed = None;
+        for slot in &mut held {
+            let left = len - done - wanted;
+            if left == 0 {
+                break;
+            }
+            let at = offset + (done + wanted) as u64;
+            let within = (at % PAGE_SIZE as u64) as usize;
+            let bytes = within..PAGE_SIZE.min(within + left);
+            match page(at / PAGE_SIZE as u64) {
+                Ok(page) => {
+                    wanted += bytes.len();
+                    *slot = Some((page, bytes));
+                }
+                Err(err) => {
+                    failed = Some(err);
+                    break;
+                }
+            }
+        }
+        let mut pieces: [&[u8]; TOGETHER] = [&[]; TOGETHER];
+        let mut count = 0;
+        for (piece, (page, bytes)) in pieces.iter_mut().zip(held.iter().flatten()) {
+            *piece = contents::bytes(page, bytes.clone());
+            count += 1;
+        }
+        let taken = match (count, failed) {
+            (0, Some(err)) => Err(err),
+            _ => sink(&pieces[..count]),
+        };
+        match taken {
+            Ok(taken) => done += taken,
+            Err(err) if done == 0 => return Err(err),
+            Err(_) => break,
+        }
+        if taken != Ok(wanted) || failed.is_some() {
+            break;
+        }
+    }
+    Ok(done)
 }
 
 /// Holds the pages of a write.
