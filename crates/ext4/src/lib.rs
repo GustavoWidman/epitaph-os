@@ -441,6 +441,8 @@ impl<S: BlockSource> Filesystem<S> {
             inode_tables: Vec::new(),
         };
         let (mut free_blocks, mut free_inodes) = (0, 0);
+        let tables = fs.inode_tables.try_reserve_exact(fs.sb.groups as usize);
+        tables.map_err(|_| Error::NoMemory)?;
         for group in 0..fs.sb.groups {
             fs.own_blocks += fs.sb.own_blocks(group);
             let group = fs.group(group)?;
