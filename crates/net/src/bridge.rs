@@ -387,6 +387,8 @@ pub enum Heard {
 #[derive(Default)]
 pub struct Stations {
     entries: BTreeMap<u64, Station>,
+    /// Those that were learned.
+    learned: usize,
 }
 
 /// How exact the times of stations are: one heard twice within this is
@@ -415,6 +417,17 @@ impl Stations {
         self.entries.is_empty()
     }
 
+    /// How many were learned.
+    pub fn learned(&self) -> usize {
+        self.learned
+    }
+
+    fn count(&mut self, gone: Option<Station>, new: Option<Station>) {
+        let learned = |station: &Station| station.origin == Origin::Learned;
+        self.learned += usize::from(new.as_ref().is_some_and(learned));
+        self.learned -= usize::from(gone.as_ref().is_some_and(learned));
+    }
+
     pub fn get(&self, mac: Mac, vid: u16) -> Option<Station> {
         self.entries.get(&key(mac, vid)).copied()
     }
@@ -441,7 +454,7 @@ impl Stations {
                 return Heard::Known;
             }
             let station = Station::new(port, Origin::Learned, now);
-            self.entries.insert(key(mac, vid), station);
+            self.put(mac, vid, station);
             return Heard::New;
         };
         if station.origin == Origin::Local {
@@ -462,11 +475,14 @@ impl Stations {
     }
 
     pub fn put(&mut self, mac: Mac, vid: u16, station: Station) {
-        self.entries.insert(key(mac, vid), station);
+        let gone = self.entries.insert(key(mac, vid), station);
+        self.count(gone, Some(station));
     }
 
     pub fn remove(&mut self, mac: Mac, vid: u16) -> Option<Station> {
-        self.entries.remove(&key(mac, vid))
+        let gone = self.entries.remove(&key(mac, vid));
+        self.count(gone, None);
+        gone
     }
 
     /// Removes the stations `gone` picks and returns them.
@@ -483,6 +499,9 @@ impl Stations {
             }
             !gone
         });
+        for (.., station) in &swept {
+            self.count(Some(*station), None);
+        }
         swept
     }
 
@@ -586,11 +605,20 @@ mod tests {
         for n in 0..20u8 {
             stations.hear(Mac([2, 0, 0, 0, 0, n]), 0, 1, at(0), 10);
         }
-        assert_eq!(stations.len(), 10);
+        assert_eq!((stations.len(), stations.learned()), (10, 10));
         let moved = stations.hear(Mac([2, 0, 0, 0, 0, 3]), 0, 2, at(0), 10);
         assert_eq!(moved, Heard::New);
         let all: Vec<u16> = stations.iter().map(|(_, vid, _)| vid).collect();
         assert_eq!(all, [0; 10]);
+        // Only what was learned counts, however it goes.
+        let fixed = Station::new(1, Origin::Static, at(0));
+        stations.put(Mac([2, 0, 0, 0, 0, 3]), 0, fixed);
+        assert_eq!((stations.len(), stations.learned()), (10, 9));
+        stations.remove(Mac([2, 0, 0, 0, 0, 4]), 0);
+        stations.remove(Mac([2, 0, 0, 0, 0, 4]), 0);
+        assert_eq!(stations.learned(), 8);
+        stations.sweep(|_, _, station| !station.stays());
+        assert_eq!((stations.len(), stations.learned()), (1, 0));
     }
 
     #[test]

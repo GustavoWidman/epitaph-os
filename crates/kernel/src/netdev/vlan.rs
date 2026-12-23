@@ -16,7 +16,8 @@ pub const LOOSE_BINDING: u32 = 0x4;
 /// The flags that can be set; those of the protocols that register VLANs with
 /// a switch, which are not spoken here, cannot.
 pub const SETTABLE: u32 = REORDER_HEADER | LOOSE_BINDING;
-/// Packet sockets see frames without the tag, which is always so here.
+/// Packet sockets see frames without the tag, which is always so here: it is
+/// refused to turn this off.
 pub const REORDER_HEADER: u32 = 0x1;
 
 pub struct Vlan {

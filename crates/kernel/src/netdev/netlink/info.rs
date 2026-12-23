@@ -167,6 +167,9 @@ fn vlan_flags(data: &Attributes) -> Result<Option<(u32, u32)>> {
         return Ok(None);
     };
     let (flags, mask) = (u32::from_ne_bytes([a, b, c, d]), u32::from_ne_bytes(rest));
+    if !flags & mask & vlan::REORDER_HEADER != 0 {
+        return refuse(Errno::EOPNOTSUPP, "Packet sockets see no VLAN tags");
+    }
     if flags & mask & !vlan::SETTABLE != 0 {
         return refuse(Errno::EINVAL, "Invalid VLAN flags");
     }
@@ -175,7 +178,9 @@ fn vlan_flags(data: &Attributes) -> Result<Option<(u32, u32)>> {
 
 fn macvlan_mode(data: &Attributes) -> Result<Option<u32>> {
     let flags = data.u16(ifla_macvlan::FLAGS)?;
-    if flags.is_some_and(|flags| flags != 0) {
+    let known = [ifla_macvlan::MODE, ifla_macvlan::FLAGS];
+    let other = data.iter().any(|(kind, _)| !known.contains(&kind));
+    if other || flags.is_some_and(|flags| flags != 0) {
         return Err(Errno::EOPNOTSUPP.into());
     }
     match data.u32(ifla_macvlan::MODE)? {

@@ -10,9 +10,10 @@ use std::time::Duration;
 
 use cases::identity::expect;
 use cases::namespaces::{mount, must, umount};
-use cases::net::{ioctl_ifreq, IfReq, IFF_RUNNING};
+use cases::net::{ioctl_ifreq, send, IfReq, IFF_RUNNING, SOCK_RAW};
 use cases::netlink::*;
 use cases::networks::*;
+use cases::packet::{bound, receive, QUIET_MS, WAIT_MS};
 
 const AF_BRIDGE: u8 = 7;
 const RTM_DELLINK: u16 = 17;
@@ -21,12 +22,15 @@ const RTM_DELNEIGH: u16 = 29;
 
 const BR_AGEING_TIME: u16 = 4;
 const BR_VLAN_FILTERING: u16 = 7;
+const BR_GROUP_FWD_MASK: u16 = 9;
 const BR_FDB_FLUSH: u16 = 21;
 const BR_DEFAULT_PVID: u16 = 39;
+const BR_FDB_MAX_LEARNED: u16 = 49;
 const PORT_STATE: u16 = 1;
 const PORT_HAIRPIN: u16 = 4;
 const PORT_LEARNING: u16 = 8;
 const PORT_FLOOD: u16 = 9;
+const PORT_GROUP_FWD_MASK: u16 = 31;
 const PORT_ISOLATED: u16 = 33;
 const DISABLED: u8 = 0;
 const FORWARDING: u8 = 3;
@@ -44,6 +48,9 @@ const NDA_MASTER: u16 = 9;
 const NTF_MASTER: u8 = 4;
 const NUD_REACHABLE: u16 = 0x02;
 const NUD_PERMANENT: u16 = 0x80;
+
+/// The ethertype of LLDP.
+const LLDP: u16 = 0x88cc;
 
 const EBUSY: i32 = 16;
 const EEXIST: i32 = 17;
@@ -100,7 +107,11 @@ impl Network {
 
     /// Changes a setting of port `at`.
     fn set_port(&self, at: usize, setting: u16, value: u8) -> i32 {
-        let data = nest(&[(setting, &[value])]);
+        self.set_port_value(at, setting, &[value])
+    }
+
+    fn set_port_value(&self, at: usize, setting: u16, value: &[u8]) -> i32 {
+        let data = nest(&[(setting, value)]);
         let info = nest(&[(INFO_SLAVE_DATA, &data)]);
         self.middle
             .change(&format!("p{at}"), &[(IFLA_LINKINFO, &info)])
@@ -370,6 +381,47 @@ fn ports() {
     );
     let code = network.station(RTM_NEWNEIGH, CREATE, 2, &group[..3], NUD_NOARP);
     expect(code, -EINVAL, "half an address");
+
+    // A bridge that may know one station knows the first it hears.
+    let limit = |most: u32| network.set_bridge(BR_FDB_MAX_LEARNED, &most.to_ne_bytes());
+    expect(network.set_bridge(BR_FDB_FLUSH, &[]), 0, "a flush");
+    expect(limit(1), 0, "a limit");
+    expect(network.passes(0, 1, SOON), true, "from host to host");
+    expect(network.passes(1, 0, SOON), true, "and back");
+    let known = [0, 1].map(|at| network.stations(&network.mac(at)).len());
+    expect(known, [1, 0], "the stations it knows");
+    expect(limit(0), 0, "no limit");
+    expect(network.passes(0, 1, SOON), true, "from host to host");
+    expect(network.passes(1, 0, SOON), true, "and back");
+    let known = [0, 1].map(|at| network.stations(&network.mac(at)).len());
+    expect(known, [1, 1], "the stations it knows");
+
+    // Frames to the reserved groups pass where the bridge or a port says so.
+    let [from, to] = [0, 1].map(|at| {
+        let host = &network.hosts[at];
+        host.on(|| bound(SOCK_RAW, LLDP, host.index("up")))
+    });
+    let lldp = |wait| {
+        let mut frame = vec![1, 0x80, 0xc2, 0, 0, 0x0e];
+        frame.extend(network.mac(0));
+        frame.extend(LLDP.to_be_bytes());
+        frame.resize(60, 7);
+        must(send(&from, &frame, 0), "send");
+        receive(&to, wait, |got| got[..6] == frame[..6]).is_some()
+    };
+    expect(lldp(QUIET_MS), false, "a reserved group");
+    let mask = |value: u16| network.set_bridge(BR_GROUP_FWD_MASK, &value.to_ne_bytes());
+    let own = |value: u16| network.set_port_value(0, PORT_GROUP_FWD_MASK, &value.to_ne_bytes());
+    expect(mask(1 << 14), 0, "a group that passes");
+    expect(lldp(WAIT_MS), true, "by the bridge's word");
+    expect(mask(0), 0, "none that passes");
+    expect(own(1 << 14), 0, "a group that passes");
+    expect(lldp(WAIT_MS), true, "by the port's word");
+    expect(
+        (mask(4), own(2)),
+        (-EINVAL, -EINVAL),
+        "groups that never do",
+    );
 
     // What nobody hears of for long is forgotten.
     let age = 50u32.to_ne_bytes();
