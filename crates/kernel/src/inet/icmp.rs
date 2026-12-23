@@ -189,13 +189,13 @@ fn pinged(net: &Net, quoted: &Quoted) -> Option<Arc<RawSocket>> {
     net.inet.raw.ping(family, ident, quoted.src, None)
 }
 
-/// The path of the datagram of `quoted`, one of this machine's, takes
-/// packets of `mtu` bytes at most. Believed of datagrams some socket can
-/// have sent.
+/// The path of the datagram of `quoted`, one of this machine's that starts
+/// with `quote`, takes packets of `mtu` bytes at most. Believed of datagrams
+/// some socket can have sent.
 ///
 /// The one who says so was heard on interface `index`, or the path leaves by
 /// it.
-pub fn too_big(quoted: &Quoted, mtu: usize, index: u32, out: &mut Queue) {
+pub fn too_big(quoted: &Quoted, quote: &[u8], mtu: usize, index: u32, out: &mut Queue) {
     let net = out.net;
     let local = SocketAddr::new(quoted.src, quoted.source_port());
     let remote = SocketAddr::new(quoted.dst, quoted.destination_port());
@@ -219,7 +219,7 @@ pub fn too_big(quoted: &Quoted, mtu: usize, index: u32, out: &mut Queue) {
         protocol => {
             !net.inet.raw.of(family_of(quoted.dst), protocol).is_empty()
                 || pinged(net, quoted).is_some()
-                || super::outer::sent(net, quoted, index)
+                || super::outer::sent(net, quoted, quote, index)
         }
     };
     if sent {
@@ -361,7 +361,7 @@ pub fn input(datagram: &Datagram, index: u32, came_by: u32, out: &mut Queue) {
     if let Some(verdict) = Verdict::of(&header, v6) {
         if verdict.too_big {
             let mtu = errors::detail(&header, v6) as usize;
-            too_big(&quoted, mtu, index, out);
+            too_big(&quoted, &bytes, mtu, index, out);
         }
         returned(net, &quoted, verdict, &report, out);
     } else if !v6 && header.kind == icmp::v4::REDIRECT {

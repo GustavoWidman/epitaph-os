@@ -37,6 +37,20 @@ const RD_RELAY_PREFIX: u16 = 12;
 const RD_PREFIX_LEN: u16 = 13;
 const RD_RELAY_PREFIX_LEN: u16 = 14;
 
+/// The attributes of tunnels with a header of GRE.
+mod gre {
+    pub const IFLAGS: u16 = 2;
+    pub const OFLAGS: u16 = 3;
+    pub const IKEY: u16 = 4;
+    pub const OKEY: u16 = 5;
+    pub const LOCAL: u16 = 6;
+    pub const REMOTE: u16 = 7;
+    /// The protocol number.
+    pub const PROTOCOL: u8 = 47;
+    /// A checksum, a key and a sequence number.
+    pub const ALL: [u8; 2] = [0xb0, 0];
+}
+
 const IFF_POINTOPOINT: u32 = 0x10;
 const IFF_NOARP: u32 = 0x80;
 const ARPHRD_TUNNEL: u16 = 768;
@@ -138,9 +152,13 @@ impl Path {
     }
 }
 
-/// The attributes with the ends of a tunnel.
-fn ends(local: impl Into<IpAddr>, remote: impl Into<IpAddr>) -> [(u16, Vec<u8>); 2] {
-    [(LOCAL, local.into()), (REMOTE, remote.into())].map(|(kind, end)| match end {
+/// The attributes with the ends of a tunnel of `kind`.
+fn ends(kind: &str, local: impl Into<IpAddr>, remote: impl Into<IpAddr>) -> [(u16, Vec<u8>); 2] {
+    let numbers = match kind.contains("gre") {
+        true => [gre::LOCAL, gre::REMOTE],
+        false => [LOCAL, REMOTE],
+    };
+    [(numbers[0], local.into()), (numbers[1], remote.into())].map(|(kind, end)| match end {
         IpAddr::V4(end) => (kind, end.octets().to_vec()),
         IpAddr::V6(end) => (kind, end.octets().to_vec()),
     })
@@ -164,7 +182,7 @@ fn try_kind(
     remote: impl Into<IpAddr>,
     more: &[(u16, &[u8])],
 ) -> i32 {
-    let ends = ends(local, remote);
+    let ends = ends(kind, local, remote);
     let mut data: Vec<(u16, &[u8])> = ends.iter().map(|(kind, end)| (*kind, &end[..])).collect();
     data.extend(more);
     machine.add(kind, name, &data, &[])
@@ -178,7 +196,7 @@ fn tunnel(machine: &Machine, name: &str, local: Ipv4Addr, remote: Ipv4Addr) {
 
 /// Sets tunnel `t` anew.
 fn retune(machine: &Machine, local: Ipv4Addr, remote: Ipv4Addr, more: &[(u16, &[u8])]) -> i32 {
-    let ends = ends(local, remote);
+    let ends = ends("ipip", local, remote);
     let mut data: Vec<(u16, &[u8])> = ends.iter().map(|(kind, end)| (*kind, &end[..])).collect();
     data.extend(more);
     let info = nest(&[(INFO_KIND, b"ipip"), (INFO_DATA, &nest(&data))]);
@@ -661,6 +679,202 @@ fn embedded() {
     expect(made, -EINVAL, "a prefix that is longer than it says");
 }
 
+/// Packets behind a header of GRE with everything that one can have.
+fn with_gre() {
+    let path = Path::new();
+    let Path {
+        left,
+        router,
+        right,
+    } = &path;
+    let keys = [7u32.to_be_bytes(), 9u32.to_be_bytes()];
+    for (machine, local, remote, at) in [(left, LEFT, RIGHT, 0), (right, RIGHT, LEFT, 1)] {
+        let more: [(u16, &[u8]); 4] = [
+            (gre::IFLAGS, &gre::ALL),
+            (gre::OFLAGS, &gre::ALL),
+            (gre::IKEY, &keys[at]),
+            (gre::OKEY, &keys[1 - at]),
+        ];
+        let made = try_kind(machine, ("gre", "t"), local, remote, &more);
+        expect(made, 0, "a tunnel");
+        // One without a key is another one.
+        let made = try_kind(machine, ("gre", "plain"), local, remote, &[]);
+        expect(made, 0, "a tunnel without a key");
+        let again = try_kind(machine, ("gre", "u"), local, remote, &more);
+        expect(again, -EEXIST, "a tunnel with the same key");
+        machine.raise("t");
+        machine.raise("plain");
+    }
+    let routes: [(u16, &[u8]); 1] = [(gre::IFLAGS, &[0x40, 0])];
+    let refused = try_kind(left, ("gre", "u"), RIGHT, LEFT, &routes);
+    expect(refused, -EINVAL, "a header with a route in it");
+    let link = left.link("t");
+    let kind = u16::from_ne_bytes([link.body[2], link.body[3]]);
+    expect(kind, 778, "the type of the hardware");
+    expect(mtu_of(left, "t"), 1500 - 20 - 16, "its MTU");
+    expect(mtu_of(left, "plain"), 1500 - 20 - 4, "that of the other");
+    expect(set(left, "t", gre::IKEY), keys[0].to_vec(), "the key");
+    expect(set(left, "t", gre::OFLAGS), gre::ALL.to_vec(), "the flags");
+    // This is what RFC 5214 makes of 10.0.1.1.
+    let own = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0x5efe, 0xa00, 0x101);
+    let addresses = ipv6_addresses(left, "t");
+    let has = addresses.iter().any(|(address, _)| *address == own);
+    expect(has, true, "an address made of that of the end");
+
+    let fours = [INNER_LEFT, INNER_RIGHT].map(|address| address.to_string());
+    let fours = [&fours[0][..], &fours[1]];
+    let sixes = ["fd09::1", "fd09::2"];
+    let plain = ["10.8.0.1", "10.8.0.2"];
+    for (at, machine) in [left, right].into_iter().enumerate() {
+        machine.address("t", &format!("{}/24", fours[at]));
+        machine.address("t", &format!("{}/64", sixes[at]));
+        machine.address("plain", &format!("{}/24", plain[at]));
+    }
+    for inner in [fours, sixes, plain] {
+        expect(path.passes_to(inner), true, "from end to end");
+        left.streams(right, inner[1], 3 << 20);
+        right.streams(left, inner[0], 3 << 20);
+    }
+
+    let wire = path.watch();
+    let socket = must(left.on(|| UdpSocket::bind((INNER_LEFT, 0))), "a socket");
+    let seen = |what: &str| {
+        must(socket.send_to(what.as_bytes(), (INNER_RIGHT, 9)), "send");
+        let ours = |bytes: &[u8]| bytes.ends_with(what.as_bytes());
+        let seen = packet::receive(&wire, WAIT_MS, ours);
+        let (bytes, _) = seen.unwrap_or_else(|| fail(format!("{what}: nothing passes")));
+        expect(bytes[9], gre::PROTOCOL, "its protocol");
+        bytes[20..].to_vec()
+    };
+    let first = seen("odd");
+    expect(
+        first[..4].to_vec(),
+        vec![0xb0, 0, 8, 0],
+        "what the header has",
+    );
+    expect(first[8..12].to_vec(), keys[1].to_vec(), "its key");
+    expect(first[16], 0x45, "the packet inside");
+    let number = |bytes: &[u8]| u32::from_be_bytes(bytes[12..16].try_into().unwrap());
+    let second = seen("even");
+    expect(number(&second), number(&first) + 1, "the next number");
+
+    // The other end hears nothing of what is broken, late, or for somebody
+    // else. So the checksums above were right, which Linux leaves to the card.
+    // What it has yet to send itself would be late too.
+    right.lower("t");
+    let raw = right.on(|| socket_of(AF_INET, SOCK_RAW, gre::PROTOCOL.into()));
+    let raw = must(raw, "a raw socket");
+    must(connect(&raw, SocketAddr::from((LEFT, 0))), "connect");
+    let index = left.index("t");
+    let inside = left.on(|| packet::bound(SOCK_DGRAM, ETH_P_IP, index));
+    let comes = |sequence: u32, key: [u8; 4], broken: u8, data: &[u8]| {
+        let mut packet = vec![0xb0, 0, 8, 0, 0, 0, 0, 0];
+        packet.extend(key);
+        packet.extend(sequence.to_be_bytes());
+        packet.extend(datagram((INNER_RIGHT, 7), (INNER_LEFT, 7), data));
+        let sum = checksum(&packet);
+        packet[4..6].copy_from_slice(&sum.to_be_bytes());
+        packet[5] ^= broken;
+        must(send(&raw, &packet, 0), "send");
+        let wait = if data == b"good" { WAIT_MS } else { QUIET_MS };
+        packet::receive(&inside, wait, |bytes| carries(bytes, data)).is_some()
+    };
+    let far = 1 << 30;
+    expect(comes(far, keys[0], 0, b"good"), true, "a good packet");
+    expect(comes(far + 1, keys[0], 1, b"bad"), false, "a broken one");
+    expect(comes(far + 1, keys[1], 0, b"key"), false, "another key");
+    let errors = count(left, "t", RX_ERRORS);
+    expect(comes(far, keys[0], 0, b"late"), false, "a late one");
+    expect(count(left, "t", RX_ERRORS), errors + 1, "the errors");
+    for bad in [
+        &[][..],
+        &[0xb0],
+        &[0xb0, 0, 8, 0],
+        &[0x40, 0, 8, 0, 0, 0, 0, 0],
+    ] {
+        must(send(&raw, bad, 0), "send");
+    }
+    expect(comes(far + 1, keys[0], 0, b"good"), true, "one after those");
+
+    // Fewer bytes in front leave more behind them.
+    let ends = ends("gre", LEFT, RIGHT);
+    let data = ends.each_ref().map(|(kind, end)| (*kind, &end[..]));
+    let mut data = data.to_vec();
+    data.extend([(gre::IFLAGS, &gre::ALL[..]), (gre::IKEY, &keys[0])]);
+    let info = nest(&[(INFO_KIND, b"gre"), (INFO_DATA, &nest(&data))]);
+    expect(left.change("t", &[(IFLA_LINKINFO, &info)]), 0, "settings");
+    expect(mtu_of(left, "t"), 1476, "the MTU without anything");
+
+    router.mtu("right", 1300);
+    right.mtu("up", 1300);
+    left.streams(right, plain[1], 1 << 20);
+    right.streams(left, plain[0], 1 << 20);
+}
+
+/// Frames behind a header of GRE: a wire between two switches.
+fn frames() {
+    let path = Path::new();
+    let Path {
+        left,
+        router,
+        right,
+    } = &path;
+    let stations = [Machine::new(), Machine::new()];
+    for (at, (machine, station)) in [left, right].into_iter().zip(&stations).enumerate() {
+        expect(machine.add("bridge", "br", &[], &[]), 0, "a bridge");
+        machine.raise("br");
+        station.join("eth0", machine, "port");
+        machine.enslave("port", "br");
+        station.address("eth0", &format!("10.7.0.{}/24", 3 + at));
+        station.address("eth0", &format!("fd07::{}/64", 3 + at));
+        machine.address("br", &format!("10.7.0.{}/24", 1 + at));
+    }
+    let nobody = try_kind(left, ("gretap", "t"), LEFT, NOBODY, &[]);
+    expect(nobody, -EINVAL, "one to nobody");
+    let kinds = [("gretap", [LEFT, RIGHT], 1500 - 38)];
+    for (kind, [from, to], mtu) in kinds {
+        for (machine, local, remote) in [(left, from, to), (right, to, from)] {
+            let made = try_kind(machine, (kind, "t"), local, remote, &[]);
+            expect(made, 0, kind);
+            expect(mtu_of(machine, "t"), mtu, "its MTU");
+            let link = machine.link("t");
+            let hardware = u16::from_ne_bytes([link.body[2], link.body[3]]);
+            expect(hardware, 1, "the type of the hardware");
+            expect(told(machine, "t", IFLA_ADDRESS).len(), 6, "its address");
+            machine.enslave("t", "br");
+            machine.raise("t");
+        }
+        // The switches take as much as the tunnel does, and so must the
+        // stations, whom nobody tells.
+        for station in &stations {
+            station.mtu("eth0", mtu);
+        }
+        let [near, far] = &stations;
+        for (address, back) in [("10.7.0.4", "10.7.0.3"), ("fd07::4", "fd07::3")] {
+            expect(near.reaches(far, address, SOON), true, "a station");
+            near.streams(far, address, 2 << 20);
+            far.streams(near, back, 2 << 20);
+        }
+        expect(left.reaches(far, "10.7.0.4", SOON), true, "from the switch");
+
+        let socket = must(near.on(|| UdpSocket::bind(("10.7.0.3", 0))), "a socket");
+        let what = format!("by {kind}");
+        let (protocol, header) = (ETH_P_IP, 20);
+        let index = router.index("left");
+        let wire = router.on(|| packet::bound(SOCK_DGRAM, protocol, index));
+        must(socket.send_to(what.as_bytes(), ("10.7.0.4", 9)), "send");
+        let ours = |bytes: &[u8]| bytes.ends_with(what.as_bytes());
+        let (bytes, _) = packet::receive(&wire, WAIT_MS, ours).expect("a frame");
+        let inside = vec![0, 0, 0x65, 0x58];
+        expect(bytes[header..header + 4].to_vec(), inside, "a frame inside");
+        let ethertype = bytes[header + 16..header + 18].to_vec();
+        expect(ethertype, vec![8, 0], "what the frame has");
+        for machine in [left, right] {
+            expect(machine.remove("t"), 0, "a tunnel that goes");
+        }
+    }
+}
+
 const LEFT_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 1, 0, 0, 0, 0, 0, 1);
 const RIGHT_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 2, 0, 0, 0, 0, 0, 1);
 
@@ -743,7 +957,7 @@ fn over_v6() {
     expect(bytes[40..47].to_vec(), limited(IPV6, 0), "a limit");
 
     let retune = |more: &[(u16, &[u8])]| {
-        let ends = ends(LEFT_V6, RIGHT_V6);
+        let ends = ends("ip6tnl", LEFT_V6, RIGHT_V6);
         let mut data: Vec<(u16, &[u8])> =
             ends.iter().map(|(kind, end)| (*kind, &end[..])).collect();
         data.extend(more);
@@ -825,5 +1039,7 @@ fn main() {
         ("sit", sit),
         ("embedded", embedded),
         ("over_v6", over_v6),
+        ("with_gre", with_gre),
+        ("frames", frames),
     ]);
 }

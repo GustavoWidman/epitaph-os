@@ -13,11 +13,14 @@
 use alloc::sync::{Arc, Weak};
 use core::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    sync::atomic::{AtomicU32, Ordering},
     time::Duration,
 };
 
 use abi::Errno;
 use net::{
+    bytes::View,
+    conf::V6,
     gso,
     icmp::{Error, Quoted},
     ip::{self, Datagram},
@@ -25,7 +28,7 @@ use net::{
     slaac,
     tunnel::{self, Abilities, Embedding, Ends, Fit, Heard, Inner, Outer, Sort, Wrapping},
     wire::{
-        ethernet::{ethertype, Header, Mac},
+        ethernet::{self, ethertype, Header, Mac},
         ipv4, ipv6, protocol,
     },
     Packet,
@@ -33,7 +36,8 @@ use net::{
 use spin::Once;
 
 use super::{
-    backlog, flags, Count, Device, Frame, Kind, Offloads, Port, What, ETHERNET_MTU, MIN_MTU,
+    backlog, config::Link, flags, Count, Device, Frame, Interface, Kind, Offloads, Port, What,
+    ETHERNET_MTU, MIN_MTU,
 };
 use crate::{
     inet::{
@@ -73,16 +77,28 @@ pub enum Flavor {
     Sit,
     /// Either in IPv6, RFC 2473.
     Ip6tnl,
+    /// Packets of any kind behind a header of GRE, RFC 2784, in IPv4.
+    Gre,
+    /// Ethernet frames behind one.
+    Gretap,
 }
 
 impl Flavor {
-    pub const ALL: [Flavor; 3] = [Flavor::Ipip, Flavor::Sit, Flavor::Ip6tnl];
+    pub const ALL: [Flavor; 5] = [
+        Flavor::Ipip,
+        Flavor::Sit,
+        Flavor::Ip6tnl,
+        Flavor::Gre,
+        Flavor::Gretap,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Flavor::Ipip => "ipip",
             Flavor::Sit => "sit",
             Flavor::Ip6tnl => "ip6tnl",
+            Flavor::Gre => "gre",
+            Flavor::Gretap => "gretap",
         }
     }
 
@@ -92,6 +108,8 @@ impl Flavor {
             Flavor::Ipip => b"ipip%d",
             Flavor::Sit => b"sit%d",
             Flavor::Ip6tnl => b"ip6tnl%d",
+            Flavor::Gre => b"gre%d",
+            Flavor::Gretap => b"gretap%d",
         }
     }
 
@@ -100,6 +118,8 @@ impl Flavor {
             Flavor::Ipip => Sort::Ipip,
             Flavor::Sit => Sort::Sit,
             Flavor::Ip6tnl => Sort::Ip6,
+            Flavor::Gre => Sort::Gre,
+            Flavor::Gretap => Sort::GreFrames,
         }
     }
 
@@ -109,6 +129,8 @@ impl Flavor {
             Flavor::Ipip => 768,
             Flavor::Sit => 776,
             Flavor::Ip6tnl => 769,
+            Flavor::Gre => 778,
+            Flavor::Gretap => 1,
         }
     }
 
@@ -125,6 +147,16 @@ impl Flavor {
     /// Whether its outer packets are of IPv6.
     pub fn is_over_v6(self) -> bool {
         self == Flavor::Ip6tnl
+    }
+
+    /// Whether what it carries is behind a header of GRE.
+    pub fn is_gre(self) -> bool {
+        matches!(self.sort(), Sort::Gre | Sort::GreFrames)
+    }
+
+    /// Whether frames go in, and not the packets in them.
+    pub fn carries_frames(self) -> bool {
+        self.sort() == Sort::GreFrames
     }
 
     /// The TTL of the outer packets of one that is told none, zero for that
@@ -150,6 +182,31 @@ pub struct Settings {
     pub embedding: Embedding,
     /// The [`ip6_flags`] that `wrapping` has no place for.
     pub flags: u32,
+    pub gre: Gre,
+}
+
+/// What the headers of GRE have, in and out: flags of [`net::tunnel`], and
+/// the keys that count if those say so.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Gre {
+    pub flags_in: u16,
+    pub flags_out: u16,
+    pub key_in: u32,
+    pub key_out: u32,
+}
+
+impl Gre {
+    /// The header of a packet that has something of the ethertype `protocol`
+    /// inside, with the number `sequence` if those are numbered.
+    fn header(&self, protocol: u16, sequence: u32) -> tunnel::Gre {
+        let has = |flag| self.flags_out & flag != 0;
+        tunnel::Gre {
+            protocol,
+            checksum: has(tunnel::GRE_CHECKSUM),
+            key: has(tunnel::GRE_KEY).then_some(self.key_out),
+            sequence: has(tunnel::GRE_SEQUENCE).then_some(sequence),
+        }
+    }
 }
 
 /// `IP6_TNL_F_*` of `IFLA_IPTUN_FLAGS`.
@@ -175,10 +232,20 @@ impl Settings {
     /// The bytes in front of each packet that has the encapsulation limit
     /// `limit`.
     fn headers(&self, limit: Option<u8>) -> usize {
-        match (self.ends.local, limit) {
+        let outer = match (self.ends.local, limit) {
             (IpAddr::V4(_), _) => ipv4::HEADER,
             (IpAddr::V6(_), None) => ipv6::HEADER,
             (IpAddr::V6(_), Some(_)) => ipv6::HEADER + tunnel::LIMIT,
+        };
+        outer + self.headers_inside()
+    }
+
+    /// Those of them that follow the outer ones.
+    fn headers_inside(&self) -> usize {
+        match self.ends.sort {
+            Sort::Gre => self.gre.header(0, 0).len(),
+            Sort::GreFrames => self.gre.header(0, 0).len() + ethernet::HEADER,
+            _ => 0,
         }
     }
 
@@ -266,6 +333,10 @@ pub struct Tunnel {
     /// Stands for the MAC address that others make their link-local address
     /// of. It is made up.
     identity: Mac,
+    /// The number of the next packet of GRE that goes out, and the one that
+    /// is to come next, if they have some.
+    sequence_out: AtomicU32,
+    sequence_in: IrqSpinLock<Option<u32>>,
 }
 
 impl Tunnel {
@@ -314,13 +385,23 @@ impl Tunnel {
     /// What the link-local address of an interface without a MAC address ends
     /// in, for a tunnel that has something for it.
     pub fn interface_id(&self) -> Option<[u8; 8]> {
-        let has = self.flavor.is_over_v6();
-        has.then(|| slaac::interface_id(self.identity))
+        match self.settings().ends.local {
+            _ if self.flavor.is_over_v6() => Some(slaac::interface_id(self.identity)),
+            IpAddr::V4(local) if self.flavor == Flavor::Gre && !local.is_unspecified() => {
+                Some(slaac::interface_id_of_v4(local))
+            }
+            _ => None,
+        }
     }
 
-    /// Whether the IPv6 addresses of its interface are made of those of IPv4.
-    pub fn has_addresses_of_ends(&self) -> bool {
-        self.flavor == Flavor::Sit
+    /// Whether the IPv6 addresses of the interface of `link`, which is this
+    /// one's, are made of those of IPv4.
+    pub fn has_addresses_of_ends(&self, link: &Link) -> bool {
+        match self.flavor {
+            Flavor::Sit => true,
+            Flavor::Gre => self.interface_id().is_none() && link.conf6.get(V6::AddrGenMode) == 0,
+            _ => false,
+        }
     }
 
     /// The smallest MTU it takes.
@@ -368,15 +449,20 @@ impl Tunnel {
         tunnel::own_mtu(v6, mtu, settings.headers(settings.wrapping.limit))
     }
 
-    /// The MTU after a change from the settings `before`; `None` if that has
-    /// nothing to do with it.
-    pub fn mtu_after(&self, before: &Settings) -> Option<usize> {
+    /// The MTU for `interface`, which is this one's, after a change from the
+    /// settings `before`; `None` if that has nothing to do with it.
+    pub fn mtu_after(&self, before: &Settings, interface: &Interface) -> Option<usize> {
         let after = self.settings();
         if self.flavor.is_over_v6() {
             return after.abilities().sends.then(|| self.usual_mtu());
         }
         let way = |settings: &Settings| (settings.ends.link, settings.mark);
-        (way(before) != way(&after)).then(|| self.usual_mtu())
+        if way(before) != way(&after) {
+            return Some(self.usual_mtu());
+        }
+        let [had, has] = [before, &after].map(Settings::headers_inside);
+        let mtu = interface.link()?.mtu;
+        (had != has).then(|| (mtu + had).saturating_sub(has).max(MIN_MTU))
     }
 
     /// Whether who sends is to hear that the other end cannot be reached, as
@@ -396,12 +482,19 @@ impl Tunnel {
     /// Hears what `report` says of the outer packet of `quoted`, in which
     /// `inside` is. How long one may be is known of the path. The sender of
     /// what was inside is told at once if enough of that came back, and if not
-    /// the next one is; for IPv4 in IPv4 it always is the next.
+    /// the next one is; for IPv4 in IPv4, and most of what is behind a header
+    /// of GRE, it always is the next.
     pub fn returned(&self, quoted: &Quoted, inside: &outer::Inside, report: &Report) {
+        let gre = inside.gre.as_ref();
         let settings = self.settings();
         let over_v6 = quoted.dst.is_ipv6();
         let heard = tunnel::hear(&report.header, report.quote, over_v6);
-        let headers = inside.at;
+        // The other end takes no packets of GRE.
+        let port_unreachable = if over_v6 { 4 } else { 3 };
+        if gre.is_some() && heard == Heard::Gone && report.header.code == port_unreachable {
+            return;
+        }
+        let headers = inside.at + gre.map_or(0, tunnel::Gre::len);
         let error = match heard {
             Heard::TooBig(mtu) if over_v6 => {
                 let mtu = mtu.saturating_sub(headers).max(ipv6::MIN_MTU);
@@ -414,7 +507,11 @@ impl Tunnel {
             Heard::Expired => Some(Error::HopLimit),
             _ => None,
         };
-        if over_v6 || inside.protocol == protocol::IPV6 {
+        let relays = match gre {
+            Some(gre) => !over_v6 && gre.protocol == ethertype::IPV6,
+            None => over_v6 || inside.protocol == protocol::IPV6,
+        };
+        if relays {
             let Some(error) = error else {
                 return;
             };
@@ -517,20 +614,32 @@ impl Tunnel {
     /// cannot.
     fn wrap(&self, port: &Port, frame: Frame) -> Option<()> {
         let mark = frame.filter.as_ref().map_or(0, |meta| meta.mark);
-        let mut packet = frame.packet;
+        let Frame {
+            header: link,
+            mut packet,
+            ..
+        } = frame;
         if packet.nested >= MOST_NESTED {
             return None;
         }
         let settings = self.settings();
         let Ends { remote, local, .. } = settings.ends;
         let over_v6 = self.flavor.is_over_v6();
-        let inner = Inner::read(packet.front())?;
-        let protocol = inner.protocol();
-        if !settings.takes(protocol) || over_v6 && inner.src == remote {
+        let inner = match link.ethertype {
+            ethertype::IPV4 | ethertype::IPV6 => Some(Inner::read(packet.front())?),
+            _ => None,
+        };
+        let protocol = match &inner {
+            _ if self.flavor.is_gre() => protocol::GRE,
+            Some(inner) if settings.takes(inner.protocol()) => inner.protocol(),
+            _ => return None,
+        };
+        let is_v6 = inner.is_some_and(|inner| inner.v6);
+        if over_v6 && inner.is_some_and(|inner| inner.src == remote) {
             return None;
         }
         let mut limit = settings.wrapping.limit;
-        if over_v6 && inner.v6 {
+        if over_v6 && is_v6 {
             match tunnel::find_limit(packet.front()) {
                 Some((at, 0)) => {
                     outer::refuse(port, packet, Error::TooDeep(at + 2));
@@ -540,10 +649,10 @@ impl Tunnel {
                 None => {}
             }
         }
-        let outer = settings.wrapping.outer(Some(&inner));
+        let outer = settings.wrapping.outer(inner.as_ref());
         let find = || {
             let remote = match remote {
-                remote if remote.is_unspecified() => self.next(port, &settings, inner.dst)?,
+                remote if remote.is_unspecified() => self.next(port, &settings, inner?.dst)?,
                 remote => remote,
             };
             if over_v6 && !self.is_allowed(&settings, local, remote, false) {
@@ -554,7 +663,7 @@ impl Tunnel {
         };
         let Some((remote, way)) = find() else {
             // Linux says nothing in the other cases.
-            if self.flavor == Flavor::Sit && inner.v6 || over_v6 {
+            if self.flavor == Flavor::Sit && is_v6 || over_v6 {
                 outer::refuse(port, packet, Error::Host);
             }
             return None;
@@ -564,11 +673,19 @@ impl Tunnel {
         }
         let headers = settings.headers(limit);
         let own = port.link()?.mtu;
-        let len = ip::packet_size(&packet);
-        let fit = match self.flavor {
-            _ if over_v6 => tunnel::fits_v6(inner.v6, len, way.mtu(), headers),
-            Flavor::Sit if inner.v6 => tunnel::fits_sit(&outer, len, way.mtu(), headers),
-            _ => tunnel::fits_v4(&outer, &inner, len, way.mtu(), headers, own),
+        let fit = match &inner {
+            // Whether it does shows when it leaves.
+            None => Fit::Goes {
+                dont_fragment: outer.dont_fragment,
+            },
+            Some(inner) => {
+                let len = ip::packet_size(&packet);
+                match self.flavor {
+                    _ if over_v6 => tunnel::fits_v6(is_v6, len, way.mtu(), headers),
+                    Flavor::Sit if is_v6 => tunnel::fits_sit(&outer, len, way.mtu(), headers),
+                    _ => tunnel::fits_v4(&outer, inner, len, way.mtu(), headers, own),
+                }
+            }
         };
         let dont_fragment = match fit {
             Fit::Goes { dont_fragment } => dont_fragment,
@@ -590,6 +707,9 @@ impl Tunnel {
         let mut out = Queue::new(&self.net);
         let mut send = |mut packet: Packet| {
             gso::finish_checksum(&mut packet).ok()?;
+            if self.flavor.is_gre() {
+                self.add_gre(&mut packet, &settings, &link);
+            }
             match remote {
                 IpAddr::V4(remote) => {
                     self.add_header(&mut packet, &outer, &way, remote, protocol)?;
@@ -613,6 +733,46 @@ impl Tunnel {
         }
         out.flush();
         Some(())
+    }
+
+    /// Puts the header of GRE in front of `packet`, and before that `link` if
+    /// frames go in.
+    fn add_gre(&self, packet: &mut Packet, settings: &Settings, link: &Header) {
+        let inside = match self.flavor.carries_frames() {
+            true => {
+                let mut bytes = [0; ethernet::HEADER + ethernet::TAG];
+                link.emit(&mut bytes);
+                packet.prepend(&bytes[..link.len()]);
+                tunnel::FRAME
+            }
+            false => link.ethertype,
+        };
+        let mut header = settings.gre.header(inside, 0);
+        if header.sequence.is_some() {
+            header.sequence = Some(self.sequence_out.fetch_add(1, Ordering::Relaxed));
+        }
+        let mut bytes = [0; tunnel::GRE_MOST];
+        let len = header.emit(&mut bytes, |sum| sum.add_view(&View::new(&[], packet)));
+        packet.prepend(&bytes[..len]);
+    }
+
+    /// Whether a packet with the header `gre` has what those of the other end
+    /// are to have, and none that was sent after it came before.
+    fn is_next(&self, settings: &Gre, gre: &tunnel::Gre) -> bool {
+        let wants = |flag| settings.flags_in & flag != 0;
+        if gre.checksum != wants(tunnel::GRE_CHECKSUM) {
+            return false;
+        }
+        if !wants(tunnel::GRE_SEQUENCE) {
+            return true;
+        }
+        let mut expected = self.sequence_in.lock();
+        let next = gre.sequence;
+        let Some(next) = next.and_then(|next| tunnel::in_order(*expected, next)) else {
+            return false;
+        };
+        *expected = Some(next);
+        true
     }
 
     /// Puts the outer header in front of `packet`; `None` if that gets too
@@ -697,9 +857,16 @@ impl Tunnel {
         Some(())
     }
 
-    /// What is in `datagram`, as it goes on; `None` if it is not to.
-    fn take_out(&self, port: &Port, settings: &Settings, datagram: &Datagram) -> Option<Frame> {
-        let at = datagram.upper;
+    /// What is in `datagram`, behind the header `gre` if there is one, as it
+    /// goes on; `None` if it is not to.
+    fn take_out(
+        &self,
+        port: &Port,
+        settings: &Settings,
+        datagram: &Datagram,
+        gre: Option<&tunnel::Gre>,
+    ) -> Option<Frame> {
+        let at = datagram.upper + gre.map_or(0, tunnel::Gre::len);
         let mut payload = datagram.packet.tail(at.min(datagram.packet.len()));
         payload.truncate(datagram.end.checked_sub(at)?);
         let mut packet = Packet::from_pieces(payload);
@@ -708,8 +875,32 @@ impl Tunnel {
         if packet.front().len() < front {
             packet.front_mut(front);
         }
-        let v6 = datagram.protocol == protocol::IPV6;
-        let inner = Inner::read(packet.front()).filter(|inner| inner.v6 == v6)?;
+        let header = match gre {
+            Some(_) if self.flavor.carries_frames() => {
+                let header = Header::parse(packet.front()).ok()?;
+                packet.advance(header.len());
+                header
+            }
+            _ => {
+                let kind = match (gre, datagram.protocol) {
+                    (Some(gre), _) => gre.protocol,
+                    (None, protocol::IPV6) => ethertype::IPV6,
+                    _ => ethertype::IPV4,
+                };
+                Header::new(Mac::ZERO, Mac::ZERO, kind)
+            }
+        };
+        let v6 = match header.ethertype {
+            ethertype::IPV4 => false,
+            ethertype::IPV6 => true,
+            _ => return Some(Frame::new(header, packet)),
+        };
+        let inner = Inner::read(packet.front()).filter(|inner| inner.v6 == v6);
+        let Some(inner) = inner else {
+            // Whoever a frame is for sees that it is none.
+            let frame = Frame::new(header, packet);
+            return self.flavor.carries_frames().then_some(frame);
+        };
         if self.is_spoofed(port, settings, &inner, datagram) {
             return None;
         }
@@ -726,8 +917,7 @@ impl Tunnel {
                 return None;
             }
         }
-        let kind = if v6 { ethertype::IPV6 } else { ethertype::IPV4 };
-        Some(Frame::new(Header::new(Mac::ZERO, Mac::ZERO, kind), packet))
+        Some(Frame::new(header, packet))
     }
 }
 
@@ -802,20 +992,28 @@ pub(super) fn send(port: &Port, frame: Frame) {
     }
 }
 
-/// Takes `datagram`, which belongs to the tunnel of `port`, and has what is in
-/// it arrive there.
-pub fn receive(port: &Arc<Port>, datagram: &Datagram, meta: &Meta) {
+/// Takes `datagram`, which belongs to the tunnel of `port` and has the header
+/// `gre` if it is one of GRE, and has what is in it arrive there.
+pub fn receive(port: &Arc<Port>, datagram: &Datagram, gre: Option<&tunnel::Gre>, meta: &Meta) {
     let What::Tunnel(tunnel) = port.what() else {
         return;
     };
     let settings = tunnel.settings();
-    let (local, remote) = (datagram.dst, datagram.src);
-    if !settings.takes(datagram.protocol)
-        || remote.is_ipv6() && !tunnel.is_allowed(&settings, local, remote, true)
-    {
-        return;
-    }
-    let frame = tunnel.take_out(port, &settings, datagram);
+    let fits = match gre {
+        Some(gre) => tunnel.is_next(&settings.gre, gre),
+        None => {
+            let (local, remote) = (datagram.dst, datagram.src);
+            if !settings.takes(datagram.protocol)
+                || remote.is_ipv6() && !tunnel.is_allowed(&settings, local, remote, true)
+            {
+                return;
+            }
+            true
+        }
+    };
+    let frame = fits
+        .then(|| tunnel.take_out(port, &settings, datagram, gre))
+        .flatten();
     let Some(mut frame) = frame else {
         return port.count(Count::ReceiveError);
     };
@@ -827,7 +1025,7 @@ pub fn receive(port: &Arc<Port>, datagram: &Datagram, meta: &Meta) {
             ..Meta::default()
         }));
     }
-    backlog::receive_as(port, frame, true);
+    backlog::receive_as(port, frame, !tunnel.flavor.carries_frames());
 }
 
 /// A new tunnel for the outer packets of `net`, in no namespace yet itself.
@@ -839,6 +1037,8 @@ pub fn port(net: &Net, flavor: Flavor, settings: Settings) -> Arc<Port> {
         settings: Published::new(),
         losses: IrqSpinLock::default(),
         identity: super::veth::random_mac(),
+        sequence_out: AtomicU32::new(0),
+        sequence_in: IrqSpinLock::default(),
     });
     tunnel.settings.lock().publish(settings);
     let most = match flavor {
@@ -847,7 +1047,11 @@ pub fn port(net: &Net, flavor: Flavor, settings: Settings) -> Arc<Port> {
         _ => MAX_MTU,
     };
     let max_mtu = most - settings.headers(None);
-    let port = Port::new(Kind::Bare, max_mtu, Some(tunnel.clone()));
+    let kind = match flavor.carries_frames() {
+        true => Kind::Ethernet,
+        false => Kind::Bare,
+    };
+    let port = Port::new(kind, max_mtu, Some(tunnel.clone()));
     port.set_carrier(true);
     let port = Arc::new(port);
     tunnel.own.call_once(|| Arc::downgrade(&port));

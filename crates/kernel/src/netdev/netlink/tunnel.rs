@@ -4,7 +4,7 @@ use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use abi::Errno;
 use net::{
-    netlink::{ifla_iptun as ip, AttributeWriter, Attributes},
+    netlink::{ifla_gre as gre, ifla_iptun as ip, AttributeWriter, Attributes},
     tunnel::{self, Embedding, Ends, Given, Wrapping},
     wire::protocol,
 };
@@ -13,7 +13,7 @@ use super::request::{refuse, Result};
 use crate::{
     inet::Family,
     netdev::{
-        tunnel::{ip6_flags, Flavor, Settings, Tunnel},
+        tunnel::{ip6_flags, Flavor, Gre, Settings, Tunnel},
         Interface,
     },
 };
@@ -24,13 +24,70 @@ const INHERIT: u8 = 1;
 /// The flag of a tunnel whose ends are found by RFC 5214.
 const ISATAP: u16 = 1;
 
-/// The type of a header of UDP, its ports, and flags.
-const ENCAPSULATION: [u16; 4] = [
-    ip::ENCAP_TYPE,
-    ip::ENCAP_SPORT,
-    ip::ENCAP_DPORT,
-    ip::ENCAP_FLAGS,
-];
+/// The numbers of the attributes that tunnels with a header of GRE and those
+/// without have in common.
+struct Numbers {
+    link: u16,
+    local: u16,
+    remote: u16,
+    ttl: u16,
+    class: u16,
+    discover: u16,
+    limit: u16,
+    flow_info: u16,
+    flags: u16,
+    mark: u16,
+    external: u16,
+    /// The type of a header of UDP, its ports, and flags.
+    encapsulation: [u16; 4],
+}
+
+const WITHOUT: Numbers = Numbers {
+    link: ip::LINK,
+    local: ip::LOCAL,
+    remote: ip::REMOTE,
+    ttl: ip::TTL,
+    class: ip::TOS,
+    discover: ip::PMTUDISC,
+    limit: ip::ENCAP_LIMIT,
+    flow_info: ip::FLOWINFO,
+    flags: ip::FLAGS,
+    mark: ip::FWMARK,
+    external: ip::COLLECT_METADATA,
+    encapsulation: [
+        ip::ENCAP_TYPE,
+        ip::ENCAP_SPORT,
+        ip::ENCAP_DPORT,
+        ip::ENCAP_FLAGS,
+    ],
+};
+
+const WITH_GRE: Numbers = Numbers {
+    link: gre::LINK,
+    local: gre::LOCAL,
+    remote: gre::REMOTE,
+    ttl: gre::TTL,
+    class: gre::TOS,
+    discover: gre::PMTUDISC,
+    limit: gre::ENCAP_LIMIT,
+    flow_info: gre::FLOWINFO,
+    flags: gre::FLAGS,
+    mark: gre::FWMARK,
+    external: gre::COLLECT_METADATA,
+    encapsulation: [
+        gre::ENCAP_TYPE,
+        gre::ENCAP_SPORT,
+        gre::ENCAP_DPORT,
+        gre::ENCAP_FLAGS,
+    ],
+};
+
+fn numbers(flavor: Flavor) -> &'static Numbers {
+    match flavor.is_gre() {
+        true => &WITH_GRE,
+        false => &WITHOUT,
+    }
+}
 
 /// The kind of tunnel that `ip link` calls `kind`.
 pub(super) fn flavor(kind: &[u8]) -> Option<Flavor> {
@@ -47,48 +104,62 @@ pub(super) fn settings(
 ) -> Result<Settings> {
     let none = Attributes::new(&[]);
     let data = data.unwrap_or(&none);
+    let at = numbers(flavor);
     let v6 = flavor.is_over_v6();
-    if data.get(ip::COLLECT_METADATA).is_some() {
+    if data.get(at.external).is_some() {
         let why = "Tunnels with external control are not supported";
         return refuse(Errno::EOPNOTSUPP, why);
     }
     if flavor == Flavor::Sit && data.u16(ip::FLAGS)?.unwrap_or(0) & ISATAP != 0 {
         return refuse(Errno::EOPNOTSUPP, "ISATAP is not supported");
     }
-    if data.u16(ip::ENCAP_TYPE)?.is_some_and(|kind| kind != 0) {
+    if data.u16(at.encapsulation[0])?.is_some_and(|kind| kind != 0) {
         return refuse(Errno::EOPNOTSUPP, "Tunnels in UDP are not supported");
     }
     let any = if v6 { Family::V6 } else { Family::V4 }.any();
-    let remote = data.ip(ip::REMOTE, v6)?;
+    let remote = data.ip(at.remote, v6)?;
+    let mut protocol = 0;
+    let mut headers = Gre::default();
+    if flavor.is_gre() {
+        check_remote(flavor, remote)?;
+        headers = headers_of(data)?;
+    } else {
+        protocol = protocol_of(flavor, data)?;
+    }
+    let key = match v6 {
+        true => Some(headers.key_in),
+        false => (headers.flags_in & tunnel::GRE_KEY != 0).then_some(headers.key_in),
+    };
     let flags = match v6 {
-        true => data.u32(ip::FLAGS)?.unwrap_or(0),
+        true => data.u32(at.flags)?.unwrap_or(0),
         false => 0,
     };
-    let mark = data.u32(ip::FWMARK)?;
+    let mark = data.u32(at.mark)?;
     let kept = held.filter(|_| !v6);
     Ok(Settings {
         ends: Ends {
             sort: flavor.sort(),
             remote: remote.unwrap_or(any),
-            local: data.ip(ip::LOCAL, v6)?.unwrap_or(any),
-            key: tunnel::key(None, v6),
-            link: data.u32(ip::LINK)?.unwrap_or(0),
+            local: data.ip(at.local, v6)?.unwrap_or(any),
+            key: tunnel::key(key, v6),
+            link: data.u32(at.link)?.unwrap_or(0),
         },
         wrapping: match v6 {
-            true => wrapping_v6(data, flags)?,
-            false => wrapping(flavor, data)?,
+            true => wrapping_v6(data, at, flags)?,
+            false => wrapping(flavor, data, at, kept)?,
         },
         mark: mark.unwrap_or(kept.map_or(0, |held| held.mark)),
-        protocol: protocol_of(flavor, data)?,
+        protocol,
         embedding: match flavor {
             Flavor::Sit => embedding(data, held)?,
             _ => Embedding::default(),
         },
         flags,
+        gre: headers,
     })
 }
 
-/// The protocol that a tunnel of `flavor` is to carry.
+/// The protocol that a tunnel of `flavor` without GRE is to carry.
 fn protocol_of(flavor: Flavor, data: &Attributes) -> Result<u8> {
     let protocol = data.u8(ip::PROTO)?.unwrap_or(flavor.usual_protocol());
     match protocol {
@@ -101,11 +172,70 @@ fn protocol_of(flavor: Flavor, data: &Attributes) -> Result<u8> {
     }
 }
 
+/// Whether a tunnel of `flavor` with GRE can lead to `remote`. Linux finds the
+/// other end for a packet among neighbors with addresses of IP for those of a
+/// link if there is none, and has groups as links for a broadcast.
+fn check_remote(flavor: Flavor, remote: Option<IpAddr>) -> Result<()> {
+    if flavor.carries_frames() {
+        return match remote.is_some_and(|remote| remote.is_unspecified()) {
+            true => Err(Errno::EINVAL.into()),
+            false => Ok(()),
+        };
+    }
+    match remote.filter(|remote| !remote.is_unspecified()) {
+        None => refuse(
+            Errno::EOPNOTSUPP,
+            "GRE tunnels without a remote address are not supported",
+        ),
+        Some(IpAddr::V4(group)) if group.is_multicast() => refuse(
+            Errno::EOPNOTSUPP,
+            "GRE tunnels to a multicast group are not supported",
+        ),
+        Some(_) => Ok(()),
+    }
+}
+
+/// What the headers of GRE have: `EINVAL` for source routes and versions.
+fn headers_of(data: &Attributes) -> Result<Gre> {
+    let flags = |kind| {
+        data.array(kind)
+            .map(|flags| flags.map_or(0, u16::from_be_bytes))
+    };
+    let key = |kind| {
+        data.array(kind)
+            .map(|key| key.map_or(0, u32::from_be_bytes))
+    };
+    let headers = Gre {
+        flags_in: flags(gre::IFLAGS)?,
+        flags_out: flags(gre::OFLAGS)?,
+        key_in: key(gre::IKEY)?,
+        key_out: key(gre::OKEY)?,
+    };
+    match (headers.flags_in | headers.flags_out) & tunnel::GRE_REFUSED {
+        0 => Ok(headers),
+        _ => Err(Errno::EINVAL.into()),
+    }
+}
+
 /// How a tunnel over IPv4 wraps packets.
-fn wrapping(flavor: Flavor, data: &Attributes) -> Result<Wrapping> {
-    let ttl = data.u8(ip::TTL)?.unwrap_or(flavor.usual_ttl());
-    let class = data.u8(ip::TOS)?.unwrap_or(0);
-    let discover = data.u8(ip::PMTUDISC)?.is_none_or(|on| on != 0);
+fn wrapping(
+    flavor: Flavor,
+    data: &Attributes,
+    at: &Numbers,
+    held: Option<&Settings>,
+) -> Result<Wrapping> {
+    let ttl = data.u8(at.ttl)?.unwrap_or(flavor.usual_ttl());
+    let class = data.u8(at.class)?.unwrap_or(0);
+    let discover = data.u8(at.discover)?.is_none_or(|on| on != 0);
+    let mut ignore_df = false;
+    if flavor.is_gre() {
+        // Who ignores what the packet inside says cannot ask for more.
+        let ignored = held.is_some_and(|held| held.wrapping.ignore_df);
+        ignore_df = data.u8(gre::IGNORE_DF)?.map_or(ignored, |on| on != 0);
+        if discover && (ignored || ignore_df) {
+            return Err(Errno::EINVAL.into());
+        }
+    }
     Ok(Wrapping {
         ttl,
         class: Given {
@@ -113,20 +243,20 @@ fn wrapping(flavor: Flavor, data: &Attributes) -> Result<Wrapping> {
             inherit: class & INHERIT != 0,
         },
         flow_label: Given::default(),
-        dont_fragment: discover || ttl != 0,
-        ignore_df: false,
+        dont_fragment: discover || ttl != 0 && !flavor.is_gre(),
+        ignore_df,
         limit: None,
     })
 }
 
 /// How a tunnel over IPv6 with `flags` wraps packets.
-fn wrapping_v6(data: &Attributes, flags: u32) -> Result<Wrapping> {
+fn wrapping_v6(data: &Attributes, at: &Numbers, flags: u32) -> Result<Wrapping> {
     let has = |flag: u32| flags & flag != 0;
-    let limit = data.u8(ip::ENCAP_LIMIT)?.unwrap_or(0);
+    let limit = data.u8(at.limit)?.unwrap_or(0);
     // The low 28 bits of the first word of a header.
-    let info = data.array(ip::FLOWINFO)?.map_or(0, u32::from_be_bytes);
+    let info = data.array(at.flow_info)?.map_or(0, u32::from_be_bytes);
     Ok(Wrapping {
-        ttl: data.u8(ip::TTL)?.unwrap_or(0),
+        ttl: data.u8(at.ttl)?.unwrap_or(0),
         class: Given {
             value: (info >> 20) as u8,
             inherit: has(ip6_flags::INHERIT_CLASS),
@@ -175,12 +305,12 @@ pub(super) fn change_tunnel(interface: &Interface, tunnel: &Tunnel, next: Settin
     let flavor = tunnel.flavor;
     let held = tunnel.settings();
     let leads = |remote: IpAddr| !remote.is_unspecified();
-    let is_told = !flavor.is_over_v6();
+    let is_told = !flavor.is_over_v6() && !flavor.carries_frames();
     if is_told && leads(held.ends.remote) != leads(next.ends.remote) {
         return Err(Errno::EINVAL.into());
     }
     tunnel.change(next)?;
-    if let Some(mtu) = tunnel.mtu_after(&held) {
+    if let Some(mtu) = tunnel.mtu_after(&held, interface) {
         let net = &interface.net;
         net.change(|draft| draft.set_mtu(interface.index, mtu))?;
     }
@@ -190,6 +320,7 @@ pub(super) fn change_tunnel(interface: &Interface, tunnel: &Tunnel, next: Settin
 
 pub(super) fn describe(out: &mut AttributeWriter, tunnel: &Tunnel) {
     let flavor = tunnel.flavor;
+    let at = numbers(flavor);
     let settings = tunnel.settings();
     let Settings {
         ends,
@@ -197,22 +328,33 @@ pub(super) fn describe(out: &mut AttributeWriter, tunnel: &Tunnel) {
         mark,
         protocol,
         embedding,
+        gre: headers,
         ..
     } = settings;
-    out.u32(ip::LINK, ends.link);
-    out.ip(ip::LOCAL, ends.local);
-    out.ip(ip::REMOTE, ends.remote);
-    out.u8(ip::TTL, wrapping.ttl);
+    out.u32(at.link, ends.link);
+    out.ip(at.local, ends.local);
+    out.ip(at.remote, ends.remote);
+    out.u8(at.ttl, wrapping.ttl);
     if flavor.is_over_v6() {
-        out.u8(ip::ENCAP_LIMIT, wrapping.limit.unwrap_or(0));
-        out.bytes(ip::FLOWINFO, &settings.flow_info().to_be_bytes());
-        out.u32(ip::FLAGS, settings.told_flags());
+        out.u8(at.limit, wrapping.limit.unwrap_or(0));
+        out.bytes(at.flow_info, &settings.flow_info().to_be_bytes());
+        out.u32(at.flags, settings.told_flags());
     } else {
-        out.u8(ip::TOS, settings.class_byte());
-        out.u8(ip::PMTUDISC, wrapping.dont_fragment.into());
+        out.u8(at.class, settings.class_byte());
+        out.u8(at.discover, wrapping.dont_fragment.into());
     }
-    out.u32(ip::FWMARK, mark);
-    out.u8(ip::PROTO, protocol);
+    out.u32(at.mark, mark);
+    if flavor.is_gre() {
+        out.bytes(gre::IFLAGS, &headers.flags_in.to_be_bytes());
+        out.bytes(gre::OFLAGS, &headers.flags_out.to_be_bytes());
+        out.bytes(gre::IKEY, &headers.key_in.to_be_bytes());
+        out.bytes(gre::OKEY, &headers.key_out.to_be_bytes());
+        if !flavor.is_over_v6() {
+            out.u8(gre::IGNORE_DF, wrapping.ignore_df.into());
+        }
+    } else {
+        out.u8(ip::PROTO, protocol);
+    }
     if flavor == Flavor::Sit {
         let ((prefix, prefix_len), (relay, relay_len)) = (embedding.prefix(), embedding.relay());
         out.u16(ip::FLAGS, 0);
@@ -221,7 +363,7 @@ pub(super) fn describe(out: &mut AttributeWriter, tunnel: &Tunnel) {
         out.u16(ip::RD_PREFIX_LEN, prefix_len);
         out.u16(ip::RD_RELAY_PREFIX_LEN, relay_len);
     }
-    for kind in ENCAPSULATION {
+    for kind in at.encapsulation {
         out.u16(kind, 0);
     }
 }

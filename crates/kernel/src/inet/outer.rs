@@ -13,10 +13,11 @@ use core::{
 
 use abi::Errno;
 use net::{
+    checksum::Sum,
     icmp::{Error, Quoted},
     ip::{self, Datagram},
     route::Flow,
-    tunnel::{key, Ends, Sort, Table},
+    tunnel::{key, Ends, Gre, Sort, Table, FRAME, GRE_MOST},
     wire::protocol,
     Packet,
 };
@@ -199,31 +200,39 @@ impl Tunnels {
     }
 }
 
-/// The sorts of tunnels that a packet of `protocol` may belong to.
-fn sorts(v6: bool, protocol: u8) -> &'static [Sort] {
+/// The sorts of tunnels that a packet of `protocol` may belong to, which has
+/// something of the ethertype `inside` behind a header of GRE if it has one.
+fn sorts(v6: bool, protocol: u8, inside: u16) -> &'static [Sort] {
+    /// Copies of frames that a switch sends to who watches it.
+    const MIRRORED: [u16; 2] = [0x88be, 0x22eb];
     match protocol {
         protocol::IPIP if !v6 => &[Sort::Ipip, Sort::Sit],
         protocol::IPV6 if !v6 => &[Sort::Sit],
         protocol::IPIP | protocol::IPV6 => &[Sort::Ip6],
+        protocol::GRE if inside == FRAME => &[Sort::GreFrames],
+        protocol::GRE if !MIRRORED.contains(&inside) => &[Sort::Gre],
         _ => &[],
     }
 }
 
-/// The tunnel of `net` that a packet of `protocol` belongs to, which came from
-/// `remote` to `local` by interface `link`.
+/// The tunnel of `net` that a packet of `protocol` belongs to, with the
+/// header `gre` if that is one of GRE, which came from `remote` to `local` by
+/// interface `link`.
 fn find(
     net: &Net,
     (remote, local): (IpAddr, IpAddr),
     protocol: u8,
+    gre: Option<&Gre>,
     link: u32,
 ) -> Option<Arc<Port>> {
     let v6 = remote.is_ipv6();
-    sorts(v6, protocol).iter().find_map(|&sort| {
+    let sorts = sorts(v6, protocol, gre.map_or(0, |gre| gre.protocol));
+    sorts.iter().find_map(|&sort| {
         net.inet.tunnels.find(&Ends {
             sort,
             remote,
             local,
-            key: key(None, v6),
+            key: gre.and_then(|gre| key(gre.key, v6)),
             link,
         })
     })
@@ -235,11 +244,33 @@ pub fn input(datagram: &Datagram, index: u32, meta: &Meta, out: &Queue) -> bool 
     if out.net.inet.tunnels.shards.get().is_none() {
         return false;
     }
+    let mut gre = None;
+    if datagram.protocol == protocol::GRE {
+        let mut payload = datagram.packet.tail(datagram.upper);
+        payload.truncate(datagram.end.saturating_sub(datagram.upper));
+        let mut front = [0; GRE_MOST];
+        let mut first = payload.clone();
+        first.truncate(front.len());
+        let len = first.len();
+        first.copy_to(&mut front[..len]);
+        // Nobody is told of one that is broken.
+        let Ok(header) = Gre::parse(&front[..len]) else {
+            return true;
+        };
+        if header.checksum {
+            let mut sum = Sum::new();
+            sum.add_payload(&payload);
+            if !header.verify(sum) {
+                return true;
+            }
+        }
+        gre = Some(header);
+    }
     let ends = (datagram.src, datagram.dst);
-    let Some(port) = find(out.net, ends, datagram.protocol, index) else {
+    let Some(port) = find(out.net, ends, datagram.protocol, gre.as_ref(), index) else {
         return false;
     };
-    tunnel::receive(&port, datagram, meta);
+    tunnel::receive(&port, datagram, gre.as_ref(), meta);
     true
 }
 
@@ -248,26 +279,33 @@ pub struct Inside {
     pub protocol: u8,
     /// Where that begins in what came back of the packet.
     pub at: usize,
+    pub gre: Option<Gre>,
 }
 
-/// The tunnel that sent the outer packet of `quoted`, and what is in it. An
-/// error that came by interface `index` says that it did not get there.
-fn sender_of(net: &Net, quoted: &Quoted, index: u32) -> Option<(Arc<Port>, Inside)> {
+/// The tunnel that sent the outer packet of `quoted`, the front of which is
+/// `quote`, and what is in it. An error that came by interface `index` says
+/// that it did not get there.
+fn sender_of(net: &Net, quoted: &Quoted, quote: &[u8], index: u32) -> Option<(Arc<Port>, Inside)> {
     net.inet.tunnels.shards.get()?;
     let (protocol, at) = (quoted.protocol, quoted.upper_at());
-    let port = find(net, (quoted.dst, quoted.src), protocol, index)?;
-    Some((port, Inside { protocol, at }))
+    let gre = match protocol {
+        protocol::GRE => Some(Gre::parse(quote.get(at..)?).ok()?),
+        _ => None,
+    };
+    let ends = (quoted.dst, quoted.src);
+    let port = find(net, ends, protocol, gre.as_ref(), index)?;
+    Some((port, Inside { protocol, at, gre }))
 }
 
-/// Whether a tunnel sent the outer packet of `quoted`, which came back by
-/// interface `index`.
-pub fn sent(net: &Net, quoted: &Quoted, index: u32) -> bool {
-    sender_of(net, quoted, index).is_some()
+/// Whether a tunnel sent the outer packet of `quoted`, of which `quote` is
+/// what came back by interface `index`.
+pub fn sent(net: &Net, quoted: &Quoted, quote: &[u8], index: u32) -> bool {
+    sender_of(net, quoted, quote, index).is_some()
 }
 
 /// Has the tunnel that sent the outer packet of `quoted` hear `report`.
 pub fn returned(net: &Net, quoted: &Quoted, report: &Report) {
-    let sender = sender_of(net, quoted, report.arrival.index);
+    let sender = sender_of(net, quoted, report.quote, report.arrival.index);
     let Some((port, inside)) = sender else {
         return;
     };
