@@ -1,14 +1,18 @@
-//! A terminal in the form that the next kernel reads.
+//! A terminal in the form that the next kernel reads, and back.
 
 use alloc::vec::Vec;
 
-use abi::{Errno, Pod, Termios, Termios2, Winsize};
+use abi::{Errno, LocalFlags, Pod, Termios, Termios2, Winsize};
 use handover::{
     parts::{Lines, Terminal, Typed},
     Bytes,
 };
 
-use crate::{input::Input, termios::speeds, Tty};
+use crate::{
+    input::{self, Input, CAPACITY},
+    termios::{speeds, Modes},
+    Tty,
+};
 
 impl Tty {
     /// All but what the terminal is and whose session it controls, which is 0
@@ -50,6 +54,43 @@ impl Tty {
             input: typed(input)?,
         })
     }
+
+    /// Goes on as the terminal that the last kernel recorded as `left`. What
+    /// is to go out stays. Says what is wrong with one that no kernel records,
+    /// and changes nothing then.
+    pub fn go_on_as(&mut self, left: &Terminal) -> Result<(), &'static str> {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let Terminal {
+            settings,
+            initial,
+            window: [ws_row, ws_col, ws_xpixel, ws_ypixel],
+            foreground,
+            is_stopped,
+            is_stopped_by_call,
+            input,
+            // The kernel has them.
+            number: _,
+            device: _,
+            session: _,
+            is_exclusive: _,
+        } = left;
+        let settings = Termios2::read_from(settings).expect("the size of termios2");
+        let initial = Termios2::read_from(initial).expect("the size of termios2");
+        self.input = untyped(input, settings.termios.lflag(LocalFlags::ICANON))?;
+        self.termios = settings.termios;
+        self.speeds = [settings.c_ispeed, settings.c_ospeed];
+        self.initial = initial.termios;
+        self.window = Winsize {
+            ws_row: *ws_row,
+            ws_col: *ws_col,
+            ws_xpixel: *ws_xpixel,
+            ws_ypixel: *ws_ypixel,
+        };
+        self.foreground = (*foreground != 0).then_some(*foreground);
+        self.stopped = *is_stopped;
+        self.stopped_by_call = *is_stopped_by_call;
+        Ok(())
+    }
 }
 
 fn bytes_of(termios: Termios, [c_ispeed, c_ospeed]: [u32; 2]) -> [u8; 44] {
@@ -85,6 +126,30 @@ fn typed(input: &Input) -> Result<Typed, Errno> {
         }
         Input::Raw(bytes) => Typed::Raw(copied(bytes.as_slices().into())?),
     })
+}
+
+/// The opposite of [`typed`], for a terminal that `has_lines` or not.
+fn untyped(typed: &Typed, has_lines: bool) -> Result<Input, &'static str> {
+    let input = match typed {
+        Typed::Lines(left) if has_lines => {
+            let mut lines = input::Lines::default();
+            for line in &left.lines {
+                lines.push(line.0.clone());
+            }
+            Input::Canonical {
+                lines,
+                editing: left.editing.0.clone(),
+                start_column: left.start_column as usize,
+                literal_next: left.is_literal_next,
+            }
+        }
+        Typed::Raw(bytes) if !has_lines => Input::Raw(bytes.0.iter().copied().collect()),
+        _ => return Err("input of the other mode"),
+    };
+    match input.len() <= CAPACITY {
+        true => Ok(input),
+        false => Err("more input than there is room for"),
+    }
 }
 
 /// Both halves as one.
