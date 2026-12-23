@@ -2,19 +2,22 @@
 //! machine's CPUs. Without one that says so, a look at a CPU costs a load and
 //! a branch.
 
+#[cfg(target_arch = "x86_64")]
+use core::hint::spin_loop;
+#[cfg(any(target_arch = "x86_64", feature = "ktest"))]
+use core::sync::atomic::AtomicU8;
 use core::{
-    hint::spin_loop,
     ptr::{null_mut, NonNull},
-    sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering},
+    sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering},
 };
 
 use crate::{
-    mm::PAGE_SIZE,
     percpu::MAX_CPUS,
     time::{self, Instant},
 };
 
 /// What KVM keeps up to date for a CPU (`struct kvm_steal_time`).
+#[cfg(target_arch = "x86_64")]
 #[repr(C, align(64))]
 pub struct Area {
     /// Nanoseconds that the CPU had work and was not on one of the host's.
@@ -28,29 +31,60 @@ pub struct Area {
     is_off: AtomicU8,
 }
 
-const _: () = assert!(size_of::<[Area; MAX_CPUS]>() <= PAGE_SIZE);
+/// What the host keeps up to date for a CPU, by Arm DEN0057. The machine only
+/// reads it.
+#[cfg(target_arch = "aarch64")]
+#[repr(C, align(64))]
+pub struct Area {
+    pub revision: AtomicU32,
+    pub attributes: AtomicU32,
+    /// Nanoseconds that the CPU had work and was not on one of the host's.
+    /// They grow when it is back on one.
+    stolen: AtomicU64,
+    /// Nothing says so here but a test.
+    #[cfg(feature = "ktest")]
+    is_off: AtomicU8,
+}
 
-static AREAS: AtomicPtr<Area> = AtomicPtr::new(null_mut());
+/// That of each CPU, from when it came up. The boot CPU is the first.
+static AREAS: [AtomicPtr<Area>; MAX_CPUS] = [const { AtomicPtr::new(null_mut()) }; MAX_CPUS];
 
-/// The host keeps the areas at `areas`, one for each CPU, up to date from here
-/// on.
+/// The host keeps `area` up to date for `cpu`.
 ///
 /// # Safety
 ///
-/// They stay there, and are for nothing else.
-#[cfg(target_arch = "x86_64")]
-pub unsafe fn tell(areas: NonNull<[Area; MAX_CPUS]>) {
-    AREAS.store(areas.as_ptr().cast(), Ordering::Release);
+/// It stays there, and is for nothing else.
+pub unsafe fn tell(cpu: usize, area: NonNull<Area>) {
+    AREAS[cpu].store(area.as_ptr(), Ordering::Release);
 }
 
 #[inline(always)]
 fn area(cpu: usize) -> Option<&'static Area> {
-    let areas = NonNull::new(AREAS.load(Ordering::Acquire))?;
-    // SAFETY: `tell` got one for each CPU, for good.
-    Some(unsafe { areas.add(cpu).as_ref() })
+    let area = NonNull::new(AREAS.get(cpu)?.load(Ordering::Acquire))?;
+    // SAFETY: `tell` got it for good.
+    Some(unsafe { area.as_ref() })
 }
 
+#[cfg(target_arch = "aarch64")]
 impl Area {
+    pub(crate) fn read(&self) -> u64 {
+        self.stolen.load(Ordering::Acquire)
+    }
+
+    fn is_off(&self) -> bool {
+        #[cfg(feature = "ktest")]
+        return self.is_off.load(Ordering::Relaxed) != 0;
+        #[cfg(not(feature = "ktest"))]
+        false
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Area {
+    fn is_off(&self) -> bool {
+        self.is_off.load(Ordering::Relaxed) != 0
+    }
+
     fn read(&self) -> u64 {
         loop {
             let version = self.version.load(Ordering::Acquire);
@@ -93,13 +127,13 @@ pub(super) fn moment(cpu: usize) -> Moment {
 /// Whether the host tells of the time it steals.
 #[inline(always)]
 pub(super) fn is_told() -> bool {
-    !AREAS.load(Ordering::Relaxed).is_null()
+    !AREAS[0].load(Ordering::Relaxed).is_null()
 }
 
 /// Whether `cpu` halted, or its host took it off the CPU it ran on: its
-/// counter does not have that yet.
+/// counter does not have that yet. Not every host says so.
 pub(super) fn is_off(cpu: usize) -> bool {
-    area(cpu).is_some_and(|area| area.is_off.load(Ordering::Relaxed) != 0)
+    area(cpu).is_some_and(Area::is_off)
 }
 
 /// The nanoseconds stolen from `cpu` since it came up.
@@ -115,17 +149,24 @@ pub(crate) mod plant {
 
     /// Has every CPU have an area, and reports whether the host keeps none.
     pub fn areas() -> bool {
-        static PLANTED: [Area; MAX_CPUS] = [const {
-            Area {
-                stolen: AtomicU64::new(0),
-                version: AtomicU32::new(0),
-                flags: AtomicU32::new(0),
-                is_off: AtomicU8::new(0),
-            }
-        }; MAX_CPUS];
-        let planted = PLANTED.as_ptr().cast_mut();
-        let set = AREAS.compare_exchange(null_mut(), planted, Ordering::AcqRel, Ordering::Acquire);
-        set.is_ok() || set == Err(planted)
+        // SAFETY: zeros are fit for all that it has.
+        static PLANTED: [Area; MAX_CPUS] = [const { unsafe { core::mem::zeroed() } }; MAX_CPUS];
+        // That of the boot CPU comes last, as it says that there are any.
+        let set = |cpu: usize| {
+            let planted = (&raw const PLANTED[cpu]).cast_mut();
+            let set = AREAS[cpu].compare_exchange(
+                null_mut(),
+                planted,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            set.is_ok() || set == Err(planted)
+        };
+        let mut all = true;
+        for cpu in (0..MAX_CPUS).rev() {
+            all &= set(cpu);
+        }
+        all
     }
 
     /// The host took `nanos` from this CPU. It adds to what it finds in the
