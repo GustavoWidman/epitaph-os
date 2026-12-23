@@ -1,16 +1,18 @@
 //! What a connection costs beside many others. The others wait in
 //! `TIME_WAIT`: those that the client closed have a port each, and those that
-//! the server closed all have the port of the server. Printed are, for each
-//! number of them, how long it takes to make a connection and end it, how long
-//! a byte takes there and back over a link, and the memory that one of the
-//! others has. With more CPUs than one, all send bytes there and back at once
-//! too: over connections to a listener of their own, and to the same one. The
-//! numbers are not judged: the test passes whenever it runs to the end.
+//! the server closed all have the port of the server. Then the others are open,
+//! and the servers' ends all have one port. Printed are, for each number of
+//! them, how long it takes to make a connection and end it, how long a byte
+//! takes there and back over a link, and the memory that one of the others has.
+//! With more CPUs than one, all send bytes there and back at once too: over
+//! connections to a listener of their own, and to the same one. The numbers are
+//! not judged: the test passes whenever it runs to the end.
 
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,9 +20,12 @@ use cases::bench::{by_threads, least_micros_per, report};
 use cases::cpu;
 use cases::identity::must;
 use cases::networks::Machine;
+use cases::raw::{call, Sys};
 
 /// How many others there are.
 const OTHERS: [usize; 4] = [100, 10_000, 60_000, 500_000];
+/// How many of them can be open, with two descriptors each.
+const MOST_OPEN: usize = 60_000;
 /// A server's address has so many connections, for which the ports suffice.
 const EACH: usize = 10_000;
 const PORT: u16 = 7071;
@@ -34,13 +39,20 @@ const HERE: &str = "10.9.0.1";
 enum Keeper {
     Client,
     Server,
+    /// Nobody closes it.
+    Both,
 }
 
-/// Makes connections and ends them, at most [`EACH`] to one address.
+/// Both ends of a connection.
+type Ends = (TcpStream, TcpStream);
+
+/// Makes connections and ends them or keeps them open, at most [`EACH`] to one
+/// address.
 struct Maker {
     keeper: Keeper,
     listener: TcpListener,
     made: usize,
+    open: Vec<Ends>,
 }
 
 impl Maker {
@@ -49,6 +61,7 @@ impl Maker {
             keeper,
             listener: Maker::listen(),
             made: 0,
+            open: Vec::new(),
         }
     }
 
@@ -62,7 +75,8 @@ impl Maker {
 
     fn make(&mut self) {
         if self.made == EACH {
-            *self = Maker::new(self.keeper);
+            self.listener = Maker::listen();
+            self.made = 0;
         }
         self.made += 1;
         let address = must(self.listener.local_addr(), "its address");
@@ -71,6 +85,7 @@ impl Maker {
         let (first, mut second) = match self.keeper {
             Keeper::Client => (client, server),
             Keeper::Server => (server, client),
+            Keeper::Both => return self.open.push((client, server)),
         };
         drop(first);
         must(second.read(&mut [0]), "the end");
@@ -90,11 +105,12 @@ fn free_kib() -> u64 {
 }
 
 /// Makes `count` others on all CPUs, or as many as there is time for before
-/// `until`, and returns how many.
-fn make_others(keeper: Keeper, count: usize, until: Instant) -> usize {
+/// `until`, and returns how many. The open ones go to `open`.
+fn make_others(keeper: Keeper, count: usize, until: Instant, open: &mut Vec<Ends>) -> usize {
     const AT_ONCE: usize = 50;
     let left = AtomicUsize::new(count / AT_ONCE);
     let made = AtomicUsize::new(0);
+    let open = Mutex::new(open);
     let more = || {
         let one_less = |left: usize| left.checked_sub(1);
         left.try_update(Ordering::Relaxed, Ordering::Relaxed, one_less)
@@ -102,7 +118,7 @@ fn make_others(keeper: Keeper, count: usize, until: Instant) -> usize {
     };
     thread::scope(|scope| {
         for &cpu in &cpu::usable() {
-            let (more, made) = (&more, &made);
+            let (more, made, open) = (&more, &made, &open);
             scope.spawn(move || {
                 cpu::pin(cpu);
                 let mut maker = Maker::new(keeper);
@@ -110,6 +126,7 @@ fn make_others(keeper: Keeper, count: usize, until: Instant) -> usize {
                     (0..AT_ONCE).for_each(|_| maker.make());
                     made.fetch_add(AT_ONCE, Ordering::Relaxed);
                 }
+                open.lock().expect("no panic").append(&mut maker.open);
             });
         }
     });
@@ -118,7 +135,7 @@ fn make_others(keeper: Keeper, count: usize, until: Instant) -> usize {
 
 /// Both ends of connections from another machine, over a link. They are made
 /// after the others, so a search that goes through those finds them last.
-struct Far(Vec<(TcpStream, TcpStream)>);
+struct Far(Vec<Ends>);
 
 impl Far {
     /// `count` connections to one listener.
@@ -174,15 +191,24 @@ fn at_once(there: &Machine) -> [f64; 2] {
 
 fn measure(keeper: Keeper, name: &str, there: &Machine) {
     let mut report = report();
-    let mut maker = Maker::new(keeper);
+    let mut open = Vec::new();
+    // Beside open ones too, a measured connection ends.
+    let mut maker = Maker::new(match keeper {
+        Keeper::Both => Keeper::Client,
+        keeper => keeper,
+    });
     (0..100).for_each(|_| maker.make());
     thread::sleep(Duration::from_millis(200));
     let start = Instant::now();
     let (before, mut others) = (free_kib(), 0);
-    for wanted in OTHERS {
+    let most = match keeper {
+        Keeper::Both => MOST_OPEN,
+        _ => usize::MAX,
+    };
+    for wanted in OTHERS.into_iter().filter(|&wanted| wanted <= most) {
         let begun = Instant::now();
         let missing = wanted - others;
-        let made = make_others(keeper, missing, start + PATIENCE);
+        let made = make_others(keeper, missing, start + PATIENCE, &mut open);
         others += made;
         let took = begun.elapsed();
         // What was freed late is back by then.
@@ -210,7 +236,15 @@ fn measure(keeper: Keeper, name: &str, there: &Machine) {
 }
 
 fn main() {
-    let kept = [(Keeper::Client, "client"), (Keeper::Server, "server")];
+    const RLIMIT_NOFILE: u64 = 7;
+    let limit = [2 * MOST_OPEN as u64 + 1000; 2];
+    let args = [0, RLIMIT_NOFILE, limit.as_ptr() as u64, 0];
+    must(call(Sys::prlimit64, args), "RLIMIT_NOFILE");
+    let kept = [
+        (Keeper::Client, "client"),
+        (Keeper::Server, "server"),
+        (Keeper::Both, "open"),
+    ];
     for (keeper, name) in kept {
         let (here, there) = (Machine::new(), Machine::new());
         // Linux keeps as many as the machine's memory suggests.
