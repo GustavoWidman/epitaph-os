@@ -1,4 +1,5 @@
-//! Root permissions on ramfs and the lifetime of noswap on tmpfs.
+//! Root permissions on ramfs, the lifetime of noswap on tmpfs and an option that
+//! is set again and again.
 
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -7,6 +8,7 @@ use cases::identity::{expect, must};
 use cases::mount_fds::{attach, close, command, fsmount, fsopen, set, CREATE};
 use cases::namespaces::{umount, MS_REMOUNT};
 use cases::raw::{at, call, text, Sys, EINVAL};
+use cases::turns::is_epitaph;
 
 const HERE: &str = "/tmp/ramfs_options";
 
@@ -85,9 +87,30 @@ fn tmpfs() {
     must(umount(HERE, 0), "umount tmpfs");
 }
 
+/// The last value of an option counts. Epitaph takes a page of them in all.
+fn again_and_again() {
+    let fd = must(fsopen("tmpfs"), "fsopen");
+    let value = format!("{:0>200}", "700");
+    let refused = (0..100).find_map(|_| set(fd, "mode", Some(&value)).err());
+    expect(refused, is_epitaph().then_some(EINVAL), "many options");
+    if refused.is_none() {
+        must(set(fd, "mode", Some("0750")), "mode");
+    }
+    must(command(fd, CREATE), "create");
+    let mount = must(fsmount(fd, 0), "fsmount");
+    must(attach(mount, HERE), "attach");
+    close(mount);
+    close(fd);
+    let mode = if refused.is_none() { 0o750 } else { 0o700 };
+    let root = must(fs::metadata(HERE), "tmpfs root");
+    expect(root.mode() & 0o7777, mode, "root mode");
+    must(umount(HERE, 0), "umount tmpfs");
+}
+
 fn main() {
     must(fs::create_dir(HERE), "mkdir");
     ramfs();
     tmpfs();
+    again_and_again();
     must(fs::remove_dir(HERE), "rmdir");
 }

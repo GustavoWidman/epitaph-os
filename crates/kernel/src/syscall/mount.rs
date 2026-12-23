@@ -494,7 +494,8 @@ struct Taken {
     source: Option<Vec<u8>>,
     /// What `ro` or `rw` said, the last of them.
     read_only: Option<bool>,
-    /// Those of the filesystem, each with a comma before it.
+    /// Those of the filesystem, each with a comma before it: no more than a
+    /// page, which is what `mount` takes.
     options: Vec<u8>,
     /// Those of an overlay.
     overlay: Asked,
@@ -683,6 +684,9 @@ impl Setup {
                     option.extend_from_slice(value);
                 }
                 fs::check_option(kind, &option)?;
+                if taken.options.len() + 1 + option.len() > PAGE_SIZE {
+                    return Err(Errno::EINVAL);
+                }
                 taken.options.push(b',');
                 taken.options.extend_from_slice(&option);
             }
