@@ -21,32 +21,44 @@ impl HashKind {
 
 const DEFAULT_SEED: [u32; 4] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476];
 
-/// The major hash of `name`. `unsigned` reads name bytes as unsigned chars,
-/// as the superblock's unsigned-hash flag asks; an all-zero `seed` means the
-/// default one.
+/// The major hash of `name`, see [`name_hashes`].
 pub(crate) fn name_hash(kind: HashKind, unsigned: bool, seed: [u32; 4], name: &[u8]) -> u32 {
+    name_hashes(kind, unsigned, seed, name).0
+}
+
+/// The major hash of `name`, which an index is ordered by, and the minor one,
+/// which tells most names with the same major one apart. `unsigned` reads name
+/// bytes as unsigned chars, as the superblock's unsigned-hash flag asks; an
+/// all-zero `seed` means the default one.
+pub(crate) fn name_hashes(
+    kind: HashKind,
+    unsigned: bool,
+    seed: [u32; 4],
+    name: &[u8],
+) -> (u32, u32) {
     let mut state = if seed == [0; 4] { DEFAULT_SEED } else { seed };
-    let hash = match kind {
-        HashKind::Legacy => legacy(name, unsigned),
+    let (hash, minor) = match kind {
+        HashKind::Legacy => (legacy(name, unsigned), 0),
         HashKind::HalfMd4 => {
             for start in (0..name.len()).step_by(32) {
                 half_md4(&mut state, &words::<8>(&name[start..], unsigned));
             }
-            state[1]
+            (state[1], state[2])
         }
         HashKind::Tea => {
             for start in (0..name.len()).step_by(16) {
                 tea(&mut state, &words::<4>(&name[start..], unsigned));
             }
-            state[0]
+            (state[0], state[1])
         }
     };
     // The lowest bit marks hash collisions in the index, and the largest
     // value is the end-of-directory position.
-    match hash & !1 {
+    let major = match hash & !1 {
         0xFFFF_FFFE => 0xFFFF_FFFC,
         hash => hash,
-    }
+    };
+    (major, minor)
 }
 
 fn char_value(byte: u8, unsigned: bool) -> u32 {

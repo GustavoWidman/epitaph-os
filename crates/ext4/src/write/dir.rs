@@ -416,10 +416,6 @@ impl<S: BlockSource> Filesystem<S> {
         self.dir_append(dir, &block)
     }
 
-    fn hash_kind(&self) -> HashKind {
-        HashKind::from_version(self.sb.def_hash_version).unwrap_or(HashKind::HalfMd4)
-    }
-
     fn hash(&self, kind: HashKind, name: &[u8]) -> u32 {
         name_hash(kind, self.sb.unsigned_hash, self.sb.hash_seed, name)
     }
@@ -893,7 +889,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// Whether `dir` holds nothing but `.` and `..`.
     pub(crate) fn dir_is_empty(&self, dir: &Inode) -> Result<bool, Error> {
         let mut empty = true;
-        self.read_dir(dir, 0, &mut |_| {
+        self.list_by_place(dir, 0, &mut |_| {
             empty = false;
             false
         })?;
