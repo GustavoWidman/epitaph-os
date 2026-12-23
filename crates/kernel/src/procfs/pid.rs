@@ -28,9 +28,11 @@ use crate::{
     fs::nameless,
     mm::{user::Vma, VirtAddr, PAGE_SIZE},
     namespace::{self, Clock, Namespace, NetNs, PidNs, TimeNs},
+    percpu,
     process::{self, capable, current, events_of, trace::access, Events, Mm, Pid, Process, Thread},
     sched::Task,
     syscall::numa,
+    sysfs::device,
     terminal::job,
     time::user_hz_ticks,
 };
@@ -934,6 +936,10 @@ fn status(pid: Pid, view: &PidNs, names: &UserNs) -> Result<Vec<u8>> {
         .as_ref()
         .map(|task| task.switches())
         .unwrap_or_default();
+    let cpus = percpu::online();
+    let cpus = task
+        .as_ref()
+        .map_or(cpus, |task| task.affinity().intersect(cpus));
     let cred = thread.map_or_else(|| process.cred(), Thread::own_cred);
     let group = process.group();
     let threads = process.with_threads(|threads| threads.len().max(1));
@@ -1025,8 +1031,8 @@ fn status(pid: Pid, view: &PidNs, names: &UserNs) -> Result<Vec<u8>> {
          Seccomp_filters:\t{}\n\
          Speculation_Store_Bypass:\t{}\n\
          SpeculationIndirectBranch:\t{}\n\
-         Cpus_allowed:\t1\n\
-         Cpus_allowed_list:\t0\n\
+         Cpus_allowed:\t{}\
+         Cpus_allowed_list:\t{}\
          Mems_allowed:\t1\n\
          Mems_allowed_list:\t0\n\
          voluntary_ctxt_switches:\t{}\n\
@@ -1046,6 +1052,9 @@ fn status(pid: Pid, view: &PidNs, names: &UserNs) -> Result<Vec<u8>> {
         thread.map_or(0, Thread::seccomp_filter_count),
         thread.map_or("unknown", |thread| thread.store_bypass.name()),
         thread.map_or("unknown", |thread| thread.branches.name()),
+        // Both end the line.
+        device::mask(cpus),
+        device::list(cpus),
         switches.voluntary,
         switches.involuntary,
     );
