@@ -5,6 +5,8 @@
 //! and `systemctl show` all go through [`Reader`], so none of them can know a
 //! property that another does not. Nothing is worked out before it is asked for.
 
+use std::collections::BTreeSet;
+
 use dbus::Value::{Bool, Struct, I32, U16, U32, U64};
 use dbus::{Signature, Value};
 
@@ -27,11 +29,13 @@ use crate::manager::scope::ScopeState;
 use crate::manager::service::{self, ServiceState};
 use crate::manager::socket::{self, SocketState};
 use crate::manager::trigger::TimerState;
-use crate::manager::{Active, Boot, Clock, JobId, JobState, Manager, State, UnitId};
+use crate::manager::{
+    Active, Boot, Clock, InheritedLimits, JobId, JobState, Manager, State, UnitId,
+};
 use crate::name::Kind;
 use crate::specifier::Host;
 use crate::systemctl::Usage;
-use crate::value::{Exit, INFINITY};
+use crate::value::{Exit, ExitSet, INFINITY};
 use crate::words::Environment;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,8 +202,9 @@ pub(super) fn bind_rules(rules: &[BindRule]) -> Value {
 /// `UID` and `GID` of a unit whose processes run as nobody in particular.
 pub(in crate::manager) const NOBODY: u32 = u32::MAX;
 
-fn read_exec(exec: &Exec, host: &Host, reader: &mut Reader<'_>) {
+fn read_exec(exec: &Exec, host: &Host, inherited: &InheritedLimits, reader: &mut Reader<'_>) {
     reader.read(execution::CORE_DUMPS, exec, &host.coredump_filter);
+    reader.read(execution::LIMIT_PROPERTIES, exec, inherited);
     for table in [
         execution::EXEC,
         execution::SWITCHES,
@@ -320,7 +325,7 @@ impl<F: Files> Manager<F> {
             (Body::Service(service), State::Service(state)) => {
                 reader.read(SERVICE, service, state);
                 reader.read(SERVICE_COMMANDS, service, state);
-                read_exec(&service.exec, self.loader.host(), reader);
+                read_exec(&service.exec, self.loader.host(), &self.inherited, reader);
                 reader.read(KILL, &service.kill, &());
             }
             (Body::Scope(scope), State::Scope(state)) => {
@@ -331,7 +336,7 @@ impl<F: Files> Manager<F> {
                 reader.read(ADDRESSES, &socket.listen, &());
                 reader.read(SOCKET, socket, state);
                 reader.read(SOCKET_COMMANDS, socket, state);
-                read_exec(&socket.exec, self.loader.host(), reader);
+                read_exec(&socket.exec, self.loader.host(), &self.inherited, reader);
             }
             // One the manager provides has no addresses of its own, and
             // `list-sockets` asks for them of every socket.
@@ -507,6 +512,15 @@ impl<F: Files> Manager<F> {
         }),
         row("DefaultDependencies", "b", |m, id| {
             Bool(m.config(*id).default_dependencies)
+        }),
+        row("StartLimitIntervalUSec", "t", |m, id| {
+            U64(m.config(*id).start_limit_interval)
+        }),
+        row("StartLimitBurst", "u", |m, id| {
+            U32(m.config(*id).start_limit_burst)
+        }),
+        row("StartLimitAction", "s", |m, id| {
+            string(m.config(*id).start_limit_action.as_str())
         }),
         live("ConditionResult", "b", |m, id| {
             Bool(m.units[*id].conditions == Some(true))
@@ -856,6 +870,15 @@ fn conditions(kind: &str, list: &[Condition], results: &[i32]) -> Value {
     Value::Array("(sbbsi)".into(), fields.collect())
 }
 
+fn exit_set(set: &ExitSet) -> Value {
+    let numbers = |list: &[i32]| {
+        // systemd keeps a set, which gives each once and the least first.
+        let list: BTreeSet<i32> = list.iter().copied().collect();
+        Value::Array("i".into(), list.into_iter().map(I32).collect())
+    };
+    Struct(vec![numbers(&set.statuses), numbers(&set.signals)])
+}
+
 const JOB_STATE: Table<Job> = &[
     row("JobType", "s", |job, _| string(job.kind.as_str())),
     row("State", "s", |job, _| string(job.state.as_str())),
@@ -865,6 +888,26 @@ const SERVICE: Table<Service, ServiceState> = &[
     row("BusName", "s", |it, _| optional(it.bus_name.as_deref())),
     row("Type", "s", |it, _| string(it.kind.as_str())),
     row("Restart", "s", |it, _| string(it.restart.as_str())),
+    // Any other mode is a setting that is not applied.
+    row("RestartMode", "s", |_, _| string("normal")),
+    row("RestartSteps", "u", |it, _| U32(it.restart_steps)),
+    row(
+        "RestartMaxDelayUSec",
+        "t",
+        |it, _| U64(it.restart_max_delay),
+    ),
+    live("RestartUSecNext", "t", |it, state| {
+        U64(it.delay(state.restarts))
+    }),
+    row("RestartKillSignal", "i", |it, _| {
+        I32(it.kill.restart_signal.unwrap_or(it.kill.signal))
+    }),
+    row("RestartPreventExitStatus", "(aiai)", |it, _| {
+        exit_set(&it.restart_prevent)
+    }),
+    row("RestartForceExitStatus", "(aiai)", |it, _| {
+        exit_set(&it.restart_force)
+    }),
     row("PIDFile", "s", |it, _| optional(it.pid_file.as_deref())),
     row("RestartUSec", "t", |it, _| U64(it.restart_delay)),
     row("TimeoutStartUSec", "t", |it, _| U64(it.start_timeout())),

@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use unit::journal::SourceTime;
-use unit::manager::{Clock, Pid};
+use unit::manager::{Clock, InheritedLimits, Pid};
 use unit::value::{Exit, Usec, SEC};
 
 pub fn ids() -> (u32, u32) {
@@ -678,6 +678,19 @@ pub fn raise_file_limit() -> io::Result<()> {
         rlim_max: most,
     };
     set_file_limit(&all(most)).or_else(|_| set_file_limit(&all(given.rlim_max)))
+}
+
+/// The soft and hard value of each resource limit of this process.
+pub fn limits() -> InheritedLimits {
+    std::array::from_fn(|resource| {
+        let mut limit = libc::rlimit {
+            rlim_cur: libc::RLIM_INFINITY,
+            rlim_max: libc::RLIM_INFINITY,
+        };
+        // SAFETY: `limit` outlives the call.
+        unsafe { libc::getrlimit(resource as _, &mut limit) };
+        (limit.rlim_cur, limit.rlim_max)
+    })
 }
 
 /// Gives a child the limits that the manager began with.

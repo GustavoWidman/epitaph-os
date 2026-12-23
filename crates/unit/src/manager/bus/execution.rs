@@ -11,13 +11,14 @@ use dbus::Value;
 use dbus::Value::{Bool, Bytes, Struct, I32, U32, U64};
 
 use super::properties::{bind_rules, optional, row, string, strings, Table};
-use crate::config::exec::{Directories, DirectoryKind, Exec};
+use crate::config::exec::{Directories, DirectoryKind, Exec, Stream, LIMITS};
 use crate::config::resources::DevicePolicy;
 use crate::config::sandbox::{
     family_name, Place, PrivateTmp, PrivateUsers, Propagation, ProtectControlGroups,
     ProtectHostname,
 };
 use crate::config::Unit;
+use crate::manager::InheritedLimits;
 use crate::seccomp;
 
 /// `SystemCallErrorNumber` of a unit whose filtered calls end the process.
@@ -154,7 +155,91 @@ pub(super) const CORE_DUMPS: Table<Exec, u64> = &[row("CoredumpFilter", "t", |it
     U64(it.coredump_filter.unwrap_or(*own))
 })];
 
+/// What a process of the unit gets of the soft or hard value of a limit.
+fn limit(exec: &Exec, inherited: &InheritedLimits, resource: usize, hard: bool) -> Value {
+    let set = exec
+        .limits
+        .iter()
+        .find(|limit| limit.resource == resource as u32)
+        .map(|limit| (limit.soft, limit.hard));
+    // What `RestrictRealtime=` takes away if the unit does not say.
+    let denied = (LIMITS[resource] == "RTPRIO" && exec.sandbox.restrict_realtime).then_some((0, 0));
+    let (soft, most) = set.or(denied).unwrap_or(inherited[resource]);
+    U64(if hard { most } else { soft })
+}
+
+macro_rules! limits {
+    ($($resource:literal $name:literal),* $(,)?) => {
+        &[$(
+            row(concat!("Limit", $name), "t", |it, inherited| {
+                limit(it, inherited, $resource, true)
+            }),
+            row(concat!("Limit", $name, "Soft"), "t", |it, inherited| {
+                limit(it, inherited, $resource, false)
+            }),
+        )*]
+    };
+}
+
+pub(super) const LIMIT_PROPERTIES: Table<Exec, InheritedLimits> = limits! {
+    0 "CPU", 1 "FSIZE", 2 "DATA", 3 "STACK", 4 "CORE", 5 "RSS", 6 "NPROC", 7 "NOFILE",
+    8 "MEMLOCK", 9 "AS", 10 "LOCKS", 11 "SIGPENDING", 12 "MSGQUEUE", 13 "NICE",
+    14 "RTPRIO", 15 "RTTIME",
+};
+
+/// The name of the descriptor a stream is, if it is one of a socket unit.
+fn descriptor_name(stream: &Stream) -> Value {
+    match stream {
+        Stream::Named(name) => string(name),
+        _ => string(""),
+    }
+}
+
+fn stream_name(stream: &Stream) -> Value {
+    string(match stream {
+        Stream::Inherit => "inherit",
+        Stream::Null => "null",
+        Stream::Journal => "journal",
+        Stream::Kmsg => "kmsg",
+        Stream::Console => "journal+console",
+        Stream::Tty => "tty",
+        Stream::Socket => "socket",
+        Stream::Named(_) => "fd",
+        Stream::File(_) => "file",
+        Stream::Append(_) => "append",
+        Stream::Truncate(_) => "truncate",
+        Stream::Data => "data",
+    })
+}
+
 pub(super) const EXEC: Table<Exec> = &[
+    row("StandardInput", "s", |it, _| stream_name(&it.stdin)),
+    row("StandardInputData", "ay", |it, _| {
+        Bytes(it.stdin_data.clone())
+    }),
+    row("StandardInputFileDescriptorName", "s", |it, _| {
+        descriptor_name(&it.stdin)
+    }),
+    row("StandardOutput", "s", |it, _| stream_name(&it.stdout)),
+    row("StandardOutputFileDescriptorName", "s", |it, _| {
+        descriptor_name(&it.stdout)
+    }),
+    row("StandardError", "s", |it, _| stream_name(&it.stderr)),
+    row("StandardErrorFileDescriptorName", "s", |it, _| {
+        descriptor_name(&it.stderr)
+    }),
+    row("SyslogIdentifier", "s", |it, _| {
+        optional(it.syslog_identifier.as_deref())
+    }),
+    row("SyslogPriority", "i", |it, _| {
+        I32(i32::from(it.syslog_facility) * 8 + i32::from(it.syslog_level))
+    }),
+    row("SyslogLevel", "i", |it, _| I32(it.syslog_level.into())),
+    row("SyslogLevelPrefix", "b", |it, _| Bool(it.syslog_prefix)),
+    row("SyslogFacility", "i", |it, _| {
+        I32(it.syslog_facility.into())
+    }),
+    row("Nice", "i", |it, _| I32(it.nice.unwrap_or(0))),
     row("Environment", "as", |it, _| environment(&it.environment)),
     row("EnvironmentFiles", "a(sb)", |it, _| {
         let files = it.environment_files.iter();

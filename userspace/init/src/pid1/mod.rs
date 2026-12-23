@@ -409,6 +409,7 @@ impl Init {
         let (complaints, complain) = sys::socket_pair(libc::SOCK_DGRAM)?;
         let mut manager = Manager::new(loader, generated, seed);
         manager.configure_log(&setup::system_conf(), &command_line);
+        manager.set_inherited_limits(sys::limits());
         manager.set_boot(Boot {
             initrd: initrd_began(),
             userspace,

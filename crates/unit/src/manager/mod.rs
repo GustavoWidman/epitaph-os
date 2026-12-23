@@ -32,6 +32,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::rc::Rc;
 
+use crate::config::exec::LIMITS;
 use crate::config::exec::{priority, Command, DirectoryKind, Exec, Preserve};
 use crate::config::resources::{Resources, Startup};
 use crate::config::socket::Socket;
@@ -852,6 +853,10 @@ impl Entry {
     }
 }
 
+/// The soft and hard value of each resource limit a process has when its unit
+/// sets none, in the order of `LIMITS`.
+pub type InheritedLimits = [(u64, u64); LIMITS.len()];
+
 pub struct Manager<F> {
     loader: Loader<F>,
     /// Whether a call changed unit files since the last reload.
@@ -879,6 +884,7 @@ pub struct Manager<F> {
     last_job: JobId,
     clock: Clock,
     boot: Boot,
+    inherited: InheritedLimits,
     /// Whether the groups have the limits for the start and the stop of the
     /// system.
     startup_limits: bool,
@@ -907,6 +913,7 @@ impl<F: Files> Manager<F> {
             loader,
             files_changed: false,
             barriers: Barriers::Systemd,
+            inherited: [(INFINITY, INFINITY); LIMITS.len()],
             starts_inhibited: false,
             client_environment: BTreeMap::new(),
             units: Table::new(),
@@ -944,6 +951,11 @@ impl<F: Files> Manager<F> {
     /// already in the graph keep their edges until they are read again.
     pub fn set_barriers(&mut self, barriers: Barriers) {
         self.barriers = barriers;
+    }
+
+    /// Takes over the limits that the processes of units start with.
+    pub fn set_inherited_limits(&mut self, limits: InheritedLimits) {
+        self.inherited = limits;
     }
 
     /// Takes over what was timed before the manager was there.
