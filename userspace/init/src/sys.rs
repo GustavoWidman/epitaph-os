@@ -9,7 +9,10 @@ use std::io;
 use std::mem::{self, MaybeUninit};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -310,6 +313,41 @@ pub fn signal_descriptor(signals: &[i32]) -> io::Result<OwnedFd> {
         ))?;
         owned(libc::signalfd(-1, &set, flags))
     }
+}
+
+/// Whether whoever started this program ignores SIGPIPE, as services do by
+/// default. The standard library ignores it before `main`.
+static IGNORES_PIPE: AtomicBool = AtomicBool::new(false);
+
+// What is in this section runs before the standard library starts.
+#[used]
+#[link_section = ".init_array"]
+static NOTE_PIPE: extern "C" fn() = note_pipe;
+
+extern "C" fn note_pipe() {
+    let mut action = MaybeUninit::<libc::sigaction>::zeroed();
+    // SAFETY: with no new action the call only writes the present one, and
+    // all zeros are a valid one too.
+    let action = unsafe {
+        libc::sigaction(libc::SIGPIPE, std::ptr::null(), action.as_mut_ptr());
+        action.assume_init()
+    };
+    IGNORES_PIPE.store(action.sa_sigaction == libc::SIG_IGN, Ordering::Relaxed);
+}
+
+/// Has `command` handle SIGPIPE as whoever started this program does. The
+/// standard library gives it the default.
+pub fn pass_on_pipe(command: &mut Command) -> &mut Command {
+    if IGNORES_PIPE.load(Ordering::Relaxed) {
+        // SAFETY: `signal` may be called between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+    }
+    command
 }
 
 /// Gives every signal its default handling and unblocks all, as a program
