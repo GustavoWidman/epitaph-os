@@ -18,6 +18,7 @@ use super::{
 };
 use crate::{
     arch::{contract::user::User, CurrentArch},
+    cgroup::memory,
     mm::{
         user::{page_ceil, AddressSpace, Backing, Placement, Protection, Sharing, Traits, VmaName},
         VirtAddr, PAGE_SIZE,
@@ -157,12 +158,12 @@ pub(super) fn build(
     for word in words {
         bytes.extend(word.to_le_bytes());
         if bytes.len() == PAGE_SIZE {
-            stack.space.copy_to_user(VirtAddr::new(at), &bytes)?;
+            stack.write(at, &bytes)?;
             at += PAGE_SIZE as u64;
             bytes.clear();
         }
     }
-    stack.space.copy_to_user(VirtAddr::new(at), &bytes)?;
+    stack.write(at, &bytes)?;
     debug_assert_eq!(at + bytes.len() as u64, stack_pointer + size as u64);
     Ok(VirtAddr::new(stack_pointer))
 }
@@ -174,9 +175,14 @@ struct Stack<'a> {
 }
 
 impl Stack<'_> {
+    /// Nobody else has the memory yet, so this may wait for more of it.
+    fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Errno> {
+        memory::patiently(|| self.space.copy_to_user(VirtAddr::new(at), bytes))
+    }
+
     fn push(&mut self, bytes: &[u8]) -> Result<u64, Errno> {
         self.top -= bytes.len() as u64;
-        self.space.copy_to_user(VirtAddr::new(self.top), bytes)?;
+        self.write(self.top, bytes)?;
         Ok(self.top)
     }
 

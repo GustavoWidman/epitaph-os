@@ -107,7 +107,8 @@ pub(crate) fn orphan(
         ThreadSignals::new(0, NO_ALTSTACK),
         CurrentArch::new_user_context(),
     );
-    let task = sched::new_user_task("init", thread, CpuSet::ALL, body)?;
+    let stack = sched::user_stack()?;
+    let task = sched::new_user_task("init", stack, thread, CpuSet::ALL, body);
     Ok((process, task))
 }
 

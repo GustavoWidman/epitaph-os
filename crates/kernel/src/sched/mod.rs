@@ -311,15 +311,21 @@ pub fn spawn_on(
 /// what it holds then.
 pub type Next = fn() -> !;
 
+/// A stack for a task with a user side.
+pub fn user_stack() -> Result<KernelStack, MapError> {
+    KernelStack::new(TASK_STACK_PAGES, Purpose::Contents)
+}
+
 /// Makes a task with a user side, which starts once it is passed to
-/// `wake`. `body` runs in the kernel on the new task.
+/// `wake`. `body` runs in the kernel on the new task, on `stack`.
 pub fn new_user_task(
     name: &'static str,
+    stack: KernelStack,
     thread: Thread,
     cpus: CpuSet,
     body: impl FnOnce() -> Next + Send + 'static,
-) -> Result<Arc<Task>, MapError> {
-    new_task(name, Some(thread), cpus, TASK_STACK_PAGES, body)
+) -> Arc<Task> {
+    new_task(name, stack, Some(thread), cpus, body)
 }
 
 fn spawn_task(
@@ -333,7 +339,12 @@ fn spawn_task(
         body();
         exit as Next
     };
-    let task = new_task(name, thread, cpus, stack_pages, body)?;
+    let purpose = match thread {
+        Some(_) => Purpose::Contents,
+        None => Purpose::Kernel,
+    };
+    let stack = KernelStack::new(stack_pages, purpose)?;
+    let task = new_task(name, stack, thread, cpus, body);
     report::remember(&task);
     wake(&task);
     Ok(task)
@@ -341,16 +352,11 @@ fn spawn_task(
 
 fn new_task(
     name: &'static str,
+    stack: KernelStack,
     thread: Option<Thread>,
     cpus: CpuSet,
-    stack_pages: usize,
     body: impl FnOnce() -> Next + Send + 'static,
-) -> Result<Arc<Task>, MapError> {
-    let purpose = match thread {
-        Some(_) => Purpose::Contents,
-        None => Purpose::Kernel,
-    };
-    let stack = KernelStack::new(stack_pages, purpose)?;
+) -> Arc<Task> {
     let body: Box<Box<dyn FnOnce() -> Next + Send>> = Box::new(Box::new(body));
     let task = Arc::new(Task::new(
         name,
@@ -364,7 +370,7 @@ fn new_task(
     if task.user().is_some() {
         task.inherit(&current());
     }
-    Ok(task)
+    task
 }
 
 extern "C" fn kernel_thread_entry(body: usize) -> ! {

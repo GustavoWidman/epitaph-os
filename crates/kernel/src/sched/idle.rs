@@ -223,13 +223,14 @@ pub(crate) fn quiet(
     cpus: crate::percpu::CpuSet,
     body: impl FnOnce() + Send + 'static,
 ) -> Result<impl FnOnce(), crate::mm::paging::MapError> {
-    use super::{exit, new_task, report, Next, TASK_STACK_PAGES};
+    use super::{exit, new_task, report, KernelStack, Next, Purpose, TASK_STACK_PAGES};
 
     let body = move || {
         body();
         exit as Next
     };
-    let task = new_task("quiet", None, cpus, TASK_STACK_PAGES, body)?;
+    let stack = KernelStack::new(TASK_STACK_PAGES, Purpose::Kernel)?;
+    let task = new_task("quiet", stack, None, cpus, body);
     report::remember(&task);
     Ok(move || {
         let cpu = percpu::this();
@@ -260,7 +261,7 @@ pub(crate) fn unheard(
     other: usize,
     body: impl FnOnce() + Send + 'static,
 ) -> Result<impl FnOnce(), crate::mm::paging::MapError> {
-    use super::{exit, new_task, report, Next, TASK_STACK_PAGES, TICK};
+    use super::{exit, new_task, report, KernelStack, Next, Purpose, TASK_STACK_PAGES, TICK};
     use crate::{percpu::CpuSet, smp};
 
     let cpus = CpuSet((1 << percpu::this().id) | (1 << other));
@@ -268,7 +269,8 @@ pub(crate) fn unheard(
         body();
         exit as Next
     };
-    let task = new_task("unheard", None, cpus, TASK_STACK_PAGES, body)?;
+    let stack = KernelStack::new(TASK_STACK_PAGES, Purpose::Kernel)?;
+    let task = new_task("unheard", stack, None, cpus, body);
     report::remember(&task);
     Ok(move || {
         let cpu = percpu::this();
