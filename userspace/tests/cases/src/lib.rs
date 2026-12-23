@@ -35,6 +35,8 @@ pub mod pty;
 pub mod raw;
 pub mod running;
 pub mod sched;
+#[cfg(target_arch = "x86_64")]
+pub mod segment;
 pub mod sent_to_itself;
 pub mod signals;
 pub mod socket_xattrs;

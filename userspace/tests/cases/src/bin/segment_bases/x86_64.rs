@@ -7,7 +7,7 @@ use std::time::Duration;
 use cases::identity::{expect, must};
 use cases::raw::{at, call, text, Sys, EFAULT, EIO, EPERM};
 use cases::trace::*;
-use cases::{cpu, fail, sys};
+use cases::{cpu, fail, segment, sys};
 
 const ARCH_SET_GS: u64 = 0x1001;
 const ARCH_GET_GS: u64 = 0x1004;
@@ -103,6 +103,106 @@ fn keeps(number: u64) -> bool {
     })
 }
 
+/// Bases that a program writes itself. The kernel keeps any that it can write.
+const WRITTEN: [u64; 5] = [
+    0,
+    LAST,
+    0xffff_8000_0000_0000,
+    0xffff_ffff_8000_0000,
+    u64::MAX,
+];
+
+/// Whether the calling thread keeps the bases that it writes, across system
+/// calls, faults, signals and the threads that take turns with it.
+fn keeps_written(first: usize) -> bool {
+    (0..TURNS).all(|turn| {
+        let base = WRITTEN[(first + turn) % WRITTEN.len()];
+        segment::set_gs(base);
+        match turn % 64 {
+            0 => thread::sleep(Duration::from_micros(50)),
+            1 => drop(std::hint::black_box(vec![1u8; 1 << 20])),
+            _ => thread::yield_now(),
+        }
+        let yields = Sys::sched_yield.number() as u64;
+        segment::gs() == base && get() == base && segment::fs_after(yields, base) == base
+    })
+}
+
+/// A program may write its bases exactly if the kernel tells so.
+fn written() {
+    expect(
+        segment::is_free(),
+        segment::cpu_has(),
+        "HWCAP2_FSGSBASE on a CPU that has the instructions",
+    );
+    if !segment::is_free() {
+        return;
+    }
+    cpu::pin(cpu::usable()[0]);
+    let children: Vec<_> = (0..2)
+        .map(|first| sys::spawn(move || c_int::from(!keeps_written(first))))
+        .collect();
+    let thread = thread::spawn(|| keeps_written(2));
+    expect(keeps_written(3), true, "a thread keeps what it writes");
+    expect(thread.join().ok(), Some(true), "another thread does");
+    for child in children {
+        let code = sys::exit_code(sys::wait(child));
+        expect(code, Some(0), "a process keeps what it writes");
+    }
+    traps();
+}
+
+/// Exceptions of a program whose base of GS is the last address: an `int3`, and
+/// a watchpoint that the `mov ss` before a `syscall` hits, which the CPU reports
+/// at the first instruction of the kernel.
+fn traps() {
+    static STACK_SEGMENT: AtomicU64 = AtomicU64::new(0x2b);
+    static HITS: AtomicU64 = AtomicU64::new(0);
+    extern "C" fn handler(_: c_int) {
+        if segment::gs() == u64::MAX {
+            HITS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    sys::set_handler(SIGTRAP, handler as *const () as usize, 0);
+    segment::set_gs(u64::MAX);
+    // SAFETY: the handler returns behind it.
+    unsafe { asm!("int3") };
+    expect(HITS.load(Ordering::Relaxed), 1, "the base in a trap");
+    expect(segment::gs(), u64::MAX, "the base after a trap");
+    segment::set_gs(0);
+    if watchpoints_hang() {
+        return;
+    }
+    let word = STACK_SEGMENT.as_ptr() as u64;
+    let pid = traced(0, move || {
+        segment::set_gs(u64::MAX);
+        let mut parent = Sys::getppid.number() as u64;
+        // SAFETY: the word holds the selector that SS has already.
+        unsafe {
+            asm!(
+                "mov ss, word ptr [{}]",
+                "syscall",
+                in(reg) word,
+                inout("rax") parent,
+                out("rcx") _,
+                out("r11") _,
+                options(nostack),
+            )
+        };
+        let is_right = parent == call(Sys::getppid, [0; 0]).unwrap_or(0);
+        c_int::from(!is_right || segment::gs() != u64::MAX)
+    });
+    must(arm(pid, Watch::Access, word, 2), "an access watchpoint");
+    go_on(pid, 0);
+    // A kernel may tell the tracer of the hit or not.
+    let mut event = next(pid);
+    if event == Event::Signal(SIGTRAP) {
+        go_on(pid, 0);
+        event = next(pid);
+    }
+    expect(event, Event::Exited(0), "a system call after `mov ss`");
+}
+
 /// Threads and processes that take turns on one CPU, and one that goes from CPU
 /// to CPU meanwhile.
 fn switches() {
@@ -180,10 +280,19 @@ fn handlers() {
     expect(word(), 8, "the base that a handler set");
 }
 
-/// A new program starts without one.
+/// A new program starts without one, whoever wrote that of the last.
 fn programs() {
-    let child = sys::spawn(|| {
+    becomes(|| {
         point_to(2);
+    });
+    if segment::is_free() {
+        becomes(|| segment::set_gs(u64::MAX));
+    }
+}
+
+fn becomes(prepare: impl FnOnce()) {
+    let child = sys::spawn(|| {
+        prepare();
         let (path, name, arg) = (text("/proc/self/exe"), text("bases"), text(FRESH));
         let (argv, envp) = ([at(&name), at(&arg), 0], [0u64]);
         let args = [at(&path), argv.as_ptr() as u64, envp.as_ptr() as u64];
@@ -249,6 +358,7 @@ pub fn run() {
     }
     values();
     switches();
+    written();
     children();
     segments();
     handlers();

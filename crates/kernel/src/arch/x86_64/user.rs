@@ -1,16 +1,11 @@
 #[cfg(not(test))]
 core::arch::global_asm!(include_str!("../../asm/x86_64_trap.asm"));
 
-use core::{
-    arch::asm,
-    mem::offset_of,
-    sync::atomic::{AtomicU32, Ordering},
-};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::{
-    context::IA32_KERNEL_GS_BASE,
-    control,
-    cpu::{read_msr, write_msr},
+    bases, control,
+    cpu::write_msr,
     fpu::{self, Area},
     gdt::{KERNEL_CODE_SELECTOR, USER_CODE_SELECTOR, USER_DATA_SELECTOR},
     X86_64,
@@ -23,15 +18,16 @@ use ptrace::{
 };
 
 use crate::{
-    arch::{contract::user, Arch, BranchGuesses, Cpu, SignalDelivery, SignalReturn, StoreBypass},
+    arch::{contract::user, BranchGuesses, SignalDelivery, SignalReturn, StoreBypass},
     mm::USER_END,
-    percpu::{self, PerCpu},
 };
 
 const IA32_STAR: u32 = 0xc000_0081;
 const IA32_LSTAR: u32 = 0xc000_0082;
 const IA32_FMASK: u32 = 0xc000_0084;
-const IA32_FS_BASE: u32 = 0xc000_0100;
+
+/// Programs may write the bases of FS and GS.
+const HWCAP2_FSGSBASE: u64 = 1 << 1;
 
 const RFLAGS_RESERVED: u64 = 1 << 1;
 pub(super) const RFLAGS_TF: u64 = 1 << 8;
@@ -212,48 +208,6 @@ pub struct UserContext {
     pub(super) gs_base: u64,
 }
 
-/// `CpuLocal::gs_base` of the CPU that runs the caller, in one instruction, as
-/// the task may move to another CPU between two. The CPU itself has this base
-/// or 0: a program may load a segment into GS, and the base of each is 0.
-fn known_gs_base() -> u64 {
-    let base: u64;
-    // SAFETY: GS is the CPU's block.
-    unsafe {
-        asm!(
-            "mov {}, gs:[{}]",
-            out(reg) base,
-            const offset_of!(PerCpu, arch.gs_base),
-            options(readonly, nostack, preserves_flags),
-        )
-    };
-    base
-}
-
-/// The program's base of GS. Only a program that has one makes the CPU tell.
-fn read_gs_base() -> u64 {
-    if known_gs_base() == 0 {
-        return 0;
-    }
-    let enabled = X86_64::cpu().disable_interrupts();
-    let base = read_msr(IA32_KERNEL_GS_BASE);
-    percpu::this().arch.gs_base.store(base, Ordering::Relaxed);
-    X86_64::cpu().restore_interrupts(enabled);
-    base
-}
-
-/// Gives the program `base`, a user address. The entry of an NMI takes one in
-/// the upper half for the kernel's. After [`read_gs_base`], or for 0, it writes
-/// nothing if the CPU has the base already.
-fn write_gs_base(base: u64) {
-    if known_gs_base() == base {
-        return;
-    }
-    let enabled = X86_64::cpu().disable_interrupts();
-    write_msr(IA32_KERNEL_GS_BASE, base);
-    percpu::this().arch.gs_base.store(base, Ordering::Relaxed);
-    X86_64::cpu().restore_interrupts(enabled);
-}
-
 impl user::User for X86_64 {
     type TrapFrame = TrapFrame;
     type UserContext = UserContext;
@@ -270,8 +224,8 @@ impl user::User for X86_64 {
         // SAFETY: nothing else touches it.
         let context = unsafe { &mut *context };
         context.registers.save();
-        context.tls = read_msr(IA32_FS_BASE);
-        context.gs_base = read_gs_base();
+        context.tls = bases::fs();
+        context.gs_base = bases::gs();
     }
 
     unsafe fn update_user_context(context: *mut UserContext) {
@@ -279,16 +233,16 @@ impl user::User for X86_64 {
         let context = unsafe { &mut *context };
         // SAFETY: the caller's.
         unsafe { context.registers.update() };
-        context.tls = read_msr(IA32_FS_BASE);
-        context.gs_base = read_gs_base();
+        context.tls = bases::fs();
+        context.gs_base = bases::gs();
     }
 
     unsafe fn restore_user_context(context: *const UserContext) {
         // SAFETY: nothing writes it meanwhile.
         let context = unsafe { &*context };
         context.registers.load();
-        write_msr(IA32_FS_BASE, context.tls);
-        write_gs_base(context.gs_base);
+        bases::set_fs(context.tls);
+        bases::set_gs(context.gs_base);
     }
 
     fn takes_tls(tls: u64) -> bool {
@@ -296,11 +250,11 @@ impl user::User for X86_64 {
     }
 
     fn tls() -> u64 {
-        read_msr(IA32_FS_BASE)
+        bases::fs()
     }
 
     fn set_tls(value: u64) {
-        write_msr(IA32_FS_BASE, value);
+        bases::set_fs(value);
     }
 
     fn context_tls(context: &UserContext) -> u64 {
@@ -312,15 +266,15 @@ impl user::User for X86_64 {
     }
 
     fn gs_base() -> Result<u64, Errno> {
-        Ok(read_gs_base())
+        Ok(bases::gs())
     }
 
     fn set_gs_base(base: u64) -> Result<(), Errno> {
         if base >= USER_END {
             return Err(Errno::EPERM);
         }
-        read_gs_base();
-        write_gs_base(base);
+        bases::gs();
+        bases::set_gs(base);
         Ok(())
     }
 
@@ -340,8 +294,8 @@ impl user::User for X86_64 {
         fpu::layout().map_or(X87 | SSE, Layout::features)
     }
 
-    /// `CPUID.1:EDX`, as on Linux, whose second word has nothing that this
-    /// kernel enables: neither `FSGSBASE` nor `MWAIT` from ring 3.
+    /// `CPUID.1:EDX` and what programs may do besides, as on Linux. This kernel
+    /// has no `MWAIT` from ring 3 for them.
     fn hwcaps() -> [u64; 3] {
         // A hypervisor traps `CPUID`, so it runs once.
         static FEATURES: AtomicU32 = AtomicU32::new(0);
@@ -350,7 +304,11 @@ impl user::User for X86_64 {
             features = core::arch::x86_64::__cpuid(1).edx;
             FEATURES.store(features, Ordering::Relaxed);
         }
-        [features.into(), 0, 0]
+        let more = match control::programs_write_bases() {
+            true => HWCAP2_FSGSBASE,
+            false => 0,
+        };
+        [features.into(), more, 0]
     }
 
     fn store_bypass() -> StoreBypass {
