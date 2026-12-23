@@ -333,6 +333,20 @@ impl Pages {
         }
     }
 
+    /// Puts `page`, which the disk has, at `index`, as one that nobody used
+    /// yet. A slot that is taken is emptied instead: nobody knows whether what
+    /// it holds was read before the disk had the page.
+    pub fn offer(&self, index: u64, page: &Arc<Page>) {
+        self.charge(page);
+        let mut slots = self.slots.lock();
+        if settled(&mut slots, index).is_none() {
+            slots.insert(index, Slot::Ready(page.clone(), false));
+            return;
+        }
+        drop(slots);
+        self.keep_only(index, Some(page));
+    }
+
     /// Drops every page in `range`, ready or being read, whoever else
     /// holds them: what a truncate or a hole punch cut from a file. A page
     /// being read is dropped once the disk is done with its memory.

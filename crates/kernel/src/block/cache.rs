@@ -35,6 +35,14 @@ const SECTORS_PER_PAGE: u64 = PAGE / SECTOR_SIZE;
 /// kernel.
 const KEPT_PAGES: usize = 32;
 
+/// A page that a write takes its bytes from.
+struct Written {
+    index: u64,
+    page: Arc<Page>,
+    /// The cache does not hold the page, and gets it once the disk has it.
+    comes: bool,
+}
+
 pub struct Cache {
     shards: [Pages; SHARDS],
 }
@@ -272,13 +280,13 @@ impl Cache {
     }
 
     /// Does [`Cache::write`], for bytes that lie on the device, and adds each
-    /// page it writes from to `pages`, with its index.
+    /// page it writes from to `pages`.
     fn write_range(
         &self,
         device: &BlockDevice,
         offset: u64,
         data: &[u8],
-        pages: &mut Vec<(u64, Arc<Page>)>,
+        pages: &mut Vec<Written>,
     ) -> Result<(), Errno> {
         let end = offset + data.len() as u64;
         let block = u64::from(device.disk.logical());
@@ -288,7 +296,11 @@ impl Cache {
             let (index, within) = (at / PAGE, (at % PAGE) as usize);
             let len = (PAGE_SIZE - within).min((end - at) as usize);
             let page = self.page(device, index)?;
-            pages.push((index, page.clone()));
+            pages.push(Written {
+                index,
+                page: page.clone(),
+                comes: false,
+            });
             let from = (at - offset) as usize;
             store(&page, within, &data[from..from + len]);
             // The whole logical blocks the bytes fall in.
@@ -312,7 +324,15 @@ impl Cache {
     /// written from a page of its own and stays out of the cache, so a
     /// journal written once and never read costs no cache.
     pub fn write_many(&self, device: &BlockDevice, writes: &[(u64, &[u8])]) -> Result<(), Errno> {
-        self.write_batches(|| Batch::new(device), device, writes)
+        self.write_batches(|| Batch::new(device), device, writes, false)
+    }
+
+    /// Writes as [`Cache::write_many`] does, and leaves the whole pages that
+    /// it writes in the cache, for writes that are read again. They are the
+    /// first to go when memory is short, as nobody has used them yet. A page
+    /// written while memory is short stays out.
+    pub fn write_kept(&self, device: &BlockDevice, writes: &[(u64, &[u8])]) -> Result<(), Errno> {
+        self.write_batches(|| Batch::new(device), device, writes, true)
     }
 
     /// Writes as [`Cache::write_many`] does, and returns once these writes,
@@ -323,14 +343,15 @@ impl Cache {
         writes: &[(u64, &[u8])],
     ) -> Result<(), Errno> {
         if device.disk.features().fua {
-            return self.write_batches(|| Batch::new(device).write_through(), device, writes);
+            let batch = || Batch::new(device).write_through();
+            return self.write_batches(batch, device, writes, false);
         }
         self.write_many(device, writes)?;
         device.flush()
     }
 
     /// Leaves in the cache only what the disk has, once the writes from
-    /// `pages`, each with its index, are over with `result`.
+    /// `pages` are over with `result`.
     ///
     /// A page that was written from while the cache did not hold it may be
     /// there by now, read by somebody who wanted it or one before it, with what
@@ -339,39 +360,45 @@ impl Cache {
     /// failed, nobody knows what the disk has. A read that is still on its way
     /// is dropped too: who waits for it began before the write was over, and
     /// who comes now starts another.
-    fn settle(&self, pages: &mut Vec<(u64, Arc<Page>)>, result: &Result<(), Errno>) {
-        for (index, page) in pages.drain(..) {
-            let written = result.is_ok().then_some(&page);
-            self.shard(index).keep_only(index, written);
+    fn settle(&self, pages: &mut Vec<Written>, result: &Result<(), Errno>) {
+        for Written { index, page, comes } in pages.drain(..) {
+            match result {
+                Ok(()) if comes => self.shard(index).offer(index, &page),
+                Ok(()) => self.shard(index).keep_only(index, Some(&page)),
+                Err(_) => self.shard(index).keep_only(index, None),
+            }
         }
     }
 
-    /// Does `writes` in batches of `batch`, for [`Cache::write_many`].
+    /// Does `writes` in batches of `batch`, for [`Cache::write_many`], or if
+    /// `keeps` for [`Cache::write_kept`].
     fn write_batches<'a>(
         &self,
         batch: impl Fn() -> Batch<'a>,
         device: &BlockDevice,
         writes: &[(u64, &[u8])],
+        keeps: bool,
     ) -> Result<(), Errno> {
         if device.read_only() {
             return Err(Errno::EROFS);
         }
         let mut pages = Vec::with_capacity(writes.len());
-        let result = self.write_all(batch, device, writes, &mut pages);
+        let result = self.write_all(batch, device, writes, keeps, &mut pages);
         self.settle(&mut pages, &result);
         result
     }
 
     /// Does `writes` in one batch of `batch`, or in more of them when memory
     /// is short: [`KEPT_PAGES`] serve one batch after the other then. `pages`
-    /// has those that the last batch wrote from, each with its index. No write
-    /// is on its way any more when it returns.
+    /// has those that the last batch wrote from. No write is on its way any
+    /// more when it returns.
     fn write_all<'a>(
         &self,
         batch: impl Fn() -> Batch<'a>,
         device: &BlockDevice,
         writes: &[(u64, &[u8])],
-        pages: &mut Vec<(u64, Arc<Page>)>,
+        keeps: bool,
+        pages: &mut Vec<Written>,
     ) -> Result<(), Errno> {
         let block = u64::from(device.disk.logical());
         let mut writing = batch();
@@ -386,11 +413,15 @@ impl Cache {
             {
                 return Err(Errno::EINVAL);
             }
+            let mut comes = false;
             let page = match self.shard(index).get(index) {
                 Lookup::Ready(page) => page,
                 Lookup::Loading(page, done) => self.shard(index).wait(index, page, &done)?,
                 Lookup::Absent => {
-                    let page = match Page::uninit() {
+                    let page = Page::uninit();
+                    // The memory kept for the kernel goes back at once.
+                    comes = keeps && page.is_ok() && data.len() == PAGE_SIZE;
+                    let page = match page {
                         Err(_) if kept < KEPT_PAGES => {
                             kept += 1;
                             mm::kept_page()
@@ -409,8 +440,12 @@ impl Cache {
                     })
                 }
             };
-            pages.push((index, page.clone()));
             store(&page, within, data);
+            pages.push(Written {
+                index,
+                page: page.clone(),
+                comes,
+            });
             writing.page(Op::Write, offset / SECTOR_SIZE, &page, within, data.len())?;
         }
         finish(device, writing)
