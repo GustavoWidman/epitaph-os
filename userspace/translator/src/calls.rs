@@ -131,16 +131,18 @@ pub fn handle(s: &mut State) {
     s.r[0] = result.unwrap_or_else(|e| (-i64::from(e.0)) as u64);
 }
 
-/// Whether the call changes who the process is, what it may do or where its
-/// paths lead.
+/// Whether the call changes who the process is, what it may do, who may look
+/// into it or where its paths lead.
 fn departs(op: Sysno, args: [u64; 6]) -> bool {
     use Sysno::*;
-    const PR_SET_SECCOMP: u64 = 22;
+    const PR_SET_DUMPABLE: u32 = 4;
+    const PR_SET_SECCOMP: u32 = 22;
     match op {
-        prctl => args[0] == PR_SET_SECCOMP,
+        prctl => matches!(args[0] as u32, PR_SET_DUMPABLE | PR_SET_SECCOMP),
         _ => matches!(
             op,
             seccomp
+                | capset
                 | landlock_restrict_self
                 | chroot
                 | pivot_root

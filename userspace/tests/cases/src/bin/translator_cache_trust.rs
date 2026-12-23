@@ -1,5 +1,6 @@
 //! Translator cache trust policy, temp-file reaping, and flush lifecycle.
 use cases::{
+    identity::{become_user, become_user_with, capset, must, GROUP, USER},
     raw::{self, Sys},
     trace,
     translator::{
@@ -338,6 +339,7 @@ fn trust_and_lifecycle() {
     assert_eq!(fs::read_dir(DIR).unwrap().count(), 0);
 
     departures(&threads);
+    more_rights(&small);
     shared_descriptors(&threads);
 
     // Thread exits do not publish; exit_group and last-thread plain exit each
@@ -462,7 +464,7 @@ fn trust_and_lifecycle() {
 /// nothing at its end. A filter would refuse it too, and does not end the
 /// program for it.
 fn departures(threads: &str) {
-    for how in ["u", "g", "e", "c", "n", "s"] {
+    for how in ["u", "g", "e", "c", "n", "p", "k", "s"] {
         make_cache_dir(DIR, 0o700);
         let mut command = Command::new(threads);
         command.args(["w", how]).env(CACHE, DIR).env(LOG, "1");
@@ -475,6 +477,54 @@ fn departures(threads: &str) {
         }
         assert_eq!(fs::read_dir(DIR).unwrap().count(), 0, "{how}");
     }
+}
+
+/// Every process of a user can write to their directory. A program that may do
+/// more than those, or whose memory they may not see, does not read it.
+fn more_rights(small: &str) {
+    const PROGRAM: &str = "/tmp/translations-program";
+    const PR_CAP_AMBIENT: u64 = 47;
+    const AMBIENT_RAISE: u64 = 2;
+    const CAP_KILL: u64 = 5;
+    fs::copy(small, PROGRAM).unwrap();
+    make_cache_dir(DIR, 0o700);
+    chown(DIR, Some(USER), Some(GROUP)).unwrap();
+    let run = |mode: u32, ambient: bool| {
+        fs::set_permissions(PROGRAM, fs::Permissions::from_mode(mode)).unwrap();
+        let mut command = Command::new(PROGRAM);
+        command.arg(SMALL_ARG).env(CACHE, DIR).env(LOG, "1");
+        // SAFETY: the closure only makes system calls.
+        unsafe {
+            command.pre_exec(move || {
+                if !ambient {
+                    become_user(USER, GROUP, &[]);
+                    return Ok(());
+                }
+                let kill = 1 << CAP_KILL;
+                become_user_with(USER, GROUP, &[], kill);
+                must(capset(kill, kill, kill), "capset");
+                let raise = [PR_CAP_AMBIENT, AMBIENT_RAISE, CAP_KILL, 0, 0];
+                must(raw::call(Sys::prctl, raise), "PR_CAP_AMBIENT_RAISE");
+                Ok(())
+            });
+        }
+        let output = command.output().unwrap();
+        let log = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{} {log}", output.status);
+        log
+    };
+    for (what, mode, ambient) in [
+        ("with a capability", 0o755, true),
+        ("that its user may not read", 0o711, false),
+    ] {
+        assert_eq!(run(mode, ambient), "", "a program {what}");
+        assert_eq!(fs::read_dir(DIR).unwrap().count(), 0, "a program {what}");
+    }
+    assert!(run(0o755, false).contains("dirty=false"));
+    assert_eq!(snapshots(DIR).len(), 1);
+    // Also with something there to read.
+    assert_eq!(run(0o755, true), "");
+    fs::remove_file(PROGRAM).unwrap();
 }
 
 /// A thread that closes descriptors it did not open, and opens files under
