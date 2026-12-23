@@ -1,6 +1,6 @@
 # Boot plan
 
-QEMU is the first supported platform for both architectures.
+Both architectures boot through UEFI, in QEMU and on [a machine that runs NixOS](installed.md).
 
 ## UEFI path
 
@@ -46,12 +46,14 @@ Without an executable in the archive, including when the archive is absent, the 
 options root=LABEL=epitaph-root rootfstype=ext4 rw init=/sbin/init -- --verbose
 ```
 
-- `root=` names a block device such as `/dev/vda1`, a GPT partition by `PARTUUID=`, or an ext4 filesystem by `LABEL=` or `UUID=`. Labels are case-sensitive. UUIDs accept either case.
-- `rootfstype=` defaults to `ext4`, the only disk root supported. `rootflags=` accepts the same comma-separated options as an ext4 mount.
+- `root=` names a block device such as `/dev/vda1`, a GPT partition by `PARTUUID=`, or an ext4 filesystem or [Cairn](cairn.md) volume by `LABEL=` or `UUID=`. Labels are case-sensitive. UUIDs accept either case.
+- `rootfstype=` is `ext4`, the default, or `cairn`. `rootflags=` accepts the same comma-separated options as a mount of that filesystem, and Cairn has none of its own.
 - `ro` mounts the root read-only and `rw` mounts it read-write. The last one wins. The default is `ro`.
 - `init=` selects the executable on the disk, defaulting to `/sbin/init`. Each word after the first standalone `--` becomes one argument. The line above runs `/sbin/init --verbose`.
 
 The PCI drivers for virtio-blk, virtio-scsi, NVMe and AHCI publish their disks and partitions before root lookup. The kernel checks once. If no device matches, it lists the block devices and their identifiers, reports the requested root and stops. The disk must have a `/dev` directory. The kernel mounts devtmpfs there before opening `/dev/console` for descriptors 0, 1 and 2. PID 1 mounts the other filesystems.
+
+The kernel sets up no LUKS or LVM volume by itself, so an encrypted root takes an `/init` in the initramfs that opens it with `cryptsetup`. None of the initramfs that this repository builds does that. They mount an ext4 root, and [the module for installed machines](installed.md#requirements) takes a plain ext4 root alone and refuses LUKS devices in the initrd. Other filesystems may be on a volume that is open by the time somebody mounts them.
 
 ## Loader handoff
 
@@ -88,7 +90,7 @@ The kernel hands conventional, boot-services and loader memory to its frame allo
 
 ## Real hardware
 
-Real hardware comes after image generation and QEMU boot tests are repeatable. Keep the path UEFI-only and add hardware-specific work after the boot image flow is stable.
+Every test boots in QEMU. Outside of it Epitaph has run on one kind of machine, a small aarch64 cloud server, where a hypervisor is between the kernel and the hardware. No Intel, USB, SATA or NVMe device has met its driver outside QEMU. The only way in is UEFI, on real hardware as well.
 
 ## A one-time boot beside NixOS
 
