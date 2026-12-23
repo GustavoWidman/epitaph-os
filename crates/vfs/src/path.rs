@@ -147,6 +147,14 @@ impl Path {
         echoes.map_or(true, |echoes| echoes.iter().any(|echo| holders(echo) > 1))
     }
 
+    /// The entry `name` of this directory itself, whatever is mounted on it.
+    pub fn entry(&self, name: &[u8]) -> Result<Path> {
+        Ok(Path {
+            mount: self.mount.clone(),
+            dentry: self.dentry.lookup(name)?,
+        })
+    }
+
     /// Whether anything is mounted on the mount that this is in.
     pub fn has_mounts(&self) -> bool {
         self.mount.has_children()

@@ -62,6 +62,9 @@ pub struct Place {
     owner: (u32, u32),
     /// In nanoseconds, by a clock that does not go back.
     last_used: u64,
+    /// After how many seconds without a use it is idle, if that is not what
+    /// the autofs says. 0 for never.
+    timeout: Option<u64>,
 }
 
 impl Place {
@@ -69,11 +72,22 @@ impl Place {
         Place {
             owner: (0, 0),
             last_used: now,
+            timeout: None,
         }
     }
 
     pub fn owner(&self) -> (u32, u32) {
         self.owner
+    }
+
+    /// Has it idle after `timeout` seconds, or, with [`u64::MAX`], after as
+    /// many as others of its autofs, which is after `others`. Returns what it
+    /// was.
+    pub fn set_timeout(&mut self, timeout: u64, others: u64) -> u64 {
+        let own = (timeout != u64::MAX).then_some(timeout);
+        let before = core::mem::replace(&mut self.timeout, own);
+        // Linux tells the one of the others for one that is never idle.
+        before.filter(|&before| before != 0).unwrap_or(others)
     }
 
     /// Someone uses the place, or what is mounted there.
@@ -90,9 +104,10 @@ impl Place {
         }
     }
 
-    /// Whether nobody has used it for `timeout` seconds. Never if that is 0.
-    fn is_idle(&self, now: u64, timeout: u64) -> bool {
-        let timeout = timeout.saturating_mul(1_000_000_000);
+    /// Whether nobody has used it for its timeout, or for the one of the
+    /// `others` if it has none.
+    fn is_idle(&self, now: u64, others: u64) -> bool {
+        let timeout = self.timeout.unwrap_or(others).saturating_mul(1_000_000_000);
         timeout != 0 && now.saturating_sub(self.last_used) >= timeout
     }
 }

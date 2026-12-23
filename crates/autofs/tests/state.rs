@@ -51,6 +51,28 @@ fn mounted(now: u64) -> (State<u32>, Place) {
 }
 
 #[test]
+fn a_place_may_have_a_timeout_of_its_own() {
+    let (mut state, mut place) = mounted(0);
+    let mut idle_after = |place: &mut Place, seconds: u64| {
+        let new = || new(2);
+        let step = state.expire(place, b"", seconds * SECOND, 0, false, new);
+        let is_idle = step.is_ok();
+        if is_idle {
+            state.answer(2, Ok(())).expect("a request");
+            assert_eq!(state.requests.leave(2), None);
+        }
+        is_idle
+    };
+    assert!(!idle_after(&mut place, 9) && idle_after(&mut place, 10));
+    assert_eq!(place.set_timeout(20, 10), 10);
+    assert!(!idle_after(&mut place, 19) && idle_after(&mut place, 20));
+    assert_eq!(place.set_timeout(0, 10), 20);
+    assert!(!idle_after(&mut place, 1000));
+    assert_eq!(place.set_timeout(u64::MAX, 10), 10);
+    assert!(idle_after(&mut place, 10));
+}
+
+#[test]
 fn all_who_come_wait_for_one_request() {
     let (mut state, mut place) = (State::new(), Place::new(0));
     assert_eq!(arrive(&mut state, WANTED, 1), Step::Ask(1));
