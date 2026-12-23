@@ -2674,6 +2674,12 @@ struct Unsaved {
     /// On their way to the disk, in the writeback that holds the file's
     /// writeback lock. They stay in the cache until it has recorded them.
     writing: PageSet,
+    /// Dirty pages that [`Inode::start_writing`] was asked for and that no
+    /// writeback has taken since. A few may be clean again.
+    asked: PageSet,
+    /// The dirty pages that are not in `asked`, from the first call that asks
+    /// for some until none is dirty. A few may be clean again.
+    unasked: Option<PageSet>,
     /// On a filesystem whose blocks are smaller than a page.
     blocks: Option<Box<UnsavedBlocks>>,
 }
@@ -2702,6 +2708,7 @@ impl Unsaved {
     fn take(&mut self, due: &mut Option<PageSet>, room: usize, per_page: u64) {
         if due.is_none() && self.dirty.len() <= room {
             self.writing = core::mem::take(&mut self.dirty);
+            (self.asked, self.unasked) = (PageSet::new(), None);
             if let Some(blocks) = &mut self.blocks {
                 blocks.writing = core::mem::take(&mut blocks.dirty);
             }
@@ -2714,6 +2721,13 @@ impl Unsaved {
         while self.writing.len() < room && !due.is_empty() {
             let next = due.take_first(room - self.writing.len());
             self.writing.union(&self.dirty.take_common(&next));
+            self.asked.take_common(&next);
+            if let Some(unasked) = &mut self.unasked {
+                unasked.take_common(&next);
+            }
+        }
+        if self.dirty.is_empty() {
+            (self.asked, self.unasked) = (PageSet::new(), None);
         }
         if let Some(blocks) = &mut self.blocks {
             let mut taken = PageSet::new();
@@ -2722,6 +2736,20 @@ impl Unsaved {
             }
             blocks.writing = blocks.dirty.take_common(&taken);
         }
+    }
+
+    /// Notes the dirty pages of `pages` as asked for, and returns whether any
+    /// page of the file is. Goes over those alone that became dirty since the
+    /// last call that asked for them: a program may ask for a whole file over
+    /// and over, and a write waits for the lock on this.
+    fn ask(&mut self, pages: Range<u64>) -> bool {
+        let unasked = self.unasked.get_or_insert_with(|| self.dirty.clone());
+        let more = unasked.take_in(pages);
+        match self.asked.is_empty() {
+            true => self.asked = more,
+            false => self.asked.union(&more),
+        }
+        !self.asked.is_empty()
     }
 
     fn contains(&self, index: u64) -> bool {
@@ -3285,6 +3313,9 @@ impl Node {
                 blocks.dirty.insert(range.clone());
             }
             let pages = range.start / per_page..range.end.div_ceil(per_page);
+            if let Some(unasked) = &mut unsaved.unasked {
+                unasked.insert(pages.clone());
+            }
             let added = unsaved.dirty.insert(pages);
             // Before a writeback can find them and take them off again.
             DIRTY.fetch_add(added, Ordering::Relaxed);
@@ -3467,6 +3498,9 @@ impl Node {
             if again {
                 let before = unsaved.dirty.len();
                 unsaved.dirty.union(&taken);
+                if let Some(unasked) = &mut unsaved.unasked {
+                    unasked.union(&taken);
+                }
                 DIRTY.fetch_add(unsaved.dirty.len() - before, Ordering::Relaxed);
             }
             if let Some(blocks) = &mut unsaved.blocks {
@@ -3511,6 +3545,20 @@ impl Node {
             true => Ok(()),
             false => self.shared.flush_data(),
         }
+    }
+
+    /// Writes a piece of what [`Inode::start_writing`] was asked for back,
+    /// and returns whether there is more.
+    fn write_asked(&self) -> bool {
+        let due = self.unsaved.lock().asked.first_pages(WRITEBACK_PIECE);
+        // This takes them out of `asked` before anything can fail, so a file
+        // that cannot be written does not come back for ever. An error is the
+        // file's next `fsync`'s to tell.
+        let started = self.start_write_back(&mut Some(due), WRITEBACK_PIECE, What::Data);
+        if let Ok(Some(started)) = started {
+            let _ = started.finish();
+        }
+        !self.unsaved.lock().asked.is_empty()
     }
 
     /// Takes the file off the list of files to write back, unless it
@@ -5047,6 +5095,39 @@ impl Inode for Node {
     /// and only the disk is left to wait for.
     fn fsync_told(&self, datasync: bool, told: &Told) -> vfs::Result<()> {
         sched::patiently(|| self.sync_to_disk(datasync, told))
+    }
+
+    fn start_writing(&self, pages: Range<u64>) {
+        if self.unsaved.lock().ask(pages) {
+            self.shared.write_asked_soon(self.ino);
+        }
+    }
+
+    /// Writes what was asked for itself, as the thread may have much else to
+    /// write first. A page is among those asked for until it is among those
+    /// being written, and the writeback that has it holds the lock that
+    /// [`Node::start_write_back`] takes, so none is missed in between.
+    fn finish_writing(&self, pages: Range<u64>, told: &Told) -> vfs::Result<()> {
+        let mut due = PageSet::new();
+        let is_writing = {
+            let unsaved = self.unsaved.lock();
+            due.union_in(&unsaved.asked, pages.clone());
+            let is_writing = unsaved.writing.runs(pages).next().is_some();
+            is_writing
+        };
+        let mut written = Ok(());
+        if is_writing || !due.is_empty() {
+            let mut due = Some(due);
+            while written.is_ok() {
+                written = self
+                    .start_write_back(&mut due, WRITEBACK_PIECE, What::Data)
+                    .and_then(|started| started.map_or(Ok(()), Writeback::finish));
+                if due.as_ref().is_none_or(PageSet::is_empty) {
+                    break;
+                }
+            }
+        }
+        self.lost.tell(told).and(written)
     }
 
     fn fallocate(&self, mode: FallocFlags, offset: u64, len: u64) -> vfs::Result<()> {

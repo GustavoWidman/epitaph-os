@@ -366,9 +366,9 @@ const SYNC_FILE_RANGE_WAIT_BEFORE: u32 = 1;
 const SYNC_FILE_RANGE_WRITE: u32 = 2;
 const SYNC_FILE_RANGE_WAIT_AFTER: u32 = 4;
 
-/// `sync_file_range`: a write that waits for the disk makes the file's
-/// data durable, which is all of it here; the other requests change
-/// nothing a caller can see.
+/// `sync_file_range`: a write that waits for the disk makes all of the
+/// file's data durable. One that does not has the dirty pages of the range
+/// written without a wait, and the waits are for pages on their way.
 pub fn sync_file_range(fd: i32, offset: i64, len: i64, flags: u32) -> Result {
     sync_range(&*file(fd)?, offset, len, flags)
 }
@@ -378,6 +378,9 @@ pub(crate) fn sync_range(file: &OpenFile, offset: i64, len: i64, flags: u32) -> 
     if flags & !all != 0 || offset < 0 || len < 0 || offset.checked_add(len).is_none() {
         return Err(Errno::EINVAL);
     }
+    if file.is_path_only() {
+        return Err(Errno::EBADF);
+    }
     let location = file.path().ok_or(Errno::ESPIPE)?;
     match location.file_type() {
         FileType::Regular | FileType::Directory | FileType::BlockDevice => {}
@@ -385,7 +388,22 @@ pub(crate) fn sync_range(file: &OpenFile, offset: i64, len: i64, flags: u32) -> 
     }
     let wait = SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER;
     if flags & wait == wait {
-        sync_file(file, true)?;
+        return sync_file(file, true);
+    }
+    let first = offset as u64 / PAGE_SIZE as u64;
+    let pages = match len {
+        0 => first..u64::MAX,
+        _ => first..((offset + len) as u64).div_ceil(PAGE_SIZE as u64),
+    };
+    if flags & SYNC_FILE_RANGE_WAIT_BEFORE != 0 {
+        file.finish_writing(pages.clone())?;
+    }
+    if flags & SYNC_FILE_RANGE_WRITE != 0 {
+        let inode = file.inode().ok_or(Errno::ESPIPE)?;
+        inode.start_writing(pages.clone());
+    }
+    if flags & SYNC_FILE_RANGE_WAIT_AFTER != 0 {
+        file.finish_writing(pages)?;
     }
     Ok(0)
 }

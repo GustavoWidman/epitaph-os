@@ -1510,6 +1510,13 @@ impl OpenFile {
         inode.fsync_told(datasync, &self.told)
     }
 
+    /// [`Inode::finish_writing`], which fails once for each description that
+    /// was open when data was lost.
+    pub fn finish_writing(&self, pages: Range<u64>) -> Result<()> {
+        let inode = self.inode().ok_or(Errno::EINVAL)?;
+        inode.finish_writing(pages, &self.told)
+    }
+
     /// Makes the filesystem that the file is in durable. Data that any of its
     /// files lost fails this once for each description that was open. A file
     /// of no filesystem has nothing to do.

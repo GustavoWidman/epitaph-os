@@ -44,6 +44,9 @@ pub(super) struct Unsaved {
     /// On their way to the disk, in the writeback that holds the file's
     /// writeback lock. They stay in the cache until the disk has them.
     pub(super) writing: PageSet,
+    /// [`Inode::start_writing`] was asked for some of the dirty pages, and no
+    /// writeback has taken them since.
+    pub(super) is_asked: bool,
 }
 
 impl Unsaved {
@@ -258,6 +261,7 @@ impl Node {
         let one = self.writeback.lock();
         let pages = {
             let mut unsaved = self.unsaved.lock();
+            unsaved.is_asked = false;
             if !unsaved.dirty.is_empty() {
                 unsaved.writing = core::mem::take(&mut unsaved.dirty);
                 let mut promised = self.promised.lock();
