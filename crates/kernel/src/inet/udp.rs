@@ -1130,6 +1130,25 @@ pub fn socket_for(net: &Net, local: SocketAddr, remote: SocketAddr, index: u32) 
     Some(state.options.seen(state.local.map(|local| local.ip())))
 }
 
+/// Reads `datagram`, one of IPv6 whose checksum is wrong: `Ok` if it has none
+/// and is for a tunnel that takes such.
+fn unsummed(
+    net: &Net,
+    datagram: &Datagram,
+    index: u32,
+) -> net::wire::Result<(udp::Header, Payload)> {
+    let (header, data) = datagram.udp_unsummed()?;
+    let from = SocketAddr::new(datagram.src, header.src_port);
+    let reached = net.interface_reached(datagram.dst, index);
+    let ports = &net.inet.udp;
+    let socket = ports.lookup(header.dst_port, datagram.dst, from, Some(reached), |_| true);
+    let tunnel = socket.as_ref().and_then(|socket| socket.tunnel.as_ref());
+    match tunnel.is_some_and(|tunnel| tunnel.takes_unsummed()) {
+        true => Ok((header, data)),
+        false => Err(Malformed::Checksum),
+    }
+}
+
 /// A datagram arriving for UDP on interface `index`, for filters on `came_by`.
 pub fn input(
     datagram: &Datagram,
@@ -1140,7 +1159,11 @@ pub fn input(
     out: &mut Queue,
 ) {
     let (stats, v6) = (&out.net.inet.stats, datagram.dst.is_ipv6());
-    let (header, data) = match datagram.udp() {
+    let parts = match datagram.udp() {
+        Err(Malformed::Checksum) if v6 => unsummed(out.net, datagram, index),
+        parts => parts,
+    };
+    let (header, data) = match parts {
         Ok(parts) => parts,
         Err(error) => {
             stats.count(v6, Stat::UdpInErrors);

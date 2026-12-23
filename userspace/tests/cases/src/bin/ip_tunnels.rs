@@ -52,6 +52,23 @@ mod gre {
     pub const ALL: [u8; 2] = [0xb0, 0];
 }
 
+/// The UDP ports that packets of other protocols come to.
+mod fou {
+    pub const ADD: u8 = 1;
+    pub const DEL: u8 = 2;
+    pub const GET: u8 = 3;
+    pub const PORT: u16 = 1;
+    pub const AF: u16 = 2;
+    pub const PROTOCOL: u16 = 3;
+    pub const TYPE: u16 = 4;
+    pub const LOCAL_V4: u16 = 6;
+    pub const PEER_V4: u16 = 8;
+    pub const PEER_PORT: u16 = 10;
+    pub const INTERFACE: u16 = 11;
+    /// The packet follows the header of UDP at once.
+    pub const DIRECT: [u8; 1] = [1];
+}
+
 const IFF_POINTOPOINT: u32 = 0x10;
 const IFF_NOARP: u32 = 0x80;
 const ARPHRD_TUNNEL: u16 = 768;
@@ -68,6 +85,10 @@ const ABLE: u32 = 0x3_0000;
 const IP_RECVERR: i32 = 11;
 const IPV6_RECVERR: i32 = 25;
 
+const ESRCH: i32 = 3;
+const EADDRINUSE: i32 = 98;
+const EADDRNOTAVAIL: i32 = 99;
+const EAFNOSUPPORT: i32 = 97;
 const EEXIST: i32 = 17;
 const EINVAL: i32 = 22;
 const EHOSTUNREACH: i32 = 113;
@@ -1134,6 +1155,113 @@ fn calls() {
     expect(taken, Err(EEXIST), "the ends of another");
 }
 
+/// What a machine has of the family `fou` of generic netlink.
+struct Ports {
+    socket: OwnedFd,
+    family: u16,
+}
+
+impl Ports {
+    fn of(machine: &Machine) -> Ports {
+        const NETLINK_GENERIC: i32 = 16;
+        const CONTROLLER: u16 = 16;
+        const GET_FAMILY: u8 = 3;
+        const FAMILY_ID: u16 = 1;
+        const FAMILY_NAME: u16 = 2;
+        let socket = machine.on(|| open_of(NETLINK_GENERIC, 0));
+        Request::new(CONTROLLER, 0, 1, &[GET_FAMILY, 1, 0, 0])
+            .attr(FAMILY_NAME, b"fou\0")
+            .send(&socket);
+        let family = receive(&socket).pop().expect("the family fou");
+        let id = family.attr(4, FAMILY_ID).expect("its number");
+        let family = u16::from_ne_bytes([id[0], id[1]]);
+        Ports { socket, family }
+    }
+
+    /// Asks for `command`, and returns the error.
+    fn ask(&self, command: u8, attributes: &[(u16, &[u8])]) -> i32 {
+        let request = Request::new(self.family, NLM_F_ACK, 2, &[command, 1, 0, 0]);
+        ask(&self.socket, with(request, attributes), self.family, 2)
+    }
+
+    /// Opens `port` for packets of `protocol`.
+    fn open(&self, port: u16, protocol: u8, more: &[(u16, &[u8])]) -> i32 {
+        let port = port.to_be_bytes();
+        let protocol = [protocol];
+        let mut attributes = vec![
+            (fou::PORT, &port[..]),
+            (fou::PROTOCOL, &protocol),
+            (fou::TYPE, &fou::DIRECT),
+        ];
+        attributes.extend(more);
+        self.ask(fou::ADD, &attributes)
+    }
+
+    fn all(&self) -> Vec<Message> {
+        let request = Request::new(self.family, NLM_F_DUMP, 3, &[fou::GET, 1, 0, 0]);
+        dump(&self.socket, request, self.family, 3)
+    }
+}
+
+const FOU_PORT: u16 = 5555;
+
+/// The ports, and what is told of them.
+fn ports() {
+    let machine = Machine::new();
+    machine.address("lo", &format!("{LEFT}/32"));
+    let ports = Ports::of(&machine);
+    let number = FOU_PORT.to_be_bytes();
+    expect(ports.all().len(), 0, "the ports");
+    expect(ports.open(FOU_PORT, IPIP, &[]), 0, "a port");
+    let again = ports.open(FOU_PORT, IPIP, &[]);
+    expect(again, -EADDRINUSE, "the same port");
+    let bind = |port| machine.on(|| UdpSocket::bind((NOBODY, port)));
+    let taken = bind(FOU_PORT).map_err(|error| error.raw_os_error());
+    expect(taken.err(), Some(Some(EADDRINUSE)), "a socket on it");
+    let of_v6 = ports.open(FOU_PORT, IPIP, &[(fou::AF, &[10])]);
+    expect(of_v6, 0, "the port of IPv6");
+    let shown = ports.all();
+    expect(shown.len(), 2, "the ports");
+    let of_kind = |message: &Message, kind| message.attr(4, kind).expect("an attribute");
+    for family in [2, 10] {
+        let its = |port: &&Message| of_kind(port, fou::AF) == [family];
+        let port = shown.iter().find(its).expect("a port of each");
+        expect(of_kind(port, fou::PORT), number.to_vec(), "the port");
+        expect(of_kind(port, fou::PROTOCOL), vec![IPIP], "what is in it");
+        expect(of_kind(port, fou::TYPE), fou::DIRECT.to_vec(), "how");
+    }
+
+    // One for a part of what comes.
+    let own = LEFT.octets();
+    let other = RIGHT.octets();
+    let peer: [(u16, &[u8]); 2] = [(fou::PEER_V4, &own), (fou::PEER_PORT, &[0, 9])];
+    let local: [(u16, &[u8]); 1] = [(fou::LOCAL_V4, &own)];
+    let whole = [&local[..], &peer].concat();
+    expect(ports.open(7, IPIP, &whole), 0, "one between two ends");
+    let shown = ports.all();
+    let one = shown.iter().find(|port| of_kind(port, fou::PORT) == [0, 7]);
+    let has = |kind| of_kind(one.expect("the new port"), kind);
+    expect(has(fou::LOCAL_V4), own.to_vec(), "its address");
+    expect(has(fou::PEER_V4), own.to_vec(), "its peer");
+    expect(has(fou::PEER_PORT), vec![0, 9], "the peer's port");
+    let stranger = ports.open(8, IPIP, &[(fou::LOCAL_V4, &other)]);
+    expect(stranger, -EADDRNOTAVAIL, "an address of another machine");
+
+    let wrong = |more: &[(u16, &[u8])]| ports.open(9, IPIP, more);
+    expect(wrong(&peer[..1]), -EINVAL, "a peer without a port");
+    let index = [1, 0, 0, 0];
+    let device = wrong(&[(fou::INTERFACE, &index)]);
+    expect(device, -EINVAL, "an interface without an address");
+    expect(wrong(&[(fou::AF, &[1])]), -EAFNOSUPPORT, "another family");
+    let nothing = ports.ask(fou::ADD, &[(fou::PORT, &[0, 9]), (fou::TYPE, &fou::DIRECT)]);
+    expect(nothing, -EINVAL, "a port for nothing");
+    let get = |port: u16| ports.ask(fou::GET, &[(fou::PORT, &port.to_be_bytes())]);
+    expect((get(0), get(9)), (-EINVAL, -ESRCH), "ports that are not");
+    let close = || ports.ask(fou::DEL, &[(fou::PORT, &number)]);
+    expect((close(), close()), (0, -EINVAL), "a port that goes");
+    must(bind(FOU_PORT), "a socket on it");
+}
+
 fn main() {
     at_once(&[
         ("settings", settings),
@@ -1151,5 +1279,6 @@ fn main() {
         ("frames", frames),
         ("gre_over_v6", gre_over_v6),
         ("calls", calls),
+        ("ports", ports),
     ]);
 }
