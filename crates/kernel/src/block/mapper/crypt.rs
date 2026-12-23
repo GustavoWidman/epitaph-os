@@ -223,7 +223,7 @@ impl Crypt {
             parent.end(false);
             return (memory.len as u64 / SECTOR, None);
         };
-        let pages = self.pool.take(memory.len.div_ceil(PAGE_SIZE));
+        let pages = self.pool.take(1, memory.len.div_ceil(PAGE_SIZE));
         let len = memory.len.min(pages.len() * PAGE_SIZE);
         let source = Memory { len, ..memory };
         let writing = Arc::new(Writing {

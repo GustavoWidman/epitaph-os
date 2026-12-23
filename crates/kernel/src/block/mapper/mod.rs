@@ -3,7 +3,8 @@
 //! A program gives each a [`Table`] whose lines say which target serves which
 //! sectors. `linear` passes requests on to a range of a device, `crypt` does
 //! so with AES-XTS in between, `flakey` does so but when it is to fail them,
-//! `zero` and `error` need no device. The programs talk to
+//! `log-writes` also logs writes to another device, `zero` and `error` need
+//! none. The programs talk to
 //! `/dev/mapper/control` ([`control`]).
 //!
 //! A request goes to the disks below on the CPU that submits it, without a
@@ -14,6 +15,7 @@
 
 mod control;
 mod crypt;
+mod log_writes;
 mod pool;
 mod table;
 mod workers;
@@ -351,15 +353,12 @@ impl Mapped {
         Ok(())
     }
 
-    /// Hands `words` to the target of `sector`: `EINVAL` unless the disk is
-    /// suspended, so that no request uses what they change.
+    /// Hands `words` to the target of `sector`: `EINVAL` if the disk is not
+    /// suspended and requests may use what they change.
     fn message(&self, sector: u64, words: &str) -> Result<(), Errno> {
         let _setup = self.setup.lock();
         let table = self.table().ok_or(Errno::ENXIO)?;
-        match self.is_suspended() {
-            true => table.message(sector, words),
-            false => Err(Errno::EINVAL),
-        }
+        table.message(sector, words, self.is_suspended())
     }
 
     /// Puts the next table of the suspended disk in place, and the old one
@@ -578,9 +577,18 @@ impl Mapped {
 
     /// The table as programs see it.
     pub fn test_line(&self) -> String {
+        self.test_reply(true)
+    }
+
+    /// What its targets say of themselves.
+    pub fn test_status(&self) -> String {
+        self.test_reply(false)
+    }
+
+    fn test_reply(&self, lines: bool) -> String {
         let mut reply = ::mapper::Reply::new(Vec::with_capacity(4096));
         if let Some(table) = self.table() {
-            table.write(&mut reply, true);
+            table.write(&mut reply, lines);
         }
         String::from_utf8_lossy(reply.bytes()).into_owned()
     }

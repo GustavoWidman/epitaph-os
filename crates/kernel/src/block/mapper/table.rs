@@ -7,7 +7,11 @@ use ::mapper::{Extent, Faults, Layout, Linear, Reply, SECTOR};
 use abi::{AtFlags, Errno};
 use vfs::Dev;
 
-use super::{crypt::Crypt, Parent};
+use super::{
+    crypt::Crypt,
+    log_writes::{Flushing, LogWrites},
+    Parent,
+};
 use crate::{
     block::{self, stats::Ticket, Batch, BlockDevice, BlockFile, Features, Op, Request, Segment},
     sync::Mutex,
@@ -122,13 +126,20 @@ impl Part {
         Some(batch)
     }
 
-    fn discard(&self, at: u64, sectors: u64, parent: Arc<Parent>) -> Option<Batch<'_>> {
+    /// Requests that discard `sectors` from the part's sector `at` on, and do
+    /// `then` as [`Part::transfer`] does.
+    pub(super) fn discard(
+        &self,
+        at: u64,
+        sectors: u64,
+        then: impl FnOnce(bool) + Send + 'static,
+    ) -> Option<Batch<'_>> {
         let device = self.device();
         let most = device.disk.limits.max_discard_sectors.min(1 << 31);
         let block = u64::from(device.disk.logical()) / SECTOR;
         let most = (most / block * block).max(block);
         let mut batch = Batch::below(device);
-        batch.completion().then(move |ok| parent.end(ok));
+        batch.completion().then(then);
         let (mut from, end) = (self.start + at, self.start + at + sectors);
         while from < end {
             let len = device.erased_at_once(Op::Discard, from, end, most);
@@ -178,6 +189,7 @@ impl Flakey {
 pub(super) enum Target {
     Linear(Part),
     Flakey(Flakey),
+    LogWrites(LogWrites),
     Crypt(Arc<Crypt>),
     /// Reads zeroes and forgets what is written.
     Zero,
@@ -192,6 +204,7 @@ impl Target {
                 Target::Linear(Part::open(linear.device, linear.start, sectors)?)
             }
             "flakey" => Target::Flakey(Flakey::new(line, sectors)?),
+            "log-writes" => Target::LogWrites(LogWrites::new(line, sectors)?),
             "crypt" => Target::Crypt(Arc::new(Crypt::new(line, sectors)?)),
             "zero" if line.trim().is_empty() => Target::Zero,
             "error" => Target::Error,
@@ -203,18 +216,43 @@ impl Target {
         match self {
             Target::Linear(_) => "linear",
             Target::Flakey(_) => "flakey",
+            Target::LogWrites(_) => "log-writes",
             Target::Crypt(_) => "crypt",
             Target::Zero => "zero",
             Target::Error => "error",
         }
     }
 
+    /// Where its sectors are.
     fn part(&self) -> Option<&Part> {
         match self {
             Target::Linear(part) => Some(part),
             Target::Flakey(flakey) => Some(&flakey.part),
+            Target::LogWrites(target) => Some(&target.part),
             Target::Crypt(crypt) => Some(&crypt.part),
             Target::Zero | Target::Error => None,
+        }
+    }
+
+    /// The device that it has beside that of [`Target::part`].
+    fn log(&self) -> Option<&Part> {
+        match self {
+            Target::LogWrites(target) => Some(&target.log),
+            _ => None,
+        }
+    }
+
+    /// Whether its writes can get lost before a flush, and whether one can be
+    /// durable without.
+    fn caches(&self) -> (bool, bool) {
+        match (self, self.part()) {
+            // Each flush and each durable write is to be in the log.
+            (Target::LogWrites(_), _) => (true, true),
+            (_, Some(part)) => {
+                let features = part.device().disk.features();
+                (features.flush, features.fua)
+            }
+            (_, None) => (false, false),
         }
     }
 
@@ -237,6 +275,8 @@ impl Target {
         };
         match self {
             Target::Linear(part) | Target::Flakey(Flakey { part, .. }) => below(part),
+            // Discards are logged even if the device takes none.
+            Target::LogWrites(target) => below(&target.part).max(self.logical()),
             Target::Crypt(crypt) if !crypt.options.allow_discards => 0,
             Target::Crypt(crypt) => below(&crypt.part),
             Target::Zero | Target::Error => self.logical(),
@@ -249,6 +289,8 @@ pub(super) struct Table {
     layout: Layout<Target>,
     /// Each device of the targets once.
     lowers: Vec<Arc<BlockDevice>>,
+    /// Those that have the disk's sectors.
+    parts: Vec<Arc<BlockDevice>>,
     pub(super) features: Features,
     pub(super) read_only: bool,
     pub(super) logical: u32,
@@ -275,17 +317,20 @@ impl Table {
             return Err(Errno::EINVAL);
         }
         let targets = || layout.iter().map(|(_, target)| target);
-        let mut lowers: Vec<Arc<BlockDevice>> = Vec::new();
-        for part in targets().filter_map(Target::part) {
+        let add = |mut lowers: Vec<Arc<BlockDevice>>, part: &Part| {
             if !lowers.iter().any(|lower| lower.dev == part.device().dev) {
                 lowers.push(part.device().clone());
             }
-        }
+            lowers
+        };
+        let parts = targets().filter_map(Target::part).fold(Vec::new(), add);
+        let logs = targets().filter_map(Target::log);
+        let lowers = logs.fold(parts.clone(), add);
         if !read_only && lowers.iter().any(|lower| lower.read_only()) {
             return Err(Errno::EACCES);
         }
         let logical = targets().map(Target::logical).fold(SECTOR as u32, u32::max);
-        let physical = lowers
+        let physical = parts
             .iter()
             .map(|lower| lower.disk.physical())
             .fold(logical, u32::max);
@@ -300,21 +345,20 @@ impl Table {
             None | Some(0) => 0,
             _ => targets().map(Target::discards).fold(logical, u32::max),
         };
-        let mut cached = lowers.iter().map(|lower| lower.disk.features());
+        let caches = || targets().map(Target::caches).filter(|(flush, _)| *flush);
+        let flush = caches().next().is_some();
         let features = Features {
             read_only,
-            flush: cached.clone().any(|features| features.flush),
-            fua: cached.clone().any(|features| features.flush)
-                && cached
-                    .clone()
-                    .all(|features| features.fua || !features.flush),
+            flush,
+            fua: flush && caches().all(|(_, fua)| fua),
             discard: discard_granularity != 0,
             write_zeroes: false,
-            rotational: cached.any(|features| features.rotational),
+            rotational: parts.iter().any(|part| part.disk.features().rotational),
         };
         Ok(Table {
             features,
             lowers,
+            parts,
             layout,
             read_only,
             logical,
@@ -347,16 +391,17 @@ impl Table {
         self.crypts().all(|crypt| crypt.has_key())
     }
 
-    /// Hands `words` to the target of `sector`, for a suspended disk.
-    pub(super) fn message(&self, sector: u64, words: &str) -> Result<(), Errno> {
+    /// Hands `words` to the target of `sector`.
+    pub(super) fn message(&self, sector: u64, words: &str, suspended: bool) -> Result<(), Errno> {
         match self.layout.find(sector) {
-            Some((_, Target::Crypt(crypt))) => crypt.message(words),
+            Some((_, Target::Crypt(crypt))) if suspended => crypt.message(words),
+            Some((_, Target::LogWrites(target))) => target.message(words),
             _ => Err(Errno::EINVAL),
         }
     }
 
     /// Writes the targets to `reply`, with the lines that make them if
-    /// `lines`. None of them has anything else to say of itself.
+    /// `lines`, or else with what they say of themselves.
     pub(super) fn write(&self, reply: &mut Reply, lines: bool) {
         for (extent, target) in self.layout.iter() {
             reply.table(extent, target.kind(), |out| match target {
@@ -365,23 +410,29 @@ impl Table {
                     flakey.part.write(out);
                     let _ = write!(out, " {}", flakey.faults);
                 }
+                Target::LogWrites(target) if lines => target.write(out),
+                Target::LogWrites(target) => target.write_status(out),
                 Target::Crypt(crypt) if lines => crypt.write(out),
                 _ => {}
             });
         }
     }
 
+    /// The targets whose sectors are on `lower`.
+    fn on<'a>(&'a self, lower: &'a BlockDevice) -> impl Iterator<Item = &'a Target> {
+        let targets = self.layout.iter().map(|(_, target)| target);
+        targets.filter(|target| {
+            target
+                .part()
+                .is_some_and(|part| part.device().dev == lower.dev)
+        })
+    }
+
     /// How a flush of `lower` ends now without the device: badly if it does
     /// for one of the targets on it, and well if it does for all of them.
     /// `None` if the device is to be flushed.
     fn flush_end(&self, lower: &BlockDevice) -> Option<bool> {
-        let targets = self.layout.iter().map(|(_, target)| target);
-        let on_it = targets.filter(|target| {
-            target
-                .part()
-                .is_some_and(|part| part.device().dev == lower.dev)
-        });
-        let mut ends = on_it.map(|target| match target {
+        let mut ends = self.on(lower).map(|target| match target {
             Target::Flakey(flakey) => flakey.end(Op::Flush),
             _ => None,
         });
@@ -397,7 +448,7 @@ impl Table {
     /// else at most one for each sector.
     pub(super) fn steps(&self, work: &Work) -> u64 {
         match work.op {
-            Op::Flush => self.lowers.len() as u64,
+            Op::Flush => self.parts.len() as u64,
             _ => work.sectors,
         }
     }
@@ -410,17 +461,24 @@ impl Table {
     pub(super) fn step(&self, done: &mut u64, parent: &Arc<Parent>) -> Option<Batch<'_>> {
         let work = &parent.work;
         if work.op == Op::Flush {
-            let lower = &self.lowers[*done as usize];
+            let lower = &self.parts[*done as usize];
             *done += 1;
+            let logs = self.on(lower).filter_map(|target| match target {
+                Target::LogWrites(target) => target.flush(),
+                _ => None,
+            });
+            let logs: Vec<Flushing> = logs.collect();
             if !lower.disk.features().flush {
+                logs.into_iter().for_each(Flushing::end);
                 return None;
             }
             parent.expect();
             if let Some(ok) = self.flush_end(lower) {
+                logs.into_iter().for_each(Flushing::end);
                 parent.end(ok);
                 return None;
             }
-            return flush(lower, parent);
+            return flush(lower, parent, logs);
         }
         let at = work.sector + *done;
         parent.expect();
@@ -445,11 +503,18 @@ impl Table {
     }
 }
 
-/// A flush of `lower`, which ends `parent` once.
-fn flush<'a>(lower: &'a BlockDevice, parent: &Arc<Parent>) -> Option<Batch<'a>> {
+/// A flush of `lower`, which ends `logs` and `parent` once.
+fn flush<'a>(
+    lower: &'a BlockDevice,
+    parent: &Arc<Parent>,
+    logs: Vec<Flushing>,
+) -> Option<Batch<'a>> {
     let parent = parent.clone();
     let mut batch = Batch::below(lower);
-    batch.completion().then(move |ok| parent.end(ok));
+    batch.completion().then(move |ok| {
+        logs.into_iter().for_each(Flushing::end);
+        parent.end(ok);
+    });
     batch.push(Op::Flush, 0, 0, None).ok()?;
     Some(batch)
 }
@@ -484,16 +549,29 @@ impl Target {
                 None
             }
             (Target::Linear(part) | Target::Flakey(Flakey { part, .. }), Op::Discard) => {
-                part.discard(piece.start, piece.sectors, parent.clone())
+                let parent = parent.clone();
+                part.discard(piece.start, piece.sectors, move |ok| parent.end(ok))
             }
             (Target::Crypt(crypt), Op::Discard) => {
                 let parent = parent.clone();
-                crypt.part.discard(piece.start, piece.sectors, parent)
+                let end = move |ok| parent.end(ok);
+                crypt.part.discard(piece.start, piece.sectors, end)
             }
             (Target::Linear(part) | Target::Flakey(Flakey { part, .. }), op) => {
                 let parent = parent.clone();
                 let end = move |ok| parent.end(ok);
                 part.transfer(op, piece.start, memory.pieces(), work.fua, end)
+            }
+            (Target::LogWrites(target), Op::Discard) => {
+                target.discard(piece.start, piece.sectors, parent)
+            }
+            (Target::LogWrites(target), Op::Write) => {
+                return target.write_to(piece.start, memory, work.fua, parent);
+            }
+            (Target::LogWrites(LogWrites { part, .. }), Op::Read) => {
+                let parent = parent.clone();
+                let end = move |ok| parent.end(ok);
+                part.transfer(Op::Read, piece.start, memory.pieces(), false, end)
             }
             (Target::Crypt(crypt), Op::Read) => crypt.read(piece.start, memory, parent),
             (Target::Crypt(crypt), Op::Write) => {
