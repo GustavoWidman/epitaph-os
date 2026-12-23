@@ -1450,6 +1450,17 @@ impl NameLock {
     }
 }
 
+/// What a filesystem writes before [`FileSystem::shut_down`] ends its use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastWrites {
+    /// All that it has in memory.
+    Everything,
+    /// The changes made so far, without the data of files that waits to be
+    /// written back.
+    Changes,
+    Nothing,
+}
+
 /// A mounted or mountable filesystem.
 pub trait FileSystem: Send + Sync {
     fn root(&self) -> Arc<dyn Inode>;
@@ -1487,6 +1498,18 @@ pub trait FileSystem: Send + Sync {
     /// Lets changes go on; `EINVAL` if the filesystem is not frozen.
     fn thaw(&self) -> Result<()> {
         Err(Errno::EINVAL)
+    }
+
+    /// Whether [`FileSystem::shut_down`] does anything.
+    fn can_shut_down(&self) -> bool {
+        false
+    }
+
+    /// Ends the use of the filesystem while it is mounted: from here on it
+    /// writes nothing to its disk, and the next mount finds what `last` left
+    /// there. Does nothing the second time.
+    fn shut_down(&self, _last: LastWrites) -> Result<()> {
+        Err(Errno::ENOTTY)
     }
 
     /// Lets the caller make a change under locks that others may want

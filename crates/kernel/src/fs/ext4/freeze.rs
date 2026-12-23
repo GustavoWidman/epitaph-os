@@ -181,6 +181,7 @@ impl Shared {
         if freezing.is_frozen() {
             return Err(Errno::EBUSY);
         }
+        self.is_up()?;
         freezing.outer.close();
         freezing.inner.close();
         if !self.read_only.load(Ordering::Relaxed) {

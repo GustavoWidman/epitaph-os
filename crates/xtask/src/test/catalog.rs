@@ -838,7 +838,7 @@ const CAIRN_TESTS: [&str; 70] = [
 
 /// The files of the disk suite that the boot on Cairn leaves out, and why.
 #[cfg(test)]
-const NOT_ON_CAIRN: [(&str, &str); 56] = [
+const NOT_ON_CAIRN: [(&str, &str); 57] = [
     (
         "block_device.sh",
         "looks for ext4's superblock; the other devices run it",
@@ -929,6 +929,7 @@ const NOT_ON_CAIRN: [(&str, &str); 56] = [
         "shifted_stores",
         "takes blocks out of a file, which Cairn cannot",
     ),
+    ("shutdown", "ext4 in a loop device"),
     ("small_blocks.sh", "ext4 with blocks smaller than a page"),
     ("stat.sh", "what mke2fs and debugfs wrote"),
     ("sync_flushes.sh", "FAT, and an overlay on ext4"),

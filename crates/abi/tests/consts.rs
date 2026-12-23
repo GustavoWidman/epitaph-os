@@ -177,6 +177,7 @@ fn shared_constants_match_both_headers() {
                 "linux/landlock.h",
                 "linux/fs.h",
                 "linux/fiemap.h",
+                "linux/ext4.h",
             ],
         );
         file.value("AT_FDCWD", AT_FDCWD.into());
