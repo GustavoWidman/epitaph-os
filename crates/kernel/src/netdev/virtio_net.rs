@@ -594,8 +594,8 @@ impl Device for Net {
         transmit::send(self, frame);
     }
 
-    fn ring(&self) {
-        transmit::ring(self);
+    fn ring(&self, queue: usize) {
+        transmit::ring(self, queue);
     }
 
     fn rx_checksum(&self) -> bool {

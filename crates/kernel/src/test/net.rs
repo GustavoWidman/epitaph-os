@@ -39,9 +39,13 @@ use crate::{
     irq, mm,
     namespace::{skip_inodes, Net, NetNs},
     netdev::{
-        self, above::bridge_of, bridge, config, doorbell::Bell, ethernet as link, flags, links,
-        macvlan, neighbor, wireguard, Address, Device, Frame, Interface, Offloads, Port,
-        ETHERNET_MTU,
+        self,
+        above::bridge_of,
+        bridge, config,
+        doorbell::{self, Bell},
+        ethernet as link, flags, links, macvlan, neighbor,
+        qdisc::{Outgoing, Pending},
+        transmit, wireguard, Address, Device, Frame, Interface, Offloads, Port, ETHERNET_MTU,
     },
     percpu::{self, CpuSet},
     process::work,
@@ -90,6 +94,7 @@ pub(super) const TESTS: &[Test] = &[
     ("turn_of_a_dropped_queue_ends", turn_of_a_dropped_queue_ends),
     ("acknowledgments_that_wait", acknowledgments_that_wait),
     ("reset_leaves_last", reset_leaves_last),
+    ("connection_keeps_its_queue", connection_keeps_its_queue),
 ];
 
 const MAC: Mac = Mac([0x02, 0, 0, 0, 0, 0x01]);
@@ -970,12 +975,12 @@ struct Ringing {
 impl Device for Ringing {
     fn transmit(&self, _frame: Frame) {
         self.frames.fetch_add(1, Ordering::Relaxed);
-        if !self.bell.get().is_some_and(|bell| bell.waits()) {
-            self.ring();
+        if !self.bell.get().is_some_and(|bell| bell.waits(0)) {
+            self.ring(0);
         }
     }
 
-    fn ring(&self) {
+    fn ring(&self, _queue: usize) {
         self.told.lock().push(self.frames.load(Ordering::Relaxed));
     }
 
@@ -1296,6 +1301,55 @@ impl Sent {
     }
 }
 
+/// Has the peer send `length` bytes at `seq` of its own data to the connection
+/// that sent `to`, and acknowledge `ack`.
+fn say(port: &Port, to: &tcp::Header, flags: Flags, ack: u32, seq: u32, length: usize) {
+    let options = tcp::Options {
+        mss: flags.has(Flags::SYN).then_some(MSS as u16),
+        ..tcp::Options::default()
+    };
+    let header = tcp::Header {
+        src_port: to.dst_port,
+        dst_port: to.src_port,
+        seq,
+        ack,
+        flags,
+        window: u16::MAX,
+        options,
+        ..tcp::Header::default()
+    };
+    let mut bytes = [0; tcp::MAX_HEADER];
+    let front = header.emit(&mut bytes);
+    let route = ip::Route {
+        src: PEER.into(),
+        dst: ADDRESS.into(),
+        ttl: 64,
+        tos: 0,
+        dont_fragment: true,
+        offload: false,
+    };
+    let data = Payload::from_bytes(Bytes::copy_from(&vec![7; length]));
+    let packet = ip::build(&route, ip::TCP, &bytes[..front], 16, data);
+    receive_on(port, &frame(MAC, ethertype::IPV4, &packet.to_wire()));
+}
+
+fn receive_on(port: &Port, frame: &[u8]) {
+    let frame = Payload::from_bytes(Bytes::copy_from(frame));
+    link::receive(port, frame, &vnet::Header::default());
+}
+
+/// The TCP segment in a frame that leaves.
+fn segment_in(frame: &Frame) -> Option<Sent> {
+    let packet = frame.packet.to_wire();
+    if frame.header.ethertype != ethertype::IPV4 || packet[9] != ip::TCP {
+        return None;
+    }
+    let segment = &packet[ipv4::HEADER..];
+    let header = tcp::Header::parse(segment, segment.len()).ok()?;
+    let length = segment.len() - header.header_len;
+    Some(Sent { header, length })
+}
+
 type Answer = Box<dyn Fn(&Peer, &Sent) + Send + Sync>;
 
 /// A card with a peer behind it that takes a connection. It is given each
@@ -1308,45 +1362,13 @@ struct Peer {
 }
 
 impl Peer {
-    /// Sends `length` bytes at `seq` of its own data and acknowledges `ack`.
-    fn say(&self, to: &tcp::Header, flags: Flags, ack: u32, seq: u32, length: usize) {
-        let options = tcp::Options {
-            mss: flags.has(Flags::SYN).then_some(MSS as u16),
-            ..tcp::Options::default()
-        };
-        let header = tcp::Header {
-            src_port: to.dst_port,
-            dst_port: to.src_port,
-            seq,
-            ack,
-            flags,
-            window: u16::MAX,
-            options,
-            ..tcp::Header::default()
-        };
-        let mut bytes = [0; tcp::MAX_HEADER];
-        let front = header.emit(&mut bytes);
-        let route = ip::Route {
-            src: PEER.into(),
-            dst: ADDRESS.into(),
-            ttl: 64,
-            tos: 0,
-            dont_fragment: true,
-            offload: false,
-        };
-        let data = Payload::from_bytes(Bytes::copy_from(&vec![7; length]));
-        let packet = ip::build(&route, ip::TCP, &bytes[..front], 16, data);
-        self.receive(&frame(MAC, ethertype::IPV4, &packet.to_wire()));
-    }
-
     fn acknowledge(&self, sent: &Sent) {
         self.say(&sent.header, Flags::ACK, sent.end(), 1, 0);
     }
 
-    fn receive(&self, frame: &[u8]) {
+    fn say(&self, to: &tcp::Header, flags: Flags, ack: u32, seq: u32, length: usize) {
         if let Some(port) = self.port.get() {
-            let frame = Payload::from_bytes(Bytes::copy_from(frame));
-            link::receive(port, frame, &vnet::Header::default());
+            say(port, to, flags, ack, seq, length);
         }
     }
 
@@ -1369,22 +1391,15 @@ impl Peer {
 
 impl Device for Peer {
     fn transmit(&self, frame: Frame) {
-        let packet = frame.packet.to_wire();
-        if frame.header.ethertype != ethertype::IPV4 || packet[9] != ip::TCP {
-            return;
-        }
-        let segment = &packet[ipv4::HEADER..];
-        let Ok(header) = tcp::Header::parse(segment, segment.len()) else {
+        let Some(sent) = segment_in(&frame) else {
             return;
         };
-        if header.flags.has(Flags::SYN) {
-            let ack = header.seq.wrapping_add(1);
-            return self.say(&header, Flags::SYN | Flags::ACK, ack, 0, 0);
+        if sent.header.flags.has(Flags::SYN) {
+            let ack = sent.header.seq.wrapping_add(1);
+            return self.say(&sent.header, Flags::SYN | Flags::ACK, ack, 0, 0);
         }
-        let length = segment.len() - header.header_len;
-        let sent = Sent { header, length };
         self.sent.lock().push(sent.clone());
-        if length > 0 {
+        if sent.length > 0 {
             (self.on_data)(self, &sent);
         }
     }
@@ -1396,23 +1411,33 @@ impl Device for Peer {
     fn set_receive_mode(&self, _promiscuous: bool, _all_multicast: bool) {}
 }
 
-/// A connection to a [`Peer`].
-struct Talk {
-    peer: Arc<Peer>,
+/// A connection over a card with a peer behind it.
+struct Talk<D> {
+    peer: Arc<D>,
+    port: Arc<Port>,
     net: NetNs,
     index: u32,
     socket: Arc<TcpSocket>,
 }
 
-impl Talk {
-    fn new(on_data: Answer) -> Result<Talk, &'static str> {
+impl Talk<Peer> {
+    fn new(on_data: Answer) -> Result<Talk<Peer>, &'static str> {
         let peer = Arc::new(Peer {
             port: Once::new(),
             sent: IrqSpinLock::new(Vec::new()),
             on_data,
         });
+        let talk = Talk::over(peer)?;
+        talk.peer.port.call_once(|| talk.port.clone());
+        talk.connect();
+        Ok(talk)
+    }
+}
+
+impl<D: Device + 'static> Talk<D> {
+    /// A socket that may connect over the card `peer`.
+    fn over(peer: Arc<D>) -> Result<Talk<D>, &'static str> {
         let card = netdev::add_ethernet(peer.clone(), MAC, ETHERNET_MTU, ETHERNET_MTU);
-        peer.port.call_once(|| card.port.clone());
         card.set_carrier(true);
         let origin = config::Origin {
             port: 0,
@@ -1430,22 +1455,21 @@ impl Talk {
             ))
         })
         .map_err(|_| "the card takes no address")?;
-        let socket = TcpSocket::opened(
-            Family::V4,
-            Owner::default(),
-            net.clone(),
-            Arc::default(),
-            None,
-        );
+        let (owner, group) = (Owner::default(), Arc::default());
+        let socket = TcpSocket::opened(Family::V4, owner, net.clone(), group, None);
         let talk = Talk {
             peer,
+            port: card.port.clone(),
             net,
             index: moved.index,
             socket,
         };
         talk.raise(true)?;
-        let _ = talk.socket.connect(SocketAddr::from((PEER, 80)), true);
         Ok(talk)
+    }
+
+    fn connect(&self) {
+        let _ = self.socket.connect(SocketAddr::from((PEER, 80)), true);
     }
 
     /// Has the card up or down, and knows the peer's address if it is up.
@@ -1454,13 +1478,14 @@ impl Talk {
         self.net
             .change(|draft| draft.set_flags(self.index, wanted))
             .map_err(|_| "the card does not go up or down")?;
-        self.peer.receive(&arp_frame(&arp::Message {
+        let request = arp::Message {
             operation: arp::Operation::Request,
             sender_mac: PEER_MAC,
             sender_ip: PEER,
             target_mac: Mac::default(),
             target_ip: ADDRESS,
-        }));
+        };
+        receive_on(&self.port, &arp_frame(&request));
         Ok(())
     }
 
@@ -1472,7 +1497,9 @@ impl Talk {
         let written = self.socket.send(Data::Slice(&vec![0; length]), flags, true);
         check(written == Ok(length), "the connection took no data")
     }
+}
 
+impl Talk<Peer> {
     /// Waits until `length` bytes left, and checks that they did in order.
     fn finish(&self, length: usize) -> TestResult {
         let end = time::now() + Duration::from_secs(20);
@@ -1485,7 +1512,7 @@ impl Talk {
     }
 }
 
-impl Drop for Talk {
+impl<D> Drop for Talk<D> {
     fn drop(&mut self) {
         self.socket.release();
     }
@@ -1698,4 +1725,195 @@ fn reset_leaves_last() -> TestResult {
         last.is_some_and(|flags| flags.has(Flags::RST)),
         "the reset did not leave last",
     )
+}
+
+/// A transmit queue of [`Lanes`], which sends at once.
+struct Lane {
+    /// The segments with data, or a SYN, that came here.
+    sent: Vec<Sent>,
+    bytes: usize,
+    waiting: u16,
+    kicks: usize,
+}
+
+impl transmit::Ring for Lane {
+    type Slot = Outgoing;
+
+    fn prepare(frame: Frame) -> Option<Box<Outgoing>> {
+        Some(Box::new(Outgoing { frame, local: None }))
+    }
+
+    fn frame(slot: &Outgoing) -> &Frame {
+        &slot.frame
+    }
+
+    fn frame_mut(slot: &mut Outgoing) -> &mut Frame {
+        &mut slot.frame
+    }
+
+    fn queue(slot: Box<Outgoing>) -> Pending {
+        Pending::Software(slot)
+    }
+
+    fn take(pending: Pending) -> Box<Outgoing> {
+        match pending {
+            Pending::Software(slot) => slot,
+            _ => unreachable!("the slot of another card"),
+        }
+    }
+
+    fn room(&self) -> bool {
+        true
+    }
+
+    fn empty(&self) -> bool {
+        self.bytes == 0
+    }
+
+    fn add(&mut self, slot: Box<Outgoing>) -> Result<(), Box<Outgoing>> {
+        self.bytes += slot.frame.len();
+        self.waiting += 1;
+        let sent = segment_in(&slot.frame);
+        self.sent.extend(sent.filter(|sent| {
+            // An acknowledgment may go by any queue.
+            sent.length > 0 || sent.header.flags.has(Flags::SYN)
+        }));
+        Ok(())
+    }
+
+    fn waiting(&self) -> u16 {
+        self.waiting
+    }
+
+    fn kick(&mut self) {
+        self.waiting = 0;
+        self.kicks += 1;
+    }
+
+    fn reclaim(&mut self) -> usize {
+        core::mem::take(&mut self.bytes)
+    }
+
+    fn interrupts(&mut self, _enable: bool) -> bool {
+        false
+    }
+}
+
+/// A card with two transmit queues.
+struct Lanes {
+    lanes: [IrqSpinLock<transmit::Transmit<Lane>>; 2],
+    bell: Once<Bell>,
+}
+
+impl transmit::Card for Lanes {
+    type Ring = Lane;
+
+    fn tx(&self, index: usize) -> Option<&IrqSpinLock<transmit::Transmit<Lane>>> {
+        self.lanes.get(index)
+    }
+
+    fn port(&self) -> Option<Arc<Port>> {
+        None
+    }
+
+    fn bell(&self) -> Option<Bell> {
+        self.bell.get().copied()
+    }
+}
+
+impl Device for Lanes {
+    fn transmit(&self, frame: Frame) {
+        transmit::send(self, frame);
+    }
+
+    fn ring(&self, queue: usize) {
+        transmit::ring(self, queue);
+    }
+
+    fn queue_pairs(&self) -> usize {
+        2
+    }
+
+    fn offloads(&self) -> Offloads {
+        Offloads::default()
+    }
+
+    fn set_receive_mode(&self, _promiscuous: bool, _all_multicast: bool) {}
+}
+
+impl Lanes {
+    fn new() -> Arc<Lanes> {
+        let lane = || Lane {
+            sent: Vec::new(),
+            bytes: 0,
+            waiting: 0,
+            kicks: 0,
+        };
+        let lanes = Arc::new(Lanes {
+            lanes: [(); 2].map(|()| IrqSpinLock::new(transmit::Transmit::new(lane()))),
+            bell: Once::new(),
+        });
+        if let Some(bell) = Bell::of(lanes.clone()) {
+            lanes.bell.call_once(|| bell);
+        }
+        lanes
+    }
+
+    /// How many segments went to queue `index`, how many times the card was
+    /// told of some, and the last one.
+    fn seen(&self, index: usize) -> (usize, usize, Option<Sent>) {
+        let lane = &self.lanes[index].lock().ring;
+        (lane.sent.len(), lane.kicks, lane.sent.last().cloned())
+    }
+}
+
+/// Runs `body` on CPU `cpu` until it is done.
+fn on_cpu(cpu: usize, body: impl FnOnce() -> TestResult + Send + 'static) -> TestResult {
+    let join = Join::new();
+    join.spawn_on(CpuSet(1 << cpu), body)?;
+    join.wait(1)
+}
+
+/// A connection stays with one queue of its card while something is under way,
+/// whichever CPU sends, and goes to that of the CPU that sends after that. A
+/// doorbell that a CPU holds is that of the queue it sent to.
+fn connection_keeps_its_queue() -> TestResult {
+    const COUNT: usize = 40;
+    if percpu::online().len() < 2 {
+        return Ok(());
+    }
+    let talk = Arc::new(Talk::over(Lanes::new())?);
+    let at = talk.clone();
+    on_cpu(0, move || {
+        at.connect();
+        let syn = at.peer.seen(0).2;
+        let syn = syn.ok_or("the connection was not asked for on the CPU's queue")?;
+        let ack = syn.header.seq.wrapping_add(1);
+        say(&at.port, &syn.header, Flags::SYN | Flags::ACK, ack, 0, 0);
+        at.send(COUNT * MSS)
+    })?;
+    let at = talk.clone();
+    on_cpu(1, move || {
+        let (mut sent, mut told, mut last) = at.peer.seen(0);
+        while sent <= COUNT {
+            let all = last.ok_or("nothing was sent")?;
+            let held = doorbell::hold();
+            say(&at.port, &all.header, Flags::ACK, all.end(), 1, 0);
+            let (more, still, newest) = at.peer.seen(0);
+            check(more > sent, "the acknowledgment let nothing go here")?;
+            check(
+                still == told,
+                "the card was told while its doorbell was held",
+            )?;
+            drop(held);
+            (sent, told, last) = (more, at.peer.seen(0).1, newest);
+            check(told == still + 1, "the card was not told of its queue")?;
+        }
+        check(at.peer.seen(1).0 == 0, "a segment went to another queue")?;
+        let all = last.ok_or("nothing was sent")?;
+        say(&at.port, &all.header, Flags::ACK, all.end(), 1, 0);
+        at.send(MSS)?;
+        let sent = at.peer.seen(1).0;
+        check(sent == 1, "the queue is still that of another CPU")
+    })
 }

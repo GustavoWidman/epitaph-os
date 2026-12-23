@@ -9,7 +9,7 @@
 //! so that no frame waits for longer than its sender works.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 
 use spin::Once;
 
@@ -27,6 +27,8 @@ pub(crate) struct Doorbells {
     held: AtomicBool,
     /// Those that are to be rung, a bit for each card.
     waiting: AtomicU32,
+    /// The queue of each card that waits, from one on.
+    queues: [AtomicU16; CARDS],
 }
 
 /// Which doorbell is a card's.
@@ -45,6 +47,7 @@ impl Doorbells {
         Doorbells {
             held: AtomicBool::new(false),
             waiting: AtomicU32::new(0),
+            queues: [const { AtomicU16::new(0) }; CARDS],
         }
     }
 
@@ -64,8 +67,9 @@ impl Doorbells {
         while waiting != 0 {
             let bell = waiting.trailing_zeros();
             waiting &= waiting - 1;
-            if let Some(card) = BELLS[bell as usize].get() {
-                card.ring();
+            let queue = self.queues[bell as usize].swap(0, Ordering::Relaxed);
+            if let (Some(card), Some(queue)) = (BELLS[bell as usize].get(), queue.checked_sub(1)) {
+                card.ring(queue.into());
             }
         }
     }
@@ -97,15 +101,21 @@ impl Bell {
         Some(Bell(bell))
     }
 
-    /// Has the doorbell rung later if the calling CPU holds it. Says whether
-    /// it does.
+    /// Has the doorbell of a queue rung later if the calling CPU holds it. Says
+    /// whether it does. One queue of each card can wait.
     #[inline]
-    pub fn waits(self) -> bool {
+    pub fn waits(self, queue: usize) -> bool {
         let doorbells = &percpu::this().doorbells;
-        let is_held = doorbells.held.load(Ordering::Relaxed);
-        if is_held {
+        if !doorbells.held.load(Ordering::Relaxed) {
+            return false;
+        }
+        let (own, waiting) = (queue as u16 + 1, &doorbells.queues[self.0 as usize]);
+        // An interrupt may come in between, and send as well.
+        let took = waiting.compare_exchange(0, own, Ordering::Relaxed, Ordering::Relaxed);
+        let waits = took.map_or_else(|other| other == own, |_| true);
+        if waits {
             doorbells.waiting.fetch_or(1 << self.0, Ordering::Relaxed);
         }
-        is_held
+        waits
     }
 }

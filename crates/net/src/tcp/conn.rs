@@ -487,6 +487,11 @@ impl Connection {
         self.snd_end.since(self.snd_una)
     }
 
+    /// Whether the peer has yet to acknowledge something that was sent.
+    pub fn is_under_way(&self) -> bool {
+        self.snd_una != self.snd_max
+    }
+
     /// Bytes written and never sent.
     pub fn unsent(&self) -> usize {
         self.snd_end.since(self.snd_max)

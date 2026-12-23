@@ -312,9 +312,9 @@ pub trait Device: Send + Sync {
     /// Visits the byte limit of a hardware transmit ring under the ring's lock.
     fn byte_limit(&self, _index: usize, _visit: &mut dyn FnMut(&mut queue::ByteLimit)) {}
 
-    /// Tells the device of the frames of the calling CPU that it was not told
-    /// of, as their sender held its [`doorbell`].
-    fn ring(&self) {}
+    /// Tells the device of the frames on transmit ring `queue` that it was not
+    /// told of, as their sender held its [`doorbell`].
+    fn ring(&self, _queue: usize) {}
 
     /// Negotiated megabits per second and full duplex when known.
     fn speed_duplex(&self) -> Option<(u32, bool)> {
