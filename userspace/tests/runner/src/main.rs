@@ -12,6 +12,7 @@
 //! it has itself.
 
 mod hang;
+mod left;
 
 use std::env;
 use std::ffi::{c_char, c_int, c_ulong, c_void, CStr, OsStr, OsString};
@@ -48,6 +49,7 @@ const P_ALL: c_int = 0;
 const WNOHANG: c_int = 1;
 const WEXITED: c_int = 4;
 const WNOWAIT: c_int = 0x0100_0000;
+const SIGKILL: c_int = 9;
 
 /// The head of `struct ifreq`: the interface name and `ifr_flags`, padded to
 /// the 40 bytes the kernel copies.
@@ -63,6 +65,7 @@ const _: () = assert!(size_of::<IfReq>() == 40);
 extern "C" {
     fn waitid(kind: c_int, id: c_int, info: *mut c_void, options: c_int) -> c_int;
     fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+    fn kill(pid: c_int, signal: c_int) -> c_int;
     fn mount(
         source: *const c_char,
         target: *const c_char,
@@ -441,6 +444,9 @@ fn wait(mut child: Child, limit: Duration) -> (End, String) {
                 note(&mut seen, start, away, child.id());
                 let _ = child.kill();
                 let _ = child.wait();
+                if !left::end() {
+                    seen += "what the test started goes on after it\n";
+                }
                 break End::TimedOut(limit);
             }
             Ok(None) => {
