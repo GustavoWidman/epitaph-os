@@ -52,15 +52,11 @@ pub fn is_controlling(terminal: &Arc<Terminal>) -> bool {
     controlling().is_some_and(|own| Arc::ptr_eq(&own, terminal))
 }
 
-/// Has `publish` put `child` in the process table, in the group and the
-/// session of `parent` and with its controlling terminal. Whoever takes that
-/// from the session either has taken it from `parent` or finds `child`.
+/// Has `publish` put `child` in the process table, with the controlling
+/// terminal of `parent`. Whoever takes that from the session either has taken
+/// it from `parent` or finds `child`.
 pub fn inherit(parent: &Process, child: &Process, publish: impl FnOnce()) {
     let _relations = RELATIONS.lock();
-    let group = parent.group();
-    if child.group() != group {
-        child.set_group(group);
-    }
     let terminal = parent.controlling.lock().terminal.clone();
     child.controlling.lock().terminal = terminal;
     publish();

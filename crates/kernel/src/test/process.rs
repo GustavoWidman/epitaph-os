@@ -46,6 +46,7 @@ pub(super) const TESTS: &[Test] = &[
     ("signal_between_looks", signal_between_looks),
     ("setpgid_meets_setsid", setpgid_meets_setsid),
     ("setpgid_meets_last_member", setpgid_meets_last_member),
+    ("setpgid_meets_fork", setpgid_meets_fork),
 ];
 
 /// Ids start over past the highest and skip every one still in use, given
@@ -650,4 +651,40 @@ fn setpgid_meets_last_member() -> TestResult {
     child.end();
     family.parent.end();
     check(was_in == is_in, "a process entered a group that was gone")
+}
+
+/// Once a process is in another group, it has no child on its way into the
+/// one it left: such a child is there already, or comes to the new one.
+fn setpgid_meets_fork() -> TestResult {
+    if percpu::online().len() < 2 {
+        return Ok(());
+    }
+    let family = Family::new()?;
+    let maker = family.child()?;
+    let child = Lone::new(&family.gone, || {})?;
+    let pid = maker.process.pid();
+    let (parent, process, task) = (
+        maker.task.clone(),
+        child.process.clone(),
+        child.task.clone(),
+    );
+    let mut was_there = false;
+    let result = in_between(
+        move || fork(&parent, &process, &task),
+        || {
+            group::enter(&maker.process, &maker.process, Some(pid))
+                .map_err(|_| "a process leads no group")?;
+            was_there = process::find(child.process.pid()).is_some();
+            Ok(())
+        },
+    );
+    let came_along = child.process.group().pgid == pid;
+    child.end();
+    maker.end();
+    family.parent.end();
+    result?;
+    check(
+        was_there || came_along,
+        "a child came to a group that its parent had left",
+    )
 }

@@ -74,7 +74,7 @@ impl Process {
     }
 
     /// The caller holds [`PROCESSES`].
-    pub fn set_group(&self, group: Group) {
+    pub(super) fn set_group(&self, group: Group) {
         let mut current = self.group.lock();
         let old = core::mem::replace(&mut *current, group);
         if self.holds_numbers.load(Ordering::Relaxed) {

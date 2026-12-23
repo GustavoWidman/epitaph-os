@@ -774,10 +774,17 @@ impl Process {
     }
 
     /// [`Process::publish`] for one that `maker` made, which
-    /// [`signal::Making`] keeps signals for up to here.
+    /// [`signal::Making`] keeps signals for up to here. It comes in the group
+    /// and the session that its maker is in by then.
     fn publish_made_by(self: &Arc<Self>, maker: &Thread) {
         job::inherit(maker.process(), self, || {
             let mut processes = PROCESSES.lock();
+            let group = maker.process().group();
+            #[cfg(feature = "ktest")]
+            group::pause::seen();
+            if self.group() != group {
+                self.set_group(group);
+            }
             processes.insert(self.pid, Arc::downgrade(self));
             maker.process().pending.lock().published(maker.tid());
         });
