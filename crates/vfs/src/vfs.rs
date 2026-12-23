@@ -12,6 +12,7 @@ use landlock::Fs;
 use crate::confine::{making, removing, Move};
 use crate::directories::{in_turn, Held, Wait};
 use crate::file::{AccessMode, DeviceUse, OpenFile, SpecialFiles};
+use crate::flags::settle_names;
 use crate::inode::same_inode;
 use crate::inotify;
 use crate::mount::{cover, Mount, MountFlags, Mounted};
@@ -743,9 +744,9 @@ impl Vfs {
             NodeKind::Directory => WatchMask::IN_ISDIR,
             _ => WatchMask::empty(),
         };
-        let _changing = dir.start_change()?;
+        let changing = dir.start_change()?;
         // Nobody moves the file before it has its dentry.
-        let _entries = dir.dentry.keep_entries()?;
+        let entries = dir.dentry.keep_entries()?;
         takes_names(dir)?;
         let Created { inode, view } = match open {
             Some(flags) => dir.inode().create_open(name, node, flags)?,
@@ -756,6 +757,9 @@ impl Vfs {
         };
         let dentry = dir.dentry.instantiate(name, inode);
         inotify::entry(&**dir.inode(), WatchMask::IN_CREATE | is_dir, name);
+        drop(entries);
+        drop(changing);
+        settle_names(&[dir])?;
         Ok(Found {
             path: Path {
                 mount: dir.mount.clone(),
@@ -882,6 +886,12 @@ impl Vfs {
         if old.has_flag(crate::flags::PROTECTED) {
             return Err(Errno::EPERM);
         }
+        self.link(caller, &old, &dir, &name)?;
+        settle_names(&[&dir])
+    }
+
+    /// Gives `old` the name `name` in `dir`.
+    fn link(&self, caller: &Caller, old: &Path, dir: &Path, name: &[u8]) -> Result<()> {
         let _changing = dir.start_change()?;
         // What fails here fails again below, in the order errors have.
         if !old.is_dir()
@@ -891,7 +901,7 @@ impl Vfs {
         {
             old.inode().ready_change(Change::Names)?;
         }
-        let _held = Held::of_paths(&dir, &dir, false)?;
+        let _held = Held::of_paths(dir, dir, false)?;
         // A link to a directory is none, and the root of a mount is one.
         if let Some(dentry) = old.dentry.parent() {
             let from = Path {
@@ -899,23 +909,23 @@ impl Vfs {
                 dentry,
             };
             Move {
-                file: &old,
+                file: old,
                 from: &from,
-                to: &dir,
+                to: dir,
                 replaced: None,
                 rename: None,
             }
             .check(caller.cred)?;
         }
-        may_create(caller.cred, &dir)?;
+        may_create(caller.cred, dir)?;
         if old.is_dir() || old.metadata().lacks_owner() {
             return Err(Errno::EPERM);
         }
-        takes_names(&dir)?;
-        dir.inode().link(&name, old.inode())?;
-        dir.dentry.instantiate(&name, old.inode().clone());
+        takes_names(dir)?;
+        dir.inode().link(name, old.inode())?;
+        dir.dentry.instantiate(name, old.inode().clone());
         inotify::inode(&**old.inode(), WatchMask::IN_ATTRIB);
-        inotify::entry(&**dir.inode(), WatchMask::IN_CREATE, &name);
+        inotify::entry(&**dir.inode(), WatchMask::IN_CREATE, name);
         Ok(())
     }
 
@@ -986,7 +996,7 @@ impl Vfs {
         if let Some(covered) = covered {
             self.mounts.unmount_from(&covered);
         }
-        Ok(())
+        settle_names(&[&parent.dir])
     }
 
     /// Write and search permission on `dir`, and the sticky-bit rule.
@@ -1192,7 +1202,10 @@ impl Vfs {
         if let Some(replaced) = replaced {
             self.mounts.unmount_from(&replaced);
         }
-        Ok(())
+        match Arc::ptr_eq(&old.dir.dentry, &new.dir.dentry) {
+            true => settle_names(&[&old.dir]),
+            false => settle_names(&[&old.dir, &new.dir]),
+        }
     }
 }
 

@@ -433,6 +433,6 @@ impl Path {
                 .set_acl(kind, acl.map(Arc::new), keeps_group_id)?;
         }
         self.tell(WatchMask::IN_ATTRIB);
-        Ok(())
+        self.settle()
     }
 }

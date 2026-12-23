@@ -1137,6 +1137,13 @@ pub trait Inode: Any + Send + Sync {
         Ok(())
     }
 
+    /// Whether the file is synchronous, by itself or with its whole
+    /// filesystem: those of [`flags::SYNCHRONOUS`](crate::flags::SYNCHRONOUS)
+    /// that hold. Every write asks.
+    fn synchrony(&self) -> u32 {
+        0
+    }
+
     /// Makes the file's data and metadata durable. With `datasync`, only
     /// the metadata needed to read the data back, as `fdatasync` asks.
     /// Fails if data was lost that `told` has not heard of, whoever wrote

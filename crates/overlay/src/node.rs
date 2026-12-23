@@ -844,6 +844,14 @@ impl Inode for Node {
         upper.map(|upper| upper.inode.told()).unwrap_or_default()
     }
 
+    /// As the file above, which is the one that changes.
+    fn synchrony(&self) -> u32 {
+        match &self.body.read().upper {
+            Some(upper) if self.shared.syncs() => upper.inode.synchrony(),
+            _ => 0,
+        }
+    }
+
     fn fsync_told(&self, datasync: bool, told: &Told) -> Result<()> {
         self.shared.as_mounter(|| {
             match &self.body().upper {
