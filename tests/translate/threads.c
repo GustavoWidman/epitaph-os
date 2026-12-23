@@ -20,10 +20,12 @@ extern long syscall(long, ...);
 extern void _exit(int);
 #ifdef __x86_64__
 #define NR_EXIT 60
+#define NR_CAPSET 126
 #define NR_GETTID 186
 #define NR_SET_TID_ADDRESS 218
 #else
 #define NR_EXIT 93
+#define NR_CAPSET 91
 #define NR_GETTID 178
 #define NR_SET_TID_ADDRESS 96
 #endif
@@ -69,12 +71,19 @@ static int filter(void) {
     struct { unsigned short length; void *filter; } program = {1, &allow};
     return prctl(38, 1L, 0L, 0L, 0L) || prctl(22, 2L, &program);
 }
+// Gives up every capability.
+static int drop(void) {
+    unsigned header[2] = {0x20080522, 0}, sets[6] = {0};
+    return (int)syscall(NR_CAPSET, header, sets);
+}
 static int depart(char how) {
     switch (how) {
     case 'u': return setfsuid(1000) != 0;
     case 'g': return setfsgid(1000) != 0;
     case 'e': return setresgid((unsigned)-1, 1000, (unsigned)-1);
     case 'c': return chroot("/");
+    case 'p': return prctl(4, 0L, 0L, 0L, 0L); // PR_SET_DUMPABLE
+    case 'k': return drop();
     case 'n': return unshare(0x20000); // CLONE_NEWNS
     case 's': return filter();
     }

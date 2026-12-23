@@ -147,7 +147,7 @@ pub struct Archive {
 
 impl Archive {
     pub fn open(path: &[u8], features: Features) -> Option<Self> {
-        let uid = file::euid()?;
+        let uid = file::euid().filter(|&uid| file::ordinary(uid))?;
         let path = file::absolute(path)?;
         let dir = Directory::open(&path, uid)?;
         // SAFETY: the linker script names the descriptor of the allocated

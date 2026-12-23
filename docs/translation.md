@@ -339,10 +339,22 @@ file of translations either.
 Because cached files supply native machine code, the directory must be dedicated
 to one user and never writable by a sandboxed or less-trusted process that
 shares it with a trusted process. The file checksum detects damage only and does
-not authenticate the writer. The runtime enforces the following trust policy:
+not authenticate the writer. Whoever runs as the user can put machine code
+there that the user's other programs run, as with their shell's startup files.
+So no program with more rights than that may read it. Groups are an exception,
+as they are not compared: a process with one more group than others of its user,
+as after `newgrp` or in a session from after the user joined one, runs what they
+wrote. The runtime enforces the following trust policy:
 
 - Caching is disabled with no filesystem I/O when `AT_SECURE` (auxiliary vector
-  type 23) is nonzero, or when the real and effective user or group IDs differ.
+  type 23) is nonzero, as after a set-user-ID program or one with file
+  capabilities, or when the real and effective user or group IDs differ.
+- It is disabled as well for a process that has a capability without being root,
+  such as an ambient one that a service manager gave it, which sets no
+  `AT_SECURE`, and for one that `PR_GET_DUMPABLE` says is not dumpable, such as
+  a program that its user may run but not read. The first may do more than the
+  other processes of the user, and those may not see the memory of the second.
+  All processes of root count as one user, whatever capabilities they have.
 - The directory is resolved to an absolute path before guest entry and opened
   with `openat2` (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, `RESOLVE_NO_SYMLINKS`),
   rejecting a symlink in any path component. It must be a directory owned by the
@@ -367,12 +379,16 @@ not authenticate the writer. The runtime enforces the following trust policy:
 - Nothing is read or written if the effective UID differs from the one at the
   start.
 - Files are neither read nor written for the rest of a process that changes who
-  it is, what it may do or where its paths lead: after a successful call that
-  sets a user, group, `fsuid` or `fsgid`, after `seccomp`,
-  `landlock_restrict_self`, `chroot`, `pivot_root`, `unshare` and `setns`, in a
+  it is, what it may do, who may look into it or where its paths lead: after a
+  successful call that sets a user, group, `fsuid` or `fsgid`, after `capset`,
+  `PR_SET_DUMPABLE`, `seccomp`, `landlock_restrict_self`, `chroot`,
+  `pivot_root`, `unshare` and `setns`, in a
   child with a namespace of its own, and in both processes after a `clone` that
   shares descriptors or the root without the memory. The kernel would refuse
-  the runtime's own calls in a process with a filter, with `EPERM`.
+  the runtime's own calls in a process with a filter, with `EPERM`, also in one
+  that had the filter before it started. `PR_SET_NO_NEW_PRIVS` changes nothing
+  by itself. A set-user-ID program that starts after it has the rights of its
+  caller and shares their translations.
 
 The [archive](../userspace/translator/src/archive.rs) indexes the records of
 each file in memory. The header identifies the linker build ID, format, guest

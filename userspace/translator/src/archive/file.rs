@@ -39,6 +39,35 @@ pub fn euid() -> Option<u32> {
         .ok()
 }
 
+/// Whether the process has no more rights than any other of its user, all of
+/// which can write to the directory. One that has a capability does, and so
+/// does one whose memory the others may not see.
+pub fn ordinary(uid: u32) -> bool {
+    const PR_GET_DUMPABLE: u64 = 3;
+    const VERSION_3: u32 = 0x2008_0522;
+    let mut header = [VERSION_3, 0];
+    // The effective, permitted and inheritable ones, in two halves.
+    let mut sets = [[u32::MAX; 3]; 2];
+    let args = [
+        header.as_mut_ptr() as u64,
+        sets.as_mut_ptr() as u64,
+        0,
+        0,
+        0,
+        0,
+    ];
+    // SAFETY: prctl takes no pointers here. capget may write to both arrays,
+    // which have the size that this version has.
+    let (dumpable, known) = unsafe {
+        (
+            call(number(Sysno::prctl), [PR_GET_DUMPABLE, 0, 0, 0, 0, 0]),
+            call(number(Sysno::capget), args),
+        )
+    };
+    let capable = sets.iter().any(|[_, permitted, _]| *permitted != 0);
+    dumpable == Ok(1) && known.is_ok() && (uid == 0 || !capable)
+}
+
 /// Seconds since 1970, by the clock that file times come from.
 fn now() -> Option<i64> {
     let mut time = [0i64; 2];
