@@ -1,4 +1,5 @@
-//! Routes that go or change because an interface or an address did.
+//! Routes that go or change because an interface, an address or a nexthop
+//! object did.
 //!
 //! They may be as many as a program cared to add, so they do not go at once.
 //! A [`Sweep`] counts from the moment it begins: whoever looks for a route or
@@ -8,13 +9,14 @@
 //! a time.
 
 use alloc::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
     vec::Vec,
 };
 use core::net::IpAddr;
 
 use super::{Flow, Found, Hop, Prefix, Route, Table, Tables};
+use crate::nexthop::Leads;
 
 /// What goes from the routes.
 #[derive(Clone)]
@@ -26,11 +28,28 @@ pub enum Sweep {
         /// interface.
         is_quiet: bool,
     },
-    /// Interface `oif`, from the routes of a family with several hops. The
-    /// last hop stays.
+    /// Interface `oif`, from the routes of a family with several hops of
+    /// their own. The last hop stays.
     Hops { oif: u32, v6: bool },
     /// Addresses, as the sources that IPv6 routes prefer.
     Sources(Arc<BTreeSet<IpAddr>>),
+    /// The nexthop objects in `leads`. The routes that name one lead where it
+    /// does, or go if it did. One that drops packets has them show as on
+    /// interface `loopback`.
+    Nexthops {
+        leads: Arc<BTreeMap<u32, Option<Leads>>>,
+        loopback: u32,
+        /// Those that change are told of. Of those that go, Linux tells for
+        /// IPv6 alone.
+        is_told: bool,
+    },
+}
+
+/// What is told of a route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum News {
+    Gone(Route),
+    Changed(Route),
 }
 
 /// What becomes of a route.
@@ -38,7 +57,8 @@ enum Fate {
     Stays,
     /// It goes, and nobody hears of it if that is `true`.
     Goes(bool),
-    Becomes(Route),
+    /// It changes, and is told of if that is `true`.
+    Becomes(Route, bool),
 }
 
 impl Sweep {
@@ -46,21 +66,37 @@ impl Sweep {
         let v6 = route.dst.addr.is_ipv6();
         match self {
             Sweep::Routes { takes, is_quiet } if takes(route) => Fate::Goes(*is_quiet && !v6),
-            Sweep::Hops { oif, v6: family } if *family == v6 && !route.several().is_empty() => {
+            Sweep::Hops { oif, v6: family }
+                if *family == v6 && !route.several().is_empty() && route.nexthop() == 0 =>
+            {
                 let kept: Vec<Hop> = route.hops().filter(|hop| hop.oif != *oif).collect();
                 if kept.is_empty() || kept.len() == route.several().len() {
                     return Fate::Stays;
                 }
                 let mut route = route.clone();
                 route.set_hops(&kept);
-                Fate::Becomes(route)
+                Fate::Becomes(route, false)
             }
             Sweep::Sources(lost) if v6 && route.prefsrc.is_some_and(|it| lost.contains(&it)) => {
-                Fate::Becomes(Route {
+                let route = Route {
                     prefsrc: None,
                     ..route.clone()
-                })
+                };
+                Fate::Becomes(route, false)
             }
+            Sweep::Nexthops {
+                leads,
+                loopback,
+                is_told,
+            } => match leads.get(&route.nexthop()) {
+                None => Fate::Stays,
+                Some(None) => Fate::Goes(!v6),
+                Some(Some(leads)) => {
+                    let mut route = route.clone();
+                    route.follow(route.nexthop(), leads, *loopback);
+                    Fate::Becomes(route, *is_told)
+                }
+            },
             _ => Fate::Stays,
         }
     }
@@ -91,13 +127,16 @@ impl Leaving {
                 continue;
             }
             let route = match &fate {
-                Fate::Becomes(route) => route,
+                Fate::Becomes(route, _) => route,
                 _ => route,
             };
             match pending.sweep.fate(route) {
                 Fate::Stays => {}
                 Fate::Goes(is_quiet) => return Fate::Goes(is_quiet),
-                becomes => fate = becomes,
+                Fate::Becomes(route, is_told) => {
+                    let was_told = matches!(fate, Fate::Becomes(_, true));
+                    fate = Fate::Becomes(route, is_told || was_told);
+                }
             }
         }
         fate
@@ -113,14 +152,27 @@ impl Leaving {
         match self.fate(route) {
             Fate::Stays => visit(route),
             Fate::Goes(_) => true,
-            Fate::Becomes(route) => visit(&route),
+            Fate::Becomes(route, _) => visit(&route),
         }
+    }
+
+    /// Where the nexthop object that `route` names leads, if one of the
+    /// sweeps changes that.
+    fn leads(&self, route: &Route) -> Option<&Leads> {
+        let place = (route.table, route.dst);
+        let mut pending = self.pending.iter().rev();
+        pending.find_map(|pending| match &pending.sweep {
+            Sweep::Nexthops { leads, .. } if !pending.done.contains(&place) => {
+                leads.get(&route.nexthop())?.as_ref()
+            }
+            _ => None,
+        })
     }
 
     /// The way of `flow` over `route`.
     #[cold]
     pub(super) fn way<'a>(
-        &self,
+        &'a self,
         route: &'a Route,
         flow: &Flow,
         usable: impl Fn(u32) -> bool,
@@ -128,9 +180,14 @@ impl Leaving {
         let (hop, source) = match self.fate(route) {
             Fate::Stays => (route.choose(flow, usable)?, route.prefsrc),
             Fate::Goes(_) => return None,
-            Fate::Becomes(route) => (route.choose(flow, usable)?, route.prefsrc),
+            Fate::Becomes(route, _) => (route.choose(flow, usable)?, route.prefsrc),
         };
-        Some(Found { route, hop, source })
+        Some(Found {
+            route,
+            hop,
+            source,
+            leads: self.leads(route),
+        })
     }
 }
 
@@ -145,6 +202,10 @@ pub struct Budget {
 impl Tables {
     /// Begins `sweep`, behind those that are not over.
     pub fn sweep(&mut self, sweep: Sweep) {
+        if let Sweep::Nexthops { leads, .. } = &sweep {
+            let several = |leads: &Leads| matches!(leads, Leads::Hops(hops) if hops.len() > 1);
+            self.particular |= leads.values().flatten().any(several);
+        }
         let done = BTreeSet::new();
         let leaving = self.leaving.get_or_insert_default();
         let pending = &mut Arc::make_mut(leaving).pending;
@@ -156,9 +217,9 @@ impl Tables {
     }
 
     /// Goes on with the first sweep that is not over, behind the destination
-    /// it came to, as far as `budget` lets it. Gives `gone` each route that
-    /// goes and is heard of. Returns whether the sweep is over.
-    pub fn go_on(&mut self, budget: &mut Budget, mut gone: impl FnMut(Route)) -> bool {
+    /// it came to, as far as `budget` lets it. Gives `tell` what is told of the
+    /// routes. Returns whether the sweep is over.
+    pub fn go_on(&mut self, budget: &mut Budget, mut tell: impl FnMut(News)) -> bool {
         let Some(leaving) = &self.leaving else {
             return true;
         };
@@ -176,7 +237,7 @@ impl Tables {
             let changes = routes.iter().filter(|route| !stays(route)).count();
             if changes > 0 && !done.contains(&place) {
                 budget.changes = budget.changes.saturating_sub(changes);
-                self.settle_with(place, |route| sweep.fate(route), &mut gone);
+                self.settle_with(place, |route| sweep.fate(route), &mut tell);
             }
             last = Some(place);
             true
@@ -196,13 +257,13 @@ impl Tables {
 
     /// Finishes the sweeps for the routes to `dst` in table `id`, which are
     /// about to change: what comes there from now on stays, whatever the sweeps
-    /// take. Gives `gone` each route that goes and is heard of.
-    pub fn settle(&mut self, id: u32, dst: Prefix, gone: impl FnMut(Route)) {
+    /// take. Gives `tell` what is told of the routes.
+    pub fn settle(&mut self, id: u32, dst: Prefix, tell: impl FnMut(News)) {
         let Some(leaving) = self.leaving.clone() else {
             return;
         };
         if !self.at(id, dst).is_empty() {
-            self.settle_with((id, dst), |route| leaving.fate(route), gone);
+            self.settle_with((id, dst), |route| leaving.fate(route), tell);
             self.forget_empty_tables();
         }
         let leaving = self.leaving.as_mut().expect("they are not over");
@@ -215,19 +276,22 @@ impl Tables {
         &mut self,
         (id, dst): (u32, Prefix),
         fate: impl Fn(&Route) -> Fate,
-        mut gone: impl FnMut(Route),
+        mut tell: impl FnMut(News),
     ) {
         self.edit(id, dst, |list| {
             list.retain_mut(|route| match fate(route) {
                 Fate::Stays => true,
                 Fate::Goes(is_quiet) => {
                     if !is_quiet {
-                        gone(route.clone());
+                        tell(News::Gone(route.clone()));
                     }
                     false
                 }
-                Fate::Becomes(changed) => {
+                Fate::Becomes(changed, is_told) => {
                     *route = changed;
+                    if is_told {
+                        tell(News::Changed(route.clone()));
+                    }
                     true
                 }
             });
@@ -260,8 +324,11 @@ fn lists(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::route::{scope, table, Insert, Kind};
-    use core::net::{Ipv4Addr, Ipv6Addr};
+    use crate::route::{scope, table, Insert, Kind, NoRoute};
+    use core::{
+        fmt::Debug,
+        net::{Ipv4Addr, Ipv6Addr},
+    };
 
     const TABLES: [u32; 3] = [100, table::MAIN, table::LOCAL];
 
@@ -306,12 +373,28 @@ mod tests {
                 })
                 .collect();
             route.set_hops(&hops);
+            if self.below(3) == 0 {
+                route.follow(1 + self.below(4), &self.leads(v6), 1);
+            }
             route
+        }
+
+        fn leads(&mut self, v6: bool) -> Leads {
+            let hop = |numbers: &mut Numbers| Hop {
+                gateway: Some(numbers.address(v6)),
+                oif: 1 + numbers.below(4),
+                onlink: false,
+                weight: 1,
+            };
+            match self.below(4) {
+                0 => Leads::Blackhole,
+                count => Leads::Hops((0..count).map(|_| hop(self)).collect()),
+            }
         }
 
         fn sweep(&mut self) -> Sweep {
             let oif = 1 + self.below(4);
-            match self.below(3) {
+            match self.below(4) {
                 0 => Sweep::Routes {
                     takes: Arc::new(move |route| route.oif == oif),
                     is_quiet: self.below(2) == 1,
@@ -320,6 +403,19 @@ mod tests {
                     oif,
                     v6: self.below(2) == 1,
                 },
+                2 => {
+                    let v6 = self.below(2) == 1;
+                    let ids = [1 + self.below(4), 1 + self.below(4)];
+                    let leads = ids.map(|id| {
+                        let stays = self.below(3) > 0;
+                        (id, stays.then(|| self.leads(v6)))
+                    });
+                    Sweep::Nexthops {
+                        leads: Arc::new(leads.into()),
+                        loopback: 1,
+                        is_told: self.below(2) == 1,
+                    }
+                }
                 _ => {
                     let lost = (0..200).map(|_| self.address(true));
                     Sweep::Sources(Arc::new(lost.collect()))
@@ -341,10 +437,17 @@ mod tests {
         all
     }
 
-    /// Where a packet goes, without what of the route nobody asks for.
-    fn way(tables: &Tables, flow: &Flow) -> Option<(Prefix, Hop, Option<IpAddr>)> {
-        let found = tables.lookup(flow, |_| true).ok()?;
-        Some((found.route.dst, found.hop, found.source))
+    /// Where a packet goes, without what of the route nobody asks for, and
+    /// which interfaces the route passes if it names a nexthop object.
+    #[allow(clippy::type_complexity)]
+    fn way(
+        tables: &Tables,
+        flow: &Flow,
+    ) -> Result<(Prefix, Hop, Option<IpAddr>, [bool; 5]), NoRoute> {
+        let found = tables.lookup(flow, |_| true)?;
+        let named = found.route.nexthop() != 0;
+        let passes = [0, 1, 2, 3, 4].map(|oif| named && found.passes(oif));
+        Ok((found.route.dst, found.hop, found.source, passes))
     }
 
     fn agree(one: &Tables, other: &Tables, numbers: &mut Numbers) {
@@ -388,7 +491,7 @@ mod tests {
                     looks: usize::MAX,
                     changes: usize::MAX,
                 };
-                assert!(end.go_on(&mut budget, |route| wanted.push(route)));
+                assert!(end.go_on(&mut budget, |news| wanted.push(news)));
                 assert!(!end.is_sweeping());
             }
             let mut steps = 0;
@@ -396,25 +499,39 @@ mod tests {
                 agree(&tables, &end, &mut numbers);
                 if numbers.below(3) == 0 {
                     let route = numbers.route();
-                    tables.settle(route.table, route.dst, |route| told.push(route));
+                    tables.settle(route.table, route.dst, |news| told.push(news));
                     let added = tables.insert(route.clone(), Insert::APPEND);
                     assert_eq!(added, end.insert(route, Insert::APPEND));
                     agree(&tables, &end, &mut numbers);
                 }
                 let (looks, changes) = (1 + numbers.below(60) as usize, 9);
                 let mut budget = Budget { looks, changes };
-                left -= u32::from(tables.go_on(&mut budget, |route| told.push(route)));
+                left -= u32::from(tables.go_on(&mut budget, |news| told.push(news)));
                 steps += 1;
             }
             assert_eq!(left, 0);
             assert!(steps > 5);
             agree(&tables, &end, &mut numbers);
-            let key = |route: &Route| (route.table, route.dst, route.metric, route.oif);
-            told.sort_by_key(key);
-            wanted.sort_by_key(key);
-            let told = told.iter().map(key);
-            assert!(told.eq(wanted.iter().map(key)), "seed {seed}");
+            assert_eq!(heard(&told), heard(&wanted), "seed {seed}");
         }
+    }
+
+    /// The routes that `told` says are gone, and those it says only changed.
+    /// How often one did depends on how many sweeps it saw at once.
+    fn heard(told: &[News]) -> (Vec<impl Ord + Debug>, BTreeSet<impl Ord + Debug>) {
+        let key = |route: &Route| (route.table, route.dst, route.metric, route.nexthop());
+        let (mut gone, mut changed) = (Vec::new(), BTreeSet::new());
+        for news in told {
+            match news {
+                News::Gone(route) => gone.push(key(route)),
+                News::Changed(route) => {
+                    changed.insert(key(route));
+                }
+            }
+        }
+        gone.sort();
+        changed.retain(|route| gone.binary_search(route).is_err());
+        (gone, changed)
     }
 
     /// A step goes on where the last ended, however many routes stay.

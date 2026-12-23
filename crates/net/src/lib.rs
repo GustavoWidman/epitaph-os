@@ -40,6 +40,7 @@ pub mod ip;
 pub mod multicast;
 pub mod neighbor;
 pub mod netlink;
+pub mod nexthop;
 pub mod pile;
 pub mod ports;
 pub mod route;

@@ -9,6 +9,7 @@ use net::{
         flags as nlm, kind, next_hops, rta, AttributeWriter, Attributes, Header, Message,
         RouteBody, Writer,
     },
+    nexthop::Leads,
     route::{
         protocol, rtax, scope, table, Flow, Hop, Insert, Kind, Metrics, Prefix, Route, Selector,
     },
@@ -102,7 +103,10 @@ pub(super) fn message(writer: &mut Writer, header: Header, config: &Config, rout
         table: table_byte(route.table),
         protocol: route.protocol,
         scope: if v6 { scope::UNIVERSE } else { route.scope },
-        kind: route.kind.rtm(),
+        kind: match route.is_blackhole() {
+            true => Kind::Blackhole.rtm(),
+            false => route.kind.rtm(),
+        },
         flags: if several.is_empty() {
             hop_flags(config, &route.first_hop())
         } else {
@@ -123,6 +127,9 @@ pub(super) fn message(writer: &mut Writer, header: Header, config: &Config, rout
             out.ip(rta::PREFSRC, source);
         }
         metrics(out, route.metrics());
+        if route.nexthop() != 0 {
+            out.u32(rta::NH_ID, route.nexthop());
+        }
         if several.is_empty() {
             gateway(out, v6, route.gateway);
             if route.oif != 0 {
@@ -265,6 +272,8 @@ struct Request {
     first: (Option<IpAddr>, Option<u32>),
     /// The request has a list of hops.
     of_hops: bool,
+    /// The nexthop object it names in place of hops, zero for none.
+    nexthop: u32,
     prefsrc: Option<IpAddr>,
     metric: u32,
     metrics: Metrics,
@@ -333,8 +342,11 @@ impl Request {
         let (body, attributes) = parse::<RouteBody>(message)?;
         let v6 = is_v6(body.family)?;
         unsupported(&attributes, &[rta::ENCAP])?;
-        if attributes.u32(rta::NH_ID)?.is_some_and(|id| id != 0) {
-            return refuse(Errno::EINVAL, "Nexthop id does not exist");
+        let nexthop = attributes.u32(rta::NH_ID)?.unwrap_or(0);
+        let hop = [rta::OIF, rta::GATEWAY, rta::VIA, rta::MULTIPATH];
+        if nexthop != 0 && hop.iter().any(|&kind| attributes.get(kind).is_some()) {
+            let why = "Nexthop specification and nexthop id are mutually exclusive";
+            return refuse(Errno::EINVAL, why);
         }
         if body.src_len != 0 {
             let why = "Specifying source address requires IPV6_SUBTREES to be enabled";
@@ -414,6 +426,7 @@ impl Request {
             first,
             of_hops: attributes.get(rta::MULTIPATH).is_some(),
             hops,
+            nexthop,
             prefsrc: prefsrc.filter(|source| !source.is_unspecified()),
             metric: attributes.u32(rta::PRIORITY)?.unwrap_or(0),
             metrics: parse_metrics(&attributes)?,
@@ -469,6 +482,13 @@ impl Request {
                 let why = "Route with no device can not have nexthop device or gateway specified";
                 return refuse(Errno::EINVAL, why);
             }
+            if self.nexthop != 0 {
+                leads(config, self.nexthop)?;
+            }
+        } else if self.nexthop != 0 {
+            let leads = leads(config, self.nexthop)?;
+            super::nexthop::suits(config, self.nexthop, self.v6, route.scope)?;
+            route.follow(self.nexthop, leads, LOOPBACK);
         } else {
             if self.v6 && self.of_hops && self.hops.iter().any(|hop| hop.gateway.is_none()) {
                 let why = "Device only routes can not be added for IPv6 using the multipath API.";
@@ -515,8 +535,16 @@ impl Request {
     }
 }
 
+/// Where nexthop object `id` leads a route.
+fn leads(config: &Config, id: u32) -> Result<&Leads> {
+    match config.nexthops.leads(id) {
+        Some(leads) => Ok(leads),
+        None => refuse(Errno::EINVAL, "Nexthop id does not exist"),
+    }
+}
+
 /// `fib_check_nh`.
-fn check_v4(config: &Config, table: u32, scope: u8, hop: &mut Hop) -> Result<()> {
+pub(super) fn check_v4(config: &Config, table: u32, scope: u8, hop: &mut Hop) -> Result<()> {
     if scope == scope::HOST {
         if hop.gateway.is_some() {
             let why = "Route with host scope can not have a gateway";
@@ -552,7 +580,7 @@ fn check_v4(config: &Config, table: u32, scope: u8, hop: &mut Hop) -> Result<()>
 }
 
 /// `fib6_nh_init`.
-fn check_v6(config: &Config, table: u32, hop: &mut Hop) -> Result<()> {
+pub(super) fn check_v6(config: &Config, table: u32, hop: &mut Hop) -> Result<()> {
     if let Some(gateway) = hop.gateway {
         // Every link may have the same link-local address, and has all of
         // them whatever the routes say.
@@ -627,6 +655,7 @@ pub(super) fn delete(net: &Net, message: &Message, origin: Origin) -> Result<()>
     let body = request.body;
     let mut selector = Selector::new(request.table, request.dst);
     selector.tos = body.tos;
+    selector.nexthop = (request.nexthop != 0).then_some(request.nexthop);
     let mut each: &[Hop] = &request.hops[1..];
     if !request.v6 && !each.is_empty() {
         selector.hops = request.hops.clone();
@@ -653,6 +682,9 @@ pub(super) fn delete(net: &Net, message: &Message, origin: Origin) -> Result<()>
     // Linux goes on after a hop that is not there, and says so in the end.
     let mut last = Ok(());
     net.change_from(Some(origin), |draft| {
+        if request.nexthop != 0 {
+            leads(draft.config(), request.nexthop)?;
+        }
         let boot = [table::LOCAL, table::MAIN, table::DEFAULT].contains(&table);
         if !boot && !draft.config().routes.has_table(table) {
             return refuse(Errno::ESRCH, "FIB table does not exist");
