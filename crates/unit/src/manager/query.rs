@@ -97,6 +97,12 @@ impl<F: Files> Manager<F> {
 
     /// The fields that its journal entries have besides, each as `NAME=value`.
     /// They stay as they were when it started.
+    /// The least important priority that `LogLevelMax=` lets the unit log.
+    pub fn log_level_max(&self, unit: UnitId) -> u8 {
+        let exec = self.units[unit].unit.exec();
+        exec.map_or(7, |exec| exec.log_level_max)
+    }
+
     pub fn log_fields(&self, unit: UnitId) -> &[String] {
         &self.units[unit].log_fields
     }

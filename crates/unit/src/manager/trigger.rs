@@ -107,7 +107,8 @@ pub(super) struct PathState {
     up: bool,
     /// Waits to hear that its paths are watched.
     starting: bool,
-    failed: bool,
+    /// Why it is down, if it failed.
+    pub failed: Option<&'static str>,
     running: bool,
     /// The condition held while the unit ran, so it starts again after.
     pending: bool,
@@ -117,7 +118,7 @@ pub(super) struct PathState {
 
 impl PathState {
     pub fn active(&self) -> Active {
-        match (self.up, self.failed) {
+        match (self.up, self.failed.is_some()) {
             (true, _) => Active::Active,
             (false, true) => Active::Failed,
             (false, false) => Active::Inactive,
@@ -125,7 +126,7 @@ impl PathState {
     }
 
     pub fn sub_state(&self) -> &'static str {
-        match (self.up, self.failed) {
+        match (self.up, self.failed.is_some()) {
             (true, _) if self.running => "running",
             (true, _) => "waiting",
             (false, true) => "failed",
@@ -134,12 +135,12 @@ impl PathState {
     }
 
     pub fn reset_failed(&mut self) {
-        self.failed = false;
+        self.failed = None;
     }
 
-    pub fn fail(&mut self) {
+    pub fn fail(&mut self, result: &'static str) {
         self.up = false;
-        self.failed = true;
+        self.failed = Some(result);
     }
 }
 
@@ -496,10 +497,10 @@ impl<F: Files> Manager<F> {
         state.running = true;
         state.pending = false;
         if !limit.count(&mut state.triggers, now) {
-            self.log_unit(unit, 3, "triggered too often, refusing to watch on");
-            self.path_failed(unit);
+            self.log_unit(unit, 4, "Trigger limit hit, refusing further activation.");
+            self.path_failed(unit, "trigger-limit-hit");
         } else if !self.enqueue(triggered, Request::Start, JobMode::Replace) {
-            self.path_failed(unit);
+            self.path_failed(unit, "resources");
         }
     }
 
@@ -508,12 +509,12 @@ impl<F: Files> Manager<F> {
         self.log_unit(unit, 3, format!("cannot watch its paths: {problem}"));
         let before = self.active(unit);
         self.path_state(unit).starting = false;
-        self.path_state(unit).fail();
+        self.path_state(unit).fail("resources");
         self.changed(unit, before, true);
     }
 
-    fn path_failed(&mut self, unit: UnitId) {
-        self.path_state(unit).fail();
+    fn path_failed(&mut self, unit: UnitId, result: &'static str) {
+        self.path_state(unit).fail(result);
         self.actions.push(Action::UnwatchPaths { unit });
         self.changed(unit, Active::Active, true);
     }
@@ -531,7 +532,7 @@ impl<F: Files> Manager<F> {
                 3,
                 "its unit was started too often, refusing to watch on",
             );
-            self.path_failed(unit);
+            self.path_failed(unit, "unit-start-limit-hit");
             return;
         }
         // Its job says when it ends whether the unit came up.

@@ -11,7 +11,7 @@ use unit::journal::{
     kernel, native, prefixed, syslog, Attribution, Description, Entry, Fields, Identity, Journal,
     Lines, Origin, Output, Process, Record, SourceTime, StreamHeader, Transport,
 };
-use unit::manager::Pid;
+use unit::manager::{show_status, Line, Pid};
 use unit::name::Name;
 use unit::quota::Place;
 
@@ -126,13 +126,6 @@ impl Log {
     pub fn new(identity: Identity, command_line: &str, problems: &mut Vec<String>) -> Log {
         let (config, notices) =
             journal::config::Config::for_boot(std::path::Path::new("/"), command_line);
-        let has = |word: &str| command_line.split_whitespace().any(|held| held == word);
-        let on = |option: &str| {
-            has(option)
-                || ["1", "yes", "true"]
-                    .iter()
-                    .any(|v| has(&format!("{option}={v}")))
-        };
         // NixOS links systemd's journalctl there, which reads the files.
         let reader = std::path::Path::new("/etc/epitaph/journalctl").exists();
         let writer =
@@ -151,10 +144,7 @@ impl Log {
             console_name: std::fs::read_to_string("/sys/class/tty/console/active")
                 .ok()
                 .and_then(|names| names.split_whitespace().next_back().map(str::to_owned)),
-            status: match on("systemd.show_status") {
-                true => 6,
-                false => 3,
-            },
+            status: show_status(&super::setup::system_conf(), command_line),
             forward_console: config.forward_console,
             console_level: config.max_level_console,
             console_time: std::fs::read("/sys/module/printk/parameters/time")
@@ -230,7 +220,8 @@ impl Log {
             let Some(console) = &mut self.console else {
                 return;
             };
-            if entry.show_on_console(self.status, forward, || {
+            let status = if record.quiet { 0 } else { self.status };
+            if entry.show_on_console(status, forward, || {
                 manager.uses_console(self.console_name.as_deref())
             }) {
                 if entry.origin != Origin::Manager {
@@ -264,14 +255,20 @@ impl Log {
         priority: u8,
         text: impl Into<String>,
     ) {
-        let name: Option<Rc<str>> = unit.map(|unit| unit.as_str().into());
-        let text = match unit {
-            Some(unit) => format!("{unit}: {}", text.into()),
-            None => text.into(),
-        };
-        let mut record = Record::from(Entry::manager(name, priority, text));
-        let fields = unit.and_then(|unit| manager.find(unit));
-        let fields = fields.map_or(&[][..], |unit| manager.log_fields(unit));
+        self.write(manager, Line::new(unit.cloned(), priority, text));
+    }
+
+    /// Adds a message of the manager's own that has fields.
+    pub fn write(&mut self, manager: &Units, line: Line) {
+        let unit = line.unit.as_ref().and_then(|unit| manager.find(unit));
+        if unit.is_some_and(|unit| line.priority > manager.log_level_max(unit)) {
+            return;
+        }
+        let name: Option<Rc<str>> = line.unit.map(|unit| unit.as_str().into());
+        let mut record = Record::from(Entry::manager(name, line.priority, line.text));
+        record.details = &line.fields;
+        record.quiet = !line.status;
+        let fields = unit.map_or(&[][..], |unit| manager.log_fields(unit));
         if !fields.is_empty() {
             record.sender = Some(Rc::new(Fields::of_unit(fields)));
         }

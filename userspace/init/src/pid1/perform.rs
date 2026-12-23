@@ -320,11 +320,7 @@ impl Init {
             // Most daemons do so themselves.
             Action::RemovePidFile { path } => drop(fs::remove_file(path)),
             Action::ForgetDescriptors { name } => drop(self.stored.remove(&name)),
-            Action::Log {
-                unit,
-                priority,
-                text,
-            } => self.say(unit.as_ref(), priority, text),
+            Action::Log(line) => self.log.write(&self.manager, line),
             Action::Refused {
                 client,
                 name,
@@ -358,28 +354,17 @@ impl Init {
             command_line: &self.command_line,
             first_boot: self.first_boot,
         };
-        let mut holds = [true; 2];
-        for (holds, (list, what, priority)) in holds
-            .iter_mut()
-            .zip([(conditions, "Condition", 6), (asserts, "Assert", 3)])
-        {
-            if let Some(condition) = unmet(&checks, list) {
-                *holds = false;
-                let name = self.manager.name_of(unit);
-                let text = format!(
-                    "skipped, unmet {what}{}={}{}",
-                    condition.test,
-                    if condition.negated { "!" } else { "" },
-                    condition.argument
-                );
-                self.log.say(&self.manager, Some(name), priority, text);
-            }
+        let unmet_assert = unmet(&checks, asserts);
+        if let Some(assert) = unmet_assert {
+            let not = if assert.negated { "!" } else { "" };
+            let text = format!("Unmet Assert{}={not}{}", assert.test, assert.argument);
+            let name = self.manager.name_of(unit);
+            self.log.say(&self.manager, Some(name), 5, text);
         }
-        let [conditions, asserts] = holds;
         Event::Checked {
             unit,
-            conditions,
-            asserts,
+            unmet: unmet(&checks, conditions).cloned().map(Box::new),
+            asserts: unmet_assert.is_none(),
         }
     }
 

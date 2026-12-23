@@ -205,11 +205,15 @@ impl<F: Files> Manager<F> {
         }
         state.control = None;
         let good = exit == Exit::SUCCESS;
-        match state.phase {
+        let phase = state.phase;
+        let (process, up, down) = match self.name_of(unit).kind() {
+            Kind::Swap => ("Swap process", "ExecActivate", "ExecDeactivate"),
+            _ => ("Mount process", "ExecMount", "ExecUnmount"),
+        };
+        let state = self.mount_state(unit);
+        match phase {
             phase @ (Phase::Remounting | Phase::RemountKilling) => {
-                if !good {
-                    self.log_unit(unit, 3, format!("remount process exited, {exit}"));
-                }
+                self.log_exit(unit, process, "ExecRemount", exit, good);
                 self.remounted(unit, good && phase == Phase::Remounting);
                 return;
             }
@@ -230,8 +234,13 @@ impl<F: Files> Manager<F> {
                 Exit::Signal { core: true, .. } => Outcome::CoreDump,
                 Exit::Signal { .. } => Outcome::Signal,
             };
-            let kind = self.name_of(unit).kind().suffix();
-            self.log_unit(unit, 3, format!("{kind} process exited, {exit}"));
+        }
+        if state.phase != Phase::Killing {
+            let command = match state.phase {
+                Phase::Unmounting => down,
+                _ => up,
+            };
+            self.log_exit(unit, process, command, exit, good || gone);
         }
         self.mount_settled(unit);
     }
@@ -266,8 +275,16 @@ impl<F: Files> Manager<F> {
     }
 
     pub(super) fn mount_timeout(&mut self, unit: UnitId) {
-        let kind = self.name_of(unit).kind().suffix();
-        self.log_unit(unit, 4, format!("{kind} operation took too long"));
+        let swap = self.name_of(unit).kind() == Kind::Swap;
+        let text = match self.mount_state(unit).phase {
+            Phase::Mounting if swap => "Activation timed out. Stopping.",
+            Phase::Unmounting if swap => "Deactivation timed out. Stopping.",
+            Phase::Mounting => "Mounting timed out. Terminating.",
+            Phase::Unmounting => "Unmounting timed out. Terminating.",
+            Phase::Remounting => "Remounting timed out. Terminating remount process.",
+            _ => "Mount process still around after SIGKILL. Ignoring.",
+        };
+        self.log_unit(unit, 4, text);
         let state = self.mount_state(unit);
         match (state.phase, state.control) {
             (Phase::Remounting, Some(pid)) => {

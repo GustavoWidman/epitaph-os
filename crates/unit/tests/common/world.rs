@@ -7,8 +7,8 @@ use unit::config::resources::Resources;
 use unit::config::JobMode;
 use unit::journal::{Entry, Journal};
 use unit::manager::{
-    Action, Active, Clock, Event, JobId, JobResult, Manager, Notification, Pid, Request, Role,
-    Spawn, Task, UnitId, Whom,
+    Action, Active, Clock, Event, JobId, JobResult, Line, Manager, Notification, Pid, Request,
+    Role, Spawn, Task, UnitId, Whom,
 };
 use unit::mount_table::Table;
 use unit::name::Name;
@@ -45,6 +45,8 @@ pub struct World {
     /// Commands in the order they were started, as `unit: command`.
     pub started: Vec<String>,
     pub log: Vec<String>,
+    /// The same with what the journal gets beside the text.
+    pub said: Vec<Line>,
     pub journal: Journal,
     /// Status lines with systemd.show_status on ttyAMA0.
     pub console: Vec<String>,
@@ -120,6 +122,7 @@ impl World {
             unkillable: Vec::new(),
             started: Vec::new(),
             log: Vec::new(),
+            said: Vec::new(),
             journal: Journal::new(1 << 20),
             console: Vec::new(),
             job_events: Vec::new(),
@@ -285,7 +288,11 @@ impl World {
             } => {
                 return Some(Event::Checked {
                     unit,
-                    conditions: self.holds || conditions.is_empty(),
+                    unmet: conditions
+                        .into_iter()
+                        .next()
+                        .filter(|_| !self.holds)
+                        .map(Box::new),
                     asserts: self.holds || asserts.is_empty(),
                 })
             }
@@ -403,22 +410,19 @@ impl World {
                 })
             }
             Action::RemovePidFile { path } => drop(self.pid_files.remove(&path)),
-            Action::Log {
-                unit,
-                priority,
-                text,
-            } => {
-                let name = unit.as_ref().map_or("manager", Name::as_str);
-                let line = format!("{name}: {text}");
-                let mut entry =
-                    Entry::manager(unit.map(|n| n.as_str().into()), priority, line.clone());
+            Action::Log(said) => {
+                let line = said.text.clone();
+                let unit = said.unit.as_ref().map(|unit| unit.as_str().into());
+                let mut entry = Entry::manager(unit, said.priority, line.clone());
                 entry.clock = self.clock;
+                let status = if said.status { 6 } else { 0 };
                 let busy = || self.manager.uses_console(Some("ttyAMA0"));
                 self.journal.submit(entry.into(), |_, record| {
-                    if record.entry.show_on_console(6, false, busy) {
+                    if record.entry.show_on_console(status, false, busy) {
                         self.console.push(line.clone());
                     }
                 });
+                self.said.push(said);
                 self.log.push(line);
             }
             Action::Refused {

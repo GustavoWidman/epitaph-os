@@ -1300,8 +1300,8 @@ fn a_restart_says_that_the_unit_stopped_if_it_ran() {
         world.request(Request::Restart, "a.service", JobMode::Replace);
     };
     restart(&mut world);
-    assert!(world.logged("a.service: started a.service"));
-    assert!(!world.logged("a.service: stopped a.service"));
+    assert!(world.logged("Started a.service."));
+    assert!(!world.logged("Stopped a.service."));
     restart(&mut world);
-    assert!(world.logged("a.service: stopped a.service"));
+    assert!(world.logged("Stopped a.service."));
 }
