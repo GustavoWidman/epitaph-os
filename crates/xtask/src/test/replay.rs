@@ -2,8 +2,9 @@
 //! `log-writes` of the device mapper, which logs every write, flush and
 //! durable write. Then a kernel gets the disk as it was before and the log,
 //! and looks at what a power cut after each flush and each durable write
-//! leaves: `/libexec/replay` mounts it, reads every file that was durable by
-//! then and checks the filesystem. A crash test looks at one moment.
+//! leaves, and at what one between two flushes can leave: `/libexec/replay`
+//! mounts it, reads every file that was durable by then and checks the
+//! filesystem. A crash test looks at one moment.
 
 use std::fs;
 use std::path::Path;
@@ -74,7 +75,12 @@ fn write_and_check(
         return Err("the workload was not logged".to_string());
     }
     let limit = boot.time_limit();
-    let console = boot_with(run.checker, &format!("check {fs}"), &before, limit)?;
+    let console = boot_with(
+        run.checker,
+        &format!("check {} {fs}", run.seed),
+        &before,
+        limit,
+    )?;
     if let Some(fault) = console.line_with("replay: FAULT") {
         return Err(fault);
     }

@@ -6,12 +6,14 @@
 //! the workload there: one of `/libexec/crash`, which marks in the log what
 //! it made durable, or `fsstress`.
 //!
-//! `replay check <fs>` has the filesystem as it was before on `/dev/vdb`.
-//! It goes through the log, and after each flush and each durable write it
-//! has the disk as it must be there after a power cut at that moment. The
-//! kernel mounts a copy, every file that was durable by then must be whole,
-//! a new one is written, and after the unmount `e2fsck` or `cairn-check` must
-//! find nothing wrong. Each CPU takes its share of the moments.
+//! `replay check <seed> <fs>` has the filesystem as it was before on
+//! `/dev/vdb`. It goes through the log, and after each flush and each durable
+//! write it has the disk as it must be there after a power cut at that
+//! moment. Until the next flush the disk may keep any of the writes and lose
+//! the others, so it also takes the disk with none of them and with some that
+//! the seed picks. The kernel mounts a copy, every file that was durable by
+//! then must be whole, a new one is written, and after the unmount `e2fsck`
+//! or `cairn-check` must find nothing wrong. Each CPU takes its share.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -50,6 +52,9 @@ const END: &str = "dm-log-writes-end";
 const GARBAGE: u8 = 0xe5;
 /// How many faults are told before the check gives up.
 const FAULTS: usize = 5;
+/// How many disks are looked at for the writes between two flushes, of which
+/// the first has none of them.
+const SUBSETS: usize = 8;
 const SEEK_DATA: i32 = 3;
 const SEEK_HOLE: i32 = 4;
 
@@ -139,8 +144,21 @@ struct Entry {
 }
 
 impl Entry {
+    fn read(&self, log: &File) -> Vec<u8> {
+        let mut data = vec![GARBAGE; self.len];
+        if self.flags & DISCARD == 0 {
+            must(log.read_exact_at(&mut data, self.data), "reading the log");
+        }
+        data
+    }
+
     fn is_cut(&self) -> bool {
         self.flags & (FLUSH | FUA) != 0
+    }
+
+    /// Whether the disk may lose it until the next flush.
+    fn is_loose(&self) -> bool {
+        self.flags & (FLUSH | FUA | MARK) == 0 && self.len > 0
     }
 
     fn describe(&self) -> &'static str {
@@ -195,6 +213,43 @@ fn read_log() -> Vec<Entry> {
     entries
 }
 
+/// The writes that the disk may lose, if they start at `index`. The log has
+/// them right before the flush that keeps them, and after every durable write
+/// and every mark that came before that flush was over. So a disk with those
+/// and with any of these is one that a power cut can leave.
+fn loose_from(entries: &[Entry], index: usize) -> &[Entry] {
+    if index > 0 && entries[index - 1].is_loose() {
+        return &[];
+    }
+    let from = &entries[index..];
+    let len = from.iter().take_while(|entry| entry.is_loose()).count();
+    &from[..len]
+}
+
+/// How many disks to look at for `loose` writes.
+fn subsets(loose: &[Entry]) -> usize {
+    let pages: usize = loose.iter().map(|entry| entry.len.div_ceil(PAGE)).sum();
+    pages.min(SUBSETS)
+}
+
+/// The same numbers for the same seed (SplitMix64).
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        mixed ^ (mixed >> 31)
+    }
+
+    /// True `eighths` times out of eight.
+    fn may(&mut self, eighths: u64) -> bool {
+        self.next() % 8 < eighths
+    }
+}
+
 /// The disk as a power cut leaves it, and the file that has it for a loop
 /// device.
 struct Copy {
@@ -241,14 +296,55 @@ impl Copy {
     }
 
     fn apply(&mut self, entry: &Entry, log: &File) {
-        if entry.flags & MARK != 0 || entry.len == 0 {
-            return;
+        if entry.flags & MARK == 0 && entry.len > 0 {
+            self.write(entry.at, &entry.read(log));
         }
-        let mut data = vec![GARBAGE; entry.len];
-        if entry.flags & DISCARD == 0 {
-            must(log.read_exact_at(&mut data, entry.data), "reading the log");
+    }
+
+    /// Writes some of `loose` to the file alone, for `restore` to take back:
+    /// none for the first `subset`, and of the others an eighth, half or seven
+    /// eighths of the writes. Some writes of many pages are torn. Returns what
+    /// was lost.
+    fn scatter(&self, loose: &[Entry], log: &File, subset: usize, seed: u64) -> String {
+        const TOLD: usize = 16;
+        let mut random = Random(seed.wrapping_add(subset as u64));
+        let kept = match subset {
+            0 => 0,
+            _ => [4, 7, 1][subset % 3],
+        };
+        let (mut lost, mut pages) = (Vec::new(), 0);
+        for entry in loose {
+            let is_kept = random.may(kept);
+            let is_torn = subset > 0 && entry.len > PAGE && random.may(2);
+            let data = match is_kept || is_torn {
+                true => entry.read(log),
+                false => Vec::new(),
+            };
+            for from in (0..entry.len).step_by(PAGE) {
+                let at = entry.at + from as u64;
+                pages += 1;
+                let is_there = match is_torn {
+                    true => random.may(4),
+                    false => is_kept,
+                };
+                if is_there {
+                    let page = &data[from..entry.len.min(from + PAGE)];
+                    must(self.file.write_all_at(page, at), "writing the copy");
+                } else {
+                    lost.push(at / PAGE as u64);
+                }
+            }
         }
-        self.write(entry.at, &data);
+        let blocks: Vec<String> = lost.iter().take(TOLD).map(u64::to_string).collect();
+        let more = match lost.len() > TOLD {
+            true => " ...",
+            false => "",
+        };
+        format!(
+            "{} of {pages} blocks lost: {}{more}",
+            lost.len(),
+            blocks.join(" ")
+        )
     }
 
     /// Takes back what the mounted filesystem wrote to the file.
@@ -447,17 +543,21 @@ impl Device for Volume<'_> {
     }
 }
 
-fn check(fs: &str) {
+fn check(seed: &str, fs: &str) {
     const WORK: &str = "/replay";
     let start = Instant::now();
     let entries = read_log();
     let cuts = entries.iter().filter(|entry| entry.is_cut()).count();
+    let some: usize = (0..entries.len())
+        .map(|index| subsets(loose_from(&entries, index)))
+        .sum();
     let marks = entries.iter().filter(|entry| entry.synced.is_some());
     say(&format!(
-        "{} entries, {cuts} cuts, {} durable files",
+        "seed {seed}, {} entries, {cuts} cuts, {some} between them, {} durable files",
         entries.len(),
         marks.count()
     ));
+    let seed = must(seed.parse::<u64>().map_err(io::Error::other), "the seed");
     must(fs::create_dir_all(WORK), "creating a directory");
     if let Err(error) = mount("none", WORK, "tmpfs", 0) {
         fail(format!("no tmpfs: error {error}"));
@@ -484,31 +584,22 @@ fn check(fs: &str) {
     let over = AtomicBool::new(false);
     let work = |n: usize, mut checker: Checker| {
         let mut synced = BTreeMap::new();
-        let (mut cut, mut looks) = (0, 0);
-        for (index, entry) in entries.iter().enumerate() {
-            if over.load(Ordering::Relaxed) {
-                break;
-            }
-            checker.copy.apply(entry, &log);
-            if let Some((path, contents)) = &entry.synced {
-                synced.insert(path.as_str(), contents.as_str());
-            }
-            if !entry.is_cut() {
-                continue;
-            }
-            cut += 1;
-            if cut % count != n {
-                continue;
-            }
+        let (mut disks, mut looks) = (0, 0);
+        // Whether this thread is the one to look at the next disk.
+        let mut is_mine = || {
+            disks += 1;
+            disks % count == n && !over.load(Ordering::Relaxed)
+        };
+        let mut look = |checker: &mut Checker, synced: &BTreeMap<_, _>, what: &str| {
             looks += 1;
-            let found = checker.look(&synced);
+            let found = checker.look(synced);
             let mut since = Instant::now();
             checker.copy.restore();
             checker.times.add(4, &mut since);
             if let Err(fault) = found {
                 let mut faults = faults.lock().expect("no panic");
-                let what = entry.describe();
-                say(&format!("FAULT after entry {index}, a {what}: {fault}"));
+                let fault = format!("{what}: {fault}");
+                say(&format!("FAULT {fault}"));
                 faults.push(fault);
                 // What it left mounted is in the way of the next one.
                 let is_mounted = umount(&checker.dir, 0).is_ok();
@@ -516,8 +607,28 @@ fn check(fs: &str) {
                     over.store(true, Ordering::Relaxed);
                 }
             }
-            if n == 0 && looks % 50 == 0 {
-                say(&format!("{cut} of {cuts} cuts after {:?}", start.elapsed()));
+            if n == 0 && looks % 500 == 0 {
+                say(&format!("{looks} disks after {:?}", start.elapsed()));
+            }
+        };
+        for (index, entry) in entries.iter().enumerate() {
+            let loose = loose_from(&entries, index);
+            for subset in 0..subsets(loose) {
+                if is_mine() {
+                    let seed = seed << 40 | (index as u64) << 8;
+                    let lost = checker.copy.scatter(loose, &log, subset, seed);
+                    let last = index + loose.len() - 1;
+                    let what = format!("amid entries {index} to {last}, {lost}");
+                    look(&mut checker, &synced, &what);
+                }
+            }
+            checker.copy.apply(entry, &log);
+            if let Some((path, contents)) = &entry.synced {
+                synced.insert(path.as_str(), contents.as_str());
+            }
+            if entry.is_cut() && is_mine() {
+                let what = format!("after entry {index}, a {}", entry.describe());
+                look(&mut checker, &synced, &what);
             }
         }
         (looks, checker.times)
@@ -544,7 +655,7 @@ fn check(fs: &str) {
         )
     });
     say(&format!(
-        "looked at {looks} cuts in {took:.1} s, {:.0} a minute on {count} CPUs; ms each: {}",
+        "looked at {looks} disks in {took:.1} s, {:.0} a minute on {count} CPUs; ms each: {}",
         looks as f64 * 60.0 / took,
         parts.collect::<Vec<_>>().join(", ")
     ));
@@ -560,7 +671,7 @@ fn main() {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
         ["write", seed, workload, kernel, fs] => write(seed, workload, kernel, fs),
-        ["check", fs] => check(fs),
-        _ => fail("replay write SEED WORKLOAD KERNEL FS | replay check FS"),
+        ["check", seed, fs] => check(seed, fs),
+        _ => fail("replay write SEED WORKLOAD KERNEL FS | replay check SEED FS"),
     }
 }
