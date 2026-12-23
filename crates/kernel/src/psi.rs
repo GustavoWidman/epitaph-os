@@ -21,6 +21,7 @@ use vfs::{FileOps, OpenFile, PollEvents, PollHead, Result};
 
 use crate::{
     fs::text::Text,
+    mm::asked,
     percpu,
     poll::Head,
     sched::{self, pressure as source, Group, WaitQueue},
@@ -395,6 +396,7 @@ impl FileOps for Opened {
             return Err(Errno::EBUSY);
         }
         let limit = Threshold::parse(self.resource, input, self.fast).ok_or(Errno::EINVAL)?;
+        asked::grow(&mut data.triggers, 1)?;
         let at = now();
         let value = if self.fast {
             if self.monitor.enabled() {
