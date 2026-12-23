@@ -32,6 +32,7 @@ pub(super) const TESTS: &[Test] = &[
     ("returns_memory", returns_memory),
     ("spared_stacks", spared_stacks),
     ("one_object_left", one_object_left),
+    ("addresses_of_failed_stacks", addresses_of_failed_stacks),
     ("unshared_last_pages", unshared_last_pages),
     ("slabs_of_cached_pages", slabs_of_cached_pages),
 ];
@@ -590,4 +591,20 @@ fn spared_stacks() -> TestResult {
     let found = short_of_memory(|| [Purpose::Contents, Purpose::Kernel].map(has_room))?;
     check(!found[0], "a program's thread took of the kernel's memory")?;
     check(found[1], "the kernel had no memory for a thread of its own")
+}
+
+/// A stack that there is no memory for leaves its addresses to others.
+fn addresses_of_failed_stacks() -> TestResult {
+    /// As no other stack has, so that nobody else takes the addresses.
+    const PAGES: usize = LARGE_STACK_PAGES + 3;
+    let [first, second] = short_of_memory(|| {
+        [(); 2].map(|()| {
+            let failed = KernelStack::new(PAGES, Purpose::Contents).is_err();
+            let start = paging::reserve_kernel_pages(PAGES + 1).ok()?;
+            paging::free_kernel_pages(start, PAGES + 1);
+            failed.then_some(start)
+        })
+    })?;
+    check(first.is_some(), "a stack did not fail")?;
+    check(first == second, "the addresses of a failed stack are lost")
 }

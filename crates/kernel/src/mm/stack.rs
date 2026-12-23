@@ -63,8 +63,8 @@ impl KernelStack {
                 });
             tally::add(Use::Stacks, i64::from(result.is_ok()));
             if let Err(err) = result {
-                // The addresses are not reused: they were never all mapped.
                 unmap(bottom, mapped);
+                paging::free_kernel_pages(reserved, pages + 1);
                 return Err(err);
             }
         }
