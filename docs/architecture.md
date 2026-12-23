@@ -8,7 +8,7 @@ This page records the decisions every subsystem builds on. Change a decision her
 
 1. Run static and dynamic Linux ELF binaries for both architectures.
 2. Keep the user-visible ABI layer independent of the CPU the kernel runs on, so the same syscall code serves an `x86_64` process and an `aarch64` process.
-3. Beat Linux on the paths we measure: syscall entry, `fork` and `exec`, page faults, pipes, and file metadata. Every speed claim comes from a benchmark that runs the same binary on Linux and on Epitaph in the same virtual machine.
+3. Aim to beat Linux on the paths we measure: syscall entry, `fork` and `exec`, page faults, pipes, and file metadata. The [readme](../readme.md) has the rows where Epitaph is slower. Every speed claim comes from a benchmark that runs the same binary on Linux and on Epitaph in the same virtual machine.
 
 Running Mach-O binaries is not a goal. A macOS binary needs `libSystem`, `dyld`, and Apple's frameworks, and Apple does not license those for redistribution.
 
