@@ -26,7 +26,7 @@ use abi::Errno;
 use cred::UserNs;
 use vfs::{
     Automount, Dev, DirEntry, FileSystem, FileType, FsStats, Inode, Metadata, MountNs, NameLock,
-    NewNode, Path, PollEvents, PollHead, Result, SetAttr, Watcher,
+    NewNode, Path, PollEvents, PollHead, Result, SetAttr, Watcher, Way,
 };
 
 pub use self::control::Control;
@@ -170,11 +170,11 @@ struct Now {
 const ITSELF: &[u8] = b"";
 
 impl Automount for Directory {
-    fn arrive(&self, root: &Path, wants: bool) -> Result<bool> {
+    fn arrive(&self, root: &Path, wants: bool) -> Result<Way> {
         let task = sched::current();
         // A thread of the kernel must not wait for a program.
         let Some(thread) = task.user() else {
-            return Ok(true);
+            return Ok(Way::On);
         };
         let namespaces = thread.namespaces();
         let mounts = Arc::as_ptr(&namespaces.mounts);
@@ -186,7 +186,7 @@ impl Automount for Directory {
             let step = {
                 let mut now = self.now.lock();
                 if thread.process().group().pgid == now.pgrp {
-                    return Ok(true);
+                    return Ok(Way::On);
                 }
                 let visit = Visit {
                     name: ITSELF,
@@ -207,15 +207,15 @@ impl Automount for Directory {
                 self.step(&mut now, &visit, requester)
             };
             match step {
-                Step::Pass => return Ok(true),
-                Step::Enter => return Ok(false),
+                Step::Pass => return Ok(Way::On),
+                Step::Enter => return Ok(Way::In),
                 Step::Wait(token) => self.wait(thread, token)??,
                 Step::Outlast(token) => {
                     let _ = self.wait(thread, token)?;
                 }
                 Step::Ask(token) => {
                     self.wait(thread, token)??;
-                    return Ok(false);
+                    return Ok(Way::In);
                 }
             }
         }
@@ -500,6 +500,10 @@ impl Inode for Root {
 
     fn setattr(&self, attr: &SetAttr) -> Result<()> {
         self.0.own.set(attr)
+    }
+
+    fn awaits_visitors(&self) -> bool {
+        true
     }
 
     fn lookup(&self, _name: &[u8]) -> Result<Arc<dyn Inode>> {

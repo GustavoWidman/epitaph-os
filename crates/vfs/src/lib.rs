@@ -70,7 +70,7 @@ pub use self::inode::{
     copy_pieces, holder_of, same_object, AccessTimes, Arrival, Automount, Cached, Change, Created,
     Dev, DirEntry, DirectIo, FileSystem, FileType, FileUsage, Flow, FsStats, Handle, Host,
     InNameOf, Inode, LastWrites, Listing, Metadata, NameLock, NewNode, NodeKind, Refresh,
-    RenameMode, RunSink, SetAttr, Shown, TimeSet, TrimRange, WriteAt, LISTING_END, S_ISGID,
+    RenameMode, RunSink, SetAttr, Shown, TimeSet, TrimRange, Way, WriteAt, LISTING_END, S_ISGID,
     S_ISUID, S_ISVTX, WHITEOUT_DEV, XATTR_CREATE, XATTR_REPLACE,
 };
 pub use self::line::{Line, Watchers};

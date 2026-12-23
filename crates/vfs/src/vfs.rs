@@ -689,7 +689,7 @@ impl Vfs {
             if flags.contains(OpenFlags::O_EXCL) {
                 parent.dir.inode().will_name(name);
             }
-            match walk.step(&parent.dir, name, Visit::Ask) {
+            match walk.step(&parent.dir, name, Visit::Make) {
                 Ok(_) if flags.contains(OpenFlags::O_EXCL) => return Err(Errno::EEXIST),
                 Ok(existing) if existing.file_type() == FileType::Symlink => {
                     if flags.contains(OpenFlags::O_NOFOLLOW) {

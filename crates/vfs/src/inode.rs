@@ -840,6 +840,12 @@ pub trait Inode: Any + Send + Sync {
         Ok(())
     }
 
+    /// Whether something is mounted here once somebody comes, by the
+    /// [`Automount`] of the filesystem. This never changes.
+    fn awaits_visitors(&self) -> bool {
+        false
+    }
+
     /// Whether a filesystem or a part of one may be mounted on it.
     fn mountable(&self) -> bool {
         true
@@ -1549,16 +1555,37 @@ pub enum LastWrites {
     Nothing,
 }
 
-/// The root of a filesystem that somebody mounts something on when a walk
-/// comes there.
+/// What a walk does at a place where something is mounted once somebody
+/// comes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    /// Goes into what is mounted, or stays there if nothing is.
+    On,
+    /// Goes into what is mounted, or comes again if nothing is.
+    In,
+    /// Looks the name up again, which is another file's by now or nobody's.
+    Back,
+}
+
+/// A filesystem with places that somebody mounts something on when a walk
+/// comes there. Whoever walks holds no lock.
 pub trait Automount {
-    /// A walk came to `root`, that of a mount of the filesystem. Waits while
-    /// a mount there comes or goes, and has something mounted if nothing is
-    /// and the walk `wants` it. Whoever walks holds no lock.
-    ///
-    /// `false` has the walk come back if nothing is mounted there; with
-    /// `true` it stays at the root then.
-    fn arrive(&self, root: &Path, wants: bool) -> Result<bool>;
+    /// A walk came to `place`, whose inode [awaits
+    /// visitors](Inode::awaits_visitors). Waits while a mount there comes or
+    /// goes, and has something mounted if nothing is and the walk `wants` it.
+    fn arrive(&self, place: &Path, wants: bool) -> Result<Way>;
+
+    /// Whether a name that is missing in the directory `dir` is made for who
+    /// looks for it. This never changes.
+    fn makes_names(&self, _dir: &Path) -> bool {
+        false
+    }
+
+    /// A walk found no `name` in a directory where they are made. Has it
+    /// made, after which the walk looks again, or fails.
+    fn miss(&self, _dir: &Path, _name: &[u8]) -> Result<()> {
+        Err(Errno::ENOENT)
+    }
 }
 
 /// A mounted or mountable filesystem.
@@ -1570,8 +1597,8 @@ pub trait FileSystem: Send + Sync {
     /// [`Inode::rename`].
     fn name_lock(&self) -> Option<&NameLock>;
 
-    /// For a filesystem that is there to have something mounted on its root
-    /// once somebody goes there. Whether there is one never changes.
+    /// For a filesystem that is there to have something mounted in it once
+    /// somebody goes there. Whether there is one never changes.
     fn automount(&self) -> Option<&dyn Automount> {
         None
     }
