@@ -514,10 +514,8 @@ impl Ring {
     fn describe(&self) -> String {
         let taken = self.submissions.lock().head();
         let task = self.poller.as_ref().and_then(|poller| poller.task());
-        let (tid, cpu) = match task.as_ref().and_then(|task| task.user()) {
-            Some(thread) => (i64::from(thread.tid()), 0),
-            None => (-1, -1),
-        };
+        let polls = |task: &Arc<Task>| Some((i64::from(task.user()?.tid()), task.cpu() as i64));
+        let (tid, cpu) = task.as_ref().and_then(polls).unwrap_or((-1, -1));
         format!(
             "SqMask:\t{:#x}\nSqHead:\t{}\nSqTail:\t{}\nCachedSqHead:\t{}\n\
              CqMask:\t{:#x}\nCqHead:\t{}\nCqTail:\t{}\nCachedCqTail:\t{}\n\
