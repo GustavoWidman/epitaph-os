@@ -1,7 +1,7 @@
 //! `O_DIRECT` writes to the parts of a file that were never written, on the
-//! ext4 root: holes and preallocated blocks. They go to the disk together,
-//! through AIO and through io_uring, next to readers, truncates and punched
-//! holes. Whatever happens, a block holds zeros or what was written to it,
+//! root: holes and, on ext4, preallocated blocks. They go to the disk
+//! together, through AIO and through io_uring, next to readers, truncates and
+//! punched holes. Whatever happens, a block holds zeros or what was written to it,
 //! never what the disk had there before.
 
 use std::fs::{self, File, OpenOptions};
@@ -13,6 +13,7 @@ use cases::aio::{Context, Iocb, PWRITE};
 use cases::identity::{expect, must};
 use cases::uring::{Op, Ring, Sqe};
 use disk::device::{Aligned, O_DIRECT};
+use disk::is_on_cairn;
 
 const BLOCK: usize = 4096;
 const WRITES: usize = 48;
@@ -159,6 +160,9 @@ fn from_disk() -> Vec<u8> {
 
 fn fills(through: Through) {
     for preallocated in [false, true] {
+        if preallocated && is_on_cairn() {
+            continue;
+        }
         let writes = Writes::new(through);
         if preallocated {
             allocate(&writes.file, KEEP_SIZE, 0, BLOCKS);

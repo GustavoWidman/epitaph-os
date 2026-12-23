@@ -282,6 +282,12 @@ fn set_up() {
         );
     }
     try_mount(c"proc", c"/proc", c"proc");
+    // An initramfs that mounts a disk mounts this too. Without one the root
+    // could not become read-only, as each test's output is open there.
+    let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
+    if mounts.starts_with("/dev/") && !mounts.contains(" /tmp ") {
+        try_mount(c"tmpfs", c"/tmp", c"tmpfs");
+    }
     // The names for a process's own descriptors, which an init makes.
     for (name, target) in [
         ("fd", "/proc/self/fd"),

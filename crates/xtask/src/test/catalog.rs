@@ -760,34 +760,43 @@ const DEVICE_TESTS: [&str; 12] = [
     "write_sync",
 ];
 
-/// The files of the disk suite that ask nothing of ext4 in particular. The
-/// rest look at its image, its journal, its preallocated blocks, how it
-/// counts the links of directories, or its devices.
-const CAIRN_TESTS: [&str; 51] = [
+/// The files of the disk suite that the boot on Cairn runs too: all but the
+/// benchmarks and [`NOT_ON_CAIRN`].
+const CAIRN_TESTS: [&str; 64] = [
     "access_lists_on_ext4",
     "access_times",
+    "append_only_on_ext4",
     "atomic_writes",
     "big_dir.sh",
     "cachestat",
     "cgroup_cache",
+    "cgroup_protection",
+    "cpu_waits",
+    "deep_links",
     "direct_aio",
     "direct_cached",
+    "direct_holes",
     "direct_io",
     "fault_ahead",
     "file_ends",
     "fitrim",
     "fresh_code_on_ext4",
     "full_disk",
+    "fuse_stopped_ext4",
     "futex_file",
+    "group_reclaim",
     "hashes.sh",
+    "holes_on_ext4",
     "idmapped_on_ext4",
     "inline_grow.sh",
     "inode_flags",
     "listings_while_removing",
     "loop.sh",
+    "loop_direct.sh",
     "mapped_times",
     "meminfo.sh",
     "mmap_file",
+    "mount.sh",
     "name_races",
     "name_storm_on_disk",
     "name_waiters",
@@ -795,8 +804,11 @@ const CAIRN_TESTS: [&str; 51] = [
     "overlays_on_ext4",
     "programs.sh",
     "protected_writes",
+    "psi_stalls",
     "random_reads",
     "read_bytes",
+    "remount",
+    "reopen",
     "running_from_disk",
     "sent_to_itself_on_ext4",
     "socket_xattrs_on_ext4",
@@ -815,6 +827,118 @@ const CAIRN_TESTS: [&str; 51] = [
     "write_sync",
     "write_tree",
     "xattrs",
+];
+
+/// The files of the disk suite that the boot on Cairn leaves out, and why.
+#[cfg(test)]
+const NOT_ON_CAIRN: [(&str, &str); 56] = [
+    (
+        "block_device.sh",
+        "looks for ext4's superblock; the other devices run it",
+    ),
+    ("block_ioctls", "about the device, not its filesystem"),
+    ("block_maps.sh", "files of ext4 without extents"),
+    ("block_sizes", "ext4 with other sizes of blocks"),
+    ("damaged_journal.sh", "the journal of ext4"),
+    ("dirty_limit", "its own ext4, which it fills"),
+    (
+        "disk_errors.sh",
+        "bad blocks of the spare disk, which has ext4",
+    ),
+    ("disk_line.sh", "its own filesystems of ext4, on each other"),
+    ("disk_links.sh", "partitions of loop devices"),
+    ("diskstats", "about the device, not its filesystem"),
+    (
+        "extent_queries",
+        "`FS_IOC_FIEMAP`, which Cairn does not have",
+    ),
+    ("failed_mount.sh", "a damaged ext4"),
+    ("far_times", "the range of times of ext4's inodes"),
+    ("few_inodes", "runs out of inodes, which Cairn cannot"),
+    ("file_caps.sh", "debugfs writes its attributes"),
+    ("freeze", "`FIFREEZE`, which Cairn does not have"),
+    ("full_names.sh", "the blocks of ext4's directories"),
+    (
+        "full_zero_range.sh",
+        "`FALLOC_FL_ZERO_RANGE`, which Cairn does not have",
+    ),
+    ("host_console", "a console that only the disk boot has"),
+    ("kept_blocks", "the blocks that ext4 keeps for root"),
+    ("largest_file", "the largest file of ext4"),
+    (
+        "loop_errors.sh",
+        "bad blocks of the spare disk, which has ext4",
+    ),
+    ("loop_mount.sh", "ext4 in loop devices"),
+    ("loop_on_vfat.sh", "a file of FAT under a loop device"),
+    ("loop_parts.sh", "partitions of loop devices"),
+    ("lost_inline.sh", "an ext4 whose disk fails"),
+    (
+        "lost_syncfs",
+        "bad blocks of the spare disk, which has ext4",
+    ),
+    (
+        "lost_writes.sh",
+        "bad blocks of the spare disk; `ktest::cairn::failed_write` is Cairn's",
+    ),
+    ("luks.sh", "encrypted disks"),
+    ("luks_changes.sh", "encrypted disks"),
+    ("many_orphans.sh", "the journal of ext4"),
+    (
+        "mapped_direct.sh",
+        "bad blocks of the spare disk, which has ext4",
+    ),
+    ("mapper.sh", "mapped disks"),
+    ("mount_options.sh", "the mount options of ext4"),
+    (
+        "mounted_during_unmount",
+        "its own ext4 and FAT, on a disk that it suspends",
+    ),
+    ("nowait_sync.sh", "the block bitmaps of ext4"),
+    ("quotactl", "ext4 with its quotas off; Cairn has none"),
+    ("raw_disk_writes", "about the device, not its filesystem"),
+    ("raw_names.sh", "ext4 in a loop device"),
+    ("recovered.sh", "the journal of ext4"),
+    (
+        "removed_in_flight",
+        "its own ext4, on a disk that it suspends",
+    ),
+    (
+        "removed_in_overlay",
+        "an overlay on its own ext4, which has few inodes",
+    ),
+    ("reserved_blocks.sh", "the blocks that ext4 keeps for root"),
+    ("reused_inodes", "the inodes of ext4, which serve again"),
+    (
+        "room_for_one",
+        "its own ext4, as large as the file it writes",
+    ),
+    (
+        "room_for_two",
+        "its own ext4, as large as the files it writes",
+    ),
+    (
+        "shifted_stores",
+        "takes blocks out of a file, which Cairn cannot",
+    ),
+    ("small_blocks.sh", "ext4 with blocks smaller than a page"),
+    ("stat.sh", "what mke2fs and debugfs wrote"),
+    ("sync_flushes.sh", "FAT, and an overlay on ext4"),
+    ("trim_loop.sh", "its own ext4 and FAT; `fitrim` is Cairn's"),
+    ("umount_whole", "its own ext4 in a loop device"),
+    (
+        "unwritten_ends",
+        "its own ext4; `ktest::cairn::unwritten_ends` is Cairn's",
+    ),
+    ("vfat.sh", "FAT"),
+    (
+        "writeback_pieces",
+        "Cairn writes a file back without a flush in between",
+    ),
+    (
+        "zeroed_range",
+        "`FALLOC_FL_ZERO_RANGE`, which Cairn does not have",
+    ),
 ];
 
 /// The pressure boot's memory, the file it writes and the memory its
@@ -1654,5 +1778,24 @@ mod console_tests {
         let mut guest = Console::default();
         guest.include("nixos::vt_login");
         assert!(guest.screen && guest.keyboard() && guest.login);
+    }
+}
+
+#[cfg(test)]
+mod cairn_tests {
+    use super::*;
+
+    /// A test that nobody put in either list would only ever run on ext4.
+    #[test]
+    fn every_disk_test_runs_on_cairn_or_says_why_not() {
+        let left_out = NOT_ON_CAIRN.iter().map(|(file, _)| file);
+        let listed = CAIRN_TESTS.iter().chain(left_out);
+        let mut listed: Vec<&str> = listed.map(|file| file.trim_end_matches(".sh")).collect();
+        listed.sort();
+        let suites = Suites::load().expect("the suites");
+        let tests = suites.disk.iter().map(|test| test.name());
+        let mut tests: Vec<&str> = tests.filter(|name| !name.starts_with("bench_")).collect();
+        tests.sort();
+        assert_eq!(listed, tests);
     }
 }

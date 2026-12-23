@@ -79,7 +79,7 @@ fn rename(from: &str, to: &str, flags: u64) -> Result<u64, i32> {
     call(Sys::renameat2, [CWD, at(&from), CWD, at(&to), flags])
 }
 
-fn whiteouts(dir: &str) {
+fn whiteouts(dir: &str, counts_dirs: bool) {
     let path = |name: &str| format!("{dir}/{name}");
     for name in ["a", "b"] {
         must(fs::write(path(name), name).map_err(|_| 0), "creating");
@@ -114,14 +114,16 @@ fn whiteouts(dir: &str) {
     });
     expect(whiteout("own/d"), (USER, GROUP), "the owner");
     let links = must(fs::metadata(&own).map_err(|_| 0), "stat").nlink();
-    expect(links, 3, "the links of the directory");
+    let wanted = if counts_dirs { 3 } else { 1 };
+    expect(links, wanted, "the links of the directory");
 }
 
-/// Checks both in `base`, a directory that is there.
-pub fn check(base: &str) {
+/// Checks both in `base`, a directory that is there. `counts_dirs` is whether
+/// each directory in another is a link of that one.
+pub fn check(base: &str, counts_dirs: bool) {
     let dir = format!("{base}/holes_and_whiteouts");
     must(fs::create_dir(&dir).map_err(|_| 0), "mkdir");
     holes(&format!("{dir}/holes"));
-    whiteouts(&dir);
+    whiteouts(&dir, counts_dirs);
     must(fs::remove_dir_all(&dir).map_err(|_| 0), "cleaning up");
 }
