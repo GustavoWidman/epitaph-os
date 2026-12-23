@@ -30,16 +30,17 @@ let
         (removeAttrs activation (lib.attrNames compiled));
       ordered = lib.filter (entry: deferred ? ${entry.name})
         (hmLib.hm.dag.topoSort activation).result;
-      # Each edge crossing from deferred to compiled work is impossible
-      # at boot, whether expressed with "before" or "after".
+      # Each edge crossing from deferred work to what runs before login is
+      # impossible at boot, whether expressed with "before" or "after".
       conflicts = lib.concatMap (entry: map (dep: {
         assertion = false;
-        message = "Home Manager activation for '${name}': compiled entry '${entry}' depends on "
+        message = "Home Manager activation for '${name}': "
+          + lib.optionalString (compiled ? ${entry}) "compiled " + "entry '${entry}' depends on "
           + "'${dep}' in boot.epitaph.compiled.homeAfterBoot. Remove the dependency or keep "
           + "the regular service with boot.epitaph.compiled.homeManagerServices.";
-      }) (lib.filter (dep: builtins.elem dep compiled.${entry}.after
+      }) (lib.filter (dep: builtins.elem dep activation.${entry}.after
         || builtins.elem entry deferred.${dep}.before) (lib.attrNames deferred))
-      ) (lib.attrNames compiled);
+      ) (lib.attrNames (removeAttrs activation (lib.attrNames deferred)));
 
       # A new upstream implementation also needs review. Include the code
       # behind the generated bash commands, not just their callers.
@@ -52,7 +53,7 @@ let
         "systemd.nix" = "a5df03c7e35096ba71251c9a1fea8af68cf3e5da5b9f6f5c2df9b2b17a580801";
       };
       check = entry: source: assertion: {
-        inherit assertion;
+        inherit assertion entry;
         message = "Unsupported Home Manager activation for '${name}': '${entry}' in ${source}. "
           + (if expected ? ${entry} then "Add " else
             "Add '${entry}' to boot.epitaph.compiled.homeAfterBoot to run it after boot, or add ")
@@ -80,14 +81,38 @@ let
         in check entry source (!(activation ? ${entry}) || builtins.hashFile "sha256" source == digest)
       ) sources ++ [
         (check "installPackages" "home-manager.useUserPackages" hm.useUserPackages)
-        (check "linkGeneration" "home.homeDirectory" (home.homeDirectory == account.home
-          && home.username == account.name && account.enable))
+        (removeAttrs (check "linkGeneration" "home.homeDirectory" (home.homeDirectory == account.home
+          && home.username == account.name && account.enable && !hm.startAsUserService)) [ "entry" ])
         (check "linkGeneration" "home.fileActivator" (home.fileActivator == "legacy"
-          && home.activationGenerateGcRoot && !hm.startAsUserService
+          && home.activationGenerateGcRoot
           && hm.backupCommand == null && home.backupCommand == null))
         (check "batCache" "programs.bat.package" (!(activation ? batCache)
           || (user.programs.bat.package == pkgs.bat && pkgs.bat.version == pkgs.buildPackages.bat.version)))
       ];
+
+      # What the helper does not know runs in Bash, in its place among what
+      # the helper does. Files are checked and linked by one of the two.
+      failed = lib.filter (c: !c.assertion) checks;
+      unknown = lib.unique (lib.catAttrs "entry" failed);
+      files' = [ "checkLinkTargets" "linkGeneration" ];
+      inBash = lib.unique (unknown ++ lib.optionals (lib.any (e: builtins.elem e unknown) files') files');
+      # An entry in Bash can change what the rest goes by. The helper has it
+      # from the build, so all of such a home stays in Bash.
+      settings = [ "HOME" "XDG_CACHE_HOME" "XDG_STATE_HOME" "HOME_MANAGER_BACKUP_EXT"
+        "HOME_MANAGER_BACKUP_OVERWRITE" "HOME_MANAGER_BACKUP_COMMAND" "DRY_RUN" "VERBOSE"
+        "hmDriverVersion" "oldGenPath" ];
+      sets = data: setting: lib.any (text: lib.hasInfix text "\n${data}")
+        ([ "unset ${setting}" ] ++ map (before: "${before}${setting}=") [ "\n" "\t" " " ";" "(" "&" "|" ]);
+      changed = lib.concatMap (entry: map (setting: "'${entry}' sets ${setting}")
+        (lib.filter (sets activation.${entry}.data) settings)) (lib.filter own unknown);
+      own = entry: !(expected ? ${entry}) || activation.${entry}.data != expected.${entry}.data;
+      whole = map (c: c.message) (lib.filter (c: !(c ? entry)) failed) ++ changed;
+      # The names only: where an entry is defined can be another source tree.
+      why = entry:
+        if !(expected ? ${entry}) then "unknown"
+        else if activation.${entry}.data != expected.${entry}.data then "changed"
+        else if builtins.elem entry unknown then "unsupported settings or Home Manager version"
+        else "files are checked and linked together";
 
       account = config.users.users.${name};
       service = "home-manager-${utils.escapeSystemdPath account.name}";
@@ -142,6 +167,25 @@ let
       plan = pkgs.runCommandLocal "home-activation" { } ''
         ${pkgs.buildPackages.python3}/bin/python3 ${./home.py} ${spec} "$out"
       '';
+      # Home Manager's own script, with the helper in place of what it knows.
+      helper = step: "/usr/lib/epitaph/home-activate ${plan} --step ${step}\n";
+      byHelper = lib.mapAttrs (entry: call: { inherit (activation.${entry}) data; inherit call; })
+        (removeAttrs (builtins.intersectAttrs compiled {
+          checkLinkTargets = helper "check";
+          writeBoundary = "if (( $hmDriverVersion < 1 )); then ${helper "profile \"$genProfilePath\""}fi\n";
+          linkGeneration = helper "link";
+          installPackages = helper "packages";
+          batCache = helper "cache";
+          # No user manager runs before the first login.
+          reloadSystemd = "";
+        }) inBash);
+      partial = pkgs.runCommandLocal "home-partial" { } ''
+        ${pkgs.buildPackages.python3}/bin/python3 ${./home-partial.py} ${pkgs.writeText "entries.json" (builtins.toJSON {
+          inherit plan;
+          activate = "${generation}/activate";
+          entries = byHelper // lib.mapAttrs (_: entry: { inherit (entry) data; call = ""; }) deferred;
+        })} "$out"
+      '';
     in {
       inherit checks;
       reason = let
@@ -150,11 +194,10 @@ let
           ++ lib.optional (activation ? batCache) "${xdg.cacheHome}/bat";
         late = lib.findFirst (m: lib.any (path: path == m || lib.hasPrefix (m + "/") path) paths)
           null lateMounts;
-        failed = lib.findFirst (a: !a.assertion) null checks;
-      in if failed != null then
+      in if whole != [ ] then
           # A diagnostic may name the defining module in a different
           # source tree. The boot report needs only the entry.
-          builtins.head (lib.splitString " in /" failed.message)
+          lib.concatMapStringsSep "; " (message: builtins.head (lib.splitString " in /" message)) whole
         else if late != null then "home uses later mount ${late}"
         else null;
       manifest = {
@@ -163,10 +206,16 @@ let
         unit = "${service}.service";
         setpriv = lib.getExe' pkgs.util-linux "setpriv";
         plan = toString plan;
+      } // lib.optionalAttrs (inBash != [ ]) {
+        partial = toString partial;
+        # Nothing to finish after the boot.
+        pending = lib.optionalString (ordered != [ ]) pending;
+        # For the report. The manager does not get it.
+        bash = lib.concatMapStringsSep ", " (entry: "${entry} (${why entry})") inBash;
       };
       services = {
-        ${service}.before = lib.mkIf (!keepOrdering) (lib.mkForce [ ]);
-        "epitaph-${service}" = {
+        ${service}.before = lib.mkIf (!keepOrdering && inBash == [ ]) (lib.mkForce [ ]);
+        "epitaph-${service}" = lib.mkIf (inBash == [ ] || ordered != [ ]) {
           description = "Finish Home Manager activation for ${account.name}";
           wantedBy = [ "multi-user.target" ];
           after = [ "multi-user.target" "nix-daemon.socket" ];

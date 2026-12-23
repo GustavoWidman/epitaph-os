@@ -92,10 +92,13 @@ impl Init {
                     result,
                 });
             }
-            Action::Spawn(spawn) => {
+            Action::Spawn(mut spawn) => {
                 #[cfg(feature = "activation-test")]
                 super::activation_watch::before_spawn();
-                if let Some(done) = self.boot_home(&spawn).or_else(|| self.boot_sysctl(&spawn)) {
+                if let Some(done) = self
+                    .boot_home(&mut spawn)
+                    .or_else(|| self.boot_sysctl(&spawn))
+                {
                     return Some(done);
                 }
                 let (unit, role) = (spawn.unit, spawn.role);

@@ -339,7 +339,7 @@ if missing_users or "users" in reasons:
     for name in ("wrappers", "tmpfiles"):
         reasons[name] = reason
     for user in spec["homes"]:
-        spec["servicesReport"][user["name"]] = reason
+        spec["servicesReport"][user["name"]] = "; ".join(filter(None, [reason, user.get("bash")]))
 else:
     plan["accounts"] = accounts
     plan["usersFallback"] = script("users", ["users"], False)
@@ -348,7 +348,12 @@ if "agenixInstall" not in reasons:
 
 plan["homes"] = [u for u in spec["homes"] if u["name"] not in spec["servicesReport"]]
 for user in plan["homes"]:
-    record("Home Manager " + user["name"], "native", "supported entries with boot account lookup")
+    bash = user.pop("bash", None)
+    if bash:
+        record("Home Manager " + user["name"], "mixed", "in Bash: " + bash)
+        plan["residual"].append(f'home-manager-{user["name"]} ({bash})')
+    else:
+        record("Home Manager " + user["name"], "native", "supported entries with boot account lookup")
 
 
 def record_script(name, label, reason, problem):
