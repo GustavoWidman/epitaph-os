@@ -6,7 +6,7 @@ use core::{ops::Range, sync::atomic::Ordering};
 
 use abi::Errno;
 use cairn::{Absent, Error, Kind, Place, Promise, Volume, SECTOR};
-use vfs::{Inode, Page, PageSet, Told, WriteAt, PAGE_SIZE};
+use vfs::{Inode, Page, PageSet, RunSink, Told, WriteAt, PAGE_SIZE};
 
 use super::{
     super::caches::{make_room, DIRTY, WRITING},
@@ -19,7 +19,7 @@ use super::{
 use crate::{
     block::{
         cache,
-        pages::{Look, Lookup, PageList},
+        pages::{self, Look, Lookup, PageList},
         Batch, Op,
     },
     cgroup::memory::{self, Choice},
@@ -725,18 +725,15 @@ impl Node {
         }
     }
 
-    /// Reads up to `len` bytes at `offset`, handing `sink` each page's
-    /// piece straight from the page, with no lock held.
-    pub(super) fn read_pieces(
-        &self,
-        offset: u64,
-        len: usize,
-        sink: &mut dyn FnMut(&[u8]) -> Result<usize, Errno>,
-    ) -> Result<usize, Errno> {
+    /// What a read of `len` bytes at `offset` finds before the end of the
+    /// file, once what it reads ahead is on its way: the bytes, the pages
+    /// that a miss reads, and the end of its own pages.
+    #[inline]
+    fn start_read(&self, offset: u64, len: usize) -> Result<(usize, Range<u64>, u64), Errno> {
         self.data()?;
         let size = self.size();
         if offset >= size || len == 0 {
-            return Ok(0);
+            return Ok((0, 0..0, 0));
         }
         let len = (len as u64).min(size - offset) as usize;
         let (first, last) = (offset / PAGE, (offset + len as u64 - 1) / PAGE);
@@ -746,13 +743,25 @@ impl Node {
             // A page read ahead that fails fails its own reader later.
             let _ = self.load(ahead);
         }
+        Ok((len, wanted, last + 1))
+    }
+
+    /// Reads up to `len` bytes at `offset`, handing `sink` each page's
+    /// piece straight from the page, with no lock held.
+    pub(super) fn read_pieces(
+        &self,
+        offset: u64,
+        len: usize,
+        sink: &mut dyn FnMut(&[u8]) -> Result<usize, Errno>,
+    ) -> Result<usize, Errno> {
+        let (len, wanted, end) = self.start_read(offset, len)?;
         let mut found = Look::default();
         let mut done = 0;
         while done < len {
             let at = offset + done as u64;
             let (index, within) = (at / PAGE, (at % PAGE) as usize);
             let chunk = (PAGE_SIZE - within).min(len - done);
-            let page = match found.ready(&self.pages, index, last + 1) {
+            let page = match found.ready(&self.pages, index, end) {
                 Some(page) => Ok(page),
                 None => {
                     found = Look::default();
@@ -773,6 +782,26 @@ impl Node {
             }
         }
         Ok(done)
+    }
+
+    /// Reads as [`Node::read_pieces`] does, handing `sink` the pieces of
+    /// several pages at a time.
+    pub(super) fn read_page_runs(
+        &self,
+        offset: u64,
+        len: usize,
+        sink: &mut RunSink<'_>,
+    ) -> Result<usize, Errno> {
+        let (len, wanted, end) = self.start_read(offset, len)?;
+        let mut found = Look::default();
+        let page = |index| match found.ready(&self.pages, index, end) {
+            Some(page) => Ok(page),
+            None => {
+                found = Look::default();
+                self.page(index, wanted.clone())
+            }
+        };
+        pages::hand_out(offset, len, page, sink)
     }
 
     /// Promises a block to each page of `range` that has none and no promise

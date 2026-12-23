@@ -71,13 +71,14 @@ use vfs::{
     dirty::Due,
     flags, AccessTimes, Acl, AclKind, Acls, Arrival, Cached, Dev, DirEntry, DirectIo, FileOps,
     FileSystem, FileType, FileUsage, FsStats, Handle, Inode, Known, LastWrites, Metadata, NameLock,
-    NewNode, Page, PageSet, PollEvents, RenameMode, SetAttr, Tag, TimeSet, Told, TrimRange,
-    Watcher, WriteAt, WriteErrors, PAGE_SIZE, S_ISGID, S_ISUID, XATTR_CREATE, XATTR_REPLACE,
+    NewNode, Page, PageSet, PollEvents, RenameMode, RunSink, SetAttr, Tag, TimeSet, Told,
+    TrimRange, Watcher, WriteAt, WriteErrors, PAGE_SIZE, S_ISGID, S_ISUID, XATTR_CREATE,
+    XATTR_REPLACE,
 };
 
 use crate::{
     block::{
-        pages::{Look, Lookup, PageList, Pages},
+        pages::{self, Look, Lookup, PageList, Pages},
         Batch, BlockDevice, BlockFile, Bounce, Completion, Op, Submitted, SECTOR_SIZE,
     },
     cgroup::memory::{self, Account, Choice, ForAll},
@@ -4023,18 +4024,15 @@ impl Node {
         }
     }
 
-    /// Reads up to `len` bytes at `offset`, handing `sink` each page's
-    /// piece straight from the page, with no lock held.
-    fn read_pieces(
-        &self,
-        offset: u64,
-        len: usize,
-        sink: &mut dyn FnMut(&[u8]) -> Result<usize, Errno>,
-    ) -> Result<usize, Errno> {
+    /// What a read of `len` bytes at `offset` finds before the end of the
+    /// file, once what it reads ahead is on its way: the bytes, the pages
+    /// that a miss reads, and the end of its own pages.
+    #[inline]
+    fn start_read(&self, offset: u64, len: usize) -> Result<(usize, Range<u64>, u64), Errno> {
         self.data()?;
         let size = self.size();
         if offset >= size || len == 0 {
-            return Ok(0);
+            return Ok((0, 0..0, 0));
         }
         let len = len.min((size - offset) as usize);
         let (first, last) = (offset / PAGE, (offset + len as u64 - 1) / PAGE);
@@ -4044,13 +4042,25 @@ impl Node {
             // A page read ahead that fails fails its own reader later.
             let _ = self.load(ahead);
         }
+        Ok((len, wanted, last + 1))
+    }
+
+    /// Reads up to `len` bytes at `offset`, handing `sink` each page's
+    /// piece straight from the page, with no lock held.
+    fn read_pieces(
+        &self,
+        offset: u64,
+        len: usize,
+        sink: &mut dyn FnMut(&[u8]) -> Result<usize, Errno>,
+    ) -> Result<usize, Errno> {
+        let (len, wanted, end) = self.start_read(offset, len)?;
         let mut found = Look::default();
         let mut done = 0;
         while done < len {
             let at = offset + done as u64;
             let (index, within) = (at / PAGE, (at % PAGE) as usize);
             let chunk = (PAGE_SIZE - within).min(len - done);
-            let page = match found.ready(&self.pages, index, last + 1) {
+            let page = match found.ready(&self.pages, index, end) {
                 Some(page) => Ok(page),
                 None => {
                     found = Look::default();
@@ -4071,6 +4081,26 @@ impl Node {
             }
         }
         Ok(done)
+    }
+
+    /// Reads as [`Node::read_pieces`] does, handing `sink` the pieces of
+    /// several pages at a time.
+    fn read_page_runs(
+        &self,
+        offset: u64,
+        len: usize,
+        sink: &mut RunSink<'_>,
+    ) -> Result<usize, Errno> {
+        let (len, wanted, end) = self.start_read(offset, len)?;
+        let mut found = Look::default();
+        let page = |index| match found.ready(&self.pages, index, end) {
+            Some(page) => Ok(page),
+            None => {
+                found = Look::default();
+                self.page(index, wanted.clone())
+            }
+        };
+        pages::hand_out(offset, len, page, sink)
     }
 
     /// [`Node::data`] of a file that may change.
@@ -5010,6 +5040,10 @@ impl Inode for Node {
     ) -> vfs::Result<usize> {
         self.shared.is_up()?;
         self.read_pieces(offset, len, sink)
+    }
+
+    fn read_runs(&self, offset: u64, len: usize, sink: &mut RunSink<'_>) -> vfs::Result<usize> {
+        self.read_page_runs(offset, len, sink)
     }
 
     fn next_data(&self, from: u64) -> vfs::Result<Option<Range<u64>>> {

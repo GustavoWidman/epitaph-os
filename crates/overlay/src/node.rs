@@ -17,7 +17,7 @@ use spin::{Mutex, RwLock};
 use vfs::{
     ahead::Nearby, Access, AccessTimes, Acl, AclKind, Arrival, Cached, Change, Dev, DirEntry,
     DirectIo, Errno, FileType, FileUsage, Inode, Known, Metadata, NewNode, Page, Refresh,
-    RenameMode, Result, SetAttr, Shown, SleepyMutex, Tag, Told, Watcher, WriteAt, S_ISGID,
+    RenameMode, Result, RunSink, SetAttr, Shown, SleepyMutex, Tag, Told, Watcher, WriteAt, S_ISGID,
 };
 
 use crate::{
@@ -740,6 +740,11 @@ impl Inode for Node {
         if let Some(upper) = upper {
             upper.accessed(times);
         }
+    }
+
+    fn read_runs(&self, offset: u64, len: usize, sink: &mut RunSink<'_>) -> Result<usize> {
+        self.shared
+            .as_mounter(|| self.data()?.read_runs(offset, len, sink))
     }
 
     fn next_data(&self, from: u64) -> Result<Option<Range<u64>>> {

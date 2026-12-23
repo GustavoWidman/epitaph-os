@@ -6,8 +6,8 @@ use std::sync::{atomic::Ordering, Arc};
 use abi::{FallocFlags, OpenFlags, Timespec, AT_FDCWD};
 use common::*;
 use vfs::{
-    tmpfs::Tmpfs, AclKind, Dev, Errno, Host, MountFlags, PollEvents, TimeSet, Whence, WriteAt,
-    PAGE_SIZE,
+    copy_pieces, tmpfs::Tmpfs, AclKind, Dev, Errno, Host, MountFlags, PollEvents, TimeSet, Whence,
+    WriteAt, PAGE_SIZE,
 };
 
 #[test]
@@ -1002,5 +1002,33 @@ fn a_disk_is_durable_after_a_write_that_asks_for_it() {
         let (file, syncs) = open(flags, true);
         assert_eq!((file.write(&[1; 10]), syncs()), (Err(vfs::Errno::EIO), 1));
         assert_eq!(file.seek(0, vfs::Whence::Cur), Ok(0));
+    }
+}
+
+/// A filesystem may ask for the bytes of a write in any order, and again for
+/// those it has had.
+#[test]
+fn pieces_of_a_write_are_found_by_their_place() {
+    let whole: Vec<u8> = (0..=255).collect();
+    let pieces = [
+        &whole[..7],
+        &whole[7..100],
+        &[],
+        &whole[100..101],
+        &whole[101..],
+    ];
+    let asked = |skip: usize, len: usize| {
+        let mut to = vec![0; len];
+        let filled = copy_pieces(&pieces, skip, &mut to);
+        assert_eq!(filled, len.min(whole.len() - skip), "{len} from {skip}");
+        assert_eq!(to[..filled], whole[skip..][..filled], "{len} from {skip}");
+    };
+    for (skip, len) in [(100, 60), (0, 100), (100, 60), (6, 2), (0, 256), (250, 9)] {
+        asked(skip, len);
+    }
+    for skip in 0..=whole.len() {
+        for len in [0, 1, 94, 256] {
+            asked(skip, len);
+        }
     }
 }

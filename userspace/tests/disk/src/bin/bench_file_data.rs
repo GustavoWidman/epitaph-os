@@ -19,6 +19,7 @@ const PAGE: usize = 4096;
 const MIB: usize = 1 << 20;
 const LARGE: usize = 128 * MIB;
 const PATH: &str = "/bench-file-data";
+const O_SYNC: i32 = 0o4010000;
 const COPY: &str = "/bench-file-data-copy";
 
 /// The median of what `round` says it took, in `rounds` of them.
@@ -46,15 +47,16 @@ fn read_through(file: &File, buf: &mut [u8]) {
     }
 }
 
-fn copy(from: &File, to: &File) {
+/// Copies the first `len` bytes of `from` over those of `to`.
+fn copy(from: &File, to: &File, len: usize) {
     let (mut source, mut target) = (0_u64, 0_u64);
-    while source < LARGE as u64 {
+    while source < len as u64 {
         let args = [
             from.as_raw_fd() as u64,
             &raw mut source as u64,
             to.as_raw_fd() as u64,
             &raw mut target as u64,
-            LARGE as u64 - source,
+            len as u64 - source,
             0,
         ];
         let copied = must(call(Sys::copy_file_range, args), "copy_file_range");
@@ -128,11 +130,17 @@ fn main() {
         median(5, || {
             must(target.set_len(0), COPY);
             must(target.sync_all(), "fsync");
-            micros(|| copy(&file, &target))
+            micros(|| copy(&file, &target, LARGE))
         })
     });
     time("copy_over", "us", &mut || {
-        median(5, || micros(|| copy(&file, &target)))
+        median(5, || micros(|| copy(&file, &target, LARGE)))
+    });
+    let mut options = File::options();
+    let synced = must(options.write(true).custom_flags(O_SYNC).open(COPY), COPY);
+    must(synced.sync_all(), "fsync");
+    time("copy_synced_1m", "us", &mut || {
+        median(51, || micros(|| copy(&file, &synced, MIB)))
     });
     must(fs::remove_file(COPY), COPY);
     must(fs::remove_file(PATH), PATH);

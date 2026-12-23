@@ -635,6 +635,26 @@ pub enum AccessTimes {
     Strict,
 }
 
+/// What takes several pieces of a file at a time, one after another in the
+/// file, and returns how many of their bytes it took.
+pub type RunSink<'a> = dyn FnMut(&[&[u8]]) -> Result<usize> + 'a;
+
+/// Fills `to` with the bytes of `pieces`, taken as one after another, from
+/// `skip` on, and returns how many it filled: fewer where the pieces end. It is
+/// what [`Inode::write_from`] asks of its `fill`, in any order and as often as
+/// it likes.
+pub fn copy_pieces(pieces: &[&[u8]], mut skip: usize, to: &mut [u8]) -> usize {
+    let mut filled = 0;
+    for piece in pieces {
+        let from = skip.min(piece.len());
+        skip -= from;
+        let count = (piece.len() - from).min(to.len() - filled);
+        to[filled..filled + count].copy_from_slice(&piece[from..from + count]);
+        filled += count;
+    }
+    filled
+}
+
 /// A filesystem object. The VFS checks permissions, resolves names, and
 /// handles `.` and `..`; an inode sees only plain names of its own entries.
 ///
@@ -927,6 +947,15 @@ pub trait Inode: Any + Send + Sync {
     /// how many. `EOPNOTSUPP` or `EXDEV` if they have to be read and written.
     fn copy_range(&self, _offset: u64, _to: &dyn Inode, _at: u64, _len: usize) -> Result<usize> {
         Err(Errno::EOPNOTSUPP)
+    }
+
+    /// Reads like [`Inode::read_to`], but hands `sink` several pieces at a
+    /// time, one after another in the file, for a sink that takes many as
+    /// cheaply as one. A file that keeps its bytes in pages holds the pages
+    /// of those pieces, and no lock. `sink` returns how many bytes it took
+    /// of all the pieces.
+    fn read_runs(&self, offset: u64, len: usize, sink: &mut RunSink<'_>) -> Result<usize> {
+        self.read_to(offset, len, &mut |piece| sink(&[piece]))
     }
 
     /// The first bytes of a regular file from `from` on that no hole holds,

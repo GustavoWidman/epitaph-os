@@ -21,8 +21,8 @@ use crate::path::{Path, STATX_ATTRS_KNOWN, STATX_BASIC_STATS, STATX_SIZE};
 use crate::position::Position;
 use crate::xattr::SocketXattrs;
 use crate::{
-    Access, Cred, Dev, DirectIo, Errno, FileType, Flow, Inode, Metadata, Refresh, Result, SetAttr,
-    TimeSet, Told, WriteAt, WriteErrors, PAGE_SIZE,
+    Access, Cred, Dev, DirectIo, Errno, FileType, Flow, Inode, Metadata, Refresh, Result, RunSink,
+    SetAttr, TimeSet, Told, WriteAt, WriteErrors, PAGE_SIZE,
 };
 
 /// Appends the next bytes that a program writes to a buffer, which has room
@@ -1275,6 +1275,18 @@ impl OpenFile {
         }
     }
 
+    /// Reads like [`OpenFile::pread_to`], handing `sink` several pieces at a
+    /// time as [`Inode::read_runs`] does.
+    pub fn pread_runs(&self, len: usize, offset: i64, sink: &mut RunSink<'_>) -> Result<usize> {
+        if matches!(self.io, Io::Inode(_)) {
+            let inode = self.positional(offset, |access| access.readable())?;
+            if !self.direct(inode, offset as u64, len)? {
+                return inode.read_runs(offset as u64, len, sink);
+            }
+        }
+        self.pread_to(len, offset, &mut |piece| sink(&[piece]))
+    }
+
     /// Whether the file is read and written at offsets, not as a stream.
     pub fn has_offsets(&self) -> bool {
         match &self.io {
@@ -1435,6 +1447,8 @@ impl OpenFile {
     /// as [`Inode::write_from`] has it do: straight into a regular file's
     /// pages, or a few bytes to the stack for one that [copies](FileOps::copies)
     /// them. `None` for any other file, which takes a buffer.
+    // Out of line it costs a cached write of 4 KiB up to 2 %.
+    #[inline(always)]
     pub fn write_from(
         &self,
         flags: OpenFlags,
@@ -1467,6 +1481,7 @@ impl OpenFile {
 
     /// `pwrite64` as [`OpenFile::write_from`] writes; `None` for a file
     /// that takes a buffer.
+    #[inline(always)] // As above.
     pub fn pwrite_from(
         &self,
         flags: OpenFlags,
