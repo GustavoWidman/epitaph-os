@@ -9,7 +9,7 @@ use core::net::{IpAddr, SocketAddr};
 use abi::Errno;
 use net::{
     icmp::Error,
-    ip::{self, Route},
+    ip::{self, Datagram, Route},
     wire::udp::{self, Header},
     Packet, Payload,
 };
@@ -107,8 +107,19 @@ impl Tunnel for Receiver {
             let mut one = left.clone();
             one.truncate(each);
             left.advance(one.len());
-            self.take(&message, one);
+            let packet = self.packet(&message, self.protocol, &[], one.clone());
+            self.take(&message, packet, one);
         }
+    }
+
+    fn receive_whole(&self, message: &Message, datagram: &Datagram) -> bool {
+        let at = datagram.upper + udp::HEADER;
+        let data = message.data.clone();
+        let header = self.packet(message, self.protocol, &[], data.clone());
+        let mut packet = datagram.packet.take_out(at..datagram.end);
+        packet.enclose(header.head());
+        self.take(message, packet, data);
+        true
     }
 
     fn takes_unsummed(&self) -> bool {
@@ -117,11 +128,10 @@ impl Tunnel for Receiver {
 }
 
 impl Receiver {
-    /// Hands `data`, what one datagram of `message` had, to the tunnel that it
-    /// belongs to. Its sender hears if there is none.
-    fn take(&self, message: &Message, data: Payload) {
+    /// Hands `packet`, made of the `data` that one datagram of `message` had,
+    /// to the tunnel that it belongs to. Its sender hears if there is none.
+    fn take(&self, message: &Message, packet: Packet, data: Payload) {
         let arrival = &message.arrival;
-        let packet = self.packet(message, self.protocol, &[], data.clone());
         let Ok(datagram) = ip::parse(packet) else {
             return;
         };

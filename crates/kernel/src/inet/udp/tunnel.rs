@@ -8,7 +8,7 @@ use core::net::{IpAddr, SocketAddr};
 use abi::Errno;
 use net::{
     gso,
-    ip::{self, Route},
+    ip::{self, Datagram, Route},
     wire::udp,
     Bytes, Payload,
 };
@@ -27,6 +27,13 @@ pub trait Tunnel: Send + Sync {
     /// Takes a datagram, or several of one sender whose length
     /// `arrival.segment` says.
     fn receive(&self, message: Message);
+
+    /// Takes `message`, which `datagram` brought, whole although something is
+    /// left to do for the packet inside. If not, it comes again as that is
+    /// done.
+    fn receive_whole(&self, _message: &Message, _datagram: &Datagram) -> bool {
+        false
+    }
 
     /// Whether datagrams of IPv6 may come without a checksum.
     fn takes_unsummed(&self) -> bool {
