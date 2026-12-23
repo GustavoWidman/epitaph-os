@@ -45,6 +45,7 @@ pub mod socket;
 pub(crate) mod transmit;
 pub mod tun;
 pub mod tunnel;
+mod tunnel_ioctl;
 pub mod veth;
 pub mod virtio_net;
 pub mod vlan;

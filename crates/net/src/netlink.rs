@@ -1147,6 +1147,13 @@ impl Writer {
     }
 }
 
+/// The attributes that `fill` writes, without a message around them.
+pub fn attributes_of(fill: impl FnOnce(&mut AttributeWriter)) -> Vec<u8> {
+    let mut room = Room::new(Vec::new(), usize::MAX);
+    fill(&mut AttributeWriter(&mut room));
+    room.bytes
+}
+
 /// Adds attributes to a message.
 pub struct AttributeWriter<'a>(&'a mut Room);
 

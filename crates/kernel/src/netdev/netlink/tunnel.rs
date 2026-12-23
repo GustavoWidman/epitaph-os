@@ -298,16 +298,29 @@ fn embedding(data: &Attributes, held: Option<&Settings>) -> Result<Embedding> {
     Ok(embedding.ok_or(Errno::EINVAL)?)
 }
 
+/// [`settings`] of `data` for a call that takes no attributes.
+pub fn tunnel_settings(
+    flavor: Flavor,
+    data: &Attributes,
+    held: Option<&Settings>,
+) -> core::result::Result<Settings, Errno> {
+    settings(flavor, Some(data), held).map_err(|refused| refused.errno)
+}
+
 /// Changes `tunnel`, that of `interface`, to `next`: `EEXIST` if another one
 /// has the ends, or `EINVAL` if it would lead to one other end and did not, or
 /// the other way round.
-pub(super) fn change_tunnel(interface: &Interface, tunnel: &Tunnel, next: Settings) -> Result<()> {
+pub fn change_tunnel(
+    interface: &Interface,
+    tunnel: &Tunnel,
+    next: Settings,
+) -> core::result::Result<(), Errno> {
     let flavor = tunnel.flavor;
     let held = tunnel.settings();
     let leads = |remote: IpAddr| !remote.is_unspecified();
     let is_told = !flavor.is_over_v6() && !flavor.carries_frames();
     if is_told && leads(held.ends.remote) != leads(next.ends.remote) {
-        return Err(Errno::EINVAL.into());
+        return Err(Errno::EINVAL);
     }
     tunnel.change(next)?;
     if let Some(mtu) = tunnel.mtu_after(&held, interface) {
