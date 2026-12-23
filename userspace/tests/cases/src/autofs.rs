@@ -16,6 +16,9 @@ use super::{fail, sys};
 
 /// `struct autofs_v5_packet` with the end that alignment gives it.
 const PACKET: usize = 304;
+/// A name in the root of an indirect one that is missing, or that is idle.
+pub const MISSING_NAME: u32 = 3;
+pub const EXPIRE_NAME: u32 = 4;
 pub const MISSING: u32 = 5;
 pub const EXPIRE: u32 = 6;
 
@@ -103,6 +106,7 @@ pub struct Request {
     pub gid: u32,
     pub pid: i32,
     pub tgid: i32,
+    pub name: String,
 }
 
 /// An autofs with nothing mounted on it.
@@ -120,9 +124,18 @@ pub struct Autofs {
 impl Autofs {
     /// Mounts one on `path`, for the process group of the caller.
     pub fn new(path: &str) -> Autofs {
+        Autofs::of_type(path, "direct")
+    }
+
+    /// One in whose root each name has something mounted on it.
+    pub fn indirect(path: &str) -> Autofs {
+        Autofs::of_type(path, "indirect")
+    }
+
+    fn of_type(path: &str, kind: &str) -> Autofs {
         let (pipe, writer) = sys::pipe_pair();
         let pgrp = must(call(Sys::getpgid, [0]), "getpgid");
-        let options = format!("fd={writer},pgrp={pgrp},minproto=5,maxproto=5,direct");
+        let options = format!("fd={writer},pgrp={pgrp},minproto=5,maxproto=5,{kind}");
         must(mount_autofs(path, &options), "a mount of autofs");
         close(writer);
         let dev = must(fs::symlink_metadata(path), "the autofs").dev() as u32;
@@ -165,6 +178,7 @@ impl Autofs {
             gid: word(7),
             pid: word(8) as i32,
             tgid: word(9) as i32,
+            name: String::from_utf8_lossy(&bytes[44..][..word(10) as usize]).into(),
         })
     }
 
@@ -193,9 +207,7 @@ impl Autofs {
 
     /// Mounts a tmpfs with a `file` and a `dir`.
     pub fn fill(&self) {
-        must(mount("tmpfs", &self.path, "tmpfs", 0), "a tmpfs");
-        must(fs::write(format!("{}/file", self.path), "inside"), "a file");
-        must(fs::create_dir(format!("{}/dir", self.path)), "a directory");
+        fill(&self.path);
     }
 
     pub fn is_filled(&self) -> bool {
@@ -272,6 +284,13 @@ impl Drop for Autofs {
         close(self.pipe);
         while umount(&self.path, MNT_DETACH).is_ok() {}
     }
+}
+
+/// Mounts a tmpfs with a `file` and a `dir` on `path`.
+pub fn fill(path: &str) {
+    must(mount("tmpfs", path, "tmpfs", 0), "a tmpfs");
+    must(fs::write(format!("{path}/file"), "inside"), "a file");
+    must(fs::create_dir(format!("{path}/dir")), "a directory");
 }
 
 /// `mount` of an autofs on `path`.
