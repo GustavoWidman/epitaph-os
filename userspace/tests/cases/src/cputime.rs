@@ -1,9 +1,11 @@
 //! CPU time: what the clocks and `getrusage` say of it, and work that takes
 //! a given amount of it.
 
+use std::fs;
 use std::hint::black_box;
 use std::time::Duration;
 
+use super::fail;
 use super::identity::must;
 use super::raw::{call, Sys};
 use super::sys::Pid;
@@ -63,6 +65,18 @@ impl Usage {
             must(call(Sys::getrusage, [who as u64, address]), "getrusage");
         })
     }
+}
+
+/// The time that the host of the virtual machine took from CPU `id`, in whole
+/// ticks of 10 ms.
+pub fn stolen(id: usize) -> Duration {
+    let text = fs::read_to_string("/proc/stat").unwrap_or_else(|err| fail(err));
+    let name = format!("cpu{id} ");
+    let line = text.lines().find_map(|line| line.strip_prefix(&name));
+    let field = line.and_then(|line| line.split_whitespace().nth(7));
+    let ticks = field.and_then(|field| field.parse().ok());
+    let ticks: u64 = ticks.unwrap_or_else(|| fail(format!("no time stolen from CPU {id}")));
+    Duration::from_millis(ticks * 10)
 }
 
 /// Keeps the calling thread in user mode until it has run for `time`, but
