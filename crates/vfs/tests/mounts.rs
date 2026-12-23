@@ -592,6 +592,19 @@ fn mounts_are_shown_from_any_of_them_on() {
     assert_eq!(from(all[7] + 1, 200), all[8..208]);
     assert_eq!(from(all[all.len() - 1] + 1, usize::MAX), []);
 
+    let back_from = |last: u64, most: usize| {
+        let mut ids = Vec::new();
+        world.mounts.visit_roots_back_from(last, |at| {
+            ids.push(at.mount_id());
+            ids.len() < most
+        });
+        ids.reverse();
+        ids
+    };
+    assert_eq!(back_from(u64::MAX, usize::MAX), all);
+    assert_eq!(back_from(all[250], 200), all[51..=250]);
+    assert_eq!(back_from(all[0] - 1, usize::MAX), []);
+
     // One that goes meanwhile hides no other.
     let mut ids = Vec::new();
     world.mounts.visit_roots(|at| {

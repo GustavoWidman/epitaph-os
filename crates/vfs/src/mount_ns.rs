@@ -4,7 +4,7 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::ops::Deref;
+use core::ops::{Deref, RangeInclusive};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use cred::{Capability, Cred, NsCount, UserNs};
@@ -43,7 +43,7 @@ pub struct MountNs {
     /// The mount that has no other below it, set once.
     root: Once<Weak<Mount>>,
     /// Every mount of the tree, by id.
-    mounts: Mutex<Vec<Member>>,
+    mounts: Mutex<BTreeMap<u64, Member>>,
     /// How often the tree changed.
     changes: AtomicU64,
     family: Arc<Family>,
@@ -253,7 +253,11 @@ impl MountNs {
 
     /// The root of every mount of the tree, the oldest mount first.
     pub fn mount_roots(&self) -> Vec<Path> {
-        self.mounts.lock().iter().map(|it| it.root_path()).collect()
+        self.mounts
+            .lock()
+            .values()
+            .map(|it| it.root_path())
+            .collect()
     }
 
     /// Shows the roots without making a concurrent unmount fail. The
@@ -270,17 +274,37 @@ impl MountNs {
     /// the same way, until `visit` is false for one. This holds only a few of
     /// them at a time, so what others mount or unmount meanwhile may show or
     /// not.
-    pub fn visit_roots_from(&self, mut first: u64, mut visit: impl FnMut(&Path) -> bool) {
-        loop {
+    pub fn visit_roots_from(&self, first: u64, visit: impl FnMut(&Path) -> bool) {
+        self.visit_roots_in(first..=u64::MAX, false, visit);
+    }
+
+    /// The same for the mounts with the id `last` or a smaller one, the
+    /// newest first.
+    pub fn visit_roots_back_from(&self, last: u64, visit: impl FnMut(&Path) -> bool) {
+        self.visit_roots_in(0..=last, true, visit);
+    }
+
+    fn visit_roots_in(
+        &self,
+        mut ids: RangeInclusive<u64>,
+        back: bool,
+        mut visit: impl FnMut(&Path) -> bool,
+    ) {
+        while !ids.is_empty() {
             let some: Vec<_> = {
                 let mounts = self.mounts.lock();
-                let at = mounts.partition_point(|it| it.id < first);
-                mounts[at..].iter().take(SOME).map(Member::listed).collect()
+                let there = mounts.range(ids.clone()).map(|(_, member)| member);
+                match back {
+                    true => there.rev().take(SOME).map(Member::listed).collect(),
+                    false => there.take(SOME).map(Member::listed).collect(),
+                }
             };
-            let Some(last) = some.last() else {
-                return;
+            // No mount has the first number or the last.
+            ids = match some.last() {
+                Some(last) if back => *ids.start()..=last.id - 1,
+                Some(last) => last.id + 1..=*ids.end(),
+                None => return,
             };
-            first = last.id + 1;
             for mount in some {
                 let dentry = mount.root.clone();
                 if !visit(&Path { mount, dentry }) {
@@ -294,8 +318,7 @@ impl MountNs {
     /// shows it.
     pub fn listed_root(&self, id: u64) -> Option<Path> {
         let mounts = self.mounts.lock();
-        let at = mounts.binary_search_by_key(&id, |it| it.id).ok()?;
-        let mount = mounts[at].listed();
+        let mount = mounts.get(&id)?.listed();
         let dentry = mount.root.clone();
         Some(Path { mount, dentry })
     }
@@ -319,12 +342,7 @@ impl MountNs {
         }
         let mut mounts = self.mounts.lock();
         for member in tree.into_iter().map(Member::from) {
-            // Most are new. One that moves has its old place.
-            let at = match mounts.last() {
-                Some(last) if last.id > member.id => mounts.partition_point(|it| it.id < member.id),
-                _ => mounts.len(),
-            };
-            mounts.insert(at, member);
+            mounts.insert(member.id, member);
         }
         drop(mounts);
         self.changed();
@@ -333,14 +351,16 @@ impl MountNs {
     /// Gives `mount` a share for each CPU if it is in the tree.
     pub(crate) fn split(&self, mount: &Arc<Mount>) {
         let mut mounts = self.mounts.lock();
-        let member = mounts.iter_mut().find(|it| Arc::ptr_eq(it, mount));
-        member.into_iter().for_each(Member::split);
+        mounts
+            .get_mut(&mount.id)
+            .into_iter()
+            .for_each(Member::split);
     }
 
     /// Whether a mount of the tree sits on `dentry`.
     pub(crate) fn mounts_on(&self, dentry: &Arc<Dentry>) -> bool {
         let mounts = self.mounts.lock();
-        mounts.iter().any(|mount| mount.sits_on(dentry))
+        mounts.values().any(|mount| mount.sits_on(dentry))
     }
 
     /// `EINVAL` unless `path` is in the namespace's tree.
@@ -636,9 +656,13 @@ impl MountNs {
 
     /// Takes `gone` out of the list of the tree's mounts, and returns what
     /// the list had of them.
-    fn let_go(&self, gone: &BTreeSet<u64>) -> Vec<Member> {
-        let goes = |mount: &mut Member| gone.contains(&mount.id);
-        let members: Vec<_> = self.mounts.lock().extract_if(.., goes).collect();
+    fn let_go(&self, gone: &BTreeSet<u64>) -> BTreeMap<u64, Member> {
+        let mut members = BTreeMap::new();
+        let mut mounts = self.mounts.lock();
+        for (id, member) in gone.iter().filter_map(|id| mounts.remove_entry(id)) {
+            members.insert(id, member);
+        }
+        drop(mounts);
         if !members.is_empty() {
             self.changed();
         }
@@ -900,10 +924,10 @@ impl MountNs {
         (root, ns)
     }
 
-    /// A root of every mount of every namespace there is.
-    pub(crate) fn every_mount(&self) -> Vec<Path> {
-        let all = self.family.all();
-        all.iter().flat_map(|ns| ns.mount_roots()).collect()
+    pub(crate) fn visit_every_mount(&self, mut visit: impl FnMut(&Path)) {
+        for ns in self.family.all() {
+            ns.visit_roots(&mut visit);
+        }
     }
 
     /// Takes what is mounted on the file at `path`, whose name is gone, out
@@ -922,7 +946,7 @@ impl MountNs {
             let on = |mount: &&Arc<Mount>| mount.sits_on(&path.dentry);
             let mounts = ns.mounts.lock();
             let found: Vec<_> = mounts
-                .iter()
+                .values()
                 .map(Deref::deref)
                 .filter(on)
                 .cloned()
@@ -1004,7 +1028,7 @@ impl MountNs {
     pub fn shows_all_of(&self, name: &str, flags: MountFlags) -> bool {
         let _tree = tree();
         let mounts = self.mounts.lock();
-        mounts.iter().any(|mount| {
+        mounts.values().any(|mount| {
             mount.fs.name() == name
                 && mount.root.parent().is_none()
                 && mount.may_set_flags(flags | !(MountFlags::RDONLY | MountFlags::ATIME))
@@ -1024,11 +1048,11 @@ impl MountNs {
         if mounts.is_empty() {
             return Vec::new();
         }
-        let pinned = mounts.iter().map(|it| it.root.inode().pins_mounts());
+        let pinned = mounts.values().map(|it| it.root.inode().pins_mounts());
         let kept = pinned.flatten().cloned().collect();
         let mut gone = Gone::default();
         let tree = tree();
-        gone.dissolve(mounts.iter().map(|it| Arc::clone(it)).collect());
+        gone.dissolve(mounts.values().map(|it| Arc::clone(it)).collect());
         drop(tree);
         kept
     }

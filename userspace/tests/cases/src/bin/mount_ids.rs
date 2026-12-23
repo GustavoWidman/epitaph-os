@@ -27,6 +27,7 @@ const ATTR_IDMAP: u64 = 0x10_0000;
 
 const ROOT: u64 = u64::MAX;
 const REVERSE: u64 = 1;
+const MANY: usize = 300;
 
 const ATTR_RDONLY: u64 = 1;
 const ATTR_NOSUID: u64 = 2;
@@ -263,6 +264,27 @@ fn listed() {
     }
 }
 
+/// More mounts than the kernel looks at in one go.
+fn many_listed() {
+    let made = path("made");
+    for _ in 0..MANY {
+        must(mount("none", &made, "tmpfs", 0), "a tmpfs");
+    }
+    let all = list_in(id(HERE), 0, 0, 2 * MANY, 0).unwrap();
+    expect(all.len(), MANY, "all of many");
+    expect(all.is_sorted(), true, "in order");
+    let some = |after, room, flags| list_in(id(HERE), after, 0, room, flags);
+    let part = all[10..210].to_vec();
+    expect(some(all[9], 200, 0), Ok(part.clone()), "a part of many");
+    let reversed: Vec<u64> = part.into_iter().rev().collect();
+    expect(some(all[210], 200, REVERSE), Ok(reversed), "from its end");
+    let reversed: Vec<u64> = all.iter().rev().copied().collect();
+    expect(some(0, 2 * MANY, REVERSE), Ok(reversed), "from the last");
+    for _ in 0..MANY {
+        must(umount(&made, 0), "umount");
+    }
+}
+
 fn refused() {
     let here = id(HERE);
     let last = *list(ROOT).last().unwrap();
@@ -351,6 +373,7 @@ fn main() {
         mapped();
         shared();
         listed();
+        many_listed();
         refused();
         others();
     });
