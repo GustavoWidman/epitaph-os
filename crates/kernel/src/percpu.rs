@@ -91,6 +91,8 @@ pub struct PerCpu {
     pub(crate) pages: memory::Pages,
     /// The same of the pages of the kernel's own memory.
     pub(crate) tally: mm::tally::Tally,
+    /// The pages that programs asked for on this CPU, less those they gave up.
+    pub(crate) asked: mm::promise::Asked,
     pub(crate) profile: CpuProfile,
     pub(crate) echoes: Echoes,
     /// Serves this CPU's requests for random bytes.
@@ -184,6 +186,7 @@ pub fn create(id: usize, hardware_id: u64) -> &'static PerCpu {
         stock: Stock::new(),
         pages: memory::Pages::new(),
         tally: mm::tally::Tally::new(),
+        asked: mm::promise::Asked::new(),
         profile: CpuProfile::new(),
         echoes: Echoes::new(),
         random: IrqSpinLock::new(Generator::new()),

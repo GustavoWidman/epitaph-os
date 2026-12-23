@@ -391,18 +391,17 @@ impl AddressSpace {
         {
             object.will_run();
         }
-        self.vmas.insert(
-            start,
-            Vma {
-                start: VirtAddr::new(start),
-                end: VirtAddr::new(start + len),
-                protection,
-                sharing,
-                backing,
-                traits: self.future,
-                name,
-            },
-        );
+        let new = Vma {
+            start: VirtAddr::new(start),
+            end: VirtAddr::new(start + len),
+            protection,
+            sharing,
+            backing,
+            traits: self.future,
+            name,
+        };
+        self.counts.ask(new.asked() as i64);
+        self.vmas.insert(start, new);
         self.counts.grow(len / PAGE_SIZE as u64);
         self.join(start, start + len);
         Ok(VirtAddr::new(start))
@@ -544,8 +543,11 @@ impl AddressSpace {
         self.split_at(end);
         let root = self.root.table();
         let mut batch = Batch::new(Scope::User(&self.root));
+        let mut asked = 0;
         for vma in self.vmas.range_mut(start..end).map(|(_, vma)| vma) {
+            asked -= vma.asked() as i64;
             vma.protection = protection;
+            asked += vma.asked() as i64;
             // The first store to a page of a file that tracks them has to
             // fault, or nobody writes the page back or changes the times.
             let may_write = vma.sharing == Sharing::Shared
@@ -569,6 +571,7 @@ impl AddressSpace {
             });
         }
         drop(batch);
+        self.counts.ask(asked);
         self.join(start, end);
         Ok(())
     }
@@ -647,6 +650,7 @@ impl AddressSpace {
                 traits: self.future,
                 name: VmaName::Heap,
             };
+            self.counts.ask(new.asked() as i64);
             // The program may have changed what is there of the heap.
             let last = self.vmas.range_mut(..old_end).next_back();
             match last.map(|(_, vma)| vma) {
@@ -685,7 +689,8 @@ impl AddressSpace {
         let root = self.root.table();
         let mut result = Ok(());
         let mut table: Option<LeafTable> = None;
-        let (mut mapped, mut pages) = (self.mapped(), Resident::default());
+        let (mut mapped, mut asked) = (self.mapped(), self.asked());
+        let mut pages = Resident::default();
         // Other threads of this process may still write through the old
         // entries until every CPU has flushed them.
         let mut batch = Batch::new(Scope::User(&self.root));
@@ -695,6 +700,7 @@ impl AddressSpace {
                 if vma.traits.contains(Traits::DONT_FORK) {
                     child.vmas.remove(&vma.start.as_u64());
                     mapped -= vma.pages();
+                    asked -= vma.asked();
                     continue;
                 }
                 if let Some(copy) = child.vmas.get_mut(&vma.start.as_u64()) {
@@ -736,6 +742,7 @@ impl AddressSpace {
             });
         }
         child.counts.grow(mapped);
+        child.counts.ask(asked as i64);
         child.counts.bring(pages);
         result.map(|()| child)
     }
@@ -840,7 +847,9 @@ impl AddressSpace {
             self.split_at(start);
             self.split_at(old_end);
             let vma = self.vmas.get_mut(&start).expect("split at the start");
+            let asked = vma.asked();
             vma.end = VirtAddr::new(new_end);
+            self.counts.ask((vma.asked() - asked) as i64);
             self.counts.grow((new_end - old_end) / PAGE_SIZE as u64);
             self.join(start, new_end);
             return Ok(old);
@@ -913,6 +922,7 @@ impl AddressSpace {
         }
         copy.start = VirtAddr::new(target);
         copy.end = VirtAddr::new(target + len);
+        self.counts.ask(copy.asked() as i64);
         self.vmas.insert(target, copy);
         self.counts.grow(len / PAGE_SIZE as u64);
         self.join(target, target + len);
@@ -978,12 +988,14 @@ impl AddressSpace {
             left.traits = left.traits.changed(Traits::NONE, Traits::LOCK);
             self.vmas.insert(start, left);
         } else {
+            self.counts.ask(-(moved.asked() as i64));
             self.counts.shrink((end - start) / PAGE_SIZE as u64);
             self.note_free(start, end);
         }
-        self.counts.grow(new_len / PAGE_SIZE as u64);
         moved.start = VirtAddr::new(target);
         moved.end = VirtAddr::new(target + new_len);
+        self.counts.ask(moved.asked() as i64);
+        self.counts.grow(new_len / PAGE_SIZE as u64);
         self.vmas.insert(target, moved);
         self.join(target, target + new_len);
         Ok(VirtAddr::new(target))
@@ -1117,6 +1129,7 @@ impl AddressSpace {
         for key in starts {
             let vma = self.vmas.remove(&key).expect("listed mapping");
             self.counts.shrink(vma.pages());
+            self.counts.ask(-(vma.asked() as i64));
             if matches!(vma.backing, Backing::Object { .. }) {
                 self.remains.mappings.push(vma);
             }
@@ -1201,6 +1214,7 @@ impl AddressSpace {
         }
         self.root.release();
         debug_assert_eq!(self.vmas().map(Vma::pages).sum::<u64>(), self.mapped());
+        debug_assert_eq!(self.vmas().map(Vma::asked).sum::<u64>(), self.asked());
         let tables = &mut self.remains.tables;
         tables.take(self.root.table(), paging::USER_HALF, &mut |_| {
             unreachable!("the half ends where a table does")

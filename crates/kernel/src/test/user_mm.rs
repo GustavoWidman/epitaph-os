@@ -8,9 +8,10 @@ use crate::cgroup::memory::Choice;
 use crate::mm::{
     frame,
     paging::{self, shortage},
+    promise,
     user::{
         layout::{Layout, RANDOM_BITS, RANDOM_BITS_RANGE, STACK_GUARD, STACK_LIMIT},
-        Access, AddressSpace, Backing, Fault, Placement, Protection, Sharing, Traits, VmaName,
+        Access, AddressSpace, Backing, Fault, Placement, Protection, Sharing, Traits, Vma, VmaName,
     },
     VirtAddr, PAGE_SIZE, USER_END,
 };
@@ -32,6 +33,7 @@ pub(super) const TESTS: &[Test] = &[
     ("scan_skips_holes", || in_new_space(scan_skips_holes)),
     ("move_without_tables", || in_new_space(move_without_tables)),
     ("uncounted_zeroes", || in_new_space(uncounted_zeroes)),
+    ("asked", || in_new_space(asked)),
 ];
 
 fn returns_memory() -> TestResult {
@@ -651,4 +653,118 @@ fn move_without_tables(space: &mut AddressSpace) -> TestResult {
         back == Ok(places[0]) && whole(space, places[0]),
         "a move back needed memory",
     )
+}
+
+/// What a program asked for is the sum over its mappings after every change of
+/// them, and all programs together asked for what each did.
+fn asked(space: &mut AddressSpace) -> TestResult {
+    const PAGES: u64 = 48;
+    const STEPS: usize = 20_000;
+    let others = promise::asked();
+    let same = |spaces: &[&AddressSpace]| {
+        for space in spaces {
+            let walked: u64 = space.vmas().map(Vma::asked).sum();
+            check(space.asked() == walked, "not the sum over the mappings")?;
+        }
+        let all: u64 = spaces.iter().map(|space| space.asked()).sum();
+        check(
+            promise::asked() - others == all as i64,
+            "not the sum over the programs",
+        )
+    };
+    let base = VirtAddr::new(0x40_0000_0000);
+    let heap = VirtAddr::new(0x80_0000_0000);
+    space.init_brk(heap);
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut below = |end: u64| {
+        state = state
+            .wrapping_mul(0x5851_f42d_4c95_7f2d)
+            .wrapping_add(0x1405_7b7e_f767_814f);
+        (state >> 33) % end
+    };
+    let traits = [
+        Traits::NO_RESERVE,
+        Traits::GROWS_DOWN,
+        Traits::DONT_FORK,
+        Traits::WIPE_ON_FORK,
+        Traits::LOCKED,
+    ];
+    let mut changes = [0; 9];
+    let mut failed_forks = 0;
+    for _ in 0..STEPS {
+        let (start, pages) = (at(base, below(PAGES) * PAGE), 1 + below(8));
+        let (len, end) = ((pages * PAGE) as usize, start.as_u64() + pages * PAGE);
+        let protection = [Protection::NONE, Protection::READ, RW, RW][below(4) as usize];
+        let kind = below(9) as usize;
+        // Many of them find nothing mapped, or half of it, and change nothing.
+        let is_done = match kind {
+            0 | 1 => {
+                let sharing = [Sharing::Private, Sharing::Shared][(below(4) == 0) as usize];
+                let place = Placement::Fixed(start);
+                anonymous(space, place, pages, protection, sharing).is_ok()
+            }
+            2 => space.unmap(start, len).is_ok(),
+            3 => space.protect(start, len, protection).is_ok(),
+            4 => {
+                let some = traits[below(5) as usize];
+                let (add, remove) = match below(2) {
+                    0 => (some, Traits::NONE),
+                    _ => (Traits::NONE, some),
+                };
+                space.change_traits(start.as_u64()..end, add, remove);
+                true
+            }
+            5 => {
+                let old_len = below(pages + 1) * PAGE;
+                let to = match below(3) {
+                    0 => None,
+                    1 => Some(Placement::Anywhere),
+                    _ => Some(Placement::Fixed(at(base, below(PAGES) * PAGE))),
+                };
+                space.remap(start, old_len as usize, len, to, false).is_ok()
+            }
+            6 => {
+                let to = Some(Placement::Fixed(at(base, below(PAGES) * PAGE)));
+                space.remap(start, len, len, to, true).is_ok()
+            }
+            7 => {
+                let brk = at(heap, below(PAGES * PAGE));
+                space.set_brk(brk) == brk
+            }
+            // A stack may grow for it.
+            _ => space.handle_fault(start, Access::Write).is_ok(),
+        };
+        changes[kind] += is_done as usize;
+        same(&[space])?;
+        if below(16) == 0 {
+            // Some forks run out of memory for tables.
+            shortage::LEFT.store(below(8), Ordering::Relaxed);
+            let child = space.fork();
+            shortage::LEFT.store(u64::MAX, Ordering::Relaxed);
+            match &child {
+                Ok(child) => same(&[space, child])?,
+                Err(_) => failed_forks += 1,
+            }
+            drop(child);
+            same(&[space])?;
+        }
+        // What moved to where there was room stays out of the way.
+        if below(64) == 0 {
+            let moved: Vec<_> = space
+                .vmas()
+                .filter(|vma| vma.start > heap)
+                .map(|vma| (vma.start, vma.pages()))
+                .collect();
+            for (start, pages) in moved {
+                let _ = space.unmap(start, (pages * PAGE) as usize);
+            }
+            same(&[space])?;
+        }
+    }
+    check(
+        changes.iter().all(|&count| count > 50) && failed_forks > 50,
+        "too few of the changes were made",
+    )?;
+    space.clear();
+    same(&[space])
 }

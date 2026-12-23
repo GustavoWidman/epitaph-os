@@ -45,7 +45,7 @@ use crate::{
     mm::{
         self, promise,
         tally::{self, Use},
-        user::{layout, Traits, Vma},
+        user::layout,
     },
     namespace::{Clock, Net},
     netdev, percpu,
@@ -1491,16 +1491,7 @@ fn vmstat(out: &mut Lines) {
 /// can need a copy of each of its pages. Those that are shared count once,
 /// however often they are mapped.
 fn committed(shared: u64) -> u64 {
-    let mut total = shared;
-    process::for_each_mm(|mm| {
-        mm.with(|space| {
-            let is_asked_for =
-                |vma: &&Vma| vma.is_asked_for() || vma.traits.contains(Traits::GROWS_DOWN);
-            let pages = space.vmas().filter(is_asked_for).map(Vma::pages);
-            total += pages.sum::<u64>();
-        })
-    });
-    total
+    shared.saturating_add_signed(promise::asked().max(0))
 }
 
 fn meminfo(out: &mut Lines) {

@@ -105,7 +105,9 @@ impl AddressSpace {
             return Err(Fault::Unmapped);
         }
         let mut stack = self.vmas.remove(&start).expect("it is there");
+        let asked = stack.asked();
         stack.start = VirtAddr::new(page);
+        self.counts.ask((stack.asked() - asked) as i64);
         self.note_needed(stack.needs_from());
         self.vmas.insert(page, stack);
         self.counts.grow(more);
