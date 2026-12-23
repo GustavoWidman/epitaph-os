@@ -11,15 +11,19 @@
 //! Routes name interfaces by index only.
 
 mod rule;
+mod sweep;
 mod trie;
 
 use alloc::{sync::Arc, vec::Vec};
 use core::{
     cmp::{Ordering, Reverse},
+    mem,
     net::IpAddr,
 };
 
 pub use rule::{Action, Flow, Interface, Refusal, Rule, Rules, PROTOCOL_KERNEL as RULE_AT_BOOT};
+use sweep::Leaving;
+pub use sweep::{Budget, Sweep};
 use trie::{Key, Trie};
 
 /// Table ids.
@@ -469,25 +473,19 @@ impl Table {
         }
     }
 
-    /// See [`Tables::each`].
-    fn each<'a>(
+    /// Offers `visit` the routes to each destination, in the order dumps list
+    /// them, from those to `first` on, until it returns `false`. Returns
+    /// whether it never did.
+    fn lists<'a>(
         &'a self,
         v6: bool,
-        after: Option<Spot>,
-        mut visit: impl FnMut(Spot, &'a Route) -> bool,
+        first: Option<Prefix>,
+        mut visit: impl FnMut(&'a [Route]) -> bool,
     ) -> bool {
-        let after = after.map(|spot| (spot.dst.key(), spot.within));
-        let from = after.map_or(0, |(key, _)| if v6 { key.last() } else { key.bits });
+        let first = first.map(Prefix::key);
+        let from = first.map_or(0, |key| if v6 { key.last() } else { key.bits });
         let mut give = |key: Key, routes: &'a [Route]| {
-            let first = after.map_or(0, |(last, within)| match listing(key, last, v6) {
-                Ordering::Less => routes.len(),
-                Ordering::Equal => within + 1,
-                Ordering::Greater => 0,
-            });
-            let rest = routes.iter().enumerate().skip(first);
-            let spot = |within, dst| Spot { dst, within };
-            rest.map(|(at, route)| (spot(at, route.dst), route))
-                .all(|(spot, route)| visit(spot, route))
+            first.is_some_and(|first| listing(key, first, v6).is_lt()) || visit(routes)
         };
         // The prefixes that others go before which are still to come.
         let mut open: Vec<(Key, &[Route])> = Vec::new();
@@ -562,6 +560,8 @@ impl From<Refusal> for NoRoute {
 pub struct Found<'a> {
     pub route: &'a Route,
     pub hop: Hop,
+    /// The source address it prefers.
+    pub source: Option<IpAddr>,
 }
 
 /// Every table, and the rules that lead to them.
@@ -575,6 +575,8 @@ pub struct Tables {
     particular: bool,
     /// Some IPv4 route to this machine was not for an address it has.
     local: bool,
+    /// What goes from the routes, if something does.
+    leaving: Option<Arc<Leaving>>,
 }
 
 impl Default for Tables {
@@ -592,6 +594,7 @@ impl Tables {
             v6: Rules::new(true),
             particular: false,
             local: false,
+            leaving: None,
         }
     }
 
@@ -661,29 +664,25 @@ impl Tables {
     /// Changes the routes to `dst` in table `id`, and forgets what is left
     /// empty.
     fn change<R>(&mut self, id: u32, dst: Prefix, change: impl FnOnce(&mut Vec<Route>) -> R) -> R {
+        let result = self.edit(id, dst, change);
+        self.forget_empty_tables();
+        result
+    }
+
+    fn forget_empty_tables(&mut self) {
+        self.tables
+            .retain(|table| !table.v4.is_empty() || !table.v6.is_empty());
+    }
+
+    /// [`Tables::change`], which may leave the table empty.
+    fn edit<R>(&mut self, id: u32, dst: Prefix, change: impl FnOnce(&mut Vec<Route>) -> R) -> R {
         let routes = self.family_mut(id, dst.addr.is_ipv6());
         let list = routes.entry(dst.key(), Vec::new);
         let result = change(list);
         if list.is_empty() {
             routes.remove(dst.key());
         }
-        self.tables
-            .retain(|table| !table.v4.is_empty() || !table.v6.is_empty());
         result
-    }
-
-    /// Every route `wanted` picks, in the order dumps list them.
-    pub fn list(&self, wanted: impl Fn(&Route) -> bool) -> Vec<&Route> {
-        let mut all = Vec::new();
-        for table in &self.tables {
-            for v6 in [false, true] {
-                table.each(v6, None, |_, route| {
-                    all.extend(wanted(route).then_some(route));
-                    true
-                });
-            }
-        }
-        all
     }
 
     /// The ids of the tables from `first` on, in their order.
@@ -695,14 +694,35 @@ impl Tables {
     /// Offers `visit` the routes of a family in table `id`, in the order
     /// dumps list them, until it returns `false`: those behind `after`, or
     /// all of them. Returns whether there are no more.
-    pub fn each<'a>(
-        &'a self,
+    pub fn each(
+        &self,
         id: u32,
         v6: bool,
         after: Option<Spot>,
-        visit: impl FnMut(Spot, &'a Route) -> bool,
+        mut visit: impl FnMut(Spot, &Route) -> bool,
     ) -> bool {
-        (self.table(id)).is_none_or(|table| table.each(v6, after, visit))
+        let Some(table) = self.table(id) else {
+            return true;
+        };
+        table.lists(v6, after.map(|spot| spot.dst), |routes| {
+            let dst = routes[0].dst;
+            let after = after.filter(|spot| spot.dst == dst);
+            let first = after.map_or(0, |spot| spot.within + 1);
+            let mut rest = routes.iter().enumerate().skip(first);
+            rest.all(|(within, route)| {
+                let spot = Spot { dst, within };
+                match &self.leaving {
+                    Some(leaving) => leaving.show(route, |route| visit(spot, route)),
+                    None => visit(spot, route),
+                }
+            })
+        })
+    }
+
+    /// Whether `selector` matches a route.
+    pub fn has(&self, selector: &Selector) -> bool {
+        let mut routes = self.at(selector.table, selector.dst).iter();
+        routes.any(|route| selector.matches(route))
     }
 
     /// Adds `route` as Linux's `fib_table_insert` does for IPv4 and
@@ -790,56 +810,33 @@ impl Tables {
         }))
     }
 
-    /// Removes the routes `gone` picks, as when an address goes away, and
-    /// returns them.
-    pub fn remove_where(&mut self, gone: impl Fn(&Route) -> bool) -> Vec<Route> {
-        let removed: Vec<Route> = self.list(&gone).into_iter().cloned().collect();
-        let mut last = None;
-        for route in &removed {
-            if last.replace((route.table, route.dst)) != Some((route.table, route.dst)) {
-                self.change(route.table, route.dst, |list| list.retain(|r| !gone(r)));
-            }
+    /// Removes the routes to `dst` in table `id` that `gone` picks, and returns
+    /// them.
+    pub fn take(&mut self, id: u32, dst: Prefix, gone: impl Fn(&Route) -> bool) -> Vec<Route> {
+        if !self.at(id, dst).iter().any(&gone) {
+            return Vec::new();
         }
-        removed
+        self.change(id, dst, |list| {
+            let (gone, kept) = mem::take(list).into_iter().partition(gone);
+            *list = kept;
+            gone
+        })
     }
 
-    /// Takes interface `oif` out of the routes of one family with several
-    /// hops; the last hop stays.
-    pub fn forget_hops(&mut self, oif: u32, v6: bool) {
-        let leaves =
-            |r: &Route| r.dst.addr.is_ipv6() == v6 && !r.several().is_empty() && r.passes(oif);
-        let several: Vec<Route> = self.list(leaves).into_iter().cloned().collect();
-        for route in several {
-            let kept: Vec<Hop> = route.hops().filter(|hop| hop.oif != oif).collect();
-            if kept.is_empty() {
-                continue;
-            }
-            self.change(route.table, route.dst, |list| {
-                for held in list.iter_mut().filter(|r| **r == route) {
-                    held.set_hops(&kept);
-                }
-            });
+    /// The way `flow` goes over `route`, unless that is about to go.
+    #[inline]
+    fn way<'a>(
+        &self,
+        route: &'a Route,
+        flow: &Flow,
+        usable: impl Fn(u32) -> bool,
+    ) -> Option<Found<'a>> {
+        if let Some(leaving) = &self.leaving {
+            return leaving.way(route, flow, usable);
         }
-    }
-
-    /// Leaves the choice of a source to the IPv6 routes that prefer one of
-    /// the addresses `lost`.
-    pub fn forget_sources(&mut self, lost: impl Fn(IpAddr) -> bool) {
-        let prefers = |route: &Route| {
-            let source = route.prefsrc.filter(|source| source.is_ipv6());
-            source.is_some_and(&lost)
-        };
-        let mut found: Vec<(u32, Prefix)> = (self.list(prefers).iter())
-            .map(|route| (route.table, route.dst))
-            .collect();
-        found.dedup();
-        for (table, dst) in found {
-            self.change(table, dst, |list| {
-                for route in list.iter_mut().filter(|route| prefers(route)) {
-                    route.prefsrc = None;
-                }
-            });
-        }
+        let hop = route.choose(flow, usable)?;
+        let source = route.prefsrc;
+        Some(Found { route, hop, source })
     }
 
     /// The way `flow` goes: the tables its rules lead to in order, in each
@@ -858,8 +855,7 @@ impl Tables {
                         if route.tos != 0 && route.tos != flow.tos {
                             return None;
                         }
-                        let hop = route.choose(flow, &usable)?;
-                        Some(Found { route, hop })
+                        self.way(route, flow, &usable)
                     })
                 })
                 .filter(|found| {
@@ -881,8 +877,9 @@ impl Tables {
     pub fn local(&self, addr: IpAddr, oif: Option<u32>) -> Option<Kind> {
         let table = self.table(table::LOCAL)?.family(addr.is_ipv6());
         table.find(bits(addr), |list| {
+            let goes = |route| (self.leaving.as_ref()).is_some_and(|it| it.takes(route));
             list.iter()
-                .find(|route| oif.is_none_or(|oif| route.oif == oif))
+                .find(|route| oif.is_none_or(|oif| route.oif == oif) && !goes(route))
                 .map(|route| route.kind)
         })
     }
@@ -906,8 +903,7 @@ impl Tables {
                     if !v6 && route.scope < scope::LINK {
                         return None;
                     }
-                    let hop = route.choose(&flow, |_| true)?;
-                    Some(Found { route, hop })
+                    self.way(route, &flow, |_| true)
                 })
             })
         });
@@ -977,7 +973,26 @@ mod tests {
     }
 
     fn all(tables: &Tables) -> Vec<Route> {
-        tables.list(|_| true).into_iter().cloned().collect()
+        let mut all = Vec::new();
+        for id in tables.ids(0) {
+            for v6 in [false, true] {
+                tables.each(id, v6, None, |_, route| {
+                    all.push(route.clone());
+                    true
+                });
+            }
+        }
+        all
+    }
+
+    /// Begins `sweep` and goes on until it is over.
+    fn finish(tables: &mut Tables, sweep: Sweep) {
+        tables.sweep(sweep);
+        let mut budget = Budget {
+            looks: usize::MAX,
+            changes: usize::MAX,
+        };
+        assert!(tables.go_on(&mut budget, |_| {}));
     }
 
     /// The table udhcpc leaves on QEMU's user network.
@@ -1088,7 +1103,8 @@ mod tests {
         );
         assert_eq!(look(&tables, v4(1, 1, 1, 1), 0), None);
         // A prefix is listed after those inside it.
-        let listed: Vec<_> = (tables.list(|r| r.table == table::MAIN).iter())
+        let listed: Vec<_> = (all(&tables).iter())
+            .filter(|route| route.table == table::MAIN)
             .map(|r| r.dst.addr)
             .collect();
         assert_eq!(listed, [v6("fe80::"), v6("fec0::"), v6("::")]);
@@ -1247,7 +1263,11 @@ mod tests {
             Err(Error::NotFound)
         );
         assert!(tables.delete(&Selector::new(table::LOCAL, host)).is_ok());
-        assert_eq!(tables.remove_where(|route| route.oif == 2).len(), 2);
+        let gone = |route: &Route| route.oif == 2;
+        let taken: Vec<Route> = (all(&tables).iter())
+            .flat_map(|route| tables.take(route.table, route.dst, gone))
+            .collect();
+        assert_eq!(taken.len(), 2);
         assert_eq!(all(&tables).len(), 1);
         assert!(!tables.has_table(table::MAIN));
     }
@@ -1344,14 +1364,14 @@ mod tests {
         assert_eq!(share(0, &[2, 3]), [0, 0, 20, 60, 0]);
         assert_eq!(share(3, &[2, 3, 4]), [0, 0, 0, 80, 0]);
         assert_eq!(share(0, &[]), [0; 5]);
-        tables.forget_hops(3, true);
+        finish(&mut tables, Sweep::Hops { oif: 3, v6: true });
         assert_eq!(all(&tables)[0].several(), hops);
-        tables.forget_hops(3, false);
+        finish(&mut tables, Sweep::Hops { oif: 3, v6: false });
         assert_eq!(all(&tables)[0].several(), [hops[0], hops[2]]);
-        tables.forget_hops(2, false);
+        finish(&mut tables, Sweep::Hops { oif: 2, v6: false });
         let last = &all(&tables)[0];
         assert_eq!((last.oif, last.several().len(), &last.extra), (4, 0, &None));
-        tables.forget_hops(4, false);
+        finish(&mut tables, Sweep::Hops { oif: 4, v6: false });
         assert_eq!(all(&tables).len(), 1);
     }
 
@@ -1403,7 +1423,8 @@ mod tests {
         for route in [from(gone, 1), from(kept, 2), from(gone, 3), v4_route] {
             tables.insert(route, Insert::ADD).unwrap();
         }
-        tables.forget_sources(|source| source == gone || source == v4_source);
+        let lost = Arc::new([gone, v4_source].into());
+        finish(&mut tables, Sweep::Sources(lost));
         let sources: Vec<_> = all(&tables).iter().map(|route| route.prefsrc).collect();
         assert_eq!(sources, [Some(v4_source), None, Some(kept), None]);
     }

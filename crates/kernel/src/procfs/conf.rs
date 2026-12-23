@@ -125,15 +125,17 @@ pub(super) fn write(net: &Net, family: Family, whose: Whose, at: usize, text: &[
             .ok()
             .and_then(|s| s.trim().parse().ok())
             .ok_or(Errno::EIO)?;
-        return net.change(|draft| draft.set_secret(whose, secret));
+        return net.between_sweeps(|| net.change(|draft| draft.set_secret(whose, secret)));
     }
     if family == Family::V4 && V4::ALL[at] == V4::Forwarding {
         check_forwarder(net)?;
     }
     let value = parse(text)?;
-    net.change(|draft| match family {
-        Family::V4 => draft.configure_v4(whose, V4::ALL[at], value),
-        Family::V6 => draft.configure_v6(whose, V6::ALL[at], value),
+    net.between_sweeps(|| {
+        net.change(|draft| match family {
+            Family::V4 => draft.configure_v4(whose, V4::ALL[at], value),
+            Family::V6 => draft.configure_v6(whose, V6::ALL[at], value),
+        })
     })
 }
 
@@ -161,5 +163,5 @@ pub(super) fn ip_forward(net: &Net) -> String {
 pub(super) fn set_ip_forward(net: &Net, text: &[u8]) -> Result<()> {
     check_forwarder(net)?;
     let value = parse(text)?;
-    net.change(|draft| draft.configure_v4(Whose::All, V4::Forwarding, value))
+    net.between_sweeps(|| net.change(|draft| draft.configure_v4(Whose::All, V4::Forwarding, value)))
 }

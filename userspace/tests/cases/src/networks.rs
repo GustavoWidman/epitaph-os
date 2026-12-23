@@ -376,6 +376,29 @@ impl Machine {
         self.ask(RTM_NEWROUTE, CREATE, &body, &attributes)
     }
 
+    /// Asks for a route to each of the addresses `to` out of interface `name`,
+    /// many in one send. No answer says whether they came.
+    pub fn routes(&self, name: &str, to: impl IntoIterator<Item = IpAddr>) {
+        let index = self.index(name).to_ne_bytes();
+        let mut to = to.into_iter().peekable();
+        while to.peek().is_some() {
+            let mut requests = Vec::new();
+            for address in to.by_ref().take(500) {
+                let (family, bytes) = octets(address);
+                let mut body = rtmsg(family, prefix(&address.to_string()).1);
+                let scope = if address.is_ipv4() { RT_SCOPE_LINK } else { 0 };
+                (body[6], body[7]) = (scope, RTN_UNICAST);
+                let request = Request::new(RTM_NEWROUTE, NLM_F_CREATE, 0, &body);
+                let Request(mut one) = request.attr(RTA_DST, &bytes).attr(RTA_OIF, &index);
+                let length = one.len() as u32;
+                one[..4].copy_from_slice(&length.to_ne_bytes());
+                requests.extend(one);
+            }
+            let sent = netlink::tell(&self.netlink, None, &requests, 0);
+            must(sent, "requests for routes");
+        }
+    }
+
     /// Adds a route to `to` by the gateway `via`.
     pub fn route(&self, to: &str, via: &str) {
         expect(self.try_route(RTN_UNICAST, to, via, &[]), 0, "a route");

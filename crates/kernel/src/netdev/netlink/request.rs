@@ -116,7 +116,21 @@ pub fn request(net: &Net, asker: &Asker, request: &Message) -> Result<Answer> {
         };
         return dump(net, asker.strict, family, request, header).map(Answer::Dump);
     }
-    let bridges = u32::from(family) == AF_BRIDGE;
+    if get {
+        return change_or_get(net, asker, request, origin, reply);
+    }
+    net.between_sweeps(|| change_or_get(net, asker, request, origin, reply))
+}
+
+fn change_or_get(
+    net: &Net,
+    asker: &Asker,
+    request: &Message,
+    origin: Origin,
+    reply: Header,
+) -> Result<Answer> {
+    let header = request.header;
+    let bridges = request.body().first().map(|&family| family.into()) == Some(AF_BRIDGE);
     match header.kind {
         kind::NEW_QDISC
         | kind::DEL_QDISC

@@ -159,7 +159,7 @@ impl Draft {
             let Some(link) = self.config.link(address.ifindex).cloned() else {
                 continue;
             };
-            self.changes.push(Change::NewAddress(address));
+            self.tell(Change::NewAddress(address));
             self.add_address_routes(&link, &address);
             if address.scope == scope::LINK {
                 self.effects.push(Effect::SolicitRouters(link.interface));
@@ -193,8 +193,9 @@ impl Draft {
         address.flags = address.flags & !OPTIMISTIC | DADFAILED;
         let failed = *address;
         if optimistic {
-            self.drop_routes(|r| {
-                r.oif == index && r.kind == RouteKind::Local && r.dst.addr() == failed.addr
+            let host = Prefix::new(failed.addr, 128).expect("a host prefix");
+            self.drop_routes(table::LOCAL, host, |route| {
+                route.oif == index && route.kind == RouteKind::Local
             });
         }
         if failed.flags & STABLE_PRIVACY == 0
@@ -204,7 +205,7 @@ impl Draft {
             return self.configure_v6(Whose::Interface(index), V6::DisableIpv6, 1);
         }
         if failed.flags & PERMANENT != 0 {
-            self.changes.push(Change::NewAddress(failed));
+            self.tell(Change::NewAddress(failed));
         } else {
             self.remove_address(&failed)?;
         }

@@ -1,0 +1,455 @@
+//! Routes that go or change because an interface or an address did.
+//!
+//! They may be as many as a program cared to add, so they do not go at once.
+//! A [`Sweep`] counts from the moment it begins: whoever looks for a route or
+//! lists them passes over those that it takes and finds the others as it
+//! leaves them, so that no packet sees anything between the state before and
+//! the one after. [`Tables::go_on`] then takes them out of the tables, some at
+//! a time.
+
+use alloc::{
+    collections::{BTreeSet, VecDeque},
+    sync::Arc,
+    vec::Vec,
+};
+use core::net::IpAddr;
+
+use super::{Flow, Found, Hop, Prefix, Route, Table, Tables};
+
+/// What goes from the routes.
+#[derive(Clone)]
+pub enum Sweep {
+    /// The routes that `takes` picks.
+    Routes {
+        takes: Arc<dyn Fn(&Route) -> bool + Send + Sync>,
+        /// Nobody hears of those of IPv4, as on Linux when they go with an
+        /// interface.
+        is_quiet: bool,
+    },
+    /// Interface `oif`, from the routes of a family with several hops. The
+    /// last hop stays.
+    Hops { oif: u32, v6: bool },
+    /// Addresses, as the sources that IPv6 routes prefer.
+    Sources(Arc<BTreeSet<IpAddr>>),
+}
+
+/// What becomes of a route.
+enum Fate {
+    Stays,
+    /// It goes, and nobody hears of it if that is `true`.
+    Goes(bool),
+    Becomes(Route),
+}
+
+impl Sweep {
+    fn fate(&self, route: &Route) -> Fate {
+        let v6 = route.dst.addr.is_ipv6();
+        match self {
+            Sweep::Routes { takes, is_quiet } if takes(route) => Fate::Goes(*is_quiet && !v6),
+            Sweep::Hops { oif, v6: family } if *family == v6 && !route.several().is_empty() => {
+                let kept: Vec<Hop> = route.hops().filter(|hop| hop.oif != *oif).collect();
+                if kept.is_empty() || kept.len() == route.several().len() {
+                    return Fate::Stays;
+                }
+                let mut route = route.clone();
+                route.set_hops(&kept);
+                Fate::Becomes(route)
+            }
+            Sweep::Sources(lost) if v6 && route.prefsrc.is_some_and(|it| lost.contains(&it)) => {
+                Fate::Becomes(Route {
+                    prefsrc: None,
+                    ..route.clone()
+                })
+            }
+            _ => Fate::Stays,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Pending {
+    sweep: Sweep,
+    /// The destinations it is over for, wherever it is, by table.
+    done: BTreeSet<(u32, Prefix)>,
+}
+
+/// The sweeps that are not over, in their order.
+#[derive(Clone, Default)]
+pub(super) struct Leaving {
+    pending: VecDeque<Pending>,
+    /// The table and the destination that the first of them came to.
+    last: Option<(u32, Prefix)>,
+}
+
+impl Leaving {
+    /// What all of them make of `route`.
+    fn fate(&self, route: &Route) -> Fate {
+        let place = (route.table, route.dst);
+        let mut fate = Fate::Stays;
+        for pending in &self.pending {
+            if pending.done.contains(&place) {
+                continue;
+            }
+            let route = match &fate {
+                Fate::Becomes(route) => route,
+                _ => route,
+            };
+            match pending.sweep.fate(route) {
+                Fate::Stays => {}
+                Fate::Goes(is_quiet) => return Fate::Goes(is_quiet),
+                becomes => fate = becomes,
+            }
+        }
+        fate
+    }
+
+    pub(super) fn takes(&self, route: &Route) -> bool {
+        matches!(self.fate(route), Fate::Goes(_))
+    }
+
+    /// Shows `route` to `visit` as it is in the end, if it still is there.
+    /// Otherwise it is as if `visit` returned `true`.
+    pub(super) fn show(&self, route: &Route, visit: impl FnOnce(&Route) -> bool) -> bool {
+        match self.fate(route) {
+            Fate::Stays => visit(route),
+            Fate::Goes(_) => true,
+            Fate::Becomes(route) => visit(&route),
+        }
+    }
+
+    /// The way of `flow` over `route`.
+    #[cold]
+    pub(super) fn way<'a>(
+        &self,
+        route: &'a Route,
+        flow: &Flow,
+        usable: impl Fn(u32) -> bool,
+    ) -> Option<Found<'a>> {
+        let (hop, source) = match self.fate(route) {
+            Fate::Stays => (route.choose(flow, usable)?, route.prefsrc),
+            Fate::Goes(_) => return None,
+            Fate::Becomes(route) => (route.choose(flow, usable)?, route.prefsrc),
+        };
+        Some(Found { route, hop, source })
+    }
+}
+
+/// How much one step does.
+pub struct Budget {
+    /// How many routes it looks at,
+    pub looks: usize,
+    /// and how many it changes. Those to one destination go together.
+    pub changes: usize,
+}
+
+impl Tables {
+    /// Begins `sweep`, behind those that are not over.
+    pub fn sweep(&mut self, sweep: Sweep) {
+        let done = BTreeSet::new();
+        let leaving = self.leaving.get_or_insert_default();
+        let pending = &mut Arc::make_mut(leaving).pending;
+        pending.push_back(Pending { sweep, done });
+    }
+
+    pub fn is_sweeping(&self) -> bool {
+        self.leaving.is_some()
+    }
+
+    /// Goes on with the first sweep that is not over, behind the destination
+    /// it came to, as far as `budget` lets it. Gives `gone` each route that
+    /// goes and is heard of. Returns whether the sweep is over.
+    pub fn go_on(&mut self, budget: &mut Budget, mut gone: impl FnMut(Route)) -> bool {
+        let Some(leaving) = &self.leaving else {
+            return true;
+        };
+        let Pending { sweep, done } = leaving.pending[0].clone();
+        let mut last = leaving.last;
+        // These keep the nodes that the walk is at, as the tables change.
+        let tables = self.tables.clone();
+        let is_over = lists(&tables, last, |table, routes| {
+            if budget.looks == 0 || budget.changes == 0 {
+                return false;
+            }
+            let place = (table, routes[0].dst);
+            budget.looks = budget.looks.saturating_sub(routes.len());
+            let stays = |route: &Route| matches!(sweep.fate(route), Fate::Stays);
+            let changes = routes.iter().filter(|route| !stays(route)).count();
+            if changes > 0 && !done.contains(&place) {
+                budget.changes = budget.changes.saturating_sub(changes);
+                self.settle_with(place, |route| sweep.fate(route), &mut gone);
+            }
+            last = Some(place);
+            true
+        });
+        self.forget_empty_tables();
+        let leaving = Arc::make_mut(self.leaving.as_mut().expect("it is not over"));
+        leaving.last = last;
+        if is_over {
+            leaving.last = None;
+            leaving.pending.pop_front();
+            if leaving.pending.is_empty() {
+                self.leaving = None;
+            }
+        }
+        is_over
+    }
+
+    /// Finishes the sweeps for the routes to `dst` in table `id`, which are
+    /// about to change: what comes there from now on stays, whatever the sweeps
+    /// take. Gives `gone` each route that goes and is heard of.
+    pub fn settle(&mut self, id: u32, dst: Prefix, gone: impl FnMut(Route)) {
+        let Some(leaving) = self.leaving.clone() else {
+            return;
+        };
+        if !self.at(id, dst).is_empty() {
+            self.settle_with((id, dst), |route| leaving.fate(route), gone);
+            self.forget_empty_tables();
+        }
+        let leaving = self.leaving.as_mut().expect("they are not over");
+        for pending in &mut Arc::make_mut(leaving).pending {
+            pending.done.insert((id, dst));
+        }
+    }
+
+    fn settle_with(
+        &mut self,
+        (id, dst): (u32, Prefix),
+        fate: impl Fn(&Route) -> Fate,
+        mut gone: impl FnMut(Route),
+    ) {
+        self.edit(id, dst, |list| {
+            list.retain_mut(|route| match fate(route) {
+                Fate::Stays => true,
+                Fate::Goes(is_quiet) => {
+                    if !is_quiet {
+                        gone(route.clone());
+                    }
+                    false
+                }
+                Fate::Becomes(changed) => {
+                    *route = changed;
+                    true
+                }
+            });
+        });
+    }
+}
+
+/// Offers `visit` the routes to each destination in each of `tables`, behind
+/// the table and the destination `last`, until it returns `false`. Returns
+/// whether it never did.
+fn lists(
+    tables: &[Table],
+    last: Option<(u32, Prefix)>,
+    mut visit: impl FnMut(u32, &[Route]) -> bool,
+) -> bool {
+    let first = last.map_or(0, |(id, _)| tables.partition_point(|table| table.id < id));
+    tables[first..].iter().all(|table| {
+        let last = last.filter(|(id, _)| *id == table.id).map(|(_, dst)| dst);
+        [false, true].into_iter().all(|v6| {
+            let is_past = last.is_some_and(|dst| dst.addr.is_ipv6() && !v6);
+            let after = last.filter(|dst| dst.addr.is_ipv6() == v6);
+            is_past
+                || table.lists(v6, after, |routes| {
+                    after == Some(routes[0].dst) || visit(table.id, routes)
+                })
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::route::{scope, table, Insert, Kind};
+    use core::net::{Ipv4Addr, Ipv6Addr};
+
+    const TABLES: [u32; 3] = [100, table::MAIN, table::LOCAL];
+
+    /// Numbers that look random.
+    struct Numbers(u64);
+
+    impl Numbers {
+        fn below(&mut self, end: u32) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 32) as u32 % end
+        }
+
+        /// One of a few addresses, so that routes hold and meet others.
+        fn address(&mut self, v6: bool) -> IpAddr {
+            let (high, low) = (self.below(4), self.below(300));
+            if v6 {
+                Ipv6Addr::new(0xfd00, high as u16, 0, 0, 0, 0, 0, low as u16).into()
+            } else {
+                Ipv4Addr::from(10 << 24 | high << 16 | low).into()
+            }
+        }
+
+        fn route(&mut self) -> Route {
+            let v6 = self.below(2) == 1;
+            let short = [0, 8, 16, 24, 30][self.below(5) as usize];
+            let len = if self.below(3) > 0 { 32 } else { short };
+            let len = if v6 { len * 4 } else { len };
+            let dst = Prefix::masked(self.address(v6), len).unwrap();
+            let id = TABLES[self.below(3) as usize];
+            let mut route = Route::new(id, dst, Kind::Unicast);
+            route.metric = self.below(3);
+            route.scope = scope::LINK;
+            route.prefsrc = (self.below(2) == 1).then(|| self.address(v6));
+            let hops: Vec<Hop> = (0..=self.below(3) * self.below(2))
+                .map(|_| Hop {
+                    gateway: Some(self.address(v6)),
+                    oif: 1 + self.below(4),
+                    onlink: false,
+                    weight: 1,
+                })
+                .collect();
+            route.set_hops(&hops);
+            route
+        }
+
+        fn sweep(&mut self) -> Sweep {
+            let oif = 1 + self.below(4);
+            match self.below(3) {
+                0 => Sweep::Routes {
+                    takes: Arc::new(move |route| route.oif == oif),
+                    is_quiet: self.below(2) == 1,
+                },
+                1 => Sweep::Hops {
+                    oif,
+                    v6: self.below(2) == 1,
+                },
+                _ => {
+                    let lost = (0..200).map(|_| self.address(true));
+                    Sweep::Sources(Arc::new(lost.collect()))
+                }
+            }
+        }
+    }
+
+    fn listed(tables: &Tables) -> Vec<Route> {
+        let mut all = Vec::new();
+        for id in TABLES {
+            for v6 in [false, true] {
+                tables.each(id, v6, None, |_, route| {
+                    all.push(route.clone());
+                    true
+                });
+            }
+        }
+        all
+    }
+
+    /// Where a packet goes, without what of the route nobody asks for.
+    fn way(tables: &Tables, flow: &Flow) -> Option<(Prefix, Hop, Option<IpAddr>)> {
+        let found = tables.lookup(flow, |_| true).ok()?;
+        Some((found.route.dst, found.hop, found.source))
+    }
+
+    fn agree(one: &Tables, other: &Tables, numbers: &mut Numbers) {
+        assert_eq!(listed(one), listed(other));
+        for _ in 0..50 {
+            let v6 = numbers.below(2) == 1;
+            let flow = Flow {
+                oif: numbers.below(4),
+                hash: numbers.below(u32::MAX),
+                ..Flow::to(numbers.address(v6))
+            };
+            assert_eq!(way(one, &flow), way(other, &flow));
+            let local = |tables: &Tables| tables.local(flow.dst, None);
+            assert_eq!(local(one), local(other));
+            let near = |tables: &Tables| {
+                let found = tables.on_link(table::MAIN, flow.dst, flow.oif);
+                found.map(|found| (found.route.dst, found.hop))
+            };
+            assert_eq!(near(one), near(other));
+        }
+    }
+
+    /// Whoever looks sees the end of all sweeps from their beginning on,
+    /// whatever is done of them, and what is added meanwhile.
+    #[test]
+    fn a_sweep_counts_from_its_beginning() {
+        for seed in 1..=60 {
+            let mut numbers = Numbers(0x9e37_79b9_7f4a_7c15 ^ seed << 40);
+            let mut tables = Tables::new();
+            for _ in 0..400 {
+                let _ = tables.insert(numbers.route(), Insert::APPEND);
+            }
+            let mut end = tables.clone();
+            let (mut told, mut wanted) = (Vec::new(), Vec::new());
+            let mut left = 1 + numbers.below(4);
+            for _ in 0..left {
+                let sweep = numbers.sweep();
+                tables.sweep(sweep.clone());
+                end.sweep(sweep);
+                let mut budget = Budget {
+                    looks: usize::MAX,
+                    changes: usize::MAX,
+                };
+                assert!(end.go_on(&mut budget, |route| wanted.push(route)));
+                assert!(!end.is_sweeping());
+            }
+            let mut steps = 0;
+            while tables.is_sweeping() {
+                agree(&tables, &end, &mut numbers);
+                if numbers.below(3) == 0 {
+                    let route = numbers.route();
+                    tables.settle(route.table, route.dst, |route| told.push(route));
+                    let added = tables.insert(route.clone(), Insert::APPEND);
+                    assert_eq!(added, end.insert(route, Insert::APPEND));
+                    agree(&tables, &end, &mut numbers);
+                }
+                let (looks, changes) = (1 + numbers.below(60) as usize, 9);
+                let mut budget = Budget { looks, changes };
+                left -= u32::from(tables.go_on(&mut budget, |route| told.push(route)));
+                steps += 1;
+            }
+            assert_eq!(left, 0);
+            assert!(steps > 5);
+            agree(&tables, &end, &mut numbers);
+            let key = |route: &Route| (route.table, route.dst, route.metric, route.oif);
+            told.sort_by_key(key);
+            wanted.sort_by_key(key);
+            let told = told.iter().map(key);
+            assert!(told.eq(wanted.iter().map(key)), "seed {seed}");
+        }
+    }
+
+    /// A step goes on where the last ended, however many routes stay.
+    #[test]
+    fn no_step_looks_twice() {
+        let mut tables = Tables::new();
+        for n in 0..10_000u32 {
+            let dst = Prefix::new(Ipv4Addr::from(10 << 24 | n).into(), 32).unwrap();
+            let mut route = Route::new(table::MAIN, dst, Kind::Unicast);
+            route.oif = 1 + n / 9000;
+            tables.insert(route, Insert::ADD).unwrap();
+        }
+        let looks = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let counted = looks.clone();
+        tables.sweep(Sweep::Routes {
+            takes: Arc::new(move |route| {
+                counted.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                route.oif == 2
+            }),
+            is_quiet: true,
+        });
+        let mut steps = 1;
+        let none = |_| panic!("nobody hears of these");
+        while !tables.go_on(
+            &mut Budget {
+                looks: 500,
+                changes: 100,
+            },
+            none,
+        ) {
+            steps += 1;
+        }
+        // One look finds what goes, and another takes it.
+        assert_eq!(looks.load(core::sync::atomic::Ordering::Relaxed), 11_000);
+        assert!((28..=30).contains(&steps), "{steps} steps");
+        assert_eq!(listed(&tables).len(), 9000);
+    }
+}

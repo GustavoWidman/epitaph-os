@@ -138,6 +138,10 @@ pub fn is_interface_call(cmd: u32) -> bool {
 /// An interface call on a socket of `scope` in `net`; `ENOTTY` for any other
 /// call.
 pub fn ioctl(net: &Net, cmd: u32, arg: u64, scope: Scope) -> Result<u64, Errno> {
+    net.between_sweeps(|| perform(net, cmd, arg, scope))
+}
+
+fn perform(net: &Net, cmd: u32, arg: u64, scope: Scope) -> Result<u64, Errno> {
     let ipv4 = matches!(
         cmd,
         SIOCADDRT
