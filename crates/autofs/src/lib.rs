@@ -11,7 +11,8 @@
 //! This is protocol 5 of Linux for `direct` and `offset` mounts, whose root
 //! is the one directory that anything is mounted on: what the pipe carries
 //! ([`packet`]), the calls on `/dev/autofs` ([`control`]), the options of a
-//! mount ([`options`]) and what one goes through ([`state`]).
+//! mount ([`options`]), what the daemon has yet to answer ([`requests`]) and
+//! what one goes through ([`state`]).
 
 #![no_std]
 
@@ -20,6 +21,7 @@ extern crate alloc;
 pub mod control;
 pub mod options;
 pub mod packet;
+pub mod requests;
 pub mod state;
 
 /// The version of the protocol, and what Linux counts below it.

@@ -85,7 +85,7 @@ fn serve(command: Command, header: &mut Header, path: &[u8]) -> Result<u64> {
         }
         Command::Requester => {
             find(path, |other| other.dev().encode() == autofs.dev.encode())?;
-            let (uid, gid) = autofs.now.lock().state.owner();
+            let (uid, gid) = autofs.now.lock().place.owner();
             let users = &process::cred().user_ns;
             header.set_words([users.shown_uid(uid), users.shown_gid(gid)]);
         }

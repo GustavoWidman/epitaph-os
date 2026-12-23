@@ -1,22 +1,34 @@
 //! What one autofs goes through. The caller holds a lock over it, and lets
 //! go of that to wait and to write to the pipe.
-//!
-//! There is one directory, so there is one request at a time, and all who
-//! wait at the directory wait for the answer to that one.
 
 use abi::Errno;
 
-use crate::packet::Kind;
+use crate::{
+    packet::Kind,
+    requests::{Answered, New, Requests},
+};
 
 /// Does not look at when a mount was last used: `AUTOFS_EXP_IMMEDIATE`.
 const IMMEDIATE: u32 = 1;
 /// Nor at whether somebody uses it: `AUTOFS_EXP_FORCED`.
 const FORCED: u32 = 4;
 
-/// What someone at the directory has to do.
+/// Someone who is not the daemon, at a place where something is to be
+/// mounted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Visit<'a> {
+    /// Of the place, empty for the root.
+    pub name: &'a [u8],
+    /// Something is mounted there.
+    pub is_covered: bool,
+    /// Something is to be mounted for them.
+    pub wants: bool,
+}
+
+/// What someone at a place has to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// To go on, and to stay at the directory if nothing is mounted there.
+    /// To go on, and to stay there if nothing is mounted.
     Pass,
     /// To go on into what is mounted there, and to look again if it is gone.
     Enter,
@@ -26,58 +38,72 @@ pub enum Step {
     /// To wait for the same, and to look again whatever the answer is: the
     /// mount may have stayed.
     Outlast(u32),
-    /// To write the request to the pipe, and then the same.
+    /// To wait for the answer to a new request.
     Ask(u32),
 }
 
+/// What is known of one place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Request {
-    token: u32,
-    kind: Kind,
-    /// Who made the kernel ask.
-    owner: (u32, u32),
-}
-
-/// The answer to the last request. Who waited for an earlier one looks at
-/// the directory again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Answer {
-    token: u32,
-    result: Result<(), Errno>,
-}
-
-#[derive(Debug)]
-pub struct State {
-    has_daemon: bool,
-    request: Option<Request>,
-    answer: Option<Answer>,
+pub struct Place {
     /// The user and the group for whom something was mounted last.
     owner: (u32, u32),
     /// In nanoseconds, by a clock that does not go back.
     last_used: u64,
+}
+
+impl Place {
+    pub fn new(now: u64) -> Place {
+        Place {
+            owner: (0, 0),
+            last_used: now,
+        }
+    }
+
+    pub fn owner(&self) -> (u32, u32) {
+        self.owner
+    }
+
+    /// Someone uses the place, or what is mounted there.
+    pub fn touch(&mut self, now: u64) {
+        self.last_used = now;
+    }
+
+    /// The daemon has answered a request for the place with `result`.
+    pub fn hear<S>(&mut self, now: u64, answered: &Answered<S>, result: Result<(), Errno>) {
+        // Also after a failure, so that the daemon is not asked again at once.
+        self.last_used = now;
+        if answered.kind == Kind::Missing && result.is_ok() {
+            self.owner = answered.owner;
+        }
+    }
+
+    /// Whether nobody has used it for `timeout` seconds. Never if that is 0.
+    fn is_idle(&self, now: u64, timeout: u64) -> bool {
+        let timeout = timeout.saturating_mul(1_000_000_000);
+        timeout != 0 && now.saturating_sub(self.last_used) >= timeout
+    }
+}
+
+pub struct State<S> {
+    has_daemon: bool,
+    pub requests: Requests<S>,
     /// After how many seconds without a use a mount is idle. 0 for never.
     timeout: u64,
 }
 
-impl State {
+impl<S: Clone> State<S> {
     /// One with a daemon.
-    pub fn new(now: u64) -> State {
+    #[expect(clippy::new_without_default, reason = "a daemon is no default")]
+    pub fn new() -> State<S> {
         State {
             has_daemon: true,
-            request: None,
-            answer: None,
-            owner: (0, 0),
-            last_used: now,
+            requests: Requests::default(),
             timeout: 0,
         }
     }
 
     pub fn has_daemon(&self) -> bool {
         self.has_daemon
-    }
-
-    pub fn owner(&self) -> (u32, u32) {
-        self.owner
     }
 
     pub fn timeout(&self) -> u64 {
@@ -89,89 +115,54 @@ impl State {
         core::mem::replace(&mut self.timeout, seconds)
     }
 
-    /// Someone who is not the daemon comes to the directory at `now`, for
-    /// `owner`. Something is mounted there if it `is_covered`, and is to be
-    /// if whoever comes `wants` it. A new request gets `token`.
-    pub fn arrive(
-        &mut self,
-        now: u64,
-        is_covered: bool,
-        wants: bool,
-        owner: (u32, u32),
-        token: impl FnOnce() -> u32,
-    ) -> Step {
-        if !self.has_daemon {
-            return Step::Pass;
+    /// Someone comes. If they have to wait for a request, they count as one
+    /// who does until they [leave](Requests::leave) it.
+    pub fn arrive(&mut self, visit: &Visit, new: impl FnOnce() -> New<S>) -> Step {
+        if self.asks(visit) {
+            let new = new();
+            let token = new.token;
+            self.requests.make(Kind::Missing, visit.name, new);
+            return Step::Ask(token);
         }
         // Also with a mount: it may be going, or not be ready.
-        if let Some(request) = self.request {
-            return match request.kind {
-                Kind::Missing => Step::Wait(request.token),
-                Kind::Expire => Step::Outlast(request.token),
+        if let Some((token, kind)) = self.pending(visit) {
+            self.requests.join(token);
+            return match kind {
+                Kind::Missing => Step::Wait(token),
+                Kind::Expire => Step::Outlast(token),
             };
         }
-        match (is_covered, wants) {
-            (true, _) => Step::Enter,
-            (false, false) => Step::Pass,
-            (false, true) => {
-                self.last_used = now;
-                Step::Ask(self.ask(Kind::Missing, owner, token()))
-            }
+        match self.has_daemon && visit.is_covered {
+            true => Step::Enter,
+            false => Step::Pass,
         }
+    }
+
+    fn pending(&self, visit: &Visit) -> Option<(u32, Kind)> {
+        self.requests.find(visit.name)
     }
 
     /// Whether someone who comes like that would make a new request.
-    pub fn asks(&self, is_covered: bool, wants: bool) -> bool {
-        self.has_daemon && self.request.is_none() && !is_covered && wants
+    pub fn asks(&self, visit: &Visit) -> bool {
+        self.has_daemon && !visit.is_covered && visit.wants && self.pending(visit).is_none()
     }
 
     /// Whether someone who comes like that would have to wait.
-    pub fn makes_wait(&self, is_covered: bool, wants: bool) -> bool {
-        self.has_daemon && self.request.is_some() || self.asks(is_covered, wants)
-    }
-
-    /// Someone uses what is mounted, or the directory.
-    pub fn touch(&mut self, now: u64) {
-        self.last_used = now;
-    }
-
-    fn ask(&mut self, kind: Kind, owner: (u32, u32), token: u32) -> u32 {
-        self.request = Some(Request { token, kind, owner });
-        token
-    }
-
-    /// The answer to the request with `token`; `None` while there is none.
-    pub fn answer_to(&self, token: u32) -> Option<Result<(), Errno>> {
-        if self.request.is_some_and(|request| request.token == token) {
-            return None;
-        }
-        let answer = self.answer.filter(|answer| answer.token == token);
-        Some(answer.map_or(Ok(()), |answer| answer.result))
+    pub fn makes_wait(&self, visit: &Visit) -> bool {
+        self.asks(visit) || self.pending(visit).is_some()
     }
 
     /// The daemon answers the request with `token`: `EINVAL` if there is no
     /// such.
-    pub fn answer(&mut self, now: u64, token: u32, result: Result<(), Errno>) -> Result<(), Errno> {
-        let request = self.request.filter(|request| request.token == token);
-        let request = request.ok_or(Errno::EINVAL)?;
-        self.request = None;
-        self.answer = Some(Answer { token, result });
-        // Also after a failure, so that the daemon is not asked again at once.
-        self.last_used = now;
-        if request.kind == Kind::Missing && result.is_ok() {
-            self.owner = request.owner;
-        }
-        Ok(())
+    pub fn answer(&mut self, token: u32, result: Result<(), Errno>) -> Result<Answered<S>, Errno> {
+        self.requests.end(token, result).ok_or(Errno::EINVAL)
     }
 
-    /// Goes on without a daemon. Who waits gets `ENOENT`, and nobody waits
-    /// from here on.
-    pub fn lose_daemon(&mut self) {
+    /// Goes on without a daemon. Who waits gets `ENOENT`, once each of the
+    /// signals is given, and nobody waits from here on.
+    pub fn lose_daemon(&mut self) -> alloc::vec::Vec<S> {
         self.has_daemon = false;
-        if let Some(Request { token, .. }) = self.request.take() {
-            let result = Err(Errno::ENOENT);
-            self.answer = Some(Answer { token, result });
-        }
+        self.requests.end_all(Err(Errno::ENOENT))
     }
 
     /// `EBUSY` if there still is one.
@@ -191,48 +182,42 @@ impl State {
         how & FORCED == 0
     }
 
-    /// The daemon wants to unmount what is idle, which `is_used` or not. The
-    /// step is [`Step::Wait`] or [`Step::Ask`], after which
-    /// nobody gets into the mount until the answer: the caller looks again
-    /// whether it is used, and [gives up](State::give_up) or writes to the
-    /// pipe. `EAGAIN` if there is nothing to do, and
-    /// `ENOENT` without a daemon.
+    /// The daemon wants to unmount what is mounted at `place`, called `name`,
+    /// if it is idle. It `is_used` or not. The step is [`Step::Wait`] or
+    /// [`Step::Ask`], after which nobody gets into the mount until the
+    /// answer: who asks looks again whether it is used, and answers the
+    /// request itself or lets it be [written](Requests::written). `EAGAIN`
+    /// if there is nothing to do, and `ENOENT` without a daemon.
     pub fn expire(
         &mut self,
+        place: &mut Place,
+        name: &[u8],
         now: u64,
         how: u32,
         is_used: bool,
-        token: impl FnOnce() -> u32,
+        new: impl FnOnce() -> New<S>,
     ) -> Result<Step, Errno> {
-        match self.request {
-            Some(request) if request.kind == Kind::Expire => return Ok(Step::Wait(request.token)),
+        match self.requests.find(name) {
+            Some((token, Kind::Expire)) => {
+                self.requests.join(token);
+                return Ok(Step::Wait(token));
+            }
             Some(_) => return Err(Errno::EAGAIN),
             None => {}
         }
-        if State::heeds_use(how) && is_used {
-            self.last_used = now;
+        if Self::heeds_use(how) && is_used {
+            place.touch(now);
             return Err(Errno::EAGAIN);
         }
-        if how & (FORCED | IMMEDIATE) == 0 && !self.is_idle(now) {
+        if how & (FORCED | IMMEDIATE) == 0 && !place.is_idle(now, self.timeout) {
             return Err(Errno::EAGAIN);
         }
         if !self.has_daemon {
             return Err(Errno::ENOENT);
         }
-        Ok(Step::Ask(self.ask(Kind::Expire, (0, 0), token())))
-    }
-
-    fn is_idle(&self, now: u64) -> bool {
-        let timeout = self.timeout.saturating_mul(1_000_000_000);
-        timeout != 0 && now.saturating_sub(self.last_used) >= timeout
-    }
-
-    /// Takes back the request with `token`, which the daemon was not told
-    /// of.
-    pub fn give_up(&mut self, now: u64, token: u32) {
-        if self.request.is_some_and(|request| request.token == token) {
-            self.request = None;
-            self.last_used = now;
-        }
+        let new = new();
+        let token = new.token;
+        self.requests.make(Kind::Expire, name, new);
+        Ok(Step::Ask(token))
     }
 }
