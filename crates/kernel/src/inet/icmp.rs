@@ -921,11 +921,18 @@ impl RawSocket {
             Some(local) => local,
             None => path.source()?,
         };
-        if data.len() > 65_535 - 40 {
-            return Err(Errno::EMSGSIZE);
-        }
-        let header_len = if dst.is_ipv6() { 40 } else { 20 };
         let heeds = self.is_icmp() || self.protocol == RAW_PROTOCOL;
+        // The length that IPv4 gives counts the header.
+        let (header_len, most) = match dst.is_ipv6() {
+            true => (40, usize::from(u16::MAX)),
+            false => (20, usize::from(u16::MAX) - 20),
+        };
+        if data.len() > most {
+            if self.ping && data.len() > usize::from(u16::MAX) {
+                return Err(Errno::EMSGSIZE);
+            }
+            return Err(self.too_long(dst, options.no_packet(&path, heeds)));
+        }
         let whole = options
             .forbids_cutting(&path, header_len + data.len(), heeds)
             .map_err(|too_long| self.too_long(dst, too_long))?;

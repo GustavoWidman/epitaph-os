@@ -413,6 +413,23 @@ fn sizes(net: &Network) {
         expect(hear(&socket, "a probe").info, 1300, "the answer to a probe");
         net.set(&socket, [IP_MTU_DISCOVER, IPV6_MTU_DISCOVER], PMTUDISC_WANT);
         expect(send(net, kind, &socket, to, 3000), None, "one to cut");
+
+        // What no packet holds. The echo requests have a header of their own.
+        for length in [if net.v6 { 65_528 } else { 65_524 }, 128_000] {
+            let what = format!("{kind:?} with {length} bytes");
+            expect(send(net, kind, &socket, to, length), Some(EMSGSIZE), &what);
+            let whole = if kind == Kind::Udp {
+                length
+            } else {
+                length + 8
+            };
+            if whole <= 65_535 || net.v6 && kind != Kind::Ping {
+                let entry = hear(&socket, &what);
+                expect((entry.error, entry.info), (EMSGSIZE, 1300), &what);
+            }
+            let more = must(poll_one(&socket, 0, 0), "poll");
+            expect(more & POLLERR, 0, &what);
+        }
     }
 }
 

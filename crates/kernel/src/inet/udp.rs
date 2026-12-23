@@ -537,8 +537,14 @@ impl UdpSocket {
                 data,
             }
         };
-        if outgoing.data.len() > max_payload(outgoing.dst.ip()) {
-            return Err(Errno::EMSGSIZE);
+        let Outgoing { dst, options, .. } = &outgoing;
+        let whole = outgoing.data.len();
+        if whole > max_payload(dst.ip()) {
+            if dst.is_ipv4() && whole > usize::from(u16::MAX) {
+                return Err(Errno::EMSGSIZE);
+            }
+            let too_long = options.no_packet(&outgoing.path, true);
+            return Err(self.too_long(state, *dst, too_long));
         }
         if more || state.cork {
             state.pending = Some(outgoing);

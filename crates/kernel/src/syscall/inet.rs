@@ -1792,23 +1792,30 @@ pub fn send(
             }
         }
         Socket::Udp(udp) => {
-            if total > u16::MAX as usize {
-                return Err(Errno::EMSGSIZE);
-            }
-            let data = source.gather(0, total).inspect_err(|_| udp.discard())?;
+            let length = datagram(socket, total)?;
+            let data = source.gather(0, length).inspect_err(|_| udp.discard())?;
             udp.send(data, to, &asked, flags.more)
         }
         Socket::Raw(raw) => {
-            if total > CHUNK {
-                return Err(Errno::EMSGSIZE);
-            }
-            raw.send(&source.gather(0, total)?, to, &asked)
+            let length = datagram(socket, total)?;
+            raw.send(&source.gather(0, length)?, to, &asked)
         }
     };
     if result == Err(Errno::EPIPE) && !flags.no_signal {
         crate::unix::raise_sigpipe();
     }
     Ok(result? as u64)
+}
+
+/// How many of the `total` bytes of a datagram `socket` has to look at. IPv4
+/// refuses at once what no packet can hold; IPv6 looks for the way first, for
+/// the error to say what it takes, and one byte too many does for that.
+fn datagram(socket: &Socket, total: usize) -> Result<usize> {
+    const MOST: usize = u16::MAX as usize;
+    if total > MOST && socket.family() == Family::V4 {
+        return Err(Errno::EMSGSIZE);
+    }
+    Ok(total.min(MOST + 1))
 }
 
 /// The bytes `vectors` hold together.
