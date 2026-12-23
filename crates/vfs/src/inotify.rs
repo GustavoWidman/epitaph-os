@@ -21,10 +21,9 @@
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
-use alloc::format;
-use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::fmt;
 use core::ops::Bound;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
@@ -665,10 +664,9 @@ impl Instance {
         self.queue.state.lock().bytes
     }
 
-    /// What `/proc/<pid>/fdinfo` shows: a line for each watch, the newest
-    /// first.
-    pub fn fdinfo(&self) -> String {
-        let mut text = String::new();
+    /// Writes what `/proc/<pid>/fdinfo` shows: a line for each watch, the
+    /// newest first.
+    pub fn fdinfo(&self, out: &mut dyn fmt::Write) -> fmt::Result {
         let mut last = Bound::Unbounded;
         loop {
             let some: Vec<(i32, WatchMask, Dev, Arc<dyn Inode>)> = with(|registry, _| {
@@ -683,16 +681,17 @@ impl Instance {
                     .collect()
             });
             let Some(&(oldest, ..)) = some.last() else {
-                return text;
+                return Ok(());
             };
             last = Bound::Excluded(oldest);
             for (wd, mask, dev, inode) in some {
                 let ino = inode.metadata().ino;
                 let dev = u64::from(dev.major) << 20 | u64::from(dev.minor);
-                text += &format!(
-                    "inotify wd:{wd:x} ino:{ino:x} sdev:{dev:x} mask:{:x} ignored_mask:0 \n",
+                writeln!(
+                    out,
+                    "inotify wd:{wd:x} ino:{ino:x} sdev:{dev:x} mask:{:x} ignored_mask:0 ",
                     mask.0
-                );
+                )?;
             }
             pause();
         }

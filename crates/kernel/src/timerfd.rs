@@ -4,12 +4,10 @@
 //! timer that nobody reads interrupts nobody.
 
 use alloc::{
-    format,
-    string::String,
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::time::Duration;
+use core::{fmt, time::Duration};
 
 use abi::{Errno, EventFlags};
 use clock::Timer;
@@ -287,7 +285,7 @@ impl FileOps for TimerFd {
     }
 
     /// Takes one snapshot of the settings and unread count for fdinfo.
-    fn fdinfo(&self) -> String {
+    fn fdinfo(&self, out: &mut dyn fmt::Write) -> fmt::Result {
         let (setting, ticks, flags) = {
             let mut state = self.state.lock();
             let mut setting = state.setting();
@@ -297,7 +295,8 @@ impl FileOps for TimerFd {
             (setting, state.expirations, state.flags)
         };
         let Setting { value, interval } = setting;
-        format!(
+        write!(
+            out,
             "clockid: {}\nticks: {ticks}\nsettime flags: 0{flags:o}\nit_value: ({}, {})\nit_interval: ({}, {})\n",
             self.clock_id, value.as_secs(), value.subsec_nanos(), interval.as_secs(), interval.subsec_nanos()
         )

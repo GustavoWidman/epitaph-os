@@ -140,12 +140,12 @@ enum Dir {
 type Control = fn(&[u8]) -> Result<()>;
 type Open = fn() -> Result<Arc<dyn FileOps>>;
 
-/// What writes a file: as bytes if there are names in it, which need not be
-/// UTF-8.
+/// What writes a file: into [`Lines`] if there are names in it, which need not
+/// be UTF-8, or more than a few lines.
 #[derive(Clone, Copy)]
 enum Writer {
     Text(fn() -> String),
-    Bytes(fn() -> Vec<u8>),
+    Lines(fn(&mut Lines)),
 }
 
 /// What writes the piece of a table that is asked for.
@@ -249,12 +249,12 @@ enum Entry {
     File(fn() -> String),
     /// A table that can be long.
     Long(WriteTable),
-    /// A file with names in it.
-    Names(fn() -> Vec<u8>),
+    /// A file with names in it or more than a few lines.
+    Lines(fn(&mut Lines)),
     /// A file that also takes writes, such as `/proc/sys/vm/drop_caches`.
     Control(fn() -> String, Control),
     /// One with names in it.
-    NamesControl(fn() -> Vec<u8>, Control),
+    NamesControl(fn(&mut Lines), Control),
     /// A mode 0600 sysctl that can check the reader's capabilities.
     Private(fn() -> Result<String>, Control),
     /// A command line with Linux's proc_dostring write semantics.
@@ -289,8 +289,8 @@ impl Table {
                 write,
                 ino: (self.id << 8) | (index as u64 + 1),
             }),
-            Entry::Names(text) => Node::File(File::System {
-                text: Writer::Bytes(text),
+            Entry::Lines(write) => Node::File(File::System {
+                text: Writer::Lines(write),
                 write: None,
                 ino: (self.id << 8) | (index as u64 + 1),
             }),
@@ -300,7 +300,7 @@ impl Table {
                 ino: (self.id << 8) | (index as u64 + 1),
             }),
             Entry::NamesControl(text, write) => Node::File(File::System {
-                text: Writer::Bytes(text),
+                text: Writer::Lines(text),
                 write: Some(write),
                 ino: (self.id << 8) | (index as u64 + 1),
             }),
@@ -588,10 +588,14 @@ impl Node {
             Node::File(File::NextId { whose, .. }) => Ok(whose.text().into_bytes()),
             Node::File(File::Command { which, .. }) => Ok(which.line()),
             Node::File(File::Private { read, .. }) => Ok(read()?.into_bytes()),
-            Node::File(File::System { text, .. }) => Ok(match text {
-                Writer::Text(text) => text().into_bytes(),
-                Writer::Bytes(text) => text(),
-            }),
+            Node::File(File::System { text, .. }) => match text {
+                Writer::Text(text) => Ok(text().into_bytes()),
+                Writer::Lines(write) => {
+                    let mut lines = Lines::default();
+                    write(&mut lines);
+                    lines.into_bytes()
+                }
+            },
             Node::File(File::Limit { kind, .. }) => {
                 let limit = process::user_ns().limit(kind);
                 Ok(format!("{limit}\n").into_bytes())
@@ -606,11 +610,13 @@ impl Node {
             }
             Node::File(File::Net(pid, index)) => {
                 let net = pid::net(pid)?;
-                Ok(match system::NET[index].1 {
-                    NetText::Plain(text) => text(&net).into_bytes(),
-                    NetText::Named(text) => text(&net, &opener.cred.user_ns).into_bytes(),
+                let mut lines = Lines::default();
+                match system::NET[index].1 {
+                    NetText::Plain(write) => write(&net, &mut lines),
+                    NetText::Named(write) => write(&net, &opener.cred.user_ns, &mut lines),
                     NetText::Long(_) => return Err(Errno::EIO),
-                })
+                }
+                lines.into_bytes()
             }
             Node::File(File::Pid(pid, file)) => pid::read(pid, file, view, &opener.cred),
             Node::File(File::FdInfo(pid, fd)) => pid::fdinfo(pid, fd),
@@ -1110,7 +1116,7 @@ impl FileOps for Opened {
             return self.text.read_pieces(offset, buf, |from| {
                 let mut piece = Piece::new(from);
                 self.inode.live()?.write(&self.opener, &mut piece)?;
-                Ok(piece.finish())
+                piece.finish()
             });
         }
         self.text.read_at(offset, buf, || {

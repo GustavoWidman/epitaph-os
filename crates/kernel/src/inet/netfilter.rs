@@ -53,7 +53,9 @@ use crate::{
     log,
     namespace::Net,
     netdev::{netlink, Config, Link, LOOPBACK},
-    percpu, random,
+    percpu,
+    procfs::Lines,
+    random,
     sched::{
         self,
         timer::{self, Expiry, TimerKey},
@@ -296,8 +298,8 @@ pub fn original_destination(
 }
 
 /// `/proc/net/nf_conntrack`
-pub fn proc_connections(net: &Net) -> String {
-    net.netfilter.space.list(now())
+pub fn proc_connections(net: &Net, out: &mut Lines) {
+    net.netfilter.space.list(now(), out);
 }
 
 /// `/proc/sys/net/netfilter/nf_conntrack_count`

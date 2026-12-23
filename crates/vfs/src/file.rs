@@ -2,10 +2,10 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
-use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
+use core::fmt;
 use core::ops::{BitAnd, BitOr, Bound, Range};
 use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 
@@ -192,10 +192,11 @@ pub trait FileOps: Send + Sync + Any {
         b"anon_inode:[unknown]".to_vec()
     }
 
-    /// What `/proc/<pid>/fdinfo` shows of the file after what it shows of
-    /// every file, in whole lines.
-    fn fdinfo(&self) -> String {
-        String::new()
+    /// Writes what `/proc/<pid>/fdinfo` shows of the file after what it shows
+    /// of every file, in whole lines. No more is to be written once `out`
+    /// fails.
+    fn fdinfo(&self, _out: &mut dyn fmt::Write) -> fmt::Result {
+        Ok(())
     }
 
     /// The inode `fstat` shows for a file without a path.
@@ -935,19 +936,19 @@ impl OpenFile {
         holders.is_some_and(|(mine, theirs)| same_object(&mine, &theirs))
     }
 
-    /// What `/proc/<pid>/fdinfo/<fd>` shows, with the status flags in the
-    /// user's encoding.
-    pub fn fdinfo(&self, flags: u32) -> String {
+    /// Writes what `/proc/<pid>/fdinfo/<fd>` shows, with the status flags in
+    /// the user's encoding.
+    pub fn fdinfo(&self, flags: u32, out: &mut dyn fmt::Write) -> fmt::Result {
         let mount = self.path.as_ref().map_or(0, Path::mount_id);
-        let mut text = alloc::format!(
-            "pos:\t{}\nflags:\t0{flags:o}\nmnt_id:\t{mount}\nino:\t{}\n",
-            self.offset.get(),
-            self.stat().ino,
-        );
-        if let Io::Ops(_, ops) = &self.io {
-            text.push_str(&ops.fdinfo());
+        let (pos, ino) = (self.offset.get(), self.stat().ino);
+        write!(
+            out,
+            "pos:\t{pos}\nflags:\t0{flags:o}\nmnt_id:\t{mount}\nino:\t{ino}\n"
+        )?;
+        match &self.io {
+            Io::Ops(_, ops) => ops.fdinfo(out),
+            _ => Ok(()),
         }
-        text
     }
 
     /// Whether the description writes a file that would run with

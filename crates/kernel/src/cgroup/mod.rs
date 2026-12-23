@@ -38,6 +38,7 @@ use crate::{
         signal::{self, SI_KERNEL},
         Pid, Process,
     },
+    procfs::Lines,
     sched::{self, Place, Sample, Split},
     sync::IrqSpinLock,
 };
@@ -107,9 +108,8 @@ fn processes_within(tree: &Tree, id: Id) -> Vec<Arc<Process>> {
     found
 }
 
-/// The ids in `cgroup.procs`, or in `cgroup.threads`, of group `id`.
-fn members(id: Id, threads: bool) -> String {
-    let mut text = String::new();
+/// Writes the ids in `cgroup.procs`, or in `cgroup.threads`, of group `id`.
+fn members(id: Id, threads: bool, out: &mut Lines) {
     process::for_each(|process| {
         if process.membership().group() != id {
             return;
@@ -117,14 +117,13 @@ fn members(id: Id, threads: bool) -> String {
         process.with_threads(|tasks| {
             if threads {
                 for thread in tasks.iter().filter_map(|task| task.user()) {
-                    let _ = writeln!(text, "{}", process::shown(thread.tid()));
+                    let _ = writeln!(out, "{}", process::shown(thread.tid()));
                 }
             } else if !tasks.is_empty() {
-                let _ = writeln!(text, "{}", process::shown(process.pid()));
+                let _ = writeln!(out, "{}", process::shown(process.pid()));
             }
         });
     });
-    text
 }
 
 fn pressure(id: Id) -> Result<Arc<crate::psi::Monitor>, Errno> {
@@ -134,7 +133,7 @@ fn pressure(id: Id) -> Result<Arc<crate::psi::Monitor>, Errno> {
 }
 
 /// What `file` of group `id` says.
-fn read(id: Id, file: File) -> Result<String, Errno> {
+fn read(id: Id, file: File) -> Result<Vec<u8>, Errno> {
     if file == File::Pressure {
         return Ok(if pressure(id)?.enabled() {
             "1\n"
@@ -144,17 +143,21 @@ fn read(id: Id, file: File) -> Result<String, Errno> {
         .into());
     }
     if let Some(text) = with_tree(|tree| tree.read(id, file))? {
-        return Ok(text);
+        return Ok(text.into_bytes());
     }
     match file {
-        File::CpuStat => cpu_stat(id),
+        File::CpuStat => cpu_stat(id).map(String::into_bytes),
         File::MemoryCurrent
         | File::MemoryPeak
         | File::MemoryStat
         | File::MemorySwapCurrent
         | File::MemorySwapEvents
-        | File::MemorySwapPeak => memory_use(id, file),
-        _ => Ok(members(id, file == File::Threads)),
+        | File::MemorySwapPeak => memory_use(id, file).map(String::into_bytes),
+        _ => {
+            let mut out = Lines::default();
+            members(id, file == File::Threads, &mut out);
+            out.into_bytes()
+        }
     }
 }
 

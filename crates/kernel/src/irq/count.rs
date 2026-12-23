@@ -1,8 +1,11 @@
 //! Interrupt numbers common to the two architectures. The first three
 //! identify local sources, the rest name the slots of devices.
 
-use crate::percpu::{self, MAX_CPUS};
-use alloc::{string::String, vec::Vec};
+use crate::{
+    percpu::{self, MAX_CPUS},
+    procfs::Lines,
+};
+use alloc::vec::Vec;
 use core::{
     fmt::Write,
     sync::atomic::{AtomicU64, Ordering::Relaxed},
@@ -105,18 +108,16 @@ impl Counts {
     }
 }
 
-fn heading(width: usize) -> String {
-    let mut out = String::new();
+fn heading(width: usize, out: &mut Lines) {
     let _ = write!(out, "{:width$} ", "");
     for id in percpu::online().iter() {
         let _ = write!(out, "      CPU{id:<2}");
     }
-    out.push('\n');
-    out
+    out.push("\n");
 }
 
-pub fn interrupts() -> String {
-    let mut out = heading(4);
+pub fn interrupts(out: &mut Lines) {
+    heading(4, out);
     for i in 0..HARD {
         let slot = i.checked_sub(LOCAL.len());
         let served = slot.and_then(|slot| super::HANDLERS[slot].get());
@@ -143,24 +144,22 @@ pub fn interrupts() -> String {
         for id in percpu::online().iter() {
             let _ = write!(out, " {:10}", COUNTS[id].nmi.load(Relaxed));
         }
-        out.push_str("  Non-maskable interrupts\n");
+        out.push("  Non-maskable interrupts\n");
     }
-    out
 }
 
-pub fn softirqs() -> String {
-    let mut out = heading(12);
+pub fn softirqs(out: &mut Lines) {
+    heading(12, out);
     for (i, name) in SOFT.iter().enumerate() {
         let _ = write!(out, "{name:>12}:");
         for id in percpu::online().iter() {
             let _ = write!(out, " {:10}", COUNTS[id].soft(i));
         }
-        out.push('\n');
+        out.push("\n");
     }
-    out
 }
 
-pub fn stat(out: &mut String, soft: bool) {
+pub fn stat(out: &mut Lines, soft: bool) {
     let online = percpu::online();
     let (name, n) = if soft {
         ("softirq", SOFT.len())
@@ -186,5 +185,5 @@ pub fn stat(out: &mut String, soft: bool) {
     for value in values {
         let _ = write!(out, " {value}");
     }
-    out.push('\n');
+    out.push("\n");
 }

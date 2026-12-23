@@ -15,10 +15,10 @@ use super::{
     stats::{Stat, Stats},
     Family,
 };
-use crate::namespace::Net;
+use crate::{namespace::Net, procfs::Lines};
 
 /// Two lines of a table, the names and the numbers.
-fn table(out: &mut String, name: &str, rows: &[(&str, i64)]) {
+fn table(out: &mut Lines, name: &str, rows: &[(&str, i64)]) {
     let names: Vec<&str> = rows.iter().map(|(name, _)| *name).collect();
     let numbers: Vec<String> = rows.iter().map(|(_, n)| format!("{n}")).collect();
     let _ = writeln!(out, "{name}: {}", names.join(" "));
@@ -87,14 +87,13 @@ fn number(stats: &Stats, v6: bool, stat: Option<Stat>) -> i64 {
 }
 
 /// `/proc/net/snmp`
-pub fn snmp(net: &Net) -> String {
+pub fn snmp(net: &Net, out: &mut Lines) {
     let stats = &net.inet.stats;
     let get = |stat| stats.get(false, stat) as i64;
-    let mut out = String::new();
     let timeouts = net.inet.reassembler(false).lock().timeouts as i64;
     let forwards = net.config().conf4.all.get(V4::Forwarding) != 0;
     table(
-        &mut out,
+        out,
         "Ip",
         &[
             ("Forwarding", if forwards { 1 } else { 2 }),
@@ -143,7 +142,7 @@ pub fn snmp(net: &Net) -> String {
         rows.push((name.into(), number(stats, false, stat)));
     }
     types(&mut rows, "Out", true);
-    table(&mut out, "Icmp", &borrowed(&rows));
+    table(out, "Icmp", &borrowed(&rows));
     rows.clear();
     for (way, sent) in [("In", false), ("Out", true)] {
         for (kind, count) in stats.icmp_types(false, sent) {
@@ -151,10 +150,10 @@ pub fn snmp(net: &Net) -> String {
         }
     }
     if !rows.is_empty() {
-        table(&mut out, "IcmpMsg", &borrowed(&rows));
+        table(out, "IcmpMsg", &borrowed(&rows));
     }
     table(
-        &mut out,
+        out,
         "Tcp",
         &[
             ("RtoAlgorithm", 1),
@@ -175,11 +174,10 @@ pub fn snmp(net: &Net) -> String {
         ],
     );
     table(
-        &mut out,
+        out,
         "Udp",
         &UDP.map(|(name, stat)| (name, number(stats, false, stat))),
     );
-    out
 }
 
 fn borrowed(rows: &[(String, i64)]) -> Vec<(&str, i64)> {
@@ -187,9 +185,8 @@ fn borrowed(rows: &[(String, i64)]) -> Vec<(&str, i64)> {
 }
 
 /// `/proc/net/snmp6`
-pub fn snmp6(net: &Net) -> String {
+pub fn snmp6(net: &Net, out: &mut Lines) {
     let stats = &net.inet.stats;
-    let mut out = String::new();
     let mut line = |name: &str, value: u64| {
         let _ = writeln!(out, "{name:<32}\t{value}");
     };
@@ -246,16 +243,14 @@ pub fn snmp6(net: &Net) -> String {
     for (name, stat) in UDP {
         line(&format!("Udp6{name}"), number(stats, true, stat) as u64);
     }
-    out
 }
 
 /// `/proc/net/netstat`: what Linux counts beyond the standard MIBs.
-pub fn netstat(net: &Net) -> String {
+pub fn netstat(net: &Net, out: &mut Lines) {
     let stats = &net.inet.stats;
     let get = |stat| stats.get(false, stat) as i64;
-    let mut out = String::new();
     table(
-        &mut out,
+        out,
         "TcpExt",
         &[
             ("EmbryonicRsts", get(Stat::EmbryonicResets)),
@@ -286,7 +281,7 @@ pub fn netstat(net: &Net) -> String {
     );
     let overlaps = net.inet.reassembler(false).lock().overlaps;
     table(
-        &mut out,
+        out,
         "IpExt",
         &[
             ("InNoRoutes", get(Stat::InNoRoutes)),
@@ -309,7 +304,6 @@ pub fn netstat(net: &Net) -> String {
             ("OutOctets", get(Stat::OutOctets)),
         ],
     );
-    out
 }
 
 /// The internet sockets that are in use, of one family.
@@ -365,7 +359,7 @@ fn pieces(net: &Net, v6: bool) -> (usize, usize) {
 }
 
 /// `/proc/net/sockstat`
-pub fn sockstat(net: &Net) -> String {
+pub fn sockstat(net: &Net, out: &mut Lines) {
     let (v4, v6) = (Used::of(net, Family::V4), Used::of(net, Family::V6));
     let all = |used: &Used| used.tcp - used.orphans + used.udp + used.raw;
     let (pieces, held) = pieces(net, false);
@@ -382,7 +376,8 @@ pub fn sockstat(net: &Net) -> String {
             .sum(),
     );
     let udp_mem = pages(net.inet.udp.sockets().iter().map(|s| s.buffered()).sum());
-    format!(
+    let _ = write!(
+        out,
         "sockets: used {}\n\
          TCP: inuse {} orphan {} tw {} alloc {tcp} mem {tcp_mem}\n\
          UDP: inuse {} mem {udp_mem}\n\
@@ -394,16 +389,17 @@ pub fn sockstat(net: &Net) -> String {
         v4.waiting + v6.waiting,
         v4.udp,
         v4.raw,
-    )
+    );
 }
 
 /// `/proc/net/sockstat6`
-pub fn sockstat6(net: &Net) -> String {
+pub fn sockstat6(net: &Net, out: &mut Lines) {
     let used = Used::of(net, Family::V6);
     let (pieces, held) = pieces(net, true);
-    format!(
+    let _ = write!(
+        out,
         "TCP6: inuse {}\nUDP6: inuse {}\nRAW6: inuse {}\n\
          FRAG6: inuse {pieces} memory {held}\n",
         used.tcp, used.udp, used.raw,
-    )
+    );
 }

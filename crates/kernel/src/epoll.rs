@@ -30,13 +30,12 @@ mod user;
 
 use alloc::{
     collections::{btree_map::Entry, BTreeMap},
-    string::String,
     sync::{Arc, Weak},
     vec,
     vec::Vec,
 };
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use core::{any::Any, fmt::Write, ops::Bound, ptr};
+use core::{any::Any, fmt, ops::Bound, ptr};
 
 use abi::{EpollEvent, EpollFlags, Errno};
 use vfs::{FileOps, OpenFile, PollEvents, PollHead, Watcher};
@@ -904,33 +903,30 @@ impl FileOps for Epoll {
 
     /// Lists registrations without holding the ready list lock while
     /// inspecting a file, whose last reference may go away here.
-    fn fdinfo(&self) -> String {
-        let mut interests = Vec::new();
+    fn fdinfo(&self, out: &mut dyn fmt::Write) -> fmt::Result {
         let mut last = Bound::Unbounded;
         let look =
             |interest: &Arc<Interest>, state: &State| Some(Look::begin(interest.clone(), state));
         while let Some(some) = self.next_interests(&mut last, look) {
-            interests.extend(some);
+            for look in some {
+                let Some(file) = look.interest.file.upgrade() else {
+                    continue;
+                };
+                let stat = file.stat();
+                let dev = vfs::Dev::decode(stat.dev);
+                let device = u64::from(dev.major) << 20 | u64::from(dev.minor);
+                writeln!(
+                    out,
+                    "tfd: {:8} events: {:8x} data: {:16x}  pos:{} ino:{:x} sdev:{device:x}",
+                    look.interest.key.fd,
+                    look.events,
+                    look.data,
+                    file.position(),
+                    stat.ino
+                )?;
+            }
         }
-        let mut text = String::new();
-        for look in interests {
-            let Some(file) = look.interest.file.upgrade() else {
-                continue;
-            };
-            let stat = file.stat();
-            let dev = vfs::Dev::decode(stat.dev);
-            let device = u64::from(dev.major) << 20 | u64::from(dev.minor);
-            let _ = writeln!(
-                text,
-                "tfd: {:8} events: {:8x} data: {:16x}  pos:{} ino:{:x} sdev:{device:x}",
-                look.interest.key.fd,
-                look.events,
-                look.data,
-                file.position(),
-                stat.ino
-            );
-        }
-        text
+        Ok(())
     }
 
     fn name(&self) -> Vec<u8> {

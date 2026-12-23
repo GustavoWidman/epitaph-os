@@ -475,7 +475,9 @@ pub(super) fn fdinfo(pid: Pid, fd: i32) -> Result<Vec<u8>> {
     if files.cloexec(fd) == Ok(true) {
         flags |= OpenFlags::O_CLOEXEC;
     }
-    Ok(file.fdinfo(flags.encode(personality)).into_bytes())
+    let mut out = Lines::default();
+    let _ = file.fdinfo(flags.encode(personality), &mut out);
+    out.into_bytes()
 }
 
 /// [`with_task`], for what only who could trace the thread may see.
@@ -504,10 +506,13 @@ pub(super) fn write_mounts(pid: Pid, file: File, piece: &mut Piece) -> Result<()
 pub(super) fn read(pid: Pid, file: File, view: &PidNs, opener: &Cred) -> Result<Vec<u8>> {
     match file {
         File::Children => with_task(pid, |process, task| {
-            let children = process.children_of(task, view).into_iter();
-            let shown = children.filter(|&number| number != 0);
-            let text: String = shown.map(|number| format!("{number} ")).collect();
-            Ok(text.into_bytes())
+            let mut out = Lines::default();
+            for number in process.children_of(task, view)? {
+                if number != 0 {
+                    let _ = write!(out, "{number} ");
+                }
+            }
+            out.into_bytes()
         }),
         File::Io => inspect(pid, |process, _| Ok(io(process.usage().events))),
         File::ThreadIo => with_task(pid, |process, task| {
@@ -603,7 +608,11 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs, opener: &Cred) -> Result<
         }
         File::Status => status(pid, view, &opener.user_ns),
         File::TimensOffsets => Ok(time_for_children(pid)?.offsets().into_bytes()),
-        File::Timers => Ok(process(pid)?.show_timers().into_bytes()),
+        File::Timers => {
+            let mut out = Lines::default();
+            process(pid)?.show_timers(&mut out);
+            out.into_bytes()
+        }
         File::TimerSlack => with_slack(pid, |task| {
             let slack = task.user().map_or(0, |thread| thread.timer_slack.get());
             Ok(format!("{slack}\n").into_bytes())
@@ -911,7 +920,7 @@ fn stat(pid: Pid, scope: Scope, view: &PidNs) -> Result<Vec<u8>> {
         env.start,
         env.end,
     );
-    Ok(out.into_bytes())
+    out.into_bytes()
 }
 
 /// Like [`stat`], for a process that has ended too, without what went then.
@@ -945,8 +954,6 @@ fn status(pid: Pid, view: &PidNs, names: &UserNs) -> Result<Vec<u8>> {
     };
     let uids = [cred.uid, cred.euid, cred.suid, cred.fsuid].map(|id| names.shown_uid(id));
     let gids = [cred.gid, cred.egid, cred.sgid, cred.fsgid].map(|id| names.shown_gid(id));
-    let shown = |&gid| format!("{} ", names.shown_gid(gid));
-    let groups: String = cred.groups.iter().map(shown).collect();
     let umask = thread.and_then(Thread::live_fs);
     let umask = umask.map(|fs| format!("Umask:\t{:04o}\n", fs.umask()));
     let umask = umask.unwrap_or_default();
@@ -978,7 +985,26 @@ fn status(pid: Pid, view: &PidNs, names: &UserNs) -> Result<Vec<u8>> {
          Uid:\t{}\t{}\t{}\t{}\n\
          Gid:\t{}\t{}\t{}\t{}\n\
          FDSize:\t{fd_size}\n\
-         Groups:\t{groups}\n\
+         Groups:\t",
+        thread::state(process, own_task.as_ref()).1,
+        number(process, process.pid(), view),
+        number(process, pid, view),
+        process.ppid(view),
+        uids[0],
+        uids[1],
+        uids[2],
+        uids[3],
+        gids[0],
+        gids[1],
+        gids[2],
+        gids[3],
+    );
+    for &gid in cred.groups.iter() {
+        let _ = write!(out, "{} ", names.shown_gid(gid));
+    }
+    let _ = write!(
+        out,
+        "\n\
          NStgid:\t{}\n\
          NSpid:\t{}\n\
          NSpgid:\t{}\n\
@@ -1008,18 +1034,6 @@ fn status(pid: Pid, view: &PidNs, names: &UserNs) -> Result<Vec<u8>> {
          Mems_allowed_list:\t0\n\
          voluntary_ctxt_switches:\t{}\n\
          nonvoluntary_ctxt_switches:\t{}\n",
-        thread::state(process, own_task.as_ref()).1,
-        number(process, process.pid(), view),
-        number(process, pid, view),
-        process.ppid(view),
-        uids[0],
-        uids[1],
-        uids[2],
-        uids[3],
-        gids[0],
-        gids[1],
-        gids[2],
-        gids[3],
         numbers(process.pid()),
         numbers(pid),
         numbers(group.pgid),
@@ -1038,5 +1052,5 @@ fn status(pid: Pid, view: &PidNs, names: &UserNs) -> Result<Vec<u8>> {
         switches.voluntary,
         switches.involuntary,
     );
-    Ok(out.into_bytes())
+    out.into_bytes()
 }

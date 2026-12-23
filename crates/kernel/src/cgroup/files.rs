@@ -683,10 +683,10 @@ impl FileOps for Opened {
             let changes = node.changes.load(Ordering::Acquire);
             let mut text = super::read(node.group, node.file)?;
             if let Some(pages) = self.peak() {
-                text = super::bytes_line(pages);
+                text = super::bytes_line(pages).into_bytes();
             }
             self.seen.store(changes, Ordering::Relaxed);
-            Ok(text.into_bytes())
+            Ok(text)
         })
     }
 

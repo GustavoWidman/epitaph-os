@@ -2,8 +2,8 @@
 //! holds what it names rather than its id, so it goes on naming a process
 //! that has ended whoever gets the id next.
 
-use alloc::{format, string::String, sync::Arc, vec::Vec};
-use core::fmt::Write;
+use alloc::{sync::Arc, vec::Vec};
+use core::fmt;
 
 use abi::{Errno, OpenFlags, PidfdInfo, Pod};
 use vfs::{AnonymousInode, Dev, FileOps, Handle, OpenFile, PollEvents, PollHead};
@@ -311,17 +311,17 @@ impl FileOps for PidFd {
         b"anon_inode:[pidfd]".to_vec()
     }
 
-    fn fdinfo(&self) -> String {
+    fn fdinfo(&self, out: &mut dyn fmt::Write) -> fmt::Result {
         let Some(id) = self.target.id() else {
-            return "Pid:\t-1\nNSpid:\t-1\n".into();
+            return out.write_str("Pid:\t-1\nNSpid:\t-1\n");
         };
         let reader = current().process().pid_ns().clone();
         let numbers = self.target.pid_ns().numbers_from(&reader, id);
-        let mut text = format!("Pid:\t{}\nNSpid:", numbers[0]);
+        write!(out, "Pid:\t{}\nNSpid:", numbers[0])?;
         for number in numbers {
-            let _ = write!(text, "\t{number}");
+            write!(out, "\t{number}")?;
         }
-        text + "\n"
+        writeln!(out)
     }
 
     fn inode(&self) -> AnonymousInode {

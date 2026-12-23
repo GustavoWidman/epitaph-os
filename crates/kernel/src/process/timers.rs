@@ -16,12 +16,11 @@
 
 use alloc::{
     collections::BTreeMap,
-    format,
-    string::String,
     sync::{Arc, Weak},
     vec::Vec,
 };
 use core::{
+    fmt::Write,
     num::NonZeroU64,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
@@ -38,6 +37,7 @@ use super::{
 };
 use crate::{
     namespace,
+    procfs::Lines,
     sched::{
         timer::{self as alarms, Expiry, TimerKey},
         Task,
@@ -517,15 +517,15 @@ impl Process {
     }
 
     /// `/proc/<pid>/timers`, the newest first.
-    pub fn show_timers(&self) -> String {
-        let mut text = String::new();
+    pub fn show_timers(&self, out: &mut Lines) {
         for timer in self.timers.0.lock().timers.values().rev() {
             let notify = &timer.notify;
             let (to, id) = match &notify.thread {
                 Some((tid, _)) => ("tid", *tid),
                 None => ("pid", self.pid()),
             };
-            text += &format!(
+            let _ = write!(
+                out,
                 "ID: {}\nsignal: {}/{:016x}\nnotify: {}/{to}.{id}\nClockID: {}\n",
                 timer.id,
                 notify.number,
@@ -534,7 +534,6 @@ impl Process {
                 timer.clock_id,
             );
         }
-        text
     }
 }
 

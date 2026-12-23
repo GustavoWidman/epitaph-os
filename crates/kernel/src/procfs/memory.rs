@@ -8,7 +8,7 @@ use abi::{Errno, Pod, ProcmapQuery};
 
 use super::{
     pid::{caller_root, path_name},
-    text::{Lines, LINE},
+    text::{Lines, LINE, USAGE},
 };
 use crate::{
     fs::text::Place,
@@ -203,14 +203,15 @@ pub(super) fn piece(
     at: u64,
     detailed: bool,
     root: &vfs::Path,
-) -> Option<(Vec<u8>, Place)> {
+) -> Result<Option<(Vec<u8>, Place)>, Errno> {
     mapping_after(mm, VirtAddr::new(at), |space, vma| {
         let mut out = line(vma, root);
         if detailed {
             write_details(&mut out, space, vma);
         }
-        (out.into_bytes(), Place::from(vma.end.as_u64()))
+        Ok((out.into_bytes()?, Place::from(vma.end.as_u64())))
     })
+    .transpose()
 }
 
 /// What `smaps` says about a mapping after its line.
@@ -241,17 +242,18 @@ pub(super) fn numa_piece(
     at: u64,
     policy: &str,
     root: &vfs::Path,
-) -> Option<(Vec<u8>, Place)> {
+) -> Result<Option<(Vec<u8>, Place)>, Errno> {
     mapping_after(mm, VirtAddr::new(at), |space, vma| {
-        let mut line = format!("{:08x} {policy}", vma.start.as_u64()).into_bytes();
+        let mut line = Lines::default();
+        let _ = write!(line, "{:08x} {policy}", vma.start.as_u64());
         match vma.name {
-            VmaName::Heap => line.extend_from_slice(b" heap"),
-            VmaName::Stack => line.extend_from_slice(b" stack"),
+            VmaName::Heap => line.push(" heap"),
+            VmaName::Stack => line.push(" stack"),
             _ => {
                 let (.., name) = describe(vma, root);
                 if name.starts_with(b"/") {
-                    line.extend_from_slice(b" file=");
-                    escape(&mut line, &name);
+                    line.push(" file=");
+                    line.push_name(&name, USAGE);
                 }
             }
         }
@@ -260,10 +262,11 @@ pub(super) fn numa_piece(
             VmaName::Vdso | VmaName::Vvar => Usage::default(),
             _ => space.usage(vma),
         };
-        line.extend_from_slice(pages_text(&usage).as_bytes());
-        line.push(b'\n');
-        (line, Place::from(vma.end.as_u64()))
+        line.push(&pages_text(&usage));
+        line.push("\n");
+        Ok((line.into_bytes()?, Place::from(vma.end.as_u64())))
     })
+    .transpose()
 }
 
 /// What a line of `numa_maps` says of the pages in memory.
@@ -290,18 +293,6 @@ fn pages_text(usage: &Usage) -> String {
         }
     }
     text
-}
-
-/// Adds `name` with an octal number for what separates the fields of a line.
-fn escape(line: &mut Vec<u8>, name: &[u8]) {
-    for &byte in name {
-        match byte {
-            b'\n' | b'\t' | b'=' | b' ' => {
-                line.extend_from_slice(format!("\\{byte:03o}").as_bytes());
-            }
-            _ => line.push(byte),
-        }
-    }
 }
 
 /// `/proc/<pid>/smaps_rollup`: the sum over all mappings.

@@ -18,7 +18,7 @@ use super::{
     config::{Config, Link},
     mac_text, neighbor, Kind,
 };
-use crate::namespace::Net;
+use crate::{namespace::Net, procfs::Lines};
 
 /// Linux pads each line of `/proc/net/route` to this width.
 const ROUTE_LINE: usize = 127;
@@ -36,8 +36,8 @@ const RTF_LOCAL: u32 = 0x8000_0000;
 const ATF_COM: u32 = 0x2;
 
 /// `/proc/net/dev`: every interface's counters.
-pub fn dev(net: &Net) -> String {
-    let mut out = String::from(
+pub fn dev(net: &Net, out: &mut Lines) {
+    out.push(
         "Inter-|   Receive                                                |  Transmit\n \
          face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n",
     );
@@ -66,7 +66,6 @@ pub fn dev(net: &Net) -> String {
             0
         );
     }
-    out
 }
 
 /// An IPv4 address as `/proc/net/route` prints it: the bytes in network
@@ -83,14 +82,13 @@ fn device(config: &Config, route: &Route) -> String {
 
 /// `/proc/net/route`: the IPv4 routes of the main table but broadcast and
 /// multicast ones.
-pub fn route(net: &Net) -> String {
+pub fn route(net: &Net, out: &mut Lines) {
     let config = net.config();
-    let mut out = String::new();
-    let line = |out: &mut String, text: &str| {
+    let line = |out: &mut Lines, text: &str| {
         let _ = writeln!(out, "{text:<ROUTE_LINE$}");
     };
     line(
-        &mut out,
+        out,
         "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT",
     );
     for route in config.routes.list(|route| route.table == table::MAIN) {
@@ -126,17 +124,14 @@ pub fn route(net: &Net) -> String {
             route.metric as i32,
             word(Ipv4Addr::from(mask)),
         );
-        line(&mut out, &text);
+        line(out, &text);
     }
-    out
 }
 
 /// `/proc/net/arp`: the IPv4 neighbors.
-pub fn arp(net: &Net) -> String {
+pub fn arp(net: &Net, out: &mut Lines) {
     let config = net.config();
-    let mut out = String::from(
-        "IP address       HW type     Flags       HW address            Mask     Device\n",
-    );
+    out.push("IP address       HW type     Flags       HW address            Mask     Device\n");
     for neighbor in neighbor::entries(net) {
         let IpAddr::V4(addr) = neighbor.key.addr else {
             continue;
@@ -160,20 +155,18 @@ pub fn arp(net: &Net) -> String {
             link.interface.name.as_str(),
         );
     }
-    out
 }
 
 /// An IPv6 address as Linux's `%pi6` prints it: 32 hexadecimal digits.
-fn hex6(out: &mut String, addr: Ipv6Addr) {
+fn hex6(out: &mut Lines, addr: Ipv6Addr) {
     for byte in addr.octets() {
         let _ = write!(out, "{byte:02x}");
     }
 }
 
 /// `/proc/net/anycast6`: one membership per subnet, counted by address.
-pub fn anycast6(net: &Net) -> String {
+pub fn anycast6(net: &Net, out: &mut Lines) {
     let config = net.config();
-    let mut out = String::new();
     for link in &config.links {
         let mut users = BTreeMap::new();
         for addr in config
@@ -189,17 +182,15 @@ pub fn anycast6(net: &Net) -> String {
                 link.index(),
                 link.interface.name.as_str()
             );
-            hex6(&mut out, addr);
+            hex6(out, addr);
             let _ = writeln!(out, " {count:5}");
         }
     }
-    out
 }
 
 /// `/proc/net/if_inet6`: the IPv6 addresses.
-pub fn if_inet6(net: &Net) -> String {
+pub fn if_inet6(net: &Net, out: &mut Lines) {
     let config = net.config();
-    let mut out = String::new();
     for address in &config.addresses {
         let IpAddr::V6(addr) = address.addr else {
             continue;
@@ -214,7 +205,7 @@ pub fn if_inet6(net: &Net) -> String {
             first if first & 0xffc0 == 0xfec0 => 0x40,
             _ => 0,
         };
-        hex6(&mut out, addr);
+        hex6(out, addr);
         let _ = writeln!(
             out,
             " {:02x} {:02x} {:02x} {:02x} {:>8}",
@@ -225,13 +216,11 @@ pub fn if_inet6(net: &Net) -> String {
             link.interface.name.as_str(),
         );
     }
-    out
 }
 
 /// `/proc/net/ipv6_route`: the IPv6 routes of every table.
-pub fn ipv6_route(net: &Net) -> String {
+pub fn ipv6_route(net: &Net, out: &mut Lines) {
     let config = net.config();
-    let mut out = String::new();
     for route in config.routes.list(|route| route.dst.addr().is_ipv6()) {
         let IpAddr::V6(dst) = route.dst.addr() else {
             continue;
@@ -256,11 +245,11 @@ pub fn ipv6_route(net: &Net) -> String {
         if config.timed_routes.iter().any(ends) {
             flags |= RTF_EXPIRES;
         }
-        hex6(&mut out, dst);
+        hex6(out, dst);
         let _ = write!(out, " {:02x} ", route.dst.len());
-        hex6(&mut out, Ipv6Addr::UNSPECIFIED);
-        out.push_str(" 00 ");
-        hex6(&mut out, gateway);
+        hex6(out, Ipv6Addr::UNSPECIFIED);
+        out.push(" 00 ");
+        hex6(out, gateway);
         let name = match route.kind {
             RouteKind::Local => String::from("lo"),
             _ => config.link(route.oif).map_or(String::from("lo"), |link| {
@@ -273,14 +262,13 @@ pub fn ipv6_route(net: &Net) -> String {
             route.metric, 1, 0, flags, name
         );
     }
-    out
 }
 
 /// `/proc/net/rt_cache`, which has had no entries since Linux lost its route
 /// cache.
-pub fn rt_cache(_net: &Net) -> String {
+pub fn rt_cache(_net: &Net, out: &mut Lines) {
     let header = "Iface\tDestination\tGateway \tFlags\t\tRefCnt\tUse\tMetric\tSource\t\tMTU\tWindow\tIRTT\tTOS\tHHRef\tHHUptod\tSpecDst";
-    alloc::format!("{header:<ROUTE_LINE$}\n")
+    let _ = writeln!(out, "{header:<ROUTE_LINE$}");
 }
 
 /// The IPv4 routes of each table that has some, sorted by destination and
@@ -308,8 +296,7 @@ fn table_title(id: u32) -> String {
 
 /// `/proc/net/fib_trie`: the IPv4 routes of every table by address, under
 /// one node. Programs look for the leaves, which are as on Linux.
-pub fn fib_trie(net: &Net) -> String {
-    let mut out = String::new();
+pub fn fib_trie(net: &Net, out: &mut Lines) {
     for (id, routes) in tables(&net.config()) {
         let _ = writeln!(out, "{}", table_title(id));
         let leaves = leaves(&routes);
@@ -344,10 +331,9 @@ pub fn fib_trie(net: &Net) -> String {
             if route.tos != 0 {
                 let _ = write!(out, " tos={}", route.tos);
             }
-            out.push('\n');
+            out.push("\n");
         }
     }
-    out
 }
 
 /// The addresses that `routes`, sorted by them, start at.
@@ -358,10 +344,12 @@ fn leaves(routes: &[&Route]) -> usize {
 }
 
 /// `/proc/net/fib_triestat`
-pub fn fib_triestat(net: &Net) -> String {
+pub fn fib_triestat(net: &Net, out: &mut Lines) {
     let leaf = core::mem::size_of::<Route>();
-    let mut out =
-        alloc::format!("Basic info: size of leaf: {leaf} bytes, size of tnode: {leaf} bytes.\n");
+    let _ = writeln!(
+        out,
+        "Basic info: size of leaf: {leaf} bytes, size of tnode: {leaf} bytes."
+    );
     for (id, routes) in tables(&net.config()) {
         let leaves = leaves(&routes);
         let _ = write!(
@@ -374,7 +362,6 @@ pub fn fib_triestat(net: &Net) -> String {
             (routes.len() * leaf).div_ceil(1024),
         );
     }
-    out
 }
 
 /// The multicast groups of `link` whose packets this machine takes, and how
@@ -423,9 +410,8 @@ pub(super) fn hardware_groups(net: &Net, config: &Config, link: &Link) -> BTreeM
 }
 
 /// `/proc/net/dev_mcast`: the hardware addresses of those groups.
-pub fn dev_mcast(net: &Net) -> String {
+pub fn dev_mcast(net: &Net, out: &mut Lines) {
     let config = net.config();
-    let mut out = String::new();
     for link in &config.links {
         if link.interface.kind != Kind::Ethernet {
             continue;
@@ -442,16 +428,15 @@ pub fn dev_mcast(net: &Net) -> String {
             for byte in mac.0 {
                 let _ = write!(out, "{byte:02x}");
             }
-            out.push('\n');
+            out.push("\n");
         }
     }
-    out
 }
 
 /// `/proc/net/igmp`: the IPv4 groups of each interface.
-pub fn igmp(net: &Net) -> String {
+pub fn igmp(net: &Net, out: &mut Lines) {
     let config = net.config();
-    let mut out = String::from("Idx\tDevice    : Count Querier\tGroup    Users Timer\tReporter\n");
+    out.push("Idx\tDevice    : Count Querier\tGroup    Users Timer\tReporter\n");
     for link in &config.links {
         let groups: Vec<_> = groups(net, &config, link)
             .into_iter()
@@ -480,13 +465,11 @@ pub fn igmp(net: &Net) -> String {
             );
         }
     }
-    out
 }
 
 /// `/proc/net/igmp6`: the IPv6 groups of each interface.
-pub fn igmp6(net: &Net) -> String {
+pub fn igmp6(net: &Net, out: &mut Lines) {
     let config = net.config();
-    let mut out = String::new();
     for link in &config.links {
         for (group, users) in groups(net, &config, link) {
             let IpAddr::V6(group) = group else {
@@ -494,25 +477,24 @@ pub fn igmp6(net: &Net) -> String {
             };
             let name = link.interface.name.as_str();
             let _ = write!(out, "{:<4} {name:<15} ", link.index());
-            hex6(&mut out, group);
+            hex6(out, group);
             let _ = writeln!(out, " {:5} {:08X} 0", users, 4);
         }
     }
-    out
 }
 
 /// `/proc/net/mcfilter`: the sources that sockets want or refuse.
-pub fn mcfilter(net: &Net) -> String {
-    sources(net, false)
+pub fn mcfilter(net: &Net, out: &mut Lines) {
+    sources(net, false, out)
 }
 
 /// `/proc/net/mcfilter6`
-pub fn mcfilter6(net: &Net) -> String {
-    sources(net, true)
+pub fn mcfilter6(net: &Net, out: &mut Lines) {
+    sources(net, true, out)
 }
 
-fn sources(net: &Net, six: bool) -> String {
-    let mut out = String::from(if six {
+fn sources(net: &Net, six: bool, out: &mut Lines) {
+    out.push(if six {
         "Idx Device                Multicast Address                   Source Address    INC    EXC\n"
     } else {
         "Idx Device        MCA        SRC    INC    EXC\n"
@@ -525,25 +507,23 @@ fn sources(net: &Net, six: bool) -> String {
             for (source, [exclude, include]) in net.inet.groups.sources(index, group) {
                 let _ = write!(out, "{index:3} {name:>6.6}");
                 for addr in [group, source] {
-                    out.push(' ');
+                    out.push(" ");
                     match addr {
                         IpAddr::V4(addr) => {
                             let _ = write!(out, "0x{:08x}", u32::from(addr));
                         }
-                        IpAddr::V6(addr) => hex6(&mut out, addr),
+                        IpAddr::V6(addr) => hex6(out, addr),
                     }
                 }
                 let _ = writeln!(out, " {include:6} {exclude:6}");
             }
         }
     }
-    out
 }
 
 /// One line per online CPU. Frames wait on one input queue and run there,
 /// with no separate processing queue, receive steering or flow limiter.
-pub fn softnet(_: &Net) -> String {
-    let mut out = String::new();
+pub fn softnet(_: &Net, out: &mut Lines) {
     for cpu in crate::percpu::all() {
         let [processed, dropped, squeezed, queued] = cpu.backlog.counts();
         let processed = processed.wrapping_add(crate::irq::count::local_packets(cpu.id));
@@ -551,5 +531,4 @@ pub fn softnet(_: &Net) -> String {
             "{processed:08x} {dropped:08x} {squeezed:08x} {0:08x} {0:08x} {0:08x} {0:08x} {0:08x} {0:08x} {0:08x} {0:08x} {queued:08x} {1:08x} {queued:08x} {0:08x}",
             0, cpu.id);
     }
-    out
 }

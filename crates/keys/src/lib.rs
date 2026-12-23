@@ -23,7 +23,6 @@ mod key;
 mod search;
 
 use alloc::collections::BTreeMap;
-use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::fmt::Write;
@@ -215,8 +214,7 @@ impl Keys {
 
     /// `/proc/key-users` for a reader in `ns`: the keys of each user with a
     /// name there, and how much of their quota these take.
-    pub fn users(&self, ns: &UserNs) -> String {
-        let mut out = String::new();
+    pub fn users(&self, ns: &UserNs, out: &mut impl Write) {
         let state = self.state.lock();
         for user in state.users.values().filter_map(Weak::upgrade) {
             let Some(uid) = ns.local_uid(user.uid) else {
@@ -230,7 +228,6 @@ impl Keys {
                 "{uid:5}: {keys:5} {keys}/{keys} {keys}/{max_keys} {bytes}/{max_bytes}"
             );
         }
-        out
     }
 }
 

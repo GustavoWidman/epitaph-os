@@ -4,39 +4,66 @@
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::fs::text::Place;
+use abi::Errno;
+
+use crate::{fs::text::Place, mm::asked};
 
 /// What ends a field or a line, or begins an escape.
 pub(super) const FIELD: [u8; 4] = *b" \t\n\\";
 /// [`FIELD`] and what would begin a comment. The tables of mounts escape it
 /// in what is mounted, but not in where.
 pub(super) const SOURCE: [u8; 5] = *b" \t\n\\#";
+/// What separates the fields of `numa_maps`, and what gives them a value.
+pub(super) const USAGE: [u8; 4] = *b" \t\n=";
 /// What ends a line, for a name that is the last field of its own.
 pub(super) const LINE: [u8; 1] = *b"\n";
 
-/// Lines that are being written.
+/// Lines that are being written. They take their memory as what a program
+/// asks for does ([`asked`]). Once there is none they hold nothing and take
+/// nothing more, and who reads the file gets `ENOMEM`.
 #[derive(Default)]
-pub struct Lines(Vec<u8>);
+pub struct Lines {
+    text: Vec<u8>,
+    is_lost: bool,
+}
 
 impl Lines {
+    /// How long the text is, without end once there was no memory for it, so
+    /// that it never gets shorter.
     pub fn len(&self) -> usize {
-        self.0.len()
+        match self.is_lost {
+            true => usize::MAX,
+            false => self.text.len(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.len() == 0
     }
 
-    pub fn into_bytes(self) -> Vec<u8> {
-        self.0
+    /// The text, or `ENOMEM` if there was no memory for all of it.
+    pub fn into_bytes(self) -> Result<Vec<u8>, Errno> {
+        match self.is_lost {
+            true => Err(Errno::ENOMEM),
+            false => Ok(self.text),
+        }
     }
 
     pub fn push(&mut self, text: &str) {
-        self.0.extend_from_slice(text.as_bytes());
+        self.push_bytes(text.as_bytes());
     }
 
     pub fn push_bytes(&mut self, bytes: &[u8]) {
-        self.0.extend_from_slice(bytes);
+        if self.is_lost {
+            return;
+        }
+        match asked::grow(&mut self.text, bytes.len()) {
+            Ok(()) => self.text.extend_from_slice(bytes),
+            Err(_) => {
+                self.text = Vec::new();
+                self.is_lost = true;
+            }
+        }
     }
 
     /// Adds `name`, with each byte of it that is one of `special` as a
@@ -45,13 +72,13 @@ impl Lines {
         let mut rest = name;
         while let Some(at) = rest.iter().position(|byte| special.contains(byte)) {
             let byte = rest[at];
-            self.0.extend_from_slice(&rest[..at]);
+            self.push_bytes(&rest[..at]);
             let digits = [byte >> 6, byte >> 3 & 7, byte & 7].map(|digit| b'0' + digit);
-            self.0.push(b'\\');
-            self.0.extend_from_slice(&digits);
+            self.push("\\");
+            self.push_bytes(&digits);
             rest = &rest[at + 1..];
         }
-        self.0.extend_from_slice(rest);
+        self.push_bytes(rest);
     }
 }
 
@@ -159,15 +186,20 @@ impl Piece {
 
     /// The text with the place of the next piece, or nothing behind the last
     /// entry.
-    pub(super) fn finish(self) -> Option<(Vec<u8>, Place)> {
-        let is_empty = self.lines.is_empty();
-        (!is_empty).then(|| (self.lines.into_bytes(), self.next))
+    pub(super) fn finish(self) -> Result<Option<(Vec<u8>, Place)>, Errno> {
+        let text = self.lines.into_bytes()?;
+        Ok((!text.is_empty()).then_some((text, self.next)))
     }
 }
 
+/// Fails once there is no memory, so that a writer may stop early. One that
+/// goes on does no harm.
 impl fmt::Write for Lines {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         self.push(text);
-        Ok(())
+        match self.is_lost {
+            true => Err(fmt::Error),
+            false => Ok(()),
+        }
     }
 }

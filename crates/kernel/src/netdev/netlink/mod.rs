@@ -36,7 +36,7 @@ mod stats;
 mod traffic;
 pub mod uevent;
 
-use alloc::{collections::VecDeque, format, string::String, sync::Arc, vec::Vec};
+use alloc::{collections::VecDeque, format, sync::Arc, vec::Vec};
 use core::fmt::Write;
 
 use abi::{
@@ -64,6 +64,7 @@ use crate::{
     namespace::{Net, NetNs},
     poll::Head,
     process::{self, current},
+    procfs::Lines,
     random,
     sync::IrqSpinLock,
     unix::Sender,
@@ -890,8 +891,8 @@ impl LinkSocket for NetlinkSocket {
 }
 
 /// `/proc/net/netlink`
-pub fn proc(net: &Net) -> String {
-    let mut out = String::from(
+pub fn proc(net: &Net, out: &mut Lines) {
+    out.push(
         "sk               Eth Pid        Groups   Rmem     Wmem     Dump  Locks    Drops    Inode\n",
     );
     for socket in net.netlink.lock().iter() {
@@ -911,7 +912,6 @@ pub fn proc(net: &Net) -> String {
             socket.inode.ino,
         );
     }
-    out
 }
 
 impl FileOps for NetlinkSocket {

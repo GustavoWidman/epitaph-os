@@ -27,7 +27,7 @@ const SIGKILL: i32 = 9;
 const FSCONFIG_SET_STRING: u64 = 1;
 
 /// How a program takes memory.
-const HOGS: [&str; 12] = [
+const HOGS: [&str; 13] = [
     "touch",
     "threads",
     "read",
@@ -38,6 +38,7 @@ const HOGS: [&str; 12] = [
     "options",
     "tables",
     "names",
+    "texts",
     "locks",
     "messages",
 ];
@@ -76,9 +77,11 @@ const VALUE: usize = 240;
 const READERS: usize = 32;
 const QUEUES: &str = "/proc/sysvipc/msg";
 const IPC_RMID: u64 = 0;
+const EPOLL_CTL_ADD: u64 = 1;
 /// How many locks a file gets: a list of all in one piece takes more than is
 /// left.
 const LOCKS: i64 = 70_000;
+const F_DUPFD: u64 = 0;
 const F_SETLK: u64 = 6;
 const F_RDLCK: u16 = 0;
 const F_UNLCK: u16 = 2;
@@ -310,6 +313,48 @@ fn take_by_names(total: usize) {
     });
 }
 
+/// Takes most of the memory and has many threads read at once what `/proc`
+/// says of an epoll that watches as many descriptors as there may be. Then
+/// takes what is left.
+fn take_by_texts(total: usize) {
+    become_user(NOBODY, NOBODY, &[]);
+    let most = [DESCRIPTORS; 2];
+    let limit = [0, RLIMIT_NOFILE, most.as_ptr() as u64, 0];
+    must_call(call(Sys::prlimit64, limit), "prlimit64");
+    let epoll = must_call(call(Sys::epoll_create1, [0]), "epoll_create1");
+    let file = must_call(call(Sys::eventfd2, [0, 0]), "eventfd2");
+    // `struct epoll_event`, which says no more than that nothing is awaited.
+    let nothing = [0u8; 16];
+    // The threads need one each.
+    for _ in 2 * POLLERS as u64..DESCRIPTORS {
+        let other = must_call(call(Sys::fcntl, [file, F_DUPFD, 0]), "F_DUPFD");
+        let add = [epoll, EPOLL_CTL_ADD, other, nothing.as_ptr() as u64];
+        must_call(call(Sys::epoll_ctl, add), "EPOLL_CTL_ADD");
+    }
+    let path = format!("/proc/self/fdinfo/{epoll}");
+    let held = take_all_but(LEFT);
+    let start = Barrier::new(POLLERS);
+    thread::scope(|scope| {
+        for _ in 0..POLLERS {
+            scope.spawn(|| {
+                start.wait();
+                let mut file = must(File::open(&path), &path);
+                let mut piece = [0; 4096];
+                loop {
+                    match file.read(&mut piece) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(err) if err.raw_os_error() == Some(ENOMEM) => break,
+                        Err(err) => fail(format!("{path}: {err}")),
+                    }
+                }
+            });
+        }
+    });
+    take(total, "touch");
+    drop(held);
+}
+
 /// `struct flock`.
 #[repr(C)]
 struct Flock {
@@ -415,6 +460,7 @@ fn hog(how: &str) -> ! {
         "options" => take_by_options(total),
         "tables" => take_by_tables(total),
         "names" => take_by_names(total),
+        "texts" => take_by_texts(total),
         "locks" => take_by_locks(total),
         "messages" => take_by_messages(total),
         _ => take(total, how),

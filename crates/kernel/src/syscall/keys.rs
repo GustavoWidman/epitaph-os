@@ -1,6 +1,6 @@
 //! `add_key`, `request_key` and `keyctl`.
 
-use alloc::{string::String, vec::Vec};
+use alloc::vec::Vec;
 use core::mem::size_of;
 
 use abi::Errno;
@@ -11,6 +11,7 @@ use super::Result;
 use crate::{
     mm::PAGE_SIZE,
     process::{self, current, Thread},
+    procfs::Lines,
     random, time, uaccess,
 };
 
@@ -81,8 +82,8 @@ pub fn payload(kind: &str, name: &str) -> Result<aes::Secret> {
 }
 
 /// `/proc/keys`.
-pub fn table() -> String {
-    with_keys(|mut keys| keys.table())
+pub fn table(out: &mut Lines) {
+    with_keys(|mut keys| keys.table(out));
 }
 
 /// The string at `address`, of less than `max` bytes.

@@ -1,8 +1,8 @@
 //! `inotify`: the descriptor through which a program reads what happened to
 //! the files it watches. The watches themselves are [`vfs::inotify`]'s.
 
-use alloc::{string::String, sync::Arc, vec::Vec};
-use core::sync::atomic::Ordering;
+use alloc::{sync::Arc, vec::Vec};
+use core::{fmt, sync::atomic::Ordering};
 
 use abi::{Errno, Ioctl, WatchMask};
 use vfs::{
@@ -89,7 +89,7 @@ impl FileOps for Inotify {
         b"anon_inode:inotify".to_vec()
     }
 
-    fn fdinfo(&self) -> String {
-        self.instance.fdinfo()
+    fn fdinfo(&self, out: &mut dyn fmt::Write) -> fmt::Result {
+        self.instance.fdinfo(out)
     }
 }

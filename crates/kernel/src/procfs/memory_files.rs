@@ -110,15 +110,15 @@ impl FileOps for Opened {
                 self.text.read_pieces(offset, buf, |from| match &mm {
                     Some(mm) => {
                         let policy = pid::policy(self.pid)?;
-                        Ok(memory::numa_piece(mm, from.at, &policy, &root))
+                        memory::numa_piece(mm, from.at, &policy, &root)
                     }
                     None => Ok(None),
                 })
             }
             (File::SmapsRollup, mm) => self.text.read_at(offset, buf, || {
                 self.inode.live()?;
-                let mm = mm.ok_or(Errno::ESRCH)?;
-                let sum = memory::smaps_rollup(&mm);
+                let mm = mm.as_ref().ok_or(Errno::ESRCH)?;
+                let sum = memory::smaps_rollup(mm);
                 // The last thread may have left while this added up.
                 match mm.has_threads() {
                     true => Ok(sum.into_bytes()),
@@ -129,9 +129,9 @@ impl FileOps for Opened {
                 self.inode.live()?;
                 let detailed = matches!(self.file, File::Smaps);
                 let root = pid::caller_root();
-                self.text.read_pieces(offset, buf, |from| {
-                    let piece = |mm: &Arc<Mm>| memory::piece(mm, from.at, detailed, &root);
-                    Ok(mm.as_ref().and_then(piece))
+                self.text.read_pieces(offset, buf, |from| match &mm {
+                    Some(mm) => memory::piece(mm, from.at, detailed, &root),
+                    None => Ok(None),
                 })
             }
         }

@@ -13,7 +13,7 @@
 //!
 //! Lock order: the configuration's writer, the hooks' writer, a socket.
 
-use alloc::{collections::VecDeque, format, string::String, sync::Arc, vec::Vec};
+use alloc::{collections::VecDeque, format, sync::Arc, vec::Vec};
 use core::{
     fmt::Write,
     sync::atomic::{AtomicUsize, Ordering},
@@ -45,6 +45,7 @@ use crate::{
     namespace::{Net, NetNs},
     poll::Head,
     process::cred,
+    procfs::Lines,
     stamp::{self, Last},
     sync::{IrqSpinLock, Mutex, Published},
     uaccess,
@@ -421,8 +422,8 @@ pub fn sockets(net: &Net) -> Vec<Shown> {
 }
 
 /// `/proc/net/packet`
-pub fn proc(net: &Net, names: &UserNs) -> String {
-    let mut out = String::from("sk       RefCnt Type Proto  Iface R Rmem   User   Inode\n");
+pub fn proc(net: &Net, names: &UserNs, out: &mut Lines) {
+    out.push("sk       RefCnt Type Proto  Iface R Rmem   User   Inode\n");
     for shown in sockets(net) {
         let _ = writeln!(
             out,
@@ -438,7 +439,6 @@ pub fn proc(net: &Net, names: &UserNs) -> String {
             shown.ino,
         );
     }
-    out
 }
 
 impl PacketSocket {
