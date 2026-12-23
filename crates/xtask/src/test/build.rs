@@ -102,7 +102,8 @@ fn parts(kernel: Kernel, kind: BootKind) -> (KernelBuild, Initramfs) {
             | Image::Server
             | Image::ServerEpitaph,
         )
-        | BootKind::Crash(_) => (KernelBuild::Default, Initramfs::Disk),
+        | BootKind::Crash(_)
+        | BootKind::Replay(_) => (KernelBuild::Default, Initramfs::Disk),
         BootKind::Installed(_) => unreachable!("its disk holds its kernels"),
         BootKind::Image(Image::Default) => (KernelBuild::Default, Initramfs::Default),
         BootKind::Exception(_) => (KernelBuild::Ktest, Initramfs::Default),
@@ -207,6 +208,7 @@ fn uses(boots: &[&Boot], target: Target, disk: &Path) -> bool {
     boots.iter().any(|boot| match boot.kind {
         BootKind::Image(image) => image.disk_path(target).as_deref() == Some(disk),
         BootKind::Crash(crash) => disk == crash.root.image_path(target),
+        BootKind::Replay(_) => Image::Xfstests.disk_path(target).as_deref() == Some(disk),
         BootKind::Exception(_) | BootKind::Installed(_) => false,
     })
 }
@@ -288,6 +290,9 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
         || !systems.is_empty()
     {
         let mut bins = vec!["runner"];
+        let replays = boots
+            .iter()
+            .any(|boot| matches!(boot.kind, BootKind::Replay(_)));
         let proxies = boots
             .iter()
             .any(|boot| boot.expected.iter().any(|test| test == PROXY_BENCH));
@@ -298,6 +303,9 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
                 bins.push("programs");
             }
             bins.extend(standalone(&user_tests));
+        }
+        if replays {
+            bins.extend(REPLAY_PROGRAMS);
         }
         if disk {
             bins.extend(DISK_PROGRAMS);
@@ -606,7 +614,7 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
         }
         if xfstests {
             let lib = userspace_dir().join("xfstests/lib");
-            let programs: Vec<(String, PathBuf)> = fs::read_dir(&lib)
+            let mut programs: Vec<(String, PathBuf)> = fs::read_dir(&lib)
                 .and_then(Iterator::collect::<Result<Vec<_>, _>>)
                 .map_err(|err| format!("failed to list {}: {err}", lib.display()))?
                 .into_iter()
@@ -620,6 +628,10 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
                 "xfstests-uring-{}",
                 target.as_str()
             ))?)?;
+            if replays {
+                programs
+                    .extend(REPLAY_PROGRAMS.map(|name| (name.to_string(), binaries.join(name))));
+            }
             build_store_disk(
                 target,
                 Image::Xfstests.as_str(),
@@ -759,6 +771,10 @@ const DISK_PROGRAMS: [&str; 7] = [
     "direct_reads",
     "swap",
 ];
+
+/// What the replay boots run, on the disk of the xfstests boot, which has
+/// `fsstress`.
+const REPLAY_PROGRAMS: [&str; 2] = ["crash", "replay"];
 
 /// Up to this many tests build faster one by one than with all others.
 const FEW: usize = 8;

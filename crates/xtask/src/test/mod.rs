@@ -18,6 +18,7 @@ mod layouts;
 mod net;
 mod profile;
 mod protocol;
+mod replay;
 mod report;
 mod shard;
 mod soak;
@@ -226,7 +227,11 @@ pub(crate) fn run(mut options: Options) -> Result<(), String> {
         }
     } else if let Some(cpus) = options.cpus {
         all.iter_mut()
-            .filter(|boot| matches!(boot.kind, BootKind::Image(image) if image.on_request()))
+            .filter(|boot| match boot.kind {
+                BootKind::Image(image) => image.on_request(),
+                BootKind::Replay(_) => true,
+                _ => false,
+            })
             .for_each(|boot| boot.cpus = cpus);
         all.retain(|boot| boot.cpus == cpus);
     }
@@ -546,6 +551,7 @@ fn select<'a>(boots: Vec<Boot<'a>>, filters: &[String]) -> Vec<Boot<'a>> {
             BootKind::Image(image) if image.on_request() => filters
                 .iter()
                 .any(|filter| filter.split("::").any(|part| part == image.as_str())),
+            BootKind::Replay(_) => filters.iter().any(|filter| filter.starts_with("replay")),
             _ => true,
         })
         .collect();

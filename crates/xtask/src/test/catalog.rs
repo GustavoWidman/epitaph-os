@@ -1072,6 +1072,8 @@ pub(crate) enum Workload {
     /// Files of many times what a kernel writes back at once, appended, some
     /// of them made durable.
     Large,
+    /// What `fsstress` of xfstests does, for a replay test only.
+    Fsstress,
 }
 
 impl Workload {
@@ -1085,6 +1087,7 @@ impl Workload {
             Self::Trim => "trim",
             Self::Luks => "luks",
             Self::Large => "large",
+            Self::Fsstress => "fsstress",
         }
     }
 }
@@ -1134,12 +1137,40 @@ const CRASHES: [(Kernel, Kernel, Workload, DiskDevice, u64); 25] = {
     ]
 };
 
+/// The replay tests, writer, checker, workload, filesystem and seeds. They run
+/// only when a filter names them.
+const REPLAYS: [(Kernel, Kernel, Workload, RootFs, u64); 15] = {
+    use Kernel::{Epitaph, Linux};
+    use RootFs::{Cairn, Ext4};
+    use Workload::{Fsstress, Journal, Mixed};
+    [
+        (Epitaph, Epitaph, Mixed, Ext4, 8),
+        (Epitaph, Epitaph, Journal, Ext4, 8),
+        (Epitaph, Epitaph, Fsstress, Ext4, 8),
+        (Epitaph, Linux, Mixed, Ext4, 8),
+        (Epitaph, Linux, Journal, Ext4, 8),
+        (Epitaph, Linux, Fsstress, Ext4, 8),
+        (Linux, Epitaph, Mixed, Ext4, 2),
+        (Linux, Epitaph, Journal, Ext4, 2),
+        (Linux, Epitaph, Fsstress, Ext4, 2),
+        (Linux, Linux, Mixed, Ext4, 2),
+        (Linux, Linux, Journal, Ext4, 2),
+        (Linux, Linux, Fsstress, Ext4, 2),
+        (Epitaph, Epitaph, Mixed, Cairn, 8),
+        (Epitaph, Epitaph, Journal, Cairn, 8),
+        (Epitaph, Epitaph, Fsstress, Cairn, 8),
+    ]
+};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BootKind {
     Image(Image),
     Exception(ExceptionKind),
     /// Two boots of one disk with a kill between them.
     Crash(Crash),
+    /// Two boots, of which the second looks at what a power cut would have
+    /// left after each flush of the first.
+    Replay(Crash),
     /// A machine that boots NixOS and Epitaph in turn from its own disk.
     Installed(Life),
 }
@@ -1304,6 +1335,7 @@ impl Boot<'_> {
             BootKind::Exception(_) | BootKind::Crash(_) | BootKind::Installed(_) => {
                 Image::Default.boot_timeout()
             }
+            BootKind::Replay(_) => Image::Xfstests.boot_timeout(),
         }
     }
 
@@ -1333,7 +1365,7 @@ impl Boot<'_> {
         match self.kind {
             BootKind::Image(image) => image.disk_path(self.target).is_some(),
             BootKind::Exception(_) => false,
-            BootKind::Crash(_) | BootKind::Installed(_) => true,
+            BootKind::Crash(_) | BootKind::Replay(_) | BootKind::Installed(_) => true,
         }
     }
 
@@ -1347,7 +1379,11 @@ impl Boot<'_> {
             },
             BootKind::Exception(kind) => format!("exception::{}", kind.as_str()),
             BootKind::Installed(life) => format!("boot::{}", life.as_str()),
-            BootKind::Crash(crash) => {
+            BootKind::Crash(crash) | BootKind::Replay(crash) => {
+                let kind = match self.kind {
+                    BootKind::Replay(_) => "replay",
+                    _ => "crash",
+                };
                 let disk = match crash.disk {
                     DiskDevice::VirtioBlk => String::new(),
                     other => format!("{}::", other.as_str()),
@@ -1357,7 +1393,7 @@ impl Boot<'_> {
                     RootFs::Cairn => format!("cairn::{disk}"),
                 };
                 format!(
-                    "crash::{}-{}::{disk}{}-{}",
+                    "{kind}::{}-{}::{disk}{}-{}",
                     crash.writer.as_str(),
                     crash.checker.as_str(),
                     crash.workload.as_str(),
@@ -1391,7 +1427,9 @@ impl Boot<'_> {
     /// The kernels it boots.
     pub(crate) fn kernels(&self) -> Vec<Kernel> {
         match self.kind {
-            BootKind::Crash(crash) => vec![crash.writer, crash.checker],
+            BootKind::Crash(crash) | BootKind::Replay(crash) => {
+                vec![crash.writer, crash.checker]
+            }
             _ => vec![self.kernel],
         }
     }
@@ -1683,7 +1721,17 @@ pub(crate) fn boots<'a>(
                     seeds,
                 )
             });
-            for (writer, checker, workload, root, disk, seeds) in on_ext4.chain(on_cairn) {
+            let crashes = on_ext4
+                .chain(on_cairn)
+                .map(|run| (BootKind::Crash as fn(_) -> _, run));
+            let replays = REPLAYS
+                .into_iter()
+                .map(|(writer, checker, workload, root, seeds)| {
+                    let disk = DiskDevice::VirtioBlk;
+                    let run = (writer, checker, workload, root, disk, seeds);
+                    (BootKind::Replay as fn(_) -> _, run)
+                });
+            for (kind, (writer, checker, workload, root, disk, seeds)) in crashes.chain(replays) {
                 // A pair runs once, under Epitaph's name if it boots Epitaph.
                 let owner = if writer == Kernel::Epitaph || checker == Kernel::Epitaph {
                     Kernel::Epitaph
@@ -1699,7 +1747,7 @@ pub(crate) fn boots<'a>(
                     accel,
                     cpus: DEFAULT_CPUS,
                     disk,
-                    kind: BootKind::Crash(Crash {
+                    kind: kind(Crash {
                         writer,
                         checker,
                         workload,

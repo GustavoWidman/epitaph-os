@@ -81,6 +81,25 @@ pub(super) fn write_disk(image: &Path, tree: &Tree, size: &Size) -> Result<(), S
     fsck(image)
 }
 
+/// Makes an empty volume of all of the disk at `image`, with room for `bytes`
+/// beside its log.
+pub(super) fn make_empty(image: &Path, bytes: u64) -> Result<(), String> {
+    let failed = |err| format!("failed to create {}: {err}", image.display());
+    let _ = fs::remove_file(image);
+    File::create(image)
+        .and_then(|file| file.set_len(bytes + LOG_BYTES))
+        .map_err(failed)?;
+    let format = Format {
+        uuid: [1; 16],
+        label: b"empty",
+        secret: [0; 16],
+        now: 0,
+    };
+    Volume::format(Image::open(image, 0, None, true).map_err(failed)?, &format)
+        .and_then(|mut volume| volume.checkpoint())
+        .map_err(|err| format!("{}: {}", image.display(), explain(err)))
+}
+
 fn find(volume: &mut Volume<Image>, path: &str) -> cairn::Result<u64> {
     path.split('/')
         .filter(|name| !name.is_empty())
