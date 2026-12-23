@@ -37,6 +37,7 @@ use crate::{
 };
 
 pub(super) const TESTS: &[Test] = &[
+    ("known_checksums", known_checksums),
     ("virtqueue_round_trip", virtqueue_round_trip),
     ("unplugged_virtio", unplugged_virtio),
     ("disk_links", disk_links),
@@ -131,6 +132,31 @@ fn unplugged_virtio() -> TestResult {
     let result = transport.negotiate(virtio_pci::F_VERSION_1);
     check(result.is_err(), "a device that is gone was reset")?;
     check(!transport.function.is_bus_master(), "it reaches memory")
+}
+
+/// The kernel's build of CRC-32C, which differs from that of a program, on
+/// sums that were computed elsewhere, wherever in a word the bytes begin.
+fn known_checksums() -> TestResult {
+    const KNOWN: [(usize, u32); 5] = [
+        (4, 0x665E_E32B),
+        (64, 0x3C4F_BD5B),
+        (500, 0xFD24_7B3C),
+        (1024, 0x6BA2_C36D),
+        (4096, 0x9DC6_C5B3),
+    ];
+    let mut bytes = vec![0u8; 4096 + 16];
+    for start in 0..16 {
+        for (i, byte) in bytes[start..].iter_mut().enumerate() {
+            *byte = ((i as u32).wrapping_mul(2_654_435_761) >> 13) as u8;
+        }
+        for (len, sum) in KNOWN {
+            check(
+                !checksum::crc32c(!0, &bytes[start..start + len]) == sum,
+                "a CRC-32C is wrong",
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// A queue of 8 entries over a frame: chains go out with their buffers in
