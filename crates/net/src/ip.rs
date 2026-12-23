@@ -369,7 +369,8 @@ pub fn packet_size(packet: &Packet) -> usize {
     let Some(mss) = packet.gso else {
         return packet.len();
     };
-    let front = packet.front();
+    let inner = packet.inner();
+    let front = packet.front().get(inner..).unwrap_or_default();
     let upper = match front.first() {
         Some(first) if first >> 4 == 4 => usize::from(first & 0xf) * 4,
         _ => ipv6::HEADER,
@@ -380,7 +381,7 @@ pub fn packet_size(packet: &Packet) -> usize {
             .get(upper + 12)
             .map_or(0, |byte| usize::from(byte >> 4) * 4),
     };
-    (upper + transport + usize::from(mss)).min(packet.len())
+    (inner + upper + transport + usize::from(mss)).min(packet.len())
 }
 
 /// Whether a router, or this machine, may cut `packet`: an IPv4 one that

@@ -138,7 +138,7 @@ impl Shape {
             may_be_cut: v4 && front[6] & 0x40 == 0,
             seq: be32(front, upper + 4),
             flags,
-            joins: whole && plain && length > end && packet.gso.is_none(),
+            joins: whole && plain && length > end && packet.gso.is_none() && packet.inner() == 0,
         })
     }
 
