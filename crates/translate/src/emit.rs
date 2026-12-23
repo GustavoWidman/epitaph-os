@@ -13,7 +13,7 @@ pub(super) use arm::addresses;
 pub(super) use x86::arm_condition;
 
 use crate::ir::{Arithmetic, Instruction, Op, Value};
-use crate::{unit::Node, Arch, Block, Exit, Features, FlagSource, Link, Site, Unit, PC};
+use crate::{unit::Node, Arch, Block, Exit, Features, FlagSource, Link, Site, Unit, PC, VECTOR};
 use alloc::{vec, vec::Vec};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -21,8 +21,25 @@ enum Place {
     Register(u8),
     Stack(usize),
     State(u8),
+    /// A vector register whose low lane is written and the rest cleared.
+    Scalar(u8),
     Immediate(u64),
     Address(u64),
+}
+
+/// The step and register of an instruction that does nothing after a load
+/// but fill the low lane with it and clear the rest.
+fn scalar_load(i: &Instruction) -> Option<(usize, u8)> {
+    let [(slot, Value::Temp(t)), (high, Value::Imm(0))] = *i.writes.as_slice() else {
+        return None;
+    };
+    let vector = (VECTOR..VECTOR + 32).contains(&slot) && (slot - VECTOR).is_multiple_of(2);
+    let load = matches!(
+        i.steps[t].op,
+        Op::Load(32 | 64, _) | Op::IndexedLoad(32 | 64, _)
+    );
+    let last = !i.steps[t + 1..].iter().any(|s| s.live);
+    (vector && high == slot + 1 && load && last && i.arithmetic.is_none()).then_some((t, slot))
 }
 
 #[derive(Default)]
@@ -49,6 +66,10 @@ trait Machine {
     fn specialized(&self, i: &Instruction) -> bool;
     /// Return the branch separating a numeric result from the NaN path.
     fn numeric(&mut self, scalar: crate::simd::Scalar) -> Option<usize>;
+    /// Whether a load can go to `Place::Scalar`.
+    fn scalar_loads(&self) -> bool {
+        false
+    }
     fn packed_number(&mut self, _i: &Instruction) -> Option<usize> {
         None
     }
@@ -282,6 +303,11 @@ fn body<M: Machine>(
                 map[*t] = Place::State(*r);
             }
         }
+        // So may a scalar load that clears the rest of its register.
+        let scalar = scalar_load(i).filter(|_| m.scalar_loads());
+        if let Some((t, slot)) = scalar {
+            map[t] = Place::Scalar(slot);
+        }
         let repeated = temp.and_then(|slot| address.repeated(i, map, slot));
         let place = |v| match v {
             Value::Imm(x) => Place::Immediate(x),
@@ -371,7 +397,7 @@ fn body<M: Machine>(
             m.arithmetic(op, op.args.map(place), flags)
         }
         let mut target = None;
-        for &(r, v) in &i.writes {
+        for &(r, v) in i.writes.iter().filter(|_| scalar.is_none()) {
             match (r, exit) {
                 (PC, Some(Exit::Branch(..) | Exit::Divide(_))) => m.read(false, place(v)),
                 (PC, Some(Exit::Indirect | Exit::Return | Exit::Call(_))) => {

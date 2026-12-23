@@ -102,6 +102,20 @@ impl Arm {
             _ => None,
         }
     }
+    /// The vector register that a scalar load fills or a scalar store reads.
+    /// A load to the low lane alone has to keep the rest, which no LDR does.
+    fn scalar(&self, place: Place, load: bool) -> Option<u32> {
+        match (place, load) {
+            (Place::Scalar(slot), true) | (Place::State(slot), false)
+                if self.epilogue.is_some()
+                    && (VECTOR..VECTOR + 32).contains(&slot)
+                    && (slot - VECTOR).is_multiple_of(2) =>
+            {
+                Some(u32::from(ARM_VECTOR_BASE + (slot - VECTOR) / 2))
+            }
+            _ => None,
+        }
+    }
     fn operand(&mut self, place: Place, second: bool) -> u32 {
         if let Some(r) = self.reg(place) {
             return r;
@@ -164,6 +178,9 @@ impl Machine for Arm {
         } else {
             self.paired(insns, sites)
         }
+    }
+    fn scalar_loads(&self) -> bool {
+        self.epilogue.is_some()
     }
     fn numeric(&mut self, scalar: crate::simd::Scalar) -> Option<usize> {
         self.scalar_number(scalar)
@@ -556,11 +573,20 @@ impl Machine for Arm {
             Op::IndexedLoad(bits, scaled) => {
                 let base = self.operand(args[0], false);
                 let index = self.operand(args[1], true);
+                if let Some(v) = self.scalar(out, true) {
+                    self.indexed_scalar(bits, scaled, v, base, index);
+                    return true;
+                }
                 self.indexed_load(bits, scaled, dst, base, index);
             }
             Op::Load(bits, offset) | Op::Store(bits, offset) if self.epilogue.is_some() => {
                 let a = self.operand(args[0], false);
                 let load = matches!(op, Op::Load(..));
+                if let Some(v) = self.scalar(if load { out } else { args[1] }, load) {
+                    if self.scalar_access(features, bits, load, a, v, offset) {
+                        return true;
+                    }
+                }
                 let r = if load {
                     dst
                 } else {
