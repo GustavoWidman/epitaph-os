@@ -613,7 +613,7 @@ The driver has four pages in each direction. The device's interrupt feeds what t
 
 A host that is there and reads nothing must not stop PID 1. A write to `/dev/console`, a message of the kernel and `tcdrain` wait for it for a second. Then the text is lost, and so is what follows, without another wait, until the host reads again. The device does not tell the driver whether anybody is at the other end, as it does so only for a device of several ports: a host that goes away causes no interrupt, no hangup and no end of file.
 
-The size of the window is 0 by 0 until a program sets it. The report of a panic goes to the serial port and the screen alone: sending to the host takes the lock of the port, which the CPU that failed may hold.
+The size of the window is 0 by 0 until a program sets it. The last `close` waits up to 10 ms for the host to read, as Linux does; what is left goes out later. The report of a panic goes to the serial port and the screen alone: sending to the host takes the lock of the port, which the CPU that failed may hold.
 
 ### Virtual consoles
 
