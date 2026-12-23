@@ -552,8 +552,12 @@ fn a_dynamic_user_is_found_by_name_and_number() {
     let none = error("NoRecordFound");
     assert_eq!(ask(&users, "GetUserRecord", service, true), none);
 
-    let a = users.take("a", &Name::new("a.service"), |_| false).unwrap();
-    let b = users.take("b", &Name::new("b.service"), |_| false).unwrap();
+    let a = users
+        .take("a", &Name::new("a.service"), [], |_| false)
+        .unwrap();
+    let b = users
+        .take("b", &Name::new("b.service"), [], |_| false)
+        .unwrap();
     let user = |name: &str, id: u32| {
         format!(
             concat!(

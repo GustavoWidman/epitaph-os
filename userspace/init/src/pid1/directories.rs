@@ -32,6 +32,24 @@ pub fn make_directories(path: &str) -> io::Result<()> {
         .create(path)
 }
 
+/// Who the directories belong to that the unit has from before. A dynamic user
+/// gets such a number if it can, so that nothing in them has to change owners.
+pub fn owners(exec: &Exec) -> impl Iterator<Item = u32> + '_ {
+    let kinds = DirectoryKind::ALL.into_iter().zip(&exec.directories);
+    let given = kinds.filter(|(kind, _)| *kind != DirectoryKind::Configuration);
+    given.flat_map(move |(kind, directories)| {
+        let private = if exec.is_private(kind) {
+            "private/"
+        } else {
+            ""
+        };
+        directories.list.iter().filter_map(move |directory| {
+            let path = format!("{}/{private}{}", kind.root(), directory.path);
+            Some(fs::metadata(path).ok()?.uid())
+        })
+    })
+}
+
 /// Makes the directories of the unit for `owner`. With `namespaced` the links
 /// to them are made where the service sees them, not here.
 pub fn directories(
