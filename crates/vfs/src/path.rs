@@ -17,8 +17,8 @@ use crate::mount::{tree, Mount, NsRef};
 use crate::mount_ns::MountNs;
 use crate::propagation::{self, Stock};
 use crate::{
-    Access, AccessTimes, Dev, Errno, FileSystem, FileType, FileUsage, Inode, Metadata, MountFlags,
-    NameLock, Result, SetAttr, TimeSet, PATH_MAX, S_ISGID,
+    notify, Access, AccessTimes, Dev, Errno, FileSystem, FileType, FileUsage, Inode, Metadata,
+    MountFlags, NameLock, Result, SetAttr, TimeSet, PATH_MAX, S_ISGID,
 };
 
 /// A change on its way in a filesystem, which does not freeze before the end
@@ -222,6 +222,12 @@ impl Path {
         self.mount.id
     }
 
+    /// Where the marks on its mount and filesystem say what they want.
+    #[inline]
+    pub(crate) fn slots(&self) -> notify::Slots {
+        self.mount.slots
+    }
+
     /// The same location. One from a listing of the mounts stays part of it
     /// and does not keep its mount busy, as a clone would.
     pub(crate) fn for_look(&self) -> Path {
@@ -348,6 +354,20 @@ impl Path {
     /// have a name there may own its files.
     pub fn filesystem_owner(&self) -> &UserNs {
         &self.mount.fs.owner
+    }
+
+    /// The root of the filesystem as the mount has it, whether or not that
+    /// shows it.
+    pub fn filesystem_root(&self) -> Path {
+        Path {
+            mount: self.mount.clone(),
+            dentry: self.mount.fs.root.clone(),
+        }
+    }
+
+    /// Whether somebody has the file open for writing.
+    pub fn is_written(&self) -> bool {
+        self.inode().usage().is_some_and(FileUsage::is_written)
     }
 
     /// What the filesystem was mounted from, as the tables of mounts show it.

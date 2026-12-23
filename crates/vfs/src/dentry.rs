@@ -31,8 +31,8 @@ use spin::Mutex;
 
 use crate::inode::{same_inode, same_object};
 use crate::names;
-use crate::notify::{self, Happened, Identity};
-use crate::{FileType, Inode, Result, SleepyGuard, SleepyMutex};
+use crate::notify::{self, Happened, Place};
+use crate::{FileType, Handle, Inode, Result, SleepyGuard, SleepyMutex};
 
 pub(crate) struct Dentry {
     inode: Arc<dyn Inode>,
@@ -355,17 +355,36 @@ impl Dentry {
     /// [`Dentry::tell`] for the watches on the file alone.
     #[inline]
     pub(crate) fn tell_itself(&self, event: WatchMask) {
-        notify::tell(event, || {
-            Happened::to(&*self.inode).of_directory(self.file_type == FileType::Directory)
-        });
+        notify::tell(event, || self.happened_itself());
+    }
+
+    pub(crate) fn happened_itself(&self) -> Happened<'_> {
+        Happened::to(&*self.inode).of_directory(self.file_type == FileType::Directory)
     }
 
     /// The directory of the file and its name there, if a watch on the
-    /// directory may want `event`.
-    pub(crate) fn heard_as(&self, event: WatchMask) -> Option<(Identity, Vec<u8>)> {
-        let link = self.link.lock();
-        let directory = &*link.parent.as_ref()?.inode;
-        notify::hears(directory, event).then(|| (directory.identity(), link.name.clone()))
+    /// directory may want `event` or somebody else asks for `any`; with the
+    /// handle of the directory if one is wanted.
+    pub(crate) fn place_if_heard(
+        &self,
+        event: WatchMask,
+        any: bool,
+        with_handle: bool,
+    ) -> Option<Place> {
+        let (parent, name) = {
+            let link = self.link.lock();
+            let parent = link.parent.as_ref()?;
+            if !any && !notify::hears(&*parent.inode, event) {
+                return None;
+            }
+            (parent.clone(), link.name.clone())
+        };
+        Some(Place {
+            directory: parent.inode.identity(),
+            name,
+            handle: with_handle.then(|| Handle::of(&*parent.inode)),
+            unlinked: self.is_unlinked(),
+        })
     }
 
     /// Takes `child` out of where walks find it, while its entry is being

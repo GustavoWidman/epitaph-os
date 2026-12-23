@@ -17,7 +17,7 @@ use spin::{Mutex, Once};
 use crate::cpus::{self, Apart};
 use crate::hooks::Hooks;
 use crate::inode::{holder_of, same_object};
-use crate::notify;
+use crate::notify::{self, Happened};
 use crate::path::{Path, STATX_ATTRS_KNOWN, STATX_BASIC_STATS, STATX_SIZE};
 use crate::position::Position;
 use crate::xattr::SocketXattrs;
@@ -595,6 +595,9 @@ pub struct OpenFile {
     told: Told,
     /// What it was told of data that any file of the filesystem lost.
     filesystem_told: Told,
+    /// Whether no watch hears of its use: a group that opened it to tell its
+    /// reader of an event would hear of that again.
+    is_unheard: bool,
 }
 
 /// Whether a write as `flags` say is durable before it returns.
@@ -873,6 +876,7 @@ impl OpenFile {
             opener: None,
             backing: None,
             view: None,
+            is_unheard: false,
         }
     }
 
@@ -1099,6 +1103,17 @@ impl OpenFile {
         self.tell(WatchMask::IN_OPEN);
     }
 
+    /// [`OpenFile::opened`] for a program that is to run.
+    pub(crate) fn opened_to_run(&self) {
+        self.tell(WatchMask::IN_OPEN | notify::OPEN_EXEC);
+    }
+
+    /// Has no watch hear of what is done with the description.
+    pub(crate) fn unheard(mut self) -> OpenFile {
+        self.is_unheard = true;
+        self
+    }
+
     /// `O_TRUNC`: empties the regular file, just opened for `cred`.
     pub(crate) fn empty(&self, cred: &Cred) -> Result<()> {
         let path = self.path.as_ref().ok_or(Errno::EBADF)?;
@@ -1158,8 +1173,8 @@ impl OpenFile {
     #[inline]
     fn tell(&self, event: WatchMask) {
         if notify::wanted(event) {
-            if let Some(path) = self.watched_path() {
-                path.tell(event);
+            if let Some(path) = self.watched_path(event) {
+                notify::tell(event, || Happened::through(&path.dentry).by_use_of(path));
             }
         }
     }
@@ -1172,17 +1187,25 @@ impl OpenFile {
         if !notify::wanted(event) {
             return;
         }
-        match self.watched_path() {
-            Some(path) if path.file_type() == FileType::Regular => path.tell(event),
-            Some(path) => path.dentry.tell_itself(event),
-            None => {}
+        if let Some(path) = self.watched_path(event) {
+            notify::tell(event, || {
+                let happened = match path.file_type() {
+                    FileType::Regular => Happened::through(&path.dentry),
+                    _ => path.dentry.happened_itself(),
+                };
+                happened.by_use_of(path)
+            });
         }
     }
 
-    fn watched_path(&self) -> Option<&Path> {
+    /// Where the file was opened, if somebody may hear of `event` there.
+    #[inline]
+    fn watched_path(&self, event: WatchMask) -> Option<&Path> {
+        let path = self.path.as_ref()?;
         match &self.io {
+            _ if !notify::reaches(event, path) || self.is_unheard => None,
             Io::Ops(_, ops) if !ops.watched() => None,
-            _ => self.path.as_ref(),
+            _ => Some(path),
         }
     }
 

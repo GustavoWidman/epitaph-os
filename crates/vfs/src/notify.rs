@@ -1,23 +1,26 @@
-//! What `inotify` watches and hears.
+//! What `inotify` and `fanotify` watch and hear.
 //!
-//! A [`Mark`] is one watch: an inode, which it keeps alive, and the
-//! instance that hears what happens to it. The operations of the VFS tell
+//! A [`Mark`] is one watch of `inotify`: an inode, which it keeps alive, and
+//! the instance that hears what happens to it. The operations of the VFS tell
 //! of what they did once it is done, all of them through [`tell`]: an event
 //! of a file reaches the watches on it and, with its name, those on its
-//! directory.
+//! directory. The marks of `fanotify`, which may be on a whole mount or
+//! filesystem too, are in [`group`].
 //!
 //! Nearly every operation happens where nobody watches, so telling starts
 //! with one load of [`WANTED`], the events any watch wants. Only an event
-//! among them looks at who it concerns: the [`Tag`] of an inode has the
-//! events that the watches on it want. [`REGISTRY`]'s lock is taken for
-//! those alone, so that the watches of one user cost others nothing. An
-//! object whose inode is made anew at each lookup has no tag, and the lock is
-//! taken when a watch is on another like it.
+//! among them looks at who it concerns: [`ON_INODES`] has those that a watch
+//! on an inode wants, and [`group::WIDE`] those of marks on mounts and
+//! filesystems. The [`Tag`] of an inode has the events that the watches on it
+//! want. [`REGISTRY`]'s lock is taken for those alone, so that the watches of
+//! one user cost others nothing. An object whose inode is made anew at each
+//! lookup has no tag, and the lock is taken when a watch is on another like
+//! it.
 //!
 //! Whoever goes through many watches lets go of that lock after every few.
 //!
-//! Lock order: the registry's lock comes before an instance's. Neither is
-//! held while an inode is let go of or a reader woken.
+//! Lock order: the registry's lock comes before that of an instance or a
+//! group. Neither is held while an inode is let go of or a reader woken.
 
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
@@ -31,8 +34,13 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use abi::{InotifyEvent, Pod, WatchMask};
 use spin::Mutex;
 
+pub(crate) use self::group::{evicted, unmounted_at, Slots, OPEN_EXEC, RENAME};
+pub use self::group::{set_actor, Actor, Event as GroupEvent, Extent, Group, GROUP_LIMITS};
+use self::group::{GroupMark, Object, Report, ANYWHERE};
 use crate::dentry::Dentry;
-use crate::{pause, Dev, Errno, FileSystem, FileType, Inode, Path, Result};
+use crate::{pause, Dev, Errno, FileSystem, FileType, Handle, Inode, Path, Result, Tag};
+
+mod group;
 
 /// The limits under `/proc/sys/fs/inotify`.
 pub struct Limits {
@@ -51,13 +59,47 @@ pub static LIMITS: Limits = Limits {
     user_watches: AtomicU32::new(8192),
 };
 
-/// How much memory the unread events of all instances of a user may take.
-/// Linux charges it to the memory control group instead. A queue with the
-/// usual number of the longest events takes a thirteenth of it.
+/// How much memory the unread events of all instances and groups of a user
+/// may take. Linux charges it to the memory control group instead. A queue
+/// with the usual number of the longest events of `inotify` takes a
+/// thirteenth of it.
 const USER_MEMORY: usize = 64 << 20;
-/// What an instance may hold of that whatever the others of its user do, so
-/// that one whose reader sleeps silences no other.
+/// What an instance or a group may hold of that whatever the others of its
+/// user do, so that one whose reader sleeps silences no other.
 const OWN_MEMORY: usize = 256 << 10;
+
+/// The memory that the unread events of one instance or group take, which is
+/// part of what those of its user may.
+struct Share {
+    held: usize,
+    of_user: Arc<AtomicUsize>,
+}
+
+impl Share {
+    fn new(of_user: Arc<AtomicUsize>) -> Share {
+        Share { held: 0, of_user }
+    }
+
+    fn has_room(&self, size: usize) -> bool {
+        self.held + size <= OWN_MEMORY || self.of_user.load(Ordering::Relaxed) + size <= USER_MEMORY
+    }
+
+    fn take(&mut self, size: usize) {
+        self.held += size;
+        self.of_user.fetch_add(size, Ordering::Relaxed);
+    }
+
+    fn give(&mut self, size: usize) {
+        self.held -= size;
+        self.of_user.fetch_sub(size, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        self.give(self.held);
+    }
+}
 
 /// What names an object of a filesystem for as long as a watch holds its
 /// inode: see [`Inode::identity`].
@@ -83,11 +125,15 @@ impl Identity {
 const KEPT: WatchMask =
     WatchMask(WatchMask::IN_ALL_EVENTS.0 | WatchMask::IN_EXCL_UNLINK.0 | WatchMask::IN_ONESHOT.0);
 
-/// The events any watch wants. Every watch wants `IN_IGNORED`, so it is
-/// there whenever there is a watch at all.
+/// The events any watch or mark wants. Each wants `IN_IGNORED`, so it is
+/// there whenever there is one at all.
 static WANTED: AtomicU32 = AtomicU32::new(0);
 
-/// How many watches are on the inodes of each slot that have no tag.
+/// Those of them that a watch or a mark on an inode wants.
+static ON_INODES: AtomicU32 = AtomicU32::new(0);
+
+/// How many watches and marks are on the inodes of each slot that have no
+/// tag.
 static NEAR: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
 
 /// What the two halves of a rename share.
@@ -95,21 +141,57 @@ static COOKIE: AtomicU32 = AtomicU32::new(0);
 
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
     marks: BTreeMap::new(),
-    wanted: [0; 32],
+    groups: BTreeMap::new(),
+    on_inodes: Counts::NONE,
+    wide: [Counts::NONE; 64],
+    anywhere: Counts::NONE,
     users: BTreeMap::new(),
 });
 
 struct Registry {
     marks: BTreeMap<Identity, Vec<Mark>>,
-    /// How many marks want the event of each bit of [`WANTED`].
-    wanted: [u32; 32],
+    groups: BTreeMap<Object, Vec<GroupMark>>,
+    /// Behind [`ON_INODES`], [`group::WIDE`] and [`ANYWHERE`].
+    on_inodes: Counts,
+    wide: [Counts; 64],
+    anywhere: Counts,
     users: BTreeMap<u32, User>,
+}
+
+/// How many marks want the event of each bit of a word that says which any
+/// of them wants.
+#[derive(Clone, Copy)]
+struct Counts([u32; 32]);
+
+impl Counts {
+    const NONE: Counts = Counts([0; 32]);
+
+    /// Counts a mark that wants `mask` in or out, and brings `word` up to
+    /// date.
+    fn count(&mut self, mask: u32, add: bool, word: &AtomicU32) {
+        for (bit, count) in self.0.iter_mut().enumerate() {
+            if mask & 1 << bit == 0 {
+                continue;
+            }
+            if add {
+                *count += 1;
+            } else {
+                *count -= 1;
+            }
+            match *count {
+                0 => word.fetch_and(!(1 << bit), Ordering::Relaxed),
+                _ => word.fetch_or(1 << bit, Ordering::Relaxed),
+            };
+        }
+    }
 }
 
 #[derive(Default)]
 struct User {
     instances: u32,
     watches: u32,
+    groups: u32,
+    marks: u32,
     /// The memory of the unread events.
     memory: Arc<AtomicUsize>,
 }
@@ -139,9 +221,7 @@ struct State {
     events: VecDeque<Event>,
     /// What every event takes in a reader's buffer.
     bytes: usize,
-    /// The memory the events take, and that of all of the user.
-    memory: usize,
-    of_user: Arc<AtomicUsize>,
+    share: Share,
     limit: usize,
     /// Whether the event that says some were left out is there.
     overflowed: bool,
@@ -192,7 +272,7 @@ impl State {
             }
         };
         self.bytes += event.len();
-        self.count(event.memory() as isize);
+        self.share.take(event.memory());
         self.events.push_back(event);
         true
     }
@@ -200,25 +280,12 @@ impl State {
     fn pop(&mut self) {
         if let Some(event) = self.events.pop_front() {
             self.bytes -= event.len();
-            self.count(-(event.memory() as isize));
+            self.share.give(event.memory());
         }
     }
 
     fn has_room(&self, event: &Event) -> bool {
-        let (own, all) = (self.memory, self.of_user.load(Ordering::Relaxed));
-        let fits = |held: usize, most| held + event.memory() <= most;
-        self.events.len() < self.limit && (fits(own, OWN_MEMORY) || fits(all, USER_MEMORY))
-    }
-
-    fn count(&mut self, change: isize) {
-        self.memory = self.memory.wrapping_add_signed(change);
-        self.of_user.fetch_add(change as usize, Ordering::Relaxed);
-    }
-}
-
-impl Drop for State {
-    fn drop(&mut self) {
-        self.count(-(self.memory as isize));
+        self.events.len() < self.limit && self.share.has_room(event.memory())
     }
 }
 
@@ -228,6 +295,8 @@ impl Drop for State {
 struct After {
     heard: Vec<Arc<Queue>>,
     gone: Vec<Mark>,
+    marks: Vec<GroupMark>,
+    inodes: Vec<Arc<dyn Inode>>,
 }
 
 impl After {
@@ -263,23 +332,17 @@ struct Telling<'a> {
 }
 
 impl Registry {
-    /// Counts `mask`, and the inode if it is for a new mark or one that
-    /// goes, into or out of the fast checks.
+    /// Counts `mask` of a watch or a mark on an inode into or out of what the
+    /// fast checks go by.
     fn count(&mut self, mask: WatchMask, add: bool) {
-        for (bit, count) in self.wanted.iter_mut().enumerate() {
-            if mask.0 & 1 << bit == 0 {
-                continue;
-            }
-            if add {
-                *count += 1;
-            } else {
-                *count -= 1;
-            }
-            match *count {
-                0 => WANTED.fetch_and(!(1 << bit), Ordering::Relaxed),
-                _ => WANTED.fetch_or(1 << bit, Ordering::Relaxed),
-            };
-        }
+        self.on_inodes.count(mask.0, add, &ON_INODES);
+        self.sum_up();
+    }
+
+    /// Brings [`WANTED`] up to date.
+    fn sum_up(&self) {
+        let all = ON_INODES.load(Ordering::Relaxed) | ANYWHERE.load(Ordering::Relaxed);
+        WANTED.store(all, Ordering::Relaxed);
     }
 
     fn user(&mut self, user: u32) -> &mut User {
@@ -289,7 +352,8 @@ impl Registry {
     /// Forgets a user who has nothing left.
     fn tidy(&mut self, user: u32) {
         let left = self.user(user);
-        if left.instances == 0 && left.watches == 0 {
+        let counts = [left.instances, left.watches, left.groups, left.marks];
+        if counts == [0; 4] {
             self.users.remove(&user);
         }
     }
@@ -301,9 +365,22 @@ impl Registry {
         }
         self.user(mark.queue.user).watches += 1;
         mark.queue.state.lock().watches.insert(mark.wd, identity);
-        let marks = self.marks.entry(identity).or_default();
-        marks.push(mark);
-        note(marks);
+        let inode = mark.inode.clone();
+        self.marks.entry(identity).or_default().push(mark);
+        self.note(identity, &*inode);
+    }
+
+    /// Notes in `inode` what all the watches and marks on it want.
+    fn note(&self, identity: Identity, inode: &dyn Inode) {
+        let Some(tag) = inode.tag() else {
+            return;
+        };
+        let watches = self.marks.get(&identity).into_iter().flatten();
+        let watches = watches.map(|mark| mark.mask.0 | WatchMask::IN_IGNORED.0);
+        let marks = self.groups.get(&Object::Inode(identity));
+        let marks = marks.into_iter().flatten().map(GroupMark::wanted);
+        let wanted = watches.chain(marks).fold(0, |all, wanted| all | wanted);
+        tag.wanted.store(wanted, Ordering::Relaxed);
     }
 
     /// Takes the mark at `index` of those on `identity` away. With `tell`
@@ -311,15 +388,14 @@ impl Registry {
     fn remove(&mut self, identity: Identity, index: usize, tell: bool, after: &mut After) {
         let marks = self.marks.get_mut(&identity).expect("marks to take from");
         let mark = marks.remove(index);
+        if marks.is_empty() {
+            self.marks.remove(&identity);
+        }
         match mark.inode.tag() {
-            Some(tag) if marks.is_empty() => tag.wanted.store(0, Ordering::Relaxed),
-            Some(_) => note(marks),
+            Some(_) => self.note(identity, &*mark.inode),
             None => {
                 identity.slot().fetch_sub(1, Ordering::Relaxed);
             }
-        }
-        if marks.is_empty() {
-            self.marks.remove(&identity);
         }
         self.count(mark.mask | WatchMask::IN_IGNORED, false);
         self.user(mark.queue.user).watches -= 1;
@@ -389,17 +465,6 @@ impl Mark {
     }
 }
 
-/// Notes in the inode that `marks`, all there are on it, are of what they
-/// want.
-fn note(marks: &[Mark]) {
-    let Some(tag) = marks.first().and_then(|mark| mark.inode.tag()) else {
-        return;
-    };
-    let every = |all, mark: &Mark| all | mark.mask;
-    let wanted = marks.iter().fold(WatchMask::IN_IGNORED, every);
-    tag.wanted.store(wanted.0, Ordering::Relaxed);
-}
-
 /// Whether any watch wants one of `events`: all that an event costs where
 /// nobody watches.
 #[inline]
@@ -407,7 +472,15 @@ pub(crate) fn wanted(events: WatchMask) -> bool {
     WANTED.load(Ordering::Relaxed) & events.0 != 0
 }
 
-/// Whether a watch on `inode` may want one of `events`.
+/// Whether anything that may be on the file opened at `path` wants one of
+/// `events`: a watch on some inode, or a mark on its mount or filesystem.
+#[inline]
+pub(crate) fn reaches(events: WatchMask, path: &Path) -> bool {
+    let near = ON_INODES.load(Ordering::Relaxed);
+    (near | path.slots().wanted()) & events.0 != 0
+}
+
+/// Whether a watch or a mark on `inode` may want one of `events`.
 pub(crate) fn hears(inode: &dyn Inode, events: WatchMask) -> bool {
     match inode.tag() {
         Some(tag) => tag.wanted.load(Ordering::Relaxed) & events.0 != 0,
@@ -432,6 +505,13 @@ pub struct Happened<'a> {
     of_directory: bool,
     /// What the two halves of a rename share, and 0 for all else.
     cookie: u32,
+    /// The file as somebody opened it, if that is how it happened: marks on
+    /// the mount hear of nothing else.
+    opened: Option<&'a Path>,
+    /// The file of an entry that came or went.
+    target: Target<'a>,
+    /// Where a rename took it.
+    renamed_to: Option<(&'a dyn Inode, &'a [u8])>,
 }
 
 enum Entry<'a> {
@@ -440,14 +520,34 @@ enum Entry<'a> {
     Of(&'a Dentry),
 }
 
+enum Target<'a> {
+    Unknown,
+    Here(&'a dyn Inode),
+    Gone(Option<Handle>),
+}
+
+/// The handle of a file whose name is about to go, for who hears of it
+/// afterwards. `None` if nobody will ask.
+pub(crate) fn handle_of_leaving(file: &dyn Inode) -> Option<Handle> {
+    (group::is_any() && wanted(WatchMask::IN_DELETE)).then(|| Handle::of(file))
+}
+
 impl<'a> Happened<'a> {
+    const NOTHING: Happened<'static> = Happened {
+        file: None,
+        entry: None,
+        of_directory: false,
+        cookie: 0,
+        opened: None,
+        target: Target::Unknown,
+        renamed_to: None,
+    };
+
     /// It happened to `file`, whatever name that was reached by.
     pub fn to(file: &'a dyn Inode) -> Happened<'a> {
         Happened {
             file: Some(file),
-            entry: None,
-            of_directory: false,
-            cookie: 0,
+            ..Happened::NOTHING
         }
     }
 
@@ -455,10 +555,8 @@ impl<'a> Happened<'a> {
     /// came or went.
     pub fn in_directory(dir: &'a dyn Inode, name: impl Into<Cow<'a, [u8]>>) -> Happened<'a> {
         Happened {
-            file: None,
             entry: Some(Entry::Named(dir, name.into())),
-            of_directory: false,
-            cookie: 0,
+            ..Happened::NOTHING
         }
     }
 
@@ -468,7 +566,7 @@ impl<'a> Happened<'a> {
             file: Some(&**dentry.inode()),
             entry: Some(Entry::Of(dentry)),
             of_directory: dentry.file_type() == FileType::Directory,
-            cookie: 0,
+            ..Happened::NOTHING
         }
     }
 
@@ -485,8 +583,49 @@ impl<'a> Happened<'a> {
         }
     }
 
+    /// The entry is or was of `file`, the watches on which do not hear.
+    pub fn of(self, file: &'a dyn Inode) -> Happened<'a> {
+        let target = Target::Here(file);
+        Happened { target, ..self }
+    }
+
+    /// [`Happened::of`] for a file that may be gone, by what
+    /// [`handle_of_leaving`] gave for it.
+    pub(crate) fn of_gone(self, handle: Option<Handle>) -> Happened<'a> {
+        let target = Target::Gone(handle);
+        Happened { target, ..self }
+    }
+
     pub(crate) fn with_cookie(self, cookie: u32) -> Happened<'a> {
         Happened { cookie, ..self }
+    }
+
+    /// Whoever opened the file at `path` did it.
+    pub(crate) fn by_use_of(self, path: &'a Path) -> Happened<'a> {
+        let opened = Some(path);
+        Happened { opened, ..self }
+    }
+
+    pub(crate) fn renamed_to(self, dir: &'a dyn Inode, name: &'a [u8]) -> Happened<'a> {
+        let renamed_to = Some((dir, name));
+        Happened { renamed_to, ..self }
+    }
+
+    /// An inode in the filesystem that it happened in.
+    fn somewhere(&self) -> Option<&dyn Inode> {
+        self.file.or(match &self.entry {
+            Some(Entry::Named(dir, _)) => Some(*dir),
+            Some(Entry::Of(dentry)) => Some(&**dentry.inode()),
+            None => None,
+        })
+    }
+
+    fn target_handle(&mut self) -> Option<Handle> {
+        match core::mem::replace(&mut self.target, Target::Unknown) {
+            Target::Unknown => self.file.map(Handle::of),
+            Target::Here(file) => Some(Handle::of(file)),
+            Target::Gone(handle) => handle,
+        }
     }
 }
 
@@ -499,34 +638,64 @@ pub fn tell<'a>(event: WatchMask, happened: impl FnOnce() -> Happened<'a>) {
     }
 }
 
+/// The directory of an entry that something happened to.
+pub(crate) struct Place {
+    pub(crate) directory: Identity,
+    pub(crate) name: Vec<u8>,
+    /// For the groups, if there are any.
+    pub(crate) handle: Option<Handle>,
+    /// Whether the directory no longer has the name.
+    pub(crate) unlinked: bool,
+}
+
 /// [`tell`] once somebody watches something.
 #[inline(never)]
-fn pass_on(event: WatchMask, happened: Happened<'_>) {
-    let mask = match happened.of_directory {
-        true => event | WatchMask::IN_ISDIR,
-        false => event,
-    };
-    let named = match happened.entry {
-        Some(Entry::Named(dir, name)) if hears(dir, event) => Some((dir.identity(), name, false)),
-        Some(Entry::Of(dentry)) => dentry
-            .heard_as(event)
-            .map(|(dir, name)| (dir, name.into(), dentry.is_unlinked())),
+fn pass_on(event: WatchMask, mut happened: Happened<'_>) {
+    let has_groups = group::is_any();
+    let far = has_groups && group::heard_far(event, happened.opened, happened.somewhere());
+    let file = happened.file.filter(|file| hears(*file, event));
+    let to_hears = |(dir, _): (&dyn Inode, _)| hears(dir, event);
+    // A group may want the name whichever of its marks hears.
+    let any = has_groups && (far || file.is_some() || happened.renamed_to.is_some_and(to_hears));
+    let place = match &happened.entry {
+        Some(Entry::Named(dir, name)) if any || hears(*dir, event) => Some(Place {
+            directory: dir.identity(),
+            name: name.to_vec(),
+            handle: has_groups.then(|| Handle::of(*dir)),
+            unlinked: false,
+        }),
+        Some(Entry::Of(dentry)) => dentry.place_if_heard(event, any, has_groups),
         _ => None,
     };
-    let file = happened.file.filter(|file| hears(*file, event));
-    let file = file.map(|file| file.identity());
-    if named.is_none() && file.is_none() {
+    if place.is_none() && file.is_none() && !far {
         return;
     }
-    with(|registry, after| {
-        if let Some((dir, name, unlinked)) = &named {
+    let report = has_groups.then(|| Report {
+        file: file.map(|file| file.identity()),
+        file_handle: happened.target_handle(),
+        renamed_to: happened.renamed_to.map(|(dir, name)| Place {
+            directory: dir.identity(),
+            name: name.to_vec(),
+            handle: Some(Handle::of(dir)),
+            unlinked: false,
+        }),
+        ..Report::new(event, &happened, place.as_ref())
+    });
+    let is_of_itself = event.intersects(WatchMask::IN_MOVE_SELF | WatchMask::IN_DELETE_SELF);
+    let is_directory = match happened.of_directory && !is_of_itself {
+        true => WatchMask::IN_ISDIR,
+        false => WatchMask::empty(),
+    };
+    let mask = event & WatchMask::IN_ALL_EVENTS | is_directory;
+    let verdicts = with(|registry, after| {
+        if let Some(place) = &place {
             let telling = Telling {
                 mask,
                 cookie: happened.cookie,
-                name,
-                unlinked: *unlinked,
+                name: &place.name,
+                unlinked: place.unlinked,
             };
-            registry.tell(*dir, &telling, after);
+            registry.tell(place.directory, &telling, after);
         }
         if let Some(file) = file {
             let telling = Telling {
@@ -535,9 +704,14 @@ fn pass_on(event: WatchMask, happened: Happened<'_>) {
                 name: &[],
                 unlinked: false,
             };
-            registry.tell(file, &telling, after);
+            registry.tell(file.identity(), &telling, after);
         }
+        let report = report.as_ref();
+        report.map_or(Vec::new(), |report| registry.judge(report, after))
     });
+    if let Some(report) = &report {
+        report.tell(&verdicts);
+    }
 }
 
 /// The cookie of a rename.
@@ -556,10 +730,17 @@ pub(crate) fn released(inode: &dyn Inode) {
 
 #[cold]
 fn end_unnamed(inode: &dyn Inode) {
+    let deleted = WatchMask::IN_DELETE_SELF;
     let is_over = || inode.metadata().nlink == 0 || inode.is_removed();
-    if hears(inode, WatchMask::IN_IGNORED) && is_over() {
-        let identity = inode.identity();
-        with(|registry, after| registry.end(identity, WatchMask::IN_DELETE_SELF, |_| true, after));
+    let far = group::is_any() && group::heard_far(deleted, None, Some(inode));
+    if (far || hears(inode, WatchMask::IN_IGNORED)) && is_over() {
+        // A file that was opened by two of its names has two dentries.
+        let is_first = |tag: &Tag| !tag.is_over.swap(true, Ordering::Relaxed);
+        let report = match inode.tag().is_none_or(is_first) {
+            true => Report::of_deleted(inode),
+            false => None,
+        };
+        end_deleted(inode.identity(), report.as_ref(), |_| true);
     }
 }
 
@@ -571,13 +752,36 @@ pub fn forgotten(inode: Arc<dyn Inode>) {
         return;
     }
     let identity = inode.identity();
-    with(|registry, after| {
-        let marks = registry.marks.get(&identity).map_or(0, Vec::len);
-        // The caller's reference, and one for each mark.
-        if Arc::strong_count(&inode) == 1 + marks {
-            registry.end(identity, WatchMask::IN_DELETE_SELF, |_| true, after);
-        }
+    let report = Report::of_deleted(&*inode);
+    end_deleted(identity, report.as_ref(), |registry| {
+        let watches = registry.marks.get(&identity).map_or(0, Vec::len);
+        let marks = registry.groups.get(&Object::Inode(identity));
+        let marks = marks.into_iter().flatten();
+        let marks = marks.filter(|mark| mark.keeps_inode()).count();
+        // The caller's reference, and one for each watch and mark.
+        Arc::strong_count(&inode) == 1 + watches + marks
     });
+}
+
+/// Ends all that is on `identity`, which is deleted, as `report` tells the
+/// groups, if it `is_over` as the registry has it.
+fn end_deleted(
+    identity: Identity,
+    report: Option<&Report<'_>>,
+    is_over: impl FnOnce(&Registry) -> bool,
+) {
+    let verdicts = with(|registry, after| {
+        if !is_over(registry) {
+            return Vec::new();
+        }
+        registry.end(identity, WatchMask::IN_DELETE_SELF, |_| true, after);
+        let verdicts = report.map_or(Vec::new(), |report| registry.judge(report, after));
+        registry.end_marks(Object::Inode(identity), |_| true, after);
+        verdicts
+    });
+    if let Some(report) = report {
+        report.tell(&verdicts);
+    }
 }
 
 /// `filesystem` is mounted nowhere any more: ends the watches on what is in
@@ -586,6 +790,7 @@ pub(crate) fn unmounted(filesystem: &Arc<dyn FileSystem>) {
     if !wanted(WatchMask::IN_IGNORED) {
         return;
     }
+    group::unmounted(filesystem);
     let address = address(filesystem);
     let inside = |mark: &Mark| mark.filesystem == address;
     let mut last = Bound::Unbounded;
@@ -643,8 +848,7 @@ impl Instance {
                 state: Mutex::new(State {
                     events: VecDeque::new(),
                     bytes: 0,
-                    memory: 0,
-                    of_user,
+                    share: Share::new(of_user),
                     overflowed: false,
                     limit: LIMITS.queued_events.load(Ordering::Relaxed) as usize,
                     last: 0,
@@ -676,7 +880,7 @@ impl Instance {
                     false => wanted,
                 };
                 let (new, wd) = (mark.mask, mark.wd);
-                note(marks);
+                registry.note(identity, &**path.inode());
                 registry.count(new, true);
                 registry.count(old, false);
                 return Ok(wd);

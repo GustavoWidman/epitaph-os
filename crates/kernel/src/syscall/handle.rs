@@ -3,16 +3,13 @@
 
 use abi::{AtFlags, Errno, FileHandle, OpenFlags, Personality};
 use cred::Capability;
-use vfs::{Handle, Path};
+use vfs::Handle;
 
 use super::{mount_ids, read_path, with_caller, Result};
 use crate::{fs::vfs, pidfd::PidFd, process, uaccess};
 
 /// `MAX_HANDLE_SZ`.
 const HANDLE_MAX: u32 = 128;
-/// `FILEID_INO64_GEN`: an inode number and a generation, which the kernel
-/// gives a file whose filesystem finds none by its handle.
-const INO64_GENERATION: i32 = 0x81;
 /// `FILEID_INVALID`, for a handle that does not fit.
 const INVALID: i32 = 0xff;
 /// `FD_PIDFS_ROOT`: where the files are that pidfds name.
@@ -34,22 +31,6 @@ const KIND: i32 = 0xffff;
 const CONNECTABLE: i32 = 0x10000;
 /// `FILEID_IS_DIR`, which only connectable handles say.
 const DIRECTORY: i32 = 0x20000;
-
-/// A handle that tells `location` from other files, whether or not its
-/// filesystem finds files by theirs.
-fn handle_of(location: &Path) -> Handle {
-    let handle = location.inode().handle();
-    handle.unwrap_or_else(|| numbered(location.metadata().ino))
-}
-
-fn numbered(inode: u64) -> Handle {
-    let mut bytes = inode.to_ne_bytes().to_vec();
-    bytes.extend_from_slice(&[0; 4]);
-    Handle {
-        kind: INO64_GENERATION,
-        bytes,
-    }
-}
 
 pub fn name_to_handle_at(
     dirfd: i32,
@@ -77,7 +58,7 @@ pub fn name_to_handle_at(
         if file.path().is_none() {
             let handle = match file.ops_as::<PidFd>() {
                 Some(pidfd) => pidfd.handle(),
-                None if only_tells => numbered(file.stat().ino),
+                None if only_tells => Handle::numbered(file.stat().ino),
                 None => return Err(Errno::EOPNOTSUPP),
             };
             return give(address, &handle, || write_mount_id(mount_id, 0, unique));
@@ -94,7 +75,7 @@ pub fn name_to_handle_at(
     }
     let mut handle = match connectable {
         true => vfs().connectable_handle(&location).ok_or(Errno::ESTALE)?,
-        false => handle_of(&location),
+        false => Handle::of(&**location.inode()),
     };
     handle.kind |= match (connectable, location.is_dir()) {
         (false, _) => 0,

@@ -82,6 +82,9 @@ struct Filesystem {
     root: Arc<Dir>,
 }
 
+/// The hierarchy from its root on.
+static HOST: Once<Arc<Filesystem>> = Once::new();
+
 /// The one cgroup2, to mount from `ns` with `options`, which are the
 /// host's to choose. It shows the groups from the one the namespace starts
 /// at. `dev` gives its device number the first time.
@@ -90,7 +93,6 @@ pub fn filesystem(
     options: &[u8],
     ns: &CgroupNs,
 ) -> Result<Arc<dyn FileSystem>> {
-    static HOST: Once<Arc<Filesystem>> = Once::new();
     let options = parse(options)?;
     let host = HOST.call_once(|| {
         Arc::new(Filesystem {
@@ -366,6 +368,10 @@ impl Inode for Dir {
         Some(self.attributes.tag())
     }
 
+    fn filesystem(&self) -> Option<Dev> {
+        HOST.get().map(|host| host.dev)
+    }
+
     fn handle(&self) -> Option<Handle> {
         Some(Handle {
             kind: KERNFS,
@@ -569,6 +575,10 @@ impl Node {
 impl Inode for Node {
     fn tag(&self) -> Option<&Tag> {
         Some(self.attributes.tag())
+    }
+
+    fn filesystem(&self) -> Option<Dev> {
+        HOST.get().map(|host| host.dev)
     }
 
     fn metadata(&self) -> Metadata {

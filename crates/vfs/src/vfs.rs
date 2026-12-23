@@ -355,6 +355,32 @@ impl Vfs {
         self.open_found(caller, Found::there(target), flags)
     }
 
+    /// Opens the regular file or directory at `target` for a program that is
+    /// told of an event of it, whatever permissions that has there. No watch
+    /// hears of what it does with the file.
+    pub fn open_unheard(
+        &self,
+        cred: &Cred,
+        target: Path,
+        flags: OpenFlags,
+    ) -> Result<Arc<OpenFile>> {
+        let access = AccessMode::from_flags(flags)?;
+        let rights = target.confine_opening(cred, access, false)?;
+        let file = match target.file_type() {
+            FileType::Regular => match target.inode().open(cred)? {
+                Some(ops) => OpenFile::open_ops(Some(target), access, ops, flags)?,
+                None => {
+                    let change = access.writable().then_some(Change::Data);
+                    self.open_regular(target, access, flags, change)?
+                }
+            },
+            FileType::Directory if access.writable() => return Err(Errno::EISDIR),
+            FileType::Directory => OpenFile::open_inode(target, access, flags)?,
+            _ => return Err(Errno::ENXIO),
+        };
+        Ok(Arc::new(file.with_rights(rights).unheard()))
+    }
+
     fn open_found(&self, caller: &Caller, found: Found, flags: OpenFlags) -> Result<Arc<OpenFile>> {
         let Found {
             path: target,
@@ -646,7 +672,7 @@ impl Vfs {
         let rights = target.confine_opening(caller.cred, AccessMode::Read, true)?;
         let file = OpenFile::open_inode(target, AccessMode::Read, OpenFlags::O_RDONLY)?;
         let file = file.with_rights(rights);
-        file.opened();
+        file.opened_to_run();
         Ok(Arc::new(file))
     }
 
@@ -778,6 +804,7 @@ impl Vfs {
         notify::tell(WatchMask::IN_CREATE, || {
             Happened::in_directory(&**dir.inode(), name)
                 .of_directory(matches!(kind, NodeKind::Directory))
+                .of(&**dentry.inode())
         });
         drop(entries);
         drop(changing);
@@ -948,7 +975,7 @@ impl Vfs {
         dir.dentry.instantiate(name, old.inode().clone());
         notify::tell(WatchMask::IN_ATTRIB, || Happened::to(&**old.inode()));
         notify::tell(WatchMask::IN_CREATE, || {
-            Happened::in_directory(&**dir.inode(), name)
+            Happened::in_directory(&**dir.inode(), name).of(&**old.inode())
         });
         Ok(())
     }
@@ -1007,11 +1034,14 @@ impl Vfs {
                 parent.dir.dentry.detach(&child.dentry);
             }
             let covered = child.dentry.may_be_mountpoint().then(|| child.clone());
+            let handle = notify::handle_of_leaving(&**child.inode());
             // The watches on a file nobody has open end before the
             // directory's hear that its name is gone.
             drop(child);
             notify::tell(WatchMask::IN_DELETE, || {
-                Happened::in_directory(&**parent.dir.inode(), &name[..]).of_directory(remove_dir)
+                Happened::in_directory(&**parent.dir.inode(), &name[..])
+                    .of_directory(remove_dir)
+                    .of_gone(handle)
             });
             Ok(covered)
         })?;
@@ -1317,6 +1347,12 @@ fn stays(moved: &Path, there: &Path, mode: RenameMode) -> bool {
 /// Tells the [`notify`] watches that `moved` went from one entry of a
 /// directory to another, where it took the place of `replaced`.
 fn tell_move(moved: &Path, from: (&Path, &[u8]), to: (&Path, &[u8]), replaced: Option<&Path>) {
+    notify::tell(notify::RENAME, || {
+        Happened::in_directory(&**from.0.inode(), from.1)
+            .of_directory(moved.is_dir())
+            .of(&**moved.inode())
+            .renamed_to(&**to.0.inode(), to.1)
+    });
     let moves = WatchMask::IN_MOVED_FROM | WatchMask::IN_MOVED_TO;
     if notify::wanted(moves) {
         let cookie = notify::cookie();
@@ -1327,6 +1363,7 @@ fn tell_move(moved: &Path, from: (&Path, &[u8]), to: (&Path, &[u8]), replaced: O
             notify::tell(event, || {
                 Happened::in_directory(&**dir.inode(), name)
                     .of_directory(moved.is_dir())
+                    .of(&**moved.inode())
                     .with_cookie(cookie)
             });
         }
@@ -1334,5 +1371,5 @@ fn tell_move(moved: &Path, from: (&Path, &[u8]), to: (&Path, &[u8]), replaced: O
     if let Some(replaced) = replaced {
         replaced.dentry.tell_itself(WatchMask::IN_ATTRIB);
     }
-    notify::tell(WatchMask::IN_MOVE_SELF, || Happened::to(&**moved.inode()));
+    moved.dentry.tell_itself(WatchMask::IN_MOVE_SELF);
 }

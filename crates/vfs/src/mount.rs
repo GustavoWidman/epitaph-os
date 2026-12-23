@@ -138,7 +138,7 @@ impl Usage {
 /// A filesystem for as long as any mount shows it.
 pub(crate) struct Mounted {
     fs: Arc<dyn FileSystem>,
-    root: Arc<Dentry>,
+    pub(crate) root: Arc<Dentry>,
     /// The user namespace it was mounted from, which says whose its files
     /// may be.
     pub(crate) owner: UserNs,
@@ -330,6 +330,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) struct Mount {
     pub(crate) id: u64,
+    pub(crate) slots: notify::Slots,
     /// Shared with the bind mounts of the same filesystem.
     pub(crate) fs: Arc<Mounted>,
     /// What the mount shows at its mount point.
@@ -410,8 +411,10 @@ impl Mount {
         if !Arc::ptr_eq(&root, &fs.root) {
             fs.show_part(&root);
         }
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         Arc::new(Mount {
-            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            id,
+            slots: notify::Slots::of(id, fs.dev()),
             fs,
             root,
             internal,
@@ -858,6 +861,7 @@ impl Mount {
 
 impl Drop for Mount {
     fn drop(&mut self) {
+        notify::unmounted_at(self.id);
         for above in self.above.get_mut().values() {
             above.on.count_mount(false);
         }

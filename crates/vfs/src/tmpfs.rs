@@ -996,6 +996,10 @@ impl Inode for Node {
         Some(&self.tag)
     }
 
+    fn filesystem(&self) -> Option<Dev> {
+        Some(self.fs.dev)
+    }
+
     fn known(&self) -> Option<&Known> {
         (self.file_type == FileType::Directory).then_some(&self.known)
     }
