@@ -1340,6 +1340,62 @@ fn a_command_through_a_shell_keeps_its_words_until_it_runs() {
 }
 
 #[test]
+fn a_pattern_in_a_request_stands_for_the_units_that_are_listed() {
+    let mut world = world(&[
+        ("run-a.service", "[Service]\nExecStart=/daemon"),
+        ("run-b.service", "[Service]\nType=oneshot\nExecStart=/false"),
+        ("run-c.service", "[Service]\nExecStart=/daemon"),
+        ("run-d.socket", "[Socket]\nListenStream=/run/d"),
+        ("run-d.service", "[Service]\nExecStart=/daemon"),
+    ]);
+    world.start("run-a.service");
+    world.start("run-b.service");
+    world.start("run-d.socket");
+    world.manager.look_up(&Name::new("run-c.service"));
+    let units = |world: &World, line: &str| {
+        let Ok(Call::Matching(matching)) = call(line) else {
+            panic!("no pattern: {line}");
+        };
+        let names = match matching.expand(&world.manager) {
+            Some(Call::Jobs { units, .. } | Call::ResetFailed(units)) => units,
+            None => Vec::new(),
+            other => panic!("{other:?}"),
+        };
+        names
+            .iter()
+            .map(Name::to_string)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    // One that rests is listed only with `--all`.
+    assert_eq!(
+        units(&world, "restart run-*"),
+        "run-a.service run-b.service run-d.socket"
+    );
+    assert_eq!(
+        units(&world, "restart run-* --all --type=service"),
+        "run-a.service run-b.service run-c.service run-d.service"
+    );
+    assert_eq!(units(&world, "stop run-* --state=failed"), "run-b.service");
+    assert_eq!(
+        units(&world, "stop run-c run-[ab]*"),
+        "run-c.service run-a.service run-b.service"
+    );
+    assert_eq!(units(&world, "stop run-a run-a*"), "run-a.service");
+    assert_eq!(
+        units(&world, "reset-failed run-?.service"),
+        "run-a.service run-b.service"
+    );
+    // Nothing matched is nothing to do, not every unit.
+    assert_eq!(units(&world, "reset-failed none-*"), "");
+    assert_eq!(units(&world, "stop none-*"), "");
+    let Ok(Call::Matching(matching)) = call("reset-failed none-*") else {
+        panic!("no pattern");
+    };
+    assert_eq!(matching.expand(&world.manager), None);
+}
+
+#[test]
 fn an_escape_that_means_nothing_stays_in_a_command() {
     let mut world = world(&[(
         "a.service",

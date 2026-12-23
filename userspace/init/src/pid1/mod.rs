@@ -1529,7 +1529,17 @@ impl Init {
         if call.changes_state() && !client.is_root {
             return client.answer(&Reply::refused("Access denied: only root may do this."));
         }
+        let call = match call {
+            Call::Matching(matching) => matching.expand(&self.manager),
+            call => Some(call),
+        };
+        // A pattern that no unit matches asks for nothing.
+        let Some(call) = call else {
+            return client.answer(&Reply::default());
+        };
         match call {
+            // Expanded above.
+            Call::Matching(_) => client.answer(&Reply::default()),
             Call::Query(query) => {
                 if let Some(showing) = query.showing(&self.manager) {
                     client.state = State::Showing(Box::new(showing));
