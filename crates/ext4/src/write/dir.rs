@@ -18,7 +18,7 @@ use crate::dir::{
 use crate::hash::{name_hash, HashKind};
 use crate::inode::{Inode, BLOCK_LEN, EXTENTS_FL, INDEX_FL, INLINE_DATA_FL};
 use crate::{le16, le32, set16, set32, xattr};
-use crate::{BlockSource, Error, FileType, Filesystem, Lock, Locks};
+use crate::{BlockSource, Error, FileType, Filesystem, Lock, Locks, Rank};
 
 /// The `rec_len` of `.` in a block that starts with it.
 const DOT_LEN: usize = 12;
@@ -70,7 +70,7 @@ pub(crate) struct Layouts<L: Locks>(Box<[L::Mutex<()>]>);
 
 impl<L: Locks> Layouts<L> {
     pub(crate) fn new() -> Self {
-        let layout = |_| Lock::new(());
+        let layout = |_| Lock::new((), Rank::Layout);
         Self((0..LAYOUTS).map(layout).collect())
     }
 

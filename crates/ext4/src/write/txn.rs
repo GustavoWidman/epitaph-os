@@ -14,7 +14,7 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::journal::Block;
-use crate::{Lock, Locks};
+use crate::{Lock, Locks, Rank};
 
 const PARTS: usize = 64;
 
@@ -39,7 +39,9 @@ struct Part {
 impl<L: Locks> Txn<L> {
     pub(super) fn new() -> Self {
         Self {
-            parts: (0..PARTS).map(|_| Lock::new(Part::default())).collect(),
+            parts: (0..PARTS)
+                .map(|_| Lock::new(Part::default(), Rank::Leaf))
+                .collect(),
             len: AtomicUsize::new(0),
         }
     }

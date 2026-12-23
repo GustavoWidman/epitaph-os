@@ -4,7 +4,7 @@ mod common;
 mod rw;
 
 use common::{crc32c, patch_superblock};
-use ext4::{Filesystem, NewNode, NodeKind, Options};
+use ext4::{Error, Filesystem, NewNode, NodeKind, Options};
 use rw::{assert_clean, at, debugfs, debugfs_script, ext4_image, Mem};
 
 const ROOT: u32 = 2;
@@ -173,4 +173,30 @@ fn an_orphan_list_ends_at_what_cannot_be_on_it() {
         let request = format!("sif <{}> dtime {bad}", orphans[0]);
         assert_cut(edited(&image, &request), 2, &format!("{bad} as the last"));
     }
+}
+
+/// A file whose inode counts as free, as on a damaged disk, keeps what it has
+/// when it is to be freed.
+#[test]
+fn an_inode_that_is_free_is_not_freed() {
+    let mut fs = Filesystem::mount(Mem::new(ext4_image(16 * MIB, &[])), at(1)).unwrap();
+    let node = NewNode {
+        kind: NodeKind::Symlink(&[b'x'; 100]),
+        perm: 0o777,
+        uid: 0,
+        gid: 0,
+        xattrs: &[],
+    };
+    let ino = fs.create(ROOT, b"link", node, at(2)).unwrap().inode.ino;
+    fs.unmount().unwrap();
+    let image = edited(&fs.source().bytes(), &format!("freei <{ino}>"));
+    let fs = Filesystem::mount(Mem::new(image), at(3)).unwrap();
+    let gone = fs.unlink(ROOT, b"link", at(4)).unwrap().inode;
+    assert_ne!(gone.blocks, 0);
+    let counts = |fs: &Filesystem<Mem>| (fs.stats().free_inodes, fs.stats().free_blocks);
+    let before = counts(&fs);
+    let released = fs.release(ino, at(5));
+    assert!(matches!(released, Err(Error::Corrupt(_))), "{released:?}");
+    assert_eq!(fs.unlinked_inode(ino).unwrap(), gone);
+    assert_eq!(counts(&fs), before);
 }

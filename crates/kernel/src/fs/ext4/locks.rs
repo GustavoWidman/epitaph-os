@@ -1,6 +1,6 @@
 //! The kernel's locks, for the filesystem's own state.
 
-use ext4::{Lock, Locks};
+use ext4::{Lock, Locks, Rank};
 
 use crate::sync::{Mutex, SpinLock};
 
@@ -12,7 +12,7 @@ impl Locks for Waiting {
 }
 
 impl<T: Send> Lock<T> for Mutex<T> {
-    fn new(value: T) -> Self {
+    fn new(value: T, _: Rank) -> Self {
         Mutex::new(value)
     }
 
@@ -22,7 +22,7 @@ impl<T: Send> Lock<T> for Mutex<T> {
 }
 
 impl<T: Send> Lock<T> for SpinLock<T> {
-    fn new(value: T) -> Self {
+    fn new(value: T, _: Rank) -> Self {
         SpinLock::new(value)
     }
 

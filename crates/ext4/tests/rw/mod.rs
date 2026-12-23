@@ -9,6 +9,7 @@ pub mod cut;
 #[allow(clippy::duplicate_mod)] // Some tests use both helpers.
 #[path = "../locks/mod.rs"]
 pub mod locks;
+pub mod shared;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};

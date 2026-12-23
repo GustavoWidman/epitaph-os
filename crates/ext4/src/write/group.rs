@@ -14,7 +14,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::bitmap::Runs;
 use crate::superblock::Group;
-use crate::{BlockSource, Error, Filesystem, Lock, Locks};
+use crate::{BlockSource, Error, Filesystem, Lock, Locks, Rank};
 
 /// How many locks the groups share.
 const PARTS: usize = 64;
@@ -43,8 +43,8 @@ pub(crate) struct Held<'a> {
 impl<L: Locks> Groups<L> {
     pub(super) fn new() -> Self {
         let part = |_| Part {
-            freed: Lock::new(Runs::default()),
-            changed: Lock::new(BTreeMap::new()),
+            freed: Lock::new(Runs::default(), Rank::Groups),
+            changed: Lock::new(BTreeMap::new(), Rank::Leaf),
         };
         Self {
             parts: (0..PARTS).map(part).collect(),

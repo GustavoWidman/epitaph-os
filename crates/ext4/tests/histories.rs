@@ -15,13 +15,11 @@ mod rw;
 use std::fmt;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Mutex, MutexGuard, RwLock};
 
-use ext4::{
-    BlockDevice, BlockSource, Error, FileType, Filesystem, Inode, NewNode, NodeKind, Rename,
-};
+use ext4::{Error, FileType, Filesystem, Inode, NewNode, NodeKind, Rename};
 use rw::churn::Rng;
-use rw::locks::{may_read, Checked};
+use rw::shared::Shared;
 use rw::{assert_clean, at, mkfs, EXT4};
 
 const THREADS: usize = 4;
@@ -39,55 +37,6 @@ const NODES: usize = HELD + THREADS * CALLS;
 /// directories.
 const FILLER: u32 = 1000;
 const MAX_FILLERS: u64 = 12;
-
-/// An image that threads share.
-#[derive(Clone)]
-struct Shared(Arc<Mutex<Vec<u8>>>);
-
-impl Shared {
-    fn new(image: Vec<u8>) -> Shared {
-        Shared(Arc::new(Mutex::new(image)))
-    }
-
-    fn bytes(&self) -> Vec<u8> {
-        self.0.lock().unwrap().clone()
-    }
-}
-
-impl BlockSource for Shared {
-    type Bytes = Vec<u8>;
-    type Locks = Checked;
-
-    fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>, Error> {
-        may_read();
-        let start = offset as usize;
-        let image = self.0.lock().unwrap();
-        let bytes = image.get(start..start + len);
-        bytes.map(<[u8]>::to_vec).ok_or(Error::Io)
-    }
-}
-
-impl BlockDevice for Shared {
-    fn write(&self, blocks: &[(u64, &[u8])]) -> Result<(), Error> {
-        for &(offset, bytes) in blocks {
-            let start = offset as usize;
-            self.0.lock().unwrap()[start..start + bytes.len()].copy_from_slice(bytes);
-        }
-        Ok(())
-    }
-
-    fn flush(&self) -> Result<(), Error> {
-        Ok(())
-    }
-
-    /// Leaves junk in the blocks, so that one still in use shows.
-    fn discard(&self, runs: &[(u64, u64)]) -> Result<(), Error> {
-        for &(start, len) in runs {
-            self.write(&[(start, &vec![0xDD; len as usize])])?;
-        }
-        Ok(())
-    }
-}
 
 /// A name in a directory that is held open.
 #[derive(Clone, Copy, Debug)]

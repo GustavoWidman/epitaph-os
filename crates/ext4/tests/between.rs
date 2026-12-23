@@ -1,15 +1,18 @@
 //! What one caller finds, or changes, between two steps of a change by
 //! another, on every such spot of a few changes: wherever the first caller
-//! holds no lock of the filesystem.
+//! holds no lock of the filesystem, or only one that the other waits for.
 
 mod common;
 mod rw;
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::thread;
 
-use ext4::{Error, Filesystem, NewNode, NodeKind, Rename};
-use rw::locks::with_beside;
+use ext4::{BlockDevice, Error, Filesystem, NewNode, NodeKind, Rename};
+use rw::locks::{tell_of_waits, with_beside, with_beside_a_layout};
+use rw::shared::Shared;
 use rw::{assert_clean, at, debugfs, debugfs_script, mkfs, Mem, EXT4};
 
 type Fs = Filesystem<Mem>;
@@ -141,12 +144,20 @@ fn long(i: usize) -> Vec<u8> {
     format!("{i:0200}").into_bytes()
 }
 
-/// A directory that is moved goes up from its new place by way of one that
-/// gets blocks at the time: it turns into one with an index, or a leaf of it
+/// A directory of the root with `names` long names and a directory `below`,
+/// another of the root, `moved`, and the number of a long name for which the
+/// first needs a block: it turns into one with an index, or a leaf of it
 /// splits.
-#[test]
-fn a_move_looks_through_a_directory_that_grows() {
-    for names in [4, 40] {
+struct Growing {
+    image: Vec<u8>,
+    grown: u32,
+    below: u32,
+    names: usize,
+    full: usize,
+}
+
+impl Growing {
+    fn new(names: usize) -> Growing {
         let mut fs = mount(&image());
         let grown = make(&fs, ROOT, b"grown", NodeKind::Directory);
         let below = make(&fs, grown, b"below", NodeKind::Directory);
@@ -165,21 +176,88 @@ fn a_move_looks_through_a_directory_that_grows() {
                 fs.inode(grown).unwrap().size != blocks
             })
             .expect("a name that takes a block");
+        Growing {
+            image,
+            grown,
+            below,
+            names,
+            full,
+        }
+    }
+
+    fn check<D: BlockDevice>(&self, fs: &Filesystem<D>) {
+        let grown = fs.inode(self.grown).unwrap();
+        for i in (0..self.names).chain([self.full]) {
+            assert!(fs.lookup(&grown, &long(i)).unwrap().is_some());
+        }
+    }
+}
+
+/// A directory that is moved goes up from its new place by way of one that
+/// gets a block at the time.
+#[test]
+fn a_move_looks_through_a_directory_that_grows() {
+    for names in [4, 40] {
+        let growing = Growing::new(names);
+        let (grown, below) = (growing.grown, growing.below);
         at_each_spot(
-            || mount(&image),
-            |fs| make(fs, grown, &long(full), NodeKind::Fifo),
+            || mount(&growing.image),
+            |fs| make(fs, grown, &long(growing.full), NodeKind::Fifo),
             move |fs| {
                 let how = Rename::NoReplace;
                 fs.rename(ROOT, b"moved", below, b"moved", how, at(12))
             },
             |fs, _, renamed| {
                 assert!(renamed.unwrap().is_some());
-                let grown = fs.inode(grown).unwrap();
-                for i in (0..names).chain([full]) {
-                    assert!(fs.lookup(&grown, &long(i)).unwrap().is_some());
-                }
+                growing.check(fs);
             },
         );
+    }
+}
+
+/// The same while the blocks of the directory and its inode do not fit
+/// together: the move waits.
+#[test]
+fn a_move_waits_for_a_directory_that_grows() {
+    for names in [4, 40] {
+        let growing = Growing::new(names);
+        let (grown, below) = (growing.grown, growing.below);
+        for spot in 0.. {
+            let device = Shared::new(growing.image.clone());
+            let fs = Arc::new(Filesystem::mount(device, at(10)).unwrap());
+            let mover = Rc::new(RefCell::new(None));
+            let hook = {
+                let (fs, mover, mut left) = (fs.clone(), mover.clone(), spot);
+                move || {
+                    if left == 0 {
+                        let (tell, told) = tell_of_waits();
+                        let fs = fs.clone();
+                        *mover.borrow_mut() = Some(thread::spawn(move || {
+                            tell();
+                            let how = Rename::NoReplace;
+                            fs.rename(ROOT, b"moved", below, b"moved", how, at(12))
+                                .map(|renamed| renamed.is_some())
+                        }));
+                        let _ = told.recv();
+                    }
+                    left = usize::wrapping_sub(left, 1);
+                }
+            };
+            let name = long(growing.full);
+            with_beside_a_layout(hook, || {
+                fs.create(grown, &name, node(NodeKind::Fifo), at(11))
+                    .unwrap()
+            });
+            let Some(mover) = mover.take() else {
+                assert!(spot > 3, "only {spot} spots");
+                break;
+            };
+            assert_eq!(mover.join().unwrap(), Ok(true), "spot {spot}");
+            let mut fs = Arc::into_inner(fs).unwrap();
+            growing.check(&fs);
+            fs.unmount().unwrap();
+            assert_clean(&fs.source().bytes());
+        }
     }
 }
 

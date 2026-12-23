@@ -46,7 +46,7 @@ use crate::inode::Inode;
 use crate::journal::{Block, Journal};
 use crate::superblock::{self, INCOMPAT_RECOVER};
 use crate::{le16, le32, set16, set32, BlockDevice, BlockSource, Error, Filesystem, Lock, Locks};
-use crate::{Options, Time, Xattr};
+use crate::{Options, Rank, Time, Xattr};
 use bitmap::Runs;
 pub use commit::{Checkpoint, Commit};
 use group::Groups;
@@ -479,16 +479,16 @@ impl<S: BlockDevice> Filesystem<S> {
             trims: Trims::default(),
             longest: Longest::new(self.sb.groups),
             journal,
-            orphans: Lock::new(orphans),
+            orphans: Lock::new(orphans, Rank::Orphans),
             layouts: dir::Layouts::new(),
-            above: Lock::new(dir::Above::new()),
+            above: Lock::new(dir::Above::new(), Rank::Leaf),
             generation: AtomicU32::new((now.sec as u32) ^ now.nsec.rotate_left(16)),
             now: Latest::new(now),
             dir_rotor: AtomicU32::new(0),
             failed: false,
             clean: false,
             #[cfg(feature = "craft")]
-            allocations_left: Lock::new(None),
+            allocations_left: Lock::new(None, Rank::Leaf),
         });
         if let Some(last) = cut_after {
             self.cut_orphans(last)?;
