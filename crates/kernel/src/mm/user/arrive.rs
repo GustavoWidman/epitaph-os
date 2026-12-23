@@ -20,8 +20,8 @@ use super::{
     layout::{Layout, STACK_LIMIT},
     leave::MARKS,
     object::{guard_page, shared_ref, zero_page},
-    page_flags, AddressSpace, Backing, Fault, Image, MemoryObject, Protection, Resident, Sharing,
-    Traits, Vma, VmaName,
+    page_flags, AddressSpace, Backing, Counts, Fault, Image, MemoryObject, Protection, Resident,
+    Sharing, Traits, Vma, VmaName,
 };
 use crate::{
     kexec::{
@@ -246,6 +246,7 @@ impl AddressSpace {
             arguments,
             environment,
             auxv,
+            most_pages,
             future,
             // `Mm` has them.
             dumpable: _,
@@ -269,6 +270,7 @@ impl AddressSpace {
         made.vdso = address(*vdso);
         made.sigreturn = address(*sigreturn);
         made.future = traits_of(*future);
+        made.counts = Counts::arrived(*most_pages);
         made.image = Image {
             exe: None,
             last_name: executable.0.clone(),

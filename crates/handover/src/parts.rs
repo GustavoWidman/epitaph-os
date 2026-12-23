@@ -103,6 +103,8 @@ fields! {
         pub arguments: [u64; 2],
         pub environment: [u64; 2],
         pub auxv: Bytes,
+        /// The most pages that ever were mapped, and in memory.
+        pub most_pages: [u64; 2],
         /// What `mlockall` gives new mappings.
         pub future: Marks,
         /// `PR_SET_DUMPABLE`, and `/proc/<pid>/coredump_filter`.
