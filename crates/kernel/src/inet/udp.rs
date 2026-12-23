@@ -996,7 +996,7 @@ pub fn input(datagram: &Datagram, index: u32, group: bool, meta: &super::Meta, o
     let deliver = |socket: &UdpSocket, data| {
         let segment = datagram.packet.gso;
         let mut message = Message {
-            from,
+            from: super::scoped(from, index),
             arrival: Arrival {
                 port: header.dst_port,
                 mark: meta.mark,

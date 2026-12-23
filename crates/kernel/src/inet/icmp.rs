@@ -140,7 +140,8 @@ fn returned(net: &Net, quoted: &Quoted, verdict: Verdict, report: &Report, out: 
             super::udp::returned(net, (local, remote), verdict, report, data);
         }
         ip::TCP if !verdict.too_big && verdict.error != Errno::EPROTO => {
-            super::tcp::failed((local, remote), quoted.sequence(), verdict.error, out)
+            let key = (local, super::scoped(remote, report.arrival.index));
+            super::tcp::failed(key, quoted.sequence(), verdict.error, out)
         }
         ip::ICMP | ip::ICMPV6 => {
             if let Some(socket) = pinged(net, quoted) {
@@ -167,7 +168,10 @@ fn pinged(net: &Net, quoted: &Quoted) -> Option<Arc<RawSocket>> {
 /// The path of the datagram of `quoted`, one of this machine's, takes
 /// packets of `mtu` bytes at most. Believed of datagrams some socket can
 /// have sent.
-pub fn too_big(quoted: &Quoted, mtu: usize, out: &mut Queue) {
+///
+/// The one who says so was heard on interface `index`, or the path leaves by
+/// it.
+pub fn too_big(quoted: &Quoted, mtu: usize, index: u32, out: &mut Queue) {
     let net = out.net;
     let local = SocketAddr::new(quoted.src, quoted.source_port());
     let remote = SocketAddr::new(quoted.dst, quoted.destination_port());
@@ -178,7 +182,10 @@ pub fn too_big(quoted: &Quoted, mtu: usize, out: &mut Queue) {
     };
     let mtu = mtu.max(least);
     let sent = match quoted.protocol {
-        ip::TCP => super::tcp::too_big((local, remote), quoted.sequence(), mtu, out),
+        ip::TCP => {
+            let key = (local, super::scoped(remote, index));
+            super::tcp::too_big(key, quoted.sequence(), mtu, out)
+        }
         ip::UDP => {
             let ports = &net.inet.udp;
             ports
@@ -324,7 +331,7 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
     if let Some(verdict) = Verdict::of(&header, v6) {
         if verdict.too_big {
             let mtu = errors::detail(&header, v6) as usize;
-            too_big(&quoted, mtu, out);
+            too_big(&quoted, mtu, index, out);
         }
         returned(net, &quoted, verdict, &report, out);
     } else if !v6 && header.kind == icmp::v4::REDIRECT {
@@ -821,7 +828,7 @@ impl RawSocket {
                 return true;
             }
             let mut message = Message {
-                from: SocketAddr::new(datagram.src, 0),
+                from: super::scoped(SocketAddr::new(datagram.src, 0), index),
                 arrival: Arrival::of(datagram, index),
                 data: data.clone(),
             };

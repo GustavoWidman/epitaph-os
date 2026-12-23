@@ -313,7 +313,7 @@ impl Argument {
                 let octets: [u8; 16] = self.bytes[8..24].try_into().expect("16 bytes");
                 let ip = net::ip::unmap(IpAddr::V6(Ipv6Addr::from(octets)));
                 let mut address = SocketAddr::new(ip, self.port());
-                if ip.is_multicast() && self.length >= SOCKADDR_IN6 {
+                if inet::needs_scope(ip) && self.length >= SOCKADDR_IN6 {
                     if let SocketAddr::V6(addr) = &mut address {
                         addr.set_scope_id(u32::from_ne_bytes(
                             self.bytes[24..28].try_into().expect("scope"),
@@ -346,6 +346,14 @@ impl Argument {
     }
 }
 
+/// The interface that `address` names, zero for none.
+fn scope(address: SocketAddr) -> u32 {
+    match address {
+        SocketAddr::V4(_) => 0,
+        SocketAddr::V6(address) => address.scope_id(),
+    }
+}
+
 /// Encodes `address` as the socket's family names addresses: an IPv6
 /// socket shows an IPv4 address mapped.
 pub(super) fn encode(family: Family, address: SocketAddr) -> ([u8; SOCKADDR_IN6], usize) {
@@ -360,6 +368,7 @@ pub(super) fn encode(family: Family, address: SocketAddr) -> ([u8; SOCKADDR_IN6]
         (_, ip) => {
             bytes[..2].copy_from_slice(&(AF_INET6 as u16).to_ne_bytes());
             bytes[8..24].copy_from_slice(&net::ip::map(ip).octets());
+            bytes[24..28].copy_from_slice(&scope(address).to_ne_bytes());
             (bytes, SOCKADDR_IN6)
         }
     }
@@ -370,6 +379,33 @@ fn write_address(family: Family, buffer: u64, length: u64, address: SocketAddr) 
     super::net::put_address(buffer, length, &bytes[..whole])
 }
 
+/// The interface that a socket is bound to once it is bound or connected to
+/// `address`, zero for none. An address of a link needs one, which the address
+/// names or the socket has.
+fn device_for(socket: &Socket, address: SocketAddr) -> Result<u32> {
+    let bound = common(socket).device;
+    if !inet::needs_scope(address.ip()) {
+        return Ok(bound);
+    }
+    match scope(address) {
+        0 if bound == 0 => Err(Errno::EINVAL),
+        0 => Ok(bound),
+        named => Ok(named),
+    }
+}
+
+/// `SO_BINDTODEVICE`
+fn bind_device(socket: &Socket, device: u32) -> Result<()> {
+    match socket {
+        Socket::Tcp(socket) => socket.bind_device(device),
+        Socket::Udp(socket) => socket.bind_device(device),
+        Socket::Raw(socket) => {
+            socket.set_options(|options| options.device = device);
+            Ok(())
+        }
+    }
+}
+
 /// Checks an address to bind: one of this machine's or the wildcard, unless
 /// the socket may have any, and a port below 1024 only with
 /// `CAP_NET_BIND_SERVICE` or if `any_port`.
@@ -377,6 +413,16 @@ fn check_bind(socket: &Socket, address: SocketAddr, any_port: bool) -> Result<()
     if let (Socket::Tcp(_) | Socket::Udp(_), IpAddr::V4(_)) = (socket, address.ip()) {
         if socket.family() == Family::V6 && v6only(socket) {
             return Err(Errno::EINVAL);
+        }
+    }
+    if inet::needs_scope(address.ip()) {
+        let device = device_for(socket, address)?;
+        let config = socket.net().config();
+        config.link(device).ok_or(Errno::ENODEV)?;
+        let options = common(socket);
+        let anywhere = options.freebind || options.transparent || address.ip().is_multicast();
+        if !anywhere && config.link_with(address.ip(), device) != Some(device) {
+            return Err(Errno::EADDRNOTAVAIL);
         }
     }
     if !common(socket).bindable(socket.net(), address.ip())
@@ -489,6 +535,11 @@ pub fn bind(socket: Socket, name: &Name) -> Result {
         (confine(&socket, right, &argument, address)?, false)
     };
     check_bind(&socket, address, any_port)?;
+    let again = local_address(&socket).port() != 0;
+    if inet::needs_scope(address.ip()) && !again {
+        bind_device(&socket, device_for(&socket, address)?)?;
+    }
+    let address = inet::scoped(address, 0);
     match socket {
         Socket::Tcp(socket) => socket.bind(address)?,
         Socket::Udp(socket) => socket.bind(address)?,
@@ -604,6 +655,26 @@ fn bound_device(socket: &Socket) -> Vec<u8> {
     }
 }
 
+/// Binds `socket` to the interface of `address`, an address of a link that it
+/// connects to. A group is on the one that the socket sends to groups by.
+fn join_link(socket: &Socket, address: SocketAddr) -> Result<()> {
+    if let Socket::Tcp(socket) = socket {
+        socket.may_connect()?;
+    }
+    let options = common(socket);
+    let device = match device_for(socket, address) {
+        Err(_) if address.ip().is_multicast() => options.multicast6.index,
+        device => device?,
+    };
+    if device == 0 || (options.device != 0 && options.device != device) {
+        return Err(Errno::EINVAL);
+    }
+    match device == options.device {
+        true => Ok(()),
+        false => bind_device(socket, device),
+    }
+}
+
 pub fn connect(file: &OpenFile, socket: Socket, name: &Name) -> Result {
     let datagram = !matches!(socket, Socket::Tcp(_));
     let mut argument = Argument::of(name)?;
@@ -622,6 +693,13 @@ pub fn connect(file: &OpenFile, socket: Socket, name: &Name) -> Result {
     let address = match target {
         Target::Address(address) => Some(peer(&socket, address)?),
         Target::Unspecified => None,
+    };
+    let address = match address {
+        Some(address) if inet::needs_scope(address.ip()) => {
+            join_link(&socket, address)?;
+            Some(inet::scoped(address, 0))
+        }
+        address => address,
     };
     match (socket, address) {
         (Socket::Tcp(socket), Some(address)) => socket.connect(address, file.nonblocking())?,
@@ -656,6 +734,7 @@ pub fn accept(
         Err(_) => SocketAddr::new(socket.family.any(), 0),
     };
     let family = socket.family;
+    let peer = inet::scoped(peer, child.options().common.device);
     let child = open(child, nonblocking)?;
     if address != 0 {
         write_address(family, address, length, peer)?;
@@ -664,7 +743,8 @@ pub fn accept(
 }
 
 pub fn getsockname(socket: Socket, address: u64, length: u64) -> Result {
-    write_address(socket.family(), address, length, local_address(&socket))?;
+    let local = inet::scoped(local_address(&socket), common(&socket).device);
+    write_address(socket.family(), address, length, local)?;
     Ok(0)
 }
 
@@ -694,7 +774,8 @@ fn peer_address(socket: &Socket) -> Result<SocketAddr> {
 }
 
 pub fn getpeername(socket: Socket, address: u64, length: u64) -> Result {
-    write_address(socket.family(), address, length, peer_address(&socket)?)?;
+    let peer = inet::scoped(peer_address(&socket)?, common(&socket).device);
+    write_address(socket.family(), address, length, peer)?;
     Ok(0)
 }
 
@@ -781,7 +862,8 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             return room.fill(&bytes);
         }
         if SocketOption(name) == SocketOption::SO_PEERNAME {
-            let (bytes, length) = encode(socket.family(), peer_address(&socket)?);
+            let peer = inet::scoped(peer_address(&socket)?, common(&socket).device);
+            let (bytes, length) = encode(socket.family(), peer);
             return room.name(&bytes[..length]);
         }
     }
@@ -1237,11 +1319,7 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 if bound != 0 && bound != device && !socket.net().allows(Capability::NetRaw) {
                     return Err(Errno::EPERM);
                 }
-                match &socket {
-                    Socket::Tcp(socket) => socket.bind_device(device)?,
-                    Socket::Udp(socket) => socket.bind_device(device)?,
-                    Socket::Raw(socket) => socket.set_options(|options| options.device = device),
-                }
+                bind_device(&socket, device)?;
             }
             SO_MARK => {
                 let mark = read_int(value, length)? as u32;
@@ -1737,10 +1815,12 @@ pub fn send(
         Some(to) => match Argument::of(to)?.target(socket.family(), true)? {
             Target::Address(address) => {
                 let to = peer(socket, address)?;
-                Some(match watches_sockets() {
+                let to = match watches_sockets() {
                     true => peer(socket, programs::send(socket, address, &mut asked)?)?,
                     false => to,
-                })
+                };
+                name_link(socket, to, &mut asked)?;
+                Some(inet::scoped(to, 0))
             }
             Target::Unspecified => return Err(Errno::EAFNOSUPPORT),
         },
@@ -1907,6 +1987,33 @@ fn receive(file: &OpenFile, socket: &Socket, sink: &mut Sink, flags: Flags) -> R
         Socket::Udp(udp) => datagram(udp.recv(room, datagram_flags, nonblocking, &mut put)?),
         Socket::Raw(raw) => datagram(raw.recv(room, datagram_flags, nonblocking, &mut put)?),
     })
+}
+
+/// Has a datagram to `to` leave by the interface that this names. `asked` may
+/// have named the same one.
+fn name_link(socket: &Socket, to: SocketAddr, asked: &mut Asked) -> Result<()> {
+    let named = scope(to);
+    if named != 0 {
+        if asked.device.is_some_and(|device| device != named) {
+            return Err(Errno::EINVAL);
+        }
+        asked.device = Some(named);
+    }
+    let Socket::Raw(raw) = socket else {
+        return Ok(());
+    };
+    // A ping socket has to know the link, and keeps to the one it is bound to.
+    let options = common(socket);
+    let elsewhere = named != 0 && options.device != 0 && options.device != named;
+    let from = SocketAddr::new(Family::V6.any(), 0);
+    let nowhere = || {
+        let known = named | options.flow(IPPROTO_ICMPV6 as u8, from, to).oif;
+        inet::needs_scope(to.ip()) && known == 0
+    };
+    match raw.ping && to.is_ipv6() && (elsewhere || nowhere()) {
+        true => Err(Errno::EINVAL),
+        false => Ok(()),
+    }
 }
 
 /// Takes the next entry of the error queue of `socket`. Nothing goes on that of

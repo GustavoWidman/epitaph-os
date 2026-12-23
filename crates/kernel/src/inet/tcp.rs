@@ -25,6 +25,7 @@ use core::{
 use abi::{Errno, Ioctl};
 use net::{
     ip::{self, Datagram},
+    route::scope,
     tcp::{self, Config, Connection, Events, Segment, Seq, State as TcpState},
     wire::{tcp::Flags, Malformed},
     Bytes,
@@ -38,7 +39,7 @@ use super::{
     flow_hash, initial_sequence, now,
     pair::{self, End, Given, Pair, Wish},
     ports::{Entry, ReuseportGroup, Taker},
-    sent_hash,
+    scoped, sent_hash,
     stats::Stat,
     Common, Family, Origin, Owner, Path, Queue, Seen, Sender, Sent, Table, SEGMENT_LIMIT,
 };
@@ -46,7 +47,7 @@ use crate::{
     fs::nameless::socket_inode,
     mm::asked,
     namespace::{Net, NetNs},
-    netdev::{ioctl, LOOPBACK},
+    netdev::{config::scope_of, ioctl, LOOPBACK},
     poll::Head,
     process::signal::Restart,
     sched::timer::{self, Expiry, TimerKey},
@@ -72,6 +73,8 @@ const COPY_LIMIT: usize = 4096;
 /// that reads already finds it without that.
 const TELL_EVERY: usize = 256 << 10;
 
+/// The addresses of a connection, its own first. That of the peer has the
+/// interface it is on as its scope, if it is one of a link.
 type Key = (SocketAddr, SocketAddr);
 type Bucket = IrqSpinLock<Vec<(Key, Arc<TcpSocket>)>>;
 pub const BUCKETS: usize = 256;
@@ -702,7 +705,8 @@ impl TcpSocket {
         let Phase::Connected(connection) = &state.phase else {
             return;
         };
-        let key = (connection.remote(), connection.local());
+        let device = state.options.common.device;
+        let key = (connection.remote(), scoped(connection.local(), device));
         let other = self.net.inet.connections.find(key);
         if let Some(pair) = other.and_then(|other| other.offer.lock().take()) {
             state.pair = pair.join(self.as_end(state), connection.begins());
@@ -928,7 +932,7 @@ impl TcpSocket {
             }
         };
         let local = SocketAddr::new(src, port);
-        let key = (local, remote);
+        let key = (local, scoped(remote, state.options.common.device));
         match tables.connections.add(key, self.this()) {
             Ok(old) => *recycled = old,
             Err(err) => {
@@ -2471,7 +2475,11 @@ impl TcpSocket {
                 return;
             }
             let filter = state.filter.clone();
-            let options = state.options;
+            let mut options = state.options;
+            // A connection with a machine on a link stays on it.
+            if options.common.device == 0 && scope_of(remote.ip()) == scope::LINK {
+                options.common.device = arrived.index;
+            }
             let reuseport = self.reuseport_group(&state);
             let Phase::Listening(listen) = &mut state.phase else {
                 return;
@@ -2534,7 +2542,8 @@ impl TcpSocket {
         state.local = Some(local);
         state.bound = true;
         state.released = true;
-        state.hashed = Some((local, remote));
+        let key = (local, scoped(remote, arrived.index));
+        state.hashed = Some(key);
         state.parent = Some(Parent {
             listener: self.me.clone(),
             gate: gate.clone(),
@@ -2549,7 +2558,6 @@ impl TcpSocket {
             state.pair = Some(end);
             *child.offer.lock() = Some(pair);
         }
-        let key = (local, remote);
         let entry = child.entry(&state, local, false, Some(remote));
         let added = tables.connections.add(key, child.clone());
         let mut recycled = None;
@@ -2913,7 +2921,7 @@ pub fn socket_for(net: &Net, local: SocketAddr, remote: SocketAddr, index: u32) 
         let ports = &net.inet.tcp;
         ports.lookup(local.port(), local.ip(), remote, Some(index), listening)
     };
-    let connection = net.inet.connections.find((local, remote));
+    let connection = net.inet.connections.find((local, scoped(remote, index)));
     let socket = connection.or_else(lookup)?;
     let state = socket.state.lock();
     Some(state.seen())
@@ -2942,7 +2950,8 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
     let local = SocketAddr::new(datagram.dst, segment.header.dst_port);
     let remote = SocketAddr::new(datagram.src, segment.header.src_port);
     let syn = segment.has(Flags::SYN) && !segment.has(Flags::ACK) && !segment.has(Flags::RST);
-    if let Some(socket) = net.inet.connections.find((local, remote)) {
+    let key = (local, scoped(remote, index));
+    if let Some(socket) = net.inet.connections.find(key) {
         if socket.segment(&mut segment, arrived, syn, out) {
             return;
         }
@@ -2966,7 +2975,13 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
         // Linux sends those of IPv6 without a socket.
         let sender = match local {
             SocketAddr::V4(_) => Sender::machine(),
-            SocketAddr::V6(_) => Sender::default(),
+            SocketAddr::V6(_) => Sender {
+                device: match scope_of(remote.ip()) {
+                    scope::LINK => index,
+                    _ => 0,
+                },
+                ..Sender::default()
+            },
         };
         out.from(sender).send(reset);
     }

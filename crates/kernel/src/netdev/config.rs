@@ -639,6 +639,14 @@ impl Config {
         self.routes.local(addr, None) == Some(RouteKind::Local)
     }
 
+    /// The interface that has the address `addr`: `device`, if several do.
+    pub fn link_with(&self, addr: IpAddr, device: u32) -> Option<u32> {
+        let mut held = self.addresses.iter().filter(|held| held.addr == addr);
+        let first = held.clone().next()?.ifindex;
+        let named = held.any(|held| held.ifindex == device);
+        Some(if named { device } else { first })
+    }
+
     /// The route `flow` takes. Of several hops, one whose link is up.
     pub fn find(&self, flow: &Flow) -> Result<Found<'_>, NoRoute> {
         self.routes

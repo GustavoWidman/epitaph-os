@@ -15,7 +15,7 @@ use super::{
     Result,
 };
 use crate::{
-    inet::{Arrival, Asked, Common, Family, Tells},
+    inet::{self, Arrival, Asked, Common, Family, Tells},
     namespace::Net,
     netdev::socket::Control,
     uaccess,
@@ -210,8 +210,8 @@ pub(super) fn told(net: &Net, options: &Common, arrival: &Arrival) -> Vec<Contro
         )
     };
     if tells.has(want) {
-        let (address, len) =
-            super::inet::encode(family, core::net::SocketAddr::new(arrival.to, arrival.port));
+        let to = core::net::SocketAddr::new(arrival.to, arrival.port);
+        let (address, len) = super::inet::encode(family, inet::scoped(to, arrival.index));
         tell(level, kind, address[..len].to_vec());
     }
     let (want, kind) = match family {

@@ -138,7 +138,7 @@ fn extended(
     error: Errno,
     [origin, kind, code]: [u8; 3],
     [info, data]: [u32; 2],
-    offender: Option<IpAddr>,
+    offender: Option<(IpAddr, u32)>,
 ) -> Control {
     let mut bytes = Vec::with_capacity(16 + 28);
     bytes.extend((error as u32).to_ne_bytes());
@@ -150,15 +150,17 @@ fn extended(
         Family::V6 => (RECVERR6, 28),
     };
     match (family, offender) {
-        (Family::V4, Some(IpAddr::V4(addr))) => {
+        (Family::V4, Some((IpAddr::V4(addr), _))) => {
             bytes.extend((AF_INET as u16).to_ne_bytes());
             bytes.extend([0; 2]);
             bytes.extend(addr.octets());
         }
-        (Family::V6, Some(addr)) => {
+        (Family::V6, Some((addr, index))) => {
             bytes.extend((AF_INET6 as u16).to_ne_bytes());
             bytes.extend([0; 6]);
             bytes.extend(net::ip::map(addr).octets());
+            let scope = if super::needs_scope(addr) { index } else { 0 };
+            bytes.extend(scope.to_ne_bytes());
         }
         _ => {}
     }
@@ -239,12 +241,12 @@ impl Errors {
             let origin = if v6 { ORIGIN_ICMP6 } else { ORIGIN_ICMP };
             let origin = [origin, report.header.kind, report.header.code];
             let numbers = [detail(&report.header, v6), 0];
-            let offender = Some(report.from);
+            let offender = Some((report.from, report.arrival.index));
             let told = extended(ear.family, verdict.error, origin, numbers, offender);
             let sent = Sent {
                 data: data.to_vec(),
                 control: vec![told],
-                destination: Some(destination),
+                destination: Some(super::scoped(destination, report.arrival.index)),
                 arrival: Some(Arrival {
                     at: ear.options.stamps.now(),
                     ..report.arrival
