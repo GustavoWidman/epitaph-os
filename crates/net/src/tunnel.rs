@@ -8,7 +8,7 @@
 use alloc::collections::BTreeMap;
 use core::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    ops::RangeInclusive,
+    ops::{Bound, RangeInclusive},
 };
 
 use crate::{
@@ -561,15 +561,33 @@ pub struct Ends {
     pub link: u32,
 }
 
-/// The tunnels of a machine by their ends.
+/// The [`Ends`] of a tunnel to a group, in the order that finds one by the
+/// key and the interface at once, whatever address it sends from.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Grouped {
+    sort: Sort,
+    group: IpAddr,
+    key: Option<u32>,
+    link: u32,
+    local: IpAddr,
+}
+
+/// The tunnels of a machine by their ends. A packet is looked for among those
+/// that are up, so that however many are not, or lead to the same group, it
+/// costs no more than a few steps down a tree.
 pub struct Table<T> {
     ends: BTreeMap<Ends, T>,
+    up: BTreeMap<Ends, T>,
+    /// Those of `up` that lead to a group.
+    groups: BTreeMap<Grouped, T>,
 }
 
 impl<T> Default for Table<T> {
     fn default() -> Self {
         Table {
             ends: BTreeMap::new(),
+            up: BTreeMap::new(),
+            groups: BTreeMap::new(),
         }
     }
 }
@@ -581,7 +599,26 @@ fn any(like: IpAddr) -> IpAddr {
     }
 }
 
-impl<T> Table<T> {
+fn last(like: IpAddr) -> IpAddr {
+    match like {
+        IpAddr::V4(_) => Ipv4Addr::BROADCAST.into(),
+        IpAddr::V6(_) => Ipv6Addr::from_bits(u128::MAX).into(),
+    }
+}
+
+impl Ends {
+    fn grouped(&self) -> Option<Grouped> {
+        self.remote.is_multicast().then_some(Grouped {
+            sort: self.sort,
+            group: self.remote,
+            key: self.key,
+            link: self.link,
+            local: self.local,
+        })
+    }
+}
+
+impl<T: Clone> Table<T> {
     pub fn is_empty(&self) -> bool {
         self.ends.is_empty()
     }
@@ -591,49 +628,69 @@ impl<T> Table<T> {
         self.ends.get(ends)
     }
 
-    /// Adds a tunnel. The ends must be free.
+    /// Adds a tunnel that is down. The ends must be free.
     pub fn insert(&mut self, ends: Ends, tunnel: T) {
         let held = self.ends.insert(ends, tunnel);
         debug_assert!(held.is_none(), "two tunnels have {ends:?}");
     }
 
+    /// Has the tunnel with these ends, if there is one, take packets or take
+    /// none.
+    pub fn set_up(&mut self, ends: &Ends, is_up: bool) {
+        let tunnel = self.ends.get(ends).filter(|_| is_up);
+        let Some(tunnel) = tunnel else {
+            self.up.remove(ends);
+            if let Some(grouped) = ends.grouped() {
+                self.groups.remove(&grouped);
+            }
+            return;
+        };
+        if self.up.contains_key(ends) {
+            return;
+        }
+        if let Some(grouped) = ends.grouped() {
+            self.groups.insert(grouped, tunnel.clone());
+        }
+        self.up.insert(*ends, tunnel.clone());
+    }
+
     pub fn remove(&mut self, ends: &Ends) -> Option<T> {
+        self.set_up(ends, false);
         self.ends.remove(ends)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&Ends, &T)> {
-        self.ends.iter()
+    /// The tunnels whose ends follow `ends`, or all of them, in their order.
+    pub fn after(&self, ends: Option<&Ends>) -> impl Iterator<Item = (&Ends, &T)> {
+        let from = ends.map_or(Bound::Unbounded, Bound::Excluded);
+        self.ends.range((from, Bound::Unbounded))
     }
 
-    /// The tunnels bound to one of `links` that lead to the group that `packet`
-    /// is for, if it is for one. They take what comes for that, whatever
-    /// address they send from.
-    fn to_group(&self, packet: &Ends, links: RangeInclusive<u32>) -> impl Iterator<Item = &T> {
-        let to = |local, key, link| Ends {
-            remote: packet.local,
+    /// One that is bound to one of `links` and leads to the group that
+    /// `packet` is for, if it is for one. It takes what comes for that,
+    /// whatever address it sends from.
+    fn to_group(&self, packet: &Ends, links: &RangeInclusive<u32>) -> Option<&T> {
+        let group = packet.local;
+        if !group.is_multicast() {
+            return None;
+        }
+        let end = |link: &u32, local| Grouped {
+            sort: packet.sort,
+            group,
+            key: packet.key,
+            link: *link,
             local,
-            key,
-            link,
-            ..*packet
         };
-        let last = match packet.local {
-            IpAddr::V4(_) => Ipv4Addr::BROADCAST.into(),
-            IpAddr::V6(_) => Ipv6Addr::from_bits(u128::MAX).into(),
-        };
-        let is_group = packet.local.is_multicast();
-        let all = to(any(packet.local), None, 0)..=to(last, Some(u32::MAX), u32::MAX);
-        let all = is_group.then(|| self.ends.range(all)).into_iter().flatten();
-        let key = packet.key;
-        all.filter(move |(ends, _)| ends.key == key && links.contains(&ends.link))
-            .map(|(_, tunnel)| tunnel)
+        let range = end(links.start(), any(group))..=end(links.end(), last(group));
+        let found = self.groups.range(range).next();
+        found.map(|(_, tunnel)| tunnel)
     }
 
     /// The tunnel that a packet from `packet.remote` to `packet.local`, which
-    /// came by `packet.link`, belongs to, of those that are `up`. One that
+    /// came by `packet.link`, belongs to, of those that are up. One that
     /// names both ends goes before those that name one, and one bound to the
     /// interface before all: the number says how far behind it stands, for
     /// who has several tables.
-    pub fn find(&self, packet: &Ends, up: impl Fn(&T) -> bool) -> Option<(usize, &T)> {
+    pub fn find(&self, packet: &Ends) -> Option<(usize, &T)> {
         let (remote, local) = (packet.remote, packet.local);
         let none = any(remote);
         // Which end counts for more is not the same for all.
@@ -673,13 +730,9 @@ impl<T> Table<T> {
                             ..ends
                         };
                         let range = end(links.start())..=end(links.end());
-                        let mut held = self.ends.range(range).map(|(_, tunnel)| tunnel);
-                        held.find(|tunnel| up(tunnel))
+                        self.up.range(range).next().map(|(_, tunnel)| tunnel)
                     }
-                    None => {
-                        let mut held = self.to_group(packet, links.clone());
-                        held.find(|tunnel| up(tunnel))
-                    }
+                    None => self.to_group(packet, &links),
                 };
                 if let Some(tunnel) = found {
                     return Some((rank, tunnel));
@@ -1160,11 +1213,11 @@ mod tests {
             assert_eq!(table.get(ends), None);
             table.insert(*ends, *name);
             assert_eq!(table.get(ends), Some(name));
+            table.set_up(ends, true);
         }
-        let up = |_: &&str| true;
         let other = IpAddr::from([10, 0, 0, 9]);
         let find = |table: &Table<&'static str>, remote, local, link| {
-            let found = table.find(&ends(remote, local, link), up);
+            let found = table.find(&ends(remote, local, link));
             found.map(|(_, name)| *name)
         };
         assert_eq!(find(&table, there, here, 5), Some("link"));
@@ -1176,9 +1229,13 @@ mod tests {
         assert_eq!(find(&table, there, other, 7), Some("remote"));
         assert_eq!(find(&table, other, here, 7), Some("local"));
         assert_eq!(find(&table, other, other, 7), Some("any"));
-        // One that is down is passed over.
-        let found = table.find(&ends(there, here, 0), |name| *name == "any");
-        assert_eq!(found.map(|(_, name)| *name), Some("any"));
+        // Those that are down are passed over.
+        for at in [1, 2, 4] {
+            table.set_up(&all[at].0, false);
+        }
+        assert_eq!(find(&table, there, here, 5), Some("any"));
+        table.set_up(&all[1].0, true);
+        assert_eq!(find(&table, there, here, 5), Some("local"));
         let six = IpAddr::from(Ipv6Addr::LOCALHOST);
         assert_eq!(find(&table, six, six, 0), None);
         for (ends, _) in &all {
@@ -1196,10 +1253,12 @@ mod tests {
         };
         let mut table = Table::default();
         table.insert(sit(5), 5);
-        assert_eq!(table.find(&sit(6), |_| true), None);
-        assert_eq!(table.find(&sit(5), |_| true), Some((0, &5)));
+        table.set_up(&sit(5), true);
+        assert_eq!(table.find(&sit(6)), None);
+        assert_eq!(table.find(&sit(5)), Some((0, &5)));
         table.insert(sit(0), 0);
-        assert_eq!(table.find(&sit(6), |_| true), Some((5, &0)));
+        table.set_up(&sit(0), true);
+        assert_eq!(table.find(&sit(6)), Some((5, &0)));
     }
 
     #[test]
@@ -1212,16 +1271,29 @@ mod tests {
             ..ends(remote, local, 0)
         };
         let mut table = Table::default();
-        table.insert(gre(group, ANY, Some(1)), 1);
-        table.insert(gre(group, IpAddr::from([10, 0, 0, 1]), None), 2);
-        let find = |key| {
-            let found = table.find(&gre(sender, group, key), |_| true);
+        let keyed = gre(group, ANY, Some(1));
+        let bound = Ends { link: 7, ..keyed };
+        let from = gre(group, IpAddr::from([10, 0, 0, 1]), None);
+        for (ends, number) in [(keyed, 1), (from, 2), (bound, 3)] {
+            table.insert(ends, number);
+            table.set_up(&ends, true);
+        }
+        let find = |table: &Table<i32>, key, link| {
+            let packet = gre(sender, group, key);
+            let found = table.find(&Ends { link, ..packet });
             found.map(|(_, number)| *number)
         };
-        assert_eq!(
-            [find(Some(1)), find(None), find(Some(3))],
-            [Some(1), Some(2), None]
-        );
+        assert_eq!(find(&table, Some(1), 0), Some(1));
+        assert_eq!(find(&table, Some(1), 7), Some(3));
+        assert_eq!(find(&table, None, 7), Some(2));
+        assert_eq!(find(&table, Some(3), 0), None);
+        table.set_up(&keyed, false);
+        assert_eq!(find(&table, Some(1), 0), Some(3));
+        table.remove(&bound);
+        assert_eq!(find(&table, Some(1), 0), None);
+        let left: Vec<_> = table.after(None).map(|(_, number)| *number).collect();
+        assert_eq!(left, [1, 2]);
+        assert_eq!(table.after(Some(&keyed)).count(), 1);
     }
 
     #[test]
