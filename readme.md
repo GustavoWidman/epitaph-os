@@ -218,6 +218,37 @@ EPITAPH_TIMEOUT_SCALE=5 nix develop -c cargo xtask bench apps::bench_proxy --ker
 epitaph's calls and with io_uring aren't in a release of upstreamer, so for those two you have to take my
 word for it.
 
+## programs of the other architecture
+
+with the [translator](docs/translation.md) installed, an x86_64 program runs on an aarch64 machine, and
+the other way round. over fourteen workloads, without their start, it takes 1.6 times as long as the
+same program built for the machine. that is level with fex and box64 on linux and well ahead of qemu. a
+program with a second thread takes 2.1 times as long, because the threads must see each other's writes
+in the order x86 promises, and arm only does that when every access asks for it. fex keeps that order
+from the start for everything but vector accesses, `rep movs` and `rep stos`, and still needs only 1.6.
+
+long computations are fast: ten of the fourteen take less than twice the native time, and the slowest,
+lua, 3.8 times. starting a program is slow, because its code has to be translated first, and a script
+that starts hundreds of small programs feels it. set `EPITAPH_TRANSLATOR_CACHE` to a directory that only
+you can use (mode 700) and translations are kept there, which is off by default. aarch64 programs on
+x86_64 take 6 times as long, and 65 times in a loop of nothing but floating point.
+
+the second number of a cell is with saved translations. they are limited to 8 MiB, which is too little
+for python3 and node, so those two only pay for saving:
+
+| x86_64 on aarch64 | native | epitaph | fex | box64 | qemu |
+| --- | --- | --- | --- | --- | --- |
+| fourteen workloads, mean | 1 | 1.6 | 1.6 | 1.6 | 5.8 |
+| the same, with x86's memory order kept | 1 | 2.1 | 1.6 | 3.2 | cannot be switched on |
+| `true` | 0.15 ms | 9.9 ms (2.7) | 12.7 ms | 4.5 ms | 11.5 ms |
+| bash running `true` 200 times | 29 ms | 2.1 s (1.1) | 2.7 s | 1.0 s | 2.4 s |
+| python3 compiling five packages | 89 ms | 0.45 s (0.49) | 0.40 s | 0.20 s | 1.1 s |
+| node sorting and parsing records | 55 ms | 0.62 s (0.68) | 0.72 s | does not finish | 1.3 s |
+
+the machine is the same apple m6 with four cpus, and the medians are of three boots. box64 saves its
+code by default, fex and qemu don't. [docs/translation.md](docs/translation.md#timings) has each
+workload, the versions and the command.
+
 ## commands
 
 ```bash
