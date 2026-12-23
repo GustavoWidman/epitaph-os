@@ -362,6 +362,13 @@ impl Memory {
         }
     }
 
+    /// Takes no more than `most` bytes of its group from here on.
+    fn limit(&mut self, limit: u64) {
+        if let Origin::Group { most, .. } = &mut self.origin {
+            *most = limit.min(*most);
+        }
+    }
+
     /// Makes sure that the vectors name memory to use.
     fn prepare(&mut self, ring: &Ring) -> Result<()> {
         match &mut self.origin {

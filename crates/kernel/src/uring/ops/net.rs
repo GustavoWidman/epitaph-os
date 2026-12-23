@@ -238,6 +238,8 @@ pub(in crate::uring) struct Receive {
     /// How many bytes one that repeats receives before it lets others have
     /// their turn.
     turn: u64,
+    /// How many bytes one that repeats has left to receive before it is over.
+    left: u64,
 }
 
 impl Receive {
@@ -256,11 +258,13 @@ impl Receive {
         let is_message = op == Op::RECVMSG;
         let wrong = modes & !known != 0
             || repeats && (!selects || sqe.op_flags & MSG_WAITALL != 0)
-            || is_bundle && (is_message || !selects);
+            || is_bundle && (is_message || !selects)
+            || !repeats && sqe.file_index != 0;
         if wrong {
             return Err(Errno::EINVAL);
         }
         let len = u64::from(sqe.len);
+        let or_all = |count: u64| if count == 0 { u64::MAX } else { count };
         let (memory, message) = match is_message {
             false if selects => (Memory::group(sqe.buf_index, len, is_bundle), None),
             false => (Memory::own(Vectors::one(sqe.addr, len)), None),
@@ -294,7 +298,8 @@ impl Receive {
                 done: 0,
             },
             message,
-            turn: if len == 0 { u64::MAX } else { len },
+            turn: or_all(len),
+            left: or_all(sqe.file_index.into()),
         })
     }
 
@@ -310,6 +315,11 @@ impl Receive {
         let repeats = self.exchange.has(IORING_RECV_MULTISHOT);
         let mut left = self.turn;
         for _ in 0..ROUNDS {
+            // Only a bundle stops short for it: another receive fills the
+            // buffer it has.
+            if self.exchange.has(IORING_RECVSEND_BUNDLE) {
+                self.exchange.memory.limit(self.left);
+            }
             let mut outcome = match self.receive(context, file, &socket) {
                 Ok(outcome) => outcome,
                 Err(flow) => return flow,
@@ -317,8 +327,10 @@ impl Receive {
             if outcome.res > 0 && file.poll().intersects(PollEvents::IN) {
                 outcome.flags |= IORING_CQE_F_SOCK_NONEMPTY;
             }
+            self.left = self.left.saturating_sub(outcome.res.max(0) as u64);
             let goes_on = repeats
                 && outcome.res > 0
+                && self.left > 0
                 && !outcome.has_failed
                 && context.post_more(outcome.res, outcome.flags);
             if !goes_on {
