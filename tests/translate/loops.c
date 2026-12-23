@@ -2,7 +2,8 @@
 // words, and its head reads memory while the flags of the last round are
 // still there. A page without access stops it after 200 rounds, a timer stops
 // it anywhere. The expected flags come from the same instruction with the
-// operands that the handler finds in the registers.
+// operands that the handler finds in the registers. Another part compares
+// repeated moves with moves of single elements.
 typedef unsigned long word;
 typedef void (*handler)(int, void *, void *);
 struct action {
@@ -198,6 +199,50 @@ static int after(void) {
     return 0;
 }
 
+typedef word __attribute__((may_alias)) any;
+static unsigned char bytes[3 * PAGE] __attribute__((aligned(4096)));
+static unsigned char model[3 * PAGE] __attribute__((aligned(4096)));
+
+static int copy(word from, word to, word count, int size, int backward) {
+    any *actual = (any *)bytes, *expected = (any *)model;
+    for (word i = 0; i < sizeof(bytes) / 8; i++)
+        actual[i] = expected[i] = (i + 1) * 0x9e3779b97f4a7c15;
+    for (word i = 0; i < count; i++) {
+        word at = (backward ? count - 1 - i : i) * (word)size;
+        unsigned char element[8];
+        for (int b = 0; b < size; b++) element[b] = model[from + at + (word)b];
+        for (int b = 0; b < size; b++) model[to + at + (word)b] = element[b];
+    }
+    word offset = backward && count ? (count - 1) * (word)size : 0;
+    word source = (word)bytes + from + offset, target = (word)bytes + to + offset, left = count;
+    if (backward) __asm__ volatile("std" ::: "cc");
+    if (size == 1) __asm__ volatile("rep movsb" : "+S"(source), "+D"(target), "+c"(left)::"memory");
+    if (size == 2) __asm__ volatile("rep movsw" : "+S"(source), "+D"(target), "+c"(left)::"memory");
+    if (size == 4) __asm__ volatile("rep movsl" : "+S"(source), "+D"(target), "+c"(left)::"memory");
+    if (size == 8) __asm__ volatile("rep movsq" : "+S"(source), "+D"(target), "+c"(left)::"memory");
+    if (backward) __asm__ volatile("cld" ::: "cc");
+    word moved = count * (word)size * (backward ? -1UL : 1);
+    if (left || source != (word)bytes + from + offset + moved ||
+        target != (word)bytes + to + offset + moved)
+        return 1;
+    for (word i = 0; i < sizeof(bytes) / 8; i++)
+        if (actual[i] != expected[i]) return 1;
+    return 0;
+}
+
+static int copies(void) {
+    static const word lengths[] = {0, 1, 8, 16, 24, 48, 64, 72, 128, 200, 512, 1000, 4096, 5000};
+    static const word places[] = {0, 1, 8, 16, 32, 40, 48, 64, 80, 2048, 4032, 4048, 4080, 4096};
+    enum { LENGTHS = sizeof(lengths) / 8, PLACES = sizeof(places) / 8 };
+    for (int size = 1; size <= 8; size *= 2)
+        for (int n = 0; n < LENGTHS; n++)
+            for (int from = 0; from < PLACES; from++)
+                for (int to = (from + n + size) % 5; to < PLACES; to += 5)
+                    if (copy(places[from], places[to], lengths[n] / (word)size, size, (from + to) % 5 == 0))
+                        return 1;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     (void)argv;
     struct action action = {receive, {0}, SIGINFO, 0};
@@ -209,5 +254,6 @@ int main(int argc, char **argv) {
     if (result) return result;
     // Generated code delivers a signal at the head of a loop.
     if (argc > 1 && !seen) return 4;
+    if (copies()) return 5;
     return 0;
 }

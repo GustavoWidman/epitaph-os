@@ -1,4 +1,5 @@
-//! Faults behind a way back whose flags are not calculated.
+//! Faults behind a way back whose flags are not calculated, and in the
+//! middle of a repeated move.
 use super::*;
 
 const SETTERS: usize = 512;
@@ -181,4 +182,97 @@ fn taken(cc: u8, flags: &[u64]) -> bool {
         _ => z || s != o,
     };
     positive != (cc & 1 != 0)
+}
+
+/// REP MOVS of elements with 1 << `shift` bytes.
+fn repeated_move(shift: u32) -> Vec<u8> {
+    match shift {
+        0 => vec![0xf3, 0xa4],
+        1 => vec![0x66, 0xf3, 0xa5],
+        2 => vec![0xf3, 0xa5],
+        _ => vec![0xf3, 0x48, 0xa5],
+    }
+}
+
+/// A repeated move stops with the registers at the element that faults,
+/// whether the groups before it had 64 bytes or 16.
+pub(crate) fn move_faults() {
+    if HOST != Arch::Arm {
+        return;
+    }
+    let mut rng = Random(SEED ^ 0x6e5);
+    for shift in 0..4u32 {
+        let size = 1u64 << shift;
+        for before in [16u64, 48, 64, 72, 112, 128, 192, 248, 256, 1000, 1024] {
+            for other in [0u64, 8, 16, 48, 64, 72] {
+                for fault_at_source in [false, true] {
+                    let mut c = crate::integer::sample(Arch::X86, &mut rng);
+                    let guarded = GUARD as u64 - before;
+                    let free = DATA as u64 + other;
+                    let (source, target) = if fault_at_source {
+                        (guarded, free)
+                    } else {
+                        (free, guarded)
+                    };
+                    c.before.r[1] = (before + 160) >> shift;
+                    c.before.r[6] = source;
+                    c.before.r[7] = target;
+                    c.before.flags[6] = 0;
+                    c.bytes = repeated_move(shift);
+                    let mut snapshot = State::default();
+                    protect(&mut snapshot);
+                    let (after, _) = c.linked_with(translate::Features {
+                        private_memory: true,
+                        ..host::features()
+                    });
+                    assert!(FAULTED.load(Ordering::Acquire));
+                    let mut expected = c.before;
+                    expected.r[1] -= before / size;
+                    expected.r[6] += before;
+                    expected.r[7] += before;
+                    assert_eq!(snapshot, expected, "{size} {before} {other}");
+                    assert_eq!(after.r[1], 0);
+                }
+            }
+        }
+    }
+    fault::install().unwrap();
+}
+
+/// A forward move onto itself repeats the bytes before its target.
+pub(crate) fn moves_onto_themselves() {
+    if HOST != Arch::Arm {
+        return;
+    }
+    const START: usize = 128;
+    const BYTES: usize = 640;
+    let mut rng = Random(SEED ^ 0xa4);
+    for shift in 0..4u32 {
+        let size = 1usize << shift;
+        for distance in 0..=80usize {
+            let mut page: Vec<u8> = (0..PAGE).map(|_| rng.next() as u8).collect();
+            // SAFETY: The page is private and no guest is active.
+            unsafe { ptr::copy_nonoverlapping(page.as_ptr(), DATA as *mut u8, PAGE) };
+            let mut c = crate::integer::sample(Arch::X86, &mut rng);
+            c.memory = std::array::from_fn(|n| {
+                u64::from_le_bytes(page[n * 8..n * 8 + 8].try_into().unwrap())
+            });
+            c.before.r[1] = (BYTES >> shift) as u64;
+            c.before.r[6] = (DATA + START) as u64;
+            c.before.r[7] = (DATA + START + distance) as u64;
+            c.before.flags[6] = 0;
+            c.bytes = repeated_move(shift);
+            c.linked_with(translate::Features {
+                private_memory: true,
+                ..host::features()
+            });
+            for at in (START..START + BYTES).step_by(size) {
+                page.copy_within(at..at + size, at + distance);
+            }
+            let mut after = vec![0u8; PAGE];
+            // SAFETY: The guest has returned and the page is readable.
+            unsafe { ptr::copy_nonoverlapping(DATA as *const u8, after.as_mut_ptr(), PAGE) };
+            assert!(after == page, "{size} bytes over {distance}");
+        }
+    }
 }
