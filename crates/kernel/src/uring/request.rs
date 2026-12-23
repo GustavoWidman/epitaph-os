@@ -43,6 +43,7 @@ use crate::{
     },
     sync::IrqSpinLock,
     syscall::direct::Direct,
+    time,
 };
 
 /// Somebody has the request.
@@ -404,8 +405,7 @@ impl Request {
                     }
                     // One is still armed if something else called it.
                     self.stop_timer();
-                    let timer = timer::arm(deadline, self.clone());
-                    *self.timer.lock() = Some(timer);
+                    self.arm(deadline);
                 }
                 Flow::Enlist => {
                     let watcher: Arc<dyn Watcher> = self.clone();
@@ -420,11 +420,7 @@ impl Request {
                     return self.clone().leave();
                 }
             }
-            *self.body.lock() = Some(body);
-            let freed = self
-                .state
-                .compare_exchange(OWNED, 0, Ordering::AcqRel, Ordering::Acquire);
-            if freed.is_ok() {
+            if self.let_go(body) {
                 return;
             }
             // A timer that fired while we armed it set CALLED but could
@@ -437,6 +433,16 @@ impl Request {
             body = self.take_body();
             self.stop_timer();
         }
+    }
+
+    /// Puts the body back for the next one who takes the request. Returns
+    /// whether that is over: whoever has the request keeps it if somebody
+    /// called it meanwhile.
+    fn let_go(&self, body: Body) -> bool {
+        *self.body.lock() = Some(body);
+        self.state
+            .compare_exchange(OWNED, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
     /// Runs the action, as its thread or as a worker.
@@ -488,7 +494,12 @@ impl Request {
         }
     }
 
-    pub(super) fn stop_timer(&self) {
+    fn arm(self: &Arc<Self>, deadline: time::Instant) {
+        let timer = timer::arm(deadline, self.clone());
+        *self.timer.lock() = Some(timer);
+    }
+
+    fn stop_timer(&self) {
         let timer = self.timer.lock().take();
         if let Some(timer) = timer {
             timer::cancel(timer);
@@ -672,6 +683,24 @@ impl Request {
         self.unwatch(&mut body);
         *self.body.lock() = Some(body);
         self.clone().leave();
+    }
+
+    /// Puts back a timeout that [`Request::seize`] took, which waits as before.
+    pub(super) fn put_back(self: &Arc<Self>, body: Body) {
+        if !self.let_go(body) {
+            self.clone().leave();
+        }
+    }
+
+    /// Has a timeout that [`Request::seize`] took wait until `deadline`
+    /// instead. It does so from here on, whenever its thread runs next, so that
+    /// what follows in the same submission finds it waiting.
+    pub(super) fn wait_until(self: &Arc<Self>, body: Body, deadline: time::Instant) {
+        self.stop_timer();
+        // The other deadline may have passed since.
+        self.state.fetch_and(!CALLED, Ordering::AcqRel);
+        self.arm(deadline);
+        self.put_back(body);
     }
 }
 

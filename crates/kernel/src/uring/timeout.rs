@@ -14,7 +14,7 @@ use core::{
 use abi::{uring::*, Errno, Timespec};
 
 use super::{
-    ops::{Context, Flow, Outcome},
+    ops::{Action, Context, Flow, Outcome},
     request::Request,
     Result, Ring,
 };
@@ -133,6 +133,23 @@ impl Timeout {
         }
     }
 
+    /// Has it run out at another time and count no results. How it ends and
+    /// the clock it goes by stay as they were.
+    fn change(&mut self, when: When) -> Result<Instant> {
+        if self.repeats.is_some() && when.flags & IORING_TIMEOUT_ABS != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let kept = self.when.flags & !IORING_TIMEOUT_ABS;
+        self.when = When {
+            time: when.time,
+            flags: kept | when.flags,
+        };
+        self.count = None;
+        let deadline = self.when.deadline();
+        self.deadline = Some(deadline);
+        Ok(deadline)
+    }
+
     pub fn run(&mut self, context: &Context) -> Flow {
         let Some(deadline) = self.deadline else {
             let deadline = self.when.deadline();
@@ -230,26 +247,23 @@ impl Removal {
             return request.cancel();
         };
         let mut body = request.seize().ok_or(Errno::EALREADY)?;
-        request.stop_timer();
-        if let super::ops::Action::Timeout(timeout) = &mut body.action {
-            if timeout.repeats.is_some() && when.flags & IORING_TIMEOUT_ABS != 0 {
-                request.resume(body);
-                return Err(Errno::EINVAL);
+        let Action::Timeout(timeout) = &mut body.action else {
+            unreachable!("a timeout has a time");
+        };
+        let until = timeout.until();
+        match timeout.change(when) {
+            Ok(deadline) => {
+                if let Some(until) = until {
+                    ring.stop_counting(&request, until);
+                }
+                request.wait_until(body, deadline);
+                Ok(0)
             }
-            // How it ends and the clock it goes by stay as they were.
-            let kept = timeout.when.flags & !IORING_TIMEOUT_ABS;
-            timeout.when = When {
-                time: when.time,
-                flags: kept | when.flags,
-            };
-            timeout.deadline = None;
-            if let Some(until) = timeout.until() {
-                ring.stop_counting(&request, until);
+            Err(err) => {
+                request.put_back(body);
+                Err(err)
             }
-            timeout.count = None;
         }
-        request.resume(body);
-        Ok(0)
     }
 }
 
