@@ -388,14 +388,24 @@ impl<S: BlockSource> Filesystem<S> {
         what: &'static str,
         holds: impl FnOnce(&[u8]) -> bool,
     ) -> Result<(), Error> {
+        self.check_once(bytes, |bytes| {
+            holds(bytes).then_some(()).ok_or(Error::Checksum(what))
+        })
+    }
+
+    /// Does `check` on a block unless the block is known good, as in
+    /// [`Self::verify`].
+    pub(crate) fn check_once<B: core::ops::Deref<Target = [u8]>>(
+        &self,
+        bytes: &Bytes<B>,
+        check: impl FnOnce(&[u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let block = match bytes {
             Bytes::Txn(_) => return Ok(()),
             Bytes::Source(_, block) if self.verified.contains(*block) => return Ok(()),
             Bytes::Source(_, block) => *block,
         };
-        if !holds(bytes) {
-            return Err(Error::Checksum(what));
-        }
+        check(bytes)?;
         self.verified.insert(block);
         Ok(())
     }

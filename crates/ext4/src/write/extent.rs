@@ -224,7 +224,8 @@ impl<S: BlockSource> Filesystem<S> {
         (self.sb.block_size as usize - EXTENT_LEN) / EXTENT_LEN
     }
 
-    /// Checks a tree block's header and checksum.
+    /// Checks a tree block's header, its checksum and the order of its
+    /// entries.
     fn check_node(
         &self,
         inode: &Inode,
@@ -242,13 +243,7 @@ impl<S: BlockSource> Filesystem<S> {
         {
             return Err(Error::Corrupt("extent block header"));
         }
-        if self.sb.csum_seed.is_some() {
-            let tail = EXTENT_LEN * (max + 1);
-            let sum = le32(node, tail);
-            self.verify(bytes, "extent block", |node| {
-                crc32c(inode.csum_seed, &node[..tail]) == sum
-            })?;
-        }
+        self.check_extents(inode, bytes, entries)?;
         Ok(entries)
     }
 

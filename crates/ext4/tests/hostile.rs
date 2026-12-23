@@ -8,6 +8,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 
 use common::*;
+use ext4::craft::{self, Builder, Piece};
 use ext4::{Error, FileType, Filesystem, Options};
 
 /// Far more reads than any walk of the sample images makes; a reader that
@@ -193,6 +194,81 @@ fn random_damage_with_checksums() {
 fn random_damage_without_checksums() {
     survive_damage(without_metadata_csum(fuzz_sample(1024)), 1000, 3);
     survive_damage(without_metadata_csum(fuzz_sample(4096)), 500, 4);
+}
+
+/// Extents of one to three blocks, every fifth unwritten, with holes between
+/// them, in two blocks of a tree: every block of the file is found where it
+/// is. With two entries of a block out of order or over each other, no block
+/// that it covers is, and those of the other block are.
+#[test]
+fn entries_out_of_order_fail_their_block_of_the_tree() {
+    const EXTENTS: u32 = 160;
+    /// Entries in a block of 1024 bytes, and the size of one.
+    const LEAF: (u32, usize) = (84, 12);
+    let len = |i: u32| 1 + i % 3;
+    let data = vec![7; 3 * 1024];
+    let pieces: Vec<_> = (0..EXTENTS)
+        .map(|i| Piece {
+            block: 2 + 5 * i,
+            data: &data[..len(i) as usize * 1024],
+            unwritten: i % 5 == 0,
+        })
+        .collect();
+    let mut builder = Builder::new(craft::Options {
+        block_size: 1024,
+        blocks: 8000,
+        ..craft::Options::default()
+    });
+    let size = u64::from(5 * EXTENTS + 9) * 1024;
+    let ino = builder.extent_file(2, b"file", size, &pieces);
+    let image = without_metadata_csum(builder.finish());
+    fn open(image: &[u8]) -> Filesystem<Disk<'_>> {
+        Filesystem::open(disk(image, false), Options { read_only: true }).unwrap()
+    }
+
+    let fs = open(&image);
+    let inode = fs.inode(ino).unwrap();
+    for block in 0..5 * EXTENTS + 9 {
+        let mapping = fs.map(&inode, block.into()).unwrap();
+        // The extent at the block or the next one after it.
+        let i = (0..EXTENTS).find(|&i| block < 2 + 5 * i + len(i));
+        let into = i.and_then(|i| block.checked_sub(2 + 5 * i));
+        match (i, into) {
+            (Some(i), Some(into)) => {
+                assert_eq!(mapping.physical.is_some(), i % 5 != 0, "{block}");
+                assert_eq!(mapping.len, u64::from(len(i) - into), "{block}");
+            }
+            (Some(i), None) => {
+                assert_eq!(mapping.physical, None, "{block}");
+                assert_eq!(mapping.len, u64::from(2 + 5 * i - block), "{block}");
+            }
+            (None, _) => assert_eq!(mapping.physical, None, "{block}"),
+        }
+    }
+
+    let first = image
+        .chunks(1024)
+        .position(|block| block[..4] == [0x0A, 0xF3, LEAF.0 as u8, 0] && block[6] == 0)
+        .expect("a full block of extents");
+    let swap = |entries: &mut [u8]| {
+        let (one, other) = entries[..2 * LEAF.1].split_at_mut(LEAF.1);
+        one.swap_with_slice(other);
+    };
+    // The next extent starts five blocks after this one.
+    let overlap = |entries: &mut [u8]| entries[4] = 6;
+    for damage in [&swap as &dyn Fn(&mut [u8]), &overlap] {
+        let mut damaged = image.clone();
+        damage(&mut damaged[first * 1024 + 41 * LEAF.1..]);
+        let fs = open(&damaged);
+        let inode = fs.inode(ino).unwrap();
+        for i in 0..EXTENTS {
+            let found = fs.map(&inode, u64::from(2 + 5 * i));
+            match i < LEAF.0 {
+                true => assert_eq!(found, Err(Error::Corrupt("extent order")), "{i}"),
+                false => assert!(found.is_ok(), "{i}: {found:?}"),
+            }
+        }
+    }
 }
 
 /// An extent tree whose index entries all name the same block would come to
