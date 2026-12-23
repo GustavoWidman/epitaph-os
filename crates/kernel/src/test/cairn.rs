@@ -13,7 +13,7 @@ use cairn::{Device, Format, Volume, BLOCK};
 use cred::UserNs;
 use vfs::{
     ahead::Nearby, flags::STATX_DIOALIGN, Caller, Cred, FdTable, FileSystem, FsContext, Inode,
-    NodeKind, RenameMode, SetAttr, TimeSet, TrimRange, Vfs, WriteAt, PAGE_SIZE,
+    LastWrites, NodeKind, RenameMode, SetAttr, TimeSet, TrimRange, Vfs, WriteAt, PAGE_SIZE,
 };
 
 use super::{
@@ -68,6 +68,7 @@ pub(super) const TESTS: &[Test] = &[
     ("checkpoint_without_memory", checkpoint_without_memory),
     ("overwrite_of_new_blocks", overwrite_of_new_blocks),
     ("failed_write", failed_write),
+    ("shut_down", shut_down),
     ("lost_growth", lost_growth),
     ("refused_cuts", refused_cuts),
     ("mounted_during_an_unmount", mounted_during_an_unmount),
@@ -2197,6 +2198,65 @@ fn failed_write() -> TestResult {
         contents(&mut volume, &[b"good"])? == data,
         "a lost write damaged another file",
     )
+}
+
+/// A volume that is shut down fails reads and changes, and its disk has what
+/// was asked for last and gets nothing more, not even from the unmount.
+fn shut_down() -> TestResult {
+    let data = pattern(1, 3 * PAGE_SIZE);
+    for last in [
+        LastWrites::Everything,
+        LastWrites::Changes,
+        LastWrites::Nothing,
+    ] {
+        let (fs, disk) = mount(empty()?)?;
+        let root = fs.root();
+        let kept = file(&root, b"kept", &data)?;
+        fs.sync().map_err(|_| "sync failed")?;
+        kept.write_at(WriteAt::Offset(0), &pattern(2, PAGE_SIZE))
+            .map_err(|_| "writing failed")?;
+        file(&root, b"new", &data)?;
+        check(fs.can_shut_down(), "the volume cannot be shut down")?;
+        fs.shut_down(last).map_err(|_| "shutting down failed")?;
+        let before = disk.written.lock().0.clone();
+        check(
+            kept.read_at(0, &mut [0; 8]) == Err(Errno::EIO)
+                && kept.write_at(WriteAt::End, b"more") == Err(Errno::EIO)
+                && kept.fsync(false) == Err(Errno::EIO)
+                && fs.sync() == Err(Errno::EIO)
+                && root.unlink(b"kept") == Err(Errno::EIO)
+                && root.create(b"more", new_node(NodeKind::Regular)).err() == Some(Errno::EIO),
+            "a volume that is shut down does not say so",
+        )?;
+        check(
+            fs.remount(true) == Err(Errno::EROFS),
+            "a volume that is shut down became read-only",
+        )?;
+        check(fs.shut_down(last) == Ok(()), "shutting down twice failed")?;
+        fs.unmounted();
+        let after = disk.written.lock().0.clone();
+        check(before == after, "a volume that is shut down wrote")?;
+
+        let mut volume = open(disk.durable.lock().clone())?;
+        let has_new = named(&mut volume, b"new").is_ok();
+        check(
+            has_new == (last != LastWrites::Nothing),
+            "the disk has other changes than the last",
+        )?;
+        let mut wanted = data.clone();
+        if last == LastWrites::Everything {
+            wanted[..PAGE_SIZE].copy_from_slice(&pattern(2, PAGE_SIZE));
+            check(
+                contents(&mut volume, &[b"new"])? == data,
+                "a file was not written before the end",
+            )?;
+        }
+        check(
+            contents(&mut volume, &[b"kept"])? == wanted,
+            "a file has other data than at the last write",
+        )?;
+    }
+    Ok(())
 }
 
 /// Files that grew by data the disk refuses keep their new length, and what
