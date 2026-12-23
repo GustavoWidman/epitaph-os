@@ -1,9 +1,9 @@
-//! The label of the filesystem, which every superblock has.
+//! The label and the UUID of the filesystem, which every superblock has.
 
 use alloc::vec::Vec;
 
 use crate::crc::crc32c;
-use crate::superblock;
+use crate::superblock::{self, GroupCsum, COMPAT_STABLE_INODES, INCOMPAT_CSUM_SEED};
 use crate::{le16, le32, set32, BlockSource, Error, Filesystem};
 
 /// How many backups follow a change, which is more than `sparse_super` has of
@@ -11,6 +11,7 @@ use crate::{le16, le32, set32, BlockSource, Error, Filesystem};
 /// e2fsck brings the rest up to date.
 const BACKUPS: usize = 64;
 
+const UUID_AT: usize = 0x68;
 const LABEL_AT: usize = 0x78;
 
 impl<S: BlockSource> Filesystem<S> {
@@ -18,6 +19,25 @@ impl<S: BlockSource> Filesystem<S> {
     pub fn set_label(&mut self, label: [u8; 16]) -> Result<(), Error> {
         self.set_in_superblocks(LABEL_AT, label)?;
         self.sb.label = label;
+        Ok(())
+    }
+
+    /// Whether the filesystem can take another UUID: not where checksums or
+    /// the numbers of inodes depend on the one it has.
+    pub fn takes_uuid(&self) -> bool {
+        let sb = &self.sb;
+        let is_free = sb.group_csum == GroupCsum::None || sb.incompat & INCOMPAT_CSUM_SEED != 0;
+        is_free && sb.compat & COMPAT_STABLE_INODES == 0
+    }
+
+    /// Gives the filesystem `uuid`. `Invalid` unless
+    /// [`Filesystem::takes_uuid`].
+    pub fn set_uuid(&mut self, uuid: [u8; 16]) -> Result<(), Error> {
+        if !self.takes_uuid() {
+            return Err(Error::Invalid);
+        }
+        self.set_in_superblocks(UUID_AT, uuid)?;
+        self.sb.uuid = uuid;
         Ok(())
     }
 

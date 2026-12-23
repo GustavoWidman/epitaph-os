@@ -1581,6 +1581,17 @@ pub trait FileSystem: Send + Sync {
         None
     }
 
+    /// Whether [`FileSystem::set_uuid`] can go well: `ENOTTY` for a filesystem
+    /// without it, `EOPNOTSUPP` where something depends on the UUID there is.
+    fn may_set_uuid(&self) -> Result<()> {
+        Err(Errno::ENOTTY)
+    }
+
+    /// Gives the filesystem another UUID, on its disk too.
+    fn set_uuid(&self, _uuid: [u8; 16]) -> Result<()> {
+        self.may_set_uuid().and(Err(Errno::ENOTTY))
+    }
+
     /// The name that people gave the filesystem, with zeros after its end, if
     /// it has room for one.
     fn label(&self) -> Option<[u8; 16]> {

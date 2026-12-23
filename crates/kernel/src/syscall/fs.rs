@@ -720,6 +720,18 @@ pub fn ioctl(fd: i32, cmd: u32, arg: u64) -> Result {
             let sets = Ioctl(cmd) == Ioctl::FS_IOC_SETFSLABEL;
             label(file.path().ok_or(Errno::ENOTTY)?, sets, arg)
         }
+        Ioctl::EXT4_IOC_GETFSUUID | Ioctl::EXT4_IOC_SETFSUUID if !is_device(&file) => {
+            let sets = Ioctl(cmd) == Ioctl::EXT4_IOC_SETFSUUID;
+            uuid(file.path().ok_or(Errno::ENOTTY)?, sets, arg)
+        }
+        Ioctl::FS_IOC_GETFSUUID => {
+            let uuid = file.path().and_then(|path| path.filesystem().uuid());
+            // `struct fsuuid2`: a byte that says how long it is comes first.
+            let mut answer = [16; 17];
+            answer[1..].copy_from_slice(&uuid.ok_or(Errno::ENOTTY)?);
+            uaccess::write(arg, &answer)?;
+            Ok(0)
+        }
         Ioctl::FIONREAD
             if file
                 .path()
@@ -817,6 +829,42 @@ fn label(path: &Path, sets: bool, arg: u64) -> Result {
     let mut new = old;
     new.copy_from_slice(&label[..old.len()]);
     filesystem.set_label(new)?;
+    Ok(0)
+}
+
+/// `EXT4_IOC_GETFSUUID` and `EXT4_IOC_SETFSUUID` on the filesystem of `path`:
+/// a `struct fsuuid` of a length, flags and that many bytes.
+fn uuid(path: &Path, sets: bool, arg: u64) -> Result {
+    const LEN: u32 = 16;
+    const HEADER_BYTES: u64 = 8;
+    let filesystem = path.filesystem();
+    let may = filesystem.may_set_uuid();
+    if may == Err(Errno::ENOTTY) {
+        return Err(Errno::ENOTTY);
+    }
+    if sets {
+        process::require(Capability::SysAdmin)?;
+        may?;
+    }
+    let [len, flags]: [u32; 2] = uaccess::read(arg)?;
+    let at = arg.checked_add(HEADER_BYTES).ok_or(Errno::EFAULT)?;
+    if !sets && len == 0 {
+        uaccess::write(arg, &LEN)?;
+        return Ok(0);
+    }
+    if flags != 0 || len < LEN || sets && len != LEN {
+        return Err(Errno::EINVAL);
+    }
+    if !sets {
+        uaccess::write(arg, &[LEN, 0])?;
+        uaccess::write(at, &filesystem.uuid().ok_or(Errno::ENOTTY)?)?;
+        return Ok(0);
+    }
+    let new: [u8; LEN as usize] = uaccess::read(at)?;
+    if path.read_only() {
+        return Err(Errno::EROFS);
+    }
+    filesystem.set_uuid(new)?;
     Ok(0)
 }
 
