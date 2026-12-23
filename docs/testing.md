@@ -881,6 +881,11 @@ filesystem on the first (`TEST_DEV`, 6 GiB), makes a new one on the second for
 most tests (`SCRATCH_DEV`, 8 GiB) and logs writes to the third
 (`LOGWRITES_DEV`, 4 GiB).
 
+nixpkgs builds the suite without liburing, and its programs then say that the
+kernel has no `io_uring`. `userspace/tests/xfstests/uring.nix` builds the three
+that use it, `feature`, `fsx` and `uring_read_fault`, and `check.sh` puts them in
+the place of the suite's own.
+
 ```sh
 nix develop -c cargo xtask test xfstests --arch x86_64 --kernel both
 EPITAPH_XFSTESTS="generic/013 ext4/001" nix develop -c cargo xtask test xfstests --arch x86_64

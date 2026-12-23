@@ -38,9 +38,9 @@ runs:
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/store
-        key: store-${{ hashFiles('flake.nix', 'flake.lock', 'userspace/tests/*.nix', 'userspace/tests/liburing/**', '.github/actions/save/*') }}-${{ hashFiles('nixos/**') }}
+        key: store-${{ hashFiles('flake.nix', 'flake.lock', 'userspace/tests/*.nix', 'userspace/tests/liburing/**', 'userspace/tests/xfstests/uring.nix', '.github/actions/save/*') }}-${{ hashFiles('nixos/**') }}
         restore-keys: |
-          store-${{ hashFiles('flake.nix', 'flake.lock', 'userspace/tests/*.nix', 'userspace/tests/liburing/**', '.github/actions/save/*') }}-
+          store-${{ hashFiles('flake.nix', 'flake.lock', 'userspace/tests/*.nix', 'userspace/tests/liburing/**', 'userspace/tests/xfstests/uring.nix', '.github/actions/save/*') }}-
           store-
     # `main` builds from nothing, so that what it keeps holds nothing that is
     # not in use and no mistake of an earlier build.
