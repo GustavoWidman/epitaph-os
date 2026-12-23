@@ -1261,8 +1261,9 @@ impl Query {
             let colon = if label.is_empty() { " " } else { ":" };
             let _ = writeln!(out, "{label:>11}{colon} {value}");
         };
-        let loaded = match (&config.load, &config.source) {
-            (Load::Loaded, Some(source)) => format!("loaded ({source})"),
+        let file = config.source_path.as_ref().or(config.source.as_ref());
+        let loaded = match (&config.load, file) {
+            (Load::Loaded, Some(file)) => format!("loaded ({file})"),
             (Load::Bad(problem), _) => format!("bad-setting ({problem})"),
             (load, _) => load.as_str().to_string(),
         };
