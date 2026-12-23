@@ -7,7 +7,7 @@
 //! time, device drivers, and pipes.
 //!
 //! The crate keeps two things for the whole system: the dentries looked up
-//! last and the [`inotify`] watches.
+//! last and the [`notify`] watches.
 //!
 //! A system call handler resolves names through [`Vfs`] with a [`Caller`],
 //! which bundles the calling task's filesystem context, descriptor table, and
@@ -33,12 +33,12 @@ mod hooks;
 mod idmap;
 mod initramfs;
 mod inode;
-pub mod inotify;
 mod line;
 mod lock;
 mod mount;
 mod mount_ns;
 mod names;
+pub mod notify;
 mod page;
 mod page_index;
 mod path;

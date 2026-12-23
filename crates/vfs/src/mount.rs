@@ -21,9 +21,9 @@ use spin::{Mutex, MutexGuard, Once, RwLock};
 use crate::confine::Ruled;
 use crate::dentry::Dentry;
 use crate::hold::{Hold, Listed, Shares};
-use crate::inotify;
 use crate::mount_ns::{MountNs, NewMount};
 use crate::names;
+use crate::notify;
 use crate::propagation::{Copied, Sharing};
 use crate::{FileSystem, Path, Result};
 
@@ -246,7 +246,7 @@ impl Drop for Mounted {
         names::forget_below(&self.root);
         // A filesystem that the kernel keeps for itself is still there.
         if Arc::strong_count(&self.fs) == 1 {
-            inotify::unmounted(&self.fs);
+            notify::unmounted(&self.fs);
         }
         self.fs.unmounted();
     }

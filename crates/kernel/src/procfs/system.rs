@@ -14,7 +14,7 @@ use ::cgroup::memory::Kind;
 use abi::Timespec;
 use cred::{Capability, NsKind, UserNs, OVERFLOW_ID};
 use filter::conntrack::settings::Setting;
-use vfs::inotify::LIMITS;
+use vfs::notify::LIMITS;
 
 use super::{
     conf, cpuinfo,

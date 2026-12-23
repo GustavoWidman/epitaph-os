@@ -354,7 +354,7 @@ fn make(
     if matches!(kind, NodeKind::Directory) {
         event |= WatchMask::IN_ISDIR;
     }
-    vfs::inotify::entry(&**dir, event, name.as_bytes());
+    vfs::notify::entry(&**dir, event, name.as_bytes());
     Ok(inode)
 }
 

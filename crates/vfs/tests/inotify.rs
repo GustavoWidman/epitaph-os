@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use abi::{InotifyEvent, Pod, WatchMask};
 use common::World;
-use vfs::inotify::{Instance, LIMITS};
+use vfs::notify::{Instance, LIMITS};
 use vfs::{Errno, MountFlags};
 
 const ALL: WatchMask = WatchMask::IN_ALL_EVENTS;
@@ -169,7 +169,7 @@ fn unread_events_take_a_bounded_share_of_memory() {
         for number in 0..events {
             let name = format!("{number:0255}");
             let created = WatchMask::IN_CREATE;
-            vfs::inotify::entry(&**dir.inode(), created, name.as_bytes());
+            vfs::notify::entry(&**dir.inode(), created, name.as_bytes());
         }
     };
     let queued = LIMITS.queued_events.load(Ordering::Relaxed) as usize;

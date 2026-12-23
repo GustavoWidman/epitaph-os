@@ -125,7 +125,7 @@ impl Links {
                 false => Err(Errno::ENOENT),
             };
             if vfs::directories::unlink(fs, &dir, name.as_bytes(), is_own).is_ok() {
-                vfs::inotify::entry(&*dir, WatchMask::IN_DELETE, name.as_bytes());
+                vfs::notify::entry(&*dir, WatchMask::IN_DELETE, name.as_bytes());
             }
         }
     }

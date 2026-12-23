@@ -30,8 +30,8 @@ use abi::WatchMask;
 use spin::Mutex;
 
 use crate::inode::{same_inode, same_object};
-use crate::inotify;
 use crate::names;
+use crate::notify;
 use crate::{FileType, Inode, Result, SleepyGuard, SleepyMutex};
 
 pub(crate) struct Dentry {
@@ -333,7 +333,7 @@ impl Dentry {
     /// happened to it through this name.
     #[inline]
     pub(crate) fn tell(&self, event: WatchMask) {
-        if inotify::wanted(event) {
+        if notify::wanted(event) {
             self.tell_directory(event);
             self.tell_itself(event);
         }
@@ -345,18 +345,18 @@ impl Dentry {
             let link = self.link.lock();
             let directory = link.parent.as_ref().map(|parent| &*parent.inode);
             directory
-                .filter(|directory| inotify::hears(*directory, event))
+                .filter(|directory| notify::hears(*directory, event))
                 .map(|directory| (directory.identity(), link.name.clone()))
         };
         if let Some((directory, name)) = named {
-            let event = event | inotify::kind(self.file_type);
-            inotify::tell(directory, event, 0, &name, self.is_unlinked());
+            let event = event | notify::kind(self.file_type);
+            notify::tell(directory, event, 0, &name, self.is_unlinked());
         }
     }
 
     /// [`Dentry::tell`] for the watches on the file alone.
     pub(crate) fn tell_itself(&self, event: WatchMask) {
-        inotify::inode(&*self.inode, event | inotify::kind(self.file_type));
+        notify::inode(&*self.inode, event | notify::kind(self.file_type));
     }
 
     /// Takes `child` out of where walks find it, while its entry is being
@@ -458,7 +458,7 @@ impl Drop for Dentry {
     fn drop(&mut self) {
         let this: *const Dentry = self;
         let mut next = self.leave(this);
-        inotify::released(&*self.inode);
+        notify::released(&*self.inode);
         // The directories above go one after the other, not one within the
         // other: a tree has no greatest depth.
         while let Some(parent) = next {

@@ -13,8 +13,7 @@ use ::cgroup::{memory::Kind, Effect, File, Id, ROOT};
 use abi::{AtFlags, OpenFlags, WatchMask, AT_FDCWD};
 use cred::UserNs;
 use vfs::{
-    inotify::Instance, Caller, Cred, Dev, Errno, FdTable, FileSystem, FsContext, OpenFile, Path,
-    Vfs,
+    notify::Instance, Caller, Cred, Dev, Errno, FdTable, FileSystem, FsContext, OpenFile, Path, Vfs,
 };
 
 use super::{check, sched::Join, Test, TestResult};

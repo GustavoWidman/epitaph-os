@@ -10,8 +10,8 @@ use abi::{FallocFlags, OpenFlags, Seals, Timespec};
 use spin::Mutex;
 
 use crate::ahead::Nearby;
-use crate::inotify::Identity;
 use crate::names::Known;
+use crate::notify::Identity;
 use crate::tag::Tag;
 use crate::{
     Access, Acl, AclKind, Acls, Cred, Errno, FileOps, Lock, LockRequest, MountNs, Page, Path,
