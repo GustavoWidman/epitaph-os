@@ -2,7 +2,7 @@
 //!
 //! A [`Mark`] is one watch: an inode, which it keeps alive, and the
 //! instance that hears what happens to it. The operations of the VFS tell
-//! of what they did once it is done, through the functions here: an event
+//! of what they did once it is done, all of them through [`tell`]: an event
 //! of a file reaches the watches on it and, with its name, those on its
 //! directory.
 //!
@@ -19,6 +19,7 @@
 //! Lock order: the registry's lock comes before an instance's. Neither is
 //! held while an inode is let go of or a reader woken.
 
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
@@ -30,6 +31,7 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use abi::{InotifyEvent, Pod, WatchMask};
 use spin::Mutex;
 
+use crate::dentry::Dentry;
 use crate::{pause, Dev, Errno, FileSystem, FileType, Inode, Path, Result};
 
 /// The limits under `/proc/sys/fs/inotify`.
@@ -414,38 +416,128 @@ pub(crate) fn hears(inode: &dyn Inode, events: WatchMask) -> bool {
 }
 
 /// `IN_ISDIR` for a directory.
-pub(crate) fn kind(file_type: FileType) -> WatchMask {
+fn kind(file_type: FileType) -> WatchMask {
     match file_type {
         FileType::Directory => WatchMask::IN_ISDIR,
         _ => WatchMask::empty(),
     }
 }
 
-/// `event` happened to `inode`, whatever name it was reached by.
-pub fn inode(inode: &dyn Inode, event: WatchMask) {
-    if wanted(event) && hears(inode, event) {
-        tell(inode.identity(), event, 0, &[], false);
+/// Something that happened to a file, and who may hear of it.
+pub struct Happened<'a> {
+    /// The file, if the watches on it are to hear.
+    file: Option<&'a dyn Inode>,
+    /// The entry it happened to, if the watches on its directory are to hear.
+    entry: Option<Entry<'a>>,
+    of_directory: bool,
+    /// What the two halves of a rename share, and 0 for all else.
+    cookie: u32,
+}
+
+enum Entry<'a> {
+    Named(&'a dyn Inode, Cow<'a, [u8]>),
+    /// The one that the file was reached by.
+    Of(&'a Dentry),
+}
+
+impl<'a> Happened<'a> {
+    /// It happened to `file`, whatever name that was reached by.
+    pub fn to(file: &'a dyn Inode) -> Happened<'a> {
+        Happened {
+            file: Some(file),
+            entry: None,
+            of_directory: false,
+            cookie: 0,
+        }
+    }
+
+    /// It happened to entry `name` of the directory `dir`, such as that it
+    /// came or went.
+    pub fn in_directory(dir: &'a dyn Inode, name: impl Into<Cow<'a, [u8]>>) -> Happened<'a> {
+        Happened {
+            file: None,
+            entry: Some(Entry::Named(dir, name.into())),
+            of_directory: false,
+            cookie: 0,
+        }
+    }
+
+    /// It happened to the file of `dentry`, which was reached through it.
+    pub(crate) fn through(dentry: &'a Dentry) -> Happened<'a> {
+        Happened {
+            file: Some(&**dentry.inode()),
+            entry: Some(Entry::Of(dentry)),
+            of_directory: dentry.file_type() == FileType::Directory,
+            cookie: 0,
+        }
+    }
+
+    /// The watches on `file`, which the entry is of, are to hear too.
+    pub fn and_to(self, file: Option<&'a dyn Inode>) -> Happened<'a> {
+        Happened { file, ..self }
+    }
+
+    /// Says whether the file is a directory: it is none unless this does.
+    pub fn of_directory(self, of_directory: bool) -> Happened<'a> {
+        Happened {
+            of_directory,
+            ..self
+        }
+    }
+
+    pub(crate) fn with_cookie(self, cookie: u32) -> Happened<'a> {
+        Happened { cookie, ..self }
     }
 }
 
-/// `event` happened to entry `name` of the directory `dir`, such as that it
-/// came or went. `event` has `IN_ISDIR` if the entry is a directory.
-pub fn entry(dir: &dyn Inode, event: WatchMask, name: &[u8]) {
-    if wanted(event & !WatchMask::IN_ISDIR) && hears(dir, event) {
-        tell(dir.identity(), event, 0, name, false);
+/// Tells the watches of `event`, which `happened` says more of: those on the
+/// directory first. Where nobody watches, it is not asked.
+#[inline]
+pub fn tell<'a>(event: WatchMask, happened: impl FnOnce() -> Happened<'a>) {
+    if wanted(event) {
+        pass_on(event, happened());
     }
 }
 
-/// Tells the watches on an inode that [`hears`] what happened.
-#[cold]
-pub(crate) fn tell(identity: Identity, mask: WatchMask, cookie: u32, name: &[u8], unlinked: bool) {
-    let telling = Telling {
-        mask,
-        cookie,
-        name,
-        unlinked,
+/// [`tell`] once somebody watches something.
+#[inline(never)]
+fn pass_on(event: WatchMask, happened: Happened<'_>) {
+    let mask = match happened.of_directory {
+        true => event | WatchMask::IN_ISDIR,
+        false => event,
     };
-    with(|registry, after| registry.tell(identity, &telling, after));
+    let named = match happened.entry {
+        Some(Entry::Named(dir, name)) if hears(dir, event) => Some((dir.identity(), name, false)),
+        Some(Entry::Of(dentry)) => dentry
+            .heard_as(event)
+            .map(|(dir, name)| (dir, name.into(), dentry.is_unlinked())),
+        _ => None,
+    };
+    let file = happened.file.filter(|file| hears(*file, event));
+    let file = file.map(|file| file.identity());
+    if named.is_none() && file.is_none() {
+        return;
+    }
+    with(|registry, after| {
+        if let Some((dir, name, unlinked)) = &named {
+            let telling = Telling {
+                mask,
+                cookie: happened.cookie,
+                name,
+                unlinked: *unlinked,
+            };
+            registry.tell(*dir, &telling, after);
+        }
+        if let Some(file) = file {
+            let telling = Telling {
+                mask,
+                cookie: 0,
+                name: &[],
+                unlinked: false,
+            };
+            registry.tell(file, &telling, after);
+        }
+    });
 }
 
 /// The cookie of a rename.

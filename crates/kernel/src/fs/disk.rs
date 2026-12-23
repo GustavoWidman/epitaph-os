@@ -4,7 +4,11 @@ use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::fmt::Write;
 
 use abi::{Errno, WatchMask};
-use vfs::{tmpfs::Tmpfs, FileSystem, Inode, NodeKind, Result};
+use vfs::{
+    notify::{self, Happened},
+    tmpfs::Tmpfs,
+    FileSystem, Inode, NodeKind, Result,
+};
 
 use super::{make, root::Volume, DEVFS};
 use crate::block::BlockDevice;
@@ -125,7 +129,9 @@ impl Links {
                 false => Err(Errno::ENOENT),
             };
             if vfs::directories::unlink(fs, &dir, name.as_bytes(), is_own).is_ok() {
-                vfs::notify::entry(&*dir, WatchMask::IN_DELETE, name.as_bytes());
+                notify::tell(WatchMask::IN_DELETE, || {
+                    Happened::in_directory(&*dir, name.as_bytes())
+                });
             }
         }
     }

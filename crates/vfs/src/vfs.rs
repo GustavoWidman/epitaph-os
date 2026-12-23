@@ -16,7 +16,7 @@ use crate::flags::settle_names;
 use crate::inode::same_inode;
 use crate::mount::{cover, Mount, MountFlags, Mounted};
 use crate::mount_ns::{MountNs, NewMount};
-use crate::notify;
+use crate::notify::{self, Happened};
 use crate::path::Path;
 use crate::walk::{Last, Parent, Role, Start, Walk};
 use crate::{
@@ -740,10 +740,6 @@ impl Vfs {
             _ => {}
         }
         let node = new_node(caller, dir, kind, perm)?;
-        let is_dir = match kind {
-            NodeKind::Directory => WatchMask::IN_ISDIR,
-            _ => WatchMask::empty(),
-        };
         let changing = dir.start_change()?;
         // Nobody moves the file before it has its dentry.
         let entries = dir.dentry.keep_entries()?;
@@ -756,7 +752,10 @@ impl Vfs {
             },
         };
         let dentry = dir.dentry.instantiate(name, inode);
-        notify::entry(&**dir.inode(), WatchMask::IN_CREATE | is_dir, name);
+        notify::tell(WatchMask::IN_CREATE, || {
+            Happened::in_directory(&**dir.inode(), name)
+                .of_directory(matches!(kind, NodeKind::Directory))
+        });
         drop(entries);
         drop(changing);
         settle_names(&[dir])?;
@@ -924,8 +923,10 @@ impl Vfs {
         takes_names(dir)?;
         dir.inode().link(name, old.inode())?;
         dir.dentry.instantiate(name, old.inode().clone());
-        notify::inode(&**old.inode(), WatchMask::IN_ATTRIB);
-        notify::entry(&**dir.inode(), WatchMask::IN_CREATE, name);
+        notify::tell(WatchMask::IN_ATTRIB, || Happened::to(&**old.inode()));
+        notify::tell(WatchMask::IN_CREATE, || {
+            Happened::in_directory(&**dir.inode(), name)
+        });
         Ok(())
     }
 
@@ -978,16 +979,17 @@ impl Vfs {
                     parent.dir.inode().rmdir(&name)?;
                 } else {
                     parent.dir.inode().unlink(&name)?;
-                    notify::inode(&**gone, WatchMask::IN_ATTRIB);
+                    notify::tell(WatchMask::IN_ATTRIB, || Happened::to(&**gone));
                 }
                 parent.dir.dentry.detach(&child.dentry);
             }
             let covered = child.dentry.may_be_mountpoint().then(|| child.clone());
-            let event = WatchMask::IN_DELETE | notify::kind(child.file_type());
             // The watches on a file nobody has open end before the
             // directory's hear that its name is gone.
             drop(child);
-            notify::entry(&**parent.dir.inode(), event, &name);
+            notify::tell(WatchMask::IN_DELETE, || {
+                Happened::in_directory(&**parent.dir.inode(), &name[..]).of_directory(remove_dir)
+            });
             Ok(covered)
         })?;
         // The last mount of another filesystem may take long to go, and a
@@ -1295,19 +1297,19 @@ fn tell_move(moved: &Path, from: (&Path, &[u8]), to: (&Path, &[u8]), replaced: O
     let moves = WatchMask::IN_MOVED_FROM | WatchMask::IN_MOVED_TO;
     if notify::wanted(moves) {
         let cookie = notify::cookie();
-        let kind = notify::kind(moved.file_type());
         for ((dir, name), event) in [
             (from, WatchMask::IN_MOVED_FROM),
             (to, WatchMask::IN_MOVED_TO),
         ] {
-            let dir = &**dir.inode();
-            if notify::hears(dir, event) {
-                notify::tell(dir.identity(), event | kind, cookie, name, false);
-            }
+            notify::tell(event, || {
+                Happened::in_directory(&**dir.inode(), name)
+                    .of_directory(moved.is_dir())
+                    .with_cookie(cookie)
+            });
         }
     }
     if let Some(replaced) = replaced {
         replaced.dentry.tell_itself(WatchMask::IN_ATTRIB);
     }
-    notify::inode(&**moved.inode(), WatchMask::IN_MOVE_SELF);
+    notify::tell(WatchMask::IN_MOVE_SELF, || Happened::to(&**moved.inode()));
 }

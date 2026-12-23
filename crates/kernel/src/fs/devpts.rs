@@ -16,8 +16,9 @@ use core::{
 
 use abi::{Errno, WatchMask};
 use vfs::{
-    notify, Cred, Dev, DirEntry, FileSystem, FileType, Inode, Metadata, NameLock, NewNode,
-    NodeKind, Path, RenameMode, Result, SetAttr, Tag,
+    notify::{self, Happened},
+    Cred, Dev, DirEntry, FileSystem, FileType, Inode, Metadata, NameLock, NewNode, NodeKind, Path,
+    RenameMode, Result, SetAttr, Tag,
 };
 
 use super::{attributes::Attributes, vfs};
@@ -190,7 +191,9 @@ impl DevPts {
     /// Tells the watches on the directory that terminal `number` came or
     /// went.
     fn tell(&self, event: WatchMask, number: u32) {
-        notify::entry(&*self.root, event, format!("{number}").as_bytes());
+        notify::tell(event, || {
+            Happened::in_directory(&*self.root, format!("{number}").into_bytes())
+        });
     }
 }
 

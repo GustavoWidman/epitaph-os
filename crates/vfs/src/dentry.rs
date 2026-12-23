@@ -31,7 +31,7 @@ use spin::Mutex;
 
 use crate::inode::{same_inode, same_object};
 use crate::names;
-use crate::notify;
+use crate::notify::{self, Happened, Identity};
 use crate::{FileType, Inode, Result, SleepyGuard, SleepyMutex};
 
 pub(crate) struct Dentry {
@@ -333,30 +333,23 @@ impl Dentry {
     /// happened to it through this name.
     #[inline]
     pub(crate) fn tell(&self, event: WatchMask) {
-        if notify::wanted(event) {
-            self.tell_directory(event);
-            self.tell_itself(event);
-        }
-    }
-
-    /// [`Dentry::tell`] for the watches on the directory alone.
-    fn tell_directory(&self, event: WatchMask) {
-        let named = {
-            let link = self.link.lock();
-            let directory = link.parent.as_ref().map(|parent| &*parent.inode);
-            directory
-                .filter(|directory| notify::hears(*directory, event))
-                .map(|directory| (directory.identity(), link.name.clone()))
-        };
-        if let Some((directory, name)) = named {
-            let event = event | notify::kind(self.file_type);
-            notify::tell(directory, event, 0, &name, self.is_unlinked());
-        }
+        notify::tell(event, || Happened::through(self));
     }
 
     /// [`Dentry::tell`] for the watches on the file alone.
+    #[inline]
     pub(crate) fn tell_itself(&self, event: WatchMask) {
-        notify::inode(&*self.inode, event | notify::kind(self.file_type));
+        notify::tell(event, || {
+            Happened::to(&*self.inode).of_directory(self.file_type == FileType::Directory)
+        });
+    }
+
+    /// The directory of the file and its name there, if a watch on the
+    /// directory may want `event`.
+    pub(crate) fn heard_as(&self, event: WatchMask) -> Option<(Identity, Vec<u8>)> {
+        let link = self.link.lock();
+        let directory = &*link.parent.as_ref()?.inode;
+        notify::hears(directory, event).then(|| (directory.identity(), link.name.clone()))
     }
 
     /// Takes `child` out of where walks find it, while its entry is being

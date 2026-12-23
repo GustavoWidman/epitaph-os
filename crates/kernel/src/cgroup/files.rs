@@ -18,9 +18,10 @@ use cgroup::{Controllers, File, Id, ROOT};
 use cred::Cred;
 use spin::Once;
 use vfs::{
-    notify, Dev, DirEntry, FileOps, FileSystem, FileType, FsStats, Handle, Inode, Metadata,
-    NameLock, NewNode, NodeKind, OpenFile, Path, PollEvents, PollHead, RenameMode, Result, SetAttr,
-    Tag, Watcher, Xattrs, PAGE_SIZE,
+    notify::{self, Happened},
+    Dev, DirEntry, FileOps, FileSystem, FileType, FsStats, Handle, Inode, Metadata, NameLock,
+    NewNode, NodeKind, OpenFile, Path, PollEvents, PollHead, RenameMode, Result, SetAttr, Tag,
+    Watcher, Xattrs, PAGE_SIZE,
 };
 
 use super::{
@@ -351,10 +352,10 @@ impl Dir {
             node.changes.fetch_add(1, Ordering::Release);
             node.head.notify(PollEvents::PRI | PollEvents::ERR);
         }
-        notify::entry(self, WatchMask::IN_MODIFY, file.name().as_bytes());
-        if let Some(node) = &node {
-            notify::inode(&**node, WatchMask::IN_MODIFY);
-        }
+        notify::tell(WatchMask::IN_MODIFY, || {
+            let node = node.as_ref().map(|node| &**node as &dyn Inode);
+            Happened::in_directory(self, file.name().as_bytes()).and_to(node)
+        });
     }
 }
 
