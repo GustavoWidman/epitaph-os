@@ -30,51 +30,134 @@ pub fn crc32c(crc: u32, data: &[u8]) -> u32 {
     by_tables(crc, data)
 }
 
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "crc")]
+/// How many bytes each of three parts has that are worked through at once.
+/// The instruction takes three cycles on most CPUs, and another can begin in
+/// each. A block of 4 KiB has four times three parts of this size and eight
+/// words more. Parts of a third of a block are read from places so far apart
+/// that some CPUs do not fetch them ahead, and lose more than they gain.
+const PART: usize = 336;
+
+/// # Safety
+///
+/// The CPU must have the instructions.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "crc"))]
 unsafe fn by_instructions(mut crc: u32, data: &[u8]) -> u32 {
-    use core::arch::aarch64::{__crc32cb, __crc32cd};
-    let (words, rest) = data.as_chunks::<8>();
+    let (threes, rest) = data.as_chunks::<{ 3 * PART }>();
+    for three in threes {
+        let (first, others) = three.split_at(PART);
+        let (second, third) = others.split_at(PART);
+        let words = |part| <[u8]>::as_chunks::<8>(part).0.iter();
+        let (mut a, mut b, mut c) = (crc, 0, 0);
+        for ((x, y), z) in words(first).zip(words(second)).zip(words(third)) {
+            // SAFETY: the caller promised that the CPU has them.
+            unsafe {
+                a = add_word(a, u64::from_le_bytes(*x));
+                b = add_word(b, u64::from_le_bytes(*y));
+                c = add_word(c, u64::from_le_bytes(*z));
+            }
+        }
+        crc = pass_part(pass_part(a) ^ b) ^ c;
+    }
+    let (words, rest) = rest.as_chunks::<8>();
     for word in words {
-        crc = __crc32cd(crc, u64::from_le_bytes(*word));
+        // SAFETY: as above.
+        crc = unsafe { add_word(crc, u64::from_le_bytes(*word)) };
     }
     for &byte in rest {
-        crc = __crc32cb(crc, byte);
+        // SAFETY: as above.
+        crc = unsafe { add_byte(crc, byte) };
     }
     crc
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+#[target_feature(enable = "crc")]
+unsafe fn add_word(crc: u32, word: u64) -> u32 {
+    core::arch::aarch64::__crc32cd(crc, word)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+#[target_feature(enable = "crc")]
+unsafe fn add_byte(crc: u32, byte: u8) -> u32 {
+    core::arch::aarch64::__crc32cb(crc, byte)
 }
 
 /// Written as assembly rather than with SSE 4.2 enabled, which would let
 /// the compiler use the vector registers that the kernel leaves alone.
 #[cfg(target_arch = "x86_64")]
-unsafe fn by_instructions(crc: u32, data: &[u8]) -> u32 {
-    use core::arch::asm;
-    let (words, rest) = data.as_chunks::<8>();
+#[inline(always)]
+unsafe fn add_word(crc: u32, word: u64) -> u32 {
     let mut wide = u64::from(crc);
-    for word in words {
-        // SAFETY: the caller promised SSE 4.2; `crc32` changes only `wide`.
-        unsafe {
-            asm!(
-                "crc32 {crc}, {word}",
-                crc = inout(reg) wide,
-                word = in(reg) u64::from_le_bytes(*word),
-                options(pure, nomem, nostack, preserves_flags),
-            );
-        }
+    // SAFETY: the caller promised SSE 4.2; `crc32` changes only `wide`.
+    unsafe {
+        core::arch::asm!(
+            "crc32 {crc}, {word}",
+            crc = inout(reg) wide,
+            word = in(reg) word,
+            options(pure, nomem, nostack, preserves_flags),
+        );
     }
-    let mut crc = wide as u32;
-    for &byte in rest {
-        // SAFETY: as above.
-        unsafe {
-            asm!(
-                "crc32 {crc:e}, {byte}",
-                crc = inout(reg) crc,
-                byte = in(reg_byte) byte,
-                options(pure, nomem, nostack, preserves_flags),
-            );
-        }
+    wide as u32
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn add_byte(mut crc: u32, byte: u8) -> u32 {
+    // SAFETY: as for a word.
+    unsafe {
+        core::arch::asm!(
+            "crc32 {crc:e}, {byte}",
+            crc = inout(reg) crc,
+            byte = in(reg_byte) byte,
+            options(pure, nomem, nostack, preserves_flags),
+        );
     }
     crc
+}
+
+/// Continues `crc` over [`PART`] zero bytes. The CRC of a text is that of its
+/// first part, continued so over the length of the rest, XORed with that of
+/// the rest from zero on.
+fn pass_part(crc: u32) -> u32 {
+    let bytes = crc.to_le_bytes();
+    PASSED[0][bytes[0] as usize]
+        ^ PASSED[1][bytes[1] as usize]
+        ^ PASSED[2][bytes[2] as usize]
+        ^ PASSED[3][bytes[3] as usize]
+}
+
+/// What [`pass_part`] makes of each value of each byte of a CRC. As it is
+/// linear, that of a whole one is their XOR.
+static PASSED: [[u32; 256]; 4] = passed_tables();
+
+const fn passed_tables() -> [[u32; 256]; 4] {
+    let step = crc32c_tables()[0];
+    let mut tables = [[0u32; 256]; 4];
+    let mut k = 0;
+    while k < 4 {
+        let mut bit = 0;
+        while bit < 8 {
+            let mut crc = 1u32 << (8 * k + bit);
+            let mut passed = 0;
+            while passed < PART {
+                crc = step[(crc & 0xff) as usize] ^ (crc >> 8);
+                passed += 1;
+            }
+            // The values with this bit as their highest.
+            let low = 1 << bit;
+            let mut rest = 0;
+            while rest < low {
+                tables[k][low + rest] = tables[k][rest] ^ crc;
+                rest += 1;
+            }
+            bit += 1;
+        }
+        k += 1;
+    }
+    tables
 }
 
 /// Slicing by eight: one look-up in each of eight tables for every eight
@@ -170,17 +253,19 @@ mod tests {
     }
 
     /// The instructions agree with the tables on every length and alignment
-    /// up to a few words, and on whole blocks.
+    /// up to a few words, around the size of three parts and on whole blocks.
     #[test]
     fn instructions_match_the_tables() {
         if !has_instructions() {
             return;
         }
-        let data: Vec<u8> = (0..4200u32)
+        let data: Vec<u8> = (0..16_400u32)
             .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
             .collect();
         for start in 0..9 {
-            for len in (0..80).chain([4096, 4096 + 7]) {
+            let around = 3 * PART - 9..3 * PART + 9;
+            let blocks = [4096, 4096 + 7, 6 * PART, 16 << 10];
+            for len in (0..80).chain(around).chain(blocks) {
                 let part = &data[start..start + len];
                 for seed in [0, !0, 0x1234_5678] {
                     // SAFETY: the CPU has them.
