@@ -9,7 +9,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
-    frame::{self, MAX_ORDER},
+    frame::{self, Purpose, MAX_ORDER},
     paging::{self, kernel_root, PageFlags},
     tlb::{Batch, Scope},
     PhysAddr, VirtAddr, PAGE_SIZE, SCATTERED_END, SCATTERED_START,
@@ -37,9 +37,10 @@ pub(super) fn contains(address: u64) -> bool {
     (SCATTERED_START..SCATTERED_END).contains(&address)
 }
 
-/// A buffer of `pages` pages, at most [`MAX_PAGES`]. Reclaims for a frame,
-/// so the caller must not hold the heap.
-pub(super) fn alloc(pages: usize) -> Option<VirtAddr> {
+/// A buffer of `pages` pages, at most [`MAX_PAGES`], unless only those are
+/// left that are not for `purpose`. Reclaims for a frame, so the caller must
+/// not hold the heap.
+pub(super) fn alloc(pages: usize, purpose: Purpose) -> Option<VirtAddr> {
     if kernel_root().as_u64() == 0 {
         return None;
     }
@@ -47,7 +48,7 @@ pub(super) fn alloc(pages: usize) -> Option<VirtAddr> {
     let mut first = None;
     for mapped in 0..pages {
         let page = page_of(start, mapped);
-        let frame = frame::alloc_frames(0).filter(|&frame| {
+        let frame = frame::alloc_frame(purpose).filter(|&frame| {
             paging::map(kernel_root(), page, frame, PageFlags::WRITE)
                 .inspect_err(|_| frame::free_frames(frame, 0))
                 .is_ok()

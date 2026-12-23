@@ -21,6 +21,7 @@ use crate::mm::user::AddressSpace;
 use crate::{
     cgroup::memory,
     mm::{
+        asked,
         user::{Access, Fault},
         VirtAddr, PAGE_SIZE, USER_END,
     },
@@ -229,11 +230,10 @@ fn whole(copied: usize, len: usize) -> Result<(), Errno> {
     }
 }
 
-/// `len` bytes from user memory at `src`, in a buffer the copy fills
-/// without zeroing it first.
+/// `len` bytes from user memory at `src`, in a buffer of [`asked`] memory that
+/// the copy fills without zeroing it first.
 pub fn read_vec(src: u64, len: usize) -> Result<Vec<u8>, Errno> {
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(len).map_err(|_| Errno::ENOMEM)?;
+    let mut bytes = asked::room::<u8>(len)?;
     let spare = unsafe { slice::from_raw_parts_mut(bytes.as_mut_ptr(), len) };
     copy_from_user(src, spare)?;
     unsafe { bytes.set_len(len) };
@@ -340,7 +340,7 @@ pub fn read_c_string(src: u64, max: usize) -> Result<Vec<u8>, Errno> {
             .min(page.len())
             .min(len - string.len());
         copy_from_user(at, &mut page[..chunk])?;
-        string.try_reserve(chunk).map_err(|_| Errno::ENOMEM)?;
+        asked::grow(&mut string, chunk)?;
         if let Some(end) = string_end(&page[..chunk]) {
             string.extend_from_slice(&page[..end]);
             return Ok(string);

@@ -7,11 +7,12 @@ use alloc::{
 };
 use core::{alloc::Layout, hint::black_box};
 
+use abi::Errno;
 use vfs::Page;
 
 use super::{check, memory::Memory, storage::short_of_memory, Test, TestResult};
 use crate::mm::{
-    self,
+    self, asked,
     frame::{self, FrameState, Purpose},
     paging::{self, PageFlags},
     stack::{KernelStack, LARGE_STACK_PAGES},
@@ -25,6 +26,7 @@ pub(super) const TESTS: &[Test] = &[
     ("frame_blocks", frame_blocks),
     ("scattered_buffers", scattered_buffers),
     ("largest_buffers", largest_buffers),
+    ("asked_memory", asked_memory),
     ("pages_in_rows", pages_in_rows),
     ("map_round_trip", map_round_trip),
     ("returns_memory", returns_memory),
@@ -336,6 +338,37 @@ fn scattered_buffers() -> TestResult {
     result?;
     let buffer = vec![1u8; LEN];
     check(!mm::is_scattered(&buffer), "a block is free, and not used")
+}
+
+/// With only those pages left that are for the kernel alone, it gets a buffer
+/// of more than a page for itself but none at a program's size, which gets one
+/// of a page.
+fn asked_memory() -> TestResult {
+    const LEN: usize = 3 * PAGE_SIZE - 100;
+    let (refused, page, own) = short_of_memory(|| {
+        let refused = asked::room::<u8>(LEN).err();
+        let page = asked::filled(7u8, PAGE_SIZE).map(|page| page.len());
+        (refused, page, Vec::<u8>::new().try_reserve_exact(LEN))
+    })?;
+    check(
+        refused == Some(Errno::ENOMEM),
+        "the last pages went to a program",
+    )?;
+    check(page == Ok(PAGE_SIZE), "a page at a program's size")?;
+    check(own.is_ok(), "the kernel did not get its last pages")?;
+
+    let buffer = asked::filled(7u8, LEN).map_err(|_| "no memory for a buffer")?;
+    check(
+        buffer.len() == LEN && buffer.iter().all(|&byte| byte == 7),
+        "a filled buffer",
+    )?;
+    let mut list = asked::list(5000, 0u64..).map_err(|_| "no memory for a list")?;
+    check(list.capacity() == 5000, "the room of a list")?;
+    asked::grow(&mut list, 1).map_err(|_| "no memory for more")?;
+    check(
+        list.capacity() == 10000 && list.iter().copied().eq(0..5000),
+        "a list that grew",
+    )
 }
 
 fn use_scattered_buffers(len: usize) -> TestResult {
