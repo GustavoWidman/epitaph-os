@@ -163,6 +163,19 @@ pub trait User {
     /// `frame` may have the registers before that shows.
     fn pop_signal_frame(frame: &mut Self::TrapFrame) -> Result<SignalReturn, Errno>;
 
+    /// The page past the end of a program's addresses that it may still jump
+    /// into for a few calls, `[vsyscall]`.
+    fn vsyscall_page() -> Option<u64> {
+        None
+    }
+
+    /// Whether the fault of the program at `frame`, which jumped to `address`
+    /// past the end of its own, was such a call. The call is made then, or a
+    /// signal says what is wrong with it.
+    fn enter_vsyscall(_frame: &mut Self::TrapFrame, _address: u64) -> bool {
+        false
+    }
+
     /// Restores `frame` and drops to user mode, with this stack empty above
     /// the frame.
     ///

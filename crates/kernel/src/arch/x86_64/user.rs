@@ -20,6 +20,7 @@ use ptrace::{
 use crate::{
     arch::{contract::user, BranchGuesses, SignalDelivery, SignalReturn, StoreBypass},
     mm::USER_END,
+    syscall::vsyscall,
 };
 
 const IA32_STAR: u32 = 0xc000_0081;
@@ -336,6 +337,14 @@ impl user::User for X86_64 {
 
     fn pop_signal_frame(frame: &mut TrapFrame) -> Result<SignalReturn, Errno> {
         super::signal::pop(frame)
+    }
+
+    fn vsyscall_page() -> Option<u64> {
+        vsyscall::page()
+    }
+
+    fn enter_vsyscall(frame: &mut TrapFrame, address: u64) -> bool {
+        vsyscall::jumped(frame, address)
     }
 
     unsafe fn enter_user(frame: *const TrapFrame) -> ! {

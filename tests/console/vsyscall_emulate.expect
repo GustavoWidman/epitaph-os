@@ -1,0 +1,11 @@
+# `vsyscall=emulate` leaves the page as it is without that, and the log says
+# so. A program that asks there for the time gets it.
+boot default
+kernel epitaph
+arch x86_64
+options vsyscall=emulate
+expect # $
+send dmesg | grep -c "vsyscall=emulate is"; grep vsyscall /proc/self/maps
+expect ^1$\n^ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0 +\[vsyscall\]$
+send echo f0VMRgIBAQAAAAAAAAAAAAIAPgABAAAAeABAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAEAAOAABAAAAAAAAAAEAAAAFAAAAAAAAAAAAAAAAAEAAAAAAAAAAQAAAAAAAjAAAAAAAAACMAAAAAAAAAAAQAAAAAAAAMf9Ix8AABGD//9C4PAAAADH/DwU= | base64 -d > /tmp/time; chmod +x /tmp/time; /tmp/time; echo "ended: $?"
+expect ^ended: 0$

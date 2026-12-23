@@ -1,0 +1,10 @@
+# With `vsyscall=none` programs have no page to jump into for the time: one
+# that asks there for it ends with SIGSEGV, and maps do not have it.
+boot default
+arch x86_64
+options vsyscall=none
+expect # $
+send grep -c vsyscall /proc/self/maps
+expect ^0$
+send echo f0VMRgIBAQAAAAAAAAAAAAIAPgABAAAAeABAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAEAAOAABAAAAAAAAAAEAAAAFAAAAAAAAAAAAAAAAAEAAAAAAAAAAQAAAAAAAjAAAAAAAAACMAAAAAAAAAAAQAAAAAAAAMf9Ix8AABGD//9C4PAAAADH/DwU= | base64 -d > /tmp/time; chmod +x /tmp/time; /tmp/time; echo "ended: $?"
+expect ^ended: 139$

@@ -11,6 +11,7 @@ use super::{
     text::{Lines, LINE, USAGE},
 };
 use crate::{
+    arch::{CurrentArch, User},
     fs::text::Place,
     mm::{
         user::{AddressSpace, Backing, Protection, Resident, Sharing, Traits, Usage, Vma, VmaName},
@@ -204,33 +205,59 @@ pub(super) fn piece(
     detailed: bool,
     root: &vfs::Path,
 ) -> Result<Option<(Vec<u8>, Place)>, Errno> {
-    mapping_after(mm, VirtAddr::new(at), |space, vma| {
+    let piece = mapping_after(mm, VirtAddr::new(at), |space, vma| {
         let mut out = line(vma, root);
         if detailed {
-            write_details(&mut out, space, vma);
+            write_details(&mut out, vma.pages(), &space.usage(vma), &flags(vma));
         }
         Ok((out.into_bytes()?, Place::from(vma.end.as_u64())))
-    })
-    .transpose()
+    });
+    match piece {
+        Some(piece) => piece.map(Some),
+        None => vsyscall_piece(mm, at, detailed),
+    }
 }
 
-/// What `smaps` says about a mapping after its line.
-fn write_details(out: &mut Lines, space: &AddressSpace, vma: &Vma) {
+/// The page that a program may jump into past the end of its addresses, which
+/// is no mapping of any program and comes after them all.
+fn vsyscall_piece(mm: &Mm, at: u64, detailed: bool) -> Result<Option<(Vec<u8>, Place)>, Errno> {
+    let Some(start) = CurrentArch::vsyscall_page().filter(|&page| at <= page) else {
+        return Ok(None);
+    };
+    if mm.with(|space| space.layout().has_translator) {
+        return Ok(None);
+    }
+    let end = start + PAGE_SIZE as u64;
+    let mut out = Lines::default();
+    let _ = write!(out, "{start:08x}-{end:08x} --xp 00000000 00:00 0");
+    let _ = writeln!(
+        out,
+        "{:1$}[vsyscall]",
+        "",
+        73usize.saturating_sub(out.len())
+    );
+    if detailed {
+        write_details(&mut out, 1, &Usage::default(), " ex");
+    }
+    Ok(Some((out.into_bytes()?, Place::from(end))))
+}
+
+/// What `smaps` says after its line about a mapping of so many `pages`.
+fn write_details(out: &mut Lines, pages: u64, usage: &Usage, flags: &str) {
     let page = PAGE_SIZE / 1024;
     let _ = write!(
         out,
         "Size:           {:8} kB\n\
          KernelPageSize: {page:8} kB\n\
          MMUPageSize:    {page:8} kB\n",
-        kib(vma.pages()),
+        kib(pages),
     );
-    write_usage(out, &space.usage(vma), false);
+    write_usage(out, usage, false);
     let _ = write!(
         out,
         "THPeligible:    {:8}\n\
-         VmFlags:{} \n",
+         VmFlags:{flags} \n",
         0,
-        flags(vma),
     );
 }
 
