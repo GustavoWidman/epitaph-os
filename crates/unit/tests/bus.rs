@@ -797,6 +797,23 @@ fn every_unit_needs_a_reload_once_a_call_changed_unit_files() {
 }
 
 #[test]
+fn a_mount_that_only_the_table_knows_of_needs_no_reload() {
+    let mut world = World::new(&[]);
+    let mounted = unit::mount_table::Mounted {
+        place: "/run/made".into(),
+        what: "none".into(),
+        kind: "tmpfs".into(),
+        options: "rw".into(),
+    };
+    world.event(unit::manager::Event::Mounts(unit::mount_table::Changes {
+        came: vec![mounted],
+        ..Default::default()
+    }));
+    let mount = unit(&world, "run-made.mount", "Unit");
+    assert_eq!(mount["NeedDaemonReload"], Bool(false));
+}
+
+#[test]
 fn a_socket_the_manager_provides_has_an_empty_list_of_addresses() {
     let mut world = World::new(&[]);
     let loader = world.tree.loader().providing(&["own.socket"]);
