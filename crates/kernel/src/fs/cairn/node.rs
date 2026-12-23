@@ -876,11 +876,27 @@ impl Inode for Node {
         }))
     }
 
-    /// Writes through the cache, as the volume needs a checksum of what it
-    /// writes, and hands it to the volume before this returns.
+    /// Hands whole pages to the volume before this returns, as one change each
+    /// up to an extent. What does not start and end on a page goes through the
+    /// cache, as the volume needs a checksum of whole ones.
     fn write_direct(&self, at: WriteAt, buf: &[u8]) -> vfs::Result<(usize, u64)> {
         if !sched::may_wait() {
             return Err(Errno::EAGAIN);
+        }
+        let is_whole = |offset: u64| {
+            offset.is_multiple_of(PAGE) && buf.len().is_multiple_of(PAGE_SIZE) && !buf.is_empty()
+        };
+        if matches!(at, WriteAt::End) || matches!(at, WriteAt::Offset(offset) if is_whole(offset)) {
+            self.changeable()?;
+            let _io = self.io.write();
+            let offset = match at {
+                WriteAt::Offset(offset) => offset,
+                WriteAt::End => self.size(),
+            };
+            if is_whole(offset) {
+                let written = self.write_through(offset, buf)?;
+                return Ok((written, offset + written as u64));
+            }
         }
         let written = self.write_at(at, buf)?;
         self.write_back()?;

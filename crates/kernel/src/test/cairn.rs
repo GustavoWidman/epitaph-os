@@ -1,7 +1,7 @@
 //! Cairn mounted from a disk in memory that can lose power, fail and go
 //! bad. What the kernel wrote is read back with the crate alone.
 
-use alloc::{collections::BTreeMap, format, sync::Arc, vec, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, format, sync::Arc, vec, vec::Vec};
 use core::{
     ops::Range,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -76,6 +76,10 @@ pub(super) const TESTS: &[Test] = &[
     ("bad_superblock", bad_superblock),
     ("damage_stops_writers", damage_stops_writers),
     ("direct_alignment", direct_alignment),
+    ("units_at_every_cut", units_at_every_cut),
+    ("units_in_a_full_volume", units_in_a_full_volume),
+    ("units_beside_others", units_beside_others),
+    ("direct_beside_a_read", direct_beside_a_read),
     ("short_of_memory", cairn_short_of_memory),
 ];
 
@@ -192,6 +196,49 @@ struct Fragile {
     clashed: AtomicBool,
     /// How many discards have waited.
     waited: AtomicUsize,
+    /// What a power cut could have left at each request, while it is asked
+    /// for.
+    cuts: IrqSpinLock<Option<Cuts>>,
+}
+
+/// The disk after power cuts.
+#[derive(Default)]
+struct Cuts {
+    images: Vec<Sectors>,
+    /// The writes since the last flush, of which any may be on the disk.
+    loose: Vec<(u64, Vec<u8>)>,
+    seed: u32,
+}
+
+impl Cuts {
+    /// Adds what the disk may have if the power goes right after the write of
+    /// `data`: all that was written, all but a part of this write, and some
+    /// of the writes since the last flush.
+    fn add(&mut self, durable: &Sectors, sector: u64, data: Vec<u8>) {
+        let mut random = || {
+            self.seed = self
+                .seed
+                .wrapping_mul(1_664_525)
+                .wrapping_add(1_013_904_223);
+            (self.seed >> 8) as usize
+        };
+        let mut before = durable.clone();
+        for (at, data) in &self.loose {
+            before.put(*at, data);
+        }
+        let part = random() % (data.len() / SECTOR_SIZE as usize) * SECTOR_SIZE as usize;
+        before.put(sector, &data[..part]);
+        let mut all = before.clone();
+        all.put(sector, &data);
+        self.loose.push((sector, data));
+        let mut some = durable.clone();
+        for (at, data) in &self.loose {
+            if random() % 2 == 0 {
+                some.put(*at, data);
+            }
+        }
+        self.images.extend([before, all, some]);
+    }
 }
 
 impl Driver for Fragile {
@@ -270,6 +317,9 @@ impl Fragile {
         if request.op == Op::Flush {
             let written = self.written.lock().clone();
             *self.durable.lock() = written;
+            if let Some(cuts) = &mut *self.cuts.lock() {
+                cuts.loose.clear();
+            }
             return;
         }
         if request.op == Op::Discard {
@@ -297,10 +347,35 @@ impl Fragile {
             }
             at += u64::from(segment.len) / SECTOR_SIZE;
         }
+        let mut cuts = self.cuts.lock();
+        if let (Op::Write, Some(cuts)) = (request.op, &mut *cuts) {
+            let mut data = vec![0; (request.sectors * SECTOR_SIZE) as usize];
+            written.get(request.sector, &mut data);
+            cuts.add(&self.durable.lock(), request.sector, data);
+        }
+    }
+
+    /// What `f` comes to, and what a power cut could have left at each
+    /// request that the disk got meanwhile.
+    fn cut<T>(&self, f: impl FnOnce() -> T) -> (T, Vec<Sectors>) {
+        *self.cuts.lock() = Some(Cuts::default());
+        let result = f();
+        let cuts = self.cuts.lock().take();
+        (result, cuts.map_or_else(Vec::new, |cuts| cuts.images))
     }
 }
 
 fn device_of(sectors: Sectors, discards: bool) -> (Arc<BlockDevice>, Arc<Fragile>) {
+    device_within(sectors, discards, None)
+}
+
+/// A device that takes at most `most` sectors in a request, if there is a
+/// limit.
+fn device_within(
+    sectors: Sectors,
+    discards: bool,
+    most: Option<u64>,
+) -> (Arc<BlockDevice>, Arc<Fragile>) {
     let disk = Arc::new(Fragile {
         written: IrqSpinLock::new(sectors.clone()),
         durable: IrqSpinLock::new(sectors),
@@ -312,6 +387,9 @@ fn device_of(sectors: Sectors, discards: bool) -> (Arc<BlockDevice>, Arc<Fragile
         made.features.discard = discards;
         made.limits.discard_granularity = BLOCK as u32;
         made.limits.max_discard_sectors = 1024;
+        if let Some(most) = most {
+            made.limits.max_sectors = most;
+        }
     });
     (device, disk)
 }
@@ -2311,6 +2389,425 @@ fn direct_alignment() -> TestResult {
     check(
         told(&file) == (true, sector, sector) && told(&root) == (false, 0, 0),
         "statx tells no alignment of a file, or one of a directory",
+    )
+}
+
+/// The pages of the file that a unit of the next test is in, up to 16 long
+/// and in the second 64 KiB.
+const UNIT_FILE: usize = 40;
+const UNIT_AT: usize = 16;
+
+/// What the pages of a unit are before a direct write of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Before {
+    /// Blocks that the last checkpoint knows.
+    Settled,
+    /// Blocks written since.
+    New,
+    /// Each in an extent of its own.
+    Pieces,
+    Hole,
+    /// Every other page has no block.
+    HalfAHole,
+    /// Half of them were written to the page cache and wait there.
+    Dirty,
+    /// All of them do, and have no blocks.
+    DirtyHole,
+    /// The file ends where the unit starts.
+    End,
+    /// The file is an item in the tree and ends long before.
+    Item,
+}
+
+/// Makes `file`, of [`UNIT_FILE`] pages, so that its unit is as `before`
+/// says. Returns what a power cut may leave of it, then what it has.
+fn prepare(
+    fs: &Arc<cairnfs::CairnFs>,
+    file: &Arc<dyn Inode>,
+    other: &Arc<dyn Inode>,
+    before: Before,
+    pages: usize,
+) -> Result<(Vec<u8>, Vec<u8>), &'static str> {
+    let mut data = pattern(1, UNIT_FILE * PAGE_SIZE);
+    let write = |file: &Arc<dyn Inode>, page: usize, data: &[u8]| {
+        file.write_at(WriteAt::Offset((page * PAGE_SIZE) as u64), data)
+            .map_err(|_| "a write failed")
+    };
+    let unit = UNIT_AT * PAGE_SIZE..(UNIT_AT + pages) * PAGE_SIZE;
+    match before {
+        Before::End => data.truncate(unit.start),
+        Before::Item => data.truncate(100),
+        _ => {}
+    }
+    write(file, 0, &data)?;
+    fs.sync().map_err(|_| "sync failed")?;
+    if before != Before::New {
+        fs.take_checkpoint().map_err(|_| "no checkpoint")?;
+    }
+    let punch = |from: usize, count: usize| {
+        let mode = FallocFlags::FALLOC_FL_PUNCH_HOLE | FallocFlags::FALLOC_FL_KEEP_SIZE;
+        file.fallocate(mode, (from * PAGE_SIZE) as u64, (count * PAGE_SIZE) as u64)
+            .map_err(|_| "no hole was made")
+    };
+    match before {
+        Before::Hole | Before::DirtyHole => {
+            punch(UNIT_AT, pages)?;
+            data[unit.clone()].fill(0);
+        }
+        Before::HalfAHole => {
+            for page in (UNIT_AT..UNIT_AT + pages).step_by(2) {
+                punch(page, 1)?;
+                data[page * PAGE_SIZE..][..PAGE_SIZE].fill(0);
+            }
+        }
+        Before::Pieces => {
+            punch(UNIT_AT, pages)?;
+            for page in (UNIT_AT..UNIT_AT + pages).rev() {
+                write(file, page, &data[page * PAGE_SIZE..][..PAGE_SIZE])?;
+                write(other, page, &[9; PAGE_SIZE])?;
+                fs.sync().map_err(|_| "sync failed")?;
+            }
+        }
+        _ => {}
+    }
+    file.fsync(false).map_err(|_| "fsync failed")?;
+    if before != Before::New {
+        fs.take_checkpoint().map_err(|_| "no checkpoint")?;
+    }
+    let on_disk = data.clone();
+    let dirty = match before {
+        Before::Dirty => pages.div_ceil(2),
+        Before::DirtyHole => pages,
+        _ => 0,
+    };
+    for page in UNIT_AT..UNIT_AT + dirty {
+        let range = page * PAGE_SIZE..(page + 1) * PAGE_SIZE;
+        data[range.clone()].copy_from_slice(&pattern(2, PAGE_SIZE));
+        write(file, page, &data[range])?;
+    }
+    Ok((on_disk, data))
+}
+
+/// Whether no byte of `range` tells `a` from `b`, which may end before it.
+fn is_same(a: &[u8], b: &[u8], range: Range<usize>) -> bool {
+    let part = |data: &[u8]| {
+        data.get(range.start..range.end.min(data.len()))
+            .map(<[u8]>::to_vec)
+    };
+    part(a).unwrap_or_default() == part(b).unwrap_or_default()
+}
+
+/// Writes the unit with `O_DIRECT` and cuts the power at each request until a
+/// checkpoint has put the data in its place. Every time the disk has all of
+/// the write or nothing.
+fn cut_a_unit(before: Before, pages: usize, most: Option<u64>, is_short: bool) -> TestResult {
+    let (device, disk) = device_within(empty()?, true, most);
+    let fs =
+        cairnfs::mount(device, b"ram".to_vec(), false).map_err(|_| "the volume did not mount")?;
+    let root = fs.root();
+    let (db, other) = (file(&root, b"db", b"")?, file(&root, b"other", b"")?);
+    let (on_disk, old) = prepare(&fs, &db, &other, before, pages)?;
+    let unit = UNIT_AT * PAGE_SIZE..(UNIT_AT + pages) * PAGE_SIZE;
+    let mut new = old.clone();
+    new.resize(old.len().max(unit.end), 0);
+    new[unit.clone()].copy_from_slice(&pattern(3, unit.len()));
+
+    let write = || db.write_direct(WriteAt::Offset(unit.start as u64), &new[unit.clone()]);
+    // Two changes of the volume would not be in one record then.
+    fs.commit_between(true);
+    let (written, cuts) = disk.cut(|| {
+        let written = match is_short {
+            true => short_of_memory(write)?,
+            false => write(),
+        };
+        db.fsync(false).map_err(|_| "fsync failed")?;
+        let durable = disk.durable.lock().clone();
+        fs.take_checkpoint().map_err(|_| "no checkpoint")?;
+        Ok::<_, &'static str>((written, durable))
+    });
+    let (written, synced) = written?;
+    let is_written = match written {
+        Ok((len, _)) if len == unit.len() => true,
+        Err(Errno::ENOMEM) if is_short => false,
+        _ => return Err("a direct write of a unit failed"),
+    };
+    let last = if is_written { &new } else { &old };
+    check(reads(&db, last), "the cache differs from what was written")?;
+    for sectors in [synced, disk.durable.lock().clone()] {
+        let data = contents(&mut open(sectors)?, &[b"db"])?;
+        check(data == *last, "the disk differs from what was synced")?;
+    }
+    check(cuts.len() >= 3 || !is_written, "nothing went to the disk")?;
+    // Page by page, what was in the cache may go to the disk before.
+    for sectors in cuts {
+        let data = contents(&mut open(sectors)?, &[b"db"])?;
+        let is_new = data.len() == new.len() && data[unit.clone()] == new[unit.clone()];
+        let is_old = is_same(&data, &old, unit.clone()) || is_same(&data, &on_disk, unit.clone());
+        let has_grown = data.len() > old.len();
+        check(
+            (is_new || is_old) && has_grown <= is_new,
+            "a power cut leaves a part of a unit",
+        )?;
+    }
+    Ok(())
+}
+
+/// A direct write of each length that `statx` tells is one change of the
+/// volume, whatever the file has there, also when the device takes only small
+/// requests and when memory is short.
+fn units_at_every_cut() -> TestResult {
+    let all = [
+        Before::Settled,
+        Before::New,
+        Before::Pieces,
+        Before::Hole,
+        Before::HalfAHole,
+        Before::Dirty,
+        Before::DirtyHole,
+        Before::End,
+        Before::Item,
+    ];
+    for before in all {
+        for pages in [1, 2, 4, 8, 16] {
+            let ways = [(None, false), (Some(8), false), (None, true)];
+            // The others make a difference for more than a page only, and take
+            // time.
+            let count = if matches!(pages, 2 | 16) { 3 } else { 1 };
+            for (most, is_short) in ways.into_iter().take(count) {
+                cut_a_unit(before, pages, most, is_short).inspect_err(|_| {
+                    crate::log!(
+                        Error,
+                        "a unit of {pages} pages, {before:?}, at most {most:?} sectors, \
+                         short of memory: {is_short}"
+                    );
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// In a volume without a free block a unit that has blocks can be written
+/// again, whole, and one in a hole fails and leaves nothing.
+fn units_in_a_full_volume() -> TestResult {
+    let (fs, disk) = mount(empty()?)?;
+    let root = fs.root();
+    let mut data = pattern(1, 32 * PAGE_SIZE);
+    let db = file(&root, b"db", &data)?;
+    resize(&db, 48 * PAGE_SIZE as u64)?;
+    data.resize(48 * PAGE_SIZE, 0);
+    let filler = file(&root, b"filler", b"")?;
+    let mut size = 64 * PAGE_SIZE;
+    while size >= PAGE_SIZE {
+        match filler.write_at(WriteAt::End, &vec![5; size]) {
+            Ok(_) => {}
+            Err(Errno::ENOSPC) => size /= 2,
+            Err(_) => return Err("filling the volume failed"),
+        }
+    }
+    fs.sync().map_err(|_| "sync failed")?;
+    let hole = db.write_direct(WriteAt::Offset(32 * PAGE), &vec![3; 16 * PAGE_SIZE]);
+    check(
+        hole == Err(Errno::ENOSPC),
+        "a full volume took a unit in a hole",
+    )?;
+    let mut new = data.clone();
+    new[16 * PAGE_SIZE..32 * PAGE_SIZE].fill(4);
+    fs.commit_between(true);
+    let (written, cuts) = disk.cut(|| {
+        db.write_direct(
+            WriteAt::Offset(16 * PAGE),
+            &new[16 * PAGE_SIZE..32 * PAGE_SIZE],
+        )?;
+        db.fsync(false)?;
+        fs.take_checkpoint()
+    });
+    written.map_err(|_| "a full volume does not take an overwrite")?;
+    for sectors in cuts {
+        let found = contents(&mut open(sectors)?, &[b"db"])?;
+        check(
+            found == data || found == new,
+            "a power cut leaves a part of a unit",
+        )?;
+    }
+    let mut volume = open(disk.durable.lock().clone())?;
+    check(
+        contents(&mut volume, &[b"db"])? == new && reads(&db, &new),
+        "a file differs after the volume was full",
+    )
+}
+
+/// How many pages the unit has that has page `index` of a file of the next
+/// test, and which page of it this is.
+fn tile(index: usize) -> (usize, usize) {
+    let pages = 1 << (index / 16 % 5);
+    (pages, index % pages)
+}
+
+/// Whether the unit with page `index` is written with `O_DIRECT`. Those beside
+/// it, in the same 64 KiB, are not.
+fn is_direct(index: usize) -> bool {
+    let (pages, _) = tile(index);
+    pages == 16 || (index / pages).is_multiple_of(2)
+}
+
+/// Direct writes of units beside writebacks and commits of others, while
+/// blocks come and go, pages of the same units are dirty, and pages beside
+/// them in the same 64 KiB change in the page cache. A power cut leaves each
+/// unit with one of the values that it had.
+fn units_beside_others() -> TestResult {
+    let start = time::now();
+    let has_time = |round: &u32| {
+        let took = time::now().saturating_duration_since(start);
+        *round <= 2 || took < Duration::from_secs(4)
+    };
+    (1..=20).take_while(has_time).try_for_each(units_in_a_round)
+}
+
+/// Each round has a volume of its own, as the log on the disk grows with all
+/// that is written and takes memory here.
+fn units_in_a_round(round: u32) -> TestResult {
+    const PAGES: usize = 160;
+    let (fs, disk) = mount(empty()?)?;
+    let db = file(&fs.root(), b"db", b"")?;
+    resize(&db, (PAGES * PAGE_SIZE) as u64)?;
+    fs.sync().map_err(|_| "sync failed")?;
+
+    let writing = Arc::new(AtomicUsize::new(2));
+    let join = Join::new();
+    let writer = |body: Box<dyn FnOnce() -> TestResult + Send>| {
+        let writing = writing.clone();
+        join.spawn(move || {
+            let result = body();
+            writing.fetch_sub(1, Ordering::Release);
+            result
+        })
+    };
+    let at = |page: usize| WriteAt::Offset((page * PAGE_SIZE) as u64);
+    let next = |seed: &mut u32| {
+        *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (*seed >> 8) as usize % PAGES
+    };
+    let file = db.clone();
+    writer(Box::new(move || {
+        let mut values = [0; PAGES];
+        let mut seed = round;
+        for step in 1..=200 {
+            let index = next(&mut seed);
+            if !is_direct(index) {
+                continue;
+            }
+            let (pages, within) = tile(index);
+            let first = index - within;
+            let value: &mut u8 = &mut values[first];
+            match seed >> 28 {
+                0..=2 => {
+                    *value = 0;
+                    let mode = FallocFlags::FALLOC_FL_PUNCH_HOLE | FallocFlags::FALLOC_FL_KEEP_SIZE;
+                    let range = (first * PAGE_SIZE) as u64;
+                    file.fallocate(mode, range, (pages * PAGE_SIZE) as u64)
+                        .map_err(|_| "no hole was made")?;
+                }
+                // Dirties a page of it with what it has.
+                3..=6 => {
+                    file.write_at(at(index), &[*value; PAGE_SIZE])
+                        .map_err(|_| "a write failed")?;
+                }
+                _ => {
+                    *value = value.wrapping_add(1);
+                    file.write_direct(at(first), &vec![*value; pages * PAGE_SIZE])
+                        .map_err(|_| "a direct write failed")?;
+                }
+            }
+            if step % 8 == 0 {
+                sched::sleep(Duration::from_millis(1));
+            }
+        }
+        Ok(())
+    }))?;
+    let file = db.clone();
+    writer(Box::new(move || {
+        let mut seed = round ^ 0x5555;
+        for step in 1..=400 {
+            let index = next(&mut seed);
+            if !is_direct(index) {
+                file.write_at(at(index), &[step as u8; PAGE_SIZE])
+                    .map_err(|_| "a write beside a unit failed")?;
+            }
+            if step % 16 == 0 {
+                sched::sleep(Duration::from_millis(1));
+            }
+        }
+        Ok(())
+    }))?;
+    let (same, left) = (fs.clone(), writing.clone());
+    join.spawn(move || {
+        while left.load(Ordering::Acquire) != 0 {
+            same.sync().map_err(|_| "a sync failed")?;
+            sched::yield_now();
+        }
+        Ok(())
+    })?;
+    let cut = || {
+        let data = contents(&mut open(disk.durable.lock().clone())?, &[b"db"])?;
+        for (index, page) in data.chunks(PAGE_SIZE).enumerate() {
+            let first = data[(index - tile(index).1) * PAGE_SIZE];
+            if is_direct(index) && page.iter().any(|&byte| byte != first) {
+                return Err("a write of a unit is on the disk in part");
+            }
+        }
+        Ok(())
+    };
+    let mut result = Ok(());
+    while writing.load(Ordering::Acquire) != 0 {
+        sched::sleep(Duration::from_millis(2));
+        if result.is_ok() {
+            result = cut();
+        }
+    }
+    join.wait(3)?;
+    let result = result.and_then(|()| cut());
+    // The disk stays in memory until the volume is not mounted any more.
+    fs.unmounted();
+    result
+}
+
+/// A read that is on its way when a direct write comes to the same page does
+/// not leave the old page in the cache.
+fn direct_beside_a_read() -> TestResult {
+    let (fs, disk) = mount(empty()?)?;
+    let db = file(&fs.root(), b"db", &vec![1; 4 * PAGE_SIZE])?;
+    fs.sync().map_err(|_| "sync failed")?;
+    fs.take_checkpoint().map_err(|_| "no checkpoint")?;
+    fs.drop_caches();
+    // Has the volume read the leaf that says where the data is.
+    check(db.next_data(0).is_ok(), "no data was found")?;
+    disk.holds_reads.store(true, Ordering::Relaxed);
+    let join = Join::new();
+    let reader = db.clone();
+    join.spawn(move || {
+        let read = reader.read_at(0, &mut [0; PAGE_SIZE]);
+        check(read == Ok(PAGE_SIZE), "a read beside a write failed")
+    })?;
+    let is_reading = waits_for(|| !disk.held.lock().is_empty());
+    let is_over = Arc::new(AtomicBool::new(false));
+    let (writer, over) = (db.clone(), is_over.clone());
+    join.spawn(move || {
+        let written = writer.write_direct(WriteAt::Offset(0), &vec![2; 4 * PAGE_SIZE]);
+        over.store(true, Ordering::Release);
+        check(written.is_ok(), "a write beside a read failed")
+    })?;
+    sched::sleep(Duration::from_millis(50));
+    disk.holds_reads.store(false, Ordering::Relaxed);
+    let is_over = waits_for(|| {
+        disk.release();
+        is_over.load(Ordering::Acquire)
+    });
+    join.wait(2)?;
+    check(is_reading && is_over, "no read was on its way")?;
+    check(
+        reads(&db, &vec![2; 4 * PAGE_SIZE]),
+        "the cache has what a direct write replaced",
     )
 }
 
