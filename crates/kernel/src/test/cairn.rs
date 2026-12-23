@@ -64,6 +64,7 @@ pub(super) const TESTS: &[Test] = &[
     ("changes_beside_a_checkpoint", changes_beside_a_checkpoint),
     ("changes_beside_a_superblock", changes_beside_a_superblock),
     ("room_from_a_checkpoint", room_from_a_checkpoint),
+    ("checkpoint_without_memory", checkpoint_without_memory),
     ("overwrite_of_new_blocks", overwrite_of_new_blocks),
     ("failed_write", failed_write),
     ("lost_growth", lost_growth),
@@ -178,6 +179,10 @@ struct Fragile {
     /// Whether writes to blocks of files and nodes wait there as well, which
     /// reads find already.
     holds_writes: AtomicBool,
+    /// Whether the next such write uses up the memory for the contents of
+    /// files, in the thread that sends it, and whether one has.
+    exhausts_memory: AtomicBool,
+    has_exhausted: AtomicBool,
     /// Whether flushes wait there, which made durable what they found.
     holds_flushes: AtomicBool,
     /// Whether reads wait there too, with what they found.
@@ -192,6 +197,12 @@ struct Fragile {
 impl Driver for Fragile {
     fn submit(&self, requests: Vec<Request>) {
         for request in requests {
+            let is_to_place = request.op == Op::Write
+                && request.sector >= u64::from(LOG_BLOCKS) * BLOCK as u64 / SECTOR_SIZE;
+            if is_to_place && self.exhausts_memory.swap(false, Ordering::AcqRel) {
+                let is_short = short_of_memory(|| ()).is_ok();
+                self.has_exhausted.store(is_short, Ordering::Release);
+            }
             let fails = match request.op {
                 Op::Read => self.unreadable.lock().is_some_and(|sector| {
                     (request.sector..request.sector + request.sectors).contains(&sector)
@@ -221,10 +232,7 @@ impl Driver for Fragile {
             let mut held = self.held.lock();
             let is_held = match request.op {
                 Op::Discard => self.holds_discards.load(Ordering::Relaxed),
-                Op::Write => {
-                    self.holds_writes.load(Ordering::Relaxed)
-                        && request.sector >= u64::from(LOG_BLOCKS) * BLOCK as u64 / SECTOR_SIZE
-                }
+                Op::Write => is_to_place && self.holds_writes.load(Ordering::Relaxed),
                 Op::Read => self.holds_reads.load(Ordering::Relaxed),
                 Op::Flush => self.holds_flushes.load(Ordering::Relaxed),
                 _ => false,
@@ -1638,6 +1646,63 @@ fn room_from_a_checkpoint() -> TestResult {
     check(
         data.len() == PAGES * PAGE_SIZE && data.iter().all(|&byte| byte == 0x3f),
         "a file differs that waited for room",
+    )
+}
+
+/// Who writes a checkpoint finds no memory for the contents of files, while a
+/// change has the volume and waits for that checkpoint. What such an
+/// allocation gives back needs no lock of that change.
+fn checkpoint_without_memory() -> TestResult {
+    let (fs, disk) = mount(empty()?)?;
+    let root = fs.root();
+    let mut data = vec![1; 40 * PAGE_SIZE];
+    let db = file(&root, b"db", &data)?;
+    fs.sync().map_err(|_| "sync failed")?;
+    fs.take_checkpoint().map_err(|_| "no first checkpoint")?;
+    // Without a sync, as the page waits for the first flush of the checkpoint
+    // only while no flush has made its record durable.
+    data[..PAGE_SIZE].fill(2);
+    db.write_at(WriteAt::Offset(0), &data[..PAGE_SIZE])
+        .map_err(|_| "a page was not written")?;
+    fs.write_back().map_err(|_| "a writeback failed")?;
+    let join = Join::new();
+    begin_checkpoint(&fs, &disk, &join)?;
+
+    let is_over = Arc::new(AtomicBool::new(false));
+    let (same, over) = (fs.clone(), is_over.clone());
+    join.spawn(move || {
+        let result = same.take_checkpoint_in_a_change();
+        over.store(true, Ordering::Release);
+        result.map_err(|_| "a checkpoint in a change failed")
+    })?;
+    let is_named = Arc::new(AtomicBool::new(false));
+    let (dir, made) = (root.clone(), is_named.clone());
+    sched::sleep(Duration::from_millis(100));
+    join.spawn(move || {
+        let result = dir.create(b"name", new_node(NodeKind::Regular));
+        made.store(true, Ordering::Release);
+        result.map(drop).map_err(|_| "no name was made")
+    })?;
+    sched::sleep(Duration::from_millis(100));
+    let is_waiting = !is_over.load(Ordering::Acquire) && !is_named.load(Ordering::Acquire);
+    disk.exhausts_memory.store(true, Ordering::Release);
+    disk.holds_flushes.store(false, Ordering::Relaxed);
+    let ends = waits_for(|| {
+        disk.release();
+        is_over.load(Ordering::Acquire) && is_named.load(Ordering::Acquire)
+    });
+    check(is_waiting, "nobody had the volume and waited")?;
+    check(ends, "a change waits for a checkpoint without memory")?;
+    check(
+        disk.has_exhausted.load(Ordering::Acquire),
+        "the checkpoint found memory",
+    )?;
+    join.wait(3)?;
+    fs.sync().map_err(|_| "sync failed at last")?;
+    let mut volume = open(disk.durable.lock().clone())?;
+    check(
+        contents(&mut volume, &[b"db"])? == data && named(&mut volume, b"name").is_ok(),
+        "the disk differs after a checkpoint without memory",
     )
 }
 
