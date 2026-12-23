@@ -253,10 +253,17 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
     let net = out.net;
     let settings = &net.inet.settings;
     let off = |setting: &AtomicI32| setting.load(Ordering::Relaxed) == 0;
-    let here = net.is_local(datagram.dst);
+    let place = net.config().routes.local(datagram.dst, None);
+    let here = place == Some(RouteKind::Local);
     let family = family_of(datagram.dst);
     if header.kind == echo_request(family) {
-        let answers = off(&settings.ignore_echo) && (here || off(&settings.ignore_broadcast_echo));
+        let answers = if v6 {
+            off(&settings.ignore_echo6)
+                && (!datagram.dst.is_multicast() || off(&settings.ignore_multicast_echo6))
+                && (place != Some(RouteKind::Anycast) || off(&settings.ignore_anycast_echo6))
+        } else {
+            off(&settings.ignore_echo) && (here || off(&settings.ignore_broadcast_echo))
+        };
         let from = if here {
             Some(datagram.dst)
         } else {

@@ -557,7 +557,18 @@ static SYS_NET_IPV6: Table = Table {
 
 static SYS_NET_IPV6_ICMP: Table = Table {
     id: 11,
-    entries: &[("ratelimit", net_number!(icmp6_rate, (0..)))],
+    entries: &[
+        ("echo_ignore_all", net_number!(ignore_echo6, (0..=255))),
+        (
+            "echo_ignore_anycast",
+            net_number!(ignore_anycast_echo6, (0..=255)),
+        ),
+        (
+            "echo_ignore_multicast",
+            net_number!(ignore_multicast_echo6, (0..=255)),
+        ),
+        ("ratelimit", net_number!(icmp6_rate, (0..))),
+    ],
 };
 
 const FILE_MAX: u64 = i64::MAX as u64;
