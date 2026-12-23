@@ -355,6 +355,27 @@ pub fn dump(fd: &OwnedFd, request: Request, kind: u16, seq: u32) -> Vec<Message>
     }
 }
 
+/// How the dump that answers `request` is refused: the errno and the words
+/// at its `NLMSG_DONE`, which is all of it.
+pub fn refused_dump(fd: &OwnedFd, request: Request) -> (i32, String) {
+    const NLMSGERR_ATTR_MSG: u16 = 1;
+    request.send(fd);
+    let messages = receive(fd);
+    let [end] = &messages[..] else {
+        fail(format!("a refused dump has {} messages", messages.len()))
+    };
+    if end.kind != NLMSG_DONE || end.flags & NLM_F_MULTI == 0 {
+        fail(format!(
+            "a refused dump is a message of type {} with flags {:#x}",
+            end.kind, end.flags
+        ));
+    }
+    let errno = -i32::from_ne_bytes(end.body[..4].try_into().unwrap());
+    let why = end.attr(4, NLMSGERR_ATTR_MSG).unwrap_or_default();
+    let why = String::from_utf8_lossy(&why);
+    (errno, why.trim_end_matches('\0').to_string())
+}
+
 /// Sends `request`, which asks for an ack, and returns the error code of
 /// the answer, 0 for an ack, after checking it answers `kind` and `seq`.
 pub fn ask(fd: &OwnedFd, request: Request, kind: u16, seq: u32) -> i32 {

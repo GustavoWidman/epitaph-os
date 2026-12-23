@@ -35,7 +35,7 @@ fn get(kind: u16, family: u8) -> Vec<u8> {
 fn part<S>(fill: &mut Fill<S>, of: &S, header: Header, room: usize) -> (Vec<u8>, bool) {
     let mut writer = Writer::new(room);
     let is_over = fill(of, &mut writer, header).unwrap();
-    writer.done(1, 0, 0);
+    writer.done(1, 0, 0, None, None);
     (writer.into_bytes(), is_over)
 }
 
