@@ -7,6 +7,7 @@
 
 extern crate alloc;
 
+mod gate;
 pub mod ioprio;
 mod load;
 mod policy;
@@ -17,6 +18,7 @@ mod steal;
 pub mod waiters;
 
 pub use self::{
+    gate::{Account, Gate},
     load::Loads,
     policy::{may_set_nice, Policy, Rank, Request, Rights, Scheduling},
     realtime::{Queue, Relief, RELIEF},
