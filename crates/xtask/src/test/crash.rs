@@ -209,6 +209,9 @@ fn check(
     if !console.has("crash: checked") || !console.has("EPT test crash pass") {
         return Err("the checker did not list the disk".to_string());
     }
+    if console.has(" abort reason=") {
+        return Err("the checker's boot did not end as it should".to_string());
+    }
     Ok(console.records("crash: file "))
 }
 

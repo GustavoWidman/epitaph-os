@@ -8,11 +8,16 @@ const MOST_THREADS: usize = 64;
 const MOST_CALLS: usize = 16;
 const STATUS: [&str; 6] = ["Name", "State", "PPid", "SigPnd", "ShdPnd", "SigBlk"];
 
+/// Whether the kernel is Epitaph, and not the Linux that judges the tests.
+pub fn is_epitaph() -> bool {
+    let version = fs::read_to_string("/proc/version").unwrap_or_default();
+    version.contains("(epitaph)")
+}
+
 /// Has Epitaph print what every CPU and task is doing. Linux prints pages for
 /// each task then, so it is not asked.
 pub fn ask_kernel() {
-    let version = fs::read_to_string("/proc/version").unwrap_or_default();
-    if version.contains("(epitaph)") {
+    if is_epitaph() {
         let _ = fs::write("/proc/sysrq-trigger", "t");
     }
 }
@@ -58,7 +63,8 @@ pub fn look(first: u32) -> String {
     out
 }
 
-fn numbers(dir: &str) -> Vec<u32> {
+/// The entries of `dir` that are numbers.
+pub fn numbers(dir: &str) -> Vec<u32> {
     let entries = fs::read_dir(dir).into_iter().flatten().flatten();
     let numbers = entries.filter_map(|entry| entry.file_name().to_str()?.parse().ok());
     numbers.collect()
