@@ -1552,7 +1552,6 @@ impl TcpSocket {
         out: &mut Queue,
     ) -> Result<Take, Errno> {
         let read_shut = state.read_shut;
-        let sender = state.sender();
         let Phase::Connected(connection) = &mut state.phase else {
             return Err(Errno::ENOTCONN);
         };
@@ -1598,7 +1597,12 @@ impl TcpSocket {
                 if let Phase::Connected(connection) = &mut state.phase {
                     let goes_on = taken < length && connection.readable() > 0;
                     if !goes_on && connection.answer_read() {
-                        connection.output(now(), &mut self.through(out, sender));
+                        // Only for a segment: the sender takes a share of the
+                        // group, which all its sockets on every CPU have.
+                        let sender = state.sender();
+                        if let Phase::Connected(connection) = &mut state.phase {
+                            connection.output(now(), &mut self.through(out, sender));
+                        }
                         self.arm(state);
                     }
                 }
