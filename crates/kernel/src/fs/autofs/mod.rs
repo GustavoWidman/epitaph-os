@@ -534,36 +534,82 @@ impl Shared {
         Ok(())
     }
 
-    /// `AUTOFS_DEV_IOCTL_EXPIRE`: has the daemon unmount what is mounted at
-    /// `root` if it is idle, and waits for that. `EAGAIN` if it is not.
+    /// `AUTOFS_DEV_IOCTL_EXPIRE`: has the daemon unmount something that is
+    /// idle in the autofs, of which `root` is the root, and waits for that.
+    /// `EAGAIN` if nothing is.
     fn expire(&self, root: &Path, how: u32) -> Result<()> {
         let task = sched::current();
         let thread = task.user().ok_or(Errno::EAGAIN)?;
-        if self.shown.is_indirect() || !root.is_covered() {
+        let node = Node::at(root).filter(|node| node.is_root());
+        let node = node.ok_or(Errno::EAGAIN)?;
+        let token = match self.shown.is_indirect() {
+            true => self.expire_name(thread, root, node, how)?,
+            false => self.expire_place(thread, root, node, how)?,
+        };
+        self.wait(thread, token)?
+    }
+
+    /// The request to unmount the first name that is idle.
+    fn expire_name(&self, thread: &Thread, root: &Path, node: &Node, how: u32) -> Result<u32> {
+        let mut from = 0;
+        while let Some((next, name)) = node.name_from(from) {
+            from = next;
+            let Ok(at) = root.entry(&name) else {
+                continue;
+            };
+            let Some(node) = Node::at(&at) else {
+                continue;
+            };
+            match self.expire_place(thread, &at, node, how) {
+                Err(Errno::EAGAIN) => {}
+                result => return result,
+            }
+        }
+        Err(Errno::EAGAIN)
+    }
+
+    /// The request to unmount what is mounted at `at`, which is `node`, or
+    /// to remove the symlink that is there instead. `EAGAIN` if it is not
+    /// idle.
+    fn expire_place(&self, thread: &Thread, at: &Path, node: &Node, how: u32) -> Result<u32> {
+        let name = node.awaits.as_deref().ok_or(Errno::EAGAIN)?;
+        let above = at.above();
+        // An autofs with names looks after what is in it itself.
+        let is_autofs = |above| autofs(above).is_some_and(|it| it.shown.is_indirect());
+        let is_autofs = self.shown.is_indirect() && above.as_ref().is_some_and(is_autofs);
+        if is_autofs || above.is_none() && !node.is_symlink() {
             return Err(Errno::EAGAIN);
         }
-        let is_used = || State::heeds_use(how) && root.is_used_above();
+        drop(above);
+        let is_used = || State::heeds_use(how) && at.is_used_above();
         let used = is_used();
         let requester = self.requester(thread);
         let step = {
             let mut now = self.now.lock();
-            let mut place = self.root.place.lock();
+            // Somebody else has it unmounted: there may be other names.
+            let is_going = self.shown.is_indirect() && now.state.requests.find(name).is_some();
+            if is_going || !node.is_there() {
+                return Err(Errno::EAGAIN);
+            }
+            let mut place = node.own().place.lock();
             let new = || new_request(requester);
             now.state
-                .expire(&mut place, ITSELF, self::now(), how, used, new)?
+                .expire(&mut place, name, self::now(), how, used, new)?
         };
-        let (Step::Ask(token) | Step::Wait(token)) = step else {
-            return Err(Errno::EAGAIN);
+        let token = match step {
+            Step::Wait(token) => return Ok(token),
+            Step::Ask(token) => token,
+            _ => return Err(Errno::EAGAIN),
         };
         // Nobody gets in from here on, but somebody may have before.
-        if matches!(step, Step::Ask(_)) {
-            match is_used() {
-                // Without a daemon it has its answer.
-                true => drop(self.answer(token, Err(Errno::EAGAIN))),
-                false => self.now.lock().state.requests.written(token, false),
-            }
+        if is_used() {
+            // Without a daemon it has its answer.
+            let _ = self.answer(token, Err(Errno::EAGAIN));
+            let _ = self.wait(thread, token)?;
+            return Err(Errno::EAGAIN);
         }
-        self.wait(thread, token)?
+        self.now.lock().state.requests.written(token, false);
+        Ok(token)
     }
 }
 

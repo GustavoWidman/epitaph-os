@@ -106,6 +106,12 @@ impl Node {
         }
     }
 
+    /// The first name in it at `place` or after, with the place that follows.
+    pub fn name_from(&self, place: u64) -> Option<(u64, Vec<u8>)> {
+        let mut some = self.autofs.names.lock().list(self.number, place, 1);
+        some.pop().map(|(next, name, _)| (next, name))
+    }
+
     fn remove(&self, name: &[u8], is_directory: bool) -> Result<()> {
         let removed = self
             .autofs

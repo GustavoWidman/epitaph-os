@@ -9,7 +9,7 @@ use abi::{AtFlags, Errno, OpenFlags, AT_FDCWD};
 use cred::Capability;
 use vfs::{FileOps, OpenFile, Path, PollEvents, Result};
 
-use super::{autofs, Shared};
+use super::{autofs, Shared, ROOT};
 use crate::{
     dev::mem,
     fs::vfs,
@@ -76,11 +76,8 @@ fn serve(command: Command, header: &mut Header, path: &[u8]) -> Result<u64> {
         Command::Fail => autofs.answer(header.word(0), Err(header.failure()))?,
         Command::SetPipe => autofs.take_over(header.word(0) as i32)?,
         Command::Catatonic => autofs.lose(None),
-        // Only a name in an autofs has a timeout of its own.
-        Command::Timeout if !path.is_empty() => return Err(Errno::EINVAL),
         Command::Timeout => {
-            let seconds = header.number();
-            let before = autofs.now.lock().state.set_timeout(seconds);
+            let before = autofs.set_timeout(path, header.number())?;
             header.set_number(before);
         }
         Command::Requester => {
@@ -98,6 +95,22 @@ fn serve(command: Command, header: &mut Header, path: &[u8]) -> Result<u64> {
 }
 
 impl Shared {
+    /// Has what is at `name`, or all if that is empty, idle after `seconds`,
+    /// and returns what it was.
+    fn set_timeout(&self, name: &[u8], seconds: u64) -> Result<u64> {
+        let mut now = self.now.lock();
+        if name.is_empty() {
+            return Ok(now.state.set_timeout(seconds));
+        }
+        if !self.shown.is_indirect() {
+            return Err(Errno::EINVAL);
+        }
+        let names = self.names.lock();
+        let entry = names.find(ROOT, name).ok_or(Errno::ENOENT)?;
+        let mut place = entry.0.own().place.lock();
+        Ok(place.set_timeout(seconds, now.state.timeout()))
+    }
+
     /// Whether the caller is of the daemon, or there is none.
     fn obeys_caller(&self) -> bool {
         let now = self.now.lock();
