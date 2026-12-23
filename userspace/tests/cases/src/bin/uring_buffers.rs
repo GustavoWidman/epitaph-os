@@ -328,6 +328,56 @@ fn bundles() {
     expect(buffers.head(), 5, "all are taken");
 }
 
+/// A receive that repeats until it has had a number of bytes.
+fn limited() {
+    let ring = Ring::new(8);
+    let mut buffers = Buffers::new(&ring, 1, 0, 64);
+    buffers.add(&[0, 1, 2, 3, 4, 5]);
+    let (mut near, far) = must(UnixStream::pair(), "socketpair");
+    let receive = Sqe::new(Op::RECV, 1).on(&far).ioprio(MULTISHOT).select(1);
+
+    ring.start(&[receive.file_index(100)]);
+    for (part, has_more) in [(60, true), (30, true), (50, false)] {
+        must(near.write_all(&vec![b'a'; part]), "write");
+        let cqe = ring.wait();
+        let got = (cqe.res as usize, cqe.has_more());
+        expect(
+            got,
+            (part, has_more),
+            "the last buffer is filled all the same",
+        );
+    }
+    must(near.write_all(&[b'b'; 10]), "write");
+    ring.expect_none("it is over");
+    let mut rest = [0; 10];
+    must(far.set_nonblocking(true), "set O_NONBLOCK");
+    must(
+        (&far).read_exact(&mut rest),
+        "the bytes are left for others",
+    );
+
+    // A bundle takes no byte too many, in one part or in two.
+    must(near.write_all(&[b'c'; 128]), "write");
+    ring.start(&[receive.ioprio(MULTISHOT | BUNDLE).file_index(100)]);
+    let mut got = 0;
+    while got < 100 {
+        let cqe = ring.wait();
+        expect(cqe.res > 0, true, "a part of a bundle");
+        got += cqe.res;
+        expect(cqe.has_more(), got < 100, "more until the limit");
+    }
+    expect(got, 100, "a bundle up to the limit");
+    let mut rest = [0; 28];
+    must((&far).read_exact(&mut rest), "what is beyond the limit");
+
+    let single = Sqe::new(Op::RECV, 1).on(&far).select(1);
+    expect(
+        ring.run(single.file_index(100)),
+        -EINVAL,
+        "one that does not repeat",
+    );
+}
+
 fn mistakes() {
     let ring = Ring::new(8);
     let memory = Region::anonymous(1, MAP_PRIVATE);
@@ -439,6 +489,7 @@ fn main() {
     leftovers();
     out_of_reach();
     bundles();
+    limited();
     mistakes();
     vectors();
 }
