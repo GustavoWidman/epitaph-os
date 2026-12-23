@@ -16,7 +16,7 @@ use vfs::{Access, Dev, FileOps, OpenFile, OwnedInode};
 
 use super::{
     between_steps, event,
-    inet::{self, Source, RECEIVE_BUFFER, SEND_BUFFER},
+    inet::{self, Source},
     link,
     rw::CallVectors,
     with_caller, Result,
@@ -24,6 +24,7 @@ use super::{
 use crate::{
     cgroup::memory,
     fs::vfs,
+    inet::buffers::{RECEIVE_BUFFER, SEND_BUFFER},
     namespace::Net,
     netdev::socket::Kept,
     pidfd::{self, PidFd},

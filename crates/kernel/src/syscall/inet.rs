@@ -9,7 +9,7 @@ use multicast::{IP_MSFILTER, MCAST_JOIN_GROUP, MCAST_MSFILTER};
 use alloc::{sync::Arc, vec::Vec};
 use core::{
     net::{IpAddr, Ipv6Addr, SocketAddr},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::Ordering,
     time::Duration,
 };
 
@@ -31,6 +31,7 @@ use crate::{
     cgroup::watches_sockets,
     inet::{
         self,
+        buffers::{BufferLimit, RECEIVE_BUFFER, SEND_BUFFER},
         errors::Sent,
         filter::Filter,
         icmp::RawSocket,
@@ -164,27 +165,6 @@ const IPV6_FREEBIND: u32 = 78;
 
 /// `ICMP_FILTER` at `SOL_RAW` and `ICMP6_FILTER` at `IPPROTO_ICMPV6`.
 const ICMP_FILTER: u32 = 1;
-
-/// A system-wide limit on requests for socket buffer space and the
-/// smallest buffer a socket can have, including its bookkeeping.
-pub(crate) struct BufferLimit {
-    pub maximum: AtomicU32,
-    pub minimum: u32,
-}
-
-/// What a program may ask for unless somebody changes the limits.
-const MOST_BUFFER: u32 = 4 << 20;
-
-/// `wmem_max` and `SOCK_MIN_SNDBUF`.
-pub(crate) static SEND_BUFFER: BufferLimit = BufferLimit {
-    maximum: AtomicU32::new(MOST_BUFFER),
-    minimum: 4608,
-};
-/// `rmem_max` and `SOCK_MIN_RCVBUF`.
-pub(crate) static RECEIVE_BUFFER: BufferLimit = BufferLimit {
-    maximum: AtomicU32::new(MOST_BUFFER),
-    minimum: 2304,
-};
 
 pub fn is_inet(domain: u32) -> bool {
     domain == AF_INET || domain == AF_INET6
@@ -759,17 +739,15 @@ fn protocol(socket: &Socket) -> u32 {
 
 fn buffers(socket: &Socket) -> (usize, usize) {
     let options = common(socket);
-    let (send, receive) = match socket {
+    match socket {
         Socket::Tcp(_) => (
-            net::tcp::DEFAULT_SEND_BUFFER,
-            net::tcp::DEFAULT_RECEIVE_BUFFER,
+            options.send_buffer.unwrap_or(net::tcp::DEFAULT_SEND_BUFFER),
+            options
+                .receive_buffer
+                .unwrap_or(net::tcp::DEFAULT_RECEIVE_BUFFER),
         ),
-        _ => (udp::DEFAULT_BUFFER, udp::DEFAULT_BUFFER),
-    };
-    (
-        options.send_buffer.unwrap_or(send),
-        options.receive_buffer.unwrap_or(receive),
-    )
+        _ => (options.send_space(), options.receive_space()),
+    }
 }
 
 /// Whether `name` is an option that only raw sockets of IPv6 have, and `raw` is

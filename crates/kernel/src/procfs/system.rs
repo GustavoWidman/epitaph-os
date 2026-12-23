@@ -29,7 +29,11 @@ use crate::{
     cgroup::{self, memory},
     epoll, fatal,
     fs::{self, caches, devpts},
-    inet::{self, netfilter},
+    inet::{
+        self,
+        buffers::{BufferLimit, RECEIVE_BUFFER, SEND_BUFFER},
+        netfilter,
+    },
     ipc::proc as ipc,
     locks,
     log::{self, kmsg, syslog, LEVELS},
@@ -44,11 +48,7 @@ use crate::{
     random::{self, NEEDED},
     sched,
     sync::IrqSpinLock,
-    syscall::{
-        bpf,
-        inet::{BufferLimit, RECEIVE_BUFFER, SEND_BUFFER},
-        keys,
-    },
+    syscall::{bpf, keys},
     sysrq,
     time::{self, user_hz_ticks},
     trial, unix, uring,
@@ -377,25 +377,39 @@ static SYS_NET_CORE: Table = Table {
             "rmem_max",
             Entry::Control(
                 || limit(&RECEIVE_BUFFER.maximum),
-                |text| set_socket_limit(&RECEIVE_BUFFER, text),
+                |text| set_socket_limit(&RECEIVE_BUFFER, &RECEIVE_BUFFER.maximum, text),
             ),
         ),
         (
             "wmem_max",
             Entry::Control(
                 || limit(&SEND_BUFFER.maximum),
-                |text| set_socket_limit(&SEND_BUFFER, text),
+                |text| set_socket_limit(&SEND_BUFFER, &SEND_BUFFER.maximum, text),
+            ),
+        ),
+        (
+            "rmem_default",
+            Entry::Control(
+                || limit(&RECEIVE_BUFFER.default),
+                |text| set_socket_limit(&RECEIVE_BUFFER, &RECEIVE_BUFFER.default, text),
+            ),
+        ),
+        (
+            "wmem_default",
+            Entry::Control(
+                || limit(&SEND_BUFFER.default),
+                |text| set_socket_limit(&SEND_BUFFER, &SEND_BUFFER.default, text),
             ),
         ),
     ],
 };
 
 /// These limits apply to sockets in every network namespace.
-fn set_socket_limit(limit: &BufferLimit, text: &[u8]) -> vfs::Result<()> {
+fn set_socket_limit(of: &BufferLimit, limit: &AtomicU32, text: &[u8]) -> vfs::Result<()> {
     if *Net::current() != Net::INITIAL {
         return Err(abi::Errno::EACCES);
     }
-    set_within(&limit.maximum, limit.minimum..=i32::MAX as u32, text)
+    set_within(limit, of.minimum..=i32::MAX as u32, text)
 }
 
 static SYS_NET_NETFILTER: Table = Table {

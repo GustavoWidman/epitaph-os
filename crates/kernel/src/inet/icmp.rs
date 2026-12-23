@@ -38,7 +38,7 @@ use super::{
     filter::Filter,
     settings,
     stats::Stat,
-    udp::{copy_out, Inbox, Message, Received, RecvFlags, DEFAULT_BUFFER},
+    udp::{copy_out, Inbox, Message, Received, RecvFlags},
     Arrival, Asked, Common, Family, Owner, Path, Queue, Seen, Sender, TooLong,
 };
 use crate::{
@@ -575,7 +575,7 @@ struct State {
 impl State {
     /// The error queue, and what of the socket matters to it.
     fn errors(&mut self, family: Family) -> (&mut Errors, Ear<'_>) {
-        let limit = self.options.receive_buffer.unwrap_or(DEFAULT_BUFFER);
+        let limit = self.options.receive_space();
         let ear = Ear {
             family,
             options: &self.options,
@@ -647,7 +647,7 @@ impl RawSocket {
                 options: Common {
                     // As Linux makes ICMP's datagram sockets.
                     reuseaddr: ping,
-                    ..Common::new(family, owner)
+                    ..Common::with_buffers(family, owner)
                 },
                 inbox: Inbox::default(),
                 last: Last::default(),
@@ -796,7 +796,7 @@ impl RawSocket {
                     return true;
                 }
             }
-            let limit = state.options.receive_buffer.unwrap_or(DEFAULT_BUFFER);
+            let limit = state.options.receive_space();
             if blocked || !self.group.receive(datagram, index) {
                 return true;
             }
@@ -1143,10 +1143,7 @@ impl RawSocket {
             line,
             options,
             shutdown: 0,
-            buffers: (
-                options.receive_buffer.unwrap_or(DEFAULT_BUFFER),
-                options.send_buffer.unwrap_or(DEFAULT_BUFFER),
-            ),
+            buffers: (options.receive_space(), options.send_space()),
             drops: 0,
             timer: None,
             info: None,
