@@ -10,7 +10,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use spin::Mutex;
+use lock::Mutex;
 
 use crate::dentry::Dentry;
 use crate::hold::{Hold, Listed};

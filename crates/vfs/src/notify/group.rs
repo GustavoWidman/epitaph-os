@@ -20,7 +20,8 @@ use abi::{
     FanFlags, FanInfo, FanMarkFlags, FanMask, FanotifyEventMetadata, FanotifyInfoFid,
     FanotifyInfoHeader, FileHandle, Pod, WatchMask,
 };
-use spin::{Mutex, Once};
+use lock::Mutex;
+use spin::Once;
 
 use super::{address, with, After, Happened, Identity, Place, Registry, Share, BATCH};
 use crate::{pause, Dev, Errno, FileSystem, FileType, Handle, Inode, Path, Result};

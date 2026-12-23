@@ -4,7 +4,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{fence, AtomicU32, Ordering};
 
 use abi::OpenFlags;
-use spin::{Mutex, MutexGuard, Once};
+use lock::{Mutex, MutexGuard};
+use spin::Once;
 
 use crate::cpus::Apart;
 use crate::{Errno, ForCall, OpenFile, Result};

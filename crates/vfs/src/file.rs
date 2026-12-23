@@ -12,7 +12,8 @@ use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use abi::{Dirent64, OpenFlags, Pod, Stat, Statx, WatchMask};
 use buffer::{Buffer, Bytes};
 use landlock::Fs;
-use spin::{Mutex, Once};
+use lock::Mutex;
+use spin::Once;
 
 use crate::cpus::{self, Apart};
 use crate::hooks::Hooks;

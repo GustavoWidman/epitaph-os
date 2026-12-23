@@ -27,7 +27,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use abi::WatchMask;
-use spin::Mutex;
+use lock::Mutex;
 
 use crate::inode::{same_inode, same_object};
 use crate::names;

@@ -47,7 +47,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, AtomicU64, Ordering};
 
-use spin::{Mutex, Once};
+use lock::Mutex;
+use spin::Once;
 
 use crate::dentry::Dentry;
 use crate::mount::Mount;
