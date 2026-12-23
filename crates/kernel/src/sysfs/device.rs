@@ -266,7 +266,11 @@ pub fn with_files<R>(device: &Device, then: impl FnOnce(&[&dyn Files]) -> R) -> 
     }
     let basic = own(OWN);
     let numbered = own(device.node().map_or(&[], |_| NUMBERED));
-    let driven = own(device.modalias().map_or(&[], |_| WITH_DRIVERS));
+    let driven = own(if device.has_modalias() {
+        WITH_DRIVERS
+    } else {
+        &[]
+    });
     let power = of("power", POWER, &());
     if let What::Block(block) = &device.what {
         return block::with_files(block, |more| {

@@ -260,6 +260,20 @@ impl Device {
         }
     }
 
+    /// Whether there is a [`Device::modalias`].
+    pub fn has_modalias(&self) -> bool {
+        match self.what {
+            What::Pci(_)
+            | What::UsbInterface(_)
+            | What::Virtio(_)
+            | What::Platform { .. }
+            | What::Optical(_)
+            | What::ScsiUnit(_) => true,
+            What::Machine => dmi::is_there(),
+            _ => false,
+        }
+    }
+
     /// What tells a program which module has a driver for the device.
     pub fn modalias(&self) -> Option<String> {
         Some(match &self.what {
