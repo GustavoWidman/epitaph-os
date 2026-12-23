@@ -881,6 +881,82 @@ fn the_time_to_unmount_grows_with_the_mounts_and_not_their_square() {
     assert!(many < few * 64, "{few:?} became {many:?}");
 }
 
+/// A tree with a mount on each of `count` directories in `/sub`.
+fn with_mounts_in_sub(world: &World, count: usize) -> Seat<'_> {
+    let first = Seat::first(world);
+    first.mount("/sub", 2).unwrap();
+    first.mount("/a", 3).unwrap();
+    for number in 0..count {
+        let place = format!("/sub/{number}");
+        world.mkdir(&place).unwrap();
+        first
+            .mounts
+            .bind(&first.at("/a"), &first.at(&place), false)
+            .unwrap();
+    }
+    first
+}
+
+/// This happens under the same lock.
+#[test]
+fn the_time_to_bind_does_not_grow_with_the_mounts_beside_it() {
+    let time = |count: usize| {
+        let world = world();
+        let first = with_mounts_in_sub(&world, count);
+        let (from, to) = (first.at("/sub"), first.at("/b"));
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            first.mounts.bind(&from, &to, false).unwrap();
+        }
+        start.elapsed()
+    };
+    let shortest = |count| (0..3).map(|_| time(count)).min().unwrap();
+    let (few, many) = (shortest(100), shortest(12_800));
+    // A look at each of them would take 128 times as long.
+    assert!(many < few * 32, "{few:?} became {many:?}");
+}
+
+#[test]
+fn a_mount_that_must_stay_is_found_among_many() {
+    for stays in [0, 150, 299] {
+        let world = world();
+        let first = Seat::first(&world);
+        first.mount("/sub", 2).unwrap();
+        let place = |number: usize| format!("/sub/{number}");
+        for number in 0..300 {
+            world.mkdir(&place(number)).unwrap();
+        }
+        first.mount(&place(stays), 3).unwrap();
+        let lesser = first.unshare(lesser());
+        let bind = |from: &str, to: &str| {
+            let (from, to) = (lesser.at(from), lesser.at(to));
+            lesser.mounts.bind(&from, &to, false)
+        };
+        // Its own ones may be left out.
+        for number in (0..300).filter(|&number| number != stays) {
+            bind("/a", &place(number)).unwrap();
+        }
+        assert_eq!(bind("/sub", "/b"), Err(Errno::EINVAL), "{stays}");
+        bind("/sub/a", "/b").unwrap();
+    }
+}
+
+#[test]
+fn a_copy_of_a_mount_that_must_stay_stays_too() {
+    let world = world();
+    let first = Seat::first(&world);
+    first.mount("/a", 2).unwrap();
+    first.mount("/a/sub", 3).unwrap();
+    let lesser = first.unshare(lesser());
+    lesser.bind("/a", "/b").unwrap();
+    let alone = |from: &str| {
+        let (from, to) = (lesser.at(from), lesser.at("/c"));
+        lesser.mounts.bind(&from, &to, false)
+    };
+    assert_eq!(alone("/b"), Err(Errno::EINVAL));
+    alone("/b/a").unwrap();
+}
+
 #[test]
 fn an_unmount_spares_all_that_leads_to_a_mount_that_stays() {
     let world = world();
