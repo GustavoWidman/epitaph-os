@@ -29,6 +29,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
+    cell::Cell,
     fmt::Write,
     ptr,
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -872,15 +873,26 @@ impl Socket {
         self.me.upgrade().expect("a socket is alive while in use")
     }
 
-    /// Has `key` stand for this socket, unless it stands for another.
-    fn claim(&self, key: Key) -> bool {
-        match NAMES.lock().entry(key) {
-            Entry::Occupied(taken) if taken.get().strong_count() > 0 => false,
-            entry => {
-                entry.insert_entry(self.me.clone());
-                true
-            }
+    /// Binds it to `address`, whose socket inode is `bound`, so that `key`
+    /// stands for it. `EADDRINUSE` if that stands for another, and `EINVAL` if
+    /// it has an address, which another thread may have given it.
+    ///
+    /// Who finds it by `key` waits for its state before it learns the address,
+    /// on which it depends who may reach it.
+    fn claim(&self, key: Key, address: Address, bound: Option<Path>) -> Result<(), Errno> {
+        let mut state = self.state.lock();
+        if !matches!(state.address, Address::Unnamed) {
+            return Err(Errno::EINVAL);
         }
+        match NAMES.lock().entry(key) {
+            Entry::Occupied(taken) if taken.get().strong_count() > 0 => {
+                return Err(Errno::EADDRINUSE);
+            }
+            entry => entry.insert_entry(self.me.clone()),
+        };
+        state.address = address;
+        state.bound = bound;
+        Ok(())
     }
 
     /// The permissions its file gets from `bind`, before the umask.
@@ -909,40 +921,27 @@ impl Socket {
         if !matches!(self.state.lock().address, Address::Unnamed) {
             return Err(Errno::EINVAL);
         }
-        let (address, bound) = match address {
+        match address {
             Address::Unnamed => {
-                let claim = |name: &[u8]| self.claim(self.abstract_key(name));
-                (Address::Abstract(unused_name(UNUSED_NAMES, claim)?), None)
+                let bound = Cell::new(Ok(()));
+                unused_name(UNUSED_NAMES, |name| {
+                    let address = Address::Abstract(name.to_vec());
+                    bound.set(self.claim(self.abstract_key(name), address, None));
+                    bound.get() != Err(Errno::EADDRINUSE)
+                })?;
+                bound.get()
             }
             Address::Path(path) => {
                 let node = make_node(&path).map_err(|err| match err {
                     Errno::EEXIST => Errno::EADDRINUSE,
                     other => other,
                 })?;
-                if !self.claim(inode_key(&node)) {
-                    return Err(Errno::EADDRINUSE);
-                }
-                (Address::Path(path), Some(node))
+                self.claim(inode_key(&node), Address::Path(path), Some(node))
             }
             Address::Abstract(name) => {
-                if !self.claim(self.abstract_key(&name)) {
-                    return Err(Errno::EADDRINUSE);
-                }
-                (Address::Abstract(name), None)
+                self.claim(self.abstract_key(&name), Address::Abstract(name), None)
             }
-        };
-        let mut state = self.state.lock();
-        if !matches!(state.address, Address::Unnamed) {
-            // Another thread has bound it meanwhile.
-            drop(state);
-            if let Some(key) = self.key(&address, bound.as_ref()) {
-                NAMES.lock().remove(&key);
-            }
-            return Err(Errno::EINVAL);
         }
-        state.address = address;
-        state.bound = bound;
-        Ok(())
     }
 
     /// Gives a socket without a name one if it is to be told who sends to
