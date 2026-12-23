@@ -497,7 +497,10 @@ impl<S: BlockSource> Filesystem<S> {
         .map(|inode| (inode.ino, self.dirent_type(inode.file_type())));
         let new = (moved.ino, self.dirent_type(moved.file_type()));
         let to_dir = to.as_mut();
-        let entries = self.move_entry((&mut from, source, left), (to_dir, target, new_name, new));
+        let entries = self.move_entry(
+            (&mut from, source, old_name, left),
+            (to_dir, target, new_name, new),
+        );
         if let Err(err) = entries {
             if let Some(whiteout) = &mut whiteout {
                 self.erase_inode(whiteout, now)?;
@@ -580,14 +583,14 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(inode)
     }
 
-    /// Makes `entry` of `from` name what is `left` there, an inode and its
-    /// type byte, or removes it for `None`, and gives the inode `new` the
-    /// name `new_name` in `to`, or in `from` for `None`, which `target` has
-    /// if it is there already. Both or none, but for `from` and `to`
-    /// themselves, which the caller drops on a failure.
+    /// Makes `entry` of `from`, called `name`, name what is `left` there, an
+    /// inode and its type byte, or removes it for `None`, and gives the inode
+    /// `new` the name `new_name` in `to`, or in `from` for `None`, which
+    /// `target` has if it is there already. Both or none, but for `from` and
+    /// `to` themselves, which the caller drops on a failure.
     fn move_entry(
         &mut self,
-        (from, entry, left): (&mut Inode, Place, Option<(u32, u8)>),
+        (from, entry, name, left): (&mut Inode, Place, &[u8], Option<(u32, u8)>),
         (to, target, new_name, new): (Option<&mut Inode>, Option<Place>, &[u8], (u32, u8)),
     ) -> Result<(), Error> {
         let undo = match left {
@@ -602,7 +605,7 @@ impl<S: BlockSource> Filesystem<S> {
             None => self.dir_add(to, new_name, new.0, new.1),
         };
         if named.is_err() {
-            self.dir_undo(undo)?;
+            self.dir_undo(undo, name)?;
         }
         named
     }
