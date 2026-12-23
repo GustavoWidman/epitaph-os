@@ -226,6 +226,14 @@ fn inode_key(path: &Path) -> usize {
     Arc::as_ptr(path.inode()) as *const () as usize
 }
 
+/// Announces `events` on `head` for a message that came or went, which most
+/// often nobody waits for.
+fn tell(head: &Head, events: PollEvents) {
+    if head.is_watched() {
+        head.notify(events);
+    }
+}
+
 /// What a datagram adds to the bytes its sender has outstanding, at however
 /// many destinations, until it leaves its queue.
 struct Charge {
@@ -651,8 +659,9 @@ pub struct Socket {
     net: NetNs,
     /// The Landlock domain of the thread that made it.
     domain: Option<Domain>,
-    /// Set as the socket is bound, under the lock of its state, and never
-    /// changed after that.
+    /// Set as the socket is bound, under the lock of its state. Nothing takes
+    /// it back: not the unlink of its path, nor the close, after which only
+    /// messages and the peer show it.
     address: Once<Address>,
     state: IrqSpinLock<State>,
     /// What the datagrams it sent that nobody has read take of their queues.
@@ -1293,7 +1302,7 @@ impl Socket {
             match patience.wait(&self.head, WRITABLE, push) {
                 Ok(chunk) => {
                     sent += chunk;
-                    peer.head.notify(READABLE);
+                    tell(&peer.head, READABLE);
                 }
                 Err(err) if sent == 0 => return Err(err),
                 Err(_) => break,
@@ -1382,7 +1391,7 @@ impl Socket {
             self.send_to(None, Some(&target));
         }
         result?;
-        target.head.notify(READABLE);
+        tell(&target.head, READABLE);
         Ok(length)
     }
 
@@ -1560,11 +1569,11 @@ impl Socket {
     /// stream wait at their own end.
     fn drained(&self) {
         if self.kind != Kind::Stream {
-            self.head.notify(WRITABLE);
+            tell(&self.head, WRITABLE);
             self.let_in();
         }
         if let Some(peer) = self.peer() {
-            peer.head.notify(WRITABLE);
+            tell(&peer.head, WRITABLE);
         }
     }
 
