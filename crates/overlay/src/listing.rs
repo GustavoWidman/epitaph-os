@@ -14,7 +14,7 @@ use alloc::{
 use core::ops::Range;
 
 use spin::Mutex;
-use vfs::{DirEntry, FileType, Result};
+use vfs::{DirEntry, FileType, Listing, Result};
 
 use crate::{
     layer::Real,
@@ -22,9 +22,9 @@ use crate::{
     shared::Shared,
 };
 
-/// Set in the cookies of merged listings. Those of the layers are numbers
-/// of entries or bytes, which are smaller.
-const MERGED: u64 = 1 << 62;
+/// More than the cookies of merged listings, which leaves room for names that
+/// have the same hash.
+const COOKIES: u64 = 1 << 62;
 
 /// How many entries are taken out of a layer, or a listing, at a time: what
 /// is made of them takes locks that may not be taken under those of theirs.
@@ -50,14 +50,14 @@ struct Entry {
 type Found = (Option<FileType>, Option<u64>);
 
 /// The entries of a merged directory, by the hashes of their names.
-pub struct Listing {
+pub struct Merged {
     entries: Mutex<BTreeMap<u64, Entry>>,
 }
 
-impl Listing {
+impl Merged {
     /// The place for `name`: the one it has, or a free one.
     fn key(shared: &Shared, entries: &BTreeMap<u64, Entry>, name: &[u8]) -> u64 {
-        let mut key = shared.hash(name) & (MERGED / 2 - 1);
+        let mut key = shared.hash(name) & (COOKIES / 2 - 1);
         while entries.get(&key).is_some_and(|entry| *entry.name != *name) {
             key += 1;
         }
@@ -67,7 +67,7 @@ impl Listing {
     /// Entry `name` is a file of the upper layer of this type now, or gone.
     pub fn set(&self, shared: &Shared, name: &[u8], file_type: Option<FileType>) {
         let mut entries = self.entries.lock();
-        let key = Listing::key(shared, &entries, name);
+        let key = Merged::key(shared, &entries, name);
         match file_type {
             Some(file_type) => entries.insert(
                 key,
@@ -99,11 +99,11 @@ struct Raw {
 impl Step {
     /// Takes the entries from `cookie` on in, and returns whether there may
     /// be more after them.
-    fn fill(&mut self, dir: &Real, cookie: u64) -> Result<bool> {
+    fn fill(&mut self, dir: &Real, listing: &mut Listing, cookie: u64) -> Result<bool> {
         self.names.clear();
         self.entries.clear();
         let mut more = false;
-        dir.inode.readdir(cookie, &mut |entry| {
+        dir.inode.readdir_from(listing, cookie, &mut |entry| {
             more = self.entries.len() == STEP;
             if !more {
                 let start = self.names.len();
@@ -117,38 +117,52 @@ impl Step {
             }
             !more
         })?;
+        if let Some(last) = self.entries.last() {
+            listing.after.clear();
+            listing
+                .after
+                .extend_from_slice(&self.names[last.name.clone()]);
+        }
         Ok(more)
     }
 }
 
 impl Node {
-    /// Lists the directory from `cookie` on.
-    pub fn list(&self, cookie: u64, emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> Result<()> {
+    /// Lists the directory from `cookie` on. What the cookies are is settled
+    /// when a listing begins: a copy of the directory to the upper layer
+    /// changes nothing about it.
+    pub fn list(
+        &self,
+        listing: &mut Listing,
+        cookie: u64,
+        emit: &mut dyn FnMut(DirEntry<'_>) -> bool,
+    ) -> Result<()> {
         let body = self.body();
         if body.gone {
             return Ok(());
         }
         let alone = !body.is_merged() && !body.impure;
-        if alone {
-            return self.list_layer(&body, body.top(), cookie, false, emit);
+        if cookie == 0 {
+            (listing.merged, listing.below) = (None, None);
         }
-        // A listing that began before the directory was copied up goes on
-        // where it began.
-        if cookie != 0 && cookie & MERGED == 0 {
-            let began = body.lower.first().unwrap_or(body.top());
-            return self.list_layer(&body, began, cookie, true, emit);
+        if !*listing.merged.get_or_insert(!alone) {
+            let dir = match body.lower.first() {
+                Some(began) if !alone => began,
+                _ => body.top(),
+            };
+            return self.list_layer(&body, dir, !alone, listing, cookie, emit);
         }
-        let listing = match self.kept_listing() {
+        let merged = match self.kept_listing() {
             Some(listing) => listing,
             None => {
                 let _changes = self.shared.changes.lock_killable()?;
                 self.listing_now()?
             }
         };
-        let mut at = cookie & !MERGED;
+        let mut at = cookie;
         loop {
             let step: Vec<(u64, Entry)> = {
-                let entries = listing.entries.lock();
+                let entries = merged.entries.lock();
                 let rest = entries.range(at..).take(STEP);
                 rest.map(|(&key, entry)| (key, entry.clone())).collect()
             };
@@ -173,7 +187,7 @@ impl Node {
                     ino,
                     file_type: *file_type,
                     name,
-                    next: at | MERGED,
+                    next: at,
                 };
                 if !emit(entry) {
                     return Ok(());
@@ -191,14 +205,17 @@ impl Node {
         &self,
         body: &Body,
         dir: &Real,
-        cookie: u64,
         stale: bool,
+        listing: &mut Listing,
+        cookie: u64,
         emit: &mut dyn FnMut(DirEntry<'_>) -> bool,
     ) -> Result<()> {
+        let below = listing.below.get_or_insert_default();
+        below.after.clone_from(&listing.after);
         let mut step = Step::default();
         let mut at = cookie;
         loop {
-            let more = step.fill(dir, at)?;
+            let more = step.fill(dir, below, at)?;
             for Raw {
                 name,
                 file_type,
@@ -228,12 +245,12 @@ impl Node {
         }
     }
 
-    fn kept_listing(&self) -> Option<Arc<Listing>> {
+    fn kept_listing(&self) -> Option<Arc<Merged>> {
         self.listing.lock().clone()
     }
 
     /// The entries of the directory. The caller holds [`Shared::changes`].
-    fn listing_now(&self) -> Result<Arc<Listing>> {
+    fn listing_now(&self) -> Result<Arc<Merged>> {
         if let Some(listing) = self.kept_listing() {
             return Ok(listing);
         }
@@ -265,7 +282,7 @@ impl Node {
         let mut entries = BTreeMap::new();
         for (name, entry) in merged {
             if let Some((file_type, ino)) = entry {
-                let key = Listing::key(shared, &entries, &name);
+                let key = Merged::key(shared, &entries, &name);
                 let name = name.into();
                 entries.insert(
                     key,
@@ -277,7 +294,7 @@ impl Node {
                 );
             }
         }
-        let listing = Arc::new(Listing {
+        let listing = Arc::new(Merged {
             entries: Mutex::new(entries),
         });
         self.keep_listing(listing.clone());
@@ -285,7 +302,7 @@ impl Node {
     }
 
     /// Keeps `listing` until enough others are.
-    fn keep_listing(&self, listing: Arc<Listing>) {
+    fn keep_listing(&self, listing: Arc<Merged>) {
         let old = self.listing.lock().replace(listing);
         drop(old);
         let oldest = {
@@ -312,7 +329,8 @@ impl Node {
             return Ok(self.listing_now()?.entries.lock().is_empty());
         }
         let mut empty = true;
-        self.list_layer(&body, body.top(), 0, false, &mut |_| {
+        let mut listing = Listing::default();
+        self.list_layer(&body, body.top(), false, &mut listing, 0, &mut |_| {
             empty = false;
             false
         })?;

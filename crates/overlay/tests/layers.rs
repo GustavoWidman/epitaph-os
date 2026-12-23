@@ -13,7 +13,10 @@ use common::{acl, asked, at, getxattr, mkdirs, mount, setxattr, unmount, write_a
 use common::{ACCESS_ACL, DEFAULT_ACL};
 use cred::{Cred, IdKind, UserNs};
 use overlay::Overlay;
-use vfs::{Access, Dev, FileSystem, Host, MountFlags, SetAttr, WHITEOUT_DEV};
+use vfs::{
+    Access, Dev, DirEntry, FileSystem, FileType, Host, Inode, Listing, Metadata, MountFlags,
+    NameLock, SetAttr, LISTING_END, WHITEOUT_DEV,
+};
 
 const LAYERS: &str = "lowerdir=/a:/b,upperdir=/u,workdir=/w";
 const OPAQUE: &str = "trusted.overlay.opaque";
@@ -512,6 +515,158 @@ fn a_merged_listing_resumes_where_it_was() {
     seen.sort();
     seen.dedup();
     assert_eq!(seen.len(), 300);
+}
+
+/// A directory whose names have positions that take all of 63 bits, two names
+/// at each but the first, or the root above it, or a file in it.
+struct Wide {
+    ino: u64,
+}
+
+impl Wide {
+    const NAMES: u64 = 201;
+    const ROOT: u64 = 1;
+    const DIR: u64 = 2;
+    /// The number of the first file.
+    const FILES: u64 = 3;
+
+    fn position(name: u64) -> u64 {
+        name.div_ceil(2) * (LISTING_END / Wide::NAMES.div_ceil(2)) + 5
+    }
+}
+
+impl FileSystem for Wide {
+    fn root(&self) -> Arc<dyn Inode> {
+        Arc::new(Wide { ino: Wide::ROOT })
+    }
+
+    fn name_lock(&self) -> Option<&NameLock> {
+        None
+    }
+
+    fn dev(&self) -> Dev {
+        Dev::new(0, 831)
+    }
+
+    fn name(&self) -> &'static str {
+        "wide"
+    }
+}
+
+impl Inode for Wide {
+    fn metadata(&self) -> Metadata {
+        let file_type = match self.ino < Wide::FILES {
+            true => FileType::Directory,
+            false => FileType::Regular,
+        };
+        Metadata::kept_by_kernel(self.ino, file_type, 0o755)
+    }
+
+    fn setattr(&self, _: &SetAttr) -> vfs::Result<()> {
+        Err(Errno::EROFS)
+    }
+
+    fn lookup(&self, name: &[u8]) -> vfs::Result<Arc<dyn Inode>> {
+        let number = std::str::from_utf8(name).unwrap().parse::<u64>();
+        let ino = match (self.ino, number) {
+            (Wide::ROOT, _) if name == b"d" => Wide::DIR,
+            (Wide::DIR, Ok(number)) if number < Wide::NAMES => Wide::FILES + number,
+            _ => return Err(Errno::ENOENT),
+        };
+        Ok(Arc::new(Wide { ino }))
+    }
+
+    fn readdir(&self, cookie: u64, emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> vfs::Result<()> {
+        self.readdir_from(&mut Listing::default(), cookie, emit)
+    }
+
+    fn readdir_from(
+        &self,
+        listing: &mut Listing,
+        cookie: u64,
+        emit: &mut dyn FnMut(DirEntry<'_>) -> bool,
+    ) -> vfs::Result<()> {
+        let after = std::str::from_utf8(&listing.after).unwrap().parse();
+        let after = after.ok().filter(|&after| Wide::position(after) == cookie);
+        for name in (0..Wide::NAMES).filter(|&name| Wide::position(name) >= cookie) {
+            if after.is_some_and(|after| name <= after) {
+                continue;
+            }
+            let text = name.to_string();
+            let entry = DirEntry {
+                ino: name + Wide::FILES,
+                file_type: Some(FileType::Regular),
+                name: text.as_bytes(),
+                next: Wide::position(name) + u64::from(name % 2 == 0),
+            };
+            if !emit(entry) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn mount_wide(world: &World) {
+    mkdirs(world, &["/wide", "/none", "/m2"]);
+    let fs = Arc::new(Wide { ino: Wide::ROOT });
+    let flags = MountFlags::default();
+    world.mounts.mount(&at(world, "/wide"), fs, flags).unwrap();
+}
+
+/// The files with a number for a name in the directory at `path`, read with a
+/// buffer of `len` bytes, and `between` after each call.
+fn numbers(world: &World, path: &str, len: usize, between: impl Fn()) -> Vec<u64> {
+    let flags = OpenFlags::O_RDONLY | OpenFlags::O_DIRECTORY;
+    let dir = world.file(world.open(path, flags, 0).unwrap());
+    let mut seen = Vec::new();
+    loop {
+        let some = common::world::getdents(&dir, len).unwrap();
+        if some.is_empty() {
+            return seen;
+        }
+        let some = some.iter().map(|record| record.name.parse::<u64>());
+        seen.extend(some.filter_map(|number| number.ok()));
+        assert!(seen.len() <= 201, "{path}, {len} bytes: {seen:?}");
+        between();
+    }
+}
+
+/// The listing of a directory that one layer has alone goes on at whatever
+/// positions the layer gives, through an overlay on an overlay as well.
+#[test]
+fn a_layer_may_have_any_positions() {
+    let world = world();
+    mount_wide(&world);
+    mount(&world, "/m", "lowerdir=/wide:/none").unwrap();
+    mount(&world, "/m2", "lowerdir=/m:/none").unwrap();
+    let all: Vec<_> = (0..Wide::NAMES).collect();
+    for path in ["/m/d", "/m2/d"] {
+        for len in [24, 100, 8192] {
+            let seen = numbers(&world, path, len, || {});
+            assert_eq!(seen, all, "{path}, {len} bytes");
+        }
+    }
+}
+
+/// So it does when a new name brings the directory into the upper layer.
+#[test]
+fn a_listing_keeps_its_positions_when_the_directory_is_copied_up() {
+    for len in [24, 100, 4096] {
+        let world = world();
+        mount_wide(&world);
+        let options = "lowerdir=/wide:/none,upperdir=/u,workdir=/w";
+        mount(&world, "/m", options).unwrap();
+        let mut seen = numbers(&world, "/m/d", len, || {
+            world.write_file("/m/d/new", b"");
+        });
+        // The first call may have room for `.` alone, and the listing begin
+        // as that of a merged directory.
+        seen.sort();
+        let all: Vec<_> = (0..Wide::NAMES).collect();
+        assert_eq!(seen, all, "{len} bytes");
+        assert_eq!(names(&world, "/u/d"), ["new"]);
+    }
 }
 
 #[test]
