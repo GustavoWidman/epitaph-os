@@ -23,6 +23,8 @@ use crate::disk::splitmix64;
 
 /// The card's MAC address, which the guest's tests expect.
 pub(crate) const MAC: &str = "52:54:00:12:34:56";
+/// The address of the card on the tap, by which a test finds it.
+const TAP_MAC: &str = "52:54:00:12:34:57";
 /// The host as the guest sees it.
 pub(crate) const HOST: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 /// Where the guest reaches the DNS server, and the one name it knows,
@@ -102,6 +104,21 @@ impl Card {
         ]);
         args
     }
+}
+
+/// QEMU's arguments for a second card, if `EPITAPH_TAP` names a tap device of
+/// the host for it: what goes over a wire and not through QEMU, which the user
+/// network does. `vhost` has the host's kernel move the packets.
+pub(crate) fn tap_args() -> Vec<String> {
+    let Ok(tap) = std::env::var("EPITAPH_TAP") else {
+        return Vec::new();
+    };
+    vec![
+        "-netdev".into(),
+        format!("tap,id=tap,ifname={tap},script=no,downscript=no,vhost=on"),
+        "-device".into(),
+        format!("virtio-net-pci,netdev=tap,mac={TAP_MAC}"),
+    ]
 }
 
 /// The big file, made once.

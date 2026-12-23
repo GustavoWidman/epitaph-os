@@ -9,7 +9,7 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use super::build::{image_path, initramfs_path, kernel_path};
+use super::build::{image_path, initramfs_path, kernel_path, PROXY_BENCH};
 use super::catalog::{
     Boot, BootKind, Image, Kernel, CONSOLE_TEST, FULL_STORE_TEST, RESTART_TEST, SCREEN_PANIC,
     SHUTDOWN_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB,
@@ -35,7 +35,7 @@ use crate::disk::{
 use crate::gdbstub::GdbSocket;
 use crate::image::set_kernel_options;
 use crate::monitor::Monitor;
-use crate::net::Card;
+use crate::net::{tap_args, Card};
 use crate::platform::{Accel, Board};
 use crate::stop::{describe_stop, Description, STOPPED};
 use crate::utils::copy_file;
@@ -445,6 +445,9 @@ impl Session {
         let host_console = HostConsole::new();
         if boot.expected.iter().any(|test| test == host_console::TEST) {
             disks.extend(host_console.args()?);
+        }
+        if boot.expected.iter().any(|test| test == PROXY_BENCH) {
+            disks.extend(tap_args());
         }
         let card = match image {
             // Its driver's tests need no more than the gateway.
