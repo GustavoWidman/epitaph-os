@@ -18,7 +18,11 @@ use alloc::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     vec::Vec,
 };
-use core::{net::IpAddr, ops::Bound, time::Duration};
+use core::{
+    net::{IpAddr, Ipv4Addr},
+    ops::Bound,
+    time::Duration,
+};
 
 use crate::{time::Instant, wire::ethernet::Mac};
 
@@ -612,17 +616,22 @@ impl<P> Cache<P> {
         (waiting, true)
     }
 
-    /// Forgets every neighbor on an interface, as when it goes down.
-    pub fn flush(&mut self, ifindex: u32) {
-        let keys: Vec<Key> = self
-            .entries
-            .keys()
-            .filter(|key| key.ifindex == ifindex)
-            .copied()
-            .collect();
-        for key in keys {
+    /// Forgets `most` neighbors on an interface behind `last`, or from the
+    /// first on, as when it goes down: an administrator may have set any number
+    /// of them. Returns the last that it forgot, unless there are no more.
+    pub fn flush(&mut self, ifindex: u32, mut last: Option<Key>, most: usize) -> Option<Key> {
+        let addr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        for _ in 0..most {
+            let first = match last {
+                Some(key) => Bound::Excluded(key),
+                None => Bound::Included(Key { ifindex, addr }),
+            };
+            let mut rest = self.entries.range((first, Bound::Unbounded));
+            let (&key, _) = rest.next().filter(|(key, _)| key.ifindex == ifindex)?;
             self.remove(key);
+            last = Some(key);
         }
+        last
     }
 
     fn insert(&mut self, key: Key, phase: Phase<P>, timer: Instant, now: Instant) {
@@ -683,7 +692,6 @@ fn view<P>(key: Key, entry: &Entry<P>) -> Neighbor {
 mod tests {
     use super::*;
     use alloc::vec;
-    use core::net::Ipv4Addr;
 
     const GATEWAY: Mac = Mac([0x52, 0x55, 0x0a, 0x00, 0x02, 0x02]);
     const OTHER: Mac = Mac([0x52, 0x55, 0x0a, 0x00, 0x02, 0x03]);
@@ -1056,7 +1064,13 @@ mod tests {
         let keys: Vec<Key> = cache.iter().map(|n| n.key).collect();
         assert_eq!(keys, vec![lo, key(2), key(9), v6]);
         assert_eq!(State::Stale.nud(), 0x04);
-        cache.flush(2);
+        let some = cache.flush(2, None, 2);
+        assert_eq!(some, Some(key(9)));
+        assert_eq!(
+            cache.iter().map(|n| n.key).collect::<Vec<_>>(),
+            vec![lo, v6]
+        );
+        assert_eq!(cache.flush(2, some, 2), None);
         assert_eq!(cache.iter().map(|n| n.key).collect::<Vec<_>>(), vec![lo]);
         assert_eq!(cache.next_deadline(), Some(at(60.0)));
     }

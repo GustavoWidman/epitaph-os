@@ -302,13 +302,23 @@ pub fn known(net: &Net, index: u32, addr: IpAddr) -> Option<Mac> {
     entry(net, index, addr)?.mac
 }
 
+/// How many neighbors are forgotten at a time.
+const MOST_FORGOTTEN: usize = 256;
+
 /// Forgets every neighbor of interface `index` of `net`.
 pub fn flush(net: &Net, index: u32) {
     let Some(neighbors) = net.neighbors.get() else {
         return;
     };
     for shard in neighbors.shards.iter() {
-        shard.lock().cache.flush(index);
+        // Packets need the shard between two steps.
+        let mut last = None;
+        loop {
+            last = shard.lock().cache.flush(index, last, MOST_FORGOTTEN);
+            if last.is_none() {
+                break;
+            }
+        }
     }
     neighbors.changed();
 }
