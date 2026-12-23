@@ -30,7 +30,6 @@ pub mod hooks;
 pub mod ipset;
 pub mod lock;
 pub mod log;
-pub mod map;
 pub mod nflog;
 pub mod recent;
 pub mod ruleset;

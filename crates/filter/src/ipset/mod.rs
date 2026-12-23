@@ -13,12 +13,9 @@ use core::sync::atomic::{
     AtomicU64, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
 };
-use net::hash::Secret;
+use net::{hash::Secret, map::Map};
 
-use crate::{
-    lock::{Lock, PerCpu},
-    map::Map,
-};
+use crate::lock::{Lock, PerCpu};
 
 mod netlink;
 mod packet;

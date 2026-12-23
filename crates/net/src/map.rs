@@ -1,5 +1,5 @@
 //! A hash table whose chains and size nobody outside can steer: the hash has a
-//! secret key, a [`net::hash::Secret`], and its user computes it once for what
+//! secret key, a [`crate::hash::Secret`], and its user computes it once for what
 //! may be several lookups.
 
 use alloc::{boxed::Box, vec::Vec};
@@ -77,7 +77,7 @@ impl<T> Map<T> {
 
     /// Bound the storage retained when a set has given up most of its
     /// elements and returned their charges to the namespace.
-    pub(crate) fn compact(&mut self) {
+    pub fn compact(&mut self) {
         if self.len == 0 {
             self.chains = Vec::new();
         } else if self.chains.len() > 8 && self.len <= self.chains.len() / 4 {
@@ -135,7 +135,7 @@ impl<T> Map<T> {
 
     /// Reads at most `left` values, resuming at a chain and a position
     /// within it. The cursor owns no reference across changes to the map.
-    pub(crate) fn page(
+    pub fn page(
         &self,
         cursor: &mut (usize, usize),
         left: &mut usize,
@@ -227,9 +227,8 @@ impl<T> Drop for Map<T> {
 
 #[cfg(test)]
 mod tests {
-    use net::hash::Secret;
-
     use super::*;
+    use crate::hash::Secret;
 
     #[test]
     fn values_come_and_go() {

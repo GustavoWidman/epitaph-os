@@ -16,6 +16,7 @@ use core::{
 
 use net::{
     hash::Secret,
+    map::Map,
     wire::{icmp, ipv4, ipv6, protocol, tcp::Header},
     Instant,
 };
@@ -24,7 +25,6 @@ use spin::Once;
 use crate::{
     context::{Context, Host, State, Track},
     lock::{Lock, PerCpu},
-    map::Map,
 };
 
 mod conn;
