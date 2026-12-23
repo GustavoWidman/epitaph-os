@@ -24,8 +24,10 @@ use efi::{
 };
 use klog::RateLimit;
 use vfs::{
-    flags::IMMUTABLE, notify, Cred, Dev, DirEntry, FileOps, FileSystem, FileType, FsStats, Inode,
-    Metadata, NameLock, NewNode, NodeKind, OpenFile, PollEvents, RenameMode, Result, SetAttr,
+    flags::IMMUTABLE,
+    notify::{self, Happened},
+    Cred, Dev, DirEntry, FileOps, FileSystem, FileType, FsStats, Inode, Metadata, NameLock,
+    NewNode, NodeKind, OpenFile, PollEvents, RenameMode, Result, SetAttr,
 };
 
 use super::{attributes::Attributes, next_dev};
@@ -451,7 +453,9 @@ impl Drop for Opened {
         }
         if let Some(variables) = file.variables.upgrade() {
             variables.forget(file);
-            notify::entry(&*variables.root, WatchMask::IN_DELETE, &file.name);
+            notify::tell(WatchMask::IN_DELETE, || {
+                Happened::in_directory(&*variables.root, &file.name[..])
+            });
         }
     }
 }

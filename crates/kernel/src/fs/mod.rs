@@ -29,8 +29,11 @@ use abi::{AtFlags, Errno, Seals, Timespec, WatchMask, AT_FDCWD};
 use overlay::{options::Asked, Overlay};
 use spin::Once;
 use vfs::{
-    directories, tmpfs::Tmpfs, unpack_initramfs, Acls, Caller, Cred, Dev, FdTable, FileSystem,
-    FileType, FsContext, Host, Inode, MountFlags, MountNs, NewNode, NodeKind, Page, Path, Vfs,
+    directories,
+    notify::{self, Happened},
+    tmpfs::Tmpfs,
+    unpack_initramfs, Acls, Caller, Cred, Dev, FdTable, FileSystem, FileType, FsContext, Host,
+    Inode, MountFlags, MountNs, NewNode, NodeKind, Page, Path, Vfs,
 };
 
 use crate::{
@@ -350,11 +353,10 @@ fn make(
     // Seldom does it wait for the directory, and a driver may have called it.
     check_unlocked();
     let inode = directories::create(dir, name.as_bytes(), node)?;
-    let mut event = WatchMask::IN_CREATE;
-    if matches!(kind, NodeKind::Directory) {
-        event |= WatchMask::IN_ISDIR;
-    }
-    vfs::notify::entry(&**dir, event, name.as_bytes());
+    notify::tell(WatchMask::IN_CREATE, || {
+        Happened::in_directory(&**dir, name.as_bytes())
+            .of_directory(matches!(kind, NodeKind::Directory))
+    });
     Ok(inode)
 }
 

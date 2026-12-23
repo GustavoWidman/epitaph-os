@@ -21,8 +21,9 @@ pub use ::ipc::mq::{Letter, Room};
 use abi::{Errno, MqAttr, OpenFlags, Siginfo, WatchMask};
 use cred::{Capability, Cred, UserNs, OVERFLOW_ID};
 use vfs::{
-    notify, Dev, DirEntry, FileOps, FileSystem, FileType, Inode, Metadata, NameLock, NewNode,
-    NodeKind, OpenFile, PollEvents, PollHead, RenameMode, Result, SetAttr, Tag,
+    notify::{self, Happened},
+    Dev, DirEntry, FileOps, FileSystem, FileType, Inode, Metadata, NameLock, NewNode, NodeKind,
+    OpenFile, PollEvents, PollHead, RenameMode, Result, SetAttr, Tag,
 };
 
 use super::Limit;
@@ -156,7 +157,9 @@ impl Queues {
 
     /// Tells the watches on the directory of a queue `mq_open` made.
     pub fn created(&self, name: &[u8]) {
-        notify::entry(&*self.root, WatchMask::IN_CREATE, name);
+        notify::tell(WatchMask::IN_CREATE, || {
+            Happened::in_directory(&*self.root, name)
+        });
     }
 }
 
