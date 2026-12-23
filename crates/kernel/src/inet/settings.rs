@@ -24,6 +24,11 @@ pub struct Settings {
     /// `icmp_echo_ignore_all` and `icmp_echo_ignore_broadcasts`.
     pub ignore_echo: AtomicI32,
     pub ignore_broadcast_echo: AtomicI32,
+    /// `icmp.echo_ignore_all`, `icmp.echo_ignore_multicast` and
+    /// `icmp.echo_ignore_anycast` of IPv6.
+    pub ignore_echo6: AtomicI32,
+    pub ignore_multicast_echo6: AtomicI32,
+    pub ignore_anycast_echo6: AtomicI32,
     /// `fib_multipath_hash_policy`: 1 to choose among the hops of a route by
     /// the ports too.
     pub hash_policy: AtomicI32,
@@ -55,6 +60,9 @@ impl Default for Settings {
             icmp_burst: AtomicI32::new(rates.burst),
             ignore_echo: AtomicI32::new(0),
             ignore_broadcast_echo: AtomicI32::new(1),
+            ignore_echo6: AtomicI32::new(0),
+            ignore_multicast_echo6: AtomicI32::new(0),
+            ignore_anycast_echo6: AtomicI32::new(0),
             hash_policy: AtomicI32::new(0),
             hash_policy6: AtomicI32::new(0),
             ttl: AtomicI32::new(super::DEFAULT_TTL.into()),
