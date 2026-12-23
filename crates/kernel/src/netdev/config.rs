@@ -2327,7 +2327,8 @@ impl Draft {
 
     /// Ends `route`, which is in the table, `after` as many seconds.
     pub fn set_route_end(&mut self, route: Route, after: Option<u32>, now: net::Instant) {
-        self.forget_ends(route.table, route.dst, |timed| *timed == route);
+        let like = like(&route);
+        self.forget_ends(route.table, route.dst, |timed| like.matches(timed));
         if let Some(seconds) = after {
             self.note_end(route, seconds, now);
         }

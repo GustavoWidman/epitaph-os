@@ -45,6 +45,8 @@ pub const RT_SCOPE_NOWHERE: u8 = 255;
 const RESEND: Duration = Duration::from_millis(100);
 pub const RTA_GATEWAY: u16 = 5;
 pub const RTA_PRIORITY: u16 = 6;
+/// How many seconds an IPv6 route lasts.
+pub const RTA_EXPIRES: u16 = 23;
 
 /// What adds something that must not be there.
 pub const CREATE: u16 = NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
@@ -486,17 +488,31 @@ impl Machine {
     /// Asks for a route to each of the addresses `to` out of interface `name`,
     /// many in one send. No answer says whether they came.
     pub fn routes(&self, name: &str, to: impl IntoIterator<Item = IpAddr>) {
+        self.routes_with(name, to.into_iter().map(|to| (to, None)));
+    }
+
+    /// [`Machine::routes`], each with the attribute that comes with it, if one
+    /// does.
+    pub fn routes_with(
+        &self,
+        name: &str,
+        to: impl IntoIterator<Item = (IpAddr, Option<(u16, u32)>)>,
+    ) {
         let index = self.index(name).to_ne_bytes();
         let mut to = to.into_iter().peekable();
         while to.peek().is_some() {
             let mut requests = Vec::new();
-            for address in to.by_ref().take(500) {
+            for (address, more) in to.by_ref().take(500) {
                 let (family, bytes) = octets(address);
                 let mut body = rtmsg(family, prefix(&address.to_string()).1);
                 let scope = if address.is_ipv4() { RT_SCOPE_LINK } else { 0 };
                 (body[6], body[7]) = (scope, RTN_UNICAST);
                 let request = Request::new(RTM_NEWROUTE, NLM_F_CREATE, 0, &body);
-                let Request(mut one) = request.attr(RTA_DST, &bytes).attr(RTA_OIF, &index);
+                let mut request = request.attr(RTA_DST, &bytes).attr(RTA_OIF, &index);
+                if let Some((kind, value)) = more {
+                    request = request.attr(kind, &value.to_ne_bytes());
+                }
+                let Request(mut one) = request;
                 let length = one.len() as u32;
                 one[..4].copy_from_slice(&length.to_ne_bytes());
                 requests.extend(one);
