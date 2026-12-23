@@ -36,20 +36,34 @@
     pop rax
 .endm
 
-// Loads the kernel's GS base, and leaves its upper half as it was in EBX. These
-// exceptions may come before the `swapgs` of an entry from user mode, or after
-// that of a return, so whose GS base is loaded says more than CS. The kernel's
-// alone is in the upper half: a program cannot write its own, as `CR4.FSGSBASE`
-// is clear on every CPU (see `control.rs`). The number is that of IA32_GS_BASE.
-.macro load_kernel_gs
+// Loads the GS base of the kernel. These exceptions may come before the `swapgs`
+// of an entry from user mode, or after that of a return, so CS does not say
+// whose base is loaded.
+//
+// With `CR4.FSGSBASE`, bit 16, a program may have written any base, also one of
+// the kernel's. So the CPU's own comes from the top of its stack, \frame bytes
+// above the saved registers, and RBX keeps the one that was loaded. Without it,
+// the kernel's alone is in the upper half, and EBX keeps the upper half of the
+// one that was loaded. The number is that of IA32_GS_BASE. R12 keeps CR4.
+//
+// The CPU may guess wrong about each jump and go on with the program's base.
+.macro load_kernel_gs frame
     cld
+    mov r12, cr4
+    bt r12d, 16
+    jc 1f
     mov ecx, 0xc0000101
     rdmsr
     mov ebx, edx
     test ebx, ebx
-    js 1f
+    js 2f
     swapgs
+    jmp 2f
 1:
+    rdgsbase rbx
+    mov rax, [rsp + 15 * 8 + \frame]
+    wrgsbase rax
+2:
     lfence
 .endm
 
@@ -59,12 +73,17 @@
 .global x86_64_nmi_entry
 x86_64_nmi_entry:
     push_registers
-    load_kernel_gs
+    load_kernel_gs 5 * 8
     call x86_64_nmi
+    bt r12d, 16
+    jc 3f
     test ebx, ebx
-    js 2f
+    js 4f
     swapgs
-2:
+    jmp 4f
+3:
+    wrgsbase rbx
+4:
     pop_registers
     iretq
 
@@ -72,7 +91,7 @@ x86_64_nmi_entry:
 .global x86_64_machine_check_entry
 x86_64_machine_check_entry:
     push_registers
-    load_kernel_gs
+    load_kernel_gs 5 * 8
     lea rdi, [rsp + 15 * 8]
     call x86_64_machine_check
     ud2
@@ -80,7 +99,7 @@ x86_64_machine_check_entry:
 .global x86_64_double_fault_entry
 x86_64_double_fault_entry:
     push_registers
-    load_kernel_gs
+    load_kernel_gs 6 * 8
     mov rcx, [rsp + 15 * 8]
     mov edi, 8
     mov rsi, rsp

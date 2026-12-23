@@ -4,6 +4,7 @@
 // Every entry builds a `TrapFrame`, from the lowest address: r15 to rax,
 // orig_rax, vector, error code, then the rip, cs, rflags, rsp and ss of
 // the interrupt frame. The offsets below count from the frame start.
+.set FRAME_RIP, 144
 .set FRAME_CS, 152
 .set FRAME_GPRS, 15 * 8
 
@@ -65,7 +66,14 @@ x86_64_trap_stubs:
 x86_64_trap_common:
     sub rsp, 8
     test byte ptr [rsp + FRAME_CS - FRAME_GPRS], 3
-    jz x86_64_trap_fence
+    jnz x86_64_trap_swap
+// The `iretq` to user mode faults in the kernel, with the program's GS base.
+    push rax
+    lea rax, [rip + x86_64_iretq_to_user]
+    cmp rax, [rsp + 8 + FRAME_RIP - FRAME_GPRS]
+    pop rax
+    jne x86_64_trap_fence
+x86_64_trap_swap:
     swapgs
 // The CPU may guess wrong about the jump and use the GS base of the program.
 x86_64_trap_fence:
@@ -85,6 +93,9 @@ x86_64_trap_return:
     test byte ptr [rsp + FRAME_CS - FRAME_GPRS], 3
     jz 2f
     swapgs
+    add rsp, 24
+x86_64_iretq_to_user:
+    iretq
 2:
     add rsp, 24
     iretq
