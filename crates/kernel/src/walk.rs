@@ -11,7 +11,8 @@ pub const MOST: usize = 32;
 
 /// How far somebody got in a table whose entries have keys in an order, in
 /// each of its sections. The others may come and go meanwhile, and none is
-/// missed or seen twice.
+/// missed or seen twice, but for those that share a key: if one of them does
+/// not fit, all of them come again.
 #[derive(Clone, Copy)]
 pub struct ByKey<K> {
     section: usize,
