@@ -768,6 +768,8 @@ fn flusher(shared: Arc<Shared>) {
 /// Takes the checkpoints that [`Shared::after_change`] asks for. The flusher
 /// does not, as it may have much to write back first.
 fn saver(shared: Arc<Shared>) {
+    // Every change calls for one while it fails, and one line says that.
+    let mut has_failed = false;
     loop {
         shared.saver.wait_until(|| {
             let is_called = shared.is_heavy.swap(false, Ordering::AcqRel)
@@ -780,13 +782,15 @@ fn saver(shared: Arc<Shared>) {
         if shared.writable().is_err() {
             continue;
         }
-        if let Err(err) = shared.save_if(|| shared.volume.holds_much()) {
+        let saved = shared.save_if(|| shared.volume.holds_much());
+        if let (Err(err), false) = (&saved, has_failed) {
             log!(
                 Error,
                 "Epitaph cairn: checkpoint on {} failed: {err:?}",
                 shared.device.name
             );
         }
+        has_failed = saved.is_err();
     }
 }
 
