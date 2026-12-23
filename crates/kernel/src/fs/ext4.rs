@@ -1061,7 +1061,7 @@ impl Shared {
                 while let Some(&node) = nodes.peek().filter(|_| room > 0) {
                     let started = match self.is_left_to_waves(node) {
                         true => Ok(None),
-                        false => node.start_write_back(&mut due, room),
+                        false => node.start_write_back(&mut due, room, What::DataAndTime),
                     };
                     let is_last = match &started {
                         Ok(None) => true,
@@ -1189,7 +1189,7 @@ impl Shared {
     fn throttle(&self, node: &Node, pages: usize) {
         let (dirty, dirtyable) = dirty_and_dirtyable();
         if dirty > dirtyable / 5 {
-            let _ = node.write_back();
+            let _ = node.write_back_what(What::Data);
             self.kick();
         } else if dirty > dirtyable / 10 {
             self.kick();
@@ -2561,6 +2561,16 @@ fn stays_dirty(err: Errno) -> bool {
     matches!(err, Errno::ENOSPC | Errno::ENOMEM)
 }
 
+/// Which of a file's changes a writeback is for.
+#[derive(Clone, Copy, PartialEq)]
+enum What {
+    /// The data and what it takes to read it back, as `fdatasync` asks for.
+    /// The time of the last write waits for the next writeback of the other
+    /// kind, if nothing else changes the inode.
+    Data,
+    DataAndTime,
+}
+
 /// A piece of a file's writeback on its way to the disk, from
 /// [`Node::start_write_back`]; [`Writeback::finish`] waits for it and
 /// records what it wrote.
@@ -2582,6 +2592,7 @@ struct Writeback<'a> {
     end: u64,
     /// Whether any block came new or unwritten.
     fresh: bool,
+    what: What,
 }
 
 /// The blocks of `runs` that read as zeros until they are marked written.
@@ -2597,7 +2608,9 @@ impl Writeback<'_> {
     /// raises the size on disk to cover it, in the running transaction.
     /// The pages of a write the disk failed count as clean, as on Linux:
     /// the file's next `fsync` says so. The file keeps the length that it
-    /// got with them.
+    /// got with them. Data that replaced other data leaves the inode as it
+    /// is, but for its time, and then nobody who changes the filesystem is
+    /// waited for.
     fn finish(self) -> Result<(), Errno> {
         let node = self.node;
         let shared = &node.shared;
@@ -2613,6 +2626,10 @@ impl Writeback<'_> {
                 "Epitaph ext4: writing file data to {} failed",
                 shared.device.name
             );
+        }
+        let in_place = !self.fresh && self.end <= node.raw.lock().size;
+        if in_place && !node.has_time_for(self.what) {
+            return node.settle(data, Ok(()));
         }
         let recorded = shared.change(|fs| {
             if data.is_ok() {
@@ -3198,6 +3215,11 @@ impl Node {
         self.read_until.store(0, Ordering::Relaxed);
     }
 
+    /// Whether a writeback of `what` has a time to store.
+    fn has_time_for(&self, what: What) -> bool {
+        what == What::DataAndTime && self.mtime.lock().is_some()
+    }
+
     /// Forgets the time `stored`, which the inode has, unless a write set
     /// another since.
     fn time_stored(&self, stored: Option<ext4::Time>) {
@@ -3305,7 +3327,12 @@ impl Node {
     /// and the size on disk grows to cover them, in whichever transaction
     /// runs then.
     fn write_back(&self) -> Result<(), Errno> {
-        match self.start_write_back(&mut None, usize::MAX)? {
+        self.write_back_what(What::DataAndTime)
+    }
+
+    /// [`Node::write_back`] of `what`.
+    fn write_back_what(&self, what: What) -> Result<(), Errno> {
+        match self.start_write_back(&mut None, usize::MAX, what)? {
             Some(pending) => pending.finish(),
             None => Ok(()),
         }
@@ -3325,9 +3352,10 @@ impl Node {
         &self,
         due: &mut Option<PageSet>,
         room: usize,
+        what: What,
     ) -> Result<Option<Writeback<'_>>, Errno> {
         if !sched::may_wait() {
-            let clean = self.unsaved.lock().is_empty() && self.mtime.lock().is_none();
+            let clean = self.unsaved.lock().is_empty() && !self.has_time_for(what);
             return match clean {
                 true => Ok(None),
                 false => Err(Errno::EAGAIN),
@@ -3340,7 +3368,7 @@ impl Node {
             unsaved.take(due, room, PAGE / bs);
             unsaved.writing.clone()
         };
-        if indexes.is_empty() && self.mtime.lock().is_none() {
+        if indexes.is_empty() && !self.has_time_for(what) {
             self.unlisted();
             return Ok(None);
         }
@@ -3406,6 +3434,7 @@ impl Node {
             runs,
             end: ranges.last().map_or(0, |last| size.min(last.end * bs)),
             fresh,
+            what,
         }))
     }
 
@@ -3452,7 +3481,10 @@ impl Node {
         if self.raw.lock().file_type() != ext4::FileType::Regular {
             return self.shared.commit();
         }
-        let written = self.write_back();
+        let written = self.write_back_what(match datasync {
+            true => What::Data,
+            false => What::DataAndTime,
+        });
         self.lost.tell(told)?;
         written?;
         let changed = match datasync {
@@ -4741,7 +4773,7 @@ impl Inode for Node {
             }
             // Waits for writeback in flight too.
             if sched::may_wait() {
-                self.write_back()?;
+                self.write_back_what(What::Data)?;
             }
             self.each_run(offset, bounce.capacity(), |pos, sector, len| {
                 match sector {
