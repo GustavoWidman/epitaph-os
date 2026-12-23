@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 use crate::inode::{
-    checksum, csum_seed, has_checksum_hi, Inode, BLOCK_AT, BLOCK_LEN, CHECKSUM_HI_AT,
+    checksum, csum_seed, has_checksum_hi, has_crtime, Inode, BLOCK_AT, BLOCK_LEN, CHECKSUM_HI_AT,
     CHECKSUM_LO_AT, EXTENTS_FL, GOOD_OLD_SIZE, HUGE_FILE_FL,
 };
 use crate::{le16, set16, set32, BlockSource, Error, FileType, Filesystem, Time};
@@ -114,11 +114,14 @@ impl<S: BlockSource> Filesystem<S> {
         }
         set16(raw, 0x78, (inode.uid >> 16) as u16);
         set16(raw, 0x7A, (inode.gid >> 16) as u16);
-        let extra = if size > GOOD_OLD_SIZE {
-            le16(raw, 0x80) as usize
-        } else {
-            0
-        };
+        let extra = inode.extra_isize as usize;
+        if size > GOOD_OLD_SIZE {
+            let had = le16(raw, 0x80) as usize;
+            if had < extra {
+                raw[GOOD_OLD_SIZE + had..GOOD_OLD_SIZE + extra].fill(0);
+            }
+            set16(raw, 0x80, extra as u16);
+        }
         let fits = |end: usize| end <= GOOD_OLD_SIZE + extra;
         if fits(0x88) {
             set32(raw, 0x84, ctime_extra);
@@ -166,20 +169,8 @@ impl<S: BlockSource> Filesystem<S> {
     ) -> Result<Inode, Error> {
         let (block, at) = self.inode_location(ino)?;
         let size = self.sb.inode_size as usize;
-        let extra = if size > GOOD_OLD_SIZE {
-            let want = match self.sb.want_extra_isize {
-                0 => 32,
-                want => want as usize,
-            };
-            want.min(size - GOOD_OLD_SIZE) & !3
-        } else {
-            0
-        };
-        let raw = &mut self.block_mut(block)?[at..at + size];
-        raw.fill(0);
-        if size > GOOD_OLD_SIZE {
-            set16(raw, 0x80, extra as u16);
-        }
+        let extra_isize = self.sb.want_extra_isize;
+        self.block_mut(block)?[at..at + size].fill(0);
         let state = self.state()?;
         let generation = state.generation;
         state.generation = generation.wrapping_mul(1_103_515_245).wrapping_add(12_345);
@@ -202,7 +193,7 @@ impl<S: BlockSource> Filesystem<S> {
             atime: now,
             mtime: now,
             ctime: now,
-            crtime: (extra >= 0x98 - GOOD_OLD_SIZE).then_some(now),
+            crtime: has_crtime(extra_isize).then_some(now),
             flags,
             generation,
             rdev: (0, 0),
@@ -212,7 +203,7 @@ impl<S: BlockSource> Filesystem<S> {
             ibody: Vec::new(),
             csum_seed: seed,
             dtime: 0,
-            extra_isize: extra as u16,
+            extra_isize,
         };
         self.write_inode(&inode)?;
         Ok(inode)

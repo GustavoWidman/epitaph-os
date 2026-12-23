@@ -9,7 +9,7 @@
 use alloc::vec::Vec;
 
 use super::XattrSet;
-use crate::inode::Inode;
+use crate::inode::{has_crtime, Inode};
 use crate::xattr::{
     block_checksum, entry_len, BLOCK_CHECKSUM_AT, BLOCK_HEADER_LEN, ENTRY_LEN,
     INDEX_POSIX_ACL_ACCESS, INDEX_POSIX_ACL_DEFAULT, INDEX_SYSTEM, INLINE_DATA_NAME, MAGIC,
@@ -22,6 +22,13 @@ pub(crate) struct Stored {
     pub index: u8,
     pub name: Vec<u8>,
     pub value: Vec<u8>,
+}
+
+impl Stored {
+    /// Whether it is the end of a file kept in its inode, where it stays.
+    fn is_inline_data(&self) -> bool {
+        self.index == INDEX_SYSTEM && self.name == INLINE_DATA_NAME
+    }
 }
 
 /// The name index and the rest of a full attribute name; `None` for a
@@ -286,6 +293,62 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(())
     }
 
+    /// Gives `inode`, whose block is in the transaction, the bytes for fields
+    /// that the superblock asks for if it has fewer, and writes it then. Its
+    /// attributes move behind them, and those that find no room there go to
+    /// its attribute block. If that has no room either, the inode gets the
+    /// fewest bytes that the superblock allows, or stays as it is. Fails only
+    /// with `WouldWait`.
+    pub(crate) fn enlarge(&mut self, inode: &mut Inode) -> Result<(), Error> {
+        for extra in [self.sb.want_extra_isize, self.sb.min_extra_isize] {
+            if inode.extra_isize >= extra {
+                break;
+            }
+            let mut larger = inode.clone();
+            larger.extra_isize = extra;
+            if has_crtime(extra) {
+                larger.crtime.get_or_insert_default();
+            }
+            match self.make_room(inode, &mut larger) {
+                Ok(()) => {
+                    *inode = larger;
+                    return self.write_inode(inode);
+                }
+                Err(Error::WouldWait) => return Err(Error::WouldWait),
+                Err(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Lays the attributes of `inode` out in `larger`, a copy of it with more
+    /// fields. Changes nothing but `larger` when it fails.
+    fn make_room(&mut self, inode: &Inode, larger: &mut Inode) -> Result<(), Error> {
+        let space = |attr: &Stored| entry_len(attr.name.len()) + value_space(attr.value.len());
+        let mut inside = self.ibody_attrs(inode)?;
+        let mut moved = Vec::new();
+        while self.put_ibody(larger, &inside).is_err() {
+            // The smallest that makes enough room, or else the largest.
+            let taken = 8 + inside.iter().map(space).sum::<usize>();
+            let lacks = taken.saturating_sub(self.ibody_len(larger));
+            let movable = inside.iter().enumerate();
+            let movable = movable.filter(|(_, attr)| !attr.is_inline_data());
+            let (at, _) = movable
+                .min_by_key(|(_, attr)| match space(attr) {
+                    enough if enough >= lacks => (false, enough),
+                    less => (true, usize::MAX - less),
+                })
+                .ok_or(Error::NoSpace)?;
+            moved.push(inside.remove(at));
+        }
+        if moved.is_empty() {
+            return Ok(());
+        }
+        let (mut in_block, _) = self.block_attrs(inode)?;
+        in_block.append(&mut moved);
+        self.put_block_attrs(larger, in_block)
+    }
+
     /// Sets `name` to `value` on `inode`, or removes it when `value` is
     /// `None`. Updates the inode's attribute area, block and `i_blocks`;
     /// the caller writes the inode, whose block is in the transaction, or
@@ -337,7 +400,7 @@ impl<S: BlockSource> Filesystem<S> {
             return Err(Error::NoSpace);
         }
         // `system.data` stays in the inode; then as many as fit there.
-        all.sort_by_key(|attr| !(attr.index == INDEX_SYSTEM && attr.name == INLINE_DATA_NAME));
+        all.sort_by_key(|attr| !attr.is_inline_data());
         let mut inode_attrs: Vec<Stored> = Vec::new();
         let mut block_attrs: Vec<Stored> = Vec::new();
         for attr in all {

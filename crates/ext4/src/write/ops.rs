@@ -579,6 +579,7 @@ impl<S: BlockSource> Filesystem<S> {
         self.state()?;
         self.stamp(now)?;
         let mut inode = self.load_to_change(ino)?;
+        self.enlarge(&mut inode)?;
         inode.flags = inode.flags & !CHANGEABLE_FLAGS | flags & CHANGEABLE_FLAGS;
         inode.ctime = now;
         self.write_inode(&inode)?;
@@ -590,6 +591,7 @@ impl<S: BlockSource> Filesystem<S> {
         self.state()?;
         self.stamp(now)?;
         let mut inode = self.load_to_change(ino)?;
+        self.enlarge(&mut inode)?;
         inode.atime = now;
         self.write_inode(&inode)?;
         Ok(inode)
@@ -601,6 +603,7 @@ impl<S: BlockSource> Filesystem<S> {
         self.state()?;
         self.stamp(now)?;
         let mut inode = self.load_to_change(ino)?;
+        self.enlarge(&mut inode)?;
         if let Some(perm) = attr.perm {
             inode.mode = (inode.mode & 0o170000) | (perm & 0o7777);
         }
@@ -825,6 +828,9 @@ impl<S: BlockSource> Filesystem<S> {
         mtime: Option<Time>,
     ) -> Result<Inode, Error> {
         let mut inode = self.writable_file(ino)?;
+        if mtime.is_some() {
+            self.enlarge(&mut inode)?;
+        }
         if ranges.iter().any(|range| !range.is_empty()) {
             self.mark_written(&mut inode, ranges)?;
         }

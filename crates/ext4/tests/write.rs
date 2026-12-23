@@ -973,3 +973,80 @@ fn scattered_ranges_go_in_one_pass() {
     rig.check_live();
     rig.finish();
 }
+
+/// An inode made when the superblock asked for fewer bytes of fields gets
+/// more with its next change. Its attributes make room, in the inode or by
+/// moving to its block, and none is lost.
+#[test]
+fn inodes_get_larger_fields_when_they_change() {
+    let ask = |image: &[u8], want: u32, min: u32| {
+        let script = format!("ssv want_extra_isize {want}\nssv min_extra_isize {min}\n");
+        rw::debugfs_script(image, &script, &[])
+    };
+    // Of 1024 bytes 256 are left for attributes, which take 24 each behind a
+    // header and before an end of 4 bytes: 10 fit, and 7 in the 176 bytes
+    // that are left later. A block has room for 169.
+    let features = format!("none,{},inline_data", rw::EXT4);
+    let image = rw::mkfs_tree(
+        16 * MIB,
+        &["-b", "4096", "-I", "1024", "-O", &features],
+        &[("inline", &[7; 100])],
+    );
+    let mut rig = Rig::mount(ask(&image, 640, 640));
+    let mut files = vec![(rig.model_lookup(ROOT, b"inline"), "inline".to_owned(), 720)];
+    for (count, size) in [
+        (0, 720),
+        (4, 720),
+        (7, 720),
+        (8, 720),
+        (10, 720),
+        (11, 720),
+        // The block takes one more, which makes room for the fewest.
+        (10 + 168, 656),
+        (10 + 169, 640),
+    ] {
+        let name = format!("with{count}");
+        let ino = rig.create(ROOT, name.as_bytes(), NodeKind::Regular);
+        files.push((ino.unwrap(), name, size));
+        for i in 0..count {
+            let (name, now) = (format!("user.{i}"), rig.now());
+            let ino = files.last().unwrap().0;
+            rig.fs
+                .set_xattr(ino, name.as_bytes(), b"aa", XattrSet::Any, now)
+                .unwrap();
+        }
+        rig.maybe_commit();
+    }
+    let sorted = |rig: &Rig, ino| {
+        let mut all = rig.fs.xattrs(&rig.fs.inode(ino).unwrap()).unwrap();
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        all
+    };
+    let before: Vec<_> = files.iter().map(|file| sorted(&rig, file.0)).collect();
+    let small = ask(&rig.finish(), 720, 656);
+
+    for change in 0..4 {
+        let mut rig = Rig::mount(small.clone());
+        for ((ino, name, _), before) in files.iter().zip(&before) {
+            let (ino, now) = (*ino, rig.now());
+            let inode = match change {
+                0 => rig.fs.set_attr(ino, ext4::Attr::default(), now),
+                1 => rig.fs.set_flags(ino, 0, now),
+                2 => rig.fs.accessed(ino, now),
+                _ => {
+                    rig.write(ino, 0, b"aaaa").unwrap();
+                    rig.fs.inode(ino)
+                }
+            };
+            assert_eq!(rig.fs.inode(ino), inode, "{name} by change {change}");
+            assert_eq!(&sorted(&rig, ino), before, "{name} by change {change}");
+            rig.maybe_commit();
+        }
+        let image = rig.finish();
+        for (_, name, size) in &files {
+            let stat = rw::debugfs(&image, &format!("stat {name}"));
+            let line = format!("Size of extra inode fields: {size}\n");
+            assert!(stat.contains(&line), "{name} by change {change}: {stat}");
+        }
+    }
+}

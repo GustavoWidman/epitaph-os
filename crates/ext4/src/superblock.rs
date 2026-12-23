@@ -29,6 +29,7 @@ pub(crate) const INCOMPAT_INLINE_DATA: u32 = 0x8000;
 pub(crate) const RO_COMPAT_SPARSE_SUPER: u32 = 0x1;
 pub(crate) const RO_COMPAT_HUGE_FILE: u32 = 0x8;
 pub(crate) const RO_COMPAT_GDT_CSUM: u32 = 0x10;
+const RO_COMPAT_EXTRA_ISIZE: u32 = 0x40;
 pub(crate) const RO_COMPAT_BIGALLOC: u32 = 0x200;
 pub(crate) const RO_COMPAT_METADATA_CSUM: u32 = 0x400;
 
@@ -175,7 +176,11 @@ pub(crate) struct Superblock {
     pub journal_inum: u32,
     pub last_orphan: u32,
     pub def_hash_version: u8,
+    /// The bytes of fields past the first 128 that an inode gets, 0 where
+    /// inodes have no room for any.
     pub want_extra_isize: u16,
+    /// Those that it gets at least if its attributes leave no room for more.
+    pub min_extra_isize: u16,
 }
 
 impl Superblock {
@@ -232,6 +237,17 @@ impl Superblock {
             return Err(Error::Corrupt("blocks per group"));
         }
         let inodes_per_group = le32(b, 0x28);
+        let extra_room = (inode_size - 128) as u16 & !3;
+        let (min_extra_isize, want_extra_isize) = match ro_compat & RO_COMPAT_EXTRA_ISIZE {
+            0 => (0, 0),
+            _ => (le16(b, 0x15C) & !3, le16(b, 0x15E) & !3),
+        };
+        let min_extra_isize = min_extra_isize.min(extra_room);
+        // 32 bytes are the fields that ext4 knows.
+        let want_extra_isize = want_extra_isize
+            .max(min_extra_isize)
+            .max(32)
+            .min(extra_room);
         let inodes_per_block = block_size / inode_size;
         if inodes_per_group == 0
             || inodes_per_group > 8 * block_size
@@ -348,7 +364,8 @@ impl Superblock {
             journal_inum: le32(b, 0xE0),
             last_orphan: le32(b, 0xE8),
             def_hash_version: b[0xFC],
-            want_extra_isize: le16(b, 0x15E),
+            want_extra_isize,
+            min_extra_isize,
         })
     }
 

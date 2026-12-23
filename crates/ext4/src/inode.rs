@@ -170,6 +170,11 @@ pub(crate) fn checksum(seed: u32, raw: &[u8], extra_isize: usize) -> u32 {
     crc
 }
 
+/// Whether an inode with this much `i_extra_isize` records when it was made.
+pub(crate) fn has_crtime(extra_isize: u16) -> bool {
+    GOOD_OLD_SIZE + extra_isize as usize >= 0x98
+}
+
 pub(crate) fn has_checksum_hi(extra_isize: usize) -> bool {
     GOOD_OLD_SIZE + extra_isize >= CHECKSUM_HI_AT + 2
 }
