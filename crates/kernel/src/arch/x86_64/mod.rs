@@ -20,7 +20,7 @@ mod idt;
 mod kvm;
 pub(crate) mod leaks;
 mod machine_check;
-mod nmi;
+pub(crate) mod nmi;
 mod paging;
 mod platform;
 mod random;

@@ -59,6 +59,12 @@ pub fn consoles(cpu: usize) -> u64 {
     COUNTS[cpu].hard(2)
 }
 
+/// How many NMIs `cpu` took.
+#[cfg(all(target_arch = "x86_64", feature = "ktest"))]
+pub fn nmis(cpu: usize) -> u64 {
+    COUNTS[cpu].nmi.load(Relaxed)
+}
+
 pub(super) fn of_device(slot: usize) {
     hard(LOCAL.len() + slot);
 }

@@ -66,6 +66,7 @@ const TIMER_INITIAL_COUNT: u32 = 0x380;
 const TIMER_CURRENT_COUNT: u32 = 0x390;
 const TIMER_DIVIDE: u32 = 0x3e0;
 const LVT_MASKED: u32 = 1 << 16;
+/// An NMI, in the interrupt command register too.
 const LVT_NMI: u32 = 0b100 << 8;
 const LVT_TSC_DEADLINE: u32 = 0b10 << 17;
 const SOFTWARE_ENABLE: u32 = 1 << 8;
@@ -409,6 +410,12 @@ pub(super) fn kick_self() {
     } else if read_msr(IA32_APIC_BASE) & APIC_BASE_X2APIC != 0 {
         write_msr(X2APIC_MSR_BASE + (ICR_LOW >> 4), command.into());
     }
+}
+
+/// Has this CPU take an NMI. The shorthand for itself goes with none.
+#[cfg(feature = "ktest")]
+pub(super) fn send_nmi_to_self() {
+    send(id(), LVT_NMI | ICR_ASSERT);
 }
 
 /// Sends INIT, which resets the CPU into waiting for a startup IPI.
