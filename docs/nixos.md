@@ -482,11 +482,11 @@ Best and median of three runs with release kernels, one machine at a time with 4
 | Linux | Epitaph's | 9.6 s, 9.7 s | 3.9 s, 4.2 s |
 | Linux | systemd | 16.0 s, 16.2 s | 7.6 s, 7.7 s |
 
-The same on the Mac's own CPUs, under Apple's hypervisor, aarch64, median of five runs:
+The same on the Mac's own CPUs, under Apple's hypervisor, aarch64, with 4 CPUs and release kernels. The first row is the median of five rounds of `cargo xtask bench nixos::nginx`, which boots the two kernels in turn, with the range. The second is the median of five runs of its own:
 
 | Service manager | Epitaph | Linux 7.3.9 |
 | --- | --- | --- |
-| Epitaph's | 146 ms | 350 ms |
+| Epitaph's | 113 ms (105 to 365) | 422 ms (412 to 428) |
 | systemd | 234 ms | 491 ms |
 
 These measurements include the disk initramfs and NixOS activation on both kernels.
