@@ -76,14 +76,14 @@ Speed claims come from one harness. It boots the same nixpkgs binaries in the sa
 
 The harness measures:
 
-- firmware handoff to the first user instruction, and to a service listening
-- null syscall, `getpid`, and `clock_gettime` latency
-- `fork` plus `exit`, `fork` plus `execve`, and `posix_spawn`
-- page faults per second on anonymous and file-backed memory
-- pipe and Unix socket latency and bandwidth
-- file create, `stat`, and unlink rates on tmpfs and ext4
-- TCP loopback latency and bandwidth
-- whole-program times: a C compile, a Python start-up, `nix eval` of a NixOS system
+- the time from the start of the kernel to a DHCP lease (`net::dhcp`) and to nginx listening on NixOS (`nixos::nginx`)
+- null syscall latency (`user::call_bench`) and that of `clock_gettime` (`user::bench`)
+- `fork` plus `exit`, and starting a program and waiting for it (`user::bench`)
+- page faults on anonymous memory (`user::touch_bench`) and on mapped files (`disk::bench_faults`)
+- pipe and Unix socket latency and bandwidth (`user::bench`, `user::smp_bench`, `nixos::unix_ipc`)
+- file create, `stat` and unlink on ext4 (`nixos::fs_ops`), and path lookups on tmpfs and ext4 (`nixos::path_walk`)
+- TCP loopback bandwidth and connections per second, and the UDP round trip (`user::net_bench`)
+- whole programs: the start of bash and Python (`nix::bench`), nix evaluating an expression and building ten derivations (`store::bench`), and `podman run` (`apps::podman_start`)
 
 A number without the Linux number next to it is not reported.
 
