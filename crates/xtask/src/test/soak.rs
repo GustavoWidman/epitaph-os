@@ -192,12 +192,10 @@ impl SmpSchedule {
 pub(crate) fn dedup_boots(boots: &mut Vec<Boot<'_>>) {
     let mut kept: Vec<Boot<'_>> = Vec::with_capacity(boots.len());
     for boot in boots.drain(..) {
-        if let Some(existing) = kept.iter_mut().find(|other| {
-            other.kernel == boot.kernel
-                && other.target == boot.target
-                && other.disk == boot.disk
-                && other.kind == boot.kind
-        }) {
+        if let Some(existing) = kept
+            .iter_mut()
+            .find(|other| other.is_same_but_for_cpus(&boot))
+        {
             if boot.cpus == DEFAULT_CPUS && existing.cpus != DEFAULT_CPUS {
                 *existing = boot;
             }
@@ -804,6 +802,17 @@ fn round_tag(round: u64, repeat: Option<u64>, cpus: u32) -> String {
     }
 }
 
+/// Takes the filters off `unmatched` that match one of the names a whole round
+/// has `seen`, and fails if any is left: the catalog does not know it, and no
+/// kernel names a test like it.
+fn check_names(unmatched: &mut Vec<&str>, seen: &[String]) -> Result<(), String> {
+    unmatched.retain(|filter| !seen.iter().any(|name| matches(name, filter)));
+    match unmatched.is_empty() {
+        true => Ok(()),
+        false => Err(format!("no tests matched: {}", unmatched.join(", "))),
+    }
+}
+
 /// Runs soak mode for the already-selected `boots`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run(
@@ -863,7 +872,6 @@ pub(super) fn run(
     let mut json_records: Vec<JsonRecord> = Vec::new();
     let mut failure_seq: u64 = 0;
     let mut round: u64 = 0;
-    let mut seen_names: Vec<String> = Vec::new();
 
     loop {
         if interrupted() {
@@ -890,6 +898,7 @@ pub(super) fn run(
         let queue = Mutex::new(round_boots.iter().enumerate().collect::<VecDeque<_>>());
         let (tx, rx) = mpsc::channel();
         let mut round_interrupted = false;
+        let mut seen_names: Vec<String> = Vec::new();
 
         thread::scope(|scope| {
             for _ in 0..jobs {
@@ -1002,6 +1011,10 @@ pub(super) fn run(
             break;
         }
         summary.record_round(&round_cpus);
+        // A kernel that failed may not have named all its tests.
+        if summary.total_failures() == 0 {
+            check_names(&mut unmatched, &seen_names)?;
+        }
     }
 
     if let Some(path) = &options.json {
@@ -1017,20 +1030,16 @@ pub(super) fn run(
             summary.distinct_failures()
         ));
     }
-    if !summary.interrupted && summary.completed_rounds > 0 {
-        unmatched.retain(|filter| !seen_names.iter().any(|name| matches(name, filter)));
-        if !unmatched.is_empty() {
-            return Err(format!("no tests matched: {}", unmatched.join(", ")));
-        }
-    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
     use crate::commands::DiskDevice;
-    use crate::test::catalog::{Image, Variant};
+    use crate::test::catalog::{self, Image, Variant};
     use crate::test::installed::Life;
     use crate::test::report::{Raw, Status};
 
@@ -1169,6 +1178,38 @@ mod tests {
         let info = fs::read_to_string(dir.join("info.txt")).unwrap();
         assert!(info.contains("reason: good: a check of the step failed\n"));
         fs::remove_dir_all(soak_dir).unwrap();
+    }
+
+    #[test]
+    fn dedup_boots_loses_no_test() {
+        let scripts = catalog::scripts().unwrap();
+        let suites = Suites::load().unwrap();
+        let targets = [(Target::X86_64, Accel::Tcg), (Target::Aarch64, Accel::Tcg)];
+        let kernels = [Kernel::Epitaph, Kernel::Linux];
+        let mut boots = catalog::boots(&targets, &kernels, &scripts, &suites);
+        let names = |boots: &[Boot<'_>]| -> BTreeSet<_> {
+            let of = |boot: &Boot<'_>| {
+                let place = (boot.kernel.as_str(), boot.target.as_str());
+                let names: Vec<_> = boot.known_names().map(|name| (place, name)).collect();
+                names
+            };
+            boots.iter().flat_map(of).collect()
+        };
+        let (count, before) = (boots.len(), names(&boots));
+        dedup_boots(&mut boots);
+        assert!(boots.len() < count);
+        assert_eq!(names(&boots), before);
+    }
+
+    #[test]
+    fn a_name_that_no_boot_reports_is_an_error() {
+        let seen = ["ktest::user_mm::fork", "boot::ktest"].map(str::to_string);
+        assert!(check_names(&mut vec!["user_mm::fork"], &seen).is_ok());
+        let error = check_names(&mut vec!["user_mm", "user::headless_vt"], &seen);
+        assert_eq!(
+            error,
+            Err("no tests matched: user::headless_vt".to_string())
+        );
     }
 
     #[test]
