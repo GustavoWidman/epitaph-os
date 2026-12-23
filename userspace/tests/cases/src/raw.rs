@@ -176,6 +176,7 @@ numbers! {
     munmap 11 215
     name_to_handle_at 303 264
     nanosleep 35 101
+    newfstatat 262 79
     open_by_handle_at 304 265
     open_tree 428 428
     open_tree_attr 467 467
@@ -374,6 +375,7 @@ pub const EFBIG: i32 = 27;
 pub const ENOSPC: i32 = 28;
 pub const ESPIPE: i32 = 29;
 pub const EROFS: i32 = 30;
+pub const EPIPE: i32 = 32;
 pub const EDOM: i32 = 33;
 pub const ERANGE: i32 = 34;
 pub const EDEADLK: i32 = 35;

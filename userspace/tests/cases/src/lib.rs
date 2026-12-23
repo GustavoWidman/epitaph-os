@@ -5,6 +5,7 @@ use std::fmt::Display;
 pub mod access_lists;
 pub mod aio;
 pub mod append_only;
+pub mod autofs;
 pub mod bench;
 pub mod corefile;
 pub mod cputime;
