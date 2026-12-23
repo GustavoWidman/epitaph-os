@@ -1,6 +1,6 @@
 # Roadmap
 
-Epitaph's target is concrete: replace NixOS on a real fleet host, starting with `oracle-1`. That host is an aarch64 UEFI virtual machine with virtio-pci devices, a virtio-scsi disk, an ext4 root, and a NixOS configuration that runs PostgreSQL, a JVM service, Podman, a Rust reverse proxy, Tailscale, and a handful of small daemons. Every milestone below moves toward booting that configuration on Epitaph, faster than Linux boots it, with every program taken unmodified from nixpkgs.
+Epitaph's target is concrete: replace NixOS on a real fleet host, starting with a small aarch64 cloud server. That host is a UEFI virtual machine with virtio-pci devices, a virtio-scsi disk, an ext4 root, and a NixOS configuration that runs PostgreSQL, a JVM service, Podman, a Rust reverse proxy, Tailscale, and a handful of small daemons. Every milestone below moves toward booting that configuration on Epitaph, faster than Linux boots it, with every program taken unmodified from nixpkgs.
 
 Each milestone ends in a test that runs in `cargo xtask test`. A milestone is done when its test passes on both architectures in CI.
 
@@ -28,7 +28,7 @@ Status: reached. The `nix` boot runs glibc bash, coreutils and python3 from the 
 
 ### 3. Hardware a fleet host has
 
-All CPUs run, and the kernel drives the devices `oracle-1` and the lab machine use.
+All CPUs run, and the kernel drives the devices of a small aarch64 cloud server and of an x86_64 machine with an NVMe disk.
 
 Done when a QEMU test boots with a disk and a network card, mounts an ext4 root, gets an address over DHCP, and fetches a page with `curl` from nixpkgs.
 
@@ -42,7 +42,11 @@ An init and service manager reads the systemd unit files that NixOS modules alre
 
 Done when a NixOS configuration with `sshd`, Tailscale, and the reverse proxy boots on Epitaph in QEMU and the proxy answers a request, with time from firmware handoff to the proxy listening reported by the test.
 
-Status: what `sshd` needs from the kernel exists. Started by hand, the nixpkgs build logs an ordinary user in over the loopback device with its privilege separation and sandbox on (`nix::ssh`), which takes users, capabilities, `seccomp` filters and pseudo-terminals (`user::ids`, `user::capabilities`, `user::permissions`, `user::seccomp`, `user::pty`, `user::job_control`). So does what a service manager supervises with: pidfds, cgroup v2 with the `cpu`, `memory` and `pids` controllers, the freezer and `cgroup.kill`, and inotify (`user::pidfd`, `user::cgroup*`, `user::inotify`, `disk::cgroup_cache`, `disk::watches`). Epitaph's own service manager reads the unit files of a NixOS system, starts its services, sockets, timers and mounts in order and in parallel, keeps each service in a cgroup, and keeps their log (`services::*`). A NixOS configuration with OpenSSH and nginx boots under it from an ext4 disk: sshd logs a user in, nginx answers a request, and the test reports the time from the start of the kernel until nginx listens (`nixos::*`), on both architectures, on Epitaph and on Linux. [nixos.md](nixos.md) describes it. The kernel has the namespaces that sandboxing settings need (`user::*_namespaces`, `store::{unshare,bubblewrap,container}`), and the service manager gives each service the sandbox that its unit asks for. Missing are D-Bus, and Tailscale and the reverse proxy in the configuration.
+Status: what `sshd` needs from the kernel exists. Started by hand, the nixpkgs build logs an ordinary user in over the loopback device with its privilege separation and sandbox on (`nix::ssh`), which takes users, capabilities, `seccomp` filters and pseudo-terminals (`user::ids`, `user::capabilities`, `user::permissions`, `user::seccomp`, `user::pty`, `user::job_control`). So does what a service manager supervises with: pidfds, cgroup v2 with the `cpu`, `memory` and `pids` controllers, the freezer and `cgroup.kill`, and inotify (`user::pidfd`, `user::cgroup*`, `user::inotify`, `disk::cgroup_cache`, `disk::watches`). Epitaph's own service manager reads the unit files of a NixOS system, starts its services, sockets, timers and mounts in order and in parallel, keeps each service in a cgroup, and keeps their log (`services::*`). A NixOS configuration with OpenSSH and nginx boots under it from an ext4 disk: sshd logs a user in, nginx answers a request, and the test reports the time from the start of the kernel until nginx listens (`nixos::*`), on both architectures, on Epitaph and on Linux. [nixos.md](nixos.md) describes it. The kernel has the namespaces that sandboxing settings need (`user::*_namespaces`, `store::{unshare,bubblewrap,container}`), and the service manager gives each service the sandbox that its unit asks for (`nixos::sandbox`).
+
+Programs reach the service manager over D-Bus. It owns the name `org.freedesktop.systemd1` on the system bus, tells an ordinary user about units but lets nobody without the right start one, and does what hostnamed, timedated and localed ask of it (`nixos::bus`, `nixos::bus_access`, `nixos::bus_services`). The bus has it start machined on demand (`nixos::machined`). These pass on both architectures, on Epitaph and on Linux. logind gives a user who logs in over SSH a session and a systemd of their own (`server-epitaph::session`), which CI checks on `aarch64`.
+
+Tailscale joins a tailnet that a local Headscale runs, over a TUN interface and with a network stack in user space (`server::tailnet`), and Caddy answers an HTTPS request with what nginx gave it (`server::caddy`). Both tests have systemd as the service manager and run only on request. The `server-epitaph` boot has the same services under Epitaph's own, but no test there asks anything of Tailscale or the proxy, and none reports the time until a proxy listens.
 
 ### 5. Nix on Epitaph
 
@@ -54,11 +58,15 @@ Status: the nixpkgs nix runs on an ext4 root. It evaluates, builds derivations s
 
 ### 6. Fleet
 
-`oracle-1` runs Epitaph with its full configuration, PostgreSQL and the JVM service included, and stays up under the monitoring it already has.
+A small aarch64 cloud server runs Epitaph with its full configuration, PostgreSQL and the JVM service included, and stays up under the monitoring it already has.
 
 Status: the calls that PostgreSQL, the JVM, Valkey and a time daemon make besides those of the services above exist: System V and POSIX IPC, POSIX timers, setting and steering the clock, and scheduling policies (`user::sysv_*`, `user::mqueue`, `user::posix_timers`, `user::clock_setting`, `user::sched_*`), on both architectures, on Epitaph and on Linux.
 
-Podman runs containers, as root and as a user, on its overlay driver with `crun` and `runc` (`apps::podman`, `store::crun`): overlayfs, ID-mapped mounts, unnamed files, keyrings and the BPF programs that limit devices are there. Its default network works, with containers that reach each other by name, the machine and what lies beyond, and published ports. NixOS's firewall runs on iptables and on nftables (`nixos::firewall`), and `nft`, `iptables` and `conntrack` agree with Linux on what they set and list (`store::filter`).
+PostgreSQL, a JVM and Valkey run from nixpkgs (`apps::postgres`, `apps::java`, `apps::valkey`), in tests that run only on request. PostgreSQL also runs as a service of the `server-epitaph` boot and keeps its process through a switch of generations (`server-epitaph::switch`). No test runs a JVM service, or the whole configuration of such a server at once.
+
+Podman runs containers, as root and as a user, on its overlay driver with `crun` and `runc` (`apps::podman`, `store::crun`): overlayfs, ID-mapped mounts, unnamed files, keyrings and the BPF programs that limit devices are there. Its default network works, with containers that reach each other by name, the machine and what lies beyond, and published ports. On a NixOS machine under Epitaph's service manager, Docker runs containers on overlayfs, with a network of their own and published ports. Podman runs them there as root and as a user, and each container of either engine has a scope that goes when it stops (`server-epitaph::docker`, `server-epitaph::podman`, `server-epitaph::scopes`). NixOS's firewall runs on iptables and on nftables (`nixos::firewall`), and `nft`, `iptables` and `conntrack` agree with Linux on what they set and list (`store::filter`).
+
+A machine that runs NixOS can have Epitaph installed on its own disk, from the same configuration and beside NixOS ([installed.md](installed.md)). Each new entry gets one try. A boot that ends in a panic, hangs, misses a filesystem or never reaches `multi-user.target` leads back to NixOS, and so does a machine that hangs after its boot was confirmed, once its restarts are used up (`boot::nixos-installed-failed`, `boot::nixos-installed-hang`). A switch works from either system, and the module can be taken away and brought back (`boot::nixos-installed-confirmed`, `boot::nixos-installed-leave`). CI runs these on `x86_64`, and a release has to pass them on both architectures.
 
 NixOS boots under systemd itself, with udev naming its disks and network cards (the `nixos-systemd` boot), on both architectures.
 
