@@ -134,6 +134,16 @@ pub(crate) fn finish() {
     hvc::finish();
 }
 
+/// Sends the report of a failure to the consoles that show the kernel's
+/// messages, the serial port first and in full. The virtio console has it from
+/// the log.
+pub(crate) fn finish_report() {
+    port::finish();
+    if crate::terminal::console::host_output() {
+        hvc::finish();
+    }
+}
+
 /// Writes whole lines without taking the port's lock, for a caller that asked
 /// for it with [`hold`], and has the log keep them.
 pub fn print_unlocked(args: fmt::Arguments<'_>) {

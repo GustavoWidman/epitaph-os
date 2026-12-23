@@ -7,8 +7,8 @@
 //! stays with the terminal, whose writers wait. Those on `/dev/console` and
 //! the kernel's messages do so for [`PATIENCE`]: nobody may be there to read.
 //!
-//! With `console=hvc0` a thread shows the log there. A report of a kernel
-//! that stops goes to the serial port alone.
+//! With `console=hvc0` a thread shows the log there, and the CPU that stops
+//! the machine sends what is left of it.
 //!
 //! The terminal's state is locked before the port.
 
@@ -112,7 +112,23 @@ impl Shown {
             return true;
         }
         let mut text = [0; klog::TEXT_MAX];
-        let Some(count) = log::next(&mut self.cursor, &mut text) else {
+        let count = log::next(&mut self.cursor, &mut text);
+        self.take(&text, count)
+    }
+
+    /// [`Shown::load`] for a CPU that may have the log's lock itself: None
+    /// while somebody holds it.
+    fn try_load(&mut self) -> Option<bool> {
+        if !self.left.is_empty() {
+            return Some(true);
+        }
+        let mut text = [0; klog::TEXT_MAX];
+        let count = log::try_next(&mut self.cursor, &mut text)?;
+        Some(self.take(&text, count))
+    }
+
+    fn take(&mut self, text: &[u8], count: Option<usize>) -> bool {
+        let Some(count) = count else {
             return false;
         };
         let mut len = 0;
@@ -297,11 +313,11 @@ impl Host {
                 return true;
             };
             // One message at a time: others may come as fast as they go.
-            let is_any = shown.load();
-            if let (true, Some(mut port)) = (is_any, self.port.try_lock()) {
+            let is_any = shown.try_load();
+            if let (Some(true), Some(mut port)) = (is_any, self.port.try_lock()) {
                 shown.send(&mut port);
             }
-            !is_any
+            is_any == Some(false)
         });
         let is_written = state.try_lock().is_some_and(|mut state| {
             let Some(mut port) = self.port.try_lock() else {
@@ -407,7 +423,8 @@ fn show_log() {
 }
 
 /// Waits until the host has read all that the log and the terminal have for
-/// it, for [`PATIENCE`] at most, before the machine goes off or starts again.
+/// it, for [`PATIENCE`] at most, before the machine goes off, starts again or
+/// stands still.
 pub(crate) fn finish() {
     if let Some(terminal) = get() {
         finish_on(terminal, || {
@@ -419,8 +436,9 @@ pub(crate) fn finish() {
 }
 
 /// Needs no thread, no interrupt and no memory, and waits for no lock longer
-/// than for the host. A host that reads nothing holds up only the first call.
-/// Between two looks at the queue it calls `pause`.
+/// than for the host: the calling CPU may have them all, if it failed in here.
+/// A host that reads nothing holds up only the first call. Between two looks
+/// at the queue it calls `pause`.
 fn finish_on(terminal: &Terminal, mut pause: impl FnMut()) {
     let Line::Host(host) = &terminal.line else {
         return;

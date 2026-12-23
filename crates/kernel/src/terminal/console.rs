@@ -203,6 +203,11 @@ pub(crate) fn serial_output() -> bool {
     devices().any(|device| device == Device::Serial)
 }
 
+/// Whether the virtio console shows the kernel's messages.
+pub(crate) fn host_output() -> bool {
+    devices().any(|device| device == Device::Host)
+}
+
 /// Whether the display worker should read kernel messages.
 pub(crate) fn screen_output() -> bool {
     devices().any(|device| device == Device::Screen)

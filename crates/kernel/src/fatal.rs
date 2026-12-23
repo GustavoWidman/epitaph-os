@@ -12,7 +12,7 @@ use core::{
 
 use crate::{
     arch::{Arch, Cpu, CurrentArch},
-    cmdline, console, display, percpu, power, smp, time, trial,
+    cmdline, console, display, log, percpu, power, smp, time, trial,
 };
 
 /// Seconds until the machine resets: never if 0, at once if below.
@@ -51,7 +51,7 @@ pub(crate) fn stop_others() {
     }
     let me = percpu::this().id;
     match FAILED.compare_exchange(0, me + 1, Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) => {}
+        Ok(_) => log::show_all(),
         // A failure in the report of another.
         Err(failed) if failed == me + 1 => return,
         Err(_) => stop(),
@@ -90,7 +90,7 @@ fn stop() -> ! {
 /// What comes after the report of a failure: the machine stands still or
 /// resets.
 pub(crate) fn end() -> ! {
-    console::port::finish();
+    console::finish_report();
     display::show_log();
     let seconds = RESET_AFTER.load(Ordering::Relaxed);
     if seconds == 0 {

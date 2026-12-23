@@ -20,7 +20,7 @@ use crate::{
     arch::{CurrentArch, Platform},
     cmdline, console, percpu,
     poll::Head,
-    sync::IrqSpinLock,
+    sync::{IrqSpinLock, IrqSpinLockGuard},
     time,
 };
 
@@ -29,6 +29,9 @@ pub const SIZE: usize = 128 << 10;
 
 /// The last messages. Its lock is the last that anyone takes.
 static LOG: IrqSpinLock<Ring<SIZE>> = IrqSpinLock::new(Ring::new());
+
+/// `CONSOLE_LOGLEVEL_MOTORMOUTH`
+const EVERY_LEVEL: u32 = 15;
 
 /// How many messages programs may cause from one source, such as an opening
 /// of `/dev/kmsg`, in how many nanoseconds.
@@ -224,11 +227,37 @@ pub(crate) fn wait<T>(mut ready: impl FnMut() -> Option<T>) -> T {
 
 /// Copy one record without holding the ring lock while displaying it.
 pub(crate) fn next(cursor: &mut klog::Cursor, text: &mut [u8]) -> Option<usize> {
+    read_shown(|| Some(LOG.lock()), cursor, text).flatten()
+}
+
+/// The same for a CPU that may have the ring's lock itself: None while
+/// somebody holds it.
+pub(crate) fn try_next(cursor: &mut klog::Cursor, text: &mut [u8]) -> Option<Option<usize>> {
+    read_shown(|| LOG.try_lock(), cursor, text)
+}
+
+/// Reads the next record that the console shows, with the lock that `lock`
+/// takes for each.
+fn read_shown(
+    lock: impl Fn() -> Option<IrqSpinLockGuard<'static, Ring<SIZE>>>,
+    cursor: &mut klog::Cursor,
+    text: &mut [u8],
+) -> Option<Option<usize>> {
     loop {
-        let (record, after) = LOG.lock().read(*cursor, text)?;
+        let Some((record, after)) = lock()?.read(*cursor, text) else {
+            return Some(None);
+        };
         *cursor = after;
         if LEVELS.shows(record.priority.level()) {
-            return Some(record.len.min(text.len()));
+            return Some(Some(record.len.min(text.len())));
         }
+    }
+}
+
+/// Has the console show messages of every level from here on, as a kernel
+/// that fails does, unless it is to show none at all.
+pub(crate) fn show_all() {
+    if LEVELS.console.load(Ordering::Relaxed) != 0 {
+        LEVELS.console.store(EVERY_LEVEL, Ordering::Relaxed);
     }
 }
