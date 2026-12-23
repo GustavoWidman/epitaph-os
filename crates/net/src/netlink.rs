@@ -63,6 +63,8 @@ pub mod flags {
     pub const MULTI: u16 = 0x2;
     pub const ACK: u16 = 0x4;
     pub const ECHO: u16 = 0x8;
+    /// Of a dump: what it lists changed since its last part.
+    pub const DUMP_INTR: u16 = 0x10;
     /// Of a get: either bit asks for a dump.
     pub const DUMP: u16 = 0x300;
     /// Of a new object.
@@ -845,6 +847,7 @@ impl Room {
 pub struct Writer {
     room: Room,
     limit: usize,
+    flags: u16,
 }
 
 impl Writer {
@@ -852,6 +855,7 @@ impl Writer {
         Writer {
             room: Room::new(Vec::new(), limit),
             limit,
+            flags: 0,
         }
     }
 
@@ -862,7 +866,13 @@ impl Writer {
         Writer {
             room: Room::new(room, limit),
             limit,
+            flags: 0,
         }
+    }
+
+    /// Gives every message from now on `flags` besides its own.
+    pub fn mark(&mut self, flags: u16) {
+        self.flags |= flags;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -928,15 +938,16 @@ impl Writer {
         });
     }
 
-    /// Ends a dump: `NLMSG_DONE` with no error.
-    pub fn done(&mut self, seq: u32, port: u32) -> bool {
+    /// Ends a dump: `NLMSG_DONE` with zero, or with the negative error that
+    /// the dump failed with.
+    pub fn done(&mut self, seq: u32, port: u32, status: i32) -> bool {
         let header = Header {
             kind: kind::DONE,
             flags: flags::MULTI,
             seq,
             port,
         };
-        self.raw(header, |room| room.extend(0i32.to_ne_bytes()))
+        self.raw(header, |room| room.extend(status.to_ne_bytes()))
     }
 
     fn raw(&mut self, header: Header, fill: impl FnOnce(&mut Room)) -> bool {
@@ -948,7 +959,7 @@ impl Writer {
         };
         room.extend([0; 4]);
         room.extend(header.kind.to_ne_bytes());
-        room.extend(header.flags.to_ne_bytes());
+        room.extend((header.flags | self.flags).to_ne_bytes());
         room.extend(header.seq.to_ne_bytes());
         room.extend(header.port.to_ne_bytes());
         fill(room);
@@ -1191,6 +1202,17 @@ mod tests {
                 assert_eq!(writer.room.bytes.capacity(), capacity);
             }
         }
+    }
+
+    #[test]
+    fn a_marked_writer_marks_the_end_as_well() {
+        let mut writer = Writer::new(usize::MAX);
+        writer.message(REQUEST, &AddressBody::default(), |_| ());
+        writer.mark(flags::DUMP_INTR);
+        writer.done(7, 42, 0);
+        let bytes = writer.into_bytes();
+        let marks = messages(&bytes).map(|one| one.header.flags & flags::DUMP_INTR != 0);
+        assert_eq!(marks.collect::<Vec<_>>(), [false, true]);
     }
 
     #[test]

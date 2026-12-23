@@ -10,7 +10,7 @@
 //! states of ports are settings, and a port that works forwards.
 
 use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
-use core::time::Duration;
+use core::{ops::Bound, time::Duration};
 
 use crate::{
     time::Instant,
@@ -486,7 +486,15 @@ impl Stations {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (Mac, u16, Station)> + '_ {
-        self.entries.iter().map(|(&at, station)| {
+        self.from(Bound::Unbounded)
+    }
+
+    /// The stations from the one with an address and a VLAN on, in the order
+    /// of these.
+    pub fn from(&self, first: Bound<(Mac, u16)>) -> impl Iterator<Item = (Mac, u16, Station)> + '_ {
+        let first = first.map(|(mac, vid)| key(mac, vid));
+        let entries = self.entries.range((first, Bound::Unbounded));
+        entries.map(|(&at, station)| {
             let (mac, vid) = unkey(at);
             (mac, vid, *station)
         })
@@ -522,6 +530,19 @@ mod tests {
             protocol: ethertype::VLAN,
             control: 5 << 13 | vid,
         }
+    }
+
+    #[test]
+    fn a_walk_goes_on_behind_a_station() {
+        let mut stations = Stations::default();
+        for (mac, vid) in [(B, 0), (A, 7), (A, 0)] {
+            stations.hear(mac, vid, 1, at(0), 10);
+        }
+        let from = |first| stations.from(first).map(|(mac, vid, _)| (mac, vid));
+        assert!(from(Bound::Unbounded).eq([(A, 0), (A, 7), (B, 0)]));
+        assert!(from(Bound::Included((A, 7))).eq([(A, 7), (B, 0)]));
+        // Of a station that nobody heard.
+        assert!(from(Bound::Excluded((A, 3))).eq([(A, 7), (B, 0)]));
     }
 
     #[test]

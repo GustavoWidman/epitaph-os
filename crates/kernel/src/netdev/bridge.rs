@@ -20,6 +20,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
+    ops::Bound,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Duration,
 };
@@ -49,7 +50,7 @@ use crate::{
 /// The largest MTU, as on Linux.
 pub const MAX_MTU: usize = 65535;
 
-const SHARDS: usize = 64;
+pub const SHARDS: usize = 64;
 /// The most stations one shard learns: any station on a link can send frames
 /// from any address.
 const MOST_IN_SHARD: usize = 1024;
@@ -774,15 +775,19 @@ impl Bridge {
         }
     }
 
-    /// The stations, without those nobody heard for long.
-    pub fn stations(&self) -> Vec<(Mac, u16, Station)> {
+    /// The stations in `shard` from one on, at most `most`, that somebody
+    /// heard not long ago.
+    pub fn some_stations(
+        &self,
+        shard: usize,
+        from: Bound<(Mac, u16)>,
+        most: usize,
+    ) -> Vec<((Mac, u16), Station)> {
         let (now, ageing) = (inet::now(), self.layout().ageing());
-        let mut all = Vec::new();
-        for shard in &self.stations {
-            let shard = shard.lock();
-            all.extend(shard.iter().filter(|(.., s)| !s.expired(now, ageing)));
-        }
-        all
+        let shard = self.stations[shard].lock();
+        let heard = shard.from(from).filter(|(.., s)| !s.expired(now, ageing));
+        let some = heard.map(|(mac, vid, station)| ((mac, vid), station));
+        some.take(most).collect()
     }
 
     pub fn count_learned(&self) -> usize {

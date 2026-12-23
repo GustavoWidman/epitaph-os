@@ -3,6 +3,7 @@
 //! fdb` read and change them.
 
 use alloc::{sync::Arc, vec::Vec};
+use core::iter;
 
 use abi::{socket::AF_BRIDGE, Errno};
 use net::{
@@ -16,6 +17,7 @@ use net::{
 
 use super::{
     info,
+    link::numbered,
     request::{check_filter, parse, parse_filter, refuse, with, Answer, Dump, Result},
     tell,
 };
@@ -24,10 +26,11 @@ use crate::{
     namespace::Net,
     netdev::{
         above::bridge_of,
-        bridge::Bridge,
+        bridge::{Bridge, SHARDS},
         config::{Config, Link},
         Interface, Port,
     },
+    walk::{ByKey, Walk, MOST},
 };
 
 /// `NTF_*`: the entry is of the device itself, of its bridge, and stays where
@@ -138,12 +141,7 @@ fn master_of(config: &Config, link: &Link) -> Option<Arc<Interface>> {
     Some(master.interface.clone())
 }
 
-pub(super) fn dump_links(
-    net: &Net,
-    strict: bool,
-    request: &Message,
-    header: Header,
-) -> Result<Dump> {
+pub(super) fn dump_links(strict: bool, request: &Message, header: Header) -> Result<Dump> {
     let (body, attributes) = parse_filter::<LinkBody>(request, strict)?;
     check_filter(&attributes, &[ifla::EXT_MASK], strict)?;
     if strict && (body.hardware, body.flags, body.change, body.index) != (0, 0, 0, 0) {
@@ -151,24 +149,21 @@ pub(super) fn dump_links(
         return refuse(Errno::EINVAL, why);
     }
     let filter = attributes.u32(ifla::EXT_MASK)?.unwrap_or(0);
-    let config = net.config();
-    let mut listed = Vec::new();
-    for link in &config.links {
-        if let Some(master) = master_of(&config, link) {
-            listed.push((link.clone(), Some(master)));
-        }
-        if bridge_of(&link.interface).is_some() {
-            listed.push((link.clone(), None));
-        }
-    }
-    Ok(Dump::new(
-        header,
-        listed,
-        move |writer, header, (link, master)| {
-            let header = with(header, kind::NEW_LINK);
-            message(writer, header, link, master.as_deref(), filter)
-        },
-    ))
+    let mut walk = Walk::default();
+    let fill = move |net: &Net, writer: &mut Writer, header: Header| {
+        let config = net.config();
+        let header = with(header, kind::NEW_LINK);
+        // A port of a bridge, and a bridge itself.
+        let of = |link| {
+            let port = master_of(&config, link).map(|master| (link, Some(master)));
+            port.into_iter().chain(Some((link, None)))
+        };
+        walk.over(numbered(&config), of, |(link, master)| {
+            let shown = master.is_some() || bridge_of(&link.interface).is_some();
+            !shown || message(writer, header, link, master.as_deref(), filter)
+        })
+    };
+    Ok(Dump::streaming(header, fill))
 }
 
 /// The VLANs a request adds or removes, with their flags: single ones, and
@@ -363,28 +358,53 @@ pub fn station_changed(bridge: &Bridge, own: &Port, at: (Mac, u16), station: &St
     }
 }
 
-/// The entries of the bridge whose interface is `own`. An address of this
-/// machine is so in each VLAN of its port.
-fn entries(own: &Interface) -> Vec<Entry> {
-    let Some(bridge) = bridge_of(own) else {
-        return Vec::new();
-    };
-    let layout = bridge.layout();
-    let mut entries = Vec::new();
-    for (mac, vid, station) in bridge.stations() {
-        entries.extend(Entry::new(bridge, own, (mac, vid), station));
-        if !station.automatic {
-            continue;
-        }
-        let vlans = match layout.switch.place(station.port) {
-            Some(at) => &layout.switch.ports[at].vlans,
-            None => &layout.switch.own,
+/// How far a dump of the stations of bridges got.
+#[derive(Default)]
+struct Reached {
+    /// The index of the bridge.
+    bridge: usize,
+    walk: ByKey<(Mac, u16)>,
+    /// The station that it is at, and how many of its entries it had.
+    station: Option<(Mac, u16)>,
+    entries: usize,
+}
+
+impl Reached {
+    /// Goes on through the entries of the bridge whose interface is `own`, as
+    /// a [`Walk`] does. An address of this machine is so in each VLAN of its
+    /// port.
+    fn on(
+        &mut self,
+        own: &Interface,
+        mut visit: impl FnMut(Entry) -> bool,
+    ) -> core::result::Result<bool, Errno> {
+        let Some(bridge) = bridge_of(own) else {
+            return Ok(true);
         };
-        for vid in vlans.iter() {
-            entries.extend(Entry::new(bridge, own, (mac, vid), station));
-        }
+        let layout = bridge.layout();
+        let list = |shard, from| Ok(bridge.some_stations(shard, from, MOST));
+        let shards = (0..SHARDS).enumerate();
+        let (at, reached) = (&mut self.station, &mut self.entries);
+        self.walk.on(shards, list, |_, (mac, vid), station| {
+            if at.replace((mac, vid)) != Some((mac, vid)) {
+                *reached = 0;
+            }
+            let vlans = match layout.switch.place(station.port) {
+                Some(at) => &layout.switch.ports[at].vlans,
+                None => &layout.switch.own,
+            };
+            let others = station.automatic.then(|| vlans.iter());
+            let vids = iter::once(vid).chain(others.into_iter().flatten());
+            for vid in vids.skip(*reached) {
+                let entry = Entry::new(bridge, own, (mac, vid), station);
+                if entry.is_some_and(|entry| !visit(entry)) {
+                    return false;
+                }
+                *reached += 1;
+            }
+            true
+        })
     }
-    entries
 }
 
 pub(super) fn dump_stations(
@@ -409,24 +429,40 @@ pub(super) fn dump_stations(
         (of.unwrap_or(body.index), attributes.u32(nda::MASTER)?)
     };
     let master = master.unwrap_or(0);
-    let config = net.config();
-    if master != 0 && config.link(master).is_none() {
+    if master != 0 && net.config().link(master).is_none() {
         return Err(Errno::ENODEV.into());
     }
     if master != 0 || of != 0 {
         header.flags |= nlm::DUMP_FILTERED;
     }
-    let bridges = config
-        .links
-        .iter()
-        .filter(|link| master == 0 || link.index() == master);
-    let listed: Vec<Entry> = bridges
-        .flat_map(|link| entries(&link.interface))
-        .filter(|entry| of == 0 || entry.index as i32 == of)
-        .collect();
-    Ok(Dump::new(header, listed, |writer, header, entry| {
-        entry.message(writer, with(header, kind::NEW_NEIGHBOR))
-    }))
+    let mut reached = Reached::default();
+    let fill = move |net: &Net, writer: &mut Writer, header: Header| {
+        let config = net.config();
+        let header = with(header, kind::NEW_NEIGHBOR);
+        for (index, link) in numbered(&config) {
+            if index < reached.bridge || master != 0 && index != master as usize {
+                continue;
+            }
+            if index != reached.bridge {
+                reached = Reached {
+                    bridge: index,
+                    ..Reached::default()
+                };
+            }
+            let all = reached.on(&link.interface, |entry| {
+                of != 0 && entry.index as i32 != of || entry.message(writer, header)
+            })?;
+            if !all {
+                return Ok(false);
+            }
+            reached = Reached {
+                bridge: index + 1,
+                ..Reached::default()
+            };
+        }
+        Ok(true)
+    };
+    Ok(Dump::of_one(header, fill))
 }
 
 /// The address and VLAN a request names.
