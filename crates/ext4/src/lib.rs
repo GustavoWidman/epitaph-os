@@ -46,7 +46,7 @@ mod superblock;
 mod write;
 mod xattr;
 
-use core::fmt;
+use core::{fmt, ops::Range};
 
 pub use data::{Mapping, FILE_BLOCKS_MAX};
 pub use depth::Depth;
@@ -128,6 +128,12 @@ pub trait BlockSource {
     /// `len` bytes at byte `offset` of the filesystem. Both are multiples
     /// of 1024 and the range never crosses a 4096-byte boundary.
     fn read(&self, offset: u64, len: usize) -> Result<Self::Bytes, Error>;
+
+    /// [`BlockSource::read`] of bytes among others, those at `among`, which
+    /// are worth reading at the same time if these come from the disk.
+    fn read_with(&self, offset: u64, len: usize, _among: Range<u64>) -> Result<Self::Bytes, Error> {
+        self.read(offset, len)
+    }
 
     /// Whether the bytes at `offset` are in memory, so that a read of them
     /// waits for no disk.
@@ -534,6 +540,21 @@ impl<S: BlockSource> Filesystem<S> {
         Ok((place, within < table.used))
     }
 
+    /// The blocks of the inode table to read with that of inode `ino`, which
+    /// is in use: programs look at the files of a directory one after another,
+    /// and their inodes lie close to each other. None are past the last inode
+    /// in use, where the table may never have been written.
+    fn inodes_beside(&self, ino: u32) -> Range<u64> {
+        let sb = &self.sb;
+        let index = ino - 1;
+        let table = &self.inode_tables[(index / sb.inodes_per_group) as usize];
+        let per_block = sb.block_size / sb.inode_size;
+        let first = table.start >> sb.block_shift;
+        let block = first + u64::from(index % sb.inodes_per_group / per_block);
+        let end = first + u64::from(table.used.div_ceil(per_block));
+        superblock::read_with(block, first..end)
+    }
+
     /// Inode `ino`; with `unlinked`, also one without links.
     pub(crate) fn read_inode(&self, ino: u32, unlinked: bool) -> Result<Inode, Error> {
         let sb = &self.sb;
@@ -543,7 +564,7 @@ impl<S: BlockSource> Filesystem<S> {
         }
         let chunk = sb.inode_size.max(1024);
         let base = offset & !(chunk as u64 - 1);
-        let bytes = self.read_bytes(base, chunk as usize)?;
+        let bytes = self.read_bytes_with(base, chunk as usize, Some(self.inodes_beside(ino)))?;
         let start = (offset - base) as usize;
         inode::parse(
             sb,
@@ -558,6 +579,17 @@ impl<S: BlockSource> Filesystem<S> {
     /// transaction if it changed that block, else from the blocks committed
     /// but not yet in their places.
     fn read_bytes(&self, offset: u64, len: usize) -> Result<Bytes<'_, S::Bytes>, Error> {
+        self.read_bytes_with(offset, len, None)
+    }
+
+    /// [`Filesystem::read_bytes`] of bytes in a block of `among`, which are
+    /// read together if they are not in memory.
+    fn read_bytes_with(
+        &self,
+        offset: u64,
+        len: usize,
+        among: Option<Range<u64>>,
+    ) -> Result<Bytes<'_, S::Bytes>, Error> {
         if let Some(state) = &self.state {
             let block = offset >> self.sb.block_shift;
             if let Some(bytes) = state.latest(block) {
@@ -566,7 +598,15 @@ impl<S: BlockSource> Filesystem<S> {
             }
         }
         let block = offset >> self.sb.block_shift;
-        read_exact(&self.source, offset, len).map(|bytes| Bytes::Source(bytes, block))
+        let bytes = match among {
+            None => self.source.read(offset, len)?,
+            Some(among) => {
+                let shift = self.sb.block_shift;
+                let among = among.start << shift..among.end << shift;
+                self.source.read_with(offset, len, among)?
+            }
+        };
+        exactly(bytes, len).map(|bytes| Bytes::Source(bytes, block))
     }
 
     /// Filesystem block `block`.
@@ -583,7 +623,10 @@ pub(crate) fn read_exact<S: BlockSource>(
     offset: u64,
     len: usize,
 ) -> Result<S::Bytes, Error> {
-    let bytes = source.read(offset, len)?;
+    exactly(source.read(offset, len)?, len)
+}
+
+fn exactly<B: core::ops::Deref<Target = [u8]>>(bytes: B, len: usize) -> Result<B, Error> {
     if bytes.len() != len {
         return Err(Error::Io);
     }

@@ -77,36 +77,69 @@ impl Cache {
     /// with other pages is read once more on its own.
     pub fn page(&self, device: &BlockDevice, index: u64) -> Result<Arc<Page>, Errno> {
         let ahead = device.disk.read_ahead().min(READAHEAD);
-        self.page_until(device, index, index + 1 + ahead)
+        self.page_among(device, index, index..index + 1 + ahead)
     }
 
     /// [`Cache::page`], which if it has to read reads the missing pages
-    /// after it up to `end` as well.
-    fn page_until(
+    /// around it as well that are in `among`.
+    fn page_among(
         &self,
         device: &BlockDevice,
         index: u64,
-        mut end: u64,
+        mut among: Range<u64>,
     ) -> Result<Arc<Page>, Errno> {
         let pages = device.sectors().div_ceil(SECTORS_PER_PAGE);
         if index >= pages {
             return Err(Errno::EIO);
         }
+        // Whether the last read that this one started was of its page only.
+        // Only then is a failure surely this page's, so the loop goes on
+        // until it is. Each reader of a bad sector may so wait for the tries
+        // of the others, one after another, but none reports the failure of
+        // a page beside its own.
+        let mut alone = false;
         loop {
             let slot = match self.shard(index).get(index) {
-                Lookup::Absent => self.load(device, index, pages.min(end.max(index + 1)))?,
+                Lookup::Absent => {
+                    let is_missing = |at: &u64| matches!(self.shard(*at).get(*at), Lookup::Absent);
+                    let before = (among.start..index).rev().take_while(is_missing).count();
+                    let around = index - before as u64..among.end.clamp(index + 1, pages);
+                    alone = around.end - around.start == 1;
+                    self.load(device, index, around)?
+                }
                 slot => slot,
             };
             let (page, done) = match slot {
                 Lookup::Ready(page) => return Ok(page),
                 Lookup::Loading(page, done) => (page, done),
-                Lookup::Absent => return Err(Errno::EIO),
+                // Somebody else reads one of those before it.
+                Lookup::Absent => {
+                    among = index..index + 1;
+                    continue;
+                }
             };
             match self.shard(index).wait(index, page, &done) {
-                Err(Errno::EIO) if end > index + 1 => end = index + 1,
+                Err(Errno::EIO) if !alone => among = index..index + 1,
                 result => return result,
             }
         }
+    }
+
+    /// [`Cache::page`] of a filesystem that would soon read the rest of
+    /// `among` too. That stays within the disk's window.
+    pub fn page_with(
+        &self,
+        device: &BlockDevice,
+        index: u64,
+        among: Range<u64>,
+    ) -> Result<Arc<Page>, Errno> {
+        if let Lookup::Ready(page) = self.shard(index).get(index) {
+            return Ok(page);
+        }
+        let window = 1 << device.disk.read_ahead().max(1).ilog2();
+        let start = index & !(window - 1);
+        let among = among.start.max(start)..among.end.min(start + window);
+        self.page_among(device, index, among)
     }
 
     /// Whether the page at `index` is in memory.
@@ -114,21 +147,21 @@ impl Cache {
         matches!(self.shard(index).get(index), Lookup::Ready(_))
     }
 
-    /// Starts reading the page at `index`, unless another reader did
-    /// first, and the missing ones after it up to `end`. Returns what its
-    /// slot holds then.
+    /// Starts reading the pages of `range` up to the first that is not
+    /// missing. Returns what the slot of the one at `index` holds then, or
+    /// `Absent` if it was not reached.
     ///
     /// A filesystem reads its metadata here, also to delete the files of a
     /// program that ends for want of memory. The page at `index` therefore
     /// comes from what is kept for the kernel when nothing else is left.
-    fn load(&self, device: &BlockDevice, index: u64, end: u64) -> Result<Lookup, Errno> {
+    fn load(&self, device: &BlockDevice, index: u64, range: Range<u64>) -> Result<Lookup, Errno> {
         // A lookup after the read could find the slot empty, as a read that
         // failed leaves it.
         let mut first = Lookup::Absent;
         let mut batch = Batch::new(device);
         let done = batch.completion();
         let mut row = Row::default();
-        for next in index..end {
+        for next in range.clone() {
             let sector = next * SECTORS_PER_PAGE;
             let sectors = SECTORS_PER_PAGE.min(device.sectors().saturating_sub(sector));
             if sectors == 0 {
@@ -139,7 +172,7 @@ impl Cache {
             }
             // The disk fills the page but past the device's end.
             let page = match sectors {
-                SECTORS_PER_PAGE => row.page(next, end),
+                SECTORS_PER_PAGE => row.page(next, range.end),
                 _ => Page::new(),
             };
             let page = match page {
@@ -196,11 +229,11 @@ impl Cache {
             // Without its first page missing there is nothing to read.
             if ahead.start < end && !self.has(ahead.start) {
                 // A page read ahead that fails fails its own reader later.
-                let _ = self.load(device, ahead.start, end);
+                let _ = self.load(device, ahead.start, ahead.start..end);
             }
         }
         self.copy(offset, buf, |index| {
-            self.page_until(device, index, wanted.end)
+            self.page_among(device, index, index..wanted.end)
         })
     }
 
