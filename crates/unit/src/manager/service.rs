@@ -1149,9 +1149,19 @@ impl<F: Files> Manager<F> {
 
     /// A process the manager does not know was ended for lack of memory.
     pub(super) fn service_starved(&mut self, unit: UnitId) {
-        if !self.ran_out_of_memory(unit) {
-            return;
+        if self.ran_out_of_memory(unit) {
+            self.end_for_memory(unit);
         }
+    }
+
+    /// Others than the kernel ended processes of the service to free memory.
+    pub(super) fn service_short_of_memory(&mut self, unit: UnitId) {
+        if self.units[unit].unit.resources.oom_policy() != OomPolicy::Continue {
+            self.end_for_memory(unit);
+        }
+    }
+
+    fn end_for_memory(&mut self, unit: UnitId) {
         let outcome = Outcome::OutOfMemory;
         let at_once = self.units[unit].unit.resources.oom_policy() == OomPolicy::Kill;
         match self.service_state(unit).phase {

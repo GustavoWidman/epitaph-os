@@ -1170,6 +1170,10 @@ impl Init {
                         self.events.push_back(Event::Starved { unit });
                     }
                     if self.cgroups.is_empty(name) {
+                        if let Some(processes) = self.cgroups.killed_by_oomd(name) {
+                            self.events
+                                .push_back(Event::KilledByOomd { unit, processes });
+                        }
                         self.log.attribution.stopped(name);
                         self.events.push_back(Event::Empty { unit });
                     }
@@ -1383,6 +1387,13 @@ impl Init {
                 }
             );
             let starved = killed && name.is_some_and(|name| self.cgroups.has_starved(name));
+            let by_oomd = name
+                .filter(|_| killed)
+                .and_then(|name| self.cgroups.killed_by_oomd(name));
+            if let Some(processes) = by_oomd {
+                self.events
+                    .push_back(Event::KilledByOomd { unit, processes });
+            }
             self.events.push_back(Event::Exited {
                 unit,
                 pid,

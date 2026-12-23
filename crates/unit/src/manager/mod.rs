@@ -650,6 +650,13 @@ pub enum Event {
     Starved {
         unit: UnitId,
     },
+    /// systemd-oomd killed processes of a unit, as many as it says, or an
+    /// unknown number. This comes before the exits of those that the manager
+    /// started, which tell only of a signal.
+    KilledByOomd {
+        unit: UnitId,
+        processes: Option<u64>,
+    },
     /// The cgroup of a unit that is over has no processes. This may take as
     /// long as those run that `KillMode=` spared.
     Released {
@@ -1319,6 +1326,16 @@ impl<F: Files> Manager<F> {
                 State::Scope(_) => self.scope_starved(unit),
                 _ => {}
             },
+            Event::KilledByOomd { unit, processes } => {
+                let number = processes.map_or("some".into(), |number| number.to_string());
+                let text = format!("systemd-oomd killed {number} process(es) in this unit.");
+                self.log_unit(unit, 5, &text);
+                match self.units[unit].state {
+                    State::Service(_) => self.service_short_of_memory(unit),
+                    State::Scope(_) => self.scope_starved(unit),
+                    _ => {}
+                }
+            }
             Event::Released { unit } => self.units[unit].occupied = false,
             Event::Empty { unit } => match self.units[unit].state {
                 State::Service(_) => self.service_empty(unit),

@@ -2317,6 +2317,12 @@ mod calls {
         let mut world = scope(vec![("OOMPolicy", string("kill"))]);
         world.starve(100);
         assert_eq!(world.result("test.scope"), "oom-kill");
+        let mut world = scope(vec![]);
+        world.event(Event::KilledByOomd {
+            unit: world.id("test.scope"),
+            processes: None,
+        });
+        assert_eq!(world.result("test.scope"), "oom-kill");
         let mut world = scope(vec![("Delegate", Bool(true))]);
         world.event(Event::Starved {
             unit: world.id("test.scope"),
