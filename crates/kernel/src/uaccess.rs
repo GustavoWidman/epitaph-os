@@ -118,7 +118,7 @@ pub fn user_range(address: u64, len: usize) -> bool {
 
 /// Copies `dst.len()` bytes from user memory at `src`, and returns how many
 /// it copied before the first it could not read.
-fn copy_from_user_with(
+pub(crate) fn copy_from_user_with(
     src: u64,
     dst: &mut [u8],
     resolve: &mut dyn FnMut(VirtAddr) -> bool,
