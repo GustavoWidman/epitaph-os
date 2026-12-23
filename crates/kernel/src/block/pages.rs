@@ -63,6 +63,89 @@ pub enum Lookup {
     Absent,
 }
 
+/// How many pages [`Pages::look`] takes with one search and one time under the
+/// lock, which masks interrupts.
+const TOGETHER: usize = 16;
+
+/// The pages of a range one after another, looked up several at a time where
+/// more than one is wanted.
+#[derive(Default)]
+pub struct Look {
+    found: Option<Found>,
+    /// Slots that were empty.
+    empty: Range<u64>,
+}
+
+/// Ready pages, held.
+#[derive(Default)]
+struct Found {
+    pages: [Option<Arc<Page>>; TOGETHER],
+    /// The first of `pages` that was not handed out yet.
+    next: usize,
+}
+
+impl Found {
+    fn take(&mut self) -> Option<Arc<Page>> {
+        let page = self.pages.get_mut(self.next)?.take()?;
+        self.next += 1;
+        Some(page)
+    }
+}
+
+impl Look {
+    /// The ready page at `index`, the one after that of the last call, from
+    /// what was found or from another look at `pages`, which goes on up to
+    /// `end`.
+    pub fn ready(&mut self, pages: &Pages, index: u64, end: u64) -> Option<Arc<Page>> {
+        if self.is_empty(index) {
+            return None;
+        }
+        if let Some(page) = self.found.as_mut().and_then(Found::take) {
+            return Some(page);
+        }
+        if index + 1 < end {
+            return pages.look(index..end, self);
+        }
+        // A single page needs no room for others.
+        match pages.get(index) {
+            Lookup::Ready(page) => return Some(page),
+            Lookup::Loading(..) => {}
+            Lookup::Absent => self.empty = index..index + 1,
+        }
+        None
+    }
+
+    /// Whether the slot at `index` was empty, which somebody else may have
+    /// filled since.
+    pub fn is_empty(&self, index: u64) -> bool {
+        self.empty.contains(&index)
+    }
+}
+
+/// Holds the pages of a write.
+pub struct PageList {
+    /// Spares an allocation if it is the only one.
+    first: Option<Arc<Page>>,
+    others: Vec<Arc<Page>>,
+}
+
+impl PageList {
+    /// Room for `count` pages.
+    pub fn with_capacity(count: usize) -> PageList {
+        PageList {
+            first: None,
+            others: Vec::with_capacity(count.saturating_sub(1)),
+        }
+    }
+
+    pub fn push(&mut self, page: Arc<Page>) {
+        match self.first {
+            None => self.first = Some(page),
+            Some(_) => self.others.push(page),
+        }
+    }
+}
+
 pub struct Pages {
     slots: IrqSpinLock<PageMap<Slot>>,
     /// Where reclaim's sweep goes on from.
@@ -124,6 +207,40 @@ impl Pages {
     /// What the slot at `index` holds. A finished read settles first.
     pub fn get(&self, index: u64) -> Lookup {
         found(settled(&mut self.slots.lock(), index))
+    }
+
+    /// Gives `look` the ready pages from the start of `range` on, or the empty
+    /// slots there, as far as one search reaches, and returns the first page.
+    /// Neither may be there: the first page is still being read then, or could
+    /// not be.
+    fn look(&self, range: Range<u64>, look: &mut Look) -> Option<Arc<Page>> {
+        let found = look.found.insert(Found::default());
+        look.empty = 0..0;
+        let mut slots = self.slots.lock();
+        let indexes = range.clone().zip(slots.near_mut(range.start));
+        for ((index, slot), place) in indexes.zip(0..TOGETHER) {
+            let slot = match slot {
+                Some(slot) if look.empty.is_empty() => slot,
+                None if place == 0 || !look.empty.is_empty() => {
+                    look.empty = range.start..index + 1;
+                    continue;
+                }
+                _ => break,
+            };
+            // Who waits for a page alone checks it, as that takes a while.
+            if let Slot::Loading(load) = slot {
+                if self.checked || !load.done.is_done() || !load.is_good() {
+                    break;
+                }
+                *slot = Slot::Ready(load.page.clone(), true);
+            }
+            if let Slot::Ready(page, used) = slot {
+                *used = true;
+                found.pages[place] = Some(page.clone());
+            }
+        }
+        drop(slots);
+        found.take()
     }
 
     /// Hands `visit` the ready page at `index`, or `None`, under the lock:
@@ -637,17 +754,17 @@ impl Drop for Pages {
 /// gone if the read failed. Looks once whether it is over, as it may end at
 /// any moment: a second look could take one that failed for a page.
 fn settled(slots: &mut PageMap<Slot>, index: u64) -> Option<&mut Slot> {
-    let slot = slots.get_mut(index)?;
-    let read = match slot {
-        Slot::Loading(load) if load.done.is_done() => load.is_good().then(|| load.page.clone()),
-        _ => return slots.get_mut(index),
-    };
-    let Some(page) = read else {
-        slots.remove(index);
-        return None;
-    };
-    *slot = Slot::Ready(page, true);
-    slots.get_mut(index)
+    slots.get_if(index, |slot| {
+        if let Slot::Loading(load) = slot {
+            if load.done.is_done() {
+                if !load.is_good() {
+                    return false;
+                }
+                *slot = Slot::Ready(load.page.clone(), true);
+            }
+        }
+        true
+    })
 }
 
 /// What a reader finds in a settled `slot`, which it uses.

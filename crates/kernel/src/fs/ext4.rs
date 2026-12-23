@@ -77,7 +77,7 @@ use vfs::{
 
 use crate::{
     block::{
-        pages::{Lookup, Pages},
+        pages::{Look, Lookup, PageList, Pages},
         Batch, BlockDevice, BlockFile, Bounce, Completion, Op, Submitted, SECTOR_SIZE,
     },
     cgroup::memory::{self, Account, Choice, ForAll},
@@ -3857,14 +3857,20 @@ impl Node {
             // A page read ahead that fails fails its own reader later.
             let _ = self.load(ahead);
         }
+        let mut found = Look::default();
         let mut done = 0;
         while done < len {
             let at = offset + done as u64;
             let (index, within) = (at / PAGE, (at % PAGE) as usize);
             let chunk = (PAGE_SIZE - within).min(len - done);
-            let piece = self
-                .page(index, wanted.clone())
-                .and_then(|page| sink(contents::bytes(&page, within..within + chunk)));
+            let page = match found.ready(&self.pages, index, last + 1) {
+                Some(page) => Ok(page),
+                None => {
+                    found = Look::default();
+                    self.page(index, wanted.clone())
+                }
+            };
+            let piece = page.and_then(|page| sink(contents::bytes(&page, within..within + chunk)));
             match piece {
                 Ok(taken) => {
                     done += taken;
@@ -4239,7 +4245,8 @@ impl Node {
         // The pages are held until they are dirty, so reclaim cannot drop
         // them in between, and filled before the size covers them, so a
         // reader never sees a page this write has not reached.
-        let mut pages = Vec::with_capacity((last + 1 - first) as usize);
+        let mut pages = PageList::with_capacity((last + 1 - first) as usize);
+        let mut found = Look::default();
         let mut written = 0;
         let mut row = Row::default();
         let result = (|| {
@@ -4248,7 +4255,8 @@ impl Node {
                 let from = offset.max(start);
                 let to = end.min(start + PAGE);
                 let (at, want) = ((from - offset) as usize, (to - from) as usize);
-                if want == PAGE_SIZE && matches!(self.pages.get(index), Lookup::Absent) {
+                let ready = found.ready(&self.pages, index, last + 1);
+                if want == PAGE_SIZE && found.is_empty(index) {
                     // A page the write covers whole is filled before it
                     // enters the cache, with no zeroes first.
                     let fresh = memory::patiently(|| row.page(index, last + 1))?;
@@ -4270,7 +4278,9 @@ impl Node {
                     written = at + want;
                     continue;
                 }
-                let page = if want == PAGE_SIZE || start >= old_size {
+                let page = if let Some(page) = ready {
+                    page
+                } else if want == PAGE_SIZE || start >= old_size {
                     memory::patiently(|| self.pages.get_or_zero(index))?
                 } else {
                     self.page(index, index..last + 1)?
