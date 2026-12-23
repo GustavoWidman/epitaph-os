@@ -1113,24 +1113,30 @@ impl OpenFile {
     /// [`inotify`](crate::inotify) watches, if it read any.
     #[inline]
     pub fn accessed(&self, bytes: usize) {
-        if let Some(path) = &self.path {
-            if !self.flags().contains(OpenFlags::O_NOATIME) {
-                path.accessed();
-            }
-        }
+        self.move_access_time();
         if bytes > 0 {
             self.tell_use(WatchMask::IN_ACCESS);
         }
     }
 
-    /// Tells them that a system call listed the directory, if only to find
+    /// Records that a system call listed the directory, if only to find
     /// nothing more in it.
     #[inline]
     pub fn listed(&self) {
+        self.move_access_time();
         self.tell(WatchMask::IN_ACCESS);
     }
 
-    /// Tells them that a system call wrote `bytes` bytes, if it wrote any.
+    #[inline]
+    fn move_access_time(&self) {
+        if let Some(path) = &self.path {
+            if !self.flags().contains(OpenFlags::O_NOATIME) {
+                path.accessed();
+            }
+        }
+    }
+
+    /// Tells the watches that a system call wrote `bytes` bytes, if it wrote any.
     #[inline]
     pub fn modified(&self, bytes: usize) {
         if bytes > 0 {

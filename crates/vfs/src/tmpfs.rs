@@ -701,7 +701,7 @@ impl Node {
     /// Records a change to this directory's entries: `nlink_delta` for
     /// subdirectories gained or lost, and new `mtime` and `ctime`.
     fn dir_changed(&self, nlink_delta: i32, now: Timespec) {
-        let mut state = self.state.lock();
+        let mut state = self.change();
         state.nlink = state.nlink.wrapping_add_signed(nlink_delta);
         state.mtime = now;
         state.ctime = now;
@@ -1123,7 +1123,11 @@ impl Inode for Node {
     }
 
     fn awaits_access(&self, times: AccessTimes) -> bool {
-        self.file_type == FileType::Regular
+        let is_kept = matches!(
+            self.file_type,
+            FileType::Regular | FileType::Directory | FileType::Symlink
+        );
+        is_kept
             && match self.read_until.load(Ordering::Relaxed) {
                 i64::MAX => false,
                 until => times == AccessTimes::Strict || self.now().tv_sec >= until,
@@ -1550,8 +1554,7 @@ impl Inode for Node {
     }
 
     fn readdir(&self, cookie: u64, emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> Result<()> {
-        let now = self.now();
-        let mut state = self.state.lock();
+        let state = self.state.lock();
         let Body::Directory(dir) = &state.body else {
             return Err(Errno::ENOTDIR);
         };
@@ -1566,19 +1569,15 @@ impl Inode for Node {
                 break;
             }
         }
-        Node::touch_atime(&mut state, now, AccessTimes::Relative);
         Ok(())
     }
 
     fn readlink(&self) -> Result<Vec<u8>> {
-        let now = self.now();
-        let mut state = self.state.lock();
-        let Body::Symlink(target) = &state.body else {
-            return Err(Errno::EINVAL);
-        };
-        let target = target.to_vec();
-        Node::touch_atime(&mut state, now, AccessTimes::Relative);
-        Ok(target)
+        let state = self.state.lock();
+        match &state.body {
+            Body::Symlink(target) => Ok(target.to_vec()),
+            _ => Err(Errno::EINVAL),
+        }
     }
 
     fn privileged(&self) -> bool {
