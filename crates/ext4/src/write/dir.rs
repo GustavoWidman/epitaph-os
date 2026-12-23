@@ -81,6 +81,16 @@ pub(crate) struct Place {
     previous: Option<usize>,
 }
 
+/// Where the index of a directory leads for a name.
+struct Way {
+    kind: HashKind,
+    hash: u32,
+    /// One level for each index block on the way, the root first.
+    path: Vec<Level>,
+    /// The leaf below the last of them.
+    leaf: u64,
+}
+
 /// Entries that follow each other: those of a disk block, or of one of the
 /// two parts of an inline directory.
 #[derive(Clone, Copy)]
@@ -502,11 +512,11 @@ impl<S: BlockSource> Filesystem<S> {
         self.put(root_physical, root)
     }
 
-    /// The htree path to the leaf for `hash`: each index level's block,
-    /// followed entry and count, and the leaf's logical block.
-    fn htree_path(&self, dir: &Inode, hash: u32) -> Result<(Vec<Level>, u64), Error> {
+    /// The way through the index of `dir` to the leaf for `name`.
+    fn htree_path(&self, dir: &Inode, name: &[u8]) -> Result<Way, Error> {
         let root = self.dir_block(dir, 0)?;
-        let (_, levels, count) = self.dx_root(dir, &root)?;
+        let (kind, levels, count) = self.dx_root(dir, &root)?;
+        let hash = self.hash(kind, name);
         let mut path = Vec::with_capacity(levels + 1);
         let at = dx_search(&root, ROOT_ENTRIES_AT, count, hash);
         path.push(Level {
@@ -526,7 +536,12 @@ impl<S: BlockSource> Filesystem<S> {
             });
             child = dx_child(&node, NODE_ENTRIES_AT, at);
         }
-        Ok((path, child))
+        Ok(Way {
+            kind,
+            hash,
+            path,
+            leaf: child,
+        })
     }
 
     fn htree_add(
@@ -536,12 +551,12 @@ impl<S: BlockSource> Filesystem<S> {
         ino: u32,
         file_type: u8,
     ) -> Result<(), Error> {
-        let kind = {
-            let root = self.dir_block(dir, 0)?;
-            self.dx_root(dir, &root)?.0
-        };
-        let hash = self.hash(kind, name);
-        let (path, leaf) = self.htree_path(dir, hash)?;
+        let Way {
+            kind,
+            hash,
+            path,
+            leaf,
+        } = self.htree_path(dir, name)?;
         let region = self.leaf_region();
         if self.add_to_leaf(dir, leaf, name, ino, file_type)? {
             return Ok(());
@@ -716,11 +731,12 @@ impl<S: BlockSource> Filesystem<S> {
         let bs = self.sb.block_size as u64;
         let mut candidates: Vec<u64> = Vec::new();
         if self.indexed(dir) {
-            let root = self.dir_block(dir, 0)?;
-            let kind = self.dx_root(dir, &root)?.0;
-            drop(root);
-            let hash = self.hash(kind, name);
-            let (mut path, leaf) = self.htree_path(dir, hash)?;
+            let Way {
+                hash,
+                mut path,
+                leaf,
+                ..
+            } = self.htree_path(dir, name)?;
             candidates.push(leaf);
             let blocks = dir.size / bs;
             while let Some(next) = self.dx_next(dir, &mut path, hash)? {
