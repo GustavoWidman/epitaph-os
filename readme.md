@@ -181,11 +181,17 @@ cargo xtask test nixos
 a session on the default image looks like this:
 
 ```text
-Epitaph kernel entered entry=0xffffffff800131d0 memory_total_kib=512576 memory_free_kib=511556 initrd_bytes=1467892
-Epitaph cpu 0 up hardware_id=0x0 clock_hz=999450000 realtime_s=1797250878
+Epitaph kernel entered entry=0xffffffff805f89b0 memory_total_kib=500416 memory_free_kib=499368 initrd_bytes=6216388
+Epitaph cpu 0 up hardware_id=0x0 clock_hz=999988334 realtime_s=1797993820
+Epitaph random seed_bits=256 cpu_bits=256
+Epitaph random seeded ms=3
 Epitaph cpu 1 up hardware_id=0x1 clock_skew_ns=0
 Epitaph cpu 2 up hardware_id=0x2 clock_skew_ns=0
 Epitaph cpu 3 up hardware_id=0x3 clock_skew_ns=0
+Epitaph disk vda sectors=147456 sector_size=512 read_only=false flush=true fua=false discard=true write_zeroes=true
+Epitaph partition vda1 start=2048 sectors=131072
+Epitaph disk sr0 sectors=0 sector_size=2048 read_only=true flush=false fua=false discard=false write_zeroes=false
+Epitaph e1000e 82574 0000:00:02.0 eth0 mac=52:54:00:12:34:56 queues=2
 epitaph init started
 / # uname -sm
 Linux x86_64
@@ -236,9 +242,19 @@ expect, and a unit file in `/etc/systemd/system` is a service after `systemctl d
 ```text
 / # systemctl status dhcp
 ● dhcp.service - The address of eth0
-     Active: active (running) since 2026-12-16 15:45:35 UTC; 4s ago
+     Loaded: loaded (/etc/systemd/system/dhcp.service)
+     Active: active (running) since Wed 2026-12-23 02:44:33 UTC; 1ms ago
+   Main PID: 2 (udhcpc)
+      Tasks: 1 (limit: 594)
+     Memory: 28.0K (peak: 640.0K)
+        CPU: 1ms
+     CGroup: /system.slice/dhcp.service
+             └─2 /bin/udhcpc -f -i eth0 -s /etc/udhcpc.script
+
+[...]
+Dec 23 02:44:33 epitaph udhcpc[2]: udhcpc: lease of 10.0.2.15 obtained from 10.0.2.2, lease time 86400
 / # journalctl -u dhcp -n 1
-Dec 16 15:45:35 epitaph udhcpc[2]: udhcpc: lease of 10.0.2.15 obtained from 10.0.2.2, lease time 86400
+Dec 23 02:44:33 epitaph udhcpc[2]: udhcpc: lease of 10.0.2.15 obtained from 10.0.2.2, lease time 86400
 ```
 
 ## on a nixos machine
