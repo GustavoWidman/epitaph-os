@@ -197,8 +197,16 @@ impl Tally {
             ("kernel", kernel),
             ("kernel_stack", self.stacks),
             ("pagetables", self.tables),
+            // No virtual machine has tables of its own, there is no zswap,
+            // and no huge page is given to a program.
+            ("sec_pagetables", 0),
             ("vmalloc", self.buffers),
             ("shmem", self.shared),
+            ("zswap", 0),
+            ("zswapped", 0),
+            ("anon_thp", 0),
+            ("file_thp", 0),
+            ("shmem_thp", 0),
             ("inactive_anon", 0),
             ("active_anon", self.private + self.shared),
             ("inactive_file", self.files),
@@ -217,6 +225,8 @@ impl Tally {
             ("pgsteal", reclaimed.taken()),
             ("pgfault", self.faults),
             ("pgmajfault", self.major_faults),
+            ("thp_fault_alloc", 0),
+            ("thp_collapse_alloc", 0),
         ]) {
             let _ = writeln!(text, "{name} {count}");
         }
