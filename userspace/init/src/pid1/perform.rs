@@ -8,6 +8,7 @@ use unit::config::sandbox::Namespace;
 use unit::config::socket::Socket;
 use unit::config::Body;
 
+use super::cgroups::Headroom;
 use super::privileges::Identity;
 use super::shared::Shared;
 use super::*;
@@ -1034,7 +1035,7 @@ impl Init {
 
     /// Says what a unit has used, if that is worth a line in the log.
     fn account(&mut self, name: &Name) {
-        let usage = self.cgroups.usage(name);
+        let usage = self.cgroups.usage(name, &mut Headroom::default());
         let (cpu, peak) = (usage.cpu.unwrap_or(0), usage.memory_peak.unwrap_or(0));
         if cpu < SEC && peak < 64 << 20 {
             return;

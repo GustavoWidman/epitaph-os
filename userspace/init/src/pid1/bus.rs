@@ -14,6 +14,7 @@ use unit::bus::{self, Caller, Dispatch};
 use unit::manager::{Action, Event, JobId, Pid, Refusal, UnitId};
 use unit::value::Usec;
 
+use super::cgroups::Headroom;
 use super::file_calls::{Held, Return};
 use super::{owner_of, sockets, unit_behind, Init, Source};
 use crate::sys;
@@ -522,7 +523,7 @@ impl Init {
             environment: &self.environment,
             measure: &|name| {
                 (
-                    self.cgroups.usage(name),
+                    self.cgroups.usage(name, &mut Headroom::default()),
                     self.stored.get(name).map_or(0, Vec::len),
                 )
             },
