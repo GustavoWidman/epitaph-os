@@ -30,7 +30,7 @@ use crate::{
     epoll, fatal,
     fs::{
         self,
-        caches::{self, DIRTY_LIMITS},
+        caches::{self, DIRTY_LIMITS, DIRTY_PERIODS},
         devpts,
     },
     inet::{
@@ -1097,10 +1097,31 @@ static SYS_VM: Table = Table {
             ),
         ),
         (
+            "dirty_expire_centisecs",
+            Entry::Control(
+                || limit(&DIRTY_PERIODS.expire),
+                |text| set_period(&DIRTY_PERIODS.expire, text),
+            ),
+        ),
+        (
             "dirty_ratio",
             Entry::Control(
                 || line(DIRTY_LIMITS.ratio()),
                 |text| DIRTY_LIMITS.set_ratio(positive(text)?),
+            ),
+        ),
+        (
+            "dirty_writeback_centisecs",
+            Entry::Control(
+                || limit(&DIRTY_PERIODS.writeback),
+                |text| set_period(&DIRTY_PERIODS.writeback, text),
+            ),
+        ),
+        (
+            "dirtytime_expire_seconds",
+            Entry::Control(
+                || limit(&DIRTY_PERIODS.times),
+                |text| set_period(&DIRTY_PERIODS.times, text),
             ),
         ),
         ("drop_caches", Entry::Control(|| line(0), drop_caches)),
@@ -1342,6 +1363,13 @@ fn limit(limit: &AtomicU32) -> String {
 /// Sets `limit` to the number in `text`.
 fn set_limit(limit: &AtomicU32, text: &[u8]) -> vfs::Result<()> {
     set_within(limit, 0..=i32::MAX as u32, text)
+}
+
+/// Sets one of [`DIRTY_PERIODS`] to the number in `text`.
+fn set_period(period: &AtomicU32, text: &[u8]) -> vfs::Result<()> {
+    set_limit(period, text)?;
+    caches::periods_changed();
+    Ok(())
 }
 
 /// Sets `limit` to the number in `text`, which has to be in `range`.

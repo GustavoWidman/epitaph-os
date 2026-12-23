@@ -50,10 +50,13 @@ use core::{
 
 use abi::Errno;
 use cairn::{Error, Promise, Volume};
-use vfs::{Dev, FileSystem, FsStats, Handle, Inode, NameLock, TrimRange, WriteErrors, PAGE_SIZE};
+use vfs::{
+    dirty::Due, Dev, FileSystem, FsStats, Handle, Inode, NameLock, TrimRange, WriteErrors,
+    PAGE_SIZE,
+};
 
 use super::{
-    caches::{dirty_for_disks, dirty_thresholds, make_room},
+    caches::{dirty_for_disks, dirty_thresholds, make_room, DIRTY_PERIODS},
     clock::{Clock, Clocked, InMemory},
     mounts::{self, Found, Mount, Mounts, OnDisk},
 };
@@ -354,12 +357,16 @@ impl Shared {
         if self.read_only.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let written = self.write_back_all();
+        self.write_back_all().and(self.save_and_commit())
+    }
+
+    /// Commits, with a checkpoint if the last one is old.
+    fn save_and_commit(&self) -> Result<(), Errno> {
         let is_old = || {
             let age = time::now().saturating_duration_since(*self.saved.lock());
             age >= CHECKPOINT_INTERVAL
         };
-        written.and(self.save_if(is_old).and_then(|()| self.commit(None)))
+        self.save_if(is_old).and_then(|()| self.commit(None))
     }
 
     /// Writes everything out and takes a checkpoint, once nothing changes the
@@ -737,39 +744,64 @@ impl Shared {
     }
 }
 
+/// Has every flusher look at [`DIRTY_PERIODS`] again.
+pub(super) fn wake_flushers() {
+    for shared in mounted() {
+        shared.flusher.wake_all();
+    }
+}
+
 /// Runs the flusher of `shared`: writes everything back and commits every
-/// [`COMMIT_INTERVAL`], and whenever a writer kicks it. Between commits it
-/// writes back the files [`Shared::write_back_soon`] names.
+/// [`COMMIT_INTERVAL`], and whenever a writer kicks it. Data goes to the disk
+/// more often, or not by itself, if [`DIRTY_PERIODS`] ask for that. In between
+/// it writes back the files [`Shared::write_back_soon`] names.
 fn flusher(shared: Arc<Shared>) {
-    let mut deadline = time::now() + COMMIT_INTERVAL;
+    let since_boot = || Duration::from_nanos(time::now().as_nanos());
+    let mut due = Due::new(COMMIT_INTERVAL, since_boot());
     loop {
-        let commit = shared
+        let longest = DIRTY_PERIODS.longest();
+        let left = due.next(longest).saturating_sub(since_boot());
+        let is_kicked = shared
             .flusher
-            .wait_until_deadline(Some(deadline), || {
+            .wait_until_deadline(Some(time::now() + left), || {
                 if shared.kick.swap(false, Ordering::AcqRel) || shared.stop.load(Ordering::Acquire)
                 {
                     return Some(true);
                 }
-                (!shared.soon.lock().is_empty()).then_some(false)
+                let looks = !shared.soon.lock().is_empty() || DIRTY_PERIODS.longest() != longest;
+                looks.then_some(false)
             })
-            .unwrap_or(true);
+            .unwrap_or(false);
         if shared.stop.load(Ordering::Acquire) {
             return;
         }
         let soon = core::mem::take(&mut *shared.soon.lock());
-        let commit = commit || time::now() >= deadline;
-        if commit {
-            deadline = time::now() + COMMIT_INTERVAL;
+        let (mut writes, mut commits) = due.take(since_boot(), longest);
+        if is_kicked {
+            due.done(since_boot());
+            (writes, commits) = (true, true);
         }
         if shared.writable().is_err() {
             continue;
         }
-        if !commit {
-            // An error is the file's next `fsync`'s to tell.
-            let _ = shared.write_back_files(|_| soon.into_iter().collect());
-            continue;
-        }
-        if let Err(err) = shared.sync() {
+        // An error of data is the file's next `fsync`'s to tell.
+        let committed = match (writes, commits) {
+            (true, true) => shared.sync(),
+            (true, false) => {
+                let _ = shared.write_back_all();
+                Ok(())
+            }
+            (false, _) => {
+                if !soon.is_empty() {
+                    let _ = shared.write_back_files(|_| soon.into_iter().collect());
+                }
+                match commits {
+                    true => shared.save_and_commit(),
+                    false => Ok(()),
+                }
+            }
+        };
+        if let Err(err) = committed {
             log!(
                 Error,
                 "Epitaph cairn: commit on {} failed: {err:?}",

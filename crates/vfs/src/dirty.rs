@@ -1,6 +1,7 @@
-//! How many pages of files may wait for their disks.
+//! How many pages of files may wait for their disks, and how long.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::time::Duration;
 
 use abi::Errno;
 
@@ -141,14 +142,147 @@ impl Default for Limits {
     }
 }
 
+/// The settings of how long pages of files wait for their disks.
+pub struct Periods {
+    /// `dirty_writeback_centisecs`: how often Linux looks for old pages, or 0
+    /// for never.
+    pub writeback: AtomicU32,
+    /// `dirty_expire_centisecs`: how old they are then.
+    pub expire: AtomicU32,
+    /// `dirtytime_expire_seconds`: how long a time of a file waits that
+    /// nothing else changed with. Here it waits no longer than data does.
+    pub times: AtomicU32,
+}
+
+impl Periods {
+    /// As on Linux.
+    pub const fn new() -> Self {
+        Self {
+            writeback: AtomicU32::new(500),
+            expire: AtomicU32::new(3000),
+            times: AtomicU32::new(12 * 60 * 60),
+        }
+    }
+
+    /// The longest that a page waits on Linux, or `None` if it may wait for
+    /// ever.
+    pub fn longest(&self) -> Option<Duration> {
+        let writeback = self.writeback.load(Ordering::Relaxed);
+        let expire = self.expire.load(Ordering::Relaxed);
+        let centis = u64::from(writeback) + u64::from(expire);
+        (writeback != 0).then(|| Duration::from_millis(centis * 10))
+    }
+}
+
+impl Default for Periods {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// When a filesystem writes its data back and when it commits: both every so
+/// often, and data sooner if [`Periods::longest`] is less, or not by itself if
+/// that is `None`. Times are since boot.
+pub struct Due {
+    every: Duration,
+    written: Duration,
+    committed: Duration,
+}
+
+impl Due {
+    pub fn new(every: Duration, now: Duration) -> Self {
+        Self {
+            every,
+            written: now,
+            committed: now,
+        }
+    }
+
+    /// When something is due next.
+    pub fn next(&self, longest: Option<Duration>) -> Duration {
+        let commit = self.committed + self.every;
+        longest.map_or(commit, |longest| commit.min(self.written + longest))
+    }
+
+    /// Whether it is time to write data back, and to commit, which the caller
+    /// does then.
+    pub fn take(&mut self, now: Duration, longest: Option<Duration>) -> (bool, bool) {
+        let commits = now >= self.committed + self.every;
+        let writes = longest.is_some_and(|longest| commits || now >= self.written + longest);
+        if commits {
+            self.committed = now;
+        }
+        if writes {
+            self.written = now;
+        }
+        (writes, commits)
+    }
+
+    /// Both were just done.
+    pub fn done(&mut self, now: Duration) {
+        (self.written, self.committed) = (now, now);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use alloc::vec::Vec;
+
     use super::*;
 
     const PAGE: u64 = PAGE_SIZE as u64;
 
     fn thresholds(background: usize, most: usize) -> Thresholds {
         Thresholds { background, most }
+    }
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    fn periods(writeback: u32, expire: u32) -> Option<Duration> {
+        let periods = Periods::new();
+        periods.writeback.store(writeback, Ordering::Relaxed);
+        periods.expire.store(expire, Ordering::Relaxed);
+        periods.longest()
+    }
+
+    #[test]
+    fn data_goes_with_the_commits_unless_it_is_wanted_sooner() {
+        let longest = Periods::new().longest();
+        assert_eq!(longest, Some(35 * SECOND));
+        for longest in [longest, periods(500, 0), periods(u32::MAX, u32::MAX)] {
+            let mut due = Due::new(5 * SECOND, SECOND);
+            assert_eq!(due.next(longest), 6 * SECOND);
+            assert_eq!(due.take(5 * SECOND, longest), (false, false));
+            assert_eq!(due.take(7 * SECOND, longest), (true, true));
+            assert_eq!(due.next(longest), 12 * SECOND);
+        }
+    }
+
+    #[test]
+    fn data_may_go_sooner_than_the_commits() {
+        let longest = periods(50, 150);
+        let mut due = Due::new(5 * SECOND, Duration::ZERO);
+        let mut seen = Vec::new();
+        while seen.len() < 4 {
+            let next = due.next(longest);
+            seen.push((next.as_secs(), due.take(next, longest)));
+        }
+        let (pass, both) = ((true, false), (true, true));
+        assert_eq!(seen, [(2, pass), (4, pass), (5, both), (7, pass)]);
+    }
+
+    #[test]
+    fn data_waits_for_ever_without_a_period() {
+        let longest = periods(0, 1);
+        assert_eq!(longest, None);
+        let mut due = Due::new(5 * SECOND, Duration::ZERO);
+        assert_eq!(due.next(longest), 5 * SECOND);
+        assert_eq!(due.take(5 * SECOND, longest), (false, true));
+        // It is overdue once there is one again.
+        let longest = periods(1, 1);
+        assert_eq!(due.take(5 * SECOND, longest), (true, false));
+        due.done(8 * SECOND);
+        assert_eq!(due.take(8 * SECOND, longest), (false, false));
     }
 
     #[test]

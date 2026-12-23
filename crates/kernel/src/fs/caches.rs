@@ -6,7 +6,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use vfs::{
-    dirty::{Limits, Thresholds},
+    dirty::{Limits, Periods, Thresholds},
     PAGE_SIZE,
 };
 
@@ -40,6 +40,15 @@ pub(super) fn dirty_for_disks() -> usize {
 
 /// The settings of how many pages may be dirty.
 pub static DIRTY_LIMITS: Limits = Limits::new();
+
+/// The settings of how long pages stay dirty.
+pub static DIRTY_PERIODS: Periods = Periods::new();
+
+/// Has every flusher go by [`DIRTY_PERIODS`] as they are now.
+pub fn periods_changed() {
+    ext4::wake_flushers();
+    cairn::wake_flushers();
+}
 
 /// How many pages may be dirty, of those that are and free memory. Dirty
 /// pages cannot be dropped for room, so memory that programs hold does not
