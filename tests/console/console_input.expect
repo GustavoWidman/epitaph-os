@@ -1,7 +1,8 @@
 # The kernel's console test reads one line through the receive interrupt
-# and echoes it back.
+# and echoes it back. It comes after all others.
 boot ktest
-timeout 45
+timeout boot
 expect ^Epitaph ktest console ready$
+timeout 45
 send hello from xtask
 expect ^Epitaph console echo: hello from xtask$
