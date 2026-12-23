@@ -970,6 +970,7 @@ fn mount_and_slice() {
     let mut world = World::new(&[
         ("srv.mount", "[Unit]\nDefaultDependencies=no\n[Mount]\nWhat=tmpfs\nWhere=/srv\nType=tmpfs\nOptions=nosuid"),
         ("app-web.slice", "[Unit]\nDefaultDependencies=no\n[Slice]\nCPUWeight=250\nMemoryHigh=4M\nMemoryLow=2M\nStartupMemoryLow=3M"),
+        ("tight.slice", "[Unit]\nDefaultDependencies=no\n[Slice]\nMemoryMax=1\nMemoryLow=5000"),
     ]);
     world.start("srv.mount");
     world.start("app-web.slice");
@@ -989,6 +990,11 @@ fn mount_and_slice() {
     assert_eq!(slice["MemoryMin"], U64(0));
     assert_eq!(slice["MemoryLow"], U64(2 << 20));
     assert_eq!(slice["StartupMemoryLow"], U64(3 << 20));
+    // What the kernel makes pages of is told as it was set.
+    world.start("tight.slice");
+    let tight = unit(&world, "tight.slice", "Slice");
+    assert_eq!(tight["MemoryMax"], U64(1));
+    assert_eq!(tight["MemoryLow"], U64(5000));
     assert_eq!(slice["MemorySwapMax"], U64(INFINITY));
     assert_eq!(slice["CPUWeight"], U64(250));
     assert_eq!(slice["TasksMax"], U64(INFINITY));

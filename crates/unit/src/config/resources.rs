@@ -341,17 +341,17 @@ impl Resources {
                 false => Outcome::NotApplied,
             });
         }
-        let memory = |value: &str| match amount(value, host.memory) {
-            Some(INFINITY) => Ok(INFINITY),
-            Some(bytes) if bytes >= PAGE => Ok(bytes / PAGE * PAGE),
-            Some(_) => Err("less than a page".to_string()),
+        // A share of the memory is a number of pages, an amount what it says.
+        let any_memory = |value: &str| match amount(value, host.memory) {
+            Some(bytes) if value.ends_with('%') => Ok(bytes / PAGE * PAGE),
+            Some(bytes) => Ok(bytes),
             None => Err("not an amount of memory".to_string()),
         };
-        // No protection, or nothing in swap, is a setting too.
-        let any_memory = |value: &str| match amount(value, host.memory) {
-            Some(INFINITY) => Ok(INFINITY),
-            Some(bytes) => Ok(bytes / PAGE * PAGE),
-            None => Err("not an amount of memory".to_string()),
+        // No protection, or nothing in swap, is a setting too, but no memory
+        // is none.
+        let memory = |value: &str| match any_memory(value)? {
+            0 => Err("no memory at all".to_string()),
+            bytes => Ok(bytes),
         };
         let protection = |value: &str| match value {
             "" => Ok(0),
@@ -762,6 +762,11 @@ impl Resources {
             INFINITY => "max".to_string(),
             limit => limit.to_string(),
         };
+        // The kernel counts pages. A limit below one leaves room for nothing.
+        let memory = |bytes: u64| match bytes {
+            INFINITY => limit(bytes),
+            _ => limit(bytes / PAGE * PAGE),
+        };
         let quota = match self.cpu_quota {
             INFINITY => format!("max {}", self.cpu_period),
             quota => {
@@ -779,11 +784,11 @@ impl Resources {
         [
             ("cpu.weight", self.cpu_weight.unwrap_or(100).to_string()),
             ("cpu.max", quota),
-            ("memory.min", limit(self.memory_min)),
-            ("memory.low", limit(self.memory_low)),
-            ("memory.high", limit(self.memory_high)),
-            ("memory.max", limit(self.memory_max)),
-            ("memory.swap.max", limit(self.memory_swap_max)),
+            ("memory.min", memory(self.memory_min)),
+            ("memory.low", memory(self.memory_low)),
+            ("memory.high", memory(self.memory_high)),
+            ("memory.max", memory(self.memory_max)),
+            ("memory.swap.max", memory(self.memory_swap_max)),
             ("memory.oom.group", u8::from(together).to_string()),
             ("pids.max", limit(self.tasks_max.unwrap_or(INFINITY))),
         ]
