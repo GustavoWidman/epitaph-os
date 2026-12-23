@@ -110,6 +110,10 @@ impl<T: Copy, const N: usize> Stack<T, N> {
         true
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
     /// Room for half the stack, which a refill fills.
     pub(super) fn refill_count(&self) -> usize {
         (self.limit / 2).saturating_sub(self.len)

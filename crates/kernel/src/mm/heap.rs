@@ -158,13 +158,38 @@ impl KernelAllocator {
     }
 }
 
+/// An object for `layout` out of a slab made of a page that this CPU has at
+/// hand, or null if it has none. The caches of the CPU are busy while it looks
+/// for an object, so a new slab gets its page from the free lists alone; these
+/// pages remain when there are none.
+pub(crate) fn alloc_at_hand(layout: Layout) -> *mut u8 {
+    let Some(class) = size_class(layout) else {
+        return null_mut();
+    };
+    let Some(page) = frame::take_at_hand() else {
+        return null_mut();
+    };
+    let mut heap = HEAP.lock();
+    heap.caches[class].push(slab_of_block(class, page, 0));
+    let object = heap.allocate(class);
+    drop(heap);
+    let size = SIZE_CLASSES[class] as u32;
+    let payer = cache::with_objects(class, |_, ahead| memory::take_bytes(ahead, size));
+    // SAFETY: the object is of the class and was free, as the slab had one.
+    unsafe { hand_out(class, object, payer.unwrap_or(0)) };
+    object
+}
+
 unsafe impl GlobalAlloc for KernelAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let mut object = unsafe { self.alloc_once(layout) };
-        // A slab that found no frame held the heap's lock; reclaim and try
-        // again now that nothing here holds it. A large allocation has
-        // reclaimed already, in `alloc_large`.
+        // A slab that found no frame held the heap's lock; take one of this
+        // CPU's, or reclaim and try again, now that nothing here holds it. A
+        // large allocation has done so already, in `alloc_large`.
         if size_class(layout).is_some() {
+            if object.is_null() {
+                object = alloc_at_hand(layout);
+            }
             for _ in 0..frame::RECLAIM_TRIES {
                 if !object.is_null() || !frame::reclaim_for(0) {
                     break;
@@ -347,6 +372,11 @@ fn new_slab(class: usize) -> Option<usize> {
         None if wanted > 0 => (frame::alloc_frames_once(0)?, 0),
         None => return None,
     };
+    Some(slab_of_block(class, slab, order))
+}
+
+/// Makes the free block of `2^order` pages at `slab` one of free objects.
+fn slab_of_block(class: usize, slab: PhysAddr, order: usize) -> usize {
     let size = SIZE_CLASSES[class];
     let mut next = null_mut();
     for index in (0..(PAGE_SIZE << order) / size).rev() {
@@ -363,7 +393,7 @@ fn new_slab(class: usize) -> Option<usize> {
     }
     frame::page_info(slab).set_slab(0, 0);
     count_slab(class, 1 << order);
-    Some(slab.pfn())
+    slab.pfn()
 }
 
 /// The first page of the slab of `class` that `object` is in.
