@@ -121,9 +121,16 @@ pub(crate) fn build_service_manager(target: Target) -> Result<PathBuf, String> {
 }
 
 pub(crate) fn build_translator(target: Target) -> Result<PathBuf, String> {
+    translator_with(target, &[])
+}
+
+/// Builds the translator with more arguments for cargo.
+pub(crate) fn translator_with(target: Target, options: &[&str]) -> Result<PathBuf, String> {
     let dir = workspace_root().join("userspace/translator");
     run_command(
-        Command::new(dir.join("build")).arg(target.as_str()),
+        Command::new(dir.join("build"))
+            .arg(target.as_str())
+            .args(options),
         "build the translator",
     )?;
     Ok(dir
