@@ -544,8 +544,9 @@ pub struct Volume<D> {
     /// never does.
     pub most_memory: usize,
     /// How many leaves of a file lose their extents in one record at most,
-    /// when a large one goes, becomes shorter or gets a large hole. All of them are in memory
-    /// for that, and others wait for the volume meanwhile. Two at least.
+    /// when a large one goes, becomes shorter or gets a large hole. All of
+    /// them are in memory for that, and others wait for the volume meanwhile.
+    /// Two at least.
     pub at_once: usize,
     /// The time of the changes to come, in nanoseconds since 1970.
     pub now: i64,
