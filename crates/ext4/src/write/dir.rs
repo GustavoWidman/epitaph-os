@@ -71,13 +71,15 @@ fn put_entry(block: &mut [u8], at: usize, ino: u32, rec_len: usize, name: &[u8],
 }
 
 /// An entry of a directory and the inode it names: the region of the
-/// directory it is in, its offset there and that of the entry before it.
+/// directory it is in, its offset there, its length, and the offset of the
+/// entry before it.
 /// Good until something else in the directory changes than what its entries
 /// name.
 pub(crate) struct Place {
     pub(crate) ino: u32,
     region: Region,
     at: usize,
+    len: u16,
     previous: Option<usize>,
 }
 
@@ -723,6 +725,7 @@ impl<S: BlockSource> Filesystem<S> {
                         ino: raw.ino,
                         region,
                         at,
+                        len: raw.len as u16,
                         previous,
                     });
                     return Ok(false);
@@ -818,20 +821,15 @@ impl<S: BlockSource> Filesystem<S> {
         let Place {
             region,
             at,
+            len,
             previous,
             ..
         } = entry;
         match previous {
-            Some(before) => {
-                let len = match region {
-                    Region::Block(physical) => le16(&self.read_block(physical)?, at + 4),
-                    Region::Inline(part) => le16(self.inline_regions(dir)?[part].0, at + 4),
-                };
-                self.edit_head(dir, region, before, |head| {
-                    let merged = le16(head, 4) + len;
-                    set16(head, 4, merged);
-                })
-            }
+            Some(before) => self.edit_head(dir, region, before, |head| {
+                let merged = le16(head, 4) + len;
+                set16(head, 4, merged);
+            }),
             None => self.edit_head(dir, region, at, |head| set32(head, 0, 0)),
         }
     }
