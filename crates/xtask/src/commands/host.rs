@@ -35,8 +35,12 @@ const ALONE: [&str; 2] = [
 
 /// What looks at NixOS systems from outside: a comparison of the units of two
 /// versions of the modules, and a look for packages that the binary cache does
-/// not have.
-const SYSTEMS: [&str; 2] = ["nixos/test_restarts.py", "nixos/test_cached.py"];
+/// not have. The last one tests which run of the checks a release believes.
+const PYTHON: [&str; 3] = [
+    "nixos/test_restarts.py",
+    "nixos/test_cached.py",
+    ".github/scripts/test_checked.py",
+];
 
 /// Runs the tests of `part`, or all of them.
 pub(crate) fn host(part: Option<HostPart>) -> Result<(), String> {
@@ -92,7 +96,7 @@ fn services() -> [Lane<'static>; 4] {
             run_command(&mut command, "tests of the service manager")
         }),
         Box::new(|| {
-            for script in SYSTEMS {
+            for script in PYTHON {
                 let mut command = Command::new("python3");
                 command.current_dir(workspace_root()).arg(script);
                 run_command(&mut command, script)?;
