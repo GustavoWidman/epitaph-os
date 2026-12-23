@@ -701,6 +701,26 @@ pub fn ioctl(fd: i32, cmd: u32, arg: u64) -> Result {
             crate::fs::ext4::fiemap(&**path.inode(), arg)?;
             Ok(0)
         }
+        Ioctl::FIBMAP
+            if file
+                .path()
+                .is_some_and(|path| path.file_type() == FileType::Regular) =>
+        {
+            process::require(Capability::SysRawio)?;
+            let block: i32 = uaccess::read(arg)?;
+            let block = u32::try_from(block).map_err(|_| Errno::EINVAL)?;
+            let path = file.path().ok_or(Errno::ENOTTY)?;
+            let found = crate::fs::ext4::physical_block(&**path.inode(), block);
+            let found = found.and_then(|at| i32::try_from(at).map_err(|_| Errno::ERANGE));
+            uaccess::write(arg, &found.unwrap_or(0))?;
+            found.map(|_| 0)
+        }
+        Ioctl::FIGETBSZ if file.path().is_some() => {
+            let stats = file.path().and_then(|path| path.filesystem().stats());
+            let size = stats.map_or(PAGE_SIZE as u64, |stats| stats.block_size);
+            uaccess::write(arg, &(size as i32))?;
+            Ok(0)
+        }
         Ioctl::FIFREEZE | Ioctl::FITHAW => {
             process::require(Capability::SysAdmin)?;
             let filesystem = file.path().map(|path| path.filesystem());

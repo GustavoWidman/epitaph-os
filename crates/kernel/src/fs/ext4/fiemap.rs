@@ -1,4 +1,4 @@
-//! `FS_IOC_FIEMAP`: where on the disk the parts of a file are.
+//! `FS_IOC_FIEMAP` and `FIBMAP`: where on the disk the parts of a file are.
 
 use abi::Errno;
 use vfs::{Inode, Result};
@@ -138,6 +138,20 @@ pub fn fiemap(inode: &dyn Inode, arg: u64) -> Result<()> {
     }
     header[2] = u64::from(flags & SYNC) | (u64::from(count) << 32);
     uaccess::write(arg, &header)
+}
+
+/// Which block of the disk has block `block` of the file, once its data is
+/// there: 0 for a hole, for a block without data yet and for what the inode
+/// has itself. `EINVAL` for a file that is not of ext4.
+pub fn physical_block(inode: &dyn Inode, block: u32) -> Result<u64> {
+    let any: &dyn core::any::Any = inode;
+    let node = any.downcast_ref::<Node>().ok_or(Errno::EINVAL)?;
+    node.write_back()?;
+    let bs = node.shared.block_size;
+    let start = u64::from(block) * bs;
+    let extent = node.next_extent(start, start + bs, false)?;
+    let is_there = |extent: &Extent| extent.flags == 0;
+    Ok(extent.filter(is_there).map_or(0, |run| run.physical / bs))
 }
 
 /// Makes the file a swap file: gives its first bytes and its size to

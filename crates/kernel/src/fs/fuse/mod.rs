@@ -352,8 +352,13 @@ impl FileSystem for FuseFs {
 
     /// Without the server, which not everyone may ask.
     fn stats(&self) -> Option<FsStats> {
+        let block_size = match self.shared.is_block {
+            true => u64::from(self.shared.connection.rules.options.block_size),
+            false => PAGE_SIZE as u64,
+        };
         Some(FsStats {
             magic: MAGIC,
+            block_size,
             ..FsStats::default()
         })
     }
@@ -361,7 +366,10 @@ impl FileSystem for FuseFs {
     fn stats_at(&self, file: &dyn Inode) -> Result<Option<FsStats>> {
         let connection = &self.shared.connection;
         if !connection.allows_caller() {
-            return Ok(self.stats());
+            return Ok(Some(FsStats {
+                magic: MAGIC,
+                ..FsStats::default()
+            }));
         }
         let node = Node::of(file).map_or(ROOT, |node| node.id);
         let answer = connection.ask(Request::statfs(connection.session()?, node))?;
