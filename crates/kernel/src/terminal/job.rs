@@ -282,8 +282,8 @@ pub fn process_ends(process: &Arc<Process>, children: &[Arc<Process>]) {
     }
     for pgid in groups {
         let mut stopped = false;
-        process::for_each(|member| {
-            stopped |= member.group().pgid == pgid && matches!(member.life(), Life::Stopped(_));
+        process::group::for_each_in(pgid, |member| {
+            stopped |= matches!(member.life(), Life::Stopped(_));
         });
         if stopped && signal::orphaned_without(pgid, process) {
             let orphans = Some(Group { pgid, ..group });
@@ -354,12 +354,7 @@ pub fn set_foreground(terminal: &Arc<Terminal>, arg: u64) -> Result<(), Errno> {
 /// The session of process group `pgid`, or else of the process `pgid`.
 fn session_of(pgid: Pid) -> Option<Pid> {
     let mut session = None;
-    process::for_each(|process| {
-        let group = process.group();
-        if group.pgid == pgid {
-            session = Some(group.sid);
-        }
-    });
+    process::group::for_each_in(pgid, |process| session = Some(process.group().sid));
     session.or_else(|| Some(process::find(pgid)?.group().sid))
 }
 

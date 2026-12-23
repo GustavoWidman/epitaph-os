@@ -1,4 +1,7 @@
-use alloc::sync::{Arc, Weak};
+use alloc::{
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::{
     hint::spin_loop,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -47,6 +50,7 @@ pub(super) const TESTS: &[Test] = &[
     ("setpgid_meets_setsid", setpgid_meets_setsid),
     ("setpgid_meets_last_member", setpgid_meets_last_member),
     ("setpgid_meets_fork", setpgid_meets_fork),
+    ("members_of_groups", members_of_groups),
 ];
 
 /// Ids start over past the highest and skip every one still in use, given
@@ -690,4 +694,49 @@ fn setpgid_meets_fork() -> TestResult {
         was_there || came_along,
         "a child came to a group that its parent had left",
     )
+}
+
+/// The process table knows the members of each group whatever processes come,
+/// move, lead and go.
+fn members_of_groups() -> TestResult {
+    const CHILDREN: usize = 6;
+    const STEPS: usize = 600;
+    let family = Family::new()?;
+    let mut children = Vec::new();
+    for _ in 0..CHILDREN {
+        children.push(family.child()?);
+    }
+    let mut chance = 1u32;
+    let mut below = |limit: usize| {
+        chance = chance.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (chance >> 16) as usize % limit
+    };
+    let mut result = Ok(());
+    for _ in 0..STEPS {
+        let (who, whom) = (below(CHILDREN), below(CHILDREN));
+        // What is refused changes nothing.
+        match below(8) {
+            0 => {
+                let next = family.child()?;
+                core::mem::replace(&mut children[who], next).end();
+            }
+            1 => drop(job::start_session(&children[who].process)),
+            _ => {
+                let pgid = Some(children[whom].process.pid());
+                let _ = group::enter(&family.parent.process, &children[who].process, pgid);
+            }
+        }
+        if !group::members_agree() {
+            result = Err("a group has other members than say so");
+            break;
+        }
+    }
+    let of_parent = family.parent.process.pid();
+    for child in children {
+        child.end();
+    }
+    let is_left = group::exists(of_parent);
+    family.parent.end();
+    result?;
+    check(!is_left, "a group outlives its members")
 }

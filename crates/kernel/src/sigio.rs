@@ -230,11 +230,7 @@ impl Delivery {
                     send(&process);
                 }
             }
-            Owner::Group(pgid) => process::for_each(|process| {
-                if process.group().pgid == pgid {
-                    send(process);
-                }
-            }),
+            Owner::Group(pgid) => process::group::for_each_in(pgid, send),
         }
     }
 }

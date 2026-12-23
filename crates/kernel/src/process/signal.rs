@@ -25,7 +25,7 @@ use landlock::Scope;
 use vfs::PollEvents;
 
 use super::{
-    coredump, current, exit, limits::Counted, timers::Shot, trace, translation, with_thread,
+    coredump, current, exit, group, limits::Counted, timers::Shot, trace, translation, with_thread,
     Current, Group, Life, Notice, Pid, Process, Thread, ThreadSignals, NSIG, SS_DISABLE,
 };
 use crate::{
@@ -693,7 +693,7 @@ pub fn send_thread(task: &Arc<Task>, message: impl Into<Message>) -> Result<(), 
 /// Sends `message` to every process in `group`, whoever calls.
 pub fn send_to_group(group: Group, message: impl Into<Message>) {
     let message = message.into().to_several();
-    super::for_each(|process| {
+    group::for_each_in(group.pgid, |process| {
         if process.group() == group {
             let _ = send_process(process, message);
         }
@@ -708,10 +708,7 @@ pub fn send_group(pgid: Pid, message: Option<Message>) -> Result<(), Errno> {
     let signal = message.map_or(Signal(0), |message| message.signal());
     let message = message.map(Message::to_several);
     let (mut found, mut sent, mut result) = (false, false, Ok(()));
-    super::for_each(|process| {
-        if process.group().pgid != pgid {
-            return;
-        }
+    group::for_each_in(pgid, |process| {
         found = true;
         if !may_signal(process, signal) {
             return;
@@ -1942,15 +1939,13 @@ pub fn orphaned_without(pgid: Pid, ending: &Arc<Process>) -> bool {
 fn orphaned_but_for(pgid: Pid, ending: Option<&Arc<Process>>) -> bool {
     let ends = |process: &Arc<Process>| ending.is_some_and(|ending| Arc::ptr_eq(process, ending));
     let mut orphaned = true;
-    super::for_each(|process| {
-        let group = process.group();
-        let gone = ends(process) || matches!(process.life(), Life::Zombie(_));
-        if group.pgid != pgid || gone {
+    group::for_each_in(pgid, |process| {
+        if ends(process) || matches!(process.life(), Life::Zombie(_)) {
             return;
         }
         if let Some(parent) = process.parent().filter(|parent| !ends(parent)) {
             let parent_group = parent.group();
-            if parent_group.pgid != pgid && parent_group.sid == group.sid {
+            if parent_group.pgid != pgid && parent_group.sid == process.group().sid {
                 orphaned = false;
             }
         }

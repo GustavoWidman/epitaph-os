@@ -347,11 +347,7 @@ fn threads(which: u32, who: i32) -> Result<Vec<Arc<Task>>> {
                 0 => current().process().group().pgid,
                 pgid => process::named(pgid).ok_or(Errno::ESRCH)?,
             };
-            process::for_each(|process| {
-                if process.group().pgid == pgid {
-                    add(process);
-                }
-            });
+            process::group::for_each_in(pgid, add);
         }
         PRIO_USER => {
             let uid = match who {

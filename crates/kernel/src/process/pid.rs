@@ -161,11 +161,9 @@ impl Numbers {
 
     fn for_each_used(&self, mut f: impl FnMut(Pid)) {
         self.unborn.iter().copied().for_each(&mut f);
-        for (&pid, process) in PROCESSES.lock().iter() {
-            f(pid);
-            let Some(process) = process.upgrade() else {
-                continue;
-            };
+        let processes = PROCESSES.lock();
+        processes.pids().for_each(&mut f);
+        for process in processes.all() {
             let group = process.group();
             f(group.pgid);
             f(group.sid);
