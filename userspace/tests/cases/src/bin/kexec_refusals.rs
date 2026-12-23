@@ -8,7 +8,10 @@ use cases::fail;
 use cases::raw::{at, call, text, Sys, EBADF, EINVAL};
 
 const UNLOAD: u64 = 1;
+const ON_CRASH: u64 = 2;
 const NO_INITRAMFS: u64 = 4;
+/// Epitaph's own, which Linux does not know.
+const KEEP_PROGRAMS: u64 = 1 << 31;
 const CMD_KEXEC: u64 = 0x4558_4543;
 const NO_KERNEL: i32 = if cfg!(target_arch = "aarch64") {
     EINVAL
@@ -65,6 +68,10 @@ fn main() {
         expect("no file", load(-1, NO_INITRAMFS), Err(EBADF));
 
         expect("an unload of nothing", load(-1, UNLOAD), Ok(0));
+        let unload = load(-1, UNLOAD | KEEP_PROGRAMS);
+        expect("an unload that keeps programs", unload, Err(EINVAL));
+        let crash = load(fd(&directory), ON_CRASH | KEEP_PROGRAMS);
+        expect("a crash that keeps programs", crash, Err(EINVAL));
         let restart = call(Sys::reboot, [0xfee1_dead, 672_274_793, CMD_KEXEC, 0]);
         expect("a start of nothing", restart, Err(EINVAL));
     });

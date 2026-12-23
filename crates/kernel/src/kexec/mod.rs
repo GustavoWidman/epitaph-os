@@ -98,6 +98,10 @@ pub fn file_load(
     if flags & !(UNLOAD | ON_CRASH | NO_INITRAMFS | IGNORED | KEEP_PROGRAMS) != 0 {
         return Err(Errno::EINVAL);
     }
+    // No program is left after a crash, and an unload starts no kernel.
+    if flags & KEEP_PROGRAMS != 0 && flags & (UNLOAD | ON_CRASH) != 0 {
+        return Err(Errno::EINVAL);
+    }
     let _turn = Turn::take()?;
     if flags & ON_CRASH != 0 {
         return Err(Errno::EINVAL);
