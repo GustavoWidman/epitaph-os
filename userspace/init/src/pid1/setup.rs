@@ -5,12 +5,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use unit::command_line;
 use unit::config::exec::COREDUMP_FILTER;
 use unit::defaults::Barriers;
-use unit::generate::{self, Generated};
+use unit::generate::{self, Found, Generated};
 use unit::journal::{Id, Identity};
 use unit::load::snapshot::{Snapshot, Tree};
 use unit::load::Files;
@@ -388,13 +390,42 @@ ExecStop=journalctl --smart-relinquish-var
 TimeoutSec=90s
 ";
 
-/// Writes the units that come from `/etc/fstab`, from the consoles and from
-/// the manager itself. Returns what was wrong in them.
+fn names_in(directory: &str) -> Vec<String> {
+    let entries = fs::read_dir(directory).into_iter().flatten().flatten();
+    entries
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect()
+}
+
+fn generator_at(path: &str) -> Found {
+    let Ok(metadata) = fs::metadata(path) else {
+        return Found::Neither;
+    };
+    let null = metadata.file_type().is_char_device() && metadata.rdev() == libc::makedev(1, 3);
+    if null || metadata.is_file() && metadata.len() == 0 {
+        Found::Mask
+    } else if metadata.is_file() && metadata.mode() & 0o111 != 0 {
+        Found::Program
+    } else {
+        Found::Neither
+    }
+}
+
+/// Writes the units that come from `/etc/fstab`, from the consoles, from the
+/// kernel's command line and from the manager itself. Returns what was wrong
+/// in them.
 pub fn generate(writer: bool, environment: &Environment) -> Vec<String> {
     for directory in [EARLY, GENERATED] {
         let _ = fs::remove_dir_all(directory);
     }
-    let fstab = fs::read_to_string("/etc/fstab").unwrap_or_default();
+    // A mask of a built-in generator, or a program of its name, stands in its
+    // place.
+    let own = generate::programs(&generate::DIRECTORIES, &names_in, &generator_at);
+    let built_in = |name| !own.contains_key(name);
+    let fstab = match built_in(generate::FSTAB_GENERATOR) {
+        true => fs::read_to_string("/etc/fstab").unwrap_or_default(),
+        false => String::new(),
+    };
     let consoles = fs::read_to_string("/sys/class/tty/console/active").unwrap_or_default();
     // The programs that check filesystems are in the manager's own path.
     let unit_paths = unit_paths(environment);
@@ -404,7 +435,10 @@ pub fn generate(writer: bool, environment: &Environment) -> Vec<String> {
             .any(|directory| Path::new(directory).join(name).is_file())
     };
     let (mut units, mut problems) = generate::fstab(&fstab, &has_program);
-    units.extend(generate::getty(&consoles));
+    let getty = built_in(generate::GETTY_GENERATOR);
+    if getty {
+        units.extend(generate::getty(&consoles));
+    }
     if writer {
         // Prefer the installed unit, respecting administrative masks.
         let target = if let Some(path) = installed(&unit_paths, FLUSH) {
@@ -422,10 +456,20 @@ pub fn generate(writer: bool, environment: &Environment) -> Vec<String> {
         });
     }
     let template = "/etc/systemd/system/getty@.service";
-    if Path::new("/dev/tty0").exists() && Path::new(template).exists() {
+    if getty && Path::new("/dev/tty0").exists() && Path::new(template).exists() {
         let logind = installed(&unit_paths, "systemd-logind.service")
             .and_then(|path| path.canonicalize().ok());
         units.extend(generate::local_getty(logind.as_deref(), template));
+    }
+    let command_line = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    let mut early = Vec::new();
+    if built_in(generate::DEBUG_GENERATOR) {
+        let asked = command_line::debug(&command_line);
+        early = asked.early;
+        problems.extend(asked.problems);
+    }
+    if built_in(generate::RUN_GENERATOR) {
+        units.extend(command_line::run(&command_line).normal);
     }
     let write = |directory: &str, name: &str, text: &str| -> io::Result<()> {
         let path = format!("{directory}/{name}");
@@ -434,11 +478,13 @@ pub fn generate(writer: bool, environment: &Environment) -> Vec<String> {
         }
         fs::File::create(path)?.write_all(text.as_bytes())
     };
-    for unit in units {
+    let early = early.into_iter().map(|unit| (EARLY, unit));
+    let normal = units.into_iter().map(|unit| (GENERATED, unit));
+    for (directory, unit) in early.chain(normal) {
         let result = match &unit {
-            Generated::File { path, text } => write(GENERATED, path, text),
+            Generated::File { path, text } => write(directory, path, text),
             Generated::Link { path, target } => {
-                let path = format!("{GENERATED}/{path}");
+                let path = format!("{directory}/{path}");
                 let parent = Path::new(&path).parent().and_then(Path::to_str);
                 parent
                     .map_or(Ok(()), make_directories)
