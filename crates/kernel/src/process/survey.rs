@@ -377,6 +377,7 @@ fn why_not(vma: &Vma) -> Option<&'static str> {
     }
     match backing {
         Backing::Anonymous => None,
+        Backing::Object { object, .. } if object.kept().is_some() => None,
         Backing::Object { object, .. } => match object.file() {
             Some(file) if fs::is_initramfs(file) => None,
             _ => Some("maps what is no file of the initramfs"),

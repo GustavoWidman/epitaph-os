@@ -28,7 +28,8 @@ use crate::{
         left::Left,
         paging,
         user::{
-            AddressSpace, Advice, Backing, FileObject, Placement, Protection, Sharing, VmaName,
+            arrive, AddressSpace, Advice, Backing, FileObject, Placement, Protection, Sharing,
+            VmaName,
         },
         PhysAddr, VirtAddr, PAGE_SIZE, USER_END,
     },
@@ -54,6 +55,7 @@ pub(super) const TESTS: &[Test] = &[
     ),
     ("names_every_page_once", names_every_page_once),
     ("a_page_nobody_keeps_is_seen", a_page_nobody_keeps_is_seen),
+    ("memory_comes_back", memory_comes_back),
     ("has_all_of_a_process", process::has_all_of_a_process),
     (
         "an_alarm_that_runs_out_stays",
@@ -400,4 +402,37 @@ fn a_page_nobody_keeps_is_seen() -> TestResult {
     let again = again.map_err(|_| "the program cannot be kept again")?;
     let result = Programs::leave(again, &mut page, u64::MAX);
     check(result.is_ok(), "it fails with the page as well")
+}
+
+/// An address space made from a record leaves the same record, and what it had
+/// besides goes with it.
+fn memory_comes_back() -> TestResult {
+    let program = Program::new()?;
+    let name = b"/init".to_vec();
+    program.mm.with(|space| space.image_mut().last_name = name);
+    let before = program.owners();
+    let holding = program.holding();
+    let holding = holding.map_err(|_| "the program cannot be kept")?;
+    let record = holding.record();
+    // The next kernel is the only owner of what it finds. Here there are
+    // others, and what they are of is noted.
+    let mut own = |frame: PhysAddr, _| frame::page_info(frame).get();
+    let objects = arrive::objects(record, &mut own).map_err(|_| "no objects")?;
+    let space = arrive::space(record, &record.spaces[0], &objects, &mut own);
+    let mm = Mm::new(space.map_err(|_| "no address space")?, UserNs::INITIAL);
+    drop(objects);
+    let resident = |mm: &Mm| mm.with(|space| space.resident());
+    let is_resident = resident(&mm).anonymous == resident(&program.mm).anonymous;
+    let again = left_by::memory(mm, &program.vfs.root(), machine());
+    let again = again.map_err(|_| "it cannot be kept again")?;
+    check(
+        again.record().spaces == record.spaces,
+        "another address space",
+    )?;
+    check(again.record().objects == record.objects, "other objects")?;
+    check(again.record().runs == record.runs, "other pages")?;
+    check(is_resident, "another count of pages")?;
+    drop(again);
+    drop(holding);
+    check(program.owners() == before, "a page has too many owners")
 }

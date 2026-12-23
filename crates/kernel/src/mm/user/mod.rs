@@ -3,6 +3,7 @@
 
 mod access;
 mod advice;
+pub mod arrive;
 mod fault;
 mod file;
 mod gaps;
@@ -188,6 +189,9 @@ impl Missing {
 pub struct Image {
     /// The program file, `/proc/<pid>/exe`.
     pub exe: Option<vfs::Running>,
+    /// The name of that file under the last kernel, where the program came
+    /// from there and has none.
+    pub last_name: Vec<u8>,
     /// Where the argument strings lie, `/proc/<pid>/cmdline`.
     pub args: Range<u64>,
     /// Where the environment strings lie, `/proc/<pid>/environ`.

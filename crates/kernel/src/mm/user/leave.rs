@@ -128,6 +128,9 @@ fn contents_of(object: &dyn MemoryObject, top: &Path) -> Result<(Contents, u64),
     if let Some((version, len)) = vdso::recorded(object.serial()) {
         return Ok((Contents::Vdso(version), len));
     }
+    if let Some(kept) = object.kept() {
+        return Ok((kept.contents().clone(), kept.bytes()));
+    }
     match (object.file(), object.inode()) {
         (Some(file), Some(inode)) => {
             let name = Bytes(file.name_from(top));
@@ -168,8 +171,11 @@ pub fn space(
     top: &Path,
     kept: &mut Kept,
 ) -> Result<Space, Errno> {
-    let exe = mm.with(|space| space.image.exe.clone());
-    let executable = exe.map(|exe| exe.name_from(top)).unwrap_or_default();
+    let (exe, last_name) = mm.with(|space| {
+        let Image { exe, last_name, .. } = &space.image;
+        (exe.clone(), last_name.clone())
+    });
+    let executable = exe.map_or(last_name, |exe| exe.name_from(top));
     let mut mappings = list_of(mm.with(|space| space.vmas.len()))?;
     let space = mm.with(|space| {
         for vma in space.vmas() {
@@ -336,6 +342,7 @@ impl AddressSpace {
         let Image {
             // Its name is `executable`.
             exe: _,
+            last_name: _,
             args,
             env,
             auxv,
@@ -408,7 +415,7 @@ fn mapping(vma: &Vma, objects: &Objects) -> Result<Mapping, Errno> {
     })
 }
 
-const MARKS: [(Traits, Marks); 13] = [
+pub(super) const MARKS: [(Traits, Marks); 13] = [
     (Traits::DONT_FORK, Marks::DONT_FORK),
     (Traits::WIPE_ON_FORK, Marks::WIPE_ON_FORK),
     (Traits::DONT_DUMP, Marks::DONT_DUMP),
