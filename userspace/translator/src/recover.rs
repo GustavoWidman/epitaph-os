@@ -23,11 +23,14 @@ pub(crate) unsafe fn restore(site: translate::Site, unit: &translate::Unit, cont
     let state = unsafe { &mut *(address as *mut translate::State) };
     state.pc = site.pc;
     #[cfg(target_arch = "x86_64")]
-    if unit.guest == translate::Arch::X86 && host.fpstate != 0 {
+    if host.fpstate != 0 {
         // SAFETY: A non-null fpstate in the live Linux signal frame
         // points to at least the legacy FXSAVE region.
         let fp = unsafe { &*(host.fpstate as *const abi::x86_64::Fpstate) };
-        state.mxcsr.0 = u64::from(fp.mxcsr);
+        match unit.guest {
+            translate::Arch::X86 => state.mxcsr.0 = u64::from(fp.mxcsr),
+            translate::Arch::Arm => state.raise(fp.mxcsr),
+        }
     }
     #[cfg(target_arch = "x86_64")]
     for (n, slot) in unit.locals.iter().enumerate() {

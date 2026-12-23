@@ -216,7 +216,14 @@ pub(super) fn block(
         });
     match host {
         Arch::Arm => emit(arm::Arm::default().with_sse(sse), features, insns, exit),
-        Arch::X86 => emit(x86::X86::default().with_sse(sse), features, insns, exit),
+        Arch::X86 => emit(
+            x86::X86::default()
+                .with_sse(sse)
+                .with_arm(guest == Arch::Arm),
+            features,
+            insns,
+            exit,
+        ),
     }
 }
 
@@ -298,9 +305,6 @@ fn body<M: Machine>(
             }
             continue;
         }
-        if i.arm_fp {
-            m.arm_environment(true);
-        }
         let number = i
             .forms
             .scalar
@@ -309,6 +313,9 @@ fn body<M: Machine>(
             .or_else(|| i.forms.comparison.and_then(|c| m.compare_fast(c)))
             .or_else(|| m.packed_number(i))
             .map(|jump| (jump, m.code().len()));
+        if i.arm_fp {
+            m.arm_environment(true);
+        }
         // A sole result may land in its final register at the last
         // operation. Earlier operations still see the incoming value,
         // including on every fault path.
@@ -425,11 +432,11 @@ fn body<M: Machine>(
         if let Some(from) = target {
             m.jump_target(from);
         }
-        if let Some((jump, start)) = number {
-            m.finish_numeric(jump, start);
-        }
         if i.arm_fp {
             m.arm_environment(false);
+        }
+        if let Some((jump, start)) = number {
+            m.finish_numeric(jump, start);
         }
     }
     m.frame(size, false);
@@ -456,7 +463,7 @@ pub(super) fn unit(
             remaining,
         ),
         Arch::X86 => graph(
-            x86::X86::new(nodes).with_sse(sse),
+            x86::X86::new(nodes).with_sse(sse).with_arm(!sse),
             features,
             base,
             nodes,
@@ -492,7 +499,7 @@ pub fn gate(guest: Arch, host: Arch, features: Features) -> Gate {
     let sse = guest == Arch::X86;
     match host {
         Arch::Arm => make(arm::Arm::new(sse, features.flagm).with_sse(sse)),
-        Arch::X86 => make(x86::X86::new(&[]).with_sse(sse)),
+        Arch::X86 => make(x86::X86::new(&[]).with_sse(sse).with_arm(!sse)),
     }
 }
 

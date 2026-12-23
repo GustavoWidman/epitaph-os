@@ -1,5 +1,10 @@
 //! Keep the caller's environment on the stack outside the return records.
 //! Linked code inherits the hardware MXCSR across direct and indirect edges.
+//!
+//! An Arm guest runs with the rounding mode of its FPCR and collects its
+//! exceptions in the hardware flags. The way out folds them into FPSR.
+//! Flush-to-zero mode differs between the two, so an instruction under it
+//! sets up an environment of its own.
 
 use super::{Machine, X86};
 use crate::MXCSR;
@@ -29,7 +34,47 @@ impl X86 {
         }
     }
 
+    /// RAX holds the exit token on the way out.
+    pub(super) fn arm_gate(&mut self, enter: bool) {
+        self.push(1);
+        self.stack_mxcsr(STMXCSR);
+        if enter {
+            self.arm_rounding();
+            self.push(0);
+            self.stack_mxcsr(LDMXCSR);
+            self.pop(0);
+        } else {
+            self.pop(1);
+            self.code.extend([0x89, 0xca]); // MOV EDX,ECX
+            self.code
+                .extend([0x83, 0xe1, 1, 0xd1, 0xea, 0x83, 0xe2, 0x1e]);
+            self.code.extend([0x09, 0xd1, 0x09, 0x8f]); // OR [RDI+FPSR],ECX
+            self.code.extend((u32::from(crate::FPSR) * 8).to_le_bytes());
+            self.stack_mxcsr(LDMXCSR);
+            self.pop(1);
+        }
+    }
+
+    // EAX receives an MXCSR with the rounding mode of FPCR, every
+    // exception masked and no flag set.
+    fn arm_rounding(&mut self) {
+        self.load(32, 0, 7, None, i32::from(crate::FPCR) * 8);
+        // RMode[0] maps to RC[1], RMode[1] to RC[0].
+        self.code.extend([0xc1, 0xe8, 0x16, 0x89, 0xc1]); // SHR EAX,22; MOV ECX,EAX
+        self.code.extend([0x83, 0xe0, 1, 0xc1, 0xe0, 14]);
+        self.code
+            .extend([0x83, 0xe1, 2, 0xc1, 0xe1, 12, 0x09, 0xc8]);
+        self.code.extend([0x0d, 0x80, 0x1f, 0, 0]);
+    }
+
     pub(super) fn read_mxcsr(&mut self) {
+        if self.arm {
+            self.code.extend([0x31, 0xc0]); // XOR EAX,EAX
+            self.push(0);
+            self.stack_mxcsr(STMXCSR);
+            self.pop(0);
+            return;
+        }
         self.state_mxcsr(STMXCSR);
         self.load(32, 0, 7, None, i32::from(MXCSR) * 8);
     }
@@ -38,7 +83,9 @@ impl X86 {
         self.push(0);
         self.stack_mxcsr(LDMXCSR);
         self.pop(0);
-        self.state_mxcsr(STMXCSR);
+        if !self.arm {
+            self.state_mxcsr(STMXCSR);
+        }
     }
 }
 
@@ -195,6 +242,18 @@ impl X86 {
         self.pop(0);
     }
 
+    /// The mode cannot change within an instruction, so both ends and
+    /// each lane between them take the same side.
+    pub(super) fn arm_flushed(&mut self, part: impl FnOnce(&mut Self)) {
+        self.code.extend([0xf6, 0x87]); // TEST byte [RDI+FPCR+3],1
+        self.code
+            .extend((u32::from(crate::FPCR) * 8 + 3).to_le_bytes());
+        self.code.push(1);
+        let gradual = self.jump_equal(true);
+        part(self);
+        self.bind_short(gradual);
+    }
+
     pub(super) fn arm_control(&mut self, enter: bool) {
         if enter {
             self.push(0);
@@ -202,20 +261,8 @@ impl X86 {
             self.pop(0);
             self.code.extend([0x66, 0x0f, 0xef, 0xed]); // PXOR XMM5,XMM5
             self.code.extend([0x66, 0x0f, 0x6e, 0xe0]); // MOVD XMM4,EAX
-            self.load(32, 0, 7, None, i32::from(crate::FPCR) * 8);
-            // RMode[0] maps to RC[1], RMode[1] to RC[0].
-            self.code.extend([0xc1, 0xe8, 0x16, 0x89, 0xc1]); // SHR EAX,22; MOV ECX,EAX
-            self.code.extend([0x83, 0xe0, 1, 0xc1, 0xe0, 14]);
-            self.code
-                .extend([0x83, 0xe1, 2, 0xc1, 0xe1, 12, 0x09, 0xc8]);
-            self.code.extend([0x0d, 0x80, 0x1f, 0, 0]); // Mask all exceptions.
-            self.code.extend([0xf6, 0x87]);
-            self.code
-                .extend((u32::from(crate::FPCR) * 8 + 3).to_le_bytes());
-            self.code.push(1);
-            let gradual = self.jump_equal(true);
+            self.arm_rounding();
             self.code.extend([0x0d, 0, 0x80, 0, 0]); // FTZ
-            self.bind_short(gradual);
             self.push(0);
             self.stack_mxcsr(LDMXCSR);
             self.pop(0);

@@ -31,6 +31,7 @@ fn main() {
             if arch == "x86_64" {
                 run("/bin/loops-x86_64", args);
             }
+            run(&format!("/bin/rounding-{arch}"), &[]);
         }
         let fault = |name: &str, signo: i32, message: &str| {
             let result = Command::new(format!("/bin/{name}-{FOREIGN}"))

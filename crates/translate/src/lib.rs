@@ -347,6 +347,14 @@ pub struct State {
     pub target: u64,
 }
 
+impl State {
+    /// Adds the exceptions that an Arm guest left in the MXCSR of an x86
+    /// host to its FPSR, which has none for a denormal input here.
+    pub fn raise(&mut self, mxcsr: u32) {
+        self.fpsr |= u64::from((mxcsr & 1) | (mxcsr >> 1 & 0x1e));
+    }
+}
+
 const PC: u8 = 32;
 const TLS: u8 = PC + 1;
 const C: u8 = TLS + 1;
@@ -433,6 +441,7 @@ fn decode_for(
         b.relocatable = features.relocatable;
         b.guest_bit_counts = features.guest_bit_counts;
         b.native_sse = guest == Arch::X86 && host == Arch::X86;
+        b.hosted = guest == Arch::Arm && host == Arch::X86;
         let decoded = match guest {
             Arch::Arm => arm::read(&b, pc, bytes),
             Arch::X86 => x86::read(&b, pc, bytes),

@@ -133,11 +133,15 @@ and exposes the bit that gradual underflow would discard. Software FMA
 and x87 test for the same carry before clamping the exponent. The x87
 precision control selects 24, 53 or 64 significand bits for arithmetic.
 
-For Arm guests each instruction that uses host floating-point arithmetic
-installs the current guest rounding mode, accumulates exceptions in FPSR
-and restores the caller's environment. The IR also applies FPCR to
-integer implementations of conversions, comparisons, rounding and NaN
-selection. Input flushing records IDC. A flushed output under Arm FZ
+On an x86 host an Arm guest runs with its rounding mode in MXCSR, from
+entry to return, and its exceptions accrue there. Reading FPSR, return
+and fault recovery add them to those in the state. A write to FPSR
+clears them and a write to FPCR changes the mode. Under FZ each
+instruction that uses host floating-point arithmetic installs an
+environment of its own instead and restores the one around it. On an Arm
+host, where only tests run Arm guests, every such instruction does. The
+IR also applies FPCR to integer implementations of conversions,
+comparisons, rounding and NaN selection. Input flushing records IDC. A flushed output under Arm FZ
 raises UFC without the inexact flag that accompanies an x86 FTZ result.
 On x86, SSE handles common packed arithmetic and permutations, among
 them the absolute differences, halving and saturating additions,
@@ -606,7 +610,10 @@ vDSO lookup. Use `user::translator_dynamic` for the foreign glibc,
 coreutils and bash and `user::translator_vectors_cpu` to compare
 generated blocks with native results. `user::translator_signals` checks
 alternate stacks, edits to signal frames, fault addresses, a timer in
-a loop and a signal interrupting a blocked read.
+a loop and a signal interrupting a blocked read. It also raises each
+floating-point exception under each rounding mode and looks for both
+after a call, a fault and a signal, in the signal frame, in a fork and
+in a new thread.
 `user::translator_filtered` runs a C program of either architecture
 under a seccomp filter of the machine's, as nix runs its builders. The
 filter ends a thread that makes a call of another architecture, and
