@@ -76,15 +76,32 @@ pub fn cached(test: impl Fn()) {
 }
 
 /// Runs foreign coreutils and bash, with a program that takes the place of
-/// the shell.
+/// the shell, and bash once more by naming its loader.
 pub fn dynamic() {
     let command = |name: &str, args: &[&str]| run(&format!("/nix/profile/bin/{name}"), args);
     assert_eq!(command("printf", &["%08x", "42"]), b"0000002a");
     let script = "printf '%s ' \"$((6 * 7))\"; exec /nix/profile/bin/uname -m";
-    assert_eq!(
-        command("bash", &["--norc", "-c", script]),
-        format!("42 {FOREIGN}\n").as_bytes()
-    );
+    let args = ["--norc", "-c", script];
+    let answer = format!("42 {FOREIGN}\n").into_bytes();
+    assert_eq!(command("bash", &args), answer);
+
+    const BASH: &str = "/nix/profile/bin/bash";
+    let named = [&[BASH], &args[..]].concat();
+    assert_eq!(run(&loader(BASH), &named), answer, "by its loader");
+}
+
+/// The loader that a program asks for.
+fn loader(path: &str) -> String {
+    const PT_INTERP: u32 = 3;
+    let file = fs::read(path).unwrap();
+    let long = |at: usize| u64::from_le_bytes(file[at..at + 8].try_into().unwrap()) as usize;
+    let table = (long(32)..).step_by(56);
+    let entry = table
+        .take(file[56].into())
+        .find(|&at| file[at..at + 4] == PT_INTERP.to_le_bytes())
+        .unwrap();
+    let name = &file[long(entry + 8)..][..long(entry + 32) - 1];
+    String::from_utf8(name.to_vec()).unwrap()
 }
 
 pub fn installed_once(test: impl FnOnce()) {
