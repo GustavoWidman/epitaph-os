@@ -13,7 +13,7 @@
     systemd-boot-assets.inputs.flake-utils.follows = "flake-utils";
   };
 
-  outputs = { nixpkgs, home-manager, flake-utils, rust-overlay, systemd-boot-assets, ... }:
+  outputs = { self, nixpkgs, home-manager, flake-utils, rust-overlay, systemd-boot-assets, ... }:
     let
       # The NixOS system that `modules` describe, for the Linux system
       # `target`, evaluated and held together on `system` with no builder of
@@ -298,6 +298,11 @@
           ltp-tests-aarch64 = ltpTests "aarch64-linux";
           liburing-tests-x86_64 = liburingTests "x86_64-linux";
           liburing-tests-aarch64 = liburingTests "aarch64-linux";
+          rust-vendored = import ./toolchain/vendored.nix {
+            inherit pkgs;
+            rust = rustToolchain [ "rust-src" ];
+            shell = self.devShells.${system}.epitaph;
+          };
         };
 
         # What `cargo xtask test` and the lints need, and nothing that only a

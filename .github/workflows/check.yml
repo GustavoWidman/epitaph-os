@@ -291,6 +291,8 @@ jobs:
           nix develop .#epitaph --command cargo clippy --locked
           --manifest-path userspace/tests/rust/Cargo.toml --target-dir userspace/tests/target
           --target x86_64-unknown-epitaph -- --deny warnings
+      - name: Build a program for Epitaph with Nix
+        run: nix build --no-link --print-build-logs .#rust-vendored
       - name: Keep the boot logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

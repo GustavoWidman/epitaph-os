@@ -8,7 +8,13 @@ from pathlib import Path
 def use_linux():
     root = Path(os.environ["CARGO_MANIFEST_DIR"]).resolve()
     home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).resolve()
-    if not (root.is_relative_to(home / "registry/src") or root.is_relative_to(home / "git/checkouts")):
+    # Cargo gives a checksum to every package of a vendored directory.
+    is_foreign = (
+        root.is_relative_to(home / "registry/src")
+        or root.is_relative_to(home / "git/checkouts")
+        or (root / ".cargo-checksum.json").is_file()
+    )
+    if not is_foreign:
         return False
 
     # A git checkout can contain several independent packages.
