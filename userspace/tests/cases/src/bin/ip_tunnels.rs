@@ -811,9 +811,11 @@ fn with_gre() {
     right.streams(left, plain[0], 1 << 20);
 }
 
-/// Frames behind a header of GRE: a wire between two switches.
+/// Frames behind a header of GRE, over both protocols: a wire between two
+/// switches.
 fn frames() {
     let path = Path::new();
+    path.add_v6();
     let Path {
         left,
         router,
@@ -831,7 +833,12 @@ fn frames() {
     }
     let nobody = try_kind(left, ("gretap", "t"), LEFT, NOBODY, &[]);
     expect(nobody, -EINVAL, "one to nobody");
-    let kinds = [("gretap", [LEFT, RIGHT], 1500 - 38)];
+    let of_v4: [IpAddr; 2] = [LEFT.into(), RIGHT.into()];
+    let of_v6: [IpAddr; 2] = [LEFT_V6.into(), RIGHT_V6.into()];
+    let kinds = [
+        ("gretap", of_v4, 1500 - 38),
+        ("ip6gretap", of_v6, 1500 - 66),
+    ];
     for (kind, [from, to], mtu) in kinds {
         for (machine, local, remote) in [(left, from, to), (right, to, from)] {
             let made = try_kind(machine, (kind, "t"), local, remote, &[]);
@@ -859,7 +866,10 @@ fn frames() {
 
         let socket = must(near.on(|| UdpSocket::bind(("10.7.0.3", 0))), "a socket");
         let what = format!("by {kind}");
-        let (protocol, header) = (ETH_P_IP, 20);
+        let (protocol, header) = match kind {
+            "gretap" => (ETH_P_IP, 20),
+            _ => (ETH_P_IPV6, 48),
+        };
         let index = router.index("left");
         let wire = router.on(|| packet::bound(SOCK_DGRAM, protocol, index));
         must(socket.send_to(what.as_bytes(), ("10.7.0.4", 9)), "send");
@@ -872,6 +882,40 @@ fn frames() {
         for machine in [left, right] {
             expect(machine.remove("t"), 0, "a tunnel that goes");
         }
+    }
+}
+
+/// Packets behind a header of GRE over IPv6.
+fn gre_over_v6() {
+    let path = Path::new();
+    path.add_v6();
+    let Path { left, right, .. } = &path;
+    let key = 5u32.to_be_bytes();
+    let more: [(u16, &[u8]); 4] = [
+        (gre::IFLAGS, &gre::ALL),
+        (gre::OFLAGS, &gre::ALL),
+        (gre::IKEY, &key),
+        (gre::OKEY, &key),
+    ];
+    let fours = [INNER_LEFT, INNER_RIGHT].map(|address| address.to_string());
+    let fours = [&fours[0][..], &fours[1]];
+    let sixes = ["fd09::1", "fd09::2"];
+    let ends = [(left, LEFT_V6, RIGHT_V6), (right, RIGHT_V6, LEFT_V6)];
+    for (at, (machine, local, remote)) in ends.into_iter().enumerate() {
+        let made = try_kind(machine, ("ip6gre", "t"), local, remote, &more);
+        expect(made, 0, "a tunnel");
+        machine.raise("t");
+        machine.address("t", &format!("{}/24", fours[at]));
+        machine.address("t", &format!("{}/64", sixes[at]));
+    }
+    let link = left.link("t");
+    let kind = u16::from_ne_bytes([link.body[2], link.body[3]]);
+    expect(kind, 823, "the type of the hardware");
+    expect(mtu_of(left, "t"), 1500 - 40 - 8 - 16, "its MTU");
+    for inner in [fours, sixes] {
+        expect(path.passes_to(inner), true, "from end to end");
+        left.streams(right, inner[1], 2 << 20);
+        right.streams(left, inner[0], 2 << 20);
     }
 }
 
@@ -1041,5 +1085,6 @@ fn main() {
         ("over_v6", over_v6),
         ("with_gre", with_gre),
         ("frames", frames),
+        ("gre_over_v6", gre_over_v6),
     ]);
 }

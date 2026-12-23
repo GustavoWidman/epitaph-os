@@ -77,19 +77,24 @@ pub enum Flavor {
     Sit,
     /// Either in IPv6, RFC 2473.
     Ip6tnl,
-    /// Packets of any kind behind a header of GRE, RFC 2784, in IPv4.
+    /// Packets of any kind behind a header of GRE, RFC 2784, in IPv4 and in
+    /// IPv6.
     Gre,
+    Ip6gre,
     /// Ethernet frames behind one.
     Gretap,
+    Ip6gretap,
 }
 
 impl Flavor {
-    pub const ALL: [Flavor; 5] = [
+    pub const ALL: [Flavor; 7] = [
         Flavor::Ipip,
         Flavor::Sit,
         Flavor::Ip6tnl,
         Flavor::Gre,
+        Flavor::Ip6gre,
         Flavor::Gretap,
+        Flavor::Ip6gretap,
     ];
 
     pub fn name(self) -> &'static str {
@@ -98,7 +103,9 @@ impl Flavor {
             Flavor::Sit => "sit",
             Flavor::Ip6tnl => "ip6tnl",
             Flavor::Gre => "gre",
+            Flavor::Ip6gre => "ip6gre",
             Flavor::Gretap => "gretap",
+            Flavor::Ip6gretap => "ip6gretap",
         }
     }
 
@@ -109,7 +116,9 @@ impl Flavor {
             Flavor::Sit => b"sit%d",
             Flavor::Ip6tnl => b"ip6tnl%d",
             Flavor::Gre => b"gre%d",
+            Flavor::Ip6gre => b"ip6gre%d",
             Flavor::Gretap => b"gretap%d",
+            Flavor::Ip6gretap => b"ip6gretap%d",
         }
     }
 
@@ -118,8 +127,8 @@ impl Flavor {
             Flavor::Ipip => Sort::Ipip,
             Flavor::Sit => Sort::Sit,
             Flavor::Ip6tnl => Sort::Ip6,
-            Flavor::Gre => Sort::Gre,
-            Flavor::Gretap => Sort::GreFrames,
+            Flavor::Gre | Flavor::Ip6gre => Sort::Gre,
+            Flavor::Gretap | Flavor::Ip6gretap => Sort::GreFrames,
         }
     }
 
@@ -130,7 +139,8 @@ impl Flavor {
             Flavor::Sit => 776,
             Flavor::Ip6tnl => 769,
             Flavor::Gre => 778,
-            Flavor::Gretap => 1,
+            Flavor::Ip6gre => 823,
+            Flavor::Gretap | Flavor::Ip6gretap => 1,
         }
     }
 
@@ -146,7 +156,7 @@ impl Flavor {
 
     /// Whether its outer packets are of IPv6.
     pub fn is_over_v6(self) -> bool {
-        self == Flavor::Ip6tnl
+        matches!(self, Flavor::Ip6tnl | Flavor::Ip6gre | Flavor::Ip6gretap)
     }
 
     /// Whether what it carries is behind a header of GRE.
