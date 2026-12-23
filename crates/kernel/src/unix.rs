@@ -482,6 +482,15 @@ impl State {
         }
     }
 
+    /// Whether its messages are to tell who sent them. `EPIPE` once writing
+    /// is shut down.
+    fn writer(&self) -> Result<bool, Errno> {
+        match self.write_shut {
+            true => Err(Errno::EPIPE),
+            false => Ok(self.settings.passes.sender()),
+        }
+    }
+
     /// The connections that wait for `accept`, if there is room for one
     /// more. `ECONNREFUSED` of a socket that does not listen.
     fn pending(&mut self) -> Result<Option<&mut VecDeque<Arc<Socket>>>, Errno> {
@@ -868,14 +877,14 @@ impl Socket {
     /// its abstract name, which no rule on files could allow. One that is the
     /// peer already was in reach when it became that.
     fn may_reach(&self, other: &Arc<Socket>) -> Result<(), Errno> {
-        if !matches!(other.address.get(), Some(Address::Abstract(_))) {
-            return Ok(());
-        }
         let scope = Scope::LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET;
-        let kept = match &process::cred().domain {
-            Some(domain) => domain.keeps_from(other.domain.as_ref(), scope),
+        let kept = process::with_cred(|cred| match &cred.domain {
+            Some(domain) => {
+                matches!(other.address.get(), Some(Address::Abstract(_)))
+                    && domain.keeps_from(other.domain.as_ref(), scope)
+            }
             None => false,
-        };
+        });
         if kept && !self.peer().is_some_and(|peer| Arc::ptr_eq(&peer, other)) {
             return Err(Errno::EPERM);
         }
@@ -1234,16 +1243,6 @@ impl Socket {
         }
     }
 
-    /// Whether its messages are to tell who sent them. `EPIPE` once writing
-    /// is shut down.
-    fn writer(&self) -> Result<bool, Errno> {
-        let state = self.state.lock();
-        match state.write_shut {
-            true => Err(Errno::EPIPE),
-            false => Ok(state.settings.passes.sender()),
-        }
-    }
-
     fn send_stream(
         &self,
         mut data: Bytes,
@@ -1264,7 +1263,7 @@ impl Socket {
         while sent < length {
             // Takes as much of the rest as the peer's queue has room for.
             let push = || -> Result<Option<usize>, Errno> {
-                let named = self.writer()?;
+                let named = self.state.lock().writer()?;
                 let mut state = peer.state.lock();
                 if state.closed || state.read_shut {
                     return Err(Errno::EPIPE);
@@ -1314,10 +1313,10 @@ impl Socket {
         if let (Kind::Datagram, Some(target)) = (self.kind, &to) {
             self.may_reach(target)?;
         }
-        // Snapshot the destination and limits together. Never hold both
-        // sockets' locks. Each retry still checks for shutdown and changes
-        // to the sender's credential options.
-        let (target, settings) = {
+        // Snapshot the destination, the limits and what the first try needs
+        // together. Never hold both sockets' locks. Each retry checks again
+        // for shutdown and changes to the sender's credential options.
+        let (target, settings, writer) = {
             let mut state = self.state.lock();
             let target = if self.kind == Kind::SeqPacket {
                 if let Some(error) = state.error.take() {
@@ -1331,7 +1330,7 @@ impl Socket {
             } else {
                 return Err(Errno::ENOTCONN);
             };
-            (target, state.settings)
+            (target, state.settings, state.writer())
         };
         let limit = settings.send_buffer as usize;
         let length = data.len();
@@ -1348,8 +1347,11 @@ impl Socket {
             });
         }
         let mut message = Some(message);
+        let mut writer = Some(writer);
         let push = || -> Result<Option<()>, Errno> {
-            let named = self.writer()?;
+            let named = writer
+                .take()
+                .unwrap_or_else(|| self.state.lock().writer())?;
             let mut state = target.state.lock();
             if state.closed {
                 return Err(if self.kind.connected() {
