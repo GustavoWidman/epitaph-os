@@ -1,26 +1,29 @@
-//! When a read moves the access time of a file, on the disk and in memory:
-//! only if the file changed since the last one, or that was a day ago. With
-//! `strictatime` every read does, and with `noatime` none. The root on a disk
-//! has `relatime`.
+//! When a read moves the access time of a file, on the disk and in memory, and
+//! a walk that follows it that of a symlink on the disk: only if the file
+//! changed since the last one, or that was a day ago. With `strictatime` every
+//! read does, and with `noatime` none. The root on a disk has `relatime`.
 use std::fs::{self, File, FileTimes};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::{symlink, FileExt, OpenOptionsExt};
 use std::thread::sleep;
 use std::time::{Duration, SystemTime};
 
 use cases::identity::{expect, must};
-use cases::raw::{at, call, text, Sys};
+use cases::namespaces::{inside, mount, MS_BIND, MS_RDONLY, MS_REMOUNT};
+use cases::raw::{at, call, text, Sys, CWD};
 
 const O_NOATIME: i32 = 0o1000000;
 const FS_IOC_GETFLAGS: u64 = 0x8008_6601;
 const FS_IOC_SETFLAGS: u64 = 0x4008_6602;
 const FS_NOATIME_FL: u32 = 0x80;
-
-const MS_REMOUNT: u64 = 1 << 5;
-const MS_NOATIME: u64 = 1 << 10;
-const MS_BIND: u64 = 1 << 12;
+const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+const UTIME_OMIT: i64 = (1 << 30) - 2;
+const MS_NOATIME: u64 = 1024;
+const MS_NODIRATIME: u64 = 2048;
 const MS_RELATIME: u64 = 1 << 21;
 const MS_STRICTATIME: u64 = 1 << 24;
+/// Longer than the clock takes for a step of the times.
+const STEP: Duration = Duration::from_millis(20);
 
 fn main() {
     let mounts = must(fs::read_to_string("/proc/mounts"), "/proc/mounts");
@@ -42,11 +45,9 @@ fn main() {
     must(file.write_all_at(b"first", 0), "write");
     let accessed = || must(must(file.metadata(), "stat").accessed(), "atime");
     let set = |time| must(file.set_times(FileTimes::new().set_accessed(time)), "utime");
-    // Longer than the clock takes for a step of the times.
-    let wait = || sleep(Duration::from_millis(20));
     let moves = |by: &File, want: bool, what: &str| {
         let before = accessed();
-        wait();
+        sleep(STEP);
         must(by.read_at(&mut [0; 4], 0), "read");
         expect(accessed() > before, want, what);
     };
@@ -84,6 +85,7 @@ fn main() {
 
     by_mount("/access-times-of", "/access-times-of", "", MS_BIND);
     by_mount("/access-times-of", "tmpfs", "tmpfs", 0);
+    inside(0, symlinks);
 }
 
 /// What the flags of a mount say of its files, for one of `source` at `dir`.
@@ -119,4 +121,87 @@ fn by_mount(dir: &str, source: &str, kind: &str, flags: u64) {
     }
     must(call(Sys::umount2, [at(&place), 0]), "umount");
     must(fs::remove_dir_all(dir), "remove");
+}
+
+/// Symlinks, one with a target in its inode and one with a longer target.
+fn symlinks() {
+    let dir = "/access-times-of-links";
+    must(fs::create_dir(dir), "mkdir");
+    must(File::create(format!("{dir}/file")), "create");
+    let long = format!("{}file", "./".repeat(100));
+    for (name, target) in [("short", "file"), ("long", &*long)] {
+        let link = format!("{dir}/{name}");
+        must(symlink(target, &link), "symlink");
+        links(dir, name);
+        must(fs::remove_file(&link), "remove");
+    }
+    must(symlink(".", format!("{dir}/way")), "symlink");
+    let way = format!("{dir}/way");
+    let through = format!("{way}/file");
+    follows(&way, true, "a walk through a link", || stat(&through));
+    follows(&way, false, "another walk", || stat(&through));
+    must(fs::remove_dir_all(dir), "remove");
+}
+
+fn links(dir: &str, name: &str) {
+    let link = format!("{dir}/{name}");
+    let read = || drop(must(fs::read_link(&link), "readlink"));
+    let look = || drop(must(fs::symlink_metadata(&link), "lstat"));
+    follows(&link, false, "lstat", look);
+    follows(&link, true, "the first that follows it", || stat(&link));
+    follows(&link, false, "the next that follows it", || stat(&link));
+    follows(&link, false, "readlink after that", read);
+    age(&link, 2);
+    follows(&link, true, "readlink two days later", read);
+    age(&link, 2);
+    follows(&link, true, "one that follows it two days later", || {
+        stat(&link)
+    });
+
+    must(mount(dir, dir, "", MS_BIND), "a bind mount");
+    for (flags, want) in [
+        (MS_NOATIME, false),
+        (MS_RELATIME | MS_RDONLY, false),
+        (MS_RELATIME | MS_NODIRATIME, true),
+    ] {
+        age(&link, 2);
+        let flags = MS_REMOUNT | MS_BIND | flags;
+        must(mount("", dir, "", flags), "a remount");
+        follows(&link, want, &format!("mount flags {flags:#x}"), || {
+            stat(&link)
+        });
+        must(
+            mount("", dir, "", MS_REMOUNT | MS_BIND | MS_RELATIME),
+            "a remount",
+        );
+    }
+    must(cases::namespaces::umount(dir, 0), "umount");
+}
+
+fn stat(path: &str) {
+    must(fs::metadata(path), "stat");
+}
+
+/// Checks whether `call` moves the access time of `link`.
+fn follows(link: &str, want: bool, what: &str, call: impl Fn()) {
+    let accessed = || {
+        let meta = must(fs::symlink_metadata(link), "lstat");
+        must(meta.accessed(), "atime")
+    };
+    let before = accessed();
+    sleep(STEP);
+    call();
+    expect(accessed() > before, want, &format!("{link}: {what}"));
+}
+
+/// Has `link` last followed so many `days` ago.
+fn age(link: &str, days: i64) {
+    let now = must(
+        SystemTime::now().duration_since(SystemTime::UNIX_EPOCH),
+        "the time",
+    );
+    let times = [now.as_secs() as i64 - days * 86400, 0, 0, UTIME_OMIT];
+    let link = text(link);
+    let args = [CWD, at(&link), times.as_ptr() as u64, AT_SYMLINK_NOFOLLOW];
+    must(call(Sys::utimensat, args), "utimensat");
 }
