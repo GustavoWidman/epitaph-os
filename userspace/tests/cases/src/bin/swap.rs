@@ -24,11 +24,13 @@ use std::time::{Duration, Instant};
 use cases::bench::report;
 use cases::corefile::{self, CoreFile};
 use cases::groups::{self, spawn_in, Group};
+use cases::identity::must;
 use cases::kernel_log::KernelLog;
 use cases::memory::{
     self, check, fault, Region, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, PAGE, PROT_READ, PROT_RW,
     SIGBUS,
 };
+use cases::namespaces::{mount, umount};
 use cases::raw::{at, call, text, Sys};
 use cases::supervise::{alive, close, end_with_parent, shared, until, PATIENCE};
 use cases::turns::is_epitaph;
@@ -158,6 +160,7 @@ fn run(case: &str, disk: &str, seed: u64, steps: Option<usize>) {
         "crowd" => crowd(disk),
         "streamed" => streamed(disk),
         "killed" => killed(disk),
+        "low" => low(disk),
         _ => fail(format!("no case {case}")),
     }
 }
@@ -1129,6 +1132,113 @@ fn streamed(disk: &str) {
     is_over.store(1, Ordering::SeqCst);
     check("the other one", sys::wait(holder), 0);
     let _ = fs::remove_file(FILE);
+    area.off();
+}
+
+/// `memory.low` holds before the files that a program outside the group keeps
+/// using: a process takes memory and all of a small swap area until that
+/// program has much less of its file left, and the protected group still has
+/// what it read once. Both files are holes, which need no disk.
+///
+/// Linux keeps this order in its classic reclaim. The multi-generational one
+/// passes over a group within its `memory.low` once and then takes from it,
+/// whatever others still have, so it is off meanwhile where the kernel has it.
+fn low(disk: &str) {
+    const FILE: &str = "/swap-low";
+    const SYS: &str = "/swap-low-sys";
+    const GENERATIONS: &str = "/swap-low-sys/kernel/mm/lru_gen/enabled";
+    const AREA: usize = 48 * MIB;
+    const OWN: usize = 16 * MIB;
+    const USED: usize = 64 * MIB;
+    const LEFT: usize = 40 * MIB;
+    /// What every CPU may have charged ahead.
+    const SPARE: usize = 4 * MIB;
+    const STEP: usize = MIB / 4;
+    /// How long the program rests between two looks at all of its file. Were
+    /// it at it all the time, Linux would find every page in use, and so
+    /// nothing to take but what `memory.low` keeps.
+    const PERIOD: Duration = Duration::from_millis(500);
+    let _ = swapoff(disk);
+    mkswap(disk, (AREA / PAGE) as u64, &[]);
+    swapon(disk, 0).unwrap_or_else(|errno| fail(format!("swapon failed with {errno}")));
+    let area = Area { path: disk.into() };
+    must(fs::create_dir(SYS), SYS);
+    must(mount("sysfs", SYS, "sysfs", 0), "a mount of sysfs");
+    let generations = fs::read_to_string(GENERATIONS).ok();
+    if generations.is_some() {
+        must(fs::write(GENERATIONS, "0"), GENERATIONS);
+    }
+    must_lock();
+    fs::write("/proc/sys/vm/drop_caches", "3")
+        .unwrap_or_else(|err| fail(format!("drop_caches: {err}")));
+    let [own, used] = [("kept", OWN), ("used", USED)].map(|(name, bytes)| {
+        let file =
+            File::create(format!("{FILE}-{name}")).and_then(|file| file.set_len(bytes as u64));
+        file.unwrap_or_else(|err| fail(format!("{FILE}-{name}: {err}")));
+        File::open(format!("{FILE}-{name}")).unwrap_or_else(|err| fail(format!("{FILE}: {err}")))
+    });
+
+    let kept = Group::new("kept", "+memory");
+    kept.set("memory.low", OWN + SPARE);
+    let mut piece = vec![1; STEP];
+    let reader = spawn_in(&kept, || {
+        let mut offsets = (0..OWN).step_by(STEP);
+        i32::from(!offsets.all(|offset| own.read_exact_at(&mut piece, offset as u64).is_ok()))
+    });
+    check("reading", sys::wait(reader), 0);
+
+    let other = Group::new("other", "+memory");
+    let [rounds] = shared::<1>();
+    let user = spawn_in(&other, || {
+        end_with_parent();
+        let at = mapped(USED, 1, 1, Some(&used));
+        loop {
+            for page in 0..USED / PAGE {
+                // SAFETY: the file is mapped there, and nobody shortens it.
+                unsafe { ((at + page * PAGE) as *const u8).read_volatile() };
+            }
+            rounds.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(PERIOD);
+        }
+    });
+    until("the file in use", || rounds.load(Ordering::SeqCst) > 1);
+
+    let has = |group: &Group| group.number("memory.current", "") as usize;
+    let most = memory() as usize + AREA;
+    let taker = sys::spawn(|| {
+        end_with_parent();
+        unlock();
+        for _ in 0..most / STEP {
+            if has(&other) <= LEFT {
+                return 0;
+            }
+            let more = private(STEP / PAGE);
+            fill(&more, 0..STEP / PAGE, 9);
+            std::mem::forget(more);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        1
+    });
+    let taken = sys::wait(taker);
+    let sizes = [&kept, &other].map(has);
+    // SAFETY: the process is a child that nobody waited for.
+    unsafe { sys::kill(user, SIGKILL) };
+    sys::wait(user);
+    eprintln!("{sizes:?} bytes of the one protected and the other");
+    check("the one that takes memory", taken, 0);
+    check(
+        "what the protected group keeps",
+        sizes[0] + SPARE >= OWN,
+        true,
+    );
+    for name in ["kept", "used"] {
+        let _ = fs::remove_file(format!("{FILE}-{name}"));
+    }
+    if let Some(set) = generations {
+        must(fs::write(GENERATIONS, set.trim()), GENERATIONS);
+    }
+    must(umount(SYS, 0), "the end of the mount of sysfs");
+    let _ = fs::remove_dir(SYS);
     area.off();
 }
 
