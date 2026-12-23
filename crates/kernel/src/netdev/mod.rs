@@ -200,6 +200,8 @@ pub struct Offloads {
     pub tso6: bool,
     /// It cuts packets that carry several UDP datagrams, over either.
     pub uso: bool,
+    /// It takes a packet in more than [`PIECES`](net::bytes::PIECES) pieces.
+    pub long: bool,
 }
 
 impl Offloads {
@@ -210,6 +212,7 @@ impl Offloads {
         tso4: true,
         tso6: true,
         uso: true,
+        long: true,
     };
 }
 

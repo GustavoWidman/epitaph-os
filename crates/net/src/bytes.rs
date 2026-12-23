@@ -305,6 +305,9 @@ pub struct Packet {
     /// of this many payload bytes, by device segmentation offload or
     /// `gso::segment`.
     pub gso: Option<u16>,
+    /// The segments of a super-segment over IPv4 all have its id. They count up
+    /// from it otherwise.
+    pub same_id: bool,
     /// A transmit queue selected by the firewall, if the device has it.
     pub tx_queue: Option<u16>,
     pub transmit: Transmit,
@@ -326,6 +329,7 @@ impl Clone for Packet {
             payload: self.payload.clone(),
             checksum: self.checksum,
             gso: self.gso,
+            same_id: self.same_id,
             tx_queue: self.tx_queue,
             transmit: self.transmit,
             charge: None,
@@ -342,6 +346,7 @@ impl Packet {
             payload,
             checksum,
             gso: None,
+            same_id: false,
             tx_queue: None,
             transmit: Transmit::default(),
             charge: None,
@@ -364,6 +369,7 @@ impl Packet {
             payload: pieces,
             checksum: Checksum::Unchecked,
             gso: None,
+            same_id: false,
             tx_queue: None,
             transmit: Transmit::default(),
             charge: None,

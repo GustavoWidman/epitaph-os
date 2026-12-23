@@ -42,6 +42,7 @@ pub mod hash;
 pub mod icmp;
 pub mod ip;
 pub mod map;
+pub mod merge;
 pub mod multicast;
 pub mod neighbor;
 pub mod netlink;

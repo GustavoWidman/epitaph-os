@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 use core::net::IpAddr;
 
 use crate::{
-    bytes::{Checksum, Packet, HEAD},
+    bytes::{Checksum, Packet, HEAD, PIECES},
     checksum::{self, Sum},
     wire::{be32, ipv4, ipv6, protocol, tcp, udp, Malformed, Result},
 };
@@ -175,6 +175,28 @@ pub fn finish_checksum(packet: &mut Packet) -> Result<()> {
 /// The segments keep the packet's header layout, so the [`Offload`] of the
 /// packet holds for each.
 pub fn segment(packet: &Packet, mss: usize) -> Result<Vec<Packet>> {
+    cut(packet, mss, 1)
+}
+
+/// Splits a super-segment of many pieces into shorter ones of at most
+/// [`PIECES`], for a card that cuts segments and takes no more pieces.
+pub fn shorten(packet: &Packet, mss: usize) -> Result<Vec<Packet>> {
+    let mut parts = cut(packet, mss, PIECES)?;
+    if parts
+        .iter()
+        .any(|part| part.payload.pieces().len() > PIECES)
+    {
+        parts = cut(packet, mss, 1)?;
+    }
+    for part in &mut parts {
+        part.payload.gather();
+    }
+    Ok(parts)
+}
+
+/// [`segment`] into packets of up to `each` segments.
+fn cut(packet: &Packet, mss: usize, each: usize) -> Result<Vec<Packet>> {
+    let size = mss * each;
     let headers = Headers::parse(packet)?;
     if mss == 0 || headers.end > HEAD {
         return Err(Malformed::BadField);
@@ -184,11 +206,11 @@ pub fn segment(packet: &Packet, mss: usize) -> Result<Vec<Packet>> {
     let template = &packet.front()[..headers.end];
     let upper = headers.upper;
     let seq = if tcp { be32(template, upper + 4) } else { 0 };
-    let count = data.len().div_ceil(mss).max(1);
+    let count = data.len().div_ceil(size).max(1);
     let mut segments = Vec::with_capacity(count);
     for index in 0..count {
-        let offset = index * mss;
-        let length = mss.min(data.len() - offset);
+        let offset = index * size;
+        let length = size.min(data.len() - offset);
         let mut head = [0u8; HEAD];
         let head = &mut head[..headers.end];
         head.copy_from_slice(template);
@@ -208,7 +230,10 @@ pub fn segment(packet: &Packet, mss: usize) -> Result<Vec<Packet>> {
         }
         match headers.v4 {
             Some(v4) => {
-                let id = v4.id.wrapping_add(index as u16);
+                let id = match packet.same_id {
+                    true => v4.id,
+                    false => v4.id.wrapping_add((index * each) as u16),
+                };
                 head[2..4].copy_from_slice(&((upper + transport_len) as u16).to_be_bytes());
                 head[4..6].copy_from_slice(&id.to_be_bytes());
                 head[10..12].fill(0);
@@ -220,9 +245,10 @@ pub fn segment(packet: &Packet, mss: usize) -> Result<Vec<Packet>> {
                 head[4..6].copy_from_slice(&(payload_len as u16).to_be_bytes());
             }
         }
-        let mut payload = data.split_off_front(offset);
-        payload.truncate(length);
+        let payload = data.part(offset..offset + length);
         let mut segment = Packet::new(head, payload, Checksum::Missing);
+        segment.gso = (length > mss).then_some(mss as u16);
+        segment.same_id = packet.same_id;
         segment.tx_queue = packet.tx_queue;
         segment.transmit = packet.transmit;
         segments.push(segment);
