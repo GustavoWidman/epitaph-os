@@ -99,21 +99,49 @@ impl Pages {
         from: u32,
         most: usize,
     ) -> Result<Option<u32>> {
+        let may_go = |page: &Page| page.may_go(durable);
+        let next = self.write_some(disk, from, most, may_go)?;
+        for (_, page) in self
+            .pages
+            .range_mut(from..)
+            .take_while(|(&b, _)| next.is_none_or(|n| b < n))
+        {
+            if may_go(page) {
+                page.sent = true;
+                self.waiting -= 1;
+            }
+        }
+        Ok(next)
+    }
+
+    /// Writes all that is still to be sent, for a root that has it.
+    pub fn write(&self, disk: &mut impl Device) -> Result<()> {
+        self.write_some(disk, 0, usize::MAX, |page| !page.sent)?;
+        Ok(())
+    }
+
+    /// Writes the pages that `goes` says from the block `from` on, up to
+    /// `most` bytes, and returns the block of the next one.
+    fn write_some(
+        &self,
+        disk: &mut impl Device,
+        from: u32,
+        most: usize,
+        goes: impl Fn(&Page) -> bool,
+    ) -> Result<Option<u32>> {
         let mut sent = 0;
         let mut merged = Vec::new();
         let mut pages = self
             .pages
-            .range_mut(from..)
-            .filter(|(_, page)| page.may_go(durable))
+            .range(from..)
+            .filter(|(_, page)| goes(page))
             .peekable();
         while let Some((&block, first)) = pages.next_if(|_| sent < most) {
-            first.sent = true;
             let mut end = first.at + BLOCK;
             let mut next = block + 1;
             merged.clear();
             let last = block + (PIECE / BLOCK) as u32;
             while let Some((_, other)) = pages.next_if(|(&b, _)| b == next && b < last) {
-                other.sent = true;
                 next += 1;
                 if merged.is_empty() && Arc::ptr_eq(&first.run, &other.run) && other.at == end {
                     end += BLOCK;
@@ -132,16 +160,8 @@ impl Pages {
                     &merged
                 },
             )?;
-            self.waiting -= (next - block) as usize;
             sent += (next - block) as usize * BLOCK;
         }
         Ok(pages.peek().map(|(&block, _)| block))
-    }
-
-    /// Sends all that is left and forgets everything, for a root that has it.
-    pub fn send_all(&mut self, disk: &mut impl Device) -> Result<()> {
-        self.send(disk, u64::MAX, 0, usize::MAX)?;
-        *self = Self::default();
-        Ok(())
     }
 }

@@ -164,6 +164,8 @@ Blocks 0 and 1 each contain a superblock, both the same unless something was cut
 
 A checkpoint first flushes all that its root needs, writes one of the two superblocks and flushes it. Then it writes the other, which is durable with the next flush, whatever that is for. It begins with the one that is not known to be durable, so a power cut spoils at most one at a time. If that is the first of a new root, the volume has the root before, and nothing that this one needs has changed: blocks that the new root sets free are given to nobody before its superblock is durable, each bitmap page has two homes, and overwrites in place are repaired by the log. If it is the second, the first is good.
 
+Files can change while the disk makes a checkpoint durable. Its nodes and bitmaps go to free places first, for which nobody has to wait. From then on changes follow the new root. Until its superblock is durable the disk still has the old one, so the blocks that the new one sets free stay taken, no record goes to the log, and data for a block in place of other data waits for a record after the new root. A change that finds no room without those blocks, or fills the log, waits for the end of the checkpoint. After a power cut in between, the volume has the old root with its log or the new one, and none of the changes since, which no `fsync` has reported as durable.
+
 Without two of them, a sector that goes bad would take the volume along: the superblock before the last is no help then, as its blocks may have been used again.
 
 | Byte | Width | Field |

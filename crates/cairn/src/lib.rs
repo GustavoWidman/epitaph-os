@@ -22,6 +22,8 @@ mod leaf;
 mod names;
 mod pages;
 pub use names::Entry;
+mod saving;
+pub use saving::Saving;
 mod space;
 mod tree;
 pub use tree::{Fetched, Wanted};
@@ -514,6 +516,8 @@ pub struct Volume<D> {
     tree: Tree,
     space: Space,
     pages: Pages,
+    /// The checkpoint under way.
+    saving: Option<Arc<Saving>>,
     /// The superblock that is known to be durable, or will be with the next
     /// flush. The other one is written first.
     slot: u32,
@@ -559,6 +563,7 @@ impl<D: Device> Volume<D> {
             disk,
             tree: Tree::default(),
             pages: Pages::default(),
+            saving: None,
             slot: 1,
             is_double: false,
             generation: 0,
@@ -615,8 +620,8 @@ impl<D: Device> Volume<D> {
         &self.label[..len.unwrap_or(LABEL)]
     }
 
-    /// The last record that the log has, or the last checkpoint. A change
-    /// is in the next one, and durable with it.
+    /// The last record that the log has, or the last checkpoint, which may be
+    /// under way. A change is in the next one, and durable with it.
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -629,12 +634,16 @@ impl<D: Device> Volume<D> {
 
     /// Whether the last checkpoint has every change, and two superblocks.
     pub fn is_saved(&self) -> bool {
-        self.used == 0 && self.pending.items.is_empty() && self.is_double
+        let is_idle = self.saving.is_none() && self.is_double;
+        is_idle && self.used == 0 && self.pending.items.is_empty()
     }
 
-    /// Bytes that stay in memory until the next checkpoint.
+    /// Bytes that stay in memory until the next checkpoint, or the end of the
+    /// one under way.
     pub fn held(&self) -> usize {
-        self.pages.len() * BLOCK + self.pending.items.len() + self.memory() - self.clean()
+        let saving = self.saving.as_ref().map_or(0, |saving| saving.pages.len());
+        (self.pages.len() + saving) * BLOCK + self.pending.items.len() + self.memory()
+            - self.clean()
     }
 
     /// A count that grows with each block a file gets and shrinks with each
@@ -774,10 +783,12 @@ impl<D: Device> Volume<D> {
             };
             match change(self) {
                 Err(Error::Absent(absent)) => {
-                    // Finding room may have taken a checkpoint.
+                    // Finding room may have taken a checkpoint, or ended one.
                     #[cfg(test)]
                     assert!(
-                        before == self.state() || before[0] != self.generation,
+                        before == self.state()
+                            || before[0] != self.generation
+                            || before[6] != u64::from(self.saving.is_some()),
                         "a change began without its leaves"
                     );
                     self.fetch(&absent)?;
@@ -923,7 +934,8 @@ impl<D: Device> Volume<D> {
     }
 
     /// Finds room for a change. Takes a checkpoint if what it sets free is
-    /// needed, and waits for a trim that has too much.
+    /// needed, or ends the one under way, and waits for a trim that has too
+    /// much.
     fn find(&mut self, needs: Needs) -> Result<u32> {
         let blocks = needs.blocks.saturating_add(needs.promised.blocks());
         let mut saved = false;
@@ -933,6 +945,10 @@ impl<D: Device> Volume<D> {
             }
             if self.space.is_holding() {
                 self.settle_discards();
+                continue;
+            }
+            if self.saving.is_some() {
+                self.finish_checkpoint()?;
                 continue;
             }
             if needs.grows && !self.has_memory(needs.promised) {
@@ -972,6 +988,9 @@ impl<D: Device> Volume<D> {
     }
 
     fn write_log(&mut self) -> Result<()> {
+        // The next record follows the new root, and changes that are in no
+        // record are in that.
+        self.finish_checkpoint()?;
         if self.pending.items.is_empty() {
             return Ok(());
         }
@@ -1124,7 +1143,32 @@ impl<D: Device> Volume<D> {
     /// Writes a new root with every change so far, which is durable then. Its
     /// second superblock is with the next flush.
     pub fn checkpoint(&mut self) -> Result<()> {
+        self.begin_checkpoint()?;
+        self.finish_checkpoint()
+    }
+
+    /// Ends the checkpoint under way, if there is one, and writes what nobody
+    /// else is writing of it.
+    fn finish_checkpoint(&mut self) -> Result<()> {
+        let Some(saving) = self.saving.clone() else {
+            return Ok(());
+        };
+        // `end_checkpoint` has the volume fail with it.
+        let _ = saving.write(&mut self.disk);
+        self.end_checkpoint(&saving)
+    }
+
+    /// Writes the nodes and bitmaps of a new root with every change so far,
+    /// without waiting for the device. Whoever calls [`Saving::write`] next
+    /// needs no volume for that, so others can change it meanwhile, and
+    /// [`end_checkpoint`](Self::end_checkpoint) follows.
+    ///
+    /// Until then no blocks come back, and nobody should call
+    /// [`log`](Self::log) or [`fsync`](Self::fsync): what needs either ends the
+    /// checkpoint first and waits for the device with the volume.
+    pub fn begin_checkpoint(&mut self) -> Result<Arc<Saving>> {
         self.writable()?;
+        self.finish_checkpoint()?;
         self.tree.tidy();
         // One that cannot be read is not joined with another, and whoever
         // needs it hears of that. The second round has the leaves behind
@@ -1134,22 +1178,46 @@ impl<D: Device> Volume<D> {
                 self.tree.read(&mut self.disk, wanted);
             }
         }
-        self.commit(Self::save)
+        let mut saving = None;
+        self.commit(|fs| {
+            saving = Some(fs.save()?);
+            Ok(())
+        })?;
+        saving.ok_or(Error::Corrupt)
     }
 
-    fn save(&mut self) -> Result<()> {
+    /// Goes on from the new root once [`Saving::write`] is over. If the volume
+    /// did so before, as a change needed it, this does nothing.
+    pub fn end_checkpoint(&mut self, saving: &Arc<Saving>) -> Result<()> {
+        self.writable()?;
+        let is_mine = |mine: &mut Arc<Saving>| Arc::ptr_eq(mine, saving);
+        let Some(saving) = self.saving.take_if(is_mine) else {
+            return Ok(());
+        };
+        self.commit(|fs| {
+            if !saving.is_durable() {
+                return Err(Error::Io);
+            }
+            fs.space.free_saved();
+            // Nothing has to wait for this one. Until it is written the older
+            // superblock is there, which a mount passes over.
+            fs.disk.write(fs.slot, &saving.header)?;
+            fs.slot = saving.slot;
+            fs.is_double = true;
+            Ok(())
+        })
+    }
+
+    fn save(&mut self) -> Result<Arc<Saving>> {
         // The new nodes may need what a trim has.
         if self.space.places() < self.nodes(&Needs::IN_PLACE) {
             self.settle_discards();
         }
-        // A new root can commit fresh blocks directly. Only in-place
-        // writes need a durable log to repair the old root after a cut.
-        if self.needs_log() {
+        let needs_flush = self.needs_log();
+        if needs_flush {
             self.write_log()?;
-            self.disk.flush()?;
         }
         self.pending.clear();
-        self.pages.send_all(&mut self.disk)?;
         let slot = 1 - self.slot;
         let generation = self.next_generation()?;
         let root = self
@@ -1171,20 +1239,17 @@ impl<D: Device> Volume<D> {
         header.resize(SUPER_SIZE, 0);
         header.extend(crc(&header).to_le_bytes());
         header.resize(BLOCK, 0);
-        self.disk.flush()?;
-        self.disk.write(slot, &header)?;
-        self.disk.flush()?;
-        // Nothing has to wait for this one. Until it is written the older
-        // superblock is there, which a mount passes over.
-        self.disk.write(self.slot, &header)?;
-        self.slot = slot;
-        self.is_double = true;
+        // From here on changes follow the new root. Those before it are in
+        // the log only as long as nothing else is written there.
         self.generation = generation;
         self.checkpoint_generation = generation;
         self.head = head;
         self.chain = 0;
         self.used = 0;
-        Ok(())
+        let pages = core::mem::take(&mut self.pages);
+        let saving = Arc::new(Saving::new(pages, needs_flush, slot, header));
+        self.saving = Some(saving.clone());
+        Ok(saving)
     }
 }
 
