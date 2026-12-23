@@ -9,6 +9,8 @@ publish = false
 
 [features]
 profile = ["translate/profile"]
+# Keep the order of x86 memory accesses from the first instruction on.
+ordered = []
 
 [dependencies]
 abi = { path = "../../crates/abi" }
