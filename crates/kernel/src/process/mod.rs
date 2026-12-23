@@ -54,6 +54,7 @@ use core::{
 };
 
 use ::cred::{Cred, UserNs};
+use ::sched::Parked;
 use abi::{Errno, KernelSigaction, Personality, Pod, Rlimit, SigaltStack, Signal};
 use spin::Once;
 use vfs::{FdTable, ForCall, FsContext, OpenFile, PollEvents, PollHead, Serial, Watcher};
@@ -1740,6 +1741,8 @@ pub struct Thread {
     /// FPU, SIMD and TLS registers while the task is switched out. Only
     /// the scheduler switching the task and the task itself touch it.
     context: UnsafeCell<UserContext>,
+    /// Where `context` was written last. Who may touch that may touch this.
+    pub(crate) parked: Parked,
 }
 
 // SAFETY: `context` is reached only by the task itself while it runs and by
@@ -1818,6 +1821,7 @@ impl Thread {
             io: IoCounter::new(),
             comm: IrqSpinLock::new([0; COMM_LEN]),
             context: UnsafeCell::new(context),
+            parked: Parked::new(),
         }
     }
 

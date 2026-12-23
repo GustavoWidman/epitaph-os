@@ -14,7 +14,7 @@ use vfs::{tmpfs::Tmpfs, Caller, Dev, FdTable, FsContext, Host, Vfs};
 
 use super::{check, sched::Join, Test, TestResult};
 use crate::{
-    arch::{Arch, Cpu, CurrentArch},
+    arch::{Arch, Cpu, CurrentArch, User},
     dev,
     mm::{
         user::{Access, AddressSpace, Advice, Backing, Placement, Protection, Sharing, VmaName},
@@ -51,6 +51,7 @@ pub(super) const TESTS: &[Test] = &[
     ("setpgid_meets_last_member", setpgid_meets_last_member),
     ("setpgid_meets_fork", setpgid_meets_fork),
     ("members_of_groups", members_of_groups),
+    ("registers_stay", registers_stay),
 ];
 
 /// Ids start over past the highest and skip every one still in use, given
@@ -739,4 +740,62 @@ fn members_of_groups() -> TestResult {
     family.parent.end();
     result?;
     check(!is_left, "a group outlives its members")
+}
+
+/// Runs `body` as the thread of a process of its own on `cpu`.
+fn on_cpu(cpu: usize, body: impl FnOnce() -> TestResult + Send + 'static) -> TestResult {
+    let gone = Arc::new(Gone::default());
+    let join = Join::new();
+    let ends = join.clone();
+    let lone = Lone::new(&gone, move || ends.end(body()))?;
+    sched::set_affinity(&lone.task, CpuSet(1 << cpu));
+    sched::wake(&lone.task);
+    let result = join.wait(1);
+    lone.end();
+    result
+}
+
+/// How long the thread of [`registers_stay`] sleeps at a time.
+const NAP: Duration = Duration::from_millis(1);
+
+/// A thread finds the registers that it left. It loads them only if another
+/// thread ran on its CPU meanwhile or it ran on another CPU itself, and one that
+/// starts has none of those that ran before. The TLS base stands for all.
+fn registers_stay() -> TestResult {
+    const NAPS: u64 = 5;
+    let cpu = percpu::this().id;
+    let start = move |own: u64| {
+        on_cpu(cpu, move || {
+            let found = CurrentArch::tls();
+            CurrentArch::set_tls(own);
+            check(found == 0, "a new thread with registers of an old one")
+        })
+    };
+    // Each gets the memory of the last.
+    (1..5).try_for_each(start)?;
+
+    let kept = move || sched::KEPT[cpu].load(Ordering::Relaxed);
+    on_cpu(cpu, move || {
+        let has = |own: u64, what| check(CurrentArch::tls() == own, what);
+        CurrentArch::set_tls(5);
+        let before = kept();
+        (0..NAPS).for_each(|_| sched::sleep(NAP));
+        has(5, "other registers after a sleep")?;
+        check(kept() - before >= NAPS, "registers loaded that were there")?;
+
+        start(6)?;
+        has(5, "the registers of another thread")?;
+
+        let Some(other) = percpu::online().iter().find(|&other| other != cpu) else {
+            return Ok(());
+        };
+        for (own, to) in (7..).zip([other, cpu, other, cpu]) {
+            CurrentArch::set_tls(own);
+            sched::set_affinity(current().task(), CpuSet(1 << to));
+            sched::sleep(NAP);
+            check(percpu::this().id == to, "a thread that did not move")?;
+            has(own, "registers from before a move")?;
+        }
+        Ok(())
+    })
 }

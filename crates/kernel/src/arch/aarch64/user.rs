@@ -243,6 +243,17 @@ impl user::User for Aarch64 {
         }
     }
 
+    #[cfg(debug_assertions)]
+    fn has_user_context(context: &UserContext) -> bool {
+        let mut there = Self::new_user_context();
+        // SAFETY: it is a local, which nothing else touches.
+        unsafe { Self::save_user_context(&mut there) };
+        there.v == context.v
+            && there.fpsr == context.fpsr
+            && there.fpcr == context.fpcr
+            && there.tls == context.tls
+    }
+
     fn takes_tls(_tls: u64) -> bool {
         true
     }

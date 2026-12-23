@@ -69,7 +69,7 @@ impl Join {
         .map_err(|_| "cannot spawn a thread")
     }
 
-    fn end(&self, result: TestResult) {
+    pub(super) fn end(&self, result: TestResult) {
         self.results.lock().push(result);
         self.finished.wake_all();
     }
