@@ -275,6 +275,13 @@ pub(super) struct Sim {
     /// had to wait for its end.
     beside: usize,
     waits: usize,
+    /// Whether the disk was told something since the last flush by another
+    /// operation, and whether by the checkpoint under way.
+    told: [bool; 2],
+    /// How many cuts found requests of both.
+    shared: usize,
+    /// Whether the checkpoint under way makes the requests.
+    going_on: bool,
     /// Leaves out the cuts.
     pub unchecked: bool,
     // First is the last completed barrier, last includes the operation in flight.
@@ -286,6 +293,7 @@ pub(super) struct Sim {
 impl Sim {
     /// Does the next `count` requests of the checkpoint under way.
     fn go_on(&mut self, count: usize) -> Result<()> {
+        self.going_on = true;
         for _ in 0..count {
             let under_way = self.under_way.as_mut().unwrap();
             match under_way.requests.pop_front() {
@@ -298,6 +306,7 @@ impl Sim {
                 under_way.saving.end(true);
             }
         }
+        self.going_on = false;
         Ok(())
     }
 
@@ -344,6 +353,7 @@ impl Sim {
             return Ok(());
         }
         self.cuts += 1;
+        self.shared += usize::from(self.told == [true; 2]);
         for scenario in 0..4 {
             let mut image = match scenario {
                 0 => self.stable.clone(),
@@ -400,6 +410,7 @@ impl Device for Sim {
         assert!(!self.is_discarding(sector, data.len()));
         self.cut()?;
         self.queue.push(Request::Write(sector, data.to_vec()));
+        self.told[usize::from(self.going_on)] = true;
         self.cut()
     }
 
@@ -408,6 +419,7 @@ impl Device for Sim {
         for request in self.queue.drain(..) {
             request.apply(&mut self.stable)?;
         }
+        self.told = [false; 2];
         Ok(())
     }
 
@@ -626,6 +638,9 @@ pub(super) fn volume(seed: u64, blocks: u32, wrap: bool) -> Result<Volume<Sim>> 
         under_way: None,
         beside: 0,
         waits: 0,
+        told: [false; 2],
+        shared: 0,
+        going_on: false,
         unchecked: false,
         states: vec![State::default()],
         rng: Rng(seed ^ 0x9e3779b97f4a7c15),
@@ -645,11 +660,13 @@ struct Setup {
 }
 
 /// What a run saw: operations beside a checkpoint, those of them that waited
-/// for its end, and those that found no room.
+/// for its end, cuts that found unflushed requests of the checkpoint and of
+/// another operation, and operations that found no room.
 #[derive(Debug, Default)]
 struct Seen {
     beside: usize,
     waits: usize,
+    shared: usize,
     refused: usize,
 }
 
@@ -658,9 +675,24 @@ impl Seen {
         Self {
             beside: fs.disk.beside,
             waits: fs.disk.waits,
+            shared: fs.disk.shared,
             refused,
         }
     }
+
+    /// Whether the run had enough of what only a checkpoint beside other
+    /// operations brings.
+    fn is_enough(&self) -> bool {
+        self.beside > 40 && self.waits > 0 && self.shared > 20
+    }
+}
+
+/// Whether a run goes on after `done` operations. It does `ops`, and with a
+/// checkpoint beside them as many more as it takes to see enough: how often
+/// one is under way depends on the random numbers, and each request of the
+/// disk draws some.
+fn goes_on(fs: &Volume<Sim>, done: usize, ops: usize) -> bool {
+    done < ops || fs.disk.in_steps && done < 10 * ops && !Seen::of(fs, 0).is_enough()
 }
 
 fn run(seed: u64, blocks: u32, setup: Setup, ops: usize) -> Result<Seen> {
@@ -679,7 +711,9 @@ fn run(seed: u64, blocks: u32, setup: Setup, ops: usize) -> Result<Seen> {
     ] {
         step(&mut fs, b'a', op)?;
     }
-    for i in 0..ops {
+    let mut done = 0;
+    while goes_on(&fs, done, ops) {
+        done += 1;
         let name = b'a' + rng.below(5) as u8;
         let file = fs.disk.states.last().unwrap().data(name);
         let op = match (file, rng.below(100)) {
@@ -691,10 +725,11 @@ fn run(seed: u64, blocks: u32, setup: Setup, ops: usize) -> Result<Seen> {
             _ => Op::Checkpoint,
         };
         step(&mut fs, name, op)?;
-        if setup.resume && i % 13 == 12 {
+        if setup.resume && done % 13 == 0 {
             let mut disk = fs.into_device();
             disk.stable = disk.torn()?;
             disk.queue.clear();
+            disk.told = [false; 2];
             disk.under_way = None;
             fs = recover(disk)?;
             let recovered = state(&mut fs)?;
@@ -734,18 +769,18 @@ fn simulated_power_cuts() -> Result<()> {
 fn power_cuts_beside_a_checkpoint() -> Result<()> {
     for (blocks, setup) in setups(true) {
         let seen = run(7921, blocks, setup, 200)?;
-        assert!(seen.beside > 40 && seen.waits > 0, "{seen:?}");
+        assert!(seen.is_enough(), "{seen:?}");
     }
     let setup = Setup {
         in_steps: true,
         ..Setup::default()
     };
     let seen = run_objects(3183, 1200, setup, 200)?;
-    assert!(seen.beside > 40 && seen.waits > 0, "{seen:?}");
+    assert!(seen.is_enough(), "{seen:?}");
     // Here what waits for the end of the checkpoint is room.
     for (seed, blocks) in [(5, 170), (6, 220)] {
         let seen = run_full(seed, blocks, setup, 200)?;
-        assert!(seen.beside > 20 && seen.waits > 0, "{seen:?}");
+        assert!(seen.is_enough(), "{seen:?}");
     }
     Ok(())
 }
@@ -757,7 +792,9 @@ fn run_objects(seed: u64, blocks: u32, setup: Setup, ops: usize) -> Result<Seen>
     fs.disk.in_steps = setup.in_steps;
     let mut rng = Rng(seed);
     step(&mut fs, b'/', Op::Store)?;
-    for i in 0..ops {
+    let mut done = 0;
+    while goes_on(&fs, done, ops) {
+        done += 1;
         let names = b"abcABC";
         let name = names[rng.below(names.len())];
         let other = names[rng.below(names.len())];
@@ -778,7 +815,7 @@ fn run_objects(seed: u64, blocks: u32, setup: Setup, ops: usize) -> Result<Seen>
             (Some(_), 58..64) if taken && name != other => Op::Rename(other, RENAME_EXCHANGE),
             (Some(_), 58..64) => Op::Rename(other, 0),
             (Some(node), 64..70) => {
-                let note = vec![i as u8; rng.below(3000)];
+                let note = vec![done as u8; rng.below(3000)];
                 Op::Note((node.note.is_none() || rng.below(3) != 0).then_some(note))
             }
             (Some(node), 70..75) if node.names.len() == 1 => Op::Orphan,
@@ -788,10 +825,11 @@ fn run_objects(seed: u64, blocks: u32, setup: Setup, ops: usize) -> Result<Seen>
             _ => Op::Checkpoint,
         };
         step(&mut fs, name, op)?;
-        if setup.resume && i % 13 == 12 {
+        if setup.resume && done % 13 == 0 {
             let mut disk = fs.into_device();
             disk.stable = disk.torn()?;
             disk.queue.clear();
+            disk.told = [false; 2];
             disk.under_way = None;
             fs = recover(disk)?;
             let mut recovered = state(&mut fs)?;
@@ -828,7 +866,9 @@ fn run_full(seed: u64, blocks: u32, setup: Setup, ops: usize) -> Result<Seen> {
     fs.disk.in_steps = setup.in_steps;
     let mut rng = Rng(seed);
     let mut refused = 0;
-    for _ in 0..ops {
+    let mut done = 0;
+    while goes_on(&fs, done, ops) {
+        done += 1;
         let name = b'a' + rng.below(9) as u8;
         let other = b'a' + rng.below(9) as u8;
         let last = fs.disk.states.last().unwrap();
