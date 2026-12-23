@@ -25,6 +25,11 @@
 //! again first, where each file must be whole: the one of the lower layer
 //! or the changed copy, under one of its names.
 //!
+//! With the name of a `log-writes` disk in `CRASH_LOG`, `mixed` and
+//! `journal` mark in its log what they made durable, in one word:
+//! `synced:<path>:<hash>:<size>`. They write fewer and smaller files, since
+//! the `replay` program looks at every step of theirs.
+//!
 //! The hash is the 64-bit FNV-1a of the contents in hex; the first
 //! argument seeds what it writes, and the third names the kernel it runs
 //! on, `epitaph` or `linux`.
@@ -33,6 +38,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{chown, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -65,6 +71,11 @@ const LARGE_PACE: usize = 48 << 10;
 const LARGE: &str = "/crash/large";
 /// The number of the one that a thread appends to.
 const APPENDED: usize = 1 << 20;
+
+/// How many steps `mixed` takes, and how many files `journal` makes, for a
+/// log.
+const LOGGED_STEPS: usize = 600;
+const LOGGED_FILES: usize = 6000;
 
 extern "C" {
     fn syncfs(fd: i32) -> i32;
@@ -105,10 +116,59 @@ struct Loose {
 }
 
 fn say_synced(console: &mut File, path: &str, data: &[u8]) {
-    say(
-        console,
-        &format!("crash: synced {path} {:016x} {}", fnv64(data), data.len()),
-    );
+    let (hash, len) = (fnv64(data), data.len());
+    match log() {
+        Some(disk) => mark(disk, &format!("synced:{path}:{hash:016x}:{len}")),
+        None => say(console, &format!("crash: synced {path} {hash:016x} {len}")),
+    }
+}
+
+/// The `log-writes` disk that the workload runs on, if it does.
+fn log() -> Option<&'static str> {
+    static LOG: OnceLock<Option<String>> = OnceLock::new();
+    LOG.get_or_init(|| std::env::var("CRASH_LOG").ok())
+        .as_deref()
+}
+
+/// Puts `text`, a single word, in the log of `disk`.
+fn mark(disk: &str, text: &str) {
+    /// `struct dm_ioctl`, and where what the call is about starts.
+    const HEADER: usize = 312;
+    const NAME: usize = 48;
+    const DM_TARGET_MSG: std::ffi::c_ulong = 0xc138_fd0e;
+    static CONTROL: OnceLock<File> = OnceLock::new();
+    let control = CONTROL.get_or_init(|| {
+        let mut options = OpenOptions::new();
+        let control = options.read(true).write(true).open("/dev/mapper/control");
+        must(control, "opening the device mapper")
+    });
+    // The sector of the target follows the header, and then the message.
+    let mut call = vec![0; HEADER + 8];
+    call.extend_from_slice(format!("mark {text}\0").as_bytes());
+    let len = call.len() as u32;
+    for (at, field) in [(0, 4), (12, len), (16, HEADER as u32)] {
+        call[at..at + 4].copy_from_slice(&u32::to_ne_bytes(field));
+    }
+    call[NAME..NAME + disk.len()].copy_from_slice(disk.as_bytes());
+    // SAFETY: the call reads and writes the bytes that it says it has.
+    if unsafe { ioctl(control.as_raw_fd(), DM_TARGET_MSG, call.as_mut_ptr()) } != 0 {
+        let error = std::io::Error::last_os_error();
+        cases::fail(format!("marking the log of {disk}: {error}"));
+    }
+}
+
+/// `len`, or an eighth of it for a log.
+fn sized(len: usize) -> usize {
+    match log() {
+        Some(_) => len / 8,
+        None => len,
+    }
+}
+
+/// Whether a workload that started then goes on after `done` of the `most`
+/// that a log gets.
+fn goes_on(start: Instant, done: usize, most: usize) -> bool {
+    start.elapsed() < WRITING && (log().is_none() || done < most)
 }
 
 fn parent(path: &str) -> &str {
@@ -180,7 +240,7 @@ fn mixed(rng: &mut Rng, console: &mut File, linux: bool) {
     let start = Instant::now();
     let mut n = 0;
     let mut written = 0;
-    while start.elapsed() < WRITING {
+    while goes_on(start, n, LOGGED_STEPS) {
         while written / PACE > start.elapsed().as_millis() as usize {
             thread::sleep(Duration::from_millis(1));
         }
@@ -190,8 +250,8 @@ fn mixed(rng: &mut Rng, console: &mut File, linux: bool) {
             0..=4 => {
                 let len = match rng.below(3) {
                     0 => rng.below(100),
-                    1 => rng.below(20_000),
-                    _ => rng.below(300_000),
+                    1 => rng.below(sized(20_000)),
+                    _ => rng.below(sized(300_000)),
                 };
                 let data = rng.bytes(len);
                 written += len;
@@ -228,7 +288,7 @@ fn mixed(rng: &mut Rng, console: &mut File, linux: bool) {
                 let pick = rng.below(loose.len());
                 let file = &mut loose[pick];
                 let at = rng.below(file.data.len() + 1);
-                let len = 1 + rng.below(30_000);
+                let len = 1 + rng.below(sized(30_000));
                 let data = rng.bytes(len);
                 written += len;
                 let handle = must(OpenOptions::new().write(true).open(&file.path), "opening");
@@ -256,7 +316,7 @@ fn mixed(rng: &mut Rng, console: &mut File, linux: bool) {
             }
             8 => {
                 let path = format!("{dir}/big{n}");
-                let data = rng.bytes(1 << 20);
+                let data = rng.bytes(sized(1 << 20));
                 let handle = must(File::create(&path), "creating");
                 for at in (0..4).map(|i| i * data.len()) {
                     must(handle.write_all_at(&data, at as u64), "appending");
@@ -375,7 +435,7 @@ fn journal(rng: &mut Rng, console: &mut File) {
     let dirs: Vec<String> = (0..JOURNAL_DIRS).map(|d| format!("{ROOT}/j{d}")).collect();
     let start = Instant::now();
     let mut n = 0;
-    while start.elapsed() < WRITING {
+    while goes_on(start, n, LOGGED_FILES) {
         let mut batch: Vec<Loose> = Vec::new();
         let mut touched = std::collections::BTreeSet::new();
         for _ in 0..8 + rng.below(24) {
