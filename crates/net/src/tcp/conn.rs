@@ -10,6 +10,7 @@ use super::{
     paws::PeerClock,
     recv::ReceiveQueue,
     send::SendQueue,
+    waiting::{Waiting, TIME_WAIT},
     Config, Counter, Error, Events, Info, Output, Segment, Seq, State, Timer,
 };
 use crate::{
@@ -23,13 +24,11 @@ const INITIAL_RTO: Duration = Duration::from_secs(1);
 /// Linux's `TCP_RTO_MIN` and `TCP_RTO_MAX`.
 const MIN_RTO: Duration = Duration::from_millis(200);
 const MAX_RTO: Duration = Duration::from_secs(120);
-/// Linux's `TCP_TIMEWAIT_LEN`.
-const TIME_WAIT: Duration = Duration::from_secs(60);
 /// How long `TCP_CORK` or `MSG_MORE` may hold a partial segment.
 const CORK_TIMEOUT: Duration = Duration::from_millis(200);
 /// How often at most a segment without data that is out of place gets an
 /// answer, `tcp_invalid_ratelimit` of Linux.
-const OBJECTION_INTERVAL: Duration = Duration::from_millis(500);
+pub(super) const OBJECTION_INTERVAL: Duration = Duration::from_millis(500);
 /// Linux's `tcp_retries2` and `tcp_synack_retries`.
 const MAX_RETRIES: u32 = 15;
 const SYNACK_RETRIES: u32 = 5;
@@ -765,6 +764,39 @@ impl Connection {
     /// `TIME_WAIT`, past anything it sent.
     pub fn next_iss(&self) -> Seq {
         self.snd_max + 65535 + 2
+    }
+
+    /// Whether it only has to answer late segments any more: the peer closed
+    /// too, or nobody is left here to read what it sends.
+    pub fn is_over(&self) -> bool {
+        match self.state {
+            State::TimeWait => true,
+            State::FinWait2 => self.orphaned,
+            _ => false,
+        }
+    }
+
+    /// What answers for a connection that [`Connection::is_over`] until its
+    /// time is up.
+    pub fn waiting(&self, now: Instant) -> Waiting {
+        Waiting {
+            snd_nxt: self.snd_max,
+            rcv_nxt: self.rcv_nxt,
+            window: self.rcv_adv.since(self.rcv_nxt) as u32,
+            window_scale: self.rcv_wscale,
+            is_half_open: self.state == State::FinWait2,
+            timestamps: self.timestamps,
+            ts_offset: self.ts_offset,
+            peer_clock: self.peer_clock,
+            since: now,
+            until: self.close_at.unwrap_or(now + TIME_WAIT),
+            objected_at: self.objected_at,
+        }
+    }
+
+    /// Ends a connection for which [`Connection::waiting`] answers.
+    pub fn retire(&mut self, now: Instant) -> (Waiting, Events) {
+        (self.waiting(now), self.finish(None))
     }
 
     // Data that goes to a peer on the same machine without segments. Both

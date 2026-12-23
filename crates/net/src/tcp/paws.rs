@@ -14,7 +14,7 @@ const WINDOW: i32 = 1;
 const WRAP: Duration = Duration::from_secs(2147);
 
 /// The newest timestamp of the peer, which segments to it repeat.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct PeerClock {
     recent: u32,
     taken_at: Instant,
