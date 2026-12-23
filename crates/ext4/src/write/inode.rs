@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use crate::inode::{
-    checksum, csum_seed, decode, has_checksum_hi, Inode, BLOCK_AT, BLOCK_LEN, CHECKSUM_HI_AT,
+    checksum, csum_seed, decode, has_checksum_hi, AsOf, Inode, BLOCK_AT, BLOCK_LEN, CHECKSUM_HI_AT,
     CHECKSUM_LO_AT, EXTENTS_FL, GOOD_OLD_SIZE, HUGE_FILE_FL,
 };
 use crate::superblock::Superblock;
@@ -134,11 +134,24 @@ impl<S: BlockSource> Filesystem<S> {
         }
     }
 
-    /// [`Filesystem::edit`] for the slot of an inode at `place`.
-    fn edit_slot<R>(&self, place: u64, edit: impl FnOnce(&mut [u8]) -> R) -> Result<R, Error> {
+    /// [`Filesystem::edit`] for the slot of an inode at `place`. Also returns
+    /// what a copy of it as it is then is as of.
+    fn edit_slot<R>(
+        &self,
+        place: u64,
+        edit: impl FnOnce(&mut [u8]) -> R,
+    ) -> Result<(R, AsOf), Error> {
         let at = (place % self.sb.block_size as u64) as usize;
         let slot = at..at + self.sb.inode_size as usize;
-        self.edit(place >> self.sb.block_shift, |bytes| edit(&mut bytes[slot]))
+        let block = place >> self.sb.block_shift;
+        let txn = &self.running()?.txn;
+        let edit = match txn.edit_inode(block, |bytes| edit(&mut bytes[slot.clone()])) {
+            Ok(done) => return Ok(done),
+            Err(edit) => edit,
+        };
+        self.ready(block)?;
+        let done = txn.edit_inode(block, edit);
+        Ok(done.unwrap_or_else(|_| unreachable!("the block was brought")))
     }
 
     /// Empties the slot of inode `ino`, which no file ever had: it may hold
@@ -157,8 +170,10 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Writes `inode` into its slot, over what others changed since it was
     /// read. For a caller that keeps everybody else from the inode.
-    pub(crate) fn write_inode(&self, inode: &Inode) -> Result<(), Error> {
-        self.edit_slot(inode.place, |raw| encode(&self.sb, inode, raw))?
+    pub(crate) fn write_inode(&self, inode: &mut Inode) -> Result<(), Error> {
+        let (written, as_of) = self.edit_slot(inode.place, |raw| encode(&self.sb, inode, raw))?;
+        inode.as_of = as_of;
+        written
     }
 
     /// Has `change` change `inode` as it is on disk by then, in one hold of
@@ -183,11 +198,12 @@ impl<S: BlockSource> Filesystem<S> {
         change: impl FnOnce(&mut Inode) -> Result<(), Error>,
     ) -> Result<Inode, Error> {
         let known = (inode.ino, inode.place, inode.csum_seed);
-        self.edit_slot(inode.place, |raw| {
+        let (changed, as_of) = self.edit_slot(inode.place, |raw| {
             let mut inode = decode(&self.sb, known, raw, inode.extra_isize as usize)?;
             change(&mut inode)?;
             encode(&self.sb, &inode, raw).map(|()| inode)
-        })?
+        })?;
+        Ok(Inode { as_of, ..changed? })
     }
 
     /// A new inode `ino` of `file_type` with `perm`, `uid` and `gid`,
@@ -224,7 +240,7 @@ impl<S: BlockSource> Filesystem<S> {
             FileType::Regular | FileType::Directory => (EXTENTS_FL, empty_extent_root()),
             _ => (0, [0; BLOCK_LEN]),
         };
-        let inode = Inode {
+        let mut inode = Inode {
             ino,
             mode: file_type.mode_bits() | (perm & 0o7777),
             uid,
@@ -247,16 +263,19 @@ impl<S: BlockSource> Filesystem<S> {
             dtime: 0,
             extra_isize: extra as u16,
             place,
+            as_of: AsOf::default(),
         };
         // In one hold, as a handle to the last file that had the inode may
         // come by.
-        self.edit_slot(place, |raw| {
+        let (written, as_of) = self.edit_slot(place, |raw| {
             raw.fill(0);
             if size > GOOD_OLD_SIZE {
                 set16(raw, 0x80, extra as u16);
             }
             encode(&self.sb, &inode, raw)
-        })??;
+        })?;
+        written?;
+        inode.as_of = as_of;
         Ok(inode)
     }
 

@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::inode::AsOf;
 use crate::journal::Block;
 use crate::{Lock, Locks, Rank};
 
@@ -34,6 +35,10 @@ struct Part {
     /// Directory leaves edited in place, by physical block and inode seed.
     /// Their tails stay in place. Only the checksum needs updating.
     leaves: BTreeMap<u64, u32>,
+    /// How many edits of inodes there were in the blocks that fall here, in
+    /// this transaction and those before it. An inode stays in its block, so
+    /// this puts all copies of it in order.
+    inode_edits: u64,
 }
 
 impl<L: Locks> Txn<L> {
@@ -74,6 +79,31 @@ impl<L: Locks> Txn<L> {
                 Some(bytes) => Ok(edit(&mut Arc::make_mut(bytes)[..])),
                 None => Err(edit),
             })
+    }
+
+    /// [`Txn::edit`] of an inode in block `block`. Also returns what a copy of
+    /// it as it is then is as of.
+    pub(super) fn edit_inode<R, F: FnOnce(&mut [u8]) -> R>(
+        &self,
+        block: u64,
+        edit: F,
+    ) -> Result<(R, AsOf), F> {
+        self.part(block)
+            .with(|part| match part.blocks.get_mut(&block) {
+                Some(bytes) => {
+                    part.inode_edits += 1;
+                    let done = edit(&mut Arc::make_mut(bytes)[..]);
+                    Ok((done, AsOf(part.inode_edits)))
+                }
+                None => Err(edit),
+            })
+    }
+
+    /// [`Txn::get`] of a block with inodes, and what copies of them are as
+    /// of.
+    pub(super) fn get_inodes(&self, block: u64) -> (Option<Block>, AsOf) {
+        self.part(block)
+            .with(|part| (part.blocks.get(&block).cloned(), AsOf(part.inode_edits)))
     }
 
     /// Adds block `block`, which has `bytes`, unless the transaction has it.

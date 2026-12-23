@@ -42,7 +42,7 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 
 use crate::crc::crc32c;
-use crate::inode::Inode;
+use crate::inode::{AsOf, Inode};
 use crate::journal::{Block, Journal};
 use crate::superblock::{self, INCOMPAT_RECOVER};
 use crate::{le16, le32, set16, set32, BlockDevice, BlockSource, Error, Filesystem, Lock, Locks};
@@ -246,6 +246,14 @@ impl<L: Locks> State<L> {
     pub(crate) fn latest(&self, block: u64) -> Option<Block> {
         let running = self.txn.get(block);
         running.or_else(|| self.committed.get(&block).cloned())
+    }
+
+    /// [`State::latest`] of a block with inodes, and what copies of them are
+    /// as of.
+    pub(crate) fn latest_inodes(&self, block: u64) -> (Option<Block>, AsOf) {
+        let (running, as_of) = self.txn.get_inodes(block);
+        let latest = running.or_else(|| self.committed.get(&block).cloned());
+        (latest, as_of)
     }
 
     /// The free blocks that the commit or trim in flight keeps, if one is.

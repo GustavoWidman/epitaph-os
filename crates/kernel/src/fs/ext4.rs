@@ -96,10 +96,12 @@ use super::{
 mod fiemap;
 mod freeze;
 mod locks;
+mod raw;
 mod shift;
 mod trim;
 pub use fiemap::{fiemap, start_swap};
 pub use locks::Waiting;
+use raw::Raw;
 
 const PAGE: u64 = PAGE_SIZE as u64;
 /// Files whose writeback is in flight at once.
@@ -2686,7 +2688,7 @@ struct Node {
     /// The inode as the running transaction has it. A regular file's size
     /// there covers only data that reached the disk; `size` is the one
     /// programs see.
-    raw: SpinLock<ext4::Inode>,
+    raw: Raw,
     /// A regular file's size, past `raw`'s while written data waits for
     /// writeback.
     size: AtomicU64,
@@ -2823,7 +2825,7 @@ impl Node {
             ino,
             directory: raw.file_type() == ext4::FileType::Directory,
             size: AtomicU64::new(raw.size),
-            raw: SpinLock::new(raw),
+            raw: Raw::new(raw),
             mtime: SpinLock::new(None),
             read_until: AtomicI64::new(0),
             pages: Pages::of_file(),
@@ -3150,7 +3152,7 @@ impl Node {
         if data {
             self.data_changed.store(sequence, Ordering::Release);
         }
-        *self.raw.lock() = raw;
+        self.raw.offer(raw);
         self.read_until.store(0, Ordering::Relaxed);
     }
 
@@ -3760,7 +3762,7 @@ impl Node {
             let runs = fs.allocate_ranges(self.ino, ranges, 0);
             // The blocks it got before it failed are the file's too.
             if let Ok(raw) = fs.unlinked_inode(self.ino) {
-                *self.raw.lock() = raw;
+                self.raw.offer(raw);
             }
             if runs.is_ok() {
                 // Who counts what is free waits for this lock: a block is

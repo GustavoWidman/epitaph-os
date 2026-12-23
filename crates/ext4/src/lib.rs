@@ -53,7 +53,7 @@ use core::fmt;
 
 pub use data::Mapping;
 pub use dir::{DirEntry, Entry};
-pub use inode::{Inode, Time, CHANGEABLE_FLAGS, VISIBLE_FLAGS};
+pub use inode::{Inode, Newest, Time, CHANGEABLE_FLAGS, VISIBLE_FLAGS};
 pub use locks::{Lock, Locks, Rank};
 pub use write::{
     Attr, Checkpoint, Commit, Named, NewNode, NodeKind, Rename, Renamed, Run, Trim, Trimming,
@@ -564,15 +564,13 @@ impl<S: BlockSource> Filesystem<S> {
         }
         let chunk = sb.inode_size.max(1024);
         let base = offset & !(chunk as u64 - 1);
-        let bytes = self.read_bytes(base, chunk as usize)?;
+        let block = offset >> sb.block_shift;
+        let latest = self.state.as_ref().map(|state| state.latest_inodes(block));
+        let (latest, as_of) = latest.unwrap_or_default();
+        let bytes = self.bytes_of(latest, base, chunk as usize)?;
         let start = (offset - base) as usize;
-        inode::parse(
-            sb,
-            ino,
-            offset,
-            &bytes[start..start + sb.inode_size as usize],
-            unlinked,
-        )
+        let raw = &bytes[start..start + sb.inode_size as usize];
+        inode::parse(sb, (ino, offset, as_of), raw, unlinked)
     }
 
     /// `len` bytes at byte `offset`, as the source contract allows, which
@@ -580,14 +578,24 @@ impl<S: BlockSource> Filesystem<S> {
     /// transaction if it changed that block, else from the blocks committed
     /// but not yet in their places.
     fn read_bytes(&self, offset: u64, len: usize) -> Result<Bytes<S::Bytes>, Error> {
-        if let Some(state) = &self.state {
-            let block = offset >> self.sb.block_shift;
-            if let Some(bytes) = state.latest(block) {
-                let start = (offset - (block << self.sb.block_shift)) as usize;
-                return Ok(Bytes::Txn(bytes, start..start + len));
-            }
-        }
+        let state = self.state.as_ref();
+        let latest = state.and_then(|state| state.latest(offset >> self.sb.block_shift));
+        self.bytes_of(latest, offset, len)
+    }
+
+    /// `len` bytes at byte `offset`, from `latest` if this writer has the
+    /// block they are in.
+    fn bytes_of(
+        &self,
+        latest: Option<journal::Block>,
+        offset: u64,
+        len: usize,
+    ) -> Result<Bytes<S::Bytes>, Error> {
         let block = offset >> self.sb.block_shift;
+        if let Some(bytes) = latest {
+            let start = (offset - (block << self.sb.block_shift)) as usize;
+            return Ok(Bytes::Txn(bytes, start..start + len));
+        }
         read_exact(&self.source, offset, len).map(|bytes| Bytes::Source(bytes, block))
     }
 

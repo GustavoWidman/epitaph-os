@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::thread;
 
-use ext4::{BlockDevice, Error, Filesystem, NewNode, NodeKind, Rename};
+use ext4::{BlockDevice, Error, Filesystem, Inode, NewNode, Newest, NodeKind, Rename};
 use rw::locks::{tell_of_waits, with_beside, with_beside_a_layout};
 use rw::shared::Shared;
 use rw::{assert_clean, at, debugfs, debugfs_script, mkfs, Mem, EXT4};
@@ -354,4 +354,64 @@ fn a_link_that_two_take_goes_once() {
             );
         }
     }
+}
+
+/// Of copies that come in the wrong order the newest stays, whether a change
+/// returned it or a look.
+#[test]
+fn the_newest_copy_of_an_inode_stays() {
+    let mut fs = mount(&image());
+    let dir = make(&fs, ROOT, b"dir", NodeKind::Directory);
+    let file = make(&fs, dir, b"a", NodeKind::Regular);
+    let mut copies = vec![fs.unlinked_inode(file).unwrap()];
+    copies.push(fs.link(dir, b"b", file, at(12)).unwrap().inode);
+    copies.push(fs.unlinked_inode(file).unwrap());
+    copies.push(fs.unlink(dir, b"a", at(13)).unwrap().inode);
+    fs.commit().unwrap();
+    copies.push(fs.unlinked_inode(file).unwrap());
+    copies.push(fs.unlink(dir, b"b", at(14)).unwrap().inode);
+    let links = |inode: &Inode| inode.links;
+    assert_eq!(
+        copies.iter().map(links).collect::<Vec<_>>(),
+        [1, 2, 2, 1, 1, 0]
+    );
+    for first in 0..copies.len() {
+        for second in 0..copies.len() {
+            let mut newest = Newest::new(copies[first].clone());
+            newest.offer(copies[second].clone());
+            assert_eq!(newest.links, copies[first.max(second)].links);
+        }
+    }
+}
+
+/// A directory gets another name in its parent while a file is made in it.
+/// Whichever copy of it comes last, the one that knows its blocks stays.
+#[test]
+fn a_directory_keeps_its_blocks_when_it_gets_another_name() {
+    let mut fs = mount(&image());
+    let dir = make(&fs, ROOT, b"dir", NodeKind::Directory);
+    for i in 0..4 {
+        make(&fs, dir, &long(i), NodeKind::Fifo);
+    }
+    fs.unmount().unwrap();
+    let image = fs.source().bytes();
+    let create = move |fs: &Fs| {
+        let made = fs.create(dir, &long(4), node(NodeKind::Fifo), at(12));
+        made.unwrap().dir
+    };
+    let rename = move |fs: &Fs| {
+        let renamed = fs.rename(ROOT, b"dir", ROOT, b"new", Rename::NoReplace, at(13));
+        renamed.unwrap().unwrap().moved
+    };
+    let check = |fs: &Fs, one: Inode, other: Inode| {
+        let now = fs.inode(dir).unwrap();
+        assert_ne!(now.size, BS as u64);
+        for (one, other) in [(&one, &other), (&other, &one)] {
+            let mut newest = Newest::new(one.clone());
+            newest.offer(other.clone());
+            assert_eq!(*newest, now);
+        }
+    };
+    at_each_spot(|| mount(&image), create, rename, check);
+    at_each_spot(|| mount(&image), rename, create, check);
 }

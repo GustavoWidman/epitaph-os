@@ -1,6 +1,7 @@
 //! Inodes.
 
 use alloc::vec::Vec;
+use core::ops::Deref;
 
 use crate::crc::crc32c;
 use crate::superblock::Superblock;
@@ -116,7 +117,22 @@ pub struct Inode {
     pub(crate) extra_isize: u16,
     /// Where it is on the disk, in bytes.
     pub(crate) place: u64,
+    pub(crate) as_of: AsOf,
 }
+
+/// How many edits its part of the transaction had when a copy of an inode was
+/// made. Of two copies of one inode, that with more is the newer. Two that say
+/// the same of the inode are equal, whatever they have here.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct AsOf(pub(crate) u64);
+
+impl PartialEq for AsOf {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for AsOf {}
 
 impl Inode {
     pub fn file_type(&self) -> FileType {
@@ -159,6 +175,33 @@ impl Inode {
     }
 }
 
+/// The newest copy of an inode that somebody was given. Calls that change an
+/// inode at the same time each return a copy, and those who get them may come
+/// in another order than the changes.
+#[derive(Clone, Debug)]
+pub struct Newest(Inode);
+
+impl Newest {
+    pub fn new(inode: Inode) -> Self {
+        Self(inode)
+    }
+
+    /// Takes `copy` in place of the one before if it is newer.
+    pub fn offer(&mut self, copy: Inode) {
+        if copy.as_of.0 > self.0.as_of.0 {
+            self.0 = copy;
+        }
+    }
+}
+
+impl Deref for Newest {
+    type Target = Inode;
+
+    fn deref(&self) -> &Inode {
+        &self.0
+    }
+}
+
 /// The seed of inode `ino`'s checksums.
 pub(crate) fn csum_seed(fs_seed: u32, ino: u32, generation: u32) -> u32 {
     crc32c(
@@ -192,16 +235,17 @@ pub(crate) fn has_checksum_hi(extra_isize: usize) -> bool {
     GOOD_OLD_SIZE + extra_isize >= CHECKSUM_HI_AT + 2
 }
 
-/// Parses inode `ino`, which is at `place`, from its `inode_size` bytes. An
-/// inode without links is `Corrupt("unused inode")` unless `unlinked` allows
+/// Parses an inode from its `inode_size` bytes. `known` is its number, its
+/// place and how many edits its part of the transaction had. An inode
+/// without links is `Corrupt("unused inode")` unless `unlinked` allows
 /// it, as the writer does for an inode on the orphan list.
 pub(crate) fn parse(
     sb: &Superblock,
-    ino: u32,
-    place: u64,
+    known: (u32, u64, AsOf),
     raw: &[u8],
     unlinked: bool,
 ) -> Result<Inode, Error> {
+    let (ino, place, as_of) = known;
     let extra_isize = if raw.len() > GOOD_OLD_SIZE {
         le16(raw, 0x80) as usize
     } else {
@@ -234,11 +278,13 @@ pub(crate) fn parse(
     if le16(raw, 0x1A) == 0 && !unlinked {
         return Err(Error::Corrupt(UNUSED));
     }
-    decode(sb, (ino, place, csum_seed), raw, extra_isize)
+    let inode = decode(sb, (ino, place, csum_seed), raw, extra_isize)?;
+    Ok(Inode { as_of, ..inode })
 }
 
 /// [`parse`] for bytes whose checksum was found right. `extra_isize` is what
-/// they say, and `known` is the number, the place and the checksum seed.
+/// they say, and `known` is the number, the place and the checksum seed. The
+/// caller says of which edit the copy is.
 pub(crate) fn decode(
     sb: &Superblock,
     known: (u32, u64, u32),
@@ -331,6 +377,7 @@ pub(crate) fn decode(
         dtime: le32(raw, 0x14),
         extra_isize: extra_isize as u16,
         place,
+        as_of: AsOf::default(),
     })
 }
 

@@ -6,7 +6,9 @@
 //! Changes of names other than `link` may run side by side. The caller keeps
 //! the directories of a call to itself meanwhile: those whose names it
 //! changes, those it removes, and those it moves to another directory. It has
-//! only one call at a time that renames from one directory to another.
+//! only one call at a time that renames from one directory to another. A call
+//! returns the inodes it changed, and others may have changed them again by
+//! the time the caller gets them: see [`Newest`](crate::Newest).
 
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -292,7 +294,7 @@ impl<S: BlockSource> Filesystem<S> {
         let mut inode = self.new_inode(&parent, FileType::Regular, &node, now)?;
         let made = self
             .start_with(&mut inode, node.xattrs)
-            .and_then(|()| self.write_inode(&inode))
+            .and_then(|()| self.write_inode(&mut inode))
             .and_then(|()| self.orphan(inode.ino));
         if let Err(err) = made {
             self.erase_inode(&mut inode, now)?;
@@ -648,7 +650,7 @@ impl<S: BlockSource> Filesystem<S> {
         let mut inode = self.load_to_change(ino)?;
         inode.flags = inode.flags & !CHANGEABLE_FLAGS | flags & CHANGEABLE_FLAGS;
         inode.ctime = now;
-        self.write_inode(&inode)?;
+        self.write_inode(&mut inode)?;
         Ok(inode)
     }
 
@@ -657,7 +659,7 @@ impl<S: BlockSource> Filesystem<S> {
         self.stamp(now)?;
         let mut inode = self.load_to_change(ino)?;
         inode.atime = now;
-        self.write_inode(&inode)?;
+        self.write_inode(&mut inode)?;
         Ok(inode)
     }
 
@@ -682,7 +684,7 @@ impl<S: BlockSource> Filesystem<S> {
             inode.mtime = self.storable(mtime);
         }
         inode.ctime = now;
-        self.write_inode(&inode)?;
+        self.write_inode(&mut inode)?;
         Ok(inode)
     }
 
@@ -708,7 +710,7 @@ impl<S: BlockSource> Filesystem<S> {
         self.truncate_inode(&mut inode, old, size)?;
         inode.mtime = now;
         inode.ctime = now;
-        self.write_inode(&inode)?;
+        self.write_inode(&mut inode)?;
         Ok(inode)
     }
 
@@ -805,7 +807,7 @@ impl<S: BlockSource> Filesystem<S> {
                 return Err(err);
             }
         }
-        self.write_inode(&inode)
+        self.write_inode(&mut inode)
     }
 
     /// Maps the holes of logical blocks `first..first + count` of regular
@@ -899,7 +901,7 @@ impl<S: BlockSource> Filesystem<S> {
             inode.mtime = now;
             inode.ctime = inode.ctime.max(now);
         }
-        self.write_inode(&inode)?;
+        self.write_inode(&mut inode)?;
         Ok(inode)
     }
 
@@ -1036,7 +1038,7 @@ impl<S: BlockSource> Filesystem<S> {
             inode.size = inode.size.max(offset + len);
         }
         inode.ctime = now;
-        self.write_inode(&inode)?;
+        self.write_inode(&mut inode)?;
         Ok(inode)
     }
 
@@ -1073,7 +1075,7 @@ impl<S: BlockSource> Filesystem<S> {
         }
         inode.mtime = now;
         inode.ctime = now;
-        self.write_inode(&inode)?;
+        self.write_inode(&mut inode)?;
         Ok(inode)
     }
 
@@ -1137,7 +1139,7 @@ impl<S: BlockSource> Filesystem<S> {
         }
         inode.mtime = now;
         inode.ctime = now;
-        self.write_inode(&inode)?;
+        self.write_inode(&mut inode)?;
         Ok(inode)
     }
 
@@ -1153,7 +1155,7 @@ impl<S: BlockSource> Filesystem<S> {
         inode.size -= len;
         inode.mtime = now;
         inode.ctime = now;
-        self.write_inode(&inode)?;
+        self.write_inode(&mut inode)?;
         Ok(inode)
     }
 
@@ -1177,7 +1179,7 @@ impl<S: BlockSource> Filesystem<S> {
         self.insert_hole(&mut inode, blocks.start, blocks.end - blocks.start)?;
         inode.mtime = now;
         inode.ctime = now;
-        self.write_inode(&inode)?;
+        self.write_inode(&mut inode)?;
         Ok(inode)
     }
 
@@ -1214,7 +1216,7 @@ impl<S: BlockSource> Filesystem<S> {
         let mut inode = self.load(ino)?;
         self.change_xattr(&mut inode, name, Some(value), how)?;
         inode.ctime = now;
-        self.write_inode(&inode)
+        self.write_inode(&mut inode)
     }
 
     /// Removes attribute `name` of `ino`; `NotFound` if it has none.
@@ -1223,7 +1225,7 @@ impl<S: BlockSource> Filesystem<S> {
         let mut inode = self.load(ino)?;
         self.change_xattr(&mut inode, name, None, XattrSet::Any)?;
         inode.ctime = now;
-        self.write_inode(&inode)
+        self.write_inode(&mut inode)
     }
 
     /// Puts inode `ino`, which has no links but is still in use, on the
@@ -1440,7 +1442,7 @@ impl<S: BlockDevice> Filesystem<S> {
         let size = inode.size;
         self.truncate_inode(&mut inode, 0, size)?;
         inode.dtime = 0;
-        self.write_inode(&inode)
+        self.write_inode(&mut inode)
     }
 
     fn commit_if_full(&mut self) -> Result<(), Error> {
