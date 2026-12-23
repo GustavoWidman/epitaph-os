@@ -204,7 +204,7 @@ pub(super) fn dump(
         }
     }
     let filtered = header.flags & nlm::DUMP_FILTERED != 0;
-    let wanted = |route: &Route| {
+    let wanted = move |route: &Route| {
         lists(family, route.dst.addr())
             && body.flags & CLONED == 0
             && (!filtered
@@ -213,11 +213,37 @@ pub(super) fn dump(
                     && (body.protocol == 0 || body.protocol == route.protocol)
                     && (body.kind == 0 || body.kind == route.kind.rtm()))
     };
-    let mut routes: Vec<Route> = config.routes.list(wanted).into_iter().cloned().collect();
-    routes.sort_by_key(|route| route.dst.addr().is_ipv6());
-    Ok(Dump::new(header, routes, move |writer, header, route| {
-        message(writer, with(header, kind::NEW_ROUTE), &config, route)
-    }))
+    // The family, the table and the last route that was written.
+    let mut last = (false, 0, None);
+    let fill = move |net: &Net, writer: &mut Writer, header: Header| {
+        let config = net.config();
+        let header = with(header, kind::NEW_ROUTE);
+        for v6 in [false, true] {
+            if last.0 && !v6 {
+                continue;
+            }
+            if v6 != last.0 {
+                last = (v6, 0, None);
+            }
+            for id in config.routes.ids(last.1) {
+                if id != last.1 {
+                    last = (v6, id, None);
+                }
+                let all = config.routes.each(id, v6, last.2, |spot, route| {
+                    let fits = !wanted(route) || message(writer, header, &config, route);
+                    if fits {
+                        last.2 = Some(spot);
+                    }
+                    fits
+                });
+                if !all {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+    Ok(Dump::streaming(header, fill))
 }
 
 /// What a request about a route says.

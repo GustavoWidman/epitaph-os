@@ -7,9 +7,10 @@
 //! A send runs the requests in it before it returns, under the locks of
 //! the configuration they read or change, and queues the answers on the
 //! socket. A dump is written a buffer at a time as the program reads, so a
-//! long one costs the program's pace and no more. One of sockets goes on from
-//! where it was; the others keep what they list as it was when it was asked
-//! for. Changes are announced to the sockets in their group whoever made them.
+//! long one costs the program's pace and no more. It keeps the place it got
+//! to and goes on from there in what is there by then; those of links,
+//! addresses and statistics say so if that changed meanwhile. Changes are
+//! announced to the sockets in their group whoever made them.
 //!
 //! What waits to be read stays within `SO_RCVBUF`: past that, messages are
 //! dropped and the next receive fails with `ENOBUFS`, as on Linux, so a

@@ -25,12 +25,15 @@ use crate::{
     inet,
     netdev::{
         above::bridge_of,
-        bridge::{Bridge, Layout, Setting, GROUP_ADDRESS, PORT_SETTINGS, SETTINGS, SWITCHES},
+        bridge::{
+            Bridge, Layout, Setting, GROUP_ADDRESS, PORT_SETTINGS, SETTINGS, SHARDS, SWITCHES,
+        },
         config::{Draft, Link},
         netlink::uevent,
         Kind, What,
     },
     process::cred,
+    walk::{ByKey, MOST},
 };
 
 /// Changes the configuration that `link` is in, as who administers it may.
@@ -525,9 +528,10 @@ const FORWARDS: &[File<Link>] = &[File {
 fn forwards(bridge: &Bridge) -> Vec<u8> {
     let now = inet::now();
     let mut out = Vec::new();
-    for (mac, vid, station) in bridge.stations() {
+    let list = |shard, from| Ok(bridge.some_stations(shard, from, MOST));
+    let _ = ByKey::default().on((0..SHARDS).enumerate(), list, |_, (mac, vid), station| {
         if vid != 0 || station.port == 0 {
-            continue;
+            return true;
         }
         let age = match station.stays() {
             true => 0,
@@ -538,7 +542,8 @@ fn forwards(bridge: &Bridge) -> Vec<u8> {
         out.extend([low, (station.origin == Origin::Local).into()]);
         out.extend(age.to_ne_bytes());
         out.extend([high, 0, 0, 0]);
-    }
+        true
+    });
     out
 }
 

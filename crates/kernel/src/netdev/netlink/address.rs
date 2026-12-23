@@ -1,7 +1,6 @@
 //! The requests about addresses.
 
-use alloc::vec::Vec;
-use core::{net::IpAddr, ops::Bound, time::Duration};
+use core::{net::IpAddr, time::Duration};
 
 use abi::Errno;
 use net::{
@@ -9,17 +8,21 @@ use net::{
     Instant,
 };
 
-use super::request::{
-    check_filter, family_of, is_v6, lists, parse, parse_filter, refuse, width, with, Answer, Dump,
-    Result,
+use super::{
+    link::numbered,
+    request::{
+        check_filter, family_of, is_v6, lists, parse, parse_filter, refuse, width, with, Answer,
+        Dump, Result,
+    },
 };
 use crate::{
     inet,
     namespace::Net,
     netdev::{
-        config::{address_flags, Address, Origin},
-        Name, LOOPBACK,
+        config::{address_flags, Address, Config, Link, Origin},
+        proc, Name, LOOPBACK,
     },
+    walk::{ByKey, Walk},
 };
 
 /// The whole seconds from now until `at`; all ones when it never comes.
@@ -86,13 +89,27 @@ pub(super) fn dump(
             header.flags |= nlm::DUMP_FILTERED;
         }
     }
-    let config = net.config();
-    let wanted = |a: &&Address| lists(family, a.addr) && (only == 0 || a.ifindex == only);
-    let mut addresses: Vec<Address> = config.addresses.iter().filter(wanted).copied().collect();
-    addresses.sort_by_key(|a| a.addr.is_ipv6());
-    Ok(Dump::new(header, addresses, |writer, header, address| {
-        message(writer, with(header, kind::NEW_ADDRESS), address)
-    }))
+    let wanted = move |a: &Address| lists(family, a.addr) && (only == 0 || a.ifindex == only);
+    let mut walk = Walk::default();
+    let fill = move |_: &Net, config: &Config, writer: &mut Writer, header: Header| {
+        let header = with(header, kind::NEW_ADDRESS);
+        let of = |v6| {
+            config
+                .addresses
+                .iter()
+                .filter(move |a| a.addr.is_ipv6() == v6)
+        };
+        let families = [false, true].into_iter().enumerate();
+        Ok(walk.over(families, of, |address| {
+            !wanted(address) || message(writer, header, address)
+        }))
+    };
+    Ok(Dump::of_config(header, changes, fill))
+}
+
+/// How often what a dump of addresses tells of came or went.
+fn changes(config: &Config) -> u64 {
+    config.link_changes + config.address_changes
 }
 
 /// Answers `RTM_GETMULTICAST`.
@@ -105,37 +122,23 @@ pub(super) fn multicast(
 ) -> Result<Dump> {
     let (body, attributes) = parse_filter::<AddressBody>(request, strict)?;
     check_filter(&attributes, &[], strict)?;
-    let config = net.config();
     let only = if strict { body.index } else { 0 };
     if only != 0 {
-        config.link(only).ok_or(Errno::ENODEV)?;
+        net.config().link(only).ok_or(Errno::ENODEV)?;
         header.flags |= nlm::DUMP_FILTERED;
     }
-    let mut groups = Vec::new();
-    for link in &config.links {
-        if only != 0 && only != link.index() {
-            continue;
-        }
-        for (group, users) in crate::netdev::proc::groups(net, &config, link, Bound::Unbounded)? {
-            if lists(family, group) {
-                groups.push((link.index(), group, users));
-            }
-        }
-    }
-    // Linux uses GET for each dump record and NEW for notifications.
-    Ok(Dump::new(
-        header,
-        groups,
-        |writer, header, &(index, group, users)| {
-            group_message(
-                writer,
-                with(header, kind::GET_MULTICAST),
-                index,
-                group,
-                users,
-            )
-        },
-    ))
+    let mut walk = ByKey::default();
+    let fill = move |net: &Net, config: &Config, writer: &mut Writer, header: Header| {
+        // Linux uses GET for each dump record and NEW for notifications.
+        let header = with(header, kind::GET_MULTICAST);
+        let links = numbered(config);
+        let links = links.filter(|(index, _)| only == 0 || only as usize == *index);
+        let list = |link: &Link, from| proc::groups(net, config, link, from);
+        walk.on(links, list, |link, group, users| {
+            !lists(family, group) || group_message(writer, header, link.index(), group, users)
+        })
+    };
+    Ok(Dump::of_config(header, changes, fill))
 }
 
 fn group_message(

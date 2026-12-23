@@ -6,8 +6,15 @@ use alloc::vec::Vec;
 use abi::Errno;
 use net::netlink::{ifla, kind, stats, AttributeWriter, Header, Message, StatsBody, Writer};
 
-use super::request::{parse, refuse, with, Answer, Dump, Result};
-use crate::{namespace::Net, netdev::config::Link};
+use super::{
+    link::numbered,
+    request::{parse, refuse, with, Answer, Dump, Result},
+};
+use crate::{
+    namespace::Net,
+    netdev::config::{Config, Link},
+    walk::Walk,
+};
 
 /// The fields of `struct rtnl_link_stats64`.
 const FIELDS: usize = 25;
@@ -89,13 +96,16 @@ pub(super) fn get(net: &Net, strict: bool, request: &Message, reply: Header) -> 
     Ok(Answer::Reply(writer.into_bytes()))
 }
 
-pub(super) fn dump(net: &Net, strict: bool, request: &Message, header: Header) -> Result<Dump> {
+pub(super) fn dump(strict: bool, request: &Message, header: Header) -> Result<Dump> {
     let body = check(request, strict, true)?;
     if body.filter == 0 {
         return refuse(Errno::EINVAL, "Filter mask must be set for stats dump");
     }
-    let links = net.config().links.clone();
-    Ok(Dump::new(header, links, move |writer, header, link| {
-        message(writer, header, link, body.filter)
-    }))
+    let mut walk = Walk::default();
+    let fill = move |_: &Net, config: &Config, writer: &mut Writer, header: Header| {
+        Ok(walk.over(numbered(config), Some, |link| {
+            message(writer, header, link, body.filter)
+        }))
+    };
+    Ok(Dump::of_config(header, |config| config.link_changes, fill))
 }

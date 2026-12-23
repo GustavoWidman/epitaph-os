@@ -221,8 +221,9 @@ pub(super) fn unsupported(attributes: &Attributes, kinds: &[u16]) -> Result<()> 
     Ok(())
 }
 
-/// Writes the messages of a dump that fit; true when all are written.
-type Fill = Box<dyn FnMut(&Net, &mut Writer, Header) -> bool + Send>;
+/// Writes the messages of a dump that fit; true when all are written. It
+/// fails when what the dump is about is gone.
+type Fill = Box<dyn FnMut(&Net, &mut Writer, Header) -> core::result::Result<bool, Errno> + Send>;
 
 /// A dump under way, and how far it got.
 pub struct Dump {
@@ -234,12 +235,46 @@ impl Dump {
     /// A multipart answer whose sender keeps a cursor into a large table.
     pub(super) fn streaming(
         header: Header,
-        fill: impl FnMut(&Net, &mut Writer, Header) -> bool + Send + 'static,
+        mut fill: impl FnMut(&Net, &mut Writer, Header) -> bool + Send + 'static,
+    ) -> Dump {
+        Dump::of_one(header, move |net, writer, header| {
+            Ok(fill(net, writer, header))
+        })
+    }
+
+    /// One of what is in a thing that may go while the dump is under way,
+    /// whose end then has the error.
+    pub(super) fn of_one(
+        header: Header,
+        fill: impl FnMut(&Net, &mut Writer, Header) -> core::result::Result<bool, Errno>
+            + Send
+            + 'static,
     ) -> Dump {
         Dump {
             header,
             fill: Box::new(fill),
         }
+    }
+
+    /// One of what is in the configuration, whose changes `count` counts. If
+    /// there were any since the last part, the messages say so, and so does
+    /// the end.
+    pub(super) fn of_config(
+        header: Header,
+        count: fn(&Config) -> u64,
+        mut fill: impl FnMut(&Net, &Config, &mut Writer, Header) -> core::result::Result<bool, Errno>
+            + Send
+            + 'static,
+    ) -> Dump {
+        let mut last = None;
+        Dump::of_one(header, move |net, writer, header| {
+            let config = net.config();
+            let count = count(&config);
+            if last.replace(count).is_some_and(|before| before != count) {
+                writer.mark(nlm::DUMP_INTR);
+            }
+            fill(net, &config, writer, header)
+        })
     }
 
     /// A dump of `items`, with a message `write` makes of each. Its header
@@ -250,7 +285,7 @@ impl Dump {
         mut write: impl FnMut(&mut Writer, Header, &T) -> bool + Send + 'static,
     ) -> Dump {
         let mut at = 0;
-        let fill = move |_: &Net, writer: &mut Writer, header: Header| {
+        Dump::streaming(header, move |_, writer, header| {
             while let Some(item) = items.get(at) {
                 if !write(writer, header, item) {
                     return false;
@@ -258,11 +293,7 @@ impl Dump {
                 at += 1;
             }
             true
-        };
-        Dump {
-            header,
-            fill: Box::new(fill),
-        }
+        })
     }
 
     /// The next messages, which tell of what is in `net`, as many as fit in
@@ -272,8 +303,13 @@ impl Dump {
     /// the end comes.
     pub fn fill(&mut self, net: &Net, room: Vec<u8>) -> (Vec<u8>, bool) {
         let mut writer = Writer::within(room);
-        let complete = (self.fill)(net, &mut writer, self.header);
-        let ended = complete && writer.is_empty() && writer.done(self.header.seq, self.header.port);
+        let filled = (self.fill)(net, &mut writer, self.header);
+        let status = match filled {
+            Ok(_) => 0,
+            Err(errno) => -(errno as i32),
+        };
+        let is_last = filled != Ok(false) && writer.is_empty();
+        let ended = is_last && writer.done(self.header.seq, self.header.port, status);
         (writer.into_bytes(), ended)
     }
 }
@@ -281,16 +317,16 @@ impl Dump {
 fn dump(net: &Net, strict: bool, family: u8, request: &Message, header: Header) -> Result<Dump> {
     let bridges = u32::from(family) == AF_BRIDGE;
     match request.header.kind {
-        kind::GET_QDISC | kind::GET_CLASS => super::traffic::dump(net, request, header),
-        kind::GET_LINK if bridges => bridge::dump_links(net, strict, request, header),
+        kind::GET_QDISC | kind::GET_CLASS => super::traffic::dump(request, header),
+        kind::GET_LINK if bridges => bridge::dump_links(strict, request, header),
         kind::GET_NEIGHBOR if bridges => bridge::dump_stations(net, strict, request, header),
-        kind::GET_LINK => link::dump(net, strict, request, header),
+        kind::GET_LINK => link::dump(strict, request, header),
         kind::GET_ADDRESS => address::dump(net, strict, family, request, header),
         kind::GET_MULTICAST => address::multicast(net, strict, family, request, header),
         kind::GET_ROUTE => route::dump(net, strict, family, request, header),
-        kind::GET_NEIGHBOR => neighbor::dump(net, strict, family, request, header),
-        kind::GET_RULE => rule::dump(net, strict, family, request, header),
-        kind::GET_STATS => stats::dump(net, strict, request, header),
+        kind::GET_NEIGHBOR => neighbor::dump(strict, family, request, header),
+        kind::GET_RULE => rule::dump(strict, family, request, header),
+        kind::GET_STATS => stats::dump(strict, request, header),
         _ => Err(Errno::EOPNOTSUPP.into()),
     }
 }

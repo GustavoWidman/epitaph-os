@@ -441,6 +441,9 @@ fn announce(net: &Net, config: &Config, changes: &[Change], origin: Option<Origi
 pub struct Config {
     /// Counts the published snapshots.
     pub generation: u64,
+    /// How often a link came or went, and an address.
+    pub link_changes: u64,
+    pub address_changes: u64,
     /// By index.
     pub links: Vec<Link>,
     /// The index last given to a link.
@@ -2205,6 +2208,15 @@ impl Net {
                 return Vec::new();
             }
             draft.config.generation += 1;
+            for change in &draft.changes {
+                match change {
+                    Change::Appeared(_) | Change::DelLink(_) => draft.config.link_changes += 1,
+                    Change::NewAddress(_) | Change::DelAddress(_) => {
+                        draft.config.address_changes += 1;
+                    }
+                    _ => {}
+                }
+            }
             let deadline = draft.config.next_deadline();
             let routes = |change: &Change| {
                 use Change::*;

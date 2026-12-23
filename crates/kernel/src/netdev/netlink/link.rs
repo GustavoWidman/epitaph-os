@@ -31,6 +31,7 @@ use crate::{
         veth, Interface, Kind, What, ETHERNET_MTU, MIN_MTU, NAME_SIZE,
     },
     process::{self, Pid},
+    walk::Walk,
 };
 
 /// The largest super-segment a link takes, and the most segments in one.
@@ -254,7 +255,7 @@ fn describe(
     })
 }
 
-pub(super) fn dump(net: &Net, strict: bool, request: &Message, mut header: Header) -> Result<Dump> {
+pub(super) fn dump(strict: bool, request: &Message, mut header: Header) -> Result<Dump> {
     let (body, attributes) = parse_filter::<LinkBody>(request, strict)?;
     let known = [ifla::EXT_MASK, ifla::MASTER, ifla::LINKINFO];
     check_filter(&attributes, &known, strict)?;
@@ -272,15 +273,27 @@ pub(super) fn dump(net: &Net, strict: bool, request: &Message, mut header: Heade
     if master != 0 || of_kind.is_some() {
         header.flags |= nlm::DUMP_FILTERED;
     }
-    let mut links = net.config().links.clone();
-    links.retain(|link| {
+    // No kind has a name as long as that of an interface.
+    let of_kind = of_kind.map(|kind| kind[..kind.len().min(NAME_SIZE)].to_vec());
+    let wanted = move |link: &Link| {
         let what = link.interface.what().name().map(str::as_bytes);
-        (master == 0 || link.master == master) && (of_kind.is_none() || what == of_kind)
-    });
+        (master == 0 || link.master == master) && (of_kind.is_none() || what == of_kind.as_deref())
+    };
     let names = names_only(&attributes)?;
-    Ok(Dump::new(header, links, move |writer, header, link| {
-        describe(writer, with(header, kind::NEW_LINK), link, 0, names)
-    }))
+    let mut walk = Walk::default();
+    let fill = move |_: &Net, config: &Config, writer: &mut Writer, header: Header| {
+        let header = with(header, kind::NEW_LINK);
+        Ok(walk.over(numbered(config), Some, |link| {
+            !wanted(link) || describe(writer, header, link, 0, names)
+        }))
+    };
+    Ok(Dump::of_config(header, |config| config.link_changes, fill))
+}
+
+/// The links of `config` with their indices, for a [`Walk`].
+pub(super) fn numbered(config: &Config) -> impl Iterator<Item = (usize, &Link)> {
+    let links = config.links.iter();
+    links.map(|link| (link.index() as usize, link))
 }
 
 /// Sets the flags of link `index` as `body` asks.

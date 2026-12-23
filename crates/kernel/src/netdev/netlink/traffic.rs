@@ -1,7 +1,10 @@
 //! Traffic control over NETLINK_ROUTE. The device lock protects each
 //! discipline, including snapshots of its classes and counters.
 mod options;
-use super::request::{parse, with, Answer, Dump, Result};
+use super::{
+    link::numbered,
+    request::{parse, with, Answer, Dump, Result},
+};
 use crate::{
     namespace::Net,
     netdev::{
@@ -9,6 +12,7 @@ use crate::{
         Link,
     },
     time,
+    walk::Walk,
 };
 use abi::Errno;
 use alloc::{vec, vec::Vec};
@@ -230,20 +234,24 @@ fn change(
     Ok(())
 }
 
-pub(super) fn dump(net: &Net, request: &Message, header: Header) -> Result<Dump> {
+pub(super) fn dump(request: &Message, header: Header) -> Result<Dump> {
     let (body, _) = parse::<TrafficBody>(request)?;
-    let mut items = Vec::new();
-    for link in &net.config().links {
-        if body.index == 0 || link.index() == body.index as u32 {
-            snapshot(link, request.header.kind == kind::GET_CLASS, &mut items);
-        }
-    }
-    if body.parent != 0 {
-        items.retain(|item| item.body.parent == body.parent);
-    }
-    Ok(Dump::new(header, items, |out, header, item| {
-        item.write(out, header)
-    }))
+    let classes = request.header.kind == kind::GET_CLASS;
+    let mut walk = Walk::default();
+    let fill = move |net: &Net, writer: &mut Writer, header: Header| {
+        let config = net.config();
+        let links = numbered(&config);
+        let links = links.filter(|(index, _)| body.index == 0 || *index == body.index as usize);
+        let of = |link: &Link| {
+            let mut items = Vec::new();
+            snapshot(link, classes, &mut items);
+            items
+        };
+        walk.over(links, of, |item| {
+            body.parent != 0 && item.body.parent != body.parent || item.write(writer, header)
+        })
+    };
+    Ok(Dump::streaming(header, fill))
 }
 
 struct Record {

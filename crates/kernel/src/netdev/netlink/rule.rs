@@ -1,7 +1,5 @@
 //! The requests about routing rules, `ip rule`.
 
-use alloc::vec::Vec;
-
 use abi::{
     socket::{AF_INET, AF_INET6},
     Errno,
@@ -20,6 +18,7 @@ use crate::{
         config::{Config, Origin},
         NAME_SIZE,
     },
+    walk::Walk,
 };
 
 /// Of `fib_rule_hdr.flags`: the rule takes what it does not match, it goes
@@ -128,13 +127,7 @@ pub(super) fn message(
     })
 }
 
-pub(super) fn dump(
-    net: &Net,
-    strict: bool,
-    family: u8,
-    request: &Message,
-    header: Header,
-) -> Result<Dump> {
+pub(super) fn dump(strict: bool, family: u8, request: &Message, header: Header) -> Result<Dump> {
     let (body, attributes) = parse_filter::<RuleBody>(request, strict)?;
     check_filter(&attributes, &[], strict)?;
     let blank = RuleBody {
@@ -145,21 +138,21 @@ pub(super) fn dump(
         let why = "Invalid values in header for fib rule dump request";
         return refuse(Errno::EINVAL, why);
     }
-    let config = net.config();
-    let mut rules: Vec<(bool, Rule)> = Vec::new();
-    for v6 in [false, true] {
-        let other = if v6 { AF_INET } else { AF_INET6 };
-        if u32::from(family) != other {
-            rules.extend(config.routes.rules(v6).iter().map(|r| (v6, r.clone())));
-        }
-    }
-    Ok(Dump::new(
-        header,
-        rules,
-        move |writer, header, (v6, rule)| {
-            message(writer, with(header, kind::NEW_RULE), &config, *v6, rule)
-        },
-    ))
+    let wanted = move |v6: &bool| {
+        let other = if *v6 { AF_INET } else { AF_INET6 };
+        u32::from(family) != other
+    };
+    let mut walk = Walk::default();
+    let fill = move |net: &Net, writer: &mut Writer, header: Header| {
+        let config = net.config();
+        let header = with(header, kind::NEW_RULE);
+        let families = [false, true].into_iter().filter(wanted);
+        let of = |v6| config.routes.rules(v6).iter().map(move |rule| (v6, rule));
+        walk.over(families.map(|v6| (v6.into(), v6)), of, |(v6, rule)| {
+            message(writer, header, &config, v6, rule)
+        })
+    };
+    Ok(Dump::streaming(header, fill))
 }
 
 /// A rule as a request gives it, and what it says nothing of.

@@ -1,6 +1,5 @@
 //! The requests about neighbors, and about those this machine answers for.
 
-use alloc::vec::Vec;
 use core::net::IpAddr;
 
 use abi::Errno;
@@ -20,7 +19,11 @@ use super::{
 };
 use crate::{
     namespace::Net,
-    netdev::{config::Origin, neighbor},
+    netdev::{
+        config::{Config, Origin},
+        neighbor::{self, SHARDS},
+    },
+    walk::{ByKey, Walk, MOST},
 };
 
 /// `NTF_*`: resolve it, this machine answers for it, and it is a router.
@@ -58,7 +61,6 @@ fn message(writer: &mut Writer, header: Header, entry: &Entry) -> bool {
 }
 
 pub(super) fn dump(
-    net: &Net,
     strict: bool,
     family: u8,
     request: &Message,
@@ -81,29 +83,46 @@ pub(super) fn dump(
     if only != 0 || master != 0 {
         header.flags |= nlm::DUMP_FILTERED;
     }
-    let config = net.config();
-    let wanted = |index: u32, addr| {
+    let wanted = move |config: &Config, index: u32, addr| {
         lists(family, addr)
             && (only == 0 || only == index)
             && (master == 0 || config.link(index).is_some_and(|l| l.master == master))
     };
-    let mut entries: Vec<(IpAddr, Entry)> = if body.flags & PROXY != 0 {
-        let proxies = config.proxies.iter();
-        proxies
-            .filter(|&&(index, addr)| wanted(index, addr))
-            .map(|&(index, addr)| (addr, Entry::Proxied(index, addr)))
-            .collect()
-    } else {
-        let known = neighbor::entries(net).into_iter();
-        known
-            .filter(|n| wanted(n.key.ifindex, n.key.addr))
-            .map(|n| (n.key.addr, Entry::Known(n)))
-            .collect()
+    if body.flags & PROXY != 0 {
+        let mut walk = Walk::default();
+        let fill = move |net: &Net, writer: &mut Writer, header: Header| {
+            let config = net.config();
+            let header = with(header, kind::NEW_NEIGHBOR);
+            let of = |v6| {
+                let proxies = config.proxies.iter().copied();
+                proxies.filter(move |(_, addr)| addr.is_ipv6() == v6)
+            };
+            walk.over(
+                [false, true].into_iter().enumerate(),
+                of,
+                |(index, addr)| {
+                    !wanted(&config, index, addr)
+                        || message(writer, header, &Entry::Proxied(index, addr))
+                },
+            )
+        };
+        return Ok(Dump::streaming(header, fill));
+    }
+    let mut walk = ByKey::default();
+    let fill = move |net: &Net, writer: &mut Writer, header: Header| {
+        let config = net.config();
+        let header = with(header, kind::NEW_NEIGHBOR);
+        // Every shard for IPv4, then again for IPv6.
+        let shards = [false, true].map(|v6| (0..SHARDS).map(move |shard| (v6, shard)));
+        let sections = shards.into_iter().flatten().enumerate();
+        let list = |(_, shard), from| Ok(neighbor::some(net, shard, from, MOST));
+        walk.on(sections, list, |(v6, _), key, neighbor| {
+            key.addr.is_ipv6() != v6
+                || !wanted(&config, key.ifindex, key.addr)
+                || message(writer, header, &Entry::Known(neighbor))
+        })
     };
-    entries.sort_by_key(|(addr, _)| addr.is_ipv6());
-    Ok(Dump::new(header, entries, |writer, header, (_, entry)| {
-        message(writer, with(header, kind::NEW_NEIGHBOR), entry)
-    }))
+    Ok(Dump::of_one(header, fill))
 }
 
 /// The neighbor a request names, and what else it says.
