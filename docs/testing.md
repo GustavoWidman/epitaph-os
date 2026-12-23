@@ -744,6 +744,8 @@ The `fuse` cases mount a filesystem that a thread or a process of the test serve
 
 `user::poll_bench` prints what a `poll` of 1, 10 and 1000 event counters costs that finds none ready (`_idle`) and one that finds the last (`_ready`), and what a call costs that names a thread by its number, next to 50 processes of ten threads each: the caller's own, another of its process, and the first and another one of one of those.
 
+`user::connections_bench` prints what a connection costs beside 100, 10,000, 60,000 and 500,000 others that wait in `TIME_WAIT`: the time to make and end one, the time of a byte there and back over a link, from one CPU and from all at once, and the memory of one that waits. It makes no more others after 8 seconds or with less than 256 MiB free, so a small or slow machine stops earlier.
+
 `user::inotify_bench` prints what reading, writing and opening a file costs four processes, each with one of its own, before (`_unwatched`) and after (`_others_watched`) somebody watches 8192 other files.
 
 `user::sched_bench` prints how a machine does whose CPUs all have work: what a thread costs that starts and ends, how soon two and a half jobs for each CPU are done, how many small jobs a second a pool of workers takes off a queue, and how many steps a second a build makes whose every step is a program, with how late a thread wakes meanwhile.
