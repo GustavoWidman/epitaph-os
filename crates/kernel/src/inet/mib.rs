@@ -275,6 +275,8 @@ pub fn netstat(net: &Net, out: &mut Lines) {
             ("TCPZeroWindowDrop", get(Stat::ZeroWindowDrop)),
             ("TCPWinProbe", get(Stat::WindowProbe)),
             ("TCPKeepAlive", get(Stat::KeepAlive)),
+            ("PAWSEstab", get(Stat::OldSegment)),
+            ("PAWSOldAck", get(Stat::OldAck)),
             ("DelayedACKs", get(Stat::DelayedAck)),
             ("TCPAckCompressed", get(Stat::AckCompressed)),
             ("TCPMigrateReqSuccess", get(Stat::TcpMigrateReqSuccess)),
