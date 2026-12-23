@@ -756,6 +756,31 @@ A shell script `userspace/tests/apps/<name>.sh` is the test `apps::<name>`: a pr
 
 The dev shell names the store paths in `EPITAPH_APPS_X86_64` and `EPITAPH_APPS_AARCH64`. With their closure they come to almost two gigabytes, so the disk, `build/<arch>/apps.img`, is built only when a filter names one of these tests.
 
+### Reverse proxies
+
+`apps::bench_proxy` measures what one CPU of a reverse proxy does, and runs only when a filter names it. It takes nginx, haproxy and every program of its disk whose name begins with `upstreamer`, one after the other, each with one worker on a CPU of its own. For answers of 1 KiB, 64 KiB and 1 MiB over HTTP/1.1, and of 1 KiB over HTTP/2 with TLS, it prints the requests a second and the time that the CPU spent on each, the kernel included, as `bench <proxy>_<size> ... req/s` and `bench <proxy>_<size>_cpu ... ns/req`. `direct_<size>` is the same load without a proxy. A line `idle` has the idle share of each CPU, which says who was the limit. A request that fails, an answer of another size and a body that is not the origin's fail the test.
+
+```sh
+EPITAPH_TIMEOUT_SCALE=4 nix develop -c cargo xtask bench apps::bench_proxy --kernel both --rounds 5
+```
+
+The dev shell names the proxies and `h2load`, which makes the requests, in `EPITAPH_PROXIES_X86_64` and `EPITAPH_PROXIES_AARCH64`. More store paths there are measured too:
+
+```sh
+nix develop -c sh -c 'EPITAPH_PROXIES_X86_64="$EPITAPH_PROXIES_X86_64 /nix/store/...-upstreamer" EPITAPH_TIMEOUT_SCALE=4 cargo xtask bench apps::bench_proxy --arch x86_64'
+```
+
+The origin is `userspace/tests/origin`, one thread that answers from memory and does little else, so that a CPU of it can feed a proxy on another. The proxy has CPU 1, the origin CPU 3 and the clients CPUs 0 and 2, all in one machine, so this says what loopback does and nothing of a network card.
+
+For the card, the clients and the origin run on the host, on the other side of a tap device, and the machine has one CPU and nothing but the proxy on it. This takes a Linux host with KVM and `/dev/net/tun`, and `h2load`, `ip` and `python3` in the `PATH`:
+
+```sh
+EPITAPH_TIMEOUT_SCALE=4 unshare -rn userspace/tests/apps/lib/outside.py \
+    cargo xtask bench apps::bench_proxy --kernel both --rounds 5 --cpus 1
+```
+
+`EPITAPH_TAP`, which `outside.py` sets, gives the machine a second virtio card on that device, with vhost. A run in which a request took 200 ms longer than most did, as after a packet that was lost, is repeated up to four times on either kernel, and a line `stalled <proxy>_<size> <runs>` says how often.
+
 ### Loop disks
 
 `disk::mapped_direct` moves 1 MiB at once through mapped disks on the spare disk, which each kind of disk takes in parts of another size. `disk::mapper` makes, reloads, renames and removes disks with `dmsetup`, and `disk::luks` makes LUKS1 and LUKS2 volumes with `cryptsetup`, damages their headers, and suspends, resumes and resizes one. In the `luks` crash workload, a volume holds the filesystem of the `loop` workload: the checker opens the volume that the other kernel made and was writing when the power went. `swap::encrypted` has a swap area on a `crypt` disk. `cargo xtask bench swap::crypt_timings` prints the throughput of a disk with and without `crypt` on it, for 4 KiB and 1 MiB at a time, one at a time and 32 at once. The `mapper` tests of `ktest` put tables on disks in memory that hold requests back, get lost or note what reaches them, among others while no memory is left for the contents of files. `cargo test -p aes` checks the instructions and the bitsliced code against FIPS 197, IEEE 1619 and each other, and `cargo test -p mapper` the tables and answers.
