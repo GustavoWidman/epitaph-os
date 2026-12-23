@@ -14,7 +14,7 @@ part() { dd if="$1" bs=512 skip="$2" count="$3" 2> /dev/null; }
 grep -q "device-mapper" /proc/devices || fail "no major number"
 grep -q "236 device-mapper" /proc/misc || fail "no control device"
 dmsetup version | grep -q "Driver version: *4" || fail "$(dmsetup version)"
-for kind in linear crypt error flakey zero; do
+for kind in linear crypt error flakey log-writes zero; do
     dmsetup targets | grep -q "^$kind " || fail "no $kind target"
 done
 
@@ -179,6 +179,50 @@ dmsetup remove flakey
 part "$two" 4000 8 | cmp - /tmp/want || fail "the device below lacks a write"
 refused dmsetup create flakey --table "0 64 flakey $two 4000 0 0"
 refused dmsetup create flakey --table "0 64 flakey $two 4000 0 1 2 drop_writes error_writes"
+
+# One logs what is written to it on another device, for a program to replay.
+dmsetup create logged --table "0 64 log-writes $two $one"
+disk=/dev/mapper/logged
+same "$(dmsetup table logged)" \
+    "0 64 log-writes $(numbers "$two") $(numbers "$one")" "a table with a log"
+same "$(dmsetup status logged)" "0 64 log-writes 0 0" "a log without entries"
+dd if=/tmp/new of=$disk bs=4096 oflag=direct 2> /dev/null
+dmsetup message logged 0 mark before
+dd if=/tmp/want of=$disk bs=4096 seek=1 oflag=direct conv=fsync 2> /dev/null
+dmsetup message logged 0 mark after
+blkdiscard -o 8192 -l 8192 $disk
+refused dmsetup message logged 0 mark
+refused dmsetup message logged 0 mark two words
+refused dmsetup message logged 0 note after
+refused dmsetup create other --table "0 64 log-writes $two"
+part $disk 0 8 | cmp - /tmp/new || fail "a disk with a log lost a write"
+dmsetup remove logged
+/nix/profile/bin/python3 - "$one" << 'PY'
+import struct, sys
+log = open(sys.argv[1], "rb")
+magic, version, count, block = struct.unpack("<QQQI", log.read(28))
+assert (magic, version, block) == (0x6a736677736872, 1, 512), (magic, version, block)
+new, want = (open("/tmp/" + name, "rb").read() for name in ("new", "want"))
+found, at = [], block
+for _ in range(count):
+    log.seek(at)
+    first = log.read(block)
+    sector, sectors, flags, mark = struct.unpack("<QQQQ", first[:32])
+    data = b"" if flags & 4 else log.read(sectors * block)
+    at += block + len(data)
+    found.append((flags & ~16, sector, sectors, data or first[32:32 + mark]))
+flushes = [entry for entry in found if entry[0] == 1]
+assert flushes, "no flush was logged"
+found = [entry for entry in found if entry[0] != 1]
+assert found == [
+    (8, 0, 0, b"before"),
+    (0, 0, 8, new),
+    (0, 8, 8, want),
+    (8, 0, 0, b"after"),
+    (4, 16, 16, b""),
+    (8, 0, 0, b"dm-log-writes-end"),
+], [entry[:3] for entry in found]
+PY
 
 # A device keeps what it read while a program or a mount has it open, and
 # reads again after that. The filesystem does not use its last block.

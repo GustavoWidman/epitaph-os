@@ -9,6 +9,7 @@ use core::{
 
 use abi::Errno;
 use aes::{Engine, Run, Xts};
+use mapper::Entry;
 use vfs::{Dev, Page, PAGE_SIZE};
 
 use super::{
@@ -40,6 +41,9 @@ pub const TESTS: &[Test] = &[
     ),
     ("flushes_reach_every_disk", flushes_reach_every_disk),
     ("flakey_disks_fail_and_forget", flakey_disks_fail_and_forget),
+    ("log_writes_logs_in_order", log_writes_logs_in_order),
+    ("log_writes_goes_on_alone", log_writes_goes_on_alone),
+    ("log_writes_bounds_its_pages", log_writes_bounds_its_pages),
     ("durable_writes_pass_through", durable_writes_pass_through),
     ("discards_ask_for_leave", discards_ask_for_leave),
     ("targets_split_requests", targets_split_requests),
@@ -549,6 +553,157 @@ fn flakey_disks_fail_and_forget() -> TestResult {
     check(
         below.ram.take_served() == [flush_op],
         "a target went without its flush",
+    )
+}
+
+/// The entries of the log in `bytes` that its start counts: the flags, the
+/// first sector and how many, and the data or the mark.
+fn logged(bytes: &[u8]) -> Vec<(u64, u64, u64, Vec<u8>)> {
+    let field = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"));
+    let mut at = SECTOR;
+    let entry = |_| {
+        let [sector, sectors, flags, mark] = [0, 8, 16, 24].map(|i| field(at + i));
+        let from = match mark {
+            0 => at + SECTOR,
+            _ => at + Entry::LEN,
+        };
+        let data = match flags & Entry::DISCARD {
+            0 => sectors as usize * SECTOR,
+            _ => 0,
+        };
+        at += SECTOR + data;
+        let kept = bytes[from..from + data + mark as usize].to_vec();
+        (flags, sector, sectors, kept)
+    };
+    (0..field(16)).map(entry).collect()
+}
+
+/// A log has a write from the flush on that made it durable, a durable one
+/// from its end on, a discard as a write, and a mark where it was set.
+fn log_writes_logs_in_order() -> TestResult {
+    let kinds = [CACHED, DURABLE, Features::default()];
+    for (features, flushes) in kinds.into_iter().zip([3, 1, 0]) {
+        let (below, log) = (below(256, features), below(256, CACHED));
+        let line = format!("{} {}", below.name, log.name);
+        let upper = upper(&[(0, 200, "log-writes", &line)])?;
+        let device = &upper.device;
+        let has = device.disk.features();
+        check(
+            has.flush && has.fua && has.discard,
+            "the disk does not take all that a log can have",
+        )?;
+        let [first, second, third] = [1, 2, 3].map(|seed| pattern(seed, 3 * SECTOR));
+        let durable = |sector: u64, data: &[u8]| -> TestResult {
+            let pages = paged(data)?;
+            let mut batch = Batch::new(device).write_through();
+            fill(&mut batch, Op::Write, sector, &pages, data.len(), PAGE_SIZE)?;
+            let done = batch.submit().wait();
+            done.map_err(|_| "a durable write failed")
+        };
+        write(device, 8, &first, SECTOR)?;
+        durable(16, &second)?;
+        let discarded = device.erase(Op::Discard, [(64, 32)]);
+        discarded.map_err(|_| "a discard failed")?;
+        device.flush().map_err(|_| "a flush failed")?;
+        write(device, 9, &third, PAGE_SIZE)?;
+        let marked = upper.disk.test_message("mark here");
+        marked.map_err(|_| "a mark was refused")?;
+        durable(16, &third)?;
+        check(
+            read(device, 8, 4 * SECTOR)? == [&first[..SECTOR], &third].concat(),
+            "a read differs",
+        )?;
+        check(
+            upper.disk.test_message("key wipe") == Err(Errno::EINVAL),
+            "another target's message was taken",
+        )?;
+        drop(upper);
+        let served = below.ram.take_served();
+        let count = |op| served.iter().filter(|served| served.0 == op).count();
+        check(
+            count(Op::Write) == 4
+                && count(Op::Flush) == flushes
+                && count(Op::Discard) == usize::from(features.discard),
+            "the disk below got something else",
+        )?;
+        let past = served.iter().filter(|served| served.3).count();
+        check(
+            past == if features.fua { 2 } else { 0 },
+            "a durable write did not go past the cache",
+        )?;
+        let wanted = [
+            (Entry::FUA, 16, 3, second),
+            (0, 8, 3, first),
+            (Entry::DISCARD, 64, 32, Vec::new()),
+            (Entry::FLUSH, 0, 0, Vec::new()),
+            (Entry::MARK, 0, 0, b"here".to_vec()),
+            (Entry::FUA, 16, 3, third.clone()),
+            (0, 9, 3, third),
+            (Entry::MARK, 0, 0, b"dm-log-writes-end".to_vec()),
+        ];
+        let bytes = log.ram.bytes.lock().clone();
+        check(logged(&bytes) == wanted, "the log has something else")?;
+    }
+    Ok(())
+}
+
+/// Without a log that takes more, the disk serves what it is sent, and its
+/// status says so.
+fn log_writes_goes_on_alone() -> TestResult {
+    let below = below(256, CACHED);
+    let data = pattern(4, 20 * SECTOR);
+    for lost in [true, false] {
+        let log = below_with(32, CACHED, SECTOR as u32, LIMITS);
+        let line = format!("{} {}", below.name, log.name);
+        let upper = upper(&[(0, 256, "log-writes", &line)])?;
+        write(&upper.device, 0, &data, PAGE_SIZE)?;
+        log.ram.lost.store(lost, Ordering::Relaxed);
+        for sector in [40, 80] {
+            upper.device.flush().map_err(|_| "a flush failed")?;
+            write(&upper.device, sector, &data, PAGE_SIZE)?;
+        }
+        let marked = upper.disk.test_message("mark late");
+        marked.map_err(|_| "a mark was refused")?;
+        let deadline = time::now() + Duration::from_secs(10);
+        while !upper.disk.test_status().contains("logging_disabled") {
+            check(time::now() < deadline, "the log goes on")?;
+            sched::yield_now();
+        }
+        write(&upper.device, 120, &data, PAGE_SIZE)?;
+        upper.device.flush().map_err(|_| "a flush failed")?;
+        check(
+            read(&upper.device, 120, data.len())? == data,
+            "a read differs",
+        )?;
+    }
+    Ok(())
+}
+
+/// Writes that no flush follows do not wait for one when they have taken the
+/// target's share of the memory, and all of them are in the log.
+fn log_writes_bounds_its_pages() -> TestResult {
+    const LEN: usize = 1 << 20;
+    const ROUNDS: usize = 40;
+    let below = below(LEN / SECTOR, CACHED);
+    let log = below_with((ROUNDS + 3) * LEN / SECTOR, CACHED, SECTOR as u32, LIMITS);
+    let line = format!("{} {}", below.name, log.name);
+    let upper = upper(&[(0, (LEN / SECTOR) as u64, "log-writes", &line)])?;
+    let pages = paged(&pattern(5, LEN))?;
+    for _ in 0..ROUNDS {
+        let done = batch(&upper.device, Op::Write, 0, &pages, LEN, PAGE_SIZE)?.submit();
+        done.wait().map_err(|_| "a write failed")?;
+    }
+    drop(upper);
+    let bytes = log.ram.bytes.lock();
+    let field = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"));
+    let (mut at, mut sectors) = (SECTOR, 0);
+    for _ in 0..field(16) {
+        sectors += field(at + 8) as usize;
+        at += SECTOR + field(at + 8) as usize * SECTOR;
+    }
+    check(
+        sectors == ROUNDS * LEN / SECTOR,
+        "the log lacks what was written",
     )
 }
 

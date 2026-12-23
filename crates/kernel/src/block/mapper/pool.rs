@@ -1,4 +1,4 @@
-//! The pages that data is encrypted into on its way to a disk.
+//! The pages that data is encrypted or copied into on its way to a disk.
 //!
 //! Swap and writeback are what frees memory when it is short, and they may
 //! go through here, so each target has some pages of its own from the start.
@@ -73,23 +73,23 @@ impl Pool {
         }))
     }
 
-    /// Between one page and `want`, with what they last held in them. Waits
-    /// while there is none.
-    pub(super) fn take(self: &Arc<Self>, want: usize) -> Pages {
+    /// Between `least` pages and `want`, with what they last held in them.
+    /// Waits while there are fewer. `least` is no more than [`RESERVE`].
+    pub(super) fn take(self: &Arc<Self>, least: usize, want: usize) -> Pages {
         loop {
-            let pages = self.try_take(want);
-            if !pages.is_empty() {
+            if let Some(pages) = self.try_take(least, want) {
                 return pages;
             }
             let some = || {
                 let state = self.state.lock();
-                (state.out < self.most && !state.spare.is_empty()).then_some(())
+                (state.out + least <= self.most && state.spare.len() >= least).then_some(())
             };
             sched::io_wait(|| self.returned.wait_until(some));
         }
     }
 
-    fn try_take(self: &Arc<Self>, want: usize) -> Pages {
+    /// What [`Pool::take`] takes, unless it would wait.
+    pub(super) fn try_take(self: &Arc<Self>, least: usize, want: usize) -> Option<Pages> {
         let mut pages = Vec::with_capacity(want);
         let want = {
             let mut state = self.state.lock();
@@ -106,9 +106,10 @@ impl Pool {
             }
         }
         self.state.lock().out -= want - pages.len();
-        Pages {
+        let pages = Pages {
             pages,
             pool: self.clone(),
-        }
+        };
+        (pages.len() >= least).then_some(pages)
     }
 }
