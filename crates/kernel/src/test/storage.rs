@@ -58,6 +58,8 @@ pub(super) const TESTS: &[Test] = &[
     ("ext4_unlinked_while_open", ext4_unlinked_while_open),
     ("ext4_room_beside_others", ext4_room_beside_others),
     ("ext4_inode_beside_others", ext4_inode_beside_others),
+    ("ext4_names_beside_others", ext4_names_beside_others),
+    ("ext4_names_beside_a_remount", ext4_names_beside_a_remount),
     ("ext4_too_large_for_a_commit", ext4_too_large_for_a_commit),
     ("ext4_short_of_memory", ext4_short_of_memory),
     ("kernel_waits_for_memory", kernel_waits_for_memory),
@@ -1470,7 +1472,7 @@ fn ext4_room_beside_others() -> TestResult {
                 // Somebody else commits first.
                 Point::NoRoom => drop(fs.sync()),
                 Point::Turn if turns.fetch_add(1, Ordering::Relaxed) < tries => other.work(),
-                Point::Turn => {}
+                Point::Turn | Point::Transaction => {}
             }
         };
         let made = with_pauses(hook, || mine.fallocate(FallocFlags(0), 0, len));
@@ -1531,7 +1533,7 @@ fn ext4_inode_beside_others() -> TestResult {
         move |point| match point {
             Point::NoRoom => drop(root.unlink(b"file-0")),
             Point::Turn if turns.fetch_add(1, Ordering::Relaxed) == 0 => other.work(),
-            Point::Turn => {}
+            Point::Turn | Point::Transaction => {}
         }
     };
     let made = with_pauses(hook, || create(b"mine"));
@@ -1540,6 +1542,130 @@ fn ext4_inode_beside_others() -> TestResult {
     other.end()?;
     check(made.is_ok(), "somebody else took the inode")?;
     check(removed.is_ok(), "unlink failed")?;
+    fs.unmounted();
+    Ok(())
+}
+
+/// Changes of names come to an end though others fill the transaction whenever
+/// one is about to look for room in it: with its turn to commit too, and after
+/// its own commit.
+fn ext4_names_beside_others() -> TestResult {
+    use ext4fs::pause::Point;
+    /// More inode blocks than a transaction may have in a journal of 256, of
+    /// 16 inodes each.
+    const BLOCKS: usize = 80;
+    /// Two before it asks for its turn and two with it.
+    const TRIES: usize = 4;
+
+    let mut image = Builder::new(Options {
+        inodes_per_group: 2048,
+        ..Options::default()
+    });
+    image.journal(256);
+    let many = image.dir(ROOT, b"many", DirFormat::Htree { levels: 1 });
+    for i in 0..16 * BLOCKS {
+        image.file(many, format!("name-{i}").as_bytes(), b"");
+    }
+    let (device, _) = ram_device(image.finish(), 128);
+    let fs = ext4fs::mount(device, String::from("ram"), false)
+        .map_err(|_| "the image did not mount read-write")?;
+    let root = fs.root();
+    let many = root.lookup(b"many").map_err(|_| "no directory")?;
+    let files: Result<Vec<_>, _> = (0..BLOCKS)
+        .map(|i| many.lookup(format!("name-{}", 16 * i).as_bytes()))
+        .collect();
+    let files = files.map_err(|_| "a file is missing")?;
+
+    let tries = Arc::new(AtomicUsize::new(0));
+    let hook = {
+        let tries = tries.clone();
+        move |point| {
+            if point != Point::Transaction {
+                return;
+            }
+            tries.fetch_add(1, Ordering::Relaxed);
+            // What changes no names asks for no room, and leaves the commit
+            // to others if it must not wait.
+            let perm = vfs::SetAttr {
+                perm: Some(0o600),
+                ..vfs::SetAttr::default()
+            };
+            for file in &files {
+                let _ = sched::attempt(|| file.setattr(&perm));
+            }
+        }
+    };
+    let most = Arc::new(AtomicUsize::new(0));
+    let change = |result: Result<(), Errno>| {
+        most.fetch_max(tries.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+        result
+    };
+    let changed = with_pauses(hook, || -> Result<(), Errno> {
+        let made = root.create(b"file", new_node(vfs::NodeKind::Regular));
+        change(made.as_ref().map(drop).map_err(|&err| err))?;
+        change(root.link(b"link", &made?))?;
+        let how = vfs::RenameMode::Replace;
+        change(root.rename(b"file", &root, b"moved", how))?;
+        change(root.unlink(b"moved"))?;
+        change(root.unlink(b"link"))?;
+        let made = root.create(b"dir", new_node(vfs::NodeKind::Directory));
+        change(made.map(drop))?;
+        change(root.rmdir(b"dir"))
+    });
+    check(changed.is_ok(), "a change failed for want of a transaction")?;
+    let most = most.load(Ordering::Relaxed);
+    check(most > 1, "no change had to wait for a transaction")?;
+    check(most <= TRIES, "others held a change off")?;
+    fs.unmounted();
+    Ok(())
+}
+
+/// A change of names that is about to begin when a remount makes the
+/// filesystem read-only fails, and changes nothing.
+fn ext4_names_beside_a_remount() -> TestResult {
+    use ext4fs::pause::Point;
+    let (device, _) = ram_device(writable_image(), 128);
+    let fs = ext4fs::mount(device, String::from("ram"), false)
+        .map_err(|_| "the image did not mount read-write")?;
+    let root = fs.root();
+    let made = root.create(b"file", new_node(vfs::NodeKind::Regular));
+    let file = made.map_err(|_| "creating a file failed")?;
+    let made = root.create(b"dir", new_node(vfs::NodeKind::Directory));
+    made.map_err(|_| "creating a directory failed")?;
+    let how = vfs::RenameMode::Replace;
+    let create = || {
+        let made = root.create(b"new", new_node(vfs::NodeKind::Regular));
+        made.map(drop)
+    };
+    let link = || root.link(b"new", &file);
+    let rename = || root.rename(b"file", &root, b"new", how);
+    let unlink = || root.unlink(b"file");
+    let rmdir = || root.rmdir(b"dir");
+    let changes: [&dyn Fn() -> Result<(), Errno>; 5] = [&create, &link, &rename, &unlink, &rmdir];
+    for change in changes {
+        let has_remounted = Arc::new(AtomicBool::new(false));
+        let hook = {
+            let (fs, has_remounted) = (fs.clone(), has_remounted.clone());
+            move |point| {
+                if point == Point::Transaction && !has_remounted.load(Ordering::Relaxed) {
+                    has_remounted.store(fs.remount(true).is_ok(), Ordering::Relaxed);
+                }
+            }
+        };
+        let changed = with_pauses(hook, change);
+        check(
+            has_remounted.load(Ordering::Relaxed),
+            "no remount came between",
+        )?;
+        check(
+            changed == Err(Errno::EROFS),
+            "a change went into a filesystem that is read-only",
+        )?;
+        fs.remount(false).map_err(|_| "no way back to read-write")?;
+        check(root.lookup(b"new").is_err(), "a new name is there")?;
+        check(root.lookup(b"file").is_ok(), "the file is gone")?;
+        check(root.lookup(b"dir").is_ok(), "the directory is gone")?;
+    }
     fs.unmounted();
     Ok(())
 }
