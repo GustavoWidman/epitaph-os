@@ -65,7 +65,7 @@ use core::{
 
 use abi::{Errno, FallocFlags, Timespec};
 use cred::{Capability, Cred, FILE_CAPS_XATTR};
-use ext4::{BlockSource, Error, Filesystem, Options};
+use ext4::{BlockSource, DataMode, Defaults, Error, Filesystem, Options};
 use vfs::{
     ahead::{Faults, Marks, Nearby, Reads},
     flags, Acl, AclKind, Acls, Arrival, Cached, Dev, DirEntry, DirectIo, FileSystem, FileType,
@@ -519,6 +519,9 @@ struct Shared {
     root_blocks: u64,
     resuid: AtomicU32,
     resgid: AtomicU32,
+    /// The data mode that the mount or the superblock names. Data is ordered
+    /// whatever it is.
+    data: Option<DataMode>,
 }
 
 /// `committing`, held.
@@ -2003,6 +2006,16 @@ fn start(
     options: MountOptions,
 ) -> Result<Arc<Ext4Fs>, Errno> {
     let stats = fs.stats();
+    let defaults = MountOptions::of_superblock(&fs.defaults(), &claim.device.name);
+    let data = options.data.or(defaults.data);
+    if data == Some(DataMode::Journal) {
+        log!(
+            Warning,
+            "Epitaph ext4: {}: data=journal is not supported; the filesystem is mounted with \
+             data=ordered",
+            claim.device.name
+        );
+    }
     let shared = Arc::new(Shared {
         block_size: u64::from(fs.block_size()),
         nanoseconds: fs.has_nanoseconds(),
@@ -2038,7 +2051,9 @@ fn start(
         root_blocks: stats.reserved_blocks,
         resuid: AtomicU32::new(stats.reserved_for.0),
         resgid: AtomicU32::new(stats.reserved_for.1),
+        data,
     });
+    shared.configure(&defaults);
     shared.configure(&options);
     match run(&shared) {
         Ok(root) => {
@@ -2081,9 +2096,31 @@ pub struct MountOptions {
     /// The user and the group that may take the blocks reserved for root.
     resuid: Option<u32>,
     resgid: Option<u32>,
+    /// `data=`: the way of file data to the disk.
+    data: Option<DataMode>,
 }
 
 impl MountOptions {
+    /// The options that the superblock of `device` has. Those in text that
+    /// are none leave the filesystem to be mounted without them, as on Linux.
+    fn of_superblock(defaults: &Defaults, device: &str) -> MountOptions {
+        let text = defaults.options();
+        let named = MountOptions::parse(text).unwrap_or_else(|_| {
+            log!(
+                Warning,
+                "Epitaph ext4: {device}: the mount options in the superblock are not valid: {}",
+                text.escape_ascii()
+            );
+            MountOptions::default()
+        });
+        MountOptions {
+            grpid: named.grpid.or(defaults.grpid.then_some(true)),
+            discard: named.discard.or(defaults.discard.then_some(true)),
+            data: named.data.or(defaults.data),
+            ..named
+        }
+    }
+
     /// Reads the options that Linux's ext4 has. Most of them are policies
     /// of its journal and its allocator, which are fixed here: they are
     /// accepted and change nothing.
@@ -2115,7 +2152,15 @@ impl MountOptions {
         };
         match key {
             "errors" => return Ok(matches!(value, "continue" | "remount-ro" | "panic")),
-            "data" => return Ok(matches!(value, "ordered" | "writeback" | "journal")),
+            "data" => {
+                self.data = match value {
+                    "journal" => Some(DataMode::Journal),
+                    "ordered" => Some(DataMode::Ordered),
+                    "writeback" => Some(DataMode::Writeback),
+                    _ => return Ok(false),
+                };
+                return Ok(true);
+            }
             "data_err" => return Ok(matches!(value, "ignore" | "abort")),
             "jqfmt" => return Ok(matches!(value, "vfsold" | "vfsv0" | "vfsv1")),
             _ => {}
@@ -2207,7 +2252,19 @@ fn is_flag(option: &str) -> bool {
 
 impl FileSystem for Ext4Fs {
     fn reconfigure(&self, options: &[u8], _cred: &vfs::Cred) -> vfs::Result<()> {
-        self.shared.configure(&MountOptions::parse(options)?);
+        let options = MountOptions::parse(options)?;
+        // `mount` repeats what `/proc/mounts` or the table of filesystems
+        // says.
+        let stays = [None, Some(DataMode::Ordered), self.shared.data];
+        if !stays.contains(&options.data) {
+            log!(
+                Error,
+                "Epitaph ext4: {}: a remount cannot change the data mode",
+                self.shared.device.name
+            );
+            return Err(Errno::EINVAL);
+        }
+        self.shared.configure(&options);
         Ok(())
     }
 
@@ -2319,10 +2376,13 @@ impl FileSystem for Ext4Fs {
 
     fn options(&self) -> String {
         let shared = &self.shared;
-        let options = [(&shared.minixdf, ",minixdf"), (&shared.discard, ",discard")];
-        let set = options
-            .iter()
-            .filter(|(is_set, _)| is_set.load(Ordering::Relaxed));
+        let options = [
+            (shared.minixdf.load(Ordering::Relaxed), ",minixdf"),
+            (shared.discard.load(Ordering::Relaxed), ",discard"),
+            // What is in force, whatever was asked for.
+            (shared.data.is_some(), ",data=ordered"),
+        ];
+        let set = options.iter().filter(|(is_set, _)| *is_set);
         set.map(|&(_, name)| name).collect()
     }
 

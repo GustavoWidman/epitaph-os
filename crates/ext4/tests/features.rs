@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use ext4::{Error, Filesystem, Options};
+use ext4::{DataMode, Error, Filesystem, Options};
 
 const COMPAT_HAS_JOURNAL: u32 = 0x4;
 const INCOMPAT_RECOVER: u32 = 0x4;
@@ -89,6 +89,27 @@ fn unknown_ro_compat_features_only_bar_writing() {
         open_with(&image, false).err(),
         Some(Error::Unsupported("mmp"))
     );
+}
+
+#[test]
+fn the_superblock_has_mount_options() {
+    for (bits, data, grpid, discard) in [
+        (0x00c, None, false, false),
+        (0x022, Some(DataMode::Journal), true, false),
+        (0x440, Some(DataMode::Ordered), false, true),
+        (0x060, Some(DataMode::Writeback), false, false),
+    ] {
+        let image = with_superblock(|sb| set32(sb, 0x100, bits));
+        let defaults = open_with(&image, true).unwrap().defaults();
+        assert_eq!(defaults.data, data);
+        assert_eq!((defaults.grpid, defaults.discard), (grpid, discard));
+        assert_eq!(defaults.options(), b"");
+    }
+    for options in [&b"data=journal,grpid"[..], &[b'x'; 64]] {
+        let image = with_superblock(|sb| sb[0x200..][..options.len()].copy_from_slice(options));
+        let defaults = open_with(&image, true).unwrap().defaults();
+        assert_eq!(defaults.options(), options);
+    }
 }
 
 #[test]
