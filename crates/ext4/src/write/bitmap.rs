@@ -4,6 +4,7 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::ops::Range;
+use core::sync::atomic::Ordering;
 
 use crate::crc::crc32c;
 use crate::superblock::{desc_checksum, Group, BG_BLOCK_UNINIT, BG_INODE_UNINIT, DESC_CHECKSUM_AT};
@@ -167,6 +168,10 @@ impl<S: BlockSource> Filesystem<S> {
             }
             self.seal_group(group, d);
         })?;
+        let used = g.inodes_used(&self.sb);
+        self.inode_tables[group as usize]
+            .used
+            .store(used, Ordering::Release);
         self.state()?.dirty_groups.insert(group, g.clone());
         Ok(())
     }

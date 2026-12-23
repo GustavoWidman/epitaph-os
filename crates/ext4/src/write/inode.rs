@@ -133,18 +133,6 @@ impl<S: BlockSource> Filesystem<S> {
         }
     }
 
-    /// Where inode `ino` is on the disk, in bytes.
-    fn inode_place(&self, ino: u32) -> Result<u64, Error> {
-        let sb = &self.sb;
-        if ino == 0 || ino > sb.inodes_count {
-            return Err(Error::Corrupt("inode number"));
-        }
-        let index = ino - 1;
-        let group = self.group(index / sb.inodes_per_group)?;
-        let within = (index % sb.inodes_per_group) as u64 * sb.inode_size as u64;
-        Ok((group.inode_table << sb.block_shift) + within)
-    }
-
     /// [`Filesystem::edit`] for the slot of an inode at `place`.
     fn edit_slot<R>(&self, place: u64, edit: impl FnOnce(&mut [u8]) -> R) -> Result<R, Error> {
         let at = (place % self.sb.block_size as u64) as usize;
@@ -193,7 +181,7 @@ impl<S: BlockSource> Filesystem<S> {
         gid: u32,
         now: Time,
     ) -> Result<Inode, Error> {
-        let place = self.inode_place(ino)?;
+        let place = self.inode_slot(ino)?.0;
         let size = self.sb.inode_size as usize;
         let extra = if size > GOOD_OLD_SIZE {
             let want = match self.sb.want_extra_isize {

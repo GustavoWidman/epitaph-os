@@ -429,12 +429,17 @@ impl Group {
         Ok(())
     }
 
-    /// Whether inode `within` of the group may be in use. Only checksummed
-    /// descriptors' `INODE_UNINIT` flag and unused count are trusted.
-    pub(crate) fn holds(&self, within: u32, sb: &Superblock) -> bool {
-        sb.group_csum == GroupCsum::None
-            || (self.flags & BG_INODE_UNINIT == 0
-                && within < sb.inodes_per_group - self.itable_unused)
+    /// How many of the group's inodes, from the first, may be in use. Only
+    /// checksummed descriptors' `INODE_UNINIT` flag and unused count are
+    /// trusted.
+    pub(crate) fn inodes_used(&self, sb: &Superblock) -> u32 {
+        if sb.group_csum == GroupCsum::None {
+            sb.inodes_per_group
+        } else if self.flags & BG_INODE_UNINIT != 0 {
+            0
+        } else {
+            sb.inodes_per_group - self.itable_unused
+        }
     }
 }
 
