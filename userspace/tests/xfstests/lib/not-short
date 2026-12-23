@@ -118,8 +118,8 @@ generic/605 generic/606 generic/608 generic/765 generic/768 generic/769
 generic/770 generic/775 generic/776
 
 # They need modules, programs, disks or settings that the boot does not have.
-ext4/029 ext4/060 generic/108 generic/487 generic/596 generic/678 generic/700
-generic/704 generic/730 generic/731 generic/767 generic/781 generic/793
+ext4/029 ext4/060 generic/108 generic/487 generic/596 generic/700 generic/704
+generic/730 generic/731 generic/767 generic/781 generic/793
 
 # They are for other filesystems, or for what this version of Linux or of
 # `xfs_io` lacks.

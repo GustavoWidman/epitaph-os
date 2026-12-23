@@ -92,6 +92,17 @@ suite=$(readlink -f /nix/profile/bin/xfstests-check)
 suite=${suite%/bin/*}/lib/xfstests
 mkdir /xfstests/run
 ln -s "$suite"/* /xfstests/run
+# nixpkgs builds the suite without liburing. The programs that use it are built
+# apart, and take the place of its own.
+for program in src/feature src/uring_read_fault ltp/fsx; do
+    dir=/xfstests/run/${program%/*}
+    if [ -L "$dir" ]; then
+        rm "$dir"
+        mkdir "$dir"
+        ln -s "$suite/${program%/*}"/* "$dir"
+    fi
+    ln -sf "/nix/profile/bin/${program#*/}" "$dir"
+done
 cd /xfstests/run
 log=/xfstests/log
 : > $log

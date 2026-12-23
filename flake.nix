@@ -213,6 +213,11 @@
           host = pkgs;
           target = nixpkgs.legacyPackages.${target};
         };
+        # The programs of xfstests that use io_uring, which its image also holds.
+        xfstestsUring = target: import ./userspace/tests/xfstests/uring.nix {
+          host = pkgs;
+          target = nixpkgs.legacyPackages.${target};
+        };
         ltpTests = target: import ./userspace/tests/ltp {
           host = pkgs;
           target = nixpkgs.legacyPackages.${target};
@@ -325,6 +330,8 @@
           ltp-tests-aarch64 = ltpTests "aarch64-linux";
           libfuse-tests-x86_64 = libfuseTests "x86_64-linux";
           libfuse-tests-aarch64 = libfuseTests "aarch64-linux";
+          xfstests-uring-x86_64 = xfstestsUring "x86_64-linux";
+          xfstests-uring-aarch64 = xfstestsUring "aarch64-linux";
           liburing-tests-x86_64 = liburingTests "x86_64-linux";
           liburing-tests-aarch64 = liburingTests "aarch64-linux";
           rust-vendored = import ./toolchain/vendored.nix {

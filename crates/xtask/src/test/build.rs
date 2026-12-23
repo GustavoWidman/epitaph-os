@@ -615,6 +615,11 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
                     (format!("xfstests/{name}"), file.path())
                 })
                 .collect();
+            let mut paths = nix_store::fetch(target.xfstests_env())?;
+            paths.add(nix_store::build(&format!(
+                "xfstests-uring-{}",
+                target.as_str()
+            ))?)?;
             build_store_disk(
                 target,
                 Image::Xfstests.as_str(),
@@ -622,7 +627,7 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
                 &runner,
                 &files(&suites.xfstests, &binaries),
                 &programs,
-                &nix_store::fetch(target.xfstests_env())?,
+                &paths,
             )?;
         }
         if debug {
