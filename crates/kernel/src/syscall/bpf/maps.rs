@@ -11,10 +11,10 @@ use core::{
 use abi::{Errno, OpenFlags};
 use bpf::map::{Map, Value};
 use cred::Capability;
-use vfs::{FileOps, OpenFile, PollEvents};
+use vfs::{FileOps, OpenFile, PollEvents, PollHead};
 
 use super::{capable, file, name, Attributes, Fields, Result};
-use crate::{mm::asked, process, sync::IrqSpinLock, uaccess};
+use crate::{mm::asked, poll, process, sync::IrqSpinLock, uaccess};
 
 const HASH: u32 = 1;
 const ARRAY: u32 = 2;
@@ -40,6 +40,8 @@ pub(super) struct Table {
     /// Held during each write of theirs.
     frozen: IrqSpinLock<bool>,
     data: Data,
+    /// Nothing about a map changes what `poll` says, so it wakes nobody.
+    head: Arc<poll::Head>,
 }
 
 enum Data {
@@ -312,8 +314,12 @@ impl FileOps for Table {
     fn write(&self, _: &OpenFile, _: &[u8]) -> vfs::Result<usize> {
         Err(Errno::EINVAL)
     }
+    /// As Linux's `bpf_map_poll` for a map that has nothing to wait for.
     fn poll(&self, _: &OpenFile) -> PollEvents {
-        PollEvents::IN | PollEvents::OUT | PollEvents::RDNORM | PollEvents::WRNORM
+        PollEvents::ERR
+    }
+    fn poll_head(&self) -> Option<Arc<dyn PollHead>> {
+        Some(self.head.clone())
     }
     fn name(&self) -> Vec<u8> {
         b"anon_inode:bpf-map".to_vec()
@@ -371,6 +377,7 @@ pub(super) fn create(attr: &Attributes) -> Result {
         flags,
         frozen: IrqSpinLock::new(false),
         data,
+        head: Arc::default(),
     });
     let file = OpenFile::anonymous(table, OpenFlags::O_RDWR)?;
     Ok(process::install(file, true)? as u64)
