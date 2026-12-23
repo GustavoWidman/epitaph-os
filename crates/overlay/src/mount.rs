@@ -4,7 +4,7 @@ use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use cred::{Capability, Cred};
-use spin::Mutex;
+use lock::Mutex;
 use vfs::{
     Access, Acls, Dev, Errno, FileSystem, FsStats, Host, InNameOf, Inode, Metadata, MountNs,
     NameLock, NewNode, NodeKind, Path, Result, SleepyMutex, Synchrony,

@@ -13,7 +13,8 @@ use core::{
 };
 
 use abi::{FallocFlags, OpenFlags};
-use spin::{Mutex, RwLock};
+use lock::Mutex;
+use spin::RwLock;
 use vfs::{
     ahead::Nearby, Access, AccessTimes, Acl, AclKind, Arrival, Cached, Change, Dev, DirEntry,
     DirectIo, Errno, FileType, FileUsage, Inode, Known, Listing, Metadata, NewNode, Page, Refresh,
