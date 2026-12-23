@@ -32,12 +32,13 @@ struct loop {
     struct registers registers;
 };
 
+#define VOLATILE "cc", "memory", "xmm0", "xmm1"
 #define FLAGS(name, code)                                                                    \
     __attribute__((noinline)) static word name(const word *frame) {                          \
         word rax = frame[RAX], rcx = frame[RCX], rsi = frame[RSI], flags;                    \
         register word r8 __asm__("r8") = frame[R8];                                          \
         __asm__ volatile("lea -128(%%rsp), %%rsp; " code "; pushfq; pop %0; lea 128(%%rsp), %%rsp" \
-                         : "=&d"(flags), "+a"(rax), "+c"(rcx), "+S"(rsi), "+r"(r8)::"cc", "memory"); \
+                         : "=&d"(flags), "+a"(rax), "+c"(rcx), "+S"(rsi), "+r"(r8)::VOLATILE); \
         return flags & STATUS;                                                               \
     }
 
@@ -51,7 +52,7 @@ struct loop {
         __asm__ volatile("lea -128(%%rsp), %%rsp; jmp " #name "_start; .balign 16;"          \
                          before #name "_start: 1: " body "; 2: pushfq; pop %0;" #name "_resume: "   \
                          "lea 128(%%rsp), %%rsp"                                             \
-                         : "=&d"(flags), "+a"(rax), "+c"(rcx), "+S"(rsi), "+r"(r8)::"cc", "memory"); \
+                         : "=&d"(flags), "+a"(rax), "+c"(rcx), "+S"(rsi), "+r"(r8)::VOLATILE); \
         return flags;                                                                        \
     }
 
@@ -97,6 +98,12 @@ LOOP_AFTER("3: sub $1, %%rsi; jnz 3b; ", nested,
            "test $1, %%cl; jne 1b; mov $2, %%esi; jmp 3b")
 FLAGS(nested_head, "test $1, %%cl; jne 3f; mov $1, %%esi; sub $1, %%esi; 3:")
 FLAGS(nested_fault, "lea 1(%%rcx), %%rcx; sub $1, %%rcx")
+// The head follows a comparison of floating point numbers or a test.
+#define ORDER                                                                                \
+    "mov %%ecx, %%esi; and $3, %%esi; cvtsi2sd %%esi, %%xmm0; mov $1, %%esi; "               \
+    "cvtsi2sd %%esi, %%xmm1; ucomisd %%xmm1, %%xmm0; "
+LOOP(order, READ NEXT "sub $1, %%rcx; jz 2f; " ORDER "jbe 1b; test %%rcx, %%rcx; jmp 1b")
+FLAGS(order_head, ORDER "jbe 3f; test %%rcx, %%rcx; 3:")
 
 #define ENTRY(name, fault, ...) \
     {name, name##_head, fault, name##_start, name##_resume, {0, __VA_ARGS__}}
@@ -116,6 +123,7 @@ static struct loop loops[] = {
     ENTRY(passed, passed_head, ROUNDS, 0, 0),
     ENTRY(update, update_head, ROUNDS, 0, 0),
     ENTRY(nested, nested_fault, ROUNDS, 0, 0),
+    ENTRY(order, order_head, ROUNDS + 2, 0, 0),
 };
 enum { LOOPS = sizeof(loops) / sizeof(loops[0]) };
 
@@ -193,6 +201,7 @@ static int after(void) {
         if (run == both) frame[RCX] = 256;
         if (run == passed) frame[RCX] = 0;
         word expected = run == search ? 0 : loops[i].head(frame); // 1 has odd parity
+        if (run == order) expected = 0x44; // 1 - 1 sets ZF and PF
         for (int turn = 0; turn < 100; turn++)
             if ((run(&r) & STATUS) != expected) return 150 + i;
     }

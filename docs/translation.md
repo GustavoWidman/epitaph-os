@@ -118,6 +118,10 @@ subnormals even on cancellation. Across a conditional branch it can
 extend the proof along the fallthrough and commit the results before
 each side exit. Direct scalar writes also require the displaced upper
 lanes to be zero. Other inputs use per-operation checks.
+A branch on a comparison reads the flags of FCMP as they are. The flags of
+the guest take longer to calculate. If only one side of the branch reads
+them, or a signal could, the comparison is repeated on the way to that side
+alone. The status bits accumulate, so the second one adds none.
 SSE arithmetic on an x86 host retains the CPU's NaN choice. On Arm it
 follows the first-NaN rule in Intel SDM volume 1, table 4-8.
 

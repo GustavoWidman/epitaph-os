@@ -276,3 +276,102 @@ pub(crate) fn moves_onto_themselves() {
         }
     }
 }
+
+const DOUBLES: [u64; 10] = [
+    0,
+    1 << 63,
+    0x3ff0000000000000,
+    0xc008000000000000,
+    0x0010000000000000,
+    0x0000000000000001,
+    0x7fefffffffffffff,
+    0x7ff0000000000000,
+    0x7ff8000000000000,
+    0x7ff0000000000001,
+];
+const SINGLES: [u64; 10] = [
+    0,
+    1 << 31,
+    0x3f800000,
+    0xc0400000,
+    0x00800000,
+    1,
+    0x7f7fffff,
+    0x7f800000,
+    0x7fc00000,
+    0x7f800001,
+];
+
+/// A comparison and a branch of which one side changes the flags and the
+/// other side faults, with and without arithmetic that makes the two sides
+/// one run. The fault finds the flags of the comparison.
+pub(crate) fn comparison_behind_a_branch() {
+    if HOST != Arch::Arm {
+        return;
+    }
+    // ADDSD XMM2,XMM3; MULSD XMM3,XMM2; SUBSD XMM4,XMM2
+    const RUN: [u8; 12] = [
+        0xf2, 0x0f, 0x58, 0xd3, 0xf2, 0x0f, 0x59, 0xda, 0xf2, 0x0f, 0x5c, 0xe2,
+    ];
+    const LOAD: [u8; 4] = [0x48, 0x8b, 0x3c, 0xde]; // MOV RDI,[RSI+8*RBX]
+    let mut rng = Random(SEED ^ 0xf10a7);
+    let sentinel = u64::from_le_bytes([SENTINEL; 8]);
+    for n in 0..100 * 32 {
+        let [double, signaling, run, zeros, taken] = [0, 1, 2, 3, 4].map(|bit| n >> bit & 1 == 0);
+        let pair = n / 32;
+        let condition = 0x72 | (rng.next() & 5) as u8; // JB, JAE, JBE or JA
+        let mut c = crate::integer::sample(Arch::X86, &mut rng);
+        c.before.r[3] = (PAGE / 8) as u64;
+        let values = if double { DOUBLES } else { SINGLES };
+        c.before.v[0][0] = values[pair / 10];
+        c.before.v[1][0] = values[pair % 10];
+        for (register, value) in [(2, 1.5f64), (3, -2.25), (4, 3.0)] {
+            c.before.v[register] = [value.to_bits(), rng.next() * (pair as u64 % 2)];
+        }
+        c.before.mxcsr.0 = 0x1f80 | if zeros { 1 << 6 } else { 0 };
+        let run = if run { &RUN[..] } else { &[] };
+        let mut compare = run.to_vec();
+        if double {
+            compare.push(0x66);
+        }
+        compare.extend([0x0f, 0x2e | u8::from(signaling), 0xc1]);
+        // CMP EDX,EDX; JNE next; XOR EDX,EDX
+        let dead = [run, &[0x39, 0xd2, 0x75, 0, 0x31, 0xd2]].concat();
+        let (first, second) = if taken {
+            (&dead[..], &LOAD[..])
+        } else {
+            (&LOAD[..], &dead[..])
+        };
+        c.bytes = compare.clone();
+        c.bytes.extend([condition, first.len() as u8 + 2]);
+        let load = c.bytes.len() + if taken { first.len() + 2 } else { 0 };
+        c.bytes.extend(first);
+        c.bytes.extend([0xeb, second.len() as u8]);
+        c.bytes.extend(second);
+
+        let mut alone = crate::integer::sample(Arch::X86, &mut rng);
+        alone.before = c.before.clone();
+        alone.bytes = compare.clone();
+        let mut middle = alone.execute(false).0;
+        alone.bytes.extend([run, &[0x31, 0xd2]].concat());
+        let mut last = alone.execute(false).0;
+
+        let faults = self::taken(condition & 15, &middle.flags) == taken;
+        let mut snapshot = State::default();
+        // Only a fault opens the page again.
+        if faults {
+            protect(&mut snapshot);
+        }
+        let (after, _) = c.linked_with(host::features());
+        if faults {
+            assert!(FAULTED.load(Ordering::Acquire), "{:02x?}", c.bytes);
+            middle.pc = load as u64;
+            assert_eq!(snapshot, middle, "{:02x?}", c.bytes);
+            assert_eq!(after.r[7], sentinel);
+        } else {
+            last.pc = c.bytes.len() as u64;
+            assert_eq!(after, last, "{:02x?}", c.bytes);
+        }
+    }
+    fault::install().unwrap();
+}
