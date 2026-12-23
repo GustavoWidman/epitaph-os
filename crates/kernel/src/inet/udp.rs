@@ -213,6 +213,11 @@ struct State {
     write_shut: bool,
     drops: u64,
     filter: Filter,
+    /// The bound wildcard, while the socket has the address of a connection in
+    /// its place.
+    wildcard: Option<IpAddr>,
+    /// The system picked the port, which a socket keeps only for its peer.
+    picked: bool,
     /// `UDP_SEGMENT`: what a send has is cut into datagrams of this length,
     /// zero to send it as one.
     segment: u16,
@@ -308,6 +313,8 @@ impl UdpSocket {
                 write_shut: false,
                 drops: 0,
                 filter: Filter::default(),
+                wildcard: None,
+                picked: false,
                 segment: 0,
                 batches: false,
                 cork: false,
@@ -355,6 +362,7 @@ impl UdpSocket {
             let mut state = locked.unwrap_or_else(|| self.state.lock());
             if is_named || wants(&state) == Ok(Some(addr)) && self.hold(&state, addr.ip()) == hold {
                 state.local = Some(SocketAddr::new(addr.ip(), port?));
+                state.picked = !is_named;
                 return Ok(state);
             }
             drop(state);
@@ -383,8 +391,8 @@ impl UdpSocket {
 
     pub fn bind(&self, addr: SocketAddr) -> Result<(), Errno> {
         let may = |state: &State| match state.local {
-            None => Ok(Some(addr)),
-            Some(_) => Err(Errno::EINVAL),
+            Some(local) if local.port() != 0 => Err(Errno::EINVAL),
+            _ => Ok(Some(addr)),
         };
         {
             let mut state = self.state.lock();
@@ -400,30 +408,58 @@ impl UdpSocket {
     /// `connect`: `None` dissolves the association, as `AF_UNSPEC` does.
     pub fn connect(&self, remote: Option<SocketAddr>) -> Result<(), Errno> {
         let Some(remote) = remote else {
-            let mut state = self.state.lock();
-            state.local_path = None;
-            state.remote = None;
-            if let Some(local) = state.local {
-                let ports = &self.net.inet.udp;
-                let _ = ports.update(local.port(), self, |held| held.remote = None);
-            }
+            self.disconnect();
             return Ok(());
         };
         let mut state = self.autobound()?;
         state.local_path = None;
         let remote = destination(remote);
-        let local = state.local.expect("bound");
+        let mut local = state.local.expect("bound");
         let flow = state.options.flow(ip::UDP, local, remote);
         let source = state.options.path(&self.net, flow)?.source()?;
+        if local.ip().is_unspecified() {
+            state.wildcard = Some(local.ip());
+        }
         if local.ip().is_unspecified() || local.is_ipv4() != remote.is_ipv4() {
             // The address the connection sends from, as `getsockname`
-            // then reports it; the port table keeps the bound one.
-            state.local = Some(SocketAddr::new(source, local.port()));
+            // then reports it.
+            local.set_ip(source);
+            state.local = Some(local);
         }
+        // Without a bound address the socket takes what comes to that one alone.
+        let address = state.wildcard.map(|_| local.ip());
         state.remote = Some(remote);
         state.errors.pending = None;
         let ports = &self.net.inet.udp;
-        ports.update(local.port(), self, |held| held.remote = Some(remote))
+        ports.update(local.port(), self, |held| {
+            held.remote = Some(remote);
+            held.hold.addr = address.unwrap_or(held.hold.addr);
+        })
+    }
+
+    /// Leaves the peer, and with it what the program did not bind the socket to.
+    /// The interface goes too, as on Linux.
+    fn disconnect(&self) {
+        let mut state = self.state.lock();
+        state.local_path = None;
+        state.remote = None;
+        state.options.device = 0;
+        let Some(local) = state.local else {
+            return;
+        };
+        let address = state.wildcard.take().unwrap_or(local.ip());
+        let ports = &self.net.inet.udp;
+        if state.picked {
+            state.local = Some(SocketAddr::new(address, 0));
+            ports.remove(local, self, Held::Own);
+            return;
+        }
+        state.local = Some(SocketAddr::new(address, local.port()));
+        let _ = ports.update(local.port(), self, |held| {
+            held.remote = None;
+            held.hold.addr = address;
+            held.hold.device = 0;
+        });
     }
 
     /// `SO_BINDTODEVICE`

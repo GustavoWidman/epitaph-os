@@ -262,8 +262,8 @@ impl<S> Holders<S> {
             });
         if is_taken {
             self.sockets[place].hold.listening = false;
-        } else if new.listening && !old.listening {
-            // Among listeners it counts who came to listen last.
+        } else if new.listening && !old.listening || new.addr != old.addr {
+            // It counts who came last to listen or to an address.
             self.sockets[place..].rotate_left(1);
         }
         !is_taken
@@ -570,6 +570,20 @@ mod tests {
         assert!(second.is_some_and(|held| !held.hold.listening));
         holders.remove(|&socket| socket == 1);
         assert!(holders.update(|&socket| socket == 2, listen));
+    }
+
+    /// A socket that `connect` gave an address and that lost it again is the last
+    /// that came to the wildcard.
+    #[test]
+    fn the_last_at_an_address_gets_it() {
+        let mut holders = Holders::default();
+        holders.add(holder(hold(ANY), 0));
+        holders.add(holder(hold(ANY), 1));
+        assert_eq!(found(&holders, 0), Some(1));
+        for addr in [HERE, ANY] {
+            holders.update(|&socket| socket == 0, |held| held.hold.addr = addr);
+            assert_eq!(found(&holders, 0), Some(0));
+        }
     }
 
     #[test]
