@@ -8,13 +8,13 @@ use unit::udev::Records;
 
 const DISK: &str = "S:disk/by-label/data\nE:ID_MODEL=Disk\nG:systemd\nQ:systemd\nV:1\n";
 
-fn read(records: &mut Records, key: &str, data: Option<&str>) {
+fn read(records: &mut Records, key: &str, data: Option<&str>) -> bool {
     let path = || Some(PathBuf::from(format!("/sys/devices/{key}")));
     let uevent = |path: &Path| {
         assert_eq!(path, Path::new(&format!("/sys/devices/{key}")));
         Some(format!("MAJOR=8\nDEVNAME={key}\n"))
     };
-    records.read(key.into(), data, path, uevent);
+    records.read(key.into(), data, path, uevent)
 }
 
 fn device(records: &Records, name: &str) -> Option<Device> {
@@ -57,4 +57,65 @@ fn a_link_is_there_until_no_record_has_it() {
     assert!(!device(&records, link).unwrap().ready);
     read(&mut records, "sdb", None);
     assert!(device(&records, link).is_none());
+}
+
+#[test]
+fn a_record_that_says_the_same_changes_nothing() {
+    let mut records = Records::default();
+    assert!(read(&mut records, "sda", Some(DISK)));
+    assert!(!read(&mut records, "sda", Some(DISK)));
+    // Of these systemd knows nothing.
+    let other = DISK.replace("ID_MODEL=Disk", "ID_MODEL=Other");
+    assert!(!read(&mut records, "sda", Some(&other)));
+    // A record without the tag is not for systemd.
+    let foreign = DISK.replace("systemd", "seat");
+    assert!(!read(&mut records, "sdb", Some(&foreign)));
+    assert!(!read(&mut records, "sdb", None));
+}
+
+#[test]
+fn whatever_the_manager_knows_of_a_device_is_a_change() {
+    let with = |line: &str| format!("{DISK}{line}\n");
+    for other in [
+        with("E:SYSTEMD_READY=0"),
+        with("E:SYSTEMD_WANTS=a.service"),
+        with("E:SYSTEMD_ALIAS=/dev/other"),
+        with("S:disk/by-uuid/1"),
+        DISK.replace("by-label/data", "by-label/more"),
+        DISK.replace("Q:systemd\n", ""),
+    ] {
+        let mut records = Records::default();
+        read(&mut records, "sda", Some(DISK));
+        let before = records.devices();
+        assert!(read(&mut records, "sda", Some(&other)), "{other}");
+        assert_ne!(records.devices(), before, "{other}");
+        assert!(read(&mut records, "sda", Some(DISK)), "back from {other}");
+        assert_eq!(records.devices(), before, "back from {other}");
+    }
+    let mut records = Records::default();
+    read(&mut records, "sda", Some(DISK));
+    assert!(read(&mut records, "sda", None));
+}
+
+#[test]
+fn a_move_in_sys_is_a_change() {
+    let mut records = Records::default();
+    let mut at = |path: &str| {
+        let path = PathBuf::from(path);
+        records.read("n2".into(), Some(DISK), || Some(path), |_| None)
+    };
+    assert!(at("/sys/devices/net/eth0"));
+    assert!(!at("/sys/devices/net/eth0"));
+    assert!(at("/sys/devices/net/lan"));
+}
+
+#[test]
+fn records_that_are_gone_are_a_change() {
+    let mut records = Records::default();
+    read(&mut records, "sda", Some(DISK));
+    read(&mut records, "sdb", Some(DISK));
+    assert!(!records.retain(&["sda", "sdb", "sdc"].map(String::from).into()));
+    assert!(records.retain(&["sdb".to_string()].into()));
+    assert!(device(&records, "dev-sda.device").is_none());
+    assert!(device(&records, "dev-sdb.device").is_some());
 }

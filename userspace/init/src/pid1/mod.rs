@@ -591,7 +591,7 @@ impl Init {
             init.say(None, 4, format!("cannot have more descriptors: {error}"));
         }
         init.read_mounts();
-        init.events.push_back(init.devices.snapshot(None));
+        init.events.extend(init.devices.read(None));
         init.read_swaps();
         init.events.push_back(Event::Request {
             client: None,

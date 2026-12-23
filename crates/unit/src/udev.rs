@@ -1,6 +1,6 @@
 //! The devices that udev's database describes, one record for each.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::manager::Device;
@@ -89,24 +89,36 @@ pub struct Records {
 }
 
 impl Records {
-    /// Takes what the record `key` says, or that there is none.
+    /// Takes what the record `key` says, or that there is none. Returns whether
+    /// that changes any name, or what is known of it.
     pub fn read(
         &mut self,
         key: String,
         data: Option<&str>,
         path: impl FnOnce() -> Option<PathBuf>,
         uevent: impl FnOnce(&Path) -> Option<String>,
-    ) {
+    ) -> bool {
         let devices = data.map_or_else(BTreeMap::new, |data| names(data, path, uevent));
+        if self
+            .records
+            .get(&key)
+            .map_or(devices.is_empty(), |last| *last == devices)
+        {
+            return false;
+        }
         if devices.is_empty() {
             self.records.remove(&key);
         } else {
             self.records.insert(key, devices);
         }
+        true
     }
 
-    pub fn clear(&mut self) {
-        self.records.clear();
+    /// Forgets all records but these. Returns whether there were others.
+    pub fn retain(&mut self, keys: &BTreeSet<String>) -> bool {
+        let before = self.records.len();
+        self.records.retain(|key, _| keys.contains(key));
+        self.records.len() < before
     }
 
     /// All names, each with what the records together say of it.
