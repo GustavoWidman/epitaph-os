@@ -156,8 +156,7 @@ impl<S: BlockSource> Filesystem<S> {
         } else {
             return Ok(None);
         };
-        let (block, within) = self.inode_location(inode.ino)?;
-        Ok(Some((block * bs + within as u64 + offset, length, true)))
+        Ok(Some((inode.place + offset, length, true)))
     }
 
     /// Reads `buf.len()` bytes of `inode` from byte `offset`, or fewer at the

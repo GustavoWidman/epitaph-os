@@ -110,6 +110,8 @@ pub struct Inode {
     pub(crate) dtime: u32,
     /// `i_extra_isize`: bytes of fields past the first 128.
     pub(crate) extra_isize: u16,
+    /// Where it is on the disk, in bytes.
+    pub(crate) place: u64,
 }
 
 impl Inode {
@@ -174,10 +176,16 @@ pub(crate) fn has_checksum_hi(extra_isize: usize) -> bool {
     GOOD_OLD_SIZE + extra_isize >= CHECKSUM_HI_AT + 2
 }
 
-/// Parses inode `ino` from its `inode_size` bytes. An inode without links
-/// is `Corrupt("unused inode")` unless `unlinked` allows it, as the writer
-/// does for an inode on the orphan list.
-pub(crate) fn parse(sb: &Superblock, ino: u32, raw: &[u8], unlinked: bool) -> Result<Inode, Error> {
+/// Parses inode `ino`, which is at `place`, from its `inode_size` bytes. An
+/// inode without links is `Corrupt("unused inode")` unless `unlinked` allows
+/// it, as the writer does for an inode on the orphan list.
+pub(crate) fn parse(
+    sb: &Superblock,
+    ino: u32,
+    place: u64,
+    raw: &[u8],
+    unlinked: bool,
+) -> Result<Inode, Error> {
     let extra_isize = if raw.len() > GOOD_OLD_SIZE {
         le16(raw, 0x80) as usize
     } else {
@@ -207,12 +215,23 @@ pub(crate) fn parse(sb: &Superblock, ino: u32, raw: &[u8], unlinked: bool) -> Re
         }
         None => 0,
     };
-
-    let mode = le16(raw, 0x00);
-    let links = le16(raw, 0x1A);
-    if links == 0 && !unlinked {
+    if le16(raw, 0x1A) == 0 && !unlinked {
         return Err(Error::Corrupt("unused inode"));
     }
+    decode(sb, (ino, place, csum_seed), raw, extra_isize)
+}
+
+/// [`parse`] for bytes whose checksum was found right. `extra_isize` is what
+/// they say, and `known` is the number, the place and the checksum seed.
+pub(crate) fn decode(
+    sb: &Superblock,
+    known: (u32, u64, u32),
+    raw: &[u8],
+    extra_isize: usize,
+) -> Result<Inode, Error> {
+    let (ino, place, csum_seed) = known;
+    let mode = le16(raw, 0x00);
+    let links = le16(raw, 0x1A);
     let file_type = FileType::from_mode(mode).ok_or(Error::Corrupt("inode mode"))?;
     let flags = le32(raw, 0x20);
     if flags & ENCRYPT_FL != 0 {
@@ -280,7 +299,7 @@ pub(crate) fn parse(sb: &Superblock, ino: u32, raw: &[u8], unlinked: bool) -> Re
         ctime: time(0x0C, 0x84),
         crtime: fits(0x94).then(|| time(0x90, 0x94)),
         flags,
-        generation,
+        generation: le32(raw, 0x64),
         rdev,
         file_type,
         block,
@@ -289,6 +308,7 @@ pub(crate) fn parse(sb: &Superblock, ino: u32, raw: &[u8], unlinked: bool) -> Re
         csum_seed,
         dtime: le32(raw, 0x14),
         extra_isize: extra_isize as u16,
+        place,
     })
 }
 

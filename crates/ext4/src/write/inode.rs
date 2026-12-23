@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 use crate::inode::{
-    checksum, csum_seed, has_checksum_hi, parse, Inode, BLOCK_AT, BLOCK_LEN, CHECKSUM_HI_AT,
+    checksum, csum_seed, decode, has_checksum_hi, Inode, BLOCK_AT, BLOCK_LEN, CHECKSUM_HI_AT,
     CHECKSUM_LO_AT, EXTENTS_FL, GOOD_OLD_SIZE, HUGE_FILE_FL,
 };
 use crate::superblock::Superblock;
@@ -133,8 +133,8 @@ impl<S: BlockSource> Filesystem<S> {
         }
     }
 
-    /// The block holding inode `ino` and its byte offset there.
-    pub(crate) fn inode_location(&self, ino: u32) -> Result<(u64, usize), Error> {
+    /// Where inode `ino` is on the disk, in bytes.
+    fn inode_place(&self, ino: u32) -> Result<u64, Error> {
         let sb = &self.sb;
         if ino == 0 || ino > sb.inodes_count {
             return Err(Error::Corrupt("inode number"));
@@ -142,41 +142,40 @@ impl<S: BlockSource> Filesystem<S> {
         let index = ino - 1;
         let group = self.group(index / sb.inodes_per_group)?;
         let within = (index % sb.inodes_per_group) as u64 * sb.inode_size as u64;
-        let block = group.inode_table + within / sb.block_size as u64;
-        Ok((block, (within % sb.block_size as u64) as usize))
+        Ok((group.inode_table << sb.block_shift) + within)
     }
 
-    /// Brings the block of inode `ino` into the transaction, so that
+    /// [`Filesystem::edit`] for the slot of an inode at `place`.
+    fn edit_slot<R>(&self, place: u64, edit: impl FnOnce(&mut [u8]) -> R) -> Result<R, Error> {
+        let at = (place % self.sb.block_size as u64) as usize;
+        let slot = at..at + self.sb.inode_size as usize;
+        self.edit(place >> self.sb.block_shift, |bytes| edit(&mut bytes[slot]))
+    }
+
+    /// Brings the block of `inode` into the transaction, so that
     /// [`Filesystem::write_inode`] and [`Filesystem::change_inode`] cannot
     /// fail after other changes.
-    pub(crate) fn ready_inode(&self, ino: u32) -> Result<(), Error> {
-        let (block, _) = self.inode_location(ino)?;
-        self.ready(block)
+    pub(crate) fn ready_inode(&self, inode: &Inode) -> Result<(), Error> {
+        self.ready(inode.place >> self.sb.block_shift)
     }
 
     /// Writes `inode` into its slot, over what others changed since it was
     /// read. For a caller that keeps everybody else from the inode.
     pub(crate) fn write_inode(&self, inode: &Inode) -> Result<(), Error> {
-        let (block, at) = self.inode_location(inode.ino)?;
-        let size = self.sb.inode_size as usize;
-        self.edit(block, |bytes| {
-            encode(&self.sb, inode, &mut bytes[at..at + size])
-        })?
+        self.edit_slot(inode.place, |raw| encode(&self.sb, inode, raw))?
     }
 
-    /// Has `change` change inode `ino` as it is on disk by then, in one hold
-    /// of its block, so that nothing gets lost of what others change in it.
+    /// Has `change` change `inode` as it is on disk by then, in one hold of
+    /// its block, so that nothing gets lost of what others change in it.
     /// Returns the inode as it becomes.
     pub(crate) fn change_inode(
         &self,
-        ino: u32,
+        inode: &Inode,
         change: impl FnOnce(&mut Inode),
     ) -> Result<Inode, Error> {
-        let (block, at) = self.inode_location(ino)?;
-        let size = self.sb.inode_size as usize;
-        self.edit(block, |bytes| {
-            let raw = &mut bytes[at..at + size];
-            let mut inode = parse(&self.sb, ino, raw, true)?;
+        let known = (inode.ino, inode.place, inode.csum_seed);
+        self.edit_slot(inode.place, |raw| {
+            let mut inode = decode(&self.sb, known, raw, inode.extra_isize as usize)?;
             change(&mut inode);
             encode(&self.sb, &inode, raw).map(|()| inode)
         })?
@@ -194,7 +193,7 @@ impl<S: BlockSource> Filesystem<S> {
         gid: u32,
         now: Time,
     ) -> Result<Inode, Error> {
-        let (block, at) = self.inode_location(ino)?;
+        let place = self.inode_place(ino)?;
         let size = self.sb.inode_size as usize;
         let extra = if size > GOOD_OLD_SIZE {
             let want = match self.sb.want_extra_isize {
@@ -205,8 +204,7 @@ impl<S: BlockSource> Filesystem<S> {
         } else {
             0
         };
-        self.edit(block, |bytes| {
-            let raw = &mut bytes[at..at + size];
+        self.edit_slot(place, |raw| {
             raw.fill(0);
             if size > GOOD_OLD_SIZE {
                 set16(raw, 0x80, extra as u16);
@@ -245,6 +243,7 @@ impl<S: BlockSource> Filesystem<S> {
             csum_seed: seed,
             dtime: 0,
             extra_isize: extra as u16,
+            place,
         };
         self.write_inode(&inode)?;
         Ok(inode)

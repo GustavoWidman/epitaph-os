@@ -350,7 +350,7 @@ impl<S: BlockSource> Filesystem<S> {
                 block_attrs.push(attr);
             }
         }
-        self.ready_inode(inode.ino)?;
+        self.ready_inode(inode)?;
         self.put_ibody(inode, &inode_attrs)?;
         self.put_block_attrs(inode, block_attrs)
     }

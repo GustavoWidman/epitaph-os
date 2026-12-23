@@ -525,6 +525,7 @@ impl<S: BlockSource> Filesystem<S> {
         inode::parse(
             sb,
             ino,
+            offset,
             &bytes[start..start + sb.inode_size as usize],
             unlinked,
         )

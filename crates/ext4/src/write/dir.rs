@@ -867,7 +867,7 @@ impl<S: BlockSource> Filesystem<S> {
         self.state()?.above.forget(dir.ino);
         let Dots::Block(physical, second) = dots else {
             let change = |inode: &mut Inode| set32(&mut inode.block, 0, parent);
-            return self.change_inode(dir.ino, change).map(drop);
+            return self.change_inode(dir, change).map(drop);
         };
         let mut block = self.read_block(physical)?.to_vec();
         set32(&mut block, second, parent);
