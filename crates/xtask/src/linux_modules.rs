@@ -184,7 +184,7 @@ const XTABLES: [&str; 73] = [
 /// What the user boot loads: the packet sockets its tests open, the interfaces
 /// they make, mounts of autofs, overlay, FUSE and configfs, some extensions of
 /// iptables, what lists sockets, and the virtio console.
-pub(crate) const USER: [&str; 42] = [
+pub(crate) const USER: [&str; 43] = [
     "autofs4",
     "virtio_pci",
     "virtio_console",
@@ -220,6 +220,7 @@ pub(crate) const USER: [&str; 42] = [
     "sit",
     "ip6_tunnel",
     "ip_gre",
+    "ip6_gre",
     "tun",
     "tcp_diag",
     "udp_diag",
