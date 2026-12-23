@@ -535,7 +535,7 @@ fn recompute_sctp(context: &mut Context) {
     let mut crc = u32::MAX;
     let mut at = 0;
     for piece in context.datagram.view(upper..end).pieces() {
-        for &byte in *piece {
+        for &byte in piece {
             crc = step(crc, if FIELD.contains(&at) { 0 } else { byte });
             at += 1;
         }

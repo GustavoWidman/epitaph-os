@@ -8,15 +8,41 @@ pub use buffer::Bytes;
 
 use crate::charge::Charge;
 
-/// The most slices one payload holds.
+/// The most slices one payload holds, except one that [`Payload::extend`] made.
 pub const PIECES: usize = 4;
 
-/// A packet's data: up to [`PIECES`] slices, read in order.
+/// The slices that a payload makes room for once it has more than
+/// [`PIECES`]: about as many full Ethernet frames as one packet can be long.
+const MANY: usize = 48;
+
+/// A packet's data: a few slices, read in order.
 #[derive(Clone, Default, Debug)]
-pub struct Payload {
-    pieces: [Bytes; PIECES],
-    count: u32,
-    len: u32,
+pub struct Payload(Pieces);
+
+/// The slices, and how many bytes they have together. Both numbers are small
+/// ones, which fit beside what tells the two apart.
+#[derive(Clone, Debug)]
+enum Pieces {
+    /// The first `count` of these.
+    Few {
+        pieces: [Bytes; PIECES],
+        count: u8,
+        len: u32,
+    },
+    Many {
+        pieces: Vec<Bytes>,
+        len: u32,
+    },
+}
+
+impl Default for Pieces {
+    fn default() -> Pieces {
+        Pieces::Few {
+            pieces: Default::default(),
+            count: 0,
+            len: 0,
+        }
+    }
 }
 
 impl Payload {
@@ -31,15 +57,23 @@ impl Payload {
     }
 
     pub fn len(&self) -> usize {
-        self.len as usize
+        match self.0 {
+            Pieces::Few { len, .. } | Pieces::Many { len, .. } => len as usize,
+        }
+    }
+
+    fn set_len(&mut self, new: usize) {
+        match &mut self.0 {
+            Pieces::Few { len, .. } | Pieces::Many { len, .. } => *len = new as u32,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.len() == 0
     }
 
     pub fn is_full(&self) -> bool {
-        self.pieces().len() == PIECES
+        self.pieces().len() >= PIECES
     }
 
     /// Adds `bytes` at the end; false when the payload has no slot left.
@@ -47,75 +81,146 @@ impl Payload {
         if bytes.is_empty() {
             return true;
         }
-        if self.is_full() {
+        let Pieces::Few { pieces, count, len } = &mut self.0 else {
             return false;
+        };
+        let Some(place) = pieces.get_mut(usize::from(*count)) else {
+            return false;
+        };
+        *len += bytes.len() as u32;
+        *place = bytes;
+        *count += 1;
+        true
+    }
+
+    /// Adds the slices of `other` at the end, however many there are then.
+    /// Without memory for that it changes nothing and returns false.
+    pub fn extend(&mut self, other: &Payload) -> bool {
+        let added = other.pieces();
+        let len = self.len();
+        if self.pieces().len() + added.len() > PIECES && matches!(self.0, Pieces::Few { .. }) {
+            let mut many = Vec::new();
+            if many.try_reserve(MANY.max(PIECES + added.len())).is_err() {
+                return false;
+            }
+            many.extend(self.pieces_mut().iter_mut().map(core::mem::take));
+            self.0 = Pieces::Many {
+                pieces: many,
+                len: len as u32,
+            };
         }
-        self.len += bytes.len() as u32;
-        self.pieces[self.count as usize] = bytes;
-        self.count += 1;
+        match &mut self.0 {
+            Pieces::Few { pieces, count, .. } => {
+                let start = usize::from(*count);
+                pieces[start..start + added.len()].clone_from_slice(added);
+                *count += added.len() as u8;
+            }
+            Pieces::Many { pieces, .. } => {
+                if pieces.try_reserve(added.len()).is_err() {
+                    return false;
+                }
+                pieces.extend_from_slice(added);
+            }
+        }
+        self.set_len(len + other.len());
         true
     }
 
     pub fn pieces(&self) -> &[Bytes] {
-        &self.pieces[..self.count as usize]
+        match &self.0 {
+            Pieces::Few { pieces, count, .. } => &pieces[..usize::from(*count)],
+            Pieces::Many { pieces, .. } => pieces,
+        }
+    }
+
+    fn pieces_mut(&mut self) -> &mut [Bytes] {
+        match &mut self.0 {
+            Pieces::Few { pieces, count, .. } => &mut pieces[..usize::from(*count)],
+            Pieces::Many { pieces, .. } => pieces,
+        }
     }
 
     pub fn into_pieces(self) -> impl Iterator<Item = Bytes> {
-        let count = self.count as usize;
-        self.pieces.into_iter().take(count)
+        let (few, count, many) = match self.0 {
+            Pieces::Few { pieces, count, .. } => (pieces, count, Vec::new()),
+            Pieces::Many { pieces, .. } => (Default::default(), 0, pieces),
+        };
+        few.into_iter().take(count.into()).chain(many)
     }
 
     /// The payload's bytes from `offset` on, sharing its slices.
     pub fn split_off_front(&self, offset: usize) -> Payload {
-        let mut rest = Payload::new();
-        let mut skip = offset;
-        for piece in self.pieces() {
-            if skip >= piece.len() {
-                skip -= piece.len();
-                continue;
-            }
-            rest.push(piece.slice(skip..piece.len()));
-            skip = 0;
+        self.part(offset..self.len())
+    }
+
+    /// The payload's bytes in `range`, or those of them it has, sharing its
+    /// slices.
+    pub fn part(&self, range: Range<usize>) -> Payload {
+        let mut start = 0;
+        let mut cut = self.pieces().iter().filter_map(|piece| {
+            let from = range.start.saturating_sub(start).min(piece.len());
+            let to = range.end.saturating_sub(start).min(piece.len());
+            start += piece.len();
+            (from < to).then(|| piece.slice(from..to))
+        });
+        let mut part = Payload::new();
+        for piece in cut.by_ref().take(PIECES) {
+            part.push(piece);
         }
-        rest
+        if let Some(fifth) = cut.next() {
+            let mut many = Vec::with_capacity(self.pieces().len());
+            many.extend(part.into_pieces());
+            many.push(fifth);
+            many.extend(cut);
+            let len = many.iter().map(Bytes::len).sum::<usize>() as u32;
+            part = Payload(Pieces::Many { pieces: many, len });
+        }
+        part
     }
 
     /// Drops the first `count` bytes.
     pub fn advance(&mut self, count: usize) {
         let mut left = count.min(self.len());
-        self.len -= left as u32;
-        let mut kept = 0;
-        for index in 0..self.count as usize {
-            let mut piece = core::mem::take(&mut self.pieces[index]);
-            let skip = left.min(piece.len());
-            left -= skip;
-            piece.advance(skip);
-            if !piece.is_empty() {
-                self.pieces[kept] = piece;
-                kept += 1;
+        self.set_len(self.len() - left);
+        let mut gone = 0;
+        for piece in self.pieces_mut() {
+            if left < piece.len() {
+                piece.advance(left);
+                break;
             }
+            left -= piece.len();
+            gone += 1;
         }
-        self.count = kept as u32;
+        match &mut self.0 {
+            Pieces::Few { pieces, count, .. } => {
+                pieces[..gone].fill_with(Bytes::default);
+                pieces[..usize::from(*count)].rotate_left(gone);
+                *count -= gone as u8;
+            }
+            Pieces::Many { pieces, .. } => drop(pieces.drain(..gone)),
+        }
     }
 
     /// Keeps the first `count` bytes.
     pub fn truncate(&mut self, count: usize) {
         let mut left = count;
-        for index in 0..self.count as usize {
-            let piece = &mut self.pieces[index];
-            if left >= piece.len() {
-                left -= piece.len();
-                continue;
+        let mut kept = 0;
+        for piece in self.pieces_mut() {
+            if left == 0 {
+                break;
             }
             piece.truncate(left);
-            let keep = if piece.is_empty() { index } else { index + 1 };
-            for dropped in &mut self.pieces[keep..self.count as usize] {
-                *dropped = Bytes::default();
-            }
-            self.count = keep as u32;
-            break;
+            left -= piece.len();
+            kept += 1;
         }
-        self.len = self.len().min(count) as u32;
+        match &mut self.0 {
+            Pieces::Few { pieces, count, .. } => {
+                pieces[kept..usize::from(*count)].fill_with(Bytes::default);
+                *count = kept as u8;
+            }
+            Pieces::Many { pieces, .. } => pieces.truncate(kept),
+        }
+        self.set_len(self.len().min(count));
     }
 
     /// Copies the payload into `out`, which must hold at least its length.
@@ -133,11 +238,18 @@ impl Payload {
         out
     }
 
+    /// Copies the payload into one slice if it has more than [`PIECES`].
+    pub fn gather(&mut self) {
+        if self.pieces().len() > PIECES {
+            *self = Payload::from_bytes(self.contiguous());
+        }
+    }
+
     /// The payload as one slice, copying only when it spans several.
     pub fn contiguous(&self) -> Bytes {
-        match self.count {
-            0 => Bytes::default(),
-            1 => self.pieces[0].clone(),
+        match self.pieces() {
+            [] => Bytes::default(),
+            [piece] => piece.clone(),
             _ => Bytes::from_vec(self.to_vec()),
         }
     }
@@ -297,11 +409,11 @@ impl Packet {
             return &mut self.head[..len];
         }
         let whole = head_len == 0 && self.payload.pieces().len() == 1;
-        if !whole || self.payload.pieces[0].unshared().is_none() {
+        if !whole || self.payload.pieces_mut()[0].unshared().is_none() {
             self.payload = Payload::from_bytes(Bytes::from_vec(self.to_wire()));
             self.head_len = 0;
         }
-        self.payload.pieces[0]
+        self.payload.pieces_mut()[0]
             .unshared()
             .expect("a buffer of one owner")
     }
@@ -355,7 +467,7 @@ impl Packet {
             return self.payload.split_off_front(into_payload);
         }
         let mut tail = Payload::from_bytes(Bytes::copy_from(&self.head()[offset..]));
-        if self.payload.pieces().iter().all(|p| tail.push(p.clone())) {
+        if tail.extend(&self.payload) {
             return tail;
         }
         Payload::from_bytes(Bytes::from_vec(self.to_wire().split_off(offset)))
@@ -372,49 +484,51 @@ impl Packet {
     }
 }
 
-/// A run of bytes that lies in a few pieces, read without gathering them:
+/// A run of bytes that lies in several pieces, read without gathering them:
 /// a link header, then a packet's head and the slices of its payload.
 #[derive(Clone, Copy, Default)]
 pub struct View<'a> {
-    pieces: [&'a [u8]; PIECES + 2],
-    count: usize,
+    front: [&'a [u8]; 2],
+    payload: &'a [Bytes],
+    /// Where the view starts in these, and how long it is.
+    start: usize,
     len: usize,
 }
 
 impl<'a> View<'a> {
     /// `header`, then the bytes of `packet`.
     pub fn new(header: &'a [u8], packet: &'a Packet) -> View<'a> {
-        let mut view = View::from(header);
-        view.push(packet.head());
-        for piece in packet.payload.pieces() {
-            view.push(piece.as_slice());
-        }
-        view
-    }
-
-    fn push(&mut self, piece: &'a [u8]) {
-        if !piece.is_empty() {
-            self.pieces[self.count] = piece;
-            self.count += 1;
-            self.len += piece.len();
+        View {
+            front: [header, packet.head()],
+            payload: packet.payload.pieces(),
+            start: 0,
+            len: header.len() + packet.len(),
         }
     }
 
-    pub fn pieces(&self) -> &[&'a [u8]] {
-        &self.pieces[..self.count]
+    pub fn pieces(&self) -> impl Iterator<Item = &'a [u8]> {
+        let (mut skip, mut left) = (self.start, self.len);
+        let payload = self.payload.iter().map(Bytes::as_slice);
+        self.front
+            .into_iter()
+            .chain(payload)
+            .filter_map(move |piece| {
+                let from = skip.min(piece.len());
+                let to = from + left.min(piece.len() - from);
+                skip -= from;
+                left -= to - from;
+                (from < to).then(|| &piece[from..to])
+            })
     }
 
     /// The bytes of the view in `range`, or those of them it has.
     pub fn slice(&self, range: Range<usize>) -> View<'a> {
-        let mut view = View::default();
-        let mut start = 0;
-        for piece in &self.pieces[..self.count] {
-            let from = range.start.saturating_sub(start).min(piece.len());
-            let to = range.end.saturating_sub(start).min(piece.len());
-            view.push(piece.get(from..to).unwrap_or_default());
-            start += piece.len();
+        let start = range.start.min(self.len);
+        View {
+            start: self.start + start,
+            len: range.end.min(self.len).saturating_sub(start),
+            ..*self
         }
-        view
     }
 
     pub fn len(&self) -> usize {
@@ -432,7 +546,7 @@ impl<'a> View<'a> {
             return None;
         }
         let (mut skip, mut left, mut value) = (offset, width, 0);
-        for piece in &self.pieces[..self.count] {
+        for piece in self.pieces() {
             if skip >= piece.len() {
                 skip -= piece.len();
                 continue;
@@ -453,7 +567,7 @@ impl<'a> View<'a> {
     /// A copy of the first `count` bytes, or of all when there are fewer.
     pub fn copy(&self, count: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(count.min(self.len));
-        for piece in &self.pieces[..self.count] {
+        for piece in self.pieces() {
             let take = piece.len().min(count - out.len());
             out.extend_from_slice(&piece[..take]);
         }
@@ -463,9 +577,11 @@ impl<'a> View<'a> {
 
 impl<'a> From<&'a [u8]> for View<'a> {
     fn from(bytes: &'a [u8]) -> View<'a> {
-        let mut view = View::default();
-        view.push(bytes);
-        view
+        View {
+            front: [bytes, &[]],
+            len: bytes.len(),
+            ..View::default()
+        }
     }
 }
 
@@ -548,6 +664,63 @@ mod tests {
         assert_eq!(packet.payload.to_vec(), [4, 5]);
         assert_eq!(packet.front_mut(6), [0, 1, 2, 3, 4, 5]);
         assert!(packet.payload.is_empty());
+    }
+
+    /// Whatever is done to a payload, its bytes are those of a plain vector
+    /// that the same is done to, with few slices and with many.
+    #[test]
+    fn many_pieces_read_as_few() {
+        let mut state = 1u32;
+        let mut random = |below: usize| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) as usize % below
+        };
+        for count in 0..3 * PIECES {
+            for _ in 0..200 {
+                let (mut payload, mut plain) = (Payload::new(), Vec::new());
+                for index in 0..count {
+                    let bytes = alloc::vec![index as u8 + 1; 1 + random(5)];
+                    plain.extend_from_slice(&bytes);
+                    assert!(payload.extend(&Payload::from_bytes(Bytes::from_vec(bytes))));
+                }
+                assert_eq!(payload.pieces().len(), count);
+                let (a, b) = (random(plain.len() + 2), random(plain.len() + 2));
+                let wanted = &plain[a.min(b).min(plain.len())..b.min(plain.len())];
+                let part = payload.part(a..b);
+                assert_eq!(
+                    (part.to_vec().as_slice(), part.len()),
+                    (wanted, wanted.len())
+                );
+                assert!(part.pieces().iter().all(|piece| !piece.is_empty()));
+                let packet = Packet::new(&[9; 7], payload.clone(), Checksum::Valid);
+                let whole = [&[8, 8][..], &[9; 7], &plain].concat();
+                let view = View::new(&[8, 8], &packet);
+                assert_eq!(view.copy(usize::MAX), whole);
+                let slice = view.slice(a..b);
+                let wanted = &whole[a.min(b)..b];
+                assert_eq!(slice.copy(usize::MAX), wanted);
+                assert_eq!(slice.len(), wanted.len());
+                assert_eq!(packet.tail(3).to_vec(), whole[5..]);
+                match random(2) {
+                    0 => {
+                        payload.advance(a);
+                        plain.drain(..a.min(plain.len()));
+                    }
+                    _ => {
+                        payload.truncate(a);
+                        plain.truncate(a);
+                    }
+                }
+                assert_eq!(
+                    (payload.to_vec(), payload.len()),
+                    (plain.clone(), plain.len())
+                );
+                assert!(payload.pieces().iter().all(|piece| !piece.is_empty()));
+                assert_eq!(payload.contiguous().as_slice(), plain);
+                let pieces: Vec<Bytes> = payload.into_pieces().collect();
+                assert_eq!(pieces.iter().map(Bytes::len).sum::<usize>(), plain.len());
+            }
+        }
     }
 
     #[test]
