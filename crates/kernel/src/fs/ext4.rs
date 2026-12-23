@@ -2419,17 +2419,13 @@ impl FileSystem for Ext4Fs {
         let fs = self.shared.fs.read();
         let raw = fs.inode_made_with(ino, generation).map_err(report)?;
         let raw = raw.ok_or(Errno::ESTALE)?;
-        // One without a name is there for as long as somebody has it open.
-        let is_open = || {
-            let nodes = self.shared.nodes.lock();
-            nodes
-                .get(&ino)
-                .is_some_and(|node| is_held(node, &self.shared.dirty.lock()))
-        };
-        if raw.links == 0 && !is_open() {
-            return Err(Errno::ESTALE);
-        }
-        Ok(Node::insert(&self.shared, &fs, raw))
+        let node = Node::find(&self.shared, &fs, raw, |node| {
+            let raw = node.raw();
+            // One without a name is there for as long as somebody has it open.
+            let is_there = raw.links != 0 || is_held(node, &self.shared.dirty.lock());
+            is_there && raw.generation == generation
+        });
+        Ok(node.map_err(report)?.ok_or(Errno::ESTALE)?)
     }
 
     fn root(&self) -> Arc<dyn Inode> {
@@ -2963,18 +2959,49 @@ impl Node {
         }
         let fs = shared.fs.read();
         let raw = fs.inode(ino)?;
-        Ok(Node::insert(shared, &fs, raw))
+        let node = Node::find(shared, &fs, raw, |_| true)?;
+        node.ok_or(Error::NotFound)
     }
 
-    /// The node of `raw`, as `fs` has it, made from it unless one is
-    /// cached. Which transaction changed the inode last is not known any
-    /// more, so it is taken to be the running one.
+    /// The node of the file that the caller just read `found` of, from `fs`.
+    /// `None` if the file is gone, or has a node that is not `right`.
+    fn find(
+        shared: &Arc<Shared>,
+        fs: &Filesystem<Source>,
+        found: ext4::Inode,
+        right: impl Fn(&Arc<Node>) -> bool,
+    ) -> Result<Option<Arc<Node>>, Error> {
+        let mut nodes = shared.nodes.lock();
+        if let Some(node) = nodes.get(&found.ino) {
+            return Ok(right(node).then(|| node.clone()));
+        }
+        // Who takes the last name away looks for a node after that. So with the
+        // nodes locked, either the file has no name by now, or whoever takes it
+        // finds the node.
+        let raw = fs.latest_copy(found)?;
+        Ok(raw.map(|raw| Node::insert_into(&mut nodes, shared, fs, raw)))
+    }
+
+    /// The node of `raw`, which a change just made or left in `fs`.
     fn insert(shared: &Arc<Shared>, fs: &Filesystem<Source>, raw: ext4::Inode) -> Arc<Node> {
-        let sequence = sequence_value(fs.running_sequence());
         let mut nodes = shared.nodes.lock();
         if let Some(node) = nodes.get(&raw.ino) {
+            node.raw.offer(raw);
             return node.clone();
         }
+        Node::insert_into(&mut nodes, shared, fs, raw)
+    }
+
+    /// Makes the node of `raw`, as `fs` has it, which has none in `nodes`.
+    /// Which transaction changed the inode last is not known any more, so it
+    /// is taken to be the running one.
+    fn insert_into(
+        nodes: &mut BTreeMap<u32, Arc<Node>>,
+        shared: &Arc<Shared>,
+        fs: &Filesystem<Source>,
+        raw: ext4::Inode,
+    ) -> Arc<Node> {
+        let sequence = sequence_value(fs.running_sequence());
         let ino = raw.ino;
         let knows_acls = match raw.may_have_xattrs() {
             true => ACLS_UNKNOWN,
