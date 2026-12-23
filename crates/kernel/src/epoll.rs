@@ -34,7 +34,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::{any::Any, fmt, ops::Bound, ptr};
 
 use abi::{EpollEvent, EpollFlags, Errno};
@@ -100,18 +100,22 @@ static NESTING: Mutex<()> = Mutex::new(());
 
 /// Where the files' heads leave the interests they call, for whoever next
 /// looks at the epoll. So the CPUs that announce events keep away from what
-/// those work on that wait for them.
-#[repr(align(128))]
+/// those work on that wait for them: it takes a block of 128 bytes together with
+/// the counts of its `Arc`, and the heap has each of those at a multiple of that.
+/// Asking for the alignment would take twice as much, as the counts come first.
 struct Gate {
     called: IrqSpinLock<List<Called>>,
     /// How many there are. Changed with the lock held.
     count: AtomicU32,
-    /// The epoll's head.
+    /// `epoll_wait` callers, `poll` on the epoll and outer epolls watch it.
     head: Arc<Head>,
     /// Whom the interests count for: the real user who made the epoll. An
     /// interest that outlives the epoll still has the gate.
     user: Arc<User>,
+    _rest: [u64; 8],
 }
+
+const _: () = assert!(size_of::<Gate>() + 2 * size_of::<AtomicUsize>() == 128);
 
 impl Gate {
     /// Takes `interest` in, for who looks next.
@@ -157,8 +161,6 @@ pub struct Epoll {
     outer: IrqSpinLock<Near>,
     state: IrqSpinLock<State>,
     gate: Arc<Gate>,
-    /// `epoll_wait` callers, `poll` on the epoll and outer epolls watch it.
-    head: Arc<Head>,
 }
 
 /// Epolls next to another, by their addresses, each with how many interests
@@ -404,12 +406,12 @@ pub enum Control {
 impl Epoll {
     /// An epoll whose interests count for the real user `uid`.
     pub fn new(uid: u32) -> Arc<Epoll> {
-        let head = Arc::new(Head::new());
         let gate = Arc::new(Gate {
             called: IrqSpinLock::new(List::new()),
             count: AtomicU32::new(0),
-            head: head.clone(),
+            head: Arc::new(Head::new()),
             user: User::of(uid),
+            _rest: [0; 8],
         });
         Arc::new(Epoll {
             changing: Mutex::new(()),
@@ -421,12 +423,11 @@ impl Epoll {
                 clock: 0,
             }),
             gate,
-            head,
         })
     }
 
     pub fn head(&self) -> &Arc<Head> {
-        &self.head
+        &self.gate.head
     }
 
     /// `epoll_ctl` on descriptor `fd`, which is `file`; `me` is the epoll's
@@ -576,7 +577,7 @@ impl Epoll {
             return;
         }
         interest.stir(&mut self.settled());
-        self.head.notify(READY);
+        self.gate.head.notify(READY);
     }
 
     /// The lists, once those that were called before are on the ready list.
@@ -755,7 +756,7 @@ impl Epoll {
             }
             interest.stir(&mut state);
         }
-        self.head.notify(READY);
+        self.gate.head.notify(READY);
     }
 
     /// `look` found nothing: takes its interest off the ready list, unless
@@ -878,7 +879,7 @@ impl FileOps for Epoll {
     }
 
     fn poll_head(&self) -> Option<Arc<dyn PollHead>> {
-        Some(self.head.clone())
+        Some(self.gate.head.clone())
     }
 
     fn release(&self, _file: &OpenFile) {
