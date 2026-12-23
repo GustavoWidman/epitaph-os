@@ -35,6 +35,18 @@ use crate::{
 /// The largest super-segment a link takes, and the most segments in one.
 const LARGEST_SEGMENT: u32 = 65536;
 const MOST_SEGMENTS: u32 = 65535;
+/// The most that Linux lets the size be, on some kinds of link.
+const LARGEST_EVER: u32 = 8 * MOST_SEGMENTS;
+
+/// The limits of super-segments that a request can name: the attribute, its
+/// value on every link, and the most that is no mistake.
+const LIMITS: [(u16, u32, u32); 5] = [
+    (ifla::GSO_MAX_SEGS, MOST_SEGMENTS, MOST_SEGMENTS),
+    (ifla::GSO_MAX_SIZE, LARGEST_SEGMENT, LARGEST_EVER),
+    (ifla::GRO_MAX_SIZE, LARGEST_SEGMENT, LARGEST_EVER),
+    (ifla::GSO_IPV4_MAX_SIZE, LARGEST_SEGMENT, LARGEST_EVER),
+    (ifla::GRO_IPV4_MAX_SIZE, LARGEST_SEGMENT, LARGEST_EVER),
+];
 
 /// The attributes this kernel has a meaning for.
 const KNOWN: [u16; 16] = [
@@ -57,8 +69,18 @@ const KNOWN: [u16; 16] = [
     ifla::BROADCAST,
 ];
 
+/// Refuses what this kernel cannot do. A limit of super-segments may be named
+/// as it is, which who makes a link again from a report of it does.
 fn check(attributes: &Attributes) -> Result<()> {
-    let unknown = |(kind, _)| !KNOWN.contains(&kind);
+    for (kind, value, most) in LIMITS {
+        match attributes.u32(kind)? {
+            Some(asked) if asked > most => return Err(Errno::EINVAL.into()),
+            Some(asked) if asked != value => return Err(Errno::EOPNOTSUPP.into()),
+            _ => {}
+        }
+    }
+    let limit = |kind| LIMITS.iter().any(|limit| limit.0 == kind);
+    let unknown = |(kind, _)| !KNOWN.contains(&kind) && !limit(kind);
     let broadcast = attributes.get(ifla::BROADCAST);
     if attributes.iter().any(unknown) || broadcast.is_some_and(|mac| mac != Mac::BROADCAST.0) {
         return Err(Errno::EOPNOTSUPP.into());
@@ -198,8 +220,11 @@ fn describe(
         out.u32(ifla::PROMISCUITY, link.promiscuity);
         out.u32(ifla::ALLMULTI, link.all_multicast);
         out.u32(ifla::NUM_TX_QUEUES, interface.tx_queues() as u32);
-        out.u32(ifla::GSO_MAX_SEGS, MOST_SEGMENTS);
-        out.u32(ifla::GSO_MAX_SIZE, LARGEST_SEGMENT);
+        for (kind, value, _) in LIMITS {
+            out.u32(kind, value);
+        }
+        out.u32(ifla::TSO_MAX_SIZE, LARGEST_SEGMENT);
+        out.u32(ifla::TSO_MAX_SEGS, MOST_SEGMENTS);
         out.u32(ifla::NUM_RX_QUEUES, interface.tx_queues() as u32);
         out.u8(ifla::CARRIER, interface.carrier().into());
         out.string(ifla::QDISC, interface.qdisc_name().as_bytes());
