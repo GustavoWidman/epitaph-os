@@ -427,10 +427,24 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
             {
                 translator::vectors(target, &mut tests)?;
             }
+            let bench = user_tests
+                .iter()
+                .any(|t| t.name() == "translator_bench")
+                .then(|| translator::benchmark(target))
+                .transpose()?;
             if needs(Initramfs::User, Some(Kernel::Linux)) {
                 let mut wanted = [&USER[..], &FILTER].concat();
                 if target == Target::X86_64 {
                     wanted.extend(["i8042", "atkbd", "psmouse"]);
+                }
+                let mut tests = tests.clone();
+                let mut store = None;
+                if let Some(bench) = &bench {
+                    // How QEMU's programs start others of their architecture.
+                    wanted.push("binfmt_misc");
+                    let (files, packages) = bench.image(Kernel::Linux)?;
+                    tests.extend(files);
+                    store = Some(packages);
                 }
                 let modules = linux_modules::modules(target, &wanted)?;
                 build_test_initramfs(
@@ -439,7 +453,7 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
                     Image::User.test_deadline(),
                     &runner,
                     &tests,
-                    None,
+                    store.as_ref(),
                     Some(&modules),
                 )?;
             }
@@ -447,9 +461,9 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
                 if user_tests.iter().any(|t| {
                     t.name().starts_with("translator_")
                         && !t.name().starts_with("translator_vectors_")
+                        && t.name() != "translator_bench"
                 }) {
-                    let bench = user_tests.iter().any(|t| t.name() == "translator_bench");
-                    translator::programs(target, &mut tests, bench)?;
+                    translator::programs(target, &mut tests)?;
                 }
                 let dynamic = user_tests.iter().any(|t| {
                     matches!(
@@ -458,10 +472,16 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
                             | "translator_dynamic_cached"
                             | "translator_cache"
                             | "translator_cache_integrity"
-                            | "translator_bench"
                     )
                 });
-                let store = dynamic.then(|| translator::commands(target)).transpose()?;
+                let store = match &bench {
+                    Some(bench) => {
+                        let (files, packages) = bench.image(Kernel::Epitaph)?;
+                        tests.extend(files);
+                        Some(packages)
+                    }
+                    None => dynamic.then(|| translator::commands(target)).transpose()?,
+                };
                 build_test_initramfs(
                     target,
                     "user",

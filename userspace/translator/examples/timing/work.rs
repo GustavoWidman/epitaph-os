@@ -1,36 +1,17 @@
-//! Measure identical inputs in fresh processes, including code generation.
-//! Compare every output and subtract each executable's own startup time.
+//! Workloads long enough for startup not to matter. Every output is
+//! compared, and each executable's own time with no work is subtracted.
 use std::fs::{self, File};
 use std::io::Write;
-use std::os::fd::AsRawFd;
 use std::process::{Command, Stdio};
-use std::time::Instant;
 
-epitaph::native!();
-
-const HOST: &str = std::env::consts::ARCH;
-const OTHER: &str = if cfg!(target_arch = "aarch64") {
-    "x86_64"
-} else {
-    "aarch64"
-};
-const RUNS: usize = 5;
-const CACHE: &str = "EPITAPH_TRANSLATOR_CACHE";
-const DIR: &str = "/tmp/timing-cache";
-fn clear() {
-    let _ = fs::remove_dir_all(DIR);
-    std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
-        .create(DIR)
-        .unwrap();
-}
+use super::tool::{self, Saved, Tool};
+use super::{median, path, time, ERR, HOST, OTHER, OUT, RUNS};
 
 const INPUT: &str = "/tmp/input";
-const OUT: &str = "/tmp/digest";
-const ERR: &str = "/tmp/diagnostics";
 struct Work<'a> {
     name: &'a str,
     count: usize,
-    warm: bool,
+    tool: &'a Tool,
 }
 
 impl Work<'_> {
@@ -76,7 +57,11 @@ impl Work<'_> {
         }
     }
     fn command(&self, arch: &str) -> Command {
-        let mut cmd = Command::new(format!("/bin/{}-{arch}", self.binary()));
+        let program = path(self.binary(), arch);
+        let mut cmd = match arch == HOST {
+            true => Command::new(program),
+            false => self.tool.command(&program),
+        };
         match self.name {
             "lua" => {
                 cmd.arg("-e").arg(format!(
@@ -123,16 +108,13 @@ impl Work<'_> {
                     .stdin(Stdio::null());
             }
         }
-        cmd.env("EPITAPH_TRANSLATE_LOG", "1").env(CACHE, DIR);
         cmd
     }
     fn run(&self, arch: &str, answer: &mut Option<Vec<u8>>) -> Option<f64> {
         let mut cmd = self.command(arch);
         cmd.stdout(File::create(OUT).unwrap())
             .stderr(File::create(ERR).unwrap());
-        let start = Instant::now();
-        let status = cmd.status().unwrap();
-        let elapsed = start.elapsed().as_secs_f64() * 1e6;
+        let (status, elapsed) = time(&mut cmd);
         let result = fs::read(OUT).unwrap();
         let stderr = fs::read_to_string(ERR).unwrap_or_default();
         if !status.success()
@@ -141,8 +123,9 @@ impl Work<'_> {
             || answer.as_ref().is_some_and(|a| a != &result)
         {
             println!(
-                "timing {HOST} {} {arch} {status} wrong or missing output: {}",
+                "{} for {arch} under {}: {status}, wrong or missing output: {}",
                 self.name,
+                self.tool.name,
                 stderr.lines().take(12).collect::<Vec<_>>().join(" | ")
             );
             return None;
@@ -158,47 +141,54 @@ impl Work<'_> {
         let mut answer = None;
         let mut native = [0.0; RUNS];
         let mut foreign = [0.0; RUNS];
-        clear();
-        if self.warm {
+        self.tool.forget();
+        if self.tool.saved == Saved::Warm {
             self.run(OTHER, &mut answer)?;
         }
         for (local, remote) in native.iter_mut().zip(&mut foreign) {
             *local = self.run(HOST, &mut answer)?;
-            if !self.warm {
-                clear();
+            if self.tool.saved == Saved::Cold {
+                self.tool.forget();
             }
             *remote = self.run(OTHER, &mut answer)?;
         }
-        Some([native, foreign].map(|mut samples| {
-            samples.sort_by(f64::total_cmp);
-            samples[RUNS / 2]
-        }))
+        Some([native, foreign].map(|mut samples| median(&mut samples)))
     }
 
     fn measure(&mut self) -> Option<()> {
         let [native_start, foreign_start] = self.pair()?;
         self.count = fixed_count(self.name)?;
         let [native, foreign] = self.pair()?;
-        println!("{} count={} native_us={native:.1} start_us={native_start:.1} foreign_us={foreign:.1} start_us={foreign_start:.1}", self.name, self.count);
+        let tool = self.tool.name;
+        println!("{} {tool} count={} native_us={native:.1} start_us={native_start:.1} foreign_us={foreign:.1} start_us={foreign_start:.1}", self.name, self.count);
         if native <= native_start || foreign <= foreign_start {
             return None;
         }
         let ratio = (foreign - foreign_start) / (native - native_start);
-        let mode = if self.warm { "warm" } else { "cold" };
-        println!("bench translate_{}_{mode} {ratio:.5} ratio", self.name);
+        println!("bench translate_{}_{tool} {ratio:.5} ratio", self.name);
         Some(())
     }
 }
 
+/// Whether QEMU emulates the CPU.
+fn emulated() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return std::arch::x86_64::__cpuid(0x4000_0000).ebx == u32::from_le_bytes(*b"TCGT");
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
 /// Calibrate a new workload once, then keep identical inputs across runs.
-/// Counts are for Arm hardware and an x86 VM under TCG, respectively.
+/// Counts are for Arm hardware and an x86 VM under TCG, respectively. A third
+/// of the first is for x86 hardware, where the translated programs take more
+/// times as long as the native ones.
 fn fixed_count(name: &str) -> Option<usize> {
-    let (arm, x86) = match name {
+    let (hardware, tcg) = match name {
         "exits" => (100000, 10000),
         "json" => (5120, 174),
         "lua" => (32768, 896),
-        "aes-ctr" => (2560, 640),
-        "sha256" => (3712, 768),
+        "aes-ctr" => (5120, 640),
+        "sha256" => (7424, 768),
         "mandelbrot" => (49152, 2816),
         "strings" => (2304, 156),
         "sqlite" => (1536, 38),
@@ -211,73 +201,34 @@ fn fixed_count(name: &str) -> Option<usize> {
         "vm" => (1664, 512),
         _ => return None,
     };
-    Some(if cfg!(target_arch = "aarch64") {
-        arm
-    } else {
-        x86
+    Some(match cfg!(target_arch = "x86_64") {
+        true if emulated() => tcg,
+        true => hardware / 3,
+        false => hardware,
     })
 }
 
-fn main() {
-    let file = File::open("/bin/translator").unwrap();
-    epitaph::translation::install(Some(file.as_raw_fd())).unwrap();
-    let request = fs::read_to_string("/bin/workloads").unwrap();
-    if request.trim() == "script" {
-        clear();
-        for mode in ["cold", "warm"] {
-            let start = Instant::now();
-            let result = Command::new("/nix/profile/bin/bash")
-                .args([
-                    "--norc",
-                    "-ec",
-                    "for ((i=0;i<200;i++)); do /nix/profile/bin/true; done",
-                ])
-                .env(CACHE, DIR)
-                .status()
-                .unwrap();
-            assert!(result.success());
-            println!("bench script_{mode} {} us", start.elapsed().as_micros());
-        }
-        return;
-    }
-    if request.trim() == "startup" {
-        clear();
-        for mode in ["off", "cold", "warm"] {
-            for (name, path, kind) in [
-                ("native_entry", format!("/bin/ticks-{HOST}"), "native"),
-                ("translated_entry", format!("/bin/ticks-{OTHER}"), "entry"),
-                (
-                    "translated_true",
-                    "/nix/profile/bin/true".to_string(),
-                    "true",
-                ),
-            ] {
-                let output = Command::new(format!("/bin/startup-{HOST}"))
-                    .args([path.as_str(), kind, mode])
-                    .output()
-                    .unwrap();
-                assert!(output.status.success(), "{name} {:?}", output.status);
-                let nanos = u64::from_le_bytes(output.stdout.try_into().unwrap());
-                println!("bench {name}_{mode} {nanos} ns");
-            }
-        }
-        return;
-    }
+pub fn measure(names: &str) -> Vec<String> {
     let mut failed = Vec::new();
-    for name in request.split_ascii_whitespace() {
-        for warm in [false, true] {
+    for tool in tool::all(true) {
+        tool.enter();
+        for name in names.split_ascii_whitespace() {
             let mut work = Work {
                 name,
                 count: 0,
-                warm,
+                tool: &tool,
             };
             if work.measure().is_none() {
-                failed.push(name);
+                match tool.own {
+                    true => failed.push(format!("{name} {}", tool.name)),
+                    false => println!("{name} fails under {}", tool.name),
+                }
             }
             for path in [INPUT, OUT, ERR] {
                 let _ = fs::remove_file(path);
             }
         }
+        tool.leave();
     }
-    assert!(failed.is_empty(), "failed workloads {failed:?}");
+    failed
 }

@@ -1,3 +1,4 @@
+// Usage: startup native|entry|true off|cold|warm PROGRAM [ARGUMENT...]
 // Start the interval after fork and descriptor setup. A shared page
 // keeps the parent's copy of the timestamp across the child's execve.
 typedef unsigned long word;
@@ -11,6 +12,7 @@ extern long write(int, const void *, word);
 enum { SHARED_ANONYMOUS = 0x21, READ_WRITE = 3, SAMPLES = 21 };
 
 extern int unlink(const char *);
+extern char **environ;
 extern int clock_gettime(int, word *);
 extern int usleep(unsigned);
 #ifdef __x86_64__
@@ -35,19 +37,17 @@ static word counter(int native) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 4) return 1;
+    if (argc < 4) return 1;
     volatile word *start = mmap(0, 4096, READ_WRITE, SHARED_ANONYMOUS, -1, 0);
     if (start == (void *)-1) return 1;
-    char *path = argv[1];
-    int entry = argv[2][0]!='t', native=argv[2][0]=='n';
-    int cold = argv[3][0]=='c', warm=argv[3][0]=='w';
-    char *env[] = {"EPITAPH_TRANSLATOR_CACHE=/tmp/timing-cache",0};
+    int entry = argv[1][0]!='t', native=argv[1][0]=='n';
+    int cold = argv[2][0]=='c', warm=argv[2][0]=='w';
     word samples[SAMPLES], frequency;
 #ifdef __aarch64__
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
-    const char *cache="/tmp/timing-cache/units-arm";
+    const char *cache="/tmp/saved/units-arm";
 #else
-    const char *cache="/tmp/timing-cache/units-x86";
+    const char *cache="/tmp/saved/units-x86";
     frequency=1000000000UL;
     if (native) {
         word before=monotonic(), ticks=counter(1);
@@ -64,12 +64,11 @@ int main(int argc, char **argv) {
         int child = fork();
         if (child < 0) return 2;
         if (!child) {
-            char *args[] = {path, 0};
             close(fd[0]);
             if (dup2(fd[1], 1) != 1) _exit(2);
             close(fd[1]);
             *start = counter(native);
-            execve(path, args, cold || warm ? env : args + 1);
+            execve(argv[3], argv + 3, environ);
             _exit(3);
         }
         close(fd[1]);

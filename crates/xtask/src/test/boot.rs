@@ -478,7 +478,10 @@ impl Session {
             boot,
             disks,
             card.as_ref(),
-            &image.memory(),
+            &boot
+                .variant
+                .memory
+                .map_or_else(|| image.memory(), str::to_string),
             work_dir,
         )?;
         session.hooks = host

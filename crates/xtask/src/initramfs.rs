@@ -83,6 +83,7 @@ fn add_service_manager(tree: &mut Tree, file: &Path) -> Result<(), String> {
 }
 
 /// The name in /tests and the host file that provides it.
+#[derive(Clone)]
 pub(crate) enum TestFile {
     Tool(String, PathBuf),
     File(String, PathBuf),

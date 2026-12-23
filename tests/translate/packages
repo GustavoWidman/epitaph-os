@@ -30,22 +30,20 @@ for arch in aarch64 x86_64; do
                     zstd) name=zstd; binary=zstd ;;
                     *) name=openssl; binary=openssl ;;
                 esac
+                # The static OpenSSL for Arm has no assembly. The ordinary
+                # package, which does, is among the image's packages.
+                if [ "$name-$arch" = openssl-aarch64 ]; then continue; fi
                 pkg=$(fetch "$pkgs.$name.bin")
                 ln -sf "$pkg/bin/$binary" "$out/$name-$arch"
                 ;;
             lua)
-                if [ "$arch" = x86_64 ]; then
-                    pkg=$(fetch "$pkgs.lua")
-                    ln -sf "$pkg/bin/lua" "$out/lua-$arch"
-                else
-                    # The Arm reference uses the same release built with Zig.
-                    src=$(fetch "$pkgs.lua.src")
-                    zig=$(fetch zig)
-                    mkdir -p "$out/lua"
-                    tar -xf "$src" -C "$out/lua" --strip-components=1
-                    (cd "$out/lua/src" && rm -f luac.c && "$zig/bin/zig" cc \
-                        -target aarch64-linux-musl -O2 -static ./*.c -lm -o "$out/lua-$arch")
-                fi
+                # One compiler builds the same release for both.
+                src=$(fetch "$pkgs.lua.src")
+                zig=$(fetch zig)
+                mkdir -p "$out/lua"
+                tar -xf "$src" -C "$out/lua" --strip-components=1
+                (cd "$out/lua/src" && rm -f luac.c && "$zig/bin/zig" cc \
+                    -target "$arch-linux-musl" -O2 -static ./*.c -lm -o "$out/lua-$arch")
                 ;;
         esac
     done

@@ -1117,6 +1117,8 @@ pub(crate) struct Variant {
     pub(crate) options: Option<String>,
     /// The board, if not the usual one.
     pub(crate) board: Option<Board>,
+    /// The memory of the machine, if not its image's.
+    pub(crate) memory: Option<&'static str>,
     /// See [`Machine::memory_is_ready`].
     pub(crate) memory_is_ready: bool,
     /// The one of [`OWN_BOOT`] that the machine is for.
