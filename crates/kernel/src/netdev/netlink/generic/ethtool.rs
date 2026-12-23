@@ -6,7 +6,9 @@ use crate::{
     namespace::Net,
     netdev::{
         config::Link,
-        ethtool::{autoneg, features, pace, COUNTERS, FEATURES, NAMES, STATS},
+        ethtool::{
+            autoneg, changeable, features, pace, set_features, COUNTERS, FEATURES, NAMES, STATS,
+        },
         What,
     },
 };
@@ -17,17 +19,24 @@ pub const VERSION: u8 = 1;
 const STRSET: u8 = 1;
 const LINKINFO: u8 = 2;
 const LINKMODES: u8 = 4;
-pub(super) const LINKMODES_SET: u8 = 5;
+const LINKMODES_SET: u8 = 5;
 const LINKSTATE: u8 = 6;
 const FEATURES_GET: u8 = 11;
-pub const COMMANDS: [u8; 6] = [
+const FEATURES_SET: u8 = 12;
+pub const COMMANDS: [u8; 7] = [
     STRSET,
     LINKINFO,
     LINKMODES,
     LINKMODES_SET,
     LINKSTATE,
     FEATURES_GET,
+    FEATURES_SET,
 ];
+
+/// Whether `command` changes something, which takes `CAP_NET_ADMIN`.
+pub(super) fn changes(command: u8) -> bool {
+    matches!(command, LINKMODES_SET | FEATURES_SET)
+}
 const HEADER: u16 = 1;
 const INDEX: u16 = 1;
 const DEVICE: u16 = 2;
@@ -48,7 +57,9 @@ const BITS: u16 = 3;
 const BIT: u16 = 1;
 const BIT_INDEX: u16 = 1;
 const BIT_NAME: u16 = 2;
+const BIT_VALUE: u16 = 3;
 const VALUE: u16 = 4;
+const MASK: u16 = 5;
 const HW: u16 = 2;
 const WANTED: u16 = 3;
 const ACTIVE: u16 = 4;
@@ -107,6 +118,48 @@ fn bitset(out: &mut AttributeWriter, kind: u16, compact: bool, bits: u32) {
         }
     });
 }
+
+/// The bits that a bitset of [`FEATURES`] is about, and those of them that are
+/// set in it.
+fn read_bitset(set: Attributes) -> Result<(u32, u32)> {
+    const ALL: u32 = (1 << NAMES.len()) - 1;
+    let is_whole = set.get(NO_MASK).is_some();
+    let size = set.u32(SIZE)?;
+    let (mut which, mut values) = (0, 0);
+    if let Some(bits) = set.nested(BITS) {
+        for (_, bit) in bits.iter().filter(|(kind, _)| *kind == BIT) {
+            let bit = Attributes::new(bit);
+            let name = bit.string(BIT_NAME);
+            let index = match (bit.u32(BIT_INDEX)?, name) {
+                (Some(index), _) => index as usize,
+                (None, Some(name)) => NAMES
+                    .iter()
+                    .position(|own| own.as_bytes() == name)
+                    .ok_or(Errno::EINVAL)?,
+                (None, None) => return Err(Errno::EINVAL.into()),
+            };
+            let own = NAMES.get(index).ok_or(Errno::EINVAL)?;
+            if name.is_some_and(|name| name != own.as_bytes()) {
+                return Err(Errno::EINVAL.into());
+            }
+            which |= 1 << index;
+            if is_whole || bit.get(BIT_VALUE).is_some() {
+                values |= 1 << index;
+            }
+        }
+    } else {
+        size.ok_or(Errno::EINVAL)?;
+        values = set.u32(VALUE)?.ok_or(Errno::EINVAL)?;
+        if !is_whole {
+            which = set.u32(MASK)?.ok_or(Errno::EINVAL)?;
+        }
+        if (which | values) & !ALL != 0 {
+            return Err(Errno::EINVAL.into());
+        }
+    }
+    Ok((if is_whole { ALL } else { which }, values))
+}
+
 fn settings(out: &mut AttributeWriter, link: &Link, cmd: u8, compact: bool) {
     match cmd {
         LINKINFO => out.u8(PORT, 0),
@@ -119,7 +172,13 @@ fn settings(out: &mut AttributeWriter, link: &Link, cmd: u8, compact: bool) {
         LINKSTATE => out.u8(LINK, u8::from(link.is_up() && link.interface.carrier())),
         FEATURES_GET => {
             let active = features(link);
-            for (kind, bits) in [(HW, 0), (WANTED, active), (ACTIVE, active), (FIXED, active)] {
+            let changeable = changeable(link);
+            for (kind, bits) in [
+                (HW, changeable),
+                (WANTED, active),
+                (ACTIVE, active),
+                (FIXED, active & !changeable),
+            ] {
                 bitset(out, kind, compact, bits);
             }
         }
@@ -131,7 +190,7 @@ pub(super) fn request(net: &Net, asker: &Asker, msg: &Message) -> Result<Answer>
     if !COMMANDS.contains(&body.command) {
         return Err(Errno::EOPNOTSUPP.into());
     }
-    if body.command == LINKMODES_SET && !asker.rights.over(net) {
+    if changes(body.command) && !asker.rights.over(net) {
         return Err(Errno::EPERM.into());
     }
     let attrs = Attributes::new(rest);
@@ -162,6 +221,13 @@ pub(super) fn request(net: &Net, asker: &Asker, msg: &Message) -> Result<Answer>
         if let Some(speed) = attrs.u32(SPEED)? {
             tun.set_speed(speed);
         }
+        return Ok(Answer::Done);
+    }
+    if body.command == FEATURES_SET {
+        let link = link.ok_or(Errno::EINVAL)?;
+        let wanted = attrs.nested(WANTED).ok_or(Errno::EINVAL)?;
+        let (which, values) = read_bitset(wanted)?;
+        set_features(link, which, values);
         return Ok(Answer::Done);
     }
     let reply = Header {

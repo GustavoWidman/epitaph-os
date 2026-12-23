@@ -1,8 +1,10 @@
-//! Read-only ethtool requests. The ioctl and generic netlink interfaces
-//! share the names, counters and negotiated link state.
+//! The ethtool requests. The ioctl and generic netlink interfaces share the
+//! names, counters, features and negotiated link state. Of all these only the
+//! merging of received segments can be changed.
 use super::{config::Link, Kind};
 use crate::uaccess;
 use abi::Errno;
+use cred::Capability;
 use net::wire::ethernet::Mac;
 
 const GSET: u32 = 0x01;
@@ -18,8 +20,10 @@ const GPERMADDR: u32 = 0x20;
 const GGSO: u32 = 0x23;
 const GFLAGS: u32 = 0x25;
 const GGRO: u32 = 0x2b;
+const SGRO: u32 = 0x2c;
 const GSSET_INFO: u32 = 0x37;
 const GFEATURES: u32 = 0x3a;
+const SFEATURES: u32 = 0x3b;
 const GLINKSETTINGS: u32 = 0x4c;
 const STRING: usize = 32;
 pub const STATS: u32 = 1;
@@ -35,7 +39,8 @@ pub const COUNTERS: [&str; 9] = [
     "tx_dropped",
     "multicast",
 ];
-pub const NAMES: [&str; 8] = [
+/// The bit in [`features`] of each. New ones go to the end.
+pub const NAMES: [&str; 9] = [
     "tx-scatter-gather",
     "tx-checksum-ip-generic",
     "rx-checksum",
@@ -44,7 +49,13 @@ pub const NAMES: [&str; 8] = [
     "tx-udp-segmentation",
     "tx-generic-segmentation",
     "rx-hashing",
+    "rx-gro",
 ];
+/// The bit of `rx-gro`.
+const MERGES: u32 = 1 << (NAMES.len() - 1);
+/// What `SFEATURES` returns when some features cannot be changed.
+const UNSUPPORTED: u64 = 1;
+
 pub fn features(link: &Link) -> u32 {
     let Some(device) = link.interface.device() else {
         return 0;
@@ -59,12 +70,31 @@ pub fn features(link: &Link) -> u32 {
         off.uso,
         off.tso4 || off.tso6,
         device.rss(),
+        changeable(link) != 0 && link.interface.merges(),
     ];
     flags
         .iter()
         .enumerate()
         .fold(0, |bits, (i, &set)| bits | (u32::from(set) << i))
 }
+
+/// Those of [`features`] that can be changed on this link.
+pub fn changeable(link: &Link) -> u32 {
+    let device = link.interface.device();
+    let is_card = device.is_some_and(|device| device.hardware().is_some());
+    u32::from(is_card) * MERGES
+}
+
+/// Turns the features in `which` that can be changed on or off, as `wanted`
+/// says.
+pub fn set_features(link: &Link, which: u32, wanted: u32) {
+    let on = wanted & MERGES != 0;
+    if which & changeable(link) != 0 && link.interface.merges() != on {
+        link.interface.set_merges(on);
+        link.interface.announce();
+    }
+}
+
 pub fn autoneg(link: &Link) -> u8 {
     u8::from(!matches!(link.interface.what(), super::What::Tun(_)))
 }
@@ -191,10 +221,34 @@ pub fn ioctl(link: &Link, at: u64) -> Result<u64, Errno> {
             uaccess::write(at + 4, &1u32)?;
             if blocks > 0 {
                 let bits = features(link);
-                for (i, value) in [0, bits, bits, bits].iter().enumerate() {
+                let changeable = changeable(link);
+                let fixed = bits & !changeable;
+                for (i, value) in [changeable, bits, bits, fixed].iter().enumerate() {
                     uaccess::write(at + 8 + i as u64 * 4, value)?;
                 }
             }
+        }
+        SFEATURES => {
+            link.interface.net.require(Capability::NetAdmin)?;
+            if uaccess::read::<u32>(at + 4)? != 1 {
+                return Err(Errno::EINVAL);
+            }
+            let [which, wanted] = uaccess::read::<[u32; 2]>(at + 8)?;
+            if which >> NAMES.len() != 0 {
+                return Err(Errno::EINVAL);
+            }
+            set_features(link, which, wanted);
+            if which & !changeable(link) != 0 {
+                return Ok(UNSUPPORTED);
+            }
+        }
+        SGRO => {
+            link.interface.net.require(Capability::NetAdmin)?;
+            if changeable(link) == 0 {
+                return Err(Errno::EOPNOTSUPP);
+            }
+            let on = uaccess::read::<u32>(at + 4)? != 0;
+            set_features(link, MERGES, if on { MERGES } else { 0 });
         }
         GRXCSUM | GTXCSUM | GSG | GTSO | GGSO | GGRO | GFLAGS => {
             let off = dev.map(|d| d.offloads()).unwrap_or_default();
@@ -203,6 +257,7 @@ pub fn ioctl(link: &Link, at: u64) -> Result<u64, Errno> {
                 GTXCSUM => off.checksum,
                 GSG => hardware.is_some(),
                 GTSO | GGSO => off.tso4 || off.tso6,
+                GGRO => features(link) & MERGES != 0,
                 _ => false,
             };
             uaccess::write(at + 4, &u32::from(active))?;
