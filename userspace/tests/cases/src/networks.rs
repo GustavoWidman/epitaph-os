@@ -167,6 +167,42 @@ impl Machine {
         ask(&self.netlink, request, kind, 9)
     }
 
+    /// Has [`Machine::refusal`] tell why.
+    pub fn explain(&self) {
+        const SOL_NETLINK: i32 = 270;
+        const NETLINK_EXT_ACK: i32 = 11;
+        let set = net::set_int(&self.netlink, SOL_NETLINK, NETLINK_EXT_ACK, 1);
+        must(set, "NETLINK_EXT_ACK");
+    }
+
+    /// The errno and the words that a request is refused with.
+    pub fn refusal(
+        &self,
+        kind: u16,
+        flags: u16,
+        fixed: &[u8],
+        attributes: &[(u16, &[u8])],
+    ) -> (i32, String) {
+        const NLMSGERR_ATTR_MSG: u16 = 1;
+        const NLM_F_CAPPED: u16 = 0x100;
+        let request = with(Request::new(kind, flags, 7, fixed), attributes);
+        if flags & NLM_F_DUMP == NLM_F_DUMP {
+            return netlink::refused_dump(&self.netlink, request);
+        }
+        request.send(&self.netlink);
+        let answers = netlink::receive(&self.netlink);
+        let (code, _) = answers[0].error();
+        let asked = u32::from_ne_bytes(answers[0].body[4..8].try_into().unwrap()) as usize;
+        let at = 4 + if answers[0].flags & NLM_F_CAPPED != 0 {
+            16
+        } else {
+            asked.next_multiple_of(4)
+        };
+        let text = answers[0].attr(at, NLMSGERR_ATTR_MSG).unwrap_or_default();
+        let text = String::from_utf8_lossy(&text);
+        (-code, text.trim_end_matches('\0').to_string())
+    }
+
     pub fn raise(&self, name: &str) {
         let body = link_body(self.index(name), IFF_UP, IFF_UP);
         expect(self.ask(RTM_NEWLINK, 0, &body, &[]), 0, "an interface up");
