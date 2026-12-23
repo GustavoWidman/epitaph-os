@@ -1,5 +1,7 @@
 use core::{arch::asm, cell::UnsafeCell, sync::atomic::AtomicU64};
 
+#[cfg(debug_assertions)]
+use super::fpu;
 use crate::mm::{frame::Purpose, stack::KernelStack};
 
 pub(super) const KERNEL_CODE_SELECTOR: u16 = 0x08;
@@ -45,6 +47,8 @@ pub struct CpuLocal {
     /// 4-byte alignment.
     tss: UnsafeCell<[u32; TSS_WORDS]>,
     ist_stacks: [KernelStack; 4],
+    #[cfg(debug_assertions)]
+    pub(super) spare: fpu::Spare,
 }
 
 // SAFETY: only the owning CPU writes the tables, with interrupts masked.
@@ -71,6 +75,8 @@ impl CpuLocal {
             ]),
             tss: UnsafeCell::new([0; TSS_WORDS]),
             ist_stacks,
+            #[cfg(debug_assertions)]
+            spare: fpu::Spare::new(),
         };
         for (index, stack) in (1..).zip(&local.ist_stacks) {
             local.set_tss_u64(ist_word(index), (stack.top() - IST_STACK_HEAD) as u64);

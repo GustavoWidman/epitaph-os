@@ -90,6 +90,12 @@ pub trait User {
     /// Nothing else writes `context` meanwhile.
     unsafe fn restore_user_context(context: *const Self::UserContext);
 
+    /// Whether the CPU has the registers that [`Self::restore_user_context`]
+    /// of `context` loads, for a check of who leaves that out. Runs with
+    /// interrupts masked.
+    #[cfg(debug_assertions)]
+    fn has_user_context(context: &Self::UserContext) -> bool;
+
     /// Whether a program may have `tls` as its TLS base. `x86_64` takes user
     /// addresses: the CPU faults in the kernel when it loads one that is not
     /// canonical. `TPIDR_EL0` holds any value.

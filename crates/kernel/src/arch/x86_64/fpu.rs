@@ -47,6 +47,22 @@ struct Line([u8; 64]);
 /// The registers while the CPU has others.
 pub struct Area(Box<[Line]>);
 
+/// Room for the registers of a CPU, for a check that may not allocate.
+#[cfg(debug_assertions)]
+pub struct Spare(core::cell::UnsafeCell<[Line; SPARE_LINES]>);
+
+/// With AVX-512 behind registers that programs do not have here, an image takes
+/// 2688 bytes.
+#[cfg(debug_assertions)]
+const SPARE_LINES: usize = 44;
+
+#[cfg(debug_assertions)]
+impl Spare {
+    pub fn new() -> Spare {
+        Spare([Line([0; 64]); SPARE_LINES].into())
+    }
+}
+
 /// Those of a new program, of which the CPU reads only this much.
 #[repr(C)]
 struct Fresh([Line; LEAST_SIZE / 64]);
@@ -93,17 +109,26 @@ impl Area {
 
     /// Writes the registers that the CPU has here.
     pub fn save(&mut self) {
-        let to = self.0.as_mut_ptr();
         // SAFETY: the area is as large and aligned as the CPU asks.
-        unsafe {
-            match WITH.load(Ordering::Relaxed) {
-                FXSAVE => {
-                    asm!("fxsave64 [{}]", in(reg) to, options(nostack, preserves_flags));
-                }
-                _ => {
-                    asm!("xsave64 [{}]", in(reg) to, in("eax") !0, in("edx") !0, options(nostack, preserves_flags));
-                }
-            }
+        unsafe { save(self.0.as_mut_ptr()) };
+    }
+
+    /// Whether the CPU has the registers that are here. Runs with interrupts
+    /// masked and `spare` of the CPU that runs it.
+    #[cfg(debug_assertions)]
+    pub fn is_in_cpu(&self, spare: &Spare) -> bool {
+        assert!(self.0.len() <= SPARE_LINES, "a larger image than any");
+        // SAFETY: nobody else has the CPU's own meanwhile, and it is as large
+        // and aligned as the CPU asks.
+        let there = unsafe {
+            (*spare.0.get()).fill(Line([0; 64]));
+            save(spare.0.get().cast());
+            core::slice::from_raw_parts(spare.0.get().cast::<u8>(), self.0.len() * 64)
+        };
+        match layout() {
+            Some(layout) => layout.is_same(self.bytes(), there),
+            // `FXSAVE` writes no header.
+            None => self.bytes()[..416] == there[..416],
         }
     }
 
@@ -138,6 +163,23 @@ impl Area {
 pub fn reset() {
     // SAFETY: the header names no registers, so the CPU reads no others.
     unsafe { load(FRESH.0.as_ptr()) };
+}
+
+/// # Safety
+///
+/// `to` has room for the image of this CPU, on a multiple of 64.
+unsafe fn save(to: *mut Line) {
+    // SAFETY: the caller's.
+    unsafe {
+        match WITH.load(Ordering::Relaxed) {
+            FXSAVE => {
+                asm!("fxsave64 [{}]", in(reg) to, options(nostack, preserves_flags));
+            }
+            _ => {
+                asm!("xsave64 [{}]", in(reg) to, in("eax") !0, in("edx") !0, options(nostack, preserves_flags));
+            }
+        }
+    }
 }
 
 /// # Safety

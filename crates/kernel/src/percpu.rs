@@ -13,6 +13,7 @@ use core::{
 
 use ::cgroup::memory::Stock;
 use ::random::Generator;
+use ::sched::Held;
 
 use crate::{
     arch::{Context, CurrentArch},
@@ -77,6 +78,8 @@ pub struct PerCpu {
     pub(crate) tlb: tlb::CpuTlb,
     /// Whose branches the CPU guesses, as `errata::branches::Owner` packs it.
     pub(crate) branches: AtomicU64,
+    /// The thread whose registers the CPU has: those that only programs use.
+    pub(crate) registers: Held,
     /// How often the CPU came by `trial::look`.
     pub(crate) looks: AtomicU32,
     /// Frames and small heap objects this CPU keeps for itself; touched
@@ -175,6 +178,7 @@ pub fn create(id: usize, hardware_id: u64) -> &'static PerCpu {
         kicks: Kicks::new(),
         tlb: tlb::CpuTlb::new(),
         branches: AtomicU64::new(0),
+        registers: Held::new(),
         looks: AtomicU32::new(0),
         caches: mm::CpuCaches::new(),
         stock: Stock::new(),

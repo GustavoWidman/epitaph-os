@@ -148,6 +148,7 @@ fn run(
     // the firmware uses them.
     // SAFETY: they are this thread's alone, and live as long as it does.
     unsafe { CurrentArch::save_user_context(registers) };
+    percpu::this().registers.forget();
     root.activate();
     // SAFETY: the root has the firmware's memory, the registers are saved,
     // and this CPU alone makes a call. Who asks answers for the arguments.

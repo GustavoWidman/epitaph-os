@@ -1105,24 +1105,51 @@ fn kick_idle_cpu(cpus: CpuSet) {
     }
 }
 
+/// How often each CPU still had the registers of the thread that it switched
+/// to.
+#[cfg(feature = "ktest")]
+pub(crate) static KEPT: [AtomicU64; percpu::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; percpu::MAX_CPUS];
+
 /// Parks the user registers of `prev` and loads those of `next`, and
 /// makes the CPU translate `next`'s user addresses. A kernel thread keeps
-/// whatever address space the CPU has. The kernel never touches FPU, SIMD
-/// or TLS registers, so they can change before the stack does.
+/// whatever address space the CPU has. The kernel leaves FPU, SIMD and TLS
+/// registers as it finds them, so they can change before the stack does, and
+/// a thread that comes back after kernel threads alone finds its own there.
+/// Whatever else writes one of them has to call `Held::forget`.
 fn switch_user_state(prev: &Task, next: &Task) {
+    let cpu = percpu::this();
     if let Some(thread) = prev.user() {
         // SAFETY: only this function touches the context of a thread, and its
         // memory is of no other until the thread is gone.
         unsafe { CurrentArch::update_user_context(thread.context()) };
+        thread.parked.leave(cpu.id);
         if thread.trace().disarm() {
             // It puts its breakpoints back on its way to user mode.
             thread.notify();
         }
     }
     if let Some(thread) = next.user() {
-        unsafe { CurrentArch::restore_user_context(thread.context()) };
+        // No task gets the number of another. The one that ran `next` last
+        // wrote where that was before it cleared `on_cpu`.
+        let has_registers = cpu
+            .registers
+            .take(cpu.id, next.id().as_u64(), &thread.parked);
+        if has_registers {
+            #[cfg(debug_assertions)]
+            assert!(
+                // SAFETY: as above.
+                CurrentArch::has_user_context(unsafe { &*thread.context() }),
+                "a thread would go on with registers that are not its own"
+            );
+            #[cfg(feature = "ktest")]
+            KEPT[cpu.id].fetch_add(1, Ordering::Relaxed);
+        } else {
+            // SAFETY: as above.
+            unsafe { CurrentArch::restore_user_context(thread.context()) };
+        }
         thread.activate_address_space();
-        if thread.rseq.switched_in(percpu::this().id as u32) {
+        if thread.rseq.switched_in(cpu.id as u32) {
             thread.notify();
         }
     }

@@ -246,6 +246,14 @@ impl user::User for X86_64 {
         bases::set_gs(context.gs_base);
     }
 
+    #[cfg(debug_assertions)]
+    fn has_user_context(context: &UserContext) -> bool {
+        let spare = &crate::percpu::this().arch.spare;
+        context.registers.is_in_cpu(spare)
+            && bases::fs() == context.tls
+            && bases::gs() == context.gs_base
+    }
+
     fn takes_tls(tls: u64) -> bool {
         tls < USER_END
     }
