@@ -8,6 +8,7 @@ use core::{
     time::Duration,
 };
 
+use lock::Raw;
 use order::store_first;
 use spin::Once;
 
@@ -21,14 +22,6 @@ use crate::{
 
 /// Far longer than any spinlock is held.
 const PATIENCE: Duration = Duration::from_millis(100);
-
-/// Waits until `locked` looks free, and serves TLB shootdowns meanwhile.
-#[cold]
-fn spin_while(locked: &AtomicBool) {
-    while locked.load(Ordering::Relaxed) {
-        relax();
-    }
-}
 
 /// What a CPU does while it waits for another one to let go of a lock.
 pub fn relax() {
@@ -60,7 +53,7 @@ fn came_back() -> ! {
 /// TLB shootdowns other CPUs send it meanwhile, since the holder may be
 /// waiting for exactly that.
 pub struct IrqSpinLock<T> {
-    locked: AtomicBool,
+    raw: Raw,
     value: UnsafeCell<T>,
 }
 
@@ -76,7 +69,7 @@ impl<T: Default> Default for IrqSpinLock<T> {
 impl<T> IrqSpinLock<T> {
     pub const fn new(value: T) -> Self {
         Self {
-            locked: AtomicBool::new(false),
+            raw: Raw::new(),
             value: UnsafeCell::new(value),
         }
     }
@@ -91,7 +84,7 @@ impl<T> IrqSpinLock<T> {
     /// comes after the release that lets go.
     pub fn pass(&self) {
         fence(Ordering::SeqCst);
-        while self.locked.load(Ordering::Acquire) {
+        while self.raw.is_held() {
             relax();
         }
     }
@@ -99,13 +92,7 @@ impl<T> IrqSpinLock<T> {
     #[inline(always)]
     pub fn lock(&self) -> IrqSpinLockGuard<'_, T> {
         let interrupts_enabled = CurrentArch::cpu().disable_interrupts();
-        while self
-            .locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            spin_while(&self.locked);
-        }
+        self.raw.take(relax);
         IrqSpinLockGuard {
             lock: self,
             interrupts_enabled,
@@ -115,19 +102,14 @@ impl<T> IrqSpinLock<T> {
     /// Takes the lock if it is free.
     pub fn try_lock(&self) -> Option<IrqSpinLockGuard<'_, T>> {
         let interrupts_enabled = CurrentArch::cpu().disable_interrupts();
-        match self
-            .locked
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        {
-            Ok(_) => Some(IrqSpinLockGuard {
-                lock: self,
-                interrupts_enabled,
-            }),
-            Err(_) => {
-                CurrentArch::cpu().restore_interrupts(interrupts_enabled);
-                None
-            }
+        if !self.raw.try_take() {
+            CurrentArch::cpu().restore_interrupts(interrupts_enabled);
+            return None;
         }
+        Some(IrqSpinLockGuard {
+            lock: self,
+            interrupts_enabled,
+        })
     }
 
     /// Takes the lock unless its holder keeps it for [`PATIENCE`], for a
@@ -142,19 +124,21 @@ impl<T> IrqSpinLock<T> {
         if !time::runs() {
             return self.try_lock();
         }
+        if let Some(guard) = self.try_lock() {
+            return Some(guard);
+        }
         let deadline = time::now() + patience;
-        loop {
-            if let Some(guard) = self.try_lock() {
-                return Some(guard);
-            }
-            if time::now() >= deadline {
-                return None;
-            }
+        let mut guard = None;
+        while guard.is_none() && time::now() < deadline {
+            self.raw.mark();
             if percpu::ready() {
                 tlb::poll();
             }
             spin_loop();
+            guard = self.try_lock();
         }
+        self.raw.unmark();
+        guard
     }
 }
 
@@ -170,7 +154,8 @@ impl<T> IrqSpinLockGuard<'_, T> {
     pub fn release_then(self, then: impl FnOnce()) {
         let guard = ManuallyDrop::new(self);
         check_masked();
-        guard.lock.locked.store(false, Ordering::Release);
+        // SAFETY: the guard holds the lock.
+        unsafe { guard.lock.raw.free() };
         then();
         CurrentArch::cpu().restore_interrupts(guard.interrupts_enabled);
     }
@@ -194,7 +179,8 @@ impl<T> Drop for IrqSpinLockGuard<'_, T> {
     #[inline(always)]
     fn drop(&mut self) {
         check_masked();
-        self.lock.locked.store(false, Ordering::Release);
+        // SAFETY: the guard holds the lock.
+        unsafe { self.lock.raw.free() };
         CurrentArch::cpu().restore_interrupts(self.interrupts_enabled);
     }
 }
@@ -282,7 +268,7 @@ impl<T: Show> Drop for SignedLockGuard<'_, T> {
 /// Most values have one CPU at a time that wants them, so the parts are made
 /// once CPUs waited for each other a few times.
 pub struct SplitLock<T, P> {
-    locked: AtomicBool,
+    raw: Raw,
     /// How often a CPU found the lock taken, until it was split.
     waits: AtomicU32,
     parts: Once<Box<[Part<P>]>>,
@@ -306,7 +292,7 @@ unsafe impl<T: Send + Sync, P: Send + Sync> Sync for SplitLock<T, P> {}
 impl<T, P: Default> SplitLock<T, P> {
     pub const fn new(value: T) -> Self {
         Self {
-            locked: AtomicBool::new(false),
+            raw: Raw::new(),
             waits: AtomicU32::new(0),
             parts: Once::new(),
             value: UnsafeCell::new(value),
@@ -317,17 +303,9 @@ impl<T, P: Default> SplitLock<T, P> {
     #[inline]
     pub fn lock(&self) -> SplitLockGuard<'_, T, P> {
         let interrupts_enabled = CurrentArch::cpu().disable_interrupts();
-        let mut waited = false;
         // Sequentially consistent, as every step of a CPU that shares the
         // lock: either that sees it taken, or this sees that CPU's part.
-        while self
-            .locked
-            .compare_exchange_weak(false, true, Ordering::SeqCst, Ordering::Relaxed)
-            .is_err()
-        {
-            waited = true;
-            spin_while(&self.locked);
-        }
+        let waited = !self.raw.take_in_order(relax);
         match self.parts.get() {
             Some(parts) => parts.iter().for_each(|part| {
                 while part.held.load(Ordering::SeqCst) {
@@ -366,7 +344,7 @@ impl<T, P: Default> SplitLock<T, P> {
         };
         loop {
             store_first(&part.held, true);
-            if !self.locked.load(Ordering::SeqCst) {
+            if !self.raw.is_held() {
                 return Some(SharedGuard {
                     lock: self,
                     part,
@@ -374,7 +352,9 @@ impl<T, P: Default> SplitLock<T, P> {
                 });
             }
             part.held.store(false, Ordering::Release);
-            spin_while(&self.locked);
+            while self.raw.is_held() {
+                relax();
+            }
         }
     }
 }
@@ -414,7 +394,8 @@ impl<T, P> Drop for SplitLockGuard<'_, T, P> {
     #[inline]
     fn drop(&mut self) {
         check_masked();
-        self.lock.locked.store(false, Ordering::Release);
+        // SAFETY: the guard holds the lock.
+        unsafe { self.lock.raw.free() };
         CurrentArch::cpu().restore_interrupts(self.interrupts_enabled);
     }
 }
@@ -550,7 +531,7 @@ impl<T> Deref for Peek<'_, T> {
 /// touches. The kernel does not preempt a task, so its holder runs on
 /// until it lets go; an interrupt that lands meanwhile returns to it.
 pub struct SpinLock<T> {
-    locked: AtomicBool,
+    raw: Raw,
     value: UnsafeCell<T>,
 }
 
@@ -560,29 +541,20 @@ unsafe impl<T: Send> Sync for SpinLock<T> {}
 impl<T> SpinLock<T> {
     pub const fn new(value: T) -> Self {
         Self {
-            locked: AtomicBool::new(false),
+            raw: Raw::new(),
             value: UnsafeCell::new(value),
         }
     }
 
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
-        while self
-            .locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            spin_while(&self.locked);
-        }
+        self.raw.take(relax);
         SpinLockGuard::new(self)
     }
 
     /// Takes the lock if it is free.
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
         // A guard made for a lock that another holds would free it.
-        self.locked
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-            .then(|| SpinLockGuard::new(self))
+        self.raw.try_take().then(|| SpinLockGuard::new(self))
     }
 }
 
@@ -655,7 +627,8 @@ impl<T> DerefMut for SpinLockGuard<'_, T> {
 
 impl<T> Drop for SpinLockGuard<'_, T> {
     fn drop(&mut self) {
-        self.lock.locked.store(false, Ordering::Release);
+        // SAFETY: the guard holds the lock.
+        unsafe { self.lock.raw.free() };
         #[cfg(debug_assertions)]
         if self.is_counted {
             let count = &percpu::this().spinlocks;

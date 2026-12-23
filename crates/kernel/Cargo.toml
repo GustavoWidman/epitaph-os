@@ -46,6 +46,7 @@ ipc.workspace = true
 keys.workspace = true
 klog.workspace = true
 landlock.workspace = true
+lock.workspace = true
 order.workspace = true
 overlay.workspace = true
 cpio.workspace = true
