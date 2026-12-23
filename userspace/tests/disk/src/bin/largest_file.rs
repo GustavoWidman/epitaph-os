@@ -1,13 +1,16 @@
-//! The largest file that ext4 takes: nothing gets past its end, the filesystem
-//! is whole with a file of that size, and another mount finds the last bytes.
+//! Writes that cross the end of the largest file a filesystem takes: they
+//! write what fits, whichever way they go to the file, and only one that
+//! begins there fails with `EFBIG`. The filesystem is whole after that, and
+//! another mount finds the last bytes.
 //!
 //! The last of 2^32 blocks is in no such file. Linux takes one that has it for
 //! damaged. One may come from a kernel without that limit, so Epitaph reads
 //! and removes it.
 
 use std::fs::{self, File};
+use std::io::{Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::process::Command;
 
 use cases::fail;
@@ -15,6 +18,7 @@ use cases::identity::{expect, must};
 use cases::raw::{call, Sys, EFAULT, EFBIG};
 use cases::turns::is_epitaph;
 use cases::uring::map;
+use disk::device::{Aligned, O_DIRECT};
 
 const IMAGE: &str = "/largest-file.img";
 const ROOT: &str = "/largest-file";
@@ -59,18 +63,63 @@ fn check(file: &File, round: u8, offset: u64, most: u64, what: &str) {
     expect(held == bytes(round, offset, most - offset), true, what);
 }
 
-/// Makes a file that ends at `most`, and returns the round and where its bytes
-/// begin.
-fn reach(most: u64) -> (u8, u64) {
+/// Writes across the end `most` in each way, and returns the last round and
+/// where it began.
+fn cross(most: u64) -> (u8, u64) {
     let mut options = File::options();
     options.read(true).write(true);
     let file = must(options.create_new(true).open(FILE), "create");
-    let (round, start) = (1, most - 10 * PAGE - 1);
-    let wrote = file.write_at(&bytes(round, start, most - start), start);
-    expect(outcome(wrote), Ok(most - start), "a write up to it");
+    let mut round = 0;
+    // Within a page, over a few pages and over more than are looked at at once.
+    for (before, behind) in [(100, 1), (PAGE + 10, 3 * PAGE), (40 * PAGE + 1, 90 * PAGE)] {
+        for is_new in [true, false] {
+            round += 1;
+            if is_new {
+                must(file.set_len(0), "ftruncate");
+            }
+            let what = format!("{before} bytes before {most}, new {is_new}");
+            let data = bytes(round, most - before, before + behind);
+            let wrote = file.write_at(&data, most - before);
+            expect(outcome(wrote), Ok(before), &format!("pwrite {what}"));
+            check(&file, round, most - before, most, &what);
+
+            round += 1;
+            let mut at_position = &file;
+            must(at_position.seek(SeekFrom::Start(most - before)), "lseek");
+            let data = bytes(round, most - before, before + behind);
+            let wrote = at_position.write(&data);
+            expect(outcome(wrote), Ok(before), &format!("write {what}"));
+            expect(must(at_position.stream_position(), "lseek"), most, &what);
+            check(&file, round, most - before, most, &what);
+            expect(outcome(at_position.write(&data)), Err(EFBIG), "write at it");
+        }
+    }
+
+    must(file.set_len(most - 10), "ftruncate");
+    let end = must(File::options().append(true).open(FILE), "open");
+    round += 1;
+    let data = bytes(round, most - 10, 30);
+    expect(outcome((&end).write(&data)), Ok(10), "an append");
+    check(&file, round, most - 10, most, "an append");
+    expect(outcome((&end).write(&data)), Err(EFBIG), "an append at it");
+
+    // One at the end of a shorter file and one over what is there.
+    let direct = options.create_new(false).custom_flags(O_DIRECT);
+    let direct = must(direct.open(FILE), "open for direct writes");
+    let start = most - 4 * PAGE;
+    for len in [0, most] {
+        must(file.set_len(len), "ftruncate");
+        round += 1;
+        let data = Aligned::from(&bytes(round, start, 9 * PAGE));
+        let wrote = direct.write_at(&data, start);
+        expect(outcome(wrote), Ok(4 * PAGE), "a direct write");
+        check(&file, round, start, most, "a direct write");
+    }
+
     for offset in [most, most + 1, most + PAGE] {
         let wrote = file.write_at(&[1], offset);
         expect(outcome(wrote), Err(EFBIG), "a write past it");
+        expect(outcome(file.write_at(&[], offset)), Ok(0), "no bytes");
     }
     let longer = file.set_len(most + 1).map(|()| 0);
     expect(outcome(longer), Err(EFBIG), "ftruncate past it");
@@ -130,7 +179,7 @@ fn main() {
         mount();
         // An extent with the last of 2^32 blocks would end past 32 bits.
         let most = ((1 << 32) - 1) * block;
-        let (round, start) = reach(most);
+        let (round, start) = cross(most);
         run("umount", &[ROOT]);
         run("e2fsck", &["-fn", IMAGE]);
         mount();

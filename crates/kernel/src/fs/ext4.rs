@@ -3321,6 +3321,15 @@ impl Node {
         ext4::FILE_BLOCKS_MAX * self.shared.block_size
     }
 
+    /// How many of `len` bytes, which are more than none, a file has room for
+    /// from `offset` on.
+    fn fitting(&self, offset: u64, len: usize) -> Result<usize, Errno> {
+        match self.max_file().checked_sub(offset) {
+            None | Some(0) => Err(Errno::EFBIG),
+            Some(room) => Ok(len.min(usize::try_from(room).unwrap_or(usize::MAX))),
+        }
+    }
+
     /// The blocks of the file in page `index`.
     fn page_blocks(&self, index: u64) -> Range<u64> {
         let bs = self.shared.block_size;
@@ -4248,10 +4257,8 @@ impl Node {
         if len == 0 {
             return Ok((0, offset));
         }
-        let end = offset
-            .checked_add(len as u64)
-            .filter(|&end| end <= self.max_file())
-            .ok_or(Errno::EFBIG)?;
+        let len = self.fitting(offset, len)?;
+        let end = offset + len as u64;
         self.uninline()?;
         let old_size = self.size();
         let _held = self.hold_stores(old_size..end);
@@ -4968,10 +4975,8 @@ impl Inode for Node {
         if buf.is_empty() {
             return Ok((0, offset));
         }
-        let end = offset
-            .checked_add(buf.len() as u64)
-            .filter(|&end| end <= self.max_file())
-            .ok_or(Errno::EFBIG)?;
+        let buf = &buf[..self.fitting(offset, buf.len())?];
+        let end = offset + buf.len() as u64;
         self.uninline()?;
         let (first, last) = (offset / PAGE, end.div_ceil(PAGE));
         if !offset.is_multiple_of(PAGE)
