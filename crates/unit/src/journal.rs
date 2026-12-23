@@ -236,6 +236,10 @@ pub struct Record<'a> {
     /// the manager's has what the unit adds.
     pub sender: Option<Rc<Fields>>,
     native: Vec<(&'a str, &'a [u8])>,
+    /// What an entry of the manager's own has beside its message.
+    pub details: &'a [(&'static str, String)],
+    /// It is no line for a console that only gets the status of units.
+    pub quiet: bool,
     /// The sender wants the console to have it as well, as with
     /// `StandardOutput=journal+console`.
     pub console: bool,
@@ -247,6 +251,8 @@ impl From<Entry> for Record<'_> {
             entry,
             sender: None,
             native: Vec::new(),
+            details: &[],
+            quiet: false,
             console: false,
         }
     }
@@ -299,6 +305,9 @@ impl Record<'_> {
             if let Some(facility) = entry.facility {
                 emit("SYSLOG_FACILITY", decimal(&mut buf, facility));
             }
+        }
+        for (name, value) in self.details {
+            emit(name, value.as_bytes());
         }
         if !self.native.iter().any(|(name, _)| *name == "PRIORITY") {
             emit("PRIORITY", decimal(&mut buf, entry.priority));
@@ -1135,6 +1144,8 @@ pub fn native(mut rest: &[u8]) -> Option<(Record<'_>, &[u8])> {
             entry,
             sender: None,
             native,
+            details: &[],
+            quiet: false,
             console: false,
         },
         rest,

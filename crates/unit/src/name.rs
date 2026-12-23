@@ -97,6 +97,11 @@ impl Name {
             .expect("checked when parsed")
     }
 
+    /// Whether it names a unit that is there for as long as the system is.
+    pub fn is_perpetual(&self) -> bool {
+        matches!(self.as_str(), "-.slice" | "system.slice" | "-.mount")
+    }
+
     /// The name without its type suffix.
     pub fn stem(&self) -> &str {
         self.0.rsplit_once('.').map_or("", |(stem, _)| stem)

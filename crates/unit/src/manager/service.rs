@@ -143,6 +143,22 @@ pub(super) struct ServiceState {
 const MOST_COMPLAINTS: u8 = 10;
 
 /// The commands of a phase.
+impl Phase {
+    /// The setting that has the commands of the phase.
+    fn setting(self) -> &'static str {
+        match self {
+            Phase::Condition => "ExecCondition",
+            Phase::StartPre => "ExecStartPre",
+            Phase::Start => "ExecStart",
+            Phase::StartPost => "ExecStartPost",
+            Phase::Reload => "ExecReload",
+            Phase::Stop => "ExecStop",
+            Phase::StopPost => "ExecStopPost",
+            _ => "n/a",
+        }
+    }
+}
+
 pub(super) fn commands_of(service: &Service, phase: Phase) -> &[Command] {
     match phase {
         Phase::Condition => &service.condition,
@@ -954,18 +970,10 @@ impl<F: Files> Manager<F> {
         let connection = state.connection.take();
         let phase = if failed { Phase::Failed } else { Phase::Dead };
         let outcome = state.outcome;
-        let exit = state.main_exit;
         if let Some(connection) = connection {
             self.actions.push(Action::CloseConnection(connection));
         }
-        if failed {
-            let cause = match exit {
-                Some(exit) if outcome != Outcome::Timeout => format!(" ({exit})"),
-                _ => String::new(),
-            };
-            let text = format!("failed with result '{}'{cause}", outcome.as_str());
-            self.log_unit(unit, 4, text);
-        }
+        self.log_end(unit, outcome.as_str());
         let service = self.service(unit);
         let exec = service.exec.clone();
         let keeps_descriptors = service.fd_store_preserve || service.fd_store_max == 0;
@@ -1193,10 +1201,8 @@ impl<F: Files> Manager<F> {
             outcome if ignored && outcome != Outcome::Success => Outcome::Success,
             outcome => outcome,
         };
-        if outcome != Outcome::Success || exit != Exit::SUCCESS {
-            let priority = if outcome == Outcome::Success { 6 } else { 5 };
-            self.log_unit(unit, priority, format!("main process exited, {exit}"));
-        }
+        let good = outcome == Outcome::Success;
+        self.log_exit(unit, "Main process", "ExecStart", exit, good);
         let phase = self.service_state(unit).phase;
         // The programs of a oneshot service run one after another.
         let next = (kind == Type::Oneshot && phase == Phase::Start && outcome == Outcome::Success)
@@ -1282,9 +1288,17 @@ impl<F: Files> Manager<F> {
             // A process of a phase that is over.
             None => Outcome::Success,
         };
+        let process = match phase {
+            Phase::Condition => "Condition check process",
+            _ => "Control process",
+        };
+        let good = matches!(outcome, Outcome::Success | Outcome::Condition);
+        self.log_exit(unit, process, phase.setting(), exit, good);
+        if phase == Phase::Condition {
+            self.units[unit].conditions = Some(outcome != Outcome::Condition);
+        }
         if outcome != Outcome::Success {
-            let priority = if outcome == Outcome::Condition { 6 } else { 5 };
-            self.log_unit(unit, priority, format!("control process exited, {exit}"));
+            // Its phase says below what follows.
         } else if let (Some(next), true) = (next, phase != Phase::Start) {
             self.service_state_mut(unit).command += 1;
             self.run_control(unit, next);
@@ -1593,7 +1607,8 @@ impl<F: Files> Manager<F> {
     }
 
     fn watchdog_failed(&mut self, unit: UnitId) {
-        self.log_unit(unit, 3, "its watchdog was not fed in time");
+        let limit = format_span(self.service_state(unit).watchdog);
+        self.log_unit(unit, 3, format!("Watchdog timeout (limit {limit})!"));
         self.service_state_mut(unit).watchdog_deadline = None;
         self.enter_signal(unit, Phase::StopWatchdog, Outcome::Watchdog);
     }
@@ -1614,7 +1629,8 @@ impl<F: Files> Manager<F> {
             return;
         }
         if due(state.runtime_deadline) {
-            self.log_unit(unit, 4, "ran longer than RuntimeMaxSec=");
+            let text = "Service reached runtime time limit. Stopping.";
+            self.log_unit(unit, 4, text);
             self.service_state_mut(unit).runtime_deadline = None;
             self.enter_stop(unit, Outcome::Timeout);
             return;
@@ -1627,19 +1643,17 @@ impl<F: Files> Manager<F> {
         let phase = state.phase;
         let sigkill = self.service(unit).kill.send_sigkill;
         self.service_state_mut(unit).deadline = None;
-        let late = |what: &str| format!("{what} took too long");
+        let name = self.service_state(unit).sub_state();
+        let late = |then: &str| format!("State '{name}' timed out. {then}");
         match phase {
-            Phase::Condition | Phase::StartPre | Phase::Start => {
-                let allowed = format_span(self.service(unit).start_timeout());
-                self.log_unit(unit, 4, format!("starting took longer than {allowed}"));
-                self.enter_signal(unit, Phase::StopSigterm, Outcome::Timeout);
-            }
-            Phase::StartPost => {
-                self.log_unit(unit, 4, late("ExecStartPost="));
+            Phase::Condition | Phase::StartPre | Phase::Start | Phase::StartPost => {
+                let text = format!("{name} operation timed out. Terminating.");
+                self.log_unit(unit, 4, text);
                 self.enter_signal(unit, Phase::StopSigterm, Outcome::Timeout);
             }
             Phase::Reload | Phase::ReloadSignal | Phase::ReloadNotify => {
-                self.log_unit(unit, 4, late("reloading"));
+                let text = "Reload operation timed out. Killing reload process.";
+                self.log_unit(unit, 4, text);
                 let state = self.service_state_mut(unit);
                 state.reload_failed = true;
                 if let Some(pid) = state.control.take() {
@@ -1648,33 +1662,42 @@ impl<F: Files> Manager<F> {
                 self.enter_running(unit, Outcome::Success);
             }
             Phase::Cleaning => {
-                self.log_unit(unit, 4, late("removing its directories"));
+                self.log_unit(unit, 4, "Cleaning timed out. killing.");
                 self.service_state_mut(unit).clean_outcome = Outcome::Timeout;
                 self.abort_cleaning(unit);
             }
             Phase::Stop => {
-                self.log_unit(unit, 4, late("ExecStop="));
+                self.log_unit(unit, 4, "Stopping timed out. Terminating.");
                 self.enter_signal(unit, Phase::StopSigterm, Outcome::Timeout);
             }
             Phase::StopWatchdog | Phase::StopSigterm if sigkill => {
-                let kill = "stopping took too long, killing what is left";
-                self.log_unit(unit, 4, kill);
+                self.log_unit(unit, 4, late("Killing."));
                 self.enter_signal(unit, Phase::StopSigkill, Outcome::Timeout);
             }
             Phase::StopWatchdog | Phase::StopSigterm | Phase::StopSigkill => {
-                self.log_unit(unit, 4, "processes of it do not end");
+                let text = match phase {
+                    Phase::StopSigkill => "Processes still around after SIGKILL. Ignoring.".into(),
+                    _ => late("Skipping SIGKILL."),
+                };
+                self.log_unit(unit, 4, text);
                 self.enter_stop_post(unit, Outcome::Timeout);
             }
             Phase::StopPost => {
-                self.log_unit(unit, 4, late("ExecStopPost="));
+                self.log_unit(unit, 4, late("Terminating."));
                 self.enter_signal(unit, Phase::FinalSigterm, Outcome::Timeout);
             }
             Phase::FinalSigterm if sigkill => {
-                self.log_unit(unit, 4, "killing what is left");
+                self.log_unit(unit, 4, late("Killing."));
                 self.enter_signal(unit, Phase::FinalSigkill, Outcome::Timeout);
             }
             Phase::FinalSigterm | Phase::FinalSigkill => {
-                self.log_unit(unit, 4, "processes of it do not end, giving up on them");
+                let text = match phase {
+                    Phase::FinalSigkill => {
+                        "Processes still around after final SIGKILL. Entering failed mode.".into()
+                    }
+                    _ => late("Skipping SIGKILL. Entering failed mode."),
+                };
+                self.log_unit(unit, 4, text);
                 // Whom SIGKILL was kept from may well go on running.
                 self.enter_dead(unit, Outcome::Timeout, phase == Phase::FinalSigkill);
             }
@@ -1687,11 +1710,7 @@ impl<F: Files> Manager<F> {
                     state.restarts += 1;
                     state.restart_queued = true;
                     let count = state.restarts;
-                    self.log_unit(
-                        unit,
-                        5,
-                        format!("restarting, restart counter is at {count}"),
-                    );
+                    self.log_restart(unit, count);
                     if !self.enqueue(unit, Request::Restart, JobMode::Replace) {
                         self.service_state_mut(unit).restart_due = false;
                         self.enter_dead(unit, Outcome::Resources, false);

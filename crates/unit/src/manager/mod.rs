@@ -14,6 +14,7 @@ mod environment;
 mod freeze;
 mod job;
 mod kill;
+mod lines;
 mod mount;
 mod query;
 mod refusal;
@@ -46,6 +47,7 @@ pub use self::clean::Resource;
 use self::job::{Job, JobState};
 pub use self::job::{JobId, JobKind, JobResult, Request};
 pub use self::kill::{KillRequest, KillWhom};
+pub use self::lines::{show_status, Line};
 use self::mount::MountState;
 pub use self::query::{JobInfo, UnitInfo};
 pub use self::refusal::Refusal;
@@ -286,7 +288,8 @@ pub enum Action {
         value: i32,
         request: KillRequest,
     },
-    /// Answered by [`Event::Checked`]. Whoever checks logs what does not hold.
+    /// Answered by [`Event::Checked`]. Whoever checks logs what assertion does
+    /// not hold.
     Check {
         unit: UnitId,
         conditions: Vec<Condition>,
@@ -383,11 +386,7 @@ pub enum Action {
     ForgetDescriptors {
         name: Name,
     },
-    Log {
-        unit: Option<Name>,
-        priority: u8,
-        text: String,
-    },
+    Log(Line),
     /// What a client asked for `name` cannot be done.
     Refused {
         client: u64,
@@ -636,7 +635,8 @@ pub enum Event {
     },
     Checked {
         unit: UnitId,
-        conditions: bool,
+        /// The condition that does not hold, if there is one.
+        unmet: Option<Box<Condition>>,
         asserts: bool,
     },
     Notified {
@@ -803,6 +803,8 @@ struct Entry {
     checking: bool,
     /// How its conditions came out, if they were checked.
     conditions: Option<bool>,
+    /// The one that kept it from starting.
+    unmet: Option<Box<Condition>>,
     /// The 128-bit ID of its current or last run.
     invocation: String,
     /// The fields that it adds to its journal entries in this run.
@@ -832,6 +834,7 @@ impl Entry {
             doubt_at: None,
             checking: false,
             conditions: None,
+            unmet: None,
             invocation: String::new(),
             log_fields: Vec::new(),
             refused: Vec::new(),
@@ -951,7 +954,18 @@ impl<F: Files> Manager<F> {
         self.clock = clock;
         let gone = |unit| self.units.get(unit).is_none() || self.retired.contains(&unit);
         match event {
-            event if !event.unit().is_some_and(gone) => self.on_event(event),
+            event if !event.unit().is_some_and(gone) => {
+                let ran = match event {
+                    Event::Spawned { unit, .. }
+                    | Event::Signalled { unit, any: true }
+                    | Event::Device { unit, .. } => Some(unit),
+                    _ => None,
+                };
+                self.on_event(event);
+                if let Some(unit) = ran {
+                    self.announce_job(unit);
+                }
+            }
             // The unit it is about is gone, but somebody waits for an answer.
             Event::Adopted {
                 client: Some(client),
@@ -1216,9 +1230,9 @@ impl<F: Files> Manager<F> {
             Event::Signalled { .. } => {}
             Event::Checked {
                 unit,
-                conditions,
+                unmet,
                 asserts,
-            } => self.checked(unit, conditions, asserts),
+            } => self.checked(unit, unmet, asserts),
             Event::Vanished { unit, pid } => self.service_vanished(unit, pid),
             Event::Notified { unit, pid, message } => self.service_notified(unit, pid, &message),
             Event::Listening { unit, result } => self.socket_listening(unit, result),
@@ -1593,19 +1607,6 @@ impl<F: Files> Manager<F> {
         self.units[unit].unit.name.clone()
     }
 
-    fn log(&mut self, unit: Option<Name>, priority: u8, text: impl Into<String>) {
-        self.actions.push(Action::Log {
-            unit,
-            priority,
-            text: text.into(),
-        });
-    }
-
-    fn log_unit(&mut self, unit: UnitId, priority: u8, text: impl Into<String>) {
-        let name = self.name(unit);
-        self.log(Some(name), priority, text);
-    }
-
     // States.
 
     fn active(&self, unit: UnitId) -> Active {
@@ -1655,6 +1656,19 @@ impl<F: Files> Manager<F> {
         self.changed(unit, before, true);
     }
 
+    /// How the last run of a unit ended, for those whose end is nothing but
+    /// their change of state.
+    fn result(&self, unit: UnitId) -> Option<&'static str> {
+        Some(match &self.units[unit].state {
+            State::Scope(scope) => scope.outcome.as_str(),
+            State::Socket(socket) => socket.result(),
+            State::Mount(mount) => mount.outcome.as_str(),
+            State::Timer(_) => self.timer_result(unit),
+            State::Path(path) => path.failed.unwrap_or("success"),
+            State::Service(_) | State::Plain { .. } | State::Device { .. } => return None,
+        })
+    }
+
     /// Follows up on a unit's state having changed from `before`: ends or
     /// fails its job, and lets the change spread to the units tied to it.
     /// `reloaded` says whether a reload that ended went well.
@@ -1662,6 +1676,11 @@ impl<F: Files> Manager<F> {
         self.unit_changed(unit);
         self.suspect(unit);
         let after = self.active(unit);
+        if after.is_down() && (!before.is_down() || after == Active::Failed) && before != after {
+            if let Some(result) = self.result(unit) {
+                self.log_end(unit, result);
+            }
+        }
         if before != after
             && (after.is_down() || after.is_up())
             && self.units[unit].unit.can_set_managed_oom()
@@ -1801,7 +1820,7 @@ impl<F: Files> Manager<F> {
         self.log_unit(
             unit,
             5,
-            format!("triggering {}= dependencies", dep.as_str()),
+            format!("Triggering {}= dependencies.", dep.as_str()),
         );
         for other in others {
             self.enqueue(other, Request::Start, mode);
@@ -1959,6 +1978,7 @@ impl<F: Files> Manager<F> {
         } = &self.units[unit].unit;
         if conditions.is_empty() && asserts.is_empty() {
             self.units[unit].conditions = Some(true);
+            self.units[unit].unmet = None;
             return self.start_body(unit);
         }
         let action = Action::Check {
@@ -1972,7 +1992,7 @@ impl<F: Files> Manager<F> {
     }
 
     fn start_limited(&mut self, unit: UnitId) {
-        self.log_unit(unit, 3, "started too often, refusing to start");
+        self.log_unit(unit, 4, "Start request repeated too quickly.");
         let before = self.active(unit);
         self.units[unit].limited = true;
         match &mut self.units[unit].state {
@@ -1981,7 +2001,7 @@ impl<F: Files> Manager<F> {
             State::Socket(_) => self.socket_limited(unit),
             State::Mount(_) => self.mount_limited(unit),
             State::Timer(timer) => timer.fail(),
-            State::Path(path) => path.fail(),
+            State::Path(path) => path.fail("start-limit-hit"),
             State::Plain { .. } | State::Device { .. } => {}
         }
         if before != self.active(unit) {
@@ -2002,10 +2022,12 @@ impl<F: Files> Manager<F> {
         }
     }
 
-    fn checked(&mut self, unit: UnitId, conditions: bool, asserts: bool) {
+    fn checked(&mut self, unit: UnitId, unmet: Option<Box<Condition>>, asserts: bool) {
         self.units[unit].checking = false;
         self.unit_changed(unit);
+        let conditions = unmet.is_none();
         self.units[unit].conditions = Some(conditions);
+        self.units[unit].unmet = unmet;
         let Some(job) = self.units[unit].job else {
             return;
         };
