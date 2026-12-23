@@ -325,6 +325,17 @@ impl<F: Files> Manager<F> {
         }
     }
 
+    /// Starts a unit that did not come up at the first try. The job that
+    /// started it is still there if it was to wait for that, and runs again.
+    pub(super) fn start_again(&mut self, unit: UnitId) -> bool {
+        let queued = self.enqueue(unit, Request::Start, JobMode::Replace);
+        if let Some(id) = self.units[unit].job.filter(|_| queued) {
+            self.jobs.get_mut(&id).expect("installed").state = JobState::Waiting;
+            self.queue.push_back(id);
+        }
+        queued
+    }
+
     /// Jobs get numbers when planned, even those later dropped or merged.
     /// Zero means no job in the unit's Job property.
     pub(super) fn next_job_id(&mut self) -> JobId {

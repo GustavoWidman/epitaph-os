@@ -84,6 +84,7 @@ pub(super) fn process_setting<'a>(
                 "on-watchdog",
             ],
         )?,
+        "RestartMode" if kind == Kind::Service => choice(value, &["normal", "direct", "debug"])?,
         "RestartUSec" if kind == Kind::Service => {
             let U64(delay) = value else {
                 return Err(invalid());

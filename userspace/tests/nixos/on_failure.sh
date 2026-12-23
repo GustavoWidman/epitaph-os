@@ -9,7 +9,7 @@ fail() {
     echo "$*"
     exit 1
 }
-modes='normal'
+modes='normal direct'
 trap 'for mode in $modes; do
         for end in bad good; do
             systemctl stop $end-$mode.service || true
@@ -52,3 +52,6 @@ expect() {
 }
 expect bad-normal 4 0
 expect good-normal 1 3
+# A direct restart neither fails nor ends, so only the limit is told of.
+expect bad-direct 1 0
+expect good-direct 1 0

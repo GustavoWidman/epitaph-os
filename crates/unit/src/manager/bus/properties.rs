@@ -969,8 +969,7 @@ const SERVICE: Table<Service, ServiceState> = &[
     row("BusName", "s", |it, _| optional(it.bus_name.as_deref())),
     row("Type", "s", |it, _| string(it.kind.as_str())),
     row("Restart", "s", |it, _| string(it.restart.as_str())),
-    // Any other mode is a setting that is not applied.
-    row("RestartMode", "s", |_, _| string("normal")),
+    row("RestartMode", "s", |it, _| string(it.restart_mode.as_str())),
     row("RestartSteps", "u", |it, _| U32(it.restart_steps)),
     row(
         "RestartMaxDelayUSec",
