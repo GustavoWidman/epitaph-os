@@ -14,6 +14,9 @@ const MAX_DEPTH: u16 = 5;
 pub(crate) const INIT_MAX_LEN: u32 = 32768;
 /// Logical blocks are 32-bit.
 pub(crate) const LOGICAL_LIMIT: u64 = 1 << 32;
+/// How many blocks a file may have. One with the last logical block too would
+/// have an extent whose end does not fit 32 bits, which Linux takes for damage.
+pub const FILE_BLOCKS_MAX: u64 = LOGICAL_LIMIT - 1;
 /// `i_block` words of a block map: twelve direct blocks, then the single,
 /// double and triple indirect ones.
 const DIRECT_BLOCKS: usize = 12;

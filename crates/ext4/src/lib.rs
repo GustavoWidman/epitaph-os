@@ -47,7 +47,7 @@ mod xattr;
 
 use core::fmt;
 
-pub use data::Mapping;
+pub use data::{Mapping, FILE_BLOCKS_MAX};
 pub use dir::{DirEntry, Entry};
 pub use inode::{Inode, Time, CHANGEABLE_FLAGS, VISIBLE_FLAGS};
 pub use write::{

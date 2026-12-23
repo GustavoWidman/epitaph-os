@@ -4,9 +4,12 @@
 
 mod rw;
 
-use ext4::{Error, Filesystem, NewNode, NodeKind, Rename, Xattr, XattrSet, CHANGEABLE_FLAGS};
+use ext4::{
+    Error, Filesystem, NewNode, NodeKind, Rename, Xattr, XattrSet, CHANGEABLE_FLAGS,
+    FILE_BLOCKS_MAX,
+};
 use rw::churn::{churn, churn_dirs};
-use rw::{ext4_image, Mem, Rig};
+use rw::{assert_clean, at, debugfs_script, ext4_image, Mem, Rig};
 
 const ROOT: u32 = 2;
 const MIB: u64 = 1 << 20;
@@ -1054,4 +1057,46 @@ fn scattered_ranges_go_in_one_pass() {
     assert_eq!(maps[0], maps[1]);
     rig.check_live();
     rig.finish();
+}
+
+/// No file gets the last of 2^32 blocks, but one may have it that a kernel
+/// wrote which allowed that. It can be read, cut and removed.
+#[test]
+fn a_file_with_the_last_block_can_be_read_and_removed() {
+    let bs = 4096;
+    let most = FILE_BLOCKS_MAX * bs;
+    for cut in [None, Some(most), Some(100)] {
+        let data = [7; 4096];
+        // Moves the one extent of the file to the end.
+        let script = "write {dir}/data far\n\
+                      set_inode_field far block[3] 0xffffffff\n\
+                      set_inode_field far size 17592186044416\n";
+        let image = debugfs_script(&ext4_image(8 * MIB, &[]), script, &[("data", &data)]);
+        let dev = Mem::new(image);
+        let mut fs = Filesystem::mount(dev.clone(), at(1_700_000_100)).unwrap();
+        let free = fs.stats().free_blocks;
+        let ino = fs
+            .lookup(&fs.inode(ROOT).unwrap(), b"far")
+            .unwrap()
+            .unwrap()
+            .ino;
+        let inode = fs.inode(ino).unwrap();
+        assert_eq!(inode.size, most + bs);
+        let mut held = [0; 4096];
+        assert_eq!(fs.read(&inode, most, &mut held), Ok(4096));
+        assert_eq!(held, data);
+        assert_eq!(fs.read(&inode, most - bs, &mut held), Ok(4096));
+        assert_eq!(held, [0; 4096]);
+        let now = at(1_700_000_200);
+        let more = fs.fallocate(ino, most - bs, 2 * bs, true, now);
+        assert_eq!(more.map(drop), Err(Error::FileTooBig));
+        if let Some(size) = cut {
+            assert_eq!(fs.truncate(ino, size, now).unwrap().size, size);
+        }
+        fs.unlink(ROOT, b"far", now).unwrap();
+        fs.release(ino, now).unwrap();
+        assert_eq!(fs.stats().free_blocks, free + 1);
+        fs.unmount().unwrap();
+        assert_clean(&dev.bytes());
+    }
 }

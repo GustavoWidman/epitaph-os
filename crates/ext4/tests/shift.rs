@@ -3,7 +3,7 @@
 
 mod rw;
 
-use ext4::{Error, NodeKind};
+use ext4::{Error, NodeKind, FILE_BLOCKS_MAX};
 use rw::churn::Rng;
 use rw::cut::cut_everywhere;
 use rw::{ext4_image, pattern, Node, Rig};
@@ -67,7 +67,7 @@ fn refuses_what_linux_does() {
         let got = rig.insert_range(ino, offset, len);
         assert_eq!(got, Err(Error::Invalid), "{offset} {len}");
     }
-    let most = BLOCK << 32;
+    let most = BLOCK * FILE_BLOCKS_MAX;
     let got = rig.insert_range(ino, 0, most - 9 * BLOCK);
     assert_eq!(got, Err(Error::FileTooBig));
     let now = rig.now();
