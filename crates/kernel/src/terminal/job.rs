@@ -69,16 +69,9 @@ pub fn inherit(parent: &Process, child: &Process, publish: impl FnOnce()) {
 /// `setsid`: makes `process` the leader of a session of its own, which has
 /// no controlling terminal. `EPERM` if it leads a group.
 pub fn start_session(process: &Arc<Process>) -> Result<(), Errno> {
-    let pid = process.pid();
     let old = {
         let _relations = RELATIONS.lock();
-        if process::group_exists(pid, None) {
-            return Err(Errno::EPERM);
-        }
-        process.set_group(Group {
-            pgid: pid,
-            sid: pid,
-        });
+        process::group::lead(process)?;
         core::mem::take(&mut *process.controlling.lock())
     };
     drop(old);

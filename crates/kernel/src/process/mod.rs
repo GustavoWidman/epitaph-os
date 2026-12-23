@@ -22,6 +22,7 @@ pub mod cputime;
 mod cred;
 mod exec;
 mod exit;
+pub(crate) mod group;
 pub(crate) mod init;
 mod limits;
 pub(crate) mod membership;
@@ -67,6 +68,7 @@ pub use self::cred::{
 };
 pub use self::exec::{execve, set_translator, shares_fs, Named};
 pub use self::exit::{exit_group, exit_thread};
+pub use self::group::Group;
 pub use self::init::start_init;
 use self::limits::Limits;
 pub use self::limits::{
@@ -386,24 +388,16 @@ pub fn count() -> usize {
         .count()
 }
 
-/// Whether a live process is in group `pgid`, within session `sid` if
-/// given.
-pub fn group_exists(pgid: Pid, sid: Option<Pid>) -> bool {
-    let mut exists = false;
-    for_each(|process| {
-        let group = process.group();
-        exists |= group.pgid == pgid && sid.is_none_or(|sid| group.sid == sid);
-    });
-    exists
-}
-
 /// Forgets a reaped process: its pid no longer names anything, and its
 /// user has one thread less.
 pub(crate) fn release(process: &Process) {
     let reaped = process.reaped.load(Ordering::Relaxed);
     assert!(!reaped, "process {} was reaped twice", process.pid);
-    process.give_up_numbers();
-    PROCESSES.lock().remove(&process.pid);
+    {
+        let mut processes = PROCESSES.lock();
+        process.give_up_numbers();
+        processes.remove(&process.pid);
+    }
     process.leave_group();
     // Signals sent to the whole process stay charged until it is reaped.
     let pending = process.pending.lock().close();
@@ -449,13 +443,6 @@ impl fmt::Display for ExitStatus {
             ExitStatus::Killed { signal, .. } => write!(f, "{}", 128 + signal.0),
         }
     }
-}
-
-/// The session and process group a process belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Group {
-    pub pgid: Pid,
-    pub sid: Pid,
 }
 
 /// Where a process is in its life. Every thread acts on it on its way back
@@ -879,22 +866,6 @@ impl Process {
             .children
             .iter()
             .any(|candidate| core::ptr::eq(&**candidate, child))
-    }
-
-    pub fn group(&self) -> Group {
-        *self.group.lock()
-    }
-
-    pub fn set_group(&self, group: Group) {
-        let mut current = self.group.lock();
-        let old = core::mem::replace(&mut *current, group);
-        if self.holds_numbers.load(Ordering::Relaxed) {
-            let ns = self.pid_ns();
-            ns.hold(group.pgid);
-            ns.hold(group.sid);
-            ns.let_go(old.pgid);
-            ns.let_go(old.sid);
-        }
     }
 
     /// The ABI the process's image speaks, which `execve` sets.
