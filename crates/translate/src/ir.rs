@@ -149,7 +149,7 @@ pub(super) fn polynomial(castagnoli: bool) -> u32 {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Step {
     pub(super) op: Op,
     pub(super) args: [Value; 2],
@@ -192,7 +192,7 @@ pub(crate) use forms::*;
 
 /// Optional instruction selections. The decoder fills these alongside
 /// the portable steps, which define dependencies on every host.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Forms {
     pub arm: Option<ArmForm>,
     pub stack: Option<Stack>,
@@ -208,7 +208,7 @@ pub(super) struct Forms {
     pub wide: Option<(crate::simd::Vector, bool)>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Instruction {
     /// Host arithmetic reads FPCR and contributes exceptions to FPSR.
     pub arm_fp: bool,

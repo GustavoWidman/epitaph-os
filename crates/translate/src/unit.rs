@@ -7,8 +7,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 mod incoming;
 mod relocate;
+pub(crate) mod replay;
 
 pub use incoming::Incoming;
+pub(crate) use replay::Replay;
 
 pub(crate) const THRESHOLD: u64 = 32;
 
@@ -90,12 +92,20 @@ pub(crate) enum Fixup {
     Token(usize),
 }
 
+#[derive(Clone)]
 pub(super) struct Node {
+    /// Empty in the second copy of a node.
     pub source: Vec<u8>,
     pub pc: u64,
     pub instructions: Vec<Instruction>,
     pub exit: Exit,
     pub targets: Vec<u64>,
+    /// The registers and flags that something reads from here on.
+    pub inputs: u128,
+    /// How to calculate the flags on entry, if they are not ready.
+    pub arrives: Option<Replay>,
+    /// The same for the flags that the node leaves behind.
+    pub leaves: Option<Replay>,
 }
 
 impl Node {
@@ -243,6 +253,9 @@ fn graph<B: AsRef<[u8]>>(
             instructions,
             exit,
             targets,
+            inputs: ir::ALL,
+            arrives: None,
+            leaves: None,
         });
     }
     // A poll can expose all registers to a handler before the next node.
@@ -252,7 +265,7 @@ fn graph<B: AsRef<[u8]>>(
     if features.signal.is_some() {
         exposed.extend(nodes.iter().flat_map(Node::back_edges));
     }
-    let mut inputs = vec![0; nodes.len()];
+    let mut inputs: Vec<u128> = vec![0; nodes.len()];
     let mut outputs = vec![0; nodes.len()];
     let pcs: Vec<_> = nodes.iter().map(|n| n.pc).collect();
     loop {
@@ -284,7 +297,13 @@ fn graph<B: AsRef<[u8]>>(
             break;
         }
     }
-    for (node, live) in nodes.iter_mut().zip(outputs) {
+    for ((node, live), input) in nodes.iter_mut().zip(outputs).zip(inputs) {
+        // A handler can read what the node itself does not.
+        node.inputs = if exposed.contains(&node.pc) {
+            ir::ALL
+        } else {
+            input
+        };
         ir::liveness(&mut node.instructions, live, true);
         if guest == Arch::X86 {
             float_branch(&mut node.instructions, live);
@@ -387,10 +406,14 @@ pub fn tiered_unit<B: AsRef<[u8]>>(
             }
         }
     }
+    if native && !features.checked {
+        replay::defer(&mut nodes);
+    }
     let remaining = matches!(tier, Tier::Cold).then(|| Box::new(AtomicU64::new(THRESHOLD)));
     let mut unit = emit::unit(guest, host, features, base, &nodes, remaining);
     if features.relocatable || features.checked {
-        unit.sources = nodes.into_iter().map(|n| (n.pc, n.source)).collect();
+        let originals = nodes.into_iter().filter(|n| !n.source.is_empty());
+        unit.sources = originals.map(|n| (n.pc, n.source)).collect();
     }
     Ok(unit)
 }

@@ -12,6 +12,9 @@ fn main() {
                 &[]
             };
             run(&format!("/bin/signals-{arch}"), args);
+            if arch == "x86_64" {
+                run("/bin/loops-x86_64", args);
+            }
         }
         let fault = |name: &str, signo: i32, message: &str| {
             let result = Command::new(format!("/bin/{name}-{FOREIGN}"))

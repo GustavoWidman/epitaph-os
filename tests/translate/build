@@ -36,6 +36,10 @@ for arch in aarch64 x86_64; do
     "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 "$@" -c atomic.c -o "$out/atomic-$arch.o"
     "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 "$@" -c threads.c -o "$out/threads-$arch.o"
     "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 "$@" -c code.c -o "$out/code-$arch.o"
+    if [ "$arch" = x86_64 ]; then
+        "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c loops.c -o "$out/loops-$arch.o"
+        names="$names loops"
+    fi
     faults="fault illegal"
     if [ "$arch" = x86_64 ]; then faults="$faults divide alignment"; fi
     for fault in $faults; do

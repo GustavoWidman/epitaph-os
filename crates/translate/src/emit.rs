@@ -13,7 +13,10 @@ pub(super) use arm::addresses;
 pub(super) use x86::arm_condition;
 
 use crate::ir::{Arithmetic, Instruction, Op, Value};
-use crate::{unit::Node, Arch, Block, Exit, Features, FlagSource, Link, Site, Unit, PC, VECTOR};
+use crate::{
+    unit::{replay, Node, Replay},
+    Arch, Block, Exit, Features, FlagSource, Link, Site, Unit, PC, VECTOR,
+};
 use alloc::{vec, vec::Vec};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,6 +44,10 @@ fn scalar_load(i: &Instruction) -> Option<(usize, u8)> {
     let last = !i.steps[t + 1..].iter().any(|s| s.live);
     (vector && high == slot + 1 && load && last && i.arithmetic.is_none()).then_some((t, slot))
 }
+
+/// A jump to another node or out of the unit, by its offset, the address that
+/// it leads to and the flags that are not ready there.
+type Edge = (usize, u64, Option<Replay>);
 
 #[derive(Default)]
 struct Relocations {
@@ -137,7 +144,7 @@ trait Machine {
         _nodes: &[Node],
         _features: Features,
         _sites: &mut Vec<Site>,
-        _branches: &mut Vec<(usize, u64)>,
+        _branches: &mut Vec<Edge>,
     ) {
     }
     fn guarded_prefix(
@@ -161,7 +168,11 @@ trait Machine {
     fn jump_target(&mut self, from: Place);
     fn indirect(&mut self, signal: Option<u16>);
     fn poll(&mut self, offset: u16) -> usize;
-    fn internal_polls(&mut self, _exits: &mut Vec<(usize, u64)>) {}
+    /// Makes the flags ready that a node has left out.
+    fn replay(&mut self, _: Replay) {
+        unreachable!()
+    }
+    fn internal_polls(&mut self, _exits: &mut Vec<Edge>) {}
     /// A combined lookup and call leaves a continuation branch to link.
     /// A miss falls through with the guest PC published.
     fn indirect_call(&mut self, next: u64) -> usize;
@@ -521,16 +532,20 @@ fn graph<M: Machine>(
     };
     let apart = crate::unit::apart(features, nodes);
     // Only an edge inside the unit can fall through to the next node.
-    let falls =
-        |index: usize, pc| nodes.get(index + 1).is_some_and(|n| n.pc == pc) && !apart.contains(&pc);
+    let falls = |index: usize, pc| {
+        let next = nodes.get(index + 1);
+        next.is_some_and(|n| n.pc == pc && fits(nodes[index].leaves, n)) && !apart.contains(&pc)
+    };
     #[cfg(feature = "profile")]
     let mut layout = profile::Layout::default();
     for (index, node) in nodes.iter().enumerate() {
         #[cfg(feature = "profile")]
         layout.nodes.push((sites.len(), m.code().len()));
-        labels.push((node.pc, m.code().len()));
+        labels.push((node, m.code().len()));
+        let first = sites.len();
+        let leaves = node.leaves;
         if let Some(offset) = poll(node.pc) {
-            notifications.push((m.poll(offset), node.pc));
+            notifications.push((m.poll(offset), node.pc, node.arrives));
         }
         if features.signal.is_none()
             && !features.checked
@@ -539,7 +554,7 @@ fn graph<M: Machine>(
         {
             let next = node.targets[0];
             if !falls(index, next) {
-                branches.push((m.jump(false), next));
+                branches.push((m.jump(false), next, None));
             }
             continue;
         }
@@ -568,6 +583,14 @@ fn graph<M: Machine>(
             instructions = &instructions[count..];
         }
         body(&mut m, features, instructions, &mut sites, Some(node.exit));
+        if let Some(recipe) = node.arrives {
+            let end = replay::end(node, recipe).unwrap();
+            for site in &mut sites[first..] {
+                if (node.pc..=end).contains(&site.pc) {
+                    site.flags = FlagSource::Replay(recipe);
+                }
+            }
+        }
         if let Exit::Divide(div) = node.exit {
             let checks = m.divide(div);
             let pc = node.instructions.last().unwrap().pc;
@@ -591,7 +614,7 @@ fn graph<M: Machine>(
         if let Exit::Call(next) = node.exit {
             if features.checked {
                 if let Some(&target) = node.targets.first() {
-                    branches.push((m.plain_call(), target));
+                    branches.push((m.plain_call(), target, None));
                 } else {
                     m.cache(false);
                     m.indirect(None);
@@ -600,13 +623,13 @@ fn graph<M: Machine>(
                     m.leave(0);
                 }
             } else if let Some(&target) = node.targets.first() {
-                branches.push((m.call(next), target));
+                branches.push((m.call(next), target, None));
                 // Matched returns publish the callee's locals. The
                 // caller can cache different slots in those registers.
                 m.cache(true);
-                branches.push((m.jump(false), next));
+                branches.push((m.jump(false), next, None));
             } else {
-                branches.push((m.indirect_call(next), next));
+                branches.push((m.indirect_call(next), next, None));
                 #[cfg(feature = "profile")]
                 layout.misses.push(m.code().len());
                 m.leave(0);
@@ -623,14 +646,14 @@ fn graph<M: Machine>(
                     // path. Predicate-register branches lack an inverse
                     // condition code, so retain their original polarity.
                     if let Some(code) = last.condition.filter(|_| falls(index, taken)) {
-                        branches.push((m.condition(Some(code ^ 1)), first));
+                        branches.push((m.condition(Some(code ^ 1)), first, leaves));
                         continue;
                     }
-                    branches.push((m.condition(last.condition), taken));
+                    branches.push((m.condition(last.condition), taken, leaves));
                 }
             }
             if !falls(index, first) {
-                branches.push((m.jump(false), first));
+                branches.push((m.jump(false), first, leaves));
             }
         } else {
             m.cache(false);
@@ -677,23 +700,38 @@ fn graph<M: Machine>(
         m.leave(token);
     }
     m.internal_polls(&mut notifications);
-    for (at, pc) in notifications {
+    for (at, pc, recipe) in notifications {
         let stub = m.code().len();
         m.patch(at, stub);
+        if let Some(recipe) = recipe {
+            m.replay(recipe);
+        }
         m.cache(false);
         m.read(false, Place::Address(pc));
         m.write(Place::State(PC));
         m.leave(0);
     }
-    for (at, target) in branches {
-        let label = labels
-            .iter()
-            .find(|(pc, _)| *pc == target && !apart.contains(pc));
-        if let Some(&(_, offset)) = label {
+    for (at, target, recipe) in branches {
+        let label = |wanted: &dyn Fn(&Node) -> bool| {
+            let to = |(n, _): &&(&Node, usize)| n.pc == target && wanted(n);
+            let found = labels.iter().find(to).map(|l| l.1);
+            found.filter(|_| !apart.contains(&target))
+        };
+        // A copy that expects this recipe comes before the original.
+        let direct = label(&|n| n.arrives == recipe).or_else(|| label(&|n| fits(recipe, n)));
+        if let Some(offset) = direct {
+            m.patch(at, offset);
+            continue;
+        }
+        let offset = m.code().len();
+        m.patch(at, offset);
+        if let Some(recipe) = recipe {
+            m.replay(recipe);
+        }
+        if let Some(offset) = label(&|n| n.arrives.is_none()) {
+            let at = m.jump(false);
             m.patch(at, offset);
         } else {
-            let offset = m.code().len();
-            m.patch(at, offset);
             m.cache(false);
             let pending = poll(target).map(|offset| m.poll(offset));
             links.push(Link {
@@ -729,6 +767,13 @@ fn graph<M: Machine>(
         exits: m.exits(),
         stops,
     }
+}
+
+/// Whether an edge that leaves the flags to a recipe can lead straight to a
+/// node: it expects the same one, or never reads what the recipe is for.
+fn fits(leaves: Option<Replay>, to: &Node) -> bool {
+    let unread = to.inputs & replay::CALCULATED == 0;
+    to.arrives == leaves || to.arrives.is_none() && unread && leaves.is_some_and(|r| !r.whole)
 }
 
 impl Link {
