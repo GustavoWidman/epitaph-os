@@ -27,7 +27,7 @@ pub struct Dump {
 #[derive(Clone, Copy, Default)]
 struct Cursor {
     part: usize,
-    position: (usize, usize),
+    position: u64,
     started: bool,
 }
 
@@ -174,7 +174,7 @@ impl Entry {
         let mut left = if c.flags & COMMENT != 0 { 8 } else { 20 };
         if c.list() {
             let state = self.set.state.lock();
-            for (member, e) in state.members.iter().skip(cursor.position.0) {
+            for (member, e) in state.members.iter().skip(cursor.position as usize) {
                 if left == 0 {
                     return false;
                 }
@@ -182,13 +182,13 @@ impl Entry {
                     d.string(NAME, &member.name);
                     e.extensions(d, c, now);
                 });
-                cursor.position.0 += 1;
+                cursor.position += 1;
                 left -= 1;
             }
             return true;
         }
         while let Some(part) = self.set.parts.get(cursor.part) {
-            if !part.lock().page(&mut cursor.position, &mut left, |e| {
+            if !part.lock().page(&mut cursor.position, &mut left, |_, e| {
                 o.nested(DATA | NESTED, |d| {
                     e.describe(d, c);
                     e.extensions(d, c, now);
@@ -197,7 +197,7 @@ impl Entry {
                 return false;
             }
             cursor.part += 1;
-            cursor.position = (0, 0);
+            cursor.position = 0;
         }
         true
     }
