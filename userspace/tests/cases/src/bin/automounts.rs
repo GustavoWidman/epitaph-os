@@ -397,6 +397,8 @@ fn what_it_tells(autofs: &Autofs) {
         gid: 100,
         pid: user.0,
         tgid: user.0,
+        // It only tells the autofs from others.
+        name: request.name.clone(),
     };
     expect(&request, &want, "the request");
     autofs.fill();
