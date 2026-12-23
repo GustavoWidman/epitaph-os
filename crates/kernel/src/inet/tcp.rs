@@ -58,6 +58,7 @@ use crate::{
     time, uaccess,
 };
 
+pub mod packets;
 mod table;
 mod turns;
 
@@ -1368,7 +1369,10 @@ impl TcpSocket {
         {
             return Ok(0);
         }
-        let take = connection.send_space().min(source.len());
+        let take = match connection.send_space() {
+            1.. if flags.whole => source.len(),
+            space => space.min(source.len()),
+        };
         if take > 0 || source.len() == 0 {
             self.queue(
                 state,
@@ -2889,6 +2893,10 @@ pub struct SendFlags {
     pub urgent: bool,
     pub dont_wait: bool,
     pub more: bool,
+    /// The queue takes all or nothing: as on Linux, whose queue is full once
+    /// it is past its limit, what fills a packet is not cut to the last bytes
+    /// of room.
+    pub whole: bool,
 }
 
 /// `recv` flags TCP acts on.
