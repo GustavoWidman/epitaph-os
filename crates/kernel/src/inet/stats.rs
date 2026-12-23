@@ -96,6 +96,8 @@ pub enum Stat {
     TimeWaited,
     TimeWaitOverflow,
     TimeWaitRecycled,
+    /// Connections reset as no program had them and there were too many.
+    TcpAbortOnMemory,
     Timeout,
     SynRetransmit,
     FastRetransmit,

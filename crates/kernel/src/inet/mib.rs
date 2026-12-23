@@ -257,6 +257,7 @@ pub fn netstat(net: &Net, out: &mut Lines) {
             ("ListenOverflows", get(Stat::ListenOverflows)),
             ("ListenDrops", get(Stat::ListenDrops)),
             ("TCPTimeWaitOverflow", get(Stat::TimeWaitOverflow)),
+            ("TCPAbortOnMemory", get(Stat::TcpAbortOnMemory)),
             ("TCPReqQFullDrop", get(Stat::RequestQueueFull)),
             // There are no SYN cookies or TCP receive memory reservations.
             // A full advertised window is a separate event.
@@ -377,7 +378,7 @@ pub fn sockstat(net: &Net, out: &mut Lines) {
          FRAG: inuse {pieces} memory {held}\n",
         all(&v4) + all(&v6),
         v4.tcp,
-        v4.orphans + v6.orphans,
+        super::tcp::orphans::count(),
         net.inet.connections.closed(),
         v4.udp,
         v4.raw,

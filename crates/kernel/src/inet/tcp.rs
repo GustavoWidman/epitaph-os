@@ -58,10 +58,12 @@ use crate::{
     time, uaccess,
 };
 
+pub mod orphans;
 pub mod packets;
 mod table;
 mod turns;
 
+use orphans::Orphan;
 #[cfg(feature = "ktest")]
 pub use table::Count;
 pub use table::{default_limit, Connections, Line, Row, PARTS};
@@ -310,6 +312,8 @@ struct State {
     chosen: bool,
     /// The connection counts as one that is established.
     counted: bool,
+    /// It counts as one that no program has any more.
+    orphan: Option<Orphan>,
     /// The socket is in the connection table under this key.
     hashed: Option<Key>,
     options: Options,
@@ -620,6 +624,7 @@ impl TcpSocket {
                 port: None,
                 chosen: false,
                 counted: false,
+                orphan: None,
                 hashed: None,
                 options,
                 local_path: None,
@@ -2173,6 +2178,7 @@ impl TcpSocket {
     /// Leaves the tables once the connection is over.
     fn forget(&self, state: &mut State) {
         self.tally(state);
+        state.orphan = None;
         if let Some(pair) = &state.pair {
             pair.close();
         }
@@ -2730,12 +2736,19 @@ impl TcpSocket {
                     After::default()
                 }
                 Phase::Connected(connection) => {
-                    let events = if linger_reset {
-                        connection.abort(&mut out.from(sender))
-                    } else {
-                        connection.close(now(), &mut self.through(&mut out, sender))
+                    let (mut wire, at) = (self.through(&mut out, sender), now());
+                    let mut events = match linger_reset {
+                        true => connection.abort(&mut wire),
+                        false => connection.close(at, &mut wire),
                     };
+                    let is_done = connection.state() == TcpState::Closed || connection.is_over();
+                    let is_refused = !is_done && orphans::are_too_many(1, at);
+                    if is_refused {
+                        self.net.inet.stats.count(false, Stat::TcpAbortOnMemory);
+                        events |= connection.abort(&mut wire);
+                    }
                     let closed = connection.state() == TcpState::Closed;
+                    state.orphan = (!is_done && !is_refused).then(Orphan::begin);
                     self.arm(&mut state);
                     let mut after = self.after(&mut state, events);
                     if closed {
@@ -2938,12 +2951,20 @@ impl Expiry for TcpSocket {
             if state.timer == Some(key) {
                 state.timer = None;
             }
+            let is_orphan = state.orphan.is_some();
             let Phase::Connected(connection) = &mut state.phase else {
                 return;
             };
             let retries = &self.net.inet.settings.tcp_orphan_retries;
             connection.config.orphan_retries = retries.load(Ordering::Relaxed) as u32;
-            let events = connection.on_timer(now(), &mut self.through(&mut out, sender));
+            let at = now();
+            let is_silent = is_orphan && connection.tries_again(at);
+            let events = if is_silent && orphans::are_too_many(connection.weight(at), at) {
+                self.net.inet.stats.count(false, Stat::TcpAbortOnMemory);
+                connection.abort(&mut out.from(sender))
+            } else {
+                connection.on_timer(at, &mut self.through(&mut out, sender))
+            };
             let waited = state.defer_until.is_some_and(|until| now() >= until);
             if waited && state.is_refused() && !events.has(Events::CLOSED) {
                 self.defer_again(&mut state, &mut out)

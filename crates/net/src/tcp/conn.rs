@@ -1028,6 +1028,21 @@ impl Connection {
         events
     }
 
+    /// Whether the peer let the time pass to acknowledge something or to open
+    /// its window, so that what is due at `now` is another try.
+    pub fn tries_again(&self, now: Instant) -> bool {
+        let due = |at: Option<Instant>| at.is_some_and(|at| at <= now);
+        due(self.rto_at) && !self.probes_then && self.snd_una != self.snd_max
+            || due(self.persist_at)
+    }
+
+    /// How many a connection that tries again counts for when there are too many
+    /// that no program has any more: twice if it sent no data for long, as in
+    /// `tcp_out_of_resources` of Linux.
+    pub fn weight(&self, now: Instant) -> usize {
+        1 + usize::from(now.since(self.stats.last_data_sent) > 2 * MAX_RTO)
+    }
+
     /// How long to wait for an answer to the last probe of a shut window.
     fn probe_interval(&self) -> Duration {
         self.rto()

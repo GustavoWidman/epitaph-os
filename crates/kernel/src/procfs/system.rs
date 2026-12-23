@@ -33,6 +33,7 @@ use crate::{
         self,
         buffers::{BufferLimit, RECEIVE_BUFFER, SEND_BUFFER},
         netfilter,
+        tcp::orphans,
     },
     ipc::proc as ipc,
     locks,
@@ -236,6 +237,17 @@ fn set_discipline(text: &[u8]) -> vfs::Result<()> {
     *netdev::qdisc::DEFAULT.lock() = kind;
     Ok(())
 }
+
+/// The connections of every network namespace count together.
+fn set_most_orphans(text: &[u8]) -> vfs::Result<()> {
+    if *Net::current() != Net::INITIAL {
+        return Err(abi::Errno::EACCES);
+    }
+    let most = conf::parse(text)?;
+    orphans::limit().store(most, Ordering::Relaxed);
+    Ok(())
+}
+
 fn set_network_limit(limit: &AtomicU32, text: &[u8]) -> vfs::Result<()> {
     if *Net::current() != Net::INITIAL {
         return Err(abi::Errno::EACCES);
@@ -549,6 +561,13 @@ static SYS_NET_IPV4: Table = Table {
         (
             "tcp_abort_on_overflow",
             net_number!(tcp_abort_on_overflow, (0..=255)),
+        ),
+        (
+            "tcp_max_orphans",
+            Entry::Control(
+                || format!("{}\n", orphans::limit().load(Ordering::Relaxed)),
+                set_most_orphans,
+            ),
         ),
         (
             "tcp_max_tw_buckets",
