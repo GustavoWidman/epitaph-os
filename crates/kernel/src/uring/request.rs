@@ -618,9 +618,17 @@ impl Request {
         }
     }
 
+    /// Whether it is a timeout that nobody finds: one that was cancelled or has
+    /// run out, whose result is yet to come. One that repeats is there again
+    /// once its thread has begun it anew.
+    pub(super) fn is_spent(&self) -> bool {
+        let state = self.state.load(Ordering::Acquire);
+        self.waits_for(Waits::Timer) && state & (CANCELLED | CALLED) != 0
+    }
+
     /// Whether it is a timeout that was cancelled, and of which only the result
     /// is yet to come.
-    pub(super) fn is_called_off(&self) -> bool {
+    fn is_called_off(&self) -> bool {
         self.waits_for(Waits::Timer) && self.state.load(Ordering::Acquire) & CANCELLED != 0
     }
 
