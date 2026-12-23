@@ -725,23 +725,33 @@ fn load_scattered(number: u32) {
 /// Takes the free memory but for less than two loads need, and gives back
 /// every second page of it in a random order. For as long as the others are
 /// kept, the rest of the free memory is single pages. The ones that came back
-/// last are used first, wherever they are.
+/// last are used first, wherever they are. On a busy host this may take a
+/// minute, so it says how far it is: whoever runs the test ends a machine that
+/// says nothing.
 fn scatter_free_memory() -> Vec<Region> {
     const PAGES: usize = MIB / PAGE;
     // With less than a 64th free the machine is short of memory.
     let rest_kib = total_memory() / 64 + (4 << 10);
+    let start = Instant::now();
+    let say_when = |what: &str| say(&format!("{what} after {} ms", start.elapsed().as_millis()));
     let mut regions = Vec::new();
     while memory_field("MemFree") > rest_kib {
         let region = Region::anonymous(PAGES, MAP_PRIVATE);
         region.number();
         regions.push(region);
+        if regions.len().is_multiple_of(512) {
+            say_when(&format!("{} MiB taken", regions.len()));
+        }
     }
     let mut pages: Vec<usize> = (0..regions.len() * PAGES).step_by(2).collect();
     let mut rng = Rng(1);
     for at in (1..pages.len()).rev() {
         pages.swap(at, rng.below(at + 1));
     }
-    for page in pages {
+    for (count, page) in pages.into_iter().enumerate() {
+        if count.is_multiple_of(1 << 16) {
+            say_when(&format!("{count} single pages given back"));
+        }
         let at = page % PAGES;
         let result = regions[page / PAGES].advise(at..at + 1, MADV_DONTNEED);
         must(
