@@ -576,8 +576,11 @@ impl Config {
     }
 
     pub fn link(&self, index: u32) -> Option<&Link> {
-        let at = self.links.binary_search_by_key(&index, Link::index);
-        at.ok().map(|at| &self.links[at])
+        self.place_of(index).map(|at| &self.links[at])
+    }
+
+    fn place_of(&self, index: u32) -> Option<usize> {
+        self.links.binary_search_by_key(&index, Link::index).ok()
     }
 
     pub fn link_named(&self, name: &[u8]) -> Option<&Link> {
@@ -890,11 +893,8 @@ impl Draft {
     }
 
     fn link_mut(&mut self, index: u32) -> Result<&mut Link, Errno> {
-        self.config
-            .links
-            .iter_mut()
-            .find(|link| link.index() == index)
-            .ok_or(Errno::ENODEV)
+        let at = self.config.place_of(index).ok_or(Errno::ENODEV)?;
+        Ok(&mut self.config.links[at])
     }
 
     pub fn add_link(&mut self, mut link: Link) {
@@ -953,7 +953,7 @@ impl Draft {
             v6: true,
         });
         self.sweep_routes(true, move |route| route.oif == index);
-        let at = self.config.links.iter().position(|l| l.index() == index);
+        let at = self.config.place_of(index);
         let last = self.config.links.remove(at.ok_or(Errno::ENODEV)?);
         self.config.proxies.retain(|&(on, _)| on != index);
         self.resolve_rules();
