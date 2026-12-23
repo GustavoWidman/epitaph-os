@@ -8,14 +8,23 @@ use core::{ops::Range, slice};
 use epitaph_boot::{elf::Machine, map, BootInfo, EfiMemoryDescriptor, MEMORY_TYPE_HANDOVER};
 use handover::{
     bitmap::free_runs,
-    page::{Handover, Page, Piece, Pieces, Place},
+    page::{self, Handover, Page, Piece, Pieces, Place},
     section::Sum,
     Error, Record, Why,
 };
 
-use super::{memory_map, PhysAddr, PAGE_SIZE};
+use super::{frame, memory_map, PhysAddr, PAGE_SIZE};
+use crate::sync::IrqSpinLock;
 
 const WORD: usize = size_of::<u64>();
+
+/// What the last kernel left, until somebody goes on with it.
+static RECORD: IrqSpinLock<Option<Record>> = IrqSpinLock::new(None);
+
+/// The record of the last kernel, for the first who asks.
+pub fn take() -> Option<Record> {
+    RECORD.lock().take()
+}
 
 /// The page that leads to the rest, and what it says where the bitmap is has
 /// been checked.
@@ -69,6 +78,52 @@ impl<'a> Left<'a> {
         Record::read(&bytes, sum)
     }
 
+    /// Reads the record and makes free memory of the pages that it and the
+    /// bitmap are in. Only once there is a heap, and before anyone but this
+    /// kernel's start takes memory.
+    pub fn take_over(self) -> Result<(), Error> {
+        let fail = |why| Error {
+            part: "record",
+            why: Why::Value(why),
+        };
+        let record = self.record()?;
+        if !record.processes.is_empty() {
+            return Err(fail("programs, which this kernel cannot go on with"));
+        }
+        // The lists are read to the end before the first page of them is free.
+        let mut own = Vec::new();
+        self.add_pages_of(&self.handover.record, &mut own)?;
+        self.add_pages_of(&self.handover.bitmap, &mut own)?;
+        for pages in own {
+            if !frame::take_back(pages) {
+                return Err(fail("a page that something else is in"));
+            }
+        }
+        *RECORD.lock() = Some(record);
+        Ok(())
+    }
+
+    /// Adds the pages of `place` and those that list them to `own`, by number.
+    fn add_pages_of(&self, place: &Place, own: &mut Vec<Range<usize>>) -> Result<(), Error> {
+        let mut add = |start: u64, len: u64| -> Result<(), Error> {
+            own.try_reserve(1).map_err(|_| Error {
+                part: "record",
+                why: Why::NoMemory,
+            })?;
+            let page = |address: u64| address as usize / PAGE_SIZE;
+            own.push(page(start)..page(start + len));
+            Ok(())
+        };
+        let mut count = 0;
+        for piece in self.pieces(place) {
+            let Piece { start, len } = piece?;
+            add(start, len)?;
+            count += 1;
+        }
+        page::lists(place, count, |address| self.page(address))
+            .try_for_each(|list| add(list, PAGE_SIZE as u64))
+    }
+
     fn check_bitmap(&self) -> Result<(), Error> {
         let fail = |why| Error {
             part: "bitmap",
@@ -115,11 +170,13 @@ impl<'a> Left<'a> {
         &self,
         place: &Place,
     ) -> Pieces<'static, impl Fn(u64) -> Option<&'static Page> + Clone + '_> {
-        Pieces::of(place, |address| {
-            // SAFETY: it is RAM, and nothing changes it.
-            self.is_ram(address, PAGE_SIZE as u64)
-                .then(|| unsafe { page_at(address) })
-        })
+        Pieces::of(place, |address| self.page(address))
+    }
+
+    fn page(&self, address: u64) -> Option<&'static Page> {
+        // SAFETY: it is RAM, and nothing changes it.
+        self.is_ram(address, PAGE_SIZE as u64)
+            .then(|| unsafe { page_at(address) })
     }
 
     fn is_ram(&self, address: u64, len: u64) -> bool {

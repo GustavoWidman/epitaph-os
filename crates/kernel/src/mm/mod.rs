@@ -192,11 +192,16 @@ pub fn init(boot_info: &BootInfo) -> Result<u64, InitError> {
     {
         return Err(InitError::BadBootInfo);
     }
+    // Nothing is written before all of it has been checked: if the bitmap is
+    // damaged, any page may be a program's.
     let left = Left::find(boot_info).map_err(InitError::Left)?;
     let skipped = frame::init(memory_map(boot_info), left.as_ref())?;
     BOOT_INFO.store(ptr::from_ref(boot_info).cast_mut(), Ordering::Relaxed);
     paging::init();
     user::init();
+    if let Some(left) = left {
+        left.take_over().map_err(InitError::Left)?;
+    }
     Ok(skipped)
 }
 

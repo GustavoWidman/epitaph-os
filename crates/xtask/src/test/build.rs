@@ -29,8 +29,8 @@ use crate::utils::{build_dir, copy_file, run_command, side_by_side, workspace_ro
 enum KernelBuild {
     Default,
     Ktest,
-    /// The default with its functions in another order, so that each is at
-    /// another address. Only the linker runs again for it.
+    /// One that says that programs can go on under it, with its functions in
+    /// another order than the default, so that each is at another address.
     Other,
 }
 
@@ -45,7 +45,8 @@ impl KernelBuild {
 
     fn features(self) -> &'static [&'static str] {
         match self {
-            Self::Default | Self::Other => &[],
+            Self::Default => &[],
+            Self::Other => &["handover"],
             Self::Ktest => &["ktest"],
         }
     }
