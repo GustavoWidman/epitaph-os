@@ -958,10 +958,7 @@ fn status(pid: Pid, view: &PidNs, names: &UserNs) -> Result<Vec<u8>> {
     let umask = umask.map(|fs| format!("Umask:\t{:04o}\n", fs.umask()));
     let umask = umask.unwrap_or_default();
     let files = thread.and_then(Thread::live_files);
-    let fd_size = files.map_or(0, |files| {
-        let last = files.open_files().last().map_or(0, |(fd, _)| fd + 1);
-        last.max(64)
-    });
+    let fd_size = files.map_or(0, |files| files.reach().max(64));
     let mut out = Lines::default();
     out.push("Name:\t");
     // No name of a process makes a line of its own here.

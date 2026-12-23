@@ -259,16 +259,25 @@ impl FdTable {
         places.get(apart(at, places.len()))
     }
 
-    /// The place of `fd`, after those that its run has were made.
-    fn place_made(&self, fd: usize) -> &Place {
+    /// The place of `fd`, after those that its run has were made. `ENOMEM` if
+    /// there is no memory for them.
+    fn place_made(&self, fd: usize) -> Result<&Place> {
         if fd >= FIRST {
             let (run, _) = run_of(fd);
             let runs = self
                 .more
                 .call_once(|| Box::new([const { Once::new() }; RUNS]));
-            runs[run].call_once(|| (0..FIRST << run).map(|_| Place::default()).collect());
+            runs[run].try_call_once(|| {
+                let count = FIRST << run;
+                let mut places = Vec::new();
+                crate::room_for(count * size_of::<Place>())?;
+                let room = places.try_reserve_exact(count);
+                room.map_err(|_| Errno::ENOMEM)?;
+                places.resize_with(count, Place::default);
+                Ok(places.into_boxed_slice())
+            })?;
         }
-        self.place(fd).expect("a place that was made")
+        Ok(self.place(fd).expect("a place that was made"))
     }
 
     /// Opens `fd` for `file` and returns what it was open for. `EBADF` past
@@ -283,7 +292,7 @@ impl FdTable {
         let fd = u32::try_from(fd).ok().filter(|&fd| fd < table.limit);
         let fd = fd.ok_or(Errno::EBADF)? as usize;
         table.check_growth(fd)?;
-        let mut held = self.place_made(fd).0.lock();
+        let mut held = self.place_made(fd)?.0.lock();
         if held.file.is_none() && table.open.has(fd) {
             return Err(Errno::EBUSY);
         }
@@ -316,9 +325,10 @@ impl FdTable {
     }
 
     /// An unshared copy for `fork` without `CLONE_FILES`. Both tables
-    /// share the open file descriptions.
-    pub fn fork(&self) -> FdTable {
-        self.copy(usize::MAX).expect("no descriptor ceiling")
+    /// share the open file descriptions. `ENOMEM` if there is no memory for
+    /// it.
+    pub fn fork(&self) -> Result<FdTable> {
+        self.copy(usize::MAX)
     }
 
     /// A copy whose open descriptors must fit below the current ceiling.
@@ -338,7 +348,7 @@ impl FdTable {
             // for its file. Neither goes into the copy.
             let held = self.place(fd).map(|place| place.0.lock().clone());
             match held.filter(|held| held.file.is_some()) {
-                Some(held) => *copy.place_made(fd).0.lock() = held,
+                Some(held) => *copy.place_made(fd)?.0.lock() = held,
                 None => open.free(fd),
             }
         }
@@ -346,19 +356,21 @@ impl FdTable {
         Ok(copy)
     }
 
-    fn files_of<'a>(
-        &'a self,
-        table: &'a Table,
-    ) -> impl Iterator<Item = (usize, Arc<OpenFile>)> + 'a {
-        let files = table.open.all();
-        files.filter_map(|fd| Some((fd, self.place(fd)?.0.lock().file.clone()?)))
+    /// The first descriptor from `first` on that is open for a file.
+    pub fn next_open(&self, first: usize) -> Option<i32> {
+        let table = self.inner.lock();
+        let is_open = |&fd: &usize| self.has(fd, |held| held.file.is_some());
+        let found = table.open.within(first, usize::MAX).find(is_open);
+        found.map(|fd| fd as i32)
     }
 
-    /// Every open descriptor and its file, in descriptor order.
-    pub fn open_files(&self) -> Vec<(i32, Arc<OpenFile>)> {
-        let table = self.inner.lock();
-        let files = self.files_of(&table);
-        files.map(|(fd, file)| (fd as i32, file)).collect()
+    /// How many descriptors there are up to the last that is in use.
+    pub fn reach(&self) -> usize {
+        self.inner.lock().open.all().last().map_or(0, |fd| fd + 1)
+    }
+
+    fn has(&self, fd: usize, what: impl FnOnce(&Held) -> bool) -> bool {
+        self.place(fd).is_some_and(|place| what(&place.0.lock()))
     }
 
     #[inline]
@@ -403,9 +415,11 @@ impl FdTable {
         // The bit alone keeps the number ours. Find or make its place
         // without holding up other opens and closes, then keep it for fill.
         drop(table);
+        let place = self.place_made(fd);
+        let place = place.inspect_err(|_| self.inner.lock().free(fd))?;
         Ok(Reserved {
             table: self,
-            place: self.place_made(fd),
+            place,
             fd,
             filled: false,
         })
@@ -434,35 +448,41 @@ impl FdTable {
     /// Closes every open descriptor from `first` to `last`, both included,
     /// or with `cloexec_only` marks them close-on-exec instead.
     pub fn close_range(&self, first: u32, last: u32, cloexec_only: bool) -> Result<()> {
-        // Keep small batches on the stack. The close hook and the last
-        // reference to a file must both wait until we let go of the lock.
-        let mut removed = [const { None }; FIRST];
-        let mut slots = removed.iter_mut();
-        let mut more = Vec::new();
-        {
-            let mut table = self.inner.lock();
-            let (first, last) = (first as usize, last as usize);
-            if cloexec_only {
-                for fd in table.open.within(first, last) {
-                    if let Some(place) = self.place(fd) {
-                        place.0.lock().cloexec = true;
-                    }
-                }
-                return Ok(());
-            }
-            for at in table.open.covering(first, last) {
-                for fd in table.open.in_word(at, first, last) {
-                    if let Some(file) = self.take(&mut table, fd) {
-                        match slots.next() {
-                            Some(slot) => *slot = Some(file),
-                            None => more.push(file),
-                        }
-                    }
+        let (first, last) = (first as usize, last as usize);
+        if cloexec_only {
+            let table = self.inner.lock();
+            for fd in table.open.within(first, last) {
+                if let Some(place) = self.place(fd) {
+                    place.0.lock().cloexec = true;
                 }
             }
+        } else {
+            self.close_each(first, last, |_| true);
         }
-        self.closed(removed.into_iter().flatten().chain(more));
         Ok(())
+    }
+
+    /// Closes the open descriptors from `first` to `last` that `closes` takes,
+    /// a few at a time: the close hook and the last reference to a file must
+    /// both wait until the lock is free.
+    fn close_each(&self, mut first: usize, last: usize, closes: impl Fn(&Held) -> bool) {
+        let mut is_over = false;
+        while !is_over {
+            let mut removed = [const { None }; FIRST];
+            let mut table = self.inner.lock();
+            for slot in &mut removed {
+                let mut open = table.open.within(first, last);
+                let Some(fd) = open.find(|&fd| self.has(fd, &closes)) else {
+                    is_over = true;
+                    break;
+                };
+                drop(open);
+                *slot = self.take(&mut table, fd);
+                first = fd + 1;
+            }
+            drop(table);
+            self.closed(removed.into_iter().flatten());
+        }
     }
 
     pub fn dup(&self, fd: i32) -> Result<i32> {
@@ -519,15 +539,7 @@ impl FdTable {
 
     /// Closes every close-on-exec descriptor, for `execve`.
     pub fn close_on_exec(&self) {
-        let closed: Vec<Arc<OpenFile>> = {
-            let mut table = self.inner.lock();
-            let closes = |&fd: &usize| self.place(fd).is_some_and(|it| it.0.lock().cloexec);
-            let closing: Vec<_> = table.open.all().filter(closes).collect();
-            let taken = closing.into_iter();
-            let taken = taken.filter_map(|fd| self.take(&mut table, fd));
-            taken.collect()
-        };
-        self.closed(closed);
+        self.close_each(0, usize::MAX, |held| held.cloexec);
     }
 
     pub fn limit(&self) -> u32 {

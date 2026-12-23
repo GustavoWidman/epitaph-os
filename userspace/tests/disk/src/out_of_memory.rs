@@ -32,7 +32,7 @@ const SIGKILL: i32 = 9;
 const FSCONFIG_SET_STRING: u64 = 1;
 
 /// How a program takes memory.
-const HOGS: [&str; 15] = [
+const HOGS: [&str; 16] = [
     "touch",
     "threads",
     "read",
@@ -42,6 +42,7 @@ const HOGS: [&str; 15] = [
     "arguments",
     "options",
     "mounts",
+    "descriptors",
     "tables",
     "names",
     "texts",
@@ -68,6 +69,8 @@ const POLLERS: usize = 64;
 const DESCRIPTORS: u64 = 4096;
 /// How many of them read the lists that they ask for.
 const LISTERS: usize = 8;
+/// A high number for a descriptor.
+const HIGH: u64 = 1 << 19;
 /// What is left for a long list, such as that of all who wait for one file:
 /// less than it takes in one piece.
 const LEFT_FOR_LISTS: usize = 4 * MIB;
@@ -274,6 +277,26 @@ fn take_by_mounts(total: usize) {
     match unshare(CLONE_NEWNS) {
         Ok(_) | Err(ENOMEM) => {}
         Err(err) => fail(format!("unshare: {err}")),
+    }
+    take(total, "touch");
+    drop(held);
+}
+
+/// Takes most of the memory and opens two descriptors with high numbers, whose
+/// places in the table of the process take more than is left. Then takes what
+/// is left.
+fn take_by_descriptors(total: usize) {
+    let most = [2 * HIGH; 2];
+    let limit = [0, RLIMIT_NOFILE, most.as_ptr() as u64, 0];
+    must_call(call(Sys::prlimit64, limit), "prlimit64");
+    become_user(NOBODY, NOBODY, &[]);
+    let file = must_call(call(Sys::eventfd2, [0, 0]), "eventfd2");
+    let held = take_all_but(LEFT);
+    for number in [HIGH / 2, HIGH] {
+        match call(Sys::dup3, [file, number, 0]) {
+            Ok(_) | Err(ENOMEM) => {}
+            Err(err) => fail(format!("dup3: {err}")),
+        }
     }
     take(total, "touch");
     drop(held);
@@ -545,6 +568,7 @@ fn hog(how: &str) -> ! {
         "arguments" => take_by_arguments(total),
         "options" => take_by_options(total),
         "mounts" => take_by_mounts(total),
+        "descriptors" => take_by_descriptors(total),
         "tables" => take_by_tables(total),
         "names" => take_by_names(total),
         "texts" => take_by_texts(total),

@@ -890,6 +890,12 @@ impl Inode for ProcInode {
     fn readdir(&self, cookie: u64, emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> Result<()> {
         let mut entries: Vec<(Vec<u8>, Node)> = Vec::new();
         match self.live().map_err(|_| Errno::ENOENT)? {
+            Node::Dir(Dir::Fds(pid)) => {
+                return list_fds(pid, cookie, |fd| Node::Link(Link::Fd(pid, fd)), emit);
+            }
+            Node::Dir(Dir::FdInfos(pid)) => {
+                return list_fds(pid, cookie, |fd| Node::File(File::FdInfo(pid, fd)), emit);
+            }
             Node::Dir(Dir::Root) => {
                 entries.push((b"self".to_vec(), Node::Link(Link::SelfDir)));
                 let thread = Node::Link(Link::ThreadSelfDir);
@@ -927,19 +933,6 @@ impl Inode for ProcInode {
                     let number = self.view.namespace.shown(tid);
                     let directory = Node::Dir(Dir::Thread(tid));
                     entries.push((format!("{number}").into_bytes(), directory));
-                }
-            }
-            Node::Dir(Dir::Fds(pid)) => {
-                for (fd, _) in pid::files(pid)?.open_files() {
-                    entries.push((format!("{fd}").into_bytes(), Node::Link(Link::Fd(pid, fd))));
-                }
-            }
-            Node::Dir(Dir::FdInfos(pid)) => {
-                for (fd, _) in pid::files(pid)?.open_files() {
-                    entries.push((
-                        format!("{fd}").into_bytes(),
-                        Node::File(File::FdInfo(pid, fd)),
-                    ));
                 }
             }
             Node::Dir(Dir::Namespaces(pid)) => {
@@ -1197,6 +1190,32 @@ fn table_entry(table: &Table, name: &[u8]) -> Result<Node> {
         .filter(|&index| table.visible(index))
         .map(|index| table.node(index))
         .ok_or(Errno::ENOENT)
+}
+
+/// Tells of the descriptors of the process `pid` that are open, each with the
+/// node that `node` gives for it. The cookie of one is the number after it.
+fn list_fds(
+    pid: Pid,
+    cookie: u64,
+    node: impl Fn(i32) -> Node,
+    emit: &mut dyn FnMut(DirEntry<'_>) -> bool,
+) -> Result<()> {
+    let files = pid::files(pid)?;
+    let mut next = cookie as usize;
+    while let Some(fd) = files.next_open(next) {
+        let node = node(fd);
+        next = fd as usize + 1;
+        let more = emit(DirEntry {
+            ino: node.ino(),
+            file_type: node.file_type(),
+            name: format!("{fd}").as_bytes(),
+            next: next as u64,
+        });
+        if !more {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn table_entries(table: &'static Table) -> impl Iterator<Item = (Vec<u8>, Node)> {

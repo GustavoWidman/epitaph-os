@@ -24,6 +24,17 @@ fn releases(world: &World) -> usize {
     world.special.releases.load(Ordering::Relaxed)
 }
 
+/// The descriptors that `table` has open, in order.
+fn open_in(table: &FdTable) -> Vec<i32> {
+    let mut next = 0;
+    let open = std::iter::from_fn(|| {
+        let fd = table.next_open(next)?;
+        next = fd as usize + 1;
+        Some(fd)
+    });
+    open.collect()
+}
+
 #[test]
 fn descriptors_are_allocated_lowest_first() {
     let world = world();
@@ -166,7 +177,7 @@ fn a_forked_table_is_separate_but_shares_descriptions() {
     let world = world();
     let fd = world.open("/null", RDONLY, 0).unwrap();
     let file = world.open("/f", RDONLY, 0).unwrap();
-    let child: FdTable = world.files.fork();
+    let child: FdTable = world.files.fork().unwrap();
     child.close(fd).unwrap();
     assert!(world.files.get(fd).is_ok());
     assert_eq!(releases(&world), 0);
@@ -268,9 +279,9 @@ fn many_calls_leave_the_descriptors_a_plain_map_has() {
             }
         }
         if step % 500 == 0 {
-            let copy = table.fork();
+            let copy = table.fork().unwrap();
             for table in [&table, &copy] {
-                let files: Vec<i32> = table.open_files().iter().map(|one| one.0).collect();
+                let files = open_in(table);
                 assert_eq!(files, open.keys().copied().collect::<Vec<_>>());
                 assert!(files.iter().all(|fd| table.cloexec(*fd) == Ok(open[fd])));
             }
@@ -301,7 +312,7 @@ fn a_reserved_descriptor_is_neither_free_nor_open() {
     table.close_range(1, 1, false).unwrap();
     assert_eq!(table.insert(file.clone(), false), Ok(2));
     assert_eq!(table.reserve().err(), Some(Errno::EMFILE));
-    assert_eq!(table.open_files().len(), 2);
+    assert_eq!(open_in(&table).len(), 2);
     assert_eq!(reserved.fill(file.clone(), true), 1);
     assert_eq!(table.cloexec(1), Ok(true));
 
@@ -331,7 +342,7 @@ fn a_descriptor_is_found_wherever_it_is() {
     for fd in [reach, i32::MAX, i32::MIN, -1] {
         assert_eq!(table.get(fd).err(), Some(Errno::EBADF), "{fd}");
     }
-    assert_eq!(table.open_files().len(), fds.len());
+    assert_eq!(open_in(&table).len(), fds.len());
 }
 
 /// Others who open, close and replace descriptors never have a thread see
@@ -361,7 +372,7 @@ fn threads_find_their_descriptors_while_others_come_and_go() {
             });
         }
     });
-    assert_eq!(table.open_files().len(), 1 + THREADS);
+    assert_eq!(open_in(&table).len(), 1 + THREADS);
 }
 
 /// Slot 1 is the only free number. A lookup may miss it, see a new open,
@@ -463,7 +474,7 @@ fn ranges_and_forks_keep_holes_and_reservations_across_bitmap_words() {
     for fd in [62, 63, 64, 65, 127, 128, 129, 511, 512, 513] {
         assert_eq!(table.cloexec(fd), Ok((63..=128).contains(&fd)));
     }
-    let child = table.fork();
+    let child = table.fork().unwrap();
     child.close_on_exec();
     assert_eq!(child.dup_min(source, 63, false), Ok(63));
     assert_eq!(child.dup(source), Ok(1));
@@ -478,7 +489,7 @@ fn ranges_and_forks_keep_holes_and_reservations_across_bitmap_words() {
         assert!(table.get(fd).is_ok());
     }
     table.close_range(129, u32::MAX, false).unwrap();
-    assert_eq!(table.open_files().len(), 3);
+    assert_eq!(open_in(table).len(), 3);
 }
 
 #[test]
@@ -489,7 +500,7 @@ fn closing_many_descriptors_releases_each_file_once() {
     }
     world.files.close_range(7, 74, false).unwrap();
     assert_eq!(releases(&world), 68);
-    assert_eq!(world.files.open_files().len(), 12);
+    assert_eq!(open_in(&world.files).len(), 12);
     world.files.close_range(0, u32::MAX, false).unwrap();
     assert_eq!(releases(&world), 80);
 }
@@ -510,7 +521,7 @@ fn fork_while_new_descriptor_runs_are_made() {
         });
         for bit in 4..17 {
             start.wait();
-            let copy = table.fork();
+            let copy = table.fork().unwrap();
             let fd = 1 << bit;
             match copy.get(fd) {
                 Ok(found) => {
@@ -560,11 +571,42 @@ fn calls_that_share_an_offset_take_turns() {
     drop(theirs);
     // A copy of the table, as after `fork`.
     table.for_call(0).unwrap().seek(0, Whence::Set).unwrap();
-    let copy = Arc::new(table.fork());
+    let copy = Arc::new(table.fork().unwrap());
     assert_eq!(read_together([&table, &copy]), SIZE);
     drop(copy);
     // Nobody but one thread: the offset goes on from call to call.
     let moved = table.for_call(0).unwrap().seek(-2, Whence::Cur);
     assert_eq!(moved, Ok(SIZE as u64 - 2));
     assert_eq!([(); 3].map(|()| read_byte(&table)), [1, 1, 0]);
+}
+
+#[test]
+fn without_memory_for_more_places_nothing_changes() {
+    thread_local! {
+        static ROOM: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    }
+    vfs::set_room(|_| ROOM.get());
+    let world = world();
+    let table = FdTable::new(1 << 20);
+    let file = world.file(world.open("/f", RDONLY, 0).unwrap());
+    assert_eq!(table.insert(file.clone(), false), Ok(0));
+    let many = 1 << 19;
+    assert_eq!(table.dup2(0, many), Ok(many));
+    let held = Arc::strong_count(&file);
+
+    ROOM.set(false);
+    assert_eq!(table.dup2(0, 100_000), Err(Errno::ENOMEM));
+    assert_eq!(table.dup_min(0, 100_000, false), Err(Errno::ENOMEM));
+    assert_eq!(table.fork().err(), Some(Errno::ENOMEM));
+    // Descriptors that have their places need no memory.
+    assert_eq!(table.dup2(0, many + 1), Ok(many + 1));
+    table.close(many + 1).unwrap();
+    ROOM.set(true);
+
+    assert_eq!(open_in(&table), [0, many]);
+    assert_eq!(Arc::strong_count(&file), held);
+    assert_eq!(table.dup_min(0, 100_000, false), Ok(100_000));
+    assert_eq!(open_in(&table.fork().unwrap()), [0, 100_000, many]);
+    table.close_range(1, u32::MAX, false).unwrap();
+    assert_eq!(open_in(&table), [0]);
 }
