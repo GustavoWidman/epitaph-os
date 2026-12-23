@@ -27,6 +27,8 @@ fn measure(group: &Group, resource: &str, work: impl FnOnce()) {
 
 fn main() {
     let group = Group::new("psi-stalls", "+memory");
+    // Not every filesystem goes past the page cache to read.
+    std::fs::write("/proc/sys/vm/drop_caches", "3").unwrap();
     measure(&group, "io.pressure", || {
         let file = OpenOptions::new()
             .read(true)

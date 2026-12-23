@@ -11,7 +11,7 @@ use super::identity::{expect, must};
 use super::memory::{
     fault, Region, MAP_PRIVATE, MAP_SHARED, PAGE, PROT_NONE, PROT_READ, PROT_RW, SEGV_ACCERR,
 };
-use super::raw::{at, call, text, Sys, CWD, EACCES, EBADF, EINVAL, EPERM};
+use super::raw::{at, call, text, Sys, CWD, EACCES, EBADF, EINVAL, EOPNOTSUPP, EPERM};
 use super::sys;
 use super::uring::{Op, Ring, Sqe, Vector};
 
@@ -66,8 +66,9 @@ fn write_with(file: &File, bytes: &[u8], offset: u64, flags: u32) -> Result<u64,
     call(Sys::pwritev2, [fd, vector, 1, offset, 0, flags.into()])
 }
 
-/// Runs the test on a new file at `path`.
-pub fn test(path: &str) {
+/// Runs the test on a new file at `path`. `has_room` is whether its filesystem
+/// can keep room past the end of a file.
+pub fn test(path: &str, has_room: bool) {
     let _ = fs::remove_file(path);
     must(fs::write(path, [b'a'; LEN]), "writing the file");
     let mut both = OpenOptions::new();
@@ -90,8 +91,8 @@ pub fn test(path: &str) {
 
     opens(path);
     appends("opening it", b"");
-    cuts(path, &log);
-    cuts(path, &early);
+    cuts(path, &log, has_room);
+    cuts(path, &early, has_room);
     appends("the calls that cut it", b"");
     expect(
         call(Sys::fcntl, [log.as_raw_fd() as u64, F_SETFL, 0]),
@@ -161,7 +162,7 @@ fn opens(path: &str) {
 }
 
 /// No call through `file` makes it shorter or takes a part of it out.
-fn cuts(path: &str, file: &File) {
+fn cuts(path: &str, file: &File, has_room: bool) {
     let name = text(path);
     let ring = Ring::new(4);
     let fd = file.as_raw_fd() as u64;
@@ -192,7 +193,8 @@ fn cuts(path: &str, file: &File) {
         expect(taken, -EPERM, &format!("FALLOCATE {mode:#x}"));
     }
     let room = [fd, FALLOC_FL_KEEP_SIZE, 0, 2 * LEN as u64];
-    expect(call(Sys::fallocate, room), Ok(0), "room past its end");
+    let wanted = if has_room { Ok(0) } else { Err(EOPNOTSUPP) };
+    expect(call(Sys::fallocate, room), wanted, "room past its end");
 }
 
 /// `RWF_NOAPPEND` does not lift `O_APPEND`, whichever call it comes with.

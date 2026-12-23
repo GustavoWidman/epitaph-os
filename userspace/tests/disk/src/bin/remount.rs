@@ -76,15 +76,10 @@ fn main() {
 fn looked_up_elsewhere(free: u64) {
     const OTHER: &str = "/tmp/remount-other";
     fs::create_dir(OTHER).expect("making a mount point");
-    let mounts = fs::read_to_string("/proc/mounts").expect("reading the mounts");
-    let device = mounts.lines().find_map(|line| {
-        let (device, rest) = line.split_once(' ')?;
-        rest.starts_with("/ ext4 ").then(|| text(device))
-    });
-    let device = device.expect("a disk with the root");
-    let (other, ext4) = (text(OTHER), text("ext4"));
+    let (device, fstype) = disk::root();
+    let (device, other, fstype) = (text(&device), text(OTHER), text(&fstype));
     must(
-        call(Sys::mount, [at(&device), at(&other), at(&ext4), 0, 0]),
+        call(Sys::mount, [at(&device), at(&other), at(&fstype), 0, 0]),
         "mounting the disk once more",
     );
     drop(file());
