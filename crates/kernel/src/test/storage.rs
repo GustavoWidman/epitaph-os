@@ -48,6 +48,7 @@ pub(super) const TESTS: &[Test] = &[
     ("swept_from_the_hand", swept_from_the_hand),
     ("device_short_of_memory", device_short_of_memory),
     ("reads_beside_writes", reads_beside_writes),
+    ("forgets_a_range", forgets_a_range),
     ("direct_in_single_frames", direct_in_single_frames),
     ("ext4_htree_lookups", ext4_htree_lookups),
     ("ext4_extents_and_holes", ext4_extents_and_holes),
@@ -1873,6 +1874,39 @@ fn reads_beside_writes() -> TestResult {
     let written = device.cache.write_many(&device, &[(4 * PAGE, &after)]);
     check(written == Err(Errno::EIO), "a write that failed did not")?;
     check(has(4, was(4)), "the cache has what the disk refused")
+}
+
+/// The device cache forgets the pages of a range and no other, wherever the
+/// range begins and ends, and however long it is.
+fn forgets_a_range() -> TestResult {
+    const PAGES: u64 = 1200;
+    let (device, _) = ram_device(pattern(5, PAGES as usize * PAGE_SIZE), 128);
+    let ranges = [
+        3..4,
+        15..17,
+        20..20,
+        5..100,
+        7..519,
+        40..1100,
+        0..PAGES,
+        1199..u64::MAX,
+        0..u64::MAX,
+    ];
+    let mut page = vec![0u8; PAGE_SIZE];
+    for range in ranges {
+        for index in 0..PAGES {
+            let read = device.cache.read(&device, index * PAGE, &mut page);
+            read.map_err(|_| "a read failed")?;
+        }
+        check(device.cache.len() as u64 == PAGES, "a page is missing")?;
+        device.cache.forget(range.clone());
+        let is_right = |index| device.cache.has(index) != range.contains(&index);
+        check(
+            (0..PAGES).all(is_right),
+            "the cache forgot something else than the range",
+        )?;
+    }
+    Ok(())
 }
 
 /// Files go, and their directory is read from the disk for it, when there

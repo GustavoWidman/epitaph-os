@@ -78,7 +78,7 @@ pub use self::mount::MountFlags;
 pub use self::mount_ns::{MountNs, NewMount};
 pub use self::names::{init as init_names, Known};
 pub use self::page::{Page, PAGE_SIZE};
-pub use self::page_index::{PageMap, PageSet};
+pub use self::page_index::{PageMap, PageSet, CHUNK as PAGES_PER_NODE};
 pub use self::path::{Changing, FsContext, Path, PeerGroups, Running, Swapping};
 pub use self::position::ForCall;
 pub use self::propagation::Propagation;
