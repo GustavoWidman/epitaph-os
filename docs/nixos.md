@@ -462,6 +462,22 @@ With `nixos/epitaph.nix`, xtask puts the machine's [translator](translators.md) 
 
 Set `boot.epitaph.translator.enable = false;` in the machine's configuration and rebuild the image to omit the translator. The [persistent translation cache](translation.md#reusing-units-across-exec) stays off unless a program's environment sets `EPITAPH_TRANSLATOR_CACHE`.
 
+### Saved translations
+
+`boot.epitaph.translator.saveForLogins = true;` turns the cache on for login shells and what they start. `/etc/profile` and its counterparts then create `epitaph/translations` below `$XDG_CACHE_HOME`, or `~/.cache` without it, with mode 0700, and set `EPITAPH_TRANSLATOR_CACHE` to it. A user who sets the variable to something else before, also to nothing, keeps that. A symbolic link anywhere in the path keeps the cache off without a message, so the option does nothing for a user whose home directory is behind one or whose `~/.cache` is one. The option is off by default, as any process of a user can put machine code there that the user's other translated programs run.
+
+System services get no directory from it. One that runs programs of the other architecture can name its own, which no other unit should use:
+
+```nix
+systemd.services.example = {
+  serviceConfig.CacheDirectory = "example-translations";
+  serviceConfig.CacheDirectoryMode = "0700";
+  environment.EPITAPH_TRANSLATOR_CACHE = "/var/cache/example-translations";
+};
+```
+
+With `DynamicUser=` that path is a symbolic link, which the translator does not follow. Name `/var/cache/private/example-translations` there. A service that has capabilities without being root does not use the directory.
+
 ## Booting and measuring
 
 ```sh

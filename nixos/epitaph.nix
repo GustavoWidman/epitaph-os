@@ -4,6 +4,7 @@
 { config, lib, pkgs, ... }:
 let
   manager = "/usr/lib/epitaph/init";
+  inherit (config.boot.epitaph) translator;
 
   units = pkgs.runCommandLocal "epitaph-units" {
     nativeBuildInputs = [ pkgs.buildPackages.python3 ];
@@ -64,14 +65,39 @@ in
     description = "Whether to include the translator for programs of the other architecture.";
   };
 
+  options.boot.epitaph.translator.saveForLogins = lib.mkOption {
+    type = lib.types.bool;
+    default = false;
+    description = ''
+      Whether login shells have the translator save its work in
+      {file}`epitaph/translations` below {env}`XDG_CACHE_HOME`, or
+      {file}`~/.cache` without it. Programs of the other architecture then
+      start faster from the second run on. Any process of a user can put
+      machine code there that the user's other translated programs run.
+    '';
+  };
+
   config = {
+    # Nobody else can write to it, or the translator would not use it. A user
+    # who has set the variable, also to nothing, keeps that.
+    environment.loginShellInit = lib.mkIf (translator.enable && translator.saveForLogins) ''
+      if [ -z "''${EPITAPH_TRANSLATOR_CACHE+set}" ] && [ -n "$HOME" ]; then
+        EPITAPH_TRANSLATOR_CACHE="''${XDG_CACHE_HOME:-$HOME/.cache}/epitaph/translations"
+        if [ -d "$EPITAPH_TRANSLATOR_CACHE" ] || mkdir -p -m 700 "$EPITAPH_TRANSLATOR_CACHE" 2> /dev/null; then
+          export EPITAPH_TRANSLATOR_CACHE
+        else
+          unset EPITAPH_TRANSLATOR_CACHE
+        fi
+      fi
+    '';
+
     # The image builder supplies the translator beside the manager. Only
     # the choice to include it belongs to the NixOS generation.
     system.systemBuilderCommands = lib.mkMerge [
       (''
         echo 'barriers=${config.boot.epitaph.barriers}' > "$out/epitaph-manager"
         ln -s ${units} "$out/epitaph-units"
-      '' + lib.optionalString config.boot.epitaph.translator.enable ''
+      '' + lib.optionalString translator.enable ''
         touch "$out/epitaph-translator"
       '')
       # After the commands that install the script.
@@ -81,7 +107,7 @@ in
       ''))
     ];
 
-    nix.settings = lib.mkIf config.boot.epitaph.translator.enable {
+    nix.settings = lib.mkIf translator.enable {
       extra-platforms = [
         (if pkgs.stdenv.hostPlatform.isAarch64 then "x86_64-linux" else "aarch64-linux")
       ];

@@ -309,7 +309,8 @@ with `mkdir -m 700 "$HOME/translations"` and run
 `getenv`, even if it is empty or longer than 4,000 bytes. Unset the variable or
 set it to an empty value to disable both reads and writes. To clear the cache,
 stop writers and remove the files `units-arm.*` and `units-x86.*` from that
-directory.
+directory. On NixOS `boot.epitaph.translator.saveForLogins` [does this for
+logins](nixos.md#saved-translations).
 
 Each file that programs run code from has a file of translations: the
 executable, its loader and every library. All programs with the same libc so
