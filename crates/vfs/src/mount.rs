@@ -16,7 +16,8 @@ use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, O
 
 use abi::Errno;
 use cred::UserNs;
-use spin::{Mutex, MutexGuard, Once, RwLock};
+use lock::{Mutex, MutexGuard};
+use spin::{Once, RwLock};
 
 use crate::confine::Ruled;
 use crate::dentry::Dentry;

@@ -32,7 +32,7 @@ use core::ops::Bound;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use abi::{InotifyEvent, Pod, WatchMask};
-use spin::Mutex;
+use lock::Mutex;
 
 pub(crate) use self::group::{evicted, unmounted_at, Slots, OPEN_EXEC, RENAME};
 pub use self::group::{set_actor, Actor, Event as GroupEvent, Extent, Group, GROUP_LIMITS};

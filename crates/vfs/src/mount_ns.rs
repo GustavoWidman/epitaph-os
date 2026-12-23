@@ -9,7 +9,8 @@ use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use cred::{Capability, Cred, NsCount, UserNs};
-use spin::{Mutex, Once};
+use lock::Mutex;
+use spin::Once;
 
 use crate::dentry::Dentry;
 use crate::hold::{holders, is_free, Member};

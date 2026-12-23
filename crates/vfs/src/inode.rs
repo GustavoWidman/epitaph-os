@@ -7,7 +7,7 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
 use abi::{FallocFlags, OpenFlags, Seals, Timespec};
-use spin::Mutex;
+use lock::Mutex;
 
 use crate::ahead::Nearby;
 use crate::names::Known;

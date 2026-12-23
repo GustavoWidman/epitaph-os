@@ -23,7 +23,7 @@ use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 use abi::{FallocFlags, Seals, Timespec};
 use cred::{Cred, FILE_CAPS_XATTR};
-use spin::{Mutex, MutexGuard};
+use lock::{Mutex, MutexGuard};
 
 pub use self::options::ramfs_mode;
 use self::{

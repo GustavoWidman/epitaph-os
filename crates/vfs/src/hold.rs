@@ -6,7 +6,8 @@ use alloc::vec::Vec;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use spin::{Mutex, Once};
+use lock::Mutex;
+use spin::Once;
 
 use crate::cpus::{self, Heat};
 use crate::mount::Mount;

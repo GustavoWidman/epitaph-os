@@ -7,7 +7,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use abi::{OpenFlags, Stat, Statx, StatxTimestamp, Timespec, WatchMask};
 use cred::{Capability, Cred, UserNs};
 use landlock::Fs;
-use spin::{Mutex, Once};
+use lock::Mutex;
+use spin::Once;
 
 use crate::cpus::{self, Apart, Heat};
 use crate::dentry::Dentry;

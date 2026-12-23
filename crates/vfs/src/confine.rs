@@ -11,7 +11,7 @@ use alloc::{
 
 use cred::Cred;
 use landlock::{Anchor, Domain, Fs, Moved, Object, Pin, Refer};
-use spin::Mutex;
+use lock::Mutex;
 
 use crate::notify::Identity;
 use crate::path::Path;
