@@ -260,7 +260,8 @@ impl<F: Files> Manager<F> {
                 reader.read(execution::DEFAULT_LIMITS, &self.default_limits(), &());
                 reader.read(Self::LOG_CONTROL, self, &());
                 reader.read(BOOT, &self.boot, &());
-                reader.read(WATCHDOG, &self.watchdog, &());
+                reader.read(WATCHDOG, &self.ping, &());
+                reader.read(Self::WATCHDOG, self, &());
                 reader.read(REBOOTS, &(), &());
                 if let Some(environment) = inputs.environment {
                     reader.read(Self::ENVIRONMENT, self, environment);
@@ -390,7 +391,8 @@ impl<F: Files> Manager<F> {
         reader.read(Self::SUMMARY, self, &());
         reader.read(Self::DEFAULTS, self, &());
         reader.read(execution::DEFAULT_LIMITS, &self.default_limits(), &());
-        reader.read(WATCHDOG, &self.watchdog, &());
+        reader.read(WATCHDOG, &self.ping, &());
+        reader.read(Self::WATCHDOG, self, &());
         let loaded = self.canonical().count();
         reader.read(LOADED, &loaded, &());
         reader.found
@@ -442,6 +444,12 @@ impl<F: Files> Manager<F> {
             }
         }),
     ];
+
+    /// The time that the end of a restart may take, or 0 if nothing bounds it.
+    const WATCHDOG: Table<Self> = &[row("RebootWatchdogUSec", "t", |m, _| {
+        let seconds = m.watchdog.end(true);
+        U64(seconds.map_or(0, |seconds| u64::from(seconds) * SEC))
+    })];
 
     /// What units have of the manager.
     const DEFAULTS: Table<Self> = &[

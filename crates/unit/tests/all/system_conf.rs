@@ -128,7 +128,7 @@ fn a_later_file_wins_and_an_empty_value_takes_back() {
 #[test]
 fn says_what_is_not_followed() {
     let (defaults, problems) = read(
-        "RuntimeWatchdogSec=30s\n\
+        "KExecWatchdogSec=30s\n\
          NoNewPrivileges=no\n\
          DefaultMemoryPressureWatch=auto\n\
          DefaultCPUPressureWatch=auto\n\
@@ -142,7 +142,7 @@ fn says_what_is_not_followed() {
     assert_eq!(
         problems,
         [
-            "system.conf: RuntimeWatchdogSec= is not supported",
+            "system.conf: KExecWatchdogSec= is not supported",
             "system.conf: DefaultLimitNOFILE=many: not a resource limit",
             "system.conf: DefaultLimitNPROC=2:1: the soft limit is above the hard one",
             "system.conf: DefaultTimeoutSec=1: unknown setting",
