@@ -16,14 +16,17 @@ use std::time::{Duration, Instant};
 
 use cases::fail;
 use cases::identity::become_user;
-use cases::raw::{call, Sys, ENOMEM};
+use cases::mount_fds::fsopen;
+use cases::namespaces::{unshare, CLONE_NEWNS, CLONE_NEWUSER};
+use cases::raw::{call, Sys, EINVAL, ENOMEM};
 use disk::written::{must, Rng};
 
 const MIB: usize = 1 << 20;
 const SIGKILL: i32 = 9;
+const FSCONFIG_SET_STRING: u64 = 1;
 
 /// How a program takes memory.
-const HOGS: [&str; 7] = [
+const HOGS: [&str; 8] = [
     "touch",
     "threads",
     "read",
@@ -31,6 +34,7 @@ const HOGS: [&str; 7] = [
     "polls",
     "watchers",
     "arguments",
+    "options",
 ];
 /// How many threads work on files meanwhile.
 const WORKERS: usize = 2;
@@ -52,6 +56,10 @@ const DESCRIPTORS: u64 = 4096;
 const LEFT_FOR_WATCHERS: usize = 4 * MIB;
 /// How many arguments a program is started with: almost as many as may be.
 const ARGUMENTS: usize = 600_000;
+/// How often an option of a filesystem is set, and with how long a value: more
+/// in all than is left.
+const OPTIONS: usize = 200_000;
+const VALUE: usize = 240;
 const RLIMIT_STACK: u64 = 3;
 const RLIMIT_NOFILE: u64 = 7;
 const POLLIN: u64 = 1;
@@ -181,6 +189,35 @@ fn take_by_arguments(total: usize) {
     drop(held);
 }
 
+/// Takes most of the memory and sets an option of a filesystem that is never
+/// made again and again, as the root of a user namespace, until no more is
+/// taken. Then takes what is left.
+fn take_by_options(total: usize) {
+    become_user(NOBODY, NOBODY, &[]);
+    let made =
+        |result: Result<u64, i32>, what| must(result.map_err(io::Error::from_raw_os_error), what);
+    made(unshare(CLONE_NEWUSER | CLONE_NEWNS), "unshare");
+    let context = made(fsopen("tmpfs"), "fsopen");
+    let value = format!("{:0>VALUE$}\0", "755");
+    let set = [
+        context,
+        FSCONFIG_SET_STRING,
+        c"mode".as_ptr() as u64,
+        value.as_ptr() as u64,
+        0,
+    ];
+    let held = take_all_but(LEFT);
+    for _ in 0..OPTIONS {
+        match call(Sys::fsconfig, set) {
+            Ok(_) => {}
+            Err(EINVAL | ENOMEM) => break,
+            Err(err) => fail(format!("fsconfig: {err}")),
+        }
+    }
+    take(total, "touch");
+    drop(held);
+}
+
 fn hog(how: &str) -> ! {
     let total = meminfo("MemTotal");
     match how {
@@ -193,6 +230,7 @@ fn hog(how: &str) -> ! {
         "polls" => take_by_waits(total, false),
         "watchers" => take_by_waits(total, true),
         "arguments" => take_by_arguments(total),
+        "options" => take_by_options(total),
         _ => take(total, how),
     }
     fail("more memory than the machine has")
