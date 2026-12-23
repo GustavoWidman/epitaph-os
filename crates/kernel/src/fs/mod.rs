@@ -423,9 +423,9 @@ pub fn forget_names() {
 /// filesystem and every block device, as `/proc/sys/vm/drop_caches` asks.
 pub fn drop_caches() {
     forget_names();
-    for root in vfs().every_mount() {
+    vfs().visit_every_mount(|root| {
         root.filesystem().drop_caches();
-    }
+    });
     for device in block::devices() {
         device.cache.drop_unused();
     }

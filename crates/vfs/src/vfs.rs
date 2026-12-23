@@ -137,9 +137,10 @@ impl Vfs {
         Mount::new(fs, root, flags, true).root_path()
     }
 
-    /// A root of every mount of every namespace.
-    pub fn every_mount(&self) -> Vec<Path> {
-        self.mounts.every_mount()
+    /// Shows the root of every mount of every namespace, as
+    /// [`MountNs::visit_roots`] does.
+    pub fn visit_every_mount(&self, visit: impl FnMut(&Path)) {
+        self.mounts.visit_every_mount(visit);
     }
 
     /// Whether something is mounted on the file at `path` in the namespace

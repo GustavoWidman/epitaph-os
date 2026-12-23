@@ -54,6 +54,8 @@ const MS_SHARED: u64 = 1 << 20;
 const ROOT: u64 = u64::MAX;
 const LISTMOUNT_REVERSE: u32 = 1;
 const LISTMOUNT_MAX: u64 = 1_000_000;
+/// How many ids it tells at a time.
+const AT_ONCE: usize = 128;
 
 /// `struct statmount` without the texts behind it. A field of a text holds
 /// its place among them.
@@ -360,22 +362,37 @@ pub fn listmount(request: u64, ids: u64, room: u64, flags: u32) -> Result {
         ROOT => root,
         id => mount_in(&ns, &root, id)?,
     };
-    let mut found = Vec::new();
-    ns.visit_roots(|mount| {
-        let id = unique(mount.mount_id());
-        if id != request.id && mount.is_under(&top) {
-            found.push(id);
+    let back = flags & LISTMOUNT_REVERSE != 0;
+    let mut next = match after.checked_sub(UNIQUE) {
+        Some(after) if back => after - 1,
+        Some(after) => after + 1,
+        None if back => u64::MAX,
+        None => 0,
+    };
+    let mut told = 0;
+    let mut some = Vec::with_capacity(AT_ONCE.min(room as usize) * size_of::<u64>());
+    while told < room {
+        let most = AT_ONCE.min((room - told) as usize);
+        some.clear();
+        let from = next;
+        let look = |mount: &Path| {
+            let id = mount.mount_id();
+            if unique(id) != request.id && mount.is_under(&top) {
+                some.extend(unique(id).to_le_bytes());
+                next = if back { id - 1 } else { id + 1 };
+            }
+            some.len() < most * size_of::<u64>()
+        };
+        match back {
+            true => ns.visit_roots_back_from(from, look),
+            false => ns.visit_roots_from(from, look),
         }
-    });
-    found.sort_unstable();
-    if flags & LISTMOUNT_REVERSE != 0 {
-        found.reverse();
-        found.retain(|&id| after == 0 || id < after);
-    } else {
-        found.retain(|&id| id > after);
+        uaccess::copy_to_user(ids.wrapping_add(told * size_of::<u64>() as u64), &some)?;
+        let count = some.len() / size_of::<u64>();
+        told += count as u64;
+        if count < most {
+            break;
+        }
     }
-    found.truncate(room as usize);
-    let bytes: Vec<u8> = found.iter().flat_map(|id| id.to_le_bytes()).collect();
-    uaccess::copy_to_user(ids, &bytes)?;
-    Ok(found.len() as u64)
+    Ok(told)
 }
