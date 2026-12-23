@@ -4835,8 +4835,10 @@ impl Inode for Node {
             let written = self.mtime.lock();
             let raw = self.raw.lock();
             let until = if raw.flags & (vfs::flags::IMMUTABLE | vfs::flags::NOATIME) != 0
-                || raw.file_type() != ext4::FileType::Regular
-            {
+                || !matches!(
+                    raw.file_type(),
+                    ext4::FileType::Regular | ext4::FileType::Symlink
+                ) {
                 i64::MAX
             } else if raw.atime > written.unwrap_or(raw.mtime).max(raw.ctime) {
                 raw.atime.sec.saturating_add(DAY)

@@ -668,13 +668,14 @@ pub trait Inode: Any + Send + Sync {
         Err(Errno::EOPNOTSUPP)
     }
 
-    /// Whether [`Inode::accessed`] may have something to do. Every read asks,
-    /// so the answer has to be cheap.
+    /// Whether [`Inode::accessed`] may have something to do. Every read of a
+    /// file and every walk that follows a symlink asks, so the answer has to be cheap.
     fn awaits_access(&self, _times: AccessTimes) -> bool {
         false
     }
 
-    /// Records a read through a mount that keeps access times.
+    /// Records a read, or that a walk followed the symlink, through a mount
+    /// that keeps access times.
     fn accessed(&self, _times: AccessTimes) {}
 
     /// Adds to a `statx` result what only the filesystem knows, with the
