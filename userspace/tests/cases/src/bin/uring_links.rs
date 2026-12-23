@@ -481,6 +481,37 @@ fn spent_timeouts() {
     expect(order(ring, 2), want, "cancel all of the name");
 }
 
+/// A timeout with another time is there for whatever comes behind the update,
+/// also in the same submission.
+fn updated_at_once() {
+    let ring = &Ring::new(16);
+    let (short, long) = (Time::millis(20), Time::millis(60_000));
+    let timer = timeout(1, &long, 0, 0);
+    let remove = Sqe::new(Op::TIMEOUT_REMOVE, 9).at(1, 0);
+    let cancel = Sqe::new(Op::ASYNC_CANCEL, 9).at(1, 0);
+    let to = |time: &Time| remove.off(time.address()).op_flags(UPDATE);
+    for (last, what) in [(remove, "update, remove"), (cancel, "update, cancel")] {
+        ring.start(&[timer, to(&long), last]);
+        let want = vec![(1, -ECANCELED), (9, 0), (9, 0)];
+        expect(ring.results(3), want, what);
+    }
+    let start = Instant::now();
+    ring.start(&[timer, to(&long), to(&short)]);
+    let want = vec![(1, -ETIME), (9, 0), (9, 0)];
+    expect(ring.results(3), want, "update twice");
+    since(start, 20, "the last of two times");
+
+    let (reader, _writer) = pipe();
+    let mut buf = [0; 8];
+    let read = Sqe::new(Op::READ, 2).on(&reader).into(&mut buf);
+    let limit = Sqe::new(Op::LINK_TIMEOUT, 1).at(long.address(), 1);
+    let to = |time: &Time| to(time).op_flags(UPDATE | LINK_UPDATE);
+    ring.start(&[read.with(LINK), limit]);
+    ring.start(&[to(&long), to(&short)]);
+    let want = vec![(1, -ETIME), (2, -ECANCELED), (9, 0), (9, 0)];
+    expect(ring.results(4), want, "update the limit of a request twice");
+}
+
 /// The nanoseconds of a time may be more than a second, but not less than
 /// nothing.
 fn odd_times() {
@@ -637,6 +668,7 @@ fn main() {
     multishot_timeouts();
     removed_timeouts();
     spent_timeouts();
+    updated_at_once();
     odd_times();
     updated_clocks();
     linked_timeouts();
