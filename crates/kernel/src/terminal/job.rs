@@ -68,7 +68,9 @@ pub fn start_session(process: &Arc<Process>) -> Result<(), Errno> {
     let old = {
         let _relations = RELATIONS.lock();
         process::group::lead(process)?;
-        core::mem::take(&mut *process.controlling.lock())
+        // Let go of before the relations, whose guard lets interrupts in.
+        let mut controlling = process.controlling.lock();
+        core::mem::take(&mut *controlling)
     };
     drop(old);
     Ok(())
@@ -189,7 +191,9 @@ pub fn give_up(terminal: &Arc<Terminal>) -> Result<(), Errno> {
     } else {
         let own = {
             let _relations = RELATIONS.lock();
-            process.controlling.lock().terminal.take()
+            // Let go of before the relations, whose guard lets interrupts in.
+            let mut controlling = process.controlling.lock();
+            controlling.terminal.take()
         };
         drop(own);
     }
