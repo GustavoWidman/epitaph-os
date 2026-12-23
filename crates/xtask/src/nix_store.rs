@@ -77,11 +77,19 @@ const BASE_PACKAGES: [&str; 10] = [
 /// Fetches `packages` of the workspace's nixpkgs for `target`, each named by
 /// its attribute, and [`BASE_PACKAGES`], with their closure.
 pub(crate) fn fetch_packages(target: Target, packages: &[String]) -> Result<Store, String> {
-    let root = workspace_root();
-    let installables = packages
+    let names: Vec<&str> = packages
         .iter()
         .map(String::as_str)
         .chain(BASE_PACKAGES)
+        .collect();
+    fetch_only(target, &names)
+}
+
+/// Fetches `packages` as [`fetch_packages`] does, and nothing beside them.
+pub(crate) fn fetch_only(target: Target, packages: &[&str]) -> Result<Store, String> {
+    let root = workspace_root();
+    let installables = packages
+        .iter()
         .map(|name| format!("nixpkgs#legacyPackages.{}-linux.{name}", target.as_str()));
     let output = run_for_output(
         Command::new("nix")
