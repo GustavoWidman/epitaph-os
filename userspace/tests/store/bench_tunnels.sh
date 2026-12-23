@@ -56,7 +56,7 @@ for pair in eth0:10.86.0.3 ipip:10.87.0.3 gretap:10.88.0.3 fou:10.89.0.3; do
 done
 
 # Each to an end of its own, in one batch.
-for count in 1000 4000; do
+for count in 500 2000; do
     for i in $(seq $count); do
         echo "link add t$i type ipip local 10.86.0.2 remote 10.$((90 + i / 62500)).$((i / 250 % 250)).$((i % 250 + 1))"
     done > batch
