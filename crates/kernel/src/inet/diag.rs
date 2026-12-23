@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     namespace::Net,
-    walk::{Walk, MOST},
+    walk::{ByKey, Walk, MOST},
 };
 
 /// The state of a socket without a connection.
@@ -45,60 +45,60 @@ enum Of {
     /// only have a port.
     Tcp {
         bound: bool,
+        walk: ByKey<u64>,
     },
-    Udp,
+    Udp(Walk),
     /// Ping sockets are in no such list, as on Linux.
-    Raw,
+    Raw(Walk),
 }
 
 /// A walk through the sockets that speak a protocol.
 #[derive(Clone, Copy)]
-pub struct Sockets {
-    of: Of,
-    walk: Walk,
-}
+pub struct Sockets(Of);
 
 impl Sockets {
     /// From the first that speaks `protocol`, if there is a list of those.
     /// `bound` asks for TCP's sockets that only have a port as well.
     pub fn of(protocol: u8, bound: bool) -> Option<Sockets> {
-        let of = match protocol {
-            ip::TCP => Of::Tcp { bound },
-            ip::UDP => Of::Udp,
-            RAW_PROTOCOL => Of::Raw,
+        Some(Sockets(match protocol {
+            ip::TCP => Of::Tcp {
+                bound,
+                walk: ByKey::default(),
+            },
+            ip::UDP => Of::Udp(Walk::default()),
+            RAW_PROTOCOL => Of::Raw(Walk::default()),
             _ => return None,
-        };
-        let walk = Walk::default();
-        Some(Sockets { of, walk })
+        }))
     }
 
     /// Goes on through those of `net` until `visit` is false for one, before
     /// which it stays. True at the end.
     pub fn on(&mut self, net: &Net, mut visit: impl FnMut(Shown) -> bool) -> bool {
-        let (walk, inet) = (&mut self.walk, &net.inet);
-        match self.of {
-            Of::Tcp { bound } => {
-                let count = TCP_SECTIONS + if bound { SHARDS } else { 0 };
+        let inet = &net.inet;
+        match &mut self.0 {
+            Of::Tcp { bound, walk } => {
+                let count = TCP_SECTIONS + if *bound { SHARDS } else { 0 };
                 let list = |section: usize, from| {
-                    let shard = section.checked_sub(TCP_SECTIONS);
-                    let rows = match shard {
+                    Ok(match section.checked_sub(TCP_SECTIONS) {
                         Some(shard) => bound_tcp_sockets(net, shard, from),
                         None => tcp_sockets(net, section, from),
-                    };
-                    let with_kind = |row| Some((shard.is_some(), row?));
-                    rows.into_iter().map(with_kind).collect()
+                    })
                 };
-                // One may have closed or connected since it was listed.
-                walk.on(count, list, |(only_bound, row)| {
-                    let shown = shown(row);
+                let visit = |section, _, row: Option<Row>| {
+                    let Some(shown) = row.map(shown) else {
+                        return true;
+                    };
+                    // One may have closed or connected since it was listed.
+                    let only_bound = section >= TCP_SECTIONS;
                     only_bound != (shown.line.state == CLOSED) || visit(shown)
-                })
+                };
+                walk.on((0..count).enumerate(), list, visit) == Ok(true)
             }
-            Of::Udp => {
+            Of::Udp(walk) => {
                 let list = |shard, from| inet.udp.sockets_from(shard, from, MOST);
                 walk.on(SHARDS, list, |socket| visit(socket.shown()))
             }
-            Of::Raw => {
+            Of::Raw(walk) => {
                 let list = |_, from| inet.raw.sockets_from(from, MOST);
                 walk.on(1, list, |socket| socket.ping || visit(socket.shown()))
             }

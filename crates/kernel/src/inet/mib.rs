@@ -15,14 +15,14 @@ use super::{
     ports::SHARDS,
     proc::{tcp_sockets, TCP_SECTIONS},
     stats::{Stat, Stats},
-    tcp::{Row, TcpSocket, BUCKETS},
+    tcp::{Row, TcpSocket, PARTS},
     udp::UdpSocket,
     Family,
 };
 use crate::{
     namespace::Net,
     procfs::Lines,
-    walk::{Walk, MOST},
+    walk::{ByKey, Walk, MOST},
 };
 
 /// Two lines of a table, the names and the numbers.
@@ -35,8 +35,8 @@ fn table(out: &mut Lines, name: &str, rows: &[(&str, i64)]) {
 
 /// Has `visit` see every connection that has a socket.
 fn of_connections(net: &Net, mut visit: impl FnMut(&TcpSocket)) {
-    let list = |bucket, from| net.inet.connections.some(bucket, from, MOST);
-    Walk::default().on(BUCKETS, list, |row| {
+    let list = |part, from| Ok(net.inet.connections.some(part, from, MOST));
+    let _ = ByKey::default().on((0..PARTS).enumerate(), list, |_, _, row| {
         if let Row::Open(socket) = row {
             visit(&socket);
         }
@@ -363,9 +363,9 @@ impl Used {
             used.raw += usize::from(socket.family == family);
             true
         });
-        let tcp = |section, from| tcp_sockets(net, section, from);
-        Walk::default().on(TCP_SECTIONS, tcp, |row| {
-            if let Row::Open(socket) = row {
+        let tcp = |section, from| Ok(tcp_sockets(net, section, from));
+        let _ = ByKey::default().on((0..TCP_SECTIONS).enumerate(), tcp, |_, _, row| {
+            if let Some(Row::Open(socket)) = row {
                 let line = socket.proc_entry();
                 used.tcp += usize::from(line.v6 == v6);
                 used.orphans += usize::from(line.v6 == v6 && line.inode == 0);

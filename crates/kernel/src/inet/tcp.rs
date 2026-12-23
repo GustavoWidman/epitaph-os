@@ -61,7 +61,7 @@ mod turns;
 
 #[cfg(feature = "ktest")]
 pub use table::Count;
-pub use table::{default_limit, Connections, Line, Row, BUCKETS};
+pub use table::{default_limit, Connections, Line, Row, PARTS};
 use table::{Choice, Closed, Found, Key};
 pub use turns::{Take, PIECES};
 

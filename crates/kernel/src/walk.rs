@@ -12,6 +12,7 @@ pub const MOST: usize = 32;
 /// How far somebody got in a table whose entries have keys in an order, in
 /// each of its sections. The others may come and go meanwhile, and none is
 /// missed or seen twice.
+#[derive(Clone, Copy)]
 pub struct ByKey<K> {
     section: usize,
     /// The first entry that was not visited, or the last that was.
