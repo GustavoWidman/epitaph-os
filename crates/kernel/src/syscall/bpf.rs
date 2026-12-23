@@ -20,6 +20,7 @@ use vfs::{FileOps, OpenFile, PollEvents};
 use super::Result;
 use crate::{
     cgroup::{self, Filter},
+    mm::asked,
     process,
     sync::SpinLock,
     time, uaccess,
@@ -318,7 +319,7 @@ fn load(attributes: &Attributes) -> Result {
     }
     let bytes = uaccess::read_vec(attributes.long(8), count * Instruction::SIZE)?;
     let (chunks, _) = bytes.as_chunks();
-    let instructions = chunks.iter().copied().map(Instruction::decode).collect();
+    let instructions = asked::list(count, chunks.iter().copied().map(Instruction::decode))?;
     uaccess::read::<u8>(attributes.long(16))?;
     let name = name(attributes, 48)?;
     let mut error = Errno::EBADF;

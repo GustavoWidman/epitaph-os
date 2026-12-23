@@ -13,7 +13,7 @@ use cred::Capability;
 use vfs::{FileOps, OpenFile, PollEvents};
 
 use super::{capable, file, name, Attributes, Fields, Result};
-use crate::{process, sync::IrqSpinLock, uaccess};
+use crate::{mm::asked, process, sync::IrqSpinLock, uaccess};
 
 const HASH: u32 = 1;
 const ARRAY: u32 = 2;
@@ -354,9 +354,7 @@ pub(super) fn create(attr: &Attributes) -> Result {
             if count > 8 * 1024 * 1024 {
                 return Err(Errno::ENOMEM);
             }
-            let mut words = Vec::new();
-            words.try_reserve_exact(count).map_err(|_| Errno::ENOMEM)?;
-            words.resize_with(count, AtomicU64::default);
+            let words = asked::list(count, (0..count).map(|_| AtomicU64::default()))?;
             Data::Array(Arc::new(words))
         }
         HASH => Data::Hash(IrqSpinLock::default(), Arc::default()),
@@ -413,12 +411,9 @@ pub(super) fn element(command: u32, attr: &Attributes) -> Result {
     match command {
         1 => {
             let entry = table.lookup(&key).ok_or(Errno::ENOENT)?;
-            let mut bytes: Vec<_> = entry
-                .words()
-                .iter()
-                .flat_map(|word| word.load(Ordering::Relaxed).to_ne_bytes())
-                .collect();
-            bytes.truncate(table.value);
+            let words = entry.words().iter();
+            let bytes = words.flat_map(|word| word.load(Ordering::Relaxed).to_ne_bytes());
+            let bytes = asked::list(table.value, bytes)?;
             uaccess::copy_to_user(value, &bytes)?;
             Ok(0)
         }

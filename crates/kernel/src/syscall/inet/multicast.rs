@@ -4,7 +4,7 @@ use abi::{
     socket::{AF_INET, AF_INET6},
     Errno,
 };
-use alloc::{vec, vec::Vec};
+use alloc::vec;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use super::{
@@ -13,6 +13,7 @@ use super::{
 };
 use crate::{
     inet::multicast::{interface, limit, Change, Filter},
+    mm::asked,
     uaccess,
 };
 
@@ -183,21 +184,18 @@ pub(super) fn membership(
             if mode > 1 || count > (len - size) / width {
                 return Err(Errno::EINVAL);
             }
-            let mut bytes = vec![0; count * width];
+            let mut bytes = asked::filled(0, count * width)?;
             uaccess::copy_from_user(
                 value.checked_add(size as u64).ok_or(Errno::EFAULT)?,
                 &mut bytes,
             )?;
-            let sources = bytes
-                .chunks_exact(width)
-                .map(|source| {
-                    if width == 4 {
-                        Ok(IpAddr::V4(v4(source, 0)))
-                    } else {
-                        storage(source, six)
-                    }
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let mut sources = asked::room(count)?;
+            for source in bytes.chunks_exact(width) {
+                sources.push(match width {
+                    4 => IpAddr::V4(v4(source, 0)),
+                    _ => storage(source, six)?,
+                });
+            }
             Change::Replace(Filter {
                 include: mode == 1,
                 sources,
@@ -284,9 +282,11 @@ pub(super) fn get(socket: &Socket, six: bool, name: u32, room: OptionRoom) -> Re
         .filter(id(socket)?, index, group)
         .ok_or(Errno::EADDRNOTAVAIL)?;
     let max = (word(&data, size - 4) as usize).min((len - size) / width);
+    let count = filter.sources.len().min(max);
+    let mut data = asked::list(size + count * width, data)?;
     data[size - 8..size - 4].copy_from_slice(&u32::from(filter.include).to_ne_bytes());
     data[size - 4..].copy_from_slice(&(filter.sources.len() as u32).to_ne_bytes());
-    for &source in filter.sources.iter().take(max) {
+    for &source in filter.sources.iter().take(count) {
         if width == 4 {
             if let IpAddr::V4(addr) = source {
                 data.extend(addr.octets());

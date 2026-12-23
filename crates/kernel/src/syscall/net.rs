@@ -3,7 +3,7 @@
 //! fail with `EAFNOSUPPORT`. These handlers move addresses, messages and
 //! control data between user memory and the canonical types of `unix`.
 
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
 use core::ops::Deref;
 
 use abi::{
@@ -25,6 +25,7 @@ use crate::{
     cgroup::memory,
     fs::vfs,
     inet::buffers::{RECEIVE_BUFFER, SEND_BUFFER},
+    mm::asked,
     namespace::Net,
     netdev::socket::Kept,
     pidfd::{self, PidFd},
@@ -1027,7 +1028,7 @@ fn read_control(Control { address, length }: Control) -> Result<Ancillary> {
     let bytes = match short.get_mut(..length as usize) {
         Some(bytes) => bytes,
         None => {
-            long = vec![0; length as usize];
+            long = asked::filled(0, length as usize).map_err(|_| Errno::ENOBUFS)?;
             &mut long[..]
         }
     };

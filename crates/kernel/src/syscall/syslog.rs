@@ -50,7 +50,7 @@ pub fn syslog(action: i32, buf: u64, len: i32) -> Result {
                 uaccess::copy_to_user(buf, &text)?;
                 return Ok(text.len() as u64);
             }
-            let (text, end) = syslog::last(len);
+            let (text, end) = syslog::last(len)?;
             uaccess::copy_to_user(buf, &text)?;
             if action == SYSLOG_ACTION_READ_CLEAR {
                 syslog::clear(end);

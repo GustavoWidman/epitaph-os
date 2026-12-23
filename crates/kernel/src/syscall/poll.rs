@@ -15,6 +15,7 @@ use super::{
 };
 use crate::{
     cgroup::memory,
+    mm::asked,
     poll::{self, ALWAYS},
     process::{
         current, persona,
@@ -53,13 +54,6 @@ const FEW: usize = 64;
 /// How many descriptors a call watches before it settles what that took.
 const STEP: usize = 1024;
 
-/// An empty list with room for what a call keeps of `count` descriptors.
-fn list<T>(count: usize) -> Result<Vec<T>> {
-    let mut list = Vec::new();
-    list.try_reserve_exact(count).map_err(|_| Errno::ENOMEM)?;
-    Ok(list)
-}
-
 /// Waits for the memory that a call takes for `count` descriptors, if they
 /// are many.
 fn wait_for_room(count: usize, restart: Restart) -> Result<()> {
@@ -95,7 +89,7 @@ fn wait(targets: &mut [Target], deadline: Option<Instant>, restart: Restart) -> 
         return Ok(0);
     }
     let watcher: Arc<dyn Watcher> = sched::current();
-    let mut heads: Vec<Arc<dyn PollHead>> = list(targets.len())?;
+    let mut heads: Vec<Arc<dyn PollHead>> = asked::room(targets.len())?;
     let mut watched = Ok(());
     for (index, target) in targets.iter().enumerate() {
         if index > 0 && index.is_multiple_of(STEP) {
@@ -184,7 +178,7 @@ fn poll_fds(
         (bytes, Vec::with_capacity(count))
     } else {
         wait_for_room(count, restart)?;
-        (uaccess::read_vec(address, size)?, list(count)?)
+        (uaccess::read_vec(address, size)?, asked::room(count)?)
     };
     // A negative descriptor is skipped: no events, never ready.
     let asked = Pollfd::all_from(&bytes).filter(|fd| fd.fd >= 0);
@@ -305,22 +299,20 @@ fn select_fds(files: &FdTable, nfds: i32, sets: [u64; 3], deadline: Option<Insta
     }
     let nfds = nfds.min(files.limit() as i32);
     let words = (nfds as usize).div_ceil(64);
-    let mut bits = [vec![0u64; words], vec![0u64; words], vec![0u64; words]];
-    for (set, address) in bits.iter_mut().zip(sets) {
-        if address != 0 {
-            let mut bytes = vec![0u8; words * 8];
-            uaccess::copy_from_user(address, &mut bytes)?;
-            for (word, read) in set.iter_mut().zip(u64::all_from(&bytes)) {
-                *word = read;
-            }
-        }
-    }
+    let read = |address| match address {
+        0 => asked::filled(0u64, words),
+        address => asked::list(
+            words,
+            u64::all_from(&uaccess::read_vec(address, words * 8)?),
+        ),
+    };
+    let bits = [read(sets[0])?, read(sets[1])?, read(sets[2])?];
     let member = |set: &[u64], fd: i32| set[fd as usize / 64] & (1 << (fd % 64)) != 0;
     let asked = |word: usize| bits.iter().fold(0, |all, set| all | set[word]).count_ones();
     let count = (0..words).map(asked).sum::<u32>() as usize;
     wait_for_room(count, Restart::NoHandler)?;
-    let mut fds = list(count)?;
-    let mut targets = list(count)?;
+    let mut fds = asked::room(count)?;
+    let mut targets = asked::room(count)?;
     for fd in 0..nfds {
         let events = (0..3)
             .filter(|&set| member(&bits[set], fd))
@@ -334,21 +326,21 @@ fn select_fds(files: &FdTable, nfds: i32, sets: [u64; 3], deadline: Option<Insta
             });
         }
     }
+    let mut out = asked::filled(0u8, words * 8)?;
     wait(&mut targets, deadline, Restart::NoHandler)?;
     let mut count = 0;
     for set in 0..3 {
         if sets[set] == 0 {
             continue;
         }
-        let mut out = vec![0u64; words];
+        out.fill(0);
         for (fd, target) in fds.iter().zip(&targets) {
             if member(&bits[set], *fd) && target.revents.intersects(SELECT_SETS[set]) {
-                out[*fd as usize / 64] |= 1 << (fd % 64);
+                out[*fd as usize / 8] |= 1 << (fd % 8);
                 count += 1;
             }
         }
-        let bytes: Vec<u8> = out.iter().flat_map(|word| word.to_ne_bytes()).collect();
-        uaccess::copy_to_user(sets[set], &bytes)?;
+        uaccess::copy_to_user(sets[set], &out)?;
     }
     Ok(count)
 }

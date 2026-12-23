@@ -11,6 +11,7 @@ use vfs::{Errno, FileOps, OpenFile, PollEvents, PollHead, Result, Whence};
 
 use super::{readers, LOG, RESTRICTED};
 use crate::{
+    mm::asked,
     process::{self, signal::Restart},
     sync::SpinLock,
 };
@@ -68,11 +69,9 @@ struct Lines {
 }
 
 impl Lines {
-    fn new(room: usize) -> Lines {
-        Lines {
-            text: Vec::with_capacity(room),
-            room,
-        }
+    fn new(room: usize) -> Result<Lines> {
+        let text = asked::room(room)?;
+        Ok(Lines { text, room })
     }
 
     /// Adds the lines of a message from byte `from` on, as far as there is
@@ -91,8 +90,8 @@ impl Lines {
 
 /// As many whole messages that the one reader has not had as fit `len` bytes,
 /// or the beginning of one that does not.
-fn take(len: usize) -> Vec<u8> {
-    let mut out = Lines::new(len.min(READ_MAX));
+fn take(len: usize) -> Result<Vec<u8>> {
+    let mut out = Lines::new(len.min(READ_MAX))?;
     let mut text = [0; TEXT_MAX];
     let mut reader = READER.lock();
     reader.settle();
@@ -115,14 +114,17 @@ fn take(len: usize) -> Vec<u8> {
             had: 0,
         };
     }
-    out.text
+    Ok(out.text)
 }
 
 /// [`take`], once there is a message.
 pub fn read(len: usize) -> Result<Vec<u8>> {
-    let ready = || Some(take(len)).filter(|taken| !taken.is_empty());
+    let ready = || match take(len) {
+        Ok(taken) if taken.is_empty() => None,
+        taken => Some(taken),
+    };
     let taken = readers().wait(PollEvents::IN, None, Restart::Sys, ready)?;
-    Ok(taken.expect("an untimed wait ends with a value"))
+    taken.expect("an untimed wait ends with a value")
 }
 
 /// How much the one reader has not had.
@@ -134,14 +136,14 @@ pub fn unread() -> usize {
 
 /// The last messages that nobody cleared, as many as fit `len` bytes, and
 /// where they end.
-pub fn last(len: usize) -> (Vec<u8>, Cursor) {
+pub fn last(len: usize) -> Result<(Vec<u8>, Cursor)> {
     let mut next = cleared();
     let total = {
         let log = LOG.lock();
         next = log.last(next, len);
         log.lines_len(next)
     };
-    let mut out = Lines::new(total);
+    let mut out = Lines::new(total)?;
     let mut text = [0; TEXT_MAX];
     loop {
         let found = LOG.lock().read(next, &mut text);
@@ -155,7 +157,7 @@ pub fn last(len: usize) -> (Vec<u8>, Cursor) {
         out.add(&record, &text, 0);
         next = after;
     }
-    (out.text, next)
+    Ok((out.text, next))
 }
 
 /// Hides what comes before `end`.

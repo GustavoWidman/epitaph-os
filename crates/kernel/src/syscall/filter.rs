@@ -10,7 +10,7 @@ use super::{
     inet::{int, read_int},
     Result,
 };
-use crate::{inet::filter::Filter, uaccess};
+use crate::{inet::filter::Filter, mm::asked, uaccess};
 
 const SO_ATTACH_FILTER: u32 = 26;
 const SO_DETACH_FILTER: u32 = 27;
@@ -43,7 +43,7 @@ impl Listing {
         }
         let bytes = uaccess::read_vec(self.instructions, self.count * Instruction::SIZE)?;
         let (chunks, _) = bytes.as_chunks();
-        Ok(chunks.iter().copied().map(Instruction::decode).collect())
+        asked::list(self.count, chunks.iter().copied().map(Instruction::decode))
     }
 }
 
