@@ -13,6 +13,7 @@ use unit::mounts::id_map;
 use unit::name::Name;
 use unit::seccomp;
 
+use super::directories;
 use super::failure::{
     Failure, Step, CAPABILITIES, GROUP, KEYRING, NO_NEW_PRIVILEGES, SECCOMP, SECURE_BITS, USER,
 };
@@ -35,7 +36,8 @@ impl Identity {
     /// only while services run.
     pub fn find(unit: &Name, exec: &Exec, given: &mut DynamicUsers) -> Result<Identity, Failure> {
         let mut dynamic = |name: &str| {
-            let id = given.take(name, unit, users::is_taken());
+            let owners = directories::owners(exec);
+            let id = given.take(name, unit, owners, users::is_taken());
             id.map(|id| users::dynamic(name, id))
                 .ok_or_else(|| Failure {
                     status: USER,
