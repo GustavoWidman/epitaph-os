@@ -205,6 +205,11 @@ pub struct Offloads {
     pub uso: bool,
     /// It takes a packet in more than [`PIECES`](net::bytes::PIECES) pieces.
     pub long: bool,
+    /// It finishes the checksum of a packet inside one that a tunnel sent,
+    /// with whatever headers around it.
+    pub inner_checksum: bool,
+    /// It cuts all of these inside one that a tunnel sent.
+    pub tunnel: bool,
 }
 
 impl Offloads {
@@ -216,6 +221,8 @@ impl Offloads {
         tso6: true,
         uso: true,
         long: true,
+        inner_checksum: true,
+        tunnel: true,
     };
 }
 

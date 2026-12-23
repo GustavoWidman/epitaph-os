@@ -21,7 +21,7 @@ use net::{
     charge,
     checksum::Sum,
     conf::V4,
-    exception,
+    exception, gso,
     icmp::{Error, Quoted},
     ip::{self, Datagram, Route},
     route::{scope, Flow, Kind as RouteKind},
@@ -552,9 +552,16 @@ pub fn deliver_raw(net: &Net, datagram: &Datagram, protocol: u8, index: u32, cam
     if sockets.is_empty() {
         return false;
     }
+    let mut wanted = false;
+    if datagram.packet.inner() != 0 {
+        for packet in gso::on_wire(&datagram.packet) {
+            let deliver = |one| deliver_raw(net, &one, protocol, index, came_by);
+            wanted |= ip::parse(packet).is_ok_and(deliver);
+        }
+        return wanted;
+    }
     let data = raw_data(datagram, family);
     let reached = net.interface_reached(datagram.dst, index);
-    let mut wanted = false;
     for socket in &sockets {
         wanted |= socket.deliver(datagram, None, &data, came_by, reached);
     }
