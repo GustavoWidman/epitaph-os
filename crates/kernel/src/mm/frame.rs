@@ -512,7 +512,9 @@ fn note_shortage(lists: IrqSpinLockGuard<'_, FreeLists>) {
 }
 
 /// A frame from the cache, which refills from the free lists when empty.
-/// Cached frames are allocated blocks of order 0 that nobody owns.
+/// Cached frames are allocated blocks of order 0 that nobody owns. Those that
+/// stay in the cache may go to a program, so the last ones that are not for
+/// programs do not come along with one for the kernel.
 fn take_cached(frames: &mut cache::Stack<u32, { cache::FRAMES }>, purpose: Purpose) -> Option<u32> {
     if let Some(pfn) = frames.pop() {
         cache::count_cached(-1);
@@ -521,7 +523,8 @@ fn take_cached(frames: &mut cache::Stack<u32, { cache::FRAMES }>, purpose: Purpo
     let wanted = frames.refill_count();
     let mut lists = FRAMES.lock();
     let mut added = 0;
-    for _ in 0..wanted {
+    for at in 0..wanted {
+        let purpose = if at == 0 { purpose } else { Purpose::Program };
         if !lists.serves(purpose, 1) {
             break;
         }

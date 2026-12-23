@@ -32,6 +32,7 @@ pub(super) const TESTS: &[Test] = &[
     ("returns_memory", returns_memory),
     ("spared_stacks", spared_stacks),
     ("one_object_left", one_object_left),
+    ("unshared_last_pages", unshared_last_pages),
 ];
 
 /// `memcpy`, `memmove`, `memset` and `memcmp` of every length that takes a
@@ -523,6 +524,23 @@ fn map_round_trip() -> TestResult {
     )?;
     frame::free_frames(frame, 0);
     Ok(())
+}
+
+/// A page for the kernel, taken when only those are left that are not for
+/// programs, brings none of them into the cache of the CPU, from which a
+/// program would get it.
+fn unshared_last_pages() -> TestResult {
+    let (own, others) = short_of_memory(|| {
+        let empty: Vec<_> = core::iter::from_fn(|| frame::alloc_frame(Purpose::Program)).collect();
+        let own = frame::alloc_frame(Purpose::Kernel);
+        let others = frame::alloc_frame(Purpose::Program);
+        for frame in empty.into_iter().chain(own).chain(others) {
+            frame::free_frames(frame, 0);
+        }
+        (own.is_some(), others.is_some())
+    })?;
+    check(own, "the kernel did not get one of its last pages")?;
+    check(!others, "a program got one of the kernel's last pages")
 }
 
 /// The threads of programs leave memory for the kernel's own.
