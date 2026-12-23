@@ -355,6 +355,8 @@ impl Device for Card {
             tso6: self.realtek,
             uso: false,
             long: false,
+            inner_checksum: false,
+            tunnel: false,
         }
     }
     fn permanent_mac(&self) -> Option<Mac> {

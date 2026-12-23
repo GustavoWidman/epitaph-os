@@ -515,6 +515,9 @@ impl Device for Net {
             tso6: true,
             uso: false,
             long: false,
+            // Nobody saw a card do either.
+            inner_checksum: false,
+            tunnel: false,
         }
     }
 

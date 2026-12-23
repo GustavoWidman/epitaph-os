@@ -305,9 +305,10 @@ pub fn transmit(interface: &Interface, frame: Frame, sender: Option<&PacketSocke
         offloads.tso4 = false;
         offloads.tso6 = false;
         offloads.uso = false;
+        offloads.tunnel = false;
     }
     let fits = offloads.long || frame.packet.payload.pieces().len() <= PIECES;
-    let whole = offloads.checksum && cut(&frame, offloads).is_none();
+    let whole = !has_to_sum(&frame.packet, offloads) && cut(&frame, offloads).is_none();
     if fits && (whole || frame.packet.checksum != Checksum::Missing) {
         return send(frame);
     }
@@ -325,7 +326,7 @@ pub fn finish(
     send: &mut impl FnMut(Frame),
 ) -> Result<(), Malformed> {
     let mut finish = |mut frame: Frame| {
-        if !offloads.checksum {
+        if has_to_sum(&frame.packet, offloads) {
             gso::finish_checksum(&mut frame.packet)?;
         }
         if !offloads.long {
@@ -351,11 +352,18 @@ pub fn finish(
     Ok(())
 }
 
+/// Whether a device with `offloads` leaves a checksum of `packet` that is
+/// missing to others.
+fn has_to_sum(packet: &Packet, offloads: Offloads) -> bool {
+    !offloads.checksum || packet.inner() != 0 && !offloads.inner_checksum
+}
+
 /// The payload of each segment that a super-segment is cut into for a device
 /// with `offloads`, if it does not cut it itself.
 fn cut(frame: &Frame, offloads: Offloads) -> Option<u16> {
     let mss = frame.packet.gso?;
     let able = match frame.header.ethertype {
+        _ if frame.packet.inner() != 0 => offloads.tunnel,
         _ if gso::is_udp(&frame.packet) => offloads.uso,
         ethertype::IPV6 => offloads.tso6,
         _ => offloads.tso4,
