@@ -13,9 +13,9 @@ use abi::{Errno, Pod};
 use buffer::Buffer;
 
 #[cfg(target_arch = "aarch64")]
-use crate::arch::aarch64::uaccess::limited;
+use crate::arch::aarch64::uaccess::{limited, store_halves};
 #[cfg(target_arch = "x86_64")]
-use crate::arch::x86_64::uaccess::limited;
+use crate::arch::x86_64::uaccess::{limited, store_halves};
 #[cfg(feature = "ktest")]
 use crate::mm::user::AddressSpace;
 use crate::{
@@ -310,6 +310,57 @@ pub fn write_all<T: Pod>(dst: u64, values: &[T]) -> Result<(), Errno> {
 
 pub fn write<T: Pod>(dst: u64, value: &T) -> Result<(), Errno> {
     copy_to_user(dst, value.as_bytes())
+}
+
+/// Writes to an array in user memory at `dst` only a field of two bytes of each
+/// of its entries: that at `OFFSET` in the same one of `entries`.
+pub fn write_halves<const SIZE: usize, const OFFSET: usize>(
+    dst: u64,
+    entries: &[[u8; SIZE]],
+) -> Result<(), Errno> {
+    let mut resolve = resolve_current(Access::Write, Resolve::Sleeping);
+    let written = write_halves_with::<SIZE, OFFSET>(dst, entries, &mut resolve);
+    whole(written, entries.len())
+}
+
+/// [`write_halves`], but returns how many entries got their field before the
+/// first that it could not write.
+fn write_halves_with<const SIZE: usize, const OFFSET: usize>(
+    dst: u64,
+    entries: &[[u8; SIZE]],
+    resolve: &mut dyn FnMut(VirtAddr) -> bool,
+) -> usize {
+    const { assert!(OFFSET + 2 <= SIZE, "a field that is not in its entry") };
+    if entries.is_empty() || !user_range(dst, size_of_val(entries)) {
+        return 0;
+    }
+    let (dst, src) = (limited(dst), entries.as_ptr().cast::<u8>());
+    run(entries.len(), resolve, |done, _| {
+        let at = done * SIZE + OFFSET;
+        // SAFETY: the field is in its entry, and so are those of the entries
+        // behind it, which `src` has and which end below `USER_END`.
+        unsafe {
+            store_halves(
+                (dst as *mut u8).add(at),
+                src.add(at),
+                entries.len() - done,
+                SIZE,
+            )
+        }
+    })
+}
+
+/// [`write_halves`] with `space` loaded on this CPU but not the calling
+/// thread's, which returns how many entries got their field.
+#[cfg(feature = "ktest")]
+pub fn write_halves_in<const SIZE: usize, const OFFSET: usize>(
+    space: &mut AddressSpace,
+    dst: u64,
+    entries: &[[u8; SIZE]],
+) -> usize {
+    write_halves_with::<SIZE, OFFSET>(dst, entries, &mut |address| {
+        space.handle_fault(address, Access::Write).is_ok()
+    })
 }
 
 /// The length of the string at the start of `bytes`, if it ends there.
