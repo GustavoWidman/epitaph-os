@@ -19,6 +19,18 @@ pub trait Files {
     /// Calls `emit` with the name of each file, its permissions and size.
     fn list(&self, emit: &mut dyn FnMut(&str, u32, u64));
 
+    /// The permissions and size of file `name`: `None` if it is not among
+    /// these.
+    fn stat(&self, name: &str) -> Option<(u32, u64)> {
+        let mut found = None;
+        self.list(&mut |of, perm, size| {
+            if of == name {
+                found = Some((perm, size));
+            }
+        });
+        found
+    }
+
     /// What file `name` has in it: `None` if it is not among these.
     fn read(&self, name: &str) -> Option<Result<Vec<u8>>>;
 
@@ -111,6 +123,13 @@ impl<T> Table<'_, T> {
     fn find(&self, name: &str) -> Option<&'static File<T>> {
         self.files.iter().find(|file| file.name == name)
     }
+
+    fn size(&self, file: &File<T>) -> u64 {
+        match file.read {
+            Read::Bytes(_, size) | Read::PrivateBytes(_, size) => size(self.of),
+            _ => PAGE,
+        }
+    }
 }
 
 impl<T> Files for Table<'_, T> {
@@ -120,12 +139,13 @@ impl<T> Files for Table<'_, T> {
 
     fn list(&self, emit: &mut dyn FnMut(&str, u32, u64)) {
         for file in self.files {
-            let size = match file.read {
-                Read::Bytes(_, size) | Read::PrivateBytes(_, size) => size(self.of),
-                _ => PAGE,
-            };
-            emit(file.name, file.perm(), size);
+            emit(file.name, file.perm(), self.size(file));
         }
+    }
+
+    fn stat(&self, name: &str) -> Option<(u32, u64)> {
+        let file = self.find(name)?;
+        Some((file.perm(), self.size(file)))
     }
 
     fn read(&self, name: &str) -> Option<Result<Vec<u8>>> {

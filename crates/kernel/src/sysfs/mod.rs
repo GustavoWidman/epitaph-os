@@ -14,6 +14,7 @@ mod net;
 mod usb;
 
 use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
+use core::cell::Cell;
 
 use abi::{Errno, Timespec};
 use vfs::{
@@ -210,6 +211,7 @@ impl Node {
         }
         let at = &self.path[..];
         let mut entries: BTreeMap<String, Node> = BTreeMap::new();
+        let found = Cell::new(false);
         let mut add = |name: &str, thing: &Thing, path: String, content: Content| {
             let node = Node {
                 tree: self.tree.clone(),
@@ -219,17 +221,29 @@ impl Node {
             };
             // Several may be in one directory, which comes first.
             entries.entry(name.into()).or_insert(node);
+            found.set(true);
         };
+        // The first of a name is all that a lookup asks for.
+        let is_done = || wanted.is_some() && found.get();
         let is_wanted = |name: &str| wanted.is_none_or(|wanted| wanted == name);
         self.with_files(at, |files| {
             for files in files {
+                if is_done() {
+                    break;
+                }
                 if files.directory() == at {
-                    files.list(&mut |name, perm, size| {
-                        if is_wanted(name) {
-                            let content = Content::File { perm, size };
-                            add(name, &self.thing, join(at, name), content);
+                    let mut file = |name: &str, perm, size| {
+                        let content = Content::File { perm, size };
+                        add(name, &self.thing, join(at, name), content);
+                    };
+                    match wanted {
+                        None => files.list(&mut file),
+                        Some(name) => {
+                            if let Some((perm, size)) = files.stat(name) {
+                                file(name, perm, size);
+                            }
                         }
-                    });
+                    }
                 } else if let Some((name, _)) = entry_towards(at, files.directory()) {
                     if is_wanted(name) {
                         add(name, &self.thing, join(at, name), Content::Dir);
@@ -237,6 +251,9 @@ impl Node {
                 }
             }
         })?;
+        if is_done() {
+            return Ok(entries);
+        }
         let (links, directories) = match &self.thing {
             Thing::Machine => (
                 machine::links(at, wanted, &self.tree.net),
@@ -254,7 +271,7 @@ impl Node {
         for name in directories.iter().filter(|name| is_wanted(name)) {
             add(name, &self.thing, join(at, name), Content::Dir);
         }
-        if !matches!(self.thing, Thing::Machine) && !at.is_empty() {
+        if is_done() || !matches!(self.thing, Thing::Machine) && !at.is_empty() {
             return Ok(entries);
         }
         // The devices that are below, and the directories on the way there.
