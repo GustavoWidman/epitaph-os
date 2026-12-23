@@ -624,7 +624,7 @@ impl FileOps for File {
 
 /// Set the KD lamp mask or [delay, period] in milliseconds on every keyboard.
 pub(crate) fn configure(leds: Option<u8>, repeat: Option<[u32; 2]>) {
-    for device in device::all() {
+    for device in device::all().iter() {
         let What::Input(input) = &device.what else {
             continue;
         };

@@ -505,11 +505,11 @@ fn fail(requests: Vec<Request>) {
 
 /// The devices that `device` is a part of, for sysfs.
 pub fn holders(device: &BlockDevice) -> Vec<Arc<BlockDevice>> {
-    let of_mapper = |entry: Arc<Device>| match &entry.what {
+    let of_mapper = |entry: &Arc<Device>| match &entry.what {
         What::Block(block) if block.disk.mapped().is_some() => Some(block.clone()),
         _ => None,
     };
-    let mut holders: Vec<_> = device::all().into_iter().filter_map(of_mapper).collect();
+    let mut holders: Vec<_> = device::all().iter().filter_map(of_mapper).collect();
     holders.retain(|holder| {
         let slaves = holder.disk.mapped().map(|disk| disk.slaves());
         slaves.is_some_and(|slaves| slaves.iter().any(|slave| slave.dev == device.dev))

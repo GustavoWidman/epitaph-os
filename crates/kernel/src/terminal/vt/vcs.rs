@@ -51,10 +51,10 @@ pub(super) fn withdraw(numbers: &[u32]) {
     if numbers.is_empty() {
         return;
     }
-    for device in device::all() {
+    for device in device::all().iter() {
         if let What::Vcs(minor) = device.what {
             if numbers.contains(&(minor & 63)) {
-                device::remove(&device);
+                device::remove(device);
             }
         }
     }

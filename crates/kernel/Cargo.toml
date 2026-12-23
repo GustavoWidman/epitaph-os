@@ -63,6 +63,7 @@ queue = { path = "../queue" }
 mapper = { path = "../mapper" }
 nvme = { path = "../nvme" }
 pids = { path = "../pids" }
+places = { path = "../places" }
 ptrace.workspace = true
 random = { path = "../random" }
 scsi = { path = "../scsi" }

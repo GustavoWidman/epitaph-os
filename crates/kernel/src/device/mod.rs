@@ -6,11 +6,12 @@
 
 mod probe;
 
-use alloc::{borrow::ToOwned, format, string::String, sync::Arc, vec::Vec};
+use alloc::{borrow::ToOwned, format, string::String, sync::Arc};
 use core::{fmt::Write, time::Duration};
 
 use ::uevent::{Action, Event};
 use abi::Errno;
+use places::{Placed, Places};
 use spin::Once;
 use vfs::Dev;
 
@@ -21,8 +22,9 @@ use crate::{
 
 pub use probe::probe;
 
-/// Every device, each after the one it is on.
-static DEVICES: IrqSpinLock<Vec<Arc<Device>>> = IrqSpinLock::new(Vec::new());
+/// Every device, each after the one it is on. Who reads them keeps them as
+/// they were, and a change makes others.
+static DEVICES: IrqSpinLock<Option<Arc<Places<Arc<Device>>>>> = IrqSpinLock::new(None);
 
 /// Waits until `done` holds, which its result says, but no longer than `limit`.
 /// Spins for the moment hardware usually takes, then sleeps between looks. The
@@ -179,6 +181,12 @@ pub fn place(on: Option<&Device>, subsystem: Option<Subsystem>, name: &str) -> S
         (None, Some(Bus(bus @ ("cpu" | "node")))) => format!("devices/system/{bus}/{name}"),
         (None, Some(Bus(bus @ "platform"))) => format!("devices/{bus}/{name}"),
         (None, _) => format!("devices/{name}"),
+    }
+}
+
+impl Placed for Device {
+    fn path(&self) -> &str {
+        &self.path
     }
 }
 
@@ -397,7 +405,7 @@ pub fn add(on: Option<&Arc<Device>>, name: impl Into<String>, what: What) -> Arc
         what,
         driver: Once::new(),
     });
-    DEVICES.lock().push(device.clone());
+    change(|devices| devices.push(device.clone()));
     crate::fs::add_char(&device);
     device.tell(Action::Add);
     device
@@ -413,20 +421,36 @@ pub fn remove(device: &Arc<Device>) {
 /// [`remove`] with the keys `first` before the device's own in the event.
 /// Reports whether it was sent.
 pub fn remove_with(device: &Arc<Device>, first: &[String]) -> Result<(), Errno> {
-    DEVICES.lock().retain(|entry| !Arc::ptr_eq(entry, device));
+    change(|devices| devices.retain(|entry| !Arc::ptr_eq(entry, device)));
     crate::fs::remove_char(device);
     device.announce(Action::Remove, first)
 }
 
+/// Puts in place of the devices what `change` makes of them. It works on a
+/// copy, with interrupts on, and once more if another was faster.
+fn change(change: impl Fn(&mut Places<Arc<Device>>)) {
+    loop {
+        // Held until the lock is free again, so that nothing is freed under it.
+        let old = DEVICES.lock().clone();
+        let mut next = old.as_deref().cloned().unwrap_or_default();
+        change(&mut next);
+        let next = Arc::new(next);
+        let mut devices = DEVICES.lock();
+        if devices.as_ref().map(Arc::as_ptr) == old.as_ref().map(Arc::as_ptr) {
+            *devices = Some(next);
+            return;
+        }
+    }
+}
+
 /// Every device, each after the one it is on.
-pub fn all() -> Vec<Arc<Device>> {
-    DEVICES.lock().clone()
+pub fn all() -> Arc<Places<Arc<Device>>> {
+    DEVICES.lock().clone().unwrap_or_default()
 }
 
 /// Holds a character device across open even if it is unplugged meanwhile.
 pub fn character(number: Dev) -> Option<Arc<Device>> {
-    DEVICES
-        .lock()
+    all()
         .iter()
         .find(|entry| {
             !matches!(entry.what, What::Block(_))

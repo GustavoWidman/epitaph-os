@@ -13,8 +13,8 @@ pub(super) static FOUND: SpinLock<Option<Arc<Controller>>> = SpinLock::new(None)
 pub fn find_again() -> Result<(), &'static str> {
     let old = FOUND.lock().take().ok_or("no NVMe controller")?;
     old.give_up("a test finds it again");
-    let devices = device::all().into_iter();
-    let mut functions = devices.filter_map(|device| match &device.what {
+    let devices = device::all();
+    let mut functions = devices.iter().filter_map(|device| match &device.what {
         What::Pci(function) if function.class == CLASS => {
             let function = function.clone();
             Some((device, function))
@@ -22,7 +22,7 @@ pub fn find_again() -> Result<(), &'static str> {
         _ => None,
     });
     let (device, function) = functions.next().ok_or("no NVMe function")?;
-    probe(&device, function)
+    probe(device, function)
 }
 
 /// A disk, and the controller it is on.

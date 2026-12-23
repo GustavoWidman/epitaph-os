@@ -731,7 +731,9 @@ pub fn links(link: &Link, at: &str) -> Vec<(String, String)> {
     let interface = &link.interface;
     let master = || {
         let config = interface.net.config();
-        config.link(link.master).map(|link| link.interface.path())
+        config
+            .link(link.master)
+            .map(|link| link.interface.path().to_string())
     };
     let mut links = Vec::new();
     let mut add = |name: &str, path: String| links.push((name.to_string(), path));
@@ -753,7 +755,10 @@ pub fn links(link: &Link, at: &str) -> Vec<(String, String)> {
         "brif" => {
             let members = bridge(link).map(Bridge::members).unwrap_or_default();
             for port in members.iter().filter_map(|port| port.interface()) {
-                add(port.name.to_string().as_str(), port.path() + "/brport");
+                add(
+                    port.name.to_string().as_str(),
+                    format!("{}/brport", port.path()),
+                );
             }
         }
         _ => {}

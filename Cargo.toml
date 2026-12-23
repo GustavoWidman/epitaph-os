@@ -41,6 +41,7 @@ members = [
   "crates/overlay",
   "crates/pi",
   "crates/pids",
+  "crates/places",
   "crates/pressure",
   "crates/ptrace",
   "crates/queue",
