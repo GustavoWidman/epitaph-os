@@ -161,7 +161,7 @@ impl<D: Device> Volume<D> {
     }
 
     /// What no change may touch before it has its leaves.
-    pub(super) fn state(&self) -> [u64; 6] {
+    pub(super) fn state(&self) -> [u64; 7] {
         [
             self.generation,
             self.pending.size() as u64,
@@ -169,6 +169,7 @@ impl<D: Device> Volume<D> {
             self.space.unused().into(),
             self.next,
             self.given,
+            self.saving.is_some().into(),
         ]
     }
 }
@@ -646,7 +647,9 @@ fn logged_appends_merge_at_checkpoint() -> Result<()> {
     check(&mut fs, id, &expected);
     fs.disk.writes.clear();
     fs.checkpoint()?;
-    assert_eq!(fs.disk.writes[0], (home, expected.len()));
+    let blocks = home..home + (expected.len() / SECTOR) as u64;
+    let writes = fs.disk.writes.iter().filter(|(at, _)| blocks.contains(at));
+    assert!(writes.eq([&(home, expected.len())]));
     check(&mut mount(fs.disk)?, id, &expected);
     Ok(())
 }
@@ -848,6 +851,7 @@ mod damage;
 mod leaves;
 mod objects;
 pub mod power;
+mod steps;
 mod trim;
 
 #[test]

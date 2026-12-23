@@ -1,5 +1,6 @@
 //! Mount a separate copy at every cut. The writer continues on the uncut disk.
 use super::*;
+use alloc::collections::VecDeque;
 
 #[derive(Clone, Default, PartialEq, Eq)]
 struct Node {
@@ -221,6 +222,41 @@ impl Request {
     }
 }
 
+/// What another thread writes of a checkpoint, a request at a time.
+struct UnderWay {
+    saving: Arc<Saving>,
+    requests: VecDeque<Step>,
+    /// The generation of its root.
+    generation: u64,
+    /// Which of the states it has, unless a later one is durable.
+    state: Option<usize>,
+}
+
+enum Step {
+    Write(u64, Vec<u8>),
+    Flush,
+}
+
+#[derive(Default)]
+struct Recorder(VecDeque<Step>);
+
+impl Device for Recorder {
+    fn blocks(&self) -> u32 {
+        unreachable!()
+    }
+    fn read_sectors(&mut self, _: u64, _: &mut [u8]) -> Result<()> {
+        unreachable!()
+    }
+    fn write_sectors(&mut self, sector: u64, data: &[u8]) -> Result<()> {
+        self.0.push_back(Step::Write(sector, data.to_vec()));
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<()> {
+        self.0.push_back(Step::Flush);
+        Ok(())
+    }
+}
+
 pub(super) struct Sim {
     stable: Image,
     queue: Vec<Request>,
@@ -228,6 +264,13 @@ pub(super) struct Sim {
     discarding: Vec<(u32, u32)>,
     /// The last generation that a flush made durable.
     durable: u64,
+    /// Whether checkpoints go on beside other operations.
+    in_steps: bool,
+    under_way: Option<UnderWay>,
+    /// How many operations came during a checkpoint, and how many of them
+    /// had to wait for its end.
+    beside: usize,
+    waits: usize,
     /// Leaves out the cuts.
     pub unchecked: bool,
     // First is the last completed barrier, last includes the operation in flight.
@@ -237,6 +280,23 @@ pub(super) struct Sim {
 }
 
 impl Sim {
+    /// Does the next `count` requests of the checkpoint under way.
+    fn go_on(&mut self, count: usize) -> Result<()> {
+        for _ in 0..count {
+            let under_way = self.under_way.as_mut().unwrap();
+            match under_way.requests.pop_front() {
+                Some(Step::Write(sector, data)) => self.write_sectors(sector, &data)?,
+                Some(Step::Flush) => self.flush()?,
+                None => break,
+            }
+            let under_way = self.under_way.as_ref().unwrap();
+            if under_way.requests.is_empty() {
+                under_way.saving.end(true);
+            }
+        }
+        Ok(())
+    }
+
     fn ordered(&self) -> Result<Image> {
         let mut image = self.stable.clone();
         for request in &self.queue {
@@ -357,6 +417,45 @@ impl Device for Sim {
             .extend(over.map(|(block, count)| Request::Discard(block, count)));
         self.cut().unwrap();
     }
+
+    fn wait_until(&mut self, is_over: &dyn Fn() -> bool) {
+        if !is_over() {
+            self.waits += 1;
+            self.go_on(usize::MAX).unwrap();
+        }
+        assert!(is_over());
+    }
+}
+
+/// Begins a checkpoint, goes on with the one under way or ends it.
+fn advance(fs: &mut Volume<Sim>) -> Result<()> {
+    let Some(under_way) = &fs.disk.under_way else {
+        if fs.disk.rng.below(6) == 0 {
+            let saving = fs.begin_checkpoint()?;
+            assert!(saving.begin());
+            let mut recorder = Recorder::default();
+            saving.send(&mut recorder)?;
+            fs.disk.under_way = Some(UnderWay {
+                saving,
+                requests: recorder.0,
+                generation: fs.generation(),
+                state: Some(fs.disk.states.len() - 1),
+            });
+        }
+        return Ok(());
+    };
+    if !under_way.requests.is_empty() {
+        let count = fs.disk.rng.below(4);
+        return fs.disk.go_on(count);
+    }
+    if fs.disk.rng.below(3) == 0 {
+        let under_way = fs.disk.under_way.take().unwrap();
+        fs.end_checkpoint(&under_way.saving)?;
+        fs.disk.durable = fs.disk.durable.max(under_way.generation);
+        fs.disk.states.drain(..under_way.state.unwrap_or(0));
+        fs.disk.cut()?;
+    }
+    Ok(())
 }
 
 // Upper-case names live in a second directory.
@@ -418,6 +517,9 @@ fn carry_out(fs: &mut Volume<Sim>, name: u8, op: Op) -> Result<()> {
             let durable = fs.disk.states.pop().unwrap();
             fs.disk.states.clear();
             fs.disk.states.push(durable);
+            if let Some(under_way) = &mut fs.disk.under_way {
+                under_way.state = None;
+            }
             fs.disk.cut()?;
         }
     }
@@ -425,6 +527,10 @@ fn carry_out(fs: &mut Volume<Sim>, name: u8, op: Op) -> Result<()> {
 }
 
 pub(super) fn step(fs: &mut Volume<Sim>, name: u8, op: Op) -> Result<()> {
+    if fs.disk.in_steps {
+        advance(fs)?;
+        fs.disk.beside += usize::from(fs.saving.is_some());
+    }
     let mut next = fs.disk.states.last().unwrap().clone();
     match &op {
         Op::Store => next.create(b'/', Vec::new()),
@@ -510,6 +616,10 @@ pub(super) fn volume(seed: u64, blocks: u32, wrap: bool) -> Result<Volume<Sim>> 
         queue: Vec::new(),
         discarding: Vec::new(),
         durable: 0,
+        in_steps: false,
+        under_way: None,
+        beside: 0,
+        waits: 0,
         unchecked: false,
         states: vec![State::default()],
         rng: Rng(seed ^ 0x9e3779b97f4a7c15),
@@ -517,8 +627,39 @@ pub(super) fn volume(seed: u64, blocks: u32, wrap: bool) -> Result<Volume<Sim>> 
     })
 }
 
-fn run(seed: u64, blocks: u32, wrap: bool, resume: bool, ops: usize) -> Result<()> {
-    let mut fs = volume(seed, blocks, wrap)?;
+/// How the volume of a run begins and what becomes of it.
+#[derive(Clone, Copy, Default)]
+struct Setup {
+    /// The log begins at the last sector of its ring.
+    wrap: bool,
+    /// Work goes on after a cut now and then.
+    resume: bool,
+    /// Checkpoints go on beside other operations.
+    in_steps: bool,
+}
+
+/// What a run saw: operations beside a checkpoint, those of them that waited
+/// for its end, and those that found no room.
+#[derive(Debug, Default)]
+struct Seen {
+    beside: usize,
+    waits: usize,
+    refused: usize,
+}
+
+impl Seen {
+    fn of(fs: &Volume<Sim>, refused: usize) -> Self {
+        Self {
+            beside: fs.disk.beside,
+            waits: fs.disk.waits,
+            refused,
+        }
+    }
+}
+
+fn run(seed: u64, blocks: u32, setup: Setup, ops: usize) -> Result<Seen> {
+    let mut fs = volume(seed, blocks, setup.wrap)?;
+    fs.disk.in_steps = setup.in_steps;
     let mut rng = Rng(seed);
     for op in [
         Op::Create(Vec::new()),
@@ -544,35 +685,70 @@ fn run(seed: u64, blocks: u32, wrap: bool, resume: bool, ops: usize) -> Result<(
             _ => Op::Checkpoint,
         };
         step(&mut fs, name, op)?;
-        if resume && i % 13 == 12 {
+        if setup.resume && i % 13 == 12 {
             let mut disk = fs.into_device();
             disk.stable = disk.torn()?;
             disk.queue.clear();
+            disk.under_way = None;
             fs = recover(disk)?;
             let recovered = state(&mut fs)?;
             assert!(fs.disk.states.contains(&recovered));
             fs.disk.states = vec![recovered];
         }
     }
-    step(&mut fs, b'a', Op::Checkpoint)
+    step(&mut fs, b'a', Op::Checkpoint)?;
+    Ok(Seen::of(&fs, 0))
+}
+
+/// The volumes of [`run`], each with its size.
+fn setups(in_steps: bool) -> [(u32, Setup); 3] {
+    let setup = |wrap, resume| Setup {
+        wrap,
+        resume,
+        in_steps,
+    };
+    [
+        (600, setup(false, false)),
+        (2048, setup(true, false)),
+        (2048, setup(false, true)),
+    ]
 }
 
 #[test]
 fn simulated_power_cuts() -> Result<()> {
-    for (blocks, wrap, resume) in [
-        (600, false, false),
-        (2048, true, false),
-        (2048, false, true),
-    ] {
-        run(7920, blocks, wrap, resume, 200)?;
+    for (blocks, setup) in setups(false) {
+        run(7920, blocks, setup, 200)?;
+    }
+    Ok(())
+}
+
+/// Files change while another thread writes a checkpoint, and power fails at
+/// any request of either.
+#[test]
+fn power_cuts_beside_a_checkpoint() -> Result<()> {
+    for (blocks, setup) in setups(true) {
+        let seen = run(7921, blocks, setup, 200)?;
+        assert!(seen.beside > 40 && seen.waits > 0, "{seen:?}");
+    }
+    let setup = Setup {
+        in_steps: true,
+        ..Setup::default()
+    };
+    let seen = run_objects(3183, 1200, setup, 200)?;
+    assert!(seen.beside > 40 && seen.waits > 0, "{seen:?}");
+    // Here what waits for the end of the checkpoint is room.
+    for (seed, blocks) in [(5, 170), (6, 220)] {
+        let seen = run_full(seed, blocks, setup, 200)?;
+        assert!(seen.beside > 20 && seen.waits > 0, "{seen:?}");
     }
     Ok(())
 }
 
 /// Random work with all that an object can have besides a name and data
 /// written in order.
-fn run_objects(seed: u64, blocks: u32, resume: bool, ops: usize) -> Result<()> {
-    let mut fs = volume(seed, blocks, false)?;
+fn run_objects(seed: u64, blocks: u32, setup: Setup, ops: usize) -> Result<Seen> {
+    let mut fs = volume(seed, blocks, setup.wrap)?;
+    fs.disk.in_steps = setup.in_steps;
     let mut rng = Rng(seed);
     step(&mut fs, b'/', Op::Store)?;
     for i in 0..ops {
@@ -606,10 +782,11 @@ fn run_objects(seed: u64, blocks: u32, resume: bool, ops: usize) -> Result<()> {
             _ => Op::Checkpoint,
         };
         step(&mut fs, name, op)?;
-        if resume && i % 13 == 12 {
+        if setup.resume && i % 13 == 12 {
             let mut disk = fs.into_device();
             disk.stable = disk.torn()?;
             disk.queue.clear();
+            disk.under_way = None;
             fs = recover(disk)?;
             let mut recovered = state(&mut fs)?;
             assert!(fs.disk.states.contains(&recovered));
@@ -632,15 +809,17 @@ fn run_objects(seed: u64, blocks: u32, resume: bool, ops: usize) -> Result<()> {
             fs.disk.states = vec![recovered];
         }
     }
-    step(&mut fs, b'a', Op::Checkpoint)
+    step(&mut fs, b'a', Op::Checkpoint)?;
+    Ok(Seen::of(&fs, 0))
 }
 
 /// Random work on a volume that is too small for it. What frees room always
-/// succeeds. Returns how often something else did not.
-fn run_full(seed: u64, blocks: u32, ops: usize) -> Result<usize> {
+/// succeeds.
+fn run_full(seed: u64, blocks: u32, setup: Setup, ops: usize) -> Result<Seen> {
     /// Few enough that one record frees all of a file.
     const MOST: usize = 60 * BLOCK;
-    let mut fs = volume(seed, blocks, false)?;
+    let mut fs = volume(seed, blocks, setup.wrap)?;
+    fs.disk.in_steps = setup.in_steps;
     let mut rng = Rng(seed);
     let mut refused = 0;
     for _ in 0..ops {
@@ -679,13 +858,13 @@ fn run_full(seed: u64, blocks: u32, ops: usize) -> Result<usize> {
         }
     }
     step(&mut fs, b'a', Op::Checkpoint)?;
-    Ok(refused)
+    Ok(Seen::of(&fs, refused))
 }
 
 #[test]
 fn full_volumes_under_power_cuts() -> Result<()> {
     for (seed, blocks) in [(5, 170), (6, 220)] {
-        let refused = run_full(seed, blocks, 200)?;
+        let refused = run_full(seed, blocks, Setup::default(), 200)?.refused;
         assert!(
             refused > 2,
             "{blocks} blocks were full {refused} times only"
@@ -696,8 +875,14 @@ fn full_volumes_under_power_cuts() -> Result<()> {
 
 #[test]
 fn links_holes_and_orphans_under_power_cuts() -> Result<()> {
-    run_objects(3181, 1200, false, 200)?;
-    run_objects(3182, 1200, true, 200)
+    for (seed, resume) in [(3181, false), (3182, true)] {
+        let setup = Setup {
+            resume,
+            ..Setup::default()
+        };
+        run_objects(seed, 1200, setup, 200)?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -745,16 +930,17 @@ fn reuse_after_power_cut() -> Result<()> {
 #[test]
 #[ignore = "long power-cut sweep"]
 fn power_cut_sweep() -> Result<()> {
-    for seed in 1..=40 {
-        for (blocks, wrap, resume) in [
-            (600, false, false),
-            (2048, true, false),
-            (2048, false, true),
-        ] {
-            run(seed * 7919 + 1, blocks, wrap, resume, 300)?;
+    for (seed, in_steps) in (1..=40).flat_map(|seed| [(seed, false), (seed, true)]) {
+        for (blocks, setup) in setups(in_steps) {
+            run(seed * 7919 + 1, blocks, setup, 300)?;
         }
-        run_objects(seed * 6007 + 5, 1200, seed % 2 == 0, 300)?;
-        run_full(seed * 5003 + 7, 150 + seed as u32 % 10 * 8, 300)?;
+        let setup = Setup {
+            resume: seed % 2 == 0,
+            in_steps,
+            ..Setup::default()
+        };
+        run_objects(seed * 6007 + 5, 1200, setup, 300)?;
+        run_full(seed * 5003 + 7, 150 + seed as u32 % 10 * 8, setup, 300)?;
     }
     Ok(())
 }

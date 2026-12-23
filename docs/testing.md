@@ -310,7 +310,9 @@ the complete directory and file contents against an in-memory model after
 reordering, dropping and tearing writes between flushes. A separate sequence
 cuts power during rename, replacement, exchange and changes of length
 across the inline boundary, and one mixes hard links, holes, attributes and
-files without a name. Another trims small volumes among writes, removals and
+files without a name. The same work also runs while a checkpoint goes to the
+disk a few requests at a time, with changes between any two of them, some of
+which have to wait for its end. Another trims small volumes among writes, removals and
 checkpoints, on a disk that wipes what it is told to discard. Only a torn tail or missing direct write may
 be discarded. The recovered prefix must pass every consistency check.
 The default run

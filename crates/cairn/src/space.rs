@@ -75,6 +75,9 @@ pub(super) struct Space {
     cursor: u32,
     nodes: u32,
     retired: Vec<(u32, u32)>,
+    /// What the checkpoint under way sets free. The bitmaps in memory have it
+    /// as used until its superblock is durable, those that it wrote as free.
+    freed: Vec<(u32, u32)>,
     /// Free blocks in the bitmaps, in all and of each group.
     free: u32,
     groups: Vec<u32>,
@@ -147,6 +150,7 @@ impl Space {
             cursor: BASE,
             nodes: BASE,
             retired: Vec::new(),
+            freed: Vec::new(),
             free: 0,
             groups: Vec::new(),
             places: 0,
@@ -178,8 +182,9 @@ impl Space {
     /// Blocks that are free, or will be once a checkpoint is durable or a
     /// trim gives them back.
     pub fn unused(&self) -> u32 {
-        let held: u32 = self.held.iter().map(|&(_, count)| count).sum();
-        self.free.saturating_add(held).saturating_add(self.leaving)
+        let runs = self.held.iter().chain(&self.freed);
+        let taken: u32 = runs.map(|&(_, count)| count).sum();
+        self.free.saturating_add(taken).saturating_add(self.leaving)
     }
 
     /// The end of what the bitmaps describe.
@@ -506,19 +511,32 @@ impl Space {
         Ok(())
     }
 
+    /// Writes the bitmaps of a new root. What it sets free comes with
+    /// [`free_saved`](Self::free_saved) once it is durable.
     pub fn save(&mut self, disk: &mut impl Device, header: &mut Vec<u8>) -> Result<()> {
-        while let Some((block, count)) = self.retired.pop() {
-            self.release(block, count);
-        }
+        let freed = core::mem::take(&mut self.retired);
         self.leaving = 0;
-        // The new root has as free what a trim has. That stays out of reach.
+        // The new root has as free what a trim has too. All of that stays out
+        // of reach.
         let held = core::mem::take(&mut self.held);
-        for &(block, count) in &held {
+        for &(block, count) in held.iter().chain(&freed) {
             self.mark(block, count, true);
         }
         self.write(disk, header)?;
         self.hold(held);
+        for &(block, count) in &freed {
+            self.mark(block, count, false);
+        }
+        self.freed = freed;
         Ok(())
+    }
+
+    /// The root that [`save`](Self::save) wrote is durable, so what it set
+    /// free can be used.
+    pub fn free_saved(&mut self) {
+        for (block, count) in core::mem::take(&mut self.freed) {
+            self.release(block, count);
+        }
     }
 
     fn write(&mut self, disk: &mut impl Device, header: &mut Vec<u8>) -> Result<()> {

@@ -23,6 +23,17 @@ pub trait Device {
     /// blocks.
     fn finish_discards(&mut self) {}
 
+    /// Waits until `is_over`, which another thread sees to and calls
+    /// [`wake`](Self::wake) then. That one may use another handle of the same
+    /// device.
+    fn wait_until(&mut self, is_over: &dyn Fn() -> bool) {
+        while !is_over() {
+            core::hint::spin_loop();
+        }
+    }
+    /// Has those look again who are in [`wait_until`](Self::wait_until).
+    fn wake(&mut self) {}
+
     fn read(&mut self, block: u32, data: &mut [u8]) -> Result<()> {
         self.read_sectors(u64::from(block) * u64::from(SECTORS), data)
     }

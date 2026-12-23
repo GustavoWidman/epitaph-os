@@ -218,14 +218,16 @@ impl<D: Device> Volume<D> {
             return Ok(Place::Hole(next - index));
         };
         let block = e.block + pos as u32;
-        if let Some(page) = self.pages.get(block) {
-            return Ok(Place::Memory(page));
+        let mut end = block + (e.count() - pos) as u32;
+        // Those of a checkpoint under way are older than the others.
+        let saving = self.saving.as_ref().map(|saving| &saving.pages);
+        for pages in [Some(&self.pages), saving].into_iter().flatten() {
+            if let Some(page) = pages.get(block) {
+                return Ok(Place::Memory(page));
+            }
+            end = pages.first(block..end).unwrap_or(end);
         }
-        let count = (e.count() - pos) as u32;
-        let count = self
-            .pages
-            .first(block..block + count)
-            .map_or(count, |next| next - block);
+        let count = end - block;
         let sums = &e.sums[4 * pos..4 * (pos + count as usize)];
         Ok(Place::Disk(block, sums.as_chunks::<4>().0))
     }
