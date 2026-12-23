@@ -493,7 +493,7 @@ The console says how long each start took, from just before the call to the firs
 grep -h 'kexec: start' build/test-logs/*kexec*.log
 ```
 
-`user::kexec_refusals` checks the errors of `kexec_file_load`, and `ktest::disks::every_bus_master_can_stop` that every device that may write to memory, but for the screen, has a driver.
+`user::kexec_refusals` checks the errors of `kexec_file_load`, `user::sysctl_kexec_load_disabled` the setting `kernel.kexec_load_disabled`, which stays for the rest of the boot, and `ktest::disks::every_bus_master_can_stop` that every device that may write to memory, but for the screen, has a driver.
 
 ### The net boot
 

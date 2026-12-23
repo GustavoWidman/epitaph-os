@@ -40,7 +40,7 @@ use crate::{
         tcp::orphans,
     },
     ipc::proc as ipc,
-    locks,
+    kexec, locks,
     log::{self, kmsg, syslog, LEVELS},
     mm::{
         self, promise,
@@ -881,6 +881,14 @@ static SYS_KERNEL: Table = Table {
         (
             "io_uring_group",
             Entry::Control(io_uring_group, set_io_uring_group),
+        ),
+        (
+            "kexec_load_disabled",
+            // Nobody takes it back, and Linux refuses the 0 that is there too.
+            Entry::Control(
+                || limit(&kexec::DISABLED),
+                |text| set_within(&kexec::DISABLED, 1..=1, text),
+            ),
         ),
         ("keys", Entry::Dir(&SYS_KERNEL_KEYS)),
         (

@@ -15,7 +15,7 @@ mod load;
 mod memory;
 
 use alloc::boxed::Box;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use ::cred::Capability;
 use abi::Errno;
@@ -43,6 +43,10 @@ const IGNORED: u64 = DEBUG | NO_CMA | FORCE_DTB;
 
 /// The longest command line, with the zero at its end.
 const MOST_COMMAND_LINE: u64 = 4096;
+
+/// `kernel.kexec_load_disabled`: if not zero, nobody loads a kernel or
+/// unloads the one there is.
+pub static DISABLED: AtomicU32 = AtomicU32::new(0);
 
 /// What starts next.
 static NEXT: IrqSpinLock<Option<Box<Next>>> = IrqSpinLock::new(None);
@@ -85,6 +89,9 @@ pub fn file_load(
     flags: u64,
 ) -> Result<u64, Errno> {
     process::require(Capability::SysBoot)?;
+    if DISABLED.load(Ordering::Relaxed) != 0 {
+        return Err(Errno::EPERM);
+    }
     if flags & !(UNLOAD | ON_CRASH | NO_INITRAMFS | IGNORED) != 0 {
         return Err(Errno::EINVAL);
     }
