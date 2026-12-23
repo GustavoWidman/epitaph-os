@@ -14,7 +14,8 @@ core::arch::global_asm!(
 aarch64_uaccess_start:
 
 // aarch64_user_copy_from(dst, src, len) -> (left, fault): from user memory,
-// 32 bytes a round, then 8, then one.
+// 32 bytes a round, then 8, then 4, then one. A word alone moves with one
+// access, as other threads may change it.
     .global aarch64_user_copy_from
 aarch64_user_copy_from:
     cmp x2, #32
@@ -31,13 +32,19 @@ aarch64_user_copy_from:
     cmp x2, #32
     b.hs 1b
 4:  cmp x2, #8
-    b.lo aarch64_user_copy_from_bytes
+    b.lo 6f
 5:  ldtr x3, [x1]
     str x3, [x0], #8
     add x1, x1, #8
     sub x2, x2, #8
     cmp x2, #8
     b.hs 5b
+6:  cmp x2, #4
+    b.lo aarch64_user_copy_from_bytes
+    ldtr w3, [x1]
+    str w3, [x0], #4
+    add x1, x1, #4
+    sub x2, x2, #4
 // aarch64_user_copy_from_bytes(dst, src, len) -> (left, fault): a byte at
 // a time, so a fault stops it at the first byte it cannot reach.
     .global aarch64_user_copy_from_bytes
@@ -69,13 +76,19 @@ aarch64_user_copy_to:
     cmp x2, #32
     b.hs 1b
 4:  cmp x2, #8
-    b.lo aarch64_user_copy_to_bytes
+    b.lo 6f
 5:  ldr x3, [x1], #8
     sttr x3, [x0]
     add x0, x0, #8
     sub x2, x2, #8
     cmp x2, #8
     b.hs 5b
+6:  cmp x2, #4
+    b.lo aarch64_user_copy_to_bytes
+    ldr w3, [x1], #4
+    sttr w3, [x0]
+    add x0, x0, #4
+    sub x2, x2, #4
     .global aarch64_user_copy_to_bytes
 aarch64_user_copy_to_bytes:
     cbz x2, 3f
