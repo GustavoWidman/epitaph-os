@@ -36,6 +36,7 @@ mod tools;
 mod transactions;
 mod triggers;
 mod turnover;
+mod udev;
 mod varlink;
 mod virtualization;
 mod zones;

@@ -34,6 +34,7 @@ pub mod system_conf;
 pub mod systemctl;
 pub mod tmpfiles;
 pub mod turns;
+pub mod udev;
 pub mod value;
 pub mod virtualization;
 pub mod watchdog;
