@@ -61,6 +61,9 @@ fn sent_since(start: usize) -> Result<Vec<String>, &'static str> {
         check(time::now() < deadline, "the output was never sent")?;
         sched::sleep(Duration::from_millis(1));
     }
+    // Another CPU may have the last byte in hand, which it took from the queue
+    // and did not send yet. It has the port until then.
+    drop(tap::lock());
     Ok(lines_since(start))
 }
 
