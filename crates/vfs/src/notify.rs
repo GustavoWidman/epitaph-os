@@ -293,18 +293,11 @@ impl State {
 /// and let go of the marks, whose inodes may go away with them.
 #[derive(Default)]
 struct After {
+    /// Some of them more than once.
     heard: Vec<Arc<Queue>>,
     gone: Vec<Mark>,
     marks: Vec<GroupMark>,
     inodes: Vec<Arc<dyn Inode>>,
-}
-
-impl After {
-    fn heard(&mut self, queue: &Arc<Queue>) {
-        if !self.heard.iter().any(|other| Arc::ptr_eq(other, queue)) {
-            self.heard.push(queue.clone());
-        }
-    }
 }
 
 /// How many watches are gone through with the registry locked.
@@ -313,6 +306,8 @@ const BATCH: usize = 64;
 fn with<R>(change: impl FnOnce(&mut Registry, &mut After) -> R) -> R {
     let mut after = After::default();
     let result = change(&mut REGISTRY.lock(), &mut after);
+    after.heard.sort_unstable_by_key(Arc::as_ptr);
+    after.heard.dedup_by(|one, other| Arc::ptr_eq(one, other));
     for queue in &after.heard {
         (queue.ready)();
     }
@@ -383,47 +378,53 @@ impl Registry {
         tag.wanted.store(wanted, Ordering::Relaxed);
     }
 
-    /// Takes the mark at `index` of those on `identity` away. With `tell`
-    /// its instance hears that the watch is no more.
-    fn remove(&mut self, identity: Identity, index: usize, tell: bool, after: &mut After) {
+    /// Takes the mark at `index` of those on `identity` away.
+    fn remove(&mut self, identity: Identity, index: usize, after: &mut After) {
         let marks = self.marks.get_mut(&identity).expect("marks to take from");
         let mark = marks.remove(index);
-        if marks.is_empty() {
+        self.removed(identity, alloc::vec![mark], after);
+    }
+
+    /// `gone` were taken from the marks on `identity`.
+    fn removed(&mut self, identity: Identity, mut gone: Vec<Mark>, after: &mut After) {
+        let Some(first) = gone.first() else {
+            return;
+        };
+        if self.marks.get(&identity).is_some_and(Vec::is_empty) {
             self.marks.remove(&identity);
         }
-        match mark.inode.tag() {
-            Some(_) => self.note(identity, &*mark.inode),
-            None => {
+        self.note(identity, &*first.inode);
+        for mark in &gone {
+            if mark.inode.tag().is_none() {
                 identity.slot().fetch_sub(1, Ordering::Relaxed);
             }
+            self.count(mark.mask | WatchMask::IN_IGNORED, false);
+            self.user(mark.queue.user).watches -= 1;
+            self.tidy(mark.queue.user);
+            mark.queue.state.lock().watches.remove(&mark.wd);
         }
-        self.count(mark.mask | WatchMask::IN_IGNORED, false);
-        self.user(mark.queue.user).watches -= 1;
-        self.tidy(mark.queue.user);
-        mark.queue.state.lock().watches.remove(&mark.wd);
-        if tell {
-            mark.tell(WatchMask::IN_IGNORED, 0, &[], after);
-        }
-        after.gone.push(mark);
+        after.gone.append(&mut gone);
     }
 
     fn tell(&mut self, identity: Identity, telling: &Telling<'_>, after: &mut After) {
-        let mut index = 0;
-        while let Some(mark) = self.marks.get(&identity).and_then(|marks| marks.get(index)) {
+        let Some(marks) = self.marks.get_mut(&identity) else {
+            return;
+        };
+        let event = telling.mask & WatchMask::IN_ALL_EVENTS;
+        let is_over = |mark: &mut Mark| {
             let past = telling.unlinked && mark.mask.contains(WatchMask::IN_EXCL_UNLINK);
-            if mark
-                .mask
-                .intersects(telling.mask & WatchMask::IN_ALL_EVENTS)
-                && !past
-            {
-                mark.tell(telling.mask, telling.cookie, telling.name, after);
-                if mark.mask.contains(WatchMask::IN_ONESHOT) {
-                    self.remove(identity, index, true, after);
-                    continue;
-                }
+            if past || !mark.mask.intersects(event) {
+                return false;
             }
-            index += 1;
-        }
+            mark.tell(telling.mask, telling.cookie, telling.name, after);
+            let is_over = mark.mask.contains(WatchMask::IN_ONESHOT);
+            if is_over {
+                mark.tell_end(after);
+            }
+            is_over
+        };
+        let gone = marks.extract_if(.., is_over).collect();
+        self.removed(identity, gone, after);
     }
 
     /// Takes the marks on `identity` that are `among` those to go away,
@@ -435,23 +436,29 @@ impl Registry {
         among: impl Fn(&Mark) -> bool,
         after: &mut After,
     ) {
-        while let Some((index, mark)) = self
-            .marks
-            .get(&identity)
-            .and_then(|marks| marks.iter().enumerate().find(|(_, mark)| among(mark)))
-        {
+        let Some(marks) = self.marks.get_mut(&identity) else {
+            return;
+        };
+        let gone: Vec<Mark> = marks.extract_if(.., |mark| among(mark)).collect();
+        for mark in &gone {
             // Nobody asks for the end of a filesystem and everybody hears
             // of it.
             let wanted = mark.mask | WatchMask::IN_UNMOUNT;
             if wanted.intersects(last & !WatchMask::IN_ISDIR) {
                 mark.tell(last, 0, &[], after);
             }
-            self.remove(identity, index, true, after);
+            mark.tell_end(after);
         }
+        self.removed(identity, gone, after);
     }
 }
 
 impl Mark {
+    /// Tells the instance that the watch is no more.
+    fn tell_end(&self, after: &mut After) {
+        self.tell(WatchMask::IN_IGNORED, 0, &[], after);
+    }
+
     fn tell(&self, mask: WatchMask, cookie: u32, name: &[u8], after: &mut After) {
         let queued = self.queue.state.lock().push(Event {
             wd: self.wd,
@@ -460,7 +467,7 @@ impl Mark {
             name: name.to_vec(),
         });
         if queued {
-            after.heard(&self.queue);
+            after.heard.push(self.queue.clone());
         }
     }
 }
@@ -917,7 +924,8 @@ impl Instance {
             let identity = self.queue.state.lock().watches.get(&wd).copied();
             let identity = identity.ok_or(Errno::EINVAL)?;
             let index = registry.index(identity, &self.queue);
-            registry.remove(identity, index, true, after);
+            registry.marks[&identity][index].tell_end(after);
+            registry.remove(identity, index, after);
             Ok(())
         })
     }
@@ -1018,7 +1026,7 @@ impl Drop for Instance {
                         return true;
                     };
                     let index = registry.index(identity, &self.queue);
-                    registry.remove(identity, index, false, after);
+                    registry.remove(identity, index, after);
                 }
                 false
             });
