@@ -32,7 +32,7 @@ use crate::{
         tunnel::Flavor,
         veth,
         vlan::{self, Vlan},
-        Interface, Kind, Port, What, ETHERNET_MTU, MIN_MTU,
+        Interface, Kind, Port, What, ETHERNET_MTU,
     },
     process::cred,
 };
@@ -184,7 +184,7 @@ pub(super) fn create_tunnel(
         mtu,
     };
     let mut wanted = wanted(body, attributes, usual)?;
-    wanted.mtu = wanted.mtu.clamp(MIN_MTU, port.max_mtu);
+    wanted.mtu = wanted.mtu.clamp(port.min_mtu(), port.max_mtu);
     Ok(links::add(place, &port, &wanted, Some(origin))?)
 }
 

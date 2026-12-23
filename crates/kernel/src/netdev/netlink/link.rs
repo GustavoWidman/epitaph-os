@@ -27,7 +27,7 @@ use crate::{
         config::{Config, Draft, Link, Origin, MOST_ALIAS, QUEUE_LEN},
         flags,
         links::{self, Wanted},
-        veth, Interface, Kind, What, ETHERNET_MTU, MIN_MTU, NAME_SIZE,
+        veth, Interface, Kind, What, ETHERNET_MTU, NAME_SIZE,
     },
     walk::Walk,
 };
@@ -213,7 +213,7 @@ fn describe(
         // `lo` takes any MTU, which Linux shows as no bounds.
         let (least, most) = match interface.kind {
             Kind::Loopback => (0, 0),
-            _ => (MIN_MTU as u32, interface.max_mtu as u32),
+            _ => (interface.min_mtu() as u32, interface.max_mtu as u32),
         };
         out.u32(ifla::MIN_MTU, least);
         out.u32(ifla::MAX_MTU, most);

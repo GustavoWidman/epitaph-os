@@ -45,7 +45,11 @@ use net::{
     },
 };
 
-use super::{flags, Interface, Kind, Name, Port, What, LOOPBACK};
+use super::{
+    flags,
+    tunnel::{Flavor, Tunnel},
+    Interface, Kind, Name, Port, What, LOOPBACK,
+};
 use crate::{
     inet,
     namespace::Net,
@@ -1355,7 +1359,8 @@ impl Draft {
         }
         match interface.what() {
             // Linux gives none to a tunnel for IPv4 only.
-            What::Tunnel(_) => {}
+            What::Tunnel(tunnel) if tunnel.flavor == Flavor::Ipip => {}
+            What::Tunnel(tunnel) => self.add_addresses_of_ends(link, tunnel),
             _ => self.add_link_local(link),
         }
         let groups = IpAddr::V6(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0));
@@ -1393,6 +1398,43 @@ impl Draft {
         let secret = link.secret.or(self.config.default_secret)?;
         let mac = link.interface.permanent_mac().unwrap_or(Mac::ZERO);
         slaac::stable(prefix, secret.0, mac, count)
+    }
+
+    /// Gives the interface of `tunnel` the IPv6 addresses made of the IPv4 one
+    /// of this end, or of those of this machine if it has none: a link-local
+    /// one if it leads to one other end, or else the compatible one.
+    fn add_addresses_of_ends(&mut self, link: &Link, tunnel: &Tunnel) {
+        let ends = tunnel.settings().ends;
+        let single = !ends.remote.is_unspecified();
+        if single && link.conf6.get(V6::AddrGenMode) == 1 {
+            return;
+        }
+        let here = |address: &&Address| {
+            let everywhere = address.scope < scope::LINK;
+            let own = !single && address.scope == scope::HOST;
+            let up = || self.config.link(address.ifindex).is_some_and(Link::is_up);
+            address.addr.is_ipv4() && (everywhere || own) && up()
+        };
+        let found: Vec<IpAddr> = match ends.local.is_unspecified() {
+            true => {
+                let here = self.config.addresses.iter().filter(here);
+                here.map(|address| address.addr).collect()
+            }
+            false => alloc::vec![ends.local],
+        };
+        for address in found {
+            let IpAddr::V4(v4) = address else {
+                continue;
+            };
+            let low = u128::from(v4.to_bits());
+            let (high, prefix_len) = match single {
+                true => (0xfe80 << 112, 64),
+                false => (0, 96),
+            };
+            let formed = Ipv6Addr::from_bits(high | low).into();
+            let name = link.interface.name;
+            self.insert_address(Address::permanent(link.index(), name, formed, prefix_len));
+        }
     }
 
     /// A TUN has no EUI. Pick a secret once and keep it across down/up.
@@ -1710,7 +1752,7 @@ impl Draft {
     /// device takes and what stands below it.
     pub fn set_mtu(&mut self, index: u32, mtu: usize) -> Result<(), Errno> {
         let interface = self.link_mut(index)?.interface.clone();
-        if mtu < super::MIN_MTU || mtu > interface.max_mtu {
+        if !(interface.min_mtu()..=interface.max_mtu).contains(&mtu) {
             return Err(Errno::EINVAL);
         }
         let room = |lower: &Port| lower.link().is_none_or(|link| mtu <= link.mtu);

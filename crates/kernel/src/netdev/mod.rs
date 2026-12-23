@@ -571,6 +571,14 @@ impl Port {
         self.device().map_or(What::Card, |device| device.what())
     }
 
+    /// The smallest MTU it takes.
+    pub fn min_mtu(&self) -> usize {
+        match self.what() {
+            What::Tunnel(tunnel) => tunnel.min_mtu(),
+            _ => MIN_MTU,
+        }
+    }
+
     /// Where its interface is, unless it is gone.
     pub fn place(&self) -> Option<Arc<Place>> {
         self.place.get()
