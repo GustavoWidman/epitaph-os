@@ -76,6 +76,8 @@ The loader tags its own allocations with OS-loader memory types so the kernel ca
 | `0x8000_0002` | `BootInfo`, the command line, the random seed, the SMBIOS table and the final memory map |
 | `0x8000_0003` | The initramfs, read from `/EFI/epitaph/initramfs-<arch>.cpio` |
 | `0x8000_0004` | Tables that an interrupt controller goes on using, which a kernel leaves to [the next one](#starting-another-kernel). The loader makes none. |
+| `0x8000_0005` | The page that leads to what the last kernel left of its programs. The loader makes none, nor does any kernel. |
+| `0x8000_0006` | Where the last kernel had its notes on frames, beside `0x8000_0005` only |
 
 `epitaph.initramfs=` names another initramfs. With both options, entries with different kernels fit on one boot volume. A file that an option names has to be there, and only the default initramfs may be missing.
 
@@ -133,6 +135,8 @@ The filesystems are not unmounted by the kernel. PID 1 does that before the call
 No program lives on under the next kernel. The flag `0x80000000` of `kexec_file_load` asks for that, and such a load fails with `EOPNOTSUPP` and leaves what was loaded before in place. The log says why. A load without the flag may then still work. With the flag for an unload or for a kernel after a crash it is `EINVAL`, as neither has programs to keep.
 
 A kernel that programs can go on under says so in a second note `Epitaph` of its file, of the type 2: which versions it reads of each part of the record that a kernel leaves of its programs, and how many bytes it notes on a frame, as it has no room for more than the kernel before it. The kernel compares that with what it would write, and names the first part that does not fit. Epitaph's own file does not have this note.
+
+A kernel that finds `0x8000_0005` in its memory map takes the frames that are free from a bitmap instead of the map alone, as the map does not know the memory of programs. It checks the bitmap before it writes to any page, puts its notes on frames where the last kernel had them, and expects its `BootInfo` in the 1 MiB behind them. If anything of that does not fit, it names what and stops the boot.
 
 The log tells the two kernels apart. A reason that begins with `it`, such as `it does not take programs`, is about the kernel in the file. `this kernel leaves none to another` is about the one that runs: the file would do, and the running kernel cannot write the record.
 

@@ -14,7 +14,7 @@ use epitaph_boot::{
 };
 use ram::Runs;
 
-use super::{cache, InitError, MemoryStats, PhysAddr, PAGE_SIZE};
+use super::{cache, left::Left, InitError, MemoryStats, PhysAddr, PAGE_SIZE};
 use crate::{
     cgroup::memory,
     sync::{relax, IrqSpinLock, IrqSpinLockGuard},
@@ -258,20 +258,23 @@ pub fn low_pages() -> Option<PhysAddr> {
 /// for each frame of `RUNS`.
 static mut PAGES: *const PageInfo = ptr::null();
 static mut RUNS: Runs = Runs::NONE;
+/// The pages that `PAGES` has for itself, by number.
+static mut NOTES: Range<usize> = 0..0;
 
 /// Where the notes on all frames are: whole pages, one after the other.
 pub fn notes() -> Range<u64> {
-    let runs = &raw const RUNS;
-    // SAFETY: `init` wrote both before anyone asked.
-    let (pages, frames) = unsafe { (PAGES, (&*runs).frames()) };
-    let start = PhysAddr::from_direct(pages as u64).as_u64();
-    let len = (frames * FRAME_NOTE_SIZE).next_multiple_of(PAGE_SIZE);
-    start..start + len as u64
+    let notes = &raw const NOTES;
+    // SAFETY: `init` wrote it before anyone asked.
+    let notes = unsafe { (*notes).clone() };
+    PhysAddr::from_pfn(notes.start).as_u64()..PhysAddr::from_pfn(notes.end).as_u64()
 }
 
-/// Returns how many bytes of RAM lie past the end of what the kernel uses.
+/// Takes the free memory in `memory_map`, or what is free of it if the last
+/// kernel left programs. Returns how many bytes of RAM lie past the end of what
+/// the kernel uses.
 pub(super) fn init(
     memory_map: impl Iterator<Item = EfiMemoryDescriptor> + Clone,
+    left: Option<&Left>,
 ) -> Result<u64, InitError> {
     let skipped = memory_map
         .clone()
@@ -282,17 +285,24 @@ pub(super) fn init(
                 .saturating_sub(descriptor.physical_start.max(RAM_END))
         })
         .sum();
-    let layout = Layout::of(memory_map.clone()).map_err(|err| match err {
-        map::Error::NoRam => InitError::BadBootInfo,
+    let layout = match left {
+        None => Layout::of(memory_map.clone()),
+        Some(left) => Layout::after(memory_map.clone(), left.free()),
+    };
+    let layout = layout.map_err(|err| match err {
+        map::Error::NoRam | map::Error::NoPlace => InitError::BadBootInfo,
         map::Error::NoRoomForNotes => InitError::NoMemoryForPageInfo,
     })?;
-    let usable = map::in_reach(memory_map).filter(EfiMemoryDescriptor::is_usable);
-    for descriptor in usable.clone() {
-        if matches!(
-            descriptor.memory_type,
-            UEFI_MEMORY_TYPE_LOADER_CODE | UEFI_MEMORY_TYPE_BOOT_SERVICES_CODE
-        ) {
-            clear_firmware_code(&descriptor);
+    let memory_map = map::in_reach(memory_map);
+    // Programs may have their memory where the firmware had its code once.
+    if left.is_none() {
+        for descriptor in memory_map.clone().filter(EfiMemoryDescriptor::is_usable) {
+            if matches!(
+                descriptor.memory_type,
+                UEFI_MEMORY_TYPE_LOADER_CODE | UEFI_MEMORY_TYPE_BOOT_SERVICES_CODE
+            ) {
+                clear_firmware_code(&descriptor);
+            }
         }
     }
 
@@ -306,6 +316,7 @@ pub(super) fn init(
     unsafe {
         PAGES = array;
         RUNS = layout.frames;
+        NOTES = layout.notes.clone();
     }
 
     let kept = layout.notes.start..layout.room.end;
@@ -313,14 +324,12 @@ pub(super) fn init(
     holes.sort_unstable_by_key(|hole| hole.start);
 
     let mut frames = FRAMES.lock();
-    for descriptor in usable {
-        let mut start = PhysAddr::new(descriptor.physical_start).pfn();
-        let end = PhysAddr::new(descriptor.end()).pfn();
-        for hole in &holes {
-            frames.add_range(start, end.min(hole.start).max(start));
-            start = start.max(hole.end).min(end);
+    let usable = map::usable(memory_map);
+    match left {
+        None => usable.for_each(|range| frames.add_around(range, &holes)),
+        Some(left) => {
+            map::both(usable, left.free()).for_each(|range| frames.add_around(range, &holes));
         }
-        frames.add_range(start, end);
     }
     // In use from the start, by what the next kernel will need.
     frames.total_pages += layout.room.len();
@@ -721,6 +730,17 @@ impl FreeLists {
         };
         entry_of(pfn).unwrap().refcount.store(0, Ordering::Relaxed);
         frames.push(pfn as u32)
+    }
+
+    /// Adds the frames in `range` that are in none of the `holes`, which are in
+    /// order.
+    fn add_around(&mut self, range: Range<usize>, holes: &[Range<usize>]) {
+        let Range { mut start, end } = range;
+        for hole in holes {
+            self.add_range(start, end.min(hole.start).max(start));
+            start = start.max(hole.end).min(end);
+        }
+        self.add_range(start, end);
     }
 
     fn add_range(&mut self, mut start: usize, end: usize) {

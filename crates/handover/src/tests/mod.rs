@@ -1,3 +1,4 @@
+mod bitmap;
 mod checks;
 mod damage;
 mod examples;

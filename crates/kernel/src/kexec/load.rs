@@ -515,7 +515,9 @@ fn check_layout(map: &[EfiMemoryDescriptor]) -> Result<(), Errno> {
     let why = match Layout::of(map.iter().copied()) {
         Ok(layout) if layout.low.is_some() || frame::low_pages().is_none() => return Ok(()),
         Ok(_) => "it finds no free pages below 1 MiB",
-        Err(map::Error::NoRoomForNotes) => "no free range is long enough for its notes on frames",
+        Err(map::Error::NoRoomForNotes | map::Error::NoPlace) => {
+            "no free range is long enough for its notes on frames"
+        }
         Err(map::Error::NoRam) => "it finds no memory",
     };
     log!(Error, "Epitaph cannot load the next kernel: {why}");

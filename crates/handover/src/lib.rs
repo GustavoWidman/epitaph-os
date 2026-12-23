@@ -20,6 +20,7 @@
 
 extern crate alloc;
 
+pub mod bitmap;
 mod check;
 pub mod note;
 pub mod page;
