@@ -210,3 +210,36 @@ fn a_directory_moved_through_one_mount_is_at_its_new_place_in_the_other() {
     drop(tmpfs);
     assert!(file.upgrade().is_none(), "held after the last unmount");
 }
+
+/// More names than the table has room for, so that they go from bucket to
+/// bucket while they change.
+#[test]
+fn a_name_that_makes_room_for_others_changes_at_once() {
+    const FILES: usize = 600;
+    let world = World::new();
+    world.mkdir("/full").unwrap();
+    let path = |number: usize| format!("/full/file-{number}");
+    let other = |number: usize| format!("/full/other-{number}");
+    (0..FILES).for_each(|number| world.write_file(&path(number), b""));
+    let look = || {
+        for number in 0..FILES {
+            for path in [path(number), other(number)] {
+                match size(&world, &path) {
+                    Ok(0) | Err(Errno::ENOENT) => {}
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+    };
+    while_others_look(look, || {
+        for round in 0..ROUNDS {
+            let number = round * 7 % FILES;
+            let (from, to) = (path(number), other(number));
+            for (from, to) in [(&from, &to), (&to, &from)] {
+                world.rename(from, to, 0).unwrap();
+                assert_eq!(size(&world, from), Err(Errno::ENOENT));
+                assert_eq!(size(&world, to), Ok(0));
+            }
+        }
+    });
+}

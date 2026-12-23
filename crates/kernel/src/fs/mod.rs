@@ -62,9 +62,9 @@ pub fn vfs() -> &'static Vfs {
 }
 
 /// The table of names takes one part in this many of memory, and no more
-/// than 8 MiB, which is room for 60000 names.
+/// than 64 MiB, which is room for 460000 names.
 const NAMES_SHARE: usize = 1024;
-const MOST_NAMES: usize = 8 << 20;
+const MOST_NAMES: usize = 64 << 20;
 
 struct Kernel;
 
