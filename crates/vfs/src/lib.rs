@@ -67,11 +67,11 @@ pub use self::file::{
 };
 pub use self::initramfs::{unpack_initramfs, UnpackError};
 pub use self::inode::{
-    copy_pieces, holder_of, same_object, AccessTimes, Arrival, Cached, Change, Created, Dev,
-    DirEntry, DirectIo, FileSystem, FileType, FileUsage, Flow, FsStats, Handle, Host, InNameOf,
-    Inode, LastWrites, Listing, Metadata, NameLock, NewNode, NodeKind, Refresh, RenameMode,
-    RunSink, SetAttr, Shown, TimeSet, TrimRange, WriteAt, LISTING_END, S_ISGID, S_ISUID, S_ISVTX,
-    WHITEOUT_DEV, XATTR_CREATE, XATTR_REPLACE,
+    copy_pieces, holder_of, same_object, AccessTimes, Arrival, Automount, Cached, Change, Created,
+    Dev, DirEntry, DirectIo, FileSystem, FileType, FileUsage, Flow, FsStats, Handle, Host,
+    InNameOf, Inode, LastWrites, Listing, Metadata, NameLock, NewNode, NodeKind, Refresh,
+    RenameMode, RunSink, SetAttr, Shown, TimeSet, TrimRange, WriteAt, LISTING_END, S_ISGID,
+    S_ISUID, S_ISVTX, WHITEOUT_DEV, XATTR_CREATE, XATTR_REPLACE,
 };
 pub use self::line::{Line, Watchers};
 pub use self::lock::{

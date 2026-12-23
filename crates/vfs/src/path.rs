@@ -11,11 +11,11 @@ use spin::{Mutex, Once};
 
 use crate::cpus::{self, Apart, Heat};
 use crate::dentry::Dentry;
-use crate::hold::Hold;
+use crate::hold::{holders, Hold};
 use crate::idmap::NOBODY;
-use crate::mount::{Mount, NsRef};
+use crate::mount::{tree, Mount, NsRef};
 use crate::mount_ns::MountNs;
-use crate::propagation;
+use crate::propagation::{self, Stock};
 use crate::{
     Access, AccessTimes, Dev, Errno, FileSystem, FileType, FileUsage, Inode, Metadata, MountFlags,
     NameLock, Result, SetAttr, TimeSet, PATH_MAX, S_ISGID,
@@ -108,6 +108,68 @@ impl Path {
     /// Whether the name was unlinked or renamed over after it was resolved.
     pub fn is_unlinked(&self) -> bool {
         self.dentry.is_unlinked()
+    }
+
+    /// The mount that sits here.
+    #[inline]
+    pub(crate) fn covering(&self) -> Option<Arc<Mount>> {
+        match self.dentry.may_be_mountpoint() {
+            true => self.mount.on(&self.dentry),
+            false => None,
+        }
+    }
+
+    /// Whether something is mounted here. Any lock may be held.
+    pub fn is_covered(&self) -> bool {
+        self.dentry.may_be_mountpoint() && self.mount.is_under_one(&self.dentry)
+    }
+
+    /// The root of what is mounted here.
+    pub fn above(&self) -> Option<Path> {
+        self.covering().map(|mount| mount.root_path())
+    }
+
+    /// Where the location's mount sits.
+    pub fn beneath(&self) -> Option<Path> {
+        self.mount.mountpoint()
+    }
+
+    /// Whether anybody but the caller, who has this one location in it, uses
+    /// the location's mount, or what would go with it in the other trees
+    /// that hear of it. So it is without the memory to find out.
+    pub fn is_used_by_others(&self) -> bool {
+        let mut stock = Stock::default();
+        let _tree = tree();
+        if holders(&self.mount) > 1 {
+            return true;
+        }
+        let echoes = propagation::echoes_at(&self.mount, &mut stock);
+        echoes.map_or(true, |echoes| echoes.iter().any(|echo| holders(echo) > 1))
+    }
+
+    /// Whether anybody uses what is mounted here, or what would go with it
+    /// in the other trees that hear of it. So it is without the memory to
+    /// find out.
+    pub fn is_used_above(&self) -> bool {
+        self.find_use_above().unwrap_or(true)
+    }
+
+    fn find_use_above(&self) -> Result<bool> {
+        let mut stock = Stock::default();
+        let _tree = tree();
+        let Some(mount) = self.mount.on_in_tree(&self.dentry) else {
+            return Ok(false);
+        };
+        let doomed = mount.tree()?;
+        drop(mount);
+        let echoes = propagation::echoes_of_unmount(&doomed, &mut stock)?;
+        for mount in doomed.iter().chain(&echoes) {
+            // The list has one hold, and each mount on another has one of that.
+            if holders(mount) > 1 + mount.children()?.len() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The location in a mount of its own, which is in no tree and shows
@@ -302,6 +364,13 @@ impl Path {
             seen_master,
             unbindable: sharing.unbindable,
         }
+    }
+
+    /// Whether a mount that somebody makes elsewhere can never come to this
+    /// one: it is in no group and hears from none.
+    pub fn is_private(&self) -> bool {
+        let sharing = self.mount.sharing.lock();
+        sharing.peers.is_none() && sharing.master.is_none()
     }
 
     /// Whether `..` from here comes to `root`.

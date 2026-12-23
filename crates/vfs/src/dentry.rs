@@ -186,7 +186,8 @@ impl Dentry {
         children.values().filter_map(Weak::upgrade).collect()
     }
 
-    /// Whether a mount of the table may sit on this dentry.
+    /// Whether a mount of the table may sit on this dentry, or a walk that
+    /// comes here has something mounted.
     pub(crate) fn may_be_mountpoint(&self) -> bool {
         self.mounted.load(Ordering::Acquire) != 0
     }

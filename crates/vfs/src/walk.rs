@@ -2,12 +2,11 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::OnceCell;
+use core::cell::{Cell, OnceCell};
 use core::sync::atomic::Ordering;
 
 use abi::resolve::*;
 
-use crate::mount::cover;
 use crate::names::{self, Goal, Reached, Rest};
 use crate::path::{FsContext, Path};
 use crate::{
@@ -63,6 +62,7 @@ impl Start<'_> {
         rest: Rest<'p>,
         walk: &Walk,
         goal: Goal,
+        role: Role,
     ) -> Result<(Path, Rest<'p>, bool)> {
         let cred = walk.cred;
         let go = |start: &Path| {
@@ -96,7 +96,7 @@ impl Start<'_> {
         // Resolving a stack of mounts can drop the last hold on one.
         // Do it outside the context lock.
         let path = if crossed {
-            walk.crossed(cover(path))?
+            walk.crossed(walk.enter(path, walk.visit(role, left))?)?
         } else {
             path
         };
@@ -136,13 +136,35 @@ struct Detour {
     at: usize,
 }
 
-/// What a symlink is followed for.
+/// What a symlink is followed for, or a mount gone into.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Role {
     /// A directory on the way.
     Way,
     /// The file that the whole path names.
     Target,
+}
+
+impl Role {
+    fn of(is_target: bool) -> Role {
+        match is_target {
+            true => Role::Target,
+            false => Role::Way,
+        }
+    }
+}
+
+/// What a walk does at a mount that has something mounted on it once
+/// somebody comes, as [`crate::Automount`] says.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Visit {
+    /// Has it mounted, and goes there.
+    Ask,
+    /// Goes on to what is mounted, once none comes or goes.
+    Look,
+    /// Goes on to what is mounted, without waiting: for a name that is about
+    /// to change, maybe with locks held.
+    Pass,
 }
 
 /// One resolution: its process root, its credentials, the `RESOLVE_*` rules
@@ -154,6 +176,11 @@ pub(crate) struct Walk<'a> {
     root: OnceCell<Path>,
     rules: u64,
     links: u32,
+    /// How often it had something mounted, which counts like a link.
+    asked: Cell<u32>,
+    /// Whether the file that the path names is one to have mounted, as what
+    /// is on the way always is.
+    asks: bool,
     unmounting: bool,
 }
 
@@ -165,8 +192,17 @@ impl<'a> Walk<'a> {
             root: OnceCell::new(),
             rules: 0,
             links: 0,
+            asked: Cell::new(0),
+            asks: false,
             unmounting: false,
         }
+    }
+
+    /// If `asks`, a mount that waits for a visitor at the end of the path
+    /// gets one.
+    pub(crate) fn asking(mut self, asks: bool) -> Walk<'a> {
+        self.asks = asks;
+        self
     }
 
     /// A walk that keeps to `rules`, and for which `start` is the root if
@@ -215,6 +251,60 @@ impl<'a> Walk<'a> {
         Ok(to)
     }
 
+    /// What to do at a mount the walk comes to for `role`, with `rest` left
+    /// to go.
+    fn visit(&self, role: Role, rest: Rest) -> Visit {
+        match self.asks || role == Role::Way || !rest.is_empty() {
+            true => Visit::Ask,
+            false => Visit::Look,
+        }
+    }
+
+    /// The location after descending through every mount stacked on `path`,
+    /// as [`cover`] does, and what each has mounted for a visitor. Unless
+    /// it is to `Pass`, the walk holds no lock.
+    #[inline]
+    fn enter(&self, path: Path, visit: Visit) -> Result<Path> {
+        match path.dentry.may_be_mountpoint() {
+            true => self.descend(path, visit),
+            false => Ok(path),
+        }
+    }
+
+    #[inline(never)]
+    fn descend(&self, mut path: Path, visit: Visit) -> Result<Path> {
+        loop {
+            let stays = visit == Visit::Pass || self.arrive(&path, visit)?;
+            path = match path.covering() {
+                Some(mount) => mount.root_path(),
+                None if stays => return Ok(path),
+                None => {
+                    self.asked.set(self.asked.get() + 1);
+                    self.check_links()?;
+                    continue;
+                }
+            };
+        }
+    }
+
+    /// Whether the walk stays at `path` if nothing is mounted there. At the
+    /// root of a mount that waits for a visitor, it is one.
+    fn arrive(&self, path: &Path, visit: Visit) -> Result<bool> {
+        match path.mount.fs.automount() {
+            Some(_) if !path.is_mount_root() => Ok(true),
+            Some(_) if self.rules & RESOLVE_NO_XDEV != 0 => Err(Errno::EXDEV),
+            Some(automount) => automount.arrive(path, visit == Visit::Ask),
+            None => Ok(true),
+        }
+    }
+
+    fn check_links(&self) -> Result<()> {
+        match self.links + self.asked.get() > MAX_SYMLINKS {
+            true => Err(Errno::ELOOP),
+            false => Ok(()),
+        }
+    }
+
     /// Where a path that starts with `/` starts, when it is the target of a
     /// link in `from`, or what the caller asked for, with the root in `from`.
     fn jump_to_root(&self, from: Start<'a>) -> Result<Start<'a>> {
@@ -260,20 +350,24 @@ impl<'a> Walk<'a> {
     fn go(&mut self, start: Start<'a>, path: &[u8], goal: Goal) -> Result<End> {
         // The path, or the target of its last link, ended in `/`.
         let mut wants_dir = path.ends_with(b"/");
-        let (mut dir, mut at, mut has_run) = self.set_out(start, path, goal)?;
+        let role = Role::of(!wants_dir);
+        let (mut dir, mut at, mut has_run) = self.set_out(start, path, goal, role)?;
         // The target the walk is along, and those that led to it and that it
         // has not come to the end of, the innermost last.
         let mut detour: Option<Detour> = None;
         let mut outer: Vec<Detour> = Vec::new();
         let last = loop {
-            // The end of a detour is still on the way to the wanted file.
+            // The end of a detour is still on the way to the wanted file,
+            // unless the last link of the path led there.
+            let leads_there = detour.is_none() || outer.is_empty() && at == path.len();
+            let role = Role::of(leads_there && !wants_dir);
             let (text, gone, here) = match &mut detour {
                 Some(Detour { target, at }) => (&target[..], at, Goal::Follow),
                 None => (path, &mut at, goal),
             };
             let mut rest = Rest::new(&text[*gone..]);
             if !core::mem::take(&mut has_run) {
-                rest = self.run(&mut dir, rest, here)?;
+                rest = self.run(&mut dir, rest, here, role)?;
             }
             let Some((name, after)) = rest.split() else {
                 if detour.is_some() {
@@ -296,7 +390,7 @@ impl<'a> Walk<'a> {
                 };
             }
             *gone = text.len() - after.len();
-            let child = self.step(&dir, name)?;
+            let child = self.step(&dir, name, self.visit(role, after))?;
             // After the last name of a target the walk goes on along what
             // led to the link.
             if after.is_empty() {
@@ -314,15 +408,16 @@ impl<'a> Walk<'a> {
                 dir = child;
                 continue;
             }
-            let role = if is_last { Role::Target } else { Role::Way };
-            match self.link(&dir, &child, role)? {
+            match self.link(&dir, &child, Role::of(is_last))? {
                 Link::Magic(target) if is_last => return End::file(target, wants_dir),
                 Link::Magic(target) if !target.is_dir() => return Err(Errno::ENOTDIR),
                 Link::Magic(target) => dir = target,
                 Link::Text(target) => {
                     wants_dir |= is_last && target.ends_with(b"/");
+                    let role = Role::of(is_last && !wants_dir);
                     let at;
-                    (dir, at, has_run) = self.set_out(Start::At(dir), &target, Goal::Follow)?;
+                    (dir, at, has_run) =
+                        self.set_out(Start::At(dir), &target, Goal::Follow, role)?;
                     outer.extend(detour.replace(Detour { target, at }));
                 }
             }
@@ -337,7 +432,13 @@ impl<'a> Walk<'a> {
     /// Where a walk along `text` from `start` begins, which may be the root,
     /// and how far along `text` the table of names takes it from there. Also
     /// whether the table knows no more of it.
-    fn set_out(&self, start: Start<'a>, text: &[u8], goal: Goal) -> Result<(Path, usize, bool)> {
+    fn set_out(
+        &self,
+        start: Start<'a>,
+        text: &[u8],
+        goal: Goal,
+        role: Role,
+    ) -> Result<(Path, usize, bool)> {
         if text.len() >= PATH_MAX {
             return Err(Errno::ENAMETOOLONG);
         }
@@ -349,14 +450,20 @@ impl<'a> Walk<'a> {
         } else {
             start
         };
-        let (dir, rest, has_run) = start.set_out(Rest::new(text), self, goal)?;
+        let (dir, rest, has_run) = start.set_out(Rest::new(text), self, goal, role)?;
         dir.check_lookup()?;
         Ok((dir, text.len() - rest.len(), has_run))
     }
 
     /// Takes `dir` as far along `rest` as the table of names knows the way,
     /// checking each mount it crosses. Returns what is left to go.
-    fn run<'p>(&self, dir: &mut Path, mut rest: Rest<'p>, goal: Goal) -> Result<Rest<'p>> {
+    fn run<'p>(
+        &self,
+        dir: &mut Path,
+        mut rest: Rest<'p>,
+        goal: Goal,
+        role: Role,
+    ) -> Result<Rest<'p>> {
         // What says no says it again on the slow way.
         while !rest.is_empty() && dir.inode().known().is_some() && self.search(dir).is_ok() {
             let owners = dir.mount.owners().is_some();
@@ -368,7 +475,10 @@ impl<'a> Walk<'a> {
                     dir.dentry = dentry;
                     break;
                 }
-                Reached::Mounted(mount) => *dir = self.crossed(cover(mount.root_path()))?,
+                Reached::Mounted(mount) => {
+                    let inside = self.enter(mount.root_path(), self.visit(role, rest))?;
+                    *dir = self.crossed(inside)?;
+                }
             }
         }
         Ok(rest)
@@ -400,9 +510,7 @@ impl<'a> Walk<'a> {
     /// leads to, if the rules let the walk follow it.
     fn link(&mut self, dir: &Path, link: &Path, role: Role) -> Result<Link> {
         self.links += 1;
-        if self.links > MAX_SYMLINKS {
-            return Err(Errno::ELOOP);
-        }
+        self.check_links()?;
         if role == Role::Target {
             shared_dirs::may_follow(self.cred, dir, link)?;
         }
@@ -429,21 +537,21 @@ impl<'a> Walk<'a> {
     /// Looks up one component in `dir` without following a symlink: `.`,
     /// `..` (which stops at the process root and climbs out of mounts), or a
     /// name (which descends into whatever is mounted on it).
-    pub(crate) fn step(&self, dir: &Path, component: &[u8]) -> Result<Path> {
+    pub(crate) fn step(&self, dir: &Path, component: &[u8], visit: Visit) -> Result<Path> {
         if !dir.is_dir() {
             return Err(Errno::ENOTDIR);
         }
         self.search(dir)?;
         match component {
             b"." => Ok(dir.clone()),
-            b".." => self.up(dir),
+            b".." => self.up(dir, visit),
             name => {
                 let dentry = names::lookup(&dir.dentry, name, || dir.dentry.lookup(name))?;
-                let child = cover(Path {
+                let child = Path {
                     mount: dir.mount.clone(),
                     dentry,
-                });
-                self.cross(dir, child)
+                };
+                self.cross(dir, self.enter(child, visit)?)
             }
         }
     }
@@ -460,18 +568,18 @@ impl<'a> Walk<'a> {
             Err(Errno::EAGAIN) => dir.dentry.glance(name)?,
             found => found?,
         };
-        let child = cover(Path {
+        let child = Path {
             mount: dir.mount.clone(),
             dentry,
-        });
-        self.cross(dir, child)
+        };
+        self.cross(dir, self.enter(child, Visit::Pass)?)
     }
 
-    fn up(&self, from: &Path) -> Result<Path> {
+    fn up(&self, from: &Path, visit: Visit) -> Result<Path> {
         if self.rules & RESOLVE_BENEATH != 0 && from.same(self.root()) {
             return Err(Errno::EXDEV);
         }
-        let above = self.above(from)?;
+        let above = self.above(from, visit)?;
         // A directory that a rename moved out of the root on the way leads
         // up past it.
         if self.is_scoped() && !above.is_under(self.root()) {
@@ -482,7 +590,7 @@ impl<'a> Walk<'a> {
 
     /// The directory above `from`, or itself if it is a root. `ENOENT`
     /// outside of what a mount shows, as `Mount::directory_above` says.
-    fn above(&self, from: &Path) -> Result<Path> {
+    fn above(&self, from: &Path, visit: Visit) -> Result<Path> {
         let mut at = from.clone();
         loop {
             if at.same(self.root()) {
@@ -490,10 +598,11 @@ impl<'a> Walk<'a> {
             }
             if !at.is_mount_root() {
                 let dentry = at.mount.directory_above(&at.dentry)?;
-                return Ok(cover(Path {
+                let above = Path {
                     mount: at.mount,
                     dentry,
-                }));
+                };
+                return self.enter(above, visit);
             }
             match at.mount.mountpoint() {
                 Some(mountpoint) => at = mountpoint,

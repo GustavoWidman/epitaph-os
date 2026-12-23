@@ -1549,6 +1549,18 @@ pub enum LastWrites {
     Nothing,
 }
 
+/// The root of a filesystem that somebody mounts something on when a walk
+/// comes there.
+pub trait Automount {
+    /// A walk came to `root`, that of a mount of the filesystem. Waits while
+    /// a mount there comes or goes, and has something mounted if nothing is
+    /// and the walk `wants` it. Whoever walks holds no lock.
+    ///
+    /// `false` has the walk come back if nothing is mounted there; with
+    /// `true` it stays at the root then.
+    fn arrive(&self, root: &Path, wants: bool) -> Result<bool>;
+}
+
 /// A mounted or mountable filesystem.
 pub trait FileSystem: Send + Sync {
     fn root(&self) -> Arc<dyn Inode>;
@@ -1557,6 +1569,12 @@ pub trait FileSystem: Send + Sync {
     /// [`Inode::link`], [`Inode::unlink`], [`Inode::rmdir`] and
     /// [`Inode::rename`].
     fn name_lock(&self) -> Option<&NameLock>;
+
+    /// For a filesystem that is there to have something mounted on its root
+    /// once somebody goes there. Whether there is one never changes.
+    fn automount(&self) -> Option<&dyn Automount> {
+        None
+    }
 
     /// The `st_dev` of every inode in this filesystem.
     fn dev(&self) -> Dev;

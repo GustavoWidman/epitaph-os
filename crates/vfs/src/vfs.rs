@@ -18,7 +18,7 @@ use crate::mount::{cover, Mount, MountFlags, Mounted};
 use crate::mount_ns::{MountNs, NewMount};
 use crate::notify::{self, Happened};
 use crate::path::Path;
-use crate::walk::{Last, Parent, Role, Start, Walk};
+use crate::walk::{Last, Parent, Role, Start, Visit, Walk};
 use crate::{
     shared_dirs, Access, AclKind, Acls, Change, Created, Dev, Errno, FdTable, FileSystem, FileType,
     FsContext, Handle, Inode, Metadata, NewNode, NodeKind, RenameMode, Result, PATH_MAX, S_ISGID,
@@ -206,10 +206,29 @@ impl Vfs {
         self.walk(caller).parent(start, path)
     }
 
-    /// Resolves a name for `stat`, `statx`, `faccessat`, `execve`, `chdir`,
-    /// and the other calls that act on an existing file. Honors
-    /// `AT_SYMLINK_NOFOLLOW` and `AT_EMPTY_PATH`.
+    /// Resolves a name for `stat`, `faccessat`, and the other calls that
+    /// look at an existing file or change it. Honors `AT_SYMLINK_NOFOLLOW`
+    /// and `AT_EMPTY_PATH`. A mount there that waits for a visitor gets none.
     pub fn lookup(&self, caller: &Caller, dirfd: i32, path: &[u8], flags: AtFlags) -> Result<Path> {
+        self.find(caller, dirfd, path, flags, false)
+    }
+
+    /// Resolves a name like [`Vfs::lookup`] for `statx`, `statfs`, `execve`,
+    /// `chdir`, and the other calls that a mount which waits for a visitor
+    /// has something mounted for, unless `flags` have `AT_NO_AUTOMOUNT`.
+    pub fn visit(&self, caller: &Caller, dirfd: i32, path: &[u8], flags: AtFlags) -> Result<Path> {
+        let asks = !flags.contains(AtFlags::AT_NO_AUTOMOUNT);
+        self.find(caller, dirfd, path, flags, asks)
+    }
+
+    fn find(
+        &self,
+        caller: &Caller,
+        dirfd: i32,
+        path: &[u8],
+        flags: AtFlags,
+        asks: bool,
+    ) -> Result<Path> {
         let start = self.start(caller, dirfd, path, flags.contains(AtFlags::AT_EMPTY_PATH))?;
         if path.is_empty() {
             let path = start.path();
@@ -217,7 +236,10 @@ impl Vfs {
             return Ok(path);
         }
         let follow = !flags.contains(AtFlags::AT_SYMLINK_NOFOLLOW);
-        let found = self.walk(caller).resolve(start, path, follow)?;
+        let found = self
+            .walk(caller)
+            .asking(asks)
+            .resolve(start, path, follow)?;
         count_walk(caller, &found);
         Ok(found)
     }
@@ -290,7 +312,8 @@ impl Vfs {
             }
             _ => self.start(caller, dirfd, path, flags.contains(OpenFlags::O_EMPTYPATH))?,
         };
-        let (mut walk, mut start) = (self.walk(caller), start);
+        let opens = !flags.contains(OpenFlags::O_PATH) || flags.contains(OpenFlags::O_DIRECTORY);
+        let (mut walk, mut start) = (self.walk(caller).asking(opens), start);
         if rules != 0 {
             let path = start.path();
             walk = walk.within(&path, rules);
@@ -609,7 +632,7 @@ impl Vfs {
         path: &[u8],
         flags: AtFlags,
     ) -> Result<Arc<OpenFile>> {
-        let target = self.lookup(caller, dirfd, path, flags)?;
+        let target = self.visit(caller, dirfd, path, flags)?;
         if target.file_type() == FileType::Symlink {
             return Err(Errno::ELOOP);
         }
@@ -666,7 +689,7 @@ impl Vfs {
             if flags.contains(OpenFlags::O_EXCL) {
                 parent.dir.inode().will_name(name);
             }
-            match walk.step(&parent.dir, name) {
+            match walk.step(&parent.dir, name, Visit::Ask) {
                 Ok(_) if flags.contains(OpenFlags::O_EXCL) => return Err(Errno::EEXIST),
                 Ok(existing) if existing.file_type() == FileType::Symlink => {
                     if flags.contains(OpenFlags::O_NOFOLLOW) {
@@ -784,7 +807,7 @@ impl Vfs {
             return Err(Errno::EEXIST);
         };
         parent.dir.inode().will_name(&name);
-        match self.walk(caller).step(&parent.dir, &name) {
+        match self.walk(caller).step(&parent.dir, &name, Visit::Pass) {
             Ok(_) => return Err(Errno::EEXIST),
             Err(Errno::ENOENT) => {}
             Err(err) => return Err(err),
@@ -951,7 +974,7 @@ impl Vfs {
         let changing = parent.dir.start_change()?;
         let covered = in_turn(Wait::Killable, |in_order| {
             let held = Held::of_paths(&parent.dir, &parent.dir, in_order)?;
-            let child = walk.step(&parent.dir, &name)?;
+            let child = walk.step(&parent.dir, &name, Visit::Pass)?;
             let is_dir = child.is_dir();
             let wrong_type = match (remove_dir, is_dir) {
                 (true, false) => Some(Errno::ENOTDIR),
@@ -1083,8 +1106,8 @@ impl Vfs {
         }
         let replaced = in_turn(Wait::Killable, |in_order| {
             let held = Held::of_paths(&old.dir, &new.dir, in_order)?;
-            let source = walk.step(&old.dir, old_name)?;
-            let target = match walk.step(&new.dir, new_name) {
+            let source = walk.step(&old.dir, old_name, Visit::Pass)?;
+            let target = match walk.step(&new.dir, new_name, Visit::Pass) {
                 Ok(target) => Some(target),
                 Err(Errno::ENOENT) => None,
                 Err(err) => return Err(err.into()),
