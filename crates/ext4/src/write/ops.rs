@@ -16,6 +16,7 @@ use core::slice;
 
 use super::dir::Place;
 use super::extent::Extent;
+use super::room::Change;
 use super::search::Request;
 use super::{Attr, Named, NewNode, NodeKind, Orphans, Rename, Renamed, Run, XattrSet};
 use crate::data::LOGICAL_LIMIT;
@@ -125,6 +126,7 @@ impl<S: BlockSource> Filesystem<S> {
         if file_type == FileType::Directory {
             self.add_dir_link(&mut parent)?;
         }
+        let _room = self.room_for(Change::Create(&parent, node.kind))?;
         self.ready_inode(&parent)?;
         let mut inode = self.new_inode(&parent, file_type, &node, now)?;
         let kind = self.dirent_type(file_type);
@@ -291,6 +293,7 @@ impl<S: BlockSource> Filesystem<S> {
             return Err(Error::Invalid);
         }
         let parent = self.directory(dir)?;
+        let _room = self.room_for(Change::CreateUnnamed)?;
         let mut inode = self.new_inode(&parent, FileType::Regular, &node, now)?;
         let made = self
             .start_with(&mut inode, node.xattrs)
@@ -324,6 +327,7 @@ impl<S: BlockSource> Filesystem<S> {
         if self.lookup(&parent, name)?.is_some() {
             return Err(Error::Exists);
         }
+        let _room = self.room_for(Change::Link(&parent))?;
         self.ready_inode(&inode)?;
         self.ready_inode(&parent)?;
         if inode.links == 0 {
@@ -376,6 +380,7 @@ impl<S: BlockSource> Filesystem<S> {
         if inode.file_type() == FileType::Directory {
             return Err(Error::IsDir);
         }
+        let _room = self.room_for(Change::Remove)?;
         self.ready_inode(&parent)?;
         self.ready_entry(&entry)?;
         self.ready_to_lose_link(&inode)?;
@@ -398,6 +403,7 @@ impl<S: BlockSource> Filesystem<S> {
         if !self.dir_is_empty(&child)? {
             return Err(Error::NotEmpty);
         }
+        let _room = self.room_for(Change::Remove)?;
         self.ready_inode(&parent)?;
         self.ready_to_lose_link(&child)?;
         self.dir_remove(&mut parent, entry)?;
@@ -491,6 +497,7 @@ impl<S: BlockSource> Filesystem<S> {
             self.add_dir_link(&mut from)?;
         }
 
+        let _room = self.room_for(Change::Rename(to.as_ref().unwrap_or(&from), mode))?;
         // What the steps after the entries change comes into the
         // transaction first, so that only the entries can fail.
         let inodes = [Some(&from), to.as_ref(), Some(&moved), other.as_ref()];
@@ -1234,7 +1241,9 @@ impl<S: BlockSource> Filesystem<S> {
     ///
     /// This changes the inode and the superblock. The calls that take a last
     /// link ([`Filesystem::unlink`], [`Filesystem::rmdir`] and
-    /// [`Filesystem::rename`]) bring both into the transaction.
+    /// [`Filesystem::rename`]) bring both into the transaction in the room
+    /// they have, so it needs none of its own after them, and reads nothing
+    /// that could fail.
     pub fn orphan(&self, ino: u32) -> Result<(), Error> {
         self.running()?.orphans.with(|orphans| {
             if orphans.previous.contains_key(&ino) {
@@ -1308,7 +1317,8 @@ impl<S: BlockSource> Filesystem<S> {
     /// Frees inode `ino`, which has no links: its blocks, its attribute
     /// block and the inode itself, and takes it off the orphan list. One
     /// that cannot be read right now stays on the list, or goes there, for
-    /// the next mount to free.
+    /// the next mount to free. See [`Filesystem::room_to_release`] for the
+    /// room it takes in the transaction.
     pub fn release(&self, ino: u32, now: Time) -> Result<(), Error> {
         self.stamp(now)?;
         let mut inode = self.load(ino)?;

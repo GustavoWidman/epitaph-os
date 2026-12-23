@@ -384,6 +384,17 @@ impl<S: BlockSource> Filesystem<S> {
             .try_for_each(|&block| self.free_blocks(block, 1))
     }
 
+    /// How many blocks each level of a tree of `count` extents has, from the
+    /// leaves up to the one below the inode.
+    pub(super) fn tree_levels(&self, mut count: usize) -> Vec<usize> {
+        let mut levels = Vec::new();
+        while count > ROOT_MAX {
+            count = count.div_ceil(self.node_max());
+            levels.push(count);
+        }
+        levels
+    }
+
     /// Writes `extents` as `inode`'s tree, reusing the blocks `old` of the
     /// tree or block map it replaces and allocating or freeing the
     /// difference. Updates `i_block` and `i_blocks`; the caller writes the
@@ -396,13 +407,7 @@ impl<S: BlockSource> Filesystem<S> {
         mut old: Vec<u64>,
     ) -> Result<(), Error> {
         let per = self.node_max();
-        // Count the tree's levels below the root.
-        let mut levels: Vec<usize> = Vec::new();
-        let mut count = extents.len();
-        while count > ROOT_MAX {
-            count = count.div_ceil(per);
-            levels.push(count);
-        }
+        let levels = self.tree_levels(extents.len());
         let needed: usize = levels.iter().sum();
         let depth = levels.len() as u16;
         if depth > MAX_DEPTH {

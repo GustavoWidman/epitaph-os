@@ -11,7 +11,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Range;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::inode::AsOf;
 use crate::journal::Block;
@@ -25,8 +25,28 @@ const PARTS: usize = 64;
 /// with the commit's writes.
 pub(crate) struct Txn<L: Locks> {
     parts: Box<[L::Spin<Part>]>,
-    /// How many blocks the parts have.
-    len: AtomicUsize,
+    count: Count,
+}
+
+/// How many blocks the parts have, in the low half, and in the high half how
+/// many more the changes on their way have room for. In one word, as the
+/// question is whether both together fit.
+struct Count(AtomicU64);
+
+const ROOM: u64 = 1 << 32;
+
+/// Room in the running transaction for a change, until it is over.
+#[must_use = "the room is there only until this is dropped"]
+pub struct Room<'a> {
+    count: &'a Count,
+    blocks: u32,
+}
+
+impl Drop for Room<'_> {
+    fn drop(&mut self) {
+        let room = u64::from(self.blocks) * ROOM;
+        self.count.0.fetch_sub(room, Ordering::Relaxed);
+    }
 }
 
 #[derive(Default)]
@@ -47,7 +67,7 @@ impl<L: Locks> Txn<L> {
             parts: (0..PARTS)
                 .map(|_| Lock::new(Part::default(), Rank::Leaf))
                 .collect(),
-            len: AtomicUsize::new(0),
+            count: Count(AtomicU64::new(0)),
         }
     }
 
@@ -56,7 +76,23 @@ impl<L: Locks> Txn<L> {
     }
 
     pub(super) fn len(&self) -> usize {
-        self.len.load(Ordering::Relaxed)
+        self.count.0.load(Ordering::Relaxed) as u32 as usize
+    }
+
+    /// Room for `blocks` blocks more, if there are no more than `limit` with
+    /// them, or none yet, or it is for none.
+    pub(super) fn room(&self, blocks: u32, limit: u32) -> Option<Room<'_>> {
+        let count = &self.count;
+        let fits = |held: u64| {
+            let all = (held >> 32) + u64::from(held as u32) + u64::from(blocks);
+            (held == 0 || blocks == 0 || all <= limit.into())
+                .then(|| held + u64::from(blocks) * ROOM)
+        };
+        let took = count
+            .0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, fits);
+        // Not made if it is refused: it gives back what it has when it drops.
+        took.is_ok().then(|| Room { count, blocks })
     }
 
     pub(super) fn contains(&self, block: u64) -> bool {
@@ -110,7 +146,7 @@ impl<L: Locks> Txn<L> {
     pub(super) fn bring(&self, block: u64, bytes: Block) {
         self.part(block).with(|part| {
             part.blocks.entry(block).or_insert_with(|| {
-                self.len.fetch_add(1, Ordering::Relaxed);
+                self.count.0.fetch_add(1, Ordering::Relaxed);
                 bytes
             });
         });
@@ -122,7 +158,7 @@ impl<L: Locks> Txn<L> {
             // A directory leaf can become the root of an htree.
             part.leaves.remove(&block);
             if part.blocks.insert(block, Arc::new(bytes)).is_none() {
-                self.len.fetch_add(1, Ordering::Relaxed);
+                self.count.0.fetch_add(1, Ordering::Relaxed);
             }
         });
     }
@@ -150,7 +186,7 @@ impl<L: Locks> Txn<L> {
         let dropped = |part: &mut Part, block: u64| {
             part.leaves.remove(&block);
             if part.blocks.remove(&block).is_some() {
-                self.len.fetch_sub(1, Ordering::Relaxed);
+                self.count.0.fetch_sub(1, Ordering::Relaxed);
             }
         };
         if blocks.end - blocks.start <= PARTS as u64 {
@@ -200,7 +236,7 @@ impl<L: Locks> Txn<L> {
         for part in &self.parts {
             part.with(|part| part.blocks.clear());
         }
-        *self.len.get_mut() = 0;
+        *self.count.0.get_mut() = 0;
         blocks
     }
 }

@@ -1,8 +1,5 @@
-//! How many blocks a change of names brings into the transaction, at the
-//! most: what it has to find room for in the journal before it begins.
-//!
-//! Most of it does not depend on the directory. The rest is the extent tree
-//! of one in many pieces, which is written anew when its last leaf is full.
+//! A change of names brings no more blocks into the transaction than it asked
+//! room for before it began, and its commit writes few more than those.
 //!
 //! The filesystems here have a free block or two in each group, so that every
 //! block a call takes brings another bitmap along.
@@ -14,158 +11,25 @@ use common::patch_superblock;
 use ext4::craft::{Builder, DirFormat, Options};
 use ext4::{Error, FileType, Filesystem, Inode, NewNode, NodeKind, Rename, Time, Xattr};
 use rw::churn::Rng;
-use rw::{assert_clean, at, mkfs, Mem, EXT4};
+use rw::{assert_clean, at, debugfs, debugfs_script, mkfs, Event, Mem, EXT4};
 
 const ROOT: u32 = 2;
 const BS: u64 = 1024;
-const SECTORS: u64 = BS / 512;
-/// The extents that a block of a tree holds.
-const EXTENTS: u64 = (BS - 12) / 12;
 const MIB: u64 = 1 << 20;
+/// What a commit writes beside the blocks that a change touched: the
+/// superblock, one block that names those of the log, one of blocks that are
+/// free again, and the end.
+const BESIDE: usize = 4;
 const NOW: Time = Time {
     sec: 1_800_000_000,
     nsec: 0,
 };
-
-/// What a call may change.
-#[derive(Clone, Copy, Debug, Default)]
-struct Most {
-    /// The blocks it changes in place.
-    fixed: u64,
-    /// The blocks it takes from the free ones or gives back, each of which
-    /// may be in another group.
-    new: u64,
-    /// The groups it changes besides.
-    groups: u64,
-}
-
-impl Most {
-    fn and(self, other: Most) -> Most {
-        Most {
-            fixed: self.fixed + other.fixed,
-            new: self.new + other.new,
-            groups: self.groups + other.groups,
-        }
-    }
-
-    fn fixed(fixed: u64) -> Most {
-        Most {
-            fixed,
-            ..Most::default()
-        }
-    }
-
-    /// A new inode: its bitmap and its place in the table, and perhaps a
-    /// block of attributes.
-    const INODE: Most = Most {
-        fixed: 2,
-        new: 1,
-        groups: 1,
-    };
-}
 
 /// The shape of a filesystem.
 #[derive(Clone, Copy)]
 struct Shape {
     blocks_per_group: u64,
     groups: u64,
-    /// How many levels the index of a directory may have, the root included.
-    levels: u64,
-}
-
-impl Shape {
-    /// The blocks that `most` comes to: those of the calls, a bitmap for
-    /// each group and the block its descriptor is in.
-    fn blocks(&self, most: Most) -> u64 {
-        const DESCRIPTORS: u64 = BS / 64;
-        let groups = most.new + most.groups;
-        most.fixed
-            + most.new
-            + groups.min(self.groups)
-            + groups.min(self.groups.div_ceil(DESCRIPTORS))
-    }
-
-    /// A new name in directory `dir`. Either a leaf splits, with an index
-    /// block for each level that changes and one for each below the root
-    /// that is full, or the only block becomes the root of an index with
-    /// three leaves. An extent tree gets at most one block more at each
-    /// level, and one level.
-    fn name(&self, dir: &Inode) -> Most {
-        let nodes = (dir.blocks / SECTORS).saturating_sub(dir.size / BS);
-        let depth = match nodes {
-            0 => 0,
-            1..=4 => 1,
-            _ => 2,
-        };
-        assert!(nodes <= 4 * EXTENTS + 4, "a deeper tree");
-        Most {
-            fixed: 1 + self.levels + nodes,
-            new: 3 + depth + 1,
-            groups: 0,
-        }
-    }
-
-    /// `create` in `dir`: its inode, the new one, the name, and a block for
-    /// a directory or a symlink.
-    fn create(&self, dir: &Inode) -> Most {
-        let contents = Most {
-            fixed: 1,
-            new: 1,
-            groups: 0,
-        };
-        self.name(dir).and(Most::INODE).and(contents)
-    }
-
-    /// `create_unnamed`: the new inode, and the superblock for the list.
-    fn create_unnamed(&self) -> Most {
-        Most::INODE.and(Most::fixed(1))
-    }
-
-    /// `link` in `dir`: two inodes, the name, and what was before the inode
-    /// on the orphan list.
-    fn link(&self, dir: &Inode) -> Most {
-        self.name(dir).and(Most::fixed(3))
-    }
-
-    /// `unlink` and `rmdir`: two inodes, the leaf and the superblock.
-    const REMOVE: Most = Most {
-        fixed: 4,
-        new: 0,
-        groups: 0,
-    };
-
-    /// `rename` to directory `to`: four inodes, the superblock, the leaf of
-    /// the old name, `..` of what moves, the new name and a whiteout. An
-    /// exchange changes a leaf and another `..` in place of the last two.
-    fn rename(&self, to: &Inode, how: Rename) -> Most {
-        let both = Most::fixed(7);
-        match how {
-            Rename::Exchange => both.and(Most::fixed(2)),
-            Rename::Whiteout { .. } => both.and(self.name(to)).and(Most {
-                new: 0,
-                ..Most::INODE
-            }),
-            _ => both.and(self.name(to)),
-        }
-    }
-
-    /// `orphan`: the inode and the superblock.
-    const ORPHAN: Most = Most {
-        fixed: 2,
-        new: 0,
-        groups: 0,
-    };
-
-    /// `release`: the inode, its bitmap, what is before it on the orphan
-    /// list, and the groups of its blocks, which leave the transaction.
-    fn release(&self, inode: &Inode) -> u64 {
-        let given = Most {
-            fixed: 3,
-            new: inode.blocks / SECTORS,
-            groups: 1,
-        };
-        self.blocks(given) - given.new
-    }
 }
 
 /// A filesystem on which free blocks are hard to find.
@@ -174,11 +38,18 @@ struct Crowded {
     device: Mem,
     /// Files of one block, by the group of that block.
     spares: Vec<Vec<(u32, Vec<u8>)>>,
+    /// The blocks of the journal but for its first, if extents map them.
+    log: Vec<u64>,
 }
 
 impl Crowded {
     /// Fills `image` but for `spares` blocks, which come back one by one.
     fn new(image: Vec<u8>, shape: Shape, spares: usize) -> Crowded {
+        let mut log = match debugfs(&image, "stat <8>").contains("EXTENTS:") {
+            true => rw::journal_blocks(&image).split_off(1),
+            false => Vec::new(),
+        };
+        log.sort_unstable();
         let device = Mem::new(image);
         let fs = Filesystem::mount(device.clone(), NOW).unwrap();
         let spare_groups = vec![Vec::new(); shape.groups as usize];
@@ -186,6 +57,7 @@ impl Crowded {
             fs,
             device,
             spares: spare_groups,
+            log,
         };
         if spares == 0 {
             return crowded;
@@ -255,25 +127,58 @@ impl Crowded {
     }
 
     /// Does `change` in an empty transaction and checks that it touches no
-    /// more than `most` blocks.
+    /// more blocks than it asked room for. One that touches none may have
+    /// failed before it asked.
     #[track_caller]
     fn count<T>(
         &mut self,
-        most: u64,
         change: impl FnOnce(&mut Filesystem<Mem>) -> Result<T, Error>,
     ) -> Result<T, Error> {
         self.scatter();
+        self.fs.limit_transaction(true);
         let done = change(&mut self.fs);
-        let touched = self.fs.pending_blocks() as u64;
+        let (touched, most) = (self.fs.pending_blocks(), self.fs.room_asked());
+        self.fs.limit_transaction(false);
+        if touched == 0 {
+            return done;
+        }
         let error = done.as_ref().err();
         assert!(touched <= most, "{touched} blocks, not {most}: {error:?}");
+        let logged = self.commit_and_count();
+        assert!(logged <= most + BESIDE, "{logged} in the log, not {most}");
         done
+    }
+
+    /// Commits, and returns how many blocks of the log that wrote.
+    fn commit_and_count(&mut self) -> usize {
+        let before = self.device.events.borrow().len();
+        self.fs.commit().unwrap();
+        let events = self.device.events.borrow();
+        let blocks = events[before..].iter().flat_map(|event| match event {
+            Event::Write(offset, bytes) => offset / BS..(offset + bytes.len() as u64) / BS,
+            Event::Flush => 0..0,
+        });
+        blocks
+            .filter(|block| self.log.binary_search(block).is_ok())
+            .count()
     }
 
     fn finish(mut self) {
         self.fs.unmount().unwrap();
         assert_clean(&self.device.bytes());
     }
+}
+
+/// Puts `inode`, which lost a name, on the orphan list if that was the last.
+/// The call that took it brought all that this needs into the transaction, so
+/// it may come after the end of the room.
+fn lost_name(fs: &mut Filesystem<Mem>, inode: &Inode) -> Result<(), Error> {
+    if inode.links == 0 {
+        let before = fs.pending_blocks();
+        fs.orphan(inode.ino)?;
+        assert_eq!(fs.pending_blocks(), before);
+    }
+    Ok(())
 }
 
 fn new_node<'a>(kind: NodeKind<'a>, xattrs: &'a [Xattr]) -> NewNode<'a> {
@@ -310,7 +215,6 @@ fn a_new_file_touches_no_more_than_it_may() {
     let shape = Shape {
         blocks_per_group: 8192,
         groups: 10,
-        levels: 3,
     };
     let mut crowded = Crowded::new(image, shape, 14_000);
     // The new inodes are in groups with no free block.
@@ -319,12 +223,80 @@ fn a_new_file_touches_no_more_than_it_may() {
     let dir = crowded.fs.lookup(&root, b"full").unwrap().unwrap().ino;
     let (xattrs, target) = ([large_xattr()], [b't'; 300]);
     for i in 0..3500 {
-        let most = shape.blocks(shape.create(&crowded.fs.inode(dir).unwrap()));
         let name = format!("{i:0>255}");
         let node = new_node(NodeKind::Symlink(&target), &xattrs);
-        let made = crowded.count(most, |fs| fs.create(dir, name.as_bytes(), node, NOW));
+        let made = crowded.count(|fs| fs.create(dir, name.as_bytes(), node, NOW));
         made.unwrap();
     }
+    crowded.finish();
+}
+
+/// A directory that a map of blocks has as ext3 made it, each block apart from
+/// the one before, turns into one with extents when it grows. An extent takes
+/// more than a pointer.
+#[test]
+fn a_new_file_touches_no_more_than_it_may_in_a_directory_of_ext3() {
+    const BLOCKS: usize = 3000;
+    const ENTRY: usize = 264;
+    #[rustfmt::skip]
+    let args = [
+        "-b", "1024", "-I", "256", "-J", "size=4", "-N", "4000",
+        "-O", "none,has_journal,ext_attr,filetype,sparse_super",
+    ];
+    let tree: [(&str, &[u8]); 2] = [("one/f", b""), ("two/f", b"")];
+    let image = rw::mkfs_tree(64 * MIB, &args, &tree);
+    let script = "expand_dir one\nexpand_dir two\n".repeat(BLOCKS);
+    let mut image = debugfs_script(&image, &script, &[]);
+    // Files made from here on have extents.
+    patch_superblock(&mut image, |sb| sb[0x60] |= 0x40);
+    let fs = Filesystem::mount(Mem::new(image.clone()), NOW).unwrap();
+    let find = |dir: &Inode, name: &[u8]| {
+        let entry = fs.lookup(dir, name).unwrap().unwrap();
+        fs.inode(entry.ino).unwrap()
+    };
+    let dir = find(&fs.root().unwrap(), b"one");
+    let file = find(&dir, b"f").ino;
+    let blocks = dir.size / BS;
+    let places: Vec<u64> = (0..blocks)
+        .map(|block| fs.map(&dir, block).unwrap().physical.unwrap())
+        .collect();
+    let runs = places.windows(2).filter(|two| two[1] != two[0] + 1).count();
+    assert!(runs > BLOCKS / 2);
+
+    // All blocks but the first are full of names of the one file.
+    let mut names = 0;
+    for &place in &places[1..] {
+        let block = &mut image[(place * BS) as usize..][..BS as usize];
+        for at in (0..block.len() - ENTRY).step_by(ENTRY) {
+            let len = match at + 2 * ENTRY > block.len() {
+                true => block.len() - at,
+                false => ENTRY,
+            };
+            let name = format!("{names:0>width$}", width = (len - 8).min(255));
+            let entry = &mut block[at..];
+            entry[..4].copy_from_slice(&file.to_le_bytes());
+            entry[4..6].copy_from_slice(&(len as u16).to_le_bytes());
+            entry[6..8].copy_from_slice(&[name.len() as u8, 1]);
+            entry[8..8 + name.len()].copy_from_slice(name.as_bytes());
+            names += 1;
+        }
+    }
+    let links = format!("set_inode_field <{file}> links_count {}\n", names + 1);
+    let image = debugfs_script(&image, &links, &[]);
+    assert_clean(&image);
+
+    let shape = Shape {
+        blocks_per_group: 8192,
+        groups: 8,
+    };
+    let mut crowded = Crowded::new(image, shape, 0);
+    for i in 0..6 {
+        let name = format!("new{i:0>250}");
+        let node = new_node(NodeKind::Fifo, &[]);
+        let made = crowded.count(|fs| fs.create(dir.ino, name.as_bytes(), node, NOW));
+        made.unwrap();
+    }
+    assert!(crowded.fs.inode(dir.ino).unwrap().size / BS > blocks);
     crowded.finish();
 }
 
@@ -361,18 +333,16 @@ fn churn(image: Vec<u8>, shape: Shape, spares: usize, seed: u64) {
                     1 => NodeKind::Symlink(&target),
                     _ => NodeKind::Regular,
                 };
-                let most = shape.blocks(shape.create(&inode));
                 let node = new_node(kind, xattrs);
-                let made = crowded.count(most, |fs| fs.create(dir, &new, node, NOW));
+                let made = crowded.count(|fs| fs.create(dir, &new, node, NOW));
                 if let (Ok(made), NodeKind::Directory) = (&made, kind) {
                     dirs.push(made.inode.ino);
                 }
                 made.map(drop)
             }
             6 => {
-                let most = shape.blocks(shape.create_unnamed());
                 let node = new_node(NodeKind::Regular, xattrs);
-                let made = crowded.count(most, |fs| fs.create_unnamed(dir, node, NOW));
+                let made = crowded.count(|fs| fs.create_unnamed(dir, node, NOW));
                 made.map(|inode| unnamed.push(inode.ino))
             }
             7 | 8 => {
@@ -383,19 +353,20 @@ fn churn(image: Vec<u8>, shape: Shape, spares: usize, seed: u64) {
                         _ => continue,
                     },
                 };
-                let most = shape.blocks(shape.link(&inode));
-                let linked = crowded.count(most, |fs| fs.link(dir, &new, file, NOW));
+                let linked = crowded.count(|fs| fs.link(dir, &new, file, NOW));
                 if linked.is_ok() {
                     unnamed.retain(|&ino| ino != file);
                 }
                 linked.map(drop)
             }
             9 | 10 => {
-                let most = shape.blocks(Shape::REMOVE);
                 let is_dir = rng.below(3) == 0;
-                let removed = crowded.count(most, |fs| match is_dir {
-                    true => fs.rmdir(dir, &old, NOW),
-                    false => fs.unlink(dir, &old, NOW),
+                let removed = crowded.count(|fs| {
+                    let removed = match is_dir {
+                        true => fs.rmdir(dir, &old, NOW),
+                        false => fs.unlink(dir, &old, NOW),
+                    }?;
+                    lost_name(fs, &removed.inode).map(|()| removed)
                 });
                 removed.map(|removed| gone = Some(removed.inode))
             }
@@ -410,10 +381,13 @@ fn churn(image: Vec<u8>, shape: Shape, spares: usize, seed: u64) {
                     _ => Rename::Replace,
                 };
                 let to = rng.pick(&dirs).unwrap();
-                let into = crowded.fs.unlinked_inode(to).unwrap();
-                let most = shape.blocks(shape.rename(&into, how));
-                let renamed = crowded.count(most, |fs| fs.rename(dir, &old, to, &new, how, NOW));
-                let other = |renamed: Option<ext4::Renamed>| gone = renamed.and_then(|r| r.other);
+                let renamed = crowded.count(|fs| {
+                    let renamed = fs.rename(dir, &old, to, &new, how, NOW)?;
+                    let other = renamed.and_then(|renamed| renamed.other);
+                    let lost = other.as_ref().map(|other| lost_name(fs, other));
+                    lost.transpose().map(|_| other)
+                });
+                let other = |other| gone = other;
                 renamed.map(other)
             }
         };
@@ -435,16 +409,16 @@ fn churn(image: Vec<u8>, shape: Shape, spares: usize, seed: u64) {
             if gone.file_type() == FileType::Directory {
                 dirs.retain(|&dir| dir != gone.ino);
             }
-            let most = shape.blocks(Shape::ORPHAN);
-            let done = crowded.count(most, |fs| fs.orphan(gone.ino));
-            done.unwrap();
             unnamed.push(gone.ino);
         }
         // From the middle of the list, too.
         if unnamed.len() > 5 || dirs.is_empty() {
             let ino = unnamed.swap_remove(rng.below(unnamed.len() as u64) as usize);
             let inode = crowded.fs.unlinked_inode(ino).unwrap();
-            let done = crowded.count(shape.release(&inode), |fs| fs.release(ino, NOW));
+            let done = crowded.count(|fs| {
+                let _room = fs.room_to_release(&inode)?;
+                fs.release(ino, NOW)
+            });
             done.unwrap();
         }
     }
@@ -458,7 +432,6 @@ fn churn(image: Vec<u8>, shape: Shape, spares: usize, seed: u64) {
 const SMALL: Shape = Shape {
     blocks_per_group: 256,
     groups: 64,
-    levels: 2,
 };
 
 fn small_image() -> Vec<u8> {

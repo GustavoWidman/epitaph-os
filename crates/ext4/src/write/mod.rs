@@ -30,6 +30,7 @@ mod extent;
 pub(crate) mod group;
 mod inode;
 mod ops;
+mod room;
 mod search;
 mod trim;
 mod txn;
@@ -53,6 +54,7 @@ use group::Groups;
 use search::Longest;
 use trim::Trims;
 pub use trim::{Trim, Trimming};
+pub use txn::Room;
 use txn::Txn;
 
 /// What a new inode is.
@@ -215,6 +217,9 @@ pub(crate) struct State<L: Locks> {
     /// See [`Filesystem::fail_allocation`].
     #[cfg(feature = "craft")]
     allocations_left: L::Spin<Option<u32>>,
+    /// See [`Filesystem::room_asked`].
+    #[cfg(feature = "craft")]
+    asked: AtomicU32,
 }
 
 /// The time of the latest change. Of two changes at once it may have the
@@ -346,7 +351,8 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// The most blocks one transaction may change, a quarter of the
-    /// journal; past it the caller should commit between changes.
+    /// journal; past it the caller should commit between changes. See also
+    /// [`Filesystem::limit_transaction`].
     pub fn transaction_limit(&self) -> usize {
         self.state
             .as_ref()
@@ -497,6 +503,8 @@ impl<S: BlockDevice> Filesystem<S> {
             clean: false,
             #[cfg(feature = "craft")]
             allocations_left: Lock::new(None, Rank::Leaf),
+            #[cfg(feature = "craft")]
+            asked: AtomicU32::new(0),
         });
         if let Some(last) = cut_after {
             self.cut_orphans(last)?;

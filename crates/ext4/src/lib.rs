@@ -56,7 +56,7 @@ pub use dir::{DirEntry, Entry};
 pub use inode::{Inode, Newest, Time, CHANGEABLE_FLAGS, VISIBLE_FLAGS};
 pub use locks::{Lock, Locks, Rank};
 pub use write::{
-    Attr, Checkpoint, Commit, Named, NewNode, NodeKind, Rename, Renamed, Run, Trim, Trimming,
+    Attr, Checkpoint, Commit, Named, NewNode, NodeKind, Rename, Renamed, Room, Run, Trim, Trimming,
     XattrSet,
 };
 pub use xattr::Xattr;
@@ -97,6 +97,9 @@ pub enum Error {
     FileTooBig,
     /// An argument the call does not take.
     Invalid,
+    /// The running transaction has no room for the change, which changed
+    /// nothing. It has after a commit; see [`Filesystem::limit_transaction`].
+    TransactionFull,
 }
 
 impl fmt::Display for Error {
@@ -118,6 +121,7 @@ impl fmt::Display for Error {
             Self::TooManyLinks => f.write_str("ext4: too many links"),
             Self::FileTooBig => f.write_str("ext4: file too big"),
             Self::Invalid => f.write_str("ext4: invalid argument"),
+            Self::TransactionFull => f.write_str("ext4: transaction full"),
         }
     }
 }
@@ -283,6 +287,8 @@ pub struct Filesystem<S: BlockSource> {
     free_blocks: AtomicU64,
     /// How many of them allocations have to leave.
     kept_blocks: u64,
+    /// Whether changes of names ask for room in the transaction.
+    is_limited: bool,
     free_inodes: AtomicU32,
     /// What a mounted filesystem keeps to write; `None` for [`open`].
     ///
@@ -428,6 +434,7 @@ impl<S: BlockSource> Filesystem<S> {
             sb,
             free_blocks: AtomicU64::new(0),
             kept_blocks: 0,
+            is_limited: false,
             free_inodes: AtomicU32::new(0),
             state: None,
             verified: Verified::new(),

@@ -263,6 +263,8 @@ fn errno(err: Error) -> Errno {
         Error::TooManyLinks => Errno::EMLINK,
         Error::FileTooBig => Errno::EFBIG,
         Error::Invalid => Errno::EINVAL,
+        // Only a limited transaction gets full.
+        Error::TransactionFull => Errno::EAGAIN,
     }
 }
 
