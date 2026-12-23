@@ -36,35 +36,46 @@ pub fn crc32c(crc: u32, data: &[u8]) -> u32 {
 /// words more. Parts of a third of a block are read from places so far apart
 /// that some CPUs do not fetch them ahead, and lose more than they gain.
 const PART: usize = 336;
+/// The same in words.
+const PART_WORDS: usize = PART / size_of::<u64>();
 
+/// The words are read from addresses that are multiples of eight. The kernel
+/// for AArch64 is built without loads from any other, so the compiler puts a
+/// word together from eight bytes where it does not know the address to be
+/// one.
+///
 /// # Safety
 ///
 /// The CPU must have the instructions.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "crc"))]
 unsafe fn by_instructions(mut crc: u32, data: &[u8]) -> u32 {
-    let (threes, rest) = data.as_chunks::<{ 3 * PART }>();
+    // SAFETY: any eight bytes are a `u64`.
+    let (before, words, behind) = unsafe { data.align_to::<u64>() };
+    for &byte in before {
+        // SAFETY: the caller promised that the CPU has them.
+        crc = unsafe { add_byte(crc, byte) };
+    }
+    let (threes, rest) = words.as_chunks::<{ 3 * PART_WORDS }>();
     for three in threes {
-        let (first, others) = three.split_at(PART);
-        let (second, third) = others.split_at(PART);
-        let words = |part| <[u8]>::as_chunks::<8>(part).0.iter();
+        let (first, others) = three.split_at(PART_WORDS);
+        let (second, third) = others.split_at(PART_WORDS);
         let (mut a, mut b, mut c) = (crc, 0, 0);
-        for ((x, y), z) in words(first).zip(words(second)).zip(words(third)) {
-            // SAFETY: the caller promised that the CPU has them.
+        for ((x, y), z) in first.iter().zip(second).zip(third) {
+            // SAFETY: as above.
             unsafe {
-                a = add_word(a, u64::from_le_bytes(*x));
-                b = add_word(b, u64::from_le_bytes(*y));
-                c = add_word(c, u64::from_le_bytes(*z));
+                a = add_word(a, u64::from_le(*x));
+                b = add_word(b, u64::from_le(*y));
+                c = add_word(c, u64::from_le(*z));
             }
         }
         crc = pass_part(pass_part(a) ^ b) ^ c;
     }
-    let (words, rest) = rest.as_chunks::<8>();
-    for word in words {
+    for word in rest {
         // SAFETY: as above.
-        crc = unsafe { add_word(crc, u64::from_le_bytes(*word)) };
+        crc = unsafe { add_word(crc, u64::from_le(*word)) };
     }
-    for &byte in rest {
+    for &byte in behind {
         // SAFETY: as above.
         crc = unsafe { add_byte(crc, byte) };
     }
@@ -264,25 +275,43 @@ mod tests {
         false
     }
 
-    /// The instructions agree with the tables on every length and alignment
-    /// up to a few words, around the size of three parts and on whole blocks.
-    #[test]
-    fn instructions_match_the_tables() {
-        if !has_instructions() {
-            return;
+    /// One bit at a time, as the polynomial says.
+    fn by_bits(mut crc: u32, data: &[u8]) -> u32 {
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0x82F6_3B78 * (crc & 1));
+            }
         }
-        let data: Vec<u8> = (0..16_400u32)
-            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
-            .collect();
-        for start in 0..9 {
-            let around = 3 * PART - 9..3 * PART + 9;
-            let blocks = [4096, 4096 + 7, 6 * PART, 16 << 10];
-            for len in (0..80).chain(around).chain(blocks) {
-                let part = &data[start..start + len];
+        crc
+    }
+
+    /// Every place of the first byte in two words, with every length up to
+    /// a few words, around the size of three parts and of whole blocks.
+    #[test]
+    fn instructions_and_tables_match_the_polynomial() {
+        #[repr(align(16))]
+        struct Aligned([u8; 16_400]);
+        let data = Aligned(core::array::from_fn(|i| {
+            ((i as u32).wrapping_mul(2_654_435_761) >> 13) as u8
+        }));
+        let around = |len: usize| len - 17..len + 18;
+        let lens = (0..80)
+            .chain(around(3 * PART))
+            .chain(around(6 * PART))
+            .chain(around(4096))
+            .chain([16 << 10]);
+        for start in 0..16 {
+            for len in lens.clone() {
+                let part = &data.0[start..start + len];
                 for seed in [0, !0, 0x1234_5678] {
-                    // SAFETY: the CPU has them.
-                    let fast = unsafe { by_instructions(seed, part) };
-                    assert_eq!(fast, by_tables(seed, part), "start {start} len {len}");
+                    let sum = by_bits(seed, part);
+                    assert_eq!(by_tables(seed, part), sum, "start {start} len {len}");
+                    if has_instructions() {
+                        // SAFETY: the CPU has them.
+                        let fast = unsafe { by_instructions(seed, part) };
+                        assert_eq!(fast, sum, "start {start} len {len}");
+                    }
                 }
             }
         }
