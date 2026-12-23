@@ -46,6 +46,7 @@ use super::{
     Arrival, Asked, Common, Family, Owner, Queue, Seen, TooLong,
 };
 use crate::{
+    cgroup::PacketFilters,
     fs::nameless::socket_inode,
     namespace::{Net, NetNs},
     netdev::{ioctl, send_buffer::SendBuffer, socket::WRITABLE},
@@ -264,7 +265,7 @@ pub struct UdpSocket {
     pub net: Net,
     /// What keeps the namespace going, for one that a program has.
     _hold: Option<NetNs>,
-    group: Arc<crate::cgroup::PacketFilters>,
+    group: Arc<PacketFilters>,
     groups: Option<Arc<[u32]>>,
     state: IrqSpinLock<State>,
     head: Arc<Head>,
@@ -310,25 +311,30 @@ impl UdpSocket {
     }
 
     pub fn new(family: Family, owner: Owner, net: NetNs) -> Arc<UdpSocket> {
+        let group = PacketFilters::current();
         Arc::new_cyclic(|me| UdpSocket {
-            net: Net::clone(&net),
-            _hold: Some(net),
-            group: crate::cgroup::PacketFilters::current(),
             groups: super::supplementary_groups(),
-            ..UdpSocket::bare(me, family, owner, Net::INITIAL)
+            ..UdpSocket::bare(me, family, owner, (Net::clone(&net), Some(net)), group)
         })
     }
 
-    /// A socket that holds nothing and that no program owns.
-    fn bare(me: &Weak<UdpSocket>, family: Family, owner: Owner, net: Net) -> UdpSocket {
+    /// A socket of `net` that keeps it going if it has a hold on it, with the
+    /// filters of `group`.
+    fn bare(
+        me: &Weak<UdpSocket>,
+        family: Family,
+        owner: Owner,
+        (net, hold): (Net, Option<NetNs>),
+        group: Arc<PacketFilters>,
+    ) -> UdpSocket {
         let head = Arc::new(Head::new());
         UdpSocket {
             me: me.clone(),
             family,
             tunnel: None,
             net,
-            _hold: None,
-            group: Arc::default(),
+            _hold: hold,
+            group,
             groups: None,
             state: IrqSpinLock::new(State {
                 local: None,

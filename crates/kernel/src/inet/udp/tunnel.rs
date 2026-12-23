@@ -97,7 +97,13 @@ impl Socket {
     ) -> Result<Socket, Errno> {
         let socket = Arc::new_cyclic(|me| UdpSocket {
             tunnel: Some(tunnel),
-            ..UdpSocket::bare(me, family, Owner::default(), net.clone())
+            ..UdpSocket::bare(
+                me,
+                family,
+                Owner::default(),
+                (net.clone(), None),
+                Arc::default(),
+            )
         });
         let own = bound.local.ip();
         if !own.is_unspecified() && !net.is_local(own) {
