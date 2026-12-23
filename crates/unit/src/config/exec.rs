@@ -101,7 +101,7 @@ pub(super) fn commands(
     let mut line: Vec<String> = Vec::new();
     let mut added = Vec::new();
     loop {
-        let word = words.next_word().map_err(|error| error.to_string())?;
+        let word = words.next_of_command().map_err(|error| error.to_string())?;
         match word {
             Some(word) if word.text != ";" || !word.bare => {
                 line.push(scope.expand(&word.text)?);

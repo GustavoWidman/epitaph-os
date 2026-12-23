@@ -33,6 +33,9 @@ pub(crate) enum Syntax {
     Unquote,
     /// Only a backslash quotes the next character, as in Sockets=.
     Backslash,
+    /// As [`Syntax::C`], but an escape that means nothing stays as it is
+    /// written, as in ExecStart=.
+    Relaxed,
 }
 
 pub(crate) fn split_with(text: &str, syntax: Syntax) -> Result<Vec<String>, Error> {
@@ -72,6 +75,11 @@ impl<'a> Words<'a> {
         self.next_with(Syntax::C)
     }
 
+    /// A word of a command line, where `a\ b` is one word with its backslash.
+    pub fn next_of_command(&mut self) -> Result<Option<Word>, Error> {
+        self.next_with(Syntax::Relaxed)
+    }
+
     fn next_with(&mut self, syntax: Syntax) -> Result<Option<Word>, Error> {
         self.rest = self.rest.trim_ascii_start();
         if self.rest.is_empty() {
@@ -90,7 +98,19 @@ impl<'a> Words<'a> {
                         word.push(*next);
                         self.rest = rest;
                     } else {
-                        self.rest = escape(tail, &mut word)?;
+                        let before = word.len();
+                        match escape(tail, &mut word) {
+                            Ok(rest) => self.rest = rest,
+                            Err(_) if syntax == Syntax::Relaxed => {
+                                word.truncate(before);
+                                word.push(b'\\');
+                                if let Some((&next, rest)) = tail.split_first() {
+                                    word.push(next);
+                                    self.rest = rest;
+                                }
+                            }
+                            Err(error) => return Err(error),
+                        }
                     }
                 }
                 (byte, Some(open)) if byte == open => quote = None,
