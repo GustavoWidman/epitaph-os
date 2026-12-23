@@ -40,7 +40,10 @@ use core::{
 
 use abi::{Errno, Signal};
 use cgroup::{
-    memory::{Bytes, Event, Loose, Protection, Settings, SwapEvent, BATCH, NO_LIMIT},
+    memory::{
+        Batch, Bytes, Event, Loose, Protection, Reclaimed, Reclaims, Settings, SwapEvent, BATCH,
+        NO_LIMIT,
+    },
     Id,
 };
 
@@ -64,7 +67,7 @@ use crate::{
     time::{self, Instant},
 };
 
-pub use cgroup::memory::Kind;
+pub use cgroup::memory::{Kind, Looks, Reclaimer};
 
 /// The pages of one group.
 pub type Account = cgroup::memory::Account<Owner>;
@@ -113,6 +116,17 @@ fn held(number: u32) -> &'static Account {
     // SAFETY: the table has a reference to the account while it has pages.
     // No caller keeps it for longer than the page.
     unsafe { account.as_ref() }.expect("an account with a page is in the table")
+}
+
+/// The account `number` like [`held`], for longer than the page.
+fn kept(number: u32) -> Arc<Account> {
+    let account: *const Account = held(number);
+    // SAFETY: the pointer in the table came from `Arc::into_raw`, and the
+    // table's own reference stays while the caller holds the page.
+    unsafe {
+        Arc::increment_strong_count(account);
+        Arc::from_raw(account)
+    }
 }
 
 /// The account `number`, if it is still there.
@@ -777,16 +791,60 @@ pub struct Choice<'a> {
     account: Option<&'a Account>,
     /// `None` where no group protects anything.
     protection: Option<Protection<'a, Owner>>,
+    /// Who takes the pages. `None` if that does not count as reclaim.
+    by: Option<Reclaimer>,
+    /// What it did with them, by their notes.
+    looks: Batch<Payee>,
+}
+
+/// Where [`Choice::count`] adds what became of some pages of one kind.
+struct Payee {
+    /// `None` if nobody pays for them.
+    account: Option<Arc<Account>>,
+    all: &'static Reclaims,
+}
+
+impl Payee {
+    /// For a page with `note`, which the caller keeps from becoming free.
+    fn of(note: u32) -> Payee {
+        let number = number_in(note);
+        Payee {
+            account: (number != 0).then(|| kept(number)),
+            all: match kind_in(note) {
+                Some(Kind::Private) => &RECLAIMED_PRIVATE,
+                _ => &RECLAIMED_FILES,
+            },
+        }
+    }
+
+    fn add(&self, by: Reclaimer, looks: Looks) {
+        self.all.add(by, looks);
+        if let Some(account) = &self.account {
+            account.reclaimed(percpu::this().id, by, looks);
+        }
+    }
+}
+
+/// What reclaim did on the whole machine with pages of programs and with those
+/// of files.
+static RECLAIMED_PRIVATE: Reclaims = Reclaims::new();
+static RECLAIMED_FILES: Reclaims = Reclaims::new();
+
+/// What reclaim did since boot with pages of programs, and with those of files.
+pub fn reclaimed() -> [Reclaimed; 2] {
+    [&RECLAIMED_PRIVATE, &RECLAIMED_FILES].map(|all| Reclaims::sum([all].into_iter()))
 }
 
 impl<'a> Choice<'a> {
-    /// For a shortage of `account`, or of the machine. Allocates nothing and
-    /// waits for nothing.
-    pub fn new(account: Option<&'a Account>) -> Choice<'a> {
+    /// For a shortage of `account`, or of the machine, that `by` ends.
+    /// Allocates nothing and waits for nothing.
+    pub fn new(account: Option<&'a Account>, by: Reclaimer) -> Choice<'a> {
         let protects = CLAIMS.load(Ordering::Relaxed) != 0;
         Choice {
             account,
             protection: protects.then(|| Protection::new(account, super::files::is_recursive())),
+            by: Some(by),
+            looks: Batch::new(),
         }
     }
 
@@ -795,6 +853,8 @@ impl<'a> Choice<'a> {
         Choice {
             account: None,
             protection: None,
+            by: None,
+            looks: Batch::new(),
         }
     }
 
@@ -804,6 +864,8 @@ impl<'a> Choice<'a> {
         Choice {
             account: self.account,
             protection: self.protection.as_ref().map(Protection::again),
+            by: None,
+            looks: Batch::new(),
         }
     }
 
@@ -843,6 +905,17 @@ impl<'a> Choice<'a> {
         has
     }
 
+    /// Counts what became of the page at `frame`, which [`Choice::has`], for
+    /// whoever pays for it. The caller keeps it from becoming free.
+    #[inline]
+    pub fn count(&self, frame: PhysAddr, looks: Looks) {
+        if let Some(by) = self.by {
+            let note = frame::page_info(frame).note();
+            let add = |payee: &Payee, looks| payee.add(by, looks);
+            self.looks.count(note, looks, || Payee::of(note), add);
+        }
+    }
+
     /// Goes on to what `memory.low` protects, once nothing else is left.
     /// `false` if that would find nothing more.
     pub fn deepen(&self) -> bool {
@@ -863,9 +936,13 @@ impl<'a> Choice<'a> {
 }
 
 impl Drop for Choice<'_> {
-    /// Notes whose `memory.low` did not hold. The lock of the groups may be
-    /// held here, so that [`tell_breaches`] counts it.
+    /// Adds what [`Choice::count`] still has, and notes whose `memory.low`
+    /// did not hold. The lock of the groups may be held here, so that
+    /// [`tell_breaches`] counts it.
     fn drop(&mut self) {
+        if let Some(by) = self.by {
+            self.looks.flush(|payee, looks| payee.add(by, looks));
+        }
         for group in self.protection.iter().flat_map(Protection::breached) {
             for place in &BREACHES {
                 let noted = place.compare_exchange(0, group, Ordering::Relaxed, Ordering::Relaxed);
@@ -894,10 +971,14 @@ fn tell_breaches() {
 }
 
 /// Runs `take`, which returns how many pages went, for a shortage of
-/// `account` or of the machine, and once more without regard to `memory.low`
-/// if there was nothing else.
-pub fn in_depth(account: Option<&Account>, mut take: impl FnMut(&Choice) -> u64) -> u64 {
-    let choice = Choice::new(account);
+/// `account` or of the machine that `by` ends, and once more without regard
+/// to `memory.low` if there was nothing else.
+pub fn in_depth(
+    account: Option<&Account>,
+    by: Reclaimer,
+    mut take: impl FnMut(&Choice) -> u64,
+) -> u64 {
+    let choice = Choice::new(account, by);
     let taken = loop {
         let taken = take(&choice);
         if taken > 0 || !choice.deepen() {
@@ -908,10 +989,10 @@ pub fn in_depth(account: Option<&Account>, mut take: impl FnMut(&Choice) -> u64)
     taken
 }
 
-/// Runs `take`, which returns how many pages went, for the machine, and leaves
-/// what `memory.low` protects.
+/// Runs `take`, which returns how many pages went, for the machine ahead of a
+/// shortage, and leaves what `memory.low` protects.
 pub fn above_low(take: impl FnOnce(&Choice) -> u64) -> u64 {
-    let choice = Choice::new(None);
+    let choice = Choice::new(None, Reclaimer::Background);
     take(&choice)
 }
 
@@ -1511,7 +1592,7 @@ fn room_for(short: Short, pages: u64, busy: bool, servers: &mut Option<Instant>)
         return Room::Made;
     }
     short.count(Event::Max);
-    let choice = Choice::new(short.account());
+    let choice = Choice::new(short.account(), Reclaimer::Direct);
     let room = loop {
         let room = take_back(&choice, short, pages, busy);
         if room.is_some() || !choice.deepen() {
@@ -1786,7 +1867,6 @@ fn reclaim(
         }
     }
     if taken > 0 {
-        account.reclaimed(percpu::this().id, taken);
         empty_stocks(account);
     }
     taken
@@ -1808,7 +1888,7 @@ pub fn reclaim_asked(account: &Account, pages: u64) -> Result<(), Errno> {
     let mut taken = 0;
     while taken < pages {
         let left = pages - taken;
-        let taken_now = in_depth(Some(account), |choice| {
+        let taken_now = in_depth(Some(account), Reclaimer::Asked, |choice| {
             match reclaim(choice, Short::Group(account), left, 0, false, false) {
                 0 => swap::reclaim(choice, left),
                 some => some,
@@ -1824,7 +1904,7 @@ pub fn reclaim_asked(account: &Account, pages: u64) -> Result<(), Errno> {
 
 /// Takes `pages` of files back of a group past `memory.high`.
 fn reclaim_files_of(account: &Account, pages: u64) -> u64 {
-    in_depth(Some(account), |choice| {
+    in_depth(Some(account), Reclaimer::Direct, |choice| {
         reclaim(choice, Short::Group(account), pages, 0, false, false)
     })
 }

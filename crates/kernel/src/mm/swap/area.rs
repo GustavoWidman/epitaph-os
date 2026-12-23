@@ -14,7 +14,7 @@ use vfs::{FileType, Path, Swapping};
 use super::{frame_of, uncache, Gone, CACHED, IO, SLOT_BYTES, TABLE};
 use crate::{
     block::{self, Batch, BlockDevice, BlockFile, Op, Segment, SECTOR_SIZE},
-    cgroup::memory,
+    cgroup::memory::{self, Reclaimer},
     fs, log,
     mm::{
         frame::{self, Purpose},
@@ -445,7 +445,7 @@ fn empty(area: &Area) -> Result<(), Errno> {
 fn frame_to_read_into() -> Option<PhysAddr> {
     const AT_ONCE: u64 = 64;
     while frame::shortage() > 0 {
-        let taken = memory::in_depth(None, |choice| {
+        let taken = memory::in_depth(None, Reclaimer::Direct, |choice| {
             let files = memory::reclaim_files(choice, AT_ONCE);
             if files > 0 {
                 return files;

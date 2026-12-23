@@ -4,6 +4,7 @@
 mod account;
 mod bytes;
 mod protection;
+mod reclaim;
 mod stock;
 #[cfg(test)]
 mod tests;
@@ -16,6 +17,7 @@ use abi::Errno;
 pub use self::account::{Account, Kind, SwapEvent, Tally, MOST_SWAP};
 pub use self::bytes::{Bytes, Loose};
 pub use self::protection::{Protection, Spare};
+pub use self::reclaim::{Batch, Looks, Reclaimed, Reclaimer, Reclaims};
 pub use self::stock::Stock;
 use super::Result;
 
@@ -208,11 +210,14 @@ impl Tally {
         ] {
             let _ = writeln!(text, "{name} {}", pages * PAGE);
         }
-        for (name, count) in [
-            ("pgsteal", self.reclaimed),
+        let reclaimed = &self.reclaimed;
+        for (name, count) in reclaimed.named().into_iter().chain([
+            ("pgrefill", reclaimed.aged),
+            ("pgscan", reclaimed.scanned()),
+            ("pgsteal", reclaimed.taken()),
             ("pgfault", self.faults),
             ("pgmajfault", self.major_faults),
-        ] {
+        ]) {
             let _ = writeln!(text, "{name} {count}");
         }
         text

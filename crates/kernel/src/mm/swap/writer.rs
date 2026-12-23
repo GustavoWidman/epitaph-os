@@ -15,7 +15,7 @@ use order::store_first;
 
 use super::{area, drop_clean, frame_of, write_out, Pushed, TABLE};
 use crate::{
-    cgroup::memory::{self, Account, Choice},
+    cgroup::memory::{self, Account, Choice, Looks},
     log,
     mm::frame,
     process::{self, Mm},
@@ -123,12 +123,12 @@ impl Hand {
             }
             let is_enough = out.len() as u64 >= pages - freed;
             if out.len() >= WRITE_AT_ONCE || scanned.full || is_enough {
-                freed += write(core::mem::take(&mut out));
+                freed += write(core::mem::take(&mut out), choice);
             }
             sched::reschedule_if_needed();
         }
         self.set(place, from);
-        freed + write(out)
+        freed + write(out, choice)
     }
 }
 
@@ -265,8 +265,9 @@ pub fn reclaim(choice: &Choice, pages: u64) -> u64 {
 
 /// Writes the pages of `pushed` that are not in swap yet, and frees the
 /// frames that only the swap cache has of all of them. Returns how many it
-/// freed. Called with nothing held, once the pushers settled them.
-pub fn write(mut pushed: Vec<Pushed>) -> u64 {
+/// freed. Called with nothing held, once the pushers settled them. `choice` is
+/// the one they were pushed for.
+pub fn write(mut pushed: Vec<Pushed>, choice: &Choice) -> u64 {
     if pushed.is_empty() {
         return 0;
     }
@@ -275,7 +276,7 @@ pub fn write(mut pushed: Vec<Pushed>) -> u64 {
     let mut freed = 0;
     for same in pushed.chunk_by(|a, b| a.entry.area() == b.entry.area()) {
         if let Some(area) = area(same[0].entry.area()) {
-            freed += write_out(&area, same);
+            freed += write_out(&area, same, choice);
         }
     }
     freed
@@ -330,7 +331,8 @@ fn shrink_cache(choice: &Choice, pages: u64) -> u64 {
             };
             left = left.saturating_sub(next - from);
             from = if next >= len { 0 } else { next };
-            freed += drop_clean(area, wanted[..count].iter().copied());
+            let wanted = wanted[..count].iter().copied();
+            freed += drop_clean(area, wanted, choice, Looks::SCANNED.and(Looks::TAKEN));
         }
         cursor.store(from, Ordering::Relaxed);
     });

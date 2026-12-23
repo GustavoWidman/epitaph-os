@@ -22,7 +22,7 @@ use vfs::{Page, PageMap};
 
 use super::{cache::page_address, Completion};
 use crate::{
-    cgroup::memory::{is_charged_to, Account, Choice, Payers},
+    cgroup::memory::{is_charged_to, Account, Choice, Looks, Payers},
     mm::{contents, frame, PhysAddr},
     sched,
     sync::IrqSpinLock,
@@ -535,17 +535,7 @@ impl Pages {
             };
             *visits -= 1;
             cursor = index + 1;
-            let Some(Slot::Ready(page, used)) = settled(&mut slots, index) else {
-                continue;
-            };
-            if !choice.has(frame_of(page)) || core::mem::take(used) {
-                continue;
-            }
-            if Arc::strong_count(page) == 1 && !mapped(page) && !keep(index) {
-                choice.take(frame_of(page));
-                slots.remove(index);
-                dropped += 1;
-            }
+            dropped += usize::from(drop_if_unused(&mut slots, index, choice, keep));
         };
         let hand = if is_over { 0 } else { cursor };
         self.hand.store(hand, Ordering::Relaxed);
@@ -586,11 +576,19 @@ impl Pages {
             let Some(Slot::Ready(page, used)) = settled(&mut slots, index) else {
                 continue;
             };
-            let stays = !mapped(page) || !choice.has(frame_of(page)) || keep(index);
-            if stays || core::mem::take(used) && !any {
+            let frame = frame_of(page);
+            if !mapped(page) || !choice.has(frame) {
                 continue;
             }
-            found.push((index, page.clone()));
+            let stays = keep(index);
+            if !stays && core::mem::take(used) && !any {
+                choice.count(frame, Looks::AGED);
+                continue;
+            }
+            choice.count(frame, Looks::SCANNED);
+            if !stays {
+                found.push((index, page.clone()));
+            }
         };
         let hand = if is_over { 0 } else { cursor };
         self.mapped_hand.store(hand, Ordering::Relaxed);
@@ -602,14 +600,20 @@ impl Pages {
 
     /// Drops those of `pages` that nobody but the caller holds, nobody maps
     /// or looked up since [`Pages::next_mapped`] and `keep` does not claim,
-    /// and returns how many.
-    pub fn drop_these(&self, pages: &[(u64, Arc<Page>)], keep: &dyn Fn(u64) -> bool) -> usize {
+    /// and returns how many. `choice` is the one they were found with.
+    pub fn drop_these(
+        &self,
+        choice: &Choice,
+        pages: &[(u64, Arc<Page>)],
+        keep: &dyn Fn(u64) -> bool,
+    ) -> usize {
         let mut slots = self.slots.lock();
         let mut dropped = 0;
         for (index, page) in pages {
             let is_unused = matches!(slots.get(*index), Some(Slot::Ready(held, false))
                 if Arc::ptr_eq(held, page) && Arc::strong_count(held) == 2);
             if is_unused && !mapped(page) && !keep(*index) {
+                choice.count(frame_of(page), Looks::TAKEN);
                 slots.remove(*index);
                 dropped += 1;
             }
@@ -714,17 +718,7 @@ impl Pages {
                 break;
             };
             cursor = index + 1;
-            let Some(Slot::Ready(page, used)) = settled(slots, index) else {
-                continue;
-            };
-            if !choice.has(frame_of(page)) || core::mem::take(used) {
-                continue;
-            }
-            if Arc::strong_count(page) == 1 && !mapped(page) && !keep(index) {
-                choice.take(frame_of(page));
-                slots.remove(index);
-                dropped += 1;
-            }
+            dropped += usize::from(drop_if_unused(slots, index, choice, keep));
         }
         self.hand.store(cursor, Ordering::Relaxed);
         dropped
@@ -765,6 +759,36 @@ fn settled(slots: &mut PageMap<Slot>, index: u64) -> Option<&mut Slot> {
         }
         true
     })
+}
+
+/// Drops the page at `index` if `choice` has it, nobody holds or maps it and
+/// `keep` does not claim it, and says whether it did. One that was used is
+/// noted as unused instead.
+fn drop_if_unused(
+    slots: &mut PageMap<Slot>,
+    index: u64,
+    choice: &Choice,
+    keep: &dyn Fn(u64) -> bool,
+) -> bool {
+    let Some(Slot::Ready(page, used)) = settled(slots, index) else {
+        return false;
+    };
+    let frame = frame_of(page);
+    if !choice.has(frame) {
+        return false;
+    }
+    if core::mem::take(used) {
+        choice.count(frame, Looks::AGED);
+        return false;
+    }
+    if Arc::strong_count(page) != 1 || mapped(page) || keep(index) {
+        choice.count(frame, Looks::SCANNED);
+        return false;
+    }
+    choice.count(frame, Looks::SCANNED.and(Looks::TAKEN));
+    choice.take(frame);
+    slots.remove(index);
+    true
 }
 
 /// What a reader finds in a settled `slot`, which it uses.

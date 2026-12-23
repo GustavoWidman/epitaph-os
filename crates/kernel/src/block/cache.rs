@@ -452,14 +452,15 @@ impl Cache {
     }
 
     /// Sweeps the cache for pages to drop under memory pressure; see
-    /// [`Pages::reclaim`]. Returns how many it dropped.
-    pub fn reclaim(&self, want: usize) -> usize {
+    /// [`Pages::reclaim`]. Returns how many it dropped. `choice` is one for
+    /// the machine: nobody pays for these pages.
+    pub fn reclaim(&self, choice: &Choice, want: usize) -> usize {
         let mut dropped = 0;
         for shard in &self.shards {
             if dropped >= want {
                 break;
             }
-            dropped += shard.reclaim(&Choice::all(), want - dropped, &|_| false);
+            dropped += shard.reclaim(choice, want - dropped, &|_| false);
         }
         dropped
     }

@@ -8,7 +8,7 @@ use cgroup::memory::Kind;
 
 use super::{page_flags, take_out, usage::is_memory, AddressSpace, Resident, Sharing, Traits, Vma};
 use crate::{
-    cgroup::memory::{self, Choice},
+    cgroup::memory::{self, Choice, Looks},
     mm::{
         paging::{self, Entry as Place, Leaf, TABLE_SPAN},
         swap::{self, Pushed},
@@ -218,7 +218,9 @@ impl PushPieces<'_> {
             if !self.wanted(&leaf) {
                 return;
             }
+            let frame = leaf.frame();
             if self.how != Push::Now && leaf.is_young() {
+                self.choice.count(frame, Looks::AGED);
                 leaf.make_old();
                 return;
             }
@@ -226,14 +228,15 @@ impl PushPieces<'_> {
                 return;
             }
             if droppable {
+                self.choice.count(frame, Looks::SCANNED.and(Looks::TAKEN));
                 take_out(leaf, batch, gone);
                 return;
             }
-            let frame = leaf.frame();
             // With every slot taken, pages that have one still go.
             if scanned.full && swap::entry_of(frame).is_none() {
                 return;
             }
+            self.choice.count(frame, Looks::SCANNED);
             if out.try_reserve(1).is_err() {
                 scanned.full = true;
                 return;

@@ -12,7 +12,7 @@ use vfs::{
 
 use super::{cairn, clock::Clocked, ext4, fuse, vfat};
 use crate::{
-    cgroup::memory::{Account, Choice},
+    cgroup::memory::{Account, Choice, Reclaimer},
     mm, time,
 };
 
@@ -68,7 +68,7 @@ pub(super) fn make_room(pages: usize) {
     if stats.free_bytes > stats.total_bytes / LEAST_FREE {
         return;
     }
-    let choice = Choice::new(None);
+    let choice = Choice::new(None, Reclaimer::Direct);
     sweep(&choice, pages.clamp(LEAST_ROOM, MOST_ROOM));
 }
 
@@ -185,7 +185,7 @@ pub fn drop_used(choice: &Choice, want: usize) -> usize {
 /// failed, and returns how many: those that a sweep finds, or else any. Never
 /// waits for a lock.
 pub fn reclaim_at_once(want: usize) -> usize {
-    match sweep(&Choice::new(None), want) {
+    match sweep(&Choice::new(None, Reclaimer::Direct), want) {
         0 => reclaim(want),
         dropped => dropped,
     }
@@ -195,7 +195,7 @@ pub fn reclaim_at_once(want: usize) -> usize {
 /// mounted filesystem, and only without any other also those that
 /// `memory.low` protects. Never waits for a lock. Returns how many it dropped.
 pub fn reclaim(want: usize) -> usize {
-    let choice = Choice::new(None);
+    let choice = Choice::new(None, Reclaimer::Direct);
     loop {
         let dropped = in_turn(
             want,

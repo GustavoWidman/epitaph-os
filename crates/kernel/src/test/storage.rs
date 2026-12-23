@@ -2057,7 +2057,10 @@ fn writes_that_stay() -> TestResult {
     }
     let written = cache.write_kept(&device, &kept[..2]);
     written.map_err(|_| "a second write failed")?;
-    check(cache.reclaim(2) == 2, "two pages did not go")?;
+    check(
+        cache.reclaim(&Choice::all(), 2) == 2,
+        "two pages did not go",
+    )?;
     // Looked at by their number, as a look counts as a use.
     check(
         has([true, true, false, false, false, false]),
