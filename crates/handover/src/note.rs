@@ -1,0 +1,153 @@
+//! What a kernel's file says of the records that the kernel reads, in an ELF
+//! note. Who starts the kernel compares it with what it would write, as there
+//! is no way back once the next kernel runs. **A kernel has the note only if
+//! programs go on under it**: one that is started without it gets none.
+//!
+//! The note may grow at the end, by kinds of sections. Whatever else changes
+//! needs another type of note.
+
+use core::fmt;
+
+use crate::{
+    page,
+    parts::{Aarch64Registers, X86Registers, READS},
+    section::{Reads, Section},
+};
+
+const X86_64: u16 = 62;
+const HEAD: usize = 8;
+const ENTRY: usize = 8;
+
+/// The value of the note.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Accepts {
+    /// The version of the page that leads to the record.
+    page: u32,
+    /// How many bytes the kernel notes on a frame. The notes take the place
+    /// of the last kernel's, so they cannot be longer.
+    frame_note_size: u32,
+    sections: [Versions; READS.len()],
+}
+
+/// The kind of a section, and the versions of it that the kernel reads.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct Versions {
+    kind: u32,
+    oldest: u16,
+    newest: u16,
+}
+
+impl Accepts {
+    /// What this kernel reads.
+    pub const fn new(frame_note_size: u32) -> Self {
+        let mut sections = [Versions {
+            kind: 0,
+            oldest: 0,
+            newest: 0,
+        }; READS.len()];
+        let mut at = 0;
+        while at < READS.len() {
+            sections[at] = Versions {
+                kind: READS[at].kind,
+                oldest: READS[at].oldest,
+                newest: READS[at].newest,
+            };
+            at += 1;
+        }
+        Self {
+            page: page::VERSION,
+            frame_note_size,
+            sections,
+        }
+    }
+}
+
+/// Why programs cannot go on under another kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unfit {
+    /// It does not say what it reads.
+    NoNote,
+    Damaged,
+    Page(u32),
+    /// It notes more bytes on a frame than there is room for.
+    FrameNotes {
+        wants: u32,
+        room: u32,
+    },
+    /// It does not know this section.
+    Unknown(&'static str),
+    /// It reads versions of the section that this kernel does not write.
+    Versions {
+        reads: Reads,
+        writes: u16,
+    },
+}
+
+/// Compares the value of a kernel's note with what this kernel writes for a
+/// CPU of the architecture `machine`, by its number in ELF files.
+pub fn check(note: Option<&[u8]>, machine: u16, frame_note_size: u32) -> Result<(), Unfit> {
+    let note = note.ok_or(Unfit::NoNote)?;
+    let (head, sections) = note.split_at_checked(HEAD).ok_or(Unfit::Damaged)?;
+    let (sections, rest) = sections.as_chunks::<ENTRY>();
+    if !rest.is_empty() {
+        return Err(Unfit::Damaged);
+    }
+    let page = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+    if page != page::VERSION {
+        return Err(Unfit::Page(page));
+    }
+    let wants = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+    if wants > frame_note_size {
+        let room = frame_note_size;
+        return Err(Unfit::FrameNotes { wants, room });
+    }
+    let of_others = match machine {
+        X86_64 => Aarch64Registers::KIND,
+        _ => X86Registers::KIND,
+    };
+    let written = READS.iter().filter(|section| section.kind != of_others);
+    for section in written {
+        let reads = sections
+            .iter()
+            .map(|entry| versions(entry, section.name))
+            .find(|reads| reads.kind == section.kind)
+            .ok_or(Unfit::Unknown(section.name))?;
+        let writes = section.newest;
+        if !(reads.oldest..=reads.newest).contains(&writes) {
+            return Err(Unfit::Versions { reads, writes });
+        }
+    }
+    Ok(())
+}
+
+fn versions(entry: &[u8; ENTRY], name: &'static str) -> Reads {
+    let [a, b, c, d, oldest @ .., e, f] = *entry;
+    Reads {
+        kind: u32::from_le_bytes([a, b, c, d]),
+        name,
+        oldest: u16::from_le_bytes(oldest),
+        newest: u16::from_le_bytes([e, f]),
+    }
+}
+
+impl fmt::Display for Unfit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoNote => f.write_str("it does not take programs"),
+            Self::Damaged => f.write_str("its note on programs is damaged"),
+            Self::Page(version) => write!(f, "it reads version {version} of the handover page"),
+            Self::FrameNotes { wants, room } => {
+                write!(
+                    f,
+                    "it notes {wants} bytes on each frame, with room for {room}"
+                )
+            }
+            Self::Unknown(section) => write!(f, "it does not know the section {section}"),
+            Self::Versions { reads, writes } => {
+                write!(f, "it reads {reads}, and this kernel writes {writes}")
+            }
+        }
+    }
+}

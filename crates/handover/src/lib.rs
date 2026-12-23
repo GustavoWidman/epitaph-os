@@ -21,6 +21,7 @@
 extern crate alloc;
 
 mod check;
+pub mod note;
 pub mod page;
 pub mod parts;
 mod record;

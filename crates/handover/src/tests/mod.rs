@@ -1,6 +1,7 @@
 mod checks;
 mod damage;
 mod examples;
+mod note;
 mod pages;
 mod sample;
 
