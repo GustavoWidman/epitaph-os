@@ -414,6 +414,23 @@ fn changes_go_on_while_a_commit_is_written() {
     rig.finish();
 }
 
+/// A mount that replayed the log has nothing left to recover, though the disk
+/// says so until the unmount.
+#[test]
+fn a_mount_after_a_crash_needs_no_recovery() {
+    let mut rig = Rig::mount(ext4_image(16 * MIB, &[]));
+    rig.create(ROOT, b"file", NodeKind::Regular).unwrap();
+    rig.commit();
+    let image = rig.dev.bytes();
+    let open = Filesystem::open(Mem::new(image.clone()), Options { read_only: true });
+    assert!(open.unwrap().needs_recovery());
+    let mut fs = Filesystem::mount(Mem::new(image), rig.now()).unwrap();
+    assert!(!fs.needs_recovery());
+    fs.unmount().unwrap();
+    assert!(!fs.needs_recovery());
+    rig.finish();
+}
+
 /// The first commit after an unmount marks the superblock in place as
 /// needing recovery before the log holds it: Linux throws away a log
 /// whose filesystem does not say so.
