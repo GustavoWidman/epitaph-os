@@ -118,6 +118,8 @@ It boots Linux, Epitaph and each kernel named with `--against` in turn for `--ro
 
 A range that overlaps that of the other side is no difference. Linux guards system calls and switches against the side channels of CPUs, which costs it time, and Epitaph has only [those that cost little](architecture.md#leaks-of-the-cpu): `--linux-options mitigations=off` compares like with like.
 
+Two cards of one machine on a QEMU `hubport` are no measure of what a kernel sends again. While the receiving card has no buffers, frames wait both in its queue and at the entrance of the hub, and QEMU empties the entrance first, so some pass others. A stream of Linux has gaps there as well. Cards joined by `-netdev dgram` over two unix sockets keep the order, but take only about 130 MiB/s.
+
 ### The same code in other places
 
 Some code gets slower or faster by where it lies alone: how it falls on cache lines and in the tables that predict branches changes with everything linked before it. So two kernels can differ by a few percent on some CPUs without the change having a part in it, and more rounds don't show that. `--layouts` does:
