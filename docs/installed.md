@@ -21,7 +21,7 @@ Then run `nixos-rebuild switch` or `boot`, and restart. The first boot of Epitap
 
 ## Options
 
-- `boot.epitaph.package` has the kernel, the loader and the programs. By default it is the release that `nixos/installed/release.json` names, fetched by its hash. The flake's package `epitaph` builds the same from source, and its packages `kernel`, `loader` and `init` build the parts. Without a release for the machine's architecture, evaluation fails with a message that names this option.
+- `boot.epitaph.package` has the kernel, the loader and the programs. By default it is the package `epitaph` of the flake that the module comes from, so both have the same version. The flake's packages `kernel`, `loader` and `init` build the parts.
 - `boot.epitaph.configuration` is NixOS configuration for the machine on Epitaph alone.
 - `boot.epitaph.journal`, on by default, keeps Epitaph's journal in the files that NixOS writes too.
 - `boot.epitaph.confirm` has shell commands that say whether a boot is good. They run after `multi-user.target`, again and again until they succeed. A boot that ended in rescue or emergency mode, or whose `local-fs.target` or `multi-user.target` is not active, is never confirmed, whatever they say. The module's own wait for `network-online.target` and, if OpenSSH is enabled, for its greeting at an address of the machine. That says nothing about the firewall, the keys or the way to the machine, so a machine that nobody can walk to should also check something that needs them, such as a connection to another machine. A definition adds commands after those. One with `lib.mkForce` replaces them.

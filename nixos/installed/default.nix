@@ -248,11 +248,10 @@ in
 
     package = lib.mkOption {
       type = lib.types.package;
-      default = import ./release.nix { inherit lib pkgs; };
-      defaultText = lib.literalMD "the release that `nixos/installed/release.json` names";
+      defaultText = lib.literalMD "the flake's package `epitaph`";
       description = ''
         The kernel, the loader and the programs of Epitaph. The flake's
-        package `epitaph` builds the same from source.
+        module takes them from the flake, so they are those of its commit.
       '';
     };
 
