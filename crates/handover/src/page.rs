@@ -118,6 +118,7 @@ pub fn write_list(pieces: &[Piece], next: u64, page: &mut Page) {
 /// The pieces of a [`Place`], whose lists `page` finds by their addresses.
 /// They hold its length and less than a page more. After an error there is
 /// nothing more.
+#[derive(Clone)]
 pub struct Pieces<'a, F> {
     page_at: F,
     page: Option<&'a Page>,

@@ -1203,6 +1203,7 @@ dependencies = [
  "filter",
  "fuse",
  "gpt 0.0.0",
+ "handover",
  "intel-net",
  "ipc",
  "kexec",

@@ -116,10 +116,7 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
     fatal::init();
     let skipped = match mm::init(boot_info) {
         Ok(skipped) => skipped,
-        Err(err) => fail(match err {
-            mm::InitError::BadBootInfo => "boot info does not describe this kernel's layout",
-            mm::InitError::NoMemoryForPageInfo => "no memory for the page info array",
-        }),
+        Err(err) => fail(err),
     };
     log::init();
     firmware::init(boot_info);

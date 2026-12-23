@@ -9,6 +9,7 @@ pub mod frame;
 mod heap;
 #[cfg(feature = "check-heap")]
 mod heap_check;
+mod left;
 pub mod paging;
 pub mod promise;
 mod row;
@@ -25,10 +26,11 @@ pub use cache::{drain_if_asked, empty_bytes, CpuCaches};
 #[cfg(feature = "ktest")]
 pub(crate) use heap::{alloc_at_hand, slabs, Slabs, SLAB_SIZES};
 pub use heap::{bytes_taken, shared_size};
+use left::Left;
 pub use row::{kept_page, Row};
 
 use core::{
-    ptr,
+    fmt, ptr,
     sync::atomic::{AtomicPtr, Ordering},
 };
 
@@ -158,6 +160,18 @@ pub struct MemoryStats {
 pub enum InitError {
     BadBootInfo,
     NoMemoryForPageInfo,
+    /// What the last kernel left of its programs is not to be read.
+    Left(handover::Error),
+}
+
+impl fmt::Display for InitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadBootInfo => f.write_str("boot info does not describe this kernel's layout"),
+            Self::NoMemoryForPageInfo => f.write_str("no memory for the page info array"),
+            Self::Left(why) => write!(f, "the last kernel left something else: {why}"),
+        }
+    }
 }
 
 static BOOT_INFO: AtomicPtr<BootInfo> = AtomicPtr::new(ptr::null_mut());
@@ -178,7 +192,8 @@ pub fn init(boot_info: &BootInfo) -> Result<u64, InitError> {
     {
         return Err(InitError::BadBootInfo);
     }
-    let skipped = frame::init(memory_map(boot_info))?;
+    let left = Left::find(boot_info).map_err(InitError::Left)?;
+    let skipped = frame::init(memory_map(boot_info), left.as_ref())?;
     BOOT_INFO.store(ptr::from_ref(boot_info).cast_mut(), Ordering::Relaxed);
     paging::init();
     user::init();

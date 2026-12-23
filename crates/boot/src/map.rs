@@ -5,7 +5,10 @@ use core::ops::Range;
 
 use ram::Runs;
 
-use crate::{memory_type_is_ram, EfiMemoryDescriptor, PAGE_SIZE, RAM_END};
+use crate::{
+    memory_type_is_ram, EfiMemoryDescriptor, MEMORY_TYPE_BOOT_DATA, MEMORY_TYPE_FRAME_NOTES,
+    PAGE_SIZE, RAM_END,
+};
 
 /// The kernel's notes on a frame, in bytes.
 pub const FRAME_NOTE_SIZE: usize = 16;
@@ -25,6 +28,9 @@ pub enum Error {
     NoRam,
     /// No range is long enough for the notes on all frames.
     NoRoomForNotes,
+    /// The last kernel does not say where its notes were, with the room behind
+    /// them.
+    NoPlace,
 }
 
 /// Whether all of the `len` bytes at `address` are memory of the type
@@ -35,11 +41,27 @@ pub fn is_all(
     address: u64,
     len: u64,
 ) -> bool {
+    let of_type = memory_map.filter(|range| range.memory_type == memory_type);
+    are_in(of_type, address, len)
+}
+
+/// Whether all of the `len` bytes at `address` are RAM, by a `memory_map` in
+/// the order of the addresses.
+pub fn is_ram(
+    memory_map: impl Iterator<Item = EfiMemoryDescriptor>,
+    address: u64,
+    len: u64,
+) -> bool {
+    let ram = memory_map.filter(|range| memory_type_is_ram(range.memory_type));
+    are_in(ram, address, len)
+}
+
+fn are_in(ranges: impl Iterator<Item = EfiMemoryDescriptor>, address: u64, len: u64) -> bool {
     let Some(end) = address.checked_add(len) else {
         return false;
     };
     let mut at = address;
-    for range in memory_map.filter(|range| range.memory_type == memory_type) {
+    for range in ranges {
         if (range.physical_start..range.end()).contains(&at) {
             at = range.end();
         }
@@ -98,6 +120,73 @@ impl Layout {
             low,
         })
     }
+
+    /// The same for a kernel that goes on with the programs of the last one,
+    /// which left the frames in `free` empty. The notes take the place of the
+    /// last kernel's and all of it, so that it is as long for the next one.
+    pub fn after(
+        memory_map: impl Iterator<Item = EfiMemoryDescriptor> + Clone,
+        free: impl Iterator<Item = Range<usize>> + Clone,
+    ) -> Result<Self, Error> {
+        let memory_map = in_reach(memory_map);
+        let frames = frames(memory_map.clone());
+        let notes = first_of(memory_map.clone(), MEMORY_TYPE_FRAME_NOTES).ok_or(Error::NoPlace)?;
+        if notes.len() < pages_for_notes(&frames, FRAME_NOTE_SIZE) {
+            return Err(Error::NoRoomForNotes);
+        }
+        let room = notes.end..notes.end + BOOT_INFO_ROOM;
+        let [start, len] = [room.start, BOOT_INFO_ROOM].map(|pages| pages as u64 * PAGE_SIZE);
+        if !is_all(memory_map.clone(), MEMORY_TYPE_BOOT_DATA, start, len) {
+            return Err(Error::NoPlace);
+        }
+        let low = both(usable(memory_map), free).find_map(|range| {
+            let start = range.start.max(1);
+            (start + LOW_PAGES <= range.end.min(LOW_END)).then_some(start..start + LOW_PAGES)
+        });
+        Ok(Self {
+            frames,
+            notes,
+            room,
+            low,
+        })
+    }
+}
+
+/// The first pages of the type `memory_type`, as far as they are next to each
+/// other.
+fn first_of(
+    memory_map: impl Iterator<Item = EfiMemoryDescriptor>,
+    memory_type: u32,
+) -> Option<Range<usize>> {
+    let mut ranges = memory_map
+        .filter(|range| range.memory_type == memory_type)
+        .map(|range| pages(&range));
+    let first = ranges.next()?;
+    Some(ranges.fold(first, |all, next| match all.end == next.start {
+        true => all.start..next.end,
+        false => all,
+    }))
+}
+
+/// What is in one of the ranges in `some` and in one of those in `others`.
+/// Both are in order and no two of the same overlap.
+pub fn both(
+    some: impl Iterator<Item = Range<usize>> + Clone,
+    others: impl Iterator<Item = Range<usize>> + Clone,
+) -> impl Iterator<Item = Range<usize>> + Clone {
+    let (mut some, mut others) = (some.peekable(), others.peekable());
+    core::iter::from_fn(move || loop {
+        let (one, other) = (some.peek()?.clone(), others.peek()?.clone());
+        // The one that goes on may be in the next of the others, too.
+        match one.end <= other.end {
+            true => some.next(),
+            false => others.next(),
+        };
+        let shared = one.start.max(other.start)..one.end.min(other.end);
+        if !shared.is_empty() {
+            return Some(shared);
+        }
+    })
 }
 
 /// Where a kernel that has `note_size` bytes to note on a frame puts its
@@ -119,9 +208,13 @@ fn first_long_enough(
     note_size: usize,
     behind: usize,
 ) -> Option<Range<usize>> {
-    let wanted = (frames.frames() * note_size).div_ceil(PAGE_SIZE as usize) + behind;
+    let wanted = pages_for_notes(frames, note_size) + behind;
     let range = usable.find(|range| range.len() >= wanted)?;
     Some(range.start..range.start + wanted)
+}
+
+fn pages_for_notes(frames: &Runs, note_size: usize) -> usize {
+    (frames.frames() * note_size).div_ceil(PAGE_SIZE as usize)
 }
 
 fn frames(memory_map: impl Iterator<Item = EfiMemoryDescriptor> + Clone) -> Runs {
@@ -129,7 +222,8 @@ fn frames(memory_map: impl Iterator<Item = EfiMemoryDescriptor> + Clone) -> Runs
     Runs::of(ram.map(|range| pages(&range)))
 }
 
-fn usable(
+/// The pages of `memory_map` that a kernel may use, by number.
+pub fn usable(
     memory_map: impl Iterator<Item = EfiMemoryDescriptor> + Clone,
 ) -> impl Iterator<Item = Range<usize>> + Clone {
     memory_map
@@ -161,17 +255,19 @@ mod tests {
         UEFI_MEMORY_TYPE_CONVENTIONAL as FREE, UEFI_MEMORY_TYPE_RESERVED as RESERVED,
     };
 
+    fn map(ranges: &[(u32, Range<u64>)]) -> impl Iterator<Item = EfiMemoryDescriptor> + Clone + '_ {
+        ranges
+            .iter()
+            .map(|(memory_type, pages)| EfiMemoryDescriptor {
+                memory_type: *memory_type,
+                physical_start: pages.start * PAGE_SIZE,
+                page_count: pages.end - pages.start,
+                ..Default::default()
+            })
+    }
+
     fn layout(ranges: &[(u32, Range<u64>)]) -> Result<Layout, Error> {
-        Layout::of(
-            ranges
-                .iter()
-                .map(|(memory_type, pages)| EfiMemoryDescriptor {
-                    memory_type: *memory_type,
-                    physical_start: pages.start * PAGE_SIZE,
-                    page_count: pages.end - pages.start,
-                    ..Default::default()
-                }),
-        )
+        Layout::of(map(ranges))
     }
 
     #[test]
@@ -235,17 +331,7 @@ mod tests {
     fn tells_whether_a_piece_is_of_one_type() {
         const TABLES: u32 = MEMORY_TYPE_INTERRUPT_TABLES;
         let pages = [(TABLES, 1..3), (FREE, 3..4), (TABLES, 4..5), (TABLES, 5..6)];
-        let is_table = |address, len| {
-            let ranges = pages
-                .iter()
-                .map(|(memory_type, pages)| EfiMemoryDescriptor {
-                    memory_type: *memory_type,
-                    physical_start: pages.start * PAGE_SIZE,
-                    page_count: pages.end - pages.start,
-                    ..Default::default()
-                });
-            is_all(ranges, TABLES, address, len)
-        };
+        let is_table = |address, len| is_all(map(&pages), TABLES, address, len);
         assert!(is_table(0x1000, 0x2000));
         assert!(is_table(0x1800, 0x1800));
         assert!(!is_table(0x1000, 0x2001));
@@ -257,6 +343,67 @@ mod tests {
         assert!(!is_table(0x4800, 0x1801));
         assert!(!is_table(0x6000, 1));
         assert!(!is_table(0x1000, u64::MAX));
+
+        let is_ram = |address, len| is_ram(map(&pages), address, len);
+        assert!(is_ram(0x1000, 0x5000));
+        assert!(!is_ram(0x1000, 0x5001));
+        assert!(!is_ram(0, 0x1000));
+    }
+
+    /// A machine of 0x8000 frames that was another kernel's, whose notes end at
+    /// the page `end`, with room for boot information in the 0x100 up to
+    /// `room_end`.
+    fn left(end: u64, room_end: u64) -> [(u32, Range<u64>); 6] {
+        [
+            (FREE, 0..0x90),
+            (RESERVED, 0x90..0x100),
+            (FREE, 0x100..0x1000),
+            (MEMORY_TYPE_FRAME_NOTES, 0x1000..end),
+            (MEMORY_TYPE_BOOT_DATA, end..room_end),
+            (FREE, room_end..0x8000),
+        ]
+    }
+
+    #[test]
+    fn goes_on_in_the_place_of_the_last_kernel() {
+        let after =
+            |ranges: &[_], free: &[Range<usize>]| Layout::after(map(ranges), free.iter().cloned());
+        let free = [0..3, 5..8, 0x8b..0x101, 0x2000..0x8000];
+        // All of the place, though 0x80 pages would do.
+        let found = after(&left(0x1090, 0x1190), &free).unwrap();
+        assert_eq!(found.notes, 0x1000..0x1090);
+        assert_eq!(found.room, 0x1090..0x1190);
+        assert_eq!(found.low, Some(0x8b..0x8f));
+        assert_eq!(found.frames.frames(), 0x8000);
+        // In two lines of the map.
+        let mut split = left(0x1090, 0x1190).to_vec();
+        split[3].1.end = 0x1040;
+        split.insert(4, (MEMORY_TYPE_FRAME_NOTES, 0x1040..0x1090));
+        assert_eq!(after(&split, &free), Ok(found));
+
+        let low = |free: &[_]| after(&left(0x1080, 0x1180), free).unwrap().low;
+        assert_eq!(low(&[0..4, 0x8d..0x100]), None);
+        assert_eq!(low(&[0..5, 9..12]), Some(1..5));
+
+        let why = |end, room_end| after(&left(end, room_end), &free).unwrap_err();
+        assert_eq!(why(0x107f, 0x117f), Error::NoRoomForNotes);
+        assert_eq!(why(0x1080, 0x117f), Error::NoPlace);
+        assert_eq!(after(&[(FREE, 0..0x8000)], &free), Err(Error::NoPlace));
+    }
+
+    #[test]
+    fn finds_what_two_lists_share() {
+        let shared = |some: &[Range<usize>], others: &[Range<usize>]| {
+            let found: std::vec::Vec<_> =
+                both(some.iter().cloned(), others.iter().cloned()).collect();
+            found
+        };
+        let some = [0..4, 4..8, 10..20];
+        let others = [2..5, 7..11, 12..13, 19..30];
+        let wanted = [2..4, 4..5, 7..8, 10..11, 12..13, 19..20];
+        assert_eq!(shared(&some, &others), wanted);
+        assert_eq!(shared(&others, &some), wanted);
+        assert_eq!(shared(&some, &[]), []);
     }
 
     #[test]

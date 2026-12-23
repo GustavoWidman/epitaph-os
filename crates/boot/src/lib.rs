@@ -63,6 +63,12 @@ pub const MEMORY_TYPE_INITRD: u32 = 0x8000_0003;
 /// What an interrupt controller may go on reading and writing, whichever
 /// kernel runs. The kernel finds it through the controller's registers.
 pub const MEMORY_TYPE_INTERRUPT_TABLES: u32 = 0x8000_0004;
+/// The page that leads to what the last kernel left of its programs. With it
+/// in the map, a usable range may still hold their memory.
+pub const MEMORY_TYPE_HANDOVER: u32 = 0x8000_0005;
+/// Where the last kernel had its notes on frames, and the next one puts its
+/// own. Only with [`MEMORY_TYPE_HANDOVER`].
+pub const MEMORY_TYPE_FRAME_NOTES: u32 = 0x8000_0006;
 
 /// Handoff from the loader to the kernel.
 ///
@@ -199,6 +205,8 @@ pub const fn memory_type_is_loaded(memory_type: u32) -> bool {
             | MEMORY_TYPE_BOOT_DATA
             | MEMORY_TYPE_INITRD
             | MEMORY_TYPE_INTERRUPT_TABLES
+            | MEMORY_TYPE_HANDOVER
+            | MEMORY_TYPE_FRAME_NOTES
     )
 }
 
