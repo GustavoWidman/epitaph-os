@@ -37,7 +37,10 @@ impl Reg {
 const COMMAND: Reg = pla(0xe813).byte();
 const OOB: Reg = pla(0xe84f).byte();
 const GATE: Reg = pla(0xe85a);
+const ADDRESS: Reg = pla(0xc000);
+const ADDRESS_REST: Reg = pla(0xc004);
 const RX_MODE: Reg = pla(0xc010);
+const CONFIG_LOCK: Reg = pla(0xe81c).byte();
 const USB_CTRL: Reg = usb(0xd406);
 const BMU: Reg = usb(0xd4b0);
 const PHY_WINDOW: Reg = pla(0xe86c);
@@ -215,6 +218,14 @@ impl<I: Io> Registers<I> {
             15,
             10 | u32::from(promiscuous) | (u32::from(all) << 2),
         )
+    }
+    /// Receives the frames to `mac`, in registers that are locked otherwise.
+    pub fn set_address(&mut self, mac: [u8; 6]) -> Option<()> {
+        let [a, b, c, d, e, f] = mac;
+        self.write(CONFIG_LOCK, 0xc0)?;
+        self.write(ADDRESS.dword(), u32::from_le_bytes([a, b, c, d]))?;
+        self.write(ADDRESS_REST, u16::from_le_bytes([e, f]).into())?;
+        self.write(CONFIG_LOCK, 0)
     }
     pub fn link(&mut self) -> Option<(u32, bool)> {
         let status = self.read(pla(0xe908))?;

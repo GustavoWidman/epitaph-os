@@ -84,6 +84,14 @@ fn start_and_link() {
         assert_eq!(s.get(1, 0xb5d4), if rev >= 0x7000 { 128 } else { 0 });
         assert_eq!(s.writes.contains(&(1, 0xe813, 16)), chip != Chip::TwoFive);
         assert_eq!(s.writes.contains(&(0, 0xd406, 8)), chip == Chip::TwoFive);
+        let writes = hw.0.writes.len();
+        hw.set_address([2, 0xde, 0xad, 0xbe, 0xef, 1]).unwrap();
+        let address: Vec<u8> = (0xc000..0xc006).map(|at| hw.0.get(1, at)).collect();
+        assert_eq!(address, [2, 0xde, 0xad, 0xbe, 0xef, 1]);
+        // Nothing beside it is written, between unlocking and locking.
+        let writes = &hw.0.writes[writes..];
+        assert_eq!(writes.len(), 8);
+        assert_eq!((writes[0], writes[7]), ((1, 0xe81c, 0xc0), (1, 0xe81c, 0)));
         hw.filter(true, false).unwrap();
         assert_eq!(hw.0.get(1, 0xc010), 15);
         assert_eq!(hw.0.get(1, 0xcd07), 255);
