@@ -113,6 +113,22 @@ pub(super) fn identity() -> errata::x86_64::Cpu {
     errata::x86_64::Cpu::new(words, __cpuid(1).eax)
 }
 
+/// Whether `rep movsb` copies to programs faster than a loop does on this CPU:
+/// one of Intel's that says it has a fast one (ERMS).
+///
+/// A Xeon 8370C and a 6975P-C read 4 to 64 KiB of a cached file 1.3 to 1.7
+/// times as fast with it. This does not ask whether they also start it fast
+/// (FSRM), as the second does not say so in a virtual machine. The vendor
+/// matters: an EPYC 9V74 and a 9V45 say both, and take up to a quarter longer
+/// to read a stream or what is not in the cache.
+pub(super) fn copies_faster_with_strings() -> bool {
+    /// "Enhanced `rep movsb`", in EBX of leaf 7.
+    const CPUID_ERMS: u32 = 1 << 9;
+    identity().vendor == errata::x86_64::Vendor::Intel
+        && __cpuid(0).eax >= 7
+        && __cpuid_count(7, 0).ebx & CPUID_ERMS != 0
+}
+
 /// The revision of the microcode of this CPU, which is Intel's.
 pub(super) fn microcode() -> u32 {
     const IA32_BIOS_SIGN_ID: u32 = 0x8b;

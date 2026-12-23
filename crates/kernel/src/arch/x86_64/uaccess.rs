@@ -5,10 +5,10 @@
 
 use core::{
     arch::asm,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use super::{control, user::TrapFrame};
+use super::{control, cpu, user::TrapFrame};
 use crate::{mm::USER_END, uaccess::Copied};
 
 const RFLAGS_AC: u64 = 1 << 18;
@@ -16,6 +16,14 @@ const RFLAGS_AC: u64 = 1 << 18;
 /// Whether this machine has SMAP, so the routines bracket their accesses.
 #[unsafe(no_mangle)]
 static X86_64_SMAP: AtomicBool = AtomicBool::new(false);
+
+/// Where `rep movsb` begins to win: it gains nothing at 512 bytes, and a tenth
+/// at 1 KiB.
+const LONG_COPY: usize = 512;
+
+/// The length from which a copy to a program takes `rep movsb`, if ever.
+#[unsafe(no_mangle)]
+static X86_64_STRING_COPY: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 #[cfg(not(test))]
 core::arch::global_asm!(
@@ -74,8 +82,24 @@ x86_64_user_copy:
     jnz 8b
     jmp x86_64_uaccess_done
 
-// x86_64_user_copy_bytes(dst, src, len) -> (left, fault): a byte at a
-// time, so a fault stops it at the first byte it cannot reach.
+// x86_64_user_copy_out(dst, src, len) -> (left, fault): x86_64_user_copy to
+// a program, but long copies go on below where that is faster. It is slower
+// where the target lies 1 to 255 bytes further into its page than the source,
+// as after a `malloc`, which starts large blocks 16 bytes into a page.
+    .global x86_64_user_copy_out
+x86_64_user_copy_out:
+    cmp rdx, [rip + X86_64_STRING_COPY]
+    jb x86_64_user_copy
+    mov eax, edi
+    sub eax, esi
+    and eax, 4095
+    dec eax                         // the same place becomes the furthest
+    cmp eax, 255
+    jb x86_64_user_copy
+
+// x86_64_user_copy_bytes(dst, src, len) -> (left, fault): with `rep movsb`,
+// so a fault stops it at the first byte it cannot reach, with rcx the bytes
+// that are left.
     .global x86_64_user_copy_bytes
 x86_64_user_copy_bytes:
     mov rcx, rdx
@@ -130,6 +154,7 @@ unsafe extern "C" {
     static x86_64_uaccess_end: u8;
     fn x86_64_uaccess_fault();
     fn x86_64_user_copy(dst: *mut u8, src: *const u8, len: usize) -> Copied;
+    fn x86_64_user_copy_out(dst: *mut u8, src: *const u8, len: usize) -> Copied;
     fn x86_64_user_copy_bytes(dst: *mut u8, src: *const u8, len: usize) -> Copied;
     fn x86_64_user_store_halves(dst: *mut u8, src: *const u8, count: usize, step: usize) -> Copied;
 }
@@ -139,6 +164,9 @@ unsafe extern "C" {
 pub(super) fn init_cpu() {
     if control::has_smap() {
         X86_64_SMAP.store(true, Ordering::Relaxed);
+    }
+    if cpu::copies_faster_with_strings() {
+        X86_64_STRING_COPY.store(LONG_COPY, Ordering::Relaxed);
     }
 }
 
@@ -177,6 +205,16 @@ pub fn limited(address: u64) -> u64 {
 /// side must lie below `USER_END`.
 pub unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> Copied {
     unsafe { x86_64_user_copy(dst, src, len) }
+}
+
+/// Copies like [`copy`] to user memory at `dst`, long ones the way that
+/// suits this CPU best.
+///
+/// # Safety
+///
+/// As for [`copy`].
+pub unsafe fn copy_out(dst: *mut u8, src: *const u8, len: usize) -> Copied {
+    unsafe { x86_64_user_copy_out(dst, src, len) }
 }
 
 /// Copies like [`copy`], a byte at a time.
