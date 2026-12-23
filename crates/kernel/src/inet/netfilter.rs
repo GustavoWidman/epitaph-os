@@ -63,7 +63,7 @@ use crate::{
         self,
         timer::{self, Expiry, TimerKey},
     },
-    sync::{self, Mutex, MutexGuard, Published},
+    sync::{Mutex, MutexGuard, Published},
     time,
 };
 
@@ -360,7 +360,6 @@ pub fn init() {
     lock::set_host(lock::Host {
         mask: || CurrentArch::cpu().disable_interrupts(),
         restore: |enabled| CurrentArch::cpu().restore_interrupts(enabled),
-        relax: sync::relax,
         cpu: || percpu::this().id,
         cpus: percpu::all().count(),
         now: || now().nanos(),

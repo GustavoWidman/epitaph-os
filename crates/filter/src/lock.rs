@@ -2,18 +2,16 @@
 //! add to, and the states of rules.
 //!
 //! A packet may arrive in an interrupt while the CPU it lands on holds one,
-//! so whoever takes one masks interrupts first. How that is done, and what
-//! a CPU does while it waits, the kernel says once with [`set_host`]; before
-//! that, and in the host's tests, a lock only spins.
+//! so whoever takes one masks interrupts first. The kernel says once how that
+//! is done, with [`set_host`]; before that, and in the host's tests, a lock
+//! leaves them alone.
 
 use alloc::boxed::Box;
 use core::ops::{Deref, DerefMut};
 
+use lock::{Mutex, MutexGuard};
 use net::Instant;
-use spin::{
-    mutex::{SpinMutex, SpinMutexGuard},
-    Once, RelaxStrategy,
-};
+use spin::Once;
 
 /// What the kernel does around a lock.
 #[derive(Clone, Copy)]
@@ -22,8 +20,6 @@ pub struct Host {
     pub mask: fn() -> bool,
     /// Puts them back as `mask` found them.
     pub restore: fn(bool),
-    /// What a CPU does between two tries.
-    pub relax: fn(),
     /// The CPU that this is, below `cpus`.
     pub cpu: fn() -> usize,
     pub cpus: usize,
@@ -71,22 +67,11 @@ impl<T> PerCpu<T> {
     }
 }
 
-struct Relax;
-
-impl RelaxStrategy for Relax {
-    fn relax() {
-        match HOST.get() {
-            Some(host) => (host.relax)(),
-            None => core::hint::spin_loop(),
-        }
-    }
-}
-
-pub struct Lock<T>(SpinMutex<T, Relax>);
+pub struct Lock<T>(Mutex<T>);
 
 impl<T> Lock<T> {
     pub const fn new(value: T) -> Lock<T> {
-        Lock(SpinMutex::new(value))
+        Lock(Mutex::new(value))
     }
 
     #[inline]
@@ -132,7 +117,7 @@ impl Drop for Masked {
 /// The value of a [`Lock`] while it is held. The lock is free again before
 /// interrupts are on, which the order of the fields sees to.
 pub struct Guard<'a, T> {
-    value: SpinMutexGuard<'a, T>,
+    value: MutexGuard<'a, T>,
     _masked: Masked,
 }
 
