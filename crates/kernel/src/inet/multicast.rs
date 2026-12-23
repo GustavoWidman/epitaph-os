@@ -6,7 +6,9 @@
 use abi::Errno;
 use alloc::{sync::Arc, vec::Vec};
 use core::{
+    iter,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    ops::Bound,
     sync::atomic::Ordering,
     time::Duration,
 };
@@ -26,6 +28,7 @@ use super::{kernel_instant, now, settings::Settings};
 use crate::{
     namespace::Net,
     netdev::{ethernet, Kind, LOOPBACK},
+    procfs::Key,
     random,
     sched::timer::{self, Expiry, TimerKey},
     sync::IrqSpinLock,
@@ -209,20 +212,16 @@ impl Memberships {
     }
 
     /// The groups of interface `index`, and how many sockets are in each.
-    pub fn list(&self, index: u32) -> Vec<(IpAddr, usize)> {
-        let mut all = Vec::new();
-        for six in [false, true] {
+    pub fn list(&self, index: u32) -> impl Iterator<Item = (IpAddr, usize)> + '_ {
+        let of = move |six| {
             let mut after = None;
-            loop {
+            iter::from_fn(move || {
                 let some = self.0.lock().held.list(index, six, after);
-                let Some((last, _)) = some.last() else {
-                    break;
-                };
-                after = Some(*last);
-                all.extend(some);
-            }
-        }
-        all
+                after = Some(some.last()?.0);
+                Some(some)
+            })
+        };
+        [false, true].into_iter().flat_map(of).flatten()
     }
 
     /// Whether interface `index` is in more than `most` groups.
@@ -230,9 +229,28 @@ impl Memberships {
         self.0.lock().held.exceeds(index, most)
     }
 
-    /// How many sockets exclude and how many include each source of `group`.
-    pub fn sources(&self, index: u32, group: IpAddr) -> Vec<(IpAddr, [usize; 2])> {
-        self.0.lock().held.sources((index, group))
+    /// Some sources of the groups of interface `index` in one family, from a
+    /// group and a source on: `most`, or fewer if there are no more. With each
+    /// comes how many sockets exclude and how many include it.
+    pub fn sources(
+        &self,
+        index: u32,
+        six: bool,
+        from: Bound<[IpAddr; 2]>,
+        most: usize,
+    ) -> Vec<([u128; 2], [usize; 2])> {
+        let mut all = Vec::new();
+        let mut next = Some(from);
+        while let Some(from) = next.filter(|_| all.len() < most) {
+            let left = most - all.len();
+            let (some, rest) = self.0.lock().held.sources(index, six, from, left);
+            all.extend(some.into_iter().map(|(at, counts)| {
+                let at = at.map(|addr| Key::halves(addr)[1]);
+                (at, counts)
+            }));
+            next = rest;
+        }
+        all
     }
 
     pub fn accepts(

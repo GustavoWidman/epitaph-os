@@ -160,21 +160,6 @@ impl Prefix {
             len: self.len,
         }
     }
-
-    /// The order Linux lists a table in: IPv4 by address, of one address
-    /// the longest prefix first, and IPv6 each prefix after those inside it.
-    fn listing(&self, other: &Prefix) -> Ordering {
-        if self.addr.is_ipv4() {
-            let key = |prefix: &Prefix| (prefix.addr, Reverse(prefix.len));
-            return key(self).cmp(&key(other));
-        }
-        match (self.contains(other.addr), other.contains(self.addr)) {
-            (true, true) => other.len.cmp(&self.len),
-            (true, false) => Ordering::Greater,
-            (false, true) => Ordering::Less,
-            (false, false) => self.addr.cmp(&other.addr),
-        }
-    }
 }
 
 /// One way a route leaves by.
@@ -483,6 +468,70 @@ impl Table {
             &self.v4
         }
     }
+
+    /// See [`Tables::each`].
+    fn each<'a>(
+        &'a self,
+        v6: bool,
+        after: Option<Spot>,
+        mut visit: impl FnMut(Spot, &'a Route) -> bool,
+    ) -> bool {
+        let after = after.map(|spot| (spot.dst.key(), spot.within));
+        let from = after.map_or(0, |(key, _)| if v6 { key.last() } else { key.bits });
+        let mut give = |key: Key, routes: &'a [Route]| {
+            let first = after.map_or(0, |(last, within)| match listing(key, last, v6) {
+                Ordering::Less => routes.len(),
+                Ordering::Equal => within + 1,
+                Ordering::Greater => 0,
+            });
+            let rest = routes.iter().enumerate().skip(first);
+            let spot = |within, dst| Spot { dst, within };
+            rest.map(|(at, route)| (spot(at, route.dst), route))
+                .all(|(spot, route)| visit(spot, route))
+        };
+        // The prefixes that others go before which are still to come.
+        let mut open: Vec<(Key, &[Route])> = Vec::new();
+        let goes_on = self.family(v6).walk(from, |key, routes| {
+            let is_open = |last: Key| {
+                if v6 {
+                    last.holds(key)
+                } else {
+                    last.bits == key.bits
+                }
+            };
+            while let Some((last, routes)) = open.pop_if(|(last, _)| !is_open(*last)) {
+                if !give(last, routes) {
+                    return false;
+                }
+            }
+            open.push((key, routes));
+            true
+        });
+        goes_on
+            && open
+                .into_iter()
+                .rev()
+                .all(|(key, routes)| give(key, routes))
+    }
+}
+
+/// The order Linux lists a table in: IPv4 by address, of one address the
+/// longest prefix first, and IPv6 each prefix after those inside it.
+fn listing(one: Key, other: Key, v6: bool) -> Ordering {
+    match (one.holds(other), other.holds(one)) {
+        (true, true) => Ordering::Equal,
+        (true, false) if v6 => Ordering::Greater,
+        (false, true) if v6 => Ordering::Less,
+        _ => (one.bits, Reverse(one.len)).cmp(&(other.bits, Reverse(other.len))),
+    }
+}
+
+/// A place in the list of a table's routes: the one of those to `dst` that
+/// `within` others come before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spot {
+    pub dst: Prefix,
+    pub within: usize,
 }
 
 /// Why a packet has no route.
@@ -627,15 +676,33 @@ impl Tables {
     pub fn list(&self, wanted: impl Fn(&Route) -> bool) -> Vec<&Route> {
         let mut all = Vec::new();
         for table in &self.tables {
-            for family in [&table.v4, &table.v6] {
-                let start = all.len();
-                family.walk(|list| all.extend(list.iter().filter(|r| wanted(r))));
-                // The sort is stable, so the routes of a prefix stay in
-                // their order.
-                all[start..].sort_by(|a: &&Route, b| a.dst.listing(&b.dst));
+            for v6 in [false, true] {
+                table.each(v6, None, |_, route| {
+                    all.extend(wanted(route).then_some(route));
+                    true
+                });
             }
         }
         all
+    }
+
+    /// The ids of the tables from `first` on, in their order.
+    pub fn ids(&self, first: u32) -> impl Iterator<Item = u32> + '_ {
+        let start = self.tables.partition_point(|table| table.id < first);
+        self.tables[start..].iter().map(|table| table.id)
+    }
+
+    /// Offers `visit` the routes of a family in table `id`, in the order
+    /// dumps list them, until it returns `false`: those behind `after`, or
+    /// all of them. Returns whether there are no more.
+    pub fn each<'a>(
+        &'a self,
+        id: u32,
+        v6: bool,
+        after: Option<Spot>,
+        visit: impl FnMut(Spot, &'a Route) -> bool,
+    ) -> bool {
+        (self.table(id)).is_none_or(|table| table.each(v6, after, visit))
     }
 
     /// Adds `route` as Linux's `fib_table_insert` does for IPv4 and
@@ -1025,6 +1092,57 @@ mod tests {
             .map(|r| r.dst.addr)
             .collect();
         assert_eq!(listed, [v6("fe80::"), v6("fec0::"), v6("::")]);
+    }
+
+    #[test]
+    fn a_list_goes_on_where_it_ended() {
+        let mut state = 1u32;
+        let mut random = || {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            state >> 16
+        };
+        for six in [false, true] {
+            let mut tables = Tables::new();
+            for metric in 0..600 {
+                // Few addresses, so that many prefixes are in others.
+                let most = if six { 128 } else { 32 };
+                let len = (random() % (most + 1)) as u8;
+                let word = 0x0a00_0000 | (random() & 3) << 22 | random() & 7;
+                let addr = match six {
+                    true => IpAddr::V6((u128::from(word) << 96 | u128::from(random() & 7)).into()),
+                    false => IpAddr::V4(word.into()),
+                };
+                let dst = Prefix::masked(addr, len).unwrap();
+                let _ = tables.insert(unicast(dst, None, 2, metric), Insert::ADD);
+            }
+            let all = all(&tables);
+            assert!(all.len() > 300);
+            let order = |one: &Route, other: &Route| listing(one.dst.key(), other.dst.key(), six);
+            assert!(all.is_sorted_by(|one, other| order(one, other) != Ordering::Greater));
+            // A prefix has several.
+            assert!(all.windows(2).any(|two| two[0].dst == two[1].dst));
+            for most in [1, 7, 1000] {
+                let (mut found, mut after) = (Vec::new(), None);
+                loop {
+                    let mut left = most;
+                    let is_all = tables.each(table::MAIN, six, after, |spot, route| {
+                        if left == 0 {
+                            return false;
+                        }
+                        left -= 1;
+                        after = Some(spot);
+                        found.push(route.clone());
+                        true
+                    });
+                    if is_all {
+                        break;
+                    }
+                }
+                assert_eq!(found, all);
+            }
+            assert_eq!(tables.ids(0).collect::<Vec<_>>(), [table::MAIN]);
+            assert_eq!(tables.ids(table::LOCAL).next(), None);
+        }
     }
 
     #[test]

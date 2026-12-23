@@ -23,6 +23,8 @@ pub struct Place {
     /// The entry that it starts from, or the section that this is in.
     pub at: u64,
     pub within: u64,
+    /// What tells entries of a section apart whose place in it does not.
+    pub key: [u128; 2],
     /// How many entries were numbered before it.
     pub count: u64,
 }

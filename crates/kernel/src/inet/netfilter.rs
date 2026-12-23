@@ -18,12 +18,13 @@ use core::{
 };
 
 use abi::Errno;
+use cred::UserNs;
 use filter::{
     conntrack::{
         settings::Setting,
         tuple::{self, Tuple},
         zone::Zone,
-        Event, Space,
+        Event, Space, PARTS,
     },
     context::{
         self, Context, Device, Hook, Id, Lookup, Meta, Origin, Query, Reject, Route as Answer,
@@ -54,7 +55,7 @@ use crate::{
     namespace::Net,
     netdev::{netlink, Config, Link, LOOPBACK},
     percpu,
-    procfs::Lines,
+    procfs::Piece,
     random,
     sched::{
         self,
@@ -298,8 +299,12 @@ pub fn original_destination(
 }
 
 /// `/proc/net/nf_conntrack`
-pub fn proc_connections(net: &Net, out: &mut Lines) {
-    net.netfilter.space.list(now(), out);
+pub fn proc_connections(net: &Net, _: &UserNs, piece: &mut Piece) {
+    let (space, now) = (&net.netfilter.space, now());
+    let list = |part, from| Ok(space.some(part, from, Piece::MOST));
+    piece.by_key((0..PARTS).enumerate(), list, |piece, _, _, conn| {
+        let _ = space.show(&conn, now, &mut piece.lines);
+    });
 }
 
 /// `/proc/sys/net/netfilter/nf_conntrack_count`

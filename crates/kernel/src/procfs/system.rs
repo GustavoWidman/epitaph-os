@@ -144,49 +144,47 @@ type NetFile = (&'static str, NetText);
 /// What a file of `/proc/<pid>/net` says.
 #[derive(Clone, Copy)]
 pub(super) enum NetText {
-    Plain(fn(&Net, &mut Lines)),
-    /// With the users that things belong to, as a user namespace names them:
-    /// that of who opened the file.
-    Named(fn(&Net, &UserNs, &mut Lines)),
-    /// The same of a table that can be long.
+    Short(fn(&Net, &mut Lines)),
+    /// A table that can be long. The users that things belong to go by the
+    /// names that a user namespace has for them: that of who opened the file.
     Long(fn(&Net, &UserNs, &mut Piece)),
 }
 
 /// The files of `/proc/<pid>/net`.
 pub(super) static NET: [NetFile; 33] = {
-    use NetText::{Long, Named, Plain};
+    use NetText::{Long, Short};
     [
-        ("anycast6", Plain(netdev::proc::anycast6)),
-        ("arp", Plain(netdev::proc::arp)),
-        ("dev", Plain(netdev::proc::dev)),
-        ("dev_mcast", Plain(netdev::proc::dev_mcast)),
-        ("fib_trie", Plain(netdev::proc::fib_trie)),
-        ("fib_triestat", Plain(netdev::proc::fib_triestat)),
+        ("anycast6", Long(netdev::proc::anycast6)),
+        ("arp", Long(netdev::proc::arp)),
+        ("dev", Long(netdev::proc::dev)),
+        ("dev_mcast", Long(netdev::proc::dev_mcast)),
+        ("fib_trie", Long(netdev::proc::fib_trie)),
+        ("fib_triestat", Long(netdev::proc::fib_triestat)),
         ("icmp", Long(inet::proc::icmp4)),
         ("icmp6", Long(inet::proc::icmp6)),
-        ("if_inet6", Plain(netdev::proc::if_inet6)),
-        ("igmp", Plain(netdev::proc::igmp)),
-        ("igmp6", Plain(netdev::proc::igmp6)),
-        ("ipv6_route", Plain(netdev::proc::ipv6_route)),
-        ("mcfilter", Plain(netdev::proc::mcfilter)),
-        ("mcfilter6", Plain(netdev::proc::mcfilter6)),
-        ("netlink", Plain(netdev::netlink::proc)),
-        ("netstat", Plain(inet::mib::netstat)),
-        ("nf_conntrack", Plain(netfilter::proc_connections)),
-        ("packet", Named(netdev::packet::proc)),
+        ("if_inet6", Long(netdev::proc::if_inet6)),
+        ("igmp", Long(netdev::proc::igmp)),
+        ("igmp6", Long(netdev::proc::igmp6)),
+        ("ipv6_route", Long(netdev::proc::ipv6_route)),
+        ("mcfilter", Long(netdev::proc::mcfilter)),
+        ("mcfilter6", Long(netdev::proc::mcfilter6)),
+        ("netlink", Long(netdev::netlink::proc)),
+        ("netstat", Short(inet::mib::netstat)),
+        ("nf_conntrack", Long(netfilter::proc_connections)),
+        ("packet", Long(netdev::packet::proc)),
         (
             "psched",
-            Plain(|_, out| out.push("000003e8 00000040 000f4240 3b9aca00\n")),
+            Short(|_, out| out.push("000003e8 00000040 000f4240 3b9aca00\n")),
         ),
         ("raw", Long(inet::proc::raw4)),
         ("raw6", Long(inet::proc::raw6)),
-        ("route", Plain(netdev::proc::route)),
-        ("rt_cache", Plain(netdev::proc::rt_cache)),
-        ("snmp", Plain(inet::mib::snmp)),
-        ("snmp6", Plain(inet::mib::snmp6)),
-        ("softnet_stat", Plain(netdev::proc::softnet)),
-        ("sockstat", Plain(inet::mib::sockstat)),
-        ("sockstat6", Plain(inet::mib::sockstat6)),
+        ("route", Long(netdev::proc::route)),
+        ("rt_cache", Short(netdev::proc::rt_cache)),
+        ("snmp", Short(inet::mib::snmp)),
+        ("snmp6", Short(inet::mib::snmp6)),
+        ("softnet_stat", Short(netdev::proc::softnet)),
+        ("sockstat", Short(inet::mib::sockstat)),
+        ("sockstat6", Short(inet::mib::sockstat6)),
         ("tcp", Long(inet::proc::tcp4)),
         ("tcp6", Long(inet::proc::tcp6)),
         ("udp", Long(inet::proc::udp4)),

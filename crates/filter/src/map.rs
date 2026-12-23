@@ -3,6 +3,7 @@
 //! may be several lookups.
 
 use alloc::{boxed::Box, vec::Vec};
+use core::ops::Bound;
 
 type Link<T> = Option<Box<Node<T>>>;
 
@@ -155,6 +156,55 @@ impl<T> Map<T> {
         true
     }
 
+    /// The values from `place` on, each with its place, in an order that is
+    /// the same however many others come and go: that of the hashes with
+    /// their bits reversed. A larger map splits each chain in two that are
+    /// next to each other in it.
+    pub fn from(&self, place: u64) -> impl Iterator<Item = (u64, &T)> {
+        let bits = self.chains.len().checked_ilog2().unwrap_or_default();
+        // A map with chains has eight at least.
+        let first = place.checked_shr(u64::BITS - bits).unwrap_or_default();
+        (first..self.chains.len() as u64).flat_map(move |at| {
+            let chain = at.reverse_bits() >> (u64::BITS - bits);
+            let nodes = core::iter::successors(self.chains[chain as usize].as_deref(), |node| {
+                node.next.as_deref()
+            });
+            let nodes = nodes.map(|node| (node.hash.reverse_bits(), &node.value));
+            let mut next = (place, 0);
+            core::iter::from_fn(move || {
+                let places = nodes.clone().enumerate();
+                let left = places.filter(|&(at, (place, _))| (place, at) >= next);
+                let (at, found) = left.min_by_key(|&(at, (place, _))| (place, at))?;
+                next = (found.0, at + 1);
+                Some(found)
+            })
+        })
+    }
+
+    /// What `pick` makes of the values from a place on, each with its place:
+    /// `most`, and then all others in the place of the last. If they are
+    /// fewer there are no more.
+    pub fn some<U>(
+        &self,
+        from: Bound<u64>,
+        most: usize,
+        pick: impl Fn(&T) -> Option<U>,
+    ) -> Vec<(u64, U)> {
+        let first = match from {
+            Bound::Unbounded => Some(0),
+            Bound::Included(place) => Some(place),
+            Bound::Excluded(place) => place.checked_add(1),
+        };
+        let mut some: Vec<(u64, U)> = Vec::new();
+        for (place, value) in first.into_iter().flat_map(|first| self.from(first)) {
+            if some.len() >= most && some.last().is_some_and(|&(last, _)| last != place) {
+                break;
+            }
+            some.extend(pick(value).map(|value| (place, value)));
+        }
+        some
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &T> {
         self.chains.iter().flat_map(|chain| {
             core::iter::successors(chain.as_deref(), |node| node.next.as_deref())
@@ -199,5 +249,46 @@ mod tests {
         assert_eq!(map.len(), 500);
         assert_eq!(map.iter().count(), 500);
         assert!(map.iter().all(|value| value % 2 == 0));
+    }
+
+    #[test]
+    fn a_walk_goes_on_while_others_come_and_go() {
+        let secret = Secret([3, 4]);
+        let hash = |value: u64| secret.hash(&[value]);
+        let mut map = Map::new();
+        assert_eq!(map.from(0).count(), 0);
+        // Some have the same hash.
+        let hash = |value: u64| hash(value / 2);
+        for value in 0..1000 {
+            map.insert(hash(value), value);
+        }
+        let (mut seen, mut place, mut more) = (Vec::<u64>::new(), 0, 1000);
+        loop {
+            let first = map.from(place).next();
+            let Some((at, value)) = first.map(|(at, &value)| (at, value)) else {
+                break;
+            };
+            let twins = map.from(at).take_while(|&(other, _)| other == at);
+            let twins: Vec<u64> = twins.map(|(_, &value)| value).collect();
+            assert!(twins.contains(&value) && twins.len() <= 2);
+            assert!(map.from(place).map(|(at, _)| at).is_sorted());
+            seen.extend(&twins);
+            // Those that were seen go, and the map gets larger and smaller.
+            for twin in twins {
+                map.remove(hash(twin), |&value| value == twin);
+            }
+            for _ in 0..if more < 4000 { 7 } else { 0 } {
+                map.insert(hash(more), more);
+                more += 1;
+            }
+            map.compact();
+            let Some(next) = at.checked_add(1) else {
+                break;
+            };
+            place = next;
+        }
+        for value in 0..1000 {
+            assert_eq!(seen.iter().filter(|&&one| one == value).count(), 1);
+        }
     }
 }

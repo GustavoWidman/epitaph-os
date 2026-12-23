@@ -46,7 +46,7 @@ use abi::{
     },
     Errno, Pod, SocketOption, Ucred,
 };
-use cred::{Capability, Cred};
+use cred::{Capability, Cred, UserNs};
 use net::{
     netlink::{flags, group, kind, messages, Message, Writer},
     Bytes,
@@ -64,7 +64,7 @@ use crate::{
     namespace::{Net, NetNs},
     poll::Head,
     process::{self, current},
-    procfs::Lines,
+    procfs::Piece,
     random,
     sync::IrqSpinLock,
     unix::Sender,
@@ -301,6 +301,29 @@ pub struct NetlinkSocket {
 /// of a protocol from binding one port.
 pub type Sockets = IrqSpinLock<Vec<Arc<NetlinkSocket>>>;
 
+/// Goes through the sockets of `net`, from that with the inode number `next`
+/// or the first after it, until `visit` is false for one, at which `next`
+/// stays. True at the end.
+fn visit(net: &Net, next: &mut u64, mut visit: impl FnMut(&Arc<NetlinkSocket>) -> bool) -> bool {
+    loop {
+        let some: Vec<_> = {
+            let sockets = net.netlink.lock();
+            let first = sockets.partition_point(|socket| socket.inode.ino < *next);
+            sockets[first..].iter().take(Piece::MOST).cloned().collect()
+        };
+        if some.is_empty() {
+            return true;
+        }
+        for socket in some {
+            *next = socket.inode.ino;
+            if !visit(&socket) {
+                return false;
+            }
+            *next += 1;
+        }
+    }
+}
+
 /// Announces `changes`, which made the `config` of `net`, to the sockets in
 /// their groups, and to the one that asked for them if it wants an echo.
 pub(super) fn announce<'a>(
@@ -406,7 +429,12 @@ impl NetlinkSocket {
             room: Head::new(),
             inode: socket_inode(c"NETLINK"),
         });
-        socket.net.netlink.lock().push(socket.clone());
+        {
+            let mut sockets = socket.net.netlink.lock();
+            let number = socket.inode.ino;
+            let at = sockets.partition_point(|other| other.inode.ino < number);
+            sockets.insert(at, socket.clone());
+        }
         if socket.protocol == Protocol::Uevent {
             uevent::listen(&socket);
         }
@@ -891,14 +919,20 @@ impl LinkSocket for NetlinkSocket {
 }
 
 /// `/proc/net/netlink`
-pub fn proc(net: &Net, out: &mut Lines) {
-    out.push(
-        "sk               Eth Pid        Groups   Rmem     Wmem     Dump  Locks    Drops    Inode\n",
-    );
-    for socket in net.netlink.lock().iter() {
+pub fn proc(net: &Net, _: &UserNs, piece: &mut Piece) {
+    if piece.is_first() {
+        piece.lines.push(
+            "sk               Eth Pid        Groups   Rmem     Wmem     Dump  Locks    Drops    Inode\n",
+        );
+    }
+    let mut next = piece.from();
+    visit(net, &mut next, |socket| {
+        if !piece.takes(socket.inode.ino) {
+            return false;
+        }
         let state = socket.state.lock();
         let _ = writeln!(
-            out,
+            piece.lines,
             "{:016} {:<3} {:<10} {:08x} {:<8} {:<8} {:<5} {:<8} {:<8} {:<8}",
             0,
             socket.protocol as u32,
@@ -911,7 +945,8 @@ pub fn proc(net: &Net, out: &mut Lines) {
             0,
             socket.inode.ino,
         );
-    }
+        true
+    });
 }
 
 impl FileOps for NetlinkSocket {

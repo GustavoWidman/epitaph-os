@@ -17,6 +17,7 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     net::IpAddr,
+    ops::Bound,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
@@ -36,7 +37,7 @@ use crate::{
     sync::IrqSpinLock,
 };
 
-const SHARDS: usize = 16;
+pub const SHARDS: usize = 16;
 /// The next hops each CPU keeps.
 const NEXT_HOPS: usize = 8;
 /// How long a CPU sends to a next hop before it asks its shard again.
@@ -387,6 +388,13 @@ pub fn entries(net: &Net) -> Vec<Neighbor> {
         .collect();
     all.sort_unstable_by_key(|neighbor| neighbor.key);
     all
+}
+
+/// Some of the neighbors of one shard of `net`: `most` at most, from one on.
+pub fn some(net: &Net, shard: usize, from: Bound<Key>, most: usize) -> Vec<(Key, Neighbor)> {
+    let shard = net.neighbors().shards[shard].lock();
+    let rest = shard.cache.from(from).take(most);
+    rest.map(|neighbor| (neighbor.key, neighbor)).collect()
 }
 
 /// The neighbors held in `net`, and the packets and bytes waiting for them.

@@ -45,7 +45,7 @@ use crate::{
     namespace::{Net, NetNs},
     poll::Head,
     process::cred,
-    procfs::Lines,
+    procfs::Piece,
     stamp::{self, Last},
     sync::{IrqSpinLock, Mutex, Published},
     uaccess,
@@ -134,6 +134,7 @@ impl Hook {
 /// The hook of every open socket of a network namespace.
 #[derive(Default)]
 pub struct Hooks {
+    /// By the inode numbers of the sockets.
     published: Published<Vec<Hook>>,
     /// How many of them are active.
     active: AtomicUsize,
@@ -401,12 +402,26 @@ pub struct Shown {
 
 /// The packet sockets of `net`.
 pub fn sockets(net: &Net) -> Vec<Shown> {
+    let mut all = Vec::new();
+    visit(net, &mut 0, |shown| {
+        all.push(shown);
+        true
+    });
+    all
+}
+
+/// Goes through the packet sockets of `net`, from that with the inode number
+/// `next` or the first after it, until `visit` is false for one, at which
+/// `next` stays. True at the end.
+fn visit(net: &Net, next: &mut u64, mut visit: impl FnMut(Shown) -> bool) -> bool {
     let Some(hooks) = net.packets.published.get() else {
-        return Vec::new();
+        return true;
     };
-    let shown = |hook: &Hook| {
+    let first = hooks.partition_point(|hook| hook.socket.inode.ino < *next);
+    for hook in &hooks[first..] {
+        *next = hook.socket.inode.ino;
         let state = hook.socket.state.lock();
-        Shown {
+        let shown = Shown {
             kind: hook.socket.kind(),
             protocol: hook.protocol,
             index: hook.ifindex,
@@ -416,17 +431,29 @@ pub fn sockets(net: &Net) -> Vec<Shown> {
             queued: state.bytes,
             buffers: (state.settings.receive_buffer, state.settings.send_buffer),
             drops: state.dropped,
+        };
+        drop(state);
+        if !visit(shown) {
+            return false;
         }
-    };
-    hooks.iter().map(shown).collect()
+        *next += 1;
+    }
+    true
 }
 
 /// `/proc/net/packet`
-pub fn proc(net: &Net, names: &UserNs, out: &mut Lines) {
-    out.push("sk       RefCnt Type Proto  Iface R Rmem   User   Inode\n");
-    for shown in sockets(net) {
+pub fn proc(net: &Net, names: &UserNs, piece: &mut Piece) {
+    if piece.is_first() {
+        let header = "sk       RefCnt Type Proto  Iface R Rmem   User   Inode\n";
+        piece.lines.push(header);
+    }
+    let mut next = piece.from();
+    visit(net, &mut next, |shown| {
+        if !piece.takes(shown.ino) {
+            return false;
+        }
         let _ = writeln!(
-            out,
+            piece.lines,
             "{:016} {:<6} {:<4} {:04x}   {:<5} {} {:<6} {:<6} {:<6}",
             0,
             3,
@@ -438,7 +465,8 @@ pub fn proc(net: &Net, names: &UserNs, out: &mut Lines) {
             names.shown_uid(shown.uid),
             shown.ino,
         );
-    }
+        true
+    });
 }
 
 impl PacketSocket {
@@ -469,7 +497,11 @@ impl PacketSocket {
             ignore_outgoing: false,
             filter: Filter::default(),
         };
-        socket.net.packets.change(|hooks| hooks.push(hook));
+        socket.net.packets.change(|hooks| {
+            let number = socket.inode.ino;
+            let at = hooks.partition_point(|other| other.socket.inode.ino < number);
+            hooks.insert(at, hook);
+        });
         Ok(socket)
     }
 

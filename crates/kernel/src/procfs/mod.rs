@@ -26,7 +26,7 @@ use self::system::NetText;
 use self::view::View;
 pub use self::{
     system::{RELEASE, VERSION},
-    text::{Lines, Piece},
+    text::{Key, Lines, Piece},
     view::check_options,
     watch::{mounts_changed, names_changed, swaps_changed},
 };
@@ -612,8 +612,7 @@ impl Node {
                 let net = pid::net(pid)?;
                 let mut lines = Lines::default();
                 match system::NET[index].1 {
-                    NetText::Plain(write) => write(&net, &mut lines),
-                    NetText::Named(write) => write(&net, &opener.cred.user_ns, &mut lines),
+                    NetText::Short(write) => write(&net, &mut lines),
                     NetText::Long(_) => return Err(Errno::EIO),
                 }
                 lines.into_bytes()

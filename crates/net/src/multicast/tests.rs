@@ -66,6 +66,38 @@ fn query(version: Version, group: IpAddr) -> Message {
 const EVERY: IpAddr = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
 
 #[test]
+fn sources_come_in_pieces() {
+    let mut held = Memberships::default();
+    let mut wanted = Vec::new();
+    // Most have none, and those that have some have more than a piece.
+    for at in 0..150 {
+        held.ask(1, group(at), Change::Join).unwrap();
+        for from in (0..5).filter(|_| at % 40 == 0) {
+            let block = Change::Source {
+                include: false,
+                add: true,
+                source: source(from),
+            };
+            held.ask(1, group(at), block).unwrap();
+            wanted.push([group(at).1, source(from)]);
+        }
+    }
+    let mut next = Some(Bound::Unbounded);
+    let mut all = Vec::new();
+    while let Some(first) = next {
+        let (some, then) = held.sources(LINK, true, first, 3);
+        assert!(some.len() <= 3);
+        all.extend(some.iter().map(|&(name, _)| name));
+        next = then;
+    }
+    assert_eq!(all, wanted);
+    let last = Bound::Excluded([group(40).1, source(2)]);
+    let (some, _) = held.sources(LINK, true, last, 3);
+    let some: Vec<_> = some.iter().map(|&(name, _)| name).collect();
+    assert_eq!(some[..2], wanted[8..10]);
+}
+
+#[test]
 fn groups_are_charged_to_the_socket() {
     let mut held = Memberships::default();
     let most = (1..).find(|&at| held.ask(1, group(at), Change::Join).is_err());

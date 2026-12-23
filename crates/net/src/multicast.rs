@@ -32,6 +32,10 @@ use crate::{
 /// An interface and a group.
 pub type Key = (u32, IpAddr);
 
+/// A group and one of its sources, and how many sockets exclude and how many
+/// include that.
+pub type Named = ([IpAddr; 2], [usize; 2]);
+
 /// The index of `lo`, where no router is.
 const LOOPBACK: u32 = 1;
 /// How many groups one call goes through.
@@ -533,12 +537,45 @@ impl Memberships {
         count(false).chain(count(true)).nth(most).is_some()
     }
 
-    /// How many sockets exclude and how many include each source of the group
-    /// of `key`.
-    pub fn sources(&self, key: Key) -> Vec<(IpAddr, [usize; 2])> {
-        let sources = self.groups.get(&key).map(|group| &group.sources);
-        let sources = sources.into_iter().flatten();
-        sources.map(|(source, counts)| (*source, *counts)).collect()
+    /// Some sources of the groups of interface `index` in one family, from a
+    /// group and a source on, `most` at most. With them comes where the next
+    /// ones start, unless there are no more.
+    pub fn sources(
+        &self,
+        index: u32,
+        six: bool,
+        first: Bound<[IpAddr; 2]>,
+        most: usize,
+    ) -> (Vec<Named>, Option<Bound<[IpAddr; 2]>>) {
+        let mut all = Vec::new();
+        let (start, end) = from(index, six, None);
+        let start = match first {
+            Bound::Unbounded => start,
+            Bound::Included([group, _]) | Bound::Excluded([group, _]) => {
+                Bound::Included((index, group))
+            }
+        };
+        let zero = match six {
+            true => Ipv6Addr::UNSPECIFIED.into(),
+            false => Ipv4Addr::UNSPECIFIED.into(),
+        };
+        for (at, (&(_, group), held)) in self.groups.range((start, end)).enumerate() {
+            if at == BATCH {
+                return (all, Some(Bound::Included([group, zero])));
+            }
+            let start = match first {
+                Bound::Included([first, source]) if first == group => Bound::Included(source),
+                Bound::Excluded([first, source]) if first == group => Bound::Excluded(source),
+                _ => Bound::Unbounded,
+            };
+            for (&source, &counts) in held.sources.range((start, Bound::Unbounded)) {
+                if all.len() == most {
+                    return (all, Some(Bound::Included([group, source])));
+                }
+                all.push(([group, source], counts));
+            }
+        }
+        (all, None)
     }
 
     /// Takes out what is to be told of the group of `key`.
