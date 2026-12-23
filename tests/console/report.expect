@@ -3,6 +3,7 @@
 # The shell between them says so and may still run on one of the CPUs.
 # `nanosleep` ends in the call of `sleep`, which the compiler may leave as the
 # one frame.
+# The same goes for `sleep_until_woken` and the `sleep_within` it calls.
 boot default
 kernel epitaph
 expect # $
@@ -12,6 +13,6 @@ report
 expect ^CPU \d+ in the kernel
 expect ^    kernel::sched::idle\b
 expect ^task \d+ pid 1 tid 1 "\w+" blocked on cpu \d+$
-expect ^    kernel::sched::sleep_until_woken at
+expect ^    kernel::sched::(sleep_until_woken|sleep_within) at
 expect ^task \d+ pid \d+ tid \d+ "sleep" blocked on cpu \d+$
 expect ^    kernel::syscall::time::(nano)?sleep at
