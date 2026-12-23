@@ -4,7 +4,7 @@
 use ext4::{Filesystem, Options};
 
 use super::churn::Rng;
-use super::{at, crashed, e2fsck_replay, fsck, Mem, Model, Node, Rig};
+use super::{at, crashed, e2fsck_replay, fsck, Event, Mem, Model, Node, Rig};
 
 /// Whether `seen` is `durable`, or `next` (a commit that may have made
 /// it), but for the contents of files either may hold: those a commit
@@ -49,16 +49,25 @@ pub fn cut_everywhere(base: &[u8], rig: &Rig, rng: &mut Rng, cuts: usize) {
     }
 }
 
-/// Cuts the power after event `upto` of the run `rig` recorded, from
-/// `base`, each write since the last flush kept or lost at random, and
+/// [`cut_run`] for the run that `rig` recorded.
+pub fn cut_at(base: &[u8], rig: &Rig, upto: usize, rng: &mut Rng) {
+    cut_run(base, (&rig.dev.events.borrow(), &rig.commits), upto, rng);
+}
+
+/// Cuts the power after event `upto` of a run with these events and commits,
+/// from `base`, each write since the last flush kept or lost at random, and
 /// checks that this writer's replay and e2fsck's both leave a clean
 /// filesystem holding a commit's tree: the last one durable by then, or
 /// the next.
-pub fn cut_at(base: &[u8], rig: &Rig, upto: usize, rng: &mut Rng) {
-    let events = rig.dev.events.borrow();
+pub fn cut_run(
+    base: &[u8],
+    (events, commits): (&[Event], &[(usize, Model)]),
+    upto: usize,
+    rng: &mut Rng,
+) {
     let keep_odds = rng.below(4);
-    let image = crashed(base, &events, upto, &mut || rng.below(4) < keep_odds);
-    let (durable, next) = window(&rig.commits, upto);
+    let image = crashed(base, events, upto, &mut || rng.below(4) < keep_odds);
+    let (durable, next) = window(commits, upto);
 
     // This writer's replay.
     let dev = Mem::new(image.clone());

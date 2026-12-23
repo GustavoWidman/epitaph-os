@@ -138,6 +138,44 @@ fn a_full_index_of_three_levels_takes_no_more() {
     }
 }
 
+/// Names of one hash are in more than one leaf, and the next one finds no room
+/// in the first of them, which then gets another leaf behind it.
+#[test]
+fn names_of_one_hash_fill_more_than_a_leaf() {
+    /// The names that [`name`] makes of the numbers in a row have the same
+    /// hash, with the seed of the image.
+    const SAME: [[u32; 4]; 3] = [
+        [5_065_827, 20_453_907, 27_899_623, 44_986_960],
+        [835_406, 2_695_592, 26_895_833, 46_154_011],
+        [21_180_989, 31_402_446, 40_060_069, 49_413_566],
+    ];
+    let image = Builder::new(Options {
+        block_size: 1024,
+        blocks: 8000,
+        inodes_per_group: 256,
+        ..Options::default()
+    });
+    let mut rig = Rig::mount(image.finish());
+    for others in 0..60 {
+        let dir = format!("dir-{others}");
+        let dir = rig.create(ROOT, dir.as_bytes(), NodeKind::Directory);
+        let dir = dir.unwrap();
+        let file = rig.create(dir, b"file", NodeKind::Regular).unwrap();
+        for i in 0..others {
+            rig.link(dir, &name(i), file).unwrap();
+        }
+        for at in 0..4 {
+            for same in SAME {
+                rig.link(dir, &name(same[at]), file).unwrap();
+                assert_found(&rig, dir);
+            }
+        }
+        rig.commit();
+    }
+    rig.check_live();
+    rig.finish();
+}
+
 /// Fills a directory with real names until its index is full.
 #[test]
 fn a_directory_filled_to_its_limit_keeps_every_name() {
