@@ -851,6 +851,11 @@ impl System for Machine {
                 memory: Some(5 << 20),
                 memory_peak: Some(6_500_000),
                 tasks: Some(3),
+                swap: Some(8192),
+                swap_peak: Some(12288),
+                available: Some(1 << 30),
+                oom_kills: Some(2),
+                managed_oom_kills: Some(0),
             },
             _ => Usage::default(),
         }
@@ -1393,6 +1398,67 @@ fn a_pattern_in_a_request_stands_for_the_units_that_are_listed() {
         panic!("no pattern");
     };
     assert_eq!(matching.expand(&world.manager), None);
+}
+
+#[test]
+fn what_is_not_counted_has_the_words_of_systemctl() {
+    let mut world = system();
+    let names = "IOAccounting,IPAccounting,IOReadBytes,IOWriteOperations,IPIngressBytes,\
+        IPEgressPackets,MemorySwapCurrent,MemorySwapPeak,MemoryZSwapCurrent,MemoryAvailable,\
+        OOMKills,ManagedOOMKills";
+    let shown = |world: &mut World, unit: &str| {
+        let out = ask(world, &format!("show {unit} -p {names}")).out;
+        let mut lines: Vec<String> = out.lines().map(str::to_string).collect();
+        lines.sort();
+        lines
+    };
+    let never = [
+        "IOAccounting=no",
+        "IOReadBytes=[not set]",
+        "IOWriteOperations=[not set]",
+        "IPAccounting=no",
+        "IPEgressPackets=[no data]",
+        "IPIngressBytes=[no data]",
+    ];
+    let mut measured = never.to_vec();
+    measured.extend([
+        "ManagedOOMKills=0",
+        "MemoryAvailable=1073741824",
+        "MemorySwapCurrent=8192",
+        "MemorySwapPeak=12288",
+        "MemoryZSwapCurrent=[not set]",
+        "OOMKills=2",
+    ]);
+    measured.sort();
+    assert_eq!(shown(&mut world, "web.service"), measured);
+    let mut unmeasured = never.to_vec();
+    unmeasured.extend([
+        "ManagedOOMKills=18446744073709551615",
+        "MemoryAvailable=[not set]",
+        "MemorySwapCurrent=[not set]",
+        "MemorySwapPeak=[not set]",
+        "MemoryZSwapCurrent=[not set]",
+        "OOMKills=18446744073709551615",
+    ]);
+    unmeasured.sort();
+    assert_eq!(shown(&mut world, "side.service"), unmeasured);
+
+    world.tree.unit(
+        "asks.service",
+        "[Service]\nExecStart=/daemon\nIOAccounting=yes\nIPAccounting=yes",
+    );
+    let asked = ask(
+        &mut world,
+        "show asks.service -p IOAccounting,IPAccounting,SettingsNotApplied",
+    )
+    .out;
+    for line in ["IOAccounting=no", "IPAccounting=no"] {
+        assert!(asked.contains(line), "{asked}");
+    }
+    assert!(
+        asked.contains("SettingsNotApplied=IOAccounting IPAccounting"),
+        "{asked}"
+    );
 }
 
 #[test]
