@@ -502,6 +502,19 @@ fn rights() {
     put_down(child);
 }
 
+/// The CPU of the poller of the ring that `pid` has, if it has one yet.
+fn polls_on(pid: Pid) -> Option<usize> {
+    let dir = format!("/proc/{pid}/fdinfo");
+    let mut files = must(fs::read_dir(&dir), &dir).flatten();
+    files.find_map(|file| {
+        let info = fs::read_to_string(file.path()).ok()?;
+        let cpu = info
+            .lines()
+            .find_map(|l| l.strip_prefix("SqThreadCpu:\t"))?;
+        cpu.parse().ok()
+    })
+}
+
 /// The threads that work for a ring are on the CPUs of the group.
 fn rings() {
     let group = Group::new("rings", "+cpuset");
@@ -522,6 +535,33 @@ fn rings() {
         0
     });
     expect(sys::wait(child), 0, "rings in a group");
+
+    // A poller notes its CPU each time it wakes, so this one sleeps at once.
+    group.set("cpuset.cpus", "0-1");
+    let child = spawn_in(&group, || {
+        end_with_parent();
+        let params = Params {
+            sq_thread_cpu: 1,
+            sq_thread_idle: 1,
+            ..Params::flags(setup::SQPOLL | setup::SQ_AFF)
+        };
+        let ring = must(Ring::create(8, params), "a poller that sleeps");
+        loop {
+            ring.push(Sqe::nop(0));
+            must(ring.enter(0, 0, enter::SQ_WAKEUP), "wake the poller");
+            ring.wait();
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+    until("the poller is on CPU 1", || polls_on(child) == Some(1));
+    for cpu in [0, 1] {
+        group.set("cpuset.cpus", cpu);
+        until(&format!("the poller moves to CPU {cpu}"), || {
+            polls_on(child) == Some(cpu)
+        });
+    }
+    group.set("cgroup.kill", 1);
+    sys::wait(child);
 
     // A poller that never sleeps and a thread that computes, both on a CPU
     // of their own, have to share one when the group has no other.
