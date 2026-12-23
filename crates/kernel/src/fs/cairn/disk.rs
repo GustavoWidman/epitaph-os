@@ -76,7 +76,7 @@ impl cairn::Block for Block {
 struct Write {
     number: u64,
     done: Arc<Completion>,
-    sectors: Range<u64>,
+    sectors: Vec<Range<u64>>,
     pages: Vec<Arc<Page>>,
 }
 
@@ -159,10 +159,12 @@ impl Writes {
     /// Waits until the disk has taken every write to one of `places`.
     fn wait_for_sectors(&self, places: &[Range<u64>]) -> Result<(), Errno> {
         let meets = |write: &&Write| {
-            let is_met = |place: &Range<u64>| {
-                write.sectors.start < place.end && place.start < write.sectors.end
-            };
-            places.iter().any(is_met)
+            let mut sectors = write.sectors.iter();
+            sectors.any(|sectors| {
+                let is_met =
+                    |place: &Range<u64>| sectors.start < place.end && place.start < sectors.end;
+                places.iter().any(is_met)
+            })
         };
         let theirs: Vec<Arc<Completion>> = {
             let under_way = self.under_way.lock();
@@ -324,7 +326,7 @@ impl Writes {
                 Err(_) => {
                     if !pages.is_empty() {
                         let part = core::mem::replace(&mut batch, Batch::new(&self.device));
-                        self.submit(part, start..at, core::mem::take(&mut pages));
+                        self.submit(part, Some(start..at), core::mem::take(&mut pages));
                         start = at;
                     }
                     self.page(&mut row, index, count)?
@@ -345,12 +347,17 @@ impl Writes {
             pages.push(page);
         }
         let end = sector + (len / SECTOR) as u64;
-        self.submit(batch, start..end, pages);
+        self.submit(batch, Some(start..end), pages);
         Ok(())
     }
 
     /// Sends `batch`, which writes `pages` to `sectors`, to the disk.
-    fn submit(&self, batch: Batch<'_>, sectors: Range<u64>, pages: Vec<Arc<Page>>) {
+    fn submit(
+        &self,
+        batch: Batch<'_>,
+        sectors: impl IntoIterator<Item = Range<u64>>,
+        pages: Vec<Arc<Page>>,
+    ) {
         let mut under_way = self.under_way.lock();
         let number = self.sent.fetch_add(1, Ordering::AcqRel) + 1;
         let bytes = pages.len() * PAGE_SIZE;
@@ -359,7 +366,7 @@ impl Writes {
         under_way.writes.push_back(Write {
             number,
             done: batch.completion(),
-            sectors,
+            sectors: sectors.into_iter().collect(),
             pages,
         });
         drop(under_way);
@@ -461,17 +468,24 @@ impl Device for Disk {
     }
 
     fn write_blocks(&mut self, block: u32, blocks: Vec<Block>) -> cairn::Result<()> {
+        self.write_each((block..).zip(blocks).collect())
+    }
+
+    fn write_each(&mut self, places: Vec<(u32, Block)>) -> cairn::Result<()> {
         self.before_write()?;
-        let first = u64::from(block) * SECTORS_PER_BLOCK;
         let mut batch = Batch::new(&self.0.device);
-        let mut at = first;
-        for block in &blocks {
-            let added = batch.page(Op::Write, at, &block.0, 0, PAGE_SIZE);
+        let mut sectors: Vec<Range<u64>> = Vec::new();
+        for (block, data) in &places {
+            let at = u64::from(*block) * SECTORS_PER_BLOCK;
+            let added = batch.page(Op::Write, at, &data.0, 0, PAGE_SIZE);
             added.map_err(|_| Error::Io)?;
-            at += SECTORS_PER_BLOCK;
+            match sectors.last_mut() {
+                Some(last) if last.end == at => last.end += SECTORS_PER_BLOCK,
+                _ => sectors.push(at..at + SECTORS_PER_BLOCK),
+            }
         }
-        let pages = blocks.into_iter().map(|block| block.0).collect();
-        self.0.submit(batch, first..at, pages);
+        let pages = places.into_iter().map(|(_, data)| data.0).collect();
+        self.0.submit(batch, sectors, pages);
         Ok(())
     }
 
