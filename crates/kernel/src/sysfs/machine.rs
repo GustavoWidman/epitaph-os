@@ -80,6 +80,8 @@ const BUILTINS: &[&str] = &[
     "ip_set_hash_netnet",
     "ip_set_hash_netport",
     "ip_set_list_set",
+    "ip_tunnel",
+    "ipip",
     "ipt_REJECT",
     "ipt_rpfilter",
     "ipv6",

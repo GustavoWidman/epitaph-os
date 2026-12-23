@@ -41,7 +41,7 @@ fn peer(attributes: &Attributes) -> Result<Option<NetNs>> {
     })
 }
 
-fn numbered(net: &Net, number: u32) -> Option<NetNs> {
+pub(super) fn numbered(net: &Net, number: u32) -> Option<NetNs> {
     let mut others = net.numbered().into_iter();
     others.find_map(|(n, other)| (n == number).then_some(other))
 }

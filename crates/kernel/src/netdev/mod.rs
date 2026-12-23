@@ -1,6 +1,7 @@
 //! Network interfaces: `lo`, an `eth` interface for each network card,
 //! pairs of `veth` ones, and those made of others or of nothing: `bridge`,
-//! `vlan`, `macvlan` and `dummy`, and the TUN and TAP devices of programs.
+//! `vlan`, `macvlan` and `dummy`, tunnels to other machines, and the TUN and
+//! TAP devices of programs.
 //!
 //! A [`Port`] holds what never changes about a link, its kind and device,
 //! and what the packet path counts on it, one set of counters per CPU. An
@@ -43,6 +44,7 @@ pub mod send_buffer;
 pub mod socket;
 pub(crate) mod transmit;
 pub mod tun;
+pub mod tunnel;
 pub mod veth;
 pub mod virtio_net;
 pub mod vlan;
@@ -358,6 +360,7 @@ pub enum What<'a> {
     Vlan(&'a vlan::Vlan),
     Macvlan(&'a macvlan::Macvlan),
     Tun(&'a tun::Tun),
+    Tunnel(&'a tunnel::Tunnel),
 }
 
 impl What<'_> {
@@ -371,6 +374,7 @@ impl What<'_> {
             What::Vlan(_) => "vlan",
             What::Macvlan(_) => "macvlan",
             What::Tun(_) => "tun",
+            What::Tunnel(tunnel) => tunnel.flavor.name(),
         })
     }
 }
@@ -550,6 +554,14 @@ impl Port {
         }
     }
 
+    /// The `ARPHRD_*` hardware type.
+    pub fn hardware_type(&self) -> u16 {
+        match self.what() {
+            What::Tunnel(tunnel) => tunnel.hardware_type(),
+            _ => self.kind.hardware_type(),
+        }
+    }
+
     /// The other end of a `veth`.
     pub fn peer(&self) -> Option<Arc<Port>> {
         self.device()?.peer()
@@ -557,6 +569,17 @@ impl Port {
 
     pub fn what(&self) -> What<'_> {
         self.device().map_or(What::Card, |device| device.what())
+    }
+
+    /// Where its interface is, unless it is gone.
+    pub fn place(&self) -> Option<Arc<Place>> {
+        self.place.get()
+    }
+
+    /// Whether its interface is number `index` of `net`.
+    pub fn is_at(&self, net: &Net, index: u32) -> bool {
+        let place = self.place.get();
+        place.is_some_and(|place| place.index == index && place.net == *net)
     }
 
     /// Borrows this port's link from a bridge's configuration snapshot.

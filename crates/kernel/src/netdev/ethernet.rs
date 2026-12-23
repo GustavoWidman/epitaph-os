@@ -119,6 +119,7 @@ pub fn receive_frame(port: &Port, frame: Frame) {
 /// `ours` says so, whatever address it has.
 pub fn arrive(port: &Port, mut frame: Frame, ours: bool) {
     port.count(Count::Received(port.length_of(&frame)));
+    frame.packet.nested = 0;
     frame.header.take_tag(&mut frame.packet);
     enter(port, frame, ours);
 }

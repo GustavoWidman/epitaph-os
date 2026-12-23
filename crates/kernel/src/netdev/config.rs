@@ -225,7 +225,10 @@ impl Link {
         let kind = match self.interface.kind {
             Kind::Loopback => flags::LOOPBACK,
             Kind::Ethernet => flags::BROADCAST | flags::MULTICAST,
-            Kind::Bare => flags::POINTOPOINT | flags::NOARP | flags::MULTICAST,
+            Kind::Bare => match self.interface.what() {
+                What::Tunnel(tunnel) => tunnel.flags(),
+                _ => flags::POINTOPOINT | flags::NOARP | flags::MULTICAST,
+            },
         };
         let running = if self.is_up() && self.interface.carrier() {
             flags::RUNNING | flags::LOWER_UP
@@ -244,7 +247,7 @@ impl Link {
         match self.interface.what() {
             _ if self.interface.kind == Kind::Loopback => UNKNOWN,
             _ if !self.is_up() || !self.interface.carrier() => DOWN,
-            What::Dummy | What::Tun(_) => UNKNOWN,
+            What::Dummy | What::Tun(_) | What::Tunnel(_) => UNKNOWN,
             _ => UP,
         }
     }
@@ -1350,7 +1353,11 @@ impl Draft {
             self.insert_address(address);
             return;
         }
-        self.add_link_local(link);
+        match interface.what() {
+            // Linux gives none to a tunnel for IPv4 only.
+            What::Tunnel(_) => {}
+            _ => self.add_link_local(link),
+        }
         let groups = IpAddr::V6(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0));
         let groups = Prefix::new(groups, 8).expect("a prefix");
         self.add_kernel_route(Route {

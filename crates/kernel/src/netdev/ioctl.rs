@@ -233,7 +233,7 @@ fn perform(net: &Net, cmd: u32, arg: u64, scope: Scope) -> Result<u64, Errno> {
         SIOCSIFHWADDR => {
             net.require(Capability::NetAdmin)?;
             let kind = u16::from_ne_bytes([value[0], value[1]]);
-            if kind != link.interface.kind.hardware_type() {
+            if kind != link.interface.hardware_type() {
                 return Err(Errno::EINVAL);
             }
             let mac = Mac::from_slice(&value[2..8]);
@@ -262,7 +262,7 @@ fn perform(net: &Net, cmd: u32, arg: u64, scope: Scope) -> Result<u64, Errno> {
         SIOCGIFMAP => value.fill(0),
         SIOCGIFHWADDR => {
             value.fill(0);
-            let kind = link.interface.kind.hardware_type();
+            let kind = link.interface.hardware_type();
             value[..2].copy_from_slice(&kind.to_ne_bytes());
             if link.interface.kind == Kind::Ethernet {
                 value[2..8].copy_from_slice(&link.interface.mac.0);

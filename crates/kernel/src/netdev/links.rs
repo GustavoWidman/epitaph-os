@@ -162,8 +162,9 @@ pub fn add_veth(
 
 /// Adds an interface that is no card, above the one it stands on, if it
 /// does: `ENODEV` if that is gone, `EEXIST` for a VLAN that has its
-/// interface there, `EBUSY` for a station on the port of a bridge, and
-/// `EMLINK` when too many would stand on each other.
+/// interface there or a tunnel with the ends of another, `EBUSY` for a station
+/// on the port of a bridge, and `EMLINK` when too many would stand on each
+/// other.
 pub fn add(
     net: &Net,
     port: &Arc<Port>,
@@ -205,7 +206,18 @@ pub fn add(
             _ => {}
         }
     }
-    let interface = attach(net, port, wanted, origin)?;
+    let tunnel = match port.what() {
+        What::Tunnel(tunnel) => Some(tunnel),
+        _ => None,
+    };
+    if let Some(tunnel) = tunnel {
+        tunnel.begin(port)?;
+    }
+    let interface = attach(net, port, wanted, origin).inspect_err(|_| {
+        if let Some(tunnel) = tunnel {
+            tunnel.end();
+        }
+    })?;
     for lower in &below {
         lower.change_above(|above| match port.what() {
             What::Macvlan(_) => above.macvlans.push(port.clone()),
@@ -414,6 +426,7 @@ fn dismantle(port: &Port, origin: Option<Origin>) -> Result<(), Errno> {
     match port.what() {
         What::Bridge(bridge) => bridge.end(),
         What::Tun(tun) => tun.end(),
+        What::Tunnel(tunnel) => tunnel.end(),
         What::Veth => {
             if let Some(peer) = port.peer() {
                 let _ = dismantle(&peer, None);
@@ -658,9 +671,14 @@ fn rest() {
 }
 
 /// Takes the interfaces out of `net`, whose last hold went: a card goes back
-/// to the first namespace, and the others are gone. It takes a hold to put one
-/// there, so none comes. In between others may run and change their interfaces.
+/// to the first namespace, and the others are gone, with the tunnels elsewhere
+/// whose outer packets were those of `net`. It takes a hold to put one there,
+/// so none comes. In between others may run and change their interfaces.
 pub fn end(net: &Net) {
+    for tunnel in net.inet.tunnels.all() {
+        let _ = take_apart(&tunnel, None);
+        rest();
+    }
     while let Some(link) = next_to_go(net) {
         let port = &link.interface.port;
         match port.what() {

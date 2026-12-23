@@ -1,6 +1,6 @@
 //! Frames on their way from one interface of this machine to the next: over
 //! the wire of a `veth`, up to who stands on an interface, down to what one
-//! stands on, and across a bridge.
+//! stands on, across a bridge, and into a tunnel and out of it.
 //!
 //! They go the way on the CPU's interrupt stack, where most frames come from:
 //! what a frame sets off at its socket, an answer among it, is more than a
@@ -10,6 +10,11 @@
 //! empties the queue, a hop at a time, so any number of interfaces may stand
 //! on each other.
 //!
+//! A tunnel makes many packets of one super-segment. So frames wait to enter
+//! one in queues of their own, while there are enough others to go on with:
+//! what is on its way arrives before more sets out, and the packets of a few
+//! streams do not fill the queue that all share.
+//!
 //! Interfaces may also form a loop, a bridge with both ends of a `veth` for
 //! one, in which a frame goes round for ever. After [`BUDGET`] hops a thread
 //! of the CPU goes on with the queue, and shares the CPU with others. Frames
@@ -18,7 +23,7 @@
 use alloc::{collections::VecDeque, sync::Arc};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use super::{above, ethernet, qdisc, Count, Frame, Port, What};
+use super::{above, ethernet, qdisc, tunnel, Count, Frame, Port, What};
 use crate::{
     irq, log,
     percpu::{self, CpuSet},
@@ -37,6 +42,9 @@ const BUDGET: usize = 300;
 /// How many frames of a queueing discipline leave it in one go.
 const DRAIN: usize = 8;
 
+/// With fewer frames than this on their way, the next one enters a tunnel.
+const FEW: usize = 64;
+
 enum Work {
     /// The interface receives the frame, which is for this machine, whatever
     /// its address, if `ours` says so.
@@ -45,6 +53,8 @@ enum Work {
     Out(Frame),
     /// The interface is a bridge, which sends the frame by its ports.
     Across(Frame),
+    /// The interface is a tunnel, and sends the frame in a packet.
+    Wrap(Frame),
     /// The interface sends what waits in its queueing discipline, for who set
     /// its `running`.
     Drain,
@@ -55,13 +65,54 @@ struct Hop {
     work: Work,
 }
 
+/// The hops that wait on a CPU, those of a connection in the order they came.
+struct Hops {
+    ready: VecDeque<Hop>,
+    /// Frames for tunnels, by how many they were in: the packets that one
+    /// tunnel made of a super-segment enter the next before it gets another.
+    wraps: [VecDeque<Hop>; tunnel::MOST_NESTED as usize],
+    /// How many of `ready` went before the first of `wraps`.
+    passed: usize,
+}
+
+impl Hops {
+    /// The queue for `work`.
+    fn queue(&mut self, work: &Work) -> &mut VecDeque<Hop> {
+        match work {
+            Work::Wrap(frame) => {
+                let most = self.wraps.len() - 1;
+                &mut self.wraps[usize::from(frame.packet.nested).min(most)]
+            }
+            _ => &mut self.ready,
+        }
+    }
+
+    /// The next hop. A frame that goes round for ever does not keep others
+    /// out of their tunnels: they wait for `limit` hops at most.
+    fn pop(&mut self, limit: usize) -> Option<Hop> {
+        if self.ready.len() < FEW || self.passed >= limit {
+            let mut wraps = self.wraps.iter_mut().rev();
+            if let Some(wrap) = wraps.find_map(VecDeque::pop_front) {
+                self.passed = 0;
+                return Some(wrap);
+            }
+        }
+        self.passed += 1;
+        self.ready.pop_front()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ready.is_empty() && self.wraps.iter().all(VecDeque::is_empty)
+    }
+}
+
 /// The frames on their way on one CPU, which alone touches them. The flags
 /// spare a frame that finds room the lock.
 pub(crate) struct Backlog {
     processed: AtomicU32,
     dropped: AtomicU32,
     squeezed: AtomicU32,
-    hops: IrqSpinLock<VecDeque<Hop>>,
+    hops: IrqSpinLock<Hops>,
     /// There are some in `hops`. It changes under the lock.
     waiting: AtomicBool,
     /// A hop is under way, and who began it empties `hops` after it. It is
@@ -80,7 +131,11 @@ impl Backlog {
             processed: AtomicU32::new(0),
             dropped: AtomicU32::new(0),
             squeezed: AtomicU32::new(0),
-            hops: IrqSpinLock::new(VecDeque::new()),
+            hops: IrqSpinLock::new(Hops {
+                ready: VecDeque::new(),
+                wraps: [const { VecDeque::new() }; tunnel::MOST_NESTED as usize],
+                passed: 0,
+            }),
             waiting: AtomicBool::new(false),
             emptied: AtomicBool::new(false),
             has_thread: AtomicBool::new(false),
@@ -103,6 +158,7 @@ impl Backlog {
         let queued = self
             .hops
             .lock()
+            .ready
             .iter()
             .filter(|hop| matches!(hop.work, Work::In { .. }))
             .count();
@@ -116,24 +172,27 @@ impl Backlog {
 
     fn push(&self, port: &Arc<Port>, work: Work) {
         let mut hops = self.hops.lock();
-        let full = hops.len() >= qdisc::BACKLOG.load(Ordering::Relaxed) as usize;
+        let queue = hops.queue(&work);
+        let full = queue.len() >= qdisc::BACKLOG.load(Ordering::Relaxed) as usize;
         match work {
             Work::In { .. } if full => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 return port.count(Count::ReceiveDropped);
             }
-            Work::Out(_) | Work::Across(_) if full => return port.count(Count::SendDropped),
+            Work::Out(_) | Work::Across(_) | Work::Wrap(_) if full => {
+                return port.count(Count::SendDropped)
+            }
             // There is one at most for each interface, which waits for it.
             _ => {}
         }
         let port = port.clone();
-        hops.push_back(Hop { port, work });
+        queue.push_back(Hop { port, work });
         self.waiting.store(true, Ordering::Relaxed);
     }
 
     fn pop(&self) -> Option<Hop> {
         let mut hops = self.hops.lock();
-        let hop = hops.pop_front();
+        let hop = hops.pop(qdisc::BACKLOG.load(Ordering::Relaxed) as usize);
         self.waiting.store(!hops.is_empty(), Ordering::Relaxed);
         hop
     }
@@ -177,6 +236,7 @@ impl Backlog {
                     bridge.send_own(frame);
                 }
             }
+            Work::Wrap(frame) => tunnel::send(port, frame),
             Work::Drain => {
                 let (sent, more) = qdisc::drain(port, DRAIN);
                 if more {
@@ -233,6 +293,11 @@ pub fn send(port: &Arc<Port>, frame: Frame) {
 /// Has the bridge whose interface `port` is send `frame` by its ports.
 pub(super) fn across(port: &Arc<Port>, frame: Frame) {
     take(port, Work::Across(frame));
+}
+
+/// Has the tunnel of `port` send `frame`.
+pub(super) fn wrap(port: &Arc<Port>, frame: Frame) {
+    take(port, Work::Wrap(frame));
 }
 
 /// Has `port` send what waits in its queueing discipline, for who set its

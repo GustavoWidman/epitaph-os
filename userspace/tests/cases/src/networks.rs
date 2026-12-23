@@ -494,11 +494,12 @@ impl Machine {
         expect(self.try_route(RTN_UNICAST, to, via, &[]), 0, "a route");
     }
 
-    /// Deletes the route to `to` in the main table.
+    /// Deletes the route to `to` in the main table, whoever made it.
     pub fn forget(&self, to: &str) -> i32 {
         let (address, length) = prefix(to);
         let (family, bytes) = octets(address);
         let mut body = rtmsg(family, length);
+        body[5] = 0;
         body[6] = RT_SCOPE_NOWHERE;
         body[7] = 0;
         self.ask(RTM_DELROUTE, 0, &body, &[(RTA_DST, &bytes)])

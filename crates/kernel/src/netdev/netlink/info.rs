@@ -4,6 +4,7 @@
 use alloc::{sync::Arc, vec::Vec};
 
 use abi::Errno;
+use cred::Capability;
 use net::{
     netlink::{
         ifla, ifla_br, ifla_brport, ifla_macvlan, ifla_tun, ifla_vlan, info, AttributeWriter,
@@ -16,19 +17,22 @@ use net::{
 use super::{
     link::{wanted, Wants},
     request::{refuse, Result},
+    tunnel,
 };
 use crate::{
     namespace::Net,
     netdev::{
+        self,
         above::bridge_of,
         bridge::{self, Bridge, Layout, Setting, PORT_SETTINGS, SETTINGS, SWITCHES},
         config::{Link, Origin},
         dummy, links,
         macvlan::{self, mode, Macvlan},
         tun::Tun,
+        tunnel::Flavor,
         veth,
         vlan::{self, Vlan},
-        Interface, Kind, Port, What, ETHERNET_MTU,
+        Interface, Kind, Port, What, ETHERNET_MTU, MIN_MTU,
     },
     process::cred,
 };
@@ -158,6 +162,32 @@ pub(super) fn create(
     }
 }
 
+/// Makes a tunnel in `place`, whose outer packets are those of `below`.
+pub(super) fn create_tunnel(
+    (below, place): (&Net, &Net),
+    body: &LinkBody,
+    attributes: &Attributes,
+    flavor: Flavor,
+    origin: Origin,
+) -> Result<Arc<Interface>> {
+    let linkinfo = attributes.nested(ifla::LINKINFO);
+    let data = linkinfo.and_then(|linkinfo| linkinfo.nested(info::DATA));
+    let settings = tunnel::settings(flavor, data.as_ref(), None)?;
+    let port = netdev::tunnel::port(below, flavor, settings);
+    let mtu = match port.what() {
+        What::Tunnel(tunnel) => tunnel.usual_mtu(),
+        _ => ETHERNET_MTU,
+    };
+    let usual = Wants {
+        name: flavor.pattern(),
+        mac: Mac::ZERO,
+        mtu,
+    };
+    let mut wanted = wanted(body, attributes, usual)?;
+    wanted.mtu = wanted.mtu.clamp(MIN_MTU, port.max_mtu);
+    Ok(links::add(place, &port, &wanted, Some(origin))?)
+}
+
 /// `struct ifla_vlan_flags`: the flags and which of them count.
 fn vlan_flags(data: &Attributes) -> Result<Option<(u32, u32)>> {
     if data.get(ifla_vlan::EGRESS_QOS).is_some() || data.get(ifla_vlan::INGRESS_QOS).is_some() {
@@ -204,6 +234,11 @@ pub(super) fn change(interface: &Interface, linkinfo: &Attributes) -> Result<()>
                 if let Some((flags, mask)) = vlan_flags(&data)? {
                     vlan.set_flags(flags, mask);
                 }
+            }
+            What::Tunnel(held) => {
+                held.net.require(Capability::NetAdmin)?;
+                let next = tunnel::settings(held.flavor, Some(&data), Some(&held.settings()))?;
+                tunnel::change_tunnel(interface, held, next)?;
             }
             What::Macvlan(macvlan) => {
                 let alone = |mode| mode == mode::PASSTHRU;
@@ -317,6 +352,7 @@ pub(super) fn describe(out: &mut AttributeWriter, interface: &Interface) {
             What::Vlan(vlan) => out.nested(info::DATA, |out| vlan_data(out, vlan)),
             What::Macvlan(macvlan) => out.nested(info::DATA, |out| macvlan_data(out, macvlan)),
             What::Tun(tun) => out.nested(info::DATA, |out| tun_data(out, tun)),
+            What::Tunnel(held) => out.nested(info::DATA, |out| tunnel::describe(out, held)),
             _ => {}
         }
         if let Some((bridge, _)) = &master {

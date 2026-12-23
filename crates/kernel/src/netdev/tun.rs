@@ -591,7 +591,7 @@ impl TunFile {
                 if port.is_up() {
                     return Err(Errno::EBUSY);
                 }
-                if arg != u64::from(port.kind.hardware_type()) {
+                if arg != u64::from(port.hardware_type()) {
                     return Err(Errno::EINVAL);
                 }
             }
@@ -639,7 +639,7 @@ impl TunFile {
                 uaccess::copy_from_user(arg, &mut request)?;
                 let value = &mut request[NAME_SIZE..];
                 value[..8].fill(0);
-                value[..2].copy_from_slice(&port.kind.hardware_type().to_ne_bytes());
+                value[..2].copy_from_slice(&port.hardware_type().to_ne_bytes());
                 if tun.tap {
                     value[2..8].copy_from_slice(&interface.mac.0);
                 }
@@ -649,7 +649,7 @@ impl TunFile {
                 let mut request = [0; IFREQ];
                 uaccess::copy_from_user(arg, &mut request)?;
                 let value = &request[NAME_SIZE..];
-                if value[..2] != port.kind.hardware_type().to_ne_bytes() {
+                if value[..2] != port.hardware_type().to_ne_bytes() {
                     return Err(Errno::EINVAL);
                 }
                 let mac = Mac::from_slice(&value[2..8]);
