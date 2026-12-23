@@ -2,10 +2,17 @@
 //! the timer interrupt of the CPU that armed it.
 
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use super::CpuSched;
 use crate::{irq, percpu, time::Instant};
+
+/// Longer than another CPU holds a scheduler, even one of a virtual machine
+/// whose host is busy.
+const FOREVER: Duration = Duration::from_secs(20);
 
 /// What runs when a timer is due. It runs in the timer interrupt, so it
 /// must not block.
@@ -77,14 +84,14 @@ impl Timers {
         self.near.partition_point(|(other, _)| *other > key)
     }
 
-    fn remove(&mut self, key: TimerKey) -> bool {
+    fn remove(&mut self, key: TimerKey) -> Option<Arc<dyn Expiry>> {
         let at = self.place(key);
         if self.near.get(at).is_none_or(|(other, _)| *other != key) {
-            return self.far.remove(&key).is_some();
+            return self.far.remove(&key);
         }
-        self.near.remove(at);
+        let (_, expiry) = self.near.remove(at);
         self.bring_near();
-        true
+        Some(expiry)
     }
 
     fn pop_due(&mut self, now: Instant) -> Option<Armed> {
@@ -106,8 +113,18 @@ impl Timers {
 
 /// Runs `expiry` at `deadline`, or at the next timer interrupt if that has
 /// passed.
+///
+/// It takes no lock but the scheduler's of this CPU, which nobody holds while
+/// it drops a packet or anything else that may arm a timer. So whoever does
+/// may hold any other.
 pub fn arm(deadline: Instant, expiry: Arc<dyn Expiry>) -> TimerKey {
-    let mut sched = percpu::this().sched.lock();
+    let sched = &percpu::this().sched;
+    let mut sched = match cfg!(debug_assertions) {
+        true => sched
+            .lock_within(FOREVER)
+            .expect("a timer armed by who holds the scheduler"),
+        false => sched.lock(),
+    };
     let key = sched.insert_timer(deadline, expiry);
     super::let_go(sched);
     key
@@ -140,7 +157,9 @@ impl CpuSched {
 /// Takes back a timer that has not run; reports whether it was armed.
 pub fn cancel(key: TimerKey) -> bool {
     let cpu = percpu::get(key.cpu).expect("a timer belongs to a CPU that is up");
-    cpu.sched.lock().timers.remove(key)
+    let removed = cpu.sched.lock().timers.remove(key);
+    // Dropped here, as what goes with the last reference may arm a timer.
+    removed.is_some()
 }
 
 /// Runs this CPU's timers that are due at `now`.
