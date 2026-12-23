@@ -44,8 +44,8 @@ const SOURCES: usize = 1 << 16;
 /// How many of them are looked at for each message, to forget some.
 const LOOKS: usize = 8;
 
-/// An address of IPv4 or a network of IPv6.
-type Source = (bool, u64);
+/// A network of machines, and in it an address of IPv4 or a network of IPv6.
+type Source = (u64, bool, u64);
 
 struct Saved {
     time: Duration,
@@ -53,7 +53,8 @@ struct Saved {
 }
 
 /// Holds each source to a rate. An IPv6 source is a network of 64 bits,
-/// which is what a customer gets.
+/// which is what a customer gets. One address may be a machine in each of
+/// several networks that know nothing of each other.
 #[derive(Default)]
 pub struct Limiter {
     sources: BTreeMap<Source, Saved>,
@@ -69,12 +70,12 @@ impl Limiter {
         }
     }
 
-    /// Whether `source` may have one more.
-    pub fn allow(&mut self, source: IpAddr, now: Instant) -> bool {
+    /// Whether `source` of `network` may have one more.
+    pub fn allow(&mut self, network: u64, source: IpAddr, now: Instant) -> bool {
         self.sweep(now, LOOKS);
         let source = match source {
-            IpAddr::V4(address) => (false, u64::from(address.to_bits())),
-            IpAddr::V6(address) => (true, (address.to_bits() >> 64) as u64),
+            IpAddr::V4(address) => (network, false, u64::from(address.to_bits())),
+            IpAddr::V6(address) => (network, true, (address.to_bits() >> 64) as u64),
         };
         let full = self.sources.len() >= SOURCES;
         let saved = match self.sources.get_mut(&source) {
@@ -143,23 +144,24 @@ mod tests {
         let mut limiter = Limiter::new();
         let one = "192.0.2.1".parse().unwrap();
         let other = "192.0.2.2".parse().unwrap();
-        assert!((0..5).all(|_| limiter.allow(one, at(100))));
-        assert!(!limiter.allow(one, at(100)));
-        assert!(limiter.allow(other, at(100)));
-        assert!(!limiter.allow(one, at(149)));
-        assert!(limiter.allow(one, at(150)));
-        assert!(!limiter.allow(one, at(199)));
-        assert!(limiter.allow(one, at(200)));
+        assert!((0..5).all(|_| limiter.allow(1, one, at(100))));
+        assert!(!limiter.allow(1, one, at(100)));
+        assert!(limiter.allow(1, other, at(100)));
+        assert!(limiter.allow(2, one, at(100)));
+        assert!(!limiter.allow(1, one, at(149)));
+        assert!(limiter.allow(1, one, at(150)));
+        assert!(!limiter.allow(1, one, at(199)));
+        assert!(limiter.allow(1, one, at(200)));
         // It saves up for no more than the burst.
-        assert!((0..5).all(|_| limiter.allow(one, at(900))));
-        assert!(!limiter.allow(one, at(900)));
+        assert!((0..5).all(|_| limiter.allow(1, one, at(900))));
+        assert!(!limiter.allow(1, one, at(900)));
     }
 
     #[test]
     fn a_network_of_ipv6_is_one_source() {
         let mut limiter = Limiter::new();
         let host = |n: u32| format!("2001:db8:0:{}::{n}", n / 100);
-        let mut allow = |n| limiter.allow(host(n).parse().unwrap(), at(5));
+        let mut allow = |n| limiter.allow(1, host(n).parse().unwrap(), at(5));
         assert!((0..5).all(&mut allow));
         assert!(!(5..99).any(&mut allow));
         assert!(allow(100));
@@ -169,10 +171,10 @@ mod tests {
     fn it_knows_so_many_sources_and_forgets_them() {
         let mut limiter = Limiter::new();
         let address = |n: usize| IpAddr::V4((n as u32).into());
-        assert!((0..SOURCES).all(|n| limiter.allow(address(n), at(1500))));
-        assert!(!limiter.allow(address(SOURCES), at(1500)));
-        assert!(limiter.allow(address(0), at(1500)));
-        assert!(limiter.allow(address(SOURCES), at(2500)));
+        assert!((0..SOURCES).all(|n| limiter.allow(1, address(n), at(1500))));
+        assert!(!limiter.allow(1, address(SOURCES), at(1500)));
+        assert!(limiter.allow(1, address(0), at(1500)));
+        assert!(limiter.allow(1, address(SOURCES), at(2500)));
         // Each message has it forget only a few.
         assert!(limiter.len() >= SOURCES - LOOKS);
         // The first round began with those.

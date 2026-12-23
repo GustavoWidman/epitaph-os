@@ -86,11 +86,12 @@ fn ipv4() {
             .map(|s| &s[..]),
     );
     peers.check('a', &alone);
-    peers.0.remove_all('a'.into());
+    let had = peers.0.of('a'.into(), 0).count();
+    assert_eq!(peers.0.remove_some('a'.into(), 100), had);
     peers.check('e', &alone);
     peers.check('c', &["192.168.4.20"]);
     for name in "bcdegh".chars() {
-        peers.0.remove_all(name.into());
+        peers.0.remove_some(name.into(), 100);
     }
     peers.check(None, &["192.168.4.4", "10.1.0.20", "1.2.3.4"]);
 }
@@ -187,7 +188,7 @@ fn a_copy_stays_as_it_was() {
     peers.insert('a', &["10.0.0.0/8"]);
     let before = peers.0.table().clone();
     peers.insert('b', &["10.0.0.0/8"]);
-    peers.0.remove_all('b'.into());
+    peers.0.remove_some('b'.into(), 1);
     let address = "10.1.1.1".parse().unwrap();
     assert_eq!(before.peer(address), Some(&'a'));
     assert_eq!(peers.0.table().peer(address), None);
@@ -223,7 +224,11 @@ fn agrees_with_a_list() {
         let id = random.below(12);
         match random.below(100) {
             0 => {
-                allowed.remove_all(id);
+                let had = list.values().filter(|owner| **owner == id).count();
+                let some = allowed.remove_some(id, had / 2);
+                assert_eq!(some, had / 2);
+                assert_eq!(allowed.of(id, 0).count(), had - some);
+                assert_eq!(allowed.remove_some(id, usize::MAX), had - some);
                 list.retain(|_, owner| *owner != id);
             }
             1..40 => {

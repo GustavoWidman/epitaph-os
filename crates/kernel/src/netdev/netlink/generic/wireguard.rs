@@ -1,6 +1,7 @@
 //! The `wireguard` family, with which `wg` and others set up WireGuard
 //! interfaces and read what they are like.
 
+use alloc::sync::Arc;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
 use abi::socket::{AF_INET, AF_INET6};
@@ -17,7 +18,8 @@ use crate::{
         netlink::request::{Answer, Asker, Dump, Result},
         wireguard::{
             self as devices,
-            settings::{Changing, Shown, ShownPeer},
+            peer::{Peer, Told},
+            settings::Held,
         },
         Interface,
     },
@@ -130,22 +132,26 @@ pub(super) fn request(net: &Net, asker: &Asker, message: &Message) -> Result<Ans
     let interface = named(net, &attributes)?;
     let device = devices::of(&interface.port).ok_or(Errno::EOPNOTSUPP)?;
     if !dump {
-        set(&mut device.change()?, &attributes)?;
+        let mut held = device.hold()?;
+        held.change();
+        set(&mut held, &attributes)?;
         return Ok(Answer::Done);
     }
-    let shown = device.shown()?;
     let header = Header {
         kind: ID,
         flags: nlm::MULTI,
         seq: message.header.seq,
         port: asker.port,
     };
-    let mut place = Some(Place::default());
+    let mut place = Some(Place {
+        changes: device.hold()?.changes(),
+        ..Place::default()
+    });
     Ok(Answer::Dump(Dump::streaming(
         header,
         move |_, writer, header| {
             if let Some(from) = place {
-                place = tell(writer, header, &interface, &shown, from);
+                place = tell(writer, header, &interface, from);
             }
             place.is_none()
         },
@@ -153,7 +159,7 @@ pub(super) fn request(net: &Net, asker: &Asker, message: &Message) -> Result<Ans
 }
 
 /// The interface that a request is about, which it names in one way.
-fn named(net: &Net, attributes: &Attributes) -> Result<alloc::sync::Arc<Interface>> {
+fn named(net: &Net, attributes: &Attributes) -> Result<Arc<Interface>> {
     let config = net.config();
     let index = attributes.u32(device::IFINDEX)?;
     let link = match (index, attributes.string(device::IFNAME)) {
@@ -164,27 +170,27 @@ fn named(net: &Net, attributes: &Attributes) -> Result<alloc::sync::Arc<Interfac
     Ok(link.ok_or(Errno::ENODEV)?.interface.clone())
 }
 
-fn set(changing: &mut Changing, attributes: &Attributes) -> Result<()> {
+fn set(held: &mut Held, attributes: &Attributes) -> Result<()> {
     let mark = attributes.u32(device::FWMARK)?;
     let port = attributes.u16(device::LISTEN_PORT)?;
     if mark.is_some() || port.is_some() {
-        changing.require_origin()?;
+        held.require_origin()?;
     }
     if let Some(mark) = mark {
-        changing.set_mark(mark);
+        held.set_mark(mark);
     }
     if let Some(port) = port {
-        changing.set_port(port)?;
+        held.set_port(port)?;
     }
     if attributes.u32(device::FLAGS)?.unwrap_or(0) & REPLACE_PEERS != 0 {
-        changing.remove_peers();
+        held.remove_peers();
     }
     if let Some(key) = secret(attributes, device::PRIVATE_KEY) {
-        changing.set_private(&key);
+        held.set_private(&key);
     }
     let peers = attributes.nested(device::PEERS);
     for peer in peers.iter().flat_map(|peers| peers.list()) {
-        set_peer(changing, &peer?)?;
+        set_peer(held, &peer?)?;
         sched::reschedule_if_needed();
     }
     Ok(())
@@ -212,7 +218,7 @@ fn secret(attributes: &Attributes, kind: u16) -> Option<Secret<KEY>> {
     Some(Secret::copy(key))
 }
 
-fn set_peer(changing: &mut Changing, attributes: &Attributes) -> Result<()> {
+fn set_peer(held: &mut Held, attributes: &Attributes) -> Result<()> {
     let key = attributes.array::<KEY>(peer::PUBLIC_KEY)?;
     let key = key.ok_or(Errno::EINVAL)?;
     let flags = attributes.u32(peer::FLAGS)?.unwrap_or(0);
@@ -220,41 +226,41 @@ fn set_peer(changing: &mut Changing, attributes: &Attributes) -> Result<()> {
     if version.is_some_and(|version| version != PROTOCOL) {
         return Err(Errno::EPFNOSUPPORT.into());
     }
-    let peer = match changing.peer(&key) {
+    let peer = match held.peer(&key) {
         Some(peer) => peer,
         None if flags & (REMOVE_ME | UPDATE_ONLY) != 0 => return Ok(()),
-        None => match changing.add(&key)? {
+        None => match held.add(&key)? {
             Some(peer) => peer,
             None => return Ok(()),
         },
     };
     if flags & REMOVE_ME != 0 {
-        changing.remove(&peer);
+        held.remove(&peer);
         return Ok(());
     }
     if let Some(key) = secret(attributes, peer::PRESHARED_KEY) {
-        changing.preshare(&peer, key);
+        held.preshare(&peer, key);
     }
     if let Some(endpoint) = attributes.get(peer::ENDPOINT).and_then(read_address) {
-        changing.set_endpoint(&peer, endpoint);
+        held.set_endpoint(&peer, endpoint);
     }
     if flags & REPLACE_ALLOWED != 0 {
-        changing.disallow(&peer, None);
+        held.disallow_all(&peer);
     }
     let allowed = attributes.nested(peer::ALLOWED);
     for item in allowed.iter().flat_map(|allowed| allowed.list()) {
         let item = item?;
         let prefix = prefix(&item)?.ok_or(Errno::EINVAL)?;
         match item.u32(allowed::FLAGS)?.unwrap_or(0) & REMOVE_ADDRESS {
-            0 => changing.allow(&peer, prefix),
-            _ => changing.disallow(&peer, Some(prefix)),
+            0 => held.allow(&peer, prefix)?,
+            _ => held.disallow(&peer, prefix),
         }
         sched::reschedule_if_needed();
     }
     if let Some(seconds) = attributes.u16(peer::KEEPALIVE_INTERVAL)? {
-        changing.set_interval(&peer, seconds);
+        held.set_interval(&peer, seconds);
     }
-    changing.send_staged(&peer);
+    held.send_staged(&peer);
     Ok(())
 }
 
@@ -317,13 +323,18 @@ fn put_address(out: &mut AttributeWriter, kind: u16, address: SocketAddr) {
     out.bytes(kind, &bytes[..len]);
 }
 
-/// How far a dump got: the peer that is next, or how many of its addresses
-/// were told with what else there is of it.
+/// How far a dump got.
 #[derive(Clone, Copy, Default)]
 struct Place {
+    /// The interface was told of.
     begun: bool,
-    peer: usize,
-    allowed: Option<usize>,
+    /// The id of the next peer.
+    peer: u64,
+    /// The place of the next of its addresses, if the last message told of
+    /// others, and of what else there is.
+    allowed: Option<u64>,
+    /// How often the settings had been changed.
+    changes: u32,
 }
 
 /// The bytes of an attribute of `len` bytes, or of one that holds such.
@@ -339,13 +350,13 @@ const OF_DEVICE: usize = attribute(2)
     + 2 * attribute(KEY)
     + attribute(0);
 
-fn size_of_peer(peer: &ShownPeer, continued: bool) -> usize {
+fn size_of_peer(told: &Told, continued: bool) -> usize {
     // Itself, the head of its addresses and its key.
     let least = 2 * attribute(0) + attribute(KEY);
     if continued {
         return least;
     }
-    let endpoint = peer.endpoint.map_or(0, |endpoint| match endpoint {
+    let endpoint = told.endpoint.map_or(0, |endpoint| match endpoint {
         SocketAddr::V4(_) => attribute(SOCKADDR_IN),
         SocketAddr::V6(_) => attribute(SOCKADDR_IN6),
     });
@@ -358,38 +369,45 @@ fn size_of_allowed(prefix: &Prefix) -> usize {
     attribute(attribute(1) + attribute(2) + attribute(address))
 }
 
-/// Writes one message with as much of `shown` from `from` on as fits, and
-/// says where the next one begins. A peer with many addresses goes on in the
-/// next, where only its key comes with them.
-fn tell(
-    writer: &mut Writer,
-    header: Header,
-    interface: &Interface,
-    shown: &Shown,
-    from: Place,
-) -> Option<Place> {
+/// Writes one message with as much of the interface from `from` on as fits,
+/// and says where the next one begins. A peer with many addresses goes on in
+/// the next, where only its key comes with them.
+///
+/// The settings are free between two messages. The first message after a
+/// change says that there was one, for the program to start again.
+fn tell(writer: &mut Writer, header: Header, interface: &Interface, from: Place) -> Option<Place> {
     let body = GenericBody {
         command: GET_DEVICE,
         version: VERSION,
     };
+    let held = devices::of(&interface.port)?.hold().ok()?;
+    let changes = held.changes();
+    if changes != from.changes {
+        writer.mark(nlm::DUMP_INTR);
+    }
     let mut room = writer.room().saturating_sub(HEADERS + OF_DEVICE);
-    let mut next = Some(from);
+    let mut next = None;
     writer.message(header, &body, |out| {
         if !from.begun {
-            tell_device(out, interface, shown);
+            tell_device(out, interface, &held);
         }
-        if shown.peers.is_empty() {
-            next = None;
+        if held.peers(from.peer).next().is_none() {
             return;
         }
         out.nested(device::PEERS | NESTED, |out| {
-            next = tell_peers(out, &mut room, shown, from);
+            next = tell_peers(out, &mut room, &held, from);
         });
     });
-    next
+    next.map(|(peer, allowed)| Place {
+        begun: true,
+        peer,
+        allowed,
+        changes,
+    })
 }
 
-fn tell_device(out: &mut AttributeWriter, interface: &Interface, shown: &Shown) {
+fn tell_device(out: &mut AttributeWriter, interface: &Interface, held: &Held) {
+    let shown = held.shown();
     out.u16(device::LISTEN_PORT, shown.port);
     out.u32(device::FWMARK, shown.mark);
     out.u32(device::IFINDEX, interface.index);
@@ -400,68 +418,66 @@ fn tell_device(out: &mut AttributeWriter, interface: &Interface, shown: &Shown) 
     }
 }
 
+/// Writes peers for as long as there is room. Returns the id of the one to go
+/// on with, and the place of its next address if others were told.
 fn tell_peers(
     out: &mut AttributeWriter,
     room: &mut usize,
-    shown: &Shown,
+    held: &Held,
     from: Place,
-) -> Option<Place> {
-    let mut told = from.allowed;
-    for (at, peer) in shown.peers.iter().enumerate().skip(from.peer) {
-        let here = |allowed| {
-            Some(Place {
-                begun: true,
-                peer: at,
-                allowed,
-            })
+) -> Option<(u64, Option<u64>)> {
+    for peer in held.peers(from.peer) {
+        let continued = from.allowed.filter(|_| peer.id == from.peer);
+        let told = peer.told();
+        let Some(mut left) = room.checked_sub(size_of_peer(&told, continued.is_some())) else {
+            return Some((peer.id, continued));
         };
-        let Some(mut left) = room.checked_sub(size_of_peer(peer, told.is_some())) else {
-            return here(told);
-        };
-        let rest = &peer.allowed[told.unwrap_or(0)..];
-        let fitting = rest.iter().take_while(|prefix| {
+        let start = continued.unwrap_or(0);
+        let mut fitting = 0;
+        let mut rest = held.allowed(peer, start);
+        let next = rest.find(|(_, prefix)| {
             let after = left.checked_sub(size_of_allowed(prefix));
             left = after.unwrap_or(left);
-            after.is_some()
+            fitting += usize::from(after.is_some());
+            after.is_none()
         });
-        let count = fitting.count();
         *room = left;
         out.nested(NESTED, |out| {
-            tell_peer(out, peer, told.is_some(), &rest[..count]);
+            out.bytes(peer::PUBLIC_KEY, &peer.key);
+            if continued.is_none() {
+                tell_peer(out, peer, &told);
+            }
+            if fitting != 0 {
+                out.nested(peer::ALLOWED | NESTED, |out| {
+                    for (_, prefix) in held.allowed(peer, start).take(fitting) {
+                        out.nested(NESTED, |out| tell_allowed(out, &prefix));
+                    }
+                });
+            }
         });
-        if count < rest.len() {
-            return here(Some(told.unwrap_or(0) + count));
+        if let Some((place, _)) = next {
+            return Some((peer.id, Some(place)));
         }
-        told = None;
     }
     None
 }
 
-fn tell_peer(out: &mut AttributeWriter, peer: &ShownPeer, continued: bool, allowed: &[Prefix]) {
-    out.bytes(peer::PUBLIC_KEY, &peer.key);
-    if !continued {
-        let last = peer.last_handshake;
-        let mut time = [0; 16];
-        time[..8].copy_from_slice(&last.as_secs().to_ne_bytes());
-        time[8..].copy_from_slice(&u64::from(last.subsec_nanos()).to_ne_bytes());
-        out.bytes(peer::PRESHARED_KEY, &peer.preshared[..]);
-        out.bytes(peer::LAST_HANDSHAKE, &time);
-        out.u16(peer::KEEPALIVE_INTERVAL, peer.interval);
-        out.bytes(peer::TX_BYTES, &peer.sent.to_ne_bytes());
-        out.bytes(peer::RX_BYTES, &peer.received.to_ne_bytes());
-        out.u32(peer::PROTOCOL_VERSION, PROTOCOL);
-        if let Some(endpoint) = peer.endpoint {
-            put_address(out, peer::ENDPOINT, endpoint);
-        }
+/// Writes what there is of `peer` besides its key and its addresses.
+fn tell_peer(out: &mut AttributeWriter, peer: &Peer, told: &Told) {
+    let last = told.last_handshake;
+    let mut time = [0; 16];
+    time[..8].copy_from_slice(&last.as_secs().to_ne_bytes());
+    time[8..].copy_from_slice(&u64::from(last.subsec_nanos()).to_ne_bytes());
+    let interval = told.interval.map_or(0, |interval| interval.as_secs());
+    out.bytes(peer::PRESHARED_KEY, &peer.preshared()[..]);
+    out.bytes(peer::LAST_HANDSHAKE, &time);
+    out.u16(peer::KEEPALIVE_INTERVAL, interval as u16);
+    out.bytes(peer::TX_BYTES, &told.sent.to_ne_bytes());
+    out.bytes(peer::RX_BYTES, &told.received.to_ne_bytes());
+    out.u32(peer::PROTOCOL_VERSION, PROTOCOL);
+    if let Some(endpoint) = told.endpoint {
+        put_address(out, peer::ENDPOINT, endpoint);
     }
-    if allowed.is_empty() {
-        return;
-    }
-    out.nested(peer::ALLOWED | NESTED, |out| {
-        for prefix in allowed {
-            out.nested(NESTED, |out| tell_allowed(out, prefix));
-        }
-    });
 }
 
 fn tell_allowed(out: &mut AttributeWriter, prefix: &Prefix) {

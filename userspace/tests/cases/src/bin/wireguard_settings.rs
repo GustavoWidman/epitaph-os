@@ -360,7 +360,7 @@ fn own_key(control: &Control) {
 }
 
 /// More allowed IPs than one message holds.
-fn a_long_dump(control: &Control) {
+fn a_long_dump(machine: &Machine, control: &Control) {
     const EACH: usize = 1500;
     let own = |n: usize| match n % 3 {
         0 => format!("fd09::{:x}/128", n + 1),
@@ -376,6 +376,26 @@ fn a_long_dump(control: &Control) {
     }
     let messages = control.messages("wg0").len();
     expect(messages > 1, true, "a dump in several messages");
+    // What was not told yet when something changed comes with a word of it,
+    // once.
+    let mark = 7u32.to_ne_bytes();
+    let changed = control.messages_around("wg0", || {
+        Control::new(machine).set("wg0", &[(device::FWMARK, &mark)]);
+    });
+    let flagged = |message: &&Message| message.flags & NLM_F_DUMP_INTR != 0;
+    expect(
+        changed.iter().filter(flagged).count(),
+        1,
+        "words of a change",
+    );
+    expect(flagged(&&changed[0]), false, "one before it");
+    control.set("wg0", &[(device::FWMARK, &[0; 4])]);
+    let again = control.messages("wg0");
+    expect(
+        again.iter().any(|m| flagged(&m)),
+        false,
+        "one without a change",
+    );
     let peers = control.get("wg0").peers;
     expect(peers.len(), 3, "the peers of a long dump");
     for (at, peer) in peers.iter().enumerate() {
@@ -425,6 +445,6 @@ fn main() {
     keys_are_not_quoted(&control);
     what_is_set_is_shown(&control);
     own_key(&control);
-    a_long_dump(&control);
+    a_long_dump(&machine, &control);
     ports(&machine, &control);
 }

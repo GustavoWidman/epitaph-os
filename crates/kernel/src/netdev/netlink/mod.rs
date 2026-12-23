@@ -9,8 +9,9 @@
 //! socket. A dump is written a buffer at a time as the program reads, so a
 //! long one costs the program's pace and no more. It keeps the place it got
 //! to and goes on from there in what is there by then; those of links,
-//! addresses and statistics say so if that changed meanwhile. Changes are
-//! announced to the sockets in their group whoever made them.
+//! addresses, statistics and the peers of a WireGuard interface say so if
+//! that changed meanwhile. Changes are announced to the sockets in their
+//! group whoever made them.
 //!
 //! What waits to be read stays within `SO_RCVBUF`: past that, messages are
 //! dropped and the next receive fails with `ENOBUFS`, as on Linux, so a

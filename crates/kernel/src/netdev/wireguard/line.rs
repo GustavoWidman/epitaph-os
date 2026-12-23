@@ -2,40 +2,20 @@
 //! the order they came.
 //!
 //! A peer has a [`Line`] for each direction. A packet gets a [`Slot`] at its
-//! end, and whichever worker is free does the work of a slot. What is done
-//! goes on from the front of the line only, so a packet waits for those
-//! before it. Whoever finishes a slot goes on with what is done at the front,
-//! unless somebody does already.
+//! end, and whichever worker is free does the work of the next one that
+//! nobody has begun with. What is done goes on from the front of the line
+//! only, so a packet waits for those before it. Whoever finishes a slot goes
+//! on with what is done at the front, unless somebody does already.
 
 use alloc::{collections::VecDeque, sync::Arc};
-use core::{
-    mem,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use core::mem;
 
-use spin::Once;
-
-use crate::{mm, sync::IrqSpinLock};
+use crate::sync::IrqSpinLock;
 
 /// The most slots of a line, Linux's `MAX_QUEUED_PACKETS`.
 const MOST: usize = 1024;
-/// The most memory that the packets of a line keep, and those of all lines,
-/// which are also held to a part of the machine's memory.
+/// The most memory that the packets of a line keep.
 const MOST_BYTES: usize = 4 << 20;
-const MOST_BYTES_OF_ALL: usize = 64 << 20;
-const SHARE_OF_ALL: usize = 16;
-
-/// What the packets of all lines keep.
-static BYTES: AtomicUsize = AtomicUsize::new(0);
-
-/// The most that the packets of all lines may keep on this machine.
-fn most_bytes_of_all() -> usize {
-    static MOST: Once<usize> = Once::new();
-    *MOST.call_once(|| {
-        let memory = mm::stats().total_bytes as usize;
-        MOST_BYTES_OF_ALL.min(memory / SHARE_OF_ALL)
-    })
-}
 
 enum Stage<I, O> {
     Waiting(I),
@@ -51,14 +31,8 @@ pub struct Slot<I, O> {
 }
 
 impl<I, O> Slot<I, O> {
-    /// What there is to do, for the first to ask. The peer may be gone, and
-    /// then there is nothing.
-    pub fn take(&self) -> Option<I> {
-        let mut stage = self.stage.lock();
-        if !matches!(*stage, Stage::Waiting(_)) {
-            return None;
-        }
-        match mem::replace(&mut *stage, Stage::Taken) {
+    fn begin(&self) -> Option<I> {
+        match mem::replace(&mut *self.stage.lock(), Stage::Taken) {
             Stage::Waiting(input) => Some(input),
             _ => None,
         }
@@ -76,14 +50,10 @@ impl<I, O> Slot<I, O> {
     }
 }
 
-impl<I, O> Drop for Slot<I, O> {
-    fn drop(&mut self) {
-        BYTES.fetch_sub(self.bytes, Ordering::Relaxed);
-    }
-}
-
 pub struct Line<I, O> {
     slots: VecDeque<Arc<Slot<I, O>>>,
+    /// How many of them, from the front, a worker began with.
+    begun: usize,
     bytes: usize,
     /// Somebody goes on with what is done at the front, or a worker is about
     /// to.
@@ -94,6 +64,7 @@ impl<I, O> Default for Line<I, O> {
     fn default() -> Self {
         Line {
             slots: VecDeque::new(),
+            begun: 0,
             bytes: 0,
             drained: false,
         }
@@ -101,25 +72,32 @@ impl<I, O> Default for Line<I, O> {
 }
 
 impl<I, O> Line<I, O> {
-    /// Whether one more packet may join. The first always may, so that no
-    /// line waits for another to move.
+    /// Whether one more packet may join.
     pub fn has_room(&self) -> bool {
-        self.slots.is_empty()
-            || self.slots.len() < MOST
-                && self.bytes < MOST_BYTES
-                && BYTES.load(Ordering::Relaxed) < most_bytes_of_all()
+        self.slots.len() < MOST && self.bytes < MOST_BYTES
     }
 
     /// Puts `input`, which keeps `bytes`, at the end.
-    pub fn push(&mut self, input: I, bytes: usize) -> Arc<Slot<I, O>> {
-        BYTES.fetch_add(bytes, Ordering::Relaxed);
+    pub fn push(&mut self, input: I, bytes: usize) {
         self.bytes += bytes;
-        let slot = Arc::new(Slot {
+        self.slots.push_back(Arc::new(Slot {
             stage: IrqSpinLock::new(Stage::Waiting(input)),
             bytes,
-        });
-        self.slots.push_back(slot.clone());
-        slot
+        }));
+    }
+
+    /// Whether there is a packet that nobody has begun with.
+    pub fn waits(&self) -> bool {
+        self.begun < self.slots.len()
+    }
+
+    /// Takes the next one of those, and the slot to put it into when it is
+    /// done.
+    pub fn begin(&mut self) -> Option<(Arc<Slot<I, O>>, I)> {
+        let slot = self.slots.get(self.begun)?.clone();
+        self.begun += 1;
+        let input = slot.begin()?;
+        Some((slot, input))
     }
 
     /// Whether the caller is the one to go on with the front, until
@@ -134,6 +112,7 @@ impl<I, O> Line<I, O> {
         match done {
             Some(_) => {
                 let slot = self.slots.pop_front();
+                self.begun -= 1;
                 self.bytes -= slot.map_or(0, |slot| slot.bytes);
             }
             None => self.drained = false,
@@ -141,9 +120,10 @@ impl<I, O> Line<I, O> {
         done
     }
 
-    /// Empties the line. The caller takes from the slots what no worker has
-    /// begun with, when it has let go of the peer.
+    /// Empties the line. The caller drops what was in it when it has let go of
+    /// the peer.
     pub fn clear(&mut self) -> VecDeque<Arc<Slot<I, O>>> {
+        self.begun = 0;
         self.bytes = 0;
         mem::take(&mut self.slots)
     }

@@ -792,7 +792,7 @@ fn failed_change_of_tunnel() -> TestResult {
         name: b"tunnel%d",
         ..links::Wanted::default()
     };
-    let port = wireguard::port(&net);
+    let port = wireguard::port(&net).map_err(|_| "no memory for it")?;
     let tunnel = wireguard::of(&port).ok_or("it is no tunnel")?;
     let interface = links::add(&net, &port, &wanted, None).map_err(|_| "no interface")?;
     let turn = |flags, end: Result<(), Errno>| {

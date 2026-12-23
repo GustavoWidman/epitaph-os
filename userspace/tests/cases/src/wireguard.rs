@@ -297,13 +297,29 @@ impl Control {
         self.peer(name, key, &[(peer::FLAGS, &peer::REMOVE_ME.to_ne_bytes())]);
     }
 
-    /// The messages that a dump of interface `name` consists of.
-    pub fn messages(&self, name: &str) -> Vec<Message> {
+    fn dump_of(&self, name: &str) -> (Request, u32) {
         let seq = self.next();
         let name = [name.as_bytes(), &[0]].concat();
         let request = Request::new(self.family, NLM_F_DUMP, seq, &generic(GET_DEVICE));
-        let request = request.attr(device::IFNAME, &name);
+        (request.attr(device::IFNAME, &name), seq)
+    }
+
+    /// The messages that a dump of interface `name` consists of.
+    pub fn messages(&self, name: &str) -> Vec<Message> {
+        let (request, seq) = self.dump_of(name);
         dump(&self.fd, request, self.family, seq)
+    }
+
+    /// The same, with something that happens after the first of them came.
+    pub fn messages_around(&self, name: &str, change: impl FnOnce()) -> Vec<Message> {
+        let (request, _) = self.dump_of(name);
+        request.send(&self.fd);
+        let mut messages = receive(&self.fd);
+        change();
+        while messages.last().is_none_or(|last| last.kind != NLMSG_DONE) {
+            messages.extend(receive(&self.fd));
+        }
+        messages
     }
 
     /// What interface `name` is like, put together as `wg` does it.
