@@ -69,7 +69,13 @@ impl<T> Line<T> {
         self.next += 1;
         match self.is_full() {
             true => drop(self.far.get_or_insert_default().insert(place, member)),
-            false => self.members.push_back((place, Some(member))),
+            false => {
+                // Most lines never have more than one.
+                if self.members.capacity() == 0 {
+                    self.members.reserve_exact(1);
+                }
+                self.members.push_back((place, Some(member)));
+            }
         }
         place
     }
