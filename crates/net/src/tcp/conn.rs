@@ -1063,6 +1063,8 @@ impl Connection {
     /// Processes one segment for this connection.
     pub fn input(&mut self, now: Instant, segment: &Segment, out: &mut impl Output) -> Events {
         self.stats.segs_in += 1;
+        // Those that came before count too.
+        self.stats.data_segs_in += u32::from(!segment.payload.is_empty());
         let events = match self.state {
             State::Closed => Events::NONE,
             State::SynSent => self.input_syn_sent(now, segment, out),
@@ -1642,7 +1644,6 @@ impl Connection {
             }
             let length = payload.len();
             self.is_seen = false;
-            self.stats.data_segs_in += 1;
             self.stats.last_data_received = now;
             let is_end = length < self.rcv_mss as usize || segment.has(Flags::PSH);
             self.rcv_mss = self.rcv_mss.max(length.min(self.adv_mss as usize) as u32);
@@ -2295,6 +2296,19 @@ mod tests {
         tx.output(Instant(0), &mut sent);
         assert_eq!(sent.len(), count);
         sent.into_iter().map(segment).collect()
+    }
+
+    #[test]
+    fn a_segment_that_came_before_is_counted() {
+        let (mut tx, mut rx) = connected(Config::default());
+        let sent = stream(&mut tx, 3);
+        // One that waits for another, one that came, and one that was read.
+        for index in [1, 1, 0, 2, 0] {
+            rx.input(Instant(0), &sent[index], &mut Vec::new());
+        }
+        let info = rx.info(Instant(0));
+        assert_eq!(info.bytes_received as usize, 3 * tx.mss());
+        assert_eq!(info.data_segs_in, 5);
     }
 
     fn stamp(segment: &mut Segment, value: u32) {
