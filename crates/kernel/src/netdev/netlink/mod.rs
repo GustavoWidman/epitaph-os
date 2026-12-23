@@ -40,6 +40,8 @@ mod traffic;
 mod tunnel;
 pub mod uevent;
 
+pub use tunnel::{change_tunnel, tunnel_settings};
+
 use alloc::{collections::VecDeque, format, sync::Arc, vec::Vec};
 use core::fmt::Write;
 

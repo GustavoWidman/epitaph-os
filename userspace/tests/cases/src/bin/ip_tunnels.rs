@@ -4,7 +4,7 @@
 
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::thread;
 use std::time::Duration;
 
@@ -15,6 +15,7 @@ use cases::net::*;
 use cases::netlink::*;
 use cases::networks::*;
 use cases::packet::{self, ETH_P_IP, ETH_P_IPV6, QUIET_MS, WAIT_MS};
+use cases::raw::{call, Sys};
 use cases::tunnel::{carries, checksum, datagram};
 use cases::turns::is_epitaph;
 
@@ -1070,6 +1071,69 @@ fn over_v6() {
     is_told(six);
 }
 
+const SIOCGETTUNNEL: u64 = 0x89f0;
+const SIOCADDTUNNEL: u64 = 0x89f1;
+const SIOCDELTUNNEL: u64 = 0x89f2;
+const SIOCCHGTUNNEL: u64 = 0x89f3;
+
+/// A `struct ip_tunnel_parm` with the TTL `ttl`.
+fn parm(name: &str, protocol: u8, local: Ipv4Addr, remote: Ipv4Addr, ttl: u8) -> Vec<u8> {
+    let mut parm = vec![0; 32];
+    parm[..name.len()].copy_from_slice(name.as_bytes());
+    parm.extend([0x45, 0, 0, 0, 0, 0, 0, 0, ttl, protocol, 0, 0]);
+    parm.extend(local.octets());
+    parm.extend(remote.octets());
+    parm
+}
+
+/// The calls that `ip tunnel` makes.
+fn calls() {
+    let machine = Machine::new();
+    let made = try_tunnel(&machine, "t", LEFT, RIGHT, &[]);
+    expect(made, 0, "a tunnel");
+    let socket = must(machine.on(|| UdpSocket::bind("0.0.0.0:0")), "a socket");
+    let ask = |what: u64, name: &str, parm: &mut Vec<u8>| {
+        let mut request = [0u8; 40];
+        request[..name.len()].copy_from_slice(name.as_bytes());
+        request[16..24].copy_from_slice(&(parm.as_mut_ptr() as u64).to_ne_bytes());
+        let arguments = [socket.as_raw_fd() as u64, what, request.as_ptr() as u64];
+        call(Sys::ioctl, arguments).map(|_| ())
+    };
+    let mut told = vec![0; 52];
+    must(ask(SIOCGETTUNNEL, "t", &mut told), "SIOCGETTUNNEL");
+    let mut expected = parm("t", IPIP, LEFT, RIGHT, 0);
+    // Nobody cuts what it sends.
+    expected[38] = 0x40;
+    expect(&told, &expected, "what the tunnel is");
+
+    // One of a kind makes others.
+    let there = Ipv4Addr::new(10, 0, 3, 1);
+    let mut other = parm("u", IPIP, LEFT, there, 9);
+    must(ask(SIOCADDTUNNEL, "t", &mut other), "SIOCADDTUNNEL");
+    expect(
+        set(&machine, "u", REMOTE),
+        there.octets().to_vec(),
+        "its end",
+    );
+    expect(set(&machine, "u", TTL), vec![9], "its TTL");
+    let wrong = ask(SIOCADDTUNNEL, "t", &mut parm("v", 17, RIGHT, LEFT, 0));
+    expect(wrong, Err(EINVAL), "a tunnel for UDP");
+    let mut next = parm("u", IPIP, LEFT, there, 33);
+    must(ask(SIOCCHGTUNNEL, "u", &mut next), "SIOCCHGTUNNEL");
+    expect(set(&machine, "u", TTL), vec![33], "its TTL");
+    must(ask(SIOCDELTUNNEL, "u", &mut next), "SIOCDELTUNNEL");
+    expect(machine.names().contains(&"u".into()), false, "still there");
+
+    // Linux without a `tunl0` does not find other tunnels of that kind.
+    for (name, remote) in [("six", RIGHT), ("seven", there)] {
+        let made = try_kind(&machine, ("sit", name), LEFT, remote, &[]);
+        expect(made, 0, "a tunnel");
+    }
+    let mut taken = parm("seven", IPV6, LEFT, RIGHT, 0);
+    let taken = ask(SIOCCHGTUNNEL, "seven", &mut taken);
+    expect(taken, Err(EEXIST), "the ends of another");
+}
+
 fn main() {
     at_once(&[
         ("settings", settings),
@@ -1086,5 +1150,6 @@ fn main() {
         ("with_gre", with_gre),
         ("frames", frames),
         ("gre_over_v6", gre_over_v6),
+        ("calls", calls),
     ]);
 }

@@ -7,7 +7,10 @@
 //! only. Setting anything takes `CAP_NET_ADMIN`.
 
 use alloc::vec::Vec;
-use core::net::{IpAddr, Ipv4Addr};
+use core::{
+    net::{IpAddr, Ipv4Addr},
+    ops::RangeInclusive,
+};
 
 use abi::{socket::AF_INET, Errno};
 use cred::Capability;
@@ -22,7 +25,7 @@ use super::{
     config::{self, Address, Config, Link},
     flags,
     links::{self, Wanted},
-    veth, Kind, Name, NAME_SIZE,
+    tunnel_ioctl, veth, Kind, Name, NAME_SIZE,
 };
 use crate::{namespace::Net, uaccess};
 
@@ -59,6 +62,9 @@ const SIOCBRADDBR: u32 = 0x89a0;
 const SIOCBRDELBR: u32 = 0x89a1;
 const SIOCBRADDIF: u32 = 0x89a2;
 const SIOCBRDELIF: u32 = 0x89a3;
+
+/// Those that a driver has to itself, which only tunnels do.
+const TUNNEL_CALLS: RangeInclusive<u32> = 0x89f0..=0x89ff;
 
 /// What `SIOCGIFBR` and `SIOCSIFBR` do: tell their version, list the bridges,
 /// make one and delete one.
@@ -187,6 +193,12 @@ fn perform(net: &Net, cmd: u32, arg: u64, scope: Scope) -> Result<u64, Errno> {
         .split(|&byte| byte == b':')
         .next()
         .unwrap_or_default();
+    if TUNNEL_CALLS.contains(&cmd) {
+        let link = config.link_named(device).cloned();
+        drop(config);
+        let at = u64::from_ne_bytes(request[NAME_SIZE..][..8].try_into().expect("8 bytes"));
+        return tunnel_ioctl::ioctl(net, cmd, device, link.as_ref(), at);
+    }
     let link = config.link_named(device).ok_or(Errno::ENODEV)?.clone();
     let index = link.index();
     let value = &mut request[NAME_SIZE..];
