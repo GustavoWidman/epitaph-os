@@ -71,7 +71,7 @@ table ip s {
 }
 RULES
 i=0
-until $in bash -c 'exec 3<>/dev/tcp/127.0.0.1/80; echo x >&3; sleep 0.2' 2> /dev/null; do
+until $in bash -c 'exec 3<>/dev/tcp/127.0.0.1/80 && echo x >&3 && sleep 0.2' 2> /dev/null; do
     i=$((i + 1))
     [ $i -lt 50 ] || fail "no way to the server"
     sleep 0.1
