@@ -21,28 +21,34 @@ const PROGRAM_HEADER_SIZE: usize = 56;
 
 /// The name of the project's notes, with the zero that ends it.
 const NOTE_NAME: [u8; 8] = *b"Epitaph\0";
-/// The type of the note that holds the version of the boot information.
-const NOTE_BOOT_VERSION: u32 = 1;
+/// The type of the note with the version of the boot information that the
+/// kernel takes, four bytes.
+pub const NOTE_BOOT_VERSION: u32 = 1;
+/// The type of the note that says which programs of another kernel go on under
+/// this one. The `handover` crate has what it holds.
+pub const NOTE_HANDOVER: u32 = 2;
 
-/// The note in a kernel's file with the version of the boot information that
-/// the kernel takes. Who starts the kernel cannot ask it once it runs.
+/// A note in a kernel's file. Who starts the kernel cannot ask it once it
+/// runs.
 #[repr(C)]
-pub struct BootNote {
+pub struct Note<T> {
     name_len: u32,
     value_len: u32,
     kind: u32,
     name: [u8; 8],
-    version: u32,
+    value: T,
 }
 
-impl BootNote {
-    pub const fn new(version: u32) -> Self {
+impl<T> Note<T> {
+    /// `T` is made of whole words, without gaps.
+    pub const fn new(kind: u32, value: T) -> Self {
+        assert!(align_of::<T>() <= 4 && size_of::<T>().is_multiple_of(4));
         Self {
-            name_len: 8,
-            value_len: 4,
-            kind: NOTE_BOOT_VERSION,
+            name_len: NOTE_NAME.len() as u32,
+            value_len: size_of::<T>() as u32,
+            kind,
             name: NOTE_NAME,
-            version,
+            value,
         }
     }
 }
@@ -60,12 +66,19 @@ impl Machine {
         true => Self::Aarch64,
         false => Self::X86_64,
     };
+
+    /// Its number in ELF files.
+    pub const fn number(self) -> u16 {
+        match self {
+            Self::X86_64 => EM_X86_64,
+            Self::Aarch64 => EM_AARCH64,
+        }
+    }
 }
 
 pub struct KernelImage<'a> {
     entry: u64,
     machine: Machine,
-    boot_version: Option<u32>,
     segments: ProgramHeaders<'a>,
 }
 
@@ -119,7 +132,6 @@ impl<'a> KernelImage<'a> {
         Ok(Self {
             entry,
             machine,
-            boot_version: segments.boot_version(),
             segments,
         })
     }
@@ -129,9 +141,15 @@ impl<'a> KernelImage<'a> {
     }
 
     /// The version of the boot information that the kernel takes, if its file
-    /// has the [`BootNote`].
+    /// says so.
     pub fn boot_version(&self) -> Option<u32> {
-        self.boot_version
+        let value = self.note(NOTE_BOOT_VERSION)?;
+        Some(u32::from_le_bytes(value.try_into().ok()?))
+    }
+
+    /// What the project's note of the type `kind` holds, if the file has one.
+    pub fn note(&self, kind: u32) -> Option<&'a [u8]> {
+        self.segments.note(kind)
     }
 
     pub fn entry(&self) -> u64 {
@@ -183,9 +201,8 @@ pub struct ProgramHeaders<'a> {
     remaining: usize,
 }
 
-impl ProgramHeaders<'_> {
-    /// What the note says that the file holds, if it has one.
-    fn boot_version(&self) -> Option<u32> {
+impl<'a> ProgramHeaders<'a> {
+    fn note(&self, kind: u32) -> Option<&'a [u8]> {
         let headers = &self.data[self.offset..][..self.remaining * PROGRAM_HEADER_SIZE];
         let headers = headers.as_chunks::<PROGRAM_HEADER_SIZE>().0;
         headers.iter().find_map(|header| {
@@ -194,13 +211,13 @@ impl ProgramHeaders<'_> {
             }
             let start = to_usize(read_u64(header, 8)).ok()?;
             let len = to_usize(read_u64(header, 32)).ok()?;
-            boot_version_in(self.data.get(start..start.checked_add(len)?)?)
+            note_in(self.data.get(start..start.checked_add(len)?)?, kind)
         })
     }
 }
 
-/// Looks for the [`BootNote`] among `notes`.
-fn boot_version_in(mut notes: &[u8]) -> Option<u32> {
+/// Looks for the project's note of the type `wanted` among `notes`.
+fn note_in(mut notes: &[u8], wanted: u32) -> Option<&[u8]> {
     loop {
         let name_len = read_u32(notes, 0).ok()? as usize;
         let value_len = read_u32(notes, 4).ok()? as usize;
@@ -208,8 +225,8 @@ fn boot_version_in(mut notes: &[u8]) -> Option<u32> {
         let value = 12usize.checked_add(name_len.checked_next_multiple_of(4)?)?;
         let next = value.checked_add(value_len.checked_next_multiple_of(4)?)?;
         let name = notes.get(12..12 + name_len)?;
-        if name == NOTE_NAME && kind == NOTE_BOOT_VERSION && value_len == 4 {
-            return read_u32(notes, value).ok();
+        if name == NOTE_NAME && kind == wanted {
+            return notes.get(value..value.checked_add(value_len)?);
         }
         notes = notes.get(next..)?;
     }
@@ -383,6 +400,7 @@ fn to_usize_u64(value: u64) -> Result<usize, &'static str> {
 
 #[cfg(test)]
 mod tests {
+    use core::mem::transmute;
     use std::{vec, vec::Vec};
 
     use super::*;
@@ -530,9 +548,16 @@ mod tests {
 
     #[test]
     fn the_note_is_laid_out_as_elf_has_it() {
-        let note = BootNote::new(7);
-        // SAFETY: the note is words and bytes without gaps.
-        let bytes: [u8; 24] = unsafe { core::mem::transmute(note) };
-        assert_eq!(boot_version_in(&bytes), Some(7));
+        // SAFETY: notes are words and bytes without gaps.
+        let (first, second) = unsafe {
+            (
+                transmute::<Note<[u32; 2]>, [u8; 28]>(Note::new(NOTE_HANDOVER, [1u32, 2])),
+                transmute::<Note<u32>, [u8; 24]>(Note::new(NOTE_BOOT_VERSION, 7u32)),
+            )
+        };
+        let notes = [&first[..], &second[..]].concat();
+        assert_eq!(note_in(&notes, NOTE_HANDOVER), Some(&first[20..]));
+        assert_eq!(note_in(&notes, NOTE_BOOT_VERSION), Some(&second[20..]));
+        assert_eq!(note_in(&notes, 3), None);
     }
 }

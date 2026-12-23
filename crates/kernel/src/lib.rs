@@ -82,7 +82,10 @@ mod walk;
 
 use core::panic::PanicInfo;
 
-use epitaph_boot::{elf::BootNote, BootInfo, BOOT_INFO_VERSION, RAM_END};
+use epitaph_boot::{
+    elf::{Note, NOTE_BOOT_VERSION},
+    BootInfo, BOOT_INFO_VERSION, RAM_END,
+};
 use errata::leaks::{Leak, NOT_AFFECTED};
 
 use crate::arch::{Arch, Cpu, CurrentArch, Paging, Platform, Serial};
@@ -92,7 +95,7 @@ use crate::arch::{Arch, Cpu, CurrentArch, Paging, Platform, Serial};
 #[cfg(target_os = "none")]
 #[used]
 #[unsafe(link_section = ".note.epitaph")]
-static BOOT_NOTE: BootNote = BootNote::new(BOOT_INFO_VERSION);
+static BOOT_NOTE: Note<u32> = Note::new(NOTE_BOOT_VERSION, BOOT_INFO_VERSION);
 
 /// The kernel's high entry. The loader jumps to `_start` with the
 /// direct-map address of the boot info; `_start` switches to the boot stack
