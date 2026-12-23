@@ -53,7 +53,13 @@ if [ "${1-}" = --one ] && [ -n "${LTPROOT-}" ]; then
     status=0
     # The namespace's init takes the entire test with it, even children
     # that have made their own process group.
-    timeout -s KILL 4 unshare --pid --fork --kill-child --mount-proc --ipc --uts \
+    limit=4
+    case $name in
+    # It forks for each of its 5000 locks, which takes more than 4 seconds on
+    # Linux while other cases run.
+    fcntl14|fcntl14_64) limit=10 ;;
+    esac
+    timeout -s KILL $limit unshare --pid --fork --kill-child --mount-proc --ipc --uts \
         sh -ec 'mount -t tmpfs -o mode=1777 none /dev/shm; "$@" & wait $!' sh "$@" \
         < /dev/null > "$log" 2>&1 || status=$?
     case $status in
