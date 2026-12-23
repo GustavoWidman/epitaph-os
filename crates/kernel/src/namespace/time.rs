@@ -44,6 +44,9 @@ pub enum Clock {
     /// That by the counter, without what steers the others.
     Raw,
     Boottime,
+    /// The realtime and the monotonic one, in steps.
+    CoarseRealtime,
+    CoarseMonotonic,
 }
 
 pub struct TimeNs {
@@ -170,9 +173,11 @@ impl Clock {
     pub fn now(self) -> Duration {
         let boot = match self {
             Clock::Realtime => return time::realtime(),
+            Clock::CoarseRealtime => return time::coarse_realtime(),
             Clock::Atomic => return wall::atomic_time(),
             Clock::Raw => time::raw(),
             Clock::Monotonic | Clock::Boottime => Duration::from_nanos(time::now().as_nanos()),
+            Clock::CoarseMonotonic => Duration::from_nanos(time::coarse().as_nanos()),
         };
         Duration::from_nanos(self.shown(nanos(boot)))
     }
@@ -185,7 +190,7 @@ impl Clock {
     /// When it says `time` to the calling thread.
     pub fn deadline(self, time: Duration) -> Deadline {
         match self {
-            Clock::Realtime => Deadline::Wall(time),
+            Clock::Realtime | Clock::CoarseRealtime => Deadline::Wall(time),
             Clock::Atomic => Deadline::Wall(time.saturating_sub(wall::atomic_offset())),
             _ => Deadline::At(self.instant(time)),
         }
@@ -206,8 +211,8 @@ impl Clock {
         let state = namespaces.map(|namespaces| *namespaces.time.state.lock());
         let state = state.unwrap_or_default();
         match self {
-            Clock::Realtime | Clock::Atomic => 0,
-            Clock::Monotonic | Clock::Raw => state.monotonic,
+            Clock::Realtime | Clock::CoarseRealtime | Clock::Atomic => 0,
+            Clock::Monotonic | Clock::CoarseMonotonic | Clock::Raw => state.monotonic,
             Clock::Boottime => state.boottime,
         }
     }

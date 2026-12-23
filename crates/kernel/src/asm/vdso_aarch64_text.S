@@ -15,9 +15,12 @@
 // CLOCK_REALTIME, MONOTONIC, MONOTONIC_RAW, REALTIME_COARSE,
 // MONOTONIC_COARSE and BOOTTIME.
 .set SERVED_CLOCKS, 0xf3
-// Those of them that resolve to a nanosecond. The coarse ones resolve to a
-// tick, which the kernel says.
+// Those of them that resolve to a nanosecond. The kernel answers for the
+// coarse ones, with a tick.
 .set EXACT_CLOCKS, 0x93
+.set CLOCK_REALTIME_COARSE, 5
+// How far the coarse clocks go at a time, in nanoseconds, as in the kernel.
+.set COARSE_STEP, 1000000
 
 // x9: nanoseconds on the monotonic clock; x10: how far the realtime clock is
 // ahead. Clobbers x11 to x15.
@@ -77,7 +80,14 @@ vdso_clock_gettime:
     b.eq 7f
     monotonic
     cbz w0, 5f
-    cmp w0, #5
+    sub w11, w0, #CLOCK_REALTIME_COARSE
+    cmp w11, #1                             // or CLOCK_MONOTONIC_COARSE
+    b.hi 6f
+    mov w11, #(COARSE_STEP & 0xffff)
+    movk w11, #(COARSE_STEP >> 16), lsl #16
+    udiv x12, x9, x11
+    mul x9, x12, x11
+    cmp w0, #CLOCK_REALTIME_COARSE
     b.ne 6f
 5:
     add x9, x9, x10
