@@ -54,6 +54,8 @@ const HUNG_UP: PollEvents = PollEvents(INPUT.0 | OUTPUT.0 | PollEvents::ERR.0 | 
 /// How long the last `close` of a serial port waits for its output to go out
 /// at most.
 const CLOSING: Duration = Duration::from_secs(30);
+/// The same for a host, which gets what is left later: `HVC_CLOSE_WAIT`.
+const HOST_CLOSING: Duration = Duration::from_millis(10);
 
 /// One end of a terminal: who waits there, and how often something
 /// happened that they wait for.
@@ -381,6 +383,12 @@ impl Terminal {
     }
 }
 
+/// Whether a program closes a file here, and not the end of a task or a CPU
+/// that cannot sleep.
+fn may_wait() -> bool {
+    sched::with_current(|task| task.user().is_some()) && sched::may_wait()
+}
+
 /// Sends `signal` from a terminal to a process group. Once a group has ended,
 /// its number may name another one. The session, whose leader is there as
 /// long as a terminal names it, keeps the signal from other sessions. A new
@@ -658,7 +666,8 @@ impl Terminal {
     /// for as long as it likes and gets it all the same, so nobody waits long.
     fn drain(&self, restart: Restart, deadline: Option<Instant>) -> Result<(), Errno> {
         if let Line::Host(host) = &self.line {
-            let deadline = Some(host.deadline());
+            let patience = host.deadline();
+            let deadline = Some(deadline.map_or(patience, |deadline| deadline.min(patience)));
             self.side.head.wait(OUTPUT, deadline, restart, || {
                 let is_empty = self.state.lock().tty.pending_output() == 0;
                 (is_empty && host.has_read()).then_some(())
@@ -719,8 +728,13 @@ impl Terminal {
             return;
         }
         match &self.line {
-            Line::Host(_) | Line::Virtual => {}
-            Line::Serial if hung_up => {}
+            Line::Virtual => {}
+            Line::Serial | Line::Host(_) if hung_up => {}
+            Line::Host(_) => {
+                if may_wait() {
+                    let _ = self.drain(Restart::Never, Some(time::now() + HOST_CLOSING));
+                }
+            }
             Line::Serial => self.finish_output(),
             Line::Pty(master) => {
                 job::release(self);
@@ -733,8 +747,7 @@ impl Terminal {
     /// leaves the port sending, for whoever opens it next.
     fn finish_output(&self) {
         self.change(|state, _| state.tty.closing());
-        let may_wait = sched::with_current(|task| task.user().is_some()) && sched::may_wait();
-        if may_wait {
+        if may_wait() {
             let _ = self.drain(Restart::Never, Some(time::now() + CLOSING));
         }
         self.change(|state, _| {
