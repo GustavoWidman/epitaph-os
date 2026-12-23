@@ -15,7 +15,6 @@ use spin::Mutex;
 use crate::dentry::Dentry;
 use crate::hold::{Hold, Listed};
 use crate::mount::Mount;
-use crate::mount_ns::SOME;
 use crate::{Errno, Path, Result};
 
 /// How a mount takes part, as `MS_SHARED` and the others set it.
@@ -91,24 +90,27 @@ impl Group {
         Ok(all)
     }
 
-    /// Whether `seen` takes one of those that are in a namespace, or else the
-    /// first of these. Looks at a few at a time, and keeps none busy.
-    fn listed(&self, seen: impl Fn(&Hold) -> bool) -> (bool, Option<Hold>) {
-        let (mut next, mut first) = (0, None);
+    /// Whether `seen` takes one of those that are in a namespace, or else what
+    /// the first of these has as master. Looks at one at a time, since who
+    /// unmounts it waits for that, and keeps none busy.
+    fn listed(&self, seen: impl Fn(&Hold) -> bool) -> (bool, Option<Arc<Group>>) {
+        let (mut next, mut above) = (0, None);
         loop {
-            let mut some = Vec::with_capacity(SOME);
-            for (id, member) in self.members.lock().range(next..).take(SOME) {
+            let member = {
+                let members = self.members.lock();
+                let Some((id, member)) = members.range(next..).next() else {
+                    return (false, above.flatten());
+                };
                 next = id + 1;
-                some.push(member.listed.hold());
-            }
-            if some.iter().flatten().any(&seen) {
+                member.listed.clone()
+            };
+            let Some(member) = member.hold() else {
+                continue;
+            };
+            if seen(&member) {
                 return (true, None);
             }
-            let is_last = some.len() < SOME;
-            first = first.or_else(|| some.into_iter().flatten().next());
-            if is_last {
-                return (false, first);
-            }
+            above = above.or_else(|| Some(master(&member)));
         }
     }
 
@@ -185,11 +187,11 @@ pub(crate) fn is_unbindable(mount: &Mount) -> bool {
 pub(crate) fn nearest_master(mount: &Mount, seen: impl Fn(&Hold) -> bool) -> Option<u32> {
     let mut above = master(mount);
     while let Some(group) = above {
-        let (found, first) = group.listed(&seen);
+        let (found, next) = group.listed(&seen);
         if found {
             return Some(group.id);
         }
-        above = first.and_then(|member| master(&member));
+        above = next;
     }
     None
 }
@@ -764,7 +766,11 @@ pub(crate) fn echoes_at(mount: &Arc<Mount>, stock: &mut Stock) -> Result<Vec<Arc
     };
     let hearers = hearers(&group, &at.mount, stock)?;
     let mut there = crate::room(hearers.len())?;
-    there.extend(hearers.iter().filter_map(|hearer| hearer.on(&at.dentry)));
+    there.extend(
+        hearers
+            .iter()
+            .filter_map(|hearer| hearer.on_in_tree(&at.dentry)),
+    );
     Ok(there)
 }
 
@@ -773,9 +779,9 @@ pub(crate) fn cover_left(
     mount: &Arc<Mount>,
     goes: &impl Fn(&Arc<Mount>) -> bool,
 ) -> Option<Arc<Mount>> {
-    let mut cover = mount.on(&mount.root)?;
+    let mut cover = mount.on_in_tree(&mount.root)?;
     while goes(&cover) {
-        cover = cover.on(&cover.root)?;
+        cover = cover.on_in_tree(&cover.root)?;
     }
     Some(cover)
 }

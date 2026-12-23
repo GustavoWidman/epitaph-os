@@ -12,8 +12,8 @@ use cred::{Capability, Cred, NsCount, UserNs};
 use spin::{Mutex, Once};
 
 use crate::dentry::Dentry;
-use crate::hold::{holders, Member};
-use crate::mount::{cover, tree, Mount, MountFlags, Mounted, NsRef};
+use crate::hold::{holders, is_free, Member};
+use crate::mount::{cover, tree, Closed, Mount, MountFlags, Mounted, NsRef};
 use crate::propagation::{self, Copied, Ids, Propagation, Stock, Tree, Unbindable};
 use crate::{
     Dev, DirEntry, Errno, FileSystem, FileType, FsContext, Inode, Metadata, NameLock, Path, Result,
@@ -24,8 +24,6 @@ use crate::{
 const INITIAL_INODE: u64 = 0xefff_fff8;
 /// `fs.mount-max`, how many mounts a namespace may have.
 const MOUNTS_MAX: usize = 100_000;
-/// How many mounts are taken from a tree at a time to look at.
-pub(crate) const SOME: usize = 128;
 
 /// A tree of mounts, for the processes that see files through it.
 ///
@@ -48,6 +46,9 @@ pub struct MountNs {
     /// How often the tree changed.
     changes: AtomicU64,
     family: Arc<Family>,
+    /// Whether somebody ends it who happened to change a tree, and may be
+    /// looking at mounts.
+    is_left: bool,
     _counted: Option<NsCount>,
 }
 
@@ -124,11 +125,15 @@ impl From<MountFlags> for NewMount {
 
 /// What is out of the trees, for who changed them to drop once it let go of
 /// [`TREE`](crate::mount::TREE): the last of a filesystem may write to a
-/// disk.
+/// disk. Whoever drops this waits for those that look at one of the mounts
+/// in a table. So it is here that a filesystem ends of which nothing is in
+/// use, and not with a reader some time after the unmount returned.
 #[derive(Default)]
 struct Gone {
     mounts: Vec<Arc<Mount>>,
     places: Vec<Path>,
+    /// Whether not to wait, as the caller may be such a reader.
+    is_left: bool,
 }
 
 /// What it took to put a mount at a place.
@@ -209,6 +214,7 @@ impl MountNs {
             mounts: Mutex::default(),
             changes: AtomicU64::new(0),
             family: family.clone(),
+            is_left: false,
             _counted: counted,
         });
         let mut all = family.0.lock();
@@ -307,9 +313,10 @@ impl MountNs {
             .collect()
     }
 
-    /// Shows the roots without making a concurrent unmount fail. The
-    /// visitor can keep a path by cloning it, which does hold the mount, or
-    /// with [`Path::for_look`], which does not.
+    /// Shows the roots without making a concurrent unmount fail, which waits
+    /// until the visit of the mount is over. So the visitor waits for no
+    /// program and unmounts nothing. It can keep a path by cloning it, which
+    /// does hold the mount.
     pub fn visit_roots(&self, mut visit: impl FnMut(&Path)) {
         self.visit_roots_from(0, |root| {
             visit(root);
@@ -318,7 +325,7 @@ impl MountNs {
     }
 
     /// Shows the roots of the mounts with the id `first` or a greater one in
-    /// the same way, until `visit` is false for one. This holds only a few of
+    /// the same way, until `visit` is false for one. This holds only one of
     /// them at a time, so what others mount or unmount meanwhile may show or
     /// not.
     pub fn visit_roots_from(&self, first: u64, visit: impl FnMut(&Path) -> bool) {
@@ -338,36 +345,44 @@ impl MountNs {
         mut visit: impl FnMut(&Path) -> bool,
     ) {
         while !ids.is_empty() {
-            let some: Vec<_> = {
+            let found = {
                 let mounts = self.mounts.lock();
-                let there = mounts.range(ids.clone()).map(|(_, member)| member);
+                let mut there = mounts.range(ids.clone()).map(|(_, member)| member);
                 match back {
-                    true => there.rev().take(SOME).map(Member::listed).collect(),
-                    false => there.take(SOME).map(Member::listed).collect(),
+                    true => there.next_back().map(Member::listed),
+                    false => there.next().map(Member::listed),
                 }
+            };
+            let Some(mount) = found else {
+                return;
             };
             // No mount has the first number or the last.
-            ids = match some.last() {
-                Some(last) if back => *ids.start()..=last.id - 1,
-                Some(last) => last.id + 1..=*ids.end(),
-                None => return,
+            ids = match back {
+                true => *ids.start()..=mount.id - 1,
+                false => mount.id + 1..=*ids.end(),
             };
-            for mount in some {
-                let dentry = mount.root.clone();
-                if !visit(&Path { mount, dentry }) {
-                    return;
-                }
+            let dentry = mount.root.clone();
+            if !visit(&Path { mount, dentry }) {
+                return;
             }
         }
     }
 
     /// The root of the mount `id` of the tree, as [`Self::visit_roots`]
-    /// shows it.
+    /// shows it. An unmount waits until it is dropped.
     pub fn listed_root(&self, id: u64) -> Option<Path> {
         let mounts = self.mounts.lock();
         let mount = mounts.get(&id)?.listed();
         let dentry = mount.root.clone();
         Some(Path { mount, dentry })
+    }
+
+    /// The same root, which keeps the mount busy.
+    pub fn held_root(&self, id: u64) -> Option<Path> {
+        // One that is unmounted meanwhile is not found, or busy.
+        let _tree = tree();
+        let mounts = self.mounts.lock();
+        Some(mounts.get(&id)?.root_path())
     }
 
     /// What `/` is to a process that enters the namespace.
@@ -430,6 +445,12 @@ impl MountNs {
             .get_mut(&mount.id)
             .into_iter()
             .for_each(Member::split);
+    }
+
+    /// Takes the shares of `mount`, for [`is_free`].
+    fn take_shares(&self, mount: &Arc<Mount>) -> impl Sized {
+        let mut mounts = self.mounts.lock();
+        mounts.get_mut(&mount.id).map(Member::take_shares)
     }
 
     /// Whether a mount of the tree sits on `dentry`.
@@ -807,28 +828,44 @@ impl MountNs {
 
     fn remove_mount(&self, at: Path, detach: bool, expire: bool) -> Result<()> {
         self.may_unmount(&at)?;
-        let at = cover(at);
+        // Without a hold at the share of a CPU.
+        let mount = &Arc::clone(&cover(at).mount);
         let (mut gone, mut stock) = <(Gone, Stock)>::default();
         {
             let _tree = tree();
-            let mount = &at.mount;
             if mount.mountpoint().is_none() || mount.is_locked() {
                 return Err(Errno::EINVAL);
             }
-            // `at` holds the mount, and the list of its echoes each of them;
-            // anything more is a user.
-            let used = |mount: &Arc<Mount>| mount.has_children() || holders(mount) > 1;
-            let covered = |mount: &Arc<Mount>| mount.on(&mount.root).is_some();
-            if !detach
-                && (used(mount)
-                    || propagation::echoes_at(mount, &mut stock)?
-                        .iter()
-                        .any(|echo| !covered(echo) && !echo.has_children() && used(echo)))
-            {
-                return Err(Errno::EBUSY);
+            let mut closed = None;
+            if !detach {
+                if mount.has_children() {
+                    return Err(Errno::EBUSY);
+                }
+                // `mount` holds the mount, and the list of its echoes each of
+                // them; anything more is a user.
+                let mut free = propagation::echoes_at(mount, &mut stock)?;
+                free.retain(|echo| !echo.has_children());
+                free.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+                free.push(mount.clone());
+                let free = closed.insert(Closed::new(free));
+                let (mount, echoes) = free.split_last().expect("it has the mount");
+                if holders(mount) > 2 || echoes.iter().any(|echo| holders(echo) > 1) {
+                    return Err(Errno::EBUSY);
+                }
             }
             if expire && !mount.expiring.swap(true, Ordering::Relaxed) {
                 return Err(Errno::EAGAIN);
+            }
+            if let Some(closed) = &closed {
+                // One that is found in use after all keeps no shares, which
+                // only makes it slower.
+                for mount in closed.iter() {
+                    drop(mount.ns().map(|ns| ns.take_shares(mount)));
+                }
+                let (mount, echoes) = closed.split_last().expect("it has the mount");
+                if !is_free(mount, 2) || !echoes.iter().all(|echo| is_free(echo, 1)) {
+                    return Err(Errno::EBUSY);
+                }
             }
             let tree = mount.tree()?;
             let echoes = propagation::echoes_of_unmount(&tree, &mut stock)?;
@@ -839,7 +876,6 @@ impl MountNs {
             gone.take_out(doomed, &ids);
         }
         drop(gone);
-        drop(at);
         Ok(())
     }
 
@@ -1181,6 +1217,12 @@ impl MountNs {
 }
 
 impl MountNs {
+    /// The namespace for somebody else to end than who let go of it last.
+    pub(crate) fn for_others(mut self) -> MountNs {
+        self.is_left = true;
+        self
+    }
+
     /// Takes the mounts out that are left. Returns the namespaces that they
     /// kept.
     fn end(&mut self) -> Vec<Arc<MountNs>> {
@@ -1191,9 +1233,12 @@ impl MountNs {
         let pinned = mounts.values().map(|it| it.root.inode().pins_mounts());
         let kept = pinned.flatten().cloned().collect();
         let mut gone = Gone::default();
+        gone.is_left = self.is_left;
         let tree = tree();
         gone.dissolve(mounts.values().map(|it| Arc::clone(it)).collect());
         drop(tree);
+        // The list looks at them too.
+        drop(mounts);
         kept
     }
 }
@@ -1354,5 +1399,38 @@ impl Gone {
 impl Drop for Gone {
     fn drop(&mut self) {
         self.mounts.iter().for_each(|mount| mount.forget_place());
+        if !self.is_left {
+            crate::ending();
+            let looks = self.mounts.iter().map(|mount| &mount.listed);
+            looks.for_each(|listed| listed.wait_for_looks());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    use super::*;
+
+    /// Whoever has the last reference to a namespace from one of its mounts
+    /// may be a reader of the mount table, which does not wait for itself.
+    #[test]
+    fn a_reader_ends_the_namespace_of_what_it_looks_at() {
+        let (done, is_done) = mpsc::channel();
+        thread::spawn(move || {
+            let ns = MountNs::initial(Arc::new(Nothing));
+            let look = ns.listed_root(ns.root().mount_id()).unwrap();
+            let last = look.mount.ns().unwrap();
+            drop(ns);
+            drop(last);
+            assert!(look.mount.ns().is_none());
+            done.send(()).unwrap();
+        });
+        is_done.recv_timeout(Duration::from_secs(10)).unwrap();
     }
 }
