@@ -9,7 +9,7 @@ use std::sync::Arc;
 use abi::OpenFlags;
 use common::{at, mkdirs, mount, overlay, setxattr, survey, unmount, write_at, World};
 use cred::{IdKind, NsKind};
-use vfs::{Cred, Errno, FileSystem};
+use vfs::{Cred, Errno, FileSystem, MountFlags};
 
 const LAYERS: &str = "lowerdir=/l,upperdir=/u,workdir=/w,userxattr";
 
@@ -206,4 +206,35 @@ fn no_layer_shows_what_a_mount_covers_for_good() {
     }
     overlay(&world, "lowerdir=/open:/e").unwrap();
     overlay(&world, "lowerdir=/hidden:/e").unwrap();
+}
+
+/// The answer to whether the access time is to move is the upper file's, also
+/// when there was none yet as the file was read.
+#[test]
+fn a_file_is_copied_up_between_a_read_and_its_access_time() {
+    let world = World::new();
+    mkdirs(&world, &["/l", "/u", "/w", "/m"]);
+    world.write_file("/l/file", b"lower");
+    let overlay = overlay(&world, LAYERS).unwrap();
+    let place = world.lookup("/m").unwrap();
+    let relatime = MountFlags::RELATIME;
+    world.mounts.mount(&place, overlay, relatime).unwrap();
+    let below = at(&world, "/l/file").stat().atime;
+    let fd = world.open("/m/file", OpenFlags::O_RDONLY, 0).unwrap();
+    let file = world.file(fd);
+    let read = || file.pread(&mut [0; 4], 0).unwrap();
+
+    world.clock.advance(10);
+    file.accessed(read());
+    assert_eq!(at(&world, "/m/file").stat().atime, below);
+    let count = read();
+    chmod(&world, "/m/file", 0o600);
+    world.clock.advance(10);
+    file.accessed(count);
+    let moved = at(&world, "/m/file").stat().atime;
+    assert_eq!(moved.tv_sec, below.tv_sec + 20);
+    world.clock.advance(10);
+    file.accessed(read());
+    assert_eq!(at(&world, "/m/file").stat().atime, moved);
+    assert_eq!(at(&world, "/l/file").stat().atime, below);
 }

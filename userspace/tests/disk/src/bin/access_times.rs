@@ -2,14 +2,16 @@
 //! walk that follows it that of a symlink: only if the file changed since the
 //! last one, or that was a day ago. With `strictatime` every read does, and
 //! with `noatime` none. The root on a disk has `relatime`.
+//! Of an overlay, the time of the upper file moves.
 use std::fs::{self, File, FileTimes};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{symlink, FileExt, OpenOptionsExt};
+use std::os::unix::fs::{symlink, FileExt, OpenOptionsExt, PermissionsExt};
 use std::thread::sleep;
 use std::time::{Duration, SystemTime};
 
 use cases::identity::{expect, must};
 use cases::namespaces::{inside, mount, MS_BIND, MS_RDONLY, MS_REMOUNT};
+use cases::overlays::{names, Layers};
 use cases::raw::{at, call, text, Sys, CWD};
 
 const O_NOATIME: i32 = 0o1000000;
@@ -88,7 +90,117 @@ fn main() {
     inside(0, || {
         symlinks("/access-times-of-links");
         in_memory();
+        overlays();
     });
+}
+
+/// Overlays: the time is that of the upper file, which moves as the mount of
+/// the overlay says, whatever that of the layer does. A lower file has none.
+fn overlays() {
+    // A listing of a directory on the disk moves nothing on Epitaph.
+    for (kind, lists) in [("", false), ("tmpfs", true)] {
+        let dir = "/access-times-of-layers";
+        must(fs::create_dir(dir), "mkdir");
+        let flags = if kind.is_empty() { MS_BIND } else { 0 };
+        must(
+            mount(if kind.is_empty() { dir } else { kind }, dir, kind, flags),
+            "the layers",
+        );
+        must(
+            mount("", dir, "", MS_REMOUNT | MS_BIND | MS_NOATIME),
+            "a remount",
+        );
+        overlay(&Layers::new(dir), kind, lists);
+        must(cases::namespaces::umount(dir, 0), "umount");
+        must(fs::remove_dir_all(dir), "remove");
+    }
+}
+
+fn overlay(layers: &Layers, kind: &str, lists: bool) {
+    for name in ["low", "copied", "bare"] {
+        layers.put(&format!("low1/{name}"), "text");
+    }
+    must(fs::create_dir(layers.at("low1/below")), "mkdir");
+    layers.mount(",metacopy=on");
+    let at = |name: &str| layers.at(&format!("merged/{name}"));
+    let open = |name: &str, flags| {
+        let mut options = File::options();
+        must(
+            options.read(true).custom_flags(flags).open(at(name)),
+            "open",
+        )
+    };
+    let read = |file: &File| {
+        must(file.read_at(&mut [0; 4], 0), "read");
+    };
+    let list = |name: &str| drop(names(&at(name)));
+    let moves = |name: &str, want, what: &str, call: &dyn Fn()| {
+        follows(
+            &at(name),
+            want,
+            &format!("layers on {kind:?}: {what}"),
+            call,
+        );
+    };
+
+    must(fs::write(at("own"), "text"), "write");
+    let (own, quiet) = (open("own", 0), open("own", O_NOATIME));
+    moves("own", true, "the first read", &|| read(&own));
+    moves("own", false, "another read", &|| read(&own));
+    age(&at("own"), 2);
+    moves("own", false, "a read with O_NOATIME", &|| read(&quiet));
+    moves("own", true, "a read two days later", &|| read(&own));
+
+    must(symlink("own", at("link")), "symlink");
+    moves("link", true, "the first that follows a link", &|| {
+        stat(&at("link"))
+    });
+    moves("link", false, "the next", &|| stat(&at("link")));
+
+    if lists {
+        must(fs::create_dir(at("dir")), "mkdir");
+        moves("dir", true, "the first listing", &|| list("dir"));
+        moves("dir", false, "another listing", &|| list("dir"));
+        age(&at("dir"), 2);
+        moves("dir", true, "a listing two days later", &|| list("dir"));
+    }
+
+    let low = open("low", 0);
+    for name in ["low", "below"] {
+        moves(name, false, "a lower file", &|| match name {
+            "low" => read(&low),
+            _ => list(name),
+        });
+    }
+    let below = layers.at("low1/low");
+    follows(&below, false, "a lower file itself", || read(&low));
+
+    // The first gets a copy with its data, the other one without.
+    let copied = open("copied", 0);
+    read(&copied);
+    drop(must(
+        File::options().append(true).open(at("copied")),
+        "open",
+    ));
+    let bare = open("bare", 0);
+    let mode = fs::Permissions::from_mode(0o600);
+    must(fs::set_permissions(at("bare"), mode), "chmod");
+    for (name, file) in [("copied", &copied), ("bare", &bare)] {
+        moves(name, true, &format!("the first read of {name}"), &|| {
+            read(file)
+        });
+        moves(name, false, &format!("another of {name}"), &|| read(file));
+    }
+
+    let merged = layers.at("merged");
+    let flags = MS_REMOUNT | MS_BIND | MS_NOATIME;
+    must(mount("", &merged, "", flags), "a remount");
+    age(&at("own"), 2);
+    age(&at("link"), 2);
+    moves("own", false, "a read on noatime", &|| read(&open("own", 0)));
+    moves("link", false, "a link on noatime", &|| stat(&at("link")));
+    drop((own, quiet, copied, bare, low));
+    layers.unmount();
 }
 
 /// Files, directories and symlinks of a tmpfs.
@@ -187,7 +299,9 @@ fn symlinks(dir: &str) {
 fn links(dir: &str, name: &str) {
     let link = format!("{dir}/{name}");
     let read = || drop(must(fs::read_link(&link), "readlink"));
-    let look = || drop(must(fs::symlink_metadata(&link), "lstat"));
+    let look = || {
+        must(fs::symlink_metadata(&link), "lstat");
+    };
     follows(&link, false, "lstat", look);
     follows(&link, true, "the first that follows it", || stat(&link));
     follows(&link, false, "the next that follows it", || stat(&link));
