@@ -57,6 +57,11 @@ const MIB: usize = 1 << 20;
 
 const CMD_KEXEC: c_int = 0x4558_4543;
 const UNLOAD: c_ulong = 1;
+/// Epitaph's own: programs go on under the next kernel.
+const KEEP_PROGRAMS: c_ulong = 1 << 31;
+const EOPNOTSUPP: i32 = 95;
+/// What the kernel's log has before the reason that they cannot.
+const NOT_KEPT: &str = "cannot keep programs under the next kernel: ";
 #[cfg(target_arch = "x86_64")]
 const SYS_KEXEC_FILE_LOAD: c_long = 320;
 #[cfg(target_arch = "aarch64")]
@@ -602,6 +607,10 @@ fn open(path: &str) -> File {
 }
 
 fn load_file(kernel: &File, initramfs: &str, number: u32) -> io::Result<()> {
+    load_with(kernel, initramfs, number, 0)
+}
+
+fn load_with(kernel: &File, initramfs: &str, number: u32, flags: c_ulong) -> io::Result<()> {
     let line = command_line();
     let mut options: Vec<&str> = line
         .split_whitespace()
@@ -621,7 +630,7 @@ fn load_file(kernel: &File, initramfs: &str, number: u32) -> io::Result<()> {
             initramfs.as_raw_fd(),
             line.as_bytes_with_nul().len(),
             line.as_ptr(),
-            0 as c_ulong,
+            flags,
         )
     };
     done(result as c_int)
@@ -745,6 +754,16 @@ fn refuse_damaged() {
         if !is_ready {
             load(2, INITRAMFS);
         }
+    }
+    let result = load_with(&open(KERNEL), INITRAMFS, 2, KEEP_PROGRAMS);
+    if result.as_ref().map_err(io::Error::raw_os_error) != Err(Some(EOPNOTSUPP)) || !is_loaded() {
+        fail(format!("a load that keeps programs gave {result:?}"));
+    }
+    // A kernel must not say that it takes programs before it can.
+    let log = kernel_log();
+    let why = log.iter().rfind(|record| record.contains(NOT_KEPT));
+    if !why.is_some_and(|record| record.contains("it does not take programs")) {
+        fail(format!("the log on a load that keeps programs has {why:?}"));
     }
     unload();
     if is_loaded() {

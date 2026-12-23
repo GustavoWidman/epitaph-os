@@ -9,11 +9,12 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use epitaph_boot::{
-    elf::{KernelImage, Machine},
+    elf::{KernelImage, Machine, NOTE_HANDOVER},
     map::{place_for_notes, FRAME_NOTE_SIZE},
     memory_type_is_loaded, EfiMemoryDescriptor, BOOT_INFO_VERSION, PAGE_SIZE,
     UEFI_MEMORY_TYPE_CONVENTIONAL,
 };
+use handover::note::{self, Unfit};
 
 /// Reads the file of a kernel that this one can start: for this CPU, at a
 /// kernel's addresses, and with a note that it takes the boot information
@@ -28,6 +29,13 @@ pub fn kernel(file: &[u8]) -> Result<KernelImage<'_>, &'static str> {
     }
     image.span()?;
     Ok(image)
+}
+
+/// Whether the programs of this kernel can go on under the one in `image`, and
+/// if not, why.
+pub fn takes_programs(image: &KernelImage<'_>) -> Result<(), Unfit> {
+    let note = image.note(NOTE_HANDOVER);
+    note::check(note, Machine::THIS.number(), FRAME_NOTE_SIZE as u32)
 }
 
 /// The command line as the loader passes one: its printable ASCII, with `?`

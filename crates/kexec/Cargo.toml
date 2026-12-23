@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 epitaph-boot.workspace = true
+handover = { path = "../handover" }

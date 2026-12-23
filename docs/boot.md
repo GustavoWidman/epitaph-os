@@ -130,7 +130,11 @@ The filesystems are not unmounted by the kernel. PID 1 does that before the call
 
 ### What programs would have to give up
 
-No program lives on under the next kernel. `/sys/kernel/epitaph_handover`, which only root reads, names what would stand in the way of that: it has a line for each thing about each process, such as `1 init: descriptor 5 is not on a serial line`, and is empty if there is nothing. What could go on is one process with one thread, on a serial line and an initramfs, without shared memory, swapped pages, private mappings of anything but files of the initramfs, timers of `timer_create`, `io_uring`, seccomp filters, keyrings, namespaces of its own or mounts beside `/dev`. BPF programs and the rules of a packet filter stand in the way as well.
+No program lives on under the next kernel. The flag `0x80000000` of `kexec_file_load` asks for that, and such a load fails with `EOPNOTSUPP` and leaves what was loaded before in place. The log says why. A load without the flag may then still work.
+
+A kernel that programs can go on under says so in a second note `Epitaph` of its file, of the type 2: which versions it reads of each part of the record that a kernel leaves of its programs, and how many bytes it notes on a frame, as it has no room for more than the kernel before it. The kernel compares that with what it would write, and names the first part that does not fit. Epitaph's own file does not have this note.
+
+`/sys/kernel/epitaph_handover`, which only root reads, names what else would stand in the way: it has a line for each thing about each process, such as `1 init: descriptor 5 is not on a serial line`, and is empty if there is nothing. What could go on is one process with one thread, on a serial line and an initramfs, without shared memory, swapped pages, private mappings of anything but files of the initramfs, timers of `timer_create`, `io_uring`, seccomp filters, keyrings, namespaces of its own or mounts beside `/dev`. BPF programs and the rules of a packet filter stand in the way as well.
 
 Some things have no line and are lost all the same. The next kernel unpacks its own initramfs, so files that programs wrote into the old one are gone, as is what they wrote into `/dev`. What belongs to the machine and to no program starts anew: the values under `/proc/sys`, network addresses and routes, and the kernel's log.
 
