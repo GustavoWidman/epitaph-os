@@ -42,6 +42,7 @@ mod dir;
 mod hash;
 mod inode;
 mod journal;
+mod listing;
 mod superblock;
 mod write;
 mod xattr;
@@ -50,8 +51,9 @@ use core::{fmt, ops::Range};
 
 pub use data::{Mapping, FILE_BLOCKS_MAX};
 pub use depth::Depth;
-pub use dir::{DirEntry, Entry};
+pub use dir::DirEntry;
 pub use inode::{Inode, Time, BLOCK_LEN, CHANGEABLE_FLAGS, VISIBLE_FLAGS};
+pub use listing::Entry;
 pub use superblock::{DataMode, Defaults};
 pub use write::{
     Attr, Checkpoint, Commit, Named, NewNode, NodeKind, Rename, Renamed, Run, Trim, Trimming,

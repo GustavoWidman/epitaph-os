@@ -374,11 +374,12 @@ fn inline_directories_span_the_inode_and_its_attribute() {
     both_sizes(|sample| {
         let fs = open(&sample.image);
         let dir = sample.ino("inline-dir");
-        let names: Vec<_> = list(&fs, dir)
+        let mut names: Vec<_> = list(&fs, dir)
             .into_iter()
             .map(|(name, ..)| String::from_utf8(name).unwrap())
             .collect();
-        assert_eq!(names, ["one", "two", "three", "four", "five", "six", "sub"]);
+        names.sort();
+        assert_eq!(names, ["five", "four", "one", "six", "sub", "three", "two"]);
         let inode = fs.inode(dir).unwrap();
         assert!(inode.is_inline());
         for name in ["one", "six", "sub"] {

@@ -70,10 +70,10 @@ use vfs::{
     ahead::{Faults, Marks, Nearby, Reads},
     dirty::Due,
     flags, AccessTimes, Acl, AclKind, Acls, Arrival, Cached, Dev, DirEntry, DirectIo, FileOps,
-    FileSystem, FileType, FileUsage, FsStats, Handle, Inode, Known, LastWrites, Metadata, NameLock,
-    NewNode, Page, PageSet, PollEvents, RenameMode, RunSink, SetAttr, Tag, TimeSet, Told,
-    TrimRange, Watcher, WriteAt, WriteErrors, PAGE_SIZE, S_ISGID, S_ISUID, XATTR_CREATE,
-    XATTR_REPLACE,
+    FileSystem, FileType, FileUsage, FsStats, Handle, Inode, Known, LastWrites, Listing, Metadata,
+    NameLock, NewNode, Page, PageSet, PollEvents, RenameMode, RunSink, SetAttr, Tag, TimeSet, Told,
+    TrimRange, Watcher, WriteAt, WriteErrors, LISTING_END, PAGE_SIZE, S_ISGID, S_ISUID,
+    XATTR_CREATE, XATTR_REPLACE,
 };
 
 use crate::{
@@ -5804,10 +5804,19 @@ impl Inode for Node {
     }
 
     fn readdir(&self, cookie: u64, emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> vfs::Result<()> {
+        self.readdir_from(&mut Listing::default(), cookie, emit)
+    }
+
+    fn readdir_from(
+        &self,
+        listing: &mut Listing,
+        cookie: u64,
+        emit: &mut dyn FnMut(DirEntry<'_>) -> bool,
+    ) -> vfs::Result<()> {
         // What the inode says holds only while nothing changes the disk.
         let fs = self.shared.fs.read();
         let raw = self.raw();
-        fs.read_dir(&raw, cookie, &mut |entry| {
+        fs.read_dir_after(&raw, cookie, &listing.after, &mut |entry| {
             emit(DirEntry {
                 ino: u64::from(entry.ino),
                 file_type: Some(file_type(entry.file_type)),
@@ -5816,6 +5825,11 @@ impl Inode for Node {
             })
         })
         .map_err(report)
+    }
+
+    fn listing_end(&self) -> Option<u64> {
+        let fs = self.shared.fs.read();
+        fs.lists_by_hash(&self.raw()).then_some(LISTING_END)
     }
 
     fn readlink(&self) -> vfs::Result<Vec<u8>> {

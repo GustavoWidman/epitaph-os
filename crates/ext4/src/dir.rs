@@ -19,7 +19,7 @@ pub(crate) const ROOT_ENTRIES_AT: usize = 32;
 pub(crate) const NODE_ENTRIES_AT: usize = 8;
 pub(crate) const DX_ENTRY_LEN: usize = 8;
 /// The most index levels an htree has, the root's included.
-const MAX_LEVELS: usize = 3;
+pub(crate) const MAX_LEVELS: usize = 3;
 
 /// What a lookup finds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,16 +27,6 @@ pub struct DirEntry {
     pub ino: u32,
     /// The type the entry records, when the filesystem records types.
     pub file_type: Option<FileType>,
-}
-
-/// One entry `read_dir` emits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Entry<'a> {
-    pub ino: u32,
-    pub file_type: FileType,
-    pub name: &'a [u8],
-    /// The cookie that resumes right after this entry.
-    pub next: u64,
 }
 
 /// The bytes a directory entry with a `name_len`-byte name takes, at least.
@@ -92,7 +82,7 @@ pub(crate) fn walk<'a>(
     Ok(true)
 }
 
-fn is_dot(name: &[u8]) -> bool {
+pub(crate) fn is_dot(name: &[u8]) -> bool {
     name == b"." || name == b".."
 }
 
@@ -153,6 +143,16 @@ pub(crate) struct Level {
     pub(crate) count: usize,
 }
 
+/// The index entry after those that a walk followed: its level, its hash,
+/// whose lowest bit says that the leaf before has names with it, too, and
+/// the block below it.
+#[derive(Clone, Copy)]
+pub(crate) struct Following {
+    level: usize,
+    pub(crate) hash: u32,
+    child: u64,
+}
+
 impl<S: BlockSource> Filesystem<S> {
     /// `name` in directory `dir`: through the htree index when the directory
     /// has a well-formed one, else by scanning its blocks or its inline
@@ -207,54 +207,6 @@ impl<S: BlockSource> Filesystem<S> {
             })?;
         }
         Ok(found)
-    }
-
-    /// Emits the entries of `dir` from `cookie` on, without `.` and `..`,
-    /// until `emit` returns false. Cookie 0 starts; each entry's `next`
-    /// resumes right after it. Cookies are byte positions in the directory
-    /// (for an inline one, in `i_block` followed by `system.data`), so they
-    /// stay valid as long as the filesystem does not change.
-    ///
-    /// Without the `filetype` feature, each entry's type costs an inode read.
-    pub fn read_dir(
-        &self,
-        dir: &Inode,
-        cookie: u64,
-        emit: &mut dyn FnMut(Entry<'_>) -> bool,
-    ) -> Result<(), Error> {
-        if dir.file_type() != FileType::Directory {
-            return Err(Error::NotDir);
-        }
-        let mut visit = |base: u64, at: usize, raw: Raw<'_>| -> Result<bool, Error> {
-            let position = base + at as u64;
-            if position < cookie || raw.ino == 0 || is_dot(raw.name) {
-                return Ok(true);
-            }
-            let file_type = match self.dir_entry(&raw).file_type {
-                Some(file_type) => file_type,
-                None => self.inode(raw.ino)?.file_type(),
-            };
-            Ok(emit(Entry {
-                ino: raw.ino,
-                file_type,
-                name: raw.name,
-                next: position + raw.len as u64,
-            }))
-        };
-        if dir.is_inline() {
-            for (region, base) in self.inline_regions(dir)? {
-                if !walk(region, self.sb.inodes_count, |at, raw| visit(base, at, raw))? {
-                    break;
-                }
-            }
-            return Ok(());
-        }
-        let bs = self.sb.block_size as u64;
-        self.for_each_leaf(dir, cookie / bs, |block, region| {
-            walk(region, self.sb.inodes_count, |at, raw| {
-                visit(block * bs, at, raw)
-            })
-        })
     }
 
     fn dir_entry(&self, raw: &Raw<'_>) -> DirEntry {
@@ -477,12 +429,18 @@ impl<S: BlockSource> Filesystem<S> {
         Ok((block, count))
     }
 
-    fn htree_lookup(&self, dir: &Inode, name: &[u8]) -> Result<Option<DirEntry>, Error> {
+    /// The leaf for the hash that `hash` makes of the index's kind, and the way
+    /// to it, which goes into `path`: how many levels are below the root, the
+    /// hash and the leaf.
+    pub(crate) fn dx_leaf(
+        &self,
+        dir: &Inode,
+        path: &mut [Level; MAX_LEVELS],
+        hash: impl FnOnce(HashKind) -> u32,
+    ) -> Result<(usize, u32, u64), Error> {
         let root = self.dir_block(dir, 0)?;
         let (kind, levels, count) = self.dx_root(dir, &root)?;
-        let hash = name_hash(kind, self.sb.unsigned_hash, self.sb.hash_seed, name);
-
-        let mut path = [Level::default(); MAX_LEVELS];
+        let hash = hash(kind);
         let at = dx_search(&root, ROOT_ENTRIES_AT, count, hash);
         path[0] = Level {
             block: 0,
@@ -501,13 +459,31 @@ impl<S: BlockSource> Filesystem<S> {
             };
             leaf = dx_child(&node, NODE_ENTRIES_AT, at);
         }
+        Ok((levels, hash, leaf))
+    }
+
+    /// Block `leaf`, which the index of `dir` names as a leaf.
+    pub(crate) fn dx_leaf_block(
+        &self,
+        dir: &Inode,
+        leaf: u64,
+    ) -> Result<crate::Bytes<'_, S::Bytes>, Error> {
+        let block = self.dir_block(dir, leaf)?;
+        self.check_leaf(dir, leaf, &block)?;
+        Ok(block)
+    }
+
+    fn htree_lookup(&self, dir: &Inode, name: &[u8]) -> Result<Option<DirEntry>, Error> {
+        let mut path = [Level::default(); MAX_LEVELS];
+        let (levels, hash, mut leaf) = self.dx_leaf(dir, &mut path, |kind| {
+            name_hash(kind, self.sb.unsigned_hash, self.sb.hash_seed, name)
+        })?;
 
         // Entries with the same hash may continue into the following leaves;
         // a directory has no more leaves than blocks.
         let path = &mut path[..=levels];
         for _ in 0..dir.size.div_ceil(self.sb.block_size as u64) {
-            let block = self.dir_block(dir, leaf)?;
-            self.check_leaf(dir, leaf, &block)?;
+            let block = self.dx_leaf_block(dir, leaf)?;
             let mut found = None;
             walk(
                 self.leaf_entries(dir, &block)?,
@@ -538,28 +514,50 @@ impl<S: BlockSource> Filesystem<S> {
         path: &mut [Level],
         hash: u32,
     ) -> Result<Option<u64>, Error> {
+        match self.dx_following(dir, path)? {
+            Some(next) if next.hash & !1 == hash => self.dx_follow(dir, path, next).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// The index entry after those that `path` followed, if there is one.
+    pub(crate) fn dx_following(
+        &self,
+        dir: &Inode,
+        path: &[Level],
+    ) -> Result<Option<Following>, Error> {
         let Some(level) = path.iter().rposition(|level| level.at + 1 < level.count) else {
             return Ok(None);
         };
-        let at = path[level].at + 1;
-        let (next_hash, mut child) = if level == 0 {
+        let entry = |block: &[u8], entries| {
+            let at = path[level].at + 1;
+            Following {
+                level,
+                hash: dx_hash_at(block, entries, at),
+                child: dx_child(block, entries, at),
+            }
+        };
+        Ok(Some(if level == 0 {
             let root = self.dir_block(dir, 0)?;
             self.dx_root(dir, &root)?;
-            (
-                dx_hash_at(&root, ROOT_ENTRIES_AT, at),
-                dx_child(&root, ROOT_ENTRIES_AT, at),
-            )
+            entry(&root, ROOT_ENTRIES_AT)
         } else {
             let (node, _) = self.dx_node(dir, path[level].block)?;
-            (
-                dx_hash_at(&node, NODE_ENTRIES_AT, at),
-                dx_child(&node, NODE_ENTRIES_AT, at),
-            )
-        };
-        if next_hash & !1 != hash {
-            return Ok(None);
-        }
-        path[level].at = at;
+            entry(&node, NODE_ENTRIES_AT)
+        }))
+    }
+
+    /// Moves `path` on to `next` and returns the first leaf below it.
+    pub(crate) fn dx_follow(
+        &self,
+        dir: &Inode,
+        path: &mut [Level],
+        next: Following,
+    ) -> Result<u64, Error> {
+        let Following {
+            level, mut child, ..
+        } = next;
+        path[level].at += 1;
         for deeper in &mut path[level + 1..] {
             let (node, count) = self.dx_node(dir, child)?;
             *deeper = Level {
@@ -569,6 +567,11 @@ impl<S: BlockSource> Filesystem<S> {
             };
             child = dx_child(&node, NODE_ENTRIES_AT, 0);
         }
-        Ok(Some(child))
+        Ok(child)
+    }
+
+    /// The kind of the hashes in a new index.
+    pub(crate) fn hash_kind(&self) -> HashKind {
+        HashKind::from_version(self.sb.def_hash_version).unwrap_or(HashKind::HalfMd4)
     }
 }
