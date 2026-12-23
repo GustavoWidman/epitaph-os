@@ -28,6 +28,7 @@ mod commit;
 mod dir;
 mod extent;
 mod inode;
+mod names;
 mod ops;
 mod search;
 mod trim;

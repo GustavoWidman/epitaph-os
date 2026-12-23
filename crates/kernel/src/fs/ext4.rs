@@ -932,13 +932,20 @@ impl Shared {
     /// sixty-fourth of it. The caller holds `committing`.
     fn checkpoint_if_needed(&self) -> Result<(), Errno> {
         let total = (crate::mm::stats().total_bytes / PAGE) as usize;
-        let checkpoint = {
-            let mut fs = self.fs.write();
-            if !fs.needs_checkpoint() && fs.checkpoint_blocks() <= total / 64 {
-                return Ok(());
-            }
-            fs.prepare_checkpoint().map_err(report)?
+        let is_needed = {
+            let fs = self.fs.read();
+            fs.needs_checkpoint() || fs.checkpoint_blocks() > total / 64
         };
+        match is_needed {
+            true => self.checkpoint(),
+            false => Ok(()),
+        }
+    }
+
+    /// Writes the blocks the log holds to their places. The caller holds
+    /// `committing`.
+    fn checkpoint(&self) -> Result<(), Errno> {
+        let checkpoint = self.fs.write().prepare_checkpoint().map_err(report)?;
         let Some(checkpoint) = checkpoint else {
             return Ok(());
         };
@@ -947,6 +954,21 @@ impl Shared {
             .write()
             .finish_checkpoint(checkpoint, written)
             .map_err(report)
+    }
+
+    /// Makes `change` to the superblocks and brings them to their places at
+    /// once, as programs read them there while the filesystem is mounted.
+    fn change_superblocks(
+        &self,
+        change: impl Fn(&mut Filesystem<Source>) -> Result<(), Error>,
+    ) -> Result<(), Errno> {
+        {
+            let _changing = self.start_change()?;
+            self.change(change)?;
+        }
+        let _one = self.turn_to_commit();
+        self.commit_in_turn(None)?;
+        self.checkpoint()
     }
 
     /// Makes everything written so far durable: `sync`, `syncfs` and the
@@ -2328,6 +2350,14 @@ impl FileSystem for Ext4Fs {
 
     fn uuid(&self) -> Option<[u8; 16]> {
         Some(self.shared.fs.read().stats().uuid)
+    }
+
+    fn label(&self) -> Option<[u8; 16]> {
+        Some(self.shared.fs.read().stats().label)
+    }
+
+    fn set_label(&self, label: [u8; 16]) -> vfs::Result<()> {
+        self.shared.change_superblocks(|fs| fs.set_label(label))
     }
 
     fn source(&self) -> Option<String> {

@@ -672,6 +672,10 @@ pub fn ioctl(fd: i32, cmd: u32, arg: u64) -> Result {
         Ioctl::EXT4_IOC_SHUTDOWN if !is_device(&file) => {
             shut_down(file.path().ok_or(Errno::ENOTTY)?, arg)
         }
+        Ioctl::FS_IOC_GETFSLABEL | Ioctl::FS_IOC_SETFSLABEL if !is_device(&file) => {
+            let sets = Ioctl(cmd) == Ioctl::FS_IOC_SETFSLABEL;
+            label(file.path().ok_or(Errno::ENOTTY)?, sets, arg)
+        }
         Ioctl::FIONREAD
             if file
                 .path()
@@ -745,6 +749,30 @@ fn shut_down(path: &Path, arg: u64) -> Result {
         _ => return Err(Errno::EINVAL),
     };
     filesystem.shut_down(last)?;
+    Ok(0)
+}
+
+/// `FS_IOC_GETFSLABEL` and `FS_IOC_SETFSLABEL` on the filesystem of `path`.
+fn label(path: &Path, sets: bool, arg: u64) -> Result {
+    let filesystem = path.filesystem();
+    let old = filesystem.label().ok_or(Errno::ENOTTY)?;
+    // One byte more than a label can have, for the zero after its end.
+    let mut label = [0; 17];
+    if !sets {
+        label[..old.len()].copy_from_slice(&old);
+        uaccess::write(arg, &label)?;
+        return Ok(0);
+    }
+    process::require(Capability::SysAdmin)?;
+    label = uaccess::read(arg)?;
+    let len = label.iter().position(|&byte| byte == 0);
+    label[len.ok_or(Errno::EINVAL)?..].fill(0);
+    if path.read_only() {
+        return Err(Errno::EROFS);
+    }
+    let mut new = old;
+    new.copy_from_slice(&label[..old.len()]);
+    filesystem.set_label(new)?;
     Ok(0)
 }
 
