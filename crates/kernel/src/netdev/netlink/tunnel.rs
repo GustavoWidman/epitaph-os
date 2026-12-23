@@ -350,8 +350,11 @@ pub fn change_tunnel(
     }
     tunnel.change(next)?;
     if let Some(mtu) = tunnel.mtu_after(&held, interface) {
+        // The tunnel has its new settings by now: whatever the way is like,
+        // the interface gets the closest MTU that it takes.
+        let mtu = mtu.max(tunnel.min_mtu()).min(interface.max_mtu);
         let net = &interface.net;
-        net.change(|draft| draft.set_mtu(interface.index, mtu))?;
+        let _ = net.change(|draft| draft.set_mtu(interface.index, mtu));
     }
     interface.announce();
     Ok(())
