@@ -101,6 +101,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "origin"
+version = "0.1.0"
+dependencies = [
+ "cases",
+]
+
+[[package]]
 name = "programs"
 version = "0.1.0"
 dependencies = [

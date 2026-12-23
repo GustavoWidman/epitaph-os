@@ -288,6 +288,9 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
         || !systems.is_empty()
     {
         let mut bins = vec!["runner"];
+        let proxies = boots
+            .iter()
+            .any(|boot| boot.expected.iter().any(|test| test == PROXY_BENCH));
         let user_tests = user_tests(boots, &suites.user);
         if user {
             let is_applet = |test: &UserTest| matches!(test, UserTest::Applet(_));
@@ -305,6 +308,9 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
         }
         if services {
             bins.extend(["peer", "probe"]);
+        }
+        if proxies {
+            bins.push("origin");
         }
         if !systems.is_empty() {
             bins.extend(["listening", "journal-files"]);
@@ -545,6 +551,12 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
                     busybox.programs[0].join("bin/busybox"),
                 ));
             }
+            if selected(PROXY_BENCH) {
+                tools.push(("apps/origin".into(), binaries.join("origin")));
+                for program in nix_store::fetch(arch.proxies_env())?.programs {
+                    paths.add(program)?;
+                }
+            }
             if selected("apps::liburing") {
                 paths.add(liburing_tests(arch)?)?;
             }
@@ -693,6 +705,9 @@ fn rust_programs(target: Target) -> Result<PathBuf, String> {
     run_command(&mut build, &format!("build the Rust tests for {triple}"))?;
     Ok(output.join(triple).join("debug"))
 }
+
+/// The only test that needs the proxies and the origin behind them.
+pub(super) const PROXY_BENCH: &str = "apps::bench_proxy";
 
 /// The store path of liburing's tests.
 fn liburing_tests(target: Target) -> Result<PathBuf, String> {
