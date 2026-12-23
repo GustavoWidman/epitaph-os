@@ -57,6 +57,8 @@ pub(super) const TESTS: &[Test] = &[
     ("late_cpu", late_cpu),
     ("failed_try", failed_try),
     ("locked_counter", locked_counter),
+    #[cfg(target_arch = "aarch64")]
+    ("waited_lock", waited_lock),
     ("split_lock", split_lock),
     ("store_then_look", store_then_look),
     ("passed_lock", passed_lock),
@@ -261,6 +263,70 @@ fn locked_counter() -> TestResult {
     check(
         total == threads as u64 * INCREMENTS,
         "increments under the lock were lost",
+    )
+}
+
+/// A CPU that lets go of a lock and wants it again at once leaves it to one
+/// that waited meanwhile. The host may stop the one that waits, so half of the
+/// rounds are enough. Without a rule for it, it gets there first in few.
+#[cfg(target_arch = "aarch64")]
+fn waited_lock() -> TestResult {
+    const ROUNDS: usize = 1000;
+    /// How long a round has the lock while the other CPU waits for it.
+    const HELD: Duration = Duration::from_micros(20);
+    let cpus: Vec<usize> = percpu::online().iter().take(2).collect();
+    let &[one, other] = &cpus[..] else {
+        return Ok(());
+    };
+    // The last round that the other CPU had the lock in.
+    let lock = Arc::new(IrqSpinLock::new(0));
+    // The round that has begun, and the last that the other CPU came to.
+    let rounds = Arc::new([const { AtomicUsize::new(0) }; 2]);
+    let deadline = time::now() + PATIENCE;
+    let join = Join::new();
+    let shared = (lock.clone(), rounds.clone());
+    join.spawn_on(only(other), move || {
+        let (lock, [begun, come]) = (&shared.0, &*shared.1);
+        for round in 1..=ROUNDS {
+            while begun.load(Ordering::Acquire) < round {
+                check(time::now() < deadline, "a round did not begin")?;
+                crate::sync::relax();
+            }
+            come.store(round, Ordering::Release);
+            *lock.lock() = round;
+        }
+        Ok(())
+    })?;
+    let left = Arc::new(AtomicUsize::new(0));
+    let count = left.clone();
+    join.spawn_on(only(one), move || {
+        let [begun, come] = &*rounds;
+        for round in 1..=ROUNDS {
+            let held = lock.lock();
+            begun.store(round, Ordering::Release);
+            while come.load(Ordering::Acquire) < round {
+                check(time::now() < deadline, "the other CPU did not come")?;
+                crate::sync::relax();
+            }
+            let until = time::now() + HELD;
+            while time::now() < until {
+                crate::sync::relax();
+            }
+            drop(held);
+            if *lock.lock() == round {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+            while *lock.lock() < round {
+                check(time::now() < deadline, "the other CPU got no lock")?;
+                crate::sync::relax();
+            }
+        }
+        Ok(())
+    })?;
+    join.wait(2)?;
+    check(
+        left.load(Ordering::Relaxed) >= ROUNDS / 2,
+        "a CPU took a lock again that another waited for",
     )
 }
 
