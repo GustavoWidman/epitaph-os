@@ -331,13 +331,19 @@ pub fn open_files(pid: u64, count: u64) -> io::Result<()> {
     set.map(drop).map_err(io::Error::from_raw_os_error)
 }
 
+/// What each of the journal's files holds.
+fn files() -> io::Result<Vec<String>> {
+    let machine = fs::read_to_string("/etc/machine-id")?;
+    let files = fs::read_dir(format!("/run/log/journal/{}", machine.trim()))?;
+    files
+        .map(|file| Ok(String::from_utf8_lossy(&fs::read(file?.path())?).into_owned()))
+        .collect()
+}
+
 /// The numbers in `sync-<number>;` in the journal's files.
 fn stored() -> io::Result<BTreeSet<u32>> {
-    let machine = fs::read_to_string("/etc/machine-id")?;
     let mut found = BTreeSet::new();
-    for file in fs::read_dir(format!("/run/log/journal/{}", machine.trim()))? {
-        let data = fs::read(file?.path())?;
-        let text = String::from_utf8_lossy(&data);
+    for text in files()? {
         for part in text.split("MESSAGE=sync-").skip(1) {
             let number = part.split(';').next().unwrap_or_default();
             found.extend(number.parse::<u32>());
@@ -346,13 +352,34 @@ fn stored() -> io::Result<BTreeSet<u32>> {
     Ok(found)
 }
 
+/// Waits until the writer has caught up after a loss, and then until the
+/// journal's files tell of all that is missing.
+pub fn lost() -> io::Result<()> {
+    let state = until(|s| s["ready"] == 1 && s["lost"] > 0 && s["queued"] == 0)?;
+    let start = "MESSAGE=journal writer lost or could not confirm ";
+    let end = format!(" records, {} since boot", state["lost"]);
+    let tells = |text: &String| {
+        let mut notices = text.split(start).skip(1);
+        notices.any(|n| {
+            n.trim_start_matches(|c: char| c.is_ascii_digit())
+                .starts_with(&end)
+        })
+    };
+    while !files()?.iter().any(tells) {
+        sleep(Duration::from_millis(200));
+    }
+    Ok(())
+}
+
 /// Writes as many lines, each by itself, and leaves in `longest` for how
-/// many milliseconds one of them was held at most.
+/// many milliseconds one of them was held at most. The lines are long, so
+/// that a thousand of them fill the socket.
 pub fn lines(count: u32, longest: &str) -> io::Result<()> {
     let mut held = Duration::ZERO;
     for number in 0..count {
+        let line = format!("line-{number:0>200}\n");
         let start = Instant::now();
-        io::stdout().write_all(format!("line-{number}\n").as_bytes())?;
+        io::stdout().write_all(line.as_bytes())?;
         held = held.max(start.elapsed());
     }
     fs::write(longest, held.as_millis().to_string())
