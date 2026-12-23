@@ -61,6 +61,8 @@ fn settings_become_the_files_of_the_group() {
         ("", "memory.max", "max"),
         ("MemoryMax=64M", "memory.max", "67108864"),
         ("MemoryMax=10000", "memory.max", "8192"),
+        ("MemoryMax=1", "memory.max", "0"),
+        ("MemoryHigh=4095", "memory.high", "0"),
         ("MemoryMax=50%", "memory.max", "4294967296"),
         ("MemoryMax=1G\nMemoryMax=infinity", "memory.max", "max"),
         ("MemoryHigh=1G", "memory.high", "1073741824"),
