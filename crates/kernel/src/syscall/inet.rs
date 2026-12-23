@@ -215,7 +215,7 @@ pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result<Arc<OpenFile>
             protocol if protocol == icmp => {
                 may_ping(&net)?;
                 let made = programs::make(family, kind, protocol)?;
-                (Socket::Raw(RawSocket::new_ping(family, owner, net)), made)
+                (Socket::Raw(RawSocket::new_ping(family, owner, net)?), made)
             }
             _ => return Err(Errno::EPROTONOSUPPORT),
         },
@@ -228,7 +228,7 @@ pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result<Arc<OpenFile>
             };
             net.require(Capability::NetRaw)?;
             let made = programs::make(family, kind, protocol.into())?;
-            let socket = RawSocket::new(family, protocol, owner, net);
+            let socket = RawSocket::new(family, protocol, owner, net)?;
             (Socket::Raw(socket), made)
         }
         _ => return Err(Errno::ESOCKTNOSUPPORT),

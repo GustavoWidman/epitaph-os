@@ -15,6 +15,7 @@
 
 use alloc::{collections::VecDeque, format, sync::Arc, vec::Vec};
 use core::{
+    convert::Infallible,
     fmt::Write,
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
@@ -42,6 +43,7 @@ use super::{
 use crate::{
     fs::nameless::socket_inode,
     inet::filter::{Filter, Seen},
+    mm::asked,
     namespace::{Net, NetNs},
     poll::Head,
     process::cred,
@@ -135,23 +137,40 @@ impl Hook {
 #[derive(Default)]
 pub struct Hooks {
     /// By the inode numbers of the sockets.
-    published: Published<Vec<Hook>>,
+    published: Published<Arc<Vec<Hook>>>,
     /// How many of them are active.
     active: AtomicUsize,
 }
 
 impl Hooks {
-    fn change<T>(&self, change: impl FnOnce(&mut Vec<Hook>) -> T) -> T {
+    /// Changes a copy of the list, which has room for one more, and publishes
+    /// that. `ENOMEM` if there is no memory for it.
+    fn change<T>(&self, change: impl FnOnce(&mut Vec<Hook>) -> T) -> Result<T, Errno> {
+        self.replace(|count| asked::room(count + 1), change)
+    }
+
+    /// The same for what cannot fail and makes the list no longer.
+    fn change_anyway<T>(&self, change: impl FnOnce(&mut Vec<Hook>) -> T) -> T {
+        let room = |count| Ok::<_, Infallible>(Vec::with_capacity(count));
+        let Ok(result) = self.replace(room, change);
+        result
+    }
+
+    fn replace<T, E>(
+        &self,
+        room: impl FnOnce(usize) -> Result<Vec<Hook>, E>,
+        change: impl FnOnce(&mut Vec<Hook>) -> T,
+    ) -> Result<T, E> {
         let mut published = self.published.lock();
-        let mut hooks = published
-            .current()
-            .map(|hooks| Vec::clone(hooks))
-            .unwrap_or_default();
+        let old = published.current();
+        let old: &[Hook] = old.map_or(&[], |hooks| hooks);
+        let mut hooks = room(old.len())?;
+        hooks.extend_from_slice(old);
         let result = change(&mut hooks);
         let active = hooks.iter().filter(|hook| hook.active()).count();
-        published.publish(hooks);
+        published.publish(Arc::new(hooks));
         self.active.store(active, Ordering::Relaxed);
-        result
+        Ok(result)
     }
 
     /// Whether a socket is bound that may take a frame.
@@ -491,7 +510,7 @@ impl PacketSocket {
             let number = socket.inode.ino;
             let at = hooks.partition_point(|other| other.socket.inode.ino < number);
             hooks.insert(at, hook);
-        });
+        })?;
         Ok(socket)
     }
 
@@ -512,14 +531,14 @@ impl PacketSocket {
         self.net.packets.change(|hooks| {
             let hook = hooks.iter_mut().find(|hook| self.is(hook));
             change(hook.ok_or(Errno::EBADF)?)
-        })
+        })?
     }
 
     /// Takes the socket off every interface and gives back what it asked
     /// them for.
     pub fn close(&self) {
         let hooks = &self.net.packets;
-        hooks.change(|hooks| hooks.retain(|hook| !self.is(hook)));
+        hooks.change_anyway(|hooks| hooks.retain(|hook| !self.is(hook)));
         for (member, _) in core::mem::take(&mut *self.members.lock()) {
             let _ = member.ask(&self.net, false);
         }
@@ -633,7 +652,7 @@ pub(super) fn links_changed(net: &Net, config: &Config, changes: &[Change]) {
     if !hooks.is_some_and(|hooks| hooks.iter().any(changed)) {
         return;
     }
-    let down = net.packets.change(|hooks| {
+    let down = net.packets.change_anyway(|hooks| {
         let mut down = Vec::new();
         for hook in hooks.iter_mut().filter(|hook| changed(hook)) {
             hook.running = !hook.running;

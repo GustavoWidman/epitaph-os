@@ -449,6 +449,7 @@ impl NetlinkSocket {
         });
         {
             let mut sockets = socket.net.netlink.lock();
+            asked::grow(&mut sockets, 1)?;
             let number = socket.inode.ino;
             let at = sockets.partition_point(|other| other.inode.ino < number);
             sockets.insert(at, socket.clone());

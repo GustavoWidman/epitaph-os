@@ -18,7 +18,7 @@ use abi::Errno;
 use net::ports::{bind, connect, datagram, Order, UsedUp};
 
 use super::{flow_hash, now, sent_hash, Family, Sent, Table};
-use crate::sync::IrqSpinLock;
+use crate::{mm::asked, sync::IrqSpinLock};
 
 pub const SHARDS: usize = 64;
 
@@ -211,6 +211,7 @@ impl<S> Ports<S> {
             {
                 return Err(Errno::EADDRINUSE);
             }
+            asked::grow(&mut shard, 1)?;
             shard.push(entry);
             return Ok(port);
         }
@@ -242,7 +243,7 @@ impl<S> Ports<S> {
                     false => Order::Halves,
                 };
                 let ports = connect(low..=high, order, start, range.width(), random as u32);
-                self.take_first(entry, ports, |_, held| shares(held))
+                self.take_first(entry, ports, |_, held| shares(held))?
                     .inspect(|&(port, tried)| {
                         let further = (tried as u32).max((random >> 32) as u32 % 8);
                         self.hint.fetch_add(further * step, Ordering::Relaxed);
@@ -253,40 +254,46 @@ impl<S> Ports<S> {
             }
             Taker::Stream => {
                 let ports = bind(low..=high, entry.reuseaddr, random);
-                self.take_first(entry, ports, |entry, held| !entry.meets(held))
+                self.take_first(entry, ports, |entry, held| !entry.meets(held))?
             }
             Taker::Datagram => {
                 let ports = datagram(low..=high, random as u32);
-                self.take_first(entry, ports, |entry, held| !entry.meets(held))
+                self.take_first(entry, ports, |entry, held| !entry.meets(held))?
             }
         };
         taken.map(|(port, _)| port).ok_or(Errno::EADDRINUSE)
     }
 
     /// Gives the entry the first of `ports` that it `shares` with all its
-    /// holders, and tells how many it tried before.
+    /// holders, and tells how many it tried before. `ENOMEM` if there is no
+    /// memory for one more in the list of that port.
     fn take_first(
         &self,
         mut entry: Entry<S>,
         ports: impl Iterator<Item = u16>,
         shares: impl Fn(&Entry<S>, &Entry<S>) -> bool,
-    ) -> Option<(u16, usize)> {
+    ) -> Result<Option<(u16, usize)>, Errno> {
         for (tried, port) in ports.enumerate() {
             let mut shard = self.shard(port).lock();
             let mut held = shard.iter().filter(|held| held.port == port);
             if held.all(|held| shares(&entry, held)) {
                 entry.port = port;
+                asked::grow(&mut shard, 1)?;
                 shard.push(entry);
-                return Some((port, tried));
+                return Ok(Some((port, tried)));
             }
         }
-        None
+        Ok(None)
     }
 
     /// Adds an entry without checking for conflicts: a connection a
-    /// listener accepted shares the listener's port.
-    pub fn add(&self, entry: Entry<S>) {
-        self.shard(entry.port).lock().push(entry);
+    /// listener accepted shares the listener's port. `ENOMEM` if there is no
+    /// memory for it.
+    pub fn add(&self, entry: Entry<S>) -> Result<(), Errno> {
+        let mut shard = self.shard(entry.port).lock();
+        asked::grow(&mut shard, 1)?;
+        shard.push(entry);
+        Ok(())
     }
 
     pub fn remove(&self, port: u16, socket: *const S) {
