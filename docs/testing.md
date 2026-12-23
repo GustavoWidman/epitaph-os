@@ -62,9 +62,9 @@ Each machine boots only the images it needs. The guest gets the names to run thr
 
 ## Soak testing
 
-`--repeat N` and `--for DURATION` (using `s`, `m`, `h`, `d` or combinations such as `1h30m`) build the selected images once and repeat the selected tests across fresh boots, one machine at a time unless `--jobs` says otherwise. When both are given, the run stops when either limit is reached. Combine them with any filter and with `--arch`, `--kernel`, `--accel`, `--release`, `--cpus` or `--json`.
+`--repeat N` and `--for DURATION` (using `s`, `m`, `h`, `d` or combinations such as `1h30m`) build the selected images once and repeat the selected tests across fresh boots, one machine at a time unless `--jobs` says otherwise. When both are given, the run stops when either limit is reached. Combine them with any filter and with `--arch`, `--kernel`, `--accel`, `--release`, `--cpus` or `--json`. A filter that no test matches ends the run with an error after its first round, before any summary.
 
-`--vary-smp` rotates each round through 1, 2, 4 and 8 CPUs, omitting counts above the host's CPU count, and records the CPU count with every result. Duplicate catalog CPU variants (such as `user` at 4 and 1 CPUs) are collapsed to one boot per round.
+`--vary-smp` rotates each round through 1, 2, 4 and 8 CPUs, omitting counts above the host's CPU count, and records the CPU count with every result. Duplicate catalog CPU variants (such as `user` at 4 and 1 CPUs) are collapsed to one boot per round, with `--cpus` too. Boots that differ in anything else, such as the one without a screen for `user::headless_vt`, all run.
 
 Every failure — a kernel panic, an exception, a failed test assertion, or a hang that exceeds a test or boot timeout — is archived in a directory of its own under `build/<arch>/soak/`:
 

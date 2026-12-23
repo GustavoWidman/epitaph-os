@@ -1099,7 +1099,7 @@ pub(crate) struct Boot<'a> {
 }
 
 /// What sets a boot apart from that of the catalog.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct Variant {
     /// Reused across the two journal boots.
     pub(super) journal: Option<PathBuf>,
@@ -1118,6 +1118,39 @@ pub(crate) struct Variant {
 }
 
 impl Boot<'_> {
+    /// Whether only the number of CPUs sets it apart from `other`.
+    pub(super) fn is_same_but_for_cpus(&self, other: &Boot<'_>) -> bool {
+        // Whoever adds a field has to say here whether it counts.
+        let Boot {
+            kernel,
+            target,
+            accel,
+            cpus: _,
+            disk,
+            kind,
+            scripts,
+            expected,
+            only,
+            without,
+            shared,
+            variant,
+        } = self;
+        let is_machine = (kernel, target, accel, disk, kind, variant)
+            == (
+                &other.kernel,
+                &other.target,
+                &other.accel,
+                &other.disk,
+                &other.kind,
+                &other.variant,
+            );
+        let names = scripts.iter().map(|script| &script.name);
+        let runs = names.eq(other.scripts.iter().map(|script| &script.name))
+            && (expected, only, without, shared)
+                == (&other.expected, &other.only, &other.without, &other.shared);
+        is_machine && runs
+    }
+
     /// How long it may take on a host of its own, which tells the long boots
     /// from the short ones.
     pub(super) fn time_limit(&self) -> Duration {
