@@ -1,6 +1,8 @@
-//! The units made from `/etc/fstab` and the kernel's console, as
-//! `systemd-fstab-generator` and `systemd-getty-generator` make them.
+//! Generators: where their programs are, and the units made from `/etc/fstab`
+//! and the kernel's console, as `systemd-fstab-generator` and
+//! `systemd-getty-generator` make them.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::defaults::is_network;
@@ -11,6 +13,85 @@ use crate::name::{escape, normalize_path, Kind, Name};
 pub enum Generated {
     File { path: String, text: String },
     Link { path: String, target: String },
+}
+
+/// Where the generators of the system are, the first winning.
+pub const DIRECTORIES: [&str; 4] = [
+    "/run/systemd/system-generators",
+    "/etc/systemd/system-generators",
+    "/usr/local/lib/systemd/system-generators",
+    "/usr/lib/systemd/system-generators",
+];
+/// The names of the generators that the manager has in itself. A mask or a
+/// program of one of them in [`DIRECTORIES`] stands in its place.
+pub const FSTAB_GENERATOR: &str = "systemd-fstab-generator";
+pub const GETTY_GENERATOR: &str = "systemd-getty-generator";
+pub const DEBUG_GENERATOR: &str = "systemd-debug-generator";
+pub const RUN_GENERATOR: &str = "systemd-run-generator";
+
+/// What a name in one of [`DIRECTORIES`] stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Found {
+    /// A link to `/dev/null` or an empty file: no generator of that name runs.
+    Mask,
+    Program,
+    /// Nothing to run, which hides no later one.
+    Neither,
+}
+
+/// The programs that directories like [`DIRECTORIES`] name, each with its
+/// path, or with nothing if it is masked. `list` has the names in a
+/// directory, and `look` says what is at a path.
+pub fn programs(
+    directories: &[&str],
+    list: &dyn Fn(&str) -> Vec<String>,
+    look: &dyn Fn(&str) -> Found,
+) -> BTreeMap<String, Option<String>> {
+    let mut programs = BTreeMap::new();
+    for directory in directories {
+        for name in list(directory) {
+            if is_hidden_or_backup(&name) || programs.contains_key(&name) {
+                continue;
+            }
+            let path = format!("{directory}/{name}");
+            match look(&path) {
+                Found::Mask => programs.insert(name, None),
+                Found::Program => programs.insert(name, Some(path)),
+                Found::Neither => continue,
+            };
+        }
+    }
+    programs
+}
+
+/// A file that systemd passes over in a directory of programs.
+fn is_hidden_or_backup(name: &str) -> bool {
+    const SUFFIXES: [&str; 18] = [
+        "ignore",
+        "rpmnew",
+        "rpmsave",
+        "rpmorig",
+        "dpkg-old",
+        "dpkg-new",
+        "dpkg-tmp",
+        "dpkg-dist",
+        "dpkg-bak",
+        "dpkg-backup",
+        "dpkg-remove",
+        "ucf-new",
+        "ucf-old",
+        "ucf-dist",
+        "swp",
+        "bak",
+        "old",
+        "new",
+    ];
+    name.starts_with('.')
+        || name.ends_with('~')
+        || matches!(name, "lost+found" | "aquota.user" | "aquota.group")
+        || name
+            .rsplit_once('.')
+            .is_some_and(|(_, suffix)| SUFFIXES.contains(&suffix))
 }
 
 /// Filesystems nobody writes to, which need no check.

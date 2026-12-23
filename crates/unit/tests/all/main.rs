@@ -14,6 +14,7 @@ mod devices;
 mod emergency;
 mod entries;
 mod freeze;
+mod generators;
 mod grammar;
 mod install;
 mod kill;
