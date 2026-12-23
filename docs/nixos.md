@@ -527,7 +527,7 @@ Run `bash tests/nixos/sysctl.sh` to check strict sysctl builds and the runtime e
 
 On Linux, set `NIXOS_TMPFILES` to a colon-separated list of built system profiles and run `cargo test --manifest-path userspace/init/Cargo.toml compiled_tmpfiles -- --nocapture`. The comparison needs root to change owners and `systemd-tmpfiles` on PATH. It runs both implementations twice on separate scratch trees in `/dev/shm` and compares file types, modes, owners, contents and link targets. Run `bash tests/nixos/tmpfiles.sh` to check strict builds and runtime exceptions.
 
-As under systemd on NixOS, a bare command name in an `ExecStart=` or other `Exec` line is looked up only in the systemd package's `bin/` unless the unit sets `ExecSearchPath=`. Use an absolute path for other programs.
+As under systemd on NixOS, a bare command name in an `ExecStart=` or other `Exec` line is looked up only in the systemd package's `bin/` unless the unit sets `ExecSearchPath=`. Use an absolute path for other programs. A command with the `|` prefix runs under `/bin/sh`, where systemd takes the user's shell.
 
 The system bus can start `systemd-machined` on demand. Its unit names `org.freedesktop.machine1` with `BusName=`, so the manager waits for that name before reporting the service active.
 

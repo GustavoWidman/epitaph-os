@@ -2184,6 +2184,10 @@ impl<F: Files> Manager<F> {
         let entry = &self.units[unit];
         let mut environment = with.environment;
         environment.push(("INVOCATION_ID".to_string(), entry.invocation.clone()));
+        let task = match task {
+            Task::Run(command) if command.shell => Task::Run(command.through_shell()),
+            task => task,
+        };
         self.actions.push(Action::Spawn(Box::new(Spawn {
             unit,
             group: self.group(unit),
