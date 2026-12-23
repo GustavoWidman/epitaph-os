@@ -69,10 +69,10 @@ use ext4::{BlockSource, DataMode, Defaults, Error, Filesystem, Options};
 use vfs::{
     ahead::{Faults, Marks, Nearby, Reads},
     dirty::Due,
-    flags, Acl, AclKind, Acls, Arrival, Cached, Dev, DirEntry, DirectIo, FileOps, FileSystem,
-    FileType, FileUsage, FsStats, Handle, Inode, Known, LastWrites, Metadata, NameLock, NewNode,
-    Page, PageSet, PollEvents, RenameMode, SetAttr, Tag, TimeSet, Told, TrimRange, Watcher,
-    WriteAt, WriteErrors, PAGE_SIZE, S_ISGID, S_ISUID, XATTR_CREATE, XATTR_REPLACE,
+    flags, AccessTimes, Acl, AclKind, Acls, Arrival, Cached, Dev, DirEntry, DirectIo, FileOps,
+    FileSystem, FileType, FileUsage, FsStats, Handle, Inode, Known, LastWrites, Metadata, NameLock,
+    NewNode, Page, PageSet, PollEvents, RenameMode, SetAttr, Tag, TimeSet, Told, TrimRange,
+    Watcher, WriteAt, WriteErrors, PAGE_SIZE, S_ISGID, S_ISUID, XATTR_CREATE, XATTR_REPLACE,
 };
 
 use crate::{
@@ -4820,13 +4820,14 @@ impl Inode for Node {
         Ok(())
     }
 
-    fn awaits_access(&self) -> bool {
-        now().sec >= self.read_until.load(Ordering::Relaxed)
+    fn awaits_access(&self, times: AccessTimes) -> bool {
+        match self.read_until.load(Ordering::Relaxed) {
+            i64::MAX => false,
+            until => times == AccessTimes::Strict || now().sec >= until,
+        }
     }
 
-    /// Follows the `relatime` rule: the time moves when the file changed
-    /// since, or after a day.
-    fn accessed(&self) {
+    fn accessed(&self, times: AccessTimes) {
         const DAY: i64 = 86400;
         let now = now();
         {
@@ -4843,7 +4844,11 @@ impl Inode for Node {
                 0
             };
             self.read_until.store(until, Ordering::Relaxed);
-            if now.sec < until {
+            let is_kept = match times {
+                AccessTimes::Relative => now.sec < until,
+                AccessTimes::Strict => until == i64::MAX || raw.atime == now,
+            };
+            if is_kept {
                 return;
             }
         }

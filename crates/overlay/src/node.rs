@@ -15,9 +15,9 @@ use core::{
 use abi::{FallocFlags, OpenFlags};
 use spin::{Mutex, RwLock};
 use vfs::{
-    ahead::Nearby, Access, Acl, AclKind, Arrival, Cached, Change, Dev, DirEntry, DirectIo, Errno,
-    FileType, FileUsage, Inode, Known, Metadata, NewNode, Page, Refresh, RenameMode, Result,
-    SetAttr, Shown, SleepyMutex, Tag, Told, Watcher, WriteAt, S_ISGID,
+    ahead::Nearby, Access, AccessTimes, Acl, AclKind, Arrival, Cached, Change, Dev, DirEntry,
+    DirectIo, Errno, FileType, FileUsage, Inode, Known, Metadata, NewNode, Page, Refresh,
+    RenameMode, Result, SetAttr, Shown, SleepyMutex, Tag, Told, Watcher, WriteAt, S_ISGID,
 };
 
 use crate::{
@@ -724,6 +724,21 @@ impl Inode for Node {
     ) -> Result<usize> {
         self.shared
             .as_mounter(|| self.data()?.read_to(offset, len, sink))
+    }
+
+    fn awaits_access(&self, times: AccessTimes) -> bool {
+        let body = self.body.read();
+        body.upper
+            .as_ref()
+            .is_some_and(|upper| upper.inode.awaits_access(times))
+    }
+
+    /// Reads change nothing in a lower layer.
+    fn accessed(&self, times: AccessTimes) {
+        let upper = self.body.read().upper.as_ref().map(|it| it.inode.clone());
+        if let Some(upper) = upper {
+            upper.accessed(times);
+        }
     }
 
     fn next_data(&self, from: u64) -> Result<Option<Range<u64>>> {

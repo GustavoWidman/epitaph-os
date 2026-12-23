@@ -626,6 +626,15 @@ pub enum Change {
 /// The device number of a whiteout.
 pub const WHITEOUT_DEV: Dev = Dev::new(0, 0);
 
+/// When a read moves the access time of a file, as its mount says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessTimes {
+    /// The first time after a change, and once a day: `relatime`.
+    Relative,
+    /// Every time: `strictatime`.
+    Strict,
+}
+
 /// A filesystem object. The VFS checks permissions, resolves names, and
 /// handles `.` and `..`; an inode sees only plain names of its own entries.
 ///
@@ -661,12 +670,12 @@ pub trait Inode: Any + Send + Sync {
 
     /// Whether [`Inode::accessed`] may have something to do. Every read asks,
     /// so the answer has to be cheap.
-    fn awaits_access(&self) -> bool {
+    fn awaits_access(&self, _times: AccessTimes) -> bool {
         false
     }
 
     /// Records a read through a mount that keeps access times.
-    fn accessed(&self) {}
+    fn accessed(&self, _times: AccessTimes) {}
 
     /// Adds to a `statx` result what only the filesystem knows, with the
     /// fields of `mask` that cost something.

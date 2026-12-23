@@ -98,7 +98,7 @@ fn write_batch(
     }
 
     let now = node.now();
-    let mut state = node.state.lock();
+    let mut state = node.change();
     let Body::Regular(data) = &mut state.body else {
         unreachable!("a regular file stays one");
     };

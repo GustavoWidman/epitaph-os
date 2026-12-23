@@ -21,8 +21,8 @@ use crate::path::{Path, STATX_ATTRS_KNOWN, STATX_BASIC_STATS, STATX_SIZE};
 use crate::position::Position;
 use crate::xattr::SocketXattrs;
 use crate::{
-    Access, Cred, Dev, DirectIo, Errno, FileType, Flow, Inode, Metadata, Refresh, Result, SetAttr,
-    TimeSet, Told, WriteAt, WriteErrors, PAGE_SIZE,
+    Access, AccessTimes, Cred, Dev, DirectIo, Errno, FileType, Flow, Inode, Metadata, MountFlags,
+    Refresh, Result, SetAttr, TimeSet, Told, WriteAt, WriteErrors, PAGE_SIZE,
 };
 
 /// Appends the next bytes that a program writes to a buffer, which has room
@@ -1114,12 +1114,17 @@ impl OpenFile {
     #[inline]
     pub fn accessed(&self, bytes: usize) {
         if let Some(path) = &self.path {
-            if path.inode().awaits_access()
+            let flags = path.mount_flags();
+            let times = match flags.contains(MountFlags::RELATIME) {
+                true => AccessTimes::Relative,
+                false => AccessTimes::Strict,
+            };
+            if !flags.contains(MountFlags::NOATIME)
+                && path.inode().awaits_access(times)
                 && !self.flags().contains(OpenFlags::O_NOATIME)
-                && !path.mount_flags().contains(crate::MountFlags::NOATIME)
                 && !path.read_only()
             {
-                path.inode().accessed();
+                path.inode().accessed(times);
             }
         }
         if bytes > 0 {
