@@ -9,6 +9,8 @@ use core::{
     time::Duration,
 };
 
+use handover::parts::Clock;
+
 use crate::{
     arch::{CurrentArch, Platform},
     vdso,
@@ -164,24 +166,55 @@ impl Current {
 }
 
 static HAS_CLOCK: AtomicBool = AtomicBool::new(false);
+static GOES_ON: AtomicBool = AtomicBool::new(false);
 
-/// Starts the monotonic clock and reads the wall clock once. Runs after
-/// `Platform::init_platform` has calibrated the tick rate.
-pub fn init() {
+/// Starts the monotonic clock and reads the wall clock once, or goes on with
+/// both as the last kernel `left` them. Runs after `Platform::init_platform`
+/// has calibrated the tick rate.
+pub fn init(left: Option<&Clock>) {
+    let clock = CurrentArch::rtc_unix_seconds();
+    HAS_CLOCK.store(clock.is_some(), Ordering::Relaxed);
+    let Clock {
+        base_ticks,
+        base_nanos,
+        nanos_per_tick,
+        wall_offset,
+        boot_ticks,
+        boot_nanos_per_tick,
+    } = match left {
+        Some(left) => left.clone(),
+        None => from_the_start(clock.unwrap_or(0) * NANOS_PER_SECOND),
+    };
+    GOES_ON.store(left.is_some(), Ordering::Relaxed);
+    BOOT_TICKS.store(boot_ticks, Ordering::Relaxed);
+    CURRENT.write(Params {
+        base_ticks,
+        base_nanos,
+        nanos_per_tick,
+        wall_offset,
+    });
+    // From here on `runs` says so, and whoever waits for a time gets there.
+    NOMINAL.store(boot_nanos_per_tick, Ordering::Release);
+}
+
+/// The clocks of a machine that starts now, when the wall clock reads `wall`.
+fn from_the_start(wall: u64) -> Clock {
     let hz = CurrentArch::clock_hz();
     let nominal = ((u128::from(NANOS_PER_SECOND) << 32) / u128::from(hz)) as u64;
     let boot = CurrentArch::clock_ticks();
-    let clock = CurrentArch::rtc_unix_seconds();
-    HAS_CLOCK.store(clock.is_some(), Ordering::Relaxed);
-    BOOT_TICKS.store(boot, Ordering::Relaxed);
-    CURRENT.write(Params {
+    Clock {
         base_ticks: boot,
         base_nanos: 0,
         nanos_per_tick: nominal,
-        wall_offset: clock.unwrap_or(0) * NANOS_PER_SECOND,
-    });
-    // From here on `runs` says so, and whoever waits for a time gets there.
-    NOMINAL.store(nominal, Ordering::Release);
+        wall_offset: wall,
+        boot_ticks: boot,
+        boot_nanos_per_tick: nominal,
+    }
+}
+
+/// Whether the clocks go on from the last kernel.
+pub fn goes_on() -> bool {
+    GOES_ON.load(Ordering::Relaxed)
 }
 
 /// Whether the wall clock was set by one that the kernel reads itself.
