@@ -317,6 +317,31 @@ impl Machine {
         self.queue_with(name, "tbf", &options);
     }
 
+    /// The bytes that wait to leave interface `name`, and how many packets
+    /// its queueing discipline dropped.
+    pub fn backlog(&self, name: &str) -> (u32, u32) {
+        const RTM_GETQDISC: u16 = 38;
+        const TCA_STATS2: u16 = 7;
+        const TCA_STATS_QUEUE: u16 = 3;
+        let index = self.index(name).to_ne_bytes();
+        let request = Request::new(RTM_GETQDISC, NLM_F_DUMP, 35, &[0; 20]);
+        let queues = dump(&self.netlink, request, RTM_NEWQDISC, 35);
+        let is_root = |queue: &&Message| {
+            queue.body[4..8] == index && queue.body[12..16] == TC_H_ROOT.to_ne_bytes()
+        };
+        let root = queues.iter().find(is_root).expect("a queueing discipline");
+        let body = root.attr(20, TCA_STATS2).expect("statistics");
+        let statistics = Message {
+            kind: 0,
+            flags: 0,
+            seq: 0,
+            body,
+        };
+        let queue = statistics.attr(0, TCA_STATS_QUEUE).expect("a backlog");
+        let word = |at: usize| u32::from_ne_bytes(queue[at..at + 4].try_into().unwrap());
+        (word(4), word(8))
+    }
+
     /// The names of the interfaces, in the order they are listed.
     pub fn names(&self) -> Vec<String> {
         let request = Request::new(RTM_GETLINK, NLM_F_DUMP, 8, &link_body(0, 0, 0));

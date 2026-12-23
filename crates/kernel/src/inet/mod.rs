@@ -51,6 +51,7 @@ use abi::Errno;
 use bpf::socket::Kind as Event;
 use net::{
     bytes::Checksum,
+    charge::{self, SendMemory},
     exception::Exceptions,
     frag::{self, Reassembler},
     hash::{Ends, Secret},
@@ -1226,6 +1227,7 @@ impl<'a> Queue<'a> {
         From {
             queue: self,
             sender,
+            memory: None,
         }
     }
 
@@ -1286,11 +1288,25 @@ impl net::tcp::Output for Queue<'_> {
 pub struct From<'a, 'net> {
     queue: &'a mut Queue<'net>,
     sender: Sender,
+    /// What data takes, if it may wait somewhere.
+    memory: Option<&'a Arc<SendMemory>>,
+}
+
+impl<'a, 'net> From<'a, 'net> {
+    /// The same, with data counted in `memory`.
+    pub fn counted(self, memory: Option<&'a Arc<SendMemory>>) -> From<'a, 'net> {
+        From { memory, ..self }
+    }
 }
 
 impl net::tcp::Output for From<'_, '_> {
-    fn send(&mut self, packet: Packet) {
+    fn send(&mut self, mut packet: Packet) {
         self.queue.net.inet.stats.tcp_out(&packet);
+        // An acknowledgment that waits holds nothing up.
+        if let Some(memory) = self.memory.filter(|_| !packet.payload.is_empty()) {
+            let cost = charge::size_of_stream(packet.payload.len());
+            packet.charge = Some(memory.charge(cost));
+        }
         self.queue.send_from(packet, self.sender.clone());
     }
 
@@ -1311,6 +1327,11 @@ impl net::tcp::Output for From<'_, '_> {
             Counter::AckCompressed => Stat::AckCompressed,
         };
         self.queue.net.inet.stats.count(false, stat);
+    }
+
+    fn has_room(&mut self, limit: impl FnOnce() -> usize) -> bool {
+        let waits = self.memory.filter(|memory| memory.taken() != 0);
+        waits.is_none_or(|memory| memory.is_below(limit()))
     }
 
     fn resent(&mut self, segments: u32) {
