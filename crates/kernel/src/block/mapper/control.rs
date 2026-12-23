@@ -20,6 +20,7 @@ use vfs::{Dev, FileOps, OpenFile, PollEvents, Result};
 
 use super::{table::Table, Mapped, Slot, DISKS, MAJOR, MINORS};
 use crate::{
+    mm::asked,
     process::{
         self,
         signal::{self, Restart},
@@ -139,9 +140,7 @@ impl Call {
         if size > MOST {
             return Err(Errno::ENOMEM);
         }
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(size).map_err(|_| Errno::ENOMEM)?;
-        bytes.resize(size, 0);
+        let mut bytes = asked::filled(0, size)?;
         let copied = uaccess::copy_from_user(arg, &mut bytes);
         let buffer = Secret::new(bytes);
         copied?;
@@ -163,7 +162,7 @@ impl Call {
         Ok(Call {
             header,
             buffer,
-            reply: Reply::new(size.saturating_sub(DATA))?,
+            reply: Reply::new(asked::room(size.saturating_sub(DATA))?),
         })
     }
 
