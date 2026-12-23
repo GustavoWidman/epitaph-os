@@ -33,7 +33,7 @@ let
   part = name: description: pkgs.stdenv.mkDerivation {
     pname = "epitaph-${name}";
     inherit version src;
-    nativeBuildInputs = [ rust ];
+    nativeBuildInputs = [ rust pkgs.removeReferencesTo ];
     dontConfigure = true;
     buildPhase = ''
       runHook preBuild
@@ -46,8 +46,13 @@ let
       directory = "${vendor}"
       EOF
       cargo xtask package ${arch} $out --part ${name}
+      # The place of a panic names a file of the crates' sources. The name and
+      # the line stay, but for Nix the program no longer needs the sources,
+      # which are ten times its size.
+      find $out -type f -exec remove-references-to -t ${vendor} {} +
       runHook postBuild
     '';
+    allowedReferences = [ ];
     dontInstall = true;
     # They are for no Linux loader, or static already.
     dontFixup = true;
