@@ -4,6 +4,10 @@
 //! A datagram is delivered under the lock of the one socket it is for,
 //! found through the sharded port table; sending takes the sender's lock
 //! only to read its addresses.
+//!
+//! What a socket sends to other machines takes part of its send buffer until
+//! it is on the ring of a card, or dropped. A datagram for this machine is in
+//! the queue of its receiver when the send returns, so it takes none.
 
 use alloc::{
     collections::VecDeque,
@@ -12,6 +16,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
+    mem,
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
@@ -19,7 +24,7 @@ use core::{
 use abi::{Errno, Ioctl};
 use buffer::Buffer;
 use net::{
-    gso,
+    charge, gso,
     ip::{self, Datagram, Route},
     wire::{ethernet::ethertype, udp, Malformed},
     Bytes, Payload,
@@ -38,7 +43,7 @@ use super::{
 use crate::{
     fs::nameless::socket_inode,
     namespace::{Net, NetNs},
-    netdev::ioctl,
+    netdev::{ioctl, send_buffer::SendBuffer, socket::WRITABLE},
     poll::Head,
     process::{signal::Restart, with_cred},
     stamp::{self, Last, Stamps},
@@ -60,7 +65,6 @@ pub fn max_payload(dst: IpAddr) -> usize {
 }
 
 const READABLE: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
-const WRITABLE: PollEvents = PollEvents(PollEvents::OUT.0 | PollEvents::WRNORM.0);
 
 /// A received datagram.
 pub struct Message {
@@ -256,6 +260,7 @@ pub struct UdpSocket {
     state: IrqSpinLock<State>,
     head: Arc<Head>,
     inode: OwnedInode,
+    buffer: SendBuffer,
 }
 
 /// Puts `more` behind `data`, with room for as much again if it has to move.
@@ -282,17 +287,21 @@ fn may_autobind() -> Result<(), Errno> {
 
 impl UdpSocket {
     /// How much is in `queue`: of the next datagram, or of the one that is
-    /// held back.
+    /// held back and those that wait on their way out.
     pub fn queued(&self, queue: super::Held) -> i32 {
         let state = self.state.lock();
         let bytes = match queue {
             super::Held::Received => state.inbox.next_len(),
-            super::Held::Sent => state.pending.as_ref().map_or(0, |packet| packet.data.len()),
+            super::Held::Sent => {
+                let pending = state.pending.as_ref().map_or(0, |packet| packet.data.len());
+                pending + self.buffer.taken()
+            }
         };
         bytes as i32
     }
 
     pub fn new(family: Family, owner: Owner, net: NetNs) -> Arc<UdpSocket> {
+        let head = Arc::new(Head::new());
         Arc::new_cyclic(|me| UdpSocket {
             me: me.clone(),
             family,
@@ -321,11 +330,12 @@ impl UdpSocket {
                 pending: None,
                 next_id: 0,
             }),
-            head: Arc::new(Head::new()),
             inode: socket_inode(match family {
                 Family::V4 => c"UDP",
                 Family::V6 => c"UDPv6",
             }),
+            buffer: SendBuffer::new(&head),
+            head,
         })
     }
 
@@ -523,14 +533,36 @@ impl UdpSocket {
     /// datagram, or as several in one packet that is cut as late as it can
     /// be. With `more` or under a cork it waits for the sends that follow,
     /// and after such a send `data` goes with what is there already.
+    /// It waits for room in the send buffer unless `nonblocking`.
     pub fn send(
         &self,
-        data: Bytes,
+        mut data: Bytes,
         to: Option<SocketAddr>,
         asked: &Asked,
         more: bool,
+        nonblocking: bool,
     ) -> Result<usize, Errno> {
+        let ready = || {
+            let state = self.state.lock();
+            let is_over = state.errors.pending.is_some() || state.write_shut;
+            is_over || self.buffer.has_room(state.options.send_space())
+        };
+        let timeout = || self.state.lock().options.send_timeout;
         let length = data.len();
+        let send = || self.try_send(&mut data, to, asked, more);
+        self.buffer.send(nonblocking, timeout, ready, send)?;
+        Ok(length)
+    }
+
+    /// [`Self::send`] if there is room for it, or `false`, which leaves `data`
+    /// where it is.
+    fn try_send(
+        &self,
+        data: &mut Bytes,
+        to: Option<SocketAddr>,
+        asked: &Asked,
+        more: bool,
+    ) -> Result<bool, Errno> {
         let mut state = self.autobound()?;
         if let Some(error) = state.errors.pending.take() {
             return Err(error);
@@ -546,8 +578,10 @@ impl UdpSocket {
             && asked.mark.is_none()
             && asked.tos.is_none()
             && !state.options.freebind;
-        let outgoing = if let Some(mut first) = state.pending.take() {
-            join(&mut first.data, &data);
+        // The first piece of a datagram waits for room, for all of them.
+        let is_first = state.pending.is_none();
+        let mut outgoing = if let Some(mut first) = state.pending.take() {
+            join(&mut first.data, data);
             first
         } else if let Some(path) = state
             .local_path
@@ -559,7 +593,7 @@ impl UdpSocket {
                 options: asked.over(state.options),
                 path,
                 segment: asked.segment.unwrap_or(state.segment),
-                data,
+                data: mem::take(data),
             }
         } else {
             let dst = match to {
@@ -600,7 +634,7 @@ impl UdpSocket {
                 options,
                 path,
                 segment: asked.segment.unwrap_or(state.segment),
-                data,
+                data: mem::take(data),
             }
         };
         let Outgoing { dst, options, .. } = &outgoing;
@@ -612,12 +646,17 @@ impl UdpSocket {
             let too_long = options.no_packet(&outgoing.path, true);
             return Err(self.too_long(state, *dst, too_long));
         }
+        let most = state.options.send_space();
+        if is_first && self.net.may_wait(&outgoing.path) && !self.buffer.has_room(most) {
+            *data = mem::take(&mut outgoing.data);
+            return Ok(false);
+        }
         if more || state.cork {
             state.pending = Some(outgoing);
         } else {
             self.transmit(outgoing, state)?;
         }
-        Ok(length)
+        Ok(true)
     }
 
     /// Release the socket before building and delivering the datagram.
@@ -705,6 +744,13 @@ impl UdpSocket {
             packet.checksum = net::bytes::Checksum::Valid;
         }
         packet.gso = segment.map(|size| size as u16);
+        if self.net.may_wait(&path) {
+            let cost = match segment {
+                Some(_) => charge::size_of(0) + packet.len(),
+                None => charge::size_of_pieces(packet.len(), path.mtu),
+            };
+            packet.charge = Some(self.buffer.charge(cost));
+        }
         let sent = options.stamps.transmit().then(|| {
             let data = if options.stamps.only_time() {
                 Vec::new()
@@ -946,7 +992,9 @@ impl UdpSocket {
         state.local_path = None;
         let id = state.options.stamps.id();
         let reuse = (state.options.reuseaddr, state.options.reuseport);
+        let buffer = state.options.send_buffer;
         change(&mut state.options);
+        let has_other_room = state.options.send_buffer != buffer;
         // A program can decide to share a port after binding it. Both
         // bind and receive look at the copy in the port table.
         let current = (state.options.reuseaddr, state.options.reuseport);
@@ -957,6 +1005,10 @@ impl UdpSocket {
         }
         if !id && state.options.stamps.id() {
             state.next_id = 0;
+        }
+        drop(state);
+        if has_other_room {
+            self.head.notify(WRITABLE);
         }
     }
 
@@ -979,7 +1031,10 @@ impl UdpSocket {
         if state.errors.any() {
             ready = ready | errors::events(&state.options);
         }
-        ready | WRITABLE
+        if self.buffer.is_half_free(state.options.send_space()) {
+            ready = ready | WRITABLE;
+        }
+        ready
     }
 
     fn release(&self) {
@@ -1023,7 +1078,7 @@ impl UdpSocket {
                 .unwrap_or_else(|| SocketAddr::new(self.family.any(), 0)),
             // `TCP_ESTABLISHED` for a connected socket, `TCP_CLOSE` else.
             state: if state.remote.is_some() { 1 } else { 7 },
-            send_queue: 0,
+            send_queue: self.buffer.taken() as u32,
             receive_queue: state.inbox.queued() as u32,
             uid: state.options.owner.uid,
             inode: self.inode.ino,
@@ -1180,8 +1235,8 @@ impl FileOps for UdpSocket {
         self.write_owned(file, Bytes::copy_from(buf))
     }
 
-    fn write_owned(&self, _file: &OpenFile, buf: Bytes) -> vfs::Result<usize> {
-        self.send(buf, None, &Asked::default(), false)
+    fn write_owned(&self, file: &OpenFile, buf: Bytes) -> vfs::Result<usize> {
+        self.send(buf, None, &Asked::default(), false, file.nonblocking())
     }
 
     fn poll(&self, _file: &OpenFile) -> PollEvents {

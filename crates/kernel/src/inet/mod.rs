@@ -232,7 +232,7 @@ pub struct Common {
 
 /// The size of a buffer, unless a program set none. It takes four bytes, as a
 /// TCP socket has no room to spare.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BufferSize(Option<NonZeroU32>);
 
 impl BufferSize {
@@ -1085,6 +1085,13 @@ impl Net {
             || self.packets.watched()
             || self.inet.raw.has_taps()
             || self.inet.shaped.load(Ordering::Acquire)
+    }
+
+    /// Whether what takes `path` may wait on its way out, and so is charged to
+    /// the send buffer of its socket.
+    #[inline]
+    pub fn may_wait(&self, path: &Path) -> bool {
+        path.local.is_none() || self.inet.shaped.load(Ordering::Acquire)
     }
 
     /// Counts `length` bytes that went to a socket of this machine without the

@@ -1812,7 +1812,7 @@ pub fn send(
     raw_flags: u32,
 ) -> Result {
     let flags = flags(socket, raw_flags)?;
-    let nonblocking = file.nonblocking();
+    let nonblocking = file.nonblocking() || flags.dont_wait;
     let total = source.len();
     if let (Socket::Udp(_), Some(name)) = (socket, to) {
         process::with_cred(|cred| match &cred.domain {
@@ -1876,7 +1876,7 @@ pub fn send(
         Socket::Udp(udp) => {
             let length = datagram(socket, total)?;
             let data = source.gather(0, length).inspect_err(|_| udp.discard())?;
-            udp.send(data, to, &asked, flags.more)
+            udp.send(data, to, &asked, flags.more, nonblocking)
         }
         Socket::Raw(raw) => {
             let length = datagram(socket, total)?;
