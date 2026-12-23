@@ -18,8 +18,9 @@ inherit whether i want them or not. epitaph keeps the nixpkgs binaries and the a
 built against, and replaces the kernel underneath with one small enough to read, written in
 rust and measured against linux at every step.
 
-the target is one of my fleet hosts, a small aarch64 vm, booting epitaph instead of nixos and
-running its services unchanged. `docs/roadmap.md` lists what stands between here and there.
+one of my hosts, a small aarch64 vm, runs epitaph from its own disk. nixos is still in its boot
+menu, and the machine goes back to it by itself when epitaph doesn't come up. `docs/roadmap.md`
+has the milestones on the way to a whole fleet.
 
 ## how it boots
 
@@ -56,12 +57,16 @@ behind that sit the pieces a linux program expects to find:
 - **terminals** on the firmware display with usb and ps/2 keyboards, on the serial port, on
   the virtio console of a hypervisor or as pseudo-terminals from `/dev/ptmx`, with job control.
   nixpkgs' `sshd` logs an ordinary user in over loopback, privilege separation and sandbox on.
-- **files** through a vfs with tmpfs, procfs, devtmpfs, devpts, cgroup2, overlayfs and ext4, read-write
-  through a jbd2 journal that replays what linux leaves behind. file data lives in a page cache that `read`,
+- **files** through a vfs with tmpfs, procfs, devtmpfs, devpts, cgroup2, overlayfs, vfat and ext4.
+  ext4 is read-write through a jbd2 journal that replays what linux leaves behind. file data lives in a page cache that `read`,
   `mmap` and `execve` share, so mapping a library or starting a program maps cache pages instead
   of copying them. blocks are picked only when a flusher or an `fsync` writes the data back, and
   `O_DIRECT` skips the cache. an overlay has no page cache of its own: it maps the pages of the
   layer a file is in, and what it writes down about its layers is what linux writes down.
+- **[cairn](docs/cairn.md)**, a copy-on-write filesystem of epitaph's own that keeps a checksum of
+  every block. a system can have its root on it, but the module for nixos machines wants ext4.
+- **swap** on partitions, disks and files, and **encrypted disks** through a device mapper that knows
+  `linear` and `crypt`, enough for `cryptsetup` to open luks1 and luks2 volumes.
 - **loop devices** turn files into disks for `losetup` and `mount -o loop`, including files on tmpfs
   and on another loop mount.
 - **nixos**: a configuration with openssh and nginx boots off an ext4 disk under epitaph's own pid 1,
@@ -79,13 +84,15 @@ behind that sit the pieces a linux program expects to find:
 - **a firewall**: nftables with sets, maps, connection tracking and nat, for each network namespace.
   `nft`, `iptables`, `ipset` and `conntrack` from nixpkgs run unmodified and list their rules as linux does,
   and the nixos firewall runs on either backend.
+- **programs of the other architecture**, x86_64 on aarch64 and the other way round, through a
+  [translator](docs/translation.md) that the service manager registers at boot on nixos.
 - **event loops** get `epoll`, `poll`, `select`, `eventfd`, `timerfd`, `signalfd`, posix timers, pipes and unix
   sockets with descriptor passing. python's asyncio runs on them unmodified.
 - **asynchronous i/o** through `io_uring` and linux's older aio. what can finish at once does so in
   the submitting call, sockets and disks call back when they are ready, and a thread is only
   used for what has to sleep. liburing's own tests and qemu's block layer run on it.
 - **tcp/ip** over loopback, virtio-net, intel ethernet and usb ethernet. tcp, udp, icmp and raw sockets for ipv4 and
-  ipv6, with arp, neighbor discovery and slaac, and no lock shared by every packet. it routes
+  ipv6, with arp, neighbor discovery, slaac and duplicate address detection, and no lock shared by every packet. it routes
   between interfaces by tables and rules, bridges them, and gives programs tun and tap devices:
   `ip`, `bridge` and `ss` set it up and look at it, and `wireguard-go` runs a tunnel through it. python's `http.server` answers `urllib` over `127.0.0.1`, `::1` and `localhost`
   unmodified, busybox `udhcpc` leases an address for `eth0` and `ip` shows it, and nixpkgs' `curl`
@@ -95,8 +102,9 @@ behind that sit the pieces a linux program expects to find:
   virtio-blk, virtio-scsi, sata and nvme disks and network cards with a queue per cpu when the device
   offers several, gpt partitions, and a 16550, pl011 or virtio console. usb ethernet on xhci covers
   cdc ecm, ncm and rndis. the experimental rtl8152, rtl8153 and rtl8156 driver has only host tests.
-  `/sys` lays it all out as linux does and the kernel announces each device, so
-  the stock udev names disks and network cards as usual.
+  on aarch64 the serial port is the one the firmware's tables name. a watchdog in the kernel resets a
+  machine whose kernel or pid 1 hangs. `/sys` lays it all out as linux does and the kernel announces
+  each device, so the stock udev names disks and network cards as usual.
 
 how fast is it? these are both kernels as guests on the same apple m6 core, release builds, the same
 binaries, the median of three runs:
@@ -233,6 +241,52 @@ expect, and a unit file in `/etc/systemd/system` is a service after `systemctl d
 Dec 16 15:45:35 epitaph udhcpc[2]: udhcpc: lease of 10.0.2.15 obtained from 10.0.2.2, lease time 86400
 ```
 
+## on a nixos machine
+
+a machine that runs nixos with systemd-boot can run epitaph from the same root filesystem. add the
+module to its flake:
+
+```nix
+{
+  inputs.epitaph.url = "github:GustavoWidman/epitaph-os";
+  outputs = { nixpkgs, epitaph, ... }: {
+    nixosConfigurations.machine = nixpkgs.lib.nixosSystem {
+      modules = [
+        ./configuration.nix
+        epitaph.nixosModules.default
+        { boot.epitaph.enable = true; }
+      ];
+    };
+  };
+}
+```
+
+then switch and restart:
+
+```bash
+nixos-rebuild switch
+reboot
+
+# as root: which system runs, which one is installed and which one it falls back to
+epitaph-installed status
+```
+
+each generation then holds two systems, the nixos you had and a second half built for epitaph's
+service manager, and each half gets its own entry in systemd-boot. epitaph's entry has one try.
+systemd-boot takes the try before it starts the kernel, and `epitaph-confirm.service` gives it back
+once `multi-user.target` is up, the network is online and sshd answers, if you have one. the
+service manager restarts a boot that doesn't get there, and the kernel resets it after 300 seconds
+if even that fails. with no try left the machine starts nixos and stays there until the next
+switch. if the firmware can't count tries, which the first boot finds out, epitaph starts only when
+you ask for it with `bootctl set-oneshot`. `/etc`, `/var` and `/nix` are the same on both sides.
+
+it needs systemd-boot 260 or newer and a plain ext4 root, without lvm, raid or luks below it and
+with `/nix`, `/etc`, `/usr` and `/var` on it, and with secure boot on the machine just keeps
+starting nixos. have another way to
+reset the machine the first time: a hang in the firmware is out of everyone's reach.
+[docs/installed.md](docs/installed.md) has the options, the ways a boot can fail and how to remove
+it again.
+
 ## building rust programs for epitaph
 
 `nix develop .#epitaph` gives cargo a standard library for each architecture.
@@ -300,29 +354,31 @@ add each kind of test.
 
 ## sharp edges
 
-- **the network has only met qemu's.** qemu's user network offers one queue and no checksum or
-  segmentation offload, so the driver's code for those has never seen a device. there is no
-  duplicate address detection. bridges don't speak spanning tree, so a loop of them is a loop,
-  and ipv6 datagrams larger than the mtu get `EMSGSIZE` instead of fragments.
+- **most drivers have only met qemu.** the intel, usb, sata and nvme ones have never seen the
+  hardware they are written for, and the realtek one has only host tests.
+- **the network has gaps.** bridges don't speak spanning tree, so a loop of them is a loop. ipv6
+  datagrams larger than the mtu get `EMSGSIZE` instead of fragments, and fragments that arrive are
+  dropped. a tcp segment lost at the very end of a transfer waits for the retransmission timeout.
 - **the firewall has no flowtables.** it filters ip, arp, bridges and individual devices.
-  the `recent` match and some other extensions are missing. `docs/architecture.md` has the
-  whole list.
+  `nfnetlink_queue`, connection helpers (so active ftp) and all of `iptables-legacy` are missing.
+  `docs/architecture.md` has the whole list.
 - **ext4 runs its journal in ordered mode only.** it reads and writes 1, 2 and 4 KiB blocks
-  on disks whose logical sectors fit them. quota, `meta_bg`, encryption, verity and casefold
-  are refused.
-- **foreign programs require a [translator](docs/translation.md).** without one installed
-  the kernel returns `ENOEXEC`. the [kernel interface](docs/translators.md) describes
+  on disks whose logical sectors fit them. it refuses encryption and casefold, and mounts
+  filesystems with quota, `meta_bg` or verity read-only. xfs, btrfs, zfs and nfs aren't there.
+- **foreign programs require a [translator](docs/translation.md).** without one registered, as in
+  the images that boot into a shell, the kernel returns `ENOEXEC`. the [kernel interface](docs/translators.md) describes
   what tracing and core dumps can see.
 - **old cpus leak, and it lets them.** on a cpu with meltdown (intel before cascade lake,
   cortex-a75) any program can read all memory, containers included, so don't run anything
   there that you don't trust. a line at boot says so, and `docs/architecture.md` lists the
   other leaks and what is guarded.
 - **some of a unit file is only read.** under epitaph's own pid 1 services run in their sandbox,
-  but a few settings, such as `IPAccounting` and `BPFProgram`, are named in
+  but a few settings, such as `IOWeight`, `AllowedCPUs` and `IPAccounting`, are named in
   `systemctl status` as not applied, and a service that wants a disk image for its root doesn't
-  start. the manager serves its private d-bus socket and the system bus.
-- **it has only met qemu.** on aarch64 that is its `virt` and `sbsa-ref` machines, and no real
-  hardware has booted it.
+  start. automounts are mounted at boot instead of at the first use.
+- **one kind of real machine has booted it.** that is a cloud vm on an arm server, with a hypervisor
+  between epitaph and the metal. everything else was qemu, on aarch64 its `virt` and `sbsa-ref`
+  machines.
 
 ## file structure
 
@@ -332,20 +388,28 @@ add each kind of test.
 │   ├── kernel/        # the kernel, with arch/x86_64 and arch/aarch64 beside the shared code
 │   ├── loader/        # the uefi loader systemd-boot starts
 │   ├── boot/          # what the loader hands the kernel
+│   ├── efi/           # uefi's runtime services, and the variables of `efivarfs`
+│   ├── smbios/        # what the firmware says the machine is
 │   ├── abi/           # the linux abi as personalities, tables generated from the headers
 │   ├── cred/          # users, groups and capabilities, and linux's rules for changing them
+│   ├── errata/        # which cpus leak or misbehave, by linux's lists
 │   ├── keys/          # keys and keyrings, and who may use them
 │   ├── clock/         # the arithmetic of timers, and how ntp steers the clock
 │   ├── sched/         # which thread runs next, and who may ask to be it
 │   ├── pids/          # the numbers of processes in nested pid namespaces
 │   ├── cgroup/        # the tree of control groups and linux's rules for it
+│   ├── pressure/      # how long tasks wait for a cpu, memory or a disk, counted as linux does
 │   ├── bpf/           # checks and runs classic bpf filters and the programs that limit devices
 │   ├── landlock/      # what a program gives up for itself and its children
 │   ├── ptrace/        # stops, register sets and hardware breakpoints, as a debugger sees them
 │   ├── coredump/      # what a core dump holds and where it goes
 │   ├── backtrace/     # the calls on a stack, found without frame pointers
+│   ├── translate/     # x86_64 and arm instructions turned into each other
 │   ├── klog/          # the kernel's log as a ring of bytes
 │   ├── buffer/        # bytes that one owner fills and many share
+│   ├── order/         # a store that the other cpus see before this one looks elsewhere
+│   ├── ram/           # where a machine has memory, and the holes between
+│   ├── swap/          # swap areas, their slots and the entries that stand for a page
 │   ├── random/        # the random number generator behind getrandom and the vdso
 │   ├── vfs/           # inodes, dentries, mounts, path resolution and tmpfs
 │   ├── overlay/       # several directories shown as one, with linux's layout on disk
@@ -353,9 +417,16 @@ add each kind of test.
 │   ├── screen/        # console cells, scrollback, fonts and rendering
 │   ├── tty/           # the linux tty line discipline as a pure state machine
 │   ├── ext4/          # ext4 and its jbd2 journal, tested against e2fsck and linux
+│   ├── fat/           # fat12, fat16 and fat32
+│   ├── cairn/         # the copy-on-write filesystem, without a disk, a lock or a clock
+│   ├── cairn-check/   # reads a cairn volume and says what is wrong with it
+│   ├── cairn-device/  # what cairn asks of a disk
+│   ├── checksum/      # crc-32c, on the cpu's instructions where it has them
 │   ├── ipc/           # system v objects and posix message queues
 │   ├── uring/         # the rings of io_uring, and the order its requests run in
 │   ├── gpt/           # gpt partition tables
+│   ├── mapper/        # the tables and ioctls of the device mapper
+│   ├── aes/           # aes-xts for encrypted disks
 │   ├── virtio/        # virtqueues
 │   ├── scsi/          # scsi disk commands and the answers to them
 │   ├── spcr/          # the serial port that acpi names
@@ -364,9 +435,14 @@ add each kind of test.
 │   ├── usb/           # xHCI rings, USB descriptors, bulk storage and HID reports
 │   ├── uevent/        # the events that tell udev of devices, and the requests for one
 │   ├── net/           # tcp/ip as pure state machines, tested over simulated lossy links
+│   ├── queue/         # the queues in front of a network card: fq, fq_codel and their kind
+│   ├── intel-net/     # the registers and descriptors of intel's ethernet controllers
 │   ├── filter/        # nftables, iptables' extensions, connection tracking and nat
 │   ├── cpio/          # the initramfs format
 │   ├── unit/          # systemd's unit files and the state machine that runs them, without i/o
+│   ├── dbus/          # the wire format of d-bus
+│   ├── activation/    # the files, users and secrets that a nixos generation puts in place
+│   ├── service-script/ # runs the shell wrappers of services without a shell
 │   └── xtask/         # images, qemu, the test runner and the abi generator
 ├── userspace/
 │   ├── rootfs/        # files laid over busybox in every image
@@ -374,10 +450,17 @@ add each kind of test.
 │   ├── disk-initramfs/ # the init that mounts the disk and switches root
 │   ├── epitaph/       # the calls of epitaph's own, for programs made for it
 │   ├── init/          # the service manager, pid 1 of the shell's images and of nixos, and its systemctl
+│   ├── journal/       # writes the journal files that `journalctl` reads
+│   ├── translator/    # the program that runs binaries of the other architecture
+│   ├── cairn/         # makes, fills and checks cairn volumes
 │   └── tests/         # the userspace tests, their runner, and the suites of the other images
-├── nixos/             # the nixos system the tests boot, and how any host evaluates one
+├── nixos/             # the nixos system the tests boot, how any host evaluates one, and in
+│                      # `installed/` the module for a machine that has nixos
 ├── tests/
 │   ├── console/       # console scripts
+│   ├── journal/       # what the journal's writer and reader do, on both kernels
+│   ├── nixos/         # nixos systems, and the life of an installed machine
+│   ├── translate/     # the programs that try the translator
 │   └── expected-failures
 ├── loader/            # systemd-boot configuration
 ├── targets/           # custom target specs, kept for reference
