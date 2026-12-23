@@ -113,7 +113,21 @@ pub struct Entry<S> {
     pub device: u32,
     /// The peer of a connected socket.
     pub remote: Option<SocketAddr>,
+    /// None for closed connections, all of which with the same rights to the
+    /// port share an entry.
     pub socket: Weak<S>,
+    /// How many of those there are.
+    pub closed: u32,
+}
+
+/// What closed connections hold of a port. The entry with the same is theirs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Closed {
+    pub family: Family,
+    pub v6only: bool,
+    pub reuseaddr: bool,
+    pub reuseport: bool,
+    pub device: u32,
 }
 
 impl<S> Entry<S> {
@@ -153,10 +167,24 @@ impl<S> Entry<S> {
         if self.reuseaddr && held.reuseaddr && !held.listening && !self.listening {
             return false;
         }
-        if self.reuseport && held.reuseport && self.uid == held.uid {
-            return false;
+        // Whose a closed connection was does not count.
+        let same_user = held.closed != 0 || self.uid == held.uid;
+        !(self.reuseport && held.reuseport && same_user)
+    }
+
+    /// Whether it is the entry of closed connections with these rights.
+    fn is_of(&self, port: u16, addr: IpAddr, closed: Closed) -> bool {
+        self.closed != 0 && self.port == port && self.addr == addr && self.rights() == closed
+    }
+
+    fn rights(&self) -> Closed {
+        Closed {
+            family: self.family,
+            v6only: self.v6only,
+            reuseaddr: self.reuseaddr,
+            reuseport: self.reuseport,
+            device: self.device,
         }
-        true
     }
 
     fn is(&self, socket: *const S) -> bool {
@@ -297,7 +325,58 @@ impl<S> Ports<S> {
     }
 
     pub fn remove(&self, port: u16, socket: *const S) {
-        self.shard(port).lock().retain(|held| !held.is(socket));
+        let mut shard = self.shard(port).lock();
+        if let Some(at) = shard.iter().position(|held| held.is(socket)) {
+            shard.swap_remove(at);
+        }
+    }
+
+    /// The connection of `socket`, which has the address `addr`, holds `port`
+    /// without its socket from here on, until [`Ports::let_go`]. The socket
+    /// `keeps` its own hold if a program picked the port and has it open. None
+    /// if there is no memory for the connection's.
+    pub fn close(&self, port: u16, socket: *const S, addr: IpAddr, keeps: bool) -> Option<Closed> {
+        let mut shard = self.shard(port).lock();
+        let at = shard.iter().position(|held| held.is(socket))?;
+        let held = &shard[at];
+        let (rights, uid, port_range) = (held.rights(), held.uid, held.port_range);
+        if !keeps {
+            shard.swap_remove(at);
+        }
+        let others = shard.iter_mut().find(|held| held.is_of(port, addr, rights));
+        if let Some(others) = others {
+            others.closed += 1;
+            return Some(rights);
+        }
+        asked::grow(&mut shard, 1).ok()?;
+        shard.push(Entry {
+            port_range,
+            addr,
+            port,
+            family: rights.family,
+            v6only: rights.v6only,
+            reuseaddr: rights.reuseaddr,
+            reuseport: rights.reuseport,
+            listening: false,
+            uid,
+            device: rights.device,
+            remote: None,
+            socket: Weak::new(),
+            closed: 1,
+        });
+        Some(rights)
+    }
+
+    /// One closed connection fewer holds `port`.
+    pub fn let_go(&self, port: u16, addr: IpAddr, rights: Closed) {
+        let mut shard = self.shard(port).lock();
+        let theirs = |held: &Entry<S>| held.is_of(port, addr, rights);
+        if let Some(at) = shard.iter().position(theirs) {
+            shard[at].closed -= 1;
+            if shard[at].closed == 0 {
+                shard.swap_remove(at);
+            }
+        }
     }
 
     /// Changes the entry of `socket`; fails with `EADDRINUSE` when the

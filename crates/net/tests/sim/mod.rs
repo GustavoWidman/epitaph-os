@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use net::gso;
 use net::ip;
-use net::tcp::{self, Config, Connection, Events, Segment, Seq, State};
+use net::tcp::{self, waiting::Reply, Config, Connection, Events, Segment, Seq, State};
 use net::wire::tcp::Flags;
 use net::{Bytes, Instant, Packet};
 
@@ -149,9 +149,14 @@ impl Host {
         let local = SocketAddr::new(datagram.dst, segment.header.dst_port);
         let remote = SocketAddr::new(datagram.src, segment.header.src_port);
         let key = (local, remote);
+        let mut begin = None;
         if let Some(connection) = self.connections.get_mut(&key) {
-            let syn_only = segment.has(Flags::SYN) && !segment.has(Flags::ACK);
-            if syn_only && connection.time_wait_accepts(now, &segment) {
+            let mut reply = Reply::Nothing;
+            if connection.is_over() {
+                reply = connection.waiting(now).input(now, &segment, false);
+            }
+            if let Reply::Begin(iss) = reply {
+                begin = Some(iss);
                 self.connections.remove(&key);
             } else {
                 let events = connection.input(now, &segment, out);
@@ -167,7 +172,7 @@ impl Host {
                     return;
                 }
                 listener.pending += 1;
-                let iss = self.iss();
+                let iss = begin.unwrap_or_else(|| self.iss());
                 let mut connection =
                     Connection::accept(self.config, local, remote, &segment, iss, 77, now);
                 connection.output(now, out);

@@ -1,5 +1,7 @@
 //! What `NETLINK_SOCK_DIAG` tells of internet sockets.
 
+use core::net::SocketAddr;
+
 use net::{
     ip,
     tcp::{Info, Timer},
@@ -9,6 +11,8 @@ use super::{
     icmp::RAW_PROTOCOL,
     ports::SHARDS,
     proc::{bound_tcp_sockets, tcp_sockets, SocketLine, TCP_SECTIONS},
+    scoped,
+    tcp::{Line, Row},
     Common,
 };
 use crate::{
@@ -77,16 +81,16 @@ impl Sockets {
                 let count = TCP_SECTIONS + if bound { SHARDS } else { 0 };
                 let list = |section: usize, from| {
                     let shard = section.checked_sub(TCP_SECTIONS);
-                    let sockets = match shard {
+                    let rows = match shard {
                         Some(shard) => bound_tcp_sockets(net, shard, from),
                         None => tcp_sockets(net, section, from),
                     };
-                    let with_kind = |socket| Some((shard.is_some(), socket?));
-                    sockets.into_iter().map(with_kind).collect()
+                    let with_kind = |row| Some((shard.is_some(), row?));
+                    rows.into_iter().map(with_kind).collect()
                 };
                 // One may have closed or connected since it was listed.
-                walk.on(count, list, |(only_bound, socket)| {
-                    let shown = socket.shown();
+                walk.on(count, list, |(only_bound, row)| {
+                    let shown = shown(row);
                     only_bound != (shown.line.state == CLOSED) || visit(shown)
                 })
             }
@@ -99,5 +103,36 @@ impl Sockets {
                 walk.on(1, list, |socket| socket.ping || visit(socket.shown()))
             }
         }
+    }
+}
+
+/// The connection of `net` with these ends, on interface `index` if its peer is
+/// one of a link.
+pub fn connection(net: &Net, local: SocketAddr, remote: SocketAddr, index: u32) -> Option<Shown> {
+    let key = (local, scoped(remote, index));
+    net.inet.connections.row(key).map(shown)
+}
+
+fn shown(row: Row) -> Shown {
+    match row {
+        Row::Open(socket) => socket.shown(),
+        Row::Closed(closed) => shown_closed(closed),
+    }
+}
+
+/// A connection without a socket, of which there is little to tell.
+fn shown_closed(closed: Line) -> Shown {
+    Shown {
+        options: Common {
+            device: closed.device,
+            mark: closed.mark,
+            ..Common::default()
+        },
+        shutdown: 3,
+        buffers: (0, 0),
+        drops: 0,
+        timer: Some((Timer::TimeWait, 0, closed.left.as_millis() as u32)),
+        info: None,
+        line: closed.line,
     }
 }

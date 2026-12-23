@@ -88,6 +88,11 @@ pub enum Stat {
     /// Those it reset instead.
     EmbryonicResets,
     RequestQueueFull,
+    /// Connections that were over but for late segments, those of them that
+    /// there was no room for, and those whose addresses a program took.
+    TimeWaited,
+    TimeWaitOverflow,
+    TimeWaitRecycled,
     Timeout,
     SynRetransmit,
     FastRetransmit,

@@ -29,6 +29,7 @@ use spin::Once;
 use super::{check, sched::Join, Test, TestResult};
 use crate::{
     arch::{Arch, Cpu, CurrentArch},
+    inet::tcp::Count,
     mm,
     namespace::{skip_inodes, Net, NetNs},
     netdev::{
@@ -65,6 +66,7 @@ pub(super) const TESTS: &[Test] = &[
     ("last_snapshot_in_interrupt", last_snapshot_in_interrupt),
     ("numbers_do_not_repeat", numbers_do_not_repeat),
     ("told_once_of_a_cut_packet", told_once_of_a_cut_packet),
+    ("closed_connections_limits", closed_connections_limits),
 ];
 
 const MAC: Mac = Mac([0x02, 0, 0, 0, 0, 0x01]);
@@ -928,4 +930,44 @@ fn told_once_of_a_cut_packet() -> TestResult {
     link::send(&interface, PEER_MAC, packet);
     let told = card.told.lock().clone();
     check(told == [COUNT], "the card was not told once of all frames")
+}
+
+/// Those of the first network namespace leave no room for others and take none
+/// of theirs.
+fn closed_connections_limits() -> TestResult {
+    static ALL: AtomicUsize = AtomicUsize::new(0);
+    const EACH: usize = 6;
+    const MOST: usize = 10;
+    let first = Count::new(None);
+    let (one, other) = (Count::new(Some(&ALL)), Count::new(Some(&ALL)));
+    let fill = |count: &Count| (0..2 * MOST).filter(|_| count.add(EACH, MOST)).count();
+    check(
+        fill(&one) == EACH,
+        "a namespace has more or less than its limit",
+    )?;
+    check(
+        fill(&other) == MOST - EACH,
+        "two have more or less than all may",
+    )?;
+    check(
+        other.get() == MOST - EACH,
+        "one is counted that had no room",
+    )?;
+    check(
+        fill(&first) == EACH,
+        "others take the room of the first namespace",
+    )?;
+    first.remove();
+    check(
+        fill(&other) == 0,
+        "the first namespace's room went to another",
+    )?;
+    drop(one);
+    let left = EACH - other.get();
+    check(fill(&other) == left, "an ended namespace keeps its room")?;
+    drop(other);
+    check(
+        ALL.load(Ordering::Relaxed) == 0,
+        "some are counted for ever",
+    )
 }

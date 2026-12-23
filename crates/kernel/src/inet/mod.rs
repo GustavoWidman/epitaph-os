@@ -770,6 +770,14 @@ pub struct Tables {
 }
 
 impl Tables {
+    /// Those of the first network namespace.
+    pub fn of_first() -> Tables {
+        Tables {
+            connections: tcp::Connections::of_first(),
+            ..Tables::default()
+        }
+    }
+
     fn reassembler(&self, v6: bool) -> &IrqSpinLock<Reassembler> {
         &self.reassemblers[usize::from(v6)]
     }
@@ -812,7 +820,9 @@ pub fn routes_changed(net: &Net) {
 pub fn end(net: &Net) {
     for bucket in 0..tcp::BUCKETS {
         for connection in net.inet.connections.some(bucket, 0, usize::MAX) {
-            connection.inspect(|connection| connection.abort());
+            if let Some(tcp::Row::Open(connection)) = connection {
+                connection.abort();
+            }
         }
     }
     net.netfilter.end();

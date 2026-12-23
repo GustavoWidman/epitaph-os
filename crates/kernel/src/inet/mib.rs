@@ -15,7 +15,7 @@ use super::{
     ports::SHARDS,
     proc::{tcp_sockets, TCP_SECTIONS},
     stats::{Stat, Stats},
-    tcp::{TcpSocket, BUCKETS},
+    tcp::{Row, TcpSocket, BUCKETS},
     udp::UdpSocket,
     Family,
 };
@@ -33,11 +33,13 @@ fn table(out: &mut Lines, name: &str, rows: &[(&str, i64)]) {
     let _ = writeln!(out, "{name}: {}", numbers.join(" "));
 }
 
-/// Has `visit` see every connection.
+/// Has `visit` see every connection that has a socket.
 fn of_connections(net: &Net, mut visit: impl FnMut(&TcpSocket)) {
     let list = |bucket, from| net.inet.connections.some(bucket, from, MOST);
-    Walk::default().on(BUCKETS, list, |socket| {
-        visit(&socket);
+    Walk::default().on(BUCKETS, list, |row| {
+        if let Row::Open(socket) = row {
+            visit(&socket);
+        }
         true
     });
 }
@@ -280,8 +282,11 @@ pub fn netstat(net: &Net, out: &mut Lines) {
         "TcpExt",
         &[
             ("EmbryonicRsts", get(Stat::EmbryonicResets)),
+            ("TW", get(Stat::TimeWaited)),
+            ("TWRecycled", get(Stat::TimeWaitRecycled)),
             ("ListenOverflows", get(Stat::ListenOverflows)),
             ("ListenDrops", get(Stat::ListenDrops)),
+            ("TCPTimeWaitOverflow", get(Stat::TimeWaitOverflow)),
             ("TCPReqQFullDrop", get(Stat::RequestQueueFull)),
             // There are no SYN cookies or TCP receive memory reservations.
             // A full advertised window is a separate event.
@@ -335,8 +340,7 @@ pub fn netstat(net: &Net, out: &mut Lines) {
 /// The internet sockets that are in use, of one family.
 struct Used {
     tcp: usize,
-    /// Connections that wait for late packets, and ones nobody has open.
-    waiting: usize,
+    /// Connections that nobody has open.
     orphans: usize,
     udp: usize,
     raw: usize,
@@ -344,11 +348,9 @@ struct Used {
 
 impl Used {
     fn of(net: &Net, family: Family) -> Used {
-        const TIME_WAIT: u8 = 6;
         let v6 = family == Family::V6;
         let mut used = Used {
             tcp: 0,
-            waiting: 0,
             orphans: 0,
             udp: 0,
             raw: 0,
@@ -362,15 +364,11 @@ impl Used {
             true
         });
         let tcp = |section, from| tcp_sockets(net, section, from);
-        Walk::default().on(TCP_SECTIONS, tcp, |socket| {
-            let line = socket.proc_entry();
-            match line.state {
-                _ if line.v6 != v6 => {}
-                TIME_WAIT => used.waiting += 1,
-                _ => {
-                    used.tcp += 1;
-                    used.orphans += usize::from(line.inode == 0);
-                }
+        Walk::default().on(TCP_SECTIONS, tcp, |row| {
+            if let Row::Open(socket) = row {
+                let line = socket.proc_entry();
+                used.tcp += usize::from(line.v6 == v6);
+                used.orphans += usize::from(line.v6 == v6 && line.inode == 0);
             }
             true
         });
@@ -407,7 +405,7 @@ pub fn sockstat(net: &Net, out: &mut Lines) {
         all(&v4) + all(&v6),
         v4.tcp,
         v4.orphans + v6.orphans,
-        v4.waiting + v6.waiting,
+        net.inet.connections.closed(),
         v4.udp,
         v4.raw,
     );

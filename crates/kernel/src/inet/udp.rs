@@ -336,6 +336,7 @@ impl UdpSocket {
             device: state.options.device,
             remote: state.remote,
             socket: self.me.clone(),
+            closed: 0,
         }
     }
 

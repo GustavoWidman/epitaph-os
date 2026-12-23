@@ -187,6 +187,13 @@ fn find(net: &Net, wanted: &InetRequest, protocol: u8, mut sockets: Sockets) -> 
         // Linux has the ends of UDP's the other way round.
         core::mem::swap(&mut local, &mut remote);
     }
+    if protocol == ip::TCP {
+        // There may be too many connections to look at each.
+        let connection = sockets::connection(net, local, remote, wanted.id.index);
+        if let Some(shown) = connection.filter(|shown| shown.line.v6 == v6) {
+            return Some(shown);
+        }
+    }
     let score = |shown: &Shown| {
         let line = &shown.line;
         let connected = line.remote == remote;
