@@ -2,6 +2,7 @@
 //! may have a hundred thousand requests wait for one file or one futex.
 
 use alloc::{
+    boxed::Box,
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
 };
@@ -19,7 +20,12 @@ pub struct Line<T> {
     /// The members behind those, which are too many for one piece of memory.
     /// There are none unless `members` is full: whoever takes members out of
     /// that moves as many up before the call returns, in [`Line::move_up`].
-    far: BTreeMap<u64, T>,
+    /// Few lines ever have any, so the others do without the tree.
+    #[expect(
+        clippy::box_collection,
+        reason = "every watched file has room for it, and a box is a third of the tree's own size"
+    )]
+    far: Option<Box<BTreeMap<u64, T>>>,
 }
 
 impl<T> Line<T> {
@@ -35,7 +41,7 @@ impl<T> Line<T> {
             members: VecDeque::new(),
             gone: 0,
             next: 0,
-            far: BTreeMap::new(),
+            far: None,
         }
     }
 
@@ -48,7 +54,7 @@ impl<T> Line<T> {
     pub fn len(&self) -> usize {
         let near = self.members.len() - self.gone;
         match self.is_full() {
-            true => near + self.far.len(),
+            true => near + self.far.as_ref().map_or(0, |far| far.len()),
             false => near,
         }
     }
@@ -62,7 +68,7 @@ impl<T> Line<T> {
         let place = self.next;
         self.next += 1;
         match self.is_full() {
-            true => drop(self.far.insert(place, member)),
+            true => drop(self.far.get_or_insert_default().insert(place, member)),
             false => self.members.push_back((place, Some(member))),
         }
         place
@@ -78,7 +84,7 @@ impl<T> Line<T> {
         };
         let member = match at {
             Ok(at) => self.members[at].1.take()?,
-            Err(_) if self.is_full() => return self.far.remove(&place),
+            Err(_) if self.is_full() => return self.far.as_mut()?.remove(&place),
             Err(_) => return None,
         };
         self.gone += 1;
@@ -105,8 +111,9 @@ impl<T> Line<T> {
             }
         }
         let near = count;
-        if self.is_full() && count < most {
-            let meant = self.far.extract_if(.., |_, member| is_meant(member));
+        let has_far = self.is_full() && count < most;
+        if let Some(far) = self.far.as_mut().filter(|_| has_far) {
+            let meant = far.extract_if(.., |_, member| is_meant(member));
             for (_, member) in meant.take((most - count) as usize) {
                 count += 1;
                 each(member);
@@ -123,15 +130,19 @@ impl<T> Line<T> {
     pub fn iter(&self) -> impl Iterator<Item = (u64, &T)> {
         let near = self.members.iter();
         let near = near.filter_map(|(place, member)| Some((*place, member.as_ref()?)));
-        let far = self.is_full().then(|| self.far.iter()).into_iter();
-        near.chain(far.flatten().map(|(&place, member)| (place, member)))
+        let far = self.far.as_ref().filter(|_| self.is_full()).into_iter();
+        near.chain(
+            far.flat_map(|far| far.iter())
+                .map(|(&place, member)| (place, member)),
+        )
     }
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        let far = self.is_full().then(|| self.far.values_mut());
+        let is_full = self.is_full();
+        let far = self.far.as_mut().filter(|_| is_full).into_iter();
         let near = self.members.iter_mut();
         near.filter_map(|(_, member)| member.as_mut())
-            .chain(far.into_iter().flatten())
+            .chain(far.flat_map(|far| far.values_mut()))
     }
 
     fn close_ranks(&mut self) {
@@ -157,7 +168,9 @@ impl<T> Line<T> {
     #[cold]
     fn move_up(&mut self) {
         while !self.is_full() {
-            let Some((place, member)) = self.far.pop_first() else {
+            let first = self.far.as_mut().and_then(|far| far.pop_first());
+            let Some((place, member)) = first else {
+                self.far = None;
                 return;
             };
             self.members.push_back((place, Some(member)));
@@ -181,7 +194,11 @@ pub struct Watchers {
     entries: Line<Entry>,
     /// The places by the address of the watcher, once there are too many to
     /// look through.
-    places: BTreeSet<(usize, u64)>,
+    #[expect(
+        clippy::box_collection,
+        reason = "every watched file has room for it, and a box is a third of the tree's own size"
+    )]
+    places: Option<Box<BTreeSet<(usize, u64)>>>,
 }
 
 impl Watchers {
@@ -191,38 +208,38 @@ impl Watchers {
     pub const fn new() -> Watchers {
         Watchers {
             entries: Line::new(),
-            places: BTreeSet::new(),
+            places: None,
         }
     }
 
     pub fn add(&mut self, watcher: Arc<dyn Watcher>, events: PollEvents) {
         let address = address_of(&watcher);
         let place = self.entries.push(Entry { watcher, events });
-        if !self.places.is_empty() {
-            self.places.insert((address, place));
+        if let Some(places) = &mut self.places {
+            places.insert((address, place));
         } else if self.entries.len() > Self::FEW {
             let entries = self.entries.iter();
             let places = entries.map(|(place, entry)| (address_of(&entry.watcher), place));
-            self.places = places.collect();
+            self.places = Some(Box::new(places.collect()));
         }
     }
 
     /// Takes out every entry of `watcher`.
     pub fn remove(&mut self, watcher: &Arc<dyn Watcher>) {
-        if self.places.is_empty() {
+        let Some(places) = &mut self.places else {
             let is_it = |entry: &Entry| same_watcher(&entry.watcher, watcher);
             self.entries.extract(u32::MAX, is_it, drop);
             return;
-        }
+        };
         let address = address_of(watcher);
-        while let Some(&found) = self.places.range((address, 0)..=(address, u64::MAX)).next() {
-            self.places.remove(&found);
+        while let Some(&found) = places.range((address, 0)..=(address, u64::MAX)).next() {
+            places.remove(&found);
             self.entries.remove(found.1);
         }
         // Well below where they began to count, so as not to go back and
         // forth.
-        if self.places.len() <= Self::FEW / 2 {
-            self.places.clear();
+        if places.len() <= Self::FEW / 2 {
+            self.places = None;
         }
     }
 
