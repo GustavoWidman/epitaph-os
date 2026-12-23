@@ -16,10 +16,10 @@ use cairn::{Error, Kind, New, Volume};
 use cred::{Cred, FILE_CAPS_XATTR};
 use vfs::{
     ahead::{Faults, Marks, Nearby, Reads},
-    flags, Acl, AclKind, Acls, Arrival, Cached, Dev, DirEntry, DirectIo, FileOps, FileType,
-    FileUsage, Handle, Inode, Known, Metadata, NewNode, NodeKind, Page, PageSet, RenameMode,
-    SetAttr, Tag, TimeSet, Told, Watcher, WriteAt, WriteErrors, PAGE_SIZE, S_ISGID, S_ISUID,
-    XATTR_CREATE, XATTR_REPLACE,
+    flags, AccessTimes, Acl, AclKind, Acls, Arrival, Cached, Dev, DirEntry, DirectIo, FileOps,
+    FileType, FileUsage, Handle, Inode, Known, Metadata, NewNode, NodeKind, Page, PageSet,
+    RenameMode, SetAttr, Tag, TimeSet, Told, Watcher, WriteAt, WriteErrors, PAGE_SIZE, S_ISGID,
+    S_ISUID, XATTR_CREATE, XATTR_REPLACE,
 };
 
 use super::{
@@ -671,13 +671,14 @@ impl Inode for Node {
         Ok(())
     }
 
-    fn awaits_access(&self) -> bool {
-        now() / SECOND >= self.read_until.load(Ordering::Relaxed)
+    fn awaits_access(&self, times: AccessTimes) -> bool {
+        match self.read_until.load(Ordering::Relaxed) {
+            i64::MAX => false,
+            until => times == AccessTimes::Strict || now() / SECOND >= until,
+        }
     }
 
-    /// Follows the `relatime` rule: the time moves when the file changed
-    /// since, or after a day.
-    fn accessed(&self) {
+    fn accessed(&self, times: AccessTimes) {
         const DAY: i64 = 86400;
         let now = now();
         {
@@ -693,7 +694,11 @@ impl Inode for Node {
                     0
                 };
             self.read_until.store(until, Ordering::Relaxed);
-            if now / SECOND < until {
+            let is_kept = match times {
+                AccessTimes::Relative => now / SECOND < until,
+                AccessTimes::Strict => until == i64::MAX || raw.atime == now,
+            };
+            if is_kept {
                 return;
             }
         }

@@ -246,6 +246,26 @@ fn listed() {
     });
 }
 
+/// The filesystem the kernel unpacks an initramfs into has no rule for access
+/// times, which is `strictatime`; mounts made by a system call get `relatime`.
+fn access_times() {
+    let shown = must(fs::read_to_string("/proc/mounts"), "/proc/mounts");
+    let relatime = |place: &str| {
+        let mut lines = shown
+            .lines()
+            .map(|line| line.split(' ').collect::<Vec<_>>());
+        let line = lines.rfind(|line| line[1] == place);
+        let line = line.unwrap_or_else(|| fail(format!("no {place} in {shown}")));
+        (
+            line[0].starts_with("/dev/"),
+            line[3].split(',').any(|flag| flag == "relatime"),
+        )
+    };
+    let (on_disk, root) = relatime("/");
+    expect(root, on_disk, "relatime of the root");
+    expect(relatime(HERE), (false, true), "relatime of a mount");
+}
+
 /// A tmpfs gives its root the owner and the permissions its options say.
 fn owned() {
     let place = path("shown");
@@ -406,6 +426,7 @@ fn main() {
     in_order();
     listed();
     owned();
+    access_times();
     twice();
     over_proc();
     written();

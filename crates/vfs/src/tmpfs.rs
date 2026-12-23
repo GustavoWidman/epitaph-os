@@ -19,11 +19,11 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
 use core::ops::Range;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 use abi::{FallocFlags, Seals, Timespec};
 use cred::{Cred, FILE_CAPS_XATTR};
-use spin::Mutex;
+use spin::{Mutex, MutexGuard};
 
 pub use self::options::ramfs_mode;
 use self::{
@@ -34,10 +34,10 @@ use self::{
 };
 use crate::flags::{STATX_ATTR_FLAGS, STATX_BTIME};
 use crate::{
-    xattr, Acl, AclKind, Acls, Dev, DirEntry, Errno, FileSystem, FileType, FileUsage, FsStats,
-    Handle, Host, Inode, Known, Metadata, NameLock, NewNode, NodeKind, Page, RenameMode, Result,
-    SetAttr, SleepyMutex, Synchrony, Tag, TimeSet, WriteAt, Xattrs, NAME_MAX, PAGE_SIZE, S_ISGID,
-    S_ISUID, WHITEOUT_DEV,
+    xattr, AccessTimes, Acl, AclKind, Acls, Dev, DirEntry, Errno, FileSystem, FileType, FileUsage,
+    FsStats, Handle, Host, Inode, Known, Metadata, NameLock, NewNode, NodeKind, Page, RenameMode,
+    Result, SetAttr, SleepyMutex, Synchrony, Tag, TimeSet, WriteAt, Xattrs, NAME_MAX, PAGE_SIZE,
+    S_ISGID, S_ISUID, WHITEOUT_DEV,
 };
 
 mod options;
@@ -427,6 +427,10 @@ struct Node {
     /// See [`Inode::entries`].
     entries: SleepyMutex<()>,
     state: Mutex<State>,
+    /// The second from which on a read through a mount with `relatime` moves
+    /// `atime` again: 0 for the next read, `i64::MAX` for none. Set under
+    /// `state`; every read looks at it without.
+    read_until: AtomicI64,
     usage: FileUsage,
     /// Whether it is in [`Shared::handed_out`].
     handed_out: AtomicBool,
@@ -452,6 +456,21 @@ struct State {
     xattrs: Xattrs,
     acls: Acls,
     body: Body,
+}
+
+impl State {
+    /// What [`Node::read_until`] is to be.
+    fn read_until(&self) -> i64 {
+        let order = |time: Timespec| (time.tv_sec, time.tv_nsec);
+        if self.flags & (crate::flags::NOATIME | crate::flags::IMMUTABLE) != 0 {
+            i64::MAX
+        } else if order(self.atime) > order(self.mtime).max(order(self.ctime)) {
+            let until = self.atime.tv_sec.saturating_add(RELATIME_INTERVAL);
+            until.min(i64::MAX - 1)
+        } else {
+            0
+        }
+    }
 }
 
 enum Body {
@@ -645,6 +664,7 @@ impl Node {
                 acls: Acls::default(),
                 body,
             }),
+            read_until: AtomicI64::new(0),
             usage: FileUsage::default(),
             handed_out: AtomicBool::new(false),
             known: Known::default(),
@@ -654,6 +674,13 @@ impl Node {
 
     fn now(&self) -> Timespec {
         self.fs.host.now()
+    }
+
+    /// The state, for a change of the flags or of a time.
+    fn change(&self) -> MutexGuard<'_, State> {
+        let state = self.state.lock();
+        self.read_until.store(0, Ordering::Relaxed);
+        state
     }
 
     /// The child `name` of this directory.
@@ -685,7 +712,7 @@ impl Node {
     fn loses_name(&self, now: Timespec) {
         let is_dir = self.file_type == FileType::Directory;
         let left = {
-            let mut state = self.state.lock();
+            let mut state = self.change();
             state.nlink = if is_dir { 0 } else { state.nlink - 1 };
             state.linkable = false;
             state.ctime = now;
@@ -698,7 +725,7 @@ impl Node {
 
     /// Gives the node a name in `dir`, if it has one or may get its first.
     fn gains_name(&self, dir: &Node, now: Timespec) -> Result<()> {
-        let mut state = self.state.lock();
+        let mut state = self.change();
         if state.nlink == 0 && !state.linkable {
             return Err(Errno::ENOENT);
         }
@@ -715,7 +742,7 @@ impl Node {
 
     /// Records that a name of the node is another.
     fn moved(&self, dir: &Node, now: Timespec) {
-        let mut state = self.state.lock();
+        let mut state = self.change();
         state.linkable = false;
         state.ctime = now;
         state.above = dir.this.clone();
@@ -767,7 +794,7 @@ impl Node {
         if size > MAX_FILE_SIZE {
             return Err(Errno::EFBIG);
         }
-        let mut state = self.state.lock();
+        let mut state = self.change();
         let leaving = match &mut state.body {
             Body::Regular(data) => {
                 if (size < data.size && data.seals.contains(Seals::F_SEAL_SHRINK))
@@ -830,19 +857,14 @@ impl Node {
         false
     }
 
-    /// The `relatime` rule: update `atime` only when it is not newer than
-    /// `mtime` or `ctime`, or is a day old.
-    fn touch_atime(state: &mut State, now: Timespec) {
-        if state.flags & (crate::flags::NOATIME | crate::flags::IMMUTABLE) != 0 {
-            return;
-        }
-        let stale = |time: Timespec| {
-            (state.atime.tv_sec, state.atime.tv_nsec) <= (time.tv_sec, time.tv_nsec)
+    /// Moves `atime`: for [`AccessTimes::Relative`] only when it is not newer
+    /// than `mtime` or `ctime`, or is a day old.
+    fn touch_atime(state: &mut State, now: Timespec, times: AccessTimes) {
+        let moves = match state.read_until() {
+            i64::MAX => false,
+            until => times == AccessTimes::Strict || now.tv_sec >= until,
         };
-        if stale(state.mtime)
-            || stale(state.ctime)
-            || now.tv_sec - state.atime.tv_sec >= RELATIME_INTERVAL
-        {
+        if moves {
             state.atime = now;
         }
     }
@@ -865,8 +887,7 @@ impl Node {
                 [const { (None, 0, 0) }; BATCH];
             let mut count = 0;
             {
-                let now = self.now();
-                let mut state = self.state.lock();
+                let state = self.state.lock();
                 let data = match &state.body {
                     Body::Regular(data) => data,
                     Body::Directory(_) => return Err(Errno::EISDIR),
@@ -882,7 +903,6 @@ impl Node {
                     count += 1;
                     at += chunk as u64;
                 }
-                Node::touch_atime(&mut state, now);
             }
             if count == 0 {
                 break;
@@ -990,7 +1010,7 @@ impl Inode for Node {
             return Err(Errno::EOPNOTSUPP);
         }
         let now = self.fs.host.now();
-        let mut state = self.state.lock();
+        let mut state = self.change();
         state.flags = flags;
         state.ctime = now;
         Ok(())
@@ -1064,7 +1084,7 @@ impl Inode for Node {
         }
         let rights = self.known().filter(|_| attr.changes_rights());
         let _rights = rights.map(Known::changing_rights);
-        let mut state = self.state.lock();
+        let mut state = self.change();
         if let Some(perm) = attr.perm {
             let exec_sealed = matches!(&state.body, Body::Regular(data)
                 if data.seals.contains(Seals::F_SEAL_EXEC));
@@ -1095,15 +1115,26 @@ impl Inode for Node {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        match &self.state.lock().body {
+            Body::Regular(data) => Ok(data.read(offset, buf)),
+            Body::Directory(_) => Err(Errno::EISDIR),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    fn awaits_access(&self, times: AccessTimes) -> bool {
+        self.file_type == FileType::Regular
+            && match self.read_until.load(Ordering::Relaxed) {
+                i64::MAX => false,
+                until => times == AccessTimes::Strict || self.now().tv_sec >= until,
+            }
+    }
+
+    fn accessed(&self, times: AccessTimes) {
         let now = self.now();
         let mut state = self.state.lock();
-        let read = match &state.body {
-            Body::Regular(data) => data.read(offset, buf),
-            Body::Directory(_) => return Err(Errno::EISDIR),
-            _ => return Err(Errno::EINVAL),
-        };
-        Node::touch_atime(&mut state, now);
-        Ok(read)
+        Node::touch_atime(&mut state, now, times);
+        self.read_until.store(state.read_until(), Ordering::Relaxed);
     }
 
     fn read_to(
@@ -1223,7 +1254,7 @@ impl Inode for Node {
         let _writer = self.writer.lock();
         let now = self.now();
         if punch {
-            let mut state = self.state.lock();
+            let mut state = self.change();
             let Body::Regular(data) = &mut state.body else {
                 return Err(Errno::ENODEV);
             };
@@ -1243,7 +1274,7 @@ impl Inode for Node {
         let pages = offset / page_size..end.div_ceil(page_size);
         let mut added = Vec::new();
         let filled = self.fill(pages, end, &mut added);
-        let mut state = self.state.lock();
+        let mut state = self.change();
         let Body::Regular(data) = &mut state.body else {
             return Err(Errno::ENODEV);
         };
@@ -1535,7 +1566,7 @@ impl Inode for Node {
                 break;
             }
         }
-        Node::touch_atime(&mut state, now);
+        Node::touch_atime(&mut state, now, AccessTimes::Relative);
         Ok(())
     }
 
@@ -1546,7 +1577,7 @@ impl Inode for Node {
             return Err(Errno::EINVAL);
         };
         let target = target.to_vec();
-        Node::touch_atime(&mut state, now);
+        Node::touch_atime(&mut state, now, AccessTimes::Relative);
         Ok(target)
     }
 
@@ -1562,7 +1593,7 @@ impl Inode for Node {
     fn set_acl(&self, kind: AclKind, acl: Option<Arc<Acl>>, keeps_group_id: bool) -> Result<()> {
         let _rights = self.known().map(Known::changing_rights);
         let now = self.now();
-        let mut state = self.state.lock();
+        let mut state = self.change();
         let perm = state.perm;
         state.perm = state.acls.set(kind, acl, perm);
         if kind == AclKind::Access && !keeps_group_id {
@@ -1589,7 +1620,7 @@ impl Inode for Node {
         if !self.fs.inodes.take_all(room) {
             return Err(Errno::ENOSPC);
         }
-        let mut state = self.state.lock();
+        let mut state = self.change();
         let before = state.xattrs.room();
         let set = state.xattrs.set(name, value, flags);
         if set.is_ok() {
@@ -1601,7 +1632,7 @@ impl Inode for Node {
 
     fn removexattr(&self, name: &[u8]) -> Result<()> {
         let now = self.now();
-        let mut state = self.state.lock();
+        let mut state = self.change();
         let before = state.xattrs.room();
         state.xattrs.remove(name)?;
         self.fs.inodes.give(before - state.xattrs.room());

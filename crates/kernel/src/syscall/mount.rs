@@ -133,8 +133,6 @@ pub fn umount2(target: u64, flags: u32) -> Result {
 /// at `target` takes part in the changes of others; and `MS_REMOUNT`, which
 /// changes the mount's flags and, without `MS_BIND`, makes an ext4 read-only
 /// or read-write. Other filesystems fail.
-///
-/// Access times follow `relatime` whatever the flags say.
 pub fn mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -> Result {
     let flags = if flags & 0xffff_0000 == MS_MGC_VAL {
         flags & 0xffff

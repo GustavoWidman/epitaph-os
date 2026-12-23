@@ -6,7 +6,8 @@ use std::sync::{atomic::Ordering, Arc};
 use abi::{FallocFlags, OpenFlags, Timespec, AT_FDCWD};
 use common::*;
 use vfs::{
-    tmpfs::Tmpfs, Dev, Errno, Host, MountFlags, PollEvents, TimeSet, Whence, WriteAt, PAGE_SIZE,
+    tmpfs::Tmpfs, AclKind, Dev, Errno, Host, MountFlags, PollEvents, TimeSet, Whence, WriteAt,
+    PAGE_SIZE,
 };
 
 #[test]
@@ -236,6 +237,11 @@ fn a_listing_resumes_while_entries_come_and_go() {
 fn timestamps_follow_linux() {
     let world = World::new();
     world.mkdir("/d").unwrap();
+    let at = world.lookup("/d").unwrap();
+    world
+        .mounts
+        .mount(&at, world.tmpfs(2), MountFlags::RELATIME)
+        .unwrap();
     let t0 = world.stat("/d").unwrap();
     world.clock.advance(10);
     world.write_file("/d/f", b"");
@@ -254,11 +260,15 @@ fn timestamps_follow_linux() {
     assert_eq!(now(&written), (created, created + 10, created + 10));
 
     // relatime: a read after a write updates atime, a second read does not.
+    let read = || {
+        let file = world.file(fd);
+        file.accessed(file.pread(&mut [0; 4], 0).unwrap());
+    };
     world.clock.advance(10);
-    world.file(fd).pread(&mut [0; 4], 0).unwrap();
+    read();
     assert_eq!(world.stat("/d/f").unwrap().atime.tv_sec, created + 20);
     world.clock.advance(10);
-    world.file(fd).pread(&mut [0; 4], 0).unwrap();
+    read();
     assert_eq!(world.stat("/d/f").unwrap().atime.tv_sec, created + 20);
 
     world.clock.advance(10);
@@ -274,6 +284,81 @@ fn timestamps_follow_linux() {
     world.link("/d/f", "/d/g").unwrap();
     assert_eq!(world.stat("/d/f").unwrap().ctime.tv_sec, created + 50);
     assert_eq!(world.stat("/d").unwrap().mtime.tv_sec, created + 50);
+}
+
+/// Whatever moves `mtime` or `ctime`, or sets `atime`, has the next read move
+/// `atime` under `relatime`, and only that one.
+#[test]
+fn a_read_after_any_change_moves_the_access_time() {
+    type Change<'a> = dyn Fn() -> Result<(), Errno> + 'a;
+    let world = World::new();
+    world.mkdir("/d").unwrap();
+    let at = world.lookup("/d").unwrap();
+    world
+        .mounts
+        .mount(&at, world.tmpfs(2), MountFlags::RELATIME)
+        .unwrap();
+    world.write_file("/d/f", &vec![b'x'; PAGE_SIZE * 2]);
+    let fd = world.open("/d/f", RDWR, 0).unwrap();
+    let file = world.file(fd);
+    let path = world.lookup("/d/f").unwrap();
+    let top = world.lookup("/d").unwrap();
+    let rule = |flags| world.mounts.set_flags(&top, false, None, |_| flags);
+    let node = path.inode();
+    let moves = || {
+        world.clock.advance(10);
+        let before = path.stat().atime;
+        file.accessed(file.pread(&mut [0; 4], 0).unwrap());
+        path.stat().atime != before
+    };
+    let punch = FallocFlags::FALLOC_FL_PUNCH_HOLE | FallocFlags::FALLOC_FL_KEEP_SIZE;
+    let page = PAGE_SIZE as i64;
+    let changes: &[(&str, &Change<'_>)] = &[
+        ("create", &|| Ok(())),
+        ("write", &|| file.pwrite(b"more", 0).map(drop)),
+        ("truncate", &|| file.truncate(page + 5)),
+        ("punch a hole", &|| node.fallocate(punch, 0, page as u64)),
+        ("allocate", &|| {
+            node.fallocate(FallocFlags::empty(), 0, 3 * page as u64)
+        }),
+        ("chmod", &|| path.chmod(&world.cred, 0o600)),
+        ("chown", &|| path.chown(&world.cred, Some(5), None)),
+        ("an attribute", &|| node.setxattr(b"trusted.a", b"1", 0)),
+        ("no attribute", &|| node.removexattr(b"trusted.a")),
+        ("an ACL", &|| {
+            path.set_acl(&world.cred, AclKind::Access, b"")
+        }),
+        ("flags", &|| {
+            path.set_file_flags(&world.cred, vfs::flags::NODUMP)
+        }),
+        ("link", &|| world.link("/d/f", "/d/g")),
+        ("unlink", &|| world.unlink("/d/g")),
+        ("atime", &|| {
+            let old = Timespec {
+                tv_sec: 1,
+                tv_nsec: 0,
+            };
+            path.set_times(&world.cred, Some(TimeSet::At(old)), None)
+        }),
+        ("a day", &|| {
+            world.clock.advance(86400);
+            Ok(())
+        }),
+    ];
+    for (what, change) in changes {
+        world.clock.advance(10);
+        change().unwrap_or_else(|err| panic!("{what}: {err:?}"));
+        assert!(moves(), "a read after {what}");
+        assert!(!moves(), "the read after it");
+    }
+    rule(MountFlags::default()).unwrap();
+    assert!(moves() && moves(), "strictatime");
+    path.set_file_flags(&world.cred, vfs::flags::NOATIME)
+        .unwrap();
+    assert!(!moves(), "a file with the noatime flag");
+    path.set_file_flags(&world.cred, 0).unwrap();
+    rule(MountFlags::NOATIME).unwrap();
+    assert!(!moves(), "noatime");
 }
 
 #[test]

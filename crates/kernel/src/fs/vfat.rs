@@ -21,9 +21,9 @@ use core::{
 };
 use fat::{CodePage, Entry, Error, File, Filesystem, ShortName};
 use vfs::{
-    Cred, Dev, DirEntry, FileSystem, FileType, FileUsage, FsStats, Inode, Metadata, NameLock,
-    NewNode, NodeKind, RenameMode, Result, SetAttr, Synchrony, Tag, TimeSet, Told, TrimRange,
-    WriteAt,
+    AccessTimes, Cred, Dev, DirEntry, FileSystem, FileType, FileUsage, FsStats, Inode, Metadata,
+    NameLock, NewNode, NodeKind, RenameMode, Result, SetAttr, Synchrony, Tag, TimeSet, Told,
+    TrimRange, WriteAt,
 };
 
 pub struct Options {
@@ -582,12 +582,13 @@ impl Inode for Node {
         let opts = &self.shared.opts;
         opts.allow_utime & if cred.in_group(opts.gid) { 0o20 } else { 2 } != 0
     }
-    fn awaits_access(&self) -> bool {
+    fn awaits_access(&self, _times: AccessTimes) -> bool {
         !self.shared.opts.noatime && self.file.is_some() && !self.shared.read_only()
     }
-    fn accessed(&self) {
+    /// FAT has room for the day alone, so all reads of a day are one.
+    fn accessed(&self, times: AccessTimes) {
         let today = now() / 86400 * 86400;
-        if self.awaits_access() && self.metadata().atime.tv_sec != today {
+        if self.awaits_access(times) && self.metadata().atime.tv_sec != today {
             let _ = self.update(|fs, file| fs.setattr(file, Some(today), None, None));
         }
     }
