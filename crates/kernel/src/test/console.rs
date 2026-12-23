@@ -11,6 +11,7 @@ use super::{check, sched::Join, Test, TestResult};
 use crate::{
     arch::{Arch, Cpu, CurrentArch},
     console::{self, port::tap},
+    irq::count,
     kprintln,
     percpu::{self, CpuSet},
     sched, sync, terminal, time,
@@ -22,6 +23,7 @@ pub(super) const TESTS: &[Test] = &[
     ("full_queue", full_queue),
     ("stopped_output", stopped_output),
     ("lost_interrupts", lost_interrupts),
+    ("late_interrupt", late_interrupt),
     ("report_line", report_line),
     ("masked_report", masked_report),
     ("interrupted_holder", interrupted_holder),
@@ -151,6 +153,61 @@ fn lost_interrupts() -> TestResult {
         check(sent? == wanted, "a lost interrupt lost output")?;
     }
     Ok(())
+}
+
+/// The CPU that takes the port's interrupt has all of them masked until the
+/// timer of another has sent what there was. The interrupt comes to nothing
+/// then, and does not come for ever.
+fn late_interrupt() -> TestResult {
+    static MASKED: AtomicBool = AtomicBool::new(false);
+    static SENT: AtomicBool = AtomicBool::new(false);
+    /// The one that started the machine.
+    const TAKES: usize = 0;
+    let Some(other) = percpu::online().iter().find(|&cpu| cpu != TAKES) else {
+        return Ok(());
+    };
+    sent_since(tap::count())?;
+    // The timer of what came before may be with the CPU that is to mask it.
+    let deadline = time::now() + PATIENCE;
+    while tap::is_watched() {
+        check(
+            time::now() < deadline,
+            "the timer went on with nothing to send",
+        )?;
+        sched::sleep(Duration::from_millis(10));
+    }
+    let join: Arc<Join> = Join::new();
+    join.spawn_on(CpuSet(1 << TAKES), || {
+        let enabled = CurrentArch::cpu().disable_interrupts();
+        MASKED.store(true, Ordering::Release);
+        let deadline = time::now() + PATIENCE;
+        while !SENT.load(Ordering::Acquire) && time::now() < deadline {
+            sync::relax();
+        }
+        CurrentArch::cpu().restore_interrupts(enabled);
+        Ok(())
+    })?;
+    join.spawn_on(CpuSet(1 << other), || {
+        while !MASKED.load(Ordering::Acquire) {
+            sched::yield_now();
+        }
+        let start = tap::count();
+        say("late");
+        let sent = sent_since(start);
+        let before = count::consoles(TAKES);
+        SENT.store(true, Ordering::Release);
+        sched::sleep(Duration::from_millis(100));
+        let came = count::consoles(TAKES) - before;
+        // A new message has the interrupt served again.
+        say("after");
+        check(sent? == ["late"], "the timer did not send a message")?;
+        check(
+            came < 100,
+            "an interrupt with nothing to send came for ever",
+        )
+    })?;
+    join.wait(2)?;
+    sent_since(tap::count()).map(drop)
 }
 
 /// Sends a report with something queued before it, and checks that all of it
