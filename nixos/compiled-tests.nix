@@ -1,5 +1,5 @@
 # Fixed identities for the two machines that boot the manager directly.
-{ config, extendModules, lib, pkgs, utils, ... }:
+{ config, extendModules, lib, options, pkgs, utils, ... }:
 let
   # Only build the two unit directories. Evaluating another toplevel
   # would include this check again. Keep the fixtures independent of
@@ -49,12 +49,7 @@ let
   homeOf = module: settings:
     let
       machine = extendModules { modules = [ { home-manager.users.reader = module; } settings ]; };
-      home = import ./home.nix {
-        inherit (machine) config options;
-        inherit lib pkgs utils;
-        lateMounts = [ ];
-        keepOrdering = false;
-      };
+      home = homesOf machine;
       before = (lib.evalModules {
         modules = [ { freeformType = lib.types.anything; config = home.services; } ];
       }).config.home-manager-reader or { } ? before;
@@ -63,10 +58,65 @@ let
       service = home.servicesReport.reader or null;
       beforeLogin = !before;
     };
+  # A machine with Home Manager's release in place of its master branch.
+  release = import (pkgs.path + "/nixos/lib/eval-config.nix") {
+    system = null;
+    modules = [
+      (builtins.fetchTree {
+        type = "github";
+        owner = "nix-community";
+        repo = "home-manager";
+        rev = "8427ce843886296bcba163ed3c6ed4368a676362";
+        narHash = "sha256-x/SIRUpSU0EhjeubHPUexVVUCHiPXn2sgLF+W106x8M=";
+      } + "/nixos")
+      {
+        options.boot.epitaph.compiled = lib.mkOption { type = lib.types.raw; };
+        config = {
+          boot.epitaph.compiled = { inherit (config.boot.epitaph.compiled) homeAfterBoot; }
+            // { stage2 = false; strict = false; homeManagerServices = [ ]; };
+          nixpkgs = { inherit pkgs; };
+          system.stateVersion = "26.05";
+          documentation.enable = false;
+          users.users.reader.isNormalUser = true;
+          home-manager = {
+            useGlobalPkgs = true;
+            useUserPackages = true;
+            backupFileExtension = "bak";
+            users.reader = {
+              home.stateVersion = "26.05";
+              manual.manpages.enable = false;
+              programs.bat.enable = true;
+              home.file.watched = { text = "first"; onChange = "true"; };
+            };
+          };
+        };
+      }
+    ];
+  };
+  homesOf = machine: import ./home.nix {
+    inherit (machine) config options;
+    inherit lib pkgs utils;
+    lateMounts = [ ];
+    keepOrdering = false;
+  };
   homeTests = lib.optionalAttrs (config ? home-manager.users.reader) {
     testHomeInTheHelper = {
       expr = homeOf { } { };
       expected = { bash = [ null ]; service = null; beforeLogin = false; };
+    };
+    # A new text of an entry stands here with its digest. Compare what it does
+    # with the helper before it goes into home-texts.nix.
+    testHomeTexts = {
+      expr = (homesOf { inherit config options; }).unreviewed;
+      expected = lib.mapAttrs (_: _: { }) config.home-manager.users;
+    };
+    testHomeTextsOfRelease = {
+      expr = let home = homesOf release; in {
+        inherit (home) unreviewed servicesReport;
+        bash = map (h: h.bash or null) home.homes;
+        built = map (h: lib.hasPrefix builtins.storeDir h.plan) home.homes;
+      };
+      expected = { unreviewed.reader = { }; servicesReport = { }; bash = [ null ]; built = [ true ]; };
     };
     testHomeWithUnknownEntry = {
       expr = homeOf unsupported { };
@@ -87,6 +137,15 @@ let
     testHomeWithSettingOfItsOwn = {
       expr = (homeOf { home.activation.extra = "export CARGO_HOME=/var/cargo"; } { }).service;
       expected = null;
+    };
+    testHomeWithUidOfItsOwn = {
+      expr = homeOf { home.uid = lib.mkForce 4242; } { };
+      expected = {
+        bash = [ ];
+        service = "Unsupported Home Manager activation for 'reader': home.uid is not the account's uid. "
+          + "Add 'reader' to boot.epitaph.compiled.homeManagerServices to keep the regular service.";
+        beforeLogin = true;
+      };
     };
     testUnknownAfterDeferred = {
       expr = (homeOf {
