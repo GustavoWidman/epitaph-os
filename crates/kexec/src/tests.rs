@@ -121,7 +121,7 @@ fn only_free_memory_can_be_taken() {
 fn the_next_kernel_finds_a_place_for_its_notes() {
     use epitaph_boot::map::Layout;
 
-    // 0x8000 frames, on which a kernel notes 0x80 pages.
+    // 0x8000 frames, on which a kernel notes 0x80 pages, with 0x100 behind.
     let map = [
         range(FREE, 0, 0x80),
         range(ACPI, 0x80, 0x90),
@@ -129,7 +129,7 @@ fn the_next_kernel_finds_a_place_for_its_notes() {
     ];
     let pages = |range: Range<u64>| range.start / PAGE_SIZE..range.end / PAGE_SIZE;
     let room = room_for_notes(&map, vec![taken(DATA, 0x1000, 0x1080)]).unwrap();
-    assert_eq!(pages(room.clone()), 0x90..0x190);
+    assert_eq!(pages(room.clone()), 0x90..0x290);
 
     // Everything but that is in pieces, with each second page taken.
     let kernel: Vec<Taken> = (0..0x4000)
@@ -139,19 +139,21 @@ fn the_next_kernel_finds_a_place_for_its_notes() {
     let outside = |taken: &Taken| !room.contains(&taken.start);
     let place = |taken: Vec<Taken>| {
         let map = with_kernel(&map, taken).unwrap();
-        Layout::of(map.into_iter()).map(|layout| layout.notes)
+        Layout::of(map.into_iter()).map(|layout| (layout.notes, layout.room))
     };
     assert!(place(kernel.clone()).is_err());
     let kernel = kernel.into_iter().filter(outside).collect();
-    assert_eq!(place(kernel), Ok(0x90..0x110));
+    assert_eq!(place(kernel), Ok((0x90..0x110, 0x110..0x210)));
 }
 
 #[test]
 fn room_for_the_notes_may_be_short() {
-    // Not enough for twice as much, and then not for once.
+    // Enough for once with the room behind, then without, and then not even
+    // for that.
     let map = |len: u64| [range(FREE, 0x100, 0x100 + len), range(ACPI, 0x1000, 0x8f80)];
     let room = |len| room_for_notes(&map(len), Vec::new());
     let first = 0x100 * PAGE_SIZE;
+    assert_eq!(room(0x18f), Some(first..first + 0x18f * PAGE_SIZE));
     assert_eq!(room(0xc0), Some(first..first + 0x8f * PAGE_SIZE));
     assert_eq!(room(0x40), None);
 }

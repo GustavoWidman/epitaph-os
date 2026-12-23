@@ -308,7 +308,8 @@ pub(super) fn init(
         RUNS = layout.frames;
     }
 
-    let mut holes = [layout.notes, layout.low.clone().unwrap_or(0..0)];
+    let kept = layout.notes.start..layout.room.end;
+    let mut holes = [kept, layout.low.clone().unwrap_or(0..0)];
     holes.sort_unstable_by_key(|hole| hole.start);
 
     let mut frames = FRAMES.lock();
@@ -321,6 +322,8 @@ pub(super) fn init(
         }
         frames.add_range(start, end);
     }
+    // In use from the start, by what the next kernel will need.
+    frames.total_pages += layout.room.len();
     frames.low = (frames.total_pages / 64).clamp(LEAST_LOW, MOST_LOW);
     if let Some(low) = layout.low {
         LOW_RUN.store(low.start, Ordering::Relaxed);
