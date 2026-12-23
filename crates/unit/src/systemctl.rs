@@ -12,7 +12,7 @@ use crate::config::resources::Resources;
 use crate::config::{EmergencyAction, JobMode, Load};
 use crate::journal::{matches, Filter, Identity, Journal, Output, Style};
 use crate::load::Files;
-use crate::manager::{Active, JobResult, Manager, Pid, Request, UnitId};
+use crate::manager::{Active, JobResult, Manager, Pid, Request, UnitId, UnitInfo};
 use crate::name::{Kind, Name};
 use crate::value::{boolean, format_size, format_span, Exit, Usec, INFINITY, MSEC, SEC};
 
@@ -54,6 +54,40 @@ pub enum Call {
     /// Ends the system without stopping its units.
     System(EmergencyAction),
     Query(Query),
+    /// A request whose words have patterns among them.
+    Matching(Matching),
+}
+
+/// A request and the patterns whose units it is for too, besides those it
+/// names. Only the manager knows which units there are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Matching {
+    call: Box<Call>,
+    patterns: Vec<String>,
+    options: Options,
+}
+
+impl Matching {
+    /// The request for the units there are. A pattern stands for the loaded
+    /// units that `list-units` would show with the same options, so without
+    /// `--all` for none that rests. `None` leaves nothing to ask for.
+    pub fn expand<F: Files>(self, manager: &Manager<F>) -> Option<Call> {
+        let mut call = *self.call;
+        let (Call::Jobs { units, .. } | Call::ResetFailed(units)) = &mut call else {
+            return Some(call);
+        };
+        for unit in self.options.listed(manager, &self.patterns) {
+            if !units.contains(&unit.name) {
+                units.push(unit.name);
+            }
+        }
+        (!units.is_empty()).then_some(call)
+    }
+}
+
+/// Whether a word of a command line is a pattern.
+fn is_pattern(word: &str) -> bool {
+    word.contains(['*', '?', '['])
 }
 
 impl Call {
@@ -102,6 +136,32 @@ struct Options {
 }
 
 impl Options {
+    /// The loaded units that `list-units` shows: those of the types and in
+    /// the states asked for, and with `patterns` those that one of them
+    /// matches.
+    fn listed<F: Files>(&self, manager: &Manager<F>, patterns: &[String]) -> Vec<UnitInfo> {
+        let with_jobs: HashSet<Name> = manager.jobs().into_iter().map(|job| job.unit).collect();
+        let mut units = manager.list();
+        units.retain(|unit| {
+            let states = [unit.load, unit.active.as_str(), unit.sub];
+            let shown = match self.states.is_empty() {
+                true => {
+                    self.all || unit.active != Active::Inactive || with_jobs.contains(&unit.name)
+                }
+                false => self
+                    .states
+                    .iter()
+                    .any(|want| states.contains(&want.as_str())),
+            };
+            let kind = unit.name.kind().suffix();
+            let mut globs = patterns.iter();
+            shown
+                && (self.types.is_empty() || self.types.iter().any(|want| want == kind))
+                && (patterns.is_empty() || globs.any(|glob| matches(glob, unit.name.as_str())))
+        });
+        units
+    }
+
     /// Takes the unit types of `--type=`, and the load states that systemd
     /// lets it name as well.
     fn types_of(&mut self, list: &str) -> Result<(), String> {
@@ -437,10 +497,12 @@ pub fn parse(arguments: &[String]) -> Result<Call, String> {
     let verb = words.next();
     let verb = verb.as_deref().unwrap_or("list-units");
     let patterns: Vec<String> = words.collect();
+    let (globs, written): (Vec<String>, Vec<String>) =
+        patterns.iter().cloned().partition(|word| is_pattern(word));
     let names = || -> Result<Vec<Name>, String> {
         match patterns.as_slice() {
             [] => Err("Too few arguments.".to_string()),
-            names => names.iter().map(|text| unit_name(text)).collect(),
+            _ => written.iter().map(|text| unit_name(text)).collect(),
         }
     };
     let jobs = |request, units, mode| Call::Jobs {
@@ -485,7 +547,7 @@ pub fn parse(arguments: &[String]) -> Result<Call, String> {
     if takes_nothing.contains(&verb) && !patterns.is_empty() {
         return Err("Too many arguments.".to_string());
     }
-    Ok(match verb {
+    let call = match verb {
         "start" => jobs(Request::Start, names()?, JobMode::Replace),
         "stop" => jobs(Request::Stop, names()?, JobMode::Replace),
         "restart" => jobs(Request::Restart, names()?, JobMode::Replace),
@@ -524,6 +586,16 @@ pub fn parse(arguments: &[String]) -> Result<Call, String> {
         "is-failed" => query(QueryKind::IsFailed),
         "is-system-running" => query(QueryKind::IsSystemRunning),
         _ => return Err(format!("{UNKNOWN_VERB} '{verb}'.")),
+    };
+    Ok(match call {
+        call @ (Call::Jobs { .. } | Call::ResetFailed(_)) if !globs.is_empty() => {
+            Call::Matching(Matching {
+                call: Box::new(call),
+                patterns: globs,
+                options,
+            })
+        }
+        call => call,
     })
 }
 
@@ -923,32 +995,9 @@ impl Query {
 
     fn list_units<F: Files>(&self, manager: &mut Manager<F>) -> Reply {
         let options = &self.options;
-        let with_jobs: HashSet<Name> = manager.jobs().into_iter().map(|job| job.unit).collect();
-        let rows: Vec<[String; 6]> = manager
-            .list()
+        let rows: Vec<[String; 6]> = options
+            .listed(manager, &self.patterns)
             .into_iter()
-            .filter(|unit| {
-                let states = [unit.load, unit.active.as_str(), unit.sub];
-                let shown = match options.states.is_empty() {
-                    true => {
-                        options.all
-                            || unit.active != Active::Inactive
-                            || with_jobs.contains(&unit.name)
-                    }
-                    false => options
-                        .states
-                        .iter()
-                        .any(|want| states.contains(&want.as_str())),
-                };
-                let kind = unit.name.kind().suffix();
-                shown
-                    && (options.types.is_empty() || options.types.iter().any(|want| want == kind))
-                    && (self.patterns.is_empty()
-                        || self
-                            .patterns
-                            .iter()
-                            .any(|glob| matches(glob, unit.name.as_str())))
-            })
             .map(|unit| {
                 let mark = match (unit.active, unit.load) {
                     (Active::Failed, _) => "●",

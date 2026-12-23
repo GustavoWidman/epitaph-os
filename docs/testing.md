@@ -969,6 +969,8 @@ nix develop -c cargo xtask test nixos::home_manager nixos-systemd::home_manager 
 
 `nixos::exec_commands` runs units whose commands have each prefix, words with quotes and backslashes and each way to end, and compares what `systemctl show` and the bus say of every `Exec` property with what systemd says under `nixos-systemd`.
 
+`nixos::unit_patterns` gives patterns to the verbs that start and stop units and to `reset-failed`, under both managers, and reads which units each stood for.
+
 `nixos::kill_value` sends a signal with a value to a service under both managers and reads with `strace` what arrived.
 
 `nixos::log_level` reads and sets the level with `systemctl log-level` under both managers and counts what the manager writes about a service at each.
