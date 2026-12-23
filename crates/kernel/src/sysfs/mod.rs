@@ -297,7 +297,7 @@ impl Node {
                 At::Way => below(name, None),
                 At::Nothing => {}
             }
-            for link in &config.links {
+            for link in config.links.iter() {
                 match entry_towards(&here, link.interface.path()) {
                     Some((next, is_there)) if next == name => {
                         below(name, is_there.then(|| interface(link)));
@@ -309,7 +309,7 @@ impl Node {
             for (name, at) in devices.list(&here) {
                 below(name, at.map(device));
             }
-            for link in &config.links {
+            for link in config.links.iter() {
                 if let Some((name, is_there)) = entry_towards(&here, link.interface.path()) {
                     below(name, is_there.then(|| interface(link)));
                 }

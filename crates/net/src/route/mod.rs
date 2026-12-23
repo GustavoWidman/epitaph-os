@@ -17,10 +17,10 @@ pub mod trie;
 use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
 use core::{
     cmp::{Ordering, Reverse},
-    mem,
     net::IpAddr,
 };
 
+use crate::pieces::Pieces;
 pub use rule::{Action, Flow, Interface, Refusal, Rule, Rules, PROTOCOL_KERNEL as RULE_AT_BOOT};
 use sweep::Leaving;
 pub use sweep::{Budget, News, Sweep};
@@ -506,7 +506,7 @@ impl Selector {
 }
 
 /// The routes of each prefix, in the order lookups try them.
-type Routes = Trie<Vec<Route>>;
+type Routes = Trie<Pieces<Route>>;
 
 #[derive(Clone)]
 struct Table {
@@ -531,15 +531,15 @@ impl Table {
         &'a self,
         v6: bool,
         first: Option<Prefix>,
-        mut visit: impl FnMut(&'a [Route]) -> bool,
+        mut visit: impl FnMut(&'a Pieces<Route>) -> bool,
     ) -> bool {
         let first = first.map(Prefix::key);
         let from = first.map_or(0, |key| if v6 { key.last() } else { key.bits });
-        let mut give = |key: Key, routes: &'a [Route]| {
+        let mut give = |key: Key, routes: &'a Pieces<Route>| {
             first.is_some_and(|first| listing(key, first, v6).is_lt()) || visit(routes)
         };
         // The prefixes that others go before which are still to come.
-        let mut open: Vec<(Key, &[Route])> = Vec::new();
+        let mut open: Vec<(Key, &Pieces<Route>)> = Vec::new();
         let goes_on = self.family(v6).walk(from, |key, routes| {
             let is_open = |last: Key| {
                 if v6 {
@@ -641,7 +641,7 @@ impl Found<'_> {
 #[derive(Clone)]
 pub struct Tables {
     /// By id.
-    tables: Vec<Table>,
+    tables: Pieces<Table>,
     v4: Rules,
     v6: Rules,
     /// Some route was for a type of service, or had several hops.
@@ -662,7 +662,7 @@ impl Tables {
     /// No routes, and the rules there are at boot.
     pub fn new() -> Tables {
         Tables {
-            tables: Vec::new(),
+            tables: Pieces::new(),
             v4: Rules::new(false),
             v6: Rules::new(true),
             particular: false,
@@ -701,7 +701,8 @@ impl Tables {
     }
 
     fn table(&self, id: u32) -> Option<&Table> {
-        self.tables.iter().find(|table| table.id == id)
+        let table = self.tables.seek(|table| table.id < id)?;
+        (table.id == id).then_some(table)
     }
 
     /// Whether table `id` has routes.
@@ -728,15 +729,21 @@ impl Tables {
     }
 
     /// The routes to `dst` alone in table `id`.
-    fn at(&self, id: u32, dst: Prefix) -> &[Route] {
+    fn at(&self, id: u32, dst: Prefix) -> &Pieces<Route> {
+        const NONE: &Pieces<Route> = &Pieces::new();
         self.table(id)
             .and_then(|table| table.family(dst.addr.is_ipv6()).get(dst.key()))
-            .map_or(&[], Vec::as_slice)
+            .unwrap_or(NONE)
     }
 
     /// Changes the routes to `dst` in table `id`, and forgets what is left
     /// empty.
-    fn change<R>(&mut self, id: u32, dst: Prefix, change: impl FnOnce(&mut Vec<Route>) -> R) -> R {
+    fn change<R>(
+        &mut self,
+        id: u32,
+        dst: Prefix,
+        change: impl FnOnce(&mut Pieces<Route>) -> R,
+    ) -> R {
         let result = self.edit(id, dst, change);
         self.forget_empty_tables();
         result
@@ -748,9 +755,9 @@ impl Tables {
     }
 
     /// [`Tables::change`], which may leave the table empty.
-    fn edit<R>(&mut self, id: u32, dst: Prefix, change: impl FnOnce(&mut Vec<Route>) -> R) -> R {
+    fn edit<R>(&mut self, id: u32, dst: Prefix, change: impl FnOnce(&mut Pieces<Route>) -> R) -> R {
         let routes = self.family_mut(id, dst.addr.is_ipv6());
-        let list = routes.entry(dst.key(), Vec::new);
+        let list = routes.entry(dst.key(), Pieces::new);
         let result = change(list);
         if list.is_empty() {
             routes.remove(dst.key());
@@ -763,7 +770,7 @@ impl Tables {
     /// The ids of the tables from `first` on, in their order.
     pub fn ids(&self, first: u32) -> impl Iterator<Item = u32> + '_ {
         let start = self.tables.partition_point(|table| table.id < first);
-        self.tables[start..].iter().map(|table| table.id)
+        self.tables.from(start).map(|table| table.id)
     }
 
     /// Offers `visit` the routes of a family in table `id`, in the order
@@ -783,7 +790,7 @@ impl Tables {
             let dst = routes[0].dst;
             let after = after.filter(|spot| spot.dst == dst);
             let first = after.map_or(0, |spot| spot.within + 1);
-            let mut rest = routes.iter().enumerate().skip(first);
+            let mut rest = (first..).zip(routes.from(first));
             rest.all(|(within, route)| {
                 let spot = Spot { dst, within };
                 match &self.leaving {
@@ -813,8 +820,8 @@ impl Tables {
         let list = self.at(id, dst);
         let start = list.partition_point(|r| r.order() < route.order());
         let end = list.partition_point(|r| r.order() <= route.order());
-        let same = &list[start..end];
-        if !same.is_empty() {
+        let same = || list.from(start).take(end - start);
+        if start < end {
             if flags.exclusive {
                 return Err(Error::Exists);
             }
@@ -822,11 +829,11 @@ impl Tables {
                 // One of IPv6 replaces its like: a route that takes more hops
                 // or one that does not.
                 let like = |r: &Route| r.joins(r) == route.joins(&route);
-                let at = same.iter().position(|r| !v6 || like(r)).unwrap_or(0);
-                if same[at] == route {
+                let at = same().position(|r| !v6 || like(r)).unwrap_or(0);
+                if list[start + at] == route {
                     return Ok(None);
                 }
-                if !v6 && same.contains(&route) {
+                if !v6 && same().any(|held| *held == route) {
                     return Err(Error::Exists);
                 }
                 let inserted = route.clone();
@@ -834,20 +841,20 @@ impl Tables {
                 return Ok(Some(inserted));
             }
             let known = |hop: Hop| {
-                let own = same.iter().filter(|route| route.nexthop() == 0);
+                let own = same().filter(|route| route.nexthop() == 0);
                 let mut known = own.flat_map(Route::hops);
                 known.any(|k| (k.gateway, k.oif) == (hop.gateway, hop.oif))
             };
             let twice = match route.nexthop() {
                 0 => route.hops().any(known),
-                id => same.iter().any(|route| route.nexthop() == id),
+                id => same().any(|route| route.nexthop() == id),
             };
-            if same.contains(&route) || v6 && twice {
+            if same().any(|held| *held == route) || v6 && twice {
                 return Err(Error::Exists);
             }
-            let sibling = same.iter().position(|r| v6 && r.joins(&route));
+            let sibling = same().position(|r| v6 && r.joins(&route));
             if let Some(at) = sibling {
-                let mut joined = same[at].clone();
+                let mut joined = list[start + at].clone();
                 let hops: Vec<Hop> = joined.hops().chain(route.hops()).collect();
                 if hops.len() > MOST_HOPS {
                     return Err(Error::Full);
@@ -915,15 +922,15 @@ impl Tables {
 
     /// Removes the routes to `dst` in table `id` that `gone` picks, and returns
     /// them.
-    pub fn take(&mut self, id: u32, dst: Prefix, gone: impl Fn(&Route) -> bool) -> Vec<Route> {
-        if !self.at(id, dst).iter().any(&gone) {
-            return Vec::new();
+    pub fn take(&mut self, id: u32, dst: Prefix, gone: impl Fn(&Route) -> bool) -> Pieces<Route> {
+        let taken: Pieces<Route> = (self.at(id, dst).iter())
+            .filter(|route| gone(route))
+            .cloned()
+            .collect();
+        if !taken.is_empty() {
+            self.change(id, dst, |list| list.retain(|route| !gone(route)));
         }
-        self.change(id, dst, |list| {
-            let (gone, kept) = mem::take(list).into_iter().partition(gone);
-            *list = kept;
-            gone
-        })
+        taken
     }
 
     /// The way `flow` goes over `route`, unless that is about to go.
@@ -1409,7 +1416,10 @@ mod tests {
         assert!(tables.delete(&Selector::new(table::LOCAL, host)).is_ok());
         let gone = |route: &Route| route.oif == 2;
         let taken: Vec<Route> = (all(&tables).iter())
-            .flat_map(|route| tables.take(route.table, route.dst, gone))
+            .flat_map(|route| {
+                let taken = tables.take(route.table, route.dst, gone);
+                taken.iter().cloned().collect::<Vec<_>>()
+            })
             .collect();
         assert_eq!(taken.len(), 2);
         assert_eq!(all(&tables).len(), 1);
@@ -1623,7 +1633,8 @@ mod tests {
             if !six {
                 assert_eq!(tables.delete(&selector), Ok(own));
             } else {
-                assert_eq!(tables.take(table::MAIN, dst, |route| *route == own), [own]);
+                let taken = tables.take(table::MAIN, dst, |route| *route == own);
+                assert!(taken.iter().eq([&own]));
             }
 
             let flow = Flow::to(to);

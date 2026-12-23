@@ -51,7 +51,7 @@ pub fn dev(net: &Net, _: &UserNs, piece: &mut Piece) {
              face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n",
         );
     }
-    for link in &net.config().links {
+    for link in net.config().links.iter() {
         if !piece.takes(link.index().into()) {
             continue;
         }
@@ -284,7 +284,7 @@ pub fn anycast6(net: &Net, _: &UserNs, piece: &mut Piece) {
 pub fn if_inet6(net: &Net, _: &UserNs, piece: &mut Piece) {
     let config = net.config();
     let list = |_, from| {
-        let rest = config.addresses.iter().skip(from).take(Piece::MOST);
+        let rest = config.addresses.from(from).take(Piece::MOST);
         rest.map(Some).collect()
     };
     piece.sections(1, list, |piece, address| {
@@ -338,8 +338,7 @@ pub fn ipv6_route(net: &Net, _: &UserNs, piece: &mut Piece) {
                 flags |= RTF_ADDRCONF | RTF_DEFAULT;
             }
         }
-        let ends = |(timed, until): &(Route, Option<_>)| timed == route && until.is_some();
-        if config.timed_routes.iter().any(ends) {
+        if config.end_of(route).is_some() {
             flags |= RTF_EXPIRES;
         }
         let out = &mut piece.lines;

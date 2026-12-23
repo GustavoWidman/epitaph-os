@@ -1,12 +1,12 @@
 //! Policy routing: the rules that say which tables a packet's route is
 //! looked up in, `ip rule`.
 
-use alloc::{vec, vec::Vec};
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use super::{table, Prefix};
 use crate::{
     hash::{Ends, Secret},
+    pieces::Pieces,
     wire::protocol::{TCP, UDP},
 };
 
@@ -209,7 +209,7 @@ pub enum Refusal {
 /// The rules of one family, by priority.
 #[derive(Clone, Debug)]
 pub struct Rules {
-    list: Vec<Rule>,
+    list: Pieces<Rule>,
     /// Every rule takes every packet and looks in a table: nothing but the
     /// destination decides, as with the rules there are at boot.
     plain: bool,
@@ -224,12 +224,13 @@ impl Rules {
             protocol: PROTOCOL_KERNEL,
             ..Rule::new(priority, Action::Lookup(table))
         };
-        let mut list = vec![rule(0, table::LOCAL), rule(32766, table::MAIN)];
-        if !v6 {
-            list.push(rule(32767, table::DEFAULT));
-        }
+        let rules = [
+            rule(0, table::LOCAL),
+            rule(32766, table::MAIN),
+            rule(32767, table::DEFAULT),
+        ];
         Rules {
-            list,
+            list: rules.into_iter().take(3 - usize::from(v6)).collect(),
             plain: true,
             custom: false,
         }
@@ -281,7 +282,7 @@ impl Rules {
     /// Gives the interfaces the rules name their index, as `index` has it,
     /// zero for one that is gone.
     pub fn resolve(&mut self, index: impl Fn(&[u8; NAME_SIZE]) -> u32) {
-        for rule in &mut self.list {
+        for rule in self.list.iter_mut() {
             for interface in rule.iif.iter_mut().chain(&mut rule.oif) {
                 interface.index = index(&interface.name);
             }
@@ -315,9 +316,8 @@ impl Rules {
         flow: &Flow,
         mut lookup: impl FnMut(u32, Option<u32>) -> Option<R>,
     ) -> Result<R, Refusal> {
-        let mut at = 0;
-        while let Some(rule) = self.list.get(at) {
-            at += 1;
+        let mut rules = self.list.from(0);
+        while let Some(rule) = rules.next() {
             if !self.plain && !rule.matches(flow) {
                 continue;
             }
@@ -330,12 +330,9 @@ impl Rules {
                 // A jump only goes forward, so the loop ends.
                 Action::Goto(priority) if priority > rule.priority => {
                     let target = self.list.partition_point(|r| r.priority < priority);
-                    if self
-                        .list
-                        .get(target)
-                        .is_some_and(|r| r.priority == priority)
-                    {
-                        at = target;
+                    let from = self.list.from(target);
+                    if from.clone().next().is_some_and(|r| r.priority == priority) {
+                        rules = from;
                     }
                 }
                 Action::Goto(_) | Action::Nop => {}
@@ -350,6 +347,8 @@ impl Rules {
 
 #[cfg(test)]
 mod tests {
+    use alloc::{vec, vec::Vec};
+
     use super::*;
 
     #[test]

@@ -33,6 +33,7 @@ use abi::Errno;
 use net::{
     conf::{Shared, Values4, Values6, Whose, V4, V6},
     nexthop::{self, Leads, Nexthop, Nexthops},
+    pieces::{Edit, Pieces},
     route::{
         self, protocol, rtax, scope, table, Budget, Flow, Found, Insert, Kind as RouteKind, News,
         NoRoute, Prefix, Route, Rule, Selector, Sweep,
@@ -528,20 +529,20 @@ pub struct Config {
     pub link_changes: u64,
     pub address_changes: u64,
     /// By index.
-    pub links: Vec<Link>,
+    pub links: Pieces<Link>,
     /// The index last given to a link.
     last_index: u32,
     /// By interface, its IPv4 addresses first, as Linux lists them: the
     /// primary address of each subnet, then the secondary ones, in the
     /// order added.
-    pub addresses: Vec<Address>,
+    pub addresses: Pieces<Address>,
     pub routes: route::Tables,
     /// The nexthop objects that routes may name.
     pub nexthops: Nexthops,
-    /// Routes a router advertised, and when they end.
-    pub timed_routes: Vec<(Route, Option<net::Instant>)>,
+    /// Routes a router advertised, and when they end, by table and destination.
+    pub timed_routes: Pieces<(Route, Option<net::Instant>)>,
     /// The neighbors this machine answers for, by interface.
-    pub proxies: Vec<(u32, IpAddr)>,
+    pub proxies: Pieces<(u32, IpAddr)>,
     /// The settings of all interfaces and of new ones.
     pub conf4: Shared<Values4>,
     pub conf6: Shared<Values6>,
@@ -592,11 +593,14 @@ impl Config {
     }
 
     pub fn link(&self, index: u32) -> Option<&Link> {
-        self.place_of(index).map(|at| &self.links[at])
+        let link = self.links.seek(|link| link.index() < index)?;
+        (link.index() == index).then_some(link)
     }
 
     fn place_of(&self, index: u32) -> Option<usize> {
-        self.links.binary_search_by_key(&index, Link::index).ok()
+        let at = self.links.partition_point(|link| link.index() < index);
+        let link = self.links.get(at)?;
+        (link.index() == index).then_some(at)
     }
 
     pub fn link_named(&self, name: &[u8]) -> Option<&Link> {
@@ -855,6 +859,21 @@ impl Config {
             .map(|(_, addr)| addr)
     }
 
+    /// When `route` ends, if it does.
+    pub fn end_of(&self, route: &Route) -> Option<net::Instant> {
+        let place = |route: &Route| (route.table, route.dst);
+        let at = self
+            .timed_routes
+            .partition_point(|(timed, _)| place(timed) < place(route));
+        let mut timed = self.timed_routes.from(at);
+        let timed = timed
+            .by_ref()
+            .take_while(|(timed, _)| place(timed) == place(route));
+        timed
+            .filter(|(timed, _)| timed == route)
+            .find_map(|(_, end)| *end)
+    }
+
     /// The next DAD probe, temporary successor, deprecation or expiry.
     fn next_deadline(&self) -> Option<net::Instant> {
         let addresses = self.addresses.iter().flat_map(|address| {
@@ -911,7 +930,7 @@ pub struct Draft {
     /// The configuration differs in something no [`Change`] tells, such as
     /// when a route ends.
     dirty: bool,
-    effects: Vec<Effect>,
+    effects: LinkedList<Effect>,
     /// The WireGuard interfaces that come up or go down.
     tunnels: Vec<(Arc<Interface>, bool)>,
 }
@@ -943,8 +962,8 @@ impl Draft {
             link.conf6.set(V6::UseTempaddr, -1);
         }
         let index = link.index();
-        self.config.links.push(link);
-        self.config.links.sort_unstable_by_key(Link::index);
+        let links = &mut self.config.links;
+        links.insert(links.partition_point(|link| link.index() < index), link);
         self.resolve_rules();
         self.tell(Change::Appeared(index));
         self.tell(Change::Link(index));
@@ -974,7 +993,7 @@ impl Draft {
     pub fn remove_link(&mut self, index: u32) -> Result<Link, Errno> {
         let link = self.link_mut(index)?.clone();
         self.set_flags(index, 0)?;
-        let addresses: Vec<Address> = self.config.addresses_of(index).copied().collect();
+        let addresses: Pieces<Address> = self.config.addresses_of(index).copied().collect();
         // An IPv4 route goes with any of its hops, an IPv6 one with the last.
         self.sweep_routes(true, move |route| {
             let several = !route.several().is_empty() && route.dst.addr().is_ipv4();
@@ -998,7 +1017,7 @@ impl Draft {
         let steps = mem::take(&mut self.steps).into_iter();
         self.steps = steps.filter(|step| !step.is_of_link(index)).collect();
         self.tell(Change::DelLink(last));
-        self.effects.push(Effect::ForgetNeighbors(index));
+        self.effects.push_back(Effect::ForgetNeighbors(index));
         Ok(link)
     }
 
@@ -1120,12 +1139,13 @@ impl Draft {
     fn sweep_nexthops(&mut self, leads: BTreeMap<u32, Option<Leads>>, are_told: bool) {
         let loopback = super::LOOPBACK;
         let timed = &mut self.config.timed_routes;
-        timed.retain_mut(|(route, _)| match leads.get(&route.nexthop()) {
-            None => true,
-            Some(None) => false,
+        timed.edit(0, |(route, until)| match leads.get(&route.nexthop()) {
+            None => Edit::Keep,
+            Some(None) => Edit::Remove,
             Some(Some(leads)) => {
+                let mut route = route.clone();
                 route.follow(route.nexthop(), leads, loopback);
-                true
+                Edit::Replace((route, *until))
             }
         });
         self.sweep(Sweep::Nexthops {
@@ -1202,7 +1222,7 @@ impl Draft {
         self.replace(index, old.name, mac)?;
         let link = self.link_mut(index)?.clone();
         let interface = link.interface.clone();
-        self.effects.push(Effect::ForgetNeighbors(index));
+        self.effects.push_back(Effect::ForgetNeighbors(index));
         if link.is_up() && self.config.conf4.on(&link.conf4, V4::ArpNotify) {
             let own = self.config.addresses_of(index);
             let own = own.filter_map(|address| match address.addr {
@@ -1211,7 +1231,7 @@ impl Draft {
             });
             self.effects.extend(own);
         }
-        self.effects.push(Effect::Follow(interface, None));
+        self.effects.push_back(Effect::Follow(interface, None));
         Ok(())
     }
 
@@ -1224,7 +1244,7 @@ impl Draft {
         self.take_mac(index, mac)?;
         let own = |a: &&Address| a.protocol == address_protocol::LINK_LOCAL;
         let held = self.config.addresses_of(index).find(own).copied();
-        self.withdraw(index, held.as_slice());
+        self.withdraw(index, &held.into_iter().collect());
         let link = self.link_mut(index)?.clone();
         if link.is_up() && !link.conf6.disabled() {
             self.add_link_local(&link);
@@ -1306,7 +1326,7 @@ impl Draft {
         let link = link.clone();
         self.change_link(index);
         if (before ^ after) & flags::NOARP != 0 {
-            self.effects.push(Effect::ForgetNeighbors(index));
+            self.effects.push_back(Effect::ForgetNeighbors(index));
         }
         let up = after & flags::UP != 0;
         if (before & flags::UP != 0) != up {
@@ -1321,7 +1341,7 @@ impl Draft {
                 false => self.bring_down(&link),
             }
             let follow = Effect::Follow(link.interface.clone(), Some(up));
-            self.effects.push(follow);
+            self.effects.push_back(follow);
         } else if up && after & !before & flags::NOARP != 0 {
             self.skip_dad(index);
         }
@@ -1370,21 +1390,20 @@ impl Draft {
                 8,
             ));
         }
-        let kept: Vec<_> = self
-            .config
-            .addresses
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.ifindex == index && a.addr.is_ipv6())
-            .map(|(at, a)| (at, *a))
-            .collect();
-        for (at, mut address) in kept {
-            self.config.begin_dad(&mut address);
-            self.config.addresses[at] = address;
-            if address.dad.is_none() {
-                self.tell(Change::NewAddress(address));
+        let mut addresses = mem::take(&mut self.config.addresses);
+        addresses.edit(0, |address| {
+            if address.ifindex != index || !address.addr.is_ipv6() {
+                return Edit::Keep;
             }
-        }
+            let mut address = *address;
+            self.config.begin_dad(&mut address);
+            if address.dad.is_none() {
+                self.steps
+                    .push_back(Step::Tell(Box::new(Change::NewAddress(address))));
+            }
+            Edit::Replace(address)
+        });
+        self.config.addresses = addresses;
         self.start_v6(link);
         self.add_routes_of(link);
     }
@@ -1421,7 +1440,8 @@ impl Draft {
         });
         interface.solicitations.store(0, Ordering::Relaxed);
         interface.advertised.store(false, Ordering::Relaxed);
-        self.effects.push(Effect::SolicitRouters(interface.clone()));
+        self.effects
+            .push_back(Effect::SolicitRouters(interface.clone()));
     }
 
     pub fn set_secret(&mut self, whose: Whose, secret: Ipv6Addr) -> Result<(), Errno> {
@@ -1429,7 +1449,7 @@ impl Draft {
             Whose::All => return Err(Errno::EIO),
             Whose::Default => {
                 self.config.default_secret = Some(Secret(secret));
-                for link in &mut self.config.links {
+                for link in self.config.links.iter_mut() {
                     link.conf6.set(V6::AddrGenMode, 2);
                 }
             }
@@ -1493,17 +1513,17 @@ impl Draft {
     ) {
         let index = link.index();
         let mut held: BTreeSet<IpAddr> = self.config.addresses_of(index).map(|a| a.addr).collect();
-        let new: Vec<Address> = formed
+        let new: Pieces<Address> = formed
             .map(IpAddr::V6)
             .filter(|&addr| held.insert(addr))
             .map(|addr| Address::permanent(index, link.interface.name, addr, prefix_len))
             .collect();
         let after = |a: &Address| (a.ifindex, a.addr.is_ipv6()) <= (index, true);
-        let at = self.config.addresses.partition_point(after);
-        for &address in &new {
+        for &address in new.iter() {
             self.tell(Change::NewAddress(address));
         }
-        self.config.addresses.splice(at..at, new);
+        let (before, behind) = self.config.addresses.split(after);
+        self.config.addresses = before.chain(new.iter()).chain(behind).copied().collect();
     }
 
     /// A TUN has no EUI. Pick a secret once and keep it across down/up.
@@ -1555,26 +1575,25 @@ impl Draft {
 
     /// Only permanent, non-local addresses can survive administrative down.
     fn drop_v6_addresses(&mut self, index: u32, retain_permanent: bool) {
-        let mut removed = Vec::new();
-        self.config.addresses.retain_mut(|address| {
-            let keep = address.ifindex != index || address.addr.is_ipv4();
-            if !keep
-                && retain_permanent
+        let is_of = |address: &Address| address.ifindex == index && address.addr.is_ipv6();
+        let mut removed = Pieces::new();
+        self.config.addresses.retain(|address| {
+            let survives = retain_permanent
                 && address.flags & address_flags::PERMANENT != 0
-                && !matches!(address.scope, scope::LINK | scope::HOST)
-            {
-                address.dad = None;
-                if address.flags & address_flags::NODAD == 0 {
-                    address.flags |= address_flags::TENTATIVE;
-                }
-                return true;
-            }
+                && !matches!(address.scope, scope::LINK | scope::HOST);
+            let keep = !is_of(address) || survives;
             if !keep {
                 removed.push(*address);
             }
             keep
         });
-        for address in &removed {
+        for address in self.config.addresses.iter_mut().filter(|a| is_of(a)) {
+            address.dad = None;
+            if address.flags & address_flags::NODAD == 0 {
+                address.flags |= address_flags::TENTATIVE;
+            }
+        }
+        for address in removed.iter() {
             self.tell(Change::DelAddress(*address));
         }
         self.forget_sources(&removed);
@@ -1628,7 +1647,7 @@ impl Draft {
         let links = links.map(|link| (link.interface.index, &mut link.conf6));
         self.config.conf6.write(whose, setting, value, links);
         self.dirty = true;
-        for old in before {
+        for old in before.iter() {
             let index = old.index();
             let link = self.link_mut(index)?.clone();
             if old.conf6.get(V6::AddrGenMode) != link.conf6.get(V6::AddrGenMode)
@@ -1655,23 +1674,23 @@ impl Draft {
             }
             if (old.conf6.get(V6::Forwarding) != 0) != (link.conf6.get(V6::Forwarding) != 0) {
                 let join = link.conf6.get(V6::Forwarding) != 0;
-                let router = if join { &link } else { &old };
-                let routes: Vec<_> = self
+                let router = if join { &link } else { old };
+                let routes: Pieces<_> = self
                     .config
                     .addresses_of(index)
                     .filter_map(|a| anycast_route(router, a))
                     .collect();
                 if join {
-                    for route in routes {
-                        self.add_kernel_route(route);
+                    for route in routes.iter() {
+                        self.add_kernel_route(route.clone());
                     }
                 } else {
-                    for route in routes {
-                        self.drop_routes(route.table, route.dst, |held| *held == route);
+                    for route in routes.iter() {
+                        self.drop_routes(route.table, route.dst, |held| held == route);
                     }
                 }
                 self.effects
-                    .push(Effect::ReceiveMode(link.interface.clone()));
+                    .push_back(Effect::ReceiveMode(link.interface.clone()));
             }
             if old.conf6.hears_routers() && !link.conf6.hears_routers() {
                 let any = Prefix::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0).expect("a prefix");
@@ -1720,7 +1739,7 @@ impl Draft {
         };
         link.multicast.retain(|entry| entry.1 != 0);
         let interface = link.interface.clone();
-        self.effects.push(Effect::ReceiveMode(interface));
+        self.effects.push_back(Effect::ReceiveMode(interface));
         // Linux announces no change of the addresses a card receives.
         match membership {
             Membership::Unicast | Membership::Multicast(_) => self.dirty = true,
@@ -1745,17 +1764,39 @@ impl Draft {
             (address.addr, link.interface.kind, link.is_up())
         {
             self.effects
-                .push(Effect::Announce(link.interface.clone(), v4));
+                .push_back(Effect::Announce(link.interface.clone(), v4));
         }
     }
 
     /// Drops the routes to `dst` in table `id` that `gone` picks.
     fn drop_routes(&mut self, id: u32, dst: Prefix, gone: impl Fn(&Route) -> bool) {
-        for route in self.config.routes.take(id, dst, &gone) {
-            self.tell(Change::DelRoute(route));
+        for route in self.config.routes.take(id, dst, &gone).iter() {
+            self.tell(Change::DelRoute(route.clone()));
         }
+        self.forget_ends(id, dst, gone);
+    }
+
+    /// Lets the routes to `dst` in table `id` that `gone` picks end no more.
+    fn forget_ends(&mut self, id: u32, dst: Prefix, gone: impl Fn(&Route) -> bool) {
         let timed = &mut self.config.timed_routes;
-        timed.retain(|(route, _)| (route.table, route.dst) != (id, dst) || !gone(route));
+        let at = timed.partition_point(|(route, _)| (route.table, route.dst) < (id, dst));
+        timed.edit(at, |(route, _)| {
+            if (route.table, route.dst) != (id, dst) {
+                Edit::Stop
+            } else if gone(route) {
+                Edit::Remove
+            } else {
+                Edit::Keep
+            }
+        });
+    }
+
+    /// Notes when `route` ends, in the place of what is known of its like.
+    fn note_end(&mut self, route: Route, seconds: u32, now: net::Instant) {
+        let place = (route.table, route.dst);
+        let timed = &mut self.config.timed_routes;
+        let at = timed.partition_point(|(route, _)| (route.table, route.dst) <= place);
+        timed.insert(at, (route, until(now, seconds)));
     }
 
     /// Begins `sweep`. Who reads the configuration finds the routes as it
@@ -1820,7 +1861,7 @@ impl Draft {
             all => all,
         };
         self.drop_v6_addresses(index, keep > 0);
-        self.effects.push(Effect::ForgetNeighbors(index));
+        self.effects.push_back(Effect::ForgetNeighbors(index));
     }
 
     /// Sets link `index`'s MTU as an administrator does, within what its
@@ -1848,7 +1889,7 @@ impl Draft {
             link.conf6.set(V6::Mtu, mtu as i32);
             let interface = link.interface.clone();
             self.change_link(index);
-            self.effects.push(Effect::Follow(interface, None));
+            self.effects.push_back(Effect::Follow(interface, None));
         }
         Ok(())
     }
@@ -1943,15 +1984,18 @@ impl Draft {
             .iter()
             .find(|a| a.same(address))
             .ok_or(Errno::EADDRNOTAVAIL)?;
-        self.remove_addresses(&[address]);
+        self.remove_addresses([address]);
         Ok(())
     }
 
     /// Removes the addresses `ended`, those of one interface together, and
     /// what goes with each.
-    fn remove_addresses(&mut self, ended: &[Address]) {
-        for ended in ended.chunk_by(|a, b| a.ifindex == b.ifindex) {
-            let index = ended[0].ifindex;
+    fn remove_addresses(&mut self, ended: impl IntoIterator<Item = Address>) {
+        let mut by_link: BTreeMap<u32, Pieces<Address>> = BTreeMap::new();
+        for address in ended {
+            by_link.entry(address.ifindex).or_default().push(address);
+        }
+        for (index, ended) in by_link {
             let primary = |a: &&Address| a.addr.is_ipv4() && !a.is_secondary();
             let subnets = ended.iter().filter(primary).map(|a| a.identity().1);
             let subnets: BTreeSet<_> = subnets.collect();
@@ -1962,14 +2006,15 @@ impl Draft {
                 public.is_some_and(|public| publics.contains(&public))
                     || a.is_secondary() && subnets.contains(&a.identity().1)
             };
-            let mut gone: Vec<Address> = self
+            let mut gone: Pieces<Address> = self
                 .config
                 .addresses_of(index)
                 .filter(follows)
                 .copied()
                 .collect();
             let known: BTreeSet<_> = gone.iter().map(Address::identity).collect();
-            gone.extend(ended.iter().filter(|a| !known.contains(&a.identity())));
+            let others = ended.iter().filter(|a| !known.contains(&a.identity()));
+            gone.extend(others.copied());
             self.withdraw(index, &gone);
         }
     }
@@ -1977,7 +2022,7 @@ impl Draft {
     /// Takes the addresses `gone` from interface `index` with the routes that
     /// no other address of it brings. An interface may have many thousands,
     /// so this looks at each of them and at each route a few times only.
-    fn withdraw(&mut self, index: u32, gone: &[Address]) {
+    fn withdraw(&mut self, index: u32, gone: &Pieces<Address>) {
         let Some(link) = self.config.link(index).cloned() else {
             return;
         };
@@ -1986,7 +2031,7 @@ impl Draft {
         }
         let key = |route: &Route| (route.table, route.dst.addr(), route.dst.len(), route.metric);
         let brought = |config: &Config, address: &Address| address_routes(config, &link, address);
-        let brings: Vec<Vec<Route>> = gone.iter().map(|a| brought(&self.config, a)).collect();
+        let brings: Pieces<Vec<Route>> = gone.iter().map(|a| brought(&self.config, a)).collect();
         let mut routes: BTreeMap<_, Vec<Route>> = BTreeMap::new();
         for route in brings.iter().flatten() {
             let same = routes.entry(key(route)).or_default();
@@ -2007,7 +2052,7 @@ impl Draft {
         }
         let picked = |route: &Route| routes.get(&key(route)).is_some_and(|r| r.contains(route));
         self.config.timed_routes.retain(|(route, _)| !picked(route));
-        let mut dropped: BTreeMap<_, Vec<Route>> = BTreeMap::new();
+        let mut dropped: BTreeMap<_, Pieces<Route>> = BTreeMap::new();
         for (key, same) in &routes {
             if let Some(Route { table, dst, .. }) = same.first() {
                 let gone = |route: &Route| same.contains(route);
@@ -2016,21 +2061,21 @@ impl Draft {
         }
         // A route follows the last address that brings it, as Linux announces
         // them.
-        let mut changes = Vec::new();
-        for (address, brings) in gone.iter().zip(&brings).rev() {
+        let mut steps = LinkedList::new();
+        let mut tell = |change| steps.push_front(Step::Tell(Box::new(change)));
+        for (address, brings) in gone.iter().rev().zip(brings.iter().rev()) {
             for route in brings.iter().rev() {
                 let Some(same) = dropped.get_mut(&key(route)) else {
                     continue;
                 };
-                if let Some(at) = same.iter().position(|dropped| dropped == route) {
-                    changes.push(Change::DelRoute(same.swap_remove(at)));
+                let at = same.iter().position(|dropped| dropped == route);
+                if let Some(at) = at {
+                    tell(Change::DelRoute(same.remove(at)));
                 }
             }
-            changes.push(Change::DelAddress(*address));
+            tell(Change::DelAddress(*address));
         }
-        for change in changes.into_iter().rev() {
-            self.tell(change);
-        }
+        self.steps.append(&mut steps);
 
         self.forget_sources(gone);
         let is_ipv4 = |a: &Address| a.addr.is_ipv4();
@@ -2053,9 +2098,9 @@ impl Draft {
     /// Forgets those of the addresses `gone` that no interface has any more
     /// as the source of routes. An IPv4 route of the main table goes with the
     /// source it prefers, and an IPv6 one stays without.
-    fn forget_sources(&mut self, gone: &[Address]) {
+    fn forget_sources(&mut self, gone: &Pieces<Address>) {
         let mut lost: BTreeSet<IpAddr> = gone.iter().map(|a| a.addr).collect();
-        for held in &self.config.addresses {
+        for held in self.config.addresses.iter() {
             lost.remove(&held.addr);
         }
         if lost.is_empty() {
@@ -2067,7 +2112,7 @@ impl Draft {
             let prefers = route.prefsrc.is_some_and(|source| gone.contains(&source));
             route.table == table::MAIN && route.dst.addr().is_ipv4() && prefers
         });
-        for (route, _) in &mut self.config.timed_routes {
+        for (route, _) in self.config.timed_routes.iter_mut() {
             route.prefsrc = route.prefsrc.filter(|source| !lost.contains(source));
         }
         self.sweep(Sweep::Sources(lost));
@@ -2150,14 +2195,9 @@ impl Draft {
     /// Deletes the first route `selector` matches: `ESRCH` if none does.
     pub fn delete_route(&mut self, selector: &Selector) -> Result<Route, Errno> {
         self.settle(selector.table, selector.dst);
-        let route = self
-            .config
-            .routes
-            .delete(selector)
-            .map_err(|_| Errno::ESRCH)?;
-        self.config
-            .timed_routes
-            .retain(|(timed, _)| *timed != route);
+        let deleted = self.config.routes.delete(selector);
+        let route = deleted.map_err(|_| Errno::ESRCH)?;
+        self.forget_ends(route.table, route.dst, |timed| *timed == route);
         self.tell(Change::DelRoute(route.clone()));
         Ok(route)
     }
@@ -2232,12 +2272,9 @@ impl Draft {
                 .flatten();
             let formed = IpAddr::V6(stable.unwrap_or(formed));
             let preferred = until(now, prefix.preferred);
-            if let Some(at) = self
-                .config
-                .addresses
-                .iter()
-                .position(|a| a.ifindex == index && a.addr == formed)
-            {
+            let is_it = |a: &Address| a.ifindex == index && a.addr == formed;
+            let at = self.config.addresses.iter().position(is_it);
+            if let Some(at) = at {
                 let mut address = self.config.addresses[at];
                 if address.flags & address_flags::PERMANENT != 0 {
                     continue;
@@ -2290,11 +2327,9 @@ impl Draft {
 
     /// Ends `route`, which is in the table, `after` as many seconds.
     pub fn set_route_end(&mut self, route: Route, after: Option<u32>, now: net::Instant) {
-        self.config
-            .timed_routes
-            .retain(|(timed, _)| *timed != route);
+        self.forget_ends(route.table, route.dst, |timed| *timed == route);
         if let Some(seconds) = after {
-            self.config.timed_routes.push((route, until(now, seconds)));
+            self.note_end(route, seconds, now);
         }
         self.dirty = true;
     }
@@ -2302,14 +2337,8 @@ impl Draft {
     /// Puts an advertised `route` in the table for `seconds` from `now`, for
     /// good when they are all ones; none removes it.
     fn set_timed_route(&mut self, route: Route, seconds: u32, now: net::Instant) {
-        let mut selector = Selector::new(route.table, route.dst);
-        selector.oif = Some(route.oif);
-        selector.gateway = route.gateway;
-        selector.metric = Some(route.metric);
-        selector.protocol = Some(route.protocol);
-        self.config
-            .timed_routes
-            .retain(|(timed, _)| !selector.matches(timed));
+        let selector = like(&route);
+        self.forget_ends(route.table, route.dst, |timed| selector.matches(timed));
         self.settle(selector.table, selector.dst);
         let present = self.config.routes.has(&selector);
         if seconds == 0 {
@@ -2325,25 +2354,26 @@ impl Draft {
             }
             self.add_kernel_route(route.clone());
         }
-        self.config.timed_routes.push((route, until(now, seconds)));
+        self.note_end(route, seconds, now);
         self.dirty = true;
     }
 
     /// Ends what was advertised until `now`: addresses whose valid
     /// lifetime ran out go, those whose preferred one did are deprecated,
-    /// and routes go.
+    /// and routes go, some at a time: the next deadline is over already while
+    /// there are more.
     pub fn expire(&mut self, now: net::Instant) {
         self.run_dad(now);
         self.regenerate(now);
-        let ended: Vec<Address> = self
+        let ended: Pieces<Address> = self
             .config
             .addresses
             .iter()
             .filter(|a| a.valid_until.is_some_and(|until| until <= now))
             .copied()
             .collect();
-        self.remove_addresses(&ended);
-        for address in &mut self.config.addresses {
+        self.remove_addresses(ended.iter().copied());
+        for address in self.config.addresses.iter_mut() {
             if address.flags & address_flags::DEPRECATED == 0
                 && address.preferred_until.is_some_and(|until| until <= now)
             {
@@ -2352,17 +2382,33 @@ impl Draft {
                     .push_back(Step::Tell(Box::new(Change::NewAddress(*address))));
             }
         }
-        let ended: Vec<Route> = self
-            .config
-            .timed_routes
-            .iter()
-            .filter(|(_, until)| until.is_some_and(|until| until <= now))
-            .map(|(route, _)| route.clone())
-            .collect();
-        for route in ended {
-            self.set_timed_route(route, 0, now);
+        let mut ended = Pieces::new();
+        self.config.timed_routes.edit(0, |(route, until)| {
+            if ended.len() == TAKES {
+                Edit::Stop
+            } else if until.is_some_and(|until| until <= now) {
+                ended.push(route.clone());
+                Edit::Remove
+            } else {
+                Edit::Keep
+            }
+        });
+        self.dirty |= !ended.is_empty();
+        for route in ended.iter() {
+            // It may have gone in another way.
+            let _ = self.delete_route(&like(route));
         }
     }
+}
+
+/// What picks an advertised `route`, or one that takes its place.
+fn like(route: &Route) -> Selector {
+    let mut selector = Selector::new(route.table, route.dst);
+    selector.oif = Some(route.oif);
+    selector.gateway = route.gateway;
+    selector.metric = Some(route.metric);
+    selector.protocol = Some(route.protocol);
+    selector
 }
 
 /// When a lifetime of `seconds` from `now` ends; the all-ones lifetime is
@@ -2618,21 +2664,21 @@ impl Net {
         &self,
         origin: Option<Origin>,
         edit: &mut dyn FnMut(&mut Draft) -> bool,
-    ) -> Vec<Effect> {
+    ) -> LinkedList<Effect> {
         let (effects, deadline, addresses) = {
             let mut published = self.config.published.lock();
             let Some(current) = published.current() else {
-                return Vec::new();
+                return LinkedList::new();
             };
             let mut draft = Draft {
                 config: Config::clone(current),
                 steps: LinkedList::new(),
                 dirty: false,
-                effects: Vec::new(),
+                effects: LinkedList::new(),
                 tunnels: Vec::new(),
             };
             if !edit(&mut draft) || draft.steps.is_empty() && !draft.dirty {
-                return Vec::new();
+                return LinkedList::new();
             }
             draft.config.generation += 1;
             let deadline = draft.config.next_deadline();
@@ -2681,7 +2727,7 @@ impl Net {
                 };
                 if matches!(link.interface.what(), What::Card) && !draft.effects.iter().any(told) {
                     let card = link.interface.clone();
-                    draft.effects.push(Effect::ReceiveMode(card));
+                    draft.effects.push_back(Effect::ReceiveMode(card));
                 }
             }
             self.advance(&mut published, draft.config, Some((draft.steps, origin)));

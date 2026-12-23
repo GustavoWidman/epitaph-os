@@ -113,8 +113,7 @@ pub(super) fn message(writer: &mut Writer, header: Header, config: &Config, rout
             0
         },
     };
-    let timed = config.timed_routes.iter().find(|(timed, _)| timed == route);
-    let ends = timed.and_then(|&(_, at)| at);
+    let ends = config.end_of(route);
     writer.message(header, &body, |out| {
         out.u32(rta::TABLE, route.table);
         if !route.dst.is_empty() {
@@ -771,9 +770,7 @@ pub(super) fn get(net: &Net, request: &Message, reply: Header) -> Result<Answer>
         kind: path.kind.rtm(),
         flags: if v6 { 0 } else { CLONED },
     };
-    let mut timed = config.timed_routes.iter();
-    let timed = timed.find(|(timed, _)| Some(timed) == route);
-    let ends = timed.and_then(|&(_, at)| at);
+    let ends = route.and_then(|route| config.end_of(route));
     writer.message(header, &answer, |out| {
         out.u32(rta::TABLE, table);
         out.ip(rta::DST, dst);

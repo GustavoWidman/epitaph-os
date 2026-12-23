@@ -2,6 +2,7 @@
 //! publishing the tentative address so even a synchronous reply can find it.
 use super::*;
 use address_flags::*;
+use net::pieces::Pieces;
 use net::wire::ndp::Nonce;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,7 +93,7 @@ impl Draft {
             .iter()
             .find(|l| l.index() == index)
             .ok_or(Errno::ENODEV)?;
-        for address in &mut self.config.addresses {
+        for address in self.config.addresses.iter_mut() {
             if address.ifindex == index
                 && address
                     .dad
@@ -106,8 +107,8 @@ impl Draft {
     }
 
     pub(super) fn run_dad(&mut self, now: net::Instant) {
-        let mut ready = Vec::new();
-        for address in &mut self.config.addresses {
+        let mut ready = Pieces::new();
+        for address in self.config.addresses.iter_mut() {
             let Some(dad) = &mut address.dad else {
                 continue;
             };
@@ -132,7 +133,7 @@ impl Draft {
                 dad.left -= 1;
                 dad.at = Some(now + Duration::from_secs(1));
                 self.effects
-                    .push(Effect::Probe(address.ifindex, target, dad.nonce));
+                    .push_back(Effect::Probe(address.ifindex, target, dad.nonce));
             } else {
                 address.dad = None;
                 address.flags &= !(TENTATIVE | OPTIMISTIC);
@@ -144,8 +145,8 @@ impl Draft {
 
     /// Turning ARP off also completes outstanding checks on this link.
     pub(super) fn skip_dad(&mut self, index: u32) {
-        let mut ready = Vec::new();
-        for address in &mut self.config.addresses {
+        let mut ready = Pieces::new();
+        for address in self.config.addresses.iter_mut() {
             if address.ifindex == index && address.dad.take().is_some() {
                 address.flags &= !(TENTATIVE | OPTIMISTIC);
                 ready.push(*address);
@@ -154,15 +155,16 @@ impl Draft {
         self.dad_completed(ready);
     }
 
-    fn dad_completed(&mut self, ready: Vec<Address>) {
-        for address in ready {
+    fn dad_completed(&mut self, ready: Pieces<Address>) {
+        for &address in ready.iter() {
             let Some(link) = self.config.link(address.ifindex).cloned() else {
                 continue;
             };
             self.tell(Change::NewAddress(address));
             self.add_address_routes(&link, &address);
             if address.scope == scope::LINK {
-                self.effects.push(Effect::SolicitRouters(link.interface));
+                self.effects
+                    .push_back(Effect::SolicitRouters(link.interface));
             }
         }
     }

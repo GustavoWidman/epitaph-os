@@ -523,7 +523,7 @@ pub fn links(at: &str, wanted: Option<&str>, net: &Net) -> Vec<(String, String)>
         }
     }
     if at == "class/net" {
-        for link in &net.config().links {
+        for link in net.config().links.iter() {
             let path = link.interface.path();
             let (_, name) = split(path);
             if wanted.is_none_or(|wanted| wanted == name) {
