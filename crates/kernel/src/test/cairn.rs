@@ -50,6 +50,7 @@ pub(super) const TESTS: &[Test] = &[
     ("synced_survives", synced_survives),
     ("found_in_the_log", found_in_the_log),
     ("mapped_pages", mapped_pages),
+    ("stores_before_the_disk", stores_before_the_disk),
     ("holes", holes),
     ("unwritten_ends", unwritten_ends),
     ("full", full),
@@ -300,10 +301,14 @@ impl Driver for Fragile {
 }
 
 impl Fragile {
-    /// Ends the requests that wait.
+    /// Ends the requests that wait. The disk takes the data of a write only
+    /// now, as a real one may at any time until it is done.
     fn release(&self) {
         let held = core::mem::take(&mut *self.held.lock());
         for request in held {
+            if request.op == Op::Write {
+                self.serve(&request);
+            }
             request.done.complete(true);
         }
     }
@@ -1024,6 +1029,74 @@ fn mapped_pages() -> TestResult {
         contents(&mut volume, &[b"mapped"])? == data,
         "a store through a mapping is not on the disk",
     )
+}
+
+/// Fills the page `index` of `file` with `byte`, as stores through a mapping
+/// do.
+fn store_mapped(file: &Arc<dyn Inode>, index: u64, byte: u8) -> TestResult {
+    file.page_mkwrite(index)
+        .map_err(|_| "a page takes no stores")?;
+    let mut has_stored = false;
+    file.with_page(index, false, &mut |page| {
+        if let Some(page) = page {
+            contents::fill(page, 0..PAGE_SIZE, |bytes| bytes.fill(byte));
+            has_stored = true;
+        }
+    })
+    .map_err(|_| "a loaded page is gone")?;
+    check(has_stored, "a loaded page is gone")
+}
+
+/// Stores through a mapping between the moment a page goes to the volume and
+/// the one at which the disk takes its data: once for pages that go straight
+/// to their blocks, and once for pages in the log, which a checkpoint sends
+/// there. After a power cut each page is as it was before the stores or, if
+/// the flusher came by, after them. A disk that got the page of the cache
+/// itself has other data than the checksum is of.
+fn stores_before_the_disk() -> TestResult {
+    /// Enough to go straight to blocks.
+    const PAGES: usize = 32;
+    const LOGGED: usize = 2;
+    let (fs, disk) = mount(empty()?)?;
+    let mapped = file(&fs.root(), b"mapped", &[0; PAGES * PAGE_SIZE])?;
+    fs.sync().map_err(|_| "sync failed")?;
+    mapped
+        .write_at(WriteAt::Offset(0), &[1; PAGES * PAGE_SIZE])
+        .map_err(|_| "writing failed")?;
+    mapped.map_writable().map_err(|_| "mapping failed")?;
+    let on_disk = |old: u8, new: u8, pages: usize| -> TestResult {
+        let mut volume = open(disk.durable.lock().clone())?;
+        let data = contents(&mut volume, &[b"mapped"])?;
+        let mut pages = data.chunks(PAGE_SIZE).take(pages);
+        check(
+            pages.all(|page| [old, new].iter().any(|byte| page.iter().all(|b| b == byte))),
+            "a page has neither the old data nor the new",
+        )
+    };
+
+    disk.holds_writes.store(true, Ordering::Relaxed);
+    let join = Join::new();
+    let other = mapped.clone();
+    join.spawn(move || other.fsync(false).map_err(|_| "fsync failed"))?;
+    let is_waiting = waits_for(|| !disk.held.lock().is_empty());
+    let stored = (0..PAGES as u64).try_for_each(|index| store_mapped(&mapped, index, 2));
+    disk.holds_writes.store(false, Ordering::Relaxed);
+    disk.release();
+    join.wait(1)?;
+    stored?;
+    check(is_waiting, "no write of the pages waited")?;
+    on_disk(1, 2, PAGES)?;
+
+    fs.sync().map_err(|_| "sync failed")?;
+    fs.take_checkpoint().map_err(|_| "no checkpoint")?;
+    mapped
+        .write_at(WriteAt::Offset(0), &[3; LOGGED * PAGE_SIZE])
+        .map_err(|_| "writing failed")?;
+    mapped.fsync(false).map_err(|_| "fsync failed")?;
+    (0..LOGGED as u64).try_for_each(|index| store_mapped(&mapped, index, 4))?;
+    fs.take_checkpoint().map_err(|_| "no checkpoint")?;
+    mapped.unmap_writable();
+    on_disk(3, 4, LOGGED)
 }
 
 /// Holes read as zeros and take no space, writes fill them, and a punch
