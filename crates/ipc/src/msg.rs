@@ -179,12 +179,21 @@ impl<W> Queue<W> {
         }
     }
 
-    /// The message `MSG_COPY` asks for: number `at`, of at most `max` bytes.
-    pub fn copy(&self, at: usize, max: usize) -> Result<Message> {
+    /// The message `MSG_COPY` asks for: number `at`, of at most `max` bytes,
+    /// with its data in `room`, which is empty. `EINVAL` for one that is
+    /// longer than the room.
+    pub fn copy(&self, at: usize, max: usize, mut room: Vec<u8>) -> Result<Message> {
         let message = self.messages.get(at).ok_or(Errno::ENOMSG)?;
-        match message.data.len() <= max {
-            true => Ok(message.clone()),
-            false => Err(Errno::E2BIG),
+        match message.data.len() {
+            len if len > max => Err(Errno::E2BIG),
+            len if len > room.capacity() => Err(Errno::EINVAL),
+            _ => {
+                room.extend_from_slice(&message.data);
+                Ok(Message {
+                    kind: message.kind,
+                    data: room,
+                })
+            }
         }
     }
 }
@@ -268,9 +277,11 @@ mod tests {
         let cut = queue.take(cut).unwrap().unwrap();
         assert_eq!(cut.data, [1]);
         assert_eq!((queue.len(), queue.bytes()), (1, 3));
-        assert_eq!(queue.copy(0, 2), Err(Errno::E2BIG));
-        assert_eq!(queue.copy(0, 3).unwrap().data, [2, 2, 2]);
-        assert_eq!(queue.copy(1, 3), Err(Errno::ENOMSG));
+        assert_eq!(queue.copy(0, 2, Vec::with_capacity(3)), Err(Errno::E2BIG));
+        assert_eq!(queue.copy(0, 3, Vec::new()), Err(Errno::EINVAL));
+        let copy = queue.copy(0, 3, Vec::with_capacity(3)).unwrap();
+        assert_eq!(copy.data, [2, 2, 2]);
+        assert_eq!(queue.copy(1, 3, Vec::with_capacity(3)), Err(Errno::ENOMSG));
         assert_eq!(queue.len(), 1);
     }
 

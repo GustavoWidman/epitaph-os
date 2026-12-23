@@ -1,7 +1,5 @@
 //! System V shared memory, semaphores and message queues.
 
-use alloc::vec::Vec;
-
 use ::ipc::{Perm, INDEX_BITS};
 use abi::{ipc::*, Errno, Personality, Pod};
 
@@ -13,7 +11,7 @@ use crate::{
         shm::{self, Attach, Segment},
         Namespace,
     },
-    mm::{user::Placement, VirtAddr, PAGE_SIZE},
+    mm::{asked, user::Placement, VirtAddr, PAGE_SIZE},
     process, uaccess,
 };
 
@@ -180,17 +178,20 @@ pub fn semtimedop(id: i32, ops: u64, count: u32, timeout: u64) -> Result {
         return Err(Errno::E2BIG);
     }
     let raw = uaccess::read_vec(ops, count as usize * size_of::<Sembuf>())?;
-    let ops = Sembuf::all_from(&raw).map(|op| {
-        let flags = op.sem_flg as u32;
-        Op {
-            semaphore: op.sem_num.into(),
-            change: op.sem_op.into(),
-            nowait: flags & IPC_NOWAIT != 0,
-            undo: flags & SEM_UNDO != 0,
-        }
-    });
+    let ops = asked::list(
+        count as usize,
+        Sembuf::all_from(&raw).map(|op| {
+            let flags = op.sem_flg as u32;
+            Op {
+                semaphore: op.sem_num.into(),
+                change: op.sem_op.into(),
+                nowait: flags & IPC_NOWAIT != 0,
+                undo: flags & SEM_UNDO != 0,
+            }
+        }),
+    )?;
     let deadline = timeout.map(time::deadline_after);
-    namespace.sem.operate(id, ops.collect(), deadline)?;
+    namespace.sem.operate(id, ops, deadline)?;
     Ok(0)
 }
 
@@ -258,10 +259,8 @@ pub fn semctl(personality: Personality, id: i32, number: i32, command: i32, arg:
         GETZCNT => query(Query::WaitingForZero),
         GETALL => {
             let values = sem.values(id)?;
-            let bytes: Vec<u8> = values
-                .iter()
-                .flat_map(|value| value.to_ne_bytes())
-                .collect();
+            let bytes = values.iter().flat_map(|value| value.to_ne_bytes());
+            let bytes = asked::list(size_of_val(&values[..]), bytes)?;
             uaccess::copy_to_user(arg, &bytes)?;
             Ok(0)
         }
@@ -269,7 +268,7 @@ pub fn semctl(personality: Personality, id: i32, number: i32, command: i32, arg:
         SETALL => {
             let count = sem.writable_len(id)?;
             let bytes = uaccess::read_vec(arg, count * size_of::<u16>())?;
-            let values: Vec<u16> = u16::all_from(&bytes).collect();
+            let values = asked::list(count, u16::all_from(&bytes))?;
             sem.set_values(id, &values).map(|()| 0)
         }
         IPC_SET => {
