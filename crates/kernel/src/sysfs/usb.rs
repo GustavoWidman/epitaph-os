@@ -61,7 +61,10 @@ pub const DEVICE: &[File<Node>] = &[
     File::fixed("removable", "unknown\n"),
     File {
         name: "descriptors",
-        read: Read::Bytes(|n| n.descriptors.clone(), |n| n.descriptors.len() as u64),
+        read: Read::Bytes(
+            |n| Ok(n.descriptors.clone()),
+            |n| n.descriptors.len() as u64,
+        ),
         write: None,
     },
 ];

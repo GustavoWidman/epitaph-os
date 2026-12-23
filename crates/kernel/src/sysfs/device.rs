@@ -69,7 +69,7 @@ const PCI: &[File<Function>] = &[
                     false => PUBLIC_CONFIG,
                 };
                 let words = (0..len as u16).step_by(4);
-                words.flat_map(|at| f.read32(at).to_le_bytes()).collect()
+                Ok(words.flat_map(|at| f.read32(at).to_le_bytes()).collect())
             },
             |f| f.config_len as u64,
         ),

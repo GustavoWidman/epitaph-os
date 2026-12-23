@@ -303,7 +303,7 @@ const KERNEL: &[File<()>] = &[
     }),
     File {
         name: "notes",
-        read: Read::Bytes(|_| notes().to_vec(), |_| notes().len() as u64),
+        read: Read::Bytes(|_| Ok(notes().to_vec()), |_| notes().len() as u64),
         write: None,
     },
     File::text("uevent_seqnum", |_| Ok(format!("{}\n", uevent::last()))),
