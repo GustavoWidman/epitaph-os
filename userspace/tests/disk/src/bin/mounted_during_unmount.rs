@@ -6,15 +6,15 @@
 //! mount that is refused leaves nothing behind that keeps the disk in use.
 
 use std::fs::{self, File};
-use std::io::Write;
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::io::{Error, Write};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use cases::fail;
 use cases::identity::expect;
-use cases::namespaces::{mount, umount};
+use cases::namespaces::{mount, mount_at, umount};
 use cases::turns::is_epitaph;
 
 const IMAGE: &str = "/during-unmount.img";
@@ -106,12 +106,10 @@ fn code_of(child: &mut Child, what: &str) -> Option<i32> {
     }
 }
 
-fn device_of(path: &str) -> u64 {
-    must(fs::metadata(path), path).dev()
-}
-
+/// Looks in the list of mounts, as a `stat` of the root would keep the
+/// filesystem in use for a moment and have an unmount refused.
 fn is_mounted() -> bool {
-    device_of(ROOT) != device_of("/")
+    mount_at(ROOT).is_some()
 }
 
 fn make(kind: &str, image: &str) {
@@ -184,19 +182,46 @@ fn mount_it(kind: &str) {
     expect(mount(MAPPED, ROOT, kind, 0), Ok(0), "a mount");
 }
 
+/// Waits until `unmounts` has the filesystem out of the tree. Says why if that
+/// program ends without, or what it is doing if it takes too long.
+fn leaves_the_tree(unmounts: &mut Child) {
+    let start = Instant::now();
+    while is_mounted() {
+        let ended = must(unmounts.try_wait(), "wait for the unmount");
+        // It may have unmounted and ended since the filesystem was seen.
+        if let Some(status) = ended.filter(|_| is_mounted()) {
+            let why = status.code().map(Error::from_raw_os_error);
+            give_up(format!(
+                "the unmount left the filesystem in the tree: {status}, {why:?}"
+            ));
+        }
+        if start.elapsed() > LIMIT {
+            let doing = doing(unmounts.id());
+            give_up(format!(
+                "the filesystem stays in the tree, and the unmount goes on: {doing}"
+            ));
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// What the kernel says the program `pid` is doing.
+fn doing(pid: u32) -> String {
+    let each = ["stat", "wchan", "syscall", "stack"].map(|name| {
+        let text = fs::read_to_string(format!("/proc/{pid}/{name}"));
+        let text = text.unwrap_or_else(|err| err.to_string());
+        format!("{name} {}", text.trim().replace('\n', ", "))
+    });
+    each.join("; ")
+}
+
 /// Stops the disk, has one program unmount it and one mount it again, and
 /// returns both once the second has waited for a while.
 fn mount_during_unmount(kind: &str) -> [Child; 2] {
     suspend();
     for _ in 0..TRIES {
         let mut unmounts = program(&["unmount"]);
-        let start = Instant::now();
-        while is_mounted() {
-            if start.elapsed() > LIMIT {
-                give_up("the filesystem stays in the tree".into());
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
+        leaves_the_tree(&mut unmounts);
         let mut mounts = program(&["mount", kind]);
         let Some(status) = end_of(&mut mounts, WAITS) else {
             if let Some(status) = end_of(&mut unmounts, Duration::ZERO) {
