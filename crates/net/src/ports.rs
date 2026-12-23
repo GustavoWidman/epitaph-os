@@ -9,6 +9,8 @@
 //! Linux leaves one port out, by chance, of a range with an odd number of
 //! them. Here every port is tried.
 
+pub mod held;
+
 use core::{
     ops::RangeInclusive,
     sync::atomic::{AtomicU64, Ordering},
