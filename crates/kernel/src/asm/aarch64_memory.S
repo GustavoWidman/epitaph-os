@@ -6,7 +6,7 @@
 // longer one keeps 64 bytes in registers, so each block is loaded before
 // the stores reach it, from whichever end that takes.
 
-.text
+.pushsection .text.memory, "ax", %progbits
 
 // memcpy(dst, src, len) -> dst, and memmove, as either may overlap.
 .balign 64
@@ -266,3 +266,5 @@ bcmp:
 6:  mov w0, w3
     ret
 .size memcmp, .-memcmp
+
+.popsection

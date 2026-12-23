@@ -20,7 +20,7 @@ static X86_64_SMAP: AtomicBool = AtomicBool::new(false);
 #[cfg(not(test))]
 core::arch::global_asm!(
     r#"
-    .text
+    .pushsection .text.memory, "ax", @progbits
     .global x86_64_uaccess_start
 x86_64_uaccess_start:
 
@@ -93,6 +93,7 @@ x86_64_uaccess_end:
 x86_64_uaccess_fault:
     mov rax, rcx
     ret
+    .popsection
 "#
 );
 

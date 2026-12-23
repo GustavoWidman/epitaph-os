@@ -15,9 +15,17 @@ SECTIONS
 
   .text : ALIGN(4K) {
     __text_start = .;
+    /* The routines that copy, clear and compare memory, all in one page: an
+     * emulator that translates code by the page runs a loop that crosses
+     * into the next one much slower. */
+    *(.text.memory)
+    __text_memory_end = .;
     *(.text .text.*)
     __text_end = .;
   } :text
+
+  ASSERT(__text_memory_end > __text_start, "no memory routines in .text.memory")
+  ASSERT(__text_memory_end - __text_start <= 4K, "the memory routines take more than a page")
 
   .rodata : ALIGN(4K) {
     *(.rodata .rodata.*)
