@@ -386,9 +386,18 @@ pub fn exit() -> ! {
     unreachable!("a dead task was switched back in")
 }
 
+/// Whether the current task may give the CPU away and count on getting it back.
+/// Not so between the mark that it blocks and its sleep: who made true what it
+/// waits for may have looked for waiters before the mark, and wakes nobody.
+pub(crate) fn may_give_way() -> bool {
+    with_current(Task::state) != State::Blocked
+}
+
 /// Lets the other runnable tasks on this CPU go first that had no more than a
-/// slice more than this one.
+/// slice more than this one. Not for a task that [marked](may_give_way) itself
+/// blocked.
 pub fn yield_now() {
+    debug_assert!(may_give_way(), "a task yields that is marked blocked");
     match with_current(Task::rank).is_realtime() {
         false => switch(true),
         true => policy::end_turn(),
