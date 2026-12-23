@@ -31,8 +31,10 @@ const OLD_NAMES: [(&str, &str); 1] = [("aes", "aes_generic")];
 /// boots the same initramfs, the virtio network driver and the packet sockets
 /// DHCP uses; for the xfstests boot the targets of the device mapper that lose
 /// and log writes, and the format of quota files; and for the store boot the
-/// interfaces and overlays of containers and tunnels, and what lists sockets.
-const DISK: [&str; 49] = [
+/// interfaces and overlays of containers and tunnels, and what lists sockets;
+/// and for the NixOS boots the mounts of autofs.
+const DISK: [&str; 50] = [
+    "autofs4",
     "dm_mod",
     "dm_crypt",
     "dm_zero",
@@ -180,9 +182,10 @@ const XTABLES: [&str; 73] = [
     "xt_tcpudp",
 ];
 /// What the user boot loads: the packet sockets its tests open, the interfaces
-/// they make, overlay, FUSE and configfs mounts, some extensions of iptables,
-/// what lists sockets, and the virtio console.
-pub(crate) const USER: [&str; 37] = [
+/// they make, mounts of autofs, overlay, FUSE and configfs, some extensions of
+/// iptables, what lists sockets, and the virtio console.
+pub(crate) const USER: [&str; 38] = [
+    "autofs4",
     "virtio_pci",
     "virtio_console",
     "xhci_pci",
