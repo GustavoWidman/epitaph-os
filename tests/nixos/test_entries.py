@@ -624,6 +624,27 @@ class Entries(unittest.TestCase):
         self.assertRegex(status(), r"runs:       NixOS \(Generation 1\)\n +/nix/store/one")
         self.assertRegex(status(), r"installed:  Epitaph \(NixOS \(Generation 2\)\)\n +its boot failed")
 
+    def test_status_of_one_start(self):
+        def outcome():
+            with mock.patch("builtins.print") as printed:
+                entries.status(machine)
+            lines = [call.args[0].strip() for call in printed.call_args_list]
+            return lines[next(i for i, line in enumerate(lines) if line.startswith("installed:")) + 1]
+
+        machine = self.machine
+        directory = machine.path("/sys/firmware/efi/efivars")
+        directory.mkdir(parents=True)
+        variable = directory / f"LoaderEntryOneShot-{entries.LOADER}"
+        machine.booted(machine.generation("one"))
+        machine.switch("/nix/store/one")
+        self.assertEqual(outcome(), "is not selected")
+        # The boot loader takes the name with or without the zero at its end.
+        for end in ("", "\0"):
+            variable.write_bytes(b"\7\0\0\0" + (machine.oneshot + end).encode("utf-16-le"))
+            self.assertEqual(outcome(), "starts next, once")
+        variable.write_bytes(b"\7\0\0\0" + "nixos-one.conf".encode("utf-16-le"))
+        self.assertEqual(outcome(), "is not selected")
+
     def test_no_room(self):
         machine = self.machine
         self.proven()
