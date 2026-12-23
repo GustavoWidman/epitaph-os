@@ -371,8 +371,6 @@ struct State {
     /// The connection is with another socket of this machine.
     pair: Option<Arc<End>>,
     direct: Option<Box<crate::cgroup::Direct>>,
-    /// Data read from the peer at the last direct write.
-    last_read: Option<Seq>,
 }
 
 /// From where a connection goes.
@@ -671,7 +669,6 @@ impl TcpSocket {
                 filter: Filter::default(),
                 pair: None,
                 direct: None,
-                last_read: None,
             }),
             head: Arc::new(Head::new()),
             offer: IrqSpinLock::new(None),
@@ -970,7 +967,6 @@ impl TcpSocket {
         state.local_path = path.local;
         state.pair = None;
         state.direct = None;
-        state.last_read = None;
         let tables = &self.net.inet;
         if let Some(key) = state.hashed.take() {
             tables.connections.remove(key, self);
@@ -1341,17 +1337,9 @@ impl TcpSocket {
             self.net
                 .count_straight(connection.remote(), taken, connection.mss());
         if let Some(direct) = direct {
-            // A reply carries the acknowledgment with its data. For a
-            // one-way transfer count a separate ACK for each pair of
-            // segments, including a final short segment.
-            let read = connection.read_to();
-            let replied = state
-                .last_read
-                .replace(read)
-                .unwrap_or(connection.begins().1 + 1)
-                != read;
-            let acks = packets.div_ceil(2).saturating_sub(usize::from(replied));
-            direct.count(packets, bytes, acks, (bytes - taken) / packets);
+            let first = connection.begins().1 + 1;
+            let header = (bytes - taken) / packets;
+            direct.count(packets, bytes, header, first, connection.read_to());
         }
         Ok(())
     }

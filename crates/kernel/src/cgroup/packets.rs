@@ -10,7 +10,7 @@ use core::{
 
 use bpf::skb::{self, Action, Flow};
 use cgroup::devices::{Filter, Hook, Program};
-use net::{ip::Datagram, Bytes, Packet};
+use net::{ip::Datagram, tcp::Seq, Bytes, Packet};
 
 use super::{with_tree, Id, Tree};
 use crate::{netdev::LOOPBACK, process, sync::Published};
@@ -124,6 +124,8 @@ pub struct Direct {
     /// When both directions see the same hooks and IP fields, add their
     /// totals together and visit each counter once.
     ack: Option<Action>,
+    /// How far the peer's data was read at the last write.
+    last_read: Option<Seq>,
 }
 
 impl Direct {
@@ -135,7 +137,16 @@ impl Direct {
         self.data.accepts() && self.ack.as_ref().is_none_or(Action::accepts)
     }
 
-    pub fn count(&self, packets: usize, bytes: usize, acks: usize, header: usize) {
+    /// Counts `packets` of `bytes` in all, each with a header of so many, and
+    /// what acknowledges them. The peer's data begins at `first` and was read up
+    /// to `read`.
+    ///
+    /// A reply carries the acknowledgment with its data. For a one-way transfer
+    /// count a separate ACK for each pair of segments, including a final short
+    /// segment.
+    pub fn count(&mut self, packets: usize, bytes: usize, header: usize, first: Seq, read: Seq) {
+        let replied = self.last_read.replace(read).unwrap_or(first) != read;
+        let acks = packets.div_ceil(2).saturating_sub(usize::from(replied));
         let ack_bytes = acks * header;
         if let Some(ack) = &self.ack {
             self.data.count(packets as u64, bytes as u64);
@@ -217,16 +228,20 @@ impl PacketFilters {
         cache: &'a mut Option<Box<Direct>>,
         src: IpAddr,
         dst: IpAddr,
-    ) -> Result<Option<&'a Direct>, NeedsSegments> {
+    ) -> Result<Option<&'a mut Direct>, NeedsSegments> {
         let stamps = self.stamps(peer);
         if stamps.iter().all(|s| s & 1 == 0) {
             return Ok(None);
         }
         if cache.as_ref().is_none_or(|d| !d.valid(stamps)) {
+            let last_read = cache.take().and_then(|direct| direct.last_read);
             *cache = self.resolve(peer, stamps, src, dst);
+            if let Some(direct) = cache {
+                direct.last_read = last_read;
+            }
         }
         cache
-            .as_deref()
+            .as_deref_mut()
             .filter(|d| d.accepts())
             .map(Some)
             .ok_or(NeedsSegments)
@@ -259,7 +274,12 @@ impl PacketFilters {
             ack.append(self.ingress.specialize(&back)?);
             Some(ack)
         };
-        let direct = Direct { stamps, data, ack };
+        let direct = Direct {
+            stamps,
+            data,
+            ack,
+            last_read: None,
+        };
         direct.valid(self.stamps(peer)).then(|| Box::new(direct))
     }
 
