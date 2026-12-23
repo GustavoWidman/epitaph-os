@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use clap::Args;
 
 use super::catalog::{self, Boot, BootKind, Image, Kernel, Variant};
+use super::layouts::Inputs;
 use super::report::{json_string, Status};
 use super::{boot, build, narrow, select, KernelChoice};
 use crate::commands::{build::Flavor, DiskDevice};
@@ -41,9 +42,15 @@ pub(crate) struct Options {
     kernel: KernelChoice,
     /// Time another Epitaph kernel as well, with the same programs: its ELF
     /// file and a name for it, such as `old=kernel.elf`. `cargo xtask test`
-    /// leaves the kernel of a checkout in `build/<arch>/test`.
+    /// leaves the kernel of a checkout in `build/<arch>/test`. With
+    /// `--layouts` it is the checkout, such as `old=../main`.
     #[arg(long, value_parser = parse_other)]
     against: Vec<(String, PathBuf)>,
+    /// Link each kernel this many times with its functions and data in other
+    /// orders, and compare the kernels over all of them. Some code gets
+    /// slower or faster by where it lies alone.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(2..), requires = "against")]
+    layouts: Option<u32>,
     /// How many times each kernel boots. Defaults to five, or three for Cairn.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     rounds: Option<u32>,
@@ -133,6 +140,9 @@ pub(crate) fn run(mut options: Options) -> Result<(), String> {
             .ok_or("this host runs no machine on its own CPUs; name an --arch to emulate")?,
     };
     let accel = AccelChoice::Auto.of(target)?;
+    if options.layouts.is_some() && !matches!(options.kernel.kernels()[..], [Kernel::Epitaph]) {
+        return Err("--layouts compares Epitaph kernels and requires --kernel epitaph".into());
+    }
     if options.filters == ["cairn"] {
         if options.disk.is_some()
             || !options.against.is_empty()
@@ -213,6 +223,10 @@ pub(crate) fn run(mut options: Options) -> Result<(), String> {
         ));
     }
     build::build(&boots, &suites, Flavor::Release)?;
+    let layouts = match options.layouts {
+        Some(layouts) => link_layouts(target, &options.against, layouts)?,
+        None => Vec::new(),
+    };
 
     let mut sides: Vec<(String, Boot)> = Vec::new();
     for boot in &boots {
@@ -246,7 +260,11 @@ pub(crate) fn run(mut options: Options) -> Result<(), String> {
                 },
             ),
             Kernel::Epitaph => {
-                for (name, kernel) in &options.against {
+                let others = match options.layouts {
+                    Some(_) => &layouts,
+                    None => &options.against,
+                };
+                for (name, kernel) in others {
                     let image = Some(build::image_with_kernel(boot, kernel, name)?);
                     add(
                         name,
@@ -256,7 +274,8 @@ pub(crate) fn run(mut options: Options) -> Result<(), String> {
                         },
                     );
                 }
-                if options.kernel.kernels().contains(&Kernel::Epitaph) {
+                if options.layouts.is_none() && options.kernel.kernels().contains(&Kernel::Epitaph)
+                {
                     add(Kernel::Epitaph.as_str(), Variant::default());
                 }
             }
@@ -311,7 +330,10 @@ pub(crate) fn run(mut options: Options) -> Result<(), String> {
         println!("round {} of {} done", round + 1, rounds);
     }
     let _ = fs::remove_dir_all(&runs);
-    println!("\n{}", table.text());
+    match options.layouts {
+        Some(layouts) => println!("\n{}", table.text_of_layouts(layouts)),
+        None => println!("\n{}", table.text()),
+    }
     if journal {
         for row in &table.rows {
             if let Some(pass) = row.journal_idle() {
@@ -331,6 +353,38 @@ pub(crate) fn run(mut options: Options) -> Result<(), String> {
         0 => Ok(()),
         _ => Err(format!("{failed} test(s) failed; see {}", logs.display())),
     }
+}
+
+/// Links the kernel of each checkout in `against` and of this one in the order
+/// of every seed, and returns the files. Those of one seed follow each other,
+/// so that the kernels take turns.
+fn link_layouts(
+    target: Target,
+    against: &[(String, PathBuf)],
+    layouts: u32,
+) -> Result<Vec<(String, PathBuf)>, String> {
+    let this = (Kernel::Epitaph.as_str().to_string(), workspace_root());
+    let mut kernels = Vec::new();
+    for (name, root) in against.iter().chain([&this]) {
+        kernels.push((name, Inputs::of(root, target)?));
+    }
+    let dir = workspace_root().join("target").join("layouts");
+    fs::create_dir_all(&dir).map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
+    let mut files = Vec::new();
+    for seed in 1..=layouts {
+        for (name, inputs) in &kernels {
+            let name = of_layout(name, seed);
+            let file = dir.join(format!("{name}.elf"));
+            inputs.link(seed, &file)?;
+            files.push((name, file));
+        }
+    }
+    Ok(files)
+}
+
+/// The name of `kernel` in the order of `seed`.
+fn of_layout(kernel: &str, seed: u32) -> String {
+    format!("{kernel}.{seed}")
 }
 
 /// Boots `boot` once, adds what it prints to `table` under `name` and returns
@@ -385,6 +439,23 @@ fn median(values: &[f64]) -> f64 {
         0 => (sorted[middle - 1] + sorted[middle]) / 2.0,
         _ => sorted[middle],
     }
+}
+
+fn mean(values: &[f64]) -> f64 {
+    values.iter().sum::<f64>() / values.len() as f64
+}
+
+/// The standard error of the mean of `values`.
+fn standard_error(values: &[f64]) -> f64 {
+    let (mean, count) = (mean(values), values.len() as f64);
+    let squares: f64 = values.iter().map(|value| (value - mean).powi(2)).sum();
+    (squares / (count - 1.0).max(1.0) / count).sqrt()
+}
+
+fn range(values: &[f64]) -> (f64, f64) {
+    let least = values.iter().copied().fold(f64::INFINITY, f64::min);
+    let most = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    (least, most)
 }
 
 #[derive(Default)]
@@ -499,8 +570,7 @@ impl Table {
                     }
                     continue;
                 };
-                let least = values.iter().copied().fold(f64::INFINITY, f64::min);
-                let most = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let (least, most) = range(values);
                 let range = format!("({least:.1}..{most:.1})");
                 let _ = write!(text, "  {:>12.1} {range:>19}", median(values));
                 if side != first {
@@ -520,6 +590,73 @@ impl Table {
                 mean.exp(),
                 gains.len()
             );
+        }
+        text
+    }
+
+    /// The first kernel's median of each timing over its layouts, and how much
+    /// more the others take, in percent of it: the mean over the layouts, how
+    /// far that may be off, and the range.
+    fn text_of_layouts(&self, layouts: u32) -> String {
+        let mut kernels: Vec<&str> = Vec::new();
+        for side in &self.sides {
+            let kernel = side
+                .rsplit_once('.')
+                .map_or(&side[..], |(kernel, _)| kernel);
+            if !kernels.contains(&kernel) {
+                kernels.push(kernel);
+            }
+        }
+        let Some((first, others)) = kernels.split_first() else {
+            return "no test printed a timing".to_string();
+        };
+        let names = self.rows.iter().map(|row| row.name.len()).max();
+        let units = self.rows.iter().map(|row| row.unit.len()).max();
+        let (names, units) = (names.unwrap_or(0), units.unwrap_or(0));
+        let mut text = format!(
+            "{layouts} layouts of each kernel\n{:names$} {:units$}",
+            "", ""
+        );
+        let _ = write!(text, "  {first:>32}");
+        for other in others {
+            let _ = write!(text, "  {other:>32}");
+        }
+        for row in &self.rows {
+            let _ = write!(text, "\n{:names$} {:units$}", row.name, row.unit);
+            let of = |kernel| -> Vec<Option<f64>> {
+                (1..=layouts)
+                    .map(|seed| Some(median(row.values.get(&of_layout(kernel, seed))?)))
+                    .collect()
+            };
+            let base = of(first);
+            let known: Vec<f64> = base.iter().copied().flatten().collect();
+            let cell = match known.is_empty() {
+                true => "-".to_string(),
+                false => {
+                    let (least, most) = range(&known);
+                    format!("{:.1} ({least:.1}..{most:.1})", mean(&known))
+                }
+            };
+            let _ = write!(text, "  {cell:>32}");
+            for other in others {
+                let pairs = base.iter().zip(of(other));
+                let more: Vec<f64> = pairs
+                    .filter_map(|(base, other)| Some((other? / (*base)? - 1.0) * 100.0))
+                    .filter(|more| more.is_finite())
+                    .collect();
+                let cell = match more.is_empty() {
+                    true => "-".to_string(),
+                    false => {
+                        let (least, most) = range(&more);
+                        format!(
+                            "{:+.1}% \u{b1}{:.1} ({least:+.1}..{most:+.1})",
+                            mean(&more),
+                            standard_error(&more)
+                        )
+                    }
+                };
+                let _ = write!(text, "  {cell:>32}");
+            }
         }
         text
     }
@@ -640,5 +777,35 @@ mod tests {
             "{text}"
         );
         assert!(table.json().contains("\"linux\": [10.0, 10.0]"));
+    }
+
+    #[test]
+    fn kernels_are_compared_over_their_layouts() {
+        let mut table = Table::default();
+        for (side, time) in [
+            ("old.1", 100.0),
+            ("new.1", 110.0),
+            ("old.2", 200.0),
+            ("new.2", 180.0),
+            ("old.3", 100.0),
+            ("new.3", 103.0),
+        ] {
+            table.add(side, "fork", time, "ns");
+        }
+        table.add("old.1", "exit", 5.0, "ns");
+        let text = table.text_of_layouts(3);
+        let rows: Vec<String> = text
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "3 layouts of each kernel",
+                "old new",
+                "fork ns 133.3 (100.0..200.0) +1.0% \u{b1}5.9 (-10.0..+10.0)",
+                "exit ns 5.0 (5.0..5.0) -",
+            ]
+        );
     }
 }
