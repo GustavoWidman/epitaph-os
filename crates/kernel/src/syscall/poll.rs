@@ -5,7 +5,7 @@
 //! one of its own files.
 
 use alloc::{sync::Arc, vec, vec::Vec};
-use core::time::Duration;
+use core::{mem::offset_of, time::Duration};
 
 use abi::{Errno, Pod, Pollfd, Timespec, Timeval};
 use vfs::{FdTable, OpenFile, PollEvents, PollHead, Watcher};
@@ -160,6 +160,9 @@ pub(crate) fn with_sigmask(sigmask: u64, set_size: u64, call: impl FnOnce() -> R
     result
 }
 
+/// Where a `Pollfd` has its `revents`.
+const REVENTS: usize = offset_of!(Pollfd, revents);
+
 fn poll_fds(
     files: &FdTable,
     address: u64,
@@ -189,15 +192,17 @@ fn poll_fds(
     }));
     let ready = wait(&mut targets, deadline, restart)?;
     let mut results = targets.iter();
-    for entry in bytes.as_chunks_mut::<{ size_of::<Pollfd>() }>().0 {
-        let fd = Pollfd::read_from(entry).expect("a whole entry");
-        let revents = match fd.fd {
+    let (entries, _) = bytes.as_chunks_mut::<{ size_of::<Pollfd>() }>();
+    for entry in &mut *entries {
+        let fd = Pollfd::read_from(entry).expect("a whole entry").fd;
+        let revents = match fd {
             0.. => results.next().expect("one target per descriptor").revents.0 as i16,
             _ => 0,
         };
-        entry.copy_from_slice(Pollfd { revents, ..fd }.as_bytes());
+        entry[REVENTS..][..2].copy_from_slice(&revents.to_ne_bytes());
     }
-    uaccess::copy_to_user(address, &bytes)?;
+    // The rest of an entry is the program's to change meanwhile.
+    uaccess::write_halves::<{ size_of::<Pollfd>() }, REVENTS>(address, entries)?;
     Ok(ready)
 }
 
