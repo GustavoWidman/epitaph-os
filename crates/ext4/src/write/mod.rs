@@ -246,6 +246,15 @@ impl State {
 }
 
 impl<S: BlockSource> Filesystem<S> {
+    /// Ends the changes, as a commit that fails does: every later one fails
+    /// with [`Error::Io`], and the next mount finds the filesystem as the
+    /// last commit left it.
+    pub fn abort(&mut self) {
+        if let Some(state) = self.state.as_mut() {
+            state.failed = true;
+        }
+    }
+
     pub(crate) fn state(&mut self) -> Result<&mut State, Error> {
         let state = self.state.as_mut().ok_or(Error::Invalid)?;
         if state.failed {

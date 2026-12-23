@@ -62,6 +62,8 @@ impl Shared {
             sched::sleep(GIVE_WAY);
         }
         let _one = self.turn();
+        // What it takes for free may be in use on the disk.
+        self.is_up()?;
         let source = Source {
             device: self.device.clone(),
             discards: true,

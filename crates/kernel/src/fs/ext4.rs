@@ -68,10 +68,10 @@ use cred::{Capability, Cred, FILE_CAPS_XATTR};
 use ext4::{BlockSource, DataMode, Defaults, Error, Filesystem, Options};
 use vfs::{
     ahead::{Faults, Marks, Nearby, Reads},
-    flags, Acl, AclKind, Acls, Arrival, Cached, Dev, DirEntry, DirectIo, FileSystem, FileType,
-    FileUsage, FsStats, Handle, Inode, Known, Metadata, NewNode, Page, PageSet, PollEvents,
-    RenameMode, SetAttr, Tag, TimeSet, Told, TrimRange, Watcher, WriteAt, WriteErrors, PAGE_SIZE,
-    S_ISGID, S_ISUID, XATTR_CREATE, XATTR_REPLACE,
+    flags, Acl, AclKind, Acls, Arrival, Cached, Dev, DirEntry, DirectIo, FileOps, FileSystem,
+    FileType, FileUsage, FsStats, Handle, Inode, Known, LastWrites, Metadata, NewNode, Page,
+    PageSet, PollEvents, RenameMode, SetAttr, Tag, TimeSet, Told, TrimRange, Watcher, WriteAt,
+    WriteErrors, PAGE_SIZE, S_ISGID, S_ISUID, XATTR_CREATE, XATTR_REPLACE,
 };
 
 use crate::{
@@ -96,6 +96,7 @@ use super::{
 mod fiemap;
 mod freeze;
 mod shift;
+mod shutdown;
 mod trim;
 pub use fiemap::{fiemap, start_swap};
 
@@ -522,6 +523,8 @@ struct Shared {
     /// The data mode that the mount or the superblock names. Data is ordered
     /// whatever it is.
     data: Option<DataMode>,
+    /// The filesystem is shut down: reads and changes fail with `EIO`.
+    is_down: AtomicBool,
 }
 
 /// `committing`, held.
@@ -666,6 +669,7 @@ impl Shared {
     }
 
     fn writable(&self) -> Result<(), Errno> {
+        self.is_up()?;
         match self.read_only.load(Ordering::Relaxed) {
             true => Err(Errno::EROFS),
             false => Ok(()),
@@ -737,6 +741,7 @@ impl Shared {
 
     /// [`Shared::commit_through`] for a caller that holds `committing`.
     fn commit_in_turn(&self, sequence: Option<u32>) -> Result<bool, Errno> {
+        self.is_up()?;
         if self.freezing.is_frozen() || !self.fs.read().writable() {
             return Ok(false);
         }
@@ -802,6 +807,7 @@ impl Shared {
         &self,
         change: impl Fn(&mut Filesystem<Source>) -> Result<T, Error>,
     ) -> Result<T, Errno> {
+        self.is_up()?;
         self.after_change();
         let attempt = || {
             let result = change(&mut self.fs.write());
@@ -946,6 +952,7 @@ impl Shared {
     /// Makes everything written so far durable: `sync`, `syncfs` and the
     /// flusher.
     fn sync(&self) -> Result<(), Errno> {
+        self.is_up()?;
         match self.read_only.load(Ordering::Relaxed) {
             true => Ok(()),
             false => self.write_out(),
@@ -1495,11 +1502,12 @@ impl Shared {
     }
 
     /// Stops the flusher, writes everything out, frees every unlinked
-    /// inode and marks the disk cleanly unmounted.
+    /// inode and marks the disk cleanly unmounted, unless the filesystem was
+    /// given up before.
     fn shut_down(&self) {
         self.stop.store(true, Ordering::Release);
         self.flusher.wake_all();
-        if !self.read_only.load(Ordering::Relaxed) {
+        if !self.read_only.load(Ordering::Relaxed) && !self.is_down() {
             if let Err(err) = self.close() {
                 log!(
                     Error,
@@ -1667,7 +1675,7 @@ fn flusher(shared: Arc<Shared>) {
         if shared.stop.load(Ordering::Acquire) {
             return;
         }
-        let read_only = shared.read_only.load(Ordering::Relaxed);
+        let read_only = shared.read_only.load(Ordering::Relaxed) || shared.is_down();
         let committed = match work {
             Work::Files => {
                 let soon = core::mem::take(&mut *shared.soon.lock());
@@ -1683,7 +1691,10 @@ fn flusher(shared: Arc<Shared>) {
             Work::Everything => {
                 shared.soon.lock().clear();
                 deadline = time::now() + COMMIT_INTERVAL;
-                shared.sync()
+                match read_only {
+                    true => Ok(()),
+                    false => shared.sync(),
+                }
             }
         };
         if let Err(err) = committed {
@@ -2052,6 +2063,7 @@ fn start(
         resuid: AtomicU32::new(stats.reserved_for.0),
         resgid: AtomicU32::new(stats.reserved_for.1),
         data,
+        is_down: AtomicBool::new(false),
     });
     shared.configure(&defaults);
     shared.configure(&options);
@@ -2381,6 +2393,7 @@ impl FileSystem for Ext4Fs {
             (shared.discard.load(Ordering::Relaxed), ",discard"),
             // What is in force, whatever was asked for.
             (shared.data.is_some(), ",data=ordered"),
+            (shared.is_down(), ",shutdown"),
         ];
         let set = options.iter().filter(|(is_set, _)| *is_set);
         set.map(|&(_, name)| name).collect()
@@ -2414,6 +2427,14 @@ impl FileSystem for Ext4Fs {
         self.shared.thaw()
     }
 
+    fn can_shut_down(&self) -> bool {
+        true
+    }
+
+    fn shut_down(&self, last: LastWrites) -> vfs::Result<()> {
+        self.shared.give_up(last)
+    }
+
     fn remount(&self, read_only: bool) -> vfs::Result<()> {
         let shared = &self.shared;
         // A freeze looks at `read_only` too, and lets the disk alone after.
@@ -2423,6 +2444,9 @@ impl FileSystem for Ext4Fs {
         }
         if read_only == shared.read_only.load(Ordering::Relaxed) {
             return Ok(());
+        }
+        if shared.is_down() {
+            return Err(Errno::EROFS);
         }
         if read_only {
             shared.sync()?;
@@ -3344,7 +3368,8 @@ impl Node {
             let blocks = blocks.map_or(&unsaved.writing, |blocks| &blocks.writing);
             blocks.runs(0..size.div_ceil(bs)).collect()
         };
-        let runs = match self.give_blocks(&ranges) {
+        let given = self.shared.is_up();
+        let runs = match given.and_then(|()| self.give_blocks(&ranges)) {
             Ok(runs) => runs,
             Err(err) => return self.settle(Err(err), mtime).map(|()| None),
         };
@@ -3438,6 +3463,7 @@ impl Node {
     /// Writes the file back and commits what `fsync`, or `fdatasync` with
     /// `datasync`, needs of it, for [`Inode::fsync_told`].
     fn sync_to_disk(&self, datasync: bool, told: &Told) -> Result<(), Errno> {
+        self.shared.is_up()?;
         if self.raw.lock().file_type() != ext4::FileType::Regular {
             return self.shared.commit();
         }
@@ -4370,6 +4396,11 @@ enum Change {
 }
 
 impl Inode for Node {
+    fn open(&self, _cred: &Cred) -> vfs::Result<Option<Arc<dyn FileOps>>> {
+        self.shared.is_up()?;
+        Ok(None)
+    }
+
     fn block_size(&self) -> u32 {
         self.shared.block_size as u32
     }
@@ -4578,6 +4609,7 @@ impl Inode for Node {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> vfs::Result<usize> {
+        self.shared.is_up()?;
         let mut done = 0;
         self.read_pieces(offset, buf.len(), &mut |piece| {
             buf[done..done + piece.len()].copy_from_slice(piece);
@@ -4592,6 +4624,7 @@ impl Inode for Node {
         len: usize,
         sink: &mut dyn FnMut(&[u8]) -> vfs::Result<usize>,
     ) -> vfs::Result<usize> {
+        self.shared.is_up()?;
         self.read_pieces(offset, len, sink)
     }
 
@@ -4664,6 +4697,7 @@ impl Inode for Node {
     /// cache holds has reached them; holes and unwritten blocks read as
     /// zeros. A truncate waits until the disk is done with the blocks.
     fn start_direct_read(&self, offset: u64, len: usize) -> vfs::Result<Box<dyn DirectIo>> {
+        self.shared.is_up()?;
         self.data()?;
         let _io = self.steady()?;
         let mut want = (len as u64).min(self.size().saturating_sub(offset)) as usize;
@@ -4873,6 +4907,7 @@ impl Inode for Node {
     }
 
     fn map_writable(&self) -> vfs::Result<()> {
+        self.shared.is_up()?;
         self.writable_maps.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }

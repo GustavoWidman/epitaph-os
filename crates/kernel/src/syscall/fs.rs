@@ -9,7 +9,7 @@ use abi::{
 };
 use cred::Capability;
 use landlock::Fs;
-use vfs::{Access, FdTable, FileType, OpenFile, Path, TrimRange, Whence};
+use vfs::{Access, FdTable, FileType, LastWrites, OpenFile, Path, TrimRange, Whence};
 
 use super::{mount_ids, net::AnySocket, read_path, rw::is_append_only, with_caller, Result};
 use crate::{
@@ -669,6 +669,9 @@ pub fn ioctl(fd: i32, cmd: u32, arg: u64) -> Result {
             Ok(0)
         }
         Ioctl::FITRIM if !is_device(&file) => trim(file.path().ok_or(Errno::ENOTTY)?, arg),
+        Ioctl::EXT4_IOC_SHUTDOWN if !is_device(&file) => {
+            shut_down(file.path().ok_or(Errno::ENOTTY)?, arg)
+        }
         Ioctl::FIONREAD
             if file
                 .path()
@@ -724,6 +727,24 @@ fn trim(path: &Path, arg: u64) -> Result {
         shortest,
     })?;
     uaccess::write(arg, &[start, trimmed, shortest])?;
+    Ok(0)
+}
+
+/// `EXT4_IOC_SHUTDOWN`, which other filesystems have under names of their own,
+/// on the filesystem of `path`.
+fn shut_down(path: &Path, arg: u64) -> Result {
+    let filesystem = path.filesystem();
+    if !filesystem.can_shut_down() {
+        return Err(Errno::ENOTTY);
+    }
+    process::require(Capability::SysAdmin)?;
+    let last = match uaccess::read::<u32>(arg)? {
+        0 => LastWrites::Everything,
+        1 => LastWrites::Changes,
+        2 => LastWrites::Nothing,
+        _ => return Err(Errno::EINVAL),
+    };
+    filesystem.shut_down(last)?;
     Ok(0)
 }
 
