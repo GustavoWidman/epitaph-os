@@ -1,8 +1,9 @@
 //! Read-only ethtool requests. The ioctl and generic netlink interfaces
 //! share the names, counters and negotiated link state.
-use super::config::Link;
+use super::{config::Link, Kind};
 use crate::uaccess;
 use abi::Errno;
+use net::wire::ethernet::Mac;
 
 const GSET: u32 = 0x01;
 const GDRVINFO: u32 = 0x03;
@@ -13,6 +14,7 @@ const GSG: u32 = 0x18;
 const GSTRINGS: u32 = 0x1b;
 const GSTATS: u32 = 0x1d;
 const GTSO: u32 = 0x1e;
+const GPERMADDR: u32 = 0x20;
 const GGSO: u32 = 0x23;
 const GFLAGS: u32 = 0x25;
 const GGRO: u32 = 0x2b;
@@ -104,6 +106,18 @@ pub fn ioctl(link: &Link, at: u64) -> Result<u64, Errno> {
             uaccess::copy_to_user(at, &info)?;
         }
         GLINK => uaccess::write(at + 4, &u32::from(link.is_up() && link.interface.carrier()))?,
+        GPERMADDR => {
+            let len = match link.interface.kind {
+                Kind::Bare => 0,
+                _ => 6,
+            };
+            if uaccess::read::<u32>(at + 4)? < len {
+                return Err(Errno::EINVAL);
+            }
+            let mac = link.interface.permanent_mac().unwrap_or(Mac::ZERO);
+            uaccess::write(at + 4, &len)?;
+            uaccess::copy_to_user(at + 8, &mac.0[..len as usize])?;
+        }
         GSET | GLINKSETTINGS => {
             let (speed, duplex) = pace(link);
             let mut settings = [0; 60];

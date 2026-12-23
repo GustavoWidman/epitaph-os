@@ -627,7 +627,7 @@ const OPT_IN_EMULATED: [&str; 1] = ["swap::crowd"];
 
 /// Exercise both DMA directions, carrier and the driver's public settings.
 /// Other network scripts still run on these cards when named explicitly.
-const CARD_TESTS: [&str; 5] = ["dhcp", "bql", "curl", "ethtool", "link"];
+const CARD_TESTS: [&str; 6] = ["dhcp", "bql", "curl", "ethtool", "link", "mac"];
 
 /// Has `boot` run only the tests the filters name. It runs all of them but the
 /// [`OPT_IN`] and the [`OPT_IN_EMULATED`] when a filter names the boot itself,
