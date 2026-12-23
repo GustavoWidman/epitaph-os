@@ -5,6 +5,7 @@ members = [
   "crates/abi",
   "crates/activation",
   "crates/ata",
+  "crates/autofs",
   "crates/backtrace",
   "crates/boot",
   "crates/bpf",

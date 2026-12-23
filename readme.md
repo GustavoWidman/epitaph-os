@@ -560,6 +560,7 @@ add each kind of test.
 │   ├── random/        # the random number generator behind getrandom and the vdso
 │   ├── vfs/           # inodes, dentries, mounts, path resolution and tmpfs
 │   ├── overlay/       # several directories shown as one, with linux's layout on disk
+│   ├── autofs/        # directories that a daemon mounts something on once somebody goes there
 │   ├── keymap/        # keyboard tables, modifiers and console keys
 │   ├── screen/        # console cells, scrollback, fonts and rendering
 │   ├── tty/           # the linux tty line discipline as a pure state machine
