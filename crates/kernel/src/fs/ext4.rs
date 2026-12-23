@@ -520,6 +520,7 @@ struct Shared {
     /// The device name `mount` was given, for `/proc/mounts`.
     source: Vec<u8>,
     read_only: AtomicBool,
+    synchrony: vfs::Synchrony,
     /// The writebacks of any file that lost data, for `syncfs`.
     lost: WriteErrors,
     /// One commit, checkpoint or step of a trim on its way to the disk at a
@@ -2134,6 +2135,7 @@ fn start(
         clock: Clock::new(),
         source,
         read_only: AtomicBool::new(read_only),
+        synchrony: vfs::Synchrony::default(),
         lost: WriteErrors::default(),
         committing: Mutex::new(()),
         room: sched::WaitQueue::new(),
@@ -2435,6 +2437,10 @@ impl FileSystem for Ext4Fs {
 
     fn source(&self) -> Option<Vec<u8>> {
         Some(self.shared.source.clone())
+    }
+
+    fn synchrony(&self) -> Option<&vfs::Synchrony> {
+        Some(&self.shared.synchrony)
     }
 
     fn read_only(&self) -> bool {
@@ -5276,7 +5282,7 @@ impl Inode for Node {
     }
 
     fn synchrony(&self) -> u32 {
-        self.synchrony.load(Ordering::Relaxed)
+        self.synchrony.load(Ordering::Relaxed) | self.shared.synchrony.get()
     }
 
     /// Waits even for a write that must not, as on Linux: it is made by then,

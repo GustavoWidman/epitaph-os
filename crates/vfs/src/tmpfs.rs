@@ -36,8 +36,8 @@ use crate::flags::{STATX_ATTR_FLAGS, STATX_BTIME};
 use crate::{
     xattr, Acl, AclKind, Acls, Dev, DirEntry, Errno, FileSystem, FileType, FileUsage, FsStats,
     Handle, Host, Inode, Known, Metadata, NameLock, NewNode, NodeKind, Page, RenameMode, Result,
-    SetAttr, SleepyMutex, Tag, TimeSet, WriteAt, Xattrs, NAME_MAX, PAGE_SIZE, S_ISGID, S_ISUID,
-    WHITEOUT_DEV,
+    SetAttr, SleepyMutex, Synchrony, Tag, TimeSet, WriteAt, Xattrs, NAME_MAX, PAGE_SIZE, S_ISGID,
+    S_ISUID, WHITEOUT_DEV,
 };
 
 mod options;
@@ -84,6 +84,8 @@ struct Options {
 
 struct Shared {
     name: &'static str,
+    /// For who asks for the options only: no file has another copy.
+    synchrony: Synchrony,
     dev: Dev,
     uuid: [u8; 16],
     host: Arc<dyn Host>,
@@ -200,6 +202,7 @@ impl Tmpfs {
     ) -> Arc<Tmpfs> {
         let shared = Arc::new(Shared {
             name,
+            synchrony: Synchrony::default(),
             dev,
             uuid: host.uuid(),
             host,
@@ -374,6 +377,10 @@ impl FileSystem for Tmpfs {
             text += ",noswap";
         }
         text
+    }
+
+    fn synchrony(&self) -> Option<&Synchrony> {
+        Some(&self.shared.synchrony)
     }
 
     /// Sets the limits. The root keeps its owner and permissions.

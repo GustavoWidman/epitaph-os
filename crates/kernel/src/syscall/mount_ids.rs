@@ -9,7 +9,7 @@ use core::mem::size_of;
 
 use abi::{Errno, Pod, Statx};
 use cred::{Capability, IdKind, UserNs};
-use vfs::{MountNs, Path};
+use vfs::{MountNs, Path, Synchrony};
 
 use super::{attr, Result};
 use crate::{
@@ -45,6 +45,8 @@ const MNT_GIDMAP: u64 = 0x4000;
 const SUPPORTED: u64 = 0x7fff;
 
 const MS_RDONLY: u32 = 1;
+const MS_SYNCHRONOUS: u32 = 16;
+const MS_DIRSYNC: u32 = 128;
 const MS_UNBINDABLE: u64 = 1 << 17;
 const MS_PRIVATE: u64 = 1 << 18;
 const MS_SLAVE: u64 = 1 << 19;
@@ -262,7 +264,14 @@ fn describe(mount: &Path, ns: &MountNs, root: &Path, asked: u64) -> (Statmount, 
         out.mask |= SB_BASIC;
         (out.sb_dev_major, out.sb_dev_minor) = (dev.major, dev.minor);
         out.sb_magic = attr::magic_of(mount) as u64;
-        out.sb_flags = u32::from(mount.filesystem_read_only()) * MS_RDONLY;
+        let synchrony = mount.filesystem().synchrony().map_or(0, Synchrony::get);
+        let flags = [
+            (mount.filesystem_read_only(), MS_RDONLY),
+            (synchrony & vfs::flags::SYNC != 0, MS_SYNCHRONOUS),
+            (synchrony & vfs::flags::DIRSYNC != 0, MS_DIRSYNC),
+        ];
+        let set = flags.iter().filter(|(is_set, _)| *is_set);
+        out.sb_flags = set.map(|(_, flag)| flag).sum();
     }
     let groups = mount.peer_groups(root);
     if asked & MNT_BASIC != 0 {

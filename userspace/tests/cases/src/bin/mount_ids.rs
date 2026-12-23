@@ -34,6 +34,9 @@ const ATTR_RDONLY: u64 = 1;
 const ATTR_NOSUID: u64 = 2;
 const MS_RDONLY: u64 = 1;
 const MS_NOSUID: u64 = 2;
+const MS_SYNCHRONOUS: u64 = 16;
+const MS_REMOUNT: u64 = 32;
+const MS_DIRSYNC: u64 = 128;
 const MS_BIND: u64 = 4096;
 const MS_SLAVE: u64 = 1 << 19;
 const MS_PRIVATE: u64 = 1 << 18;
@@ -200,6 +203,20 @@ fn described() {
     let root = stat(id(HERE), PROPAGATE_FROM | FS_SUBTYPE | MNT_NS_ID);
     expect(root.mask(), PROPAGATE_FROM | MNT_NS_ID, "what there is");
     expect(root.word(112) != 0, true, "its namespace has an id");
+}
+
+/// The flags of a filesystem that is synchronous.
+fn synchronous() {
+    let made = path("made");
+    let flags = || u64::from(stat(id(&made), SB_BASIC).half(32));
+    must(
+        mount("none", &made, "tmpfs", MS_SYNCHRONOUS | MS_DIRSYNC),
+        "a tmpfs",
+    );
+    expect(flags(), MS_SYNCHRONOUS | MS_DIRSYNC, "its flags");
+    must(mount("none", &made, "none", MS_REMOUNT), "a remount");
+    expect(flags(), MS_DIRSYNC, "its flags after a remount");
+    must(umount(&made, 0), "umount");
 }
 
 fn options() {
@@ -387,6 +404,7 @@ fn main() {
         roots();
         beside_a_handle();
         described();
+        synchronous();
         options();
         mapped();
         shared();

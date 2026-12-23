@@ -1068,7 +1068,7 @@ impl Inode for Node {
     }
 
     fn synchrony(&self) -> u32 {
-        self.synchrony.load(Ordering::Relaxed)
+        self.synchrony.load(Ordering::Relaxed) | self.shared.synchrony.get()
     }
 
     /// Waits even for a write that must not, as on Linux: it is made by then,

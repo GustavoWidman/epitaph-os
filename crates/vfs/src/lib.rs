@@ -46,6 +46,7 @@ mod position;
 mod propagation;
 mod shared_dirs;
 mod sleepy;
+mod synchrony;
 mod tag;
 pub mod tmpfs;
 mod vfs;
@@ -87,6 +88,7 @@ pub use self::shared_dirs::{
     PROTECTED_FIFOS, PROTECTED_HARDLINKS, PROTECTED_REGULAR, PROTECTED_SYMLINKS,
 };
 pub use self::sleepy::{set_sleep, Sleep, SleepyGuard, SleepyMutex};
+pub use self::synchrony::Synchrony;
 pub use self::tag::{Serial, Tag};
 pub use self::vfs::{Caller, OpenChecks, Vfs, RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT};
 pub use self::write_errors::{Told, WriteErrors};

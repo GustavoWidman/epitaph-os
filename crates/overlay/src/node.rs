@@ -844,10 +844,13 @@ impl Inode for Node {
         upper.map(|upper| upper.inode.told()).unwrap_or_default()
     }
 
-    /// As the file above, which is the one that changes.
+    /// As the file above, which is the one that changes, or by the overlay's
+    /// own options.
     fn synchrony(&self) -> u32 {
         match &self.body.read().upper {
-            Some(upper) if self.shared.syncs() => upper.inode.synchrony(),
+            Some(upper) if self.shared.syncs() => {
+                upper.inode.synchrony() | self.shared.synchrony.get()
+            }
             _ => 0,
         }
     }
