@@ -7,11 +7,12 @@ use crate::{Arch, Block, Unit};
 use alloc::{collections::BTreeSet, vec, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// Offsets of the scalar and optional grouped repeat loop heads.
-#[derive(Clone, Copy, Default, Debug)]
+/// Offsets of the scalar repeat loop and of each copy of a group, with the
+/// number of elements in one.
+#[derive(Clone, Default, Debug)]
 pub(super) struct Iterations {
     pub(super) scalar: usize,
-    pub(super) wide: Option<(usize, u8)>,
+    pub(super) wide: Vec<(usize, u8)>,
 }
 
 #[derive(Default, Debug)]
@@ -28,10 +29,10 @@ impl Layout {
             w.put_usize(b);
         });
         w.put_slice(&self.misses, |w, &m| w.put_usize(m));
-        w.put_slice(&self.repeats, |w, &(at, it)| {
-            w.put_usize(at);
+        w.put_slice(&self.repeats, |w, (at, it)| {
+            w.put_usize(*at);
             w.put_usize(it.scalar);
-            w.put_opt(it.wide, |w, (off, n)| {
+            w.put_slice(&it.wide, |w, &(off, n)| {
                 w.put_usize(off);
                 w.put_u8(n);
             });
@@ -44,7 +45,7 @@ impl Layout {
         let repeats = r.get_vec(cap, |r| {
             let at = r.get_usize()?;
             let scalar = r.get_usize()?;
-            let wide = r.get_opt(|r| Some((r.get_usize()?, r.get_u8()?)))?;
+            let wide = r.get_vec(cap, |r| Some((r.get_usize()?, r.get_u8()?)))?;
             Some((at, Iterations { scalar, wide }))
         })?;
         Some(Self {
@@ -127,9 +128,9 @@ impl Profile {
                     // and one per completed iteration otherwise.
                     let first = self.runs.partition_point(|r| r.offset <= at);
                     hits -= self.runs[first].hits();
-                    let loops = self.repeats[slot].1;
+                    let loops = &self.repeats[slot].1;
                     hits += self.at(loops.scalar);
-                    if let Some((wide, count)) = loops.wide {
+                    for &(wide, count) in &loops.wide {
                         hits += self.at(wide) * u64::from(count);
                     }
                 }

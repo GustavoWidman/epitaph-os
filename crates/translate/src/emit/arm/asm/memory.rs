@@ -48,6 +48,26 @@ impl Arm {
         self.word(STR_Q_POST | 16 << 12 | base << 5 | data);
     }
 
+    /// Two full vector registers, `data` and the next.
+    pub(in crate::emit::arm) fn quad_pair(
+        &mut self,
+        load: bool,
+        data: u32,
+        base: u32,
+        offset: u32,
+    ) {
+        const STP_Q: u32 = 0xad000000;
+        const LOAD: u32 = 1 << 22;
+        let op = if load { STP_Q | LOAD } else { STP_Q };
+        self.word(op | (offset / 16) << 15 | (data + 1) << 10 | base << 5 | data);
+    }
+
+    /// The bits of `x` that are clear in `y`.
+    pub(in crate::emit::arm) fn clear_bits(&mut self, dst: u32, x: u32, y: u32) {
+        const BIC: u32 = 0x8a200000;
+        self.word(BIC | y << 16 | x << 5 | dst);
+    }
+
     pub(in crate::emit::arm) fn store_pre(&mut self, data: u32, base: u32, offset: i16) {
         const STR_PRE: u32 = 0xf8000c00;
         self.word(STR_PRE | ((offset as u32 & 511) << 12) | base << 5 | data);

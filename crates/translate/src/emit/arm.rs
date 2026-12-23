@@ -282,7 +282,7 @@ impl Machine for Arm {
     }
     #[cfg(feature = "profile")]
     fn iterations(&self) -> super::profile::Iterations {
-        self.iterations
+        self.iterations.clone()
     }
 
     fn address_temp(&self) -> Option<Place> {

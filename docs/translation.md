@@ -201,7 +201,10 @@ does not. The transition is permanent, even if the call fails.
 
 Arm pairs adjacent private word loads, stores, pushes or pops only
 after a check that all accesses lie in one page. Grouped string copies also
-check direction and overlap. At a page boundary each transfer keeps
+check direction and overlap. They move 64 bytes between two polls, within
+one page of the destination. Where the source reaches the end of a page
+they go on in steps of 16 bytes, so that a fault finds the registers at
+the element that caused it. At a page boundary each transfer keeps
 its own commit and fault PC. Reusing an address requires unchanged
 inputs and scratch storage.
 
