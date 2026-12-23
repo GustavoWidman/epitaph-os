@@ -571,7 +571,7 @@ impl Files for PortSettings<'_> {
 const FORWARDS: &[File<Link>] = &[File {
     name: "brforward",
     read: Read::Bytes(
-        |link| bridge(link).map(forwards).unwrap_or_default(),
+        |link| bridge(link).map_or(Ok(Vec::new()), forwards),
         |_| PAGE,
     ),
     write: None,
@@ -579,11 +579,12 @@ const FORWARDS: &[File<Link>] = &[File {
 
 /// `struct __fdb_entry` of each station without a VLAN of its own, which
 /// `brctl showmacs` reads.
-fn forwards(bridge: &Bridge) -> Vec<u8> {
+fn forwards(bridge: &Bridge) -> Result<Vec<u8>> {
+    const ENTRY: usize = 16;
     let now = inet::now();
     let mut out = Vec::new();
     let list = |shard, from| Ok(bridge.some_stations(shard, from, MOST));
-    let _ = ByKey::default().on((0..SHARDS).enumerate(), list, |_, (mac, vid), station| {
+    let all = ByKey::default().on((0..SHARDS).enumerate(), list, |_, (mac, vid), station| {
         if vid != 0 || station.port == 0 {
             return true;
         }
@@ -592,13 +593,19 @@ fn forwards(bridge: &Bridge) -> Vec<u8> {
             false => (now.since(station.updated).as_millis() / 10) as u32,
         };
         let [low, high] = station.port.to_le_bytes();
+        if out.try_reserve(ENTRY).is_err() {
+            return false;
+        }
         out.extend(mac.0);
         out.extend([low, (station.origin == Origin::Local).into()]);
         out.extend(age.to_ne_bytes());
         out.extend([high, 0, 0, 0]);
         true
     });
-    out
+    match all? {
+        true => Ok(out),
+        false => Err(Errno::ENOMEM),
+    }
 }
 
 /// How many bytes a transmit ring has outstanding, and may have.

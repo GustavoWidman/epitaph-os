@@ -47,7 +47,7 @@ pub const TABLES: &[File<()>] = &[
     File {
         name: "DMI",
         read: Read::PrivateBytes(
-            |_| FOUND.get().map_or(&[][..], |(_, table)| table.bytes).into(),
+            |_| Ok(FOUND.get().map_or(&[][..], |(_, table)| table.bytes).into()),
             |_| FOUND.get().map_or(0, |(_, table)| table.bytes.len() as u64),
         ),
         write: None,
@@ -55,7 +55,7 @@ pub const TABLES: &[File<()>] = &[
     File {
         name: "smbios_entry_point",
         read: Read::PrivateBytes(
-            |_| FOUND.get().map_or(&[][..], |(entry, _)| entry).into(),
+            |_| Ok(FOUND.get().map_or(&[][..], |(entry, _)| entry).into()),
             |_| FOUND.get().map_or(0, |(entry, _)| entry.len() as u64),
         ),
         write: None,

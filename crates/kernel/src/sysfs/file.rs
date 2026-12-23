@@ -47,9 +47,9 @@ pub enum Read<T: 'static> {
     /// Text for root alone.
     Private(fn(&T) -> Result<String>),
     /// Bytes that are no text, and how many there are.
-    Bytes(fn(&T) -> Vec<u8>, fn(&T) -> u64),
+    Bytes(fn(&T) -> Result<Vec<u8>>, fn(&T) -> u64),
     /// The same for root alone.
-    PrivateBytes(fn(&T) -> Vec<u8>, fn(&T) -> u64),
+    PrivateBytes(fn(&T) -> Result<Vec<u8>>, fn(&T) -> u64),
     /// Nothing: it only takes writes.
     Never,
 }
@@ -153,7 +153,7 @@ impl<T> Files for Table<'_, T> {
             Read::Fixed(text) => Ok(text.into()),
             Read::Text(read) | Read::Private(read) => read(self.of).map(String::into_bytes),
             Read::Name(read) => read(self.of),
-            Read::Bytes(read, _) | Read::PrivateBytes(read, _) => Ok(read(self.of)),
+            Read::Bytes(read, _) | Read::PrivateBytes(read, _) => read(self.of),
             Read::Never => Err(Errno::EIO),
         })
     }
