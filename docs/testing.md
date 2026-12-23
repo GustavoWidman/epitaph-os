@@ -857,7 +857,7 @@ The dev shell names the store paths in `EPITAPH_STORE_X86_64` and `EPITAPH_STORE
 
 `cargo xtask bench store::bench_bridge --arch aarch64 --kernel both --rounds 7` counts frames received across a bridge during a three-second stream of 64-byte UDP messages. It times the bridge alone, ten iptables forwarding rules with `br_netfilter` enabled and ten native bridge rules, taking the median of seven boots. A comparison kernel without the bridge sysctls runs the first case alone.
 
-`store::bench_tunnels` streams TCP and sends 64-byte datagrams through an `ipip`, a `gretap` and a `gre` tunnel behind UDP, beside the `veth` pair that they go over, and adds 1,000 and 4,000 tunnels in one batch each.
+`store::bench_tunnels` streams TCP and sends 64-byte datagrams through an `ipip`, a `gretap` and a `gre` tunnel behind UDP, beside the `veth` pair that they go over, and adds 500 and 2,000 tunnels in one batch each.
 
 ### The hello boot
 
