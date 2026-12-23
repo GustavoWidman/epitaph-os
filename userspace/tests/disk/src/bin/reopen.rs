@@ -1,4 +1,4 @@
-//! `open_by_handle_at` on the ext4 root: a file and a directory opened by
+//! `open_by_handle_at` on the root: a file and a directory opened by
 //! their handles, whatever they are called by then, and handles of files that
 //! are gone or never were.
 
@@ -8,6 +8,7 @@ use std::io::Read;
 use cases::handles::{path_of, Handle};
 use cases::identity::{expect, must};
 use cases::raw::ESTALE;
+use disk::is_on_cairn;
 
 const DIR: &str = "/file_handles";
 
@@ -39,14 +40,16 @@ fn main() {
     let mut older = file;
     older.bytes[4] ^= 1;
     expect(older.open(&root).err(), Some(ESTALE), "another generation");
-    // The journal.
-    let mut journal = file;
-    journal.bytes[..8].copy_from_slice(&8u64.to_ne_bytes());
-    expect(
-        journal.open(&root).err(),
-        Some(ESTALE),
-        "an inode of the filesystem's own",
-    );
+    // Only ext4 has inodes of its own, such as the journal.
+    if !is_on_cairn() {
+        let mut journal = file;
+        journal.bytes[..8].copy_from_slice(&8u64.to_ne_bytes());
+        expect(
+            journal.open(&root).err(),
+            Some(ESTALE),
+            "an inode of the filesystem's own",
+        );
+    }
     let mut beyond = file;
     beyond.bytes[..4].copy_from_slice(&u32::MAX.to_ne_bytes());
     expect(

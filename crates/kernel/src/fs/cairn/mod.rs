@@ -1229,14 +1229,18 @@ impl FileSystem for CairnFs {
             _ => return Err(Errno::ESTALE),
         };
         // One without a name is there for as long as somebody has it open,
-        // and then it is in the list.
-        let cached = self.shared.nodes.lock().get(&id).cloned();
-        if let Some(node) = cached {
-            return match node.is_named() || Arc::strong_count(&node) > 2 {
-                true => Ok(node),
+        // and then it is in the list. One that waits for its writeback alone
+        // is gone.
+        let nodes = self.shared.nodes.lock();
+        if let Some(node) = nodes.get(&id) {
+            let is_dirty = self.shared.dirty.lock().contains_key(&id);
+            let holders = 1 + usize::from(is_dirty);
+            return match node.is_named() || Arc::strong_count(node) > holders {
+                true => Ok(node.clone()),
                 false => Err(Errno::ESTALE),
             };
         }
+        drop(nodes);
         let node = Node::get(self.shared.filesystem(), id).map_err(|err| match err {
             Errno::ENOENT => Errno::ESTALE,
             err => err,
