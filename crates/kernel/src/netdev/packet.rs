@@ -33,7 +33,7 @@ use abi::{
 use cred::{Capability, UserNs};
 use net::{
     bytes::Checksum,
-    vnet,
+    charge, vnet,
     wire::ethernet::{self, ethertype, Header, Mac, Tag},
     Bytes, Packet, View,
 };
@@ -42,6 +42,7 @@ use vfs::{FileOps, OpenFile, OwnedInode, PollEvents, PollHead};
 use super::{
     config::{Change, Config, Link, Membership},
     ethernet as link_layer, ioctl,
+    send_buffer::SendBuffer,
     socket::{self, Control, LinkSocket, Received, Settings, OVERHEAD, READABLE, WRITABLE},
     Direction, Interface, Kind,
 };
@@ -408,6 +409,7 @@ pub struct PacketSocket {
     members: Mutex<Vec<(Member, u32)>>,
     head: Arc<Head>,
     inode: OwnedInode,
+    buffer: SendBuffer,
 }
 
 /// What tells of a packet socket to who lists them.
@@ -495,14 +497,16 @@ impl PacketSocket {
             SOCK_DGRAM => false,
             _ => return Err(Errno::ESOCKTNOSUPPORT),
         };
+        let head = Arc::new(Head::new());
         let socket = Arc::new(PacketSocket {
             net,
             uid: cred().euid,
             raw,
             state: IrqSpinLock::new(State::default()),
             members: Mutex::new(Vec::new()),
-            head: Arc::new(Head::new()),
             inode: socket_inode(c"PACKET"),
+            buffer: SendBuffer::new(&head),
+            head,
         });
         let hook = Hook {
             socket: socket.clone(),
@@ -522,6 +526,18 @@ impl PacketSocket {
 
     fn is(&self, hook: &Hook) -> bool {
         core::ptr::eq(&*hook.socket, self)
+    }
+
+    /// Waits until the send buffer has room for one more frame.
+    fn wait_for_room(&self, nonblocking: bool) -> Result<(), Errno> {
+        let has_room = || self.buffer.has_room(self.settings().send_buffer);
+        let ready = || self.state.lock().error.is_some() || has_room();
+        let timeout = || self.settings().send_timeout;
+        let wait = || match self.take_error() {
+            Some(error) => Err(error),
+            None => Ok(has_room()),
+        };
+        self.buffer.send(nonblocking, timeout, ready, wait)
     }
 
     /// The socket's hook; `None` once it is closed.
@@ -699,7 +715,15 @@ impl LinkSocket for PacketSocket {
     }
 
     fn set_settings(&self, change: &mut dyn FnMut(&mut Settings)) {
-        change(&mut self.state.lock().settings);
+        let has_other_room = {
+            let settings = &mut self.state.lock().settings;
+            let before = settings.send_buffer;
+            change(settings);
+            settings.send_buffer != before
+        };
+        if has_other_room {
+            self.head.notify(WRITABLE);
+        }
     }
 
     fn take_error(&self) -> Option<Errno> {
@@ -776,7 +800,7 @@ impl LinkSocket for PacketSocket {
         length: usize,
         read: &mut dyn FnMut() -> Result<Bytes, Errno>,
         to: Option<&[u8]>,
-        _flags: u32,
+        flags: u32,
     ) -> Result<(), Errno> {
         let (protocol, ifindex, dst) = match to {
             None => {
@@ -819,6 +843,11 @@ impl LinkSocket for PacketSocket {
         if !self.raw && dst.is_none() && ethernet {
             return Err(Errno::EINVAL);
         }
+        let interface = &link.interface;
+        let may_wait = interface.kind != Kind::Loopback || interface.traffic.active();
+        if may_wait {
+            self.wait_for_room(flags & MSG_DONTWAIT != 0)?;
+        }
         let data = read()?;
         if data.len() < prefix + shortest {
             return Err(Errno::EINVAL);
@@ -857,6 +886,9 @@ impl LinkSocket for PacketSocket {
         };
         if packet.gso.is_none() && data.len() > longest + tag {
             return Err(Errno::EMSGSIZE);
+        }
+        if may_wait {
+            packet.charge = Some(self.buffer.charge(charge::size_of(data.len())));
         }
         link_layer::send_frame(&config, link, header, packet, self);
         Ok(())
@@ -1010,14 +1042,21 @@ impl FileOps for PacketSocket {
         Ok(received.copied)
     }
 
-    fn write(&self, _file: &OpenFile, buf: &[u8]) -> vfs::Result<usize> {
-        self.send(buf.len(), &mut || Ok(Bytes::copy_from(buf)), None, 0)?;
+    fn write(&self, file: &OpenFile, buf: &[u8]) -> vfs::Result<usize> {
+        let flags = match file.nonblocking() {
+            true => MSG_DONTWAIT,
+            false => 0,
+        };
+        self.send(buf.len(), &mut || Ok(Bytes::copy_from(buf)), None, flags)?;
         Ok(buf.len())
     }
 
     fn poll(&self, _file: &OpenFile) -> PollEvents {
         let state = self.state.lock();
-        let mut ready = WRITABLE;
+        let mut ready = PollEvents(0);
+        if self.buffer.is_half_free(state.settings.send_buffer) {
+            ready = ready | WRITABLE;
+        }
         if !state.frames.is_empty() {
             ready = ready | READABLE;
         }
@@ -1040,8 +1079,7 @@ impl FileOps for PacketSocket {
                 let state = self.state.lock();
                 state.frames.front().map_or(0, |frame| frame.data.len())
             }
-            // `SIOCOUTQ`: a frame sent is gone at once.
-            Ioctl::TIOCOUTQ => 0,
+            Ioctl::TIOCOUTQ => self.buffer.taken(),
             _ => return ioctl::ioctl(&self.net, cmd, arg, ioctl::Scope::Inet),
         };
         uaccess::write(arg, &(value as i32))?;
