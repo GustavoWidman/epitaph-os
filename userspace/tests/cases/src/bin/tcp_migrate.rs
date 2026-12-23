@@ -17,7 +17,9 @@ use cases::net::{
 };
 use cases::networks::Machine;
 use cases::raw::{EACCES, EINVAL};
-use cases::tunnel::{checksum, Tunnel, IFF_NO_PI, IFF_TUN};
+use cases::tunnel::{
+    parse_ipv4_tcp, tcp_packet, Tunnel, IFF_NO_PI, IFF_TUN, TCP_ACK, TCP_PSH, TCP_RST, TCP_SYN,
+};
 
 const PATH: &str = "/proc/sys/net/ipv4/tcp_migrate_req";
 const SHUT_RD: i32 = 0;
@@ -25,11 +27,6 @@ const ECONNRESET: i32 = 104;
 
 const TUN_LOCAL: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 1);
 const TUN_PEER: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);
-
-const TCP_SYN: u8 = 0x02;
-const TCP_RST: u8 = 0x04;
-const TCP_PSH: u8 = 0x08;
-const TCP_ACK: u8 = 0x10;
 
 fn read_sysctl() -> String {
     must(fs::read_to_string(PATH), PATH)
@@ -369,78 +366,6 @@ fn three_listeners_spread() {
     });
 }
 
-/// Builds an IPv4+TCP segment with valid IPv4 and TCP checksums.
-fn tcp_packet(
-    from: (Ipv4Addr, u16),
-    to: (Ipv4Addr, u16),
-    seq: u32,
-    ack: u32,
-    flags: u8,
-    payload: &[u8],
-) -> Vec<u8> {
-    let (src_ip, src_port) = from;
-    let (dst_ip, dst_port) = to;
-    let tcp_len = 20 + payload.len();
-    let total_len = 20 + tcp_len;
-    let mut pkt = Vec::with_capacity(total_len);
-    // IPv4 header
-    pkt.extend_from_slice(&[0x45, 0]);
-    pkt.extend_from_slice(&(total_len as u16).to_be_bytes());
-    pkt.extend_from_slice(&[0, 0, 0x40, 0, 64, 6, 0, 0]);
-    pkt.extend_from_slice(&src_ip.octets());
-    pkt.extend_from_slice(&dst_ip.octets());
-    let ip_sum = checksum(&pkt[..20]);
-    pkt[10..12].copy_from_slice(&ip_sum.to_be_bytes());
-    // TCP header
-    let tcp_start = pkt.len();
-    pkt.extend_from_slice(&src_port.to_be_bytes());
-    pkt.extend_from_slice(&dst_port.to_be_bytes());
-    pkt.extend_from_slice(&seq.to_be_bytes());
-    pkt.extend_from_slice(&ack.to_be_bytes());
-    pkt.push(0x50); // data offset 5 words
-    pkt.push(flags);
-    pkt.extend_from_slice(&65535u16.to_be_bytes());
-    pkt.extend_from_slice(&[0, 0, 0, 0]); // checksum + urgent ptr
-    pkt.extend_from_slice(payload);
-
-    // Pseudo-header + TCP segment checksum.
-    let mut pseudo = Vec::with_capacity(12 + tcp_len);
-    pseudo.extend_from_slice(&src_ip.octets());
-    pseudo.extend_from_slice(&dst_ip.octets());
-    pseudo.extend_from_slice(&[0, 6]);
-    pseudo.extend_from_slice(&(tcp_len as u16).to_be_bytes());
-    pseudo.extend_from_slice(&pkt[tcp_start..]);
-    let tcp_sum = checksum(&pseudo);
-    pkt[tcp_start + 16..tcp_start + 18].copy_from_slice(&tcp_sum.to_be_bytes());
-    pkt
-}
-
-struct ParsedTcp {
-    src_port: u16,
-    dst_port: u16,
-    seq: u32,
-    ack: u32,
-    flags: u8,
-}
-
-fn parse_ipv4_tcp(pkt: &[u8]) -> Option<ParsedTcp> {
-    if pkt.len() < 40 || (pkt[0] >> 4) != 4 || pkt[9] != 6 {
-        return None;
-    }
-    let ihl = usize::from(pkt[0] & 0x0f) * 4;
-    if pkt.len() < ihl + 20 {
-        return None;
-    }
-    let tcp = &pkt[ihl..];
-    Some(ParsedTcp {
-        src_port: u16::from_be_bytes([tcp[0], tcp[1]]),
-        dst_port: u16::from_be_bytes([tcp[2], tcp[3]]),
-        seq: u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]),
-        ack: u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]),
-        flags: tcp[13],
-    })
-}
-
 const HALF_OPEN_TOTAL: u16 = 24;
 const HALF_OPEN_BASE_PORT: u16 = 41000;
 const HALF_OPEN_CLIENT_ISS: u32 = 0x1000_0000;
@@ -460,6 +385,7 @@ fn send_half_open_syns(
             HALF_OPEN_CLIENT_ISS + u32::from(i),
             0,
             TCP_SYN,
+            &[],
             &[],
         );
         must(tun.write(&syn), "write SYN");
@@ -527,6 +453,7 @@ fn send_half_open_acks(tun: &Tunnel, server_port: u16, syn_acks: &BTreeMap<u16, 
             HALF_OPEN_CLIENT_ISS + u32::from(i) + 1,
             server_seq.wrapping_add(1),
             TCP_ACK | TCP_PSH,
+            &[],
             &tag,
         );
         must(tun.write(&ack), "write ACK");

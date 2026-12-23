@@ -41,6 +41,12 @@ pub const TUN_F_CSUM: u64 = 1;
 pub const TUN_F_TSO4: u64 = 2;
 pub const TUN_F_TSO6: u64 = 4;
 
+pub const TCP_FIN: u8 = 0x01;
+pub const TCP_SYN: u8 = 0x02;
+pub const TCP_RST: u8 = 0x04;
+pub const TCP_PSH: u8 = 0x08;
+pub const TCP_ACK: u8 = 0x10;
+
 /// The virtio header before a packet, without the count of buffers.
 pub const VNET: usize = 10;
 /// Room for the longest packet and its headers.
@@ -197,4 +203,84 @@ pub fn datagram(from: (Ipv4Addr, u16), to: (Ipv4Addr, u16), data: &[u8]) -> Vec<
 /// Whether `packet` is an IPv4 UDP datagram with `data`.
 pub fn carries(packet: &[u8], data: &[u8]) -> bool {
     packet.len() == 28 + data.len() && packet[9] == 17 && packet.ends_with(data)
+}
+
+/// An IPv4 packet with a TCP segment, whose `options` are whole words.
+pub fn tcp_packet(
+    from: (Ipv4Addr, u16),
+    to: (Ipv4Addr, u16),
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    options: &[u8],
+    payload: &[u8],
+) -> Vec<u8> {
+    let (src_ip, src_port) = from;
+    let (dst_ip, dst_port) = to;
+    let header = 20 + options.len();
+    let tcp_len = header + payload.len();
+    let total_len = 20 + tcp_len;
+    let mut pkt = Vec::with_capacity(total_len);
+    // IPv4 header
+    pkt.extend_from_slice(&[0x45, 0]);
+    pkt.extend_from_slice(&(total_len as u16).to_be_bytes());
+    pkt.extend_from_slice(&[0, 0, 0x40, 0, 64, 6, 0, 0]);
+    pkt.extend_from_slice(&src_ip.octets());
+    pkt.extend_from_slice(&dst_ip.octets());
+    let ip_sum = checksum(&pkt[..20]);
+    pkt[10..12].copy_from_slice(&ip_sum.to_be_bytes());
+    // TCP header
+    let tcp_start = pkt.len();
+    pkt.extend_from_slice(&src_port.to_be_bytes());
+    pkt.extend_from_slice(&dst_port.to_be_bytes());
+    pkt.extend_from_slice(&seq.to_be_bytes());
+    pkt.extend_from_slice(&ack.to_be_bytes());
+    pkt.push((header as u8 / 4) << 4); // data offset in words
+    pkt.push(flags);
+    pkt.extend_from_slice(&65535u16.to_be_bytes());
+    pkt.extend_from_slice(&[0, 0, 0, 0]); // checksum + urgent ptr
+    pkt.extend_from_slice(options);
+    pkt.extend_from_slice(payload);
+
+    // Pseudo-header + TCP segment checksum.
+    let mut pseudo = Vec::with_capacity(12 + tcp_len);
+    pseudo.extend_from_slice(&src_ip.octets());
+    pseudo.extend_from_slice(&dst_ip.octets());
+    pseudo.extend_from_slice(&[0, 6]);
+    pseudo.extend_from_slice(&(tcp_len as u16).to_be_bytes());
+    pseudo.extend_from_slice(&pkt[tcp_start..]);
+    let tcp_sum = checksum(&pseudo);
+    pkt[tcp_start + 16..tcp_start + 18].copy_from_slice(&tcp_sum.to_be_bytes());
+    pkt
+}
+
+/// What a TCP segment says.
+pub struct ParsedTcp {
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub seq: u32,
+    pub ack: u32,
+    pub flags: u8,
+    /// The length of its data.
+    pub length: usize,
+}
+
+/// The TCP segment in an IPv4 packet, if there is one.
+pub fn parse_ipv4_tcp(pkt: &[u8]) -> Option<ParsedTcp> {
+    if pkt.len() < 40 || (pkt[0] >> 4) != 4 || pkt[9] != 6 {
+        return None;
+    }
+    let ihl = usize::from(pkt[0] & 0x0f) * 4;
+    if pkt.len() < ihl + 20 {
+        return None;
+    }
+    let tcp = &pkt[ihl..];
+    Some(ParsedTcp {
+        src_port: u16::from_be_bytes([tcp[0], tcp[1]]),
+        dst_port: u16::from_be_bytes([tcp[2], tcp[3]]),
+        seq: u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]),
+        ack: u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]),
+        flags: tcp[13],
+        length: tcp.len().checked_sub(usize::from(tcp[12] >> 4) * 4)?,
+    })
 }
