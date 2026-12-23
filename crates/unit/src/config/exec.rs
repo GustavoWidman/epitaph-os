@@ -21,7 +21,23 @@ pub struct Command {
     pub ignore_failure: bool,
     /// `:`: variables are not expanded.
     pub literal: bool,
+    /// `|`: the words are a script that a shell runs.
+    pub shell: bool,
     pub privileges: Privileges,
+}
+
+impl Command {
+    /// What a `|` command runs: the shell, with the words as its script.
+    pub fn through_shell(mut self) -> Command {
+        if let [_, words @ ..] = self.arguments.as_slice() {
+            if !words.is_empty() {
+                let script = words.join(" ");
+                self.arguments.truncate(1);
+                self.arguments.extend(["-c".to_string(), script]);
+            }
+        }
+        self
+    }
 }
 
 /// Look up a bare command name as the NixOS systemd package does.
@@ -113,10 +129,10 @@ fn command(mut line: Vec<String>) -> Result<Command, String> {
         arguments: Vec::new(),
         ignore_failure: false,
         literal: false,
+        shell: false,
         privileges: Privileges::Unit,
     };
     let mut named = false;
-    let mut shell = false;
     let mut path = first.as_str();
     while let Some(prefix) = path.chars().next().filter(|c| "-@:+!|".contains(*c)) {
         match prefix {
@@ -124,22 +140,18 @@ fn command(mut line: Vec<String>) -> Result<Command, String> {
             '@' => named = true,
             ':' => command.literal = true,
             '+' => command.privileges = Privileges::Full,
-            '|' => shell = true,
+            '|' => command.shell = true,
             _ => command.privileges = Privileges::NoUser,
         }
         path = &path[1..];
     }
-    if shell {
-        let script = std::iter::once(path.to_string())
-            .chain(line)
-            .filter(|word| !word.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
+    if command.shell {
+        // `@` asks for a login shell. The words stay apart until it runs.
+        let shell = if named { "-sh" } else { "sh" };
         command.program = "/bin/sh".to_string();
-        command.arguments = vec!["-sh".to_string()];
-        if !script.is_empty() {
-            command.arguments.extend(["-c".to_string(), script]);
-        }
+        command.arguments = vec![shell.to_string()];
+        let first = Some(path.to_string()).filter(|word| !word.is_empty());
+        command.arguments.extend(first.into_iter().chain(line));
         return Ok(command);
     }
     let valid = path.starts_with('/') || !path.contains('/');

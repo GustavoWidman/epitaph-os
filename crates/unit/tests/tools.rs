@@ -1274,18 +1274,24 @@ fn each_setting_of_a_timer_has_a_line() {
 fn a_command_has_a_line_with_its_run() {
     let mut world = world(&[(
         "a.service",
-        "[Service]\nExecStartPre=-!/exit 3\nExecStart=/daemon -x\nExecStop=/true",
+        "[Service]\nExecStartPre=-!/exit 3\nExecStart=/daemon -x\nExecStop=/true\n\
+         ExecReload=|echo hello",
     )]);
     world.start("a.service");
     let pid = world.main_pid("a.service");
-    let show = "show a.service -p ExecStartPre,ExecStartPreEx,ExecStart,ExecStop,ExecReload";
+    let show =
+        "show a.service -p ExecStartPre,ExecStartPreEx,ExecStart,ExecStop,ExecReload,ExecReloadEx";
     let start = ask(&mut world, "show a.service -P ExecMainStartTimestamp").out;
     let start = start.trim();
     let first = pid - 1;
     assert_eq!(
         ask(&mut world, show).out,
         format!(
-            "ExecStart={{ path=/daemon ; argv[]=/daemon -x ; ignore_errors=no ; \
+            "ExecReload={{ path=/bin/sh ; argv[]=sh echo hello ; ignore_errors=no ; \
+             start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }}\n\
+             ExecReloadEx={{ path=/bin/sh ; argv[]=sh echo hello ; flags=via-shell ; \
+             start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }}\n\
+             ExecStart={{ path=/daemon ; argv[]=/daemon -x ; ignore_errors=no ; \
              start_time=[{start}] ; stop_time=[n/a] ; pid={pid} ; code=(null) ; status=0/0 }}\n\
              ExecStartPre={{ path=/exit ; argv[]=/exit 3 ; ignore_errors=yes ; \
              start_time=[{start}] ; stop_time=[{start}] ; pid={first} ; code=exited ; status=3 }}\n\
@@ -1304,6 +1310,33 @@ fn a_command_has_a_line_with_its_run() {
     );
     let out = ask(&mut world, "show a.service -P ExecStart").out;
     assert!(out.ends_with("; code=killed ; status=15/TERM }\n"), "{out}");
+}
+
+#[test]
+fn a_command_through_a_shell_keeps_its_words_until_it_runs() {
+    let mut world = world(&[(
+        "a.service",
+        "[Service]\nType=oneshot\nRemainAfterExit=yes\n\
+         ExecStart=|echo 'one two'  three\nExecStart=|@echo\nExecStart=/daemon",
+    )]);
+    let out = ask(&mut world, "show a.service -P ExecStart").out;
+    let argv: Vec<&str> = out
+        .lines()
+        .filter_map(|line| line.split(" ; ").nth(1))
+        .collect();
+    assert_eq!(
+        argv,
+        [
+            "argv[]=sh echo one two three",
+            "argv[]=-sh echo",
+            "argv[]=/daemon",
+        ]
+    );
+    world.start("a.service");
+    for command in ["sh -c echo one two three", "-sh -c echo", "/daemon"] {
+        assert_eq!(world.running("a.service")[0].command, command);
+        world.exit("a.service", Exit::Status(0));
+    }
 }
 
 #[test]
