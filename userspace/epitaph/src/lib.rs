@@ -1,4 +1,5 @@
-#![doc = include_str!("../../../docs/native.md")]
+// Only for the documentation: a vendored copy of the crate has no more than its own directory.
+#![cfg_attr(doc, doc = include_str!("../../../docs/native.md"))]
 #![no_std]
 
 pub use abi::native::*;
