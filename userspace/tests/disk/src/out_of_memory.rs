@@ -19,7 +19,7 @@ use cases::fail;
 use cases::identity::become_user;
 use cases::mount_fds::fsopen;
 use cases::namespaces::{unshare, CLONE_NEWNS, CLONE_NEWUSER};
-use cases::raw::{at, call, text, Sys, CWD, EINVAL, ENOMEM};
+use cases::raw::{at, call, text, Sys, CWD, EINVAL, ENOLCK, ENOMEM};
 use disk::written::{must, Rng};
 
 const MIB: usize = 1 << 20;
@@ -27,7 +27,7 @@ const SIGKILL: i32 = 9;
 const FSCONFIG_SET_STRING: u64 = 1;
 
 /// How a program takes memory.
-const HOGS: [&str; 10] = [
+const HOGS: [&str; 11] = [
     "touch",
     "threads",
     "read",
@@ -38,6 +38,7 @@ const HOGS: [&str; 10] = [
     "options",
     "tables",
     "names",
+    "locks",
 ];
 /// How many threads work on files meanwhile.
 const WORKERS: usize = 2;
@@ -54,9 +55,9 @@ const NOBODY: u32 = 65534;
 /// that a user may ask for.
 const POLLERS: usize = 64;
 const DESCRIPTORS: u64 = 4096;
-/// What is left as more of them come to wait for one file: less than a list of
-/// all the others in one piece takes.
-const LEFT_FOR_WATCHERS: usize = 4 * MIB;
+/// What is left for a long list, such as that of all who wait for one file:
+/// less than it takes in one piece.
+const LEFT_FOR_LISTS: usize = 4 * MIB;
 /// How many arguments a program is started with: almost as many as may be.
 const ARGUMENTS: usize = 600_000;
 /// How often an option of a filesystem is set, and with how long a value: more
@@ -67,6 +68,12 @@ const VALUE: usize = 240;
 const READERS: usize = 32;
 const QUEUES: &str = "/proc/sysvipc/msg";
 const IPC_RMID: u64 = 0;
+/// How many locks a file gets: a list of all in one piece takes more than is
+/// left.
+const LOCKS: i64 = 70_000;
+const F_SETLK: u64 = 6;
+const F_RDLCK: u16 = 0;
+const F_UNLCK: u16 = 2;
 const RLIMIT_STACK: u64 = 3;
 /// How many threads change the names of one directory.
 const NAMERS: usize = 600;
@@ -162,7 +169,7 @@ fn take_by_waits(total: usize, shared: bool) {
         let _held = if shared {
             full.wait();
             thread::sleep(Duration::from_secs(1));
-            let held = take_all_but(LEFT_FOR_WATCHERS);
+            let held = take_all_but(LEFT_FOR_LISTS);
             for _ in 0..2 {
                 scope.spawn(|| wait_in_vain(file));
             }
@@ -301,6 +308,53 @@ fn take_by_names(total: usize) {
     });
 }
 
+/// `struct flock`.
+#[repr(C)]
+struct Flock {
+    kind: u16,
+    whence: u16,
+    start: i64,
+    len: i64,
+    pid: i32,
+}
+
+/// Takes most of the memory and locks every other byte of two files, of the
+/// second by letting go of the bytes between, until no more is given. Then
+/// takes what is left.
+fn take_by_locks(total: usize) {
+    become_user(NOBODY, NOBODY, &[]);
+    let made =
+        |result: Result<u64, i32>, what| must(result.map_err(io::Error::from_raw_os_error), what);
+    let set = |file, kind, start, len| {
+        let lock = Flock {
+            kind,
+            whence: 0,
+            start,
+            len,
+            pid: 0,
+        };
+        match call(Sys::fcntl, [file, F_SETLK, &raw const lock as u64]) {
+            Ok(_) => true,
+            Err(ENOLCK) => false,
+            Err(err) => fail(format!("F_SETLK: {err}")),
+        }
+    };
+    let new_file = || {
+        let name = c"locked".as_ptr() as u64;
+        made(call(Sys::memfd_create, [name, 0]), "memfd_create")
+    };
+    let (parts, whole) = (new_file(), new_file());
+    set(whole, F_RDLCK, 0, 2 * LOCKS);
+    let held = take_all_but(LEFT_FOR_LISTS);
+    // Linux finds the place of a lock before all others at once.
+    for (file, kind) in [(parts, F_RDLCK), (whole, F_UNLCK)] {
+        let mut starts = (0..LOCKS).rev();
+        while starts.next().is_some_and(|at| set(file, kind, 2 * at, 1)) {}
+    }
+    take(total, "touch");
+    drop(held);
+}
+
 fn hog(how: &str) -> ! {
     let total = meminfo("MemTotal");
     match how {
@@ -316,6 +370,7 @@ fn hog(how: &str) -> ! {
         "options" => take_by_options(total),
         "tables" => take_by_tables(total),
         "names" => take_by_names(total),
+        "locks" => take_by_locks(total),
         _ => take(total, how),
     }
     fail("more memory than the machine has")

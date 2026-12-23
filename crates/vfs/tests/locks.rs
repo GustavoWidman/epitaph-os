@@ -99,7 +99,7 @@ fn agrees_with_a_model_of_every_byte() {
             .iter()
             .map(|held| (held.span.first, held.owner, held.span.last, held.kind))
             .collect();
-        assert!(runs.is_sorted_by_key(|&(first, ..)| first));
+        assert!(runs.is_sorted_by_key(|&(first, owner, ..)| (owner, first)));
         runs.sort_by_key(|&(first, owner, ..)| (first, owner));
         assert_eq!(runs, model.runs());
     }
@@ -122,6 +122,6 @@ fn a_lock_to_the_end_covers_every_later_byte() {
     // Its neighbour joins it, and unlocking all of the file clears both.
     locks.lock(lock(0, LockKind::Exclusive, span(0, 99)));
     assert_eq!(locks.iter().count(), 1);
-    assert!(locks.unlock(0, Span::FILE));
+    assert!(locks.release(0).is_some());
     assert!(locks.is_empty());
 }

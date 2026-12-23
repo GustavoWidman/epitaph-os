@@ -184,7 +184,7 @@ fn line_of(kind: LockKind) -> (Locks<u64>, LockWaiters<u64, u64>) {
     for owner in 1..=5 {
         let _ = waiters.wait(owner, lock(owner, kind), 0);
     }
-    held.unlock(0, Span::FILE);
+    let _ = held.release(0);
     (held, waiters)
 }
 

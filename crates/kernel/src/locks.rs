@@ -20,10 +20,12 @@
 pub mod leases;
 
 use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
-use core::fmt::Write;
+use core::{cmp::Ordering, fmt::Write};
 
 use abi::{Errno, FcntlCmd, Flock, FlockOp, LockType};
-use vfs::{Dev, FdTable, Lock, LockKind, LockWaiters, Locks, OpenFile, Span, Whence, LAST_BYTE};
+use vfs::{
+    Dev, FdTable, HeldLocks, Lock, LockKind, LockWaiters, Locks, OpenFile, Span, Whence, LAST_BYTE,
+};
 
 use crate::{
     process::{
@@ -106,6 +108,16 @@ impl Table {
         }
     }
 
+    /// Takes all that `owner` has, for the caller to free.
+    #[must_use]
+    fn release(&mut self, owner: Owner) -> Option<HeldLocks<Owner>> {
+        let held = self.held.release(owner);
+        if held.is_some() {
+            self.call();
+        }
+        held
+    }
+
     /// Has `waiter` wait for `lock` until `behind` lets go of what is in the
     /// way. Returns false if that one waits for the caller already.
     fn wait(&mut self, waiter: &Arc<Waiter>, lock: Lock<Owner>, behind: Owner) -> bool {
@@ -170,6 +182,18 @@ impl PartialEq for Owner {
 }
 
 impl Eq for Owner {}
+
+impl PartialOrd for Owner {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Owner {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.address.cmp(&other.address)
+    }
+}
 
 impl Owner {
     fn description(file: &OpenFile) -> Self {
@@ -257,7 +281,13 @@ impl Entry {
 
     fn unlock(&self, space: Space, owner: Owner, span: Span) {
         let mut state = self.locks().state.lock();
-        state.table(space).unlock(owner, span);
+        if span != Span::FILE {
+            return state.table(space).unlock(owner, span);
+        }
+        // There can be many, which nobody needs to wait for.
+        let held = state.table(space).release(owner);
+        drop(state);
+        drop(held);
     }
 
     /// Takes `lock`. While another is in its way, fails with `EAGAIN`, or
@@ -366,9 +396,8 @@ pub fn flock(file: &OpenFile, operation: u32) -> Result<u64, Errno> {
     let entry = Entry::of(file)?;
     {
         let mut state = entry.locks().state.lock();
-        let held = state.whole.held.iter().find(|held| held.owner == owner);
-        match held.copied() {
-            Some(held) if held.kind == kind => return Ok(0),
+        match state.whole.held.kind_of(owner) {
+            Some(held) if held == kind => return Ok(0),
             Some(_) => state.whole.unlock(owner, Span::FILE),
             None => {}
         }
