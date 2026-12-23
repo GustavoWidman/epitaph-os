@@ -19,6 +19,7 @@
 extern crate alloc;
 
 pub mod control;
+pub mod names;
 pub mod options;
 pub mod packet;
 pub mod requests;
