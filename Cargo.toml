@@ -51,6 +51,7 @@ members = [
   "crates/queue",
   "crates/ram",
   "crates/random",
+  "crates/refault",
   "crates/sched",
   "crates/service-script",
   "crates/smbios",
