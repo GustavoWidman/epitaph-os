@@ -373,6 +373,11 @@ fn multishot_timeouts() {
         if cqe.user_data == 1 && !cqe.has_more() {
             break cqe.res;
         }
+        // A removal does nothing to a timeout that is just going off, and
+        // which then goes on.
+        if cqe.user_data == 2 && cqe.res != 0 {
+            ring.start(&[remove]);
+        }
     };
     expect(last, -ECANCELED, "no more of them");
     while ring.peek().is_some() {}
