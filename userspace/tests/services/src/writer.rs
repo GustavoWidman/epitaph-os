@@ -276,7 +276,7 @@ pub fn barrier() -> io::Result<()> {
         output("journalctl", &["--sync"])?;
         let data = fs::read(&file)?;
         let confirmed = state()?;
-        assert!(confirmed["synced"] > previous);
+        assert!(confirmed["synced"] > previous, "{text}: {confirmed:?}");
         previous = confirmed["synced"];
         assert!(
             data.windows(text.len()).any(|w| w == text.as_bytes()),
@@ -291,8 +291,13 @@ pub fn barrier() -> io::Result<()> {
     let mut stream = UnixStream::connect("/run/systemd/journal/stdout")?;
     stream.write_all(b"fences\n\n6\n0\n0\n0\n0\nstream-fence\n")?;
     verify("MESSAGE=stream-fence")?;
-    fs::write("/dev/kmsg", b"<3>test: kernel-fence\n")?;
-    verify("kernel-fence")?;
+    // The manager may have read the first of two already, and Linux stamps
+    // them by a clock that runs ahead of the one that a sync goes by.
+    for number in 0..100 {
+        fs::write("/dev/kmsg", b"<3>test: before the fence\n")?;
+        fs::write("/dev/kmsg", format!("<3>test: kernel-fence-{number};\n"))?;
+        verify(&format!("kernel-fence-{number};"))?;
+    }
     fs::write("/tmp/input-fence", b"MESSAGE=file-fence\nEXTRA=file-data\n")?;
     let input = fs::File::open("/tmp/input-fence")?;
     super::send_fd(&native, b"", input.as_raw_fd())?;
