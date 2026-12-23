@@ -202,6 +202,25 @@ impl Flight {
         sum
     }
 
+    /// Bytes sent again that are on their way as far as one can tell.
+    pub fn repeats_out(&self) -> usize {
+        let Some(gaps) = &self.gaps else {
+            return 0;
+        };
+        let mut start = self.una;
+        let mut sum = 0;
+        for record in (0..).map_while(|index| self.records.get(index)) {
+            let part = (start, record.end);
+            start = record.end;
+            if record.is_repeat {
+                // Nothing is in both.
+                let known = gaps.sacked.within(part) + gaps.lost.within(part);
+                sum += part.1.since(part.0) - known;
+            }
+        }
+        sum
+    }
+
     /// The memory that the records take.
     pub fn memory(&self) -> usize {
         self.records.len() * size_of::<Record>()
@@ -656,8 +675,9 @@ mod tests {
         let mut flight = flight(8);
         flight.acknowledged(at(100), seq(0), [part(1, 4)].into_iter(), None);
         assert!(find(&mut flight, 100));
+        assert_eq!(flight.repeats_out(), 0);
         flight.sent(at(110), seq(0), seq(1), MSS);
-        assert_eq!(flight.lost(), 0);
+        assert_eq!((flight.lost(), flight.repeats_out()), (0, MSS));
         flight.sent(at(120), seq(8), seq(9), MSS);
         // Those that were on their way before it tell nothing of it.
         flight.acknowledged(at(130), seq(0), [part(1, 8)].into_iter(), None);
@@ -666,6 +686,7 @@ mod tests {
         flight.acknowledged(at(220), seq(0), [part(1, 9)].into_iter(), None);
         assert!(flight.find_lost(at(220), true, None, MSS));
         assert_eq!(lost(&flight), [part(0, 1)]);
+        assert_eq!(flight.repeats_out(), 0);
     }
 
     #[test]

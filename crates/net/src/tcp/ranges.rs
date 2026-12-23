@@ -87,6 +87,16 @@ impl Ranges {
         self.ranges.splice(near, left);
     }
 
+    /// How many bytes of `start..end` are in one.
+    pub fn within(&self, (start, end): (Seq, Seq)) -> usize {
+        let next = self.ranges.partition_point(|range| range.1 <= start);
+        let ranges = self.ranges.iter().skip(next);
+        ranges
+            .take_while(|range| range.0 < end)
+            .map(|range| range.1.min(end).since(range.0.max(start)))
+            .sum()
+    }
+
     /// The first stretch of `start..end` that is in none.
     pub fn gap(&self, start: Seq, end: Seq) -> Option<(Seq, Seq)> {
         let next = self.ranges.partition_point(|range| range.1 <= start);
@@ -149,6 +159,9 @@ mod tests {
                 (base + start, base + start + length)
             });
             assert_eq!(ranges.gap(base + from, base + to), gap);
+            let (from, to) = (from.min(to), from.max(to));
+            let within = bytes[from..to].iter().filter(|&&set| set).count();
+            assert_eq!(ranges.within((base + from, base + to)), within);
         }
     }
 }

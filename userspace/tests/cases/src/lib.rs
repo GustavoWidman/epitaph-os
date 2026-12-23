@@ -842,7 +842,7 @@ pub mod net {
     const _: () = assert!(size_of::<MMsgHdr>() == 64);
 
     /// The head of `struct tcp_info` from `linux/tcp.h`, through
-    /// `tcpi_total_retrans`. The kernel copies no more than the length asked
+    /// `tcpi_bytes_retrans`. The kernel copies no more than the length asked
     /// for. Byte 6 holds `tcpi_snd_wscale` in its low nibble and
     /// `tcpi_rcv_wscale` in its high one; byte 7 holds two flags.
     #[repr(C)]
@@ -880,11 +880,30 @@ pub mod net {
         pub rcv_rtt: u32,
         pub rcv_space: u32,
         pub total_retrans: u32,
+        pub pacing_rate: u64,
+        pub max_pacing_rate: u64,
+        pub bytes_acked: u64,
+        pub bytes_received: u64,
+        pub segs_out: u32,
+        pub segs_in: u32,
+        pub notsent_bytes: u32,
+        pub min_rtt: u32,
+        pub data_segs_in: u32,
+        pub data_segs_out: u32,
+        pub delivery_rate: u64,
+        pub busy_time: u64,
+        pub rwnd_limited: u64,
+        pub sndbuf_limited: u64,
+        pub delivered: u32,
+        pub delivered_ce: u32,
+        pub bytes_sent: u64,
+        pub bytes_retrans: u64,
     }
 
     const _: () = assert!(std::mem::offset_of!(TcpInfo, rtt) == 68);
     const _: () = assert!(std::mem::offset_of!(TcpInfo, snd_cwnd) == 80);
-    const _: () = assert!(size_of::<TcpInfo>() == 104);
+    const _: () = assert!(std::mem::offset_of!(TcpInfo, total_retrans) == 100);
+    const _: () = assert!(size_of::<TcpInfo>() == 216);
 
     /// `struct ifreq`: an interface name and a union of 24 bytes, which
     /// holds an address, flags, an index or an MTU.

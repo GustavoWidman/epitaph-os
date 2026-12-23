@@ -208,7 +208,7 @@ struct Stats {
     segs_out: u32,
     data_segs_in: u32,
     data_segs_out: u32,
-    retransmitted: u32,
+    /// Segments that went before, a SYN or a FIN among them.
     total_retrans: u32,
     bytes_acked: u64,
     bytes_received: u64,
@@ -1027,7 +1027,6 @@ impl Connection {
             self.snd_nxt = self.snd_una;
         }
         self.rtt_sample = None;
-        self.stats.total_retrans += 1;
         self.rto_at = Some(now + self.rto());
         if self.snd_wnd == 0 && self.state.synchronized() {
             // Nothing else goes into a shut window, and the answer to this
@@ -1869,15 +1868,13 @@ impl Connection {
         if length > 0 {
             self.stats.data_segs_out += segments;
             self.stats.last_data_sent = now;
-            if seq < self.snd_max {
-                self.stats.retransmitted += 1;
-                self.stats.total_retrans += 1;
-                self.stats.bytes_retrans += length as u64;
-            } else {
+            if seq >= self.snd_max {
                 self.stats.bytes_sent += length as u64;
             }
         }
         if seq < self.snd_max && end > seq {
+            self.stats.total_retrans += segments;
+            self.stats.bytes_retrans += length as u64;
             out.resent(segments);
             if syn {
                 out.count(Counter::SynRetransmit);
@@ -2134,7 +2131,11 @@ impl Connection {
             unacked: segments(self.snd_max.since(self.snd_una)),
             sacked: segments(self.flight.sacked()),
             lost: segments(self.flight.lost()),
-            retrans: 0,
+            retrans: match self.state {
+                // The flight has no SYN.
+                State::SynSent => u32::from(self.retries > 0),
+                _ => segments(self.flight.repeats_out()),
+            },
             last_data_sent_ms: since(self.stats.last_data_sent),
             last_data_recv_ms: since(self.stats.last_data_received),
             last_ack_recv_ms: since(self.stats.last_ack_received),
@@ -2676,12 +2677,89 @@ mod tests {
         assert_eq!(tx.info(time).ca_state, 4);
         converse(&mut tx, &mut rx, time + Duration::from_millis(1), wire);
         assert_eq!(rx.readable(), 10 * tx.mss());
-        assert_eq!(tx.stats.total_retrans, 1 + 8);
+        assert_eq!(tx.stats.total_retrans, 8);
         // The last acknowledgment is a delayed one.
         let mut wire = Vec::new();
         rx.on_timer(time + Duration::from_secs(1), &mut wire);
         tx.input(time, &segment(wire.pop().unwrap()), &mut wire);
         assert_eq!((tx.recovery, tx.loss), (None, false));
+    }
+
+    /// What a connection sends, and how much of it it says went before.
+    #[derive(Default)]
+    struct Counted {
+        packets: Vec<Packet>,
+        resent: u32,
+    }
+
+    impl Output for Counted {
+        fn send(&mut self, packet: Packet) {
+            self.packets.push(packet);
+        }
+
+        fn resent(&mut self, segments: u32) {
+            self.resent += segments;
+        }
+    }
+
+    #[test]
+    fn what_goes_again_is_counted_in_segments() {
+        let config = Config {
+            segment_limit: 64 << 10,
+            ..Config::default()
+        };
+        let (mut tx, mut rx) = connected(config);
+        let length = 10 * tx.mss();
+        assert_eq!(tx.write(&vec![42; length], false), length);
+        // All of it is lost.
+        tx.output(Instant(0), &mut Vec::new());
+        let (mut now, mut out) = (tx.rto_at.unwrap(), Counted::default());
+        tx.on_timer(now, &mut out);
+        let info = tx.info(now);
+        assert_eq!((info.total_retrans, info.retrans), (1, 1));
+        assert_eq!(info.bytes_retrans as usize, tx.mss());
+        let mut packets = 0;
+        while !out.packets.is_empty() {
+            now = now + Duration::from_millis(1);
+            packets += out.packets.len();
+            let mut answers = Vec::new();
+            for packet in out.packets.drain(..) {
+                rx.input(now, &segment(packet), &mut answers);
+            }
+            if answers.is_empty() {
+                now = rx.deadline().unwrap();
+                rx.on_timer(now, &mut answers);
+            }
+            for answer in answers {
+                tx.input(now, &segment(answer), &mut out);
+            }
+        }
+        assert_eq!(rx.readable(), length);
+        assert!(packets < 10, "{packets} packets of one segment each");
+        let info = tx.info(now);
+        assert_eq!((info.total_retrans, info.retrans), (10, 0));
+        assert_eq!(info.bytes_retrans as usize, length);
+        assert_eq!(out.resent, 10);
+    }
+
+    #[test]
+    fn a_syn_and_a_fin_that_go_again_are_segments_without_data() {
+        let local = "192.0.2.1:1234".parse().unwrap();
+        let remote = "192.0.2.2:5678".parse().unwrap();
+        let mut tx = Connection::connect(Config::default(), local, remote, Seq(1), 0, Instant(0));
+        tx.output(Instant(0), &mut Vec::new());
+        let (mut fin, _) = connected(Config::default());
+        fin.close(Instant(0), &mut Vec::new());
+        for tx in [&mut tx, &mut fin] {
+            for count in 1..3 {
+                let (now, mut out) = (tx.rto_at.unwrap(), Counted::default());
+                tx.on_timer(now, &mut out);
+                assert_eq!((out.packets.len(), out.resent), (1, 1));
+                let info = tx.info(now);
+                assert_eq!((info.total_retrans, info.retrans), (count, 1));
+                assert_eq!(info.bytes_retrans, 0);
+            }
+        }
     }
 
     #[test]
