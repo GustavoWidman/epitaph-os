@@ -6,24 +6,35 @@ use alloc::sync::Arc;
 use core::{
     marker::PhantomData,
     mem, ptr,
-    sync::atomic::{AtomicBool, AtomicPtr, Ordering},
+    sync::atomic::{AtomicPtr, Ordering},
 };
 
 use super::Interest;
 
 /// The place of an interest on a list. While it is on one, only who has that
 /// list to change looks at its neighbours.
-#[derive(Default)]
 pub(super) struct Link {
-    is_in: AtomicBool,
+    /// Null for the first on a list, and [`OUT`] for one on no list.
     before: AtomicPtr<Interest>,
     after: AtomicPtr<Interest>,
+}
+
+/// Where no interest is.
+const OUT: *mut Interest = ptr::dangling_mut();
+
+impl Default for Link {
+    fn default() -> Link {
+        Link {
+            before: AtomicPtr::new(OUT),
+            after: AtomicPtr::new(ptr::null_mut()),
+        }
+    }
 }
 
 impl Link {
     /// Whether the interest is on a list with this link.
     pub fn is_in(&self) -> bool {
-        self.is_in.load(Ordering::Relaxed)
+        self.before.load(Ordering::Relaxed) != OUT
     }
 }
 
@@ -58,10 +69,12 @@ impl<K: Kind> List<K> {
     /// Puts `interest`, which is on no list of this kind, at the end.
     pub fn push(&mut self, interest: Arc<Interest>) {
         let link = K::link(&interest);
-        let was_in = link.is_in.swap(true, Ordering::Relaxed);
-        assert!(!was_in, "an interest is on one list of a kind, and once");
         let last = *self.last.get_mut();
-        link.before.store(last, Ordering::Relaxed);
+        let before = link.before.swap(last, Ordering::Relaxed);
+        assert!(
+            before == OUT,
+            "an interest is on one list of a kind, and once"
+        );
         link.after.store(ptr::null_mut(), Ordering::Relaxed);
         let new = Arc::into_raw(interest).cast_mut();
         // SAFETY: the list has a count of its last interest, if there is one.
@@ -112,7 +125,7 @@ impl<K: Kind> List<K> {
             Some(neighbour) => K::link(neighbour).before.store(before, Ordering::Relaxed),
             None => *self.last.get_mut() = before,
         }
-        link.is_in.store(false, Ordering::Relaxed);
+        link.before.store(OUT, Ordering::Relaxed);
         interest
     }
 
