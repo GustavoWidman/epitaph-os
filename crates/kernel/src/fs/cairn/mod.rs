@@ -419,7 +419,8 @@ impl Shared {
     /// The files go in waves, each file's data sent before the wave waits
     /// for any, so their writes reach the disk together. A wave holds its
     /// files' writeback locks, taken in that order like every other holder of
-    /// more than one.
+    /// more than one. The disk is flushed after each piece of the data, so that
+    /// an `fsync` beside it does not wait for all.
     fn write_back_files(
         &self,
         pick: impl FnOnce(&BTreeMap<u64, Arc<Node>>) -> Vec<u64>,
@@ -441,7 +442,7 @@ impl Shared {
                 };
                 let mut pending = Vec::with_capacity(nodes.len());
                 for node in &nodes {
-                    pending.extend(node.start_write_back());
+                    pending.extend(node.start_write_back(true));
                 }
                 for started in pending {
                     if let Err(err) = started.finish() {

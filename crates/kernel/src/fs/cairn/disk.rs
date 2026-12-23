@@ -9,7 +9,7 @@
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
     ops::Range,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 use abi::Errno;
@@ -38,6 +38,11 @@ const MOST_UNDER_WAY: usize = 32 << 20;
 /// How many while data goes to the places it has, in many small writes. A
 /// flush waits for all of them, and a slow disk does some hundred a second.
 const SCATTERED_UNDER_WAY: usize = 1 << 20;
+/// How many bytes the disk gets from who writes for nobody that waits before
+/// it has to make them durable. A flush covers everything that the disk has
+/// taken, whoever wrote it, so an `fsync` waits for up to this much of what
+/// the flusher and a checkpoint write beside it.
+const UNFLUSHED: usize = 8 << 20;
 
 /// The least pages that [`Writes::blocks`] gives when memory is short, unless
 /// nobody wants as many. The volume takes no fewer at a time.
@@ -89,6 +94,8 @@ pub(super) struct Writes {
     under_way: SpinLock<UnderWay>,
     /// How many there have been.
     sent: AtomicU64,
+    /// About how many bytes went out since the last flush began.
+    unflushed: AtomicUsize,
     /// The discards that a trim started last.
     discards: SpinLock<Option<Arc<Completion>>>,
     /// Where a thread with the volume waits for the one that writes a
@@ -103,6 +110,7 @@ impl Writes {
             device,
             under_way: SpinLock::new(UnderWay::default()),
             sent: AtomicU64::new(0),
+            unflushed: AtomicUsize::new(0),
             discards: SpinLock::new(None),
             saving: WaitQueue::new(),
             failed: AtomicBool::new(false),
@@ -194,6 +202,7 @@ impl Writes {
 
     /// Makes all writes durable that went out before the call.
     pub(super) fn flush(&self) -> Result<(), Errno> {
+        self.unflushed.store(0, Ordering::Relaxed);
         self.wait_for(self.sent())?;
         if self.device.flush().is_err() {
             self.fail();
@@ -223,9 +232,21 @@ impl Writes {
         self.wait_below(UNDER_WAY);
     }
 
-    /// [`throttle`](Self::throttle) for who sends data to the places it has.
+    /// [`throttle`](Self::throttle) for who sends data to the places it has,
+    /// which nobody waits for.
     pub(super) fn throttle_scattered(&self) {
+        self.flush_piece();
         self.wait_below(SCATTERED_UNDER_WAY);
+    }
+
+    /// Flushes the disk if it has [`UNFLUSHED`] bytes or more that it may keep
+    /// in its cache. Who writes data that nobody waits for calls it on the
+    /// way, without the lock of the volume.
+    pub(super) fn flush_piece(&self) {
+        if self.unflushed.load(Ordering::Relaxed) >= UNFLUSHED {
+            // A failure shows in every write after it.
+            let _ = self.flush();
+        }
     }
 
     /// Waits for the oldest writes while more than `most` bytes are under way.
@@ -332,7 +353,9 @@ impl Writes {
     fn submit(&self, batch: Batch<'_>, sectors: Range<u64>, pages: Vec<Arc<Page>>) {
         let mut under_way = self.under_way.lock();
         let number = self.sent.fetch_add(1, Ordering::AcqRel) + 1;
-        under_way.bytes += pages.len() * PAGE_SIZE;
+        let bytes = pages.len() * PAGE_SIZE;
+        under_way.bytes += bytes;
+        self.unflushed.fetch_add(bytes, Ordering::Relaxed);
         under_way.writes.push_back(Write {
             number,
             done: batch.completion(),

@@ -246,13 +246,15 @@ impl Node {
     /// Writes the file's dirty pages and its time to the volume, and waits
     /// for a writeback another caller has in flight.
     pub(super) fn write_back(&self) -> Result<(), Errno> {
-        self.start_write_back().map_or(Ok(()), Writeback::finish)
+        self.start_write_back(false)
+            .map_or(Ok(()), Writeback::finish)
     }
 
     /// Starts writing the file back as [`Node::write_back`] does: hands the
     /// dirty pages to the volume, without waiting for the disk. `None` when
-    /// the file had nothing to write.
-    pub(super) fn start_write_back(&self) -> Option<Writeback<'_>> {
+    /// the file had nothing to write. With `in_pieces` the disk is flushed
+    /// after each piece, as whoever else has it flushed waits for all of it.
+    pub(super) fn start_write_back(&self, in_pieces: bool) -> Option<Writeback<'_>> {
         let one = self.writeback.lock();
         let pages = {
             let mut unsaved = self.unsaved.lock();
@@ -271,7 +273,7 @@ impl Node {
         WRITING.fetch_add(pages.len(), Ordering::Relaxed);
         self.write_protect(&pages);
         let mut sent = None;
-        let result = self.store(&pages, &mut sent);
+        let result = self.store(&pages, in_pieces, &mut sent);
         Some(Writeback {
             node: self,
             _one: one,
@@ -283,7 +285,7 @@ impl Node {
     /// Hands `pages` to the volume, whose file has the size of this one and
     /// its modification time then. Says in `sent` which write to the disk is
     /// the last with data of them.
-    fn store(&self, pages: &PageSet, sent: &mut Option<u64>) -> Result<(), Errno> {
+    fn store(&self, pages: &PageSet, in_pieces: bool, sent: &mut Option<u64>) -> Result<(), Errno> {
         // What a write adds from here on is dirty again.
         let size = self.size();
         // The copies come from what is kept for the kernel when memory is
@@ -328,6 +330,9 @@ impl Node {
                 }
                 start = run.end;
                 let len = (size.min(run.end * PAGE) - run.start * PAGE) as usize;
+                if in_pieces {
+                    self.shared.writes.flush_piece();
+                }
                 self.shared.writes.throttle();
                 // A large file alone may fill the log.
                 self.shared.after_data();
