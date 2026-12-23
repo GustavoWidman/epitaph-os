@@ -250,6 +250,48 @@ fn a_walk_goes_on_from_where_a_target_ends() {
 }
 
 #[test]
+fn a_path_ends_where_its_last_target_does() {
+    let world = tree();
+    let file = world.stat("/a/b/file").unwrap().ino;
+    let (b, a) = (world.stat("/a/b").unwrap(), world.stat("/a").unwrap());
+    let root = world.stat("/").unwrap().ino;
+    for (target, name) in [
+        ("b/file", "file"),
+        ("/a/file", "whole"),
+        ("up/../b/whole", "chain"),
+        ("b/file/", "file-slash"),
+        ("b//", "dir"),
+        ("dir", "dir-again"),
+        ("b/.", "dot"),
+        ("b/..", "dot-dot"),
+        ("/", "root"),
+        ("b/missing", "broken"),
+    ] {
+        world.symlink(target, &format!("/a/{name}")).unwrap();
+    }
+    world.symlink("..", "/a/up").unwrap();
+    world.symlink("../whole", "/a/b/whole").unwrap();
+    for _ in 0..3 {
+        let ends = |name: &str| world.stat(&format!("/a/{name}")).map(|stat| stat.ino);
+        for name in ["file", "whole", "b/whole"] {
+            assert_eq!(ends(name), Ok(file), "{name}");
+            assert_eq!(ends(&format!("{name}/")), Err(Errno::ENOTDIR), "{name}/");
+        }
+        assert_eq!(ends("chain"), Err(Errno::ENOENT));
+        assert_eq!(ends("file-slash"), Err(Errno::ENOTDIR));
+        for name in ["dir", "dir/", "dir-again", "dot"] {
+            assert_eq!(ends(name), Ok(b.ino), "{name}");
+        }
+        assert_eq!(ends("dot-dot"), Ok(a.ino));
+        assert_eq!(ends("root"), Ok(root));
+        assert_eq!(ends("root/"), Ok(root));
+        assert_eq!(ends("broken"), Err(Errno::ENOENT));
+        assert_ne!(world.lstat("/a/file").unwrap().ino, file);
+        assert_eq!(world.lstat("/a/dir/").unwrap().ino, b.ino);
+    }
+}
+
+#[test]
 fn nofollow_stops_only_at_the_end_of_the_whole_path() {
     let world = tree();
     world.symlink("a/b", "/to-dir").unwrap();

@@ -12,7 +12,7 @@ pub(crate) const ROOT: u32 = 2;
 pub(crate) const GOOD_OLD_SIZE: usize = 128;
 /// Bytes of `i_block`, which holds the extent root, the block map, a fast
 /// symlink's target or the start of inline data.
-pub(crate) const BLOCK_LEN: usize = 60;
+pub const BLOCK_LEN: usize = 60;
 pub(crate) const BLOCK_AT: usize = 0x28;
 pub(crate) const CHECKSUM_LO_AT: usize = 0x7C;
 pub(crate) const CHECKSUM_HI_AT: usize = 0x82;

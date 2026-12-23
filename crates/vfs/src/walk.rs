@@ -28,16 +28,6 @@ pub(crate) enum Last {
     Here,
 }
 
-impl Last {
-    fn as_component(&self) -> &[u8] {
-        match self {
-            Last::Name(name) => name,
-            Last::Dot | Last::Root | Last::Here => b".",
-            Last::DotDot => b"..",
-        }
-    }
-}
-
 /// A resolved parent directory and the last component under it.
 pub(crate) struct Parent {
     pub(crate) dir: Path,
@@ -66,20 +56,27 @@ impl Start<'_> {
 
     /// Goes along `rest` from here, as far as the table of names knows the
     /// way. Threads that walk from the directory they share do not count a
-    /// reference to it each, as long as that gets them anywhere.
-    fn set_out<'p>(self, rest: Rest<'p>, walk: &Walk, goal: Goal) -> Result<(Path, Rest<'p>)> {
+    /// reference to it each, as long as that gets them anywhere. Also returns
+    /// whether it got as far as the table knows.
+    fn set_out<'p>(
+        self,
+        rest: Rest<'p>,
+        walk: &Walk,
+        goal: Goal,
+    ) -> Result<(Path, Rest<'p>, bool)> {
         let cred = walk.cred;
         let go = |start: &Path| {
             // Nothing here waits: the context is locked.
             let owners = start.mount.owners().is_some();
-            let (reached, left) = match names::is_known_to_let(&**start.inode(), cred, owners) {
+            let may_run = names::is_known_to_let(&**start.inode(), cred, owners);
+            let (reached, left) = match may_run {
                 true => names::run(start, rest, cred, owners, goal)?,
                 false => (Reached::Here, rest),
             };
             let dentry = match reached {
                 Reached::Here => start.dentry.clone(),
                 Reached::Child(dentry) => dentry,
-                Reached::Mounted(mount) => return Ok((mount.root_path(), left, true)),
+                Reached::Mounted(mount) => return Ok((mount.root_path(), left, true, false)),
             };
             Ok((
                 Path {
@@ -88,12 +85,13 @@ impl Start<'_> {
                 },
                 left,
                 false,
+                may_run,
             ))
         };
-        let (path, left, crossed) = match self {
+        let (path, left, crossed, has_run) = match self {
             Start::Root(fs) => fs.look(|places| go(&places.root))?,
             Start::Cwd(fs) => fs.look(|places| go(&places.cwd))?,
-            Start::At(path) => return Ok((path, rest)),
+            Start::At(path) => return Ok((path, rest, false)),
         };
         // Resolving a stack of mounts can drop the last hold on one.
         // Do it outside the context lock.
@@ -102,7 +100,7 @@ impl Start<'_> {
         } else {
             path
         };
-        Ok((path, left))
+        Ok((path, left, has_run))
     }
 }
 
@@ -110,6 +108,16 @@ impl Start<'_> {
 enum End {
     At(Path),
     Before(Parent),
+}
+
+impl End {
+    /// `ENOTDIR` if it `wants_dir` and `path` is none.
+    fn file(path: Path, wants_dir: bool) -> Result<End> {
+        match wants_dir && !path.is_dir() {
+            true => Err(Errno::ENOTDIR),
+            false => Ok(End::At(path)),
+        }
+    }
 }
 
 /// What a symlink leads to.
@@ -229,7 +237,7 @@ impl<'a> Walk<'a> {
         let goal = if follow { Goal::Follow } else { Goal::NoFollow };
         match self.go(start, path, goal)? {
             End::At(path) => Ok(path),
-            End::Before(parent) => self.finish(parent, follow, Role::Target),
+            End::Before(_) => unreachable!("the walk takes the last component too"),
         }
     }
 
@@ -241,85 +249,95 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// Goes along `path` from `start` to its last component, or to the file
-    /// it names if the table of names knows that and `goal` does not ask
-    /// for what it is in.
+    /// Goes along `path` from `start` to the file it names, or to its last
+    /// component if that is the `goal`.
     ///
-    /// A symlink on the way sends the walk along its target first, and then
-    /// on along `path`. The targets it is along wait on the heap, as on
-    /// Linux's stack of links, not each in a frame of a call of its own: the
-    /// walk takes as much of the kernel stack through all the links it may
-    /// follow as through none.
+    /// A symlink sends the walk along its target first, and then on along
+    /// what is left of `path`, if anything. The targets it is along wait on
+    /// the heap, as on Linux's stack of links, not each in a frame of a call
+    /// of its own: the walk takes as much of the kernel stack through all the
+    /// links it may follow as through none.
     fn go(&mut self, start: Start<'a>, path: &[u8], goal: Goal) -> Result<End> {
-        let trailing_slash = path.ends_with(b"/");
-        let (mut dir, mut at) = self.set_out(start, path, goal)?;
-        // The targets of the links on the way that the walk has not come to
-        // the end of, the innermost last.
-        let mut detours: Vec<Detour> = Vec::new();
+        // The path, or the target of its last link, ended in `/`.
+        let mut wants_dir = path.ends_with(b"/");
+        let (mut dir, mut at, mut has_run) = self.set_out(start, path, goal)?;
+        // The target the walk is along, and those that led to it and that it
+        // has not come to the end of, the innermost last.
+        let mut detour: Option<Detour> = None;
+        let mut outer: Vec<Detour> = Vec::new();
         let last = loop {
-            let outermost = detours.is_empty();
-            let (text, gone) = match detours.last_mut() {
-                Some(Detour { target, at }) => (&target[..], at),
-                None => (path, &mut at),
-            };
             // The end of a detour is still on the way to the wanted file.
-            let here = if outermost { goal } else { Goal::Follow };
-            let rest = self.run(&mut dir, Rest::new(&text[*gone..]), here)?;
+            let (text, gone, here) = match &mut detour {
+                Some(Detour { target, at }) => (&target[..], at, Goal::Follow),
+                None => (path, &mut at, goal),
+            };
+            let mut rest = Rest::new(&text[*gone..]);
+            if !core::mem::take(&mut has_run) {
+                rest = self.run(&mut dir, rest, here)?;
+            }
             let Some((name, after)) = rest.split() else {
-                if detours.pop().is_some() {
+                if detour.is_some() {
+                    detour = outer.pop();
                     continue;
                 }
                 if goal == Goal::Parent {
                     break Last::Root;
                 }
-                return Ok(End::At(dir));
+                return End::file(dir, wants_dir);
             };
-            if outermost && after.is_empty() {
+            if name.len() > NAME_MAX {
+                return Err(Errno::ENAMETOOLONG);
+            }
+            if here == Goal::Parent && after.is_empty() {
                 break match name {
                     b"." => Last::Dot,
                     b".." => Last::DotDot,
-                    name if name.len() > NAME_MAX => return Err(Errno::ENAMETOOLONG),
                     name => Last::Name(name.to_vec()),
                 };
             }
             *gone = text.len() - after.len();
-            let is_end_of_target = after.is_empty();
-            if name.len() > NAME_MAX {
-                return Err(Errno::ENAMETOOLONG);
-            }
             let child = self.step(&dir, name)?;
             // After the last name of a target the walk goes on along what
             // led to the link.
-            if is_end_of_target {
-                detours.pop();
+            if after.is_empty() {
+                detour = outer.pop();
             }
-            if child.file_type() != FileType::Symlink {
+            let is_last = detour.is_none() && at == path.len();
+            let follows = !is_last || goal == Goal::Follow || wants_dir;
+            if child.file_type() != FileType::Symlink || !follows {
+                if is_last {
+                    return End::file(child, wants_dir);
+                }
                 if !child.is_dir() {
                     return Err(Errno::ENOTDIR);
                 }
                 dir = child;
                 continue;
             }
-            match self.link(&dir, &child, Role::Way)? {
+            let role = if is_last { Role::Target } else { Role::Way };
+            match self.link(&dir, &child, role)? {
+                Link::Magic(target) if is_last => return End::file(target, wants_dir),
                 Link::Magic(target) if !target.is_dir() => return Err(Errno::ENOTDIR),
                 Link::Magic(target) => dir = target,
                 Link::Text(target) => {
-                    let (from, gone) = self.set_out(Start::At(dir), &target, Goal::Follow)?;
-                    dir = from;
-                    detours.push(Detour { target, at: gone });
+                    wants_dir |= is_last && target.ends_with(b"/");
+                    let at;
+                    (dir, at, has_run) = self.set_out(Start::At(dir), &target, Goal::Follow)?;
+                    outer.extend(detour.replace(Detour { target, at }));
                 }
             }
         };
         Ok(End::Before(Parent {
             dir,
             last,
-            trailing_slash,
+            trailing_slash: wants_dir,
         }))
     }
 
     /// Where a walk along `text` from `start` begins, which may be the root,
-    /// and how far along `text` the table of names takes it from there.
-    fn set_out(&self, start: Start<'a>, text: &[u8], goal: Goal) -> Result<(Path, usize)> {
+    /// and how far along `text` the table of names takes it from there. Also
+    /// whether the table knows no more of it.
+    fn set_out(&self, start: Start<'a>, text: &[u8], goal: Goal) -> Result<(Path, usize, bool)> {
         if text.len() >= PATH_MAX {
             return Err(Errno::ENAMETOOLONG);
         }
@@ -331,9 +349,9 @@ impl<'a> Walk<'a> {
         } else {
             start
         };
-        let (dir, rest) = start.set_out(Rest::new(text), self, goal)?;
+        let (dir, rest, has_run) = start.set_out(Rest::new(text), self, goal)?;
         dir.check_lookup()?;
-        Ok((dir, text.len() - rest.len()))
+        Ok((dir, text.len() - rest.len(), has_run))
     }
 
     /// Takes `dir` as far along `rest` as the table of names knows the way,
@@ -362,31 +380,6 @@ impl<'a> Walk<'a> {
         match names::may_search(&**dir.inode(), self.cred, owners) {
             true => Ok(()),
             false => dir.access(self.cred, Access::EXEC),
-        }
-    }
-
-    /// Steps to the last component of `parent`, following symlinks as
-    /// [`Walk::resolve`] does.
-    fn finish(&mut self, mut parent: Parent, follow: bool, role: Role) -> Result<Path> {
-        loop {
-            if parent.last == Last::Here {
-                if parent.trailing_slash && !parent.dir.is_dir() {
-                    return Err(Errno::ENOTDIR);
-                }
-                return Ok(parent.dir);
-            }
-            let child = self.step(&parent.dir, parent.last.as_component())?;
-            let file_type = child.file_type();
-            if file_type == FileType::Symlink && (follow || parent.trailing_slash) {
-                let trailing_slash = parent.trailing_slash;
-                parent = self.follow(&parent.dir, &child, role)?;
-                parent.trailing_slash |= trailing_slash;
-                continue;
-            }
-            if parent.trailing_slash && file_type != FileType::Directory {
-                return Err(Errno::ENOTDIR);
-            }
-            return Ok(child);
         }
     }
 
