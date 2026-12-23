@@ -37,6 +37,10 @@ const RD_PREFIX: u16 = 11;
 const RD_RELAY_PREFIX: u16 = 12;
 const RD_PREFIX_LEN: u16 = 13;
 const RD_RELAY_PREFIX_LEN: u16 = 14;
+const ENCAP_TYPE: u16 = 15;
+const ENCAP_FLAGS: u16 = 16;
+const ENCAP_SPORT: u16 = 17;
+const ENCAP_DPORT: u16 = 18;
 
 /// The attributes of tunnels with a header of GRE.
 mod gre {
@@ -46,6 +50,8 @@ mod gre {
     pub const OKEY: u16 = 5;
     pub const LOCAL: u16 = 6;
     pub const REMOTE: u16 = 7;
+    pub const ENCAP_TYPE: u16 = 14;
+    pub const ENCAP_DPORT: u16 = 17;
     /// The protocol number.
     pub const PROTOCOL: u8 = 47;
     /// A checksum, a key and a sequence number.
@@ -94,6 +100,7 @@ const EINVAL: i32 = 22;
 const EHOSTUNREACH: i32 = 113;
 
 const IPIP: u8 = 4;
+const UDP: u8 = 17;
 const IPV6: u8 = 41;
 const SOON: Duration = Duration::from_secs(3);
 
@@ -1262,6 +1269,155 @@ fn ports() {
     must(bind(FOU_PORT), "a socket on it");
 }
 
+/// Tunnels whose packets go in datagrams of UDP.
+fn in_udp() {
+    let path = Path::new();
+    path.add_v6();
+    let Path {
+        left,
+        router,
+        right,
+    } = &path;
+    let open = [left, right].map(Ports::of);
+    let port = |protocol: u8| FOU_PORT + u16::from(protocol);
+    for ports in &open {
+        for protocol in [IPIP, IPV6, gre::PROTOCOL] {
+            expect(ports.open(port(protocol), protocol, &[]), 0, "a port");
+        }
+        let of_v6 = ports.open(port(IPIP), IPIP, &[(fou::AF, &[10])]);
+        expect(of_v6, 0, "the port of IPv6");
+    }
+    let to = |protocol| port(protocol).to_be_bytes();
+    let direct = 1u16.to_ne_bytes();
+    let of_v4: [IpAddr; 2] = [LEFT.into(), RIGHT.into()];
+    let of_v6: [IpAddr; 2] = [LEFT_V6.into(), RIGHT_V6.into()];
+    let summed = 1u16.to_ne_bytes();
+    let (four, six, behind) = (to(IPIP), to(IPV6), to(gre::PROTOCOL));
+    type Settings<'a> = Vec<(u16, &'a [u8])>;
+    let kinds: [(&str, _, Settings, u32, [&str; 2]); 4] = [
+        (
+            "ipip",
+            of_v4,
+            vec![(ENCAP_TYPE, &direct), (ENCAP_DPORT, &four)],
+            1500 - 28,
+            ["10.9.0.1", "10.9.0.2"],
+        ),
+        (
+            "sit",
+            of_v4,
+            vec![
+                (ENCAP_TYPE, &direct),
+                (ENCAP_DPORT, &six),
+                (ENCAP_FLAGS, &summed),
+                (ENCAP_SPORT, &six),
+            ],
+            1500 - 28,
+            ["fd09::1", "fd09::2"],
+        ),
+        (
+            "gre",
+            of_v4,
+            vec![(gre::ENCAP_TYPE, &direct), (gre::ENCAP_DPORT, &behind)],
+            1500 - 32,
+            ["10.8.0.1", "10.8.0.2"],
+        ),
+        (
+            "ip6tnl",
+            of_v6,
+            vec![(ENCAP_TYPE, &direct), (ENCAP_DPORT, &four)],
+            1500 - 48 - 8,
+            ["10.7.0.1", "10.7.0.2"],
+        ),
+    ];
+    for (kind, [from, there], settings, mtu, inner) in &kinds {
+        for (at, machine, local, remote) in [(0, left, from, there), (1, right, there, from)] {
+            let limit: (u16, &[u8]) = (ENCAP_LIMIT, &[4]);
+            let mut settings = settings.clone();
+            settings.extend((*kind == "ip6tnl").then_some(limit));
+            let made = try_kind(machine, (*kind, *kind), *local, *remote, &settings);
+            expect(made, 0, kind);
+            expect(mtu_of(machine, kind), *mtu, "its MTU");
+            machine.raise(kind);
+            let length = if inner[at].contains(':') { 64 } else { 24 };
+            machine.address(kind, &format!("{}/{length}", inner[at]));
+        }
+        expect(path.passes_to(*inner), true, kind);
+        left.streams(right, inner[1], 3 << 20);
+        right.streams(left, inner[0], 3 << 20);
+    }
+    let unknown = try_kind(
+        left,
+        ("ipip", "u"),
+        RIGHT,
+        LEFT,
+        &[(ENCAP_TYPE, &9u16.to_ne_bytes())],
+    );
+    expect(unknown, -EINVAL, "another header");
+
+    // What is not said again stays.
+    expect(set(left, "sit", ENCAP_FLAGS), summed.to_vec(), "a checksum");
+    let ends = ends("ipip", LEFT, RIGHT);
+    let data = ends.each_ref().map(|(kind, end)| (*kind, &end[..]));
+    let info = nest(&[(INFO_KIND, b"ipip"), (INFO_DATA, &nest(&data))]);
+    let changed = left.change("ipip", &[(IFLA_LINKINFO, &info)]);
+    expect(changed, 0, "settings");
+    expect(set(left, "ipip", ENCAP_DPORT), four.to_vec(), "the port");
+
+    // All packets of a connection come from one port, and have no checksum
+    // unless that was asked for.
+    let wire = path.watch();
+    let seen = |socket: &UdpSocket, to: &str, what: &str| {
+        must(socket.send_to(what.as_bytes(), (to, 9)), "send");
+        let ours = |bytes: &[u8]| bytes.ends_with(what.as_bytes());
+        let seen = packet::receive(&wire, WAIT_MS, ours);
+        let (bytes, _) = seen.unwrap_or_else(|| fail(format!("{what}: nothing passes")));
+        expect(bytes[9], UDP, "its protocol");
+        let length = u16::from_be_bytes([bytes[24], bytes[25]]);
+        expect(usize::from(length), bytes.len() - 20, "the length");
+        bytes[12..].to_vec()
+    };
+    let socket = |address: &str| must(left.on(|| UdpSocket::bind((address, 0))), "a socket");
+    let four_socket = socket("10.9.0.1");
+    let first = seen(&four_socket, "10.9.0.2", "one");
+    expect(first[10..12].to_vec(), four.to_vec(), "the port it goes to");
+    expect(first[14..16].to_vec(), vec![0, 0], "no checksum");
+    expect(first[16], 0x45, "the packet inside");
+    let second = seen(&four_socket, "10.9.0.2", "another");
+    expect(second[8..10].to_vec(), first[8..10].to_vec(), "its port");
+    let summed = seen(&socket("fd09::1"), "fd09::2", "summed");
+    expect(
+        summed[8..10].to_vec(),
+        six.to_vec(),
+        "the port that was set",
+    );
+    // The other end took packets with it, so it is right once the card of the
+    // sender is done with it.
+    expect(summed[14..16] != [0, 0], true, "a checksum");
+
+    // Nonsense for a port, and packets for no tunnel, whose sender hears.
+    let stranger = must(right.on(|| UdpSocket::bind((RIGHT, 0))), "a socket");
+    for bad in [&[][..], &[0x45], &[0x45; 30], &[0x60; 50], &[0xb0; 6]] {
+        for protocol in [IPIP, IPV6, gre::PROTOCOL] {
+            must(stranger.send_to(bad, (LEFT, port(protocol))), "send");
+        }
+    }
+    let lost = must(router.on(|| UdpSocket::bind((NOBODY, 0))), "a socket");
+    must(lost.connect((LEFT, port(IPIP))), "connect");
+    let whole = datagram((INNER_RIGHT, 7), (INNER_LEFT, 7), b"lost");
+    eventually("nobody there", || {
+        lost.send(&whole)
+            .is_err_and(|error| error.kind() == ErrorKind::ConnectionRefused)
+    });
+
+    // Errors about the outer packets are for the tunnel.
+    router.mtu("right", 1300);
+    right.mtu("up", 1300);
+    for (_, _, _, _, inner) in &kinds[..2] {
+        left.streams(right, inner[1], 1 << 20);
+        right.streams(left, inner[0], 1 << 20);
+    }
+}
+
 fn main() {
     at_once(&[
         ("settings", settings),
@@ -1280,5 +1436,6 @@ fn main() {
         ("gre_over_v6", gre_over_v6),
         ("calls", calls),
         ("ports", ports),
+        ("in_udp", in_udp),
     ]);
 }

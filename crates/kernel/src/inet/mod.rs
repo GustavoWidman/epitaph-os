@@ -1058,6 +1058,8 @@ pub enum Sent {
     Starts,
     /// Where the ports for connections to a peer start.
     Ports,
+    /// The port that a tunnel sends the packets of a connection from.
+    Tunnel,
 }
 
 /// A keyed hash of a connection's addresses that others may see: it tells them

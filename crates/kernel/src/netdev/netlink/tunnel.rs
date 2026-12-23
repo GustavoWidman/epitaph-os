@@ -13,7 +13,7 @@ use super::request::{refuse, Result};
 use crate::{
     inet::Family,
     netdev::{
-        tunnel::{ip6_flags, Flavor, Gre, Settings, Tunnel},
+        tunnel::{ip6_flags, Flavor, Gre, Settings, Tunnel, Udp},
         Interface,
     },
 };
@@ -38,7 +38,7 @@ struct Numbers {
     flags: u16,
     mark: u16,
     external: u16,
-    /// The type of a header of UDP, its ports, and flags.
+    /// The type of the header of UDP, its ports, and flags.
     encapsulation: [u16; 4],
 }
 
@@ -113,9 +113,6 @@ pub(super) fn settings(
     if flavor == Flavor::Sit && data.u16(ip::FLAGS)?.unwrap_or(0) & ISATAP != 0 {
         return refuse(Errno::EOPNOTSUPP, "ISATAP is not supported");
     }
-    if data.u16(at.encapsulation[0])?.is_some_and(|kind| kind != 0) {
-        return refuse(Errno::EOPNOTSUPP, "Tunnels in UDP are not supported");
-    }
     let any = if v6 { Family::V6 } else { Family::V4 }.any();
     let remote = data.ip(at.remote, v6)?;
     let mut protocol = 0;
@@ -156,7 +153,36 @@ pub(super) fn settings(
         },
         flags,
         gre: headers,
+        udp: udp(data, at, held)?,
     })
+}
+
+/// The header of UDP that `data` asks for: what it does not say is zero, or as
+/// `held` has it if it says nothing at all.
+fn udp(data: &Attributes, at: &Numbers, held: Option<&Settings>) -> Result<Udp> {
+    let [kind, source, destination, flags] = at.encapsulation;
+    if at
+        .encapsulation
+        .iter()
+        .all(|&kind| data.get(kind).is_none())
+    {
+        return Ok(held.map_or_else(Udp::default, |held| held.udp));
+    }
+    let port = |kind| {
+        data.array(kind)
+            .map(|port| port.map_or(0, u16::from_be_bytes))
+    };
+    let udp = Udp {
+        kind: data.u16(kind)?.unwrap_or(0),
+        source: port(source)?,
+        destination: port(destination)?,
+        flags: data.u16(flags)?.unwrap_or(0),
+    };
+    match udp.kind {
+        0 | Udp::DIRECT => Ok(udp),
+        Udp::GUE => refuse(Errno::EOPNOTSUPP, "GUE is not supported"),
+        _ => Err(Errno::EINVAL.into()),
+    }
 }
 
 /// The protocol that a tunnel of `flavor` without GRE is to carry.
@@ -376,7 +402,9 @@ pub(super) fn describe(out: &mut AttributeWriter, tunnel: &Tunnel) {
         out.u16(ip::RD_PREFIX_LEN, prefix_len);
         out.u16(ip::RD_RELAY_PREFIX_LEN, relay_len);
     }
-    for kind in at.encapsulation {
-        out.u16(kind, 0);
-    }
+    let [kind, source, destination, flags] = at.encapsulation;
+    out.u16(kind, settings.udp.kind);
+    out.bytes(source, &settings.udp.source.to_be_bytes());
+    out.bytes(destination, &settings.udp.destination.to_be_bytes());
+    out.u16(flags, settings.udp.flags);
 }
