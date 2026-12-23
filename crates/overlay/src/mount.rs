@@ -662,6 +662,7 @@ fn root_of(shared: &Arc<Shared>) -> Arc<Node> {
             marked,
             indexed: None,
             gone: false,
+            covered: false,
         },
     )
 }

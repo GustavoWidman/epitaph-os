@@ -302,6 +302,7 @@ pub fn search(shared: &Shared, dir: &Body, name: &[u8]) -> Result<Option<Body>> 
         marked: search.marked,
         indexed,
         gone: false,
+        covered: false,
     }))
 }
 

@@ -16,7 +16,7 @@ use crate::namespaces::{inside, umount};
 use crate::raw::{
     at, call, text, Sys, CWD, EEXIST, EISDIR, ENODATA, ENOENT, ENOTDIR, ENOTEMPTY, EXDEV,
 };
-use crate::watches::{shown, Inotify, IN_ALL_EVENTS};
+use crate::watches::{shown, Inotify, IN_ALL_EVENTS, IN_DELETE_SELF};
 
 const RENAME_NOREPLACE: u64 = 1;
 const RENAME_EXCHANGE: u64 = 2;
@@ -610,6 +610,35 @@ dir: CLOSE_WRITE new";
     layers.unmount();
 }
 
+/// A watch ends with the name of its file, also if the file stays in a lower
+/// layer, where it has a link still. Each name of one with two is a file of
+/// its own.
+fn watched_below(layers: &Layers) {
+    layers.put("low1/one", "low");
+    layers.put("low1/two", "low");
+    must(
+        fs::hard_link(layers.at("low1/two"), layers.at("low1/other")),
+        "a link",
+    );
+    layers.mount("");
+    let merged = |name: &str| layers.at(&format!("merged/{name}"));
+    let inotify = Inotify::open();
+    let [one, two] = ["one", "two"].map(|name| inotify.add(&merged(name), IN_DELETE_SELF));
+    let open = must(File::open(merged("one")), "opening");
+    must(fs::remove_file(merged("one")), "unlink");
+    must(fs::remove_file(merged("two")), "unlink one of two names");
+    expect(must(open.metadata(), "fstat").nlink(), 1, "the links");
+    let names = [(one, "one"), (two, "two")];
+    let events = shown(&inotify.events(), &names);
+    let want = "two: DELETE_SELF\ntwo: IGNORED";
+    expect(&*events, want, "while the other is open");
+    drop(open);
+    let events = shown(&inotify.events(), &names);
+    expect(&*events, "one: DELETE_SELF\none: IGNORED", "the events");
+    drop(inotify);
+    layers.unmount();
+}
+
 /// What has no data has a place in the upper layer as well.
 fn other_kinds(layers: &Layers) {
     must(symlink("to", layers.at("low1/link")), "a link");
@@ -706,7 +735,7 @@ pub fn check(base: &str) {
         std::process::exit(42);
     }
     type Check = (&'static str, fn(&Layers));
-    let checks: [Check; 17] = [
+    let checks: [Check; 18] = [
         ("merged", merged),
         ("copied_up", copied_up),
         ("sparse", sparse),
@@ -720,6 +749,7 @@ pub fn check(base: &str) {
         ("executed", executed),
         ("locked", locked),
         ("watched", watched),
+        ("watched_below", watched_below),
         ("other_kinds", other_kinds),
         ("numbered", numbered),
         ("access_lists", access_lists),

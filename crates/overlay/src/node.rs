@@ -76,6 +76,10 @@ pub struct Body {
     pub indexed: Option<u32>,
     /// The directory was removed.
     pub gone: bool,
+    /// The name of a file of a lower layer is covered. The file keeps its
+    /// links, which `stat` goes on to show. Each name of one with several is a
+    /// file of its own here.
+    pub covered: bool,
 }
 
 impl Body {
@@ -93,6 +97,7 @@ impl Body {
             marked: false,
             indexed: None,
             gone: false,
+            covered: false,
         }
     }
 
@@ -582,6 +587,10 @@ impl Inode for Node {
 
     fn tag(&self) -> Option<&Tag> {
         Some(&self.tag)
+    }
+
+    fn is_removed(&self) -> bool {
+        self.body().covered || self.metadata().nlink == 0
     }
 
     fn known(&self) -> Option<&Known> {

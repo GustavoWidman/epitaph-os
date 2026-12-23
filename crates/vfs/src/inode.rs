@@ -808,8 +808,9 @@ pub trait Inode: Any + Send + Sync {
         true
     }
 
-    /// Whether the directory was removed, so that it takes no names any more.
-    /// A filesystem whose count of links means something else knows better.
+    /// Whether the directory was removed, so that it takes no names any more,
+    /// or the last name of the file. A filesystem whose count of links means
+    /// something else knows better.
     fn is_removed(&self) -> bool {
         self.metadata().nlink == 0
     }
