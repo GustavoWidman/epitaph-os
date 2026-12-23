@@ -1596,6 +1596,7 @@ checksum = "6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c"
 dependencies = [
  "cpufeatures",
  "universal-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -2581,6 +2582,7 @@ version = "0.0.0"
 dependencies = [
  "chacha20poly1305",
  "net",
+ "poly1305",
  "random",
  "spin",
  "subtle",

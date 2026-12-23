@@ -45,8 +45,9 @@ pub use secret::Secret;
 /// A Curve25519 point: who a peer is.
 pub type PublicKey = [u8; 32];
 
-// A kernel must not touch the vector registers of the program it
+// A kernel must not change the vector registers of the program it
 // interrupts, which these crates otherwise use wherever the CPU has them.
+// `random::chacha` puts back what was there.
 #[cfg(all(
     target_os = "none",
     not(all(
