@@ -2250,8 +2250,8 @@ impl TcpSocket {
         })
     }
 
-    /// The local and remote addresses of a connected socket.
-    fn connection_addresses(&self) -> Option<(SocketAddr, SocketAddr)> {
+    /// The local and remote addresses of a connection, also after its end.
+    pub fn connection_addresses(&self) -> Option<(SocketAddr, SocketAddr)> {
         match &self.state.lock().phase {
             Phase::Connected(connection) => Some((connection.local(), connection.remote())),
             _ => None,

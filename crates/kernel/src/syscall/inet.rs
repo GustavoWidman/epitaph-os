@@ -770,15 +770,9 @@ pub fn accept(
         return Err(Errno::EOPNOTSUPP);
     };
     let child = socket.accept(file.nonblocking())?;
-    // A connection reset while it waited has no peer left to name.
-    let peer = match child.peer_address() {
-        Ok(peer) => peer,
-        Err(_) if address != 0 => {
-            child.release();
-            return Err(Errno::ECONNABORTED);
-        }
-        Err(_) => SocketAddr::new(socket.family.any(), 0),
-    };
+    // Also of a connection that was reset while it waited, which only the
+    // program's next call on it tells.
+    let (_, peer) = child.connection_addresses().ok_or(Errno::ECONNABORTED)?;
     let family = socket.family;
     let peer = inet::scoped(peer, child.options().common.device);
     let child = open(child, nonblocking)?;
