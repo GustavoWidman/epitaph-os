@@ -138,15 +138,24 @@ fn timers_have_none() {
 }
 
 /// A thread with much slack wakes with one that has none.
+///
+/// A CPU looks at its sleepers in the order of the latest end of each, and
+/// stops at the first that is not due. A third one, whose end lies between
+/// that of the neighbour and the latest of the thread with slack, thus keeps
+/// that one asleep until its own end. The next round begins there, and one
+/// that sleeps for a second at a time is then not back before the round is
+/// over, as long as the slack is well below a second. So one round of several
+/// is enough.
 fn wakes_with_others() {
-    let slack = Duration::from_secs(1);
+    const ROUNDS: usize = 6;
+    let slack = Duration::from_millis(300);
     let cpu = usable()[0];
     let start = Barrier::new(2);
     let least = thread::scope(|scope| {
         scope.spawn(|| {
             pin(cpu);
             set_slack(Duration::from_nanos(1));
-            for _ in 0..3 {
+            for _ in 0..ROUNDS {
                 start.wait();
                 thread::sleep(Duration::from_millis(30));
             }
@@ -155,7 +164,7 @@ fn wakes_with_others() {
             pin(cpu);
             set_slack(slack);
             let time = Duration::from_millis(10);
-            excess(3, time, || {
+            excess(ROUNDS, time, || {
                 start.wait();
                 thread::sleep(time);
             })[0]
