@@ -619,7 +619,8 @@ const PAIRS: [[&str; 2]; 7] = [
 /// Measurements that judge nothing and take long, and boots that need the
 /// monitor to drive a local console. Run these only when a filter names
 /// them.
-const OPT_IN: [&str; 14] = [
+const OPT_IN: [&str; 15] = [
+    "bench_group_stream",
     "bench_ip_programs",
     "bench_proxy",
     "screen_panic",
