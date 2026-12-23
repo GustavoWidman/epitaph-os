@@ -190,6 +190,28 @@ fn priorities(machine: &Machine, family: i32) -> Vec<u32> {
         .collect()
 }
 
+/// A gateway may be an address of this machine, also for a second route to
+/// a subnet that holds it: the first one, which has a gateway of its own, is
+/// no way to it.
+fn own_gateway() {
+    let machine = Machine::new();
+    expect(machine.add("dummy", "own", &[], &[]), 0, "a dummy");
+    machine.raise("own");
+    machine.address("own", "10.7.0.2/32");
+    let oif = machine.index("own").to_ne_bytes();
+    for table in [u32::from(RT_TABLE_MAIN), TABLE, TABLE + 1] {
+        let more = [(RTA_OIF, &oif[..]), (RTA_TABLE, &table.to_ne_bytes())];
+        let added = machine.try_route(RTN_UNICAST, "10.7.0.0/24", "10.7.0.2", &more);
+        expect(
+            added,
+            0,
+            &format!("a route by an own address in table {table}"),
+        );
+    }
+    let added = machine.try_route(RTN_UNICAST, "10.8.0.0/24", "10.7.0.9", &[]);
+    expect(added, -ENETUNREACH, "a gateway behind a gateway");
+}
+
 /// Each thing a rule can select by, with a packet it takes and one it
 /// leaves.
 fn rules() {
@@ -1196,6 +1218,7 @@ fn main() {
     actions();
     routes();
     gateways();
+    own_gateway();
     hops();
     hops_of_ipv6();
     requests();
