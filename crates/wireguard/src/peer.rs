@@ -1,7 +1,7 @@
 //! What a peer's packets depend on: the keys in use, the packets that wait
 //! for one, and the timers.
 
-use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 
 use net::Instant;
 
@@ -20,10 +20,11 @@ pub trait Outgoing {
     fn messages(&self) -> u64;
 }
 
-/// A key, and which of the peer's packets came with it.
+/// A key, and which of the peer's packets came with it. The window is large
+/// for a peer to have that nothing comes from.
 struct Session {
     key: Arc<Keypair>,
-    window: Window,
+    window: Box<Window>,
 }
 
 /// The keys in use. A side seals with `current`. It takes what still comes
@@ -47,7 +48,7 @@ impl Sessions {
         let initiator = key.is_initiator();
         let new = Some(Session {
             key,
-            window: Window::new(),
+            window: Box::default(),
         });
         if !initiator {
             // The peer has this key only when the response arrived, which

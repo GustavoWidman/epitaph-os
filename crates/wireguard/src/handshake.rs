@@ -125,12 +125,20 @@ struct Accepted {
     ephemeral: PublicKey,
 }
 
+/// What the static keys of both sides agree on. It is worked out when a
+/// handshake first needs it, so that an interface with very many peers may
+/// change its key without a word to them.
+struct Shared {
+    /// The side it is of.
+    own: PublicKey,
+    secret: Option<Secret<32>>,
+}
+
 /// One side of the handshakes with a peer.
 pub struct Handshake {
     remote: PublicKey,
     preshared: Secret<32>,
-    /// What the static keys of both sides agree on.
-    shared: Option<Secret<32>>,
+    shared: Option<Shared>,
     sent: Option<Sent>,
     accepted: Option<Accepted>,
     /// The highest timestamp that came.
@@ -139,8 +147,8 @@ pub struct Handshake {
 }
 
 impl Handshake {
-    pub fn new(remote: PublicKey, identity: Option<&Identity>) -> Handshake {
-        let mut handshake = Handshake {
+    pub fn new(remote: PublicKey) -> Handshake {
+        Handshake {
             remote,
             preshared: Secret::zero(),
             shared: None,
@@ -148,14 +156,17 @@ impl Handshake {
             accepted: None,
             latest: [0; 12],
             last_accepted: None,
-        };
-        handshake.identify(identity);
-        handshake
+        }
     }
 
-    /// Goes on as `identity`.
-    pub fn identify(&mut self, identity: Option<&Identity>) {
-        self.shared = identity.and_then(|identity| agree(&identity.private, &self.remote));
+    /// What `identity` and the peer agree on, if they can.
+    fn shared(&mut self, identity: &Identity) -> Option<&Secret<32>> {
+        let known = self.shared.take_if(|shared| shared.own == identity.public);
+        let shared = known.unwrap_or_else(|| Shared {
+            own: identity.public,
+            secret: agree(&identity.private, &self.remote),
+        });
+        self.shared.insert(shared).secret.as_ref()
     }
 
     pub fn remote(&self) -> &PublicKey {
@@ -197,7 +208,7 @@ impl Handshake {
         state.mix_ephemeral(&ephemeral);
         let key = state.mix_key(&agree(random, &self.remote)?);
         let sealed = state.seal(&key, &identity.public);
-        let key = state.mix_key(self.shared.as_ref()?);
+        let key = state.mix_key(self.shared(identity)?);
         let timestamp = state.seal(&key, &timestamp(wall));
         self.accepted = None;
         self.sent = Some(Sent {
@@ -214,15 +225,18 @@ impl Handshake {
         })
     }
 
-    /// Takes an initiation that this peer says to have sent, if it did, and
-    /// after all that came before.
-    pub fn accept(&mut self, opened: Opened, now: Instant) -> bool {
+    /// Takes an initiation to `identity` that this peer says to have sent, if
+    /// it did, and after all that came before.
+    pub fn accept(&mut self, identity: &Identity, opened: Opened, now: Instant) -> bool {
         let Opened {
             from,
             mut state,
             message,
         } = opened;
-        let Some(shared) = self.shared.as_ref().filter(|_| from == self.remote) else {
+        if from != self.remote {
+            return false;
+        }
+        let Some(shared) = self.shared(identity) else {
             return false;
         };
         let key = state.mix_key(shared);

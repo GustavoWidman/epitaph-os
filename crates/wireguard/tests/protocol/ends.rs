@@ -125,7 +125,7 @@ impl End {
         let mut peer = Peer::default();
         peer.timers.start();
         End {
-            handshake: Handshake::new(other.public, Some(&identity)),
+            handshake: Handshake::new(other.public),
             signer: Signer::new(&other.public),
             checker: Checker::new(identity.public(), random.secret(), other.now),
             identity,
@@ -262,7 +262,7 @@ impl End {
         let now = self.now;
         let busy = self.load.is_high(self.waiting, now);
         self.checker.renew(|| self.random.secret(), now);
-        let allow = || self.limiter.allow(from.address, now);
+        let allow = || self.limiter.allow(0, from.address, now);
         match self.checker.admit(message, &from, busy, allow) {
             Admission::Take => true,
             Admission::Drop => false,
@@ -279,7 +279,9 @@ impl End {
         let Some(opened) = Opened::new(&self.identity, initiation) else {
             return;
         };
-        if opened.from != *self.handshake.remote() || !self.handshake.accept(opened, self.now) {
+        if opened.from != *self.handshake.remote()
+            || !self.handshake.accept(&self.identity, opened, self.now)
+        {
             return;
         }
         self.endpoint = from;

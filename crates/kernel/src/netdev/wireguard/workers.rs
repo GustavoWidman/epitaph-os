@@ -2,28 +2,26 @@
 //! machine: as many of each kind as there are CPUs. They start with the first
 //! interface.
 //!
-//! None of it happens in an interrupt. What comes there is put into a queue,
-//! which takes no more than so much. Between two packets a worker lets others
-//! run whose turn it is.
+//! None of it happens in an interrupt. What comes there waits with its peer
+//! or its interface, which has one place in the [`Turns`] however much it
+//! has. The threads go round the users and their interfaces, and do one thing
+//! for each: a packet, a handshake, or a step of what has to be done for all
+//! peers. In between they let others run whose turn it is.
 
-use alloc::{collections::VecDeque, sync::Arc};
-use core::time::Duration;
+use alloc::sync::Arc;
+use core::{mem, time::Duration};
 
+use abi::Errno;
 use net::Instant;
-use spin::Once;
-use wireguard::limit::{Limiter, Load, WAITING};
-
-use super::{
-    crypt::{self, Opened, Sealed, ToOpen, ToSeal},
-    handshake::{self, Message},
-    line::Slot,
-    peer::Peer,
-    Wireguard,
+use wireguard::{
+    chain::Chain,
+    limit::{Load, WAITING},
+    turns::{self, Queue, Seat, Turns},
 };
+
+use super::{handshake::Message, peer::Peer, user::User, Wireguard};
 use crate::{
-    inet, log,
-    netdev::Count,
-    percpu,
+    inet, log, percpu,
     sched::{self, WaitQueue},
     sync::{IrqSpinLock, Mutex},
     time,
@@ -34,178 +32,227 @@ use crate::{
 const SWEEP: Duration = Duration::from_secs(1);
 const SWEPT: usize = 1024;
 
-/// What a worker does with a packet.
-pub enum Work {
-    Seal(Arc<Peer>, Arc<Slot<ToSeal, Sealed>>),
-    Open(Arc<Peer>, Arc<Slot<ToOpen, Opened>>),
-    /// Goes on with a line in the place of who had it for long.
-    DrainSealed(Arc<Peer>),
-    DrainOpened(Arc<Peer>),
-}
-
-impl Work {
-    fn run(self) {
-        match self {
-            Work::Seal(peer, slot) => {
-                if let Some(work) = slot.take() {
-                    let messages = work.messages();
-                    let sealed = crypt::seal(work);
-                    if sealed.is_none() {
-                        peer.count(Count::SendError, messages);
-                    }
-                    slot.finish(sealed);
-                    peer.drain_sealed(false);
-                }
-            }
-            Work::Open(peer, slot) => {
-                if let Some(work) = slot.take() {
-                    slot.finish(crypt::open(work));
-                    peer.drain_opened(false);
-                }
-            }
-            Work::DrainSealed(peer) => peer.drain_sealed(true),
-            Work::DrainOpened(peer) => peer.drain_opened(true),
-        }
-    }
-}
-
-/// What takes a thread besides packets, as it may sleep or takes long.
-pub enum Job {
-    Initiate(Arc<Peer>),
-    Wipe(Arc<Peer>),
-    /// The interface came up or went down.
-    Follow(Arc<Wireguard>),
-    /// The interface is gone.
-    End(Arc<Wireguard>),
-}
-
-impl Job {
-    fn run(self) {
-        match self {
-            Job::Initiate(peer) => handshake::initiate(&peer),
-            Job::Wipe(peer) => peer.wipe(),
-            Job::Follow(device) => device.follow_state(),
-            Job::End(device) => device.finish(),
-        }
-    }
-}
-
-struct Crypt {
-    waiting: IrqSpinLock<VecDeque<Work>>,
+/// What one kind of threads has to do. Every packet of every interface takes
+/// the lock, with interrupts masked, so nothing under it allocates or takes
+/// longer the more there are.
+struct Shared<Q> {
+    turns: IrqSpinLock<Turns<Q>>,
     come: WaitQueue,
 }
 
-static CRYPT: Crypt = Crypt {
-    waiting: IrqSpinLock::new(VecDeque::new()),
-    come: WaitQueue::new(),
-};
+impl<Q: Queue> Shared<Q> {
+    const fn new() -> Shared<Q> {
+        Shared {
+            turns: IrqSpinLock::new(Turns::new()),
+            come: WaitQueue::new(),
+        }
+    }
 
-/// Has `work` done. The lines say how much there may be.
-pub fn crypt(work: Work) {
-    CRYPT.waiting.lock().push_back(work);
-    CRYPT.come.wake_one();
+    /// Has `change` put something into the queue at `seat`, for a thread to
+    /// do.
+    fn ask<R>(&self, seat: &Arc<Seat<Q>>, change: impl FnOnce(&mut Q) -> R) -> R {
+        let result = self.look(seat, change);
+        self.come.wake_one();
+        result
+    }
+
+    fn look<R>(&self, seat: &Arc<Seat<Q>>, change: impl FnOnce(&mut Q) -> R) -> R {
+        self.turns.lock().with(seat, change)
+    }
+
+    /// Waits for something to do, until `deadline`.
+    fn next(&self, deadline: Option<time::Instant>) -> Option<Q::Work> {
+        self.come
+            .wait_until_deadline(deadline, || self.turns.lock().next_work())
+    }
 }
 
+/// The peers of an interface that have something to do, each at most once.
+struct Peers(Chain<Peer>);
+
+impl Queue for Peers {
+    type Work = Arc<Peer>;
+
+    fn take(&mut self) -> Option<Arc<Peer>> {
+        self.0.take()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// What there is to do for an interface besides packets, as it may sleep or
+/// takes long.
 struct Asked {
-    /// What this machine wants, which goes first.
-    jobs: VecDeque<Job>,
-    messages: VecDeque<Message>,
+    /// Its peers are to follow what became of it.
+    walk: Option<Arc<Wireguard>>,
+    /// The peers that something is to be done for.
+    peers: Peers,
+    messages: Chain<Message>,
     load: Load,
+    /// Whose turn it is of the three.
+    turn: u8,
 }
 
-struct Shake {
-    asked: IrqSpinLock<Asked>,
-    come: WaitQueue,
-    sources: Mutex<Sources>,
-}
-
-/// The sources of handshakes, while there are too many.
-struct Sources {
-    limiter: Limiter,
-    /// When they were gone through to the end.
-    swept: Option<time::Instant>,
-}
-
-static SHAKE: Shake = Shake {
-    asked: IrqSpinLock::new(Asked {
-        jobs: VecDeque::new(),
-        messages: VecDeque::new(),
-        load: Load::new(),
-    }),
-    come: WaitQueue::new(),
-    sources: Mutex::new(Sources {
-        limiter: Limiter::new(),
-        swept: None,
-    }),
-};
-
-/// Has `job` done.
-pub fn shake(job: Job) {
-    SHAKE.asked.lock().jobs.push_back(job);
-    SHAKE.come.wake_one();
-}
-
-/// Has a message of a handshake looked at, unless there are too many.
-pub fn receive(message: Message) -> bool {
-    {
-        let mut asked = SHAKE.asked.lock();
-        if asked.messages.len() >= WAITING {
-            return false;
+impl Default for Asked {
+    fn default() -> Asked {
+        Asked {
+            walk: None,
+            peers: Peers(Chain::new(|peer| &peer.shake)),
+            messages: Chain::new(|message| &message.link),
+            load: Load::new(),
+            turn: 0,
         }
-        asked.messages.push_back(message);
     }
-    SHAKE.come.wake_one();
-    true
 }
 
-/// Whether there are so many messages that who sends one has to prove its
-/// address.
-pub fn is_busy(now: Instant) -> bool {
-    let mut asked = SHAKE.asked.lock();
-    let waiting = asked.messages.len();
-    asked.load.is_high(waiting, now)
+enum Job {
+    Walk(Arc<Wireguard>),
+    Peer(Arc<Peer>),
+    Message(Arc<Message>),
 }
 
-/// Whether `source` may have one more message looked at.
-pub fn allow(source: core::net::IpAddr, now: Instant) -> bool {
-    SHAKE.sources.lock().limiter.allow(source, now)
+impl Queue for Asked {
+    type Work = Job;
+
+    /// Takes one kind after the other, so that no flood of messages keeps
+    /// this side from what it wants itself.
+    fn take(&mut self) -> Option<Job> {
+        (0..3).find_map(|_| {
+            self.turn = (self.turn + 1) % 3;
+            match self.turn {
+                0 => self.walk.take().map(Job::Walk),
+                1 => self.peers.take().map(Job::Peer),
+                _ => self.messages.take().map(Job::Message),
+            }
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.walk.is_none() && self.peers.is_empty() && self.messages.is_empty()
+    }
 }
 
-/// Forgets the sources that sent nothing for some time, if it is time to.
-/// Returns when it is the next time, if there are any.
+static CRYPT: Shared<Peers> = Shared::new();
+static SHAKE: Shared<Asked> = Shared::new();
+
+/// The turn of a user at both kinds of threads.
+#[derive(Default)]
+pub struct Turn {
+    crypt: Arc<turns::User<Peers>>,
+    shake: Arc<turns::User<Asked>>,
+}
+
+/// The places of an interface there.
+pub struct Seats {
+    crypt: Arc<Seat<Peers>>,
+    shake: Arc<Seat<Asked>>,
+}
+
+impl Seats {
+    /// Those of an interface of the user whose turn is `turn`.
+    pub fn new(turn: &Turn) -> Seats {
+        let peers = Peers(Chain::new(|peer| &peer.crypt));
+        Seats {
+            crypt: Seat::new(&turn.crypt, peers),
+            shake: Seat::new(&turn.shake, Asked::default()),
+        }
+    }
+
+    /// Has something done with the packets of `peer`.
+    pub fn crypt(&self, peer: Arc<Peer>) {
+        CRYPT.ask(&self.crypt, |peers| peers.0.push(peer));
+    }
+
+    /// Has done what `peer` asks for.
+    pub fn shake(&self, peer: Arc<Peer>) {
+        SHAKE.ask(&self.shake, |asked| asked.peers.0.push(peer));
+    }
+
+    /// Has the peers of `device`, whose seats these are, follow what became
+    /// of it.
+    pub fn walk(&self, device: Arc<Wireguard>) {
+        let again = SHAKE.ask(&self.shake, |asked| asked.walk.replace(device));
+        drop(again);
+    }
+
+    /// Has `message` looked at, unless there are too many.
+    pub fn receive(&self, message: Arc<Message>) -> bool {
+        let refused = SHAKE.ask(&self.shake, |asked| {
+            let messages = &mut asked.messages;
+            if messages.len() >= WAITING {
+                return Some(message);
+            }
+            messages.push(message);
+            None
+        });
+        refused.is_none()
+    }
+
+    /// Whether there are so many messages that who sends one has to prove its
+    /// address.
+    pub fn is_busy(&self, now: Instant) -> bool {
+        SHAKE.look(&self.shake, |asked| {
+            asked.load.is_high(asked.messages.len(), now)
+        })
+    }
+}
+
+/// When sources are to be forgotten.
+struct Sweep {
+    /// Not before there are any.
+    due: Option<time::Instant>,
+    /// The user that is next in this round, and whether one before has
+    /// sources left.
+    user: u64,
+    left: bool,
+}
+
+static SOURCES: Mutex<Sweep> = Mutex::new(Sweep {
+    due: None,
+    user: 0,
+    left: false,
+});
+
+/// Whether a message of `source` in the network namespace `network` may be
+/// looked at, though there are many for the interfaces of `user`.
+pub fn allow(user: &User, network: u64, source: core::net::IpAddr, now: Instant) -> bool {
+    let allowed = user.allow(network, source, now);
+    let mut sweep = SOURCES.lock();
+    sweep.due.get_or_insert_with(|| time::now() + SWEEP);
+    allowed
+}
+
+/// Forgets some sources that sent nothing for some time, if it is time to.
+/// Returns when to go on.
 fn sweep() -> Option<time::Instant> {
-    loop {
-        let mut sources = SHAKE.sources.lock();
-        if sources.limiter.is_empty() {
-            return None;
-        }
-        let now = time::now();
-        let due = sources.swept.map(|swept| swept + SWEEP);
-        if let Some(due) = due.filter(|due| now < *due) {
-            return Some(due);
-        }
-        if sources.limiter.sweep(inet::now(), SWEPT) {
-            sources.swept = Some(now);
-        }
-        drop(sources);
-        sched::reschedule_if_needed();
+    let mut sweep = SOURCES.lock();
+    let now = time::now();
+    if sweep.due? > now {
+        return sweep.due;
     }
+    match User::from(sweep.user) {
+        Some(user) => {
+            if let Some(left) = user.forget_sources(inet::now(), SWEPT) {
+                sweep.user = user.id + 1;
+                sweep.left |= left;
+            }
+        }
+        None => {
+            sweep.user = 0;
+            sweep.due = mem::take(&mut sweep.left).then(|| now + SWEEP);
+        }
+    }
+    sweep.due
 }
 
 fn run_shake() -> ! {
-    enum Next {
-        Job(Job),
-        Message(Message),
-    }
     loop {
-        let next = SHAKE.come.wait_until_deadline(sweep(), || {
-            let mut asked = SHAKE.asked.lock();
-            let job = asked.jobs.pop_front().map(Next::Job);
-            job.or_else(|| asked.messages.pop_front().map(Next::Message))
-        });
-        match next {
-            Some(Next::Job(job)) => job.run(),
-            Some(Next::Message(message)) => message.run(),
+        match SHAKE.next(sweep()) {
+            Some(Job::Walk(device)) => device.walk(),
+            Some(Job::Peer(peer)) => peer.run_jobs(),
+            Some(Job::Message(message)) => message.run(),
             None => {}
         }
         sched::reschedule_if_needed();
@@ -214,22 +261,44 @@ fn run_shake() -> ! {
 
 fn run_crypt() -> ! {
     loop {
-        let next = || CRYPT.waiting.lock().pop_front();
-        CRYPT.come.wait_until(next).run();
+        if let Some(peer) = CRYPT.next(None) {
+            peer.work();
+        }
         sched::reschedule_if_needed();
     }
 }
 
-/// Starts the threads, the first time.
-pub fn start() {
-    static STARTED: Once<()> = Once::new();
-    STARTED.call_once(|| {
-        for _ in percpu::online().iter() {
-            let started = sched::spawn("wg-crypt", || run_crypt())
-                .and_then(|_| sched::spawn_large("wg-kex", || run_shake()));
-            if let Err(error) = started {
-                log!(Error, "Epitaph cannot start a WireGuard thread: {error:?}");
-            }
-        }
+/// Starts the threads that are not there yet. With fewer than wanted things
+/// take longer, but with none of a kind they would not happen: `ENOMEM`.
+pub fn start() -> Result<(), Errno> {
+    struct Running {
+        crypt: usize,
+        shake: usize,
+        /// The log says that there are too few.
+        told: bool,
+    }
+    static RUNNING: Mutex<Running> = Mutex::new(Running {
+        crypt: 0,
+        shake: 0,
+        told: false,
     });
+    let mut running = RUNNING.lock();
+    let wanted = percpu::online().iter().count();
+    while running.crypt < wanted && sched::spawn("wg-crypt", || run_crypt()).is_ok() {
+        running.crypt += 1;
+    }
+    while running.shake < wanted && sched::spawn_large("wg-kex", || run_shake()).is_ok() {
+        running.shake += 1;
+    }
+    let fewest = running.crypt.min(running.shake);
+    if fewest < wanted && !mem::replace(&mut running.told, true) {
+        log!(
+            Error,
+            "WireGuard has {fewest} threads of a kind for {wanted} CPUs"
+        );
+    }
+    match fewest {
+        0 => Err(Errno::ENOMEM),
+        _ => Ok(()),
+    }
 }

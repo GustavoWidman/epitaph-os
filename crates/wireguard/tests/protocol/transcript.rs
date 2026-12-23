@@ -75,7 +75,7 @@ fn ephemeral(which: usize) -> Secret<32> {
 
 /// The handshake of one with the other.
 fn handshake(which: usize) -> Handshake {
-    let mut handshake = Handshake::new(hex(PUBLIC[1 - which]), Some(&identity(which)));
+    let mut handshake = Handshake::new(hex(PUBLIC[1 - which]));
     handshake.preshare(Secret::copy(&hex(PRESHARED)));
     handshake
 }
@@ -104,7 +104,7 @@ fn keypairs() -> [Keypair; 2] {
     let initiation = Initiation::read(whole(INITIATION)[..].try_into().unwrap());
     let opened = Opened::new(&identity(1), initiation).unwrap();
     assert_eq!(opened.from, hex::<32>(PUBLIC[0]));
-    assert!(two.accept(opened, NOW));
+    assert!(two.accept(&identity(1), opened, NOW));
     let (response, second) = two.respond(INDEX[1], &ephemeral(1), NOW).unwrap();
     assert_eq!(response.write()[..], without_codes(RESPONSE));
 
@@ -120,6 +120,19 @@ fn the_handshake_is_the_same() {
     let public = [0, 1].map(|which| *identity(which).public());
     assert_eq!(public, PUBLIC.map(hex::<32>));
     keypairs();
+}
+
+/// A side that was someone else before has nothing left of that.
+#[test]
+fn a_new_identity_shakes_hands_as_itself() {
+    let other = Identity::new(&Secret::copy(&[7; 32])).unwrap();
+    let mut one = handshake(0);
+    let initiate = |one: &mut Handshake, identity: &Identity| {
+        let sent = one.initiate(identity, INDEX[0], &ephemeral(0), WALL);
+        sent.unwrap().write()[..].to_vec()
+    };
+    assert_ne!(initiate(&mut one, &other), without_codes(INITIATION));
+    assert_eq!(initiate(&mut one, &identity(0)), without_codes(INITIATION));
 }
 
 #[test]

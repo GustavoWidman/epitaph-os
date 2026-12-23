@@ -151,7 +151,8 @@ pub(super) fn create(
         // Its sockets stay in `net`, wherever the link goes.
         b"wireguard" => {
             let usual = usual(b"wireguard%d", Mac::ZERO, wireguard::MTU);
-            (wireguard::port(net), wanted(body, attributes, usual)?)
+            wireguard::settings::asked()?;
+            (wireguard::port(net)?, wanted(body, attributes, usual)?)
         }
         b"tun" => {
             let why = "tun/tap creation via rtnetlink is not supported.";

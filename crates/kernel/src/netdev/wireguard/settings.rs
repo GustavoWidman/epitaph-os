@@ -1,11 +1,20 @@
-//! What programs set of an interface and read of it. [`Changing`] is the
-//! right to change it, and [`Shown`] what it was at one moment.
+//! What programs set of an interface and read of it. [`Held`] is the right to
+//! do either.
+//!
+//! An interface may have a million peers. What is done for all of them
+//! because it came up, went down or is gone happens in steps, each a turn of
+//! the [`workers`](super::workers), and who holds the settings meanwhile does
+//! not keep them waiting.
 
-use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
-use core::{net::SocketAddr, sync::atomic::Ordering, time::Duration};
+use alloc::{collections::BTreeMap, sync::Arc};
+use core::{
+    net::SocketAddr,
+    sync::atomic::{fence, Ordering},
+};
 
 use abi::Errno;
 use cred::Capability;
+use order::store_first;
 use wireguard::{
     allowed::{Allowed, Prefix},
     cookie::Checker,
@@ -17,10 +26,34 @@ use super::{
     peer::{Endpoint, Peer},
     Wireguard,
 };
-use crate::{inet, random, sched, sync::MutexGuard};
+use crate::{
+    cgroup::memory::{self, Holds, Waited},
+    inet,
+    process::signal,
+    random, sched,
+    sync::MutexGuard,
+};
 
 /// The most peers of an interface, as on Linux.
 const MOST_PEERS: usize = 1 << 20;
+/// How many peers one step does something for, and how many prefixes it takes
+/// from them.
+const STEP: usize = 64;
+const PREFIXES: usize = 256;
+/// After how many changed prefixes packets see them. What they saw before is
+/// let go of at once then, which must not take long.
+const REROUTE: usize = 1024;
+
+/// `ENOMEM` if there is no memory for one more of the things that a program
+/// may have any number of.
+pub fn asked() -> Result<(), Errno> {
+    memory::check()?;
+    match memory::wait_for_some(Holds::Something) {
+        Waited::Enough => Ok(()),
+        Waited::Ends => Err(Errno::EINTR),
+        Waited::Never => Err(Errno::ENOMEM),
+    }
+}
 
 #[derive(Default)]
 pub struct Settings {
@@ -28,12 +61,18 @@ pub struct Settings {
     peers: BTreeMap<u64, Arc<Peer>>,
     allowed: Allowed<Arc<Peer>>,
     next: u64,
-    /// The peers know that the interface is up, and how often it went down
-    /// before.
+    /// The peers were told that the interface is up, and how often it went
+    /// down before.
     up: bool,
     downs: u64,
-    /// The interface is gone.
-    ended: bool,
+    /// How many peers are still to be told of the last change, and the id
+    /// that they begin from. After the last peer comes the first.
+    untold: usize,
+    from: u64,
+    /// How many prefixes changed that packets do not see yet.
+    rerouted: usize,
+    /// How often a program changed something.
+    changes: u32,
 }
 
 impl Settings {
@@ -45,128 +84,190 @@ impl Settings {
     }
 }
 
-/// What an interface was like.
+/// What an interface is like, but for its peers.
 pub struct Shown {
     pub port: u16,
     pub mark: u32,
     pub keys: Option<(Secret<32>, PublicKey)>,
-    pub peers: Vec<ShownPeer>,
 }
 
-pub struct ShownPeer {
-    pub key: PublicKey,
-    pub preshared: Secret<32>,
-    pub endpoint: Option<SocketAddr>,
-    /// How often it gets a sign of life, in seconds, or zero.
-    pub interval: u16,
-    pub last_handshake: Duration,
-    pub received: u64,
-    pub sent: u64,
-    pub allowed: Vec<Prefix>,
-}
-
-/// The settings, while the caller alone changes them. What it did to the
-/// addresses counts for packets when this is dropped.
-pub struct Changing<'a> {
+/// The settings, while the caller alone reads and changes them.
+pub struct Held<'a> {
     device: &'a Wireguard,
     settings: MutexGuard<'a, Settings>,
-    rerouted: bool,
+    // Dropped after the settings are free.
+    _after: After<'a>,
 }
 
-impl Drop for Changing<'_> {
+/// Has done what somebody could not do meanwhile.
+struct After<'a>(&'a Wireguard);
+
+impl Drop for After<'_> {
     fn drop(&mut self) {
-        if self.rerouted {
-            let table = self.settings.allowed.table().clone();
-            self.device.table.lock().publish(table);
+        // Whoever found the lock taken had stored `missed` before. This
+        // looks only after the lock is free for everybody.
+        fence(Ordering::SeqCst);
+        if self.0.missed.swap(false, Ordering::AcqRel) {
+            self.0.seats.walk(self.0.arc());
         }
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.reroute(1);
     }
 }
 
 impl Wireguard {
-    /// Waits for others to be done with the settings: `ENODEV` if the
-    /// interface is gone then.
-    pub fn change(&self) -> Result<Changing<'_>, Errno> {
-        let mut settings = self.settings.lock();
-        if settings.ended {
+    /// Waits for others to be done with the settings, and has the peers
+    /// know whether the interface is up: `ENODEV` if it is gone.
+    pub fn hold(&self) -> Result<Held<'_>, Errno> {
+        let mut held = self.held(self.settings.lock());
+        if self.ended.load(Ordering::Acquire) {
             return Err(Errno::ENODEV);
         }
-        self.settle(&mut settings);
-        Ok(Changing {
+        // The interface may have gone down and come up again, for which each
+        // peer has two turns. Who goes on changing it keeps nobody here.
+        let steps = 2 * held.settings.peers.len().div_ceil(STEP) + 1;
+        for _ in 0..steps {
+            if held.tell_some() {
+                break;
+            }
+            let task = sched::current();
+            if task.user().is_some_and(signal::is_killed) {
+                return Err(Errno::EINTR);
+            }
+            sched::reschedule_if_needed();
+        }
+        Ok(held)
+    }
+
+    fn held<'a>(&'a self, settings: MutexGuard<'a, Settings>) -> Held<'a> {
+        Held {
             device: self,
             settings,
-            rerouted: false,
-        })
-    }
-
-    /// Tells the peers whether the interface is up.
-    fn settle(&self, settings: &mut Settings) {
-        let (up, downs) = {
-            let sockets = self.sockets.lock();
-            (sockets.up, sockets.downs)
-        };
-        if core::mem::replace(&mut settings.downs, downs) != downs {
-            settings.up = false;
-            settings.each_peer().for_each(|peer| peer.stop());
-        }
-        if up && !core::mem::replace(&mut settings.up, up) {
-            settings.each_peer().for_each(Peer::start);
+            _after: After(self),
         }
     }
 
-    /// Does what follows after the interface came up or went down, or lost
-    /// its sockets.
-    pub(super) fn follow_state(&self) {
-        let Ok(changing) = self.change() else {
+    /// Goes a step on with what the peers are to follow: the interface came
+    /// up, went down or is gone.
+    pub(super) fn walk(&self) {
+        store_first(&self.missed, true);
+        let Some(settings) = self.settings.try_lock() else {
+            // Who has them sees that this did not happen.
             return;
         };
-        if self.sockets.lock().ended {
-            changing.forget_sources();
+        self.missed.store(false, Ordering::Relaxed);
+        let mut held = self.held(settings);
+        let done = match self.ended.load(Ordering::Acquire) {
+            true => held.end_some(),
+            false => held.tell_some(),
+        };
+        drop(held);
+        if !done {
+            self.seats.walk(self.arc());
         }
-    }
-
-    /// Lets go of all peers and wipes the keys: the interface is gone.
-    pub(super) fn finish(&self) {
-        if let Ok(mut changing) = self.change() {
-            changing.remove_peers();
-            changing.settings.ended = true;
-        }
-        *self.checker.lock() = None;
-        *self.identity.write() = None;
-    }
-
-    pub fn shown(&self) -> Result<Shown, Errno> {
-        let changing = self.change()?;
-        let settings = &changing.settings;
-        let peers = settings.each_peer().map(|peer| {
-            let told = peer.told();
-            ShownPeer {
-                key: peer.key,
-                preshared: peer.shaking.lock().handshake.preshared().clone(),
-                endpoint: told.endpoint,
-                interval: told
-                    .interval
-                    .map_or(0, |interval| interval.as_secs() as u16),
-                last_handshake: told.last_handshake,
-                received: told.received,
-                sent: told.sent,
-                allowed: settings
-                    .allowed
-                    .of(peer.id, 0)
-                    .map(|(_, prefix)| prefix)
-                    .collect(),
-            }
-        });
-        let keys = |identity: &Identity| (identity.private().clone(), *identity.public());
-        Ok(Shown {
-            port: self.sockets.lock().port,
-            mark: self.mark.load(Ordering::Relaxed),
-            keys: self.identity.read().as_ref().map(keys),
-            peers: peers.collect(),
-        })
     }
 }
 
-impl Changing<'_> {
+impl Held<'_> {
+    /// Tells some of the peers whether the interface is up, and returns
+    /// whether all know.
+    fn tell_some(&mut self) -> bool {
+        let (up, downs) = {
+            let sockets = self.device.sockets.lock();
+            (sockets.up, sockets.downs)
+        };
+        let settings = &mut *self.settings;
+        if core::mem::replace(&mut settings.downs, downs) != downs {
+            settings.up = false;
+            settings.untold = settings.peers.len();
+        }
+        if settings.untold == 0 && up && !settings.up {
+            settings.up = true;
+            settings.untold = settings.peers.len();
+        }
+        // Some may be gone since.
+        let peers = &settings.peers;
+        settings.untold = settings.untold.min(peers.len());
+        let from = settings.from;
+        let round = peers.range(from..).chain(peers.range(..from));
+        for (id, peer) in round.take(settings.untold.min(STEP)) {
+            match settings.up {
+                true => peer.start(),
+                false => peer.stop(),
+            }
+            settings.from = id + 1;
+            settings.untold -= 1;
+            sched::reschedule_if_needed();
+        }
+        settings.untold == 0 && settings.up == up
+    }
+
+    /// Lets go of some of the peers, and at last of the keys: the interface
+    /// is gone. Returns whether nothing is left.
+    fn end_some(&mut self) -> bool {
+        for _ in 0..STEP {
+            let first = self.settings.peers.first_key_value();
+            let Some(peer) = first.map(|(_, peer)| peer.clone()) else {
+                *self.device.checker.lock() = None;
+                *self.device.identity.write() = None;
+                return true;
+            };
+            if !self.forget_some(&peer) {
+                break;
+            }
+            sched::reschedule_if_needed();
+        }
+        false
+    }
+
+    /// Has packets see the changed prefixes if there are `least`.
+    fn reroute(&mut self, least: usize) {
+        if self.settings.rerouted >= least {
+            self.settings.rerouted = 0;
+            let table = self.settings.allowed.table().clone();
+            self.device.table.lock().publish(table);
+        }
+    }
+
+    fn changed_prefixes(&mut self, count: usize) {
+        self.settings.rerouted += count;
+        self.reroute(REROUTE);
+    }
+
+    /// Notes that a program is about to change something.
+    pub fn change(&mut self) {
+        self.settings.changes = self.settings.changes.wrapping_add(1);
+    }
+
+    /// A number that is another one after each change.
+    pub fn changes(&self) -> u32 {
+        self.settings.changes
+    }
+
+    pub fn shown(&self) -> Shown {
+        let device = self.device;
+        let keys = |identity: &Identity| (identity.private().clone(), *identity.public());
+        Shown {
+            port: device.sockets.lock().port,
+            mark: device.mark.load(Ordering::Relaxed),
+            keys: device.identity.read().as_ref().map(keys),
+        }
+    }
+
+    /// The peers from the one with the id `from` on.
+    pub fn peers(&self, from: u64) -> impl Iterator<Item = &Arc<Peer>> {
+        self.settings.peers.range(from..).map(|(_, peer)| peer)
+    }
+
+    /// The prefixes of `peer` from the place `from` on, each with its place.
+    pub fn allowed(&self, peer: &Peer, from: u64) -> impl Iterator<Item = (u64, Prefix)> + '_ {
+        self.settings.allowed.of(peer.id, from)
+    }
+
     /// `EPERM` unless the caller may do things in the namespace that has the
     /// sockets, which other packets there feel.
     pub fn require_origin(&self) -> Result<(), Errno> {
@@ -207,22 +308,36 @@ impl Changing<'_> {
     }
 
     pub fn remove_peers(&mut self) {
-        while let Some((_, peer)) = self.settings.peers.pop_first() {
-            self.forget(&peer);
-            sched::reschedule_if_needed();
+        while let Some((_, peer)) = self.settings.peers.first_key_value() {
+            let peer = peer.clone();
+            self.remove(&peer);
         }
     }
 
     pub fn remove(&mut self, peer: &Arc<Peer>) {
-        self.settings.peers.remove(&peer.id);
-        self.forget(peer);
+        while !self.forget_some(peer) {
+            sched::reschedule_if_needed();
+        }
+        sched::reschedule_if_needed();
     }
 
-    fn forget(&mut self, peer: &Arc<Peer>) {
-        self.settings.allowed.remove_all(peer.id);
-        self.rerouted = true;
+    /// Takes some prefixes from `peer`, and if it has no more, the peer out
+    /// of use. Returns whether it is gone.
+    fn forget_some(&mut self, peer: &Arc<Peer>) -> bool {
+        if self.disallow_some(peer) {
+            return false;
+        }
+        self.settings.peers.remove(&peer.id);
         self.device.peers.lock().remove(&peer.key);
         peer.end();
+        true
+    }
+
+    /// Takes some prefixes from `peer`. Returns whether it may have more.
+    fn disallow_some(&mut self, peer: &Peer) -> bool {
+        let count = self.settings.allowed.remove_some(peer.id, PREFIXES);
+        self.changed_prefixes(count);
+        count == PREFIXES
     }
 
     /// Makes the interface the owner of `private`, or of no key for zeroes. A
@@ -239,15 +354,16 @@ impl Changing<'_> {
         if let Some(twin) = twin {
             self.remove(&twin);
         }
-        let mut identity = device.identity.write();
-        let first = identity.is_none() && new.is_some();
-        *identity = new;
-        *device.checker.lock() = identity.as_ref().map(|identity| {
+        let checker = new.as_ref().map(|identity| {
             let random = Secret::with(|bytes| random::fill(bytes));
             Checker::new(identity.public(), random, inet::now())
         });
+        let is_some = new.is_some();
+        let old = core::mem::replace(&mut *device.identity.write(), new);
+        *device.checker.lock() = checker;
+        let first = old.is_none() && is_some;
         for peer in self.settings.each_peer() {
-            peer.identify(identity.as_ref());
+            peer.stop_sealing();
             if first && self.settings.up {
                 peer.send_staged();
             }
@@ -262,20 +378,22 @@ impl Changing<'_> {
     /// other has.
     pub fn add(&mut self, key: &PublicKey) -> Result<Option<Arc<Peer>>, Errno> {
         let device = self.device;
-        let identity = device.identity.read();
-        let identity = identity.as_ref();
-        if identity.is_some_and(|identity| identity.public() == key) {
+        let own = |identity: &Identity| identity.public() == key;
+        if device.identity.read().as_ref().is_some_and(own) {
             return Ok(None);
         }
         if self.settings.peers.len() >= MOST_PEERS {
             return Err(Errno::ENOMEM);
         }
+        asked()?;
         let id = self.settings.next;
         self.settings.next += 1;
-        let peer = Peer::new(device.arc(), id, *key, identity);
+        let peer = Peer::new(device.arc(), id, *key);
         self.settings.peers.insert(id, peer.clone());
         device.peers.lock().insert(*key, peer.clone());
-        if self.settings.up {
+        if self.settings.untold != 0 {
+            self.settings.untold += 1;
+        } else if self.settings.up {
             peer.start();
         }
         Ok(Some(peer))
@@ -294,18 +412,24 @@ impl Changing<'_> {
     }
 
     /// Gives `prefix` to `peer`, whoever had it.
-    pub fn allow(&mut self, peer: &Arc<Peer>, prefix: Prefix) {
+    pub fn allow(&mut self, peer: &Arc<Peer>, prefix: Prefix) -> Result<(), Errno> {
+        asked()?;
         self.settings.allowed.insert(prefix, peer.id, peer);
-        self.rerouted = true;
+        self.changed_prefixes(1);
+        Ok(())
     }
 
-    /// Takes `prefix` from `peer`, or all it has.
-    pub fn disallow(&mut self, peer: &Peer, prefix: Option<Prefix>) {
-        match prefix {
-            Some(prefix) => self.settings.allowed.remove(prefix, peer.id),
-            None => self.settings.allowed.remove_all(peer.id),
+    /// Takes `prefix` from `peer`.
+    pub fn disallow(&mut self, peer: &Peer, prefix: Prefix) {
+        self.settings.allowed.remove(prefix, peer.id);
+        self.changed_prefixes(1);
+    }
+
+    /// Takes all it has from `peer`.
+    pub fn disallow_all(&mut self, peer: &Peer) {
+        while self.disallow_some(peer) {
+            sched::reschedule_if_needed();
         }
-        self.rerouted = true;
     }
 
     /// Gives `peer` a sign of life every so many seconds, or never for zero.

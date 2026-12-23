@@ -6,6 +6,10 @@
 //! packets leave in that order. Those that come are opened in any order, and
 //! go on in the order they came: the window of the key sees them then.
 //!
+//! A peer that has something for the workers to do is in their queue
+//! once. Who takes it from there does one thing, and has put it back before
+//! if there is more, so that others help.
+//!
 //! What handshakes need is under a lock that sleeps, as they take long. Who
 //! holds it may take the lock of the state, and not the other way round.
 //!
@@ -15,8 +19,9 @@
 
 use alloc::sync::Arc;
 use core::{
+    mem,
     net::{IpAddr, SocketAddr, SocketAddrV6},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, AtomicU8, Ordering},
     time::Duration,
 };
 
@@ -26,8 +31,9 @@ use net::{
     Packet,
 };
 use wireguard::{
+    chain::Link,
     cookie::Signer,
-    handshake::{Handshake, Identity},
+    handshake::Handshake,
     inner,
     message::Data,
     peer::{Next, Peer as Core},
@@ -36,10 +42,10 @@ use wireguard::{
 };
 
 use super::{
-    crypt::{Batch, Opened, Sealed, ToOpen, ToSeal},
+    crypt::{self, Batch, Opened, Sealed, ToOpen, ToSeal},
+    handshake,
     index::Indexes,
-    line::Line,
-    workers::{self, Job, Work},
+    line::{Line, Slot},
     Wireguard,
 };
 use crate::{
@@ -53,7 +59,7 @@ use crate::{
 
 /// How many slots one goes on with that finished one, before others have a
 /// turn.
-const BUDGET: usize = 64;
+const BUDGET: usize = 8;
 
 /// Where a peer is, and which of this machine's addresses it knows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,17 +101,63 @@ pub struct Shaking {
     pub index: Option<u32>,
 }
 
+/// What a worker does with a peer's packets.
+enum Work {
+    Seal(Arc<Slot<ToSeal, Sealed>>, ToSeal),
+    Open(Arc<Slot<ToOpen, Opened>>, ToOpen),
+    /// Goes on with a line in the place of who had it for long.
+    DrainSealed,
+    DrainOpened,
+}
+
+/// What takes a thread besides packets, as it may sleep or takes long.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum Job {
+    Initiate = 1,
+    Wipe = 2,
+}
+
 #[derive(Default)]
 struct State {
     core: Core<Batch>,
     endpoint: Option<Endpoint>,
     sending: Line<ToSeal, Sealed>,
     receiving: Line<ToOpen, Opened>,
+    /// A worker is to go on with the line, as who had it did so for long.
+    drain_sealed: bool,
+    drain_opened: bool,
+    /// The next packet to begin with is one to open, if there are both.
+    opens: bool,
+    /// The workers have it in their queue.
+    queued: bool,
     /// When the last handshake ended, since 1970.
     last_handshake: Duration,
     armed: Option<TimerKey>,
     /// It was removed, and nothing comes back to it.
     gone: bool,
+}
+
+impl State {
+    fn has_work(&self) -> bool {
+        self.drain_sealed || self.drain_opened || self.sending.waits() || self.receiving.waits()
+    }
+
+    fn work(&mut self) -> Option<Work> {
+        if mem::take(&mut self.drain_sealed) {
+            return Some(Work::DrainSealed);
+        }
+        if mem::take(&mut self.drain_opened) {
+            return Some(Work::DrainOpened);
+        }
+        self.opens = !self.opens;
+        if self.receiving.waits() && (self.opens || !self.sending.waits()) {
+            let (slot, sealed) = self.receiving.begin()?;
+            return Some(Work::Open(slot, sealed));
+        }
+        let (slot, ready) = self.sending.begin()?;
+        Some(Work::Seal(slot, ready))
+    }
 }
 
 pub struct Peer {
@@ -115,6 +167,12 @@ pub struct Peer {
     pub device: Arc<Wireguard>,
     pub shaking: Mutex<Shaking>,
     state: IrqSpinLock<State>,
+    /// The [`Job`]s to do. While there are any, the peer is in the queue for
+    /// them.
+    jobs: AtomicU8,
+    /// Lead to the next peer that has packets, and to the next with jobs.
+    pub crypt: Link<Peer>,
+    pub shake: Link<Peer>,
     received: AtomicU64,
     sent: AtomicU64,
 }
@@ -135,22 +193,20 @@ fn number() -> u32 {
 }
 
 impl Peer {
-    pub fn new(
-        device: Arc<Wireguard>,
-        id: u64,
-        key: PublicKey,
-        identity: Option<&Identity>,
-    ) -> Arc<Peer> {
+    pub fn new(device: Arc<Wireguard>, id: u64, key: PublicKey) -> Arc<Peer> {
         Arc::new(Peer {
             id,
             key,
             device,
             shaking: Mutex::new(Shaking {
-                handshake: Handshake::new(key, identity),
+                handshake: Handshake::new(key),
                 signer: Signer::new(&key),
                 index: None,
             }),
             state: IrqSpinLock::default(),
+            jobs: AtomicU8::new(0),
+            crypt: Link::default(),
+            shake: Link::default(),
             received: AtomicU64::new(0),
             sent: AtomicU64::new(0),
         })
@@ -194,6 +250,62 @@ impl Peer {
         self.state.lock().endpoint.is_some()
     }
 
+    /// Has a thread do `job`, unless the peer is gone.
+    fn ask(self: &Arc<Self>, state: &State, job: Job) {
+        if !state.gone && self.jobs.fetch_or(job as u8, Ordering::AcqRel) == 0 {
+            self.device.seats.shake(self.clone());
+        }
+    }
+
+    /// Does the jobs that somebody asked for.
+    pub fn run_jobs(self: &Arc<Self>) {
+        let jobs = self.jobs.swap(0, Ordering::AcqRel);
+        if jobs & Job::Wipe as u8 != 0 {
+            self.wipe();
+        }
+        if jobs & Job::Initiate as u8 != 0 {
+            handshake::initiate(self);
+        }
+    }
+
+    /// Has a worker look at the peer if there is something to do. One that is
+    /// gone has nothing.
+    fn queue(self: &Arc<Self>, state: &mut State) {
+        if !state.queued && !state.gone && state.has_work() {
+            state.queued = true;
+            self.device.seats.crypt(self.clone());
+        }
+    }
+
+    /// Does one thing for the packets, and leaves the rest to who is next.
+    pub fn work(self: &Arc<Self>) {
+        let work = {
+            let mut state = self.state.lock();
+            let work = state.work();
+            state.queued = false;
+            self.queue(&mut state);
+            work
+        };
+        match work {
+            Some(Work::Seal(slot, ready)) => {
+                let messages = ready.messages();
+                let sealed = crypt::seal(ready);
+                if sealed.is_none() {
+                    self.count(Count::SendError, messages);
+                }
+                slot.finish(sealed);
+                self.drain_sealed(false);
+            }
+            Some(Work::Open(slot, sealed)) => {
+                slot.finish(crypt::open(sealed));
+                self.drain_opened(false);
+            }
+            Some(Work::DrainSealed) => self.drain_sealed(true),
+            Some(Work::DrainOpened) => self.drain_opened(true),
+            None => {}
+        }
+    }
+
     /// Sends `batch`, once there is a key.
     pub fn send(self: &Arc<Self>, batch: Batch) {
         let old = {
@@ -227,16 +339,16 @@ impl Peer {
                 Next::Send(ready) => {
                     let bytes = ready.packet.bytes();
                     let mtu = self.device.mtu();
-                    let slot = state.sending.push(ToSeal { ready, mtu }, bytes);
-                    workers::crypt(Work::Seal(self.clone(), slot));
+                    state.sending.push(ToSeal { ready, mtu }, bytes);
                 }
                 Next::Wait { initiate: true } => {
-                    workers::shake(Job::Initiate(self.clone()));
+                    self.ask(state, Job::Initiate);
                     break;
                 }
                 _ => break,
             }
         }
+        self.queue(state);
         self.arm(state);
     }
 
@@ -314,7 +426,8 @@ impl Peer {
             }
             state = self.state.lock();
         }
-        workers::crypt(Work::DrainSealed(self.clone()));
+        state.drain_sealed = true;
+        self.queue(&mut state);
     }
 
     fn leave(self: &Arc<Self>, sealed: Sealed) {
@@ -325,8 +438,10 @@ impl Peer {
             bytes,
             class,
             empty,
+            charge,
         } = sealed;
         let left = self.post(class, segment, bytes, runs);
+        drop(charge);
         if left {
             // The last is what is left of the bytes. Linux counts messages
             // without their headers.
@@ -337,15 +452,14 @@ impl Peer {
         }
         let mut state = self.state.lock();
         if state.core.sent(empty || !left, inet::now(), number()) {
-            workers::shake(Job::Initiate(self.clone()));
+            self.ask(&state, Job::Initiate);
         }
         self.arm(&mut state);
     }
 
-    /// Has messages that came opened, if there is room for them.
-    pub fn take(self: &Arc<Self>, sealed: ToOpen) {
-        let bytes = sealed.data.pieces().iter().map(|piece| piece.capacity());
-        let bytes = bytes.sum();
+    /// Has messages that came opened, if there is room for them. They keep
+    /// `bytes`.
+    pub fn take(self: &Arc<Self>, sealed: ToOpen, bytes: usize) {
         let mut state = self.state.lock();
         if state.gone {
             return;
@@ -354,8 +468,8 @@ impl Peer {
             drop(state);
             return self.device.count(Count::ReceiveDropped);
         }
-        let slot = state.receiving.push(sealed, bytes);
-        workers::crypt(Work::Open(self.clone(), slot));
+        state.receiving.push(sealed, bytes);
+        self.queue(&mut state);
     }
 
     /// Goes on with what is opened, as [`Peer::drain_sealed`] does.
@@ -374,7 +488,8 @@ impl Peer {
             }
             state = self.state.lock();
         }
-        workers::crypt(Work::DrainOpened(self.clone()));
+        state.drain_opened = true;
+        self.queue(&mut state);
     }
 
     /// Hands up the packets that did not come before.
@@ -387,7 +502,7 @@ impl Peer {
         };
         for text in opened.texts {
             let packet = opened.buffer.slice(text.place);
-            let len = packet.len() + super::crypt::AROUND;
+            let len = packet.len() + crypt::AROUND;
             if !packet.is_empty() {
                 let Ok(inner) = inner::read(&packet, packet.len()) else {
                     self.device.count(Count::ReceiveError);
@@ -447,7 +562,7 @@ impl Peer {
         }
         state.endpoint = Some(opened.from);
         if initiate {
-            workers::shake(Job::Initiate(self.clone()));
+            self.ask(&state, Job::Initiate);
         }
         if agreed {
             state.last_handshake = time::realtime();
@@ -545,15 +660,17 @@ impl Peer {
             self.indexes().remove(gone.local());
         }
         drop(state);
-        waiting.0.iter().for_each(|slot| drop(slot.take()));
-        waiting.1.iter().for_each(|slot| drop(slot.take()));
+        drop(waiting);
     }
 
-    /// Lets no key seal any more, because this side is `identity` from here
+    /// Lets no key seal any more, because this side is someone else from here
     /// on.
-    pub fn identify(&self, identity: Option<&Identity>) {
-        self.shaking.lock().handshake.identify(identity);
+    pub fn stop_sealing(&self) {
         self.state.lock().core.stop_sealing();
+    }
+
+    pub fn preshared(&self) -> Secret<32> {
+        self.shaking.lock().handshake.preshared().clone()
     }
 
     pub fn preshare(&self, key: Secret<32>) {
@@ -599,10 +716,10 @@ impl Expiry for Peer {
         }
         let given_up = due.give_up.then(|| state.core.unstage());
         if due.initiate {
-            workers::shake(Job::Initiate(self.clone()));
+            self.ask(&state, Job::Initiate);
         }
         if due.wipe {
-            workers::shake(Job::Wipe(self.clone()));
+            self.ask(&state, Job::Wipe);
         }
         if due.keepalive {
             self.keep_alive_as(&mut state);

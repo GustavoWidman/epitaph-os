@@ -1,10 +1,11 @@
 //! Handshakes: what is sent to start one, and what becomes of the messages
 //! that come.
 
-use alloc::{boxed::Box, sync::Arc};
+use alloc::sync::Arc;
 
 use net::Payload;
 use wireguard::{
+    chain::Link,
     cookie::{Admission, Source},
     handshake::Opened,
     message::{Cookie, Initiation, Kind, Response},
@@ -14,6 +15,7 @@ use wireguard::{
 use super::{
     index::Entry,
     peer::{Endpoint, Peer},
+    user::Charge,
     workers, Wireguard,
 };
 use crate::{inet, random, time};
@@ -58,27 +60,39 @@ pub struct Message {
     device: Arc<Wireguard>,
     from: Endpoint,
     kind: Kind,
-    bytes: Box<[u8; LONGEST]>,
+    bytes: [u8; LONGEST],
+    _charge: Charge,
+    /// Leads to the next that waits.
+    pub link: Link<Message>,
 }
 
 impl Message {
-    /// Of `data`, which has the length that `kind` has.
-    pub fn new(device: Arc<Wireguard>, from: Endpoint, kind: Kind, data: &Payload) -> Message {
-        let mut bytes = Box::new([0; LONGEST]);
+    /// Of `data`, which has the length that `kind` has. `None` if so many
+    /// packets wait that there is no memory for one more.
+    pub fn new(
+        device: Arc<Wireguard>,
+        from: Endpoint,
+        kind: Kind,
+        data: &Payload,
+    ) -> Option<Arc<Message>> {
+        let charge = device.user.charge(LONGEST)?;
+        let mut bytes = [0; LONGEST];
         data.copy_to(&mut bytes[..data.len()]);
-        Message {
+        Some(Arc::new(Message {
             device,
             from,
             kind,
             bytes,
-        }
+            _charge: charge,
+            link: Link::default(),
+        }))
     }
 
     fn start<const N: usize>(&self) -> &[u8; N] {
         self.bytes.first_chunk().expect("no message is longer")
     }
 
-    pub fn run(self) {
+    pub fn run(&self) {
         match self.kind {
             Kind::Initiation => self.take_initiation(),
             Kind::Response => self.take_response(),
@@ -97,27 +111,29 @@ impl Message {
             address: self.from.address.ip(),
             port: self.from.address.port(),
         };
-        let mut checker = self.device.checker.lock();
+        let device = &self.device;
+        let mut checker = device.checker.lock();
         let Some(checker) = &mut *checker else {
             return false;
         };
         checker.renew(secret, now);
-        let allow = || workers::allow(source.address, now);
-        match checker.admit(message, &source, workers::is_busy(now), allow) {
+        let network = device.origin.origin.inode;
+        let allow = || workers::allow(&device.user, network, source.address, now);
+        match checker.admit(message, &source, device.seats.is_busy(now), allow) {
             Admission::Take => true,
             Admission::Drop => false,
             Admission::Cookie => {
                 let mut nonce = [0; 24];
                 random::fill(&mut nonce);
                 if let Some(reply) = checker.reply(message, sender, &source, nonce) {
-                    self.device.answer(self.from, &reply.write());
+                    device.answer(self.from, &reply.write());
                 }
                 false
             }
         }
     }
 
-    fn take_initiation(self) {
+    fn take_initiation(&self) {
         let initiation = Initiation::read(self.start());
         if !self.admit(Initiation::LEN, initiation.sender) {
             return;
@@ -134,7 +150,7 @@ impl Message {
         };
         let mut shaking = peer.shaking.lock();
         let now = inet::now();
-        if !peer.is_live() || !shaking.handshake.accept(opened, now) {
+        if !peer.is_live() || !shaking.handshake.accept(identity, opened, now) {
             return;
         }
         peer.set_endpoint(self.from);
@@ -152,7 +168,7 @@ impl Message {
         peer.count_received(Initiation::LEN);
     }
 
-    fn take_response(self) {
+    fn take_response(&self) {
         let response = Response::read(self.start());
         if !self.admit(Response::LEN, response.sender) {
             return;
@@ -183,7 +199,7 @@ impl Message {
         peer.count_received(Response::LEN);
     }
 
-    fn take_cookie(self) {
+    fn take_cookie(&self) {
         let cookie = Cookie::read(self.start());
         if let Some(entry) = self.device.indexes.get(cookie.receiver) {
             let mut shaking = entry.peer().shaking.lock();

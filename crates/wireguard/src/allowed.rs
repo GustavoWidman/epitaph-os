@@ -166,11 +166,24 @@ impl<T: Clone> Allowed<T> {
         }
     }
 
-    /// Takes all prefixes from the peer `id`.
-    pub fn remove_all(&mut self, id: u64) {
-        for prefix in self.peers.remove(&id).unwrap_or_default().values() {
+    /// Takes `most` prefixes from the peer `id`, or all if it has fewer, and
+    /// returns how many. It may have very many.
+    pub fn remove_some(&mut self, id: u64, most: usize) -> usize {
+        let Some(prefixes) = self.peers.get_mut(&id) else {
+            return 0;
+        };
+        let mut count = 0;
+        while count < most {
+            let Some((_, prefix)) = prefixes.pop_first() else {
+                break;
+            };
             self.table.family_mut(prefix.address).remove(prefix.key());
+            count += 1;
         }
+        if prefixes.is_empty() {
+            self.peers.remove(&id);
+        }
+        count
     }
 
     /// The prefixes of the peer `id` that came at `from` or later, in the

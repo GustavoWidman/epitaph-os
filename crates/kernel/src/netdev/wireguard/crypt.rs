@@ -13,7 +13,7 @@ use wireguard::{
     transport::Keypair,
 };
 
-use super::Endpoint;
+use super::{user::Charge, Endpoint};
 use crate::inet;
 
 /// What a message has around the packet: its header and the tag.
@@ -30,6 +30,8 @@ pub struct Batch {
     pub messages: u64,
     /// The traffic class of the messages.
     pub class: u8,
+    /// The memory it takes. A sign of life has none.
+    pub charge: Option<Charge>,
 }
 
 impl Outgoing for Batch {
@@ -43,13 +45,18 @@ impl Batch {
         packet: None,
         messages: 1,
         class: 0,
+        charge: None,
     };
 
     /// The memory that it takes until it left.
     pub fn bytes(&self) -> usize {
-        let len = self.packet.as_ref().map_or(0, Packet::len);
-        len + self.messages as usize * AROUND
+        bytes_of(self.packet.as_ref().map_or(0, Packet::len), self.messages)
     }
+}
+
+/// The length of `messages` messages with packets of `len` bytes in them.
+pub fn bytes_of(len: usize, messages: u64) -> usize {
+    len + messages as usize * AROUND
 }
 
 pub struct ToSeal {
@@ -74,6 +81,7 @@ pub struct Sealed {
     pub class: u8,
     /// It is a sign of life.
     pub empty: bool,
+    pub charge: Option<Charge>,
 }
 
 /// Where the messages of a batch go. A packet is copied once, into the
@@ -116,6 +124,7 @@ pub fn seal(work: ToSeal) -> Option<Sealed> {
         packet,
         messages,
         class,
+        charge,
     } = packet;
     let empty = packet.is_none();
     let packets = match packet {
@@ -163,6 +172,7 @@ pub fn seal(work: ToSeal) -> Option<Sealed> {
         bytes,
         class,
         empty,
+        charge,
     })
 }
 
@@ -175,6 +185,7 @@ pub struct ToOpen {
     pub from: Endpoint,
     /// The traffic class they came with.
     pub class: u8,
+    pub charge: Charge,
 }
 
 pub struct Text {
@@ -190,6 +201,23 @@ pub struct Opened {
     pub buffer: Bytes,
     pub texts: Vec<Text>,
     pub from: Endpoint,
+    /// What it takes until it is handed on.
+    _charge: Charge,
+}
+
+/// The bytes of `data` in one buffer that nobody else sees, which is a copy
+/// if need be. `None` without memory for that.
+fn alone(data: Payload) -> Option<Bytes> {
+    let len = data.len();
+    let mut pieces = data.into_pieces();
+    let mut first = pieces.next()?;
+    if first.len() == len && first.unshared().is_some() {
+        return Some(first);
+    }
+    let mut buffer = Buffer::try_new(len)?;
+    buffer.extend(&first);
+    pieces.for_each(|piece| buffer.extend(&piece));
+    Some(buffer.freeze())
 }
 
 /// Opens what `work` has where it is, or in a copy if somebody else sees the
@@ -201,16 +229,16 @@ pub fn open(work: ToOpen) -> Option<Opened> {
         segment,
         from,
         class,
+        charge,
     } = work;
     if !key.opens(inet::now()) {
         return None;
     }
-    let mut buffer = data.contiguous();
-    drop(data);
-    if buffer.unshared().is_none() {
-        buffer = Bytes::copy_from(&buffer);
-    }
-    let mut texts = Vec::with_capacity(buffer.len().div_ceil(segment));
+    let mut buffer = alone(data)?;
+    let mut texts = Vec::new();
+    texts
+        .try_reserve_exact(buffer.len().div_ceil(segment))
+        .ok()?;
     let mut start = 0;
     for message in buffer.unshared()?.chunks_mut(segment) {
         let text = start + Data::LEN;
@@ -232,5 +260,6 @@ pub fn open(work: ToOpen) -> Option<Opened> {
         buffer,
         texts,
         from,
+        _charge: charge,
     })
 }

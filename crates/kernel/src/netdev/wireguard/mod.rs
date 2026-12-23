@@ -3,8 +3,16 @@
 //!
 //! The protocol is the `wireguard` crate's. Here is what the kernel adds: the
 //! [`Peer`]s with their queues and timers, the threads that seal, open and
-//! shake hands ([`workers`]), the sockets, and the settings that programs
-//! make through generic netlink ([`settings`]).
+//! shake hands ([`workers`]), what each [`User`] may take of the machine, the
+//! sockets, and the settings that programs make through generic netlink
+//! ([`settings`]).
+//!
+//! Whoever is root in a user namespace of their own can have such interfaces,
+//! with as many peers and keys as they like and a flood of whatever they
+//! send. Nobody else may feel that. So what is done for all peers happens in
+//! steps, nothing but the settings of the same interface waits for those, and
+//! what a program can have any number of fails with `ENOMEM` when there is no
+//! memory left.
 //!
 //! The sockets are in the network namespace that the interface was made in
 //! and stay there when it moves. So a namespace can have such an interface
@@ -14,18 +22,18 @@ mod crypt;
 mod handshake;
 mod index;
 mod line;
-mod peer;
+pub mod peer;
 pub mod settings;
+mod user;
 mod workers;
 
 use alloc::{
     collections::BTreeMap,
     sync::{Arc, Weak},
-    vec::Vec,
 };
 use core::{
     net::{IpAddr, SocketAddr},
-    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
 use abi::Errno;
@@ -42,7 +50,8 @@ use self::{
     index::{Entry, Indexes},
     peer::{Endpoint, Peer},
     settings::Settings,
-    workers::Job,
+    user::User,
+    workers::Seats,
 };
 use super::{ethernet, Count, Device, Frame, Interface, Kind, Offloads, Port, What};
 use crate::{
@@ -97,8 +106,18 @@ pub struct Wireguard {
     port: Once<Weak<Port>>,
     /// Where it was made, and has its sockets.
     origin: Net,
+    /// Its place among [`DEVICES`].
+    number: (u64, u64),
+    /// Who takes what it takes of the machine, and its places at the workers.
+    user: Arc<User>,
+    seats: Seats,
     /// Taken before every other lock here.
     settings: Mutex<Settings>,
+    /// The peers are to follow what became of the interface, but somebody had
+    /// the settings, who has to see to it afterwards.
+    missed: AtomicBool,
+    /// The interface is gone.
+    ended: AtomicBool,
     identity: RwLock<Option<Identity>>,
     checker: Mutex<Option<Checker>>,
     peers: IrqSpinLock<BTreeMap<PublicKey, Arc<Peer>>>,
@@ -111,17 +130,28 @@ pub struct Wireguard {
 }
 
 /// The interfaces there are, for a namespace that ends to find those that
-/// were made in it.
-static DEVICES: IrqSpinLock<Vec<Weak<Wireguard>>> = IrqSpinLock::new(Vec::new());
+/// were made in it: by its inode and a number of their own.
+static DEVICES: IrqSpinLock<BTreeMap<(u64, u64), Weak<Wireguard>>> =
+    IrqSpinLock::new(BTreeMap::new());
 
 /// A new one, which has its sockets in `origin`, in no namespace yet.
-pub fn port(origin: &Net) -> Arc<Port> {
-    workers::start();
+/// `ENOMEM` without memory for it or for the threads that it needs.
+pub fn port(origin: &Net) -> Result<Arc<Port>, Errno> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    workers::start()?;
+    let user = User::behind(&origin.origin.owner);
+    let seats = Seats::new(&user.turn);
+    let number = (origin.origin.inode, NEXT.fetch_add(1, Ordering::Relaxed));
     let device = Arc::new_cyclic(|me| Wireguard {
         me: me.clone(),
         port: Once::new(),
         origin: origin.clone(),
+        number,
+        user,
+        seats,
         settings: Mutex::default(),
+        missed: AtomicBool::new(false),
+        ended: AtomicBool::new(false),
         identity: RwLock::new(None),
         checker: Mutex::new(None),
         peers: IrqSpinLock::default(),
@@ -131,15 +161,11 @@ pub fn port(origin: &Net) -> Arc<Port> {
         mark: AtomicU32::new(0),
         mtu: AtomicUsize::new(MTU),
     });
-    {
-        let mut devices = DEVICES.lock();
-        devices.retain(|device| device.strong_count() != 0);
-        devices.push(Arc::downgrade(&device));
-    }
+    DEVICES.lock().insert(number, Arc::downgrade(&device));
     let port = Arc::new(Port::new(Kind::Bare, MAX_MTU, Some(device.clone())));
     port.set_carrier(true);
     device.port.call_once(|| Arc::downgrade(&port));
-    port
+    Ok(port)
 }
 
 /// The device of `port`, if it is one.
@@ -153,8 +179,16 @@ pub fn of(port: &Port) -> Option<&Wireguard> {
 /// `net` ended: interfaces that were made there and are elsewhere have no
 /// way out any more.
 pub fn end(net: &Net) {
-    let devices: Vec<_> = DEVICES.lock().iter().filter_map(Weak::upgrade).collect();
-    for device in devices.iter().filter(|device| device.origin == *net) {
+    let here = (net.origin.inode, 0)..=(net.origin.inode, u64::MAX);
+    let next = || {
+        let mut devices = DEVICES.lock();
+        let number = *devices.range(here.clone()).next()?.0;
+        devices.remove(&number)
+    };
+    while let Some(device) = next() {
+        let Some(device) = device.upgrade() else {
+            continue;
+        };
         {
             let mut sockets = device.sockets.lock();
             sockets.ended = true;
@@ -163,7 +197,12 @@ pub fn end(net: &Net) {
         if let Some(port) = device.port() {
             port.set_carrier(false);
         }
-        workers::shake(Job::Follow(device.clone()));
+    }
+}
+
+impl Drop for Wireguard {
+    fn drop(&mut self) {
+        let _ = DEVICES.lock().remove(&self.number);
     }
 }
 
@@ -250,14 +289,15 @@ impl Wireguard {
             self.mtu.store(link.mtu, Ordering::Relaxed);
         }
         if turned.is_some() {
-            workers::shake(Job::Follow(self.arc()));
+            self.seats.walk(self.arc());
         }
     }
 
     /// The interface is gone for good.
     pub fn end(&self) {
         self.go_down();
-        workers::shake(Job::End(self.arc()));
+        self.ended.store(true, Ordering::Release);
+        self.seats.walk(self.arc());
     }
 
     /// The peer that `packet` goes to.
@@ -348,15 +388,22 @@ impl Wireguard {
     /// Takes `data`, messages of `segment` bytes that came from one place
     /// and name one key.
     fn take_data(&self, index: u32, data: Payload, segment: usize, from: Endpoint, class: u8) {
-        if let Some(Entry::Key(peer, key)) = self.indexes.get(index) {
-            peer.take(ToOpen {
-                key,
-                data,
-                segment,
-                from,
-                class,
-            });
-        }
+        let Some(Entry::Key(peer, key)) = self.indexes.get(index) else {
+            return;
+        };
+        let bytes = data.pieces().iter().map(|piece| piece.capacity()).sum();
+        let Some(charge) = self.user.charge(bytes) else {
+            return self.count(Count::ReceiveDropped);
+        };
+        let sealed = ToOpen {
+            key,
+            data,
+            segment,
+            from,
+            class,
+            charge,
+        };
+        peer.take(sealed, bytes);
     }
 }
 
@@ -410,7 +457,8 @@ impl Tunnel for Wireguard {
                     self.take_data(index, data, segment, from, arrival.tos);
                 }
                 (Some(kind), _) => {
-                    if !workers::receive(Message::new(self.arc(), from, kind, &data)) {
+                    let message = Message::new(self.arc(), from, kind, &data);
+                    if !message.is_some_and(|message| self.seats.receive(message)) {
                         self.count(Count::ReceiveDropped);
                     }
                 }
@@ -438,11 +486,16 @@ impl Device for Wireguard {
         let Some(peer) = peer.filter(|peer| peer.has_endpoint()) else {
             return self.refuse(packet);
         };
+        let messages = messages as u64;
+        let Some(charge) = self.user.charge(crypt::bytes_of(packet.len(), messages)) else {
+            return peer.count(Count::SendDropped, messages);
+        };
         let class = inner::read(packet.front(), packet.len()).map_or(0, |inner| inner.class);
         peer.send(Batch {
             packet: Some(packet),
-            messages: messages as u64,
+            messages,
             class: inner::outer_class(class),
+            charge: Some(charge),
         });
     }
 
