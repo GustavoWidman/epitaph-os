@@ -537,6 +537,39 @@ impl Connections {
     pub fn row(&self, key: Key) -> Option<Row> {
         self.bucket(key).lock().get(key).map(|held| held.row(key))
     }
+
+    /// Ends up to `most` connections of a network namespace that is over, and
+    /// reports whether there are more. The ports are nobody's any more.
+    pub fn end_some(&self, most: usize) -> bool {
+        let mut left = most;
+        for bucket in self.buckets.iter() {
+            loop {
+                if left == 0 {
+                    return true;
+                }
+                let mut locked = bucket.lock();
+                if let Some(key) = locked.timer.take() {
+                    timer::cancel(key);
+                }
+                let Some((key, held)) = locked.held.last() else {
+                    break;
+                };
+                left -= 1;
+                if let Held::Open(socket) = held {
+                    let (key, socket) = (*key, socket.clone());
+                    drop(locked);
+                    socket.abort();
+                    self.remove(key, Arc::as_ptr(&socket));
+                    continue;
+                }
+                let closed = locked.held.pop();
+                drop(locked);
+                drop(closed);
+                self.closed.remove();
+            }
+        }
+        false
+    }
 }
 
 impl Closed {
@@ -610,7 +643,7 @@ impl Expiry for Round {
         }
         let mut bucket = connections.buckets[self.bucket].lock();
         if bucket.timer != Some(key) {
-            // Another is armed.
+            // Another is armed, or the namespace is over.
             return;
         }
         bucket.timer = None;

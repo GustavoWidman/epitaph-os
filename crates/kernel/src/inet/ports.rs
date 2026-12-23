@@ -379,6 +379,13 @@ impl<S> Ports<S> {
         }
     }
 
+    /// Forgets who holds the ports of one shard, for a network namespace that
+    /// ends: how many entries there were.
+    pub fn clear(&self, shard: usize) -> usize {
+        let held = core::mem::take(&mut *self.shards[shard].lock());
+        held.len()
+    }
+
     /// Changes the entry of `socket`; fails with `EADDRINUSE` when the
     /// changed entry would conflict with another.
     pub fn update(

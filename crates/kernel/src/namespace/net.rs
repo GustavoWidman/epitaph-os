@@ -275,7 +275,12 @@ impl Drop for NetNs {
 
 impl work::Work for Stack {
     fn run(self: Arc<Self>, _: work::By) {
-        let net = Net(Some(self));
+        let net = Net(Some(self.clone()));
+        if inet::end_some(&net) {
+            // There can be very many connections, and others wait for the
+            // same thread.
+            return work::orphan(self);
+        }
         inet::end(&net);
         netdev::end(&net);
     }
