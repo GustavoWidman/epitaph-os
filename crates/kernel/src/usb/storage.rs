@@ -104,14 +104,14 @@ impl Queue {
         let _publishing = self.publishing.lock();
         // Block devices and partitions leave before the SCSI hierarchy.
         let prefix = format!("{}/", self.on.path);
-        for entry in device::all().into_iter().rev() {
+        for entry in device::all().iter().rev() {
             if entry.path.starts_with(&prefix) {
                 if let What::Block(block) = &entry.what {
                     if block.partition.is_none() {
                         block::remove_disk(&block.disk);
                     }
                 } else {
-                    device::remove(&entry)
+                    device::remove(entry)
                 }
             }
         }

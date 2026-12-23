@@ -197,8 +197,8 @@ fn mount_devfs(vfs: &Vfs, host: Arc<dyn Host>) -> vfs::Result<()> {
         )?;
     }
     disk::directories(&root)?;
-    for d in crate::device::all() {
-        add_char(&d);
+    for d in crate::device::all().iter() {
+        add_char(d);
     }
     for device in block::devices() {
         add_block(&device)?;

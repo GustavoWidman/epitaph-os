@@ -14,6 +14,7 @@ use vfs::{Dev, Result};
 use super::{
     device::list,
     file::{count, File, Files, Read, Table, PAGE},
+    split,
 };
 use crate::{
     arch,
@@ -456,7 +457,7 @@ fn drivers(bus: &str) -> Vec<String> {
 }
 
 /// The links in the directory `at`, each with the path of what it leads to.
-/// Those to devices are only the ones called `wanted`, if that is given.
+/// They are only the ones called `wanted`, if that is given.
 pub fn links(at: &str, wanted: Option<&str>, net: &Net) -> Vec<(String, String)> {
     let (first, rest) = at.split_once('/').unwrap_or((at, ""));
     if !matches!(first, "block" | "bus" | "class" | "dev") {
@@ -471,7 +472,11 @@ pub fn links(at: &str, wanted: Option<&str>, net: &Net) -> Vec<(String, String)>
         Some(Dev::new(major.parse().ok()?, minor.parse().ok()?))
     };
     let number = wanted.map(number);
-    for device in &devices {
+    for device in devices.iter() {
+        // Few devices have the name, and it is quick to compare.
+        if first != "dev" && wanted.is_some_and(|wanted| wanted != device.name) {
+            continue;
+        }
         let there = match first {
             "block" => matches!(&device.what, What::Block(block) if block.partition.is_none()),
             "dev" => {
@@ -491,13 +496,17 @@ pub fn links(at: &str, wanted: Option<&str>, net: &Net) -> Vec<(String, String)>
                 wanted && device.is_of("bus", place)
             }
         };
-        if there && wanted.is_none_or(|wanted| wanted == device.name) {
+        if there {
             add(device.name.clone(), &device.path);
         }
     }
     if at == "class/net" {
         for link in &net.config().links {
-            add(link.interface.name.to_string(), &link.interface.path());
+            let path = link.interface.path();
+            let (_, name) = split(path);
+            if wanted.is_none_or(|wanted| wanted == name) {
+                add(name.into(), path);
+            }
         }
     }
     links

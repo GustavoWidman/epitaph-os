@@ -77,13 +77,13 @@ pub(super) struct Root {
 }
 impl Root {
     pub(super) fn remove(&self) {
-        for device in device::all() {
+        for device in device::all().iter() {
             if device
                 .parent
                 .as_ref()
                 .is_some_and(|parent| Arc::ptr_eq(parent, &self.entry))
             {
-                device::remove(&device);
+                device::remove(device);
             }
         }
         device::remove(&self.entry);

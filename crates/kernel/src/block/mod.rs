@@ -1227,9 +1227,9 @@ pub(crate) fn refresh_links(device: &BlockDevice) {
 /// partitions since the transport took its snapshot of the device tree.
 pub(crate) fn remove_disk(disk: &Arc<Disk>) {
     let _users = disk.users.lock();
-    for entry in device::all().into_iter().rev() {
+    for entry in device::all().iter().rev() {
         if matches!(&entry.what, What::Block(b) if Arc::ptr_eq(&b.disk, disk)) {
-            withdraw(&entry);
+            withdraw(entry);
         }
     }
 }

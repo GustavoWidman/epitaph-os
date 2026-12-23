@@ -455,6 +455,7 @@ pub struct Interface {
     pub name: Name,
     pub mac: Mac,
     pub port: Arc<Port>,
+    path: String,
 }
 
 impl Deref for Interface {
@@ -467,16 +468,20 @@ impl Deref for Interface {
 }
 
 impl Interface {
-    /// Its directory in sysfs, as [`device::Device::path`] is.
-    pub fn path(&self) -> String {
-        self.path_as(&self.name)
+    pub fn new(net: Net, index: u32, name: Name, mac: Mac, port: Arc<Port>) -> Interface {
+        Interface {
+            net,
+            index,
+            name,
+            mac,
+            path: port.path_as(&name),
+            port,
+        }
     }
 
-    /// What the directory is while the interface is called `name`.
-    pub fn path_as(&self, name: &Name) -> String {
-        let on = self.device().and_then(|device| device.hardware());
-        let class = device::Subsystem::Class("net");
-        device::place(on.map(|on| &**on), Some(class), &name.to_string())
+    /// Its directory in sysfs, as [`device::Device::path`] is.
+    pub fn path(&self) -> &str {
+        &self.path
     }
 
     /// What an event about it says besides what happened, a line for each
@@ -493,6 +498,13 @@ impl Interface {
 }
 
 impl Port {
+    /// The directory of the interface in sysfs while it is called `name`.
+    pub fn path_as(&self, name: &Name) -> String {
+        let on = self.device().and_then(|device| device.hardware());
+        let class = device::Subsystem::Class("net");
+        device::place(on.map(|on| &**on), Some(class), &name.to_string())
+    }
+
     fn new(kind: Kind, max_mtu: usize, device: Option<Arc<dyn Device>>) -> Port {
         Port {
             traffic: qdisc::Traffic::default(),
@@ -712,13 +724,13 @@ pub fn init() {
 
 /// Adds the `lo` of a new network namespace, down.
 pub fn add_loopback(net: &Net) {
-    let lo = Arc::new(Interface {
-        net: net.clone(),
-        index: LOOPBACK,
-        name: Name::new(b"lo").expect("a short name"),
-        mac: Mac::ZERO,
-        port: Arc::new(Port::new(Kind::Loopback, LOOPBACK_MTU, None)),
-    });
+    let lo = Arc::new(Interface::new(
+        net.clone(),
+        LOOPBACK,
+        Name::new(b"lo").expect("a short name"),
+        Mac::ZERO,
+        Arc::new(Port::new(Kind::Loopback, LOOPBACK_MTU, None)),
+    ));
     lo.port.place.lock().publish(Place {
         net: net.clone(),
         index: LOOPBACK,

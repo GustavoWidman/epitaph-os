@@ -973,13 +973,8 @@ impl Draft {
     fn replace(&mut self, index: u32, name: Name, mac: Mac) -> Result<(), Errno> {
         let link = self.link_mut(index)?;
         let old = &link.interface;
-        link.interface = Arc::new(Interface {
-            net: old.net.clone(),
-            index,
-            name,
-            mac,
-            port: old.port.clone(),
-        });
+        let (net, port) = (old.net.clone(), old.port.clone());
+        link.interface = Arc::new(Interface::new(net, index, name, mac, port));
         self.change_link(index);
         Ok(())
     }

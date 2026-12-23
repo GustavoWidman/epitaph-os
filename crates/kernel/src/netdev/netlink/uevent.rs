@@ -98,7 +98,7 @@ pub fn announce_link(
 ) -> core::result::Result<(), Errno> {
     let event = Event {
         action,
-        path: &interface.path(),
+        path: interface.path(),
         subsystem: "net",
         first,
         keys: &interface.keys(),

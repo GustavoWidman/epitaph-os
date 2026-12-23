@@ -79,7 +79,7 @@ impl BlockDevice {
         {
             return Err(Errno::EINVAL);
         }
-        for entry in &entries {
+        for entry in entries.iter() {
             let What::Block(child) = &entry.what else {
                 continue;
             };
@@ -140,7 +140,7 @@ impl BlockDevice {
                 |entry| matches!(&entry.what, What::Block(block) if core::ptr::eq(self, &**block)),
             )
             .ok_or(Errno::ENODEV)?;
-        for entry in &entries {
+        for entry in entries.iter() {
             if entry
                 .parent
                 .as_ref()

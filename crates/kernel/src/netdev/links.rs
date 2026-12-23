@@ -105,13 +105,8 @@ fn attach(
             index,
         };
         port.place.lock().publish(place);
-        let interface = Arc::new(Interface {
-            net: net.clone(),
-            index,
-            name,
-            mac: wanted.mac,
-            port: port.clone(),
-        });
+        let port = port.clone();
+        let interface = Arc::new(Interface::new(net.clone(), index, name, wanted.mac, port));
         let mut link = Link::new(interface.clone(), wanted.mtu);
         link.group = wanted.group;
         link.alias = wanted.alias.into();

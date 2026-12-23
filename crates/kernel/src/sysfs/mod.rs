@@ -17,6 +17,7 @@ use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
 use core::cell::Cell;
 
 use abi::{Errno, Timespec};
+use places::At;
 use vfs::{
     inotify::Identity, Access, Dev, DirEntry, FileOps, FileSystem, FileType, Inode, Metadata,
     NameLock, NewNode, NodeKind, OpenFile, PollEvents, RenameMode, Result, SetAttr, WriteAt,
@@ -168,7 +169,7 @@ impl Node {
         Ok(match &self.thing {
             Thing::Machine => String::new(),
             Thing::Device(device) => device.path.clone(),
-            Thing::Interface(index) => self.link(*index)?.interface.path(),
+            Thing::Interface(index) => self.link(*index)?.interface.path().into(),
         })
     }
 
@@ -276,23 +277,42 @@ impl Node {
         }
         // The devices that are below, and the directories on the way there.
         let here = join(&self.place()?, at);
+        if !here.is_empty() && !here.starts_with("devices") {
+            return Ok(entries);
+        }
         let mut ways = Vec::new();
-        // Each lookup goes over all devices, so it copies nothing of those
-        // that it does not want.
-        let mut below = |path: &str, thing: &dyn Fn() -> Thing| match entry_towards(&here, path) {
-            Some((name, _)) if !is_wanted(name) => {}
-            Some((name, true)) => add(name, &thing(), String::new(), Content::Dir),
-            Some((name, false)) if ways.last().is_none_or(|last| last != name) => {
-                ways.push(String::from(name))
-            }
-            _ => {}
+        let mut below = |name: &str, thing: Option<Thing>| match thing {
+            Some(thing) => add(name, &thing, String::new(), Content::Dir),
+            None if ways.last().is_some_and(|last| last == name) => {}
+            None => ways.push(String::from(name)),
         };
-        if here.is_empty() || here.starts_with("devices") {
-            for device in all() {
-                below(&device.path, &|| Thing::Device(device.clone()));
+        let devices = all();
+        let config = self.tree.net.config();
+        let device = |device: &Arc<Device>| Thing::Device(device.clone());
+        let interface = |link: &Link| Thing::Interface(link.index());
+        if let Some(name) = wanted {
+            let path = join(&here, name);
+            match devices.at(&path) {
+                At::Thing(at) => below(name, Some(device(at))),
+                At::Way => below(name, None),
+                At::Nothing => {}
             }
-            for link in &self.tree.net.config().links {
-                below(&link.interface.path(), &|| Thing::Interface(link.index()));
+            for link in &config.links {
+                match entry_towards(&here, link.interface.path()) {
+                    Some((next, is_there)) if next == name => {
+                        below(name, is_there.then(|| interface(link)));
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            for (name, at) in devices.list(&here) {
+                below(name, at.map(device));
+            }
+            for link in &config.links {
+                if let Some((name, is_there)) = entry_towards(&here, link.interface.path()) {
+                    below(name, is_there.then(|| interface(link)));
+                }
             }
         }
         for name in ways {
