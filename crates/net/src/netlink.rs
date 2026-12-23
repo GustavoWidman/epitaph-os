@@ -141,6 +141,54 @@ pub mod info {
     pub const PEER: u16 = 1;
 }
 
+/// `IFLA_INFO_DATA` of tunnels without a GRE header.
+pub mod ifla_iptun {
+    pub const LINK: u16 = 1;
+    pub const LOCAL: u16 = 2;
+    pub const REMOTE: u16 = 3;
+    pub const TTL: u16 = 4;
+    pub const TOS: u16 = 5;
+    pub const ENCAP_LIMIT: u16 = 6;
+    pub const FLOWINFO: u16 = 7;
+    pub const FLAGS: u16 = 8;
+    pub const PROTO: u16 = 9;
+    pub const PMTUDISC: u16 = 10;
+    pub const RD_PREFIX: u16 = 11;
+    pub const RD_RELAY_PREFIX: u16 = 12;
+    pub const RD_PREFIX_LEN: u16 = 13;
+    pub const RD_RELAY_PREFIX_LEN: u16 = 14;
+    pub const ENCAP_TYPE: u16 = 15;
+    pub const ENCAP_FLAGS: u16 = 16;
+    pub const ENCAP_SPORT: u16 = 17;
+    pub const ENCAP_DPORT: u16 = 18;
+    pub const COLLECT_METADATA: u16 = 19;
+    pub const FWMARK: u16 = 20;
+}
+
+/// `IFLA_INFO_DATA` of tunnels with a GRE header.
+pub mod ifla_gre {
+    pub const LINK: u16 = 1;
+    pub const IFLAGS: u16 = 2;
+    pub const OFLAGS: u16 = 3;
+    pub const IKEY: u16 = 4;
+    pub const OKEY: u16 = 5;
+    pub const LOCAL: u16 = 6;
+    pub const REMOTE: u16 = 7;
+    pub const TTL: u16 = 8;
+    pub const TOS: u16 = 9;
+    pub const PMTUDISC: u16 = 10;
+    pub const ENCAP_LIMIT: u16 = 11;
+    pub const FLOWINFO: u16 = 12;
+    pub const FLAGS: u16 = 13;
+    pub const ENCAP_TYPE: u16 = 14;
+    pub const ENCAP_FLAGS: u16 = 15;
+    pub const ENCAP_SPORT: u16 = 16;
+    pub const ENCAP_DPORT: u16 = 17;
+    pub const COLLECT_METADATA: u16 = 18;
+    pub const IGNORE_DF: u16 = 19;
+    pub const FWMARK: u16 = 20;
+}
+
 /// `IFLA_INFO_DATA` of a `vlan`.
 pub mod ifla_vlan {
     pub const ID: u16 = 1;

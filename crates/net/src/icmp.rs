@@ -33,6 +33,8 @@ pub enum Error {
     TooBig(usize),
     /// It passed all the routers it may.
     HopLimit,
+    /// It entered all the tunnels it may, as the byte at this place says.
+    TooDeep(usize),
     /// The sender had better send to this router itself. IPv6 has a Neighbor
     /// Discovery message for that.
     Redirect(Ipv4Addr),
@@ -61,6 +63,10 @@ impl Error {
                     (v6::PACKET_TOO_BIG, 0)
                 }
                 Error::HopLimit => (v6::TIME_EXCEEDED, 0),
+                Error::TooDeep(at) => {
+                    rest = (at as u32).to_be_bytes();
+                    (v6::PARAMETER_PROBLEM, 0)
+                }
                 // The parameter problem points at the next header field,
                 // byte 6 of a header without extensions.
                 Error::Protocol => {
@@ -86,7 +92,7 @@ impl Error {
                     rest = gateway.octets();
                     (v4::REDIRECT, v4::REDIRECT_HOST)
                 }
-                Error::BeyondScope | Error::Filtered { .. } => return None,
+                Error::BeyondScope | Error::TooDeep(_) | Error::Filtered { .. } => return None,
             }
         };
         Some(Header {
@@ -353,6 +359,11 @@ impl Quoted {
             upper,
             payload_at: at + 8,
         })
+    }
+
+    /// Where what follows its IP header begins.
+    pub fn upper_at(&self) -> usize {
+        self.payload_at - self.upper.len()
     }
 
     pub fn source_port(&self) -> u16 {
