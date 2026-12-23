@@ -201,6 +201,22 @@ impl Terminal {
         }))
     }
 
+    /// Goes on as the terminal that the last kernel recorded as `left`. Says
+    /// what is wrong with one that no kernel records.
+    pub fn go_on_as(&self, left: &handover::parts::Terminal) -> Result<(), &'static str> {
+        self.change(|state, news| {
+            state.tty.go_on_as(left)?;
+            state.session = (left.session != 0).then_some(left.session);
+            state.exclusive = left.is_exclusive;
+            news.readers = true;
+            Ok(())
+        })
+    }
+
+    pub fn dev(&self) -> Dev {
+        self.dev
+    }
+
     /// Whether it is a line out of the machine, and no screen or pty.
     pub fn is_on_line(&self) -> bool {
         match self.line {

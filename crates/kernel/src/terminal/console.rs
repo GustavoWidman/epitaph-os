@@ -42,6 +42,12 @@ fn terminal() -> &'static Arc<Terminal> {
     CONSOLE.get().expect("console tty not initialized")
 }
 
+/// The line out of the machine whose device number is `dev`.
+pub fn line(dev: Dev) -> Option<Arc<Terminal>> {
+    let mut lines = [CONSOLE.get(), hvc::get()].into_iter().flatten();
+    lines.find(|terminal| terminal.dev == dev).cloned()
+}
+
 /// Opens `/dev/console`, which outlives every hangup.
 pub fn open() -> TerminalFile {
     let terminal = match preferred() {
