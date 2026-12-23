@@ -63,23 +63,27 @@ jobs:
           store: "true"
 
   unit:
-    name: unit tests
+    name: unit tests (${{ matrix.part }})
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [crates, services]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
         with:
-          cache: unit
+          cache: unit-${{ matrix.part }}
           shell: ci-unit
       # The images that the tests of ext4 write over and over are in memory, as
       # the disks of some machines take minutes for them.
       - name: Host tests
-        run: TMPDIR=/dev/shm cargo xtask host
+        run: TMPDIR=/dev/shm cargo xtask host --part ${{ matrix.part }}
       - uses: ./.github/actions/save
         with:
-          cache: unit
+          cache: unit-${{ matrix.part }}
 
   boot:
     name: ${{ matrix.arch }} on ${{ matrix.root }}${{ matrix.suffix }}

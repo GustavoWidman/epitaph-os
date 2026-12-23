@@ -6,34 +6,75 @@ use super::initramfs;
 use crate::platform::Target;
 use crate::utils::{run_command, side_by_side, workspace_root, Lane};
 
-/// Tests of more than a minute on one CPU, which would leave the others idle
-/// while the rest wait for them: the comparison of hundreds of service scripts
-/// with Bash, and changes to an indexed ext4 directory with each of their
-/// allocations and reads failing in turn.
-const ALONE: [&str; 2] = ["compare_with_bash", "names_in_an_index"];
+/// What CI gives a machine of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum HostPart {
+    /// The tests of the crates, which take the longest to build.
+    Crates,
+    /// Those of the service manager and of the NixOS systems, and all that
+    /// needs a release build.
+    Services,
+}
+
+/// The crate whose tests compare hundreds of service scripts with Bash, which
+/// takes more than a minute on one CPU.
+const SCRIPTS: &str = "service-script";
+
+/// A test of `vfs` that unpacks the initramfs, for which the service manager
+/// is built as for a release.
+const UNPACKS: &str = "the_built_initramfs_runs_sh_through_busybox";
+
+/// A test of more than a minute on one CPU, which would leave the others idle
+/// while the rest wait for it: changes to an indexed ext4 directory with each
+/// of their allocations and reads failing in turn.
+const ALONE: &str = "names_in_an_index";
 
 /// What looks at NixOS systems from outside: a comparison of the units of two
 /// versions of the modules, and a look for packages that the binary cache does
 /// not have.
 const SYSTEMS: [&str; 2] = ["nixos/test_restarts.py", "nixos/test_cached.py"];
 
-pub(crate) fn host() -> Result<(), String> {
+/// Runs the tests of `part`, or all of them.
+pub(crate) fn host(part: Option<HostPart>) -> Result<(), String> {
+    let mut lanes: Vec<Lane> = Vec::new();
+    if part != Some(HostPart::Services) {
+        lanes.push(Box::new(crates));
+    }
+    if part != Some(HostPart::Crates) {
+        lanes.extend(services());
+    }
+    side_by_side(lanes)
+}
+
+fn crates() -> Result<(), String> {
+    // The packages are the same each time, as cargo builds them for the
+    // features that all of them together ask for.
+    let test = |action: &str, options: &[&str]| {
+        let mut all = vec!["--workspace"];
+        for package in ["kernel", "loader", SCRIPTS] {
+            all.extend(["--exclude", package]);
+        }
+        all.extend(options);
+        cargo_test(action, &all)
+    };
+    test("build the tests of the crates", &["--no-run"])?;
     side_by_side(vec![
+        // In whatever crate it is: it is left out of all of them below.
+        Box::new(move || test(ALONE, &["--", "--exact", ALONE])),
+        Box::new(move || {
+            let others = ["--", "--exact", "--skip", ALONE, "--skip", UNPACKS];
+            test("tests of the crates", &others)
+        }),
+    ])
+}
+
+fn services() -> [Lane<'static>; 4] {
+    [
+        Box::new(|| cargo_test("tests of the service scripts", &["-p", SCRIPTS])),
         Box::new(|| {
-            side_by_side(vec![
-                // The tests of `vfs` unpack it.
-                Box::new(|| initramfs(Target::X86_64)),
-                Box::new(|| cargo_test("build the host tests", &["--no-run"])),
-            ])?;
-            let mut others = vec!["--", "--exact"];
-            let mut lanes: Vec<Lane> = Vec::new();
-            for test in ALONE {
-                others.extend(["--skip", test]);
-                // In whatever crate it is: it is left out of all of them below.
-                lanes.push(Box::new(move || cargo_test(test, &["--", "--exact", test])));
-            }
-            lanes.push(Box::new(move || cargo_test("host tests", &others)));
-            side_by_side(lanes)
+            initramfs(Target::X86_64)?;
+            let options = ["-p", "vfs", "--test", "initramfs", "--", "--exact", UNPACKS];
+            cargo_test(UNPACKS, &options)
         }),
         Box::new(|| {
             // A workspace of its own, which `--workspace` leaves out.
@@ -51,17 +92,14 @@ pub(crate) fn host() -> Result<(), String> {
             }
             Ok(())
         }),
-    ])
+    ]
 }
 
-/// The packages are the same each time, as cargo builds them for the features
-/// that all of them together ask for.
 fn cargo_test(action: &str, options: &[&str]) -> Result<(), String> {
     let mut command = Command::new("cargo");
     command
         .current_dir(workspace_root())
-        .args(["test", "--locked", "--workspace"])
-        .args(["--exclude", "kernel", "--exclude", "loader"])
+        .args(["test", "--locked"])
         .args(options);
     run_command(&mut command, action)
 }
