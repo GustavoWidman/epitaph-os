@@ -653,6 +653,7 @@ fn command(command: &Command, run: Run, every_prefix: bool) -> Value {
                 (command.privileges == Privileges::Full, "privileged"),
                 (command.privileges == Privileges::NoUser, "no-setuid"),
                 (command.literal, "no-env-expand"),
+                (command.shell, "via-shell"),
             ];
             let set = prefixes.into_iter().filter(|(set, _)| *set);
             strings(set.map(|(_, name)| name))
