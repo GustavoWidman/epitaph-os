@@ -404,11 +404,14 @@ impl State {
     }
 
     /// Whether the other end of a pair may not give its bytes directly. In the
-    /// handshake it may not, as a full accept queue can still refuse them.
+    /// handshake it may not, as a full accept queue can still refuse them. Nor
+    /// while a deferred listener waits for the first of them, which it hears of
+    /// only by a segment.
     fn wants_segments(&self) -> bool {
         let is_open = matches!(&self.phase, Phase::Connected(connection)
             if connection.state() != TcpState::SynReceived);
-        self.filter.is_set() || !is_open
+        let is_deferred = self.parent.is_some() && self.options.defer_accept != 0;
+        self.filter.is_set() || !is_open || is_deferred
     }
 
     /// Whether the connection would go to an accept queue that is full.
@@ -2090,6 +2093,7 @@ impl TcpSocket {
         if ready && !events.has(Events::CLOSED) {
             state.defer_until = None;
             if let Some(parent) = state.parent.take() {
+                state.tell_pair();
                 self.net.inet.stats.count(false, Stat::TcpPassiveOpens);
                 after.to_parent = Some(parent);
             }
@@ -2642,9 +2646,7 @@ impl TcpSocket {
         });
         state.filter = filter;
         state.local_path = path.local;
-        // A deferred listener needs an input event on the child's first
-        // data. Direct local delivery wakes only the child.
-        if options.defer_accept == 0 && path.local.is_some() && arrived.index == LOOPBACK {
+        if path.local.is_some() && arrived.index == LOOPBACK {
             let (pair, end) = Pair::new(child.as_end(&state), begins);
             state.pair = Some(end);
             *child.offer.lock() = Some(pair);
