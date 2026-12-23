@@ -153,7 +153,7 @@ impl<D: Device> Volume<D> {
         Inode::decode(self.tree.get(Key(id, INODE, 0))?.ok_or(Error::Missing)?)
     }
 
-    pub(super) fn inode_change(&self, id: u64, mut inode: Inode) -> Result<Change> {
+    pub(super) fn inode_change(&self, id: u64, mut inode: Inode) -> Result<Item> {
         inode.generation = self.next_generation()?;
         Ok((Key(id, INODE, 0), Some(inode.encode())))
     }
@@ -180,6 +180,6 @@ impl<D: Device> Volume<D> {
         }
         self.reserve(Needs::IN_PLACE)?;
         let change = self.inode_change(id, inode)?;
-        self.record(vec![change])
+        self.record([change].into())
     }
 }

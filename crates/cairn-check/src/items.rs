@@ -436,7 +436,7 @@ impl State {
         }
     }
 
-    pub(super) fn verify_data(&mut self, scan: &mut Scan<'_>) {
+    pub(super) fn verify_data(&mut self, scan: &mut Scan<'_, impl Device>) {
         let mut data = [0; BLOCK];
         for block in self.unread.drain(..) {
             let a = self.blocks.get_mut(&block).unwrap();

@@ -2,7 +2,7 @@ use super::*;
 use items::{extent, last_byte};
 
 impl Prefix {
-    pub(super) fn log(&mut self, scan: &mut Scan<'_>) {
+    pub(super) fn log(&mut self, scan: &mut Scan<'_, impl Device>) {
         let mut buf = vec![0; 512];
         while self.sectors < RING {
             let offset = (self.head + self.sectors) % RING;
@@ -104,13 +104,13 @@ impl Prefix {
 impl Prefix {
     /// Whether the checksum of the `len` bytes at an offset of the ring is
     /// that of a record.
-    fn is_record(&self, scan: &mut Scan<'_>, offset: u32, len: usize) -> bool {
+    fn is_record(&self, scan: &mut Scan<'_, impl Device>, offset: u32, len: usize) -> bool {
         let mut buf = Vec::new();
         scan.record(offset, len, &mut buf) && checksum(&buf[..len - 4]) == word(&buf[len - 4..])
     }
 }
 
-impl Scan<'_> {
+impl<D: Device> Scan<'_, D> {
     /// Reads the sectors with the `len` bytes of a record.
     fn record(&mut self, offset: u32, len: usize, buf: &mut Vec<u8>) -> bool {
         let sectors = len.div_ceil(512) as u32;
@@ -122,7 +122,7 @@ impl Scan<'_> {
 }
 
 impl State {
-    fn direct(&self, scan: &mut Scan<'_>, v: &[u8], at: &str) -> bool {
+    fn direct(&self, scan: &mut Scan<'_, impl Device>, v: &[u8], at: &str) -> bool {
         let Some((start, n)) = extent(v) else {
             return true;
         };

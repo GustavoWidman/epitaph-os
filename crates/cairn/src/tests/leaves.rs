@@ -81,7 +81,8 @@ fn a_leaf_that_loses_all_items_gets_new_ones() -> Result<()> {
         .collect();
     assert!((10..1000).contains(&items.len()), "one leaf is there");
     let first = items[0].0;
-    let mut changes: Vec<Change> = items.iter().map(|(key, _)| (*key, None)).collect();
+    let mut changes = Changes::new();
+    changes.extend(items.iter().map(|(key, _)| (*key, None)));
     changes.extend(items.iter().map(|(key, value)| (*key, Some(value.clone()))));
     fs.reserve(Needs {
         range: Some((first, items[items.len() - 1].0)),

@@ -3,11 +3,43 @@
 #![forbid(unsafe_code)]
 
 extern crate alloc;
-use alloc::boxed::Box;
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
 const SECTORS: u32 = 8;
+const BLOCK: usize = 4096;
+
+/// A block of data in memory. It stays as it is, and a clone is the same
+/// memory, so that the volume can hold what the device is still writing.
+pub trait Block: Clone {
+    /// All of its 4096 bytes.
+    fn bytes(&self) -> &[u8];
+    /// A block with up to 4096 bytes of `data`, and zeros after them.
+    fn copy(data: &[u8]) -> Result<Self>;
+}
+
+/// A [`Block`] for devices without memory of their own.
+#[derive(Clone)]
+pub struct HeapBlock(Arc<[u8]>);
+
+impl Block for HeapBlock {
+    fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    fn copy(data: &[u8]) -> Result<Self> {
+        if data.len() == BLOCK {
+            return Ok(Self(data.into()));
+        }
+        let mut block = data.to_vec();
+        block.resize(BLOCK, 0);
+        Ok(Self(block.into()))
+    }
+}
 
 pub trait Device {
+    /// What it writes without a copy.
+    type Block: Block;
+
     fn blocks(&self) -> u32;
     fn read_sectors(&mut self, sector: u64, data: &mut [u8]) -> Result<()>;
     fn write_sectors(&mut self, sector: u64, data: &[u8]) -> Result<()>;
@@ -43,6 +75,27 @@ pub trait Device {
         places
             .iter_mut()
             .try_for_each(|(block, data)| self.read(*block, data))
+    }
+    /// Makes a block with `data`, and zeros after it.
+    fn block(&mut self, data: &[u8]) -> Result<Self::Block> {
+        Self::Block::copy(data)
+    }
+    /// Writes `blocks`, which are 1 MiB at most, one after the other from
+    /// `block` on.
+    fn write_blocks(&mut self, block: u32, blocks: Vec<Self::Block>) -> Result<()> {
+        match &blocks[..] {
+            [one] => self.write(block, one.bytes()),
+            _ => {
+                let mut data = Vec::with_capacity(blocks.len() * BLOCK);
+                blocks.iter().for_each(|one| data.extend(one.bytes()));
+                self.write(block, &data)
+            }
+        }
+    }
+    /// Writes `parts`, which are whole sectors together and 1 MiB at most, as
+    /// if they were in one piece.
+    fn write_parts(&mut self, sector: u64, parts: &[&[u8]]) -> Result<()> {
+        self.write_sectors(sector, &parts.concat())
     }
     fn write(&mut self, block: u32, data: &[u8]) -> Result<()> {
         self.write_sectors(u64::from(block) * u64::from(SECTORS), data)

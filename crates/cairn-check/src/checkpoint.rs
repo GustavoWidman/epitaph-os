@@ -27,7 +27,7 @@ fn map_levels(blocks: u32) -> Vec<u32> {
 }
 
 impl Prefix {
-    pub(super) fn checkpoint(&mut self, scan: &mut Scan<'_>) -> bool {
+    pub(super) fn checkpoint(&mut self, scan: &mut Scan<'_, impl Device>) -> bool {
         let blocks = scan.disk.blocks();
         if blocks < FIRST + 22 {
             scan.report.errors.push("block 0: volume too small".into());
@@ -132,7 +132,7 @@ impl Prefix {
 impl State {
     fn node(
         &mut self,
-        scan: &mut Scan<'_>,
+        scan: &mut Scan<'_, impl Device>,
         ptr: Pointer,
         low: Key,
         high: Option<Key>,
@@ -240,7 +240,7 @@ impl State {
         }
     }
 
-    fn maps(&self, scan: &mut Scan<'_>, root: &[u8]) {
+    fn maps(&self, scan: &mut Scan<'_, impl Device>, root: &[u8]) {
         // Construct the expected bitmaps from the reachable blocks. Keep
         // only nonempty pages of allocation bits on sparse devices.
         let mut used = HashMap::new();

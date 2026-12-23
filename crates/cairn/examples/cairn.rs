@@ -32,6 +32,8 @@ fn position(sector: u64, len: usize) -> Result<usize> {
 }
 
 impl Device for Disk<'_> {
+    type Block = cairn::HeapBlock;
+
     fn blocks(&self) -> u32 {
         (CAPACITY / BLOCK) as u32
     }

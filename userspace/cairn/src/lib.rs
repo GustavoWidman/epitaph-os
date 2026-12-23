@@ -115,6 +115,8 @@ pub fn explain(error: Error) -> String {
 }
 
 impl Device for Image {
+    type Block = cairn::HeapBlock;
+
     fn blocks(&self) -> u32 {
         self.blocks
     }

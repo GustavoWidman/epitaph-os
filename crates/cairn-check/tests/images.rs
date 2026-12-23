@@ -17,6 +17,8 @@ const B: usize = 4096;
 struct Image(BTreeMap<u32, Vec<u8>>);
 
 impl Device for Image {
+    type Block = cairn_device::HeapBlock;
+
     fn blocks(&self) -> u32 {
         END
     }

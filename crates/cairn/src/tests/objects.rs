@@ -1044,7 +1044,7 @@ fn a_mount_reads_many_nodes_at_once() -> Result<()> {
 
 /// Has a record in the log that the volume would not write, but whose
 /// checksum is good.
-fn forge(fs: &mut Volume<Disk>, changes: &[Change]) -> Result<()> {
+fn forge(fs: &mut Volume<Disk>, changes: &[Item]) -> Result<()> {
     for (key, value) in changes {
         fs.pending.item(*key, value.as_deref());
     }
@@ -1377,5 +1377,68 @@ fn large_records_go_in_pieces() -> Result<()> {
             assert_eq!(out, &data[i..60_000 + i]);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn stored_blocks_are_what_their_bytes_would_be() -> Result<()> {
+    let blocks_of = |data: &[u8]| -> Result<Vec<HeapBlock>> {
+        data.chunks(BLOCK).map(HeapBlock::copy).collect()
+    };
+    for seed in 0..40 {
+        let mut rng = Rng(seed + 1);
+        let mut volumes = [format_disk(Disk::default())?, format_disk(Disk::default())?];
+        let id = volumes[0].file(ROOT, b"x", b"")?;
+        assert_eq!(volumes[1].file(ROOT, b"x", b"")?, id);
+        for step in 0..60 {
+            let start = rng.below(24);
+            let most = [BLOCK, 5 * BLOCK, 30 * BLOCK][rng.below(3)];
+            let data = vec![step + 1; 1 + rng.below(most)];
+            let [bytes, blocks] = &mut volumes;
+            bytes.store(id, start * BLOCK, &data, Some(9), false)?;
+            blocks.store_blocks(id, start, &blocks_of(&data)?, data.len(), Some(9), false)?;
+            for fs in &mut volumes {
+                match step % 16 {
+                    3 => fs.truncate(id, start * BLOCK + 77)?,
+                    7 => fs.log()?,
+                    15 => fs.checkpoint()?,
+                    _ => {}
+                }
+            }
+            let size = volumes[0].inode(id)?.size;
+            assert_eq!(volumes[1].inode(id)?, volumes[0].inode(id)?);
+            let mut read = [vec![0; size], vec![0; size]];
+            for (fs, read) in volumes.iter_mut().zip(&mut read) {
+                assert_eq!(fs.read(id, 0, read)?, size);
+            }
+            assert!(read[0] == read[1], "seed {seed}, step {step}");
+        }
+        let [bytes, blocks] = volumes.map(|mut fs| {
+            fs.fsync(id)?;
+            clean(&mut fs.disk);
+            Ok(fs.disk)
+        });
+        assert!(bytes?.sectors == blocks?.sectors, "seed {seed}");
+    }
+    Ok(())
+}
+
+#[test]
+fn stored_blocks_are_not_copied() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    let id = fs.file(ROOT, b"x", &[1; 4 * BLOCK])?;
+    fs.checkpoint()?;
+    let data = [HeapBlock::copy(&[2; BLOCK])?, HeapBlock::copy(&[3; 10])?];
+    fs.store_blocks(id, 3, &data, BLOCK + 10, None, false)?;
+    for (index, block) in (3..).zip(&data) {
+        let Place::Memory(found) = fs.place(id, index)? else {
+            panic!("the log has it");
+        };
+        assert_eq!(found.as_ptr(), block.bytes().as_ptr());
+    }
+    assert_eq!(
+        fs.store_blocks(id, 0, &data, BLOCK, None, false),
+        Err(Error::Invalid)
+    );
     Ok(())
 }

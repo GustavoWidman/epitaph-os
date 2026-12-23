@@ -485,8 +485,8 @@ impl Tree {
 
     /// Fails with [`Error::Absent`] unless [`set`](Self::set) and
     /// [`edit`](Self::edit) find the leaves for all of `changes`.
-    pub fn need_for(&self, changes: &[Change]) -> Result<()> {
-        for (key, _) in changes {
+    pub fn need_for<B>(&self, changes: &Changes<B>) -> Result<()> {
+        for Change { key, .. } in &changes.0 {
             match key.1 {
                 FREE => {}
                 // It changes the extent that has the block.

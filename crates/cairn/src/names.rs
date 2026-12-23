@@ -208,7 +208,7 @@ impl<D: Device> Volume<D> {
             .sum::<usize>();
         self.reserve(Needs::object(self.next, blocks, items))?;
         let id = self.next;
-        let mut changes = Vec::new();
+        let mut changes = Changes::new();
         let links = u32::from(name.is_some());
         changes.push(self.inode_change(id, new.inode(links, data.len(), self.now))?);
         match name {
@@ -223,7 +223,9 @@ impl<D: Device> Volume<D> {
             if blocks == 0 {
                 changes.push((Key(id, INLINE, 0), Some(data.to_vec())));
             } else {
-                self.allocate(id, 0, data, data.len() < data::DIRECT, &mut changes)?;
+                let is_logged = data.len() < data::DIRECT;
+                let data = self.data(data)?;
+                self.allocate(id, 0, &data.blocks, data.len, is_logged, &mut changes)?;
             }
         }
         self.record(changes)?;
@@ -237,7 +239,7 @@ impl<D: Device> Volume<D> {
         kind: Kind,
         parent: u64,
         name: &[u8],
-        changes: &mut Vec<Change>,
+        changes: &mut Changes<D::Block>,
     ) -> Result<()> {
         let key = self.name_slot(parent, name)?.free()?;
         changes.push((key, Some(name_value(id, kind, name))));
@@ -247,7 +249,7 @@ impl<D: Device> Volume<D> {
     }
 
     /// The inode of a directory in which a name came, went or changed.
-    fn touch(&self, directory: u64) -> Result<Change> {
+    fn touch(&self, directory: u64) -> Result<Item> {
         let mut inode = self.inode(directory)?;
         inode.mtime = self.now;
         inode.ctime = self.now;
@@ -268,7 +270,7 @@ impl<D: Device> Volume<D> {
             return Err(Error::Invalid);
         }
         self.reserve(Needs::NAMES)?;
-        let mut changes = Vec::new();
+        let mut changes = Changes::new();
         if inode.links == 0 {
             changes.push((Key(0, ORPHAN, id), None));
         }
@@ -390,7 +392,7 @@ impl<D: Device> Volume<D> {
             _ => None,
         };
 
-        let mut changes = Vec::new();
+        let mut changes = Changes::new();
         let old_key = Key(from, NAME, source_key);
         // The parent items of the source, then those of the other side.
         let gone = self.parent_slot(source, from, old)?;
@@ -434,7 +436,7 @@ impl<D: Device> Volume<D> {
         from: u64,
         to: u64,
         whiteout: Option<((u32, u32), Key, &[u8])>,
-        changes: &mut Vec<Change>,
+        changes: &mut Changes<D::Block>,
     ) -> Result<()> {
         if let Some(((uid, gid), key, name)) = whiteout {
             let id = self.next;
@@ -477,7 +479,7 @@ impl<D: Device> Volume<D> {
         self.check_empty(id)?;
         self.reserve(Needs::REMOVAL)?;
         let large = !keep && self.goes_in_parts(id)?;
-        let mut changes = vec![(key, None)];
+        let mut changes = Changes::from([(key, None)]);
         self.drop_name(id, parent, name, keep || large, &mut changes)?;
         changes.push(self.touch(parent)?);
         self.record(changes)?;
@@ -499,7 +501,7 @@ impl<D: Device> Volume<D> {
         parent: u64,
         name: &[u8],
         keep: bool,
-        changes: &mut Vec<Change>,
+        changes: &mut Changes<D::Block>,
     ) -> Result<()> {
         let mut inode = self.inode(id)?;
         inode.links = inode.links.checked_sub(1).ok_or(Error::Corrupt)?;
@@ -581,7 +583,7 @@ impl<D: Device> Volume<D> {
         while self.shrink(id)? {}
         self.attempt(|fs| {
             fs.reserve(Needs::REMOVAL)?;
-            let mut changes = Vec::new();
+            let mut changes = Changes::new();
             fs.delete_object(id, &mut changes)?;
             fs.record(changes)
         })
@@ -642,7 +644,7 @@ impl<D: Device> Volume<D> {
         truncated
     }
 
-    fn delete_object(&self, id: u64, changes: &mut Vec<Change>) -> Result<()> {
+    fn delete_object(&self, id: u64, changes: &mut Changes<D::Block>) -> Result<()> {
         let orphan = Key(0, ORPHAN, id);
         if self.tree.get(orphan)?.is_some() {
             changes.push((orphan, None));

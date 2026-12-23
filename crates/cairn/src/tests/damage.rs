@@ -103,6 +103,8 @@ impl Image {
 }
 
 impl Device for Image {
+    type Block = HeapBlock;
+
     fn blocks(&self) -> u32 {
         self.capacity
     }

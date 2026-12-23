@@ -142,6 +142,8 @@ impl SparseDisk {
 }
 
 impl Device for SparseDisk {
+    type Block = cairn::HeapBlock;
+
     fn blocks(&self) -> u32 {
         self.capacity
     }
