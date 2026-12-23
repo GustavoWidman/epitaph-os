@@ -3,6 +3,7 @@
 
 use alloc::{collections::BTreeMap, format, sync::Arc, vec, vec::Vec};
 use core::{
+    ops::Range,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Duration,
 };
@@ -84,14 +85,22 @@ const LOG_BLOCKS: u32 = 65538;
 
 type Sector = [u8; SECTOR_SIZE as usize];
 
-/// The sectors of a disk that are not zero.
+/// So many sectors that follow each other are copied together when one of
+/// them changes after a copy of the disk was made.
+const CHUNK: u64 = 64;
+
+type Chunk = [Option<Arc<Sector>>; CHUNK as usize];
+
+/// The sectors of a disk that are not zero, in chunks. A copy shares them, as
+/// each flush makes one.
 #[derive(Clone, Default)]
-struct Sectors(BTreeMap<u64, Arc<Sector>>);
+struct Sectors(BTreeMap<u64, Arc<Chunk>>);
 
 impl Sectors {
     fn get(&self, sector: u64, data: &mut [u8]) {
         for (at, piece) in (sector..).zip(data.chunks_mut(SECTOR_SIZE as usize)) {
-            match self.0.get(&at) {
+            let chunk = self.0.get(&(at / CHUNK));
+            match chunk.and_then(|chunk| chunk[(at % CHUNK) as usize].as_ref()) {
                 Some(bytes) => piece.copy_from_slice(&bytes[..piece.len()]),
                 None => piece.fill(0),
             }
@@ -100,8 +109,27 @@ impl Sectors {
 
     fn put(&mut self, sector: u64, data: &[u8]) {
         for (at, piece) in (sector..).zip(data.chunks(SECTOR_SIZE as usize)) {
-            self.0.insert(at, Arc::new(piece.try_into().unwrap()));
+            let chunk = self.0.entry(at / CHUNK);
+            let chunk = chunk.or_insert_with(|| Arc::new([const { None }; CHUNK as usize]));
+            let sector = Arc::new(piece.try_into().unwrap());
+            Arc::make_mut(chunk)[(at % CHUNK) as usize] = Some(sector);
         }
+    }
+
+    fn all(&self) -> impl Iterator<Item = &Arc<Sector>> {
+        self.0.values().flat_map(|chunk| chunk.iter().flatten())
+    }
+
+    /// Those of `range`, to change them.
+    fn all_mut(&mut self, range: Range<u64>) -> impl Iterator<Item = &mut Arc<Sector>> {
+        let chunks = range.start / CHUNK..range.end.div_ceil(CHUNK);
+        self.0.range_mut(chunks).flat_map(move |(&at, chunk)| {
+            let sectors = (at * CHUNK..).zip(Arc::make_mut(chunk));
+            let sectors = sectors.filter(|(sector, _)| range.contains(sector));
+            sectors
+                .filter_map(|(_, sector)| sector.as_mut())
+                .collect::<Vec<_>>()
+        })
     }
 }
 
@@ -227,7 +255,7 @@ impl Fragile {
     fn count(&self, byte: u8) -> usize {
         let written = self.written.lock();
         let is_full = |sector: &&Arc<Sector>| sector.iter().all(|&b| b == byte);
-        written.0.values().filter(is_full).count()
+        written.all().filter(is_full).count()
     }
 
     fn serve(&self, request: &Request) {
@@ -240,7 +268,7 @@ impl Fragile {
             let wiped = Arc::new(WIPED);
             for sectors in [&self.written, &self.durable] {
                 let range = request.sector..request.sector + request.sectors;
-                for (_, sector) in sectors.lock().0.range_mut(range) {
+                for sector in sectors.lock().all_mut(range) {
                     *sector = wiped.clone();
                 }
             }
@@ -1820,7 +1848,7 @@ fn failed_write() -> TestResult {
         "syncfs does not tell of a failed write",
     )?;
     disk.fails_writes.store(false, Ordering::Relaxed);
-    let before = disk.written.lock().0.len();
+    let before = disk.written.lock().all().count();
     check(
         lost.write_at(WriteAt::Offset(0), &data).is_err() || lost.fsync(false).is_err(),
         "a volume with a lost write takes more",
@@ -1831,7 +1859,7 @@ fn failed_write() -> TestResult {
     )?;
     check(fs.sync().is_err(), "sync hid a lost write")?;
     check(
-        disk.written.lock().0.len() == before,
+        disk.written.lock().all().count() == before,
         "something was written after a lost write",
     )?;
     let good = root.lookup(b"good").map_err(|_| "a file is gone")?;
@@ -2083,7 +2111,7 @@ fn bad_data() -> TestResult {
     crate::fs::caches::reclaim(usize::MAX);
     let page = &data[2 * PAGE_SIZE..3 * PAGE_SIZE];
     let mut found = 0;
-    for sector in disk.written.lock().0.values_mut() {
+    for sector in disk.written.lock().all_mut(0..u64::MAX) {
         if **sector == page[..SECTOR_SIZE as usize] {
             Arc::make_mut(sector)[77] ^= 1;
             found += 1;
