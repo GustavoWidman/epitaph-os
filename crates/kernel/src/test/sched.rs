@@ -159,6 +159,7 @@ pub(super) const TESTS: &[Test] = &[
     ("disk_wait_time", disk_wait_time),
     ("interrupt_time", interrupt_time),
     ("endless_work", endless_work),
+    ("share_of_endless_work", share_of_endless_work),
 ];
 
 /// A thread that serves lets the others of its CPU run while its work never
@@ -169,6 +170,31 @@ fn endless_work() -> TestResult {
     let serve = move || sched::serve(|| owner.work().then_some(()), |()| {});
     sched::spawn("endless-work", serve).map_err(|_| "cannot spawn a thread")?;
     hog.wait()
+}
+
+/// A thread that serves work without an end gets its share of a CPU where
+/// another one is as busy, and leaves that its own.
+fn share_of_endless_work() -> TestResult {
+    const BUSY: Duration = Duration::from_millis(200);
+    let here = CpuSet(1 << percpu::this().id);
+    let (join, end) = (Join::new(), time::now() + BUSY);
+    let is_over = move || time::now() >= end;
+    let serves = join.spawn_on(here, move || {
+        sched::serve(|| (!is_over()).then_some(()), |()| {});
+        Ok(())
+    })?;
+    let computes = join.spawn_on(here, move || {
+        while !is_over() {
+            sched::reschedule_if_needed();
+        }
+        Ok(())
+    })?;
+    join.wait(2)?;
+    let [one, other] = [serves, computes].map(|task| task.time().ran);
+    check(
+        one >= other / 4 && other >= one / 4,
+        "one of two busy threads had the CPU",
+    )
 }
 
 /// User and system time share what a task ran as its ticks do, add up to it,
