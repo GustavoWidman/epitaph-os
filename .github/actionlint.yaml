@@ -1,6 +1,6 @@
 # actionlint 1.7.12 does not know `queue`, which GitHub has:
 # https://docs.github.com/actions/concepts/workflows-and-actions/concurrency
 paths:
-  .github/{workflows/check,measure}.yml:
+  .github/{workflows/check,workflows/release,measure}.yml:
     ignore:
       - '^unexpected key "queue" for "concurrency" section'

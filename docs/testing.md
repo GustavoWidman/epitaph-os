@@ -1124,7 +1124,7 @@ Each of these boots takes a machine of its own, with systemd-boot, an ESP and an
 
 In all four the host asks the machine's sshd for its greeting several times a second. It prints when the first answer came and the longest silence, which has a limit. After a boot that fails or hangs it also prints and limits the time to the reset and until NixOS answers.
 
-`tests/nixos/installed.nix` has the generations and `tests/nixos/installed.sh` the steps, which run on both systems and check what started, what the other system left and what a switch changed. `crates/xtask/src/test/installed.rs` has the order of the boots. After each one the host checks the root with `e2fsck -fn`, on a copy whose journal was replayed if the boot crashed. The build also checks that a generation does not evaluate if its half for Epitaph does not, and that the service that confirms a boot gets the number of `boot.epitaph.restarts` for 0, 1 and the default. `EPITAPH_PACKAGE=DIR` has the machine run a package that is there already, as `cargo xtask package ARCH DIR` makes it, instead of one built for the test.
+`tests/nixos/installed.nix` has the generations and `tests/nixos/installed.sh` the steps, which run on both systems and check what started, what the other system left and what a switch changed. `crates/xtask/src/test/installed.rs` has the order of the boots. After each one the host checks the root with `e2fsck -fn`, on a copy whose journal was replayed if the boot crashed. The build also checks that a generation does not evaluate if its half for Epitaph does not, and that the service that confirms a boot gets the number of `boot.epitaph.restarts` for 0, 1 and the default. `EPITAPH_PACKAGE=DIR` has the machine run a package that is there already, as `cargo xtask package ARCH DIR` or the flake's package `epitaph` makes it, instead of one built for the test.
 
 ### A server test
 
@@ -1308,6 +1308,17 @@ No job may take more than 15 minutes, which its `timeout-minutes` enforces, and 
 
 GitHub runs 40 jobs of the repository at a time. To measure something on its runners, copy `.github/measure.yml` to `.github/workflows/measure.yml` on a branch `measure/<name>` and push it; the branch may change the matrix, the steps, their environment and `timeout-minutes`, but not `concurrency`, `max-parallel` or `continue-on-error`. The runs of all these branches wait for each other, as do those of `check` that such a branch starts by hand, so both together take 22 runners at most.
 
-`.github/workflows/release.yml` starts with a tag `v*` that names the version in `Cargo.toml`. It refuses a commit that is not on `main` or for which `check` has not passed there. It then builds the package for both architectures, has the machines of [`boot::nixos-installed-*`](#the-installed-machine) run each of them, and publishes them if both get through. `EPITAPH_PACKAGE` below [the installed machine](#the-installed-machine) does the same by hand.
+`.github/workflows/release.yml` runs after each merge and makes a release if the version in `Cargo.toml` has none. Its jobs follow each other, and one that fails leaves the release before it in place:
+
+| Job | What it does |
+|---|---|
+| `A version without a release` | Ends the run if the version is released. |
+| `Checks that passed for this tree` | Looks for a run of `check` that passed for the same files, which the pull request mostly has. Otherwise it waits for the run on `main`. It takes the files of a run from GitHub's API, and only runs for branches of this repository count. |
+| `Package for x86_64`, `Package for aarch64` | Build the flake's package `epitaph`, each on a runner of its own architecture, upload it to the binary cache and pack the same files into an archive. |
+| `Installed on x86_64`, `Installed on aarch64` | Fetch the package that [the module](installed.md) gives a machine, with building forbidden, and have the machines of [`boot::nixos-installed-*`](#the-installed-machine) run it. `EPITAPH_PACKAGE` below [the installed machine](#the-installed-machine) does the same by hand. |
+| `Tag and release` | Publishes the archives with a tag at the merged commit. |
+| `Move stable` | Pins the package in the cache, where the three releases before it stay as well, and moves the branch `stable` forward to the commit. It leaves `stable` alone unless the repository's variable `MOVE_STABLE` is `true`. |
+
+After a failure, run the failed jobs again, or merge a repair: the version has no release yet, so the next merge makes it. A run that comes late does not move `stable` back.
 
 `.github/actions/setup` installs Nix, enters `devShells.ci` or, for the unit tests, `devShells.ci-unit`, which hold less than the shell for work, and restores two caches. One holds what cache.nixos.org has not of the shell, of the NixOS systems and of liburing's tests, as a binary cache in a directory, keyed by the files they are built from. The other holds the crates each job built in its last run on `main`, where every run builds them from nothing. cargo takes a file that is newer than a build for a changed one, and a checkout makes every file new, so `sources` dates the files that are what they were for that build back to before it. `.github/actions/save` keeps both. Only `main` keeps builds of crates, and a branch keeps a binary cache only if it changes more of it than the files under `nixos/`, which take seconds to build: GitHub holds 10 GB for a repository, and those of a branch would push out those of `main`.

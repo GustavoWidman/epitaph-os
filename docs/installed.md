@@ -4,7 +4,7 @@ A machine that runs NixOS with systemd-boot can run Epitaph from the same root f
 
 ```nix
 {
-  inputs.epitaph.url = "github:GustavoWidman/epitaph-os";
+  inputs.epitaph.url = "github:GustavoWidman/epitaph-os/stable";
   outputs = { nixpkgs, epitaph, ... }: {
     nixosConfigurations.machine = nixpkgs.lib.nixosSystem {
       modules = [
@@ -18,6 +18,33 @@ A machine that runs NixOS with systemd-boot can run Epitaph from the same root f
 ```
 
 Then run `nixos-rebuild switch` or `boot`, and restart. The first boot of Epitaph also finds out whether [the firmware counts boots](#the-count). Later switches work from either system.
+
+## Updates and the binary cache
+
+The branch `stable` is the last released commit of `main`. `nix flake update epitaph` takes the next release, and nothing else has to change. A machine has booted each release before `stable` moves to it.
+
+A binary cache has the kernel, the loader and the programs of the releases for `x86_64-linux` and `aarch64-linux`, so that no machine has to compile them:
+
+```nix
+{
+  nix.settings.extra-substituters = [ "https://cache.r3dlust.com" ];
+  nix.settings.extra-trusted-public-keys = [
+    "cache.r3dlust.com-1:Wdkf9mes2ued0P7C7CL3Jax1b4KPuJwQpM3h4G/Z+yI="
+  ];
+}
+```
+
+These settings work from the switch after the one that adds them. For the first, pass them to `nixos-rebuild` as `--option extra-substituters` and `--option extra-trusted-public-keys`, as root.
+
+Leave `inputs.epitaph.inputs.nixpkgs.follows` out of the machine's flake. The input `epitaph` keeps a nixpkgs of its own, for the package alone, and with another one every machine compiles.
+
+Nix compiles the package instead, for some minutes and with a Rust toolchain that it downloads, in these cases:
+
+- The cache does not answer. `fallback = true` in the Nix settings is needed if it fails in the middle of a download.
+- The input `epitaph` follows another nixpkgs. The programs then come from another compiler and have another store path.
+- The input names a commit that is not a release, such as the head of `main`, or a release with more than three after it.
+
+The result is the same system. The [releases](https://github.com/GustavoWidman/epitaph-os/releases) have the same programs as archives, for `boot.epitaph.package` on a machine that should do neither.
 
 ## Options
 
