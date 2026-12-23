@@ -2352,6 +2352,18 @@ impl FileSystem for Ext4Fs {
         Some(self.shared.fs.read().stats().uuid)
     }
 
+    fn may_set_uuid(&self) -> vfs::Result<()> {
+        match self.shared.fs.read().takes_uuid() {
+            true => Ok(()),
+            false => Err(Errno::EOPNOTSUPP),
+        }
+    }
+
+    fn set_uuid(&self, uuid: [u8; 16]) -> vfs::Result<()> {
+        self.may_set_uuid()?;
+        self.shared.change_superblocks(|fs| fs.set_uuid(uuid))
+    }
+
     fn label(&self) -> Option<[u8; 16]> {
         Some(self.shared.fs.read().stats().label)
     }

@@ -1,6 +1,6 @@
-//! The label of a mounted filesystem, by the ioctls that `e2label` uses:
-//! programs find it on the device at once, in the backups of the superblock
-//! too, and the next mount has it.
+//! The label and the UUID of a mounted filesystem, by the ioctls that
+//! `e2label` and `tune2fs` use: programs find them on the device at once, in
+//! the backups of the superblock too, and the next mount has them.
 
 use std::ffi::{c_int, c_ulong};
 use std::fs::{self, File};
@@ -11,15 +11,20 @@ use std::process::Command;
 use cases::fail;
 use cases::identity::{expect, must};
 use cases::namespaces;
-use cases::raw::{EINVAL, EPERM};
+use cases::raw::{EINVAL, EOPNOTSUPP, EPERM};
 
 const FS_IOC_GETFSLABEL: c_ulong = 0x8100_9431;
 const FS_IOC_SETFSLABEL: c_ulong = 0x4100_9432;
+const EXT4_IOC_GETFSUUID: c_ulong = 0x8008_662c;
+const EXT4_IOC_SETFSUUID: c_ulong = 0x4008_662c;
+const FS_IOC_GETFSUUID: c_ulong = 0x8011_1500;
 const ENOTTY: i32 = 25;
 const EROFS: i32 = 30;
 
 const IMAGE: &str = "/names.img";
 const ROOT: &str = "/names";
+const UUID: [u8; 16] = *b"0123456789abcdef";
+const WRITTEN: &str = "30313233-3435-3637-3839-616263646566";
 
 extern "C" {
     fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
@@ -47,6 +52,19 @@ fn set_label(file: &File, new: &str) -> Result<(), i32> {
     let mut label = [0; 256];
     label[..new.len()].copy_from_slice(new.as_bytes());
     ask(file, FS_IOC_SETFSLABEL, &mut label)
+}
+
+/// `struct fsuuid`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Uuid {
+    len: u32,
+    flags: u32,
+    bytes: [u8; 16],
+}
+
+fn uuid(len: u32, flags: u32, bytes: [u8; 16]) -> Uuid {
+    Uuid { len, flags, bytes }
 }
 
 /// What a tool prints.
@@ -134,9 +152,67 @@ fn labels() {
     run("losetup", &["-d", &device]);
 }
 
+fn uuids() {
+    let (device, root) = mount("metadata_csum,^metadata_csum_seed");
+    let mut new = uuid(16, 0, UUID);
+    let refused = ask(&root, EXT4_IOC_SETFSUUID, &mut new);
+    expect(refused, Err(EOPNOTSUPP), "a UUID that checksums start from");
+    drop(root);
+    run("umount", &[ROOT]);
+    run("losetup", &["-d", &device]);
+
+    let (device, root) = mount("metadata_csum,metadata_csum_seed");
+    let mut old = uuid(0, 0, UUID);
+    must_ask(&root, EXT4_IOC_GETFSUUID, &mut old);
+    expect(old, uuid(16, 0, UUID), "the length of a UUID");
+    must_ask(&root, EXT4_IOC_GETFSUUID, &mut old);
+    let mut general = [0u8; 17];
+    must_ask(&root, FS_IOC_GETFSUUID, &mut general);
+    expect(general[0], 16, "the length of a UUID");
+    expect(
+        &general[1..],
+        &old.bytes[..],
+        "the UUID for all filesystems",
+    );
+    for (request, mut bad) in [
+        (EXT4_IOC_GETFSUUID, uuid(15, 0, UUID)),
+        (EXT4_IOC_GETFSUUID, uuid(16, 1, UUID)),
+        (EXT4_IOC_SETFSUUID, uuid(0, 0, UUID)),
+        (EXT4_IOC_SETFSUUID, uuid(17, 0, UUID)),
+        (EXT4_IOC_SETFSUUID, uuid(16, 1, UUID)),
+    ] {
+        expect(ask(&root, request, &mut bad), Err(EINVAL), "a bad UUID");
+    }
+    must_ask(&root, EXT4_IOC_SETFSUUID, &mut new);
+    let mut found = uuid(16, 0, [0; 16]);
+    must_ask(&root, EXT4_IOC_GETFSUUID, &mut found);
+    expect(found, new, "the new UUID");
+    let on_disk = on_disk(&device, "Filesystem UUID:");
+    expect(
+        on_disk,
+        [WRITTEN; 2].map(String::from),
+        "the UUID on the disk",
+    );
+    must(fs::write(format!("{ROOT}/file"), "more"), "write");
+    drop(root);
+    run("umount", &[ROOT]);
+    run("e2fsck", &["-fn", &device]);
+    let root = mount_again(&device, "rw");
+    must_ask(&root, FS_IOC_GETFSUUID, &mut general);
+    expect(&general[1..], &UUID[..], "the UUID after another mount");
+    drop(root);
+    run("umount", &[ROOT]);
+    run("losetup", &["-d", &device]);
+}
+
+fn must_ask<T>(file: &File, request: c_ulong, data: &mut T) {
+    expect(ask(file, request, data), Ok(()), "a request for a UUID");
+}
+
 fn main() {
     must(fs::create_dir(ROOT), "mkdir");
     labels();
+    uuids();
     must(namespaces::mount("none", ROOT, "tmpfs", 0), "tmpfs");
     let root = must(File::open(ROOT), "open");
     expect(label(&root), Err(ENOTTY), "the label of a tmpfs");
