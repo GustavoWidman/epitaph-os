@@ -6,6 +6,7 @@ pub use manager::varlink;
 
 pub mod calendar;
 pub mod codec;
+pub mod command_line;
 pub mod config;
 pub mod defaults;
 pub mod devices;

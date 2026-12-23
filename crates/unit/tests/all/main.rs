@@ -10,6 +10,7 @@ mod automounts;
 mod bus;
 mod bus_random;
 mod clean;
+mod command_line;
 mod devices;
 mod emergency;
 mod entries;
