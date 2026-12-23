@@ -16,13 +16,13 @@ use abi::{FallocFlags, OpenFlags};
 use spin::{Mutex, RwLock};
 use vfs::{
     ahead::Nearby, Access, AccessTimes, Acl, AclKind, Arrival, Cached, Change, Dev, DirEntry,
-    DirectIo, Errno, FileType, FileUsage, Inode, Known, Metadata, NewNode, Page, Refresh,
+    DirectIo, Errno, FileType, FileUsage, Inode, Known, Listing, Metadata, NewNode, Page, Refresh,
     RenameMode, Result, RunSink, SetAttr, Shown, SleepyMutex, Tag, Told, Watcher, WriteAt, S_ISGID,
 };
 
 use crate::{
     layer::Real,
-    listing::Listing,
+    listing::Merged,
     marks::Seen,
     open::View,
     raise::Want,
@@ -178,7 +178,7 @@ pub struct Node {
     names: Mutex<Names>,
     known: Known,
     tag: Tag,
-    pub listing: Mutex<Option<Arc<Listing>>>,
+    pub listing: Mutex<Option<Arc<Merged>>>,
     usage: FileUsage,
     /// See [`Inode::leaving`].
     leaving: AtomicUsize,
@@ -983,7 +983,16 @@ impl Inode for Node {
     }
 
     fn readdir(&self, cookie: u64, emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> Result<()> {
-        self.shared.as_mounter(|| self.list(cookie, emit))
+        self.readdir_from(&mut Listing::default(), cookie, emit)
+    }
+
+    fn readdir_from(
+        &self,
+        listing: &mut Listing,
+        cookie: u64,
+        emit: &mut dyn FnMut(DirEntry<'_>) -> bool,
+    ) -> Result<()> {
+        self.shared.as_mounter(|| self.list(listing, cookie, emit))
     }
 
     fn readlink(&self) -> Result<Vec<u8>> {
