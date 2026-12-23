@@ -27,7 +27,8 @@ pub fn handle(s: &mut State) {
         crate::dispatch::share();
     }
     match op {
-        Some(Sysno::exit_group | Sysno::execve | Sysno::execveat) => crate::dispatch::flush(),
+        Some(Sysno::exit_group) => crate::dispatch::flush(true),
+        Some(Sysno::execve | Sysno::execveat) => crate::dispatch::flush(false),
         Some(Sysno::exit) => crate::dispatch::exit_thread(),
         _ => {}
     }
@@ -105,7 +106,11 @@ pub fn handle(s: &mut State) {
             // SAFETY: the kernel consumes the program's register arguments.
             // Calls that replace the translator's stack are handled separately.
             let call = || unsafe { program_call(number.into(), args) };
-            let result = call();
+            let result = if departs(op, args) {
+                crate::dispatch::depart(call)
+            } else {
+                call()
+            };
             if query
                 && result == Err(Error(14))
                 && crate::dispatch::unprotect(0, epitaph::translation::START)
@@ -124,6 +129,33 @@ pub fn handle(s: &mut State) {
         return crate::signal::deliver(s, None);
     }
     s.r[0] = result.unwrap_or_else(|e| (-i64::from(e.0)) as u64);
+}
+
+/// Whether the call changes who the process is, what it may do or where its
+/// paths lead.
+fn departs(op: Sysno, args: [u64; 6]) -> bool {
+    use Sysno::*;
+    const PR_SET_SECCOMP: u64 = 22;
+    match op {
+        prctl => args[0] == PR_SET_SECCOMP,
+        _ => matches!(
+            op,
+            seccomp
+                | landlock_restrict_self
+                | chroot
+                | pivot_root
+                | unshare
+                | setns
+                | setuid
+                | setgid
+                | setreuid
+                | setregid
+                | setresuid
+                | setresgid
+                | setfsuid
+                | setfsgid
+        ),
+    }
 }
 
 /// A base that a call sets belongs to no descriptor.

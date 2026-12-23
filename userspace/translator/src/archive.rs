@@ -424,6 +424,7 @@ pub struct Archive {
     heads: Vec<u32>,
     chain: Vec<(u32, u32)>,
     dirty: bool,
+    closed: bool,
     generated: usize,
     restored: usize,
     relocated: usize,
@@ -452,6 +453,7 @@ impl Archive {
             heads: vec![0; BUCKETS],
             chain: Vec::new(),
             dirty: false,
+            closed: false,
             generated: 0,
             restored: 0,
             relocated: 0,
@@ -546,7 +548,8 @@ impl Archive {
     ) {
         let hot = observed.is_some();
         self.generated += 1;
-        if !maps.eligible(&unit.sources)
+        if self.closed
+            || !maps.eligible(&unit.sources)
             || !unit.validate(HOST)
             || !unit.targets_in_range(epitaph::translation::START)
             || observed.is_some_and(|counts| counts.len() > format::MAX_OBSERVATIONS)
@@ -608,8 +611,14 @@ impl Archive {
         }
     }
 
+    /// Ends all writing of files. What was read stays of use.
+    pub fn close(&mut self) {
+        self.closed = true;
+        self.dirty = true;
+    }
+
     pub fn flush(&mut self, log: bool) {
-        if self.dirty && euid() == Some(self.uid) {
+        if self.dirty && !self.closed && euid() == Some(self.uid) {
             if let Some((dir, stat)) = File::open_dir(&self.path, self.uid) {
                 if stat.st_dev == self.dev && stat.st_ino == self.ino {
                     format::seal(&mut self.bytes);

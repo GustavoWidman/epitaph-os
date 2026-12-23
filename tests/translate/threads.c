@@ -11,6 +11,11 @@ extern int rename(const char *, const char *);
 extern int mkdir(const char *, unsigned);
 extern int setresuid(unsigned, unsigned, unsigned);
 extern int setfsuid(unsigned);
+extern int setfsgid(unsigned);
+extern int setresgid(unsigned, unsigned, unsigned);
+extern int chroot(const char *);
+extern int unshare(int);
+extern int prctl(int, ...);
 extern long syscall(long, ...);
 extern void _exit(int);
 #ifdef __x86_64__
@@ -47,6 +52,34 @@ static void *worker(void *arg) {
     for (unsigned i=0;i<1000;i++) __atomic_fetch_add(&counter, 1, __ATOMIC_SEQ_CST);
     return (void *)local;
 }
+// Closes what it did not open and appends to a file without writing to it.
+// The program goes on once all of the loop is translated, as the thread would
+// wait for that while the translator saves its work.
+static void *thief(void *path) {
+    for (int round = 0;; round++) {
+        for (int fd = 3; fd < 8; fd++) close(fd);
+        int fd = open(path, 02001); // O_WRONLY | O_APPEND
+        if (fd < 0) _exit(11);
+        if (round == 1000) __atomic_store_n(&go, 1, __ATOMIC_RELEASE);
+    }
+}
+// Lets anything pass, but the thread has a filter from then on.
+static int filter(void) {
+    struct { unsigned short code; unsigned char jt, jf; unsigned k; } allow = {6, 0, 0, 0x7fff0000};
+    struct { unsigned short length; void *filter; } program = {1, &allow};
+    return prctl(38, 1L, 0L, 0L, 0L) || prctl(22, 2L, &program);
+}
+static int depart(char how) {
+    switch (how) {
+    case 'u': return setfsuid(1000) != 0;
+    case 'g': return setfsgid(1000) != 0;
+    case 'e': return setresgid((unsigned)-1, 1000, (unsigned)-1);
+    case 'c': return chroot("/");
+    case 'n': return unshare(0x20000); // CLONE_NEWNS
+    case 's': return filter();
+    }
+    return 12;
+}
 static int reap(int child, int expected) {
     int status=0;
     return child<0 || waitpid(child,&status,0)!=child || status!=expected<<8;
@@ -55,6 +88,13 @@ int main(int argc, char **argv) {
     if (argc > 1 && argv[1][0] == 'u') {
         if (setresuid((unsigned)-1, 1000, (unsigned)-1)) return 7;
         setfsuid(0);
+        return 0;
+    }
+    if (argc > 2 && argv[1][0] == 'w') return depart(argv[2][0]);
+    if (argc > 2 && argv[1][0] == 't') {
+        thread t;
+        if (pthread_create(&t, 0, thief, argv[2])) return 1;
+        while (!__atomic_load_n(&go, __ATOMIC_ACQUIRE)) {}
         return 0;
     }
     if (argc > 1 && argv[1][0] == 'f') {

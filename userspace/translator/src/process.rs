@@ -8,6 +8,23 @@ use epitaph::{
 };
 use translate::{Arch, State};
 
+const NAMESPACES: u64 = F::CLONE_NEWNS.0
+    | F::CLONE_EMPTY_MNTNS.0
+    | F::CLONE_NEWUSER.0
+    | F::CLONE_NEWPID.0
+    | F::CLONE_NEWNET.0
+    | F::CLONE_NEWIPC.0
+    | F::CLONE_NEWUTS.0
+    | F::CLONE_NEWCGROUP.0;
+
+/// Which of the two processes no longer reads and writes files the way that
+/// the translator did at its start.
+#[derive(Clone, Copy)]
+pub struct World {
+    pub both: bool,
+    pub child: bool,
+}
+
 pub fn create(s: &mut State, op: Sysno, mut args: [u64; 6]) -> Result<u64> {
     let op = if op == Sysno::vfork {
         // vfork supplies no stack. Request the equivalent sharing and
@@ -51,6 +68,12 @@ pub fn create(s: &mut State, op: Sysno, mut args: [u64; 6]) -> Result<u64> {
         _ => (args[0], args[1], args[tls]),
     };
     let shared = flags & F::CLONE_VM.0 != 0;
+    let world = World {
+        // Without the memory in common neither sees what the other does.
+        both: flags & (F::CLONE_FILES.0 | F::CLONE_FS.0) != 0 && !shared
+            || flags & NAMESPACES != 0 && shared,
+        child: flags & NAMESPACES != 0,
+    };
     let mut child = s.clone();
     child.exclusive = [0; 2];
     child.r[0] = 0;
@@ -70,7 +93,7 @@ pub fn create(s: &mut State, op: Sysno, mut args: [u64; 6]) -> Result<u64> {
             args[1] = 0;
             args[tls] = Thread::current() as u64;
         }
-        let result = dispatch::fork(|| {
+        let result = dispatch::fork(world, || {
             // SAFETY: both processes continue on separate copies of this
             // stack. No host pointer in use in this frame changes.
             unsafe { program_call(number, args) }
@@ -80,7 +103,7 @@ pub fn create(s: &mut State, op: Sysno, mut args: [u64; 6]) -> Result<u64> {
         }
         return Ok(result);
     }
-    let ptr = dispatch::allocate(child, flags & F::CLONE_VFORK.0 == 0)?;
+    let ptr = dispatch::allocate(child, flags & F::CLONE_VFORK.0 == 0, world)?;
     let top = Thread::stack(ptr) as u64;
     if let Some(params) = params.as_mut() {
         params.stack = top - Thread::HOST_STACK as u64;
