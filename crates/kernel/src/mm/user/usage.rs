@@ -117,6 +117,16 @@ pub(super) struct Counts {
 }
 
 impl Counts {
+    /// Those of an address space without its mappings, which had this many
+    /// pages mapped and in memory at most.
+    pub fn arrived([most_mapped, most_resident]: [u64; 2]) -> Self {
+        Self {
+            most_mapped,
+            most_resident,
+            ..Self::default()
+        }
+    }
+
     pub fn grow(&mut self, pages: u64) {
         self.mapped += pages;
         self.most_mapped = self.most_mapped.max(self.mapped);

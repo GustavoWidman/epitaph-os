@@ -320,7 +320,7 @@ impl AddressSpace {
             // They are in `mappings`, and their pages in runs.
             vmas: _,
             root: _,
-            // What follows from those.
+            // The rest of it follows from those, as the gaps do.
             counts: _,
             gaps: _,
             // For a call that is under way, of which there is none.
@@ -363,6 +363,7 @@ impl AddressSpace {
             arguments: [args.start, args.end],
             environment: [env.start, env.end],
             auxv: bytes_of(auxv)?,
+            most_pages: [self.most_mapped(), self.most_resident()],
             future: marks_of(*future)?,
             dumpable: 0,
             dump_filter: 0,

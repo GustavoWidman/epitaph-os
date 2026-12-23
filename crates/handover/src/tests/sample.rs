@@ -65,6 +65,7 @@ fn space() -> Space {
         arguments: [0x7fff_e100, 0x7fff_e180],
         environment: [0x7fff_e180, 0x7fff_e200],
         auxv: bytes(&[6, 0, 0, 0, 0, 0, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0]),
+        most_pages: [0x300, 0x20],
         future: Marks::LOCKED,
         dumpable: 1,
         dump_filter: 0x33,
