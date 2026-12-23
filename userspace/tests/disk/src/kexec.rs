@@ -4,7 +4,8 @@
 //! `n`th start. It leaves a record of what the machine is like, puts load on
 //! every device, and has the next kernel start in the midst of it. The third
 //! start hands over to the service manager, whose `systemctl kexec` starts
-//! the next kernel after stopping everything. The last start runs `/init`,
+//! the next kernel after stopping everything. That one and the one after it
+//! are started as if programs went on under them. The last start runs `/init`,
 //! the test runner, whose tests are this program again, with the name of what
 //! to look at: the records must agree, and nothing may have been lost or
 //! written where it does not belong.
@@ -12,6 +13,7 @@
 use std::ffi::{c_char, c_int, c_long, c_ulong, c_void, CStr, CString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::ops::RangeInclusive;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{symlink, FileExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
@@ -28,10 +30,15 @@ use disk::device::{Aligned, O_DIRECT};
 use disk::fnv64;
 use disk::written::{must, Rng, PAGE};
 
-/// The start that runs the tests, three after the first.
-const LAST: u32 = 4;
-/// The start of a kernel with its functions at other addresses.
-const OTHER: u32 = 3;
+/// The start that runs the tests.
+const LAST: u32 = 6;
+/// The starts of a kernel with its functions at other addresses, which says
+/// that it takes programs.
+const OTHER: RangeInclusive<u32> = 3..=5;
+/// Those that the last kernel leaves a record without a program.
+const KEPT: RangeInclusive<u32> = 4..=5;
+/// What a kernel logs that has read one.
+const GOES_ON: &str = "goes on from the last kernel, with 0 programs";
 /// The start that loads the next kernel while no free memory is in one piece.
 const SCATTERED: u32 = 2;
 /// The length of the initramfs that it loads.
@@ -297,7 +304,7 @@ fn record(number: u32) {
     cards.sort();
     let log = kernel_log();
     let text = format!(
-        "memory {}\ncpus {}\nentry {}\nunstopped {}\ndisks {}\ncards {}\n\
+        "memory {}\ncpus {}\nentry {}\ngoes-on {}\nunstopped {}\ndisks {}\ncards {}\n\
          machine {:x}\nvariables {:x}\n",
         total_memory(),
         must(
@@ -306,6 +313,7 @@ fn record(number: u32) {
         )
         .trim(),
         entry(&log),
+        log.iter().any(|record| record.contains(GOES_ON)),
         unstopped(&log).join(" "),
         disks.join(" "),
         cards.join(" "),
@@ -654,14 +662,17 @@ fn is_loaded() -> bool {
 }
 
 fn load(number: u32, initramfs: &str) {
-    let kernel = if number == OTHER {
-        OTHER_KERNEL
-    } else {
-        KERNEL
+    let kernel = match OTHER.contains(&number) {
+        true => OTHER_KERNEL,
+        false => KERNEL,
+    };
+    let flags = match KEPT.contains(&number) {
+        true => KEEP_PROGRAMS,
+        false => 0,
     };
     let start = Instant::now();
     must(
-        load_file(&open(kernel), initramfs, number),
+        load_with(&open(kernel), initramfs, number, flags),
         "loading a kernel",
     );
     if !is_loaded() {
@@ -868,8 +879,14 @@ fn check_starts() {
     let first = recorded(1, "entry");
     for number in 1..=LAST {
         let is_other = recorded(number, "entry") != first;
-        if is_other != (number == OTHER) {
+        if is_other != OTHER.contains(&number) {
             fail(format!("start {number} is not of the kernel it should be"));
+        }
+        let goes_on = recorded(number, "goes-on") == "true";
+        if goes_on != KEPT.contains(&number) {
+            fail(format!(
+                "start {number} says {goes_on} on whether it got a record"
+            ));
         }
     }
 }
@@ -881,7 +898,8 @@ fn check_memory() {
     let totals: Vec<u64> = (1..=LAST)
         .map(|number| recorded(number, "memory").parse().expect("a number"))
         .collect();
-    if totals[1] != totals[3] {
+    // The next kernel gives the pages back that the record was in.
+    if totals[1] != totals[5] || totals[3] != totals[4] {
         fail(format!("the starts have {totals:?} KiB of memory"));
     }
     let (least, most) = (totals.iter().min(), totals.iter().max());

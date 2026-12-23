@@ -22,6 +22,9 @@ kcov = []
 # Has the heap look for objects that are freed twice or in a wrong layout, and
 # written to while they are free, for `cargo xtask test --check-heap`.
 check-heap = []
+# Says in the kernel's file that programs can go on under it, and leaves none to
+# the next one, for the kexec boot.
+handover = []
 
 [dependencies]
 abi.workspace = true

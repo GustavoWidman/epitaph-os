@@ -135,12 +135,13 @@ pub fn parse(file: &[u8]) -> Result<KernelImage<'_>, Errno> {
 }
 
 /// Fails if programs cannot go on under the next kernel, which may start
-/// without them all the same. This kernel leaves none to another one, so there
-/// is always a reason.
+/// without them all the same. This kernel leaves none to another one, so but
+/// for the test of the way there is always a reason.
 pub fn check_programs(kernel: &KernelImage<'_>) -> Result<(), Errno> {
     let why = kexec::takes_programs(kernel).err();
     let why: &dyn Display = match &why {
         Some(why) => why,
+        None if cfg!(feature = "handover") => return Ok(()),
         None => &"this kernel leaves none to another",
     };
     log!(

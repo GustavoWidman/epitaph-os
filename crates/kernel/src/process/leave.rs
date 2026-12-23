@@ -4,7 +4,7 @@ mod files;
 mod process;
 mod thread;
 
-use alloc::{boxed::Box, sync::Arc};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 
 use abi::Errno;
@@ -103,6 +103,11 @@ fn space(
         barriers: barriers.load(Ordering::Relaxed),
         ..user::leave::space(mm, SPACE, objects, top, kept)?
     })
+}
+
+/// What a machine without a program leaves, whose names are in `uts`.
+pub fn nothing(uts: &UtsNs) -> Holding {
+    Holding::new(machine_only(uts), Kept::default(), Vec::new())
 }
 
 /// The record of a machine without a program, whose names are in `uts`.

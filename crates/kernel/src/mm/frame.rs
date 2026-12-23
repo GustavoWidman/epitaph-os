@@ -347,11 +347,28 @@ pub(super) fn init(
     }
     // In use from the start, by what the next kernel will need.
     frames.total_pages += layout.room.len();
-    frames.low = (frames.total_pages / 64).clamp(LEAST_LOW, MOST_LOW);
+    frames.set_low();
     if let Some(low) = layout.low {
         LOW_RUN.store(low.start, Ordering::Relaxed);
     }
     Ok(skipped)
+}
+
+/// Takes the frames in `range`, by number, that the last kernel had in use. If
+/// one of them has an owner under this kernel or is no RAM, it is `false` and
+/// takes none.
+pub(super) fn take_back(range: Range<usize>) -> bool {
+    let mut frames = FRAMES.lock();
+    let is_nobodys = |pfn| {
+        let state = entry_of(pfn).map(PageInfo::state);
+        state == Some(FrameState::Reserved)
+    };
+    if !range.clone().all(is_nobodys) {
+        return false;
+    }
+    frames.add_range(range.start, range.end);
+    frames.set_low();
+    true
 }
 
 /// Zeroes frames the firmware or the loader ran code from, before they
@@ -744,6 +761,10 @@ impl FreeLists {
         };
         entry_of(pfn).unwrap().refcount.store(0, Ordering::Relaxed);
         frames.push(pfn as u32)
+    }
+
+    fn set_low(&mut self) {
+        self.low = (self.total_pages / 64).clamp(LEAST_LOW, MOST_LOW);
     }
 
     /// Adds the frames in `range` that are in none of the `holes`, which are in

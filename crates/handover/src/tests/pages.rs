@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    page::{write_list, Handover, Page, Piece, Pieces, Place, LISTED},
+    page::{self, write_list, Handover, Page, Piece, Pieces, Place, LISTED},
     section::Sum,
     Error, PAGE_SIZE,
 };
@@ -96,6 +96,12 @@ fn lists_go_on_in_the_next_page() {
         assert_eq!(read(&lists, len), Ok(pieces.clone()));
         assert_eq!(read(&lists, len - PAGE + 1), Ok(pieces.clone()));
         assert!(read(&lists, len + 1).is_err(), "too short");
+        let place = Place {
+            sum: Sum { len, checksum: 0 },
+            list: PAGE,
+        };
+        let of_lists = page::lists(&place, pieces.len(), |at| lists.get(&at));
+        assert!(of_lists.eq(lists.keys().copied()));
     }
     assert_eq!(read(&Lists::new(), 0), Ok(Vec::new()));
 }

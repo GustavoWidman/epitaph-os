@@ -186,6 +186,9 @@ pub fn start() -> Errno {
 /// What the next kernel gets to go on with. `EBUSY` if there is something
 /// that it cannot take, which the log names.
 fn find_programs() -> Result<Holding, Errno> {
+    if cfg!(feature = "handover") {
+        return Ok(process::leave::nothing(&UtsNs::current()));
+    }
     let in_the_way = process::survey::report()?;
     if !in_the_way.is_empty() {
         for line in in_the_way.lines() {

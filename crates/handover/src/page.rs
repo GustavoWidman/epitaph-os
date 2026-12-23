@@ -115,6 +115,17 @@ pub fn write_list(pieces: &[Piece], next: u64, page: &mut Page) {
     last[..8].copy_from_slice(&next.to_le_bytes());
 }
 
+/// Where the pages are that list `pieces` pieces of `place`, whose pieces have
+/// all been read.
+pub fn lists<'a>(
+    place: &Place,
+    pieces: usize,
+    page_at: impl Fn(u64) -> Option<&'a Page>,
+) -> impl Iterator<Item = u64> {
+    let next = move |&list: &u64| page_at(list).map(|page| u64_at(page, LISTED * ENTRY));
+    core::iter::successors(Some(place.list), next).take(pieces.div_ceil(LISTED))
+}
+
 /// The pieces of a [`Place`], whose lists `page` finds by their addresses.
 /// They hold its length and less than a page more. After an error there is
 /// nothing more.

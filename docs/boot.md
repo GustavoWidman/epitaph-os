@@ -136,7 +136,7 @@ No program lives on under the next kernel. The flag `0x80000000` of `kexec_file_
 
 A kernel that programs can go on under says so in a second note `Epitaph` of its file, of the type 2: which versions it reads of each part of the record that a kernel leaves of its programs, and how many bytes it notes on a frame, as it has no room for more than the kernel before it. The kernel compares that with what it would write, and names the first part that does not fit. Epitaph's own file does not have this note.
 
-A kernel that finds `0x8000_0005` in its memory map takes the frames that are free from a bitmap instead of the map alone, as the map does not know the memory of programs. It checks the bitmap before it writes to any page, puts its notes on frames where the last kernel had them, and expects its `BootInfo` in the 1 MiB behind them. If anything of that does not fit, it names what and stops the boot.
+A kernel that finds `0x8000_0005` in its memory map takes the frames that are free from a bitmap instead of the map alone, as the map does not know the memory of programs. It checks the bitmap before it writes to any page, puts its notes on frames where the last kernel had them, and expects its `BootInfo` in the 1 MiB behind them. If anything of that does not fit, it names what and stops the boot. Once it has read the record, the pages of the record and of the bitmap are free memory again, so `MemTotal` does not shrink from start to start.
 
 The log tells the two kernels apart. A reason that begins with `it`, such as `it does not take programs`, is about the kernel in the file. `this kernel leaves none to another` is about the one that runs: the file would do, and the running kernel cannot write the record.
 
