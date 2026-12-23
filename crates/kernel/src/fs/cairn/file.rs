@@ -982,8 +982,9 @@ impl Node {
     }
 
     /// Takes the size that the volume has for the file, which is smaller, and
-    /// lets go of the pages after it. The caller holds `io`, or nobody writes
-    /// to the file.
+    /// lets go of the pages after it, also where programs have them mapped: a
+    /// system call does that only for a truncation that went well. The caller
+    /// holds `io`, or nobody writes to the file.
     pub(super) fn follow_size(&self) {
         let mut volume = self.shared.volume.write_anyway();
         let id = self.id;
@@ -999,6 +1000,11 @@ impl Node {
         drop(volume);
         self.pages.remove(cut.clone());
         self.forget_dirty(cut);
+        if let Some(me) = self.me.upgrade() {
+            let inode: Arc<dyn Inode> = me;
+            let pages = self.file_pages();
+            process::for_each_mm(|mm| mm.with(|space| space.file_truncated(&inode, pages)));
+        }
     }
 
     /// Makes file bytes `offset..end` a hole. The caller holds `io`.
