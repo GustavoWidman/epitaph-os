@@ -50,7 +50,8 @@ wait_for_exit 'session-*.scope' 'user@*.service' 'user-runtime-dir@*.service' 'r
 
 # Earlier tests activate these daemons over D-Bus. Stop them synchronously
 # so that an idle exit during the switch cannot look like a restart.
-for unit in systemd-hostnamed.service systemd-timedated.service systemd-machined.service; do
+for unit in systemd-hostnamed.service systemd-localed.service systemd-timedated.service \
+    systemd-machined.service; do
     if systemctl is-active --quiet "$unit"; then
         systemctl stop "$unit"
         [ "$(systemctl show "$unit" -p ActiveState --value)" = inactive ]
