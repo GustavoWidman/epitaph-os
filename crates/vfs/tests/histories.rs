@@ -6,6 +6,9 @@
 //! The calls reach directories and the files they link by descriptors, so
 //! that each depends on the tree at one moment only: a walk of several names
 //! may see a move between two of them, on Linux too.
+//!
+//! A directory may have two dentries, once somebody has moved it who has none,
+//! as an overlay does in its layers.
 
 mod common;
 
@@ -14,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use abi::{AtFlags, OpenFlags, Stat, AT_FDCWD};
 use common::*;
-use vfs::{Errno, FileType, Result, RENAME_EXCHANGE, RENAME_NOREPLACE};
+use vfs::{directories, Errno, FileType, RenameMode, Result, RENAME_EXCHANGE, RENAME_NOREPLACE};
 
 const THREADS: usize = 3;
 const CALLS: usize = 3;
@@ -47,6 +50,8 @@ impl Rng {
 struct Place {
     dir: usize,
     name: usize,
+    /// Which of the descriptors of the directory the call goes by.
+    by: usize,
 }
 
 impl Place {
@@ -54,6 +59,7 @@ impl Place {
         Place {
             dir: rng.below(DIRS),
             name: rng.below(NAMES.len()),
+            by: rng.below(2),
         }
     }
 }
@@ -133,6 +139,7 @@ impl Model {
                 let at = Place {
                     dir: rng.below(node.min(DIRS)),
                     name: rng.below(NAMES.len()),
+                    by: 0,
                 };
                 if model.make(at, node, node < DIRS).is_ok() {
                     break;
@@ -274,6 +281,25 @@ impl Model {
         Ok(0)
     }
 
+    /// Where the held directories are, if they are in any of them.
+    fn places(&self) -> [Option<Place>; DIRS] {
+        let mut places = [None; DIRS];
+        for (dir, above) in self.0.iter().enumerate().take(DIRS) {
+            for (name, node) in above.entries.iter().enumerate() {
+                if let Some(node) = node.filter(|&node| node < DIRS) {
+                    places[node] = Some(Place { dir, name, by: 0 });
+                }
+            }
+        }
+        places
+    }
+
+    /// Whether a held directory is at one of the two places.
+    fn has_dir(&self, from: Place, to: Place) -> bool {
+        let is_dir = |at: Place| self.0[at.dir].entries[at.name].is_some_and(|node| node < DIRS);
+        is_dir(from) || is_dir(to)
+    }
+
     /// Forgets what nobody can see any more: where removed directories were,
     /// and what nobody holds and has no name.
     fn visible(mut self) -> Model {
@@ -300,10 +326,10 @@ fn is_dir(stat: &Stat) -> bool {
     FileType::from_mode(stat.mode) == Some(FileType::Directory)
 }
 
-/// The tree of a model on a tmpfs, with a descriptor for each held node.
+/// The tree of a model on a tmpfs, with two descriptors for each held node.
 struct Tree {
     world: World,
-    held: [i32; HELD],
+    held: [[i32; 2]; HELD],
 }
 
 impl Tree {
@@ -312,31 +338,53 @@ impl Tree {
         world.fs.set_umask(0);
         let mut tree = Tree {
             world,
-            held: [-1; HELD],
+            held: [[-1; 2]; HELD],
         };
         tree.mkdir(AT_FDCWD, "/top", 0).unwrap();
-        tree.held[0] = tree.world.open("/top", RDONLY, 0).unwrap();
+        tree.held[0] = [tree.world.open("/top", RDONLY, 0).unwrap(); 2];
         // Whatever is held is in a directory with a lower number.
         for node in 1..HELD {
             let (dir, name) = (0..DIRS)
                 .flat_map(|dir| (0..NAMES.len()).map(move |name| (dir, name)))
                 .find(|&(dir, name)| model.0[dir].entries[name] == Some(node))
                 .unwrap();
-            let at = Place { dir, name };
+            let at = Place { dir, name, by: 0 };
             if node < DIRS {
                 tree.run(Call::Mkdir { at, node }).unwrap();
             } else {
                 tree.run(Call::Create { at, node }).unwrap();
             }
-            tree.held[node] = tree.open(at, RDONLY, 0).unwrap();
+            tree.held[node] = [tree.open(at, RDONLY, 0).unwrap(); 2];
         }
         tree
+    }
+
+    /// Gives each directory a second dentry, which its second descriptor has.
+    fn add_dentries(&mut self, model: &Model) {
+        for node in 0..DIRS {
+            let dentry = self.world.file(self.held[node][0]).path().unwrap().clone();
+            let above = dentry.inode().above().unwrap();
+            let (dir, name) = match model.places()[node] {
+                Some(at) => (self.held[at.dir][0], NAMES[at.name].as_bytes()),
+                None => (AT_FDCWD, &b"top"[..]),
+            };
+            let fs = &**dentry.filesystem();
+            let rename = |from: &[u8], to: &[u8]| {
+                let mode = RenameMode::NoReplace;
+                directories::rename(fs, (&above, from), (&above, to), mode, |_, _| Ok(())).unwrap();
+            };
+            rename(name, b"aside");
+            let caller = self.world.caller();
+            let aside = self.world.vfs.openat(&caller, dir, b"aside", RDONLY, 0);
+            self.held[node][1] = aside.unwrap();
+            rename(b"aside", name);
+        }
     }
 
     fn open(&self, at: Place, flags: OpenFlags, mode: u32) -> Result<i32> {
         let name = NAMES[at.name].as_bytes();
         let caller = self.world.caller();
-        let dir = self.held[at.dir];
+        let dir = self.held[at.dir][at.by];
         self.world.vfs.openat(&caller, dir, name, flags, mode)
     }
 
@@ -348,17 +396,19 @@ impl Tree {
 
     fn run(&self, call: Call) -> Result<usize> {
         let (vfs, caller) = (&self.world.vfs, self.world.caller());
-        let split = |at: Place| (self.held[at.dir], NAMES[at.name].as_bytes());
+        let split = |at: Place| (self.held[at.dir][at.by], NAMES[at.name].as_bytes());
         match call {
             Call::Create { at, node } => {
                 let fd = self.open(at, CREAT | OpenFlags::O_EXCL, mode(node))?;
                 self.world.files.close(fd).unwrap();
             }
-            Call::Mkdir { at, node } => self.mkdir(self.held[at.dir], NAMES[at.name], node)?,
+            Call::Mkdir { at, node } => {
+                self.mkdir(self.held[at.dir][at.by], NAMES[at.name], node)?
+            }
             Call::Link { file, at } => {
                 let (dir, name) = split(at);
                 let empty = AtFlags::AT_EMPTY_PATH;
-                vfs.linkat(&caller, self.held[file], b"", dir, name, empty)?;
+                vfs.linkat(&caller, self.held[file][0], b"", dir, name, empty)?;
             }
             Call::Unlink(at) => {
                 let (dir, name) = split(at);
@@ -384,7 +434,7 @@ impl Tree {
     /// The whole tree, as walks and listings show it.
     fn survey(&self) -> Model {
         let mut seen = Model([Node::default(); NODES]);
-        for (node, &fd) in self.held.iter().enumerate() {
+        for (node, &[fd, _]) in self.held.iter().enumerate() {
             let stat = self.world.file(fd).path().unwrap().stat();
             assert_eq!(number(&stat), node);
             seen.0[node].is_dir = is_dir(&stat);
@@ -458,14 +508,27 @@ fn explained(model: &Model, left: [&[Done]; THREADS], last: &Model) -> bool {
     })
 }
 
-/// Runs one history and checks it.
-fn history(seed: u64) {
+/// Runs one history and checks it. With `two_dentries` each directory has
+/// two, and stays where it is as long as it is there: a move through one of
+/// them tells the other nothing.
+fn history(seed: u64, two_dentries: bool) {
     let mut rng = Rng::new(seed);
     let first = Model::any(&mut rng);
     let calls: [[Call; CALLS]; THREADS] = std::array::from_fn(|thread| {
-        std::array::from_fn(|call| Call::any(&mut rng, HELD + thread * CALLS + call))
+        std::array::from_fn(|call| {
+            let any = Call::any(&mut rng, HELD + thread * CALLS + call);
+            match any {
+                Call::Rename { from, to, .. } if two_dentries && first.has_dir(from, to) => {
+                    Call::Look(from)
+                }
+                any => any,
+            }
+        })
     });
-    let tree = Tree::new(&first);
+    let mut tree = Tree::new(&first);
+    if two_dentries {
+        tree.add_dentries(&first);
+    }
     let (ready, clock) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let run = |calls: [Call; CALLS]| {
         ready.fetch_add(1, Ordering::SeqCst);
@@ -518,5 +581,10 @@ fn one_thread_does_what_the_model_says() {
 
 #[test]
 fn changes_at_the_same_time_have_an_order() {
-    (0..8000).for_each(history);
+    (0..8000).for_each(|seed| history(seed, false));
+}
+
+#[test]
+fn a_directory_with_two_dentries_is_one() {
+    (0..8000).for_each(|seed| history(seed, true));
 }
