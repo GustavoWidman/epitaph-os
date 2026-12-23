@@ -16,7 +16,6 @@ const SERIAL: &str = "/dev/ttyAMA0";
 #[cfg(target_arch = "x86_64")]
 const SERIAL: &str = "/dev/ttyS0";
 
-const TCSBRK: u64 = 0x5409;
 const TIOCOUTQ: u64 = 0x5411;
 const TIOCSTI: u64 = 0x5412;
 const TCSETSW: u64 = 0x5403;
@@ -73,10 +72,6 @@ fn flow(line: c_int, action: u64) {
     must(pty::control(line, pty::TCXONC, action), "TCXONC");
 }
 
-fn drain(line: c_int) -> Result<u64, i32> {
-    pty::control(line, TCSBRK, 1)
-}
-
 fn unsent(line: c_int) -> usize {
     must(pty::get(line, TIOCOUTQ), "TIOCOUTQ") as usize
 }
@@ -107,7 +102,7 @@ fn fill(quick: c_int) -> usize {
 
 /// `TIOCOUTQ` counts what waits.
 fn counts(line: c_int, quick: c_int) {
-    must(drain(line), "tcdrain");
+    must(pty::drain(line), "tcdrain");
     expect(unsent(line), 0, "unsent after tcdrain");
     flow(line, TCOOFF);
     expect(
@@ -119,7 +114,7 @@ fn counts(line: c_int, quick: c_int) {
     expect(fill(quick), ALL - 100, "what a stopped line takes");
     expect(unsent(line), ALL, "unsent on a full line");
     flow(line, TCOON);
-    must(drain(line), "tcdrain");
+    must(pty::drain(line), "tcdrain");
     expect(unsent(line), 0, "unsent in the end");
 }
 
@@ -155,13 +150,13 @@ fn readiness(line: c_int, quick: c_int) {
 
 /// `tcflush` throws away what waits.
 fn flushing(line: c_int, quick: c_int) {
-    must(drain(line), "tcdrain");
+    must(pty::drain(line), "tcdrain");
     flow(line, TCOOFF);
     fill(quick);
     must(pty::control(line, pty::TCFLSH, TCOFLUSH), "TCFLSH");
     expect(unsent(line), 0, "unsent after a flush");
     expect(pty::poll(line, 0) & POLLOUT, POLLOUT, "a flushed line");
-    must(drain(line), "tcdrain with nothing to send");
+    must(pty::drain(line), "tcdrain with nothing to send");
     flow(line, TCOON);
 }
 
@@ -179,7 +174,7 @@ fn keys(line: c_int, quick: c_int) {
     std::thread::sleep(Duration::from_millis(20));
     expect(unsent(line), 50, "unsent some time after ^S");
     press(0x11);
-    must(drain(line), "tcdrain");
+    must(pty::drain(line), "tcdrain");
     expect(unsent(line), 0, "unsent after ^Q");
 }
 
@@ -193,12 +188,12 @@ fn waiting(line: c_int, quick: c_int, termios: Termios) {
         expect(start.elapsed() >= HELD, true, what);
         expect(unsent(line), 0, what);
     };
-    waits("tcdrain", &|| drain(line));
+    waits("tcdrain", &|| pty::drain(line));
     waits("TCSETSW", &|| set_after_output(line, termios));
     waits("a write of more than fits", &|| {
         let text = text(3 * ALL);
         expect(pty::write(line, &text), Ok(text.len()), "a long write");
-        drain(line)
+        pty::drain(line)
     });
     // This one does not.
     flow(line, TCOOFF);
@@ -206,7 +201,7 @@ fn waiting(line: c_int, quick: c_int, termios: Termios) {
     must(pty::set_termios(line, termios), "TCSETS");
     expect(unsent(line), 500, "unsent after TCSETS");
     flow(line, TCOON);
-    must(drain(line), "tcdrain");
+    must(pty::drain(line), "tcdrain");
 }
 
 fn set_after_output(line: c_int, termios: Termios) -> Result<u64, i32> {
@@ -221,7 +216,7 @@ fn signals(line: c_int, quick: c_int, termios: Termios) {
     let write = || pty::write(line, &text(100)).map(|count| count as u64);
     expect(interrupted(0, write), Err(EINTR), "a write that waits");
     // This one goes on after no handler.
-    let wait = || drain(line);
+    let wait = || pty::drain(line);
     expect(interrupted(sys::SA_RESTART, wait), Err(EINTR), "tcdrain");
     let set = || set_after_output(line, termios);
     expect(interrupted(0, set), Err(EINTR), "TCSETSW");

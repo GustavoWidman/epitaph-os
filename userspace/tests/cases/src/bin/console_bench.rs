@@ -13,10 +13,8 @@ use std::time::{Duration, Instant};
 
 use cases::identity::must;
 use cases::pty::{self, O_WRONLY};
-use cases::raw::{call, Sys};
 use cases::{bench, cpu, fail, sched};
 
-const TCSBRK: u64 = 0x5409;
 const SAMPLES: usize = 100;
 const PERIOD: Duration = Duration::from_micros(200);
 const LINE: usize = 64;
@@ -28,14 +26,14 @@ fn main() {
     let page = line.repeat(PAGE / LINE);
 
     let one = percentiles(SAMPLES, || {
-        drain(console);
+        must(pty::drain(console), "tcdrain");
         timed(|| write_all(console, &line))
     });
     let whole = percentiles(SAMPLES, || {
-        drain(console);
+        must(pty::drain(console), "tcdrain");
         timed(|| write_all(console, &page))
     });
-    drain(console);
+    must(pty::drain(console), "tcdrain");
     let idle = latest(|| thread::sleep(Duration::from_millis(500)));
     let mut sent = Duration::ZERO;
     let busy = latest(|| {
@@ -43,7 +41,7 @@ fn main() {
             for _ in 0..(256 << 10) / PAGE {
                 write_all(console, &page);
             }
-            drain(console);
+            must(pty::drain(console), "tcdrain");
         });
     });
     pty::close(console);
@@ -56,10 +54,6 @@ fn main() {
     report("console_drain_256k", sent.as_secs_f64() * 1e3, "ms");
     report("console_late_idle", micros(idle), "us");
     report("console_late_sending", micros(busy), "us");
-}
-
-fn drain(console: c_int) {
-    must(call(Sys::ioctl, [console as u64, TCSBRK, 1]), "tcdrain");
 }
 
 fn write_all(console: c_int, mut bytes: &[u8]) {
