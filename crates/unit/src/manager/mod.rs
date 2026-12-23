@@ -44,6 +44,7 @@ use crate::mount_table::Changes;
 use crate::name::{Kind, Name};
 use crate::system_conf::{SystemConf, UnitDefaults};
 use crate::value::{Exit, Usec, INFINITY};
+use crate::watchdog::Ping;
 
 pub use self::clean::Resource;
 use self::job::{Job, JobState};
@@ -885,6 +886,8 @@ pub struct Manager<F> {
     last_job: JobId,
     clock: Clock,
     boot: Boot,
+    /// What the kernel's watchdog was last told, if it is told anything.
+    watchdog: Option<Ping>,
     inherited: InheritedLimits,
     /// Whether the groups have the limits for the start and the stop of the
     /// system.
@@ -934,6 +937,7 @@ impl<F: Files> Manager<F> {
                 userspace: clock,
                 ..Boot::default()
             },
+            watchdog: None,
             startup_limits: true,
             freezers_held: 0,
             actions: Vec::new(),
@@ -976,6 +980,12 @@ impl<F: Files> Manager<F> {
     /// Takes over what was timed before the manager was there.
     pub fn set_boot(&mut self, boot: Boot) {
         self.boot = boot;
+    }
+
+    /// Takes what the manager's machine told the kernel's watchdog, or that it
+    /// has none to tell.
+    pub fn set_watchdog(&mut self, ping: Option<Ping>) {
+        self.watchdog = ping;
     }
 
     /// Keep the control plane alive after a failed boot prerequisite. This

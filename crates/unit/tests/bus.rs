@@ -111,6 +111,7 @@ fn signature(name: &str) -> &'static str {
         | "LogLevel"
         | "FragmentPath"
         | "SourcePath"
+        | "WatchdogDevice"
         | "UnitFileState"
         | "Unit"
         | "UnitFilePreset"

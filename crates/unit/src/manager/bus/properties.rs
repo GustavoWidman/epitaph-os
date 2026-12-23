@@ -35,7 +35,8 @@ use crate::manager::{
 use crate::name::Kind;
 use crate::specifier::Host;
 use crate::systemctl::Usage;
-use crate::value::{Exit, ExitSet, INFINITY};
+use crate::value::{Exit, ExitSet, INFINITY, SEC};
+use crate::watchdog::{self, Ping};
 use crate::words::Environment;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -259,6 +260,7 @@ impl<F: Files> Manager<F> {
                 reader.read(execution::DEFAULT_LIMITS, &self.default_limits(), &());
                 reader.read(Self::LOG_CONTROL, self, &());
                 reader.read(BOOT, &self.boot, &());
+                reader.read(WATCHDOG, &self.watchdog, &());
                 reader.read(REBOOTS, &(), &());
                 if let Some(environment) = inputs.environment {
                     reader.read(Self::ENVIRONMENT, self, environment);
@@ -388,6 +390,7 @@ impl<F: Files> Manager<F> {
         reader.read(Self::SUMMARY, self, &());
         reader.read(Self::DEFAULTS, self, &());
         reader.read(execution::DEFAULT_LIMITS, &self.default_limits(), &());
+        reader.read(WATCHDOG, &self.watchdog, &());
         let loaded = self.canonical().count();
         reader.read(LOADED, &loaded, &());
         reader.found
@@ -907,6 +910,23 @@ const BOOT: Table<Boot> = moments! { Boot:
     "PreviousShutdownLateStartTimestamp" => |_| UNKNOWN,
     "PreviousShutdownLateFinishTimestamp" => |_| UNKNOWN,
 };
+
+/// The kernel's watchdog, in the words systemd has for that of a device.
+/// Without one the answers are those of systemd without any.
+const WATCHDOG: Table<Option<Ping>> = &[
+    row("WatchdogDevice", "s", |ping, _| {
+        string(ping.map_or("", |_| watchdog::FILE))
+    }),
+    row("WatchdogLastPingTimestamp", "t", |ping, _| {
+        U64(ping.map_or(INFINITY, |ping| ping.at.realtime))
+    }),
+    row("WatchdogLastPingTimestampMonotonic", "t", |ping, _| {
+        U64(ping.map_or(INFINITY, |ping| ping.at.monotonic))
+    }),
+    row("RuntimeWatchdogUSec", "t", |ping, _| {
+        U64(ping.map_or(0, |ping| ping.seconds * SEC))
+    }),
+];
 
 /// Userspace cannot start again without the kernel.
 const REBOOTS: Table<()> = &[row("SoftRebootsCount", "u", |_, _| U32(0))];
