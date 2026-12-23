@@ -647,6 +647,14 @@ impl Common {
         })
     }
 
+    /// Why a datagram does not go that is too long for any packet.
+    pub fn no_packet(&self, path: &Path, heeds: bool) -> TooLong {
+        TooLong {
+            mtu: self.mtu(path),
+            whole: heeds && path.v6 && self.whole6,
+        }
+    }
+
     /// The path of `flow`, `ENETUNREACH` when it leads over a router and the
     /// socket takes none.
     pub fn path(&self, net: &Net, flow: Flow) -> Result<Path, Errno> {
