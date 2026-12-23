@@ -108,7 +108,7 @@ const WRITEBACK_WAVE: usize = 64;
 /// How many pages the flusher sends before it has the disk make them durable:
 /// 8 MiB. A flush covers everything that the disk has taken, whoever wrote it,
 /// so an `fsync` beside the flusher waits for up to this much of its data.
-const WRITEBACK_PIECE: usize = (8 << 20) / PAGE_SIZE;
+const UNFLUSHED: usize = (8 << 20) / PAGE_SIZE;
 const EXT4_SUPER_MAGIC: i64 = 0xef53;
 /// How long a change waits in memory before the flusher commits it, as
 /// Linux's default `commit=` does.
@@ -508,6 +508,9 @@ struct Shared {
     /// Whether the filesystem takes changes; see [`Shared::freeze`].
     freezing: freeze::Freezing,
     pressure: pressure::Pressure,
+    /// How much file data the flusher, the thread of `pressure` and a wait of
+    /// `sync_file_range` each have on its way to the disk at once.
+    depth: ext4::Depth,
     /// How many wait to commit, which a trim lets go first.
     commits_waiting: AtomicUsize,
     /// `discard`: commits tell the disk which blocks they freed.
@@ -1028,18 +1031,23 @@ impl Shared {
         self.flusher.wake_all();
     }
 
+    /// How many pages of files go to the disk before a wait for them.
+    fn piece(&self) -> usize {
+        self.depth.bytes() as usize / PAGE_SIZE
+    }
+
     /// Writes back those of `files`, which are in order, that are still dirty:
     /// what is dirty in each when its turn comes, and no more, so a file that
     /// is written without end does not keep the others waiting.
     ///
-    /// The files go together up to [`WRITEBACK_PIECE`], each file's data sent
-    /// before the wait for any, so their writes reach the disk together. A
-    /// larger file goes in pieces, with its writeback lock let go between
-    /// them. The locks are taken in inode order like every other holder of
-    /// more than one. `flushes` says whether the disk's cache is flushed before
-    /// a piece that would leave more than one in it. A wave leaves out a file
-    /// that nobody can read any more, which stays listed as dirty for one who
-    /// opens it by its handle before a commit frees it.
+    /// The files go together up to the depth of [`Shared::depth`], each file's
+    /// data sent before the wait for any, so their writes reach the disk
+    /// together. A larger file goes in pieces, with its writeback lock let go
+    /// between them. The locks are taken in inode order like every other holder
+    /// of more than one. `flushes` says whether the disk's cache is flushed
+    /// before more than [`UNFLUSHED`] is in it. A wave leaves out a file that
+    /// nobody can read any more, which stays listed as dirty for one who opens
+    /// it by its handle before a commit frees it.
     fn write_back_files(&self, files: &[u32], flushes: Flushes) -> Result<(), Errno> {
         let mut result = Ok(());
         let mut unflushed = 0;
@@ -1048,12 +1056,18 @@ impl Shared {
             let mut nodes = wave.files.iter().peekable();
             let mut due = None;
             while nodes.peek().is_some() {
-                if flushes == Flushes::BetweenPieces && unflushed >= WRITEBACK_PIECE {
+                if flushes == Flushes::BetweenPieces && unflushed >= UNFLUSHED {
                     result = self.flush_data().and(result);
                     unflushed = 0;
                 }
                 let mut pending = Vec::with_capacity(nodes.len());
-                let mut room = WRITEBACK_PIECE;
+                let depth = self.piece();
+                let whole = match flushes {
+                    Flushes::BetweenPieces => depth.min(UNFLUSHED - unflushed),
+                    Flushes::Never => depth,
+                };
+                let mut room = whole;
+                let begun = time::now();
                 while let Some(&node) = nodes.peek().filter(|_| room > 0) {
                     let started = match self.is_left_to_waves(node) {
                         true => Ok(None),
@@ -1081,7 +1095,14 @@ impl Shared {
                         }
                     }
                 }
-                unflushed += WRITEBACK_PIECE - room;
+                let sent = whole - room;
+                unflushed += sent;
+                for (_, started, _) in &pending {
+                    // An error is for the end of the writeback to tell.
+                    let _ = started.done.wait();
+                }
+                let took = time::now().as_nanos() - begun.as_nanos();
+                self.depth.learn((sent * PAGE_SIZE) as u64, took);
                 for (node, started, is_last) in pending {
                     if let Err(err) = started.finish() {
                         result = Err(err);
@@ -2075,6 +2096,7 @@ fn start(
         room: sched::WaitQueue::new(),
         freezing: freeze::Freezing::new(),
         pressure: pressure::Pressure::new(),
+        depth: ext4::Depth::new(),
         commits_waiting: AtomicUsize::new(0),
         discard: AtomicBool::new(false),
         noload: options.noload,
@@ -3550,11 +3572,12 @@ impl Node {
     /// Writes a piece of what [`Inode::start_writing`] was asked for back,
     /// and returns whether there is more.
     fn write_asked(&self) -> bool {
-        let due = self.unsaved.lock().asked.first_pages(WRITEBACK_PIECE);
+        let room = self.shared.piece();
+        let due = self.unsaved.lock().asked.first_pages(room);
         // This takes them out of `asked` before anything can fail, so a file
         // that cannot be written does not come back for ever. An error is the
         // file's next `fsync`'s to tell.
-        let started = self.start_write_back(&mut Some(due), WRITEBACK_PIECE, What::Data);
+        let started = self.start_write_back(&mut Some(due), room, What::Data);
         if let Ok(Some(started)) = started {
             let _ = started.finish();
         }
@@ -5120,7 +5143,7 @@ impl Inode for Node {
             let mut due = Some(due);
             while written.is_ok() {
                 written = self
-                    .start_write_back(&mut due, WRITEBACK_PIECE, What::Data)
+                    .start_write_back(&mut due, self.shared.piece(), What::Data)
                     .and_then(|started| started.map_or(Ok(()), Writeback::finish));
                 if due.as_ref().is_none_or(PageSet::is_empty) {
                     break;

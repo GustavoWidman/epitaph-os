@@ -37,6 +37,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 pub mod craft;
 mod crc;
 mod data;
+mod depth;
 mod dir;
 mod hash;
 mod inode;
@@ -48,6 +49,7 @@ mod xattr;
 use core::fmt;
 
 pub use data::{Mapping, FILE_BLOCKS_MAX};
+pub use depth::Depth;
 pub use dir::{DirEntry, Entry};
 pub use inode::{Inode, Time, CHANGEABLE_FLAGS, VISIBLE_FLAGS};
 pub use write::{
