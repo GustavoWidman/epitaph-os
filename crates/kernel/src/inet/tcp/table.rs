@@ -71,13 +71,17 @@ fn most_closed() -> usize {
     *MOST.call_once(|| (mm::stats().total_bytes / SHARE / COST) as usize)
 }
 
-/// The limit that a network namespace starts with: Linux's, which is half as
-/// many as its table has places, one for each 128 KiB of memory. No namespace
-/// has more than half of what all may have unless it is told to.
-pub fn default_limit() -> i32 {
+/// Half as many as Linux's table has places, one for each 128 KiB of memory.
+pub fn half_the_places() -> i32 {
     const MOST: u64 = 512 << 10;
     let places = (mm::stats().total_bytes / (128 << 10)).next_power_of_two();
-    (places.min(MOST) as usize / 2).min(most_closed() / 2) as i32
+    (places.min(MOST) / 2) as i32
+}
+
+/// The limit that a network namespace starts with, which is Linux's. No
+/// namespace has more than half of what all may have unless it is told to.
+pub fn default_limit() -> i32 {
+    half_the_places().min((most_closed() / 2) as i32)
 }
 
 /// A connection without its socket, and what the answers to late segments need
