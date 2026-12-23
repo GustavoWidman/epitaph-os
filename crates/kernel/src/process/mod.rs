@@ -43,7 +43,6 @@ pub mod workers;
 
 use alloc::{
     boxed::Box,
-    collections::BTreeMap,
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -131,11 +130,11 @@ fn comm_text(comm: &[u8; COMM_LEN]) -> Vec<u8> {
     comm[..len].to_vec()
 }
 
-/// Every process that has not been reaped, by pid.
-static PROCESSES: IrqSpinLock<BTreeMap<Pid, Weak<Process>>> = IrqSpinLock::new(BTreeMap::new());
+/// Every process that has not been reaped.
+static PROCESSES: IrqSpinLock<group::Table> = IrqSpinLock::new(group::Table::new());
 
 pub fn find(pid: Pid) -> Option<Arc<Process>> {
-    PROCESSES.lock().get(&pid)?.upgrade()
+    PROCESSES.lock().get(pid)
 }
 
 /// The process the caller knows as `number`.
@@ -166,9 +165,8 @@ pub fn shown(pid: Pid) -> Pid {
 pub(crate) fn next_after(pid: Pid) -> Result<Option<Arc<Process>>, Held> {
     let processes = PROCESSES.lock_patiently().ok_or(Held)?;
     let after = (Bound::Excluded(pid), Bound::Unbounded);
-    Ok(processes
-        .range(after)
-        .find_map(|(_, process)| process.upgrade()))
+    let next = processes.range(after).next();
+    Ok(next)
 }
 
 /// A lock stayed taken for longer than any is meant to.
@@ -237,7 +235,7 @@ fn parent_thread(process: &Process) -> Option<Arc<Task>> {
 /// Calls `f` on every process that has not been reaped, in pid order,
 /// under the table's lock. `f` must not create or reap a process.
 pub fn for_each(mut f: impl FnMut(&Arc<Process>)) {
-    for process in PROCESSES.lock().values().filter_map(Weak::upgrade) {
+    for process in PROCESSES.lock().all() {
         f(&process);
     }
 }
@@ -369,11 +367,7 @@ pub fn threads() -> u64 {
 
 /// How many processes exist, zombies included.
 pub fn count() -> usize {
-    PROCESSES
-        .lock()
-        .values()
-        .filter(|process| process.strong_count() > 0)
-        .count()
+    PROCESSES.lock().all().count()
 }
 
 /// Forgets a reaped process: its pid no longer names anything, and its
@@ -384,7 +378,7 @@ pub(crate) fn release(process: &Process) {
     {
         let mut processes = PROCESSES.lock();
         process.give_up_numbers();
-        processes.remove(&process.pid);
+        processes.remove(process);
     }
     process.leave_group();
     // Signals sent to the whole process stay charged until it is reaped.
@@ -758,7 +752,7 @@ impl Process {
 
     /// Enters the process in the table that finds it by its pid.
     fn publish(self: &Arc<Self>) {
-        PROCESSES.lock().insert(self.pid, Arc::downgrade(self));
+        PROCESSES.lock().insert(self);
     }
 
     /// [`Process::publish`] for one that `maker` made, which
@@ -773,7 +767,7 @@ impl Process {
             if self.group() != group {
                 self.set_group(group);
             }
-            processes.insert(self.pid, Arc::downgrade(self));
+            processes.insert(self);
             maker.process().pending.lock().published(maker.tid());
         });
     }

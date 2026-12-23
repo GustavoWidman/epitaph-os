@@ -563,9 +563,9 @@ fn owner_process(pid: i32) -> Result<Owner> {
 
 fn owner_group(pgid: i32) -> Result<Owner> {
     let pgid = process::named(pgid).ok_or(Errno::ESRCH)?;
-    let mut found = false;
-    process::for_each(|process| found |= process.group().pgid == pgid);
-    found.then_some(Owner::Group(pgid)).ok_or(Errno::ESRCH)
+    process::group::exists(pgid)
+        .then_some(Owner::Group(pgid))
+        .ok_or(Errno::ESRCH)
 }
 
 /// Every seal `F_ADD_SEALS` knows.
