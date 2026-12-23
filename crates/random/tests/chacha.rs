@@ -1,7 +1,7 @@
 //! The wide block function against the vectors of RFC 8439 and against a
 //! plain one-block function written from its text.
 
-use random::chacha::{stream, BLOCK, PASS};
+use random::chacha::{stream, stream_with, BLOCK, PASS};
 
 const CONSTANTS: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
 
@@ -104,6 +104,19 @@ fn the_stream_is_the_rfc_s() {
         let mut made = [0; PASS];
         stream(&key, counter, &mut made);
         assert_eq!(made[..BLOCK], hex(expected)[..], "block {counter}");
+    }
+}
+
+#[test]
+fn a_nonce_is_the_end_of_the_state() {
+    let key: [u8; 32] = std::array::from_fn(|i| (i * 53 + 7) as u8);
+    for nonce in [1, 1 << 32, 0x0123_4567_89ab_cdef, u64::MAX] {
+        let mut made = vec![0; 2 * PASS];
+        stream_with(&key, nonce, 5, &mut made);
+        for (counter, got) in (5..).zip(made.chunks(BLOCK)) {
+            let tail = [counter, 0, nonce as u32, (nonce >> 32) as u32];
+            assert_eq!(got, block(state(&key, tail)), "block {counter}, {nonce:#x}");
+        }
     }
 }
 

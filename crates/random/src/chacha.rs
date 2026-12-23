@@ -17,11 +17,17 @@ pub const PASS: usize = 3 * BLOCK;
 /// Fills `out`, a whole number of passes long, with the key stream of `key`
 /// under a zero nonce, from block `counter` on.
 pub fn stream(key: &[u8; KEY], counter: u64, out: &mut [u8]) {
+    stream_with(key, 0, counter, out);
+}
+
+/// [`stream`] under a nonce of four zero bytes and `nonce` in little-endian
+/// order.
+pub fn stream_with(key: &[u8; KEY], nonce: u64, counter: u64, out: &mut [u8]) {
     let (passes, rest) = out.as_chunks_mut::<PASS>();
     assert!(rest.is_empty(), "a part of a pass");
     if !passes.is_empty() {
         // SAFETY: `out` has room for that many passes.
-        unsafe { run(key, counter, passes.as_mut_ptr(), passes.len()) };
+        unsafe { run(key, counter, passes.as_mut_ptr(), passes.len(), nonce) };
     }
 }
 
@@ -32,7 +38,13 @@ pub fn stream(key: &[u8; KEY], counter: u64, out: &mut [u8]) {
 /// used, which also leaves no key material in them.
 #[cfg(target_arch = "aarch64")]
 #[unsafe(naked)]
-unsafe extern "C" fn run(key: *const [u8; KEY], counter: u64, out: *mut [u8; PASS], passes: usize) {
+unsafe extern "C" fn run(
+    key: *const [u8; KEY],
+    counter: u64,
+    out: *mut [u8; PASS],
+    passes: usize,
+    nonce: u64,
+) {
     naked_asm!(
         include_str!("chacha/aarch64.S"),
         r#"
@@ -54,7 +66,7 @@ unsafe extern "C" fn run(key: *const [u8; KEY], counter: u64, out: *mut [u8; PAS
         str q31, [sp, #448]
         chacha_load x0
     3:
-        chacha_pass x1, x2
+        chacha_pass x1, x2, x4
         subs x3, x3, #1
         b.ne 3b
         ldp q0, q1, [sp]
@@ -83,7 +95,13 @@ unsafe extern "C" fn run(key: *const [u8; KEY], counter: u64, out: *mut [u8; PAS
 /// As on aarch64.
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
-unsafe extern "C" fn run(key: *const [u8; KEY], counter: u64, out: *mut [u8; PASS], passes: usize) {
+unsafe extern "C" fn run(
+    key: *const [u8; KEY],
+    counter: u64,
+    out: *mut [u8; PASS],
+    passes: usize,
+    nonce: u64,
+) {
     naked_asm!(
         include_str!("chacha/x86_64.S"),
         r#"
@@ -92,7 +110,7 @@ unsafe extern "C" fn run(key: *const [u8; KEY], counter: u64, out: *mut [u8; PAS
         movups [rsp + 16 * \i], xmm\i
         .endr
     3:
-        chacha_pass rdi, rsi, rdx
+        chacha_pass rdi, rsi, rdx, r8
         dec rcx
         jnz 3b
         .irp i, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
