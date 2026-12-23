@@ -11,6 +11,7 @@ use cases::groups::Group;
 use cases::identity::{become_user, expect, isolated};
 use cases::ip_bpf::*;
 use cases::net::{get_opt, TcpInfo, IPPROTO_TCP, TCP_INFO};
+use cases::packet::{attach, insn, RET_K};
 use cases::raw::*;
 use cases::supervise::close;
 
@@ -118,6 +119,7 @@ fn main() {
     refused();
     attached();
     live();
+    window();
 }
 
 fn attached() {
@@ -387,6 +389,53 @@ fn live() {
         assert_eq!(met, [tried, tried - missed]);
     }
     for fd in [policy, count, deny, attempts, accepted, allow[0], allow[1]] {
+        close(fd);
+    }
+}
+
+/// A read of a full buffer sends a segment of its own, which tells the writer
+/// of the room. A program attached while the data waited has to meet it.
+fn window() {
+    let root = Group::root();
+    let group = Group::new("window", "");
+    let dir = group.open();
+    let met = map(ARRAY, 4, 2).unwrap();
+    let count = load(&firewall(false, None, met)).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    group.set("cgroup.procs", 0);
+    let reader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    root.set("cgroup.procs", 0);
+    let (mut writer, _) = listener.accept().unwrap();
+    // A socket with a filter gets all its data in segments.
+    attach(&reader, &[insn(RET_K, 0, 0, u32::MAX)]).unwrap();
+    writer.set_nonblocking(true).unwrap();
+    let limit = Some(Duration::from_secs(4));
+    reader.set_read_timeout(limit).unwrap();
+    let piece = [7; 4096];
+    let mut written = 0;
+    let end = loop {
+        match writer.write(&piece) {
+            Ok(count) => written += count,
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(end.kind(), std::io::ErrorKind::WouldBlock);
+    change(8, &dir, count, OUT, MULTI).unwrap();
+    let tally = || loop {
+        let sent = segments_out(&reader);
+        let met = counters(met)[0];
+        if segments_out(&reader) == sent {
+            break (sent, met);
+        }
+    };
+    let (sent, before) = tally();
+    let mut data = vec![0; written];
+    (&reader).read_exact(&mut data).unwrap();
+    assert!(data.iter().all(|byte| *byte == 7));
+    let (all, after) = tally();
+    assert!(all > sent, "the read told nobody of the room");
+    assert_eq!(after - before, all - sent);
+    for fd in [count, met] {
         close(fd);
     }
 }
