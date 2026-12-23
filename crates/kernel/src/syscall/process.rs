@@ -27,8 +27,10 @@ use crate::{
     uaccess,
 };
 
+pub(super) const ARCH_SET_GS: u32 = 0x1001;
 pub(super) const ARCH_SET_FS: u32 = 0x1002;
 pub(super) const ARCH_GET_FS: u32 = 0x1003;
+pub(super) const ARCH_GET_GS: u32 = 0x1004;
 /// What tells which registers there are, and which of those a program may use
 /// itself or in a virtual machine.
 const ARCH_GET_XCOMP_SUPP: u32 = 0x1021;
@@ -127,6 +129,11 @@ pub fn arch_prctl(code: u32, address: u64) -> Result {
         }
         ARCH_GET_FS => {
             uaccess::write(address, &CurrentArch::tls())?;
+            Ok(0)
+        }
+        ARCH_SET_GS => CurrentArch::set_gs_base(address).map(|()| 0),
+        ARCH_GET_GS => {
+            uaccess::write(address, &CurrentArch::gs_base()?)?;
             Ok(0)
         }
         ARCH_GET_XCOMP_SUPP | ARCH_GET_XCOMP_PERM | ARCH_GET_XCOMP_GUEST_PERM => {
