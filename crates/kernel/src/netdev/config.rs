@@ -1424,19 +1424,39 @@ impl Draft {
             }
             false => alloc::vec![ends.local],
         };
-        for address in found {
-            let IpAddr::V4(v4) = address else {
-                continue;
-            };
-            let low = u128::from(v4.to_bits());
-            let (high, prefix_len) = match single {
-                true => (0xfe80 << 112, 64),
-                false => (0, 96),
-            };
-            let formed = Ipv6Addr::from_bits(high | low).into();
-            let name = link.interface.name;
-            self.insert_address(Address::permanent(link.index(), name, formed, prefix_len));
+        let (high, prefix_len) = match single {
+            true => (0xfe80 << 112, 64),
+            false => (0, 96),
+        };
+        let formed = found.into_iter().filter_map(|address| match address {
+            IpAddr::V4(v4) => Some(Ipv6Addr::from_bits(high | u128::from(v4.to_bits()))),
+            IpAddr::V6(_) => None,
+        });
+        self.insert_formed(link, formed, prefix_len);
+    }
+
+    /// Gives `link`, which has no MAC addresses, those of the addresses
+    /// `formed` that it has not. There may be many thousands: they go in at
+    /// once.
+    fn insert_formed(
+        &mut self,
+        link: &Link,
+        formed: impl Iterator<Item = Ipv6Addr>,
+        prefix_len: u8,
+    ) {
+        let index = link.index();
+        let mut held: BTreeSet<IpAddr> = self.config.addresses_of(index).map(|a| a.addr).collect();
+        let new: Vec<Address> = formed
+            .map(IpAddr::V6)
+            .filter(|&addr| held.insert(addr))
+            .map(|addr| Address::permanent(index, link.interface.name, addr, prefix_len))
+            .collect();
+        let after = |a: &Address| (a.ifindex, a.addr.is_ipv6()) <= (index, true);
+        let at = self.config.addresses.partition_point(after);
+        for &address in &new {
+            self.tell(Change::NewAddress(address));
         }
+        self.config.addresses.splice(at..at, new);
     }
 
     /// A TUN has no EUI. Pick a secret once and keep it across down/up.
