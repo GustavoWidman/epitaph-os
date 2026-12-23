@@ -142,15 +142,18 @@ fn place(path: &str) -> io::Result<Option<Place>> {
 }
 
 fn one(path: &str, mode: u32, kind: DirectoryKind, (uid, gid): (u32, u32)) -> io::Result<()> {
-    // `/etc` stays root's.
-    let is_given = kind != DirectoryKind::Configuration;
-    if is_given && (uid, gid) != (0, 0) {
+    // A service seldom writes its configuration: who made the directory
+    // decides whose it is.
+    if kind == DirectoryKind::Configuration && fs::symlink_metadata(path).is_ok() {
+        return fs::metadata(path).map(drop);
+    }
+    if (uid, gid) != (0, 0) {
         // Whatever keeps this from working fails below too, or does not matter.
         let _ = appear(Path::new(path), mode, (uid, gid));
     }
     let directory = held::reach(Path::new(path), Some(mode), Trust::Root)?;
     let found = directory.metadata()?;
-    if is_given && (found.uid(), found.gid()) != (uid, gid) {
+    if (found.uid(), found.gid()) != (uid, gid) {
         directory.give(uid, gid)?;
     }
     fs::set_permissions(directory.path(), Permissions::from_mode(mode))
