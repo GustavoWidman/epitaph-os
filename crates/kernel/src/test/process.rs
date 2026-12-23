@@ -21,7 +21,7 @@ use crate::{
     percpu::{self, CpuSet},
     pipe::pause,
     process::{
-        self, current,
+        self, current, group,
         init::orphan,
         membership::Birthplace,
         pid::{self, FIRST_REUSED, PID_MAX},
@@ -32,6 +32,7 @@ use crate::{
         pause::{at, forget, Point},
         State, Task,
     },
+    terminal::job,
     time,
 };
 
@@ -43,6 +44,8 @@ pub(super) const TESTS: &[Test] = &[
     ("directories_go_unlocked", directories_go_unlocked),
     ("fifo_meets_who_left", fifo_meets_who_left),
     ("signal_between_looks", signal_between_looks),
+    ("setpgid_meets_setsid", setpgid_meets_setsid),
+    ("setpgid_meets_last_member", setpgid_meets_last_member),
 ];
 
 /// Ids start over past the highest and skip every one still in use, given
@@ -524,4 +527,127 @@ fn as_root<R>(tree: &Vfs, what: impl FnOnce(&Caller) -> R) -> R {
         files: &files,
         cred: &cred,
     })
+}
+
+/// Processes that never run, for tests of their groups.
+struct Family {
+    gone: Arc<Gone>,
+    /// Leads a session, and the others are its children there.
+    parent: Lone,
+}
+
+impl Family {
+    fn new() -> Result<Family, &'static str> {
+        let gone = Arc::new(Gone::default());
+        let parent = Lone::new(&gone, || {})?;
+        Ok(Family { gone, parent })
+    }
+
+    fn child(&self) -> Result<Lone, &'static str> {
+        let child = Lone::new(&self.gone, || {})?;
+        fork(&self.parent.task, &child.process, &child.task)?;
+        Ok(child)
+    }
+}
+
+/// Has the thread `parent` publish a child.
+fn fork(parent: &Task, child: &Arc<Process>, task: &Arc<Task>) -> TestResult {
+    let parent = parent.user().ok_or("not a user task")?;
+    Birthplace::reserve(parent, None, false)
+        .map_err(|_| "the fork was refused")?
+        .add_process(parent, child, task);
+    Ok(())
+}
+
+/// Runs `first` on another CPU, and `then` here once `first` has looked at
+/// the groups that it goes by and before it acts on them, unless `then` has
+/// to wait for it. With one CPU there is nothing to test.
+fn in_between(
+    first: impl FnOnce() -> TestResult + Send + 'static,
+    then: impl FnOnce() -> TestResult,
+) -> TestResult {
+    use group::pause::{IS_HELD, TASK};
+    let own = sched::current();
+    let here = percpu::online().iter().next().ok_or("no CPU")?;
+    let there = percpu::online().iter().nth(1).ok_or("no second CPU")?;
+    sched::set_affinity(&own, CpuSet(1 << here));
+    sched::yield_now();
+    let join = Join::new();
+    IS_HELD.store(false, Ordering::SeqCst);
+    let started = join.spawn_on(CpuSet(1 << there), || {
+        TASK.store(Arc::as_ptr(&sched::current()).addr(), Ordering::SeqCst);
+        first()
+    });
+    let result = started.and_then(|_| {
+        let end = time::now() + MEETING;
+        while !IS_HELD.load(Ordering::SeqCst) && time::now() < end {
+            spin_loop();
+        }
+        let was_held = IS_HELD.load(Ordering::SeqCst);
+        let done = then();
+        TASK.store(0, Ordering::SeqCst);
+        join.wait(1)?;
+        check(was_held, "nobody looked at the groups")?;
+        done
+    });
+    sched::set_affinity(&own, CpuSet::ALL);
+    result
+}
+
+/// A child that starts a session while its parent puts it in a group stays
+/// in that session, or cannot start one as it leads the group by then.
+fn setpgid_meets_setsid() -> TestResult {
+    if percpu::online().len() < 2 {
+        return Ok(());
+    }
+    let family = Family::new()?;
+    let child = family.child()?;
+    let pid = child.process.pid();
+    let (caller, target) = (family.parent.process.clone(), child.process.clone());
+    let mut leads = false;
+    in_between(
+        move || {
+            // Refused if the child was first.
+            let _ = group::enter(&caller, &target, Some(pid));
+            Ok(())
+        },
+        || {
+            leads = job::start_session(&child.process).is_ok();
+            Ok(())
+        },
+    )?;
+    let sid = child.process.group().sid;
+    child.end();
+    family.parent.end();
+    check(leads == (sid == pid), "a session lost its leader")
+}
+
+/// Nobody enters a group once its last member was reaped.
+fn setpgid_meets_last_member() -> TestResult {
+    if percpu::online().len() < 2 {
+        return Ok(());
+    }
+    let family = Family::new()?;
+    let (child, last) = (family.child()?, family.child()?);
+    let pgid = last.process.pid();
+    group::enter(&family.parent.process, &last.process, Some(pgid))
+        .map_err(|_| "a child leads no group")?;
+    let (caller, target) = (family.parent.process.clone(), child.process.clone());
+    let mut was_in = false;
+    in_between(
+        move || {
+            // Refused if the last member was gone.
+            let _ = group::enter(&caller, &target, Some(pgid));
+            Ok(())
+        },
+        || {
+            last.end();
+            was_in = child.process.group().pgid == pgid;
+            Ok(())
+        },
+    )?;
+    let is_in = child.process.group().pgid == pgid;
+    child.end();
+    family.parent.end();
+    check(was_in == is_in, "a process entered a group that was gone")
 }

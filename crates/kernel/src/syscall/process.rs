@@ -18,8 +18,8 @@ use crate::{
     power,
     process::{
         self, alarm::Setting, coredump::Dumpable, cputime::CpuTimer, current, persona, signal,
-        trace::access::Exception, with_thread, CloneArgs, Event, Events, ExitStatus, Group, Named,
-        Pid, Process, Selector, Usage, WaitOptions, Waited, RLIMIT_COUNT, RLIMIT_NOFILE,
+        trace::access::Exception, with_thread, CloneArgs, Event, Events, ExitStatus, Named, Pid,
+        Process, Selector, Usage, WaitOptions, Waited, RLIMIT_COUNT, RLIMIT_NOFILE,
     },
     sched,
     terminal::job,
@@ -682,30 +682,14 @@ pub fn setpgid(pid: Pid, pgid: Pid) -> Result {
             err
         }
     })?;
-    let group = target.group();
-    let session = caller.group().sid;
-    if !Arc::ptr_eq(&target, &caller) {
-        if !caller.is_parent_of(&target) {
-            return Err(Errno::ESRCH);
-        }
-        if group.sid != session {
-            return Err(Errno::EPERM);
-        }
-        if target.did_exec() {
-            return Err(Errno::EACCES);
-        }
-    }
-    if group.sid == target.pid() {
-        return Err(Errno::EPERM);
+    if !Arc::ptr_eq(&target, &caller) && !caller.is_parent_of(&target) {
+        return Err(Errno::ESRCH);
     }
     let pgid = match pgid {
-        0 => target.pid(),
-        pgid => process::named(pgid).ok_or(Errno::EPERM)?,
+        0 => Some(target.pid()),
+        pgid => process::named(pgid),
     };
-    if pgid != target.pid() && !process::group_exists(pgid, Some(session)) {
-        return Err(Errno::EPERM);
-    }
-    target.set_group(Group { pgid, ..group });
+    process::group::enter(&caller, &target, pgid)?;
     Ok(0)
 }
 
