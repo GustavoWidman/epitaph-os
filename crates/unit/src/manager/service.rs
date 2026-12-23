@@ -9,7 +9,7 @@ use super::{
 };
 use crate::config::exec::Command;
 use crate::config::resources::OomPolicy;
-use crate::config::service::{KillMode, NotifyAccess, Restart, Service, Type};
+use crate::config::service::{KillMode, NotifyAccess, Restart, RestartMode, Service, Type};
 use crate::config::{Body, Dep, JobMode, Load};
 use crate::load::Files;
 use crate::name::Name;
@@ -991,9 +991,12 @@ impl<F: Files> Manager<F> {
             let name = self.name(unit);
             self.actions.push(Action::ForgetDescriptors { name });
         }
-        self.set_phase(unit, phase, INFINITY);
         if !restart {
+            self.set_phase(unit, phase, INFINITY);
             return;
+        }
+        if self.service(unit).restart_mode != RestartMode::Direct {
+            self.set_phase(unit, phase, INFINITY);
         }
         let delay = self.service(unit).delay(self.service_state(unit).restarts);
         self.set_phase(unit, Phase::AutoRestart, INFINITY);
@@ -1716,7 +1719,11 @@ impl<F: Files> Manager<F> {
                     state.restart_queued = true;
                     let count = state.restarts;
                     self.log_restart(unit, count);
-                    if !self.enqueue(unit, Request::Restart, JobMode::Replace) {
+                    let queued = match self.service(unit).restart_mode {
+                        RestartMode::Direct => self.start_again(unit),
+                        _ => self.enqueue(unit, Request::Restart, JobMode::Replace),
+                    };
+                    if !queued {
                         self.service_state_mut(unit).restart_due = false;
                         self.enter_dead(unit, Outcome::Resources, false);
                     }

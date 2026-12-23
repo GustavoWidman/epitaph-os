@@ -1353,6 +1353,144 @@ fn the_end_of_every_run_is_told() {
     }
 }
 
+/// `a.service`, which fails once, with what needs it and what its failure
+/// starts, asked for together.
+fn fails_once(mode: &str) -> World {
+    let mut world = World::new(&[
+        (
+            "a.service",
+            &format!(
+                "[Unit]\nDefaultDependencies=no\nOnFailure=c.service\n[Service]\nType=oneshot\n\
+                 RemainAfterExit=yes\nExecStart=/daemon\nRestart=on-failure\nRestartSec=1\n\
+                 RestartMode={mode}\n"
+            ),
+        ),
+        (
+            "b.service",
+            "[Unit]\nDefaultDependencies=no\nRequires=a.service\nAfter=a.service\n\
+             [Service]\nExecStart=/daemon\n",
+        ),
+        ("c.service", &service("ExecStart=/daemon")),
+    ]);
+    world.start("b.service");
+    assert_eq!(world.state("a.service"), "activating (start)");
+    assert_eq!(world.property("a.service", "RestartMode"), mode);
+    world.exit("a.service", Exit::Status(1));
+    assert_eq!(world.state("a.service"), "activating (auto-restart)");
+    world
+}
+
+#[test]
+fn a_direct_restart_keeps_who_waits_waiting() {
+    let mut world = fails_once("direct");
+    assert_eq!(world.last_result(), None);
+    assert!(world.logged("a.service: Failed with result 'exit-code'."));
+    world.pass(1.0);
+    assert_eq!(world.state("a.service"), "activating (start)");
+    assert_eq!(world.state("b.service"), "inactive (dead)");
+    world.exit("a.service", Exit::SUCCESS);
+    assert_eq!(world.state("a.service"), "active (exited)");
+    assert_eq!(world.state("b.service"), "active (running)");
+    assert_eq!(world.last_result(), Some(JobResult::Done));
+    assert_eq!(world.property("a.service", "NRestarts"), "1");
+    assert_eq!(world.state("c.service"), "inactive (dead)");
+    world.assert_idle();
+}
+
+#[test]
+fn a_normal_restart_fails_who_waits() {
+    let mut world = fails_once("normal");
+    assert_eq!(world.last_result(), Some(JobResult::Dependency));
+    world.pass(1.0);
+    world.exit("a.service", Exit::SUCCESS);
+    assert_eq!(world.state("a.service"), "active (exited)");
+    assert_eq!(world.state("b.service"), "inactive (dead)");
+    assert_eq!(world.state("c.service"), "active (running)");
+    world.assert_idle();
+}
+
+#[test]
+fn direct_restarts_end_with_a_failure_at_the_start_limit() {
+    let units = "[Unit]\nDefaultDependencies=no\nStartLimitBurst=3\nStartLimitIntervalSec=20\n\
+                 OnFailure=c.service\n[Service]\nType=oneshot\nExecStart=/false\n\
+                 Restart=on-failure\nRestartMode=direct\n";
+    let mut world = World::new(&[
+        ("a.service", units),
+        ("c.service", &service("ExecStart=/daemon")),
+    ]);
+    world.start("a.service");
+    assert_eq!(world.last_result(), None);
+    world.pass(5.0);
+    assert_eq!(world.last_result(), Some(JobResult::Failed));
+    assert_eq!(world.state("a.service"), "failed (failed)");
+    assert_eq!(world.result("a.service"), "start-limit-hit");
+    assert_eq!(world.state("c.service"), "active (running)");
+    world.assert_idle();
+}
+
+#[test]
+fn a_direct_restart_can_be_stopped() {
+    let mut world = fails_once("direct");
+    world.stop("a.service");
+    world.pass(5.0);
+    assert_eq!(world.state("a.service"), "failed (failed)");
+    assert_eq!(world.state("b.service"), "inactive (dead)");
+    world.assert_idle();
+
+    let mut world = started("ExecStart=/daemon\nRestart=always\nRestartMode=direct");
+    world.exit("a.service", Exit::SUCCESS);
+    world.pass(1.0);
+    assert_eq!(world.state("a.service"), "active (running)");
+    world.stop("a.service");
+    world.pass(5.0);
+    assert_eq!(world.state("a.service"), "inactive (dead)");
+    world.assert_idle();
+}
+
+#[test]
+fn every_run_that_ends_is_told_of() {
+    for (exit, told) in [
+        (Exit::Status(1), "failed.service"),
+        (Exit::SUCCESS, "ended.service"),
+    ] {
+        let mut world = World::new(&[
+            (
+                "a.service",
+                "[Unit]\nDefaultDependencies=no\nOnFailure=failed.service\n\
+                 OnSuccess=ended.service\n[Service]\nExecStart=/daemon\nRestart=always\n",
+            ),
+            ("failed.service", &service("Type=oneshot\nExecStart=/true")),
+            ("ended.service", &service("Type=oneshot\nExecStart=/true")),
+        ]);
+        world.start("a.service");
+        for runs in 1..=3 {
+            world.exit("a.service", exit);
+            world.pass(1.0);
+            assert_eq!(world.state("a.service"), "active (running)");
+            // One start of each run, and one of what is told of its end.
+            assert_eq!(world.started.len(), 1 + 2 * runs, "{told}");
+        }
+        assert!(world.logged("Scheduled restart job"));
+    }
+}
+
+#[test]
+fn direct_restarts_tell_only_of_the_last_end() {
+    for exit in [Exit::Status(1), Exit::SUCCESS] {
+        let mut world = told("ExecStart=/daemon\nRestart=always\nRestartMode=direct");
+        world.start("a.service");
+        for _ in 1..=3 {
+            assert_eq!(starts(&world, "failed.service"), 0);
+            world.exit("a.service", exit);
+            world.pass(1.0);
+        }
+        assert_eq!(world.result("a.service"), "start-limit-hit");
+        assert_eq!(starts(&world, "a.service"), 3);
+        assert_eq!(starts(&world, "failed.service"), 1);
+        assert_eq!(starts(&world, "ended.service"), 0);
+    }
+}
+
 #[test]
 fn only_restarts_of_its_own_count() {
     let mut world = started("ExecStart=/daemon\nRestart=always\nRestartSec=5");

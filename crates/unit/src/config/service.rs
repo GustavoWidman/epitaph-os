@@ -73,6 +73,28 @@ impl Restart {
     }
 }
 
+/// What the units that depend on a service see of its automatic restart.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RestartMode {
+    /// It ends, or fails, and starts again.
+    #[default]
+    Normal,
+    /// It goes from one run to the next, so what waits for it goes on waiting.
+    Direct,
+    /// Like `Normal`, with more in the log from then on, which is not applied.
+    Debug,
+}
+
+impl RestartMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RestartMode::Normal => "normal",
+            RestartMode::Direct => "direct",
+            RestartMode::Debug => "debug",
+        }
+    }
+}
+
 /// Who may talk to the notification socket.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NotifyAccess {
@@ -182,6 +204,7 @@ pub struct Service {
     pub stop: Vec<Command>,
     pub stop_post: Vec<Command>,
     pub restart: Restart,
+    pub restart_mode: RestartMode,
     pub restart_delay: Usec,
     /// `RestartSteps=` and `RestartMaxDelaySec=`: how many restarts the delay
     /// takes to grow to the longest.
@@ -226,6 +249,7 @@ impl Default for Service {
             stop: Vec::new(),
             stop_post: Vec::new(),
             restart: Restart::No,
+            restart_mode: RestartMode::Normal,
             restart_delay: 100 * MSEC,
             restart_steps: 0,
             restart_max_delay: INFINITY,
@@ -332,7 +356,13 @@ impl Service {
             "RestartSteps" => self.restart_steps = number(value, 0, i32::MAX)? as u32,
             "RestartMaxDelaySec" => self.restart_max_delay = timeout(value)?,
             "RestartMode" => {
-                if value != "normal" {
+                self.restart_mode = match value {
+                    "normal" => RestartMode::Normal,
+                    "direct" => RestartMode::Direct,
+                    "debug" => RestartMode::Debug,
+                    _ => return Err("not a restart mode".to_string()),
+                };
+                if self.restart_mode == RestartMode::Debug {
                     return Ok(Outcome::NotApplied);
                 }
             }
