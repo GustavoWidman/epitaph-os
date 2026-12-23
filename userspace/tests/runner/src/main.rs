@@ -130,13 +130,16 @@ fn main() {
         record(&mut console, &format!("test {name} start"));
         profile("start");
         let start = Instant::now();
-        // The pressure sample itself spans ten seconds, in addition
-        // to setup, checking triggers and removing the group.
-        let mut limit = deadline();
-        if name == "psi_cpu" {
-            limit += Duration::from_secs(10);
-        }
-        let (end, seen) = run(command, &path, limit);
+        let more = match name.as_str() {
+            // The pressure sample itself spans ten seconds, in addition
+            // to setup, checking triggers and removing the group.
+            "psi_cpu" => Duration::from_secs(10),
+            // It sends 670 KB to the serial port. An emulated one may take
+            // 40 us for a byte.
+            "console_bench" => Duration::from_secs(60),
+            _ => Duration::ZERO,
+        };
+        let (end, seen) = run(command, &path, deadline() + more);
         let ms = start.elapsed().as_millis();
         profile("stop");
         let output = fs::read(OUTPUT_PATH).unwrap_or_default();

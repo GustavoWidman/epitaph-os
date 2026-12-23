@@ -1200,6 +1200,8 @@ A kernel with the `ktest` feature fails on purpose at the stage of the boot that
 nix develop -c cargo xtask bench user::console_bench
 ```
 
+Two of its numbers differ from Linux's by a lot, and neither is a regression. A page of 4 KiB in lines of 64 bytes is 4,160 bytes with its carriage returns, more than the 4,096 that the terminal holds, so its `write` waits for the port. Through an emulated 16550 the median was 137 ms on Epitaph and 4 ms on Linux, but 256 KiB took 10.9 s and 9.9 s in all. Linux sends from its interrupt handler for as long as the port takes bytes, which such a port always does. A real-time thread on that CPU woke up to 9.4 s late there, and 13.5 ms late on Epitaph, where a thread sends.
+
 ### The host's console
 
 `disk::host_console` has a virtio console whose other end is a socket of xtask. The test says on the serial port what the host is to do. The host pastes 64 KiB before anybody reads, sends back as much in pieces, goes away while the guest writes on, and comes back. The bytes must be the same in both directions, and a thread that polls must not wake up for a host that is gone. `console::host_console` boots Epitaph with `console=hvc0` and no serial port, and types into the shell there.
