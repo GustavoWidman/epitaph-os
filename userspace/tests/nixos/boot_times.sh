@@ -13,7 +13,7 @@ moment() {
 
 # While the system starts, a unit may have other limits than after that.
 units=/run/systemd/system
-limits() { (cd "/sys/fs/cgroup/$1" && cat cpu.weight memory.high memory.max memory.swap.max | paste -sd' '); }
+limits() { (cd "/sys/fs/cgroup/$1" && cat cpu.weight cpuset.cpus memory.high memory.max memory.swap.max | paste -sd' '); }
 follow() {
     for _ in $(seq 100); do
         [ "$(limits "$1")" != "$2" ] || return 0
@@ -31,6 +31,8 @@ Slice=startup.slice
 ExecStart=/run/current-system/sw/bin/sleep 600
 CPUWeight=200
 StartupCPUWeight=300
+AllowedCPUs=0
+StartupAllowedCPUs=1
 MemoryHigh=64M
 StartupMemoryHigh=48M
 MemoryMax=96M
@@ -38,7 +40,7 @@ StartupMemoryMax=80M
 MemorySwapMax=16M
 StartupMemorySwapMax=0
 UNIT
-printf '[Slice]\nCPUWeight=50\nStartupMemoryMax=1G\n' > $units/startup.slice
+printf '[Slice]\nCPUWeight=50\nAllowedCPUs=0-1\nStartupMemoryMax=1G\n' > $units/startup.slice
 # Nothing but this test starts the target that the system goes down with alone.
 mkdir -p $units/shutdown.target.d
 printf '[Unit]\nRefuseManualStart=no\n' > $units/shutdown.target.d/manual.conf
@@ -49,8 +51,8 @@ systemctl start startup.service
 # Without the job the boot is over, and the unit goes on.
 before=$(moment FinishTimestampMonotonic)
 if [ "$before" = 0 ]; then
-    follow startup.slice/startup.service "300 50331648 83886080 0"
-    follow startup.slice "50 max 1073741824 max"
+    follow startup.slice/startup.service "300 1 50331648 83886080 0"
+    follow startup.slice "50 0-1 max 1073741824 max"
     systemd-analyze time > /tmp/times 2>&1 && fail "finished early: $(cat /tmp/times)"
     grep -q 'not yet finished' /tmp/times
     job=$(busctl get-property org.freedesktop.systemd1 \
@@ -66,9 +68,9 @@ for _ in $(seq 100); do
     sleep 0.1
 done
 [ "$finish" != 0 ] || fail "still jobs: $(systemctl list-jobs)"
-follow startup.slice/startup.service "200 67108864 100663296 16777216"
-follow startup.slice "50 max max max"
-for setting in CPUWeight=300 MemoryHigh=50331648 MemoryMax=83886080 MemorySwapMax=0; do
+follow startup.slice/startup.service "200 0 67108864 100663296 16777216"
+follow startup.slice "50 0-1 max max max"
+for setting in CPUWeight=300 AllowedCPUs=0200000000000000 MemoryHigh=50331648 MemoryMax=83886080 MemorySwapMax=0; do
     said=$(systemctl show -P "Startup${setting%=*}" startup.service)
     [ "$said" = "${setting#*=}" ] || fail "Startup$setting is $said"
 done
@@ -112,5 +114,5 @@ systemd-run --quiet --wait --collect true
 # comes up here without the jobs that would end everything else.
 busctl call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
     org.freedesktop.systemd1.Manager StartUnit ss shutdown.target ignore-dependencies
-follow startup.slice/startup.service "300 50331648 83886080 0"
-follow startup.slice "50 max 1073741824 max"
+follow startup.slice/startup.service "300 1 50331648 83886080 0"
+follow startup.slice "50 0-1 max 1073741824 max"
