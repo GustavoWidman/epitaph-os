@@ -2025,7 +2025,10 @@ fn promises_hold() -> TestResult {
 }
 
 /// A small file that is written while its writeback runs has a block promised
-/// for what it holds then, as the writeback stores it as an item.
+/// for what it holds then, as the writeback stores it as an item. A promise
+/// that is missing shows with several CPUs only: with one, no write came
+/// between the two steps that it has to come between, and the test shows no
+/// more than that nothing hangs.
 fn promised_beside_a_writeback() -> TestResult {
     const ROUNDS: usize = 2000;
     /// The flusher writes the file back on its own now and then, between the
@@ -2058,6 +2061,8 @@ fn promised_beside_a_writeback() -> TestResult {
             small
                 .write_at(WriteAt::End, b"+")
                 .map_err(|_| "writing failed")?;
+            // The only CPU would do nothing else until its next tick.
+            sched::yield_now();
         }
         join.wait(1)?;
         // The page is dirty after this, with a block promised to it.
