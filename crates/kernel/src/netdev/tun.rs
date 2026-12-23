@@ -203,7 +203,10 @@ impl Device for Tun {
     /// What the program said it does, for which it needs the virtio header.
     fn offloads(&self) -> Offloads {
         if !self.has(flags::VNET_HDR) {
-            return Offloads::default();
+            return Offloads {
+                long: true,
+                ..Offloads::default()
+            };
         }
         let does = self.offloads.load(Ordering::Relaxed);
         Offloads {
@@ -211,6 +214,7 @@ impl Device for Tun {
             tso4: does & offload::TSO4 != 0,
             tso6: does & offload::TSO6 != 0,
             uso: does & offload::USO4 != 0,
+            long: true,
         }
     }
 

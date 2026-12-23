@@ -295,6 +295,7 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<(), &'stati
             tso4: checksum && has(F_HOST_TSO4),
             tso6: checksum && has(F_HOST_TSO6),
             uso: false,
+            long: false,
         },
         indirect: has(virtio_pci::F_INDIRECT_DESC),
         buffer_size,

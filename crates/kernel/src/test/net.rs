@@ -11,8 +11,9 @@ use core::{
 
 use abi::Errno;
 use net::{
-    bytes::Checksum,
-    ip,
+    bytes::{Checksum, PIECES},
+    conf::{Whose, V4},
+    gso, ip,
     netlink::ifla_br,
     route::{protocol, table, Flow, Insert, Kind as RouteKind, Prefix, Route, Selector},
     vnet,
@@ -21,6 +22,7 @@ use net::{
         ethernet::{self, ethertype, Mac},
         ndp,
         protocol::UDP,
+        tcp::{self, Flags},
     },
     Bytes, Payload,
 };
@@ -67,6 +69,9 @@ pub(super) const TESTS: &[Test] = &[
     ("numbers_do_not_repeat", numbers_do_not_repeat),
     ("told_once_of_a_cut_packet", told_once_of_a_cut_packet),
     ("closed_connections_limits", closed_connections_limits),
+    ("merged_segments_pass_through", merged_segments_pass_through),
+    ("merged_segments_too_big", merged_segments_too_big),
+    ("card_leaves_with_segments", card_leaves_with_segments),
 ];
 
 const MAC: Mac = Mac([0x02, 0, 0, 0, 0, 0x01]);
@@ -969,5 +974,224 @@ fn closed_connections_limits() -> TestResult {
     check(
         ALL.load(Ordering::Relaxed) == 0,
         "some are counted for ever",
+    )
+}
+
+/// A card that keeps the frames it is given to send.
+struct Taker {
+    offloads: Offloads,
+    sent: IrqSpinLock<Vec<Frame>>,
+}
+
+impl Device for Taker {
+    fn transmit(&self, frame: Frame) {
+        self.sent.lock().push(frame);
+    }
+
+    fn offloads(&self) -> Offloads {
+        self.offloads
+    }
+
+    fn set_receive_mode(&self, _promiscuous: bool, _all_multicast: bool) {}
+}
+
+/// A router between a card in the network of [`ADDRESS`] and one in that of
+/// [`Router::BEYOND`].
+struct Router {
+    near: Arc<Interface>,
+    cards: [Arc<Taker>; 2],
+    _net: NetNs,
+}
+
+impl Router {
+    const BEYOND: Ipv4Addr = Ipv4Addr::new(10, 10, 0, 1);
+    const FAR: Ipv4Addr = Ipv4Addr::new(10, 10, 0, 2);
+    const DATA: usize = 1000;
+
+    /// Its far card has `offloads` and the MTU `mtu`.
+    fn new(offloads: Offloads, mtu: usize) -> Result<Router, &'static str> {
+        let origin = config::Origin {
+            port: 0,
+            seq: 0,
+            echo: false,
+        };
+        let net = NetNs::new(&cred::Cred::root()).map_err(|_| "no new namespace")?;
+        let forwards = |draft: &mut config::Draft| {
+            draft.configure_v4(Whose::Default, V4::Forwarding, 1)?;
+            draft.configure_v4(Whose::All, V4::Forwarding, 1)
+        };
+        net.change(forwards).map_err(|_| "it does not forward")?;
+        let add = |offloads, address: Ipv4Addr, peer: Ipv4Addr, mtu| {
+            let taker = Arc::new(Taker {
+                offloads,
+                sent: IrqSpinLock::new(Vec::new()),
+            });
+            let card = netdev::add_ethernet(taker.clone(), MAC, ETHERNET_MTU, ETHERNET_MTU);
+            card.set_carrier(true);
+            // The first one has the name that the second one gets as well.
+            let card = links::relocate(&card, &net, Some(b"far"), origin)
+                .map_err(|_| "it did not move")?;
+            let changed = net.change(|draft| {
+                draft.set_mtu(card.index, mtu)?;
+                draft.set_flags(card.index, flags::UP)?;
+                draft.configure_v4(Whose::Interface(card.index), V4::Forwarding, 1)?;
+                let address = IpAddr::V4(address);
+                draft.add_address(Address::permanent(card.index, card.name, address, 16))
+            });
+            changed.map_err(|_| "the card does not come up")?;
+            let request = arp::Message {
+                target_mac: Mac::default(),
+                ..arp::Message::request(PEER_MAC, peer, address)
+            };
+            link::receive(
+                &card.port,
+                Payload::from_bytes(Bytes::from_vec(arp_frame(&request))),
+                &vnet::Header::default(),
+            );
+            taker.sent.lock().clear();
+            Ok::<_, &'static str>((card, taker))
+        };
+        let (near, first) = add(Offloads::default(), ADDRESS, PEER, ETHERNET_MTU)?;
+        let (_, second) = add(offloads, Router::BEYOND, Router::FAR, mtu)?;
+        Ok(Router {
+            near,
+            cards: [first, second],
+            _net: net,
+        })
+    }
+
+    /// `count` segments of a stream from the peer to the far end, as its card
+    /// finds them in one poll.
+    fn segments(count: usize) -> Vec<(Payload, vnet::Header)> {
+        let segment = |index: usize| {
+            let header = tcp::Header {
+                src_port: 80,
+                dst_port: 81,
+                seq: (index * Router::DATA) as u32,
+                ack: 1,
+                flags: Flags::ACK,
+                window: 500,
+                ..tcp::Header::default()
+            };
+            let mut bytes = [0; tcp::MAX_HEADER];
+            let length = header.emit(&mut bytes);
+            let route = ip::Route {
+                src: PEER.into(),
+                dst: Router::FAR.into(),
+                ttl: 64,
+                tos: 0,
+                dont_fragment: true,
+                offload: false,
+            };
+            let data = Payload::from_bytes(Bytes::from_vec(vec![index as u8; Router::DATA]));
+            let packet = ip::build(&route, ip::TCP, &bytes[..length], 16, data);
+            let frame = frame(MAC, ethertype::IPV4, &packet.to_wire());
+            (
+                Payload::from_bytes(Bytes::from_vec(frame)),
+                vnet::Header::default(),
+            )
+        };
+        (0..count).map(segment).collect()
+    }
+
+    /// Has the near card receive `count` segments in one poll, or each in its own.
+    fn receive(&self, count: usize, in_one: bool) {
+        let found = Router::segments(count).into_iter();
+        if in_one {
+            return link::receive_all(&self.near, found);
+        }
+        for (frame, offload) in found {
+            link::receive(&self.near, frame, &offload);
+        }
+    }
+
+    /// The packets that card `index` was to send since the last look, as they
+    /// are on the wire, and how many it was given.
+    fn sent(&self, index: usize) -> Result<(Vec<Vec<u8>>, usize), &'static str> {
+        let frames = core::mem::take(&mut *self.cards[index].sent.lock());
+        let given = frames.len();
+        let mut wire = Vec::new();
+        for frame in frames {
+            let packet = &frame.packet;
+            check(
+                packet.payload.pieces().len() <= PIECES,
+                "a card has a packet in too many pieces",
+            )?;
+            let mss = packet.gso.map_or(usize::MAX / PIECES, usize::from);
+            for mut packet in gso::segment(packet, mss).unwrap_or(vec![packet.clone()]) {
+                gso::finish_checksum(&mut packet).map_err(|_| "a broken packet")?;
+                wire.push(packet.to_wire());
+            }
+        }
+        Ok((wire, given))
+    }
+}
+
+/// The segments of a stream that this machine passes on leave as they do if
+/// nobody merges them, to a card that cuts and to one that does not.
+fn merged_segments_pass_through() -> TestResult {
+    const COUNT: usize = 50;
+    let cuts = Offloads {
+        checksum: true,
+        tso4: true,
+        ..Offloads::default()
+    };
+    for (offloads, fewest) in [(Offloads::default(), COUNT), (cuts, COUNT.div_ceil(PIECES))] {
+        let mut ways = Vec::new();
+        for merges in [false, true] {
+            let router = Router::new(offloads, ETHERNET_MTU)?;
+            let before = router.near.stats();
+            router.receive(COUNT, merges);
+            let after = router.near.stats();
+            let (wire, given) = router.sent(1)?;
+            check(
+                given == if merges { fewest } else { COUNT },
+                "the card has another number of packets",
+            )?;
+            let bytes = after.rx_bytes - before.rx_bytes;
+            ways.push((wire, after.rx_packets - before.rx_packets, bytes));
+        }
+        check(ways[0].0.len() == COUNT, "segments were lost")?;
+        check(ways[0].0 == ways[1].0, "other segments leave if merged")?;
+        check(
+            (ways[0].1, ways[0].2) == (ways[1].1, ways[1].2),
+            "the card counts merged packets",
+        )?;
+        check(ways[1].1 == COUNT as u64, "the card counts no frames")?;
+    }
+    Ok(())
+}
+
+/// The sender of segments that are too long for the way out hears the same as
+/// if nobody merged them.
+fn merged_segments_too_big() -> TestResult {
+    let mut answers = Vec::new();
+    for merges in [false, true] {
+        let router = Router::new(Offloads::default(), Router::DATA)?;
+        router.receive(4, merges);
+        check(router.sent(1)?.1 == 0, "a segment left that is too long")?;
+        let answer = router.sent(0)?.0.into_iter().next();
+        answers.push(answer.ok_or("nobody told the sender")?);
+    }
+    check(answers[0] == answers[1], "the sender hears something else")
+}
+
+/// A card may go away while its poll hands on what it found.
+fn card_leaves_with_segments() -> TestResult {
+    const COUNT: usize = 40;
+    let router = Router::new(Offloads::default(), ETHERNET_MTU)?;
+    let port = router.near.port.clone();
+    let found = Router::segments(COUNT).into_iter().enumerate();
+    let found = found.map(|(index, frame)| {
+        if index == COUNT / 2 {
+            links::unplug(&port);
+        }
+        frame
+    });
+    link::receive_all(&port, found);
+    check(router.sent(1)?.1 == 0, "a card that is gone received")?;
+    check(
+        port.stats().rx_packets > COUNT as u64,
+        "frames were not counted",
     )
 }

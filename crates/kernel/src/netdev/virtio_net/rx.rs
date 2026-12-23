@@ -256,10 +256,9 @@ impl Net {
             }
             left -= taken;
             let _held = doorbell::hold();
-            for (frame, offload) in frames.drain(..) {
-                if let Some(port) = self.port.get() {
-                    crate::netdev::ethernet::receive(port, frame, &offload);
-                }
+            let found = frames.drain(..);
+            if let Some(port) = self.port.get() {
+                crate::netdev::ethernet::receive_all(port, found);
             }
         }
         crate::percpu::this().backlog.squeezed();

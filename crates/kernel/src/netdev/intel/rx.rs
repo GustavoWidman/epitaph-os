@@ -173,9 +173,7 @@ impl Net {
         }
         if let Some(port) = self.port.get() {
             let _hold = doorbell::hold();
-            for (frame, offload) in frames {
-                ethernet::receive(port, frame, &offload);
-            }
+            ethernet::receive_all(port, frames.into_iter());
         }
         let ring = pair.rx.lock();
         if ring.active && ring.ready().is_some() {

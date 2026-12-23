@@ -18,10 +18,11 @@ use core::{
 };
 
 use net::{
-    bytes::Checksum,
+    bytes::{Checksum, PIECES},
     conf::{V4, V6},
     gso,
     ip::Datagram,
+    merge::Merger,
     neighbor::Update,
     route::{scope, Flow, Found, Kind as RouteKind},
     vnet,
@@ -58,19 +59,55 @@ const SOLICITATION_INTERVAL: Duration = Duration::from_secs(4);
 
 /// A frame `port`'s card received, without its frame check sequence, and
 /// what the card says of its checksum. Its first piece has all headers.
-pub fn receive(port: &Port, mut frame: Payload, offload: &vnet::Header) {
+pub fn receive(port: &Port, frame: Payload, offload: &vnet::Header) {
+    if let Some(frame) = parsed(port, frame, offload) {
+        receive_frame(port, frame);
+    }
+}
+
+/// [`receive`] for all frames that one poll of the card found, in order. The
+/// segments of a TCP stream among them are merged. None is held once this
+/// returns.
+///
+/// Everything from here on sees the merged packet: packet sockets, filters, who
+/// stands on the interface, and the machine that it is sent on to, for which it
+/// is cut into the same segments again. Only the counters of the interface have
+/// the frames as they came. Nobody can tell from a merged packet that the
+/// checksum of one of its segments was wrong, so [`Merger`] has none in it that
+/// it did not check, or the card. A frame with a wrong one arrives by itself.
+pub fn receive_all(port: &Port, frames: impl ExactSizeIterator<Item = (Payload, vnet::Header)>) {
+    if frames.len() < 2 {
+        for (frame, offload) in frames {
+            receive(port, frame, &offload);
+        }
+        return;
+    }
+    let mut merger = Merger::default();
+    let mut enter = |header, packet| enter(port, Frame::new(header, packet), false);
+    for (frame, offload) in frames {
+        if let Some(mut frame) = parsed(port, frame, &offload) {
+            port.count(Count::Received(port.length_of(&frame)));
+            frame.header.take_tag(&mut frame.packet);
+            merger.take(frame.header, frame.packet, &mut enter);
+        }
+    }
+    merger.finish(&mut enter);
+}
+
+/// The frame that a card received, if it is one.
+fn parsed(port: &Port, mut frame: Payload, offload: &vnet::Header) -> Option<Frame> {
     let front = frame.pieces().first().map_or(&[][..], Bytes::as_slice);
     let Ok(header) = Header::parse(front) else {
         port.count(Count::ReceiveError);
-        return;
+        return None;
     };
     frame.advance(header.len());
     let mut packet = Packet::from_pieces(frame);
     if offload.apply(header.len(), &mut packet).is_err() {
         port.count(Count::ReceiveError);
-        return;
+        return None;
     }
-    receive_frame(port, Frame::new(header, packet));
+    Some(Frame::new(header, packet))
 }
 
 /// A frame that came to `port`, wherever its interface is.
@@ -83,6 +120,11 @@ pub fn receive_frame(port: &Port, frame: Frame) {
 pub fn arrive(port: &Port, mut frame: Frame, ours: bool) {
     port.count(Count::Received(port.length_of(&frame)));
     frame.header.take_tag(&mut frame.packet);
+    enter(port, frame, ours);
+}
+
+/// Hands a frame that is counted to the interface of `port`, if it has one.
+fn enter(port: &Port, mut frame: Frame, ours: bool) {
     let Some(place) = port.place.get() else {
         return;
     };
@@ -263,8 +305,9 @@ pub fn transmit(interface: &Interface, frame: Frame, sender: Option<&PacketSocke
         offloads.tso6 = false;
         offloads.uso = false;
     }
+    let fits = offloads.long || frame.packet.payload.pieces().len() <= PIECES;
     let whole = offloads.checksum && cut(&frame, offloads).is_none();
-    if whole || frame.packet.checksum != Checksum::Missing {
+    if fits && (whole || frame.packet.checksum != Checksum::Missing) {
         return send(frame);
     }
     if finish(frame, offloads, &mut send).is_err() {
@@ -274,7 +317,7 @@ pub fn transmit(interface: &Interface, frame: Frame, sender: Option<&PacketSocke
 
 /// Hands `send` the frame, or the frames it is cut into, that a device with
 /// `offloads` takes: a super-segment is cut and a missing checksum computed
-/// if the device does not.
+/// if the device does not. One in many pieces is cut into some that it takes.
 pub fn finish(
     mut frame: Frame,
     offloads: Offloads,
@@ -284,17 +327,24 @@ pub fn finish(
         if !offloads.checksum {
             gso::finish_checksum(&mut frame.packet)?;
         }
+        if !offloads.long {
+            frame.packet.payload.gather();
+        }
         send(frame);
         Ok(())
     };
-    let Some(mss) = cut(&frame, offloads) else {
-        return finish(frame);
+    let pieces = frame.packet.payload.pieces().len();
+    let mut packets = match (cut(&frame, offloads), frame.packet.gso) {
+        (Some(mss), _) => gso::segment(&frame.packet, usize::from(mss))?,
+        (None, Some(mss)) if pieces > PIECES && !offloads.long => {
+            gso::shorten(&frame.packet, usize::from(mss))?
+        }
+        _ => return finish(frame),
     };
-    let mut segments = gso::segment(&frame.packet, usize::from(mss))?;
-    frame.packet.leave_charge_to(&mut segments);
+    frame.packet.leave_charge_to(&mut packets);
     // The card finds all of them at once.
     let _held = doorbell::hold();
-    for packet in segments {
+    for packet in packets {
         finish(Frame::new(frame.header, packet))?;
     }
     Ok(())

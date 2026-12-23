@@ -8,6 +8,7 @@ use core::{
 };
 
 use crate::{
+    gso,
     ip::{self, Datagram, Route},
     wire::{
         icmp::{self, v4, v6, Header},
@@ -139,8 +140,15 @@ pub fn may_answer(datagram: &Datagram) -> bool {
 }
 
 /// The message that tells the sender of `datagram` of `error`, from `src`.
-/// Its type, for [`limited`], comes with it.
+/// Its type, for [`limited`], comes with it. That of a super-segment knows only
+/// of the segments it was sent as, so the message is about the first of these.
 pub fn message(datagram: &Datagram, error: Error, src: IpAddr) -> Option<(Packet, u8)> {
+    if let Some(mss) = datagram.packet.gso {
+        let segments = gso::segment(&datagram.packet, mss.into()).ok()?;
+        let mut first = segments.into_iter().next()?;
+        gso::finish_checksum(&mut first).ok()?;
+        return message(&ip::parse(first).ok()?, error, src);
+    }
     let to_v6 = datagram.src.is_ipv6();
     let header = error.header(to_v6)?;
     let mut quote = datagram.packet.to_wire();

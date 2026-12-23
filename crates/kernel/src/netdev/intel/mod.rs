@@ -504,6 +504,7 @@ impl Device for Net {
             tso4: true,
             tso6: true,
             uso: false,
+            long: false,
         }
     }
 

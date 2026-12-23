@@ -294,13 +294,15 @@ impl Card {
             if !frames.is_empty() {
                 crate::irq::count::receive();
                 let _hold = doorbell::hold();
-                for (data, valid) in frames.drain(..budget.min(frames.len())) {
+                let found = frames.drain(..budget.min(frames.len()));
+                let found = found.map(|(data, valid)| {
                     let header = vnet::Header {
                         flags: if valid { vnet::DATA_VALID } else { 0 },
                         ..Default::default()
                     };
-                    ethernet::receive(port, Payload::from_bytes(data), &header);
-                }
+                    (Payload::from_bytes(data), header)
+                });
+                ethernet::receive_all(port, found);
             }
             if !frames.is_empty() || taken == budget {
                 percpu::this().backlog.squeezed();
@@ -352,6 +354,7 @@ impl Device for Card {
             tso4: self.realtek,
             tso6: self.realtek,
             uso: false,
+            long: false,
         }
     }
     fn permanent_mac(&self) -> Option<Mac> {
