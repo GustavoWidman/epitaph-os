@@ -286,7 +286,6 @@ impl Node {
     fn store(&self, pages: &PageSet, sent: &mut Option<u64>) -> Result<(), Errno> {
         // What a write adds from here on is dirty again.
         let size = self.size();
-        let mut buffer = Vec::new();
         // The copies come from what is kept for the kernel when memory is
         // short. A few pages at a time get out with little of it, and then
         // the cache can let go of them.
@@ -312,28 +311,23 @@ impl Node {
                 sched::reschedule_if_needed();
                 // The volume takes the checksums of this copy, as programs
                 // may store to the pages meanwhile.
-                buffer.clear();
-                let run = loop {
-                    let mut run = start..all.end.min(start + most);
-                    // The volume copies what does not end on a page.
-                    if run.end * PAGE > size && run.end - run.start > SHORT_RUN {
-                        run.end -= 1;
-                    }
-                    let len = (run.end - run.start) * PAGE;
-                    match buffer.try_reserve_exact(len as usize) {
-                        Ok(()) => break run,
-                        Err(_) if most == 1 => return Err(Errno::ENOMEM),
-                        Err(_) => most /= 2,
-                    }
-                };
-                start = run.end;
-                for index in run.clone() {
+                let count = most.min(all.end - start);
+                let blocks = self.shared.writes.blocks(count, |index, copy| {
+                    let index = start + index;
                     let Lookup::Ready(page) = self.pages.get(index) else {
                         return Err(Errno::EIO);
                     };
-                    buffer.extend_from_slice(contents::bytes(&page, 0..PAGE_SIZE));
+                    let len = PAGE.min(size - index * PAGE) as usize;
+                    cache::store(copy, 0, contents::bytes(&page, 0..len));
+                    contents::fill(copy, len..PAGE_SIZE, |rest| rest.fill(0));
+                    Ok(())
+                })?;
+                let run = start..start + blocks.len() as u64;
+                if run.end - run.start < count {
+                    most = SHORT_RUN;
                 }
-                buffer.truncate((size.min(run.end * PAGE) - run.start * PAGE) as usize);
+                start = run.end;
+                let len = (size.min(run.end * PAGE) - run.start * PAGE) as usize;
                 self.shared.writes.throttle();
                 // A large file alone may fill the log.
                 self.shared.after_data();
@@ -345,7 +339,7 @@ impl Node {
                     let looked = self.shared.volume.look(|volume| {
                         volume.place(self.id, run.start as usize)?;
                         volume.place(self.id, run.end as usize - 1)?;
-                        volume.needs_checkpoint(self.id, offset, buffer.len())
+                        volume.needs_checkpoint(self.id, offset, len)
                     });
                     looked.unwrap_or(false)
                 };
@@ -360,8 +354,8 @@ impl Node {
                 let mtime = *self.mtime.lock();
                 let before = self.shared.writes.sent();
                 self.change_data(&mut volume, |volume| {
-                    let offset = (run.start * PAGE) as usize;
-                    volume.store(self.id, offset, &buffer, mtime, is_promised)
+                    let first = run.start as usize;
+                    volume.store_blocks(self.id, first, &blocks, len, mtime, is_promised)
                 })?;
                 let after = self.shared.writes.sent();
                 if after != before {
@@ -1183,9 +1177,9 @@ impl Node {
         // One in flight may have found the size before this write.
         let _writeback = self.writeback.lock();
         let mut done = 0;
-        for part in data.chunks(RUN as usize * PAGE_SIZE) {
-            match self.store_through(offset + done as u64, part) {
-                Ok(()) => done += part.len(),
+        while done < data.len() {
+            match self.store_through(offset + done as u64, &data[done..]) {
+                Ok(stored) => done += stored,
                 Err(err) if done == 0 => return Err(err),
                 Err(_) => break,
             }
@@ -1193,9 +1187,22 @@ impl Node {
         Ok(done)
     }
 
-    /// Has the volume store one part of [`Node::write_through`], and waits
-    /// until the disk has what goes there by itself.
-    fn store_through(&self, offset: u64, data: &[u8]) -> Result<(), Errno> {
+    /// Has the volume store the first part of `data` for
+    /// [`Node::write_through`], and waits until the disk has what goes there
+    /// by itself. Returns how many bytes that is, which are fewer than
+    /// [`RUN`] pages at the end or when memory is short, but no fewer than
+    /// [`UNIT`] then.
+    fn store_through(&self, offset: u64, data: &[u8]) -> Result<usize, Errno> {
+        let count = RUN.min(data.len() as u64 / PAGE);
+        let blocks = self.shared.writes.blocks(count, |index, page| {
+            let bytes = &data[index as usize * PAGE_SIZE..][..PAGE_SIZE];
+            cache::store(page, 0, bytes);
+            Ok(())
+        })?;
+        if (blocks.len() as u64) < UNIT.min(count) {
+            return Err(Errno::ENOMEM);
+        }
+        let data = &data[..blocks.len() * PAGE_SIZE];
         let end = offset + data.len() as u64;
         let pages = offset / PAGE..end / PAGE;
         self.shared.writes.throttle();
@@ -1215,7 +1222,8 @@ impl Node {
             let before = self.shared.writes.sent();
             let is_promised = promised.count != 0;
             let stored = self.change_data(&mut volume, |volume| {
-                volume.store(self.id, offset as usize, data, Some(now), is_promised)
+                let first = pages.start as usize;
+                volume.store_blocks(self.id, first, &blocks, data.len(), Some(now), is_promised)
             });
             let old = promised.promise();
             self.shared.volume.promise_instead(old, Promise::default());
@@ -1239,7 +1247,8 @@ impl Node {
         written.inspect_err(|_| {
             self.lost.record(Errno::EIO);
             self.shared.lost.record(Errno::EIO);
-        })
+        })?;
+        Ok(data.len())
     }
 
     /// Readies the page `index` for stores of a mapping.
