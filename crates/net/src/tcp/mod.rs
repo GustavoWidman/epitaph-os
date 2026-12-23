@@ -248,6 +248,10 @@ pub enum Counter {
     DelayedAck,
     /// An acknowledgment of data past a gap that the next one stands for.
     AckCompressed,
+    /// A segment whose timestamp is older than those that came, and an
+    /// acknowledgment like that, which another one overtook.
+    OldSegment,
+    OldAck,
 }
 
 /// Where a connection's packets go.

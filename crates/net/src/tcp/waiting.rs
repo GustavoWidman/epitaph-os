@@ -95,7 +95,10 @@ impl Waiting {
         let has = |flag| segment.has(flag);
         let stamp = segment.header.options.timestamp;
         let stamp = stamp.map(|(value, _)| value).filter(|_| self.timestamps);
-        let age = stamp.map_or(0, |value| self.peer_clock.age(value, now));
+        let age = stamp.map_or(0, |value| match has(Flags::RST) {
+            true => self.peer_clock.age_of_reset(value, now),
+            false => self.peer_clock.age(value, now),
+        });
         let is_old = age > 0;
         let (start, end) = (segment.seq(), segment.seq() + segment.len());
         if self.is_half_open {
@@ -279,6 +282,21 @@ mod tests {
             assert_eq!(waiting.input(at(1), &reset(0, 0), resists), reply);
             assert_eq!(waiting.until(), at(60));
         }
+    }
+
+    #[test]
+    fn a_reset_with_an_old_timestamp_counts_once_the_last_one_is_old_too() {
+        let old = segment(Flags::RST, 0, 0, -1);
+        for half_open in [false, true] {
+            let mut waiting = waiting(half_open);
+            let reply = waiting.input(at(59), &old, false);
+            assert_ne!(reply, Reply::End, "{half_open}");
+            assert_eq!(waiting.input(at(60), &old, false), Reply::End);
+        }
+        // Nothing else does.
+        let mut waiting = waiting(false);
+        let late = segment(Flags::ACK, 0, 0, -1);
+        assert_eq!(waiting.input(at(60), &late, false), Reply::Acknowledge);
     }
 
     #[test]

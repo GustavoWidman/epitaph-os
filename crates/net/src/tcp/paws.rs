@@ -12,6 +12,10 @@ const WINDOW: i32 = 1;
 /// After so long without a new timestamp the peer's clock may have gone round,
 /// and says nothing. Linux's `TCP_PAWS_WRAP`.
 const WRAP: Duration = Duration::from_secs(2147);
+/// How long an old segment can be on its way. A reset with an older timestamp
+/// than one from before that is none, as whoever sends it may have lost its
+/// clock. Linux's `TCP_PAWS_MSL`.
+const LIFETIME: Duration = Duration::from_secs(60);
 
 /// The newest timestamp of the peer, which segments to it repeat.
 #[derive(Clone, Copy, Default)]
@@ -44,6 +48,14 @@ impl PeerClock {
             return 0;
         }
         self.recent.wrapping_sub(value) as i32
+    }
+
+    /// [`Self::age`] of the timestamp of a reset, which counts for less.
+    pub fn age_of_reset(&self, value: u32, now: Instant) -> i32 {
+        match now.since(self.taken_at) >= LIFETIME {
+            true => self.age(value, now).min(0),
+            false => self.age(value, now),
+        }
     }
 
     /// Whether a segment with `value` may be from before the sequence numbers

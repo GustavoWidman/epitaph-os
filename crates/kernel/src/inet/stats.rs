@@ -110,6 +110,9 @@ pub enum Stat {
     KeepAlive,
     DelayedAck,
     AckCompressed,
+    /// Segments with an old timestamp, and acknowledgments.
+    OldSegment,
+    OldAck,
     TcpMigrateReqSuccess,
     TcpMigrateReqFailure,
 

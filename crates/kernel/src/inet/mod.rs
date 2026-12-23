@@ -1323,6 +1323,8 @@ impl net::tcp::Output for From<'_, '_> {
             Counter::ZeroWindowDrop => Stat::ZeroWindowDrop,
             Counter::WindowProbe => Stat::WindowProbe,
             Counter::KeepAlive => Stat::KeepAlive,
+            Counter::OldSegment => Stat::OldSegment,
+            Counter::OldAck => Stat::OldAck,
             Counter::DelayedAck => Stat::DelayedAck,
             Counter::AckCompressed => Stat::AckCompressed,
         };

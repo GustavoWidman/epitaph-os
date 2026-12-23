@@ -1320,7 +1320,10 @@ impl Connection {
             // Acknowledgments that others overtook are common.
             let is_old_ack = flags.has(Flags::ACK) && segment.is_empty();
             if !is_old_ack || segment.seq() >= self.rcv_nxt {
+                out.count(Counter::OldSegment);
                 self.object(now, segment);
+            } else {
+                out.count(Counter::OldAck);
             }
             return Events::NONE;
         }
