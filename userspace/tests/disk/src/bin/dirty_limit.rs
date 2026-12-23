@@ -1,7 +1,7 @@
 //! Data waits for the disk in no more than a part of memory, however many
-//! threads write it. A filesystem that is unmounted while its data is on the
-//! way has all of it when it is mounted again, and a writer that finds no more
-//! room on a full one is told so.
+//! threads write it, and that part is what root sets it to. A filesystem that
+//! is unmounted while its data is on the way has all of it when it is mounted
+//! again, and a writer that finds no more room on a full one is told so.
 
 use std::fs::{self, File};
 use std::io::ErrorKind;
@@ -24,6 +24,16 @@ const EACH_MIB: usize = 100;
 /// More than the kernels let wait, a fifth of what is left and what those who
 /// are under way add, and less than what is written.
 const LIMIT_MIB: u64 = LEFT_MIB as u64 / 2;
+
+/// What one file takes that the settings leave in memory, and by default do
+/// not.
+const ALONE_MIB: usize = 120;
+/// A limit in bytes, what those who are under way may add to it, and what each
+/// thread writes with it: together twice as much. Linux has each of them wait
+/// often.
+const SET_MIB: u64 = 8;
+const OVER_MIB: u64 = 24;
+const EACH_SET_MIB: usize = 16;
 
 const FILES: &str = "/dirty-limit";
 const IMAGE: &str = "/dirty-limit.img";
@@ -69,26 +79,72 @@ fn most_dirty(run: impl FnOnce()) -> u64 {
     })
 }
 
-fn write_beside_others() {
+/// Has `writers` threads write a new file of `mib` MiB each, and returns the
+/// most data that waited for the disk at once, in MiB.
+fn write_files(writers: usize, mib: usize) -> u64 {
     must(fs::create_dir(FILES), "mkdir");
     let most = most_dirty(|| {
         thread::scope(|scope| {
-            for writer in 0..WRITERS {
+            for writer in 0..writers {
                 scope.spawn(move || {
                     let path = format!("{FILES}/{writer}");
                     let file = must(File::create_new(path), "create");
                     let data = vec![writer as u8 + 1; MIB];
-                    for at in 0..EACH_MIB {
+                    for at in 0..mib {
                         must(file.write_all_at(&data, (at * MIB) as u64), "write");
                     }
                 });
             }
         });
     });
+    must(fs::remove_dir_all(FILES), "remove the files");
+    most
+}
+
+fn write_beside_others() {
+    let most = write_files(WRITERS, EACH_MIB);
     if most > LIMIT_MIB {
         fail(format!("{most} MiB waited for the disk at once"));
     }
-    must(fs::remove_dir_all(FILES), "remove the files");
+}
+
+fn set(name: &str, value: u64) {
+    let path = format!("/proc/sys/vm/{name}");
+    must(fs::write(&path, format!("{value}\n")), &path);
+}
+
+/// The limit that is in force and where writeback begins, in pages.
+fn thresholds() -> [u64; 2] {
+    let stats = must(fs::read_to_string("/proc/vmstat"), "/proc/vmstat");
+    ["nr_dirty_threshold", "nr_dirty_background_threshold"].map(|name| {
+        let value = stats.lines().find_map(|line| {
+            let (found, value) = line.split_once(' ')?;
+            (found == name).then(|| value.parse().ok())?
+        });
+        value.unwrap_or_else(|| fail(format!("no {name} in /proc/vmstat")))
+    })
+}
+
+fn write_with_limits_set() {
+    set("dirty_background_bytes", SET_MIB / 2 * MIB as u64);
+    set("dirty_bytes", SET_MIB * MIB as u64);
+    let pages = SET_MIB * MIB as u64 / 4096;
+    expect(thresholds(), [pages, pages / 2], "the limits in pages");
+    let most = write_files(WRITERS, EACH_SET_MIB);
+    if most > SET_MIB + OVER_MIB {
+        fail(format!("{most} MiB waited with a limit of {SET_MIB}"));
+    }
+
+    set("dirty_background_ratio", 100);
+    set("dirty_ratio", 100);
+    // What happens to be written back meanwhile is not there at the end.
+    let stays = (0..5).any(|_| {
+        must(fs::write("/proc/sys/vm/drop_caches", "3"), "drop caches");
+        write_files(1, ALONE_MIB) >= ALONE_MIB as u64 * 9 / 10
+    });
+    expect(stays, true, "the data stays in memory without limits");
+    set("dirty_background_ratio", 10);
+    set("dirty_ratio", 20);
 }
 
 fn mount() {
@@ -133,6 +189,7 @@ fn main() {
     run("disk/mkfs.ext4", &["-q", "-F", "-b", "4096", IMAGE]);
     let taken = take_memory();
     write_beside_others();
+    write_with_limits_set();
     unmount_with_data_on_the_way();
     fill();
     drop(taken);

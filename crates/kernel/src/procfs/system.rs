@@ -28,7 +28,11 @@ use crate::{
     aio, block,
     cgroup::{self, memory},
     epoll, fatal,
-    fs::{self, caches, devpts},
+    fs::{
+        self,
+        caches::{self, DIRTY_LIMITS},
+        devpts,
+    },
     inet::{
         self,
         buffers::{BufferLimit, RECEIVE_BUFFER, SEND_BUFFER},
@@ -1071,6 +1075,34 @@ fn set_huge_pages(text: &[u8]) -> vfs::Result<()> {
 static SYS_VM: Table = Table {
     id: 6,
     entries: &[
+        (
+            "dirty_background_bytes",
+            Entry::Control(
+                || line(DIRTY_LIMITS.background_bytes()),
+                |text| DIRTY_LIMITS.set_background_bytes(positive(text)?),
+            ),
+        ),
+        (
+            "dirty_background_ratio",
+            Entry::Control(
+                || line(DIRTY_LIMITS.background_ratio()),
+                |text| DIRTY_LIMITS.set_background_ratio(positive(text)?),
+            ),
+        ),
+        (
+            "dirty_bytes",
+            Entry::Control(
+                || line(DIRTY_LIMITS.bytes()),
+                |text| DIRTY_LIMITS.set_bytes(positive(text)?),
+            ),
+        ),
+        (
+            "dirty_ratio",
+            Entry::Control(
+                || line(DIRTY_LIMITS.ratio()),
+                |text| DIRTY_LIMITS.set_ratio(positive(text)?),
+            ),
+        ),
         ("drop_caches", Entry::Control(|| line(0), drop_caches)),
         (
             "max_map_count",
@@ -1330,6 +1362,13 @@ pub(super) fn number(text: &[u8]) -> vfs::Result<u32> {
     number.ok_or(abi::Errno::EINVAL)
 }
 
+/// The number in `text`, in any of the bases that C has, which Linux keeps in
+/// an unsigned `long`.
+fn positive(text: &[u8]) -> vfs::Result<u64> {
+    let number = ::cgroup::number::integer(::cgroup::number::trimmed(text)?)?;
+    u64::try_from(number).map_err(|_| abi::Errno::EINVAL)
+}
+
 /// The group that may make rings where others may not, -1 for none.
 fn io_uring_group() -> String {
     format!("{}\n", uring::GROUP.load(Ordering::Relaxed) as i32)
@@ -1364,6 +1403,7 @@ fn uptime_seconds() -> (u64, u32) {
 fn vmstat(out: &mut Lines) {
     let faults = process::faults();
     let [input, output] = block::paging();
+    let dirty = caches::dirty_thresholds();
     let shared = memory::in_use(Kind::Shared);
     let buffers: usize = block::devices().iter().map(|disk| disk.cache.len()).sum();
     for (name, value) in [
@@ -1379,6 +1419,8 @@ fn vmstat(out: &mut Lines) {
         ("nr_shmem", shared),
         ("nr_dirty", caches::dirty_pages() as u64),
         ("nr_writeback", caches::writeback_pages() as u64),
+        ("nr_dirty_threshold", dirty.most as u64),
+        ("nr_dirty_background_threshold", dirty.background as u64),
         ("nr_slab_reclaimable", 0),
         ("nr_slab_unreclaimable", tally::pages(Use::Slabs)),
         (

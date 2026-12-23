@@ -135,9 +135,56 @@ fn handed_over() {
     });
 }
 
+/// A share of memory and a number of bytes say the same, so the one that is
+/// set makes the other 0.
+fn dirty_limits() {
+    let path = |name: &str| format!("/proc/sys/vm/{name}");
+    let set = |name: &str, value: &str| {
+        fs::write(path(name), value).map_err(|err| err.raw_os_error().unwrap_or(0))
+    };
+    let reads = |name: &str, want: &str, what: &str| {
+        let value = must(fs::read_to_string(path(name)), name);
+        expect(value.trim_end(), want, what);
+    };
+    for (ratio, bytes, default, least) in [
+        ("dirty_ratio", "dirty_bytes", "20", 8192),
+        ("dirty_background_ratio", "dirty_background_bytes", "10", 1),
+    ] {
+        reads(ratio, default, ratio);
+        reads(bytes, "0", bytes);
+        expect(set(bytes, "0x1000000\n"), Ok(()), bytes);
+        reads(bytes, "16777216", bytes);
+        reads(ratio, "0", "the share beside a number of bytes");
+        let too_few = format!("{}", least - 1);
+        expect(set(bytes, &too_few), Err(EINVAL), "too few bytes");
+        expect(set(bytes, "-1"), Err(EINVAL), "fewer bytes than none");
+        expect(set(ratio, "101"), Err(EINVAL), "more than all of memory");
+        expect(set(ratio, "-1"), Err(EINVAL), "less than none of memory");
+        reads(bytes, "16777216", "the bytes after a refusal");
+        expect(set(bytes, &format!("{least}")), Ok(()), "the fewest bytes");
+        expect(set(ratio, "100"), Ok(()), "all of memory");
+        reads(bytes, "0", "the bytes beside a share");
+        expect(set(ratio, default), Ok(()), ratio);
+        reads(ratio, default, ratio);
+    }
+    // Who writes back the 0 that they read changes nothing, but for the
+    // limit in the background.
+    for (ratio, bytes, left) in [
+        ("dirty_ratio", "dirty_bytes", "16384"),
+        ("dirty_background_ratio", "dirty_background_bytes", "0"),
+    ] {
+        let default = must(fs::read_to_string(path(ratio)), ratio);
+        expect(set(bytes, "16384"), Ok(()), bytes);
+        expect(set(ratio, "0"), Ok(()), ratio);
+        reads(bytes, left, "the bytes after a share of 0");
+        expect(set(ratio, &default), Ok(()), ratio);
+    }
+}
+
 fn main() {
     poweroff_cmd();
     handed_over();
+    dirty_limits();
     let made = fs::write("/proc/sys/vm/nothing", "1").map_err(|err| err.kind());
     expect(made, Err(ErrorKind::NotFound), "a new file in /proc");
     let count = "/proc/sys/vm/max_map_count";

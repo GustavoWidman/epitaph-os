@@ -235,8 +235,7 @@ impl Connection {
     /// Has somebody who changes pages wait while the server owes too many.
     /// The caller holds nothing that the server could need.
     pub fn wait_for_room(&self) -> Result<()> {
-        let (dirty, dirtyable) = caches::dirty_and_dirtyable();
-        let most = dirty.max(dirtyable) as u64 / 5;
+        let most = caches::dirty_thresholds().most as u64;
         let most = spans::allowance(most, memory::least_limit()) as usize;
         let owed = || self.unsaved.pages.load(Ordering::Relaxed);
         if owed() > most / 2 {
