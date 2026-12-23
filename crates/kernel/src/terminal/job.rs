@@ -112,6 +112,16 @@ fn give(terminal: &Arc<Terminal>, process: &Process) {
     };
 }
 
+/// `terminal`, which knows its session, controls `process`, as it did under
+/// the last kernel.
+pub fn go_on(terminal: &Arc<Terminal>, process: &Process) {
+    let _relations = RELATIONS.lock();
+    *process.controlling.lock() = Controlling {
+        terminal: Some(terminal.clone()),
+        left: None,
+    };
+}
+
 /// What opening a terminal does for a session leader without one.
 pub fn take_if_free(terminal: &Arc<Terminal>) {
     let current = process::current();
