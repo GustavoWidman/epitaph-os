@@ -1,10 +1,10 @@
 //! Cairn mounted from a disk in memory that can lose power, fail and go
 //! bad. What the kernel wrote is read back with the crate alone.
 
-use alloc::{boxed::Box, collections::BTreeMap, format, sync::Arc, vec, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, format, string::String, sync::Arc, vec, vec::Vec};
 use core::{
-    ops::Range,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    ops::{Range, RangeInclusive},
+    sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -1417,23 +1417,127 @@ fn leaves_beside_others() -> TestResult {
     check(are_over && found[0] == found[1], "a name has two files")
 }
 
+/// Files that one thread overwrites as a whole while others read them.
+struct Versions {
+    /// The version of each file that is being written, or was last.
+    begun: Vec<AtomicUsize>,
+    /// The last one whose write has returned.
+    done: Vec<AtomicUsize>,
+}
+
+impl Versions {
+    /// Bytes of each file, few enough for an item of the tree.
+    const SIZE: usize = 700;
+
+    fn new(files: usize) -> Versions {
+        let none = || (0..files).map(|_| AtomicUsize::new(0)).collect();
+        Versions {
+            begun: none(),
+            done: none(),
+        }
+    }
+
+    /// What a version of a file has, which no other version of any file
+    /// resembles.
+    fn content(file: usize, version: usize) -> Vec<u8> {
+        let words = (0..Self::SIZE.div_ceil(8) as u64).flat_map(|at| {
+            let mut word = ((file as u64) << 40 | (version as u64) << 16 | at)
+                .wrapping_add(1)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            word = (word ^ word >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            word = (word ^ word >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (word ^ word >> 31).to_le_bytes()
+        });
+        words.take(Self::SIZE).collect()
+    }
+
+    /// Whether each byte of `data` is that of one of these versions. A read
+    /// takes no lock that keeps a writer from the page, so it can have a part
+    /// of what is being written beside a part of what was there.
+    fn is_of(data: &[u8], file: usize, versions: RangeInclusive<usize>) -> bool {
+        let versions: Vec<_> = versions.map(|at| Self::content(file, at)).collect();
+        let is_known =
+            |(at, byte): (usize, &u8)| versions.iter().any(|content| content[at] == *byte);
+        data.len() == Self::SIZE && data.iter().enumerate().all(is_known)
+    }
+
+    fn write(&self, node: &Arc<dyn Inode>, file: usize) -> TestResult {
+        let version = self.begun[file].load(Ordering::Relaxed) + 1;
+        self.begun[file].store(version, Ordering::Relaxed);
+        // Who reads a byte of it finds that it had begun.
+        fence(Ordering::SeqCst);
+        node.write_at(WriteAt::Offset(0), &Self::content(file, version))
+            .map_err(|_| "an overwrite failed")?;
+        self.done[file].store(version, Ordering::Release);
+        Ok(())
+    }
+
+    /// Reads a file, which has to have what was last written before that or
+    /// something that was written meanwhile.
+    fn check(&self, node: &Arc<dyn Inode>, file: usize) -> TestResult {
+        let mut data = vec![0; Self::SIZE + 1];
+        let first = self.done[file].load(Ordering::Acquire);
+        let read = node.read_at(0, &mut data);
+        fence(Ordering::SeqCst);
+        let last = self.begun[file].load(Ordering::Relaxed);
+        data.truncate(read.map_err(|err| {
+            crate::kprintln!("file {file}, version {first} to {last}: {err:?}");
+            "a file cannot be read among writers"
+        })?);
+        if Self::is_of(&data, file, first..=last) {
+            return Ok(());
+        }
+        crate::kprintln!(
+            "file {file} should have version {first} to {last}, and has {} bytes:",
+            data.len()
+        );
+        for (at, part) in data.chunks(64).enumerate() {
+            crate::kprintln!("  from {}: {}", at * 64, self.origin(part, at * 64));
+        }
+        Err("a file differs among writers")
+    }
+
+    /// Whose bytes `part` has, which was read from the offset `at` on.
+    fn origin(&self, part: &[u8], at: usize) -> String {
+        if part.iter().all(|&byte| byte == 0) {
+            return "zeros".into();
+        }
+        for (file, begun) in self.begun.iter().enumerate() {
+            for version in 0..=begun.load(Ordering::Relaxed) {
+                if Self::content(file, version).get(at..at + part.len()) == Some(part) {
+                    return format!("file {file}, version {version}");
+                }
+            }
+        }
+        format!("{part:02x?}")
+    }
+}
+
 /// A tree four times as large as its leaves may be, with readers, a writer
 /// and somebody who wants memory back. What they read is what was written, and
 /// after a power cut everything is there that was synced.
 fn leaves_that_go() -> TestResult {
     const FILES: usize = 3000;
-    const SIZE: usize = 700;
     const MOST: usize = 512 << 10;
     /// The next of a row of numbers in no order.
     fn chosen(state: &mut usize) -> usize {
         *state = (*state * 1_103_515_245 + 12_345) % (1 << 31);
         (*state >> 8) % FILES
     }
+    let is_of = Versions::is_of;
+    check(
+        is_of(&Versions::content(5, 2), 5, 1..=2)
+            && !is_of(&Versions::content(5, 0), 5, 1..=2)
+            && !is_of(&Versions::content(6, 2), 5, 1..=2)
+            && !is_of(&[0; Versions::SIZE], 5, 1..=2),
+        "wrong content would pass",
+    )?;
     let name = |i: usize| format!("{i}");
+    let versions = Arc::new(Versions::new(FILES));
     let (fs, disk) = mount(empty()?)?;
     let root = fs.root();
     for i in 0..FILES {
-        file(&root, name(i).as_bytes(), &[i as u8; SIZE])?;
+        file(&root, name(i).as_bytes(), &Versions::content(i, 0))?;
         sched::yield_now();
     }
     drop(root);
@@ -1441,14 +1545,9 @@ fn leaves_that_go() -> TestResult {
     let left = core::mem::take(&mut *disk.durable.lock());
     let (fs, disk) = mount(left)?;
     let root = fs.root();
-    let is_whole = |file: &Arc<dyn Inode>| {
-        let mut data = [0; SIZE + 1];
-        let read = file.read_at(0, &mut data);
-        read == Ok(SIZE) && data[1..SIZE].iter().all(|&byte| byte == data[0])
-    };
     for i in 0..FILES {
         let file = root.lookup(name(i).as_bytes());
-        check(file.is_ok_and(|file| is_whole(&file)), "a file differs")?;
+        versions.check(&file.map_err(|_| "a name is missing")?, i)?;
     }
     check(fs.leaves().0 > 4 * MOST, "the tree is too small")?;
     fs.limit_leaves(MOST);
@@ -1457,7 +1556,10 @@ fn leaves_that_go() -> TestResult {
     let held = root.lookup(b"77").map_err(|_| "a name is missing")?;
     fs.drop_caches();
     check(fs.leaves().1 < MOST / 8, "leaves stayed that could go")?;
-    let is_read = waits_for(|| sched::attempt(|| is_whole(&held)));
+    let is_read = waits_for(|| {
+        let mut data = [0; Versions::SIZE];
+        sched::attempt(|| held.read_at(0, &mut data)) == Ok(data.len()) && is_of(&data, 77, 0..=0)
+    });
     check(is_read, "a read that must not wait never gets its page")?;
     drop(held);
 
@@ -1466,14 +1568,14 @@ fn leaves_that_go() -> TestResult {
     let most = Arc::new(AtomicUsize::new(0));
     let join = Join::new();
     for reader in 0..2 {
-        let (fs, root) = (fs.clone(), root.clone());
+        let (fs, root, versions) = (fs.clone(), root.clone(), versions.clone());
         let (is_over, most) = (is_over.clone(), most.clone());
         join.spawn(move || {
             let mut state = reader;
             while !is_over.load(Ordering::Acquire) {
-                let file = root.lookup(name(chosen(&mut state)).as_bytes());
-                let file = file.map_err(|_| "a name is missing")?;
-                check(is_whole(&file), "a file differs among writers")?;
+                let i = chosen(&mut state);
+                let file = root.lookup(name(i).as_bytes());
+                versions.check(&file.map_err(|_| "a name is missing")?, i)?;
                 most.fetch_max(fs.leaves().1, Ordering::Relaxed);
                 sched::yield_now();
             }
@@ -1496,26 +1598,22 @@ fn leaves_that_go() -> TestResult {
     })?;
 
     let mut state = 7;
-    let mut written = || -> Result<BTreeMap<usize, u8>, &'static str> {
-        let mut written = BTreeMap::new();
+    let mut write = || -> TestResult {
         for round in 0..600 {
             let i = chosen(&mut state);
             let file = root.lookup(name(i).as_bytes());
-            let file = file.map_err(|_| "a name is missing for a writer")?;
-            file.write_at(WriteAt::Offset(0), &[round as u8; SIZE])
-                .map_err(|_| "an overwrite failed")?;
-            written.insert(i, round as u8);
+            versions.write(&file.map_err(|_| "a name is missing for a writer")?, i)?;
             if round % 100 == 99 {
                 fs.sync().map_err(|_| "a sync failed")?;
             }
             sched::yield_now();
         }
-        Ok(written)
+        Ok(())
     };
-    let written = written();
+    let written = write();
     is_over.store(true, Ordering::Release);
     join.wait(3)?;
-    let written = written?;
+    written?;
     crate::kprintln!(
         "Epitaph cairn: {} readers kept the volume, {} since the start",
         cairnfs::last_resorts() - before,
@@ -1527,10 +1625,13 @@ fn leaves_that_go() -> TestResult {
     )?;
 
     let mut volume = open(disk.durable.lock().clone())?;
-    for i in 0..FILES {
-        let byte = written.get(&i).copied().unwrap_or(i as u8);
+    for (i, done) in versions.done.iter().enumerate() {
+        let last = done.load(Ordering::Relaxed);
         let data = contents(&mut volume, &[name(i).as_bytes()])?;
-        check(data == [byte; SIZE], "a file differs after a power cut")?;
+        check(
+            data == Versions::content(i, last),
+            "a file differs after a power cut",
+        )?;
     }
     Ok(())
 }
