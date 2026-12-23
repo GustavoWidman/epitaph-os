@@ -1023,6 +1023,8 @@ nix develop -c cargo xtask test nixos::home_manager nixos-systemd::home_manager 
 
 `nixos::unit_conditions` reads what `systemctl show` and the bus say of the last check of the conditions and asserts of a service, a socket and a timer, and of units that one of them keeps from starting, under both managers, which have to agree on every value but the moments.
 
+`nixos::unit_limits` reads what `systemctl show` says the processes of a service and a socket are given, their limits, streams and records, and how a service is started again, under both managers.
+
 `nixos::kill_value` sends a signal with a value to a service under both managers and reads with `strace` what arrived.
 
 `nixos::log_level` reads and sets the level with `systemctl log-level` under both managers and counts what the manager writes about a service at each.

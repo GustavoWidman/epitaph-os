@@ -150,7 +150,16 @@ fn signature(name: &str) -> &'static str {
         | "IOPressureWatch"
         | "ManagedOOMSwap"
         | "ManagedOOMMemoryPressure"
-        | "ManagedOOMPreference" => "s",
+        | "ManagedOOMPreference"
+        | "StandardInput"
+        | "StandardInputFileDescriptorName"
+        | "StandardOutput"
+        | "StandardOutputFileDescriptorName"
+        | "StandardError"
+        | "StandardErrorFileDescriptorName"
+        | "SyslogIdentifier"
+        | "StartLimitAction"
+        | "RestartMode" => "s",
         "SocketBindAllow" | "SocketBindDeny" => "a(iiqq)",
         "RestrictNetworkInterfaces" | "RestrictAddressFamilies" | "SystemCallFilter" => "(bas)",
         "ProtectHostnameEx" => "(ss)",
@@ -237,6 +246,7 @@ fn signature(name: &str) -> &'static str {
         | "MemoryDenyWriteExecute"
         | "RemoveIPC"
         | "Delegate"
+        | "SyslogLevelPrefix"
         | "AssertResult"
         | "IOAccounting"
         | "IPAccounting" => "b",
@@ -253,8 +263,13 @@ fn signature(name: &str) -> &'static str {
         | "NAccepted"
         | "NConnections"
         | "NRefused"
+        | "StartLimitBurst"
+        | "RestartSteps"
         | "ManagedOOMMemoryPressureLimit" => "u",
         "KillSignal" | "ExecMainCode" | "ExecMainStatus" | "Priority" => "i",
+        "RestartKillSignal" | "SyslogPriority" | "SyslogLevel" | "SyslogFacility" | "Nice" => "i",
+        "RestartPreventExitStatus" | "RestartForceExitStatus" => "(aiai)",
+        "StandardInputData" => "ay",
         "CPUWeight"
         | "StartupCPUWeight"
         | "MemoryMin"
@@ -271,6 +286,7 @@ fn signature(name: &str) -> &'static str {
         | "MemoryPeak"
         | "TasksCurrent"
         | "CPUUsageNSec"
+        | "RestartUSecNext"
         | "MemorySwapCurrent"
         | "MemorySwapPeak"
         | "MemoryZSwapCurrent"
@@ -293,6 +309,7 @@ fn signature(name: &str) -> &'static str {
         "Conditions" | "Asserts" => "a(sbbsi)",
         "SoftRebootsCount" => "u",
         "LoadError" => "(ss)",
+        _ if name.starts_with("Limit") => "t",
         _ if name.starts_with("Exec") && !name.contains("Timestamp") => {
             match name.ends_with("Ex") {
                 true => "a(sasasttttuii)",

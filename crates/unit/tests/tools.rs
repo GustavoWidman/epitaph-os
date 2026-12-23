@@ -1401,6 +1401,57 @@ fn a_pattern_in_a_request_stands_for_the_units_that_are_listed() {
 }
 
 #[test]
+fn a_unit_says_what_it_gives_its_processes() {
+    let mut world = world(&[(
+        "a.service",
+        "[Unit]\nStartLimitIntervalSec=30\nStartLimitBurst=3\nStartLimitAction=reboot-force\n\
+         [Service]\nExecStart=/daemon\nLimitNOFILE=100:200\nLimitCORE=infinity\nNice=5\n\
+         RestartPreventExitStatus=7 SIGKILL 1 7\nRestartKillSignal=SIGHUP\n\
+         StandardOutput=append:/log\nStandardInputText=hi\nSyslogFacility=local0\n\
+         SyslogLevel=err\nRestrictRealtime=yes\n",
+    )]);
+    let mut inherited = [(u64::MAX, u64::MAX); 16];
+    inherited[7] = (1024, 4096);
+    inherited[4] = (0, u64::MAX);
+    world.manager.set_inherited_limits(inherited);
+    let names = "LimitNOFILE,LimitNOFILESoft,LimitCORE,LimitCORESoft,LimitSTACK,LimitRTPRIO,\
+        Nice,RestartMode,RestartKillSignal,RestartPreventExitStatus,RestartForceExitStatus,\
+        RestartUSecNext,StandardInput,StandardInputData,StandardOutput,StandardError,\
+        StandardOutputFileDescriptorName,SyslogFacility,SyslogLevel,SyslogPriority,\
+        StartLimitIntervalUSec,StartLimitBurst,StartLimitAction";
+    let shown = ask(&mut world, &format!("show a.service -p {names}")).out;
+    let mut lines: Vec<_> = shown.lines().collect();
+    lines.sort_unstable();
+    let mut expected = vec![
+        "LimitCORE=infinity",
+        "LimitCORESoft=infinity",
+        "LimitNOFILE=200",
+        "LimitNOFILESoft=100",
+        "LimitRTPRIO=0",
+        "LimitSTACK=infinity",
+        "Nice=5",
+        "RestartForceExitStatus=",
+        "RestartKillSignal=1",
+        "RestartMode=normal",
+        "RestartPreventExitStatus=1 7 KILL",
+        "RestartUSecNext=100ms",
+        "StandardError=inherit",
+        "StandardInput=data",
+        "StandardInputData=aGkK",
+        "StandardOutput=append",
+        "StandardOutputFileDescriptorName=",
+        "StartLimitAction=reboot-force",
+        "StartLimitBurst=3",
+        "StartLimitIntervalUSec=30s",
+        "SyslogFacility=16",
+        "SyslogLevel=3",
+        "SyslogPriority=131",
+    ];
+    expected.sort_unstable();
+    assert_eq!(lines, expected);
+}
+
+#[test]
 fn a_unit_says_what_its_last_check_found() {
     let text = "[Unit]\nConditionPathExists=/one\nConditionKernelVersion=!6\n\
         AssertPathExists=|/two\n[Service]\nExecStart=/daemon\n";

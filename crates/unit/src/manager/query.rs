@@ -13,7 +13,7 @@ use crate::config::sandbox::{Propagation, NAMESPACES};
 use crate::config::{Body, Dep};
 use crate::load::Files;
 use crate::name::Name;
-use crate::value::{precise_span, Exit, Usec, INFINITY, SEC};
+use crate::value::{precise_span, signal_name, Exit, Usec, INFINITY, SEC};
 use crate::zone::{Zone, Zones, WEEKDAYS};
 
 /// One unit, in short.
@@ -352,6 +352,7 @@ impl Property {
                 "ManagedOOMMemoryPressureDurationUSec" if *n == INFINITY => "[not set]".into(),
                 _ if is_date(name) => timestamp(*n, zone),
                 _ if name.contains("USec") => precise_span(*n),
+                _ if name.starts_with("Limit") && *n == INFINITY => "infinity".into(),
                 "CPUWeight" | "StartupCPUWeight" if *n == INFINITY => "[not set]".into(),
                 "MemoryMin"
                 | "MemoryLow"
@@ -369,6 +370,7 @@ impl Property {
                 }
                 _ => n.to_string(),
             },
+            Value::Bytes(bytes) if name == "StandardInputData" => base64(bytes),
             Value::Bytes(bytes) => bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
             Value::Array(_, items) => items
                 .iter()
@@ -395,12 +397,42 @@ impl Property {
                     }
                 }
                 [Value::String(_), Value::String(problem)] => problem.clone(),
+                [Value::Array(_, statuses), Value::Array(_, signals)]
+                    if self.name.ends_with("ExitStatus") =>
+                {
+                    let number = |value: &Value| match value {
+                        Value::I32(n) => Some(*n),
+                        _ => None,
+                    };
+                    let statuses = statuses.iter().filter_map(number).map(|n| n.to_string());
+                    let signals = signals.iter().filter_map(number).map(|signal| {
+                        let name = signal_name(signal);
+                        name.strip_prefix("SIG").unwrap_or(&name).to_string()
+                    });
+                    statuses.chain(signals).collect::<Vec<_>>().join(" ")
+                }
                 _ => format!("{:?}", self.value),
             },
             other => format!("{other:?}"),
         };
         (name, text)
     }
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::new();
+    for group in bytes.chunks(3) {
+        let padded = [0, 1, 2].map(|at| u32::from(group.get(at).copied().unwrap_or(0)));
+        let bits = padded[0] << 16 | padded[1] << 8 | padded[2];
+        for digit in 0..4 {
+            match digit <= group.len() {
+                true => text.push(DIGITS[(bits >> (18 - 6 * digit) & 63) as usize].into()),
+                false => text.push('='),
+            }
+        }
+    }
+    text
 }
 
 fn words(values: &[Value]) -> String {

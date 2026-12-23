@@ -291,6 +291,19 @@ pub enum EmergencyAction {
 }
 
 impl EmergencyAction {
+    /// The name of what is done.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EmergencyAction::None => "none",
+            EmergencyAction::Poweroff => "poweroff",
+            EmergencyAction::PoweroffForce => "poweroff-force",
+            EmergencyAction::Reboot => "reboot",
+            EmergencyAction::RebootForce => "reboot-force",
+            EmergencyAction::Halt => "halt",
+            EmergencyAction::HaltForce => "halt-force",
+        }
+    }
+
     fn parse(value: &str) -> Option<EmergencyAction> {
         Some(match value {
             "" | "none" => EmergencyAction::None,
