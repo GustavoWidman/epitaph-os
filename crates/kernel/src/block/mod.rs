@@ -33,7 +33,7 @@ use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use abi::Errno;
-use vfs::{Dev, Page, PollEvents, Watcher};
+use vfs::{Dev, Page, PollEvents, Watcher, WriteErrors};
 
 use crate::{
     device::{self, Device, What},
@@ -403,6 +403,8 @@ pub struct BlockDevice {
     /// through its file fail with `ETXTBSY`.
     pub swap: AtomicBool,
     pub cache: Cache,
+    /// The writes through the cache that the disk did not take.
+    pub lost: WriteErrors,
     /// The requests sent through this device; a whole disk's are the
     /// disk's.
     pub stats: Arc<IoStats>,
@@ -1174,6 +1176,7 @@ pub(crate) fn whole_disk(disk: Disk, dev: Dev) -> Arc<BlockDevice> {
         removed: AtomicBool::new(false),
         swap: AtomicBool::new(false),
         cache: Cache::new(),
+        lost: WriteErrors::default(),
         stats: Arc::default(),
     })
 }

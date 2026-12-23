@@ -10,7 +10,7 @@ use alloc::{
 
 use abi::Errno;
 use cred::Capability;
-use vfs::{Dev, DirectIo, FileOps, OpenFile, PollEvents, Watcher, PAGE_SIZE};
+use vfs::{Dev, DirectIo, FileOps, OpenFile, PollEvents, Told, Watcher, PAGE_SIZE};
 
 use super::{Batch, BlockDevice, Bounce, Completion, Op, Submitted, SECTOR_SIZE};
 use crate::{process, sched, uaccess};
@@ -71,6 +71,8 @@ impl Users {
 pub struct BlockFile {
     pub device: Arc<BlockDevice>,
     pub(super) exclusive: bool,
+    /// The last of the disk's lost writes that `fsync` told of.
+    told: Told,
 }
 
 impl Drop for BlockFile {
@@ -132,7 +134,12 @@ impl BlockFile {
             *users.partitions.entry(device.dev).or_default() += 1;
         }
         drop(users);
-        Ok(Self { device, exclusive })
+        let told = device.lost.told();
+        Ok(Self {
+            device,
+            exclusive,
+            told,
+        })
     }
 
     /// `EPERM` for a read-only device, `ETXTBSY` for a swap area.
@@ -321,10 +328,11 @@ impl FileOps for BlockFile {
         Ok(len)
     }
 
-    /// Empties the disk's own cache: a write has gone to the disk before it
-    /// returns.
+    /// Empties the disk's own cache. A write that the disk did not take
+    /// failed when it was made, and fails this once more for each open file.
     fn sync(&self) -> vfs::Result<()> {
-        self.device.flush()
+        let flushed = self.device.flush();
+        self.device.lost.tell(&self.told).and(flushed)
     }
 
     fn ioctl(&self, file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
