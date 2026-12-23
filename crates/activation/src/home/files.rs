@@ -153,7 +153,11 @@ impl Link {
             }
             Ok(m) => {
                 if let Some(path) = &self.backup {
-                    if !self.force && !self.overwrite && path.try_exists()? {
+                    if !self.force
+                        && !self.overwrite
+                        && path.try_exists()?
+                        && !equal(&source, &target, 0).unwrap_or(false)
+                    {
                         return Err(collision(path));
                     }
                     backup = Some(path.as_path());
@@ -691,6 +695,17 @@ mod tests {
         fs::remove_file(home.join("note"))?;
         fs::write(home.join("note"), "collision")?;
         assert!(plan.apply().is_err());
+        // Home Manager's check passes a file like the new one, and its link
+        // step then moves it over the backup.
+        fs::copy(files.join("note"), home.join("note"))?;
+        assert!(plan.apply()?.hooks.is_empty());
+        assert!(points(&home.join("note"), &files.join("note")));
+        assert_eq!(
+            fs::read(home.join("note.bak"))?,
+            fs::read(files.join("note"))?
+        );
+        fs::remove_file(home.join("note"))?;
+        fs::write(home.join("note"), "collision")?;
         plan.links[1].backup = None;
         plan.links[1].force = true;
         assert_eq!(plan.apply()?.hooks, [0]);

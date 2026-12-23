@@ -56,13 +56,17 @@ for name in stock mixed; do
     fresh
     setpriv --reuid writer --regid users --init-groups sh -c 'echo mine > "$0/.linked"' "$home"
     activate "$name" "$how" replaced
+    # Like the managed file, and with a backup in the way.
+    setpriv --reuid writer --regid users --init-groups sh -c 'rm "$0/.linked"; printf linked > "$0/.linked"' "$home"
+    activate "$name" "$how" same
     setpriv --reuid writer --regid users --init-groups sh -c 'rm "$0/.linked"; echo mine > "$0/.linked"' "$home"
     activate "$name" "$how" collision
 done
-for state in first again stopped replaced collision; do
+for state in first again stopped replaced same collision; do
     diff -u "stock-$state" "mixed-$state"
 done
 grep -x ActiveState=active mixed-again
+grep -x ActiveState=active mixed-same
 grep '^\.linked\.bak f ' mixed-replaced
 for state in stopped collision; do
     grep -x ActiveState=failed "mixed-$state"
