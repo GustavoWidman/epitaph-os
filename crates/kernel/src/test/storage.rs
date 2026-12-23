@@ -65,6 +65,7 @@ pub(super) const TESTS: &[Test] = &[
     ("ext4_commit_beside_names", ext4_commit_beside_names),
     ("ext4_claim_beside_names", ext4_claim_beside_names),
     ("ext4_promise_beside_names", ext4_promise_beside_names),
+    ("ext4_names_in_the_last_room", ext4_names_in_the_last_room),
     ("ext4_too_large_for_a_commit", ext4_too_large_for_a_commit),
     ("ext4_short_of_memory", ext4_short_of_memory),
     ("kernel_waits_for_memory", kernel_waits_for_memory),
@@ -1942,6 +1943,78 @@ fn ext4_promise_beside_names() -> TestResult {
     )?;
     let synced = written.fsync(false);
     check(synced.is_ok(), "written data found no room")?;
+    fs.unmounted();
+    Ok(())
+}
+
+/// Threads that make directories at the same time get every block that is not
+/// promised to written data, and no other.
+fn ext4_names_in_the_last_room() -> TestResult {
+    const THREADS: usize = 8;
+    const PROMISED: u64 = 8;
+    const ROUNDS: usize = 20;
+    let fs = small_disk()?;
+    let root = fs.root();
+    let mut parents = Vec::new();
+    for n in 0..THREADS {
+        let made = root.create(
+            format!("{n}").as_bytes(),
+            new_node(vfs::NodeKind::Directory),
+        );
+        parents.push(made.map_err(|_| "mkdir failed")?);
+    }
+    let pages = longest_file(&fs)?;
+    let rest = root.create(b"rest", new_node(vfs::NodeKind::Regular));
+    let rest = rest.map_err(|_| "create failed")?;
+    rest.fallocate(FallocFlags(0), 0, (pages - PROMISED - 24) * PAGE)
+        .map_err(|_| "no room for the rest")?;
+
+    // How many find room: found out by one thread, then so for all.
+    let mut room = usize::MAX;
+    for round in 0..=ROUNDS {
+        fs.sync().map_err(|_| "sync failed")?;
+        let written = root.create(b"written", new_node(vfs::NodeKind::Regular));
+        let written = written.map_err(|_| "create failed")?;
+        for index in 0..PROMISED {
+            let page = [1; PAGE as usize];
+            let wrote = written.write_at(vfs::WriteAt::Offset(index * PAGE), &page);
+            wrote.map_err(|_| "a write failed")?;
+        }
+        let made = Arc::new(AtomicUsize::new(0));
+        let threads = if round == 0 { 1 } else { THREADS };
+        let makers = Join::new();
+        for (n, parent) in parents.iter().take(threads).enumerate() {
+            let (parent, made) = (parent.clone(), made.clone());
+            makers.spawn(move || {
+                for i in 0.. {
+                    let name = format!("{n}-{i}");
+                    match parent.create(name.as_bytes(), new_node(vfs::NodeKind::Directory)) {
+                        Ok(_) => made.fetch_add(1, Ordering::Relaxed),
+                        Err(Errno::ENOSPC) => return Ok(()),
+                        Err(_) => return Err("mkdir failed"),
+                    };
+                }
+                Ok(())
+            })?;
+        }
+        makers.wait(threads)?;
+        check(written.fsync(false).is_ok(), "written data found no room")?;
+        let made = made.load(Ordering::Relaxed);
+        if round == 0 {
+            check(made >= THREADS, "there was too little room")?;
+            room = made;
+        }
+        check(made == room, "the threads did not get all that was free")?;
+        for (n, parent) in parents.iter().take(threads).enumerate() {
+            let mut names = (0..).map(|i| format!("{n}-{i}"));
+            while parent
+                .rmdir(names.next().ok_or("no name")?.as_bytes())
+                .is_ok()
+            {}
+        }
+        drop(written);
+        root.unlink(b"written").map_err(|_| "unlink failed")?;
+    }
     fs.unmounted();
     Ok(())
 }
