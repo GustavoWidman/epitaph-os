@@ -1,1 +1,2 @@
 tmpfs /run/listed tmpfs noauto,ro 0 0
+tmpfs /run/visited tmpfs x-systemd.automount,x-systemd.idle-timeout=1,nofail 0 0
