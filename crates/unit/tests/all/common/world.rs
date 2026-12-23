@@ -72,6 +72,13 @@ pub struct World {
     /// Whether paths cannot be watched.
     pub path_fails: bool,
     pub unmount_fails: bool,
+    /// Whether none can be set up.
+    pub automount_fails: bool,
+    pub automounts: Vec<String>,
+    /// How the requests at them were answered, by their tokens.
+    pub answers: BTreeMap<u32, Result<(), abi::Errno>>,
+    /// How often each was looked at for being idle.
+    pub looks: BTreeMap<String, usize>,
     pub stamps: BTreeMap<String, Usec>,
     pub system: Vec<String>,
     /// Units whose limits were set apart from starting a process.
@@ -101,6 +108,7 @@ pub struct World {
     events: usize,
     next_pid: Pid,
     next_connection: u64,
+    next_token: u32,
     external: VecDeque<Event>,
 }
 
@@ -142,6 +150,10 @@ impl World {
             path_holds: false,
             path_fails: false,
             unmount_fails: false,
+            automount_fails: false,
+            automounts: Vec::new(),
+            answers: BTreeMap::new(),
+            looks: BTreeMap::new(),
             stamps: BTreeMap::new(),
             system: Vec::new(),
             limited: Vec::new(),
@@ -160,6 +172,7 @@ impl World {
             events: 0,
             next_pid: 100,
             next_connection: 1,
+            next_token: 1,
             external: VecDeque::new(),
         }
     }
@@ -447,6 +460,28 @@ impl World {
                 self.device_watches.remove(&unit);
             }
             Action::MakeDirectory { .. } => {}
+            Action::Automount { unit, .. } => {
+                let result = match self.automount_fails {
+                    true => Err("no such filesystem".to_string()),
+                    false => Ok(()),
+                };
+                if result.is_ok() {
+                    self.automounts.push(self.manager.name_of(unit).to_string());
+                }
+                return Some(Event::Automounted { unit, result });
+            }
+            Action::AnswerAutomount { tokens, result, .. } => {
+                self.answers
+                    .extend(tokens.into_iter().map(|token| (token, result)));
+            }
+            Action::ExpireAutomount { unit } => {
+                let name = self.manager.name_of(unit).to_string();
+                *self.looks.entry(name).or_default() += 1;
+            }
+            Action::Unautomount { unit } => {
+                let name = self.manager.name_of(unit).as_str();
+                self.automounts.retain(|up| up != name);
+            }
         }
         None
     }
@@ -776,6 +811,18 @@ impl World {
             });
             self.settle();
         }
+    }
+
+    /// Somebody comes to an automount, or it is idle. Returns the token.
+    pub fn ask(&mut self, name: &str, is_idle: bool) -> u32 {
+        let token = self.next_token;
+        self.next_token += 1;
+        self.event(Event::AutomountAsked {
+            unit: self.id(name),
+            token,
+            is_idle,
+        });
+        token
     }
 
     pub fn set_mounts(&mut self, places: &[&str]) {

@@ -4,6 +4,7 @@
 mod activation;
 #[cfg(feature = "activation-test")]
 mod activation_watch;
+mod automounts;
 mod bus;
 mod cgroups;
 mod checks;
@@ -159,6 +160,8 @@ enum Source {
         frozen: bool,
     },
     Paths(UnitId, Box<Paths>),
+    /// The pipe that an autofs asks through.
+    Automount(UnitId, OwnedFd),
     Mounts(File),
     Swaps(File),
     Udev(Box<Paths>),
@@ -284,6 +287,7 @@ struct Init {
     owners: Owners,
     dynamic_users: DynamicUsers,
     paths: HashMap<UnitId, u64>,
+    automounts: HashMap<UnitId, automounts::Place>,
     log: Log,
     end: Option<EmergencyAction>,
 }
@@ -512,6 +516,7 @@ impl Init {
             owners: HashMap::new(),
             dynamic_users: DynamicUsers::default(),
             paths: HashMap::new(),
+            automounts: HashMap::new(),
             end: None,
         };
         init.open_sources(complaints)?;
@@ -716,6 +721,7 @@ impl Init {
             | Source::JournalListener(fd)
             | Source::Control(fd)
             | Source::Clock(fd)
+            | Source::Automount(_, fd)
             | Source::Main { process: fd, .. }
             | Source::Executed { pipe: fd, .. } => (fd, libc::EPOLLIN),
             Source::Stream(stream) => (&stream.socket, libc::EPOLLIN),
@@ -1177,6 +1183,7 @@ impl Init {
                     changed,
                 });
             }
+            Source::Automount(unit, pipe) => keep = self.read_automount(*unit, pipe, events),
             Source::Udev(paths) => {
                 if let Some(event) = self.devices.changed(paths) {
                     self.events.push_back(event);

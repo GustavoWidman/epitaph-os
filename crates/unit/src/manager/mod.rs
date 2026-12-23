@@ -6,6 +6,7 @@
 //! from outside. Time passes only through the [`Clock`] of each call;
 //! [`Manager::deadline`] is when the next call is due at the latest.
 
+mod automount;
 pub mod bus;
 mod clean;
 mod collect;
@@ -32,12 +33,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::rc::Rc;
 
+use abi::Errno;
+
 use crate::config::exec::LIMITS;
 use crate::config::exec::{priority, Command, DirectoryKind, Exec, Preserve};
 use crate::config::resources::{Resources, Startup};
 use crate::config::socket::Socket;
 use crate::config::trigger::Watch;
-use crate::config::{Body, Condition, Dep, EmergencyAction, JobMode, Load, Tested, Unit};
+use crate::config::{
+    Automount, Body, Condition, Dep, EmergencyAction, JobMode, Load, Tested, Unit,
+};
 use crate::defaults::Barriers;
 use crate::load::{FileStates, Files, Loader};
 use crate::mount_table::Changes;
@@ -46,6 +51,7 @@ use crate::system_conf::{SystemConf, UnitDefaults};
 use crate::value::{Exit, Usec, INFINITY};
 use crate::watchdog::{Ping, Watchdog};
 
+use self::automount::AutomountState;
 pub use self::clean::Resource;
 use self::job::{Job, JobState};
 pub use self::job::{JobId, JobKind, JobResult, Request};
@@ -352,6 +358,27 @@ pub enum Action {
     MakeDirectory {
         path: String,
         mode: u32,
+    },
+    /// Has the kernel ask before anybody goes into the directory. Answered
+    /// by [`Event::Automounted`].
+    Automount {
+        unit: UnitId,
+        automount: Box<Automount>,
+    },
+    /// Answers requests of the kernel's.
+    AnswerAutomount {
+        unit: UnitId,
+        tokens: Vec<u32>,
+        result: Result<(), Errno>,
+    },
+    /// Has the kernel look whether the mount is idle, which it says with
+    /// [`Event::AutomountAsked`].
+    ExpireAutomount {
+        unit: UnitId,
+    },
+    /// Takes the automount away, with what is mounted on it.
+    Unautomount {
+        unit: UnitId,
     },
     /// Looks for a device node. Answered by [`Event::Device`].
     FindDevice {
@@ -669,6 +696,21 @@ pub enum Event {
         unit: UnitId,
         problem: String,
     },
+    Automounted {
+        unit: UnitId,
+        result: Result<(), String>,
+    },
+    /// Somebody waits at an automount for its mount, or the kernel for the
+    /// mount to go if it `is_idle`.
+    AutomountAsked {
+        unit: UnitId,
+        token: u32,
+        is_idle: bool,
+    },
+    /// An automount was unmounted by somebody else.
+    AutomountLost {
+        unit: UnitId,
+    },
     Device {
         unit: UnitId,
         present: bool,
@@ -720,6 +762,9 @@ impl Event {
             | Event::Accepted { unit, .. }
             | Event::PathChanged { unit, .. }
             | Event::Unwatched { unit, .. }
+            | Event::Automounted { unit, .. }
+            | Event::AutomountAsked { unit, .. }
+            | Event::AutomountLost { unit }
             | Event::Device { unit, .. }
             | Event::Stamp { unit, .. }
             | Event::BusName { unit, .. }
@@ -746,6 +791,7 @@ impl Event {
                 | Event::Accepted { .. }
                 | Event::PathChanged { .. }
                 | Event::Unwatched { .. }
+                | Event::Automounted { .. }
                 | Event::Device { .. }
                 | Event::Stamp { .. }
                 | Event::BusNamePid { .. }
@@ -768,6 +814,7 @@ enum State {
     Scope(Box<ScopeState>),
     Socket(Box<SocketState>),
     Mount(Box<MountState>),
+    Automount(Box<AutomountState>),
     Timer(Box<TimerState>),
     Path(Box<PathState>),
 }
@@ -1092,6 +1139,7 @@ impl<F: Files> Manager<F> {
             State::Scope(scope) => scope.deadline,
             State::Socket(socket) => socket.deadline,
             State::Mount(mount) => mount.deadline,
+            State::Automount(automount) => automount.deadline,
             State::Timer(timer) => timer.deadline(self.clock),
             _ => None,
         });
@@ -1306,6 +1354,13 @@ impl<F: Files> Manager<F> {
                 }
                 _ => self.path_unwatched(unit, &problem),
             },
+            Event::Automounted { unit, result } => self.automount_ready(unit, result),
+            Event::AutomountAsked {
+                unit,
+                token,
+                is_idle,
+            } => self.automount_asked(unit, token, is_idle),
+            Event::AutomountLost { unit } => self.automount_lost(unit),
             Event::Udev(devices) => self.update_devices(devices),
             Event::Device { unit, present } => self.device_node(unit, present),
             Event::Stamp { unit, realtime } => self.timer_stamp(unit, realtime),
@@ -1350,6 +1405,7 @@ impl<F: Files> Manager<F> {
                 State::Scope(scope) if due(scope.deadline) => self.scope_timeout(unit),
                 State::Socket(socket) if due(socket.deadline) => self.socket_timeout(unit),
                 State::Mount(mount) if due(mount.deadline) => self.mount_timeout(unit),
+                State::Automount(automount) if due(automount.deadline) => self.automount_due(unit),
                 State::Timer(timer) if due(timer.deadline(self.clock)) => self.timer_elapsed(unit),
                 _ => {}
             }
@@ -1669,6 +1725,7 @@ impl<F: Files> Manager<F> {
             State::Scope(scope) => scope.active(),
             State::Socket(socket) => socket.active(),
             State::Mount(mount) => mount.active(),
+            State::Automount(automount) => automount.active(),
             State::Timer(timer) => timer.active(),
             State::Path(path) => path.active(),
         }
@@ -1684,6 +1741,7 @@ impl<F: Files> Manager<F> {
             State::Scope(scope) => scope.sub_state(),
             State::Socket(socket) => socket.sub_state(),
             State::Mount(mount) => mount.sub_state(self.name_of(unit).kind()),
+            State::Automount(automount) => automount.sub_state(),
             State::Timer(timer) => timer.sub_state(),
             State::Path(path) => path.sub_state(),
         }
@@ -1713,6 +1771,7 @@ impl<F: Files> Manager<F> {
             State::Scope(scope) => scope.outcome.as_str(),
             State::Socket(socket) => socket.result(),
             State::Mount(mount) => mount.outcome.as_str(),
+            State::Automount(automount) => automount.result(),
             State::Timer(_) => self.timer_result(unit),
             State::Path(path) => path.failed.unwrap_or("success"),
             State::Service(_) | State::Plain { .. } | State::Device { .. } => return None,
@@ -1804,13 +1863,15 @@ impl<F: Files> Manager<F> {
         self.queue_neighbours(unit);
     }
 
-    /// Lets the sockets, timers and paths that start a unit follow it.
+    /// Lets the sockets, timers, paths and automounts that start a unit follow
+    /// it.
     fn tell_triggers(&mut self, unit: UnitId) {
         for trigger in self.related(unit, &[Dep::TriggeredBy]) {
             match self.units[trigger].state {
                 State::Socket(_) => self.socket_service_changed(trigger, unit),
                 State::Timer(_) => self.timer_unit_changed(trigger, unit),
                 State::Path(_) => self.path_unit_changed(trigger, unit),
+                State::Automount(_) => self.automount_unit_changed(trigger, unit),
                 _ => {}
             }
         }
@@ -1818,9 +1879,11 @@ impl<F: Files> Manager<F> {
 
     /// A start may end without the unit changing its state: a condition did
     /// not hold, what it needs failed, it took too long or was canceled. What
-    /// triggered it then waits for the next occasion.
+    /// triggered it then waits for the next occasion. A mount may also have
+    /// been there already, for which somebody waits at its automount.
     fn job_ended(&mut self, unit: UnitId) {
-        if self.active(unit).is_down() {
+        let is_mount = matches!(self.units[unit].state, State::Mount(_));
+        if self.active(unit).is_down() || is_mount {
             self.tell_triggers(unit);
         }
     }
@@ -1983,6 +2046,7 @@ impl<F: Files> Manager<F> {
                 State::Scope(scope) => scope.reset_failed(),
                 State::Socket(socket) => socket.reset_failed(),
                 State::Mount(mount) => mount.reset_failed(),
+                State::Automount(automount) => automount.reset_failed(),
                 State::Timer(timer) => timer.reset_failed(),
                 State::Path(path) => path.reset_failed(),
                 _ => {}
@@ -2058,6 +2122,7 @@ impl<F: Files> Manager<F> {
             State::Scope(scope) => scope.limited(),
             State::Socket(_) => self.socket_limited(unit),
             State::Mount(_) => self.mount_limited(unit),
+            State::Automount(automount) => automount.limited(),
             State::Timer(timer) => timer.fail(),
             State::Path(path) => path.fail("start-limit-hit"),
             State::Plain { .. } | State::Device { .. } => {}
@@ -2129,6 +2194,7 @@ impl<F: Files> Manager<F> {
             State::Scope(_) => self.scope_start(unit)?,
             State::Socket(_) => self.socket_start(unit)?,
             State::Mount(_) => self.mount_start(unit),
+            State::Automount(_) => self.automount_start(unit)?,
             State::Timer(_) => self.timer_start(unit),
             State::Path(_) => self.path_start(unit),
         }
@@ -2213,6 +2279,7 @@ impl<F: Files> Manager<F> {
             State::Scope(_) => self.scope_stop(unit),
             State::Socket(_) => self.socket_stop(unit),
             State::Mount(_) => self.mount_stop(unit),
+            State::Automount(_) => self.automount_stop(unit),
             State::Timer(_) => self.timer_stop(unit),
             State::Path(_) => self.path_stop(unit),
         }
@@ -2419,6 +2486,7 @@ impl State {
             Body::Scope(_) => State::Scope(Box::default()),
             Body::Socket(_) => State::Socket(Box::default()),
             Body::Mount(_) | Body::Swap(_) => State::Mount(Box::default()),
+            Body::Automount(_) => State::Automount(Box::default()),
             Body::Timer(_) => State::Timer(Box::default()),
             Body::Path(_) => State::Path(Box::default()),
             Body::Plain if unit.name.kind() == Kind::Device => State::Device {

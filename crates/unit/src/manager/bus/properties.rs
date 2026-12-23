@@ -19,8 +19,9 @@ use crate::config::networks::BindRule;
 use crate::config::service::{Kill, Service, DEFAULT_TIMEOUT};
 use crate::config::socket::{Listen, Socket};
 use crate::config::trigger::Timer;
-use crate::config::{Body, Condition, Dep, Load, Mount, ScopeConfig, Swap, Unit};
+use crate::config::{Automount, Body, Condition, Dep, Load, Mount, ScopeConfig, Swap, Unit};
 use crate::load::Files;
+use crate::manager::automount::AutomountState;
 use crate::manager::clean::Resource;
 use crate::manager::job::Job;
 use crate::manager::mount::MountState;
@@ -360,6 +361,9 @@ impl<F: Files> Manager<F> {
                 reader.read(TIMES, state, &());
             }
             (Body::Mount(mount), State::Mount(state)) => reader.read(MOUNT, mount, state),
+            (Body::Automount(automount), State::Automount(state)) => {
+                reader.read(AUTOMOUNT, automount, state);
+            }
             (Body::Swap(swap), State::Mount(state)) => reader.read(SWAP, swap, state),
             _ => {}
         }
@@ -1121,6 +1125,14 @@ const MOUNT: Table<Mount, MountState> = &[
     live("Options", "s", |it, _| string(&it.options)),
     live("ControlPID", "u", |_, state| process(state.control)),
     live("Result", "s", |_, state| string(state.outcome.as_str())),
+];
+
+const AUTOMOUNT: Table<Automount, AutomountState> = &[
+    row("Where", "s", |it, _| string(&it.place)),
+    row("ExtraOptions", "s", |it, _| string(&it.options)),
+    row("DirectoryMode", "u", |it, _| U32(it.directory_mode)),
+    row("TimeoutIdleUSec", "t", |it, _| U64(it.idle_timeout)),
+    live("Result", "s", |_, state| string(state.result())),
 ];
 
 const SWAP: Table<Swap, MountState> = &[

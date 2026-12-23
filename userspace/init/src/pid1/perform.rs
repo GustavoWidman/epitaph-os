@@ -289,6 +289,16 @@ impl Init {
                     self.say(None, 4, text);
                 }
             }
+            Action::Automount { unit, automount } => {
+                return Some(self.automount(unit, &automount));
+            }
+            Action::Unautomount { unit } => self.unautomount(unit),
+            Action::AnswerAutomount {
+                unit,
+                tokens,
+                result,
+            } => self.answer_automount(unit, &tokens, result),
+            Action::ExpireAutomount { unit } => self.expire_automount(unit),
             Action::FindDevice { unit, path } => {
                 let present = Path::new(&path).exists();
                 return Some(Event::Device { unit, present });

@@ -324,9 +324,14 @@ fn mount(what: &str, place: &str, kind: &str, options: &str) -> Result<(), Failu
 }
 
 /// Takes away every mount at `place`, of which there may be several on top of
-/// each other, or none if somebody else was faster.
+/// each other, or none if somebody else was faster. The automount below them
+/// stays.
 fn unmount(place: &str) -> io::Result<()> {
     for _ in 0..32 {
+        let mounts = fs::read("/proc/self/mountinfo").unwrap_or_default();
+        if unit::mount_table::only_waits(&mounts, place) {
+            break;
+        }
         match sys::unmount(place, 0) {
             Ok(()) => {}
             Err(error) if error.raw_os_error() == Some(libc::EINVAL) => break,
