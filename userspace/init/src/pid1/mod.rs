@@ -48,6 +48,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::SystemTime;
 
+use unit::command_line::default_unit;
 use unit::config::exec::{DirectoryKind, Stream as Output};
 use unit::config::{Condition, EmergencyAction, JobMode};
 use unit::dynamic::DynamicUsers;
@@ -548,13 +549,8 @@ impl Init {
         }
 
         init.read_settings();
-        let wanted = init
-            .command_line
-            .split_whitespace()
-            .filter_map(|word| word.strip_prefix("systemd.unit="))
-            .filter_map(Name::parse)
-            .next_back()
-            .unwrap_or_else(|| Name::new("default.target"));
+        let wanted =
+            default_unit(&init.command_line).unwrap_or_else(|| Name::new("default.target"));
         if let Err(error) = pending.and_then(|pending| {
             if let Some(pending) = pending {
                 // Load and link the boot graph while nft runs. No transaction
