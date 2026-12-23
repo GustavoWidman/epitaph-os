@@ -195,12 +195,29 @@ fn followed_to(link: &Path) -> PathBuf {
     must(fs::canonicalize(link), &link.display().to_string())
 }
 
-/// The first function of the bus, whose configuration starts with what its
-/// files say.
-fn function() {
-    let bus = path("bus/pci/devices");
-    let name = names(&bus).remove(0);
-    let function = bus.join(&name);
+/// Whether the configuration space `config` lists a capability of PCI
+/// Express.
+fn is_express(config: &[u8]) -> bool {
+    const LISTED: u8 = 1 << 4;
+    const EXPRESS: u8 = 0x10;
+    let mut at = match config[6] & LISTED {
+        0 => 0,
+        _ => usize::from(config[0x34] & 0xfc),
+    };
+    // As many as fit, should the list lead back into itself.
+    for _ in 0..48 {
+        if at < 0x40 || config[at] == EXPRESS {
+            break;
+        }
+        at = usize::from(config[at + 1] & 0xfc);
+    }
+    at >= 0x40 && config[at] == EXPRESS
+}
+
+/// A function of the bus, whose configuration starts with what its files
+/// say.
+fn function(name: &str) {
+    let function = path("bus/pci/devices").join(name);
     let config = must(fs::read(function.join("config")), "its configuration");
     let number = |file: &str| {
         let text = read(&function.join(file));
@@ -216,21 +233,45 @@ fn function() {
     expect(number("revision"), u32::from(config[8]), "its revision");
     let size = must(fs::metadata(function.join("config")), "its length").len();
     expect(config.len() as u64, size, "its length");
+    // Linux tries the longer one of a host bridge, whatever that lists.
+    const HOST_BRIDGE: u32 = 0x0600;
+    if class >> 8 != HOST_BRIDGE {
+        let length = if is_express(&config) { 4096 } else { 256 };
+        expect(size, length, "the length of its kind");
+    }
+    let card = (number("subsystem_vendor"), number("subsystem_device"));
+    if config[14] & 0x7f == 0 {
+        expect(card, (half(0x2c), half(0x2e)), "its card");
+    }
     let keys = keys(&function);
-    expect(&keys["PCI_SLOT_NAME"], &name, "where it is");
+    expect(&keys["PCI_SLOT_NAME"][..], name, "where it is");
     let id = format!("{:04X}:{:04X}", half(0), half(2));
     expect(&keys["PCI_ID"], &id, "what it is");
-    expect(
-        read(&function.join("modalias")).trim(),
-        &keys["MODALIAS"],
-        "modalias",
+    let modalias = format!(
+        "pci:v{:08X}d{:08X}sv{:08X}sd{:08X}bc{:02X}sc{:02X}i{:02X}",
+        half(0),
+        half(2),
+        card.0,
+        card.1,
+        class >> 16,
+        class >> 8 & 0xff,
+        class & 0xff,
     );
+    expect(&keys["MODALIAS"], &modalias, "what it matches");
+    let file = read(&function.join("modalias"));
+    expect(file.trim(), &modalias[..], "modalias");
     let resource = read(&function.join("resource"));
     expect(resource.lines().count() >= 7, true, "its addresses");
     for line in resource.lines() {
         expect(line.split(' ').count(), 3, line);
         expect(line.len(), 3 * 18 + 2, line);
     }
+}
+
+fn functions() {
+    let names = names(&path("bus/pci/devices"));
+    expect(names.is_empty(), false, "that there are functions");
+    names.iter().for_each(|name| function(name));
 }
 
 fn code<T>(result: std::io::Result<T>) -> i32 {
@@ -328,7 +369,7 @@ fn main() {
         listed();
         clocksource();
         processors();
-        function();
+        functions();
         queues();
         changes();
     });
