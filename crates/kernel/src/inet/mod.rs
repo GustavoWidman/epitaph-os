@@ -1130,6 +1130,7 @@ pub struct Sender {
     /// UDP already checked the socket policy while there were no
     /// output or postrouting rules that could rewrite the addresses.
     checked: bool,
+    /// From [`crate::cgroup::PacketFilters::for_sending`].
     group: Option<Arc<crate::cgroup::PacketFilters>>,
     /// Socket priority, rate in bytes/s and earliest departure in monotonic ns.
     pub transmit: net::bytes::Transmit,

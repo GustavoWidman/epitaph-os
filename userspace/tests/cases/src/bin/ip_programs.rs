@@ -4,6 +4,9 @@ use std::{
     fs::File,
     io::{Read, Write},
     net::{TcpListener, TcpStream, UdpSocket},
+    os::fd::{AsRawFd, BorrowedFd},
+    sync::atomic::{AtomicI32, Ordering::*},
+    thread,
     time::Duration,
 };
 
@@ -120,6 +123,7 @@ fn main() {
     attached();
     live();
     window();
+    first_segments();
 }
 
 fn attached() {
@@ -438,4 +442,60 @@ fn window() {
     for fd in [count, met] {
         close(fd);
     }
+}
+
+/// Once the call that attaches a program has returned, the program meets every
+/// segment that an open connection sends, from another CPU too, although none
+/// did when the connection was made.
+fn first_segments() {
+    const ROUNDS: usize = 200;
+    const NONE: i32 = -1;
+    const OVER: i32 = -2;
+    let root = Group::root();
+    let group = Group::new("first-segments", "");
+    let dir = group.open();
+    let met = map(ARRAY, 4, 2).unwrap();
+    let count = load(&firewall(false, None, met)).unwrap();
+    // The server's ends stay in the group of the listener.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let to = listener.local_addr().unwrap();
+    group.set("cgroup.procs", 0);
+    let cpus = cases::cpu::usable();
+    let closing = AtomicI32::new(NONE);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            cases::cpu::pin(*cpus.last().unwrap());
+            loop {
+                match closing.load(Acquire) {
+                    NONE => thread::yield_now(),
+                    OVER => break,
+                    fd => {
+                        // SAFETY: it is open until its end arrived.
+                        let client = unsafe { BorrowedFd::borrow_raw(fd) };
+                        cases::net::shutdown(&client, cases::net::SHUT_WR).unwrap();
+                        closing.store(NONE, Release);
+                    }
+                }
+            }
+        });
+        cases::cpu::pin(cpus[0]);
+        for round in 0..ROUNDS {
+            let client = TcpStream::connect(to).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            let before = counters(met)[0];
+            change(8, &dir, count, OUT, MULTI).unwrap();
+            closing.store(client.as_raw_fd(), Release);
+            assert_eq!(server.read(&mut [0]).unwrap(), 0);
+            let segments = counters(met)[0] - before;
+            assert!(segments >= 1, "round {round}: nobody met the end");
+            while closing.load(Acquire) != NONE {
+                thread::yield_now();
+            }
+            change(9, &dir, count, OUT, 0).unwrap();
+        }
+        closing.store(OVER, Release);
+    });
+    root.set("cgroup.procs", 0);
+    close(count);
+    close(met);
 }

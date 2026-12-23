@@ -724,7 +724,10 @@ impl UdpSocket {
         }
         let mut sender = options.sender(
             &path,
-            verdict.is_none().then(|| self.group.clone()),
+            match verdict {
+                None => self.group.for_sending(),
+                Some(_) => None,
+            },
             &self.groups,
         );
         sender.checked = verdict.is_some();

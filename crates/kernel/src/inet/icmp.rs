@@ -1076,7 +1076,7 @@ impl RawSocket {
     fn sender(&self, options: &Common, path: &Path, seen: Seen) -> Sender {
         Sender {
             socket: Some(seen),
-            ..options.sender(path, Some(self.group.clone()), &self.groups)
+            ..options.sender(path, self.group.for_sending(), &self.groups)
         }
     }
 

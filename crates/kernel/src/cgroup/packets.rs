@@ -5,7 +5,7 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     net::IpAddr,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{fence, AtomicU64, Ordering},
 };
 
 use bpf::skb::{self, Action, Flow};
@@ -149,7 +149,10 @@ impl Direct {
     }
 }
 
+/// Every packet looks here, and every socket that is made or closed changes how
+/// many have it: the alignment keeps that count off what the packets read.
 #[derive(Default)]
+#[repr(align(128))]
 pub struct PacketFilters {
     ingress: Chain,
     egress: Chain,
@@ -177,6 +180,19 @@ impl PacketFilters {
                 })
                 .clone()
         })
+    }
+
+    /// What a packet takes along that a socket of the group sends: the group
+    /// if a program looks at what leaves, and else nothing. With a reference in
+    /// each packet all CPUs that send for the group would write one word.
+    ///
+    /// A program meets every packet that is built once the call that attached
+    /// it has returned. So the call that builds a packet is the one that hands
+    /// it to [`PacketFilters::send`]: whatever keeps packets for later, as a
+    /// discipline or the queue of a neighbor does, comes after that.
+    #[inline]
+    pub fn for_sending(self: &Arc<Self>) -> Option<Arc<Self>> {
+        self.egress.active().then(|| self.clone())
     }
 
     pub fn active(&self) -> bool {
@@ -308,6 +324,8 @@ pub fn refresh(tree: &Tree, id: Id, hook: Hook) {
             }
         }
     }
+    // Whoever sees what the program does after this call sees the lists too.
+    fence(Ordering::SeqCst);
 }
 
 struct Data<'a> {
