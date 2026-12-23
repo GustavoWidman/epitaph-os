@@ -45,7 +45,9 @@ esac
 $in nft delete table ip t
 
 # The client is bound to one address, the server to all of them, and both to
-# the same machine: on the way out only the sender counts.
+# the same machine: on the way out only the sender counts. A reset can be of the
+# machine, which has no address: the server is not there yet, or says more than
+# one thing to a client that hung up.
 $in iperf3 --server --daemon --port 80
 $in nft -f - <<'RULES'
 table ip s {
@@ -59,9 +61,9 @@ table ip s {
 	chain output {
 		type filter hook output priority 0;
 		tcp dport 80 socket wildcard 0 counter name client
-		tcp dport 80 socket wildcard 1 counter name client_wild
+		tcp dport 80 tcp flags & rst == 0 socket wildcard 1 counter name client_wild
 		tcp sport 80 tcp flags & (syn | ack) == ack socket wildcard 0 counter name server
-		tcp sport 80 socket wildcard 1 counter name server_wild
+		tcp sport 80 tcp flags & rst == 0 socket wildcard 1 counter name server_wild
 		tcp flags & (syn | ack) == (syn | ack) socket mark 0 counter name handshake
 		icmp type echo-request socket mark 7 counter name marked
 		icmp type echo-request socket mark 0 counter name unmarked
