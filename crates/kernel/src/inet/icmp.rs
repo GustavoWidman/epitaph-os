@@ -81,12 +81,31 @@ pub fn error(datagram: &Datagram, error: Error, index: u32, out: &mut Queue) {
     }
 }
 
-/// The packet that does, unless none is to go.
+/// Does what [`error`] does, in the name of `from` if there is one, who found
+/// out.
+#[cold]
+pub fn relay(datagram: &Datagram, error: Error, index: u32, from: Option<IpAddr>, out: &mut Queue) {
+    if let Some((packet, sender)) = complaint_of(out.net, datagram, error, index, from) {
+        out.send_from(packet, sender);
+    }
+}
+
+/// The packet that tells the sender of `datagram`, unless none is to go.
 pub fn complaint(
     net: &Net,
     datagram: &Datagram,
     error: Error,
     index: u32,
+) -> Option<(Packet, Sender)> {
+    complaint_of(net, datagram, error, index, None)
+}
+
+fn complaint_of(
+    net: &Net,
+    datagram: &Datagram,
+    error: Error,
+    index: u32,
+    finder: Option<IpAddr>,
 ) -> Option<(Packet, Sender)> {
     let config = net.config();
     let (src, dst) = (datagram.src, datagram.dst);
@@ -104,10 +123,10 @@ pub fn complaint(
         ..Flow::to(src)
     };
     let path = config.path(&flow).ok()?;
-    let from = match here {
+    let from = finder.or_else(|| match here {
         Some(RouteKind::Local) => Some(dst),
         _ => config.source_along(&path, src),
-    };
+    });
     let (packet, kind) = net::icmp::message(datagram, error, from?)?;
     let rates = net.inet.settings.rates();
     if !path.is_local() && net::icmp::limited(&rates, src.is_ipv6(), kind, error) {

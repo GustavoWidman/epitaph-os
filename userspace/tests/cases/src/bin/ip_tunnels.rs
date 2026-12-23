@@ -3,7 +3,7 @@
 //! wrapped over and over.
 
 use std::io::ErrorKind;
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::fd::OwnedFd;
 use std::thread;
 use std::time::Duration;
@@ -16,6 +16,7 @@ use cases::netlink::*;
 use cases::networks::*;
 use cases::packet::{self, ETH_P_IP, QUIET_MS, WAIT_MS};
 use cases::tunnel::{carries, checksum, datagram};
+use cases::turns::is_epitaph;
 
 const IFLA_BROADCAST: u16 = 2;
 const IFLA_STATS64: u16 = 23;
@@ -28,20 +29,27 @@ const TTL: u16 = 4;
 const TOS: u16 = 5;
 const PROTO: u16 = 9;
 const PMTUDISC: u16 = 10;
+const RD_PREFIX: u16 = 11;
+const RD_RELAY_PREFIX: u16 = 12;
+const RD_PREFIX_LEN: u16 = 13;
+const RD_RELAY_PREFIX_LEN: u16 = 14;
 
 const IFF_POINTOPOINT: u32 = 0x10;
 const IFF_NOARP: u32 = 0x80;
 const ARPHRD_TUNNEL: u16 = 768;
+const ARPHRD_SIT: u16 = 776;
 const RTNH_F_ONLINK: u32 = 4;
 const RTA_OIF: u16 = 4;
 
 const IP_RECVERR: i32 = 11;
+const IPV6_RECVERR: i32 = 25;
 
 const EEXIST: i32 = 17;
 const EINVAL: i32 = 22;
 const EHOSTUNREACH: i32 = 113;
 
 const IPIP: u8 = 4;
+const IPV6: u8 = 41;
 const SOON: Duration = Duration::from_secs(3);
 
 const LEFT: Ipv4Addr = Ipv4Addr::new(10, 0, 1, 1);
@@ -118,10 +126,20 @@ fn try_tunnel(
     remote: Ipv4Addr,
     more: &[(u16, &[u8])],
 ) -> i32 {
+    try_kind(machine, ("ipip", name), local, remote, more)
+}
+
+fn try_kind(
+    machine: &Machine,
+    (kind, name): (&str, &str),
+    local: Ipv4Addr,
+    remote: Ipv4Addr,
+    more: &[(u16, &[u8])],
+) -> i32 {
     let ends = ends(local, remote);
     let mut data: Vec<(u16, &[u8])> = ends.iter().map(|(kind, end)| (*kind, &end[..])).collect();
     data.extend(more);
-    machine.add("ipip", name, &data, &[])
+    machine.add(kind, name, &data, &[])
 }
 
 fn tunnel(machine: &Machine, name: &str, local: Ipv4Addr, remote: Ipv4Addr) {
@@ -492,6 +510,129 @@ fn group() {
     drop(members);
 }
 
+/// IPv6 over a network that has none.
+fn sit() {
+    let path = Path::new();
+    let Path {
+        left,
+        router,
+        right,
+    } = &path;
+    let inner = ["fd09::1", "fd09::2"];
+    for (machine, local, remote, address) in [
+        (left, LEFT, RIGHT, inner[0]),
+        (right, RIGHT, LEFT, inner[1]),
+    ] {
+        let made = try_kind(machine, ("sit", "t"), local, remote, &[]);
+        expect(made, 0, "a tunnel");
+        machine.raise("t");
+        machine.address("t", &format!("{address}/64"));
+    }
+    let link = left.link("t");
+    let kind = u16::from_ne_bytes([link.body[2], link.body[3]]);
+    expect(kind, ARPHRD_SIT, "the type of the hardware");
+    expect(mtu_of(left, "t"), 1480, "its MTU");
+    let own = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0xa00, 0x101);
+    let addresses = ipv6_addresses(left, "t");
+    let has = addresses.iter().any(|(address, _)| *address == own);
+    expect(has, true, "an address made of that of the end");
+    let short = left.change("t", &[(IFLA_MTU, &1279u32.to_ne_bytes())]);
+    expect(short, -EINVAL, "an MTU that is too short for IPv6");
+
+    expect(path.passes_to(inner), true, "from end to end");
+    let wire = path.watch();
+    let socket = left.on(|| UdpSocket::bind((inner[0], 0)));
+    let socket = must(socket, "a socket");
+    must(
+        set_int(&socket, IPPROTO_IPV6, IPV6_RECVERR, 1),
+        "IPV6_RECVERR",
+    );
+    must(socket.connect((inner[1], 9)), "connect");
+    must(socket.send(b"six"), "send");
+    let ours = |bytes: &[u8]| bytes.ends_with(b"six");
+    let (bytes, _) = packet::receive(&wire, WAIT_MS, ours).expect("a packet");
+    expect((bytes[8], bytes[9]), (64, 41), "TTL and protocol");
+    expect(bytes[6] & 0x40 != 0, true, "nobody cuts it");
+    left.streams(right, inner[1], 3 << 20);
+    right.streams(left, inner[0], 3 << 20);
+
+    // Less than IPv6 needs: what goes in is cut on the way instead.
+    router.mtu("right", 1200);
+    right.mtu("up", 1200);
+    left.streams(right, inner[1], 1 << 20);
+    right.streams(left, inner[0], 1 << 20);
+
+    // Linux tells nobody on the machine: what it says is from the router, so
+    // from an address of IPv4, and it takes no such packet of IPv6.
+    if is_epitaph() {
+        expect(router.forget("10.0.2.0/24"), 0, "a route that goes");
+        is_told(&socket);
+    }
+}
+
+/// Tunnels whose other ends are in the addresses of what they carry.
+fn embedded() {
+    let path = Path::new();
+    let Path { left, right, .. } = &path;
+    // Those of RFC 3056 are 2002: and the address of the end.
+    let inner = ["2002:a00:101::1", "2002:a00:201::1"];
+    for (machine, local, address) in [(left, LEFT, inner[0]), (right, RIGHT, inner[1])] {
+        let made = try_kind(machine, ("sit", "t"), local, NOBODY, &[]);
+        expect(made, 0, "a tunnel");
+        machine.raise("t");
+        machine.address("t", &format!("{address}/16"));
+    }
+    expect(path.passes_to(inner), true, "from end to end");
+    let own = Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0xa00, 0x101);
+    let addresses = ipv6_addresses(left, "t");
+    let has = addresses.iter().any(|(address, _)| *address == own);
+    expect(has, true, "a compatible address");
+
+    // Somebody says to be another end.
+    let raw = right.on(|| socket_of(AF_INET, SOCK_RAW, IPV6.into()));
+    let raw = must(raw, "a raw socket");
+    must(connect(&raw, SocketAddr::from((LEFT, 0))), "connect");
+    let mut packet = vec![0x60, 0, 0, 0, 0, 0, 59, 64];
+    let from: Ipv6Addr = "2002:a00:102::1".parse().unwrap();
+    packet.extend(from.octets());
+    let to: Ipv6Addr = inner[0].parse().unwrap();
+    packet.extend(to.octets());
+    let errors = count(left, "t", RX_ERRORS);
+    must(send(&raw, &packet, 0), "send");
+    eventually("an error", || count(left, "t", RX_ERRORS) == errors + 1);
+
+    // Linux has the rest only if it was built with it, and ignores the
+    // settings otherwise.
+    if !is_epitaph() {
+        return;
+    }
+
+    // A prefix of a provider, whose customers are all in 10.0.0.0/8.
+    let prefix = |text: &str| text.parse::<Ipv6Addr>().unwrap().octets();
+    let provider = prefix("2001:db8::");
+    let rapid: [(u16, &[u8]); 4] = [
+        (RD_PREFIX, &provider),
+        (RD_PREFIX_LEN, &32u16.to_ne_bytes()),
+        (RD_RELAY_PREFIX, &[10, 0, 0, 0]),
+        (RD_RELAY_PREFIX_LEN, &8u16.to_ne_bytes()),
+    ];
+    let inner = ["2001:db8:1:100::1", "2001:db8:2:100::1"];
+    for (machine, local, address) in [(left, LEFT, inner[0]), (right, RIGHT, inner[1])] {
+        expect(machine.remove("t"), 0, "a tunnel that goes");
+        let made = try_kind(machine, ("sit", "t"), local, NOBODY, &rapid);
+        expect(made, 0, "a tunnel");
+        machine.raise("t");
+        machine.address("t", &format!("{address}/32"));
+    }
+    expect(set(left, "t", RD_PREFIX), provider.to_vec(), "the prefix");
+    let length = set(left, "t", RD_RELAY_PREFIX_LEN);
+    expect(length, 8u16.to_ne_bytes().to_vec(), "what is left out");
+    expect(path.passes_to(inner), true, "from end to end");
+    let spare: [(u16, &[u8]); 2] = [(RD_PREFIX, &provider), (RD_PREFIX_LEN, &[16, 0])];
+    let made = try_kind(left, ("sit", "u"), RIGHT, NOBODY, &spare);
+    expect(made, -EINVAL, "a prefix that is longer than it says");
+}
+
 fn main() {
     at_once(&[
         ("settings", settings),
@@ -502,5 +643,7 @@ fn main() {
         ("strangers", strangers),
         ("many", many),
         ("group", group),
+        ("sit", sit),
+        ("embedded", embedded),
     ]);
 }

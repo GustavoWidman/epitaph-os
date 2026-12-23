@@ -11,7 +11,10 @@
 //! is no TCP to the interface below.
 
 use alloc::sync::{Arc, Weak};
-use core::{net::IpAddr, time::Duration};
+use core::{
+    net::{IpAddr, Ipv6Addr},
+    time::Duration,
+};
 
 use abi::Errno;
 use net::{
@@ -19,16 +22,18 @@ use net::{
     icmp::Error,
     ip::{self, Datagram},
     route::Flow,
-    tunnel::{self, Ends, Fit, Heard, Inner, Outer, Sort, Wrapping},
+    tunnel::{self, Embedding, Ends, Fit, Heard, Inner, Outer, Sort, Wrapping},
     wire::{
         ethernet::{ethertype, Header, Mac},
-        ipv4, protocol,
+        ipv4, ipv6, protocol,
     },
     Packet,
 };
 use spin::Once;
 
-use super::{backlog, flags, Count, Device, Frame, Kind, Offloads, Port, What, ETHERNET_MTU};
+use super::{
+    backlog, flags, Count, Device, Frame, Kind, Offloads, Port, What, ETHERNET_MTU, MIN_MTU,
+};
 use crate::{
     inet::{
         self,
@@ -42,8 +47,9 @@ use crate::{
 };
 
 /// The longest packets that go into a tunnel with their headers, as Linux
-/// has it: `IP_MAX_MTU`.
+/// has it: `IP_MAX_MTU` and `IP6_MAX_MTU`.
 const MAX_MTU: usize = 65520;
+const MAX_MTU_V6: usize = 65535 + ipv6::HEADER;
 
 /// How many tunnels a packet may enter on its way through this machine. A
 /// packet that is routed back into the tunnel it is from, by way of another
@@ -62,14 +68,17 @@ const FRONT: usize = net::bytes::HEAD;
 pub enum Flavor {
     /// IPv4 in IPv4.
     Ipip,
+    /// IPv6 in IPv4, RFC 4213.
+    Sit,
 }
 
 impl Flavor {
-    pub const ALL: [Flavor; 1] = [Flavor::Ipip];
+    pub const ALL: [Flavor; 2] = [Flavor::Ipip, Flavor::Sit];
 
     pub fn name(self) -> &'static str {
         match self {
             Flavor::Ipip => "ipip",
+            Flavor::Sit => "sit",
         }
     }
 
@@ -77,12 +86,14 @@ impl Flavor {
     pub fn pattern(self) -> &'static [u8] {
         match self {
             Flavor::Ipip => b"ipip%d",
+            Flavor::Sit => b"sit%d",
         }
     }
 
     pub fn sort(self) -> Sort {
         match self {
             Flavor::Ipip => Sort::Ipip,
+            Flavor::Sit => Sort::Sit,
         }
     }
 
@@ -90,6 +101,7 @@ impl Flavor {
     fn hardware_type(self) -> u16 {
         match self {
             Flavor::Ipip => 768,
+            Flavor::Sit => 776,
         }
     }
 
@@ -97,6 +109,7 @@ impl Flavor {
     pub fn usual_protocol(self) -> u8 {
         match self {
             Flavor::Ipip => protocol::IPIP,
+            Flavor::Sit => protocol::IPV6,
         }
     }
 
@@ -104,7 +117,8 @@ impl Flavor {
     /// of the packet inside.
     pub fn usual_ttl(self) -> u8 {
         match self {
-            Flavor::Ipip => 0,
+            Flavor::Sit => 64,
+            _ => 0,
         }
     }
 }
@@ -118,9 +132,16 @@ pub struct Settings {
     pub mark: u32,
     /// The protocol number of what goes in, zero for all that can.
     pub protocol: u8,
+    /// Which other end an IPv6 address is behind, for a tunnel with many.
+    pub embedding: Embedding,
 }
 
 impl Settings {
+    /// Whether IPv6 goes in, and nothing else, which wants a longer MTU.
+    fn is_for_v6(&self) -> bool {
+        matches!(self.ends.sort, Sort::Sit) || self.protocol == protocol::IPV6
+    }
+
     /// The class as it is set and told: the lowest bit stands for that of the
     /// packet inside.
     pub fn class_byte(&self) -> u8 {
@@ -204,6 +225,14 @@ impl Tunnel {
         self.flavor.hardware_type()
     }
 
+    /// The smallest MTU it takes.
+    pub fn min_mtu(&self) -> usize {
+        match self.settings().is_for_v6() {
+            true => ipv6::MIN_MTU,
+            false => MIN_MTU,
+        }
+    }
+
     /// The flags of an interface that it alone knows of.
     pub fn flags(&self) -> u32 {
         let leads = !self.settings().ends.remote.is_unspecified();
@@ -235,7 +264,7 @@ impl Tunnel {
         let below = way.map_or(link, |way| way.interface());
         let mtu = config.link(below).map_or(ETHERNET_MTU, |link| link.mtu);
         let mtu = mtu.min(MAX_MTU);
-        tunnel::own_mtu(false, mtu, ipv4::HEADER)
+        tunnel::own_mtu(settings.is_for_v6(), mtu, ipv4::HEADER)
     }
 
     /// The MTU after a change from the settings `before`; `None` if that has
@@ -260,11 +289,35 @@ impl Tunnel {
         lasts
     }
 
-    /// Hears what `report` says of an outer packet. How long one may be is
-    /// known of the path. The next one who sends is told of the rest.
-    pub fn returned(&self, report: &Report) {
+    /// Hears what `report` says of an outer packet, in which `inside` is. How
+    /// long one may be is known of the path. The sender of what was inside is
+    /// told at once if enough of that came back, and if not the next one is;
+    /// for IPv4 in IPv4 it always is the next.
+    pub fn returned(&self, inside: &outer::Inside, report: &Report) {
         let settings = self.settings();
-        let lost = match tunnel::hear(&report.header, report.quote, false) {
+        let heard = tunnel::hear(&report.header, report.quote, false);
+        let error = match heard {
+            Heard::Gone => Some(Error::Host),
+            Heard::Expired => Some(Error::HopLimit),
+            _ => None,
+        };
+        if inside.protocol == protocol::IPV6 {
+            let Some(error) = error else {
+                return;
+            };
+            // Who sent a packet of IPv6 is told of the router on the way.
+            let from = match report.from {
+                IpAddr::V4(router) => Some(router.to_ipv6_mapped().into()),
+                IpAddr::V6(_) => None,
+            };
+            let port = self.own.get().and_then(Weak::upgrade);
+            let inside = report.quote.get(inside.at..).unwrap_or_default();
+            let told = port.is_some_and(|port| outer::relay(&port, inside, error, from));
+            if told {
+                return;
+            }
+        }
+        let lost = match heard {
             Heard::Gone => true,
             // With the TTL of the packet inside, that one's sender is tracing
             // the way.
@@ -284,8 +337,14 @@ impl Tunnel {
     }
 
     /// The other end for a packet to `dst` that `port` sends, of a tunnel with
-    /// many: the router of the route or `dst` itself.
-    fn next(&self, port: &Port, dst: IpAddr) -> Option<IpAddr> {
+    /// many: the one that an IPv6 address has in it, or else the router of
+    /// the route or `dst` itself.
+    fn next(&self, port: &Port, settings: &Settings, dst: IpAddr) -> Option<IpAddr> {
+        if let IpAddr::V6(dst) = dst {
+            if let Some(end) = settings.embedding.find(dst) {
+                return Some(end.into()).filter(|end: &IpAddr| !end.is_unspecified());
+            }
+        }
         let place = port.place()?;
         let config = place.net.config();
         let flow = Flow {
@@ -293,8 +352,34 @@ impl Tunnel {
             ..Flow::to(dst)
         };
         let path = config.path(&flow).ok()?;
-        let next = path.gateway.unwrap_or(dst);
-        Some(next).filter(IpAddr::is_ipv4)
+        match path.gateway.unwrap_or(dst) {
+            IpAddr::V6(next) => tunnel::compatible(next).map(IpAddr::from),
+            next => Some(next),
+        }
+    }
+
+    /// Whether an IPv6 packet that came from `end` names other ends in its
+    /// addresses than the outer one has. A router that gives `port` another
+    /// address of IPv4 leaves those of IPv6 as they are.
+    fn is_spoofed(
+        &self,
+        port: &Port,
+        settings: &Settings,
+        inner: &Inner,
+        outer: &Datagram,
+    ) -> bool {
+        let (IpAddr::V6(src), IpAddr::V6(dst)) = (inner.src, inner.dst) else {
+            return false;
+        };
+        let (IpAddr::V4(from), IpAddr::V4(to)) = (outer.src, outer.dst) else {
+            return false;
+        };
+        if !settings.ends.remote.is_unspecified() {
+            return false;
+        }
+        let embedding = &settings.embedding;
+        embedding.is_spoofed(src, from)
+            || embedding.is_spoofed(dst, to) && !is_translated(port, embedding, dst)
     }
 
     /// Sends `frame`, or the packet in it, to the other end; `None` if it
@@ -308,26 +393,34 @@ impl Tunnel {
         let remote = settings.ends.remote;
         let inner = Inner::read(packet.front())?;
         let protocol = inner.protocol();
-        if inner.v6 || !settings.takes(protocol) {
+        if !settings.takes(protocol) {
             return None;
         }
         let outer = settings.wrapping.outer(Some(&inner));
         let find = || {
             let remote = match remote {
-                remote if remote.is_unspecified() => self.next(port, inner.dst)?,
+                remote if remote.is_unspecified() => self.next(port, &settings, inner.dst)?,
                 remote => remote,
             };
             let flow = settings.flow(remote, outer.class, protocol);
             Some((remote, Way::find(&self.net, flow).ok()?))
         };
-        // Linux says nothing to who sends if there is no way.
-        let (remote, way) = find()?;
+        let Some((remote, way)) = find() else {
+            // Linux says nothing in the other case.
+            if self.flavor == Flavor::Sit && inner.v6 {
+                outer::refuse(port, packet, Error::Host);
+            }
+            return None;
+        };
         if way.leads_to(&self.net, port) {
             return None;
         }
         let own = port.link()?.mtu;
         let len = ip::packet_size(&packet);
-        let fit = tunnel::fits_v4(&outer, &inner, len, way.mtu(), ipv4::HEADER, own);
+        let fit = match self.flavor {
+            Flavor::Sit if inner.v6 => tunnel::fits_sit(&outer, len, way.mtu(), ipv4::HEADER),
+            _ => tunnel::fits_v4(&outer, &inner, len, way.mtu(), ipv4::HEADER, own),
+        };
         let dont_fragment = match fit {
             Fit::Goes { dont_fragment } => dont_fragment,
             Fit::TooBig(mtu) => {
@@ -407,7 +500,7 @@ impl Tunnel {
     }
 
     /// What is in `datagram`, as it goes on; `None` if it is not to.
-    fn take_out(&self, datagram: &Datagram) -> Option<Frame> {
+    fn take_out(&self, port: &Port, settings: &Settings, datagram: &Datagram) -> Option<Frame> {
         let at = datagram.upper;
         let mut payload = datagram.packet.tail(at.min(datagram.packet.len()));
         payload.truncate(datagram.end.checked_sub(at)?);
@@ -417,16 +510,36 @@ impl Tunnel {
         if packet.front().len() < front {
             packet.front_mut(front);
         }
-        Inner::read(packet.front()).filter(|inner| !inner.v6)?;
+        let v6 = datagram.protocol == protocol::IPV6;
+        let inner = Inner::read(packet.front()).filter(|inner| inner.v6 == v6)?;
+        if self.is_spoofed(port, settings, &inner, datagram) {
+            return None;
+        }
         if datagram.tos & 3 != 0 {
-            let front = packet.front_mut(ipv4::HEADER);
+            let front = packet.front_mut(match v6 {
+                true => ipv6::HEADER,
+                false => ipv4::HEADER,
+            });
             if !tunnel::leave_class(datagram.tos, front) {
                 return None;
             }
         }
-        let header = Header::new(Mac::ZERO, Mac::ZERO, ethertype::IPV4);
-        Some(Frame::new(header, packet))
+        let kind = if v6 { ethertype::IPV6 } else { ethertype::IPV4 };
+        Some(Frame::new(Header::new(Mac::ZERO, Mac::ZERO, kind), packet))
     }
+}
+
+/// Whether the interface of `port` has an address behind the same end as
+/// `address`.
+fn is_translated(port: &Port, embedding: &Embedding, address: Ipv6Addr) -> bool {
+    let Some(place) = port.place() else {
+        return false;
+    };
+    let config = place.net.config();
+    let own = config
+        .addresses_of(place.index)
+        .any(|own| matches!(own.addr, IpAddr::V6(own) if embedding.is_same_site(own, address)));
+    own
 }
 
 impl Device for Tunnel {
@@ -467,7 +580,7 @@ pub fn receive(port: &Arc<Port>, datagram: &Datagram, meta: &Meta) {
     if !settings.takes(datagram.protocol) {
         return;
     }
-    let frame = tunnel.take_out(datagram);
+    let frame = tunnel.take_out(port, &settings, datagram);
     let Some(mut frame) = frame else {
         return port.count(Count::ReceiveError);
     };
@@ -492,7 +605,12 @@ pub fn port(net: &Net, flavor: Flavor, settings: Settings) -> Arc<Port> {
         losses: IrqSpinLock::default(),
     });
     tunnel.settings.lock().publish(settings);
-    let port = Port::new(Kind::Bare, MAX_MTU - ipv4::HEADER, Some(tunnel.clone()));
+    let most = match flavor {
+        Flavor::Sit => MAX_MTU_V6,
+        Flavor::Ipip => MAX_MTU,
+    };
+    let max_mtu = most - ipv4::HEADER;
+    let port = Port::new(Kind::Bare, max_mtu, Some(tunnel.clone()));
     port.set_carrier(true);
     let port = Arc::new(port);
     tunnel.own.call_once(|| Arc::downgrade(&port));

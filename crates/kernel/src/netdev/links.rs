@@ -102,7 +102,7 @@ fn attach(
     wanted: &Wanted,
     origin: Option<Origin>,
 ) -> Result<Arc<Interface>, Errno> {
-    if !(MIN_MTU..=port.max_mtu).contains(&wanted.mtu) {
+    if !(port.min_mtu()..=port.max_mtu).contains(&wanted.mtu) {
         return Err(Errno::EINVAL);
     }
     net.change_from(origin, |draft| {

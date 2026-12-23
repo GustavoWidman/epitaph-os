@@ -137,6 +137,7 @@ const BUILTINS: &[&str] = &[
     "sch_tbf",
     "scsi_mod",
     "sd_mod",
+    "sit",
     "sr_mod",
     "tcp_diag",
     "tun",

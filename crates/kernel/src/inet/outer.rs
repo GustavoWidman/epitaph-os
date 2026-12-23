@@ -99,6 +99,20 @@ pub fn refuse(port: &Port, packet: Packet, error: Error) {
     out.flush();
 }
 
+/// Tells the sender of a packet that went out by the interface of `port`, of
+/// which `quote` is what came back, that `error` befell it on the way to the
+/// other end, in the name of `from` if there is one. Whether enough did for
+/// that.
+pub fn relay(port: &Port, quote: &[u8], error: Error, from: Option<IpAddr>) -> bool {
+    let (Some(place), Some(datagram)) = (port.place(), ip::quoted(quote)) else {
+        return false;
+    };
+    let mut out = Queue::new(&place.net);
+    icmp::relay(&datagram, error, place.index, from, &mut out);
+    out.flush();
+    true
+}
+
 const SHARDS: usize = 64;
 
 type Shard = IrqSpinLock<Table<Arc<Port>>>;
@@ -188,7 +202,8 @@ impl Tunnels {
 /// The sorts of tunnels that a packet of `protocol` may belong to.
 fn sorts(v6: bool, protocol: u8) -> &'static [Sort] {
     match protocol {
-        protocol::IPIP if !v6 => &[Sort::Ipip],
+        protocol::IPIP if !v6 => &[Sort::Ipip, Sort::Sit],
+        protocol::IPV6 if !v6 => &[Sort::Sit],
         _ => &[],
     }
 }
@@ -227,11 +242,20 @@ pub fn input(datagram: &Datagram, index: u32, meta: &Meta, out: &Queue) -> bool 
     true
 }
 
-/// The tunnel that sent the outer packet of `quoted`. An error that came by
-/// interface `index` says that it did not get there.
-fn sender_of(net: &Net, quoted: &Quoted, index: u32) -> Option<Arc<Port>> {
+/// What an outer packet has behind its header of IP.
+pub struct Inside {
+    pub protocol: u8,
+    /// Where that begins in what came back of the packet.
+    pub at: usize,
+}
+
+/// The tunnel that sent the outer packet of `quoted`, and what is in it. An
+/// error that came by interface `index` says that it did not get there.
+fn sender_of(net: &Net, quoted: &Quoted, index: u32) -> Option<(Arc<Port>, Inside)> {
     net.inet.tunnels.shards.get()?;
-    find(net, (quoted.dst, quoted.src), quoted.protocol, index)
+    let (protocol, at) = (quoted.protocol, quoted.upper_at());
+    let port = find(net, (quoted.dst, quoted.src), protocol, index)?;
+    Some((port, Inside { protocol, at }))
 }
 
 /// Whether a tunnel sent the outer packet of `quoted`, which came back by
@@ -243,10 +267,10 @@ pub fn sent(net: &Net, quoted: &Quoted, index: u32) -> bool {
 /// Has the tunnel that sent the outer packet of `quoted` hear `report`.
 pub fn returned(net: &Net, quoted: &Quoted, report: &Report) {
     let sender = sender_of(net, quoted, report.arrival.index);
-    let Some(port) = sender else {
+    let Some((port, inside)) = sender else {
         return;
     };
     if let What::Tunnel(tunnel) = port.what() {
-        tunnel.returned(report);
+        tunnel.returned(&inside, report);
     }
 }
