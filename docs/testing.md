@@ -710,7 +710,7 @@ The IPv6 interface tests use private network namespaces. `user::ipv6_anycast` ch
 
 `user::epoll_model` writes and reads pipes, changes their interests and waits for a few events at a time. It checks the bytes and the order of the ready list against a model over ten sequences, prints the seed on the console and takes it again from `EPOLL_SEED` at build time.
 
-`user::sendfile_ends` compares what `sendfile` returns with what comes, on one machine and over such a pair, when the socket is full, the reader slow or gone, the file cut or grown, and the sender interrupted or killed.
+`user::sendfile_packets` sends a file over a pair of `veth` interfaces and wants at least 32 KiB in each packet on average, also after a header that `TCP_CORK` holds back. `user::sendfile_ends` compares what `sendfile` returns with what comes, on one machine and over such a pair, when the socket is full, the reader slow or gone, the file cut or grown, and the sender interrupted or killed.
 
 `user::local_streams` checks what both ends of a connection on one machine see of each other: sizes and order, full buffers, a slow reader, half-closed and reset connections, edge-triggered events and counters. `user::local_streams_watched` does so while rules, packet sockets, filters and changes of the addresses come and go, which makes such a connection go by segments and back.
 
