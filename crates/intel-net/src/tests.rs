@@ -315,6 +315,8 @@ fn ordered_bringup_and_shutdown() {
         m.configure(&io, mac, 1, &[0; 10]);
         m.queue(&io, 0, 4096, 8192).unwrap();
         m.start(&io, false);
+        m.set_address(&io, [2, 0xde, 0xad, 0xbe, 0xef, 1]);
+        assert_eq!(m.address(&io), Ok([2, 0xde, 0xad, 0xbe, 0xef, 1]));
         let link = m.link(UP | FULL | GIGABIT);
         m.update_link(&io, link).unwrap();
         assert_ne!(io.read(FCRTH), 0);

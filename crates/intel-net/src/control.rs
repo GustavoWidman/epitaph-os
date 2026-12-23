@@ -233,13 +233,21 @@ impl Model {
         self.owned(io, true, || eeprom(io))
     }
 
-    /// Set address filters, checksum reporting and RSS before enabling queues.
-    pub fn configure(&self, io: &impl Io, mac: [u8; 6], queues: usize, key: &[u32; 10]) {
+    /// Receive the frames to `mac` in the first address filter, whether or
+    /// not the queues run. Some bridges merge writes that are not flushed.
+    pub fn set_address(&self, io: &impl Io, mac: [u8; 6]) {
         io.write(RAL, u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]));
+        io.flush();
         io.write(
             RAH,
             ADDRESS_VALID | u32::from(u16::from_le_bytes([mac[4], mac[5]])),
         );
+        io.flush();
+    }
+
+    /// Set address filters, checksum reporting and RSS before enabling queues.
+    pub fn configure(&self, io: &impl Io, mac: [u8; 6], queues: usize, key: &[u32; 10]) {
+        self.set_address(io, mac);
         io.write(RXCSUM, CHECKSUM);
         if self.advanced() {
             if self.layout == Layout::MultiGig && io.read(MANC) & RECEIVE_TCO != 0 {
