@@ -5,6 +5,7 @@ use crate::{
     access,
     arena::{Arena, CAPACITY},
     mappings::{self, page, Fetch, Images, Maps, LENT},
+    process::World,
     Thread,
 };
 use crate::{
@@ -600,7 +601,7 @@ pub fn exit_thread() {
         guard.as_ref().unwrap().threads.exit(Thread::current())
     };
     if last {
-        flush();
+        flush(true);
     }
 }
 
@@ -609,13 +610,33 @@ pub fn cancel_exit() {
     crate::thread::Pool::cancel_exit(Thread::current());
 }
 
-pub fn flush() {
+/// Saves the new translations before the process ends or tries to become
+/// another program. A sibling could close the descriptors in use here, or
+/// find the number of one under its own next file. The end of a process gets
+/// a table of its own for that. After an execve that fails the program goes
+/// on, so then nothing is saved while there is a sibling. That includes the
+/// child of a vfork, whose parent saves what the two have in common.
+pub fn flush(ends: bool) {
     let _generator = GENERATE.lock();
     let mut guard = CACHE.lock();
     let cache = guard.as_mut().unwrap();
-    if let Some(archive) = &mut cache.archive {
-        archive.flush(cache.log);
+    let Some(archive) = &mut cache.archive else {
+        return;
+    };
+    if !cache.threads.alone() && !(ends && system::separate_descriptors()) {
+        return;
     }
+    archive.flush(cache.log);
+}
+
+/// Makes a call after which the translator would open files as someone else,
+/// or other files under the same names. It neither reads nor writes any from
+/// then on. No other thread saves something in the middle of the call.
+pub fn depart(call: impl FnOnce() -> epitaph::Result<u64>) -> epitaph::Result<u64> {
+    let mut guard = CACHE.lock();
+    let result = call()?;
+    guard.as_mut().unwrap().depart();
+    Ok(result)
 }
 
 pub fn divide(pc: u64) {
@@ -758,12 +779,15 @@ pub fn recover(host: u64, info: &Siginfo, context: &mut crate::recover::Ucontext
 }
 /// Fork copies both the cache and the allocator. All runtime allocations
 /// while a guest runs happen under this lock, so both copies are idle.
-pub fn fork(call: impl FnOnce() -> epitaph::Result<u64>) -> epitaph::Result<u64> {
+pub fn fork(world: World, call: impl FnOnce() -> epitaph::Result<u64>) -> epitaph::Result<u64> {
     let _generator = GENERATE.lock();
     let mut guard = CACHE.lock();
     let result = call()?;
+    let cache = guard.as_mut().unwrap();
+    if world.both || world.child && result == 0 {
+        cache.depart();
+    }
     if result == 0 {
-        let cache = guard.as_mut().unwrap();
         cache.threads.after_fork();
         cache.maps.outputs.clear();
         LENT.store(0, Ordering::Relaxed);
@@ -771,9 +795,12 @@ pub fn fork(call: impl FnOnce() -> epitaph::Result<u64>) -> epitaph::Result<u64>
     Ok(result)
 }
 
-pub fn allocate(state: State, shared: bool) -> epitaph::Result<*mut Thread> {
+pub fn allocate(state: State, shared: bool, world: World) -> epitaph::Result<*mut Thread> {
     let mut guard = CACHE.lock();
     let cache = guard.as_mut().unwrap();
+    if world.both {
+        cache.depart();
+    }
     if shared {
         cache.share();
     }
@@ -790,6 +817,12 @@ pub fn share() {
 }
 
 impl Cache {
+    fn depart(&mut self) {
+        if let Some(archive) = &mut self.archive {
+            archive.close();
+        }
+    }
+
     fn share(&mut self) {
         if self.features.private_memory {
             // No second observer exists yet. There can be no outstanding

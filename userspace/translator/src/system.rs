@@ -1,5 +1,5 @@
 //! Calls made on the translator's own behalf.
-use abi::{Personality, Sysno};
+use abi::{CloneFlags, Personality, Sysno};
 use core::fmt::{self, Write};
 use epitaph::{call, Result};
 
@@ -19,6 +19,14 @@ pub fn map(size: usize, protection: u64) -> Result<usize> {
     let args = [0, size as u64, protection, PRIVATE_ANONYMOUS, u64::MAX, 0];
     // SAFETY: a fresh mapping cannot replace any existing allocation.
     unsafe { call(number(Sysno::mmap), args) }.map(|v| v as usize)
+}
+
+/// Gives this thread a table of descriptors of its own, with those that it
+/// has.
+pub fn separate_descriptors() -> bool {
+    let args = [CloneFlags::CLONE_FILES.0, 0, 0, 0, 0, 0];
+    // SAFETY: the call takes no memory.
+    unsafe { call(number(Sysno::unshare), args) }.is_ok()
 }
 
 pub const fn number(op: Sysno) -> u64 {

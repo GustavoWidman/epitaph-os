@@ -323,13 +323,16 @@ not authenticate the writer. The runtime enforces the following trust policy:
   rejecting a symlink in any path component. It must be a directory owned by the
   effective UID with no group or other write bits (`mode & 0o022 == 0`);
   otherwise the cache stays off.
-- No descriptor is kept while the guest runs, except during the flush itself,
-  when other threads of an exiting or exec-ing process may still be running (a
-  sibling could close or `dup2` over that descriptor before `renameat`, though
-  the same user can already write to the directory). After loading the
-  snapshot, the runtime records `st_dev` and `st_ino` and closes both
-  descriptors. At flush time, it reopens the directory with the same `openat2`
-  and `fstat` checks and publishes only if `st_dev` and `st_ino` still match.
+- No descriptor is kept while the guest runs. Another thread could close it, or
+  get its number for a file of its own that the translations would then go into.
+  At the end of a process with other threads the flush takes a descriptor table
+  of its own first, with `unshare(CLONE_FILES)`. Before an `execve`, which can
+  fail and leave the program running, a process with other threads saves
+  nothing, and neither does the child of a `vfork`, whose parent has the same
+  translations. After loading the snapshot, the runtime records `st_dev` and
+  `st_ino` and closes both descriptors. At flush time, it reopens the directory
+  with the same `openat2` and `fstat` checks and publishes only if `st_dev` and
+  `st_ino` still match.
 - Every snapshot `openat`, `newfstatat`, `renameat` and `unlinkat` runs strictly
   relative to the opened directory descriptor.
 - After opening the snapshot, `fstat` must report a regular file owned by the
@@ -337,6 +340,13 @@ not authenticate the writer. The runtime enforces the following trust policy:
   comes from `fstat`. Otherwise the snapshot is ignored.
 - At publication, the write is skipped if the effective UID differs from the one
   observed when the directory was opened.
+- Files are neither read nor written for the rest of a process that changes who
+  it is, what it may do or where its paths lead: after a successful call that
+  sets a user, group, `fsuid` or `fsgid`, after `seccomp`,
+  `landlock_restrict_self`, `chroot`, `pivot_root`, `unshare` and `setns`, in a
+  child with a namespace of its own, and in both processes after a `clone` that
+  shares descriptors or the root without the memory. The kernel would refuse
+  the runtime's own calls in a process with a filter, with `EPERM`.
 
 The [archive](../userspace/translator/src/archive.rs) reads a bounded
 snapshot before guest entry, closes both descriptors and indexes the

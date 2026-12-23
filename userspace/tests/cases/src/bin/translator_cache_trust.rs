@@ -344,6 +344,9 @@ fn trust_and_lifecycle() {
     );
     assert!(!Path::new(&snapshot).exists());
 
+    departures(&threads);
+    shared_descriptors(&threads);
+
     // Thread exits do not publish; exit_group and last-thread plain exit each
     // publish exactly once.
     for (label, args) in [
@@ -457,6 +460,43 @@ fn trust_and_lifecycle() {
         Path::new(&snapshot).exists(),
         "cancel_exit: missing snapshot"
     );
+}
+
+/// A program that became someone else, or whose paths lead elsewhere, writes
+/// nothing at its end. A filter would refuse it too, and does not end the
+/// program for it.
+fn departures(threads: &str) {
+    for how in ["u", "g", "e", "c", "n", "s"] {
+        make_cache_dir(DIR, 0o700);
+        let mut command = Command::new(threads);
+        command.args(["w", how]).env(CACHE, DIR).env(LOG, "1");
+        let output = command.output().unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{how}: {} {log}", output.status);
+        // The kernel refuses the log line as well once there is a filter.
+        if how != "s" {
+            assert!(log.contains("dirty=true"), "{how}: {log:?}");
+        }
+        assert_eq!(fs::read_dir(DIR).unwrap().count(), 0, "{how}");
+    }
+}
+
+/// A thread that closes descriptors it did not open, and opens files under
+/// their numbers, neither gets the translations into its own file nor keeps
+/// them out of theirs.
+fn shared_descriptors(threads: &str) {
+    const VICTIM: &str = "/tmp/translations-victim";
+    for round in 0..16 {
+        make_cache_dir(DIR, 0o700);
+        fs::write(VICTIM, b"").unwrap();
+        let mut command = Command::new(threads);
+        command.args(["t", VICTIM]).env(CACHE, DIR);
+        let status = command.status().unwrap();
+        assert!(status.success(), "round {round}: {status}");
+        assert_eq!(fs::metadata(VICTIM).unwrap().len(), 0, "round {round}");
+        assert_eq!(fs::read_dir(DIR).unwrap().count(), 1, "round {round}");
+    }
+    fs::remove_file(VICTIM).unwrap();
 }
 
 fn main() {

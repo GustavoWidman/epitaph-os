@@ -194,6 +194,14 @@ impl Pool {
             }
         }
     }
+    /// Whether no other thread shares the memory, and so perhaps the
+    /// descriptors.
+    pub fn alone(&self) -> bool {
+        self.blocks.iter().all(|&address| {
+            let ptr = address as *mut Thread;
+            ptr == Thread::current() || Thread::gone(ptr)
+        })
+    }
     pub fn exit(&self, current: *mut Thread) -> bool {
         // SAFETY: current stays mapped in the pool until GONE.
         unsafe { (*current).exiting.store(true, Ordering::Release) };
