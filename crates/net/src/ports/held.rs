@@ -26,13 +26,11 @@ pub struct Hold {
 }
 
 impl Hold {
-    /// Whether it takes traffic to `dst`, and how closely: 2 for its own
-    /// address, 1 for a wildcard.
-    fn takes(&self, dst: IpAddr) -> Option<u32> {
+    fn takes(&self, dst: IpAddr) -> bool {
         match self.addr {
-            IpAddr::V4(v4) if v4.is_unspecified() => dst.is_ipv4().then_some(1),
-            IpAddr::V6(v6) if v6.is_unspecified() => (dst.is_ipv6() || !self.v6only).then_some(1),
-            addr => (addr == dst).then_some(2),
+            IpAddr::V4(v4) if v4.is_unspecified() => dst.is_ipv4(),
+            IpAddr::V6(v6) if v6.is_unspecified() => dst.is_ipv6() || !self.v6only,
+            addr => addr == dst,
         }
     }
 
@@ -51,6 +49,17 @@ impl Hold {
     fn meets(&self, held: &Hold) -> bool {
         let apart = self.device != 0 && held.device != 0 && self.device != held.device;
         !apart && self.overlaps(held)
+    }
+
+    /// Whether both are of one `SO_REUSEPORT` group, whose sockets take turns.
+    fn is_grouped_with(&self, other: &Hold) -> bool {
+        let reuseaddr = self.reuseaddr;
+        self.reuseport
+            && *self
+                == Hold {
+                    reuseaddr,
+                    ..*other
+                }
     }
 
     /// Whether `self`, being bound, may not share the port with `held`, as
@@ -73,6 +82,34 @@ pub struct Holder<S> {
     /// The peer of a connected socket.
     pub remote: Option<SocketAddr>,
     pub socket: S,
+}
+
+/// How closely a socket fits what it can take, in the order in which that
+/// counts.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Rank {
+    /// It has the address itself or is connected.
+    is_close: bool,
+    is_connected: bool,
+    has_device: bool,
+    /// An IPv6 one can take IPv4 traffic too.
+    is_v4: bool,
+}
+
+impl<S> Holder<S> {
+    /// None if it does not take traffic from `src` to `dst` by `index`.
+    fn rank(&self, dst: IpAddr, src: SocketAddr, index: Option<u32>) -> Option<Rank> {
+        let hold = &self.hold;
+        let is_its_peer = self.remote.is_none_or(|remote| remote == src);
+        let is_elsewhere = hold.device != 0 && index.is_some_and(|index| index != hold.device);
+        let is_connected = self.remote.is_some();
+        (is_its_peer && !is_elsewhere && hold.takes(dst)).then_some(Rank {
+            is_close: is_connected || !hold.addr.is_unspecified(),
+            is_connected,
+            has_device: hold.device != 0,
+            is_v4: !hold.v6,
+        })
+    }
 }
 
 /// Connections by their holds. Mostly all on a port have the same.
@@ -225,14 +262,22 @@ impl<S> Holders<S> {
             });
         if is_taken {
             self.sockets[place].hold.listening = false;
+        } else if new.listening && !old.listening {
+            // Among listeners it counts who came to listen last.
+            self.sockets[place..].rotate_left(1);
         }
         !is_taken
     }
 
-    /// The socket that takes traffic from `src` to `dst` best, of those that are
+    /// The socket that takes traffic from `src` to `dst`, of those that are
     /// `eligible`. Traffic that came in by the interface `index` goes past the
-    /// sockets bound to another. Of equal ones the last that came gets it, as on
-    /// Linux, but `SO_REUSEPORT` ones take turns by `turn`.
+    /// sockets bound to another.
+    ///
+    /// As on Linux a socket with the address itself or a connected one goes
+    /// before those bound to a wildcard. Among either, the [closest](Rank) gets
+    /// it, and of equal ones the last that came. But the first that shares by
+    /// `SO_REUSEPORT` gets it for its group, whose sockets take turns by `turn`,
+    /// unless one of them is connected.
     pub fn find(
         &self,
         dst: IpAddr,
@@ -241,55 +286,55 @@ impl<S> Holders<S> {
         turn: impl FnOnce() -> u64,
         eligible: impl Fn(&Hold) -> bool,
     ) -> Option<&S> {
-        let score = |holder: &Holder<S>| -> Option<u32> {
-            let hold = &holder.hold;
-            if !eligible(hold) {
-                return None;
+        // The last that came is the first, but IPv6 ones that share by
+        // `SO_REUSEPORT` are behind all others in the order in which they came.
+        let is_behind = |holder: &&Holder<S>| holder.hold.v6 && holder.hold.reuseport;
+        let before = self.sockets.iter().rev().filter(|held| !is_behind(held));
+        let behind = self.sockets.iter().filter(is_behind);
+        let mut best: Option<(Rank, &Holder<S>)> = None;
+        // How many of the best one's group take turns, if the group gets it.
+        let mut sharers = 0;
+        for holder in before.chain(behind) {
+            if !eligible(&holder.hold) {
+                continue;
             }
-            let mut score = hold.takes(dst)?;
-            match holder.remote {
-                Some(remote) if remote != src => return None,
-                Some(_) => score += 8,
-                None => {}
-            }
-            match index {
-                _ if hold.device == 0 => {}
-                Some(index) if hold.device != index => return None,
-                _ => score += 4,
-            }
-            Some(score)
-        };
-        let mut best: Option<(u32, &Holder<S>)> = None;
-        let mut group = 0;
-        for holder in self.sockets.iter().rev() {
-            let Some(score) = score(holder) else {
+            let Some(rank) = holder.rank(dst, src, index) else {
                 continue;
             };
-            match best {
-                Some((most, _)) if score < most => {}
-                Some((most, _)) if score == most => group += u64::from(holder.hold.reuseport),
-                _ => {
-                    best = Some((score, holder));
-                    group = u64::from(holder.hold.reuseport);
+            if let Some((most, _)) = best {
+                if rank <= most || sharers > 0 && rank.is_close == most.is_close {
+                    continue;
                 }
             }
+            best = Some((rank, holder));
+            sharers = match holder.remote {
+                None if holder.hold.reuseport => self.sharers(&holder.hold),
+                _ => 0,
+            };
         }
-        let (most, last) = best?;
-        if !last.hold.reuseport || group == 1 {
-            return Some(&last.socket);
+        let (_, holder) = best?;
+        if sharers == 0 {
+            return Some(&holder.socket);
         }
-        let mut sharers = (self.sockets.iter())
-            .filter(|holder| holder.hold.reuseport && score(holder) == Some(most));
-        sharers
-            .nth((turn() % group) as usize)
-            .map(|holder| &holder.socket)
+        let mut group =
+            (self.sockets.iter()).filter(|held| held.hold.is_grouped_with(&holder.hold));
+        let next = group.nth((turn() % sharers) as usize);
+        next.map(|held| &held.socket)
+    }
+
+    /// How many sockets have the port with `hold`, or none if one of them is
+    /// connected.
+    fn sharers(&self, hold: &Hold) -> u64 {
+        let mut group = (self.sockets.iter()).filter(|held| held.hold.is_grouped_with(hold));
+        let count = group.try_fold(0, |count, held| held.remote.is_none().then(|| count + 1));
+        count.unwrap_or(0)
     }
 
     /// All sockets that get what `src` sends to the group or broadcast address
     /// `dst` by the interface `index`.
     pub fn recipients(&self, dst: IpAddr, src: SocketAddr, index: u32) -> impl Iterator<Item = &S> {
         let gets = move |holder: &&Holder<S>| {
-            holder.hold.takes(dst).is_some()
+            holder.hold.takes(dst)
                 && (holder.hold.device == 0 || holder.hold.device == index)
                 && holder.remote.is_none_or(|peer| peer == src)
         };
@@ -302,7 +347,11 @@ impl<S> Holders<S> {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeSet, net::Ipv4Addr, vec::Vec};
+    use std::{
+        collections::BTreeSet,
+        net::{Ipv4Addr, Ipv6Addr},
+        vec::Vec,
+    };
 
     use super::*;
 
@@ -434,6 +483,77 @@ mod tests {
         assert_eq!(all.len(), 4);
     }
 
+    /// What goes to an address of either family gets to `wants` of two sockets
+    /// that came in this order.
+    fn choose(sockets: [Hold; 2], dst: IpAddr, wants: u32) {
+        let mut holders = Holders::default();
+        holders.add(holder(sockets[0], 0));
+        holders.add(holder(sockets[1], 1));
+        let got = holders.find(dst, peer(1), Some(7), || 0, |_| true);
+        assert_eq!(got, Some(&wants), "{dst} of {sockets:?}");
+    }
+
+    #[test]
+    fn the_closest_gets_it() {
+        let here6 = IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1]);
+        let any6 = Hold {
+            v6: true,
+            ..hold(IpAddr::V6(Ipv6Addr::UNSPECIFIED))
+        };
+        let on_device = |hold| Hold { device: 7, ..hold };
+        let share = |hold| Hold {
+            reuseport: true,
+            ..hold
+        };
+        // The address goes before the interface, that before the family, and
+        // then the last gets it.
+        for (closer, other) in [
+            (hold(HERE), on_device(hold(ANY))),
+            (on_device(hold(HERE)), hold(HERE)),
+            (on_device(any6), hold(ANY)),
+            (hold(ANY), any6),
+        ] {
+            choose([closer, other], HERE, 0);
+            choose([other, closer], HERE, 1);
+        }
+        choose([any6, any6], here6, 1);
+        choose([any6, hold(ANY)], here6, 0);
+        // Groups go by their order alone: the last IPv4 one, then the first
+        // IPv6 one. But the address goes before that too.
+        for (first, second, wants) in [
+            (on_device(hold(ANY)), hold(ANY), 1),
+            (hold(ANY), on_device(any6), 0),
+            (on_device(any6), hold(ANY), 1),
+            (any6, on_device(any6), 0),
+            (hold(HERE), hold(ANY), 0),
+        ] {
+            choose([share(first), share(second)], HERE, wants);
+        }
+    }
+
+    /// A group with a connected socket goes by how close it is.
+    #[test]
+    fn a_connected_one_in_a_group() {
+        let share = |device| Hold {
+            reuseport: true,
+            device,
+            ..hold(ANY)
+        };
+        let mut holders = Holders::default();
+        for (socket, device) in [(0, 7), (1, 0), (2, 0)] {
+            holders.add(holder(share(device), socket));
+        }
+        let find = |holders: &Holders<u32>, from, turn| {
+            let socket = holders.find(HERE, peer(from), Some(7), || turn, |_| true);
+            socket.copied()
+        };
+        assert_eq!(find(&holders, 1, 0), Some(1));
+        assert_eq!(find(&holders, 1, 1), Some(2));
+        holders.update(|&socket| socket == 2, |held| held.remote = Some(peer(1)));
+        assert_eq!(find(&holders, 1, 0), Some(2));
+        assert_eq!(find(&holders, 2, 0), Some(0));
+    }
+
     #[test]
     fn listeners() {
         let mut holders = Holders::default();
@@ -446,8 +566,26 @@ mod tests {
         let listen = |held: &mut Holder<u32>| held.hold.listening = true;
         assert!(holders.update(|&socket| socket == 1, listen));
         assert!(!holders.update(|&socket| socket == 2, listen));
-        assert!(!holders.sockets()[1].hold.listening);
+        let second = holders.sockets().iter().find(|held| held.socket == 2);
+        assert!(second.is_some_and(|held| !held.hold.listening));
         holders.remove(|&socket| socket == 1);
         assert!(holders.update(|&socket| socket == 2, listen));
+    }
+
+    #[test]
+    fn the_last_to_listen_gets_it() {
+        let share = |device| Hold {
+            reuseport: true,
+            device,
+            ..hold(HERE)
+        };
+        let mut holders = Holders::default();
+        holders.add(holder(share(0), 0));
+        holders.add(holder(share(7), 1));
+        for socket in [1, 0] {
+            assert!(holders.update(|&held| held == socket, |held| held.hold.listening = true));
+        }
+        let got = holders.find(HERE, peer(1), Some(7), || 0, |hold| hold.listening);
+        assert_eq!(got, Some(&0));
     }
 }
