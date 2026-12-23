@@ -10,7 +10,10 @@ use buffer::Bytes;
 use vfs::{FileOps, PollEvents};
 
 use crate::{
-    inet::{filter::Filter, udp::DEFAULT_BUFFER},
+    inet::{
+        buffers::{RECEIVE_BUFFER, SEND_BUFFER},
+        filter::Filter,
+    },
     namespace::Net,
     poll::Head,
     process::signal::Restart,
@@ -95,8 +98,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Settings {
         Settings {
-            send_buffer: DEFAULT_BUFFER,
-            receive_buffer: DEFAULT_BUFFER,
+            send_buffer: SEND_BUFFER.of_new() as usize,
+            receive_buffer: RECEIVE_BUFFER.of_new() as usize,
             receive_timeout: None,
             send_timeout: None,
             pass_cred: false,

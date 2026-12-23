@@ -43,6 +43,7 @@ use vfs::{FileOps, OpenFile, OwnedInode, Path, PollEvents, PollHead};
 
 use crate::{
     fs::nameless::socket_inode,
+    inet::buffers::{RECEIVE_BUFFER, SEND_BUFFER},
     mm::shared_size,
     namespace::{Net, NetNs},
     netdev::{
@@ -63,8 +64,6 @@ use crate::{
     uaccess,
 };
 
-/// Linux's default `SO_SNDBUF` and `SO_RCVBUF`.
-pub const DEFAULT_BUFFER: u32 = 212_992;
 /// What a message costs in a queue besides its bytes.
 const MESSAGE_OVERHEAD: usize = 256;
 
@@ -426,8 +425,8 @@ impl Settings {
 impl Default for Settings {
     fn default() -> Settings {
         Settings {
-            send_buffer: DEFAULT_BUFFER,
-            receive_buffer: DEFAULT_BUFFER,
+            send_buffer: SEND_BUFFER.of_new(),
+            receive_buffer: RECEIVE_BUFFER.of_new(),
             passes: Passes::default(),
             kept: Kept::default(),
             stamps: Stamps::default(),

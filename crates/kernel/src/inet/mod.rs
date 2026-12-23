@@ -21,6 +21,7 @@
 //! by the same queue. On its way it passes the hooks of [`netfilter`], where
 //! rules may stop it or change it.
 
+pub mod buffers;
 pub mod diag;
 pub mod errors;
 pub mod filter;
@@ -67,7 +68,10 @@ use vfs::{FileOps, OpenFile, OwnedInode};
 
 use netfilter::{Crossing, Passage};
 
-use self::stats::Stat;
+use self::{
+    buffers::{RECEIVE_BUFFER, SEND_BUFFER},
+    stats::Stat,
+};
 use crate::{
     cgroup::PacketFilters,
     irq,
@@ -159,7 +163,8 @@ pub struct Common {
     /// `IPV6_V6ONLY`: an IPv6 socket that takes no IPv4 traffic.
     pub v6only: bool,
     pub preferences: net::source::Preferences,
-    /// `SO_SNDBUF` and `SO_RCVBUF`, already doubled as Linux does.
+    /// `SO_SNDBUF` and `SO_RCVBUF`, already doubled as Linux does. TCP has
+    /// none until a program sets it; other sockets get the default when made.
     pub send_buffer: BufferSize,
     pub receive_buffer: BufferSize,
     pub receive_timeout: Option<Duration>,
@@ -520,6 +525,26 @@ impl Common {
         // must opt into other sockets' IPv4 memberships separately.
         options.multicast.all = family == Family::V4;
         options
+    }
+
+    /// The options of a new socket that is not one of TCP.
+    fn with_buffers(family: Family, owner: Owner) -> Self {
+        Self {
+            send_buffer: BufferSize::of(SEND_BUFFER.of_new() as usize),
+            receive_buffer: BufferSize::of(RECEIVE_BUFFER.of_new() as usize),
+            ..Self::new(family, owner)
+        }
+    }
+
+    /// `SO_SNDBUF` of a socket that is not one of TCP.
+    pub fn send_space(&self) -> usize {
+        self.send_buffer.unwrap_or(SEND_BUFFER.of_new() as usize)
+    }
+
+    /// `SO_RCVBUF` of a socket that is not one of TCP.
+    pub fn receive_space(&self) -> usize {
+        self.receive_buffer
+            .unwrap_or(RECEIVE_BUFFER.of_new() as usize)
     }
 
     /// Where a read starts: past the offset for a peek, else at the front.

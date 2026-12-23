@@ -13,13 +13,13 @@ use super::{
     event::open,
     filter,
     inet::{
-        buffer_size, int, read_int, read_timeval, timeval, Sink, Source, RECEIVE_BUFFER,
-        SEND_BUFFER, SO_RCVTIMEO, SO_SNDTIMEO,
+        buffer_size, int, read_int, read_timeval, timeval, Sink, Source, SO_RCVTIMEO, SO_SNDTIMEO,
     },
     net::{low_water, Name, OptionRoom},
     Result,
 };
 use crate::{
+    inet::buffers::{RECEIVE_BUFFER, SEND_BUFFER},
     netdev::{
         netlink::NetlinkSocket,
         packet::{PacketSocket, PACKET_HDRLEN, SOL_PACKET},

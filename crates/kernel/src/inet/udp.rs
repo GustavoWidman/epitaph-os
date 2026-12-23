@@ -46,9 +46,6 @@ use crate::{
     time, uaccess,
 };
 
-/// Linux's `rmem_default` and `wmem_default`, the buffers a datagram
-/// socket has until `SO_RCVBUF` or `SO_SNDBUF` changes them.
-pub const DEFAULT_BUFFER: usize = 212_992;
 /// What a queued datagram costs besides its bytes, so that a flood of
 /// empty datagrams fills the queue too.
 pub(super) const OVERHEAD: usize = 256;
@@ -187,11 +184,6 @@ pub struct RecvFlags {
     pub dont_wait: bool,
 }
 
-/// The buffer a set `SO_RCVBUF` or the default gives.
-fn limit(options: &Common) -> usize {
-    options.receive_buffer.unwrap_or(DEFAULT_BUFFER)
-}
-
 /// A datagram that is being put together. Its first piece settles where it
 /// goes and how, whatever becomes of the socket before the last one.
 struct Outgoing {
@@ -241,7 +233,10 @@ impl State {
             family,
             options: &self.options,
             connected: self.remote.is_some(),
-            room: limit(&self.options).saturating_sub(self.inbox.held()),
+            room: self
+                .options
+                .receive_space()
+                .saturating_sub(self.inbox.held()),
         };
         (&mut self.errors, ear)
     }
@@ -305,7 +300,7 @@ impl UdpSocket {
                 local_path: None,
                 ingress: Default::default(),
                 egress: Default::default(),
-                options: Common::new(family, owner),
+                options: Common::with_buffers(family, owner),
                 inbox: Inbox::default(),
                 last: Last::default(),
                 errors: Errors::default(),
@@ -806,7 +801,7 @@ impl UdpSocket {
             if !allow {
                 return;
             }
-            let limit = limit(&state.options);
+            let limit = state.options.receive_space();
             let keep = state
                 .filter
                 .keep_datagram(&self.net, datagram, datagram.upper..end, index);
@@ -941,10 +936,7 @@ impl UdpSocket {
             line,
             options: state.options,
             shutdown: u8::from(state.read_shut) | u8::from(state.write_shut) << 1,
-            buffers: (
-                state.options.receive_buffer.unwrap_or(DEFAULT_BUFFER),
-                state.options.send_buffer.unwrap_or(DEFAULT_BUFFER),
-            ),
+            buffers: (state.options.receive_space(), state.options.send_space()),
             drops: state.drops as u32,
             timer: None,
             info: None,
