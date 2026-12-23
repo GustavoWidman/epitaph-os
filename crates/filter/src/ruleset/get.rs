@@ -1,6 +1,6 @@
 //! Reading a ruleset: single things by name, and dumps of them all.
 
-use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 
 use abi::Errno;
 use net::netlink::{flags as nlm, Header, Message, Writer};
@@ -8,16 +8,89 @@ use net::netlink::{flags as nlm, Header, Message, Writer};
 use super::{
     element,
     write::{self, attribute as a, kind, Where},
-    Chain, Ruleset, Table, NAME,
+    Chain, Handle, Name, Places, Ruleset, Table, NAME,
 };
 use crate::{
     lock,
-    set::{Element, Elements, Set, Shape},
-    wire::{blame, Answer, Asker, Attrs, Generic, Item, Put, Refused, Result},
+    set::{self, Element, Elements, Set, Shape},
+    wire::{blame, Asker, Attrs, Generic, Put, Refused, Result},
 };
 
 /// The most that the elements of one message take, about.
 const MOST_ELEMENTS: usize = 3000;
+
+type Answer = crate::wire::Answer<Ruleset>;
+
+/// How far a dump got: the handles of the table and of the thing in it that
+/// come next, and how much of that thing it had. The ruleset is another one
+/// after a batch, so that a dump which nobody reads holds no old one.
+#[derive(Default)]
+struct Place {
+    table: u64,
+    thing: u64,
+    within: usize,
+}
+
+impl Place {
+    /// Goes on through the tables of a family, or of all for zero. This ends
+    /// before the first that `visit` is false for, and is true after the
+    /// last.
+    fn tables(
+        &mut self,
+        ruleset: &Ruleset,
+        family: u8,
+        mut visit: impl FnMut(&mut Place, &Table) -> bool,
+    ) -> bool {
+        for (_, table) in ruleset.tables.since(self.table) {
+            if table.handle != self.table {
+                *self = Place::at(table.handle);
+            }
+            let is_wanted = family == 0 || table.family == family;
+            if is_wanted && !visit(self, table) {
+                return false;
+            }
+            *self = Place::at(table.handle + 1);
+        }
+        true
+    }
+
+    fn at(table: u64) -> Place {
+        Place {
+            table,
+            ..Place::default()
+        }
+    }
+
+    /// Goes on through the things of a table in the same way. `visit` has how
+    /// much of the thing there was before.
+    fn things<T: Handle>(
+        &mut self,
+        things: &Places<T>,
+        mut visit: impl FnMut(&T, &mut usize) -> bool,
+    ) -> bool {
+        let mut rest = things.since(self.thing);
+        rest.all(|(_, thing)| self.thing(&**thing, &mut visit))
+    }
+
+    /// Goes on in one of them.
+    fn thing<T: Handle>(
+        &mut self,
+        thing: &T,
+        mut visit: impl FnMut(&T, &mut usize) -> bool,
+    ) -> bool {
+        let handle = thing.handle();
+        if handle != self.thing {
+            self.thing = handle;
+            self.within = 0;
+        }
+        if !visit(thing, &mut self.within) {
+            return false;
+        }
+        self.thing = handle + 1;
+        self.within = 0;
+        true
+    }
+}
 
 /// Answers a message that asks for something of `ruleset`.
 pub fn request(ruleset: &Ruleset, asker: &Asker, message: &Message) -> Result<Answer> {
@@ -45,7 +118,7 @@ pub fn request(ruleset: &Ruleset, asker: &Asker, message: &Message) -> Result<An
             get.elements(what == kind::GET_ELEMENT_RESET)
         }
         kind::GET_OBJECT | kind::GET_OBJECT_RESET => get.objects(what == kind::GET_OBJECT_RESET),
-        kind::GET_FLOWTABLE if get.dump => Ok(get.list(kind::NEW_FLOWTABLE, 0, Vec::new())),
+        kind::GET_FLOWTABLE if get.dump => Ok(get.list(kind::NEW_FLOWTABLE, 0, |_, _, _| Ok(true))),
         kind::GET_FLOWTABLE => Err(Errno::ENOENT.into()),
         _ => Err(Errno::EINVAL.into()),
     }
@@ -78,12 +151,29 @@ struct Get<'a> {
 }
 
 impl Get<'_> {
-    fn list(&self, kind: u8, flags: u16, items: Vec<Item>) -> Answer {
+    /// A dump. If the ruleset changed since the last part, the messages say
+    /// so, and so does the end, for programs to start over.
+    fn list(
+        &self,
+        kind: u8,
+        flags: u16,
+        mut fill: impl FnMut(&Ruleset, &mut Writer, Header) -> core::result::Result<bool, Errno>
+            + Send
+            + 'static,
+    ) -> Answer {
         let header = Header {
             flags: nlm::MULTI | flags,
             ..write::header(self.header, kind)
         };
-        Answer::Dump(header, items)
+        let mut last = None;
+        let fill = move |ruleset: &Ruleset, writer: &mut Writer, header: Header| {
+            let before = last.replace(ruleset.generation);
+            if before.is_some_and(|before| before != ruleset.generation) {
+                writer.mark(nlm::DUMP_INTR);
+            }
+            fill(ruleset, writer, header)
+        };
+        Answer::Dump(header, Box::new(fill))
     }
 
     fn one(&self, kind: u8, write: impl FnOnce(&mut Writer, Header)) -> Answer {
@@ -102,9 +192,10 @@ impl Get<'_> {
         }
     }
 
-    fn all_tables(&self) -> impl Iterator<Item = Arc<Table>> {
-        let all = self.ruleset.tables(self.family);
-        all.into_iter().map(|(_, table)| table)
+    /// The name in attribute `kind`, if there is one, for a dump of what
+    /// has it.
+    fn only(&self, kind: u16) -> Result<Option<Name>> {
+        Ok(self.attrs.string(kind, NAME)?.map(Name::from))
     }
 
     fn tables(&self) -> Result<Answer> {
@@ -115,13 +206,14 @@ impl Get<'_> {
                 write::table(writer, header, body, &table);
             }));
         }
-        let items = self.all_tables().map(|table| {
-            let body = write::body(self.ruleset, table.family);
-            Box::new(move |writer: &mut Writer, header: Header| {
-                write::table(writer, header, body, &table)
-            }) as Item
-        });
-        Ok(self.list(kind::NEW_TABLE, 0, items.collect()))
+        let (family, mut place) = (self.family, Place::default());
+        let fill = move |ruleset: &Ruleset, writer: &mut Writer, header: Header| {
+            Ok(place.tables(ruleset, family, |_, table| {
+                let body = write::body(ruleset, table.family);
+                write::table(writer, header, body, table)
+            }))
+        };
+        Ok(self.list(kind::NEW_TABLE, 0, fill))
     }
 
     fn chains(&self) -> Result<Answer> {
@@ -133,17 +225,16 @@ impl Get<'_> {
                 write::chain(writer, header, body, &table, &chain);
             }));
         }
-        let mut items = Vec::new();
-        for table in self.all_tables() {
-            let body = write::body(self.ruleset, table.family);
-            for (_, chain) in table.chains() {
-                let table = table.clone();
-                items.push(Box::new(move |writer: &mut Writer, header: Header| {
-                    write::chain(writer, header, body, &table, &chain)
-                }) as Item);
-            }
-        }
-        Ok(self.list(kind::NEW_CHAIN, 0, items))
+        let (family, mut place) = (self.family, Place::default());
+        let fill = move |ruleset: &Ruleset, writer: &mut Writer, header: Header| {
+            Ok(place.tables(ruleset, family, |place, table| {
+                let body = write::body(ruleset, table.family);
+                place.things(&table.chains, |chain, _| {
+                    write::chain(writer, header, body, table, chain)
+                })
+            }))
+        };
+        Ok(self.list(kind::NEW_CHAIN, 0, fill))
     }
 
     fn chain(&self, table: &Table, kind: u16) -> Result<Arc<Chain>> {
@@ -176,33 +267,38 @@ impl Get<'_> {
                 write::rule(writer, header, body, &place, &chain.rules[at]);
             }));
         }
-        let only_table = self.attrs.string(TABLE, NAME)?;
-        let only_chain = self.attrs.string(CHAIN, NAME)?;
-        let mut items = Vec::new();
-        for table in self.all_tables() {
-            if only_table.is_some_and(|name| *name != *table.name) {
-                continue;
-            }
-            let body = write::body(self.ruleset, table.family);
-            for (_, chain) in table.chains() {
-                if only_chain.is_some_and(|name| *name != *chain.name) {
-                    continue;
+        let (only_table, only_chain) = (self.only(TABLE)?, self.only(CHAIN)?);
+        let (family, mut place) = (self.family, Place::default());
+        let fill = move |ruleset: &Ruleset, writer: &mut Writer, header: Header| {
+            Ok(place.tables(ruleset, family, |place, table| {
+                if only_table.as_ref().is_some_and(|name| *name != table.name) {
+                    return true;
                 }
-                for at in 0..chain.rules.len() {
-                    let (table, chain) = (table.clone(), chain.clone());
-                    items.push(Box::new(move |writer: &mut Writer, header: Header| {
+                let body = write::body(ruleset, table.family);
+                let rules = |chain: &Chain, next: &mut usize| {
+                    while let Some(rule) = chain.rules.get(*next) {
                         let place = Where {
-                            table: &table,
-                            chain: &chain,
-                            after: at.checked_sub(1).map(|before| chain.rules[before].handle),
+                            table,
+                            chain,
+                            after: next.checked_sub(1).map(|before| chain.rules[before].handle),
                             reset,
                         };
-                        write::rule(writer, header, body, &place, &chain.rules[at])
-                    }) as Item);
-                }
-            }
-        }
-        Ok(self.list(kind::NEW_RULE, nlm::APPEND, items))
+                        if !write::rule(writer, header, body, &place, rule) {
+                            return false;
+                        }
+                        *next += 1;
+                    }
+                    true
+                };
+                let Some(name) = &only_chain else {
+                    return place.things(&table.chains, rules);
+                };
+                let chain = table.chain_names.get(name);
+                let chain = chain.and_then(|&at| table.chain(at));
+                chain.is_none_or(|chain| place.thing(&**chain, rules))
+            }))
+        };
+        Ok(self.list(kind::NEW_RULE, nlm::APPEND, fill))
     }
 
     fn sets(&self) -> Result<Answer> {
@@ -219,20 +315,19 @@ impl Get<'_> {
             true => Some(self.table(TABLE)?.handle),
             false => None,
         };
-        let mut items = Vec::new();
-        for table in self.all_tables() {
-            if only.is_some_and(|handle| handle != table.handle) {
-                continue;
-            }
-            let body = write::body(self.ruleset, table.family);
-            for (_, set) in table.sets() {
-                let table = table.clone();
-                items.push(Box::new(move |writer: &mut Writer, header: Header| {
-                    write::set(writer, header, body, &table, &set)
-                }) as Item);
-            }
-        }
-        Ok(self.list(kind::NEW_SET, 0, items))
+        let (family, mut place) = (self.family, Place::default());
+        let fill = move |ruleset: &Ruleset, writer: &mut Writer, header: Header| {
+            Ok(place.tables(ruleset, family, |place, table| {
+                if only.is_some_and(|handle| handle != table.handle) {
+                    return true;
+                }
+                let body = write::body(ruleset, table.family);
+                place.things(&table.sets, |set, _| {
+                    write::set(writer, header, body, table, set)
+                })
+            }))
+        };
+        Ok(self.list(kind::NEW_SET, 0, fill))
     }
 
     fn set(&self, table: &Table, kind: u16) -> Result<Arc<Set>> {
@@ -263,36 +358,33 @@ impl Get<'_> {
                 write::elements(writer, header, body, &table, &set, &found, reset);
             }));
         }
-        let now = lock::now();
-        let all = set.list();
-        let size = |element: &Element| {
-            let keys = 64 + element.key.len() * 2 + set.data_length;
-            keys + element.userdata.len() + element.expressions.len() * 96
+        let (table_handle, set_handle) = (table.handle, set.handle);
+        let family = table.family;
+        let (table_name, set_name) = (table.name.clone(), set.name.clone());
+        let mut some = Gathered::default();
+        let fill = move |ruleset: &Ruleset, writer: &mut Writer, header: Header| {
+            let place = ruleset.find_table(family, &table_name);
+            let table = place.and_then(|place| ruleset.table(place));
+            let table = table.filter(|table| table.handle == table_handle);
+            let table = table.ok_or(Errno::ENOENT)?;
+            let place = table.set_names.get(&set_name);
+            let set = place.and_then(|&place| table.set(place));
+            let set = set.filter(|set| set.handle == set_handle);
+            let set = set.ok_or(Errno::ENOENT)?;
+            let body = write::body(ruleset, family);
+            while !some.is_over {
+                some.gather(set);
+                let list = &some.message;
+                if !write::elements(writer, header, body, table, set, list, reset) {
+                    return Ok(false);
+                }
+                // The last one is without elements.
+                some.is_over = some.message.is_empty();
+                some.message.clear();
+            }
+            Ok(true)
         };
-        // The last one is without elements.
-        let mut parts = vec![Vec::new()];
-        let mut room = MOST_ELEMENTS;
-        for element in all.into_iter().filter(|element| !element.is_expired(now)) {
-            let size = size(&element);
-            if size > room && parts.last().is_some_and(|part| !part.is_empty()) {
-                parts.push(Vec::new());
-                room = MOST_ELEMENTS;
-            }
-            room = room.saturating_sub(size);
-            if let Some(part) = parts.last_mut() {
-                part.push(element);
-            }
-        }
-        if parts.last().is_some_and(|part| !part.is_empty()) {
-            parts.push(Vec::new());
-        }
-        let items = parts.into_iter().map(|part| {
-            let (table, set) = (table.clone(), set.clone());
-            Box::new(move |writer: &mut Writer, header: Header| {
-                write::elements(writer, header, body, &table, &set, &part, reset)
-            }) as Item
-        });
-        Ok(self.list(kind::NEW_ELEMENT, 0, items.collect()))
+        Ok(self.list(kind::NEW_ELEMENT, 0, fill))
     }
 
     fn objects(&self, reset: bool) -> Result<Answer> {
@@ -310,25 +402,65 @@ impl Get<'_> {
                 write::object(writer, header, body, &table, object, reset);
             }));
         }
-        let only_table = self.attrs.string(TABLE, super::NAME)?;
+        let only_table = self.only(TABLE)?;
         let only_kind = self.attrs.be32(KIND)?.filter(|&kind| kind != 0);
-        let mut items = Vec::new();
-        for table in self.all_tables() {
-            if only_table.is_some_and(|name| *name != *table.name) {
-                continue;
-            }
-            let body = write::body(self.ruleset, table.family);
-            for (_, object) in table.objects() {
-                if only_kind.is_some_and(|kind| kind != object.kind) {
-                    continue;
+        let (family, mut place) = (self.family, Place::default());
+        let fill = move |ruleset: &Ruleset, writer: &mut Writer, header: Header| {
+            Ok(place.tables(ruleset, family, |place, table| {
+                if only_table.as_ref().is_some_and(|name| *name != table.name) {
+                    return true;
                 }
-                let table = table.clone();
-                items.push(Box::new(move |writer: &mut Writer, header: Header| {
-                    write::object(writer, header, body, &table, &object, reset)
-                }) as Item);
-            }
+                let body = write::body(ruleset, table.family);
+                place.things(&table.objects, |object, _| {
+                    only_kind.is_some_and(|kind| kind != object.kind)
+                        || write::object(writer, header, body, table, object, reset)
+                })
+            }))
+        };
+        Ok(self.list(kind::NEW_OBJECT, nlm::APPEND, fill))
+    }
+}
+
+/// The elements of a set on their way into the messages of a dump.
+#[derive(Default)]
+struct Gathered {
+    place: set::Place,
+    /// Those that no message has yet.
+    next: VecDeque<Arc<Element>>,
+    /// Those of the next message.
+    message: Vec<Arc<Element>>,
+    is_over: bool,
+}
+
+impl Gathered {
+    /// Fills the next message, unless it waits to be written.
+    fn gather(&mut self, set: &Set) {
+        if !self.message.is_empty() {
+            return;
         }
-        Ok(self.list(kind::NEW_OBJECT, nlm::APPEND, items))
+        let now = lock::now();
+        let size = |element: &Element| {
+            let keys = 64 + element.key.len() * 2 + set.data_length;
+            keys + element.userdata.len() + element.expressions.len() * 96
+        };
+        let mut room = MOST_ELEMENTS;
+        loop {
+            if self.next.is_empty() {
+                self.next.extend(set.some(&mut self.place));
+            }
+            let Some(element) = self.next.front() else {
+                return;
+            };
+            if !element.is_expired(now) {
+                let size = size(element);
+                if size > room && !self.message.is_empty() {
+                    return;
+                }
+                room = room.saturating_sub(size);
+                self.message.push(element.clone());
+            }
+            self.next.pop_front();
+        }
     }
 }
 

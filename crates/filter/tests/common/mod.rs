@@ -326,16 +326,21 @@ impl World {
         match ruleset::request(&self.ruleset, &ASKER, &message) {
             Ok(Answer::Done) => Ok(Vec::new()),
             Ok(Answer::Reply(reply)) => Ok(reply),
-            Ok(Answer::Dump(header, items)) => {
-                let mut writer = Writer::new(usize::MAX);
+            Ok(Answer::Dump(header, mut fill)) => {
                 let header = Header {
                     flags: header.flags | flags::MULTI,
                     ..header
                 };
-                for item in items {
-                    assert!(item(&mut writer, header), "it has room");
+                // A message at a time, as each is longer than a byte.
+                let mut answer = Vec::new();
+                loop {
+                    let mut part = Writer::new(1);
+                    let is_over = fill(&self.ruleset, &mut part, header)?;
+                    answer.extend(part.into_bytes());
+                    if is_over {
+                        break Ok(answer);
+                    }
                 }
-                Ok(writer.into_bytes())
             }
             Err(refused) => Err(refused.errno),
         }

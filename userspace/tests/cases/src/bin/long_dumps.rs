@@ -1,11 +1,14 @@
-//! Lists of a network's links, addresses, groups, routes, rules and neighbors
-//! that are longer than what a receive takes at once: each entry is there once.
-//! A change of such entries while a program reads marks the list as interrupted
-//! and hides no other entry.
+//! Lists of a network's links, addresses, groups, routes, rules, neighbors,
+//! connections and ruleset that are longer than what a receive takes at once:
+//! each entry is there once. A change of such entries while a program reads
+//! marks the list as interrupted and hides no other entry, and the list of a
+//! set that goes ends with an error. Who deletes each connection that a list
+//! names leaves none.
 
 use std::collections::BTreeSet;
 use std::fmt::Debug;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::fs;
+use std::net::{Ipv4Addr, Ipv6Addr, UdpSocket};
 use std::os::fd::OwnedFd;
 
 use cases::identity::expect;
@@ -13,6 +16,11 @@ use cases::namespaces::must;
 use cases::net::recv;
 use cases::netlink::*;
 use cases::networks::Machine;
+use cases::nftables::{
+    self, count, in_state, Batch, ACCEPT, INET, INPUT, NETLINK_NETFILTER, NEW_CHAIN, NEW_ELEMENT,
+    NEW_OBJECT, NEW_RULE,
+};
+use cases::raw::ENOENT;
 use cases::turns::is_epitaph;
 
 const RTM_DELNEIGH: u16 = 29;
@@ -29,6 +37,14 @@ const AF_INET6: u8 = 10;
 /// Look the packet up in a table, and that table.
 const FR_ACT_TO_TBL: u8 = 1;
 const MAIN: u8 = 254;
+/// The messages about connections: a new one, a request for them, and one that
+/// deletes one.
+const NEW_CONNECTION: u16 = 1 << 8;
+const GET_CONNECTION: u16 = NEW_CONNECTION | 1;
+const DELETE_CONNECTION: u16 = NEW_CONNECTION | 2;
+/// `CTA_TUPLE_ORIG` with the bit of an attribute that holds others.
+const ORIGINAL: u16 = 1;
+const NESTED: u16 = 0x8000;
 /// How much a receive takes.
 const PAGE: usize = 4096;
 /// How many objects there are of a kind.
@@ -228,8 +244,174 @@ fn groups() {
     check("groups", &numbers, 1..=COUNT);
 }
 
+/// The number in a name of the ruleset.
+fn named(message: &Message, kind: u16) -> Option<u32> {
+    let name = String::from_utf8(message.attr(4, kind)?).ok()?;
+    name.trim_end_matches('\0').strip_prefix("n")?.parse().ok()
+}
+
+fn ruleset() {
+    const ELEMENTS: u32 = 6000;
+    let machine = Machine::new();
+    let name = |number: u32| format!("n{number}");
+    Batch::new().table().set("numbers").load(&machine);
+    for first in (0..COUNT).step_by(50) {
+        let some = first..first + 50;
+        let counters = some.clone().fold(Batch::new(), |batch, number| {
+            batch.counter(&name(number)).chain(&name(number))
+        });
+        counters.load(&machine);
+        let rules = some.fold(Batch::new(), |batch, number| {
+            // So long that the kernel lists them in more parts than the two
+            // that it may have ready.
+            let counts = [(); 5].map(|()| count(&name(number)));
+            batch.rule(&name(number), &counts)
+        });
+        rules.load(&machine);
+    }
+    for first in (0..ELEMENTS).step_by(1000) {
+        let numbers = Batch::new().numbers("numbers", first..first + 1000);
+        numbers.load(&machine);
+    }
+    let get = |kind: u16| {
+        let kind = nftables::SUBSYSTEM | (kind + 1);
+        Request::new(kind, NLM_F_DUMP, 1, &[INET, 0, 0, 0])
+    };
+    let list = |kind: u16, request: Request, after_first: &dyn Fn()| {
+        let socket = machine.on(|| open_of(NETLINK_NETFILTER, 0));
+        let kind = nftables::SUBSYSTEM | kind;
+        answers(&socket, request, kind, after_first)
+    };
+    for (what, kind, attribute) in [
+        ("chains", NEW_CHAIN, 3),
+        ("rules", NEW_RULE, 2),
+        ("objects", NEW_OBJECT, 2),
+    ] {
+        let (found, status) = list(kind, get(kind), &|| {});
+        expect(status, 0, what);
+        let all: Vec<u32> = found.iter().filter_map(|m| named(m, attribute)).collect();
+        check(what, &all, 0..COUNT);
+    }
+
+    let (found, _) = list(NEW_RULE, get(NEW_RULE), &|| {
+        Batch::new().chain("late").load(&machine);
+    });
+    let all: Vec<u32> = found.iter().filter_map(|m| named(m, 2)).collect();
+    check("rules", &all, 0..COUNT);
+    let marked = found.iter().any(|m| m.flags & NLM_F_DUMP_INTR != 0);
+    expect(marked, true, "a ruleset that changed says so");
+
+    // Linux goes on by the number of chains, and misses one.
+    if is_epitaph() {
+        let (found, _) = list(NEW_CHAIN, get(NEW_CHAIN), &|| {
+            let first = Batch::new().flush("n0").forget_chain("n0");
+            first.load(&machine);
+        });
+        let all: Vec<u32> = found.iter().filter_map(|m| named(m, 3)).collect();
+        check("chains", &all, 1..COUNT);
+    }
+
+    let elements = || {
+        let get = get(NEW_ELEMENT);
+        get.attr(1, b"tests\0").attr(2, b"numbers\0")
+    };
+    let (found, status) = list(NEW_ELEMENT, elements(), &|| {});
+    expect(status, 0, "the elements");
+    let all: Vec<u32> = found.iter().flat_map(numbers).collect();
+    check("elements", &all, 0..ELEMENTS);
+    let (_, status) = list(NEW_ELEMENT, elements(), &|| {
+        Batch::new().forget_set("numbers").load(&machine);
+    });
+    expect(status, -ENOENT, "the elements of a set that went");
+}
+
+/// The numbers in a message with elements, each a list of attributes with a
+/// key, which has a value.
+fn numbers(message: &Message) -> Vec<u32> {
+    let within = |body: Vec<u8>| Message {
+        body,
+        ..message.clone()
+    };
+    let elements = message
+        .attr(4, 3)
+        .map_or(Vec::new(), |list| within(list).attrs(0));
+    let number = |(_, element): (u16, Vec<u8>)| {
+        let key = within(element).attr(0, 1)?;
+        let value = within(key).attr(0, 1)?;
+        Some(u32::from_be_bytes(value.try_into().ok()?))
+    };
+    elements.into_iter().filter_map(number).collect()
+}
+
+/// The body of a message about connections of IPv4.
+const OF_IPV4: [u8; 4] = [AF_INET, 0, 0, 0];
+
+/// Reads the list of `count` connections, and deletes those of each part
+/// before it reads the next one, as `conntrack -D` does.
+fn connections(count: u32) {
+    let machine = Machine::new();
+    let known = [in_state(!0), nftables::count("known")];
+    let table = Batch::new().table().counter("known");
+    let table = table.base("in", ("filter", INPUT, 0), ACCEPT);
+    table.rule("in", &known).load(&machine);
+    machine.set("netfilter/nf_conntrack_udp_timeout", 600);
+    let list = |seen: &mut dyn FnMut(&[Message])| {
+        let socket = open_of(NETLINK_NETFILTER, 0);
+        Request::new(GET_CONNECTION, NLM_F_DUMP, 1, &OF_IPV4).send(&socket);
+        loop {
+            let mut messages = part(&socket);
+            let is_over = messages.last().is_some_and(|m| m.kind != NEW_CONNECTION);
+            let end = is_over.then(|| messages.pop().unwrap());
+            seen(&messages);
+            if let Some(end) = end {
+                break expect(end.kind, NLMSG_DONE, "how the connections end");
+            }
+        }
+    };
+    machine.on(|| {
+        let sink = must(UdpSocket::bind("0.0.0.0:9"), "a socket");
+        let socket = must(UdpSocket::bind("127.0.0.1:0"), "a socket");
+        for number in 0..count {
+            let to = Ipv4Addr::from(0x7f01_0000 + number);
+            must(socket.send_to(b"?", (to, 9)), "a datagram");
+        }
+        drop(sink);
+        let deletes = open_of(NETLINK_NETFILTER, 0);
+        let mut listed = 0;
+        list(&mut |messages| {
+            for message in messages {
+                let original = message.attr(4, ORIGINAL).expect("a connection");
+                let delete = Request::new(DELETE_CONNECTION, NLM_F_ACK, 2, &OF_IPV4);
+                let delete = delete.attr(ORIGINAL | NESTED, &original);
+                let code = ask(&deletes, delete, DELETE_CONNECTION, 2);
+                expect(code, 0, "a connection less");
+            }
+            listed += messages.len() as u32;
+        });
+        expect(listed, count, "the connections in a list");
+        let mut left = 0;
+        list(&mut |messages| left += messages.len());
+        expect(left, 0, "the connections that are left");
+    });
+}
+
+/// Runs `body` with room for that many connections.
+fn with_room_for(count: u32, body: impl FnOnce()) {
+    let path = "/proc/sys/net/netfilter/nf_conntrack_max";
+    let old = must(fs::read_to_string(path), path);
+    let most: u32 = must(old.trim().parse(), path);
+    must(fs::write(path, most.max(count).to_string()), path);
+    body();
+    must(fs::write(path, old.trim()), path);
+}
+
 fn main() {
     links();
     others();
     groups();
+    ruleset();
+    with_room_for(1 << 16, || {
+        connections(8000);
+        connections(40_000);
+    });
 }

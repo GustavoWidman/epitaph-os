@@ -10,7 +10,7 @@ use crate::netlink::{self, Message, Request, SockaddrNl, NLMSG_ERROR, NLM_F_ACK,
 use crate::networks::{nest, with, Machine};
 
 pub const NETLINK_NETFILTER: i32 = 12;
-const SUBSYSTEM: u16 = 10 << 8;
+pub const SUBSYSTEM: u16 = 10 << 8;
 const BEGIN: u16 = 16;
 const END: u16 = 17;
 const NFTA_GENERATION: u16 = 1;
@@ -18,8 +18,12 @@ const NFTA_GENERATION: u16 = 1;
 pub const NEW_TABLE: u16 = 0;
 pub const DEL_TABLE: u16 = 2;
 pub const NEW_CHAIN: u16 = 3;
+pub const DEL_CHAIN: u16 = 5;
 pub const NEW_RULE: u16 = 6;
 pub const DEL_RULE: u16 = 8;
+pub const NEW_SET: u16 = 9;
+pub const DEL_SET: u16 = 11;
+pub const NEW_ELEMENT: u16 = 12;
 pub const GET_GENERATION: u16 = 16;
 pub const NEW_OBJECT: u16 = 18;
 pub const GET_OBJECT: u16 = 19;
@@ -167,6 +171,12 @@ impl Batch {
         self.message(NEW_RULE, NLM_F_CREATE | NLM_F_APPEND, &attributes)
     }
 
+    /// Takes `chain` away, which must have no rules.
+    pub fn forget_chain(self, chain: &str) -> Batch {
+        let table = self.table.clone();
+        self.message(DEL_CHAIN, 0, &[(1, &table), (3, &text(chain))])
+    }
+
     /// Takes the rules of `chain` away.
     pub fn flush(self, chain: &str) -> Batch {
         let table = self.table.clone();
@@ -184,6 +194,39 @@ impl Batch {
             (4, &zero),
         ];
         self.message(NEW_OBJECT, NLM_F_CREATE, &attributes)
+    }
+
+    /// A set of numbers.
+    pub fn set(self, name: &str) -> Batch {
+        let table = self.table.clone();
+        let attributes = [
+            (1, &table[..]),
+            (2, &text(name)[..]),
+            (4, &be(0)),
+            (5, &be(4)),
+            (10, &be(1)),
+        ];
+        self.message(NEW_SET, NLM_F_CREATE, &attributes)
+    }
+
+    /// More numbers in the set `name`.
+    pub fn numbers(self, name: &str, numbers: impl Iterator<Item = u32>) -> Batch {
+        let table = self.table.clone();
+        let element = |number| nest(&[(1, &nest(&[(1, &be(number))]))]);
+        let elements: Vec<Vec<u8>> = numbers.map(element).collect();
+        let elements: Vec<(u16, &[u8])> = elements.iter().map(|one| (1, &one[..])).collect();
+        let attributes = [
+            (1, &table[..]),
+            (2, &text(name)[..]),
+            (3, &nest(&elements)[..]),
+        ];
+        self.message(NEW_ELEMENT, NLM_F_CREATE, &attributes)
+    }
+
+    /// Takes the set `name` away.
+    pub fn forget_set(self, name: &str) -> Batch {
+        let table = self.table.clone();
+        self.message(DEL_SET, 0, &[(1, &table), (2, &text(name))])
     }
 
     /// Sends it through `socket`, and returns the error of each message, or

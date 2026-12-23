@@ -11,7 +11,7 @@ use filter::{
     ruleset::{self, run_batch, Ruleset},
     wire,
 };
-use net::netlink::{messages, Message};
+use net::netlink::{messages, Header, Message, Writer};
 
 use super::{
     broadcast, group_bit,
@@ -162,8 +162,17 @@ pub(super) fn request(socket: &NetlinkSocket, port: u32, message: &Message) -> R
     let net = &*socket.net;
     let filter = &net.netfilter;
     let asker = &asker(port);
+    let blamed = |refused: wire::Refused| Refused {
+        offset: refused.offset(message.whole),
+        ..refused.into()
+    };
     let answer = match (message.header.kind >> 8) as u8 {
-        ruleset::SUBSYSTEM => ruleset::request(&filter.ruleset(), asker, message),
+        ruleset::SUBSYSTEM => {
+            let answer = ruleset::request(&filter.ruleset(), asker, message).map_err(blamed)?;
+            return Ok(own(answer, |net, fill, writer, header| {
+                fill(&net.netfilter.ruleset(), writer, header)
+            }));
+        }
         conntrack::netlink::SUBSYSTEM | EXPECTATIONS => {
             let config = net.config();
             let machine = Machine::of(net, &config);
@@ -171,7 +180,9 @@ pub(super) fn request(socket: &NetlinkSocket, port: u32, message: &Message) -> R
             if filter.space.count() != 0 {
                 filter.sweep(net);
             }
-            answer
+            return Ok(own(answer.map_err(blamed)?, |net, fill, writer, header| {
+                fill(&net.netfilter.space, writer, header)
+            }));
         }
         filter::nflog::SUBSYSTEM => {
             let sockets = net.netlink.lock();
@@ -203,17 +214,26 @@ pub(super) fn request(socket: &NetlinkSocket, port: u32, message: &Message) -> R
         }
         _ => Err(Errno::EINVAL.into()),
     };
-    let blamed = |refused: wire::Refused| Refused {
-        offset: refused.offset(message.whole),
-        ..refused.into()
-    };
-    Ok(match answer.map_err(blamed)? {
+    Ok(own(answer.map_err(blamed)?, |_, fill, writer, header| {
+        fill(&(), writer, header)
+    }))
+}
+
+/// An answer of the `filter` crate as one of a socket. For each part of a
+/// dump, `write` finds the state of the namespace that the dump is of.
+fn own<S: 'static>(
+    answer: wire::Answer<S>,
+    write: impl Fn(&Net, &mut wire::Fill<S>, &mut Writer, Header) -> core::result::Result<bool, Errno>
+        + Send
+        + 'static,
+) -> Answer {
+    match answer {
         wire::Answer::Done => Answer::Done,
         wire::Answer::Reply(data) => Answer::Reply(data),
-        wire::Answer::Dump(header, items) => {
-            Answer::Dump(Dump::new(header, items, |writer, header, item| {
-                item(writer, header)
+        wire::Answer::Dump(header, mut fill) => {
+            Answer::Dump(Dump::of_one(header, move |net, writer, header| {
+                write(net, &mut fill, writer, header)
             }))
         }
-    })
+    }
 }

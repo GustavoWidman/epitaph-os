@@ -173,18 +173,19 @@ impl Put for AttributeWriter<'_> {
 /// `NLA_F_NESTED`, which newer messages set on an attribute of attributes.
 pub const NESTED: u16 = 0x8000;
 
-/// One message of a dump: writes itself, or is false when it does not fit
-/// any more.
-pub type Item = Box<dyn Fn(&mut Writer, Header) -> bool + Send>;
+/// Writes the messages of a dump that fit, of what there is in `S` by then.
+/// It is true when all are written, and fails when what it is about is gone.
+pub type Fill<S> =
+    Box<dyn FnMut(&S, &mut Writer, Header) -> core::result::Result<bool, Errno> + Send>;
 
-/// What answers a request.
-pub enum Answer {
+/// What answers a request about an `S`.
+pub enum Answer<S = ()> {
     /// Only an acknowledgment, if it was asked for.
     Done,
     /// One message, then that.
     Reply(Vec<u8>),
     /// Several, which a message of their own ends.
-    Dump(Header, Vec<Item>),
+    Dump(Header, Fill<S>),
 }
 
 /// The type of a message: the part of netfilter it is for, and what it
