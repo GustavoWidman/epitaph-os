@@ -732,6 +732,22 @@ impl Common {
         address.is_unspecified() || self.freebind || self.transparent || net.is_local(address)
     }
 
+    /// What a socket of `family` with these options has of a port.
+    fn rights(&self, family: Family) -> ports::Rights {
+        ports::Rights {
+            family,
+            v6only: self.v6only,
+            reuseaddr: self.reuseaddr,
+            reuseport: self.reuseport,
+            device: self.device,
+        }
+    }
+
+    /// The same with the address `addr`.
+    fn hold(&self, family: Family, addr: IpAddr) -> ports::Hold {
+        self.rights(family).hold(addr, Some(self.owner.uid))
+    }
+
     /// Checks `source`, which the program chose for what it sends: one of
     /// this machine's addresses, unless the socket may send as anybody.
     /// `IP_FREEBIND` alone lets an IPv4 socket only receive.

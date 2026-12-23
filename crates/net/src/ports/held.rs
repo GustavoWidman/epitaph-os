@@ -182,11 +182,13 @@ impl<S> Holders<S> {
         self.sockets.iter().all(connected)
     }
 
+    /// The list that [`Holders::add`] puts a socket in, for who has to see to its
+    /// memory first, as a program can have very many share a port.
+    pub fn list(&mut self) -> &mut Vec<Holder<S>> {
+        &mut self.sockets
+    }
+
     pub fn add(&mut self, holder: Holder<S>) {
-        if self.sockets.is_empty() {
-            // Few ports have more than one.
-            self.sockets.reserve_exact(1);
-        }
         self.sockets.push(holder);
     }
 

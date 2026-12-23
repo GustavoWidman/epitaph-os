@@ -6,19 +6,26 @@
 
 use alloc::{
     boxed::Box,
+    collections::{btree_map::Entry, BTreeMap},
     sync::{Arc, Weak},
     vec::Vec,
 };
 use core::{
     net::{IpAddr, SocketAddr},
+    ops::RangeInclusive,
     sync::atomic::{AtomicU16, AtomicU32, Ordering},
 };
 
 use abi::Errno;
-use net::ports::{bind, connect, datagram, Order, UsedUp};
+pub use net::ports::held::Hold;
+use net::ports::{
+    bind, connect, datagram,
+    held::{self as holders, Holders},
+    Order, UsedUp,
+};
 
 use super::{flow_hash, now, sent_hash, Family, Sent, Table};
-use crate::{mm::asked, sync::IrqSpinLock};
+use crate::{mm::asked, sched, sync::IrqSpinLock};
 
 pub const SHARDS: usize = 64;
 
@@ -50,6 +57,20 @@ impl Range {
     pub fn get(&self) -> (u16, u16) {
         let packed = self.bounds.load(Ordering::Relaxed);
         ((packed >> 16) as u16, packed as u16)
+    }
+
+    /// The range that a socket's `IP_LOCAL_PORT_RANGE` leaves, which can narrow
+    /// either end.
+    fn narrowed(&self, own: u32) -> RangeInclusive<u16> {
+        let (mut low, mut high) = self.get();
+        let (first, last) = (own as u16, (own >> 16) as u16);
+        if (low..=high).contains(&first) {
+            low = first;
+        }
+        if (low..=high).contains(&last) {
+            high = last;
+        }
+        low..=high
     }
 
     /// Sets it, as writing `ip_local_port_range` does.
@@ -95,34 +116,13 @@ pub struct ReuseportGroup {
     pub uid: u32,
 }
 
-/// One socket's hold on a port.
-pub struct Entry<S> {
-    /// `IP_LOCAL_PORT_RANGE`, as the socket's options have it.
-    pub port_range: u32,
-    /// The bound address: a wildcard, or an address of `lo`. An IPv6
-    /// socket bound to an IPv4-mapped address holds the IPv4 address.
-    pub addr: IpAddr,
-    pub port: u16,
-    pub family: Family,
-    pub v6only: bool,
-    pub reuseaddr: bool,
-    pub reuseport: bool,
-    pub listening: bool,
-    pub uid: u32,
-    /// The only interface the socket takes traffic from, or zero.
-    pub device: u32,
-    /// The peer of a connected socket.
-    pub remote: Option<SocketAddr>,
-    /// None for closed connections, all of which with the same rights to the
-    /// port share an entry.
-    pub socket: Weak<S>,
-    /// How many of those there are.
-    pub closed: u32,
-}
+/// A socket that holds a port.
+pub type Holder<S> = holders::Holder<Weak<S>>;
 
-/// What closed connections hold of a port. The entry with the same is theirs.
+/// What a connection has of its port besides the address, which it knows, and
+/// whose it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Closed {
+pub struct Rights {
     pub family: Family,
     pub v6only: bool,
     pub reuseaddr: bool,
@@ -130,77 +130,41 @@ pub struct Closed {
     pub device: u32,
 }
 
-impl<S> Entry<S> {
-    /// Whether the entry takes traffic to `dst`, and how closely: 2 for
-    /// its own address, 1 for a wildcard.
-    fn takes(&self, dst: IpAddr) -> Option<u32> {
-        match self.addr {
-            IpAddr::V4(v4) if v4.is_unspecified() => dst.is_ipv4().then_some(1),
-            IpAddr::V6(v6) if v6.is_unspecified() => (dst.is_ipv6() || !self.v6only).then_some(1),
-            addr => (addr == dst).then_some(2),
-        }
-    }
-
-    /// Whether two entries' addresses can take the same traffic.
-    fn overlaps(&self, other: &Entry<S>) -> bool {
-        let wild = |entry: &Entry<S>| entry.addr.is_unspecified();
-        match (self.addr, other.addr) {
-            (IpAddr::V4(a), IpAddr::V4(b)) => a == b || wild(self) || wild(other),
-            (IpAddr::V6(a), IpAddr::V6(b)) => a == b || wild(self) || wild(other),
-            (IpAddr::V4(_), IpAddr::V6(_)) => wild(other) && !other.v6only,
-            (IpAddr::V6(_), IpAddr::V4(_)) => wild(self) && !self.v6only,
-        }
-    }
-
-    /// Whether both can get the same traffic on one port.
-    fn meets(&self, held: &Entry<S>) -> bool {
-        let apart = self.device != 0 && held.device != 0 && self.device != held.device;
-        !apart && self.overlaps(held)
-    }
-
-    /// Whether `self`, being bound, may not share the port with `held`,
-    /// as Linux's `inet_bind_conflict` rules.
-    fn conflicts(&self, held: &Entry<S>) -> bool {
-        if !self.meets(held) {
-            return false;
-        }
-        if self.reuseaddr && held.reuseaddr && !held.listening && !self.listening {
-            return false;
-        }
-        // Whose a closed connection was does not count.
-        let same_user = held.closed != 0 || self.uid == held.uid;
-        !(self.reuseport && held.reuseport && same_user)
-    }
-
-    /// Whether it is the entry of closed connections with these rights.
-    fn is_of(&self, port: u16, addr: IpAddr, closed: Closed) -> bool {
-        self.closed != 0 && self.port == port && self.addr == addr && self.rights() == closed
-    }
-
-    fn rights(&self) -> Closed {
-        Closed {
-            family: self.family,
+impl Rights {
+    /// `uid` is none for a closed connection.
+    pub fn hold(self, addr: IpAddr, uid: Option<u32>) -> Hold {
+        Hold {
+            addr,
+            device: self.device,
+            uid,
+            v6: self.family == Family::V6,
             v6only: self.v6only,
             reuseaddr: self.reuseaddr,
             reuseport: self.reuseport,
-            device: self.device,
+            listening: false,
         }
-    }
-
-    fn is(&self, socket: *const S) -> bool {
-        Weak::as_ptr(&self.socket) == socket
     }
 }
 
+/// How a stream socket holds its port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Held {
+    /// With a place of its own, as a program bound it or it listens.
+    Own,
+    /// As one of the connections that are counted, for a user.
+    Counted(Rights, u32),
+}
+
 /// Who takes a port, which decides the ephemeral ones it gets.
-pub enum Taker<'a, S> {
-    /// `connect` of a stream socket. The new connection takes a port only
-    /// when this says that it may share it with every entry that holds it.
-    Connect(&'a dyn Fn(&Entry<S>) -> bool),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Taker {
     /// `bind` or `listen` of a stream socket.
     Stream,
     Datagram,
 }
+
+/// How many ports are tried before others may have the CPU.
+const TURN: usize = 256;
 
 /// How far the ports that connections took have come, on the whole machine.
 /// Peers whose hashes choose the same count share it, and each can tell from
@@ -208,8 +172,10 @@ pub enum Taker<'a, S> {
 /// Linux has: they take 256 KiB.
 static TAKEN: [AtomicU32; 1 << 16] = [const { AtomicU32::new(0) }; 1 << 16];
 
+type Shard<S> = IrqSpinLock<BTreeMap<u16, Holders<Weak<S>>>>;
+
 pub struct Ports<S> {
-    shards: Box<[IrqSpinLock<Vec<Entry<S>>>]>,
+    shards: Box<[Shard<S>]>,
     used_up: UsedUp,
 }
 
@@ -222,167 +188,201 @@ impl<S> Default for Ports<S> {
     }
 }
 
+fn random() -> u64 {
+    let mut random = [0; 8];
+    crate::random::fill(&mut random);
+    u64::from_ne_bytes(random)
+}
+
+fn is<S>(socket: *const S) -> impl Fn(&Weak<S>) -> bool {
+    move |held| Weak::as_ptr(held) == socket
+}
+
+/// Takes out what `socket` `held` with the address `addr`. Nothing is dropped, as
+/// the port is locked.
+fn give_back<S>(
+    holders: &mut Holders<Weak<S>>,
+    socket: *const S,
+    held: Held,
+    addr: IpAddr,
+) -> Option<Holder<S>> {
+    match held {
+        Held::Own => holders.remove(is(socket)),
+        Held::Counted(rights, uid) => {
+            holders.discount(&rights.hold(addr, Some(uid)));
+            None
+        }
+    }
+}
+
 impl<S> Ports<S> {
-    fn shard(&self, port: u16) -> &IrqSpinLock<Vec<Entry<S>>> {
+    fn shard(&self, port: u16) -> &Shard<S> {
         // Most connections have ports of one parity.
         &self.shards[usize::from(port / 2) % SHARDS]
     }
 
-    /// Takes `entry.port`, or with port 0 an ephemeral port of `range`, for
-    /// the entry. A port that the system picks is shared with no entry that
-    /// can get the same traffic, whatever `SO_REUSEADDR` and `SO_REUSEPORT`
-    /// say.
-    pub fn bind(&self, entry: Entry<S>, range: &Range, taker: Taker<'_, S>) -> Result<u16, Errno> {
-        if entry.port != 0 {
-            let mut shard = self.shard(entry.port).lock();
-            let port = entry.port;
-            if shard
-                .iter()
-                .any(|held| held.port == port && entry.conflicts(held))
-            {
-                return Err(Errno::EADDRINUSE);
+    /// Changes who holds `port`.
+    fn change<R>(&self, port: u16, change: impl FnOnce(&mut Holders<Weak<S>>) -> R) -> R {
+        let mut shard = self.shard(port).lock();
+        match shard.entry(port) {
+            Entry::Vacant(vacant) => {
+                let mut holders = Holders::default();
+                let result = change(&mut holders);
+                if !holders.is_empty() {
+                    vacant.insert(holders);
+                }
+                result
             }
-            asked::grow(&mut shard, 1)?;
-            shard.push(entry);
-            return Ok(port);
+            Entry::Occupied(mut occupied) => {
+                let result = change(occupied.get_mut());
+                if occupied.get().is_empty() {
+                    occupied.remove();
+                }
+                result
+            }
         }
-        let (mut low, mut high) = range.get();
-        // IP_LOCAL_PORT_RANGE can narrow either end of the namespace range.
-        let own = entry.port_range != 0;
-        let first = entry.port_range as u16;
-        let last = (entry.port_range >> 16) as u16;
-        if (low..=high).contains(&first) {
-            low = first;
-        }
-        if (low..=high).contains(&last) {
-            high = last;
-        }
-        let mut random = [0; 8];
-        crate::random::fill(&mut random);
-        let random = u64::from_ne_bytes(random);
-        let taken = match taker {
-            Taker::Connect(shares) => {
-                // As in Linux, the ports of a peer start at a secret place,
-                // and go on by a random distance past those tried.
-                let step = if own { 1 } else { 2 };
-                let local = SocketAddr::new(entry.addr, 0);
-                let hash = sent_hash(local, entry.remote.unwrap_or(local), Sent::Ports);
-                // The ports show the lower bits.
-                let peer = hash as u32;
-                let count = &TAKEN[(hash >> 32) as usize % TAKEN.len()];
-                let start = peer.wrapping_add(count.fetch_add(step, Ordering::Relaxed));
-                let order = match own {
-                    true => Order::Turn,
-                    false if self.used_up.holds(peer, now) => Order::Swapped,
-                    false => Order::Halves,
-                };
-                let ports = connect(low..=high, order, start, range.width(), random as u32);
-                self.take_first(entry, ports, |_, held| shares(held))?
-                    .inspect(|&(port, tried)| {
-                        let further = (tried as u32).max((random >> 32) as u32 % 8);
-                        count.fetch_add(further * step, Ordering::Relaxed);
-                        if order == Order::Halves && (port - low) % 2 != 0 {
-                            self.used_up.note(peer, now());
-                        }
-                    })
-            }
-            Taker::Stream => {
-                let ports = bind(low..=high, entry.reuseaddr, random);
-                self.take_first(entry, ports, |entry, held| !entry.meets(held))?
-            }
-            Taker::Datagram => {
-                let ports = datagram(low..=high, random as u32);
-                self.take_first(entry, ports, |entry, held| !entry.meets(held))?
-            }
-        };
-        taken.map(|(port, _)| port).ok_or(Errno::EADDRINUSE)
     }
 
-    /// Gives the entry the first of `ports` that it `shares` with all its
-    /// holders, and tells how many it tried before. `ENOMEM` if there is no
-    /// memory for one more in the list of that port.
-    fn take_first(
+    /// Takes `port` for a socket, or with port 0 an ephemeral port of `range`,
+    /// which `own`, its `IP_LOCAL_PORT_RANGE`, can narrow. For that the caller
+    /// has no lock, as a search can take long and gives way to others. `ENOMEM`
+    /// if there is no memory for one more in the list of the port.
+    pub fn bind(
         &self,
-        mut entry: Entry<S>,
-        ports: impl Iterator<Item = u16>,
-        shares: impl Fn(&Entry<S>, &Entry<S>) -> bool,
-    ) -> Result<Option<(u16, usize)>, Errno> {
-        for (tried, port) in ports.enumerate() {
-            let mut shard = self.shard(port).lock();
-            let mut held = shard.iter().filter(|held| held.port == port);
-            if held.all(|held| shares(&entry, held)) {
-                entry.port = port;
-                asked::grow(&mut shard, 1)?;
-                shard.push(entry);
-                return Ok(Some((port, tried)));
-            }
+        port: u16,
+        holder: Holder<S>,
+        own: u32,
+        range: &Range,
+        taker: Taker,
+    ) -> Result<u16, Errno> {
+        if port != 0 {
+            return self.change(port, |holders| {
+                let socket = Weak::as_ptr(&holder.socket);
+                if holders
+                    .sockets()
+                    .iter()
+                    .any(|held| is(socket)(&held.socket))
+                {
+                    // A search of another thread just took it for the socket.
+                    return Err(Errno::EINVAL);
+                }
+                if !holders.admits(&holder.hold) {
+                    return Err(Errno::EADDRINUSE);
+                }
+                asked::grow(holders.list(), 1)?;
+                holders.add(holder);
+                Ok(port)
+            });
         }
-        Ok(None)
+        let (range, random) = (range.narrowed(own), random());
+        let reuseaddr = holder.hold.reuseaddr;
+        let mut holder = Some(holder);
+        let take = |port| {
+            self.change(port, |holders| {
+                let free = |holder: &mut Holder<S>| holders.is_free_for(&holder.hold);
+                let holder = holder.take_if(free)?;
+                let room = asked::grow(holders.list(), 1);
+                Some(room.map(|()| {
+                    holders.add(holder);
+                    port
+                }))
+            })
+        };
+        let taken = match taker {
+            Taker::Stream => first(bind(range, reuseaddr, random), take),
+            Taker::Datagram => first(datagram(range, random as u32), take),
+        };
+        taken.map_or(Err(Errno::EADDRINUSE), |(port, _)| port)
     }
 
-    /// Adds an entry without checking for conflicts: a connection a
-    /// listener accepted shares the listener's port. `ENOMEM` if there is no
-    /// memory for it.
-    pub fn add(&self, entry: Entry<S>) -> Result<(), Errno> {
-        let mut shard = self.shard(entry.port).lock();
-        asked::grow(&mut shard, 1)?;
-        shard.push(entry);
-        Ok(())
+    /// Takes a port of `range` for a connection to `remote` with `hold` and
+    /// counts it. Of the ports that other connections hold it takes one only if
+    /// the addresses are free with it, which `is_free` tells. The rest is as for
+    /// [`Ports::bind`].
+    pub fn connect(
+        &self,
+        hold: Hold,
+        remote: SocketAddr,
+        own: u32,
+        range: &Range,
+        is_free: impl Fn(u16) -> bool,
+    ) -> Option<u16> {
+        let width = range.width();
+        let (range, random) = (range.narrowed(own), random());
+        let low = *range.start();
+        // As in Linux, the ports of a peer start at a secret place, and go on by
+        // a random distance past those tried.
+        let step = if own != 0 { 1 } else { 2 };
+        let hash = sent_hash(SocketAddr::new(hold.addr, 0), remote, Sent::Ports);
+        // The ports show the lower bits.
+        let peer = hash as u32;
+        let count = &TAKEN[(hash >> 32) as usize % TAKEN.len()];
+        let start = peer.wrapping_add(count.fetch_add(step, Ordering::Relaxed));
+        let order = match own != 0 {
+            true => Order::Turn,
+            false if self.used_up.holds(peer, now) => Order::Swapped,
+            false => Order::Halves,
+        };
+        let ports = connect(range, order, start, width, random as u32);
+        let (port, tried) = first(ports, |port| {
+            self.change(port, |holders| {
+                let shares = holders.is_empty() || holders.is_for_connections() && is_free(port);
+                shares.then(|| {
+                    holders.count(hold);
+                    port
+                })
+            })
+        })?;
+        let further = (tried as u32).max((random >> 32) as u32 % 8);
+        count.fetch_add(further * step, Ordering::Relaxed);
+        if order == Order::Halves && (port - low) % 2 != 0 {
+            self.used_up.note(peer, now());
+        }
+        Some(port)
     }
 
-    pub fn remove(&self, port: u16, socket: *const S) {
-        let mut shard = self.shard(port).lock();
-        if let Some(at) = shard.iter().position(|held| held.is(socket)) {
-            shard.swap_remove(at);
-        }
+    /// Counts a connection that a listener accepted, which shares its port.
+    pub fn count(&self, port: u16, hold: Hold) {
+        self.change(port, |holders| holders.count(hold));
     }
 
-    /// The connection of `socket`, which has the address `addr`, holds `port`
-    /// without its socket from here on, until [`Ports::let_go`]. The socket
-    /// `keeps` its own hold if a program picked the port and has it open. None
-    /// if there is no memory for the connection's.
-    pub fn close(&self, port: u16, socket: *const S, addr: IpAddr, keeps: bool) -> Option<Closed> {
-        let mut shard = self.shard(port).lock();
-        let at = shard.iter().position(|held| held.is(socket))?;
-        let held = &shard[at];
-        let (rights, uid, port_range) = (held.rights(), held.uid, held.port_range);
-        if !keeps {
-            shard.swap_remove(at);
-        }
-        let others = shard.iter_mut().find(|held| held.is_of(port, addr, rights));
-        if let Some(others) = others {
-            others.closed += 1;
-            return Some(rights);
-        }
-        asked::grow(&mut shard, 1).ok()?;
-        shard.push(Entry {
-            port_range,
-            addr,
-            port,
-            family: rights.family,
-            v6only: rights.v6only,
-            reuseaddr: rights.reuseaddr,
-            reuseport: rights.reuseport,
-            listening: false,
-            uid,
-            device: rights.device,
-            remote: None,
-            socket: Weak::new(),
-            closed: 1,
+    /// A connection that has `port` with the hold `old` has it with `new` from
+    /// here on, and there is no moment without it.
+    pub fn recount(&self, port: u16, old: &Hold, new: Hold) {
+        self.change(port, |holders| {
+            holders.count(new);
+            holders.discount(old);
         });
-        Some(rights)
     }
 
-    /// One closed connection fewer holds `port`.
-    pub fn let_go(&self, port: u16, addr: IpAddr, rights: Closed) {
-        let mut shard = self.shard(port).lock();
-        let theirs = |held: &Entry<S>| held.is_of(port, addr, rights);
-        if let Some(at) = shard.iter().position(theirs) {
-            shard[at].closed -= 1;
-            if shard[at].closed == 0 {
-                shard.swap_remove(at);
-            }
-        }
+    /// One connection with `hold` fewer has `port`.
+    pub fn discount(&self, port: u16, hold: &Hold) {
+        self.change(port, |holders| holders.discount(hold));
+    }
+
+    /// `socket` has the port of `local` no more, which it `held` so.
+    pub fn remove(&self, local: SocketAddr, socket: *const S, held: Held) {
+        let gone = self.change(local.port(), |holders| {
+            give_back(holders, socket, held, local.ip())
+        });
+        drop(gone);
+    }
+
+    /// The connection of `socket` holds the port of `local` without it from here
+    /// on, until [`Ports::let_go`]. The socket gives back what it `held`, if it
+    /// does not keep that.
+    pub fn close(&self, local: SocketAddr, socket: *const S, held: Option<Held>, rights: Rights) {
+        let gone = self.change(local.port(), |holders| {
+            let gone = held.and_then(|held| give_back(holders, socket, held, local.ip()));
+            holders.count(rights.hold(local.ip(), None));
+            gone
+        });
+        drop(gone);
+    }
+
+    /// One closed connection fewer holds the port of `local`.
+    pub fn let_go(&self, local: SocketAddr, rights: Rights) {
+        self.discount(local.port(), &rights.hold(local.ip(), None));
     }
 
     /// Forgets who holds the ports of one shard, for a network namespace that
@@ -392,95 +392,38 @@ impl<S> Ports<S> {
         held.len()
     }
 
-    /// Changes the entry of `socket`; fails with `EADDRINUSE` when the
-    /// changed entry would conflict with another.
+    /// Changes what `socket` has of `port`; fails with `EADDRINUSE` if it would
+    /// listen where another does that does not share.
     pub fn update(
         &self,
         port: u16,
         socket: *const S,
-        change: impl FnOnce(&mut Entry<S>),
+        change: impl FnOnce(&mut Holder<S>),
     ) -> Result<(), Errno> {
-        let mut shard = self.shard(port).lock();
-        let Some(index) = shard.iter().position(|held| held.is(socket)) else {
-            return Ok(());
-        };
-        let mut entry = shard.swap_remove(index);
-        let old = (entry.listening, entry.remote);
-        change(&mut entry);
-        if entry.listening
-            && !old.0
-            && shard
-                .iter()
-                .any(|held| held.port == port && held.listening && entry.conflicts(held))
-        {
-            entry.listening = old.0;
-            entry.remote = old.1;
-            shard.push(entry);
-            return Err(Errno::EADDRINUSE);
+        match self.change(port, |holders| holders.update(is(socket), change)) {
+            true => Ok(()),
+            false => Err(Errno::EADDRINUSE),
         }
-        shard.push(entry);
-        Ok(())
     }
 
-    /// The socket on `port` that takes traffic from `src` to `dst` best,
-    /// among the entries `eligible` accepts. Traffic that came in by
-    /// `index` goes past the sockets bound to another interface. Sockets that share the port
-    /// through `SO_REUSEPORT` take turns by a hash of the addresses.
+    /// The socket on `port` that takes traffic from `src` to `dst` that came in
+    /// by the interface `index` best, among those that are `eligible`. Sockets
+    /// that share the port through `SO_REUSEPORT` take turns by a hash of the
+    /// addresses.
     pub fn lookup(
         &self,
         port: u16,
         dst: IpAddr,
         src: SocketAddr,
         index: Option<u32>,
-        eligible: impl Fn(&Entry<S>) -> bool,
+        eligible: impl Fn(&Hold) -> bool,
     ) -> Option<Arc<S>> {
         let shard = self.shard(port).lock();
-        let mut best = 0;
-        let mut group = 0u64;
-        let score = |held: &Entry<S>| -> Option<u32> {
-            if held.port != port || !eligible(held) {
-                return None;
-            }
-            let mut score = held.takes(dst)?;
-            match held.remote {
-                Some(remote) if remote != src => return None,
-                Some(_) => score += 8,
-                None => {}
-            }
-            match index {
-                _ if held.device == 0 => {}
-                Some(index) if held.device != index => return None,
-                _ => score += 4,
-            }
-            Some(score)
-        };
-        for held in shard.iter() {
-            match score(held) {
-                Some(score) if score > best => {
-                    best = score;
-                    group = 1;
-                }
-                Some(score) if score == best => group += 1,
-                _ => {}
-            }
-        }
-        if best == 0 {
-            return None;
-        }
-        let pick = flow_hash(SocketAddr::new(dst, port), src, Table::Groups) % group;
-        let mut index = 0;
-        for held in shard.iter() {
-            if score(held) != Some(best) {
-                continue;
-            }
-            if index == pick || !held.reuseport {
-                if let Some(socket) = held.socket.upgrade() {
-                    return Some(socket);
-                }
-            }
-            index += 1;
-        }
-        None
+        let turn = || flow_hash(SocketAddr::new(dst, port), src, Table::Groups);
+        shard
+            .get(&port)?
+            .find(dst, src, index, turn, eligible)?
+            .upgrade()
     }
 
     /// Picks a live listener in `group`, other than `exclude`, by a hash of the
@@ -493,51 +436,68 @@ impl<S> Ports<S> {
         remote: SocketAddr,
         exclude: *const S,
     ) -> Option<Arc<S>> {
-        let shard = self.shard(group.port).lock();
-        let matches = |held: &Entry<S>| {
-            held.port == group.port
-                && held.listening
-                && held.reuseport
-                && held.family == group.family
-                && held.v6only == group.v6only
-                && held.device == group.device
-                && held.uid == group.uid
-                && held.addr == group.addr
-                && !held.is(exclude)
+        let wanted = Hold {
+            addr: group.addr,
+            device: group.device,
+            uid: Some(group.uid),
+            v6: group.family == Family::V6,
+            v6only: group.v6only,
+            reuseaddr: false,
+            reuseport: true,
+            listening: true,
         };
-        let count = shard.iter().filter(|held| matches(held)).count() as u64;
-        if count == 0 {
-            return None;
-        }
-        let pick = flow_hash(local, remote, Table::Groups) % count;
-        let candidates = shard.iter().filter(|held| matches(held));
+        let matches = |held: &&Holder<S>| {
+            let hold = Hold {
+                reuseaddr: false,
+                ..held.hold
+            };
+            hold == wanted && !is(exclude)(&held.socket)
+        };
+        let shard = self.shard(group.port).lock();
+        let sockets = shard.get(&group.port)?.sockets();
+        let candidates = sockets.iter().filter(matches);
+        let count = candidates.clone().count() as u64;
+        let pick = flow_hash(local, remote, Table::Groups).checked_rem(count)? as usize;
         candidates
             .clone()
-            .skip(pick as usize)
-            .chain(candidates.take(pick as usize))
+            .skip(pick)
+            .chain(candidates.take(pick))
             .find_map(|held| held.socket.upgrade())
     }
 
     /// Broadcast and multicast go to every match. Release the shard
     /// before visiting any socket, as a bind takes these in reverse order.
     pub fn recipients(&self, port: u16, dst: IpAddr, src: SocketAddr, index: u32) -> Vec<Arc<S>> {
-        self.shard(port)
-            .lock()
-            .iter()
-            .filter(|entry| {
-                entry.port == port
-                    && entry.takes(dst).is_some()
-                    && (entry.device == 0 || entry.device == index)
-                    && entry.remote.is_none_or(|peer| peer == src)
-            })
-            .filter_map(|entry| entry.socket.upgrade())
+        let shard = self.shard(port).lock();
+        let recipients = shard.get(&port).into_iter();
+        recipients
+            .flat_map(|holders| holders.recipients(dst, src, index))
+            .filter_map(Weak::upgrade)
             .collect()
     }
 
     /// The sockets in `shard` from place `from` on, at most `most`.
     pub fn sockets_from(&self, shard: usize, from: usize, most: usize) -> Vec<Option<Arc<S>>> {
         let shard = self.shards[shard].lock();
-        let held = shard.iter().skip(from).take(most);
-        held.map(|held| held.socket.upgrade()).collect()
+        let held = shard.values().flat_map(Holders::sockets);
+        let some = held.skip(from).take(most);
+        some.map(|held| held.socket.upgrade()).collect()
     }
+}
+
+/// What `take` makes of the first of `ports` that it takes, and how many it
+/// tried before.
+fn first<T>(
+    ports: impl Iterator<Item = u16>,
+    mut take: impl FnMut(u16) -> Option<T>,
+) -> Option<(T, usize)> {
+    for (tried, port) in ports.enumerate() {
+        if tried % TURN == TURN - 1 {
+            sched::reschedule_if_needed();
+        }
+        if let Some(taken) = take(port) {
+            return Some((taken, tried));
+        }
+    }
+    None
 }
