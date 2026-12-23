@@ -1,0 +1,178 @@
+//! Damaged records whose checksum fits, as a kernel with an error would write
+//! them. Reading one ends, takes no more memory than its length allows, and
+//! gives an error or a record that has exactly these bytes, but for sections of an
+//! unknown kind that say that they may be left out.
+
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+};
+
+use super::{sample, written};
+use crate::Record;
+
+/// Counts what each thread allocates.
+struct Counting;
+
+thread_local! {
+    static ALLOCATED: Cell<usize> = const { Cell::new(0) };
+}
+
+// SAFETY: the system's allocator does everything.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = ALLOCATED.try_with(|sum| sum.set(sum.get() + layout.size()));
+        // SAFETY: the caller sees to what the other one asks for.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        // SAFETY: as above.
+        unsafe { System.dealloc(at, layout) }
+    }
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+/// xorshift64*, for the same damage each time.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, end: usize) -> usize {
+        (self.next() % end as u64) as usize
+    }
+
+    /// A number as they stand in records, or one at the edge of what fits.
+    fn number(&mut self) -> u64 {
+        match self.below(4) {
+            0 => self.below(9) as u64,
+            1 => u64::MAX >> self.below(64),
+            2 => 1 << self.below(64),
+            _ => self.next(),
+        }
+    }
+}
+
+/// How often the record was read, and how often it even passed the checks.
+#[derive(Default)]
+struct Seen {
+    read: usize,
+    passed: usize,
+}
+
+/// `record` without the sections that a kernel may leave out.
+fn required(mut record: &[u8]) -> Vec<u8> {
+    let mut required = Vec::new();
+    while !record.is_empty() {
+        let len = u64::from_le_bytes(record[8..16].try_into().unwrap()) as usize;
+        let (section, rest) = record.split_at(16 + len);
+        if section[6] != 0 {
+            required.extend_from_slice(section);
+        }
+        record = rest;
+    }
+    required
+}
+
+fn try_to_read(bytes: &[u8], seen: &mut Seen) {
+    let before = ALLOCATED.get();
+    let record = Record::parse(bytes);
+    let checked = record.as_ref().map(sample::check);
+    let allocated = ALLOCATED.get() - before;
+    let most = 4096 + 16 * bytes.len();
+    assert!(allocated <= most, "{allocated} bytes for {}", bytes.len());
+    let passed = matches!(checked, Ok(Ok(())));
+    if let Ok(record) = record {
+        assert!(
+            written(&record).0 == required(bytes),
+            "read as something else"
+        );
+        seen.read += 1;
+        seen.passed += usize::from(passed);
+    }
+}
+
+#[test]
+fn records_cut_off_anywhere() {
+    for record in sample::both() {
+        let (bytes, _) = written(&record);
+        let mut seen = Seen::default();
+        for end in 0..bytes.len() {
+            try_to_read(&bytes[..end], &mut seen);
+        }
+        // Only what ends where a section does is a record, and the registers
+        // are the last section.
+        assert_eq!(seen.passed, 0);
+    }
+}
+
+#[test]
+fn records_with_any_byte_changed() {
+    for record in sample::both() {
+        let (mut bytes, _) = written(&record);
+        let mut seen = Seen::default();
+        for at in 0..bytes.len() {
+            let byte = bytes[at];
+            for changed in [byte ^ 1, byte ^ 0x80, 0, 0xff] {
+                bytes[at] = changed;
+                try_to_read(&bytes, &mut seen);
+            }
+            bytes[at] = byte;
+        }
+        // Most bytes are values, of which any will do.
+        assert!(seen.read > bytes.len());
+        assert!(seen.passed < seen.read);
+    }
+}
+
+#[test]
+fn records_with_random_damage() {
+    const ROUNDS: usize = 100_000;
+    let clean = sample::both().map(|record| written(&record).0);
+    let mut random = Random(0x5EED_0280);
+    let mut seen = Seen::default();
+    for round in 0..ROUNDS {
+        let mut bytes = clean[round % 2].clone();
+        for _ in 0..=random.below(3) {
+            let at = random.below(bytes.len() - 8);
+            let len = 1 + random.below(8);
+            match random.below(4) {
+                0 => {
+                    let number = random.number().to_le_bytes();
+                    bytes[at..at + len].copy_from_slice(&number[..len]);
+                }
+                1 => drop(bytes.drain(at..at + len)),
+                2 => {
+                    let number = random.number().to_le_bytes();
+                    bytes.splice(at..at, number[..len].iter().copied());
+                }
+                _ => {
+                    let from = random.below(bytes.len() - 8);
+                    bytes.copy_within(from..from + len, at);
+                }
+            }
+        }
+        try_to_read(&bytes, &mut seen);
+    }
+    assert!(seen.read > 0 && seen.read < ROUNDS);
+}
+
+#[test]
+fn bytes_that_are_no_record() {
+    let mut random = Random(0x0BAD_0280);
+    let mut seen = Seen::default();
+    for _ in 0..20_000 {
+        let len = random.below(200);
+        let bytes: Vec<u8> = (0..len).map(|_| random.number() as u8).collect();
+        try_to_read(&bytes, &mut seen);
+    }
+    assert_eq!(seen.read, 0);
+}
