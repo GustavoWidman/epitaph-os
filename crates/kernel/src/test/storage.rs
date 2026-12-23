@@ -21,7 +21,7 @@ use crate::{
     block::{
         cache::{page_address, store, Cache},
         loop_device::carry_out,
-        pages::{Lookup, Pages},
+        pages::{Look, Lookup, Pages},
         Batch, BlockDevice, BlockFile, Disk, Driver, Features, Limits, Op, Request, Segment,
         SECTOR_SIZE,
     },
@@ -46,6 +46,7 @@ pub(super) const TESTS: &[Test] = &[
     ("pages_outlive_reads", pages_outlive_reads),
     ("immediate_read_error", immediate_read_error),
     ("looked_up_as_it_fails", looked_up_as_it_fails),
+    ("found_together", found_together),
     ("swept_from_the_hand", swept_from_the_hand),
     ("device_short_of_memory", device_short_of_memory),
     ("reads_beside_writes", reads_beside_writes),
@@ -488,6 +489,46 @@ fn looked_up_as_it_fails() -> TestResult {
     })();
     is_over.store(true, Ordering::Release);
     read.and(join.wait(1))
+}
+
+/// A look at several slots hands out the ready pages in order and says which
+/// slots are empty, and goes past neither those nor a page being read.
+fn found_together() -> TestResult {
+    const EMPTY: core::ops::Range<u64> = 21..41;
+    const READING: u64 = 45;
+    const END: u64 = 70;
+    let pages = Pages::new();
+    let (device, _) = ram_device_with(Vec::new(), PAGE, |_| {});
+    let batch = Batch::new(&device);
+    let done = batch.completion();
+    for index in (0..END).filter(|index| !EMPTY.contains(index)) {
+        let page = Arc::new(Page::new().map_err(|_| "no memory for a page")?);
+        let is_taken = match index {
+            READING => pages.begin(index, &page, &done).is_ok(),
+            _ => pages.insert(index, page),
+        };
+        check(is_taken, "a slot was taken")?;
+    }
+    for start in 0..END {
+        let mut found = Look::default();
+        for index in start..END {
+            let page = found.ready(&pages, index, END);
+            let is_right = match (page, pages.get(index)) {
+                (Some(page), Lookup::Ready(wanted)) => Arc::ptr_eq(&page, &wanted),
+                (None, Lookup::Absent) => found.is_empty(index),
+                (None, Lookup::Loading(..)) => !found.is_empty(index),
+                _ => false,
+            };
+            check(is_right, "a look found something else than the slot holds")?;
+        }
+    }
+    batch.submit();
+    let mut found = Look::default();
+    let of_read = (READING - 2..END).filter_map(|index| found.ready(&pages, index, END));
+    check(
+        of_read.count() as u64 == END - READING + 2,
+        "a page was not found once it was read",
+    )
 }
 
 /// A sweep drops as many pages as it is asked for and no more, looks at no
