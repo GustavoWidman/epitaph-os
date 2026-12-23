@@ -148,13 +148,13 @@ impl Poller {
                 last = time::now();
             }
             let patience = Duration::from_millis(self.patience.load(Ordering::Relaxed).into());
-            match time::now() < last + patience {
-                true => sched::yield_now(),
-                false => {
-                    self.sleep();
-                    last = time::now();
-                }
+            if time::now() >= last + patience {
+                self.sleep();
+                last = time::now();
             }
+            // Only when its slice is over: who yields has the others run for
+            // a whole slice each, and would get one look for each of theirs.
+            sched::reschedule_if_needed();
         }
         // What it submitted ends with it.
         let me = sched::current();
