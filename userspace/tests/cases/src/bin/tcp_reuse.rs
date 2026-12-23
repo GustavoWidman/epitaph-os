@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use cases::fail;
 use cases::net::*;
+use cases::networks::Machine;
 
 const REUSEPORT_LISTENERS: usize = 4;
 const REUSEPORT_CONNECTIONS: usize = 64;
@@ -18,11 +19,15 @@ const REUSEPORT_CONNECTIONS: usize = 64;
 const DEFAULT_PORT_RANGE: (u16, u16) = (32768, 60999);
 
 fn main() {
-    bound_twice();
-    time_wait();
-    reuseport();
-    ephemeral_range();
-    time_wait_recycled();
+    // How many connections may wait in `TIME_WAIT` is limited in each network
+    // namespace, and other tests leave thousands in theirs.
+    Machine::new().on(|| {
+        bound_twice();
+        time_wait();
+        reuseport();
+        ephemeral_range();
+        time_wait_recycled();
+    });
 }
 
 fn localhost(port: u16) -> SocketAddr {
