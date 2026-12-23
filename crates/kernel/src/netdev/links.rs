@@ -1,7 +1,7 @@
 //! Interfaces that come, go, stand on others and move between network
 //! namespaces.
 
-use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
+use alloc::{collections::VecDeque, sync::Arc};
 use core::{mem, sync::atomic::Ordering};
 
 use abi::Errno;
@@ -17,13 +17,26 @@ use crate::{
     log,
     namespace::Net,
     percpu::{self, MAX_CPUS},
-    sync::{IrqSpinLock, Mutex},
+    sched,
+    sync::{self, IrqSpinLock, Mutex, MutexGuard},
 };
 
 /// Held by who makes, moves, joins or deletes an interface, so that nobody
 /// comes upon one that is nowhere for the moment, and what stands where
-/// changes one step at a time. What follows a change takes it never.
-static MOVING: IrqSpinLock<()> = IrqSpinLock::new(());
+/// changes one step at a time. What follows a change takes it never. A pile
+/// of interfaces takes long to take apart, so who waits for this sleeps, and
+/// who holds it has interrupts on. [`moving`] takes it.
+static MOVING: Mutex<()> = Mutex::new(());
+
+/// Held by the one who gets [`MOVING`] next.
+static NEXT: Mutex<()> = Mutex::new(());
+
+/// Takes [`MOVING`]. Who lets it go and takes it again at once finds the one
+/// that waited in [`NEXT`], and gets it after that one.
+fn moving() -> MutexGuard<'static, ()> {
+    let _next = NEXT.lock();
+    MOVING.lock()
+}
 
 /// Held by who gives a card another address, from what the card had to what
 /// its interface has in the end, so that of two changes one comes after the
@@ -124,7 +137,7 @@ pub fn add_ethernet(
         mtu: mtu.clamp(MIN_MTU, max_mtu),
         ..Wanted::default()
     };
-    let _moving = MOVING.lock();
+    let _moving = moving();
     let added = attach(&Net::INITIAL, &port, &wanted, None);
     added.expect("the first namespace takes interfaces")
 }
@@ -137,7 +150,7 @@ pub fn add_veth(
     origin: Origin,
 ) -> Result<Arc<Interface>, Errno> {
     let (port, peer) = veth::pair();
-    let _moving = MOVING.lock();
+    let _moving = moving();
     let second = attach(other.0, &peer, &other.1, Some(origin))?;
     attach(one.0, &port, &one.1, Some(origin)).inspect_err(|_| {
         let _ = detach(&second, None);
@@ -154,7 +167,7 @@ pub fn add(
     wanted: &Wanted,
     origin: Option<Origin>,
 ) -> Result<Arc<Interface>, Errno> {
-    let _moving = MOVING.lock();
+    let _moving = moving();
     let below = port.below();
     for lower in &below {
         let link = lower.link().ok_or(Errno::ENODEV)?;
@@ -214,7 +227,7 @@ fn ask(upper: &Port, lower: &Port, more: bool) {
 /// Makes `interface` a port of the bridge `master`, in the same namespace;
 /// it leaves the one it is a port of first.
 pub fn enslave(interface: &Interface, master: &Interface) -> Result<(), Errno> {
-    let _moving = MOVING.lock();
+    let _moving = moving();
     let port = &interface.port;
     let bridge = above::bridge_of(master).ok_or(Errno::EOPNOTSUPP)?;
     if port.interface().is_none() || master.port.interface().is_none() {
@@ -254,7 +267,7 @@ pub fn enslave(interface: &Interface, master: &Interface) -> Result<(), Errno> {
 
 /// Takes `interface` from the bridge it is a port of; whether it was one.
 pub fn release(interface: &Interface) -> bool {
-    let _moving = MOVING.lock();
+    let _moving = moving();
     release_port(&interface.port)
 }
 
@@ -332,7 +345,7 @@ fn detach(interface: &Interface, origin: Option<Origin>) -> Result<Link, Errno> 
 
 /// A physical device left the bus, possibly after moving namespaces.
 pub(crate) fn unplug(port: &Port) {
-    let _moving = MOVING.lock();
+    let _moving = moving();
     dismantle(port, None);
 }
 
@@ -342,7 +355,7 @@ pub fn delete(interface: &Interface, origin: Option<Origin>) -> Result<(), Errno
     if matches!(interface.what(), What::Card) {
         return Err(Errno::EOPNOTSUPP);
     }
-    let _moving = MOVING.lock();
+    let _moving = moving();
     if !dismantle(&interface.port, origin) {
         return Err(Errno::ENODEV);
     }
@@ -461,7 +474,7 @@ pub fn relocate(
     if interface.kind == Kind::Loopback || above::bridge_of(interface).is_some() {
         return Err(Errno::EINVAL);
     }
-    let _moving = MOVING.lock();
+    let _moving = moving();
     let own = interface.name.as_bytes();
     let config = net.config();
     let name = match (config.free_name(own), name) {
@@ -502,35 +515,87 @@ fn settle(port: &Port) {
     above::follow(port, Some(false));
 }
 
+/// Lets others have the CPU between two interfaces of many.
+fn rest() {
+    sync::check_unlocked();
+    sched::reschedule_if_needed();
+}
+
 /// Takes the interfaces out of `net`, whose last hold went: a card goes back
-/// to the first namespace, and the others are gone.
+/// to the first namespace, and the others are gone. It takes a hold to put one
+/// there, so none comes. Each goes by itself, and in between others may run and
+/// change their interfaces.
 pub fn end(net: &Net) {
-    let _moving = MOVING.lock();
-    let links: Vec<Link> = net.config().links.clone();
-    for link in &links {
-        if !matches!(link.interface.what(), What::Card) {
-            dismantle(&link.interface.port, None);
-        }
-    }
-    for link in links {
-        let interface = &link.interface;
-        if interface.kind == Kind::Loopback || detach(interface, None).is_err() {
-            continue;
-        }
-        let initial = &Net::INITIAL;
-        let own = interface.name.as_bytes();
-        let free = initial.config().free_name(own).is_ok();
-        let wanted = Wanted {
-            name: if free { own } else { b"dev%d" },
-            mac: interface.mac,
-            mtu: link.mtu.max(MIN_MTU),
-            ..Wanted::default()
-        };
-        let _ = attach(initial, &interface.port, &wanted, None);
-        settle(&interface.port);
+    while take_one(net) {
+        rest();
     }
     net.stop();
     neighbor::end(net);
     #[cfg(feature = "ktest")]
     crate::test::net::ended(net);
+}
+
+/// Takes one interface out of `net`, which is ending, or a port from a bridge
+/// there; false when only `lo` is left. What stands on an interface goes
+/// before it and the cards go last.
+fn take_one(net: &Net) -> bool {
+    let _moving = moving();
+    let config = net.config();
+    let is_card = |link: &&Link| matches!(link.interface.what(), What::Card);
+    let Some(link) = config.links.iter().find(|link| !is_card(link)) else {
+        let mut cards = config.links.iter();
+        let card = cards.find(|link| link.interface.kind != Kind::Loopback);
+        return card.is_some_and(|card| {
+            let is_back = send_back(card);
+            debug_assert!(is_back, "a card stays in a namespace that ends");
+            is_back
+        });
+    };
+    let mut port = link.interface.port.clone();
+    while let Some(upper) = upper_in(net, &port) {
+        port = upper;
+    }
+    if let What::Bridge(bridge) = port.what() {
+        if let Some(member) = bridge.members().last() {
+            let has_left = release_port(member);
+            debug_assert!(has_left, "a port stays in a bridge that ends");
+            return has_left;
+        }
+    }
+    let is_gone = dismantle(&port, None);
+    debug_assert!(is_gone, "an interface stays in a namespace that ends");
+    is_gone
+}
+
+/// One that stands on `port`, or on the other end of its `veth`, as far as
+/// they are in `net`. What stands on one in another namespace goes with it:
+/// its users could put more there for ever.
+fn upper_in(net: &Net, port: &Arc<Port>) -> Option<Arc<Port>> {
+    let ends = [Some(port.clone()), port.peer()];
+    let here = |port: &Arc<Port>| port.interface().is_some_and(|held| held.net == *net);
+    let mut above = ends.into_iter().flatten().filter(here);
+    above.find_map(|port| {
+        let above = port.above()?;
+        above.vlans.last().or(above.macvlans.last()).cloned()
+    })
+}
+
+/// Moves the card of `link` to the first namespace; whether it left its own.
+fn send_back(link: &Link) -> bool {
+    let interface = &link.interface;
+    if detach(interface, None).is_err() {
+        return false;
+    }
+    let initial = &Net::INITIAL;
+    let own = interface.name.as_bytes();
+    let free = initial.config().free_name(own).is_ok();
+    let wanted = Wanted {
+        name: if free { own } else { b"dev%d" },
+        mac: interface.mac,
+        mtu: link.mtu.max(MIN_MTU),
+        ..Wanted::default()
+    };
+    let _ = attach(initial, &interface.port, &wanted, None);
+    settle(&interface.port);
+    true
 }

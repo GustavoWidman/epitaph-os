@@ -26,6 +26,7 @@ use spin::Once;
 
 use super::{check, sched::Join, Test, TestResult};
 use crate::{
+    arch::{Arch, Cpu, CurrentArch},
     mm,
     namespace::{skip_inodes, Net, NetNs},
     netdev::{
@@ -766,6 +767,7 @@ fn wait_for_work() -> TestResult {
 static WATCHED: AtomicU64 = AtomicU64::new(0);
 static ENDS: AtomicUsize = AtomicUsize::new(0);
 static ON_WORKER: AtomicBool = AtomicBool::new(false);
+static INTERRUPTIBLE: AtomicBool = AtomicBool::new(false);
 
 /// Called at the end of interface teardown, once for the whole namespace.
 pub(crate) fn ended(net: &Net) {
@@ -774,6 +776,9 @@ pub(crate) fn ended(net: &Net) {
             sched::current().name() == "orphaned_work",
             Ordering::Relaxed,
         );
+        let enabled = CurrentArch::cpu().disable_interrupts();
+        CurrentArch::cpu().restore_interrupts(enabled);
+        INTERRUPTIBLE.store(enabled, Ordering::Relaxed);
         ENDS.fetch_add(1, Ordering::Release);
     }
 }
@@ -816,6 +821,10 @@ fn last_hold_in_interrupt() -> TestResult {
     check(
         ON_WORKER.load(Ordering::Relaxed),
         "teardown ran outside orphaned_work",
+    )?;
+    check(
+        INTERRUPTIBLE.load(Ordering::Relaxed),
+        "interfaces went with interrupts masked",
     )?;
     check(
         cred::NsCount::next_after(id - 1).is_none_or(|(next, ..)| next != id),
