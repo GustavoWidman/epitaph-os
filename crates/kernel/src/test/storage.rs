@@ -1051,6 +1051,8 @@ fn ext4_commit_under_way() -> TestResult {
     /// changes a block and a quarter: two transactions hold fewer than this.
     const DIRS: usize = 7500;
     const EACH: usize = 100;
+    /// More than one transaction holds.
+    const PAST_ONE: usize = 4000;
     const LONGEST: Duration = Duration::from_secs(20);
     /// Keeps the writes it gets for itself while it is told to.
     struct Slow {
@@ -1138,23 +1140,31 @@ fn ext4_commit_under_way() -> TestResult {
         })?;
     }
     let so_far = || made.load(Ordering::Acquire);
-    within("a full transaction started no commit", &|| {
-        !driver.kept.lock().is_empty()
-    })?;
-    let before = so_far();
-    within("changes waited for the disk", &|| {
-        so_far() >= before + 5 * EACH
-    })?;
-    let last = AtomicUsize::new(before);
-    within("changes never stopped", &|| {
-        sched::sleep(Duration::from_millis(100));
-        last.swap(so_far(), Ordering::Relaxed) == so_far()
-    })?;
-    check(so_far() < DIRS, "a transaction grew past its limit")?;
+    let watched = (|| {
+        within("a full transaction started no commit", &|| {
+            !driver.kept.lock().is_empty()
+        })?;
+        // The commit takes the transaction out before its first write. By
+        // then the next one may be nearly full, and `before` near the end.
+        let before = so_far();
+        within("changes waited for the disk", &|| {
+            so_far() >= PAST_ONE.min(before + 5 * EACH)
+        })?;
+        let last = AtomicUsize::new(so_far());
+        within("changes never stopped", &|| {
+            sched::sleep(Duration::from_millis(100));
+            last.swap(so_far(), Ordering::Relaxed) == so_far()
+        })?;
+        check(so_far() < DIRS, "a transaction grew past its limit")
+    })();
+    // Also after a failure: neither the thread nor a commit may run into the
+    // tests after this one.
     drop(busy);
-    maker.wait(1)?;
+    let all_made = maker.wait(1);
     fs.unmounted();
     drop(fs);
+    watched?;
+    all_made?;
 
     let image = core::mem::take(&mut *ram.bytes.lock());
     let fs = ext4::Filesystem::open(ImageSource(&image), ext4::Options { read_only: true })
