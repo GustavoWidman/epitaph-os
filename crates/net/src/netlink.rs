@@ -53,6 +53,12 @@ pub mod kind {
     pub const GET_CLASS: u16 = 42;
     pub const NEW_STATS: u16 = 92;
     pub const GET_STATS: u16 = 94;
+    pub const NEW_NEXTHOP: u16 = 104;
+    pub const DEL_NEXTHOP: u16 = 105;
+    pub const GET_NEXTHOP: u16 = 106;
+    pub const NEW_NEXTHOP_BUCKET: u16 = 116;
+    pub const DEL_NEXTHOP_BUCKET: u16 = 117;
+    pub const GET_NEXTHOP_BUCKET: u16 = 118;
     /// `RTM_MAX`: the last type `NETLINK_ROUTE` gives a meaning.
     pub const MAX: u16 = 123;
 }
@@ -351,6 +357,24 @@ pub mod nda {
     pub const VLAN: u16 = 5;
     pub const IFINDEX: u16 = 8;
     pub const MASTER: u16 = 9;
+}
+
+/// Attributes of a nexthop, `NHA_*`.
+pub mod nha {
+    pub const ID: u16 = 1;
+    pub const OIF: u16 = 5;
+    pub const GROUPS: u16 = 9;
+    pub const MASTER: u16 = 10;
+    pub const FDB: u16 = 11;
+    pub const RES_BUCKET: u16 = 13;
+    pub const OP_FLAGS: u16 = 14;
+
+    /// The flags a request may have in `OP_FLAGS`: for the counts of the
+    /// kernel and for those of the hardware.
+    pub const KNOWN_OP_FLAGS: u32 = 0x3;
+    /// In `RES_BUCKET`.
+    pub const BUCKET_INDEX: u16 = 1;
+    pub const BUCKET_NEXTHOP: u16 = 3;
 }
 
 /// Multicast groups, `RTNLGRP_*`.
@@ -734,6 +758,35 @@ impl Body for RuleBody {
     fn emit(&self, out: &mut Room) {
         out.extend([self.family, self.dst_len, self.src_len, self.tos]);
         out.extend([self.table, 0, 0, self.action]);
+        out.extend(self.flags.to_ne_bytes());
+    }
+}
+
+/// `struct nhmsg`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NexthopBody {
+    pub family: u8,
+    pub scope: u8,
+    pub protocol: u8,
+    pub reserved: u8,
+    pub flags: u32,
+}
+
+impl Body for NexthopBody {
+    const LEN: usize = 8;
+
+    fn parse(bytes: &[u8]) -> NexthopBody {
+        NexthopBody {
+            family: bytes[0],
+            scope: bytes[1],
+            protocol: bytes[2],
+            reserved: bytes[3],
+            flags: word(bytes, 4),
+        }
+    }
+
+    fn emit(&self, out: &mut Room) {
+        out.extend([self.family, self.scope, self.protocol, self.reserved]);
         out.extend(self.flags.to_ne_bytes());
     }
 }
@@ -1181,6 +1234,13 @@ mod tests {
             scope: 253,
             kind: 1,
             flags: 0x200,
+        });
+        check(NexthopBody {
+            family: 2,
+            scope: 253,
+            protocol: 3,
+            reserved: 1,
+            flags: 4,
         });
         check(NeighborBody {
             family: 2,

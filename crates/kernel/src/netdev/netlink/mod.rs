@@ -30,6 +30,7 @@ mod info;
 mod link;
 mod neighbor;
 mod netfilter;
+mod nexthop;
 mod request;
 mod route;
 mod rule;

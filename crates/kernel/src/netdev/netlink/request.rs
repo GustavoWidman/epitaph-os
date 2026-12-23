@@ -14,7 +14,7 @@ use abi::{
 };
 use net::netlink::{flags as nlm, group, kind, Attributes, Body, Error, Header, Message, Writer};
 
-use super::{address, bridge, link, neighbor, route, rule, stats, Rights};
+use super::{address, bridge, link, neighbor, nexthop, route, rule, stats, Rights};
 use crate::{
     namespace::Net,
     netdev::config::{Change, Config, Origin},
@@ -146,6 +146,8 @@ fn change_or_get(
         kind::GET_ROUTE => return route::get(net, request, reply),
         kind::GET_NEIGHBOR => return neighbor::get(net, request, reply),
         kind::GET_STATS => return stats::get(net, asker.strict, request, reply),
+        kind::GET_NEXTHOP | kind::DEL_NEXTHOP => nexthop::find(request)?,
+        kind::GET_NEXTHOP_BUCKET => nexthop::find_bucket(request)?,
         kind::SET_LINK | kind::DEL_LINK if bridges => bridge::change_link(net, request)?,
         kind::NEW_NEIGHBOR | kind::DEL_NEIGHBOR if bridges => {
             bridge::change_station(net, request)?;
@@ -355,6 +357,8 @@ fn dump(net: &Net, asker: &Asker, family: u8, request: &Message, header: Header)
         kind::GET_NEIGHBOR => neighbor::dump(strict, family, request, header),
         kind::GET_RULE => rule::dump(strict, family, request, header),
         kind::GET_STATS => stats::dump(strict, request, header),
+        kind::GET_NEXTHOP => nexthop::dump(request, header),
+        kind::GET_NEXTHOP_BUCKET => nexthop::dump_buckets(request, header),
         _ => return Err(Errno::EOPNOTSUPP.into()),
     };
     Ok(dump.unwrap_or_else(|mut refused| {
