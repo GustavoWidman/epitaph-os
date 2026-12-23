@@ -37,7 +37,7 @@ use clap::{ArgGroup, Args, ValueEnum};
 pub(crate) use self::bench::{run as bench, Options as BenchOptions};
 
 use self::catalog::{Boot, BootKind, Kernel};
-use self::report::{Entry, ExpectedFailures, Outcome};
+use self::report::{Entry, ExpectedFailures, Outcome, Raw, Status};
 use crate::commands::build::Flavor;
 use crate::commands::DiskDevice;
 use crate::platform::{Accel, AccelChoice, Target};
@@ -465,11 +465,7 @@ pub(super) fn judge(
     let boot_name = boot.name();
     let results = report.results.into_iter();
     results
-        .filter(|raw| {
-            raw.name == boot_name
-                || options.filters.is_empty()
-                || matches_any(&raw.name, &options.filters)
-        })
+        .filter(|raw| is_told(raw, boot, &options.filters))
         .filter(|raw| !matches_any(&raw.name, &options.skip))
         .map(|raw| {
             let outcome = expected_failures.outcome(boot.kernel, boot.target, &raw);
@@ -487,6 +483,17 @@ pub(super) fn judge(
             }
         })
         .collect()
+}
+
+/// Whether a run with `filters` tells of `raw`. A script that failed may be why
+/// a test beside it did, which waited for what the script was to type.
+fn is_told(raw: &Raw, boot: &Boot, filters: &[String]) -> bool {
+    let failed_script =
+        raw.status == Status::Fail && boot.scripts.iter().any(|script| script.name == raw.name);
+    failed_script
+        || raw.name == boot.name()
+        || filters.is_empty()
+        || matches_any(&raw.name, filters)
 }
 
 /// The most boots of Linux that a run does again. When more than these fail,
@@ -716,6 +723,20 @@ mod tests {
             shared: vec![],
             variant: catalog::Variant::default(),
         }
+    }
+
+    #[test]
+    fn a_script_that_failed_is_told_of_though_nobody_named_it() {
+        let script = expect::parse("types", "boot disk\nexpect ready\n").unwrap();
+        let mut boot = disk_boot(catalog::Image::Disk, &["disk::reads"]);
+        boot.scripts = vec![&script];
+        let filters = ["disk::reads".to_string()];
+        let failed = |name: &str| Raw::fail(name.to_string(), None, "it did".to_string());
+        assert!(is_told(&failed("console::types"), &boot, &filters));
+        assert!(is_told(&failed("disk::reads"), &boot, &filters));
+        assert!(!is_told(&failed("disk::writes"), &boot, &filters));
+        let passed = Raw::pass("console::types".to_string(), Duration::ZERO);
+        assert!(!is_told(&passed, &boot, &filters));
     }
 
     #[test]
