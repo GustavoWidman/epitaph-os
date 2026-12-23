@@ -36,12 +36,12 @@ use super::{
     diag::Shown,
     errno,
     filter::Filter,
-    initial_sequence, now,
+    now,
     pair::{self, End, Given, Pair, Wish},
     ports::{Held, Hold, Holder, ReuseportGroup, Taker},
-    scoped, sent_hash,
+    scoped, starts,
     stats::Stat,
-    Common, Family, Origin, Owner, Path, Queue, Seen, Sender, Sent, SEGMENT_LIMIT,
+    Common, Family, Origin, Owner, Path, Queue, Seen, Sender, SEGMENT_LIMIT,
 };
 use crate::{
     fs::nameless::socket_inode,
@@ -943,7 +943,7 @@ impl TcpSocket {
         let (remote, path) = (start.remote, start.path);
         let local = SocketAddr::new(start.hold.addr, port);
         let key = (local, scoped(remote, state.options.common.device));
-        let mut iss = initial_sequence(local, remote);
+        let (mut iss, ts_offset) = starts(local, remote);
         match tables.connections.add(&self.net, key, self.this(), choice) {
             Ok(None) => {}
             Ok(Some(old)) => {
@@ -968,7 +968,6 @@ impl TcpSocket {
                 })?;
             }
         }
-        let ts_offset = sent_hash(local, remote, Sent::Timestamps) as u32;
         let config = state.options.config(path);
         let sender = state.sender();
         let start = now();
@@ -2606,8 +2605,8 @@ impl TcpSocket {
         );
         let mut state = child.state.lock();
         let config = options.config(path);
-        let iss = begin.unwrap_or_else(|| initial_sequence(local, remote));
-        let ts_offset = sent_hash(local, remote, Sent::Timestamps) as u32;
+        let (iss, ts_offset) = starts(local, remote);
+        let iss = begin.unwrap_or(iss);
         let connection = Connection::accept(config, local, remote, segment, iss, ts_offset, now());
         let begins = connection.begins();
         state.phase = Phase::Connected(connection);
