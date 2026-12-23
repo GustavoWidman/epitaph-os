@@ -788,23 +788,25 @@ impl UdpSocket {
         timeout.map(|timeout| crate::time::now() + timeout)
     }
 
-    /// A datagram for this socket, which arrived on interface `index`.
-    fn deliver(&self, datagram: &Datagram, index: u32, mut message: Message) {
+    /// A datagram for this socket, which ran over interface `came_by`.
+    fn deliver(&self, datagram: &Datagram, came_by: u32, mut message: Message) {
         let end = datagram.upper + udp::HEADER + message.data.len();
         let queued = {
             let mut state = self.state.lock();
             let allow = if state.remote.is_some() {
-                self.group.receive_udp(&mut state.ingress, datagram, index)
+                self.group
+                    .receive_udp(&mut state.ingress, datagram, came_by)
             } else {
-                self.group.receive(datagram, index)
+                self.group.receive(datagram, came_by)
             };
             if !allow {
                 return;
             }
             let limit = state.options.receive_space();
-            let keep = state
-                .filter
-                .keep_datagram(&self.net, datagram, datagram.upper..end, index);
+            let keep =
+                state
+                    .filter
+                    .keep_datagram(&self.net, datagram, datagram.upper..end, came_by);
             message.data.truncate(keep.saturating_sub(udp::HEADER));
             message.arrival.at = state.options.stamps.now();
             message.arrival.drops = state.drops as u32;
@@ -978,8 +980,15 @@ pub fn socket_for(net: &Net, local: SocketAddr, remote: SocketAddr, index: u32) 
     Some(state.options.seen(state.local.map(|local| local.ip())))
 }
 
-/// A datagram arriving for UDP.
-pub fn input(datagram: &Datagram, index: u32, group: bool, meta: &super::Meta, out: &mut Queue) {
+/// A datagram arriving for UDP on interface `index`, for filters on `came_by`.
+pub fn input(
+    datagram: &Datagram,
+    index: u32,
+    came_by: u32,
+    group: bool,
+    meta: &super::Meta,
+    out: &mut Queue,
+) {
     let (stats, v6) = (&out.net.inet.stats, datagram.dst.is_ipv6());
     let (header, data) = match datagram.udp() {
         Ok(parts) => parts,
@@ -992,16 +1001,17 @@ pub fn input(datagram: &Datagram, index: u32, group: bool, meta: &super::Meta, o
         }
     };
     let from = SocketAddr::new(datagram.src, header.src_port);
+    let reached = out.net.interface_reached(datagram.dst, index);
     let ports = &out.net.inet.udp;
     let deliver = |socket: &UdpSocket, data| {
         let segment = datagram.packet.gso;
         let mut message = Message {
-            from: super::scoped(from, index),
+            from: super::scoped(from, reached),
             arrival: Arrival {
                 port: header.dst_port,
                 mark: meta.mark,
                 priority: meta.priority,
-                ..Arrival::of(datagram, index)
+                ..Arrival::of(datagram, reached)
             },
             data,
         };
@@ -1011,12 +1021,12 @@ pub fn input(datagram: &Datagram, index: u32, group: bool, meta: &super::Meta, o
                 for packet in segments.unwrap_or_default() {
                     let Ok(one) = ip::parse(packet) else { return };
                     let Ok((_, data)) = one.udp() else { return };
-                    socket.deliver(&one, index, Message { data, ..message });
+                    socket.deliver(&one, came_by, Message { data, ..message });
                 }
             }
             _ => {
                 message.arrival.segment = segment;
-                socket.deliver(datagram, index, message);
+                socket.deliver(datagram, came_by, message);
             }
         }
     };
@@ -1041,7 +1051,7 @@ pub fn input(datagram: &Datagram, index: u32, group: bool, meta: &super::Meta, o
             stats.count(v6, Stat::UdpIgnoredMulti);
         }
     } else if let Some(socket) =
-        ports.lookup(header.dst_port, datagram.dst, from, Some(index), |_| true)
+        ports.lookup(header.dst_port, datagram.dst, from, Some(reached), |_| true)
     {
         deliver(&socket, data);
     } else {

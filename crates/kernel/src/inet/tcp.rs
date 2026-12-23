@@ -2380,7 +2380,7 @@ impl TcpSocket {
         let after = {
             let mut state = self.look();
             let sender = state.sender();
-            if !state.group.receive(arrived.datagram, arrived.index) {
+            if !state.group.receive(arrived.datagram, arrived.came_by) {
                 return true;
             }
             let keep = arrived.kept(&state.filter);
@@ -2469,7 +2469,7 @@ impl TcpSocket {
     ) {
         let (options, filter, path, group, groups, gate, reuseport) = {
             let mut state = self.state.lock();
-            if !state.group.receive(arrived.datagram, arrived.index)
+            if !state.group.receive(arrived.datagram, arrived.came_by)
                 || arrived.kept(&state.filter) == 0
             {
                 return;
@@ -2516,8 +2516,9 @@ impl TcpSocket {
         let datagram = arrived.datagram;
         let v4 = datagram.dst.is_ipv4();
         let of_v4 = v4.then_some(&mut common.multicast);
+        let reached = arrived.reached();
         for multicast in of_v4.into_iter().chain([&mut common.multicast6]) {
-            multicast.index = arrived.index;
+            multicast.index = reached;
             multicast.hops = datagram.ttl;
         }
         let child = TcpSocket::with(
@@ -2846,19 +2847,27 @@ impl Expiry for TcpSocket {
     }
 }
 
-/// The datagram that brought a segment, and the interface it came by.
+/// The datagram that brought a segment.
 #[derive(Clone, Copy)]
 struct Arrived<'a> {
     net: &'a Net,
     datagram: &'a Datagram,
+    /// The interface it is of.
     index: u32,
+    /// The one it ran over, which filters see.
+    came_by: u32,
 }
 
 impl Arrived<'_> {
+    /// The interface that it came to, for the sockets it may be for.
+    fn reached(&self) -> u32 {
+        self.net.interface_reached(self.datagram.dst, self.index)
+    }
+
     /// How much of the segment `filter` keeps, its header included.
     fn kept(&self, filter: &Filter) -> usize {
         let range = self.datagram.upper..self.datagram.end;
-        filter.keep_datagram(self.net, self.datagram, range, self.index)
+        filter.keep_datagram(self.net, self.datagram, range, self.came_by)
     }
 }
 
@@ -2927,8 +2936,8 @@ pub fn socket_for(net: &Net, local: SocketAddr, remote: SocketAddr, index: u32) 
     Some(state.seen())
 }
 
-/// A segment arriving for TCP on interface `index`.
-pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
+/// A segment arriving for TCP on interface `index`, for filters on `came_by`.
+pub fn input(datagram: &Datagram, index: u32, came_by: u32, out: &mut Queue) {
     let net = out.net;
     let stats = &net.inet.stats;
     stats.count(datagram.dst.is_ipv6(), Stat::TcpIn);
@@ -2946,6 +2955,7 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
         net,
         datagram,
         index,
+        came_by,
     };
     let local = SocketAddr::new(datagram.dst, segment.header.dst_port);
     let remote = SocketAddr::new(datagram.src, segment.header.src_port);
@@ -2964,7 +2974,8 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
     if syn {
         let listening = |entry: &Entry<TcpSocket>| entry.listening;
         let ports = &net.inet.tcp;
-        let listener = ports.lookup(local.port(), local.ip(), remote, Some(index), listening);
+        let reached = Some(arrived.reached());
+        let listener = ports.lookup(local.port(), local.ip(), remote, reached, listening);
         if let Some(listener) = listener {
             listener.syn(&segment, arrived, local, remote, out);
             return;
