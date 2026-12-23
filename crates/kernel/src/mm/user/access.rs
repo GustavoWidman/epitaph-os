@@ -57,6 +57,22 @@ impl AddressSpace {
         Ok(word)
     }
 
+    /// Writes a word that other threads may be waiting for: with one store if
+    /// it is aligned, as [`AddressSpace::copy_to_user`] can store twice, and
+    /// what another thread put there after the first would be lost.
+    pub fn store_word(&mut self, addr: VirtAddr, word: u32) -> Result<(), Errno> {
+        if !addr.as_u64().is_multiple_of(4) {
+            return self.copy_to_user(addr, &word.to_ne_bytes());
+        }
+        self.for_each_chunk(addr, 4, Access::Write, true, |chunk| {
+            // SAFETY: the word is aligned, so it lies in one page, which
+            // this maps; others that map it use it as an atomic.
+            let to = unsafe { AtomicU32::from_ptr(chunk.as_mut_ptr().cast()) };
+            to.store(word, Ordering::Release);
+            true
+        })
+    }
+
     /// Reads for a debugger, without `check_protection` also what is
     /// `PROT_NONE`.
     pub fn peek(

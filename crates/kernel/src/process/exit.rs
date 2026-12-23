@@ -62,13 +62,10 @@ pub fn exit_thread(status: ExitStatus) -> ! {
         }
         let clear_child_tid = thread.clear_child_tid.swap(0, Ordering::Relaxed);
         if let (Some(mm), true) = (&mm, clear_child_tid != 0) {
-            // The word may be in swap, or in a file page to read.
-            let cleared = mm.with_faults(|space| {
-                space.copy_to_user(
-                    crate::mm::VirtAddr::new(clear_child_tid),
-                    &0u32.to_ne_bytes(),
-                )
-            });
+            // The word may be in swap, or in a file page to read. In musl it is
+            // a lock that this lets go of, which another thread takes at once.
+            let word = crate::mm::VirtAddr::new(clear_child_tid);
+            let cleared = mm.with_faults(|space| space.store_word(word, 0));
             if cleared.is_ok() {
                 futex::wake_address(mm, clear_child_tid, 1);
             }
