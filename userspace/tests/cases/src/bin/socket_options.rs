@@ -16,6 +16,8 @@ const SO_OOBINLINE: i32 = 10;
 const SO_NO_CHECK: i32 = 11;
 const SO_PRIORITY: i32 = 12;
 const SO_RCVLOWAT: i32 = 18;
+const SO_BINDTODEVICE: i32 = 25;
+const SO_BINDTOIFINDEX: i32 = 62;
 const TCP_LINGER2: i32 = 8;
 const TCP_WINDOW_CLAMP: i32 = 10;
 const TCP_FASTOPEN: i32 = 23;
@@ -113,6 +115,59 @@ fn general(fd: &impl AsRawFd, family: i32, kind: i32) {
     lengths(fd, SOL_SOCKET, SO_LINGER, 8);
 }
 
+/// A socket of any family can be tied to an interface, once by anyone and
+/// again by who may have raw sockets.
+fn interface(fd: &impl AsRawFd, privileged: bool) {
+    // What reading the name gives with so much room.
+    let name = |room: usize| {
+        let mut name = [0xaa_u8; 16];
+        let mut length = room as u32;
+        // SAFETY: `name` holds at least `room` bytes.
+        let result = unsafe {
+            raw::getsockopt(
+                fd.as_raw_fd(),
+                SOL_SOCKET,
+                SO_BINDTODEVICE,
+                name.as_mut_ptr().cast(),
+                &mut length,
+            )
+        };
+        match result {
+            0 => Ok(name[..length as usize].to_vec()),
+            _ => Err(std::io::Error::last_os_error().raw_os_error().unwrap()),
+        }
+    };
+    let set = |name: &[u8]| {
+        set_opt(fd, SOL_SOCKET, SO_BINDTODEVICE, name)
+            .err()
+            .map_or(0, |e| e.raw_os_error().unwrap())
+    };
+    let lo = if_index("lo");
+    let bound = || get_int(fd, SOL_SOCKET, SO_BINDTOIFINDEX).unwrap();
+    if !privileged {
+        assert_eq!((bound(), name(0)), (0, Ok(vec![])));
+        assert_eq!(set(b"none-such\0"), 19);
+        assert_eq!(set(b"lo"), 0);
+        assert_eq!((bound(), name(16)), (lo, Ok(b"lo\0".to_vec())));
+        assert_eq!(name(15), Err(22));
+        assert_eq!(set(b"lo"), 1);
+        check(
+            fd,
+            SOL_SOCKET,
+            SO_BINDTOIFINDEX,
+            lo,
+            &[(0, 1, lo), (-1, 1, lo)],
+        );
+        return;
+    }
+    // An index is taken without a look at whether there is one.
+    let rows = [(lo, 0, lo), (-1, 22, lo), (9999, 0, 9999)];
+    check(fd, SOL_SOCKET, SO_BINDTOIFINDEX, 0, &rows);
+    assert_eq!(name(16), Err(19));
+    assert_eq!((set(b"lo\0"), bound()), (0, lo));
+    assert_eq!((set(b""), bound()), (0, 0));
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     Idle,
@@ -168,10 +223,15 @@ fn main() {
         (AF_INET6, SOCK_DGRAM),
     ]
     .map(|(family, kind)| (socket(family, kind).unwrap(), family, kind));
+    for (fd, family, kind) in &sockets {
+        eprintln!("family {family} type {kind} on an interface");
+        interface(fd, true);
+    }
     // Open the packet socket before dropping both NET_RAW and NET_ADMIN.
     become_user(USER, GROUP, &[]);
     for (fd, family, kind) in sockets {
         general(&fd, family, kind);
+        interface(&fd, false);
     }
     for (family, addr) in [(AF_INET, "127.0.0.1:0"), (AF_INET6, "[::1]:0")] {
         tcp(&socket(family, SOCK_STREAM).unwrap(), State::Idle);

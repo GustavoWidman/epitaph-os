@@ -1183,15 +1183,20 @@ pub mod net {
     }
 
     /// Sets the option `name` of `level` to `value`.
-    pub fn set_opt<T>(fd: &impl AsRawFd, level: c_int, name: c_int, value: &T) -> io::Result<()> {
-        // SAFETY: `value` is valid for `size_of::<T>()` bytes.
+    pub fn set_opt<T: ?Sized>(
+        fd: &impl AsRawFd,
+        level: c_int,
+        name: c_int,
+        value: &T,
+    ) -> io::Result<()> {
+        // SAFETY: `value` is valid for `size_of_val(value)` bytes.
         check(unsafe {
             raw::setsockopt(
                 fd.as_raw_fd(),
                 level,
                 name,
                 (value as *const T).cast(),
-                size_of::<T>() as u32,
+                size_of_val(value) as u32,
             )
         })
         .map(drop)
