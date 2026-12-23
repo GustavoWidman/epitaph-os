@@ -230,6 +230,10 @@ pub fn idle() -> ! {
             tlb::rest();
             let timer = cpu.sched.lock().armed;
             cpu.idle.halt(timer);
+            #[cfg(feature = "ktest")]
+            if time::now() < timer && !cpu.sched.lock().waits() {
+                EMPTY_HALTS[cpu.id].fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -272,6 +276,12 @@ pub(crate) fn is_host_busy() -> bool {
 #[cfg(feature = "ktest")]
 pub(crate) static KICKS: [core::sync::atomic::AtomicU64; percpu::MAX_CPUS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; percpu::MAX_CPUS];
+
+/// How many halts of each CPU ended before its timer came and left it nothing to
+/// do. A machine may end one for no reason.
+#[cfg(feature = "ktest")]
+pub(crate) static EMPTY_HALTS: [AtomicU32; percpu::MAX_CPUS] =
+    [const { AtomicU32::new(0) }; percpu::MAX_CPUS];
 
 /// Makes a thread that runs `body` on `cpus`, and returns what queues it on the
 /// calling CPU and tells nobody.

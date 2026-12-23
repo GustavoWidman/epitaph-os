@@ -17,7 +17,7 @@ use vfs::{OpenFile, PollEvents, SleepyMutex};
 use super::{check, sched::Join, Test, TestResult};
 use crate::{
     arch::{Arch, Cpu, CurrentArch, Paging, Platform},
-    console, irq,
+    console, irq, kprintln,
     mm::{
         self, frame,
         paging::{self, PageFlags},
@@ -661,10 +661,12 @@ fn late_task() -> TestResult {
 /// what the first naps teach it. While the host takes much, or does not say how
 /// much, it does not watch if its own timer comes first, nor for a spell after
 /// it stood still. While the host takes little it watches in spite of both, but
-/// for less long after each nap and soon not at all.
+/// for less long after each nap and soon not at all. A halt that ends for no
+/// reason has it watch once more, as it takes that for word from others.
 fn idle_watch() -> TestResult {
-    /// Rounds that count, and all of them, as a busy host spoils some.
-    const ROUNDS: u32 = 10;
+    /// Rounds that count, and all of them, as a busy host spoils some: it takes
+    /// too much, or wakes a CPU so late that this never learns to watch.
+    const ROUNDS: usize = 10;
     const TRIES: u32 = 100;
 
     let mut online = percpu::online().iter();
@@ -686,8 +688,9 @@ fn idle_watch() -> TestResult {
                 plant::areas();
             }
             let mut seen = Vec::new();
+            let has_learnt = |round: &&Round| round.watched & 1 != 0;
             for _ in 0..TRIES {
-                if seen.len() == ROUNDS as usize {
+                if seen.iter().filter(has_learnt).count() == ROUNDS {
                     break;
                 }
                 let was_closed = sched::gate() == Some(false);
@@ -697,15 +700,11 @@ fn idle_watch() -> TestResult {
                     false => sched::sleep(Watcher::LONG),
                 }
             }
-            if seen.len() == ROUNDS as usize {
-                let first = seen.iter().any(|round| round.watched & 1 != 0);
-                check(first, "a CPU did not watch as its own timer was to come")?;
-                let last = |round: &Round| (round.watched >> Watcher::LEARNT).count_ones();
-                check(
-                    seen.iter().map(last).sum::<u32>()
-                        < ROUNDS * (Sleeper::NAPS - Watcher::LEARNT) / 4,
-                    "a CPU went on watching for its own timer",
-                )?;
+            if seen.len() >= ROUNDS {
+                let learnt: Vec<&Round> = seen.iter().filter(has_learnt).collect();
+                let watches = !learnt.is_empty();
+                check(watches, "a CPU did not watch as its own timer was to come")?;
+                stops_watching(&learnt)?;
                 let spells = seen.iter().any(|round| round.watched_in_spell);
                 check(spells, "a CPU did not watch though the host took nothing")?;
             }
@@ -800,8 +799,38 @@ impl Sleeper {
 struct Round {
     /// A bit for each nap during which it watched.
     watched: u32,
+    /// Whether a halt ended before the timer and left it nothing to do.
+    has_empty_halt: bool,
     /// Whether it watched in a spell for a busy host.
     watched_in_spell: bool,
+}
+
+/// By the later naps of each round a CPU has learnt that its own timer comes
+/// first. On a machine that ends halts for no reason in all rounds but one at
+/// most, it still does not watch during two naps in a row.
+fn stops_watching(rounds: &[&Round]) -> TestResult {
+    const GOES_ON: &str = "a CPU went on watching for its own timer";
+    const LAST: u32 = Sleeper::NAPS - Watcher::LEARNT;
+    let count = |naps: u32| (naps >> Watcher::LEARNT).count_ones();
+    let undisturbed = || rounds.iter().filter(|round| !round.has_empty_halt);
+    let all = rounds.len() as u32;
+    match undisturbed().count() as u32 {
+        some if 2 * some >= all => {
+            let watched: u32 = undisturbed().map(|round| count(round.watched)).sum();
+            check(watched < (some * LAST).div_ceil(4), GOES_ON)
+        }
+        some @ 0..=1 => {
+            kprintln!(
+                "idle_watch: halts ended for no reason in {} of {all} rounds, so a CPU may watch \
+                 during every second nap",
+                all - some
+            );
+            let in_a_row = |round: &&Round| count(round.watched & round.watched << 1);
+            let watched: u32 = rounds.iter().map(in_a_row).sum();
+            check(watched < (all * LAST).div_ceil(4), GOES_ON)
+        }
+        _ => Err("halts ended for no reason in more than half of the rounds"),
+    }
 }
 
 struct Watcher {
@@ -837,6 +866,8 @@ impl Watcher {
         self.wakes(Self::SHORT_WAITS, || false);
         let start = naps();
         let mut watched = 0;
+        let empty_halts = || sched::EMPTY_HALTS[self.cpu].load(Ordering::Relaxed);
+        let empty_before = empty_halts();
         self.shared.wake(Sleeper::SLEEPS);
         let all_nap = comes_within(PATIENCE, || {
             let now = naps();
@@ -846,6 +877,7 @@ impl Watcher {
             now == start + 2 * Sleeper::NAPS
         });
         check(all_nap, "the other CPU does not nap")?;
+        let has_empty_halt = empty_halts() != empty_before;
         if with_spell {
             sched::find_host_busy();
             // One that watches already goes on.
@@ -854,6 +886,7 @@ impl Watcher {
         let in_spell = || self.watches() && sched::is_host_busy();
         Ok(Round {
             watched,
+            has_empty_halt,
             watched_in_spell: with_spell && self.wakes(Self::SHORT_WAITS, in_spell),
         })
     }
