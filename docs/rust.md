@@ -41,9 +41,9 @@ Cargo evaluates target conditions once for the whole graph. In **every manifest*
 | Package | Rust `target_os` | Build script `CARGO_CFG_TARGET_OS` | Build script `TARGET` |
 | --- | --- | --- | --- |
 | Workspace, path or Epitaph-aware dependency | `epitaph` | `epitaph` | `<arch>-unknown-epitaph` |
-| Other registry and git packages | `epitaph` and `linux` | `linux` | `<arch>-unknown-linux-musl` |
+| Other registry, git and vendored packages | `epitaph` and `linux` | `linux` | `<arch>-unknown-linux-musl` |
 
-The compiler wrapper treats a registry or git package as Epitaph-aware if any of its Rust source files contains the literal `"epitaph"`, even in a comment. The rule also applies to `cargo install`. Cargo joins the two OS names as `CARGO_CFG_TARGET_OS=epitaph,linux`. The shell’s Cargo host runner gives each build script a single value and a matching triple so that string comparisons and native configure scripts work. Host tools still compile for the host.
+The compiler wrapper treats a registry, git or vendored package as Epitaph-aware if any of its Rust source files contains the literal `"epitaph"`, even in a comment. The rule also applies to `cargo install`. It knows a vendored package, as builds with Nix have them, by the `.cargo-checksum.json` that Cargo puts there. Cargo joins the two OS names as `CARGO_CFG_TARGET_OS=epitaph,linux`. The shell’s Cargo host runner gives each build script a single value and a matching triple so that string comparisons and native configure scripts work. Host tools still compile for the host.
 
 The standard library and its vendored dependencies compile with both OS values. The only patch to `rust-src` sets the value of `std::env::consts::OS`.
 
