@@ -5,6 +5,7 @@
 //! file are zero, so a file can grow without a look at them.
 
 use super::*;
+use core::ops::Range;
 
 const EXTENT_HEADER: usize = 4 + 8; // block, birth generation
 /// The item of an extent of one block.
@@ -268,6 +269,23 @@ impl<D: Device> Volume<D> {
         let (low, high) = (Key(id, EXTENT, index as u64), Key(id, EXTENT, end as u64));
         let next = self.tree.range(low, high).next().transpose()?;
         Ok(next.map_or(end, |(key, _)| key.2 as usize))
+    }
+
+    /// The first blocks of a file in `start..end` that have no place on the
+    /// disk, if there are any. None has while an item has the content.
+    pub fn next_hole(&self, id: u64, start: usize, end: usize) -> Result<Option<Range<usize>>> {
+        let mut index = start;
+        while index < end {
+            let found = self.tree.floor(Key(id, EXTENT, index as u64))?;
+            if matches!(found, Some((Key(of, INLINE, _), _)) if of == id) {
+                return Ok(Some(index..end));
+            }
+            match self.covering(id, index, found)? {
+                Some((_, e, pos)) => index += e.count() - pos,
+                None => return Ok(Some(index..self.next_extent(id, index, end)?)),
+            }
+        }
+        Ok(None)
     }
 
     /// Where the block `index` of a file or symbolic link is.

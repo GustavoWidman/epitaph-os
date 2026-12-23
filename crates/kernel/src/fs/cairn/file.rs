@@ -341,11 +341,9 @@ impl Node {
                 // volume says so or takes it.
                 let needs_checkpoint = || {
                     let offset = (run.start * PAGE) as usize;
-                    let looked = self.shared.volume.look(|volume| {
-                        volume.place(self.id, run.start as usize)?;
-                        volume.place(self.id, run.end as usize - 1)?;
-                        volume.needs_checkpoint(self.id, offset, len)
-                    });
+                    let volume = &self.shared.volume;
+                    let looked =
+                        volume.look(|volume| volume.needs_checkpoint(self.id, offset, len));
                     looked.unwrap_or(false)
                 };
                 if sched::may_wait() {
@@ -366,14 +364,16 @@ impl Node {
                 if after != before {
                     *sent = Some(after);
                 }
-                let is_item = matches!(volume.place(self.id, 0), Ok(Place::Inline(_)));
+                let is_item = is_promised
+                    && run.start == 0
+                    && matches!(volume.place(self.id, 0), Ok(Place::Inline(_)));
                 drop(volume);
                 if is_promised {
                     let unsaved = self.unsaved.lock();
                     let is_first_dirty = unsaved.dirty.contains(0);
                     self.change_promised(|promised| {
                         promised.writing.remove(run.clone());
-                        if is_item && run.start == 0 {
+                        if is_item {
                             promised.keep_first(is_first_dirty);
                         }
                     });
@@ -801,20 +801,10 @@ impl Node {
     /// The pages of `range` that have no blocks in the volume.
     fn holes(&self, volume: &Volume<Disk>, range: Range<u64>) -> cairn::Result<PageSet> {
         let mut holes = PageSet::new();
-        let mut index = range.start;
-        while index < range.end {
-            let place = volume.place(self.id, index as usize)?;
-            let (is_hole, count) = match place {
-                Place::Inline(_) => (true, u64::MAX),
-                Place::Hole(count) => (true, count as u64),
-                Place::Memory(_) => (false, 1),
-                Place::Disk(_, sums) => (false, sums.len() as u64),
-            };
-            let end = range.end.min(index.saturating_add(count));
-            if is_hole {
-                holes.insert(index..end);
-            }
-            index = end;
+        let (mut index, end) = (range.start as usize, range.end as usize);
+        while let Some(hole) = volume.next_hole(self.id, index, end)? {
+            index = hole.end;
+            holes.insert(hole.start as u64..hole.end as u64);
         }
         Ok(holes)
     }
