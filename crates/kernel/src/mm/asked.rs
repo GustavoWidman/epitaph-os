@@ -20,7 +20,10 @@ use core::alloc::Layout;
 
 use abi::Errno;
 
-use super::{frame::Purpose, heap, PAGE_SIZE};
+use super::{
+    frame::{self, Purpose},
+    heap, PAGE_SIZE,
+};
 
 /// An empty list with room for `count` values. It does not grow for as many.
 pub fn room<T>(count: usize) -> Result<Vec<T>, Errno> {
@@ -35,6 +38,16 @@ pub fn room<T>(count: usize) -> Result<Vec<T>, Errno> {
     // it. None of the values is there yet.
     Ok(unsafe { Vec::from_raw_parts(start.cast().as_ptr(), 0, count) })
 }
+
+/// Whether there is room for `bytes` bytes. Up to a page there is, as in
+/// [`room`]. For who allocates that much in pieces of less than a page, up to
+/// [`PROMISED`] bytes stay at hand until it waits. More may be gone by then.
+pub fn has_room(bytes: usize) -> bool {
+    bytes <= PAGE_SIZE || frame::set_aside(bytes.div_ceil(PAGE_SIZE), Purpose::Program)
+}
+
+/// 128 KiB.
+pub const PROMISED: usize = frame::PROMISED * PAGE_SIZE;
 
 /// Makes room for `more` values behind those of `list`, for which it moves
 /// them to twice the room if there is none.

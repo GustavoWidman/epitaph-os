@@ -446,7 +446,41 @@ pub fn alloc_zeroed_frame(purpose: Purpose) -> Option<PhysAddr> {
     alloc_frame(purpose).map(|frame| zeroed(frame, 0))
 }
 
-fn reclaiming(order: usize, alloc: impl Fn() -> Option<PhysAddr>) -> Option<PhysAddr> {
+/// Whether `pages` more pages leave those that are not for `purpose`, after
+/// reclaiming if need be. Those in the caches of the CPUs do not count, but
+/// up to [`PROMISED`] go into that of this CPU, for single frames and slabs
+/// before the task waits: no other CPU takes them from there, and the task is
+/// not preempted.
+pub(super) fn set_aside(pages: usize, purpose: Purpose) -> bool {
+    let order = pages.next_power_of_two().trailing_zeros() as usize;
+    let serves = || FRAMES.lock().serves(purpose, pages);
+    let promised = || {
+        let stocked = cache::with_frames(|frames| stock(frames, pages, purpose));
+        stocked.unwrap_or_else(serves).then_some(())
+    };
+    reclaiming(order, promised).is_some()
+}
+
+/// For how many pages a CPU's cache has room when a refill is done.
+pub(crate) const PROMISED: usize = cache::FRAMES / 2;
+
+fn stock(
+    frames: &mut cache::Stack<u32, { cache::FRAMES }>,
+    pages: usize,
+    purpose: Purpose,
+) -> bool {
+    let mut lists = FRAMES.lock();
+    if !lists.serves(purpose, pages) {
+        return false;
+    }
+    let wanted = pages.min(PROMISED).saturating_sub(frames.len());
+    let added = (0..wanted).take_while(|_| lists.move_to(frames)).count();
+    note_shortage(lists);
+    cache::count_cached(added as isize);
+    added == wanted
+}
+
+fn reclaiming<T>(order: usize, alloc: impl Fn() -> Option<T>) -> Option<T> {
     for _ in 0..RECLAIM_TRIES {
         if let Some(frames) = alloc() {
             return Some(frames);
@@ -481,6 +515,15 @@ fn alloc_frame_once(purpose: Purpose) -> Option<PhysAddr> {
     let Some(pfn) = cached.flatten() else {
         return allocate(0, purpose, FreeLists::allocate);
     };
+    let frame = PhysAddr::from_pfn(pfn as usize);
+    page_info(frame).refcount.store(1, Ordering::Release);
+    Some(frame)
+}
+
+/// A frame from the cache of this CPU as it is.
+pub(super) fn take_at_hand() -> Option<PhysAddr> {
+    let pfn = cache::with_frames(cache::Stack::pop).flatten()?;
+    cache::count_cached(-1);
     let frame = PhysAddr::from_pfn(pfn as usize);
     page_info(frame).refcount.store(1, Ordering::Release);
     Some(frame)
@@ -525,14 +568,9 @@ fn take_cached(frames: &mut cache::Stack<u32, { cache::FRAMES }>, purpose: Purpo
     let mut added = 0;
     for at in 0..wanted {
         let purpose = if at == 0 { purpose } else { Purpose::Program };
-        if !lists.serves(purpose, 1) {
+        if !lists.serves(purpose, 1) || !lists.move_to(frames) {
             break;
         }
-        let Some(pfn) = lists.allocate(0) else {
-            break;
-        };
-        entry_of(pfn).unwrap().refcount.store(0, Ordering::Relaxed);
-        frames.push(pfn as u32);
         added += 1;
     }
     note_shortage(lists);
@@ -694,6 +732,16 @@ impl FreeLists {
             Purpose::Program => self.low / 2,
         };
         self.free_pages >= kept + pages
+    }
+
+    /// Moves a free frame to a CPU's cache that has room; `false` if there is
+    /// none.
+    fn move_to(&mut self, frames: &mut cache::Stack<u32, { cache::FRAMES }>) -> bool {
+        let Some(pfn) = self.allocate(0) else {
+            return false;
+        };
+        entry_of(pfn).unwrap().refcount.store(0, Ordering::Relaxed);
+        frames.push(pfn as u32)
     }
 
     fn add_range(&mut self, mut start: usize, end: usize) {

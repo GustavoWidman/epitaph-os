@@ -5,7 +5,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::{alloc::Layout, hint::black_box};
+use core::{alloc::Layout, hint::black_box, ptr::NonNull};
 
 use abi::Errno;
 use vfs::Page;
@@ -33,6 +33,7 @@ pub(super) const TESTS: &[Test] = &[
     ("spared_stacks", spared_stacks),
     ("one_object_left", one_object_left),
     ("unshared_last_pages", unshared_last_pages),
+    ("slabs_of_cached_pages", slabs_of_cached_pages),
 ];
 
 /// `memcpy`, `memmove`, `memset` and `memcmp` of every length that takes a
@@ -346,15 +347,23 @@ fn scattered_buffers() -> TestResult {
 /// of a page.
 fn asked_memory() -> TestResult {
     const LEN: usize = 3 * PAGE_SIZE - 100;
-    let (refused, page, own) = short_of_memory(|| {
+    let (refused, has_room, page, own) = short_of_memory(|| {
         let refused = asked::room::<u8>(LEN).err();
+        // Pages in the cache of this CPU, more than the buffer has.
+        let cached: [_; 16] = core::array::from_fn(|_| frame::alloc_frame(Purpose::Kernel));
+        for frame in cached.into_iter().flatten() {
+            frame::free_frames(frame, 0);
+        }
+        let has_room = asked::has_room(LEN);
         let page = asked::filled(7u8, PAGE_SIZE).map(|page| page.len());
-        (refused, page, Vec::<u8>::new().try_reserve_exact(LEN))
+        let own = Vec::<u8>::new().try_reserve_exact(LEN);
+        (refused, has_room, page, own)
     })?;
     check(
         refused == Some(Errno::ENOMEM),
         "the last pages went to a program",
     )?;
+    check(!has_room, "pages of a CPU's cache passed for room")?;
     check(page == Ok(PAGE_SIZE), "a page at a program's size")?;
     check(own.is_ok(), "the kernel did not get its last pages")?;
 
@@ -541,6 +550,38 @@ fn unshared_last_pages() -> TestResult {
     })?;
     check(own, "the kernel did not get one of its last pages")?;
     check(!others, "a program got one of the kernel's last pages")
+}
+
+/// With no page in the free lists the heap makes slabs of those in the cache
+/// of the CPU, one after the other until there are none.
+fn slabs_of_cached_pages() -> TestResult {
+    const PAGES: usize = 4;
+    let layout = Layout::new::<[u64; 25]>();
+    let mut objects = Vec::with_capacity(4 * frame::PROMISED);
+    let cached: [_; PAGES] = core::array::from_fn(|_| frame::alloc_frame(Purpose::Kernel));
+    for frame in cached.into_iter().flatten() {
+        frame::free_frames(frame, 0);
+    }
+    while objects.len() < objects.capacity() {
+        let Some(object) = NonNull::new(mm::alloc_at_hand(layout).cast::<[u64; 25]>()) else {
+            break;
+        };
+        // SAFETY: the object is new, and has room for the array.
+        unsafe { object.write([objects.len() as u64; 25]) };
+        objects.push(object);
+    }
+    let (count, most) = (objects.len(), objects.capacity());
+    let mut overlap = false;
+    for (index, object) in objects.into_iter().enumerate() {
+        // SAFETY: the object was written above, and nobody else has it.
+        unsafe {
+            overlap |= object.read() != [index as u64; 25];
+            dealloc(object.as_ptr().cast(), layout);
+        }
+    }
+    check(!overlap, "two objects overlap")?;
+    check(count >= PAGES, "the pages of the CPU made no slabs")?;
+    check(count < most, "slabs of more pages than a CPU has")
 }
 
 /// The threads of programs leave memory for the kernel's own.
