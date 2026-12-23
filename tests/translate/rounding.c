@@ -153,6 +153,15 @@ static void *started(void *expected) {
     return 0;
 }
 
+// A new mode counts for the next operation, with no system call between
+// them. The later turns stay in code that has run before.
+static void changes(void) {
+    for (unsigned turn = 0; turn < 400; ++turn) {
+        set(turn % 4, turn % 32);
+        CHECK(rounds(turn % 4) && raised() == (turn % 32 | INEXACT));
+    }
+}
+
 static void travels(unsigned n, unsigned rounding) {
     set(rounding, 0);
     CHECK(raised() == 0 && mode() == rounding);
@@ -222,6 +231,7 @@ static void flushes(void) {
 #endif
 
 int main(void) {
+    changes();
     struct action action = {receive, {0}, SIGINFO, 0};
     if (sigaction(USR1, &action, 0) || sigaction(SEGV, &action, 0)) return 1;
     for (unsigned rounding = NEAREST; rounding <= ZERO; ++rounding) {
