@@ -32,7 +32,7 @@ pub const SCSI: u32 = 8;
 pub fn type_of(function: &Function) -> Option<u32> {
     let device = function.device;
     match function.vendor == VENDOR {
-        true if TRANSITIONAL.contains(&device) => Some(function.subsystem().1.into()),
+        true if TRANSITIONAL.contains(&device) => Some(function.subsystem.1.into()),
         true if MODERN.contains(&device) => Some((device - MODERN.start()).into()),
         _ => None,
     }

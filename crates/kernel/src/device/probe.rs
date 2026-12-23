@@ -34,7 +34,7 @@ impl Takes {
     fn has(&self, device: &Device) -> bool {
         match (self, &device.what) {
             (Takes::Virtio(wanted), What::Virtio(id)) => id == wanted,
-            (Takes::Class(wanted), What::Pci(function)) => function.class() == *wanted,
+            (Takes::Class(wanted), What::Pci(function)) => function.class == *wanted,
             (Takes::Intel(family), What::Pci(f)) => {
                 intel_net::model(f.vendor, f.device).is_some_and(|m| m.family == *family)
             }

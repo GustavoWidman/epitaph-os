@@ -59,19 +59,19 @@ pub const POWER: &[File<()>] = &[
 const PUBLIC_CONFIG: usize = 64;
 
 const PCI: &[File<Function>] = &[
-    File::text("class", |f| Ok(format!("{:#08x}\n", f.class()))),
+    File::text("class", |f| Ok(format!("{:#08x}\n", f.class))),
     File {
         name: "config",
         read: Read::Bytes(
             |f| {
                 let len = match cred().capable(Capability::SysAdmin) {
-                    true => f.config_len(),
+                    true => f.config_len,
                     false => PUBLIC_CONFIG,
                 };
                 let words = (0..len as u16).step_by(4);
                 words.flat_map(|at| f.read32(at).to_le_bytes()).collect()
             },
-            |f| f.config_len() as u64,
+            |f| f.config_len as u64,
         ),
         write: None,
     },
@@ -86,10 +86,10 @@ const PCI: &[File<Function>] = &[
     File::text("resource", |f| Ok(resources(f))),
     File::text("revision", |f| Ok(format!("{:#04x}\n", f.revision()))),
     File::text("subsystem_device", |f| {
-        Ok(format!("{:#06x}\n", f.subsystem().1))
+        Ok(format!("{:#06x}\n", f.subsystem.1))
     }),
     File::text("subsystem_vendor", |f| {
-        Ok(format!("{:#06x}\n", f.subsystem().0))
+        Ok(format!("{:#06x}\n", f.subsystem.0))
     }),
     File::text("vendor", |f| Ok(format!("{:#06x}\n", f.vendor))),
 ];

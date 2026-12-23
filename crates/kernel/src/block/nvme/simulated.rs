@@ -15,7 +15,7 @@ pub fn find_again() -> Result<(), &'static str> {
     old.give_up("a test finds it again");
     let devices = device::all().into_iter();
     let mut functions = devices.filter_map(|device| match &device.what {
-        What::Pci(function) if function.class() == CLASS => {
+        What::Pci(function) if function.class == CLASS => {
             let function = function.clone();
             Some((device, function))
         }

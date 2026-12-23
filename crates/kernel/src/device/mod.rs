@@ -264,8 +264,8 @@ impl Device {
     pub fn modalias(&self) -> Option<String> {
         Some(match &self.what {
             What::Pci(function) => {
-                let (vendor, device) = function.subsystem();
-                let class = function.class();
+                let (vendor, device) = function.subsystem;
+                let class = function.class;
                 format!(
                     "pci:v{:08X}d{:08X}sv{vendor:08X}sd{device:08X}bc{:02X}sc{:02X}i{:02X}",
                     function.vendor,
@@ -313,8 +313,8 @@ impl Device {
             add("DRIVER", &driver);
         }
         if let What::Pci(function) = &self.what {
-            let (vendor, device) = function.subsystem();
-            add("PCI_CLASS", &format_args!("{:04X}", function.class()));
+            let (vendor, device) = function.subsystem;
+            add("PCI_CLASS", &format_args!("{:04X}", function.class));
             add(
                 "PCI_ID",
                 &format_args!("{:04X}:{:04X}", function.vendor, function.device),
