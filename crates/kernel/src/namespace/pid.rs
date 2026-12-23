@@ -196,10 +196,11 @@ impl PidNs {
             }
         }
         numbers.reverse();
+        let ns = self.clone();
+        let nested = !numbers.is_empty();
         Ok(Identity {
             pid,
-            ns: self.clone(),
-            numbers: (!numbers.is_empty()).then(|| numbers.into()),
+            names: nested.then(|| Arc::new(Names { ns, numbers })),
         })
     }
 
@@ -279,14 +280,21 @@ impl PidNs {
 #[derive(Clone)]
 pub struct Identity {
     pid: Pid,
+    /// Those below the initial namespace, for a process that is in one.
+    names: Option<Arc<Names>>,
+}
+
+/// Who a process is below the initial namespace.
+#[derive(PartialEq)]
+struct Names {
     ns: PidNs,
-    /// The numbers in the namespaces below the initial one, its own last.
-    numbers: Option<Arc<[Pid]>>,
+    /// The number in each namespace from the top one down, its own last.
+    numbers: Vec<Pid>,
 }
 
 impl PartialEq for Identity {
     fn eq(&self, other: &Identity) -> bool {
-        self.pid == other.pid && self.ns == other.ns && self.numbers == other.numbers
+        self.pid == other.pid && self.names == other.names
     }
 }
 
@@ -302,8 +310,7 @@ impl Identity {
     /// Nobody, whom every namespace shows as 0.
     pub const NOBODY: Identity = Identity {
         pid: 0,
-        ns: PidNs::INITIAL,
-        numbers: None,
+        names: None,
     };
 
     /// The id in the initial namespace.
@@ -315,29 +322,30 @@ impl Identity {
     /// The namespace the process is in.
     #[inline]
     pub fn ns(&self) -> &PidNs {
-        &self.ns
+        let names = self.names.as_ref();
+        names.map_or(&PidNs::INITIAL, |names| &names.ns)
     }
 
     /// The number in its own namespace.
     #[inline]
     pub fn own(&self) -> Pid {
-        match &self.numbers {
+        match &self.names {
             None => self.pid,
-            Some(numbers) => numbers[numbers.len() - 1],
+            Some(names) => names.numbers[names.numbers.len() - 1],
         }
     }
 
     /// The number the members of `ns` see: 0 if they cannot name it.
     pub fn shown(&self, ns: &PidNs) -> Pid {
-        match &self.numbers {
+        match &self.names {
             _ if ns.is_initial() => self.pid,
-            Some(numbers) if self.ns.is_within(ns) => numbers[ns.level() - 1],
+            Some(names) if names.ns.is_within(ns) => names.numbers[ns.level() - 1],
             _ => 0,
         }
     }
 
     /// Whether it is the first process of a nested namespace.
     pub fn is_reaper(&self) -> bool {
-        self.numbers.is_some() && self.own() == REAPER
+        self.names.is_some() && self.own() == REAPER
     }
 }
