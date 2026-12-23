@@ -359,7 +359,7 @@ impl Sets {
                 }
             }
             command::FLUSH => {
-                for e in self.selected(name)? {
+                for e in self.selected(name, host)? {
                     e.slot.get().purge(0, true);
                     host.breathe().map_err(|errno| errno as i32)?;
                 }
@@ -394,8 +394,10 @@ impl Sets {
                 to.publish(&left);
             }
             command::LIST | command::SAVE => {
-                let mut entries = self.selected(name)?;
-                entries.sort_by_key(|e| e.slot.get().config.list());
+                let entries = self.selected(name, host)?.into_iter();
+                let (mut lists, mut entries): (LinkedList<_>, LinkedList<_>) =
+                    entries.partition(|e| e.slot.get().config.list());
+                entries.append(&mut lists);
                 return Ok(Reply::Dump(Dump::new(
                     h,
                     proto,
@@ -470,17 +472,21 @@ impl Sets {
         Ok(Reply::Done)
     }
 
-    fn selected(&self, name: Option<&[u8]>) -> Result<Vec<Named>> {
-        let entries: Vec<_> = self
+    fn selected(&self, name: Option<&[u8]>, host: &dyn Host) -> Result<LinkedList<Named>> {
+        /// About how many bytes a set takes in the list, and in that of a
+        /// dump.
+        const EACH: usize = 256;
+        if name.is_none() {
+            let count = self.slots.lock().len();
+            host.room(count * EACH).map_err(|errno| errno as i32)?;
+        }
+        let entries: LinkedList<_> = self
             .slots
             .lock()
             .iter()
             .flatten()
             .filter(|e| name.is_none_or(|n| n == e.name.as_ref()))
-            .map(|e| Named {
-                name: e.name.clone(),
-                slot: e.slot.clone(),
-            })
+            .cloned()
             .collect();
         if name.is_some() && entries.is_empty() {
             return Err(NOENT);

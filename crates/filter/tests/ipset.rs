@@ -288,3 +288,70 @@ fn target_revisions_add_the_source_and_delete_the_destination() {
         assert_eq!(ip(&world, 11, b"s", 0xc0000205), -4103);
     }
 }
+
+#[test]
+fn a_list_of_many_sets_keeps_their_order() {
+    const SETS: usize = 300;
+    let world = World::new();
+    let name = |n: usize| format!("s{n}").into_bytes();
+    let list = ipset(2, 7, b"all", |o| {
+        o.string(3, b"list:set");
+        o.u8(4, 3);
+        o.u8(5, 0);
+        o.nested(0x8007, |d| d.be32(0x4017, SETS as u32));
+    });
+    assert_eq!(status(world.ipset(&list)), 0);
+    let member = |cmd, n: usize, before: Option<usize>| {
+        let request = ipset(cmd, 7, b"all", |o| {
+            o.nested(0x8007, |d| {
+                d.string(18, &name(n));
+                if let Some(before) = before {
+                    d.string(19, &name(before));
+                    d.be32(0x4008, 1);
+                }
+            })
+        });
+        assert_eq!(status(world.ipset(&request)), 0);
+    };
+    let mut wanted = Vec::new();
+    for n in 0..SETS {
+        create(&world, &name(n), b"hash:ip", 0);
+        let before = (n % 3 == 2).then_some(n / 2);
+        member(9, n, before);
+        let at = before.and_then(|before| wanted.iter().position(|&n| n == before));
+        wanted.insert(at.unwrap_or(wanted.len()), n);
+    }
+    for n in (0..SETS).step_by(5) {
+        member(10, n, None);
+    }
+    wanted.retain(|n| n % 5 != 0);
+
+    world.machine.room.set(1000);
+    let all = ipset(7, 7, b"", |_| {});
+    assert_eq!(status(world.ipset(&all)), -(abi::Errno::ENOMEM as i32));
+    world.machine.room.set(usize::MAX);
+    let Reply::Dump(mut dump) = world.ipset(&all) else {
+        panic!()
+    };
+    let (mut sets, mut members) = (Vec::new(), Vec::new());
+    loop {
+        let mut writer = Writer::new(1024);
+        let end = dump.fill(&mut writer);
+        for message in messages(&writer.into_bytes()) {
+            let (_, data) = message.parse::<Generic>().unwrap();
+            let a = Attrs::new(data);
+            sets.push(a.string(2, 32).unwrap().unwrap().to_vec());
+            for (_, one) in a.nested(8).unwrap().iter() {
+                members.push(Attrs::new(one).string(18, 32).unwrap().unwrap().to_vec());
+            }
+        }
+        if end {
+            break;
+        }
+    }
+    sets.dedup();
+    let names: Vec<_> = (0..SETS).map(name).chain([b"all".to_vec()]).collect();
+    assert_eq!(sets, names);
+    let wanted: Vec<_> = wanted.into_iter().map(name).collect();
+    assert_eq!(members, wanted);
+}
