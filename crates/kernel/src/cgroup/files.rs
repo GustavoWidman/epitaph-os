@@ -188,8 +188,10 @@ impl FileSystem for Filesystem {
     }
 
     fn stats(&self) -> Option<FsStats> {
+        let dev = self.dev.encode();
         Some(FsStats {
             magic: CGROUP2_SUPER_MAGIC,
+            fsid: [dev as i32, (dev >> 32) as i32],
             block_size: PAGE_SIZE as u64,
             name_max: vfs::NAME_MAX as u64,
             ..FsStats::default()

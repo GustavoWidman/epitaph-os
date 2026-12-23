@@ -54,9 +54,18 @@ fn numbers(group: &Group) {
     changed.unwrap_or_else(|err| fail(err));
 }
 
+/// `statfs` tells the hierarchy from other filesystems.
+fn identified(group: &Group) {
+    let (path, mut stat) = (text(&group.at("")), [0u64; 15]);
+    let args = [at(&path), stat.as_mut_ptr() as u64];
+    must(call(Sys::statfs, args), "statfs");
+    expect(stat[7] != 0, true, "f_fsid");
+}
+
 fn files() {
     let group = Group::new("files", "");
     numbers(&group);
+    identified(&group);
     let mode = |group: &Group, file: &str| {
         let path = group.at(file);
         fs::metadata(&path)
