@@ -17,6 +17,9 @@ use cases::networks::Machine;
 use cases::tunnel::{Tunnel, IFF_NO_PI, IFF_TUN};
 
 const CHUNK: usize = 64 << 10;
+/// What a connection moves, unless it has moved for [`ENOUGH`] before.
+const LENGTH: usize = 64 << 20;
+const ENOUGH: Duration = Duration::from_secs(2);
 /// Of so many packets one is lost or late.
 const ONE_OF: u64 = 100;
 /// How many packets overtake a late one.
@@ -70,11 +73,12 @@ fn stream(fault: Fault) -> f64 {
                 }
             }
         });
-        // An emulated machine takes many times as long.
-        let length = if cases::emulated() { 8 << 20 } else { 64 << 20 };
         let chunk = vec![0x5a; CHUNK];
-        for _ in 0..length / CHUNK {
+        for _ in 0..LENGTH / CHUNK {
             must(sender.write_all(&chunk), "write");
+            if start.elapsed() > ENOUGH {
+                break;
+            }
         }
         drop(sender);
         let moved = reader
