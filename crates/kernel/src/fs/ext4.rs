@@ -101,7 +101,7 @@ mod pressure;
 mod shift;
 mod shutdown;
 mod trim;
-pub use fiemap::{fiemap, start_swap};
+pub use fiemap::{fiemap, physical_block, start_swap};
 
 const PAGE: u64 = PAGE_SIZE as u64;
 /// Files whose writeback is in flight at once.

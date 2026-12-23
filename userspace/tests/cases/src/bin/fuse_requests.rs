@@ -31,6 +31,7 @@ const LOCK_NB: u64 = 4;
 const ECHO: u64 = 0xc008_4501;
 /// `_IO('E', 2)`
 const PLAIN: u64 = 0x4502;
+const FIGETBSZ: u64 = 2;
 
 fn error<T>(result: std::io::Result<T>) -> Option<i32> {
     result.err().and_then(|err| err.raw_os_error())
@@ -354,6 +355,12 @@ fn controlled() {
         Ok(78),
         "ioctl after that",
     );
+    let mut size = 0i32;
+    must(
+        call(Sys::ioctl, [fd, FIGETBSZ, &raw mut size as u64]),
+        "FIGETBSZ",
+    );
+    expect(size, 4096, "the size of a block, which the kernel knows");
     drop(file);
     server.end();
 }

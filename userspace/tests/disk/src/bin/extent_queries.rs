@@ -1,9 +1,18 @@
-//! Birth time, direct I/O constraints and physical blocks of a sparse file.
+//! Birth time, direct I/O constraints and physical blocks of a sparse file, by
+//! `FS_IOC_FIEMAP` and `FIBMAP`.
 use cases::identity::{expect, must};
-use cases::raw::{call, Sys, EOPNOTSUPP};
+use cases::raw::{call, Sys, EINVAL, EOPNOTSUPP, EPERM};
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
+
+const FIBMAP: u64 = 1;
+const FIGETBSZ: u64 = 2;
+const ENOTTY: i32 = 25;
+
+extern "C" {
+    fn seteuid(user: u32) -> std::ffi::c_int;
+}
 
 fn main() {
     let path = "/extent-queries";
@@ -72,6 +81,34 @@ fn main() {
     map[3] = 0;
     must(query(&mut map), "count");
     expect(map[2] >> 32, 2, "count only");
+    let block = |fd: u64, index: i32| {
+        let mut block = index;
+        let args = [fd, FIBMAP, &raw mut block as u64];
+        call(Sys::ioctl, args).map(|_| block)
+    };
+    let mut size = 0i32;
+    let args = [fd, FIGETBSZ, &raw mut size as u64];
+    must(call(Sys::ioctl, args), "FIGETBSZ");
+    expect(size, 4096, "the size of a block");
+    expect(block(fd, 0), Ok((map[5] / 4096) as i32), "the first block");
+    for (index, what) in [(1, "a hole"), (2, "an unwritten block"), (3, "the end")] {
+        expect(block(fd, index), Ok(0), what);
+    }
+    must(file.write_all_at(&[42; 4096], 4096), "the hole");
+    let written = must(block(fd, 1), "a block written just before");
+    expect(written > 0, true, "it has a place");
+    expect(block(fd, -1), Err(EINVAL), "a negative block");
+    let dir = must(File::open("/"), "open");
+    expect(block(dir.as_raw_fd() as u64, 0), Err(ENOTTY), "a directory");
+    let memory = call(Sys::memfd_create, [c"memory".as_ptr() as u64, 0]);
+    let memory = must(memory, "memfd_create");
+    expect(block(memory, 0), Err(EINVAL), "a file in memory");
+    must(call(Sys::close, [memory]), "close");
+    // SAFETY: a plain call.
+    let as_user = |user| unsafe { seteuid(user) };
+    as_user(1000);
+    expect(block(fd, 0), Err(EPERM), "a user");
+    as_user(0);
     expect(stat(), birth, "birth unchanged");
     expect(
         call(Sys::ioctl, [fd, 0x40049409, fd]),
