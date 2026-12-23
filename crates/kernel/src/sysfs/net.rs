@@ -39,7 +39,8 @@ use crate::{
 /// Changes the configuration that `link` is in, as who administers it may.
 fn change(link: &Link, make: impl FnOnce(&mut Draft) -> Result<()>) -> Result<()> {
     may_change(link)?;
-    link.interface.net.change(make)
+    let net = &link.interface.net;
+    net.between_sweeps(|| net.change(make))
 }
 
 /// `EPERM` unless the caller administers the network that `link` is in.

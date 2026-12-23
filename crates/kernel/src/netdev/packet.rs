@@ -13,7 +13,12 @@
 //!
 //! Lock order: the configuration's writer, the hooks' writer, a socket.
 
-use alloc::{collections::VecDeque, format, sync::Arc, vec::Vec};
+use alloc::{
+    collections::{LinkedList, VecDeque},
+    format,
+    sync::Arc,
+    vec::Vec,
+};
 use core::{
     convert::Infallible,
     fmt::Write,
@@ -633,11 +638,11 @@ impl PacketSocket {
 
 /// Takes sockets off a link that went down, which tells them, and puts them
 /// back on one that came up. It runs under the configuration's writer lock.
-pub(super) fn links_changed(net: &Net, config: &Config, changes: &[Change]) {
+pub(super) fn links_changed(net: &Net, config: &Config, changes: &LinkedList<Change>) {
     let changed = |hook: &Hook| {
         let about = |change: &Change| match change {
             Change::Link(index) => *index == hook.ifindex,
-            Change::DelLink(link) => link.index() == hook.ifindex,
+            Change::Closed(link) | Change::DelLink(link) => link.index() == hook.ifindex,
             _ => false,
         };
         if !changes.iter().any(about) {

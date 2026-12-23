@@ -16,14 +16,16 @@ mod dad;
 mod temporary;
 
 use alloc::{
-    collections::{BTreeMap, BTreeSet},
+    boxed::Box,
+    collections::{BTreeMap, BTreeSet, LinkedList, VecDeque},
     sync::Arc,
     vec,
     vec::Vec,
 };
 use core::{
+    mem,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -31,8 +33,8 @@ use abi::Errno;
 use net::{
     conf::{Shared, Values4, Values6, Whose, V4, V6},
     route::{
-        self, protocol, rtax, scope, table, Flow, Found, Insert, Kind as RouteKind, NoRoute,
-        Prefix, Route, Rule, Selector,
+        self, protocol, rtax, scope, table, Budget, Flow, Found, Insert, Kind as RouteKind,
+        NoRoute, Prefix, Route, Rule, Selector, Sweep,
     },
     slaac,
     source::{Candidate, Preferences},
@@ -46,8 +48,12 @@ use super::{flags, Interface, Kind, Name, Port, What, LOOPBACK};
 use crate::{
     inet,
     namespace::Net,
-    sched::timer::{self, Expiry, TimerKey},
-    sync::{IrqSpinLock, Published},
+    process::work::{self, By, Work},
+    sched::{
+        self,
+        timer::{self, Expiry, TimerKey},
+    },
+    sync::{check_unlocked, IrqSpinLock, Published, Publisher},
 };
 
 /// The `IFA_F_*` flags of an address.
@@ -422,7 +428,7 @@ pub struct Origin {
 /// under the lock writers take, which keeps announcements in the order of
 /// the changes, and may run in interrupt context: it must not block nor
 /// change the configuration.
-fn announce(net: &Net, config: &Config, changes: &[Change], origin: Option<Origin>) {
+fn announce(net: &Net, config: &Config, changes: &LinkedList<Change>, origin: Option<Origin>) {
     use super::netlink::{announce, uevent::link_changed};
     let is_gone = |change: &&Change| matches!(change, Change::DelLink(_));
     let changed = changes.iter().filter(|change| !is_gone(change));
@@ -434,6 +440,61 @@ fn announce(net: &Net, config: &Config, changes: &[Change], origin: Option<Origi
         announce(net, config, gone.clone(), origin);
         gone.for_each(|it| link_changed(config, it));
     }
+}
+
+/// What a change leaves to tell, in its order.
+enum Step {
+    Tell(Box<Change>),
+    /// The routes that go with the next [`Sweep`] of the tables.
+    Sweep,
+}
+
+impl Step {
+    /// Whether it tells that link `index` changed.
+    fn is_of_link(&self, index: u32) -> bool {
+        matches!(self, Step::Tell(change) if **change == Change::Link(index))
+    }
+}
+
+/// How many routes one step looks at and takes, while the lock that writers
+/// take is held with interrupts off.
+const LOOKS: usize = 4096;
+const TAKES: usize = 256;
+
+/// The changes that are not told yet, with the request that made them: those
+/// from the first sweep on that is not over, and all that came after.
+type Rest = VecDeque<(LinkedList<Step>, Option<Origin>)>;
+
+/// Goes on with the sweeps of `routes` as far as one step does, and returns the
+/// changes of `rest` that can be told by then.
+fn go_on(routes: &mut route::Tables, rest: &mut Rest) -> Vec<(LinkedList<Change>, Option<Origin>)> {
+    let mut budget = Budget {
+        looks: LOOKS,
+        changes: TAKES,
+    };
+    let mut told = Vec::new();
+    let mut is_over = true;
+    while let Some((steps, origin)) = rest.front_mut().filter(|_| is_over) {
+        let mut changes = LinkedList::new();
+        while let Some(step) = steps.pop_front() {
+            match step {
+                Step::Tell(change) => changes.push_back(*change),
+                Step::Sweep => {
+                    let gone = |route| changes.push_back(Change::DelRoute(route));
+                    is_over = routes.go_on(&mut budget, gone);
+                    if !is_over {
+                        steps.push_front(Step::Sweep);
+                        break;
+                    }
+                }
+            }
+        }
+        told.push((changes, *origin));
+        if is_over {
+            rest.pop_front();
+        }
+    }
+    told
 }
 
 /// The configuration of every interface.
@@ -594,7 +655,7 @@ impl Config {
                 return self.on_link(flow.dst, oif);
             }
         }
-        let Found { route, hop } = match self.find(flow) {
+        let Found { route, hop, source } = match self.find(flow) {
             Ok(found) => found,
             // Who names the interface needs no route to send over IPv4.
             Err(_) if own && flow.oif != 0 => return self.on_link(flow.dst, flow.oif),
@@ -625,7 +686,7 @@ impl Config {
             kind,
             oif,
             gateway,
-            prefsrc: route.prefsrc,
+            prefsrc: source,
             mtu: match metrics[rtax::MTU] {
                 0 => limit,
                 mtu => limit.min(mtu as usize),
@@ -794,7 +855,7 @@ enum Effect {
 /// The next configuration, as a change builds it.
 pub struct Draft {
     config: Config,
-    changes: Vec<Change>,
+    steps: LinkedList<Step>,
     /// The configuration differs in something no [`Change`] tells, such as
     /// when a route ends.
     dirty: bool,
@@ -804,6 +865,10 @@ pub struct Draft {
 impl Draft {
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    fn tell(&mut self, change: Change) {
+        self.steps.push_back(Step::Tell(Box::new(change)));
     }
 
     fn link_mut(&mut self, index: u32) -> Result<&mut Link, Errno> {
@@ -830,8 +895,8 @@ impl Draft {
         self.config.links.push(link);
         self.config.links.sort_unstable_by_key(Link::index);
         self.resolve_rules();
-        self.changes
-            .extend([Change::Appeared(index), Change::Link(index)]);
+        self.tell(Change::Appeared(index));
+        self.tell(Change::Link(index));
     }
 
     /// The index of one more link: `wanted`, or `EBUSY` if it is taken, or
@@ -860,24 +925,28 @@ impl Draft {
         self.set_flags(index, 0)?;
         let addresses: Vec<Address> = self.config.addresses_of(index).copied().collect();
         // An IPv4 route goes with any of its hops, an IPv6 one with the last.
-        self.drop_routes(|route| {
+        self.sweep_routes(true, move |route| {
             let several = !route.several().is_empty() && route.dst.addr().is_ipv4();
             several && route.passes(index)
         });
         self.withdraw(index, &addresses);
-        self.config.routes.forget_hops(index, true);
-        self.drop_routes(|route| route.oif == index);
+        self.sweep(Sweep::Hops {
+            oif: index,
+            v6: true,
+        });
+        self.sweep_routes(true, move |route| route.oif == index);
         let at = self.config.links.iter().position(|l| l.index() == index);
         let last = self.config.links.remove(at.ok_or(Errno::ENODEV)?);
         self.config.proxies.retain(|&(on, _)| on != index);
         self.resolve_rules();
-        let is_of = |change: &Change| *change == Change::Link(index);
         if link.is_up() {
-            let closed = self.changes.iter_mut().find(|change| is_of(change));
-            *closed.expect("a link that goes down changes") = Change::Closed(last.clone());
+            let closed = self.steps.iter_mut().find(|step| step.is_of_link(index));
+            let closed = closed.expect("a link that goes down changes");
+            *closed = Step::Tell(Box::new(Change::Closed(last.clone())));
         }
-        self.changes.retain(|change| !is_of(change));
-        self.changes.push(Change::DelLink(last));
+        let steps = mem::take(&mut self.steps).into_iter();
+        self.steps = steps.filter(|step| !step.is_of_link(index)).collect();
+        self.tell(Change::DelLink(last));
         self.effects.push(Effect::ForgetNeighbors(index));
         Ok(link)
     }
@@ -904,7 +973,7 @@ impl Draft {
             return Ok(());
         }
         let name = self.config.free_name(wanted)?;
-        self.changes.push(Change::Renamed(index, old.name));
+        self.tell(Change::Renamed(index, old.name));
         self.replace(index, name, old.mac)?;
         let own = |a: &&mut Address| a.ifindex == index && a.label == old.name;
         for address in self.config.addresses.iter_mut().filter(own) {
@@ -931,7 +1000,7 @@ impl Draft {
     /// Adds a routing rule.
     pub fn add_rule(&mut self, v6: bool, rule: Rule) {
         self.config.routes.rules_mut(v6).add(rule.clone());
-        self.changes.push(Change::NewRule(v6, rule));
+        self.tell(Change::NewRule(v6, rule));
     }
 
     /// Removes the first routing rule `matches` picks.
@@ -941,8 +1010,7 @@ impl Draft {
         matches: impl FnMut(&Rule) -> bool,
     ) -> Result<(), Errno> {
         let rule = self.config.routes.rules_mut(v6).remove(matches);
-        self.changes
-            .push(Change::DelRule(v6, rule.ok_or(Errno::ENOENT)?));
+        self.tell(Change::DelRule(v6, rule.ok_or(Errno::ENOENT)?));
         Ok(())
     }
 
@@ -1125,7 +1193,7 @@ impl Draft {
             self.config.begin_dad(&mut address);
             self.config.addresses[at] = address;
             if address.dad.is_none() {
-                self.changes.push(Change::NewAddress(address));
+                self.tell(Change::NewAddress(address));
             }
         }
         self.start_v6(link);
@@ -1246,8 +1314,9 @@ impl Draft {
             }
             keep
         });
-        self.changes
-            .extend(removed.iter().copied().map(Change::DelAddress));
+        for address in &removed {
+            self.tell(Change::DelAddress(*address));
+        }
         self.forget_sources(&removed);
     }
 
@@ -1313,7 +1382,9 @@ impl Draft {
             match (old.conf6.disabled(), link.conf6.disabled()) {
                 (false, true) => {
                     self.drop_v6_addresses(index, false);
-                    self.drop_routes(|route| route.dst.addr().is_ipv6() && route.passes(index));
+                    self.sweep_routes(true, move |route| {
+                        route.dst.addr().is_ipv6() && route.passes(index)
+                    });
                 }
                 (true, false) if link.is_up() => {
                     self.start_v6(&link);
@@ -1334,15 +1405,22 @@ impl Draft {
                         self.add_kernel_route(route);
                     }
                 } else {
-                    self.drop_routes(|r| routes.contains(r));
+                    for route in routes {
+                        self.drop_routes(route.table, route.dst, |held| *held == route);
+                    }
                 }
                 self.effects
                     .push(Effect::ReceiveMode(link.interface.clone()));
             }
             if old.conf6.hears_routers() && !link.conf6.hears_routers() {
-                self.drop_routes(|route| {
-                    route.protocol == protocol::RA && route.oif == index && route.dst.is_empty()
-                });
+                let any = Prefix::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0).expect("a prefix");
+                let mut first = Some(0);
+                while let Some(id) = first.and_then(|id| self.config.routes.ids(id).next()) {
+                    self.drop_routes(id, any, |route| {
+                        route.protocol == protocol::RA && route.oif == index
+                    });
+                    first = id.checked_add(1);
+                }
             }
         }
         Ok(())
@@ -1392,9 +1470,8 @@ impl Draft {
 
     /// Notes that link `index` changed, once however much of it did.
     fn change_link(&mut self, index: u32) {
-        let change = Change::Link(index);
-        if !self.changes.contains(&change) {
-            self.changes.push(change);
+        if !self.steps.iter().any(|step| step.is_of_link(index)) {
+            self.tell(Change::Link(index));
         }
     }
 
@@ -1411,17 +1488,54 @@ impl Draft {
         }
     }
 
-    /// Takes every route `gone` picks out of the tables.
-    fn take_routes(&mut self, gone: impl Fn(&Route) -> bool) -> Vec<Route> {
-        self.config.timed_routes.retain(|(route, _)| !gone(route));
-        self.config.routes.remove_where(gone)
+    /// Drops the routes to `dst` in table `id` that `gone` picks.
+    fn drop_routes(&mut self, id: u32, dst: Prefix, gone: impl Fn(&Route) -> bool) {
+        for route in self.config.routes.take(id, dst, &gone) {
+            self.tell(Change::DelRoute(route));
+        }
+        let timed = &mut self.config.timed_routes;
+        timed.retain(|(route, _)| (route.table, route.dst) != (id, dst) || !gone(route));
     }
 
-    /// Drops every route `gone` picks.
-    fn drop_routes(&mut self, gone: impl Fn(&Route) -> bool) {
-        let dropped = self.take_routes(gone);
-        self.changes
-            .extend(dropped.into_iter().map(Change::DelRoute));
+    /// Begins `sweep`. Who reads the configuration finds the routes as it
+    /// leaves them, and [`Net::publish`] and then others go through them.
+    fn sweep(&mut self, sweep: Sweep) {
+        self.config.routes.sweep(sweep);
+        self.steps.push_back(Step::Sweep);
+    }
+
+    /// Drops every route `takes` picks, and says nothing of the IPv4 ones if
+    /// that `is_quiet`.
+    fn sweep_routes(
+        &mut self,
+        is_quiet: bool,
+        takes: impl Fn(&Route) -> bool + Send + Sync + 'static,
+    ) {
+        self.config.timed_routes.retain(|(route, _)| !takes(route));
+        let takes = Arc::new(takes);
+        self.sweep(Sweep::Routes { takes, is_quiet });
+    }
+
+    /// Has what is about to change of the routes to `dst` in table `id` no
+    /// longer depend on sweeps.
+    fn settle(&mut self, id: u32, dst: Prefix) {
+        let steps = &mut self.steps;
+        let gone = |route| steps.push_back(Step::Tell(Box::new(Change::DelRoute(route))));
+        self.config.routes.settle(id, dst, gone);
+    }
+
+    /// Takes away what there is when the last hold of a namespace goes.
+    fn end(&mut self) {
+        let mut routes = mem::take(&mut self.config.routes);
+        for v6 in [false, true] {
+            *routes.rules_mut(v6) = route::Rules::new(v6);
+        }
+        self.config = Config {
+            generation: self.config.generation,
+            routes,
+            ..Config::default()
+        };
+        self.sweep_routes(true, |_| true);
     }
 
     /// An interface that goes down keeps its IPv4 addresses and their local
@@ -1429,7 +1543,7 @@ impl Draft {
     fn bring_down(&mut self, link: &Link) {
         let index = link.index();
         let up = self.up_besides(index);
-        self.drop_routes(|route| {
+        self.sweep_routes(true, move |route| {
             let own = route.kind == RouteKind::Local && route.dst.addr().is_ipv4();
             // A route with another way stays while that way is open.
             let others = route.several().iter().any(|hop| up.contains(&hop.oif));
@@ -1495,7 +1609,7 @@ impl Draft {
         } else if address.flags & (address_flags::NODAD | address_flags::OPTIMISTIC) == 0 {
             // inet6_addr_add reports a manual address before DAD starts,
             // even when interface policy lets it complete without a probe.
-            self.changes.push(Change::NewAddress(Address {
+            self.tell(Change::NewAddress(Address {
                 flags: address.flags | address_flags::TENTATIVE,
                 ..address
             }));
@@ -1545,7 +1659,7 @@ impl Draft {
                     .link(address.ifindex)
                     .is_some_and(|link| self.config.use_optimistic(link))
         {
-            self.changes.push(Change::NewAddress(address));
+            self.tell(Change::NewAddress(address));
         } else {
             self.dirty = true;
         }
@@ -1626,9 +1740,13 @@ impl Draft {
             }
         }
         let picked = |route: &Route| routes.get(&key(route)).is_some_and(|r| r.contains(route));
+        self.config.timed_routes.retain(|(route, _)| !picked(route));
         let mut dropped: BTreeMap<_, Vec<Route>> = BTreeMap::new();
-        for route in self.take_routes(picked) {
-            dropped.entry(key(&route)).or_default().push(route);
+        for (key, same) in &routes {
+            if let Some(Route { table, dst, .. }) = same.first() {
+                let gone = |route: &Route| same.contains(route);
+                dropped.insert(*key, self.config.routes.take(*table, *dst, gone));
+            }
         }
         // A route follows the last address that brings it, as Linux announces
         // them.
@@ -1644,18 +1762,23 @@ impl Draft {
             }
             changes.push(Change::DelAddress(*address));
         }
-        self.changes.extend(changes.into_iter().rev());
+        for change in changes.into_iter().rev() {
+            self.tell(change);
+        }
 
         self.forget_sources(gone);
         let is_ipv4 = |a: &Address| a.addr.is_ipv4();
         if gone.iter().any(is_ipv4) && !self.config.addresses_of(index).any(is_ipv4) {
             // A route with another way stays while that way is open.
             let up = self.up_besides(index);
-            self.drop_routes(|route| {
+            self.sweep_routes(true, move |route| {
                 let others = route.several().iter().any(|hop| up.contains(&hop.oif));
                 route.dst.addr().is_ipv4() && route.passes(index) && !others
             });
-            self.config.routes.forget_hops(index, false);
+            self.sweep(Sweep::Hops {
+                oif: index,
+                v6: false,
+            });
         }
     }
 
@@ -1670,18 +1793,16 @@ impl Draft {
         if lost.is_empty() {
             return;
         }
-        let prefers = |route: &Route| route.prefsrc.is_some_and(|source| lost.contains(&source));
-        self.drop_routes(|route| {
-            route.table == table::MAIN && route.dst.addr().is_ipv4() && prefers(route)
+        let lost = Arc::new(lost);
+        let gone = lost.clone();
+        self.sweep_routes(false, move |route| {
+            let prefers = route.prefsrc.is_some_and(|source| gone.contains(&source));
+            route.table == table::MAIN && route.dst.addr().is_ipv4() && prefers
         });
-        self.config
-            .routes
-            .forget_sources(|source| lost.contains(&source));
         for (route, _) in &mut self.config.timed_routes {
-            if prefers(route) {
-                route.prefsrc = None;
-            }
+            route.prefsrc = route.prefsrc.filter(|source| !lost.contains(source));
         }
+        self.sweep(Sweep::Sources(lost));
     }
 
     /// The interfaces besides `index` that are up.
@@ -1694,7 +1815,7 @@ impl Draft {
     /// Refreshing a tentative address must not announce it before DAD.
     fn changed_lifetime(&mut self, address: Address) {
         if address.flags & address_flags::TENTATIVE == 0 {
-            self.changes.push(Change::NewAddress(address));
+            self.tell(Change::NewAddress(address));
         } else {
             self.dirty = true;
         }
@@ -1735,6 +1856,7 @@ impl Draft {
 
     /// Adds `route` as `RTM_NEWROUTE` with `flags` would.
     pub fn add_route(&mut self, route: Route, flags: Insert) -> Result<(), Errno> {
+        self.settle(route.table, route.dst);
         let inserted = self
             .config
             .routes
@@ -1744,7 +1866,9 @@ impl Draft {
                 route::Error::NotFound => Errno::ENOENT,
                 route::Error::Full => Errno::ENOSPC,
             })?;
-        self.changes.extend(inserted.map(Change::NewRoute));
+        if let Some(route) = inserted {
+            self.tell(Change::NewRoute(route));
+        }
         Ok(())
     }
 
@@ -1757,6 +1881,7 @@ impl Draft {
 
     /// Deletes the first route `selector` matches: `ESRCH` if none does.
     pub fn delete_route(&mut self, selector: &Selector) -> Result<Route, Errno> {
+        self.settle(selector.table, selector.dst);
         let route = self
             .config
             .routes
@@ -1765,7 +1890,7 @@ impl Draft {
         self.config
             .timed_routes
             .retain(|(timed, _)| *timed != route);
-        self.changes.push(Change::DelRoute(route.clone()));
+        self.tell(Change::DelRoute(route.clone()));
         Ok(route)
     }
 
@@ -1917,7 +2042,8 @@ impl Draft {
         self.config
             .timed_routes
             .retain(|(timed, _)| !selector.matches(timed));
-        let present = !self.config.routes.list(|r| selector.matches(r)).is_empty();
+        self.settle(selector.table, selector.dst);
+        let present = self.config.routes.has(&selector);
         if seconds == 0 {
             if present {
                 let _ = self.delete_route(&selector);
@@ -1954,7 +2080,8 @@ impl Draft {
                 && address.preferred_until.is_some_and(|until| until <= now)
             {
                 address.flags |= address_flags::DEPRECATED;
-                self.changes.push(Change::NewAddress(*address));
+                self.steps
+                    .push_back(Step::Tell(Box::new(Change::NewAddress(*address))));
             }
         }
         let ended: Vec<Route> = self
@@ -2097,6 +2224,12 @@ pub struct Current {
     published: Published<Config>,
     /// The generation of that.
     generation: AtomicU64,
+    /// Taken while `published` is locked.
+    rest: IrqSpinLock<Rest>,
+    /// Whether some of the routes that go are still in the tables.
+    is_sweeping: AtomicBool,
+    /// A kernel thread goes on with them.
+    is_left: AtomicBool,
     /// The next address probe, regeneration or expiry, or route expiry.
     armed: IrqSpinLock<Option<TimerKey>>,
 }
@@ -2124,7 +2257,10 @@ impl Net {
 
     /// Leaves nothing configured.
     pub(super) fn stop(&self) {
-        self.config.published.lock().publish(Config::default());
+        let _ = self.change(|draft| {
+            draft.end();
+            Ok::<_, Errno>(())
+        });
         if let Some(armed) = self.config.armed.lock().take() {
             timer::cancel(armed);
         }
@@ -2186,6 +2322,13 @@ impl Net {
 
     /// Publishes the configuration as `edit` leaves it, if that says it is
     /// good, and returns what is left to do for it.
+    ///
+    /// The routes that go with an interface or an address may be many. From
+    /// here on whoever reads the configuration finds them gone, so that a
+    /// packet takes the way it takes in the end, as on Linux, which first marks
+    /// what leads out of the interface as dead and then removes it. One step
+    /// of that is made here, and [`Net::finish_sweeps`] or a kernel thread makes
+    /// the others. What there is to tell waits for the routes that go before it.
     // Apart, so that the stack does not hold it while others follow.
     #[inline(never)]
     fn publish(
@@ -2200,42 +2343,46 @@ impl Net {
             };
             let mut draft = Draft {
                 config: Config::clone(current),
-                changes: Vec::new(),
+                steps: LinkedList::new(),
                 dirty: false,
                 effects: Vec::new(),
             };
-            if !edit(&mut draft) || draft.changes.is_empty() && !draft.dirty {
+            if !edit(&mut draft) || draft.steps.is_empty() && !draft.dirty {
                 return Vec::new();
             }
             draft.config.generation += 1;
-            for change in &draft.changes {
-                match change {
+            let deadline = draft.config.next_deadline();
+            let routes = |step: &Step| {
+                use Change::*;
+                match step {
+                    Step::Tell(change) => matches!(
+                        **change,
+                        NewRoute(_) | DelRoute(_) | NewRule(..) | DelRule(..)
+                    ),
+                    Step::Sweep => true,
+                }
+            };
+            if draft.steps.iter().any(routes) {
+                inet::routes_changed(self);
+            }
+            let mut addresses = false;
+            for step in &draft.steps {
+                let Step::Tell(change) = step else {
+                    continue;
+                };
+                match &**change {
                     Change::Appeared(_) | Change::DelLink(_) => draft.config.link_changes += 1,
                     Change::NewAddress(_) | Change::DelAddress(_) => {
                         draft.config.address_changes += 1;
                     }
                     _ => {}
                 }
-            }
-            let deadline = draft.config.next_deadline();
-            let routes = |change: &Change| {
-                use Change::*;
-                matches!(
-                    change,
-                    NewRoute(_) | DelRoute(_) | NewRule(..) | DelRule(..)
-                )
-            };
-            if draft.changes.iter().any(routes) {
-                inet::routes_changed(self);
-            }
-            let addresses = |change: &Change| {
-                use Change::*;
-                matches!(change, Link(_) | DelLink(_) | DelAddress(_))
-            };
-            let addresses = draft.changes.iter().any(addresses);
-            // A new IPv6 address also changes its solicited-node filter.
-            for change in &draft.changes {
-                let index = match change {
+                addresses |= matches!(
+                    **change,
+                    Change::Link(_) | Change::DelLink(_) | Change::DelAddress(_)
+                );
+                // A new IPv6 address also changes its solicited-node filter.
+                let index = match &**change {
                     Change::NewAddress(address) | Change::DelAddress(address) => address.ifindex,
                     Change::Link(index) => *index,
                     Change::DelLink(link) => {
@@ -2253,14 +2400,10 @@ impl Net {
                     draft.effects.push(Effect::ReceiveMode(card));
                 }
             }
-            let generation = draft.config.generation;
-            published.publish(draft.config);
-            self.config.generation.store(generation, Ordering::Release);
-            if let Some(config) = published.current() {
-                announce(self, config, &draft.changes, origin);
-            }
+            self.advance(&mut published, draft.config, Some((draft.steps, origin)));
             (draft.effects, deadline, addresses)
         };
+        self.leave_sweeps();
         if let Some(deadline) = deadline {
             self.arm_expiry(deadline);
         }
@@ -2270,13 +2413,83 @@ impl Net {
         effects
     }
 
+    /// Makes one step of the sweeps of `config`, publishes it, and tells what
+    /// can be told by then of `steps` and of what waited before them.
+    fn advance(
+        &self,
+        published: &mut Publisher<Config>,
+        mut config: Config,
+        steps: Option<(LinkedList<Step>, Option<Origin>)>,
+    ) {
+        let mut rest = self.config.rest.lock();
+        rest.extend(steps);
+        let told = go_on(&mut config.routes, &mut rest);
+        let is_sweeping = !rest.is_empty();
+        self.config
+            .is_sweeping
+            .store(is_sweeping, Ordering::Release);
+        drop(rest);
+        let generation = config.generation;
+        published.publish(config);
+        self.config.generation.store(generation, Ordering::Release);
+        if let Some(config) = published.current() {
+            for (changes, origin) in &told {
+                announce(self, config, changes, *origin);
+            }
+        }
+    }
+
+    /// Makes one more step of the sweeps, if they are not over. No packet
+    /// goes another way for it, so what is known of routes stays good.
+    fn sweep_on(&self) {
+        let mut published = self.config.published.lock();
+        if self.config.is_sweeping.load(Ordering::Acquire) {
+            if let Some(config) = published.current().map(|config| Config::clone(config)) {
+                self.advance(&mut published, config, None);
+            }
+        }
+    }
+
+    /// Makes a change for a program. The routes that go are out of the tables
+    /// before it, so that programs that keep changing something do not add up
+    /// what is left, and after it, so that the program can hear of all that
+    /// went before its answer. The caller holds no lock: others may have the CPU
+    /// between two steps.
+    pub fn between_sweeps<T>(&self, change: impl FnOnce() -> T) -> T {
+        self.finish_sweeps();
+        let result = change();
+        self.finish_sweeps();
+        result
+    }
+
+    fn finish_sweeps(&self) {
+        check_unlocked();
+        while self.config.is_sweeping.load(Ordering::Acquire) {
+            self.sweep_on();
+            sched::reschedule_if_needed();
+        }
+    }
+
+    /// Leaves the sweeps that are not over to a kernel thread, as the caller may
+    /// be an interrupt or hold a lock.
+    fn leave_sweeps(&self) {
+        let current = &self.config;
+        if current.is_sweeping.load(Ordering::Acquire)
+            && !current.is_left.swap(true, Ordering::AcqRel)
+        {
+            work::orphan(Arc::new(Sweeping(self.clone())));
+        }
+    }
+
     /// Announces that something about link `index` changed which is not in
     /// the configuration, such as its carrier.
     pub(super) fn link_changed(&self, index: u32) {
-        let published = self.config.published.lock();
-        if let Some(config) = published.current() {
-            announce(self, config, &[Change::Link(index)], None);
-            if config.addresses_of(index).any(|a| a.dad.is_some()) {
+        let mut published = self.config.published.lock();
+        if let Some(config) = published.current().map(|config| Config::clone(config)) {
+            let probes = config.addresses_of(index).any(|a| a.dad.is_some());
+            let steps = LinkedList::from([Step::Tell(Box::new(Change::Link(index)))]);
+            self.advance(&mut published, config, Some((steps, None)));
+            if probes {
                 drop(published);
                 let _ = self.change(|draft| draft.carrier_changed(index));
             }
@@ -2333,5 +2546,17 @@ impl Expiry for Expiration {
         if let Some(next) = self.0.config().next_deadline() {
             self.0.arm_expiry(next);
         }
+    }
+}
+
+/// The sweeps of a namespace that a kernel thread goes on with, one step at a
+/// time, so that other work it has does not wait for all of them.
+struct Sweeping(Net);
+
+impl Work for Sweeping {
+    fn run(self: Arc<Self>, _: By) {
+        self.0.sweep_on();
+        self.0.config.is_left.store(false, Ordering::Release);
+        self.0.leave_sweeps();
     }
 }

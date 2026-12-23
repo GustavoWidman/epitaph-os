@@ -56,7 +56,8 @@ impl Draft {
                 child.flags &= !DEPRECATED;
             }
             if child.flags & address_flags::TENTATIVE == 0 {
-                self.changes.push(Change::NewAddress(*child));
+                let change = Change::NewAddress(*child);
+                self.steps.push_back(Step::Tell(Box::new(change)));
             } else {
                 self.dirty = true;
             }
