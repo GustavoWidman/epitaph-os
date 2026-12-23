@@ -367,6 +367,7 @@ impl<F: Files> Manager<F> {
         }
         // Mounted by somebody else, or before the manager ran.
         entry.unit = self.loader.empty(name.clone());
+        entry.unit.source_path = Some("/proc/self/mountinfo".to_string());
         if let Body::Mount(mount) = &mut entry.unit.body {
             mount.what = mounted.what.clone();
             mount.kind = mounted.kind.clone();

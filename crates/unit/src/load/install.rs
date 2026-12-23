@@ -276,6 +276,9 @@ impl<F: Files> Loader<F> {
             return 0;
         }
         let mut hasher = DefaultHasher::new();
+        watched_source(unit)
+            .map(|path| self.files.stamp(path))
+            .hash(&mut hasher);
         for path in unit.source.iter().chain(&unit.drop_ins) {
             let own = [TRANSIENT, RUNTIME_CONTROL, PERSISTENT_CONTROL]
                 .iter()
@@ -303,8 +306,23 @@ impl<F: Files> Loader<F> {
         if self.provides(&unit.name) {
             return false;
         }
+        // As in systemd, a source that is gone counts as changed.
+        if watched_source(unit).is_some_and(|path| self.files.stamp(path) == 0) {
+            return true;
+        }
         let everywhere: Vec<usize> = (0..self.paths.len()).collect();
         let drop_ins = self.drop_ins(&self.names(&unit.name), &|_| &everywhere);
         self.written(unit) != unit.written || !drop_ins.iter().map(|it| &it.path).eq(&unit.drop_ins)
     }
+}
+
+/// The source of a unit whose changes make it outdated. What the kernel makes
+/// up counts as watched all the time.
+fn watched_source(unit: &Unit) -> Option<&str> {
+    let path = unit.source_path.as_deref()?;
+    let kernel = ["/proc", "/sys"];
+    let made_up = kernel
+        .iter()
+        .any(|directory| std::path::Path::new(path).starts_with(directory));
+    (!made_up).then_some(path)
 }

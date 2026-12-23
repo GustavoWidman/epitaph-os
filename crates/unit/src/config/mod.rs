@@ -427,6 +427,8 @@ pub struct Unit {
     pub documentation: Vec<String>,
     /// The fragment, unless the unit is made up by the manager.
     pub source: Option<String>,
+    /// What `SourcePath=` names: the file that the unit was made from.
+    pub source_path: Option<String>,
     pub transient: bool,
     /// Collect failed units too (CollectMode=inactive-or-failed).
     pub collect_failed: bool,
@@ -532,6 +534,7 @@ impl Unit {
             load: Load::Loaded,
             documentation: Vec::new(),
             source: None,
+            source_path: None,
             transient: false,
             collect_failed: false,
             drop_ins: Vec::new(),
@@ -925,7 +928,15 @@ impl Unit {
             "StartLimitAction" => self.start_limit_action = action(value)?,
             "FailureAction" => self.failure_action = action(value)?,
             "SuccessAction" => self.success_action = action(value)?,
-            "SourcePath" => {}
+            "SourcePath" => {
+                self.source_path = match value {
+                    "" => None,
+                    _ => {
+                        let path = scope.expand(value)?;
+                        Some(normalize_path(&path).ok_or(format!("not a path: {path}"))?)
+                    }
+                };
+            }
             "CollectMode" => {
                 self.collect_failed = match value {
                     "inactive" => false,

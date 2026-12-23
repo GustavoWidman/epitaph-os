@@ -531,6 +531,9 @@ impl<F: Files> Manager<F> {
         row("FragmentPath", "s", |m, id| {
             optional(m.config(*id).source.as_deref())
         }),
+        row("SourcePath", "s", |m, id| {
+            optional(m.config(*id).source_path.as_deref())
+        }),
         row("DropInPaths", "as", |m, id| {
             strings(&m.config(*id).drop_ins)
         }),

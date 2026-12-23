@@ -1029,6 +1029,8 @@ nix develop -c cargo xtask test nixos::home_manager nixos-systemd::home_manager 
 
 `nixos::analyze_security` has `systemd-analyze security` judge, under both managers, services with `DynamicUser=` that never ran or ran before, one by one and all of them together.
 
+`nixos::unit_source` reads, under both managers, what `SourcePath=` of a template says of two instances on the bus and in `systemctl`, has the source change and vanish, and checks the source of a mount that only the kernel's table knows of.
+
 `nixos::unit_accounting` reads what `systemctl show` says of the memory, the reads and writes and the traffic of a service, a socket and a timer under both managers, which have to name the same properties and write them alike.
 
 `nixos::socket_counters` reads the connection counters of a socket that starts one service and of one that starts a service for each connection, of the journal's socket, and of a service and a timer, which have none, before and after a connection, under both managers.

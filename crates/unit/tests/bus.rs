@@ -110,6 +110,7 @@ fn signature(name: &str) -> &'static str {
         | "FreezerState"
         | "LogLevel"
         | "FragmentPath"
+        | "SourcePath"
         | "UnitFileState"
         | "Unit"
         | "UnitFilePreset"
