@@ -528,7 +528,8 @@ impl Node {
         let is_directory = raw.kind == Kind::Directory;
         let is_large = volume.is_large(id);
         let (in_use, unused) = match is_large {
-            // It stays like one in use, and goes in parts.
+            // It stays like one in use. The next commit frees it in parts,
+            // which is the flusher's if no other comes before.
             true => {
                 volume
                     .look(|volume| Node::insert(&self.shared, volume, id))
