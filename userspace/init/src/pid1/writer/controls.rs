@@ -9,6 +9,7 @@ use unit::value::SEC;
 
 use super::{send, Init, Source, Supervisor};
 use crate::pid1::client::{Client, State};
+use crate::pid1::log::KernelEnd;
 use crate::sys;
 
 const LIMIT: usize = 32;
@@ -48,6 +49,8 @@ struct Snapshot {
     accepting: bool,
     streams: HashMap<u64, u64>,
     sources: Vec<u64>,
+    /// Without it the kernel's log is read until nothing is left.
+    kernel: Option<KernelEnd>,
 }
 
 fn readable(fd: &impl AsRawFd) -> bool {
@@ -67,6 +70,7 @@ impl Snapshot {
             accepting: true,
             streams: HashMap::new(),
             sources: Vec::new(),
+            kernel: KernelEnd::new(),
         }
     }
 
@@ -111,7 +115,9 @@ impl Snapshot {
                 if s.handled < *limit && (s.unhandled() > 0 || readable(&s.socket)))
         });
         self.sources.retain(|token| match sources.get(token) {
-            Some(Source::Kernel(fd)) => log.boot_time <= self.at.monotonic && readable(fd),
+            Some(Source::Kernel(fd)) => {
+                readable(fd) && !self.kernel.as_mut().is_some_and(|end| log.is_past(end))
+            }
             Some(Source::Syslog(fd)) => log.syslog_time <= self.at.realtime && readable(fd),
             Some(Source::Native(fd)) => {
                 log.native_time <= self.at.realtime && (log.pending() || readable(fd))

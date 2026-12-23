@@ -2,7 +2,7 @@
 //! sockets of `syslog(3)` and of journald, and the manager's own messages.
 
 use std::fs::{File, Metadata, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::rc::Rc;
@@ -50,7 +50,6 @@ pub struct Log {
     pub native_token: u64,
     /// The number of the kernel's next message.
     kernel_next: u64,
-    pub boot_time: u64,
     pub native_time: u64,
     pub syslog_time: u64,
     /// What the last message of a socket went into.
@@ -111,6 +110,12 @@ impl Endpoints {
 /// The kernel's log, if it has one to read from. Programs may write to it as
 /// much as they like from then on.
 pub fn open_kernel() -> Option<File> {
+    let log = kernel_log()?;
+    let _ = std::fs::write("/proc/sys/kernel/printk_devkmsg", "on\n");
+    Some(log)
+}
+
+fn kernel_log() -> Option<File> {
     let log = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
@@ -119,8 +124,33 @@ pub fn open_kernel() -> Option<File> {
     // A container may have something else there.
     let is_log = |found: &Metadata| found.rdev() == libc::makedev(1, 11);
     log.metadata().ok().filter(is_log)?;
-    let _ = std::fs::write("/proc/sys/kernel/printk_devkmsg", "on\n");
     Some(log)
+}
+
+/// Where the kernel's log ended at one moment. The stamps of its messages
+/// cannot tell, as Linux takes them from a clock of its own.
+pub struct KernelEnd {
+    log: File,
+    next: Option<u64>,
+}
+
+impl KernelEnd {
+    pub fn new() -> Option<KernelEnd> {
+        let mut log = kernel_log()?;
+        log.seek(SeekFrom::End(0)).ok()?;
+        Some(KernelEnd { log, next: None })
+    }
+
+    /// The number of the first message behind it, once there is one.
+    fn next(&mut self) -> Option<u64> {
+        if self.next.is_none() {
+            // More than the longest message, which a read gives whole.
+            let mut buffer = [0; 8 << 10];
+            let length = self.log.read(&mut buffer).ok()?;
+            self.next = kernel(&buffer[..length]).map(|(number, _)| number);
+        }
+        self.next
+    }
 }
 
 impl Log {
@@ -157,7 +187,6 @@ impl Log {
                 .map_or(true, |on| on.starts_with(b"Y")),
             native_token: 0,
             kernel_next: 0,
-            boot_time: 0,
             native_time: 0,
             syslog_time: 0,
             buffer: vec![0; 256 << 10],
@@ -281,6 +310,11 @@ impl Log {
         self.add(manager, record);
     }
 
+    /// Whether all messages of the kernel from before `end` were read.
+    pub fn is_past(&self, end: &mut KernelEnd) -> bool {
+        end.next().is_some_and(|next| self.kernel_next >= next)
+    }
+
     /// Takes one message of the kernel's log. Returns whether there may be
     /// more.
     pub fn read_kernel(&mut self, manager: &Units, log: &mut File) -> bool {
@@ -292,9 +326,6 @@ impl Log {
         let Some((number, entry)) = kernel(&self.buffer[..length]) else {
             return length > 0;
         };
-        if let SourceTime::Kernel(t) = entry.source {
-            self.boot_time = t
-        }
         let missed = number.saturating_sub(self.kernel_next);
         self.kernel_next = number.saturating_add(1);
         if missed > 0 {
