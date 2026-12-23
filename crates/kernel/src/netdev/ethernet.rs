@@ -41,7 +41,7 @@ use super::{
         address_flags::{OPTIMISTIC, TENTATIVE},
         scope_of, Link, Path,
     },
-    flags, neighbor,
+    doorbell, flags, neighbor,
     packet::{self, PacketSocket},
     Count, Direction, Frame, Interface, Kind, Offloads, Port,
 };
@@ -290,6 +290,8 @@ pub fn finish(
     let Some(mss) = cut(&frame, offloads) else {
         return finish(frame);
     };
+    // The card finds all of them at once.
+    let _held = doorbell::hold();
     for packet in gso::segment(&frame.packet, usize::from(mss))? {
         finish(Frame::new(frame.header, packet))?;
     }
