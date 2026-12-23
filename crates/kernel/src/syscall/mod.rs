@@ -521,7 +521,7 @@ fn unimplemented(sysno: Sysno) -> Result {
 
 /// Runs `f` with the calling thread's filesystem context, descriptor table
 /// and credentials.
-fn with_caller<R>(f: impl FnOnce(&Caller) -> R) -> R {
+pub(crate) fn with_caller<R>(f: impl FnOnce(&Caller) -> R) -> R {
     with_fs(|fs| with_files(|files| with_cred(|cred| f(&Caller { fs, files, cred }))))
 }
 

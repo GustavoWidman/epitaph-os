@@ -540,7 +540,7 @@ fn statfs_of(location: &Path) -> Result<Statfs> {
 }
 
 /// The number that tells the type of the filesystem `location` is in.
-pub(super) fn magic_of(location: &Path) -> i64 {
+pub(crate) fn magic_of(location: &Path) -> i64 {
     match (location.filesystem().stats(), location.filesystem_name()) {
         (Some(stats), _) => stats.magic,
         (None, "proc") => PROC_SUPER_MAGIC,
@@ -555,7 +555,8 @@ pub(super) fn magic_of(location: &Path) -> i64 {
 
 pub fn statfs(path: u64, buf: u64) -> Result {
     let path = read_path(path)?;
-    let location = with_caller(|caller| lookup(caller, AT_FDCWD, &path, AtFlags::empty()))?;
+    let visit = |caller: &Caller| vfs().visit(caller, AT_FDCWD, &path, AtFlags::empty());
+    let location = with_caller(visit)?;
     uaccess::write(buf, &statfs_of(&location)?)?;
     Ok(0)
 }

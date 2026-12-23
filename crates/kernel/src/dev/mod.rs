@@ -54,13 +54,20 @@ const URANDOM: Dev = Dev::new(1, 9);
 const KMSG: Dev = Dev::new(1, 11);
 const TTY: Dev = Dev::new(5, 0);
 const TUN: Dev = Dev::new(10, 200);
+const AUTOFS: Dev = Dev::new(10, 235);
 
 /// Whether `file` is `/dev/zero`, whatever its name.
 pub fn is_zero(file: &Path) -> bool {
     file.file_type() == FileType::CharDevice && file.metadata().rdev == ZERO
 }
 
-static NODES: [Node; 13] = [
+static NODES: [Node; 14] = [
+    Node {
+        name: b"autofs",
+        dev: AUTOFS,
+        perm: 0o644,
+        class: "misc",
+    },
     Node {
         name: b"loop-control",
         dev: crate::block::loop_device::CONTROL,
@@ -200,6 +207,7 @@ impl SpecialFiles for Devices {
         Ok(match rdev {
             crate::block::loop_device::CONTROL => Arc::new(crate::block::loop_device::Control),
             crate::block::mapper::CONTROL => Arc::new(crate::block::mapper::Control),
+            AUTOFS => Arc::new(crate::fs::autofs::Control),
             NULL => Arc::new(mem::Null),
             ZERO | FULL => Arc::new(mem::Zero { full: rdev == FULL }),
             RANDOM | URANDOM => Arc::new(random::Random {

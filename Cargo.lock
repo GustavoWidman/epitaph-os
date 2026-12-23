@@ -1192,6 +1192,7 @@ dependencies = [
  "abi",
  "aes",
  "ata",
+ "autofs",
  "backtrace",
  "bpf",
  "buffer",
