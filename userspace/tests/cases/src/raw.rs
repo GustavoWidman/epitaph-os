@@ -368,6 +368,7 @@ pub const EROFS: i32 = 30;
 pub const EDOM: i32 = 33;
 pub const ERANGE: i32 = 34;
 pub const EDEADLK: i32 = 35;
+pub const ENOLCK: i32 = 37;
 pub const ENOSYS: i32 = 38;
 pub const ENOTEMPTY: i32 = 39;
 pub const ELOOP: i32 = 40;
