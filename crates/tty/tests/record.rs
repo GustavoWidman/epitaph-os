@@ -1,0 +1,80 @@
+//! What a terminal leaves to the next kernel.
+
+use abi::{Flow, LocalFlags, Winsize};
+use handover::{
+    parts::{Lines, Typed},
+    Bytes,
+};
+use tty::{Read, Tty};
+
+const CTRL_D: u8 = 0x04;
+const CTRL_V: u8 = 0x16;
+
+fn type_keys(tty: &mut Tty, keys: &[u8]) {
+    for &key in keys {
+        let _ = tty.receive(key);
+    }
+}
+
+#[test]
+fn has_the_lines_that_nobody_has_read() {
+    let mut tty = Tty::serial();
+    type_keys(&mut tty, b"one\ntwo\n");
+    assert_eq!(tty.read(&mut [0; 2]), Read::Done(2));
+    type_keys(&mut tty, &[CTRL_D]);
+    type_keys(&mut tty, b"thr");
+    type_keys(&mut tty, &[CTRL_V]);
+    let line = |bytes: &[u8]| Bytes(bytes.to_vec());
+    let Typed::Lines(Lines {
+        lines,
+        editing,
+        is_literal_next,
+        ..
+    }) = tty.recorded().unwrap().input
+    else {
+        panic!("not in lines");
+    };
+    assert_eq!(lines, [line(b"e\n"), line(b"two\n"), line(b"")]);
+    assert_eq!(editing, line(b"thr"));
+    assert!(is_literal_next);
+}
+
+#[test]
+fn has_the_bytes_without_lines() {
+    let mut tty = Tty::serial();
+    let mut termios = tty.termios();
+    termios.c_lflag &= !LocalFlags::ICANON.0;
+    tty.set_termios(termios);
+    type_keys(&mut tty, b"abc");
+    assert_eq!(tty.read(&mut [0; 1]), Read::Done(1));
+    assert_eq!(
+        tty.recorded().unwrap().input,
+        Typed::Raw(Bytes(b"bc".to_vec()))
+    );
+}
+
+#[test]
+fn has_its_settings() {
+    let mut tty = Tty::serial();
+    let first = tty.recorded().unwrap();
+    assert_eq!(first.settings, first.initial);
+    let mut termios = tty.termios2();
+    termios.termios.c_lflag &= !LocalFlags::ECHO.0;
+    (termios.c_ispeed, termios.c_ospeed) = (9600, 9600);
+    tty.set_termios2(termios);
+    tty.set_window_size(Winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 1,
+        ws_ypixel: 2,
+    });
+    tty.set_foreground_group(Some(7));
+    tty.flow(Flow::TCOOFF).unwrap();
+    let now = tty.recorded().unwrap();
+    assert_eq!(now.initial, first.initial);
+    assert_eq!(now.settings, abi::Pod::as_bytes(&tty.termios2()));
+    assert_ne!(now.settings, first.settings);
+    assert_eq!(now.window, [24, 80, 1, 2]);
+    assert_eq!(now.foreground, 7);
+    assert!(now.is_stopped && now.is_stopped_by_call);
+}
