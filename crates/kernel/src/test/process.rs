@@ -188,7 +188,7 @@ const CHANGING_PLACES: Duration = Duration::from_millis(300);
 
 /// How many mounts went, and how many of them with interrupts masked.
 #[derive(Default)]
-struct Gone {
+pub(super) struct Gone {
     all: AtomicUsize,
     masked: AtomicUsize,
 }
@@ -274,16 +274,19 @@ fn places_go_unlocked(change: fn(&Arc<Gone>), look: fn(&Process)) -> TestResult 
 }
 
 /// A process of one thread, which runs only in the kernel.
-struct Lone {
-    process: Arc<Process>,
-    task: Arc<Task>,
+pub(super) struct Lone {
+    pub(super) process: Arc<Process>,
+    pub(super) task: Arc<Task>,
     number: pid::NewPid,
 }
 
 impl Lone {
     /// One in a tree that `gone` counts, whose thread runs `body` once it is
     /// woken.
-    fn new(gone: &Arc<Gone>, body: impl FnOnce() + Send + 'static) -> Result<Lone, &'static str> {
+    pub(super) fn new(
+        gone: &Arc<Gone>,
+        body: impl FnOnce() + Send + 'static,
+    ) -> Result<Lone, &'static str> {
         let number = pid::allocate().map_err(|_| "no id is free")?;
         let files = Arc::new(FdTable::new(0));
         let tree = tree(gone);
@@ -301,13 +304,13 @@ impl Lone {
         })
     }
 
-    fn thread(&self) -> &process::Thread {
+    pub(super) fn thread(&self) -> &process::Thread {
         self.task.user().expect("a user task")
     }
 
     /// Exits, and is reaped. The scheduler lets go of a dead task with
     /// interrupts masked, so the last places of the thread wait for that.
-    fn end(self) {
+    pub(super) fn end(self) {
         self.process.remove_thread(&self.task, self.thread(), false);
         while Arc::strong_count(&self.task) > 1 {
             sched::yield_now();

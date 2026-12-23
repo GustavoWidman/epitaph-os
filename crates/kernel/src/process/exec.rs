@@ -9,6 +9,7 @@ use super::{
     coredump::Dumpable,
     current, persona,
     signal::{self, SI_KERNEL, SI_USER},
+    table,
     trace::{self, Seal},
     Current, Life, Mm, Pid, Process, Thread, ThreadMm,
 };
@@ -57,7 +58,7 @@ pub fn execve(
     let old_tid = trace::tracer_ns(thread).map_or(0, |ns| ns.shown(thread.tid()));
     if thread.tid() != process.pid() {
         trace::forget_leader(process);
-        process.inherit_pid(thread);
+        process.inherit_pid(current.task());
         trace::adopt_thread(thread);
     }
 
@@ -452,12 +453,16 @@ fn shares_fs_with(thread: &Thread, which: impl Fn(&Process) -> bool) -> bool {
 /// to collect it. Of threads that run programs at once the first goes on; the
 /// others fail with `EAGAIN` and end, as does the caller if the process itself
 /// ends first.
-fn end_other_threads(process: &Arc<Process>, caller: &Arc<Task>) -> Result<(), Errno> {
+pub(crate) fn end_other_threads(process: &Arc<Process>, caller: &Arc<Task>) -> Result<(), Errno> {
     let ends = |task: &Arc<Task>| {
         let thread = task.user().expect("a thread has a user side");
         signal::is_to_end(thread)
     };
-    // Under the lock, so that no two have each other end.
+    let is_first = caller
+        .user()
+        .is_some_and(|thread| thread.tid() == process.pid);
+    // Under the lock, so that no two have each other end, and so that the id
+    // of the process names the caller once the first thread is gone.
     let end_others = |threads: &[Arc<Task>]| {
         if ends(caller) {
             return Err(Errno::EAGAIN);
@@ -469,10 +474,13 @@ fn end_other_threads(process: &Arc<Process>, caller: &Arc<Task>) -> Result<(), E
                 signal::end_thread(task);
             }
         }
+        if !is_first {
+            table::bequeath(process.pid, caller);
+        }
         Ok(threads.len() == 1)
     };
     // One that was asked to end may have started another, which ends too.
-    process.thread_exited.wait_until(|| {
+    let alone = process.thread_exited.wait_until(|| {
         if matches!(process.life(), Life::Exiting(_)) {
             return Some(Err(Errno::EAGAIN));
         }
@@ -480,7 +488,11 @@ fn end_other_threads(process: &Arc<Process>, caller: &Arc<Task>) -> Result<(), E
             Ok(alone) => (alone && !process.has_lingering_threads()).then_some(Ok(())),
             Err(err) => Some(Err(err)),
         }
-    })
+    });
+    if alone.is_err() && !is_first {
+        process.with_threads(|_| table::renounce(process.pid, caller));
+    }
+    alone
 }
 
 /// An open file `exec` reads its image from, which nobody writes meanwhile.

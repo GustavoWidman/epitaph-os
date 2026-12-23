@@ -10,8 +10,9 @@ use cred::Cred;
 use vfs::{Caller, FdTable, FsContext};
 
 use super::{
-    clone::enter_user, exit_thread, limits, pid, work, Birth, Completion, Counted, ExitStatus,
-    Group, Mm, Process, Resources, SignalHandlers, Thread, ThreadSignals, NO_ALTSTACK,
+    clone::enter_user, exit_thread, limits, pid, table, work, Birth, Completion, Counted,
+    ExitStatus, Group, Mm, Pid, Process, Resources, SignalHandlers, Thread, ThreadSignals,
+    NO_ALTSTACK,
 };
 use crate::{
     arch::{CurrentArch, User},
@@ -60,7 +61,7 @@ pub fn start_init() {
     }) {
         Ok((process, task)) => {
             process.publish();
-            process.threads.lock().push(task.clone());
+            process.begin_with(&task);
             sched::wake(&task);
         }
         Err(err) => log!(Emergency, "Epitaph init failed: no kernel stack: {err:?}"),
@@ -81,6 +82,7 @@ pub(crate) fn orphan(
 ) -> Result<(Arc<Process>, Arc<Task>), MapError> {
     let pid = number.get();
     limits::count_most_threads();
+    table::init();
     let birth = Birth {
         autoreap: false,
         parent: Weak::new(),
@@ -98,18 +100,48 @@ pub(crate) fn orphan(
         signal_handlers: SignalHandlers::new(),
     };
     let process = Process::new(Identity::of_host(pid), birth);
+    let resources = Resources::new(mm, files, fs, namespaces);
+    let task = thread_of(&process, pid, resources, body)?;
+    Ok((process, task))
+}
+
+/// The task for a thread of `process`, which is root's, that runs `body` once
+/// it is woken.
+fn thread_of(
+    process: &Arc<Process>,
+    tid: Pid,
+    resources: Resources,
+    body: impl FnOnce() -> sched::Next + Send + 'static,
+) -> Result<Arc<Task>, MapError> {
     let thread = Thread::new(
-        pid,
+        tid,
         process.clone(),
         process.cred(),
         Some(Counted::thread(0)),
-        Resources::new(mm, files, fs, namespaces),
+        resources,
         ThreadSignals::new(0, NO_ALTSTACK),
         CurrentArch::new_user_context(),
     );
     let stack = sched::user_stack()?;
-    let task = sched::new_user_task("init", stack, thread, CpuSet::ALL, body);
-    Ok((process, task))
+    Ok(sched::new_user_task(
+        "init",
+        stack,
+        thread,
+        CpuSet::ALL,
+        body,
+    ))
+}
+
+/// The task for another thread of the process of `thread`, which is in it
+/// once `Birthplace::add_thread` has put it there.
+#[cfg(feature = "ktest")]
+pub(crate) fn sibling_of(
+    thread: &Thread,
+    number: &pid::NewPid,
+    body: impl FnOnce() -> sched::Next + Send + 'static,
+) -> Result<Arc<Task>, MapError> {
+    let resources = Resources::new(None, thread.files(), thread.fs(), thread.namespaces());
+    thread_of(thread.process(), number.get(), resources, body)
 }
 
 fn run_init(rdinit: Option<&'static str>) -> sched::Next {
@@ -153,7 +185,7 @@ pub(super) fn run_program(
         return false;
     };
     process.publish();
-    process.threads.lock().push(task.clone());
+    process.begin_with(&task);
     drop(process);
     sched::wake(&task);
     drop(task);
