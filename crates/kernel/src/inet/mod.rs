@@ -56,7 +56,7 @@ use net::{
     hash::{Ends, Secret},
     icmp::{Error, Limiter},
     ip::{self, Datagram},
-    route::{Flow, Kind as RouteKind, NoRoute},
+    route::{scope, Flow, Kind as RouteKind, NoRoute},
     wire::{
         ethernet::{Header, Mac},
         ipv4, ipv6,
@@ -76,7 +76,7 @@ use crate::{
     cgroup::PacketFilters,
     irq,
     namespace::Net,
-    netdev::{self, config, Config, Count, Direction, Kind, Link, LOOPBACK},
+    netdev::{self, config, config::scope_of, Config, Count, Direction, Kind, Link, LOOPBACK},
     percpu::{self, MAX_CPUS},
     random,
     stamp::Stamps,
@@ -700,11 +700,6 @@ impl Common {
         }
         let mut source = Some(src.ip()).filter(|ip| !ip.is_unspecified() && !ip.is_multicast());
         if dst.ip().is_multicast() {
-            if let SocketAddr::V6(addr) = dst {
-                if addr.scope_id() != 0 {
-                    oif = addr.scope_id();
-                }
-            }
             if oif == 0 {
                 oif = self.group_options(dst.ip()).index;
             }
@@ -945,6 +940,24 @@ pub fn destination(dst: SocketAddr) -> SocketAddr {
         }
         _ => dst,
     }
+}
+
+/// Whether `address` is one of a link or of an interface, which many machines
+/// can have, so that it says who is meant only together with the interface.
+pub fn needs_scope(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V6(v6) if v6.is_multicast() => matches!(v6.octets()[1] & 0xf, 1 | 2),
+        address => scope_of(address) == scope::LINK,
+    }
+}
+
+/// `address` with interface `index` as its scope, if it needs one.
+pub fn scoped(mut address: SocketAddr, index: u32) -> SocketAddr {
+    if let SocketAddr::V6(v6) = &mut address {
+        let needed = needs_scope(IpAddr::V6(*v6.ip()));
+        v6.set_scope_id(if needed { index } else { 0 });
+    }
+    address
 }
 
 /// The keys of the hashes, chosen at first use.
@@ -1328,6 +1341,7 @@ fn output(
 ) -> bool {
     meta.mark = sender.mark;
     meta.priority = sender.transmit.priority;
+    meta.device = sender.device;
     let filtered = !sender.checked && out.is_filtered_leaving();
     // What is said for this machine needs no route, but passes hooks by.
     if let Some(generation) = sender.local.filter(|_| !filtered) {
@@ -1501,7 +1515,7 @@ fn leave_whole(
     if let Some(packet) = leave(config, path, dst, packet, cuts6, meta, out) {
         let quoted = net::icmp::Quoted::parse(packet.front());
         if let Some(quoted) = quoted {
-            icmp::too_big(&quoted, path.mtu, out);
+            icmp::too_big(&quoted, path.mtu, path.oif, out);
         }
     }
 }
@@ -1858,6 +1872,13 @@ fn input(config: &Config, packet: Packet, entrance: Entrance, meta: &mut Meta, o
             return;
         }
     }
+    // What this machine tells its own address on a link is of that link.
+    let index = match index {
+        LOOPBACK if scope_of(datagram.dst) == scope::LINK => config
+            .link_with(datagram.dst, meta.device)
+            .unwrap_or(LOOPBACK),
+        index => index,
+    };
     dispatch(&datagram, index, kind == RouteKind::Broadcast, meta, out);
 }
 

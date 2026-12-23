@@ -324,6 +324,9 @@ pub struct Meta {
     /// The length of the longest fragment of a packet that was put together
     /// for the connection tracking of a bridge, zero for none.
     pub longest: usize,
+    /// The interface that who sent it to this machine itself named, zero for
+    /// none.
+    pub device: u32,
     /// Set by `meta nftrace`.
     pub trace: bool,
 }
