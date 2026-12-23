@@ -39,6 +39,11 @@ impl Above {
             .find(|port| matches!(port.what(), What::Vlan(vlan) if is(vlan)))
     }
 
+    /// Whether an interface has the port as the one below.
+    pub(super) fn is_lower(&self) -> bool {
+        !self.vlans.is_empty() || !self.macvlans.is_empty()
+    }
+
     /// Every interface that stands on the port.
     pub fn all(&self) -> impl Iterator<Item = &Arc<Port>> {
         let bridge = self.bridge.iter().map(|(bridge, _)| bridge);

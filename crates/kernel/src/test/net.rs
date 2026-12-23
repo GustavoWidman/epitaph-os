@@ -36,7 +36,7 @@ use crate::{
     namespace::{skip_inodes, Net, NetNs},
     netdev::{
         self, above::bridge_of, bridge, config, doorbell::Bell, ethernet as link, flags, links,
-        neighbor, Address, Device, Frame, Interface, Offloads, ETHERNET_MTU,
+        macvlan, neighbor, Address, Device, Frame, Interface, Offloads, ETHERNET_MTU,
     },
     percpu::{self, CpuSet},
     process::work,
@@ -64,6 +64,7 @@ pub(super) const TESTS: &[Test] = &[
     ("card_address", card_address),
     ("slow_card_address", slow_card_address),
     ("bridge_refusals", bridge_refusals),
+    ("pile_of_many_namespaces", pile_of_many_namespaces),
     ("last_hold_in_interrupt", last_hold_in_interrupt),
     ("last_snapshot_in_interrupt", last_snapshot_in_interrupt),
     ("numbers_do_not_repeat", numbers_do_not_repeat),
@@ -750,6 +751,36 @@ fn bridge_refusals() -> TestResult {
         set(ifla_br::MCAST_SNOOPING, 0).is_ok(),
         "it cannot be told not to listen",
     )
+}
+
+/// Interfaces on one go as many at once when each is in a namespace of its
+/// own as when they share one, so that a pile takes steps by its size and not
+/// by the square of that.
+fn pile_of_many_namespaces() -> TestResult {
+    const COUNT: usize = 2 * links::TOGETHER + 1;
+    let wire = Arc::new(Wire {
+        replies: AtomicUsize::new(0),
+    });
+    let card = netdev::add_ethernet(wire, MAC, ETHERNET_MTU, ETHERNET_MTU);
+    let mut nets = Vec::new();
+    for number in 0..COUNT {
+        let net = NetNs::new(&cred::Cred::root()).map_err(|_| "no new namespace")?;
+        let port = macvlan::port(&card.port, macvlan::mode::PRIVATE);
+        let [.., high, low] = number.to_be_bytes();
+        let wanted = links::Wanted {
+            mac: Mac([0x02, 0, 0, 1, high, low]),
+            ..links::Wanted::default()
+        };
+        links::add(&net, &port, &wanted, None).map_err(|_| "no interface on the card")?;
+        nets.push(net);
+    }
+    let parts = links::count_parts(&card.port).map_err(|_| "the pile stays")?;
+    let left = nets.iter().any(|net| net.config().links.len() > 1);
+    let has_above = card.port.above().is_some();
+    links::unplug(&card.port);
+    check(!left, "an interface stays in its namespace")?;
+    check(!has_above, "the card still has something on it")?;
+    check(parts == 3, "the pile went in another number of parts")
 }
 
 /// A marker behind the work the test left on the FIFO.

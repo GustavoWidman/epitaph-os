@@ -577,16 +577,18 @@ impl Bridge {
         Ok(number)
     }
 
-    /// Takes port `number` away, and what was heard there.
-    pub(super) fn remove(&self, number: u16) {
+    /// Takes the ports `numbers` away, and what was heard there.
+    pub(super) fn remove(&self, numbers: &[u16]) {
         let removed = self.change(|layout| {
-            let at = layout.switch.place(number).ok_or(Errno::ENODEV)?;
-            layout.switch.ports.remove(at);
-            layout.members.remove(at);
+            for &number in numbers {
+                let at = layout.switch.place(number).ok_or(Errno::ENODEV)?;
+                layout.switch.ports.remove(at);
+                layout.members.remove(at);
+            }
             Ok(())
         });
         if removed.is_ok() {
-            self.sweep(|_, _, station| station.port == number);
+            self.sweep(|_, _, station| numbers.contains(&station.port));
         }
     }
 

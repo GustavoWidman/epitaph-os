@@ -1,7 +1,7 @@
 //! Interfaces that come, go, stand on others and move between network
 //! namespaces.
 
-use alloc::{collections::VecDeque, sync::Arc};
+use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::{mem, sync::atomic::Ordering};
 
 use abi::Errno;
@@ -43,6 +43,14 @@ fn moving() -> MutexGuard<'static, ()> {
 /// other. Nothing else waits for a device that takes its time to answer, as
 /// [`MOVING`] is not held meanwhile.
 static ADDRESSING: Mutex<()> = Mutex::new(());
+
+/// How many interfaces of a pile go in one part. A change of a configuration
+/// has interrupts masked, and copies what is left of the configuration.
+pub const TOGETHER: usize = 64;
+
+/// How many parts of a pile go before [`MOVING`] is held for the rest, so that
+/// one who puts more on it all the time does not keep it for ever.
+const TURNS: usize = 256;
 
 /// The interfaces whose change others are still to follow, with what
 /// [`changed`] was told of each.
@@ -232,7 +240,7 @@ pub fn enslave(interface: &Interface, master: &Interface) -> Result<(), Errno> {
         if Arc::ptr_eq(&held, &master.port) {
             return Ok(());
         }
-        release_from(port, &held, number);
+        release_from(&held, &[(port, number)]);
     }
     if interface.kind != Kind::Ethernet {
         return Err(Errno::EINVAL);
@@ -267,22 +275,47 @@ pub fn release(interface: &Interface) -> bool {
 }
 
 fn release_port(port: &Port) -> bool {
-    let held = port.bridge();
-    if let Some((bridge, number)) = &held {
-        release_from(port, bridge, *number);
-    }
-    held.is_some()
+    release_all(&[port])
 }
 
-fn release_from(port: &Port, bridge: &Port, number: u16) {
-    port.change_above(|above| above.bridge = None);
-    if let Some(bridge) = above::bridge_of(bridge) {
-        bridge.remove(number);
+/// Takes those of `ports`, all in one namespace, from the bridges they are
+/// ports of; whether any was one.
+fn release_all(ports: &[&Port]) -> bool {
+    let held = |port: &&Port| port.bridge().map(|(bridge, _)| bridge);
+    let mut left = ports.to_vec();
+    let mut released = false;
+    while let Some(bridge) = left.iter().find_map(held) {
+        let mut here = Vec::new();
+        left.retain(|port| match port.bridge() {
+            Some((held, number)) if Arc::ptr_eq(&held, &bridge) => {
+                here.push((*port, number));
+                false
+            }
+            held => held.is_some(),
+        });
+        release_from(&bridge, &here);
+        released = true;
     }
-    if let Some(interface) = port.interface() {
-        let _ = interface.net.change(|draft| {
-            draft.ask(interface.index, Membership::Promiscuous, false)?;
-            draft.set_master(interface.index, 0)
+    released
+}
+
+/// Takes `ports`, all in one namespace, from `bridge`, where they have these
+/// numbers.
+fn release_from(bridge: &Port, ports: &[(&Port, u16)]) {
+    for (port, _) in ports {
+        port.change_above(|above| above.bridge = None);
+    }
+    if let Some(bridge) = above::bridge_of(bridge) {
+        let numbers: Vec<_> = ports.iter().map(|&(_, number)| number).collect();
+        bridge.remove(&numbers);
+    }
+    let interfaces: Vec<_> = ports.iter().filter_map(|(p, _)| p.interface()).collect();
+    if let Some(Interface { net, .. }) = interfaces.first().map(|first| &**first) {
+        let _ = net.change(|draft| {
+            interfaces.iter().try_for_each(|interface| {
+                draft.ask(interface.index, Membership::Promiscuous, false)?;
+                draft.set_master(interface.index, 0)
+            })
         });
     }
 }
@@ -340,8 +373,7 @@ fn detach(interface: &Interface, origin: Option<Origin>) -> Result<Link, Errno> 
 
 /// A physical device left the bus, possibly after moving namespaces.
 pub(crate) fn unplug(port: &Port) {
-    let _moving = moving();
-    dismantle(port, None);
+    let _ = take_apart(port, None);
 }
 
 /// Deletes an interface that is no card, with those that stand on it and the
@@ -350,39 +382,41 @@ pub fn delete(interface: &Interface, origin: Option<Origin>) -> Result<(), Errno
     if matches!(interface.what(), What::Card) {
         return Err(Errno::EOPNOTSUPP);
     }
-    let _moving = moving();
-    if !dismantle(&interface.port, origin) {
-        return Err(Errno::ENODEV);
-    }
-    Ok(())
+    take_apart(&interface.port, origin)
 }
 
-/// Takes `port` out of where it is for good, after those that stand on it;
-/// whether it was anywhere.
-fn dismantle(port: &Port, origin: Option<Origin>) -> bool {
-    if let Some(above) = port.above() {
-        for upper in above.vlans.iter().chain(&above.macvlans) {
-            dismantle(upper, None);
+/// Takes `port` out of where it is for good, after those that stand on it:
+/// `ENODEV` if it is nowhere. It stays if one of those cannot go. Between two
+/// parts of a large pile others may make and move interfaces: they find it as
+/// it is after somebody deleted some of it, and what they put on it goes as
+/// well.
+fn take_apart(port: &Port, origin: Option<Origin>) -> Result<(), Errno> {
+    for _ in 0..TURNS {
+        let moving = moving();
+        if !thin(port)? {
+            return dismantle(port, origin);
         }
+        drop(moving);
+        rest();
+    }
+    let _moving = moving();
+    dismantle(port, origin)
+}
+
+/// [`take_apart`] for who has [`MOVING`].
+fn dismantle(port: &Port, origin: Option<Origin>) -> Result<(), Errno> {
+    while thin(port)? {
+        rest();
     }
     release_port(port);
-    if let What::Bridge(bridge) = port.what() {
-        for member in bridge.members() {
-            release_port(&member);
-        }
-    }
-    let Some(interface) = port.interface() else {
-        return false;
-    };
-    if detach(&interface, origin).is_err() {
-        return false;
-    }
+    let interface = port.interface().ok_or(Errno::ENODEV)?;
+    detach(&interface, origin)?;
     match port.what() {
         What::Bridge(bridge) => bridge.end(),
         What::Tun(tun) => tun.end(),
         What::Veth => {
             if let Some(peer) = port.peer() {
-                dismantle(&peer, None);
+                let _ = dismantle(&peer, None);
             }
         }
         _ => {
@@ -396,7 +430,114 @@ fn dismantle(port: &Port, origin: Option<Origin>) -> bool {
             }
         }
     }
-    true
+    Ok(())
+}
+
+/// Takes away some of what goes before `port`: of those that stand on it or
+/// on the other end of its `veth`, at any height, up to [`TOGETHER`] that
+/// nothing stands on, and then the ports of a bridge. False when nothing is
+/// left of that, and an error when none of those it came to can go.
+///
+/// The interfaces below are not asked for less, as they go too.
+fn thin(port: &Port) -> Result<bool, Errno> {
+    let mut tops = Vec::new();
+    gather(port, &mut tops);
+    if let Some(peer) = port.peer() {
+        gather(&peer, &mut tops);
+    }
+    if tops.is_empty() {
+        let What::Bridge(bridge) = port.what() else {
+            return Ok(false);
+        };
+        let members = bridge.members();
+        let some: Vec<_> = members.iter().take(TOGETHER).map(|m| &**m).collect();
+        return Ok(release_all(&some));
+    }
+    let mut gone = Vec::new();
+    let mut result = Ok(true);
+    while let Some(first) = tops.first().cloned() {
+        let is_here = |top: &Arc<Interface>| top.net == first.net;
+        let (here, others) = tops.into_iter().partition(is_here);
+        if let Err(error) = take_tops(&first.net, here, &mut gone) {
+            result = Err(error);
+        }
+        tops = others;
+        rest();
+    }
+    if gone.is_empty() {
+        return result;
+    }
+    let mut ports: Vec<_> = gone.iter().map(|top| Arc::as_ptr(&top.port)).collect();
+    ports.sort_unstable();
+    let mut done: Vec<Arc<Port>> = Vec::new();
+    for lower in gone.iter().flat_map(|top| top.port.below()) {
+        if done.iter().any(|done| Arc::ptr_eq(done, &lower)) {
+            continue;
+        }
+        lower.change_above(|above| {
+            let stays = |upper: &Arc<Port>| ports.binary_search(&Arc::as_ptr(upper)).is_err();
+            above.vlans.retain(stays);
+            above.macvlans.retain(stays);
+        });
+        done.push(lower);
+    }
+    Ok(true)
+}
+
+/// Takes `tops`, all in `net`, out of it, one by one if they cannot go in one
+/// change, and adds those to `gone` that are not there any more.
+fn take_tops(
+    net: &Net,
+    tops: Vec<Arc<Interface>>,
+    gone: &mut Vec<Arc<Interface>>,
+) -> Result<(), Errno> {
+    let ports: Vec<_> = tops.iter().map(|top| &*top.port).collect();
+    release_all(&ports);
+    let change = net.change(|draft| {
+        let mut tops = tops.iter();
+        tops.try_for_each(|top| draft.remove_link(top.index).map(drop))
+    });
+    if change.is_ok() {
+        gone.extend(tops);
+        return Ok(());
+    }
+    let mut result = Ok(());
+    for top in tops {
+        match detach(&top, None) {
+            Ok(_) | Err(Errno::ENODEV) => gone.push(top),
+            Err(error) => result = Err(error),
+        }
+    }
+    result
+}
+
+/// Adds to `tops` what stands on `port` and has nothing on itself, up to
+/// [`TOGETHER`].
+fn gather(port: &Port, tops: &mut Vec<Arc<Interface>>) {
+    let Some(above) = port.above() else {
+        return;
+    };
+    for upper in above.vlans.iter().chain(&above.macvlans).rev() {
+        if tops.len() == TOGETHER {
+            return;
+        }
+        if upper.above().is_some_and(|above| above.is_lower()) {
+            gather(upper, tops);
+        } else {
+            tops.extend(upper.interface());
+        }
+    }
+}
+
+/// In how many parts all goes that stands on `port`.
+#[cfg(feature = "ktest")]
+pub fn count_parts(port: &Port) -> Result<usize, Errno> {
+    let _moving = moving();
+    let mut parts = 0;
+    while thin(port)? {
+        parts += 1;
+    }
+    Ok(parts)
 }
 
 /// Changes link `index` of `net` as `edit` does, which gives it the address
@@ -518,10 +659,19 @@ fn rest() {
 
 /// Takes the interfaces out of `net`, whose last hold went: a card goes back
 /// to the first namespace, and the others are gone. It takes a hold to put one
-/// there, so none comes. Each goes by itself, and in between others may run and
-/// change their interfaces.
+/// there, so none comes. In between others may run and change their interfaces.
 pub fn end(net: &Net) {
-    while take_one(net) {
+    while let Some(link) = next_to_go(net) {
+        let port = &link.interface.port;
+        match port.what() {
+            What::Card => send_back(&link),
+            _ => take_apart(port, None).is_ok(),
+        };
+        // It is gone also if somebody else was quicker.
+        if port.interface().is_some_and(|held| held.net == *net) {
+            debug_assert!(false, "an interface stays in a namespace that ends");
+            break;
+        }
         rest();
     }
     net.stop();
@@ -530,53 +680,20 @@ pub fn end(net: &Net) {
     crate::test::net::ended(net);
 }
 
-/// Takes one interface out of `net`, which is ending, or a port from a bridge
-/// there; false when only `lo` is left. What stands on an interface goes
-/// before it and the cards go last.
-fn take_one(net: &Net) -> bool {
-    let _moving = moving();
+/// An interface of `net` other than `lo`, the cards last.
+fn next_to_go(net: &Net) -> Option<Link> {
     let config = net.config();
-    let is_card = |link: &&Link| matches!(link.interface.what(), What::Card);
-    let Some(link) = config.links.iter().find(|link| !is_card(link)) else {
-        let mut cards = config.links.iter();
-        let card = cards.find(|link| link.interface.kind != Kind::Loopback);
-        return card.is_some_and(|card| {
-            let is_back = send_back(card);
-            debug_assert!(is_back, "a card stays in a namespace that ends");
-            is_back
-        });
-    };
-    let mut port = link.interface.port.clone();
-    while let Some(upper) = upper_in(net, &port) {
-        port = upper;
-    }
-    if let What::Bridge(bridge) = port.what() {
-        if let Some(member) = bridge.members().last() {
-            let has_left = release_port(member);
-            debug_assert!(has_left, "a port stays in a bridge that ends");
-            return has_left;
-        }
-    }
-    let is_gone = dismantle(&port, None);
-    debug_assert!(is_gone, "an interface stays in a namespace that ends");
-    is_gone
-}
-
-/// One that stands on `port`, or on the other end of its `veth`, as far as
-/// they are in `net`. What stands on one in another namespace goes with it:
-/// its users could put more there for ever.
-fn upper_in(net: &Net, port: &Arc<Port>) -> Option<Arc<Port>> {
-    let ends = [Some(port.clone()), port.peer()];
-    let here = |port: &Arc<Port>| port.interface().is_some_and(|held| held.net == *net);
-    let mut above = ends.into_iter().flatten().filter(here);
-    above.find_map(|port| {
-        let above = port.above()?;
-        above.vlans.last().or(above.macvlans.last()).cloned()
-    })
+    let mut links = config
+        .links
+        .iter()
+        .filter(|link| link.interface.kind != Kind::Loopback);
+    let made = |link: &&Link| !matches!(link.interface.what(), What::Card);
+    links.clone().find(made).or_else(|| links.next()).cloned()
 }
 
 /// Moves the card of `link` to the first namespace; whether it left its own.
 fn send_back(link: &Link) -> bool {
+    let _moving = moving();
     let interface = &link.interface;
     if detach(interface, None).is_err() {
         return false;
