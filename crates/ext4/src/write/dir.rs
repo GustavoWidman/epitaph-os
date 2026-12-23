@@ -857,18 +857,17 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(above)
     }
 
-    /// Points `..` of directory `dir`, which is at `dots`, at `parent`; the
-    /// caller writes `dir`.
+    /// Points `..` of directory `dir`, which is at `dots`, at `parent`.
     pub(crate) fn dir_set_parent(
         &mut self,
-        dir: &mut Inode,
+        dir: &Inode,
         dots: Dots,
         parent: u32,
     ) -> Result<(), Error> {
         self.state()?.above.forget(dir.ino);
         let Dots::Block(physical, second) = dots else {
-            set32(&mut dir.block, 0, parent);
-            return Ok(());
+            let change = |inode: &mut Inode| set32(&mut inode.block, 0, parent);
+            return self.change_inode(dir.ino, change).map(drop);
         };
         let mut block = self.read_block(physical)?.to_vec();
         set32(&mut block, second, parent);

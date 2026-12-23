@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 use crate::inode::{
-    checksum, csum_seed, has_checksum_hi, Inode, BLOCK_AT, BLOCK_LEN, CHECKSUM_HI_AT,
+    checksum, csum_seed, has_checksum_hi, parse, Inode, BLOCK_AT, BLOCK_LEN, CHECKSUM_HI_AT,
     CHECKSUM_LO_AT, EXTENTS_FL, GOOD_OLD_SIZE, HUGE_FILE_FL,
 };
 use crate::superblock::Superblock;
@@ -147,18 +147,38 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// Brings the block of inode `ino` into the transaction, so that
-    /// [`Filesystem::write_inode`] cannot fail after other changes.
+    /// [`Filesystem::write_inode`] and [`Filesystem::change_inode`] cannot
+    /// fail after other changes.
     pub(crate) fn ready_inode(&self, ino: u32) -> Result<(), Error> {
         let (block, _) = self.inode_location(ino)?;
         self.ready(block)
     }
 
-    /// Writes `inode` into its slot.
+    /// Writes `inode` into its slot, over what others changed since it was
+    /// read. For a caller that keeps everybody else from the inode.
     pub(crate) fn write_inode(&self, inode: &Inode) -> Result<(), Error> {
         let (block, at) = self.inode_location(inode.ino)?;
         let size = self.sb.inode_size as usize;
         self.edit(block, |bytes| {
             encode(&self.sb, inode, &mut bytes[at..at + size])
+        })?
+    }
+
+    /// Has `change` change inode `ino` as it is on disk by then, in one hold
+    /// of its block, so that nothing gets lost of what others change in it.
+    /// Returns the inode as it becomes.
+    pub(crate) fn change_inode(
+        &self,
+        ino: u32,
+        change: impl FnOnce(&mut Inode),
+    ) -> Result<Inode, Error> {
+        let (block, at) = self.inode_location(ino)?;
+        let size = self.sb.inode_size as usize;
+        self.edit(block, |bytes| {
+            let raw = &mut bytes[at..at + size];
+            let mut inode = parse(&self.sb, ino, raw, true)?;
+            change(&mut inode);
+            encode(&self.sb, &inode, raw).map(|()| inode)
         })?
     }
 
