@@ -1849,6 +1849,7 @@ pub fn send(
                 urgent: flags.urgent,
                 dont_wait: flags.dont_wait,
                 more: flags.more,
+                whole: false,
             };
             let mut cursor = source.cursor();
             let gather = &mut |buffer: &mut Buffer, length: usize| cursor.append(buffer, length);

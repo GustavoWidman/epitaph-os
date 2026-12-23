@@ -19,6 +19,7 @@ use super::{
 };
 use crate::{
     cgroup::memory,
+    inet::tcp::{packets::Packets, TcpSocket},
     mm::asked,
     pipe::{self, Claim},
     process::file,
@@ -220,6 +221,11 @@ fn copy_from_file(
     len: usize,
     nonblocking: bool,
 ) -> Result<usize> {
+    if let (Some(offset), Some(socket)) = (&mut input.offset, output.file.ops_as::<TcpSocket>()) {
+        let sent = copy_to_tcp(input.file, **offset, &socket, output.file, len)?;
+        **offset += sent as i64;
+        return Ok(sent);
+    }
     let to_itself = !output.pipe && input.file.shares_data_with(output.file);
     let mut buffer = Vec::new();
     // A file of messages gives one for each read that has room for it.
@@ -258,6 +264,38 @@ fn copy_from_file(
         }
     }
     Ok(done)
+}
+
+/// [`copy_from_file`] from `offset` on to a TCP socket, whose packets take many
+/// pages each. The bytes are copied once, from the pages into the buffers that
+/// the packets are made of.
+fn copy_to_tcp(
+    input: &OpenFile,
+    offset: i64,
+    socket: &TcpSocket,
+    output: &OpenFile,
+    len: usize,
+) -> Result<usize> {
+    let mut packets = Packets::new(socket, output.nonblocking(), input, offset as u64, len);
+    let most = FILE_CHUNK.max(input.longest_message());
+    let mut failure = None;
+    while packets.gathered() < len {
+        let done = packets.gathered();
+        let want = (len - done).min(most);
+        let at = offset.checked_add(done as i64).ok_or(Errno::EINVAL);
+        match at.and_then(|at| input.pread_to(want, at, &mut |piece| Ok(packets.take(piece)))) {
+            Ok(read) if read == want && between_steps().is_ok() => {}
+            Ok(_) => break,
+            Err(err) => {
+                failure = Some(err);
+                break;
+            }
+        }
+    }
+    match (packets.finish()?, failure) {
+        (0, Some(err)) => Err(err),
+        (sent, _) => Ok(sent),
+    }
 }
 
 fn readable(file: &OpenFile) -> Result<()> {
