@@ -65,9 +65,8 @@ fn ask(name: &str, arguments: &[String]) -> i32 {
                     .is_some_and(|ns| !matches!(ns, "" | "*") && !ns.starts_with('+'))
         });
         if !control && (external || (installed && enabled && !failed)) {
-            let error = Command::new("/etc/epitaph/journalctl")
-                .args(arguments)
-                .exec();
+            let mut reader = Command::new("/etc/epitaph/journalctl");
+            let error = sys::pass_on_pipe(&mut reader).args(arguments).exec();
             eprintln!("journalctl: cannot open an external journal: {error}");
             return 1;
         }
@@ -162,6 +161,7 @@ fn systemd(arguments: &[String]) -> Option<i32> {
         return None;
     }
     let mut command = Command::new(SYSTEMD);
+    sys::pass_on_pipe(&mut command);
     // The unit files are this machine's to read: there is no systemd to ask
     // about them. A user's manager and a container's have one.
     if !elsewhere {
