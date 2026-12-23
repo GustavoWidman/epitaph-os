@@ -28,6 +28,7 @@ mod diag;
 mod generic;
 mod info;
 mod link;
+mod namespace;
 mod neighbor;
 mod netfilter;
 mod nexthop;
