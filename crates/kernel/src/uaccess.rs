@@ -417,7 +417,12 @@ unsafe fn raw_copy_from(dst: *mut u8, src: *const u8, len: usize, bytewise: bool
 
 #[cfg(target_arch = "x86_64")]
 unsafe fn raw_copy_to(dst: *mut u8, src: *const u8, len: usize, bytewise: bool) -> Copied {
-    unsafe { raw_copy_from(dst, src, len, bytewise) }
+    use crate::arch::x86_64::uaccess::{copy_bytes, copy_out};
+    if bytewise {
+        unsafe { copy_bytes(dst, src, len) }
+    } else {
+        unsafe { copy_out(dst, src, len) }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
