@@ -51,7 +51,7 @@ use crate::{
     poll::Head,
     process::{signal, Thread},
     random, sched,
-    sync::SpinLock,
+    sync::{Mutex, SpinLock},
     time,
 };
 
@@ -185,8 +185,9 @@ pub struct Connection {
     changes: AtomicU64,
     key: [u32; 4],
     nodes: SpinLock<BTreeMap<u64, Weak<Node>>>,
-    /// Held to change which directory another is in.
-    pub tree: SpinLock<()>,
+    /// Held to change which directory another is in. Whoever has it may sleep:
+    /// it goes all the way up, and lets go of directories that nobody else has.
+    pub tree: Mutex<()>,
     /// The pages of files that the server does not have yet.
     pub unsaved: Unsaved,
     /// The writes of pages that failed, for `syncfs` to tell.
@@ -223,7 +224,7 @@ impl Connection {
             changes: AtomicU64::new(1),
             key: [word(0), word(4), word(8), word(12)],
             nodes: SpinLock::new(BTreeMap::new()),
-            tree: SpinLock::new(()),
+            tree: Mutex::new(()),
             unsaved: Unsaved::new(),
             lost: WriteErrors::default(),
             clock: Clock::new(),
