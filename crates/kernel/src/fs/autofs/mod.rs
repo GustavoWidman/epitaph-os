@@ -14,6 +14,7 @@ use alloc::{
     format,
     string::String,
     sync::{Arc, Weak},
+    vec::Vec,
 };
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -211,15 +212,15 @@ impl Visitor<'_> {
         };
         node.is_there().then(|| match self.at.is_covered() {
             true => There::Covered,
-            false if node.is_filled() || node.is_symlink() => There::Made,
-            false => There::Bare,
+            false if node.is_place() && !node.is_filled() && !node.is_symlink() => There::Bare,
+            false => There::Made,
         })
     }
 }
 
 impl Automount for Shared {
     fn arrive(&self, at: &Path, wants: bool) -> Result<Way> {
-        let Some((node, name)) = Node::at(at).and_then(|node| Some((node, node.awaits.as_ref()?)))
+        let Some((node, name)) = Node::at(at).and_then(|node| Some((node, node.name.as_ref()?)))
         else {
             return Ok(Way::On);
         };
@@ -229,6 +230,11 @@ impl Automount for Shared {
             node: Some(node),
             wants,
         })
+    }
+
+    /// Whoever is below a name came through it, or keeps it from going.
+    fn is_on_the_way(&self, place: &Path) -> bool {
+        Node::at(place).is_some_and(|node| !node.is_place())
     }
 
     fn makes_names(&self, dir: &Path) -> bool {
@@ -501,7 +507,7 @@ impl Shared {
                 ITSELF => hear(&self.root),
                 name => {
                     let names = self.names.lock();
-                    if let Some(entry) = names.find(ROOT, name) {
+                    if let Some(entry) = names.find_at(ROOT, name) {
                         hear(entry.0.own());
                     }
                 }
@@ -549,20 +555,47 @@ impl Shared {
         self.wait(thread, token)?
     }
 
-    /// The request to unmount the first name that is idle.
+    /// The request to unmount the first name that is idle, or the first
+    /// mount below one if `how` says so.
     fn expire_name(&self, thread: &Thread, root: &Path, node: &Node, how: u32) -> Result<u32> {
         let mut from = 0;
         while let Some((next, name)) = node.name_from(from) {
             from = next;
+            sched::reschedule_if_needed();
             let Ok(at) = root.entry(&name) else {
                 continue;
             };
             let Some(node) = Node::at(&at) else {
                 continue;
             };
+            let request = match node.is_filled() && !at.is_covered() {
+                true if State::takes_leaves(how) => self.expire_leaf(thread, &at, node, how),
+                true => self.expire_idle(thread, node, how, || is_tree_busy(&at, how)),
+                false => self.expire_place(thread, &at, node, how),
+            };
+            match request {
+                Err(Errno::EAGAIN) => {}
+                request => return request,
+            }
+        }
+        Err(Errno::EAGAIN)
+    }
+
+    /// The request to unmount the first mount that is idle below `top`, a
+    /// name with nothing mounted on it.
+    fn expire_leaf(&self, thread: &Thread, top: &Path, node: &Node, how: u32) -> Result<u32> {
+        if State::heeds_use(how) && top.is_held() {
+            return Err(Errno::EAGAIN);
+        }
+        let timed = *node.own().place.lock();
+        for at in Below::new(top) {
+            let Some(node) = Node::at(&at).filter(|_| at.is_covered()) else {
+                continue;
+            };
+            node.own().place.lock().follow(&timed);
             match self.expire_place(thread, &at, node, how) {
                 Err(Errno::EAGAIN) => {}
-                result => return result,
+                request => return request,
             }
         }
         Err(Errno::EAGAIN)
@@ -572,26 +605,46 @@ impl Shared {
     /// to remove the symlink that is there instead. `EAGAIN` if it is not
     /// idle.
     fn expire_place(&self, thread: &Thread, at: &Path, node: &Node, how: u32) -> Result<u32> {
-        let name = node.awaits.as_deref().ok_or(Errno::EAGAIN)?;
         let above = at.above();
         // An autofs with names looks after what is in it itself.
-        let is_autofs = |above| autofs(above).is_some_and(|it| it.shown.is_indirect());
-        let is_autofs = self.shown.is_indirect() && above.as_ref().is_some_and(is_autofs);
+        let is_autofs = self.shown.is_indirect() && above.as_ref().is_some_and(has_names);
         if is_autofs || above.is_none() && !node.is_symlink() {
             return Err(Errno::EAGAIN);
         }
         drop(above);
         let is_used = || State::heeds_use(how) && at.is_used_above();
+        self.expire_idle(thread, node, how, is_used)
+    }
+
+    /// The request to remove what is at `node`, or `EAGAIN` if it `is_used`
+    /// or was not long ago.
+    fn expire_idle(
+        &self,
+        thread: &Thread,
+        node: &Node,
+        how: u32,
+        is_used: impl Fn() -> bool,
+    ) -> Result<u32> {
+        let name = node.name.as_deref().ok_or(Errno::EAGAIN)?;
+        // The daemon could not be told of it.
+        if name.len() > vfs::NAME_MAX {
+            return Err(Errno::EAGAIN);
+        }
+        // Spares visitors the wait where the answer is known.
         let used = is_used();
         let requester = self.requester(thread);
         let step = {
             let mut now = self.now.lock();
             // Somebody else has it unmounted: there may be other names.
-            let is_going = self.shown.is_indirect() && now.state.requests.find(name).is_some();
+            let is_going = self.shown.is_indirect() && now.state.requests.has_near(name);
             if is_going || !node.is_there() {
                 return Err(Errno::EAGAIN);
             }
             let mut place = node.own().place.lock();
+            if used && !State::heeds_use(how) {
+                place.touch(self::now());
+                return Err(Errno::EAGAIN);
+            }
             let new = || new_request(requester);
             now.state
                 .expire(&mut place, name, self::now(), how, used, new)?
@@ -601,7 +654,8 @@ impl Shared {
             Step::Ask(token) => token,
             _ => return Err(Errno::EAGAIN),
         };
-        // Nobody gets in from here on, but somebody may have before.
+        // From here on whoever comes to the name or to one below it waits, so
+        // this look decides: who is in there by now is seen.
         if is_used() {
             // Without a daemon it has its answer.
             let _ = self.answer(token, Err(Errno::EAGAIN));
@@ -611,6 +665,61 @@ impl Shared {
         self.now.lock().state.requests.written(token, false);
         Ok(token)
     }
+}
+
+/// All that is below a directory of an autofs, each directory before what is
+/// in it. What comes or goes meanwhile may be left out.
+struct Below(Vec<Path>);
+
+impl Below {
+    fn new(top: &Path) -> Below {
+        let mut below = Below(Vec::new());
+        below.enter(top);
+        below
+    }
+
+    fn enter(&mut self, directory: &Path) {
+        let Some(node) = Node::at(directory) else {
+            return;
+        };
+        let start = self.0.len();
+        let mut from = 0;
+        while let Some((next, name)) = node.name_from(from) {
+            from = next;
+            self.0.extend(directory.entry(&name));
+            sched::reschedule_if_needed();
+        }
+        self.0[start..].reverse();
+    }
+}
+
+impl Iterator for Below {
+    type Item = Path;
+
+    fn next(&mut self) -> Option<Path> {
+        let at = self.0.pop()?;
+        self.enter(&at);
+        Some(at)
+    }
+}
+
+/// Whether `at` is in an autofs with names.
+fn has_names(at: &Path) -> bool {
+    autofs(at).is_some_and(|autofs| autofs.shown.is_indirect())
+}
+
+/// Whether somebody is in the directories of the name `top`, or uses what is
+/// mounted on one of them if `how` says to heed that.
+fn is_tree_busy(top: &Path, how: u32) -> bool {
+    let is_busy = |at: &Path| match at.above() {
+        Some(above) if has_names(&above) => true,
+        Some(above) => {
+            drop(above);
+            State::heeds_use(how) && at.is_used_above()
+        }
+        None => at.is_held(),
+    };
+    is_busy(top) || Below::new(top).any(|at| is_busy(&at))
 }
 
 impl FileSystem for Autofs {

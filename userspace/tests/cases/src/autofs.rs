@@ -45,6 +45,10 @@ pub enum Control {
 
 /// `AUTOFS_EXP_IMMEDIATE`: however little time has passed.
 pub const IMMEDIATE: u64 = 1;
+/// `AUTOFS_EXP_LEAVES`: the mounts below a name one by one.
+pub const LEAVES: u64 = 2;
+/// `AUTOFS_EXP_FORCED`: also what somebody uses.
+pub const FORCED: u64 = 4;
 
 const O_CLOEXEC: u64 = 0o2000000;
 

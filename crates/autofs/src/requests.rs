@@ -112,6 +112,29 @@ impl<S: Clone> Requests<S> {
         Some((token, self.all[&token].kind))
     }
 
+    /// The one to unmount all that is below a directory that `name` is in, or
+    /// what is at `name` itself.
+    pub fn find_expiry(&self, name: &[u8]) -> Option<u32> {
+        let slashes = name.iter().enumerate().filter(|(_, &byte)| byte == b'/');
+        let ends = slashes.map(|(at, _)| at).chain([name.len()]);
+        ends.map(|end| self.find(&name[..end]))
+            .find_map(|found| found.filter(|(_, kind)| *kind == Kind::Expire))
+            .map(|(token, _)| token)
+    }
+
+    /// Whether there is one for `name`, for a directory it is in or for
+    /// something below it.
+    pub fn has_near(&self, name: &[u8]) -> bool {
+        let start = [name, b"/"].concat();
+        let after = (Bound::Included(&*start), Bound::Unbounded);
+        let mut below = self.names.range::<[u8], _>(after);
+        self.find(name).is_some()
+            || self.find_expiry(name).is_some()
+            || below
+                .next()
+                .is_some_and(|(name, _)| name.starts_with(&start))
+    }
+
     /// Makes one for `name`, which has none, with the caller waiting for it.
     /// One to let a mount expire is written once the caller says that it is
     /// [not yet](Requests::written).

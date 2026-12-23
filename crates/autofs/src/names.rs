@@ -64,6 +64,14 @@ impl<N: Node> Names<N> {
         Some(&directory.entries[place].1)
     }
 
+    /// What is at `path` below `directory`, each name after a slash but the
+    /// first.
+    pub fn find_at(&self, directory: u64, path: &[u8]) -> Option<&N> {
+        let mut names = path.split(|&byte| byte == b'/');
+        let first = self.find(directory, names.next()?)?;
+        names.try_fold(first, |at, name| self.find(at.number(), name))
+    }
+
     /// Whether nothing is in `directory`, which may be gone.
     pub fn is_empty(&self, directory: u64) -> bool {
         let directory = self.directories.get(&directory);

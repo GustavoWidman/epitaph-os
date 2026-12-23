@@ -19,6 +19,11 @@ const HERE: &str = "/tmp/automount-names";
 const O_WRONLY: u64 = 1;
 const O_CREAT: u64 = 0o100;
 const O_PATH: u64 = 0o10000000;
+const O_NOFOLLOW: u64 = if cfg!(target_arch = "aarch64") {
+    0o100000
+} else {
+    0o400000
+};
 
 const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const AT_REMOVEDIR: u64 = 0x200;
@@ -178,10 +183,7 @@ fn who_misses_a_name(autofs: &Autofs) {
             open("at/name", O_CREAT | O_WRONLY)
         }),
         ("one mount", false, Err(EXDEV), || {
-            let how = [0, 0, RESOLVE_NO_XDEV];
-            let root = must(open("at", 0), "the root");
-            let name = text("name");
-            call(Sys::openat2, [root, at(&name), how.as_ptr() as u64, 24])
+            open_on_mount("at", "name", 0)
         }),
     ];
     compare(autofs, calls, || withdraw("name"));
@@ -554,6 +556,250 @@ fn expiry(autofs: &Autofs) {
     expect(expiry.finish("a symlink"), Ok(()), "a symlink");
 }
 
+/// The directories of a name with nothing mounted on it.
+const TREE: [&str; 5] = [
+    "tree",
+    "tree/one",
+    "tree/two",
+    "tree/deep",
+    "tree/deep/down",
+];
+/// Those with a mount.
+const LEAF: [&str; 2] = ["tree/one", "tree/deep/down"];
+
+fn plant() {
+    for name in TREE {
+        must(mkdir(&format!("at/{name}")), name);
+    }
+    for name in LEAF {
+        fill(&path(&format!("at/{name}")));
+    }
+}
+
+fn fell() {
+    for name in LEAF {
+        must(umount(&path(&format!("at/{name}")), MNT_DETACH), name);
+    }
+    for name in TREE.iter().rev() {
+        must(rmdir(&format!("at/{name}")), name);
+    }
+}
+
+/// `stat` of a path from an open directory.
+fn stat_from(directory: i32, path: &str) -> Result<u64, i32> {
+    let mut buffer = [0u64; 32];
+    let path = text(path);
+    let args = [directory as u64, at(&path), buffer.as_mut_ptr() as u64, 0];
+    call(Sys::newfstatat, args)
+}
+
+/// A name with directories in it goes as a whole, once nobody is anywhere in
+/// it.
+fn trees(autofs: &Autofs) {
+    let begin = |how, why: &str| {
+        let expiry = autofs.expire(how);
+        let request = autofs.expect(EXPIRE_NAME, why);
+        expect(&*request.name, "tree", why);
+        (expiry, request)
+    };
+    let refused = |how, why: &str| {
+        expect(autofs.expire(how).finish(why), Err(EAGAIN), why);
+        autofs.expect_none(why);
+    };
+    plant();
+    refused(0, "a tree without a timeout");
+    let (expiry, request) = begin(IMMEDIATE, "a tree");
+    let visitor = autofs.visitor(|| stat("at/tree/one/file", 0));
+    visitor.expect_waiting("a tree that goes");
+    fell();
+    visitor.expect_waiting("a tree that is gone");
+    autofs.ready(&request);
+    expect(expiry.finish("a tree"), Ok(()), "a tree");
+    // The next one has it made again, as something else.
+    let (asked, got) = serve(autofs, visitor);
+    expect(
+        (asked.join(" "), got),
+        ("tree".into(), Err(ENOENT)),
+        "after it",
+    );
+    withdraw("tree");
+
+    plant();
+    for (name, flags, is_mount) in [
+        ("at/tree", 0, false),
+        ("at/tree/two", O_PATH, false),
+        ("at/tree/deep", 0, false),
+        ("at/tree/one", 0, true),
+        ("at/tree/one/file", 0, true),
+        ("at/tree/deep/down/dir", 0, true),
+    ] {
+        let open = must(open(name, flags), name) as i32;
+        refused(IMMEDIATE, name);
+        // The daemon may want what is mounted however it is used, but never
+        // a directory that somebody is in.
+        if is_mount {
+            let (expiry, request) = begin(IMMEDIATE | FORCED, name);
+            autofs.fail(&request, EBUSY);
+            expect(expiry.finish(name), Err(EBUSY), name);
+        } else {
+            refused(IMMEDIATE | FORCED, name);
+        }
+        close(open);
+    }
+    for name in ["at/tree/two", "at/tree/one/dir"] {
+        must(std::env::set_current_dir(path(name)), "chdir");
+        refused(IMMEDIATE, "a working directory");
+        must(std::env::set_current_dir("/"), "chdir");
+    }
+
+    // What somebody else mounted further in is the daemon's to find.
+    let further = path("at/tree/one/dir");
+    fill(&further);
+    let (expiry, request) = begin(IMMEDIATE, "a mount further in");
+    let visitor = autofs.visitor(|| stat("at/tree/one/dir/file", 0));
+    visitor.expect_waiting("a tree that may go");
+    expect(umount(&path("at/tree/one"), 0), Err(EBUSY), "umount");
+    autofs.fail(&request, EBUSY);
+    expect(expiry.finish("a refusal"), Err(EBUSY), "a refusal");
+    expect(visitor.finish("a refusal"), Ok(()), "a refusal");
+    must(umount(&further, 0), "umount");
+
+    // Who is in a mount below that goes all the same.
+    let inside = must(open("at/tree/one", 0), "a mount") as i32;
+    let (expiry, request) = begin(IMMEDIATE | FORCED, "one in use");
+    let ways = ["..", "../two", "../deep/down/file"];
+    let visitors = ways.map(|way| autofs.visitor(move || stat_from(inside, way)));
+    if is_epitaph() {
+        for (visitor, way) in visitors.iter().zip(ways) {
+            visitor.expect_waiting(way);
+        }
+    }
+    autofs.fail(&request, EBUSY);
+    expect(expiry.finish("one in use"), Err(EBUSY), "one in use");
+    for (visitor, way) in visitors.iter().zip(ways) {
+        expect(visitor.finish(way), Ok(()), way);
+    }
+    close(inside);
+    let (expiry, request) = begin(IMMEDIATE, "a tree in the end");
+    fell();
+    autofs.ready(&request);
+    expect(expiry.finish("the end"), Ok(()), "the end");
+}
+
+/// `RESOLVE_NO_XDEV` keeps a walk from every name in the root, whatever is
+/// there. Below one only a mount does.
+fn who_stays_on_the_mount(autofs: &mut Autofs) {
+    const REFUSED: Result<(), i32> = Err(EXDEV);
+    must(mkdir("at/bare"), "mkdir");
+    must(link_to("other", "at/link"), "symlink");
+    for name in TREE {
+        must(mkdir(&format!("at/{name}")), name);
+    }
+    fill(&path("at/tree/one"));
+    let try_all = |autofs: &Autofs, why: &str| {
+        for (dir, name, flags, result) in [
+            ("at", "bare", 0, REFUSED),
+            ("at", "bare", O_PATH, REFUSED),
+            ("at", "link", O_PATH | O_NOFOLLOW, REFUSED),
+            ("at", "tree", 0, REFUSED),
+            ("at", "tree/two", O_PATH, REFUSED),
+            ("at/tree", "two", O_PATH, Ok(())),
+            ("at/tree", "deep", 0, Ok(())),
+            ("at/tree", "deep/down", O_PATH, Ok(())),
+            ("at/tree", "one", O_PATH, REFUSED),
+        ] {
+            let visitor = autofs.visitor(move || open_on_mount(dir, name, flags));
+            let what = format!("{name} from {dir} on one mount {why}");
+            expect(visitor.finish(&what), result, &what);
+            autofs.expect_none(&what);
+        }
+    };
+    try_all(autofs, "with a daemon");
+    must(autofs.control(Control::Catatonic, 0), "CATATONIC");
+    try_all(autofs, "without a daemon");
+    close(autofs.pipe);
+    take_over(autofs);
+    must(umount(&path("at/tree/one"), MNT_DETACH), "umount");
+    for name in TREE.iter().rev().chain(&["bare"]) {
+        must(rmdir(&format!("at/{name}")), name);
+    }
+    must(unlink("at/link"), "unlink");
+}
+
+/// The mounts below a name go one by one for a daemon that wants that.
+fn leaves(autofs: &Autofs) {
+    let set = |seconds| must(autofs.control(Control::Timeout, seconds), "TIMEOUT");
+    let refused = |how, why: &str| {
+        expect(autofs.expire(how).finish(why), Err(EAGAIN), why);
+        autofs.expect_none(why);
+    };
+    set(1);
+    plant();
+    refused(0, "a young tree");
+    refused(LEAVES, "young mounts below a name");
+    std::thread::sleep(Duration::from_millis(1100));
+    // One in use stays, and so do all while somebody is at the name.
+    let top = must(open("at/tree", 0), "the name") as i32;
+    refused(LEAVES, "a name that somebody is in");
+    close(top);
+    let file = must(open("at/tree/one/file", 0), "a file") as i32;
+    let expire = |how, name: &str| {
+        let expiry = autofs.expire(how);
+        let request = autofs.expect(EXPIRE_NAME, name);
+        expect(&*request.name, name, "the name of a mount");
+        let at = path(&format!("at/{name}"));
+        must(umount(&at, MNT_DETACH), "umount");
+        autofs.ready(&request);
+        expect(expiry.finish(name), Ok(()), name);
+    };
+    expire(LEAVES, "tree/deep/down");
+    refused(LEAVES, "a mount in use");
+    close(file);
+    refused(LEAVES, "a mount that was in use");
+    expire(LEAVES | IMMEDIATE, "tree/one");
+    refused(LEAVES | IMMEDIATE, "no mounts");
+    for name in LEAF {
+        fill(&path(&format!("at/{name}")));
+    }
+    fell();
+    set(0);
+}
+
+/// Whoever waits for a tree to go finds what is there once the daemon ends.
+fn an_end_in_the_middle(autofs: &mut Autofs) {
+    plant();
+    let expiry = autofs.expire(IMMEDIATE);
+    autofs.expect(EXPIRE_NAME, "a tree");
+    let visitor = autofs.visitor(|| stat("at/tree/one/file", 0));
+    visitor.expect_waiting("a tree that goes");
+    close(autofs.pipe);
+    // Linux hears of it with the next request.
+    if !is_epitaph() {
+        must(autofs.control(Control::Catatonic, 0), "CATATONIC");
+    }
+    expect(visitor.finish("no daemon"), Ok(()), "no daemon");
+    expect(expiry.finish("no daemon"), Err(ENOENT), "no daemon");
+    take_over(autofs);
+    fell();
+}
+
+/// Opens `name` from the directory `dir` without going to another mount.
+fn open_on_mount(dir: &str, name: &str, flags: u64) -> Result<u64, i32> {
+    let how = [flags, 0, RESOLVE_NO_XDEV];
+    let dir = must(open(dir, 0), "a directory");
+    let name = text(name);
+    call(Sys::openat2, [dir, at(&name), how.as_ptr() as u64, 24])
+}
+
+/// Has the autofs send its requests to another pipe.
+fn take_over(autofs: &mut Autofs) {
+    let (pipe, writer) = sys::pipe_pair();
+    let set = pair(writer as u32, 0);
+    must(autofs.control(Control::SetPipe, set), "SETPIPEFD");
+    close(writer);
+    autofs.pipe = pipe;
+}
+
 /// `AUTOFS_DEV_IOCTL_TIMEOUT` of all names and of one.
 fn timeouts(autofs: &Autofs) {
     let set = |name: Option<&str>, seconds: u64| {
@@ -621,11 +867,7 @@ fn without_a_daemon(autofs: &mut Autofs) {
     }
 
     close(autofs.pipe);
-    let (pipe, writer) = sys::pipe_pair();
-    let set = pair(writer as u32, 0);
-    must(autofs.control(Control::SetPipe, set), "SETPIPEFD");
-    close(writer);
-    autofs.pipe = pipe;
+    take_over(autofs);
     let (asked, got) = serve(autofs, autofs.visitor(|| stat("at/there/file", 0)));
     expect((asked.len(), got), (1, Ok(())), "a new daemon");
     withdraw("there");
@@ -655,7 +897,11 @@ fn main() {
             a_greedy_user(&autofs);
         }
         expiry(&autofs);
+        trees(&autofs);
+        leaves(&autofs);
         timeouts(&autofs);
+        an_end_in_the_middle(&mut autofs);
+        who_stays_on_the_mount(&mut autofs);
         another_namespace(&autofs);
         without_a_daemon(&mut autofs);
     });

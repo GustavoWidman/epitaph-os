@@ -403,14 +403,17 @@ impl Automount for Shelf {
         if self.makes_nothing.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let node = NewNode {
-            kind: NodeKind::Directory,
-            perm: 0o755,
-            uid: 0,
-            gid: 0,
-            acls: Acls::default(),
-        };
-        self.root.create(name, node).map(drop)
+        self.root.create(name, directory()).map(drop)
+    }
+}
+
+fn directory() -> NewNode<'static> {
+    NewNode {
+        kind: NodeKind::Directory,
+        perm: 0o755,
+        uid: 0,
+        gid: 0,
+        acls: Acls::default(),
     }
 }
 
@@ -540,4 +543,30 @@ fn rules_that_keep_a_walk_on_its_mount_make_no_name() {
     let (world, _trigger) = waiting();
     let missing = open_within(&world, "/none", RESOLVE_NO_XDEV);
     assert_eq!(missing.err(), Some(Errno::ENOENT));
+}
+
+#[test]
+fn a_directory_is_held_by_who_is_in_it() {
+    let (world, shelf) = shelved();
+    let made = shelf.root.create(b"top", directory()).unwrap();
+    let made = made.create(b"a", directory()).unwrap();
+    made.create(b"b", directory()).unwrap();
+    let top = world.lookup("/shelf").unwrap().entry(b"top").unwrap();
+    let a = top.entry(b"a").unwrap();
+    // Its entries have it, and nobody is in it for that.
+    let b = a.entry(b"b").unwrap();
+    assert!(!top.is_held() && !a.is_held() && !b.is_held());
+    let visitor = a.clone();
+    assert!(!top.is_held() && a.is_held() && !b.is_held());
+    drop(visitor);
+    drop(b);
+    assert!(!a.is_held());
+    // What is mounted on it has it as well.
+    let further = world.tmpfs(4);
+    let flags = MountFlags::default();
+    world.mounts.mount(&a, further, flags).unwrap();
+    assert!(!top.is_held() && a.is_held());
+    let further = a.above().unwrap();
+    world.mounts.unmount(further, false).unwrap();
+    assert!(!a.is_held());
 }

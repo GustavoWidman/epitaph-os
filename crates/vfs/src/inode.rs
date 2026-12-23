@@ -1575,6 +1575,12 @@ pub trait Automount {
     /// goes, and has something mounted if nothing is and the walk `wants` it.
     fn arrive(&self, place: &Path, wants: bool) -> Result<Way>;
 
+    /// Whether `place` is only on the way to others: a walk that has to stay
+    /// on its mount goes on there, while it ends at any other place.
+    fn is_on_the_way(&self, _place: &Path) -> bool {
+        false
+    }
+
     /// Whether a name that is missing in the directory `dir` is made for who
     /// looks for it. This never changes.
     fn makes_names(&self, _dir: &Path) -> bool {

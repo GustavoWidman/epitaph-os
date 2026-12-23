@@ -210,3 +210,33 @@ fn who_would_wait_is_known_before_they_come() {
     state.lose_daemon();
     assert!(!state.asks(&WANTED) && !state.makes_wait(&WANTED));
 }
+
+#[test]
+fn who_is_below_waits_too_while_all_of_it_goes() {
+    let mut state = State::new();
+    let (mut place, mut leaf) = (Place::new(0), Place::new(0));
+    let below = Visit {
+        name: b"tree/one",
+        there: There::Made,
+        wants: false,
+    };
+    assert_eq!(arrive(&mut state, below, 1), Step::Pass);
+    let expiry = state.expire(&mut place, b"tree", 0, 1, false, || new(2));
+    assert_eq!(expiry, Ok(Step::Ask(2)));
+    let beside = Visit {
+        name: b"trees",
+        ..below
+    };
+    assert!(state.makes_wait(&below) && !state.makes_wait(&beside));
+    assert_eq!(arrive(&mut state, below, 3), Step::Outlast(2));
+    answer(&mut state, &mut place, 0, 2, Err(Errno::EBUSY));
+    assert_eq!(arrive(&mut state, below, 4), Step::Pass);
+
+    // One below is idle after as long as the name, from its own last use on.
+    place.set_timeout(3, 0);
+    leaf.touch(SECOND);
+    leaf.follow(&place);
+    let mut expire = |now| state.expire(&mut leaf, b"tree/one", now, 2, false, || new(5));
+    assert_eq!(expire(3 * SECOND), Err(Errno::EAGAIN));
+    assert_eq!(expire(4 * SECOND), Ok(Step::Ask(5)));
+}
