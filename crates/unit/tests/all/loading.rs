@@ -803,34 +803,48 @@ fn fstab_sets_the_timeouts_of_a_mount() {
 }
 
 #[test]
-fn an_automount_of_fstab_is_a_mount_that_may_fail() {
-    let text = "/dev/vdb1 /backup ext4 noauto,x-systemd.automount\n\
+fn an_automount_of_fstab_comes_before_its_mount() {
+    let text = "/dev/vdb1 /back\\040up ext4 noauto,x-systemd.automount\n\
                 host:/x /net nfs x-systemd.automount,x-systemd.idle-timeout=60\n\
-                /dev/vdb2 /old ext4 comment=systemd.automount,nofail\n";
+                /dev/vdb2 /old ext4 comment=systemd.automount,nofail\n\
+                /dev/vdb3 /usr ext4 x-systemd.automount\n";
     let (generated, problems) = generate::fstab(text, &|_| false);
-    assert_eq!(
-        problems,
-        ["/backup", "/net", "/old"]
-            .map(|path| format!("{path} is mounted at boot if it can be: there are no automounts"))
-    );
+    assert!(problems.is_empty(), "{problems:?}");
+    let tree = Tree::default();
     let mut links = Vec::new();
     for it in &generated {
         match it {
             Generated::Link { path, .. } => links.push(path.as_str()),
             Generated::File { path, text } => {
-                assert!(text.contains("Options=nofail\n"), "{path}: {text}");
-                assert!(!text.contains("Before="), "{path}: {text}");
+                assert!(!text.contains("x-systemd"), "{path}: {text}");
+                tree.file(&format!("/run/systemd/generator/{path}"), text);
             }
         }
     }
     assert_eq!(
         links,
         [
-            "local-fs.target.wants/backup.mount",
-            "remote-fs.target.wants/net.mount",
-            "local-fs.target.wants/old.mount"
+            "local-fs.target.requires/back\\x20up.automount",
+            "remote-fs.target.requires/net.automount",
+            "local-fs.target.wants/old.automount",
+            "local-fs.target.requires/usr.mount",
         ]
     );
+    let automount = |name: &str| {
+        let unit = tree.load(name);
+        assert_eq!(unit.load, Load::Loaded);
+        assert!(unit.notices.is_empty(), "{:?}", unit.notices);
+        match unit.body {
+            Body::Automount(automount) => *automount,
+            _ => panic!("{name} is no automount"),
+        }
+    };
+    let backup = automount("back\\x20up.automount");
+    assert_eq!(backup.place, "/back up");
+    assert_eq!(backup.idle_seconds(), None);
+    let net = automount("net.automount");
+    assert_eq!(net.idle_seconds(), Some(60));
+    assert_eq!(net.look_interval(), Some(20 * SEC));
 }
 
 #[test]

@@ -55,12 +55,9 @@ pub fn fstab(text: &str, has_program: &dyn Fn(&str) -> bool) -> (Vec<Generated>,
             .flatten();
         let automounts =
             |option| matches!(option, "x-systemd.automount" | "comment=systemd.automount");
-        let automount = unit_kind == Kind::Mount && options.split(',').any(automounts);
-        if automount {
-            problems.push(format!(
-                "{path} is mounted at boot if it can be: there are no automounts"
-            ));
-        }
+        // The system does not run without these.
+        let waits = unit_kind == Kind::Mount && !matches!(path.as_str(), "/" | "/usr");
+        let automount = waits && options.split(',').any(automounts);
         generated.extend(entry(&Entry {
             name: &name,
             what: &what,
@@ -113,8 +110,7 @@ struct Entry<'a> {
     place: &'a str,
     kind: &'a str,
     options: &'a str,
-    /// To be mounted at its first use, which nothing here does. It is mounted
-    /// at boot instead, `noauto` or not, and may fail.
+    /// To be mounted at its first use, `noauto` or not.
     automount: bool,
     check: Option<&'a str>,
 }
@@ -133,7 +129,7 @@ fn entry(entry: &Entry<'_>) -> Vec<Generated> {
     let mut generated = Vec::new();
     let mut kept = Vec::new();
     let mut unit = String::from("[Unit]\nSourcePath=/etc/fstab\n");
-    let mut timeout = None;
+    let (mut timeout, mut idle_timeout) = (None, None);
     let (mut automatic, mut required) = (true, true);
     let network = is_network(kind, options);
     for option in options.split(',') {
@@ -176,6 +172,10 @@ fn entry(entry: &Entry<'_>) -> Vec<Generated> {
                 timeout = Some(value);
                 continue;
             }
+            "x-systemd.idle-timeout" => {
+                idle_timeout = Some(value);
+                continue;
+            }
             "x-systemd.requires" => "Requires",
             "x-systemd.wants" => "Wants",
             "x-systemd.after" => "After",
@@ -205,12 +205,6 @@ fn entry(entry: &Entry<'_>) -> Vec<Generated> {
         unit.push_str(&format!("{dependency}={other}\n"));
         if dependency == "Requires" || dependency == "Wants" {
             unit.push_str(&format!("After={other}\n"));
-        }
-    }
-    if automount {
-        (automatic, required) = (true, false);
-        if !kept.contains(&"nofail") {
-            kept.push("nofail");
         }
     }
     let target = if network {
@@ -247,11 +241,26 @@ fn entry(entry: &Entry<'_>) -> Vec<Generated> {
         path: name.to_string(),
         text: unit,
     });
-    if automatic {
+    let first = if automount {
+        let waits = name.with_kind(Kind::Automount);
+        let mut unit = String::from("[Unit]\nSourcePath=/etc/fstab\n\n[Automount]\n");
+        unit.push_str(&format!("Where={}\n", place.replace('%', "%%")));
+        if let Some(timeout) = idle_timeout {
+            unit.push_str(&format!("TimeoutIdleSec={timeout}\n"));
+        }
+        generated.push(Generated::File {
+            path: waits.to_string(),
+            text: unit,
+        });
+        waits
+    } else {
+        name.clone()
+    };
+    if automatic || automount {
         let relation = if required { "requires" } else { "wants" };
         generated.push(Generated::Link {
-            path: format!("{target}.{relation}/{name}"),
-            target: format!("../{name}"),
+            path: format!("{target}.{relation}/{first}"),
+            target: format!("../{first}"),
         });
     }
     generated
