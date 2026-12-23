@@ -101,6 +101,22 @@ aarch64_user_copy_to_bytes:
     mov x1, #0
     ret
 
+// aarch64_user_store_halves(dst, src, count, step) -> (left, fault): `count`
+// times two bytes with one access, `step` bytes apart on both sides. What is
+// left are the times.
+    .global aarch64_user_store_halves
+aarch64_user_store_halves:
+    cbz x2, 3f
+2:  ldrh w4, [x1]
+    sttrh w4, [x0]
+    add x1, x1, x3
+    add x0, x0, x3
+    sub x2, x2, #1
+    cbnz x2, 2b
+3:  mov x0, #0
+    mov x1, #0
+    ret
+
     .global aarch64_uaccess_end
 aarch64_uaccess_end:
 
@@ -122,6 +138,8 @@ unsafe extern "C" {
     fn aarch64_user_copy_from_bytes(dst: *mut u8, src: *const u8, len: usize) -> Copied;
     fn aarch64_user_copy_to(dst: *mut u8, src: *const u8, len: usize) -> Copied;
     fn aarch64_user_copy_to_bytes(dst: *mut u8, src: *const u8, len: usize) -> Copied;
+    fn aarch64_user_store_halves(dst: *mut u8, src: *const u8, count: usize, step: usize)
+        -> Copied;
 }
 
 /// `address`, which is below `USER_END`, without the bit that would make it one
@@ -177,6 +195,25 @@ pub unsafe fn copy_to(dst: *mut u8, src: *const u8, len: usize) -> Copied {
 /// As for [`copy_to`].
 pub unsafe fn copy_to_bytes(dst: *mut u8, src: *const u8, len: usize) -> Copied {
     unsafe { aarch64_user_copy_to_bytes(dst, src, len) }
+}
+
+/// Copies two bytes `count` times from `src` to user memory at `dst`, and goes
+/// on by `step` bytes on both sides each time. What the result has left are
+/// times, not bytes.
+///
+/// # Safety
+///
+/// `src` must be valid for `count` times `step` bytes, and as many from `dst`
+/// on must lie below `USER_END`.
+pub unsafe fn store_halves(dst: *mut u8, src: *const u8, count: usize, step: usize) -> Copied {
+    unsafe { aarch64_user_store_halves(dst, src, count, step) }
+}
+
+/// Whether the kernel can reach user pages. It never can, as the routines act
+/// with the rights of EL0.
+#[cfg(feature = "ktest")]
+pub fn is_open() -> bool {
+    false
 }
 
 /// The registers an exception taken at EL1 saves, in the order

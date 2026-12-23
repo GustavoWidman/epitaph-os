@@ -23,6 +23,9 @@ pub(super) const TESTS: &[Test] = &[
     ("copy_on_write", copy_on_write),
     ("forks_during_copy", forks_during_copy),
     ("limited", limited),
+    ("halves", halves),
+    ("halves_cut_off", halves_cut_off),
+    ("halves_at_the_end", halves_at_the_end),
 ];
 
 /// What bounds the address of a copy where the CPU runs ahead of the check
@@ -45,6 +48,162 @@ fn limited() -> TestResult {
         )?;
     }
     Ok(())
+}
+
+/// An entry of an array of which only two bytes are written, and where those
+/// are.
+type Entry = [u8; 8];
+const FIELD: usize = 6;
+
+/// `N` entries that all differ in their field.
+fn entries<const N: usize>() -> [Entry; N] {
+    array::from_fn(|i| {
+        let [low, high] = (i as u16 + 1).to_le_bytes();
+        [1, 2, 3, 4, 5, 6, low, high]
+    })
+}
+
+/// Whether of the entries in `found`, which were zero, the first `written`
+/// have the field of their one in `from`, and nothing else is there.
+fn has_fields(found: &[u8], from: &[Entry], written: usize) -> bool {
+    let (found, _) = found.as_chunks::<{ size_of::<Entry>() }>();
+    found
+        .iter()
+        .zip(from)
+        .enumerate()
+        .all(|(i, (found, from))| {
+            let field = match i < written {
+                true => &from[FIELD..],
+                false => &[0, 0],
+            };
+            found[..FIELD] == [0; FIELD] && &found[FIELD..] == field
+        })
+}
+
+fn closed() -> TestResult {
+    #[cfg(target_arch = "aarch64")]
+    use crate::arch::aarch64::uaccess::is_open;
+    #[cfg(target_arch = "x86_64")]
+    use crate::arch::x86_64::uaccess::is_open;
+
+    check(!is_open(), "user pages stayed open to the kernel")
+}
+
+/// The fields of all entries arrive and nothing between them changes, on pages
+/// that are not there before, at odd addresses too, where a field may lie in
+/// two pages. No entries write nothing.
+fn halves() -> TestResult {
+    const COUNT: usize = PAGE_SIZE / size_of::<Entry>();
+    let from = entries::<COUNT>();
+    for shift in 0..8 {
+        let mut space = new_space()?;
+        let base = map(&mut space, 2, RW)?;
+        loaded(space, |mm| {
+            check(
+                uaccess::write_halves_in::<8, FIELD>(mm, base, &[]) == 0,
+                "no entries were some",
+            )?;
+            let at = base + 64 + shift;
+            check(
+                uaccess::write_halves_in::<8, FIELD>(mm, at, &from) == COUNT,
+                "a field was not written",
+            )?;
+            closed()?;
+            let mut found = [0xee; PAGE_SIZE];
+            check(
+                uaccess::copy_from_user_in(mm, at, &mut found) == PAGE_SIZE,
+                "the entries cannot be read",
+            )?;
+            check(
+                has_fields(&found, &from, COUNT),
+                "the entries have something else than their fields",
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// A page that is not mapped, in the middle of the entries, ends the writing:
+/// those before it have their fields, those in it and behind it have not.
+fn halves_cut_off() -> TestResult {
+    const BEFORE: usize = 3;
+    const COUNT: usize = PAGE_SIZE / size_of::<Entry>() + 2 * BEFORE;
+    const BYTES: usize = BEFORE * size_of::<Entry>();
+    let from = entries::<COUNT>();
+    // At the second one the hole begins between the two bytes of a field.
+    for (shift, written) in [(0, BEFORE), (1, BEFORE - 1)] {
+        let mut space = new_space()?;
+        let base = map(&mut space, 3, RW)?;
+        let hole = base + PAGE;
+        space
+            .unmap(VirtAddr::new(hole), PAGE_SIZE)
+            .map_err(|_| "munmap failed")?;
+        loaded(space, |mm| {
+            let at = hole - BYTES as u64 + shift;
+            check(
+                uaccess::write_halves_in::<8, FIELD>(mm, at, &from) == written,
+                "the writing did not end at the hole",
+            )?;
+            closed()?;
+            let mut found = [0xee; BYTES];
+            let whole = written * size_of::<Entry>();
+            check(
+                uaccess::copy_from_user_in(mm, at, &mut found[..whole]) == whole
+                    && has_fields(&found[..whole], &from, written),
+                "the entries before the hole are wrong",
+            )?;
+            let mut behind = [0xee; BYTES + 8];
+            check(
+                uaccess::copy_from_user_in(mm, hole + PAGE, &mut behind) == behind.len()
+                    && behind.iter().all(|&byte| byte == 0),
+                "something was written behind the hole",
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Entries may go up to the end of the addresses of programs, and none is
+/// written if the last one goes past it.
+fn halves_at_the_end() -> TestResult {
+    const BYTES: u64 = 2 * size_of::<Entry>() as u64;
+    let from = entries::<2>();
+    let last = USER_END - PAGE;
+    let mut space = new_space()?;
+    space
+        .map(
+            Placement::Fixed(VirtAddr::new(last)),
+            PAGE_SIZE,
+            RW,
+            Sharing::Private,
+            Backing::Anonymous,
+            VmaName::Anonymous,
+        )
+        .map_err(|_| "the last page cannot be mapped")?;
+    loaded(space, |mm| {
+        for past in 1..=BYTES {
+            check(
+                uaccess::write_halves_in::<8, FIELD>(mm, USER_END - BYTES + past, &from) == 0,
+                "entries past the end were written",
+            )?;
+        }
+        let of_kernel = from.as_ptr() as u64;
+        check(
+            uaccess::write_halves_in::<8, FIELD>(mm, of_kernel, &from) == 0,
+            "entries of the kernel were written",
+        )?;
+        let mut found = [0xee; BYTES as usize];
+        check(
+            uaccess::copy_from_user_in(mm, USER_END - BYTES, &mut found) == found.len()
+                && has_fields(&found, &from, 0),
+            "entries that were refused left something",
+        )?;
+        check(
+            uaccess::write_halves_in::<8, FIELD>(mm, USER_END - BYTES, &from) == 2,
+            "the last entries were refused",
+        )?;
+        closed()
+    })
 }
 
 /// Runs `test` with `space` loaded on this CPU.

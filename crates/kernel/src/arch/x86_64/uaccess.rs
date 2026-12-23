@@ -83,6 +83,26 @@ x86_64_user_copy_bytes:
     je 2f
     stac
 2:  rep movsb
+    jmp x86_64_uaccess_done
+
+// x86_64_user_store_halves(dst, src, count, step) -> (left, fault): `count`
+// times two bytes with one access, `step` bytes apart on both sides. What is
+// left are the times.
+    .global x86_64_user_store_halves
+x86_64_user_store_halves:
+    mov r8, rcx
+    mov rcx, rdx
+    cmp byte ptr [rip + X86_64_SMAP], 0
+    je 2f
+    stac
+2:  test rcx, rcx
+    jz x86_64_uaccess_done
+3:  movzx eax, word ptr [rsi]
+    mov [rdi], ax
+    add rsi, r8
+    add rdi, r8
+    dec rcx
+    jnz 3b
 
 x86_64_uaccess_done:
     xor edx, edx
@@ -111,6 +131,7 @@ unsafe extern "C" {
     fn x86_64_uaccess_fault();
     fn x86_64_user_copy(dst: *mut u8, src: *const u8, len: usize) -> Copied;
     fn x86_64_user_copy_bytes(dst: *mut u8, src: *const u8, len: usize) -> Copied;
+    fn x86_64_user_store_halves(dst: *mut u8, src: *const u8, count: usize, step: usize) -> Copied;
 }
 
 /// Has the routines open user pages for themselves where the CPU asks for it.
@@ -165,6 +186,27 @@ pub unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> Copied {
 /// As for [`copy`].
 pub unsafe fn copy_bytes(dst: *mut u8, src: *const u8, len: usize) -> Copied {
     unsafe { x86_64_user_copy_bytes(dst, src, len) }
+}
+
+/// Copies two bytes `count` times from `src` to user memory at `dst`, and goes
+/// on by `step` bytes on both sides each time. What the result has left are
+/// times, not bytes.
+///
+/// # Safety
+///
+/// `src` must be valid for `count` times `step` bytes, and as many from `dst`
+/// on must lie below `USER_END`.
+pub unsafe fn store_halves(dst: *mut u8, src: *const u8, count: usize, step: usize) -> Copied {
+    unsafe { x86_64_user_store_halves(dst, src, count, step) }
+}
+
+/// Whether the kernel can reach user pages, which only the routines may.
+#[cfg(feature = "ktest")]
+pub fn is_open() -> bool {
+    let flags: u64;
+    // SAFETY: this only reads the flags.
+    unsafe { asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags)) };
+    flags & RFLAGS_AC != 0
 }
 
 /// Sends a page fault at `address` inside a user-access routine to its
