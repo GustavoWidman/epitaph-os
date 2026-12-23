@@ -16,7 +16,7 @@ use core::{
 
 use net::{
     hash::Secret,
-    map::Map,
+    map::{Map, Place, Room},
     wire::{icmp, ipv4, ipv6, protocol, tcp::Header},
     Instant,
 };
@@ -590,7 +590,12 @@ impl Space {
         else {
             return Ok(());
         };
-        loop {
+        let place = |reply: bool| {
+            let conn = conn.clone();
+            Place::new(hashes[usize::from(reply)], Entry { conn, reply })
+        };
+        let places = [place(false), place(true)];
+        let wanted = loop {
             // The part with the lower number comes first, so that two CPUs never
             // wait for each other.
             let mut low = if first <= second { a } else { b }.lock();
@@ -616,19 +621,24 @@ impl Space {
                 return Err(taken);
             }
             conn.mark_status(status::CONFIRMED);
-            for (reply, index) in [(false, first), (true, second)] {
+            let mut wanted = [None; 2];
+            for (place, index) in places.into_iter().zip([first, second]) {
                 let part = match &mut high {
                     Some(high) if index == first.max(second) => &mut **high,
                     _ => &mut *low,
                 };
-                let entry = Entry {
-                    conn: conn.clone(),
-                    reply,
-                };
-                part.insert(hashes[usize::from(reply)], entry);
+                part.put(place);
+                wanted[usize::from(index != first)] = part.wants();
             }
             self.count.fetch_add(1, Relaxed);
-            break;
+            break wanted;
+        };
+        // Nobody waits for a part while its new array is made.
+        for (part, size) in [a, b].into_iter().zip(wanted) {
+            if let Some(room) = size.and_then(Room::new) {
+                let spent = part.lock().grow(room);
+                drop(spent);
+            }
         }
         let mut changes = change::NEW;
         if conn.original.protocol == protocol::TCP {
