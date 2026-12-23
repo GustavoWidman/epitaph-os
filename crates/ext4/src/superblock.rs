@@ -84,6 +84,54 @@ pub(crate) enum GroupCsum {
     Crc32c,
 }
 
+/// Which way file data takes to the disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataMode {
+    /// Through the journal, like metadata.
+    Journal,
+    /// To its place before the metadata that leads to it is committed.
+    Ordered,
+    /// To its place at any time.
+    Writeback,
+}
+
+/// What the superblock asks of whoever mounts the filesystem without saying
+/// otherwise, as `tune2fs -o` and `tune2fs -E mount_opts` set it.
+#[derive(Clone, Copy, Debug)]
+pub struct Defaults {
+    pub data: Option<DataMode>,
+    /// New files get the group of their directory.
+    pub grpid: bool,
+    pub discard: bool,
+    /// Mount options in text, NUL-padded.
+    options: [u8; 64],
+}
+
+impl Defaults {
+    fn parse(b: &[u8]) -> Self {
+        const BSDGROUPS: u32 = 0x2;
+        const DISCARD: u32 = 0x400;
+        let flags = le32(b, 0x100);
+        Self {
+            data: match flags & 0x60 {
+                0x20 => Some(DataMode::Journal),
+                0x40 => Some(DataMode::Ordered),
+                0x60 => Some(DataMode::Writeback),
+                _ => None,
+            },
+            grpid: flags & BSDGROUPS != 0,
+            discard: flags & DISCARD != 0,
+            options: b[0x200..0x240].try_into().expect("64 bytes"),
+        }
+    }
+
+    /// The options in text.
+    pub fn options(&self) -> &[u8] {
+        let end = self.options.iter().position(|&byte| byte == 0);
+        &self.options[..end.unwrap_or(self.options.len())]
+    }
+}
+
 /// The superblock fields the reader uses, checked against each other.
 #[derive(Debug)]
 pub(crate) struct Superblock {
@@ -94,6 +142,7 @@ pub(crate) struct Superblock {
     pub reserved_blocks: u64,
     /// The user and the group that may allocate them, beside root.
     pub reserved_for: (u32, u32),
+    pub defaults: Defaults,
     pub first_data_block: u32,
     pub blocks_per_group: u32,
     pub inodes_per_group: u32,
@@ -269,6 +318,7 @@ impl Superblock {
             blocks_count,
             reserved_blocks,
             reserved_for: (le16(b, 0x50).into(), le16(b, 0x52).into()),
+            defaults: Defaults::parse(b),
             first_data_block,
             blocks_per_group,
             inodes_per_group,
