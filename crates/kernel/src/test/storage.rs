@@ -388,6 +388,7 @@ pub(super) fn ram_device_with(
         partition: None,
         removed: Default::default(),
         swap: Default::default(),
+        protection: Default::default(),
         cache: Cache::new(),
         lost: Default::default(),
         stats: Default::default(),

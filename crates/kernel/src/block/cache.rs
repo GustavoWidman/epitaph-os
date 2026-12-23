@@ -266,7 +266,7 @@ impl Cache {
     /// Writes `data` to the device at `offset` through the cache, and
     /// returns once the disk has every logical block it touched.
     pub fn write(&self, device: &BlockDevice, offset: u64, data: &[u8]) -> Result<(), Errno> {
-        if device.read_only() {
+        if !device.takes_writes() {
             return Err(Errno::EROFS);
         }
         offset
@@ -379,7 +379,7 @@ impl Cache {
         writes: &[(u64, &[u8])],
         keeps: bool,
     ) -> Result<(), Errno> {
-        if device.read_only() {
+        if !device.takes_writes() {
             return Err(Errno::EROFS);
         }
         let mut pages = Vec::with_capacity(writes.len());

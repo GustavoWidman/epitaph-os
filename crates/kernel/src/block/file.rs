@@ -370,17 +370,11 @@ impl FileOps for BlockFile {
                 disk.set_read_ahead(arg / (PAGE_SIZE as u64 / SECTOR_SIZE));
             }
             BLKROSET => {
-                process::require(Capability::SysAdmin)?;
-                let ro: i32 = uaccess::read(arg)?;
-                let media = &disk.loop_device().ok_or(Errno::EOPNOTSUPP)?.media;
-                let _users = disk.users.lock();
-                let locked = disk
-                    .loop_device()
-                    .and_then(|driver| driver.info().ok())
-                    .is_some_and(|info| info.lo_flags & abi::loop_device::LO_FLAGS_READ_ONLY != 0);
-                media
-                    .read_only
-                    .store(ro != 0 || locked, core::sync::atomic::Ordering::Release);
+                if !process::capable(Capability::SysAdmin) {
+                    return Err(Errno::EACCES);
+                }
+                let read_only: i32 = uaccess::read(arg)?;
+                device.protect(read_only != 0);
             }
             BLKPG => {
                 let command: abi::BlkpgArg = uaccess::read(arg)?;

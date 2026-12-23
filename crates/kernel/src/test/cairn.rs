@@ -2415,9 +2415,12 @@ fn mounted_during_an_unmount() -> TestResult {
 }
 
 /// A change on its way while the volume becomes read-only fails if it comes
-/// after the last checkpoint, which would not have it.
+/// after the last checkpoint, which would not have it. The volume takes
+/// changes again only if its disk does.
 fn changed_after_a_remount() -> TestResult {
-    let (fs, disk) = mount(empty()?)?;
+    let (device, disk) = device_of(empty()?, true);
+    let fs = cairnfs::mount(device.clone(), b"ram".to_vec(), false)
+        .map_err(|_| "the volume did not mount")?;
     let data = pattern(4, 16 * PAGE_SIZE);
     let cut = file(&fs.root(), b"cut", &data)?;
     fs.sync().map_err(|_| "sync failed")?;
@@ -2447,6 +2450,13 @@ fn changed_after_a_remount() -> TestResult {
         *result.lock() == Some(Err(Errno::EROFS)),
         "a file was cut after the volume became read-only",
     )?;
+    device.protect(true);
+    let refused = fs.remount(false) == Err(Errno::EACCES);
+    device.protect(false);
+    check(refused, "a volume took changes on a read-only disk")?;
+    fs.remount(false)
+        .and_then(|()| fs.remount(true))
+        .map_err(|_| "the volume did not take changes again")?;
     fs.unmounted();
     let mut volume = open(disk.durable.lock().clone())?;
     check(

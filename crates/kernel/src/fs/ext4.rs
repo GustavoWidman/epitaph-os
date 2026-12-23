@@ -2001,11 +2001,11 @@ pub struct Ext4Fs {
 }
 
 /// Mounts the ext4 filesystem on `device`. A read-write mount needs a
-/// writable disk (`EROFS`), replays the journal and frees what the
-/// orphan list holds. A read-only mount of a
-/// writable disk that needs recovery replays the journal too, as Linux
-/// does; on a read-only disk it reads what is there. The same device
-/// mounted again is the same filesystem, or a new one after the last
+/// writable disk (`EACCES`), replays the journal and frees what the
+/// orphan list holds. A read-only mount of a filesystem that needs
+/// recovery replays the journal too, so on a read-only disk it fails with
+/// `EROFS`, as on Linux, unless `noload` asks for what is there. The same
+/// device mounted again is the same filesystem, or a new one after the last
 /// unmount of that, which it waits for. A filesystem that does not fit
 /// its device, or uses a feature the crate does not have, fails with
 /// `EINVAL` and says why.
@@ -2088,7 +2088,16 @@ fn open(
         );
         return Err(Errno::EINVAL);
     }
-    let replays = opened.needs_recovery() && !device.read_only() && !noload;
+    let replays = opened.needs_recovery() && !noload;
+    if replays && device.read_only() {
+        log!(
+            Error,
+            "Epitaph ext4: {} needs journal recovery and is read-only; \
+             noload mounts it as it is",
+            device.name
+        );
+        return Err(Errno::EROFS);
+    }
     let fs = if !read_only || replays {
         drop(opened);
         let mut fs = mount_to_write(device)?;
@@ -2619,7 +2628,7 @@ impl FileSystem for Ext4Fs {
             });
         }
         if shared.device.read_only() {
-            return Err(Errno::EROFS);
+            return Err(Errno::EACCES);
         }
         let mut fs = shared.fs.write();
         if fs.needs_recovery() {
