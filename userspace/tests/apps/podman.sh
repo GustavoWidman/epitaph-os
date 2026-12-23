@@ -22,12 +22,8 @@ events_logger = "file"
 default_rootless_network_cmd = "none"
 firewall_driver = "nftables"
 CONF
-cat > /etc/containers/storage.conf <<'CONF'
-[storage]
-driver = "overlay"
-graphroot = "/var/lib/containers/storage"
-runroot = "/run/containers/storage"
-CONF
+# A `graphroot` here would be the user's as well as root's.
+printf '[storage]\ndriver = "overlay"\n' > /etc/containers/storage.conf
 
 dir=$(mktemp -d)
 chmod 755 $dir
