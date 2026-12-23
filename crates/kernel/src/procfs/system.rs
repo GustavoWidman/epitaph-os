@@ -1046,6 +1046,13 @@ static SYS_VM: Table = Table {
                 set_overcommit,
             ),
         ),
+        (
+            "panic_on_oom",
+            Entry::Control(
+                || limit(&cgroup::memory::PANIC),
+                |text| set_within(&cgroup::memory::PANIC, 0..=2, text),
+            ),
+        ),
     ],
 };
 
