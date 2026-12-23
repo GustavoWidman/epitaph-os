@@ -49,7 +49,7 @@ use alloc::vec::Vec;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use abi::{syscall_return, Errno, Personality, Syscall, Sysno};
+use abi::{syscall_return, Errno, Personality, Syscall, Sysno, AT_FDCWD};
 use vfs::Caller;
 
 use self::{attr::XattrTarget, remote::Direction};
@@ -185,7 +185,8 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
             call.sysno == Sysno::file_setattr,
         ),
         Sysno::statx => fs::statx(fd(a0), a1, a2 as u32, a3 as u32, a4),
-        Sysno::getdents64 => fs::getdents64(fd(a0), a1, a2),
+        Sysno::getdents64 => fs::getdents64(fd(a0), a1, a2 as u32, false),
+        Sysno::getdents => fs::getdents64(fd(a0), a1, a2 as u32, true),
         Sysno::readlinkat => fs::readlinkat(fd(a0), a1, a2, a3 as i64),
         Sysno::getcwd => fs::getcwd(a0, a1),
         Sysno::chdir => fs::chdir(a0),
@@ -214,6 +215,9 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::fchownat => attr::fchownat(fd(a0), a1, a2 as u32, a3 as u32, a4 as u32),
         Sysno::fchown => attr::fchown(fd(a0), a1 as u32, a2 as u32),
         Sysno::utimensat => attr::utimensat(fd(a0), a1, a2, a3 as u32),
+        Sysno::utime => attr::utime(a0, a1),
+        Sysno::utimes => attr::futimesat(AT_FDCWD, a0, a1),
+        Sysno::futimesat => attr::futimesat(fd(a0), a1, a2),
         Sysno::truncate => attr::truncate(a0, a1 as i64),
         Sysno::ftruncate => attr::ftruncate(fd(a0), a1 as i64),
         Sysno::fsync => attr::fsync(fd(a0), false),

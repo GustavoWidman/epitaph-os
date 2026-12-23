@@ -872,3 +872,32 @@ fn dirent64_records_pad_to_eight_bytes() {
     };
     assert_eq!(head.as_bytes()[16..19], [24, 0, 4]);
 }
+
+#[test]
+fn records_of_getdents_have_the_type_at_their_end() {
+    let record = |inode: u64, next: i64, name: &[u8], old: bool| {
+        let length = Dirent64::record_len(name.len());
+        let mut bytes = [&inode.to_ne_bytes()[..], &next.to_ne_bytes()].concat();
+        bytes.extend((length as u16).to_ne_bytes());
+        if !old {
+            bytes.push(8);
+        }
+        bytes.extend(name);
+        bytes.resize(length, 0);
+        if old {
+            bytes[length - 1] = 8;
+        }
+        bytes
+    };
+    let all = |old: bool| {
+        let names: [&[u8]; 4] = [b".", b"four", b"a name", b"another name"];
+        let records = names.iter().zip(1..);
+        records
+            .flat_map(|(name, n)| record(n, n as i64 + 1, name, old))
+            .collect::<Vec<u8>>()
+    };
+    let mut records = all(false);
+    Dirent64::make_old(&mut records);
+    assert_eq!(records, all(true));
+    Dirent64::make_old(&mut []);
+}

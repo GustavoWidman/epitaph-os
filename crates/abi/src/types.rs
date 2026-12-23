@@ -172,6 +172,25 @@ impl Dirent64 {
     pub const fn record_len(name_len: usize) -> usize {
         (Self::NAME_OFFSET + name_len + 1).next_multiple_of(8)
     }
+
+    /// Turns `records` into those of `getdents`, `struct linux_dirent`: the
+    /// name begins where `d_type` was, and the type is the last byte of the
+    /// record. Each stays as long as it was.
+    pub fn make_old(mut records: &mut [u8]) {
+        const LENGTH: usize = core::mem::offset_of!(Dirent64, d_reclen);
+        const TYPE: usize = core::mem::offset_of!(Dirent64, d_type);
+        while let Some(length) = records.get(LENGTH..TYPE) {
+            let length = usize::from(u16::from_ne_bytes([length[0], length[1]]));
+            let Some((record, rest)) = records.split_at_mut_checked(length) else {
+                return;
+            };
+            let Some(name_on) = record.get_mut(TYPE..) else {
+                return;
+            };
+            name_on.rotate_left(1);
+            records = rest;
+        }
+    }
 }
 
 pod! {

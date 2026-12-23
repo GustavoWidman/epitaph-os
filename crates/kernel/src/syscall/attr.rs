@@ -4,8 +4,8 @@
 use alloc::{sync::Arc, vec, vec::Vec};
 
 use abi::{
-    AtFlags, Cachestat, CachestatRange, Errno, FallocFlags, Pod, Statfs, Timespec, WatchMask,
-    XattrArgs, AT_FDCWD,
+    AtFlags, Cachestat, CachestatRange, Errno, FallocFlags, Pod, Statfs, Timespec, Timeval,
+    WatchMask, XattrArgs, AT_FDCWD,
 };
 use cred::{Capability, FileCaps, IdKind, FILE_CAPS_XATTR};
 use vfs::{
@@ -223,6 +223,44 @@ pub fn utimensat(dirfd: i32, path: u64, times: u64, flags: u32) -> Result {
     if atime.is_none() && mtime.is_none() {
         return Ok(0);
     }
+    set_times(dirfd, path, atime, mtime, flags)
+}
+
+/// `futimesat`, and `utimes` for `AT_FDCWD`: `utimensat` in microseconds.
+pub fn futimesat(dirfd: i32, path: u64, times: u64) -> Result {
+    if times == 0 {
+        return utimensat(dirfd, path, 0, 0);
+    }
+    let times: [Timeval; 2] = uaccess::read(times)?;
+    if times.iter().any(|t| !(0..1_000_000).contains(&t.tv_usec)) {
+        return Err(Errno::EINVAL);
+    }
+    let [atime, mtime] = times.map(|time| {
+        Some(TimeSet::At(Timespec {
+            tv_sec: time.tv_sec,
+            tv_nsec: time.tv_usec * 1000,
+        }))
+    });
+    set_times(dirfd, path, atime, mtime, AtFlags(0))
+}
+
+/// `utime`: whole seconds.
+pub fn utime(path: u64, times: u64) -> Result {
+    if times == 0 {
+        return utimensat(AT_FDCWD, path, 0, 0);
+    }
+    let times: [i64; 2] = uaccess::read(times)?;
+    let [atime, mtime] = times.map(|tv_sec| Some(TimeSet::At(Timespec { tv_sec, tv_nsec: 0 })));
+    set_times(AT_FDCWD, path, atime, mtime, AtFlags(0))
+}
+
+fn set_times(
+    dirfd: i32,
+    path: u64,
+    atime: Option<TimeSet>,
+    mtime: Option<TimeSet>,
+    flags: AtFlags,
+) -> Result {
     let location = if path == 0 && dirfd != AT_FDCWD {
         if flags.0 != 0 {
             return Err(Errno::EINVAL);
