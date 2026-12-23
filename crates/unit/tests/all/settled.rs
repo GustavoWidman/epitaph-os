@@ -1,11 +1,9 @@
 //! Whatever happens to a set of units, no job is left over: every request
 //! gets its answer, and the manager always knows when it has to act next.
 
-mod common;
-
 use std::collections::BTreeMap;
 
-use common::world::World;
+use crate::common::world::World;
 use unit::config::JobMode;
 use unit::manager::{Active, Event, JobInfo, Request};
 use unit::name::Name;

@@ -1,10 +1,8 @@
 //! System call filters, run as the kernel would run them.
 
-mod common;
-
+use crate::common::Tree;
 use abi::Personality;
 use bpf::Program;
-use common::Tree;
 use unit::config::Body;
 
 const KILL: u32 = 0x8000_0000;

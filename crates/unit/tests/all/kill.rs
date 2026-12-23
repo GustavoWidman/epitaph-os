@@ -1,8 +1,6 @@
 //! KillUnit selects processes independently of the unit's stop policy.
 
-mod common;
-
-use common::world::World;
+use crate::common::world::World;
 use unit::manager::{Action, Event, KillWhom, Refusal, Role, Whom};
 use unit::name::Name;
 use unit::value::SIGHUP;

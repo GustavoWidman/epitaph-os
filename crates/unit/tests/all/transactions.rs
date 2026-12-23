@@ -1,8 +1,6 @@
 //! Dependencies, ordering, and how jobs are planned, merged and ended.
 
-mod common;
-
-use common::world::World;
+use crate::common::world::World;
 use unit::config::{Dep, JobMode};
 use unit::defaults::Barriers;
 use unit::manager::{Action, Device, Event, JobId, JobResult, Refusal, Request};

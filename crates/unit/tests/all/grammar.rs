@@ -2,9 +2,7 @@
 //! systemd.unit(5), systemd.service(5) and systemd.exec(5) describe them.
 //! The tables follow the examples of those pages.
 
-mod common;
-
-use common::host;
+use crate::common::host;
 use unit::calendar::Calendar;
 use unit::file;
 use unit::name::{escape, escape_path, unescape, unescape_path, Kind, Name};

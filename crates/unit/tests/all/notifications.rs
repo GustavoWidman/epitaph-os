@@ -1,8 +1,6 @@
 //! Who may speak for a service, and what it may say of descriptors.
 
-mod common;
-
-use common::world::World;
+use crate::common::world::World;
 use unit::manager::{Event, Notification, Store};
 
 #[test]

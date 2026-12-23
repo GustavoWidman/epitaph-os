@@ -1,6 +1,4 @@
-mod common;
-
-use common::world::World;
+use crate::common::world::World;
 use unit::config::JobMode;
 use unit::manager::{Action, Event, Request};
 use unit::name::Name;

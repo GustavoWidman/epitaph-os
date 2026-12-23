@@ -1,12 +1,10 @@
 //! Calendars on the clocks of time zones. The expected times are those of
 //! systemd's own tests where they have the case.
 
-mod common;
-
 use std::cell::Cell;
 
-use common::host;
-use common::world::World;
+use crate::common::host;
+use crate::common::world::World;
 use unit::calendar::Calendar;
 use unit::journalctl;
 use unit::load::Loader;

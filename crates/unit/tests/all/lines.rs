@@ -1,9 +1,7 @@
 //! What the log says of units and jobs, in systemd's words. The guest test
 //! `nixos::unit_messages` compares the same with systemd's own.
 
-mod common;
-
-use common::world::World;
+use crate::common::world::World;
 use unit::config::JobMode;
 use unit::manager::{show_status, Request};
 use unit::system_conf::SystemConf;

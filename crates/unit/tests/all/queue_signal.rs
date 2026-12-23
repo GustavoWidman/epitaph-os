@@ -1,9 +1,7 @@
 //! `QueueSignalUnit`, which `systemctl kill --kill-value` calls, sends a
 //! realtime signal with a value.
 
-mod common;
-
-use common::world::World;
+use crate::common::world::World;
 use unit::manager::{Action, Event, KillWhom, Refusal};
 use unit::name::Name;
 

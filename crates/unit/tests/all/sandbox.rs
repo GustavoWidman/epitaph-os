@@ -1,8 +1,6 @@
 //! The sandboxing settings, what they imply, and the mounts they come to.
 
-mod common;
-
-use common::Tree;
+use crate::common::Tree;
 use unit::config::exec::{DirectoryKind, Exec, Scheduling, ALL_CAPABILITIES};
 use unit::config::sandbox::{
     Namespace, PrivateTmp, PrivateUsers, Propagation, ProtectControlGroups, ProtectHome,

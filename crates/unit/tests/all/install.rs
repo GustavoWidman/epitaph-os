@@ -1,11 +1,9 @@
 //! The links that enabling, disabling and masking units makes and removes.
 //! The expected answers are those of systemd 262 to the same requests.
 
-mod common;
-
+use crate::common::disk::{Memory, Node};
+use crate::common::world::World;
 use abi::Errno;
-use common::disk::{Memory, Node};
-use common::world::World;
 use dbus::Value::{Array, Bool, String as Str, Struct, U64};
 use dbus::{field, Kind, Message, Value};
 use unit::bus::{path, Caller, Dispatch};
@@ -25,7 +23,7 @@ impl Memory {
         request: impl Fn(&mut Installer<'_, Memory>, &[String]) -> Outcome,
         names: &[&str],
     ) -> (Outcome, Vec<Change>) {
-        let host = common::host();
+        let host = crate::common::host();
         let search = SEARCH_PATH.map(str::to_string);
         let mut installer = Installer::new(self, &host, &search);
         let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
@@ -321,7 +319,7 @@ fn units_that_programs_made_stay_as_they_are() {
 fn the_default_target_is_a_link() {
     let disk = Memory::new(&[("other.target", "")]);
     let default = |disk: &Memory| {
-        let host = common::host();
+        let host = crate::common::host();
         let search = SEARCH_PATH.map(str::to_string);
         let name = Installer::new(disk, &host, &search).default_target();
         name.map(|name| name.to_string())

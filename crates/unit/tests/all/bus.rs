@@ -1,10 +1,8 @@
 //! The systemd1 objects as clients see them through Properties.GetAll.
 
-mod common;
-
 use std::collections::BTreeMap;
 
-use common::world::World;
+use crate::common::world::World;
 use dbus::Value::{Array, Bool, Bytes, ObjectPath, Struct, I32, U16, U32, U64};
 use dbus::{ByteOrder, Reader, Signature, Value, Writer};
 use unit::bus::path::{

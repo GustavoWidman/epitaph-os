@@ -1,6 +1,7 @@
 //! `cargo xtask lint`: every check of the sources that runs none of them, as
 //! CI makes them.
 
+use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
@@ -59,6 +60,9 @@ pub(crate) fn lint() -> Result<(), String> {
         &[".github/measure.yml"],
     );
     lints.run("the scripts".to_string(), &root, "shellcheck", &SCRIPTS);
+    lints.look("the list of the tests of `unit`", || {
+        unlisted_tests(&root.join("crates/unit/tests"))
+    });
     let targets = [Target::X86_64, Target::Aarch64];
     side_by_side(vec![
         Box::new(|| {
@@ -105,6 +109,38 @@ pub(crate) fn lint() -> Result<(), String> {
     lints.finish()
 }
 
+/// What is wrong with the files of tests in `dir`, which are modules of one
+/// program, `all`, as each program compiles the whole manager. One that its
+/// `main.rs` does not name would never run. `nixos.rs` alone is a program of
+/// its own, which the boots of NixOS systems build without the others.
+fn unlisted_tests(dir: &Path) -> Result<Vec<String>, String> {
+    let names = |dir: &Path| -> Result<Vec<String>, String> {
+        let failed = |err| format!("{}: {err}", dir.display());
+        let mut names = Vec::new();
+        for entry in fs::read_dir(dir).map_err(failed)? {
+            let name = entry.map_err(failed)?.file_name();
+            names.extend(name.to_string_lossy().strip_suffix(".rs").map(String::from));
+        }
+        names.sort();
+        Ok(names)
+    };
+    let all = dir.join("all");
+    let main = all.join("main.rs");
+    let listed = fs::read_to_string(&main).map_err(|err| format!("{}: {err}", main.display()))?;
+    let is_listed = |name: &str| listed.lines().any(|line| line == format!("mod {name};"));
+    let beside = names(dir)?.into_iter().filter(|name| name != "nixos");
+    let mut wrong: Vec<String> = beside
+        .map(|name| format!("{name}.rs belongs into {}", all.display()))
+        .collect();
+    let within = names(&all)?.into_iter();
+    wrong.extend(
+        within
+            .filter(|name| name != "main" && !is_listed(name))
+            .map(|name| format!("{} lacks `mod {name};`", main.display())),
+    );
+    Ok(wrong)
+}
+
 #[derive(Default)]
 struct Lints {
     failed: Mutex<Vec<String>>,
@@ -140,6 +176,15 @@ impl Lints {
         self.run(what.to_string(), dir, "cargo", &args);
     }
 
+    /// Makes a check of its own, which returns what it found.
+    fn look(&self, name: &str, check: impl FnOnce() -> Result<Vec<String>, String>) {
+        let found = check().unwrap_or_else(|err| vec![err]);
+        if !found.is_empty() {
+            println!("check {name}: {}", found.join("; "));
+            self.failed.lock().unwrap().push(name.to_string());
+        }
+    }
+
     fn run(&self, name: String, dir: &Path, program: &str, args: &[&str]) {
         let mut command = Command::new(program);
         let action = format!("check {name}");
@@ -159,7 +204,7 @@ impl Lints {
 
 #[cfg(test)]
 mod tests {
-    use super::workspace_root;
+    use super::*;
 
     /// Assembly that names no section may follow in the same codegen unit.
     #[test]
@@ -192,5 +237,25 @@ mod tests {
             assert_eq!(sections, [".text"], "{name}");
         }
         assert!(files > 0);
+    }
+
+    #[test]
+    fn a_test_that_would_not_run_is_found() {
+        let dir = std::env::temp_dir().join(format!("epitaph-lint-{}", std::process::id()));
+        let all = dir.join("all");
+        fs::create_dir_all(all.join("common")).unwrap();
+        fs::write(all.join("main.rs"), "mod common;\nmod bus;\n").unwrap();
+        for file in ["nixos.rs", "all/bus.rs"] {
+            fs::write(dir.join(file), "").unwrap();
+        }
+        assert_eq!(unlisted_tests(&dir).unwrap(), [""; 0]);
+        for file in ["zones.rs", "all/bus_random.rs"] {
+            fs::write(dir.join(file), "").unwrap();
+        }
+        let wrong = unlisted_tests(&dir).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(wrong.len(), 2, "{wrong:?}");
+        assert!(wrong[0].starts_with("zones.rs belongs into"), "{wrong:?}");
+        assert!(wrong[1].ends_with("lacks `mod bus_random;`"), "{wrong:?}");
     }
 }

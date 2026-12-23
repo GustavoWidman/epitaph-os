@@ -1,8 +1,6 @@
 //! `CleanUnit` removes what a unit that is down left behind.
 
-mod common;
-
-use common::world::World;
+use crate::common::world::World;
 use unit::manager::{Action, Event, Refusal, Resource};
 use unit::name::Name;
 use unit::value::{Exit, SIGKILL};

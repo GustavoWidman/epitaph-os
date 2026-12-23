@@ -1,9 +1,7 @@
 //! `system.conf`: which files it is made of, and what its `Default*=` give a
 //! unit that says nothing itself.
 
-mod common;
-
-use common::Tree;
+use crate::common::Tree;
 use unit::config::exec::{Limit, Stream, LIMITS};
 use unit::config::resources::OomPolicy;
 use unit::config::{Body, Unit};

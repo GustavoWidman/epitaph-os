@@ -4,10 +4,8 @@
 //! Set `EPITAPH_DBUS_CASES` to raise the per-test case count for longer runs,
 //! and `EPITAPH_DBUS_SEED` to replay a single failing seed.
 
-mod common;
-
-use common::disk::Memory;
-use common::world::World;
+use crate::common::disk::Memory;
+use crate::common::world::World;
 use dbus::Value::{Array, Bool, Bytes, ObjectPath, Struct, Variant, I32, U32, U64};
 use dbus::{field, Kind, Limits, Message, Signature, Value};
 use unit::bus::path::{self, bus_label_escape, job_path, unit_path};

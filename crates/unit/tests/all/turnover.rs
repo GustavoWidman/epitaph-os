@@ -1,11 +1,9 @@
 //! What is left of units that come and go: nothing.
 
-mod common;
-
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use common::world::World;
+use crate::common::world::World;
 use unit::config::exec::LogRate;
 use unit::config::JobMode;
 use unit::journal::{Entry, Journal, Origin};

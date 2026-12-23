@@ -1,10 +1,8 @@
 //! The limits of a unit: how its settings read, what the files of its cgroup
 //! say, and what follows when its memory runs out.
 
-mod common;
-
-use common::world::World;
-use common::Tree;
+use crate::common::world::World;
+use crate::common::Tree;
 use unit::config::resources::{Controller, ManagedOomMode, ManagedOomPreference, OomPolicy};
 use unit::config::{Dep, Load, NoticeKind, Unit};
 use unit::defaults::Barriers;
