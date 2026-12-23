@@ -232,6 +232,11 @@ impl ServiceState {
         self.restart_due
     }
 
+    /// Whether the job that starts it again by itself has it.
+    pub fn is_between_runs(&self) -> bool {
+        self.restart_due && self.restart_queued
+    }
+
     pub fn awaits_restart(&self) -> bool {
         self.phase == Phase::AutoRestart
     }

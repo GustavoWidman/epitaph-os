@@ -1761,17 +1761,19 @@ impl<F: Files> Manager<F> {
             }
         }
         if before != after {
-            let restarting = match &self.units[unit].state {
-                State::Service(service) => service.will_restart(),
+            // A service that starts again by itself has told of the end of its
+            // last run when the job for the next one takes it down once more.
+            let between_runs = match &self.units[unit].state {
+                State::Service(service) => service.is_between_runs(),
                 _ => false,
             };
-            if after == Active::Failed && !restarting {
+            if after == Active::Failed {
                 let action = self.units[unit].unit.failure_action;
                 self.emergency(unit, action, "failed");
                 self.start_related(unit, Dep::OnFailure);
             }
             let ended = !before.is_down() && before != Active::Maintenance;
-            if after == Active::Inactive && ended && !restarting {
+            if after == Active::Inactive && ended && !between_runs {
                 let action = self.units[unit].unit.success_action;
                 self.emergency(unit, action, "ended");
                 self.start_related(unit, Dep::OnSuccess);
