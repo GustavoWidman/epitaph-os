@@ -38,6 +38,7 @@ mod utmp;
 mod varlink;
 mod writer;
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -69,7 +70,7 @@ use unit::virtualization::is_container;
 use unit::watchdog::Watchdog;
 use unit::words::Environment;
 
-use self::cgroups::Cgroups;
+use self::cgroups::{Cgroups, Headroom};
 use self::checks::Checks;
 use self::client::{Client, State};
 use self::leftovers::Owner;
@@ -1579,7 +1580,7 @@ impl Init {
             Call::Matching(_) => client.answer(&Reply::default()),
             Call::Query(query) => {
                 if let Some(showing) = query.showing(&self.manager) {
-                    client.state = State::Showing(Box::new(showing));
+                    client.state = State::Showing(Box::new(showing), Headroom::default());
                     return;
                 }
                 let reply = query.answer(
@@ -1590,6 +1591,7 @@ impl Init {
                         owners: &self.owners,
                         cgroups: &self.cgroups,
                         log: &self.log,
+                        headroom: &RefCell::default(),
                     },
                 );
                 client.answer(&reply);
@@ -1651,7 +1653,7 @@ impl Init {
         if !client.is_blocked() {
             self.show_next(client);
         }
-        let shows = matches!(client.state, State::Showing(_));
+        let shows = matches!(client.state, State::Showing(..));
         match client.write(&self.log) {
             Ok(more) => {
                 let more = more || shows;
@@ -1681,16 +1683,18 @@ impl Init {
 
     /// Makes the next part of an answer to `systemctl show`.
     fn show_next(&mut self, client: &mut Client) {
-        let State::Showing(showing) = &mut client.state else {
+        let State::Showing(showing, headroom) = &mut client.state else {
             return;
         };
         let mut showing = std::mem::take(showing);
+        let headroom = RefCell::new(std::mem::take(headroom));
         let machine = Machine {
             client,
             stored: &self.stored,
             owners: &self.owners,
             cgroups: &self.cgroups,
             log: &self.log,
+            headroom: &headroom,
         };
         if let Some(text) = showing.next(&mut self.manager, &machine) {
             client.show(&text);
@@ -1700,7 +1704,7 @@ impl Init {
             // What it loaded to look at goes again.
             self.events.push_back(Event::Tick);
         } else {
-            client.state = State::Showing(showing);
+            client.state = State::Showing(showing, headroom.into_inner());
         }
     }
 
@@ -1789,11 +1793,13 @@ struct Machine<'a> {
     owners: &'a Owners,
     cgroups: &'a Cgroups,
     log: &'a Log,
+    /// Kept for as long as the request that the answer is to.
+    headroom: &'a RefCell<Headroom>,
 }
 
 impl systemctl::System for Machine<'_> {
     fn usage(&self, unit: &Name) -> Usage {
-        self.cgroups.usage(unit)
+        self.cgroups.usage(unit, &mut self.headroom.borrow_mut())
     }
 
     fn processes(&self, unit: &Name) -> Vec<(Pid, String)> {

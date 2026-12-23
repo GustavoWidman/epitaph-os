@@ -137,6 +137,12 @@ pub struct Cgroups {
     units: HashMap<Name, Group>,
 }
 
+/// What may still be taken in each group that was asked about and in those
+/// above it. One of these serves one request, which so reads the machine's
+/// memory and the limits of each slice once, however many units it is about.
+#[derive(Default)]
+pub struct Headroom(HashMap<String, Option<u64>>);
+
 /// What came of making a group or changing its limits.
 #[derive(Default)]
 pub struct Made {
@@ -290,7 +296,7 @@ impl Cgroups {
         group.starved > before
     }
 
-    pub fn usage(&self, unit: &Name) -> Usage {
+    pub fn usage(&self, unit: &Name, headroom: &mut Headroom) -> Usage {
         let Some(group) = self.units.get(unit) else {
             return Usage::default();
         };
@@ -303,7 +309,7 @@ impl Cgroups {
             tasks: number("pids.current"),
             swap: number("memory.swap.current"),
             swap_peak: number("memory.swap.peak"),
-            available: memory_available(&group.path),
+            available: memory_available(ROOT, &group.path, headroom),
             oom_kills: read("memory.events").and_then(|text| number_after(&text, "oom_kill ")),
             managed_oom_kills: match sys::get_xattr(&group.path, "user.oomd_ooms") {
                 Ok(None) => Some(0),
@@ -461,27 +467,41 @@ fn read_again(file: &mut File) -> Option<String> {
 
 /// What the processes of a group may still take: the least that is left below
 /// a limit of the group or of one above it, and of the machine.
-fn memory_available(group: &str) -> Option<u64> {
-    let read = |path: &str| fs::read_to_string(path).ok();
-    let machine = read("/proc/meminfo")?;
-    let kilobytes = |key: &str| {
-        let line = machine.lines().find_map(|line| line.strip_prefix(key))?;
-        line.split_whitespace().next()?.parse::<u64>().ok()
-    };
-    let mut available = kilobytes("MemAvailable:")?.saturating_mul(1024);
-    let mut path = group;
-    while path.len() > ROOT.len() && path.starts_with(ROOT) {
-        let number = |file: &str| {
-            let text = read(&format!("{path}/{file}"))?;
-            text.trim().parse::<u64>().ok()
-        };
-        let limits = [number("memory.max"), number("memory.high")];
-        if let Some(limit) = limits.into_iter().flatten().min() {
-            available = available.min(limit.saturating_sub(number("memory.current")?));
-        }
-        path = &path[..path.rfind('/')?];
+fn memory_available(root: &str, group: &str, headroom: &mut Headroom) -> Option<u64> {
+    if let Some(&known) = headroom.0.get(group) {
+        return known;
     }
-    Some(available)
+    let above = group.rfind('/').filter(|_| group.len() > root.len());
+    let available = match above {
+        Some(end) => memory_available(root, &group[..end], headroom)
+            .and_then(|above| below_limit(group, above)),
+        None => machine_available(),
+    };
+    headroom.0.insert(group.to_string(), available);
+    available
+}
+
+/// `available`, or what is left below a limit of the group if that is less.
+fn below_limit(group: &str, available: u64) -> Option<u64> {
+    let number = |file: &str| {
+        let text = fs::read_to_string(format!("{group}/{file}")).ok()?;
+        text.trim().parse::<u64>().ok()
+    };
+    let limits = [number("memory.max"), number("memory.high")];
+    let Some(limit) = limits.into_iter().flatten().min() else {
+        return Some(available);
+    };
+    Some(available.min(limit.saturating_sub(number("memory.current")?)))
+}
+
+/// What the machine still has to give.
+fn machine_available() -> Option<u64> {
+    let text = fs::read_to_string("/proc/meminfo").ok()?;
+    let line = text
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?;
+    let kilobytes = line.split_whitespace().next()?.parse::<u64>().ok()?;
+    Some(kilobytes.saturating_mul(1024))
 }
 
 /// The number after `key` in a file with one on each line.
@@ -544,4 +564,32 @@ pub fn unit_in(path: &str) -> Option<Name> {
         .split('/')
         .find(|part| !part.is_empty() && !part.ends_with(".slice"))?;
     Name::parse(unit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_reads_the_limits_of_a_slice_once() {
+        let root = std::env::temp_dir().join(format!("headroom-{}", std::process::id()));
+        let slice = root.join("a.slice");
+        for unit in ["one.service", "two.service"] {
+            fs::create_dir_all(slice.join(unit)).unwrap();
+        }
+        let limit = |value: &str| fs::write(slice.join("memory.max"), value).unwrap();
+        limit("4096\n");
+        fs::write(slice.join("memory.current"), "1024\n").unwrap();
+        let root = root.to_str().unwrap();
+        let ask = |unit: &str, headroom: &mut Headroom| {
+            memory_available(root, &format!("{root}/a.slice/{unit}"), headroom)
+        };
+
+        let mut request = Headroom::default();
+        assert_eq!(ask("one.service", &mut request), Some(3072));
+        limit("2048\n");
+        assert_eq!(ask("two.service", &mut request), Some(3072));
+        assert_eq!(ask("two.service", &mut Headroom::default()), Some(1024));
+        fs::remove_dir_all(root).unwrap();
+    }
 }

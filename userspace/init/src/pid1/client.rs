@@ -9,6 +9,7 @@ use unit::name::Name;
 use unit::quota::{Place, Quota};
 use unit::systemctl::{self, Reply, Showing};
 
+use super::cgroups::Headroom;
 use super::log::Log;
 use crate::wire::{self, END, ERR, OUT};
 use crate::{sys, users};
@@ -46,7 +47,7 @@ pub enum State {
         last: Option<(u64, Clock)>,
     },
     /// `systemctl show` prints it a unit at a time.
-    Showing(Box<Showing>),
+    Showing(Box<Showing>, Headroom),
     /// All of the answer is made.
     Answered,
 }
