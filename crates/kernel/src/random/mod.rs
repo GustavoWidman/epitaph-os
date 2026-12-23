@@ -24,6 +24,7 @@ use core::{
 use abi::Errno;
 use alloc::sync::Arc;
 use epitaph_boot::BootInfo;
+use handover::parts::Machine;
 use random::{wipe, Generator, Key, Pool, BATCH};
 use spin::Once;
 use vfs::PollEvents;
@@ -54,6 +55,8 @@ static BITS: AtomicU32 = AtomicU32::new(0);
 static BASE: IrqSpinLock<Key> = IrqSpinLock::new(Key::new([0; 32]));
 /// Counts the keys taken from the pool; 0 until the pool is worth one.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+/// The last generation of the last kernel, if this one goes on from it.
+static LAST: AtomicU64 = AtomicU64::new(0);
 
 /// Takes what the machine has at boot: the loader's seed and the CPU's
 /// generator, which count, and what merely tells machines and boots apart.
@@ -131,10 +134,19 @@ pub fn seeded() -> bool {
     generation() != 0
 }
 
+/// Goes on from what the last kernel left: its boot, and generations that
+/// come after its last one, so that no program takes a new key for an old one.
+/// Before the pool is seeded.
+pub fn go_on_from(left: &Machine) {
+    BOOT_ID.call_once(|| left.boot_id);
+    LAST.store(left.random_generation, Ordering::Relaxed);
+}
+
+static BOOT_ID: Once<[u8; 16]> = Once::new();
+
 /// The random bytes that tell this boot from any other.
 pub fn boot_id() -> [u8; 16] {
-    static ID: spin::Once<[u8; 16]> = spin::Once::new();
-    *ID.call_once(|| {
+    *BOOT_ID.call_once(|| {
         let mut id = [0; 16];
         fill(&mut id);
         id
@@ -167,7 +179,8 @@ pub fn reseed() {
     let mut base = BASE.lock();
     *base = Key::new(seed);
     wipe(&mut seed);
-    let generation = GENERATION.load(Ordering::Relaxed) + 1;
+    let last = LAST.load(Ordering::Relaxed);
+    let generation = GENERATION.load(Ordering::Relaxed).max(last) + 1;
     GENERATION.store(generation, Ordering::Release);
     vdso::set_random_generation(generation);
 }

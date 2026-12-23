@@ -154,11 +154,13 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
         stats.free_bytes / 1024,
         initrd::archive().len(),
     );
-    if let Some(record) = mm::left::take() {
+    let left = mm::left::take();
+    if let Some(record) = &left {
         kprintln!(
             "Epitaph goes on from the last kernel, with {} programs",
             record.processes.len(),
         );
+        random::go_on_from(&record.machine);
     }
 
     terminal::console::init();
