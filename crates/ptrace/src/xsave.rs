@@ -28,6 +28,8 @@ const PARTS: Range<usize> = 2..8;
 const MXCSR: Range<usize> = 24..32;
 /// What is of the x87 besides those.
 const X87_PARTS: [Range<usize>; 2] = [0..24, 32..160];
+/// The opcode and address of the last x87 instruction, and where its data was.
+const X87_POINTERS: Range<usize> = 6..24;
 const SSE_PART: Range<usize> = 160..416;
 /// The x87 control word of a new program, the only register besides MXCSR
 /// that is not zero in one: every exception is masked.
@@ -106,6 +108,28 @@ impl Layout {
             image[self.parts[bit].clone()].fill(0);
         }
         image
+    }
+
+    /// Whether the CPU has the same registers after it loads `one` as after
+    /// `other`, whatever each has in place of those that its header leaves
+    /// out. It does not look at the pointers to the last x87 instruction and
+    /// its data, which some CPUs write only while an exception waits.
+    pub fn is_same(&self, one: &[u8], other: &[u8]) -> bool {
+        let byte = |image: &[u8], feature: u64, at: usize| match features_of(image) & feature {
+            0 => FCW_DEFAULT.to_le_bytes().get(at).copied().unwrap_or(0),
+            _ => image[at],
+        };
+        let same = |feature: u64, part: Range<usize>| {
+            part.into_iter()
+                .all(|at| byte(one, feature, at) == byte(other, feature, at))
+        };
+        one[MXCSR][..4] == other[MXCSR][..4]
+            && same(X87, 0..X87_POINTERS.start)
+            && same(X87, X87_PARTS[1].clone())
+            && same(SSE, SSE_PART)
+            && PARTS
+                .filter(|bit| self.features & 1 << bit != 0)
+                .all(|bit| same(1 << bit, self.parts[bit].clone()))
     }
 
     /// Whether the CPU loads an image with the header of `image`.
@@ -260,6 +284,33 @@ mod tests {
                 assert_eq!(fresh[part.clone()], from[part], "of {there:b}");
             }
             assert_eq!(features_of(&fresh), there);
+        }
+    }
+
+    #[test]
+    fn images_are_the_same_if_their_registers_are() {
+        let layout = Layout::new(X87 | SSE | AVX, place);
+        let mut one = filled(layout.size());
+        set_features(&mut one, X87 | SSE | AVX);
+        for at in 0..layout.size() {
+            let mut other = one.clone();
+            other[at] ^= 1;
+            let is_register = matches!(at, 0..6 | 24..28 | 32..416 | 576..832);
+            if !HEADER.contains(&at) {
+                assert_eq!(layout.is_same(&one, &other), !is_register, "byte {at}");
+            }
+        }
+        // What the header leaves out is as in a new program, whatever is there.
+        let mut new = vec![0; layout.size()];
+        new[..2].copy_from_slice(&FCW_DEFAULT.to_le_bytes());
+        new[MXCSR].copy_from_slice(&one[MXCSR]);
+        for there in 0..8 {
+            set_features(&mut one, there);
+            let mut spelled_out = layout.read(&one);
+            set_features(&mut spelled_out, X87 | SSE | AVX);
+            assert!(layout.is_same(&one, &spelled_out), "of {there:b}");
+            assert!(layout.is_same(&spelled_out, &one), "of {there:b}");
+            assert_eq!(layout.is_same(&one, &new), there == 0, "of {there:b}");
         }
     }
 
