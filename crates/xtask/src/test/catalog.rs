@@ -762,7 +762,7 @@ const DEVICE_TESTS: [&str; 12] = [
 
 /// The files of the disk suite that the boot on Cairn runs too: all but the
 /// benchmarks and [`NOT_ON_CAIRN`].
-const CAIRN_TESTS: [&str; 64] = [
+const CAIRN_TESTS: [&str; 65] = [
     "access_lists_on_ext4",
     "access_times",
     "append_only_on_ext4",
@@ -826,12 +826,13 @@ const CAIRN_TESTS: [&str; 64] = [
     "write_meta",
     "write_sync",
     "write_tree",
+    "writeback_pieces",
     "xattrs",
 ];
 
 /// The files of the disk suite that the boot on Cairn leaves out, and why.
 #[cfg(test)]
-const NOT_ON_CAIRN: [(&str, &str); 56] = [
+const NOT_ON_CAIRN: [(&str, &str); 55] = [
     (
         "block_device.sh",
         "looks for ext4's superblock; the other devices run it",
@@ -931,10 +932,6 @@ const NOT_ON_CAIRN: [(&str, &str); 56] = [
         "its own ext4; `ktest::cairn::unwritten_ends` is Cairn's",
     ),
     ("vfat.sh", "FAT"),
-    (
-        "writeback_pieces",
-        "Cairn writes a file back without a flush in between",
-    ),
     (
         "zeroed_range",
         "`FALLOC_FL_ZERO_RANGE`, which Cairn does not have",
