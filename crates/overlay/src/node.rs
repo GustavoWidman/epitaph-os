@@ -854,6 +854,21 @@ impl Inode for Node {
         })
     }
 
+    fn start_writing(&self, pages: Range<u64>) {
+        self.shared.as_mounter(|| {
+            if let Some(upper) = &self.body().upper {
+                upper.inode.start_writing(pages);
+            }
+        })
+    }
+
+    fn finish_writing(&self, pages: Range<u64>, told: &Told) -> Result<()> {
+        self.shared.as_mounter(|| match &self.body().upper {
+            Some(upper) => upper.inode.finish_writing(pages, told),
+            None => Ok(()),
+        })
+    }
+
     fn fallocate(&self, mode: FallocFlags, offset: u64, len: u64) -> Result<()> {
         self.shared
             .as_mounter(|| self.own_data()?.fallocate(mode, offset, len))

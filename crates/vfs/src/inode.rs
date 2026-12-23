@@ -1151,6 +1151,17 @@ pub trait Inode: Any + Send + Sync {
         self.fsync_told(datasync, &Told::default())
     }
 
+    /// Has what is dirty of `pages` written to the disk soon, as
+    /// `sync_file_range` asks, and waits for nothing.
+    fn start_writing(&self, _pages: Range<u64>) {}
+
+    /// Waits until those of `pages` are written that are on their way to the
+    /// disk or that [`Inode::start_writing`] was asked for. They are not
+    /// durable for that. Fails like [`Inode::fsync_told`].
+    fn finish_writing(&self, _pages: Range<u64>, _told: &Told) -> Result<()> {
+        Ok(())
+    }
+
     /// Of the data lost so far, what someone who opens the file now has no
     /// need to hear from an `fsync`.
     fn told(&self) -> Told {

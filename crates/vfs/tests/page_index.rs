@@ -62,6 +62,7 @@ fn pages_taken_out_leave_the_rest() {
         let (head, tail) = all.split_at(count.min(all.len()));
         assert_eq!((pages(&first), pages(&rest)), (head.into(), tail.into()));
         assert_eq!((first.len(), rest.len()), (head.len(), tail.len()));
+        assert_eq!(set.first_pages(count), first);
 
         let mut rest = set.clone();
         let common = rest.take_common(&other);
@@ -69,6 +70,24 @@ fn pages_taken_out_leave_the_rest() {
             all.iter().partition(|&&index| other.contains(index));
         assert_eq!((common.len(), rest.len()), (both.len(), own.len()));
         assert_eq!((pages(&common), pages(&rest)), (both, own));
+
+        let mut more = set.clone();
+        let start = random.below(1000);
+        let range = match random.below(4) {
+            0 => start..u64::MAX,
+            _ => start..start + random.below(300),
+        };
+        let mut rest = set.clone();
+        let inside = rest.take_in(range.clone());
+        let (of, out): (Vec<u64>, Vec<u64>) = all.iter().partition(|&index| range.contains(index));
+        assert_eq!((inside.len(), rest.len()), (of.len(), out.len()));
+        assert_eq!((pages(&inside), pages(&rest)), (of, out));
+
+        more.union_in(&other, range.clone());
+        let mut model: BTreeSet<u64> = all.into_iter().collect();
+        model.extend(pages(&other).iter().filter(|index| range.contains(index)));
+        assert!(pages(&more).iter().eq(&model));
+        assert_eq!(more.len(), model.len());
     }
 }
 

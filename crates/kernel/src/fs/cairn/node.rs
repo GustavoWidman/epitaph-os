@@ -1045,6 +1045,31 @@ impl Inode for Node {
         sched::patiently(|| self.sync_to_disk(datasync, told))
     }
 
+    /// Has the whole file written, as that is what a writeback takes.
+    fn start_writing(&self, pages: Range<u64>) {
+        {
+            let mut unsaved = self.unsaved.lock();
+            if unsaved.dirty.runs(pages).next().is_none() {
+                return;
+            }
+            unsaved.is_asked = true;
+        }
+        self.shared.write_back_soon(self.id);
+    }
+
+    fn finish_writing(&self, pages: Range<u64>, told: &Told) -> vfs::Result<()> {
+        let must_wait = {
+            let unsaved = self.unsaved.lock();
+            let is_writing = unsaved.writing.runs(pages).next().is_some();
+            unsaved.is_asked || is_writing
+        };
+        let written = match must_wait {
+            true => self.write_back(),
+            false => Ok(()),
+        };
+        self.lost.tell(told).and(written)
+    }
+
     fn fallocate(&self, mode: FallocFlags, offset: u64, len: u64) -> vfs::Result<()> {
         self.changeable()?;
         let end = offset

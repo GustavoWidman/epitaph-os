@@ -85,7 +85,21 @@ impl PageSet {
 
     /// Adds every page of `other`.
     pub fn union(&mut self, other: &PageSet) {
-        for (&key, &bits) in &other.words {
+        self.union_in(other, 0..u64::MAX);
+    }
+
+    /// Adds the pages of `other` that are in `range`.
+    pub fn union_in(&mut self, other: &PageSet, range: Range<u64>) {
+        let words = range.start / WORD..range.end.div_ceil(WORD).max(range.start / WORD);
+        for (&key, &bits) in other.words.range(words) {
+            let start = range.start.max(key * WORD);
+            let bits = match start < range.end {
+                true => bits & word_part(start, range.end).1,
+                false => 0,
+            };
+            if bits == 0 {
+                continue;
+            }
             let word = self.words.entry(key).or_insert(0);
             self.len += (bits & !*word).count_ones() as usize;
             *word |= bits;
@@ -99,18 +113,43 @@ impl PageSet {
             let Some((key, word)) = self.words.pop_first() else {
                 break;
             };
-            let mut rest = word;
-            let room = count - taken.len;
-            for _ in 0..room.min(word.count_ones() as usize) {
-                rest &= rest - 1;
-            }
-            taken.words.insert(key, word & !rest);
-            taken.len += (word & !rest).count_ones() as usize;
-            if rest != 0 {
-                self.words.insert(key, rest);
+            let first = lowest(word, count - taken.len);
+            taken.words.insert(key, first);
+            taken.len += first.count_ones() as usize;
+            if first != word {
+                self.words.insert(key, word & !first);
             }
         }
         self.len -= taken.len;
+        taken
+    }
+
+    /// The first `count` pages, or all if there are fewer.
+    pub fn first_pages(&self, count: usize) -> PageSet {
+        let mut pages = PageSet::new();
+        for (&key, &word) in &self.words {
+            if pages.len == count {
+                break;
+            }
+            let first = lowest(word, count - pages.len);
+            pages.words.insert(key, first);
+            pages.len += first.count_ones() as usize;
+        }
+        pages
+    }
+
+    /// Takes the pages of `range` out, and returns them.
+    pub fn take_in(&mut self, range: Range<u64>) -> PageSet {
+        let last = self.words.last_key_value();
+        let end = last.map_or(0, |(&key, word)| {
+            (key + 1) * WORD - u64::from(word.leading_zeros())
+        });
+        if range.start == 0 && end <= range.end {
+            return core::mem::take(self);
+        }
+        let mut taken = PageSet::new();
+        taken.union_in(self, range.clone());
+        self.remove(range);
         taken
     }
 
@@ -176,6 +215,15 @@ impl PageSet {
         }
         key * WORD + skip
     }
+}
+
+/// The lowest `count` bits that are set in `word`, or all if there are fewer.
+fn lowest(word: u64, count: usize) -> u64 {
+    let mut rest = word;
+    for _ in 0..count.min(word.count_ones() as usize) {
+        rest &= rest - 1;
+    }
+    word & !rest
 }
 
 /// The word `at` falls in, its bits from `at` up to `end`, and where the
