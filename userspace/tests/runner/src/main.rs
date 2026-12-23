@@ -6,11 +6,14 @@
 //!
 //! As `/init` of a test initramfs it first mounts the kernel's filesystems,
 //! loads the modules under `/lib/modules` and brings the loopback interface
-//! up, and at the end powers the machine off, with a disk root remounted
-//! read-only first so that it is clean. As a service of a booted system it
-//! leaves all of that to the service manager, and gives the tests the `PATH`
-//! it has itself.
+//! up. At the end it names and ends the processes that tests left behind,
+//! makes the root read-only, so that a disk is clean, and powers the machine
+//! off. On Epitaph a process that does not end or a root that does not become
+//! read-only aborts the suite. As a service of a booted system it leaves all
+//! of that to the service manager, and gives the tests the `PATH` it has
+//! itself.
 
+mod end;
 mod hang;
 mod left;
 
@@ -126,6 +129,7 @@ fn main() {
         _ => OsString::from("/bin:/sbin"),
     };
     let wanted = Wanted::read();
+    let mut left = end::Left::default();
     for (name, command) in discover() {
         if !wanted.has(&format!("{suite}::{name}")) {
             continue;
@@ -171,6 +175,9 @@ fn main() {
             }
         };
         record(&mut console, &format!("test {name} {result}"));
+        if init {
+            left.look(&name);
+        }
     }
     let _ = fs::remove_file(OUTPUT_PATH);
     let ms = suite_start.elapsed().as_millis();
@@ -179,38 +186,42 @@ fn main() {
         &format!("suite {suite} end pass={pass} fail={fail} skip={skip} ms={ms}"),
     );
 
-    // A console write returns once the tty has queued the bytes, and the
-    // kernel's own power-off message would cut into the last record if it
-    // were still being sent, so wait until the tty has sent everything.
-    // SAFETY: the descriptor belongs to `console`, which is still open.
-    unsafe {
-        if let Some(fd) = console_fd {
-            tcdrain(fd);
-        }
-    }
+    drain(console_fd);
     if !init {
         return;
     }
-    // SAFETY: plain libc calls whose pointers are NUL-terminated literals
-    // or null, as `mount` takes them.
-    unsafe {
-        sync();
-        // A disk root then needs no journal recovery at the next mount,
-        // and the host checks it as it stands. Other roots ignore it.
-        mount(
-            c"none".as_ptr(),
-            c"/".as_ptr(),
-            std::ptr::null(),
-            MS_REMOUNT | MS_RDONLY,
-            std::ptr::null(),
-        );
-        reboot(LINUX_REBOOT_CMD_POWER_OFF);
+    let ended = left.end(&mut console);
+    let closed = end::close_root(&mut console);
+    if let Err(reason) = ended.and(closed) {
+        // It says nothing about Epitaph when it happens on Linux, where an
+        // abort would have every test of the boot run a second time.
+        if hang::is_epitaph() {
+            record(
+                &mut console,
+                &format!("suite {suite} abort reason={reason}"),
+            );
+        } else {
+            line_out(&mut console, &format!("runner: {reason}"));
+        }
+        drain(console_fd);
     }
+    // SAFETY: it takes no pointer.
+    unsafe { reboot(LINUX_REBOOT_CMD_POWER_OFF) };
     line_out(
         &mut console,
         &format!("runner: power off failed: {}", io::Error::last_os_error()),
     );
     std::process::exit(1);
+}
+
+/// Waits until the tty has sent everything. A console write returns once the
+/// tty has queued the bytes, and the kernel's own power-off message would cut
+/// into the last record if it were still being sent.
+fn drain(console: Option<RawFd>) {
+    if let Some(fd) = console {
+        // SAFETY: the descriptor belongs to `main`'s console, which stays open.
+        unsafe { tcdrain(fd) };
+    }
 }
 
 /// What the first process of a machine owes the tests.

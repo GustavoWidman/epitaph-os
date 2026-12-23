@@ -138,7 +138,9 @@ impl Suite {
                 }
                 self.end = Some(End::Ended);
             }
-            Record::SuiteAbort { reason } if self.end.is_none() => {
+            // What goes wrong between the end and the power-off comes after
+            // the end.
+            Record::SuiteAbort { reason } if !matches!(self.end, Some(End::Aborted(_))) => {
                 if let Some(name) = self.running.take() {
                     self.push(
                         name,
@@ -247,6 +249,24 @@ mod tests {
             results[1].reason.as_deref(),
             Some("suite aborted: panic in b")
         );
+    }
+
+    #[test]
+    fn a_suite_that_ended_may_still_abort() {
+        let mut suite = Suite::new("disk");
+        for line in [
+            "\x1eEPT suite disk start",
+            "\x1eEPT test a pass ms=1",
+            "\x1eEPT suite disk end pass=1 fail=0 skip=0 ms=3",
+            "\x1eEPT suite disk abort reason=the root is busy",
+        ] {
+            suite.apply(parse(line).unwrap().unwrap());
+        }
+        assert!(suite.errors.is_empty());
+        assert!(matches!(suite.end(), Some(End::Aborted(why)) if why == "the root is busy"));
+        let results = suite.finish("suite aborted");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].status, Status::Pass);
     }
 
     #[test]

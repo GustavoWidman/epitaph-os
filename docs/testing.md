@@ -381,7 +381,7 @@ Every machine has 4 CPUs, passed to QEMU as `-smp 4`. Epitaph also boots `ktest`
 | `user` | Epitaph, Linux | 4; Epitaph also 1 | The test initramfs: `/init` is the test runner, which loads the modules under `/lib/modules`, brings the loopback interface up, runs everything under `/tests`, then powers off. Linux's carries what its kernels may build as modules: packet sockets, the interfaces the tests make, the modules that list sockets, those of nftables and `fuse`. |
 | `rust` | Epitaph, Linux | 4 | An initramfs with [programs built for Epitaph](rust.md) from `userspace/tests/rust`. `rust::runtime` checks the platform, threads and thread-local destructors, clocks, files, spawning a child, its environment and a panic backtrace. `rust::echo` runs a Tokio TCP server with 32 simultaneous clients and a file containing its address. Only on request. |
 | `nix` | Epitaph, Linux | 4 | The test initramfs with a nix store of glibc programs from nixpkgs: bash, coreutils, python3, openssh and curl, the CA certificates, and their runtime closure. Its runner runs the scripts of `userspace/tests/nix`, then powers off. The machine has 2 GiB. |
-| `disk` | Epitaph, Linux | 4 | A data disk with an ext4 root that holds the test runner, the scripts and programs of `userspace/tests/disk`, the nix image's store and fixtures, and an initramfs that mounts it read-write and switches to it. The runner then runs the disk tests, remounts the root read-only and powers off, and xtask checks the disk the boot leaves. The machine has 2 GiB. |
+| `disk` | Epitaph, Linux | 4 | A data disk with an ext4 root that holds the test runner, the scripts and programs of `userspace/tests/disk`, the nix image's store and fixtures, and an initramfs that mounts it read-write and switches to it. The runner then runs the disk tests, [makes the root read-only](#the-end-of-a-boot) and powers off, and xtask checks the disk the boot leaves. The machine has 2 GiB. |
 | `cairn` | Epitaph | 4 | The files of the disk boot in a Cairn volume, which the kernel mounts itself as its root, with `rootfstype=cairn` and no initramfs. It runs the disk tests that ask nothing of ext4 in particular. The host makes the volume with the crates behind `mkfs.cairn`. Once the machine is off, `cairn::fsck` has `cairn-check` find no fault and an empty log, and `cairn::written` checks what the tests wrote. |
 | `scsi`, `sata`, `nvme` | Epitaph, Linux | 4 | The disk boot with its disks on virtio-scsi, on SATA or on NVMe with 4 KiB logical blocks, running the disk tests that depend on the device. The virtio-scsi controller sits behind a bridge, as described below. |
 | `usb` | Epitaph, Linux | 4 | The same device tests on bulk-only storage, with the x86_64 root disk behind a hub. QMP adds a keyboard, holds A for repeat, removes the keyboard and detaches another disk during direct reads. |
@@ -584,7 +584,26 @@ Every guest test reports through line records on the console. A record starts wi
 
 Fields are `key=value` and separated by one space. `reason` is always the last field and runs to the end of the line, so it may hold spaces. Parsers skip fields they do not know. Names hold letters, digits, `_`, `-`, `.` and `:`. A test's full name is its suite and its name: `ktest::mm::heap_churn`.
 
-A suite starts once, at the latest with its first test, and then ends or aborts once, and an abort counts for the boot's suite whichever one it names. A test that started and has no result when its suite aborts failed with the abort's reason.
+A suite starts once, at the latest with its first test, and then ends or aborts once, and an abort counts for the boot's suite whichever one it names. A suite that ended may still abort before the machine is off, which fails the boot and leaves the results of its tests as they are. A test that started and has no result when its suite aborts failed with the abort's reason.
+
+## The end of a boot
+
+Where the runner is the first process of the machine, it ends the boot itself once its suite has ended:
+
+1. It prints a line for each process that a test left behind, `runner: <test> left process <pid> (<name>) behind: <command>`, with the test after which the process was there for the first time. That alone fails nothing.
+2. It sends `SIGTERM` to all of them, waits until they are gone, for one second at most, then sends `SIGKILL`.
+3. It syncs and remounts the root read-only, which leaves a disk that needs no journal recovery.
+4. It powers the machine off.
+
+The suite aborts if a process is still there 5 seconds after `SIGKILL`, or if the root does not become read-only. As no other process is left, `EBUSY` means that the kernel itself still holds a file open for writing. Either a test left a mount, a loop device or a swap area on a file of the root, as one that failed may, or the kernel did not let go of a file. The runner then prints what may hold one: descriptors and shared mappings, mounts, swap areas and loop devices. On Linux the runner prints the reason as `runner: <reason>` and does not abort, since an abort would have the whole boot run a second time for something that says nothing about Epitaph.
+
+These boots end in another way:
+
+- `services`, `server`, `server-epitaph` and every boot whose name starts with `nixos`, in which the service manager stops everything, or the machine crashes on purpose
+- `ktest` and `exception::<kind>`, which have no user space
+- `default`, which xtask stops with the shell still running
+- the first boot of each `crash` test and of `cargo xtask journal --cut`, which end in a power cut
+- those with a script of `tests/console` that ends in `reset`, which crash, hang or reset the machine
 
 ## Profiles
 
