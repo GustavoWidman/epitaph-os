@@ -153,7 +153,7 @@ fn returned(net: &Net, quoted: &Quoted, verdict: Verdict, report: &Report, out: 
                 socket.returned(quoted, verdict, report);
             }
         }
-        _ => {}
+        _ => super::outer::returned(net, quoted, report),
     }
     for socket in net.inet.raw.of(family, quoted.protocol) {
         socket.returned(quoted, verdict, report);
@@ -200,6 +200,7 @@ pub fn too_big(quoted: &Quoted, mtu: usize, index: u32, out: &mut Queue) {
         protocol => {
             !net.inet.raw.of(family_of(quoted.dst), protocol).is_empty()
                 || pinged(net, quoted).is_some()
+                || super::outer::sent(net, quoted, index)
         }
     };
     if sent {

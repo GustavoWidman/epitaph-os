@@ -37,6 +37,7 @@ mod route;
 mod rule;
 mod stats;
 mod traffic;
+mod tunnel;
 pub mod uevent;
 
 use alloc::{collections::VecDeque, format, sync::Arc, vec::Vec};

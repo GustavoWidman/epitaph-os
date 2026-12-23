@@ -30,6 +30,7 @@ pub mod icmp;
 pub mod mib;
 pub mod multicast;
 pub mod netfilter;
+pub mod outer;
 mod pair;
 pub mod ports;
 pub mod proc;
@@ -46,7 +47,8 @@ use core::{
     time::Duration,
 };
 
-use ::filter::context::{Hook, Meta, Origin, Socket as Seen, Whole};
+pub use ::filter::context::Meta;
+use ::filter::context::{Hook, Origin, Socket as Seen, Whole};
 use abi::Errno;
 use bpf::socket::Kind as Event;
 use net::{
@@ -775,6 +777,7 @@ pub struct Tables {
     pub udp: ports::Ports<udp::UdpSocket>,
     pub raw: icmp::RawSockets,
     pub groups: multicast::Memberships,
+    pub tunnels: outer::Tunnels,
     pub range: ports::Range,
     pub unprivileged: ports::Unprivileged,
     pub settings: settings::Settings,
@@ -1685,18 +1688,23 @@ fn fragments(mut packet: Packet, mtu: usize) -> Result<Vec<Packet>, Box<Packet>>
 /// a random one for IPv6, and for IPv4, which has few, one that was not used
 /// for long.
 pub fn fragment_id(packet: &Packet) -> u32 {
-    static IDS: Once<frag::Ids> = Once::new();
     if packet.front().first().is_some_and(|first| first >> 4 == 4) {
-        let ids = IDS.call_once(|| {
-            let mut seed = alloc::vec![0; frag::Ids::SEED];
-            random::fill(&mut seed);
-            frag::Ids::new(seed.into())
-        });
-        return ids.next().into();
+        return next_id().into();
     }
     let mut id = [0; 4];
     random::fill(&mut id);
     u32::from_ne_bytes(id).max(1)
+}
+
+/// The id for the next IPv4 packet that somebody may cut.
+pub fn next_id() -> u16 {
+    static IDS: Once<frag::Ids> = Once::new();
+    let ids = IDS.call_once(|| {
+        let mut seed = alloc::vec![0; frag::Ids::SEED];
+        random::fill(&mut seed);
+        frag::Ids::new(seed.into())
+    });
+    ids.next()
 }
 
 /// Hands `packet` back to the input path through `lo`, which counts it as
@@ -2050,7 +2058,9 @@ fn dispatch(
         }
         ip::ICMP | ip::ICMPV6 => icmp::input(datagram, index, came_by, out),
         protocol => {
-            if !icmp::deliver_raw(out.net, datagram, protocol, index, came_by) {
+            let raw = icmp::deliver_raw(out.net, datagram, protocol, index, came_by);
+            let tunnel = outer::input(datagram, index, meta, out);
+            if !raw && !tunnel {
                 out.net.inet.stats.count(v6, Stat::InUnknownProtocols);
                 icmp::error(datagram, Error::Protocol, index, out);
             }

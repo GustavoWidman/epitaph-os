@@ -375,7 +375,7 @@ impl Device for Link {
     }
 
     fn kind(&self) -> u16 {
-        self.interface.kind.hardware_type()
+        self.interface.hardware_type()
     }
 
     fn group(&self) -> u32 {

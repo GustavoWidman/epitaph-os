@@ -556,8 +556,8 @@ pub(crate) fn linux_command(
         "-append",
         // A panic reboots at once, which `-no-reboot` turns into an exit.
         // Nothing less goes to the console, where it would land amid the
-        // lines of a test.
-        &format!("console={console} panic=-1 loglevel=3 {options}"),
+        // lines of a test. No namespace gets a tunnel that nobody made.
+        &format!("console={console} panic=-1 loglevel=3 fb_tunnels=none {options}"),
     ]);
     command.args(disks);
     Ok(command)

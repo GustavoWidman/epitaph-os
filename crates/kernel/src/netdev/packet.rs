@@ -302,7 +302,7 @@ fn address(protocol: u16, interface: Option<&Interface>, kind: u8, mac: Mac) -> 
     out[2..4].copy_from_slice(&protocol.to_be_bytes());
     if let Some(interface) = interface {
         out[4..8].copy_from_slice(&(interface.index as i32).to_ne_bytes());
-        out[8..10].copy_from_slice(&interface.kind.hardware_type().to_ne_bytes());
+        out[8..10].copy_from_slice(&interface.hardware_type().to_ne_bytes());
         if interface.kind != Kind::Bare {
             out[11] = MAC_LEN as u8;
             out[ADDRESS_AT..ADDRESS_AT + MAC_LEN].copy_from_slice(&mac.0);

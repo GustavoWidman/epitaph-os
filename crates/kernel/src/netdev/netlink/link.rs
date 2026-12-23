@@ -19,7 +19,7 @@ use net::{
 use super::{
     info, namespace,
     request::{check_filter, parse, parse_filter, refuse, unsupported, with, Answer, Dump, Result},
-    stats, Rights,
+    stats, tunnel, Rights,
 };
 use crate::{
     namespace::{Net, NetNs},
@@ -49,7 +49,7 @@ const LIMITS: [(u16, u32, u32); 5] = [
 ];
 
 /// The attributes this kernel has a meaning for.
-const KNOWN: [u16; 16] = [
+const KNOWN: [u16; 17] = [
     ifla::ADDRESS,
     ifla::IFNAME,
     ifla::MTU,
@@ -67,6 +67,7 @@ const KNOWN: [u16; 16] = [
     ifla::NUM_TX_QUEUES,
     ifla::NUM_RX_QUEUES,
     ifla::BROADCAST,
+    ifla::LINK_NETNSID,
 ];
 
 /// Refuses what this kernel cannot do. A limit of super-segments may be named
@@ -195,7 +196,7 @@ fn describe(
     let interface = &link.interface;
     let body = LinkBody {
         family: AF_UNSPEC as u8,
-        hardware: interface.kind.hardware_type(),
+        hardware: interface.hardware_type(),
         index: link.index() as i32,
         flags: link.all_flags(),
         change,
@@ -235,7 +236,13 @@ fn describe(
             out.string(ifla::IFALIAS, &link.alias);
         }
         match interface.kind {
-            Kind::Bare => {}
+            Kind::Bare => {
+                if let What::Tunnel(tunnel) = interface.what() {
+                    let [local, remote] = tunnel.addresses();
+                    out.bytes(ifla::ADDRESS, &local);
+                    out.bytes(ifla::BROADCAST, &remote);
+                }
+            }
             kind => {
                 let everybody = match kind {
                     Kind::Loopback => Mac::ZERO,
@@ -248,11 +255,17 @@ fn describe(
                 }
             }
         }
-        let other = interface.counterpart();
-        if let Some(other) = other {
-            out.u32(ifla::LINK, other.index);
-            if other.net != interface.net {
-                out.u32(ifla::LINK_NETNSID, interface.net.number_of(&other.net));
+        let other = match interface.what() {
+            // Told even if there is none, as zero.
+            What::Tunnel(tunnel) => Some((tunnel.settings().ends.link, tunnel.net.clone())),
+            _ => interface
+                .counterpart()
+                .map(|other| (other.index, other.net.clone())),
+        };
+        if let Some((index, net)) = other {
+            out.u32(ifla::LINK, index);
+            if net != interface.net {
+                out.u32(ifla::LINK_NETNSID, interface.net.number_of(&net));
             }
         }
         info::describe(out, interface);
@@ -409,6 +422,7 @@ pub(super) fn set(net: &Net, rights: &Rights, request: &Message, origin: Origin)
     if new && asked & nlm::REPLACE != 0 {
         return Err(Errno::EOPNOTSUPP.into());
     }
+    unsupported(&attributes, &[ifla::LINK_NETNSID])?;
     let edit = Edit::new(&attributes)?;
     if let Some(linkinfo) = attributes.nested(ifla::LINKINFO).filter(|_| new) {
         info::change(&found.interface, &linkinfo)?;
@@ -513,8 +527,21 @@ fn create(
     let target = destination(rights, attributes)?;
     let place = target.as_deref().unwrap_or(net);
     let made = match kind {
-        b"veth" => create_veth(net, place, rights, body, attributes, origin)?,
-        kind => info::create((net, place), body, attributes, kind, origin)?,
+        b"veth" => {
+            unsupported(attributes, &[ifla::LINK_NETNSID])?;
+            create_veth(net, place, rights, body, attributes, origin)?
+        }
+        kind => match tunnel::flavor(kind) {
+            Some(flavor) => {
+                let below = below(place, rights, attributes)?;
+                let below = below.as_deref().unwrap_or(place);
+                info::create_tunnel((below, place), body, attributes, flavor, origin)?
+            }
+            None => {
+                unsupported(attributes, &[ifla::LINK_NETNSID])?;
+                info::create((net, place), body, attributes, kind, origin)?
+            }
+        },
     };
     let finish = || {
         if let Some(mode) = address_mode(attributes)? {
@@ -530,6 +557,19 @@ fn create(
     finish().inspect_err(|_| {
         let _ = links::delete(&made, None);
     })
+}
+
+/// The namespace that `IFLA_LINK_NETNSID` names by its number in `place`, for
+/// who has `rights` over it.
+fn below(place: &Net, rights: &Rights, attributes: &Attributes) -> Result<Option<NetNs>> {
+    let Some(number) = attributes.u32(ifla::LINK_NETNSID)? else {
+        return Ok(None);
+    };
+    match namespace::numbered(place, number) {
+        None => refuse(Errno::EINVAL, "Unknown network namespace id"),
+        Some(net) if !rights.over(&net) => Err(Errno::EPERM.into()),
+        net => Ok(net),
+    }
 }
 
 /// Makes a `veth`, whose attributes hold a body and attributes for the other

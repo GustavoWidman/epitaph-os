@@ -1,0 +1,506 @@
+//! Tunnels that carry IP: what can be set of them, what a machine between
+//! their ends sees, what becomes of errors on the way, and packets that are
+//! wrapped over and over.
+
+use std::io::ErrorKind;
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::os::fd::OwnedFd;
+use std::thread;
+use std::time::Duration;
+
+use cases::fail;
+use cases::identity::expect;
+use cases::namespaces::must;
+use cases::net::*;
+use cases::netlink::*;
+use cases::networks::*;
+use cases::packet::{self, ETH_P_IP, QUIET_MS, WAIT_MS};
+use cases::tunnel::{carries, checksum, datagram};
+
+const IFLA_BROADCAST: u16 = 2;
+const IFLA_STATS64: u16 = 23;
+const IFLA_LINK_NETNSID: u16 = 37;
+
+const LINK: u16 = 1;
+const LOCAL: u16 = 2;
+const REMOTE: u16 = 3;
+const TTL: u16 = 4;
+const TOS: u16 = 5;
+const PROTO: u16 = 9;
+const PMTUDISC: u16 = 10;
+
+const IFF_POINTOPOINT: u32 = 0x10;
+const IFF_NOARP: u32 = 0x80;
+const ARPHRD_TUNNEL: u16 = 768;
+const RTNH_F_ONLINK: u32 = 4;
+const RTA_OIF: u16 = 4;
+
+const IP_RECVERR: i32 = 11;
+
+const EEXIST: i32 = 17;
+const EINVAL: i32 = 22;
+const EHOSTUNREACH: i32 = 113;
+
+const IPIP: u8 = 4;
+const SOON: Duration = Duration::from_secs(3);
+
+const LEFT: Ipv4Addr = Ipv4Addr::new(10, 0, 1, 1);
+const RIGHT: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 1);
+const NOBODY: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
+/// Their addresses in the tunnel.
+const INNER_LEFT: Ipv4Addr = Ipv4Addr::new(10, 9, 0, 1);
+const INNER_RIGHT: Ipv4Addr = Ipv4Addr::new(10, 9, 0, 2);
+
+/// Two machines with a router between them.
+struct Path {
+    left: Machine,
+    router: Machine,
+    right: Machine,
+}
+
+impl Path {
+    fn new() -> Path {
+        let [left, router, right] = [Machine::new(), Machine::new(), Machine::new()];
+        left.join("up", &router, "left");
+        right.join("up", &router, "right");
+        left.address("up", &format!("{LEFT}/24"));
+        router.address("left", "10.0.1.2/24");
+        router.address("right", "10.0.2.2/24");
+        right.address("up", &format!("{RIGHT}/24"));
+        router.set("ipv4/ip_forward", 1);
+        left.route("10.0.2.0/24", "10.0.1.2");
+        right.route("10.0.1.0/24", "10.0.2.2");
+        Path {
+            left,
+            router,
+            right,
+        }
+    }
+
+    /// A path with a tunnel `t` from end to end.
+    fn with_tunnel() -> Path {
+        let path = Path::new();
+        tunnel(&path.left, "t", LEFT, RIGHT);
+        path.left.address("t", &format!("{INNER_LEFT}/24"));
+        tunnel(&path.right, "t", RIGHT, LEFT);
+        path.right.address("t", &format!("{INNER_RIGHT}/24"));
+        path
+    }
+
+    fn passes(&self) -> bool {
+        self.passes_to([&INNER_LEFT.to_string(), &INNER_RIGHT.to_string()])
+    }
+
+    /// Whether datagrams get to both of the addresses, which are those of the
+    /// left and the right.
+    fn passes_to(&self, [left, right]: [&str; 2]) -> bool {
+        self.left.reaches(&self.right, right, SOON) && self.right.reaches(&self.left, left, SOON)
+    }
+
+    /// Everything of IP that the router gets from the left.
+    fn watch(&self) -> OwnedFd {
+        let index = self.router.index("left");
+        self.router
+            .on(|| packet::bound(SOCK_DGRAM, ETH_P_IP, index))
+    }
+}
+
+/// The attributes with the ends of a tunnel.
+fn ends(local: Ipv4Addr, remote: Ipv4Addr) -> [(u16, [u8; 4]); 2] {
+    [(LOCAL, local.octets()), (REMOTE, remote.octets())]
+}
+
+/// Asks for a tunnel, with other settings in `more`.
+fn try_tunnel(
+    machine: &Machine,
+    name: &str,
+    local: Ipv4Addr,
+    remote: Ipv4Addr,
+    more: &[(u16, &[u8])],
+) -> i32 {
+    let ends = ends(local, remote);
+    let mut data: Vec<(u16, &[u8])> = ends.iter().map(|(kind, end)| (*kind, &end[..])).collect();
+    data.extend(more);
+    machine.add("ipip", name, &data, &[])
+}
+
+fn tunnel(machine: &Machine, name: &str, local: Ipv4Addr, remote: Ipv4Addr) {
+    let made = try_tunnel(machine, name, local, remote, &[]);
+    expect(made, 0, "a tunnel");
+    machine.raise(name);
+}
+
+/// Sets tunnel `t` anew.
+fn retune(machine: &Machine, local: Ipv4Addr, remote: Ipv4Addr, more: &[(u16, &[u8])]) -> i32 {
+    let ends = ends(local, remote);
+    let mut data: Vec<(u16, &[u8])> = ends.iter().map(|(kind, end)| (*kind, &end[..])).collect();
+    data.extend(more);
+    let info = nest(&[(INFO_KIND, b"ipip"), (INFO_DATA, &nest(&data))]);
+    machine.change("t", &[(IFLA_LINKINFO, &info)])
+}
+
+fn told(machine: &Machine, name: &str, attribute: u16) -> Vec<u8> {
+    machine
+        .link(name)
+        .attr(16, attribute)
+        .expect("an attribute")
+}
+
+fn mtu_of(machine: &Machine, name: &str) -> u32 {
+    u32::from_ne_bytes(told(machine, name, IFLA_MTU).try_into().unwrap())
+}
+
+/// A counter of `struct rtnl_link_stats64`, by its place.
+fn count(machine: &Machine, name: &str, at: usize) -> u64 {
+    let counters = told(machine, name, IFLA_STATS64);
+    u64::from_ne_bytes(counters[8 * at..][..8].try_into().unwrap())
+}
+
+const TX_PACKETS: usize = 1;
+const RX_ERRORS: usize = 4;
+const TX_ERRORS: usize = 5;
+
+/// The setting `kind` of a tunnel.
+fn set(machine: &Machine, name: &str, kind: u16) -> Vec<u8> {
+    let within = |body, kind| {
+        let nested = Message {
+            kind: 0,
+            flags: 0,
+            seq: 0,
+            body,
+        };
+        nested.attr(0, kind).expect("a setting")
+    };
+    within(within(told(machine, name, IFLA_LINKINFO), INFO_DATA), kind)
+}
+
+/// What can be set of a tunnel, and what is told of it.
+fn settings() {
+    let machine = Machine::new();
+    expect(try_tunnel(&machine, "t", LEFT, RIGHT, &[]), 0, "a tunnel");
+    let link = machine.link("t");
+    let kind = u16::from_ne_bytes([link.body[2], link.body[3]]);
+    expect(kind, ARPHRD_TUNNEL, "the type of the hardware");
+    let both = IFF_NOARP | IFF_POINTOPOINT;
+    expect(machine.flags("t") & both, both, "its flags");
+    let its = |attribute| told(&machine, "t", attribute);
+    expect(its(IFLA_ADDRESS), LEFT.octets().to_vec(), "this end");
+    expect(its(IFLA_BROADCAST), RIGHT.octets().to_vec(), "the other");
+    expect(mtu_of(&machine, "t"), 1480, "its MTU");
+
+    let again = try_tunnel(&machine, "u", LEFT, RIGHT, &[]);
+    expect(again, -EEXIST, "a tunnel with the same ends");
+    let other = try_tunnel(&machine, "u", LEFT, NOBODY, &[]);
+    expect(other, 0, "a tunnel to anywhere");
+    expect(machine.flags("u") & both, IFF_NOARP, "its flags");
+    let udp = try_tunnel(&machine, "v", RIGHT, LEFT, &[(PROTO, &[17])]);
+    expect(udp, -EINVAL, "a tunnel for UDP");
+
+    let set = |kind| set(&machine, "t", kind);
+    expect(set(REMOTE), RIGHT.octets().to_vec(), "the other end");
+    expect((set(TTL), set(TOS)), (vec![0], vec![0]), "as inside");
+    expect(set(PMTUDISC), vec![1], "nobody cuts it");
+    let more: [(u16, &[u8]); 2] = [(TTL, &[33]), (TOS, &[1])];
+    expect(retune(&machine, LEFT, RIGHT, &more), 0, "other settings");
+    expect((set(TTL), set(TOS)), (vec![33], vec![1]), "as set");
+    let there = Ipv4Addr::new(10, 0, 3, 1);
+    expect(try_tunnel(&machine, "v", LEFT, there, &[]), 0, "a tunnel");
+    let taken = retune(&machine, LEFT, there, &[]);
+    expect(taken, -EEXIST, "the ends of another");
+    let open = retune(&machine, LEFT, NOBODY, &[]);
+    expect(open, -EINVAL, "one that leads anywhere, as another does");
+    expect(machine.remove("u"), 0, "a tunnel that goes");
+    let open = retune(&machine, LEFT, NOBODY, &[]);
+    expect(open, -EINVAL, "one to somewhere that leads anywhere");
+    expect(set(REMOTE), RIGHT.octets().to_vec(), "the other end");
+    expect(machine.remove("t"), 0, "a tunnel that goes");
+    let anew = try_tunnel(&machine, "t", LEFT, RIGHT, &[]);
+    expect(anew, 0, "the ends of one that is gone");
+}
+
+/// What comes out, and what the router between the ends sees.
+fn way() {
+    let path = Path::with_tunnel();
+    expect(path.passes(), true, "from end to end");
+    let Path { left, right, .. } = &path;
+    left.streams(right, &INNER_RIGHT.to_string(), 3 << 20);
+    right.streams(left, &INNER_LEFT.to_string(), 3 << 20);
+
+    let wire = path.watch();
+    let socket = left.on(|| UdpSocket::bind((INNER_LEFT, 0)));
+    let socket = must(socket, "a socket");
+    must(set_int(&socket, IPPROTO_IP, IP_TOS, 0x28), "IP_TOS");
+    must(socket.set_ttl(17), "IP_TTL");
+    let seen = |what: &str| {
+        must(socket.send_to(what.as_bytes(), (INNER_RIGHT, 9)), "send");
+        let ours = |bytes: &[u8]| carries(&bytes[20..], what.as_bytes());
+        let seen = packet::receive(&wire, WAIT_MS, ours);
+        let (bytes, _) = seen.unwrap_or_else(|| fail(format!("{what}: nothing passes")));
+        expect(bytes[..1].to_vec(), vec![0x45], "a header");
+        expect(checksum(&bytes[..20]), 0, "its checksum");
+        expect(bytes[9], IPIP, "its protocol");
+        expect(bytes[12..16].to_vec(), LEFT.octets().to_vec(), "its source");
+        expect(bytes[16..20].to_vec(), RIGHT.octets().to_vec(), "its end");
+        expect(bytes[21], 0x28, "the class inside");
+        expect(bytes[28], 17, "the TTL inside");
+        let dont_fragment = bytes[6] & 0x40 != 0;
+        (bytes[8], bytes[1], dont_fragment)
+    };
+    expect(seen("as inside"), (17, 0, true), "TTL, class and DF");
+    let more: [(u16, &[u8]); 2] = [(TTL, &[33]), (TOS, &[1])];
+    expect(retune(left, LEFT, RIGHT, &more), 0, "other settings");
+    expect(seen("its own TTL"), (33, 0x28, true), "TTL, class and DF");
+    let more: [(u16, &[u8]); 2] = [(PMTUDISC, &[0]), (TOS, &[0x40])];
+    expect(retune(left, LEFT, RIGHT, &more), 0, "other settings");
+    // The packet inside is not to be cut, so neither is this one.
+    expect(seen("its own class"), (17, 0x40, true), "TTL, class and DF");
+}
+
+/// Waits until `socket` is told that nobody is where it sends to.
+fn is_told(socket: &UdpSocket) {
+    eventually("an error", || match socket.send(b"there?") {
+        Ok(_) => false,
+        // The port was closed as long as there was a way.
+        Err(error) if error.kind() == ErrorKind::ConnectionRefused => false,
+        Err(error) => {
+            expect(error.raw_os_error(), Some(EHOSTUNREACH), "the error");
+            true
+        }
+    });
+}
+
+/// A way that takes less in the middle than at its ends, and one that ends.
+fn narrow() {
+    let path = Path::with_tunnel();
+    let Path {
+        left,
+        router,
+        right,
+    } = &path;
+    expect(path.passes(), true, "from end to end");
+    router.mtu("right", 1300);
+    right.mtu("up", 1300);
+    left.streams(right, &INNER_RIGHT.to_string(), 1 << 20);
+    right.streams(left, &INNER_LEFT.to_string(), 1 << 20);
+
+    // Nobody is there any more: who sends is told.
+    let socket = left.on(|| UdpSocket::bind((INNER_LEFT, 0)));
+    let socket = must(socket, "a socket");
+    must(set_int(&socket, IPPROTO_IP, IP_RECVERR, 1), "IP_RECVERR");
+    must(socket.connect((INNER_RIGHT, 9)), "connect");
+    expect(router.forget("10.0.2.0/24"), 0, "a route that goes");
+    is_told(&socket);
+}
+
+/// A tunnel whose outer packets are of another machine than the inner ones.
+fn moved() {
+    let path = Path::with_tunnel();
+    let Path { left, right, .. } = path;
+    let inside = Machine::new();
+    let there = inside.fd().to_ne_bytes();
+    let gone = left.change("t", &[(IFLA_NET_NS_FD, &there)]);
+    expect(gone, 0, "a tunnel that moves");
+    expect(left.names().contains(&"t".into()), false, "still there");
+    inside.address("t", &format!("{INNER_LEFT}/24"));
+    inside.raise("t");
+    let link = inside.link("t");
+    let from = link.attr(16, IFLA_LINK_NETNSID);
+    expect(from.is_some(), true, "where its outer packets are");
+    let passes = || inside.reaches(&right, &INNER_RIGHT.to_string(), SOON);
+    expect(passes(), true, "from another machine");
+    inside.streams(&right, &INNER_RIGHT.to_string(), 1 << 20);
+    right.streams(&inside, &INNER_LEFT.to_string(), 1 << 20);
+    // It is found there by who wants one with its ends here.
+    let again = try_tunnel(&left, "u", LEFT, RIGHT, &[]);
+    expect(again, -EEXIST, "a tunnel with the same ends");
+
+    drop(left);
+    eventually("the end of its outer side", || {
+        !inside.names().contains(&"t".into())
+    });
+}
+
+/// Tunnels that lead into themselves and into each other.
+fn rings() {
+    let machine = Machine::new();
+    machine.address("lo", "10.1.0.1/32");
+    let own = Ipv4Addr::new(10, 1, 0, 1);
+    let far = |last| Ipv4Addr::new(10, 7, 0, last);
+    for (name, last) in [("t", 1), ("a", 2), ("b", 3)] {
+        tunnel(&machine, name, own, far(last));
+    }
+    let lead = |last: u8, name: &str| {
+        let index = machine.index(name).to_ne_bytes();
+        let route = machine.try_route(
+            RTN_UNICAST,
+            &format!("10.7.0.{last}/32"),
+            "",
+            &[(RTA_OIF, &index)],
+        );
+        expect(route, 0, "a route");
+    };
+    lead(1, "t");
+    lead(2, "b");
+    lead(3, "a");
+    let socket = must(machine.on(|| UdpSocket::bind((own, 0))), "a socket");
+    for last in 1..4 {
+        // Whether the send says so is another matter.
+        let _ = socket.send_to(b"round and round", (far(last), 9));
+    }
+    eventually("a tunnel into itself", || {
+        count(&machine, "t", TX_ERRORS) > 0
+    });
+    let sent = || ["a", "b"].map(|name| count(&machine, name, TX_PACKETS));
+    let settled = || {
+        let before = sent();
+        thread::sleep(Duration::from_millis(100));
+        before == sent()
+    };
+    eventually("an end to going round", settled);
+    expect(sent().iter().sum::<u64>() < 100, true, "how often");
+    expect(
+        machine.reaches(&machine, "10.1.0.1", SOON),
+        true,
+        "all well",
+    );
+}
+
+/// What others send into a tunnel.
+fn strangers() {
+    let path = Path::with_tunnel();
+    let Path { left, right, .. } = &path;
+    let index = left.index("t");
+    let inside = left.on(|| packet::bound(SOCK_DGRAM, ETH_P_IP, index));
+    let raw = |class: i32| {
+        let raw = right.on(|| socket_of(AF_INET, SOCK_RAW, IPIP.into()));
+        let raw = must(raw, "a raw socket");
+        must(connect(&raw, SocketAddr::from((LEFT, 0))), "connect");
+        must(set_int(&raw, IPPROTO_IP, IP_TOS, class), "IP_TOS");
+        raw
+    };
+    let calm = raw(0);
+    let marked = raw(3);
+    let inner = |class: u8, data: &[u8]| {
+        let mut packet = datagram((INNER_RIGHT, 7), (INNER_LEFT, 7), data);
+        packet[1] = class;
+        packet[10..12].fill(0);
+        let sum = checksum(&packet[..20]);
+        packet[10..12].copy_from_slice(&sum.to_be_bytes());
+        packet
+    };
+    let comes = |data: &[u8], wait| {
+        let seen = packet::receive(&inside, wait, |bytes| carries(bytes, data));
+        seen.map(|(bytes, _)| bytes[1])
+    };
+
+    // A router that could not hold more marks a packet. That gets lost
+    // unless who sent what is inside can be told.
+    must(send(&calm, &inner(0x28, b"calm"), 0), "send");
+    expect(comes(b"calm", WAIT_MS), Some(0x28), "one without a mark");
+    must(send(&marked, &inner(0x2a, b"marked"), 0), "send");
+    expect(comes(b"marked", WAIT_MS), Some(0x2b), "one with a mark");
+    let errors = count(left, "t", RX_ERRORS);
+    must(send(&marked, &inner(0x28, b"lost"), 0), "send");
+    expect(comes(b"lost", QUIET_MS), None, "one that cannot be marked");
+    expect(count(left, "t", RX_ERRORS), errors + 1, "the errors");
+
+    // No packets, and pieces of some.
+    let bad = inner(0, b"bad");
+    let mut longer = bad.clone();
+    longer[2..4].copy_from_slice(&1000u16.to_be_bytes());
+    let mut v7 = bad.clone();
+    v7[0] = 0x75;
+    for bad in [&[][..], &[0x45], &bad[..19], &longer, &v7] {
+        must(send(&calm, bad, 0), "send");
+    }
+    must(send(&calm, &inner(0, b"whole"), 0), "send");
+    expect(comes(b"whole", WAIT_MS), Some(0), "a packet after those");
+
+    // Many layers. Each takes a turn behind all else that waits, or is lost
+    // if too much does.
+    let socket = must(left.on(|| UdpSocket::bind((INNER_LEFT, 7))), "a socket");
+    must(socket.set_read_timeout(Some(SOON)), "a timeout");
+    let packet = stack(&inner(0, b"deep"));
+    must(set_int(&calm, SOL_SOCKET, SO_SNDBUF, 1 << 20), "SO_SNDBUF");
+    let mut bytes = [0; 16];
+    let comes = (0..5).any(|_| {
+        must(send(&calm, &packet, 0), "send");
+        let length = socket.recv(&mut bytes);
+        length.is_ok_and(|length| &bytes[..length] == b"deep")
+    });
+    expect(comes, true, "what is innermost");
+}
+
+/// `packet` in 200 others from the right to the left.
+fn stack(packet: &[u8]) -> Vec<u8> {
+    let headers = (1..=200).rev().flat_map(|layer| {
+        let mut header = vec![0x45, 0];
+        header.extend(((20 * layer + packet.len()) as u16).to_be_bytes());
+        header.extend([0, 0, 0, 0, 64, IPIP, 0, 0]);
+        header.extend(RIGHT.octets());
+        header.extend(LEFT.octets());
+        let sum = checksum(&header);
+        header[10..12].copy_from_slice(&sum.to_be_bytes());
+        header
+    });
+    headers.chain(packet.iter().copied()).collect()
+}
+
+/// A tunnel with as many other ends as there are routes that name one.
+fn many() {
+    let path = Path::new();
+    let Path { left, right, .. } = &path;
+    tunnel(left, "t", LEFT, NOBODY);
+    left.address("t", &format!("{INNER_LEFT}/32"));
+    tunnel(right, "t", RIGHT, LEFT);
+    right.address("t", &format!("{INNER_RIGHT}/24"));
+    let mut body = rtmsg(AF_INET as u8, 32);
+    body[6] = 0;
+    body[8..12].copy_from_slice(&RTNH_F_ONLINK.to_ne_bytes());
+    let attributes: [(u16, &[u8]); 3] = [
+        (RTA_DST, &INNER_RIGHT.octets()),
+        (RTA_GATEWAY, &RIGHT.octets()),
+        (RTA_OIF, &left.index("t").to_ne_bytes()),
+    ];
+    let route = left.ask(RTM_NEWROUTE, CREATE, &body, &attributes);
+    expect(route, 0, "a route to an end");
+    expect(path.passes(), true, "from end to end");
+}
+
+/// A tunnel to all who are in a group.
+fn group() {
+    let [left, right] = [Machine::new(), Machine::new()];
+    left.join("up", &right, "up");
+    let group = Ipv4Addr::new(239, 1, 2, 3);
+    let near = Ipv4Addr::new(10, 0, 1, 2);
+    let ends = [(&left, LEFT, INNER_LEFT), (&right, near, INNER_RIGHT)];
+    let members = ends.map(|(machine, own, inner)| {
+        machine.address("up", &format!("{own}/24"));
+        let index = machine.index("up").to_ne_bytes();
+        let made = try_tunnel(machine, "t", own, group, &[(LINK, &index)]);
+        expect(made, 0, "a tunnel to a group");
+        machine.raise("t");
+        machine.address("t", &format!("{inner}/24"));
+        let member = must(machine.on(|| UdpSocket::bind((NOBODY, 0))), "a socket");
+        must(member.join_multicast_v4(&group, &own), "a member");
+        member
+    });
+    let there = left.reaches(&right, &INNER_RIGHT.to_string(), SOON);
+    expect(there, true, "to a member of the group");
+    let back = right.reaches(&left, &INNER_LEFT.to_string(), SOON);
+    expect(back, true, "back to the other");
+    drop(members);
+}
+
+fn main() {
+    at_once(&[
+        ("settings", settings),
+        ("way", way),
+        ("narrow", narrow),
+        ("moved", moved),
+        ("rings", rings),
+        ("strangers", strangers),
+        ("many", many),
+        ("group", group),
+    ]);
+}

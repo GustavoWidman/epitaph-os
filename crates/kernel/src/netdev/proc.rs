@@ -220,7 +220,7 @@ pub fn arp(net: &Net, _: &UserNs, piece: &mut Piece) {
             piece.lines,
             "{:<16} 0x{:<10x}0x{:<10x}{:<17}     {:<8} {}",
             alloc::format!("{addr}"),
-            link.interface.kind.hardware_type(),
+            link.interface.hardware_type(),
             flags,
             mac,
             "*",

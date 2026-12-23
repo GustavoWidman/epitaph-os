@@ -110,7 +110,7 @@ fn message(
     };
     let body = LinkBody {
         family: AF_BRIDGE as u8,
-        hardware: interface.kind.hardware_type(),
+        hardware: interface.hardware_type(),
         index: link.index() as i32,
         flags: link.all_flags(),
         change: 0,

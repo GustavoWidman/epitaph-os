@@ -49,28 +49,39 @@ fn may_change(link: &Link) -> Result<()> {
     link.interface.net.require(Capability::NetAdmin)
 }
 
+/// Address `end` of a tunnel in the form of a link's, or none of a TUN.
+fn tunnel_address(link: &Link, end: usize) -> String {
+    let What::Tunnel(tunnel) = link.interface.what() else {
+        return "\n".into();
+    };
+    let bytes: Vec<String> = (tunnel.addresses()[end].iter())
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{}\n", bytes.join(":"))
+}
+
 /// What there is of every interface.
 const OWN: &[File<Link>] = &[
     File::text("addr_assign_type", |link| {
         Ok(format!("{}\n", link.interface.mac_origin()))
     }),
     File::text("addr_len", |link| {
-        let len = if link.interface.kind == Kind::Bare {
-            0
-        } else {
-            6
+        let len = match link.interface.what() {
+            _ if link.interface.kind != Kind::Bare => 6,
+            What::Tunnel(_) => 4,
+            _ => 0,
         };
         Ok(format!("{len}\n"))
     }),
     File::text("address", |link| {
         Ok(match link.interface.kind {
-            Kind::Bare => "\n".into(),
+            Kind::Bare => tunnel_address(link, 0),
             _ => format!("{}\n", link.interface.mac),
         })
     }),
     File::text("broadcast", |link| {
         Ok(match link.interface.kind {
-            Kind::Bare => "\n".into(),
+            Kind::Bare => tunnel_address(link, 1),
             Kind::Loopback => format!("{}\n", Mac::ZERO),
             Kind::Ethernet => format!("{}\n", Mac::BROADCAST),
         })
@@ -168,7 +179,7 @@ const OWN: &[File<Link>] = &[
         },
     ),
     File::text("type", |link| {
-        Ok(format!("{}\n", link.interface.kind.hardware_type()))
+        Ok(format!("{}\n", link.interface.hardware_type()))
     }),
     File::setting(
         "uevent",
