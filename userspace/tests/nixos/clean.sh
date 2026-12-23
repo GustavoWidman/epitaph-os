@@ -101,6 +101,12 @@ mkdir -p $units/cleaned.service.d
 printf '[Service]\nTimeoutCleanSec=1us\nRestart=no\n' > $units/cleaned.service.d/time.conf
 systemctl daemon-reload
 systemctl clean --what=state cleaned.service || true
+# It waits for the end of the removal, not for that of the process that was
+# removing and is killed for taking too long. The unit is down after that.
+for _ in $(seq 100); do
+    [ "$(show ActiveState cleaned.service)" = deactivating ] || break
+    sleep 0.1
+done
 same "one that takes too long" "$(show CleanResult cleaned.service)" timeout
 same "the state after that" "$(show ActiveState cleaned.service)" failed
 same "the result after that" "$(show Result cleaned.service)" signal
