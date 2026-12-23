@@ -27,6 +27,7 @@ mod bitmap;
 mod commit;
 mod dir;
 mod extent;
+mod in_place;
 mod inode;
 mod ops;
 mod search;
@@ -247,6 +248,12 @@ impl State {
 }
 
 impl<S: BlockSource> Filesystem<S> {
+    /// Whether changes can reach the disk: it was opened to write, and no
+    /// commit has failed since.
+    pub fn takes_changes(&self) -> bool {
+        self.state.as_ref().is_some_and(|state| !state.failed)
+    }
+
     pub(crate) fn state(&mut self) -> Result<&mut State, Error> {
         let state = self.state.as_mut().ok_or(Error::Invalid)?;
         if state.failed {

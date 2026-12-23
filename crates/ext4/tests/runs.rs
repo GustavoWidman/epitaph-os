@@ -288,7 +288,9 @@ fn an_inode_knows_its_first_extents() {
         let mut known = 0;
         for block in 0..60 {
             let (mapping, unwritten) = rig.fs.allocation(&inode, block).unwrap();
-            let Some(run) = inode.extent_at(block) else {
+            let holds = |run: &Run| (run.logical..run.logical + run.len).contains(&block);
+            let all = inode.extents(&rig.fs.data_blocks());
+            let Some(run) = all.and_then(|mut all| all.find(holds)) else {
                 assert!(mapping.physical.is_none() || extents >= 4, "{block}");
                 continue;
             };

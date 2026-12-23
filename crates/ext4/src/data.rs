@@ -1,6 +1,7 @@
 //! File data: extent trees, block maps, inline data and symlink targets.
 
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use crate::crc::crc32c;
 use crate::inode::{Inode, BLOCK_LEN};
@@ -63,20 +64,29 @@ enum Step {
 }
 
 impl Inode {
-    /// The extent that holds logical block `block`, if the inode itself has
-    /// it, which takes no look at the filesystem. `None` says nothing of the
-    /// block: it may be in a hole, or its extent in a block of the tree or
-    /// not in order. Whether the disk has the blocks is not checked.
-    pub fn extent_at(&self, block: u64) -> Option<Run> {
+    /// The extents of the file, in order, if the inode itself has all of them,
+    /// which takes no look at the filesystem. `None` if they are in blocks of
+    /// the tree, or damaged: out of order, or not `within` the blocks that
+    /// files have their data in, [`Filesystem::data_blocks`].
+    pub fn extents(&self, within: &Range<u64>) -> Option<impl Iterator<Item = Run> + Clone + '_> {
         let root = &self.block;
         let is_leaf = self.has_extents() && !self.is_inline() && le16(root, 6) == 0;
         if !is_leaf || le16(root, 0) != EXTENT_MAGIC {
             return None;
         }
         let (entries, _) = root[EXTENT_LEN..].as_chunks::<EXTENT_LEN>();
-        let runs = entries.iter().take(le16(root, 2).into());
-        runs.map(|entry| extent(entry))
-            .find(|run| (run.logical..run.logical + run.len).contains(&block))
+        let count = usize::from(le16(root, 2));
+        let runs = entries.get(..count)?.iter().map(|entry| extent(entry));
+        let mut last = 0;
+        let are_sound = runs.clone().all(|run| {
+            let follows = run.len != 0 && run.logical >= last;
+            last = run.logical + run.len;
+            follows
+                && last <= LOGICAL_LIMIT
+                && run.physical >= within.start
+                && run.physical + run.len <= within.end
+        });
+        are_sound.then_some(runs)
     }
 
     /// A symlink whose target fills `i_block`: no blocks besides an
@@ -260,6 +270,11 @@ impl<S: BlockSource> Filesystem<S> {
             FileType::Regular | FileType::Directory | FileType::Symlink
         ) && !inode.is_inline()
             && !inode.is_fast_symlink(u64::from(self.sb.block_size))
+    }
+
+    /// The blocks of the filesystem that files may have their data in.
+    pub fn data_blocks(&self) -> Range<u64> {
+        u64::from(self.sb.first_data_block) + 1..self.sb.blocks_count
     }
 
     /// A data block number: inside the filesystem and past its first
@@ -489,5 +504,77 @@ fn hole(block: u64, next: u64, end: u64) -> Mapping {
     Mapping {
         physical: None,
         len: stop.saturating_sub(block).max(1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inode::{Time, EXTENTS_FL};
+    use crate::{set16, set32};
+
+    /// An inode with the extents `(logical, physical, len)`.
+    fn inode(extents: &[(u32, u32, u16)]) -> Inode {
+        let mut block = [0; BLOCK_LEN];
+        set16(&mut block, 0, EXTENT_MAGIC);
+        set16(&mut block, 2, extents.len() as u16);
+        for (at, &(logical, physical, len)) in (1..).zip(extents) {
+            let entry = &mut block[at * EXTENT_LEN..];
+            set32(entry, 0, logical);
+            set16(entry, 4, len);
+            set32(entry, 8, physical);
+        }
+        let time = Time { sec: 0, nsec: 0 };
+        Inode {
+            ino: 12,
+            mode: 0o100_644,
+            uid: 0,
+            gid: 0,
+            size: 0,
+            links: 1,
+            blocks: 0,
+            atime: time,
+            mtime: time,
+            ctime: time,
+            crtime: None,
+            flags: EXTENTS_FL,
+            generation: 0,
+            rdev: (0, 0),
+            file_type: FileType::Regular,
+            block,
+            file_acl: 0,
+            ibody: Vec::new(),
+            csum_seed: 0,
+            dtime: 0,
+            extra_isize: 0,
+        }
+    }
+
+    #[test]
+    fn a_damaged_map_is_not_followed() {
+        let count = |inode: Inode| inode.extents(&(100..200)).map(Iterator::count);
+        let sound = [(0, 100, 10), (10, 150, 10), (30, 190, 10)];
+        assert_eq!(count(inode(&[])), Some(0));
+        assert_eq!(count(inode(&sound)), Some(3));
+        for damaged in [
+            // Empty, out of order, over each other.
+            [(0, 100, 0), sound[1], sound[2]],
+            [sound[1], sound[0], sound[2]],
+            [(0, 100, 11), sound[1], sound[2]],
+            // Before and after the blocks that files have.
+            [(0, 99, 10), sound[1], sound[2]],
+            [sound[0], sound[1], (30, 191, 10)],
+            // Past the last block of a file.
+            [sound[0], sound[1], (u32::MAX, 190, 2)],
+        ] {
+            assert_eq!(count(inode(&damaged)), None, "{damaged:?}");
+        }
+        // More than there is room for, and a tree of blocks.
+        let mut inode = inode(&sound);
+        set16(&mut inode.block, 2, 5);
+        assert_eq!(count(inode.clone()), None);
+        set16(&mut inode.block, 2, 3);
+        set16(&mut inode.block, 6, 1);
+        assert_eq!(count(inode), None);
     }
 }
