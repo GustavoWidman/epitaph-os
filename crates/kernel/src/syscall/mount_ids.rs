@@ -178,7 +178,9 @@ fn administers(ns: &MountNs) -> bool {
     process::cred().capable_in(ns.owner(), Capability::SysAdmin)
 }
 
-fn unique(id: u64) -> u64 {
+/// The id that no other mount ever has, of the mount that others may know by
+/// `id`.
+pub(super) fn unique(id: u64) -> u64 {
     id + UNIQUE
 }
 

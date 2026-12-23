@@ -3,6 +3,7 @@
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;
 
+use cases::handles::Handle;
 use cases::identity::{become_user, expect};
 use cases::idmapped_mounts::{mount_with, owners};
 use cases::namespaces::{inside, mount, mount_at, must, umount, unshare};
@@ -79,6 +80,22 @@ fn roots() {
     };
     expect(told(HERE), true, "the root of a mount");
     expect(told(&path("made")), false, "a directory in it");
+}
+
+/// `name_to_handle_at` tells the id of the mount that `statx` does.
+fn beside_a_handle() {
+    const AT_HANDLE_MNT_ID_UNIQUE: u64 = 1;
+    let (name, mut handle, mut told) = (path("made"), Handle::with_room(128), 0u64);
+    let place = text(&name);
+    let args = [
+        CWD,
+        at(&place),
+        (&raw mut handle) as u64,
+        (&raw mut told) as u64,
+        AT_HANDLE_MNT_ID_UNIQUE,
+    ];
+    must(call(Sys::name_to_handle_at, args), "name_to_handle_at");
+    expect(told, id(&name), "the id beside a handle");
 }
 
 fn request(id: u64, param: u64, ns: u64) -> [u64; 4] {
@@ -368,6 +385,7 @@ fn main() {
             must(fs::create_dir(path(name)), "mkdir");
         }
         roots();
+        beside_a_handle();
         described();
         options();
         mapped();

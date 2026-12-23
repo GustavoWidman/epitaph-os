@@ -5,7 +5,7 @@ use abi::{AtFlags, Errno, FileHandle, OpenFlags, Personality};
 use cred::Capability;
 use vfs::{Handle, Path};
 
-use super::{read_path, with_caller, Result};
+use super::{mount_ids, read_path, with_caller, Result};
 use crate::{fs::vfs, pidfd::PidFd, process, uaccess};
 
 /// `MAX_HANDLE_SZ`.
@@ -108,7 +108,7 @@ pub fn name_to_handle_at(
 
 fn write_mount_id(address: u64, id: u64, unique: bool) -> Result<()> {
     match unique {
-        true => uaccess::write(address, &id),
+        true => uaccess::write(address, &mount_ids::unique(id)),
         false => uaccess::write(address, &(id as i32)),
     }
 }
