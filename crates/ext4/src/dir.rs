@@ -151,6 +151,26 @@ pub(crate) struct Level {
     pub(crate) block: u64,
     pub(crate) at: usize,
     pub(crate) count: usize,
+    /// The hash and the child of the entry after it, if there is one.
+    next: Option<(u32, u64)>,
+}
+
+impl Level {
+    /// The level of the entry `at` of `count`, which begin at `entries` of
+    /// `bytes`, the index block at directory block `block`.
+    pub(crate) fn new(block: u64, bytes: &[u8], entries: usize, at: usize, count: usize) -> Self {
+        let next = at + 1;
+        let next = (next < count).then(|| {
+            let hash = dx_hash_at(bytes, entries, next);
+            (hash, dx_child(bytes, entries, next))
+        });
+        Self {
+            block,
+            at,
+            count,
+            next,
+        }
+    }
 }
 
 impl<S: BlockSource> Filesystem<S> {
@@ -484,21 +504,13 @@ impl<S: BlockSource> Filesystem<S> {
 
         let mut path = [Level::default(); MAX_LEVELS];
         let at = dx_search(&root, ROOT_ENTRIES_AT, count, hash);
-        path[0] = Level {
-            block: 0,
-            at,
-            count,
-        };
+        path[0] = Level::new(0, &root, ROOT_ENTRIES_AT, at, count);
         let mut leaf = dx_child(&root, ROOT_ENTRIES_AT, at);
         drop(root);
         for level in &mut path[1..=levels] {
             let (node, count) = self.dx_node(dir, leaf)?;
             let at = dx_search(&node, NODE_ENTRIES_AT, count, hash);
-            *level = Level {
-                block: leaf,
-                at,
-                count,
-            };
+            *level = Level::new(leaf, &node, NODE_ENTRIES_AT, at, count);
             leaf = dx_child(&node, NODE_ENTRIES_AT, at);
         }
 
@@ -538,35 +550,26 @@ impl<S: BlockSource> Filesystem<S> {
         path: &mut [Level],
         hash: u32,
     ) -> Result<Option<u64>, Error> {
-        let Some(level) = path.iter().rposition(|level| level.at + 1 < level.count) else {
+        let mut levels = path.iter().enumerate().rev();
+        let next = levels.find_map(|(level, held)| Some((level, held.next?)));
+        let Some((level, (next_hash, mut child))) = next else {
             return Ok(None);
-        };
-        let at = path[level].at + 1;
-        let (next_hash, mut child) = if level == 0 {
-            let root = self.dir_block(dir, 0)?;
-            self.dx_root(dir, &root)?;
-            (
-                dx_hash_at(&root, ROOT_ENTRIES_AT, at),
-                dx_child(&root, ROOT_ENTRIES_AT, at),
-            )
-        } else {
-            let (node, _) = self.dx_node(dir, path[level].block)?;
-            (
-                dx_hash_at(&node, NODE_ENTRIES_AT, at),
-                dx_child(&node, NODE_ENTRIES_AT, at),
-            )
         };
         if next_hash & !1 != hash {
             return Ok(None);
         }
-        path[level].at = at;
+        let Level { block, at, .. } = path[level];
+        path[level] = if level == 0 {
+            let root = self.dir_block(dir, 0)?;
+            let (_, _, count) = self.dx_root(dir, &root)?;
+            Level::new(0, &root, ROOT_ENTRIES_AT, at + 1, count)
+        } else {
+            let (node, count) = self.dx_node(dir, block)?;
+            Level::new(block, &node, NODE_ENTRIES_AT, at + 1, count)
+        };
         for deeper in &mut path[level + 1..] {
             let (node, count) = self.dx_node(dir, child)?;
-            *deeper = Level {
-                block: child,
-                at: 0,
-                count,
-            };
+            *deeper = Level::new(child, &node, NODE_ENTRIES_AT, 0, count);
             child = dx_child(&node, NODE_ENTRIES_AT, 0);
         }
         Ok(Some(child))

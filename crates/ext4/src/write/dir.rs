@@ -648,20 +648,12 @@ impl<S: BlockSource> Filesystem<S> {
         let hash = self.hash(kind, name);
         let mut path = Vec::with_capacity(root.levels + 1);
         let at = dx_search(&root.block, ROOT_ENTRIES_AT, count, hash);
-        path.push(Level {
-            block: 0,
-            at,
-            count,
-        });
+        path.push(Level::new(0, &root.block, ROOT_ENTRIES_AT, at, count));
         let mut child = dx_child(&root.block, ROOT_ENTRIES_AT, at);
         for _ in 0..root.levels {
             let (node, count) = self.dx_node(dir, child)?;
             let at = dx_search(&node, NODE_ENTRIES_AT, count, hash);
-            path.push(Level {
-                block: child,
-                at,
-                count,
-            });
+            path.push(Level::new(child, &node, NODE_ENTRIES_AT, at, count));
             child = dx_child(&node, NODE_ENTRIES_AT, at);
         }
         Ok(Way {
