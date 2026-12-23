@@ -82,6 +82,10 @@ pub enum Place<'a> {
     Disk(u32, &'a [[u8; 4]]),
 }
 
+/// Blocks of a file, and the first block and the number of blocks of the
+/// extent that has them, unless they are a hole.
+type Piece = (usize, Option<(usize, usize)>);
+
 /// How one write changes what a file has.
 struct Write {
     offset: usize,
@@ -232,7 +236,18 @@ impl<D: Device> Volume<D> {
     /// The extent that has the block `index` of a file, if one does, with
     /// its key and where the block is in it.
     fn extent(&self, id: u64, index: usize) -> Result<Option<(Key, Extent<'_>, usize)>> {
-        let Some((key, v)) = self.tree.floor(Key(id, EXTENT, index as u64))? else {
+        let found = self.tree.floor(Key(id, EXTENT, index as u64))?;
+        self.covering(id, index, found)
+    }
+
+    /// The same for who has `found` the last item up to that block.
+    fn covering<'a>(
+        &self,
+        id: u64,
+        index: usize,
+        found: Option<(Key, &'a [u8])>,
+    ) -> Result<Option<(Key, Extent<'a>, usize)>> {
+        let Some((key, v)) = found else {
             return Ok(None);
         };
         if key.0 != id || key.1 != EXTENT {
@@ -254,10 +269,13 @@ impl<D: Device> Volume<D> {
 
     /// Where the block `index` of a file or symbolic link is.
     pub fn place(&self, id: u64, index: usize) -> Result<Place<'_>> {
-        if let Some(data) = self.tree.get(Key(id, INLINE, 0))? {
+        // An item with the content comes before the extents, which a file
+        // with one does not have.
+        let found = self.tree.floor(Key(id, EXTENT, index as u64))?;
+        if let Some((Key(_, INLINE, _), data)) = found.filter(|(key, _)| key.0 == id) {
             return Ok(Place::Inline(data));
         }
-        let Some((_, e, pos)) = self.extent(id, index)? else {
+        let Some((_, e, pos)) = self.covering(id, index, found)? else {
             let next = self.next_extent(id, index, usize::MAX)?;
             return Ok(Place::Hole(next - index));
         };
@@ -341,13 +359,13 @@ impl<D: Device> Volume<D> {
     /// taken before spares others that wait. A full volume may need one
     /// although this says no.
     ///
-    /// It looks at the extents only if there is data since the last checkpoint
-    /// that did not go through the log.
+    /// Fails with [`Error::Absent`] if [`store`](Self::store) would need leaves
+    /// that are not in memory.
     pub fn needs_checkpoint(&self, id: u64, offset: usize, len: usize) -> Result<bool> {
-        if self.last_direct <= self.checkpoint_generation {
-            return Ok(false);
-        }
         let end = offset.saturating_add(len);
+        let (start, last) = (offset / BLOCK, end.div_ceil(BLOCK));
+        self.tree
+            .need(Key(id, EXTENT, start as u64), Key(id, EXTENT, last as u64))?;
         let write = Write {
             offset,
             end,
@@ -355,7 +373,7 @@ impl<D: Device> Volume<D> {
             logged: len < DIRECT,
             stay: false,
         };
-        self.is_unsettled(id, offset / BLOCK, end.div_ceil(BLOCK), &write)
+        self.is_unsettled(id, start, last, &write)
     }
 
     fn settle(&mut self, id: u64, start: usize, end: usize, write: &Write) -> Result<()> {
@@ -367,8 +385,12 @@ impl<D: Device> Volume<D> {
 
     /// Replay checks the data of a direct write that is in the log, so
     /// nothing may change in its place before a checkpoint has it. Whether
-    /// `write` would do that in the blocks `start..end`.
+    /// `write` would do that in the blocks `start..end`. It looks at the
+    /// extents only if there was a direct write since the last checkpoint.
     fn is_unsettled(&self, id: u64, start: usize, end: usize, write: &Write) -> Result<bool> {
+        if self.last_direct <= self.checkpoint_generation {
+            return Ok(false);
+        }
         let mut index = start;
         while index < end {
             let Some((key, e, pos)) = self.extent(id, index)? else {
@@ -388,20 +410,23 @@ impl<D: Device> Volume<D> {
         Ok(false)
     }
 
-    /// Blocks of a file in `start..end` that no extent has.
-    fn holes(&self, id: u64, start: usize, end: usize) -> Result<usize> {
+    /// The blocks `start..end` of a file in pieces: how many blocks each has,
+    /// and where the extent that has them starts and how many it has in all.
+    fn pieces(&self, id: u64, start: usize, end: usize) -> Result<Vec<Piece>> {
+        let mut pieces = Vec::new();
         let mut index = start;
-        let mut holes = 0;
         while index < end {
-            if let Some((_, e, pos)) = self.extent(id, index)? {
-                index += e.count() - pos;
-            } else {
-                let next = self.next_extent(id, index, end)?;
-                holes += next - index;
-                index = next;
-            }
+            let (count, extent) = match self.extent(id, index)? {
+                Some((key, e, pos)) => (
+                    (e.count() - pos).min(end - index),
+                    Some((key.2 as usize, e.count())),
+                ),
+                None => (self.next_extent(id, index, end)? - index, None),
+            };
+            pieces.push((count, extent));
+            index += count;
         }
-        Ok(holes)
+        Ok(pieces)
     }
 
     /// Writes to a file. A write past its end leaves a hole.
@@ -514,9 +539,13 @@ impl<D: Device> Volume<D> {
         };
         self.settle(id, start, last, &write)?;
         let first = if head { 0 } else { start };
+        // A checkpoint on the way leaves the extents as they are.
+        let pieces = self.pieces(id, start, last)?;
+        let holes = pieces.iter().filter(|(_, extent)| extent.is_none());
+        let holes = holes.map(|(count, _)| count).sum::<usize>();
         let blocks = match is_promised {
             // Those that the file has may get others.
-            true => last - start - self.holes(id, start, last)?,
+            true => last - start - holes,
             false => last - start + usize::from(head),
         };
         let found = match is_promised && blocks == 0 {
@@ -530,7 +559,6 @@ impl<D: Device> Volume<D> {
                 if is_promised {
                     self.reserve_promised(id, first, last)?;
                 } else {
-                    let holes = self.holes(id, start, last)?;
                     self.reserve(Needs::data(id, start, last, holes))?;
                 }
             }
@@ -571,26 +599,15 @@ impl<D: Device> Volume<D> {
             false => (last - start) * BLOCK,
         };
         let mut index = start;
-        while index < last {
+        for (count, extent) in pieces {
             let at = index - start;
             let part = |count: usize| &blocks[at..at + count];
             let len = |count: usize| (used - at * BLOCK).min(count * BLOCK);
-            let Some((key, e, pos)) = self.extent(id, index)? else {
-                let count = self.next_extent(id, index, last)? - index;
-                self.allocate(
-                    id,
-                    index,
-                    part(count),
-                    len(count),
-                    write.logged,
-                    &mut changes,
-                )?;
-                index += count;
-                continue;
-            };
-            let count = (last - index).min(e.count() - pos);
-            if write.replaces(key.2 as usize, e.count()) {
+            let gives_way = extent.is_some_and(|(first, count)| write.replaces(first, count));
+            if gives_way {
                 self.unmap(id, index, index + count, &mut changes)?;
+            }
+            if gives_way || extent.is_none() {
                 self.allocate(
                     id,
                     index,
@@ -981,17 +998,22 @@ impl<D: Device> Volume<D> {
                 }
                 PAGE => {
                     let data = data.ok_or(Error::Corrupt)?;
-                    let (key, e, pos) =
-                        self.extent(key.0, key.2 as usize)?.ok_or(Error::Corrupt)?;
+                    let (first, v) = self.tree.edit(Key(key.0, EXTENT, key.2))?;
+                    if first.0 != key.0 || first.1 != EXTENT {
+                        return Err(Error::Corrupt);
+                    }
+                    let e = Extent::parse(v)?;
+                    self.space.validate(e.block, e.count() as u32)?;
+                    let pos = (key.2 - first.2) as usize;
                     let count = data.blocks.len();
-                    if count == 0 || data.len != count * BLOCK || pos + count > e.count() {
+                    let is_whole = count != 0 && data.len == count * BLOCK;
+                    if !is_whole || pos >= e.count() || count > e.count() - pos {
                         return Err(Error::Corrupt);
                     }
                     let block = e.block + pos as u32;
-                    let v = self.tree.edit(key)?;
-                    for (i, block) in data.blocks.iter().enumerate() {
-                        let at = EXTENT_HEADER + 4 * (pos + i);
-                        v[at..at + 4].copy_from_slice(&crc(block.bytes()).to_le_bytes());
+                    let sums = &mut v[EXTENT_HEADER + 4 * pos..];
+                    for (sum, block) in sums.as_chunks_mut::<4>().0.iter_mut().zip(&data.blocks) {
+                        *sum = crc(block.bytes()).to_le_bytes();
                     }
                     self.keep_blocks(block, data.blocks, self.next_generation()?);
                     continue;
