@@ -1,12 +1,10 @@
 //! The log, `systemctl` and `tmpfiles.d`.
 
-mod common;
-
 use std::rc::Rc;
 use unit::notify::{self, Processes};
 
-use common::world::World;
-use common::{host, Tree};
+use crate::common::world::World;
+use crate::common::{host, Tree};
 use unit::config::exec::{LogRate, LIMITS};
 use unit::config::{EmergencyAction, JobMode};
 use unit::journal::{

@@ -1,8 +1,6 @@
 //! JSON encoding/decoding and the `io.systemd.ManagedOOM` Varlink interface.
 
-mod common;
-
-use common::world::World;
+use crate::common::world::World;
 use dbus::{Message, Value as BusValue};
 use unit::bus::{Caller, Dispatch as BusDispatch};
 use unit::dynamic::DynamicUsers;

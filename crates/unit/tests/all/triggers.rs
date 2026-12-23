@@ -1,9 +1,7 @@
 //! Units that start others, sockets, timers and paths, and mounts.
 
-mod common;
-
-use common::world::World;
-use common::Tree;
+use crate::common::world::World;
+use crate::common::Tree;
 use unit::config::{JobMode, Load};
 use unit::manager::{Event, JobResult, Request};
 use unit::value::{Exit, SEC};
@@ -669,7 +667,7 @@ fn fixed_delay_follows_the_machine_and_unit_across_restarts() {
     world.pass(3.);
     assert_eq!(delay(&mut world, "a.timer"), first);
     assert_ne!(delay(&mut world, "b.timer"), first);
-    let mut host = common::host();
+    let mut host = crate::common::host();
     host.machine_id = "0123456789abcdef0123456789abcdef".into();
     let loader =
         unit::load::Loader::new(world.tree.clone(), host, vec!["/etc/systemd/system".into()]);

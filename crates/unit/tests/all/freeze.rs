@@ -1,9 +1,7 @@
 //! `FreezeUnit` and `ThawUnit` stop and resume the processes of a unit, and
 //! of all the units in a slice.
 
-mod common;
-
-use common::world::World;
+use crate::common::world::World;
 use unit::config::JobMode;
 use unit::manager::{Action, Event, JobResult, Refusal, Request};
 use unit::name::Name;

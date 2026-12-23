@@ -1,9 +1,7 @@
 //! The state machine of each service type, with failures and timeouts at
 //! every step.
 
-mod common;
-
-use common::world::World;
+use crate::common::world::World;
 use unit::config::JobMode;
 use unit::manager::{Event, JobResult, Notification, Request};
 use unit::name::Name;

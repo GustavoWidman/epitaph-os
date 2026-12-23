@@ -1,6 +1,7 @@
 //! Every unit file of a NixOS configuration, read from the directory that
 //! `NIXOS_UNITS` names.
 
+#[path = "all/common/mod.rs"]
 mod common;
 
 use std::collections::BTreeSet;

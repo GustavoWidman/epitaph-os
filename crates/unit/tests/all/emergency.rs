@@ -1,9 +1,7 @@
 //! A boot that something it requires stops. The targets relate as those of
 //! systemd 258 do, and what is left of the boot is what systemd leaves.
 
-mod common;
-
-use common::{world::World, Tree};
+use crate::common::{world::World, Tree};
 use unit::defaults::Barriers;
 use unit::generate::{fstab, Generated};
 use unit::value::Exit;

@@ -1,11 +1,9 @@
 //! Swap units, from their fstab and fragments to the kernel's table.
 
-mod common;
-
 use std::collections::BTreeMap;
 
-use common::world::World;
-use common::Tree;
+use crate::common::world::World;
+use crate::common::Tree;
 use unit::config::{Body, Dep, Load};
 use unit::generate::{fstab, Generated};
 use unit::manager::{Device, Event, JobResult};

@@ -1,10 +1,8 @@
 //! The bus driver and its clients, with the manager running in memory.
 
-mod common;
-
 use std::collections::VecDeque;
 
-use common::world::World;
+use crate::common::world::World;
 use dbus::auth::Status;
 use dbus::Value::{String as Str, U32};
 use dbus::{field, Kind, Limits, Message, Value};

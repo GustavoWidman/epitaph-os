@@ -1,11 +1,9 @@
 //! `DevicePolicy=` and `DeviceAllow=`: unit-file parsing, sandbox interactions,
 //! `/proc/devices` resolution, and exact eBPF program generation.
 
-mod common;
-
+use crate::common::world::World;
+use crate::common::Tree;
 use bpf::device::{Instruction, Program, Request};
-use common::world::World;
-use common::Tree;
 use unit::config::resources::{DeviceAccess, DevicePolicy, DeviceRule, DeviceTarget};
 use unit::config::{Load, NoticeKind, Unit};
 use unit::devices::{

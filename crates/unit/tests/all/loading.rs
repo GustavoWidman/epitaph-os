@@ -1,12 +1,10 @@
 //! Finding a unit's files and reading its settings.
 
-mod common;
-
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 
-use common::Tree;
+use crate::common::Tree;
 use unit::config::exec::{Credential, DirectoryKind, Privileges, Stream, ALL_CAPABILITIES};
 use unit::config::service::{KillMode, NotifyAccess, Type};
 use unit::config::socket::{Address, Listen};
@@ -1495,7 +1493,7 @@ fn the_environment_names_more_directories() {
 
     let tree = Tree::units(&[("a.service", "[Service]\nExecStart=/bin/usual\n")]);
     tree.file("/a/a.service", "[Service]\nExecStart=/bin/extra\n");
-    let loader = Loader::new(tree, common::host(), with);
+    let loader = Loader::new(tree, crate::common::host(), with);
     let unit = loader.load(&Name::new("a.service"));
     assert_eq!(service(&unit).start[0].program, "/bin/extra");
 }
@@ -1515,7 +1513,7 @@ fn units_without_programs_cost_no_lookup() {
         looks: Rc::clone(&looks),
     };
     let paths = SEARCH_PATH.map(str::to_string).to_vec();
-    let loader = Loader::new(files, common::host(), paths);
+    let loader = Loader::new(files, crate::common::host(), paths);
     for name in ["a.service", "b.service", "c.service", "missing.service"] {
         loader.load(&Name::new(name));
     }

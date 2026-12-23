@@ -1,15 +1,13 @@
 //! `SocketBindAllow=`, `SocketBindDeny=` and `RestrictNetworkInterfaces=`:
 //! what unit files say, and what the programs made of it let sockets do.
 
-mod common;
-
 use std::io;
 use std::net::SocketAddr;
 
+use crate::common::Tree;
 use bpf::device::Instruction;
 use bpf::skb;
 use bpf::socket::{Address, Context, Fields, Kind, Program};
-use common::Tree;
 use unit::config::networks::{is_interface, BindRule, AF_INET, AF_INET6, IPPROTO_TCP, IPPROTO_UDP};
 use unit::config::Unit;
 use unit::networks::{bind_program, interface_program, replace_programs};
