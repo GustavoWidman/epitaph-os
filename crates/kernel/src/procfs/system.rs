@@ -323,6 +323,9 @@ static PERF_PARANOID: AtomicI32 = AtomicI32::new(2);
 const COMPAT_MIN: u32 = if cfg!(target_arch = "aarch64") { 11 } else { 8 };
 static COMPAT_BITS: AtomicU32 = AtomicU32::new(COMPAT_MIN);
 
+/// The longest time that Linux takes, whose milliseconds are an `int`.
+const SECONDS: i32 = i32::MAX / 1000;
+
 /// The entry of a number among the settings of a network namespace, within a
 /// range.
 macro_rules! net_number {
@@ -561,6 +564,18 @@ static SYS_NET_IPV4: Table = Table {
         (
             "tcp_abort_on_overflow",
             net_number!(tcp_abort_on_overflow, (0..=255)),
+        ),
+        (
+            "tcp_keepalive_intvl",
+            net_number!(tcp_keepalive_intvl, (0..=SECONDS)),
+        ),
+        (
+            "tcp_keepalive_probes",
+            net_number!(tcp_keepalive_probes, (0..=255)),
+        ),
+        (
+            "tcp_keepalive_time",
+            net_number!(tcp_keepalive_time, (0..=SECONDS)),
         ),
         (
             "tcp_max_orphans",
