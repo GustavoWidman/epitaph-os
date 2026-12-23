@@ -369,6 +369,7 @@ pub(super) fn ram_device_with(
         stats: Default::default(),
         sequence: 0,
         users: Default::default(),
+        ahead: Default::default(),
         wwid: None,
         namespace: None,
     };

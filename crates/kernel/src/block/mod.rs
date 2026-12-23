@@ -207,8 +207,6 @@ pub struct Media {
     physical: AtomicU32,
     read_only: AtomicBool,
     sequence: AtomicU64,
-    /// Pages prefetched on a cache miss.
-    ahead: AtomicU64,
     /// The smallest range that what is under the disk gives back, 0 if none.
     discard_granularity: AtomicU32,
 }
@@ -221,7 +219,6 @@ impl Media {
             physical: AtomicU32::new(0),
             read_only: AtomicBool::new(false),
             sequence: AtomicU64::new(0),
-            ahead: AtomicU64::new(cache::READAHEAD),
             discard_granularity: AtomicU32::new(0),
         }
     }
@@ -338,23 +335,29 @@ impl Disk {
         self.discard_granularity() != 0
     }
 
-    /// The read-ahead window, in pages.
+    /// The most pages that a read-ahead of the disk or of a file on it
+    /// takes. Reads that begin after a change go by it.
     pub fn read_ahead(&self) -> u64 {
-        self.media()
-            .map_or(cache::READAHEAD, |m| m.ahead.load(Ordering::Relaxed))
+        self.ahead.0.load(Ordering::Relaxed)
     }
 
-    /// Changes the window shared by the disk queue and its backing device.
-    pub fn set_read_ahead(&self, pages: u64) -> Result<(), Errno> {
-        let media = self.media().ok_or(Errno::EOPNOTSUPP)?;
-        media.ahead.store(pages, Ordering::Relaxed);
-        Ok(())
+    pub fn set_read_ahead(&self, pages: u64) {
+        self.ahead.0.store(pages, Ordering::Relaxed);
     }
 
     /// Which medium is in the drive.
     pub fn diskseq(&self) -> u64 {
         self.media()
             .map_or(self.sequence, |m| m.sequence.load(Ordering::Acquire))
+    }
+}
+
+/// The pages of [`Disk::read_ahead`].
+pub struct Window(AtomicU64);
+
+impl Default for Window {
+    fn default() -> Self {
+        Self(AtomicU64::new(vfs::ahead::MOST))
     }
 }
 
@@ -379,6 +382,7 @@ pub struct Disk {
     pub sequence: u64,
     /// Opens of the disk and its partitions, also held over a rescan.
     pub users: Mutex<file::Users>,
+    pub ahead: Window,
     /// A name that no other disk in the world has, if it says one.
     pub wwid: Option<String>,
     /// The number its controller has for it, if that has several disks by

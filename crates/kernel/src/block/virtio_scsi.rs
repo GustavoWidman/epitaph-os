@@ -506,6 +506,7 @@ impl Host {
             stats: Default::default(),
             sequence: 0,
             users: Default::default(),
+            ahead: Default::default(),
             wwid: None,
             namespace: None,
         };

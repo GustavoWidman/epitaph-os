@@ -734,7 +734,8 @@ impl Node {
         }
         let len = (len as u64).min(size - offset) as usize;
         let (first, last) = (offset / PAGE, (offset + len as u64 - 1) / PAGE);
-        let (wanted, ahead) = self.reads.lock().plan(first, last);
+        let most = self.shared.device.disk.read_ahead();
+        let (wanted, ahead) = self.reads.lock().plan(first, last, most);
         if let Some(ahead) = ahead {
             // A page read ahead that fails fails its own reader later.
             let _ = self.load(ahead);
