@@ -55,46 +55,99 @@ pub mod table_flag {
     pub const ALL: u32 = 7;
 }
 
-/// Things by their places, which stay the same while they are there.
-#[derive(Clone)]
-pub struct Places<T>(Vec<Option<Arc<T>>>);
+/// What has a handle, which grows from one to the next that is made.
+pub trait Handle {
+    fn handle(&self) -> u64;
+}
 
-impl<T> Default for Places<T> {
-    fn default() -> Places<T> {
-        Places(Vec::new())
+impl Handle for Table {
+    fn handle(&self) -> u64 {
+        self.handle
     }
 }
 
-impl<T> Places<T> {
+impl Handle for Chain {
+    fn handle(&self) -> u64 {
+        self.handle
+    }
+}
+
+impl Handle for Set {
+    fn handle(&self) -> u64 {
+        self.handle
+    }
+}
+
+impl Handle for Object {
+    fn handle(&self) -> u64 {
+        self.handle
+    }
+}
+
+/// Things by their places, which stay the same while they are there.
+#[derive(Clone)]
+pub struct Places<T> {
+    things: Vec<Option<Arc<T>>>,
+    /// The place of each by its handle.
+    order: BTreeMap<u64, u32>,
+}
+
+impl<T> Default for Places<T> {
+    fn default() -> Places<T> {
+        Places {
+            things: Vec::new(),
+            order: BTreeMap::new(),
+        }
+    }
+}
+
+impl<T: Handle> Places<T> {
     #[inline]
     pub fn get(&self, place: u32) -> Option<&Arc<T>> {
-        self.0.get(place as usize)?.as_ref()
+        self.things.get(place as usize)?.as_ref()
     }
 
     fn add(&mut self, value: Arc<T>) -> u32 {
-        let free = self.0.iter().position(Option::is_none);
+        let free = self.things.iter().position(Option::is_none);
         let place = free.unwrap_or_else(|| {
-            self.0.push(None);
-            self.0.len() - 1
+            self.things.push(None);
+            self.things.len() - 1
         });
-        self.0[place] = Some(value);
+        self.order.insert(value.handle(), place as u32);
+        self.things[place] = Some(value);
         place as u32
     }
 
     fn remove(&mut self, place: u32) -> Option<Arc<T>> {
-        self.0.get_mut(place as usize)?.take()
+        let thing = self.things.get_mut(place as usize)?.take()?;
+        self.order.remove(&thing.handle());
+        Some(thing)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (u32, &Arc<T>)> {
-        let all = self.0.iter().enumerate();
+        let all = self.things.iter().enumerate();
         all.filter_map(|(place, value)| Some((place as u32, value.as_ref()?)))
+    }
+
+    /// Those with the handle `first` or a later one, in the order they were
+    /// made in.
+    fn since(&self, first: u64) -> impl Iterator<Item = (u32, &Arc<T>)> {
+        let places = self.order.range(first..);
+        places.filter_map(|(_, &place)| Some((place, self.get(place)?)))
+    }
+
+    /// All of them in that order, for who changes them meanwhile.
+    fn in_order(&self) -> Vec<(u32, Arc<T>)> {
+        let all = self.since(0);
+        all.map(|(place, thing)| (place, thing.clone())).collect()
     }
 }
 
 impl<T: Clone> Places<T> {
     /// The thing to change, a copy of it if others have it as well.
     fn get_mut(&mut self, place: u32) -> Option<&mut T> {
-        Some(Arc::make_mut(self.0.get_mut(place as usize)?.as_mut()?))
+        let thing = self.things.get_mut(place as usize)?.as_mut()?;
+        Some(Arc::make_mut(thing))
     }
 }
 
@@ -198,18 +251,6 @@ pub struct Table {
     object_names: BTreeMap<(u32, Name), u32>,
 }
 
-/// Things in the order they were made in.
-fn by_handle<'a, T: 'a>(
-    things: impl Iterator<Item = (u32, &'a Arc<T>)>,
-    handle: impl Fn(&T) -> u64,
-) -> Vec<(u32, Arc<T>)> {
-    let mut all: Vec<(u32, Arc<T>)> = things
-        .map(|(place, thing)| (place, thing.clone()))
-        .collect();
-    all.sort_by_key(|(_, thing)| handle(thing));
-    all
-}
-
 impl Table {
     #[inline]
     pub fn chain(&self, place: u32) -> Option<&Arc<Chain>> {
@@ -230,15 +271,15 @@ impl Table {
     }
 
     pub fn chains(&self) -> Vec<(u32, Arc<Chain>)> {
-        by_handle(self.chains.iter(), |chain| chain.handle)
+        self.chains.in_order()
     }
 
     pub fn sets(&self) -> Vec<(u32, Arc<Set>)> {
-        by_handle(self.sets.iter(), |set| set.handle)
+        self.sets.in_order()
     }
 
     pub fn objects(&self) -> Vec<(u32, Arc<Object>)> {
-        by_handle(self.objects.iter(), |object| object.handle)
+        self.objects.in_order()
     }
 
     /// What `NFTA_TABLE_USE` says.
@@ -311,9 +352,9 @@ impl Ruleset {
     /// The tables in the order they were made in, of one family or of all
     /// for zero.
     pub fn tables(&self, family: u8) -> Vec<(u32, Arc<Table>)> {
-        let all = self.tables.iter();
-        let of = all.filter(|(_, table)| family == 0 || table.family == family);
-        by_handle(of, |table| table.handle)
+        let mut all = self.tables.in_order();
+        all.retain(|(_, table)| family == 0 || table.family == family);
+        all
     }
 
     pub fn is_empty(&self) -> bool {

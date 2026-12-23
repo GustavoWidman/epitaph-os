@@ -2,7 +2,7 @@
 //! removes connections and hears of them.
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::{net::IpAddr, sync::atomic::Ordering::Relaxed, time::Duration};
+use core::{net::IpAddr, ops::Bound, sync::atomic::Ordering::Relaxed, time::Duration};
 
 use abi::Errno;
 use net::{
@@ -18,11 +18,12 @@ use super::{
     status, tcp,
     tuple::{self, Tuple},
     zone::{change, Zone},
-    Conn, Event, Space,
+    Conn, Event, Space, PARTS,
 };
 use crate::{
     context::{family, Host},
-    wire::{message_type, Answer, Asker, Attrs, Generic, Item, Put, Result, NESTED},
+    lock,
+    wire::{message_type, Answer, Asker, Attrs, Fill, Generic, Put, Result, NESTED},
 };
 
 /// `NFNL_SUBSYS_CTNETLINK`
@@ -373,7 +374,12 @@ impl Filter {
 }
 
 /// Runs a request for the connections of `space`.
-pub fn request(space: &Space, asker: &Asker, message: &Message, host: &dyn Host) -> Result<Answer> {
+pub fn request(
+    space: &Space,
+    asker: &Asker,
+    message: &Message,
+    host: &dyn Host,
+) -> Result<Answer<Space>> {
     let (body, rest) = message.parse::<Generic>().map_err(|_| Errno::EINVAL)?;
     let attrs = Attrs::new(rest);
     let now = host.now();
@@ -388,17 +394,8 @@ pub fn request(space: &Space, asker: &Asker, message: &Message, host: &dyn Host)
     match kind {
         kind::GET | kind::GET_ZERO if dump => {
             let filter = Filter::read(body.family, &attrs)?;
-            let shown = Shown::of(space, now, kind == kind::GET_ZERO);
-            let items = space
-                .all()
-                .filter(|conn| !conn.is_expired(now) && filter.lists(conn))
-                .map(|conn| {
-                    Box::new(move |writer: &mut Writer, header: Header| {
-                        write(writer, header, &conn, shown)
-                    }) as Item
-                })
-                .collect();
-            Ok(Answer::Dump(reply(kind::NEW), items))
+            let reset = kind == kind::GET_ZERO;
+            Ok(Answer::Dump(reply(kind::NEW), list(filter, reset)))
         }
         kind::GET | kind::GET_ZERO => {
             let (conn, _) = find(space, body.family, &attrs, now)?;
@@ -417,17 +414,24 @@ pub fn request(space: &Space, asker: &Asker, message: &Message, host: &dyn Host)
             Ok(Answer::Done)
         }
         kind::GET_DYING | kind::GET_UNCONFIRMED if dump => {
-            Ok(Answer::Dump(reply(kind::NEW), Vec::new()))
+            Ok(Answer::Dump(reply(kind::NEW), Box::new(|_, _, _| Ok(true))))
         }
-        kind::GET_CPU_STATISTICS if dump => Ok(Answer::Dump(
-            reply(kind::GET_CPU_STATISTICS),
-            space
-                .statistics
-                .iter()
-                .enumerate()
-                .map(|(cpu, stats)| cpu_statistics(cpu, stats))
-                .collect(),
-        )),
+        kind::GET_CPU_STATISTICS if dump => {
+            let mut next = 0;
+            let fill = move |space: &Space, writer: &mut Writer, header: Header| {
+                for (cpu, statistics) in space.statistics.iter().enumerate().skip(next) {
+                    if !cpu_statistics(writer, header, cpu, statistics) {
+                        return Ok(false);
+                    }
+                    next += 1;
+                }
+                Ok(true)
+            };
+            Ok(Answer::Dump(
+                reply(kind::GET_CPU_STATISTICS),
+                Box::new(fill),
+            ))
+        }
         kind::GET_STATISTICS => {
             let mut writer = Writer::new(usize::MAX);
             writer.message(reply(kind::GET_STATISTICS), &Generic::default(), |out| {
@@ -440,6 +444,34 @@ pub fn request(space: &Space, asker: &Asker, message: &Message, host: &dyn Host)
     }
 }
 
+/// Lists the connections that `filter` does, a few at a time from one part of
+/// the table after the other. Those that come or go meanwhile hide no other.
+fn list(filter: Filter, reset: bool) -> Fill<Space> {
+    const MOST: usize = 32;
+    let (mut part, mut from) = (0, Bound::Unbounded);
+    Box::new(move |space, writer, header| {
+        let now = lock::now();
+        let shown = Shown::of(space, now, reset);
+        while part < PARTS {
+            let some = space.some(part, from, MOST);
+            let is_last = some.len() < MOST;
+            for (place, conn) in some {
+                let is_listed = !conn.is_expired(now) && filter.lists(&conn);
+                if is_listed && !write(writer, header, &conn, shown) {
+                    from = Bound::Included(place);
+                    return Ok(false);
+                }
+                from = Bound::Excluded(place);
+            }
+            if is_last {
+                part += 1;
+                from = Bound::Unbounded;
+            }
+        }
+        Ok(true)
+    })
+}
+
 /// Whole seconds of a time that is left. Linux counts it in ticks, so that a
 /// time set a moment ago still shows whole.
 pub(super) fn seconds(left: Duration) -> u32 {
@@ -448,7 +480,12 @@ pub(super) fn seconds(left: Duration) -> u32 {
 }
 
 /// One CPU's line of `conntrack -S`.
-fn cpu_statistics(cpu: usize, all: &super::Statistics) -> Item {
+fn cpu_statistics(
+    writer: &mut Writer,
+    header: Header,
+    cpu: usize,
+    all: &super::Statistics,
+) -> bool {
     // `CTA_STATS_*`
     const RESTARTS: u16 = 13;
     const TOO_LONG: u16 = 15;
@@ -461,25 +498,19 @@ fn cpu_statistics(cpu: usize, all: &super::Statistics) -> Item {
         (11, &all.early_drop),
         (12, &all.errors),
         (14, &all.clash),
-    ]
-    .map(|(kind, value)| (kind, value.load(Relaxed)));
-    Box::new(move |writer, header| {
-        writer.message(
-            header,
-            &Generic {
-                resource: cpu as u16,
-                ..Generic::default()
-            },
-            |out| {
-                for (kind, value) in values {
-                    out.be32(kind, value);
-                }
-                // Readers of the table hold its locks, so none starts over, and no
-                // chain of it has a longest length.
-                out.be32(RESTARTS, 0);
-                out.be32(TOO_LONG, 0);
-            },
-        )
+    ];
+    let body = Generic {
+        resource: cpu as u16,
+        ..Generic::default()
+    };
+    writer.message(header, &body, |out| {
+        for (kind, value) in values {
+            out.be32(kind, value.load(Relaxed));
+        }
+        // Readers of the table hold its locks, so none starts over, and no
+        // chain of it has a longest length.
+        out.be32(RESTARTS, 0);
+        out.be32(TOO_LONG, 0);
     })
 }
 

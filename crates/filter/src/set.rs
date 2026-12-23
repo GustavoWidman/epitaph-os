@@ -13,7 +13,10 @@ use alloc::{
     vec::Vec,
 };
 use core::{
-    ops::Deref,
+    ops::{
+        Bound::{self, Excluded, Unbounded},
+        Deref,
+    },
     sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
 };
 
@@ -200,6 +203,31 @@ impl Order {
 
 type Tree = BTreeMap<Order, Arc<Element>>;
 
+/// How many elements somebody gets at a time who goes through a set.
+const SOME: usize = 32;
+
+/// How far somebody got in the elements of a set.
+pub struct Place {
+    /// The last one of a set that changes with the ruleset.
+    last: Option<Order>,
+    /// The part of one that changes in place, and the place in that part.
+    part: usize,
+    from: Bound<u64>,
+    /// They had the element for all other keys as well.
+    is_over: bool,
+}
+
+impl Default for Place {
+    fn default() -> Place {
+        Place {
+            last: None,
+            part: 0,
+            from: Unbounded,
+            is_over: false,
+        }
+    }
+}
+
 /// The elements of a set that changes with the ruleset.
 #[derive(Clone, Default)]
 pub struct Fixed {
@@ -365,6 +393,30 @@ impl Set {
         }
     }
 
+    /// The next elements of [`Set::list`] for somebody who got as far as
+    /// `place`, or none at the end. Others that come or go hide none.
+    pub fn some(&self, place: &mut Place) -> Vec<Arc<Element>> {
+        let some: Vec<_> = match &self.elements {
+            Elements::Fixed(fixed) => {
+                let backwards = self.is(flag::INTERVAL) && self.fields.len() < 2;
+                fixed.some(place.last, backwards)
+            }
+            Elements::Live(live) => live.some(place),
+        };
+        if let Some(last) = some.last() {
+            place.last = Some(Order::of(last));
+            return some;
+        }
+        if core::mem::replace(&mut place.is_over, true) {
+            return some;
+        }
+        let catch_all = match &self.elements {
+            Elements::Fixed(fixed) => fixed.catch_all.clone(),
+            Elements::Live(live) => live.catch_all(),
+        };
+        catch_all.into_iter().collect()
+    }
+
     /// How many elements there are, without the ends of intervals.
     pub fn count(&self) -> usize {
         match &self.elements {
@@ -412,6 +464,21 @@ impl Fixed {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// The next elements after `last`, or before it, but for the one for all
+    /// other keys.
+    fn some(&self, last: Option<Order>, backwards: bool) -> Vec<Arc<Element>> {
+        let last = last.map_or(Unbounded, Excluded);
+        let elements = match backwards {
+            true => (Unbounded, last),
+            false => (last, Unbounded),
+        };
+        let some = self.tree.range(elements).map(|(_, element)| element);
+        match backwards {
+            true => some.rev().take(SOME).cloned().collect(),
+            false => some.take(SOME).cloned().collect(),
+        }
     }
 
     /// Take an expired interval out with its exclusive end, if it has one.
@@ -822,11 +889,14 @@ impl View {
     }
 
     fn default(&self, now: Instant) -> Option<Found<'_>> {
-        let all = self.live.catch_all.lock();
-        let found = all.iter().find(|one| one.is_in(self.state)).cloned();
-        found
+        self.catch_all()
             .filter(|element| !element.is_expired(now))
             .map(Found::Live)
+    }
+
+    fn catch_all(&self) -> Option<Arc<Element>> {
+        let all = self.live.catch_all.lock();
+        all.iter().find(|one| one.is_in(self.state)).cloned()
     }
 
     fn get(&self, key: &Value, now: Instant) -> Option<Found<'_>> {
@@ -938,6 +1008,21 @@ impl View {
         }
         all.extend(self.live.catch_all.lock().iter().filter(is).cloned());
         all
+    }
+
+    /// The next elements after `place`, but for the one for all other keys.
+    fn some(&self, place: &mut Place) -> Vec<Arc<Element>> {
+        while let Some(part) = self.live.parts.get(place.part) {
+            let pick = |one: &Arc<Element>| one.is_in(self.state).then(|| one.clone());
+            let some = part.lock().some(place.from, SOME, pick);
+            if let Some(&(last, _)) = some.last() {
+                place.from = Excluded(last);
+                return some.into_iter().map(|(_, one)| one).collect();
+            }
+            place.part += 1;
+            place.from = Unbounded;
+        }
+        Vec::new()
     }
 
     /// Takes out what has timed out.
