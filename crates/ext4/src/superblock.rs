@@ -1,8 +1,13 @@
 //! The superblock and the group descriptors.
 
+use core::ops::Range;
+
 use crate::crc::{crc16, crc32c};
 use crate::{le16, le32, BlockSource, Error, Filesystem, Options};
 
+/// The blocks of an inode table that are read together, a power of two, from
+/// a multiple of it on.
+const INODE_BLOCKS: u64 = 32;
 /// Byte offset and length of the primary superblock.
 pub(crate) const OFFSET: u64 = 1024;
 pub(crate) const LEN: usize = 1024;
@@ -443,6 +448,12 @@ impl Group {
     }
 }
 
+/// The blocks of `table` that are read with `block`, one of them.
+pub(crate) fn read_with(block: u64, table: Range<u64>) -> Range<u64> {
+    let start = block & !(INODE_BLOCKS - 1);
+    start.max(table.start)..table.end.min(start + INODE_BLOCKS)
+}
+
 /// The checksum of descriptor `desc` of group `group`, as stored in
 /// `bg_checksum`, or `None` when descriptors carry none.
 pub(crate) fn desc_checksum(sb: &Superblock, group: u32, desc: &[u8]) -> Option<u16> {
@@ -542,5 +553,20 @@ impl<S: BlockSource> Filesystem<S> {
         };
         descriptor.check_counts(sb)?;
         Ok(descriptor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_block_of_inodes_is_read_with_those_beside_it_in_the_table() {
+        let table = 40..200;
+        assert_eq!(read_with(40, table.clone()), 40..64);
+        assert_eq!(read_with(63, table.clone()), 40..64);
+        assert_eq!(read_with(64, table.clone()), 64..96);
+        assert_eq!(read_with(199, table), 192..200);
+        assert_eq!(read_with(41, 40..42), 40..42);
     }
 }

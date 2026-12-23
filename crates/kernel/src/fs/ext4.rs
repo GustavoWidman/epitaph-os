@@ -189,6 +189,20 @@ impl BlockSource for Source {
         Ok(Bytes { page, start, len })
     }
 
+    fn read_with(&self, offset: u64, len: usize, among: Range<u64>) -> Result<Bytes, Error> {
+        let start = (offset % PAGE) as usize;
+        if start + len > PAGE_SIZE {
+            return Err(Error::Io);
+        }
+        let among = among.start / PAGE..among.end.div_ceil(PAGE);
+        let page = self
+            .device
+            .cache
+            .page_with(&self.device, offset / PAGE, among)
+            .map_err(source_error)?;
+        Ok(Bytes { page, start, len })
+    }
+
     fn is_at_hand(&self, offset: u64) -> bool {
         self.device.cache.has(offset / PAGE)
     }
