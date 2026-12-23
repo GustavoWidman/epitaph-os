@@ -5,7 +5,7 @@
 //! outer packets are sent and arrive where it was made. That namespace has it
 //! in [`Tunnels`], where it is found by the ends of a packet.
 
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc};
 use core::{
     net::IpAddr,
     sync::atomic::{AtomicUsize, Ordering},
@@ -115,6 +115,8 @@ pub fn relay(port: &Port, quote: &[u8], error: Error, from: Option<IpAddr>) -> b
 }
 
 const SHARDS: usize = 64;
+/// How many tunnels are taken from a shard at once.
+const FEW: usize = 32;
 
 type Shard = IrqSpinLock<Table<Arc<Port>>>;
 
@@ -154,6 +156,7 @@ impl Tunnels {
             return Err(Errno::EEXIST);
         }
         table.insert(ends, port.clone());
+        table.set_up(&ends, port.is_up());
         self.open.fetch_add(usize::from(at == 0), Ordering::Relaxed);
         Ok(())
     }
@@ -173,13 +176,35 @@ impl Tunnels {
         table.get(ends).cloned()
     }
 
-    pub fn all(&self) -> Vec<Arc<Port>> {
-        let shards = self.shards.get().into_iter().flatten();
-        let of = |shard: &Shard| -> Vec<_> {
-            let table = shard.lock();
-            table.iter().map(|(_, port)| port.clone()).collect()
-        };
-        shards.flat_map(of).collect()
+    /// The interface of `port`, whose tunnel has these ends, came up or went
+    /// down.
+    pub fn turned(&self, ends: &Ends, port: &Port) {
+        if let Some(shards) = self.shards.get() {
+            let mut table = shards[shard_of(ends.remote)].lock();
+            table.set_up(ends, port.is_up());
+        }
+    }
+
+    /// Calls `each` with every tunnel, [`FEW`] of them for each time that a
+    /// lock is held.
+    pub fn for_each(&self, mut each: impl FnMut(Arc<Port>)) {
+        for shard in self.shards.get().into_iter().flatten() {
+            let mut last = None;
+            loop {
+                let mut few = [const { None }; FEW];
+                {
+                    let table = shard.lock();
+                    for (place, (ends, port)) in few.iter_mut().zip(table.after(last.as_ref())) {
+                        *place = Some((*ends, port.clone()));
+                    }
+                }
+                let Some((ends, _)) = few.iter().flatten().last() else {
+                    break;
+                };
+                last = Some(*ends);
+                few.into_iter().flatten().for_each(|(_, port)| each(port));
+            }
+        }
     }
 
     /// The tunnel that a packet with the ends `packet` came by.
@@ -187,7 +212,7 @@ impl Tunnels {
         let shards = self.shards.get()?;
         let of = |at: usize| {
             let table = shards[at].lock();
-            let (rank, port) = table.find(packet, |port| port.is_up())?;
+            let (rank, port) = table.find(packet)?;
             Some((rank, port.clone()))
         };
         let named = of(shard_of(packet.remote));

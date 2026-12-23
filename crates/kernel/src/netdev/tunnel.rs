@@ -1092,6 +1092,14 @@ impl Device for Tunnel {
         }
     }
 
+    fn state_changed(&self) {
+        if let Some(port) = self.own.get().and_then(Weak::upgrade) {
+            // No other ends meanwhile.
+            let _settled = self.settings.lock();
+            self.net.inet.tunnels.turned(&self.settings().ends, &port);
+        }
+    }
+
     fn offloads(&self) -> Offloads {
         Offloads::ALL
     }

@@ -675,10 +675,10 @@ fn rest() {
 /// whose outer packets were those of `net`. It takes a hold to put one there,
 /// so none comes. In between others may run and change their interfaces.
 pub fn end(net: &Net) {
-    for tunnel in net.inet.tunnels.all() {
+    net.inet.tunnels.for_each(|tunnel| {
         let _ = take_apart(&tunnel, None);
         rest();
-    }
+    });
     while let Some(link) = next_to_go(net) {
         let port = &link.interface.port;
         match port.what() {
