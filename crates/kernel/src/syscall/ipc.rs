@@ -357,10 +357,7 @@ pub fn msgctl(id: i32, command: i32, buf: u64) -> Result {
             // `MSGPOOL`, `MSGMAP` and `MSGTQL`.
             let (mut pool, mut map, mut headers) = (512_000, 16384, 16384);
             if command == MSG_INFO {
-                let queues = msg.list();
-                pool = queues.len();
-                map = queues.iter().map(|(_, queue)| queue.messages).sum();
-                headers = queues.iter().map(|(_, queue)| queue.bytes).sum();
+                [pool, map, headers] = msg.totals();
             }
             let info = Msginfo {
                 msgpool: pool as i32,

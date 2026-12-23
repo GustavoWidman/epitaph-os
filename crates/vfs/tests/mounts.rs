@@ -446,6 +446,40 @@ fn a_mount_on_a_directory_that_moved_out_leads_nowhere_either() {
 }
 
 #[test]
+fn mounts_are_shown_from_any_of_them_on() {
+    let world = World::new();
+    world.mkdir("/place").unwrap();
+    for _ in 0..300 {
+        let (at, fs) = (world.lookup("/place").unwrap(), world.tmpfs(2));
+        world.mounts.mount(&at, fs, MountFlags::default()).unwrap();
+    }
+    let from = |first: u64, most: usize| {
+        let mut ids = Vec::new();
+        world.mounts.visit_roots_from(first, |at| {
+            ids.push(at.mount_id());
+            ids.len() < most
+        });
+        ids
+    };
+    let all = from(0, usize::MAX);
+    assert!(all.len() > 300 && all.is_sorted());
+    assert_eq!(from(all[7], usize::MAX), all[7..]);
+    assert_eq!(from(all[7] + 1, 200), all[8..208]);
+    assert_eq!(from(all[all.len() - 1] + 1, usize::MAX), []);
+
+    // One that goes meanwhile hides no other.
+    let mut ids = Vec::new();
+    world.mounts.visit_roots(|at| {
+        if ids.is_empty() {
+            let top = world.lookup("/place").unwrap();
+            world.mounts.unmount(top, false).unwrap();
+        }
+        ids.push(at.mount_id());
+    });
+    assert_eq!(ids, all[..all.len() - 1]);
+}
+
+#[test]
 fn a_mount_is_found_by_its_id_wherever_it_moves() {
     let world = World::new();
     world.mkdir("/place").unwrap();

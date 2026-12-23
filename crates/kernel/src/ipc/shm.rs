@@ -312,9 +312,10 @@ impl Segments {
         }
     }
 
-    pub fn list(&self) -> Vec<(i32, Perm, Segment)> {
+    /// Those from the place `from` in the table on, but no more than `most`.
+    pub fn list(&self, from: u32, most: usize) -> Vec<(i32, Perm, Segment)> {
         let table = self.table.lock();
-        let each = table.ids.iter();
+        let each = table.ids.iter_from(from).take(most);
         each.map(|(id, perm, it)| (id, *perm, it.clone())).collect()
     }
 }

@@ -2,26 +2,33 @@
 //! `/proc/sys/fs/mqueue`, of the reader's namespace.
 
 use alloc::{format, string::String};
-use core::{ops::RangeInclusive, str::FromStr};
+use core::{fmt::Write, ops::RangeInclusive, str::FromStr};
 
 use ::ipc::mq::{LONGEST_MESSAGE, MOST_MESSAGES};
 use abi::Errno;
 
 use super::{Limit, Namespace};
-use crate::{mm::PAGE_SIZE, process};
+use crate::{mm::PAGE_SIZE, process, procfs::Piece};
 
 /// The places in a table, which bound how many objects there can be.
 const PLACES: u64 = 1 << ::ipc::INDEX_BITS;
+/// How many objects a piece of a table has.
+const MOST: usize = 128;
 
-pub fn shm() -> String {
-    let mut text = String::from(
+pub fn shm(piece: &mut Piece) {
+    let header =
         "       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  \
-         cgid      atime      dtime      ctime                   rss                  swap\n",
-    );
-    for (id, perm, it) in Namespace::current().shm.list() {
-        text += &format!(
+         cgid      atime      dtime      ctime                   rss                  swap\n";
+    if piece.is_first() {
+        piece.lines.push(header);
+    }
+    let from = piece.from() as u32;
+    for (id, perm, it) in Namespace::current().shm.list(from, MOST) {
+        piece.takes(id as u64 % PLACES);
+        let _ = writeln!(
+            piece.lines,
             "{:10} {id:10}  {:4o} {:21} {:5} {:5}  {:5} {:5} {:5} {:5} {:5} {:10} {:10} {:10} \
-             {:21} {:21}\n",
+             {:21} {:21}",
             perm.key,
             perm.mode,
             it.size,
@@ -39,17 +46,21 @@ pub fn shm() -> String {
             0,
         );
     }
-    text
 }
 
-pub fn sem() -> String {
-    let mut text = String::from(
-        "       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n",
-    );
-    for (id, it) in Namespace::current().sem.list() {
+pub fn sem(piece: &mut Piece) {
+    let header =
+        "       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n";
+    if piece.is_first() {
+        piece.lines.push(header);
+    }
+    let from = piece.from() as u32;
+    for (id, it) in Namespace::current().sem.list(from, MOST) {
+        piece.takes(id as u64 % PLACES);
         let perm = it.perm;
-        text += &format!(
-            "{:10} {id:10}  {:4o} {:10} {:5} {:5} {:5} {:5} {:10} {:10}\n",
+        let _ = writeln!(
+            piece.lines,
+            "{:10} {id:10}  {:4o} {:10} {:5} {:5} {:5} {:5} {:10} {:10}",
             perm.key,
             perm.mode,
             it.count,
@@ -61,18 +72,22 @@ pub fn sem() -> String {
             it.changed,
         );
     }
-    text
 }
 
-pub fn msg() -> String {
-    let mut text = String::from(
+pub fn msg(piece: &mut Piece) {
+    let header =
         "       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      \
-         stime      rtime      ctime\n",
-    );
-    for (id, it) in Namespace::current().msg.list() {
+         stime      rtime      ctime\n";
+    if piece.is_first() {
+        piece.lines.push(header);
+    }
+    let from = piece.from() as u32;
+    for (id, it) in Namespace::current().msg.list(from, MOST) {
+        piece.takes(id as u64 % PLACES);
         let (perm, times) = (it.perm, it.times);
-        text += &format!(
-            "{:10} {id:10}  {:4o}  {:10} {:10} {:5} {:5} {:5} {:5} {:5} {:5} {:10} {:10} {:10}\n",
+        let _ = writeln!(
+            piece.lines,
+            "{:10} {id:10}  {:4o}  {:10} {:10} {:5} {:5} {:5} {:5} {:5} {:5} {:10} {:10} {:10}",
             perm.key,
             perm.mode,
             it.bytes,
@@ -88,7 +103,6 @@ pub fn msg() -> String {
             times.changed,
         );
     }
-    text
 }
 
 /// The kinds of objects, each with numbers of its own.

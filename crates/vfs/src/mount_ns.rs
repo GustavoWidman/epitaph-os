@@ -22,6 +22,8 @@ use crate::{
 const INITIAL_INODE: u64 = 0xefff_fff8;
 /// `fs.mount-max`, how many mounts a namespace may have.
 const MOUNTS_MAX: usize = 100_000;
+/// How many mounts are taken from a tree at a time to look at.
+const SOME: usize = 128;
 
 /// A tree of mounts, for the processes that see files through it.
 ///
@@ -253,10 +255,33 @@ impl MountNs {
     /// visitor can keep a path by cloning it, which does hold the mount, or
     /// with [`Path::for_look`], which does not.
     pub fn visit_roots(&self, mut visit: impl FnMut(&Path)) {
-        let roots: Vec<_> = self.mounts.lock().iter().map(Member::listed).collect();
-        for mount in roots {
-            let dentry = mount.root.clone();
-            visit(&Path { mount, dentry });
+        self.visit_roots_from(0, |root| {
+            visit(root);
+            true
+        });
+    }
+
+    /// Shows the roots of the mounts with the id `first` or a greater one in
+    /// the same way, until `visit` is false for one. This holds only a few of
+    /// them at a time, so what others mount or unmount meanwhile may show or
+    /// not.
+    pub fn visit_roots_from(&self, mut first: u64, mut visit: impl FnMut(&Path) -> bool) {
+        loop {
+            let some: Vec<_> = {
+                let mounts = self.mounts.lock();
+                let at = mounts.partition_point(|it| it.id < first);
+                mounts[at..].iter().take(SOME).map(Member::listed).collect()
+            };
+            let Some(last) = some.last() else {
+                return;
+            };
+            first = last.id + 1;
+            for mount in some {
+                let dentry = mount.root.clone();
+                if !visit(&Path { mount, dentry }) {
+                    return;
+                }
+            }
         }
     }
 

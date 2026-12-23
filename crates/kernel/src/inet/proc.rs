@@ -10,8 +10,15 @@ use core::{
 use abi::Errno;
 use cred::UserNs;
 
-use super::{icmp::RawSocket, tcp::TcpSocket};
-use crate::{namespace::Net, process};
+use super::{
+    ports::SHARDS,
+    tcp::{TcpSocket, BUCKETS},
+};
+use crate::{
+    namespace::Net,
+    process,
+    procfs::{Lines, Piece},
+};
 
 /// What one line of `/proc/net/tcp` or `/proc/net/udp` shows.
 pub struct SocketLine {
@@ -32,7 +39,7 @@ const LINE: usize = 149;
 
 /// An address as `/proc/net` prints it: each 32-bit word in the
 /// machine's byte order, IPv4 addresses mapped in the `6` files.
-fn address(out: &mut String, address: SocketAddr, v6: bool) {
+fn address(out: &mut Lines, address: SocketAddr, v6: bool) {
     let words: Vec<u32> = match (address.ip(), v6) {
         (IpAddr::V4(v4), false) => alloc::vec![u32::from_ne_bytes(v4.octets())],
         (ip, _) => net::ip::map(ip)
@@ -49,8 +56,8 @@ fn address(out: &mut String, address: SocketAddr, v6: bool) {
     let _ = write!(out, ":{:04X}", address.port());
 }
 
-fn table(lines: impl Iterator<Item = SocketLine>, names: &UserNs, v6: bool, udp: bool) -> String {
-    let mut out = String::new();
+/// Writes the line above a table of sockets.
+fn write_header(piece: &mut Piece, v6: bool, udp: bool) {
     let header = if v6 {
         "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"
     } else if udp {
@@ -58,13 +65,21 @@ fn table(lines: impl Iterator<Item = SocketLine>, names: &UserNs, v6: bool, udp:
     } else {
         "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"
     };
-    let _ = writeln!(out, "{header:<LINE$}");
-    for (index, line) in lines.filter(|line| line.v6 == v6).enumerate() {
+    if piece.is_first() {
+        let _ = writeln!(piece.lines, "{header:<LINE$}");
+    }
+}
+
+/// Writes what `line` says, if it is one of the table's.
+fn write_line(piece: &mut Piece, line: SocketLine, names: &UserNs, v6: bool, udp: bool) {
+    if line.v6 == v6 {
+        let index = piece.count() - 1;
+        let out = &mut piece.lines;
         let start = out.len();
         let _ = write!(out, "{index:4}: ");
-        address(&mut out, line.local, v6);
-        out.push(' ');
-        address(&mut out, line.remote, v6);
+        address(out, line.local, v6);
+        out.push(" ");
+        address(out, line.remote, v6);
         let _ = write!(
             out,
             " {:02X} {:08X}:{:08X} 00:00000000 00000000 {:5} {:8} {} 1 0000000000000000",
@@ -76,17 +91,14 @@ fn table(lines: impl Iterator<Item = SocketLine>, names: &UserNs, v6: bool, udp:
             line.inode
         );
         if !udp {
-            out.push_str(" 20 4 0 10 -1");
+            out.push(" 20 4 0 10 -1");
         } else {
-            out.push_str(" 0");
+            out.push(" 0");
         }
-        let width = out.len() - start;
-        if width < LINE {
-            out.extend(core::iter::repeat_n(' ', LINE - width));
-        }
-        out.push('\n');
+        let left = LINE.saturating_sub(out.len() - start);
+        out.push_bytes(&[b' '; LINE][..left]);
+        out.push("\n");
     }
-    out
 }
 
 /// The listeners of `net`, then the connections.
@@ -107,56 +119,80 @@ pub(super) fn tcp_lines(net: &Net) -> impl Iterator<Item = SocketLine> {
     sockets.into_iter().map(|socket| socket.proc_entry())
 }
 
-fn udp_lines(net: &Net) -> impl Iterator<Item = SocketLine> {
-    let sockets = net.inet.udp.sockets();
-    sockets.into_iter().map(|socket| socket.proc_entry())
+/// The table of the listeners of `net`, then the connections.
+fn tcp(net: &Net, names: &UserNs, piece: &mut Piece, v6: bool) {
+    write_header(piece, v6, false);
+    let list = |section: usize, from| match section.checked_sub(SHARDS) {
+        Some(bucket) => net.inet.connections.some(bucket, from, Piece::MOST),
+        None => {
+            let mut sockets = net.inet.tcp.sockets_from(section, from, Piece::MOST);
+            for socket in &mut sockets {
+                socket.take_if(|socket| !socket.listening());
+            }
+            sockets
+        }
+    };
+    piece.sections(SHARDS + BUCKETS, list, |piece, socket| {
+        write_line(piece, socket.proc_entry(), names, v6, false);
+    });
+}
+
+fn udp(net: &Net, names: &UserNs, piece: &mut Piece, v6: bool) {
+    write_header(piece, v6, true);
+    let list = |shard, from| net.inet.udp.sockets_from(shard, from, Piece::MOST);
+    piece.sections(SHARDS, list, |piece, socket| {
+        write_line(piece, socket.proc_entry(), names, v6, true);
+    });
 }
 
 /// `/proc/net/tcp`.
-pub fn tcp4(net: &Net, names: &UserNs) -> String {
-    table(tcp_lines(net), names, false, false)
+pub fn tcp4(net: &Net, names: &UserNs, piece: &mut Piece) {
+    tcp(net, names, piece, false)
 }
 
 /// `/proc/net/tcp6`.
-pub fn tcp6(net: &Net, names: &UserNs) -> String {
-    table(tcp_lines(net), names, true, false)
+pub fn tcp6(net: &Net, names: &UserNs, piece: &mut Piece) {
+    tcp(net, names, piece, true)
 }
 
 /// `/proc/net/udp`.
-pub fn udp4(net: &Net, names: &UserNs) -> String {
-    table(udp_lines(net), names, false, true)
+pub fn udp4(net: &Net, names: &UserNs, piece: &mut Piece) {
+    udp(net, names, piece, false)
 }
 
 /// `/proc/net/udp6`.
-pub fn udp6(net: &Net, names: &UserNs) -> String {
-    table(udp_lines(net), names, true, true)
+pub fn udp6(net: &Net, names: &UserNs, piece: &mut Piece) {
+    udp(net, names, piece, true)
 }
 
-fn raw_lines(net: &Net, ping: bool) -> impl Iterator<Item = SocketLine> {
-    let sockets = net.inet.raw.sockets();
-    let wanted = move |socket: &Arc<RawSocket>| socket.ping == ping;
-    let sockets = sockets.into_iter().filter(wanted);
-    sockets.map(|socket| socket.proc_entry())
+fn raw(net: &Net, names: &UserNs, piece: &mut Piece, ping: bool, v6: bool) {
+    write_header(piece, v6, true);
+    let list = |_, from| net.inet.raw.sockets_from(from, Piece::MOST);
+    piece.sections(1, list, |piece, socket| {
+        if socket.ping == ping {
+            write_line(piece, socket.proc_entry(), names, v6, true);
+        }
+    });
 }
 
 /// `/proc/net/raw`
-pub fn raw4(net: &Net, names: &UserNs) -> String {
-    table(raw_lines(net, false), names, false, true)
+pub fn raw4(net: &Net, names: &UserNs, piece: &mut Piece) {
+    raw(net, names, piece, false, false)
 }
 
 /// `/proc/net/raw6`
-pub fn raw6(net: &Net, names: &UserNs) -> String {
-    table(raw_lines(net, false), names, true, true)
+pub fn raw6(net: &Net, names: &UserNs, piece: &mut Piece) {
+    raw(net, names, piece, false, true)
 }
 
 /// `/proc/net/icmp`: the ping sockets.
-pub fn icmp4(net: &Net, names: &UserNs) -> String {
-    table(raw_lines(net, true), names, false, true)
+pub fn icmp4(net: &Net, names: &UserNs, piece: &mut Piece) {
+    raw(net, names, piece, true, false)
 }
 
 /// `/proc/net/icmp6`
-pub fn icmp6(net: &Net, names: &UserNs) -> String {
-    table(raw_lines(net, true), names, true, true)
+pub fn icmp6(net: &Net, names: &UserNs, piece: &mut Piece) {
+    raw(net, names, piece, true, true)
 }
 
 /// `/proc/sys/net/ipv4/ip_local_port_range`.

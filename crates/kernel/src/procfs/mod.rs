@@ -26,7 +26,7 @@ use self::system::NetText;
 use self::view::View;
 pub use self::{
     system::{RELEASE, VERSION},
-    text::Lines,
+    text::{Lines, Piece},
     view::check_options,
     watch::{mounts_changed, names_changed, swaps_changed},
 };
@@ -144,6 +144,8 @@ enum Writer {
     Bytes(fn() -> Vec<u8>),
 }
 
+/// What writes the piece of a table that is asked for.
+type WriteTable = fn(&mut Piece);
 type NetControl = fn(&Net, &[u8]) -> Result<()>;
 type WhichName = fn(&UtsNs) -> &Name;
 
@@ -153,6 +155,11 @@ enum File {
         text: Writer,
         /// What a write does, for a file root may write.
         write: Option<Control>,
+        ino: u64,
+    },
+    /// A table that can be long, of which a read takes a piece at a time.
+    Table {
+        write: WriteTable,
         ino: u64,
     },
     Private {
@@ -236,6 +243,8 @@ struct Table {
 #[derive(Clone, Copy)]
 enum Entry {
     File(fn() -> String),
+    /// A table that can be long.
+    Long(WriteTable),
     /// A file with names in it.
     Names(fn() -> Vec<u8>),
     /// A file that also takes writes, such as `/proc/sys/vm/drop_caches`.
@@ -268,6 +277,10 @@ impl Table {
             Entry::File(text) => Node::File(File::System {
                 text: Writer::Text(text),
                 write: None,
+                ino: (self.id << 8) | (index as u64 + 1),
+            }),
+            Entry::Long(write) => Node::File(File::Table {
+                write,
                 ino: (self.id << 8) | (index as u64 + 1),
             }),
             Entry::Names(text) => Node::File(File::System {
@@ -427,6 +440,7 @@ impl Node {
             Node::Dir(Dir::Table(table)) => table.id << 8,
             Node::File(
                 File::System { ino, .. }
+                | File::Table { ino, .. }
                 | File::Command { ino, .. }
                 | File::Private { ino, .. }
                 | File::Trigger { ino, .. }
@@ -529,7 +543,35 @@ impl Node {
         }
     }
 
-    /// The text of a file, with processes as `view` numbers them.
+    /// Whether the file is a table that can be long, which
+    /// [`Node::write`] writes.
+    fn is_long(self) -> bool {
+        use pid::File::{Mountinfo, Mounts, Mountstats};
+        match self {
+            Node::File(File::Table { .. } | File::Pid(_, Mounts | Mountinfo | Mountstats)) => true,
+            Node::File(File::Net(_, index)) => {
+                matches!(system::NET[index].1, NetText::Long(_))
+            }
+            _ => false,
+        }
+    }
+
+    /// Writes the piece of such a table that is asked for.
+    fn write(self, opener: &Opener, piece: &mut Piece) -> Result<()> {
+        match self {
+            Node::File(File::Table { write, .. }) => write(piece),
+            Node::File(File::Pid(pid, file)) => pid::write_mounts(pid, file, piece)?,
+            Node::File(File::Net(pid, index)) => {
+                if let NetText::Long(write) = system::NET[index].1 {
+                    write(&*pid::net(pid)?, &opener.cred.user_ns, piece);
+                }
+            }
+            _ => return Err(Errno::EIO),
+        }
+        Ok(())
+    }
+
+    /// The text of any other file, with processes as `view` numbers them.
     fn text(self, view: &PidNs, opener: &Opener) -> Result<Vec<u8>> {
         match self {
             Node::File(File::NextId { whose, .. }) => Ok(whose.text().into_bytes()),
@@ -558,7 +600,7 @@ impl Node {
                 Ok(match system::NET[index].1 {
                     NetText::Plain(text) => text(&net).into_bytes(),
                     NetText::Named(text) => text(&net, &opener.cred.user_ns).into_bytes(),
-                    NetText::Bytes(text) => text(&net),
+                    NetText::Long(_) => return Err(Errno::EIO),
                 })
             }
             Node::File(File::Pid(pid, file)) => pid::read(pid, file, view, &opener.cred),
@@ -651,6 +693,7 @@ impl Inode for ProcInode {
             }
             Node::File(
                 File::System { .. }
+                | File::Table { .. }
                 | File::Command { .. }
                 | File::Private { .. }
                 | File::Trigger { .. }
@@ -1051,6 +1094,13 @@ impl FileOps for Opened {
         }
         if let Node::File(File::Pid(pid, pid::File::Cmdline)) = self.inode.live()? {
             return Ok(pid::read_arguments(pid, offset, buf));
+        }
+        if self.inode.node.is_long() {
+            return self.text.read_pieces(offset, buf, |from| {
+                let mut piece = Piece::new(from);
+                self.inode.live()?.write(&self.opener, &mut piece)?;
+                Ok(piece.finish())
+            });
         }
         self.text.read_at(offset, buf, || {
             self.inode

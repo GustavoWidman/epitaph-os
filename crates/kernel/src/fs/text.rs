@@ -13,6 +13,30 @@ use crate::{
     sync::Mutex,
 };
 
+/// Where a piece of a text starts. Whoever writes the text gives the numbers
+/// their meaning.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Place {
+    /// Something comes before it.
+    pub is_inside: bool,
+    /// The entry that it starts from, or the section that this is in.
+    pub at: u64,
+    pub within: u64,
+    /// How many entries were numbered before it.
+    pub count: u64,
+}
+
+impl Place {
+    /// Behind the start, with an entry that `at` alone tells.
+    pub fn from(at: u64) -> Place {
+        Place {
+            is_inside: true,
+            at,
+            ..Place::default()
+        }
+    }
+}
+
 /// The most memory that text waits in to be read, in the files a user opened:
 /// as much as Linux lets the pipes of a user hold. Hundreds of tables of
 /// ordinary processes fit in there, for a monitor that keeps them open.
@@ -47,7 +71,7 @@ struct Last {
     /// Of a file in pieces, how much of the one in `text` was read, and what
     /// the next one starts from.
     used: usize,
-    next: u64,
+    next: Place,
 }
 
 impl Text {
@@ -108,8 +132,8 @@ impl Text {
     }
 
     /// Reads at `offset` into `buf` from a file whose text `write` gives a
-    /// piece of at a time: the one that starts from a number, which is 0 for
-    /// the first, and the number that the next one starts from. A read that
+    /// piece of at a time: the one that starts from a place, the first from
+    /// the default, and the place that the next one starts from. A read that
     /// goes on where the last one ended has no more written than it takes,
     /// and gets what the file says by then. Any other passes over the text
     /// from its start.
@@ -117,7 +141,7 @@ impl Text {
         &self,
         offset: u64,
         buf: &mut [u8],
-        mut write: impl FnMut(u64) -> Result<Option<(Vec<u8>, u64)>, Errno>,
+        mut write: impl FnMut(Place) -> Result<Option<(Vec<u8>, Place)>, Errno>,
     ) -> Result<usize, Errno> {
         let mut last = self.last.lock();
         let mut before = 0;

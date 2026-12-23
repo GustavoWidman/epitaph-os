@@ -5,20 +5,23 @@
 
 use std::fs::{self, File};
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
+use cases::ev::epoll_add;
 use cases::identity::{
     all_caps, become_user, cap, capset, expect, isolated, must, CAP_SYS_RESOURCE,
 };
 use cases::memory::{Region, MAP_ANONYMOUS, MAP_PRIVATE, PAGE, PROT_READ, PROT_RW};
-use cases::namespaces::{inside, mount, umount, MS_BIND, MS_NOSUID, MS_RDONLY, MS_REMOUNT};
+use cases::namespaces::{inside, mount, umount, MS_BIND, MS_RDONLY};
 use cases::overlays;
 use cases::raw::{call, Sys};
 use cases::turns::is_epitaph;
 use cases::{fail, sys};
 
+const RLIMIT_NOFILE: u64 = 7;
 const PR_SET_MM: u64 = 35;
 const PR_SET_MM_ARG_START: u64 = 8;
 const PR_SET_MM_ARG_END: u64 = 9;
@@ -198,6 +201,68 @@ fn pieces() {
     }
 }
 
+/// A file that Epitaph writes whole: what there is to say of an epoll
+/// instance, a line for each file that it watches.
+struct Watches {
+    epoll: OwnedFd,
+    path: String,
+    _files: Vec<OwnedFd>,
+}
+
+impl Watches {
+    fn new() -> Watches {
+        const FILES: u64 = 16000;
+        let limit = [2 * FILES; 2];
+        let limits = [0, RLIMIT_NOFILE, limit.as_ptr() as u64, 0];
+        must(call(Sys::prlimit64, limits), "RLIMIT_NOFILE");
+        let epoll = must(epoll_create(), "epoll_create1");
+        let file = OwnedFd::from(must(io::pipe(), "pipe").0);
+        let files: Vec<OwnedFd> = (0..FILES)
+            .map(|_| must(file.try_clone(), "a copy"))
+            .collect();
+        for file in &files {
+            epoll_add(epoll.as_raw_fd(), file.as_raw_fd(), 0, 0);
+        }
+        let path = format!("/proc/self/fdinfo/{}", epoll.as_raw_fd());
+        let len = must(fs::read(&path), &path).len();
+        if len * OPENINGS < (LITTLE as usize) << 10 {
+            fail(format!("{path} has only {len} bytes"));
+        }
+        Watches {
+            epoll,
+            path,
+            _files: files,
+        }
+    }
+
+    /// Whether the rest of the file, once it was read in part, is from when
+    /// it was: its second line has the flags of the epoll instance.
+    fn is_kept(&self) -> bool {
+        const F_SETFL: u64 = 4;
+        const O_NONBLOCK: u64 = 0o4000;
+        let set = |flags| {
+            let epoll = self.epoll.as_raw_fd() as u64;
+            must(call(Sys::fcntl, [epoll, F_SETFL, flags]), "F_SETFL");
+        };
+        let file = started(&self.path, 1).remove(0);
+        set(O_NONBLOCK);
+        let mut rest = [0; 200];
+        let len = must((&file).read(&mut rest), &self.path);
+        set(0);
+        let rest = String::from_utf8_lossy(&rest[..len]);
+        let flags = rest.lines().nth(1);
+        let flags = flags.and_then(|line| line.strip_prefix("flags:"));
+        let flags = flags.and_then(|flags| u64::from_str_radix(flags.trim(), 8).ok());
+        let flags = flags.unwrap_or_else(|| fail(format!("no flags in {rest:?}")));
+        flags & O_NONBLOCK == 0
+    }
+}
+
+fn epoll_create() -> Result<OwnedFd, i32> {
+    // SAFETY: a new descriptor, which nothing else has.
+    call(Sys::epoll_create1, []).map(|fd| unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
 const MOUNTINFO: &str = "/proc/self/mountinfo";
 /// How many openings of [`MOUNTINFO`] go past [`LITTLE`].
 const MANY: usize = 30;
@@ -222,26 +287,10 @@ fn long_table() {
     }
 }
 
-/// Whether the rest of a file that was read in part is from when it was.
-fn is_kept() -> bool {
-    let remount = |flags| {
-        let flags = MS_REMOUNT | MS_BIND | flags;
-        must(mount("", "/", "", flags), "a remount");
-    };
-    let file = started(MOUNTINFO, 1).remove(0);
-    remount(MS_NOSUID);
-    let mut rest = [0; 200];
-    let len = must((&file).read(&mut rest), MOUNTINFO);
-    remount(0);
-    let rest = String::from_utf8_lossy(&rest[..len]);
-    let root = rest.lines().next().unwrap_or("");
-    expect(root.contains(" / / "), true, "the root in the first line");
-    !root.contains("nosuid")
-}
-
-/// The answer to [`is_kept`] of a process with real user `uid`, which has
-/// every capability but, unless it is `exempt`, that to go past limits.
-fn kept_by(uid: u32, exempt: bool) -> bool {
+/// The answer to [`Watches::is_kept`] of a process with real user `uid`,
+/// which has every capability but, unless it is `exempt`, that to go past
+/// limits.
+fn kept_by(watches: &Watches, uid: u32, exempt: bool) -> bool {
     let (mut read, write) = must(io::pipe(), "pipe");
     let child = sys::spawn(|| {
         must(call(Sys::setresuid, [uid.into(), 0, 0]), "setresuid");
@@ -249,7 +298,10 @@ fn kept_by(uid: u32, exempt: bool) -> bool {
             let kept = all_caps() & !cap(CAP_SYS_RESOURCE);
             must(capset(kept, kept, 0), "capset");
         }
-        must((&write).write_all(&[u8::from(is_kept())]), "an answer");
+        must(
+            (&write).write_all(&[u8::from(watches.is_kept())]),
+            "an answer",
+        );
         0
     });
     expect(sys::wait(child), 0, "how a reader ended");
@@ -316,35 +368,45 @@ fn wait(mut go: &PipeReader) {
     must(go.read_exact(&mut [0]), "go");
 }
 
-/// Many openings of a long file by one user take little memory. What Epitaph
-/// keeps for a user has a bound, which only that user meets, and only while
-/// they have the files.
+/// Many openings of a long table by one user take little memory.
+fn openings() {
+    let holder = Holder::start(|_, to| {
+        takes_little_memory(MOUNTINFO, || started(MOUNTINFO, MANY));
+        tell(to);
+    });
+    holder.end();
+}
+
+/// How many openings of [`Watches`] go past [`LITTLE`].
+const OPENINGS: usize = 75;
+
+/// What Epitaph keeps for a user of files that it writes whole has a bound,
+/// which only that user meets, and only while they have the files.
 fn bound() {
     // How many the first holder closes, and more than there is room for then.
     const ROOM: usize = 3;
     const MORE: usize = 6;
-    if is_epitaph() {
-        expect(kept_by(USER, false), true, "a text of a user with few");
-    }
+    let watches = &Watches::new();
+    let path = &watches.path;
+    let kept_by = |uid, exempt| kept_by(watches, uid, exempt);
+    expect(kept_by(USER, false), true, "a text of a user with few");
     let mut first = Holder::start(|go, to| {
-        let mut files = takes_little_memory(MOUNTINFO, || started(MOUNTINFO, MANY));
+        let mut files = takes_little_memory(path, || started(path, OPENINGS));
         tell(to);
         wait(go);
         files.drain(..ROOM);
         tell(to);
         wait(go);
     });
-    if is_epitaph() {
-        expect(kept_by(USER, false), false, "a text past the bound");
-        expect(kept_by(USER, true), true, "one with every capability");
-        expect(kept_by(OTHER, false), true, "a text of another user");
-    }
+    expect(kept_by(USER, false), false, "a text past the bound");
+    expect(kept_by(USER, true), true, "one with every capability");
+    expect(kept_by(OTHER, false), true, "a text of another user");
     first.go();
     first.hear();
     let ways = [Way::Close, Way::Exec, Way::Exit];
-    for way in ways.into_iter().filter(|_| is_epitaph()) {
+    for way in ways {
         let mut second = Holder::start(|go, to| {
-            let files = started(MOUNTINFO, MORE);
+            let files = started(path, MORE);
             tell(to);
             wait(go);
             match way {
@@ -395,6 +457,9 @@ fn main() {
     inside(0, || {
         pieces();
         long_table();
-        bound();
+        openings();
+        if is_epitaph() {
+            bound();
+        }
     });
 }

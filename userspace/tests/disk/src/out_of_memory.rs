@@ -26,7 +26,7 @@ const SIGKILL: i32 = 9;
 const FSCONFIG_SET_STRING: u64 = 1;
 
 /// How a program takes memory.
-const HOGS: [&str; 8] = [
+const HOGS: [&str; 9] = [
     "touch",
     "threads",
     "read",
@@ -35,6 +35,7 @@ const HOGS: [&str; 8] = [
     "watchers",
     "arguments",
     "options",
+    "tables",
 ];
 /// How many threads work on files meanwhile.
 const WORKERS: usize = 2;
@@ -60,6 +61,10 @@ const ARGUMENTS: usize = 600_000;
 /// in all than is left.
 const OPTIONS: usize = 200_000;
 const VALUE: usize = 240;
+/// How many threads read a long table at once.
+const READERS: usize = 32;
+const QUEUES: &str = "/proc/sysvipc/msg";
+const IPC_RMID: u64 = 0;
 const RLIMIT_STACK: u64 = 3;
 const RLIMIT_NOFILE: u64 = 7;
 const POLLIN: u64 = 1;
@@ -218,6 +223,48 @@ fn take_by_options(total: usize) {
     drop(held);
 }
 
+/// Makes as many message queues as there may be, takes most of the memory and
+/// has many threads read the table of them at once. Then takes what is left.
+fn take_by_tables(total: usize) {
+    become_user(NOBODY, NOBODY, &[]);
+    let mut queues = Vec::new();
+    while let Ok(id) = call(Sys::msgget, [0, 0o600]) {
+        queues.push(id);
+    }
+    let held = take_all_but(LEFT);
+    let start = Barrier::new(READERS);
+    thread::scope(|scope| {
+        for _ in 0..READERS {
+            scope.spawn(|| {
+                start.wait();
+                let lines = count_lines(QUEUES);
+                if lines <= queues.len() {
+                    fail(format!("{lines} lines for {} queues", queues.len()));
+                }
+            });
+        }
+    });
+    for &id in &queues {
+        let gone = call(Sys::msgctl, [id, IPC_RMID, 0]).map_err(io::Error::from_raw_os_error);
+        must(gone, "IPC_RMID");
+    }
+    take(total, "touch");
+    drop(held);
+}
+
+/// How many lines the file at `path` has.
+fn count_lines(path: &str) -> usize {
+    let mut file = must(File::open(path), path);
+    let mut piece = [0; 4096];
+    let mut lines = 0;
+    loop {
+        match must(file.read(&mut piece), path) {
+            0 => return lines,
+            len => lines += piece[..len].iter().filter(|it| **it == b'\n').count(),
+        }
+    }
+}
+
 fn hog(how: &str) -> ! {
     let total = meminfo("MemTotal");
     match how {
@@ -231,6 +278,7 @@ fn hog(how: &str) -> ! {
         "watchers" => take_by_waits(total, true),
         "arguments" => take_by_arguments(total),
         "options" => take_by_options(total),
+        "tables" => take_by_tables(total),
         _ => take(total, how),
     }
     fail("more memory than the machine has")

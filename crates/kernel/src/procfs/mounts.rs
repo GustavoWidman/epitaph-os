@@ -5,7 +5,7 @@ use core::fmt::Write;
 
 use vfs::{MountFlags, MountNs, Path};
 
-use super::text::{Lines, FIELD, SOURCE};
+use super::text::{Lines, Piece, FIELD, SOURCE};
 use crate::{cgroup, namespace::CgroupNs, process::current};
 
 /// How often the mounts the caller sees changed.
@@ -14,9 +14,8 @@ pub(super) fn changes() -> u64 {
 }
 
 /// `/proc/<pid>/mounts`, as seen from `root`.
-pub(super) fn table(mounts: &MountNs, root: &Path) -> Vec<u8> {
-    let mut out = Lines::default();
-    seen_from(mounts, root, |mount, at| {
+pub(super) fn table(mounts: &MountNs, root: &Path, piece: &mut Piece) {
+    seen_from(mounts, root, piece, |out, mount, at| {
         out.push_name(&mount.filesystem_source(), SOURCE);
         out.push(" ");
         out.push_name(at, FIELD);
@@ -29,26 +28,22 @@ pub(super) fn table(mounts: &MountNs, root: &Path) -> Vec<u8> {
             mount.filesystem().options()
         );
     });
-    out.into_bytes()
 }
 
 /// `/proc/<pid>/mountstats`, as seen from `root`.
-pub(super) fn stats(mounts: &MountNs, root: &Path) -> Vec<u8> {
-    let mut out = Lines::default();
-    seen_from(mounts, root, |mount, at| {
+pub(super) fn stats(mounts: &MountNs, root: &Path, piece: &mut Piece) {
+    seen_from(mounts, root, piece, |out, mount, at| {
         out.push("device ");
         out.push_name(&mount.filesystem_source(), SOURCE);
         out.push(" mounted on ");
         out.push_name(at, FIELD);
         let _ = writeln!(out, " with fstype {}", mount.filesystem_name());
     });
-    out.into_bytes()
 }
 
 /// `/proc/<pid>/mountinfo`, as seen from `root`.
-pub(super) fn info(mounts: &MountNs, root: &Path) -> Vec<u8> {
-    let mut out = Lines::default();
-    seen_from(mounts, root, |mount, at| {
+pub(super) fn info(mounts: &MountNs, root: &Path, piece: &mut Piece) {
+    seen_from(mounts, root, piece, |out, mount, at| {
         let dev = mount.filesystem().dev();
         let _ = write!(
             out,
@@ -77,7 +72,6 @@ pub(super) fn info(mounts: &MountNs, root: &Path) -> Vec<u8> {
             mount.filesystem().options()
         );
     });
-    out.into_bytes()
 }
 
 fn mode(read_only: bool) -> &'static str {
@@ -88,13 +82,23 @@ fn mode(read_only: bool) -> &'static str {
     }
 }
 
-/// The root of every mount with the name it has from `root`. One outside
-/// it, such as the initramfs after `switch_root`, is left out.
-fn seen_from(mounts: &MountNs, root: &Path, mut visit: impl FnMut(&Path, &[u8])) {
-    mounts.visit_roots(|mount| {
-        if let Some(at) = mount.name_within(root) {
-            visit(mount, &at);
+/// Has `write` write the root of every mount in `piece`, with the name it has
+/// from `root`. One outside it, such as the initramfs after `switch_root`, is
+/// left out.
+fn seen_from(
+    mounts: &MountNs,
+    root: &Path,
+    piece: &mut Piece,
+    write: impl Fn(&mut Lines, &Path, &[u8]),
+) {
+    mounts.visit_roots_from(piece.from(), |mount| {
+        let takes = piece.takes(mount.mount_id());
+        if takes {
+            if let Some(at) = mount.name_within(root) {
+                write(&mut piece.lines, mount, &at);
+            }
         }
+        takes
     });
 }
 

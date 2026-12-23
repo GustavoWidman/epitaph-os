@@ -19,7 +19,7 @@ use vfs::inotify::LIMITS;
 use super::{
     conf, cpuinfo,
     next_id::NextId,
-    text::{Lines, FIELD},
+    text::{Lines, Piece, FIELD},
     Entry, Table,
 };
 #[cfg(feature = "profile")]
@@ -77,7 +77,7 @@ pub(super) static ROOT: Table = Table {
         ("keys", Entry::File(keys::table)),
         ("kmsg", Entry::Own(|| Ok(Arc::new(syslog::File::open()?)))),
         ("loadavg", Entry::File(loadavg)),
-        ("locks", Entry::File(locks::table)),
+        ("locks", Entry::Long(locks::table)),
         ("meminfo", Entry::File(meminfo)),
         ("partitions", Entry::File(partitions)),
         ("pressure", Entry::Dir(&PRESSURE)),
@@ -119,9 +119,9 @@ static SYS: Table = Table {
 static SYSVIPC: Table = Table {
     id: 15,
     entries: &[
-        ("msg", Entry::File(ipc::msg)),
-        ("sem", Entry::File(ipc::sem)),
-        ("shm", Entry::File(ipc::shm)),
+        ("msg", Entry::Long(ipc::msg)),
+        ("sem", Entry::Long(ipc::sem)),
+        ("shm", Entry::Long(ipc::shm)),
     ],
 };
 
@@ -148,13 +148,13 @@ pub(super) enum NetText {
     /// With the users that things belong to, as a user namespace names them:
     /// that of who opened the file.
     Named(fn(&Net, &UserNs) -> String),
-    /// With names that need not be UTF-8.
-    Bytes(fn(&Net) -> Vec<u8>),
+    /// The same of a table that can be long.
+    Long(fn(&Net, &UserNs, &mut Piece)),
 }
 
 /// The files of `/proc/<pid>/net`.
 pub(super) static NET: [NetFile; 33] = {
-    use NetText::{Bytes, Named, Plain};
+    use NetText::{Long, Named, Plain};
     [
         ("anycast6", Plain(netdev::proc::anycast6)),
         ("arp", Plain(netdev::proc::arp)),
@@ -162,8 +162,8 @@ pub(super) static NET: [NetFile; 33] = {
         ("dev_mcast", Plain(netdev::proc::dev_mcast)),
         ("fib_trie", Plain(netdev::proc::fib_trie)),
         ("fib_triestat", Plain(netdev::proc::fib_triestat)),
-        ("icmp", Named(inet::proc::icmp4)),
-        ("icmp6", Named(inet::proc::icmp6)),
+        ("icmp", Long(inet::proc::icmp4)),
+        ("icmp6", Long(inet::proc::icmp6)),
         ("if_inet6", Plain(netdev::proc::if_inet6)),
         ("igmp", Plain(netdev::proc::igmp)),
         ("igmp6", Plain(netdev::proc::igmp6)),
@@ -178,8 +178,8 @@ pub(super) static NET: [NetFile; 33] = {
             "psched",
             Plain(|_| String::from("000003e8 00000040 000f4240 3b9aca00\n")),
         ),
-        ("raw", Named(inet::proc::raw4)),
-        ("raw6", Named(inet::proc::raw6)),
+        ("raw", Long(inet::proc::raw4)),
+        ("raw6", Long(inet::proc::raw6)),
         ("route", Plain(netdev::proc::route)),
         ("rt_cache", Plain(netdev::proc::rt_cache)),
         ("snmp", Plain(inet::mib::snmp)),
@@ -187,11 +187,11 @@ pub(super) static NET: [NetFile; 33] = {
         ("softnet_stat", Plain(netdev::proc::softnet)),
         ("sockstat", Plain(inet::mib::sockstat)),
         ("sockstat6", Plain(inet::mib::sockstat6)),
-        ("tcp", Named(inet::proc::tcp4)),
-        ("tcp6", Named(inet::proc::tcp6)),
-        ("udp", Named(inet::proc::udp4)),
-        ("udp6", Named(inet::proc::udp6)),
-        ("unix", Bytes(unix::proc_unix)),
+        ("tcp", Long(inet::proc::tcp4)),
+        ("tcp6", Long(inet::proc::tcp6)),
+        ("udp", Long(inet::proc::udp4)),
+        ("udp6", Long(inet::proc::udp6)),
+        ("unix", Long(unix::proc_unix)),
     ]
 };
 

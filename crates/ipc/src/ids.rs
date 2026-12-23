@@ -218,8 +218,13 @@ impl<T> Ids<T> {
 
     /// Every object with its id, in the order of their places.
     pub fn iter(&self) -> impl Iterator<Item = (i32, &Perm, &T)> {
+        self.iter_from(0)
+    }
+
+    /// Those from the place `index` on.
+    pub fn iter_from(&self, index: u32) -> impl Iterator<Item = (i32, &Perm, &T)> {
         self.entries
-            .iter()
+            .range(index..)
             .map(|(&index, entry)| (id_of(index, entry.sequence), &entry.perm, &entry.object))
     }
 
