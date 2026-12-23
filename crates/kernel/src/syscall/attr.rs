@@ -47,8 +47,8 @@ fn lookup(caller: &Caller, dirfd: i32, path: &[u8], flags: AtFlags) -> Result<Pa
     vfs().lookup(caller, dirfd, path, flags)
 }
 
-/// The flags of `struct file_attr` that every filesystem with flags has, each
-/// beside its number there.
+/// The flags of `struct file_attr` and `struct fsxattr` that filesystems here
+/// have, each beside its number there.
 const XFLAGS: [(u32, u64); 5] = [
     (vfs::flags::IMMUTABLE, 0x8),
     (vfs::flags::APPEND, 0x10),
@@ -56,10 +56,51 @@ const XFLAGS: [(u32, u64); 5] = [
     (vfs::flags::NOATIME, 0x40),
     (vfs::flags::NODUMP, 0x80),
 ];
-/// All numbers that `struct file_attr` gives a meaning.
+/// All numbers that these structures give a meaning.
 const KNOWN_XFLAGS: u64 = 0x800f_ffff;
+/// Those of them that a change ignores.
+const READ_ONLY_XFLAGS: u64 = 0x8000_0002;
 /// The bytes of `struct file_attr` as it was first.
 const FILE_ATTR_BYTES: u64 = 24;
+
+/// The size of `struct fsxattr` in words.
+const FSXATTR_WORDS: usize = 7;
+
+/// `flags` as the structures number them.
+fn to_xflags(flags: u32) -> u64 {
+    let has = XFLAGS.iter().filter(|&&(flag, _)| flags & flag != 0);
+    has.map(|&(_, xflag)| xflag).sum()
+}
+
+/// Gives `path` the flags `xflags`, and leaves alone those that the structures
+/// have no number for.
+fn set_xflags(path: &Path, xflags: u64, extents: [u32; 2], project: u32) -> Result<()> {
+    let old = path.inode().file_flags().ok_or(Errno::EOPNOTSUPP)?;
+    // Nothing here has sizes of extents, for writes in place or copies, or
+    // projects.
+    let served = to_xflags(u32::MAX);
+    if xflags & !served & !READ_ONLY_XFLAGS != 0 || extents != [0; 2] || project != 0 {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    let known = XFLAGS.iter().fold(0, |flags, &(flag, _)| flags | flag);
+    let asked = XFLAGS.iter().filter(|&&(_, xflag)| xflags & xflag != 0);
+    let flags = asked.fold(old & !known, |flags, &(flag, _)| flags | flag);
+    path.set_file_flags(&process::cred(), flags)
+}
+
+/// `FS_IOC_FSGETXATTR`, or `FS_IOC_FSSETXATTR` with `set`, on an open file.
+pub fn fsxattr(path: &Path, arg: u64, set: bool) -> Result {
+    let flags = path.inode().file_flags().ok_or(Errno::ENOTTY)?;
+    if set {
+        let [xflags, extent, _, project, copied, ..] = uaccess::read::<[u32; FSXATTR_WORDS]>(arg)?;
+        set_xflags(path, xflags.into(), [extent, copied], project)?;
+    } else {
+        let mut attr = [0; FSXATTR_WORDS];
+        attr[0] = to_xflags(flags) as u32;
+        uaccess::write(arg, &attr)?;
+    }
+    Ok(0)
+}
 
 /// `file_getattr`, or `file_setattr` with `set`.
 pub fn file_attr(dirfd: i32, name: u64, buf: u64, size: u64, flags: u32, set: bool) -> Result {
@@ -86,23 +127,14 @@ pub fn file_attr(dirfd: i32, name: u64, buf: u64, size: u64, flags: u32, set: bo
         read_path(name)?.into()
     };
     let at = with_caller(|caller| lookup(caller, dirfd, &path, flags))?;
-    let old = at.inode().file_flags().ok_or(Errno::EOPNOTSUPP)?;
     if let Some([xflags, extent, project]) = input {
-        // Nothing here has sizes of extents, for writes in place or copies,
-        // or projects.
-        let served: u64 = XFLAGS.iter().map(|&(_, xflag)| xflag).sum();
-        if xflags & !served != 0 || extent as u32 != 0 || project != 0 {
-            return Err(Errno::EOPNOTSUPP);
-        }
-        let asked = XFLAGS.iter().filter(|&&(_, xflag)| xflags & xflag != 0);
-        let known = XFLAGS.iter().fold(0, |flags, &(flag, _)| flags | flag);
-        let flags = asked.fold(old & !known, |flags, &(flag, _)| flags | flag);
-        at.set_file_flags(&process::cred(), flags)?;
+        // The upper half of `extent` is the number of extents, only to read.
+        let extents = [extent as u32, (project >> 32) as u32];
+        set_xflags(&at, xflags, extents, project as u32)?;
     } else {
-        let has = XFLAGS.iter().filter(|&&(flag, _)| old & flag != 0);
-        let xflags: u64 = has.map(|&(_, xflag)| xflag).sum();
+        let flags = at.inode().file_flags().ok_or(Errno::EOPNOTSUPP)?;
         let mut attr = vec![0; size as usize];
-        attr[..size_of::<u64>()].copy_from_slice(&xflags.to_ne_bytes());
+        attr[..size_of::<u64>()].copy_from_slice(&to_xflags(flags).to_ne_bytes());
         uaccess::copy_to_user(buf, &attr)?;
     }
     Ok(0)

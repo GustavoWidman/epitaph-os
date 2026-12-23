@@ -1,9 +1,11 @@
 //! The flag ioctls and file attributes describe the same inode.
 use cases::identity::{expect, must};
-use cases::raw::{call, Sys, EPERM};
+use cases::raw::{call, Sys, EOPNOTSUPP, EPERM};
 use std::fs::{self, File};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::FileExt;
+
+const FS_XFLAG_NODUMP: u32 = 0x80;
 
 fn main() {
     check("/inode-flags", true);
@@ -117,6 +119,11 @@ fn check(path: &str, ext4: bool) {
         ];
         must(call(Sys::file_getattr, args), "file_getattr");
         expect(attr[0], u64::from((flag >> 1) | 0xc0), "xflags");
+        expect(
+            xflags(file.as_raw_fd()),
+            Ok((flag >> 1) | 0xc0),
+            "xflags by ioctl",
+        );
         attr[0] = 0;
         must(
             call(
@@ -127,5 +134,35 @@ fn check(path: &str, ext4: bool) {
         );
         expect(get(), orig, "cleared");
     }
+    must(
+        set_xflags(file.as_raw_fd(), FS_XFLAG_NODUMP, 0),
+        "set xflags by ioctl",
+    );
+    expect(get(), orig | 0x40, "flags that the ioctl set");
+    // One that only the kernel sets, which is ignored.
+    must(
+        set_xflags(file.as_raw_fd(), 0x2, 0),
+        "clear xflags by ioctl",
+    );
+    expect(get(), orig, "flags that the ioctl cleared");
+    let refused = [(1 << 25, 0), (0, 7)];
+    for (flags, project) in refused {
+        let set = set_xflags(file.as_raw_fd(), flags, project);
+        expect(set, Err(EOPNOTSUPP), "xflags or a project it has not");
+    }
     must(fs::remove_file(path), "remove");
+}
+
+/// The flags of `struct fsxattr` that `fd` has.
+fn xflags(fd: RawFd) -> Result<u32, i32> {
+    let mut attr = [u32::MAX; 7];
+    let args = [fd as u64, 0x801c_581f, attr.as_mut_ptr() as u64];
+    call(Sys::ioctl, args)?;
+    expect(&attr[1..], &[0; 6][..], "the rest of the attributes");
+    Ok(attr[0])
+}
+
+fn set_xflags(fd: RawFd, flags: u32, project: u32) -> Result<u64, i32> {
+    let attr = [flags, 0, 0, project, 0, 0, 0];
+    call(Sys::ioctl, [fd as u64, 0x401c_5820, attr.as_ptr() as u64])
 }
