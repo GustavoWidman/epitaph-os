@@ -704,11 +704,11 @@ fn an_orphan_does_not_wait_for_a_shut_window() {
 /// was to fill it got lost.
 #[test]
 fn a_window_that_shut_over_lost_data() {
-    // With the last whole segment, a multiple of the scale.
-    let tail = 88;
+    // A multiple of the scale, which goes out before anything is acknowledged.
+    let (whole, tail) = (9, 24);
     let mss = 1448;
     let config = Config {
-        receive_buffer: 11 * mss + tail,
+        receive_buffer: whole * mss + tail,
         nodelay: true,
         ..config()
     };
@@ -720,7 +720,7 @@ fn a_window_that_shut_over_lost_data() {
         lost |= drop;
         drop
     }));
-    let data = pattern(11 * mss + tail, 76);
+    let data = pattern(whole * mss + tail, 76);
     let mut written = 0;
     net.act(true, |host, now, out| {
         host.write(now, client, &data, &mut written, out)

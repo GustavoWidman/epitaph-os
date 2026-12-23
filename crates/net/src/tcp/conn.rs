@@ -2933,8 +2933,13 @@ mod tests {
         assert_eq!((sent.len(), sent[3].len()), (4, 100));
         // Of the second write the end waits, until the first one's arrived.
         assert_eq!(write(&mut tx).len(), 3);
+        let mut arrived = answers(&mut rx, Instant(0), &sent);
+        // The end of the first is acknowledged by a timer.
+        let mut late = Vec::new();
+        rx.on_timer(rx.deadline().unwrap(), &mut late);
+        arrived.extend(late.into_iter().map(segment));
         let mut more = Vec::new();
-        for answer in answers(&mut rx, Instant(0), &sent) {
+        for answer in arrived {
             tx.input(Instant(0), &answer, &mut more);
         }
         assert_eq!((more.len(), segment(more.remove(0)).len()), (1, 100));

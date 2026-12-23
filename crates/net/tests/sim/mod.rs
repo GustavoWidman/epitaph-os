@@ -248,7 +248,7 @@ impl Host {
             sink.extend_from_slice(bytes.as_slice());
             read = true;
         }
-        if read {
+        if read && connection.answer_read() {
             connection.output(now, out);
         }
     }
