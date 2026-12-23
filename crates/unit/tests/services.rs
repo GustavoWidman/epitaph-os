@@ -787,7 +787,7 @@ fn status_lines_stay_in_the_journal_while_the_console_is_in_use() {
     world.start("other.service");
     world.start("login.service");
     world.start("probe.service");
-    let started = "probe.service: started";
+    let started = "Started probe.service.";
     assert!(world.journal.range().any(|n| {
         let entry = world.journal.get(n).unwrap();
         entry.message.starts_with(started.as_bytes())

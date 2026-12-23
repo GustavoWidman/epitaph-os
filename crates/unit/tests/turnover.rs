@@ -42,6 +42,7 @@ static ALLOCATOR: Counting = Counting;
 fn forget_records(world: &mut World) {
     world.started = Vec::new();
     world.log = Vec::new();
+    world.said = Vec::new();
     world.console = Vec::new();
     world.job_events = Vec::new();
     world.finished = Vec::new();

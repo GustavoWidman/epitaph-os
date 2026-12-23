@@ -306,8 +306,15 @@ impl<F: Files> Manager<F> {
         let next = commands_of(self.socket(unit), phase)
             .get(index + 1)
             .cloned();
+        let setting = match phase {
+            Phase::StartPre => "ExecStartPre",
+            Phase::StartPost => "ExecStartPost",
+            Phase::StopPre => "ExecStopPre",
+            Phase::StopPost => "ExecStopPost",
+            _ => "n/a",
+        };
+        self.log_exit(unit, "Control process", setting, exit, good);
         if !good {
-            self.log_unit(unit, 5, format!("control process exited, {exit}"));
             self.socket_command_ended(unit, Some(failure));
         } else if let Some(next) = next {
             self.socket_state(unit).command += 1;
@@ -421,7 +428,14 @@ impl<F: Files> Manager<F> {
     }
 
     pub(super) fn socket_timeout(&mut self, unit: UnitId) {
-        self.log_unit(unit, 4, "it took too long");
+        let text = match self.socket_state(unit).phase {
+            Phase::Cleaning => "Cleaning timed out. killing.",
+            Phase::StartPre | Phase::Opening | Phase::StartPost => {
+                "Starting timed out. Terminating."
+            }
+            _ => "Stopping timed out. Killing.",
+        };
+        self.log_unit(unit, 4, text);
         let state = self.socket_state(unit);
         if state.phase == Phase::Cleaning {
             state.clean_failed = Some("timeout");

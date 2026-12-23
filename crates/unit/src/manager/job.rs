@@ -139,6 +139,8 @@ pub(super) struct Job {
     pub state: JobState,
     pub irreversible: bool,
     pub ignore_order: bool,
+    /// The log says that it is under way.
+    pub announced: bool,
     pub deadline: Option<Usec>,
     /// The clients that wait for it.
     pub clients: Vec<u64>,
@@ -237,10 +239,9 @@ impl<F: Files> Manager<F> {
             self.validate_load(unit, true)?;
         }
         let canonical = self.name_of(unit);
-        let perpetual = matches!(canonical.as_str(), "-.slice" | "system.slice" | "-.mount");
         // A start can wait for an external device, but the manager has
         // no way to restart one or to stop a perpetual unit.
-        if kind.is_stop() && perpetual
+        if kind.is_stop() && canonical.is_perpetual()
             || kind == JobKind::Restart && canonical.kind() == Kind::Device
         {
             return Err(Refusal::NotApplicable(canonical.clone(), kind));
@@ -361,6 +362,7 @@ impl<F: Files> Manager<F> {
                     if changed || kind == JobKind::Reload {
                         job.kind = merged;
                         job.state = JobState::Waiting;
+                        job.announced = false;
                     }
                     job.irreversible |= irreversible;
                     job.ignore_order |= ignore_order;
@@ -387,6 +389,7 @@ impl<F: Files> Manager<F> {
                 state: JobState::Waiting,
                 irreversible,
                 ignore_order,
+                announced: false,
                 deadline,
                 clients: Vec::new(),
                 requesters: Vec::new(),
@@ -451,6 +454,8 @@ impl<F: Files> Manager<F> {
                     job.state = JobState::Waiting;
                 }
             }
+            // The unit is where the job was to bring it.
+            Err(JobResult::Done) => self.end_job(id, JobResult::Done, true),
             Err(result) => self.finish_job(id, result),
         }
     }
@@ -534,11 +539,6 @@ impl<F: Files> Manager<F> {
             }
             JobKind::Stop | JobKind::Restart => {
                 if after.is_down() {
-                    // The job goes on as a start, whose end has its own message.
-                    if job.kind == JobKind::Restart {
-                        let described = self.units[unit].unit.description.clone();
-                        self.log_unit(unit, 6, format!("stopped {described}"));
-                    }
                     self.finish_job(id, JobResult::Done);
                 } else if after != Active::Deactivating {
                     self.finish_job(id, JobResult::Failed);
@@ -552,14 +552,24 @@ impl<F: Files> Manager<F> {
 
     /// Ends a job, and fails those that needed it to succeed.
     pub(super) fn finish_job(&mut self, id: JobId, result: JobResult) {
-        let Some(job) = self.jobs.get_mut(&id) else {
+        self.end_job(id, result, false);
+    }
+
+    /// Ends a job. The log has nothing about one that did `nothing`.
+    fn end_job(&mut self, id: JobId, result: JobResult, nothing: bool) {
+        let Some(job) = self.jobs.get(&id) else {
             return;
         };
         let unit = job.unit;
         let kind = job.kind;
+        if !nothing {
+            self.log_job_end(unit, id, kind, result);
+        }
+        let job = self.jobs.get_mut(&id).expect("looked up above");
         if kind == JobKind::Restart && result == JobResult::Done {
             job.kind = JobKind::Start;
             job.state = JobState::Waiting;
+            job.announced = false;
             self.queue_neighbours(unit);
             // Its place in the order was that of a stop.
             self.untangle();
@@ -581,11 +591,11 @@ impl<F: Files> Manager<F> {
                 JobKind::Stop => self.fail_starts(unit, &[Dep::ConflictedBy]),
                 _ => {}
             }
-            if matches!(result, JobResult::Dependency | JobResult::Timeout)
-                && kind == JobKind::Start
-                && self.active(unit).is_down()
-            {
-                self.start_related(unit, Dep::OnFailure);
+            if matches!(result, JobResult::Dependency | JobResult::Timeout) {
+                self.log_job_failure(unit, kind, result);
+                if kind == JobKind::Start && self.active(unit).is_down() {
+                    self.start_related(unit, Dep::OnFailure);
+                }
             }
         }
     }
@@ -598,8 +608,6 @@ impl<F: Files> Manager<F> {
                 matches!(kind, JobKind::Start | JobKind::VerifyActive)
             };
             if let Some(job) = self.units[other].job.filter(starts) {
-                let name = self.name(unit);
-                self.log_unit(other, 3, format!("not started: {name} did not start"));
                 self.finish_job(job, JobResult::Dependency);
             }
         }
@@ -626,30 +634,7 @@ impl<F: Files> Manager<F> {
             requesters: job.requesters,
         });
         self.reconsider_deferred = true;
-        let verb = match job.kind {
-            JobKind::Start | JobKind::VerifyActive | JobKind::ReloadOrStart => "started",
-            JobKind::Stop => "stopped",
-            JobKind::Reload => "reloaded",
-            JobKind::Restart => "restarted",
-            JobKind::Nothing => "left alone",
-        };
         let name = self.name(unit);
-        let described = self.units[unit].unit.description.clone();
-        match result {
-            JobResult::Done if self.units[unit].conditions == Some(false) => {}
-            JobResult::Done => self.log(Some(name.clone()), 6, format!("{verb} {described}")),
-            JobResult::Canceled => {
-                self.log(
-                    Some(name.clone()),
-                    7,
-                    format!("{} job replaced", job.kind.as_str()),
-                );
-            }
-            _ => {
-                let text = format!("not {verb} ({}): {described}", result.as_str());
-                self.log(Some(name.clone()), 3, text);
-            }
-        }
         for client in job.clients {
             self.actions.push(Action::Finished {
                 client,
@@ -687,7 +672,9 @@ impl<F: Files> Manager<F> {
         };
         let unit = job.unit;
         let action = self.units[unit].unit.job_timeout_action;
-        self.log_unit(unit, 4, "its job took too long");
+        let kind = job.kind.as_str();
+        let text = format!("Job {}/{kind} timed out.", self.name_of(unit));
+        self.log_unit(unit, 4, text);
         self.finish_job(id, JobResult::Timeout);
         if action != EmergencyAction::None {
             self.emergency(unit, action, "had a job that took too long");
