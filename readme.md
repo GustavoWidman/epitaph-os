@@ -362,7 +362,7 @@ module to its flake:
 
 ```nix
 {
-  inputs.epitaph.url = "github:GustavoWidman/epitaph-os";
+  inputs.epitaph.url = "github:GustavoWidman/epitaph-os/stable";
   outputs = { nixpkgs, epitaph, ... }: {
     nixosConfigurations.machine = nixpkgs.lib.nixosSystem {
       modules = [
@@ -374,6 +374,9 @@ module to its flake:
   };
 }
 ```
+
+`stable` is the last release. [a binary cache](docs/installed.md#updates-and-the-binary-cache) has it
+built, and without the cache nix compiles it, which takes a few minutes.
 
 then switch and restart:
 

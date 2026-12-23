@@ -1,85 +1,139 @@
 name: release
 
-# A version tag on a checked commit of `main` gets a release with what an
-# installed machine takes, for each architecture, once such a machine has run
-# with it. nixos/installed/release.json names the release that machines
-# use, by the hashes that the summary of the last job shows.
+# A push to `main` with a version that has no release yet gets one: the
+# package of the flake is built for each architecture and goes into the binary
+# cache, a machine takes it from there and boots it, and only then there are a
+# tag, a release and a new `stable`. What fails on the way leaves the release
+# before it in place. See docs/testing.md.
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+
+# One release after another, in the order of the merges.
+concurrency:
+  group: release
+  queue: max
 
 permissions:
   contents: read
 
 env:
   CARGO_INCREMENTAL: "0"
+  NIKS3_SERVER_URL: https://cache.r3dlust.com
+  CACHE_KEY: cache.r3dlust.com-1:Wdkf9mes2ued0P7C7CL3Jax1b4KPuJwQpM3h4G/Z+yI=
 
 defaults:
   run:
-    # The profile alone sends Nix to the registry for another copy of
-    # nixpkgs just to find bash.
-    shell: nix develop --inputs-from . /tmp/shell --command bash -euo pipefail {0}
+    shell: bash
 
 jobs:
-  commit:
-    name: A checked commit of main
+  version:
+    name: A version without a release
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.find.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Look for the release of this version
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          test -n "$version"
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft | not) | .tag_name')
+          if grep --quiet --line-regexp --fixed-strings "v$version" <<< "$releases"; then
+            echo "v$version is released"
+          else
+            echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          fi
+
+  checked:
+    name: Checks that passed for this tree
+    needs: version
+    if: ${{ needs.version.outputs.tag != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
     permissions:
       actions: read
       contents: read
-    defaults:
-      run:
-        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Require a commit of main that passed its checks
+      - name: Wait for a run of check that passed
         env:
           GH_TOKEN: ${{ github.token }}
-        run: .github/scripts/release-commit.sh "$GITHUB_REPOSITORY" "$(git rev-parse HEAD)"
+        run: .github/scripts/checked.py "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$(git rev-parse 'HEAD^{tree}')"
 
-  build:
-    name: ${{ matrix.arch }}
-    needs: commit
-    runs-on: ubuntu-24.04
+  package:
+    name: Package for ${{ matrix.arch }}
+    needs: checked
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       matrix:
-        arch: [x86_64, aarch64]
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    outputs:
+      x86_64: ${{ steps.build.outputs.x86_64 }}
+      aarch64: ${{ steps.build.outputs.aarch64 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup
+      - uses: nixbuild/nix-quick-install-action@e0ea8f6061c766e5c1d927cea8be769a1c5108a9 # v36
         with:
-          cache: release
-      - name: Require the version that the tag names
+          github_access_token: ${{ github.token }}
+      - uses: Mic92/niks3-action@53fc4d8be8e7f3693e1a6be91eede40590b0d1d2 # v1.12.0
+        id: cache
+        with:
+          server-url: ${{ env.NIKS3_SERVER_URL }}
+          skip-push: true
+      - name: Let the next steps write to the cache
+        env:
+          NIKS3_BIN: ${{ steps.cache.outputs.binary-dir }}/niks3
+          NIKS3_AUTH_TOKEN_SCRIPT: ${{ steps.cache.outputs.auth-token-script }}
         run: |
-          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
-          test "$GITHUB_REF_NAME" = "v$version"
+          .github/scripts/cache.sh check
+          printf '%s\n' "NIKS3_BIN=$NIKS3_BIN" "NIKS3_AUTH_TOKEN_SCRIPT=$NIKS3_AUTH_TOKEN_SCRIPT" >> "$GITHUB_ENV"
       - name: Build the package
+        id: build
         env:
           ARCH: ${{ matrix.arch }}
         run: |
-          cargo xtask package "$ARCH" package
+          nix build .#epitaph --print-build-logs
+          echo "$ARCH=$(readlink result)" >> "$GITHUB_OUTPUT"
+      - name: Pack the archive
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
           mkdir dist
-          tar --create --sort=name --owner=0 --group=0 --numeric-owner --mtime=@1 \
-            --directory package . | gzip --no-name > "dist/epitaph-$ARCH.tar.gz"
+          tar --create --dereference --hard-dereference --sort=name --owner=0 --group=0 \
+            --numeric-owner --mode=u+w --mtime=@1 --directory "$(readlink result)" . |
+            gzip --no-name > "dist/epitaph-$ARCH.tar.gz"
           cd dist
           sha256sum "epitaph-$ARCH.tar.gz" > "epitaph-$ARCH.tar.gz.sha256"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.arch }}
           path: dist/
+      - name: Upload the package
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: .github/scripts/cache.sh upload "$ARCH-linux" "$(readlink result)"
 
-  # The archives themselves, on the machine that the `nixos-installed` boots of
-  # check.yml take through its lives with a kernel for debugging.
+  # The machine that the `nixos-installed` boots of check.yml take through its
+  # lives with a kernel for debugging, here with what a machine downloads.
   boot:
     name: Installed on ${{ matrix.arch }} (${{ matrix.lives }})
-    needs: build
+    needs: package
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    permissions:
-      actions: read
-      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -87,20 +141,37 @@ jobs:
         # No more than two at a time: with four emulated machines on a runner,
         # systemd gives up on the disk of /boot after its 90 s.
         lives: [confirmed failed, leave hang]
+    defaults:
+      run:
+        # The profile alone sends Nix to the registry for another copy of
+        # nixpkgs just to find bash.
+        shell: nix develop --inputs-from . /tmp/shell --command bash -euo pipefail {0}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
         with:
           cache: release
-      - name: Fetch the package
+      - name: Fetch the package that the module gives a machine, and build nothing
         env:
-          GH_TOKEN: ${{ github.token }}
-          ARCH: ${{ matrix.arch }}
+          SYSTEM: ${{ matrix.arch }}-linux
+          BUILT: ${{ needs.package.outputs[matrix.arch] }}
+          MACHINE: |
+            let
+              flake = builtins.getFlake
+                "github:${builtins.getEnv "GITHUB_REPOSITORY"}/${builtins.getEnv "GITHUB_SHA"}";
+            in
+            (flake.inputs.nixpkgs.lib.nixosSystem {
+              modules = [
+                flake.nixosModules.default
+                { nixpkgs.hostPlatform = builtins.getEnv "SYSTEM"; }
+              ];
+            }).config.boot.epitaph.package
         run: |
-          gh run download "$GITHUB_RUN_ID" --name "release-$ARCH" --dir dist
-          (cd dist && sha256sum --check "epitaph-$ARCH.tar.gz.sha256")
-          mkdir package
-          tar --extract --gzip --file "dist/epitaph-$ARCH.tar.gz" --directory package
+          nix build --out-link package --impure --expr "$MACHINE" --max-jobs 0 \
+            --option always-allow-substitutes false \
+            --option extra-substituters "$NIKS3_SERVER_URL" \
+            --option extra-trusted-public-keys "$CACHE_KEY"
+          test "$(readlink package)" = "$BUILT"
       - name: Take an installed machine through its life
         timeout-minutes: 50
         env:
@@ -122,35 +193,74 @@ jobs:
           if-no-files-found: ignore
 
   publish:
-    needs: boot
+    name: Tag and release
+    needs: [version, boot]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       actions: read
       contents: write
-    defaults:
-      run:
-        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Fetch the packages
+      - name: Publish the archives
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh run download "$GITHUB_RUN_ID" --pattern 'release-*' --dir dist
-      - name: Publish them
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          # The commit of an annotated tag is on the line after the tag's own.
+          tagged=$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}" | tail -n 1 | cut -f 1)
+          if [ -n "$tagged" ] && [ "$tagged" != "$GITHUB_SHA" ]; then
+            echo "$TAG is $tagged, not $GITHUB_SHA" >&2
+            exit 1
+          fi
+          gh run download "$GITHUB_RUN_ID" --pattern 'release-*' --dir dist
+          for sum in dist/*/*.sha256; do
+            (cd "${sum%/*}" && sha256sum --check "${sum##*/}")
+          done
+          # A draft until it has every file. The tag comes with the release.
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --generate-notes dist/*/*
+
+  stable:
+    name: Move stable
+    needs: [version, package, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A push needs to see that the branch moves forward.
+          fetch-depth: 0
+          filter: blob:none
+      - uses: nixbuild/nix-quick-install-action@e0ea8f6061c766e5c1d927cea8be769a1c5108a9 # v36
+        with:
+          github_access_token: ${{ github.token }}
+      - uses: Mic92/niks3-action@53fc4d8be8e7f3693e1a6be91eede40590b0d1d2 # v1.12.0
+        id: cache
+        with:
+          server-url: ${{ env.NIKS3_SERVER_URL }}
+          skip-push: true
+      - name: Point the cache and then the branch at the release
         env:
-          GH_TOKEN: ${{ github.token }}
+          MOVE_STABLE: ${{ vars.MOVE_STABLE }}
+          NIKS3_BIN: ${{ steps.cache.outputs.binary-dir }}/niks3
+          NIKS3_AUTH_TOKEN_SCRIPT: ${{ steps.cache.outputs.auth-token-script }}
+          TAG: ${{ needs.version.outputs.tag }}
+          X86_64: ${{ needs.package.outputs.x86_64 }}
+          AARCH64: ${{ needs.package.outputs.aarch64 }}
         run: |
-          (cd dist && for sum in */*.sha256; do (cd "${sum%/*}" && sha256sum --check "${sum##*/}"); done)
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
-            --generate-notes dist/*/*
-      - name: Show the release.json of this version
-        run: |
-          hash() { echo "sha256-$(openssl dgst -sha256 -binary "dist/release-$1/epitaph-$1.tar.gz" | base64)"; }
-          {
-            echo '```json'
-            jq --null-input --arg version "${GITHUB_REF_NAME#v}" \
-              --arg x86_64 "$(hash x86_64)" --arg aarch64 "$(hash aarch64)" \
-              '{$version, hashes: {$x86_64, $aarch64}}'
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          # A run that is repeated late.
+          if git merge-base --is-ancestor "$GITHUB_SHA" origin/stable; then
+            echo "stable has $TAG"
+            exit
+          fi
+          .github/scripts/cache.sh pin x86_64-linux "$X86_64"
+          .github/scripts/cache.sh pin aarch64-linux "$AARCH64"
+          if [ "$MOVE_STABLE" != true ]; then
+            echo "::notice::stable stays: the variable MOVE_STABLE of the repository is not true"
+            exit
+          fi
+          # Git refuses to move it anywhere but forward.
+          git push origin "$GITHUB_SHA:refs/heads/stable"
