@@ -12,6 +12,8 @@ use cases::{fail, raw, sys, trace::*};
 const X86_64: bool = cfg!(target_arch = "x86_64");
 /// The trap flag, with which x86_64 steps. The tracer never sees it.
 const TRAP_FLAG: u64 = 1 << 8;
+/// What DR6 has of a step and of the four breakpoints.
+const CAUSES: u64 = 1 << 14 | 0xf;
 
 /// Four instructions that do nothing and a return.
 #[unsafe(naked)]
@@ -64,19 +66,50 @@ fn enter(pid: Pid, function: extern "C" fn()) -> u64 {
     start
 }
 
+/// Whether the CPU says that it is a hypervisor's.
+#[cfg(target_arch = "x86_64")]
+fn is_guest() -> bool {
+    std::arch::x86_64::__cpuid(1).ecx & 1 << 31 != 0
+}
+
+#[cfg(target_arch = "aarch64")]
+fn is_guest() -> bool {
+    false
+}
+
+/// Whether DR6 was empty at a step, so that the kernel could not know what
+/// stopped the tracee and says what it says of an `int1`. Hyper-V on an
+/// Intel Xeon 8573C loses DR6 before the guest reads it, some five times in a
+/// million steps, and Linux reports the same there.
+fn lost_its_cause(pid: Pid, info: &SigInfo) -> bool {
+    is_guest()
+        && (info.signo, info.code) == (SIGTRAP, TRAP_BRKPT)
+        && must(debug_register(pid, 6), "DR6") & CAUSES == 0
+}
+
 fn steps_over_instructions() {
     let pid = traced(0, pause);
     let start = enter(pid, slide);
+    let mut lost = 0;
     for n in 1..=3 {
         let info = step(pid);
         let registers = Registers::of(pid);
         let pc = registers.pc();
         expect(pc, start + n * NOP, "the program counter after a step");
-        expect((info.signo, info.code), (SIGTRAP, TRAP_TRACE), "a step");
+        // Two in three steps are more than a host loses.
+        if lost == 0 && lost_its_cause(pid, &info) {
+            lost += 1;
+        } else {
+            expect((info.signo, info.code), (SIGTRAP, TRAP_TRACE), "a step");
+        }
         expect(info.address(), pc, "where a step stopped");
         if X86_64 {
             expect(registers.flags() & TRAP_FLAG, 0, "the trap flag");
         }
+    }
+    if lost != 0 {
+        let line = format!("ptrace_step: the host lost the cause of {lost} of 3 steps\n");
+        must(std::fs::write("/dev/console", line), "/dev/console");
     }
     put_down(pid);
 }
