@@ -19,6 +19,7 @@ use vfs::{AccessMode, FileType, Inode, OpenFile, Path, Result};
 
 use super::{description_released, shown_owner, Entry, FileLocks, Owner};
 use crate::{
+    fs::text::Place,
     process::{
         self, current,
         signal::{self, Restart},
@@ -143,14 +144,27 @@ impl Leases {
             .min()
     }
 
-    /// Writes the leases on the file with `key` in `piece`. Returns how many
-    /// there are.
-    pub(super) fn list(&mut self, locks: &FileLocks, key: u64, piece: &mut Piece) -> u64 {
+    /// Writes the leases on the file whose place is `at` in `piece`, unless
+    /// that is past them.
+    pub(super) fn list(&mut self, locks: &FileLocks, at: u64, piece: &mut Piece) {
+        const KIND: u64 = 1;
+        let last = piece.last();
+        let from = match last.within {
+            _ if last.at != at => 0,
+            KIND => last.key[1] as usize + 1,
+            _ => return,
+        };
         self.expire(locks);
         let (dev, ino) = locks.id;
-        for (index, lease) in self.held.iter().enumerate() {
-            if !piece.takes_at(key, index as u64) {
-                continue;
+        for (index, lease) in self.held.iter().enumerate().skip(from) {
+            let place = Place {
+                at,
+                within: KIND,
+                key: [0, index as u128],
+                ..Place::default()
+            };
+            if !piece.passes(place) {
+                return;
             }
             let pid = shown_owner(lease.owner.pid);
             if pid == 0 {
@@ -189,7 +203,6 @@ impl Leases {
                 }
             }
         }
-        self.held.len() as u64
     }
 }
 

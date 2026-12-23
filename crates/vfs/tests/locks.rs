@@ -102,6 +102,12 @@ fn agrees_with_a_model_of_every_byte() {
         assert!(runs.is_sorted_by_key(|&(first, owner, ..)| (owner, first)));
         runs.sort_by_key(|&(first, owner, ..)| (first, owner));
         assert_eq!(runs, model.runs());
+        // From any place on, whether a lock starts there or not.
+        let place = (next(OWNERS as u64) as usize, next(BYTES));
+        let starts = |held: &Lock<usize>| (held.owner, held.span.first);
+        let rest: Vec<_> = locks.after(Some(place)).map(|held| starts(&held)).collect();
+        let all = locks.after(None).map(|held| starts(&held));
+        assert_eq!(rest, all.filter(|&at| at > place).collect::<Vec<_>>());
     }
     assert!(
         given > 1000 && refused > 1000,
