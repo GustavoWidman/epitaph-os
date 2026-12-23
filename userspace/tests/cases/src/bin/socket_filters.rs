@@ -4,7 +4,8 @@
 //! datagram from its IP header and a raw IPv6 one from its payload, and may
 //! ask for the ethertype and interface a packet came with. What it keeps
 //! off a TCP socket is not acknowledged and comes again. Accepted
-//! connections have the filter of their listener.
+//! connections have the filter of their listener. On a packet socket one may
+//! ask for the VLAN tag, which is beside the frame.
 
 use std::ffi::c_int;
 use std::net::SocketAddr;
@@ -14,6 +15,7 @@ use std::time::{Duration, Instant};
 use cases::ev::{EINVAL, EPERM};
 use cases::fail;
 use cases::net::*;
+use cases::networks::Machine;
 use cases::packet::*;
 
 const SO_DETACH_FILTER: c_int = 27;
@@ -29,7 +31,12 @@ const LD_W_ABS: u16 = 0x20;
 const SKF_AD_PROTOCOL: u32 = 0xffff_f000;
 const SKF_AD_PKTTYPE: u32 = SKF_AD_PROTOCOL + 4;
 const SKF_AD_IFINDEX: u32 = SKF_AD_PROTOCOL + 8;
+const SKF_AD_VLAN_TAG: u32 = SKF_AD_PROTOCOL + 44;
+const SKF_AD_VLAN_TAG_PRESENT: u32 = SKF_AD_PROTOCOL + 48;
+const SKF_AD_VLAN_TPID: u32 = SKF_AD_PROTOCOL + 60;
 const ALL: u32 = u32::MAX;
+
+const ETH_P_8021Q: u16 = 0x8100;
 
 fn main() {
     refusals();
@@ -37,6 +44,7 @@ fn main() {
     raw_v4();
     raw_v6();
     tcp();
+    vlan();
 }
 
 /// A program that keeps `keep` bytes of packets for which every load gives
@@ -134,6 +142,49 @@ fn udp() {
         must(detach(&receiver), "SO_DETACH_FILTER");
         put(b"other");
         expect(next(&receiver, WAIT_MS), b"other", "without a filter");
+    }
+}
+
+/// Two frames of one type cross a link, one of them in a VLAN: a filter
+/// tells them apart by the tag alone.
+fn vlan() {
+    let (here, there) = (Machine::new(), Machine::new());
+    here.join("eth0", &there, "eth0");
+    let end = there.index("eth0");
+    let watch = |loads: &[(u16, u32, u32)]| {
+        let fd = there.on(|| bound(SOCK_RAW, ETH_P_ALL, end));
+        let mut all = vec![(LD_H_ABS, 12, ETH_P_TEST.into())];
+        all.extend(loads);
+        must(attach(&fd, &every(&all, ALL)), "SO_ATTACH_FILTER");
+        fd
+    };
+    let tagged = watch(&[
+        (LD_B_ABS, SKF_AD_VLAN_TAG_PRESENT, 1),
+        (LD_H_ABS, SKF_AD_VLAN_TAG, 0x6005),
+        (LD_W_ABS, SKF_AD_VLAN_TPID, ETH_P_8021Q.into()),
+    ]);
+    let plain = watch(&[
+        (LD_B_ABS, SKF_AD_VLAN_TAG_PRESENT, 0),
+        (LD_H_ABS, SKF_AD_VLAN_TAG, 0),
+    ]);
+    let sender = here.on(|| bound(SOCK_RAW, ETH_P_TEST, here.index("eth0")));
+    let put = |ethertype: u16, payload: &[u8]| {
+        let mut frame = frame(ethertype, payload);
+        frame[..6].fill(0xff);
+        frame.resize(60, 0);
+        must(send(&sender, &frame, 0), "send of a frame");
+    };
+    let tag = [&[0x60, 0x05][..], &ETH_P_TEST.to_be_bytes(), b"in a VLAN"].concat();
+    put(ETH_P_8021Q, &tag);
+    put(ETH_P_TEST, b"in none");
+    for (fd, want) in [(&tagged, &b"in a VLAN"[..]), (&plain, b"in none")] {
+        let got = next(fd, WAIT_MS).unwrap_or_default();
+        if got.get(14..14 + want.len()) != Some(want) {
+            fail(format!("a filter for a frame {want:?} gave {got:?}"));
+        }
+        if let Some(more) = next(fd, 0) {
+            fail(format!("a filter for a frame {want:?} also gave {more:?}"));
+        }
     }
 }
 
