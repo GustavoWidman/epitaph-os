@@ -34,6 +34,7 @@ pub mod diag;
 pub mod exception;
 pub mod frag;
 pub mod gso;
+pub mod hash;
 pub mod icmp;
 pub mod ip;
 pub mod multicast;

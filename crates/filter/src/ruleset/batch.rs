@@ -10,7 +10,10 @@ use alloc::{
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use abi::Errno;
-use net::netlink::{flags as nlm, messages, Header, Message, Writer};
+use net::{
+    hash::Secret,
+    netlink::{flags as nlm, messages, Header, Message, Writer},
+};
 
 use super::{
     table_flag,
@@ -24,7 +27,6 @@ use crate::{
     expr::{self, Build, Counter, Expression, Kind, Place, Use},
     hooks::Hooks,
     ipset::Allowance,
-    map::Secret,
     set::{flag, Element, Elements, Fixed, Leaving, Set, Shape, View},
     wire::{blame, Asker, Attrs, Generic, Refused, Result},
 };

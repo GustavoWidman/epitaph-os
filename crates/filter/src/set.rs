@@ -18,13 +18,13 @@ use core::{
 };
 
 use abi::Errno;
-use net::Instant;
+use net::{hash::Secret, Instant};
 
 use crate::{
     data::{Data, Value},
     expr::{need, Expression},
     lock::Lock,
-    map::{Map, Secret},
+    map::Map,
     ruleset::{Blob, Name},
     wire::Result,
 };
