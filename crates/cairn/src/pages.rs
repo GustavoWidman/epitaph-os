@@ -119,8 +119,8 @@ impl<B: Block> Pages<B> {
     }
 
     /// Writes the pages that `goes` says from the block `from` on, up to
-    /// `most` bytes, and returns the block of the next one. Neighbours go
-    /// together.
+    /// `most` bytes, and returns the block of the next one. The device gets
+    /// many at a time, also of those that lie apart.
     fn write_some(
         &self,
         disk: &mut impl Device<Block = B>,
@@ -134,16 +134,14 @@ impl<B: Block> Pages<B> {
             .range(from..)
             .filter(|(_, page)| goes(page))
             .peekable();
-        while let Some((&block, first)) = pages.next_if(|_| sent < most) {
-            let mut next = block + 1;
-            let mut run = vec![first.data.clone()];
-            let last = block + (PIECE / BLOCK) as u32;
-            while let Some((_, other)) = pages.next_if(|(&b, _)| b == next && b < last) {
-                next += 1;
-                run.push(other.data.clone());
-            }
-            disk.write_blocks(block, run)?;
-            sent += (next - block) as usize * BLOCK;
+        while sent < most && pages.peek().is_some() {
+            let count = PIECE.min(most - sent).div_ceil(BLOCK);
+            let places = pages.by_ref().take(count);
+            let places: Vec<_> = places
+                .map(|(&block, page)| (block, page.data.clone()))
+                .collect();
+            sent += places.len() * BLOCK;
+            disk.write_each(places)?;
         }
         Ok(pages.peek().map(|(&block, _)| block))
     }

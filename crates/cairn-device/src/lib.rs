@@ -92,6 +92,22 @@ pub trait Device {
             }
         }
     }
+    /// Writes blocks, each to the place that comes with it, in any order. They
+    /// are in the order of their places, and 1 MiB at most. A device that
+    /// serves requests in parallel can have all of them at once.
+    fn write_each(&mut self, places: Vec<(u32, Self::Block)>) -> Result<()> {
+        let mut places = places.into_iter().peekable();
+        while let Some((first, block)) = places.next() {
+            let mut run = alloc::vec![block];
+            while let Some((_, block)) =
+                places.next_if(|(at, _)| *at as usize == first as usize + run.len())
+            {
+                run.push(block);
+            }
+            self.write_blocks(first, run)?;
+        }
+        Ok(())
+    }
     /// Writes `parts`, which are whole sectors together and 1 MiB at most, as
     /// if they were in one piece.
     fn write_parts(&mut self, sector: u64, parts: &[&[u8]]) -> Result<()> {
