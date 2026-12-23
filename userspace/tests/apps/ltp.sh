@@ -7,6 +7,13 @@ mkdir -p /dev/shm /ltp
 # use 4 KiB blocks unless the test sets its own size.
 printf '%s\n' '#!/bin/sh' 'exec /nix/profile/bin/mkfs.ext4 -b 4096 "$@"' > /ltp/mkfs.ext4
 chmod +x /ltp/mkfs.ext4
+# LTP looks a driver up here that the kernel's configuration has as a module.
+# The initramfs has loaded this boot's modules and leaves no such list behind.
+if grep -q . /proc/modules 2> /dev/null; then
+    modules=/lib/modules/$(uname -r)
+    mkdir -p "$modules"
+    awk '{ print "kernel/" $1 ".ko:" }' /proc/modules > "$modules/modules.dep"
+fi
 set -f
 if [ -f /etc/test-ltp ]; then
     set -- $(cat /etc/test-ltp)
