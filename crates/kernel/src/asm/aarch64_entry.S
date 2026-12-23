@@ -17,3 +17,6 @@ _start:
 boot_stack:
     .skip 65536
 boot_stack_top:
+
+// Assembly that names no section may follow in the same codegen unit.
+.text
