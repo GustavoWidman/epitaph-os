@@ -20,11 +20,12 @@ use std::collections::BTreeMap;
 use crate::file;
 use crate::name::{normalize_path, Kind, Name};
 use crate::specifier::{Context, Host};
+use crate::system_conf::UnitDefaults;
 use crate::value::{self, Usec, INFINITY, SEC};
 use crate::words;
 
 use self::resources::{DeviceAccess, DevicePolicy, DeviceRule, DeviceTarget, Resources};
-use self::service::Service;
+use self::service::{Service, DEFAULT_TIMEOUT};
 use self::socket::Socket;
 use self::trigger::{PathWatch, Timer};
 
@@ -589,7 +590,8 @@ impl Unit {
     /// Reads the unit `name` from its fragment, if it has one, and its
     /// drop-ins, in the order they apply.
     pub fn parse(name: Name, fragment: Option<&Source>, drop_ins: &[Source], host: &Host) -> Unit {
-        Self::parse_with_programs(name, fragment, drop_ins, host, &|_| None)
+        let defaults = UnitDefaults::of(host.tasks);
+        Self::parse_with_programs(name, fragment, drop_ins, host, &defaults, &|_| None)
     }
 
     /// `program` gives the service program for the script on a line of the
@@ -599,9 +601,11 @@ impl Unit {
         fragment: Option<&Source>,
         drop_ins: &[Source],
         host: &Host,
+        defaults: &UnitDefaults,
         program: &dyn Fn(usize) -> Option<String>,
     ) -> Unit {
         let mut unit = Unit::empty(name.clone());
+        unit.start_from(defaults);
         unit.transient =
             fragment.is_some_and(|file| file.path == format!("{}/{name}", crate::load::TRANSIENT));
         unit.source = fragment.map(|source| source.path.clone());
@@ -616,9 +620,80 @@ impl Unit {
         for source in fragment.into_iter().chain(drop_ins) {
             unit.read(source, &scope, program);
         }
-        unit.resources.settle(name.kind(), host);
+        unit.fill_in(defaults);
         unit.check();
         unit
+    }
+
+    /// Gives the unit what the manager says of the settings that the unit's
+    /// files may replace.
+    pub(crate) fn start_from(&mut self, defaults: &UnitDefaults) {
+        self.start_limit_interval = defaults.start_limit_interval;
+        self.start_limit_burst = defaults.start_limit_burst;
+        if self.name.kind() == Kind::Device {
+            self.job_timeout = defaults.device_timeout;
+        }
+        self.resources.memory_accounting = defaults.memory_accounting;
+        self.resources.tasks_accounting = defaults.tasks_accounting;
+        match &mut self.body {
+            Body::Service(service) => {
+                service.restart_delay = defaults.restart_delay;
+                service.default_start_timeout = defaults.start_timeout;
+                service.stop_timeout = defaults.stop_timeout;
+            }
+            Body::Socket(socket) => socket.timeout = defaults.start_timeout,
+            Body::Scope(scope) => scope.stop_timeout = defaults.stop_timeout,
+            Body::Timer(timer) => timer.accuracy = defaults.accuracy,
+            _ => {}
+        }
+        if let Some(exec) = self.exec_mut() {
+            exec.stdout = defaults.stdout.clone();
+            exec.stderr = defaults.stderr.clone();
+            exec.oom_score_adjust = defaults.oom_score_adjust;
+        }
+    }
+
+    /// Gives the unit the manager's value of each setting that its files
+    /// have left open.
+    pub(crate) fn fill_in(&mut self, defaults: &UnitDefaults) {
+        match &mut self.body {
+            Body::Service(service) => {
+                service.abort_timeout = service.abort_timeout.or(defaults.abort_timeout);
+            }
+            // Without a time, these have the one that is built in.
+            Body::Mount(mount) => {
+                let other = Some(defaults.start_timeout).filter(|it| *it != DEFAULT_TIMEOUT);
+                mount.timeout = mount.timeout.or(other);
+            }
+            Body::Swap(swap) => {
+                let other = Some(defaults.start_timeout).filter(|it| *it != DEFAULT_TIMEOUT);
+                swap.timeout = swap.timeout.or(other);
+            }
+            _ => {}
+        }
+        if let Some(exec) = self.exec_mut() {
+            for (resource, limit) in (0..).zip(defaults.limits) {
+                let own = exec.limits.iter().any(|it| it.resource == resource);
+                if let (false, Some((soft, hard))) = (own, limit) {
+                    exec.limits.push(exec::Limit {
+                        resource,
+                        soft,
+                        hard,
+                    });
+                }
+            }
+        }
+        let kind = self.name.kind();
+        self.resources.settle(kind, defaults);
+    }
+
+    fn exec_mut(&mut self) -> Option<&mut exec::Exec> {
+        match &mut self.body {
+            Body::Service(service) => Some(&mut service.exec),
+            Body::Socket(socket) => Some(&mut socket.exec),
+            Body::Mount(mount) => Some(&mut mount.exec),
+            _ => None,
+        }
     }
 
     fn attach_program(

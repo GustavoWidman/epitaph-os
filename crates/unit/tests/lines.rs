@@ -6,6 +6,7 @@ mod common;
 use common::world::World;
 use unit::config::JobMode;
 use unit::manager::{show_status, Request};
+use unit::system_conf::SystemConf;
 use unit::value::{Exit, SIGKILL};
 
 const HEAD: &str = "[Unit]\nDefaultDependencies=no\nDescription=The Unit\n";
@@ -316,11 +317,12 @@ fn the_console_gets_what_jobs_do_and_what_goes_wrong() {
 
 #[test]
 fn show_status_is_read_from_both_places() {
-    let conf = "[Manager]\nShowStatus=yes\n";
-    assert_eq!(show_status("", "quiet"), 3);
+    let conf = &SystemConf::parse([("system.conf", "[Manager]\nShowStatus=yes\n")]);
+    let none = &SystemConf::default();
+    assert_eq!(show_status(none, "quiet"), 3);
     assert_eq!(show_status(conf, "quiet"), 6);
     assert_eq!(show_status(conf, "systemd.show_status=no"), 0);
-    assert_eq!(show_status("", "systemd.show_status quiet"), 6);
+    assert_eq!(show_status(none, "systemd.show_status quiet"), 6);
     assert_eq!(show_status(conf, "systemd.show_status=error"), 3);
     assert_eq!(show_status(conf, "systemd.show_status=what"), 6);
 }

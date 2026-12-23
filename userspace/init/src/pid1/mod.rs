@@ -54,16 +54,18 @@ use unit::journalctl::{refusal, Reading};
 use unit::load::snapshot::Snapshot;
 use unit::load::Loader;
 use unit::manager::{
-    Action, Boot, Clock, Event, Group, Manager, Notification, Pid, Request, Spawn, Store, Task,
-    UnitId, Whom,
+    Action, Boot, Clock, Event, Group, InheritedLimits, Manager, Notification, Pid, Request, Spawn,
+    Store, Task, UnitId, Whom,
 };
 use unit::mount_table;
 use unit::name::{Kind, Name};
 use unit::quota::{Limits, Quota};
 use unit::specifier::Host;
+use unit::system_conf::Kernel;
 use unit::systemctl::{self, Call, Reply, Usage};
 use unit::turns::Turns;
 use unit::value::{format_size, format_span, Exit, Usec, MSEC, SEC, SIGKILL};
+use unit::virtualization::is_container;
 use unit::watchdog::Watchdog;
 use unit::words::Environment;
 
@@ -226,6 +228,8 @@ struct Init {
     manager: Units,
     warned_settings: bool,
     host: Host,
+    /// The limits that the manager began with.
+    inherited_limits: InheritedLimits,
     first_boot: bool,
     command_line: String,
     trial_check: Option<TrialCheck>,
@@ -347,6 +351,15 @@ fn set_watchdog(seconds: u32) -> io::Result<()> {
     fs::write("/proc/sys/kernel/epitaph_watchdog", seconds.to_string())
 }
 
+/// What the defaults of units depend on.
+fn kernel(limits: InheritedLimits, host: &Host) -> Kernel {
+    Kernel {
+        limits,
+        nr_open: setup::nr_open(),
+        tasks: host.tasks,
+    }
+}
+
 impl Init {
     fn start() -> io::Result<Init> {
         let userspace = sys::clock();
@@ -382,6 +395,9 @@ impl Init {
         }
         // Says that a manager with systemd's interfaces runs this system.
         let (host, first_boot, identity) = setup::host(&mut problems);
+        if !is_container(host.virtualization) {
+            setup::hold_core_dumps();
+        }
         let mut tmpfiles_done = false;
         let mut homes = ::activation::home::Results::new();
         let mut sysctl = None;
@@ -397,24 +413,29 @@ impl Init {
             problems.push(format!("cannot install the translator: {error}"));
         }
         let command_line = fs::read_to_string("/proc/cmdline").unwrap_or_default();
-        let log = Log::new(identity, &command_line, &mut problems);
+        let settings = setup::system_settings();
+        let log = Log::new(identity, &command_line, &settings, &mut problems);
         let writer = log.writer.is_some();
+        let environments = setup::environments(&settings);
         let generating = sys::clock();
-        problems.extend(setup::generate(writer));
+        problems.extend(setup::generate(writer, &environments.manager));
         let generated = sys::clock();
-        let environments = setup::environments();
         for (name, value) in &environments.manager {
             std::env::set_var(name, value);
         }
 
         let paths = setup::unit_paths(&environments.manager);
-        let loader =
+        let mut loader =
             Loader::new(setup::units(), host.clone(), paths).providing(setup::provided(writer));
+        let inherited_limits = sys::limits();
+        let (defaults, unsupported) = settings.unit_defaults(&kernel(inherited_limits, &host));
+        loader.set_defaults(defaults);
+        problems.extend(unsupported);
         let seed = u64::from_str_radix(host.boot_id.get(..16).unwrap_or("0"), 16).unwrap_or(0);
         let (complaints, complain) = sys::socket_pair(libc::SOCK_DGRAM)?;
         let mut manager = Manager::new(loader, generated, seed);
-        manager.configure_log(&setup::system_conf(), &command_line);
-        manager.set_inherited_limits(sys::limits());
+        manager.configure_log(&settings, &command_line);
+        manager.set_inherited_limits(inherited_limits);
         manager.set_boot(Boot {
             initrd: initrd_began(),
             userspace,
@@ -430,6 +451,7 @@ impl Init {
             warned_settings: false,
             log,
             host,
+            inherited_limits,
             first_boot,
             trial_check: command_line
                 .split_whitespace()
@@ -1247,7 +1269,17 @@ impl Init {
     }
 
     fn reload(&mut self) {
-        for problem in setup::generate(self.log.writer.as_ref().is_some_and(|w| w.enabled)) {
+        let settings = setup::system_settings();
+        let kernel = kernel(self.inherited_limits, &self.host);
+        let (defaults, unsupported) = settings.unit_defaults(&kernel);
+        self.manager.set_unit_defaults(defaults);
+        let environments = setup::environments(&settings);
+        self.environment = environments.services;
+        for problem in unsupported {
+            self.say(None, 4, problem);
+        }
+        let writer = self.log.writer.as_ref().is_some_and(|w| w.enabled);
+        for problem in setup::generate(writer, &environments.manager) {
             self.say(None, 4, problem);
         }
         self.events.push_back(Event::DaemonReload);

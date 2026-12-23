@@ -42,6 +42,7 @@ use crate::defaults::Barriers;
 use crate::load::{FileStates, Files, Loader};
 use crate::mount_table::Changes;
 use crate::name::{Kind, Name};
+use crate::system_conf::{SystemConf, UnitDefaults};
 use crate::value::{Exit, Usec, INFINITY};
 
 pub use self::clean::Resource;
@@ -958,6 +959,20 @@ impl<F: Files> Manager<F> {
         self.inherited = limits;
     }
 
+    /// The limits of a unit whose files say nothing of them.
+    pub(crate) fn default_limits(&self) -> InheritedLimits {
+        let defaults = self.loader.defaults();
+        std::array::from_fn(|resource| {
+            defaults.limits[resource].unwrap_or(self.inherited[resource])
+        })
+    }
+
+    /// Takes what units have of the manager. Units read before keep what they
+    /// got until they are read again.
+    pub fn set_unit_defaults(&mut self, defaults: UnitDefaults) {
+        self.loader.set_defaults(defaults);
+    }
+
     /// Takes over what was timed before the manager was there.
     pub fn set_boot(&mut self, boot: Boot) {
         self.boot = boot;
@@ -1028,12 +1043,8 @@ impl<F: Files> Manager<F> {
 
     /// Takes the level to start logging at from `LogLevel=` of `system.conf`,
     /// which `systemd.log_level=` on the kernel's command line overrides.
-    pub fn configure_log(&mut self, system_conf: &str, command_line: &str) {
-        let (assignments, _) = crate::file::parse(system_conf);
-        let configured = assignments
-            .iter()
-            .filter(|setting| setting.section == "Manager" && setting.key == "LogLevel")
-            .map(|setting| setting.value.as_str());
+    pub fn configure_log(&mut self, settings: &SystemConf, command_line: &str) {
+        let configured = settings.values("LogLevel");
         let forced = command_line
             .split_whitespace()
             .filter_map(|word| word.strip_prefix("systemd.log_level="));

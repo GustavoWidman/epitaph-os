@@ -14,6 +14,7 @@ use unit::journal::{
 use unit::manager::{show_status, Line, Pid};
 use unit::name::Name;
 use unit::quota::Place;
+use unit::system_conf::SystemConf;
 
 use super::console::{Console, Terminal};
 use super::sockets::unix;
@@ -123,7 +124,12 @@ pub fn open_kernel() -> Option<File> {
 }
 
 impl Log {
-    pub fn new(identity: Identity, command_line: &str, problems: &mut Vec<String>) -> Log {
+    pub fn new(
+        identity: Identity,
+        command_line: &str,
+        settings: &SystemConf,
+        problems: &mut Vec<String>,
+    ) -> Log {
         let (config, notices) =
             journal::config::Config::for_boot(std::path::Path::new("/"), command_line);
         // NixOS links systemd's journalctl there, which reads the files.
@@ -144,7 +150,7 @@ impl Log {
             console_name: std::fs::read_to_string("/sys/class/tty/console/active")
                 .ok()
                 .and_then(|names| names.split_whitespace().next_back().map(str::to_owned)),
-            status: show_status(&super::setup::system_conf(), command_line),
+            status: show_status(settings, command_line),
             forward_console: config.forward_console,
             console_level: config.max_level_console,
             console_time: std::fs::read("/sys/module/printk/parameters/time")

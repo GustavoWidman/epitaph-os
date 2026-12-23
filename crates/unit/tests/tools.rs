@@ -7,7 +7,7 @@ use unit::notify::{self, Processes};
 
 use common::world::World;
 use common::{host, Tree};
-use unit::config::exec::LogRate;
+use unit::config::exec::{LogRate, LIMITS};
 use unit::config::{EmergencyAction, JobMode};
 use unit::journal::{
     kernel, matches, native, prefixed, syslog, Attribution, Entry, Fields, Filter, Id, Identity,
@@ -17,6 +17,7 @@ use unit::journal::{
 use unit::journalctl::{refusal, Reading};
 use unit::manager::{Action, Clock, Event, JobResult, Pid, Request};
 use unit::name::Name;
+use unit::system_conf::{Kernel, SystemConf};
 use unit::systemctl::{self, Call, Reply, System, Usage};
 use unit::tmpfiles::{self, path_matches, Kind, Scope};
 use unit::value::{Exit, Usec, DAY, SEC};
@@ -2447,4 +2448,30 @@ fn notify_reads_its_command_line() {
     assert_eq!(refused(&["--uid=1"]), "unrecognized option '--uid=1'");
     assert_eq!(refused(&["ready"]), "not an assignment: ready");
     assert_eq!(refused(&["--no-block"]), "nothing to say");
+}
+
+#[test]
+fn show_of_the_manager_has_the_defaults_of_units() {
+    let mut world = world(&[]);
+    let text = "[Manager]\nDefaultLimitNOFILE=100:200\nDefaultTimeoutStopSec=8s\n";
+    let kernel = Kernel {
+        limits: [(u64::MAX, u64::MAX); LIMITS.len()],
+        nr_open: 1 << 20,
+        tasks: 1000,
+    };
+    let (defaults, problems) = SystemConf::parse([("system.conf", text)]).unit_defaults(&kernel);
+    assert!(problems.is_empty(), "{problems:?}");
+    world.manager.set_unit_defaults(defaults);
+    let show = "show -p DefaultLimitNOFILE,DefaultLimitNOFILESoft,DefaultTimeoutStopUSec";
+    let reply = ask(&mut world, show);
+    let mut lines: Vec<_> = reply.out.lines().collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            "DefaultLimitNOFILE=200",
+            "DefaultLimitNOFILESoft=100",
+            "DefaultTimeoutStopUSec=8s",
+        ]
+    );
 }

@@ -1256,14 +1256,7 @@ fn set_policy(policy: u32, priority: u32, reset: bool) -> io::Result<()> {
 
 fn limits(exec: &Exec) -> Result<(), Failure> {
     let set = |resource: u32, soft: u64, hard: u64| {
-        let limit = libc::rlimit {
-            rlim_cur: soft,
-            rlim_max: hard,
-        };
-        // SAFETY: `limit` outlives the call.
-        check(unsafe { libc::setrlimit(resource as _, &limit) })
-            .map(drop)
-            .step(LIMITS, || "set the resource limits".to_string())
+        set_closest(resource, soft, hard).step(LIMITS, || "set the resource limits".to_string())
     };
     for Limit {
         resource,
@@ -1279,6 +1272,35 @@ fn limits(exec: &Exec) -> Result<(), Failure> {
         true => set(realtime, 0, 0),
         false => Ok(()),
     }
+}
+
+/// Sets a limit, or comes as close to it as a manager that may not raise
+/// hard limits can.
+fn set_closest(resource: u32, soft: u64, hard: u64) -> io::Result<()> {
+    let set = |rlim_cur, rlim_max| {
+        let limit = libc::rlimit { rlim_cur, rlim_max };
+        // SAFETY: `limit` outlives the call.
+        check(unsafe { libc::setrlimit(resource as _, &limit) }).map(drop)
+    };
+    let denied = match set(soft, hard) {
+        Err(error) if error.raw_os_error() == Some(libc::EPERM) => error,
+        result => return result,
+    };
+    // Nobody may have more open files than `fs.nr_open`, `infinity` neither.
+    let most = super::setup::nr_open();
+    if resource == libc::RLIMIT_NOFILE as u32 && hard > most {
+        return set(soft.min(most), most);
+    }
+    let mut highest = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `highest` outlives the call.
+    check(unsafe { libc::getrlimit(resource as _, &mut highest) })?;
+    if hard <= highest.rlim_max {
+        return Err(denied);
+    }
+    set(soft.min(highest.rlim_max), highest.rlim_max)
 }
 
 fn working_directory(
