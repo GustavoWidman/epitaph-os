@@ -7,6 +7,7 @@ use std::time::Duration;
 use clap::ValueEnum;
 
 use super::expect::{self, Script};
+use super::host_console::LAST_WORDS_TEST;
 use super::installed::Life;
 use crate::commands::{scaled, DiskDevice, Machine, DEFAULT_CPUS, DEFAULT_MEMORY};
 use crate::disk::{disk_image_path, store_image_path, RootFs};
@@ -467,6 +468,7 @@ impl Image {
                 "disk::metadata",
                 "disk::vfat_host",
             ],
+            Self::User => &[LAST_WORDS_TEST],
             Self::Cairn => &["cairn::fsck", "cairn::written"],
             Self::Scsi => &["scsi::fsck", "scsi::written"],
             Self::Nvme => &["nvme::fsck", "nvme::written"],
@@ -1032,8 +1034,12 @@ impl BootKind {
     }
 }
 
-/// This test needs a machine without a screen, so it has a boot of its own.
+/// This test needs a machine without a screen.
 pub(super) const NO_SCREEN: &str = "user::headless_vt";
+
+/// The tests that need another machine or another end of it than those beside
+/// them, so each has a boot of its own.
+pub(super) const OWN_BOOT: [&str; 2] = [NO_SCREEN, LAST_WORDS_TEST];
 
 /// This test takes all the room of the firmware's variables.
 pub(super) const FULL_STORE_TEST: &str = "firmware::full";
@@ -1113,8 +1119,8 @@ pub(crate) struct Variant {
     pub(crate) board: Option<Board>,
     /// See [`Machine::memory_is_ready`].
     pub(crate) memory_is_ready: bool,
-    /// The machine has no screen, not even that of its board.
-    pub(crate) headless: bool,
+    /// The one of [`OWN_BOOT`] that the machine is for.
+    pub(crate) alone: Option<&'static str>,
 }
 
 impl Boot<'_> {
@@ -1195,8 +1201,11 @@ impl Boot<'_> {
     /// The result that says whether the boot itself went right.
     pub(crate) fn name(&self) -> String {
         match self.kind {
-            BootKind::Image(_) if self.variant.headless => "boot::headless".to_string(),
-            BootKind::Image(image) => format!("boot::{}", image.as_str()),
+            BootKind::Image(image) => match self.variant.alone {
+                Some(NO_SCREEN) => "boot::headless".to_string(),
+                Some(test) => test.replace(image.as_str(), "boot"),
+                None => format!("boot::{}", image.as_str()),
+            },
             BootKind::Exception(kind) => format!("exception::{}", kind.as_str()),
             BootKind::Installed(life) => format!("boot::{}", life.as_str()),
             BootKind::Crash(crash) => {
@@ -1488,22 +1497,27 @@ pub(crate) fn boots<'a>(
                     shared: Vec::new(),
                     variant,
                 };
-                let headless: Vec<String> =
-                    expected.extract_if(.., |name| name == NO_SCREEN).collect();
+                let own: Vec<&'static str> = OWN_BOOT
+                    .into_iter()
+                    .filter(|own| expected.extract_if(.., |name| name == own).count() > 0)
+                    .collect();
+                let without: Vec<String> = own.iter().map(|name| name.to_string()).collect();
                 for &cpus in image.cpu_counts(kernel) {
                     let usual = Variant::default();
                     let mut ordinary = boot(cpus, scripts.clone(), expected.clone(), usual);
-                    ordinary.without = headless.clone();
+                    ordinary.without = without.clone();
                     boots.push(ordinary);
-                    if !headless.is_empty() {
+                    boots.extend(own.iter().map(|&name| {
                         let variant = Variant {
-                            headless: true,
+                            alone: Some(name),
                             ..Variant::default()
                         };
-                        let mut screenless = boot(cpus, Vec::new(), headless.clone(), variant);
-                        screenless.only = headless.clone();
-                        boots.push(screenless);
-                    }
+                        let only = vec![name.to_string()];
+                        Boot {
+                            only: only.clone(),
+                            ..boot(cpus, Vec::new(), only, variant)
+                        }
+                    }));
                     boots.extend(alone.iter().map(|&script| {
                         let variant = Variant {
                             options: script.options.clone(),

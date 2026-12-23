@@ -206,12 +206,18 @@ pub(crate) fn subscribe() -> klog::Cursor {
     LOG.lock().first()
 }
 
-/// Waits for the next message that the console shows, and copies it to `text`.
-pub(crate) fn wait(cursor: &mut klog::Cursor, text: &mut [u8]) -> usize {
+/// Where the messages go on that come from here on.
+#[cfg(feature = "ktest")]
+pub(crate) fn end() -> klog::Cursor {
+    LOG.lock().end()
+}
+
+/// Waits until `ready` finds what it looks for in the log.
+pub(crate) fn wait<T>(mut ready: impl FnMut() -> Option<T>) -> T {
     let news = PollEvents::IN | PollEvents::RDNORM;
     loop {
-        if let Some(len) = readers().wait_kernel(news, None, || next(cursor, text)) {
-            return len;
+        if let Some(found) = readers().wait_kernel(news, None, &mut ready) {
+            return found;
         }
     }
 }

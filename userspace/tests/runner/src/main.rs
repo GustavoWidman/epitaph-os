@@ -22,12 +22,17 @@ use std::ffi::{c_char, c_int, c_ulong, c_void, CStr, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const COMMAND_LINE_PATH: &str = "/proc/cmdline";
+const HVC_PATH: &str = "/dev/hvc0";
+const KMSG_PATH: &str = "/dev/kmsg";
+/// How many messages the last words are. xtask has the same number.
+const LAST_WORDS: usize = 100;
 const PROFILE_PATH: &str = "/proc/profile";
 const TESTS_DIR: &str = "/tests";
 const MODULES_DIR: &str = "/lib/modules";
@@ -130,6 +135,8 @@ fn main() {
     };
     let wanted = Wanted::read();
     let mut left = end::Left::default();
+    let options = fs::read_to_string(COMMAND_LINE_PATH).unwrap_or_default();
+    let says_last_words = options.split_whitespace().any(|word| word == "last-words");
     for (name, command) in discover() {
         if !wanted.has(&format!("{suite}::{name}")) {
             continue;
@@ -205,6 +212,9 @@ fn main() {
         }
         drain(console_fd);
     }
+    if says_last_words {
+        last_words(&mut console);
+    }
     // SAFETY: it takes no pointer.
     unsafe { reboot(LINUX_REBOOT_CMD_POWER_OFF) };
     line_out(
@@ -222,6 +232,37 @@ fn drain(console: Option<RawFd>) {
         // SAFETY: the descriptor belongs to `main`'s console, which stays open.
         unsafe { tcdrain(fd) };
     }
+}
+
+/// Has the kernel say a lot to the host of the virtio console that nobody
+/// waits for: those are the messages of xtask's `user::last_words`. The host
+/// stops taking any when asked, which shows in that the queue is full.
+fn last_words(console: &mut dyn Write) {
+    const O_NOCTTY: c_int = 0o400;
+    const O_NONBLOCK: c_int = 0o4000;
+    let hvc = OpenOptions::new()
+        .write(true)
+        .custom_flags(O_NONBLOCK | O_NOCTTY)
+        .open(HVC_PATH);
+    let log = OpenOptions::new().write(true).open(KMSG_PATH);
+    let (Ok(mut hvc), Ok(mut log)) = (hvc, log) else {
+        line_out(console, "runner: no virtio console");
+        return;
+    };
+    line_out(console, "host-console hold");
+    let blank = [b' '; 4096];
+    for _ in 0..50 {
+        if !hvc.write(&blank).is_ok_and(|count| count == blank.len()) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    // The level is one that the Linux of the tests shows as well.
+    for number in 1..=LAST_WORDS {
+        let _ = log.write_all(format!("<2>last words {number}\n").as_bytes());
+    }
+    // Not closed, which may wait for the host.
+    std::mem::forget(hvc);
 }
 
 /// What the first process of a machine owes the tests.

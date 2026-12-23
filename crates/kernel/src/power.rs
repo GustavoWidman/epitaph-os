@@ -50,7 +50,7 @@ pub fn fadt() -> Fadt {
 /// again then.
 pub fn power_off() -> ! {
     trial::call_off();
-    console::port::finish();
+    console::finish();
     let fadt = fadt();
     CurrentArch::power_off(&fadt);
     // A machine that ACPI turns off may still take a moment to go.
@@ -63,7 +63,7 @@ pub fn power_off() -> ! {
 /// Resets the machine once all output is sent, or halts this CPU when the
 /// firmware gave no way to or the machine kept running.
 pub fn reset() -> ! {
-    console::port::finish();
+    console::finish();
     if cmdline::value("reboot").is_some_and(asks_firmware) {
         firmware::reset(firmware::Reset::Cold);
     }

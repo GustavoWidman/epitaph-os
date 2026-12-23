@@ -16,7 +16,12 @@
 pub(crate) mod test;
 
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
-use core::time::Duration;
+use core::{
+    hint::spin_loop,
+    ops::Range,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use abi::{Errno, OpenFlags};
 use spin::Once;
@@ -24,12 +29,13 @@ use tty::Tty;
 use vfs::Dev;
 use virtio::Segment;
 
-use super::{console, Line, Terminal, TerminalFile, OUTPUT};
+use super::{console, Line, State, Terminal, TerminalFile, OUTPUT};
 use crate::{
     dev::Node,
     device::{self, Device, What},
     irq::Handler,
     log,
+    mm::tlb,
     pci::Function,
     percpu, sched,
     sync::IrqSpinLock,
@@ -55,7 +61,8 @@ const TRANSMIT: u16 = 1;
 const PAGES: u16 = 4;
 const PAGE: usize = 4096;
 
-/// How long output on `/dev/console` waits for a host that reads nothing.
+/// How long output on `/dev/console` waits for a host that reads nothing, and
+/// so does the end of the machine.
 const PATIENCE: Duration = Duration::from_secs(1);
 
 static TERMINAL: Once<Arc<Terminal>> = Once::new();
@@ -73,7 +80,64 @@ struct Buffer {
 
 /// The driver's end of the port.
 pub(super) struct Host {
+    /// Taken before the port. None if the host is not to see the log.
+    shown: IrqSpinLock<Option<Shown>>,
     port: IrqSpinLock<Port>,
+    /// The host did not read what [`finish`] had for it.
+    is_silent: AtomicBool,
+}
+
+/// What of the log goes to the host next.
+struct Shown {
+    cursor: klog::Cursor,
+    /// One message, whose lines end as on a terminal.
+    text: [u8; 2 * klog::TEXT_MAX + 2],
+    /// Where the part lies that the host was not sent.
+    left: Range<usize>,
+}
+
+impl Shown {
+    fn new(cursor: klog::Cursor) -> Shown {
+        Shown {
+            cursor,
+            text: [0; 2 * klog::TEXT_MAX + 2],
+            left: 0..0,
+        }
+    }
+
+    /// Takes the next message from the log if all of the last one was sent.
+    /// Whether there is something to send.
+    fn load(&mut self) -> bool {
+        if !self.left.is_empty() {
+            return true;
+        }
+        let mut text = [0; klog::TEXT_MAX];
+        let Some(count) = log::next(&mut self.cursor, &mut text) else {
+            return false;
+        };
+        let mut len = 0;
+        for line in text[..count].split(|&byte| byte == b'\n') {
+            for part in [line, b"\r\n"] {
+                self.text[len..len + part.len()].copy_from_slice(part);
+                len += part.len();
+            }
+        }
+        self.left = 0..len;
+        true
+    }
+
+    /// Sends what is left of the message. Whether nothing is.
+    fn send(&mut self, port: &mut Port) -> bool {
+        port.reap();
+        let Shown { text, left, .. } = self;
+        port.send(|page| {
+            let count = left.len().min(page.len());
+            page[..count].copy_from_slice(&text[left.start..left.start + count]);
+            left.start += count;
+            count
+        });
+        self.left.is_empty()
+    }
 }
 
 struct Port {
@@ -110,7 +174,7 @@ impl Port {
             receive: transport.setup_queue(RECEIVE, PAGES, 0, false)?,
             transmit: transport.setup_queue(TRANSMIT, PAGES, 0, false)?,
             receiving: Vec::new(),
-            sending: Vec::new(),
+            sending: Vec::with_capacity(PAGES.into()),
             received: None,
             taken: 0,
             free: Vec::new(),
@@ -197,10 +261,20 @@ impl Port {
     }
 }
 
+impl Port {
+    /// Hands the device what `tty` has for the host.
+    fn transmit(&mut self, tty: &mut Tty) {
+        self.reap();
+        while tty.pending_output() > 0 && self.send(|page| tty.transmit(page)) > 0 {}
+    }
+}
+
 /// The terminal whose other end `port` is.
 fn terminal(port: Port) -> Arc<Terminal> {
     let host = Host {
+        shown: IrqSpinLock::new(None),
         port: IrqSpinLock::new(port),
+        is_silent: AtomicBool::new(false),
     };
     Arc::new(Terminal::new(DEV, Line::Host(Box::new(host)), Tty::new()))
 }
@@ -210,9 +284,38 @@ impl Host {
     /// read something, which its writers may wait for.
     pub(super) fn transmit(&self, tty: &mut Tty) -> bool {
         let mut port = self.port.lock();
-        port.reap();
-        while tty.pending_output() > 0 && port.send(|page| tty.transmit(page)) > 0 {}
+        port.transmit(tty);
         core::mem::take(&mut port.has_news)
+    }
+
+    /// Sends as much of the log and of the terminal's output as there is room
+    /// for, but not what a lock that somebody holds is for. Whether the host
+    /// has read everything.
+    fn push(&self, state: &IrqSpinLock<State>) -> bool {
+        let is_shown = self.shown.try_lock().is_some_and(|mut shown| {
+            let Some(shown) = shown.as_mut() else {
+                return true;
+            };
+            // One message at a time: others may come as fast as they go.
+            let is_any = shown.load();
+            if let (true, Some(mut port)) = (is_any, self.port.try_lock()) {
+                shown.send(&mut port);
+            }
+            !is_any
+        });
+        let is_written = state.try_lock().is_some_and(|mut state| {
+            let Some(mut port) = self.port.try_lock() else {
+                return false;
+            };
+            port.transmit(&mut state.tty);
+            state.tty.pending_output() == 0
+        });
+        let port = self.port.try_lock();
+        let is_read = port.is_some_and(|mut port| {
+            port.reap();
+            port.sending.is_empty()
+        });
+        is_shown && is_written && is_read
     }
 
     pub(super) fn next(&self) -> Option<u8> {
@@ -259,7 +362,8 @@ pub(crate) fn probe(_: &Arc<Device>, function: Function) -> Result<(), &'static 
     // What came before the handler could find the terminal.
     terminal.take_from_host();
     device::add(None, NAME, What::Node(&NODE));
-    if console::select_host() {
+    if let (true, Line::Host(host)) = (console::select_host(), &terminal.line) {
+        *host.shown.lock() = Some(Shown::new(log::subscribe()));
         let _ = sched::spawn(NAME, show_log);
     }
     Ok(())
@@ -282,32 +386,54 @@ fn show_log() {
     let Line::Host(host) = &terminal.line else {
         return;
     };
-    let mut cursor = log::subscribe();
-    let mut text = [0; klog::TEXT_MAX];
     loop {
-        let count = log::wait(&mut cursor, &mut text);
-        for line in text[..count].split(|&byte| byte == b'\n') {
-            let mut left: Vec<u8> = [line, b"\r\n"].concat();
-            while !left.is_empty() {
-                let deadline = host.deadline();
-                let sent = terminal.side.head.wait_kernel(OUTPUT, Some(deadline), || {
-                    let mut port = host.port.lock();
-                    port.reap();
-                    let sent = port.send(|page| {
-                        let count = left.len().min(page.len());
-                        page[..count].copy_from_slice(&left[..count]);
-                        count
-                    });
-                    (sent > 0).then_some(sent)
-                });
-                match sent {
-                    Some(sent) => drop(left.drain(..sent)),
-                    None => {
-                        host.gave_up();
-                        break;
-                    }
-                }
+        log::wait(|| host.shown.lock().as_mut()?.load().then_some(()));
+        let sent = |host: &Host| {
+            let mut shown = host.shown.lock();
+            let shown = shown.as_mut()?;
+            // Let go of before `shown`, as interrupts come then that take it.
+            let mut port = host.port.lock();
+            shown.send(&mut port).then_some(())
+        };
+        let deadline = Some(host.deadline());
+        let head = &terminal.side.head;
+        if head.wait_kernel(OUTPUT, deadline, || sent(host)).is_none() {
+            host.gave_up();
+            if let Some(shown) = host.shown.lock().as_mut() {
+                shown.left = 0..0;
             }
         }
+    }
+}
+
+/// Waits until the host has read all that the log and the terminal have for
+/// it, for [`PATIENCE`] at most, before the machine goes off or starts again.
+pub(crate) fn finish() {
+    if let Some(terminal) = get() {
+        finish_on(terminal, || {
+            // Other CPUs may wait for this one, which may have interrupts off.
+            tlb::poll();
+            spin_loop();
+        });
+    }
+}
+
+/// Needs no thread, no interrupt and no memory, and waits for no lock longer
+/// than for the host. A host that reads nothing holds up only the first call.
+/// Between two looks at the queue it calls `pause`.
+fn finish_on(terminal: &Terminal, mut pause: impl FnMut()) {
+    let Line::Host(host) = &terminal.line else {
+        return;
+    };
+    let deadline = time::now() + PATIENCE;
+    while !host.push(&terminal.state) {
+        if host.is_silent.load(Ordering::Relaxed) {
+            return;
+        }
+        if time::now() >= deadline {
+            host.is_silent.store(true, Ordering::Relaxed);
+            return;
+        }
+        pause();
     }
 }

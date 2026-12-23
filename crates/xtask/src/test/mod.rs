@@ -687,7 +687,7 @@ fn narrow(boot: &mut Boot, filters: &[String]) {
     boot.expected.retain(|name| matches_any(name, only));
     boot.scripts
         .retain(|script| matches_any(&script.name, only));
-    if boot.variant.headless {
+    if boot.variant.alone.is_some() {
         // The other tests named run in the ordinary boot of the image.
         boot.only = boot.expected.clone();
     }
@@ -740,7 +740,7 @@ mod tests {
     }
 
     #[test]
-    fn a_boot_without_a_screen_runs_its_own_test_alone() {
+    fn a_boot_for_one_test_runs_it_alone() {
         let scripts = catalog::scripts().unwrap();
         let suites = catalog::Suites::load().unwrap();
         for filters in [vec![], vec!["user"], vec!["user::headless_vt", "user::vt"]] {
@@ -755,14 +755,19 @@ mod tests {
                 narrow(&mut boot, &filters);
                 (boot.kind == BootKind::Image(catalog::Image::User)).then_some(boot)
             });
-            let (headless, ordinary): (Vec<_>, Vec<_>) =
-                boots.partition(|boot| boot.variant.headless);
-            assert_eq!([headless.len(), ordinary.len()], [1, 1]);
-            assert_eq!(headless[0].only, [catalog::NO_SCREEN]);
-            assert!(ordinary[0]
-                .without
+            let (alone, ordinary): (Vec<_>, Vec<_>) =
+                boots.partition(|boot| boot.variant.alone.is_some());
+            let tests: Vec<_> = alone.iter().flat_map(|boot| &boot.only).collect();
+            let wanted = match filters.len() {
+                2 => &catalog::OWN_BOOT[..1],
+                _ => &catalog::OWN_BOOT[..],
+            };
+            assert_eq!(tests, wanted);
+            assert_eq!(ordinary.len(), 1);
+            let without = &ordinary[0].without;
+            assert!(catalog::OWN_BOOT
                 .iter()
-                .any(|name| name == catalog::NO_SCREEN));
+                .all(|own| without.iter().any(|name| name == own)));
         }
     }
 

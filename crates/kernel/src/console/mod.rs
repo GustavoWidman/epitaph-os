@@ -11,6 +11,7 @@ use klog::Level;
 use crate::{
     arch::{Arch, Cpu, CurrentArch},
     log,
+    terminal::hvc,
 };
 
 /// The serial port, for one message at a time.
@@ -124,6 +125,13 @@ pub(crate) fn hold() -> Option<port::Guard> {
     let guard = port::hold();
     port::end_line();
     guard
+}
+
+/// Sends all that the consoles have yet to send before the machine goes off or
+/// starts again. The serial port is first, and needs nobody at its other end.
+pub(crate) fn finish() {
+    port::finish();
+    hvc::finish();
 }
 
 /// Writes whole lines without taking the port's lock, for a caller that asked

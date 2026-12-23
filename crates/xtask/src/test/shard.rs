@@ -88,7 +88,7 @@ impl Shard {
         // Hundreds of user names exceed the kernel command line. The
         // user initramfs contains exactly the selected tests of this shard.
         boot.only = match image {
-            Image::User if !boot.variant.headless => vec![image.as_str().into()],
+            Image::User if boot.variant.alone.is_none() => vec![image.as_str().into()],
             _ => boot.expected.clone(),
         };
         true
@@ -157,7 +157,7 @@ mod tests {
                         if image.card().is_some() {
                             assert!(has(&format!("{}::dhcp", image.as_str())));
                         }
-                        if image == Image::User && !part.variant.headless {
+                        if image == Image::User && part.variant.alone.is_none() {
                             assert_eq!(part.only, ["user"]);
                             assert!(part.expected.len() < boot.expected.len());
                         } else if !part.reports_unknown() {

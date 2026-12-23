@@ -11,13 +11,13 @@ use std::time::{Duration, Instant};
 
 use super::build::{image_path, initramfs_path, kernel_path, PROXY_BENCH};
 use super::catalog::{
-    Boot, BootKind, Image, Kernel, CONSOLE_TEST, FULL_STORE_TEST, RESTART_TEST, SCREEN_PANIC,
-    SHUTDOWN_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB,
-    SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, XFSTESTS_DISKS,
+    Boot, BootKind, Image, Kernel, CONSOLE_TEST, FULL_STORE_TEST, NO_SCREEN, RESTART_TEST,
+    SCREEN_PANIC, SHUTDOWN_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS, SWAP_FAILED_WRITES,
+    SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, XFSTESTS_DISKS,
 };
 use super::expect::{Script, Step};
 use super::hang;
-use super::host_console::{self, HostConsole};
+use super::host_console::{self, HostConsole, LAST_WORDS_TEST};
 use super::net::Host;
 use super::protocol::{self, End, Suite};
 use super::report::{Raw, Status};
@@ -443,7 +443,7 @@ impl Session {
             );
         }
         let host_console = HostConsole::new();
-        if boot.expected.iter().any(|test| test == host_console::TEST) {
+        if host_console::is_needed(&boot.expected) {
             disks.extend(host_console.args()?);
         }
         if boot.expected.iter().any(|test| test == PROXY_BENCH) {
@@ -548,6 +548,14 @@ impl Session {
                 " systemd.journald.forward_to_console systemd.journald.max_level_console=err",
             );
         }
+        if boot.expected.iter().any(|name| name == LAST_WORDS_TEST) {
+            // The runner reports on the serial port, which comes last for it.
+            // Its messages are to come as fast as it writes them.
+            let serial = boot.target.serial_console();
+            options.push_str(&format!(
+                " console=hvc0 {serial} printk.devkmsg=on last-words"
+            ));
+        }
         if boot.kind == BootKind::Image(Image::NixosBeside) {
             options.push_str(
                 " rw panic=5 epitaph.trial=270 init=/usr/lib/epitaph/sh -- \
@@ -561,7 +569,10 @@ impl Session {
                  /nix/var/nix/profiles/system/epitaph-activation",
             );
         }
-        let has_serial_port = !options.split_whitespace().any(|o| o == "console=hvc0");
+        let mut consoles = options
+            .split_whitespace()
+            .filter(|o| o.starts_with("console="));
+        let has_serial_port = consoles.next_back() != Some("console=hvc0");
         let mut command = match kernel {
             Kernel::Epitaph => {
                 let vars = match &boot.variant.firmware_vars {
@@ -594,7 +605,7 @@ impl Session {
             command.args(firmware_args(boot.target, vars)?);
         }
         let console = boot.console();
-        if boot.variant.headless {
+        if boot.variant.alone == Some(NO_SCREEN) {
             command.args(["-vga", "none"]);
         }
         if boot.target == crate::platform::Target::Aarch64 {
@@ -781,7 +792,7 @@ impl Session {
                     }
                 }
                 if let Some(step) = host_console::asked(line) {
-                    if let Err(why) = self.host_console.run(step) {
+                    if let Err(why) = self.host_console.run(step, &self.child) {
                         fatal = Some((why, now));
                     }
                 }
@@ -968,6 +979,7 @@ impl Session {
             match name.as_str() {
                 SHUTDOWN_TEST => results.push(check_shutdown(&output)),
                 CONSOLE_TEST => results.push(check_console_level(&output)),
+                LAST_WORDS_TEST => results.push(self.host_console.check_last_words()),
                 _ => {}
             }
         }
