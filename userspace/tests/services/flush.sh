@@ -28,6 +28,8 @@ property "$unit" ActiveState activating
 until_ sh -c 'systemctl show systemd-journal-flush.service -p Result | grep -qx Result=timeout'
 kill -CONT "$pid"
 trap - EXIT
+# Until the unit is down, a start is part of the one that took too long.
+until_ is "$unit" failed
 systemctl reset-failed "$unit"
 systemctl start "$unit"
 property "$unit" ActiveState active

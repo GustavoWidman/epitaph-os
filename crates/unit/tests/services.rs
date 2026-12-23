@@ -1151,6 +1151,46 @@ fn kill_signal_and_its_siblings() {
     assert_eq!(world.running("a.service").len(), 1);
 }
 
+/// The job of a start that took too long goes on until the unit is down. As in
+/// systemd's `job_install()`, a start that comes meanwhile is part of it.
+#[test]
+fn a_start_shares_the_end_of_one_that_took_too_long() {
+    let mut world =
+        started("Type=oneshot\nExecStart=/stubborn\nTimeoutStartSec=2\nTimeoutStopSec=3");
+    world.pass(2.0);
+    assert_eq!(world.state("a.service"), "deactivating (stop-sigterm)");
+    assert_eq!(world.result("a.service"), "timeout");
+    world.event(Event::ResetFailed(vec![Name::new("a.service")]));
+    world.start("a.service");
+    assert_eq!(world.last_result(), None);
+    world.pass(3.0);
+    assert_eq!(world.state("a.service"), "failed (failed)");
+    assert_eq!(world.last_result(), Some(JobResult::Failed));
+    assert_eq!(world.started.len(), 1);
+    world.assert_idle();
+
+    world.start("a.service");
+    assert_eq!(world.state("a.service"), "activating (start)");
+    assert_eq!(world.started.len(), 2);
+}
+
+#[test]
+fn a_start_waits_for_a_service_that_ends_by_itself() {
+    let mut world = started("ExecStart=/daemon\nExecStopPost=/sleep 3");
+    world.exit("a.service", Exit::Status(1));
+    assert_eq!(world.state("a.service"), "deactivating (stop-post)");
+    let results = world.finished.len();
+    world.start("a.service");
+    world.pass(2.0);
+    assert_eq!(world.state("a.service"), "deactivating (stop-post)");
+    assert_eq!(world.finished.len(), results);
+    world.pass(1.0);
+    assert_eq!(world.state("a.service"), "active (running)");
+    assert_eq!(world.finished.len(), results + 1);
+    assert_eq!(world.last_result(), Some(JobResult::Done));
+    world.assert_idle();
+}
+
 #[test]
 fn a_stop_while_starting_ends_the_start() {
     let mut world = started("ExecStartPre=/daemon pre\nExecStart=/daemon");
