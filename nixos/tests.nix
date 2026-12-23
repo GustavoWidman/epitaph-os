@@ -322,6 +322,14 @@ in
     session required ${pkgs.linux-pam}/lib/security/pam_exec.so ${pamCloseHook}
   '';
 
+  # The networkd test starts it, with files of its own in /run.
+  systemd.network.enable = true;
+  systemd.network.wait-online.enable = false;
+  services.resolved.enable = false;
+  systemd.services.systemd-networkd.wantedBy = lib.mkForce [ ];
+  systemd.sockets.systemd-networkd.wantedBy = lib.mkForce [ ];
+  systemd.sockets.systemd-networkd-varlink-metrics.wantedBy = lib.mkForce [ ];
+
   systemd.services.pam-test = {
     description = "PAM session test service";
     serviceConfig = {
