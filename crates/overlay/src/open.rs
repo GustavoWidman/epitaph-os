@@ -4,7 +4,7 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::ops::Range;
 
 use abi::{FallocFlags, OpenFlags};
-use spin::Mutex;
+use lock::Mutex;
 use vfs::{
     ahead::Nearby, notify::Identity, same_object, Access, Acl, AclKind, Arrival, Cached, Change,
     Dev, DirectIo, FileType, FileUsage, Flow, Inode, Known, Metadata, Page, Refresh, Result,

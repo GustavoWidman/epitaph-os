@@ -11,7 +11,7 @@ use core::hash::{Hasher, SipHasher};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use cred::{Cred, UserNs};
-use spin::Mutex;
+use lock::Mutex;
 use vfs::{
     Access, Acls, Dev, Errno, FileSystem, FileType, Host, InNameOf, Metadata, NameLock, NewNode,
     NodeKind, RenameMode, Result, SleepyMutex, Synchrony, WHITEOUT_DEV,

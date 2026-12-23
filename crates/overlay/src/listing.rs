@@ -13,7 +13,7 @@ use alloc::{
 };
 use core::ops::Range;
 
-use spin::Mutex;
+use lock::Mutex;
 use vfs::{DirEntry, FileType, Listing, Result};
 
 use crate::{
