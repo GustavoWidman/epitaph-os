@@ -6,9 +6,13 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::FileExt;
 
 const FS_XFLAG_NODUMP: u32 = 0x80;
+const FS_XFLAG_DAX: u32 = 0x8000;
 
 fn main() {
     check("/inode-flags", true);
+    if !disk::is_on_cairn() {
+        inherited("/inode-flags");
+    }
     must(fs::create_dir("/inode-tmp"), "directory");
     must(
         cases::namespaces::mount("none", "/inode-tmp", "tmpfs", 0),
@@ -150,7 +154,44 @@ fn check(path: &str, ext4: bool) {
         let set = set_xflags(file.as_raw_fd(), flags, project);
         expect(set, Err(EOPNOTSUPP), "xflags or a project it has not");
     }
+    if !ext4 {
+        expect(
+            set_xflags(file.as_raw_fd(), FS_XFLAG_DAX, 0),
+            Err(EOPNOTSUPP),
+            "DAX",
+        );
+    }
     must(fs::remove_file(path), "remove");
+}
+
+/// What is made in a directory for persistent memory is for it too, but a
+/// directory that moves there stays as it is.
+fn inherited(path: &str) {
+    let at = |name: &str| format!("{path}/{name}");
+    let has = |name: &str| {
+        let file = must(File::open(at(name)), name);
+        must(xflags(file.as_raw_fd()), "xflags") & FS_XFLAG_DAX != 0
+    };
+    must(fs::create_dir(path), "mkdir");
+    must(fs::create_dir(at("before")), "mkdir");
+    let dir = must(File::open(path), "open");
+    must(set_xflags(dir.as_raw_fd(), FS_XFLAG_DAX, 0), "DAX");
+    must(fs::create_dir(at("dir")), "mkdir");
+    must(File::create(at("dir/file")), "create");
+    must(File::create(at("before/file")), "create");
+    for (name, set) in [
+        ("", true),
+        ("dir", true),
+        ("dir/file", true),
+        ("before", false),
+        ("before/file", false),
+    ] {
+        expect(has(name), set, name);
+    }
+    let file = must(File::open(at("dir/file")), "open");
+    must(set_xflags(file.as_raw_fd(), 0, 0), "without DAX");
+    expect(has("dir/file"), false, "a file without it again");
+    must(fs::remove_dir_all(path), "remove");
 }
 
 /// The flags of `struct fsxattr` that `fd` has.

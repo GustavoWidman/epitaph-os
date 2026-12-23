@@ -49,12 +49,13 @@ fn lookup(caller: &Caller, dirfd: i32, path: &[u8], flags: AtFlags) -> Result<Pa
 
 /// The flags of `struct file_attr` and `struct fsxattr` that filesystems here
 /// have, each beside its number there.
-const XFLAGS: [(u32, u64); 5] = [
+const XFLAGS: [(u32, u64); 6] = [
     (vfs::flags::IMMUTABLE, 0x8),
     (vfs::flags::APPEND, 0x10),
     (vfs::flags::SYNC, 0x20),
     (vfs::flags::NOATIME, 0x40),
     (vfs::flags::NODUMP, 0x80),
+    (vfs::flags::DAX, 0x8000),
 ];
 /// All numbers that these structures give a meaning.
 const KNOWN_XFLAGS: u64 = 0x800f_ffff;
@@ -85,6 +86,10 @@ fn set_xflags(path: &Path, xflags: u64, extents: [u32; 2], project: u32) -> Resu
     let known = XFLAGS.iter().fold(0, |flags, &(flag, _)| flags | flag);
     let asked = XFLAGS.iter().filter(|&&(_, xflag)| xflags & xflag != 0);
     let flags = asked.fold(old & !known, |flags, &(flag, _)| flags | flag);
+    let holds_data = matches!(path.file_type(), FileType::Regular | FileType::Directory);
+    if flags & vfs::flags::DAX != 0 && !holds_data {
+        return Err(Errno::EINVAL);
+    }
     path.set_file_flags(&process::cred(), flags)
 }
 

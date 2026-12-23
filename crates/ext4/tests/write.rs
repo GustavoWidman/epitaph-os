@@ -27,7 +27,7 @@ fn inode_flags_last_and_pass_to_new_inodes() {
     let mut rig = Rig::mount(ext4_image(32 * MIB, &[]));
     let dir = rig.create(ROOT, b"dir", NodeKind::Directory).unwrap();
     let now = rig.now();
-    const COMPR_SYNC: u32 = 0xc;
+    const COMPR_SYNC_DAX: u32 = 0x0200_000c;
     const NODUMP_NOATIME: u32 = 0xc0;
     rig.fs.set_flags(dir, u32::MAX, now).unwrap();
     let file = rig.create(dir, b"file", NodeKind::Regular).unwrap();
@@ -35,7 +35,7 @@ fn inode_flags_last_and_pass_to_new_inodes() {
     let mut rig = Rig::mount(rig.finish());
     let flags = |ino| rig.fs.inode(ino).unwrap().flags & CHANGEABLE_FLAGS;
     assert_eq!(flags(dir), CHANGEABLE_FLAGS);
-    assert_eq!(flags(file), NODUMP_NOATIME | COMPR_SYNC);
+    assert_eq!(flags(file), NODUMP_NOATIME | COMPR_SYNC_DAX);
     assert_eq!(flags(link), NODUMP_NOATIME);
     rig.fs.set_flags(dir, 0, now).unwrap();
     rig.fs.set_flags(file, 0, now).unwrap();
