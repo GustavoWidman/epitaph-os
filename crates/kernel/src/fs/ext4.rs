@@ -68,6 +68,7 @@ use cred::{Capability, Cred, FILE_CAPS_XATTR};
 use ext4::{BlockSource, Error, Filesystem, Options};
 use vfs::{
     ahead::{Faults, Marks, Nearby, Reads},
+    dirty::Due,
     flags, Acl, AclKind, Acls, Arrival, Cached, Dev, DirEntry, DirectIo, FileSystem, FileType,
     FileUsage, FsStats, Handle, Inode, Known, Metadata, NameLock, NewNode, Page, PageSet,
     PollEvents, RenameMode, SetAttr, Tag, TimeSet, Told, TrimRange, Watcher, WriteAt, WriteErrors,
@@ -89,7 +90,7 @@ use crate::{
 };
 
 use super::{
-    caches::{dirty_for_disks, dirty_thresholds, make_room, DIRTY, WRITING},
+    caches::{dirty_for_disks, dirty_thresholds, make_room, DIRTY, DIRTY_PERIODS, WRITING},
     clock::{Clock, Clocked, InMemory},
     mounts::{self, Found, Mount, Mounts, OnDisk},
 };
@@ -1677,52 +1678,67 @@ fn is_doomed(node: &Arc<Node>, dirty: &BTreeMap<u32, Arc<Node>>) -> bool {
     node.raw.lock().links == 0 && !is_held(node, dirty)
 }
 
+/// Has every flusher look at [`DIRTY_PERIODS`] again.
+pub(super) fn wake_flushers() {
+    for shared in mounted() {
+        shared.flusher.wake_all();
+    }
+}
+
 /// Runs the flusher of `shared`: a commit every [`COMMIT_INTERVAL`] that
-/// something changed, and when the transaction fills. Between commits it
+/// something changed, and when the transaction fills. Data goes to the disk
+/// before each, or more often if [`DIRTY_PERIODS`] ask for that. In between it
 /// writes back the files [`Shared::write_back_soon`] names.
 fn flusher(shared: Arc<Shared>) {
     /// What it was woken for.
+    #[derive(PartialEq)]
     enum Work {
-        Everything,
+        Look,
         Transaction,
         Files,
     }
-    let mut deadline = time::now() + COMMIT_INTERVAL;
+    let since_boot = || Duration::from_nanos(time::now().as_nanos());
+    let mut due = Due::new(COMMIT_INTERVAL, since_boot());
     loop {
+        let longest = DIRTY_PERIODS.longest();
+        let left = due.next(longest).saturating_sub(since_boot());
         let work = shared
             .flusher
-            .wait_until_deadline(Some(deadline), || {
+            .wait_until_deadline(Some(time::now() + left), || {
                 if shared.stop.load(Ordering::Acquire) {
-                    return Some(Work::Everything);
+                    return Some(Work::Look);
                 }
                 if shared.filling.swap(false, Ordering::AcqRel) {
                     return Some(Work::Transaction);
                 }
-                (!shared.soon.lock().is_empty()).then_some(Work::Files)
-            })
-            .filter(|_| time::now() < deadline)
-            .unwrap_or(Work::Everything);
+                if !shared.soon.lock().is_empty() {
+                    return Some(Work::Files);
+                }
+                (DIRTY_PERIODS.longest() != longest).then_some(Work::Look)
+            });
         if shared.stop.load(Ordering::Acquire) {
             return;
         }
-        let read_only = shared.read_only.load(Ordering::Relaxed);
-        let committed = match work {
-            Work::Files => {
-                let soon = core::mem::take(&mut *shared.soon.lock());
-                if read_only {
-                    continue;
-                }
-                // An error is the file's next `fsync`'s to tell.
-                let _ = shared.write_back_files(&Vec::from_iter(soon), Flushes::BetweenPieces);
-                continue;
+        let (writes, commits) = due.take(since_boot(), longest);
+        if writes || work == Some(Work::Files) {
+            let soon = core::mem::take(&mut *shared.soon.lock());
+            // An error is the file's next `fsync`'s to tell.
+            if !writes && !shared.read_only.load(Ordering::Relaxed) {
+                let soon = Vec::from_iter(soon);
+                let _ = shared.write_back_files(&soon, Flushes::BetweenPieces);
             }
-            Work::Transaction if read_only => continue,
-            Work::Transaction => shared.commit_filling(),
-            Work::Everything => {
-                shared.soon.lock().clear();
-                deadline = time::now() + COMMIT_INTERVAL;
-                shared.sync()
-            }
+        }
+        if shared.read_only.load(Ordering::Relaxed) {
+            continue;
+        }
+        if writes && !commits {
+            let _ = shared.write_back_all();
+        }
+        let committed = match (writes, commits) {
+            (true, true) => shared.sync(),
+            (false, true) => shared.commit(),
+            _ if work == Some(Work::Transaction) => shared.commit_filling(),
+            _ => Ok(()),
         };
         if let Err(err) = committed {
             log!(
