@@ -8,11 +8,12 @@
 
 use alloc::{
     boxed::Box,
-    collections::{btree_map::Entry, BTreeMap},
+    collections::{BTreeMap, LinkedList},
     sync::Arc,
     vec::Vec,
 };
 use core::{
+    iter,
     ops::{
         Bound::{self, Excluded, Unbounded},
         Deref,
@@ -21,12 +22,18 @@ use core::{
 };
 
 use abi::Errno;
-use net::{hash::Secret, map::Map, Instant};
+use net::{
+    hash::Secret,
+    map::Map,
+    pieces::{Edit, Pieces},
+    Instant,
+};
 
 use crate::{
     data::{Data, Value},
     expr::{need, Expression},
     lock::Lock,
+    room,
     ruleset::{Blob, Name},
     wire::Result,
 };
@@ -198,9 +205,88 @@ impl Order {
             end: element.end,
         }
     }
+
+    fn is_after(&self, one: &Element) -> bool {
+        (&one.key, !one.is_end(), &one.end) < (&self.key, self.starts, &self.end)
+    }
+
+    fn is_of(&self, one: &Element) -> bool {
+        (&one.key, !one.is_end(), &one.end) == (&self.key, self.starts, &self.end)
+    }
 }
 
-type Tree = BTreeMap<Order, Arc<Element>>;
+/// Elements in their order. A copy shares them, and a change of one copies
+/// those next to it and no others.
+#[derive(Clone, Default)]
+struct Sorted {
+    list: Pieces<Arc<Element>>,
+    count: usize,
+}
+
+impl Sorted {
+    fn len(&self) -> usize {
+        self.count
+    }
+
+    fn values(&self) -> impl DoubleEndedIterator<Item = &Arc<Element>> {
+        self.list.iter()
+    }
+
+    /// The last element before `order`, and the first that is not.
+    fn around(&self, order: &Order) -> (Option<&Arc<Element>>, Option<&Arc<Element>>) {
+        let (mut before, mut after) = self.list.split(|one| order.is_after(one));
+        (before.next_back(), after.next())
+    }
+
+    fn get(&self, order: &Order) -> Option<&Arc<Element>> {
+        let found = self.list.seek(|one| order.is_after(one));
+        found.filter(|one| order.is_of(one))
+    }
+
+    /// Adds `element`, or returns the one that has its place in the order.
+    fn insert(&mut self, order: &Order, element: Arc<Element>) -> Option<Arc<Element>> {
+        let is_after = |one: &Arc<Element>| order.is_after(one);
+        let there = (self.list).insert_new(is_after, |one| order.is_of(one), element);
+        self.count += usize::from(there.is_none());
+        there
+    }
+
+    /// Has `element` in the place of the one that is there.
+    fn replace(&mut self, order: &Order, element: Arc<Element>) {
+        if let Some(old) = self.list.seek_mut(|one| order.is_after(one)) {
+            *old = element;
+        }
+    }
+
+    fn remove(&mut self, order: &Order) -> Option<Arc<Element>> {
+        self.get(order)?;
+        self.count -= 1;
+        self.list.take(|one| order.is_after(one))
+    }
+
+    /// Up to `most` elements after `last`, or before it if they go
+    /// `backwards`.
+    fn some(&self, last: Option<Order>, backwards: bool, most: usize) -> Vec<Arc<Element>> {
+        let is_before = |one: &Arc<Element>| match (&last, backwards) {
+            (Some(last), true) => last.is_after(one),
+            (Some(last), false) => last.is_after(one) || last.is_of(one),
+            (None, _) => backwards,
+        };
+        let (before, after) = self.list.split(is_before);
+        match backwards {
+            true => before.rev().take(most).cloned().collect(),
+            false => after.take(most).cloned().collect(),
+        }
+    }
+}
+
+/// How far somebody is who takes expired elements out of a set.
+#[derive(Default)]
+pub(crate) struct Expiry {
+    at: usize,
+    /// When the first of the elements before that place expires.
+    expires: Option<u64>,
+}
 
 /// How many elements somebody gets at a time who goes through a set.
 const SOME: usize = 32;
@@ -230,7 +316,7 @@ impl Default for Place {
 /// The elements of a set that changes with the ruleset.
 #[derive(Clone, Default)]
 pub struct Fixed {
-    tree: Tree,
+    tree: Sorted,
     catch_all: Option<Arc<Element>>,
     /// The start that waits for its end.
     open: Option<Value>,
@@ -263,7 +349,7 @@ pub struct View {
 
 /// Elements that a new ruleset has no more and the one before it does.
 #[derive(Default)]
-pub struct Leaving(Vec<(Arc<Live>, Arc<Element>)>);
+pub struct Leaving(LinkedList<(Arc<Live>, Arc<Element>)>);
 
 impl Leaving {
     /// Takes them away, once no packet goes through the old ruleset.
@@ -350,17 +436,37 @@ impl Set {
         .filter(|found| !found.is_expired(now))
     }
 
+    /// How much memory [`Set::seal`] takes at most.
+    pub(crate) fn seals_with(&self) -> usize {
+        match &self.elements {
+            Elements::Fixed(fixed) if self.stale => {
+                // Up to four places for each element in a table of hashes.
+                let lookup = match () {
+                    () if self.is(flag::INTERVAL) && self.fields.len() > 1 => {
+                        // A set of bits for each end of an interval.
+                        2 * (size_of::<Value>() + CHUNK / 8) * self.fields.len()
+                    }
+                    () if self.key_length <= 8 => 4 * size_of::<(u64, u32)>(),
+                    () => size_of::<Value>() + 4 * size_of::<u32>(),
+                };
+                fixed.len() * (size_of::<Arc<Element>>() + lookup)
+            }
+            _ => 0,
+        }
+    }
+
     /// Builds the index that packets look in, if it is an old one.
-    pub fn seal(&mut self, secret: Secret) {
+    pub fn seal(&mut self, secret: Secret) -> Result<()> {
         if let Elements::Fixed(fixed) = &mut self.elements {
             if core::mem::take(&mut self.stale) {
                 if fixed.near.is_some() {
                     Arc::make_mut(fixed).near = None;
                 }
                 let fixed = fixed.clone();
-                self.index = Arc::new(Index::build(self, &fixed.tree, secret));
+                self.index = Arc::new(Index::build(self, &fixed.tree, secret)?);
             }
         }
+        Ok(())
     }
 
     pub fn len(&self) -> usize {
@@ -375,28 +481,19 @@ impl Set {
     }
 
     /// The elements, in an order that a dump shows them in.
-    pub fn list(&self) -> Vec<Arc<Element>> {
-        match &self.elements {
-            Elements::Fixed(fixed) => {
-                let all = fixed.tree.values().cloned();
-                // Programs rely on getting the end of an interval before its
-                // start.
-                let mut all: Vec<_> = match self.is(flag::INTERVAL) && self.fields.len() < 2 {
-                    true => all.rev().collect(),
-                    false => all.collect(),
-                };
-                all.extend(fixed.catch_all.clone());
-                all
-            }
-            Elements::Live(live) => live.list(),
-        }
+    pub fn all(&self) -> impl Iterator<Item = Arc<Element>> + '_ {
+        let mut place = Place::default();
+        let some = iter::from_fn(move || Some(self.some(&mut place)));
+        some.take_while(|some| !some.is_empty()).flatten()
     }
 
-    /// The next elements of [`Set::list`] for somebody who got as far as
+    /// The next elements of [`Set::all`] for somebody who got as far as
     /// `place`, or none at the end. Others that come or go hide none.
     pub fn some(&self, place: &mut Place) -> Vec<Arc<Element>> {
         let some: Vec<_> = match &self.elements {
             Elements::Fixed(fixed) => {
+                // Programs rely on getting the end of an interval before its
+                // start.
                 let backwards = self.is(flag::INTERVAL) && self.fields.len() < 2;
                 fixed.some(place.last, backwards)
             }
@@ -457,6 +554,16 @@ fn note_expiry(first: &mut Option<u64>, element: &Element) {
 }
 
 impl Fixed {
+    /// How much memory it takes to find out where the boxes are, before the
+    /// first one of a batch comes.
+    pub(crate) fn boxes_with(&self, set: &Shape) -> usize {
+        const EACH: usize = 256;
+        match self.near.is_none() && set.is_interval() && set.fields.len() > 1 {
+            true => self.len() * set.fields.len() * EACH,
+            false => 0,
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.tree.len() + usize::from(self.catch_all.is_some())
     }
@@ -468,29 +575,27 @@ impl Fixed {
     /// The next elements after `last`, or before it, but for the one for all
     /// other keys.
     fn some(&self, last: Option<Order>, backwards: bool) -> Vec<Arc<Element>> {
-        let last = last.map_or(Unbounded, Excluded);
-        let elements = match backwards {
-            true => (Unbounded, last),
-            false => (last, Unbounded),
-        };
-        let some = self.tree.range(elements).map(|(_, element)| element);
-        match backwards {
-            true => some.rev().take(SOME).cloned().collect(),
-            false => some.take(SOME).cloned().collect(),
-        }
+        self.tree.some(last, backwards, SOME)
     }
 
-    /// Take an expired interval out with its exclusive end, if it has one.
-    pub(crate) fn expire(&mut self, now: Instant) -> Vec<Arc<Element>> {
-        let mut gone = Vec::new();
+    /// Looks at `most` elements or one more, and takes out the intervals that
+    /// expired, each with its exclusive end if it has one. None at the end.
+    pub(crate) fn expire(
+        &mut self,
+        now: Instant,
+        so_far: &mut Expiry,
+        most: usize,
+    ) -> Option<Vec<Arc<Element>>> {
         if self.expires.is_none_or(|first| first > now.nanos()) {
-            return gone;
+            return None;
         }
-        self.expires = None;
-        let mut remove_end = false;
-        self.tree.retain(|_, element| {
+        self.near = None;
+        let (mut gone, mut seen, mut remove_end) = (Vec::new(), 0, false);
+        let left = self.tree.list.edit(so_far.at, |element| {
             let remove = if element.is_end() {
                 core::mem::take(&mut remove_end)
+            } else if seen >= most {
+                return Edit::Stop;
             } else {
                 remove_end = element.is_expired(now);
                 if remove_end && self.open == Some(element.key) {
@@ -498,20 +603,26 @@ impl Fixed {
                 }
                 remove_end
             };
+            seen += 1;
             if remove {
                 gone.push(element.clone());
-            } else {
-                note_expiry(&mut self.expires, element);
+                return Edit::Remove;
             }
-            !remove
+            note_expiry(&mut so_far.expires, element);
+            Edit::Keep
         });
+        self.tree.count -= gone.len();
+        if let Some(at) = left {
+            so_far.at = at;
+            return Some(gone);
+        }
+        self.expires = so_far.expires;
         if let Some(old) = self.catch_all.take_if(|element| element.is_expired(now)) {
             gone.push(old);
         } else if let Some(element) = &self.catch_all {
             note_expiry(&mut self.expires, element);
         }
-        self.near = None;
-        gone
+        Some(gone)
     }
 
     /// Adds an element, or fails with `EEXIST` when another one has one of
@@ -531,8 +642,10 @@ impl Fixed {
         }
         let order = Order::of(&element);
         if set.is_interval() {
+            let (below, above) = self.tree.around(&order);
+            let there = above.filter(|above| order.is_of(above));
             if set.fields.len() > 1 {
-                if let Some(old) = self.tree.get(&order) {
+                if let Some(old) = there {
                     return exists(old);
                 }
                 self.check_boxes(set, &element)?;
@@ -541,36 +654,30 @@ impl Fixed {
                 }
             } else if element.is_end() {
                 let open = self.open.take();
-                let below = self.tree.range(..order).next_back();
-                let below = below.filter(|(_, old)| !old.is_end()).map(|(at, _)| at.key);
+                let below = below.filter(|old| !old.is_end()).map(|old| old.key);
                 let first = below.is_none() && element.key.as_slice().iter().all(|&b| b == 0);
                 if !first && (below.is_none() || open.is_some() && open != below) {
                     return Err(Errno::EEXIST.into());
                 }
-                if let Some(old) = self.tree.get(&order) {
+                if let Some(old) = there {
                     return exists(old);
                 }
-                let above = self.tree.range(order..).next();
-                if above.is_some_and(|(_, old)| old.is_end()) {
+                if above.is_some_and(|old| old.is_end()) {
                     return Err(Errno::EEXIST.into());
                 }
             } else {
                 self.open = Some(element.key);
-                if let Some(old) = self.tree.get(&order) {
+                if let Some(old) = there {
                     return exists(old);
                 }
-                let below = self.tree.range(..order).next_back();
-                if below.is_some_and(|(_, old)| !old.is_end()) {
+                if below.is_some_and(|old| !old.is_end()) {
                     return Err(Errno::EEXIST.into());
                 }
             }
         }
-        match self.tree.entry(order) {
-            Entry::Occupied(old) => exists(old.get()),
-            Entry::Vacant(place) => {
-                place.insert(element);
-                Ok(Added::New)
-            }
+        match self.tree.insert(&order, element.clone()) {
+            Some(old) => exists(&old),
+            None => Ok(Added::New),
         }
     }
 
@@ -614,7 +721,7 @@ impl Fixed {
         if old.is_catch_all() {
             self.catch_all = Some(renewed);
         } else {
-            self.tree.insert(Order::of(old), renewed);
+            self.tree.replace(&Order::of(old), renewed);
             self.near = None;
         }
     }
@@ -652,9 +759,12 @@ impl Fixed {
             starts: true,
             end: None,
         };
-        let (_, found) = match like.is_end() {
-            false => self.tree.range(..=start).next_back()?,
-            true => self.tree.range(Order::of(like)..).next()?,
+        let found = match like.is_end() {
+            false => match self.tree.around(&start) {
+                (_, Some(found)) if start.is_of(found) => found,
+                (below, _) => below?,
+            },
+            true => self.tree.around(&Order::of(like)).1?,
         };
         (found.is_end() == like.is_end()).then(|| found.clone())
     }
@@ -961,7 +1071,7 @@ impl View {
     /// stays for the rulesets before.
     pub fn change<'a>(
         &mut self,
-        changes: impl Iterator<Item = (&'a Element, Option<&'a Arc<Element>>)>,
+        changes: impl Iterator<Item = (Element, Option<&'a Arc<Element>>)>,
         leaving: &mut Leaving,
     ) {
         let live = &*self.live;
@@ -997,16 +1107,6 @@ impl View {
             };
             leaving.0.extend(old.map(|old| (self.live.clone(), old)));
         }
-    }
-
-    pub fn list(&self) -> Vec<Arc<Element>> {
-        let is = |one: &&Arc<Element>| one.is_in(self.state);
-        let mut all = Vec::new();
-        for part in &self.live.parts {
-            all.extend(part.lock().iter().filter(is).cloned());
-        }
-        all.extend(self.live.catch_all.lock().iter().filter(is).cloned());
-        all
     }
 
     /// The next elements after `place`, but for the one for all other keys.
@@ -1045,7 +1145,7 @@ impl Drop for Live {
 #[derive(Default)]
 pub struct Index {
     tracks: bool,
-    elements: Vec<Arc<Element>>,
+    elements: Box<[Arc<Element>]>,
     lookup: Lookup,
 }
 
@@ -1056,7 +1156,8 @@ enum Lookup {
     /// Keys of up to eight bytes, with the number of the element and one
     /// more, or zero in an empty place.
     Short(Multiply, Box<[(u64, u32)]>),
-    Long(Secret, Map<u32>),
+    /// The numbers alone, for longer keys.
+    Long(Secret, Box<[u32]>),
     /// The first keys of intervals in order, with the number of the element
     /// and one more, or zero for a gap.
     ShortIntervals(Box<[u64]>, Box<[u32]>),
@@ -1086,27 +1187,31 @@ fn short(value: &Value) -> u64 {
 }
 
 impl Index {
-    fn build(set: &Set, tree: &Tree, secret: Secret) -> Index {
-        let elements: Vec<Arc<Element>> = tree.values().cloned().collect();
+    fn build(set: &Set, tree: &Sorted, secret: Secret) -> Result<Index> {
+        let elements = room::collect(tree.len(), tree.values().cloned())?;
         let is_short = set.key_length <= 8;
         let lookup = match () {
             () if elements.is_empty() => Lookup::Empty,
             () if set.is(flag::INTERVAL) && set.fields.len() > 1 => {
-                Lookup::Boxes(Boxes::build(&set.fields, &elements))
+                Lookup::Boxes(Boxes::build(&set.fields, &elements)?)
             }
             () if set.is(flag::INTERVAL) => {
                 let number = |(index, element): (usize, &Arc<Element>)| match element.is_end() {
                     true => 0,
                     false => index as u32 + 1,
                 };
-                let numbers = elements.iter().enumerate().map(number).collect();
+                let numbers =
+                    room::collect(elements.len(), elements.iter().enumerate().map(number))?;
                 match is_short {
                     true => Lookup::ShortIntervals(
-                        elements.iter().map(|element| short(&element.key)).collect(),
+                        room::collect(
+                            elements.len(),
+                            elements.iter().map(|element| short(&element.key)),
+                        )?,
                         numbers,
                     ),
                     false => Lookup::LongIntervals(
-                        elements.iter().map(|element| element.key).collect(),
+                        room::collect(elements.len(), elements.iter().map(|element| element.key))?,
                         numbers,
                     ),
                 }
@@ -1114,7 +1219,7 @@ impl Index {
             () if is_short => {
                 let hash = Multiply(secret.0[0], secret.0[1]);
                 let size = (elements.len() * 2).next_power_of_two();
-                let mut places = alloc::vec![(0, 0); size].into_boxed_slice();
+                let mut places = room::filled((0, 0), size)?;
                 for (index, element) in elements.iter().enumerate() {
                     let key = short(&element.key);
                     let mut at = hash.of(key) & (size - 1);
@@ -1126,19 +1231,25 @@ impl Index {
                 Lookup::Short(hash, places)
             }
             () => {
-                let mut map = Map::new();
+                let size = (elements.len() * 2).next_power_of_two();
+                let mut places = room::filled(0, size)?;
                 for (index, element) in elements.iter().enumerate() {
-                    map.insert(secret.hash_bytes(element.key.as_slice()), index as u32);
+                    let hash = secret.hash_bytes(element.key.as_slice());
+                    let mut at = hash as usize & (size - 1);
+                    while places[at] != 0 {
+                        at = (at + 1) & (size - 1);
+                    }
+                    places[at] = index as u32 + 1;
                 }
-                Lookup::Long(secret, map)
+                Lookup::Long(secret, places)
             }
         };
         let tracks = elements.iter().any(|one| one.tracks());
-        Index {
+        Ok(Index {
             tracks,
             elements,
             lookup,
-        }
+        })
     }
 
     #[inline]
@@ -1156,9 +1267,15 @@ impl Index {
                     }
                 }
             }
-            Lookup::Long(secret, map) => {
-                let hash = secret.hash_bytes(key.as_slice());
-                *map.get(hash, |&number| self.elements[number as usize].key == *key)?
+            Lookup::Long(secret, places) => {
+                let mut at = secret.hash_bytes(key.as_slice()) as usize & (places.len() - 1);
+                loop {
+                    let number = places[at].checked_sub(1)?;
+                    if self.elements[number as usize].key == *key {
+                        break number;
+                    }
+                    at = (at + 1) & (places.len() - 1);
+                }
             }
             Lookup::ShortIntervals(keys, numbers) => {
                 let key = short(key);
@@ -1199,28 +1316,27 @@ struct Field {
     /// Where the stretches start.
     starts: Vec<Value>,
     /// The bits of each stretch, one after another.
-    bits: Vec<u64>,
+    bits: Box<[u64]>,
 }
 
 impl Boxes {
-    fn build(lengths: &[u8], elements: &[Arc<Element>]) -> Boxes {
+    fn build(lengths: &[u8], elements: &[Arc<Element>]) -> Result<Boxes> {
         let fields: Vec<(usize, usize)> = places(lengths).collect();
-        let chunks = elements
-            .chunks(CHUNK)
-            .enumerate()
-            .map(|(index, elements)| {
-                let words = elements.len().div_ceil(64);
-                Chunk {
-                    first: (index * CHUNK) as u32,
-                    words,
-                    fields: fields
-                        .iter()
-                        .map(|&field| Field::build(field, elements, words))
-                        .collect(),
-                }
-            })
-            .collect();
-        Boxes { chunks, fields }
+        let mut chunks = Vec::new();
+        for (index, elements) in elements.chunks(CHUNK).enumerate() {
+            let words = elements.len().div_ceil(64);
+            let of_fields = fields
+                .iter()
+                .map(|&field| Field::build(field, elements, words))
+                .collect::<Result<_>>()?;
+            let chunk = Chunk {
+                first: (index * CHUNK) as u32,
+                words,
+                fields: of_fields,
+            };
+            room::push(&mut chunks, chunk)?;
+        }
+        Ok(Boxes { chunks, fields })
     }
 
     fn get(&self, key: &Value) -> Option<u32> {
@@ -1260,22 +1376,25 @@ fn successor(mut value: Value) -> Option<Value> {
 }
 
 impl Field {
-    fn build(field: (usize, usize), elements: &[Arc<Element>], words: usize) -> Field {
-        let ranges: Vec<(Value, Option<Value>)> = elements
-            .iter()
-            .map(|element| {
+    fn build(field: (usize, usize), elements: &[Arc<Element>], words: usize) -> Result<Field> {
+        let ranges = room::collect(
+            elements.len(),
+            elements.iter().map(|element| {
                 let last = part(&element.end.unwrap_or(element.key), field);
                 (part(&element.key, field), successor(last))
-            })
-            .collect();
-        let mut starts: Vec<Value> = ranges
-            .iter()
-            .flat_map(|&(first, after)| [Some(first), after])
-            .flatten()
-            .collect();
+            }),
+        )?;
+        let mut starts = Vec::new();
+        starts
+            .try_reserve_exact(2 * ranges.len())
+            .map_err(|_| Errno::ENOMEM)?;
+        for &(first, after) in &ranges {
+            starts.push(first);
+            starts.extend(after);
+        }
         starts.sort_unstable();
         starts.dedup();
-        let mut bits = alloc::vec![0; starts.len() * words];
+        let mut bits = room::filled(0, starts.len() * words)?;
         for (index, (first, after)) in ranges.iter().enumerate() {
             let from = starts.partition_point(|start| start < first);
             let to = after.map_or(starts.len(), |after| {
@@ -1285,6 +1404,111 @@ impl Field {
                 bits[stretch * words + index / 64] |= 1 << (index % 64);
             }
         }
-        Field { starts, bits }
+        Ok(Field { starts, bits })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `number`th element, with ends of intervals between the starts.
+    fn element(number: u32) -> Arc<Element> {
+        let key = Value::new(&(number / 2).to_be_bytes()).unwrap();
+        let mut element = Element::new(key);
+        if number.is_multiple_of(2) {
+            element.flags = element::END;
+        }
+        Arc::new(element)
+    }
+
+    fn keys<'a>(some: impl IntoIterator<Item = &'a Arc<Element>>) -> Vec<Order> {
+        some.into_iter().map(|one| Order::of(one)).collect()
+    }
+
+    #[test]
+    fn elements_have_an_order() {
+        const COUNT: u32 = 2000;
+        let orders: Vec<Order> = (0..COUNT).map(|n| Order::of(&element(n))).collect();
+        assert!(orders.is_sorted());
+        let mut tree = Sorted::default();
+        // Each number once, in no order.
+        for n in (0..COUNT).map(|n| n * 777 % COUNT) {
+            let order = Order::of(&element(n));
+            assert!(tree.get(&order).is_none());
+            assert!(tree.insert(&order, element(n)).is_none());
+            assert!(tree.insert(&order, element(n)).is_some());
+        }
+        assert_eq!(keys(tree.values()), orders);
+        assert_eq!(tree.len(), COUNT as usize);
+
+        let before = tree.clone();
+        for n in (0..COUNT).filter(|n| n % 3 == 0) {
+            let order = Order::of(&element(n));
+            assert!(tree.remove(&order).is_some_and(|one| order.is_of(&one)));
+            assert!(tree.remove(&order).is_none());
+        }
+        assert_eq!(keys(before.values()), orders);
+        let left: Vec<Order> = orders
+            .iter()
+            .enumerate()
+            .filter(|(n, _)| n % 3 != 0)
+            .map(|(_, order)| *order)
+            .collect();
+        assert_eq!(
+            (keys(tree.values()), tree.len()),
+            (left.clone(), left.len())
+        );
+        for order in &orders {
+            let at = left.partition_point(|one| one < order);
+            let (below, above) = tree.around(order);
+            let of = |one: Option<&Arc<Element>>| one.map(|one| Order::of(one));
+            assert_eq!(of(below), at.checked_sub(1).map(|at| left[at]));
+            assert_eq!(of(above), left.get(at).copied());
+        }
+        for backwards in [false, true] {
+            let (mut last, mut seen) = (None, Vec::new());
+            loop {
+                let some = keys(&tree.some(last, backwards, 7));
+                let Some(&end) = some.last() else {
+                    break;
+                };
+                last = Some(end);
+                seen.extend(some);
+            }
+            if backwards {
+                seen.reverse();
+            }
+            assert_eq!(seen, left);
+        }
+    }
+
+    #[test]
+    fn elements_expire_some_at_a_time() {
+        let mut fixed = Fixed::default();
+        for n in 1..200 {
+            let one = element(n);
+            let expires = if n % 4 == 1 { 5 } else { 50 };
+            one.expires
+                .store(if n % 2 == 1 { expires } else { 0 }, Relaxed);
+            note_expiry(&mut fixed.expires, &one);
+            fixed.tree.insert(&Order::of(&one), one);
+        }
+        let now = Instant::from_nanos(10);
+        let (mut gone, mut so_far, mut steps) = (Vec::new(), Expiry::default(), 0);
+        while let Some(some) = fixed.expire(now, &mut so_far, 7) {
+            assert!(some.len() <= 8);
+            gone.extend(some);
+            steps += 1;
+        }
+        assert!((20..30).contains(&steps));
+        assert_eq!(gone.len() + fixed.len(), 199);
+        // Each start that is over goes with the end behind it.
+        assert_eq!(gone.len(), 100);
+        assert_eq!(fixed.expires, Some(50));
+        assert!(gone
+            .iter()
+            .filter(|one| !one.is_end())
+            .all(|one| one.is_expired(now)));
     }
 }

@@ -12,6 +12,7 @@
 
 use alloc::{format, string::String, sync::Arc};
 use core::{
+    cell::Cell,
     net::{IpAddr, SocketAddr},
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
     time::Duration,
@@ -52,6 +53,7 @@ use crate::{
     arch::{Arch, Cpu, CurrentArch},
     cgroup::memory,
     log,
+    mm::asked,
     namespace::Net,
     netdev::{netlink, Config, Link, LOOPBACK},
     percpu,
@@ -393,6 +395,8 @@ pub struct Machine<'a> {
     config: &'a Config,
     /// What the packet comes from.
     sender: Option<Found>,
+    /// There was no memory for something that a program asked for.
+    is_short: Cell<bool>,
 }
 
 impl<'a> Machine<'a> {
@@ -401,7 +405,12 @@ impl<'a> Machine<'a> {
             net,
             config,
             sender: None,
+            is_short: Cell::new(false),
         }
+    }
+
+    pub fn is_short(&self) -> bool {
+        self.is_short.get()
     }
 }
 
@@ -464,6 +473,14 @@ impl context::Host for Machine<'_> {
             true => Ok(()),
             false => Err(Errno::EINTR),
         }
+    }
+
+    fn room(&self, bytes: usize) -> Result<(), Errno> {
+        if asked::has_room(bytes) {
+            return Ok(());
+        }
+        self.is_short.set(true);
+        Err(Errno::ENOMEM)
     }
 
     fn clock(&self) -> u64 {

@@ -1,14 +1,16 @@
 //! Taking packets through a ruleset.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::cmp::Reverse;
 
-use net::wire::ethernet::ethertype;
+use abi::Errno;
+use net::{pieces::Pieces, wire::ethernet::ethertype};
 
 use crate::{
     context::{family, Context, Hook, Query, Reject},
     data::{Registers, Verdict},
     expr::{need, Kind, Op},
+    room,
     ruleset::{Rule, Ruleset, Table},
 };
 
@@ -26,7 +28,7 @@ enum Step {
     },
     /// Translates addresses, and asks these chains how for the first packet
     /// of a connection.
-    Nat(Vec<(Arc<Table>, u32)>),
+    Nat(Pieces<(Arc<Table>, u32)>),
     /// Puts a new connection in the table.
     Confirm,
 }
@@ -68,7 +70,7 @@ mod priority {
 /// Everything that packets go through in a network namespace.
 #[derive(Default)]
 pub struct Hooks {
-    steps: [[Vec<Step>; Hook::COUNT]; FAMILIES],
+    steps: [[Pieces<Step>; Hook::COUNT]; FAMILIES],
     /// Where br_netfilter calls into IP, by bridge hook.
     bridge_split: [usize; Hook::COUNT],
     /// Bits a frame must match before any bridge rule can act.
@@ -88,9 +90,9 @@ struct RequiredBits {
 }
 
 impl RequiredBits {
-    fn of(steps: &[Step]) -> Option<Self> {
+    fn of(steps: &Pieces<Step>) -> Option<Self> {
         let mut common: Option<Self> = None;
-        for step in steps {
+        for step in steps.iter() {
             let Step::Chain { table, chain, .. } = step else {
                 return None;
             };
@@ -148,7 +150,7 @@ impl RequiredBits {
 struct Based {
     of: usize,
     hook: Hook,
-    order: (i32, Reverse<u64>),
+    priority: i32,
     kind: Kind,
     table: Arc<Table>,
     chain: u32,
@@ -166,11 +168,11 @@ pub enum Outcome {
 }
 
 /// The steps of one rule: expressions that can be one are.
-pub fn compile(rules: &[Arc<Rule>]) -> Vec<Op> {
+pub fn compile(rules: &Pieces<Arc<Rule>>) -> Result<Vec<Op>, Errno> {
     let mut ops: Vec<Op> = Vec::new();
-    for rule in rules {
+    for rule in rules.iter() {
         let start = ops.len();
-        ops.push(Op::Rule(0));
+        room::push(&mut ops, Op::Rule(0))?;
         for expression in &rule.expressions {
             let op = expression.op();
             let op = op.unwrap_or_else(|| Op::Call(expression.clone()));
@@ -189,12 +191,12 @@ pub fn compile(rules: &[Arc<Rule>]) -> Vec<Op> {
                 ops[end] = Op::PayloadCompare(payload, compare);
                 continue;
             }
-            ops.push(op);
+            room::push(&mut ops, op)?;
         }
         let end = ops.len() as u32;
         ops[start] = Op::Rule(end);
     }
-    ops
+    Ok(ops)
 }
 
 impl Hooks {
@@ -203,7 +205,7 @@ impl Hooks {
         let mut hooks = Hooks::default();
         let mut needs = [0; FAMILIES];
         // By priority; of two with the same one, the newer goes first.
-        let mut found: Vec<Based> = Vec::new();
+        let mut found: BTreeMap<_, Based> = BTreeMap::new();
         for (_, table) in ruleset.tables(0) {
             let families: &[usize] = match table.family {
                 family::IPV4 => &[V4],
@@ -220,7 +222,7 @@ impl Hooks {
             let chains = table.chains();
             let mut of_table = chains
                 .iter()
-                .flat_map(|(_, chain)| &*chain.rules)
+                .flat_map(|(_, chain)| chain.rules.iter())
                 .flat_map(|rule| &rule.expressions)
                 .fold(0, |all, expression| all | expression.needs());
             for (_, object) in table.objects() {
@@ -243,22 +245,23 @@ impl Hooks {
                     if base.kind == Kind::Nat {
                         needs[of] |= need::TRACK | need::NAT;
                     }
-                    found.push(Based {
+                    let order = (base.priority, Reverse(base.serial));
+                    let based = Based {
                         of,
                         hook: base.hook,
-                        order: (base.priority, Reverse(base.serial)),
+                        priority: base.priority,
                         kind: base.kind,
                         table: table.clone(),
                         chain: *place,
-                    });
+                    };
+                    found.insert((order, found.len()), based);
                 }
             }
         }
-        found.sort_by_key(|based| based.order);
         for (of, family) in hooks.steps.iter_mut().enumerate() {
             for hook in Hook::ALL {
                 let here = found
-                    .iter()
+                    .values()
                     .filter(|based| based.of == of && based.hook == hook);
                 let steps = steps(of, hook, needs[of], here);
                 if of == BRIDGE {
@@ -364,15 +367,18 @@ impl Hooks {
     /// Runs one side of the bridge hook that passes frames to IP.
     pub fn bridge(&self, context: &mut Context, after: bool) -> Outcome {
         let hook = context.hook as usize;
-        let (early, late) = self.steps[BRIDGE][hook].split_at(self.bridge_split[hook]);
-        Self::walk(if after { late } else { early }, context)
+        let (steps, split) = (&self.steps[BRIDGE][hook], self.bridge_split[hook]);
+        match after {
+            true => Self::walk(steps.from(split), context),
+            false => Self::walk(steps.iter().take(split), context),
+        }
     }
 
     fn evaluate(&self, of: usize, context: &mut Context) -> Outcome {
-        Self::walk(&self.steps[of][context.hook as usize], context)
+        Self::walk(self.steps[of][context.hook as usize].iter(), context)
     }
 
-    fn walk(steps: &[Step], context: &mut Context) -> Outcome {
+    fn walk<'a>(steps: impl Iterator<Item = &'a Step>, context: &mut Context) -> Outcome {
         let mut reroute = false;
         for step in steps {
             let verdict = match step {
@@ -409,7 +415,7 @@ impl Hooks {
                     let before = context.datagram.dst;
                     let space = context.space;
                     let verdict = space.nat(context, |context| {
-                        for (table, chain) in chains {
+                        for (table, chain) in chains.iter() {
                             match run_base(table, *chain, context) {
                                 Verdict::Accept => {}
                                 verdict => return verdict,
@@ -449,37 +455,41 @@ fn steps<'a>(
     hook: Hook,
     needs: u32,
     here: impl Iterator<Item = &'a Based>,
-) -> Vec<Step> {
-    let mut all: Vec<(i32, Step)> = Vec::new();
+) -> Pieces<Step> {
+    let mut all: BTreeMap<_, Step> = BTreeMap::new();
+    let mut add = |at: i32, step: Step| {
+        let is_last = matches!(step, Step::Confirm);
+        all.insert((at, is_last, all.len()), step);
+    };
     if matches!(hook, Hook::Ingress | Hook::Egress) && of != DEVICE {
-        return Vec::new();
+        return Pieces::new();
     }
     if needs & need::TRACK != 0 {
         match hook {
             Hook::Prerouting if of == BRIDGE => {
-                all.push((priority::TRACK, Step::Reassemble));
-                all.push((priority::TRACK, Step::Track));
+                add(priority::TRACK, Step::Reassemble);
+                add(priority::TRACK, Step::Track);
             }
             Hook::Output if of == BRIDGE => {}
-            Hook::Prerouting | Hook::Output => all.push((priority::TRACK, Step::Track)),
-            Hook::Input | Hook::Postrouting => all.push((priority::LAST, Step::Confirm)),
+            Hook::Prerouting | Hook::Output => add(priority::TRACK, Step::Track),
+            Hook::Input | Hook::Postrouting => add(priority::LAST, Step::Confirm),
             Hook::Forward | Hook::Ingress | Hook::Egress => {}
         }
     }
-    let mut nat = Vec::new();
+    let mut nat = Pieces::new();
     for based in here {
         let (table, chain) = (based.table.clone(), based.chain);
         let route = based.kind == Kind::Route;
         match based.kind {
             Kind::Nat => nat.push((table, chain)),
-            _ => all.push((
-                based.order.0,
+            _ => add(
+                based.priority,
                 Step::Chain {
                     table,
                     chain,
                     route,
                 },
-            )),
+            ),
         }
     }
     if needs & need::NAT != 0 && hook != Hook::Forward {
@@ -487,10 +497,9 @@ fn steps<'a>(
             Hook::Prerouting | Hook::Output => priority::DESTINATION,
             _ => priority::SOURCE,
         };
-        all.push((at, Step::Nat(nat)));
+        add(at, Step::Nat(nat));
     }
-    all.sort_by_key(|(at, step)| (*at, matches!(step, Step::Confirm)));
-    all.into_iter().map(|(_, step)| step).collect()
+    all.into_values().collect()
 }
 
 /// Takes a packet through a chain that packets come to from outside.

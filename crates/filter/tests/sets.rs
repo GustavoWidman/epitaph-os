@@ -143,7 +143,7 @@ fn seen(set: &Set, now: Instant) -> (Vec<(u8, u64)>, Vec<u8>) {
         let found = set.get(&Value::new(&[byte]).unwrap(), now)?;
         Some((byte, found.timeout.load(Relaxed) / 1_000_000))
     });
-    let mut dumped: Vec<u8> = set.list().iter().map(|one| one.key.as_slice()[0]).collect();
+    let mut dumped: Vec<u8> = set.all().map(|one| one.key.as_slice()[0]).collect();
     dumped.sort_unstable();
     (found.collect(), dumped)
 }

@@ -267,7 +267,7 @@ fn a_batch_ends_with_who_sent_it() {
     for steps in 0..5 {
         let outcome = run(steps);
         assert!(outcome.ruleset.is_none());
-        let last = outcome.acks.last().and_then(|ack| ack.error);
+        let last = outcome.acks.back().and_then(|ack| ack.error);
         assert_eq!(last, Some(abi::Errno::EINTR), "after {steps} steps");
     }
 }
@@ -294,7 +294,7 @@ fn only_the_owner_can_delete_a_table_by_handle() {
         false,
     );
     assert_eq!(
-        outcome.acks.first().and_then(|ack| ack.error),
+        outcome.acks.front().and_then(|ack| ack.error),
         Some(abi::Errno::EPERM)
     );
     assert!(outcome.ruleset.is_none());
@@ -331,7 +331,7 @@ fn flushing_a_chain_releases_all_bound_chains() {
         .spawn(move || {
             let mut world = World::new();
             world.load(&bytes);
-            assert_eq!(world.ruleset.tables(1)[0].1.chains().len(), 1);
+            assert_eq!(world.ruleset.tables(1).front().unwrap().1.chains().len(), 1);
         })
         .unwrap()
         .join()
