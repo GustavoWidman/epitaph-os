@@ -11,7 +11,7 @@ use super::dir::Place;
 use super::extent::Extent;
 use super::search::Request;
 use super::{Attr, Named, NewNode, NodeKind, Orphans, Rename, Renamed, Run, XattrSet};
-use crate::data::LOGICAL_LIMIT;
+use crate::data::{FILE_BLOCKS_MAX, LOGICAL_LIMIT};
 use crate::inode::{
     inherited_flags, Inode, BLOCK_LEN, CHANGEABLE_FLAGS, EXTENTS_FL, INLINE_DATA_FL,
 };
@@ -686,7 +686,7 @@ impl<S: BlockSource> Filesystem<S> {
 
     fn truncate_inode(&mut self, inode: &mut Inode, old: u64, size: u64) -> Result<(), Error> {
         let bs = self.sb.block_size as u64;
-        if size.div_ceil(bs) > LOGICAL_LIMIT {
+        if size.div_ceil(bs) > FILE_BLOCKS_MAX {
             return Err(Error::FileTooBig);
         }
         if inode.is_inline() {
@@ -896,7 +896,7 @@ impl<S: BlockSource> Filesystem<S> {
         ranges: &[Range<u64>],
         ahead: u64,
     ) -> Result<Vec<Run>, Error> {
-        if ranges.iter().any(|range| range.end > LOGICAL_LIMIT) {
+        if ranges.iter().any(|range| range.end > FILE_BLOCKS_MAX) {
             return Err(Error::FileTooBig);
         }
         let (extents, _) = self.load_extents(inode)?;
@@ -1068,7 +1068,7 @@ impl<S: BlockSource> Filesystem<S> {
         let bs = u64::from(self.sb.block_size);
         let end = offset.checked_add(len).ok_or(Error::FileTooBig)?;
         let blocks = offset / bs..end.div_ceil(bs);
-        match blocks.end > LOGICAL_LIMIT {
+        match blocks.end > FILE_BLOCKS_MAX {
             true => Err(Error::FileTooBig),
             false => Ok((inode, blocks)),
         }
@@ -1147,7 +1147,7 @@ impl<S: BlockSource> Filesystem<S> {
         if offset >= inode.size {
             return Err(Error::Invalid);
         }
-        let most = LOGICAL_LIMIT * u64::from(self.sb.block_size);
+        let most = FILE_BLOCKS_MAX * u64::from(self.sb.block_size);
         let size = inode.size.checked_add(len).filter(|&size| size <= most);
         inode.size = size.ok_or(Error::FileTooBig)?;
         self.insert_hole(&mut inode, blocks.start, blocks.end - blocks.start)?;

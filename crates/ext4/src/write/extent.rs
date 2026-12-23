@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::crc::crc32c;
-use crate::data::{EXTENT_LEN, EXTENT_MAGIC, INIT_MAX_LEN, LOGICAL_LIMIT};
+use crate::data::{EXTENT_LEN, EXTENT_MAGIC, FILE_BLOCKS_MAX, INIT_MAX_LEN, LOGICAL_LIMIT};
 use crate::inode::{Inode, EXTENTS_FL};
 use crate::{le16, le32, set16, set32, BlockSource, Error, Filesystem};
 
@@ -683,7 +683,7 @@ impl<S: BlockSource> Filesystem<S> {
         let Some(last) = extents.last().filter(|last| last.end() > at) else {
             return Ok(());
         };
-        if last.end() + len > LOGICAL_LIMIT {
+        if last.end() + len > FILE_BLOCKS_MAX {
             return Err(Error::Invalid);
         }
         let mut moved = Vec::with_capacity(extents.len() + 1);

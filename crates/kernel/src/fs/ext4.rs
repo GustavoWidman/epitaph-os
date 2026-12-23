@@ -3176,9 +3176,9 @@ impl Node {
         self.read_until.store(0, Ordering::Relaxed);
     }
 
-    /// The largest file the filesystem addresses: 2^32 blocks.
+    /// The size of the largest file that the filesystem takes.
     fn max_file(&self) -> u64 {
-        self.shared.block_size << 32
+        ext4::FILE_BLOCKS_MAX * self.shared.block_size
     }
 
     /// The blocks of the file in page `index`.
@@ -4925,6 +4925,11 @@ impl Inode for Node {
         self.usage.check_swap()?;
         if index >= self.file_pages() {
             return Err(Errno::ENXIO);
+        }
+        // A file may be longer that came with the disk. The writeback has no
+        // blocks for what lies there.
+        if self.size().min((index + 1) * PAGE) > self.max_file() {
+            return Err(Errno::EFBIG);
         }
         self.uninline()?;
         let page = self.page(index, index..index + 1)?;
