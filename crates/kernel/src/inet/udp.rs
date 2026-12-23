@@ -1195,14 +1195,18 @@ pub fn input(
             data,
         };
         if datagram.packet.inner() != 0 {
-            // What a wire would have brought.
+            let tunnel = socket.tunnel.as_ref();
+            if tunnel.is_some_and(|tunnel| tunnel.receive_whole(&message, datagram)) {
+                return;
+            }
+            // Others get what a wire would have brought.
             for packet in gso::on_wire(&datagram.packet) {
                 let Ok(one) = ip::parse(packet) else { return };
                 let Ok((_, data)) = one.udp() else { return };
                 let message = Message { data, ..message };
-                match &socket.tunnel {
+                match tunnel {
                     Some(tunnel) => tunnel.receive(message),
-                    None => socket.deliver(&one, index, message),
+                    None => socket.deliver(&one, came_by, message),
                 }
             }
             return;

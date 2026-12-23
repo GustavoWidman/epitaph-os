@@ -7,8 +7,11 @@
 //! each other runs out of stack, and one who sends a packet that was wrapped
 //! a thousand times gets no more of the CPU than others do.
 //!
-//! A tunnel cuts super-segments and finishes checksums itself: what it sends
-//! is no TCP to the interface below.
+//! A super-segment stays one packet, and a checksum that is missing stays so,
+//! until an interface is to send the outer packet that cannot do it: see
+//! [`Packet::inner`]. The tunnel does both itself where the header it puts in
+//! front would be another for each piece, where a router may cut the pieces
+//! further, and for a packet that another tunnel sent.
 
 use alloc::sync::{Arc, Weak};
 use core::{
@@ -19,7 +22,7 @@ use core::{
 
 use abi::Errno;
 use net::{
-    bytes::View,
+    bytes::{Checksum, View},
     checksum::Sum,
     conf::V6,
     gso,
@@ -266,6 +269,11 @@ pub struct Gre {
 }
 
 impl Gre {
+    /// Whether the headers of two packets that are alike differ.
+    fn differs(&self) -> bool {
+        self.flags_out & (tunnel::GRE_CHECKSUM | tunnel::GRE_SEQUENCE) != 0
+    }
+
     /// The header of a packet that has something of the ethertype `protocol`
     /// inside, with the number `sequence` if those are numbered.
     fn header(&self, protocol: u16, sequence: u32) -> tunnel::Gre {
@@ -784,11 +792,18 @@ impl Tunnel {
         let tag = link.len().saturating_sub(ethernet::HEADER);
         let longest = usize::from(u16::MAX) + if over_v6 { ipv6::HEADER } else { 0 };
         let longest = longest.saturating_sub(headers + tag);
+        // Pieces that a router may cut need an id each that no other packet
+        // has.
+        let whole = (packet.gso.is_none() || over_v6 || dont_fragment)
+            && !settings.gre.differs()
+            && gso::can_enclose(&mut packet, headers + tag);
         let mut send = |mut packet: Packet| {
             if packet.len() > longest {
                 return None;
             }
-            gso::finish_checksum(&mut packet).ok()?;
+            if !whole {
+                gso::finish_checksum(&mut packet).ok()?;
+            }
             if self.flavor.is_gre() {
                 self.add_gre(&mut packet, &settings, &link);
             }
@@ -812,13 +827,18 @@ impl Tunnel {
             out.send_from(packet, sender.clone());
             Some(())
         };
-        match packet.gso.take() {
-            None => send(packet)?,
-            Some(mss) => {
-                for packet in gso::segment(&packet, usize::from(mss)).ok()? {
-                    send(packet)?;
-                }
+        let mut pieces = match packet.gso {
+            Some(mss) if !whole => gso::segment(&packet, usize::from(mss)).ok()?,
+            Some(_) if packet.len() > longest => gso::split(&packet, longest).ok()?,
+            _ => {
+                send(packet)?;
+                out.flush();
+                return Some(());
             }
+        };
+        packet.leave_charge_to(&mut pieces);
+        for packet in pieces {
+            send(packet)?;
         }
         out.flush();
         Some(())
@@ -831,7 +851,7 @@ impl Tunnel {
             true => {
                 let mut bytes = [0; ethernet::HEADER + ethernet::TAG];
                 link.emit(&mut bytes);
-                packet.prepend(&bytes[..link.len()]);
+                packet.enclose(&bytes[..link.len()]);
                 tunnel::FRAME
             }
             false => link.ethertype,
@@ -842,7 +862,7 @@ impl Tunnel {
         }
         let mut bytes = [0; tunnel::GRE_MOST];
         let len = header.emit(&mut bytes, |sum| sum.add_view(&View::new(&[], packet)));
-        packet.prepend(&bytes[..len]);
+        packet.enclose(&bytes[..len]);
     }
 
     /// The port that `packet` is sent from in a header of UDP. Those of a
@@ -913,7 +933,7 @@ impl Tunnel {
             dst,
         }
         .emit(&mut header);
-        packet.prepend(&header);
+        packet.enclose(&header);
         Some(())
     }
 
@@ -955,7 +975,7 @@ impl Tunnel {
             fragmented: false,
         }
         .emit(header);
-        packet.prepend(&headers[..ipv6::HEADER + options]);
+        packet.enclose(&headers[..ipv6::HEADER + options]);
         Some(())
     }
 
@@ -969,9 +989,10 @@ impl Tunnel {
         gre: Option<&tunnel::Gre>,
     ) -> Option<Frame> {
         let at = datagram.upper + gre.map_or(0, tunnel::Gre::len);
-        let mut payload = datagram.packet.tail(at.min(datagram.packet.len()));
-        payload.truncate(datagram.end.checked_sub(at)?);
-        let mut packet = Packet::from_pieces(payload);
+        if at > datagram.end {
+            return None;
+        }
+        let mut packet = datagram.packet.take_out(at..datagram.end);
         // Who reads headers finds them in one piece.
         let front = packet.len().min(FRONT);
         if packet.front().len() < front {
@@ -992,6 +1013,10 @@ impl Tunnel {
                 Header::new(Mac::ZERO, Mac::ZERO, kind)
             }
         };
+        if packet.inner() != 0 {
+            // Something else than this tunnel makes.
+            return None;
+        }
         let v6 = match header.ethertype {
             ethertype::IPV4 => false,
             ethertype::IPV6 => true,
@@ -1035,7 +1060,12 @@ fn add_udp(packet: &mut Packet, settings: &Udp, source: u16, ends: (IpAddr, IpAd
     };
     let mut bytes = [0; udp::HEADER];
     header.emit(&mut bytes);
-    if settings.is_summed(ends.0.is_ipv6()) {
+    let is_summed = settings.is_summed(ends.0.is_ipv6());
+    if is_summed && packet.checksum == Checksum::Missing {
+        // It is due when that of the packet inside is.
+        header.checksum = u16::MAX;
+        header.emit(&mut bytes);
+    } else if is_summed {
         let mut sum = Sum::new();
         sum.add_pseudo(ends.0, ends.1, protocol::UDP, length);
         sum.add_view(&View::new(&bytes, packet));
@@ -1046,7 +1076,7 @@ fn add_udp(packet: &mut Packet, settings: &Udp, source: u16, ends: (IpAddr, IpAd
         };
         header.emit(&mut bytes);
     }
-    packet.prepend(&bytes);
+    packet.enclose(&bytes);
 }
 
 /// Whether the interface of `port` has an address behind the same end as

@@ -5,6 +5,8 @@
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -14,10 +16,11 @@ use cases::namespaces::{must, turns, unshare, CLONE_NEWNET, CLONE_NEWUSER};
 use cases::net::*;
 use cases::netlink::*;
 use cases::networks::*;
+use cases::nftables::{masquerade, out_by, Batch, ACCEPT, POSTROUTING};
 use cases::packet::{self, ETH_P_IP, ETH_P_IPV6, QUIET_MS, WAIT_MS};
 use cases::raw::{call, Sys};
 use cases::sys;
-use cases::tunnel::{carries, checksum, datagram};
+use cases::tunnel::{carries, checksum, datagram, Tunnel, IFF_NO_PI, IFF_TUN};
 use cases::turns::is_epitaph;
 
 const IFLA_BROADCAST: u16 = 2;
@@ -52,6 +55,7 @@ mod gre {
     pub const LOCAL: u16 = 6;
     pub const REMOTE: u16 = 7;
     pub const ENCAP_TYPE: u16 = 14;
+    pub const ENCAP_FLAGS: u16 = 15;
     pub const ENCAP_DPORT: u16 = 17;
     /// The protocol number.
     pub const PROTOCOL: u8 = 47;
@@ -101,6 +105,7 @@ const EINVAL: i32 = 22;
 const EHOSTUNREACH: i32 = 113;
 
 const IPIP: u8 = 4;
+const TCP: u8 = 6;
 const UDP: u8 = 17;
 const IPV6: u8 = 41;
 const SOON: Duration = Duration::from_secs(3);
@@ -250,6 +255,7 @@ fn count(machine: &Machine, name: &str, at: usize) -> u64 {
     u64::from_ne_bytes(counters[8 * at..][..8].try_into().unwrap())
 }
 
+const RX_PACKETS: usize = 0;
 const TX_PACKETS: usize = 1;
 const RX_ERRORS: usize = 4;
 const TX_ERRORS: usize = 5;
@@ -1463,6 +1469,536 @@ fn in_udp() {
     }
 }
 
+/// Reads the packet `bytes` as the machine at the end of a wire does, and
+/// whatever is inside it: every length and every checksum has to be right.
+/// Returns the protocol of the innermost and the bytes it has for programs.
+fn verified(bytes: &[u8]) -> Result<(u8, usize), String> {
+    let wrong = |what: &str| {
+        let front: Vec<_> = bytes.iter().take(100).collect();
+        Err(format!("{what} of {} bytes: {front:02x?}", bytes.len()))
+    };
+    let half = |at: usize| usize::from(u16::from_be_bytes([bytes[at], bytes[at + 1]]));
+    let (addresses, protocol, at) = match bytes.first().map_or(0, |first| first >> 4) {
+        4 if bytes.len() >= 20 => {
+            if half(2) != bytes.len() || checksum(&bytes[..20]) != 0 {
+                return wrong("a header of IPv4");
+            }
+            (12..20, bytes[9], 20)
+        }
+        6 if bytes.len() >= 48 => {
+            if 40 + half(4) != bytes.len() {
+                return wrong("a header of IPv6");
+            }
+            match bytes[6] {
+                // The encapsulation limit.
+                60 => (8..40, bytes[40], 48),
+                protocol => (8..40, protocol, 40),
+            }
+        }
+        _ => return wrong("a packet of nothing known"),
+    };
+    let inside = &bytes[at..];
+    let is_summed = || {
+        let mut all = bytes[addresses.clone()].to_vec();
+        all.extend((inside.len() as u32).to_be_bytes());
+        all.extend([0, 0, 0, protocol]);
+        all.extend(inside);
+        checksum(&all) == 0
+    };
+    match protocol {
+        IPIP | IPV6 => verified(inside),
+        gre::PROTOCOL => {
+            let has = |flag: u8| if inside[0] & flag != 0 { 4 } else { 0 };
+            let at = 4 + has(0x80) + has(0x20) + has(0x10);
+            if inside[0] & 0x80 != 0 && checksum(inside) != 0 {
+                return wrong("the checksum of GRE");
+            }
+            match inside[2..4] {
+                [0x65, 0x58] => match inside[at + 12..at + 14] {
+                    [8, 0] | [0x86, 0xdd] => verified(&inside[at + 14..]),
+                    _ => Ok((0, 0)),
+                },
+                _ => verified(&inside[at..]),
+            }
+        }
+        UDP => {
+            if half(at + 4) != inside.len() {
+                return wrong("a header of UDP");
+            }
+            if inside[6..8] != [0, 0] && !is_summed() {
+                return wrong("the checksum of UDP");
+            }
+            match half(at + 2) {
+                port if port == usize::from(FOU_PORT) => match inside[8] >> 4 {
+                    4 | 6 => verified(&inside[8..]),
+                    // One of GRE says nothing of itself; it has a key.
+                    _ => verified(&inside[8 + 8..]),
+                },
+                _ => Ok((UDP, inside.len() - 8)),
+            }
+        }
+        TCP => match is_summed() {
+            true => Ok((TCP, inside.len() - usize::from(inside[12] >> 4) * 4)),
+            false => wrong("the checksum of TCP"),
+        },
+        _ => Ok((0, 0)),
+    }
+}
+
+/// What went over a wire that a program is.
+#[derive(Default)]
+struct Passed {
+    /// The wire is cut. A packet that goes over it has this locked.
+    is_cut: Mutex<bool>,
+    /// The packets of TCP that have data, the bytes in them, and the
+    /// datagrams of UDP.
+    segments: AtomicUsize,
+    bytes: AtomicUsize,
+    datagrams: AtomicUsize,
+    longest: AtomicUsize,
+    wrong: Mutex<Option<String>>,
+}
+
+impl Passed {
+    /// Looks at everything that `from` sends, and hands it to `to`.
+    fn pass(self: &Arc<Self>, from: &Tunnel, to: &Tunnel) {
+        let (passed, from, to) = (self.clone(), from.clone(), to.clone());
+        thread::spawn(move || {
+            while let Ok(packet) = from.read() {
+                let is_cut = passed.is_cut.lock().unwrap();
+                if *is_cut {
+                    continue;
+                }
+                passed.see(&packet);
+                let _ = to.write(&packet);
+            }
+        });
+    }
+
+    fn cut(&self, is_cut: bool) {
+        *self.is_cut.lock().unwrap() = is_cut;
+    }
+
+    fn see(&self, packet: &[u8]) {
+        self.longest.fetch_max(packet.len(), Ordering::Relaxed);
+        match verified(packet) {
+            Ok((TCP, bytes @ 1..)) => {
+                self.segments.fetch_add(1, Ordering::Relaxed);
+                self.bytes.fetch_add(bytes, Ordering::Relaxed);
+            }
+            Ok((UDP, _)) => {
+                self.datagrams.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(_) => {}
+            Err(what) => {
+                self.wrong.lock().unwrap().get_or_insert(what);
+            }
+        }
+    }
+
+    /// The segments, their bytes and the datagrams since it was last asked.
+    /// All packets were right and had at most `mtu` bytes.
+    fn take(&self, mtu: u32, what: &str) -> [usize; 3] {
+        if let Some(wrong) = self.wrong.lock().unwrap().take() {
+            fail(format!("{what}: {wrong}"));
+        }
+        let longest = self.longest.swap(0, Ordering::Relaxed);
+        let fits = longest <= mtu as usize;
+        expect(fits, true, &format!("{what}: {longest} bytes"));
+        let counts = [&self.segments, &self.bytes, &self.datagrams];
+        counts.map(|count| count.swap(0, Ordering::Relaxed))
+    }
+}
+
+/// A tunnel for super-segments.
+struct Carrier<'a> {
+    kind: &'a str,
+    settings: Vec<(u16, &'a [u8])>,
+    /// The protocol of what the port takes, if it goes in UDP.
+    behind: Option<u8>,
+    /// Whether IPv4 and IPv6 go in.
+    inside: [bool; 2],
+    /// Whether it goes by a router that hides the sender.
+    can_hide: bool,
+}
+
+const UDP_SEGMENT: i32 = 103;
+
+/// The datagrams of [`send_at_once`].
+const DATAGRAMS: u8 = 40;
+const EACH: usize = 1000;
+/// The bytes of a stream: hundreds of segments.
+const STREAM: usize = 512 << 10;
+
+/// Sends some datagrams at once from `from` to `to`, which routers may cut if
+/// `may_cut`.
+fn send_at_once(machine: &Machine, from: &str, to: (&str, u16), may_cut: bool) {
+    const IP_MTU_DISCOVER: i32 = 10;
+    let sender = must(machine.on(|| UdpSocket::bind((from, 0))), "a socket");
+    must(set_int(&sender, 17, UDP_SEGMENT, EACH as i32), "a length");
+    if may_cut {
+        must(set_int(&sender, 0, IP_MTU_DISCOVER, 0), "no discovery");
+    }
+    let data: Vec<u8> = (0..DATAGRAMS).flat_map(|at| [at; EACH]).collect();
+    must(sender.send_to(&data, to), "datagrams");
+}
+
+/// Reads them all from `taker`, in any order: a program that is the wire may
+/// go on with the next one on another CPU.
+fn take_all(taker: &UdpSocket, what: &str) {
+    must(taker.set_read_timeout(Some(SOON)), "a timeout");
+    let mut came = Vec::new();
+    for at in 0..DATAGRAMS {
+        let mut data = [0; 2 * EACH];
+        let length = must(taker.recv(&mut data), &format!("{what}: datagram {at}"));
+        expect(data[..length] == [data[0]; EACH], true, "what is in it");
+        came.push(data[0]);
+    }
+    came.sort_unstable();
+    expect(came.into_iter().eq(0..DATAGRAMS), true, what);
+}
+
+/// A super-segment goes as one packet to the router, which sends it by a card
+/// that has every packet cut and summed for it: what is on that wire is what
+/// it would be if the tunnel had cut first. With `hides` the router gives the
+/// outer packets another address on the way, and with `narrow` the wire takes
+/// less than the tunnels expect until they hear of it.
+fn whole(hides: bool, narrow: bool) {
+    let [left, router, right] = [Machine::new(), Machine::new(), Machine::new()];
+    left.join("up", &router, "left");
+    let card = |machine: &Machine| machine.on(|| Tunnel::new("wire", IFF_TUN | IFF_NO_PI));
+    let cards = [card(&router), card(&right)];
+    let passed = Arc::new(Passed::default());
+    passed.pass(&cards[0], &cards[1]);
+    passed.pass(&cards[1], &cards[0]);
+    let mtu = if narrow { 1400 } else { 1500 };
+    router.mtu("wire", mtu);
+    router.raise("wire");
+    right.raise("wire");
+    left.address("up", &format!("{LEFT}/24"));
+    left.address("up", &format!("{LEFT_V6}/64"));
+    router.address("left", "10.0.1.2/24");
+    router.address("left", "fd00:1::2/64");
+    router.address("wire", "10.0.2.2/24");
+    router.address("wire", "fd00:2::2/64");
+    right.address("wire", &format!("{RIGHT}/24"));
+    right.address("wire", &format!("{RIGHT_V6}/64"));
+    router.set("ipv4/ip_forward", 1);
+    router.set("ipv6/conf/all/forwarding", 1);
+    left.route("10.0.2.0/24", "10.0.1.2");
+    left.route("fd00:2::/64", "fd00:1::2");
+    right.route("10.0.1.0/24", "10.0.2.2");
+    right.route("fd00:1::/64", "fd00:2::2");
+    if hides {
+        Batch::new()
+            .table()
+            .base("after", ("nat", POSTROUTING, 100), ACCEPT)
+            .rule("after", &[out_by("wire"), masquerade()])
+            .load(&router);
+    }
+
+    let direct = 1u16.to_ne_bytes();
+    let summed = 1u16.to_ne_bytes();
+    let port = FOU_PORT.to_be_bytes();
+    let open = [&left, &right].map(Ports::of);
+    let key = 5u32.to_be_bytes();
+    let has_key = [0x20, 0];
+    type Settings<'a> = Vec<(u16, &'a [u8])>;
+    let keyed: Settings = vec![
+        (gre::IFLAGS, &has_key),
+        (gre::OFLAGS, &has_key),
+        (gre::IKEY, &key),
+        (gre::OKEY, &key),
+    ];
+    let in_udp: Settings = vec![
+        (ENCAP_TYPE, &direct),
+        (ENCAP_SPORT, &port),
+        (ENCAP_DPORT, &port),
+    ];
+    let in_summed = [&in_udp[..], &[(ENCAP_FLAGS, &summed)]].concat();
+    let gre_in_udp = [
+        &keyed[..],
+        &[
+            (gre::ENCAP_TYPE, &direct),
+            (gre::ENCAP_FLAGS, &summed),
+            (gre::ENCAP_DPORT, &port),
+        ],
+    ]
+    .concat();
+    let carriers = [
+        Carrier {
+            kind: "ipip",
+            settings: vec![],
+            behind: None,
+            inside: [true, false],
+            can_hide: true,
+        },
+        Carrier {
+            kind: "sit",
+            settings: vec![],
+            behind: None,
+            inside: [false, true],
+            can_hide: false,
+        },
+        Carrier {
+            kind: "gre",
+            settings: keyed.clone(),
+            behind: None,
+            inside: [true, true],
+            can_hide: false,
+        },
+        Carrier {
+            kind: "gretap",
+            settings: keyed,
+            behind: None,
+            inside: [true, true],
+            can_hide: false,
+        },
+        Carrier {
+            kind: "ip6tnl",
+            settings: vec![],
+            behind: None,
+            inside: [true, true],
+            can_hide: false,
+        },
+        Carrier {
+            kind: "ip6gre",
+            settings: vec![],
+            behind: None,
+            inside: [true, true],
+            can_hide: false,
+        },
+        Carrier {
+            kind: "ipip",
+            settings: in_udp,
+            behind: Some(IPIP),
+            inside: [true, false],
+            can_hide: true,
+        },
+        Carrier {
+            kind: "ipip",
+            settings: in_summed,
+            behind: Some(IPIP),
+            inside: [true, false],
+            // Linux 6.18 changes the sum of UDP as one that is still to be
+            // finished if only the one inside is.
+            can_hide: is_epitaph(),
+        },
+        Carrier {
+            kind: "gre",
+            settings: gre_in_udp,
+            behind: Some(gre::PROTOCOL),
+            inside: [true, true],
+            can_hide: false,
+        },
+    ];
+    // Nothing passes while only one end of a tunnel is there: the last packets
+    // of a connection, or what a tunnel of frames says of its groups as it
+    // comes up. An error would come back, and the next to send something would
+    // hear of it.
+    passed.cut(true);
+    for carrier in &carriers {
+        let Carrier {
+            kind,
+            settings,
+            behind,
+            inside,
+            can_hide,
+        } = carrier;
+        if hides && !can_hide {
+            continue;
+        }
+        let what = format!("{kind} behind {behind:?}");
+        let ends: [IpAddr; 2] = match (kind.starts_with("ip6"), hides) {
+            (true, _) => [LEFT_V6.into(), RIGHT_V6.into()],
+            (false, false) => [LEFT.into(), RIGHT.into()],
+            (false, true) => [Ipv4Addr::new(10, 0, 2, 2).into(), RIGHT.into()],
+        };
+        if let Some(protocol) = behind {
+            for ports in &open {
+                expect(ports.open(FOU_PORT, *protocol, &[]), 0, "a port");
+            }
+        }
+        for (at, machine, local) in [(1, &left, LEFT), (2, &right, RIGHT)] {
+            let local = if ends[0].is_ipv6() {
+                ends[at - 1]
+            } else {
+                local.into()
+            };
+            let made = try_kind(machine, (kind, "t"), local, ends[2 - at], settings);
+            expect(made, 0, &what);
+            machine.raise("t");
+            if inside[0] {
+                machine.address("t", &format!("10.9.0.{at}/24"));
+            }
+            if inside[1] {
+                machine.address("t", &format!("fd09::{at}/64"));
+            }
+        }
+        passed.cut(false);
+        for (own, address) in [("10.9.0.1", "10.9.0.2"), ("fd09::1", "fd09::2")] {
+            if !inside[usize::from(own.contains(':'))] {
+                continue;
+            }
+            let what = format!("{what}, {address}");
+            // The first to pass opens the way back through the router.
+            let reached = left.reaches(&right, address, SOON);
+            passed.take(mtu, &what);
+            expect(reached, true, &what);
+            let before = count(&router, "left", RX_PACKETS);
+            left.streams(&right, address, STREAM);
+            let came = (count(&router, "left", RX_PACKETS) - before) as usize;
+            let [segments, bytes, _] = passed.take(mtu, &what);
+            let what = format!("{what}: {came} packets, {segments} segments, {bytes} bytes");
+            expect(bytes >= STREAM, true, &what);
+            // The headers of IPv6 in GRE in IPv6 with an encapsulation limit
+            // leave no room in front of a packet.
+            let long = *kind == "ip6gre" && own.contains(':') && is_epitaph();
+            expect(came < segments || narrow || long, true, &what);
+
+            let taker = must(right.on(|| UdpSocket::bind((address, 0))), "a socket");
+            let port = must(taker.local_addr(), "an address").port();
+            send_at_once(&left, own, (address, port), false);
+            take_all(&taker, &what);
+            let [_, _, datagrams] = passed.take(mtu, &what);
+            expect(datagrams, usize::from(DATAGRAMS), &what);
+        }
+
+        passed.cut(true);
+        for (machine, ports) in [&left, &right].into_iter().zip(&open) {
+            expect(machine.remove("t"), 0, "a tunnel that goes");
+            if behind.is_some() {
+                let closed = ports.ask(fou::DEL, &[(fou::PORT, &port)]);
+                expect(closed, 0, "a port that goes");
+            }
+        }
+    }
+}
+
+fn whole_on_the_way() {
+    whole(false, false);
+}
+
+fn whole_to_a_narrow_wire() {
+    whole(false, true);
+}
+
+fn whole_behind_another_address() {
+    whole(true, false);
+}
+
+/// Where a header is another for each piece, or a tunnel is in another, there
+/// is one packet for each from the start.
+fn cut_first() {
+    let path = Path::new();
+    let Path {
+        left,
+        router,
+        right,
+    } = &path;
+    let watch = path.watch();
+    let ends = [(left, LEFT, RIGHT, 1), (right, RIGHT, LEFT, 2)];
+    for (machine, local, remote, at) in ends {
+        let settings: [(u16, &[u8]); 2] = [(gre::IFLAGS, &[0x90, 0]), (gre::OFLAGS, &[0x90, 0])];
+        let made = try_kind(machine, ("gre", "numbered"), local, remote, &settings);
+        expect(made, 0, "a tunnel");
+        machine.raise("numbered");
+        machine.address("numbered", &format!("10.8.0.{at}/24"));
+        let [own, other] = [at, 3 - at].map(|at| Ipv4Addr::new(10, 8, 0, at));
+        tunnel(machine, "within", own, other);
+        machine.address("within", &format!("10.7.0.{at}/24"));
+        let made = try_tunnel(machine, "cut", local, remote, &[(PMTUDISC, &[0])]);
+        expect(made, 0, "a tunnel whose packets routers may cut");
+        machine.raise("cut");
+        machine.address("cut", &format!("10.6.0.{at}/24"));
+    }
+    for address in ["10.8.0.2", "10.7.0.2", "10.6.0.2"] {
+        left.streams(right, address, 1 << 20);
+    }
+    let taker = must(right.on(|| UdpSocket::bind(("10.6.0.2", 0))), "a socket");
+    let to = ("10.6.0.2", must(taker.local_addr(), "an address").port());
+    while packet::receive(&watch, 0, |_| true).is_some() {}
+    send_at_once(left, "10.6.0.1", to, true);
+    take_all(&taker, "datagrams that may be cut");
+    if is_epitaph() {
+        // Linux sends them in one packet, with ids that count up.
+        let mut ids = Vec::new();
+        while let Some((bytes, _)) = packet::receive(&watch, QUIET_MS, |_| true) {
+            if bytes[9] == IPIP && bytes[20 + 9] == UDP {
+                expect(bytes.len(), 20 + 28 + EACH, "a packet for each");
+                ids.push([bytes[4], bytes[5]]);
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        expect(ids.len(), usize::from(DATAGRAMS), "ids of their own");
+    }
+    // Through a link that takes less than one of them, in fragments.
+    router.mtu("right", 900);
+    right.mtu("up", 900);
+    send_at_once(left, "10.6.0.1", to, true);
+    take_all(&taker, "datagrams in fragments");
+}
+
+/// Programs that take the packets of a tunnel for one see none that never was
+/// on a wire. Linux hands them over whole.
+fn for_programs() {
+    if !is_epitaph() {
+        return;
+    }
+    let path = Path::new();
+    let Path { left, right, .. } = &path;
+    let direct = 1u16.to_ne_bytes();
+    let port = FOU_PORT.to_be_bytes();
+    let in_udp: [(u16, &[u8]); 3] = [
+        (ENCAP_TYPE, &direct),
+        (ENCAP_FLAGS, &direct),
+        (ENCAP_DPORT, &port),
+    ];
+    for (name, at, settings) in [("plain", 8, &[][..]), ("udp", 9, &in_udp)] {
+        // The other end is another for each, as both have the same sort.
+        let remote = if at == 8 {
+            RIGHT
+        } else {
+            Ipv4Addr::new(10, 0, 2, 9)
+        };
+        expect(try_tunnel(left, name, LEFT, remote, settings), 0, name);
+        left.raise(name);
+        left.address(name, &format!("10.{at}.0.1/24"));
+    }
+    right.address("up", "10.0.2.9/24");
+    let raw = right.on(|| socket_of(AF_INET, SOCK_RAW, i32::from(IPIP)));
+    let raw = must(raw, "a raw socket");
+    let plain = right.on(|| UdpSocket::bind((NOBODY, FOU_PORT)));
+    let plain = must(plain, "a socket");
+    must(plain.set_read_timeout(Some(SOON)), "a timeout");
+
+    send_at_once(left, "10.8.0.1", ("10.8.0.2", 9), false);
+    for at in 0..DATAGRAMS {
+        let ready = must(poll_one(&raw, POLLIN, WAIT_MS), "poll");
+        expect(ready, POLLIN, "a packet");
+        let mut bytes = [0; 2000];
+        let length = must(recv(&raw, &mut bytes, 0), "a packet");
+        expect(
+            verified(&bytes[..length]),
+            Ok((UDP, EACH)),
+            "a packet of a wire",
+        );
+        expect(bytes[length - 1], at, "what is in it");
+    }
+    send_at_once(left, "10.9.0.1", ("10.9.0.2", 9), false);
+    for at in 0..DATAGRAMS {
+        let mut bytes = [0; 2000];
+        let length = must(plain.recv(&mut bytes), "a datagram");
+        expect(
+            verified(&bytes[..length]),
+            Ok((UDP, EACH)),
+            "what is inside",
+        );
+        expect(bytes[length - 1], at, "what is in that");
+    }
+}
+
 fn main() {
     at_once(&[
         ("settings", settings),
@@ -1483,5 +2019,10 @@ fn main() {
         ("calls_from_below", calls_from_below),
         ("ports", ports),
         ("in_udp", in_udp),
+        ("whole_on_the_way", whole_on_the_way),
+        ("whole_to_a_narrow_wire", whole_to_a_narrow_wire),
+        ("whole_behind_another_address", whole_behind_another_address),
+        ("cut_first", cut_first),
+        ("for_programs", for_programs),
     ]);
 }
