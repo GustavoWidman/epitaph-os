@@ -1,7 +1,23 @@
 //! Interrupted code must present the guest's registers, PC and signal ABI.
-use cases::translator::{installed, run, FOREIGN, NATIVE};
-use std::{os::unix::process::ExitStatusExt, process::Command};
+use cases::translator::{
+    cache_counts, installed, installed_once, make_cache_dir, run, FOREIGN, NATIVE,
+};
+use std::{fs, os::unix::process::ExitStatusExt, process::Command};
 epitaph::native!();
+
+/// Loops whose flags only a handler sees, with code from a file. How to
+/// calculate the flags at a fault is part of what the file has.
+fn restored() {
+    const DIR: &str = "/tmp/translated-loops";
+    make_cache_dir(DIR, 0o700);
+    let counts = || cache_counts(DIR, "/bin/loops-x86_64", &["translated"]);
+    let (cold, warm) = (counts(), counts());
+    assert!(
+        cold.1 == 0 && warm.1 > cold.0 * 9 / 10 && warm.0 < cold.0 / 10,
+        "{cold:?} {warm:?}"
+    );
+    fs::remove_dir_all(DIR).unwrap();
+}
 
 fn main() {
     installed(|| {
@@ -41,4 +57,7 @@ fn main() {
             fault("alignment", 11, "fault at 0x0000000000400001");
         }
     });
+    if FOREIGN == "x86_64" {
+        installed_once(restored);
+    }
 }
