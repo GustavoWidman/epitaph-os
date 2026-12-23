@@ -410,6 +410,11 @@ impl Mount {
         if !Arc::ptr_eq(&root, &fs.root) {
             fs.show_part(&root);
         }
+        // Has walks look here for a mount, and so ask for one, at no cost to
+        // those that never come by.
+        if fs.automount().is_some() && !root.may_be_mountpoint() {
+            root.count_mount(true);
+        }
         Arc::new(Mount {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             fs,
@@ -641,6 +646,13 @@ impl Mount {
         });
     }
 
+    /// Whether one sits there, without a reference to it.
+    pub(crate) fn is_under_one(&self, dentry: &Arc<Dentry>) -> bool {
+        let above = self.above.read();
+        let there = above.get(&spot(dentry));
+        there.is_some_and(|there| there.mount.strong_count() > 0)
+    }
+
     /// Like [`Mount::on`] for a directory from the name table. Its
     /// dentry number is unique across all trees and never reused. A bind
     /// mount may show the same dentry with different mounts on it.
@@ -868,10 +880,7 @@ impl Drop for Mount {
 /// The location after descending through every mount stacked on `path`.
 #[inline]
 pub(crate) fn cover(mut path: Path) -> Path {
-    while path.dentry.may_be_mountpoint() {
-        let Some(mount) = path.mount.on(&path.dentry) else {
-            break;
-        };
+    while let Some(mount) = path.covering() {
         path = mount.root_path();
     }
     path
