@@ -179,6 +179,63 @@
   # A user who runs containers has a range of ids for those inside.
   users.users.visitor.autoSubUidGidRange = true;
 
+  # server::generators: a container that Quadlet's generator starts at boot,
+  # and a generator of the configuration's own.
+  environment.etc."containers/systemd/generated-boot.container".text =
+    let
+      # Put together by the host, which may be of another architecture.
+      image = pkgs.buildPackages.dockerTools.buildImage {
+        name = "generated";
+        tag = "latest";
+        architecture = pkgs.stdenv.hostPlatform.go.GOARCH;
+        copyToRoot = pkgs.coreutils;
+      };
+    in
+    ''
+      [Container]
+      Image=docker-archive:${image}
+      Exec=/bin/sleep infinity
+      Network=none
+
+      # Podman loads the image first, which outlasts the default 90 seconds on
+      # a busy host.
+      [Service]
+      TimeoutStartSec=300
+
+      [Install]
+      WantedBy=multi-user.target
+    '';
+  systemd.generatorPath = [ pkgs.hello ];
+  systemd.generatorEnvironment.TESTED = "from the configuration";
+  systemd.generators.tested = pkgs.writeShellScript "tested-generator" ''
+    {
+      ${pkgs.coreutils}/bin/env
+      ${pkgs.coreutils}/bin/touch /etc/tested-generator 2> /dev/null || echo read-only
+    } > /run/tested-generator
+    # What the process has from the manager, and what it had at boot.
+    {
+      ${pkgs.gnugrep}/bin/grep -E '^Sig(Blk|Ign|Cgt)' /proc/self/status
+      ${pkgs.coreutils}/bin/cat /proc/self/limits
+      read -r -a stat < /proc/self/stat
+      echo "tty ''${stat[6]} nice ''${stat[18]} policy ''${stat[40]}"
+      echo "oom $(< /proc/self/oom_score_adj) umask $(umask)"
+      echo "descriptors $(${pkgs.coreutils}/bin/ls /proc/self/fd | ${pkgs.coreutils}/bin/tr '\n' ' ')"
+    } > /run/tested-generator-process
+    [ -e /run/tested-generator-boot ] || {
+      ${pkgs.coreutils}/bin/cp /run/tested-generator-process /run/tested-generator-boot
+      ${pkgs.coreutils}/bin/cp /run/tested-generator /run/tested-generator-environment
+    }
+    ${pkgs.coreutils}/bin/touch /tmp/tested-generator
+    ${pkgs.coreutils}/bin/mkdir "$1/multi-user.target.wants"
+    ${pkgs.coreutils}/bin/cat > "$1/tested-generator.service" <<UNIT
+    [Service]
+    Type=oneshot
+    RemainAfterExit=yes
+    ExecStart=${pkgs.coreutils}/bin/true
+    UNIT
+    ${pkgs.coreutils}/bin/ln -s ../tested-generator.service "$1/multi-user.target.wants/"
+  '';
+
   # A swap file, which systemd makes and turns on at boot.
   swapDevices = [
     {

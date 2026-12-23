@@ -1,0 +1,1 @@
+../server/generators_automount.sh
