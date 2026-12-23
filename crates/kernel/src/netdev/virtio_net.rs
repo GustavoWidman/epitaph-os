@@ -36,7 +36,11 @@
 //! them than a packet has room for.
 
 use alloc::{boxed::Box, string::String, sync::Arc, vec, vec::Vec};
-use core::{ops::Bound, sync::atomic::AtomicBool, time::Duration};
+use core::{
+    ops::Bound,
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
+    time::Duration,
+};
 
 use net::wire::ethernet::{self, Mac};
 use spin::Once;
@@ -56,15 +60,14 @@ use super::{
     Count, Device, Frame, Offloads, Port, ETHERNET_MTU, MIN_MTU,
 };
 use crate::{
-    device,
+    device::{self, poll},
     irq::Handler,
     kprintln, log, mm,
     pci::Function,
     percpu::{self, CpuSet},
     random,
-    sched::{self, Task},
-    sync::IrqSpinLock,
-    time,
+    sched::{self, Task, WaitQueue},
+    sync::{IrqSpinLock, Mutex},
     virtio_pci::{self, bus_address, Queue, Transport, NO_VECTOR},
 };
 
@@ -182,11 +185,33 @@ struct Net {
     /// The longest frame the card may deliver.
     max_frame: usize,
     pairs: Once<Vec<Pair>>,
-    ctrl: Once<IrqSpinLock<Queue>>,
+    ctrl: Once<Mutex<Queue>>,
+    filter: Filter,
     /// Its end of the interface, once there is one.
     port: Once<Arc<Port>>,
     bell: Once<Bell>,
 }
+
+/// What the card is to receive, which a thread tells the device: that may take
+/// its time to answer, and those who ask hold locks or are interrupts. Of
+/// what they ask for only the last counts.
+#[derive(Default)]
+struct Filter {
+    /// [`PROMISCUOUS`] and [`ALL_MULTICAST`].
+    mode: AtomicU8,
+    /// The device was not told of the mode, or of the groups that count with
+    /// it.
+    is_new: AtomicBool,
+    asked: WaitQueue,
+    /// The log has it that the device does not do as told.
+    is_logged: AtomicBool,
+    /// The mode the device took last, or [`test::REFUSED`].
+    #[cfg(feature = "ktest")]
+    told: AtomicU8,
+}
+
+const PROMISCUOUS: u8 = 1;
+const ALL_MULTICAST: u8 = 2;
 
 /// Brings up the virtio network card `function` and adds its interface.
 pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<(), &'static str> {
@@ -270,6 +295,7 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<(), &'stati
         max_frame,
         pairs: Once::new(),
         ctrl: Once::new(),
+        filter: Filter::default(),
         port: Once::new(),
         bell: Once::new(),
         features,
@@ -312,7 +338,7 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<(), &'stati
         let queue = net
             .transport
             .setup_queue(index, CTRL_QUEUE_SIZE, NO_VECTOR, event_index)?;
-        net.ctrl.call_once(|| IrqSpinLock::new(queue));
+        net.ctrl.call_once(|| Mutex::new(queue));
     }
     net.pairs.call_once(|| pairs);
     net.transport.driver_ok();
@@ -324,7 +350,13 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<(), &'stati
     if has(F_MQ) && count > 1 {
         net.command(CTRL_MQ, CTRL_MQ_VQ_PAIRS_SET, &(count as u16).to_le_bytes())?;
     }
-    net.set_receive_mode(false, false);
+    if has(F_CTRL_RX) {
+        // Every group, until the thread has looked for those of the interface.
+        net.tell_filter(ALL_MULTICAST);
+        let keeper = net.clone();
+        sched::spawn("virtio-net-rx", move || keeper.keep_filter())
+            .map_err(|_| "cannot start a thread for the receive filter")?;
+    }
     if let Some(bell) = Bell::of(net.clone()) {
         net.bell.call_once(|| bell);
     }
@@ -385,7 +417,7 @@ impl Net {
         }
     }
 
-    /// Sends a control command and waits for the device's answer.
+    /// Sends a control command and sleeps until the device has answered.
     fn command(&self, class: u8, command: u8, data: &[u8]) -> Result<(), &'static str> {
         let ctrl = self.ctrl.get().ok_or("no control queue")?;
         let mut queue = ctrl.lock();
@@ -413,18 +445,17 @@ impl Net {
             .add(&segments)
             .ok_or("the control queue is full")?;
         queue.kick();
-        let deadline = time::now() + CTRL_TIMEOUT;
-        loop {
-            match queue.ring.pop_used() {
-                Some((done, _)) if done == head => break,
-                Some(_) => {}
-                None if time::now() >= deadline => {
-                    // The device may still write the answer.
-                    Box::leak(message);
-                    return Err("a control command timed out");
-                }
-                None => core::hint::spin_loop(),
+        let is_answered = || {
+            #[cfg(feature = "ktest")]
+            if test::SILENT.load(Ordering::Relaxed) {
+                return false;
             }
+            core::iter::from_fn(|| queue.ring.pop_used()).any(|(done, _)| done == head)
+        };
+        if !poll(CTRL_TIMEOUT, is_answered) {
+            // The device may still write the answer.
+            Box::leak(message);
+            return Err("a control command timed out");
         }
         // SAFETY: the device is done with the answer.
         let ack = unsafe { core::ptr::read_volatile(&message.ack) };
@@ -432,6 +463,75 @@ impl Net {
             CTRL_OK => Ok(()),
             _ => Err("the device refused a control command"),
         }
+    }
+
+    /// Tells the device what to receive each time that changes.
+    fn keep_filter(&self) {
+        let filter = &self.filter;
+        loop {
+            filter.asked.wait_until(|| {
+                let is_new = filter.is_new.swap(false, Ordering::AcqRel);
+                is_new.then_some(())
+            });
+            self.tell_filter(filter.mode.load(Ordering::Acquire));
+        }
+    }
+
+    /// Tells the device to receive as `mode` says: more of it first and less
+    /// last, so that it misses nothing it is to receive before and after. It
+    /// takes every group when it has no table for those of the interface.
+    fn tell_filter(&self, mode: u8) {
+        let set = |command, on| self.command(CTRL_RX, command, &[u8::from(on)]);
+        let promiscuous = mode & PROMISCUOUS != 0;
+        let more = match promiscuous {
+            true => set(CTRL_RX_PROMISC, true),
+            false => Ok(()),
+        };
+        let filtered = mode & ALL_MULTICAST == 0 && self.tell_groups();
+        let groups = set(CTRL_RX_ALLMULTI, !filtered);
+        let less = match promiscuous {
+            true => Ok(()),
+            false => set(CTRL_RX_PROMISC, false),
+        };
+        let told = more.and(groups).and(less);
+        #[cfg(feature = "ktest")]
+        {
+            let mode = told.map_or(test::REFUSED, |()| mode);
+            self.filter.told.store(mode, Ordering::Release);
+        }
+        let Err(err) = told else {
+            return;
+        };
+        if !self.filter.is_logged.swap(true, Ordering::Relaxed) {
+            let address = self.transport.function.address;
+            log!(Warning, "Epitaph virtio-net {address}: {err}");
+        }
+    }
+
+    /// Gives the device the table of the groups of the interface, whether it
+    /// has them all.
+    fn tell_groups(&self) -> bool {
+        let link = self.port.get().and_then(|port| port.link());
+        let Some(link) = link else {
+            return false;
+        };
+        let net = &link.interface.net;
+        // Any program can join thousands.
+        if net.inet.groups.exceeds(link.index(), MAX_FILTERS) {
+            return false;
+        }
+        let config = net.config();
+        let groups = super::proc::hardware_groups(net, &config, &link, Bound::Unbounded);
+        let Some(groups) = groups.ok().filter(|all| all.len() <= MAX_FILTERS) else {
+            return false;
+        };
+        // No extra unicast addresses, then the multicast count and MACs.
+        let mut table = vec![0; 4];
+        table.extend((groups.len() as u32).to_le_bytes());
+        for (mac, _) in &groups {
+            table.extend(mac.0);
+        }
+        self.command(CTRL_MAC, CTRL_MAC_TABLE_SET, &table).is_ok()
     }
 }
 
@@ -487,46 +587,14 @@ impl Device for Net {
         self.offloads
     }
 
-    /// CTRL_RX includes the MAC tables. Before the port exists, when
-    /// upper devices share this card, or when a table cannot be installed,
-    /// take all multicast so that neighbor discovery still works.
+    /// Leaves it to the thread, which knows the groups itself. The upper
+    /// devices that share this card have some of their own.
     fn set_receive_mode(&self, promiscuous: bool, all_multicast: bool) {
-        if self.features & F_CTRL_RX == 0 {
-            return;
-        }
-        let promisc = self.command(CTRL_RX, CTRL_RX_PROMISC, &[u8::from(promiscuous)]);
-        let filtered = !all_multicast
-            && self
-                .port
-                .get()
-                .and_then(|port| port.link())
-                .is_some_and(|link| {
-                    let net = &link.interface.net;
-                    // Any program can join thousands, and interrupts are off.
-                    if net.inet.groups.exceeds(link.index(), MAX_FILTERS) {
-                        return false;
-                    }
-                    let config = net.config();
-                    let all = Bound::Unbounded;
-                    let groups = super::proc::hardware_groups(net, &config, &link, all);
-                    let Some(groups) = groups.ok().filter(|all| all.len() <= MAX_FILTERS) else {
-                        return false;
-                    };
-                    // No extra unicast addresses, then the multicast count and MACs.
-                    let mut table = vec![0; 4];
-                    table.extend((groups.len() as u32).to_le_bytes());
-                    for (mac, _) in &groups {
-                        table.extend(mac.0);
-                    }
-                    self.command(CTRL_MAC, CTRL_MAC_TABLE_SET, &table).is_ok()
-                });
-        let allmulti = self.command(CTRL_RX, CTRL_RX_ALLMULTI, &[u8::from(!filtered)]);
-        if let Err(err) = promisc.and(allmulti) {
-            log!(
-                Warning,
-                "Epitaph virtio-net {}: {err}",
-                self.transport.function.address
-            );
-        }
+        let mode = [(promiscuous, PROMISCUOUS), (all_multicast, ALL_MULTICAST)];
+        let mode = mode.map(|(on, flag)| if on { flag } else { 0 });
+        let filter = &self.filter;
+        filter.mode.store(mode[0] | mode[1], Ordering::Release);
+        filter.is_new.store(true, Ordering::Release);
+        filter.asked.wake_one();
     }
 }
