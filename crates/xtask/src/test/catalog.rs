@@ -763,7 +763,7 @@ const DEVICE_TESTS: [&str; 12] = [
 /// The files of the disk suite that ask nothing of ext4 in particular. The
 /// rest look at its image, its journal, its preallocated blocks, how it
 /// counts the links of directories, or its devices.
-const CAIRN_TESTS: [&str; 49] = [
+const CAIRN_TESTS: [&str; 50] = [
     "access_lists_on_ext4",
     "access_times",
     "big_dir.sh",
@@ -803,6 +803,7 @@ const CAIRN_TESTS: [&str; 49] = [
     "starved_sync",
     "symlinks.sh",
     "sync_scope",
+    "times_in_writeback",
     "unnamed_on_ext4",
     "uring",
     "uring_stress",

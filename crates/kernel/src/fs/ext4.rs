@@ -2567,7 +2567,6 @@ struct Writeback<'a> {
     /// without any. A write may have made the last page hold more since,
     /// which the disk need not have got.
     end: u64,
-    mtime: Option<ext4::Time>,
     /// Whether any block came new or unwritten.
     fresh: bool,
 }
@@ -2607,14 +2606,18 @@ impl Writeback<'_> {
                 fs.ranges_written(node.ino, &unwritten(&self.runs), 0, None)?;
             }
             let grows = self.end > node.raw.lock().size;
-            if grows || self.mtime.is_some() || self.fresh {
+            // Until the inode has it, the time stays where `stat` finds it. A
+            // time that a program set since has taken its place.
+            let mtime = *node.mtime.lock();
+            if grows || mtime.is_some() || self.fresh {
                 let size = if grows { self.end } else { 0 };
-                let raw = fs.written(node.ino, 0, 0, size, self.mtime)?;
+                let raw = fs.written(node.ino, 0, 0, size, mtime)?;
                 node.changed(fs, raw, grows || self.fresh);
+                node.time_stored(mtime);
             }
             Ok(())
         });
-        node.settle(data.and(recorded), self.mtime)
+        node.settle(data.and(recorded), recorded)
     }
 }
 
@@ -3105,6 +3108,12 @@ impl Node {
             let size = if grows { end } else { 0 };
             let raw = fs.written(self.ino, 0, 0, size, Some(time))?;
             self.changed(fs, raw, grows || !landing.runs.is_empty());
+            // Not that of a buffered write since.
+            let mut waiting = self.mtime.lock();
+            if waiting.is_some_and(|waiting| waiting <= time) {
+                *waiting = None;
+            }
+            drop(waiting);
             self.forget_landing(landing);
             Ok(())
         })
@@ -3174,6 +3183,15 @@ impl Node {
     fn modified(&self) {
         *self.mtime.lock() = Some(now());
         self.read_until.store(0, Ordering::Relaxed);
+    }
+
+    /// Forgets the time `stored`, which the inode has, unless a write set
+    /// another since.
+    fn time_stored(&self, stored: Option<ext4::Time>) {
+        let mut waiting = self.mtime.lock();
+        if *waiting == stored {
+            *waiting = None;
+        }
     }
 
     /// The size of the largest file that the filesystem takes.
@@ -3309,8 +3327,7 @@ impl Node {
             unsaved.take(due, room, PAGE / bs);
             unsaved.writing.clone()
         };
-        let mtime = self.mtime.lock().take();
-        if indexes.is_empty() && mtime.is_none() {
+        if indexes.is_empty() && self.mtime.lock().is_none() {
             self.unlisted();
             return Ok(None);
         }
@@ -3327,7 +3344,7 @@ impl Node {
         };
         let runs = match self.give_blocks(&ranges) {
             Ok(runs) => runs,
-            Err(err) => return self.settle(Err(err), mtime).map(|()| None),
+            Err(err) => return self.settle(Err(err), Err(err)).map(|()| None),
         };
         let mut result = Ok(());
         let device = &self.shared.device;
@@ -3375,16 +3392,16 @@ impl Node {
             held,
             runs,
             end: ranges.last().map_or(0, |last| size.min(last.end * bs)),
-            mtime,
             fresh,
         }))
     }
 
-    /// Ends a writeback that came to `result`, and returns it. What it took
-    /// is clean, or dirty again when a later try may do better, with more
-    /// room on the disk or in memory. Any other failure is the next
-    /// `fsync`'s to tell too.
-    fn settle(&self, result: Result<(), Errno>, mtime: Option<ext4::Time>) -> Result<(), Errno> {
+    /// Ends a writeback that came to `result`, and returns it; `recorded` is
+    /// what the changes to the inode came to. What it took is clean, or dirty
+    /// again when a later try may do better, with more room on the disk or in
+    /// memory. Any other failure is the next `fsync`'s to tell too, and a time
+    /// that the inode cannot take is given up, so nobody tries that for ever.
+    fn settle(&self, result: Result<(), Errno>, recorded: Result<(), Errno>) -> Result<(), Errno> {
         let again = result.is_err_and(stays_dirty);
         {
             let mut unsaved = self.unsaved.lock();
@@ -3403,15 +3420,14 @@ impl Node {
             }
         }
         match result {
-            Ok(()) => {}
-            Err(_) if again => {
-                let mut kept = self.mtime.lock();
-                *kept = kept.or(mtime);
-            }
-            Err(_) => {
+            Err(_) if !again => {
+                if recorded.is_err() {
+                    *self.mtime.lock() = None;
+                }
                 self.lost.record(Errno::EIO);
                 self.shared.lost.record(Errno::EIO);
             }
+            _ => {}
         }
         self.unlisted();
         result
@@ -4572,10 +4588,10 @@ impl Inode for Node {
                 }
             }
             let raw = fs.set_attr(self.ino, change, now).map_err(report)?;
+            self.changed(&fs, raw, false);
             if change.mtime.is_some() {
                 *self.mtime.lock() = None;
             }
-            self.changed(&fs, raw, false);
         }
         self.shared.after_change();
         Ok(())
@@ -4792,8 +4808,6 @@ impl Inode for Node {
         let recorded = written.and_then(|()| self.record_growth(&landing, end, time));
         self.forget_landing(&landing);
         recorded?;
-        // The time just written is newer than any a buffered write left.
-        *self.mtime.lock() = None;
         self.size.fetch_max(end, Ordering::AcqRel);
         self.shared.after_change();
         Ok((buf.len(), end))
