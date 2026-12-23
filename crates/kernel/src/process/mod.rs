@@ -24,6 +24,7 @@ pub(crate) mod exec;
 mod exit;
 pub(crate) mod group;
 pub(crate) mod init;
+pub(crate) mod leave;
 mod limits;
 pub(crate) mod membership;
 pub mod pid;

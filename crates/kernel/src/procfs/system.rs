@@ -1796,8 +1796,7 @@ fn uuid() -> String {
 
 /// The boot's UUID, the same on every read.
 fn boot_id() -> String {
-    static BOOT_ID: spin::Once<String> = spin::Once::new();
-    BOOT_ID.call_once(uuid).clone()
+    format_uuid(random::boot_id())
 }
 
 fn format_uuid(mut bytes: [u8; 16]) -> String {

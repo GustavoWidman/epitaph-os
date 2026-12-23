@@ -495,6 +495,8 @@ grep -h 'kexec: start' build/test-logs/*kexec*.log
 
 `user::kexec_refusals` checks the errors of `kexec_file_load`, `user::sysctl_kexec_load_disabled` the setting `kernel.kexec_load_disabled`, which stays for the rest of the boot, and `ktest::disks::every_bus_master_can_stop` that every device that may write to memory, but for the screen, has a driver.
 
+`ktest::programs` has a kernel leave what the next one needs to go on with programs, and reads it again in the same kernel. The frames that the bitmap marks must be those that somebody in it owns, each once. A wrong bit in any page of it must be seen. Every request for memory on the way fails in turn, after which as much memory must be free as before.
+
 ### The net boot
 
 The net boot gives the disk boot a `virtio-net-pci` card on QEMU's user network, placed after the disk, with the MAC address `52:54:00:12:34:56` and `mq=on`. The user network has one queue pair and offers no checksum or segmentation offloads, so the card has neither. It leases the guest 10.0.2.15/24 over DHCP, with the host's loopback at 10.0.2.2 as its gateway and its DNS at 10.0.2.3, which asks the host's resolver; QEMU answers a ping of 10.0.2.2 itself.
