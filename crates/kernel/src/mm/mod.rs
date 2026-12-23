@@ -1,6 +1,7 @@
 //! Memory management: the virtual layout, the frame allocator, the kernel
 //! heap and the page-table mapper.
 
+pub mod asked;
 mod cache;
 pub mod code;
 pub mod contents;

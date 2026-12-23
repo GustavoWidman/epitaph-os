@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use cases::fail;
 use cases::identity::become_user;
 use cases::mount_fds::fsopen;
-use cases::namespaces::{unshare, CLONE_NEWNS, CLONE_NEWUSER};
+use cases::namespaces::{unshare, CLONE_NEWIPC, CLONE_NEWNS, CLONE_NEWUSER};
 use cases::raw::{at, call, text, Sys, CWD, EINVAL, ENOLCK, ENOMEM};
 use disk::written::{must, Rng};
 
@@ -27,7 +27,7 @@ const SIGKILL: i32 = 9;
 const FSCONFIG_SET_STRING: u64 = 1;
 
 /// How a program takes memory.
-const HOGS: [&str; 11] = [
+const HOGS: [&str; 12] = [
     "touch",
     "threads",
     "read",
@@ -39,7 +39,10 @@ const HOGS: [&str; 11] = [
     "tables",
     "names",
     "locks",
+    "messages",
 ];
+/// The role of a program that ends at once.
+const NOTHING: &str = "nothing";
 /// How many threads work on files meanwhile.
 const WORKERS: usize = 2;
 /// How many files each of them must have done after a program ended.
@@ -58,6 +61,11 @@ const DESCRIPTORS: u64 = 4096;
 /// What is left for a long list, such as that of all who wait for one file:
 /// less than it takes in one piece.
 const LEFT_FOR_LISTS: usize = 4 * MIB;
+/// How many threads send messages at once, how many each, and the longest.
+const SENDERS: usize = 8;
+const MESSAGES: usize = 200;
+const LONGEST: usize = 8 * MIB;
+const IPC_NOWAIT: u64 = 0o4000;
 /// How many arguments a program is started with: almost as many as may be.
 const ARGUMENTS: usize = 600_000;
 /// How often an option of a filesystem is set, and with how long a value: more
@@ -150,10 +158,8 @@ fn take_by_waits(total: usize, shared: bool) {
     become_user(NOBODY, NOBODY, &[]);
     let most = [DESCRIPTORS; 2];
     let limit = [0, RLIMIT_NOFILE, most.as_ptr() as u64, 0];
-    let made =
-        |result: Result<u64, i32>, what| must(result.map_err(io::Error::from_raw_os_error), what);
-    made(call(Sys::prlimit64, limit), "prlimit64");
-    let new_file = || made(call(Sys::eventfd2, [0, 0]), "eventfd2");
+    must_call(call(Sys::prlimit64, limit), "prlimit64");
+    let new_file = || must_call(call(Sys::eventfd2, [0, 0]), "eventfd2");
     let file = new_file();
     let full = Barrier::new(POLLERS + 1);
     thread::scope(|scope| {
@@ -191,8 +197,7 @@ fn take_by_arguments(total: usize) {
     become_user(NOBODY, NOBODY, &[]);
     let stack = [64 * MIB as u64, u64::MAX];
     let limit = [0, RLIMIT_STACK, stack.as_ptr() as u64, 0];
-    let limited = call(Sys::prlimit64, limit).map_err(io::Error::from_raw_os_error);
-    must(limited, "prlimit64");
+    must_call(call(Sys::prlimit64, limit), "prlimit64");
     let me = c"/proc/self/exe".as_ptr() as u64;
     let mut arguments = vec![c"".as_ptr() as u64; ARGUMENTS];
     arguments[..2].copy_from_slice(&[me, c"touch".as_ptr() as u64]);
@@ -211,10 +216,8 @@ fn take_by_arguments(total: usize) {
 /// taken. Then takes what is left.
 fn take_by_options(total: usize) {
     become_user(NOBODY, NOBODY, &[]);
-    let made =
-        |result: Result<u64, i32>, what| must(result.map_err(io::Error::from_raw_os_error), what);
-    made(unshare(CLONE_NEWUSER | CLONE_NEWNS), "unshare");
-    let context = made(fsopen("tmpfs"), "fsopen");
+    must_call(unshare(CLONE_NEWUSER | CLONE_NEWNS), "unshare");
+    let context = must_call(fsopen("tmpfs"), "fsopen");
     let value = format!("{:0>VALUE$}\0", "755");
     let set = [
         context,
@@ -257,8 +260,7 @@ fn take_by_tables(total: usize) {
         }
     });
     for &id in &queues {
-        let gone = call(Sys::msgctl, [id, IPC_RMID, 0]).map_err(io::Error::from_raw_os_error);
-        must(gone, "IPC_RMID");
+        must_call(call(Sys::msgctl, [id, IPC_RMID, 0]), "IPC_RMID");
     }
     take(total, "touch");
     drop(held);
@@ -323,8 +325,6 @@ struct Flock {
 /// takes what is left.
 fn take_by_locks(total: usize) {
     become_user(NOBODY, NOBODY, &[]);
-    let made =
-        |result: Result<u64, i32>, what| must(result.map_err(io::Error::from_raw_os_error), what);
     let set = |file, kind, start, len| {
         let lock = Flock {
             kind,
@@ -341,7 +341,7 @@ fn take_by_locks(total: usize) {
     };
     let new_file = || {
         let name = c"locked".as_ptr() as u64;
-        made(call(Sys::memfd_create, [name, 0]), "memfd_create")
+        must_call(call(Sys::memfd_create, [name, 0]), "memfd_create")
     };
     let (parts, whole) = (new_file(), new_file());
     set(whole, F_RDLCK, 0, 2 * LOCKS);
@@ -353,6 +353,51 @@ fn take_by_locks(total: usize) {
     }
     take(total, "touch");
     drop(held);
+}
+
+/// Sends messages to no queue from many threads at once, each as long as there
+/// is memory for, which the kernel has while it finds out. The limit on their
+/// length is that of an IPC namespace of its own.
+fn take_by_messages(total: usize) {
+    must_call(unshare(CLONE_NEWIPC), "unshare");
+    let longest = LONGEST.to_string();
+    must(
+        fs::write("/proc/sys/kernel/msgmax", longest),
+        "raising a limit",
+    );
+    become_user(NOBODY, NOBODY, &[]);
+    let mut message = vec![1u8; 8 + LONGEST];
+    message[..8].copy_from_slice(&1u64.to_ne_bytes());
+    let _held = take_all_but(LEFT);
+    thread::scope(|scope| {
+        for _ in 0..SENDERS {
+            scope.spawn(|| {
+                for _ in 0..MESSAGES {
+                    let mut len = LONGEST as u64;
+                    while send_nowhere(&message, len) == ENOMEM {
+                        len /= 2;
+                    }
+                }
+            });
+        }
+    });
+    take(total, "touch");
+}
+
+/// Why a message with `len` bytes of `message` does not go to a queue that
+/// there is not.
+fn send_nowhere(message: &[u8], len: u64) -> i32 {
+    match call(
+        Sys::msgsnd,
+        [i32::MAX as u64, message.as_ptr() as u64, len, IPC_NOWAIT],
+    ) {
+        Err(err @ (EINVAL | ENOMEM)) => err,
+        sent => fail(format!("msgsnd: {sent:?}")),
+    }
+}
+
+fn must_call(result: Result<u64, i32>, what: &str) -> u64 {
+    must(result.map_err(io::Error::from_raw_os_error), what)
 }
 
 fn hog(how: &str) -> ! {
@@ -371,6 +416,7 @@ fn hog(how: &str) -> ! {
         "tables" => take_by_tables(total),
         "names" => take_by_names(total),
         "locks" => take_by_locks(total),
+        "messages" => take_by_messages(total),
         _ => take(total, how),
     }
     fail("more memory than the machine has")
@@ -439,6 +485,7 @@ fn end_by_kill(child: &mut Child, who: &str) {
 fn main() {
     if let Some(role) = std::env::args().nth(1) {
         match role.parse() {
+            _ if role == NOTHING => return,
             Ok(number) => volunteer(number),
             Err(_) => hog(&role),
         }
@@ -454,12 +501,22 @@ fn main() {
         for how in HOGS {
             let volunteers = volunteers();
             let began = Instant::now();
-            end_by_kill(&mut start(how), &format!("the one that takes it by {how}"));
+            let mut hog = start(how);
+            let mut started = 0;
+            while how == "messages" && must(hog.try_wait(), "waiting for a program").is_none() {
+                let ended = must(start(NOTHING).wait(), "waiting for a program");
+                if !ended.success() {
+                    fail(format!("a program beside {how} ended with {ended}"));
+                }
+                started += 1;
+            }
+            end_by_kill(&mut hog, &format!("the one that takes it by {how}"));
             for (path, mut volunteer) in volunteers {
                 end_by_kill(&mut volunteer, "a volunteer");
                 let _ = fs::remove_file(path);
             }
-            println!("{how}: ended after {} ms", began.elapsed().as_millis());
+            let took = began.elapsed().as_millis();
+            println!("{how}: ended after {took} ms, {started} programs ran beside it");
             let reached = done.each_ref().map(|done| done.load(Ordering::Relaxed));
             let deadline = Instant::now() + Duration::from_secs(5);
             while done

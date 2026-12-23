@@ -21,7 +21,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI64, Ordering};
 use core::{
     alloc::{GlobalAlloc, Layout},
-    ptr::{self, null_mut},
+    ptr::{self, null_mut, NonNull},
 };
 
 #[cfg(feature = "check-heap")]
@@ -153,7 +153,7 @@ impl KernelAllocator {
                 }
                 object
             }),
-            None => alloc_large(layout).map_or(null_mut(), VirtAddr::as_ptr),
+            None => alloc_large(layout, Purpose::Kernel).map_or(null_mut(), VirtAddr::as_ptr),
         }
     }
 }
@@ -474,27 +474,34 @@ fn pages_of(layout: Layout) -> usize {
     layout.size().max(layout.align()).div_ceil(PAGE_SIZE)
 }
 
+/// Memory for `layout`, which takes more than a page, unless only that is left
+/// which is not for `purpose`. The heap frees it as what it gave itself.
+pub(super) fn alloc_pages(layout: Layout, purpose: Purpose) -> Option<NonNull<u8>> {
+    assert!(layout.size() > PAGE_SIZE, "no more than a page");
+    NonNull::new(alloc_large(layout, purpose)?.as_ptr())
+}
+
 /// Pages for the heap. Memory is not reclaimed for a block, as single
 /// frames serve as well.
-fn alloc_large(layout: Layout) -> Option<VirtAddr> {
+fn alloc_large(layout: Layout, purpose: Purpose) -> Option<VirtAddr> {
     let pages = pages_of(layout);
     if is_contents(layout) {
         return frame::alloc_frame(Purpose::Contents).map(PhysAddr::to_virt);
     }
     if pages == 1 {
-        let page = frame::alloc_frame(Purpose::Kernel)?;
+        let page = frame::alloc_frame(purpose)?;
         tally::add(Use::Buffers, 1);
         memory::charge_block(page, Kind::Buffer, 1);
         return Some(page.to_virt());
     }
     let order = pages.next_power_of_two().trailing_zeros() as usize;
-    let block = (order <= MAX_ORDER).then(|| frame::alloc_frames_once(order));
+    let block = (order <= MAX_ORDER).then(|| frame::alloc_block_once(order, purpose));
     let (buffer, taken) = match block.flatten() {
         Some(block) => {
             memory::charge_block(block, Kind::Buffer, 1 << order);
             (block.to_virt(), 1 << order)
         }
-        None if pages <= scattered::MAX_PAGES => (scattered::alloc(pages)?, pages),
+        None if pages <= scattered::MAX_PAGES => (scattered::alloc(pages, purpose)?, pages),
         None => return None,
     };
     tally::add(Use::Buffers, taken as i64);

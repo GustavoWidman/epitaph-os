@@ -228,7 +228,8 @@ pub enum Purpose {
     /// What a file, a pipe or a socket holds, and the stack of a program's
     /// thread, so that programs that only start others leave some, too.
     Contents,
-    /// Memory of a program.
+    /// Memory of a program, and what it has the kernel take at a size of its
+    /// choice ([`super::asked`]).
     Program,
 }
 
@@ -463,9 +464,15 @@ pub(super) const RECLAIM_TRIES: usize = 4;
 /// Like `alloc_frames` without reclaiming, for the heap, which holds its
 /// lock while it asks for a frame.
 pub(super) fn alloc_frames_once(order: usize) -> Option<PhysAddr> {
+    alloc_block_once(order, Purpose::Kernel)
+}
+
+/// [`alloc_frames_once`], unless only those are left that are not for
+/// `purpose`.
+pub(super) fn alloc_block_once(order: usize, purpose: Purpose) -> Option<PhysAddr> {
     match order {
-        0 => alloc_frame_once(Purpose::Kernel),
-        _ => allocate(order, Purpose::Kernel, FreeLists::allocate),
+        0 => alloc_frame_once(purpose),
+        _ => allocate(order, purpose, FreeLists::allocate),
     }
 }
 
