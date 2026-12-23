@@ -16,6 +16,8 @@ pub(crate) const BLOCK_LEN: usize = 60;
 pub(crate) const BLOCK_AT: usize = 0x28;
 pub(crate) const CHECKSUM_LO_AT: usize = 0x7C;
 pub(crate) const CHECKSUM_HI_AT: usize = 0x82;
+/// Where the last field that [`Inode`] carries ends.
+const FIELDS_LEN: usize = 0x98;
 
 const SECRM_FL: u32 = 0x1;
 const UNRM_FL: u32 = 0x2;
@@ -157,19 +159,21 @@ pub(crate) fn csum_seed(fs_seed: u32, ino: u32, generation: u32) -> u32 {
 /// The high half exists only when `i_extra_isize` covers it; without it the
 /// stored checksum is the low 16 bits.
 pub(crate) fn checksum(seed: u32, raw: &[u8], extra_isize: usize) -> u32 {
-    let mut crc = crc32c(seed, &raw[..CHECKSUM_LO_AT]);
-    crc = crc32c(crc, &[0, 0]);
-    crc = crc32c(crc, &raw[CHECKSUM_LO_AT + 2..GOOD_OLD_SIZE]);
-    if raw.len() > GOOD_OLD_SIZE {
-        crc = crc32c(crc, &raw[GOOD_OLD_SIZE..CHECKSUM_HI_AT]);
-        let mut rest = CHECKSUM_HI_AT;
-        if has_checksum_hi(extra_isize) {
-            crc = crc32c(crc, &[0, 0]);
-            rest += 2;
-        }
-        crc = crc32c(crc, &raw[rest..]);
+    // The eight bytes around each half go through a copy, so that all of it is
+    // whole words.
+    const LO: usize = CHECKSUM_LO_AT & !7;
+    const HI: usize = CHECKSUM_HI_AT & !7;
+    let mut around: [u8; 8] = raw[LO..LO + 8].try_into().unwrap();
+    around[CHECKSUM_LO_AT - LO..][..2].fill(0);
+    let crc = crc32c(crc32c(seed, &raw[..LO]), &around);
+    if raw.len() == GOOD_OLD_SIZE {
+        return crc;
     }
-    crc
+    let mut around: [u8; 8] = raw[HI..HI + 8].try_into().unwrap();
+    if has_checksum_hi(extra_isize) {
+        around[CHECKSUM_HI_AT - HI..][..2].fill(0);
+    }
+    crc32c(crc32c(crc, &around), &raw[HI + 8..])
 }
 
 pub(crate) fn has_checksum_hi(extra_isize: usize) -> bool {
@@ -230,6 +234,13 @@ pub(crate) fn decode(
     extra_isize: usize,
 ) -> Result<Inode, Error> {
     let (ino, place, csum_seed) = known;
+    let area = &raw[GOOD_OLD_SIZE + extra_isize..];
+    // All fields, in a copy of a known length, which needs no look at the
+    // bounds of each.
+    let mut fields = [0; FIELDS_LEN];
+    let len = raw.len().min(FIELDS_LEN);
+    fields[..len].copy_from_slice(&raw[..len]);
+    let raw = &fields;
     let mode = le16(raw, 0x00);
     let links = le16(raw, 0x1A);
     let file_type = FileType::from_mode(mode).ok_or(Error::Corrupt("inode mode"))?;
@@ -279,7 +290,6 @@ pub(crate) fn decode(
         FileType::CharDevice | FileType::BlockDevice => decode_dev(&block),
         _ => (0, 0),
     };
-    let area = &raw[GOOD_OLD_SIZE + extra_isize..];
     let ibody = if xattr::has_ibody(area) {
         area.to_vec()
     } else {
