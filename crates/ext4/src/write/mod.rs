@@ -435,7 +435,10 @@ impl<S: BlockDevice> Filesystem<S> {
             Some(mut journal) if fs.sb.needs_recovery || journal.start() != 0 => {
                 fs.replay(&mut journal)?;
                 // The replay rewrote the superblock and descriptors.
-                Self::open(fs.source, Options { read_only: true })
+                let mut fs = Self::open(fs.source, Options { read_only: true })?;
+                // The flag stays on the disk while the filesystem is in use.
+                fs.sb.needs_recovery = false;
+                Ok(fs)
             }
             _ => Ok(fs),
         }
