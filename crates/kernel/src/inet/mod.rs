@@ -1872,14 +1872,17 @@ fn input(config: &Config, packet: Packet, entrance: Entrance, meta: &mut Meta, o
             return;
         }
     }
-    // What this machine tells its own address on a link is of that link.
+    // What this machine tells its own address on a link is of that link. The
+    // filters of the sockets go on seeing `lo`.
+    let came_by = index;
     let index = match index {
         LOOPBACK if scope_of(datagram.dst) == scope::LINK => config
             .link_with(datagram.dst, meta.device)
             .unwrap_or(LOOPBACK),
         index => index,
     };
-    dispatch(&datagram, index, kind == RouteKind::Broadcast, meta, out);
+    let group = kind == RouteKind::Broadcast;
+    dispatch(&datagram, index, came_by, group, meta, out);
 }
 
 /// Takes a packet through the first hook. One whose connection matters has to
@@ -1935,24 +1938,31 @@ fn reassemble(fragment: Datagram, link: &Link, out: &mut Queue) -> Option<Datagr
     }
 }
 
-fn dispatch(datagram: &Datagram, index: u32, group: bool, meta: &Meta, out: &mut Queue) {
+fn dispatch(
+    datagram: &Datagram,
+    index: u32,
+    came_by: u32,
+    group: bool,
+    meta: &Meta,
+    out: &mut Queue,
+) {
     let v6 = datagram.dst.is_ipv6();
     if matches!(datagram.protocol, ip::TCP | ip::UDP) && out.net.inet.raw.has_taps() {
-        icmp::deliver_raw(out.net, datagram, datagram.protocol, index);
+        icmp::deliver_raw(out.net, datagram, datagram.protocol, index, came_by);
     }
     if datagram.protocol == ip::TCP {
-        return tcp::input(datagram, index, out);
+        return tcp::input(datagram, index, came_by, out);
     }
     out.net.inet.stats.count(v6, Stat::InDelivers);
     match datagram.protocol {
-        ip::UDP => udp::input(datagram, index, group, meta, out),
+        ip::UDP => udp::input(datagram, index, came_by, group, meta, out),
         2 if !v6 => {
             multicast::input(out.net, index, datagram);
-            icmp::deliver_raw(out.net, datagram, 2, index);
+            icmp::deliver_raw(out.net, datagram, 2, index, came_by);
         }
-        ip::ICMP | ip::ICMPV6 => icmp::input(datagram, index, out),
+        ip::ICMP | ip::ICMPV6 => icmp::input(datagram, index, came_by, out),
         protocol => {
-            if !icmp::deliver_raw(out.net, datagram, protocol, index) {
+            if !icmp::deliver_raw(out.net, datagram, protocol, index, came_by) {
                 out.net.inet.stats.count(v6, Stat::InUnknownProtocols);
                 icmp::error(datagram, Error::Protocol, index, out);
             }

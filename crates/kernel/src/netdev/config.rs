@@ -2416,6 +2416,18 @@ impl Net {
         self.config().is_local(address)
     }
 
+    /// The interface that a datagram to `dst` came to, for the sockets it is
+    /// for. What this machine sends to an address of its own comes over `lo`,
+    /// but counts as come to the interface that has the address.
+    #[inline]
+    pub fn interface_reached(&self, dst: IpAddr, came_by: u32) -> u32 {
+        if came_by != LOOPBACK || ip_is_loopback(dst) {
+            return came_by;
+        }
+        let holder = self.config().routes.interface_of(dst);
+        holder.filter(|index| *index != 0).unwrap_or(came_by)
+    }
+
     /// Changes the configuration through `edit`, which builds the next one
     /// from the current one. When it fails, nothing changes.
     pub fn change<T, E: From<Errno>>(

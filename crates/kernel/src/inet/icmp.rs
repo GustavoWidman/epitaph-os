@@ -95,7 +95,11 @@ pub fn complaint(
     }
     let link_local = scope_of(src) == scope::LINK;
     let flow = Flow {
-        oif: if link_local { index } else { 0 },
+        oif: if link_local {
+            net.interface_reached(dst, index)
+        } else {
+            0
+        },
         ..Flow::to(src)
     };
     let path = config.path(&flow).ok()?;
@@ -219,11 +223,11 @@ fn send(route: Route, header: Header, payload: Payload, sender: Sender, out: &mu
     out.send_from(ip::build(&route, protocol, &bytes, 2, payload), sender);
 }
 
-/// An ICMP message arriving on interface `index`: raw sockets see it,
-/// Neighbor Discovery goes to the interface, then the stack answers an
-/// echo request to one of its addresses and hands an error to the
-/// protocol it is about.
-pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
+/// An ICMP message arriving on interface `index`, for the filters of sockets
+/// on `came_by`: raw sockets see it, Neighbor Discovery goes to the interface,
+/// then the stack answers an echo request to one of its addresses and hands an
+/// error to the protocol it is about.
+pub fn input(datagram: &Datagram, index: u32, came_by: u32, out: &mut Queue) {
     let v6 = datagram.dst.is_ipv6();
     if (datagram.protocol == ip::ICMPV6) != v6 {
         return;
@@ -241,7 +245,7 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
         }
     };
     stats.icmp(v6, false, header.kind);
-    deliver_icmp(out.net, datagram, header, index);
+    deliver_icmp(out.net, datagram, header, index, came_by);
     if v6 && matches!(header.kind, 130 | 131) {
         super::multicast::input(out.net, index, datagram);
         return;
@@ -303,7 +307,7 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
         let sender = Sender {
             // A link-local address is one of the link it came by.
             device: if scope_of(datagram.src) == scope::LINK {
-                index
+                net.interface_reached(datagram.dst, index)
             } else {
                 0
             },
@@ -325,7 +329,7 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
     let report = Report {
         header,
         from: datagram.src,
-        arrival: Arrival::of(datagram, index),
+        arrival: Arrival::of(datagram, net.interface_reached(datagram.dst, index)),
         quote: &bytes,
     };
     if let Some(verdict) = Verdict::of(&header, v6) {
@@ -514,16 +518,17 @@ fn family_of(address: IpAddr) -> Family {
 
 /// Hands a datagram of `protocol`, which is not ICMP, to the raw sockets of
 /// that protocol in `net`; reports whether it was for one.
-pub fn deliver_raw(net: &Net, datagram: &Datagram, protocol: u8, index: u32) -> bool {
+pub fn deliver_raw(net: &Net, datagram: &Datagram, protocol: u8, index: u32, came_by: u32) -> bool {
     let family = family_of(datagram.dst);
     let sockets = net.inet.raw.of(family, protocol);
     if sockets.is_empty() {
         return false;
     }
     let data = raw_data(datagram, family);
+    let reached = net.interface_reached(datagram.dst, index);
     let mut wanted = false;
     for socket in &sockets {
-        wanted |= socket.deliver(datagram, None, &data, index);
+        wanted |= socket.deliver(datagram, None, &data, came_by, reached);
     }
     wanted
 }
@@ -540,12 +545,17 @@ fn raw_data(datagram: &Datagram, family: Family) -> Payload {
     }
 }
 
-fn deliver_icmp(net: &Net, datagram: &Datagram, header: Header, index: u32) {
+fn deliver_icmp(net: &Net, datagram: &Datagram, header: Header, index: u32, came_by: u32) {
     let family = family_of(datagram.dst);
+    let reached = net.interface_reached(datagram.dst, index);
     if header.kind == echo_reply(family) {
         let ident = u16::from_be_bytes([header.rest[0], header.rest[1]]);
-        if let Some(socket) = net.inet.raw.ping(family, ident, datagram.dst, Some(index)) {
-            socket.deliver(datagram, None, &datagram.upper_payload(), index);
+        if let Some(socket) = net
+            .inet
+            .raw
+            .ping(family, ident, datagram.dst, Some(reached))
+        {
+            socket.deliver(datagram, None, &datagram.upper_payload(), came_by, reached);
         }
     }
     let sockets = net.inet.raw.of(family, datagram.protocol);
@@ -554,7 +564,7 @@ fn deliver_icmp(net: &Net, datagram: &Datagram, header: Header, index: u32) {
     }
     let data = raw_data(datagram, family);
     for socket in sockets {
-        socket.deliver(datagram, Some(header), &data, index);
+        socket.deliver(datagram, Some(header), &data, came_by, reached);
     }
 }
 
@@ -771,14 +781,15 @@ impl RawSocket {
         [ip::TCP, ip::UDP].contains(&self.protocol)
     }
 
-    /// A datagram of its protocol, which arrived on interface `index`;
-    /// reports whether it is for this socket.
+    /// A datagram of its protocol, which ran over interface `came_by` and came to
+    /// `reached`; reports whether it is for this socket.
     fn deliver(
         &self,
         datagram: &Datagram,
         header: Option<Header>,
         data: &Payload,
-        index: u32,
+        came_by: u32,
+        reached: u32,
     ) -> bool {
         let queued = {
             let mut state = self.state.lock();
@@ -786,7 +797,7 @@ impl RawSocket {
                 state.icmp_filter[usize::from(header.kind) / 32] & (1 << (header.kind % 32)) != 0
             });
             let device = state.options.device;
-            let elsewhere = device != 0 && device != index;
+            let elsewhere = device != 0 && device != reached;
             // A ping socket takes the replies to its requests from anybody.
             let mismatch = state.local.is_some_and(|local| local != datagram.dst)
                 || (!self.ping && state.remote.is_some_and(|remote| remote != datagram.src));
@@ -795,7 +806,7 @@ impl RawSocket {
                 || (datagram.dst.is_multicast()
                     && !self.net.inet.groups.accepts(
                         self.inode.ino,
-                        index,
+                        came_by,
                         datagram.dst,
                         datagram.src,
                         state.options.group_options(datagram.dst).all,
@@ -813,7 +824,7 @@ impl RawSocket {
                 }
             }
             let limit = state.options.receive_space();
-            if blocked || !self.group.receive(datagram, index) {
+            if blocked || !self.group.receive(datagram, came_by) {
                 return true;
             }
             // The same bytes as `raw_data` gives.
@@ -821,15 +832,16 @@ impl RawSocket {
                 Family::V4 if !self.ping => 0,
                 _ => datagram.upper,
             };
-            let keep = state
-                .filter
-                .keep_datagram(&self.net, datagram, start..datagram.end, index);
+            let keep =
+                state
+                    .filter
+                    .keep_datagram(&self.net, datagram, start..datagram.end, came_by);
             if keep == 0 {
                 return true;
             }
             let mut message = Message {
-                from: super::scoped(SocketAddr::new(datagram.src, 0), index),
-                arrival: Arrival::of(datagram, index),
+                from: super::scoped(SocketAddr::new(datagram.src, 0), reached),
+                arrival: Arrival::of(datagram, reached),
                 data: data.clone(),
             };
             message.data.truncate(keep);

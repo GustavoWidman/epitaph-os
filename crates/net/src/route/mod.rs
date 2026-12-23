@@ -1006,6 +1006,16 @@ impl Tables {
         })
     }
 
+    /// The interface that has `addr`, an address of this machine.
+    pub fn interface_of(&self, addr: IpAddr) -> Option<u32> {
+        let table = self.table(table::LOCAL)?.family(addr.is_ipv6());
+        table.find(bits(addr), |list| {
+            list.iter()
+                .find(|route| matches!(route.kind, Kind::Local | Kind::Anycast))
+                .map(|route| route.oif)
+        })
+    }
+
     /// The route on whose link `gateway` is, for a route of table `id`,
     /// through `oif` unless zero. Linux refuses a gateway route without
     /// one. That table counts first and then the rules, but an IPv4 route
@@ -1203,6 +1213,15 @@ mod tests {
         );
         assert_eq!(tables.local(v4(10, 0, 2, 255), Some(3)), None);
         assert_eq!(tables.local(v4(10, 0, 2, 3), None), None);
+    }
+
+    #[test]
+    fn an_address_leads_to_the_interface_that_has_it() {
+        let tables = dhcp_table();
+        assert_eq!(tables.interface_of(v4(10, 0, 2, 15)), Some(2));
+        assert_eq!(tables.interface_of(v4(127, 0, 0, 1)), Some(1));
+        assert_eq!(tables.interface_of(v4(10, 0, 2, 255)), None);
+        assert_eq!(tables.interface_of(v4(10, 0, 2, 3)), None);
     }
 
     #[test]
