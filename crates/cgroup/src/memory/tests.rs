@@ -348,6 +348,35 @@ fn a_new_account_takes_the_place_unused_for_longest() {
     assert_eq!(ahead.put_first(places + 3, 16), None, "the free one");
 }
 
+/// A CPU that frees for more accounts in turn than it has places for keeps
+/// those that it has. One that it no longer frees for gives way, also when
+/// the new ones take turns.
+#[test]
+fn only_an_unused_place_goes_to_who_gives() {
+    let ahead = Bytes::new();
+    let places = PLACES as u32;
+    let give = |account| match ahead.put(account, 16) {
+        Some(_) => true,
+        None if ahead.has_room() => {
+            ahead.put_first(account, 16);
+            true
+        }
+        None => false,
+    };
+    assert!((1..=places).all(give), "free ones");
+    for _ in 0..100 {
+        assert!((1..=places).all(give));
+        assert!(![places + 1, places + 2].map(give).contains(&true));
+    }
+    let news = [places + 1, places + 2];
+    let turns = (1..100).find(|_| {
+        give(1);
+        news.map(give) == [true; 2]
+    });
+    assert!(turns.is_some_and(|turns| turns > 5), "{turns:?}");
+    assert!(ahead.has(1) && news.iter().all(|&account| ahead.has(account)));
+}
+
 #[test]
 fn a_cpu_gives_only_what_it_is_asked_for() {
     let ahead = Bytes::new();
@@ -367,13 +396,33 @@ fn a_cpu_gives_only_what_it_is_asked_for() {
     assert!(!ahead.is_asked() && ahead.has(1) && !ahead.has(2) && ahead.has(3));
     assert_eq!(taken(), []);
 
-    // What went before the CPU looks, and whose place another account has.
+    // What went before the CPU looks.
     assert!(ahead.ask(|account| account == 1));
     assert_eq!(ahead.empty(1), Some((1, 100)));
-    (4..).take(PLACES - 1).for_each(|account| {
-        ahead.put_first(account, 50);
-    });
     assert_eq!(taken(), []);
+    assert!(!ahead.is_asked() && ahead.has(3));
+}
+
+/// Two CPUs ask for the bytes in one place, which goes from one account to
+/// the other after the first of them has looked and before it asks.
+#[test]
+fn a_place_that_changes_hands_is_asked_for_twice() {
+    let ahead = Bytes::new();
+    let next = PLACES as u32 + 1;
+    for account in 1..next {
+        ahead.put_first(account, 100);
+    }
+    let any = ahead.ask(|account| {
+        if account == 1 {
+            assert_eq!(ahead.put_first(next, 200), Some((1, 100)));
+            assert!(ahead.ask(|account| account == next));
+        }
+        account == 1
+    });
+    assert!(any);
+    let mut taken = Vec::new();
+    ahead.empty_asked(|account, bytes| taken.push((account, bytes)));
+    assert_eq!(taken, [(next, 200)]);
     assert!(!ahead.is_asked());
 }
 
@@ -416,7 +465,10 @@ fn all_pages_come_back_from_bytes() {
                     if let Some((account, size)) = freed {
                         match ahead.put(account, size) {
                             Some(pages) => give(account, pages),
-                            None => _ = ahead.put_first(account, size).map(loosen),
+                            None if ahead.has_room() => {
+                                ahead.put_first(account, size).map(loosen);
+                            }
+                            None => loosen((account, size)),
                         }
                     }
                     ahead.empty_asked(|account, bytes| loosen((account, bytes)));

@@ -221,7 +221,7 @@ pub fn drain_all() {
 }
 
 /// Has every CPU give back what it charged ahead to the accounts that `wanted`
-/// picks by their numbers, and nothing else. Others do so a little later.
+/// picks by their numbers. Others do so a little later.
 pub fn empty_bytes(wanted: impl Fn(u32) -> bool) {
     ask_for_bytes(percpu::all(), wanted, smp::kick);
 }

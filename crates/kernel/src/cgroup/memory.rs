@@ -516,6 +516,7 @@ pub fn give_bytes(ahead: Option<&Bytes>, number: u32, size: u32) {
 /// [`give_bytes`] of an account that the CPU has nothing of yet. Another CPU
 /// makes objects for that group which this one frees, so more will come, and
 /// adding each to what the account has loose would make both CPUs wait for it.
+/// That is what is left where more groups than there are places take turns.
 ///
 /// An account whose group is gone gets its bytes at once, as nobody would ask
 /// for them again. It has no payer by the time that [`close`] looks at what
@@ -523,7 +524,7 @@ pub fn give_bytes(ahead: Option<&Bytes>, number: u32, size: u32) {
 #[inline(never)]
 fn give_first(ahead: Option<&Bytes>, number: u32, size: u32) {
     let is_paid = || held(number).owner.payers.load(Ordering::Relaxed) > 0;
-    let Some(ahead) = ahead.filter(|_| is_paid()) else {
+    let Some(ahead) = ahead.filter(|ahead| ahead.has_room() && is_paid()) else {
         return loosen(number, size);
     };
     if let Some((other, bytes)) = ahead.put_first(number, size) {
