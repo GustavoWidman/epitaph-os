@@ -35,6 +35,7 @@ impl Platform for X86_64 {
         machine_check::init_cpu();
         cpu::name_cpu(percpu::this().id);
         serial::serial().enable_receive_interrupt();
+        crate::syscall::vsyscall::init();
     }
 
     fn init_secondary_platform() {

@@ -44,6 +44,8 @@ mod system;
 pub(crate) mod time;
 mod timers;
 pub(crate) mod translation;
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod vsyscall;
 
 use alloc::vec::Vec;
 use core::ops::Deref;

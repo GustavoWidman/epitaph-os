@@ -5,7 +5,7 @@
 use abi::Signal;
 
 use crate::{
-    arch::{Arch, Cpu, CurrentArch, TrapFrame},
+    arch::{Arch, Cpu, CurrentArch, TrapFrame, User},
     cgroup::memory::{self, Holds, Waited},
     mm::{
         user::{Access, Fault},
@@ -38,6 +38,8 @@ pub(crate) fn user_page_fault(frame: &mut TrapFrame, address: u64, access: Acces
                 })
             })
         })
+    } else if access == Access::Execute && CurrentArch::enter_vsyscall(frame, address) {
+        Ok(())
     } else {
         Err(Fault::Unmapped)
     };
