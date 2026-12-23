@@ -1793,6 +1793,15 @@ impl OpenFile {
         Ok(out.written)
     }
 
+    /// Runs `transfer` with the position of the file and moves it by as many
+    /// bytes as that says. Nobody else moves it meanwhile.
+    pub fn at_position(&self, transfer: impl FnOnce(u64) -> Result<u64>) -> Result<u64> {
+        let position = self.offset.hold()?;
+        let moved = transfer(position.get())?;
+        position.advance(moved as usize);
+        Ok(moved)
+    }
+
     /// Where the next write of a file read and written by position goes.
     pub fn write_offset(&self) -> u64 {
         match self.path() {

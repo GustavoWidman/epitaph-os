@@ -96,7 +96,7 @@ impl Transfer {
         if !allowed {
             return Err(Errno::EBADF);
         }
-        let manner = Manner::with_flags(file, self.flags)?;
+        let manner = Manner::with_flags(file, self.flags, self.is_write)?;
         let polls = context.ring.has(IORING_SETUP_IOPOLL);
         match () {
             () if polls && file.direct_alignment().is_none() => Err(Errno::EOPNOTSUPP),

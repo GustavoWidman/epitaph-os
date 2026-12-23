@@ -40,6 +40,8 @@ pub(crate) struct Manner {
     pub flags: OpenFlags,
     /// Whether it fails with `EAGAIN` rather than wait.
     pub nowait: bool,
+    /// Whether it is a write that a power cut leaves whole or not at all.
+    pub atomic: bool,
 }
 
 impl Manner {
@@ -48,16 +50,21 @@ impl Manner {
         Manner {
             flags: file.flags(),
             nowait: false,
+            atomic: false,
         }
     }
 
     /// As the `RWF_*` flags in `raw` change the file's own.
     /// `EOPNOTSUPP` for a flag the kernel or the file does not know, and
     /// `EPERM` for writing over what an append-only file has.
-    pub fn with_flags(file: &OpenFile, raw: u32) -> Result<Manner> {
+    pub fn with_flags(file: &OpenFile, raw: u32, is_write: bool) -> Result<Manner> {
         let mut manner = Manner::of(file);
-        let known = RWF_HIPRI | RWF_DSYNC | RWF_SYNC | RWF_NOWAIT | RWF_APPEND | RWF_NOAPPEND;
+        let known =
+            RWF_HIPRI | RWF_DSYNC | RWF_SYNC | RWF_NOWAIT | RWF_APPEND | RWF_NOAPPEND | RWF_ATOMIC;
         if raw & !known != 0 || raw & RWF_NOWAIT != 0 && !file.may_not_wait() {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        if raw & RWF_ATOMIC != 0 && !(is_write && atomic_units(file).is_some()) {
             return Err(Errno::EOPNOTSUPP);
         }
         if raw & RWF_APPEND != 0 && raw & RWF_NOAPPEND != 0 {
@@ -79,6 +86,7 @@ impl Manner {
             manner.flags = manner.flags & !OpenFlags::O_APPEND;
         }
         manner.nowait = raw & RWF_NOWAIT != 0;
+        manner.atomic = raw & RWF_ATOMIC != 0;
         Ok(manner)
     }
 
@@ -88,6 +96,33 @@ impl Manner {
             true => sched::attempt(transfer),
             false => transfer(),
         }
+    }
+}
+
+/// The least and the most bytes of a write that a power cut leaves whole, if
+/// the file has such.
+fn atomic_units(file: &OpenFile) -> Option<(u32, u32)> {
+    let told = file.statx(vfs::flags::STATX_WRITE_ATOMIC);
+    let units = (
+        told.stx_atomic_write_unit_min,
+        told.stx_atomic_write_unit_max,
+    );
+    (units.1 != 0).then_some(units)
+}
+
+/// Whether `file` can write `count` bytes at `offset` so that a power cut
+/// leaves them whole or not at all. As on Linux they are a power of two, start
+/// at a multiple of that, come from one buffer and go by `O_DIRECT`. One that
+/// appends is refused, as nobody knows where it starts.
+fn check_atomic(file: &OpenFile, offset: i64, flags: OpenFlags, count: u64) -> Result<()> {
+    let (least, most) = atomic_units(file).ok_or(Errno::EOPNOTSUPP)?;
+    let is_unit = count.is_power_of_two()
+        && (u64::from(least)..=u64::from(most)).contains(&count)
+        && (offset as u64).is_multiple_of(count);
+    match () {
+        () if !is_unit || flags.contains(OpenFlags::O_APPEND) => Err(Errno::EINVAL),
+        () if !flags.contains(OpenFlags::O_DIRECT) => Err(Errno::EOPNOTSUPP),
+        () => Ok(()),
     }
 }
 
@@ -225,16 +260,16 @@ pub fn preadv(fd: i32, iov: u64, count: u64, offset: i64) -> Result {
 pub fn preadv2(fd: i32, iov: u64, count: u64, offset: i64, flags: u32) -> Result {
     let (file, offset) = either(fd, offset)?;
     let vectors = CallVectors::read(iov, count)?;
-    let manner = flagged(&file, flags, &vectors)?;
+    let manner = flagged(&file, flags, &vectors, false)?;
     manner.run(|| read_vectors(&file, offset, &vectors))
 }
 
 /// [`Manner::with_flags`], whose flags nobody looks at when there is nothing
 /// to move.
-fn flagged(file: &OpenFile, flags: u32, vectors: &[Iovec]) -> Result<Manner> {
+fn flagged(file: &OpenFile, flags: u32, vectors: &[Iovec], is_write: bool) -> Result<Manner> {
     match total(vectors) {
         0 => Ok(Manner::of(file)),
-        _ => Manner::with_flags(file, flags),
+        _ => Manner::with_flags(file, flags, is_write),
     }
 }
 
@@ -333,8 +368,23 @@ fn write_from(
     if manner.nowait && writes_through_cache(file) {
         return Err(Errno::EOPNOTSUPP);
     }
-    let count = write_room(file, offset, count)?.min(MAX_COUNT as u64) as usize;
     let flags = manner.flags;
+    if manner.atomic {
+        let Some(offset) = offset else {
+            // It starts where the check says only if nobody moves the
+            // position in between.
+            return file.at_position(|offset| {
+                let offset = i64::try_from(offset).map_err(|_| Errno::EINVAL)?;
+                write_from(file, Some(offset), manner, count, source)
+            });
+        };
+        check_atomic(file, offset, flags, count)?;
+    }
+    let room = write_room(file, offset, count)?;
+    if manner.atomic && room < count {
+        return Err(Errno::EFBIG);
+    }
+    let count = room.min(MAX_COUNT as u64) as usize;
     let mut piece = |done: usize, len: usize| -> Result<usize> {
         let fill = &mut |_: usize, dst: &mut [u8]| Ok(source.take(dst));
         let at = match offset {
@@ -419,6 +469,9 @@ pub(crate) fn write_vectors(
         return write_buffer(file, offset, manner, vector.iov_base, vector.iov_len);
     }
     check_direct_vectors(file, vectors)?;
+    if manner.atomic {
+        return Err(Errno::EINVAL);
+    }
     let count = total(vectors);
     if offset.is_none() && discards(file) {
         file.modified(count as usize);
@@ -461,7 +514,7 @@ pub fn pwritev(fd: i32, iov: u64, count: u64, offset: i64) -> Result {
 pub fn pwritev2(fd: i32, iov: u64, count: u64, offset: i64, flags: u32) -> Result {
     let (file, offset) = either(fd, offset)?;
     let vectors = CallVectors::read(iov, count)?;
-    let manner = flagged(&file, flags, &vectors)?;
+    let manner = flagged(&file, flags, &vectors, true)?;
     manner.run(|| write_vectors(&file, offset, manner, &vectors))
 }
 

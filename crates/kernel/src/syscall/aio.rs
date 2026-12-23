@@ -310,7 +310,7 @@ impl Transfer {
 }
 
 fn transfer(reply: Reply, file: Arc<OpenFile>, iocb: &Iocb, is_write: bool) -> Result<()> {
-    let manner = Manner::with_flags(&file, iocb.aio_rw_flags)?;
+    let manner = Manner::with_flags(&file, iocb.aio_rw_flags, is_write)?;
     if iocb.aio_flags & IOCB_FLAG_IOPRIO != 0 {
         ::uring::check_priority(iocb.aio_reqprio as u16, || {
             capable(Capability::SysNice) || capable(Capability::SysAdmin)
