@@ -25,7 +25,8 @@ core::arch::global_asm!(
 x86_64_uaccess_start:
 
 // x86_64_user_copy(dst, src, len) -> (left, fault): 32 bytes a round, then
-// 8, then one.
+// 8, then 4, then one. A word alone moves with one access, as other threads
+// may change it.
     .global x86_64_user_copy
 x86_64_user_copy:
     mov rcx, rdx
@@ -56,14 +57,21 @@ x86_64_user_copy:
     sub rcx, 8
     cmp rcx, 8
     jae 5b
-6:  test rcx, rcx
+6:  cmp rcx, 4
+    jb 7f
+    mov eax, [rsi]
+    mov [rdi], eax
+    add rsi, 4
+    add rdi, 4
+    sub rcx, 4
+7:  test rcx, rcx
     jz x86_64_uaccess_done
-7:  mov al, [rsi]
+8:  mov al, [rsi]
     mov [rdi], al
     inc rsi
     inc rdi
     dec rcx
-    jnz 7b
+    jnz 8b
     jmp x86_64_uaccess_done
 
 // x86_64_user_copy_bytes(dst, src, len) -> (left, fault): a byte at a

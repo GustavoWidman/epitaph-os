@@ -3,6 +3,7 @@
 //! ends the copy at the first byte out of reach.
 
 use alloc::vec::Vec;
+use core::array;
 
 use super::{check, Test, TestResult};
 use crate::{
@@ -16,6 +17,7 @@ const RW: Protection = Protection::READ.union(Protection::WRITE);
 
 pub(super) const TESTS: &[Test] = &[
     ("partial_copy", partial_copy),
+    ("short_copies", short_copies),
     ("read_only", read_only),
     ("no_access", no_access),
     ("copy_on_write", copy_on_write),
@@ -101,6 +103,55 @@ fn partial_copy() -> TestResult {
             uaccess::copy_to_user_in(mm, base + PAGE, &data[..10]) == 0,
             "a copy into an unmapped page copied something",
         )
+    })
+}
+
+/// Copies of every short length, whatever steps they take, move all their
+/// bytes and no other, and one that an unmapped page cuts off moves those
+/// before it.
+fn short_copies() -> TestResult {
+    const MOST: usize = 45;
+    const FILL: u8 = 0xee;
+    let mut space = new_space()?;
+    let base = map(&mut space, 2, RW)?;
+    let hole = base + PAGE;
+    space
+        .unmap(VirtAddr::new(hole), PAGE_SIZE)
+        .map_err(|_| "munmap failed")?;
+    let data: [u8; MOST] = array::from_fn(|i| i as u8 + 1);
+    let is_copy = |found: &[u8], copied: usize| {
+        found[..copied] == data[..copied] && found[copied..].iter().all(|&byte| byte == FILL)
+    };
+    loaded(space, |mm| {
+        for len in 1..=MOST {
+            for room in 0..=len + 1 {
+                let (at, reachable) = (hole - room as u64, room.min(len));
+                let mut found = [FILL; MOST + 1];
+                uaccess::copy_to_user_in(mm, at, &found[..room]);
+                check(
+                    uaccess::copy_to_user_in(mm, at, &data[..len]) == reachable,
+                    "a short copy to user memory has the wrong length",
+                )?;
+                check(
+                    uaccess::copy_from_user_in(mm, at, &mut found[..room]) == room,
+                    "a copy from user memory has the wrong length",
+                )?;
+                check(
+                    is_copy(&found, reachable),
+                    "a short copy to user memory left other bytes",
+                )?;
+                let mut found = [FILL; MOST + 1];
+                check(
+                    uaccess::copy_from_user_in(mm, at, &mut found[..len]) == reachable,
+                    "a short copy from user memory has the wrong length",
+                )?;
+                check(
+                    is_copy(&found, reachable),
+                    "a short copy from user memory brought other bytes",
+                )?;
+            }
+        }
+        Ok(())
     })
 }
 
