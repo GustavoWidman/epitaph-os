@@ -68,7 +68,7 @@ use unit::watchdog::Watchdog;
 use unit::words::Environment;
 
 use self::cgroups::Cgroups;
-use self::checks::{unmet, Checks};
+use self::checks::Checks;
 use self::client::{Client, State};
 use self::leftovers::Owner;
 use self::log::{Endpoints, Log, Stream};

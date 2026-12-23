@@ -237,6 +237,45 @@ pub struct Condition {
     pub triggering: bool,
 }
 
+/// What became of a list of conditions.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Tested {
+    /// For each in the order of the list: 1 if it holds, -1 if not, and 0 if
+    /// nobody looked.
+    pub results: Vec<i32>,
+    /// The one that keeps the unit from starting.
+    pub unmet: Option<usize>,
+}
+
+impl Condition {
+    /// Tests the last first, as systemd does, and none after one that must
+    /// hold and does not. All that must hold do, and one of the triggering
+    /// ones if there are any. `test` says `None` if there is no way to tell,
+    /// which is no reason to start.
+    pub fn test_all(
+        conditions: &[Condition],
+        mut test: impl FnMut(&Condition) -> Option<bool>,
+    ) -> Tested {
+        let mut results = vec![0; conditions.len()];
+        let (mut trigger, mut triggered, mut unknown) = (None, false, None);
+        for (index, condition) in conditions.iter().enumerate().rev() {
+            let holds = test(condition).map(|holds| holds != condition.negated);
+            results[index] = if holds == Some(true) { 1 } else { -1 };
+            if condition.triggering {
+                trigger.get_or_insert(index);
+                triggered |= holds == Some(true);
+            } else if holds == Some(false) {
+                let unmet = Some(index);
+                return Tested { results, unmet };
+            } else if holds.is_none() {
+                unknown.get_or_insert(index);
+            }
+        }
+        let unmet = unknown.or(trigger.filter(|_| !triggered));
+        Tested { results, unmet }
+    }
+}
+
 /// What `SuccessAction=`, `FailureAction=`, `StartLimitAction=` and
 /// `JobTimeoutAction=` do to the system.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

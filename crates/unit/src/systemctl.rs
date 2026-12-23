@@ -812,8 +812,10 @@ impl Options {
             if !wanted.names(name) {
                 continue;
             }
-            // Asked for everything, an empty property needs `--all`.
-            if value.is_empty() && matches!(wanted, Wanted::All) && !self.all {
+            // Asked for everything, an empty property needs `--all`, as does
+            // one without a form to print.
+            let empty = value.is_empty() || value == "[unprintable]";
+            if empty && matches!(wanted, Wanted::All) && !self.all {
                 continue;
             }
             let _ = match self.value {
