@@ -1310,6 +1310,49 @@ fn restarts_stop_at_the_start_limit() {
     assert_eq!(world.last_result(), Some(JobResult::Done));
 }
 
+/// `a.service`, which restarts as `settings` say until three starts are its
+/// limit, with units that are told how it ends.
+fn told(settings: &str) -> World {
+    World::new(&[
+        (
+            "a.service",
+            &format!(
+                "[Unit]\nDefaultDependencies=no\nOnFailure=failed.service\n\
+                 OnSuccess=ended.service\nStartLimitBurst=3\nStartLimitIntervalSec=60\n\
+                 [Service]\n{settings}\nRestartSec=1\n"
+            ),
+        ),
+        ("failed.service", &service("Type=oneshot\nExecStart=/true")),
+        ("ended.service", &service("Type=oneshot\nExecStart=/true")),
+    ])
+}
+
+/// How often a unit of one command was started.
+fn starts(world: &World, unit: &str) -> usize {
+    let of = |started: &&String| started.split(':').next() == Some(unit);
+    world.started.iter().filter(of).count()
+}
+
+#[test]
+fn the_end_of_every_run_is_told() {
+    for (exit, ends) in [(Exit::Status(1), [3, 0]), (Exit::SUCCESS, [0, 3])] {
+        let mut world = told("ExecStart=/daemon\nRestart=always");
+        world.start("a.service");
+        for run in 1..=3 {
+            assert_eq!(world.state("a.service"), "active (running)");
+            assert_eq!(starts(&world, "a.service"), run);
+            world.exit("a.service", exit);
+            let told = ["failed.service", "ended.service"].map(|unit| starts(&world, unit));
+            assert_eq!(told, ends.map(|times| times * run / 3), "after run {run}");
+            world.pass(1.0);
+        }
+        // The start beyond the limit is a failure too.
+        assert_eq!(world.result("a.service"), "start-limit-hit");
+        assert_eq!(starts(&world, "failed.service"), ends[0] + 1);
+        assert_eq!(starts(&world, "ended.service"), ends[1]);
+    }
+}
+
 #[test]
 fn only_restarts_of_its_own_count() {
     let mut world = started("ExecStart=/daemon\nRestart=always\nRestartSec=5");
