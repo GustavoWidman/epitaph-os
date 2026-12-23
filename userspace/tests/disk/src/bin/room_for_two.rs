@@ -31,16 +31,18 @@ fn run(tool: &str, args: &[&str]) {
 }
 
 /// Has `fill` give new files their blocks until the time is over, and counts
-/// those and the ones that found no room.
-fn repeat(name: &str, fill: impl Fn(&File) -> bool, counts: &[AtomicU32; 2]) {
+/// those and the ones that found no room. Anything else that fails is for the
+/// caller to tell, once nothing is mounted.
+fn repeat(name: &str, fill: impl Fn(&File) -> bool, counts: &[AtomicU32; 2]) -> Result<(), String> {
     let path = format!("{ROOT}/{name}");
     let start = Instant::now();
     while start.elapsed() < TIME {
-        let file = must(File::create_new(&path), "create");
+        let file = File::create_new(&path).map_err(|err| format!("create: {err}"))?;
         counts[usize::from(!fill(&file))].fetch_add(1, Ordering::Relaxed);
         drop(file);
-        must(fs::remove_file(&path), "remove");
+        fs::remove_file(&path).map_err(|err| format!("remove: {err}"))?;
     }
+    Ok(())
 }
 
 fn main() {
@@ -55,13 +57,18 @@ fn main() {
         call(Sys::fallocate, args).is_ok()
     };
     let counts = [const { AtomicU32::new(0) }; 2];
-    thread::scope(|scope| {
-        scope.spawn(|| repeat("written", write, &counts));
-        scope.spawn(|| repeat("reserved", reserve, &counts));
+    let [written, reserved] = thread::scope(|scope| {
+        let written = scope.spawn(|| repeat("written", write, &counts));
+        let reserved = scope.spawn(|| repeat("reserved", reserve, &counts));
+        [written, reserved].map(|thread| thread.join().expect("no thread panics"))
     });
-    let [made, failed] = counts.map(AtomicU32::into_inner);
-    expect(failed, 0, &format!("files without room beside {made}"));
+    // A mount that stays keeps the root from becoming read-only at the end of
+    // the boot, and the check of the disk would fail with this test.
     run("disk/umount", &[ROOT]);
     must(fs::remove_dir(ROOT), "rmdir");
     must(fs::remove_file(IMAGE), "remove the image");
+    must(written, "the writer");
+    must(reserved, "the one that reserves");
+    let [made, failed] = counts.map(AtomicU32::into_inner);
+    expect(failed, 0, &format!("files without room beside {made}"));
 }
