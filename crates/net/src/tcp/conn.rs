@@ -4,8 +4,13 @@
 use core::{net::SocketAddr, time::Duration};
 
 use super::{
-    ack::Acks, build, flight::Flight, paws::PeerClock, recv::ReceiveQueue, send::SendQueue, Config,
-    Counter, Error, Events, Info, Output, Segment, Seq, State, Timer,
+    ack::{micros, Acks},
+    build,
+    flight::Flight,
+    paws::PeerClock,
+    recv::ReceiveQueue,
+    send::SendQueue,
+    Config, Counter, Error, Events, Info, Output, Segment, Seq, State, Timer,
 };
 use crate::{
     bytes::{Bytes, Payload},
@@ -30,7 +35,7 @@ const MAX_RETRIES: u32 = 15;
 const SYNACK_RETRIES: u32 = 5;
 /// How many probes of a shut window go unanswered before a connection that no
 /// program has any more ends, `tcp_orphan_retries` of Linux.
-const ORPHAN_PROBES: u32 = 8;
+const ORPHAN_PROBES: u8 = 8;
 /// The initial congestion window in segments, RFC 6928.
 const INITIAL_WINDOW: usize = 10;
 /// The window scale offered, Linux's for its default `tcp_rmem`.
@@ -107,8 +112,8 @@ pub struct Connection {
     /// whether the program took it apart from the stream.
     urgent_in: Option<Seq>,
     urgent_read: bool,
-    snd_wnd: usize,
-    max_snd_wnd: usize,
+    snd_wnd: u32,
+    max_snd_wnd: u32,
     /// Where the last segment that was not full ended.
     short_end: Seq,
     snd_wl1: Seq,
@@ -134,9 +139,9 @@ pub struct Connection {
     /// The most payload bytes one segment carries.
     mss: usize,
     /// The MSS offered to the peer.
-    adv_mss: usize,
+    adv_mss: u32,
     /// The largest segment received.
-    rcv_mss: usize,
+    rcv_mss: u32,
     timestamps: bool,
     peer_clock: PeerClock,
     ts_offset: u32,
@@ -159,11 +164,12 @@ pub struct Connection {
     dupacks: u32,
 
     srtt: Option<Duration>,
-    rttvar: Duration,
+    /// In microseconds.
+    rttvar: u32,
     /// The segment being timed: its end and when it went out.
     rtt_sample: Option<(Seq, Instant)>,
-    backoff: u32,
-    retries: u32,
+    backoff: u8,
+    retries: u8,
 
     rto_at: Option<Instant>,
     /// When data first waited for an acknowledgment or for a closed
@@ -176,13 +182,13 @@ pub struct Connection {
     close_at: Option<Instant>,
     cork_at: Option<Instant>,
     /// Zero window probes since the window closed.
-    persist_probes: u32,
+    persist_probes: u8,
     /// Those since the peer last acknowledged anything.
-    unanswered_probes: u32,
+    unanswered_probes: u8,
     /// The last answer to a segment without data that was not as it should be.
     objected_at: Option<Instant>,
     /// Keepalive probes since the peer was last heard.
-    keepalive_probes: u32,
+    keepalive_probes: u8,
     last_heard: Instant,
 
     ack_now: bool,
@@ -227,7 +233,7 @@ impl Connection {
             0 => advertised_mss(remote, config.mtu),
             mss => mss,
         }
-        .min(config.max_segment.unwrap_or(usize::MAX));
+        .min(config.max_segment.map_or(usize::MAX, |most| most as usize));
         Connection {
             config,
             local,
@@ -259,8 +265,8 @@ impl Connection {
             fin_received: false,
             fin_ahead: None,
             mss: default_mss(remote).min(advertised_mss(remote, config.mtu)),
-            adv_mss,
-            rcv_mss: default_mss(remote),
+            adv_mss: adv_mss as u32,
+            rcv_mss: default_mss(remote) as u32,
             timestamps: false,
             peer_clock: PeerClock::default(),
             ts_offset,
@@ -275,7 +281,7 @@ impl Connection {
             repeats_now: false,
             dupacks: 0,
             srtt: None,
-            rttvar: Duration::ZERO,
+            rttvar: 0,
             rtt_sample: None,
             backoff: 0,
             retries: 0,
@@ -342,7 +348,7 @@ impl Connection {
         connection.rcv_nxt = syn.seq() + 1;
         connection.rcv_adv = connection.rcv_nxt;
         connection.negotiate(now, &syn.header.options);
-        connection.snd_wnd = usize::from(syn.header.window);
+        connection.snd_wnd = syn.header.window.into();
         connection.max_snd_wnd = connection.snd_wnd;
         connection.snd_wl1 = syn.seq();
         connection
@@ -427,10 +433,14 @@ impl Connection {
             self.peer_clock.set(value, now);
         }
         let overhead = if self.timestamps { TIMESTAMP_LEN } else { 0 };
-        let peer_mss = peer_mss.min(self.config.max_segment.unwrap_or(usize::MAX));
+        let peer_mss = peer_mss.min(
+            self.config
+                .max_segment
+                .map_or(usize::MAX, |most| most as usize),
+        );
         let mss = |most: usize| peer_mss.min(most).saturating_sub(overhead).max(1);
         self.mss = mss(advertised_mss(self.remote, self.config.mtu));
-        self.rcv_mss = mss(self.adv_mss);
+        self.rcv_mss = mss(self.adv_mss as usize) as u32;
         self.cwnd = INITIAL_WINDOW * self.mss;
     }
 
@@ -580,7 +590,7 @@ impl Connection {
         }
         if self.acks.is_owed() {
             let is_drained = self.receive.held() == 0;
-            self.ack_now |= self.rcv_nxt.since(self.rcv_acked) > self.rcv_mss
+            self.ack_now |= self.rcv_nxt.since(self.rcv_acked) > self.rcv_mss as usize
                 || is_drained && self.acks.follows_read();
         }
         if !self.ack_now && !self.fin_received && 2 * left <= self.config.receive_buffer {
@@ -596,9 +606,9 @@ impl Connection {
     /// next read acknowledges all that came by then.
     fn answer_data(&mut self, now: Instant, out: &mut impl Output) {
         let promised = self.rcv_adv.since(self.rcv_acked);
-        let has_more = self.rcv_nxt.since(self.rcv_acked) > self.rcv_mss;
+        let has_more = self.rcv_nxt.since(self.rcv_acked) > self.rcv_mss as usize;
         self.ack_now |= has_more
-            && (self.receive.ready() < self.config.low_water || self.offer() >= promised)
+            && (self.receive.ready() < self.config.low_water as usize || self.offer() >= promised)
             || self.acks.is_quick();
         if self.ack_now {
             return;
@@ -624,7 +634,7 @@ impl Connection {
         let space = self.window_space();
         if space < whole / 2 {
             self.acks.calm();
-            if space < whole / 16 || space < self.rcv_mss.min(whole) {
+            if space < whole / 16 || space < whole.min(self.rcv_mss as usize) {
                 return 0;
             }
         }
@@ -635,7 +645,7 @@ impl Connection {
     /// acknowledgment.
     fn answer_needless(&mut self) {
         self.acks
-            .missed(self.rcv_adv.since(self.rcv_acked), self.rcv_mss);
+            .missed(self.rcv_adv.since(self.rcv_acked), self.rcv_mss as usize);
         self.ack_now = true;
     }
 
@@ -783,7 +793,7 @@ impl Connection {
     /// The peer has room for `room` bytes, which no segment said. The window
     /// is what one could say of that.
     pub fn saw_window(&mut self, room: usize) {
-        self.snd_wnd = room >> self.snd_wscale << self.snd_wscale;
+        self.snd_wnd = (room >> self.snd_wscale << self.snd_wscale) as u32;
         self.max_snd_wnd = self.max_snd_wnd.max(self.snd_wnd);
     }
 
@@ -872,12 +882,15 @@ impl Connection {
             (Timer::Keepalive, self.keepalive_probes, self.keepalive_at),
         ]
         .into_iter()
-        .find_map(|(timer, tries, at)| Some((timer, tries, at?.since(now))))
+        .find_map(|(timer, tries, at)| Some((timer, tries.into(), at?.since(now))))
     }
 
     fn rto(&self) -> Duration {
         let base = match self.srtt {
-            Some(srtt) => (srtt + (4 * self.rttvar).max(Duration::from_millis(1))).max(MIN_RTO),
+            Some(srtt) => {
+                let spread = 4 * Duration::from_micros(self.rttvar.into());
+                (srtt + spread.max(Duration::from_millis(1))).max(MIN_RTO)
+            }
             None => INITIAL_RTO,
         };
         base.saturating_mul(1 << self.backoff.min(16)).min(MAX_RTO)
@@ -890,11 +903,11 @@ impl Connection {
                 // `flight` knows those of data, but not that of the handshake.
                 self.flight.took(now, rtt);
                 self.srtt = Some(rtt);
-                self.rttvar = rtt / 2;
+                self.rttvar = micros(rtt / 2);
             }
             Some(srtt) => {
                 let delta = srtt.abs_diff(rtt);
-                self.rttvar = (self.rttvar * 3 + delta) / 4;
+                self.rttvar = self.rttvar - self.rttvar / 4 + micros(delta) / 4;
                 self.srtt = Some((srtt * 7 + rtt) / 8);
             }
         }
@@ -930,14 +943,14 @@ impl Connection {
                 }
                 out.count(Counter::WindowProbe);
                 self.send_probe(out);
-                self.persist_probes += 1;
-                self.unanswered_probes += 1;
+                self.persist_probes = self.persist_probes.saturating_add(1);
+                self.unanswered_probes = self.unanswered_probes.saturating_add(1);
                 self.persist_at = Some(now + self.probe_interval());
             }
         }
         if due(self.keepalive_at) {
             self.keepalive_at = None;
-            if self.keepalive_probes >= self.config.keep_count {
+            if u32::from(self.keepalive_probes) >= self.config.keep_count {
                 let mut events = self.abort(out);
                 self.error = Some(Error::TimedOut);
                 events |= Events::ERROR;
@@ -945,7 +958,7 @@ impl Connection {
             }
             out.count(Counter::KeepAlive);
             self.send_probe(out);
-            self.keepalive_probes += 1;
+            self.keepalive_probes = self.keepalive_probes.saturating_add(1);
             self.keepalive_at = Some(now + self.config.keep_interval);
         }
         if due(self.ack_at) {
@@ -978,7 +991,7 @@ impl Connection {
     fn is_shut_out(&self) -> bool {
         match self.orphaned {
             true => self.unanswered_probes >= ORPHAN_PROBES || self.probe_interval() == MAX_RTO,
-            false => self.unanswered_probes >= MAX_RETRIES,
+            false => u32::from(self.unanswered_probes) >= MAX_RETRIES,
         }
     }
 
@@ -986,7 +999,7 @@ impl Connection {
         if self.snd_una == self.snd_max {
             return Events::NONE;
         }
-        self.retries += 1;
+        self.retries = self.retries.saturating_add(1);
         let limit = match self.state {
             State::SynSent => self.config.syn_retries,
             State::SynReceived => SYNACK_RETRIES,
@@ -997,12 +1010,12 @@ impl Connection {
         let is_shut = self.snd_wnd == 0 && self.state.synchronized() && !self.orphaned;
         let gives_up = match is_shut {
             true => now.since(self.stats.last_ack_received) > 2 * MAX_RTO,
-            false => self.retries > limit,
+            false => u32::from(self.retries) > limit,
         };
         if gives_up {
             return self.finish(Some(Error::TimedOut));
         }
-        self.backoff += 1;
+        self.backoff = self.backoff.saturating_add(1);
         if self.state.synchronized() {
             self.recover();
             self.loss = true;
@@ -1105,7 +1118,7 @@ impl Connection {
         if has_ack {
             self.snd_una = ack;
             // The window of a SYN is never scaled, RFC 7323.
-            self.snd_wnd = usize::from(segment.header.window);
+            self.snd_wnd = segment.header.window.into();
             self.max_snd_wnd = self.snd_wnd;
             self.snd_wl1 = segment.seq();
             self.rto_at = None;
@@ -1123,7 +1136,7 @@ impl Connection {
         }
         // A simultaneous open: answer with a SYN-ACK.
         self.state = State::SynReceived;
-        self.snd_wnd = usize::from(segment.header.window);
+        self.snd_wnd = segment.header.window.into();
         self.snd_wl1 = segment.seq();
         self.snd_nxt = self.iss;
         Events::NONE
@@ -1185,7 +1198,7 @@ impl Connection {
         if !self.peer_clock.is_replay(value, now) {
             return false;
         }
-        let window = usize::from(segment.header.window) << self.snd_wscale;
+        let window = u32::from(segment.header.window) << self.snd_wscale;
         let is_duplicate = segment.has(Flags::ACK)
             && segment.is_empty()
             && segment.seq() == self.rcv_nxt
@@ -1273,7 +1286,7 @@ impl Connection {
             self.snd_una = self.iss + 1;
             self.snd_nxt = self.snd_nxt.max(self.snd_una);
             self.snd_wl1 = segment.seq();
-            self.snd_wnd = usize::from(segment.header.window) << self.snd_wscale;
+            self.snd_wnd = u32::from(segment.header.window) << self.snd_wscale;
             self.max_snd_wnd = self.snd_wnd;
             self.rearm_keepalive(now);
             events |= Events::ESTABLISHED | Events::WRITABLE;
@@ -1321,7 +1334,7 @@ impl Connection {
         if self.sack {
             self.take_sack(now, segment);
         }
-        let window = usize::from(segment.header.window) << self.snd_wscale;
+        let window = u32::from(segment.header.window) << self.snd_wscale;
         let window_changed = window != self.snd_wnd;
         let takes_window = self.takes_window(segment, window);
         let mut events = Events::NONE;
@@ -1408,7 +1421,7 @@ impl Connection {
     /// Whether `segment` says what window there is, rather than what there was
     /// before one that overtook it. Of two that say the same but for that, the
     /// wider window is the later one, as on Linux.
-    fn takes_window(&self, segment: &Segment, window: usize) -> bool {
+    fn takes_window(&self, segment: &Segment, window: u32) -> bool {
         let (seq, ack) = (segment.seq(), segment.ack());
         ack > self.snd_una
             || ack == self.snd_una
@@ -1543,7 +1556,7 @@ impl Connection {
                 break;
             }
             self.repeats_now = false;
-            let window = (self.snd_una + self.snd_wnd).since(start);
+            let window = (self.snd_una + self.snd_wnd as usize).since(start);
             let most = self.super_segment(size).min(room.max(size)).min(window);
             if !self.send_again(now, start, end, most, out) {
                 break;
@@ -1631,8 +1644,8 @@ impl Connection {
             self.is_seen = false;
             self.stats.data_segs_in += 1;
             self.stats.last_data_received = now;
-            let is_end = length < self.rcv_mss || segment.has(Flags::PSH);
-            self.rcv_mss = self.rcv_mss.max(length.min(self.adv_mss));
+            let is_end = length < self.rcv_mss as usize || segment.has(Flags::PSH);
+            self.rcv_mss = self.rcv_mss.max(length.min(self.adv_mss as usize) as u32);
             let in_order = seq == self.rcv_nxt;
             let had_gap = self.receive.has_gap();
             if had_gap {
@@ -1653,7 +1666,7 @@ impl Connection {
             if moved > 0 {
                 events |= Events::READABLE;
             }
-            let window = (self.rcv_adv.since(self.rcv_acked), self.rcv_mss);
+            let window = (self.rcv_adv.since(self.rcv_acked), self.rcv_mss as usize);
             self.acks.came(now, in_order, is_end, window, self.rto());
             // Filling a gap: acknowledge at once, RFC 5681 section 4.2.
             self.ack_now |= had_gap && !self.receive.has_gap();
@@ -1967,7 +1980,7 @@ impl Connection {
     /// The sequence number of a segment without data: behind all that was sent,
     /// as far as the peer has room for it.
     fn after_all(&self) -> Seq {
-        self.snd_max.min(self.snd_una + self.snd_wnd)
+        self.snd_max.min(self.snd_una + self.snd_wnd as usize)
     }
 
     fn ack_options(&self, now: Instant) -> Options {
@@ -2017,7 +2030,7 @@ impl Connection {
                 break;
             }
             let size = self.segment_size();
-            let window = (self.snd_una + self.snd_wnd).since(self.snd_nxt);
+            let window = (self.snd_una + self.snd_wnd as usize).since(self.snd_nxt);
             let room = window.min(self.cwnd.saturating_sub(self.in_flight()));
             let limit = self.super_segment(size);
             let length = limit.min(unsent).min(room);
@@ -2037,7 +2050,7 @@ impl Connection {
                 if !self.config.nodelay && self.awaits_short() {
                     break;
                 }
-                if window_limited && length < self.max_snd_wnd / 2 && outstanding {
+                if window_limited && length < self.max_snd_wnd as usize / 2 && outstanding {
                     // Sender-side silly window avoidance.
                     break;
                 }
@@ -2107,16 +2120,16 @@ impl Connection {
             } else {
                 0
             },
-            retransmits: self.retries.min(255) as u8,
-            probes: self.persist_probes.max(self.keepalive_probes).min(255) as u8,
-            backoff: self.backoff.min(255) as u8,
+            retransmits: self.retries,
+            probes: self.persist_probes.max(self.keepalive_probes),
+            backoff: self.backoff,
             options,
             snd_wscale: self.snd_wscale,
             rcv_wscale: self.rcv_wscale,
             rto_us: self.rto().as_micros() as u32,
-            ato_us: self.acks.patience().as_micros() as u32,
+            ato_us: self.acks.patience(),
             snd_mss: self.mss as u32,
-            rcv_mss: self.rcv_mss as u32,
+            rcv_mss: self.rcv_mss,
             unacked: segments(self.snd_max.since(self.snd_una)),
             sacked: segments(self.flight.sacked()),
             lost: segments(self.flight.lost()),
@@ -2127,14 +2140,14 @@ impl Connection {
             pmtu: self.config.mtu as u32,
             rcv_ssthresh: self.window_space() as u32,
             rtt_us: (srtt.as_micros() as u32).max(u32::from(self.srtt.is_some())),
-            rttvar_us: self.rttvar.as_micros() as u32,
+            rttvar_us: self.rttvar,
             snd_ssthresh: if self.ssthresh == usize::MAX {
                 0x7fff_ffff
             } else {
                 segments(self.ssthresh)
             },
             snd_cwnd: segments(self.cwnd),
-            advmss: self.adv_mss as u32,
+            advmss: self.adv_mss,
             reordering: 3,
             rcv_space: self.config.receive_buffer as u32,
             total_retrans: self.stats.total_retrans,
@@ -2144,7 +2157,7 @@ impl Connection {
             segs_in: self.stats.segs_in,
             data_segs_in: self.stats.data_segs_in,
             data_segs_out: self.stats.data_segs_out,
-            snd_wnd: self.snd_wnd as u32,
+            snd_wnd: self.snd_wnd,
             bytes_sent: self.stats.bytes_sent,
             bytes_retrans: self.stats.bytes_retrans,
             send_queue: self.snd_end.since(self.snd_una) as u32,

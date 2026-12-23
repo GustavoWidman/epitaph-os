@@ -176,7 +176,7 @@ pub struct Common {
     /// `SO_OOBINLINE`: urgent bytes stay in the stream.
     pub oob_inline: bool,
     /// `SO_RCVLOWAT`: how many bytes a read of a stream waits for.
-    pub low_water: usize,
+    pub low_water: u32,
     /// `IP_BIND_ADDRESS_NO_PORT`: a bind to port 0 leaves the choice of a
     /// port to `connect` or the first send.
     pub no_port: bool,

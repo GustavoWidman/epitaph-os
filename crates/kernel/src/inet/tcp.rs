@@ -197,7 +197,7 @@ impl Options {
         Config {
             mtu: path.mtu,
             advmss: path.advmss,
-            max_segment: (self.max_segment != 0).then_some(self.max_segment as usize),
+            max_segment: (self.max_segment != 0).then_some(self.max_segment),
             send_buffer: self.common.send_buffer.unwrap_or(tcp::DEFAULT_SEND_BUFFER),
             receive_buffer: self.receive_space(),
             linger2: u64::try_from(self.linger2).ok().map(Duration::from_secs),
@@ -546,6 +546,9 @@ pub struct TcpSocket {
     /// A queue of a native program serves the connection.
     is_served: AtomicBool,
 }
+
+/// With the two counts of its `Arc`, a socket just fits one of the heap's sizes.
+const _: () = assert!(size_of::<TcpSocket>() + 2 * size_of::<usize>() <= 1792);
 
 /// What a send copies from.
 pub enum Data<'a> {
@@ -1453,7 +1456,9 @@ impl TcpSocket {
                 }
                 Ok(Take::End) => return Ok(copied),
                 Ok(Take::Empty) if length == 0 => return Ok(0),
-                Ok(Take::Empty) if copied >= low_water && !flags.wait_all => return Ok(copied),
+                Ok(Take::Empty) if copied >= low_water as usize && !flags.wait_all => {
+                    return Ok(copied)
+                }
                 Ok(Take::Empty) => {}
                 Err(err) => return if copied > 0 { Ok(copied) } else { Err(err) },
             }
@@ -1902,7 +1907,7 @@ impl TcpSocket {
                     if connection.urgent_pending() {
                         ready = ready | PollEvents::PRI;
                     }
-                    if state.unread(connection, 0) >= state.options.common.low_water
+                    if state.unread(connection, 0) >= state.options.common.low_water as usize
                         || connection.fin_received()
                         || read_shut
                     {

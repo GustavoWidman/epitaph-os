@@ -803,7 +803,7 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
                 }),
                 SocketOption::SO_DONTROUTE => int(options.dont_route.into()),
                 SocketOption::SO_OOBINLINE => int(options.oob_inline.into()),
-                SocketOption::SO_RCVLOWAT => int(options.low_water as i64),
+                SocketOption::SO_RCVLOWAT => int(options.low_water.into()),
                 SocketOption::SO_SNDLOWAT => int(1),
                 SocketOption::SO_LINGER => {
                     let mut linger = int(options.linger.is_some().into());
@@ -1234,7 +1234,7 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                     } else {
                         size
                     };
-                    set_common(&socket, |options| options.low_water = size);
+                    set_common(&socket, |options| options.low_water = size as u32);
                 }
                 _ => return Err(Errno::ENOPROTOOPT),
             },

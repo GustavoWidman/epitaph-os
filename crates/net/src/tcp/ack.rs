@@ -10,30 +10,31 @@ use core::time::Duration;
 use super::seq::Seq;
 use crate::time::Instant;
 
-/// Linux's `TCP_ATO_MIN`, also its `TCP_DELACK_MIN`, and `TCP_DELACK_MAX`.
-const LEAST: Duration = Duration::from_millis(40);
-const MOST: Duration = Duration::from_millis(200);
+/// Linux's `TCP_ATO_MIN`, also its `TCP_DELACK_MIN`, and `TCP_DELACK_MAX`, in
+/// microseconds.
+const LEAST: u32 = 40_000;
+const MOST: u32 = 200_000;
 /// Linux's `TCP_MAX_QUICKACKS`.
 const QUICK: usize = 16;
 /// How many acknowledgments of data past a gap go out at once, as many as let
 /// the sender repeat what is missing.
-const AT_ONCE: u32 = 3;
+const AT_ONCE: u8 = 3;
 /// Linux's defaults of `tcp_comp_sack_nr`, `tcp_comp_sack_delay_ns` and
 /// `tcp_comp_sack_rtt_percent`.
-const HELD_BACK: u32 = 44;
+const HELD_BACK: u8 = 44;
 const HOLD: Duration = Duration::from_millis(1);
 const HOLD_PERCENT: u32 = 33;
 
 pub struct Acks {
     /// Data came since the last acknowledgment.
     owed: bool,
-    /// How long one may wait, from the pace at which data comes. Zero before
-    /// the first.
-    patience: Duration,
+    /// How many microseconds one may wait, from the pace at which data comes.
+    /// Zero before the first.
+    patience: u32,
     /// When data came last.
     came: Instant,
     /// How many of the next go out at once.
-    quick: usize,
+    quick: u8,
     /// The two ends take turns, so that an answer takes the acknowledgment
     /// along.
     takes_turns: bool,
@@ -42,25 +43,25 @@ pub struct Acks {
     ends: u8,
     /// The next byte when data past a gap came last, and how many times it did
     /// for that one.
-    gap: (Seq, u32),
+    gap: (Seq, u8),
     /// Acknowledgments of data past a gap that did not go out, and when one
-    /// for all of them does.
-    held_back: u32,
-    held_until: Option<Instant>,
+    /// for all of them does. Zero if there are none.
+    held_back: u8,
+    held_until: Instant,
 }
 
 impl Acks {
     pub fn new(quick: bool) -> Self {
         Self {
             owed: false,
-            patience: Duration::ZERO,
+            patience: 0,
             came: Instant(0),
             quick: 0,
             takes_turns: !quick,
             ends: 0,
             gap: (Seq(0), 0),
             held_back: 0,
-            held_until: None,
+            held_until: Instant(0),
         }
     }
 
@@ -81,9 +82,9 @@ impl Acks {
         if !follows {
             return;
         }
-        let pause = now.since(self.came);
+        let (pause, rto) = (micros(now.since(self.came)), micros(rto));
         self.came = now;
-        if self.patience.is_zero() {
+        if self.patience == 0 {
             self.patience = LEAST;
             self.quicken(window, mss);
         } else if pause <= LEAST / 2 {
@@ -103,7 +104,7 @@ impl Acks {
             0 => 2,
             segments => segments.min(QUICK),
         };
-        self.quick = self.quick.max(segments);
+        self.quick = self.quick.max(segments as u8);
     }
 
     /// Something came that was there already, or that there is no room for:
@@ -152,9 +153,9 @@ impl Acks {
     ) -> Option<Instant> {
         let mut wait = self.patience;
         if wait > LEAST {
-            wait = wait.min(srtt.map_or(MOST, |srtt| srtt.max(LEAST)));
+            wait = wait.min(srtt.map_or(MOST, |srtt| micros(srtt).max(LEAST)));
         }
-        let wait = wait.min(MOST);
+        let wait = Duration::from_micros(wait.min(MOST).into());
         match at {
             Some(at) if at <= now + wait / 4 => None,
             Some(at) => Some(at.min(now + wait)),
@@ -168,7 +169,7 @@ impl Acks {
             self.takes_turns = false;
             self.patience = LEAST;
         } else {
-            self.patience = (self.patience * 2).min(rto).min(MOST);
+            self.patience = (self.patience * 2).min(micros(rto)).min(MOST);
         }
     }
 
@@ -187,18 +188,19 @@ impl Acks {
             return true;
         }
         self.held_back += 1;
-        self.held_until
-            .get_or_insert(now + (rtt * HOLD_PERCENT / 100).min(HOLD));
+        if self.held_until == Instant(0) {
+            self.held_until = now + (rtt * HOLD_PERCENT / 100).min(HOLD);
+        }
         false
     }
 
     pub fn held_until(&self) -> Option<Instant> {
-        self.held_until
+        (self.held_until != Instant(0)).then_some(self.held_until)
     }
 
     /// Those that were held back since the last one went out.
     pub fn held_back(&self) -> u32 {
-        self.held_back
+        self.held_back.into()
     }
 
     /// An acknowledgment goes out, maybe with data.
@@ -212,17 +214,22 @@ impl Acks {
         self.owed = false;
         self.ends = 0;
         self.held_back = 0;
-        self.held_until = None;
-        if has_data && now.since(self.came) < self.patience {
+        self.held_until = Instant(0);
+        if has_data && micros(now.since(self.came)) < self.patience {
             self.takes_turns = true;
         }
     }
 
-    pub fn patience(&self) -> Duration {
+    /// In microseconds.
+    pub fn patience(&self) -> u32 {
         self.patience.min(MOST)
     }
 
     pub fn takes_turns(&self) -> bool {
         self.takes_turns
     }
+}
+
+pub fn micros(time: Duration) -> u32 {
+    u32::try_from(time.as_micros()).unwrap_or(u32::MAX)
 }

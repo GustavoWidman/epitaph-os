@@ -51,7 +51,7 @@ pub struct Config {
     /// The MSS to offer to the peer, zero for what `mtu` allows.
     pub advmss: usize,
     /// `TCP_MAXSEG`: the most the segments of both directions may have.
-    pub max_segment: Option<usize>,
+    pub max_segment: Option<u32>,
     pub send_buffer: usize,
     pub receive_buffer: usize,
     /// `TCP_NODELAY`: no Nagle.
@@ -73,7 +73,7 @@ pub struct Config {
     /// The first segments are acknowledged at once.
     pub quick_ack: bool,
     /// `SO_RCVLOWAT`: how much the program waits for.
-    pub low_water: usize,
+    pub low_water: u32,
     pub ttl: u8,
     pub tos: u8,
     /// The packets never leave the machine, so checksums are skipped.
