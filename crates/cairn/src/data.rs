@@ -369,7 +369,8 @@ impl<D: Device> Volume<D> {
     /// leaves its times as they are if they are right already. All of the
     /// data or none of it `is_promised`: then it is a part of what
     /// [`promised`](Self::promised) says, and the caller takes it from there
-    /// once it is stored.
+    /// once it is stored. Beside the promised blocks it may have some that the
+    /// file has already, but no others without one.
     ///
     /// Blocks that the file has can always be written again, up to
     /// [`MOST_STORED`] in one call. A full volume keeps them in their place.
@@ -448,8 +449,12 @@ impl<D: Device> Volume<D> {
         };
         self.settle(id, start, last, &write)?;
         let first = if head { 0 } else { start };
-        let blocks = last - start + usize::from(head);
-        let found = match is_promised {
+        let blocks = match is_promised {
+            // Those that the file has may get others.
+            true => last - start - self.holes(id, start, last)?,
+            false => last - start + usize::from(head),
+        };
+        let found = match is_promised && blocks == 0 {
             true => self.reserve_promised(id, first, last),
             false => self.reserve(Needs::data(id, first, last, blocks)),
         };
@@ -457,8 +462,12 @@ impl<D: Device> Volume<D> {
             Err(Error::Full) if old.is_none() => {
                 write.stay = true;
                 self.settle(id, start, last, &write)?;
-                let holes = self.holes(id, start, last)?;
-                self.reserve(Needs::data(id, start, last, holes))?;
+                if is_promised {
+                    self.reserve_promised(id, first, last)?;
+                } else {
+                    let holes = self.holes(id, start, last)?;
+                    self.reserve(Needs::data(id, start, last, holes))?;
+                }
             }
             result => result?,
         }
