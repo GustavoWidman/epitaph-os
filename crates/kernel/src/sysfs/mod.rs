@@ -7,7 +7,7 @@
 //! what it said when the reading began, through the read that finds EOF.
 
 mod block;
-mod device;
+pub mod device;
 pub mod file;
 mod machine;
 mod net;

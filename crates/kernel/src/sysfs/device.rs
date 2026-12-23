@@ -395,7 +395,7 @@ pub fn list(cpus: CpuSet) -> String {
 
 /// Processors as a number with a bit for each, as many digits as those that
 /// run take, with a comma after every eight from the right.
-fn mask(cpus: CpuSet) -> String {
+pub fn mask(cpus: CpuSet) -> String {
     let count = percpu::online().iter().last().map_or(1, |last| last + 1);
     let [high, low] = [cpus.0 >> 32, cpus.0 & 0xffff_ffff];
     let digits = count.div_ceil(4);
