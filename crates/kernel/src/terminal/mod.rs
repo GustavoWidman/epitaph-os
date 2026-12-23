@@ -166,6 +166,49 @@ impl Terminal {
         }
     }
 
+    /// It in the form that the next kernel reads, with the number `number`.
+    /// `None` for one that is no line out of the machine.
+    pub fn recorded(&self, number: u32) -> Option<Result<handover::parts::Terminal, Errno>> {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let Terminal {
+            dev,
+            line,
+            state,
+            // Who waits there, which is nobody.
+            side: _,
+            // The survey found no file from before the last one.
+            hangups: _,
+        } = self;
+        match line {
+            Line::Serial | Line::Host(_) => {}
+            Line::Virtual | Line::Pty(_) => return None,
+        }
+        let state = state.lock();
+        let State {
+            tty,
+            session,
+            exclusive,
+            // Such a line has neither.
+            screen: _,
+            ends: _,
+        } = &*state;
+        Some(tty.recorded().map(|tty| handover::parts::Terminal {
+            number,
+            device: dev.encode(),
+            session: session.unwrap_or(0),
+            is_exclusive: *exclusive,
+            ..tty
+        }))
+    }
+
+    /// Whether it is a line out of the machine, and no screen or pty.
+    pub fn is_on_line(&self) -> bool {
+        match self.line {
+            Line::Serial | Line::Host(_) => true,
+            Line::Virtual | Line::Pty(_) => false,
+        }
+    }
+
     fn master(&self) -> Option<&Master> {
         match &self.line {
             Line::Serial | Line::Host(_) | Line::Virtual => None,
@@ -410,9 +453,8 @@ pub struct TerminalFile {
 }
 
 impl TerminalFile {
-    /// Whether the terminal is a line out of the machine, and no screen or pty.
-    pub fn is_on_line(&self) -> bool {
-        matches!(self.terminal.line, Line::Serial | Line::Host(_))
+    pub fn terminal(&self) -> &Arc<Terminal> {
+        &self.terminal
     }
 
     /// Opens `terminal`. The leader of a session without a controlling
@@ -443,7 +485,8 @@ impl TerminalFile {
         })
     }
 
-    fn hung_up(&self) -> bool {
+    /// Whether its terminal hung up since it was opened.
+    pub fn hung_up(&self) -> bool {
         self.hangups
             .is_some_and(|at_open| at_open != self.terminal.hangups.load(Ordering::Acquire))
     }

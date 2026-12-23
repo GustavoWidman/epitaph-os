@@ -941,6 +941,12 @@ impl OpenFile {
         self.release_hooks.lock().add(hook);
     }
 
+    /// Whether the kernel keeps something with the description: a lock, or
+    /// whom to signal.
+    pub fn has_attachments(&self) -> bool {
+        self.attachment.lock().is_some() || self.unlock.is_completed()
+    }
+
     /// Calls `unlock` when the description goes away. The first call sets
     /// it, for good.
     pub fn unlock_on_release(&self, unlock: fn(&OpenFile)) {

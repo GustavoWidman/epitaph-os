@@ -194,7 +194,8 @@ fn find_programs() -> Result<Holding, Errno> {
         return Err(Errno::EBUSY);
     }
     let current = process::current();
-    process::leave::programs(current.process(), &UtsNs::current())
+    let registers = process::leave::own_registers(current.task());
+    process::leave::programs(current.task(), &registers, &UtsNs::current())
 }
 
 /// The firmware started this kernel on the boot CPU, and the next one must

@@ -1,6 +1,10 @@
 //! What the kernel knows of its programs, in the form that the next one reads.
 
-use alloc::sync::Arc;
+mod files;
+mod process;
+mod thread;
+
+use alloc::{boxed::Box, sync::Arc};
 use core::sync::atomic::Ordering;
 
 use abi::Errno;
@@ -10,8 +14,9 @@ use handover::{
 };
 use vfs::Path;
 
-use super::{pid, Mm, Process};
+use super::{pid, trace, Mm};
 use crate::{
+    arch::{CurrentArch, Debug, Registers, UserFrame},
     kexec::{
         kept::Kept,
         memory::{list_of, push},
@@ -19,18 +24,40 @@ use crate::{
     },
     mm::user,
     namespace::UtsNs,
-    random, time,
+    random,
+    sched::Task,
+    time,
 };
 
-/// The record of `process`, on a machine whose names are in `uts`. The
-/// process is the only one, and [`super::survey`] found nothing in the way.
-pub fn programs(process: &Arc<Process>, uts: &UtsNs) -> Result<Holding, Errno> {
-    let task = process.with_threads(|threads| threads.first().cloned());
-    let task = task.ok_or(Errno::ESRCH)?;
+/// The record of the process of `task`, which has these `registers`, on a
+/// machine whose names are in `uts`. The process is the only one and `task`
+/// its only thread, and [`super::survey`] found nothing in the way.
+pub fn programs(task: &Task, registers: &Registers, uts: &UtsNs) -> Result<Holding, Errno> {
     let thread = task.user().ok_or(Errno::ESRCH)?;
     let mm = thread.live_mm().ok_or(Errno::ESRCH)?;
-    let (top, _, _) = thread.live_fs().ok_or(Errno::ESRCH)?.all();
-    memory(mm, &top, machine_only(uts))
+    let (top, _, umask) = thread.live_fs().ok_or(Errno::ESRCH)?.all();
+    let mut record = machine_only(uts);
+    let descriptors = files::add(thread, &top, &mut record)?;
+    // It reads the timers before it looks for signals. One that runs out
+    // meanwhile sends its signal once more under the next kernel, and none
+    // gets lost.
+    let process = process::recorded(task, thread, descriptors)?;
+    push(&mut record.processes, process)?;
+    push(
+        &mut record.credentials,
+        thread::credentials(&thread.own_cred())?,
+    )?;
+    push(&mut record.threads, thread::recorded(task, thread, umask)?)?;
+    CurrentArch::record(registers, thread.tid(), &mut record)?;
+    memory(mm, &top, record)
+}
+
+/// What the calling thread goes on with when its call returns 0.
+pub fn own_registers(task: &Task) -> Box<Registers> {
+    // SAFETY: the thread's own frame stays for as long as its call.
+    let mut registers = trace::own_registers(unsafe { &*task.trap_frame() });
+    registers.frame.set_return(0);
+    registers
 }
 
 /// Adds the memory of `mm`, whose files have their names from `top`, to

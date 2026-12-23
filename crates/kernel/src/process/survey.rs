@@ -21,7 +21,7 @@ use crate::{
     namespace::{Namespaces, LINKS},
     sched::reschedule_if_needed,
     syscall::bpf,
-    terminal::TerminalFile,
+    terminal::{job, TerminalFile},
 };
 
 const FIRST: Pid = 1;
@@ -131,6 +131,8 @@ fn look_at(process: &Arc<Process>, lines: &mut Lines<'_>) {
     lines.add_if(process.is_native(), "it makes calls of Epitaph's own");
     lines.add_if(process.has_timers(), "it has timers of timer_create");
     lines.add_if(membership.group() != ROOT, "it is in a control group");
+    let is_elsewhere = job::of(process).is_some_and(|terminal| !terminal.is_on_line());
+    lines.add_if(is_elsewhere, "its terminal is not a serial line");
     let (count, first) = {
         let threads = threads.lock();
         (threads.len(), threads.first().cloned())
@@ -288,8 +290,8 @@ fn look_at_files(thread: &Thread, lines: &mut Lines<'_>) {
         return;
     };
     for (number, file) in open_files(&files) {
-        if !is_on_line(&file) {
-            lines.add(format_args!("descriptor {number} is not on a serial line"));
+        if let Some(why) = why_no_file(&file) {
+            lines.add(format_args!("descriptor {number} {why}"));
         }
     }
 }
@@ -306,9 +308,18 @@ pub(super) fn open_files(files: &FdTable) -> impl Iterator<Item = (i32, Arc<Open
     numbers.filter_map(|number| Some((number, files.get(number).ok()?)))
 }
 
-fn is_on_line(file: &OpenFile) -> bool {
-    file.ops_as::<TerminalFile>()
-        .is_some_and(|file| file.is_on_line())
+/// What the record has no place for in an open file.
+fn why_no_file(file: &OpenFile) -> Option<&'static str> {
+    let Some(on_terminal) = file.ops_as::<TerminalFile>() else {
+        return Some("is not on a serial line");
+    };
+    if !on_terminal.terminal().is_on_line() {
+        return Some("is not on a serial line");
+    }
+    if on_terminal.hung_up() {
+        return Some("is of a terminal that hung up");
+    }
+    (file.has_attachments()).then_some("has a lock, or somebody to signal")
 }
 
 fn look_at_memory(thread: &Thread, lines: &mut Lines<'_>) {

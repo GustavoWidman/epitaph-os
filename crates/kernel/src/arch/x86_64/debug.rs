@@ -1,13 +1,14 @@
 //! The debug registers, and what a debugger reads and writes of a thread.
 
 use alloc::vec::Vec;
-use core::arch::asm;
+use core::{arch::asm, array};
 
 use abi::{
     ptrace::NoteType,
     x86_64::{self as layout, UserRegs},
     Errno, Pod, Siginfo, Signal,
 };
+use handover::{parts::X86Registers, Bytes, Record};
 use ptrace::{
     x86_64::{checked, with_word, word, DebugCause, DebugRegisters, UserWord},
     xsave::{self, FXSAVE_SIZE, SSE, X87},
@@ -20,6 +21,7 @@ use super::{
 };
 use crate::{
     arch::contract::debug::{Debug, Registers, Request, Shape},
+    kexec::memory::push,
     mm::USER_END,
     process::{
         signal::{self, TRAP_BRKPT, TRAP_HWBKPT, TRAP_TRACE},
@@ -92,6 +94,29 @@ impl Debug for X86_64 {
             (NoteType::NT_X86_XSTATE, Some(layout)) => layout.read(saved),
             _ => general(registers).as_bytes().to_vec(),
         }
+    }
+
+    fn record(
+        registers: &Registers<X86_64>,
+        thread: i32,
+        record: &mut Record,
+    ) -> Result<(), Errno> {
+        let layout = fpu::layout();
+        let note = match layout {
+            Some(_) => NoteType::NT_X86_XSTATE,
+            None => NoteType::NT_PRFPREG,
+        };
+        let general = general(registers);
+        let mut words = general.as_bytes().as_chunks().0.iter();
+        let registers = X86Registers {
+            thread,
+            general: array::from_fn(|_| {
+                u64::from_le_bytes(*words.next().expect("as many as the record has"))
+            }),
+            features: layout.map_or(0, |layout| layout.features()),
+            extended: Bytes(Self::read_set(note, registers, &DebugRegisters::default())),
+        };
+        push(&mut record.x86_registers, registers)
     }
 
     fn write_set(

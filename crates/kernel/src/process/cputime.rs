@@ -431,6 +431,26 @@ impl Process {
         self.account.state.lock().timers[timer as usize].setting(now)
     }
 
+    /// `ITIMER_VIRTUAL` and `ITIMER_PROF` in the form that the next kernel
+    /// reads. They run out at a time that the process will have used, in user
+    /// mode or in all, counted from what [`Process::cpu_time`] shows.
+    pub(super) fn recorded_cpu_timers(&self) -> [handover::parts::Timer; 2] {
+        let used = self.cpu_time();
+        CpuTimer::ALL.map(|timer| {
+            let Setting { value, interval } = self.cpu_timer(timer);
+            let used = match timer {
+                CpuTimer::Virtual => used.user,
+                CpuTimer::Prof => used.total(),
+            };
+            let next = match value {
+                Duration::ZERO => 0,
+                left => used + left.as_nanos() as u64,
+            };
+            let interval = interval.as_nanos() as u64;
+            handover::parts::Timer { next, interval }
+        })
+    }
+
     /// Sets a timer, or takes it back for a zero value, and returns the old
     /// setting.
     pub fn set_cpu_timer(&self, timer: CpuTimer, new: Setting) -> Setting {

@@ -32,10 +32,11 @@ use crate::{
     arch::{CurrentArch, SignalDelivery, TrapFrame, User, UserFrame},
     cgroup::memory,
     exec::HOST_PERSONALITY,
+    kexec::memory::list_of,
     kprintln, log,
     mm::VirtAddr,
     sched::{self, Task, WaitQueue},
-    sync::{Show, SpinLock},
+    sync::{Show, SignedLock, SpinLock},
     time::{
         self,
         wall::{self, End},
@@ -272,6 +273,26 @@ impl Pending {
         self.set
     }
 
+    /// What waits, but for the signals of timers: those of a timer that is
+    /// gone wait for nobody. One without a message has that of [`info`].
+    fn messages(&self) -> impl Iterator<Item = Message> + Clone + '_ {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let Pending {
+            set,
+            queue,
+            // It is the receiver's that ends.
+            closed: _,
+            // No thread makes a process.
+            makers: _,
+        } = self;
+        let queued = queue.iter().map(|one| one.message);
+        let has_message = queued.clone().fold(0, |has, one| has | bit(one.signal()));
+        let bare = set & !has_message;
+        let bare = (1..=NSIG as u32).filter(move |&number| bare & bit(Signal(number)) != 0);
+        let bare = bare.map(|number| info(Signal(number), SI_USER).into());
+        queued.filter(|one| one.shot.is_none()).chain(bare)
+    }
+
     /// Detaches the queue so its charges can be dropped outside the lock.
     /// A sender that found the receiver before it exited may still arrive.
     pub(super) fn close(&mut self) -> Self {
@@ -393,6 +414,24 @@ impl Pending {
         let sent = |one: &Queued| one.message.shot == Some(shot);
         let found = self.queue.iter().position(sent);
         found.map(|index| self.remove(index)).is_some()
+    }
+}
+
+/// The signals that wait in what `of` finds behind `lock`, in the form that
+/// the next kernel reads.
+pub(super) fn recorded<T: Show>(
+    lock: &SignedLock<T>,
+    of: impl Fn(&T) -> &Pending,
+) -> Result<Vec<handover::parts::Signal>, Errno> {
+    loop {
+        let count = of(&lock.lock()).messages().count();
+        let mut signals = list_of(count)?;
+        let state = lock.lock();
+        let messages = of(&state).messages();
+        if messages.clone().count() <= signals.capacity() {
+            signals.extend(messages.map(|message| message.recorded()));
+            return Ok(signals);
+        }
     }
 }
 
@@ -534,6 +573,21 @@ impl From<Siginfo> for Message {
 }
 
 impl Message {
+    fn recorded(&self) -> handover::parts::Signal {
+        let Message {
+            info,
+            claimed,
+            // It has none, as `Pending::messages` sees to.
+            shot: _,
+            // For processes that are being made, of which there is none.
+            wide: _,
+        } = self;
+        handover::parts::Signal {
+            info: info.as_bytes().try_into().expect("the size of siginfo_t"),
+            is_claimed: *claimed,
+        }
+    }
+
     /// `info`, which the caller made up.
     pub fn claimed(mut info: Siginfo) -> Message {
         let names = super::user_ns();

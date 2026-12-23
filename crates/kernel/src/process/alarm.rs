@@ -65,6 +65,26 @@ impl Process {
         self.alarm.0.lock().setting()
     }
 
+    /// It in the form that the next kernel reads.
+    pub(super) fn recorded_alarm(&self) -> handover::parts::Timer {
+        let State {
+            interval,
+            armed,
+            ran_out,
+        } = &*self.alarm.0.lock();
+        let next = match (armed, ran_out) {
+            (Some(key), _) => key.deadline().as_nanos(),
+            // It stands still until its signal is taken. It runs out again at
+            // once then, and goes with the signal that already waits.
+            (None, Some(ran_out)) if !interval.is_zero() => ran_out.as_nanos(),
+            (None, _) => 0,
+        };
+        handover::parts::Timer {
+            next,
+            interval: interval.as_nanos() as u64,
+        }
+    }
+
     /// Sets the alarm, or takes it back for a zero value, and returns the
     /// old setting.
     pub fn set_alarm(self: &Arc<Self>, new: Setting) -> Setting {

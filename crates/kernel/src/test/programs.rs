@@ -1,6 +1,8 @@
 //! What a kernel leaves to the next one of its programs, read again in the
 //! same kernel.
 
+mod process;
+
 use alloc::{sync::Arc, vec::Vec};
 use core::ops::Range;
 
@@ -31,7 +33,7 @@ use crate::{
         PhysAddr, VirtAddr, PAGE_SIZE, USER_END,
     },
     namespace::UtsNs,
-    process::{self, Mm},
+    process::{leave as left_by, Mm},
     vdso,
 };
 
@@ -51,10 +53,11 @@ pub(super) const TESTS: &[Test] = &[
     ),
     ("names_every_page_once", names_every_page_once),
     ("a_page_nobody_keeps_is_seen", a_page_nobody_keeps_is_seen),
+    ("has_all_of_a_process", process::has_all_of_a_process),
 ];
 
 fn machine() -> Record {
-    process::leave::machine_only(&UtsNs::initial())
+    left_by::machine_only(&UtsNs::initial())
 }
 
 fn holding() -> Holding {
@@ -133,7 +136,7 @@ impl Program {
     }
 
     fn holding(&self) -> Result<Holding, Errno> {
-        process::leave::memory(self.mm.clone(), &self.vfs.root(), machine())
+        left_by::memory(self.mm.clone(), &self.vfs.root(), machine())
     }
 
     /// Each page that is in place, with its frame.
@@ -265,6 +268,12 @@ fn no_memory_leaves_all_as_it_was() -> TestResult {
 
 fn no_memory_leaves_a_program_alone() -> TestResult {
     let program = Program::new()?;
+    leaves_alone(&program, || program.holding())
+}
+
+/// Fails if one that failed changed who has the pages of `program`, which
+/// `holding` keeps.
+fn leaves_alone(program: &Program, holding: impl Fn() -> Result<Holding, Errno>) -> TestResult {
     let mut page = page()?;
     let first = program
         .holding()
@@ -276,7 +285,7 @@ fn no_memory_leaves_a_program_alone() -> TestResult {
         before.is_back()?;
         check(program.owners() == owners, "a page has other owners")
     };
-    each_request_fails(&mut page, || program.holding(), is_back)
+    each_request_fails(&mut page, holding, is_back)
 }
 
 /// Every request for memory on the way fails once, and each one after it.

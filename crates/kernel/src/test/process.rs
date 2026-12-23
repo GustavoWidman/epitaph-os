@@ -293,11 +293,20 @@ impl Lone {
         body: impl FnOnce() + Send + 'static,
     ) -> Result<Lone, &'static str> {
         let number = pid::allocate().map_err(|_| "no id is free")?;
-        let files = Arc::new(FdTable::new(0));
-        let tree = tree(gone);
+        Lone::with(number, &tree(gone), None, FdTable::new(0), body)
+    }
+
+    /// One with all of `tree` before it.
+    pub(super) fn with(
+        number: pid::NewPid,
+        tree: &Vfs,
+        mm: Option<Arc<Mm>>,
+        files: FdTable,
+        body: impl FnOnce() + Send + 'static,
+    ) -> Result<Lone, &'static str> {
         let fs = Arc::new(FsContext::new(tree.root()));
         let namespaces = Namespaces::initial(tree.mounts().clone());
-        let made = orphan(&number, None, files, fs, namespaces, move || {
+        let made = orphan(&number, mm, Arc::new(files), fs, namespaces, move || {
             body();
             sched::exit
         });
@@ -533,7 +542,7 @@ fn open_fifo(tree: &Vfs, flags: OpenFlags) -> vfs::Result<()> {
 }
 
 /// Does `what` as root, from the root of `tree`.
-fn as_root<R>(tree: &Vfs, what: impl FnOnce(&Caller) -> R) -> R {
+pub(super) fn as_root<R>(tree: &Vfs, what: impl FnOnce(&Caller) -> R) -> R {
     let (fs, files) = (FsContext::new(tree.root()), FdTable::new(0));
     let cred = Arc::new(Cred::root());
     what(&Caller {
