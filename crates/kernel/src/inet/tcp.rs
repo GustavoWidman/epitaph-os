@@ -38,8 +38,9 @@ use super::{
     flow_hash, initial_sequence, now,
     pair::{self, End, Given, Pair, Wish},
     ports::{Entry, ReuseportGroup, Taker},
+    sent_hash,
     stats::Stat,
-    Common, Family, Origin, Owner, Path, Queue, Seen, Sender, SEGMENT_LIMIT,
+    Common, Family, Origin, Owner, Path, Queue, Seen, Sender, Sent, Table, SEGMENT_LIMIT,
 };
 use crate::{
     fs::nameless::socket_inode,
@@ -85,7 +86,7 @@ impl Default for Connections {
 
 impl Connections {
     fn bucket(&self, key: Key) -> &Bucket {
-        &self.0[flow_hash(key.0, key.1, 3) as usize % BUCKETS]
+        &self.0[flow_hash(key.0, key.1, Table::Connections) as usize % BUCKETS]
     }
 
     fn find(&self, key: Key) -> Option<Arc<TcpSocket>> {
@@ -958,7 +959,7 @@ impl TcpSocket {
                 .update(port, self, |entry| entry.remote = Some(remote))?;
         }
         let iss = initial_sequence(local, remote);
-        let ts_offset = flow_hash(local, remote, 4) as u32;
+        let ts_offset = sent_hash(local, remote, Sent::Timestamps);
         let config = state.options.config(path);
         let sender = state.sender();
         let start = now();
@@ -2524,7 +2525,7 @@ impl TcpSocket {
         let mut state = child.state.lock();
         let config = options.config(path);
         let iss = initial_sequence(local, remote);
-        let ts_offset = flow_hash(local, remote, 4) as u32;
+        let ts_offset = sent_hash(local, remote, Sent::Timestamps);
         let connection = Connection::accept(config, local, remote, segment, iss, ts_offset, now());
         let begins = connection.begins();
         state.phase = Phase::Connected(connection);
