@@ -27,6 +27,9 @@ use crate::{
 const SECTORS_PER_PAGE: u64 = (PAGE_SIZE / SECTOR) as u64;
 /// The most pages of a file that go to the volume together, an extent.
 const RUN: u64 = cairn::MOST_STORED as u64;
+/// The longest write that `statx` calls atomic.
+pub(super) const UNIT: u64 = 16;
+const _: () = assert!(UNIT <= RUN);
 /// The most when memory is short. Still no part of the log.
 const SHORT_RUN: u64 = cairn::LEAST_STORED as u64;
 
