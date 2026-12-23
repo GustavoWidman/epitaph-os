@@ -142,6 +142,12 @@ pub trait FileOps: Send + Sync + Any {
         Err(Errno::ESPIPE)
     }
 
+    /// Makes what `write_at` wrote durable, for a write that asks for it with
+    /// `O_DSYNC`. A file that no disk keeps has nothing to do.
+    fn sync(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Whether a successful `write_at` advances the position for `write`.
     /// Some control files take a whole value at offset zero every time.
     fn advances_on_write(&self) -> bool {
@@ -590,6 +596,11 @@ pub struct OpenFile {
     filesystem_told: Told,
 }
 
+/// Whether a write as `flags` say is durable before it returns.
+fn is_durable(flags: OpenFlags) -> bool {
+    flags.intersects(OpenFlags::O_DSYNC | OpenFlags::O_SYNC)
+}
+
 /// What a write as `flags` say makes durable before it returns: with
 /// `O_SYNC` the metadata too (`false`), with `O_DSYNC` the data (`true`). On a
 /// file with no direct path to its disk, `O_DIRECT` is taken as `O_DSYNC`: the
@@ -690,14 +701,20 @@ impl OpenFile {
         offset: u64,
         buf: &[u8],
     ) -> Result<usize> {
-        if !flags.contains(OpenFlags::O_DIRECT) || ops.direct_alignment().is_none() {
-            return ops.write_at(offset, buf);
+        let is_direct = flags.contains(OpenFlags::O_DIRECT) && ops.direct_alignment().is_some();
+        let written = match is_direct {
+            false => ops.write_at(offset, buf)?,
+            true => ops
+                .start_direct_write(offset, buf.len(), &mut |dst| {
+                    dst.copy_from_slice(&buf[..dst.len()]);
+                    Ok(())
+                })?
+                .finish(&mut |_| Ok(0))?,
+        };
+        if written > 0 && is_durable(flags) {
+            ops.sync()?;
         }
-        ops.start_direct_write(offset, buf.len(), &mut |dst| {
-            dst.copy_from_slice(&buf[..dst.len()]);
-            Ok(())
-        })?
-        .finish(&mut |_| Ok(0))
+        Ok(written)
     }
 
     pub(crate) fn open_path(path: Path, flags: OpenFlags) -> OpenFile {
@@ -1307,7 +1324,10 @@ impl OpenFile {
             return Ok(None);
         }
         if let Some(ops) = self.positional_ops(offset, |access| access.writable())? {
-            return ops.start_direct_write(offset as u64, len, fill).map(Some);
+            return match is_durable(flags) {
+                true => Ok(None),
+                false => ops.start_direct_write(offset as u64, len, fill).map(Some),
+            };
         }
         let inode = self.positional(offset, |access| access.writable())?;
         self.direct(inode, offset as u64, len)?;
@@ -1524,6 +1544,7 @@ impl OpenFile {
     pub fn syncs_writes(&self, flags: OpenFlags) -> bool {
         match (&self.io, self.inode()) {
             (Io::Inode(_), Some(inode)) => wanted_sync(flags, inode).is_some(),
+            (Io::Ops(_, ops), _) => is_durable(flags) && ops.size().is_some(),
             _ => false,
         }
     }

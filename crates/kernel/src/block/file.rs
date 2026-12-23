@@ -321,6 +321,12 @@ impl FileOps for BlockFile {
         Ok(len)
     }
 
+    /// Empties the disk's own cache: a write has gone to the disk before it
+    /// returns.
+    fn sync(&self) -> vfs::Result<()> {
+        self.device.flush()
+    }
+
     fn ioctl(&self, file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
         let device = &self.device;
         let disk = &device.disk;
