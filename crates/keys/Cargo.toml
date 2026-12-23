@@ -7,5 +7,5 @@ license.workspace = true
 [dependencies]
 abi.workspace = true
 cred.workspace = true
+lock.workspace = true
 random = { path = "../random" }
-spin = { version = "0.9", default-features = false, features = ["mutex", "spin_mutex"] }

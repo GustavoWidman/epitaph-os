@@ -30,7 +30,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use abi::Errno;
 use cred::{Cred, UserNs, WeakUserNs};
-use spin::{Mutex, MutexGuard};
+use lock::{Mutex, MutexGuard};
 
 pub use self::desk::Desk;
 pub use self::held::Held;
