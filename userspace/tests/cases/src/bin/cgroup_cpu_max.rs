@@ -3,12 +3,13 @@
 
 use std::time::{Duration, Instant};
 
+use cases::cputime::stolen;
 use cases::groups::{hog, spawn_in, until_out_of_time, usage, used, Group};
 use cases::identity::{expect, must};
 use cases::sched::{set, FIFO, OTHER};
 use cases::supervise::{end_with_parent, put_down, until};
 use cases::uring::{enter, setup, sq, Params, Ring, Sqe};
-use cases::{fail, sys};
+use cases::{cpu, fail, sys};
 
 fn main() {
     quota();
@@ -52,8 +53,22 @@ fn quota() {
     expect(time > 100_000, true, &format!("throttled_usec {time}"));
 
     group.set("cpu.max", "max");
+    let [_, throttled, _] = counters();
+    let cpus = cpu::usable();
+    let before: Vec<_> = cpus.iter().map(|&id| stolen(id)).collect();
     let [free] = used([&group], ms(200));
-    expect(free > ms(120), true, &format!("{free:?} without a quota"));
+    // The host may take a CPU away from the group, but no task of it lost more
+    // than the most that was taken from one CPU.
+    let taken = cpus.iter().zip(before);
+    let taken = taken.map(|(&id, before)| stolen(id).saturating_sub(before));
+    let taken = taken.max().unwrap_or_default();
+    expect(
+        free + taken > ms(120),
+        true,
+        &format!("{free:?} without a quota, and {taken:?} stolen"),
+    );
+    let [_, still, _] = counters();
+    expect(still, throttled, "nr_throttled without a quota");
 }
 
 /// The quota of a group holds for the ones below it together.
