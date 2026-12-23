@@ -1,28 +1,22 @@
 //! Build both sets of inputs from the same source. The runner starts
 //! each program by execve, with a translator installed for the foreign set.
+use super::Kernel;
 use crate::{
-    commands::build::build_translator,
+    commands::build::{build_translator, translator_with},
     initramfs::TestFile,
+    nix_store::{fetch_only, Store},
     platform::Target,
     utils::{build_dir, run_command, workspace_root},
 };
 use std::{fs, path::PathBuf, process::Command};
 
-pub(super) fn programs(
-    target: Target,
-    files: &mut Vec<TestFile>,
-    bench: bool,
-) -> Result<(), String> {
+pub(super) fn programs(target: Target, files: &mut Vec<TestFile>) -> Result<(), String> {
     let guests = build_dir(target).join("test/guests");
     let source = workspace_root().join("tests/translate");
-    let mut command = Command::new(source.join("build"));
-    if bench {
-        command.env("EPITAPH_TRANSLATE_BENCH", "1");
-    }
-    run_command(command.arg(&guests), "build translation inputs")?;
-    if bench {
-        benchmark(target, files)?;
-    }
+    run_command(
+        Command::new(source.join("build")).arg(&guests),
+        "build translation inputs",
+    )?;
     files.push(TestFile::Tool(
         "translator".into(),
         build_translator(target)?,
@@ -100,55 +94,135 @@ pub(super) fn vectors(target: Target, files: &mut Vec<TestFile>) -> Result<(), S
 }
 
 /// A small closure for the dynamic loader tests and the commands script.
-pub(super) fn commands(target: Target) -> Result<crate::nix_store::Store, String> {
+pub(super) fn commands(target: Target) -> Result<Store, String> {
     crate::nix_store::foreign(match target {
         Target::Aarch64 => "EPITAPH_TRANSLATED_X86_64",
         Target::X86_64 => "EPITAPH_TRANSLATED_AARCH64",
     })
 }
 
-fn benchmark(target: Target, files: &mut Vec<TestFile>) -> Result<(), String> {
+/// What the image of `user::translator_bench` has for either kernel.
+pub(super) struct Bench {
+    target: Target,
+    files: Vec<(String, PathBuf)>,
+    /// The packages of both architectures, which are not in the profile.
+    packages: Vec<PathBuf>,
+}
+
+/// Builds what `EPITAPH_TRANSLATE_WORK` names, or else all workloads, for the
+/// translators that `EPITAPH_TRANSLATE_TOOLS` names, or else the usual ones.
+pub(super) fn benchmark(target: Target) -> Result<Bench, String> {
     const ALL: &str = "sqlite zstd sha256sum bzip2 dense gzip links vm mandelbrot strings lua json aes-ctr sha256";
     let dir = build_dir(target).join("test/guests");
-    let workloads = std::env::var("EPITAPH_TRANSLATE_WORK").unwrap_or_else(|_| ALL.into());
-    let startup = matches!(workloads.trim(), "startup" | "script");
-    if !startup
-        && (workloads.trim().is_empty()
-            || workloads
-                .split_whitespace()
-                .any(|w| w != "exits" && !ALL.split_whitespace().any(|name| name == w)))
-    {
-        return Err(format!("choose workloads from {ALL} exits"));
-    }
-    let config = dir.join("workloads");
-    fs::write(&config, &workloads).map_err(|e| e.to_string())?;
-    files.push(TestFile::Tool("workloads".into(), config));
-    files.push(TestFile::Tool("timing".into(), example(target, "timing")?));
-    if startup {
-        for name in [
-            "ticks-aarch64",
-            "ticks-x86_64",
-            "startup-aarch64",
-            "startup-x86_64",
-        ] {
-            files.push(TestFile::Tool(name.into(), dir.join(name)));
-        }
-        return Ok(());
+    let work = std::env::var("EPITAPH_TRANSLATE_WORK").unwrap_or_else(|_| ALL.into());
+    let work = work.trim();
+    let names: Vec<&str> = work.split_whitespace().collect();
+    let known = |name: &&str| *name == "exits" || ALL.split_whitespace().any(|n| n == *name);
+    let programs = matches!(work, "startup" | "script" | "programs");
+    if !programs && (names.is_empty() || !names.iter().all(known)) {
+        return Err(format!(
+            "choose startup, script, programs or workloads from {ALL} exits"
+        ));
     }
     run_command(
-        Command::new(workspace_root().join("tests/translate/packages")).arg(&dir),
-        "fetch translation benchmark programs",
+        Command::new(workspace_root().join("tests/translate/build"))
+            .env("EPITAPH_TRANSLATE_BENCH", "1")
+            .arg(&dir),
+        "build translation inputs",
     )?;
-    for arch in ["aarch64", "x86_64"] {
-        for name in [
-            "work", "kernel", "json", "busybox", "sqlite", "lua", "zstd", "openssl",
-        ] {
-            let file = format!("{name}-{arch}");
-            let path = dir.join(&file);
-            if path.is_file() {
-                files.push(TestFile::Tool(file, path));
-            }
-        }
+    let config = dir.join("workloads");
+    fs::write(&config, work).map_err(|e| e.to_string())?;
+    let tools = dir.join("tools");
+    let chosen = std::env::var("EPITAPH_TRANSLATE_TOOLS").unwrap_or_default();
+    fs::write(&tools, chosen).map_err(|e| e.to_string())?;
+    let mut files = vec![
+        ("workloads".to_string(), config),
+        ("tools".to_string(), tools),
+        ("timing".to_string(), example(target, "timing")?),
+    ];
+    if !programs {
+        run_command(
+            Command::new(workspace_root().join("tests/translate/packages")).arg(&dir),
+            "fetch translation benchmark programs",
+        )?;
     }
-    Ok(())
+    let mut packages = Vec::new();
+    for (arch, of) in [("aarch64", Target::Aarch64), ("x86_64", Target::X86_64)] {
+        let wanted: &[&str] = match work {
+            "startup" | "script" => &["bash", "coreutils"],
+            "programs" => &["python3", "nodejs"],
+            _ if of == Target::Aarch64
+                && names.iter().any(|n| matches!(*n, "aes-ctr" | "sha256")) =>
+            {
+                &["openssl.bin"]
+            }
+            _ => &[],
+        };
+        let store = match wanted {
+            [] => Vec::new(),
+            _ => fetch_only(of, wanted)?.programs,
+        };
+        let list: String = store.iter().map(|p| format!("{}\n", p.display())).collect();
+        let name = format!("packages-{arch}");
+        fs::write(dir.join(&name), list).map_err(|e| e.to_string())?;
+        files.push((name.clone(), dir.join(name)));
+        packages.extend(store);
+        let own: &[&str] = match programs {
+            true => &["ticks", "startup"],
+            false => &[
+                "work", "kernel", "json", "busybox", "sqlite", "lua", "zstd", "openssl",
+            ],
+        };
+        files.extend(
+            own.iter()
+                .map(|name| format!("{name}-{arch}"))
+                .map(|file| (file.clone(), dir.join(file)))
+                .filter(|(_, path)| path.is_file()),
+        );
+    }
+    Ok(Bench {
+        target,
+        files,
+        packages,
+    })
+}
+
+impl Bench {
+    /// The files and the store of the image for `kernel`: Epitaph's has the
+    /// translators, and Linux's the emulators of nixpkgs in its profile.
+    pub(super) fn image(&self, kernel: Kernel) -> Result<(Vec<TestFile>, Store), String> {
+        let mut files = self.files.clone();
+        let mut store = Store {
+            programs: Vec::new(),
+            closure: Vec::new(),
+        };
+        match (kernel, self.target) {
+            (Kernel::Epitaph, target) => {
+                if target == Target::Aarch64 {
+                    // Both builds leave their program at the same path.
+                    let ordered = build_dir(target).join("test/guests/translator-ordered");
+                    let built = translator_with(target, &["--features", "ordered"])?;
+                    fs::copy(built, &ordered).map_err(|e| e.to_string())?;
+                    files.push(("translator-ordered".into(), ordered));
+                }
+                files.push(("translator".into(), build_translator(target)?));
+            }
+            (Kernel::Linux, Target::Aarch64) => {
+                store = fetch_only(self.target, &["box64", "fex-headless", "qemu-user"])?;
+            }
+            (Kernel::Linux, Target::X86_64) => store = fetch_only(self.target, &["qemu-user"])?,
+        }
+        // Without a path, nix looks for the flake's own package.
+        if !self.packages.is_empty() {
+            let packages = crate::nix_store::closure(&self.packages)?;
+            store.closure.extend(packages);
+        }
+        store.closure.sort();
+        store.closure.dedup();
+        let files = files
+            .into_iter()
+            .map(|(name, path)| TestFile::Tool(name, path))
+            .collect();
+        Ok((files, store))
+    }
 }

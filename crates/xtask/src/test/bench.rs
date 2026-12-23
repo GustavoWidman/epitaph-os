@@ -174,15 +174,12 @@ pub(crate) fn run(mut options: Options) -> Result<(), String> {
             workspace_root().join("tests/journal/bench.sh"),
         ));
     }
-    // This workload only exists in an explicit Epitaph benchmark run.
-    if options
+    // This workload only exists in an explicit benchmark run.
+    let translator = options
         .filters
         .iter()
-        .any(|f| f == "user::translator_bench")
-    {
-        if options.kernel.kernels().contains(&Kernel::Linux) {
-            return Err("user::translator_bench requires --kernel epitaph".into());
-        }
+        .any(|f| f == "user::translator_bench");
+    if translator {
         suites.user.push(catalog::UserTest::Script(
             "translator_bench".into(),
             workspace_root().join("tests/translate/bench.sh"),
@@ -203,6 +200,11 @@ pub(crate) fn run(mut options: Options) -> Result<(), String> {
     for boot in &mut boots {
         narrow(boot, &options.filters);
         boot.cpus = options.cpus;
+        if translator {
+            // The packages of both architectures, once as the archive and
+            // once unpacked, and what the workloads read and write.
+            boot.variant.memory = Some("5G");
+        }
     }
     if boots.is_empty() {
         return Err(format!(
@@ -218,6 +220,7 @@ pub(crate) fn run(mut options: Options) -> Result<(), String> {
             let boot = Boot {
                 variant: Variant {
                     memory_is_ready: true,
+                    memory: boot.variant.memory,
                     ..variant
                 },
                 ..boot.clone()
@@ -298,8 +301,8 @@ pub(crate) fn run(mut options: Options) -> Result<(), String> {
                 boot.variant.journal = Some(volume);
             }
             failed += time(name, &boot, &runs.join(name), &log, &mut table);
-            if (journal || fences) && failed > 0 {
-                return Err(format!("journal benchmark failed, see {}", log.display()));
+            if (journal || fences || translator) && failed > 0 {
+                return Err(format!("the benchmark failed, see {}", log.display()));
             }
         }
         if journal {
