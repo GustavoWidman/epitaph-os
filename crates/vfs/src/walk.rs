@@ -418,6 +418,7 @@ impl<'a> Walk<'a> {
         {
             return Err(Errno::ELOOP);
         }
+        link.accessed();
         if let Some(target) = link.inode().target()? {
             if self.rules & RESOLVE_NO_MAGICLINKS != 0 {
                 return Err(Errno::ELOOP);

@@ -685,14 +685,15 @@ impl Inode for Node {
             // A change comes before both locks, or resets the answer.
             let written = self.mtime.lock();
             let raw = self.raw.lock();
-            let until =
-                if raw.flags & (flags::IMMUTABLE | flags::NOATIME) != 0 || raw.kind != Kind::File {
-                    i64::MAX
-                } else if raw.atime > written.unwrap_or(raw.mtime).max(raw.ctime) {
-                    raw.atime / SECOND + DAY
-                } else {
-                    0
-                };
+            let until = if raw.flags & (flags::IMMUTABLE | flags::NOATIME) != 0
+                || !matches!(raw.kind, Kind::File | Kind::Symlink)
+            {
+                i64::MAX
+            } else if raw.atime > written.unwrap_or(raw.mtime).max(raw.ctime) {
+                raw.atime / SECOND + DAY
+            } else {
+                0
+            };
             self.read_until.store(until, Ordering::Relaxed);
             let is_kept = match times {
                 AccessTimes::Relative => now / SECOND < until,

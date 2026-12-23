@@ -17,8 +17,8 @@ use crate::mount::{Mount, NsRef};
 use crate::mount_ns::MountNs;
 use crate::propagation;
 use crate::{
-    Access, Dev, Errno, FileSystem, FileType, FileUsage, Inode, Metadata, MountFlags, NameLock,
-    Result, SetAttr, TimeSet, PATH_MAX, S_ISGID,
+    Access, AccessTimes, Dev, Errno, FileSystem, FileType, FileUsage, Inode, Metadata, MountFlags,
+    NameLock, Result, SetAttr, TimeSet, PATH_MAX, S_ISGID,
 };
 
 /// A change on its way in a filesystem, which does not freeze before the end
@@ -535,7 +535,25 @@ impl Path {
         if self.file_type() != FileType::Symlink {
             return Err(Errno::EINVAL);
         }
+        self.accessed();
         self.inode().readlink()
+    }
+
+    /// Records in the access time that the file was read or, a symlink,
+    /// followed, if the mount keeps access times.
+    #[inline]
+    pub fn accessed(&self) {
+        let flags = self.mount_flags();
+        let times = match flags.contains(MountFlags::RELATIME) {
+            true => AccessTimes::Relative,
+            false => AccessTimes::Strict,
+        };
+        if !flags.contains(MountFlags::NOATIME)
+            && self.inode().awaits_access(times)
+            && !self.read_only()
+        {
+            self.inode().accessed(times);
+        }
     }
 
     /// `chmod`: the owner sets the permission bits, without set-group-ID
