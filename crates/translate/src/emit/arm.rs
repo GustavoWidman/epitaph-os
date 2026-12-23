@@ -451,8 +451,12 @@ impl Machine for Arm {
         let target = self.operand(from, false);
         self.stack = Some(stack::Prepared::Jump(target));
     }
-    fn replay(&mut self, recipe: crate::unit::Replay) {
-        self.replay_flags(recipe);
+    fn replay(&mut self, flags: crate::unit::replay::Deferred) {
+        use crate::unit::replay::Deferred;
+        match flags {
+            Deferred::Arithmetic(recipe) => self.replay_flags(recipe),
+            Deferred::Comparison(c) => self.compare_scalar(c),
+        }
     }
     fn internal_polls(&mut self, exits: &mut Vec<super::Edge>) {
         exits.append(&mut self.repeat_polls);

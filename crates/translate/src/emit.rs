@@ -14,7 +14,10 @@ pub(super) use x86::arm_condition;
 
 use crate::ir::{Arithmetic, Instruction, Op, Value};
 use crate::{
-    unit::{replay, Node, Replay},
+    unit::{
+        replay::{self, fits, Deferred},
+        Node,
+    },
     Arch, Block, Exit, Features, FlagSource, Link, Site, Unit, PC, VECTOR,
 };
 use alloc::{vec, vec::Vec};
@@ -47,7 +50,7 @@ fn scalar_load(i: &Instruction) -> Option<(usize, u8)> {
 
 /// A jump to another node or out of the unit, by its offset, the address that
 /// it leads to and the flags that are not ready there.
-type Edge = (usize, u64, Option<Replay>);
+type Edge = (usize, u64, Option<Deferred>);
 
 #[derive(Default)]
 struct Relocations {
@@ -169,7 +172,7 @@ trait Machine {
     fn indirect(&mut self, signal: Option<u16>);
     fn poll(&mut self, offset: u16) -> usize;
     /// Makes the flags ready that a node has left out.
-    fn replay(&mut self, _: Replay) {
+    fn replay(&mut self, _: Deferred) {
         unreachable!()
     }
     fn internal_polls(&mut self, _exits: &mut Vec<Edge>) {}
@@ -545,7 +548,11 @@ fn graph<M: Machine>(
         let first = sites.len();
         let leaves = node.leaves;
         if let Some(offset) = poll(node.pc) {
-            notifications.push((m.poll(offset), node.pc, node.arrives));
+            notifications.push((
+                m.poll(offset),
+                node.pc,
+                node.arrives.map(Deferred::Arithmetic),
+            ));
         }
         if features.signal.is_none()
             && !features.checked
@@ -718,7 +725,8 @@ fn graph<M: Machine>(
             found.filter(|_| !apart.contains(&target))
         };
         // A copy that expects this recipe comes before the original.
-        let direct = label(&|n| n.arrives == recipe).or_else(|| label(&|n| fits(recipe, n)));
+        let direct = label(&|n| recipe == n.arrives.map(Deferred::Arithmetic))
+            .or_else(|| label(&|n| fits(recipe, n)));
         if let Some(offset) = direct {
             m.patch(at, offset);
             continue;
@@ -767,13 +775,6 @@ fn graph<M: Machine>(
         exits: m.exits(),
         stops,
     }
-}
-
-/// Whether an edge that leaves the flags to a recipe can lead straight to a
-/// node: it expects the same one, or never reads what the recipe is for.
-fn fits(leaves: Option<Replay>, to: &Node) -> bool {
-    let unread = to.inputs & replay::CALCULATED == 0;
-    to.arrives == leaves || to.arrives.is_none() && unread && leaves.is_some_and(|r| !r.whole)
 }
 
 impl Link {

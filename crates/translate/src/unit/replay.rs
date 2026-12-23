@@ -9,11 +9,13 @@
 use super::Node;
 use crate::{
     ir::{mask, Alu, Arithmetic, Carry, Instruction, Op, Value},
-    registers, Arch, Exit, A, C, N, P, V, Z,
+    registers,
+    simd::Comparison,
+    Arch, Exit, A, C, N, P, V, Z,
 };
 use alloc::vec::Vec;
 
-const FLAGS: u128 = (1 << C) | (1 << Z) | (1 << N) | (1 << V) | CALCULATED;
+pub(crate) const FLAGS: u128 = (1 << C) | (1 << Z) | (1 << N) | (1 << V) | CALCULATED;
 /// The flags without a home in NZCV.
 pub(crate) const CALCULATED: u128 = (1 << P) | (1 << A);
 /// The longest node that is worth a second copy.
@@ -37,6 +39,28 @@ pub struct Replay {
     pub(crate) undo: bool,
     /// NZCV does not hold the other flags either.
     pub(crate) whole: bool,
+}
+
+/// Flags that a node leaves to those of its successors that need them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Deferred {
+    Arithmetic(Replay),
+    /// The branch reads the host's flags as the comparison sets them. The
+    /// operands do not change before it, and as the exceptions accumulate,
+    /// a second comparison adds none.
+    Comparison(Comparison),
+}
+
+/// Whether an edge can lead straight to a node: it expects the same recipe,
+/// or nothing reads the flags that are not ready.
+pub(crate) fn fits(leaves: Option<Deferred>, to: &Node) -> bool {
+    let missing = match leaves {
+        None => 0,
+        Some(Deferred::Arithmetic(r)) if to.arrives == Some(r) => return true,
+        Some(Deferred::Arithmetic(r)) if !r.whole => CALCULATED,
+        Some(_) => FLAGS,
+    };
+    to.arrives.is_none() && to.inputs & missing == 0
 }
 
 impl Replay {
@@ -199,6 +223,10 @@ pub(crate) fn end(node: &Node, recipe: Replay) -> Option<u64> {
             let reads = i.steps.iter().filter(|s| s.live).flat_map(|s| s.inputs());
             return (replaced && !reads.chain(a.args).any(flag)).then_some(i.pc);
         }
+        // The other form of a comparison reads memory.
+        if i.forms.comparison.is_some() {
+            return Some(i.pc);
+        }
         if !plain(i) {
             return None;
         }
@@ -256,7 +284,7 @@ pub(super) fn defer(nodes: &mut Vec<Node>) {
         if !nodes.iter().any(wanted) {
             continue;
         }
-        nodes[at].leaves = Some(recipe);
+        nodes[at].leaves = Some(Deferred::Arithmetic(recipe));
         let kept = if recipe.whole { !FLAGS } else { !CALCULATED };
         nodes[at].instructions[n].arithmetic.as_mut().unwrap().live &= kept;
     }

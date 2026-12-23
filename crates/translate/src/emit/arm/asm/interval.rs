@@ -8,7 +8,7 @@ use super::{And, Arm, Machine, Or, Place, ARM_VECTOR_BASE, VECTOR};
 use crate::{
     ir::Instruction,
     simd::{Float, Packed},
-    unit::Node,
+    unit::{replay::fits, Node},
     Exit, Features, FlagSource, Site,
 };
 use alloc::vec::Vec;
@@ -244,7 +244,8 @@ impl Arm {
             if !compare {
                 break;
             }
-            let Some(successor) = nodes.iter().find(|x| x.pc == node.targets[0]) else {
+            let next = |x: &&Node| x.pc == node.targets[0] && fits(node.leaves, x);
+            let Some(successor) = nodes.iter().find(next) else {
                 break;
             };
             if chain.iter().any(|(x, _)| x.pc == successor.pc) {

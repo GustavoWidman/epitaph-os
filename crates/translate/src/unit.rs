@@ -105,7 +105,7 @@ pub(super) struct Node {
     /// How to calculate the flags on entry, if they are not ready.
     pub arrives: Option<Replay>,
     /// The same for the flags that the node leaves behind.
-    pub leaves: Option<Replay>,
+    pub leaves: Option<replay::Deferred>,
 }
 
 impl Node {
@@ -297,16 +297,25 @@ fn graph<B: AsRef<[u8]>>(
             break;
         }
     }
-    for ((node, live), input) in nodes.iter_mut().zip(outputs).zip(inputs) {
+    for (at, node) in nodes.iter_mut().enumerate() {
         // A handler can read what the node itself does not.
         node.inputs = if exposed.contains(&node.pc) {
             ir::ALL
         } else {
-            input
+            inputs[at]
         };
-        ir::liveness(&mut node.instructions, live, true);
-        if guest == Arch::X86 {
-            float_branch(&mut node.instructions, live);
+        ir::liveness(&mut node.instructions, outputs[at], true);
+        if guest == Arch::X86 && matches!(node.exit, Exit::Branch(..)) {
+            let reads = |pc: &u64| {
+                let known = pcs.iter().position(|p| p == pc);
+                exposed.contains(pc) || known.is_none_or(|n| inputs[n] & replay::FLAGS != 0)
+            };
+            let some = node.targets.iter().any(reads);
+            let all = node.targets.iter().all(reads);
+            if !some || !all && host == Arch::Arm && !features.checked {
+                let comparison = float_branch(&mut node.instructions).filter(|_| some);
+                node.leaves = comparison.map(replay::Deferred::Comparison);
+            }
         }
     }
     Ok(nodes)
@@ -314,21 +323,21 @@ fn graph<B: AsRef<[u8]>>(
 
 /// FCMP makes LT true for less or unordered, and GT true only for
 /// ordered greater. Select the corresponding signed branch condition
-/// if neither successor observes the x86 flags, even at a fault.
-fn float_branch(block: &mut [Instruction], live: u128) {
-    if (crate::C..=crate::A).any(|f| live & (1 << f) != 0) {
-        return;
-    }
-    let [.., cmp, jump] = block else { return };
+/// if a successor never observes the x86 flags, even at a fault. The
+/// others need the comparison that this returns.
+fn float_branch(block: &mut [Instruction]) -> Option<crate::simd::Comparison> {
+    let [.., cmp, jump] = block else { return None };
     let (Some(c), Some(code)) = (&mut cmp.forms.comparison, jump.condition) else {
-        return;
+        return None;
     };
     jump.condition = Some(match code {
         2 | 3 => 12 | (code & 1), // JB/JAE use LT/GE
         6 | 7 => 14 | (code & 1), // JBE/JA use LE/GT
-        _ => return,
+        _ => return None,
     });
+    let whole = *c;
     c.branch_only = true;
+    Some(whole)
 }
 
 /// Translate a graph rooted at `pc`. Fetch returns a slice beginning at
@@ -523,6 +532,35 @@ mod tests {
             let at = |pc| code.sites.iter().find(|s| s.pc == pc).unwrap().offset;
             assert_eq!(at(4) - at(0) == 4, !fault);
         }
+    }
+
+    #[test]
+    fn a_comparison_leaves_its_flags_to_the_side_that_reads_them() {
+        // UCOMISD XMM0,XMM1; JA out; XOR EAX,EAX; SYSCALL; out: MOV EAX,[RSI]
+        let bytes = [
+            0x66, 0x0f, 0x2e, 0xc1, 0x77, 4, 0x31, 0xc0, 0x0f, 0x05, 0x8b, 6,
+        ];
+        let fetch = |pc| bytes.get(pc as usize..).filter(|b| !b.is_empty());
+        let nodes = graph(X86, Arm, Features::default(), 0, Tier::Eager, fetch).unwrap();
+        let Some(replay::Deferred::Comparison(c)) = nodes[0].leaves else {
+            panic!("{:?}", nodes[0].leaves);
+        };
+        assert!(!c.branch_only);
+        assert!(
+            nodes[0].instructions[0]
+                .forms
+                .comparison
+                .unwrap()
+                .branch_only
+        );
+        let [dead, read] = [6, 10].map(|pc| nodes.iter().find(|n| n.pc == pc).unwrap());
+        assert!(replay::fits(nodes[0].leaves, dead));
+        assert!(!replay::fits(nodes[0].leaves, read));
+        let code = unit(X86, Arm, Features::default(), 0, 0, fetch)
+            .unwrap()
+            .text;
+        let at = |pc| code.sites.iter().find(|s| s.pc == pc).unwrap().offset;
+        assert_eq!(at(4) - at(0), 4);
     }
 
     #[test]

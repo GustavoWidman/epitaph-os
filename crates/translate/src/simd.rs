@@ -33,8 +33,8 @@ pub(super) enum Sse {
 }
 
 /// Scalar comparisons with a register or an implicit positive zero.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Comparison {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Comparison {
     /// A following branch is the only reader of these flags.
     pub branch_only: bool,
     pub signaling: bool,
