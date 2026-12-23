@@ -823,7 +823,8 @@ namespaces. Cases that use a loop disk take turns, since two concurrent
 users of `LOOP_CTL_GET_FREE` can get the same number. Their images live on
 the root disk and use ext4 with 4 KiB blocks unless the case specifies
 another size. After four seconds it kills the namespace's init along with the
-test's descendants. A line in the boot log under `build/test-logs` gives
+test's descendants, and names and detaches the loop device that a killed case
+leaves. A line in the boot log under `build/test-logs` gives
 the name, result, exit status and any diagnostic. Only exit zero passes.
 
 `userspace/tests/apps/ltp.sh` lists exceptions by reason. The reference

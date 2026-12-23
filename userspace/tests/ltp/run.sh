@@ -68,6 +68,20 @@ if [ "${1-}" = --one ] && [ -n "${LTPROOT-}" ]; then
     137) result=TIMEOUT ;;
     *) result=FAIL ;;
     esac
+    # A killed case does not detach the image of its loop device, which then
+    # keeps a file of the root open for writing.
+    set +f
+    for held in /sys/block/loop*/loop/backing_file; do
+        case $(cat "$held" 2> /dev/null) in
+        "$dir"/*)
+            loop=${held#/sys/block/}
+            loop=/dev/${loop%%/*}
+            echo "ltp: $name left $loop attached" > /dev/console
+            losetup -d "$loop" || true
+            ;;
+        esac
+    done
+    set -f
     detail=
     if [ "$status" != 0 ]; then
         # A case can skip optional features before it reaches the failure.
