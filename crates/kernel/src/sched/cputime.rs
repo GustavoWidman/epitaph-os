@@ -18,7 +18,7 @@ use core::{
 
 use ::sched::Rank;
 
-use super::{CpuSched, Task};
+use super::{stolen_time, CpuSched, Task};
 use crate::{
     percpu::{self, PerCpu},
     time::{self, Instant},
@@ -360,6 +360,11 @@ pub fn cpu_times(cpu: &PerCpu) -> CpuTimes {
     times.irq += served.handlers;
     times.softirq += served.deferred;
     times
+}
+
+/// The nanoseconds that the host of a virtual machine took from `cpu`.
+pub fn stolen(cpu: &PerCpu) -> u64 {
+    stolen_time::total(cpu.id)
 }
 
 /// What `cpu` ran and how long tasks waited for it, until now.

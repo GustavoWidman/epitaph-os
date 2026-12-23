@@ -32,6 +32,7 @@ impl Platform for X86_64 {
         clock::calibrate();
         apic::enable_timer();
         kvm::share_acknowledgements();
+        kvm::count_stolen_time();
         machine_check::init_cpu();
         cpu::name_cpu(percpu::this().id);
         serial::serial().enable_receive_interrupt();
@@ -43,6 +44,7 @@ impl Platform for X86_64 {
         apic::init_local_apic();
         apic::enable_timer();
         kvm::share_acknowledgements();
+        kvm::count_stolen_time();
         machine_check::init_cpu();
         cpu::name_cpu(percpu::this().id);
     }
