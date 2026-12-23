@@ -294,6 +294,7 @@ impl Node {
     /// its modification time then. Says in `sent` which write to the disk is
     /// the last with data of them.
     fn store(&self, pages: &PageSet, in_pieces: bool, sent: &mut Option<u64>) -> Result<(), Errno> {
+        self.shared.is_up()?;
         // What a write adds from here on is dirty again.
         let size = self.size();
         // The copies come from what is kept for the kernel when memory is
@@ -477,6 +478,7 @@ impl Node {
     /// Writes the file back and makes durable what `fsync`, or `fdatasync`
     /// with `datasync`, needs of it, for [`Inode::fsync_told`].
     pub(super) fn sync_to_disk(&self, datasync: bool, told: &Told) -> Result<(), Errno> {
+        self.shared.is_up()?;
         if self.kind != Kind::File {
             return self.shared.commit(None);
         }

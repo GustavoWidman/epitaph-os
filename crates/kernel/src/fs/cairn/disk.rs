@@ -137,6 +137,13 @@ impl Writes {
         }
     }
 
+    /// Has every later write fail, as after one that failed, and waits for
+    /// those under way. The caller holds the lock of the volume.
+    pub(super) fn end(&self) {
+        self.failed.store(true, Ordering::Release);
+        let _ = self.wait_for(self.sent());
+    }
+
     fn result(&self) -> Result<(), Errno> {
         match self.failed() {
             true => Err(Errno::EIO),
@@ -494,6 +501,7 @@ impl Device for Disk {
     }
 
     fn discard(&mut self, runs: &[(u32, u32)]) -> cairn::Result<()> {
+        self.0.result().map_err(|_| Error::Io)?;
         let sectors = |blocks: u32| u64::from(blocks) * SECTORS_PER_BLOCK;
         let runs = runs
             .iter()
