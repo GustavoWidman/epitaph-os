@@ -6,7 +6,7 @@ cat > /run/systemd/system/chatty.service <<'UNIT'
 [Service]
 Type=oneshot
 LogRateLimitIntervalSec=0
-ExecStart=/usr/lib/epitaph/peer lines 40000 /run/longest
+ExecStart=/usr/lib/epitaph/peer lines 8000 /run/longest
 UNIT
 cat > /run/systemd/system/quiet.service <<'UNIT'
 [Service]
@@ -39,15 +39,19 @@ held stopped
 [ "$longest" -ge 1000 ] || fail "nothing waited for the writer"
 kill -CONT "$pid"
 trap - EXIT
-until_ sh -c 'grep -q "MESSAGE=journal writer lost or could not confirm [0-9]* records" /run/log/journal/*/*.journal'
+/usr/lib/epitaph/peer lost
 # The next sync tells of the loss, once.
 journalctl --sync && fail "the sync says nothing of what was lost"
 journalctl --sync
 
-# One that dies with records in its queue is replaced.
+# One that dies with records in its queue is replaced. It is stopped first, or
+# it could keep up with the lines.
+trap 'kill -CONT "$pid" || true' EXIT
+kill -STOP "$pid"
 systemctl start --no-block chatty
 until_ sh -c '[ "$(journalctl --writer-state | sed "s/.* queued=\([0-9]*\) .*/\1/")" -gt 500 ]'
 kill -KILL "$pid"
+trap - EXIT
 held died
 until_ sh -c "journalctl --writer-state | grep -q 'ready=1' && ! journalctl --writer-state | grep -q '^pid=$pid '"
 journalctl --sync && fail "the sync says nothing of what died with the writer"

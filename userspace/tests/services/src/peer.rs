@@ -74,6 +74,7 @@ fn main() -> ExitCode {
         ["stack", pid, size] => stack(pid.parse().unwrap(), size.parse().unwrap()),
         ["sync", rounds, burst] => writer::sync(rounds.parse().unwrap(), burst.parse().unwrap()),
         ["lines", count, longest] => writer::lines(count.parse().unwrap(), longest),
+        ["lost"] => writer::lost(),
         ["journal-permissions"] => writer::journal_parameters(false),
         ["journal-slots"] => writer::user_slots(),
         ["udev"] => udev(),
