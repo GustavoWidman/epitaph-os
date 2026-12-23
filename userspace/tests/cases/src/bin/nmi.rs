@@ -1,8 +1,9 @@
 //! An interrupt that nothing masks and that no device explains, as whoever
 //! runs the machine may send. It is counted in `/proc/interrupts` and told in
 //! the log, and what the CPU was doing goes on: an idle CPU, a program that
-//! computes, and one that makes system calls. `xtask` has QEMU send one for
-//! each line that says `nmi-test`. Only x86_64 has them.
+//! computes, and one that makes system calls. On a CPU where programs write the
+//! base of GS, these two have the last address there is. `xtask` has QEMU send
+//! one for each line that says `nmi-test`. Only x86_64 has them.
 
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -12,6 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cases::raw::{call, Sys};
+#[cfg(target_arch = "x86_64")]
+use cases::segment;
 use cases::{cpu, fail};
 
 const O_NONBLOCK: i32 = 0o4000;
@@ -20,6 +23,22 @@ const TRIES: usize = 3;
 const PATIENCE: Duration = Duration::from_secs(2);
 /// How long the program computes before it looks at the result.
 const WORK: Duration = Duration::from_millis(2);
+
+/// Gives GS a base that a kernel could take for one of its own.
+fn take_base() {
+    #[cfg(target_arch = "x86_64")]
+    if segment::is_free() {
+        segment::set_gs(u64::MAX);
+    }
+}
+
+fn has_base() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if segment::is_free() {
+        return segment::gs() == u64::MAX;
+    }
+    true
+}
 
 fn main() {
     if cfg!(target_arch = "aarch64") {
@@ -50,11 +69,12 @@ fn send_during(what: &str, work: impl Fn() -> bool + Sync) {
     let went_well = thread::scope(|scope| {
         let worker = scope.spawn(|| {
             cpu::pin(0);
+            take_base();
             let mut went_well = true;
             while !is_over.load(Ordering::Relaxed) {
                 went_well &= work();
             }
-            went_well
+            went_well && has_base()
         });
         send(what);
         is_over.store(true, Ordering::Relaxed);

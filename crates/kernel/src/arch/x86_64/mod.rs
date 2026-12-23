@@ -6,6 +6,7 @@ core::arch::global_asm!(include_str!("../../asm/x86_64_memory.asm"));
 use crate::arch::contract;
 
 mod apic;
+mod bases;
 mod clock;
 mod context;
 mod control;

@@ -127,29 +127,35 @@ fn report_on(cpu: usize) {
 #[cfg(feature = "ktest")]
 pub(crate) fn strikes_with(base: u64) -> Result<(), &'static str> {
     const PATIENCE: u32 = 10_000_000;
+    if !control::programs_write_bases() {
+        return Ok(());
+    }
     let interrupts = Cpu.disable_interrupts();
     let me = percpu::this();
     let before = irq::count::nmis(me.id);
-    let outcome = control::with_fsgsbase(|| {
-        // SAFETY: nothing up to the second write looks for the data of this CPU.
-        unsafe { asm!("wrgsbase {}", in(reg) base, options(nostack, preserves_flags)) };
-        apic::send_nmi_to_self();
-        let mut patience = PATIENCE;
-        while irq::count::nmis(me.id) == before && patience != 0 {
-            patience -= 1;
-            spin_loop();
-        }
-        let after: u64;
-        // SAFETY: the first reads the base, the second gives the kernel its own.
-        unsafe {
-            asm!("rdgsbase {}", "wrgsbase {}", out(reg) after, in(reg) ptr::from_ref(me), options(nostack, preserves_flags))
-        };
-        match (patience, after == base) {
-            (0, _) => Err("an NMI did not count for its CPU"),
-            (_, false) => Err("an NMI changed the base of GS"),
-            _ => Ok(()),
-        }
-    });
+    // SAFETY: nothing up to the second write looks for the data of this CPU.
+    unsafe { asm!("wrgsbase {}", in(reg) base, options(nostack, preserves_flags)) };
+    apic::send_nmi_to_self();
+    let mut patience = PATIENCE;
+    while irq::count::nmis(me.id) == before && patience != 0 {
+        patience -= 1;
+        spin_loop();
+    }
+    let after: u64;
+    // SAFETY: the first reads the base, the second gives the kernel its own.
+    unsafe {
+        asm!(
+            "rdgsbase {}",
+            "wrgsbase {}",
+            out(reg) after,
+            in(reg) ptr::from_ref(me),
+            options(nostack, preserves_flags),
+        )
+    };
     Cpu.restore_interrupts(interrupts);
-    outcome.unwrap_or(Ok(()))
+    match (patience, after == base) {
+        (0, _) => Err("an NMI did not count for its CPU"),
+        (_, false) => Err("an NMI changed the base of GS"),
+        _ => Ok(()),
+    }
 }
