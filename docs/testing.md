@@ -1021,6 +1021,8 @@ nix develop -c cargo xtask test nixos::home_manager nixos-systemd::home_manager 
 
 `nixos::socket_counters` reads the connection counters of a socket that starts one service and of one that starts a service for each connection, of the journal's socket, and of a service and a timer, which have none, before and after a connection, under both managers.
 
+`nixos::unit_conditions` reads what `systemctl show` and the bus say of the last check of the conditions and asserts of a service, a socket and a timer, and of units that one of them keeps from starting, under both managers, which have to agree on every value but the moments.
+
 `nixos::kill_value` sends a signal with a value to a service under both managers and reads with `strace` what arrived.
 
 `nixos::log_level` reads and sets the level with `systemctl log-level` under both managers and counts what the manager writes about a service at each.

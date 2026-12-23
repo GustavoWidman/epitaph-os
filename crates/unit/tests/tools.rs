@@ -1401,6 +1401,59 @@ fn a_pattern_in_a_request_stands_for_the_units_that_are_listed() {
 }
 
 #[test]
+fn a_unit_says_what_its_last_check_found() {
+    let text = "[Unit]\nConditionPathExists=/one\nConditionKernelVersion=!6\n\
+        AssertPathExists=|/two\n[Service]\nExecStart=/daemon\n";
+    let mut world = world(&[("a.service", text), ("b.service", text)]);
+    // A unit that was only asked about is dropped again, so another is asked.
+    let unchecked = ask(
+        &mut world,
+        "show b.service -p ConditionTimestamp,AssertResult",
+    )
+    .out;
+    assert_eq!(unchecked, "AssertResult=no\nConditionTimestamp=\n");
+
+    world.holds = false;
+    world.start("a.service");
+    let refused = ask(
+        &mut world,
+        "show a.service -p ConditionResult,ConditionTimestampMonotonic,AssertTimestamp,Conditions",
+    )
+    .out;
+    let stamp = world.clock.monotonic;
+    for line in [
+        "ConditionResult=no".to_string(),
+        format!("ConditionTimestampMonotonic={stamp}"),
+        "AssertTimestamp=".to_string(),
+        "Conditions=[unprintable]".to_string(),
+    ] {
+        assert!(refused.lines().any(|it| it == line), "{line}: {refused}");
+    }
+    // What has no form to print is left out unless asked for.
+    let all = ask(&mut world, "show a.service").out;
+    assert!(!all.contains("[unprintable]"), "{all}");
+    let all = ask(&mut world, "show a.service --all").out;
+    assert!(all.contains("Asserts=[unprintable]"), "{all}");
+
+    world.holds = true;
+    world.pass(2.0);
+    world.start("a.service");
+    let started = ask(
+        &mut world,
+        "show a.service -p AssertResult,AssertTimestampMonotonic,StateChangeTimestampMonotonic",
+    )
+    .out;
+    let stamp = world.clock.monotonic;
+    for line in [
+        "AssertResult=yes".to_string(),
+        format!("AssertTimestampMonotonic={stamp}"),
+        format!("StateChangeTimestampMonotonic={stamp}"),
+    ] {
+        assert!(started.lines().any(|it| it == line), "{line}: {started}");
+    }
+}
+
+#[test]
 fn what_is_not_counted_has_the_words_of_systemctl() {
     let mut world = system();
     let names = "IOAccounting,IPAccounting,IOReadBytes,IOWriteOperations,IPIngressBytes,\

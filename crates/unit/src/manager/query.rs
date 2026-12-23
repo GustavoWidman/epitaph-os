@@ -283,6 +283,10 @@ impl Property {
             _ => None,
         };
         match &self.value {
+            // systemctl has no form for these, and says so.
+            Value::Array(kind, _) if kind == "(sbbsi)" => {
+                vec![(self.name, "[unprintable]".to_string())]
+            }
             Value::Array(kind, items) if kind.starts_with('(') && !self.is_one_line() => items
                 .iter()
                 .map(|item| {

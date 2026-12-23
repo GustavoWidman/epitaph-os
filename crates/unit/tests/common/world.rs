@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use unit::config::resources::Resources;
-use unit::config::JobMode;
+use unit::config::{Condition, JobMode};
 use unit::journal::{Entry, Journal};
 use unit::manager::{
     Action, Active, Clock, Event, JobId, JobResult, Line, Manager, Notification, Pid, Request,
@@ -286,15 +286,17 @@ impl World {
                 conditions,
                 asserts,
             } => {
+                let holds = |condition: &Condition| Some(self.holds != condition.negated);
+                let conditions = Condition::test_all(&conditions, holds);
+                let asserts = conditions
+                    .unmet
+                    .is_none()
+                    .then(|| Condition::test_all(&asserts, holds));
                 return Some(Event::Checked {
                     unit,
-                    unmet: conditions
-                        .into_iter()
-                        .next()
-                        .filter(|_| !self.holds)
-                        .map(Box::new),
-                    asserts: self.holds || asserts.is_empty(),
-                })
+                    conditions,
+                    asserts,
+                });
             }
             Action::Freeze {
                 unit,

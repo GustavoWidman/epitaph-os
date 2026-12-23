@@ -237,6 +237,7 @@ fn signature(name: &str) -> &'static str {
         | "MemoryDenyWriteExecute"
         | "RemoveIPC"
         | "Delegate"
+        | "AssertResult"
         | "IOAccounting"
         | "IPAccounting" => "b",
         "NFailedUnits"
@@ -289,6 +290,7 @@ fn signature(name: &str) -> &'static str {
         | "NextElapseUSecMonotonic" => "t",
         "InvocationID" => "ay",
         "Job" => "(uo)",
+        "Conditions" | "Asserts" => "a(sbbsi)",
         "SoftRebootsCount" => "u",
         "LoadError" => "(ss)",
         _ if name.starts_with("Exec") && !name.contains("Timestamp") => {

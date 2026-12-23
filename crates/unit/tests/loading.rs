@@ -10,7 +10,7 @@ use common::Tree;
 use unit::config::exec::{Credential, DirectoryKind, Privileges, Stream, ALL_CAPABILITIES};
 use unit::config::service::{KillMode, NotifyAccess, Type};
 use unit::config::socket::{Address, Listen};
-use unit::config::{Body, Dep, Load, NoticeKind, Unit};
+use unit::config::{Body, Condition, Dep, Load, NoticeKind, Tested, Unit};
 use unit::defaults::Barriers;
 use unit::generate::{self, Generated};
 use unit::load::{search_path, Files, Loader, SEARCH_PATH};
@@ -1589,4 +1589,42 @@ fn a_bind_mount_gets_its_flags_in_a_second_call() {
         calls("remount,bind,ro"),
         [(REMOUNT | BIND | READ_ONLY, true)]
     );
+}
+
+#[test]
+fn conditions_are_tested_last_first_until_one_must_hold_and_does_not() {
+    // An argument of `yes` holds, one of `no` does not, and of another there
+    // is no telling.
+    let tested = |list: &[&str]| {
+        let conditions: Vec<_> = list
+            .iter()
+            .map(|word| {
+                let triggering = word.starts_with('|');
+                let word = word.trim_start_matches('|');
+                Condition {
+                    test: "PathExists".into(),
+                    argument: word.trim_start_matches('!').into(),
+                    negated: word.starts_with('!'),
+                    triggering,
+                }
+            })
+            .collect();
+        Condition::test_all(&conditions, |it| match it.argument.as_str() {
+            "yes" => Some(true),
+            "no" => Some(false),
+            _ => None,
+        })
+    };
+    let found = |results: &[i32], unmet| Tested {
+        results: results.to_vec(),
+        unmet,
+    };
+    assert_eq!(tested(&[]), found(&[], None));
+    assert_eq!(tested(&["yes", "!no"]), found(&[1, 1], None));
+    assert_eq!(tested(&["yes", "no", "yes"]), found(&[0, -1, 1], Some(1)));
+    assert_eq!(tested(&["|yes", "|no"]), found(&[1, -1], None));
+    assert_eq!(tested(&["|no", "|no", "yes"]), found(&[-1, -1, 1], Some(1)));
+    // All are looked at after one that cannot be told.
+    assert_eq!(tested(&["yes", "maybe"]), found(&[1, -1], Some(1)));
+    assert_eq!(tested(&["no", "!maybe"]), found(&[-1, -1], Some(0)));
 }

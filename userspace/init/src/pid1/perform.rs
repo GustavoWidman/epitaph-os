@@ -354,8 +354,13 @@ impl Init {
             command_line: &self.command_line,
             first_boot: self.first_boot,
         };
-        let unmet_assert = unmet(&checks, asserts);
-        if let Some(assert) = unmet_assert {
+        let test = |list: &[Condition]| {
+            Condition::test_all(list, |it| checks.test(&it.test, &it.argument))
+        };
+        let tested = test(conditions);
+        let asserted = tested.unmet.is_none().then(|| test(asserts));
+        let unmet_assert = asserted.as_ref().and_then(|asserted| asserted.unmet);
+        if let Some(assert) = unmet_assert.map(|index| &asserts[index]) {
             let not = if assert.negated { "!" } else { "" };
             let text = format!("Unmet Assert{}={not}{}", assert.test, assert.argument);
             let name = self.manager.name_of(unit);
@@ -363,8 +368,8 @@ impl Init {
         }
         Event::Checked {
             unit,
-            unmet: unmet(&checks, conditions).cloned().map(Box::new),
-            asserts: unmet_assert.is_none(),
+            conditions: tested,
+            asserts: asserted,
         }
     }
 

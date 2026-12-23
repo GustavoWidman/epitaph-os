@@ -17,7 +17,7 @@ use crate::config::networks::BindRule;
 use crate::config::service::{Kill, Service, DEFAULT_TIMEOUT};
 use crate::config::socket::{Listen, Socket};
 use crate::config::trigger::Timer;
-use crate::config::{Body, Dep, Load, Mount, ScopeConfig, Swap, Unit};
+use crate::config::{Body, Condition, Dep, Load, Mount, ScopeConfig, Swap, Unit};
 use crate::load::Files;
 use crate::manager::clean::Resource;
 use crate::manager::job::Job;
@@ -511,6 +511,37 @@ impl<F: Files> Manager<F> {
         live("ConditionResult", "b", |m, id| {
             Bool(m.units[*id].conditions == Some(true))
         }),
+        live("AssertResult", "b", |m, id| {
+            Bool(m.units[*id].asserts == Some(true))
+        }),
+        live("Conditions", "a(sbbsi)", |m, id| {
+            conditions(
+                "Condition",
+                &m.config(*id).conditions,
+                &m.units[*id].tested[0],
+            )
+        }),
+        live("Asserts", "a(sbbsi)", |m, id| {
+            conditions("Assert", &m.config(*id).asserts, &m.units[*id].tested[1])
+        }),
+        live("ConditionTimestamp", "t", |m, id| {
+            U64(m.units[*id].times.condition.realtime)
+        }),
+        live("ConditionTimestampMonotonic", "t", |m, id| {
+            U64(m.units[*id].times.condition.monotonic)
+        }),
+        live("AssertTimestamp", "t", |m, id| {
+            U64(m.units[*id].times.assert.realtime)
+        }),
+        live("AssertTimestampMonotonic", "t", |m, id| {
+            U64(m.units[*id].times.assert.monotonic)
+        }),
+        live("StateChangeTimestamp", "t", |m, id| {
+            U64(m.units[*id].times.state_change.realtime)
+        }),
+        live("StateChangeTimestampMonotonic", "t", |m, id| {
+            U64(m.units[*id].times.state_change.monotonic)
+        }),
         row("JobTimeoutUSec", "t", |m, id| {
             U64(m.config(*id).job_timeout)
         }),
@@ -806,6 +837,24 @@ const BOOT: Table<Boot> = moments! { Boot:
 const REBOOTS: Table<()> = &[row("SoftRebootsCount", "u", |_, _| U32(0))];
 
 const LOADED: Table<usize> = &[row("NNames", "u", |count, _| U32(*count as u32))];
+
+/// The conditions or asserts of a unit, the last first as systemd keeps them.
+fn conditions(kind: &str, list: &[Condition], results: &[i32]) -> Value {
+    let fields = list.iter().enumerate().rev().map(|(index, condition)| {
+        let test = match condition.test.as_str() {
+            "KernelVersion" => "Version",
+            test => test,
+        };
+        Struct(vec![
+            string(format!("{kind}{test}")),
+            Bool(condition.triggering),
+            Bool(condition.negated),
+            string(&condition.argument),
+            I32(results.get(index).copied().unwrap_or(0)),
+        ])
+    });
+    Value::Array("(sbbsi)".into(), fields.collect())
+}
 
 const JOB_STATE: Table<Job> = &[
     row("JobType", "s", |job, _| string(job.kind.as_str())),

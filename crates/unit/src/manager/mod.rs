@@ -36,7 +36,7 @@ use crate::config::exec::{priority, Command, DirectoryKind, Exec, Preserve};
 use crate::config::resources::{Resources, Startup};
 use crate::config::socket::Socket;
 use crate::config::trigger::Watch;
-use crate::config::{Body, Condition, Dep, EmergencyAction, JobMode, Load, Unit};
+use crate::config::{Body, Condition, Dep, EmergencyAction, JobMode, Load, Tested, Unit};
 use crate::defaults::Barriers;
 use crate::load::{FileStates, Files, Loader};
 use crate::mount_table::Changes;
@@ -289,7 +289,7 @@ pub enum Action {
         request: KillRequest,
     },
     /// Answered by [`Event::Checked`]. Whoever checks logs what assertion does
-    /// not hold.
+    /// not hold, and looks at the asserts only if the conditions do.
     Check {
         unit: UnitId,
         conditions: Vec<Condition>,
@@ -635,9 +635,8 @@ pub enum Event {
     },
     Checked {
         unit: UnitId,
-        /// The condition that does not hold, if there is one.
-        unmet: Option<Box<Condition>>,
-        asserts: bool,
+        conditions: Tested,
+        asserts: Option<Tested>,
     },
     Notified {
         unit: UnitId,
@@ -778,6 +777,10 @@ pub struct Timestamps {
     pub active_enter: Clock,
     pub active_exit: Clock,
     pub inactive_enter: Clock,
+    /// The last change of the unit's state or of that of its type.
+    pub state_change: Clock,
+    pub condition: Clock,
+    pub assert: Clock,
 }
 
 struct Entry {
@@ -805,6 +808,9 @@ struct Entry {
     conditions: Option<bool>,
     /// The one that kept it from starting.
     unmet: Option<Box<Condition>>,
+    asserts: Option<bool>,
+    /// What the last check found of each condition and of each assert.
+    tested: [Vec<i32>; 2],
     /// The 128-bit ID of its current or last run.
     invocation: String,
     /// The fields that it adds to its journal entries in this run.
@@ -835,6 +841,8 @@ impl Entry {
             checking: false,
             conditions: None,
             unmet: None,
+            asserts: None,
+            tested: Default::default(),
             invocation: String::new(),
             log_fields: Vec::new(),
             refused: Vec::new(),
@@ -1230,9 +1238,9 @@ impl<F: Files> Manager<F> {
             Event::Signalled { .. } => {}
             Event::Checked {
                 unit,
-                unmet,
+                conditions,
                 asserts,
-            } => self.checked(unit, unmet, asserts),
+            } => self.checked(unit, conditions, asserts),
             Event::Vanished { unit, pid } => self.service_vanished(unit, pid),
             Event::Notified { unit, pid, message } => self.service_notified(unit, pid, &message),
             Event::Listening { unit, result } => self.socket_listening(unit, result),
@@ -1546,6 +1554,8 @@ impl<F: Files> Manager<F> {
                     _ => {}
                 }
                 entry.unit = fresh;
+                // The lists may be other ones now.
+                entry.tested = Default::default();
                 self.update_bus_watch(unit);
                 self.report_load(unit);
                 if limited {
@@ -1689,6 +1699,7 @@ impl<F: Files> Manager<F> {
         }
         let clock = self.clock;
         let times = &mut self.units[unit].times;
+        times.state_change = clock;
         if before.is_down() && !after.is_down() {
             times.inactive_exit = clock;
         }
@@ -1977,8 +1988,12 @@ impl<F: Files> Manager<F> {
             ..
         } = &self.units[unit].unit;
         if conditions.is_empty() && asserts.is_empty() {
-            self.units[unit].conditions = Some(true);
-            self.units[unit].unmet = None;
+            let (clock, entry) = (self.clock, &mut self.units[unit]);
+            entry.conditions = Some(true);
+            entry.unmet = None;
+            entry.asserts = Some(true);
+            entry.times.condition = clock;
+            entry.times.assert = clock;
             return self.start_body(unit);
         }
         let action = Action::Check {
@@ -2022,21 +2037,31 @@ impl<F: Files> Manager<F> {
         }
     }
 
-    fn checked(&mut self, unit: UnitId, unmet: Option<Box<Condition>>, asserts: bool) {
-        self.units[unit].checking = false;
+    fn checked(&mut self, unit: UnitId, conditions: Tested, asserts: Option<Tested>) {
         self.unit_changed(unit);
-        let conditions = unmet.is_none();
-        self.units[unit].conditions = Some(conditions);
-        self.units[unit].unmet = unmet;
+        let (clock, entry) = (self.clock, &mut self.units[unit]);
+        entry.checking = false;
+        let unmet = conditions.unmet.map(|index| &entry.unit.conditions[index]);
+        entry.unmet = unmet.cloned().map(Box::new);
+        let holds = entry.unmet.is_none();
+        entry.conditions = Some(holds);
+        entry.times.condition = clock;
+        entry.tested[0] = conditions.results;
+        let asserted = asserts.as_ref().map(|asserts| asserts.unmet.is_none());
+        if let Some(asserts) = asserts {
+            entry.asserts = asserted;
+            entry.times.assert = clock;
+            entry.tested[1] = asserts.results;
+        }
         let Some(job) = self.units[unit].job else {
             return;
         };
         if !matches!(self.jobs[&job].kind, JobKind::Start) {
             return;
         }
-        let result = if !conditions {
+        let result = if !holds {
             Err(JobResult::Done)
-        } else if !asserts {
+        } else if asserted == Some(false) {
             Err(JobResult::Assert)
         } else {
             self.start_body(unit)

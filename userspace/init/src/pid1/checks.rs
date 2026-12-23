@@ -6,7 +6,6 @@ use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 
 use unit::config::exec::capability;
-use unit::config::Condition;
 use unit::journal::matches;
 use unit::specifier::Host;
 use unit::value::{boolean, size};
@@ -25,28 +24,9 @@ pub struct Checks<'a> {
     pub first_boot: bool,
 }
 
-/// The first condition that keeps a unit from starting: one that has to hold
-/// and does not, or the last of those of which one has to.
-pub fn unmet<'c>(checks: &Checks<'_>, conditions: &'c [Condition]) -> Option<&'c Condition> {
-    let holds = |condition: &Condition| {
-        // What cannot be told is no reason to start.
-        checks
-            .test(&condition.test, &condition.argument)
-            .is_some_and(|holds| holds != condition.negated)
-    };
-    let mut alternatives = conditions.iter().filter(|condition| condition.triggering);
-    let last = alternatives.clone().next_back();
-    let any = last.is_none() || alternatives.any(holds);
-    conditions
-        .iter()
-        .filter(|condition| !condition.triggering)
-        .find(|condition| !holds(condition))
-        .or(last.filter(|_| !any))
-}
-
 impl Checks<'_> {
     /// `None` if there is no way to tell.
-    fn test(&self, test: &str, argument: &str) -> Option<bool> {
+    pub fn test(&self, test: &str, argument: &str) -> Option<bool> {
         let path = Path::new(argument);
         Some(match test {
             "PathExists" => path.exists(),
