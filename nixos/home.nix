@@ -14,17 +14,35 @@ let
       opts = options.home-manager.users.valueMeta.attrs.${name}.configuration.options;
       modules = dirOf (builtins.head opts.home.file.declarations);
       hmLib = import (modules + "/lib/stdlib-extended.nix") lib;
-      # Reconstruct the exact strings, including generated store paths,
-      # against this user's options, independently of merged overrides.
-      original = file: (import (modules + "/${file}")) {
-        config = user;
-        lib = hmLib;
-        inherit pkgs;
+      sources = lib.filter (file: builtins.pathExists (modules + "/${file}"))
+        [ "files.nix" "home-environment.nix" "systemd.nix" "programs/bat.nix" ];
+      module = file: lib.toFunction (import (modules + "/${file}"));
+      # What a module asks for beyond the arguments that `generate` gives it.
+      # Such a module can't be read, so its entries are unknown.
+      missing = lib.filterAttrs (_: names: names != [ ]) (lib.genAttrs sources (file:
+        lib.attrNames (lib.filterAttrs (_: optional: !optional)
+          (removeAttrs (lib.functionArgs (module file)) [ "config" "lib" "pkgs" ]))));
+      needs = file: "${file} needs ${lib.concatMapStringsSep " and " (arg: "'${arg}'") missing.${file}}";
+      # The same for the module that defines an entry.
+      unread = entry: map needs (lib.filter (file: lib.any
+        (d: toString d.file == toString (modules + "/${file}")) (definitions entry)) (lib.attrNames missing));
+      # The entries that Home Manager's own modules make of a configuration,
+      # and the script around them.
+      generate = args: let
+        original = file: lib.optionalAttrs (builtins.elem file sources && !(missing ? ${file}))
+          (module file (args // { lib = hmLib; })).config;
+        entries = part:
+          if part._type or null == "if" then entries part.content
+          else if part._type or null == "merge" then lib.foldl' (all: next: all // entries next) { } part.contents
+          else part.home.activation or { };
+      in {
+        entries = lib.foldl' (all: file: all // entries (original file)) { } sources;
+        script = (original "home-environment.nix").home.activationPackage or "";
       };
-      expected = (original "files.nix").config.home.activation
-        // (original "home-environment.nix").config.home.activation
-        // (original "systemd.nix").config.content.home.activation
-        // (builtins.head (original "programs/bat.nix").config.content.contents).home.activation;
+      # Exact, with the generated store paths, and without the overrides of
+      # the user's own modules.
+      expected = (generate { config = user; inherit pkgs; }).entries;
+      texts = import ./home-texts.nix { inherit lib pkgs user generate; };
       compiled = builtins.intersectAttrs expected activation;
       deferred = lib.filterAttrs (entry: _: builtins.elem entry cfg.homeAfterBoot)
         (removeAttrs activation (lib.attrNames compiled));
@@ -42,20 +60,10 @@ let
         || builtins.elem entry deferred.${dep}.before) (lib.attrNames deferred))
       ) (lib.attrNames (removeAttrs activation (lib.attrNames deferred)));
 
-      # A new upstream implementation also needs review. Include the code
-      # behind the generated bash commands, not just their callers.
-      sources = {
-        "files.nix" = "182e11c4af8b0761018defd795a36b12a7a8f51e7425927ac8947940ab5da865";
-        "files/check-link-targets.sh" = "0757ee54c270921836021b8348f2b5e38d3340eb2af1675df3ebedbe0846ad38";
-        "lib-bash/activation-init.sh" = "8d9bca36e1191f13e19b2aa921f31d04da2ae6d4afcd1fdebaf1d2c68c951b41";
-        "home-environment.nix" = "84430fc1291a2800c77047173c93eb0c047934a20ba03b00197312c6f1b3af1d";
-        "programs/bat.nix" = "d8244e9c83aacfb94c4ffdb1f3f2f1c85b885a9b3aecef0d15abb60b846c9ba8";
-        "systemd.nix" = "a5df03c7e35096ba71251c9a1fea8af68cf3e5da5b9f6f5c2df9b2b17a580801";
-      };
       check = entry: source: assertion: {
         inherit assertion entry;
         message = "Unsupported Home Manager activation for '${name}': '${entry}' in ${source}. "
-          + (if expected ? ${entry} then "Add " else
+          + (if expected ? ${entry} || unread entry != [ ] then "Add " else
             "Add '${entry}' to boot.epitaph.compiled.homeAfterBoot to run it after boot, or add ")
           + "'${name}' to boot.epitaph.compiled.homeManagerServices to keep the regular service.";
       };
@@ -65,27 +73,27 @@ let
           assertion = !(expected ? ${entry});
           message = "Home Manager activation for '${name}': boot.epitaph.compiled.homeAfterBoot "
             + "cannot defer compiled entry '${entry}'.";
-        } else check entry (lib.concatMapStringsSep ", " (d: d.file) (definitions entry))
+        } else check entry (lib.concatStringsSep ", " (map (d: d.file) (definitions entry) ++ unread entry))
           (expected ? ${entry} && value.data == expected.${entry}.data)
-      ) activation ++ lib.mapAttrsToList (file: digest:
-        let
-          source = modules + "/${file}";
-          entry = {
-            "files/check-link-targets.sh" = "checkLinkTargets";
-            "files.nix" = "linkGeneration";
-            "home-environment.nix" = "writeBoundary";
-            "lib-bash/activation-init.sh" = "installPackages";
-            "programs/bat.nix" = "batCache";
-            "systemd.nix" = "reloadSystemd";
-          }.${file};
-        in check entry source (!(activation ? ${entry}) || builtins.hashFile "sha256" source == digest)
-      ) sources ++ [
+      ) activation ++ map (entry: check entry "Home Manager's modules" (texts.known entry)) (lib.attrNames compiled) ++ [
+        {
+          assertion = texts.known "script";
+          message = "Unsupported Home Manager activation for '${name}': "
+            + lib.concatStringsSep ", " ([ "unknown script around the entries" ] ++ map needs (lib.attrNames missing)) + ". "
+            + "Add '${name}' to boot.epitaph.compiled.homeManagerServices to keep the regular service.";
+        }
+        {
+          # Home Manager's script compares it with the number it runs as.
+          assertion = home.uid or null == null || home.uid == account.uid;
+          message = "Unsupported Home Manager activation for '${name}': home.uid is not the account's uid. "
+            + "Add '${name}' to boot.epitaph.compiled.homeManagerServices to keep the regular service.";
+        }
         (check "installPackages" "home-manager.useUserPackages" hm.useUserPackages)
         (removeAttrs (check "linkGeneration" "home.homeDirectory" (home.homeDirectory == account.home
           && home.username == account.name && account.enable && !hm.startAsUserService)) [ "entry" ])
-        (check "linkGeneration" "home.fileActivator" (home.fileActivator == "legacy"
+        (check "linkGeneration" "home.fileActivator" (home.fileActivator or "legacy" == "legacy"
           && home.activationGenerateGcRoot
-          && hm.backupCommand == null && home.backupCommand == null))
+          && hm.backupCommand or null == null && home.backupCommand or null == null))
         (check "batCache" "programs.bat.package" (!(activation ? batCache)
           || (user.programs.bat.package == pkgs.bat && pkgs.bat.version == pkgs.buildPackages.bat.version)))
       ];
@@ -109,7 +117,7 @@ let
       whole = map (c: c.message) (lib.filter (c: !(c ? entry)) failed) ++ changed;
       # The names only: where an entry is defined can be another source tree.
       why = entry:
-        if !(expected ? ${entry}) then "unknown"
+        if !(expected ? ${entry}) then lib.concatStringsSep ", " ([ "unknown" ] ++ unread entry)
         else if activation.${entry}.data != expected.${entry}.data then "changed"
         else if builtins.elem entry unknown then "unsupported settings or Home Manager version"
         else "files are checked and linked together";
@@ -127,9 +135,13 @@ let
         export VERBOSE_ECHO=true VERBOSE_ARG= VERBOSE_RUN=true DRY_RUN_CMD= DRY_RUN_NULL=/dev/null
         ${data}
       '');
+      # Release 26.05 has no function for it. It is the same there.
+      sourceOf = user.lib.file.sourceStorePath or (f:
+        if builtins.hasContext (toString f.source) then f.source
+        else builtins.path { path = f.source; name = user.lib.strings.storeFileName (baseNameOf f.source); });
       hook = f: {
         target = "${account.home}/${f.target}";
-        source = toString (user.lib.file.sourceStorePath f);
+        source = toString (sourceOf f);
         script = script f.onChange;
       };
       cache = pkgs.runCommandLocal "bat-cache" { } ''
@@ -153,8 +165,9 @@ let
         current = "${state}/home-manager/gcroots/current-home";
         profile = if hm.enableLegacyProfileManagement then "${state}/nix/profiles/home-manager" else null;
         afterBoot = map (entry: script entry.data) ordered;
-        extension = if hm.backupFileExtension != null then hm.backupFileExtension else home.backupFileExtension;
-        overwrite = hm.overwriteBackup || home.overwriteBackup;
+        extension = if hm.backupFileExtension != null then hm.backupFileExtension
+          else home.backupFileExtension or null;
+        overwrite = hm.overwriteBackup or false || home.overwriteBackup or false;
         forced = map (f: f.target) (lib.filter (f: f.force) files);
         hooks = map hook (lib.filter (f: f.onChange != "") files);
         nix = "${config.nix.package}/bin";
@@ -187,7 +200,7 @@ let
         })} "$out"
       '';
     in {
-      inherit checks;
+      inherit checks texts;
       reason = let
         paths = [ account.home "${state}/home-manager/gcroots/current-home" ]
           ++ lib.optional hm.enableLegacyProfileManagement "${state}/nix/profiles/home-manager"
@@ -240,5 +253,7 @@ in {
   servicesReport = lib.mapAttrs (name: _: users.${name}.reason or "regular service requested")
     (removeAttrs all (lib.attrNames native));
   homes = map (u: u.manifest) (lib.attrValues native);
+  # The entries whose text no one has compared with the helper, for the tests.
+  unreviewed = lib.mapAttrs (_: u: lib.filterAttrs (entry: _: !u.texts.known entry) u.texts.digests) users;
   services = lib.mkMerge (map (u: u.services) (lib.attrValues native));
 }
