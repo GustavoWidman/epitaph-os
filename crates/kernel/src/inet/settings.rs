@@ -41,6 +41,9 @@ pub struct Settings {
     /// `tcp_migrate_req`: 1 to migrate queued and half-open connections of a
     /// closed or shut down `SO_REUSEPORT` listener to another in its group.
     pub tcp_migrate_req: AtomicI32,
+    /// `tcp_orphan_retries`: how often a connection that no program has any more
+    /// tries again without an answer, 0 for as often as the stack finds right.
+    pub tcp_orphan_retries: AtomicI32,
     /// `tcp_max_tw_buckets`: how many closed connections may wait for late
     /// segments.
     pub tcp_max_tw_buckets: AtomicI32,
@@ -78,6 +81,7 @@ impl Default for Settings {
             ttl: AtomicI32::new(super::DEFAULT_TTL.into()),
             tcp_abort_on_overflow: AtomicI32::new(0),
             tcp_migrate_req: AtomicI32::new(0),
+            tcp_orphan_retries: AtomicI32::new(0),
             tcp_max_tw_buckets: AtomicI32::new(super::tcp::default_limit()),
             tcp_tw_reuse: AtomicI32::new(2),
             tcp_tw_reuse_delay: AtomicI32::new(1000),

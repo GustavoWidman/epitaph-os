@@ -555,6 +555,10 @@ static SYS_NET_IPV4: Table = Table {
             net_number!(tcp_max_tw_buckets, (i32::MIN..)),
         ),
         ("tcp_migrate_req", net_number!(tcp_migrate_req, (0..=1))),
+        (
+            "tcp_orphan_retries",
+            net_number!(tcp_orphan_retries, (0..=255)),
+        ),
         ("tcp_rfc1337", net_number!(tcp_rfc1337, (0..=255))),
         ("tcp_tw_reuse", net_number!(tcp_tw_reuse, (0..=2))),
         (

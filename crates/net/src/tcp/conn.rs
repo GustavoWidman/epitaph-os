@@ -33,9 +33,9 @@ pub(super) const OBJECTION_INTERVAL: Duration = Duration::from_millis(500);
 /// Linux's `tcp_retries2` and `tcp_synack_retries`.
 const MAX_RETRIES: u32 = 15;
 const SYNACK_RETRIES: u32 = 5;
-/// How many probes of a shut window go unanswered before a connection that no
-/// program has any more ends, `tcp_orphan_retries` of Linux.
-const ORPHAN_PROBES: u8 = 8;
+/// How often a connection that no program has any more tries again if
+/// [`Config::orphan_retries`] leaves it open.
+const ORPHAN_RETRIES: u32 = 8;
 /// The initial congestion window in segments, RFC 6928.
 const INITIAL_WINDOW: usize = 10;
 /// The window scale offered, Linux's for its default `tcp_rmem`.
@@ -183,6 +183,8 @@ pub struct Connection {
     rtt_sample: Option<(Seq, Instant)>,
     backoff: u8,
     retries: u8,
+    /// When the first of the `retries` was due.
+    repeats_since: Instant,
 
     rto_at: Option<Instant>,
     /// A probe goes out then rather than all again.
@@ -303,6 +305,7 @@ impl Connection {
             rtt_sample: None,
             backoff: 0,
             retries: 0,
+            repeats_since: now,
             rto_at: None,
             short_end: iss,
             probes_then: false,
@@ -1036,14 +1039,43 @@ impl Connection {
     /// as it answers and there is a program that waits.
     fn is_shut_out(&self) -> bool {
         match self.orphaned {
-            true => self.unanswered_probes >= ORPHAN_PROBES || self.probe_interval() == MAX_RTO,
+            true => {
+                let interval = self.probe_interval();
+                let tries = self.orphan_tries(interval);
+                let all = interval == MAX_RTO && u32::from(self.persist_probes) >= tries;
+                all || u32::from(self.unanswered_probes) >= tries
+            }
             false => u32::from(self.unanswered_probes) >= MAX_RETRIES,
         }
+    }
+
+    /// How often a connection that no program has any more tries again, the
+    /// last time after `interval`: `tcp_orphan_retries` of Linux.
+    fn orphan_tries(&self, interval: Duration) -> u32 {
+        match self.config.orphan_retries {
+            0 if interval < MAX_RTO => ORPHAN_RETRIES,
+            tries => tries,
+        }
+    }
+
+    /// Whether a connection that no program has any more repeated for as long
+    /// as its tries take from the shortest timeout on. A slow path has fewer
+    /// in that time, `retransmits_timed_out` of Linux.
+    fn is_given_up(&self, now: Instant) -> bool {
+        /// How often the shortest timeout doubles before it is the longest.
+        const DOUBLINGS: u32 = (MAX_RTO.as_millis() / MIN_RTO.as_millis()).ilog2();
+        let tries = self.orphan_tries(self.rto());
+        let doubled = MIN_RTO * ((2 << tries.min(DOUBLINGS)) - 2);
+        let patience = doubled + MAX_RTO * tries.saturating_sub(DOUBLINGS);
+        now.since(self.repeats_since) >= patience
     }
 
     fn retransmit_timeout(&mut self, now: Instant, out: &mut impl Output) -> Events {
         if self.snd_una == self.snd_max {
             return Events::NONE;
+        }
+        if self.retries == 0 {
+            self.repeats_since = now;
         }
         self.retries = self.retries.saturating_add(1);
         let limit = match self.state {
@@ -1054,9 +1086,12 @@ impl Connection {
         // A peer that shut its window over data on its way is alive as long as
         // it answers.
         let is_shut = self.snd_wnd == 0 && self.state.synchronized() && !self.orphaned;
-        let gives_up = match is_shut {
-            true => now.since(self.stats.last_ack_received) > 2 * MAX_RTO,
-            false => u32::from(self.retries) > limit,
+        let gives_up = if is_shut {
+            now.since(self.stats.last_ack_received) > 2 * MAX_RTO
+        } else if self.orphaned {
+            self.retries > 1 && self.is_given_up(now)
+        } else {
+            u32::from(self.retries) > limit
         };
         if gives_up {
             return self.finish(Some(Error::TimedOut));
@@ -3563,6 +3598,54 @@ mod tests {
         }
         assert_eq!(wire.len(), 1);
         assert_eq!(tx.rto_at, Some(before + Duration::from_millis(1)));
+    }
+
+    /// How long `tx` goes on without hearing anything, and how it ended.
+    fn time_alone(mut tx: Connection, from: Instant) -> (Duration, Option<Error>) {
+        let mut wire = Vec::new();
+        let mut now = from;
+        while tx.state != State::Closed {
+            now = tx.deadline().expect("a timer while it is open");
+            tx.on_timer(now, &mut wire);
+            wire.clear();
+        }
+        (now.since(from), tx.error)
+    }
+
+    #[test]
+    fn a_silent_peer_keeps_a_connection_without_a_program_for_less_time() {
+        let start = Instant(0);
+        // With data on its way, or the FIN alone.
+        for bytes in [0, 10_000] {
+            let (mut tx, _) = connected(Config::default());
+            let mut wire = Vec::new();
+            tx.sample_rtt(start, Duration::from_millis(1));
+            tx.write(&vec![1; bytes], false);
+            tx.output(start, &mut wire);
+            tx.close(start, &mut wire);
+            let (time, error) = time_alone(tx, start);
+            assert!((100..=110).contains(&time.as_secs()), "{bytes}: {time:?}");
+            assert_eq!(error, Some(Error::TimedOut));
+        }
+        // One more try takes twice as long, up to the longest timeout.
+        for (orphan_retries, seconds) in [(1, 0), (3, 3), (9, 204), (10, 324)] {
+            let (mut tx, _) = connected(Config {
+                orphan_retries,
+                ..Config::default()
+            });
+            tx.sample_rtt(start, Duration::from_millis(1));
+            tx.close(start, &mut Vec::new());
+            let (time, _) = time_alone(tx, start);
+            assert_eq!(time.as_secs(), seconds, "{orphan_retries}: {time:?}");
+        }
+        // One that a program still has waits for Linux's `tcp_retries2`.
+        let (mut tx, _) = connected(Config::default());
+        let mut wire = Vec::new();
+        tx.sample_rtt(start, Duration::from_millis(1));
+        tx.write(&[1; 10_000], false);
+        tx.output(start, &mut wire);
+        let (time, _) = time_alone(tx, start);
+        assert!((900..=1000).contains(&time.as_secs()), "{time:?}");
     }
 
     #[test]
