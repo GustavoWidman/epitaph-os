@@ -792,6 +792,19 @@ fn a_service_without_a_filter_of_core_dumps_has_that_of_the_manager() {
 }
 
 #[test]
+fn a_socket_the_manager_provides_has_counted_no_connection() {
+    let mut world = World::new(&[]);
+    let loader = world.tree.loader().providing(&["own.socket"]);
+    world.manager = unit::manager::Manager::new(loader, world.clock, 7);
+    world.start("own.socket");
+    let socket = unit(&world, "own.socket", "Socket");
+    assert_eq!(socket["Accept"], Value::Bool(false));
+    for name in ["NAccepted", "NConnections", "NRefused"] {
+        assert_eq!(socket[name], U32(0), "{name}");
+    }
+}
+
+#[test]
 fn timer_clocks_are_distinct() {
     let mut world = World::new(&[
         (
