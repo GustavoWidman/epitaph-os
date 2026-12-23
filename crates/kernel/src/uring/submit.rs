@@ -28,7 +28,7 @@ use crate::{
     process::{
         acting_as, current,
         signal::Restart,
-        work::{self, By, Work},
+        work::{self, Attending, By, Work},
     },
     sched::{self, Task},
     sync::IrqSpinLock,
@@ -150,6 +150,7 @@ pub fn io_uring_enter(
     if flags & !ENTER_FLAGS != 0 {
         return Err(Errno::EINVAL);
     }
+    let _attending = Attending::new();
     let (_file, ring) = find(fd, flags & IORING_ENTER_REGISTERED_RING != 0)?;
     if !ring.is_enabled.load(Ordering::Acquire) {
         return Err(Errno::EBADFD);
