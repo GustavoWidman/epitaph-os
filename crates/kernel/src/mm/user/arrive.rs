@@ -71,6 +71,11 @@ impl KeptPages {
         &self.contents
     }
 
+    /// Whether they are of the file `name`.
+    pub fn is_file(&self, name: &[u8]) -> bool {
+        matches!(&self.contents, Contents::File(own) if own.0 == name)
+    }
+
     pub fn bytes(&self) -> u64 {
         self.len
     }
