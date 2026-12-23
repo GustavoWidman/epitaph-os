@@ -19,11 +19,13 @@ pub const COMMON: u32 = PROTECTED | NODUMP | NOATIME;
 /// The bits of `stx_mask` that are not filled for every file.
 pub const STATX_BTIME: u32 = 0x800;
 pub const STATX_DIOALIGN: u32 = 0x2000;
+pub const STATX_WRITE_ATOMIC: u32 = 0x1_0000;
 
 /// The bits of `stx_attributes` that stand for flags have their numbers.
 pub const STATX_ATTR_FLAGS: u32 = PROTECTED | NODUMP;
 pub const STATX_ATTR_ENCRYPTED: u32 = 0x800;
 pub const STATX_ATTR_VERITY: u32 = 0x10_0000;
+pub const STATX_ATTR_WRITE_ATOMIC: u32 = 0x40_0000;
 
 /// Whether `inode` has any of the flags of `mask`.
 pub fn has(inode: &dyn Inode, mask: u32) -> bool {

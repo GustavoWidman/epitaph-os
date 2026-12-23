@@ -25,7 +25,7 @@ use vfs::{
 use super::{
     disk::Disk,
     errno,
-    file::{Promised, Unsaved},
+    file::{Promised, Unsaved, UNIT},
     now, report, Shared, INO64_GENERATION, PAGE,
 };
 use crate::{
@@ -705,6 +705,14 @@ impl Inode for Node {
             stat.stx_mask |= flags::STATX_DIOALIGN;
             stat.stx_dio_mem_align = SECTOR_SIZE as u32;
             stat.stx_dio_offset_align = self.shared.device.disk.logical();
+        }
+        if mask & flags::STATX_WRITE_ATOMIC != 0 && raw.kind == Kind::File {
+            stat.stx_mask |= flags::STATX_WRITE_ATOMIC;
+            stat.stx_attributes_mask |= u64::from(flags::STATX_ATTR_WRITE_ATOMIC);
+            stat.stx_attributes |= u64::from(flags::STATX_ATTR_WRITE_ATOMIC);
+            stat.stx_atomic_write_unit_min = PAGE as u32;
+            stat.stx_atomic_write_unit_max = (UNIT * PAGE) as u32;
+            stat.stx_atomic_write_segments_max = 1;
         }
     }
 
