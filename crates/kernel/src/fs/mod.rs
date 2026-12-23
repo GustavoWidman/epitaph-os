@@ -2,6 +2,7 @@
 //! on `/dev` and a tmpfs mounted nowhere for `memfd_create`.
 
 pub mod attributes;
+pub mod autofs;
 pub mod caches;
 pub mod cairn;
 mod clock;
@@ -366,8 +367,9 @@ pub fn next_dev() -> Dev {
 }
 
 /// A filesystem of type `name` for `mount`: a new tmpfs, devpts or procfs,
-/// or the one devtmpfs, sysfs, cgroup2, mqueue or efivarfs. A ramfs is a tmpfs, as nothing
-/// swaps. `ENODEV` for a type the kernel does not have.
+/// an autofs, or the one devtmpfs, sysfs, cgroup2, mqueue or efivarfs. A
+/// ramfs is a tmpfs, as nothing swaps. `ENODEV` for a type the kernel does
+/// not have.
 pub fn filesystem(name: &[u8], options: &[u8]) -> vfs::Result<Arc<dyn FileSystem>> {
     Ok(match name {
         b"debugfs" | b"configfs" | b"tracefs" | b"hugetlbfs" => {
@@ -387,6 +389,7 @@ pub fn filesystem(name: &[u8], options: &[u8]) -> vfs::Result<Arc<dyn FileSystem
         b"cgroup2" => cgroup::files::filesystem(next_dev, options, &CgroupNs::current())?,
         b"mqueue" => crate::ipc::Namespace::current().mqueue.clone(),
         b"efivarfs" => efivars::mount(options, &process::cred())?,
+        b"autofs" => autofs::Autofs::mount(next_dev(), options)?,
         b"devtmpfs" => DEVFS.get().ok_or(Errno::ENODEV)?.clone(),
         b"fusectl" => fuse::control(),
         _ => return Err(Errno::ENODEV),
@@ -399,6 +402,7 @@ pub fn check_option(kind: &[u8], text: &[u8]) -> vfs::Result<()> {
         b"debugfs" | b"configfs" | b"tracefs" | b"hugetlbfs" => {
             pseudo::check(kind, text, &process::cred())
         }
+        b"autofs" => ::autofs::options::check(text),
         b"cairn" => cairn::check_options(text),
         b"ext4" => ext4::MountOptions::parse(text).map(drop),
         b"vfat" => vfat::Options::parse(text).map(drop),
@@ -440,7 +444,8 @@ pub fn watch_closes(files: &FdTable) {
 }
 
 /// The types of filesystems without a disk.
-pub const TYPES: [&str; 16] = [
+pub const TYPES: [&str; 17] = [
+    "autofs",
     "configfs",
     "debugfs",
     "tracefs",

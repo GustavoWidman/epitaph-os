@@ -579,6 +579,53 @@ impl FileOps for End {
     }
 }
 
+/// An end to write to that the kernel writes to for itself, and never waits
+/// in here.
+pub struct Outlet {
+    end: Arc<End>,
+    /// Closes the end once it is gone.
+    _file: Arc<OpenFile>,
+}
+
+impl Outlet {
+    /// `None` if `file` is no end of a pipe to write to.
+    pub fn new(file: Arc<OpenFile>) -> Option<Outlet> {
+        let end = end(&file).filter(|end| end.access.writable())?;
+        Some(Outlet { end, _file: file })
+    }
+
+    /// The inode number of the pipe.
+    pub fn ino(&self) -> u64 {
+        self.end.pipe.inode.ino
+    }
+
+    /// Hears when there is room, and when nobody is left to read.
+    pub fn head(&self) -> &Arc<Head> {
+        &self.end.pipe.head
+    }
+
+    pub fn has_reader(&self) -> bool {
+        self.end.pipe.ring.lock().readers > 0
+    }
+
+    /// Writes all of `bytes`, no more than [`PIPE_BUF`], or returns `false`
+    /// if there is no room for all of them. `EPIPE` without a reader, and
+    /// `ENOMEM`.
+    pub fn write(&self, bytes: &[u8]) -> Result<bool, Errno> {
+        let mut ring = self.end.pipe.ring.lock();
+        if ring.readers == 0 {
+            return Err(Errno::EPIPE);
+        }
+        if ring.free() < bytes.len() {
+            return Ok(false);
+        }
+        ring.push(bytes)?;
+        drop(ring);
+        self.end.pipe.head.notify(FILLED);
+        Ok(true)
+    }
+}
+
 /// A write to a pipe with no reader sends the writer `SIGPIPE`.
 fn raise_sigpipe() {
     let current = current();
