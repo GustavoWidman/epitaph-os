@@ -4,14 +4,13 @@
 use alloc::sync::Arc;
 
 use abi::Errno;
-use net::netlink::AttributeWriter;
+use net::{hash::Secret, netlink::AttributeWriter};
 
 use super::Info;
 use crate::{
     context::{Context, Hook, Origin},
     data::{Registers, Verdict},
     expr::{Build, Expression, Place},
-    map::Secret,
     recent::{flag, List, Question},
     ruleset::Table,
     wire::Result,
