@@ -20,7 +20,10 @@ use super::{
     X86_64,
 };
 use crate::{
-    arch::contract::debug::{Debug, Registers, Request, Shape},
+    arch::contract::{
+        debug::{Debug, Registers, Request, Shape},
+        user::{TrapFrame as _, User},
+    },
     kexec::memory::push,
     mm::USER_END,
     process::{
@@ -117,6 +120,43 @@ impl Debug for X86_64 {
             extended: Bytes(Self::read_set(note, registers, &DebugRegisters::default())),
         };
         push(&mut record.x86_registers, registers)
+    }
+
+    fn recorded(record: &Record, thread: i32) -> Result<Registers<X86_64>, &'static str> {
+        let mut all = record.x86_registers.iter();
+        let left = all.find(|registers| registers.thread == thread);
+        // Without `..`, as whoever adds a register has to see to it here.
+        let X86Registers {
+            thread: _,
+            general,
+            features,
+            extended,
+        } = left.ok_or("the registers of another architecture")?;
+        let mut registers = Registers {
+            frame: TrapFrame::new_user(0, 0),
+            context: X86_64::new_user_context(),
+        };
+        let mut set = |note, bytes: &[u8]| {
+            Self::write_set(note, &mut registers, &mut DebugRegisters::default(), bytes)
+        };
+        let general = general.map(u64::to_le_bytes);
+        set(NoteType::NT_PRSTATUS, general.as_flattened())
+            .map_err(|_| "registers that no program has")?;
+        let layout = fpu::layout();
+        // Both kernels ask the same CPU where it puts them.
+        if features & !layout.map_or(0, |layout| layout.features()) != 0 {
+            return Err("registers that this kernel does not save");
+        }
+        let extended = match layout.filter(|_| *features != 0) {
+            Some(layout) => {
+                let mut image = extended.0.clone();
+                image.resize(layout.size().max(image.len()), 0);
+                set(NoteType::NT_X86_XSTATE, &image)
+            }
+            None => set(NoteType::NT_PRFPREG, &extended.0),
+        };
+        extended.map_err(|_| "vector registers that no program has")?;
+        Ok(registers)
     }
 
     fn write_set(

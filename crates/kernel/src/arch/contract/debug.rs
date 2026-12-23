@@ -76,6 +76,11 @@ pub trait Debug: User {
     /// next kernel to go on with.
     fn record(registers: &Registers<Self>, thread: i32, record: &mut Record) -> Result<(), Errno>;
 
+    /// The registers of the thread `thread` in `record`, which go the way of
+    /// [`Debug::write_set`], so that a program gets none that a debugger could
+    /// not give it. Says what is wrong with others.
+    fn recorded(record: &Record, thread: i32) -> Result<Registers<Self>, &'static str>;
+
     /// Sets the start of register set `note`, which exists, to `bytes`: a
     /// whole number of units, no more than the set has.
     fn write_set(

@@ -11,9 +11,15 @@ use abi::{
 use handover::{parts::Aarch64Registers, Record};
 use ptrace::aarch64::{checked_pstate, DebugRegisters, Kind};
 
-use super::{user::UserContext, Aarch64};
+use super::{
+    user::{TrapFrame, UserContext},
+    Aarch64,
+};
 use crate::{
-    arch::contract::debug::{Debug, Registers, Request, Shape},
+    arch::contract::{
+        debug::{Debug, Registers, Request, Shape},
+        user::{TrapFrame as _, User},
+    },
     kexec::memory::push,
     mm::USER_END,
     process::signal,
@@ -161,6 +167,42 @@ impl Debug for Aarch64 {
             fpcr: *fpcr as u32,
         };
         push(&mut record.aarch64_registers, registers)
+    }
+
+    fn recorded(record: &Record, thread: i32) -> Result<Registers<Aarch64>, &'static str> {
+        let mut all = record.aarch64_registers.iter();
+        let left = all.find(|registers| registers.thread == thread);
+        // Without `..`, as whoever adds a register has to see to it here.
+        let Aarch64Registers {
+            thread: _,
+            general,
+            thread_pointer,
+            vectors,
+            fpsr,
+            fpcr,
+        } = left.ok_or("the registers of another architecture")?;
+        let vector =
+            |at: usize| u128::from(vectors[2 * at]) | u128::from(vectors[2 * at + 1]) << 64;
+        let vectors = UserFpsimdState {
+            vregs: array::from_fn(vector),
+            fpsr: *fpsr,
+            fpcr: *fpcr,
+            __reserved: [0; 2],
+        };
+        let mut registers = Registers {
+            frame: TrapFrame::new_user(0, 0),
+            context: Aarch64::new_user_context(),
+        };
+        let mut breakpoints = Breakpoints::default();
+        for (note, bytes) in [
+            (NoteType::NT_PRSTATUS, general.as_bytes()),
+            (NoteType::NT_PRFPREG, vectors.as_bytes()),
+            (NoteType::NT_ARM_TLS, thread_pointer.as_bytes()),
+        ] {
+            Self::write_set(note, &mut registers, &mut breakpoints, bytes)
+                .map_err(|_| "registers that no program has")?;
+        }
+        Ok(registers)
     }
 
     fn write_set(
