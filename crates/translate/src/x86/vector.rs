@@ -250,7 +250,7 @@ impl Reader<'_> {
         if op == 0x11 {
             match rm {
                 Operand::Register(reg) => write(VECTOR + 2 * reg, value),
-                _ => self.put(rm, bits, value),
+                _ => b.store(self.addr(rm, true)?, bits, Reg(dst)),
             }
             return Some(());
         }

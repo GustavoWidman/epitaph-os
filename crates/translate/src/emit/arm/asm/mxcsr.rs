@@ -99,7 +99,7 @@ enum Denormal {
 }
 
 impl Arm {
-    fn move_to_float(&mut self, bits: u8, d: u32, n: u32) {
+    pub(in crate::emit::arm) fn move_to_float(&mut self, bits: u8, d: u32, n: u32) {
         const FMOV_S_W: u32 = 0x1e270000;
         const FMOV_D_X: u32 = 0x9e670000;
         self.word(if bits == 64 { FMOV_D_X } else { FMOV_S_W } | n << 5 | d);

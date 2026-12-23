@@ -66,9 +66,44 @@ impl Arm {
         base: u32,
         index: u32,
     ) {
-        const LDR_REG: u32 = 0x38606800;
-        let size = bits.trailing_zeros() - 3;
-        self.word(LDR_REG | size << 30 | index << 16 | u32::from(scaled) << 12 | base << 5 | data);
+        self.word(indexed(bits, scaled, data, base, index));
+    }
+
+    /// Fills the low lane of `v` and clears the rest.
+    pub(in crate::emit::arm) fn indexed_scalar(
+        &mut self,
+        bits: u8,
+        scaled: bool,
+        v: u32,
+        base: u32,
+        index: u32,
+    ) {
+        self.word(indexed(bits, scaled, v, base, index) | SIMD);
+    }
+
+    /// `LDR S`, `LDR D` and their stores: one instruction for the low lane,
+    /// and the load clears the rest of the register. They have no ordered
+    /// form. Where other threads see the memory, a load goes through X1 with
+    /// the order of any other load, and a store is left to the caller.
+    pub(in crate::emit::arm) fn scalar_access(
+        &mut self,
+        features: crate::Features,
+        bits: u8,
+        load: bool,
+        addr: u32,
+        v: u32,
+        offset: i16,
+    ) -> bool {
+        if !matches!(bits, 32 | 64) || !(features.tso || load) {
+            return false;
+        }
+        if features.tso {
+            self.word(plain_access(bits, load, addr, v, offset) | SIMD);
+        } else {
+            self.access(features, bits, true, addr, 1, offset);
+            self.move_to_float(bits, v, 1);
+        }
+        true
     }
 
     pub(in crate::emit::arm) fn access(
@@ -83,15 +118,7 @@ impl Arm {
         let size = bits.trailing_zeros() - 3;
         let operands = size << 30 | addr << 5 | data;
         let unscaled = operands | (u32::from(load) << 22) | ((offset as u32 & 511) << 12);
-        let plain = if offset >= 0 && (offset as u32).is_multiple_of(1 << size) {
-            const UNSIGNED: u32 = 0x39000000;
-            let imm = (offset as u32) >> size;
-            debug_assert!(imm < 4096);
-            UNSIGNED | operands | (u32::from(load) << 22) | (imm << 10)
-        } else {
-            debug_assert!((-256..=255).contains(&offset));
-            unscaled | 0x38000000
-        };
+        let plain = plain_access(bits, load, addr, data, offset);
         if (features.rcpc || features.rcpc2) && !features.tso {
             let ordered = if offset != 0 {
                 debug_assert!(features.rcpc2);
@@ -126,5 +153,29 @@ impl Arm {
         if !features.tso && load {
             self.word(DMB_ISH)
         }
+    }
+}
+
+/// Selects the vector registers in a load or store.
+const SIMD: u32 = 1 << 26;
+
+fn indexed(bits: u8, scaled: bool, data: u32, base: u32, index: u32) -> u32 {
+    const LDR_REG: u32 = 0x38606800;
+    let size = bits.trailing_zeros() - 3;
+    LDR_REG | size << 30 | index << 16 | u32::from(scaled) << 12 | base << 5 | data
+}
+
+fn plain_access(bits: u8, load: bool, addr: u32, data: u32, offset: i16) -> u32 {
+    const UNSIGNED: u32 = 0x39000000;
+    const UNSCALED: u32 = 0x38000000;
+    let size = bits.trailing_zeros() - 3;
+    let operands = size << 30 | u32::from(load) << 22 | addr << 5 | data;
+    if offset >= 0 && (offset as u32).is_multiple_of(1 << size) {
+        let imm = (offset as u32) >> size;
+        debug_assert!(imm < 4096);
+        UNSIGNED | operands | imm << 10
+    } else {
+        debug_assert!((-256..=255).contains(&offset));
+        UNSCALED | operands | (offset as u32 & 511) << 12
     }
 }

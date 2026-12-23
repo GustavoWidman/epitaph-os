@@ -173,6 +173,14 @@ resumes at an ordinary access and barrier without changing the
 instruction other threads execute. The fallback has its own PC record. The standalone block API
 has no signal handler and checks alignment before an ordered access.
 
+With private memory, x86 scalar moves between memory and a vector register
+are one LDR or STR of an S or D register, and the load clears the rest of
+the register as MOVSD, MOVSS and MOVQ do. These instructions promise no order,
+and SIMD registers have ordered ones only with FEAT_LRCPC3. With shared
+memory the value therefore goes through a general register, with the same
+LDAPR, STLR or barrier as any other access. `vectors ordering` runs a message
+passing test through vector registers.
+
 The library assumes shared memory unless the caller proves otherwise.
 `Features::tso` requires hardware ordering. `Features::private_memory`
 allows ordinary accesses and grouping of adjacent operations.

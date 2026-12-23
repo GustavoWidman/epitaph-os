@@ -116,4 +116,38 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn scalar_moves_use_vector_registers_only_where_no_order_is_needed() {
+        for (bytes, words) in [
+            (&[0xf2, 0x0f, 0x10, 0x4e, 8][..], [1, 2]), // MOVSD XMM1,[RSI+8]
+            (&[0xf3, 0x0f, 0x10, 0x4e, 8], [1, 2]),     // MOVSS XMM1,[RSI+8]
+            (&[0xf3, 0x0f, 0x7e, 0x4e, 8], [1, 2]),     // MOVQ XMM1,[RSI+8]
+            (&[0xf2, 0x0f, 0x11, 0x4e, 8], [1, 2]),     // MOVSD [RSI+8],XMM1
+            (&[0xf3, 0x0f, 0x11, 0x4e, 8], [1, 2]),     // MOVSS [RSI+8],XMM1
+            (&[0x66, 0x0f, 0xd6, 0x4e, 8], [1, 2]),     // MOVQ [RSI+8],XMM1
+        ] {
+            for (private_memory, words) in [true, false].into_iter().zip(words) {
+                let features = Features {
+                    private_memory,
+                    rcpc: true,
+                    rcpc2: true,
+                    ..Features::default()
+                };
+                let code = [bytes, &[0x0f, 0x05]].concat();
+                let u = unit(Arch::X86, Arch::Arm, features, 0, 0, |pc| {
+                    code.get(pc as usize..)
+                })
+                .unwrap();
+                // An ordered access is on the list of those that may turn
+                // out to be misaligned.
+                assert_eq!(u.alignment.len(), usize::from(!private_memory));
+                assert_eq!(
+                    u.text.sites[1].offset - u.text.sites[0].offset,
+                    4 * words,
+                    "{bytes:x?}"
+                );
+            }
+        }
+    }
 }
