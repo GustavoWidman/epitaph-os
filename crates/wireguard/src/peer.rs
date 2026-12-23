@@ -158,6 +158,11 @@ impl<P: Outgoing> Peer<P> {
         self.staged.len()
     }
 
+    /// The packets that wait, the oldest first.
+    pub fn waiting(&mut self) -> impl Iterator<Item = &mut P> {
+        self.staged.iter_mut()
+    }
+
     /// Takes the packets that wait, to drop them.
     pub fn unstage(&mut self) -> VecDeque<P> {
         self.messages = 0;

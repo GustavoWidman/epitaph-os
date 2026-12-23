@@ -38,7 +38,7 @@ use core::{
 
 use abi::Errno;
 use buffer::Bytes;
-use net::{gso, ip, Packet, Payload};
+use net::{charge::Charge, gso, ip, Packet, Payload};
 use spin::Once;
 use wireguard::{
     allowed::Table, cookie::Checker, handshake::Identity, inner, message::Kind as Type, PublicKey,
@@ -328,13 +328,15 @@ impl Wireguard {
     }
 
     /// Sends `runs` of messages of `segment` bytes to `endpoint`, which
-    /// forgets its source if packets cannot leave from there any more.
+    /// forgets its source if packets cannot leave from there any more. They
+    /// take what `buffer` says of the send buffer that it is of.
     fn send(
         &self,
         endpoint: &mut Endpoint,
         class: u8,
         segment: usize,
         runs: impl IntoIterator<Item = Bytes>,
+        buffer: Option<Charge>,
     ) -> Result<(), Errno> {
         let socket = {
             let sockets = self.sockets.lock();
@@ -367,7 +369,7 @@ impl Wireguard {
             self.count(Count::SendError);
             return Err(Errno::ELOOP);
         }
-        socket.send(&way, segment, runs);
+        socket.send(&way, segment, runs, buffer);
         Ok(())
     }
 
@@ -380,7 +382,10 @@ impl Wireguard {
     /// Sends the answer to a message whose sender is not known.
     fn answer(&self, to: Endpoint, message: &[u8]) {
         let bytes = Bytes::copy_from(message);
-        if self.send(&mut { to }, 0, message.len(), [bytes]).is_ok() {
+        if self
+            .send(&mut { to }, 0, message.len(), [bytes], None)
+            .is_ok()
+        {
             self.count(Count::Sent(message.len()));
         }
     }

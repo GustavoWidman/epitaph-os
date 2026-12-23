@@ -1,6 +1,6 @@
 //! WireGuard tunnels between two machines: over IPv4 and IPv6, with
-//! datagrams and streams of both, in the order they were sent, and what does
-//! not get through.
+//! datagrams and streams of both, in the order they were sent, what does not
+//! get through, and what a socket may have waiting.
 
 use std::io::ErrorKind;
 use std::net::UdpSocket;
@@ -74,6 +74,47 @@ fn order(near: &End, far: &End) {
     expect(came > 100, true, &format!("{came} of {sent} came"));
 }
 
+/// Sends faster than the wire is. What waits there counts as the socket's, so
+/// it waits for room and nothing is lost, whatever the buffers in between.
+fn slowly(near: &End, far: &End) {
+    const COUNT: usize = 400;
+    let bind = |end: &End| end.machine.on(|| UdpSocket::bind("0.0.0.0:0"));
+    let (here, there) = (must(bind(near), "a socket"), must(bind(far), "a socket"));
+    let port = there.local_addr().unwrap().port();
+    must(here.connect(("10.8.0.2", port)), "connect");
+    must(
+        there.set_read_timeout(Some(Duration::from_secs(20))),
+        "a timeout",
+    );
+    near.machine.slow_down("wire", 1_000_000, 1_000_000);
+    let sender = std::thread::spawn(move || {
+        let mut data = [0; 1000];
+        for number in 0..COUNT {
+            data[..8].copy_from_slice(&number.to_ne_bytes());
+            must(here.send(&data), "send");
+        }
+    });
+    let mut data = [0; 1000];
+    for number in 0..COUNT {
+        must(there.recv(&mut data), "a datagram");
+        let came = usize::from_ne_bytes(data[..8].try_into().unwrap());
+        expect(came, number, "the next datagram");
+    }
+    sender.join().unwrap();
+}
+
+/// What waits for a key takes nothing of its socket's send buffer: it may be
+/// for ever, and the socket has others to send to.
+fn to_nobody(near: &End) {
+    near.befriend(&[6; 32], Some("10.7.0.9:5"), &["10.8.0.6/32"]);
+    let socket = must(near.machine.on(|| UdpSocket::bind("0.0.0.0:0")), "a socket");
+    must(socket.connect("10.8.0.6:9"), "connect");
+    must(socket.set_nonblocking(true), "O_NONBLOCK");
+    for _ in 0..400 {
+        must(socket.send(&[0; 1400]), "a datagram that waits for a key");
+    }
+}
+
 /// The error that a datagram to `address` brings back. Linux also has one of
 /// the interface for who sends it.
 fn refused(end: &End, address: &str) -> Option<i32> {
@@ -131,6 +172,8 @@ fn main() {
         traffic(&near, &far);
         order(&near, &far);
         what_does_not_get_through(&near, &far);
+        to_nobody(&near);
+        slowly(&near, &far);
     }
     // Packets of the tunnel that are too large for the wire are cut there.
     let (near, far) = pair(false);

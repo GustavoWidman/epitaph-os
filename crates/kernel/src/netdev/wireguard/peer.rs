@@ -26,6 +26,7 @@ use core::{
 };
 
 use net::{
+    charge::Charge,
     route::scope,
     wire::ethernet::{ethertype, Header, Mac},
     Packet,
@@ -341,11 +342,17 @@ impl Peer {
                     let mtu = self.device.mtu();
                     state.sending.push(ToSeal { ready, mtu }, bytes);
                 }
-                Next::Wait { initiate: true } => {
-                    self.ask(state, Job::Initiate);
+                Next::Wait { initiate } => {
+                    // Nobody knows for how long. Who sent them may send to
+                    // others meanwhile.
+                    let waiting = state.core.waiting();
+                    waiting.for_each(|batch| batch.let_go());
+                    if initiate {
+                        self.ask(state, Job::Initiate);
+                    }
                     break;
                 }
-                _ => break,
+                Next::Nothing => break,
             }
         }
         self.queue(state);
@@ -374,19 +381,21 @@ impl Peer {
     }
 
     /// Sends `runs` of messages of `segment` bytes to where the peer is, and
-    /// says whether they left.
+    /// says whether they left. Until then they take what `buffer` says of the
+    /// send buffer that it is of.
     fn post(
         &self,
         class: u8,
         segment: usize,
         bytes: usize,
         runs: impl IntoIterator<Item = buffer::Bytes>,
+        buffer: Option<Charge>,
     ) -> bool {
         let Some(endpoint) = self.state.lock().endpoint else {
             return false;
         };
         let mut used = endpoint;
-        let left = self.device.send(&mut used, class, segment, runs);
+        let left = self.device.send(&mut used, class, segment, runs, buffer);
         if used != endpoint {
             let mut state = self.state.lock();
             if state.endpoint == Some(endpoint) {
@@ -404,7 +413,7 @@ impl Peer {
         /// Linux gives them the class AF41, as so little has to get through.
         const CLASS: u8 = 0x88;
         let bytes = buffer::Bytes::copy_from(message);
-        if self.post(CLASS, message.len(), message.len(), [bytes]) {
+        if self.post(CLASS, message.len(), message.len(), [bytes], None) {
             self.device.count(Count::Sent(message.len()));
         }
     }
@@ -439,8 +448,9 @@ impl Peer {
             class,
             empty,
             charge,
+            buffer,
         } = sealed;
-        let left = self.post(class, segment, bytes, runs);
+        let left = self.post(class, segment, bytes, runs, buffer);
         drop(charge);
         if left {
             // The last is what is left of the bytes. Linux counts messages

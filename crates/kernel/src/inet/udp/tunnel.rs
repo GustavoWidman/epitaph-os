@@ -7,6 +7,7 @@ use core::net::{IpAddr, SocketAddr};
 
 use abi::Errno;
 use net::{
+    charge::Charge,
     gso,
     ip::{self, Datagram, Route},
     wire::udp,
@@ -192,10 +193,17 @@ impl Socket {
 
     /// Sends each of `batches`, which are datagrams of `segment` bytes in a
     /// row, the last maybe shorter: as many as fit in one packet, that is
-    /// cut as late as it can be.
-    pub fn send(&self, way: &Way, segment: usize, batches: impl IntoIterator<Item = Bytes>) {
+    /// cut as late as it can be. The last one has `charge`, which is for all.
+    pub fn send(
+        &self,
+        way: &Way,
+        segment: usize,
+        batches: impl IntoIterator<Item = Bytes>,
+        mut charge: Option<Charge>,
+    ) {
         let mut out = Queue::new(&self.socket.net);
-        for data in batches {
+        let mut batches = batches.into_iter().peekable();
+        while let Some(data) = batches.next() {
             debug_assert!(data.len().div_ceil(segment) <= gso::MOST_DATAGRAMS);
             let mut header = [0; udp::HEADER];
             udp::Header {
@@ -209,6 +217,9 @@ impl Socket {
             let data = Payload::from_bytes(data);
             let mut packet = ip::build(&way.route, ip::UDP, &header, 6, data);
             packet.gso = several.then_some(segment as u16);
+            if batches.peek().is_none() {
+                packet.charge = charge.take();
+            }
             out.send_from(packet, self.sender(way));
         }
         out.flush();
