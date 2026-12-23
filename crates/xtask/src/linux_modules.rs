@@ -33,7 +33,7 @@ const OLD_NAMES: [(&str, &str); 1] = [("aes", "aes_generic")];
 /// and log writes, and the format of quota files; and for the store boot the
 /// interfaces and overlays of containers and tunnels, and what lists sockets;
 /// and for the NixOS boots the mounts of autofs.
-const DISK: [&str; 50] = [
+const DISK: [&str; 53] = [
     "autofs4",
     "dm_mod",
     "dm_crypt",
@@ -81,6 +81,9 @@ const DISK: [&str; 50] = [
     "8021q",
     "macvlan",
     "ipvlan",
+    "ipip",
+    "ip_gre",
+    "fou",
     "tun",
     "tcp_diag",
     "udp_diag",

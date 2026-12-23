@@ -857,6 +857,8 @@ The dev shell names the store paths in `EPITAPH_STORE_X86_64` and `EPITAPH_STORE
 
 `cargo xtask bench store::bench_bridge --arch aarch64 --kernel both --rounds 7` counts frames received across a bridge during a three-second stream of 64-byte UDP messages. It times the bridge alone, ten iptables forwarding rules with `br_netfilter` enabled and ten native bridge rules, taking the median of seven boots. A comparison kernel without the bridge sysctls runs the first case alone.
 
+`store::bench_tunnels` streams TCP and sends 64-byte datagrams through an `ipip`, a `gretap` and a `gre` tunnel behind UDP, beside the `veth` pair that they go over, and adds 1,000 and 4,000 tunnels in one batch each.
+
 ### The hello boot
 
 `cargo xtask test hello --release` has nix build GNU hello from the derivation nixpkgs has for it: the stdenv unpacks the source, patches and runs `configure`, compiles, links, runs the package's own tests and installs, in some thousands of processes. `hello::build` passes when the program greets and the store path hashes to what the binary cache has for it, so every byte that the kernel moved on the way was right. It prints the time as `bench hello_build`. The boot takes two to four minutes, so it runs only when a filter names it.
