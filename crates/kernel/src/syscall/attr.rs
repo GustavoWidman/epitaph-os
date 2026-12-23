@@ -509,7 +509,7 @@ const ST_VALID: i64 = 0x20;
 
 /// What `statfs` reports for the filesystem holding `location`: its own
 /// counts, or none for one the kernel makes up, such as procfs.
-fn statfs_of(location: &Path) -> Result<Statfs> {
+pub(super) fn statfs_of(location: &Path) -> Result<Statfs> {
     let read_only = if location.read_only() { ST_RDONLY } else { 0 };
     let flags = ST_VALID | read_only | i64::from(location.mount_flags().0);
     let stats = location.filesystem().stats_at(&**location.inode())?;

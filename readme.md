@@ -53,7 +53,7 @@ behind that sit the pieces a linux program expects to find:
   program, and seccomp supervisors. nixpkgs' gdb and strace work on it unmodified.
 - **supervision**: pidfds that never name the wrong process, cgroup v2 with cpu weights and
   quotas, memory limits that kill nobody outside the group, process limits, a freezer and a kill
-  file that ends a fork bomb in one write, and inotify.
+  file that ends a fork bomb in one write, inotify and fanotify.
 - **terminals** on the firmware display with usb and ps/2 keyboards, on the serial port, on
   the virtio console of a hypervisor or as pseudo-terminals from `/dev/ptmx`, with job control.
   nixpkgs' `sshd` logs an ordinary user in over loopback, privilege separation and sandbox on.

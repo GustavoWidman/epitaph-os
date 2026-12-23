@@ -9,6 +9,7 @@ pub mod autofs;
 pub mod bench;
 pub mod corefile;
 pub mod cputime;
+pub mod fanotify;
 pub mod faults;
 pub mod filter;
 pub mod fresh_code;

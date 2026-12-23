@@ -20,7 +20,7 @@ use crate::{
     cgroup::memory,
     cmdline, epoll,
     exec::{self, Strings},
-    fs, inotify, log,
+    fanotify, fs, inotify, log,
     mm::paging::MapError,
     namespace::{Identity, Namespaces},
     percpu::CpuSet,
@@ -40,6 +40,7 @@ pub fn start_init(left: Option<Record>) {
     let (vfs, rdinit) = fs::init();
     epoll::init();
     inotify::init();
+    fanotify::init();
     let namespaces = Namespaces::initial(vfs.mounts().clone());
     if let Some(record) = left {
         if !record.processes.is_empty() {

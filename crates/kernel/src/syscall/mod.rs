@@ -11,6 +11,7 @@ mod control;
 mod cred;
 pub(crate) mod direct;
 pub(crate) mod event;
+mod fanotify;
 mod filter;
 pub(crate) mod fs;
 mod futex;
@@ -421,6 +422,8 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::inotify_init1 => event::inotify_init1(a0 as u32),
         Sysno::inotify_add_watch => event::inotify_add_watch(fd(a0), a1, a2 as u32),
         Sysno::inotify_rm_watch => event::inotify_rm_watch(fd(a0), a1 as i32),
+        Sysno::fanotify_init => fanotify::fanotify_init(personality, a0 as u32, a1 as u32),
+        Sysno::fanotify_mark => fanotify::fanotify_mark(fd(a0), a1 as u32, a2, fd(a3), a4),
         Sysno::signalfd4 => event::signalfd4(fd(a0), a1, a2, a3 as u32),
         Sysno::socket => net::socket(a0 as u32, a1 as u32, a2 as u32),
         Sysno::socketpair => net::socketpair(a0 as u32, a1 as u32, a2 as u32, a3),
