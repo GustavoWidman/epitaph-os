@@ -67,7 +67,7 @@ use unit::systemctl::{self, Call, Reply, Usage};
 use unit::turns::Turns;
 use unit::value::{format_size, format_span, Exit, Usec, MSEC, SEC, SIGKILL};
 use unit::virtualization::is_container;
-use unit::watchdog::Watchdog;
+use unit::watchdog::{self, Ping, Watchdog};
 use unit::words::Environment;
 
 use self::cgroups::{Cgroups, Headroom};
@@ -349,7 +349,14 @@ fn initrd_began() -> Clock {
 /// Has the kernel reset the machine in `seconds`, unless it hears of this
 /// again before.
 fn set_watchdog(seconds: u32) -> io::Result<()> {
-    fs::write("/proc/sys/kernel/epitaph_watchdog", seconds.to_string())
+    fs::write(watchdog::FILE, seconds.to_string())
+}
+
+/// The seconds the kernel has left, which right after it was told are all
+/// that it waits.
+fn watchdog_left() -> Option<u64> {
+    let text = fs::read_to_string(watchdog::FILE).ok()?;
+    text.trim().parse().ok().filter(|&seconds| seconds > 0)
 }
 
 /// What the defaults of units depend on.
@@ -762,13 +769,21 @@ impl Init {
         if self.trial_check.is_some() {
             return;
         }
-        let now = sys::clock().monotonic;
-        let Some(seconds) = self.watchdog.as_mut().and_then(|w| w.renew(now)) else {
+        let now = sys::clock();
+        let watchdog = self.watchdog.as_mut();
+        let Some(seconds) = watchdog.and_then(|w| w.renew(now.monotonic)) else {
             return;
         };
-        if let Err(error) = set_watchdog(seconds) {
-            self.say(None, 4, format!("the kernel takes no watchdog: {error}"));
-            self.watchdog = None;
+        match set_watchdog(seconds) {
+            Ok(()) => {
+                let ping = watchdog_left().map(|seconds| Ping { seconds, at: now });
+                self.manager.set_watchdog(ping);
+            }
+            Err(error) => {
+                self.say(None, 4, format!("the kernel takes no watchdog: {error}"));
+                self.watchdog = None;
+                self.manager.set_watchdog(None);
+            }
         }
     }
 

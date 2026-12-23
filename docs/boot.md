@@ -34,6 +34,8 @@ Once a number of seconds is written to `/proc/sys/kernel/epitaph_watchdog`, the 
 
 With `epitaph.watchdog=SECONDS` on the command line [PID 1](architecture.md#the-service-manager) writes that number five times as often as it has to, from its main loop, so a hang of the kernel or of PID 1 ends in a reset, but for [one of every CPU](installed.md#a-confirmed-boot-that-ends-badly) in which none looks at the time any more. On a boot on trial it begins once the boot is confirmed. While units stop it goes on. After that, twice the seconds are left for the end of the last processes, the sync and the unmounts, and nothing renews them, so a disk that no longer answers does not keep the machine from its restart.
 
+The manager's properties say of this watchdog what systemd's say of one of a device. While PID 1 renews it, `WatchdogDevice` is `/proc/sys/kernel/epitaph_watchdog`, `RuntimeWatchdogUSec` is the time the kernel waits, and `WatchdogLastPingTimestamp` and `WatchdogLastPingTimestampMonotonic` are when it was last told. Otherwise they are those of systemd without a watchdog: an empty device, a time of 0 and no last ping. `RuntimeWatchdogSec=` in `system.conf` has no effect, and neither is there any for a hardware watchdog.
+
 The clock of a virtual machine that was paused, migrated or resumed from a snapshot may jump past the deadline before PID 1 gets to run. The first look at the time that finds the deadline over therefore grants 30 seconds more, and only one after those resets the machine.
 
 ## Root filesystem and PID 1

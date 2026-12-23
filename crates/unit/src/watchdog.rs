@@ -1,7 +1,20 @@
 //! How the service manager says that it still runs to a kernel that resets the
 //! machine once it hears nothing more.
 
+use crate::manager::Clock;
 use crate::value::{Usec, SEC};
+
+/// Where the kernel takes the seconds it is to wait, and says how many are
+/// left.
+pub const FILE: &str = "/proc/sys/kernel/epitaph_watchdog";
+
+/// The last time the kernel was told to wait.
+#[derive(Clone, Copy, Debug)]
+pub struct Ping {
+    /// How long it waits from then on.
+    pub seconds: u64,
+    pub at: Clock,
+}
 
 /// How often it says so before the time is up, as one turn of its loop may
 /// take a while.

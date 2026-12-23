@@ -1,0 +1,26 @@
+# What the manager says of the kernel's watchdog that it renews.
+boot nixos-login
+kernel epitaph
+options epitaph.watchdog=60
+timeout 45
+expect nixos login:
+send root
+expect Password:
+send epitaph
+expect root@nixos:~\]#
+send get() { busctl get-property org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager "$1" | cut -d' ' -f2; }
+expect root@nixos:~\]#
+# A new line first: bash puts a carriage return before what a command prints.
+send printf '\\n'; get WatchdogDevice; get RuntimeWatchdogUSec
+expect ^"/proc/sys/kernel/epitaph_watchdog"\r?\n60000000
+expect root@nixos:~\]#
+send printf '\\n'; systemctl show -p RuntimeWatchdogUSec
+expect ^RuntimeWatchdogUSec=1min
+expect root@nixos:~\]#
+# The kernel is told every 12 seconds.
+send a=$(get WatchdogLastPingTimestampMonotonic); sleep 13; b=$(get WatchdogLastPingTimestampMonotonic); up=$(cut -d. -f1 /proc/uptime); wall=$(get WatchdogLastPingTimestamp); echo "$a $b $up $wall"
+expect root@nixos:~\]#
+send printf '\\n'; [ "$b" -gt "$a" ] && [ $((up - b / 1000000)) -lt 30 ] && [ $(($(date +%s) - wall / 1000000)) -lt 30 ] && echo renewed-"in time"
+expect ^renewed-in time
+expect root@nixos:~\]#
+send poweroff
