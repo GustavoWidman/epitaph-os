@@ -5,12 +5,15 @@ epitaph::native!();
 
 fn main() {
     installed(|| {
+        // Only the native programs: the translator must not miss a store.
+        let emulated = cases::emulated().then_some("emulated");
         for arch in [NATIVE, FOREIGN] {
-            run(&format!("/bin/alias-{arch}"), &[]);
+            let told = emulated.filter(|_| arch == NATIVE);
+            run(&format!("/bin/alias-{arch}"), told.as_slice());
             run(&format!("/bin/trampoline-{arch}"), &[]);
             run(&format!("/bin/stack-{arch}"), &["protect"]);
         }
-        run(&format!("/bin/code-{NATIVE}"), &[]);
+        run(&format!("/bin/code-{NATIVE}"), emulated.as_slice());
         let output = Command::new(format!("/bin/code-{FOREIGN}"))
             .env("EPITAPH_TRANSLATE_LOG", "1")
             .output()

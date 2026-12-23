@@ -864,6 +864,8 @@ The dev shell names the store paths in `EPITAPH_DEBUG_X86_64` and `EPITAPH_DEBUG
 
 QEMU hangs when an emulated CPU runs into a data watchpoint, whichever kernel the guest runs. xtask adds the word `emulated` to the kernel command line of every emulated machine, and `cases::trace::watchpoints_hang` and `debug::gdb` read it in `/proc/cmdline` and leave those parts out.
 
+QEMU also misses a store to code that another emulated CPU is just translating, which then runs the old instructions until the next store to the page. `user::translator_code` gives its native programs the word `emulated` there, and those repeat the store that ends the loop of another thread.
+
 ### A firmware test
 
 A shell script `userspace/tests/firmware/<name>.sh` is the test `firmware::<name>`, a Python program that takes `userspace/tests/firmware/lib/lib.py` from `/libexec/firmware`. That mounts efivarfs and has helpers to read, write and remove a variable. Each machine has a copy of OVMF's or AAVMF's variable store, most of which xtask fills beforehand, as the firmware writes only some KiB in a second under a hypervisor. QEMU gives Linux's `-kernel` to the firmware there, which starts it as it does any other.

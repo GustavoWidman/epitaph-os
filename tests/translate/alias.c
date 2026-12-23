@@ -85,14 +85,16 @@ static __attribute__((noinline)) uint sum(function run) {
     return total;
 }
 
-// Another thread waits in a loop until its jump becomes a NOP.
+// Another thread waits in a loop until its jump becomes a NOP. Emulated CPUs
+// may need more than one store for that, as patched_loop in code.c says.
 static uint waiting;
 static void *spin(void *text) {
     __atomic_store_n(&waiting,1,__ATOMIC_RELEASE);
     ((function)text)();
+    __atomic_store_n(&waiting,2,__ATOMIC_RELEASE);
     return 0;
 }
-static int loop(uint *data,uint *text) {
+static int loop(uint *data,uint *text,int emulated) {
 #ifdef __x86_64__
     data[8]=0x9090feeb; // JMP to itself
     data[9]=0xc3;
@@ -110,10 +112,17 @@ static int loop(uint *data,uint *text) {
     usleep(20000);
     __atomic_store_n(data+8,nop,__ATOMIC_RELEASE);
     publish(data+8,text+8);
+    while (emulated && __atomic_load_n(&waiting,__ATOMIC_ACQUIRE)!=2) {
+        usleep(1000);
+        __atomic_store_n(data+8,nop,__ATOMIC_RELEASE);
+        publish(data+8,text+8);
+    }
     return !pthread_join(thread,&result);
 }
 
-int main(void) {
+// Any argument says that the CPUs are emulated.
+int main(int count,char **arguments) {
+    (void)arguments;
     int file=syscall(MEMFD_CREATE,"code",0);
     if (file<0 || ftruncate(file,PAGE)) return 1;
     uint *data=mmap(0,PAGE,RW,SHARED,file,0);
@@ -129,7 +138,7 @@ int main(void) {
         publish(data+1,text+1);
         if (sum((function)text)!=i*CALLS) return 6;
     }
-    if (!loop(data,text)) return 7;
+    if (!loop(data,text,count>1)) return 7;
 
     // The kind of a mapping survives new permissions and a move.
     if (mprotect(text,PAGE,R) || mprotect(text,PAGE,RX) || !store(data,text,32)) return 8;

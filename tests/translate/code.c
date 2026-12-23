@@ -245,13 +245,17 @@ static int last_page(void) {
     return 0;
 }
 
-// Another thread waits in a loop until its jump becomes a NOP.
+// Another thread waits in a loop until its jump becomes a NOP. One store has
+// to do on a real CPU. QEMU misses it if it comes while an emulated CPU
+// translates the loop, which then runs the jump until the next store to the
+// page, whatever is done to the caches. So there the store is repeated.
 static void *spin(void *loop) {
     __atomic_store_n(&reading,1,__ATOMIC_RELEASE);
     ((function)loop)();
+    __atomic_store_n(&reading,2,__ATOMIC_RELEASE);
     return 0;
 }
-static int patched_loop(void) {
+static int patched_loop(int emulated) {
 #ifdef __x86_64__
     enum { JUMP=0x9090feeb, NOP=0x90909066, RETURN=0xc3 };
 #else
@@ -269,6 +273,11 @@ static int patched_loop(void) {
     usleep(20000);
     __atomic_store_n(p,NOP,__ATOMIC_RELEASE);
     publish(p);
+    while (emulated && __atomic_load_n(&reading,__ATOMIC_ACQUIRE)!=2) {
+        usleep(1000);
+        __atomic_store_n(p,NOP,__ATOMIC_RELEASE);
+        publish(p);
+    }
     void *result;
     if (pthread_join(thread,&result)) return 82;
     return munmap(p,PAGE)!=0;
@@ -332,7 +341,9 @@ static int during_enter(function run) {
     return close(ring);
 }
 
-int main(void){
+// Any argument says that the CPUs are emulated.
+int main(int count,char **arguments){
+    (void)arguments;
     code=mmap(0,PAGE,RWX,PRIVATE_ANON,-1,0);
     if (code==(void *)-1) return 1;
     function run=(function)code;
@@ -391,7 +402,7 @@ int main(void){
     if (own) return own;
     int last=last_page();
     if (last) return last;
-    int left=patched_loop();
+    int left=patched_loop(count>1);
     if (left) return left;
     int entered=during_enter(run);
     if (entered) return entered;
