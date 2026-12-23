@@ -94,8 +94,11 @@ pub struct Setting {
     pub name: &'static str,
     /// What it is until somebody sets it.
     pub initial: u64,
-    /// The least and the most it may be; a setting that only a bridge with
-    /// the multicast protocols would use is kept for who reads it.
+    /// The least and the most it may be. The settings of multicast are kept
+    /// for who reads them: groups go to every port. So are those of counters
+    /// that nothing here reads, and of a chain of arptables that nothing
+    /// fills. [`Layout::set`] and [`Layout::set_port`] refuse what a
+    /// network would miss.
     pub range: (u64, u64),
 }
 
@@ -309,6 +312,8 @@ pub struct Layout {
     /// How long a station that nobody hears counts while the spanning tree
     /// changes.
     hurried: Option<Duration>,
+    /// The most stations that are learned, if there is a limit.
+    most_learned: Option<usize>,
 }
 
 impl Layout {
@@ -322,6 +327,7 @@ impl Layout {
             mac: None,
             mtu: ETHERNET_MTU,
             hurried: None,
+            most_learned: None,
         }
     }
 
@@ -366,6 +372,14 @@ impl Layout {
                 self.switch.vlan_protocol = protocol;
             }
             ifla_br::VLAN_DEFAULT_PVID => self.move_pvid(value as u16),
+            // Pauses, and what a bridge between bonds or ports with a login
+            // must not pass.
+            ifla_br::GROUP_FWD_MASK if value & 7 != 0 => return Err(Errno::EINVAL),
+            // Switches that listen for the queries would miss them.
+            ifla_br::MCAST_QUERIER if value != 0 => return Err(Errno::EOPNOTSUPP),
+            ifla_br::FDB_MAX_LEARNED => {
+                self.most_learned = Some(value as usize).filter(|&most| most != 0);
+            }
             _ => {}
         }
         self.values[at] = value;
@@ -402,6 +416,19 @@ impl Layout {
         let (least, most) = PORT_SETTINGS[found].range;
         if !(least..=most).contains(&value) {
             return Err(Errno::ERANGE);
+        }
+        match kind {
+            ifla_brport::GROUP_FWD_MASK if value & 2 != 0 => return Err(Errno::EINVAL),
+            // The bridge does not answer for others, and has no tunnels.
+            ifla_brport::PROXYARP
+            | ifla_brport::PROXYARP_WIFI
+            | ifla_brport::NEIGH_SUPPRESS
+            | ifla_brport::VLAN_TUNNEL
+                if value != 0 =>
+            {
+                return Err(Errno::EOPNOTSUPP);
+            }
+            _ => {}
         }
         let member = &mut self.members[at];
         member.values[found] = value;
@@ -471,6 +498,8 @@ pub struct Bridge {
     pub chosen_mac: AtomicBool,
     pub chosen_mtu: AtomicBool,
     stations: [IrqSpinLock<Stations>; SHARDS],
+    /// How many of them were learned.
+    known: AtomicUsize,
     /// Somebody looks at every frame on the bridge.
     promiscuous: AtomicBool,
     /// How many stations were learned since the last sweep found none, and
@@ -706,13 +735,14 @@ impl Bridge {
         }
         let now = inet::now();
         for (mac, port) in wanted {
-            let mut shard = self.shard(mac).lock();
-            let known = shard.get(mac, 0);
-            if mac.is_unicast() && known.is_none_or(|known| known.origin != Origin::Local) {
-                let mut station = Station::new(port, Origin::Local, now);
-                station.automatic = true;
-                shard.put(mac, 0, station);
-            }
+            self.edit(self.shard(mac), |shard| {
+                let known = shard.get(mac, 0);
+                if mac.is_unicast() && known.is_none_or(|known| known.origin != Origin::Local) {
+                    let mut station = Station::new(port, Origin::Local, now);
+                    station.automatic = true;
+                    shard.put(mac, 0, station);
+                }
+            });
         }
     }
 
@@ -729,17 +759,35 @@ impl Bridge {
         own.filter(|station| station.origin == Origin::Local)
     }
 
+    /// Changes the stations of a shard, and counts those that were learned.
+    fn edit<R>(&self, shard: &IrqSpinLock<Stations>, change: impl FnOnce(&mut Stations) -> R) -> R {
+        let mut shard = shard.lock();
+        let before = shard.learned();
+        let result = change(&mut shard);
+        let after = shard.learned();
+        if after > before {
+            self.known.fetch_add(after - before, Ordering::Relaxed);
+        } else if after < before {
+            self.known.fetch_sub(before - after, Ordering::Relaxed);
+        }
+        result
+    }
+
     /// Notes that `mac` is behind port `number`.
-    fn hear(&self, mac: Mac, vid: u16, number: u16, now: net::Instant) {
-        let heard = {
-            let mut shard = self.shard(mac).lock();
+    fn hear(&self, layout: &Layout, mac: Mac, vid: u16, number: u16, now: net::Instant) {
+        let full = |most| self.known.load(Ordering::Relaxed) >= most;
+        let most = match layout.most_learned.is_some_and(full) {
+            true => 0,
+            false => MOST_IN_SHARD,
+        };
+        let heard = self.edit(self.shard(mac), |shard| {
             // This machine's addresses are in no VLAN in particular.
             let own = vid != 0 && shard.get(mac, 0).is_some_and(|s| s.origin == Origin::Local);
-            if own {
-                return;
+            match own {
+                true => Heard::Known,
+                false => shard.hear(mac, vid, number, now, most),
             }
-            shard.hear(mac, vid, number, now, MOST_IN_SHARD)
-        };
+        });
         if heard == Heard::New {
             self.learned.fetch_add(1, Ordering::Relaxed);
             self.arm();
@@ -758,7 +806,7 @@ impl Bridge {
         let port = &layout.switch.ports[from];
         let drop = || layout.members[from].port.count(Count::ReceiveDropped);
         let header = frame.header;
-        if header.dst.0[..5] == RESERVED && !passes(&layout, header.dst.0[5]) {
+        if header.dst.0[..5] == RESERVED && !passes(&layout, from, header.dst.0[5]) {
             // A port that is blocked listens to the tree all the same.
             if header.dst == GROUP_ADDRESS && header.src.is_unicast() {
                 self.hear_tree(number, &frame);
@@ -783,7 +831,7 @@ impl Bridge {
                 return drop();
             }
         } else if port.flags.has(Flags::LEARNING) {
-            self.hear(header.src, vid, number, now);
+            self.hear(&layout, header.src, vid, number, now);
         }
         if port.state != State::Forwarding {
             return drop();
@@ -917,11 +965,7 @@ impl Bridge {
     }
 
     pub fn count_learned(&self) -> usize {
-        let learned = |(.., s): &(Mac, u16, Station)| s.origin == Origin::Learned;
-        let shards = self.stations.iter();
-        shards
-            .map(|shard| shard.lock().iter().filter(learned).count())
-            .sum()
+        self.known.load(Ordering::Relaxed)
     }
 
     pub fn station(&self, mac: Mac, vid: u16) -> Option<Station> {
@@ -938,15 +982,18 @@ impl Bridge {
         station: Station,
         (create, exclusive): (bool, bool),
     ) -> Result<(), Errno> {
-        {
-            let mut shard = self.shard(mac).lock();
+        let put = self.edit(self.shard(mac), |shard| {
             match shard.get(mac, vid) {
                 None if !create => return Err(Errno::ENOENT),
                 None if shard.len() >= 2 * MOST_IN_SHARD => return Err(Errno::ENOSPC),
                 Some(_) if exclusive => return Err(Errno::EEXIST),
-                Some(held) if held.automatic => return Ok(()),
+                Some(held) if held.automatic => return Ok(false),
                 _ => shard.put(mac, vid, station),
             }
+            Ok(true)
+        })?;
+        if !put {
+            return Ok(());
         }
         self.learned.fetch_add(1, Ordering::Relaxed);
         self.arm();
@@ -958,9 +1005,9 @@ impl Bridge {
     pub fn sweep(&self, mut gone: impl FnMut(Mac, u16, &Station) -> bool) -> usize {
         let mut count = 0;
         for shard in &self.stations {
-            let swept = shard
-                .lock()
-                .sweep(|mac, vid, station| !station.automatic && gone(mac, vid, station));
+            let swept = self.edit(shard, |shard| {
+                shard.sweep(|mac, vid, station| !station.automatic && gone(mac, vid, station))
+            });
             count += swept.len();
             for (mac, vid, station) in swept {
                 self.tell(mac, vid, &station, false);
@@ -992,17 +1039,19 @@ impl Bridge {
             timer::cancel(key);
         }
         for shard in &self.stations {
-            shard.lock().sweep(|_, _, _| true);
+            self.edit(shard, |shard| shard.sweep(|_, _, _| true));
         }
     }
 }
 
-/// Whether frames to the reserved address that ends in `last` are forwarded.
-fn passes(layout: &Layout, last: u8) -> bool {
+/// Whether frames to the reserved address that ends in `last` are forwarded
+/// when they come by the port at `from`.
+fn passes(layout: &Layout, from: usize, last: u8) -> bool {
+    let own = layout.members[from].get(ifla_brport::GROUP_FWD_MASK);
     match last {
-        0 => layout.get(ifla_br::STP_STATE) == 0,
+        0 => layout.get(ifla_br::STP_STATE) == 0 || own & 1 != 0,
         1 => false,
-        2..=15 => layout.get(ifla_br::GROUP_FWD_MASK) & 1 << last != 0,
+        2..=15 => (layout.get(ifla_br::GROUP_FWD_MASK) | own) & 1 << last != 0,
         _ => true,
     }
 }
@@ -1096,6 +1145,7 @@ pub fn port(chosen: bool) -> Arc<Port> {
         chosen_mtu: AtomicBool::new(false),
         stations: core::array::from_fn(|_| IrqSpinLock::default()),
         promiscuous: AtomicBool::new(false),
+        known: AtomicUsize::new(0),
         learned: AtomicUsize::new(0),
         sweeping: IrqSpinLock::new(None),
     });

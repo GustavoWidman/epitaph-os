@@ -12,6 +12,7 @@ use core::{
 use abi::Errno;
 use net::{
     bytes::Checksum,
+    netlink::ifla_br,
     route::{protocol, table, Flow, Insert, Kind as RouteKind, Prefix, Route, Selector},
     vnet,
     wire::{
@@ -28,8 +29,8 @@ use crate::{
     mm,
     namespace::{skip_inodes, Net, NetNs},
     netdev::{
-        self, config, ethernet as link, flags, links, neighbor, Address, Device, Frame, Interface,
-        Offloads, ETHERNET_MTU,
+        self, above::bridge_of, bridge, config, ethernet as link, flags, links, neighbor, Address,
+        Device, Frame, Interface, Offloads, ETHERNET_MTU,
     },
     percpu::{self, CpuSet},
     process::work,
@@ -56,6 +57,7 @@ pub(super) const TESTS: &[Test] = &[
     ("card_in_a_namespace", card_in_a_namespace),
     ("card_address", card_address),
     ("slow_card_address", slow_card_address),
+    ("bridge_refusals", bridge_refusals),
     ("last_hold_in_interrupt", last_hold_in_interrupt),
     ("last_snapshot_in_interrupt", last_snapshot_in_interrupt),
     ("numbers_do_not_repeat", numbers_do_not_repeat),
@@ -716,6 +718,27 @@ fn comes_soon(mut done: impl FnMut() -> bool) -> bool {
         sched::sleep(Duration::from_millis(1));
     }
     true
+}
+
+/// A bridge refuses what it would not do and a network would miss. Linux does
+/// it.
+fn bridge_refusals() -> TestResult {
+    let port = bridge::port(false);
+    let bridge = bridge_of(&port).ok_or("it is no bridge")?;
+    let set = |kind, value| bridge.change(|layout| layout.set(kind, value));
+    let refused = Err(Errno::EOPNOTSUPP);
+    check(
+        set(ifla_br::MCAST_QUERIER, 1) == refused,
+        "it would ask who listens to a group",
+    )?;
+    check(
+        set(ifla_br::MCAST_QUERIER, 0).is_ok(),
+        "it cannot be told not to ask",
+    )?;
+    check(
+        set(ifla_br::MCAST_SNOOPING, 0).is_ok(),
+        "it cannot be told not to listen",
+    )
 }
 
 /// A marker behind the work the test left on the FIFO.
