@@ -9,7 +9,10 @@ use crate::{
     conf::{Values6, V6},
     Instant,
 };
-use core::{net::Ipv6Addr, time::Duration};
+use core::{
+    net::{Ipv4Addr, Ipv6Addr},
+    time::Duration,
+};
 
 use crate::wire::{ethernet::Mac, ndp};
 
@@ -20,10 +23,33 @@ pub fn interface_id(mac: Mac) -> [u8; 8] {
     [a ^ 0x02, b, c, 0xff, 0xfe, d, e, f]
 }
 
+/// The identifier of an interface that has the IPv4 address `address` for one
+/// of a link, as RFC 5214 forms it: it says whether that one is unique in the
+/// world.
+pub fn interface_id_of_v4(address: Ipv4Addr) -> [u8; 8] {
+    let [a, b, c, d] = address.octets();
+    let shared = matches!(
+        (a, b, c),
+        (0 | 10 | 127 | 224..=239, _, _)
+            | (169, 254, _)
+            | (172, 16..=31, _)
+            | (192, 168, _)
+            | (192, 0, 2)
+            | (192, 88, 99)
+            | (198, 18..=19, _)
+    ) || address.is_broadcast();
+    [if shared { 0 } else { 2 }, 0, 0x5e, 0xfe, a, b, c, d]
+}
+
 /// The address `mac` forms in the /64 that `prefix` starts.
 pub fn address(prefix: Ipv6Addr, mac: Mac) -> Ipv6Addr {
+    address_of(prefix, interface_id(mac))
+}
+
+/// The address of the interface `id` in the /64 that `prefix` starts.
+pub fn address_of(prefix: Ipv6Addr, id: [u8; 8]) -> Ipv6Addr {
     let mut octets = prefix.octets();
-    octets[8..].copy_from_slice(&interface_id(mac));
+    octets[8..].copy_from_slice(&id);
     Ipv6Addr::from(octets)
 }
 
@@ -170,6 +196,16 @@ mod privacy_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_ipv4_address_names_an_interface() {
+        let id = |text: &str| super::interface_id_of_v4(text.parse().unwrap());
+        assert_eq!(id("8.8.4.4"), [2, 0, 0x5e, 0xfe, 8, 8, 4, 4]);
+        for shared in ["10.0.1.1", "172.31.0.1", "192.168.0.1", "169.254.0.1"] {
+            assert_eq!(id(shared)[..4], [0, 0, 0x5e, 0xfe], "{shared}");
+        }
+        assert_eq!(id("172.32.0.1")[0], 2);
+    }
+
     use super::*;
 
     const QEMU: Mac = Mac([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);

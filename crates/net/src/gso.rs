@@ -250,6 +250,7 @@ fn cut(packet: &Packet, mss: usize, each: usize) -> Result<Vec<Packet>> {
         segment.gso = (length > mss).then_some(mss as u16);
         segment.same_id = packet.same_id;
         segment.tx_queue = packet.tx_queue;
+        segment.nested = packet.nested;
         segment.transmit = packet.transmit;
         segments.push(segment);
     }

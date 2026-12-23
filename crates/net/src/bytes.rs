@@ -310,6 +310,8 @@ pub struct Packet {
     pub same_id: bool,
     /// A transmit queue selected by the firewall, if the device has it.
     pub tx_queue: Option<u16>,
+    /// How many tunnels it entered since this machine made or received it.
+    pub nested: u8,
     pub transmit: Transmit,
     /// What it takes of the send buffer of its socket, while it waits for
     /// something that goes on without that socket and in bounded time.
@@ -331,6 +333,7 @@ impl Clone for Packet {
             gso: self.gso,
             same_id: self.same_id,
             tx_queue: self.tx_queue,
+            nested: self.nested,
             transmit: self.transmit,
             charge: None,
         }
@@ -348,6 +351,7 @@ impl Packet {
             gso: None,
             same_id: false,
             tx_queue: None,
+            nested: 0,
             transmit: Transmit::default(),
             charge: None,
         };
@@ -371,6 +375,7 @@ impl Packet {
             gso: None,
             same_id: false,
             tx_queue: None,
+            nested: 0,
             transmit: Transmit::default(),
             charge: None,
         }

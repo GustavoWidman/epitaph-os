@@ -114,6 +114,7 @@ fn fragment_v6(packet: &Packet, mtu: usize, id: u32) -> Result<Vec<Packet>, Malf
             Packet::new(&head[..headers + upper], payload, Checksum::Unchecked)
         };
         part.tx_queue = packet.tx_queue;
+        part.nested = packet.nested;
         part.transmit = packet.transmit;
         fragments.push(part);
     }
@@ -166,6 +167,7 @@ fn fragment_v4(packet: &Packet, mtu: usize, id: u16) -> Result<Vec<Packet>, Malf
         };
         let mut part = Packet::new(head, payload, Checksum::Unchecked);
         part.tx_queue = packet.tx_queue;
+        part.nested = packet.nested;
         part.transmit = packet.transmit;
         fragments.push(part);
         offset += take;

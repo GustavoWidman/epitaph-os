@@ -10,7 +10,8 @@
 //! checksums for a device, the header virtio and TUN devices say so in, the
 //! settings of interfaces, and the netlink messages that configure them.
 //! A bridge forwards frames between such cards by where it heard each
-//! station, and by VLAN, and agrees with others on a tree without loops.
+//! station, and by VLAN, and agrees with others on a tree without loops. A
+//! tunnel wraps packets in others.
 //!
 //! A packet on its way out may hold a part of its socket's send buffer, which
 //! it gives back when it is dropped, wherever that is.
@@ -56,6 +57,7 @@ pub mod spanning_tree;
 pub mod tcp;
 pub mod time;
 pub mod tun;
+pub mod tunnel;
 pub mod vnet;
 pub mod wire;
 

@@ -7,7 +7,7 @@ use core::{
 };
 
 use crate::{
-    bytes::{Checksum, Packet, Payload, View, HEAD},
+    bytes::{Bytes, Checksum, Packet, Payload, View, HEAD},
     checksum::Sum,
     gso,
     route::Flow,
@@ -78,6 +78,50 @@ pub fn parse(packet: Packet) -> Result<Datagram> {
         }
         _ => Err(Malformed::BadField),
     }
+}
+
+/// Reads a datagram of which `bytes` are the front, as an error quotes it:
+/// its header checksum is as the routers on the way left it. `None` if its
+/// headers are not all there.
+pub fn quoted(bytes: &[u8]) -> Option<Datagram> {
+    let packet = || Packet::from_wire(Bytes::from_vec(bytes.to_vec()));
+    let mut datagram = match bytes.first()? >> 4 {
+        4 => {
+            let header = ipv4::Header::parse_unchecked(bytes, usize::MAX).ok()?;
+            Datagram {
+                src: IpAddr::V4(header.src),
+                dst: IpAddr::V4(header.dst),
+                protocol: header.protocol,
+                ttl: header.ttl,
+                tos: header.tos,
+                upper: header.header_len,
+                end: header.total_len,
+                fragment: header.is_fragment(),
+                longest: 0,
+                dont_fragment: header.dont_fragment,
+                packet: packet(),
+            }
+        }
+        6 => {
+            let header = ipv6::Header::parse(bytes, usize::MAX).ok()?;
+            Datagram {
+                src: IpAddr::V6(header.src),
+                dst: IpAddr::V6(header.dst),
+                protocol: header.protocol,
+                ttl: header.hop_limit,
+                tos: header.traffic_class,
+                upper: header.upper_offset,
+                end: ipv6::HEADER + header.payload_len,
+                fragment: header.fragmented,
+                longest: 0,
+                dont_fragment: true,
+                packet: packet(),
+            }
+        }
+        _ => return None,
+    };
+    datagram.end = datagram.end.min(bytes.len());
+    (datagram.upper <= datagram.end).then_some(datagram)
 }
 
 /// The part of the type of service that chooses a route: the rest marks
@@ -212,6 +256,18 @@ impl Datagram {
         // A zero checksum over IPv4 means none was computed.
         if header.checksum != 0 || self.dst.is_ipv6() {
             self.check(true)?;
+        }
+        let mut data = self.data_from(udp::HEADER);
+        data.truncate(header.length - udp::HEADER);
+        Ok((header, data))
+    }
+
+    /// The same for a datagram of IPv6 without a checksum, which only the end
+    /// of a tunnel may take: RFC 6935.
+    pub fn udp_unsummed(&self) -> Result<(udp::Header, Payload)> {
+        let header = udp::Header::parse(self.upper_front(), self.upper_len())?;
+        if header.checksum != 0 {
+            return Err(Malformed::Checksum);
         }
         let mut data = self.data_from(udp::HEADER);
         data.truncate(header.length - udp::HEADER);
@@ -482,6 +538,24 @@ mod tests {
         let wire = packet.to_wire();
         assert_eq!(&wire[26..28], &[0, 0]);
         let (_, data) = datagram(packet).udp().unwrap();
+        assert_eq!(data.to_vec(), b"data");
+    }
+
+    #[test]
+    fn a_tunnel_may_take_udp_of_ipv6_without_a_checksum() {
+        let route = Route {
+            src: IpAddr::V6(Ipv6Addr::LOCALHOST),
+            dst: IpAddr::V6(Ipv6Addr::LOCALHOST),
+            ..route(false)
+        };
+        let mut wire = udp_packet(&route, b"data").to_wire();
+        let at = ipv6::HEADER + 6;
+        let read = |wire: &[u8]| datagram(Packet::from_wire(Bytes::copy_from(wire)));
+        assert_eq!(read(&wire).udp_unsummed().err(), Some(Malformed::Checksum));
+        wire[at..at + 2].fill(0);
+        assert_eq!(read(&wire).udp().err(), Some(Malformed::Checksum));
+        let (header, data) = read(&wire).udp_unsummed().unwrap();
+        assert_eq!(header.dst_port, 2000);
         assert_eq!(data.to_vec(), b"data");
     }
 

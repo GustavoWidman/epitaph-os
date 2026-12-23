@@ -36,12 +36,19 @@ pub(crate) fn be32(bytes: &[u8], at: usize) -> u32 {
 pub mod protocol {
     pub const HOP_BY_HOP: u8 = 0;
     pub const ICMP: u8 = 1;
+    /// An IPv4 packet in another packet.
+    pub const IPIP: u8 = 4;
     pub const TCP: u8 = 6;
     pub const UDP: u8 = 17;
+    /// An IPv6 packet in another packet.
+    pub const IPV6: u8 = 41;
     pub const ROUTING: u8 = 43;
     pub const FRAGMENT: u8 = 44;
+    pub const GRE: u8 = 47;
     pub const AUTH: u8 = 51;
     pub const ICMPV6: u8 = 58;
     pub const NO_NEXT: u8 = 59;
     pub const DEST_OPTIONS: u8 = 60;
+    /// MPLS in IP, RFC 4023.
+    pub const MPLS: u8 = 137;
 }
