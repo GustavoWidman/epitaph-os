@@ -11,8 +11,20 @@ extern long write(int, const void *, word);
 
 enum { SHARED_ANONYMOUS = 0x21, READ_WRITE = 3, SAMPLES = 21 };
 
-extern int unlink(const char *);
 extern char **environ;
+extern int unlinkat(int, const char *, int), dirfd(void *), closedir(void *);
+extern void *opendir(const char *);
+struct entry { word inode; long offset; unsigned short length; unsigned char type; char name[256]; };
+extern struct entry *readdir(void *);
+
+// Forgets the translations of the processes before.
+static void forget(const char *path) {
+    void *directory = opendir(path);
+    if (!directory) return;
+    for (struct entry *e; (e = readdir(directory));)
+        unlinkat(dirfd(directory), e->name, 0);
+    closedir(directory);
+}
 extern int clock_gettime(int, word *);
 extern int usleep(unsigned);
 #ifdef __x86_64__
@@ -42,12 +54,11 @@ int main(int argc, char **argv) {
     if (start == (void *)-1) return 1;
     int entry = argv[1][0]!='t', native=argv[1][0]=='n';
     int cold = argv[2][0]=='c', warm=argv[2][0]=='w';
+    const char *saved = "/tmp/saved";
     word samples[SAMPLES], frequency;
 #ifdef __aarch64__
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
-    const char *cache="/tmp/saved/units-arm";
 #else
-    const char *cache="/tmp/saved/units-x86";
     frequency=1000000000UL;
     if (native) {
         word before=monotonic(), ticks=counter(1);
@@ -56,9 +67,9 @@ int main(int argc, char **argv) {
         frequency=ticks*1000000000UL/(monotonic()-before);
     }
 #endif
-    unlink(cache);
+    forget(saved);
     for (int n = -warm; n < SAMPLES; n++) {
-        if (cold) unlink(cache);
+        if (cold) forget(saved);
         int fd[2], status;
         if (pipe(fd)) return 1;
         int child = fork();

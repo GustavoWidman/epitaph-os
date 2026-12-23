@@ -1,6 +1,16 @@
 //! Concurrent writers, corrupted snapshots, and mapping invalidation.
-use cases::translator::{cache_counts, installed_once, make_cache_dir, CACHE, FOREIGN, STEM};
-use std::{fs, io::Write, process::Command};
+use cases::trace;
+use cases::translator::{
+    cache_counts, installed_once, logged_counts, make_cache_dir, snapshot_name, snapshots, CACHE,
+    FOREIGN, LOG,
+};
+use std::{
+    fs,
+    io::{Read, Write},
+    os::unix::fs::FileExt,
+    path::PathBuf,
+    process::{Command, Stdio},
+};
 epitaph::native!();
 
 const DIR: &str = "/tmp/translations-integrity";
@@ -57,12 +67,96 @@ fn concurrent() {
     }
     let warm = counts(TRUE, &[]);
     assert!(warm.1 > 100 && warm.0 < warm.1 / 10, "{warm:?}");
-    assert_eq!(fs::read_dir(DIR).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(DIR).unwrap().count(), snapshots(DIR).len());
+}
+
+/// Changes the constant from outside, as a debugger does with a breakpoint.
+/// The program may not write to that page and nothing tells it.
+fn debugged(program: &str, path: &str) -> (usize, usize, usize) {
+    let mut child = Command::new(program)
+        .args([path, "debugger", "2"])
+        .env(CACHE, DIR)
+        .env(LOG, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut place = [0; 8];
+    let mut output = child.stdout.take().unwrap();
+    output.read_exact(&mut place).unwrap();
+    let pid = child.id() as i32;
+    trace::ptrace(trace::SEIZE, pid, 0, 0).unwrap();
+    let memory = fs::OpenOptions::new()
+        .write(true)
+        .open(format!("/proc/{pid}/mem"))
+        .unwrap();
+    let byte = if FOREIGN == "x86_64" { 2 } else { 2 << 5 };
+    memory
+        .write_all_at(&[byte], u64::from_ne_bytes(place))
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&[0]).unwrap();
+    logged_counts(&child.wait_with_output().unwrap(), "debugged")
+}
+
+/// A library whose code is not what its file has runs as it is in memory,
+/// and the file's translations stay those of the file.
+fn patched() {
+    const PATH: &str = "/tmp/constant.text";
+    let program = format!("/bin/mapped-{FOREIGN}");
+    let run = |how: &str, result: &str| counts(&program, &[PATH, how, result]);
+    let mut page = vec![0; 4096];
+    let code: &[u32] = if FOREIGN == "x86_64" {
+        &[0x0000_01b8, 0x0000_c300] // MOV EAX,1; RET
+    } else {
+        &[0x5280_0020, 0xd65f_03c0] // MOV W0,1; RET
+    };
+    for (word, bytes) in code.iter().zip(page.chunks_mut(4)) {
+        bytes.copy_from_slice(&word.to_le_bytes());
+    }
+    fs::write(PATH, page).unwrap();
+
+    make_cache_dir(DIR, 0o700);
+    let cold = run("nothing", "1");
+    assert!(cold.0 > 0 && cold.1 == 0, "{cold:?}");
+    // One file for the program and one for what it maps.
+    assert_eq!(snapshots(DIR).len(), 2);
+    let warm = run("nothing", "1");
+    assert!(warm.0 == 0 && warm.1 > 0, "{warm:?}");
+    type Change<'a> = (&'a str, &'a dyn Fn() -> (usize, usize, usize));
+    let changes: [Change; 2] = [
+        ("write", &|| run("write", "2")),
+        ("debugger", &|| debugged(&program, PATH)),
+    ];
+    for (how, change) in changes {
+        for _ in 0..2 {
+            assert!(change().1 > 0, "{how}");
+        }
+        assert_eq!(run("nothing", "1").0, 0, "after {how}");
+        // The same where the changed code is the first to be saved. The
+        // library has a single function, so its file is the smaller one.
+        let size = |path: &PathBuf| fs::metadata(path).unwrap().len();
+        let library = snapshots(DIR).into_iter().min_by_key(size).unwrap();
+        fs::remove_file(&library).unwrap();
+        change();
+        assert!(run("nothing", "1").0 > 0, "after {how} without a file");
+        assert!(library.exists());
+        assert_eq!(run("nothing", "1").0, 0, "after {how} with a new file");
+    }
+
+    // Without a number for its descriptor, or with another thread that could
+    // take it, the translator reads no file while the program runs.
+    for how in ["limit", "thread"] {
+        run(how, "1");
+        let found = run(how, "1");
+        assert!(found.0 > 0 && found.1 > 0, "{how}: {found:?}");
+    }
+    fs::remove_file(PATH).unwrap();
 }
 
 fn corruption() {
     let small = format!("/bin/c-{FOREIGN}");
-    let file = format!("{DIR}/{STEM}");
+    let file = format!("{DIR}/{}", snapshot_name(&small, &[SMALL_ARG]));
     make_cache_dir(DIR, 0o700);
     let cold = counts(&small, &[SMALL_ARG]);
     assert!(cold.0 > 0 && cold.1 == 0, "{cold:?}");
@@ -145,6 +239,7 @@ fn main() {
         concurrent();
         corruption();
         library();
+        patched();
         fs::remove_dir_all(DIR).unwrap();
     });
 }
