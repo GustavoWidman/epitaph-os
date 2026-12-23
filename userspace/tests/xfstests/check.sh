@@ -104,6 +104,28 @@ for program in src/feature src/uring_read_fault ltp/fsx; do
     ln -sf "/nix/profile/bin/${program#*/}" "$dir"
 done
 cd /xfstests/run
+# Tests that replay a log of writes do so on a thin volume, for discarded
+# blocks to read as zeroes. Those of the disks here do as well, so a plain
+# volume takes its place on a kernel without thin ones.
+if ! dmsetup targets | grep -q '^thin-pool '; then
+    rm common
+    cp -r "$suite/common" .
+    chmod -R u+w common
+    cat >> common/dmthin <<'PLAIN'
+case $seq in
+455 | 457 | 482 | 757)
+    eval "_plain$(declare -f _require_dm_target)"
+    _require_dm_target() { _plain_require_dm_target "${1/thin-pool/linear}"; }
+    _dmthin_init() {
+        _dmthin_cleanup
+        _dmsetup_create $DMTHIN_VOL_NAME --table "0 $2 linear $SCRATCH_DEV 0" ||
+            _fail "failed to create a plain volume"
+        DMTHIN_VOL_TABLE=
+    }
+    ;;
+esac
+PLAIN
+fi
 log=/xfstests/log
 : > $log
 {
