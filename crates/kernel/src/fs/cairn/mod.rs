@@ -928,6 +928,11 @@ pub(super) fn reclaimable() -> usize {
     volume::reclaimable()
 }
 
+/// See [`volume::held_data`].
+pub(super) fn held_data() -> usize {
+    volume::held_data()
+}
+
 /// See [`super::caches::unmap_of`].
 pub(super) fn unmap_of(choice: &Choice, want: usize) -> usize {
     let mut unmapped = 0;

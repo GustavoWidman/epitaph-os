@@ -204,6 +204,12 @@ pub fn reclaimable_pages() -> usize {
     cairn::reclaimable() / PAGE_SIZE
 }
 
+/// How many pages filesystems hold for the disk that are neither those of
+/// files nor in the heap's counts.
+pub fn held_pages() -> usize {
+    cairn::held_data() / PAGE_SIZE
+}
+
 /// Forgets about `want` pages' worth of inodes that nothing holds, then of
 /// what the filesystems know of their disks, and returns how many pages that
 /// may free.

@@ -34,6 +34,8 @@ static INDEXES: Count = Count::new();
 /// The leaves that are in memory, and those of them that could go.
 static LEAVES: Count = Count::new();
 static CLEAN: Count = Count::new();
+/// Pages with data that wait for a checkpoint.
+static DATA: Count = Count::new();
 
 /// Bytes of all volumes together.
 struct Count(AtomicUsize);
@@ -67,6 +69,12 @@ impl Count {
 /// About how much memory reclaim can have of the trees.
 pub(super) fn reclaimable() -> usize {
     CLEAN.get()
+}
+
+/// How much memory the data takes that volumes hold until a checkpoint. No
+/// other count has it.
+pub(super) fn held_data() -> usize {
+    DATA.get()
 }
 
 /// How much memory the indexes may take together. A volume whose files would
@@ -144,10 +152,12 @@ pub(super) struct Shelf {
     reading: SpinLock<BTreeSet<u32>>,
     read: WaitQueue,
     ahead: SpinLock<Ahead>,
-    /// What this volume has of [`INDEXES`], [`LEAVES`] and [`CLEAN`].
+    /// What this volume has of [`INDEXES`], [`LEAVES`], [`CLEAN`] and
+    /// [`DATA`].
     index: Part,
     leaves: Part,
     clean: Part,
+    data: Part,
     /// How many bytes of leaves somebody wants to go who could not have the
     /// volume. The next one who has it alone lets go of them.
     asked: AtomicUsize,
@@ -171,6 +181,7 @@ impl Shelf {
             index: Part::default(),
             leaves: Part::default(),
             clean: Part::default(),
+            data: Part::default(),
             asked: AtomicUsize::new(0),
             most_leaves: AtomicUsize::new(most_memory()),
             available: AtomicU64::new(volume.usage().available as u64),
@@ -194,6 +205,7 @@ impl Shelf {
         INDEXES.set(&self.index, volume.index());
         LEAVES.set(&self.leaves, volume.memory());
         CLEAN.set(&self.clean, volume.clean());
+        DATA.set(&self.data, volume.held_data());
     }
 
     /// The volume to read. What needs the tree goes through
@@ -461,6 +473,7 @@ impl Drop for Shelf {
         INDEXES.set(&self.index, 0);
         LEAVES.set(&self.leaves, 0);
         CLEAN.set(&self.clean, 0);
+        DATA.set(&self.data, 0);
     }
 }
 
