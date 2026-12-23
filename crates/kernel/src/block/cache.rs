@@ -10,7 +10,7 @@ use alloc::{sync::Arc, vec::Vec};
 use core::{mem, ops::Range};
 
 use abi::Errno;
-use vfs::{Page, PAGES_PER_NODE, PAGE_SIZE};
+use vfs::{ahead::SharedReads, Page, PAGES_PER_NODE, PAGE_SIZE};
 
 use super::{
     pages::{Lookup, Pages},
@@ -26,8 +26,9 @@ const SHARDS: usize = 32;
 /// Neighbouring pages that share a shard. They share a node of its map too,
 /// which would take as much memory for one of them.
 const ROW: u64 = PAGES_PER_NODE as u64;
-/// Pages read after a missing page, when they are missing too.
-pub const READAHEAD: u64 = 8;
+/// The most pages of a filesystem's metadata read after a missing one, when
+/// they are missing too.
+const READAHEAD: u64 = 8;
 const PAGE: u64 = PAGE_SIZE as u64;
 const SECTORS_PER_PAGE: u64 = PAGE / SECTOR_SIZE;
 /// Pages that the writes of one batch may take from the memory kept for the
@@ -75,14 +76,25 @@ impl Cache {
     /// when the disk fails the read of the page: one that failed together
     /// with other pages is read once more on its own.
     pub fn page(&self, device: &BlockDevice, index: u64) -> Result<Arc<Page>, Errno> {
+        let ahead = device.disk.read_ahead().min(READAHEAD);
+        self.page_until(device, index, index + 1 + ahead)
+    }
+
+    /// [`Cache::page`], which if it has to read reads the missing pages
+    /// after it up to `end` as well.
+    fn page_until(
+        &self,
+        device: &BlockDevice,
+        index: u64,
+        mut end: u64,
+    ) -> Result<Arc<Page>, Errno> {
         let pages = device.sectors().div_ceil(SECTORS_PER_PAGE);
         if index >= pages {
             return Err(Errno::EIO);
         }
-        let mut ahead = device.disk.read_ahead();
         loop {
             let slot = match self.shard(index).get(index) {
-                Lookup::Absent => self.load(device, index, pages.min(index + 1 + ahead))?,
+                Lookup::Absent => self.load(device, index, pages.min(end.max(index + 1)))?,
                 slot => slot,
             };
             let (page, done) = match slot {
@@ -91,7 +103,7 @@ impl Cache {
                 Lookup::Absent => return Err(Errno::EIO),
             };
             match self.shard(index).wait(index, page, &done) {
-                Err(Errno::EIO) if ahead != 0 => ahead = 0,
+                Err(Errno::EIO) if end > index + 1 => end = index + 1,
                 result => return result,
             }
         }
@@ -161,12 +173,49 @@ impl Cache {
 
     /// Copies device bytes from `offset` into `buf`.
     pub fn read(&self, device: &BlockDevice, offset: u64, buf: &mut [u8]) -> Result<(), Errno> {
+        self.copy(offset, buf, |index| self.page(device, index))
+    }
+
+    /// [`Cache::read`] for a program that has read as `reads` says, which
+    /// may be going through the device in order.
+    pub fn read_on(
+        &self,
+        device: &BlockDevice,
+        offset: u64,
+        buf: &mut [u8],
+        reads: &SharedReads,
+    ) -> Result<(), Errno> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let (first, last) = (offset / PAGE, (offset + buf.len() as u64 - 1) / PAGE);
+        let most = device.disk.read_ahead();
+        let (wanted, ahead) = reads.plan(first, last, most);
+        if let Some(ahead) = ahead {
+            let end = ahead.end.min(device.sectors().div_ceil(SECTORS_PER_PAGE));
+            // Without its first page missing there is nothing to read.
+            if ahead.start < end && !self.has(ahead.start) {
+                // A page read ahead that fails fails its own reader later.
+                let _ = self.load(device, ahead.start, end);
+            }
+        }
+        self.copy(offset, buf, |index| {
+            self.page_until(device, index, wanted.end)
+        })
+    }
+
+    fn copy(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        page: impl Fn(u64) -> Result<Arc<Page>, Errno>,
+    ) -> Result<(), Errno> {
         let mut done = 0;
         while done < buf.len() {
             let at = offset + done as u64;
             let (index, within) = (at / PAGE, (at % PAGE) as usize);
             let len = (PAGE_SIZE - within).min(buf.len() - done);
-            let page = self.page(device, index)?;
+            let page = page(index)?;
             page.read(within, &mut buf[done..done + len]);
             done += len;
         }

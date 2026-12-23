@@ -188,7 +188,7 @@ impl View {
         let len = len.min(usize::try_from(size - offset).unwrap_or(usize::MAX));
         let (first, last) = (offset / PAGE, (offset + len as u64 - 1) / PAGE);
         let most = u64::from(session.readahead) / PAGE;
-        let (wanted, ahead) = data.reads.lock().plan_within(first, last, most);
+        let (wanted, ahead) = data.reads.lock().plan(first, last, most);
         if let Some(ahead) = ahead {
             // First what is wanted now, for a server that does one at a time.
             let _ = self.load(wanted.clone());
@@ -311,15 +311,12 @@ impl View {
         let mut wanted = index..index + 1;
         if matches!(data.pages.get(index), Lookup::Absent) {
             let runs = data.runs.load(Ordering::Relaxed);
-            let (around, _) = {
+            let most = u64::from(node.connection.session()?.readahead) / PAGE;
+            (wanted, _) = {
                 let mut faults = data.faults.lock();
                 let (marks, faults) = &mut *faults;
-                faults.plan(marks, index, nearby, runs)
+                faults.plan(marks, index, nearby, runs, most)
             };
-            let most = u64::from(node.connection.session()?.readahead) / PAGE;
-            if around.end - around.start <= most {
-                wanted = around;
-            }
             let _ = self.load(wanted.clone());
         }
         self.page(index, index..index + 1).map(drop)

@@ -299,6 +299,7 @@ impl Controller {
             stats: Default::default(),
             sequence: 0,
             users: Default::default(),
+            ahead: Default::default(),
             wwid: id.wwn.map(|n| format!("naa.{n:016x}")),
             namespace: None,
         })

@@ -182,6 +182,7 @@ fn below_with(sectors: usize, features: Features, block: u32, limits: Limits) ->
         stats: Default::default(),
         sequence: 0,
         users: Default::default(),
+        ahead: Default::default(),
         wwid: None,
         namespace: None,
     };

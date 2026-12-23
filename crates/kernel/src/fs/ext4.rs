@@ -3829,7 +3829,8 @@ impl Node {
         }
         let len = len.min((size - offset) as usize);
         let (first, last) = (offset / PAGE, (offset + len as u64 - 1) / PAGE);
-        let (wanted, ahead) = self.reads.lock().plan(first, last);
+        let most = self.shared.device.disk.read_ahead();
+        let (wanted, ahead) = self.reads.lock().plan(first, last, most);
         if let Some(ahead) = ahead {
             // A page read ahead that fails fails its own reader later.
             let _ = self.load(ahead);
@@ -5002,10 +5003,11 @@ impl Inode for Node {
 
     fn read_on(&self, mapped: &Range<u64>) {
         let holds = |index| !matches!(self.pages.get(index), Lookup::Absent);
+        let most = self.shared.device.disk.read_ahead();
         let next = {
             let mut faults = self.faults.lock();
             let faults = faults.get_or_insert_default();
-            faults.read_on(&self.marks, mapped, holds)
+            faults.read_on(&self.marks, mapped, holds, most)
         };
         if let Some(next) = next {
             // A page that cannot be read fails its own reader.
@@ -5024,10 +5026,11 @@ impl Inode for Node {
         }
         if matches!(self.pages.get(index), Lookup::Absent) {
             let runs = self.runs.load(Ordering::Relaxed);
+            let most = self.shared.device.disk.read_ahead();
             let (first, all) = {
                 let mut faults = self.faults.lock();
                 let faults = faults.get_or_insert_default();
-                faults.plan(&self.marks, index, nearby, runs)
+                faults.plan(&self.marks, index, nearby, runs, most)
             };
             // In requests of their own, so that this fault waits for few.
             // A page that cannot be read fails its own reader.

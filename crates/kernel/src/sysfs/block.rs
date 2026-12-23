@@ -81,9 +81,10 @@ const READ_AHEAD: File<Disk> = File::setting(
     |disk, text| {
         let kb = core::str::from_utf8(text)
             .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
+            .and_then(|s| s.strip_suffix('\n').unwrap_or(s).parse::<u32>().ok())
             .ok_or(Errno::EINVAL)?;
-        disk.set_read_ahead(kb / (PAGE_SIZE as u64 / 1024))
+        disk.set_read_ahead(u64::from(kb) / (PAGE_SIZE as u64 / 1024));
+        Ok(())
     },
 );
 

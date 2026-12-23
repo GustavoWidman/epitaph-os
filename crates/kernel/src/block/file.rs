@@ -10,7 +10,9 @@ use alloc::{
 
 use abi::Errno;
 use cred::Capability;
-use vfs::{Dev, DirectIo, FileOps, OpenFile, PollEvents, Told, Watcher, PAGE_SIZE};
+use vfs::{
+    ahead::SharedReads, Dev, DirectIo, FileOps, OpenFile, PollEvents, Told, Watcher, PAGE_SIZE,
+};
 
 use super::{Batch, BlockDevice, Bounce, Completion, Op, Submitted, SECTOR_SIZE};
 use crate::{process, sched, uaccess};
@@ -73,6 +75,8 @@ pub struct BlockFile {
     pub(super) exclusive: bool,
     /// The last of the disk's lost writes that `fsync` told of.
     told: Told,
+    /// Where its reader is.
+    reads: SharedReads,
 }
 
 impl Drop for BlockFile {
@@ -139,6 +143,7 @@ impl BlockFile {
             device,
             exclusive,
             told,
+            reads: SharedReads::default(),
         })
     }
 
@@ -312,7 +317,7 @@ impl FileOps for BlockFile {
         let len = buf.len().min((size - offset) as usize);
         self.device
             .cache
-            .read(&self.device, offset, &mut buf[..len])?;
+            .read_on(&self.device, offset, &mut buf[..len], &self.reads)?;
         Ok(len)
     }
 
@@ -362,7 +367,7 @@ impl FileOps for BlockFile {
             FS_IOC_GETLBMD_CAP => uaccess::write(arg, &[0u8; METADATA_CAP_BYTES])?,
             BLKRASET | BLKFRASET => {
                 process::require(Capability::SysAdmin)?;
-                disk.set_read_ahead(arg / (PAGE_SIZE as u64 / SECTOR_SIZE))?;
+                disk.set_read_ahead(arg / (PAGE_SIZE as u64 / SECTOR_SIZE));
             }
             BLKROSET => {
                 process::require(Capability::SysAdmin)?;
