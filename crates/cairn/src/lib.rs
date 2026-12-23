@@ -159,13 +159,22 @@ impl<B, const N: usize> From<[Item; N]> for Changes<B> {
     }
 }
 
+/// A block in a record.
+struct Part<B> {
+    /// Where in the items it comes.
+    at: usize,
+    block: B,
+    /// How many bytes of it the record has.
+    len: usize,
+    /// The CRC-32C of the whole block.
+    sum: u32,
+}
+
 /// What the next record gets. Data stays where it is until a barrier needs
 /// the record. A checkpoint can commit fresh allocations without one.
 struct Pending<B> {
     items: Vec<u8>,
-    /// Blocks with the number of bytes that the record has of each, and where
-    /// in `items` they come.
-    blocks: Vec<(usize, B, usize)>,
+    blocks: Vec<Part<B>>,
     data_len: usize,
     // Where the inodes of the record are. A later version takes the place of
     // an earlier one: of a record only its end matters.
@@ -206,15 +215,20 @@ impl<B: Block> Pending<B> {
         self.items.extend(value.unwrap_or_default());
     }
 
-    /// An item with `value` and the bytes of `data` after it.
-    fn data(&mut self, key: Key, value: &[u8], data: &Data<B>) {
+    /// An item with `value` and the bytes of `data` after it, whose blocks
+    /// have these `sums`.
+    fn data(&mut self, key: Key, value: &[u8], data: &Data<B>, sums: &[u32]) {
         key.encode(&mut self.items);
         let len = value.len() + data.len;
         self.items.extend((len as u32).to_le_bytes());
         self.items.extend(value);
-        for (index, block) in data.blocks.iter().enumerate() {
-            let len = (data.len - index * BLOCK).min(BLOCK);
-            self.blocks.push((self.items.len(), block.clone(), len));
+        for (index, (block, &sum)) in data.blocks.iter().zip(sums).enumerate() {
+            self.blocks.push(Part {
+                at: self.items.len(),
+                block: block.clone(),
+                len: (data.len - index * BLOCK).min(BLOCK),
+                sum,
+            });
         }
         self.data_len += data.len;
     }
@@ -226,14 +240,29 @@ impl<B: Block> Pending<B> {
     /// Adds the slices to `parts` that make its part of the record.
     fn encode<'a>(&'a self, parts: &mut Vec<&'a [u8]>) {
         let mut start = 0;
-        for (at, block, len) in &self.blocks {
-            if start != *at {
-                parts.push(&self.items[start..*at]);
+        for part in &self.blocks {
+            if start != part.at {
+                parts.push(&self.items[start..part.at]);
             }
-            parts.push(&block.bytes()[..*len]);
-            start = *at;
+            parts.push(&part.block.bytes()[..part.len]);
+            start = part.at;
         }
         parts.push(&self.items[start..]);
+    }
+
+    /// The CRC-32C of what has the CRC-32C `sum` with the bytes of
+    /// [`encode`](Self::encode) after it. Whole blocks are not read again.
+    fn sum(&self, mut sum: u32) -> u32 {
+        let mut start = 0;
+        for part in &self.blocks {
+            sum = crc_on(sum, &self.items[start..part.at]);
+            sum = match part.len {
+                BLOCK => checksum::pass_block(sum) ^ part.sum,
+                len => crc_on(sum, &part.block.bytes()[..len]),
+            };
+            start = part.at;
+        }
+        crc_on(sum, &self.items[start..])
     }
 
     fn clear(&mut self) {
@@ -1053,7 +1082,8 @@ impl<D: Device> Volume<D> {
         let mut parts = Vec::with_capacity(2 * self.pending.blocks.len() + 4);
         parts.push(&header[..]);
         self.pending.encode(&mut parts);
-        let sum = parts.iter().fold(0, |sum, part| crc_on(sum, part));
+        let sum = self.pending.sum(crc(&header));
+        debug_assert_eq!(sum, parts.iter().fold(0, |sum, part| crc_on(sum, part)));
         let bytes = sum.to_le_bytes();
         parts.push(&bytes);
         parts.push(&[0; SECTOR][..size.next_multiple_of(SECTOR) - size]);
