@@ -546,6 +546,7 @@ add each kind of test.
 │   ├── pids/          # the numbers of processes in nested pid namespaces
 │   ├── cgroup/        # the tree of control groups and linux's rules for it
 │   ├── pressure/      # how long tasks wait for a cpu, memory or a disk, counted as linux does
+│   ├── refault/       # when a machine with full swap is out of memory rather than slow
 │   ├── bpf/           # checks and runs classic bpf filters and the programs that limit devices
 │   ├── landlock/      # what a program gives up for itself and its children
 │   ├── ptrace/        # stops, register sets and hardware breakpoints, as a debugger sees them
