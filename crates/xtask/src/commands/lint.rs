@@ -156,3 +156,41 @@ impl Lints {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::workspace_root;
+
+    /// Assembly that names no section may follow in the same codegen unit.
+    #[test]
+    fn assembly_ends_in_the_section_it_began_in() {
+        let mut files = 0;
+        for entry in std::fs::read_dir(workspace_root().join("crates/kernel/src/asm")).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            // The parts of the vDSO, which one `global_asm!` joins.
+            if name.starts_with("vdso_") {
+                continue;
+            }
+            files += 1;
+            let text = std::fs::read_to_string(&path).unwrap();
+            let mut sections = vec![".text"];
+            for line in text.lines() {
+                let mut words = line.split_whitespace();
+                let Some(directive) = words.next() else {
+                    continue;
+                };
+                let mut select = |section| *sections.last_mut().unwrap() = section;
+                match directive {
+                    ".text" | ".data" | ".bss" => select(directive),
+                    ".section" => select(words.next().unwrap()),
+                    ".pushsection" => sections.push(words.next().unwrap()),
+                    ".popsection" => drop(sections.pop()),
+                    _ => {}
+                }
+            }
+            assert_eq!(sections, [".text"], "{name}");
+        }
+        assert!(files > 0);
+    }
+}
