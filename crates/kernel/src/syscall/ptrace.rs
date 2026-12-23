@@ -235,6 +235,15 @@ fn arch_request(task: &Arc<Task>, request: TraceRequest, address: u64, data: u64
                 })?;
                 uaccess::write(address, &tls)?;
             }
+            super::process::ARCH_SET_GS => trace::with_held(task, |held| {
+                CurrentArch::set_context_gs_base(&mut held.registers.context, address)
+            })?,
+            super::process::ARCH_GET_GS => {
+                let base = trace::with_held(task, |held| {
+                    CurrentArch::context_gs_base(&held.registers.context)
+                })?;
+                uaccess::write(address, &base)?;
+            }
             _ => return Err(Errno::EINVAL),
         },
         ArchRequest::SetOptions => {

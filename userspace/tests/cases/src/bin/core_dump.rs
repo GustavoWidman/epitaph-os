@@ -29,6 +29,9 @@ const UNLIMITED: u64 = u64::MAX;
 const PR_SET_DUMPABLE: u64 = 4;
 const MADV_DONTDUMP: c_int = 16;
 const MAGIC: u64 = 0x1122_3344_5566_7788;
+/// The base of GS of a thread, and where the registers have it.
+#[cfg(target_arch = "x86_64")]
+const GS_BASE: (u64, usize) = (0x1234_5000, 22);
 
 /// Runs `child`, which a signal ends, and returns its pid and how it ended.
 fn crash(child: impl FnOnce() -> c_int) -> (sys::Pid, c_int) {
@@ -289,6 +292,12 @@ struct Told {
 
 /// Spins with values that a core dump is to show in its registers.
 fn spin(told: &AtomicI32) -> ! {
+    #[cfg(target_arch = "x86_64")]
+    {
+        const ARCH_SET_GS: u64 = 0x1001;
+        let base = [ARCH_SET_GS, GS_BASE.0];
+        must(call(Sys::arch_prctl, base), "ARCH_SET_GS");
+    }
     // SAFETY: an endless loop over registers of its own.
     unsafe {
         #[cfg(target_arch = "x86_64")]
@@ -380,6 +389,12 @@ fn notes() {
     let place = |note: &cases::corefile::Note| note.kind == NT_PRSTATUS && note.tid() == tids[0];
     let start = core.notes.iter().position(place).unwrap();
     expect(core.notes[start].register(REGISTER), MAGIC, "a register");
+    #[cfg(target_arch = "x86_64")]
+    expect(
+        core.notes[start].register(GS_BASE.1),
+        GS_BASE.0,
+        "the base of GS",
+    );
     let vectors = core.notes[start..]
         .iter()
         .find(|note| note.kind == NT_PRFPREG)

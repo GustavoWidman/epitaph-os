@@ -72,12 +72,11 @@ fn is_canonical(address: u64) -> bool {
 /// in the kernel if it returns to such an address.
 pub fn checked(old: &UserRegs, new: &UserRegs, limit: u64) -> Result<UserRegs, Errno> {
     let segments = |regs: &UserRegs| [regs.ds, regs.es, regs.fs, regs.gs].map(|one| one as u16);
-    // No program has a GS base of its own.
     if new.cs as u16 != old.cs as u16
         || new.ss as u16 != old.ss as u16
         || segments(new) != segments(old)
         || new.fs_base >= limit
-        || new.gs_base != 0
+        || new.gs_base >= limit
         || !is_canonical(new.rip)
         || !is_canonical(new.rip.wrapping_sub(SYSCALL_SIZE))
     {
@@ -267,6 +266,8 @@ mod tests {
         }
         assert_eq!(write(&|regs| regs.fs_base = u64::MAX), Err(Errno::EIO));
         assert_eq!(write(&|regs| regs.fs_base = 64).unwrap().fs_base, 64);
+        assert_eq!(write(&|regs| regs.gs_base = LIMIT), Err(Errno::EIO));
+        assert_eq!(write(&|regs| regs.gs_base = 64).unwrap().gs_base, 64);
     }
 
     #[test]

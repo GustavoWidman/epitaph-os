@@ -172,7 +172,7 @@ impl Debug for X86_64 {
 }
 
 /// The registers as `struct user_regs_struct` has them. Programs run with
-/// null data segments, and the GS base is nobody's.
+/// null data segments.
 fn general(registers: &Registers<X86_64>) -> UserRegs {
     let frame = &registers.frame;
     UserRegs {
@@ -198,6 +198,7 @@ fn general(registers: &Registers<X86_64>) -> UserRegs {
         rsp: frame.rsp,
         ss: frame.ss,
         fs_base: registers.context.tls,
+        gs_base: registers.context.gs_base,
         ..UserRegs::zeroed()
     }
 }
@@ -224,6 +225,7 @@ fn set_general(registers: &mut Registers<X86_64>, new: &UserRegs) {
     frame.rflags = new.eflags;
     frame.rsp = new.rsp;
     registers.context.tls = new.fs_base;
+    registers.context.gs_base = new.gs_base;
 }
 
 /// The `si_code` of the `SIGTRAP` for a debug exception from user mode.
