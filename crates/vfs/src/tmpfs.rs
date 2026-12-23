@@ -6,9 +6,11 @@
 //! directory changes.
 //!
 //! Locking: each node has a lock for what it is, and a second one that makes
-//! those who write a file wait for each other while they copy. Calls that change directory entries
-//! also hold the filesystem's `namespace` lock, under which entries cannot
-//! change, so they lock one node at a time and never two at once.
+//! those who write a file wait for each other while they copy. Who changes the
+//! names in a directory holds its [`Inode::entries`], as the VFS sees to, so
+//! what a call finds there stays while it locks one node at a time and never
+//! two at once. A file may have names in several directories: each change of
+//! its links looks at them and sets them in one hold of its lock.
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -87,7 +89,6 @@ struct Shared {
     host: Arc<dyn Host>,
     next_ino: AtomicU64,
     name_lock: NameLock,
-    namespace: Mutex<()>,
     /// Of the files' contents and of long targets of symbolic links.
     pages: Room,
     /// In bytes: [`INODE_SIZE`] for each inode and for each further name it
@@ -104,12 +105,6 @@ fn default_limit(host: &dyn Host) -> u64 {
 }
 
 impl Tmpfs {
-    /// Remove a devtmpfs link only while it still has the expected target.
-    /// A concurrent rename by udev cannot intervene between check and unlink.
-    pub fn unlink_symlink(&self, dir: &Arc<dyn Inode>, name: &[u8], target: &[u8]) -> Result<()> {
-        self.root.downcast(dir)?.unlink_if(name, Some(target))
-    }
-
     /// A filesystem with an empty root directory owned by root.
     pub fn new(dev: Dev, host: Arc<dyn Host>, root_perm: u32) -> Arc<Tmpfs> {
         Tmpfs::named("tmpfs", dev, host, root_perm)
@@ -210,7 +205,6 @@ impl Tmpfs {
             host,
             next_ino: AtomicU64::new(1),
             name_lock: NameLock::new(),
-            namespace: Mutex::new(()),
             pages: Room::new(pages),
             inodes: Room::new(inodes.saturating_mul(INODE_SIZE)),
             handed_out: Mutex::new(BTreeMap::new()),
@@ -422,6 +416,8 @@ struct Node {
     /// Held by whoever writes the file or sets its size or its seals, one
     /// after the other. Taken before `state`.
     writer: SleepyMutex<()>,
+    /// See [`Inode::entries`].
+    entries: SleepyMutex<()>,
     state: Mutex<State>,
     usage: FileUsage,
     /// Whether it is in [`Shared::handed_out`].
@@ -625,6 +621,7 @@ impl Node {
             file_type,
             fs: fs.clone(),
             writer: SleepyMutex::new(()),
+            entries: SleepyMutex::new(()),
             state: Mutex::new(State {
                 flags: 0,
                 perm,
@@ -675,20 +672,54 @@ impl Node {
         state.ctime = now;
     }
 
-    /// Gives back the room of the name that this node is about to lose, if
-    /// it has others. The last one goes with the node.
-    fn loses_name(&self) {
-        if self.file_type != FileType::Directory && self.state.lock().nlink > 1 {
+    /// Takes a name from the node, and gives back the room of that name if it
+    /// has others. The last one goes with the node.
+    fn loses_name(&self, now: Timespec) {
+        let is_dir = self.file_type == FileType::Directory;
+        let left = {
+            let mut state = self.state.lock();
+            state.nlink = if is_dir { 0 } else { state.nlink - 1 };
+            state.linkable = false;
+            state.ctime = now;
+            state.nlink
+        };
+        if left != 0 {
             self.fs.inodes.give(INODE_SIZE);
         }
     }
 
-    /// Records a lost or gained name for this node.
-    fn link_changed(&self, nlink: impl FnOnce(u32) -> u32, now: Timespec) {
+    /// Gives the node a name in `dir`, if it has one or may get its first.
+    fn gains_name(&self, dir: &Node, now: Timespec) -> Result<()> {
         let mut state = self.state.lock();
-        state.nlink = nlink(state.nlink);
+        if state.nlink == 0 && !state.linkable {
+            return Err(Errno::ENOENT);
+        }
+        // The inode itself has room for its first name.
+        if state.nlink != 0 && !self.fs.inodes.take_all(INODE_SIZE) {
+            return Err(Errno::ENOSPC);
+        }
+        state.nlink += 1;
         state.linkable = false;
         state.ctime = now;
+        state.above = dir.this.clone();
+        Ok(())
+    }
+
+    /// Records that a name of the node is another.
+    fn moved(&self, dir: &Node, now: Timespec) {
+        let mut state = self.state.lock();
+        state.linkable = false;
+        state.ctime = now;
+        state.above = dir.this.clone();
+    }
+
+    /// Whether the directory may get a name: `ENOENT` once it is removed.
+    fn takes_names(&self) -> Result<()> {
+        match (self.file_type, self.state.lock().nlink) {
+            (FileType::Directory, 0) => Err(Errno::ENOENT),
+            (FileType::Directory, _) => Ok(()),
+            _ => Err(Errno::ENOTDIR),
+        }
     }
 
     /// Puts a page in every hole of `pages`, for a file that is to hold
@@ -773,7 +804,7 @@ impl Node {
     }
 
     /// Whether the directory is `other` or lies below it. The caller holds
-    /// `namespace`.
+    /// the [`NameLock`], so that no directory gets another parent.
     fn is_within(&self, other: &Arc<Node>) -> bool {
         // A directory has a link for each directory in it, after its own two.
         if other.state.lock().nlink <= 2 {
@@ -870,26 +901,6 @@ impl Node {
             }
         }
         Ok(done)
-    }
-
-    fn unlink_if(&self, name: &[u8], target: Option<&[u8]>) -> Result<()> {
-        let _changing = self.known.changing(name);
-        let _namespace = self.fs.namespace.lock();
-        let node = self.child(name)?;
-        if let Some(target) = target {
-            if node.readlink()? != target {
-                return Err(Errno::ENOENT);
-            }
-        }
-        if node.file_type == FileType::Directory {
-            return Err(Errno::EISDIR);
-        }
-        self.with_dir(|dir| dir.remove(name))?;
-        let now = self.now();
-        node.loses_name();
-        node.link_changed(|nlink| nlink - 1, now);
-        self.dir_changed(0, now);
-        Ok(())
     }
 
     fn downcast(&self, inode: &Arc<dyn Inode>) -> Result<Arc<Node>> {
@@ -1296,20 +1307,17 @@ impl Inode for Node {
         }
     }
 
+    fn entries(&self) -> Option<&SleepyMutex<()>> {
+        Some(&self.entries)
+    }
+
     fn lookup(&self, name: &[u8]) -> Result<Arc<dyn Inode>> {
         Ok(self.child(name)?)
     }
 
     fn create(&self, name: &[u8], node: NewNode<'_>) -> Result<Arc<dyn Inode>> {
         let _changing = self.known.changing(name);
-        let _namespace = self.fs.namespace.lock();
-        let parent = self.metadata();
-        if !parent.is_dir() {
-            return Err(Errno::ENOTDIR);
-        }
-        if parent.nlink == 0 {
-            return Err(Errno::ENOENT);
-        }
+        self.takes_names()?;
         if self.child(name).is_ok() {
             return Err(Errno::EEXIST);
         }
@@ -1364,40 +1372,36 @@ impl Inode for Node {
 
     fn link(&self, name: &[u8], inode: &Arc<dyn Inode>) -> Result<()> {
         let _changing = self.known.changing(name);
-        let _namespace = self.fs.namespace.lock();
         let node = self.downcast(inode)?;
         if node.file_type == FileType::Directory {
             return Err(Errno::EPERM);
         }
+        self.takes_names()?;
         if self.child(name).is_ok() {
             return Err(Errno::EEXIST);
         }
-        let (nlink, linkable) = {
-            let state = node.state.lock();
-            (state.nlink, state.linkable)
-        };
-        if nlink == 0 && !linkable {
-            return Err(Errno::ENOENT);
-        }
-        // The inode itself has room for its first name.
-        if nlink != 0 && !self.fs.inodes.take_all(INODE_SIZE) {
-            return Err(Errno::ENOSPC);
-        }
-        self.with_dir(|dir| dir.insert(name, node.clone()))?;
         let now = self.now();
-        node.state.lock().above = self.this.clone();
-        node.link_changed(|nlink| nlink + 1, now);
+        node.gains_name(self, now)?;
+        self.with_dir(|dir| dir.insert(name, node.clone()))?;
         self.dir_changed(0, now);
         Ok(())
     }
 
     fn unlink(&self, name: &[u8]) -> Result<()> {
-        self.unlink_if(name, None)
+        let _changing = self.known.changing(name);
+        let node = self.child(name)?;
+        if node.file_type == FileType::Directory {
+            return Err(Errno::EISDIR);
+        }
+        self.with_dir(|dir| dir.remove(name))?;
+        let now = self.now();
+        node.loses_name(now);
+        self.dir_changed(0, now);
+        Ok(())
     }
 
     fn rmdir(&self, name: &[u8]) -> Result<()> {
         let _changing = self.known.changing(name);
-        let _namespace = self.fs.namespace.lock();
         let node = self.child(name)?;
         if node.file_type != FileType::Directory {
             return Err(Errno::ENOTDIR);
@@ -1407,7 +1411,7 @@ impl Inode for Node {
         }
         self.with_dir(|dir| dir.remove(name))?;
         let now = self.now();
-        node.link_changed(|_| 0, now);
+        node.loses_name(now);
         self.dir_changed(-1, now);
         Ok(())
     }
@@ -1424,10 +1428,7 @@ impl Inode for Node {
             self.known.changing(old_name),
             new_dir.known.changing(new_name),
         ];
-        let _namespace = self.fs.namespace.lock();
-        if new_dir.file_type != FileType::Directory {
-            return Err(Errno::ENOTDIR);
-        }
+        new_dir.takes_names()?;
         let source = self.child(old_name)?;
         let target = match new_dir.child(new_name) {
             Ok(target) => Some(target),
@@ -1457,8 +1458,6 @@ impl Inode for Node {
             }
             new_dir.with_dir(|dir| dir.insert(new_name, source.clone()))?;
             self.with_dir(|dir| dir.insert(old_name, target.clone()))?;
-            source.state.lock().above = new_dir.this.clone();
-            target.state.lock().above = self.this.clone();
             let moved = i32::from(source_dir) - i32::from(target_dir);
             if !same_dir {
                 self.dir_changed(-moved, now);
@@ -1466,8 +1465,8 @@ impl Inode for Node {
             } else {
                 self.dir_changed(0, now);
             }
-            source.link_changed(|nlink| nlink, now);
-            target.link_changed(|nlink| nlink, now);
+            source.moved(&new_dir, now);
+            target.moved(self, now);
             return Ok(());
         }
 
@@ -1496,10 +1495,9 @@ impl Inode for Node {
             Some(whiteout) => dir.insert(old_name, whiteout),
             None => drop(dir.remove(old_name)),
         })?;
-        source.state.lock().above = new_dir.this.clone();
+        source.moved(&new_dir, now);
         if let Some(target) = &target {
-            target.loses_name();
-            target.link_changed(|nlink| if target_dir { 0 } else { nlink - 1 }, now);
+            target.loses_name(now);
         }
         let gained = i32::from(source_dir) - i32::from(target_dir);
         if same_dir {
@@ -1508,7 +1506,6 @@ impl Inode for Node {
             self.dir_changed(-i32::from(source_dir), now);
             new_dir.dir_changed(gained, now);
         }
-        source.link_changed(|nlink| nlink, now);
         Ok(())
     }
 

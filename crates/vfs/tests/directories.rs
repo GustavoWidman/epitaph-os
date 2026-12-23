@@ -10,11 +10,11 @@ use std::thread;
 use abi::{AtFlags, Errno, AT_FDCWD};
 use common::{
     sleep::{sleep_as_tasks_do, until, Killable, PATIENCE},
-    World, RDONLY,
+    user, World, RDONLY,
 };
 use vfs::{
-    Change, Dev, FileSystem, FileType, Inode, Metadata, MountFlags, NameLock, NewNode, RenameMode,
-    Result, SetAttr, SleepyMutex, RENAME_EXCHANGE, RENAME_NOREPLACE,
+    Acls, Caller, Change, Dev, FileSystem, FileType, Inode, Metadata, MountFlags, NameLock,
+    NewNode, NodeKind, RenameMode, Result, SetAttr, SleepyMutex, RENAME_EXCHANGE, RENAME_NOREPLACE,
 };
 
 /// A filesystem of a root and the directories `a` and `b` in it, with locks
@@ -168,6 +168,56 @@ fn who_waits_for_a_directory_holds_no_other() {
             waiter.kill();
             assert_eq!(waiter.join(), Err(Errno::EINTR));
         });
+    }
+}
+
+/// A user's file in a directory where everybody may remove their own gives
+/// its name to one of root's, while the user waits for the directory.
+#[test]
+fn a_name_is_looked_at_once_nobody_else_changes_it() {
+    let calls: [fn(&World, &Caller) -> Result<()>; 3] = [
+        |world, user| {
+            let flags = AtFlags::empty();
+            world.vfs.unlinkat(user, AT_FDCWD, b"/dir/file", flags)
+        },
+        |world, user| {
+            let (old, new) = (b"/dir/file", b"/dir/new");
+            world.vfs.renameat2(user, AT_FDCWD, old, AT_FDCWD, new, 0)
+        },
+        |world, user| {
+            let (old, new) = (b"/dir/other", b"/dir/file");
+            world.vfs.renameat2(user, AT_FDCWD, old, AT_FDCWD, new, 0)
+        },
+    ];
+    sleep_as_tasks_do();
+    for call in calls {
+        let world = Arc::new(World::new());
+        let node = |uid, perm, kind| NewNode {
+            kind,
+            perm,
+            uid,
+            gid: uid,
+            acls: Acls::default(),
+        };
+        let root = world.lookup("/").unwrap();
+        let dir = node(0, 0o1777, NodeKind::Directory);
+        let dir = root.inode().create(b"dir", dir).unwrap();
+        for name in [b"file", &b"other"[..]] {
+            dir.create(name, node(1000, 0o644, NodeKind::Regular))
+                .unwrap();
+        }
+        let held = dir.entries().unwrap().lock();
+        let waiter = {
+            let world = world.clone();
+            Killable::spawn(move || call(&world, &world.as_user(&user(1000))))
+        };
+        until(|| waiter.is_asleep());
+        dir.unlink(b"file").unwrap();
+        dir.create(b"file", node(0, 0o644, NodeKind::Regular))
+            .unwrap();
+        drop(held);
+        assert_eq!(waiter.join(), Err(Errno::EPERM));
+        assert_eq!(world.stat("/dir/file").unwrap().uid, 0);
     }
 }
 
