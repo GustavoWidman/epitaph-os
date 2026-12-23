@@ -1410,7 +1410,10 @@ impl FileSystem for CairnFs {
             shared.closing.store(false, Ordering::Release);
             return closed;
         }
-        if shared.device.read_only() || shared.has_failed() {
+        if shared.device.read_only() {
+            return Err(Errno::EACCES);
+        }
+        if shared.has_failed() {
             return Err(Errno::EROFS);
         }
         // Somebody may have a file open that a crash left halfway through a

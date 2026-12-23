@@ -390,6 +390,31 @@ pub struct Disk {
     pub namespace: Option<u32>,
 }
 
+/// Whether `BLKROSET` made a device read-only. A partition is so with its
+/// disk.
+#[derive(Default)]
+pub struct Protection {
+    own: Arc<AtomicBool>,
+    whole: Option<Arc<AtomicBool>>,
+}
+
+impl Protection {
+    /// The one of a new partition of this disk.
+    fn of_partition(&self) -> Self {
+        Self {
+            own: Arc::default(),
+            whole: Some(self.own.clone()),
+        }
+    }
+
+    fn is_on(&self) -> bool {
+        let whole = self.whole.iter();
+        whole
+            .chain([&self.own])
+            .any(|on| on.load(Ordering::Acquire))
+    }
+}
+
 /// A whole disk or one of its partitions: what a device node opens and a
 /// filesystem mounts.
 pub struct BlockDevice {
@@ -406,6 +431,7 @@ pub struct BlockDevice {
     /// Whether it is a swap area, whose slots only swap writes: writes
     /// through its file fail with `ETXTBSY`.
     pub swap: AtomicBool,
+    pub protection: Protection,
     pub cache: Cache,
     /// The writes through the cache that the disk did not take.
     pub lost: WriteErrors,
@@ -450,11 +476,23 @@ impl BlockDevice {
         self.sectors
     }
 
+    /// Whether programs may not write to it, nor mount it to write.
     pub fn read_only(&self) -> bool {
-        match self.disk.media() {
+        self.protection.is_on() || !self.takes_writes()
+    }
+
+    /// Whether the disk itself takes writes. A filesystem that was mounted
+    /// before `BLKROSET` still writes to it, as on Linux.
+    pub fn takes_writes(&self) -> bool {
+        !match self.disk.media() {
             Some(media) => media.read_only.load(Ordering::Acquire),
             None => self.disk.features.read_only,
         }
+    }
+
+    /// Does what `BLKROSET` asks.
+    pub fn protect(&self, read_only: bool) {
+        self.protection.own.store(read_only, Ordering::Release);
     }
 
     /// Writes completed writes out to stable storage, when the disk has a
@@ -866,7 +904,7 @@ impl<'a> Batch<'a> {
         segment: Option<Segment>,
     ) -> Result<(), Errno> {
         let disk = &self.device.disk;
-        let read_only = self.device.read_only();
+        let read_only = !self.device.takes_writes();
         let allowed = match op {
             Op::Read => true,
             Op::Write => !read_only,
@@ -1179,6 +1217,7 @@ pub(crate) fn whole_disk(disk: Disk, dev: Dev) -> Arc<BlockDevice> {
         partition: None,
         removed: AtomicBool::new(false),
         swap: AtomicBool::new(false),
+        protection: Protection::default(),
         cache: Cache::new(),
         lost: WriteErrors::default(),
         stats: Arc::default(),

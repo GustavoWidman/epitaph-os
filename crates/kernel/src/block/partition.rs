@@ -191,6 +191,7 @@ fn partition(
         partition: Some(entry),
         removed: AtomicBool::new(false),
         swap: AtomicBool::new(false),
+        protection: whole.protection.of_partition(),
         cache: Cache::new(),
         lost: WriteErrors::default(),
         stats: Arc::default(),

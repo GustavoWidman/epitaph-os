@@ -49,7 +49,7 @@ options root=LABEL=epitaph-root rootfstype=ext4 rw init=/sbin/init -- --verbose
 ```
 
 - `root=` names a block device such as `/dev/vda1`, a GPT partition by `PARTUUID=`, or an ext4 filesystem or [Cairn](cairn.md) volume by `LABEL=` or `UUID=`. Labels are case-sensitive. UUIDs accept either case.
-- `rootfstype=` is `ext4`, the default, or `cairn`. `rootflags=` accepts the same comma-separated options as a mount of that filesystem, and Cairn has none of its own.
+- `rootfstype=` is `ext4`, the default, or `cairn`. `rootflags=` accepts the same comma-separated options as a mount of that filesystem, and Cairn has none of its own. An ext4 root that needs journal recovery on a disk that takes no writes boots only with `rootflags=noload`.
 - `ro` mounts the root read-only and `rw` mounts it read-write. The last one wins. The default is `ro`.
 - `init=` selects the executable on the disk, defaulting to `/sbin/init`. Each word after the first standalone `--` becomes one argument. The line above runs `/sbin/init --verbose`.
 
