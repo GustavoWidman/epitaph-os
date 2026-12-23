@@ -4,6 +4,7 @@
 //! then the strings and the `AT_RANDOM` bytes they point at.
 
 use alloc::vec::Vec;
+use core::iter;
 
 use abi::{
     native::translation::{AT_PROGRAM_ENTRY, AT_PROGRAM_STACK},
@@ -13,7 +14,7 @@ use abi::{
 
 use super::{
     elf::{LoadedElf, PHDR_SIZE},
-    ExecArgs, HOST_PERSONALITY,
+    ExecArgs, Strings, HOST_PERSONALITY,
 };
 use crate::{
     arch::{contract::user::User, CurrentArch},
@@ -57,13 +58,9 @@ pub(super) fn build(
         protection = protection.union(Protection::EXEC);
     }
     let below_strings = args.layout.below_strings;
-    let strings = [args.started_as]
-        .into_iter()
-        .chain(args.argv.iter().copied());
-    let strings = strings.chain(args.envp.iter().copied());
-    let strings: u64 = strings.map(|string| string.len() as u64 + 1).sum();
+    let strings = args.started_as.len() + 1 + args.argv.bytes() + args.envp.bytes();
     let pointers = 8 * (args.argv.len() + args.envp.len()) as u64;
-    let used = strings + below_strings + pointers + OTHERS;
+    let used = strings as u64 + below_strings + pointers + OTHERS;
     let size = (used + SPARE).min(args.stack_limit).max(used);
     let size = page_ceil(size).ok_or(Errno::E2BIG)?;
     let start = VirtAddr::new(top.checked_sub(size).ok_or(Errno::E2BIG)?);
@@ -79,10 +76,8 @@ pub(super) fn build(
 
     let mut stack = Stack { space, top };
     let execfn = stack.push_string(args.started_as)?;
-    let envp = stack.push_strings(args.envp)?;
-    let env_start = stack.top;
-    let argv = stack.push_strings(args.argv)?;
-    let arg_start = stack.top;
+    let env_start = stack.push_strings(args.envp)?;
+    let arg_start = stack.push_strings(args.argv)?;
     let image = stack.space.image_mut();
     image.args = arg_start..env_start;
     image.env = env_start..execfn;
@@ -148,20 +143,27 @@ pub(super) fn build(
         .flat_map(|(kind, value)| [kind.0, *value])
         .flat_map(u64::to_le_bytes)
         .collect();
-    let mut words = Vec::with_capacity(3 + argv.len() + envp.len() + 2 * auxv.len());
-    words.push(argv.len() as u64);
-    words.extend(&argv);
-    words.push(0);
-    words.extend(&envp);
-    words.push(0);
-    for (kind, value) in auxv {
-        words.extend([kind.0, value]);
+    let count = 3 + args.argv.len() + args.envp.len() + 2 * auxv.len();
+    let words = iter::once(args.argv.len() as u64)
+        .chain(args.argv.addresses(arg_start))
+        .chain([0])
+        .chain(args.envp.addresses(env_start))
+        .chain([0])
+        .chain(auxv.iter().flat_map(|(kind, value)| [kind.0, *value]));
+    let size = count * size_of::<u64>();
+    let stack_pointer = (stack.top - size as u64) & !15;
+    let mut at = stack_pointer;
+    let mut bytes = Vec::with_capacity(size.min(PAGE_SIZE));
+    for word in words {
+        bytes.extend(word.to_le_bytes());
+        if bytes.len() == PAGE_SIZE {
+            stack.space.copy_to_user(VirtAddr::new(at), &bytes)?;
+            at += PAGE_SIZE as u64;
+            bytes.clear();
+        }
     }
-    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-    let stack_pointer = (stack.top - bytes.len() as u64) & !15;
-    stack
-        .space
-        .copy_to_user(VirtAddr::new(stack_pointer), &bytes)?;
+    stack.space.copy_to_user(VirtAddr::new(at), &bytes)?;
+    debug_assert_eq!(at + bytes.len() as u64, stack_pointer + size as u64);
     Ok(VirtAddr::new(stack_pointer))
 }
 
@@ -183,16 +185,13 @@ impl Stack<'_> {
         self.push(string)
     }
 
-    /// Pushes the strings so that they end up in order, and returns their
-    /// addresses in that order.
-    fn push_strings(&mut self, strings: &[&[u8]]) -> Result<Vec<u64>, Errno> {
-        let mut addresses = strings
-            .iter()
-            .rev()
-            .map(|string| self.push_string(string))
-            .collect::<Result<Vec<u64>, Errno>>()?;
-        addresses.reverse();
-        Ok(addresses)
+    /// Pushes the strings so that they end up in order, and returns the
+    /// address of the first.
+    fn push_strings(&mut self, strings: &Strings) -> Result<u64, Errno> {
+        for piece in strings.pieces().rev() {
+            self.push(piece)?;
+        }
+        Ok(self.top)
     }
 }
 

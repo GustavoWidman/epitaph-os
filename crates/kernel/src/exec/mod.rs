@@ -4,6 +4,7 @@
 
 mod elf;
 mod stack;
+mod strings;
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
@@ -14,7 +15,7 @@ use crate::mm::{
     VirtAddr,
 };
 
-pub use self::elf::build_id;
+pub use self::{elf::build_id, strings::Strings};
 use self::{elf::Role, stack::Start};
 
 /// The personality of the binaries this CPU runs natively.
@@ -69,8 +70,8 @@ pub struct ExecArgs<'a> {
     /// What `execve` was to run, for `AT_EXECFN`: a script, if `path` is its
     /// interpreter.
     pub started_as: &'a [u8],
-    pub argv: &'a [&'a [u8]],
-    pub envp: &'a [&'a [u8]],
+    pub argv: &'a Strings,
+    pub envp: &'a Strings,
     pub credentials: Credentials,
     /// Where its parts go, for a stack of up to `stack_limit` bytes.
     pub layout: Layout,
@@ -225,8 +226,8 @@ fn load_translator(
     let args = ExecArgs {
         path: NAME,
         started_as: NAME,
-        argv: &[NAME],
-        envp: &[],
+        argv: &Strings::of([NAME])?,
+        envp: &Strings::default(),
         ..*args
     };
     let stack_pointer = stack::build(&mut address_space, &start, &args)?;
