@@ -18,6 +18,7 @@ pub(crate) const CHECKSUM_AT: usize = 0x3FC;
 pub(crate) const COMPAT_HAS_JOURNAL: u32 = 0x4;
 pub(crate) const COMPAT_DIR_INDEX: u32 = 0x20;
 pub(crate) const COMPAT_SPARSE_SUPER2: u32 = 0x200;
+pub(crate) const COMPAT_STABLE_INODES: u32 = 0x800;
 
 pub(crate) const INCOMPAT_FILETYPE: u32 = 0x2;
 pub(crate) const INCOMPAT_RECOVER: u32 = 0x4;
