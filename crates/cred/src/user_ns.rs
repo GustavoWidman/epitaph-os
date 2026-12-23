@@ -8,7 +8,8 @@
 use alloc::sync::{Arc, Weak};
 
 use abi::Errno;
-use spin::{Mutex, Once};
+use lock::Mutex;
+use spin::Once;
 
 use crate::{quota::Quotas, Capability, Cred, Extent, IdMap, NsKind, Result};
 

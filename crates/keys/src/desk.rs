@@ -9,7 +9,7 @@ use core::fmt::Write;
 
 use abi::Errno;
 use cred::{Capability, Cred};
-use spin::{Mutex, MutexGuard};
+use lock::{Mutex, MutexGuard};
 
 use crate::held::Held;
 use crate::key::{

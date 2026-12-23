@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use abi::Errno;
 use cred::{Cred, WeakUserNs};
-use spin::Mutex;
+use lock::Mutex;
 
 use crate::Result;
 

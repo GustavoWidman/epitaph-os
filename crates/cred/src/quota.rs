@@ -2,7 +2,7 @@
 
 use alloc::collections::BTreeMap;
 
-use spin::Mutex;
+use lock::Mutex;
 
 /// The kinds of namespaces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
