@@ -745,7 +745,7 @@ pub(crate) const CONSOLE_TEST: &str = "services::console_level";
 
 /// The files of the disk suite that depend on the disk's device, which the
 /// boots on other devices run too.
-const DEVICE_TESTS: [&str; 12] = [
+const DEVICE_TESTS: [&str; 13] = [
     "block_device.sh",
     "block_ioctls",
     "direct_io",
@@ -755,6 +755,7 @@ const DEVICE_TESTS: [&str; 12] = [
     "hashes.sh",
     "mapped_direct.sh",
     "mount.sh",
+    "read_ahead",
     "sync_scope",
     "write_data",
     "write_sync",
@@ -762,7 +763,7 @@ const DEVICE_TESTS: [&str; 12] = [
 
 /// The files of the disk suite that the boot on Cairn runs too: all but the
 /// benchmarks and [`NOT_ON_CAIRN`].
-const CAIRN_TESTS: [&str; 68] = [
+const CAIRN_TESTS: [&str; 69] = [
     "access_lists_on_ext4",
     "access_times",
     "append_only_on_ext4",
@@ -809,6 +810,7 @@ const CAIRN_TESTS: [&str; 68] = [
     "psi_stalls",
     "random_reads",
     "range_writeback",
+    "read_ahead",
     "read_bytes",
     "remount",
     "reopen",
