@@ -158,7 +158,7 @@ pub fn drop_used(choice: &Choice, want: usize) -> usize {
 /// Drops up to about `want` clean cache pages no one maps where an allocation
 /// failed, and returns how many: those that a sweep finds, or else any. Never
 /// waits for a lock.
-pub(super) fn reclaim_at_once(want: usize) -> usize {
+pub fn reclaim_at_once(want: usize) -> usize {
     match sweep(&Choice::new(None), want) {
         0 => reclaim(want),
         dropped => dropped,

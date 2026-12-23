@@ -208,6 +208,8 @@ fn finish_boot() {
     netdev::bridge::start();
     psi::start();
     sched::load::start();
+    // The rest of a boot does this with the root filesystem.
+    mm::frame::set_reclaim(fs::caches::reclaim_at_once);
     test::run()
 }
 
