@@ -8,6 +8,26 @@ use crate::name::{Kind, Name};
 use crate::value::boolean;
 use crate::words;
 
+/// Where the link at `link` leads, whose text is `text`, if that is a device.
+/// The kernel makes the text of a link in `/sys/class`, `/sys/bus` or
+/// `/sys/dev` from the directories that the device is in, and the link itself
+/// is in directories too. So there is no other link on the way, and taking
+/// `..` by name gives what resolving each part would.
+pub fn target(link: &str, text: &str) -> Option<PathBuf> {
+    let mut parts: Vec<&str> = link.strip_prefix('/')?.split('/').collect();
+    parts.pop();
+    for part in text.split('/') {
+        match part {
+            // An absolute path is no text of the kernel's.
+            "" | "." => return None,
+            ".." => drop(parts.pop()?),
+            _ => parts.push(part),
+        }
+    }
+    let is_device = parts.len() > 2 && parts.starts_with(&["sys", "devices"]);
+    is_device.then(|| format!("/{}", parts.join("/")).into())
+}
+
 /// The names that a record gives its device: the directory in `/sys`, which
 /// `path` finds, the node, the links and the aliases. None without the tag of
 /// systemd. `uevent` reads the file of that name in the directory.
