@@ -14,7 +14,7 @@ part() { dd if="$1" bs=512 skip="$2" count="$3" 2> /dev/null; }
 grep -q "device-mapper" /proc/devices || fail "no major number"
 grep -q "236 device-mapper" /proc/misc || fail "no control device"
 dmsetup version | grep -q "Driver version: *4" || fail "$(dmsetup version)"
-for kind in linear crypt error zero; do
+for kind in linear crypt error flakey zero; do
     dmsetup targets | grep -q "^$kind " || fail "no $kind target"
 done
 
@@ -148,6 +148,37 @@ dmsetup create over --table "0 64 linear $two 4000"
 dd if=/tmp/new of=/dev/mapper/over conv=fsync 2> /dev/null
 dmsetup remove over
 part "$two" 4000 8 | cmp - /tmp/new || fail "the device below has what it had before"
+
+# One loses what is written, or fails, for some seconds out of so many.
+part /dev/zero 0 8 > /tmp/want
+dmsetup create flakey --table "0 64 zero"
+disk=/dev/mapper/flakey
+goes_wrong() {
+    dmsetup suspend flakey
+    dmsetup load flakey --table "0 64 flakey $two 4000 $*"
+    dmsetup resume flakey
+}
+put() { dd if=/tmp/want of=$disk conv=fsync; }
+goes_wrong 0 180 1 drop_writes
+same "$(dmsetup table flakey)" \
+    "0 64 flakey $(numbers "$two") 4000 0 180 1 drop_writes" "a flakey table"
+put 2> /dev/null
+part $disk 0 8 | cmp - /tmp/new || fail "a write that was to get lost did not"
+goes_wrong 0 180 1 error_writes
+refused put
+part $disk 0 8 | cmp - /tmp/new || fail "a write that failed was made"
+goes_wrong 0 180
+same "$(dmsetup table flakey)" \
+    "0 64 flakey $(numbers "$two") 4000 0 180 2 error_reads error_writes" "one that fails"
+refused put
+refused dd if=$disk of=/dev/null bs=4096 count=1
+goes_wrong 180 0 1 error_reads
+put 2> /dev/null
+part $disk 0 8 | cmp - /tmp/want || fail "a write while all is well got lost"
+dmsetup remove flakey
+part "$two" 4000 8 | cmp - /tmp/want || fail "the device below lacks a write"
+refused dmsetup create flakey --table "0 64 flakey $two 4000 0 0"
+refused dmsetup create flakey --table "0 64 flakey $two 4000 0 1 2 drop_writes error_writes"
 
 # A device keeps what it read while a program or a mount has it open, and
 # reads again after that. The filesystem does not use its last block.

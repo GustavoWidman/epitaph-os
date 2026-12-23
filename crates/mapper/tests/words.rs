@@ -48,6 +48,67 @@ fn a_line_comes_back_as_it_went_in() {
 }
 
 #[test]
+fn a_flakey_line_says_what_goes_wrong_and_when() {
+    for (line, written) in [
+        ("7:0 8 5 1", "5 1 2 error_reads error_writes"),
+        ("7:0 8 5 1 0", "5 1 2 error_reads error_writes"),
+        ("7:0 8 0 180 1 drop_writes", "0 180 1 drop_writes"),
+        ("7:0 8 180 0 1 Error_Writes", "180 0 1 error_writes"),
+        ("7:0 8 1 2 1 error_reads", "1 2 1 error_reads"),
+        (
+            "7:0 8 1 2 2 drop_writes error_reads",
+            "1 2 2 error_reads drop_writes",
+        ),
+    ] {
+        let flakey = Flakey::parse(line).unwrap_or_else(|err| panic!("{line}: {err:?}"));
+        assert_eq!((flakey.device, flakey.start), ("7:0", 8));
+        assert_eq!(flakey.faults.to_string(), written);
+    }
+    for bad in [
+        "",
+        "7:0",
+        "7:0 0",
+        "7:0 0 1",
+        "7:0 0 0 0",
+        "7:0 0 -1 1",
+        "7:0 0 4294967296 1",
+        "7:0 0 4294967295 1",
+        "7:0 0 0 1 1",
+        "7:0 0 0 1 x",
+        "7:0 0 0 1 2 drop_writes",
+        "7:0 0 0 1 1 drop_writes error_reads",
+        "7:0 0 0 1 2 drop_writes drop_writes",
+        "7:0 0 0 1 2 drop_writes error_writes",
+        "7:0 0 0 1 2 error_reads error_reads",
+        "7:0 0 0 1 5 corrupt_bio_byte 1 r 0 0",
+        "7:0 0 0 1 2 random_read_corrupt 1",
+        "7:0 0 0 1 18446744073709551615 drop_writes",
+    ] {
+        assert_eq!(error(Flakey::parse(bad)), Some(Errno::EINVAL), "{bad}");
+    }
+}
+
+#[test]
+fn a_flakey_disk_is_up_and_then_down() {
+    let ends = |line: &str, is_read: bool| {
+        let faults = Flakey::parse(line).unwrap().faults;
+        [0, 1, 2, 3, 4, 5].map(|seconds| faults.end(seconds, is_read))
+    };
+    let (up, lost, bad) = (None, Some(true), Some(false));
+    let both = [up, up, bad, up, up, bad];
+    assert_eq!(ends("7:0 0 2 1", true), both);
+    assert_eq!(ends("7:0 0 2 1", false), both);
+    assert_eq!(ends("7:0 0 2 1 1 drop_writes", true), [up; 6]);
+    assert_eq!(
+        ends("7:0 0 2 1 1 drop_writes", false),
+        [up, up, lost, up, up, lost]
+    );
+    assert_eq!(ends("7:0 0 0 180 1 error_writes", false), [bad; 6]);
+    assert_eq!(ends("7:0 0 0 180 1 error_reads", false), [up; 6]);
+    assert_eq!(ends("7:0 0 180 0", true), [up; 6]);
+}
+
+#[test]
 fn a_key_is_its_bytes_or_where_they_are() {
     let line = crypt("0 7:0 0");
     let Key::Bytes(bytes) = Crypt::parse(&line, 8).unwrap().key else {
