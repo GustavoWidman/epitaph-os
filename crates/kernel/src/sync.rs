@@ -38,6 +38,23 @@ pub fn relax() {
     spin_loop();
 }
 
+/// Fails if interrupts are let in under a lock that masks them, as it is let
+/// go of: a handler that takes the lock would wait for good. The guard that
+/// masked them lets them in, so it has to go after those taken later.
+#[inline(always)]
+fn check_masked() {
+    #[cfg(debug_assertions)]
+    if CurrentArch::cpu().disable_interrupts() {
+        came_back();
+    }
+}
+
+#[cfg(debug_assertions)]
+#[cold]
+fn came_back() -> ! {
+    panic!("interrupts came back under a lock that masks them");
+}
+
 /// A spinlock that masks interrupts on the local CPU while held, so an
 /// interrupt handler may take it too. A CPU that spins for it serves the
 /// TLB shootdowns other CPUs send it meanwhile, since the holder may be
@@ -152,6 +169,7 @@ impl<T> IrqSpinLockGuard<'_, T> {
     #[inline(always)]
     pub fn release_then(self, then: impl FnOnce()) {
         let guard = ManuallyDrop::new(self);
+        check_masked();
         guard.lock.locked.store(false, Ordering::Release);
         then();
         CurrentArch::cpu().restore_interrupts(guard.interrupts_enabled);
@@ -175,6 +193,7 @@ impl<T> DerefMut for IrqSpinLockGuard<'_, T> {
 impl<T> Drop for IrqSpinLockGuard<'_, T> {
     #[inline(always)]
     fn drop(&mut self) {
+        check_masked();
         self.lock.locked.store(false, Ordering::Release);
         CurrentArch::cpu().restore_interrupts(self.interrupts_enabled);
     }
@@ -394,6 +413,7 @@ impl<T, P> DerefMut for SplitLockGuard<'_, T, P> {
 impl<T, P> Drop for SplitLockGuard<'_, T, P> {
     #[inline]
     fn drop(&mut self) {
+        check_masked();
         self.lock.locked.store(false, Ordering::Release);
         CurrentArch::cpu().restore_interrupts(self.interrupts_enabled);
     }
@@ -425,6 +445,7 @@ impl<T, P> Deref for SharedGuard<'_, T, P> {
 impl<T, P> Drop for SharedGuard<'_, T, P> {
     #[inline]
     fn drop(&mut self) {
+        check_masked();
         self.part.held.store(false, Ordering::Release);
         CurrentArch::cpu().restore_interrupts(self.interrupts_enabled);
     }
