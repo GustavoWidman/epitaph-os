@@ -43,6 +43,7 @@ use super::{
 };
 use crate::{
     fs::nameless::socket_inode,
+    mm::asked,
     namespace::{Net, NetNs},
     netdev::{config::scope_of, ioctl},
     poll::Head,
@@ -374,13 +375,15 @@ pub struct RawSockets {
 }
 
 impl RawSockets {
-    fn add(&self, socket: &Arc<RawSocket>) {
+    fn add(&self, socket: &Arc<RawSocket>) -> Result<(), Errno> {
         let mut all = self.all.lock();
         all.retain(|socket| socket.strong_count() > 0);
+        asked::grow(&mut all, 1)?;
         all.push(Arc::downgrade(socket));
         self.open.store(all.len(), Ordering::Relaxed);
         self.taps
             .fetch_add(socket.is_tap().into(), Ordering::Relaxed);
+        Ok(())
     }
 
     fn remove(&self, socket: &RawSocket) {
@@ -613,12 +616,17 @@ impl RawSocket {
         })
     }
 
-    pub fn new(family: Family, protocol: u8, owner: Owner, net: NetNs) -> Arc<RawSocket> {
+    pub fn new(
+        family: Family,
+        protocol: u8,
+        owner: Owner,
+        net: NetNs,
+    ) -> Result<Arc<RawSocket>, Errno> {
         RawSocket::of(family, protocol, false, owner, net)
     }
 
     /// A socket for echo requests and their replies.
-    pub fn new_ping(family: Family, owner: Owner, net: NetNs) -> Arc<RawSocket> {
+    pub fn new_ping(family: Family, owner: Owner, net: NetNs) -> Result<Arc<RawSocket>, Errno> {
         let protocol = match family {
             Family::V4 => ip::ICMP,
             Family::V6 => ip::ICMPV6,
@@ -626,7 +634,13 @@ impl RawSocket {
         RawSocket::of(family, protocol, true, owner, net)
     }
 
-    fn of(family: Family, protocol: u8, ping: bool, owner: Owner, net: NetNs) -> Arc<RawSocket> {
+    fn of(
+        family: Family,
+        protocol: u8,
+        ping: bool,
+        owner: Owner,
+        net: NetNs,
+    ) -> Result<Arc<RawSocket>, Errno> {
         let socket = Arc::new(RawSocket {
             family,
             protocol,
@@ -660,8 +674,8 @@ impl RawSocket {
                 (Family::V6, true) => c"PINGv6",
             }),
         });
-        socket.net.inet.raw.add(&socket);
-        socket
+        socket.net.inet.raw.add(&socket)?;
+        Ok(socket)
     }
 
     fn flow(&self, options: &Common, local: Option<IpAddr>, dst: IpAddr) -> Flow {

@@ -44,6 +44,7 @@ use super::{
 };
 use crate::{
     fs::nameless::socket_inode,
+    mm::asked,
     namespace::{Net, NetNs},
     netdev::{ioctl, LOOPBACK},
     poll::Head,
@@ -100,10 +101,12 @@ impl Connections {
     /// Puts `socket` in the table under `key`. A connection in `TIME_WAIT`
     /// long enough under the same key gives its place up, as Linux's
     /// `tcp_tw_reuse` lets it on loopback, and comes back for the caller to
-    /// finish once it holds no lock.
+    /// finish once it holds no lock. `ENOMEM` if there is no memory for one
+    /// more.
     fn add(&self, key: Key, socket: Arc<TcpSocket>) -> Result<Option<Arc<TcpSocket>>, Errno> {
         let mut bucket = self.bucket(key).lock();
         let Some(index) = bucket.iter().position(|(held, _)| *held == key) else {
+            asked::grow(&mut bucket, 1)?;
             bucket.push((key, socket));
             return Ok(None);
         };
@@ -2546,17 +2549,27 @@ impl TcpSocket {
             state.pair = Some(end);
             *child.offer.lock() = Some(pair);
         }
-        let Ok(recycled) = tables.connections.add((local, remote), child.clone()) else {
+        let key = (local, remote);
+        let entry = child.entry(&state, local, false, Some(remote));
+        let added = tables.connections.add(key, child.clone());
+        let mut recycled = None;
+        let added = added.and_then(|old| {
+            recycled = old;
+            tables.tcp.add(entry)
+        });
+        if added.is_err() {
+            tables.connections.remove(key, &*child);
             drop(state);
+            if let Some(old) = recycled {
+                old.abort();
+            }
             if let Phase::Listening(listen) = &mut self.state.lock().phase {
                 if Arc::ptr_eq(&listen.gate, &gate) {
                     listen.half_open = listen.half_open.saturating_sub(1);
                 }
             }
             return;
-        };
-        let entry = child.entry(&state, local, false, Some(remote));
-        tables.tcp.add(entry);
+        }
         let sender = state.sender();
         if let Phase::Connected(connection) = &mut state.phase {
             connection.output(now(), &mut out.from(sender));
