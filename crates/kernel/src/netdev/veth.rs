@@ -27,6 +27,11 @@ impl Device for Veth {
         }
     }
 
+    /// What Linux says of the wire, whose speed is that of the machine.
+    fn speed_duplex(&self) -> Option<(u32, bool)> {
+        Some((10_000, true))
+    }
+
     /// The other end takes a super-segment whole.
     fn offloads(&self) -> Offloads {
         Offloads::ALL

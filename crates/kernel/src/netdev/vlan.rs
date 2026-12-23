@@ -93,6 +93,10 @@ impl Device for Vlan {
         }
     }
 
+    fn speed_duplex(&self) -> Option<(u32, bool)> {
+        self.lower.device()?.speed_duplex()
+    }
+
     fn offloads(&self) -> Offloads {
         Offloads::ALL
     }

@@ -205,6 +205,7 @@ fn finish_boot() {
     checksum_with_instructions();
     device::probe();
     netdev::backlog::start();
+    netdev::bridge::start();
     psi::start();
     sched::load::start();
     test::run()
@@ -217,6 +218,7 @@ fn finish_boot() {
     checksum_with_instructions();
     device::probe();
     netdev::backlog::start();
+    netdev::bridge::start();
     psi::start();
     sched::load::start();
     process::start_init()

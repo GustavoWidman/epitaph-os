@@ -2,7 +2,7 @@ use alloc::{boxed::Box, sync::Arc};
 use core::{
     cell::UnsafeCell,
     hint::spin_loop,
-    mem::ManuallyDrop,
+    mem::{self, ManuallyDrop},
     ops::{Deref, DerefMut},
     sync::atomic::{fence, AtomicBool, AtomicU32, Ordering},
     time::Duration,
@@ -701,16 +701,39 @@ impl<T: Clone> Publisher<'_, T> {
     /// Publishes `value`: every CPU reads it once this returns. A CPU that
     /// comes up later shares the writer's copy until the next one.
     pub fn publish(&mut self, value: T) {
-        let value = Arc::new(value);
-        for (cpu, slot) in self.slots.iter().enumerate() {
-            let copy = match percpu::get(cpu) {
-                Some(_) => Arc::new(T::clone(&value)),
-                None => value.clone(),
-            };
-            let old = slot.lock().replace(copy);
-            drop(old);
+        self.put(&mut Copies::new(value));
+    }
+
+    /// [`Publisher::publish`] for a value whose copies are there already.
+    /// They become those of what was published before, for the caller to let
+    /// go without the lock.
+    pub fn put(&mut self, copies: &mut Copies<T>) {
+        for (slot, copy) in self.slots.iter().zip(&mut copies.slots) {
+            mem::swap(&mut *slot.lock(), copy);
         }
-        *self.current = Some(value);
+        mem::swap(&mut *self.current, &mut copies.writer);
+    }
+}
+
+/// What a [`Published`] holds of a value: a copy for each CPU and one for who
+/// writes the next. Who makes them before it takes the writer lock keeps
+/// nobody waiting for that, and can wait for memory.
+pub struct Copies<T> {
+    writer: Option<Arc<T>>,
+    slots: [Option<Arc<T>>; MAX_CPUS],
+}
+
+impl<T: Clone> Copies<T> {
+    pub fn new(value: T) -> Self {
+        let value = Arc::new(value);
+        let copy = |cpu| match percpu::get(cpu) {
+            Some(_) => Arc::new(T::clone(&value)),
+            None => value.clone(),
+        };
+        Copies {
+            slots: core::array::from_fn(|cpu| Some(copy(cpu))),
+            writer: Some(value),
+        }
     }
 }
 

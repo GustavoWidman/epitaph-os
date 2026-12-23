@@ -6,16 +6,23 @@
 //! published for each CPU to read its own copy. The stations heard are split
 //! by their address over locks that a frame holds for one look each.
 //!
-//! A port forwards while it and the bridge are up and it has its link. The
-//! bridge's own link is there while some port forwards; its MAC is the
-//! lowest of its ports' and its MTU the smallest, unless an administrator
-//! chose them. [`Bridge::refresh`] brings all that in line after something
-//! about a port or the bridge changed.
+//! A port forwards while it and the bridge are up and it has its link, if
+//! the spanning tree lets it: see [`tree`]. The bridge's own link is there
+//! while some port forwards; its MAC is the lowest of its ports' and its MTU
+//! the smallest, unless an administrator chose them. [`Bridge::refresh`]
+//! brings all that in line after something about a port or the bridge
+//! changed.
 //!
-//! Lock order: a layout's writer, a configuration's writer, a shard of
-//! stations.
+//! Lock order: a configuration's writer, a bridge's speaker, a layout's
+//! writer, a shard of stations. A link is announced under the first, and what
+//! is said of a port has its place in the tree, so nobody announces one or
+//! changes a configuration with any of the others: [`Bridge::finish`] does
+//! that once they are free.
+
+mod tree;
 
 use alloc::{
+    boxed::Box,
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -30,6 +37,7 @@ use filter::context::Hook;
 use net::{
     bridge::{Audience, Flags, Heard, Origin, State, Station, Stations, Switch},
     netlink::{ifla_br, ifla_brport},
+    spanning_tree::Wanted,
     wire::{
         ethernet::{ethertype, Mac},
         ipv6,
@@ -38,6 +46,8 @@ use net::{
 };
 use spin::Once;
 
+pub use self::tree::{start, PortReport, Report};
+use self::tree::{Outcome, Speaker};
 use super::{
     above, backlog, Count, Device, Frame, Kind, Link, Offloads, Port, What, ETHERNET_MTU, MIN_MTU,
 };
@@ -61,6 +71,17 @@ const SWEEP: Duration = Duration::from_secs(10);
 /// spanning trees, which pass here, pauses, which never do, and others, which
 /// pass if the administrator says so.
 const RESERVED: [u8; 5] = [0x01, 0x80, 0xc2, 0x00, 0x00];
+/// `BR_KERNEL_STP` and `BR_USER_STP`, what [`ifla_br::STP_STATE`] is when it
+/// is not zero, and `BR_STP_MODE_USER`, which chooses the second.
+pub mod stp {
+    pub const KERNEL: u64 = 1;
+    pub const USER: u64 = 2;
+    pub const MODE_USER: u64 = 1;
+}
+
+/// The forward delays a spanning tree may have.
+const TREE_DELAYS: (u64, u64) = (200, 3000);
+
 /// Where spanning trees speak.
 pub const GROUP_ADDRESS: Mac = Mac([0x01, 0x80, 0xc2, 0x00, 0x00, 0x00]);
 
@@ -74,8 +95,7 @@ pub struct Setting {
     /// What it is until somebody sets it.
     pub initial: u64,
     /// The least and the most it may be; a setting that only a bridge with
-    /// the spanning tree or multicast protocols would use is kept for who
-    /// reads it.
+    /// the multicast protocols would use is kept for who reads it.
     pub range: (u64, u64),
 }
 
@@ -99,14 +119,15 @@ const ANY: (u64, u64) = (0, u64::MAX);
 const FLAG: (u64, u64) = (0, 1);
 
 /// Times are in hundredths of a second.
-pub const SETTINGS: [Setting; 33] = {
+pub const SETTINGS: [Setting; 34] = {
     use ifla_br::*;
     [
-        setting(FORWARD_DELAY, 4, "forward_delay", 1500, (0, 3000)),
+        setting(FORWARD_DELAY, 4, "forward_delay", 1500, ANY),
         setting(HELLO_TIME, 4, "hello_time", 200, (100, 1000)),
         setting(MAX_AGE, 4, "max_age", 2000, (600, 4000)),
         setting(AGEING_TIME, 4, "ageing_time", 30000, (0, u32::MAX as u64)),
-        setting(STP_STATE, 4, "stp_state", 0, (0, u32::MAX as u64)),
+        setting(STP_MODE, 4, "", 0, (0, 2)),
+        setting(STP_STATE, 4, "stp_state", 0, ANY),
         setting(PRIORITY, 2, "priority", 32768, (0, 65535)),
         setting(VLAN_FILTERING, 1, "vlan_filtering", 0, FLAG),
         setting(
@@ -211,7 +232,7 @@ pub const PORT_SETTINGS: [Setting; 13] = {
     use ifla_brport::*;
     [
         setting(PRIORITY, 2, "priority", 32, (0, 63)),
-        setting(COST, 4, "path_cost", 2, (1, 200_000_000)),
+        setting(COST, 4, "path_cost", 100, (1, 65535)),
         setting(GUARD, 1, "bpdu_guard", 0, FLAG),
         setting(PROTECT, 1, "root_block", 0, FLAG),
         setting(FAST_LEAVE, 1, "multicast_fast_leave", 0, FLAG),
@@ -237,12 +258,34 @@ pub struct Member {
     /// The port and the bridge were up, with a link, when the bridge looked
     /// last: it starts to forward when that comes to be.
     works: bool,
+    /// An administrator chose the path cost: it follows the speed no more.
+    chosen_cost: bool,
+}
+
+/// The path cost of a port, by the speed of its link.
+fn cost_of(port: &Port) -> u64 {
+    let speed = port.device().and_then(|device| device.speed_duplex());
+    match speed.map(|(speed, _)| speed) {
+        Some(100) => 19,
+        Some(1000) => 5,
+        Some(2500) => 4,
+        Some(5000) => 3,
+        Some(10_000) => 2,
+        Some(speed) if speed > 10_000 && speed != u32::MAX => 1,
+        _ => 100,
+    }
 }
 
 impl Member {
     pub fn get(&self, kind: u16) -> u64 {
         let at = PORT_SETTINGS.iter().position(|s| s.kind == kind);
         at.map_or(0, |at| self.values[at])
+    }
+
+    fn put(&mut self, kind: u16, value: u64) {
+        if let Some(at) = PORT_SETTINGS.iter().position(|s| s.kind == kind) {
+            self.values[at] = value;
+        }
     }
 
     /// The identifier of port `number` in the spanning tree.
@@ -263,6 +306,9 @@ pub struct Layout {
     /// ports or an administrator say them.
     mac: Option<Mac>,
     mtu: usize,
+    /// How long a station that nobody hears counts while the spanning tree
+    /// changes.
+    hurried: Option<Duration>,
 }
 
 impl Layout {
@@ -275,6 +321,7 @@ impl Layout {
             values: core::array::from_fn(|at| SETTINGS[at].initial),
             mac: None,
             mtu: ETHERNET_MTU,
+            hurried: None,
         }
     }
 
@@ -285,14 +332,31 @@ impl Layout {
 
     /// Sets what the attribute `kind` names: `EOPNOTSUPP` for one there is
     /// not, `ERANGE` for a value it cannot have.
-    pub fn set(&mut self, kind: u16, value: u64) -> Result<(), Errno> {
+    pub fn set(&mut self, kind: u16, mut value: u64) -> Result<(), Errno> {
+        let speaks = self.get(ifla_br::STP_STATE);
         let at = SETTINGS.iter().position(|s| s.kind == kind);
         let at = at.ok_or(Errno::EOPNOTSUPP)?;
         let (least, most) = SETTINGS[at].range;
         if !(least..=most).contains(&value) {
             return Err(Errno::ERANGE);
         }
+        let (shortest, longest) = TREE_DELAYS;
         match kind {
+            ifla_br::FORWARD_DELAY if speaks != 0 && !(shortest..=longest).contains(&value) => {
+                return Err(Errno::ERANGE);
+            }
+            ifla_br::STP_MODE if speaks != 0 && value != self.values[at] => {
+                return Err(Errno::EBUSY);
+            }
+            ifla_br::STP_STATE if value != 0 && speaks != 0 => value = speaks,
+            ifla_br::STP_STATE if value != 0 => {
+                value = match self.get(ifla_br::STP_MODE) {
+                    stp::MODE_USER => stp::USER,
+                    _ => stp::KERNEL,
+                };
+                let delay = self.get(ifla_br::FORWARD_DELAY);
+                self.set(ifla_br::FORWARD_DELAY, delay.clamp(shortest, longest))?;
+            }
             ifla_br::VLAN_FILTERING => self.switch.vlan_filtering = value != 0,
             ifla_br::VLAN_PROTOCOL => {
                 let protocol = value as u16;
@@ -339,15 +403,21 @@ impl Layout {
         if !(least..=most).contains(&value) {
             return Err(Errno::ERANGE);
         }
-        self.members[at].values[found] = value;
+        let member = &mut self.members[at];
+        member.values[found] = value;
+        member.chosen_cost |= kind == ifla_brport::COST;
         Ok(())
     }
 
-    /// Puts a port in the state `raw` names: `ENETDOWN` for one that does not
-    /// work, unless that state is off. The states between off and on are
-    /// for a program that speaks for the spanning tree, and are on without.
+    /// Puts a port in the state `raw` names: `EBUSY` if the spanning tree
+    /// does that, and `ENETDOWN` for one that does not work, unless that
+    /// state is off. The states between off and on are for a program that
+    /// speaks for the spanning tree, and are on without.
     pub fn set_state(&mut self, at: usize, raw: u8) -> Result<(), Errno> {
         let mut state = State::new(raw).ok_or(Errno::EINVAL)?;
+        if self.get(ifla_br::STP_STATE) == stp::KERNEL {
+            return Err(Errno::EBUSY);
+        }
         if state != State::Disabled {
             if !self.members[at].works {
                 return Err(Errno::ENETDOWN);
@@ -361,7 +431,14 @@ impl Layout {
     }
 
     pub fn ageing(&self) -> Duration {
-        Duration::from_millis(self.get(ifla_br::AGEING_TIME) * 10)
+        let usual = || Duration::from_millis(self.get(ifla_br::AGEING_TIME) * 10);
+        self.hurried.unwrap_or_else(usual)
+    }
+
+    /// Whether the bridge has a link: some port forwards.
+    fn carrier(&self) -> bool {
+        let mut ports = self.switch.ports.iter();
+        ports.any(|port| port.state == State::Forwarding)
     }
 
     /// The identifier of the bridge in the spanning tree.
@@ -384,6 +461,10 @@ pub struct Bridge {
     me: Weak<Bridge>,
     /// The bridge's own interface.
     own: Once<Weak<Port>>,
+    /// The spanning tree, while there is one.
+    speaker: IrqSpinLock<Option<Box<Speaker>>>,
+    /// The thread is to look at it, and will.
+    called: AtomicBool,
     layout: Published<Layout>,
     /// An administrator chose the address or the MTU of the bridge's
     /// interface: it follows the ports no more.
@@ -460,6 +541,7 @@ impl Bridge {
             mac: Mac::ZERO,
             mtu: MAX_MTU,
             works: false,
+            chosen_cost: false,
         };
         next.members.insert(at, member);
         published.publish(next);
@@ -489,20 +571,10 @@ impl Bridge {
         let Some(interface) = own.interface() else {
             return;
         };
-        let Some((changed, closed, new)) = self.follow_ports(&own) else {
+        let Some(outcome) = self.follow_ports(&own) else {
             return;
         };
-        if !closed.is_empty() {
-            self.sweep(|_, _, station| {
-                station.origin == Origin::Learned && closed.contains(&station.port)
-            });
-        }
-        for port in changed {
-            port.announce();
-        }
-        if new {
-            above::follow(&own, None);
-        }
+        self.finish(&own, outcome, || ());
         // The layout is read again under the configuration's lock: of two
         // that follow the ports at once, the last sees what both are to.
         let _ = interface.net.change(|draft| {
@@ -517,35 +589,55 @@ impl Bridge {
         });
     }
 
-    /// Brings the layout in line for [`Bridge::refresh`]: the ports whose
-    /// state changed, the numbers of those that are closed, and whether the
-    /// interface `own` found its carrier or lost it.
+    /// Does what is left when the ports have followed something, and calls
+    /// `rest` between two ports.
+    fn finish(&self, own: &Port, outcome: Outcome, mut rest: impl FnMut()) {
+        let closed = outcome.closed;
+        if !closed.is_empty() {
+            self.sweep(|_, _, station| {
+                station.origin == Origin::Learned && closed.contains(&station.port)
+            });
+        }
+        for port in outcome.changed {
+            port.announce();
+            rest();
+        }
+        if outcome.turned {
+            own.announce();
+            above::follow(own, None);
+        }
+        self.speak(outcome.messages, rest);
+    }
+
+    /// Brings the layout in line for [`Bridge::refresh`], and the spanning
+    /// tree, which the interface `own` has if its settings say so.
     // Apart, so that the stack holds no layout while others follow.
     #[inline(never)]
-    fn follow_ports(&self, own: &Port) -> Option<(Vec<Arc<Port>>, Vec<u16>, bool)> {
+    fn follow_ports(&self, own: &Port) -> Option<Outcome> {
         let link = own.link()?;
-        let mut changed = Vec::new();
-        let mut closed = Vec::new();
-        let new = {
+        let mut outcome = Outcome::default();
+        {
+            let mut speaker = self.speaker.lock();
             let mut published = self.layout.lock();
             let mut next = Layout::clone(published.current()?);
-            for (port, member) in next.switch.ports.iter_mut().zip(&mut next.members) {
+            let mut wanted = Vec::with_capacity(next.members.len());
+            for (port, member) in next.switch.ports.iter().zip(&mut next.members) {
                 let held = member.port.link();
                 let there = held.as_ref().is_some_and(Link::is_up) && member.port.carrier();
-                let works = link.is_up() && there;
-                let state = match (works, member.works, port.state) {
-                    (false, ..) => State::Disabled,
-                    (true, false, State::Disabled) => State::Forwarding,
-                    (true, _, state) => state,
-                };
-                member.works = works;
-                if state != port.state {
-                    port.state = state;
-                    changed.push(member.port.clone());
-                    if state == State::Disabled {
-                        closed.push(port.number);
-                    }
+                if there && !member.chosen_cost {
+                    member.put(ifla_brport::COST, cost_of(&member.port));
                 }
+                let works = link.is_up() && there;
+                let worked = core::mem::replace(&mut member.works, works);
+                wanted.push(Wanted {
+                    number: port.number,
+                    works,
+                    before: worked.then_some(port.state),
+                    cost: member.get(ifla_brport::COST) as u32,
+                    id: member.id(port.number),
+                    guard: member.get(ifla_brport::GUARD) != 0,
+                    root_block: member.get(ifla_brport::PROTECT) != 0,
+                });
                 if let Some(held) = held {
                     member.mac = held.interface.mac;
                     member.mtu = held.mtu;
@@ -561,12 +653,42 @@ impl Bridge {
             let mtus = next.members.iter().map(|member| member.mtu);
             next.mtu = mtus.min().unwrap_or(ETHERNET_MTU).max(MIN_MTU);
             self.know_own(&next, link.interface.mac);
-            let open = |port: &net::bridge::Port| port.state != State::Disabled;
-            let carrier = next.switch.ports.iter().any(open);
+            if speaker.is_none() {
+                *speaker = Speaker::new(&next);
+            }
+            match speaker.as_deref_mut() {
+                Some(speaker) => {
+                    speaker.align(&next, link.is_up(), &wanted);
+                    speaker.lead(&mut next, &mut outcome);
+                    outcome.messages.extend(speaker.tree.take_messages());
+                    speaker.arm(self);
+                }
+                None => {
+                    // A program that speaks for the tree opens them.
+                    let first = match next.get(ifla_br::STP_STATE) {
+                        stp::USER => State::Blocking,
+                        _ => State::Forwarding,
+                    };
+                    for (at, port) in wanted.iter().enumerate() {
+                        let state = match (port.works, port.before) {
+                            (false, _) => State::Disabled,
+                            (true, before) => before.unwrap_or(first),
+                        };
+                        outcome.put(&mut next, at, state);
+                    }
+                }
+            }
+            if speaker
+                .as_ref()
+                .is_some_and(|speaker| speaker.tree.is_idle())
+            {
+                *speaker = None;
+            }
+            let carrier = next.carrier();
             published.publish(next);
-            own.change_carrier(carrier)
-        };
-        Some((changed, closed, new))
+            outcome.turned = own.note_carrier(carrier);
+        }
+        Some(outcome)
     }
 
     /// Makes the addresses of the bridge and of its ports, and no others,
@@ -636,11 +758,15 @@ impl Bridge {
         let port = &layout.switch.ports[from];
         let drop = || layout.members[from].port.count(Count::ReceiveDropped);
         let header = frame.header;
+        if header.dst.0[..5] == RESERVED && !passes(&layout, header.dst.0[5]) {
+            // A port that is blocked listens to the tree all the same.
+            if header.dst == GROUP_ADDRESS && header.src.is_unicast() {
+                self.hear_tree(number, &frame);
+            }
+            return;
+        }
         if !matches!(port.state, State::Learning | State::Forwarding) || !header.src.is_unicast() {
             return drop();
-        }
-        if header.dst.0[..5] == RESERVED && !passes(&layout, header.dst.0[5]) {
-            return;
         }
         if !self.pass(&layout, Some(from), None, &mut frame, Hook::Prerouting) {
             return drop();
@@ -861,6 +987,7 @@ impl Bridge {
 
     /// The bridge's interface is gone.
     pub(super) fn end(&self) {
+        *self.speaker.lock() = None;
         if let Some(key) = self.sweeping.lock().take() {
             timer::cancel(key);
         }
@@ -962,6 +1089,8 @@ pub fn port(chosen: bool) -> Arc<Port> {
     let bridge = Arc::new_cyclic(|me| Bridge {
         me: me.clone(),
         own: Once::new(),
+        speaker: IrqSpinLock::new(None),
+        called: AtomicBool::new(false),
         layout: Published::new(),
         chosen_mac: AtomicBool::new(chosen),
         chosen_mtu: AtomicBool::new(false),

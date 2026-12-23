@@ -213,6 +213,7 @@ pub mod ifla_br {
     pub const MULTI_BOOLOPT: u16 = 46;
     pub const FDB_N_LEARNED: u16 = 48;
     pub const FDB_MAX_LEARNED: u16 = 49;
+    pub const STP_MODE: u16 = 50;
 }
 
 /// `IFLA_INFO_SLAVE_DATA` and `IFLA_PROTINFO` of a port of a bridge.

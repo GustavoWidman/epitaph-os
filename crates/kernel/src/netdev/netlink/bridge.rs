@@ -124,7 +124,7 @@ fn message(
         out.bytes(ifla::ADDRESS, &interface.mac.0);
         if master.is_some() {
             out.nested(ifla::PROTINFO | NESTED, |out| {
-                info::port_data(out, &layout, interface);
+                info::port_data(out, bridge, &layout, interface);
             });
         }
         if filter & (WITH_VLANS | WITH_VLAN_RANGES) != 0 {
