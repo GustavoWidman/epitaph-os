@@ -16,7 +16,10 @@ use alloc::{
 use core::net::IpAddr;
 
 use super::{Flow, Found, Hop, Prefix, Route, Table, Tables};
-use crate::nexthop::Leads;
+use crate::{
+    nexthop::Leads,
+    pieces::{Edit, Pieces},
+};
 
 /// What goes from the routes.
 #[derive(Clone)]
@@ -113,8 +116,9 @@ struct Pending {
 #[derive(Clone, Default)]
 pub(super) struct Leaving {
     pending: VecDeque<Pending>,
-    /// The table and the destination that the first of them came to.
-    last: Option<(u32, Prefix)>,
+    /// The table and the destination that the first of them came to, and how
+    /// many of the routes there it left behind it.
+    last: Option<((u32, Prefix), usize)>,
 }
 
 impl Leaving {
@@ -191,12 +195,39 @@ impl Leaving {
     }
 }
 
+impl Fate {
+    /// Gives `tell` what is told of `route`.
+    fn edit(self, route: &Route, tell: &mut impl FnMut(News)) -> Edit<Route> {
+        match self {
+            Fate::Stays => Edit::Keep,
+            Fate::Goes(is_quiet) => {
+                if !is_quiet {
+                    tell(News::Gone(route.clone()));
+                }
+                Edit::Remove
+            }
+            Fate::Becomes(changed, is_told) => {
+                if is_told {
+                    tell(News::Changed(changed.clone()));
+                }
+                Edit::Replace(changed)
+            }
+        }
+    }
+}
+
 /// How much one step does.
 pub struct Budget {
     /// How many routes it looks at,
     pub looks: usize,
-    /// and how many it changes. Those to one destination go together.
+    /// and how many it changes.
     pub changes: usize,
+}
+
+impl Budget {
+    fn is_spent(&self) -> bool {
+        self.looks == 0 || self.changes == 0
+    }
 }
 
 impl Tables {
@@ -227,20 +258,43 @@ impl Tables {
         let mut last = leaving.last;
         // These keep the nodes that the walk is at, as the tables change.
         let tables = self.tables.clone();
-        let is_over = lists(&tables, last, |table, routes| {
-            if budget.looks == 0 || budget.changes == 0 {
+        let is_over = lists(&tables, last.map(|(place, _)| place), |table, routes| {
+            if budget.is_spent() {
                 return false;
             }
             let place = (table, routes[0].dst);
-            budget.looks = budget.looks.saturating_sub(routes.len());
-            let stays = |route: &Route| matches!(sweep.fate(route), Fate::Stays);
-            let changes = routes.iter().filter(|route| !stays(route)).count();
-            if changes > 0 && !done.contains(&place) {
-                budget.changes = budget.changes.saturating_sub(changes);
-                self.settle_with(place, |route| sweep.fate(route), &mut tell);
+            let behind = last.filter(|(last, _)| *last == place);
+            let mut at = behind.map_or(0, |(_, behind)| behind);
+            let mut stop = None;
+            if !done.contains(&place) {
+                // Nothing is copied where every route stays.
+                let changes = |route: &Route| !matches!(sweep.fate(route), Fate::Stays);
+                let mut stays = 0;
+                for route in routes.from(at) {
+                    if stays == budget.looks || changes(route) {
+                        stop = Some(at + stays);
+                        break;
+                    }
+                    stays += 1;
+                }
+                budget.looks -= stays;
+                at += stays;
             }
-            last = Some(place);
-            true
+            if stop.is_some() && !budget.is_spent() {
+                stop = self.edit(place.0, place.1, |list| {
+                    list.edit(at, |route| {
+                        if budget.is_spent() {
+                            return Edit::Stop;
+                        }
+                        budget.looks -= 1;
+                        let fate = sweep.fate(route);
+                        budget.changes -= usize::from(!matches!(fate, Fate::Stays));
+                        fate.edit(route, &mut tell)
+                    })
+                });
+            }
+            last = Some((place, stop.unwrap_or(usize::MAX)));
+            stop.is_none()
         });
         self.forget_empty_tables();
         let leaving = Arc::make_mut(self.leaving.as_mut().expect("it is not over"));
@@ -279,44 +333,26 @@ impl Tables {
         mut tell: impl FnMut(News),
     ) {
         self.edit(id, dst, |list| {
-            list.retain_mut(|route| match fate(route) {
-                Fate::Stays => true,
-                Fate::Goes(is_quiet) => {
-                    if !is_quiet {
-                        tell(News::Gone(route.clone()));
-                    }
-                    false
-                }
-                Fate::Becomes(changed, is_told) => {
-                    *route = changed;
-                    if is_told {
-                        tell(News::Changed(route.clone()));
-                    }
-                    true
-                }
-            });
+            list.edit(0, |route| fate(route).edit(route, &mut tell));
         });
     }
 }
 
-/// Offers `visit` the routes to each destination in each of `tables`, behind
-/// the table and the destination `last`, until it returns `false`. Returns
-/// whether it never did.
+/// Offers `visit` the routes to each destination in each of `tables`, from
+/// those of the table to the destination `first` on, until it returns `false`.
+/// Returns whether it never did.
 fn lists(
-    tables: &[Table],
-    last: Option<(u32, Prefix)>,
-    mut visit: impl FnMut(u32, &[Route]) -> bool,
+    tables: &Pieces<Table>,
+    first: Option<(u32, Prefix)>,
+    mut visit: impl FnMut(u32, &Pieces<Route>) -> bool,
 ) -> bool {
-    let first = last.map_or(0, |(id, _)| tables.partition_point(|table| table.id < id));
-    tables[first..].iter().all(|table| {
-        let last = last.filter(|(id, _)| *id == table.id).map(|(_, dst)| dst);
+    let table = first.map_or(0, |(id, _)| tables.partition_point(|table| table.id < id));
+    tables.from(table).all(|table| {
+        let first = first.filter(|(id, _)| *id == table.id).map(|(_, dst)| dst);
         [false, true].into_iter().all(|v6| {
-            let is_past = last.is_some_and(|dst| dst.addr.is_ipv6() && !v6);
-            let after = last.filter(|dst| dst.addr.is_ipv6() == v6);
-            is_past
-                || table.lists(v6, after, |routes| {
-                    after == Some(routes[0].dst) || visit(table.id, routes)
-                })
+            let is_past = first.is_some_and(|dst| dst.addr.is_ipv6() && !v6);
+            let first = first.filter(|dst| dst.addr.is_ipv6() == v6);
+            is_past || table.lists(v6, first, |routes| visit(table.id, routes))
         })
     })
 }
@@ -568,5 +604,37 @@ mod tests {
         assert_eq!(looks.load(core::sync::atomic::Ordering::Relaxed), 11_000);
         assert!((28..=30).contains(&steps), "{steps} steps");
         assert_eq!(listed(&tables).len(), 9000);
+    }
+
+    /// A step ends among the routes to one destination, and the next goes on
+    /// there.
+    #[test]
+    fn a_step_ends_within_a_destination() {
+        let dst = Prefix::new(Ipv4Addr::new(10, 0, 0, 1).into(), 32).unwrap();
+        let mut tables = Tables::new();
+        for metric in 0..1000 {
+            let mut route = Route::new(table::MAIN, dst, Kind::Unicast);
+            (route.metric, route.oif) = (metric, 1 + metric % 2);
+            tables.insert(route, Insert::ADD).unwrap();
+        }
+        tables.sweep(Sweep::Routes {
+            takes: Arc::new(|route| route.oif == 2),
+            is_quiet: false,
+        });
+        let (mut told, mut steps) = (Vec::new(), 0);
+        while tables.is_sweeping() {
+            let before = told.len();
+            let (looks, changes) = if steps % 2 == 0 { (1000, 7) } else { (30, 100) };
+            tables.go_on(&mut Budget { looks, changes }, |news| match news {
+                News::Gone(route) => told.push(route.metric),
+                News::Changed(_) => unreachable!(),
+            });
+            assert!(told.len() - before <= changes.min(looks / 2));
+            assert_eq!(listed(&tables).len(), 500);
+            steps += 1;
+        }
+        assert!(told.into_iter().eq((0..500).map(|n| 2 * n + 1)));
+        assert!(steps > 40);
+        assert_eq!(tables.at(table::MAIN, dst).len(), 500);
     }
 }

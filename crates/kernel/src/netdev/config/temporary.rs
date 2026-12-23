@@ -2,6 +2,7 @@
 //! address. Only the newest one schedules a successor.
 use super::*;
 use address_flags::{DEPRECATED, MANAGETEMPADDR, TEMPORARY};
+use net::pieces::Pieces;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Temporary {
@@ -12,7 +13,7 @@ pub(super) struct Temporary {
 
 impl Draft {
     pub(super) fn remove_temporary(&mut self, public: &Address) {
-        let children: Vec<_> = self
+        let children: Pieces<_> = self
             .config
             .addresses_of(public.ifindex)
             .filter(|a| {
