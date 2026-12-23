@@ -104,6 +104,10 @@ fn find(report: &mut impl FnMut(&str, f64)) {
             must(call(Sys::sched_getscheduler, [number]), "getscheduler");
         });
         report(name, micros);
+        let micros = least_micros_per(5000, || {
+            must(call(Sys::kill, [number, 0]), "kill");
+        });
+        report(&format!("{name}_kill"), micros);
     }
     for child in others {
         // SAFETY: a plain call.

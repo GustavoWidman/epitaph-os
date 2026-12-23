@@ -810,7 +810,7 @@ impl Inode for ProcInode {
                 _ => {
                     let named = |number| {
                         let pid = self.view.namespace.id(number)?;
-                        Some((pid, pid::find(pid)?))
+                        Some((pid, process::find_any(pid)?))
                     };
                     match parse_pid(name).and_then(named) {
                         Some((pid, found)) => {
@@ -833,7 +833,7 @@ impl Inode for ProcInode {
             Node::Dir(Dir::Pid(pid)) => pid::lookup(pid, Scope::Process, name)?,
             Node::Dir(Dir::Thread(tid)) => pid::lookup(tid, Scope::Thread, name)?,
             Node::Dir(Dir::Tasks(pid)) => {
-                let process = pid::find(pid).ok_or(Errno::ENOENT)?;
+                let process = process::find_any(pid).ok_or(Errno::ENOENT)?;
                 let tid = parse_pid(name)
                     .and_then(|number| self.view.namespace.id(number))
                     .filter(|tid| pid::tids(&process).contains(tid));
@@ -930,7 +930,7 @@ impl Inode for ProcInode {
             Node::Dir(Dir::Pid(pid)) => entries.extend(pid::entries(pid, Scope::Process)),
             Node::Dir(Dir::Thread(tid)) => entries.extend(pid::entries(tid, Scope::Thread)),
             Node::Dir(Dir::Tasks(pid)) => {
-                for tid in pid::tids(&*pid::find(pid).ok_or(Errno::ENOENT)?) {
+                for tid in pid::tids(&*process::find_any(pid).ok_or(Errno::ENOENT)?) {
                     let number = self.view.namespace.shown(tid);
                     let directory = Node::Dir(Dir::Thread(tid));
                     entries.push((format!("{number}").into_bytes(), directory));

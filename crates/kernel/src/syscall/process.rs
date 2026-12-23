@@ -870,9 +870,7 @@ pub fn prctl(frame: &mut TrapFrame, option: u32, [arg2, arg3, arg4, arg5]: [u64;
                 PR_SET_PTRACER_ANY => Some(Exception::Anyone),
                 pid => {
                     let pid = process::named(pid as Pid).ok_or(Errno::EINVAL)?;
-                    let named = process::find(pid)
-                        .or_else(|| process::find_thread_end(pid).map(|(process, _)| process))
-                        .ok_or(Errno::EINVAL)?;
+                    let named = process::find_any(pid).ok_or(Errno::EINVAL)?;
                     Some(Exception::Process(Arc::downgrade(&named)))
                 }
             };

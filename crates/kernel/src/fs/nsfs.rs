@@ -129,10 +129,7 @@ pub fn install(namespace: Namespace) -> Result<u64> {
 fn renumbered(from: &PidNs, to: &PidNs, number: u64, whole: bool) -> Result<u64> {
     let number = i32::try_from(number).map_err(|_| Errno::ESRCH)?;
     let id = from.id(number).ok_or(Errno::ESRCH)?;
-    let process = match process::find(id) {
-        Some(process) => process,
-        None => process::find_thread_end(id).ok_or(Errno::ESRCH)?.0,
-    };
+    let process = process::find_any(id).ok_or(Errno::ESRCH)?;
     let id = if whole { process.pid() } else { id };
     Ok(to.number(id).ok_or(Errno::ESRCH)? as u64)
 }

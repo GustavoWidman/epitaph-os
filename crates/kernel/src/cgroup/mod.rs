@@ -376,9 +376,7 @@ fn named(tid: Pid) -> Result<Arc<Process>, Errno> {
         return Ok(process::current().process().clone());
     }
     let tid = process::named(tid).ok_or(Errno::ESRCH)?;
-    process::find(tid)
-        .or_else(|| process::find_thread_end(tid).map(|(process, _)| process))
-        .ok_or(Errno::ESRCH)
+    process::find_any(tid).ok_or(Errno::ESRCH)
 }
 
 /// Whether `doer` may put a process of group `from` in group `to`, and
