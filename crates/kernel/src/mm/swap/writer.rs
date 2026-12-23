@@ -203,8 +203,8 @@ fn run() {
 }
 
 /// Frees memory until there is room again, or nothing more can go, which is
-/// `false`. What `memory.low` protects goes only once programs have to wait
-/// for memory.
+/// `false`. What `memory.low` protects stays: a program that waits for memory
+/// takes it, after files that others use, which the writer leaves alone.
 fn make_room() -> bool {
     /// The pages it looks for at a time, among files first.
     const AT_ONCE: u64 = 1024;
@@ -225,10 +225,7 @@ fn make_room() -> bool {
                 false => files,
             }
         };
-        let gone = match frame::shortage() {
-            0 => memory::above_low(take),
-            _ => memory::in_depth(None, take),
-        };
+        let gone = memory::above_low(take);
         if is_full {
             HOPELESS.store(true, Ordering::Relaxed);
         }
