@@ -69,5 +69,7 @@ rec {
   epitaph = pkgs.symlinkJoin {
     name = "epitaph-${version}";
     paths = [ kernel loader init ];
+    # A machine can fetch all of it, and needs no builder even for the links.
+    allowSubstitutes = true;
   };
 }
