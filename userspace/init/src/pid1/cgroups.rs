@@ -301,6 +301,17 @@ impl Cgroups {
             memory: number("memory.current"),
             memory_peak: number("memory.peak"),
             tasks: number("pids.current"),
+            swap: number("memory.swap.current"),
+            swap_peak: number("memory.swap.peak"),
+            available: memory_available(&group.path),
+            oom_kills: read("memory.events").and_then(|text| number_after(&text, "oom_kill ")),
+            managed_oom_kills: match sys::get_xattr(&group.path, "user.oomd_ooms") {
+                Ok(None) => Some(0),
+                Ok(Some(value)) => std::str::from_utf8(&value)
+                    .ok()
+                    .and_then(|text| text.parse().ok()),
+                Err(_) => None,
+            },
         }
     }
 
@@ -446,6 +457,31 @@ fn read_again(file: &mut File) -> Option<String> {
     file.rewind().ok()?;
     file.read_to_string(&mut text).ok()?;
     Some(text)
+}
+
+/// What the processes of a group may still take: the least that is left below
+/// a limit of the group or of one above it, and of the machine.
+fn memory_available(group: &str) -> Option<u64> {
+    let read = |path: &str| fs::read_to_string(path).ok();
+    let machine = read("/proc/meminfo")?;
+    let kilobytes = |key: &str| {
+        let line = machine.lines().find_map(|line| line.strip_prefix(key))?;
+        line.split_whitespace().next()?.parse::<u64>().ok()
+    };
+    let mut available = kilobytes("MemAvailable:")?.saturating_mul(1024);
+    let mut path = group;
+    while path.len() > ROOT.len() && path.starts_with(ROOT) {
+        let number = |file: &str| {
+            let text = read(&format!("{path}/{file}"))?;
+            text.trim().parse::<u64>().ok()
+        };
+        let limits = [number("memory.max"), number("memory.high")];
+        if let Some(limit) = limits.into_iter().flatten().min() {
+            available = available.min(limit.saturating_sub(number("memory.current")?));
+        }
+        path = &path[..path.rfind('/')?];
+    }
+    Some(available)
 }
 
 /// The number after `key` in a file with one on each line.

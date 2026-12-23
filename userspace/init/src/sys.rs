@@ -779,6 +779,29 @@ pub fn set_xattr(path: &str, name: &str, value: &[u8]) -> io::Result<()> {
     .map(drop)
 }
 
+/// The value of an attribute of up to 32 bytes, `None` if there is none.
+pub fn get_xattr(path: &str, name: &str) -> io::Result<Option<Vec<u8>>> {
+    let path = c_string(path);
+    let name = c_string(name);
+    let mut value = [0u8; 32];
+    // SAFETY: path and name are NUL-terminated C strings, and value takes value.len() bytes.
+    let size = unsafe {
+        libc::lgetxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.as_mut_ptr().cast(),
+            value.len(),
+        )
+    };
+    match usize::try_from(size) {
+        Ok(size) => Ok(Some(value[..size.min(value.len())].to_vec())),
+        Err(_) => match io::Error::last_os_error() {
+            error if error.raw_os_error() == Some(libc::ENODATA) => Ok(None),
+            error => Err(error),
+        },
+    }
+}
+
 pub fn remove_xattr(path: &str, name: &str) -> io::Result<()> {
     let path = c_string(path);
     let name = c_string(name);

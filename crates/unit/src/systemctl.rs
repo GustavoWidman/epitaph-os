@@ -208,6 +208,15 @@ pub struct Usage {
     pub memory: Option<u64>,
     pub memory_peak: Option<u64>,
     pub tasks: Option<u64>,
+    pub swap: Option<u64>,
+    pub swap_peak: Option<u64>,
+    /// How much more the unit may take before it meets a limit of its own or
+    /// of a slice above it.
+    pub available: Option<u64>,
+    /// The processes the kernel ended for lack of memory.
+    pub oom_kills: Option<u64>,
+    /// How often `systemd-oomd` ended the processes.
+    pub managed_oom_kills: Option<u64>,
 }
 
 /// The scope that systemd puts itself in.

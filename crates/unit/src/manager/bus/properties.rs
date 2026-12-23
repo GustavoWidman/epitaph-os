@@ -961,6 +961,19 @@ const CGROUP: Table<Unit> = &[
     row("MemoryAccounting", "b", |unit, _| {
         Bool(unit.resources.memory_accounting)
     }),
+    // Nothing counts what a unit reads, writes, sends or receives, or what it
+    // keeps in compressed swap.
+    row("IOAccounting", "b", |_, _| Bool(false)),
+    row("IPAccounting", "b", |_, _| Bool(false)),
+    row("IOReadBytes", "t", |_, _| U64(INFINITY)),
+    row("IOReadOperations", "t", |_, _| U64(INFINITY)),
+    row("IOWriteBytes", "t", |_, _| U64(INFINITY)),
+    row("IOWriteOperations", "t", |_, _| U64(INFINITY)),
+    row("IPIngressBytes", "t", |_, _| U64(INFINITY)),
+    row("IPIngressPackets", "t", |_, _| U64(INFINITY)),
+    row("IPEgressBytes", "t", |_, _| U64(INFINITY)),
+    row("IPEgressPackets", "t", |_, _| U64(INFINITY)),
+    row("MemoryZSwapCurrent", "t", |_, _| U64(INFINITY)),
     row("MemoryPressureWatch", "s", |unit, _| {
         string(unit.resources.memory_pressure.watch.as_str())
     }),
@@ -1061,6 +1074,21 @@ const USAGE: Table<Usage> = &[
     }),
     row("TasksCurrent", "t", |usage, _| {
         U64(usage.tasks.unwrap_or(INFINITY))
+    }),
+    row("MemorySwapCurrent", "t", |usage, _| {
+        U64(usage.swap.unwrap_or(INFINITY))
+    }),
+    row("MemorySwapPeak", "t", |usage, _| {
+        U64(usage.swap_peak.unwrap_or(INFINITY))
+    }),
+    row("MemoryAvailable", "t", |usage, _| {
+        U64(usage.available.unwrap_or(INFINITY))
+    }),
+    row("OOMKills", "t", |usage, _| {
+        U64(usage.oom_kills.unwrap_or(INFINITY))
+    }),
+    row("ManagedOOMKills", "t", |usage, _| {
+        U64(usage.managed_oom_kills.unwrap_or(INFINITY))
     }),
 ];
 

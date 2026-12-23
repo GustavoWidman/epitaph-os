@@ -333,9 +333,17 @@ impl Property {
                     .map_or("", Propagation::as_str)
                     .into(),
                 "CPUUsageNSec" | "MemoryCurrent" | "MemoryPeak" | "TasksCurrent"
+                | "MemorySwapCurrent" | "MemorySwapPeak" | "MemoryZSwapCurrent"
+                | "MemoryAvailable" | "IOReadBytes" | "IOReadOperations" | "IOWriteBytes"
+                | "IOWriteOperations"
                     if *n == INFINITY =>
                 {
                     "[not set]".into()
+                }
+                "IPIngressBytes" | "IPIngressPackets" | "IPEgressBytes" | "IPEgressPackets"
+                    if *n == INFINITY =>
+                {
+                    "[no data]".into()
                 }
                 "ManagedOOMMemoryPressureDurationUSec" if *n == INFINITY => "[not set]".into(),
                 _ if is_date(name) => timestamp(*n, zone),

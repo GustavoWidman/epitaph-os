@@ -236,7 +236,9 @@ fn signature(name: &str) -> &'static str {
         | "LockPersonality"
         | "MemoryDenyWriteExecute"
         | "RemoveIPC"
-        | "Delegate" => "b",
+        | "Delegate"
+        | "IOAccounting"
+        | "IPAccounting" => "b",
         "NFailedUnits"
         | "NNames"
         | "NJobs"
@@ -268,6 +270,20 @@ fn signature(name: &str) -> &'static str {
         | "MemoryPeak"
         | "TasksCurrent"
         | "CPUUsageNSec"
+        | "MemorySwapCurrent"
+        | "MemorySwapPeak"
+        | "MemoryZSwapCurrent"
+        | "MemoryAvailable"
+        | "OOMKills"
+        | "ManagedOOMKills"
+        | "IOReadBytes"
+        | "IOReadOperations"
+        | "IOWriteBytes"
+        | "IOWriteOperations"
+        | "IPIngressBytes"
+        | "IPIngressPackets"
+        | "IPEgressBytes"
+        | "IPEgressPackets"
         | "LastTriggerUSecMonotonic"
         | "NextElapseUSecRealtime"
         | "NextElapseUSecMonotonic" => "t",
@@ -375,6 +391,7 @@ fn a_service_reports_its_job_then_its_invocation_and_usage() {
         tasks: Some(3),
         memory: Some(4096),
         memory_peak: Some(8192),
+        ..Usage::default()
     };
     let inputs = Inputs {
         usage: Some(&usage),
@@ -1315,6 +1332,7 @@ mod calls {
                     memory: Some(10),
                     memory_peak: Some(11),
                     tasks: Some(1),
+                    ..Usage::default()
                 },
                 2,
             )
@@ -1352,6 +1370,11 @@ mod calls {
                         | "MemoryCurrent"
                         | "MemoryPeak"
                         | "TasksCurrent"
+                        | "MemorySwapCurrent"
+                        | "MemorySwapPeak"
+                        | "MemoryAvailable"
+                        | "OOMKills"
+                        | "ManagedOOMKills"
                         | "NFileDescriptorStore"
                 );
                 assert_eq!(measurements.get(), u32::from(live), "{interface}.{key}");
@@ -3526,8 +3549,14 @@ fn a_setting_nobody_applies_has_no_property() {
     let id = world.manager.look_up(&Name::new("a.service"));
     let service = unit(&world, "a.service", "Service");
     let not_applied = [exec::NOT_APPLIED, resources::NOT_APPLIED].concat();
+    // Tools read whether these are counted. Nothing is, so false is the truth,
+    // and SettingsNotApplied still names one for a unit that asks for it.
+    let answered = ["IOAccounting", "IPAccounting"];
     for name in &not_applied {
-        assert!(!service.contains_key(name), "{name}");
+        match answered.contains(name) {
+            true => assert_eq!(service[*name], Value::Bool(false), "{name}"),
+            false => assert!(!service.contains_key(name), "{name}"),
+        }
     }
     let show = world.manager.properties(id);
     assert!(

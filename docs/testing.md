@@ -1017,6 +1017,8 @@ nix develop -c cargo xtask test nixos::home_manager nixos-systemd::home_manager 
 
 `nixos::analyze_security` has `systemd-analyze security` judge, under both managers, services with `DynamicUser=` that never ran or ran before, one by one and all of them together.
 
+`nixos::unit_accounting` reads what `systemctl show` says of the memory, the reads and writes and the traffic of a service, a socket and a timer under both managers, which have to name the same properties and write them alike.
+
 `nixos::kill_value` sends a signal with a value to a service under both managers and reads with `strace` what arrived.
 
 `nixos::log_level` reads and sets the level with `systemctl log-level` under both managers and counts what the manager writes about a service at each.
