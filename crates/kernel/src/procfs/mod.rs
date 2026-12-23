@@ -709,10 +709,12 @@ impl Inode for ProcInode {
         }
     }
 
-    /// What a process keeps from others is not opened for them at all.
+    /// What a process keeps from others is not opened for them at all, and
+    /// neither is a setting that only who may set it reads.
     fn check_open(&self, access: Access) -> Result<()> {
         self.check_entry()?;
         match self.live()? {
+            node if node.is_secret() && self.withholds(access) => Err(Errno::EACCES),
             Node::File(File::Pid(pid, file)) => pid::check_open(pid, file, access),
             Node::File(File::FdInfo(pid, _)) => pid::check_fdinfo(pid),
             _ => Ok(()),

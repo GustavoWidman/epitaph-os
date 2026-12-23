@@ -3,6 +3,7 @@
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 
+use cases::identity::{cap, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH};
 use cases::raw::{EACCES, EINVAL, EPERM};
 use std::io::Write;
 
@@ -27,6 +28,20 @@ fn setting(key: &str, mode: u32, initial: i32, values: &[i32], bad: &[&str]) {
             inherited.write_all(b"1").unwrap_err().raw_os_error(),
             Some(EPERM)
         );
+    });
+    // The rights to any file are none to a setting.
+    cases::identity::isolated(|| {
+        let kept = cap(CAP_DAC_OVERRIDE) | cap(CAP_DAC_READ_SEARCH);
+        cases::identity::become_user_with(1000, 1000, &[], kept);
+        let error = |result: std::io::Result<()>| result.unwrap_err().raw_os_error();
+        assert_eq!(error(fs::write(&path, "1")), Some(EACCES), "{key}");
+        if mode == 0o600 {
+            assert_eq!(
+                error(fs::File::open(&path).map(drop)),
+                Some(EACCES),
+                "{key}"
+            );
+        }
     });
     fs::write(&path, format!("{initial:#x}")).unwrap();
     assert_eq!(get(), format!("{initial}\n"));
