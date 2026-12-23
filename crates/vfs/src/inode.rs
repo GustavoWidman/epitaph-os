@@ -274,6 +274,27 @@ pub struct Created {
     pub view: Option<Arc<dyn Inode>>,
 }
 
+/// What an open directory keeps of its listing beside the cookie. With a new
+/// one a listing goes on from any cookie, too.
+#[derive(Debug, Default)]
+pub struct Listing {
+    /// The last name that the caller took: where several have the same cookie,
+    /// the listing goes on behind it.
+    pub after: Vec<u8>,
+    /// The offset of the open directory behind that name, the only one from
+    /// which the name counts.
+    pub(crate) offset: u64,
+    /// Whether the cookies are those of the layers of an overlay, merged, and
+    /// not of one of them. `None` before the listing began.
+    pub merged: Option<bool>,
+    /// That of the directory in a layer.
+    pub below: Option<Box<Listing>>,
+}
+
+/// The end of a listing whose cookies are hashes: larger than each of them,
+/// and with the offsets of `.` and `..` before it the largest file offset.
+pub const LISTING_END: u64 = i64::MAX as u64 - 2;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteAt {
     Offset(u64),
@@ -1377,6 +1398,26 @@ pub trait Inode: Any + Send + Sync {
         _room: usize,
         _emit: &mut dyn FnMut(DirEntry<'_>) -> bool,
     ) -> Option<Result<()>> {
+        None
+    }
+
+    /// [`Inode::readdir`] for a caller that lists the directory in pieces and
+    /// keeps `listing` from one to the next. A caller that stops, or takes
+    /// less than it got, sets [`Listing::after`] to its last name. An inode
+    /// that has this has `readdir` as well.
+    fn readdir_from(
+        &self,
+        _listing: &mut Listing,
+        cookie: u64,
+        emit: &mut dyn FnMut(DirEntry<'_>) -> bool,
+    ) -> Result<()> {
+        self.readdir(cookie, emit)
+    }
+
+    /// The cookie at the end of a listing, where it does not go on when names
+    /// are added. `None` where it does, behind the last entry. Only a directory
+    /// is asked.
+    fn listing_end(&self) -> Option<u64> {
         None
     }
 

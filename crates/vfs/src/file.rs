@@ -5,6 +5,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt;
+use core::mem;
 use core::ops::{BitAnd, BitOr, Bound, Range};
 use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 
@@ -21,8 +22,8 @@ use crate::path::{Path, STATX_ATTRS_KNOWN, STATX_BASIC_STATS, STATX_SIZE};
 use crate::position::Position;
 use crate::xattr::SocketXattrs;
 use crate::{
-    Access, Cred, Dev, DirectIo, Errno, FileType, Flow, Inode, Metadata, Refresh, Result, RunSink,
-    SetAttr, TimeSet, Told, WriteAt, WriteErrors, PAGE_SIZE,
+    Access, Cred, Dev, DirectIo, Errno, FileType, Flow, Inode, Listing, Metadata, Refresh, Result,
+    RunSink, SetAttr, SleepyMutex, TimeSet, Told, WriteAt, WriteErrors, PAGE_SIZE,
 };
 
 /// Appends the next bytes that a program writes to a buffer, which has room
@@ -568,6 +569,8 @@ pub struct OpenFile {
     io: Io,
     flags: AtomicU32,
     pub(crate) offset: Position,
+    /// Used by who holds the offset.
+    listing: SleepyMutex<Option<Box<Listing>>>,
     /// What the kernel keeps with the description, once it needs to.
     attachment: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
     /// What hears of the description going away: `epoll` interests in it.
@@ -860,6 +863,7 @@ impl OpenFile {
             io,
             flags: AtomicU32::new(flags.0 & !OPEN_ONLY),
             offset: Position::default(),
+            listing: SleepyMutex::new(None),
             attachment: Mutex::new(None),
             release_hooks: Mutex::default(),
             unlock: Once::new(),
@@ -1716,6 +1720,13 @@ impl OpenFile {
         }
     }
 
+    /// [`Inode::listing_end`] of an open directory.
+    fn listing_end(&self) -> Option<u64> {
+        let path = self.path.as_ref()?;
+        let inode = self.inode()?;
+        (path.file_type() == FileType::Directory).then(|| inode.listing_end())?
+    }
+
     /// `lseek`. Directories accept the offsets `getdents64` reported.
     pub fn seek(&self, offset: i64, whence: Whence) -> Result<u64> {
         let size = match &self.io {
@@ -1736,10 +1747,14 @@ impl OpenFile {
                     return Ok(at);
                 }
                 let inode = self.inode_of_path()?;
-                if whence != Whence::Set && whence != Whence::Cur {
+                let is_from_end = whence != Whence::Set && whence != Whence::Cur;
+                if is_from_end {
                     inode.refresh(STATX_SIZE, Refresh::AsNeeded)?;
                 }
-                inode.metadata().size as i64
+                match is_from_end.then(|| self.listing_end()).flatten() {
+                    Some(end) => offset_of(end) as i64,
+                    None => inode.metadata().size as i64,
+                }
             }
         };
         let position = self.offset.hold()?;
@@ -1795,14 +1810,20 @@ impl OpenFile {
         if path.is_unlinked() || inode.is_removed() {
             return Err(Errno::ENOENT);
         }
-        // The offset is not held across the listing, which may sleep on a
-        // disk.
-        let position = self.offset.hold()?.get();
+        // Held across the listing, so that no two calls get the same entries.
+        let offset = self.offset.hold()?;
+        let mut listing = self.listing.lock();
+        let listing = listing.get_or_insert_default();
+        let position = offset.get();
+        if position != listing.offset {
+            listing.after.clear();
+        }
         let room = buf.len();
         let mut out = DirentWriter {
             buf,
             written: 0,
             position,
+            last: None,
             full: false,
         };
         let listed = inode.list_itself(position, room, &mut |entry| {
@@ -1822,14 +1843,29 @@ impl OpenFile {
             out.push(parent, Some(FileType::Directory), b"..", 2);
         }
         if !out.full && !own {
-            inode.readdir(out.position - 2, &mut |entry| {
-                out.push(entry.ino, entry.file_type, entry.name, entry.next + 2)
+            let dots = out.last.take();
+            inode.readdir_from(listing, out.position - 2, &mut |entry| {
+                out.push(
+                    entry.ino,
+                    entry.file_type,
+                    entry.name,
+                    offset_of(entry.next),
+                )
             })?;
+            if let Some(name) = out.last_name() {
+                listing.after.clear();
+                listing.after.extend_from_slice(name);
+            }
+            out.last = out.last.or(dots);
+            if let Some(end) = inode.listing_end().filter(|_| !out.full) {
+                out.go_on_at(offset_of(end));
+            }
         }
         if out.written == 0 && out.full {
             return Err(Errno::EINVAL);
         }
-        self.offset.hold()?.set(out.position);
+        listing.offset = out.position;
+        offset.set(out.position);
         Ok(out.written)
     }
 
@@ -1947,11 +1983,19 @@ pub fn gathered(len: usize, gather: Gather) -> Result<Bytes> {
 /// The `d_type` of an entry whose type the filesystem does not tell.
 const DT_UNKNOWN: u8 = 0;
 
+/// The file offset of a directory where a listing goes on from `cookie`: 0 and
+/// 1 are those of `.` and `..`.
+fn offset_of(cookie: u64) -> u64 {
+    cookie + 2
+}
+
 struct DirentWriter<'a> {
     buf: &'a mut [u8],
     written: usize,
     /// The offset that resumes after the last record written.
     position: u64,
+    /// Where the last record is, and how long its name is.
+    last: Option<(usize, usize)>,
     full: bool,
 }
 
@@ -1971,8 +2015,23 @@ impl DirentWriter<'_> {
         record.fill(0);
         record[..Dirent64::NAME_OFFSET].copy_from_slice(head.as_bytes());
         record[Dirent64::NAME_OFFSET..][..name.len()].copy_from_slice(name);
+        self.last = Some((self.written, name.len()));
         self.written += len;
         self.position = next;
         true
+    }
+
+    fn last_name(&self) -> Option<&[u8]> {
+        let (at, len) = self.last?;
+        Some(&self.buf[at + Dirent64::NAME_OFFSET..][..len])
+    }
+
+    /// Has the offset after the last record be `next`.
+    fn go_on_at(&mut self, next: u64) {
+        if let Some((at, _)) = self.last {
+            let offset = at + mem::offset_of!(Dirent64, d_off);
+            self.buf[offset..offset + 8].copy_from_slice(&next.to_ne_bytes());
+        }
+        self.position = next;
     }
 }
