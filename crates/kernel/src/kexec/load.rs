@@ -130,6 +130,22 @@ pub fn parse(file: &[u8]) -> Result<KernelImage<'_>, Errno> {
     })
 }
 
+/// Fails if programs cannot go on under the next kernel, which may start
+/// without them all the same. This kernel leaves none to another one, so there
+/// is always a reason.
+pub fn check_programs(kernel: &KernelImage<'_>) -> Result<(), Errno> {
+    let why = kexec::takes_programs(kernel).err();
+    let why: &dyn Display = match &why {
+        Some(why) => why,
+        None => &"this kernel leaves none to another",
+    };
+    log!(
+        Error,
+        "Epitaph cannot keep programs under the next kernel: {why}"
+    );
+    Err(Errno::EOPNOTSUPP)
+}
+
 /// Where the memory for the next kernel comes from. Without a place for the
 /// notes of that one it is anywhere, and [`check_layout`] has the last word.
 pub fn supply() -> Supply {

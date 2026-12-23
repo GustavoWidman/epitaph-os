@@ -38,6 +38,9 @@ const NO_INITRAMFS: u64 = 1 << 2;
 const DEBUG: u64 = 1 << 3;
 const NO_CMA: u64 = 1 << 4;
 const FORCE_DTB: u64 = 1 << 5;
+/// Epitaph's own: the programs go on under the next kernel. Linux has its
+/// flags from the lowest bit on, and answers `EINVAL` to this one.
+const KEEP_PROGRAMS: u64 = 1 << 31;
 /// What asks for nothing that would be different here.
 const IGNORED: u64 = DEBUG | NO_CMA | FORCE_DTB;
 
@@ -92,7 +95,7 @@ pub fn file_load(
     if DISABLED.load(Ordering::Relaxed) != 0 {
         return Err(Errno::EPERM);
     }
-    if flags & !(UNLOAD | ON_CRASH | NO_INITRAMFS | IGNORED) != 0 {
+    if flags & !(UNLOAD | ON_CRASH | NO_INITRAMFS | IGNORED | KEEP_PROGRAMS) != 0 {
         return Err(Errno::EINVAL);
     }
     let _turn = Turn::take()?;
@@ -105,6 +108,9 @@ pub fn file_load(
     }
     let kernel = load::read_kernel(kernel)?;
     let image = load::parse(&kernel)?;
+    if flags & KEEP_PROGRAMS != 0 {
+        load::check_programs(&image)?;
+    }
     let mut supply = load::supply();
     let initramfs = match flags & NO_INITRAMFS {
         0 => Some(load::read_initramfs(initramfs, &mut supply)?),
