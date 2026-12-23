@@ -5779,14 +5779,21 @@ impl Inode for Node {
     }
 
     fn readlink(&self) -> vfs::Result<Vec<u8>> {
-        let raw = self.raw();
+        let raw = self.raw.lock();
         if raw.file_type() != ext4::FileType::Symlink {
             return Err(Errno::EINVAL);
         }
         if let Some(target) = raw.fast_symlink(self.shared.block_size).map_err(report)? {
-            return Ok(target.to_vec());
+            // The heap is asked only once the lock is let go.
+            let mut short = [0; ext4::BLOCK_LEN];
+            let len = target.len();
+            short[..len].copy_from_slice(target);
+            drop(raw);
+            return Ok(short[..len].to_vec());
         }
-        self.shared.fs.read().read_link(&raw).map_err(report)
+        let copy = raw.clone();
+        drop(raw);
+        self.shared.fs.read().read_link(&copy).map_err(report)
     }
 
     fn privileged(&self) -> bool {
