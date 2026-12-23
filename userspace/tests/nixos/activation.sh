@@ -1,5 +1,6 @@
 # Both managers install the same wrappers and account database.
 set -eu
+export PATH=/run/current-system/sw/bin:$PATH
 test -u /run/wrappers/bin/su
 test -x /run/wrappers/bin/newuidmap
 test "$(stat -c '%a:%G' /etc/shadow)" = 640:shadow
@@ -51,7 +52,16 @@ if [ "$(cat /etc/test-suite)" = nixos ]; then
             *" sysinit.target "*|*" basic.target "*) echo "nginx still waits for After=$after"; exit 1 ;;
         esac
     }
-    narrow
+    full() {
+        after=$(systemctl show -P After nginx.service)
+        for unit in sysinit.target basic.target; do
+            case " $after " in
+                *" $unit "*) ;;
+                *) echo "nginx missing $unit in After=$after"; exit 1 ;;
+            esac
+        done
+    }
+    full
     snapshots() {
         journalctl -b --no-pager -o cat | grep -Fc "using the generation's unit snapshot"
     }
@@ -62,7 +72,19 @@ if [ "$(cat /etc/test-suite)" = nixos ]; then
     systemctl daemon-reload
     journalctl --sync
     test "$(snapshots)" -gt "$before"
+    full
+    # A generation with the other setting, as far as the manager can see.
+    setting=/run/current-system/epitaph-manager
+    trap 'umount "$setting"; systemctl daemon-reload' EXIT
+    echo barriers=narrow > /run/narrow
+    mount --bind /run/narrow "$setting"
+    systemctl daemon-reload
     narrow
+    trap - EXIT
+    umount "$setting"
+    rm /run/narrow
+    systemctl daemon-reload
+    full
     systemctl is-active nginx.service
     for target in sysinit.target basic.target multi-user.target; do
         systemctl is-active "$target"
