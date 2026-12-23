@@ -181,6 +181,10 @@ impl transmit::Ring for Tx {
         &slot.frame
     }
 
+    fn frame_mut(slot: &mut Slot) -> &mut Frame {
+        &mut slot.frame
+    }
+
     fn queue(slot: Box<Slot>) -> Pending {
         Pending::Intel(slot)
     }

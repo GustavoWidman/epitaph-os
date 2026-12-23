@@ -927,7 +927,9 @@ impl Bridge {
             let longest = frame.filter.as_ref().map_or(0, |meta| meta.longest);
             let too_long = frame.packet.len() > member.mtu && frame.packet.gso.is_none();
             if longest != 0 && too_long {
-                for packet in pieces(&frame.packet, member.mtu, longest) {
+                let mut pieces = pieces(&frame.packet, member.mtu, longest);
+                frame.packet.leave_charge_to(&mut pieces);
+                for packet in pieces {
                     backlog::send(&member.port, Frame::new(frame.header, packet));
                 }
                 return;

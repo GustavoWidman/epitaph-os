@@ -180,7 +180,7 @@ impl Device for Tun {
         self.count_queues().0.max(1)
     }
 
-    fn transmit(&self, frame: Frame) {
+    fn transmit(&self, mut frame: Frame) {
         let queue = self.queues.get().and_then(|queues| {
             let at = frame
                 .packet
@@ -190,6 +190,8 @@ impl Device for Tun {
                 .unwrap_or_else(|| self.steering.choose(&frame.packet, queues.enabled.len()));
             queues.enabled.get(at).cloned()
         });
+        // A program may leave it there for as long as it likes.
+        frame.packet.charge = None;
         let room = self.room.load(Ordering::Relaxed);
         if !queue.is_some_and(|queue| queue.push(frame, room)) {
             if let Some(port) = self.port.get().and_then(Weak::upgrade) {

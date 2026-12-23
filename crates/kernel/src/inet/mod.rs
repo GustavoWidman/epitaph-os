@@ -1633,13 +1633,21 @@ fn fragments(mut packet: Packet, mtu: usize) -> Result<Vec<Packet>, Box<Packet>>
             return Err(Box::new(packet));
         };
         let cut = segments.into_iter().map(|segment| fragments(segment, mtu));
-        let cut = cut.collect::<Result<Vec<_>, _>>();
-        return cut.map(|cut| cut.concat()).map_err(|_| Box::new(packet));
+        let Ok(cut) = cut.collect::<Result<Vec<_>, _>>() else {
+            return Err(Box::new(packet));
+        };
+        let mut fragments = cut.concat();
+        packet.leave_charge_to(&mut fragments);
+        return Ok(fragments);
     }
     if packet.checksum == Checksum::Missing && net::gso::finish_checksum(&mut packet).is_err() {
         return Err(Box::new(packet));
     }
-    frag::fragment(&packet, mtu, fragment_id(&packet)).map_err(|_| Box::new(packet))
+    let Ok(mut fragments) = frag::fragment(&packet, mtu, fragment_id(&packet)) else {
+        return Err(Box::new(packet));
+    };
+    packet.leave_charge_to(&mut fragments);
+    Ok(fragments)
 }
 
 /// An id for the fragments of `packet`, which no other machine can guess:
@@ -1794,7 +1802,15 @@ pub fn receive(
 /// A packet arriving: for this machine, for a group, which reaches UDP and
 /// ICMP only, or for another machine.
 #[inline]
-fn input(config: &Config, packet: Packet, entrance: Entrance, meta: &mut Meta, out: &mut Queue) {
+fn input(
+    config: &Config,
+    mut packet: Packet,
+    entrance: Entrance,
+    meta: &mut Meta,
+    out: &mut Queue,
+) {
+    // It arrived. A socket or a reassembly may keep it for any time.
+    packet.charge = None;
     let Entrance {
         link, host, kind, ..
     } = entrance;

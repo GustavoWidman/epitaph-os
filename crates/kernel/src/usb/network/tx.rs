@@ -39,6 +39,10 @@ impl transmit::Ring for Tx {
     fn frame(slot: &Outgoing) -> &Frame {
         &slot.frame
     }
+
+    fn frame_mut(slot: &mut Outgoing) -> &mut Frame {
+        &mut slot.frame
+    }
     fn queue(slot: Box<Outgoing>) -> Pending {
         Pending::Software(slot)
     }

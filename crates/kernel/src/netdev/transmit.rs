@@ -26,6 +26,7 @@ pub trait Ring {
     fn prepare(frame: Frame) -> Option<Box<Self::Slot>>;
     /// Borrow the frame for accounting and classification.
     fn frame(slot: &Self::Slot) -> &Frame;
+    fn frame_mut(slot: &mut Self::Slot) -> &mut Frame;
     /// Wrap a prepared slot for the queueing discipline.
     fn queue(slot: Box<Self::Slot>) -> Pending;
     /// Recover a slot queued by this driver.
@@ -71,9 +72,20 @@ impl<R: Ring> Transmit<R> {
         }
     }
 
-    fn add(&mut self, slot: Box<R::Slot>) -> Result<(), Box<R::Slot>> {
-        let len = R::frame(&slot).len();
-        self.ring.add(slot)?;
+    /// Puts `slot` on the ring, where its packet no longer takes anything of
+    /// its socket's send buffer. A ring that is not full gives finished frames
+    /// back only with the next send, so a socket that waited for that might
+    /// wait for ever, and an interrupt for each frame would cost more than the
+    /// exact count is worth. What bounds a socket here is the ring's byte
+    /// limit: behind it frames wait in the discipline, with their charge.
+    fn add(&mut self, mut slot: Box<R::Slot>) -> Result<(), Box<R::Slot>> {
+        let frame = R::frame_mut(&mut slot);
+        let len = frame.len();
+        let charge = frame.packet.charge.take();
+        if let Err(mut slot) = self.ring.add(slot) {
+            R::frame_mut(&mut slot).packet.charge = charge;
+            return Err(slot);
+        }
         self.limit.sent(len);
         Ok(())
     }
