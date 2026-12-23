@@ -13,8 +13,13 @@
 //! csum_offset`.
 //!
 //! [`finish_checksum`] computes one that nothing on the way out will.
+//!
+//! All of them work on the packet inside for one that a tunnel sends whole,
+//! [`Packet::inner`], and keep the headers around it right: the lengths, the
+//! ids, the checksum of an IPv4 header, and that of a UDP header if there is
+//! one, as its field says by not being zero.
 
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 use core::net::IpAddr;
 
 use crate::{
@@ -39,7 +44,7 @@ pub const MOST_DATAGRAMS: usize = 128;
 /// Whether a super-segment is one of UDP and not of TCP.
 #[inline]
 pub fn is_udp(packet: &Packet) -> bool {
-    let front = packet.front();
+    let front = packet.front().get(packet.inner()..).unwrap_or_default();
     let at = match front.first() {
         Some(first) if first >> 4 == 4 => 9,
         _ => 6,
@@ -47,7 +52,98 @@ pub fn is_udp(packet: &Packet) -> bool {
     front.get(at) == Some(&protocol::UDP)
 }
 
-/// The headers of a whole TCP or UDP packet.
+/// The header of IP in front of the packet inside, and that of UDP if it is
+/// in one.
+struct Outer {
+    src: IpAddr,
+    dst: IpAddr,
+    header_len: usize,
+    /// The id, and whether each piece has another: nobody cuts those that
+    /// may not be.
+    v4: Option<(u16, bool)>,
+    udp: Option<usize>,
+}
+
+impl Outer {
+    /// `None` if nothing is around the packet.
+    fn parse(packet: &Packet) -> Result<Option<Outer>> {
+        let inner = packet.inner();
+        if inner == 0 {
+            return Ok(None);
+        }
+        let (front, length) = (packet.front(), packet.len());
+        let (src, dst, protocol, header_len, v4) = match front.first().map(|byte| byte >> 4) {
+            Some(4) => {
+                let header = ipv4::Header::parse_unchecked(front, length)?;
+                let v4 = (header.id, !header.dont_fragment);
+                let (src, dst) = (header.src.into(), header.dst.into());
+                (src, dst, header.protocol, header.header_len, Some(v4))
+            }
+            Some(6) => {
+                let header = ipv6::Header::parse(front, length)?;
+                let (src, dst) = (header.src.into(), header.dst.into());
+                (src, dst, header.protocol, header.upper_offset, None)
+            }
+            _ => return Err(Malformed::BadField),
+        };
+        let udp = (protocol == protocol::UDP).then_some(header_len);
+        if header_len + udp.map_or(0, |_| udp::HEADER) > inner {
+            return Err(Malformed::BadField);
+        }
+        Ok(Some(Outer {
+            src,
+            dst,
+            header_len,
+            v4,
+            udp,
+        }))
+    }
+
+    /// Computes the checksum of the UDP header, if it is to have one. That of
+    /// `inside` is right by now or gets right on the way, so what the bytes
+    /// from there on add up to is known.
+    fn finish(&self, packet: &mut Packet, inside: &Headers) {
+        let Some(at) = self.udp else {
+            return;
+        };
+        let length = packet.len() - at;
+        let rest = !inside.pseudo_sum(packet.len() - inside.upper);
+        let front = packet.front_mut(inside.end);
+        let field = at + 6..at + 8;
+        if front[field.clone()] == [0, 0] {
+            return;
+        }
+        front[field.clone()].fill(0);
+        let mut sum = Sum::new();
+        sum.add_pseudo(self.src, self.dst, protocol::UDP, length);
+        sum.add(&front[at..inside.upper]);
+        sum.add(&rest.to_be_bytes());
+        // Zero says that there is none.
+        let value = match sum.finish() {
+            0 => u16::MAX,
+            value => value,
+        };
+        front[field].copy_from_slice(&value.to_be_bytes());
+    }
+}
+
+/// Makes the packet that `front` starts with, whose IP header takes
+/// `header_len` bytes, one of `length` bytes, with the id `id` for IPv4.
+fn resize(front: &mut [u8], header_len: usize, length: usize, id: Option<u16>) {
+    let Some(id) = id else {
+        let payload_len = (length - ipv6::HEADER) as u16;
+        front[4..6].copy_from_slice(&payload_len.to_be_bytes());
+        return;
+    };
+    front[2..4].copy_from_slice(&(length as u16).to_be_bytes());
+    front[4..6].copy_from_slice(&id.to_be_bytes());
+    front[10..12].fill(0);
+    let sum = checksum::of(&front[..header_len]);
+    front[10..12].copy_from_slice(&sum.to_be_bytes());
+}
+
+/// The headers of a whole TCP or UDP packet, or of the one inside. Places
+/// are from the start of all.
 pub(crate) struct Headers {
     pub src: IpAddr,
     pub dst: IpAddr,
@@ -61,8 +157,9 @@ pub(crate) struct Headers {
 
 impl Headers {
     pub fn parse(packet: &Packet) -> Result<Headers> {
-        let head = packet.front();
-        let length = packet.len();
+        let start = packet.inner();
+        let head = packet.front().get(start..).ok_or(Malformed::Truncated)?;
+        let length = packet.len() - start;
         let (src, dst, protocol, upper, v4) = match head.first().map(|byte| byte >> 4) {
             Some(4) => {
                 let header = ipv4::Header::parse_unchecked(head, length)?;
@@ -102,8 +199,8 @@ impl Headers {
             src,
             dst,
             protocol,
-            upper,
-            end: upper + transport,
+            upper: start + upper,
+            end: start + upper + transport,
             v4,
         })
     }
@@ -128,6 +225,9 @@ impl Headers {
 /// Leaves `packet`'s TCP or UDP checksum for the device to finish.
 pub fn partial_checksum(packet: &mut Packet) -> Result<Offload> {
     let headers = Headers::parse(packet)?;
+    if let Some(outer) = Outer::parse(packet)? {
+        outer.finish(packet, &headers);
+    }
     let at = headers.upper + headers.checksum_offset();
     let value = headers.pseudo_sum(packet.len() - headers.upper);
     packet.front_mut(headers.end)[at..at + 2].copy_from_slice(&value.to_be_bytes());
@@ -144,6 +244,9 @@ pub fn finish_checksum(packet: &mut Packet) -> Result<()> {
         return Ok(());
     }
     let headers = Headers::parse(packet)?;
+    if let Some(outer) = Outer::parse(packet)? {
+        outer.finish(packet, &headers);
+    }
     let at = headers.upper + headers.checksum_offset();
     let length = packet.len() - headers.upper;
     let front = packet.front_mut(headers.end);
@@ -164,7 +267,7 @@ pub fn finish_checksum(packet: &mut Packet) -> Result<()> {
         value = 0xffff;
     }
     packet.front_mut(headers.end)[at..at + 2].copy_from_slice(&value.to_be_bytes());
-    packet.checksum = Checksum::Valid;
+    packet.set_finished();
     Ok(())
 }
 
@@ -172,6 +275,7 @@ pub fn finish_checksum(packet: &mut Packet) -> Result<()> {
 /// checksums missing. TCP's sequence numbers advance; FIN and PSH stay on
 /// the last segment, CWR on the first; each UDP segment is a datagram of its
 /// own, and each IPv4 segment takes the next id and its own header checksum.
+/// Around the packet inside of a tunnel's, each gets headers of its own too.
 /// The segments keep the packet's header layout, so the [`Offload`] of the
 /// packet holds for each.
 pub fn segment(packet: &Packet, mss: usize) -> Result<Vec<Packet>> {
@@ -194,17 +298,60 @@ pub fn shorten(packet: &Packet, mss: usize) -> Result<Vec<Packet>> {
     Ok(parts)
 }
 
+/// Whether `packet` can go into a tunnel that puts `around` bytes in front
+/// before its checksum is computed and it is cut. If so, its headers are where
+/// both find them later.
+pub fn can_enclose(packet: &mut Packet, around: usize) -> bool {
+    // There is one packet inside, so no other tunnel is around it.
+    if packet.checksum != Checksum::Missing || packet.inner() != 0 {
+        return false;
+    }
+    let Ok(headers) = Headers::parse(packet) else {
+        return false;
+    };
+    let fits = headers.end + around <= HEAD;
+    if fits {
+        packet.front_mut(headers.end);
+    }
+    fits
+}
+
+/// The packets that `packet` would be on a wire, with nothing left to do;
+/// none if it is broken.
+pub fn on_wire(packet: &Packet) -> Vec<Packet> {
+    let mut packets = match packet.gso {
+        Some(mss) => segment(packet, usize::from(mss)).unwrap_or_default(),
+        None => vec![packet.clone()],
+    };
+    let all = packets.iter_mut().all(|one| finish_checksum(one).is_ok());
+    if all {
+        packets
+    } else {
+        Vec::new()
+    }
+}
+
+/// Splits a super-segment into as few as have at most `longest` bytes, for a
+/// tunnel whose headers would make it longer than a packet can be.
+pub fn split(packet: &Packet, longest: usize) -> Result<Vec<Packet>> {
+    let mss = usize::from(packet.gso.ok_or(Malformed::BadField)?);
+    let end = Headers::parse(packet)?.end;
+    let each = longest.saturating_sub(end).checked_div(mss).unwrap_or(0);
+    cut(packet, mss, each)
+}
+
 /// [`segment`] into packets of up to `each` segments.
 fn cut(packet: &Packet, mss: usize, each: usize) -> Result<Vec<Packet>> {
     let size = mss * each;
     let headers = Headers::parse(packet)?;
-    if mss == 0 || headers.end > HEAD {
+    let outer = Outer::parse(packet)?;
+    if size == 0 || headers.end > HEAD {
         return Err(Malformed::BadField);
     }
     let tcp = headers.protocol == protocol::TCP;
     let data = packet.tail(headers.end);
     let template = &packet.front()[..headers.end];
-    let upper = headers.upper;
+    let (inner, upper) = (packet.inner(), headers.upper);
     let seq = if tcp { be32(template, upper + 4) } else { 0 };
     let count = data.len().div_ceil(size).max(1);
     let mut segments = Vec::with_capacity(count);
@@ -228,30 +375,28 @@ fn cut(packet: &Packet, mss: usize, each: usize) -> Result<Vec<Packet>> {
         } else {
             head[upper + 4..upper + 6].copy_from_slice(&(transport_len as u16).to_be_bytes());
         }
-        match headers.v4 {
-            Some(v4) => {
-                let id = match packet.same_id {
-                    true => v4.id,
-                    false => v4.id.wrapping_add((index * each) as u16),
-                };
-                head[2..4].copy_from_slice(&((upper + transport_len) as u16).to_be_bytes());
-                head[4..6].copy_from_slice(&id.to_be_bytes());
-                head[10..12].fill(0);
-                let sum = checksum::of(&head[..upper]);
-                head[10..12].copy_from_slice(&sum.to_be_bytes());
-            }
-            None => {
-                let payload_len = upper - ipv6::HEADER + transport_len;
-                head[4..6].copy_from_slice(&(payload_len as u16).to_be_bytes());
+        // Of the segments that it stands for, each has an id of its own.
+        let passed = (index * each) as u16;
+        let whole = headers.end + length;
+        let id = headers.v4.map(|v4| match packet.same_id {
+            true => v4.id,
+            false => v4.id.wrapping_add(passed),
+        });
+        resize(&mut head[inner..], upper - inner, whole - inner, id);
+        if let Some(outer) = &outer {
+            let id = outer.v4.map(|(id, counts)| match counts {
+                true => id.wrapping_add(passed),
+                false => id,
+            });
+            resize(head, outer.header_len, whole, id);
+            if let Some(at) = outer.udp {
+                head[at + 4..at + 6].copy_from_slice(&((whole - at) as u16).to_be_bytes());
             }
         }
         let payload = data.part(offset..offset + length);
         let mut segment = Packet::new(head, payload, Checksum::Missing);
         segment.gso = (length > mss).then_some(mss as u16);
-        segment.same_id = packet.same_id;
-        segment.tx_queue = packet.tx_queue;
-        segment.nested = packet.nested;
-        segment.transmit = packet.transmit;
+        segment.set_piece_of(packet);
         segments.push(segment);
     }
     Ok(segments)
@@ -266,7 +411,6 @@ mod tests {
         tcp::{self as stack, Segment},
         wire::tcp::Flags,
     };
-    use alloc::vec;
     use core::net::{Ipv4Addr, Ipv6Addr};
 
     const CWR: u8 = 0x80;
@@ -485,5 +629,309 @@ mod tests {
             }
             assert_eq!(received, data);
         }
+    }
+
+    /// What a tunnel puts in front of a packet.
+    #[derive(Clone, Copy, Debug)]
+    struct Around {
+        over_v6: bool,
+        /// The encapsulation limit, in a header of options.
+        limited: bool,
+        /// Whether the checksum of UDP is there, if UDP is.
+        udp: Option<bool>,
+        gre: usize,
+        frame: bool,
+        dont_fragment: bool,
+    }
+
+    impl Around {
+        /// The headers, for `length` bytes inside. The id is `index`, unless
+        /// nobody may cut the packet.
+        fn headers(&self, length: usize, index: u16) -> Vec<u8> {
+            let mut inside = Vec::new();
+            if self.udp.is_some() {
+                let rest = self.gre + if self.frame { 14 } else { 0 };
+                let mut header = [0; udp::HEADER];
+                udp::Header {
+                    src_port: 50000,
+                    dst_port: 5555,
+                    length: udp::HEADER + rest + length,
+                    checksum: 0,
+                }
+                .emit(&mut header);
+                inside.extend(header);
+            }
+            inside.extend((0..self.gre).map(|i| 0x20 + i as u8));
+            if self.frame {
+                inside.extend((0..14).map(|i| 0xa0 + i));
+            }
+            let behind = match self {
+                Self { udp: Some(_), .. } => protocol::UDP,
+                Self { gre: 0, .. } => protocol::IPIP,
+                _ => protocol::GRE,
+            };
+            let [v4, v6] = routes();
+            let mut header = vec![
+                0;
+                if self.over_v6 {
+                    ipv6::HEADER
+                } else {
+                    ipv4::HEADER
+                }
+            ];
+            if self.over_v6 {
+                let options = match self.limited {
+                    true => crate::tunnel::emit_limit(behind, 4).to_vec(),
+                    false => Vec::new(),
+                };
+                let IpAddr::V6(src) = v6.src else { panic!() };
+                let IpAddr::V6(dst) = v6.dst else { panic!() };
+                ipv6::Header {
+                    traffic_class: 3,
+                    flow_label: 77,
+                    payload_len: options.len() + inside.len() + length,
+                    hop_limit: 9,
+                    src,
+                    dst,
+                    protocol: match self.limited {
+                        true => protocol::DEST_OPTIONS,
+                        false => behind,
+                    },
+                    upper_offset: ipv6::HEADER,
+                    fragmented: false,
+                }
+                .emit(&mut header);
+                header.extend(options);
+            } else {
+                let IpAddr::V4(src) = v4.src else { panic!() };
+                let IpAddr::V4(dst) = v4.dst else { panic!() };
+                ipv4::Header {
+                    tos: 3,
+                    header_len: ipv4::HEADER,
+                    total_len: ipv4::HEADER + inside.len() + length,
+                    id: match self.dont_fragment {
+                        true => 0,
+                        false => 0xfffeu16.wrapping_add(index),
+                    },
+                    dont_fragment: self.dont_fragment,
+                    more_fragments: false,
+                    fragment_offset: 0,
+                    ttl: 9,
+                    protocol: behind,
+                    src,
+                    dst,
+                }
+                .emit(&mut header);
+            }
+            header.extend(inside);
+            header
+        }
+
+        /// The packet as it is with nothing left to do, all of it summed.
+        fn wire(&self, inside: &Packet, index: u16) -> Vec<u8> {
+            let mut wire = self.headers(inside.len(), index);
+            wire.extend(inside.to_wire());
+            if self.udp == Some(true) {
+                let at = match (self.over_v6, self.limited) {
+                    (false, _) => ipv4::HEADER,
+                    (true, false) => ipv6::HEADER,
+                    (true, true) => ipv6::HEADER + 8,
+                };
+                let route = routes()[usize::from(self.over_v6)];
+                let mut sum = Sum::new();
+                sum.add_pseudo(route.src, route.dst, protocol::UDP, wire.len() - at);
+                sum.add(&wire[at..]);
+                let value = match sum.finish() {
+                    0 => 0xffff,
+                    value => value,
+                };
+                wire[at + 6..at + 8].copy_from_slice(&value.to_be_bytes());
+            }
+            wire
+        }
+
+        /// The same packet with the checksums left to do, as a tunnel makes
+        /// it.
+        fn enclose(&self, packet: &mut Packet) {
+            let mut headers = self.headers(packet.len(), 0);
+            let udp = headers.len() - self.gre - if self.frame { 14 } else { 0 };
+            if self.udp == Some(true) {
+                headers[udp - 1] = 1;
+            }
+            // In two steps, like one that adds a header of GRE first.
+            packet.enclose(&headers[udp..]);
+            packet.enclose(&headers[..udp]);
+        }
+
+        fn all() -> Vec<Around> {
+            let mut all = Vec::new();
+            for index in 0..96usize {
+                let bit = |bit: usize| index >> bit & 1 != 0;
+                let around = Around {
+                    over_v6: bit(0),
+                    limited: bit(0) && bit(1),
+                    dont_fragment: bit(1),
+                    gre: if bit(2) { 8 } else { 0 },
+                    frame: bit(2) && bit(3),
+                    udp: [None, Some(false), Some(true)][index / 32],
+                };
+                all.push(around);
+            }
+            all
+        }
+    }
+
+    /// Super-segments of TCP and UDP over IPv4 and IPv6 with `data`.
+    fn super_segments(data: &[u8], mss: u16) -> Vec<Packet> {
+        let mut all = Vec::new();
+        for route in routes() {
+            let mut header = [0u8; udp::HEADER];
+            udp::Header {
+                src_port: 1000,
+                dst_port: 2000,
+                length: udp::HEADER + data.len(),
+                checksum: 0,
+            }
+            .emit(&mut header);
+            let payload = Payload::from_bytes(Bytes::copy_from(data));
+            all.push(super_segment(&route, data));
+            all.push(ip::build(&route, ip::UDP, &header, 6, payload));
+        }
+        for packet in &mut all {
+            packet.gso = Some(mss);
+        }
+        all
+    }
+
+    /// Where the packet inside does not fit with its headers, a tunnel cuts
+    /// first.
+    fn fits(headers: usize, packet: &Packet) -> bool {
+        headers + Headers::parse(packet).unwrap().end <= HEAD
+    }
+
+    #[test]
+    fn a_packet_in_a_tunnel_is_cut_like_its_pieces_before() {
+        let data: Vec<u8> = (0..5001u32).map(|i| (i * 7 + i / 251) as u8).collect();
+        let mut compared = 0;
+        for packet in super_segments(&data, 1301) {
+            for around in Around::all() {
+                let length = around.headers(0, 0).len();
+                if !fits(length, &packet) {
+                    continue;
+                }
+                let mut whole = packet.clone();
+                around.enclose(&mut whole);
+                assert_eq!(whole.inner(), length);
+                assert_eq!(is_udp(&whole), is_udp(&packet));
+                assert_eq!(
+                    ip::packet_size(&whole),
+                    length + ip::packet_size(&packet),
+                    "{around:?}"
+                );
+                let pieces = segment(&whole, 1301).unwrap();
+                let before = segment(&packet, 1301).unwrap();
+                assert_eq!((pieces.len(), before.len()), (4, 4));
+                for (index, (piece, before)) in pieces.into_iter().zip(before).enumerate() {
+                    let expected = around.wire(&finished(before), index as u16);
+                    let mut left = piece.clone();
+                    let offload = partial_checksum(&mut left).unwrap();
+                    let mut left = left.to_wire();
+                    device_checksum(&mut left, offload);
+                    assert_eq!(left, expected, "{around:?}");
+                    let piece = finished(piece);
+                    assert_eq!((piece.inner(), piece.checksum), (0, Checksum::Valid));
+                    assert_eq!(piece.to_wire(), expected, "{around:?}");
+                    compared += 1;
+                }
+            }
+        }
+        assert!(compared > 1000, "{compared}");
+    }
+
+    #[test]
+    fn a_packet_comes_out_of_a_tunnel_as_it_went_in() {
+        let data = vec![3; 5000];
+        for packet in super_segments(&data, 1300) {
+            for around in Around::all() {
+                let mut whole = packet.clone();
+                around.enclose(&mut whole);
+                let length = whole.inner();
+                // Something on the way puts a header in front and takes it
+                // off.
+                whole.prepend(&[0; 4]);
+                whole.advance(4);
+                assert_eq!(whole.inner(), length);
+                whole.advance(length);
+                assert_eq!(whole.inner(), 0);
+                assert_eq!(whole.checksum, Checksum::Missing);
+                assert_eq!(whole.to_wire(), packet.to_wire());
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_packet_with_something_left_to_do_has_one_inside() {
+        let mut packet = finished(super_segment(&routes()[0], &[1; 100]));
+        packet.enclose(&[0x45; 20]);
+        assert_eq!(packet.inner(), 0);
+    }
+
+    #[test]
+    fn what_a_tunnel_takes_out_has_as_much_left_to_do() {
+        let data = vec![3; 5000];
+        for packet in super_segments(&data, 1300) {
+            for around in Around::all() {
+                let mut whole = packet.clone();
+                let headers = around.headers(0, 0).len();
+                let room = can_enclose(&mut whole, headers);
+                assert_eq!(room, fits(headers, &packet));
+                if !room {
+                    continue;
+                }
+                around.enclose(&mut whole);
+                assert!(!can_enclose(&mut whole.clone(), 0));
+                assert_eq!(on_wire(&whole).len(), 4);
+                // In two steps, for one that is in UDP.
+                let first = headers.min(28);
+                let mut out = whole.take_out(first..whole.len());
+                assert_eq!(out.inner(), headers - first);
+                out.enclose(&[9; 20]);
+                assert_eq!(out.inner(), headers - first + 20);
+                let out = out.take_out(headers - first + 20..out.len());
+                assert_eq!((out.inner(), out.gso), (0, Some(1300)));
+                assert_eq!(out.checksum, Checksum::Missing);
+                assert_eq!(out.to_wire(), packet.to_wire());
+            }
+        }
+        // One that has nothing left to do is only bytes.
+        let packet = on_wire(&super_segments(&data, 1300)[0]).remove(0);
+        let out = packet.take_out(20..100);
+        assert_eq!((out.len(), out.gso), (80, None));
+        assert_eq!(out.checksum, Checksum::Unchecked);
+        assert_eq!(out.to_wire(), packet.to_wire()[20..100]);
+    }
+
+    #[test]
+    fn a_long_packet_becomes_two() {
+        let data: Vec<u8> = (0..65000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+        for packet in super_segments(&data, 1400) {
+            let parts = split(&packet, 65000).unwrap();
+            assert_eq!(parts.len(), 2);
+            assert!(parts.iter().all(|part| part.len() <= 65000));
+            assert!(parts[0].len() > 63000);
+            let cut = |packet: &Packet| segment(packet, 1400).unwrap();
+            let pieces = parts.iter().flat_map(cut);
+            assert!(pieces
+                .map(|piece| finished(piece).to_wire())
+                .eq(cut(&packet)
+                    .into_iter()
+                    .map(|piece| finished(piece).to_wire())));
+        }
+        // What is left has no more than one piece.
+        let packet = &super_segments(&data[..2801], 1400)[1];
+        let parts = split(packet, 2900).unwrap();
+        assert_eq!((parts[0].gso, parts[1].gso), (Some(1400), None));
+        // Not one piece fits.
+        assert_eq!(split(packet, 1000).err(), Some(Malformed::BadField));
     }
 }

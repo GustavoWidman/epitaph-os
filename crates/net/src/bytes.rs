@@ -312,6 +312,7 @@ pub struct Packet {
     pub tx_queue: Option<u16>,
     /// How many tunnels it entered since this machine made or received it.
     pub nested: u8,
+    inner: u8,
     pub transmit: Transmit,
     /// What it takes of the send buffer of its socket, while it waits for
     /// something that goes on without that socket and in bounded time.
@@ -334,6 +335,7 @@ impl Clone for Packet {
             same_id: self.same_id,
             tx_queue: self.tx_queue,
             nested: self.nested,
+            inner: self.inner,
             transmit: self.transmit,
             charge: None,
         }
@@ -352,6 +354,7 @@ impl Packet {
             same_id: false,
             tx_queue: None,
             nested: 0,
+            inner: 0,
             transmit: Transmit::default(),
             charge: None,
         };
@@ -376,6 +379,7 @@ impl Packet {
             same_id: false,
             tx_queue: None,
             nested: 0,
+            inner: 0,
             transmit: Transmit::default(),
             charge: None,
         }
@@ -391,6 +395,77 @@ impl Packet {
 
     fn head_len(&self) -> usize {
         self.head_len.into()
+    }
+
+    /// Where the IP header starts that `checksum` and `gso` are about: that
+    /// of the packet inside, for one that a tunnel sent with something left
+    /// to do, and the front for every other.
+    #[inline]
+    pub fn inner(&self) -> usize {
+        let inner = usize::from(self.inner);
+        debug_assert!(
+            inner == 0
+                || self.checksum == Checksum::Missing
+                    && self
+                        .front()
+                        .get(inner)
+                        .is_some_and(|b| matches!(b >> 4, 4 | 6)),
+            "no packet inside at {inner}"
+        );
+        inner
+    }
+
+    /// Puts the header `bytes` of a tunnel in front. A checksum that is
+    /// missing and a super-segment stay those of what is inside.
+    pub fn enclose(&mut self, bytes: &[u8]) {
+        let starts = self.inner == 0 && self.checksum == Checksum::Missing;
+        if self.head_len == 0 && self.checksum == Checksum::Missing {
+            // Whoever does what is left finds all headers in one piece.
+            let room = HEAD.saturating_sub(bytes.len());
+            self.front_mut(self.front().len().min(room));
+        }
+        self.prepend(bytes);
+        if starts {
+            self.inner = bytes.len() as u8;
+        }
+    }
+
+    /// The bytes `range` of a packet that a tunnel sent, as a packet: what
+    /// was left to do for the packet inside still is, if that is in there.
+    pub fn take_out(&self, range: Range<usize>) -> Packet {
+        if self.inner() == 0 || self.inner() < range.start {
+            let mut payload = self.tail(range.start.min(self.len()));
+            payload.truncate(range.len());
+            return Packet::from_pieces(payload);
+        }
+        let mut packet = Packet {
+            tx_queue: None,
+            nested: 0,
+            transmit: Transmit::default(),
+            ..self.clone()
+        };
+        packet.advance(range.start);
+        packet
+            .payload
+            .truncate(range.len().saturating_sub(packet.head_len()));
+        packet
+    }
+
+    /// Says that the checksum is in its field, so that nothing is left to do
+    /// for what is inside.
+    pub(crate) fn set_finished(&mut self) {
+        self.checksum = Checksum::Valid;
+        self.inner = 0;
+    }
+
+    /// Makes it one of the pieces of `whole`, which start with the same
+    /// headers.
+    pub(crate) fn set_piece_of(&mut self, whole: &Packet) {
+        self.inner = whole.inner;
+        self.same_id = whole.same_id;
+        self.tx_queue = whole.tx_queue;
+        self.nested = whole.nested;
+        self.transmit = whole.transmit;
     }
 
     pub fn head(&self) -> &[u8] {
@@ -431,6 +506,9 @@ impl Packet {
 
     /// Puts `bytes`, a few, in front.
     pub fn prepend(&mut self, bytes: &[u8]) {
+        if self.inner != 0 {
+            self.inner += bytes.len() as u8;
+        }
         let head_len = self.head_len();
         let len = head_len + bytes.len();
         if len > HEAD {
@@ -446,6 +524,7 @@ impl Packet {
 
     /// Drops the first `count` bytes.
     pub fn advance(&mut self, count: usize) {
+        self.inner = usize::from(self.inner).saturating_sub(count) as u8;
         let head_len = self.head_len();
         let of_head = count.min(head_len);
         self.head.copy_within(of_head..head_len, 0);
