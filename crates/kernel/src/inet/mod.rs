@@ -1590,7 +1590,7 @@ fn leave_whole(
     if let Some(packet) = leave(config, path, dst, packet, cuts6, meta, out) {
         let quoted = net::icmp::Quoted::parse(packet.front());
         if let Some(quoted) = quoted {
-            icmp::too_big(&quoted, path.mtu, path.oif, out);
+            icmp::too_big(&quoted, packet.front(), path.mtu, path.oif, out);
         }
     }
 }

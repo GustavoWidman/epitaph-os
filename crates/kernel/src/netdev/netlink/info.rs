@@ -180,7 +180,10 @@ pub(super) fn create_tunnel(
     };
     let usual = Wants {
         name: flavor.pattern(),
-        mac: Mac::ZERO,
+        mac: match port.kind {
+            Kind::Ethernet => veth::random_mac(),
+            _ => Mac::ZERO,
+        },
         mtu,
     };
     let mut wanted = wanted(body, attributes, usual)?;

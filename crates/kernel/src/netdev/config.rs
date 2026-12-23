@@ -1360,7 +1360,7 @@ impl Draft {
         match interface.what() {
             // Linux gives none to a tunnel for IPv4 only.
             What::Tunnel(tunnel) if tunnel.flavor == Flavor::Ipip => {}
-            What::Tunnel(tunnel) if tunnel.has_addresses_of_ends() => {
+            What::Tunnel(tunnel) if tunnel.has_addresses_of_ends(link) => {
                 self.add_addresses_of_ends(link, tunnel);
             }
             _ => self.add_link_local(link),
