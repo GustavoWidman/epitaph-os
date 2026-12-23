@@ -130,6 +130,29 @@ in
   services.dbus.implementation = "broker";
   systemd.sockets.dbus.wantedBy = [ "sockets.target" ];
 
+  # The `automount` test starts it. Its maps have names that show before a
+  # visit and names that do not, and one whole path.
+  services.autofs = {
+    enable = true;
+    autoMaster =
+      let
+        names = pkgs.writeText "auto.names" ''
+          source -fstype=bind :/run/automount-source
+          scratch -fstype=tmpfs,mode=0755 :tmpfs
+          broken -fstype=bind :/run/automount-missing
+        '';
+        paths = pkgs.writeText "auto.paths" ''
+          /run/automount-path -fstype=bind :/run/automount-source
+        '';
+      in
+      ''
+        /run/automount-hidden file:${names} --timeout=2 nobrowse
+        /run/automount-shown file:${names} --timeout=2 browse
+        /- file:${paths} --timeout=2
+      '';
+  };
+  systemd.services.autofs.wantedBy = lib.mkForce [ ];
+
   services.nginx.virtualHosts.hidden = {
     listen = [
       {
