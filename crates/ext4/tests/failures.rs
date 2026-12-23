@@ -256,6 +256,7 @@ fn mount(image: &[u8], prepare: &dyn Fn(&mut Fs, &Names)) -> (Fs, Names) {
     prepare(&mut fs, &names);
     // Out of the transaction, so that the operation reads it all again.
     fs.commit().unwrap();
+    fs.checkpoint().unwrap();
     (fs, names)
 }
 
@@ -363,7 +364,9 @@ impl Check {
             &mut |mut fs, names, fault, result| {
                 let what = format!("{name}, {:?}, {fault:?}", self.layout);
                 fs.commit().unwrap();
-                same(&describe(&remount(&fs)), &remounted, &what);
+                let next = remount(&fs);
+                same(&describe(&next), &remounted, &what);
+                finish(next, &mut self.checked, &what);
                 if result.is_err() {
                     operation(&mut fs, names).unwrap();
                 }
@@ -605,7 +608,10 @@ fn the_last_name_and_what_it_frees() {
             check.frees("release", &unlinked, &|fs, _| fs.release(ino, at(12)));
         }
         for i in 0..3 {
-            check.frees("release of an orphan", &|_, _| {}, &|fs, at_| {
+            let with_blocks = |fs: &mut Fs, at_: &Names| {
+                fs.allocate_unwritten(at_.unnamed[i], 0, 3).unwrap();
+            };
+            check.frees("release of an orphan", &with_blocks, &|fs, at_| {
                 fs.release(at_.unnamed[i], at(12))
             });
         }

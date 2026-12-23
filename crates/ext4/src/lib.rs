@@ -30,6 +30,7 @@
 
 extern crate alloc;
 
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 #[cfg(feature = "craft")]
@@ -274,6 +275,17 @@ pub struct Filesystem<S: BlockSource> {
     /// [`open`]: Filesystem::open
     state: Option<write::State>,
     verified: Verified,
+    inode_tables: Vec<InodeTable>,
+}
+
+/// Where the inodes of a group are. Every group's is in memory: an inode is
+/// found without a look at the descriptor of its group, which might have to
+/// come from the disk, where nothing may fail any more.
+struct InodeTable {
+    /// Its first byte on the disk.
+    start: u64,
+    /// See [`superblock::Group::inodes_used`].
+    used: u32,
 }
 
 /// Slots of [`Verified`], which take 128 KiB: enough for the directories of
@@ -405,12 +417,20 @@ impl<S: BlockSource> Filesystem<S> {
             free_inodes: 0,
             state: None,
             verified: Verified::new(),
+            inode_tables: Vec::new(),
         };
+        let groups = fs.sb.groups as usize;
+        let has_room = fs.inode_tables.try_reserve_exact(groups);
+        has_room.map_err(|_| Error::NoMemory)?;
         for group in 0..fs.sb.groups {
             fs.own_blocks += fs.sb.own_blocks(group);
             let group = fs.group(group)?;
             fs.free_blocks += group.free_blocks as u64;
             fs.free_inodes += group.free_inodes;
+            fs.inode_tables.push(InodeTable {
+                start: group.inode_table << fs.sb.block_shift,
+                used: group.inodes_used(&fs.sb),
+            });
         }
         if fs.free_blocks > fs.sb.blocks_count || fs.free_inodes > fs.sb.inodes_count {
             return Err(Error::Corrupt("free counts"));
@@ -491,27 +511,34 @@ impl<S: BlockSource> Filesystem<S> {
         if ino != inode::ROOT && !may_be_file {
             return Ok(None);
         }
-        let group = self.group((ino - 1) / sb.inodes_per_group)?;
-        if !group.holds((ino - 1) % sb.inodes_per_group, sb) {
+        if !self.inode_slot(ino)?.1 {
             return Ok(None);
         }
         let inode = self.read_inode(ino, true)?;
         Ok((inode.generation == generation).then_some(inode))
     }
 
-    /// Inode `ino`; with `unlinked`, also one without links.
-    pub(crate) fn read_inode(&self, ino: u32, unlinked: bool) -> Result<Inode, Error> {
+    /// Where inode `ino` is on the disk, in bytes, and whether it may be in
+    /// use.
+    fn inode_slot(&self, ino: u32) -> Result<(u64, bool), Error> {
         let sb = &self.sb;
         if ino == 0 || ino > sb.inodes_count {
             return Err(Error::Corrupt("inode number"));
         }
         let index = ino - 1;
-        let group = self.group(index / sb.inodes_per_group)?;
+        let table = &self.inode_tables[(index / sb.inodes_per_group) as usize];
         let within = index % sb.inodes_per_group;
-        if !group.holds(within, sb) {
+        let place = table.start + u64::from(within) * u64::from(sb.inode_size);
+        Ok((place, within < table.used))
+    }
+
+    /// Inode `ino`; with `unlinked`, also one without links.
+    pub(crate) fn read_inode(&self, ino: u32, unlinked: bool) -> Result<Inode, Error> {
+        let sb = &self.sb;
+        let (offset, may_be_used) = self.inode_slot(ino)?;
+        if !may_be_used {
             return Err(Error::Corrupt("unused inode"));
         }
-        let offset = (group.inode_table << sb.block_shift) + within as u64 * sb.inode_size as u64;
         let chunk = sb.inode_size.max(1024);
         let base = offset & !(chunk as u64 - 1);
         let bytes = self.read_bytes(base, chunk as usize)?;
