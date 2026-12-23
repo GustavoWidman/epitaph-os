@@ -3,7 +3,7 @@ use core::{cell::Cell, sync::atomic::Ordering};
 
 use abi::{ptrace::TraceEvent, AtFlags, Errno, Signal, AT_FDCWD};
 use cred::{Cred, Executed, FileCaps, IdKind, UserNs, FILE_CAPS_XATTR};
-use vfs::{Access, Caller, OpenFile, Running, S_ISGID, S_ISUID};
+use vfs::{Access, Caller, FdTable, OpenFile, Running, S_ISGID, S_ISUID};
 
 use super::{
     coredump::Dumpable,
@@ -14,6 +14,7 @@ use super::{
 };
 use crate::{
     arch::{CurrentArch, TrapFrame, User, UserFrame},
+    cgroup::memory,
     exec::{self, Credentials, ExecArgs, ExecFile, Image, Loaded, Strings},
     fs, futex,
     mm::user::{
@@ -130,9 +131,12 @@ pub fn execve(
     thread.set_cred(cred);
     thread.keyrings.lock().exec();
     drop(seal);
-    thread
-        .own_files(|files| Ok(files.fork()))
-        .expect("no descriptor ceiling");
+    // Without memory for its own the process, which has nothing to go back
+    // to, ends.
+    if let Err(err) = memory::patiently(|| thread.own_files(FdTable::fork)) {
+        let _ = signal::send_process(process, signal::info(Signal::SIGKILL, SI_KERNEL));
+        return Err(err);
+    }
     process.state.lock().randomized = randomized;
     thread.files().close_on_exec();
     // Not before what the old program kept to itself is gone.
