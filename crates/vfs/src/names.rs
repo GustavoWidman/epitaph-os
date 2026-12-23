@@ -3,9 +3,16 @@
 //! counting a reference on the way, until the next mount.
 //!
 //! An entry says what a name below a dentry is: a file, with its dentry, or
-//! nothing. The table is a fixed number of buckets, each with a few entries,
-//! of which a new one pushes out the next in turn. It holds the dentries, so
-//! they and their inodes stay in memory for as long as their entries do.
+//! nothing. The table is a fixed number of buckets, each with a few entries.
+//! It holds the dentries, so they and their inodes stay in memory for as
+//! long as their entries do.
+//!
+//! A name has a first and a second bucket. A new entry goes to its first,
+//! where it pushes out the next in turn. The one that makes room goes on to
+//! its own second bucket and is a guest there. Guests make room before
+//! others, and are gone then, so names that nobody asks for any more leave a
+//! table that is full. A bucket has a mark, [`SENT`], once it has sent an
+//! entry away, and only then is a name also looked for in its second.
 //!
 //! A directory takes part if its inode has a [`Known`], and then tells of
 //! each change to its entries with [`Known::changing`], from before the
@@ -25,12 +32,19 @@
 //! next name: dentries and inodes are known by numbers that are never used
 //! again, so it finds nothing then, and goes on the slow way.
 //!
+//! The count of changes of a name is that of its first bucket, wherever its
+//! entry is. A change takes out entries under the lock of the first bucket,
+//! then under that of the second. An entry goes from one to the other under
+//! both locks, so a change either finds it in the first, or finds the mark
+//! and then the entry in the second.
+//!
 //! Lock order: a bucket's lock is the innermost, and no dentry is dropped
-//! under it.
+//! under it. Who has one only tries to get a second one, and never waits.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;
+use alloc::vec::Vec;
 use core::sync::atomic::{fence, AtomicU64, Ordering};
 
 use spin::{Mutex, Once};
@@ -50,6 +64,9 @@ const NAME_MAX: usize = NAME_WORDS * 8;
 /// count above it.
 const UNDER_WAY: u64 = 1;
 const OVER: u64 = 1 << 16;
+/// In a count of changes, that entries have gone from the bucket to their
+/// second one.
+const SENT: u64 = 1 << 63;
 
 /// An odd number whose bits are well spread, to mix others by.
 const MIX: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -60,19 +77,25 @@ static TABLE: Once<Box<[Bucket]>> = Once::new();
 static GRANTS: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
-/// Makes the table, with room for as many names as fit `bytes`. Walks do
-/// without one until then.
+/// Makes the table, with room for as many names as fit `bytes`, or half as
+/// many for as long as there is no memory for it. Walks do without one until
+/// then.
 pub fn init(bytes: usize) {
     TABLE.call_once(|| {
-        let count = (bytes / size_of::<Bucket>()).max(1);
-        (0..count).map(|_| Bucket::default()).collect()
+        let mut count = (bytes / size_of::<Bucket>()).max(1);
+        let mut table = Vec::new();
+        while count > 1 && table.try_reserve_exact(count).is_err() {
+            count /= 2;
+        }
+        table.resize_with(count, Bucket::default);
+        table.into_boxed_slice()
     });
 }
 
 /// Lets go of all that the table has.
 pub(crate) fn forget_all() {
     for bucket in TABLE.get().into_iter().flatten() {
-        let out = bucket.evict(&mut bucket.held.lock(), |_| true);
+        let out = bucket.evict(&mut bucket.held.lock(), None, |_| true);
         drop(out);
     }
 }
@@ -99,12 +122,10 @@ pub(crate) fn forget(dentry: &Dentry) {
     };
     let known = Spot::of(&parent).zip(Name::new(&name));
     if let Some((table, (dir, name))) = TABLE.get().zip(known) {
-        let bucket = name.bucket(table, dir.inode);
-        let mut held = bucket.held.lock();
-        bucket.changes.fetch_add(OVER, Ordering::AcqRel);
-        bucket.evict(&mut held, |entry| {
-            entry.dir == dir.dentry && entry.is_called(&name)
-        });
+        let homes = name.homes(table, dir.inode);
+        let is_it = |entry: &Entry| entry.dir == dir.dentry && entry.is_called(&name);
+        let (sent, _in_first) = homes.first.change(OVER, &name, is_it);
+        let _in_second = sent.then(|| homes.second().take_out(&name, is_it));
     }
 }
 
@@ -166,14 +187,14 @@ impl Known {
         let Some((table, name)) = TABLE.get().zip(Name::new(name)) else {
             return Changing::default();
         };
-        let bucket = name.bucket(table, self.id);
-        let mut held = bucket.held.lock();
-        bucket.changes.fetch_add(UNDER_WAY, Ordering::AcqRel);
+        let homes = name.homes(table, self.id);
         // The same name in another directory seldom falls on the bucket.
-        let evicted = bucket.evict(&mut held, |entry| entry.is_called(&name));
+        let is_it = |entry: &Entry| entry.is_called(&name);
+        let (sent, in_first) = homes.first.change(UNDER_WAY, &name, is_it);
+        let in_second = sent.then(|| homes.second().take_out(&name, is_it));
         Changing {
-            bucket: Some(bucket),
-            _evicted: evicted,
+            bucket: Some(homes.first),
+            _evicted: [in_first, in_second.unwrap_or_default()],
         }
     }
 
@@ -259,7 +280,7 @@ fn grants(id: u64) -> &'static AtomicU64 {
 #[derive(Default)]
 pub struct Changing {
     bucket: Option<&'static Bucket>,
-    _evicted: [Option<Arc<Dentry>>; WAYS],
+    _evicted: [Dentries; 2],
 }
 
 impl Drop for Changing {
@@ -283,6 +304,11 @@ impl Drop for ChangingRights {
 
 const fn under_way(changes: u64) -> bool {
     !changes.is_multiple_of(OVER)
+}
+
+/// Whether nothing has changed between the two counts of changes.
+const fn is_unchanged(before: u64, now: u64) -> bool {
+    before | SENT == now | SENT
 }
 
 /// What an entry says its name is.
@@ -391,6 +417,8 @@ struct Entry {
     /// The number of the dentry the name is below.
     dir: u64,
     len: u8,
+    /// Whether it is in the second bucket of its name.
+    guest: bool,
     about: About,
     name: [u64; NAME_WORDS],
 }
@@ -402,7 +430,10 @@ impl Entry {
         let mut words = [0; Entry::WORDS];
         let about = &self.about;
         words[0] = self.dir;
-        words[1] = about.search.word() | (about.kind as u64) << 8 | u64::from(self.len);
+        words[1] = about.search.word()
+            | u64::from(self.guest) << 16
+            | (about.kind as u64) << 8
+            | u64::from(self.len);
         words[2] = about.grants;
         words[3] = about.below.dentry;
         words[4] = about.below.inode;
@@ -415,9 +446,15 @@ impl Entry {
         Entry {
             dir,
             len: about[0] as u8,
+            guest: Entry::is_guest(about[0]),
             about: Entry::about(about),
             name: words[5..].try_into().expect("the rest is the name"),
         }
+    }
+
+    /// Whether the word after the first is of a guest.
+    fn is_guest(word: u64) -> bool {
+        word >> 16 & 1 != 0
     }
 
     /// What the words after the first say of the name.
@@ -437,6 +474,15 @@ impl Entry {
     /// Whether it is for `name`, in whichever directory.
     fn is_called(&self, name: &Name) -> bool {
         usize::from(self.len) == name.len && self.name == name.words()
+    }
+
+    /// The [`Name::hash`] of its name.
+    fn hash(&self) -> u64 {
+        let mut name = [0; NAME_MAX];
+        for (bytes, word) in name.as_chunks_mut().0.iter_mut().zip(self.name) {
+            *bytes = word.to_le_bytes();
+        }
+        Name::read(&name[..usize::from(self.len)]).hash
     }
 }
 
@@ -473,6 +519,11 @@ fn first(word: u64, len: usize) -> u64 {
         0..8 => word & ((1 << (8 * len)) - 1),
         _ => word,
     }
+}
+
+#[inline(always)]
+fn tag(hash: u64) -> u16 {
+    (hash >> 48) as u16 | 1
 }
 
 /// A name, as the table looks for it.
@@ -535,17 +586,56 @@ impl<'a> Name<'a> {
     /// the tag of no entry.
     #[inline]
     fn tag(&self) -> u16 {
-        (self.hash >> 48) as u16 | 1
+        tag(self.hash)
     }
 
-    /// Where the table has it, if it is in the directory whose inode has the
-    /// number `dir`. A walk learns that late, so the hash of the name does
-    /// not wait for it.
+    /// The index of its first bucket, if it is in the directory whose inode
+    /// has the number `dir`. A walk learns that late, so the hash of the name
+    /// does not wait for it.
     #[inline(always)]
-    fn bucket<'t>(&self, table: &'t [Bucket], dir: u64) -> &'t Bucket {
+    fn bucket(&self, table: &[Bucket], dir: u64) -> usize {
         let hash = (self.hash ^ (self.hash >> 32) ^ dir).wrapping_mul(MIX);
-        let at = ((hash >> 32) * table.len() as u64) >> 32;
-        &table[at as usize]
+        scale(hash, table.len())
+    }
+
+    /// Where the table may have it, if it is in that directory.
+    fn homes<'t>(&self, table: &'t [Bucket], dir: u64) -> Homes<'t> {
+        let at = self.bucket(table, dir);
+        Homes {
+            table,
+            hash: self.hash,
+            at,
+            first: &table[at],
+        }
+    }
+}
+
+/// The number below `len` that the upper half of `hash` falls on.
+#[inline(always)]
+fn scale(hash: u64, len: usize) -> usize {
+    (((hash >> 32) * len as u64) >> 32) as usize
+}
+
+/// The index of the other bucket of a name with the hash `hash`, which has
+/// one at `at`. The two add up to a number that the name alone gives, so an
+/// entry tells the one from the other without its directory.
+fn other(hash: u64, at: usize, len: usize) -> usize {
+    let sum = scale(hash.rotate_left(32).wrapping_mul(MIX), len);
+    (sum + len - at) % len
+}
+
+/// The two buckets of a name.
+#[derive(Clone, Copy)]
+struct Homes<'t> {
+    table: &'t [Bucket],
+    hash: u64,
+    at: usize,
+    first: &'t Bucket,
+}
+
+impl<'t> Homes<'t> {
+    fn second(&self) -> &'t Bucket {
+        &self.table[other(self.hash, self.at, self.table.len())]
     }
 }
 
@@ -603,6 +693,11 @@ impl Way {
         (self.count.load(Ordering::Relaxed) == count).then(|| (Entry::about(about), count))
     }
 
+    /// Whether the entry here is a guest. The caller has the bucket's lock.
+    fn has_guest(&self) -> bool {
+        Entry::is_guest(self.words[1].load(Ordering::Relaxed))
+    }
+
     /// The entry here, if there is one. The caller has the bucket's lock.
     fn entry(&self) -> Option<Entry> {
         let words = core::array::from_fn(|at| self.words[at].load(Ordering::Relaxed));
@@ -615,7 +710,8 @@ impl Way {
 struct Bucket {
     /// The [`Name::tag`] of each way, 16 bits each.
     tags: AtomicU64,
-    /// Counts changes of names that fall on the bucket.
+    /// Counts changes of the names whose first bucket this is, and has
+    /// [`SENT`].
     changes: AtomicU64,
     held: Mutex<Held>,
     ways: [Way; WAYS],
@@ -624,12 +720,35 @@ struct Bucket {
 #[derive(Default)]
 struct Held {
     /// What each way is the entry of, `None` also for a name of no file.
-    dentries: [Option<Arc<Dentry>>; WAYS],
-    /// The way that a new entry goes to.
+    dentries: Dentries,
+    /// The way whose turn to make room was last.
     next: u8,
 }
 
+type Dentries = [Option<Arc<Dentry>>; WAYS];
+
 impl Bucket {
+    /// What the entry for `name` below `dir` says, if it is here.
+    #[inline(always)]
+    fn find(&'static self, dir: Spot, name: &Name) -> Option<(About, Place)> {
+        let tags = self.tags.load(Ordering::Acquire);
+        for way in 0..WAYS {
+            if (tags >> (way * 16)) as u16 != name.tag() {
+                continue;
+            }
+            if let Some((about, count)) = self.ways[way].read(dir.dentry, name) {
+                let bucket = self;
+                return Some((about, Place { bucket, way, count }));
+            }
+        }
+        None
+    }
+
+    /// The [`Name::tag`] of what is in `way`, 0 without an entry.
+    fn tag(&self, way: usize) -> u16 {
+        (self.tags.load(Ordering::Relaxed) >> (way * 16)) as u16
+    }
+
     fn set_tag(&self, way: usize, tag: u16) {
         let tags = self.tags.load(Ordering::Relaxed);
         let others = tags & !(0xffff << (way * 16));
@@ -637,15 +756,21 @@ impl Bucket {
         self.tags.store(tags, Ordering::Release);
     }
 
-    /// Takes out the entries that are `wanted` out, and returns their
-    /// dentries, to be dropped without the lock.
+    /// Takes out the entries that are `wanted` out, only those with the tag
+    /// `tag` if there is one, and returns their dentries, to be dropped
+    /// without the lock.
     fn evict(
         &self,
         held: &mut Held,
+        tag: Option<u16>,
         wanted: impl Fn(&Entry) -> bool,
-    ) -> [Option<Arc<Dentry>>; WAYS] {
+    ) -> Dentries {
         core::array::from_fn(|at| {
             let way = &self.ways[at];
+            let there = self.tag(at);
+            if there == 0 || tag.is_some_and(|tag| tag != there) {
+                return None;
+            }
             if !way.entry().is_some_and(|entry| wanted(&entry)) {
                 return None;
             }
@@ -653,6 +778,47 @@ impl Bucket {
             self.set_tag(at, 0);
             held.dentries[at].take()
         })
+    }
+
+    /// Takes out the entries for `name` that are `wanted` out.
+    fn take_out(&self, name: &Name, wanted: impl Fn(&Entry) -> bool) -> Dentries {
+        self.evict(&mut self.held.lock(), Some(name.tag()), wanted)
+    }
+
+    /// Adds `more` to the count of changes and takes out the entries for
+    /// `name` that are `wanted` out. Also returns whether they may be in
+    /// their second bucket.
+    fn change(&self, more: u64, name: &Name, wanted: impl Fn(&Entry) -> bool) -> (bool, Dentries) {
+        let mut held = self.held.lock();
+        let sent = self.changes.fetch_add(more, Ordering::AcqRel) & SENT != 0;
+        (sent, self.evict(&mut held, Some(name.tag()), wanted))
+    }
+
+    /// The way for a new entry: one that is free, else that of a guest, else
+    /// the next in turn.
+    fn make_room(&self, held: &mut Held) -> usize {
+        let next = usize::from(held.next);
+        let in_turn = || (1..=WAYS).map(|more| (next + more) % WAYS);
+        let way = in_turn()
+            .find(|&way| self.tag(way) == 0)
+            .or_else(|| in_turn().find(|&way| self.ways[way].has_guest()))
+            .unwrap_or((next + 1) % WAYS);
+        held.next = way as u8;
+        way
+    }
+
+    /// Puts `entry` with its tag and dentry in `way`, and returns the dentry
+    /// that was there.
+    fn put(
+        &self,
+        way: usize,
+        held: &mut Held,
+        (entry, tag): (&Entry, u16),
+        dentry: Option<Arc<Dentry>>,
+    ) -> Option<Arc<Dentry>> {
+        self.ways[way].write(Some(entry));
+        self.set_tag(way, tag);
+        core::mem::replace(&mut held.dentries[way], dentry)
     }
 }
 
@@ -682,17 +848,23 @@ impl Place {
 /// walk, and plain loops come out of the compiler in half the instructions.
 #[inline(always)]
 fn find(table: &'static [Bucket], dir: Spot, name: &Name) -> Option<(About, Place)> {
-    let bucket = name.bucket(table, dir.inode);
-    let tags = bucket.tags.load(Ordering::Acquire);
-    for way in 0..WAYS {
-        if (tags >> (way * 16)) as u16 != name.tag() {
-            continue;
-        }
-        if let Some((about, count)) = bucket.ways[way].read(dir.dentry, name) {
-            return Some((about, Place { bucket, way, count }));
-        }
+    let bucket = &table[name.bucket(table, dir.inode)];
+    match bucket.find(dir, name) {
+        None => find_guest(table, dir, name),
+        found => found,
     }
-    None
+}
+
+/// [`find`] in the second bucket of the name, if it may be there. Apart, so
+/// that a walk along names in their first buckets keeps nothing ready for it.
+#[cold]
+#[inline(never)]
+fn find_guest(table: &'static [Bucket], dir: Spot, name: &Name) -> Option<(About, Place)> {
+    let homes = name.homes(table, dir.inode);
+    if homes.first.changes.load(Ordering::Acquire) & SENT == 0 {
+        return None;
+    }
+    homes.second().find(dir, name)
 }
 
 /// The dentry of entry `name` of `dir`, as the table has it or as `look`
@@ -706,8 +878,8 @@ pub(crate) fn lookup(
     let Some((table, (dir, name))) = TABLE.get().zip(known) else {
         return look();
     };
-    let bucket = name.bucket(table, dir.inode);
-    let before = bucket.changes.load(Ordering::Acquire);
+    let homes = name.homes(table, dir.inode);
+    let before = homes.first.changes.load(Ordering::Acquire);
     let there = find(table, dir, &name).and_then(|(about, place)| {
         let found = match about.kind {
             Kind::Missing => Err(Errno::ENOENT),
@@ -717,14 +889,14 @@ pub(crate) fn lookup(
     });
     let (found, is_old) = there.unwrap_or_else(|| (look(), true));
     if is_old && matches!(found, Ok(_) | Err(Errno::ENOENT)) && !under_way(before) {
-        note(bucket, before, dir, &name, found.as_ref().ok());
+        note(&homes, before, dir, &name, found.as_ref().ok());
     }
     found
 }
 
 /// Puts into the table that the name is `found`, unless something has
-/// changed in the bucket since `before`.
-fn note(bucket: &Bucket, before: u64, dir: Spot, name: &Name, found: Option<&Arc<Dentry>>) {
+/// changed in its first bucket since `before`.
+fn note(homes: &Homes, before: u64, dir: Spot, name: &Name, found: Option<&Arc<Dentry>>) {
     let below = found.and_then(|dentry| Spot::of(dentry));
     let (search, grants) = found
         .and_then(|dentry| Some(dentry.inode().known()?.search(&**dentry.inode())))
@@ -732,6 +904,7 @@ fn note(bucket: &Bucket, before: u64, dir: Spot, name: &Name, found: Option<&Arc
     let entry = Entry {
         dir: dir.dentry,
         len: name.len as u8,
+        guest: false,
         about: About {
             kind: found.map_or(Kind::Missing, |dentry| Kind::of(dentry)),
             search,
@@ -740,25 +913,51 @@ fn note(bucket: &Bucket, before: u64, dir: Spot, name: &Name, found: Option<&Arc
         },
         name: name.words(),
     };
-    let out = {
+    let is_same = |there: &Entry| there.dir == entry.dir && there.is_called(name);
+    let bucket = homes.first;
+    // An entry in the second bucket that says it differently is of no use.
+    let sent = before & SENT != 0;
+    let is_there = |bucket: &Bucket| (0..WAYS).any(|way| bucket.tag(way) == name.tag());
+    let second = sent.then(|| homes.second()).filter(|there| is_there(there));
+    let _in_second = second.map(|there| there.take_out(name, is_same));
+    let _out = {
         let mut held = bucket.held.lock();
-        if bucket.changes.load(Ordering::Acquire) != before {
+        if !is_unchanged(before, bucket.changes.load(Ordering::Acquire)) {
             return;
         }
-        let free = (0..WAYS).find(|&way| bucket.ways[way].entry().is_none());
-        let same = (0..WAYS).find(|&way| {
-            let there = bucket.ways[way].entry();
-            there.is_some_and(|there| there.dir == entry.dir && there.is_called(name))
-        });
-        let way = same.or(free).unwrap_or_else(|| {
-            held.next = (held.next + 1) % WAYS as u8;
-            usize::from(held.next)
-        });
-        bucket.ways[way].write(Some(&entry));
-        bucket.set_tag(way, name.tag());
-        core::mem::replace(&mut held.dentries[way], found.cloned())
+        let same = (0..WAYS)
+            .filter(|&way| bucket.tag(way) == name.tag())
+            .find(|&way| bucket.ways[way].entry().as_ref().is_some_and(is_same));
+        let way = same.unwrap_or_else(|| bucket.make_room(&mut held));
+        let tag = bucket.tag(way);
+        let leaves = tag != 0 && same.is_none() && !bucket.ways[way].has_guest();
+        let out = leaves.then(|| bucket.ways[way].entry()).flatten();
+        let dentry = bucket.put(way, &mut held, (&entry, name.tag()), found.cloned());
+        match out {
+            Some(out) => send(homes, out, tag, dentry),
+            None => dentry,
+        }
     };
-    drop(out);
+}
+
+/// Moves `entry` with its tag and dentry, which has made room in the first
+/// bucket of `homes`, to its second one, unless that is busy. Returns the
+/// dentry that is to be dropped without locks. The caller has the lock of the
+/// first bucket.
+fn send(homes: &Homes, entry: Entry, tag: u16, dentry: Option<Arc<Dentry>>) -> Option<Arc<Dentry>> {
+    let to = other(entry.hash(), homes.at, homes.table.len());
+    let bucket = &homes.table[to];
+    let held = (to != homes.at).then(|| bucket.held.try_lock()).flatten();
+    let Some(mut held) = held else {
+        return dentry;
+    };
+    homes.first.changes.fetch_or(SENT, Ordering::AcqRel);
+    let guest = Entry {
+        guest: true,
+        ..entry
+    };
+    let way = bucket.make_room(&mut held);
+    bucket.put(way, &mut held, (&guest, tag), dentry)
 }
 
 /// What is left of a path.
@@ -900,6 +1099,7 @@ mod tests {
         Entry {
             dir,
             len: name.len as u8,
+            guest: kind == Kind::Other,
             about: About {
                 kind,
                 search: Search {
@@ -1029,16 +1229,171 @@ mod tests {
         let table: &'static [Bucket] = Vec::leak(Vec::from([Bucket::default()]));
         let [first, second] = [0o755, 0o700].map(|perm| Dentry::root(directory(perm)));
         let (dir, name) = (Spot::of(&first).unwrap(), Name::new(b"one").unwrap());
-        let bucket = &table[0];
-        note(bucket, 0, dir, &name, Some(&first));
+        let homes = name.homes(table, dir.inode);
+        note(&homes, 0, dir, &name, Some(&first));
         let (_, place) = find(table, dir, &name).unwrap();
         assert!(Arc::ptr_eq(&place.dentry().unwrap(), &first));
-        note(bucket, 0, dir, &name, Some(&second));
+        note(&homes, 0, dir, &name, Some(&second));
         assert!(place.dentry().is_none());
-        note(bucket, 1, dir, &name, Some(&first));
+        note(&homes, OVER, dir, &name, Some(&first));
         let (_, place) = find(table, dir, &name).unwrap();
         let dentry = place.dentry().unwrap();
         assert!(Arc::ptr_eq(&dentry, &second), "something had changed");
+    }
+
+    /// Many different names whose first bucket is the one at `at`.
+    fn names_at(table: &[Bucket], dir: u64, at: usize) -> Vec<Vec<u8>> {
+        let names = (0..).map(|number| std::format!("name {number}").into_bytes());
+        let is_there = |name: &Vec<u8>| {
+            let homes = Name::new(name).unwrap().homes(table, dir);
+            homes.at == at && !core::ptr::eq(homes.second(), homes.first)
+        };
+        names.filter(is_there).take(12).collect()
+    }
+
+    #[test]
+    fn the_two_buckets_of_a_name_lead_to_each_other() {
+        for len in [1, 2, 3, 113, 116_508] {
+            for number in 0..1000_u64 {
+                let hash = number.wrapping_mul(MIX);
+                let at = scale(hash.rotate_left(17), len);
+                let second = other(hash, at, len);
+                assert!(second < len);
+                assert_eq!(other(hash, second, len), at);
+            }
+        }
+    }
+
+    #[test]
+    fn who_makes_room_stays_in_its_second_bucket() {
+        let table: &'static [Bucket] = Vec::leak((0..64).map(|_| Bucket::default()).collect());
+        let dentry = Dentry::root(directory(0o755));
+        let dir = Spot::of(&dentry).unwrap();
+        let names = names_at(table, dir.inode, 5);
+        let note_all = |names: &[Vec<u8>]| {
+            for name in names {
+                let name = Name::new(name).unwrap();
+                let homes = name.homes(table, dir.inode);
+                let before = homes.first.changes.load(Ordering::Relaxed);
+                note(&homes, before, dir, &name, Some(&dentry));
+            }
+        };
+        let place = |name: &[u8]| {
+            let found = find(table, dir, &Name::new(name).unwrap());
+            found.map(|(_, place)| core::ptr::eq(place.bucket, &table[5]))
+        };
+        note_all(&names[..WAYS]);
+        assert!(names[..WAYS].iter().all(|name| place(name) == Some(true)));
+        assert_eq!(table[5].changes.load(Ordering::Relaxed), 0);
+        note_all(&names[WAYS..WAYS + 1]);
+        assert_eq!(place(&names[WAYS]), Some(true), "a new name");
+        let sent = |name: &&Vec<u8>| place(name) == Some(false);
+        assert_eq!(names[..WAYS].iter().filter(sent).count(), 1);
+        // One that is asked for again in vain goes to its first bucket.
+        let guest = names[..WAYS].iter().find(sent).unwrap();
+        note_all(core::slice::from_ref(guest));
+        assert_eq!(place(guest), Some(true));
+        assert_eq!(names[..=WAYS].iter().filter(sent).count(), 1);
+    }
+
+    /// What one of several threads does, a step at a time.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Actor {
+        /// Changes the name.
+        Changer,
+        /// Looks the name up and notes what it found.
+        Looker,
+        /// Notes other names, so that the name has to make room.
+        Pusher,
+    }
+
+    /// All orders of `left` steps of each actor.
+    fn orders(left: [(Actor, usize); 3], so_far: &mut Vec<Actor>, each: &mut dyn FnMut(&[Actor])) {
+        if left.iter().all(|&(_, steps)| steps == 0) {
+            return each(so_far);
+        }
+        for at in 0..left.len() {
+            let mut left = left;
+            if left[at].1 == 0 {
+                continue;
+            }
+            left[at].1 -= 1;
+            so_far.push(left[at].0);
+            orders(left, so_far, each);
+            so_far.pop();
+        }
+    }
+
+    /// A name changes, is looked up and moves between its buckets, in every
+    /// order of what each does under one lock or with one look. Once the
+    /// change is over nobody finds what was there before.
+    #[test]
+    fn a_change_finds_a_name_that_moves() {
+        const FIRST: usize = 2;
+        let [old, new, others] = [0; 3].map(|_| Dentry::root(directory(0o755)));
+        let dir = Spot::of(&others).unwrap();
+        let (mut runs, mut moved_away) = (0, 0);
+        let mut try_order = |order: &[Actor], pushed: usize| {
+            let buckets = (0..8).map(|_| Bucket::default());
+            let table: &'static [Bucket] = Vec::leak(buckets.collect());
+            let names = names_at(table, dir.inode, FIRST);
+            let names: Vec<_> = names.iter().map(|name| Name::new(name).unwrap()).collect();
+            let (name, mut fillers) = (&names[0], names[1..].iter());
+            let homes = name.homes(table, dir.inode);
+            let changes = || homes.first.changes.load(Ordering::Acquire);
+            let push = |filler: &Name| note(&homes, changes(), dir, filler, Some(&others));
+            note(&homes, 0, dir, name, Some(&old));
+            // From here on the name is the next to make room, or does soon.
+            fillers.by_ref().take(pushed).for_each(push);
+
+            let is_it = |entry: &Entry| entry.is_called(name);
+            let (mut truth, mut sent) = (&old, false);
+            let (mut changed, mut looked, mut before) = (0, 0, 0);
+            let mut seen = None;
+            for actor in order {
+                match (actor, changed, looked) {
+                    (Actor::Pusher, ..) => push(fillers.next().unwrap()),
+                    (Actor::Changer, step, _) => {
+                        match step {
+                            0 => sent = homes.first.change(UNDER_WAY, name, is_it).0,
+                            1 if sent => drop(homes.second().take_out(name, is_it)),
+                            1 => {}
+                            2 => truth = &new,
+                            _ => drop(Changing {
+                                bucket: Some(homes.first),
+                                _evicted: Default::default(),
+                            }),
+                        }
+                        changed += 1;
+                    }
+                    (Actor::Looker, _, step) => {
+                        match step {
+                            0 => before = changes(),
+                            1 => seen = Some(truth),
+                            _ if under_way(before) => {}
+                            _ => note(&homes, before, dir, name, seen),
+                        }
+                        looked += 1;
+                    }
+                }
+                if changed == 4 {
+                    if let Some((_, place)) = find(table, dir, name) {
+                        let dentry = place.dentry().unwrap();
+                        assert!(Arc::ptr_eq(&dentry, &new), "it finds what was there before");
+                    }
+                }
+            }
+            runs += 1;
+            moved_away += usize::from(sent);
+        };
+        let steps = [(Actor::Changer, 4), (Actor::Looker, 3), (Actor::Pusher, 3)];
+        for pushed in 0..=WAYS {
+            orders(steps, &mut Vec::new(), &mut |order| {
+                try_order(order, pushed)
+            });
+        }
+        assert_eq!(runs, 5 * 4200);
+        assert!(moved_away > 0 && moved_away < runs);
     }
 
     #[test]
