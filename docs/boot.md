@@ -128,6 +128,12 @@ The first check covers the PCI functions on the buses that the ACPI MCFG lists, 
 
 The filesystems are not unmounted by the kernel. PID 1 does that before the call; without it the next kernel replays the journal of an ext4 root, as after a crash.
 
+### What programs would have to give up
+
+No program lives on under the next kernel. `/sys/kernel/epitaph_handover`, which only root reads, names what would stand in the way of that: it has a line for each thing about each process, such as `1 init: descriptor 5 is not on a serial line`, and is empty if there is nothing. What could go on is one process with one thread, on a serial line and an initramfs, without shared memory, swapped pages, private mappings of anything but files of the initramfs, timers of `timer_create`, `io_uring`, seccomp filters, keyrings, namespaces of its own or mounts beside `/dev`. BPF programs and the rules of a packet filter stand in the way as well.
+
+Some things have no line and are lost all the same. The next kernel unpacks its own initramfs, so files that programs wrote into the old one are gone, as is what they wrote into `/dev`. What belongs to the machine and to no program starts anew: the values under `/proc/sys`, network addresses and routes, and the kernel's log.
+
 ## Real hardware
 
 Every test boots in QEMU. Outside of it Epitaph has run on one kind of machine, a small aarch64 cloud server, where a hypervisor is between the kernel and the hardware. No Intel, USB, SATA or NVMe device has met its driver outside QEMU. The only way in is UEFI, on real hardware as well.

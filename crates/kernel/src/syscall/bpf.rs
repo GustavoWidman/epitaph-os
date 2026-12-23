@@ -164,6 +164,12 @@ struct Loaded {
     last: u32,
 }
 
+/// Whether a descriptor, a control group or a link holds a program.
+pub(crate) fn has_programs() -> bool {
+    let programs = &LOADED.lock().programs;
+    programs.values().any(|program| program.strong_count() > 0)
+}
+
 /// `union bpf_attr` or `struct bpf_prog_info`, at `address`.
 struct Fields<const N: usize> {
     words: [u32; N],

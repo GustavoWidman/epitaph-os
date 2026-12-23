@@ -90,6 +90,11 @@ impl Queues {
         })
     }
 
+    /// One that lost its name counts for as long as it is open.
+    pub fn is_empty(&self) -> bool {
+        self.existing.load(Ordering::Relaxed) == 0
+    }
+
     /// The room `attr` asks for. Only `CAP_SYS_RESOURCE` gets more than the
     /// limits of the namespace.
     fn room(&self, attr: Option<&MqAttr>) -> Result<Room> {

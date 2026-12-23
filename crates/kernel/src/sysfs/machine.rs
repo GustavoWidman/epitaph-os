@@ -25,6 +25,7 @@ use crate::{
     namespace::Net,
     netdev::netlink::uevent,
     percpu::{self, MAX_CPUS},
+    process,
 };
 
 /// Linux names for facilities linked into the kernel. These have no load
@@ -282,6 +283,11 @@ const KERNEL: &[File<()>] = &[
     File::fixed("fscaps", "1\n"),
     // No kernel can be kept ready for a crash.
     File::fixed("kexec_crash_loaded", "0\n"),
+    File {
+        name: "epitaph_handover",
+        read: Read::Private(|_| process::survey::report()),
+        write: None,
+    },
     File::text("kexec_loaded", |_| {
         Ok(format!("{}\n", u8::from(kexec::is_loaded())))
     }),
