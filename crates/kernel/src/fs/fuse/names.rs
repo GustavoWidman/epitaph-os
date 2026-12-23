@@ -37,6 +37,10 @@ const RENAME_NOREPLACE: u32 = 1;
 const RENAME_EXCHANGE: u32 = 2;
 const RENAME_WHITEOUT: u32 = 4;
 
+/// How many directories a walk up passes before others get the CPU: a server
+/// makes them as deep as it likes.
+const STRIDE: usize = 256;
+
 pub type Children = BTreeMap<Box<[u8]>, Child>;
 
 /// What a name leads to.
@@ -265,25 +269,31 @@ impl Node {
             return false;
         }
         let mut at = self.arc().ok();
+        let mut depth = 0;
         while let Some(dir) = at {
             if Arc::ptr_eq(&dir, node) {
                 return true;
+            }
+            depth += 1;
+            if depth % STRIDE == 0 {
+                sched::yield_now();
             }
             at = dir.held_by();
         }
         false
     }
 
-    /// The directory that has this one among its names.
+    /// The directory that has this one among its names. The caller holds the
+    /// lock of the tree, so that it stays that one.
     fn held_by(self: &Arc<Self>) -> Option<Arc<Node>> {
-        let place = self.names.place.lock();
-        let place = place.as_ref()?;
-        let dir = place.dir.upgrade()?;
+        // May be the last to have it, and lets go of it with nothing locked
+        // but the tree.
+        let dir = self.names.above()?;
         let is_there = {
+            let place = self.names.place.lock();
             let children = dir.names.children.lock();
-            children
-                .get(&place.name)
-                .is_some_and(|child| child.is(self))
+            let child = place.as_ref().and_then(|place| children.get(&place.name));
+            child.is_some_and(|child| child.is(self))
         };
         is_there.then_some(dir)
     }
@@ -318,7 +328,7 @@ impl Node {
             dir: Arc::downgrade(&self.arc()?),
             name: key.clone(),
         };
-        // Nodes go away only once the lock is free.
+        // What had the places before goes away only once the lock is free.
         let _left = {
             let _tree = self.connection.tree.lock();
             if !node.is_entry(self, name) && self.is_within(&node) {
