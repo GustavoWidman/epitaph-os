@@ -38,10 +38,11 @@ pub mod x86_64;
 
 pub use self::consts::{
     resolve, rw, socket, AtFlags, AuxType, CloneFlags, ControlChar, ControlFlags, EpollCtl,
-    EpollFlags, EventFlags, FallocFlags, FcntlCmd, FlockOp, Flow, FlushQueue, InputFlags, Ioctl,
-    LandlockCreate, LandlockFs, LandlockNet, LandlockRestrict, LandlockRule, LandlockScope,
-    LocalFlags, LockType, Madvise, MapFlags, MemfdFlags, OpenFlags, OutputFlags, PacketStatus,
-    ProtFlags, Seals, SigactionFlags, Signal, SocketOption, WatchFlags, WatchMask, AT_FDCWD,
+    EpollFlags, EventFlags, FallocFlags, FanFlags, FanInfo, FanMarkFlags, FanMask, FcntlCmd,
+    FlockOp, Flow, FlushQueue, InputFlags, Ioctl, LandlockCreate, LandlockFs, LandlockNet,
+    LandlockRestrict, LandlockRule, LandlockScope, LocalFlags, LockType, Madvise, MapFlags,
+    MemfdFlags, OpenFlags, OutputFlags, PacketStatus, ProtFlags, Seals, SigactionFlags, Signal,
+    SocketOption, WatchFlags, WatchMask, AT_FDCWD,
 };
 pub use self::crossing::NO_ADDRESS;
 pub use self::generated::{Errno, Sysno};
@@ -50,7 +51,8 @@ pub use self::pod::Pod;
 pub use self::syscall::{syscall_return, Syscall};
 pub use self::types::{
     BlkpgArg, BlkpgPartition, Cachestat, CachestatRange, CloneArgs, Cmsghdr, Dirent64, EpollEvent,
-    FileHandle, Flock, InotifyEvent, Iovec, Itimerspec, KernelSigaction, LandlockNetPortAttr,
+    FanotifyEventMetadata, FanotifyInfoFid, FanotifyInfoHeader, FanotifyInfoPidfd, FileHandle,
+    Flock, InotifyEvent, Iovec, Itimerspec, KernelSigaction, LandlockNetPortAttr,
     LandlockPathBeneathAttr, LandlockRulesetAttr, Mmsghdr, MqAttr, Msghdr, NsIdReq, OpenHow,
     PidfdInfo, Pollfd, ProcmapQuery, Rlimit, Rusage, SigaltStack, Sigevent, Siginfo,
     SignalfdSiginfo, SockaddrUn, Stat, Statfs, Statx, StatxTimestamp, Sysinfo, Taskstats, Termio,

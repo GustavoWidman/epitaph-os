@@ -656,6 +656,56 @@ impl InotifyEvent {
 }
 
 pod! {
+    /// `struct fanotify_event_metadata`, the head of an event. `event_len`
+    /// counts it and the records that follow, each with a
+    /// [`FanotifyInfoHeader`] of its own.
+    pub struct FanotifyEventMetadata {
+        pub event_len: u32,
+        pub vers: u8,
+        pub reserved: u8,
+        pub metadata_len: u16,
+        pub mask: u64,
+        pub fd: i32,
+        pub pid: i32,
+    }
+    size = 24;
+}
+
+impl FanotifyEventMetadata {
+    /// `FANOTIFY_METADATA_VERSION`.
+    pub const VERSION: u8 = 3;
+}
+
+pod! {
+    /// `struct fanotify_event_info_header`.
+    pub struct FanotifyInfoHeader {
+        pub info_type: u8,
+        pub pad: u8,
+        pub len: u16,
+    }
+    size = 4;
+}
+
+pod! {
+    /// `struct fanotify_event_info_fid` without the `struct file_handle` that
+    /// follows it, and the name after that.
+    pub struct FanotifyInfoFid {
+        pub hdr: FanotifyInfoHeader,
+        pub fsid: [i32; 2],
+    }
+    size = 12;
+}
+
+pod! {
+    /// `struct fanotify_event_info_pidfd`.
+    pub struct FanotifyInfoPidfd {
+        pub hdr: FanotifyInfoHeader,
+        pub pidfd: i32,
+    }
+    size = 8;
+}
+
+pod! {
     /// `struct sockaddr_un`.
     pub struct SockaddrUn {
         pub sun_family: u16,

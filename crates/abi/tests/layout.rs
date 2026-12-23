@@ -5,15 +5,16 @@ use abi::{
     ptrace::{PeekSiginfoArgs, RseqConfiguration, SeccompMetadata, SyscallInfo},
     rseq::{Rseq, RseqCs},
     seccomp::{SeccompCall, SeccompNotif, SeccompNotifAddfd, SeccompNotifResp, SeccompNotifSizes},
-    x86_64, CloneArgs, Dirent64, EpollEvent, Flock, InotifyEvent, Iovec, Itimerspec,
-    KernelSigaction, LandlockNetPortAttr, LandlockPathBeneathAttr, LandlockRulesetAttr, NsIdReq,
-    Personality, PidfdInfo, Pod, Pollfd, Rlimit, Rusage, SigaltStack, Sigevent, Siginfo,
-    SignalfdSiginfo, SockaddrUn, Stat, Statfs, Statx, StatxTimestamp, Sysinfo, Taskstats, Termios,
-    Timespec, Timeval, Utsname, Winsize,
+    x86_64, CloneArgs, Dirent64, EpollEvent, FanotifyEventMetadata, FanotifyInfoFid,
+    FanotifyInfoHeader, FanotifyInfoPidfd, Flock, InotifyEvent, Iovec, Itimerspec, KernelSigaction,
+    LandlockNetPortAttr, LandlockPathBeneathAttr, LandlockRulesetAttr, NsIdReq, Personality,
+    PidfdInfo, Pod, Pollfd, Rlimit, Rusage, SigaltStack, Sigevent, Siginfo, SignalfdSiginfo,
+    SockaddrUn, Stat, Statfs, Statx, StatxTimestamp, Sysinfo, Taskstats, Termios, Timespec,
+    Timeval, Utsname, Winsize,
 };
 use common::CheckFile;
 
-const INCLUDES: [&str; 29] = [
+const INCLUDES: [&str; 30] = [
     "linux/types.h",
     "asm/fcntl.h",
     "asm/statfs.h",
@@ -36,6 +37,7 @@ const INCLUDES: [&str; 29] = [
     "linux/sched.h",
     "linux/signalfd.h",
     "linux/inotify.h",
+    "linux/fanotify.h",
     "linux/un.h",
     "linux/landlock.h",
     "linux/nsfs.h",
@@ -383,6 +385,38 @@ fn shared_layouts(file: &mut CheckFile) {
             cookie,
             len
         }
+    );
+    layout!(
+        file,
+        "struct fanotify_event_metadata",
+        FanotifyEventMetadata {
+            event_len,
+            vers,
+            reserved,
+            metadata_len,
+            mask,
+            fd,
+            pid
+        }
+    );
+    layout!(
+        file,
+        "struct fanotify_event_info_header",
+        FanotifyInfoHeader {
+            info_type,
+            pad,
+            len
+        }
+    );
+    layout!(
+        file,
+        "struct fanotify_event_info_fid",
+        FanotifyInfoFid { hdr, fsid }
+    );
+    layout!(
+        file,
+        "struct fanotify_event_info_pidfd",
+        FanotifyInfoPidfd { hdr, pidfd }
     );
     layout!(
         file,
