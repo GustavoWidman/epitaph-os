@@ -1047,8 +1047,8 @@ pub fn flow_hash(local: SocketAddr, remote: SocketAddr, table: Table) -> u64 {
 /// Each has hashes of its own, so that one tells nothing of another.
 #[derive(Clone, Copy)]
 pub enum Sent {
-    Sequence,
-    Timestamps,
+    /// Where its sequence numbers and its timestamps start.
+    Starts,
     /// Where the ports for connections to a peer start.
     Ports,
 }
@@ -1066,11 +1066,14 @@ fn peer_hash(peer: IpAddr) -> u32 {
     flow_hash(peer, peer, Table::Peers) as u32
 }
 
-/// The initial sequence number of RFC 6528: a 4 µs clock plus a keyed
-/// hash of the connection's addresses.
-pub fn initial_sequence(local: SocketAddr, remote: SocketAddr) -> net::tcp::Seq {
+/// The initial sequence number of RFC 6528, a 4 µs clock plus a keyed hash of
+/// the connection's addresses, and what is added to its timestamps. Each has a
+/// half of the hash, and neither half tells anything of the other.
+pub fn starts(local: SocketAddr, remote: SocketAddr) -> (net::tcp::Seq, u32) {
+    let hash = sent_hash(local, remote, Sent::Starts);
     let clock = (crate::time::now().as_nanos() / 4000) as u32;
-    net::tcp::Seq(clock.wrapping_add(sent_hash(local, remote, Sent::Sequence) as u32))
+    let sequence = clock.wrapping_add((hash >> 32) as u32);
+    (net::tcp::Seq(sequence), hash as u32)
 }
 
 impl Net {
