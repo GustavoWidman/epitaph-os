@@ -274,6 +274,13 @@ fn main() {
         }
         epoll
     });
+    // SAFETY: plain call.
+    let epoll = Fd(unsafe { ev::epoll_create1(0) });
+    bench.cost("watched_eventfd", 1000, |_| {
+        let event = ev_fd();
+        ev::epoll_add(epoll.0, event.0, ev::EPOLLIN, 0);
+        event
+    });
     bench.cost("open_file", 1000, |_| -> OwnedFd {
         must(File::open("/etc/passwd"), "open").into()
     });
