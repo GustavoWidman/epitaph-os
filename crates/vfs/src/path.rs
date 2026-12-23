@@ -535,12 +535,13 @@ impl Path {
         if self.file_type() != FileType::Symlink {
             return Err(Errno::EINVAL);
         }
+        let target = self.inode().readlink()?;
         self.accessed();
-        self.inode().readlink()
+        Ok(target)
     }
 
     /// Records in the access time that the file was read or, a symlink,
-    /// followed, if the mount keeps access times.
+    /// followed, if the mount keeps access times of files like it.
     #[inline]
     pub fn accessed(&self) {
         let flags = self.mount_flags();
@@ -548,10 +549,9 @@ impl Path {
             true => AccessTimes::Relative,
             false => AccessTimes::Strict,
         };
-        if !flags.contains(MountFlags::NOATIME)
-            && self.inode().awaits_access(times)
-            && !self.read_only()
-        {
+        let is_left = flags.contains(MountFlags::NOATIME)
+            || self.is_dir() && flags.contains(MountFlags::NODIRATIME);
+        if !is_left && self.inode().awaits_access(times) && !self.read_only() {
             self.inode().accessed(times);
         }
     }

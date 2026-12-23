@@ -1,7 +1,7 @@
-//! When a read moves the access time of a file, on the disk and in memory, and
-//! a walk that follows it that of a symlink on the disk: only if the file
-//! changed since the last one, or that was a day ago. With `strictatime` every
-//! read does, and with `noatime` none. The root on a disk has `relatime`.
+//! When a read moves the access time of a file on the disk or a tmpfs, and a
+//! walk that follows it that of a symlink: only if the file changed since the
+//! last one, or that was a day ago. With `strictatime` every read does, and
+//! with `noatime` none. The root on a disk has `relatime`.
 use std::fs::{self, File, FileTimes};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{symlink, FileExt, OpenOptionsExt};
@@ -85,7 +85,49 @@ fn main() {
 
     by_mount("/access-times-of", "/access-times-of", "", MS_BIND);
     by_mount("/access-times-of", "tmpfs", "tmpfs", 0);
-    inside(0, symlinks);
+    inside(0, || {
+        symlinks("/access-times-of-links");
+        in_memory();
+    });
+}
+
+/// Files, directories and symlinks of a tmpfs.
+fn in_memory() {
+    let dir = "/access-times-in-memory";
+    must(fs::create_dir(dir), "mkdir");
+    must(mount("tmpfs", dir, "tmpfs", MS_RELATIME), "a tmpfs");
+    symlinks(&format!("{dir}/links"));
+    let (file, below) = (format!("{dir}/file"), format!("{dir}/below"));
+    must(fs::write(&file, "text"), "write");
+    must(fs::create_dir(&below), "mkdir");
+    let read = || drop(must(fs::read(&file), "read"));
+    let list = || assert_eq!(must(fs::read_dir(&below), "open").count(), 0);
+    for (flags, reads, lists) in [
+        (MS_NOATIME, false, false),
+        (MS_RELATIME | MS_NODIRATIME, true, false),
+        (MS_RELATIME, false, true),
+    ] {
+        must(
+            mount("", dir, "", MS_REMOUNT | MS_BIND | flags),
+            "a remount",
+        );
+        follows(
+            &file,
+            reads,
+            &format!("a read, mount flags {flags:#x}"),
+            read,
+        );
+        follows(
+            &below,
+            lists,
+            &format!("a listing, mount flags {flags:#x}"),
+            list,
+        );
+    }
+    follows(&file, false, "another read", read);
+    follows(&below, false, "another listing", list);
+    must(cases::namespaces::umount(dir, 0), "umount");
+    must(fs::remove_dir(dir), "rmdir");
 }
 
 /// What the flags of a mount say of its files, for one of `source` at `dir`.
@@ -124,8 +166,7 @@ fn by_mount(dir: &str, source: &str, kind: &str, flags: u64) {
 }
 
 /// Symlinks, one with a target in its inode and one with a longer target.
-fn symlinks() {
-    let dir = "/access-times-of-links";
+fn symlinks(dir: &str) {
     must(fs::create_dir(dir), "mkdir");
     must(File::create(format!("{dir}/file")), "create");
     let long = format!("{}file", "./".repeat(100));

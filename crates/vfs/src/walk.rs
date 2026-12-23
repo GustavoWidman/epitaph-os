@@ -418,7 +418,6 @@ impl<'a> Walk<'a> {
         {
             return Err(Errno::ELOOP);
         }
-        link.accessed();
         if let Some(target) = link.inode().target()? {
             if self.rules & RESOLVE_NO_MAGICLINKS != 0 {
                 return Err(Errno::ELOOP);
@@ -429,7 +428,9 @@ impl<'a> Walk<'a> {
             target.check_lookup()?;
             return Ok(Link::Magic(self.cross(dir, target)?));
         }
-        link.inode().readlink().map(Link::Text)
+        let text = link.inode().readlink()?;
+        link.accessed();
+        Ok(Link::Text(text))
     }
 
     /// Looks up one component in `dir` without following a symlink: `.`,

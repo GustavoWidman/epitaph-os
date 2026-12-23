@@ -669,7 +669,8 @@ pub trait Inode: Any + Send + Sync {
     }
 
     /// Whether [`Inode::accessed`] may have something to do. Every read of a
-    /// file and every walk that follows a symlink asks, so the answer has to be cheap.
+    /// file and every walk that follows a symlink asks once it is done, so
+    /// the answer has to be cheap.
     fn awaits_access(&self, _times: AccessTimes) -> bool {
         false
     }
