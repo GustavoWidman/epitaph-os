@@ -13,10 +13,11 @@ use abi::{
         SECCOMP_USER_NOTIF_FLAG_CONTINUE,
     },
     x86_64, AtFlags, AuxType, CloneFlags, ControlChar, ControlFlags, EpollCtl, EpollFlags, Errno,
-    EventFlags, FcntlCmd, FlockOp, FlushQueue, InputFlags, Ioctl, LandlockCreate, LandlockFs,
-    LandlockNet, LandlockRestrict, LandlockRule, LandlockScope, LocalFlags, LockType, Madvise,
-    MapFlags, MemfdFlags, OpenFlags, OutputFlags, Personality, ProtFlags, Seals, SigactionFlags,
-    Signal, SocketOption, WatchFlags, WatchMask, AT_FDCWD,
+    EventFlags, FanFlags, FanInfo, FanMarkFlags, FanMask, FcntlCmd, FlockOp, FlushQueue,
+    InputFlags, Ioctl, LandlockCreate, LandlockFs, LandlockNet, LandlockRestrict, LandlockRule,
+    LandlockScope, LocalFlags, LockType, Madvise, MapFlags, MemfdFlags, OpenFlags, OutputFlags,
+    Personality, ProtFlags, Seals, SigactionFlags, Signal, SocketOption, WatchFlags, WatchMask,
+    AT_FDCWD,
 };
 use common::{defines, read_header, CheckFile};
 
@@ -170,6 +171,7 @@ fn shared_constants_match_both_headers() {
                 "linux/timerfd.h",
                 "linux/signalfd.h",
                 "linux/inotify.h",
+                "linux/fanotify.h",
                 "linux/memfd.h",
                 "linux/random.h",
                 "asm/socket.h",
@@ -204,6 +206,10 @@ fn shared_constants_match_both_headers() {
         check_group(&mut file, personality, EventFlags::ALL, |v| v.0.into());
         check_group(&mut file, personality, WatchMask::ALL, |v| v.0.into());
         check_group(&mut file, personality, WatchFlags::ALL, |v| v.0.into());
+        check_group(&mut file, personality, FanMask::ALL, |v| v.0 as i64);
+        check_group(&mut file, personality, FanFlags::ALL, |v| v.0.into());
+        check_group(&mut file, personality, FanMarkFlags::ALL, |v| v.0.into());
+        check_group(&mut file, personality, FanInfo::ALL, |v| v.0.into());
         check_group(&mut file, personality, MemfdFlags::ALL, |v| v.0.into());
         check_group(&mut file, personality, Seals::ALL, |v| v.0.into());
         check_group(&mut file, personality, SocketOption::ALL, |v| v.0.into());

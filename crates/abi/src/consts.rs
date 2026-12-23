@@ -769,6 +769,88 @@ constants! {
 bitflags!(WatchFlags);
 
 constants! {
+    /// What a mark of a fanotify group asks for and what an event says
+    /// happened. The names that inotify has too have the same values there.
+    pub struct FanMask(u64);
+    FAN_ACCESS = 0x1;
+    FAN_MODIFY = 0x2;
+    FAN_ATTRIB = 0x4;
+    FAN_CLOSE_WRITE = 0x8;
+    FAN_CLOSE_NOWRITE = 0x10;
+    FAN_OPEN = 0x20;
+    FAN_MOVED_FROM = 0x40;
+    FAN_MOVED_TO = 0x80;
+    FAN_CREATE = 0x100;
+    FAN_DELETE = 0x200;
+    FAN_DELETE_SELF = 0x400;
+    FAN_MOVE_SELF = 0x800;
+    FAN_OPEN_EXEC = 0x1000;
+    FAN_Q_OVERFLOW = 0x4000;
+    FAN_FS_ERROR = 0x8000;
+    FAN_OPEN_PERM = 0x1_0000;
+    FAN_ACCESS_PERM = 0x2_0000;
+    FAN_OPEN_EXEC_PERM = 0x4_0000;
+    FAN_PRE_ACCESS = 0x10_0000;
+    FAN_MNT_ATTACH = 0x100_0000;
+    FAN_MNT_DETACH = 0x200_0000;
+    FAN_EVENT_ON_CHILD = 0x800_0000;
+    FAN_RENAME = 0x1000_0000;
+    FAN_ONDIR = 0x4000_0000;
+}
+bitflags!(FanMask);
+
+constants! {
+    /// `fanotify_init` flags. The two classes are a number and not bits.
+    pub struct FanFlags(u32);
+    FAN_CLOEXEC = 0x1;
+    FAN_NONBLOCK = 0x2;
+    FAN_CLASS_CONTENT = 0x4;
+    FAN_CLASS_PRE_CONTENT = 0x8;
+    FAN_UNLIMITED_QUEUE = 0x10;
+    FAN_UNLIMITED_MARKS = 0x20;
+    FAN_ENABLE_AUDIT = 0x40;
+    FAN_REPORT_PIDFD = 0x80;
+    FAN_REPORT_TID = 0x100;
+    FAN_REPORT_FID = 0x200;
+    FAN_REPORT_DIR_FID = 0x400;
+    FAN_REPORT_NAME = 0x800;
+    FAN_REPORT_TARGET_FID = 0x1000;
+    FAN_REPORT_FD_ERROR = 0x2000;
+    FAN_REPORT_MNT = 0x4000;
+}
+bitflags!(FanFlags);
+
+constants! {
+    /// `fanotify_mark` flags. What is marked, a file, a mount or a
+    /// filesystem, is a number and not bits.
+    pub struct FanMarkFlags(u32);
+    FAN_MARK_ADD = 0x1;
+    FAN_MARK_REMOVE = 0x2;
+    FAN_MARK_DONT_FOLLOW = 0x4;
+    FAN_MARK_ONLYDIR = 0x8;
+    FAN_MARK_MOUNT = 0x10;
+    FAN_MARK_IGNORED_MASK = 0x20;
+    FAN_MARK_IGNORED_SURV_MODIFY = 0x40;
+    FAN_MARK_FLUSH = 0x80;
+    FAN_MARK_FILESYSTEM = 0x100;
+    FAN_MARK_MNTNS = 0x110;
+    FAN_MARK_EVICTABLE = 0x200;
+    FAN_MARK_IGNORE = 0x400;
+}
+bitflags!(FanMarkFlags);
+
+constants! {
+    /// `FAN_EVENT_INFO_TYPE_*`: what a record of a fanotify event holds.
+    pub struct FanInfo(u8);
+    FAN_EVENT_INFO_TYPE_FID = 1;
+    FAN_EVENT_INFO_TYPE_DFID_NAME = 2;
+    FAN_EVENT_INFO_TYPE_DFID = 3;
+    FAN_EVENT_INFO_TYPE_PIDFD = 4;
+    FAN_EVENT_INFO_TYPE_OLD_DFID_NAME = 10;
+    FAN_EVENT_INFO_TYPE_NEW_DFID_NAME = 12;
+}
+
+constants! {
     /// `memfd_create` flags.
     pub struct MemfdFlags(u32);
     MFD_CLOEXEC = 1;
