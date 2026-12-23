@@ -6,10 +6,15 @@
 //! that has something for it then sends no interrupt.
 //!
 //! That takes time of the host's CPU, which a host with more to run than CPUs
-//! gives to others and takes from what the machine does itself. A CPU that
-//! watches sees as much: it stands still for a while. Then all of them halt at
-//! once for a spell. Nor does a CPU watch while its own timer comes first,
-//! which nobody has to send.
+//! gives to others and takes from what the machine does itself. If the host says
+//! how much it takes, a gate opens while that is a lot, else it is always open.
+//! Behind it are two rules. A CPU that watches and stands still for a while has
+//! all of them halt at once for a spell. And no CPU watches while its own timer
+//! comes first, which nobody has to send.
+//!
+//! While the gate is closed, a CPU watches in spite of a timer, as most programs
+//! that wait for others have set one as well. But each time that the timer comes
+//! first it watches for less long, so that one that only naps soon halts at once.
 
 use core::{
     hint::spin_loop,
@@ -17,9 +22,9 @@ use core::{
     time::Duration,
 };
 
-use ::sched::Spell;
+use ::sched::{Account, Gate, Spell};
 
-use super::{on_kick, policy, pressure, schedule, steal, IDLE};
+use super::{on_kick, policy, pressure, schedule, steal, stolen_time, IDLE};
 use crate::{
     arch::{Arch, Cpu, CurrentArch},
     mm::tlb,
@@ -38,6 +43,8 @@ const LOOKS_APART: usize = 8;
 /// there in less than a microsecond.
 const STOOD_STILL: Duration = Duration::from_micros(100);
 
+/// Open while the host takes much of what the CPUs want.
+static GATE: Gate = Gate::new();
 /// When no CPU watches, as the host has other work for its CPUs.
 static HOST_IS_BUSY: Spell = Spell::new();
 
@@ -54,6 +61,8 @@ pub(crate) struct Idle {
     /// How long the CPU watches next time, in nanoseconds. Only the CPU
     /// itself touches it.
     patience: AtomicU32,
+    /// What the host took of the CPU.
+    account: Account,
 }
 
 impl Idle {
@@ -61,6 +70,7 @@ impl Idle {
         Idle {
             state: AtomicU8::new(AWAY),
             patience: AtomicU32::new(0),
+            account: Account::new(),
         }
     }
 
@@ -81,8 +91,23 @@ impl Idle {
         Duration::from_nanos(self.patience.load(Ordering::Relaxed).into())
     }
 
-    /// Watches for a while, with interrupts enabled in between, unless `timer`
-    /// comes by then. Reports whether there is something to do.
+    /// Takes note of what the host took of this CPU, the calling one, which ran
+    /// until `now`. Now and then it looks at what it took of all.
+    fn ran(&self, now: Instant) {
+        if !stolen_time::is_told() {
+            return;
+        }
+        let counter = stolen_time::total(percpu::this().id);
+        self.account.ran(now.as_nanos(), counter);
+        if self.account.is_due() {
+            let all = percpu::all().map(|cpu| &cpu.idle.account);
+            self.account.look(all, &GATE, now.as_nanos());
+        }
+    }
+
+    /// Watches for a while, with interrupts enabled in between. With the gate
+    /// open it does not if `timer` comes by then, and with the gate closed it
+    /// learns from one that does. Reports whether there is something to do.
     fn watch(&self, timer: Instant) -> bool {
         let patience = self.patience();
         if patience.is_zero() {
@@ -90,7 +115,9 @@ impl Idle {
         }
         let mut now = time::now();
         let end = now + patience;
-        if timer <= end || HOST_IS_BUSY.is_on(now.as_nanos()) {
+        self.ran(now);
+        let is_open = is_gate_open(now);
+        if is_open && (timer <= end || HOST_IS_BUSY.is_on(now.as_nanos())) {
             return false;
         }
         self.state.store(WATCHES, Ordering::Release);
@@ -104,26 +131,43 @@ impl Idle {
                 spin_loop();
             }
             now = time::now();
-            if now.saturating_duration_since(before) >= STOOD_STILL {
+            if is_open && now.saturating_duration_since(before) >= STOOD_STILL {
                 HOST_IS_BUSY.begin(now.as_nanos());
             }
         }
-        self.state.swap(AWAY, Ordering::AcqRel) & TOLD != 0
+        let heard = self.state.swap(AWAY, Ordering::AcqRel) & TOLD != 0;
+        if heard && !is_open && now >= timer {
+            self.learn(false);
+        }
+        heard
     }
 
     /// Halts until an interrupt comes, and learns from how long that took:
     /// a CPU that would have seen the end of it watches longer, and another
-    /// one less. One that `timer` ended says nothing about the others.
+    /// one less. One that `timer` ended says nothing about the others, but with
+    /// the gate closed it was in vain to watch before.
     fn halt(&self, timer: Instant) {
         let began = time::now();
+        self.ran(began);
         CurrentArch::cpu().wait_for_interrupt();
         let now = time::now();
-        if now >= timer {
-            return;
+        if stolen_time::is_told() {
+            let counter = stolen_time::total(percpu::this().id);
+            self.account.halted(now.as_nanos(), counter);
         }
-        let halted = now.saturating_duration_since(began);
+        if now < timer {
+            let halted = now.saturating_duration_since(began);
+            self.learn(self.patience() + halted <= MOST);
+        } else if !is_gate_open(now) {
+            self.learn(false);
+        }
+    }
+
+    /// Has the CPU watch twice as long next time if that `pays`, else half as
+    /// long and in the end not at all.
+    fn learn(&self, pays: bool) {
         let patience = self.patience();
-        let next = if patience + halted <= MOST {
+        let next = if pays {
             (patience * 2).clamp(FIRST, MOST)
         } else if patience > FIRST {
             patience / 2
@@ -133,6 +177,13 @@ impl Idle {
         self.patience
             .store(next.as_nanos() as u32, Ordering::Relaxed);
     }
+}
+
+/// Whether the rules for a busy host hold, for want of a host that says how busy
+/// it is as well.
+#[inline]
+fn is_gate_open(now: Instant) -> bool {
+    !stolen_time::is_told() || GATE.is_open(now.as_nanos())
 }
 
 /// Takes `cpu`, which is idle, off the list of those that look for work, as
@@ -203,6 +254,12 @@ fn find_work(cpu: &PerCpu) -> bool {
 #[cfg(feature = "ktest")]
 pub(crate) fn find_host_busy() {
     HOST_IS_BUSY.begin(time::now().as_nanos());
+}
+
+/// Whether the gate is open, if the host says how much it takes.
+#[cfg(feature = "ktest")]
+pub(crate) fn gate() -> Option<bool> {
+    stolen_time::is_told().then(|| GATE.is_open(time::now().as_nanos()))
 }
 
 /// Whether idle CPUs leave those of the host to others.

@@ -32,6 +32,7 @@ use crate::{
     psi,
     sched::{
         self, pressure as source,
+        stolen_time::plant,
         timer::{self, Expiry, TimerKey},
         WaitQueue,
     },
@@ -656,76 +657,213 @@ fn late_task() -> TestResult {
     join.wait(1)
 }
 
-/// An idle CPU does not watch for word from others if its own timer comes
-/// first, nor while the host has other work for its CPUs.
+/// An idle CPU that watches for word from others when it is about to nap, and
+/// what the first naps teach it. While the host takes much, or does not say how
+/// much, it does not watch if its own timer comes first, nor for a spell after
+/// it stood still. While the host takes little it watches in spite of both, but
+/// for less long after each nap and soon not at all.
 fn idle_watch() -> TestResult {
-    const LONG: Duration = Duration::from_millis(20);
-    /// Less than a CPU watches at least.
-    const NAP: Duration = Duration::from_micros(20);
-    const WAKES: u32 = 0;
-    const NAPS: u32 = 1;
-    const ENDS: u32 = 2;
+    /// Rounds that count, and all of them, as a busy host spoils some.
+    const ROUNDS: u32 = 10;
+    const TRIES: u32 = 100;
 
     let mut online = percpu::online().iter();
     let (Some(one), Some(two)) = (online.next(), online.next()) else {
         return Ok(());
     };
     let join = Join::new();
-    let shared = Arc::new((AtomicU32::new(WAKES), AtomicU32::new(0), WaitQueue::new()));
+    let shared = Arc::new(Sleeper::default());
     let sleeper = shared.clone();
     join.spawn_on(only(two), move || {
-        let (phase, turn, queue) = &*sleeper;
-        let mut last = 0;
-        loop {
-            match phase.load(Ordering::Acquire) {
-                WAKES => {
-                    let next = || Some(turn.load(Ordering::Acquire)).filter(|&turn| turn != last);
-                    last = queue.wait_until(next);
-                }
-                NAPS => {
-                    sched::sleep(NAP);
-                    turn.fetch_add(1, Ordering::Release);
-                }
-                _ => return Ok(()),
-            }
-        }
+        sleeper.serve();
+        Ok(())
     })?;
     join.spawn_on(only(one), move || {
-        let (phase, turn, queue) = &*shared;
-        let watches = || percpu::get(two).is_some_and(|cpu| cpu.idle.watches());
-        // Wakes the other CPU often enough for it to watch, and reports
-        // whether `is_wrong` held once.
-        let wakes = |is_wrong: &dyn Fn() -> bool| {
-            let end = time::now() + LONG;
-            let mut was_wrong = false;
-            while time::now() < end {
-                turn.fetch_add(1, Ordering::Release);
-                queue.wake_one();
-                was_wrong |= comes_within(2 * NAP, is_wrong);
+        let watcher = Watcher { cpu: two, shared };
+        let result = (|| {
+            if sched::gate().is_none() {
+                watcher.keeps_to_the_rules()?;
+                plant::areas();
             }
-            was_wrong
-        };
-        wakes(&|| false);
-        phase.store(NAPS, Ordering::Release);
-        let start = turn.fetch_add(1, Ordering::Release) + 1;
-        queue.wake_one();
-        let naps = || turn.load(Ordering::Acquire) != start;
-        let naps = comes_within(PATIENCE, naps);
-        let watched = comes_within(LONG, watches);
-        phase.store(WAKES, Ordering::Release);
-        wakes(&|| false);
-        sched::find_host_busy();
-        // One that watches already goes on.
-        sched::sleep(Duration::from_millis(1));
-        let yielded = !wakes(&|| watches() && sched::is_host_busy());
-        phase.store(ENDS, Ordering::Release);
-        turn.fetch_add(1, Ordering::Release);
-        queue.wake_one();
-        check(naps, "the other CPU does not nap")?;
-        check(!watched, "a CPU watched until its own timer came")?;
-        check(yielded, "a CPU watched on a busy host")
+            let mut seen = Vec::new();
+            for _ in 0..TRIES {
+                if seen.len() == ROUNDS as usize {
+                    break;
+                }
+                let was_closed = sched::gate() == Some(false);
+                let round = watcher.round(true)?;
+                match was_closed && sched::gate() == Some(false) {
+                    true => seen.push(round),
+                    false => sched::sleep(Watcher::LONG),
+                }
+            }
+            if seen.len() == ROUNDS as usize {
+                let first = seen.iter().any(|round| round.watched & 1 != 0);
+                check(first, "a CPU did not watch as its own timer was to come")?;
+                let last = |round: &Round| (round.watched >> Watcher::LEARNT).count_ones();
+                check(
+                    seen.iter().map(last).sum::<u32>()
+                        < ROUNDS * (Sleeper::NAPS - Watcher::LEARNT) / 4,
+                    "a CPU went on watching for its own timer",
+                )?;
+                let spells = seen.iter().any(|round| round.watched_in_spell);
+                check(spells, "a CPU did not watch though the host took nothing")?;
+            }
+            for _ in 0..TRIES {
+                // Else the spells of the rounds before would keep the CPU from
+                // watching, whatever it makes of its timer.
+                comes_within(2 * PATIENCE, || !sched::is_host_busy());
+                watcher.shared.wake(Sleeper::IS_ROBBED);
+                let opens = comes_within(PATIENCE, || sched::gate() == Some(true));
+                check(opens, "the host took much, and the gate is closed")?;
+                let result = watcher.keeps_to_the_rules();
+                if sched::gate() == Some(true) {
+                    return result;
+                }
+            }
+            check(false, "the gate does not stay open")
+        })();
+        watcher.shared.wake(Sleeper::ENDS);
+        result
     })?;
     join.wait(2)
+}
+
+/// A thread that does as another one says.
+#[derive(Default)]
+struct Sleeper {
+    task: AtomicU32,
+    turn: AtomicU32,
+    queue: WaitQueue,
+    /// Odd during a nap.
+    naps: AtomicU32,
+}
+
+impl Sleeper {
+    const WAITS: u32 = 0;
+    const SLEEPS: u32 = 1;
+    /// The host takes its CPU for much of the time.
+    const IS_ROBBED: u32 = 2;
+    const ENDS: u32 = 3;
+    /// Together far more than a CPU wants between two looks at what the host
+    /// took.
+    const ROBS: u32 = 30;
+    const ROBBED: Duration = Duration::from_millis(5);
+    /// Less than a CPU watches at least.
+    const NAP: Duration = Duration::from_micros(20);
+    const NAPS: u32 = 10;
+
+    fn wake(&self, task: u32) {
+        self.task.store(task, Ordering::Release);
+        self.turn.fetch_add(1, Ordering::Release);
+        self.queue.wake_one();
+    }
+
+    fn serve(&self) {
+        let mut last = 0;
+        loop {
+            let turn = || Some(self.turn.load(Ordering::Acquire));
+            last = self
+                .queue
+                .wait_until(|| turn().filter(|&turn| turn != last));
+            match self.task.load(Ordering::Acquire) {
+                Sleeper::WAITS => (),
+                Sleeper::SLEEPS => {
+                    for _ in 0..Sleeper::NAPS {
+                        self.naps.fetch_add(1, Ordering::AcqRel);
+                        sched::sleep(Sleeper::NAP);
+                        self.naps.fetch_add(1, Ordering::AcqRel);
+                    }
+                }
+                Sleeper::IS_ROBBED => {
+                    // The first look has all in it that the CPUs wanted since
+                    // the one before.
+                    for _ in 0..Sleeper::ROBS {
+                        if sched::gate() == Some(true) {
+                            break;
+                        }
+                        plant::stolen(Sleeper::ROBBED.as_nanos() as u64);
+                        let end = time::now() + Sleeper::ROBBED;
+                        while time::now() < end {
+                            spin_loop();
+                        }
+                        sched::sleep(Sleeper::NAP);
+                    }
+                }
+                _ => return,
+            }
+        }
+    }
+}
+
+/// What a CPU did during a few naps, after others had woken it often.
+struct Round {
+    /// A bit for each nap during which it watched.
+    watched: u32,
+    /// Whether it watched in a spell for a busy host.
+    watched_in_spell: bool,
+}
+
+struct Watcher {
+    cpu: usize,
+    shared: Arc<Sleeper>,
+}
+
+impl Watcher {
+    /// By then a CPU that watches half as long after each nap has stopped.
+    const LEARNT: u32 = 5;
+    /// Long enough for so many short waits that a CPU watches.
+    const SHORT_WAITS: Duration = Duration::from_millis(2);
+    const LONG: Duration = Duration::from_millis(20);
+
+    fn watches(&self) -> bool {
+        percpu::get(self.cpu).is_some_and(|cpu| cpu.idle.watches())
+    }
+
+    /// Wakes the other CPU often enough for it to watch, and reports whether
+    /// `holds` did once.
+    fn wakes(&self, time: Duration, holds: impl Fn() -> bool) -> bool {
+        let end = time::now() + time;
+        let mut held = false;
+        while time::now() < end {
+            self.shared.wake(Sleeper::WAITS);
+            held |= comes_within(2 * Sleeper::NAP, &holds);
+        }
+        held
+    }
+
+    fn round(&self, with_spell: bool) -> Result<Round, &'static str> {
+        let naps = || self.shared.naps.load(Ordering::Acquire);
+        self.wakes(Self::SHORT_WAITS, || false);
+        let start = naps();
+        let mut watched = 0;
+        self.shared.wake(Sleeper::SLEEPS);
+        let all_nap = comes_within(PATIENCE, || {
+            let now = naps();
+            if now % 2 == 1 && self.watches() && naps() == now {
+                watched |= 1 << ((now - start) / 2);
+            }
+            now == start + 2 * Sleeper::NAPS
+        });
+        check(all_nap, "the other CPU does not nap")?;
+        if with_spell {
+            sched::find_host_busy();
+            // One that watches already goes on.
+            sched::sleep(Duration::from_millis(1));
+        }
+        let in_spell = || self.watches() && sched::is_host_busy();
+        Ok(Round {
+            watched,
+            watched_in_spell: with_spell && self.wakes(Self::SHORT_WAITS, in_spell),
+        })
+    }
+
+    /// The CPU does as it has to with a host that is or may be busy.
+    fn keeps_to_the_rules(&self) -> TestResult {
+        let round = self.round(true)?;
+        check(round.watched == 0, "a CPU watched until its own timer came")?;
+        check(!round.watched_in_spell, "a CPU watched on a busy host")
+    }
 }
 
 /// Has the calling CPU hold the lock that it makes a change under, from before

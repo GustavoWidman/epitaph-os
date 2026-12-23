@@ -48,7 +48,7 @@ pub use group::{set_place, Group, Place, Throttling};
 pub use idle::idle;
 pub(crate) use idle::Idle;
 #[cfg(feature = "ktest")]
-pub(crate) use idle::{find_host_busy, is_host_busy, quiet, unheard, KICKS};
+pub(crate) use idle::{find_host_busy, gate, is_host_busy, quiet, unheard, KICKS};
 pub use policy::{lend, set_scheduling, ROUND};
 pub use pressure::{io_wait, memory_stall};
 pub use task::{State, Switches, Task, TaskId};
