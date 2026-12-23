@@ -228,7 +228,7 @@ fn take_ports(function: &Function) {
     const SUPER_SPEED_PORTS: u16 = 0xd8;
     // Probing BAR sizes again would interrupt devices already in use.
     let shared = |device: &Arc<device::Device>| match &device.what {
-        What::Pci(other) => other.vendor == INTEL && other.class() == EHCI,
+        What::Pci(other) => other.vendor == INTEL && other.class == EHCI,
         _ => false,
     };
     if function.vendor == INTEL && device::all().iter().any(shared) {

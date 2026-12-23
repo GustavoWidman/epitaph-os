@@ -114,6 +114,13 @@ pub struct Function {
     pub address: Address,
     pub vendor: u16,
     pub device: u16,
+    /// The class, subclass and programming interface, from the high byte
+    /// down.
+    pub class: u32,
+    /// The vendor and device number of the card the function is on.
+    pub subsystem: (u16, u16),
+    /// The bytes of its configuration space.
+    pub config_len: usize,
     /// The function that bridges to its bus, unless that is a root's.
     pub bridge: Option<Address>,
     pub regions: [Region; BARS],
@@ -140,6 +147,9 @@ impl Function {
             },
             vendor: VENDOR_NONE,
             device: 0,
+            class: 0,
+            subsystem: (0, 0),
+            config_len: CONFIG_SMALL,
             bridge: None,
             regions: [Region::default(); BARS],
             config: PhysAddr::new(config.address(0)).to_virt().as_u64() as usize,
@@ -212,12 +222,6 @@ impl Function {
         self.write16(COMMAND, self.read16(COMMAND) & !COMMAND_BUS_MASTER);
     }
 
-    /// The class, subclass and programming interface, from the high byte
-    /// down.
-    pub fn class(&self) -> u32 {
-        self.read32(CLASS) >> 8
-    }
-
     pub fn revision(&self) -> u8 {
         self.read8(CLASS)
     }
@@ -227,25 +231,22 @@ impl Function {
         self.read8(INTERRUPT_LINE)
     }
 
-    /// The vendor and device number of the card the function is on.
-    pub fn subsystem(&self) -> (u16, u16) {
-        match self.is_bridge() {
-            true => (0, 0),
-            false => (self.read16(SUBSYSTEM), self.read16(SUBSYSTEM + 2)),
+    /// Keeps what its registers say it is. That never changes, and each read
+    /// goes to the device or leaves the virtual machine.
+    fn identify(&mut self) {
+        self.vendor = self.read16(0);
+        self.device = self.read16(2);
+        self.class = self.read32(CLASS) >> 8;
+        if !self.is_bridge() {
+            self.subsystem = (self.read16(SUBSYSTEM), self.read16(SUBSYSTEM + 2));
+        }
+        if self.capabilities().iter().any(|&(id, _)| id == CAP_EXPRESS) {
+            self.config_len = CONFIG_LARGE;
         }
     }
 
     fn is_bridge(&self) -> bool {
         self.read8(HEADER_TYPE) & !HEADER_MULTIFUNCTION == HEADER_BRIDGE
-    }
-
-    /// The bytes of its configuration space.
-    pub fn config_len(&self) -> usize {
-        let express = |&(id, _): &(u8, u16)| id == CAP_EXPRESS;
-        match self.capabilities().iter().any(express) {
-            true => CONFIG_LARGE,
-            false => CONFIG_SMALL,
-        }
     }
 
     /// Finds out where its BARs are and how much each covers, which takes it
@@ -516,23 +517,22 @@ fn probe(window: &EcamWindow, address: Address) -> Option<Function> {
     let bus_config = bus_config(window, address.bus)?;
     let config =
         bus_config + (usize::from(address.device) << 15) + (usize::from(address.function) << 12);
-    let function = Function {
+    let mut function = Function {
         address,
         vendor: 0,
         device: 0,
+        class: 0,
+        subsystem: (0, 0),
+        config_len: CONFIG_SMALL,
         bridge: None,
         regions: Default::default(),
         config,
     };
-    let vendor = function.read16(0);
-    if vendor == VENDOR_NONE {
+    if function.read16(0) == VENDOR_NONE {
         return None;
     }
-    Some(Function {
-        vendor,
-        device: function.read16(2),
-        ..function
-    })
+    function.identify();
+    Some(function)
 }
 
 /// The mapping of `bus`'s configuration space.
