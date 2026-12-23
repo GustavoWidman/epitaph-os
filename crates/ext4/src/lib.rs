@@ -52,6 +52,7 @@ pub use data::{Mapping, FILE_BLOCKS_MAX};
 pub use depth::Depth;
 pub use dir::{DirEntry, Entry};
 pub use inode::{Inode, Time, CHANGEABLE_FLAGS, VISIBLE_FLAGS};
+pub use superblock::{DataMode, Defaults};
 pub use write::{
     Attr, Checkpoint, Commit, Named, NewNode, NodeKind, Rename, Renamed, Run, Trim, Trimming,
     XattrSet,
@@ -493,6 +494,11 @@ impl<S: BlockSource> Filesystem<S> {
     /// Whether the filesystem has a journal of its own.
     pub fn has_journal(&self) -> bool {
         self.sb.compat & superblock::COMPAT_HAS_JOURNAL != 0
+    }
+
+    /// The mount options that the superblock has.
+    pub fn defaults(&self) -> Defaults {
+        self.sb.defaults
     }
 
     pub fn stats(&self) -> Stats {
