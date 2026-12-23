@@ -15,6 +15,9 @@ use cases::sys;
 use cases::unix::pair;
 use cases::uring::{Op, Ring, Sqe};
 
+const POLLIN: u64 = 1;
+const POLLPRI: u64 = 2;
+
 /// Has a child make `wait`, which sleeps until `wake`, and runs `change`
 /// while it does.
 fn meanwhile(wait: impl FnOnce() -> Result<u64, i32>, change: impl FnOnce(), wake: impl FnOnce()) {
@@ -26,6 +29,24 @@ fn meanwhile(wait: impl FnOnce() -> Result<u64, i32>, change: impl FnOnce(), wak
     change();
     wake();
     expect(sys::exit_code(sys::wait(child)), Some(0), "the child");
+}
+
+fn poll() {
+    let entries = shared::<2>();
+    let (reader, mut writer) = must(std::io::pipe(), "pipe");
+    let entry =
+        |fd: i32, events: u64, revents: u64| u64::from(fd as u32) | events << 32 | revents << 48;
+    for word in entries {
+        word.store(entry(reader.as_raw_fd(), POLLIN, 0), Ordering::SeqCst);
+    }
+    let at = entries.as_ptr() as u64;
+    meanwhile(
+        || call(Sys::ppoll, [at, 1, 0, 0, 0]),
+        || entries[0].store(entry(-1, POLLPRI, 0), Ordering::SeqCst),
+        || must(writer.write_all(b"x"), "write"),
+    );
+    let found = entries[0].load(Ordering::SeqCst);
+    expect(found, entry(-1, POLLPRI, POLLIN), "the entry of poll");
 }
 
 /// Where the fields of `struct mmsghdr` are, in words of 8 bytes.
@@ -70,6 +91,7 @@ fn receive(what: &str, is_many: bool, call: impl FnOnce(&File, u64) -> Result<u6
 }
 
 fn main() {
+    poll();
     receive("recvmsg", false, |socket, header| {
         call(Sys::recvmsg, [socket.as_raw_fd() as u64, header, 0])
     });
