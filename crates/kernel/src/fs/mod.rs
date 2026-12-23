@@ -131,6 +131,7 @@ pub fn init() -> (&'static Vfs, Option<&'static str>) {
             crate::sched::reschedule_if_needed();
         });
         vfs::set_ending(check_unlocked);
+        vfs::set_room(mm::asked::has_room);
         vfs::init_cpus(
             || percpu::online().iter().max().map_or(1, |last| last + 1),
             || percpu::this().id,

@@ -366,6 +366,9 @@ struct Place {
     /// Where it is attached; `None` for the root of a tree and for what is
     /// out of any.
     at: Option<Path>,
+    /// Where it was attached until it went, for as long as that must not be
+    /// dropped.
+    left: Option<Path>,
     /// The namespace whose tree it is in.
     ns: Weak<MountNs>,
 }
@@ -385,6 +388,9 @@ struct Above {
     /// Grows with each that comes to sit on another.
     turn: u64,
 }
+
+/// A mount on another, with its [`Above::turn`].
+type Child = (u64, Arc<Mount>);
 
 /// The last [`Above::turn`].
 static TURNS: AtomicU64 = AtomicU64::new(0);
@@ -527,6 +533,11 @@ impl Mount {
         self.place.read().ns.upgrade().map(|ns| NsRef(Some(ns)))
     }
 
+    /// The namespace of a mount that is known to be in one.
+    pub(crate) fn in_tree(&self) -> NsRef {
+        self.ns().expect("the mount is in a tree")
+    }
+
     pub(crate) fn is_in(&self, ns: &MountNs) -> bool {
         core::ptr::eq(self.place.read().ns.as_ptr(), ns)
     }
@@ -587,16 +598,30 @@ impl Mount {
         found.mount.upgrade()
     }
 
-    /// The mounts that sit on this one, in the order they came.
-    pub(crate) fn children(&self) -> Vec<Arc<Mount>> {
+    /// The mounts that sit on this one, in the order they came. `ENOMEM` if
+    /// there is no memory for a list of so many.
+    pub(crate) fn children(&self) -> Result<Vec<Arc<Mount>>> {
+        self.children_in(crate::room)
+    }
+
+    /// The same in a list that `room` makes for as many.
+    fn children_in(&self, room: fn(usize) -> Result<Vec<Child>>) -> Result<Vec<Arc<Mount>>> {
+        // Nobody else changes it, as the caller has the tree.
+        let count = self.above.read().len();
+        let mut all = room(count)?;
         let above = self.above.read();
-        let mut all: Vec<_> = above
-            .values()
-            .filter_map(|above| Some((above.turn, above.mount.upgrade()?)))
-            .collect();
+        let mounts = above.values();
+        all.extend(mounts.filter_map(|above| Some((above.turn, above.mount.upgrade()?))));
         drop(above);
         all.sort_unstable_by_key(|(turn, _)| *turn);
-        all.into_iter().map(|(_, mount)| mount).collect()
+        // In the same memory.
+        Ok(all.into_iter().map(|(_, mount)| mount).collect())
+    }
+
+    /// Whether a mount sits on this one.
+    pub(crate) fn has_children(&self) -> bool {
+        let above = self.above.read();
+        above.values().any(|above| above.mount.strong_count() > 0)
     }
 
     /// Puts the mount at `at`, where no other is.
@@ -623,7 +648,7 @@ impl Mount {
         Some(at)
     }
 
-    /// Takes `other` off its place, which is returned, and puts the mount
+    /// Takes `other` off its place, which is returned, and puts this mount
     /// there. Who removes the name of the place meanwhile sees a mount on it
     /// all the time, and so takes the one off that is there in the end.
     pub(crate) fn replace(self: &Arc<Self>, other: &Mount) -> Option<Path> {
@@ -635,23 +660,72 @@ impl Mount {
         Some(at)
     }
 
-    /// Leaves the mount covering what it covers below, which is out of any
-    /// tree and keeps it from here on, with no way back down from it.
-    pub(crate) fn leave_on(self: &Arc<Self>) -> Option<Path> {
-        let at = self.place.write().at.take()?;
-        at.mount.covers.lock().push(self.clone());
-        Some(at)
+    /// Takes the mount off its place if it has one, and keeps that until
+    /// [`Mount::forget_place`]. With `covering` it goes on covering what it
+    /// covers below, which is out of any tree and keeps it from here on, with
+    /// no way back down from it.
+    pub(crate) fn leave(self: &Arc<Self>, covering: bool) {
+        let at = match covering {
+            true => self.place.write().at.take(),
+            false => self.take_off(),
+        };
+        if let Some(at) = at.as_ref().filter(|_| covering) {
+            at.mount.covers.lock().push(self.clone());
+        }
+        self.keep_place(at);
+    }
+
+    /// Keeps `at`, which the mount was taken off, until then.
+    pub(crate) fn keep_place(&self, at: Option<Path>) {
+        if at.is_some() {
+            self.place.write().left = at;
+        }
+    }
+
+    /// Drops the place that the mount left. The caller has no lock.
+    pub(crate) fn forget_place(&self) {
+        let left = self.place.write().left.take();
+        drop(left);
     }
 
     /// The mount and all that sit on it, each after the one it is on.
-    pub(crate) fn tree(self: &Arc<Self>) -> Vec<Arc<Mount>> {
+    /// `ENOMEM` if there is no memory for a list of so many.
+    pub(crate) fn tree(self: &Arc<Self>) -> Result<Vec<Arc<Mount>>> {
+        self.walk(crate::room, |all, more| {
+            let count = all.len() + more;
+            if count > all.capacity() {
+                let mut longer = crate::room(2 * count)?;
+                longer.append(all);
+                *all = longer;
+            }
+            Ok(())
+        })
+    }
+
+    /// The same for who has to have it.
+    pub(crate) fn whole_tree(self: &Arc<Self>) -> Vec<Arc<Mount>> {
+        let tree = self.walk(|count| Ok(Vec::with_capacity(count)), |_, _| Ok(()));
+        tree.expect("nothing failed")
+    }
+
+    /// The same, with `room` for the list of the mounts on one and `grow` for
+    /// that of all.
+    fn walk(
+        self: &Arc<Self>,
+        room: fn(usize) -> Result<Vec<Child>>,
+        grow: fn(&mut Vec<Arc<Mount>>, usize) -> Result<()>,
+    ) -> Result<Vec<Arc<Mount>>> {
         let mut all = alloc::vec![self.clone()];
         let mut next = 0;
         while let Some(mount) = all.get(next).cloned() {
-            all.extend(mount.children());
             next += 1;
+            if mount.has_children() {
+                let children = mount.children_in(room)?;
+                grow(&mut all, children.len())?;
+                all.extend(children);
+            }
         }
-        all
+        Ok(all)
     }
 
     /// Whether the mount is `other` or sits somewhere on it.

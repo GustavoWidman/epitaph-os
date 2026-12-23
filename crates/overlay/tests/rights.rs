@@ -193,7 +193,8 @@ fn no_layer_shows_what_a_mount_covers_for_good() {
     world.mounts.mount(&place, cover, flags).unwrap();
     let owner = Cred::root().enter_new_user_ns(100).unwrap().user_ns;
     let counted = owner.count(NsKind::Mount, 0).unwrap();
-    world.mounts = world.mounts.copy(owner, 2, counted, &world.fs);
+    let copy = world.mounts.copy(owner, 2, counted, &world.fs);
+    world.mounts = copy.unwrap();
     for options in [
         "lowerdir=/:/e",
         "lowerdir=/e:/",

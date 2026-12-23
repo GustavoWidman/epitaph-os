@@ -200,7 +200,7 @@ impl Namespaces {
                 fs.enter(mounts.root());
                 mounts
             } else {
-                self.mounts.copy(owner.clone(), inode, counted, fs)
+                self.mounts.copy(owner.clone(), inode, counted, fs)?
             };
         }
         if has(CloneFlags::CLONE_NEWUTS) {

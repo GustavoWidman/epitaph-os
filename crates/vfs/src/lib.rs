@@ -93,6 +93,7 @@ pub type Result<T> = core::result::Result<T, Errno>;
 /// What a task calls in the midst of a long way, once the kernel set it.
 static PAUSE: spin::Once<fn()> = spin::Once::new();
 static ENDING: spin::Once<fn()> = spin::Once::new();
+static ROOM: spin::Once<fn(usize) -> bool> = spin::Once::new();
 
 /// Sets what a task calls after every few steps of a long way, with no lock
 /// held, to let others run whose turn it is.
@@ -104,6 +105,29 @@ pub fn set_pause(pause: fn()) {
 /// file, to check that no lock is held that the wait would keep.
 pub fn set_ending(ending: fn()) {
     ENDING.call_once(|| ending);
+}
+
+/// Sets what tells whether there is memory for as many bytes that a program
+/// has the kernel take and that leaves enough for others. Up to 128 KiB in
+/// small pieces the caller can count on, for as long as it does not wait.
+pub fn set_room(room: fn(usize) -> bool) {
+    ROOM.call_once(|| room);
+}
+
+/// `ENOMEM` if there is no room for `bytes` more.
+fn room_for(bytes: usize) -> Result<()> {
+    match ROOM.get() {
+        Some(room) if !room(bytes) => Err(Errno::ENOMEM),
+        _ => Ok(()),
+    }
+}
+
+/// An empty list with room for `count` values. `ENOMEM` if there is none.
+fn room<T>(count: usize) -> Result<alloc::vec::Vec<T>> {
+    room_for(count.saturating_mul(size_of::<T>()))?;
+    let mut list = alloc::vec::Vec::new();
+    list.try_reserve_exact(count).map_err(|_| Errno::ENOMEM)?;
+    Ok(list)
 }
 
 /// Something goes whose end may wait.

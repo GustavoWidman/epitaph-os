@@ -1,10 +1,11 @@
 //! Mount namespaces, each with a tree of mounts of its own, and what
 //! changes the trees.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::ops::{Deref, RangeInclusive};
+use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use cred::{Capability, Cred, NsCount, UserNs};
@@ -13,7 +14,7 @@ use spin::{Mutex, Once};
 use crate::dentry::Dentry;
 use crate::hold::{holders, Member};
 use crate::mount::{cover, tree, Mount, MountFlags, Mounted, NsRef};
-use crate::propagation::{self, Copied, Echo, Propagation, Tree, Unbindable};
+use crate::propagation::{self, Copied, Ids, Propagation, Stock, Tree, Unbindable};
 use crate::{
     Dev, DirEntry, Errno, FileSystem, FileType, FsContext, Inode, Metadata, NameLock, Path, Result,
     SetAttr,
@@ -24,7 +25,7 @@ const INITIAL_INODE: u64 = 0xefff_fff8;
 /// `fs.mount-max`, how many mounts a namespace may have.
 const MOUNTS_MAX: usize = 100_000;
 /// How many mounts are taken from a tree at a time to look at.
-const SOME: usize = 128;
+pub(crate) const SOME: usize = 128;
 
 /// A tree of mounts, for the processes that see files through it.
 ///
@@ -130,6 +131,47 @@ struct Gone {
     places: Vec<Path>,
 }
 
+/// What it took to put a mount at a place.
+struct Spot {
+    root: Arc<Mount>,
+    /// Where the mount was before.
+    before: Option<Path>,
+    /// What was at the place before, and covers the mount and what covers that.
+    over: Option<Arc<Mount>>,
+}
+
+impl Spot {
+    /// Puts `root` at `at`. What is there already goes on top of it.
+    fn take(root: &Arc<Mount>, at: &Path) -> Spot {
+        let before = root.take_off();
+        let over = at.mount.on(&at.dentry);
+        match &over {
+            Some(over) => {
+                root.replace(over);
+                over.put(cover(root.root_path()));
+            }
+            None => root.put(at.clone()),
+        }
+        let root = root.clone();
+        Spot { root, before, over }
+    }
+
+    /// Puts all back in its place. The memory for that is what goes with the
+    /// places they leave.
+    fn give_back(self) {
+        match &self.over {
+            Some(over) => {
+                over.take_off();
+                over.replace(&self.root);
+            }
+            None => drop(self.root.take_off()),
+        }
+        if let Some(before) = self.before {
+            self.root.put(before);
+        }
+    }
+}
+
 /// How many mounts each namespace has once it has those that room was taken
 /// for. None of them ends meanwhile.
 #[derive(Default)]
@@ -187,7 +229,7 @@ impl MountNs {
         let bottom = new_mount(Arc::new(Nothing), MountFlags::RDONLY.into());
         let root = new_mount(fs, MountFlags::default().into());
         root.put(bottom.root_path());
-        ns.settle(alloc::vec![bottom, root]);
+        ns.settle_few(&[bottom, root]);
         ns
     }
 
@@ -196,7 +238,7 @@ impl MountNs {
     pub fn empty(&self, owner: UserNs, inode: u64, counted: NsCount) -> Arc<MountNs> {
         let ns = MountNs::new(&self.family, inode, owner, Some(counted));
         let bottom = new_mount(Arc::new(Nothing), MountFlags::RDONLY.into());
-        ns.settle(alloc::vec![bottom]);
+        ns.settle_few(&[bottom]);
         ns
     }
 
@@ -211,19 +253,24 @@ impl MountNs {
         with: NewMount,
     ) -> Arc<MountNs> {
         let ns = MountNs::new(&self.family, inode, owner, Some(counted));
-        self.over_nullfs(&ns, alloc::vec![new_mount(fs, with)]);
+        let tree = [
+            new_mount(Arc::new(Nothing), MountFlags::RDONLY.into()),
+            new_mount(fs, with),
+        ];
+        self.over_nullfs(&ns, &tree[0], &tree[1..]);
+        ns.settle_few(&tree);
         ns
     }
 
-    fn over_nullfs(&self, ns: &Arc<MountNs>, mut tree: Tree) {
-        let bottom = new_mount(Arc::new(Nothing), MountFlags::RDONLY.into());
+    /// Puts `tree` on `bottom`.
+    fn over_nullfs(&self, ns: &Arc<MountNs>, bottom: &Arc<Mount>, tree: &[Arc<Mount>]) {
         tree[0].put(bottom.root_path());
         tree[0].lock(self.root().mount.is_locked());
-        tree.insert(0, bottom);
         if ns.owner != self.owner {
-            lock_tree(&tree);
+            bottom.keep_flags();
+            lock_tree(tree);
+            tree[0].lock(true);
         }
-        ns.settle(tree);
     }
 
     /// The namespace with `serial`, of all that came from the first one.
@@ -329,22 +376,50 @@ impl MountNs {
         cover(root.expect("a namespace in use has its root").root_path())
     }
 
-    /// Makes `tree` the namespace's.
-    fn settle(self: &Arc<Self>, tree: Tree) {
+    /// Makes `tree` that of the namespace, which nobody knows yet. If `stock`
+    /// has no memory for that nothing changes but the shares of the mounts,
+    /// and it fails with `ENOMEM`.
+    fn settle(self: &Arc<Self>, tree: &[Arc<Mount>], stock: &mut Stock) -> Result<()> {
+        self.list(tree, stock)?;
         self.root.call_once(|| Arc::downgrade(&tree[0]));
         self.take_in(tree);
+        Ok(())
     }
 
-    /// Takes the mounts of `tree` into the namespace.
-    fn take_in(self: &Arc<Self>, tree: Tree) {
-        for mount in &tree {
+    /// The same for a tree of a few mounts.
+    fn settle_few(self: &Arc<Self>, tree: &[Arc<Mount>]) {
+        let settled = self.settle(tree, &mut Stock::default());
+        settled.expect("a few take no more than any call does");
+    }
+
+    /// Adds the mounts of `tree` to the list of the namespace's, or none with
+    /// `ENOMEM` if `stock` has no memory for that. Until they are on a mount
+    /// that is in the namespace nobody finds them from its root.
+    fn list(&self, tree: &[Arc<Mount>], stock: &mut Stock) -> Result<()> {
+        for (index, mount) in tree.iter().enumerate() {
+            if let Err(err) = stock.take() {
+                self.unlist(&tree[..index]);
+                return Err(err);
+            }
+            let member = Member::from(mount.clone());
+            self.mounts.lock().insert(mount.id, member);
+        }
+        Ok(())
+    }
+
+    /// Takes the mounts of `tree`, which the caller has, off the list again.
+    fn unlist(&self, tree: &[Arc<Mount>]) {
+        for mount in tree {
+            let member = self.mounts.lock().remove(&mount.id);
+            drop(member);
+        }
+    }
+
+    /// Makes the mounts of `tree`, which are listed, part of the namespace.
+    fn take_in(self: &Arc<Self>, tree: &[Arc<Mount>]) {
+        for mount in tree {
             mount.set_ns(Arc::downgrade(self));
         }
-        let mut mounts = self.mounts.lock();
-        for member in tree.into_iter().map(Member::from) {
-            mounts.insert(member.id, member);
-        }
-        drop(mounts);
         self.changed();
     }
 
@@ -396,18 +471,19 @@ impl MountNs {
 
     /// Attaches the new tree `new` at `to`.
     fn graft(&self, new: Tree, to: &Path) -> Result<()> {
-        self.graft_with(|| Ok(new), to)
+        self.graft_with(|_| Ok(new), to)
     }
 
     /// Attaches the new tree that `make` returns at `to`. No mount in it goes
     /// unseen by who removes the name of the file it is on: until the tree is
     /// attached nobody finds it from the namespaces.
-    fn graft_with(&self, make: impl FnOnce() -> Result<Tree>, to: &Path) -> Result<()> {
+    fn graft_with(&self, make: impl FnOnce(&mut Stock) -> Result<Tree>, to: &Path) -> Result<()> {
         let mut gone = Gone::default();
+        let mut stock = Stock::default();
         let tree = tree();
-        let new = make()?;
+        let new = make(&mut stock)?;
         let top = new[0].clone();
-        let grafted = self.graft_locked(&new, to, &mut gone);
+        let grafted = self.graft_locked(&new, to, &mut gone, &mut stock);
         if grafted.is_err() {
             gone.dissolve(new);
         }
@@ -424,7 +500,13 @@ impl MountNs {
         }
     }
 
-    fn graft_locked(&self, new: &Tree, to: &Path, gone: &mut Gone) -> Result<()> {
+    fn graft_locked(
+        &self,
+        new: &Tree,
+        to: &Path,
+        gone: &mut Gone,
+        stock: &mut Stock,
+    ) -> Result<()> {
         let to = cover(to.clone());
         if to.is_unlinked() || !to.inode().mountable() {
             return Err(Errno::ENOENT);
@@ -433,58 +515,82 @@ impl MountNs {
         if to.is_dir() != (new[0].root.file_type() == crate::FileType::Directory) {
             return Err(Errno::ENOTDIR);
         }
-        self.attach(new, to, gone)
+        self.attach(new, to, false, gone, stock)
     }
 
     /// Attaches `tree` at `to`, which nothing covers, and copies
-    /// of it on every mount that hears of it. `ENOSPC` when that is more
-    /// than a namespace may have.
-    fn attach(&self, tree: &Tree, to: Path, gone: &mut Gone) -> Result<()> {
-        let mut echoes = Vec::new();
+    /// of it on every mount that hears of it. `listed` is whether its mounts
+    /// are in the namespace's list already. Fails with `ENOSPC` when that is
+    /// more than a namespace may have, and with `ENOMEM` if there is no memory
+    /// for so many. Everything is as it was then, though what was put on a
+    /// mount may have shown there meanwhile.
+    fn attach(
+        &self,
+        tree: &Tree,
+        to: Path,
+        listed: bool,
+        gone: &mut Gone,
+        stock: &mut Stock,
+    ) -> Result<()> {
         let mut room = Room::default();
-        room.take(&to.mount, tree.len())?;
+        room.take(&to.mount, if listed { 0 } else { tree.len() })?;
+        let (mut echoes, mut done) = (Vec::new(), Ok(()));
+        let mut since = None;
         if let Some(group) = propagation::peers(&to.mount) {
-            for mount in tree {
-                propagation::make_shared(mount);
-            }
+            since = Some(propagation::share(tree, stock)?);
             let may = &mut |on: &Arc<Mount>| room.take(on, tree.len());
-            let (made, done) = propagation::echoes(&tree[0], &to.mount, &group, &to.dentry, may);
-            echoes = made;
-            if let Err(err) = done {
-                for echo in echoes {
-                    gone.dissolve(echo.tree);
-                }
-                return Err(err);
-            }
+            (echoes, done) =
+                propagation::echoes(&tree[0], &to.mount, &group, &to.dentry, may, stock);
             // One of these could be the namespace's own.
             if !echoes.is_empty() && tree[0].root.inode().pins_mounts().is_some() {
-                for echo in echoes {
-                    gone.dissolve(echo.tree);
-                }
-                return Err(Errno::EINVAL);
+                done = done.and(Err(Errno::EINVAL));
             }
         }
-        let here = Echo {
-            tree: tree.clone(),
-            at: to,
+        for echo in &echoes {
+            if echo.at.mount.in_tree().owner != self.owner {
+                lock_tree(&echo.tree);
+            }
+        }
+        let trees = |from: usize| {
+            let here = core::iter::once((&tree[..], &to));
+            let there = echoes.iter().map(|echo| (&echo.tree[..], &echo.at));
+            here.chain(there).skip(from)
         };
-        for Echo { tree, at } in core::iter::once(here).chain(echoes) {
-            let ns = at.mount.ns().expect("room was taken in it");
-            if ns.owner != self.owner {
-                lock_tree(&tree);
-            }
-            let root = tree[0].clone();
-            // What is there already goes on top of what comes under it.
-            let over = at.mount.on(&at.dentry);
-            if let Some(over) = &over {
-                over.take_off();
-            }
-            root.put(at);
-            ns.take_in(tree);
-            if let Some(over) = over {
-                over.put(cover(root.root_path()));
+        let first = usize::from(listed);
+        let mut lists = first;
+        let mut spots = Vec::new();
+        for (tree, at) in trees(first) {
+            done = done.and_then(|()| at.mount.in_tree().list(tree, stock));
+            lists += usize::from(done.is_ok());
+        }
+        if done.is_ok() {
+            let list = crate::room(1 + echoes.len());
+            done = list.map(|list| spots = list);
+        }
+        for (tree, at) in trees(0) {
+            done = done.and_then(|()| stock.take());
+            if done.is_ok() {
+                spots.push(Spot::take(&tree[0], at));
             }
         }
+        if done.is_err() {
+            spots.into_iter().rev().for_each(Spot::give_back);
+            for (tree, at) in trees(first).take(lists - first) {
+                at.mount.in_tree().unlist(tree);
+            }
+            for echo in echoes {
+                gone.dissolve(echo.tree);
+            }
+            if let Some(since) = since {
+                propagation::unshare(tree, since);
+            }
+            return done;
+        }
+        for (tree, at) in trees(0) {
+            at.mount.in_tree().take_in(tree);
+        }
+        let first = spots.into_iter().next();
+        gone.places.extend(first.and_then(|spot| spot.before));
         Ok(())
     }
 
@@ -506,7 +612,10 @@ impl MountNs {
         if self.would_stay(from.inode()) {
             return Err(Errno::EINVAL);
         }
-        self.graft_with(|| self.copied(from, recursive, Copied::Alike), to)
+        self.graft_with(
+            |stock| self.copied(from, recursive, Copied::Alike, stock),
+            to,
+        )
     }
 
     /// Whether the namespace would keep itself, through others or not, and
@@ -518,7 +627,7 @@ impl MountNs {
     }
 
     /// A tree of its own with a copy of what `from` shows.
-    fn copied(&self, from: &Path, recursive: bool, how: Copied) -> Result<Tree> {
+    fn copied(&self, from: &Path, recursive: bool, how: Copied, stock: &mut Stock) -> Result<Tree> {
         if propagation::is_unbindable(&from.mount) {
             return Err(Errno::EINVAL);
         }
@@ -535,11 +644,11 @@ impl MountNs {
                     propagation::may_skip_unbindable(&from.mount, &from.dentry)?;
                     Unbindable::Skip
                 };
-                propagation::copy_tree(&from.mount, &from.dentry, how, skip)
+                propagation::copy_tree(&from.mount, &from.dentry, how, skip, stock)?.new
             }
             false
                 if matches!(how, Copied::Slave)
-                    && from.mount.children().iter().any(|child| {
+                    && from.mount.children()?.iter().any(|child| {
                         child
                             .mountpoint()
                             .is_some_and(|at| at.dentry.is_within(&from.dentry))
@@ -547,7 +656,7 @@ impl MountNs {
             {
                 return Err(Errno::EINVAL)
             }
-            false if has_locked_under(from) => return Err(Errno::EINVAL),
+            false if has_locked_under(from)? => return Err(Errno::EINVAL),
             false => alloc::vec![from.mount.copy(&from.dentry, how)],
         };
         copy[0].lock(false);
@@ -569,14 +678,14 @@ impl MountNs {
         if !mount.is_in(self) {
             let ns = mount.ns().filter(|ns| ns.anonymous);
             let ns = ns.ok_or(Errno::EINVAL)?;
-            let tree = mount.tree();
+            let tree = mount.tree()?;
             let stays = tree.iter().any(|it| self.would_stay(it.root.inode()));
             if mount.mountpoint().is_some() || stays {
                 return Err(Errno::EINVAL);
             }
             cred.require_in(&ns.owner, Capability::SysAdmin)?;
         }
-        if has_locked_under(from) {
+        if has_locked_under(from)? {
             return Err(Errno::EINVAL);
         }
         Ok(from.apart())
@@ -591,9 +700,9 @@ impl MountNs {
     /// `from` may also be the root of a tree that only a descriptor holds,
     /// which is a tree no more then.
     pub fn move_mount(&self, from: &Path, to: &Path) -> Result<()> {
-        let mut gone = Gone::default();
+        let (mut gone, mut stock) = <(Gone, Stock)>::default();
         let tree = tree();
-        let moved = self.move_locked(from, cover(to.clone()), &mut gone);
+        let moved = self.move_locked(from, cover(to.clone()), &mut gone, &mut stock);
         drop(tree);
         self.keep_named(&from.mount);
         moved
@@ -606,16 +715,16 @@ impl MountNs {
     /// below one that must stay, and where what is mounted would come back
     /// on top of either mount.
     pub fn move_beneath(&self, from: &Path, over: &Path, root: &Path) -> Result<()> {
-        let mut gone = Gone::default();
+        let (mut gone, mut stock) = <(Gone, Stock)>::default();
         let tree = tree();
-        let moved =
-            beneath(from, over, root).and_then(|place| self.move_locked(from, place, &mut gone));
+        let moved = beneath(from, over, root)
+            .and_then(|place| self.move_locked(from, place, &mut gone, &mut stock));
         drop(tree);
         self.keep_named(&from.mount);
         moved
     }
 
-    fn move_locked(&self, from: &Path, to: Path, gone: &mut Gone) -> Result<()> {
+    fn move_locked(&self, from: &Path, to: Path, gone: &mut Gone, stock: &mut Stock) -> Result<()> {
         if to.is_unlinked() || !to.inode().mountable() {
             return Err(Errno::ENOENT);
         }
@@ -632,7 +741,7 @@ impl MountNs {
             }
             None => ns.anonymous,
         };
-        let tree = mount.tree();
+        let tree = mount.tree()?;
         let unbindable = || tree.iter().any(|it| propagation::is_unbindable(it));
         if !movable || propagation::is_shared(&to.mount) && unbindable() {
             return Err(Errno::EINVAL);
@@ -641,32 +750,29 @@ impl MountNs {
         if stays || to.mount.is_on_top_of(mount) {
             return Err(Errno::ELOOP);
         }
-        gone.places.extend(mount.take_off());
-        // Its shares go along.
-        let _members = ns.let_go(&propagation::ids(&tree));
-        let attached = self.attach(&tree, to, gone);
-        if attached.is_err() {
-            if let Some(below) = below {
-                mount.put(below);
-            }
-            ns.take_in(tree);
+        let here = ptr::eq(Arc::as_ptr(&ns), self);
+        self.attach(&tree, to, here, gone, stock)?;
+        if !here {
+            ns.unlist(&tree);
+            ns.changed();
         }
-        attached
+        Ok(())
     }
 
     /// Takes `gone` out of the list of the tree's mounts, and returns what
-    /// the list had of them.
-    fn let_go(&self, gone: &BTreeSet<u64>) -> BTreeMap<u64, Member> {
-        let mut members = BTreeMap::new();
+    /// the list had of those that CPUs have shares of. The caller has the
+    /// mounts.
+    fn let_go(&self, gone: &Ids) -> Vec<Member> {
         let mut mounts = self.mounts.lock();
-        for (id, member) in gone.iter().filter_map(|id| mounts.remove_entry(id)) {
-            members.insert(id, member);
-        }
+        let before = mounts.len();
+        let members = gone.iter().filter_map(|id| mounts.remove(id));
+        let split = members.filter(Member::is_split).collect();
+        let is_same = mounts.len() == before;
         drop(mounts);
-        if !members.is_empty() {
+        if !is_same {
             self.changed();
         }
-        members
+        split
     }
 
     /// `EINVAL` if `at` is no root of a mount here, or of one that must stay.
@@ -702,7 +808,7 @@ impl MountNs {
     fn remove_mount(&self, at: Path, detach: bool, expire: bool) -> Result<()> {
         self.may_unmount(&at)?;
         let at = cover(at);
-        let mut gone = Gone::default();
+        let (mut gone, mut stock) = <(Gone, Stock)>::default();
         {
             let _tree = tree();
             let mount = &at.mount;
@@ -711,22 +817,26 @@ impl MountNs {
             }
             // `at` holds the mount, and the list of its echoes each of them;
             // anything more is a user.
-            let used = |mount: &Arc<Mount>| !mount.children().is_empty() || holders(mount) > 1;
+            let used = |mount: &Arc<Mount>| mount.has_children() || holders(mount) > 1;
             let covered = |mount: &Arc<Mount>| mount.on(&mount.root).is_some();
             if !detach
                 && (used(mount)
-                    || propagation::echoes_at(mount)
+                    || propagation::echoes_at(mount, &mut stock)?
                         .iter()
-                        .any(|echo| !covered(echo) && echo.children().is_empty() && used(echo)))
+                        .any(|echo| !covered(echo) && !echo.has_children() && used(echo)))
             {
                 return Err(Errno::EBUSY);
             }
             if expire && !mount.expiring.swap(true, Ordering::Relaxed) {
                 return Err(Errno::EAGAIN);
             }
-            let mut doomed = mount.tree();
-            doomed.extend(propagation::echoes_of_unmount(&doomed));
-            gone.take_out(doomed);
+            let tree = mount.tree()?;
+            let echoes = propagation::echoes_of_unmount(&tree, &mut stock)?;
+            let mut doomed = crate::room(tree.len() + echoes.len())?;
+            doomed.extend(tree);
+            doomed.extend(echoes);
+            let ids = Ids::of(&doomed)?;
+            gone.take_out(doomed, &ids);
         }
         drop(gone);
         drop(at);
@@ -735,15 +845,20 @@ impl MountNs {
 
     /// `mount` with `MS_SHARED`, `MS_SLAVE`, `MS_PRIVATE` or
     /// `MS_UNBINDABLE`: how the mount whose root is `at`, and with
-    /// `recursive` those on it, take part in each other's changes.
+    /// `recursive` those on it, take part in each other's changes. `ENOMEM`
+    /// if there is no memory for the groups of shared ones.
     pub fn set_propagation(&self, at: &Path, to: Propagation, recursive: bool) -> Result<()> {
         if !at.is_mount_root() {
             return Err(Errno::EINVAL);
         }
         let _tree = tree();
         self.check_changeable(at)?;
-        for mount in part(&at.mount, recursive) {
-            propagation::change(&mount, to);
+        let mounts = part(&at.mount, recursive)?;
+        match to {
+            Propagation::Shared => {
+                propagation::share(&mounts, &mut Stock::default())?;
+            }
+            _ => mounts.iter().for_each(|it| propagation::change(it, to)),
         }
         self.changed();
         Ok(())
@@ -784,7 +899,7 @@ impl MountNs {
         }
         let _tree = tree();
         let anonymous = self.check_changeable(at)?;
-        let mounts = part(&at.mount, recursive);
+        let mounts = part(&at.mount, recursive)?;
         if !mounts.iter().all(|it| it.may_set_flags(change(it.flags()))) {
             return Err(Errno::EPERM);
         }
@@ -793,7 +908,7 @@ impl MountNs {
                 may_own(mount, owners, cred, anonymous)?;
             }
         }
-        let mut changed = Vec::with_capacity(mounts.len());
+        let mut changed = crate::room(mounts.len())?;
         for mount in &mounts {
             let before = mount.flags();
             if let Err(err) = mount.set_flags(change(before)) {
@@ -815,15 +930,16 @@ impl MountNs {
     /// `owner`, for the process whose root and working directory `fs` has,
     /// which go over to the copies of the mounts they are on. If `owner` is
     /// another user namespace the copies only hear of changes, and keep
-    /// what they cover and forbid.
+    /// what they cover and forbid. `ENOMEM` if there is no memory for them.
     pub fn copy(
         &self,
         owner: UserNs,
         inode: u64,
         counted: NsCount,
         fs: &FsContext,
-    ) -> Arc<MountNs> {
+    ) -> Result<Arc<MountNs>> {
         let ns = MountNs::new(&self.family, inode, owner, Some(counted));
+        let (mut gone, mut stock) = <(Gone, Stock)>::default();
         let _tree = tree();
         let old = self.root.get().and_then(Weak::upgrade);
         let old = old.expect("a namespace in use has its root");
@@ -833,17 +949,21 @@ impl MountNs {
         } else {
             Copied::Slave
         };
-        let new = propagation::copy_tree(&old, &old.root, how, Unbindable::Copy);
-        // The copies of the mounts `fs` is on, which are where those are.
-        for (from, to) in pairs(&old, &new[0]) {
-            fs.carry_over(&from, &to);
-        }
+        let all = Unbindable::Copy;
+        let copies = propagation::copy_tree(&old, &old.root, how, all, &mut stock)?;
         if !privileged {
-            lock_tree(&new);
+            lock_tree(&copies.new);
         }
-        ns.settle(new);
+        if let Err(err) = ns.settle(&copies.new, &mut stock) {
+            gone.dissolve(copies.new);
+            return Err(err);
+        }
+        // The copies of the mounts `fs` is on, which are where those are.
+        for (from, to) in copies.old.iter().zip(&copies.new) {
+            fs.carry_over(from, to);
+        }
         drop(_tree);
-        ns
+        Ok(ns)
     }
 
     /// `open_tree` with `OPEN_TREE_CLONE`: a copy of what `from` shows, as a
@@ -887,6 +1007,7 @@ impl MountNs {
         ns: Arc<MountNs>,
         reset: Option<&Cred>,
     ) -> Result<(Path, Arc<MountNs>)> {
+        let (mut gone, mut stock) = <(Gone, Stock)>::default();
         let _tree = tree();
         let how = if ns.owner != self.owner {
             Copied::Slave
@@ -895,19 +1016,29 @@ impl MountNs {
         } else {
             Copied::Alike
         };
-        let copy = self.copied(from, recursive, how)?;
-        if let Some(cred) = reset {
-            for mount in &copy {
-                may_map(mount, cred)?;
+        let mut copy = self.copied(from, recursive, how, &mut stock)?;
+        let made = reset.map_or(Ok(()), |cred| {
+            copy.iter().try_for_each(|mount| may_map(mount, cred))
+        });
+        let root = copy[0].root_path();
+        let settled = made.and_then(|()| {
+            if ns.anonymous {
+                return ns.settle(&copy, &mut stock);
+            }
+            let mut tree = crate::room(1 + copy.len())?;
+            tree.push(new_mount(Arc::new(Nothing), MountFlags::RDONLY.into()));
+            tree.append(&mut copy);
+            copy = tree;
+            self.over_nullfs(&ns, &copy[0], &copy[1..]);
+            ns.settle(&copy, &mut stock)
+        });
+        match settled {
+            Ok(()) => Ok((root, ns)),
+            Err(err) => {
+                gone.dissolve(copy);
+                Err(err)
             }
         }
-        let root = copy[0].root_path();
-        if ns.anonymous {
-            ns.settle(copy);
-        } else {
-            self.over_nullfs(&ns, copy);
-        }
-        Ok((root, ns))
     }
 
     /// `fsmount`: `fs` mounted in a tree that only the namespace returned
@@ -920,7 +1051,7 @@ impl MountNs {
         let ns = self.apart();
         let mount = new_mount(fs, with.into());
         let root = mount.root_path();
-        ns.settle(alloc::vec![mount]);
+        ns.settle_few(&[mount]);
         (root, ns)
     }
 
@@ -953,7 +1084,9 @@ impl MountNs {
                 .collect();
             drop(mounts);
             for mount in found {
-                gone.take_out(mount.tree());
+                let doomed = mount.whole_tree();
+                let ids = Ids::of_all(&doomed);
+                gone.take_out(doomed, &ids);
             }
         }
         drop(tree);
@@ -1024,19 +1157,26 @@ impl MountNs {
     /// Whether the tree shows a whole filesystem of the type `name`, with no
     /// more than `flags` takes from it and nothing of it covered by a mount
     /// that must stay, but for empty directories. Who may not mount
-    /// anything may mount one of those, which shows nothing new.
-    pub fn shows_all_of(&self, name: &str, flags: MountFlags) -> bool {
+    /// anything may mount one of those, which shows nothing new. `ENOMEM` if
+    /// there is no memory to find out.
+    pub fn shows_all_of(&self, name: &str, flags: MountFlags) -> Result<bool> {
         let _tree = tree();
         let mounts = self.mounts.lock();
-        mounts.values().any(|mount| {
+        let whole = mounts.values().filter(|mount| {
             mount.fs.name() == name
                 && mount.root.parent().is_none()
                 && mount.may_set_flags(flags | !(MountFlags::RDONLY | MountFlags::ATIME))
-                && mount.children().iter().all(|child| {
-                    let at = child.mountpoint().expect("a child has a place");
-                    !child.is_locked() || is_empty(&at.dentry)
-                })
-        })
+        });
+        for mount in whole {
+            let covered = mount.children()?.iter().any(|child| {
+                let at = child.mountpoint().expect("a child has a place");
+                child.is_locked() && !is_empty(&at.dentry)
+            });
+            if !covered {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -1132,43 +1272,29 @@ fn new_mount(fs: Arc<dyn FileSystem>, with: NewMount) -> Arc<Mount> {
 }
 
 /// `mount` alone, or with all that sit on it.
-fn part(mount: &Arc<Mount>, recursive: bool) -> Vec<Arc<Mount>> {
+fn part(mount: &Arc<Mount>, recursive: bool) -> Result<Vec<Arc<Mount>>> {
     match recursive {
         true => mount.tree(),
-        false => alloc::vec![mount.clone()],
+        false => Ok(alloc::vec![mount.clone()]),
     }
-}
-
-/// Each mount of the tree on `old` with the one at the same place in its
-/// copy `new`.
-fn pairs(old: &Arc<Mount>, new: &Arc<Mount>) -> Vec<(Arc<Mount>, Arc<Mount>)> {
-    let mut all = alloc::vec![(old.clone(), new.clone())];
-    let mut next = 0;
-    while let Some((old, new)) = all.get(next).cloned() {
-        for child in old.children() {
-            let at = child.mountpoint().expect("a child has a place");
-            all.extend(new.on(&at.dentry).map(|copy| (child, copy)));
-        }
-        next += 1;
-    }
-    all
 }
 
 /// Makes `tree` one that came from a more privileged namespace: its mounts
 /// keep what they forbid, and all but the first stay where they cover
 /// something.
-fn lock_tree(tree: &Tree) {
+fn lock_tree(tree: &[Arc<Mount>]) {
     for (index, mount) in tree.iter().enumerate() {
         mount.keep_flags();
         mount.lock(index != 0);
     }
 }
 
-fn has_locked_under(path: &Path) -> bool {
-    path.mount.children().iter().any(|child| {
+fn has_locked_under(path: &Path) -> Result<bool> {
+    let children = path.mount.children()?;
+    Ok(children.iter().any(|child| {
         let at = child.mountpoint().expect("a child has a place");
         child.is_locked() && at.dentry.is_within(&path.dentry)
-    })
+    }))
 }
 
 /// Whether it is a directory without anything in it.
@@ -1182,29 +1308,29 @@ fn is_empty(dentry: &Dentry) -> bool {
 }
 
 impl Gone {
-    /// Takes `doomed` out of their trees. What covers one whole and stays
-    /// moves down to its place.
-    fn take_out(&mut self, doomed: Vec<Arc<Mount>>) {
-        let ids = propagation::ids(&doomed);
-        let goes = |mount: &Arc<Mount>| ids.contains(&mount.id);
+    /// Takes `doomed`, which have the ids `ids`, out of their trees. What
+    /// covers one whole and stays moves down to its place.
+    fn take_out(&mut self, doomed: Vec<Arc<Mount>>, ids: &Ids) {
+        let goes = |mount: &Arc<Mount>| ids.has(mount);
         let mut spaces: BTreeMap<u64, NsRef> = BTreeMap::new();
         for mount in &doomed {
             if let Some(ns) = mount.ns() {
                 spaces.entry(ns.serial).or_insert(ns);
             }
-            let Some(at) = mount.mountpoint().filter(|at| !goes(&at.mount)) else {
+            if mount.mountpoint().is_none_or(|at| goes(&at.mount)) {
                 continue;
-            };
-            if let Some(left) = propagation::cover_left(mount, &goes) {
-                left.take_off();
-                left.replace(mount);
-            } else {
-                mount.take_off();
             }
-            self.places.push(at);
+            let at = match propagation::cover_left(mount, &goes) {
+                Some(left) => {
+                    left.take_off();
+                    left.replace(mount)
+                }
+                None => mount.take_off(),
+            };
+            mount.keep_place(at);
         }
         for ns in spaces.values() {
-            drop(ns.let_go(&ids));
+            drop(ns.let_go(ids));
         }
         self.dissolve(doomed);
     }
@@ -1212,15 +1338,21 @@ impl Gone {
     /// Ends what the mounts of a tree are to each other and to those that
     /// hear of them. A locked mount goes on covering what it covers, for who
     /// still holds a place in the mount below.
-    fn dissolve(&mut self, mounts: Vec<Arc<Mount>>) {
-        propagation::end(&mounts);
+    fn dissolve(&mut self, mut mounts: Vec<Arc<Mount>>) {
+        propagation::end(&mut mounts);
         for mount in &mounts {
             mount.set_ns(Weak::new());
-            self.places.extend(match mount.is_locked() {
-                true => mount.leave_on(),
-                false => mount.take_off(),
-            });
+            mount.leave(mount.is_locked());
         }
-        self.mounts.extend(mounts);
+        match self.mounts.is_empty() {
+            true => self.mounts = mounts,
+            false => self.mounts.extend(mounts),
+        }
+    }
+}
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        self.mounts.iter().for_each(|mount| mount.forget_place());
     }
 }
