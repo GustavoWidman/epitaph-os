@@ -173,6 +173,51 @@ with its default options, which guard against more
 times both kernels on your machine, and [docs/testing.md](docs/testing.md#comparing-kernels) says what
 the tests measure.
 
+## a reverse proxy on it
+
+a program that knows it runs on epitaph can make a few [calls that linux doesn't have](docs/native.md).
+one of them serves all connections of a thread at once: it sends what the program wrote to any of them,
+brings what arrived for any of them, and waits if nothing did. what arrived stays in memory that the
+kernel lends to the program, and a proxy sends it on from there without copying it. an elf note says
+that the program is one of these, and everything else in it is an ordinary linux program.
+
+[upstreamer](https://github.com/GustavoWidman/upstreamer) is my reverse proxy. its linux package, as
+released, runs on both kernels here, and the version with epitaph's calls is the same code with another
+way to wait, read and write. requests per second:
+
+| | linux | epitaph |
+| --- | --- | --- |
+| **answers of 1 KiB** | | |
+| upstreamer with epitaph's calls | | 407,000 |
+| upstreamer 0.11.0 | 261,000 | 325,000 |
+| haproxy 3.5.0 | 166,000 | 290,000 |
+| nginx 1.30.9 | 155,000 | 264,000 |
+| **answers of 1 MiB** | | |
+| upstreamer with epitaph's calls | | at least 33,600 |
+| upstreamer 0.11.0 | 7,260 | 12,500 |
+| haproxy 3.5.0 | 4,330 | 9,070 |
+| nginx 1.30.9 | 2,490 | 6,670 |
+
+both kernels are guests with four cpus on an apple m6. the proxy has one worker on one of the cpus, the
+origin has another, and 64 clients on the other two ask over http/1.1 and keep their connections. these
+are medians of five rounds, in turn. the rounds of haproxy and nginx spread so far at 1 KiB that those of
+the two kernels overlap. at 1 MiB the origin and the clients ran out of cpu before the version with
+epitaph's calls did, so it can do at least that much.
+
+epitaph isn't faster at everything here. a version of upstreamer that uses io_uring answers 195,000
+requests of 1 KiB per second on it, and 267,000 on linux. with `IORING_SETUP_DEFER_TASKRUN` the two
+change places, 269,000 and 195,000, but those rounds overlap. and all of this stays inside one machine,
+so it says nothing about a network card.
+
+```bash
+# nginx and haproxy on both kernels. leave the computer alone while it runs
+EPITAPH_TIMEOUT_SCALE=5 nix develop -c cargo xtask bench apps::bench_proxy --kernel both --rounds 5
+```
+
+[docs/testing.md](docs/testing.md#reverse-proxies) says how to add an upstreamer to it. the versions with
+epitaph's calls and with io_uring aren't in a release of upstreamer, so for those two you have to take my
+word for it.
+
 ## commands
 
 ```bash
