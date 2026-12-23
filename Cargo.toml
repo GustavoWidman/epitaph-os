@@ -26,6 +26,7 @@ members = [
   "crates/filter",
   "crates/fuse",
   "crates/gpt",
+  "crates/handover",
   "crates/intel-net",
   "crates/ipc",
   "crates/kernel",
