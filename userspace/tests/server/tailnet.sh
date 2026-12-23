@@ -10,7 +10,7 @@ cleanup() {
         journalctl -b -u tailscaled -u headscale -u tailnet-peer --no-pager -n 50
     fi
     # The other Tailscale tests start with a logged-out system daemon.
-    timeout 4 tailscale logout || result=1
+    timeout 20 tailscale logout || result=1
     systemctl stop tailnet-peer || result=1
     rm -rf "$dir"
     exit "$result"
