@@ -22,7 +22,8 @@ use core::{
 use fat::{CodePage, Entry, Error, File, Filesystem, ShortName};
 use vfs::{
     Cred, Dev, DirEntry, FileSystem, FileType, FileUsage, FsStats, Inode, Metadata, NameLock,
-    NewNode, NodeKind, RenameMode, Result, SetAttr, Tag, TimeSet, Told, TrimRange, WriteAt,
+    NewNode, NodeKind, RenameMode, Result, SetAttr, Synchrony, Tag, TimeSet, Told, TrimRange,
+    WriteAt,
 };
 
 pub struct Options {
@@ -238,6 +239,7 @@ struct Shared {
     /// The volume's writable state for callers that must not sleep, such
     /// as walks of the mount table. It changes only under `state`.
     read_only: AtomicBool,
+    synchrony: Synchrony,
 }
 
 impl Shared {
@@ -306,6 +308,7 @@ pub fn mount(
     let shared = Arc::new(Shared {
         cluster: fs.stats().cluster_bytes,
         read_only: AtomicBool::new(ro),
+        synchrony: Synchrony::default(),
         opts,
         state: Mutex::new(State {
             fs,
@@ -455,6 +458,9 @@ impl FileSystem for Mounted {
         let result = state.fs.remount(!ro).map_err(errno);
         self.root.shared.publish(&state.fs);
         result
+    }
+    fn synchrony(&self) -> Option<&Synchrony> {
+        Some(&self.root.shared.synchrony)
     }
     fn reconfigure(&self, bytes: &[u8], _: &Cred) -> Result<()> {
         Options::parse(bytes).map(drop)
@@ -657,6 +663,9 @@ impl Inode for Node {
             }
             Ok(())
         })
+    }
+    fn synchrony(&self) -> u32 {
+        self.shared.synchrony.get()
     }
     fn fsync_told(&self, _: bool, _: &Told) -> Result<()> {
         let mut state = self.shared.state.lock();

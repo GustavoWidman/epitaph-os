@@ -7,6 +7,7 @@ use abi::{AtFlags, Errno, OpenFlags, AT_FDCWD};
 use cred::{Capability, Cred, NsCount, NsKind, UserNs};
 use overlay::options::{Asked, Value};
 use vfs::{
+    flags::{DIRSYNC, SYNC},
     Access, FileOps, FileSystem, FileType, MountFlags, MountNs, NewMount, OpenFile, Path,
     PollEvents, Propagation, SleepyMutex,
 };
@@ -31,7 +32,9 @@ const MS_RDONLY: u64 = 1;
 const MS_NOSUID: u64 = 2;
 const MS_NODEV: u64 = 4;
 const MS_NOEXEC: u64 = 8;
+const MS_SYNCHRONOUS: u64 = 16;
 const MS_REMOUNT: u64 = 32;
+const MS_DIRSYNC: u64 = 128;
 const MS_NOSYMFOLLOW: u64 = 256;
 const MS_NOATIME: u64 = 1024;
 const MS_NODIRATIME: u64 = 2048;
@@ -51,11 +54,14 @@ const MS_MGC_VAL: u64 = 0xc0ed_0000;
 /// When reads count, which a remount that says nothing of it leaves alone.
 const MS_ATIME: u64 = MS_NOATIME | MS_NODIRATIME | MS_RELATIME | MS_STRICTATIME;
 /// The flags that only qualify a mount, which every mount here takes.
-/// `MS_RDONLY` holds for the mount, and for a disk filesystem as a whole.
+/// `MS_RDONLY` holds for the mount, and for a disk filesystem as a whole, as
+/// `MS_SYNCHRONOUS` and `MS_DIRSYNC` do.
 const QUALIFIERS: u64 = MS_RDONLY
     | MS_NOSUID
     | MS_NODEV
     | MS_NOEXEC
+    | MS_SYNCHRONOUS
+    | MS_DIRSYNC
     | MS_NOSYMFOLLOW
     | MS_NOATIME
     | MS_NODIRATIME
@@ -113,7 +119,7 @@ pub fn umount2(target: u64, flags: u32) -> Result {
         mounts.expire(at)?;
     } else if root && flags & MNT_DETACH == 0 {
         // A normal unmount of the process root makes its filesystem read-only.
-        reconfigure(&at, &[], Some(true))?;
+        reconfigure(&at, &[], Some(true), (0, 0))?;
     } else {
         mounts.unmount(at, flags & MNT_DETACH != 0)?;
     }
@@ -180,6 +186,9 @@ pub fn mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -> Re
         if there == Some(new.dev()) && new.name() != "devtmpfs" {
             return Err(Errno::EBUSY);
         }
+        if let Some(synchrony) = new.synchrony() {
+            synchrony.mounted(synchronous(flags));
+        }
         let with = may_show(&mounts, &*new, mount_flags(flags), read_only, source)?;
         mounts.mount(&at, new, with)?;
     }
@@ -198,19 +207,40 @@ fn remount(mounts: &MountNs, at: &Path, flags: u64, options: &[u8]) -> Result<()
         }
         // Before the filesystem changes, which nothing takes back.
         mounts.may_set_flags(at, change)?;
-        reconfigure(at, options, Some(flags & MS_RDONLY != 0))?;
+        // Linux leaves `MS_DIRSYNC` of a remount alone.
+        let synchrony = (SYNC, synchronous(flags));
+        reconfigure(at, options, Some(flags & MS_RDONLY != 0), synchrony)?;
     }
     mounts.set_flags(at, false, None, change)
 }
 
 /// Changes the filesystem at `at` as a whole, which belongs to who may
 /// administer the user namespace it was mounted from. Without `read_only`
-/// it goes on taking changes or not.
-fn reconfigure(at: &Path, options: &[u8], read_only: Option<bool>) -> Result<()> {
+/// it goes on taking changes or not. `synchrony` is what of
+/// [`vfs::flags::SYNCHRONOUS`] changes and to what.
+fn reconfigure(
+    at: &Path,
+    options: &[u8],
+    read_only: Option<bool>,
+    synchrony: (u32, u32),
+) -> Result<()> {
     let cred = process::cred();
     cred.require_in(at.filesystem_owner(), Capability::SysAdmin)?;
     at.filesystem().reconfigure(options, &cred)?;
-    read_only.map_or(Ok(()), |read_only| at.remount_filesystem(read_only))
+    if let Some(read_only) = read_only {
+        at.remount_filesystem(read_only)?;
+    }
+    if let Some(whole) = at.filesystem().synchrony() {
+        whole.change(synchrony.0, synchrony.1);
+    }
+    Ok(())
+}
+
+/// Those of [`vfs::flags::SYNCHRONOUS`] that `flags` ask for.
+fn synchronous(flags: u64) -> u32 {
+    let sync = if flags & MS_SYNCHRONOUS != 0 { SYNC } else { 0 };
+    let dirsync = if flags & MS_DIRSYNC != 0 { DIRSYNC } else { 0 };
+    sync | dirsync
 }
 
 /// The one way of taking part that `kind`, a set of `MS_*` flags, names.
@@ -513,6 +543,9 @@ struct Taken {
     source: Option<Vec<u8>>,
     /// What `ro` or `rw` said, the last of them.
     read_only: Option<bool>,
+    /// Those of [`vfs::flags::SYNCHRONOUS`] that `sync`, `async` and
+    /// `dirsync` spoke of, and to what the last of them set them.
+    synchrony: (u32, u32),
     /// Those of the filesystem, each with a comma before it: no more than a
     /// page, which is what `mount` takes.
     options: Vec<u8>,
@@ -682,10 +715,19 @@ impl Setup {
             // Generic superblock flags are recognized by key alone.
             (b"ro", _) => taken.read_only = Some(true),
             (b"rw", _) => taken.read_only = Some(false),
-            (
-                b"sync" | b"async" | b"dirsync" | b"lazytime" | b"nolazytime" | b"mand" | b"nomand",
-                _,
-            ) => {}
+            (b"sync", _) => {
+                taken.synchrony.0 |= SYNC;
+                taken.synchrony.1 |= SYNC;
+            }
+            (b"async", _) => {
+                taken.synchrony.0 |= SYNC;
+                taken.synchrony.1 &= !SYNC;
+            }
+            (b"dirsync", _) => {
+                taken.synchrony.0 |= DIRSYNC;
+                taken.synchrony.1 |= DIRSYNC;
+            }
+            (b"lazytime" | b"nolazytime" | b"mand" | b"nomand", _) => {}
             // Its options stay as the server got them.
             _ if is_change && matches!(kind, b"fuse" | b"fuseblk") => {
                 return Err(Errno::EINVAL);
@@ -746,6 +788,9 @@ impl Setup {
                 taken.read_only.unwrap_or_default(),
             )?
         };
+        if let Some(synchrony) = made.synchrony() {
+            synchrony.mounted(taken.synchrony.1);
+        }
         *phase = Phase::Made(made);
         Ok(())
     }
@@ -757,7 +802,12 @@ impl Setup {
         };
         let at = at.clone();
         state.phase = Phase::Failed;
-        reconfigure(&at, state.taken.options(), state.taken.read_only)?;
+        let taken = &state.taken;
+        // Linux keeps to what the first mount said of `dirsync`.
+        if taken.synchrony.0 & DIRSYNC != 0 {
+            return Err(Errno::EINVAL);
+        }
+        reconfigure(&at, taken.options(), taken.read_only, taken.synchrony)?;
         *state = SetupState::new(Phase::Change(at));
         Ok(())
     }

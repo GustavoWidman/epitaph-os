@@ -763,7 +763,7 @@ const DEVICE_TESTS: [&str; 13] = [
 
 /// The files of the disk suite that the boot on Cairn runs too: all but the
 /// benchmarks and [`NOT_ON_CAIRN`].
-const CAIRN_TESTS: [&str; 71] = [
+const CAIRN_TESTS: [&str; 72] = [
     "access_lists_on_ext4",
     "access_times",
     "append_only_on_ext4",
@@ -822,6 +822,7 @@ const CAIRN_TESTS: [&str; 71] = [
     "symlinks.sh",
     "sync_scope",
     "synchronous_files",
+    "synchronous_mounts",
     "times_in_writeback",
     "unnamed_on_ext4",
     "uring",

@@ -3,7 +3,10 @@
 use alloc::{string::String, vec::Vec};
 use core::fmt::Write;
 
-use vfs::{MountFlags, MountNs, Path};
+use vfs::{
+    flags::{DIRSYNC, SYNC},
+    MountFlags, MountNs, Path, Synchrony,
+};
 
 use super::text::{Lines, Piece, FIELD, SOURCE};
 use crate::{cgroup, namespace::CgroupNs, process::current};
@@ -32,8 +35,9 @@ pub(super) fn table(mounts: &MountNs, root: &Path, piece: &mut Piece) {
         push_kind(out, mount);
         let _ = writeln!(
             out,
-            " {}{}{} 0 0",
+            " {}{}{}{} 0 0",
             mode(mount.read_only()),
+            synchronous(mount),
             held(mount),
             mount.filesystem().options()
         );
@@ -80,8 +84,9 @@ pub(super) fn info(mounts: &MountNs, root: &Path, piece: &mut Piece) {
         out.push_name(&mount.filesystem_source(), SOURCE);
         let _ = writeln!(
             out,
-            " {}{}",
+            " {}{}{}",
             mode(mount.filesystem_read_only()),
+            synchronous(mount),
             mount.filesystem().options()
         );
     });
@@ -92,6 +97,16 @@ fn mode(read_only: bool) -> &'static str {
         "ro"
     } else {
         "rw"
+    }
+}
+
+/// The options that make the whole filesystem synchronous, each after a comma.
+fn synchronous(mount: &Path) -> &'static str {
+    match mount.filesystem().synchrony().map_or(0, Synchrony::get) {
+        0 => "",
+        SYNC => ",sync",
+        DIRSYNC => ",dirsync",
+        _ => ",sync,dirsync",
     }
 }
 

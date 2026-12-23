@@ -15,7 +15,7 @@ use crate::names::Known;
 use crate::tag::Tag;
 use crate::{
     Access, Acl, AclKind, Acls, Cred, Errno, FileOps, Lock, LockRequest, MountNs, Page, Path,
-    PollEvents, PollHead, Result, SleepyMutex, Told, Watcher, WriteErrors,
+    PollEvents, PollHead, Result, SleepyMutex, Synchrony, Told, Watcher, WriteErrors,
 };
 
 pub const S_ISUID: u32 = 0o4000;
@@ -1488,6 +1488,12 @@ pub trait FileSystem: Send + Sync {
     /// and removing or renaming names fail with `EROFS`.
     fn read_only(&self) -> bool {
         false
+    }
+
+    /// Where the filesystem has the options `sync` and `dirsync`, which its
+    /// files follow. `None` for one that takes them without effect.
+    fn synchrony(&self) -> Option<&Synchrony> {
+        None
     }
 
     /// Whether the filesystem is of a type that keeps quotas, on or off.

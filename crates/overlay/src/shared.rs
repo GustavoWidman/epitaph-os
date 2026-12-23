@@ -14,7 +14,7 @@ use cred::{Cred, UserNs};
 use spin::Mutex;
 use vfs::{
     Access, Acls, Dev, Errno, FileSystem, FileType, Host, InNameOf, Metadata, NameLock, NewNode,
-    NodeKind, RenameMode, Result, SleepyMutex, WHITEOUT_DEV,
+    NodeKind, RenameMode, Result, SleepyMutex, Synchrony, WHITEOUT_DEV,
 };
 
 use crate::{
@@ -55,6 +55,8 @@ pub enum Numbers {
 
 pub struct Shared {
     pub config: Config,
+    /// Its own options; the filesystem of the upper layer has others.
+    pub synchrony: Synchrony,
     pub dev: Dev,
     pub upper: Option<Arc<Layer>>,
     /// The roots of those below that are merged, from the top one down.

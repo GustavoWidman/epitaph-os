@@ -7,7 +7,7 @@ use cred::{Capability, Cred};
 use spin::Mutex;
 use vfs::{
     Access, Acls, Dev, Errno, FileSystem, FsStats, Host, InNameOf, Inode, Metadata, MountNs,
-    NameLock, NewNode, NodeKind, Path, Result, SleepyMutex,
+    NameLock, NewNode, NodeKind, Path, Result, SleepyMutex, Synchrony,
 };
 
 use crate::{
@@ -192,6 +192,7 @@ impl Overlay {
         let half = |at: usize| u64::from_le_bytes(seed[at..at + 8].try_into().unwrap_or_default());
         let mut shared = Shared {
             config,
+            synchrony: Synchrony::default(),
             dev: new_dev(),
             upper: upper.clone(),
             tops: tops.into(),
@@ -252,6 +253,10 @@ impl FileSystem for Overlay {
 
     fn name(&self) -> &'static str {
         NAME
+    }
+
+    fn synchrony(&self) -> Option<&Synchrony> {
+        Some(&self.shared.synchrony)
     }
 
     fn read_only(&self) -> bool {
