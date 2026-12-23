@@ -426,11 +426,15 @@ impl UdpSocket {
         let remote = destination(remote);
         let mut local = state.local.expect("bound");
         let flow = state.options.flow(ip::UDP, local, remote);
-        let source = state.options.path(&self.net, flow)?.source()?;
+        let path = state.options.path(&self.net, flow)?;
+        let source = match local.ip() {
+            ip if ip.is_unspecified() || ip.is_ipv4() != remote.is_ipv4() => Some(path.source()?),
+            _ => None,
+        };
         if local.ip().is_unspecified() {
             state.wildcard = Some(local.ip());
         }
-        if local.ip().is_unspecified() || local.is_ipv4() != remote.is_ipv4() {
+        if let Some(source) = source {
             // The address the connection sends from, as `getsockname`
             // then reports it.
             local.set_ip(source);
@@ -617,13 +621,14 @@ impl UdpSocket {
             if path.broadcast && !options.broadcast {
                 return Err(Errno::EACCES);
             }
-            let source = path.source()?;
             let src = match bound.ip() {
-                _ if dst.ip().is_multicast() => flow.src.unwrap_or(source),
-                ip if ip.is_multicast() => source,
-                ip if !ip.is_unspecified() && ip.is_ipv4() == dst.is_ipv4() => ip,
-                ip if !ip.is_unspecified() => return Err(Errno::ENETUNREACH),
-                _ => source,
+                _ if dst.ip().is_multicast() => match flow.src {
+                    Some(source) => source,
+                    None => path.source()?,
+                },
+                ip if ip.is_unspecified() || ip.is_multicast() => path.source()?,
+                ip if ip.is_ipv4() == dst.is_ipv4() => ip,
+                _ => return Err(Errno::ENETUNREACH),
             };
             if connected && path.local.is_some() && src == local.ip() && !dst.ip().is_multicast() {
                 state.local_path = Some(path);

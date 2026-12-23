@@ -1213,8 +1213,35 @@ fn privileges() {
     expect(ask(&netlink, request, RTM_NEWRULE, 8), -EPERM, "a rule");
 }
 
+/// An interface without an address: what leaves by it is from the address of
+/// another one.
+fn unnumbered() {
+    let here = Machine::new();
+    for name in ["bare", "other"] {
+        expect(here.add("dummy", name, &[], &[]), 0, "a dummy");
+        here.raise(name);
+    }
+    let index = here.index("bare").to_ne_bytes();
+    let route = here.try_route(RTN_UNICAST, "10.8.0.0/24", "", &[(RTA_OIF, &index)]);
+    expect(route, 0, "a route");
+    let from = |own: &str| {
+        let socket = must(here.on(|| UdpSocket::bind((own, 0))), "a socket");
+        must(socket.send_to(b"from", ("10.8.0.1", 9)), "a datagram");
+        must(socket.connect(("10.8.0.1", 9)), "connect");
+        must(socket.local_addr(), "its address").ip().to_string()
+    };
+    here.address("other", "10.9.0.2/24");
+    expect(from("0.0.0.0"), "10.9.0.2".into(), "the only address");
+    expect(from("10.9.0.2"), "10.9.0.2".into(), "the address bound to");
+    here.address("lo", "10.9.0.1/32");
+    expect(from("0.0.0.0"), "10.9.0.1".into(), "that of the machine");
+    here.address("bare", "10.8.0.2/24");
+    expect(from("0.0.0.0"), "10.8.0.2".into(), "its own");
+}
+
 fn main() {
     rules();
+    unnumbered();
     actions();
     routes();
     gateways();
