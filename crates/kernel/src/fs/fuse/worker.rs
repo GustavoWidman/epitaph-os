@@ -58,6 +58,7 @@ fn work() {
             if connection.unsaved.takes_urgent() || is_time {
                 connection.write_back();
             }
+            connection.finish_if_saved();
             is_unsaved |= !connection.unsaved.is_empty();
         });
         if is_time || !is_unsaved {

@@ -23,7 +23,7 @@ mod random;
 mod root;
 pub(crate) mod sched;
 mod smp;
-mod storage;
+pub(crate) mod storage;
 mod text;
 mod trial;
 mod uaccess;
@@ -38,8 +38,8 @@ use core::{
 };
 
 use crate::{
-    block, cmdline, console::print_unlocked, kprintln, netdev::virtio_net, power, profile,
-    terminal::hvc, time, usb,
+    block, cmdline, console::print_unlocked, fs::fuse, kprintln, netdev::virtio_net, power,
+    profile, terminal::hvc, time, usb,
 };
 
 pub(crate) type TestResult = Result<(), &'static str>;
@@ -72,6 +72,7 @@ const SUITES: &[(&str, &[Test])] = &[
     ("unix", unix::TESTS),
     ("usb", usb::TESTS),
     ("hvc", hvc::test::TESTS),
+    ("fuse", fuse::test::TESTS),
     ("console", console::TESTS),
     #[cfg(target_arch = "aarch64")]
     ("aarch64", crate::arch::aarch64::test::TESTS),

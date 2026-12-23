@@ -119,7 +119,7 @@ impl View {
         ))
     }
 
-    fn new(
+    pub fn new(
         node: Arc<Node>,
         handle: Option<u64>,
         flags: u32,

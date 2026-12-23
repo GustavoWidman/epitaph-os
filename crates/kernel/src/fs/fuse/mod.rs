@@ -46,8 +46,10 @@ use vfs::{
     Dev, FileSystem, FsStats, InNameOf, Inode, NameLock, PollEvents, WriteErrors, PAGE_SIZE,
 };
 
+#[cfg(feature = "ktest")]
+pub(crate) use self::connection::test;
 use self::{
-    connection::{Body, Connection, Rules},
+    connection::{Connection, Rules},
     device::Link,
     node::Node,
 };
@@ -83,8 +85,6 @@ pub struct Shared {
     connection: Arc<Connection>,
     root: Arc<Node>,
     dev: Dev,
-    /// The block device that a `fuseblk` is on, which nobody else takes.
-    claim: Mutex<Option<BlockFile>>,
     is_block: bool,
     names: NameLock,
     mounts: AtomicUsize,
@@ -180,10 +180,10 @@ fn connect(
     let mode = rules.options.root_mode.ok_or(Errno::EINVAL)?;
     let dev = disk.as_ref().map_or_else(super::next_dev, |disk| disk.dev);
     let is_block = disk.is_some();
-    let claim = disk.map(|disk| BlockFile::open(disk, true)).transpose()?;
+    let disk = disk.map(|disk| BlockFile::open(disk, true)).transpose()?;
     let pids = process::current().process().pid_ns().clone();
     let owner = cred.user_ns.clone();
-    let (connection, number) = Connection::new(rules, owner, pids, device.head().clone());
+    let (connection, number) = Connection::new(rules, owner, pids, device.head().clone(), disk);
     // Nobody knows more of the root than its type until the server is asked.
     let entry = Entry {
         node: ROOT,
@@ -203,7 +203,6 @@ fn connect(
         connection: connection.clone(),
         root,
         dev,
-        claim: Mutex::new(claim),
         is_block,
         names: NameLock::new(),
         mounts: AtomicUsize::new(1),
@@ -267,33 +266,28 @@ impl Shared {
         u64::from(self.dev.major) << 20 | u64::from(self.dev.minor)
     }
 
-    /// The last mount is gone.
+    /// The last mount is gone. Who unmounts it waits until the server has what
+    /// changed. A process that was killed does not, nor does a thread of the
+    /// kernel, which others wait for: the server gets it afterwards.
     fn shut_down(&self) {
         let connection = &self.connection;
-        connection.set_number(None);
-        // A process can be killed if that takes too long, and others that wait
-        // for a thread of the kernel cannot help it.
-        if let Some(thread) = sched::current().user() {
-            // What is not written yet is lost with the connection, so memory
-            // that the thread owes is no reason to stop.
-            while connection.sync() == Err(Errno::ENOMEM) {
-                let soon = time::now() + Duration::from_millis(10);
-                sched::sleep_until_woken(Some(soon), || signal::gives_up(thread));
+        let task = sched::current();
+        let Some(thread) = task.user() else {
+            return connection.unmounted(false);
+        };
+        // Memory that the thread owes is no reason to stop. What the server
+        // refused is lost, and not what is left.
+        while connection.sync().is_err() && !connection.unsaved.is_empty() {
+            if signal::gives_up(thread) {
+                break;
             }
+            let soon = time::now() + Duration::from_millis(10);
+            sched::sleep_until_woken(Some(soon), || signal::gives_up(thread));
         }
-        if self.is_block && connection.session_now().is_some() {
-            // The server of a disk leaves it clean before the disk is free
-            // for others.
-            let then = |connection: &Arc<Connection>, _| connection.abort(false);
-            let last = alloc::boxed::Box::new(then);
-            let sent = connection.send(Request::destroy(), Body::default(), false, Some(last));
-            if sent.is_ok() {
-                let _ = connection.wait_for_end();
-            }
-        } else {
-            connection.abort(false);
+        connection.unmounted(!signal::gives_up(thread));
+        if self.is_block {
+            let _ = connection.wait_for_end();
         }
-        self.claim.lock().take();
     }
 }
 

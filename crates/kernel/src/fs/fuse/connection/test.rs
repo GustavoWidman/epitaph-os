@@ -1,0 +1,259 @@
+//! A connection without a mount, whose server the test plays.
+
+use alloc::{
+    boxed::Box,
+    sync::{Arc, Weak},
+    vec,
+};
+use core::time::Duration;
+
+use ::fuse::{
+    answer::{Attributes, Entry},
+    init::Session,
+    options::Options,
+    proto::{InHeader, OutHeader, ReadIn, Wire},
+    queue::{Failure, Taken},
+    request::Request,
+};
+use abi::Errno;
+use buffer::Bytes;
+use cred::UserNs;
+use vfs::PAGE_SIZE;
+
+use super::{super::remember, Body, Connection, Reply, Rules};
+use crate::{
+    fs::fuse::{
+        data::dirty_pages,
+        device::{Device, Link},
+        node::Node,
+        open::View,
+        worker,
+    },
+    namespace::PidNs,
+    poll::Head,
+    sched,
+    sync::SpinLock,
+    test::{check, storage::short_of_memory, Test, TestResult},
+    time,
+};
+
+pub(crate) const TESTS: &[Test] = &[
+    ("ends_without_a_request", ends_without_a_request),
+    ("an_answer_without_memory", an_answer_without_memory),
+    ("a_write_goes_again", a_write_goes_again),
+];
+
+const REGULAR: u32 = 0o100644;
+/// Longer than the worker takes once it was woken.
+const SOON: Duration = Duration::from_secs(2);
+
+/// One that the worker knows, with a server that has started, and the number
+/// of its device.
+fn connect() -> Result<(Arc<Connection>, u32), &'static str> {
+    let rules = Rules {
+        options: Options::default(),
+        user: 0,
+        group: 0,
+        block_size: PAGE_SIZE as u32,
+    };
+    let readers = Arc::new(Head::new());
+    let (connection, device) =
+        Connection::new(rules, UserNs::INITIAL, PidNs::INITIAL, readers, None);
+    let session = Session::default();
+    connection.session.call_once(|| session);
+    connection.with(|queue| queue.start(Ok(session)));
+    worker::start().map_err(|_| "no worker")?;
+    remember(&connection);
+    Ok((connection, device))
+}
+
+fn ends(connection: &Connection, within: Duration) -> bool {
+    let until = time::now() + within;
+    while !connection.with(|queue| queue.is_dead()) {
+        if time::now() >= until {
+            return false;
+        }
+        sched::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+/// A file of one page, which changed.
+fn changed_file(connection: &Arc<Connection>) -> Result<Arc<Node>, &'static str> {
+    let attr = Attributes {
+        mode: REGULAR,
+        nlink: 1,
+        size: PAGE_SIZE as u64,
+        ..Attributes::default()
+    };
+    let node = Node::new(
+        connection,
+        &Entry {
+            node: 2,
+            generation: 0,
+            entry_valid: 0,
+            attr_valid: 0,
+            attr,
+        },
+    );
+    let data = node.data.as_ref().ok_or("a file without contents")?;
+    let page = data.claim(0..1, 1).map_err(|_| "no memory")?;
+    page.ok_or("a page that is there already")?.are_there();
+    let view = View::new(node.clone(), None, 0, 0, false);
+    match node.mark(data, &view, 0, None) {
+        true => Ok(node),
+        false => Err("a page that is not there"),
+    }
+}
+
+/// The last mount goes while nothing of a file may be written back, and the
+/// file is cut before that is over. The server never gets a request, whose end
+/// would end the connection.
+fn ends_without_a_request() -> TestResult {
+    let (connection, _) = connect()?;
+    let node = changed_file(&connection)?;
+
+    let hold = node.hold();
+    connection.unmounted(false);
+    worker::wake();
+    if ends(&connection, Duration::from_millis(100)) {
+        return Err("it ended before the server had the page");
+    }
+    node.cut(0);
+    drop(hold);
+    if connection.with(|queue| queue.has_background()) {
+        return Err("a request for a page that is gone");
+    }
+    worker::wake();
+    match ends(&connection, SOON) {
+        true => Ok(()),
+        false => Err("it does not end"),
+    }
+}
+
+/// Has the server read the next request. Returns its number in the queue, and
+/// that which the server knows.
+fn read_next(connection: &Connection, device: u32) -> Result<(u64, u64), &'static str> {
+    let next = connection.change(|queue| {
+        let Ok(Some(Taken::Request { key, header, .. })) = queue.take(1 << 20) else {
+            return None;
+        };
+        queue.copied(key, device, true).ok()?;
+        Some((key, InHeader::read(&header)?.unique))
+    });
+    next.ok_or("nothing to read")
+}
+
+/// Answers the request `unique` with `body`.
+fn answer(device: &Device, unique: u64, body: &[u8]) -> Result<usize, Errno> {
+    let len = OutHeader::SIZE + body.len();
+    let header = OutHeader {
+        len: len as u32,
+        error: 0,
+        unique,
+    }
+    .to_bytes();
+    let (mut first, mut rest) = (&header[..], body);
+    device.write_message(len, &mut |buffer, len| {
+        let from = if first.is_empty() {
+            &mut rest
+        } else {
+            &mut first
+        };
+        let left: &[u8] = from;
+        let (now, later) = left.split_at(len.min(left.len()));
+        buffer.extend(now);
+        *from = later;
+        now.len()
+    })
+}
+
+/// With only the last pages left, which are the kernel's, there is no memory
+/// for a long answer. The server hears so once, and whoever waits for it. The
+/// next request is answered as ever.
+fn an_answer_without_memory() -> TestResult {
+    const LEN: usize = 3 * PAGE_SIZE;
+    let (connection, number) = connect()?;
+    let device = Device::of(UserNs::INITIAL);
+    device.connect(Link {
+        connection: connection.clone(),
+        device: number,
+        shared: Weak::new(),
+    });
+    let heard = Arc::new(SpinLock::new(None));
+    let ask = || {
+        let read = ReadIn {
+            size: LEN as u32,
+            ..ReadIn::default()
+        };
+        let heard = heard.clone();
+        let then = move |_: &Arc<_>, answer: Reply| {
+            *heard.lock() = Some(answer.map(|answer| answer.len()));
+        };
+        let request = Request::read(2, read);
+        let sent = connection.send(request, Body::default(), true, Some(Box::new(then)));
+        sent.map_err(|_| "no request")
+    };
+    let body = vec![7; LEN];
+
+    ask()?;
+    let (_, unique) = read_next(&connection, number)?;
+    let written = short_of_memory(|| answer(&device, unique, &body))?;
+    check(
+        written == Err(Errno::ENOMEM),
+        "the server does not hear of it",
+    )?;
+    let told = heard.lock().take();
+    check(
+        told == Some(Err(Failure::Unstored)),
+        "who asked does not hear of it",
+    )?;
+    check(
+        answer(&device, unique, &body) == Err(Errno::ENOENT),
+        "the request is not over",
+    )?;
+
+    ask()?;
+    let (_, unique) = read_next(&connection, number)?;
+    let written = answer(&device, unique, &body);
+    check(written == Ok(OutHeader::SIZE + LEN), "the next answer")?;
+    let told = heard.lock().take();
+    check(told == Some(Ok(LEN)), "what the next one was told")?;
+    connection.abort(false);
+    Ok(())
+}
+
+/// A page goes to the server again if there was no memory for the answer, and
+/// the file has no error. If the server itself says that it has no memory, the
+/// page is lost as with any error.
+fn a_write_goes_again() -> TestResult {
+    let (connection, number) = connect()?;
+    let node = changed_file(&connection)?;
+    let data = node.data.as_ref().ok_or("a file without contents")?;
+    let told = data.lost.told();
+    let dirty = dirty_pages();
+    let write = |outcome| {
+        check(node.start_write_back(), "nothing to write")?;
+        let (key, _) = read_next(&connection, number)?;
+        check(!data.is_dirty(0), "a page on its way counts as changed")?;
+        let ended = connection.change(|queue| queue.finish(key, outcome));
+        connection.end(ended.map_err(|_| "no request")?, Bytes::default());
+        Ok::<(), &'static str>(())
+    };
+
+    write(Err(Failure::Unstored))?;
+    check(data.is_dirty(0), "the page does not go again")?;
+    check(!connection.unsaved.is_empty(), "the file counts as saved")?;
+    check(dirty_pages() == dirty, "the count of changed pages")?;
+    check(data.lost.tell(&told).is_ok(), "the file has an error")?;
+
+    write(Err(Failure::Error(Errno::ENOMEM)))?;
+    check(data.is_clean(), "a page that is lost stays")?;
+    check(connection.unsaved.is_empty(), "the file has more to save")?;
+    check(
+        data.lost.tell(&told) == Err(Errno::ENOMEM),
+        "the error of the server is gone",
+    )?;
+    connection.abort(false);
+    Ok(())
+}
