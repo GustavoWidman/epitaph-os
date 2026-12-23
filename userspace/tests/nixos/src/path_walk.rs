@@ -1,5 +1,6 @@
 //! Warm pathname lookups. Each worker times its own calls, starting each
 //! batch with the other workers, with setup and queue drains outside it.
+use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -7,6 +8,7 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::{fs::symlink, net::UnixDatagram};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Barrier;
 use std::thread;
 use std::time::Instant;
@@ -15,6 +17,9 @@ const RUNS: usize = 31;
 const CALLS: usize = 64;
 const PACKETS: usize = 8;
 const TARGET: &str = "a/b/c";
+
+/// The first number of the next to make names of.
+static UNSEEN: AtomicU64 = AtomicU64::new(0);
 
 struct Worker<'a> {
     start: &'a Barrier,
@@ -94,7 +99,34 @@ impl Worker<'_> {
                 );
             }
         }
+        self.unseen(mode, fd, base);
         self.readlink(mode, fd, &path("link"));
+    }
+
+    /// Missing names that nobody has looked for, as the table of names has no
+    /// answer for any of them.
+    fn unseen(&mut self, mode: &str, fd: RawFd, base: &Path) {
+        let mut name = base.join("a/b/c/").into_os_string().into_encoded_bytes();
+        let digits = name.len();
+        name.extend([0; 17]);
+        let name = RefCell::new(name);
+        let next = Cell::new(UNSEEN.fetch_add(1 << 32, Ordering::Relaxed));
+        self.measure(
+            format!("{mode}.unseen.stat"),
+            CALLS,
+            || {
+                let mut name = name.borrow_mut();
+                let number = next.replace(next.get() + 1);
+                for (place, digit) in name[digits..digits + 16].iter_mut().enumerate() {
+                    *digit = b'a' + (number >> (4 * place) & 15) as u8;
+                }
+                let mut stat = MaybeUninit::<libc::stat>::uninit();
+                // SAFETY: the name ends with a zero, and stat is writable.
+                let rc = unsafe { libc::fstatat(fd, name.as_ptr().cast(), stat.as_mut_ptr(), 0) };
+                assert_eq!(rc, -1);
+            },
+            || {},
+        );
     }
 
     fn readlink(&mut self, mode: &str, fd: RawFd, name: &CStr) {
