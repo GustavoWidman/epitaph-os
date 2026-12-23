@@ -55,12 +55,22 @@ class Machine(entries.Machine):
                 spec[kind] = f"{system}/{kind}"
             (directory / "epitaph-boot.json").write_text(json.dumps(spec))
         self.generations.append(system)
-        number = len(self.generations)
-        (self.entries / f"nixos-{name}.conf").write_text(
+        self.entry(system, f"nixos-{name}.conf", len(self.generations))
+        return system
+
+    def entry(self, system, name, number):
+        """NixOS's entry for `system` as the generation `number`."""
+        (self.entries / name).write_text(
             f"title NixOS (Generation {number})\nversion {number}\n"
             f"linux /l\ninitrd /i\noptions init={system}/init quiet\nsort-key nixos\n"
         )
-        return system
+
+    def profile(self, number):
+        """Has the system profile at the generation `number`."""
+        link = self.path(entries.PROFILE)
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.unlink(missing_ok=True)
+        link.symlink_to(f"system-{number}-link")
 
     def nixos(self, system):
         """NixOS's installer, which knows nothing of Epitaph."""
@@ -511,6 +521,32 @@ class Entries(unittest.TestCase):
         machine.switch("/nix/store/two")
         self.assertEqual(len(list(machine.entries.glob("epitaph-*"))), 2)
         self.assertEqual(len(list(machine.files.iterdir())), 3)
+
+    def test_generations_of_the_same_system(self):
+        machine = self.machine
+        one = machine.generation("one")
+
+        def chosen():
+            machine.switch(one)
+            [path] = machine.entries.glob("epitaph-*")
+            fields = dict(line.split(" ", 1) for line in path.read_text().splitlines())
+            self.assertEqual(entries.installed(machine)[one]["version"], fields["version"])
+            return int(fields["version"])
+
+        # The names of their files are hashes, in any order. A number has as
+        # many digits as it needs.
+        for names in itertools.permutations(["nixos-a.conf", "nixos-b.conf", "nixos-one.conf"]):
+            for name, number in zip(names, [2, 9, 10]):
+                machine.entry(one, name, number)
+            with self.subTest(names):
+                machine.path(entries.PROFILE).unlink(missing_ok=True)
+                self.assertEqual(chosen(), 10)
+                for number in [2, 9, 10]:
+                    machine.profile(number)
+                    self.assertEqual(chosen(), number)
+                # Another generation, of another system.
+                machine.profile(11)
+                self.assertEqual(chosen(), 10)
 
     def test_the_entry_of_the_running_system_goes(self):
         machine = self.machine
