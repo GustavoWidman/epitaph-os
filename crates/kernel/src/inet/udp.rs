@@ -31,7 +31,7 @@ use super::{
     diag::Shown,
     errors::{self, Ear, Errors, Report, Sent, Verdict},
     filter::Filter,
-    ports::{Entry, Taker},
+    ports::{Held, Hold, Holder, Taker},
     stats::Stat,
     Arrival, Asked, Common, Family, Owner, Queue, Seen, TooLong,
 };
@@ -322,69 +322,99 @@ impl UdpSocket {
         })
     }
 
-    fn entry(&self, state: &State, addr: SocketAddr) -> Entry<UdpSocket> {
-        Entry {
-            port_range: state.options.port_range,
-            addr: addr.ip(),
-            port: addr.port(),
-            family: self.family,
-            v6only: state.options.v6only,
-            reuseaddr: state.options.reuseaddr,
-            reuseport: state.options.reuseport,
-            listening: false,
-            uid: state.options.owner.uid,
-            device: state.options.device,
-            remote: state.remote,
-            socket: self.me.clone(),
-            closed: 0,
+    /// What the socket has of a port with the address `addr`.
+    fn hold(&self, state: &State, addr: IpAddr) -> Hold {
+        state.options.hold(self.family, addr)
+    }
+
+    /// Takes a port for the address that `wants` says, an ephemeral one for port
+    /// 0. The search for that can take long, so the socket is not locked
+    /// meanwhile. If another thread changes it, that thread was first and `wants`
+    /// is asked again.
+    fn with_port(
+        &self,
+        wants: impl Fn(&State) -> Result<Option<SocketAddr>, Errno>,
+    ) -> Result<IrqSpinLockGuard<'_, State>, Errno> {
+        let tables = &self.net.inet;
+        loop {
+            let state = self.state.lock();
+            let Some(addr) = wants(&state)? else {
+                return Ok(state);
+            };
+            let hold = self.hold(&state, addr.ip());
+            let (own, remote) = (state.options.port_range, state.remote);
+            let is_named = addr.port() != 0;
+            let locked = is_named.then_some(state);
+            let holder = Holder {
+                hold,
+                remote,
+                socket: self.me.clone(),
+            };
+            let range = &tables.range;
+            let port = (tables.udp).bind(addr.port(), holder, own, range, Taker::Datagram);
+            let mut state = locked.unwrap_or_else(|| self.state.lock());
+            if is_named || wants(&state) == Ok(Some(addr)) && self.hold(&state, addr.ip()) == hold {
+                state.local = Some(SocketAddr::new(addr.ip(), port?));
+                return Ok(state);
+            }
+            drop(state);
+            if let Ok(port) = port {
+                (tables.udp).remove(SocketAddr::new(addr.ip(), port), self, Held::Own);
+            }
         }
     }
 
-    /// Takes a port for `addr`, an ephemeral one for port 0.
-    fn take_port(&self, state: &mut State, addr: SocketAddr) -> Result<(), Errno> {
-        let tables = &self.net.inet;
-        let entry = self.entry(state, addr);
-        let port = tables.udp.bind(entry, &tables.range, Taker::Datagram)?;
-        state.local = Some(SocketAddr::new(addr.ip(), port));
-        Ok(())
+    /// Locks the socket once it has a port, which the system picks if a program
+    /// did not. As on Linux that comes before all else that can fail.
+    fn autobound(&self) -> Result<IrqSpinLockGuard<'_, State>, Errno> {
+        self.with_port(|state| match state.local {
+            Some(local) if local.port() != 0 => Ok(None),
+            local => {
+                may_autobind()?;
+                let any = SocketAddr::new(self.family.any(), 0);
+                Ok(Some(local.unwrap_or(any)))
+            }
+        })
+        .map_err(|error| match error {
+            Errno::EADDRINUSE => Errno::EAGAIN,
+            error => error,
+        })
     }
 
     pub fn bind(&self, addr: SocketAddr) -> Result<(), Errno> {
-        let mut state = self.state.lock();
-        if state.local.is_some() {
-            return Err(Errno::EINVAL);
+        let may = |state: &State| match state.local {
+            None => Ok(Some(addr)),
+            Some(_) => Err(Errno::EINVAL),
+        };
+        {
+            let mut state = self.state.lock();
+            if state.options.no_port && addr.port() == 0 {
+                may(&state)?;
+                state.local = Some(addr);
+                return Ok(());
+            }
         }
-        if state.options.no_port && addr.port() == 0 {
-            state.local = Some(addr);
-            return Ok(());
-        }
-        self.take_port(&mut state, addr)
+        self.with_port(may).map(drop)
     }
 
     /// `connect`: `None` dissolves the association, as `AF_UNSPEC` does.
     pub fn connect(&self, remote: Option<SocketAddr>) -> Result<(), Errno> {
-        let mut state = self.state.lock();
-        state.local_path = None;
         let Some(remote) = remote else {
+            let mut state = self.state.lock();
+            state.local_path = None;
             state.remote = None;
             if let Some(local) = state.local {
                 let ports = &self.net.inet.udp;
-                let _ = ports.update(local.port(), self, |entry| entry.remote = None);
+                let _ = ports.update(local.port(), self, |held| held.remote = None);
             }
             return Ok(());
         };
-        if state.local.is_none_or(|addr| addr.port() == 0) {
-            may_autobind()?;
-        }
+        let mut state = self.autobound()?;
+        state.local_path = None;
         let remote = destination(remote);
-        let bound = state.local.unwrap_or(SocketAddr::new(self.family.any(), 0));
-        let flow = state.options.flow(ip::UDP, bound, remote);
-        let source = state.options.path(&self.net, flow)?.source()?;
-        if state.local.is_none_or(|addr| addr.port() == 0) {
-            let any = state.local.unwrap_or(SocketAddr::new(self.family.any(), 0));
-            self.take_port(&mut state, any)?;
-        }
         let local = state.local.expect("bound");
+        let flow = state.options.flow(ip::UDP, local, remote);
+        let source = state.options.path(&self.net, flow)?.source()?;
         if local.ip().is_unspecified() || local.is_ipv4() != remote.is_ipv4() {
             // The address the connection sends from, as `getsockname`
             // then reports it; the port table keeps the bound one.
@@ -393,7 +423,7 @@ impl UdpSocket {
         state.remote = Some(remote);
         state.errors.pending = None;
         let ports = &self.net.inet.udp;
-        ports.update(local.port(), self, |entry| entry.remote = Some(remote))
+        ports.update(local.port(), self, |held| held.remote = Some(remote))
     }
 
     /// `SO_BINDTODEVICE`
@@ -405,7 +435,7 @@ impl UdpSocket {
             return Ok(());
         };
         let ports = &self.net.inet.udp;
-        ports.update(local.port(), self, |entry| entry.device = device)
+        ports.update(local.port(), self, |held| held.hold.device = device)
     }
 
     /// `UDP_SEGMENT`
@@ -465,10 +495,7 @@ impl UdpSocket {
         more: bool,
     ) -> Result<usize, Errno> {
         let length = data.len();
-        let mut state = self.state.lock();
-        if state.local.is_none_or(|addr| addr.port() == 0) {
-            may_autobind()?;
-        }
+        let mut state = self.autobound()?;
         if let Some(error) = state.errors.pending.take() {
             return Err(error);
         }
@@ -507,7 +534,8 @@ impl UdpSocket {
                 return Err(Errno::EINVAL);
             }
             let options = asked.over(state.options);
-            let mut bound = state.local.unwrap_or(SocketAddr::new(self.family.any(), 0));
+            let local = state.local.expect("bound");
+            let mut bound = local;
             if let Some(source) = asked.source.filter(|ip| !ip.is_unspecified()) {
                 bound.set_ip(source);
             }
@@ -520,11 +548,6 @@ impl UdpSocket {
                 return Err(Errno::EACCES);
             }
             let source = path.source()?;
-            if state.local.is_none_or(|addr| addr.port() == 0) {
-                let any = state.local.unwrap_or(SocketAddr::new(self.family.any(), 0));
-                self.take_port(&mut state, any)?;
-            }
-            let local = state.local.expect("bound");
             let src = match bound.ip() {
                 _ if dst.ip().is_multicast() => flow.src.unwrap_or(source),
                 ip if ip.is_multicast() => source,
@@ -892,8 +915,8 @@ impl UdpSocket {
         // bind and receive look at the copy in the port table.
         let current = (state.options.reuseaddr, state.options.reuseport);
         if let Some(local) = state.local.filter(|_| current != reuse) {
-            let _ = self.net.inet.udp.update(local.port(), self, |entry| {
-                (entry.reuseaddr, entry.reuseport) = current;
+            let _ = self.net.inet.udp.update(local.port(), self, |held| {
+                (held.hold.reuseaddr, held.hold.reuseport) = current;
             });
         }
         if !id && state.options.stamps.id() {
@@ -927,7 +950,8 @@ impl UdpSocket {
         self.net.inet.groups.close(&self.net, self.inode.ino);
         let state = self.state.lock();
         if let Some(local) = state.local {
-            self.net.inet.udp.remove(local.port(), self);
+            let ports = &self.net.inet.udp;
+            ports.remove(local, self, Held::Own);
         }
     }
 

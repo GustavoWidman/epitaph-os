@@ -86,7 +86,7 @@ pub struct Closed {
     waiting: Waiting,
     family: Family,
     /// What it holds of its port.
-    port: Option<ports::Closed>,
+    port: Option<ports::Rights>,
     device: u32,
     mark: u32,
     priority: u32,
@@ -103,7 +103,7 @@ impl Closed {
         waiting: Waiting,
         family: Family,
         options: &crate::inet::Common,
-        port: Option<ports::Closed>,
+        port: Option<ports::Rights>,
         ttl: u8,
     ) -> Closed {
         Closed {
@@ -573,7 +573,7 @@ impl Connections {
     pub fn replaced(&self, ports: &Ports<TcpSocket>, key: Key, closed: Closed) {
         self.closed.remove();
         if let Some(rights) = closed.port {
-            ports.let_go(key.0.port(), key.0.ip(), rights);
+            ports.let_go(key.0, rights);
         }
     }
 
