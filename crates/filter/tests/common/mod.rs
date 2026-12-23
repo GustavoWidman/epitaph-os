@@ -86,6 +86,8 @@ pub struct Machine {
     pub is_abroad: Cell<bool>,
     /// How many steps who loads rules may take before it has to end.
     pub steps: Cell<usize>,
+    /// How many bytes there are for something in one go.
+    pub room: Cell<usize>,
 }
 
 pub const ROUTER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
@@ -106,6 +108,7 @@ impl Machine {
             first_id: Cell::default(),
             is_abroad: Cell::default(),
             steps: Cell::new(usize::MAX),
+            room: Cell::new(usize::MAX),
         }
     }
 
@@ -150,6 +153,13 @@ impl Host for Machine {
         let left = self.steps.get().checked_sub(1).ok_or(abi::Errno::EINTR)?;
         self.steps.set(left);
         Ok(())
+    }
+
+    fn room(&self, bytes: usize) -> Result<(), abi::Errno> {
+        match bytes <= self.room.get() {
+            true => Ok(()),
+            false => Err(abi::Errno::ENOMEM),
+        }
     }
 
     fn recent(&self) -> Option<&filter::recent::Lists> {
@@ -307,7 +317,7 @@ impl World {
         if let Some(ruleset) = outcome.ruleset {
             self.ruleset = ruleset;
         }
-        (old, outcome.leaving, outcome.acks)
+        (old, outcome.leaving, outcome.acks.into_iter().collect())
     }
 
     /// Runs a batch that has to work.

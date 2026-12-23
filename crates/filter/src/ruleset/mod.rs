@@ -7,10 +7,15 @@
 //! nothing in the batch failed. Things name each other by their places in
 //! the table, so that a copy of one of them needs no change in the others.
 
-use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, LinkedList},
+    sync::Arc,
+    vec::Vec,
+};
 use core::sync::atomic::AtomicUsize;
 
 use abi::Errno;
+use net::pieces::Pieces;
 
 use crate::{
     context::Hook,
@@ -84,10 +89,14 @@ impl Handle for Object {
     }
 }
 
+/// How many places a piece of [`Places`] has.
+const PIECE: usize = 32;
+
 /// Things by their places, which stay the same while they are there.
 #[derive(Clone)]
 pub struct Places<T> {
-    things: Vec<Option<Arc<T>>>,
+    /// [`PIECE`] places each, which copies share.
+    things: Vec<Arc<[Option<Arc<T>>]>>,
     /// The place of each by its handle.
     order: BTreeMap<u64, u32>,
 }
@@ -101,31 +110,51 @@ impl<T> Default for Places<T> {
     }
 }
 
-impl<T: Handle> Places<T> {
+impl<T> Places<T> {
     #[inline]
     pub fn get(&self, place: u32) -> Option<&Arc<T>> {
-        self.things.get(place as usize)?.as_ref()
+        let piece = self.things.get(place as usize / PIECE)?;
+        piece.get(place as usize % PIECE)?.as_ref()
+    }
+
+    fn thing_mut(&mut self, place: u32) -> Option<&mut Option<Arc<T>>> {
+        let piece = self.things.get_mut(place as usize / PIECE)?;
+        Arc::make_mut(piece).get_mut(place as usize % PIECE)
+    }
+}
+
+impl<T: Handle> Places<T> {
+    fn len(&self) -> usize {
+        self.order.len()
     }
 
     fn add(&mut self, value: Arc<T>) -> u32 {
-        let free = self.things.iter().position(Option::is_none);
-        let place = free.unwrap_or_else(|| {
-            self.things.push(None);
-            self.things.len() - 1
-        });
-        self.order.insert(value.handle(), place as u32);
-        self.things[place] = Some(value);
-        place as u32
+        let mut things = self.things.iter().flat_map(|piece| piece.iter());
+        let place = match things.position(Option::is_none) {
+            Some(free) => free as u32,
+            None => {
+                let new = [const { None }; PIECE];
+                self.things.push(Arc::new(new));
+                ((self.things.len() - 1) * PIECE) as u32
+            }
+        };
+        self.order.insert(value.handle(), place);
+        *self.thing_mut(place).expect("a free place") = Some(value);
+        place
     }
 
     fn remove(&mut self, place: u32) -> Option<Arc<T>> {
-        let thing = self.things.get_mut(place as usize)?.take()?;
+        let thing = self.thing_mut(place)?.take()?;
         self.order.remove(&thing.handle());
         Some(thing)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (u32, &Arc<T>)> {
-        let all = self.things.iter().enumerate();
+        let all = self
+            .things
+            .iter()
+            .flat_map(|piece| piece.iter())
+            .enumerate();
         all.filter_map(|(place, value)| Some((place as u32, value.as_ref()?)))
     }
 
@@ -137,7 +166,7 @@ impl<T: Handle> Places<T> {
     }
 
     /// All of them in that order, for who changes them meanwhile.
-    fn in_order(&self) -> Vec<(u32, Arc<T>)> {
+    fn in_order(&self) -> LinkedList<(u32, Arc<T>)> {
         let all = self.since(0);
         all.map(|(place, thing)| (place, thing.clone())).collect()
     }
@@ -146,7 +175,7 @@ impl<T: Handle> Places<T> {
 impl<T: Clone> Places<T> {
     /// The thing to change, a copy of it if others have it as well.
     fn get_mut(&mut self, place: u32) -> Option<&mut T> {
-        let thing = self.things.get_mut(place as usize)?.as_mut()?;
+        let thing = self.thing_mut(place)?.as_mut()?;
         Some(Arc::make_mut(thing))
     }
 }
@@ -201,14 +230,14 @@ pub struct Chain {
     pub name: Name,
     pub handle: u64,
     pub base: Option<Base>,
-    pub rules: Arc<Vec<Arc<Rule>>>,
+    pub rules: Pieces<Arc<Rule>>,
     pub userdata: Blob,
     /// It is part of the rule that jumps to it.
     bound: bool,
     /// The jumps to it.
     jumps: u32,
     /// The rules as packets run through them.
-    pub code: Arc<[Op]>,
+    pub code: Arc<Vec<Op>>,
     stale: bool,
 }
 
@@ -252,6 +281,11 @@ pub struct Table {
 }
 
 impl Table {
+    /// How many things in it have a name.
+    fn names(&self) -> usize {
+        self.chains.len() + self.sets.len() + self.objects.len()
+    }
+
     #[inline]
     pub fn chain(&self, place: u32) -> Option<&Arc<Chain>> {
         self.chains.get(place)
@@ -270,15 +304,15 @@ impl Table {
         self.object_names.get(&(kind, name.into())).copied()
     }
 
-    pub fn chains(&self) -> Vec<(u32, Arc<Chain>)> {
+    pub fn chains(&self) -> LinkedList<(u32, Arc<Chain>)> {
         self.chains.in_order()
     }
 
-    pub fn sets(&self) -> Vec<(u32, Arc<Set>)> {
+    pub fn sets(&self) -> LinkedList<(u32, Arc<Set>)> {
         self.sets.in_order()
     }
 
-    pub fn objects(&self) -> Vec<(u32, Arc<Object>)> {
+    pub fn objects(&self) -> LinkedList<(u32, Arc<Object>)> {
         self.objects.in_order()
     }
 
@@ -351,10 +385,10 @@ impl Ruleset {
 
     /// The tables in the order they were made in, of one family or of all
     /// for zero.
-    pub fn tables(&self, family: u8) -> Vec<(u32, Arc<Table>)> {
-        let mut all = self.tables.in_order();
-        all.retain(|(_, table)| family == 0 || table.family == family);
-        all
+    pub fn tables(&self, family: u8) -> LinkedList<(u32, Arc<Table>)> {
+        let all = self.tables.in_order().into_iter();
+        all.filter(|(_, table)| family == 0 || table.family == family)
+            .collect()
     }
 
     pub fn is_empty(&self) -> bool {

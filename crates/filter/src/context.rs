@@ -248,6 +248,12 @@ pub trait Host {
     fn breathe(&self) -> Result<(), abi::Errno> {
         Ok(())
     }
+    /// Whether there is memory for something that takes `bytes` of it in one
+    /// go, many small pieces or a large one, and may not fail on the way. An
+    /// error if a program may not have so much.
+    fn room(&self, _bytes: usize) -> Result<(), abi::Errno> {
+        Ok(())
+    }
     /// Writes a line of the kernel's log.
     fn log(&self, level: u8, line: &[u8]);
     /// A complete IPv4 datagram at the bridge tracking step, if this

@@ -2,7 +2,7 @@
 //! none of them.
 
 use alloc::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, LinkedList},
     format,
     sync::Arc,
     vec::Vec,
@@ -13,6 +13,7 @@ use abi::Errno;
 use net::{
     hash::Secret,
     netlink::{flags as nlm, messages, Header, Message, Writer},
+    pieces::Pieces,
 };
 
 use super::{
@@ -24,12 +25,23 @@ use super::{
 use crate::{
     context::{family, Hook, Host},
     data::{Chains, Value, MOST_DATA},
-    expr::{self, Build, Counter, Expression, Kind, Place, Use},
+    expr::{self, Build, Counter, Expression, Kind, Op, Place, Use},
     hooks::Hooks,
     ipset::Allowance,
-    set::{flag, Element, Elements, Fixed, Leaving, Set, Shape, View},
+    set::{flag, Element, Elements, Expiry, Fixed, Leaving, Set, Shape, View},
     wire::{blame, Asker, Attrs, Generic, Refused, Result},
 };
+
+/// About how many bytes it takes to copy the name of something in a table, to
+/// have a chain in a hook of each family, to change an element of a live set,
+/// and to have a step of a rule, with a list of them that grows.
+const NAMED: usize = 128;
+const HOOKED: usize = 512;
+const CHANGED: usize = 128;
+const COMPILED: usize = 2 * size_of::<Op>();
+/// What it takes for a rule to tell of new ones next to it, or for a message to
+/// be in the list.
+const TOLD: usize = 64;
 
 /// `NFNL_MSG_BATCH_*`
 const BEGIN: u16 = 16;
@@ -38,6 +50,12 @@ const END: u16 = 17;
 const GENERATION: u16 = 1;
 /// The most chains on the way of a packet, `NFT_JUMP_STACK_SIZE`.
 pub const DEEPEST: usize = 16;
+/// What a change of a live set takes until the batch is whole.
+const STAGED: usize = 2 * size_of::<((u32, u32, Value, bool), Option<Arc<Element>>)>();
+/// How much a batch takes in small pieces before it asks if there is more.
+const ASKED: usize = 32 << 10;
+/// How many rules or elements go at a time.
+const STEP: usize = 32;
 /// The most that the expressions of one rule take in a message.
 const MOST_EXPRESSIONS: usize = 1 << 16;
 
@@ -61,8 +79,8 @@ pub struct Outcome {
     pub ruleset: Option<Ruleset>,
     /// The messages that tell what changed, and whether the one who asked
     /// wants to hear them.
-    pub events: Vec<(Vec<u8>, bool)>,
-    pub acks: Vec<Ack>,
+    pub events: LinkedList<(Vec<u8>, bool)>,
+    pub acks: LinkedList<Ack>,
     /// What to take away once nobody has the old ruleset.
     pub leaving: Leaving,
 }
@@ -148,9 +166,13 @@ struct Made {
 enum Release {
     Clear(u32),
     Chain(u32),
+    /// The rules that a chain had, from a place on.
+    Rules(u32, Pieces<Arc<Rule>>, usize),
     Rule(u32, Arc<Rule>),
     Use(Use),
     Set(u32),
+    /// The elements that a set had, from a place on.
+    Elements(Arc<Set>, crate::set::Place),
     Element(Arc<Element>),
 }
 
@@ -168,9 +190,9 @@ pub struct Batch<'a> {
     coming_cost: usize,
     /// Tables whose rules may lead packets another way.
     touched: BTreeSet<u32>,
-    events: Vec<(Vec<u8>, bool)>,
-    /// The events that tell of what the batch made.
-    made: Vec<Made>,
+    events: LinkedList<(Vec<u8>, bool)>,
+    /// The events that tell of what the batch made, in their order.
+    made: LinkedList<Made>,
     /// Somebody hears of all changes.
     listening: bool,
     echo: bool,
@@ -181,6 +203,10 @@ pub struct Batch<'a> {
     /// For what rules keep outside of the ruleset.
     allowance: Option<Allowance>,
     host: &'a dyn Host,
+    /// What it took since it last asked for memory.
+    taken: usize,
+    /// Why whoever asked for the batch is to have no more of it.
+    ends: Option<Errno>,
     secret: Secret,
 }
 
@@ -241,8 +267,11 @@ fn attempt(
     listening: bool,
     until: Option<(usize, bool)>,
 ) -> Attempt {
-    let mut acks = Vec::new();
+    let mut acks = LinkedList::new();
     let mut batch = Batch::new(ruleset, asker, host, limits, listening);
+    // The first change of a table copies the names in it.
+    let names = ruleset.tables.iter().map(|(_, table)| table.names());
+    let room = host.room(names.sum::<usize>() * NAMED);
     let mut failed = false;
     let mut ended = false;
     let mut last = 0;
@@ -253,7 +282,7 @@ fn attempt(
         if refused.is_none() && message.header.flags & nlm::ACK == 0 {
             return;
         }
-        acks.push(Ack {
+        acks.push_back(Ack {
             at: message.whole.as_ptr() as usize - data.as_ptr() as usize,
             length: message.whole.len(),
             error: refused.map(|refused| refused.errno),
@@ -264,7 +293,7 @@ fn attempt(
     for (index, message) in messages(data).enumerate() {
         let header = message.header;
         if index == 0 {
-            let result = begin(ruleset, &message);
+            let result = begin(ruleset, &message).and(room.map_err(Refused::from));
             let stop = result.is_err();
             add(&message, result, &mut failed);
             if stop {
@@ -279,19 +308,19 @@ fn attempt(
             if !failed && batch.check().is_err() {
                 return Attempt::Senseless(last);
             }
+            let mut result = match failed {
+                true => Ok(()),
+                false => batch.seal(),
+            };
             let fits = failed
+                || result.is_err()
                 || host
                     .ipsets()
                     .is_none_or(|sets| sets.rules(ruleset.cost, batch.ruleset.cost, limits.memory));
-            add(
-                &message,
-                if fits {
-                    Ok(())
-                } else {
-                    Err(Errno::ENOMEM.into())
-                },
-                &mut failed,
-            );
+            if !fits {
+                result = Err(Errno::ENOMEM.into());
+            }
+            add(&message, result, &mut failed);
             break;
         }
         let goes_on = host.breathe().map_err(Refused::from);
@@ -299,7 +328,7 @@ fn attempt(
             _ if goes_on.is_err() => goes_on,
             _ if header.flags & nlm::REQUEST == 0 => Err(Errno::EINVAL.into()),
             kind if kind >> 8 != SUBSYSTEM.into() => Err(Errno::EINVAL.into()),
-            _ => batch.take(&message),
+            _ => batch.take(&message).and_then(|()| batch.may_go_on()),
         };
         last = index;
         match until {
@@ -329,7 +358,7 @@ fn attempt(
     let seq = batch.reply.seq;
     let (ruleset, mut events, leaving) = batch.commit();
     if listening {
-        events.push((super::get::generation(&ruleset, asker, seq), false));
+        events.push_back((super::get::generation(&ruleset, asker, seq), false));
     }
     Attempt::Done(Outcome {
         ruleset: Some(ruleset),
@@ -397,13 +426,12 @@ fn left_in<'a>(
     staged: &'a Staged,
     table: u32,
     place: u32,
-    set: &Set,
+    set: &'a Set,
 ) -> impl Iterator<Item = Arc<Element>> + 'a {
     let is_staged = move |element: &Arc<Element>| {
         staged.contains_key(&(table, place, element.key, element.is_catch_all()))
     };
-    let kept = set.list().into_iter();
-    let kept = kept.filter(move |element| !is_staged(element));
+    let kept = set.all().filter(move |element| !is_staged(element));
     kept.chain(staged_in(staged, table, place).filter_map(|(_, element)| element.clone()))
 }
 
@@ -455,8 +483,8 @@ impl<'a> Batch<'a> {
             changes: BTreeMap::new(),
             coming_cost: 0,
             touched: BTreeSet::new(),
-            events: Vec::new(),
-            made: Vec::new(),
+            events: LinkedList::new(),
+            made: LinkedList::new(),
             listening,
             echo: false,
             flags: 0,
@@ -467,6 +495,8 @@ impl<'a> Batch<'a> {
             limits,
             allowance,
             host,
+            taken: 0,
+            ends: None,
             secret,
         }
     }
@@ -526,7 +556,24 @@ impl<'a> Batch<'a> {
             return Err(Errno::ENOMEM.into());
         }
         self.ruleset.cost += cost;
-        Ok(())
+        self.takes(cost);
+        self.may_go_on()
+    }
+
+    /// Counts `bytes` of memory in small pieces. The batch ends if there is
+    /// too little for more of them.
+    fn takes(&mut self, bytes: usize) {
+        self.taken += bytes;
+        if self.taken >= ASKED {
+            self.taken = 0;
+            if let Err(errno) = self.host.room(2 * ASKED) {
+                self.ends = Some(errno);
+            }
+        }
+    }
+
+    fn may_go_on(&self) -> Result<()> {
+        self.ends.map_or(Ok(()), |errno| Err(errno.into()))
     }
 
     fn free(&mut self, cost: usize) {
@@ -535,7 +582,8 @@ impl<'a> Batch<'a> {
 
     /// Keeps a message that tells of a change, if anybody hears it.
     fn tell(&mut self, kind: u8, flags: u16, write: impl FnOnce(&Ruleset, &mut Writer, Header)) {
-        if !self.listening && !self.echo {
+        let is_heard = self.listening || self.echo;
+        if !is_heard || self.ends == Some(Errno::ENOMEM) {
             return;
         }
         let header = Header {
@@ -544,7 +592,9 @@ impl<'a> Batch<'a> {
         };
         let mut writer = Writer::new(usize::MAX);
         write(&self.ruleset, &mut writer, header);
-        self.events.push((writer.into_bytes(), self.echo));
+        let message = writer.into_bytes();
+        self.takes(message.len() + TOLD);
+        self.events.push_back((message, self.echo));
     }
 
     /// Tells of something that a message made, changed or takes away.
@@ -561,7 +611,7 @@ impl<'a> Batch<'a> {
         );
         let handle = what.handle(&self.ruleset);
         if let (Some(header), Some(handle), true) = (written, handle, is_new) {
-            self.made.push(Made {
+            self.made.push_back(Made {
                 event,
                 header,
                 what,
@@ -574,7 +624,9 @@ impl<'a> Batch<'a> {
     /// leaves it.
     fn retell(&mut self) {
         let mut before: BTreeMap<(u32, u32), BTreeMap<u64, u64>> = BTreeMap::new();
+        let mut events = self.events.iter_mut().enumerate();
         for made in core::mem::take(&mut self.made) {
+            let event = events.find(|(event, _)| *event == made.event);
             if made.what.handle(&self.ruleset) != Some(made.handle) {
                 continue;
             }
@@ -584,8 +636,11 @@ impl<'a> Batch<'a> {
                     let table = self.ruleset.tables.get(*of);
                     let chain = table.and_then(|table| table.chain(*place));
                     let between = before.entry((*of, *place)).or_insert_with(|| {
-                        let threes = chain.iter().flat_map(|chain| chain.rules.windows(3));
-                        threes.map(|of| (of[1].handle, of[0].handle)).collect()
+                        let handles = chain.iter().flat_map(|chain| chain.rules.iter());
+                        let handles = handles.map(|rule| rule.handle);
+                        let (next, last) = (handles.clone().skip(1), handles.clone().skip(2));
+                        let threes = handles.zip(next).zip(last);
+                        threes.map(|((before, rule), _)| (rule, before)).collect()
                     });
                     between.get(&made.handle).copied()
                 }
@@ -595,8 +650,8 @@ impl<'a> Batch<'a> {
             let whole = made
                 .what
                 .write(&self.ruleset, &mut writer, made.header, after);
-            if whole.is_some() {
-                self.events[made.event].0 = writer.into_bytes();
+            if let (Some(()), Some((_, event))) = (whole, event) {
+                event.0 = writer.into_bytes();
             }
         }
     }
@@ -874,11 +929,11 @@ impl<'a> Batch<'a> {
             name: name.clone(),
             handle,
             base,
-            rules: Arc::default(),
+            rules: Pieces::new(),
             userdata: userdata(attrs, USERDATA)?,
             bound,
             jumps: 0,
-            code: Arc::new([]),
+            code: Arc::default(),
             stale: false,
         };
         let place = target.chains.add(Arc::new(chain));
@@ -1051,8 +1106,7 @@ impl<'a> Batch<'a> {
         let of_chain = self.table_mut(table).chains.get_mut(chain);
         let of_chain = of_chain.ok_or(Errno::ENOENT)?;
         of_chain.stale = true;
-        let rules = Arc::make_mut(&mut of_chain.rules);
-        rules.insert(at, rule.clone());
+        of_chain.rules.insert(at, rule.clone());
         self.touched.insert(table);
         let flags = flags & (nlm::APPEND | nlm::REPLACE) | nlm::CREATE;
         self.tell_of(
@@ -1143,8 +1197,11 @@ impl<'a> Batch<'a> {
     /// A batch may delete bound chains before their depth has been checked.
     /// Visit their rules before removing the chains themselves.
     fn release(&mut self, table: u32, first: Release) {
-        let mut work = alloc::vec![first];
-        while let Some(next) = work.pop() {
+        let mut work = LinkedList::from([first]);
+        while let Some(next) = work.pop_back() {
+            if self.ends.is_none() {
+                self.ends = self.host.breathe().err();
+            }
             match next {
                 Release::Clear(place) => {
                     let Some(chain) = self.table_mut(table).chains.get_mut(place) else {
@@ -1152,13 +1209,23 @@ impl<'a> Batch<'a> {
                     };
                     let rules = core::mem::take(&mut chain.rules);
                     chain.stale = true;
-                    work.extend(
-                        rules
-                            .iter()
-                            .rev()
-                            .map(|rule| Release::Rule(place, rule.clone())),
-                    );
+                    work.push_back(Release::Rules(place, rules, 0));
                     self.touched.insert(table);
+                }
+                Release::Rules(place, rules, at) => {
+                    let some: Vec<_> = rules.from(at).take(STEP).cloned().collect();
+                    if some.len() == STEP {
+                        work.push_back(Release::Rules(place, rules, at + STEP));
+                    }
+                    let some = some.into_iter().rev();
+                    work.extend(some.map(|rule| Release::Rule(place, rule)));
+                }
+                Release::Elements(set, mut place) => {
+                    let some = set.some(&mut place);
+                    if !some.is_empty() {
+                        work.push_back(Release::Elements(set, place));
+                    }
+                    work.extend(some.into_iter().rev().map(Release::Element));
                 }
                 Release::Chain(place) => self.remove_chain(table, place),
                 Release::Rule(place, rule) => {
@@ -1173,7 +1240,7 @@ impl<'a> Batch<'a> {
                         self.count_use(table, Use::Object(object), false);
                     }
                     if let Some(chain) = element.chain() {
-                        work.push(Release::Use(Use::Chain(chain)));
+                        work.push_back(Release::Use(Use::Chain(chain)));
                     }
                 }
                 Release::Use(used) => self.release_use(table, used, &mut work),
@@ -1181,20 +1248,20 @@ impl<'a> Batch<'a> {
         }
     }
 
-    fn release_use(&mut self, table: u32, used: Use, work: &mut Vec<Release>) {
+    fn release_use(&mut self, table: u32, used: Use, work: &mut LinkedList<Release>) {
         self.count_use(table, used, false);
         match used {
             Use::Set(place) => {
                 let set = self.table(table).set(place);
                 if set.is_some_and(|set| set.is(flag::ANONYMOUS) && set.uses == 0) {
-                    work.push(Release::Set(place));
+                    work.push_back(Release::Set(place));
                 }
             }
             Use::Chain(place) => {
                 let chain = self.table(table).chain(place);
                 if chain.is_some_and(|chain| chain.bound && chain.jumps == 0) {
-                    work.push(Release::Chain(place));
-                    work.push(Release::Clear(place));
+                    work.push_back(Release::Chain(place));
+                    work.push_back(Release::Clear(place));
                 }
             }
             Use::Object(_) => {}
@@ -1206,8 +1273,7 @@ impl<'a> Batch<'a> {
             return;
         };
         of_chain.stale = true;
-        let rules = Arc::make_mut(&mut of_chain.rules);
-        let rule = rules.remove(at);
+        let rule = of_chain.rules.remove(at);
         self.release(table, Release::Rule(chain, rule));
         self.touched.insert(table);
     }
@@ -1240,8 +1306,8 @@ impl<'a> Batch<'a> {
             self.release(table, Release::Clear(chain));
             return Ok(());
         };
-        let mut rules = of_chain.rules.iter();
-        match rules.position(|rule| rule.handle == handle) {
+        let found = of_chain.rules.iter().position(|rule| rule.handle == handle);
+        match found {
             Some(at) => {
                 self.remove_rule(table, chain, at);
                 Ok(())
@@ -1360,7 +1426,7 @@ impl<'a> Batch<'a> {
         Ok(())
     }
 
-    fn remove_set(&mut self, table: u32, place: u32, work: &mut Vec<Release>) {
+    fn remove_set(&mut self, table: u32, place: u32, work: &mut LinkedList<Release>) {
         self.tell_of(Told::Set(table, place), kind::DEL_SET, 0);
         let target = self.table_mut(table);
         let Some(set) = target.sets.remove(place) else {
@@ -1369,12 +1435,10 @@ impl<'a> Batch<'a> {
         target.set_names.remove(&set.name);
         self.free(1024);
         if let Elements::Fixed(_) = &set.elements {
-            work.extend(set.list().into_iter().rev().map(Release::Element));
+            work.push_back(Release::Elements(set, Default::default()));
         }
-        let staged: Vec<_> = staged_in(&self.staged, table, place)
-            .map(|(key, _)| *key)
-            .collect();
-        for key in staged {
+        let first = |staged: &Staged| staged_in(staged, table, place).next().map(|(&key, _)| key);
+        while let Some(key) = first(&self.staged) {
             if let Some(Some(old)) = self.staged.remove(&key) {
                 self.coming_cost -= old.cost();
             }
@@ -1393,6 +1457,8 @@ impl<'a> Batch<'a> {
         element: Option<Arc<Element>>,
         replaces: bool,
     ) {
+        let cost = element.as_ref().map_or(0, |element| element.cost());
+        self.takes(STAGED + cost);
         let (count, displaced) = self.changes.entry((key.0, key.1)).or_default();
         if let Some(element) = &element {
             *count += 1;
@@ -1430,14 +1496,17 @@ impl<'a> Batch<'a> {
         }
         let list = attrs.nested(LIST).ok_or(Errno::EINVAL)?;
         if set.is(flag::TIMEOUT) && set.is(flag::INTERVAL) {
-            let now = self.now();
-            let set = self
-                .table_mut(table)
-                .sets
-                .get_mut(place)
-                .ok_or(Errno::ENOENT)?;
-            if let Elements::Fixed(fixed) = &mut set.elements {
-                let expired = Arc::make_mut(fixed).expire(now);
+            let (now, mut so_far) = (self.now(), Expiry::default());
+            loop {
+                self.host.breathe()?;
+                let sets = &mut self.table_mut(table).sets;
+                let set = sets.get_mut(place).ok_or(Errno::ENOENT)?;
+                let Elements::Fixed(fixed) = &mut set.elements else {
+                    break;
+                };
+                let Some(expired) = Arc::make_mut(fixed).expire(now, &mut so_far, STEP) else {
+                    break;
+                };
                 set.stale |= !expired.is_empty();
                 for element in expired {
                     self.release(table, Release::Element(element));
@@ -1513,6 +1582,7 @@ impl<'a> Batch<'a> {
                     flags: set.flags,
                     fields: set.fields.clone(),
                 };
+                self.host.room(fixed.boxes_with(&shape))?;
                 drop(set);
                 let target = self.table_mut(table).sets.get_mut(place);
                 let target = target.ok_or(Errno::ENOENT)?;
@@ -1569,7 +1639,9 @@ impl<'a> Batch<'a> {
         let set = set.clone();
         self.touched.insert(table);
         let Some(list) = attrs.nested(LIST) else {
-            for element in set.list() {
+            for element in set.all() {
+                self.host.breathe()?;
+                self.may_go_on()?;
                 if let Elements::Live(_) = &set.elements {
                     let key = (table, place, element.key, element.is_catch_all());
                     if !self.staged.contains_key(&key) {
@@ -1582,7 +1654,7 @@ impl<'a> Batch<'a> {
                     self.remove_element(table, place, &element)?;
                 }
             }
-            let staged: Vec<Arc<Element>> = staged_in(&self.staged, table, place)
+            let staged: LinkedList<Arc<Element>> = staged_in(&self.staged, table, place)
                 .filter_map(|(_, element)| element.clone())
                 .collect();
             for element in staged {
@@ -1735,10 +1807,10 @@ impl<'a> Batch<'a> {
                     of: place,
                     chains: BTreeMap::new(),
                     sets: BTreeMap::new(),
-                    pending: Vec::new(),
+                    pending: LinkedList::new(),
                 };
                 walk.rules(chain, 1)?;
-                while let Some((place, depth)) = walk.pending.pop() {
+                while let Some((place, depth)) = walk.pending.pop_back() {
                     if let Some(chain) = table.chain(place) {
                         walk.rules(chain, depth)?;
                     }
@@ -1748,12 +1820,11 @@ impl<'a> Batch<'a> {
         Ok(())
     }
 
-    /// Makes the ruleset ready for packets.
-    fn commit(mut self) -> (Ruleset, Vec<(Vec<u8>, bool)>, Leaving) {
+    /// Makes the ruleset that [`Batch::seal`] made ready the next one.
+    fn commit(mut self) -> (Ruleset, LinkedList<(Vec<u8>, bool)>, Leaving) {
         let mut leaving = Leaving::default();
         let staged = core::mem::take(&mut self.staged);
-        let mut sets: Vec<(u32, u32)> = staged.keys().map(|key| (key.0, key.1)).collect();
-        sets.dedup();
+        let sets: BTreeSet<(u32, u32)> = staged.keys().map(|key| (key.0, key.1)).collect();
         for (table, place) in sets {
             let Some(table_of) = self.ruleset.tables.get_mut(table) else {
                 continue;
@@ -1764,44 +1835,64 @@ impl<'a> Batch<'a> {
             let Elements::Live(view) = &mut set.elements else {
                 continue;
             };
-            let changes: Vec<_> = staged_in(&staged, table, place)
-                .map(|(&(_, _, key, catch_all), new)| (Element::like(key, catch_all), new))
-                .collect();
-            let changes = changes.iter().map(|(like, new)| (like, new.as_ref()));
+            let changes = staged_in(&staged, table, place).map(|(key, new)| {
+                let &(_, _, key, catch_all) = key;
+                (Element::like(key, catch_all), new.as_ref())
+            });
             view.change(changes, &mut leaving);
-        }
-        let secret = self.secret;
-        let places: Vec<u32> = self.ruleset.tables.iter().map(|(at, _)| at).collect();
-        for place in places {
-            self.seal(place, secret);
         }
         self.ruleset.hooks = Arc::new(Hooks::build(&self.ruleset));
         self.retell();
         (self.ruleset, self.events, leaving)
     }
 
-    /// Builds what packets run through in a table, where it changed.
-    fn seal(&mut self, place: u32, secret: Secret) {
+    /// Builds what packets run through, before anything changes that others
+    /// see: there may be no room for it.
+    fn seal(&mut self) -> Result<()> {
+        let places: LinkedList<u32> = self.ruleset.tables.iter().map(|(at, _)| at).collect();
+        for place in places {
+            self.seal_table(place)?;
+        }
+        // What `commit` makes.
+        let mut bytes = self.staged.len() * CHANGED;
+        for (_, table) in self.ruleset.tables.iter() {
+            bytes += table.chains.len() * HOOKED;
+            if !self.made.is_empty() {
+                let rules = table.chains.iter().map(|(_, chain)| chain.rules.len());
+                bytes += rules.sum::<usize>() * TOLD;
+            }
+        }
+        Ok(self.host.room(bytes)?)
+    }
+
+    /// [`Batch::seal`] for a table, where that changed.
+    fn seal_table(&mut self, place: u32) -> Result<()> {
+        let secret = self.secret;
         let table = self.table(place);
         let sets = table.sets.iter().filter(|(_, set)| set.stale);
-        let sets: Vec<u32> = sets.map(|(at, _)| at).collect();
+        let sets: LinkedList<u32> = sets.map(|(at, _)| at).collect();
         let chains = table.chains.iter().filter(|(_, chain)| chain.stale);
-        let chains: Vec<u32> = chains.map(|(at, _)| at).collect();
+        let chains: LinkedList<u32> = chains.map(|(at, _)| at).collect();
         if sets.is_empty() && chains.is_empty() {
-            return;
+            return Ok(());
         }
+        let host = self.host;
         let table = self.table_mut(place);
         for set in sets {
             if let Some(set) = table.sets.get_mut(set) {
-                set.seal(secret);
+                host.room(set.seals_with())?;
+                set.seal(secret)?;
             }
         }
         for chain in chains {
             if let Some(chain) = table.chains.get_mut(chain) {
-                chain.code = crate::hooks::compile(&chain.rules).into();
+                let steps = chain.rules.iter().map(|rule| 1 + rule.expressions.len());
+                host.room(steps.sum::<usize>() * COMPILED)?;
+                chain.code = Arc::new(crate::hooks::compile(&chain.rules)?);
                 chain.stale = false;
             }
         }
+        Ok(())
     }
 }
 
@@ -2044,12 +2135,12 @@ struct Walk<'a> {
     /// is nothing new to see.
     chains: BTreeMap<u32, usize>,
     sets: BTreeMap<u32, usize>,
-    pending: Vec<(u32, usize)>,
+    pending: LinkedList<(u32, usize)>,
 }
 
 impl Walk<'_> {
     fn rules(&mut self, chain: &Chain, depth: usize) -> Result<()> {
-        for rule in &*chain.rules {
+        for rule in chain.rules.iter() {
             for expression in &rule.expressions {
                 expression.check(&self.place)?;
             }
@@ -2072,7 +2163,7 @@ impl Walk<'_> {
             return Ok(());
         }
         self.chains.insert(place, depth);
-        self.pending.push((place, depth + 1));
+        self.pending.push_back((place, depth + 1));
         Ok(())
     }
 
@@ -2117,7 +2208,7 @@ impl Ruleset {
         port: u32,
         host: &dyn Host,
         listening: bool,
-    ) -> (Ruleset, Vec<(Vec<u8>, bool)>) {
+    ) -> (Ruleset, LinkedList<(Vec<u8>, bool)>) {
         let asker = Asker {
             port,
             pid: 0,
@@ -2140,7 +2231,8 @@ impl Ruleset {
         if let Some(sets) = host.ipsets() {
             sets.rules(self.cost, batch.ruleset.cost, limits.memory);
         }
-        // No set loses elements that keeps others.
+        // No set loses elements that keeps others, and what packets run
+        // through in the tables that stay is what it was.
         let (ruleset, events, _) = batch.commit();
         (ruleset, events)
     }

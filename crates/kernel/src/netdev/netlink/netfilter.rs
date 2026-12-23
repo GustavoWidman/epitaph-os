@@ -3,12 +3,12 @@
 //! the `filter` crate's; here they find the namespace they are about, and
 //! what changed is published and told.
 
-use alloc::vec::Vec;
+use alloc::{collections::LinkedList, vec::Vec};
 
 use abi::Errno;
 use filter::{
     compat, conntrack, ipset,
-    ruleset::{self, run_batch, Ruleset},
+    ruleset::{self, run_batch, Ack, Ruleset},
     wire,
 };
 use net::netlink::{messages, Header, Message, Writer};
@@ -19,6 +19,7 @@ use super::{
     NetlinkSocket, Protocol, Queued, Rights,
 };
 use crate::{
+    cgroup::memory::{self, Holds},
     inet::netfilter::{limits, tell, Machine},
     namespace::Net,
     process::current,
@@ -78,24 +79,15 @@ impl NetlinkSocket {
         tell(&self.net);
     }
 
+    /// Runs a batch, and once more if there was no memory for it, which it may
+    /// wait for only without the lock of the rules.
     fn batch(&self, port: u32, data: &[u8]) {
-        let net = &*self.net;
-        let filter = &net.netfilter;
-        let listening = groups(net) & group_bit(ruleset::GROUP) != 0;
-        let acks = {
-            let _writer = filter.writer();
-            let config = net.config();
-            let machine = Machine::of(net, &config);
-            let old = filter.ruleset();
-            let outcome = run_batch(&old, data, &asker(port), &machine, limits(net), listening);
-            if let Some(ruleset) = outcome.ruleset {
-                filter.publish(net, old, ruleset);
-                outcome.leaving.leave();
-            }
-            announce(net, outcome.events, port);
-            outcome.acks
-        };
-        for ack in acks {
+        let first = self.try_batch(port, data, true);
+        let acks = first.or_else(|| {
+            memory::wait_for_some(Holds::Nothing);
+            self.try_batch(port, data, false)
+        });
+        for ack in acks.into_iter().flatten() {
             let Some(message) = messages(&data[ack.at..ack.at + ack.length]).next() else {
                 continue;
             };
@@ -110,9 +102,32 @@ impl NetlinkSocket {
             self.acknowledge(port, &message, result);
         }
     }
+
+    /// What answers the messages of a batch. Nothing if it found no memory,
+    /// has changed nothing and `may_wait` for some.
+    fn try_batch(&self, port: u32, data: &[u8], may_wait: bool) -> Option<LinkedList<Ack>> {
+        let net = &*self.net;
+        let filter = &net.netfilter;
+        let listening = groups(net) & group_bit(ruleset::GROUP) != 0;
+        let _writer = filter.writer();
+        let config = net.config();
+        let machine = Machine::of(net, &config);
+        let old = filter.ruleset();
+        let outcome = run_batch(&old, data, &asker(port), &machine, limits(net), listening);
+        match outcome.ruleset {
+            Some(ruleset) => {
+                filter.publish(net, old, ruleset);
+                outcome.leaving.leave();
+            }
+            None if may_wait && machine.is_short() => return None,
+            None => {}
+        }
+        announce(net, outcome.events, port);
+        Some(outcome.acks)
+    }
 }
 
-fn announce(net: &Net, events: Vec<(Vec<u8>, bool)>, port: u32) {
+fn announce(net: &Net, events: LinkedList<(Vec<u8>, bool)>, port: u32) {
     if events.is_empty() {
         return;
     }

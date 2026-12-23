@@ -222,3 +222,52 @@ fn packets_add_no_more_than_fits() {
     });
     assert_eq!(passed.count(), 5);
 }
+
+#[test]
+fn a_batch_without_room_changes_nothing() {
+    type Kind<'a> = (u32, &'a [u32], &'a dyn Fn(u32) -> Element);
+    let element = |n: u32| (n.to_be_bytes().to_vec(), None);
+    let boxed = |n: u32| of_box(&[2 * n, 0], &[2 * n, 9]);
+    let kinds: [Kind; 3] = [
+        (0, &[4], &element),
+        (flag::EVAL, &[4], &element),
+        (flag::INTERVAL | flag::CONCAT, &[4, 4], &boxed),
+    ];
+    for (flags, fields, element) in kinds {
+        let mut world = with_set(flags, fields, 4000);
+        let some: Vec<Element> = (0..1000).map(element).collect();
+        let more: Vec<Element> = (1000..2000).map(element).collect();
+        assert_eq!(changed(&mut world, NEW_ELEMENTS, &some), None);
+        // Some come, one comes, and all go, which somebody hears of.
+        let mut flush = Batch::new(IPV4);
+        flush.message(DELETE_ELEMENTS, 0, |out| {
+            out.string(1, b"t");
+            out.string(2, b"s");
+        });
+        let flush = flush.end();
+        let mut batches = [(&more[..], 2000), (&[element(2000)][..], 2001)]
+            .map(|(some, count)| {
+                let mut batch = Batch::new(IPV4);
+                change(&mut batch, NEW_ELEMENTS, some);
+                (batch.end(), count)
+            })
+            .to_vec();
+        batches.push((flush, 0));
+        for (batch, wanted) in batches {
+            let count = |world: &World| world.ruleset.table(0).unwrap().set(0).unwrap().len();
+            let (before, mut room, mut refused) = (count(&world), 0, 0);
+            loop {
+                world.machine.room.set(room);
+                let acks = world.run(&batch);
+                let Some(errno) = acks.iter().find_map(|ack| ack.error) else {
+                    break;
+                };
+                assert_eq!((errno, count(&world)), (Errno::ENOMEM, before));
+                refused += 1;
+                room = 128 << refused;
+            }
+            assert!(refused > 0, "there was room");
+            assert_eq!(count(&world), wanted);
+        }
+    }
+}
