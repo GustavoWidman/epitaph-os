@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 use core::slice;
 
-use super::dir::Place;
+use super::dir::{Place, Root};
 use super::extent::Extent;
 use super::room::Change;
 use super::search::Request;
@@ -37,6 +37,19 @@ const RO_COMPAT_DIR_NLINK: u32 = 0x20;
 /// on. With less, a file that grows by a block at a time ends up in many
 /// pieces, and with more, small files use up the runs that large ones need.
 const GROWTH: u64 = 16;
+
+/// The name that [`Filesystem::move_entry`] gives an inode.
+struct NewEntry<'a, B> {
+    /// Its directory, if that is another than the one the entry is in.
+    dir: Option<&'a mut Inode>,
+    /// What [`Filesystem::dir_root`] returned for its directory.
+    root: Option<Root<B>>,
+    name: &'a [u8],
+    /// The entry that has the name already.
+    taken: Option<Place>,
+    ino: u32,
+    file_type: u8,
+}
 
 impl<S: BlockSource> Filesystem<S> {
     /// An inode to change: in use, links or not.
@@ -437,8 +450,16 @@ impl<S: BlockSource> Filesystem<S> {
             true => None,
             false => Some(self.directory(new_dir)?),
         };
-        let source = self.find_entry(&from, old_name)?.ok_or(Error::NotFound)?;
-        let target = self.find_entry(to.as_ref().unwrap_or(&from), new_name)?;
+        let root = self.dir_root(&from)?;
+        let source = self.find_entry_from(&from, &root, old_name)?;
+        let source = source.ok_or(Error::NotFound)?;
+        // Good for the search and for the new entry: what comes between
+        // changes only leaves.
+        let root = match &to {
+            Some(to) => self.dir_root(to)?,
+            None => root,
+        };
+        let target = self.find_entry_from(to.as_ref().unwrap_or(&from), &root, new_name)?;
         let moved = self.read_inode(source.ino, false)?;
         if target
             .as_ref()
@@ -537,11 +558,17 @@ impl<S: BlockSource> Filesystem<S> {
             _ => whiteout.as_ref(),
         }
         .map(|inode| (inode.ino, self.dirent_type(inode.file_type())));
-        let new = (moved.ino, self.dirent_type(moved.file_type()));
         let lost = loses_link.map(|other| self.lose_link(other, now));
-        let to_dir = to.as_mut();
         let entries = lost.transpose().and_then(|lost| {
-            self.move_entry((&mut from, source, left), (to_dir, target, new_name, new))
+            let new = NewEntry {
+                dir: to.as_mut(),
+                root,
+                name: new_name,
+                taken: target,
+                ino: moved.ino,
+                file_type: self.dirent_type(moved.file_type()),
+            };
+            self.move_entry((&mut from, source, left), new)
                 .map(|()| lost)
         });
         let lost = match entries {
@@ -625,25 +652,26 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// Makes `entry` of `from` name what is `left` there, an inode and its
-    /// type byte, or removes it for `None`, and gives the inode `new` the
-    /// name `new_name` in `to`, or in `from` for `None`, which `target` has
-    /// if it is there already. Both or none, but for `from` and `to`
-    /// themselves, which the caller drops on a failure.
+    /// type byte, or removes it for `None`, and makes `new`. Both or none, but
+    /// for the inodes of the directories, which the caller drops on a failure.
     fn move_entry(
         &self,
         (from, entry, left): (&mut Inode, Place, Option<(u32, u8)>),
-        (to, target, new_name, new): (Option<&mut Inode>, Option<Place>, &[u8], (u32, u8)),
+        new: NewEntry<'_, S::Bytes>,
     ) -> Result<(), Error> {
         let undo = match left {
             Some((ino, kind)) => self.dir_retarget(from, entry, ino, kind)?,
             None => self.dir_remove(from, entry)?,
         };
-        let to = to.unwrap_or(from);
-        let named = match target {
+        let to = new.dir.unwrap_or(from);
+        let named = match new.taken {
             // Whatever the removal above joined, the entry's head is where
             // it was.
-            Some(target) => self.dir_retarget(to, target, new.0, new.1).map(drop),
-            None => self.dir_add(to, new_name, new.0, new.1),
+            Some(entry) => {
+                let undo = self.dir_retarget(to, entry, new.ino, new.file_type);
+                undo.map(drop)
+            }
+            None => self.dir_add_from(to, new.root, new.name, new.ino, new.file_type),
         };
         if named.is_err() {
             self.dir_undo(undo)?;

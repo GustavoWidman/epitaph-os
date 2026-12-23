@@ -117,6 +117,15 @@ enum Added {
     NoRoom(Option<Way>),
 }
 
+/// The first block of a directory's index, good for more than one name as long
+/// as the caller has the directory to itself and no block is added.
+pub(crate) struct Root<B> {
+    block: crate::Bytes<B>,
+    kind: HashKind,
+    levels: usize,
+    count: usize,
+}
+
 /// Where the index of a directory leads for a name.
 struct Way {
     kind: HashKind,
@@ -426,10 +435,23 @@ impl<S: BlockSource> Filesystem<S> {
         ino: u32,
         file_type: u8,
     ) -> Result<(), Error> {
+        let root = self.dir_root(dir)?;
+        self.dir_add_from(dir, root, name, ino, file_type)
+    }
+
+    /// [`Filesystem::dir_add`] with what [`Filesystem::dir_root`] returned.
+    pub(crate) fn dir_add_from(
+        &self,
+        dir: &mut Inode,
+        root: Option<Root<S::Bytes>>,
+        name: &[u8],
+        ino: u32,
+        file_type: u8,
+    ) -> Result<(), Error> {
         if name.is_empty() || name.len() > crate::dir::NAME_MAX {
             return Err(Error::NameTooLong);
         }
-        let way = match self.add_where_room(dir, name, ino, file_type)? {
+        let way = match self.add_where_room(dir, root, name, ino, file_type)? {
             Added::Done => return Ok(()),
             Added::NoRoom(way) => way,
         };
@@ -449,7 +471,8 @@ impl<S: BlockSource> Filesystem<S> {
         ino: u32,
         file_type: u8,
     ) -> Result<(), Error> {
-        match self.add_where_room(dir, name, ino, file_type)? {
+        let root = self.dir_root(dir)?;
+        match self.add_where_room(dir, root, name, ino, file_type)? {
             Added::Done => Ok(()),
             Added::NoRoom(way) => self.add_with_blocks(dir, name, ino, file_type, way),
         }
@@ -459,6 +482,7 @@ impl<S: BlockSource> Filesystem<S> {
     fn add_where_room(
         &self,
         dir: &Inode,
+        root: Option<Root<S::Bytes>>,
         name: &[u8],
         ino: u32,
         file_type: u8,
@@ -466,8 +490,9 @@ impl<S: BlockSource> Filesystem<S> {
         if dir.is_inline() {
             return Ok(Added::NoRoom(None));
         }
-        if self.indexed(dir) {
-            let way = self.htree_path(dir, name)?;
+        if let Some(root) = root {
+            let way = self.htree_path(dir, &root, name)?;
+            drop(root);
             return Ok(
                 match self.add_to_leaf(dir, way.leaf, name, ino, file_type)? {
                     true => Added::Done,
@@ -618,20 +643,18 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// The way through the index of `dir` to the leaf for `name`.
-    fn htree_path(&self, dir: &Inode, name: &[u8]) -> Result<Way, Error> {
-        let root = self.dir_block(dir, 0)?;
-        let (kind, levels, count) = self.dx_root(dir, &root)?;
+    fn htree_path(&self, dir: &Inode, root: &Root<S::Bytes>, name: &[u8]) -> Result<Way, Error> {
+        let (kind, count) = (root.kind, root.count);
         let hash = self.hash(kind, name);
-        let mut path = Vec::with_capacity(levels + 1);
-        let at = dx_search(&root, ROOT_ENTRIES_AT, count, hash);
+        let mut path = Vec::with_capacity(root.levels + 1);
+        let at = dx_search(&root.block, ROOT_ENTRIES_AT, count, hash);
         path.push(Level {
             block: 0,
             at,
             count,
         });
-        let mut child = dx_child(&root, ROOT_ENTRIES_AT, at);
-        drop(root);
-        for _ in 0..levels {
+        let mut child = dx_child(&root.block, ROOT_ENTRIES_AT, at);
+        for _ in 0..root.levels {
             let (node, count) = self.dx_node(dir, child)?;
             let at = dx_search(&node, NODE_ENTRIES_AT, count, hash);
             path.push(Level {
@@ -802,8 +825,34 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(())
     }
 
+    /// The root of `dir`'s index, if it has one.
+    pub(crate) fn dir_root(&self, dir: &Inode) -> Result<Option<Root<S::Bytes>>, Error> {
+        if dir.is_inline() || !self.indexed(dir) {
+            return Ok(None);
+        }
+        let block = self.dir_block(dir, 0)?;
+        let (kind, levels, count) = self.dx_root(dir, &block)?;
+        Ok(Some(Root {
+            block,
+            kind,
+            levels,
+            count,
+        }))
+    }
+
     /// Finds entry `name` in `dir`, to change it.
     pub(crate) fn find_entry(&self, dir: &Inode, name: &[u8]) -> Result<Option<Place>, Error> {
+        self.find_entry_from(dir, &self.dir_root(dir)?, name)
+    }
+
+    /// [`Filesystem::find_entry`] with what [`Filesystem::dir_root`]
+    /// returned.
+    pub(crate) fn find_entry_from(
+        &self,
+        dir: &Inode,
+        root: &Option<Root<S::Bytes>>,
+        name: &[u8],
+    ) -> Result<Option<Place>, Error> {
         if name.len() > crate::dir::NAME_MAX {
             return Err(Error::NameTooLong);
         }
@@ -836,13 +885,13 @@ impl<S: BlockSource> Filesystem<S> {
         }
         let bs = self.sb.block_size as u64;
         let mut candidates: Vec<u64> = Vec::new();
-        if self.indexed(dir) {
+        if let Some(root) = root {
             let Way {
                 hash,
                 mut path,
                 leaf,
                 ..
-            } = self.htree_path(dir, name)?;
+            } = self.htree_path(dir, root, name)?;
             candidates.push(leaf);
             let blocks = dir.size / bs;
             while let Some(next) = self.dx_next(dir, &mut path, hash)? {
