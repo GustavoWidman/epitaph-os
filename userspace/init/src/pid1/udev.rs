@@ -54,19 +54,24 @@ impl Database {
                     }
                 }
             })
-            .then(|| self.snapshot(keys))
+            .then(|| self.read(keys))
+            .flatten()
     }
 
-    pub fn snapshot(&mut self, keys: Option<BTreeSet<String>>) -> Event {
+    /// Reads these records, or all. Gives no event if the devices are the same
+    /// as before, which is so for most records: only a few are for systemd.
+    pub fn read(&mut self, keys: Option<BTreeSet<String>>) -> Option<Event> {
+        let mut changed = false;
         // Enumerate at startup, when the directory appears, or after overflow.
         let keys = keys.unwrap_or_else(|| {
-            self.records.clear();
-            fs::read_dir(DATA)
+            let keys = fs::read_dir(DATA)
                 .into_iter()
                 .flatten()
                 .flatten()
                 .filter_map(|entry| entry.file_name().into_string().ok())
-                .collect()
+                .collect();
+            changed = self.records.retain(&keys);
+            keys
         });
         for key in keys {
             if key.starts_with('.') {
@@ -75,9 +80,10 @@ impl Database {
             let data = fs::read_to_string(PathBuf::from(DATA).join(&key)).ok();
             let path = || syspath(&key);
             let uevent = |device: &Path| fs::read_to_string(device.join("uevent")).ok();
-            self.records
+            changed |= self
+                .records
                 .read(key.clone(), data.as_deref(), path, uevent);
         }
-        Event::Udev(self.records.devices())
+        changed.then(|| Event::Udev(self.records.devices()))
     }
 }
