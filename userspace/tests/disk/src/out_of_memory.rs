@@ -6,6 +6,7 @@
 use std::fs::{self, File};
 use std::hint::black_box;
 use std::io::{self, Read, Write};
+use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
@@ -20,10 +21,12 @@ use cases::fail;
 use cases::identity::become_user;
 use cases::mount_fds::fsopen;
 use cases::namespaces::{
-    mount, unshare, CLONE_NEWIPC, CLONE_NEWNS, CLONE_NEWUSER, MS_BIND, MS_PRIVATE, MS_REC,
+    mount, unshare, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWUSER, MS_BIND, MS_PRIVATE,
+    MS_REC,
 };
 use cases::net::{recv, MSG_DONTWAIT};
 use cases::netlink::{open_of, Request, NLM_F_DUMP};
+use cases::networks::Machine;
 use cases::raw::{at, call, text, Sys, CWD, EINVAL, ENOLCK, ENOMEM, ENOSPC};
 use disk::written::{must, Rng};
 
@@ -32,7 +35,7 @@ const SIGKILL: i32 = 9;
 const FSCONFIG_SET_STRING: u64 = 1;
 
 /// How a program takes memory.
-const HOGS: [&str; 16] = [
+const HOGS: [&str; 17] = [
     "touch",
     "threads",
     "read",
@@ -48,6 +51,7 @@ const HOGS: [&str; 16] = [
     "texts",
     "dumps",
     "locks",
+    "routes",
     "messages",
 ];
 /// The role of a program that ends at once.
@@ -102,6 +106,9 @@ const F_SETLK: u64 = 6;
 const F_RDLCK: u16 = 0;
 const F_UNLCK: u16 = 2;
 const RLIMIT_STACK: u64 = 3;
+/// How many routes go with an interface: a list of all in one piece takes more
+/// than is left.
+const ROUTES: u32 = 10_000;
 /// How many threads change the names of one directory.
 const NAMERS: usize = 600;
 const RLIMIT_NOFILE: u64 = 7;
@@ -550,6 +557,35 @@ fn send_nowhere(message: &[u8], len: u64) -> i32 {
     }
 }
 
+/// Gives an interface in a network of its own as many routes as a list of them
+/// has no room for, takes most of the memory and shuts the interface down,
+/// with which they go. Then takes what is left.
+fn take_by_routes(total: usize) {
+    become_user(NOBODY, NOBODY, &[]);
+    must_call(unshare(CLONE_NEWUSER | CLONE_NEWNET), "unshare");
+    let machine = Machine::new();
+    // The kernel of a disk need not have any other kind.
+    let interface = "lo";
+    machine.raise(interface);
+    machine.routes(
+        interface,
+        (0..ROUTES).map(|n| Ipv4Addr::from(0x0a00_0000 + n).into()),
+    );
+    let table = "/proc/self/net/route";
+    let lines = machine.on(|| count_lines(table));
+    if lines <= ROUTES as usize {
+        fail(format!("{lines} lines for {ROUTES} routes"));
+    }
+    let held = take_all_but(LEFT_FOR_LISTS);
+    machine.lower(interface);
+    let lines = machine.on(|| count_lines(table));
+    if lines != 1 {
+        fail(format!("{lines} lines once the routes are gone"));
+    }
+    take(total, "touch");
+    drop(held);
+}
+
 fn must_call(result: Result<u64, i32>, what: &str) -> u64 {
     must(result.map_err(io::Error::from_raw_os_error), what)
 }
@@ -574,6 +610,7 @@ fn hog(how: &str) -> ! {
         "texts" => take_by_texts(total),
         "dumps" => take_by_dumps(total),
         "locks" => take_by_locks(total),
+        "routes" => take_by_routes(total),
         "messages" => take_by_messages(total),
         _ => take(total, how),
     }
