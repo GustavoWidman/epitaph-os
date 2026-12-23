@@ -51,6 +51,7 @@ use crate::{
     fs::nameless::socket_inode,
     namespace::{Net, NetNs},
     netdev::{config::scope_of, ioctl, LOOPBACK},
+    percpu,
     poll::Head,
     process::signal::Restart,
     sched::timer::{self, Expiry, TimerKey},
@@ -374,6 +375,8 @@ struct State {
     pair: Option<Arc<End>>,
     direct: Option<Box<crate::cgroup::Direct>>,
     waiting: order::Waiting,
+    /// The CPU whose queue of a card its packets take.
+    cpu: u16,
 }
 
 /// From where a connection goes.
@@ -536,13 +539,28 @@ impl State {
     }
 
     /// What sends the connection's packets.
-    fn sender(&self) -> Sender {
+    ///
+    /// They take a card's queue of the CPU that sends when nothing is under way,
+    /// and stay with it until all is acknowledged: a card sends what is on two
+    /// queues in any order.
+    fn sender(&mut self) -> Sender {
+        let is_under_way = match &self.phase {
+            Phase::Connected(connection) => connection.is_under_way(),
+            _ => false,
+        };
+        if !is_under_way {
+            self.cpu = percpu::this().id as u16;
+        }
+        let transmit = net::bytes::Transmit {
+            cpu: Some(self.cpu),
+            ..self.options.common.transmit
+        };
         Sender {
             group: self.group.for_sending(),
             local: self.local_path,
             device: self.options.common.device,
             mark: self.options.common.mark,
-            transmit: self.options.common.transmit,
+            transmit,
             uid: self.options.common.owner.uid,
             origin: self.origin(),
             groups: super::asked(&self.groups),
@@ -695,6 +713,7 @@ impl TcpSocket {
                 pair: None,
                 direct: None,
                 waiting: None,
+                cpu: 0,
             }),
             head: Arc::new(Head::new()),
             offer: IrqSpinLock::new(None),

@@ -280,6 +280,9 @@ pub struct Transmit {
     pub rate: u64,
     pub departure: u64,
     pub priority: u32,
+    /// The CPU whose queue a card with several takes, if not that of the one
+    /// that sends.
+    pub cpu: Option<u16>,
 }
 
 impl Default for Transmit {
@@ -288,6 +291,7 @@ impl Default for Transmit {
             rate: u64::MAX,
             departure: 0,
             priority: 0,
+            cpu: None,
         }
     }
 }

@@ -155,13 +155,12 @@ pub fn send<C: Card>(card: &C, frame: Frame) {
     if pairs == 0 {
         return count(card, Count::SendDropped);
     }
-    let own = percpu::this().id % pairs;
-    let index = frame
-        .packet
-        .tx_queue
-        .map(usize::from)
-        .filter(|&ring| ring < pairs)
-        .unwrap_or(own);
+    let packet = &frame.packet;
+    let chosen = packet.tx_queue.map(usize::from);
+    let index = chosen.filter(|&ring| ring < pairs).unwrap_or_else(|| {
+        let cpu = packet.transmit.cpu.map(usize::from);
+        cpu.unwrap_or_else(|| percpu::this().id) % pairs
+    });
     let Some(slot) = C::Ring::prepare(frame) else {
         return count(card, Count::SendError);
     };
@@ -172,8 +171,7 @@ pub fn send<C: Card>(card: &C, frame: Frame) {
             tx.discipline.queue.sent_direct(C::Ring::frame(&slot));
             match tx.add(slot) {
                 Ok(()) => {
-                    // A deferred doorbell rings only the local queue.
-                    let waits = || index == own && card.bell().is_some_and(|bell| bell.waits());
+                    let waits = || card.bell().is_some_and(|bell| bell.waits(index));
                     if tx.ring.waiting() < MOST_UNTOLD && waits() {
                         tx.ring.expose();
                     } else {
@@ -212,8 +210,8 @@ pub fn resume(card: &impl Card, index: usize, key: TimerKey) {
     }
 }
 
-pub fn ring(card: &impl Card) {
-    if let Some(tx) = card.tx(percpu::this().id % card.queue_pairs()) {
+pub fn ring(card: &impl Card, index: usize) {
+    if let Some(tx) = card.tx(index) {
         tx.lock().flush();
     }
 }
