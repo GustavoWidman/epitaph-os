@@ -1,5 +1,5 @@
 # Fixed identities for the two machines that boot the manager directly.
-{ config, extendModules, lib, pkgs, ... }:
+{ config, extendModules, lib, pkgs, utils, ... }:
 let
   # Only build the two unit directories. Evaluating another toplevel
   # would include this check again. Keep the fixtures independent of
@@ -45,7 +45,60 @@ let
         ];
       };
     in map (a: a.message) (lib.filter (a: !a.assertion) machine.config.assertions);
+  # What the boot does with the home that `module` adds to.
+  homeOf = module: settings:
+    let
+      machine = extendModules { modules = [ { home-manager.users.reader = module; } settings ]; };
+      home = import ./home.nix {
+        inherit (machine) config options;
+        inherit lib pkgs utils;
+        lateMounts = [ ];
+        keepOrdering = false;
+      };
+      before = (lib.evalModules {
+        modules = [ { freeformType = lib.types.anything; config = home.services; } ];
+      }).config.home-manager-reader or { } ? before;
+    in {
+      bash = map (h: h.bash or null) (lib.filter (h: h.name == "reader") home.homes);
+      service = home.servicesReport.reader or null;
+      beforeLogin = !before;
+    };
   homeTests = lib.optionalAttrs (config ? home-manager.users.reader) {
+    testHomeInTheHelper = {
+      expr = homeOf { } { };
+      expected = { bash = [ null ]; service = null; beforeLogin = false; };
+    };
+    testHomeWithUnknownEntry = {
+      expr = homeOf unsupported { };
+      expected = { bash = [ "extra (unknown)" ]; service = null; beforeLogin = true; };
+    };
+    testHomeWithChangedEntry = {
+      expr = homeOf { home.activation.linkGeneration = lib.mkForce "echo different"; } { };
+      expected = {
+        bash = [ "linkGeneration (changed), checkLinkTargets (files are checked and linked together)" ];
+        service = null;
+        beforeLogin = true;
+      };
+    };
+    testHomeWithChangedSetting = {
+      expr = homeOf { home.activation.extra = "export XDG_STATE_HOME=/var/state"; } { };
+      expected = { bash = [ ]; service = "'extra' sets XDG_STATE_HOME"; beforeLogin = true; };
+    };
+    testHomeWithSettingOfItsOwn = {
+      expr = (homeOf { home.activation.extra = "export CARGO_HOME=/var/cargo"; } { }).service;
+      expected = null;
+    };
+    testUnknownAfterDeferred = {
+      expr = (homeOf {
+        home.activation = {
+          extra = "echo prepare";
+          last = { data = "echo last"; after = [ "extra" ]; before = [ ]; };
+        };
+      } { boot.epitaph.compiled.homeAfterBoot = lib.mkForce [ "extra" "createControlPath" ]; }).service;
+      expected = "Home Manager activation for 'reader': entry 'last' depends on "
+        + "'extra' in boot.epitaph.compiled.homeAfterBoot. Remove the dependency or keep "
+        + "the regular service with boot.epitaph.compiled.homeManagerServices.";
+    };
     testUnknownHomeEntry = {
       expr = homeErrors unsupported { };
       expected = [

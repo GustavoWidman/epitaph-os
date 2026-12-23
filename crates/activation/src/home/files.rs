@@ -49,6 +49,9 @@ struct Pending {
     legacy: bool,
     packages: Vec<String>,
     old: Option<PathBuf>,
+    /// Whether the generation may not be there, as its unit has failed.
+    #[serde(default)]
+    check: bool,
 }
 
 fn points(path: &Path, target: &Path) -> bool {
@@ -264,24 +267,81 @@ impl Cache {
 }
 
 impl Plan {
-    fn apply(&self) -> io::Result<Pending> {
-        let old = match fs::read_link(&self.current) {
-            Ok(path) => Some(parent(&self.current)?.join(path)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
-        let changed = old.as_ref() != Some(&self.generation);
-        let mut pending = Pending {
-            old,
-            ..Pending::default()
-        };
-        // Complete the collision check before crossing writeBoundary.
+    /// The generation of the last activation.
+    fn old(&self) -> io::Result<Option<PathBuf>> {
+        match fs::read_link(&self.current) {
+            Ok(path) => Ok(Some(parent(&self.current)?.join(path))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn check(&self) -> io::Result<Vec<Change<'_>>> {
         let mut changes = Vec::new();
         for file in &self.links {
             if let Some(change) = file.check(self)? {
                 changes.push(change);
             }
         }
+        Ok(changes)
+    }
+
+    fn link(&self, old: Option<&PathBuf>, changes: Vec<Change<'_>>) -> io::Result<()> {
+        let old = old.filter(|old| **old != self.generation);
+        if let Some(files) = old.map(|p| p.join("home-files")).filter(|p| p.is_dir()) {
+            cleanup(&self.home, &files, &self.files, Path::new(""))?;
+        }
+        for change in changes {
+            if let Some(backup) = change.backup {
+                fs::rename(&change.target, backup)?;
+            }
+            link(&change.target, &change.source)?;
+        }
+        Ok(())
+    }
+
+    /// One part of the activation, for a home where the rest runs in Bash.
+    fn step(&self, name: &str, path: Option<&Path>) -> io::Result<()> {
+        let path = || path.ok_or_else(|| io::Error::other("missing path"));
+        match name {
+            "look" => {
+                let pending = Pending {
+                    old: self.old()?,
+                    check: true,
+                    ..Pending::default()
+                };
+                serde_json::to_writer(io::stdout(), &pending)?;
+            }
+            "check" => drop(self.check()?),
+            "link" => self.link(self.old()?.as_ref(), self.check()?)?,
+            "profile" => profile(path()?, &self.generation)?,
+            "packages" => {
+                if self.old()?.as_ref() != Some(&self.generation) {
+                    let mut pending = Pending::default();
+                    pending.find_packages(&self.manifests)?;
+                    pending.remove_packages(self)?;
+                }
+            }
+            "cache" => {
+                if let Some(cache) = &self.cache {
+                    cache.install()?;
+                }
+            }
+            "root" => link(path()?, &self.generation)?,
+            _ => return Err(io::Error::other(format!("unknown step {name}"))),
+        }
+        Ok(())
+    }
+
+    fn apply(&self) -> io::Result<Pending> {
+        let old = self.old()?;
+        let changed = old.as_ref() != Some(&self.generation);
+        let mut pending = Pending {
+            old,
+            ..Pending::default()
+        };
+        // Complete the collision check before crossing writeBoundary.
+        let changes = self.check()?;
         if changed || !changes.is_empty() {
             for (i, hook) in self.hooks.iter().enumerate() {
                 if !equal(&hook.source, &hook.target, 0).unwrap_or(false) {
@@ -291,21 +351,8 @@ impl Plan {
         }
         if changed {
             pending.find_packages(&self.manifests)?;
-            if let Some(files) = pending
-                .old
-                .as_ref()
-                .map(|p| p.join("home-files"))
-                .filter(|p| p.is_dir())
-            {
-                cleanup(&self.home, &files, &self.files, Path::new(""))?;
-            }
         }
-        for change in changes {
-            if let Some(backup) = change.backup {
-                fs::rename(&change.target, backup)?;
-            }
-            link(&change.target, &change.source)?;
-        }
+        self.link(pending.old.as_ref(), changes)?;
         if let Some(cache) = &self.cache {
             cache.install()?;
         }
@@ -378,17 +425,25 @@ impl Pending {
             || !plan.after_boot.is_empty()
     }
 
-    fn run(self, plan: &Plan) -> io::Result<()> {
-        // The daemon socket is available now. Manifest data never becomes
-        // shell text or an option to the command.
+    /// The daemon's socket has to be there. Manifest data never becomes
+    /// shell text or an option to the command.
+    fn remove_packages(&self, plan: &Plan) -> io::Result<()> {
         if self.legacy {
             run(Command::new(plan.nix.join("nix-env")).args(["-e", "home-manager-path"]))?;
         }
         if !self.packages.is_empty() {
             run(Command::new(plan.nix.join("nix"))
                 .args(["profile", "remove"])
-                .args(self.packages))?;
+                .args(&self.packages))?;
         }
+        Ok(())
+    }
+
+    fn run(self, plan: &Plan) -> io::Result<()> {
+        if self.check && !points(&plan.current, &plan.generation) {
+            return Err(io::Error::other("the generation is not activated"));
+        }
+        self.remove_packages(plan)?;
         let script = |path: &Path| {
             let mut command = Command::new(path);
             command.env_remove("oldGenPath");
@@ -435,6 +490,11 @@ pub fn activate(plan: &Path, pending: Option<&Path>) -> io::Result<()> {
         serde_json::to_writer(io::stdout(), &pending)?;
     }
     Ok(())
+}
+
+pub fn step(plan: &Path, name: &str, path: Option<&Path>) -> io::Result<()> {
+    let plan: Plan = serde_json::from_slice(&fs::read(plan)?)?;
+    plan.step(name, path)
 }
 
 #[cfg(test)]
@@ -635,6 +695,84 @@ mod tests {
         plan.links[1].force = true;
         assert_eq!(plan.apply()?.hooks, [0]);
         assert!(points(&home.join("note"), &files.join("note")));
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn steps_do_what_the_whole_does() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("home-steps-{}", std::process::id()));
+        let generation = root.join("new");
+        let files = generation.join("home-files");
+        fs::create_dir_all(&files)?;
+        fs::write(files.join("note"), "two")?;
+        let old = root.join("old");
+        fs::create_dir_all(old.join("home-files"))?;
+        fs::write(old.join("home-files/gone"), "")?;
+        let plan = |home: PathBuf| Plan {
+            current: home.join("current"),
+            profile: Some(home.join("profiles/home-manager")),
+            after_boot: Vec::new(),
+            generation: generation.clone(),
+            files: files.clone(),
+            cache: None,
+            nix: root.join("nix"),
+            manifests: vec![home.join("manifest.json")],
+            links: vec![Link {
+                target: "note".into(),
+                force: false,
+                backup: None,
+                overwrite: false,
+            }],
+            hooks: Vec::new(),
+            home,
+        };
+        let homes = ["whole", "steps"].map(|name| plan(root.join(name)));
+        for plan in &homes {
+            fs::create_dir(&plan.home)?;
+            symlink(
+                "/nix/store/old-home-manager-files/gone",
+                plan.home.join("gone"),
+            )?;
+            symlink(&old, &plan.current)?;
+        }
+        let [whole, steps] = &homes;
+        whole.apply()?;
+        let profile = steps.profile.as_deref();
+        for (name, path) in [
+            ("check", None),
+            ("profile", profile),
+            ("link", None),
+            ("packages", None),
+            ("cache", None),
+            ("root", Some(steps.current.as_path())),
+        ] {
+            assert!(!points(&steps.current, &generation), "{name}");
+            steps.step(name, path)?;
+        }
+        let look = |home: &Path| -> io::Result<Vec<_>> {
+            let links = ["note", "gone", "current", "profiles/home-manager"];
+            Ok(links.map(|name| fs::read_link(home.join(name)).ok()).into())
+        };
+        assert_eq!(look(&whole.home)?, look(&steps.home)?);
+        assert_eq!(look(&steps.home)?[1], None);
+        assert!(steps.step("other", None).is_err());
+
+        // A collision ends the check before anything changes.
+        fs::remove_file(steps.home.join("note"))?;
+        fs::write(steps.home.join("note"), "mine")?;
+        assert!(steps.step("check", None).is_err());
+        assert!(steps.step("link", None).is_err());
+        assert_eq!(fs::read(steps.home.join("note"))?, b"mine");
+
+        // What is left for after the boot needs the generation.
+        let pending = |check| Pending {
+            check,
+            ..Pending::default()
+        };
+        assert!(pending(true).run(steps).is_ok());
+        link(&steps.current, &old)?;
+        assert!(pending(true).run(steps).is_err());
+        assert!(pending(false).run(steps).is_ok());
         fs::remove_dir_all(root)
     }
 }

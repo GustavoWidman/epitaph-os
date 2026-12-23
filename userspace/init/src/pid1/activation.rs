@@ -3,6 +3,7 @@
 
 use super::{Event, Init, Spawn, Task};
 use crate::sys;
+use activation::home::Outcome;
 use activation::sysctl::Sysctl;
 use activation::Firewall;
 use std::fs;
@@ -182,21 +183,29 @@ fn load(directory: &Path, file: &str) -> io::Result<Child> {
 impl Init {
     // Consume the result of pre-dispatch activation only for the original
     // oneshot and generation. A switch restarts the service normally.
-    pub(super) fn boot_home(&mut self, spawn: &Spawn) -> Option<Event> {
+    // If Bash has a part in it, the unit's command runs, on the script that
+    // leaves the other parts to the helper.
+    pub(super) fn boot_home(&mut self, spawn: &mut Spawn) -> Option<Event> {
         if spawn.role != Role::Main {
             return None;
         }
-        let (generation, success) = self.homes.remove(spawn.group.name.as_str())?;
-        let Task::Run(command) = &spawn.task else {
+        let (generation, outcome) = self.homes.remove(spawn.group.name.as_str())?;
+        let Task::Run(command) = &mut spawn.task else {
             return None;
         };
         if command.arguments.len() != 2 || command.arguments[1] != generation {
             return None;
         }
-        Some(Event::OneshotFinished {
-            unit: spawn.unit,
-            success,
-        })
+        match outcome {
+            Outcome::Done(success) => Some(Event::OneshotFinished {
+                unit: spawn.unit,
+                success,
+            }),
+            Outcome::Partial(script) => {
+                command.arguments[1] = script;
+                None
+            }
+        }
     }
 
     /// Intercept only the packaged no-argument command of the initial job.

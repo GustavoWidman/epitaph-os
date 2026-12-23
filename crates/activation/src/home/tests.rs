@@ -14,6 +14,7 @@ fn failure_is_local() {
         groups: "1".into(),
         plan: "plan".into(),
         pending: "queue".into(),
+        partial: None,
     };
     let mut problems = Vec::new();
     let results = install(
@@ -24,9 +25,49 @@ fn failure_is_local() {
         ],
         &mut problems,
     );
-    assert!(results["ok"].1);
-    assert!(!results["missing"].1 && !results["bad"].1);
+    assert_eq!(results["ok"].1, Outcome::Done(true));
+    assert_eq!(results["missing"].1, Outcome::Done(false));
+    assert_eq!(results["bad"].1, Outcome::Done(false));
     assert_eq!(problems.len(), 2);
+}
+
+#[test]
+fn a_home_with_bash_in_it_is_left_to_its_unit() {
+    let directory = std::env::temp_dir().join(format!("home-partial-{}", std::process::id()));
+    fs::create_dir(&directory).unwrap();
+    let queue = directory.join("queue").to_str().unwrap().to_owned();
+    let user = |name: &str, program: &str, pending: &str| Home {
+        name: name.into(),
+        unit: name.into(),
+        generation: "generation".into(),
+        setpriv: program.into(),
+        uid: 1,
+        gid: 1,
+        groups: "1".into(),
+        plan: "plan".into(),
+        pending: pending.into(),
+        partial: Some(format!("script-{name}")),
+    };
+    let mut problems = Vec::new();
+    let homes = vec![
+        // Its helper would fail, and has nothing to look at.
+        user("idle", "/no-such-helper", ""),
+        user("later", "/bin/echo", &queue),
+        user("bad", "/usr/bin/false", &queue),
+    ];
+    let results = install(homes, &mut problems);
+    let partial = |name: &str| {
+        (
+            "generation".into(),
+            Outcome::Partial(format!("script-{name}")),
+        )
+    };
+    let expected = ["idle", "later"].map(|name| (name.to_owned(), partial(name)));
+    assert_eq!(results, Results::from(expected));
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    let asked = fs::read_to_string(&queue).unwrap();
+    assert!(asked.trim_end().ends_with("home-activate plan --step look"));
+    fs::remove_dir_all(directory).unwrap();
 }
 
 /// Stands in for setpriv and the helper. What it does is the plan's name.
@@ -54,6 +95,7 @@ impl Homes {
             groups: "1".into(),
             plan: self.0.join(name).to_str().unwrap().into(),
             pending: self.pending(name).to_str().unwrap().into(),
+            partial: None,
         });
         let mut problems = Vec::new();
         let start = Instant::now();
@@ -142,7 +184,7 @@ fn one_home_does_not_hold_up_the_others() {
     let homes = Homes::new("home-others");
     let names = ["endless", "first", "loud", "behind", "second"];
     let (results, problems, _) = homes.install(SHORT, &names);
-    let done = ("generation".to_owned(), true);
+    let done = ("generation".to_owned(), Outcome::Done(true));
     let expected = ["first.service", "second.service"].map(|unit| (unit.to_owned(), done.clone()));
     assert_eq!(results, Results::from(expected));
     assert_eq!(problems.len(), 3, "{problems:?}");
