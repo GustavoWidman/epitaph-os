@@ -43,6 +43,7 @@ pub mod signals;
 pub mod socket_xattrs;
 pub mod stopped_server;
 pub mod supervise;
+pub mod tcp_peer;
 pub mod trace;
 pub mod translator;
 pub mod tunnel;

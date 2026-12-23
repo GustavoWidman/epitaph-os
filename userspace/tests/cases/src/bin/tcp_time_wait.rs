@@ -6,41 +6,20 @@ use std::io::Read;
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
 use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cases::identity::{expect, must};
 use cases::net::*;
-use cases::netlink::*;
 use cases::networks::*;
-use cases::tunnel::{checksum, Tunnel, IFF_NO_PI, IFF_TUN};
+use cases::tcp_peer::*;
 
 const EADDRNOTAVAIL: i32 = 99;
 
-const FIN: u8 = 1;
-const SYN: u8 = 2;
-const RST: u8 = 4;
-const ACK: u8 = 16;
-
-const FIN_WAIT_2: u8 = 5;
-const TIME_WAIT: u8 = 6;
-
-const HERE: Ipv4Addr = Ipv4Addr::new(10, 5, 0, 1);
-const PEER: Ipv4Addr = Ipv4Addr::new(10, 5, 0, 2);
-const PORT: u16 = 7000;
-
-/// How long an answer may take that has to come, and how long to wait for one
-/// that must not.
-const PATIENCE: Duration = Duration::from_secs(5);
-const SILENCE: Duration = Duration::from_millis(100);
 /// Longer than the pause between two answers to segments out of place.
 const PAUSE: Duration = Duration::from_millis(600);
 
 fn main() {
-    let machine = Machine::new();
-    let tunnel = machine.on(|| Tunnel::nonblocking("tun0", IFF_TUN | IFF_NO_PI));
-    machine.address("tun0", &format!("{HERE}/24"));
-    machine.raise("tun0");
-    let scene = Scene { machine, tunnel };
+    let scene = Scene::default();
     late_fin(&scene);
     resets(&scene);
     new_connections(&scene);
@@ -50,195 +29,6 @@ fn main() {
     listed();
     ports();
     addresses_again();
-}
-
-/// The machine under test, and the wire to a peer that the test plays.
-struct Scene {
-    machine: Machine,
-    tunnel: Tunnel,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Heard {
-    ports: (u16, u16),
-    seq: u32,
-    ack: u32,
-    flags: u8,
-}
-
-/// The peer of one connection.
-struct Peer<'a> {
-    scene: &'a Scene,
-    port: u16,
-    /// What it sends next, and what it expects.
-    seq: u32,
-    ack: u32,
-    stamp: u32,
-}
-
-impl Peer<'_> {
-    fn say(&self, flags: u8, seq: u32, stamp: u32, data: &[u8]) {
-        let mut segment = Vec::new();
-        segment.extend(self.port.to_be_bytes());
-        segment.extend(PORT.to_be_bytes());
-        segment.extend(seq.to_be_bytes());
-        segment.extend(self.ack.to_be_bytes());
-        // Eight words of header, a window, no checksum yet, not urgent.
-        segment.extend([8 << 4, flags, 0xff, 0xff, 0, 0, 0, 0]);
-        segment.extend([1, 1, 8, 10]);
-        segment.extend(stamp.to_be_bytes());
-        segment.extend([0; 4]);
-        segment.extend(data);
-        let length = segment.len() as u16;
-        let mut summed = [PEER.octets(), HERE.octets()].concat();
-        summed.extend([0, 6]);
-        summed.extend(length.to_be_bytes());
-        summed.extend(&segment);
-        let sum = checksum(&summed);
-        segment[16..18].copy_from_slice(&sum.to_be_bytes());
-
-        let mut packet = vec![0x45, 0];
-        packet.extend((20 + length).to_be_bytes());
-        packet.extend([0, 0, 0x40, 0, 64, 6, 0, 0]);
-        packet.extend([PEER.octets(), HERE.octets()].concat());
-        let sum = checksum(&packet);
-        packet[10..12].copy_from_slice(&sum.to_be_bytes());
-        packet.extend(segment);
-        must(self.scene.tunnel.write(&packet), "a packet");
-    }
-
-    /// The next segment to this peer within `wait`.
-    fn hear(&self, wait: Duration) -> Option<Heard> {
-        let until = Instant::now() + wait;
-        while Instant::now() < until {
-            let Ok(packet) = self.scene.tunnel.read_up_to(2048) else {
-                sleep(Duration::from_micros(200));
-                continue;
-            };
-            if packet.len() < 40 || packet[0] != 0x45 || packet[9] != 6 {
-                continue;
-            }
-            let short = |at: usize| u16::from_be_bytes(packet[at..at + 2].try_into().unwrap());
-            let word = |at: usize| u32::from_be_bytes(packet[at..at + 4].try_into().unwrap());
-            let heard = Heard {
-                ports: (short(20), short(22)),
-                seq: word(24),
-                ack: word(28),
-                flags: packet[33],
-            };
-            if heard.ports == (PORT, self.port) {
-                return Some(heard);
-            }
-        }
-        None
-    }
-
-    fn expect(&self, flags: u8, what: &str) -> Heard {
-        let heard = self.hear(PATIENCE);
-        let heard = heard.unwrap_or_else(|| cases::fail(format!("{what}: nothing came")));
-        expect(heard.flags, flags, what);
-        heard
-    }
-
-    fn silent(&self, what: &str) {
-        let heard = self.hear(SILENCE);
-        assert!(heard.is_none(), "{what}: {heard:?}");
-    }
-
-    /// The acknowledgment of everything, as the closed connection gives it.
-    fn acknowledged(&self, what: &str) {
-        let heard = self.expect(ACK, what);
-        expect((heard.seq, heard.ack), (self.ack, self.seq), what);
-    }
-
-    /// The state of the connection as `ss` has it, with the inode number of its
-    /// socket, its timer and the milliseconds that has left.
-    fn listed(&self) -> Option<(u8, u32, u8, u32)> {
-        let all = sockets(&self.scene.machine);
-        let ports = [PORT.to_be_bytes(), self.port.to_be_bytes()].concat();
-        let own = all.iter().find(|found| found.body[4..8] == ports)?;
-        let word = |at: usize| u32::from_ne_bytes(own.body[at..at + 4].try_into().unwrap());
-        Some((own.body[1], word(68), own.body[2], word(52)))
-    }
-
-    /// The milliseconds that are left of the wait in `state`.
-    fn left(&self, state: u8) -> u32 {
-        let (now, inode, timer, left) = self.listed().expect("the closed connection");
-        // The third timer is that of the wait.
-        expect((now, inode, timer), (state, 0, 3), "a closed connection");
-        left
-    }
-
-    /// Whether the connection is gone, soon.
-    fn is_gone(&self, what: &str) {
-        eventually(what, || self.listed().is_none());
-    }
-}
-
-/// The TCP sockets as `ss` lists them.
-fn sockets(machine: &Machine) -> Vec<Message> {
-    const NETLINK_SOCK_DIAG: i32 = 4;
-    const BY_FAMILY: u16 = 20;
-    let mut body = vec![AF_INET as u8, 6, 0, 0];
-    body.extend(u32::MAX.to_ne_bytes());
-    body.extend([0; 48]);
-    let diag = machine.on(|| open_of(NETLINK_SOCK_DIAG, 0));
-    let request = Request::new(BY_FAMILY, NLM_F_DUMP, 5, &body);
-    dump(&diag, request, BY_FAMILY, 5)
-}
-
-impl Scene {
-    fn listen(&self) -> TcpListener {
-        self.machine.on(|| {
-            let socket = must(socket(AF_INET, SOCK_STREAM), "socket");
-            must(set_int(&socket, SOL_SOCKET, SO_REUSEADDR, 1), "reuse");
-            let address = SocketAddr::from((HERE, PORT));
-            must(bind(&socket, address), "bind");
-            must(listen(&socket, 16), "listen");
-            socket.into()
-        })
-    }
-
-    /// A connection from `port` of the peer, and its end here.
-    fn connect(&self, listener: &TcpListener, port: u16) -> (Peer<'_>, TcpStream) {
-        let mut peer = Peer {
-            scene: self,
-            port,
-            seq: 1000,
-            ack: 0,
-            stamp: 500,
-        };
-        peer.say(SYN, peer.seq, peer.stamp, &[]);
-        let answer = peer.expect(SYN | ACK, "a handshake");
-        peer.seq += 1;
-        peer.ack = answer.seq.wrapping_add(1);
-        peer.say(ACK, peer.seq, peer.stamp, &[]);
-        let (stream, _) = must(listener.accept(), "accept");
-        (peer, stream)
-    }
-
-    /// A connection that this end closed and the peer did not yet.
-    fn half_closed(&self, listener: &TcpListener, port: u16) -> Peer<'_> {
-        let (mut peer, stream) = self.connect(listener, port);
-        drop(stream);
-        peer.expect(FIN | ACK, "the end");
-        peer.ack = peer.ack.wrapping_add(1);
-        peer.say(ACK, peer.seq, peer.stamp, &[]);
-        eventually("the end taken", || {
-            peer.listed().is_some_and(|(state, ..)| state == FIN_WAIT_2)
-        });
-        peer
-    }
-
-    /// A connection in `TIME_WAIT`.
-    fn closed(&self, listener: &TcpListener, port: u16) -> Peer<'_> {
-        let mut peer = self.half_closed(listener, port);
-        peer.say(FIN | ACK, peer.seq, peer.stamp, &[]);
-        peer.seq += 1;
-        peer.acknowledged("the peer's end");
-        assert!(peer.left(TIME_WAIT) > 58_000, "a minute");
-        peer
-    }
 }
 
 /// The peer sends its end again, as if the answer was lost.
