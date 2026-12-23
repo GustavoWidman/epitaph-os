@@ -39,6 +39,10 @@ const MOST_UNDER_WAY: usize = 32 << 20;
 /// flush waits for all of them, and a slow disk does some hundred a second.
 const SCATTERED_UNDER_WAY: usize = 1 << 20;
 
+/// The least pages that [`Writes::blocks`] gives when memory is short, unless
+/// nobody wants as many. The volume takes no fewer at a time.
+const LEAST: u64 = cairn::LEAST_STORED as u64;
+
 /// A page with a block of data. The volume holds it until its place on the
 /// disk has the data, which comes from this very page.
 #[derive(Clone)]
@@ -251,6 +255,32 @@ impl Writes {
             row.page(index, count).or_else(|_| mm::kept_page())
         })?;
         Ok(Arc::new(page))
+    }
+
+    /// Pages for the volume to store, `count` of them, of which `fill` writes
+    /// each as a whole. When memory is short they are fewer, but at least
+    /// [`LEAST`] as long as what is kept for the kernel lasts.
+    pub(super) fn blocks(
+        &self,
+        count: u64,
+        mut fill: impl FnMut(u64, &Page) -> Result<(), Errno>,
+    ) -> Result<Vec<Block>, Errno> {
+        let mut row = Row::default();
+        let mut blocks = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            let page = match row.page(index, count) {
+                Ok(page) => Arc::new(page),
+                Err(_) if index >= LEAST => break,
+                Err(_) => match self.page(&mut row, index, count) {
+                    Ok(page) => page,
+                    Err(err) if index == 0 => return Err(err),
+                    Err(_) => break,
+                },
+            };
+            fill(index, &page)?;
+            blocks.push(Block(page));
+        }
+        Ok(blocks)
     }
 
     /// Sends `parts`, whole sectors together, to the disk from `sector` on.
