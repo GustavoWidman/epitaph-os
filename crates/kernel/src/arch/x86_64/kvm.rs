@@ -2,14 +2,18 @@
 
 use core::{
     arch::{asm, x86_64::__cpuid},
+    ptr::NonNull,
     sync::atomic::{AtomicUsize, Ordering},
 };
+
+use spin::Once;
 
 use super::cpu::{feature_ecx, write_msr};
 use crate::{
     dma::Shared,
     mm::{frame, PhysAddr, PAGE_SIZE},
     percpu::{self, MAX_CPUS},
+    sched::stolen_time,
 };
 
 const CPUID_HYPERVISOR: u32 = 1 << 31;
@@ -20,6 +24,9 @@ const LEAVES_APART: usize = 0x100;
 const FEATURE_CLOCK: u32 = 1 << 3;
 const MSR_CLOCK: u32 = 0x4b56_4d01;
 const CLOCK_ENABLE: u64 = 1 << 0;
+const FEATURE_STEAL_TIME: u32 = 1 << 5;
+const MSR_STEAL_TIME: u32 = 0x4b56_4d03;
+const STEAL_TIME_ENABLE: u64 = 1 << 0;
 const FEATURE_PV_EOI: u32 = 1 << 6;
 const MSR_PV_EOI: u32 = 0x4b56_4d04;
 const PV_EOI_ENABLE: u64 = 1 << 0;
@@ -85,6 +92,26 @@ pub(super) fn share_acknowledgements() {
     let address = PhysAddr::from_direct((page + word) as u64);
     write_msr(MSR_PV_EOI, address.as_u64() | PV_EOI_ENABLE);
     WORDS.store(page, Ordering::Relaxed);
+}
+
+/// Has KVM say how much time it steals from this CPU. The boot CPU calls it
+/// first. KVM stops when the CPU is reset.
+pub(super) fn count_stolen_time() {
+    static AREAS: Once<Option<PhysAddr>> = Once::new();
+
+    if features() & FEATURE_STEAL_TIME == 0 {
+        return;
+    }
+    let areas = AREAS.call_once(|| {
+        let page = frame::alloc_zeroed_frames(0)?;
+        // SAFETY: nobody else has the page, and it is never freed.
+        unsafe { stolen_time::tell(NonNull::new(page.to_virt().as_ptr())?) };
+        Some(page)
+    });
+    if let Some(areas) = areas {
+        let area = areas.as_u64() + (percpu::this().id * size_of::<stolen_time::Area>()) as u64;
+        write_msr(MSR_STEAL_TIME, area | STEAL_TIME_ENABLE);
+    }
 }
 
 /// Acknowledges the interrupt being served, if KVM said that it looks for

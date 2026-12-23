@@ -27,6 +27,7 @@ pub mod locks;
 mod policy;
 pub mod pressure;
 pub(crate) mod report;
+pub(crate) mod stolen_time;
 mod task;
 pub mod timer;
 mod wait;
@@ -40,7 +41,9 @@ use core::{
 };
 
 pub use attempt::{attempt, may_wait, patiently};
-pub use cputime::{context_switches, cpu_times, queue_times, QueueTimes, Sample, Split, Sum, TICK};
+pub use cputime::{
+    context_switches, cpu_times, queue_times, stolen, QueueTimes, Sample, Split, Sum, TICK,
+};
 pub use group::{set_place, Group, Place, Throttling};
 pub use idle::idle;
 pub(crate) use idle::Idle;

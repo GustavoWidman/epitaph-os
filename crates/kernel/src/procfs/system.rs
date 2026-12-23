@@ -1591,11 +1591,12 @@ fn schedstat(out: &mut Lines) {
 }
 
 /// Ticks in user mode, of nice tasks, in the kernel, idle, waiting for a
-/// disk, of interrupts and of their deferred work, then the three about
-/// virtual machines, which are zero.
-fn cpu_line(ticks: [u64; 7]) -> String {
-    let [user, nice, system, idle, iowait, irq, softirq] = ticks;
-    format!("{user} {nice} {system} {idle} {iowait} {irq} {softirq} 0 0 0")
+/// disk, of interrupts and of their deferred work, and what the host of a
+/// virtual machine took, then the two of machines that run on this one, which
+/// are zero.
+fn cpu_line(ticks: [u64; 8]) -> String {
+    let [user, nice, system, idle, iowait, irq, softirq, steal] = ticks;
+    format!("{user} {nice} {system} {idle} {iowait} {irq} {softirq} {steal} 0 0")
 }
 
 /// CPU time in the clock ticks of `/proc/stat`, 100 a second.
@@ -1618,6 +1619,7 @@ fn stat(out: &mut Lines) {
                     times.iowait,
                     times.irq,
                     times.softirq,
+                    sched::stolen(cpu),
                 ]
                 .map(user_hz_ticks),
             )
