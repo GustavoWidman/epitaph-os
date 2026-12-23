@@ -32,6 +32,7 @@ pub(crate) const TESTS: &[Test] = &[
     ("read_at_last", read_at_last),
     ("finish", finish),
     ("finish_unread", finish_unread),
+    ("finish_locked", finish_locked),
 ];
 
 type Written = Result<usize, Errno>;
@@ -265,4 +266,33 @@ fn masked(run: impl FnOnce()) -> Duration {
     let took = time::now().saturating_duration_since(start);
     CurrentArch::cpu().restore_interrupts(interrupts_enabled);
     took
+}
+
+/// A CPU that fails with one of the locks here does not wait for itself.
+fn finish_locked() -> TestResult {
+    let ends = |terminal: &Terminal| finish_masked(terminal) < PATIENCE + SOON;
+    for lock in 0..3 {
+        let host = Simulated::new()?;
+        host.show_log();
+        let terminal = &host.terminal;
+        let Line::Host(port) = &terminal.line else {
+            return Err("not a host's terminal");
+        };
+        let has_ended = match lock {
+            0 => {
+                let _shown = port.shown.lock();
+                ends(terminal)
+            }
+            1 => {
+                let _state = terminal.state.lock();
+                ends(terminal)
+            }
+            _ => {
+                let _port = port.port.lock();
+                ends(terminal)
+            }
+        };
+        check(has_ended, "it waits for the CPU it runs on")?;
+    }
+    Ok(())
 }

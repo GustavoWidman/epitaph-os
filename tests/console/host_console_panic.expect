@@ -1,0 +1,11 @@
+# The report of a panic goes to the virtio console if that shows the kernel's
+# messages, however few of them it shows otherwise.
+boot default
+kernel epitaph
+options console=hvc0 quiet panic=1
+timeout 10
+expect # $
+send mount -t debugfs none /sys/kernel/debug; echo PANIC > /sys/kernel/debug/provoke-crash/DIRECT
+expect ^Epitaph panic: dumptest at .*$
+expect ^Epitaph resets in 1 s$
+reset
