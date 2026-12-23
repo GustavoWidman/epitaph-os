@@ -37,6 +37,7 @@ pub mod gso;
 pub mod hash;
 pub mod icmp;
 pub mod ip;
+pub mod map;
 pub mod multicast;
 pub mod neighbor;
 pub mod netlink;
