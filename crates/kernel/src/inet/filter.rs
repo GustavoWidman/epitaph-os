@@ -6,7 +6,7 @@ use core::ops::Range;
 
 use abi::Errno;
 use bpf::{Ancillary, Data, Program, Size};
-use net::{ip::Datagram, View};
+use net::{ip::Datagram, wire::ethernet::Tag, View};
 
 use crate::{
     namespace::Net,
@@ -95,6 +95,7 @@ impl Filter {
             protocol: ethertype_of(&datagram.packet),
             kind: kind as u8,
             ifindex: index,
+            tag: None,
         })
     }
 }
@@ -108,6 +109,8 @@ pub struct Seen<'a> {
     pub kind: u8,
     /// The interface it passed.
     pub ifindex: u32,
+    /// The VLAN tag it has besides its bytes.
+    pub tag: Option<Tag>,
 }
 
 impl Data for Seen<'_> {
@@ -129,6 +132,9 @@ impl Data for Seen<'_> {
             Ancillary::Protocol => self.protocol.into(),
             Ancillary::PacketType => self.kind.into(),
             Ancillary::Interface => self.ifindex,
+            Ancillary::VlanTag => self.tag.map_or(0, |tag| tag.control.into()),
+            Ancillary::VlanTagPresent => self.tag.is_some().into(),
+            Ancillary::VlanProtocol => self.tag.map_or(0, |tag| tag.protocol.into()),
         })
     }
 }

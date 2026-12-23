@@ -242,6 +242,7 @@ fn deliver(
             protocol,
             kind: direction as u8,
             ifindex: interface.index,
+            tag: header.tag,
         };
         let keep = hook.filter.keep(&seen);
         if keep == 0 {

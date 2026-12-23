@@ -278,7 +278,8 @@ fn packet_loads() {
     assert_eq!(indirect(u32::MAX, 2), 0, "the sum does not wrap");
 }
 
-/// A packet that came with ethertype 0x0800 as a broadcast on interface 2.
+/// A packet that came with ethertype 0x0800 as a broadcast on interface 2,
+/// in VLAN 5.
 struct Arrived<'a>(&'a [u8]);
 
 impl Data for Arrived<'_> {
@@ -295,6 +296,9 @@ impl Data for Arrived<'_> {
             Ancillary::Protocol => 0x0800,
             Ancillary::PacketType => 1,
             Ancillary::Interface => 2,
+            Ancillary::VlanTag => 5,
+            Ancillary::VlanTagPresent => 1,
+            Ancillary::VlanProtocol => 0x8100,
         })
     }
 }
@@ -302,7 +306,8 @@ impl Data for Arrived<'_> {
 #[test]
 fn ancillary_loads() {
     const SKF_AD_OFF: u32 = 0xffff_f000;
-    for (offset, value) in [(0, 0x0800), (4, 1), (8, 2)] {
+    let known = [(0, 0x0800), (4, 1), (8, 2), (44, 5), (48, 1), (60, 0x8100)];
+    for (offset, value) in known {
         // Linux takes every size for them.
         for code in [LD_W_ABS, LD_H_ABS, LD_B_ABS] {
             let raw = [op(code, SKF_AD_OFF + offset), op(RET_A, 0)];

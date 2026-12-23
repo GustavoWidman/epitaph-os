@@ -116,6 +116,13 @@ pub enum Ancillary {
     PacketType,
     /// The index of the interface it passed.
     Interface,
+    /// The VLAN tag it came with besides its bytes: priority, drop hint and
+    /// number.
+    VlanTag,
+    /// Whether it came with one.
+    VlanTagPresent,
+    /// The ethertype of the tag.
+    VlanProtocol,
 }
 
 impl Ancillary {
@@ -127,6 +134,9 @@ impl Ancillary {
             0 => Some(Ancillary::Protocol),
             4 => Some(Ancillary::PacketType),
             8 => Some(Ancillary::Interface),
+            44 => Some(Ancillary::VlanTag),
+            48 => Some(Ancillary::VlanTagPresent),
+            60 => Some(Ancillary::VlanProtocol),
             _ => None,
         }
     }
