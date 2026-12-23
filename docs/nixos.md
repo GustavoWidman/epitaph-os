@@ -114,6 +114,18 @@ A file system in `/etc/fstab` with a pass number above 0, as NixOS writes unless
 
 With `"systemd"`, services, sockets, timers and paths with default dependencies require and wait for `sysinit.target`. Services also wait for `basic.target`. With `"narrow"`, they still require `sysinit.target`, but wait only for `local-fs.target`, `systemd-tmpfiles-setup.service`, `systemd-sysctl.service` and `systemd-modules-load.service`. A unit waits for whichever of these have jobs and does not pull them in. It can start while udev is still starting or before unrelated sockets are listening. It also does not wait for other units that are ordered before `sysinit.target`, so choose `"narrow"` only if every service that needs one of these names it in `After=`. NixOS modules rely on the full order: a container needs the store paths that `register-nix-paths.service` registers, and nftables rules can name a network card that udev has yet to rename.
 
+With `x-systemd.automount`, a file system is mounted when a program first goes into its directory, and the boot waits neither for its device nor for its server. `x-systemd.idle-timeout=` unmounts it once nobody has used it for that long; without it, or with 0, it stays. `noauto` has no effect beside it, as in systemd's generator. The program waits until the mount is there, or gets an error if it fails, and the next one tries again. `.automount` units work the same way, with `Where=`, `DirectoryMode=`, `TimeoutIdleSec=` and `ExtraOptions=`, as in NixOS's `systemd.automounts`:
+
+```nix
+fileSystems."/mnt/backup" = {
+  device = "/dev/disk/by-label/backup";
+  fsType = "ext4";
+  options = [ "x-systemd.automount" "x-systemd.idle-timeout=10min" ];
+};
+```
+
+`systemctl status mnt-backup.automount` says whether it waits for a visitor or is mounted, and `systemctl stop mnt-backup.automount` unmounts it and leaves the plain directory. `systemd-mount --automount=yes` cannot make one while the system runs.
+
 A boot that cannot mount a filesystem of `/etc/fstab` ends in emergency mode under both, as with systemd. `local-fs.target` fails and starts `emergency.target`, which takes the place of `sysinit.target`. Units that require `sysinit.target` do not start, and those that are up already stop. The option `nofail` lets the boot go on without that filesystem, and `systemd.enableEmergencyMode = false` without any that fails.
 
 `OnCalendar=` goes by the clocks of the zone in `/etc/localtime`, or by those of the zone that ends the expression, as in `12:00 Europe/Berlin`. `@` and seconds since the epoch are that time alone. The rules at a change of the clocks are those of systemd: a time that they skip does not come that day, and one that they show twice comes once. When `/etc/localtime` becomes another zone, the manager works out anew when its timers are due, and so it does when somebody sets the clock. `systemctl show`, `systemctl status` and the `journalctl` of the log in memory print times on the same clocks. That `journalctl` also takes a date after `--since` on them, unless a zone ends it, as in the dates of `systemctl show`. On a machine without `/etc/localtime` it prints UTC.
@@ -577,5 +589,3 @@ Set `users.users.alice.linger = true;` to start Alice's manager at boot and keep
 ## What does not work
 
 The only generators are those for `/etc/fstab` and gettys.
-
-There are no `.automount` units. An entry of `/etc/fstab` with `x-systemd.automount` is mounted at boot instead, also with `noauto`. It counts as `nofail`, so the boot goes on when its device or server is not there, and nothing mounts it later. The journal names each such entry. Mounting at the first use needs autofs in the kernel: a trap on the directory that holds up the first lookup, a pipe that tells PID 1 of it and an `ioctl` that lets the program go on once the mount is there or has failed. `x-systemd.idle-timeout=` has no effect.
