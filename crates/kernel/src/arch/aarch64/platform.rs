@@ -1,11 +1,23 @@
 use alloc::vec::Vec;
-use core::arch::asm;
+use core::{
+    arch::asm,
+    ptr::NonNull,
+    sync::atomic::{AtomicU32, Ordering},
+};
+
+use ::sched::pv_time;
 
 use super::{gic, gicv2m, its, random, serial, smp, timer, Aarch64};
 use crate::{
     acpi::{ByteRegister, Fadt, Madt, PsciConduit},
     arch::contract::platform::{CpuStart, Platform},
     irq::Msi,
+    mm::{
+        paging::{kernel_root, map, reserve_kernel_pages, PageFlags},
+        PhysAddr, VirtAddr, PAGE_SIZE,
+    },
+    percpu, power,
+    sched::stolen_time::{self, Area},
     time::{self, Instant},
 };
 
@@ -14,12 +26,14 @@ impl Platform for Aarch64 {
         timer::disarm();
         timer::find_clock(madt);
         gic::init(madt);
+        count_stolen_time();
         serial::serial().enable_receive_interrupt();
     }
 
     fn init_secondary_platform() {
         timer::disarm();
         gic::init_cpu();
+        count_stolen_time();
     }
 
     fn hardware_id() -> u64 {
@@ -105,9 +119,43 @@ fn write_byte(register: &Option<(ByteRegister, u8)>) {
     }
 }
 
-/// Makes the PSCI call `function` with up to three arguments through the
-/// conduit the FADT names, and returns its result; -1 (`NOT_SUPPORTED`)
-/// without a conduit.
+/// Reads from here on how much time the host takes from this CPU, if it counts
+/// that.
+///
+/// The memory that it counts in is not among what the machine may use, and it
+/// does so whether it is asked or not. So there is nothing to end before
+/// another kernel starts.
+fn count_stolen_time() {
+    let fadt = power::fadt();
+    let call = |function: u32, about: u32| psci_call(&fadt, function.into(), about.into(), 0, 0);
+    let found = pv_time::find(call).and_then(|address| map_area(PhysAddr::new(address)));
+    if let Some(area) = found {
+        // SAFETY: it stays mapped, and nothing else is there.
+        unsafe { stolen_time::tell(percpu::this().id, area) };
+    }
+}
+
+/// Maps what the host counts at `address`, if this kernel knows the layout.
+pub(super) fn map_area(address: PhysAddr) -> Option<NonNull<Area>> {
+    let offset = address.as_u64() % PAGE_SIZE as u64;
+    let page = reserve_kernel_pages(1).ok()?;
+    let frame = PhysAddr::new(address.as_u64() - offset);
+    // Only a test writes there.
+    let flags = match cfg!(feature = "ktest") {
+        true => PageFlags::WRITE,
+        false => PageFlags::READ,
+    };
+    map(kernel_root(), page, frame, flags).ok()?;
+    let area = NonNull::new(VirtAddr::new(page.as_u64() + offset).as_ptr::<Area>())?;
+    // SAFETY: it is mapped for good, and aligned as `address` is.
+    let header = unsafe { area.as_ref() };
+    let read = |field: &AtomicU32| field.load(Ordering::Relaxed);
+    pv_time::is_known(read(&header.revision), read(&header.attributes)).then_some(area)
+}
+
+/// Makes the call `function`, of PSCI or another that goes the same way, with
+/// up to three arguments through the conduit the FADT names, and returns its
+/// result; -1 (`NOT_SUPPORTED`) without a conduit.
 pub(super) fn psci_call(fadt: &Fadt, function: u64, a: u64, b: u64, c: u64) -> i64 {
     let mut result = function;
     match fadt.psci {

@@ -10,6 +10,7 @@ extern crate alloc;
 pub mod ioprio;
 mod load;
 mod policy;
+pub mod pv_time;
 mod realtime;
 mod spell;
 mod steal;

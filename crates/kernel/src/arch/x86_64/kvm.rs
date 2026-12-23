@@ -98,20 +98,21 @@ pub(super) fn share_acknowledgements() {
 /// first. KVM stops when the CPU is reset.
 pub(super) fn count_stolen_time() {
     static AREAS: Once<Option<PhysAddr>> = Once::new();
+    const _: () = assert!(size_of::<[stolen_time::Area; MAX_CPUS]>() <= PAGE_SIZE);
 
     if features() & FEATURE_STEAL_TIME == 0 {
         return;
     }
-    let areas = AREAS.call_once(|| {
-        let page = frame::alloc_zeroed_frames(0)?;
+    let Some(areas) = AREAS.call_once(|| frame::alloc_zeroed_frames(0)) else {
+        return;
+    };
+    let cpu = percpu::this().id;
+    let area = areas.as_u64() + (cpu * size_of::<stolen_time::Area>()) as u64;
+    if let Some(area) = NonNull::new(PhysAddr::new(area).to_virt().as_ptr()) {
         // SAFETY: nobody else has the page, and it is never freed.
-        unsafe { stolen_time::tell(NonNull::new(page.to_virt().as_ptr())?) };
-        Some(page)
-    });
-    if let Some(areas) = areas {
-        let area = areas.as_u64() + (percpu::this().id * size_of::<stolen_time::Area>()) as u64;
-        write_msr(MSR_STEAL_TIME, area | STEAL_TIME_ENABLE);
+        unsafe { stolen_time::tell(cpu, area) };
     }
+    write_msr(MSR_STEAL_TIME, area | STEAL_TIME_ENABLE);
 }
 
 /// Acknowledges the interrupt being served, if KVM said that it looks for
