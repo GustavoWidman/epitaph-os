@@ -2006,6 +2006,18 @@ impl Preference {
         [value, least].map(|value| value.load(Ordering::Relaxed))
     }
 
+    /// The opposite of [`Preference::recorded`]. None for values that no
+    /// process has.
+    pub fn arrived(values: [i32; 2]) -> Option<Preference> {
+        let are_values = values.iter().all(|value| (SPARED..=1000).contains(value));
+        let [value, least] = values.map(AtomicI32::new);
+        are_values.then(|| Preference {
+            value,
+            least,
+            end: End::default(),
+        })
+    }
+
     /// Takes a new value. `EACCES` for one that takes privilege.
     pub fn set(&self, value: i32, privileged: bool) -> Result<(), Errno> {
         if !(SPARED..=1000).contains(&value) {

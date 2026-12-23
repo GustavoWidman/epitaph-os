@@ -25,8 +25,11 @@ use landlock::Scope;
 use vfs::PollEvents;
 
 use super::{
-    coredump, current, exit, group, limits::Counted, timers::Shot, trace, translation, with_thread,
-    Current, Group, Life, Notice, Pid, Process, Thread, ThreadSignals, NSIG, SS_DISABLE,
+    coredump, current, exit, group,
+    limits::{Counted, SIGNALS},
+    timers::Shot,
+    trace, translation, with_thread, Current, Group, Life, Notice, Pid, Process, Thread,
+    ThreadSignals, NSIG, SS_DISABLE,
 };
 use crate::{
     arch::{CurrentArch, SignalDelivery, TrapFrame, User, UserFrame},
@@ -435,6 +438,24 @@ pub(super) fn recorded<T: Show>(
     }
 }
 
+/// The opposite of [`recorded`], for a receiver of the user `uid`. The limit
+/// on signals that wait keeps none of them out, as it let them in before. None
+/// for a signal that there is not.
+pub(super) fn arrived(signals: &[handover::parts::Signal], uid: u32) -> Option<Pending> {
+    let mut pending = Pending::default();
+    for signal in signals {
+        let message = Message::arrived(signal)?;
+        let place = match message.signal().0 < FIRST_REALTIME {
+            true => Place::Free,
+            false => Place::Counted {
+                _held: SIGNALS.count(uid, u64::MAX)?,
+            },
+        };
+        pending.add(Queued { message, place }).ok()?;
+    }
+    Some(pending)
+}
+
 /// The calling thread makes a process. A signal to all processes of its group
 /// comes to the thread before it begins, or to the new process as well.
 ///
@@ -586,6 +607,20 @@ impl Message {
             info: info.as_bytes().try_into().expect("the size of siginfo_t"),
             is_claimed: *claimed,
         }
+    }
+
+    /// The opposite of [`Message::recorded`]. None if there is no such signal.
+    fn arrived(left: &handover::parts::Signal) -> Option<Message> {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let handover::parts::Signal { info, is_claimed } = left;
+        let message = Message {
+            info: Siginfo::read_from(info)?,
+            claimed: *is_claimed,
+            shot: None,
+            wide: false,
+        };
+        let is_signal = (1..=NSIG as u32).contains(&message.signal().0);
+        is_signal.then_some(message)
     }
 
     /// `info`, which the caller made up.

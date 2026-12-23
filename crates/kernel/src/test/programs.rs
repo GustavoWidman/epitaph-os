@@ -57,6 +57,11 @@ pub(super) const TESTS: &[Test] = &[
     ("a_page_nobody_keeps_is_seen", a_page_nobody_keeps_is_seen),
     ("memory_comes_back", memory_comes_back),
     ("has_all_of_a_process", process::has_all_of_a_process),
+    ("a_process_comes_back", process::a_process_comes_back),
+    (
+        "takes_no_process_that_it_cannot_run",
+        process::takes_no_process_that_it_cannot_run,
+    ),
     (
         "an_alarm_that_runs_out_stays",
         process::an_alarm_that_runs_out_stays,

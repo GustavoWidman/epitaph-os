@@ -13,6 +13,7 @@
 //! process.
 
 pub mod alarm;
+pub mod arrive;
 pub mod branches;
 pub mod bypass;
 mod clone;

@@ -86,6 +86,15 @@ impl Process {
         }
     }
 
+    /// The opposite of [`Process::recorded_alarm`], for a process that has
+    /// none. One that is due runs out at once.
+    pub(super) fn go_on_with_recorded_alarm(self: &Arc<Self>, left: &handover::parts::Timer) {
+        let handover::parts::Timer { next, interval } = *left;
+        let mut state = self.alarm.0.lock();
+        state.interval = Duration::from_nanos(interval);
+        state.armed = (next != 0).then(|| timer::arm(Instant::from_nanos(next), self.clone()));
+    }
+
     /// Sets the alarm, or takes it back for a zero value, and returns the
     /// old setting.
     pub fn set_alarm(self: &Arc<Self>, new: Setting) -> Setting {

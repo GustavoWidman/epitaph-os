@@ -23,6 +23,20 @@ use crate::{
     percpu, uaccess,
 };
 
+/// Whether a structure of `size` bytes can be at `address`.
+fn check_place(address: u64, size: u32) -> Result<(), Errno> {
+    // A structure of the first version's size has only its alignment, which
+    // is the same.
+    let fits = size as usize >= size_of::<Rseq>();
+    if !fits || !address.is_multiple_of(Rseq::ALIGN as u64) {
+        return Err(Errno::EINVAL);
+    }
+    if address == 0 || address > USER_END - u64::from(size) {
+        return Err(Errno::EFAULT);
+    }
+    Ok(())
+}
+
 /// What a thread registered. The thread itself changes it; the scheduler
 /// notes a switch while the thread does not run.
 #[derive(Default)]
@@ -43,15 +57,7 @@ impl Registration {
             self.check(address, size, signature)?;
             return Err(Errno::EBUSY);
         }
-        // A structure of the first version's size has only its alignment,
-        // which is the same.
-        let fits = size as usize >= size_of::<Rseq>();
-        if !fits || !address.is_multiple_of(Rseq::ALIGN as u64) {
-            return Err(Errno::EINVAL);
-        }
-        if address == 0 || address > USER_END - u64::from(size) {
-            return Err(Errno::EFAULT);
-        }
+        check_place(address, size)?;
         uaccess::write(address, &unregistered())?;
         self.size.store(size, Ordering::Relaxed);
         self.signature.store(signature, Ordering::Relaxed);
@@ -99,6 +105,22 @@ impl Registration {
             own.store(other.load(Ordering::Relaxed), Ordering::Relaxed);
         }
         self.start(parent.address.load(Ordering::Relaxed));
+    }
+
+    /// The registration that a thread had under the last kernel, by its
+    /// address, size and signature.
+    pub(super) fn arrived([address, size, signature]: [u64; 3]) -> Result<Registration, Errno> {
+        let registration = Registration::default();
+        if address != 0 {
+            let number = |value| u32::try_from(value).map_err(|_| Errno::EINVAL);
+            let size = number(size)?;
+            check_place(address, size)?;
+            registration.size.store(size, Ordering::Relaxed);
+            let signature = number(signature)?;
+            registration.signature.store(signature, Ordering::Relaxed);
+            registration.start(address);
+        }
+        Ok(registration)
     }
 
     fn start(&self, address: u64) {

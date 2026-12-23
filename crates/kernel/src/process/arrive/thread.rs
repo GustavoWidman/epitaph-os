@@ -1,0 +1,200 @@
+//! What a thread has to itself, but for its registers.
+
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU32, AtomicU64};
+
+use ::cred::{CapSet, Cred, Securebits, UserNs};
+use ::sched::{Policy, Scheduling};
+use abi::SigaltStack;
+use handover::parts;
+
+use super::{wrong, Made, Registration, Resources};
+use crate::{
+    arch::UserContext,
+    process::{
+        cred::Login,
+        signal::{self, Pending, UNBLOCKABLE},
+        slack::TimerSlack,
+        usage::{Events, FaultCounter, Faults, Io, IoCounter, Usage},
+        Counted, Process, Thread, ThreadSignals,
+    },
+    sched::{Split, Switches},
+    sync::{IrqSpinLock, SpinLock},
+    time::Instant,
+};
+
+/// The thread `left` of `process`, but for how it is scheduled.
+pub fn made(
+    left: &parts::Thread,
+    process: &Arc<Process>,
+    cred: Arc<Cred>,
+    resources: Resources,
+    context: UserContext,
+) -> Made<Thread> {
+    // Without `..`, as whoever adds a field has to see to it here.
+    let parts::Thread {
+        tid,
+        started,
+        name,
+        clear_child_tid,
+        robust_list,
+        rseq,
+        blocked,
+        alternate_stack: [ss_sp, ss_flags, ss_size],
+        pending: waiting,
+        memory_policy,
+        memory_nodes,
+        timer_slack,
+        io_priority,
+        has_no_new_privs,
+        is_over_limit,
+        persona,
+        login: [uid, session],
+        used,
+        // The caller sees to them.
+        process: _,
+        credentials: _,
+        umask: _,
+        // The task has them.
+        policy: _,
+        priority: _,
+        nice: _,
+        is_reset_on_fork: _,
+        affinity: _,
+    } = left;
+    let altstack = SigaltStack {
+        ss_sp: *ss_sp,
+        ss_flags: *ss_flags as u32 as i32,
+        ss_size: *ss_size,
+        ..crate::process::NO_ALTSTACK
+    };
+    let mut signals = ThreadSignals::new(blocked & !UNBLOCKABLE, altstack);
+    signals.pending = pending(waiting, &cred)?;
+    let counted = Counted::thread(cred.uid);
+    let mut thread = Thread::new(
+        *tid,
+        process.clone(),
+        cred,
+        Some(counted),
+        resources,
+        signals,
+        context,
+    );
+    let events = usage(used).events;
+    thread.started = Instant::from_nanos(*started);
+    thread.login = SpinLock::new(Login {
+        uid: *uid,
+        session: *session,
+    });
+    thread.no_new_privs = (*has_no_new_privs).into();
+    thread.over_nproc = (*is_over_limit).into();
+    thread.clear_child_tid = AtomicU64::new(*clear_child_tid);
+    thread.robust_list = AtomicU64::new(*robust_list);
+    let registration = Registration::arrived(*rseq);
+    thread.rseq = registration.map_err(|_| wrong("no place for rseq"))?;
+    thread.persona = AtomicU32::new(*persona);
+    thread.policy = AtomicU64::new(memory_nodes << 32 | u64::from(*memory_policy));
+    thread.timer_slack = TimerSlack::arrived(*timer_slack);
+    thread.shown_time = IrqSpinLock::new(usage(used).time);
+    thread.faults = FaultCounter::of(events.faults);
+    thread.io = IoCounter::of(events.io);
+    let priority = u16::try_from(*io_priority).map_err(|_| wrong("no such I/O priority"))?;
+    if priority != 0 {
+        thread.io_context.call_once(|| Arc::new(priority.into()));
+    }
+    thread.set_comm(name);
+    // It may have a signal to take, or have to learn its CPU.
+    thread.notify();
+    Ok(thread)
+}
+
+pub fn scheduling(left: &parts::Thread) -> Made<Scheduling> {
+    let policy = Policy::from_number(left.policy).ok_or(wrong("no such policy"))?;
+    let priorities = Policy::priorities(left.policy).map_err(|_| wrong("no such policy"))?;
+    let nice = i8::try_from(left.nice).ok();
+    let nice = nice.filter(|nice| (-20..=19).contains(nice));
+    if !(priorities.0..=priorities.1).contains(&left.priority) {
+        return Err(wrong("a priority that its policy does not have"));
+    }
+    Ok(Scheduling {
+        policy,
+        priority: left.priority as u8,
+        nice: nice.ok_or(wrong("no such nice value"))?,
+        reset_on_fork: left.is_reset_on_fork,
+    })
+}
+
+/// The signals `waiting` for a thread or a process with `cred`.
+pub fn pending(waiting: &[parts::Signal], cred: &Cred) -> Made<Pending> {
+    signal::arrived(waiting, cred.uid).ok_or(wrong("no such signal"))
+}
+
+pub fn credentials(left: &parts::Credentials) -> Made<Cred> {
+    // Without `..`, as whoever adds a field has to see to it here.
+    let parts::Credentials {
+        number: _,
+        users: [uid, euid, suid, fsuid],
+        groups: [gid, egid, sgid, fsgid],
+        others,
+        inheritable,
+        permitted,
+        effective,
+        bounding,
+        ambient,
+        securebits,
+    } = left;
+    if !others.is_sorted() {
+        return Err(wrong("groups out of order"));
+    }
+    let securebits = Securebits::from_bits(*securebits);
+    Ok(Cred {
+        uid: *uid,
+        gid: *gid,
+        euid: *euid,
+        egid: *egid,
+        suid: *suid,
+        sgid: *sgid,
+        fsuid: *fsuid,
+        fsgid: *fsgid,
+        groups: others[..].into(),
+        inheritable: CapSet::from_bits(*inheritable),
+        permitted: CapSet::from_bits(*permitted),
+        effective: CapSet::from_bits(*effective),
+        bounding: CapSet::from_bits(*bounding),
+        ambient: CapSet::from_bits(*ambient),
+        securebits: securebits.ok_or(wrong("no such securebits"))?,
+        user_ns: UserNs::INITIAL,
+        domain: None,
+    })
+}
+
+/// All but the most in memory, which the process has.
+pub fn usage(left: &parts::Usage) -> Usage {
+    // Without `..`, as whoever adds a field has to see to it here.
+    let parts::Usage {
+        time: [user, system],
+        faults: [minor, major],
+        switches: [voluntary, involuntary],
+        io: [read, written, reads, writes, disk_read, disk_written, cancelled],
+    } = *left;
+    Usage {
+        time: Split { user, system },
+        events: Events {
+            faults: Faults { minor, major },
+            switches: Switches {
+                voluntary,
+                involuntary,
+            },
+            io: Io {
+                disk_read,
+                disk_written,
+                cancelled,
+                read,
+                written,
+                reads,
+                writes,
+            },
+        },
+        most_resident: 0,
+    }
+}

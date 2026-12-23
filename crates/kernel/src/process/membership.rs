@@ -109,7 +109,9 @@ impl Process {
 
     /// Makes `task` the first thread of the process, which nobody forked.
     pub(crate) fn begin_with(&self, task: &Arc<Task>) {
-        add(&mut self.threads.lock(), task);
+        let mut threads = self.threads.lock();
+        add(&mut threads, task);
+        self.follow_time(task);
     }
 
     /// Takes `task`, which is ending, out of the threads; reports whether

@@ -33,6 +33,14 @@ impl Securebits {
         self.0
     }
 
+    /// None if `bits` has any that is no flag and no lock.
+    pub const fn from_bits(bits: u32) -> Option<Securebits> {
+        match bits & !(Securebits::FLAGS | Securebits::LOCKS) {
+            0 => Some(Securebits(bits)),
+            _ => None,
+        }
+    }
+
     pub const fn has(self, flag: Securebits) -> bool {
         self.0 & flag.0 == flag.0
     }

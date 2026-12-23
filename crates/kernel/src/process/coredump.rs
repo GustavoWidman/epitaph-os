@@ -156,6 +156,15 @@ impl Choice {
         self.filter.store(filter.0, Ordering::Relaxed);
     }
 
+    /// What [`Choice::dumpable`] and [`Choice::filter`] were under the last
+    /// kernel. None for a choice that there is not.
+    pub(super) fn arrived(dumpable: u32, filter: u32) -> Option<Choice> {
+        Dumpable::from_raw(dumpable).map(|dumpable| Choice {
+            dumpable: AtomicU32::new(dumpable as u32),
+            filter: AtomicU32::new(filter),
+        })
+    }
+
     /// The memory of a child, and of the next program, starts with what
     /// `other` has.
     pub(super) fn inherit(&self, other: &Choice) {

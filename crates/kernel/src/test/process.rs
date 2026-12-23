@@ -282,7 +282,8 @@ fn places_go_unlocked(change: fn(&Arc<Gone>), look: fn(&Process)) -> TestResult 
 pub(super) struct Lone {
     pub(super) process: Arc<Process>,
     pub(super) task: Arc<Task>,
-    number: pid::NewPid,
+    /// Unless the table of processes has it.
+    number: Option<pid::NewPid>,
 }
 
 impl Lone {
@@ -314,8 +315,18 @@ impl Lone {
         Ok(Lone {
             process,
             task,
-            number,
+            number: Some(number),
         })
+    }
+
+    /// The process of `task`, its only thread, which nobody wakes.
+    pub(super) fn of(task: Arc<Task>) -> Lone {
+        let process = task.user().expect("a user task").process().clone();
+        Lone {
+            process,
+            task,
+            number: None,
+        }
     }
 
     pub(super) fn thread(&self) -> &process::Thread {
