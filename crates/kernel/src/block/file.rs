@@ -366,7 +366,7 @@ impl FileOps for BlockFile {
             }
             FS_IOC_GETLBMD_CAP => uaccess::write(arg, &[0u8; METADATA_CAP_BYTES])?,
             BLKRASET | BLKFRASET => {
-                process::require(Capability::SysAdmin)?;
+                process::require(Capability::SysAdmin).map_err(|_| Errno::EACCES)?;
                 disk.set_read_ahead(arg / (PAGE_SIZE as u64 / SECTOR_SIZE));
             }
             BLKROSET => {
