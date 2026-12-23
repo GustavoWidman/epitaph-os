@@ -292,9 +292,39 @@ impl<D: Device> Volume<D> {
         self.write(id, size, data)
     }
 
-    /// Replay checks the data of a direct write that is in the log, so
-    /// nothing may change in its place before a checkpoint has it.
+    /// Whether a [`store`](Self::store) of `len` bytes at `offset` begins with
+    /// a checkpoint, for which the caller waits with the volume. One that is
+    /// taken before spares others that wait. A full volume may need one
+    /// although this says no.
+    ///
+    /// It looks at the extents only if there is data since the last checkpoint
+    /// that did not go through the log.
+    pub fn needs_checkpoint(&self, id: u64, offset: usize, len: usize) -> Result<bool> {
+        if self.last_direct <= self.checkpoint_generation {
+            return Ok(false);
+        }
+        let end = offset.saturating_add(len);
+        let write = Write {
+            offset,
+            end,
+            size: self.inode(id)?.size,
+            logged: len < DIRECT,
+            stay: false,
+        };
+        self.is_unsettled(id, offset / BLOCK, end.div_ceil(BLOCK), &write)
+    }
+
     fn settle(&mut self, id: u64, start: usize, end: usize, write: &Write) -> Result<()> {
+        match self.is_unsettled(id, start, end, write)? {
+            true => self.checkpoint(),
+            false => Ok(()),
+        }
+    }
+
+    /// Replay checks the data of a direct write that is in the log, so
+    /// nothing may change in its place before a checkpoint has it. Whether
+    /// `write` would do that in the blocks `start..end`.
+    fn is_unsettled(&self, id: u64, start: usize, end: usize, write: &Write) -> Result<bool> {
         let mut index = start;
         while index < end {
             let Some((key, e, pos)) = self.extent(id, index)? else {
@@ -305,11 +335,13 @@ impl<D: Device> Volume<D> {
                 && e.birth > self.checkpoint_generation
                 && self.pages.get(e.block + pos as u32).is_none()
             {
-                return self.checkpoint();
+                #[cfg(test)]
+                assert!(e.birth <= self.last_direct);
+                return Ok(true);
             }
             index += e.count() - pos;
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Blocks of a file in `start..end` that no extent has.
@@ -817,6 +849,7 @@ impl<D: Device> Volume<D> {
                 NEW => {
                     let e = Extent::parse(value.as_deref().ok_or(Error::Corrupt)?)?;
                     self.given = self.given.wrapping_add(e.count() as u64);
+                    self.last_direct = self.last_direct.max(e.birth);
                     if replay {
                         self.space.claim(e.block, e.count() as u32)?;
                     }

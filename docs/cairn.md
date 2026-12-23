@@ -74,7 +74,7 @@ A checkpoint runs when the log is a third full, when changes take much memory, o
 Copy on write is what makes such filesystems slow for databases: a page that is overwritten moves, the file falls into pieces, and each page written drags the path to it along. Cairn writes new data to new places only where that costs nothing:
 
 - A write that covers a whole extent, or at least 64 KiB, goes to new blocks.
-- A smaller overwrite goes to the log with its data. At the checkpoint the last version of each page goes to where the page was. A power cut in the middle of that does no harm, as the log still has it. So it may also go there earlier, once a flush has made its record durable.
+- A smaller overwrite goes to the log with its data. At the checkpoint the last version of each page goes to where the page was. A power cut in the middle of that does no harm, as the log still has it. So it may also go there earlier, once a flush has made its record durable. A checkpoint comes first if a large write put those blocks in new places since the last one: a replay compares them with the checksums of that write, so they have to stay as they are until then.
 - If the old blocks are shared with another file or belong to a snapshot, the page goes to new blocks at the checkpoint.
 
 So a file that is overwritten at random keeps its shape, a page that changes ten times between two checkpoints is written once to its place, and a write of up to 1 MiB is atomic. A database that knows that (`statx` says so with `STATX_WRITE_ATOMIC`) can stop writing page images to its own log. PostgreSQL calls that `full_page_writes = off`. The price is that such a page is written twice, once in a row with everything else.

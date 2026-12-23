@@ -525,6 +525,9 @@ pub struct Volume<D> {
     is_double: bool,
     generation: u64,
     checkpoint_generation: u64,
+    /// The greatest birth of an extent that got its data without the log. Up
+    /// to the last checkpoint's, no overwrite needs a new one.
+    last_direct: u64,
     next: u64,
     head: u32,
     used: u32,
@@ -568,6 +571,7 @@ impl<D: Device> Volume<D> {
             is_double: false,
             generation: 0,
             checkpoint_generation: 0,
+            last_direct: 0,
             next: ROOT + 1,
             head: 0,
             used: 0,
