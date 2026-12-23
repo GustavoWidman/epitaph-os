@@ -33,7 +33,8 @@ use core::{
     marker::PhantomData,
     ptr::null_mut,
     sync::atomic::{
-        AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+        fence, AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize,
+        Ordering,
     },
     time::Duration,
 };
@@ -201,6 +202,8 @@ pub fn close(account: &Account) {
     debug_assert_eq!(account.owner.payers.load(Ordering::Relaxed), 0);
     empty_stocks(account);
     let number = account.owner.number();
+    // Goes with that of `give_first`.
+    fence(Ordering::SeqCst);
     mm::empty_bytes(|ahead| ahead == number);
     note_claims(account, false);
     if account.retire() {
@@ -506,7 +509,31 @@ pub fn give_bytes(ahead: Option<&Bytes>, number: u32, size: u32) {
     match ahead.and_then(|ahead| ahead.put(number, size)) {
         Some(0) => {}
         Some(pages) => give(number, Kind::Object, pages),
-        None => loosen(number, size),
+        None => give_first(ahead, number, size),
+    }
+}
+
+/// [`give_bytes`] of an account that the CPU has nothing of yet. Another CPU
+/// makes objects for that group which this one frees, so more will come, and
+/// adding each to what the account has loose would make both CPUs wait for it.
+///
+/// An account whose group is gone gets its bytes at once, as nobody would ask
+/// for them again. It has no payer by the time that [`close`] looks at what
+/// the CPUs have, so either that finds the bytes, or they are taken out here.
+#[inline(never)]
+fn give_first(ahead: Option<&Bytes>, number: u32, size: u32) {
+    let is_paid = || held(number).owner.payers.load(Ordering::Relaxed) > 0;
+    let Some(ahead) = ahead.filter(|_| is_paid()) else {
+        return loosen(number, size);
+    };
+    if let Some((other, bytes)) = ahead.put_first(number, size) {
+        loosen(other, bytes);
+    }
+    fence(Ordering::SeqCst);
+    if !is_paid() {
+        if let Some((_, bytes)) = ahead.empty(number) {
+            loosen(number, bytes);
+        }
     }
 }
 
@@ -522,6 +549,21 @@ pub(crate) fn give_object(number: u32, size: u32) {
     if number != 0 && mm::with_bytes(|ahead| give_bytes(Some(ahead), number, size)).is_none() {
         give_bytes(None, number, size);
     }
+}
+
+/// Whether the group of `thread` keeps to `max` pages without the end of a
+/// process.
+#[cfg(feature = "ktest")]
+pub(crate) fn fits(thread: &Thread, max: u64) -> bool {
+    let Some(account) = thread.process().membership().payer().account() else {
+        return false;
+    };
+    account.configure(Settings {
+        max,
+        ..Settings::DEFAULT
+    });
+    let short = Short::Group(&account);
+    short.excess(0) == 0 || matches!(make_room(short, 0, false), Room::Made)
 }
 
 /// Gives back `bytes` of account `number` that no CPU keeps. Whole pages do
@@ -941,6 +983,13 @@ fn empty_stocks(account: &Account) {
     }
 }
 
+/// Gives back the bytes that other CPUs have ahead of the pages of `account`
+/// and below it, and waits for that. The caller may sleep.
+fn collect_bytes(account: &Account) {
+    let within = |number| find(number).is_some_and(|found| found.is_within(account));
+    mm::collect_bytes(within);
+}
+
 /// The pages that are in use of `account` and below it.
 pub fn used(account: &Account) -> u64 {
     let stocked = percpu::all().map(|cpu| match cpu.stock.get() {
@@ -1339,6 +1388,17 @@ impl<'a> Short<'a> {
         }
     }
 
+    /// Gives back what other CPUs have ahead of its pages, up to 4 pages
+    /// each: a good part of what a small group may have, but too little to
+    /// interrupt all of them for while something else could go. This CPU, which
+    /// runs the group, keeps its own for the next objects, as the kernel would
+    /// charge a page past the limit for them.
+    fn collect_bytes(self) {
+        if let Short::Group(account) = self {
+            collect_bytes(account);
+        }
+    }
+
     /// Its pages of files.
     fn files(self) -> u64 {
         match self {
@@ -1414,6 +1474,7 @@ fn room_for(short: Short, pages: u64, busy: bool) -> Room {
     }
     static ENDING: Mutex<()> = Mutex::new(());
     let _ending = ENDING.lock();
+    short.collect_bytes();
     short.empty_stocks();
     if short.excess(pages) == 0 {
         return Room::Made;

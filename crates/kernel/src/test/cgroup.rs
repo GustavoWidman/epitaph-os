@@ -9,7 +9,10 @@ use core::{
     time::Duration,
 };
 
-use ::cgroup::{memory::Kind, Effect, File, Id, ROOT};
+use ::cgroup::{
+    memory::{Kind, PLACES},
+    Effect, File, Id, ROOT,
+};
 use abi::{AtFlags, OpenFlags, WatchMask, AT_FDCWD};
 use cred::UserNs;
 use vfs::{
@@ -25,8 +28,9 @@ use crate::{
         memory, with_tree,
     },
     dev,
-    mm::{frame, user::AddressSpace, PAGE_SIZE},
+    mm::{self, frame, user::AddressSpace, PAGE_SIZE},
     namespace::{CgroupNs, Namespaces},
+    percpu::{self, CpuSet},
     process::{self, init::orphan, membership::Birthplace, pid, Mm, Process},
     sched::Task,
     sync::IrqSpinLock,
@@ -39,6 +43,8 @@ pub(super) const TESTS: &[Test] = &[
     ("races", races),
     ("memory_races", memory_races),
     ("object_races", object_races),
+    ("objects_outlive_groups", objects_outlive_groups),
+    ("bytes_make_room", bytes_make_room),
 ];
 
 type Result<T> = core::result::Result<T, &'static str>;
@@ -630,4 +636,81 @@ fn object_races() -> TestResult {
         crate::sched::yield_now();
     }
     Ok(())
+}
+
+/// Waits a moment until `is_so`, or fails with `why`.
+fn soon(is_so: impl Fn() -> bool, why: &'static str) -> TestResult {
+    let until = crate::time::now() + Duration::from_secs(1);
+    while !is_so() {
+        check(crate::time::now() < until, why)?;
+        crate::sched::yield_now();
+    }
+    Ok(())
+}
+
+/// Groups go while objects of them are left, one after the other. The CPUs
+/// give back what they have ahead of each, and of no other, and do not keep
+/// what the objects had once those are free.
+fn objects_outlive_groups() -> TestResult {
+    let accounts = memory::accounts();
+    let world = World::new()?;
+    world.control(ROOT, b"+memory")?;
+    let make = |name: usize| {
+        let path = format!("/{name}");
+        let (payer, _) = parent_in(&world, &path)?;
+        let object = memory::take_object_of(payer.thread(), 1024);
+        check(mm::has_bytes(object), "the rest of a page went")?;
+        Ok((path, payer, object))
+    };
+    // The last ones have a place each, on one CPU or on several.
+    let groups = (0..2 * PLACES).map(make).collect::<Result<Vec<_>>>()?;
+    let numbers: Vec<u32> = groups.iter().map(|group| group.2).collect();
+    let first_kept = numbers.len() - PLACES;
+    for (at, (path, payer, object)) in groups.into_iter().enumerate() {
+        payer.end();
+        world.remove(&path).map_err(|_| "a group stays busy")?;
+        soon(|| !mm::has_bytes(object), "a CPU keeps bytes of a group")?;
+        let mut others = numbers[first_kept.max(at + 1)..].iter();
+        check(
+            others.all(|&other| mm::has_bytes(other)),
+            "the bytes of another group went",
+        )?;
+    }
+    check(
+        memory::accounts() >= accounts + numbers.len(),
+        "an account went before its object",
+    )?;
+    for number in numbers {
+        memory::give_object(number, 1024);
+        check(!mm::has_bytes(number), "bytes of a group that is gone")?;
+    }
+    soon(|| memory::accounts() == accounts, "an account is left")
+}
+
+/// What other CPUs have ahead of a group's pages goes before a process of the
+/// group has to end.
+fn bytes_make_room() -> TestResult {
+    let world = World::new()?;
+    world.control(ROOT, b"+memory")?;
+    let (payer, _) = parent_in(&world, "/a")?;
+    let payer = Arc::new(payer);
+    let cpus = percpu::all().count();
+    for cpu in 0..cpus {
+        let payer = payer.clone();
+        let join = Join::new();
+        join.spawn_on(CpuSet(1 << cpu), move || {
+            let number = memory::take_object_of(payer.thread(), 1024);
+            memory::give_object(number, 1024);
+            check(mm::has_bytes(number), "the CPU keeps no bytes")
+        })?;
+        join.wait(1)?;
+    }
+    check(
+        // The page that this CPU has ahead is for the group's next objects.
+        memory::fits(payer.thread(), 1),
+        "a CPU has pages of a full group",
+    )?;
+    let payer = Arc::try_unwrap(payer).map_err(|_| "a thread is left")?;
+    payer.end();
+    world.remove("/a").map_err(|_| "a group stays busy")
 }

@@ -10,7 +10,7 @@ use abi::Errno;
 
 use super::{
     amount, limit, line, Account, Bytes, Kind, Loose, Protection, Settings, Stock, SwapEvent,
-    BATCH, NO_LIMIT,
+    BATCH, NO_LIMIT, PLACES,
 };
 
 fn account(
@@ -299,7 +299,7 @@ fn a_line_of_accounts_goes_one_after_the_other() {
 }
 
 #[test]
-fn bytes_ahead_are_of_one_account() {
+fn bytes_ahead_are_of_their_account() {
     let ahead = Bytes::new();
     assert!(!ahead.take(1, 16));
     assert_eq!(ahead.take_of_page(1, 96), None);
@@ -308,13 +308,13 @@ fn bytes_ahead_are_of_one_account() {
     assert_eq!(ahead.put(1, 4000), Some(0));
     assert_eq!(ahead.put(2, 16), None, "the bytes of another");
     assert_eq!(ahead.take_of_page(1, 96), None);
+    assert_eq!(ahead.take_of_page(2, 1024), None, "both have a place");
     assert!(ahead.take(1, 8000), "what was left of two pages");
+    assert!(!ahead.take(1, 16));
+    assert!(ahead.take(2, 3072), "all of the other");
     assert_eq!(ahead.put(1, 8000), Some(0));
-    assert_eq!(ahead.take_of_page(2, 1024), Some((1, 8000)));
-    assert_eq!(ahead.account(), 2);
-    assert_eq!(ahead.empty(), Some((2, 3072)));
-    assert_eq!(ahead.empty(), None);
-    assert_eq!((ahead.account(), ahead.put(2, 16)), (0, None));
+    assert_eq!(ahead.empty(1), Some((1, 8000)));
+    assert_eq!((ahead.empty(1), ahead.empty(2)), (None, None));
 }
 
 #[test]
@@ -323,16 +323,72 @@ fn a_cpu_gives_back_what_it_has_too_much() {
     ahead.take_of_page(1, 2048);
     let pages: Vec<u32> = (0..16).filter_map(|_| ahead.put(1, 1024)).collect();
     assert_eq!(pages.iter().sum::<u32>(), 2);
-    assert_eq!(ahead.empty(), Some((1, 2048 + 16 * 1024 - 2 * 4096)));
+    assert_eq!(ahead.empty(1), Some((1, 2048 + 16 * 1024 - 2 * 4096)));
 }
 
-/// CPUs that make objects of two accounts and free those of each other. Each
-/// page that was charged comes back once nothing has any of it.
+/// An account that has no place gets the one that was not used for longest,
+/// whatever it was used for, and a free one before that.
+#[test]
+fn a_new_account_takes_the_place_unused_for_longest() {
+    let ahead = Bytes::new();
+    let places = PLACES as u32;
+    for account in 1..=places {
+        assert_eq!(ahead.put_first(account, 100 * account), None, "a free one");
+    }
+    assert!(ahead.take(1, 16), "1 is used again");
+    assert_eq!(ahead.put(2, 16), Some(0), "and 2");
+    let gone = ahead.put_first(places + 1, 16);
+    assert_eq!(gone, Some((3, 300)));
+    let gone = ahead.take_of_page(places + 2, 4080);
+    let next = if places > 3 { (4, 400) } else { (1, 84) };
+    assert_eq!(gone, Some(next));
+    assert!(ahead.has(2) && ahead.has(places + 1) && ahead.has(places + 2));
+
+    assert_eq!(ahead.empty(2), Some((2, 216)));
+    assert_eq!(ahead.put_first(places + 3, 16), None, "the free one");
+}
+
+#[test]
+fn a_cpu_gives_only_what_it_is_asked_for() {
+    let ahead = Bytes::new();
+    for account in 1..=3 {
+        ahead.put_first(account, 100 * account);
+    }
+    let taken = || {
+        let mut taken = Vec::new();
+        ahead.empty_asked(|account, bytes| taken.push((account, bytes)));
+        taken
+    };
+    assert_eq!(taken(), []);
+    assert!(!ahead.ask(|account| account > 3) && !ahead.is_asked());
+    assert!(ahead.ask(|account| account == 2) && ahead.is_asked());
+    assert!(ahead.has(2), "until the CPU gives it");
+    assert_eq!(taken(), [(2, 200)]);
+    assert!(!ahead.is_asked() && ahead.has(1) && !ahead.has(2) && ahead.has(3));
+    assert_eq!(taken(), []);
+
+    // What went before the CPU looks, and whose place another account has.
+    assert!(ahead.ask(|account| account == 1));
+    assert_eq!(ahead.empty(1), Some((1, 100)));
+    (4..).take(PLACES - 1).for_each(|account| {
+        ahead.put_first(account, 50);
+    });
+    assert_eq!(taken(), []);
+    assert!(!ahead.is_asked());
+}
+
+/// CPUs that make objects of more accounts than they have places for and free
+/// those of each other, while another asks them for the bytes of one after
+/// the other. Each page that was charged comes back once nothing has any of
+/// it.
 #[test]
 fn all_pages_come_back_from_bytes() {
     const SIZES: [u32; 4] = [16, 112, 1280, 3072];
-    let charged = [const { AtomicUsize::new(0) }; 3];
-    let loose = [const { Loose::new() }; 3];
+    const ACCOUNTS: usize = PLACES + 2;
+    let charged = [const { AtomicUsize::new(0) }; ACCOUNTS + 1];
+    let loose = [const { Loose::new() }; ACCOUNTS + 1];
+    let cpus = [const { Bytes::new() }; 4];
+    let running = AtomicUsize::new(cpus.len());
     let objects = Mutex::new(Vec::new());
     let give = |account: u32, pages: u32| {
         charged[account as usize].fetch_sub(pages as usize, Ordering::Relaxed);
@@ -341,12 +397,11 @@ fn all_pages_come_back_from_bytes() {
         give(account, loose[account as usize].add(bytes));
     };
     thread::scope(|scope| {
-        for cpu in 0..4usize {
-            let (charged, objects) = (&charged, &objects);
+        for (cpu, ahead) in cpus.iter().enumerate() {
+            let (charged, objects, running) = (&charged, &objects, &running);
             scope.spawn(move || {
-                let ahead = Bytes::new();
                 for turn in 0..20_000 {
-                    let account = 1 + (turn / 64 + cpu as u32) % 2;
+                    let account = 1 + (turn / 64 + cpu as u32) % ACCOUNTS as u32;
                     let size = SIZES[(turn as usize * 7 + cpu) % SIZES.len()];
                     if !ahead.take(account, size) {
                         charged[account as usize].fetch_add(1, Ordering::Relaxed);
@@ -361,25 +416,41 @@ fn all_pages_come_back_from_bytes() {
                     if let Some((account, size)) = freed {
                         match ahead.put(account, size) {
                             Some(pages) => give(account, pages),
-                            None => loosen((account, size)),
+                            None => _ = ahead.put_first(account, size).map(loosen),
                         }
                     }
+                    ahead.empty_asked(|account, bytes| loosen((account, bytes)));
                 }
-                ahead.empty().map(loosen);
+                for account in 1..=ACCOUNTS as u32 {
+                    ahead.empty(account).map(loosen);
+                }
+                running.fetch_sub(1, Ordering::Relaxed);
             });
         }
+        scope.spawn(|| {
+            for turn in 0.. {
+                if running.load(Ordering::Relaxed) == 0 {
+                    break;
+                }
+                let wanted = 1 + turn % ACCOUNTS as u32;
+                for ahead in &cpus {
+                    ahead.ask(|account| account == wanted);
+                }
+                thread::yield_now();
+            }
+        });
     });
     let held = |account: u32| {
         let objects = objects.lock().unwrap();
         let sizes = objects.iter().filter(|object| object.0 == account);
         sizes.map(|object| object.1 as usize).sum::<usize>()
     };
-    for account in [1, 2] {
+    for account in 1..=ACCOUNTS as u32 {
         let pages = charged[account as usize].load(Ordering::Relaxed);
         assert_eq!(pages, held(account).div_ceil(4096), "and no more");
     }
     objects.lock().unwrap().drain(..).for_each(loosen);
-    assert_eq!(charged.map(AtomicUsize::into_inner), [0; 3]);
+    assert_eq!(charged.map(AtomicUsize::into_inner), [0; ACCOUNTS + 1]);
 }
 
 /// Accounts that use `pages`, each with `min` and `low`, below the one with

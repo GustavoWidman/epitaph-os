@@ -14,7 +14,7 @@ use core::fmt::Write;
 use abi::Errno;
 
 pub use self::account::{Account, Kind, SwapEvent, Tally, MOST_SWAP};
-pub use self::bytes::{Bytes, Loose};
+pub use self::bytes::{Bytes, Loose, PLACES};
 pub use self::protection::{Protection, Spare};
 pub use self::stock::Stock;
 use super::Result;

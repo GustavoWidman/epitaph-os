@@ -18,9 +18,9 @@ pub mod tally;
 pub mod tlb;
 pub mod user;
 
+pub use cache::{collect_bytes, drain_if_asked, empty_bytes, CpuCaches};
 #[cfg(feature = "ktest")]
-pub use cache::with_bytes;
-pub use cache::{drain_if_asked, empty_bytes, CpuCaches};
+pub use cache::{has_bytes, with_bytes};
 pub use heap::{bytes_taken, shared_size};
 #[cfg(feature = "ktest")]
 pub(crate) use heap::{slabs, Slabs, SLAB_SIZES};

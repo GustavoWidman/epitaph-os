@@ -39,10 +39,10 @@ pub(super) static CACHED_FRAMES: AtomicUsize = AtomicUsize::new(0);
 pub struct CpuCaches {
     frames: UnsafeCell<Stack<u32, FRAMES>>,
     objects: UnsafeCell<[Stack<*mut u8, OBJECTS>; CLASSES]>,
-    /// The bytes of a group's pages that its next objects take.
+    /// The bytes of a few groups' pages that their next objects take.
     bytes: Bytes,
-    /// What another CPU wants this one to empty: [`OBJECTS_AND_FRAMES`] or
-    /// [`BYTES`], or both.
+    /// What another CPU wants this one to empty: [`OBJECTS_AND_FRAMES`], or
+    /// those of the [`BYTES`] that it asked for, or both.
     drain: AtomicU8,
     /// Set while the owning CPU changes its caches.
     busy: AtomicBool,
@@ -160,6 +160,12 @@ pub fn with_bytes<R>(f: impl FnOnce(&Bytes) -> R) -> Option<R> {
     with(|caches| f(&caches.bytes))
 }
 
+/// Whether any CPU has bytes ahead of account `number`.
+#[cfg(feature = "ktest")]
+pub fn has_bytes(number: u32) -> bool {
+    percpu::all().any(|cpu| cpu.caches.bytes.has(number))
+}
+
 /// Runs `f` on this CPU's caches, or returns `None` when they are busy:
 /// this is an interrupt that landed while the CPU was changing them, or an
 /// allocation made from inside `f`. A task is not preempted, so it stays
@@ -214,19 +220,40 @@ pub fn drain_all() {
     }
 }
 
-fn ask(cpu: &PerCpu, what: u8) {
-    cpu.caches.drain.fetch_or(what, Ordering::Release);
-    smp::kick(cpu);
+/// Has every CPU give back what it charged ahead to the accounts that `wanted`
+/// picks by their numbers, and nothing else. Others do so a little later.
+pub fn empty_bytes(wanted: impl Fn(u32) -> bool) {
+    ask_for_bytes(percpu::all(), wanted, smp::kick);
 }
 
-/// Has every CPU give back what it charged ahead to an account that `wanted`
-/// picks by its number. Others do so a little later.
-pub fn empty_bytes(wanted: impl Fn(u32) -> bool) {
-    let me = percpu::this();
-    for cpu in percpu::all().filter(|cpu| wanted(cpu.caches.bytes.account())) {
-        match cpu.id == me.id {
-            true => _ = drain(BYTES),
-            false => ask(cpu, BYTES),
+/// [`empty_bytes`] of the CPUs but this one, which waits for them. The caller
+/// has interrupts on.
+pub fn collect_bytes(wanted: impl Fn(u32) -> bool) {
+    let me = percpu::this().id;
+    let others = || percpu::all().filter(|cpu| cpu.id != me);
+    ask_for_bytes(others(), wanted, smp::kick_now);
+    for cpu in others() {
+        while cpu.caches.bytes.is_asked() {
+            tlb::poll();
+            spin_loop();
+        }
+    }
+}
+
+fn ask_for_bytes(
+    cpus: impl Iterator<Item = &'static PerCpu>,
+    wanted: impl Fn(u32) -> bool,
+    kick: impl Fn(&PerCpu),
+) {
+    let me = percpu::this().id;
+    for cpu in cpus {
+        if !cpu.caches.bytes.ask(&wanted) {
+            continue;
+        }
+        cpu.caches.drain.fetch_or(BYTES, Ordering::Release);
+        match cpu.id == me {
+            true => drain_if_asked(),
+            false => kick(cpu),
         }
     }
 }
@@ -239,7 +266,7 @@ pub fn drain_if_asked() {
     // once it is done.
     let asked = caches.drain.load(Ordering::Acquire);
     if asked != 0 && drain(asked) {
-        caches.drain.fetch_and(!asked, Ordering::Release);
+        caches.drain.fetch_and(!(asked & !BYTES), Ordering::Release);
     }
 }
 
@@ -251,9 +278,9 @@ fn drain(what: u8) -> bool {
         return false;
     }
     if what & BYTES != 0 {
-        if let Some((account, bytes)) = caches.bytes.empty() {
-            memory::loosen(account, bytes);
-        }
+        // First, so that what is asked for from here on is not forgotten.
+        caches.drain.fetch_and(!BYTES, Ordering::AcqRel);
+        caches.bytes.empty_asked(memory::loosen);
     }
     if what & OBJECTS_AND_FRAMES != 0 {
         // SAFETY: `busy` keeps every other user of the caches away.
