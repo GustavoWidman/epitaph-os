@@ -39,7 +39,7 @@ use crate::{
     namespace::{Namespace, Net, NetNs},
     poll::Head,
     process::{cred, signal::Restart},
-    sync::{IrqSpinLock, Published},
+    sync::{IrqSpinLock, Mutex, Published},
     uaccess,
 };
 
@@ -80,8 +80,9 @@ const IFREQ: usize = 40;
 const NOBODY: u32 = u32::MAX;
 
 /// Held while a file joins a device, leaves it or goes, so that nobody joins
-/// one that goes with its last queue. Taken before every other lock here.
-static JOINING: IrqSpinLock<()> = IrqSpinLock::new(());
+/// one that goes with its last queue. Taken before every other lock here, and
+/// before the one for what stands where, which may sleep.
+static JOINING: Mutex<()> = Mutex::new(());
 
 /// The queues of a device.
 #[derive(Clone, Default)]
