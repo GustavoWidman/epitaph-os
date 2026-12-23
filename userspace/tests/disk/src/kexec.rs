@@ -37,6 +37,8 @@ const LAST: u32 = 6;
 const OTHER: RangeInclusive<u32> = 3..=5;
 /// Those that the last kernel leaves a record without a program.
 const KEPT: RangeInclusive<u32> = 4..=5;
+/// Has the kernel that takes programs damage the bitmap that it leaves.
+const DAMAGED: &str = "epitaph.handover=damaged";
 /// What a kernel logs that has read one.
 const GOES_ON: &str = "goes on from the last kernel, with 0 programs";
 /// The start that loads the next kernel while no free memory is in one piece.
@@ -162,6 +164,9 @@ fn start() {
         mount_at(name, target);
     }
     let number = number();
+    if command_line().split_whitespace().any(|it| it == DAMAGED) {
+        start_damaged(number);
+    }
     if number == 1 {
         must(fs::create_dir(DIR), "making the directory of the records");
         fill_disks();
@@ -194,6 +199,24 @@ fn start() {
     let why = io::Error::last_os_error();
     say(&format!("start {} failed: {why}", number + 1));
     std::process::exit(1);
+}
+
+/// Has the second kernel leave a damaged bitmap to the third, which must stop.
+fn start_damaged(number: u32) -> ! {
+    let flags = match number {
+        1 => 0,
+        2 => KEEP_PROGRAMS,
+        _ => fail("a kernel goes on from a damaged bitmap"),
+    };
+    let kernel = open(OTHER_KERNEL);
+    must(
+        load_with(&kernel, INITRAMFS, number + 1, flags),
+        "loading a kernel",
+    );
+    // SAFETY: it takes no pointer.
+    unsafe { reboot(CMD_KEXEC) };
+    let why = io::Error::last_os_error();
+    fail(format!("start {} failed: {why}", number + 1));
 }
 
 /// Goes on as the service manager, which has one service: it asks for the

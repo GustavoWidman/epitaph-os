@@ -12,4 +12,6 @@ pub(crate) use command::{
 };
 pub(crate) use disk::{drive_args, null_drive_args, DiskDevice, Drive, RNG_ARGS};
 pub(crate) use exception::run_exception_test;
-pub(crate) use output::{spawn_stderr_reader, spawn_stdout_reader, QemuOutput};
+pub(crate) use output::{
+    spawn_stderr_reader, spawn_stdout_reader, wait_for_serial_contains, QemuOutput,
+};

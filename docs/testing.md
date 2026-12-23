@@ -486,6 +486,7 @@ Each start records the memory, CPUs, disks, cards and firmware it finds, leaves 
 | `kexec::firmware` | Every start reads the same SMBIOS table and, through the firmware's runtime services, the same variables. |
 | `kexec::files` | The files of all starts are whole. |
 | `kexec::fsck` | `e2fsck -fn` finds the root clean. |
+| `kexec::damage` | On a machine of its own, where `epitaph.handover=damaged` has the second kernel change a bit of the bitmap that it leaves, the third stops with the reason before it takes any memory. |
 
 The console says how long each start took, from just before the call to the first instruction of the next first process, by the counter of the CPU, which goes on meanwhile:
 

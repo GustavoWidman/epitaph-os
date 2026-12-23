@@ -22,6 +22,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use ::cred::Capability;
 use abi::Errno;
 
+#[cfg(feature = "handover")]
+use crate::cmdline;
 use crate::{
     arch::kexec::{mask_lines, quiet_cpu, quiet_platform},
     block::Shutdown,
@@ -157,6 +159,11 @@ pub fn start() -> Errno {
     };
     // While everything still runs: what fails here changes nothing.
     let _programs = match next.leave_programs(find_programs) {
+        #[cfg(feature = "handover")]
+        Ok(Some(mut programs)) if cmdline::value("epitaph.handover") == Some("damaged") => {
+            programs.damage();
+            Some(programs)
+        }
         Ok(programs) => programs,
         Err(why) => {
             *NEXT.lock() = Some(next);
