@@ -6,8 +6,9 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
-use std::net::{TcpListener, TcpStream, UdpSocket};
-use std::time::Duration;
+use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use cases::identity::expect;
 use cases::net::*;
@@ -43,6 +44,7 @@ fn main() {
     refused(&here, &router, &there);
     fragments(&here, &router, &there);
     connections(&here, &there);
+    established(&here, &there);
     lost(&here);
     lists(&here);
     links(&here);
@@ -212,6 +214,55 @@ fn connections(here: &Machine, there: &Machine) {
             &[("Tcp PassiveOpens", 1), ("Tcp OutRsts", 1)],
         ],
     );
+}
+
+/// `CurrEstab` has each end of a connection from the handshake until that end
+/// closes it or is reset.
+fn established(here: &Machine, there: &Machine) {
+    let count = |machine: &Machine| counters(machine)["Tcp CurrEstab"];
+    let counts = |at: [i64; 2], what: &str| {
+        let end = Instant::now() + Duration::from_secs(2);
+        while [count(here), count(there)] != at && Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
+        }
+        expect([count(here), count(there)], at, what);
+    };
+    counts([0, 0], "before");
+    let listener = there.on(|| must(TcpListener::bind("10.6.0.2:80"), "listen"));
+    let connect = || here.on(|| must(TcpStream::connect("10.6.0.2:80"), "connect"));
+    let accept = || must(listener.accept(), "accept").0;
+    let client = connect();
+    counts([1, 1], "not accepted yet");
+    let server = accept();
+    counts([1, 1], "accepted");
+    must(client.shutdown(Shutdown::Write), "shutdown");
+    counts([0, 1], "one end closed");
+    must(server.shutdown(Shutdown::Write), "shutdown");
+    counts([0, 0], "both ends closed");
+    drop((client, server));
+    let (client, server) = (connect(), accept());
+    let at_once = Linger {
+        onoff: 1,
+        seconds: 0,
+    };
+    let set = set_opt(&client, SOL_SOCKET, SO_LINGER, &at_once);
+    must(set, "SO_LINGER");
+    counts([1, 1], "another");
+    drop(client);
+    counts([0, 0], "reset");
+    drop(server);
+    let refused = here.on(|| TcpStream::connect("10.6.0.2:81"));
+    must_fail(refused, 111, "nobody listens");
+    counts([0, 0], "refused");
+
+    let local = here.on(|| must(TcpListener::bind("127.0.0.1:80"), "listen"));
+    let client = here.on(|| must(TcpStream::connect("127.0.0.1:80"), "connect"));
+    let (server, _) = must(local.accept(), "accept");
+    counts([2, 0], "both ends here");
+    drop(server);
+    counts([1, 0], "one is left");
+    drop(client);
+    counts([0, 0], "none is left");
 }
 
 /// Datagrams that nobody has room for.
