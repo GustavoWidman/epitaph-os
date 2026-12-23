@@ -46,10 +46,10 @@ impl Table {
         self.spare.clear();
         read(&mut self.spare)?;
         let (gone, came) = differences(&self.text, &self.spare);
-        let gone = gone.into_iter().filter_map(parse);
+        let gone = gone.into_iter().filter_map(mount);
         let changes = Changes {
             whole: false,
-            came: came.into_iter().filter_map(parse).collect(),
+            came: came.into_iter().filter_map(mount).collect(),
             gone: gone.map(|mounted| mounted.place).collect(),
         };
         mem::swap(&mut self.text, &mut self.spare);
@@ -68,7 +68,7 @@ impl Table {
     pub fn whole(&self) -> Changes {
         Changes {
             whole: true,
-            came: lines(&self.text).filter_map(parse).collect(),
+            came: lines(&self.text).filter_map(mount).collect(),
             gone: Vec::new(),
         }
     }
@@ -133,6 +133,25 @@ fn common<'a>(
         same += a.len();
     }
     same
+}
+
+/// Whether nothing is mounted at `place` but an autofs, by the table `text`.
+pub fn only_waits(text: &[u8], place: &str) -> bool {
+    let here = lines(text).filter_map(parse).filter(|it| it.place == place);
+    let mut waits = here.map(|mounted| mounted.is_autofs()).peekable();
+    waits.peek().is_some() && waits.all(|it| it)
+}
+
+impl Mounted {
+    /// It is no mount of its own, but waits for one.
+    fn is_autofs(&self) -> bool {
+        self.kind == "autofs"
+    }
+}
+
+/// A line of the table that is a mount.
+fn mount(line: &[u8]) -> Option<Mounted> {
+    parse(line).filter(|mounted| !mounted.is_autofs())
 }
 
 /// Parses `id parent major:minor root place options tags... - type source
@@ -249,6 +268,25 @@ mod tests {
         assert_eq!(update(&mut table, &of("rw,nosuid")), both);
         assert_eq!(table.whole().came[1].options, "rw,nosuid");
         assert_eq!(update(&mut table, &of("rw")), both);
+    }
+
+    #[test]
+    fn an_automount_is_no_mount() {
+        let mut table = Table::default();
+        let waits = "2 1 0:2 / /a rw - autofs systemd-1 rw,fd=9\n";
+        let nothing = (vec![], vec![]);
+        assert_eq!(update(&mut table, waits), nothing);
+        let both = waits.to_string() + &line(3, "/a", "rw");
+        let mounted = (vec!["/a".to_string()], vec![]);
+        assert_eq!(update(&mut table, &both), mounted);
+        assert_eq!(update(&mut table, waits), (vec![], vec!["/a".to_string()]));
+        assert_eq!(update(&mut table, ""), nothing);
+        update(&mut table, &both);
+        assert_eq!(table.whole().came.len(), 1);
+        for (text, is_alone) in [(waits, true), (&both, false), ("", false)] {
+            assert_eq!(only_waits(text.as_bytes(), "/a"), is_alone, "{text}");
+            assert!(!only_waits(text.as_bytes(), "/b"));
+        }
     }
 
     #[test]
