@@ -37,6 +37,10 @@ use crate::{
 const PAGE: u64 = PAGE_SIZE as u64;
 const WORD: usize = size_of::<u64>();
 
+/// How many times the length of the record the next kernel needs to read it: it
+/// has the bytes and what they say at once.
+const READING: u64 = 2;
+
 /// A record that has a reference to each frame that it names, and the address
 /// spaces that those are from.
 pub struct Holding {
@@ -79,8 +83,9 @@ pub struct Programs {
 
 impl Programs {
     /// Writes `holding` and what leads to it, and `page` last. Reads all of it
-    /// again as the next kernel will.
-    pub fn leave(holding: Holding, page: &mut Memory) -> Result<Self, Errno> {
+    /// again as the next kernel will. That one finds `usable` pages, those of
+    /// the programs among them.
+    pub fn leave(holding: Holding, page: &mut Memory, usable: u64) -> Result<Self, Errno> {
         let (record, record_sum) = write_record(holding.record())?;
         let mut bitmap = Bitmap::new(frames_end())?;
         let lists = [list(&record)?, list(&bitmap.memory)?];
@@ -91,6 +96,16 @@ impl Programs {
             frames.extend(own.chain(frames_in(&bitmap.memory)));
             frames
         };
+        // It could not refuse any more.
+        let kept = holding.frames().chain(own.iter().cloned());
+        let kept: u64 = kept.map(|frames| frames.end - frames.start).sum();
+        if usable.saturating_sub(kept) < (READING * record_sum.len).div_ceil(PAGE) {
+            log!(
+                Error,
+                "Epitaph cannot leave its programs: no memory to read them again"
+            );
+            return Err(Errno::ENOMEM);
+        }
         for frames in holding.frames().chain(own) {
             bitmap.mark(frames)?;
         }

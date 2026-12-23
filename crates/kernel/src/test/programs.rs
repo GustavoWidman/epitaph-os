@@ -43,6 +43,7 @@ pub(super) const TESTS: &[Test] = &[
     ("marks_what_somebody_owns", marks_what_somebody_owns),
     ("marks_the_pages_of_a_program", marks_the_pages_of_a_program),
     ("damage_is_seen", damage_is_seen),
+    ("the_next_kernel_can_read_it", the_next_kernel_can_read_it),
     (
         "no_memory_leaves_all_as_it_was",
         no_memory_leaves_all_as_it_was,
@@ -175,7 +176,7 @@ fn page() -> Result<Memory, &'static str> {
 }
 
 fn leave(page: &mut Memory) -> Result<Programs, &'static str> {
-    Programs::leave(holding(), page).map_err(|_| "leaving no program failed")
+    Programs::leave(holding(), page, u64::MAX).map_err(|_| "leaving no program failed")
 }
 
 /// What `record` says of page `page` of `owner`.
@@ -226,7 +227,8 @@ fn marks_the_pages_of_a_program() -> TestResult {
 /// The frames that are not free are those that have an owner, and no others.
 fn marks_what_is_owned(holding: Holding) -> TestResult {
     let mut page = page()?;
-    let programs = Programs::leave(holding, &mut page).map_err(|_| "leaving it failed")?;
+    let programs =
+        Programs::leave(holding, &mut page, u64::MAX).map_err(|_| "leaving it failed")?;
     let left = read(&page).map_err(|_| "it cannot be read")?;
     let owned = joined(programs.marked()).ok_or("a frame has two owners")?;
     let mut end = 0;
@@ -242,6 +244,19 @@ fn marks_what_is_owned(holding: Holding) -> TestResult {
     // After the last free frame there may be marks for what is no RAM.
     let inside = owned.iter().filter(|run| run.start < end);
     check(inside.eq(&marked), "the marks are not those of the owners")
+}
+
+/// The next kernel needs memory besides what the last one keeps.
+fn the_next_kernel_can_read_it() -> TestResult {
+    let mut page = page()?;
+    let programs = leave(&mut page)?;
+    let kept = programs.marked().flatten().count() as u64;
+    drop(programs);
+    let result = Programs::leave(holding(), &mut page, kept).map(drop);
+    check(result == Err(Errno::ENOMEM), "it has no memory to read it")?;
+    // Without a program it is a few hundred bytes.
+    let result = Programs::leave(holding(), &mut page, kept + 1).map(drop);
+    check(result.is_ok(), "it has the memory to read it")
 }
 
 fn damage_is_seen() -> TestResult {
@@ -282,7 +297,7 @@ fn leaves_alone(program: &Program, holding: impl Fn() -> Result<Holding, Errno>)
     let first = program
         .holding()
         .map_err(|_| "the program cannot be kept")?;
-    drop(Programs::leave(first, &mut page).map_err(|_| "leaving it failed")?);
+    drop(Programs::leave(first, &mut page, u64::MAX).map_err(|_| "leaving it failed")?);
     let owners = program.owners();
     let before = Before::now();
     let is_back = || {
@@ -300,7 +315,7 @@ fn each_request_fails(
 ) -> TestResult {
     for granted in 0..1000 {
         scarce::after(granted);
-        let result = holding().and_then(|holding| Programs::leave(holding, page));
+        let result = holding().and_then(|holding| Programs::leave(holding, page, u64::MAX));
         scarce::after(usize::MAX);
         match result {
             Err(Errno::ENOMEM) => is_back()?,
@@ -379,10 +394,10 @@ fn a_page_nobody_keeps_is_seen() -> TestResult {
     let last = VirtAddr::new(program.file.as_u64() + (FILE_PAGES - 1) * PAGE);
     let written = program.mm.with(|space| space.copy_to_user(last, b"new"));
     written.map_err(|_| "writing the page failed")?;
-    let result = Programs::leave(holding, &mut page);
+    let result = Programs::leave(holding, &mut page, u64::MAX);
     check(result.err() == Some(Errno::EIO), "nobody missed the page")?;
     let again = program.holding();
     let again = again.map_err(|_| "the program cannot be kept again")?;
-    let result = Programs::leave(again, &mut page);
+    let result = Programs::leave(again, &mut page, u64::MAX);
     check(result.is_ok(), "it fails with the page as well")
 }
