@@ -18,13 +18,15 @@
 //! Interfaces may also form a loop, a bridge with both ends of a `veth` for
 //! one, in which a frame goes round for ever. After [`BUDGET`] hops a thread
 //! of the CPU goes on with the queue, and shares the CPU with others. Frames
-//! that leave the queueing discipline of an interface count as hops too.
+//! that leave the queueing discipline of an interface count as hops too, and so do
+//! packets that wait for the turn of their connection.
 
 use alloc::{collections::VecDeque, sync::Arc};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::{above, ethernet, qdisc, tunnel, Count, Frame, Port, What};
 use crate::{
+    inet::tcp,
     irq, log,
     percpu::{self, CpuSet},
     sched::{self, WaitQueue},
@@ -66,9 +68,12 @@ enum Work {
     Drain,
 }
 
-struct Hop {
-    port: Arc<Port>,
-    work: Work,
+// A box would cost each frame an allocation.
+#[allow(clippy::large_enum_variant)]
+enum Hop {
+    At(Arc<Port>, Work),
+    /// Delivers what waits at a connection for who had its turn.
+    Turn(tcp::Turn),
 }
 
 /// The hops that wait on a CPU, those of a connection in the order they came.
@@ -106,11 +111,11 @@ impl Hops {
         is_heavy || self.queue(work).len() >= limit
     }
 
-    fn push(&mut self, hop: Hop) {
-        if let Work::Wrap(frame) = &hop.work {
+    fn push(&mut self, port: Arc<Port>, work: Work) {
+        if let Work::Wrap(frame) = &work {
             self.bytes += frame.len();
         }
-        self.queue(&hop.work).push_back(hop);
+        self.queue(&work).push_back(Hop::At(port, work));
     }
 
     /// The next hop. A frame that goes round for ever does not keep others
@@ -120,7 +125,7 @@ impl Hops {
             let mut wraps = self.wraps.iter_mut().rev();
             if let Some(wrap) = wraps.find_map(VecDeque::pop_front) {
                 self.passed = 0;
-                if let Work::Wrap(frame) = &wrap.work {
+                if let Hop::At(_, Work::Wrap(frame)) = &wrap {
                     self.bytes -= frame.len();
                 }
                 return Some(wrap);
@@ -190,7 +195,7 @@ impl Backlog {
             .lock()
             .ready
             .iter()
-            .filter(|hop| matches!(hop.work, Work::In { .. }))
+            .filter(|hop| matches!(hop, Hop::At(_, Work::In { .. })))
             .count();
         [
             self.processed.load(Ordering::Relaxed),
@@ -214,8 +219,14 @@ impl Backlog {
             // There is one at most for each interface, which waits for it.
             _ => {}
         }
-        let port = port.clone();
-        hops.push(Hop { port, work });
+        hops.push(port.clone(), work);
+        self.waiting.store(true, Ordering::Relaxed);
+    }
+
+    /// There is one at most for each connection.
+    fn push_turn(&self, turn: tcp::Turn) {
+        let mut hops = self.hops.lock();
+        hops.ready.push_back(Hop::Turn(turn));
         self.waiting.store(true, Ordering::Relaxed);
     }
 
@@ -243,10 +254,16 @@ impl Backlog {
     fn go_on(&self) -> bool {
         let mut done = 0;
         while done < BUDGET {
-            let waiting = self.step(|| {
-                if let Some(Hop { port, work }) = self.pop() {
-                    done += self.go(&port, work);
+            let waiting = self.step(|| match self.pop() {
+                Some(Hop::At(port, work)) => done += self.go(&port, work),
+                Some(Hop::Turn(turn)) => {
+                    let (sent, more) = turn.hop();
+                    if let Some(turn) = more {
+                        self.push_turn(turn);
+                    }
+                    done += sent.max(1);
                 }
+                None => {}
             });
             if !waiting {
                 return false;
@@ -275,6 +292,13 @@ impl Backlog {
             }
         }
         1
+    }
+
+    /// Has the CPU's thread go on, for who set `emptied`. If it does not run
+    /// yet, it does so once it starts.
+    fn hand_over(&self) {
+        self.is_handed_over.store(true, Ordering::Release);
+        self.work.wake_one();
     }
 
     /// The thread of the CPU, which is the only one it runs on.
@@ -335,6 +359,17 @@ pub(super) fn drain(port: &Arc<Port>) {
     take(port, Work::Drain);
 }
 
+/// Has the CPU's thread deliver what waits at a connection, or who empties the
+/// CPU's backlog.
+#[cold]
+pub fn go_on_with(turn: tcp::Turn) {
+    let backlog = &percpu::this().backlog;
+    backlog.push_turn(turn);
+    if !backlog.emptied.swap(true, Ordering::Relaxed) {
+        backlog.hand_over();
+    }
+}
+
 fn take(port: &Arc<Port>, work: Work) {
     let backlog = &percpu::this().backlog;
     if backlog.emptied.load(Ordering::Relaxed) {
@@ -352,9 +387,7 @@ fn take(port: &Arc<Port>, work: Work) {
     while waiting {
         waiting = backlog.go_on();
         if waiting && backlog.has_thread.load(Ordering::Acquire) {
-            backlog.is_handed_over.store(true, Ordering::Release);
-            backlog.work.wake_one();
-            return;
+            return backlog.hand_over();
         }
     }
 }

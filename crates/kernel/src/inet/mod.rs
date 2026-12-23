@@ -1126,7 +1126,7 @@ impl Net {
 }
 
 /// A queue each CPU keeps, so a call's queue reuses its room.
-static SPARE: [IrqSpinLock<VecDeque<(Packet, Sender)>>; MAX_CPUS] =
+static SPARE: [IrqSpinLock<VecDeque<Entry>>; MAX_CPUS] =
     [const { IrqSpinLock::new(VecDeque::new()) }; MAX_CPUS];
 
 /// The most packets a spare queue keeps room for.
@@ -1199,12 +1199,22 @@ impl Sender {
     }
 }
 
+/// What a [`Queue`] does next.
+#[allow(clippy::large_enum_variant)]
+enum Entry {
+    Send(Packet, Sender),
+    /// The packets of a connection whose turn it is are delivered.
+    Pass(tcp::Turn),
+}
+
 /// Packets a call sends, delivered by [`Queue::flush`] once the call holds
 /// no socket lock.
 pub struct Queue<'a> {
     /// Where they are sent and arrive.
     pub net: &'a Net,
-    packets: VecDeque<(Packet, Sender)>,
+    entries: VecDeque<Entry>,
+    /// How many packets were put in.
+    count: usize,
     /// What rules answer packets with that they reject, each with what it
     /// has of the connection it is about.
     answers: Vec<(Packet, Sender, Meta)>,
@@ -1216,7 +1226,8 @@ impl<'a> Queue<'a> {
     pub fn new(net: &'a Net) -> Queue<'a> {
         Queue {
             net,
-            packets: VecDeque::new(),
+            entries: VecDeque::new(),
+            count: 0,
             answers: Vec::new(),
             rules: None,
         }
@@ -1225,10 +1236,18 @@ impl<'a> Queue<'a> {
     #[inline]
     pub fn send_from(&mut self, mut packet: Packet, sender: Sender) {
         packet.transmit = sender.transmit;
-        if self.packets.capacity() == 0 {
-            self.packets = core::mem::take(&mut *SPARE[percpu::this().id].lock());
+        if self.entries.capacity() == 0 {
+            self.entries = core::mem::take(&mut *SPARE[percpu::this().id].lock());
         }
-        self.packets.push_back((packet, sender));
+        self.entries.push_back(Entry::Send(packet, sender));
+        self.count += 1;
+    }
+
+    /// Passes on the turn of a connection once all is delivered that was put in
+    /// so far.
+    #[inline]
+    fn ends_with(&mut self, turn: tcp::Turn) {
+        self.entries.push_back(Entry::Pass(turn));
     }
 
     /// The queue as the output of `sender`'s connection.
@@ -1244,7 +1263,7 @@ impl<'a> Queue<'a> {
     /// delivering them sends, in order.
     #[inline]
     pub fn flush(self) {
-        if !self.packets.is_empty() || !self.answers.is_empty() {
+        if !self.entries.is_empty() || !self.answers.is_empty() {
             let _ = self.send();
         }
     }
@@ -1253,7 +1272,7 @@ impl<'a> Queue<'a> {
     /// the packets from leaving that were there at first.
     pub fn send(mut self) -> Result<(), Errno> {
         let mut config = None;
-        let mut own = self.packets.len();
+        let mut own = self.count;
         let _held = (own > 1).then(netdev::doorbell::hold);
         let mut result = Ok(());
         loop {
@@ -1261,8 +1280,13 @@ impl<'a> Queue<'a> {
                 let config = config.get_or_insert_with(|| self.net.config());
                 output(config, packet, sender, &mut meta, &mut self);
             }
-            let Some((packet, sender)) = self.packets.pop_front() else {
-                break;
+            let (packet, sender) = match self.entries.pop_front() {
+                Some(Entry::Send(packet, sender)) => (packet, sender),
+                Some(Entry::Pass(turn)) => {
+                    turn.pass(&mut self);
+                    continue;
+                }
+                None => break,
             };
             let config = config.get_or_insert_with(|| self.net.config());
             let left = output(config, packet, sender, &mut Meta::default(), &mut self);
@@ -1276,10 +1300,10 @@ impl<'a> Queue<'a> {
         if self.rules.is_some() {
             netfilter::tell(self.net);
         }
-        if self.packets.capacity() <= SPARE_ROOM {
+        if self.entries.capacity() <= SPARE_ROOM {
             let mut spare = SPARE[percpu::this().id].lock();
-            if spare.capacity() < self.packets.capacity() {
-                *spare = core::mem::take(&mut self.packets);
+            if spare.capacity() < self.entries.capacity() {
+                *spare = core::mem::take(&mut self.entries);
             }
         }
         result
@@ -1308,15 +1332,37 @@ impl<'a, 'net> From<'a, 'net> {
     }
 }
 
-impl net::tcp::Output for From<'_, '_> {
-    fn send(&mut self, mut packet: Packet) {
-        self.queue.net.inet.stats.tcp_out(&packet);
+impl From<'_, '_> {
+    /// Counts a packet as sent, and what its data takes.
+    #[inline]
+    fn count_out(&self, packet: &mut Packet) {
+        self.queue.net.inet.stats.tcp_out(packet);
         // An acknowledgment that waits holds nothing up.
         if let Some(memory) = self.memory.filter(|_| !packet.payload.is_empty()) {
             let cost = charge::size_of_stream(packet.payload.len());
             packet.charge = Some(memory.charge(cost));
         }
+    }
+
+    fn sender(&self) -> &Sender {
+        &self.sender
+    }
+
+    #[inline]
+    fn push(&mut self, packet: Packet) {
         self.queue.send_from(packet, self.sender.clone());
+    }
+
+    #[inline]
+    fn ends_with(&mut self, turn: tcp::Turn) {
+        self.queue.ends_with(turn);
+    }
+}
+
+impl net::tcp::Output for From<'_, '_> {
+    fn send(&mut self, mut packet: Packet) {
+        self.count_out(&mut packet);
+        self.push(packet);
     }
 
     fn count(&mut self, event: net::tcp::Counter) {

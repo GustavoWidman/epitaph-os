@@ -60,11 +60,13 @@ use crate::{
     time, uaccess,
 };
 
+mod order;
 pub mod orphans;
 pub mod packets;
 mod table;
 mod turns;
 
+pub use order::{Ordered, Turn};
 use orphans::Orphan;
 #[cfg(feature = "ktest")]
 pub use table::Count;
@@ -371,6 +373,7 @@ struct State {
     /// The connection is with another socket of this machine.
     pair: Option<Arc<End>>,
     direct: Option<Box<crate::cgroup::Direct>>,
+    waiting: order::Waiting,
 }
 
 /// From where a connection goes.
@@ -393,6 +396,15 @@ impl State {
     /// Whether the socket has its port even without a connection.
     fn keeps_port(&self) -> bool {
         self.chosen && !self.released
+    }
+
+    /// The connection, and where its packets wait while others deliver.
+    #[inline]
+    fn connected(&mut self) -> Option<(&mut Connection, &mut order::Waiting)> {
+        match &mut self.phase {
+            Phase::Connected(connection) => Some((connection, &mut self.waiting)),
+            _ => None,
+        }
     }
 
     /// Takes in what came without segments.
@@ -548,9 +560,18 @@ fn paced_info(connection: &Connection, rate: u64) -> tcp::Info {
     info
 }
 
+/// A TCP socket.
+///
+/// `order` lies on the cache line with the counts of the socket's `Arc`. Who
+/// ends a turn changes both, after the other end may have answered on another
+/// CPU, and so fetches one line back and not two.
+#[repr(C)]
 pub struct TcpSocket {
-    me: Weak<TcpSocket>,
+    order: order::Order,
+    /// A queue of a native program serves the connection.
+    is_served: AtomicBool,
     pub family: Family,
+    me: Weak<TcpSocket>,
     pub net: Net,
     state: IrqSpinLock<State>,
     head: Arc<Head>,
@@ -562,8 +583,6 @@ pub struct TcpSocket {
     inode: OwnedInode,
     /// Where the other end wants what is written here.
     destination: turns::Destination,
-    /// A queue of a native program serves the connection.
-    is_served: AtomicBool,
 }
 
 /// With the two counts of its `Arc`, a socket just fits one of the heap's sizes.
@@ -619,17 +638,23 @@ struct After {
 
 impl TcpSocket {
     pub fn new(family: Family, owner: Owner, net: NetNs) -> Arc<TcpSocket> {
+        let group = crate::cgroup::PacketFilters::current();
+        TcpSocket::opened(family, owner, net, group, super::supplementary_groups())
+    }
+
+    /// A socket whose opener is in `group` and has the supplementary `groups`.
+    pub fn opened(
+        family: Family,
+        owner: Owner,
+        net: NetNs,
+        group: Arc<crate::cgroup::PacketFilters>,
+        groups: Option<Arc<[u32]>>,
+    ) -> Arc<TcpSocket> {
         let options = Options {
             common: Common::new(family, owner),
             ..Options::default()
         };
-        let socket = TcpSocket::with(
-            family,
-            &net,
-            options,
-            crate::cgroup::PacketFilters::current(),
-            super::supplementary_groups(),
-        );
+        let socket = TcpSocket::with(family, &net, options, group, groups);
         socket.state.lock().hold = Some(net);
         socket
     }
@@ -669,6 +694,7 @@ impl TcpSocket {
                 filter: Filter::default(),
                 pair: None,
                 direct: None,
+                waiting: None,
             }),
             head: Arc::new(Head::new()),
             offer: IrqSpinLock::new(None),
@@ -679,6 +705,7 @@ impl TcpSocket {
             }),
             destination: turns::Destination::default(),
             is_served: AtomicBool::new(false),
+            order: order::Order::default(),
         })
     }
 
@@ -1032,8 +1059,8 @@ impl TcpSocket {
         let start = now();
         let connection = Connection::connect(config, local, remote, iss, ts_offset, start);
         state.phase = Phase::Connected(connection);
-        if let Phase::Connected(connection) = &mut state.phase {
-            connection.output(start, &mut out.from(sender));
+        if let Some((connection, waiting)) = state.connected() {
+            connection.output(start, &mut self.ordered(waiting, out, sender));
         }
         tables.stats.count(false, Stat::TcpActiveOpens);
         self.arm(state);
@@ -1443,7 +1470,7 @@ impl TcpSocket {
         if urgent {
             connection.mark_urgent();
         }
-        connection.output(now(), &mut self.through(out, sender));
+        connection.output(now(), &mut self.ordered(&mut state.waiting, out, sender));
         self.arm(state);
     }
 
@@ -1630,8 +1657,8 @@ impl TcpSocket {
                         // Only for a segment: the sender takes a share of the
                         // group, which all its sockets on every CPU have.
                         let sender = state.sender();
-                        if let Phase::Connected(connection) = &mut state.phase {
-                            connection.output(now(), &mut self.through(out, sender));
+                        if let Some((connection, waiting)) = state.connected() {
+                            connection.output(now(), &mut self.ordered(waiting, out, sender));
                         }
                         self.arm(state);
                     }
@@ -1661,13 +1688,14 @@ impl TcpSocket {
         let mut migration = None;
         let result = {
             let mut state = self.look();
+            let state = &mut *state;
             let sender = state.sender();
             match &mut state.phase {
                 Phase::Idle => Err(Errno::ENOTCONN),
                 Phase::Listening(_) => {
                     if how != SHUT_WR {
                         migration = self
-                            .reuseport_group(&state)
+                            .reuseport_group(state)
                             .filter(|_| self.net.inet.settings.migrate_req());
                         let stopped = if migration.is_some() {
                             STOPPED_MIGRATE
@@ -1696,12 +1724,13 @@ impl TcpSocket {
                     } else {
                         if how != SHUT_RD {
                             connection.shutdown();
-                            connection.output(now(), &mut self.through(&mut out, sender));
+                            let waiting = &mut state.waiting;
+                            connection.output(now(), &mut self.ordered(waiting, &mut out, sender));
                         }
                         if how != SHUT_WR {
                             state.read_shut = true;
                         }
-                        self.arm(&mut state);
+                        self.arm(state);
                         Ok(())
                     }
                 }
@@ -1867,6 +1896,7 @@ impl TcpSocket {
         let mut out = Queue::new(&self.net);
         {
             let mut state = self.state.lock();
+            let state = &mut *state;
             let sender = state.sender();
             let before = state.options;
             change(&mut state.options);
@@ -1913,8 +1943,9 @@ impl TcpSocket {
                 {
                     connection.keepalive_changed(now());
                 }
-                connection.output(now(), &mut self.through(&mut out, sender));
-                self.arm(&mut state);
+                let waiting = &mut state.waiting;
+                connection.output(now(), &mut self.ordered(waiting, &mut out, sender));
+                self.arm(state);
             }
             state.tell_pair();
         }
@@ -2504,9 +2535,11 @@ impl TcpSocket {
             let mut state = self.look();
             let sender = state.sender();
             state.released = true;
-            let events = match &mut state.phase {
-                Phase::Connected(connection) => connection.abort(&mut out.from(sender)),
-                _ => Events::NONE,
+            let events = match state.connected() {
+                Some((connection, waiting)) => {
+                    connection.abort(&mut self.ordered(waiting, &mut out, sender))
+                }
+                None => Events::NONE,
             };
             let mut after = self.after(&mut state, events | Events::CLOSED);
             after.to_parent = None;
@@ -2541,10 +2574,11 @@ impl TcpSocket {
                 // What is dropped comes again, with the data that it had.
                 self.refuse(&mut state, out)
             } else {
-                let Phase::Connected(connection) = &mut state.phase else {
+                let Some((connection, waiting)) = state.connected() else {
                     return false;
                 };
-                let events = connection.input(now(), segment, &mut self.through(out, sender));
+                let events =
+                    connection.input(now(), segment, &mut self.ordered(waiting, out, sender));
                 self.arm(&mut state);
                 self.after(&mut state, events)
             }
@@ -2563,15 +2597,19 @@ impl TcpSocket {
             return After::default();
         }
         inet.stats.count(false, Stat::EmbryonicResets);
-        let sender = state.sender();
-        self.end(state, &mut out.from(sender))
+        self.end(state, Some(out))
     }
 
-    /// Ends a connection that no program has had, and tells `out`.
-    fn end(&self, state: &mut State, out: &mut impl tcp::Output) -> After {
-        let events = match &mut state.phase {
-            Phase::Connected(connection) => connection.abort(out),
-            _ => Events::NONE,
+    /// Ends a connection that no program has had, and tells the peer through
+    /// `out`.
+    fn end(&self, state: &mut State, out: Option<&mut Queue>) -> After {
+        let sender = state.sender();
+        let events = match (state.connected(), out) {
+            (Some((connection, waiting)), Some(out)) => {
+                connection.abort(&mut self.ordered(waiting, out, sender))
+            }
+            (Some((connection, _)), None) => connection.abort(&mut DropOutput),
+            (None, _) => Events::NONE,
         };
         self.after(state, events | Events::CLOSED)
     }
@@ -2584,7 +2622,7 @@ impl TcpSocket {
             return after;
         }
         if state.deferrals == MAX_DEFERRALS {
-            return self.end(state, &mut DropOutput);
+            return self.end(state, None);
         }
         state.defer_until = Some(now() + Duration::from_secs(1 << state.deferrals));
         state.deferrals += 1;
@@ -2707,8 +2745,8 @@ impl TcpSocket {
         (tables.tcp).count(local.port(), child.hold(&state, local.ip()));
         state.port = Some(child.counted(&state));
         let sender = state.sender();
-        if let Phase::Connected(connection) = &mut state.phase {
-            connection.output(now(), &mut out.from(sender));
+        if let Some((connection, waiting)) = state.connected() {
+            connection.output(now(), &mut child.ordered(waiting, out, sender));
         }
         child.arm(&mut state);
         drop(state);
@@ -2725,6 +2763,7 @@ impl TcpSocket {
         let hold;
         let after = {
             let mut state = self.state.lock();
+            let state = &mut *state;
             if let Some(pair) = &state.pair {
                 pair.close();
             }
@@ -2735,12 +2774,12 @@ impl TcpSocket {
             let linger_reset = state.options.common.linger == Some(0);
             match &mut state.phase {
                 Phase::Idle => {
-                    self.forget(&mut state);
+                    self.forget(state);
                     After::default()
                 }
                 Phase::Listening(_) => {
                     migration = self
-                        .reuseport_group(&state)
+                        .reuseport_group(state)
                         .filter(|_| self.net.inet.settings.migrate_req());
                     let stopped = if migration.is_some() {
                         STOPPED_MIGRATE
@@ -2754,30 +2793,35 @@ impl TcpSocket {
                         }
                         _ => None,
                     };
-                    self.forget(&mut state);
+                    self.forget(state);
                     if let Some(gate) = gate {
                         gate.store(stopped, Ordering::Release);
                     }
                     After::default()
                 }
                 Phase::Connected(connection) => {
-                    let (mut wire, at) = (self.through(&mut out, sender), now());
-                    let mut events = match linger_reset {
-                        true => connection.abort(&mut wire),
-                        false => connection.close(at, &mut wire),
+                    let at = now();
+                    let (events, is_orphan) = {
+                        let wire = &mut self.ordered(&mut state.waiting, &mut out, sender);
+                        let mut events = match linger_reset {
+                            true => connection.abort(wire),
+                            false => connection.close(at, wire),
+                        };
+                        let is_done =
+                            connection.state() == TcpState::Closed || connection.is_over();
+                        let is_refused = !is_done && orphans::are_too_many(1, at);
+                        if is_refused {
+                            self.net.inet.stats.count(false, Stat::TcpAbortOnMemory);
+                            events |= connection.abort(wire);
+                        }
+                        (events, !is_done && !is_refused)
                     };
-                    let is_done = connection.state() == TcpState::Closed || connection.is_over();
-                    let is_refused = !is_done && orphans::are_too_many(1, at);
-                    if is_refused {
-                        self.net.inet.stats.count(false, Stat::TcpAbortOnMemory);
-                        events |= connection.abort(&mut wire);
-                    }
                     let closed = connection.state() == TcpState::Closed;
-                    state.orphan = (!is_done && !is_refused).then(Orphan::begin);
-                    self.arm(&mut state);
-                    let mut after = self.after(&mut state, events);
+                    state.orphan = is_orphan.then(Orphan::begin);
+                    self.arm(state);
+                    let mut after = self.after(state, events);
                     if closed {
-                        self.forget(&mut state);
+                        self.forget(state);
                     }
                     after.to_parent = None;
                     after
@@ -2979,7 +3023,7 @@ impl Expiry for TcpSocket {
             let is_orphan = state.orphan.is_some();
             let settings = &self.net.inet.settings;
             let keep = state.options.keep_times(settings);
-            let Phase::Connected(connection) = &mut state.phase else {
+            let Some((connection, waiting)) = state.connected() else {
                 return;
             };
             let config = &mut connection.config;
@@ -2989,9 +3033,9 @@ impl Expiry for TcpSocket {
             let is_silent = is_orphan && connection.tries_again(at);
             let events = if is_silent && orphans::are_too_many(connection.weight(at), at) {
                 self.net.inet.stats.count(false, Stat::TcpAbortOnMemory);
-                connection.abort(&mut out.from(sender))
+                connection.abort(&mut self.ordered(waiting, &mut out, sender))
             } else {
-                connection.on_timer(at, &mut self.through(&mut out, sender))
+                connection.on_timer(at, &mut self.ordered(waiting, &mut out, sender))
             };
             let waited = state.defer_until.is_some_and(|until| now() >= until);
             if waited && state.is_refused() && !events.has(Events::CLOSED) {
@@ -3035,7 +3079,7 @@ impl Arrived<'_> {
 fn told(
     key: Key,
     out: &mut Queue,
-    tell: impl FnOnce(&mut Connection, &mut super::From) -> Events,
+    tell: impl FnOnce(&mut Connection, &mut Ordered) -> Events,
 ) -> bool {
     let Some(socket) = out.net.inet.connections.find(key) else {
         return false;
@@ -3043,10 +3087,10 @@ fn told(
     let after = {
         let mut state = socket.look();
         let sender = state.sender();
-        let Phase::Connected(connection) = &mut state.phase else {
+        let Some((connection, waiting)) = state.connected() else {
             return false;
         };
-        let events = tell(connection, &mut socket.through(out, sender));
+        let events = tell(connection, &mut socket.ordered(waiting, out, sender));
         socket.arm(&mut state);
         socket.after(&mut state, events)
     };
