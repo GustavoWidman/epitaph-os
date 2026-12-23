@@ -686,7 +686,7 @@ impl Inode for Node {
             let written = self.mtime.lock();
             let raw = self.raw.lock();
             let until = if raw.flags & (flags::IMMUTABLE | flags::NOATIME) != 0
-                || !matches!(raw.kind, Kind::File | Kind::Symlink)
+                || !matches!(raw.kind, Kind::File | Kind::Directory | Kind::Symlink)
             {
                 i64::MAX
             } else if raw.atime > written.unwrap_or(raw.mtime).max(raw.ctime) {

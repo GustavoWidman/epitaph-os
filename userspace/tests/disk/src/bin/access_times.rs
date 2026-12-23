@@ -1,8 +1,8 @@
-//! When a read moves the access time of a file on the disk or a tmpfs, and a
-//! walk that follows it that of a symlink: only if the file changed since the
-//! last one, or that was a day ago. With `strictatime` every read does, and
-//! with `noatime` none. The root on a disk has `relatime`.
-//! Of an overlay, the time of the upper file moves.
+//! When a read moves the access time of a file on the disk or a tmpfs, a
+//! listing that of a directory and a walk that follows it that of a symlink:
+//! only if the file changed since the last one, or that was a day ago. With
+//! `strictatime` every read does, and with `noatime` none. The root on a disk
+//! has `relatime`. Of an overlay, the time of the upper file moves.
 use std::fs::{self, File, FileTimes};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{symlink, FileExt, OpenOptionsExt, PermissionsExt};
@@ -89,7 +89,9 @@ fn main() {
     by_mount("/access-times-of", "tmpfs", "tmpfs", 0);
     inside(0, || {
         symlinks("/access-times-of-links");
-        in_memory();
+        for kind in ["", "tmpfs"] {
+            mounted(kind);
+        }
         overlays();
     });
 }
@@ -97,8 +99,7 @@ fn main() {
 /// Overlays: the time is that of the upper file, which moves as the mount of
 /// the overlay says, whatever that of the layer does. A lower file has none.
 fn overlays() {
-    // A listing of a directory on the disk moves nothing on Epitaph.
-    for (kind, lists) in [("", false), ("tmpfs", true)] {
+    for kind in ["", "tmpfs"] {
         let dir = "/access-times-of-layers";
         must(fs::create_dir(dir), "mkdir");
         let flags = if kind.is_empty() { MS_BIND } else { 0 };
@@ -110,13 +111,13 @@ fn overlays() {
             mount("", dir, "", MS_REMOUNT | MS_BIND | MS_NOATIME),
             "a remount",
         );
-        overlay(&Layers::new(dir), kind, lists);
+        overlay(&Layers::new(dir), kind);
         must(cases::namespaces::umount(dir, 0), "umount");
         must(fs::remove_dir_all(dir), "remove");
     }
 }
 
-fn overlay(layers: &Layers, kind: &str, lists: bool) {
+fn overlay(layers: &Layers, kind: &str) {
     for name in ["low", "copied", "bare"] {
         layers.put(&format!("low1/{name}"), "text");
     }
@@ -157,13 +158,11 @@ fn overlay(layers: &Layers, kind: &str, lists: bool) {
     });
     moves("link", false, "the next", &|| stat(&at("link")));
 
-    if lists {
-        must(fs::create_dir(at("dir")), "mkdir");
-        moves("dir", true, "the first listing", &|| list("dir"));
-        moves("dir", false, "another listing", &|| list("dir"));
-        age(&at("dir"), 2);
-        moves("dir", true, "a listing two days later", &|| list("dir"));
-    }
+    must(fs::create_dir(at("dir")), "mkdir");
+    moves("dir", true, "the first listing", &|| list("dir"));
+    moves("dir", false, "another listing", &|| list("dir"));
+    age(&at("dir"), 2);
+    moves("dir", true, "a listing two days later", &|| list("dir"));
 
     let low = open("low", 0);
     for name in ["low", "below"] {
@@ -203,11 +202,16 @@ fn overlay(layers: &Layers, kind: &str, lists: bool) {
     layers.unmount();
 }
 
-/// Files, directories and symlinks of a tmpfs.
-fn in_memory() {
-    let dir = "/access-times-in-memory";
+/// Files, directories and symlinks below a mount of the disk, or of a new
+/// filesystem of `kind`.
+fn mounted(kind: &str) {
+    let dir = "/access-times-of-a-mount";
     must(fs::create_dir(dir), "mkdir");
-    must(mount("tmpfs", dir, "tmpfs", MS_RELATIME), "a tmpfs");
+    let (from, flags) = match kind {
+        "" => (dir, MS_BIND),
+        _ => (kind, MS_RELATIME),
+    };
+    must(mount(from, dir, kind, flags), "a mount");
     symlinks(&format!("{dir}/links"));
     let (file, below) = (format!("{dir}/file"), format!("{dir}/below"));
     must(fs::write(&file, "text"), "write");
@@ -238,6 +242,15 @@ fn in_memory() {
     }
     follows(&file, false, "another read", read);
     follows(&below, false, "another listing", list);
+    let entry = format!("{below}/entry");
+    must(File::create(&entry), "create");
+    must(fs::remove_file(&entry), "remove");
+    follows(&below, true, "a listing after a change", list);
+    follows(&below, false, "the listing after it", list);
+    age(&below, 2);
+    follows(&below, true, "a listing two days later", list);
+    must(fs::remove_dir(&below), "rmdir");
+    must(fs::remove_file(&file), "remove");
     must(cases::namespaces::umount(dir, 0), "umount");
     must(fs::remove_dir(dir), "rmdir");
 }

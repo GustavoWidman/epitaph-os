@@ -4837,7 +4837,7 @@ impl Inode for Node {
             let until = if raw.flags & (vfs::flags::IMMUTABLE | vfs::flags::NOATIME) != 0
                 || !matches!(
                     raw.file_type(),
-                    ext4::FileType::Regular | ext4::FileType::Symlink
+                    ext4::FileType::Regular | ext4::FileType::Directory | ext4::FileType::Symlink
                 ) {
                 i64::MAX
             } else if raw.atime > written.unwrap_or(raw.mtime).max(raw.ctime) {
