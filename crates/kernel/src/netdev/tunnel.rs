@@ -780,7 +780,14 @@ impl Tunnel {
         let mut sender = way.sender();
         sender.transmit = packet.transmit;
         let mut out = Queue::new(&self.net);
+        // Ahead of the sums over the whole of it.
+        let tag = link.len().saturating_sub(ethernet::HEADER);
+        let longest = usize::from(u16::MAX) + if over_v6 { ipv6::HEADER } else { 0 };
+        let longest = longest.saturating_sub(headers + tag);
         let mut send = |mut packet: Packet| {
+            if packet.len() > longest {
+                return None;
+            }
             gso::finish_checksum(&mut packet).ok()?;
             if self.flavor.is_gre() {
                 self.add_gre(&mut packet, &settings, &link);
