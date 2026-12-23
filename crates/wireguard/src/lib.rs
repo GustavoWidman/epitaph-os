@@ -10,7 +10,10 @@
 //! sign of life and to forget the keys. Who has not proven to know a
 //! public key gets no answer, and who sends many handshakes has to prove
 //! that it receives at its address ([`cookie`], [`limit`]). Which peer a
-//! packet goes to, and which one it may come from, [`allowed`] says.
+//! packet goes to, and which one it may come from, [`allowed`] says. Where
+//! many interfaces share the threads that do all this, [`turns`] says whose
+//! work is next, by [`chain`]s of those that wait, and [`share`] how much may
+//! wait.
 //!
 //! The caller reads the clock, gives the random bytes, and moves the
 //! messages. A [`Secret`] is wiped when it is dropped, and compared in
@@ -22,6 +25,7 @@ extern crate alloc;
 
 mod aead;
 pub mod allowed;
+pub mod chain;
 pub mod cookie;
 pub mod handshake;
 pub mod inner;
@@ -30,8 +34,10 @@ pub mod message;
 mod noise;
 pub mod peer;
 mod secret;
+pub mod share;
 pub mod timers;
 pub mod transport;
+pub mod turns;
 
 pub use noise::public_key;
 pub use secret::Secret;
