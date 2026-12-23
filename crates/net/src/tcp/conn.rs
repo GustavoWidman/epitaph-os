@@ -15,6 +15,7 @@ use super::{
 };
 use crate::{
     bytes::{Bytes, Payload},
+    charge,
     ip::{self, Route},
     time::Instant,
     wire::tcp::{self, Flags, Options},
@@ -1678,9 +1679,13 @@ impl Connection {
             if is_full && !self.repeats_now {
                 break;
             }
-            self.repeats_now = false;
             let window = (self.snd_una + self.snd_wnd as usize).since(start);
             let most = self.super_segment(size).min(room.max(size)).min(window);
+            // What is lost may wait behind new data, but not for all of it.
+            if !self.may_queue(2, most.min(end.since(start)), out) {
+                break;
+            }
+            self.repeats_now = false;
             if !self.send_again(now, start, end, most, out) {
                 break;
             }
@@ -1933,6 +1938,40 @@ impl Connection {
             Some(_) => size,
             None => size.max(self.config.segment_limit),
         }
+    }
+
+    /// Whether `length` more bytes may go behind what waits at this machine:
+    /// Linux's TCP small queues. A connection that fills a queue drops its own
+    /// packets there, and all that share it wait for what it has in it. It may
+    /// go while less waits than two packets of its size, so that the device has
+    /// the next one when it is done with the first, or than goes in a
+    /// millisecond, or `times` that.
+    ///
+    /// With no more than one packet on its way the next one may always go, as
+    /// nothing else would tell of a loss.
+    fn may_queue(&self, times: usize, length: usize, out: &mut impl Output) -> bool {
+        const MOST: usize = 4 << 20;
+        let limit = || {
+            let packets = 2 * charge::size_of_stream(length);
+            times * packets.max(self.pace()).min(MOST)
+        };
+        let outstanding = self.snd_max.since(self.snd_una);
+        outstanding <= self.super_segment(self.segment_size()) || out.has_room(limit)
+    }
+
+    /// The bytes that go in a millisecond, with what Linux adds so that the
+    /// window can grow.
+    fn pace(&self) -> usize {
+        let Some(rtt) = self.srtt else {
+            return usize::MAX;
+        };
+        let percent = match self.cwnd < self.ssthresh / 2 {
+            true => 200,
+            false => 120,
+        };
+        let window = self.cwnd.max(self.flight.in_flight());
+        let per_ms = window.saturating_mul(10 * percent);
+        per_ms / (rtt.as_micros() as usize).max(1)
     }
 
     /// Sends one segment and does its bookkeeping.
@@ -2190,6 +2229,9 @@ impl Connection {
             if length == 0 && !fin {
                 break;
             }
+            if !self.may_queue(1, length, out) {
+                break;
+            }
             let mut flags = Flags::ACK;
             if length > 0 && self.snd_nxt + length == self.snd_end {
                 flags = flags | Flags::PSH;
@@ -2319,8 +2361,14 @@ fn default_mss(remote: SocketAddr) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Packet;
-    use alloc::{collections::BTreeMap, vec, vec::Vec};
+    use crate::{charge::SendMemory, Packet};
+    use alloc::{
+        collections::{BTreeMap, VecDeque},
+        sync::{Arc, Weak},
+        vec,
+        vec::Vec,
+    };
+    use core::sync::atomic::{AtomicUsize, Ordering};
 
     fn segment(packet: Packet) -> Segment {
         Segment::parse(&ip::parse(packet).unwrap()).unwrap()
@@ -2816,6 +2864,99 @@ mod tests {
         tx.output(Instant(0), &mut sent);
         assert_eq!(sent.len(), count);
         sent.into_iter().map(segment).collect()
+    }
+
+    /// A device that has yet to send all it gets.
+    struct Slow {
+        waiting: VecDeque<Packet>,
+        memory: Arc<SendMemory>,
+        told: Arc<AtomicUsize>,
+    }
+
+    struct Told(Arc<AtomicUsize>);
+
+    impl charge::Sender for Told {
+        fn has_room(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    impl Output for Slow {
+        fn send(&mut self, mut packet: Packet) {
+            if !packet.payload.is_empty() {
+                let cost = charge::size_of_stream(packet.payload.len());
+                packet.charge = Some(self.memory.charge(cost));
+            }
+            self.waiting.push_back(packet);
+        }
+
+        fn has_room(&mut self, limit: impl FnOnce() -> usize) -> bool {
+            self.memory.is_below(limit())
+        }
+    }
+
+    /// What `tx`, which may have a hundred segments on their way, leaves for
+    /// a slow device if they come back after `rtt`.
+    fn queued(tx: &mut Connection, rtt: Duration) -> (Arc<Told>, Slow) {
+        tx.cwnd = 100 * tx.mss();
+        tx.srtt = Some(rtt);
+        tx.snd_wnd = 1 << 20;
+        let data = vec![42; 200 * tx.mss()];
+        tx.write(&data, false);
+        let told = Arc::new(Told(Arc::default()));
+        let sender: Weak<Told> = Arc::downgrade(&told);
+        let mut slow = Slow {
+            waiting: VecDeque::new(),
+            memory: SendMemory::new(sender),
+            told: told.0.clone(),
+        };
+        tx.output(Instant(0), &mut slow);
+        (told, slow)
+    }
+
+    #[test]
+    fn a_slow_device_has_two_packets_waiting() {
+        let (mut tx, _) = connected(Config::default());
+        let (_sender, mut slow) = queued(&mut tx, Duration::from_millis(200));
+        assert_eq!(slow.waiting.len(), 2);
+        assert_eq!(slow.told.load(Ordering::Relaxed), 0);
+        for sent in 1..20 {
+            // Another one takes the place of each that leaves.
+            slow.waiting.pop_front();
+            assert_eq!(slow.told.load(Ordering::Relaxed), sent);
+            tx.on_timer(Instant(0), &mut slow);
+            assert_eq!(slow.waiting.len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_fast_connection_has_a_millisecond_of_data_waiting() {
+        let (mut tx, _) = connected(Config::default());
+        let (_sender, slow) = queued(&mut tx, Duration::from_millis(2));
+        // Half of the window, and as much again so that it can double.
+        let limit = 100 * tx.mss();
+        let cost = charge::size_of_stream(tx.segment_size());
+        assert_eq!(slow.waiting.len(), limit.div_ceil(cost));
+    }
+
+    #[test]
+    fn what_is_lost_waits_behind_new_data_only_for_a_while() {
+        let (mut tx, _) = connected(Config::default());
+        let (_sender, mut slow) = queued(&mut tx, Duration::from_millis(200));
+        while tx.snd_max.since(tx.snd_una) < 8 * tx.segment_size() {
+            slow.waiting.pop_front();
+            tx.on_timer(Instant(0), &mut slow);
+        }
+        // Two wait, and there may be four with those that go again.
+        tx.recover();
+        tx.flight.lose_all();
+        tx.output(Instant(1), &mut slow);
+        assert_eq!(slow.waiting.len(), 4);
+        // Nothing new goes before all that is lost.
+        slow.waiting.clear();
+        tx.output(Instant(2), &mut slow);
+        let next = segment(slow.waiting.pop_front().unwrap()).seq();
+        assert!(next < tx.snd_max);
     }
 
     #[test]

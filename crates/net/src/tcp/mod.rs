@@ -253,6 +253,12 @@ pub trait Output {
     fn resent(&mut self, _segments: u32) {}
 
     fn count(&mut self, _event: Counter) {}
+
+    /// Whether less than `limit` bytes of what was sent wait on their way out.
+    /// If not, [`Connection::on_timer`] is to be called once that is so.
+    fn has_room(&mut self, _limit: impl FnOnce() -> usize) -> bool {
+        true
+    }
 }
 
 impl Output for alloc::vec::Vec<Packet> {

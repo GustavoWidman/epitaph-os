@@ -86,6 +86,10 @@ impl Drop for Charge {
     }
 }
 
+/// Linux's `struct skb_shared_info` and `struct sk_buff`.
+const SHARED_INFO: usize = 320;
+const SK_BUFF: usize = 256;
+
 /// What Linux counts for a packet of `len` bytes from its network header on,
 /// its `truesize`: the buffer, whose size is a power of two and which also has
 /// room for a link header and the list of further pieces, and the `sk_buff`.
@@ -93,10 +97,15 @@ impl Drop for Charge {
 pub fn size_of(len: usize) -> usize {
     const LINK: usize = 31;
     const LINE: usize = 64;
-    const SHARED_INFO: usize = 320;
-    const SK_BUFF: usize = 256;
     let buffer = (len + LINK).next_multiple_of(LINE) + SHARED_INFO;
     buffer.next_power_of_two() + SK_BUFF
+}
+
+/// What Linux counts for `len` bytes of a stream that leave as one packet:
+/// they stay in pages, and the headers have a buffer beside them.
+pub fn size_of_stream(len: usize) -> usize {
+    const HEADERS: usize = 384;
+    len + HEADERS + SHARED_INFO + SK_BUFF
 }
 
 /// [`size_of`] the pieces that a packet of `len` bytes is cut into for a link

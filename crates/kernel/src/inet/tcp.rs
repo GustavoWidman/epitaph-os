@@ -24,12 +24,14 @@ use core::{
 
 use abi::{Errno, Ioctl};
 use net::{
+    charge::{self, SendMemory},
     ip::{self, Datagram},
     route::scope,
     tcp::{self, Config, Connection, Events, Segment, Seq, State as TcpState},
     wire::{tcp::Flags, Malformed},
     Bytes,
 };
+use spin::Once;
 use vfs::{FileOps, Gather, OpenFile, OwnedInode, PollEvents, PollHead};
 
 use super::{
@@ -53,7 +55,7 @@ use crate::{
     sigio::Notice,
     stamp,
     sync::{IrqSpinLock, IrqSpinLockGuard},
-    uaccess,
+    time, uaccess,
 };
 
 mod table;
@@ -516,6 +518,8 @@ pub struct TcpSocket {
     /// The pair that a connection from this machine made here, until the other
     /// end takes it.
     offer: IrqSpinLock<Option<Arc<Pair>>>,
+    /// What data takes on its way out, once some is sent that may wait there.
+    memory: Once<Arc<SendMemory>>,
     inode: OwnedInode,
     /// Where the other end wants what is written here.
     destination: turns::Destination,
@@ -629,6 +633,7 @@ impl TcpSocket {
             }),
             head: Arc::new(Head::new()),
             offer: IrqSpinLock::new(None),
+            memory: Once::new(),
             inode: socket_inode(match family {
                 Family::V4 => c"TCP",
                 Family::V6 => c"TCPv6",
@@ -744,6 +749,22 @@ impl TcpSocket {
 
     fn this(&self) -> Arc<TcpSocket> {
         self.me.upgrade().expect("a socket is alive while in use")
+    }
+
+    /// `out` for the data of the connection, which counts it if it may wait
+    /// on its way.
+    fn through<'a, 'net>(
+        &'a self,
+        out: &'a mut Queue<'net>,
+        sender: Sender,
+    ) -> super::From<'a, 'net> {
+        let may_wait = sender.local.is_none() || self.net.inet.shaped.load(Ordering::Acquire);
+        let new = || {
+            let me: Weak<TcpSocket> = self.me.clone();
+            SendMemory::new(me)
+        };
+        let memory = may_wait.then(|| self.memory.call_once(new));
+        out.from(sender).counted(memory)
     }
 
     /// What the socket has of a port with the address `addr`.
@@ -1389,7 +1410,7 @@ impl TcpSocket {
         if urgent {
             connection.mark_urgent();
         }
-        connection.output(now(), &mut out.from(sender));
+        connection.output(now(), &mut self.through(out, sender));
         self.arm(state);
     }
 
@@ -1574,7 +1595,7 @@ impl TcpSocket {
                 if let Phase::Connected(connection) = &mut state.phase {
                     let goes_on = taken < length && connection.readable() > 0;
                     if !goes_on && connection.answer_read() {
-                        connection.output(now(), &mut out.from(sender));
+                        connection.output(now(), &mut self.through(out, sender));
                         self.arm(state);
                     }
                 }
@@ -1638,7 +1659,7 @@ impl TcpSocket {
                     } else {
                         if how != SHUT_RD {
                             connection.shutdown();
-                            connection.output(now(), &mut out.from(sender));
+                            connection.output(now(), &mut self.through(&mut out, sender));
                         }
                         if how != SHUT_WR {
                             state.read_shut = true;
@@ -1849,7 +1870,7 @@ impl TcpSocket {
                 {
                     connection.keepalive_changed(now());
                 }
-                connection.output(now(), &mut out.from(sender));
+                connection.output(now(), &mut self.through(&mut out, sender));
                 self.arm(&mut state);
             }
             state.tell_pair();
@@ -2478,7 +2499,7 @@ impl TcpSocket {
                 let Phase::Connected(connection) = &mut state.phase else {
                     return false;
                 };
-                let events = connection.input(now(), segment, &mut out.from(sender));
+                let events = connection.input(now(), segment, &mut self.through(out, sender));
                 self.arm(&mut state);
                 self.after(&mut state, events)
             }
@@ -2700,7 +2721,7 @@ impl TcpSocket {
                     let events = if linger_reset {
                         connection.abort(&mut out.from(sender))
                     } else {
-                        connection.close(now(), &mut out.from(sender))
+                        connection.close(now(), &mut self.through(&mut out, sender))
                     };
                     let closed = connection.state() == TcpState::Closed;
                     self.arm(&mut state);
@@ -2872,7 +2893,16 @@ pub struct RecvFlags {
     pub wait_all: bool,
 }
 
+impl charge::Sender for TcpSocket {
+    /// Packets are dropped under all kinds of locks, so a timer that is due at
+    /// once goes on.
+    fn has_room(self: Arc<Self>) {
+        timer::arm(time::now(), self);
+    }
+}
+
 impl Expiry for TcpSocket {
+    /// A deadline of the connection, or room for data that waited for it.
     fn expire(self: Arc<Self>, key: TimerKey) {
         let mut out = Queue::new(&self.net);
         let after = {
@@ -2895,7 +2925,7 @@ impl Expiry for TcpSocket {
             let Phase::Connected(connection) = &mut state.phase else {
                 return;
             };
-            let events = connection.on_timer(now(), &mut out.from(sender));
+            let events = connection.on_timer(now(), &mut self.through(&mut out, sender));
             let waited = state.defer_until.is_some_and(|until| now() >= until);
             if waited && state.is_refused() && !events.has(Events::CLOSED) {
                 self.defer_again(&mut state, &mut out)
@@ -2949,7 +2979,7 @@ fn told(
         let Phase::Connected(connection) = &mut state.phase else {
             return false;
         };
-        let events = tell(connection, &mut out.from(sender));
+        let events = tell(connection, &mut socket.through(out, sender));
         socket.arm(&mut state);
         socket.after(&mut state, events)
     };
