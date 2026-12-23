@@ -17,6 +17,7 @@ use crate::{
     percpu::{self, CpuSet},
     sched::{
         self, pressure, quiet,
+        stolen_time::plant,
         timer::{self, Expiry, TimerKey},
         Group, Place, Sample, Split, Task, WaitQueue, KICKS,
     },
@@ -160,6 +161,9 @@ pub(super) const TESTS: &[Test] = &[
     ("interrupt_time", interrupt_time),
     ("endless_work", endless_work),
     ("share_of_endless_work", share_of_endless_work),
+    ("stolen_time", stolen_time),
+    ("stolen_idle_time", stolen_idle_time),
+    ("stolen_time_from_outside", stolen_time_from_outside),
 ];
 
 /// A thread that serves lets the others of its CPU run while its work never
@@ -1065,4 +1069,195 @@ fn interrupt_time() -> TestResult {
         )
     })?;
     join.wait(1)
+}
+
+/// Computes for `length`.
+fn spin(length: Duration) {
+    let end = time::now() + length;
+    while time::now() < end {
+        core::hint::spin_loop();
+    }
+}
+
+/// The host takes this CPU for `length`, and says so at once if `tells`, or
+/// only when it gives it back. Returns the nanoseconds it took.
+fn rob(length: Duration, tells: bool) -> u64 {
+    let lock = IrqSpinLock::new(());
+    let _masked = lock.lock();
+    let start = time::now();
+    plant::off(tells);
+    spin(length);
+    let stolen = time::now().saturating_duration_since(start).as_nanos() as u64;
+    plant::stolen(stolen);
+    plant::off(false);
+    stolen
+}
+
+/// Time that the host took is not the thread's that ran, nor its group's, nor
+/// the CPU's, and is not taken off what the group may use.
+fn stolen_time() -> TestResult {
+    plant::areas();
+    let group = Group::new(u64::MAX - 5, None);
+    group.configure(Settings {
+        shares: Settings::DEFAULT.shares,
+        limit: Limit {
+            quota: Some(100_000),
+            period: 1_000_000,
+        },
+    });
+    let join = Join::new();
+    let within = group.clone();
+    join.spawn_on(CpuSet(1), move || {
+        let place = Place {
+            group: within.clone(),
+            weighed: Some(within.clone()),
+        };
+        sched::set_place(&sched::current(), Some(place));
+        let result = robbed_within(&within);
+        // However it went: no task is in a group that goes.
+        sched::set_place(&sched::current(), None);
+        result
+    })?;
+    let result = join.wait(1);
+    group.retire();
+    result
+}
+
+/// `stolen_time` for the calling thread, which is in `group`.
+fn robbed_within(group: &Arc<Group>) -> TestResult {
+    const ROBBERIES: usize = 4;
+    const ROBBERY: Duration = Duration::from_millis(50);
+    const SLACK: u64 = 2_000_000;
+    let (task, cpu) = (sched::current(), percpu::this());
+    (0..ROBBERIES).for_each(|_| _ = rob(ROBBERY, true));
+    sched::yield_now();
+    check(
+        group.has_time_here(),
+        "stolen time is taken off what a group may use",
+    )?;
+    let nanos = |from: Instant| time::now().saturating_duration_since(from).as_nanos() as u64;
+    let charged = || (group.time().ran, sched::cpu_times(cpu).busy().total());
+    let (first, told) = (time::now(), sched::stolen(cpu));
+    // This charges the thread, so the time before `first` is not in what comes.
+    // Nobody else runs here from then on.
+    set_policy(&task, Policy::Fifo, 99);
+    let (group_ran, cpu_ran) = charged();
+    let (before, start) = (task.time().ran, time::now());
+    let planted: u64 = (0..ROBBERIES)
+        .map(|_| {
+            spin(Duration::from_millis(3));
+            rob(ROBBERY, true)
+        })
+        .sum();
+    let least = nanos(start);
+    let ran = task.time().ran - before;
+    // So does this.
+    sched::set_place(&task, None);
+    let (group_after, cpu_after) = charged();
+    let (most, told) = (nanos(first), sched::stolen(cpu) - told);
+    check(told >= planted, "the CPU does not count what was stolen")?;
+    check(
+        ran + told + SLACK >= least,
+        "a thread lost time that was not stolen",
+    )?;
+    let fits = |ran: u64| ran + planted <= most + SLACK;
+    check(fits(ran), "stolen time counts as the thread's")?;
+    check(
+        fits(group_after - group_ran),
+        "stolen time counts as the group's",
+    )?;
+    check(fits(cpu_after - cpu_ran), "stolen time counts as the CPU's")
+}
+
+/// Time that the host took while the CPU had nothing to run is not idle time.
+fn stolen_idle_time() -> TestResult {
+    const STOLEN: Duration = Duration::from_millis(20);
+    struct Rob;
+    impl Expiry for Rob {
+        fn expire(self: Arc<Self>, _: TimerKey) {
+            plant::stolen(STOLEN.as_nanos() as u64);
+        }
+    }
+    plant::areas();
+    let join = Join::new();
+    join.spawn_on(CpuSet(1), || {
+        let cpu = percpu::this();
+        let idle = || {
+            let times = sched::cpu_times(cpu);
+            times.idle + times.iowait
+        };
+        let (start, before) = (time::now(), idle());
+        timer::arm(start + STOLEN * 2, Arc::new(Rob));
+        sched::sleep(STOLEN * 3);
+        let idle = idle() - before;
+        let passed = time::now().saturating_duration_since(start).as_nanos() as u64;
+        check(
+            idle + STOLEN.as_nanos() as u64 <= passed,
+            "stolen time counts as idle",
+        )
+    })?;
+    join.wait(1)
+}
+
+/// Another CPU looks at what a thread spent, and may charge it, while the host
+/// has the thread's CPU. The clock of the thread never goes back, and has
+/// none of the stolen time in the end, whether or not the host said at once
+/// that it took the CPU.
+fn stolen_time_from_outside() -> TestResult {
+    const ROBBERY: Duration = Duration::from_millis(30);
+    let last = percpu::online().iter().last().unwrap_or(0);
+    if last == 0 {
+        return Ok(());
+    }
+    let is_planted = plant::areas();
+    for (tells, charges) in [(true, true), (false, true), (false, false)] {
+        let looks = Arc::new(AtomicBool::new(false));
+        let over = Arc::new(AtomicBool::new(false));
+        let join = Join::new();
+        let (looked, ends) = (looks.clone(), over.clone());
+        let task = join.spawn_on(CpuSet(1 << last), move || {
+            let task = sched::current();
+            while !looked.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+            let (start, before) = (time::now(), task.time().ran);
+            let stolen = rob(ROBBERY, tells);
+            // What it was charged too much comes off this.
+            spin(ROBBERY * 2);
+            let ran = task.time().ran - before;
+            let passed = time::now().saturating_duration_since(start).as_nanos() as u64;
+            ends.store(true, Ordering::Release);
+            check(
+                ran + stolen <= passed + stolen / 4,
+                "stolen time that another CPU charged stays the thread's",
+            )
+        })?;
+        join.spawn_on(CpuSet(1), move || {
+            let mut shown = 0;
+            let mut nice = 0;
+            looks.store(true, Ordering::Release);
+            while !over.load(Ordering::Acquire) {
+                let ran = task.time().ran;
+                check(ran >= shown, "the clock of a thread went back")?;
+                shown = ran;
+                if !charges {
+                    continue;
+                }
+                let was_off = plant::is_off(last);
+                let charged = task.time_charged().ran;
+                // Another weight has the CPU charge the thread.
+                nice ^= 1;
+                let set = sched::set_scheduling(&task, |now| Ok(Scheduling { nice, ..now }));
+                set.expect("any change is fine");
+                let more = task.time_charged().ran - charged;
+                check(
+                    more == 0 || !(is_planted && was_off && plant::is_off(last)),
+                    "a CPU that is off its host is charged from outside",
+                )?;
+            }
+            Ok(())
+        })?;
+        join.wait(2)?;
+    }
+    Ok(())
 }

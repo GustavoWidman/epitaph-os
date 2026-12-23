@@ -9,6 +9,10 @@
 //! A task's time has the interrupts that came meanwhile in it. The time of a
 //! CPU does not: it is that of its tasks, of nothing to do, and of interrupts,
 //! each on its own.
+//!
+//! The time that the host of a virtual machine took from a CPU is no time of a
+//! task, nor of its groups, nor of nothing to do, as in Linux. How long tasks
+//! wait and stall goes by the clock, with that time in it.
 
 use core::{
     ptr,
@@ -18,7 +22,10 @@ use core::{
 
 use ::sched::Rank;
 
-use super::{stolen_time, CpuSched, Task};
+use super::{
+    stolen_time::{self, Moment},
+    CpuSched, Task,
+};
 use crate::{
     percpu::{self, PerCpu},
     time::{self, Instant},
@@ -84,6 +91,8 @@ impl Split {
 #[derive(Default)]
 pub(super) struct Counter {
     ran: AtomicU64,
+    /// The most that a reader saw of a time that was not charged yet.
+    shown: AtomicU64,
     user_ticks: AtomicU64,
     system_ticks: AtomicU64,
 }
@@ -92,6 +101,7 @@ impl Counter {
     pub(super) const fn new() -> Counter {
         Counter {
             ran: AtomicU64::new(0),
+            shown: AtomicU64::new(0),
             user_ticks: AtomicU64::new(0),
             system_ticks: AtomicU64::new(0),
         }
@@ -107,6 +117,14 @@ impl Counter {
             false => &self.system_ticks,
         };
         Self::bump(ticks, 1);
+    }
+
+    /// `ran`, or what this returned before if that was more. The caller holds
+    /// the lock.
+    fn show(&self, ran: u64) -> u64 {
+        let ran = ran.max(self.shown.load(Ordering::Relaxed));
+        self.shown.store(ran, Ordering::Relaxed);
+        ran
     }
 
     fn bump(count: &AtomicU64, by: u64) {
@@ -236,6 +254,8 @@ pub struct CpuTimes {
     unsampled: u64,
     /// What interrupts took of the time of tasks.
     interrupted: u64,
+    /// What the host took of the time of tasks.
+    stolen: u64,
 }
 
 impl CpuTimes {
@@ -247,9 +267,10 @@ impl CpuTimes {
         }
     }
 
-    /// What the CPU ran tasks, with the interrupts that came meanwhile.
+    /// What the CPU ran tasks, by the clock: with the interrupts that came
+    /// meanwhile and what the host took.
     fn ran(self) -> u64 {
-        self.busy().total() + self.interrupted
+        self.busy().total() + self.interrupted + self.stolen
     }
 
     pub(super) const ZERO: CpuTimes = CpuTimes {
@@ -261,15 +282,32 @@ impl CpuTimes {
         softirq: 0,
         unsampled: 0,
         interrupted: 0,
+        stolen: 0,
     };
 }
 
 impl CpuSched {
-    /// Gives the time until `now` to `current`, which this CPU runs.
-    pub(super) fn charge(&mut self, current: &Task, now: Instant) {
-        let spent = now.saturating_duration_since(self.switched_at).as_nanos() as u64;
+    /// Now, on this CPU.
+    #[inline(always)]
+    pub(super) fn moment(&self) -> Moment {
+        stolen_time::moment(self.id)
+    }
+
+    /// Gives the time until `moment` to `current`, which this CPU runs, but
+    /// for what the host took. From another CPU it does nothing while the host
+    /// has this one off its own: only once it is back it says since when.
+    #[inline]
+    pub(super) fn charge(&mut self, current: &Task, moment: Moment) {
+        let stolen = match stolen_time::is_told() {
+            true => match self.take_stolen(current, moment) {
+                Some(stolen) => stolen,
+                None => return,
+            },
+            false => 0,
+        };
+        let spent = self.since_switch(moment.now) - stolen;
         // Another CPU may have charged it later than an interrupt began.
-        self.switched_at = self.switched_at.max(now);
+        self.switched_at = self.switched_at.max(moment.now);
         let interrupted = self.interrupted(spent);
         let left = spent - interrupted;
         if self.is_idle(current) {
@@ -280,12 +318,27 @@ impl CpuSched {
         } else {
             self.times.unsampled += left;
             self.times.interrupted += interrupted;
+            self.times.stolen += stolen;
             current.time.ran(spent);
             if current.is_followed() {
                 current.count_for_process();
             }
             self.charge_groups(current, spent);
         }
+    }
+
+    /// What the host took of the time until `moment` that `current` is about
+    /// to be charged for; `None` if that is not known yet.
+    fn take_stolen(&mut self, current: &Task, moment: Moment) -> Option<u64> {
+        let spent = self.since_switch(moment.now);
+        if self.id == percpu::this().id {
+            return Some(self.stolen.charge(moment.stolen, spent));
+        }
+        // A CPU that halted is off as well, and has nothing to say.
+        if !self.is_idle(current) && stolen_time::is_off(self.id) {
+            return None;
+        }
+        Some(self.stolen.charge_from_outside(moment.stolen, spent))
     }
 
     /// How many of the last `spent` nanoseconds went to interrupts. One that
@@ -302,10 +355,10 @@ impl CpuSched {
         self.disk_waits += 1;
     }
 
-    /// Such a task wakes up at `now`, while this CPU runs `current`.
-    pub(super) fn disk_answered(&mut self, current: &Task, now: Instant) {
+    /// Such a task wakes up, while this CPU runs `current`.
+    pub(super) fn disk_answered(&mut self, current: &Task) {
         if self.is_idle(current) {
-            self.charge(current, now);
+            self.charge(current, self.moment());
         }
         self.disk_waits -= 1;
     }
@@ -320,11 +373,11 @@ impl CpuSched {
 
     /// The tick, if it is due: `user` says whether it came in user mode.
     /// Reports whether it hit a task.
-    pub(super) fn tick(&mut self, current: &Task, now: Instant, user: bool) -> bool {
-        if self.tick.is_none_or(|tick| tick > now) {
+    pub(super) fn tick(&mut self, current: &Task, moment: Moment, user: bool) -> bool {
+        if self.tick.is_none_or(|tick| tick > moment.now) {
             return false;
         }
-        self.charge(current, now);
+        self.charge(current, moment);
         let unsampled = core::mem::take(&mut self.times.unsampled);
         match user {
             true => self.times.user += unsampled,
@@ -341,7 +394,7 @@ impl CpuSched {
             self.turn_busy(current);
         }
         self.ticks = self.ticks.wrapping_add(1);
-        self.tick = Some(now + TICK);
+        self.tick = Some(moment.now + TICK);
         true
     }
 }
@@ -353,7 +406,8 @@ pub fn cpu_times(cpu: &PerCpu) -> CpuTimes {
     // it needs the lock of this.
     let current = unsafe { cpu.current.load(Ordering::Relaxed).as_ref() };
     if let Some(idle) = current.filter(|task| sched.is_idle(*task)) {
-        sched.charge(idle, time::now());
+        let moment = sched.moment();
+        sched.charge(idle, moment);
     }
     let mut times = sched.times;
     let served = cpu.served.times();
@@ -372,7 +426,7 @@ pub fn queue_times(cpu: &PerCpu) -> QueueTimes {
     let sched = cpu.sched.lock();
     let mut ran = sched.times.ran();
     if !sched.is_idle(cpu.current.load(Ordering::Relaxed)) {
-        ran += sched.since_switch();
+        ran += sched.since_switch(time::now());
     }
     QueueTimes {
         ran,
@@ -387,10 +441,20 @@ pub fn context_switches(cpu: &PerCpu) -> u64 {
 }
 
 impl CpuSched {
-    fn since_switch(&self) -> u64 {
-        time::now()
-            .saturating_duration_since(self.switched_at)
-            .as_nanos() as u64
+    /// How long before `now` this CPU last charged or switched tasks.
+    fn since_switch(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.switched_at).as_nanos() as u64
+    }
+
+    /// What the running task is to be charged for until now.
+    fn uncharged(&self) -> u64 {
+        let moment = self.moment();
+        let spent = self.since_switch(moment.now);
+        match stolen_time::is_told() {
+            true if self.id != percpu::this().id && stolen_time::is_off(self.id) => 0,
+            true => spent - self.stolen.of(moment.stolen, spent),
+            false => spent,
+        }
     }
 }
 
@@ -401,7 +465,9 @@ impl Task {
         self.deferred.store(true, Ordering::Relaxed);
     }
 
-    /// What the task spent until now.
+    /// What the task spent until now. It does not go back when the host tells
+    /// late what it took. Reading it charges nobody: the reader may hold locks
+    /// that a charge takes for the timers of the process.
     pub fn time(&self) -> Sample {
         loop {
             let cpu = percpu::get(self.cpu()).expect("task belongs to a CPU that is not up");
@@ -411,7 +477,10 @@ impl Task {
             }
             let mut sample = self.time.sample();
             if ptr::eq(cpu.current.load(Ordering::Relaxed), self) {
-                sample.ran += sched.since_switch();
+                sample.ran += sched.uncharged();
+            }
+            if stolen_time::is_told() {
+                sample.ran = self.time.show(sample.ran);
             }
             return sample;
         }
