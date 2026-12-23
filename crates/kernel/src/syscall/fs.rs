@@ -262,7 +262,7 @@ pub(crate) fn stat_path(dirfd: i32, path: &[u8], flags: AtFlags, mask: u32, buf:
             (shown, file.statx(mask))
         }
         None => {
-            let location = with_caller(|caller| vfs().lookup(caller, dirfd, path, flags))?;
+            let location = with_caller(|caller| vfs().visit(caller, dirfd, path, flags))?;
             let shown = location.inode().refresh(mask, how)?;
             (shown, location.statx(mask))
         }
@@ -336,7 +336,7 @@ pub fn getcwd(buf: u64, size: u64) -> Result {
 pub fn chdir(path: u64) -> Result {
     let path = read_path(path)?;
     with_caller(|caller| {
-        let to = vfs().lookup(caller, AT_FDCWD, &path, AtFlags::empty())?;
+        let to = vfs().visit(caller, AT_FDCWD, &path, AtFlags::empty())?;
         caller.fs.chdir(caller.cred, to)
     })?;
     Ok(0)
@@ -345,7 +345,7 @@ pub fn chdir(path: u64) -> Result {
 pub fn chroot(path: u64) -> Result {
     let path = read_path(path)?;
     with_caller(|caller| {
-        let to = vfs().lookup(caller, AT_FDCWD, &path, AtFlags::empty())?;
+        let to = vfs().visit(caller, AT_FDCWD, &path, AtFlags::empty())?;
         caller.fs.chroot(caller.cred, to)
     })?;
     Ok(0)

@@ -335,12 +335,15 @@ pub fn inotify_add_watch(fd: i32, path: u64, mask: u32) -> Result {
     }
     let inotify = file.ops_as::<Inotify>().ok_or(Errno::EINVAL)?;
     let path = read_path(path)?;
-    let flags = match mask.contains(WatchMask::IN_DONT_FOLLOW) {
+    let mut flags = match mask.contains(WatchMask::IN_DONT_FOLLOW) {
         true => AtFlags::AT_SYMLINK_NOFOLLOW,
         false => AtFlags::empty(),
     };
+    if !mask.contains(WatchMask::IN_ONLYDIR) {
+        flags |= AtFlags::AT_NO_AUTOMOUNT;
+    }
     with_caller(|caller| {
-        let location = vfs().lookup(caller, AT_FDCWD, &path, flags)?;
+        let location = vfs().visit(caller, AT_FDCWD, &path, flags)?;
         if mask.contains(WatchMask::IN_ONLYDIR) && !location.is_dir() {
             return Err(Errno::ENOTDIR);
         }
