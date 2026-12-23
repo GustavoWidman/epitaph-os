@@ -679,6 +679,10 @@ pub fn ioctl(fd: i32, cmd: u32, arg: u64) -> Result {
             }
             Ok(0)
         }
+        Ioctl::FS_IOC_FSGETXATTR | Ioctl::FS_IOC_FSSETXATTR if !is_device(&file) => {
+            let path = file.path().ok_or(Errno::ENOTTY)?;
+            super::attr::fsxattr(path, arg, Ioctl(cmd) == Ioctl::FS_IOC_FSSETXATTR)
+        }
         Ioctl::FICLONE | Ioctl::FICLONERANGE => {
             let source = if Ioctl(cmd) == Ioctl::FICLONERANGE {
                 uaccess::read::<[u64; 4]>(arg)?[0]
