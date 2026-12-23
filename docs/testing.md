@@ -896,7 +896,9 @@ EPITAPH_XFSTESTS="-g log" EPITAPH_XFSTESTS_MKFS="-b 1024" nix develop -c cargo x
 `-g quick`. `EPITAPH_XFSTESTS_MKFS` and `EPITAPH_XFSTESTS_MOUNT` hold options for
 `mkfs.ext4` and for `mount`. The disks also hold what a test finds missing: a
 test that needs a feature the kernel does not have says `[not run]` and why,
-which is no failure. `userspace/tests/xfstests/lib/exclude` lists the tests that
+which is no failure. generic/455, 457, 482 and 757 replay a log of writes onto a
+thin volume, for which a plain one stands in on a kernel without the target
+`thin-pool`. `userspace/tests/xfstests/lib/exclude` lists the tests that
 a run of a group leaves out, each with the reason. A test that is named runs
 even so.
 
