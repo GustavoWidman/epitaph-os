@@ -46,7 +46,7 @@ use core::{
 
 use abi::Errno;
 use cairn::{Error, Promise, Volume};
-use vfs::{Dev, FileSystem, FsStats, Handle, Inode, TrimRange, WriteErrors, PAGE_SIZE};
+use vfs::{Dev, FileSystem, FsStats, Handle, Inode, LastWrites, TrimRange, WriteErrors, PAGE_SIZE};
 
 use super::{
     caches::{dirty_and_dirtyable, make_room},
@@ -63,6 +63,7 @@ use crate::{
 mod disk;
 mod file;
 mod node;
+mod shutdown;
 mod trim;
 mod volume;
 
@@ -152,6 +153,8 @@ struct Shared {
     /// Whether it is about to become read-only. It takes no change any more,
     /// but commits and writebacks go on until the last checkpoint is done.
     closing: AtomicBool,
+    /// The filesystem is shut down: reads and changes fail with `EIO`.
+    is_down: AtomicBool,
     /// Held by who writes several files back, for as long as it holds their
     /// nodes. After a walk over the dirty files, no other keeps one from being
     /// freed that lost its last name and its last user before.
@@ -193,6 +196,7 @@ impl Shared {
     }
 
     fn writable(&self) -> Result<(), Errno> {
+        self.is_up()?;
         // In this order: one that is closing no more is read-only already.
         let is_closed =
             self.closing.load(Ordering::Acquire) || self.read_only.load(Ordering::Relaxed);
@@ -316,6 +320,7 @@ impl Shared {
     /// Makes everything written so far durable: `sync`, `syncfs` and the
     /// flusher.
     fn sync(&self) -> Result<(), Errno> {
+        self.is_up()?;
         match self.read_only.load(Ordering::Relaxed) {
             true => Ok(()),
             false => self.write_back_all().and(self.commit()),
@@ -669,11 +674,12 @@ impl Shared {
         }
     }
 
-    /// Stops the flusher, writes everything out and takes a checkpoint.
+    /// Stops the flusher, writes everything out and takes a checkpoint, unless
+    /// the filesystem was given up before.
     fn shut_down(&self) {
         self.stop.store(true, Ordering::Release);
         self.flusher.wake_all();
-        if !self.read_only.load(Ordering::Relaxed) {
+        if !self.read_only.load(Ordering::Relaxed) && !self.is_down() {
             if let Err(err) = self.close(false) {
                 log!(
                     Error,
@@ -995,6 +1001,7 @@ fn start(
         read_only: AtomicBool::new(read_only),
         lost: WriteErrors::default(),
         closing: AtomicBool::new(false),
+        is_down: AtomicBool::new(false),
         walking: Mutex::new(()),
         committing: Mutex::new(()),
         trimming: Mutex::new(()),
@@ -1147,10 +1154,21 @@ impl FileSystem for CairnFs {
         self.shared.trim(range)
     }
 
+    fn can_shut_down(&self) -> bool {
+        true
+    }
+
+    fn shut_down(&self, last: LastWrites) -> vfs::Result<()> {
+        self.shared.give_up(last)
+    }
+
     fn remount(&self, read_only: bool) -> vfs::Result<()> {
         let shared = &self.shared;
         if read_only == shared.read_only.load(Ordering::Relaxed) {
             return Ok(());
+        }
+        if shared.is_down() {
+            return Err(Errno::EROFS);
         }
         if read_only {
             shared.sync()?;

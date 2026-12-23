@@ -13,13 +13,13 @@ use core::{
 
 use abi::{Errno, FallocFlags, Timespec};
 use cairn::{Error, Kind, New, Volume};
-use cred::FILE_CAPS_XATTR;
+use cred::{Cred, FILE_CAPS_XATTR};
 use vfs::{
     ahead::{Faults, Marks, Nearby, Reads},
-    flags, Acl, AclKind, Acls, Arrival, Cached, Dev, DirEntry, DirectIo, FileType, FileUsage,
-    Handle, Inode, Known, Metadata, NewNode, NodeKind, Page, PageSet, RenameMode, SetAttr, Tag,
-    TimeSet, Told, Watcher, WriteAt, WriteErrors, PAGE_SIZE, S_ISGID, S_ISUID, XATTR_CREATE,
-    XATTR_REPLACE,
+    flags, Acl, AclKind, Acls, Arrival, Cached, Dev, DirEntry, DirectIo, FileOps, FileType,
+    FileUsage, Handle, Inode, Known, Metadata, NewNode, NodeKind, Page, PageSet, RenameMode,
+    SetAttr, Tag, TimeSet, Told, Watcher, WriteAt, WriteErrors, PAGE_SIZE, S_ISGID, S_ISUID,
+    XATTR_CREATE, XATTR_REPLACE,
 };
 
 use super::{
@@ -599,6 +599,11 @@ impl DirectIo for DirectRead {
 }
 
 impl Inode for Node {
+    fn open(&self, _cred: &Cred) -> vfs::Result<Option<Arc<dyn FileOps>>> {
+        self.shared.is_up()?;
+        Ok(None)
+    }
+
     fn usage(&self) -> Option<&FileUsage> {
         Some(&self.usage)
     }
@@ -788,6 +793,7 @@ impl Inode for Node {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> vfs::Result<usize> {
+        self.shared.is_up()?;
         let mut done = 0;
         self.read_pieces(offset, buf.len(), &mut |piece| {
             buf[done..done + piece.len()].copy_from_slice(piece);
@@ -802,6 +808,7 @@ impl Inode for Node {
         len: usize,
         sink: &mut dyn FnMut(&[u8]) -> vfs::Result<usize>,
     ) -> vfs::Result<usize> {
+        self.shared.is_up()?;
         self.read_pieces(offset, len, sink)
     }
 
@@ -844,6 +851,7 @@ impl Inode for Node {
     /// Reads through the cache, where what is read is compared with its
     /// checksum.
     fn start_direct_read(&self, offset: u64, len: usize) -> vfs::Result<Box<dyn DirectIo>> {
+        self.shared.is_up()?;
         self.data()?;
         let node = self.me.upgrade().ok_or(Errno::EIO)?;
         let len = (len as u64).min(self.size().saturating_sub(offset)) as usize;
@@ -951,6 +959,7 @@ impl Inode for Node {
     }
 
     fn map_writable(&self) -> vfs::Result<()> {
+        self.shared.is_up()?;
         self.writable_maps.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
