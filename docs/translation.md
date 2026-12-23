@@ -72,6 +72,14 @@ Arm keeps x86 carry inverted so that subtraction feeds unsigned branches
 directly. The fault site describes any pending flag calculation, including
 parity and auxiliary carry. A fault can recover a signed multiply's
 overflow from the product or a zero idiom's flags from constants.
+At the end of a loop most flags wait in the same way. The next round
+replaces them after a few loads, but a fault or a signal could look at
+them before. While the operands stay in their registers, the emitter
+leaves out PF and AF, and all flags if the way back has no condition. The
+instruction is repeated for its flags in the recovery of a fault, on the
+way out to a signal and on an edge to code that expects them. The head of
+a loop is also entered from outside with the flags ready, so the way back
+leads to a second copy of it.
 The reverse backend can fuse a comparison with its immediate branch
 consumer. Other Arm flag values live in State.
 

@@ -87,7 +87,7 @@ impl Arm {
     fn repeat_poll(&mut self, pc: u64, signal: Option<u16>) {
         if let Some(offset) = signal {
             let branch = self.poll(offset);
-            self.repeat_polls.push((branch, pc));
+            self.repeat_polls.push((branch, pc, None));
         }
     }
 

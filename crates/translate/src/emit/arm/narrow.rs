@@ -27,7 +27,8 @@ impl Arm {
             }
             return;
         }
-        if let (Alu::Sub, Carry::Output, None, Place::Immediate(k)) = (op.op, op.carry, op.dst, rhs)
+        if let (true, Alu::Sub, Carry::Output, None, Place::Immediate(k)) =
+            (flags, op.op, op.carry, op.dst, rhs)
         {
             // CMP needs no destination. Keep the shifted subtraction
             // for NZCV and extract the parity byte straight into X27.

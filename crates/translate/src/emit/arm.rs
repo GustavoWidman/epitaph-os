@@ -31,7 +31,7 @@ pub(super) struct Arm {
     exits: Option<Vec<usize>>,
     ordered: Vec<Ordered>,
     nan_paths: Vec<NanPath>,
-    repeat_polls: Vec<(usize, u64)>,
+    repeat_polls: Vec<super::Edge>,
     float_branch: Option<crate::simd::Comparison>,
     stack: Option<stack::Prepared>,
     native_flags: bool,
@@ -159,7 +159,7 @@ impl Machine for Arm {
         nodes: &[crate::unit::Node],
         features: crate::Features,
         sites: &mut Vec<crate::Site>,
-        branches: &mut Vec<(usize, u64)>,
+        branches: &mut Vec<super::Edge>,
     ) {
         self.arithmetic_chain(node, nodes, features, sites, branches)
     }
@@ -451,7 +451,10 @@ impl Machine for Arm {
         let target = self.operand(from, false);
         self.stack = Some(stack::Prepared::Jump(target));
     }
-    fn internal_polls(&mut self, exits: &mut Vec<(usize, u64)>) {
+    fn replay(&mut self, recipe: crate::unit::Replay) {
+        self.replay_flags(recipe);
+    }
+    fn internal_polls(&mut self, exits: &mut Vec<super::Edge>) {
         exits.append(&mut self.repeat_polls);
     }
     fn poll(&mut self, offset: u16) -> usize {

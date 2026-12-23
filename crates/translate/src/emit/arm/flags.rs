@@ -1,6 +1,7 @@
 //! Flag consumers share NZCV and the same carry convention as branches.
 use super::*;
 use crate::ir::{Carry, Selection};
+use crate::unit::{replay::Operand, Replay};
 
 pub(super) fn condition(code: u8) -> u8 {
     (match code >> 1 {
@@ -325,6 +326,35 @@ impl Arm {
 }
 
 impl Arm {
+    /// Repeats an instruction for the flags that it has left out. X4 holds an
+    /// operand that the result has replaced.
+    pub(super) fn replay_flags(&mut self, r: Replay) {
+        let rhs = match r.rhs {
+            Operand::Register(r) => Place::State(r),
+            Operand::Immediate(k) => {
+                Place::Immediate(i64::from(k) as u64 & crate::ir::mask(r.bits))
+            }
+        };
+        let mut lhs = Place::State(r.lhs);
+        if r.undo {
+            let result = self.reg(lhs).unwrap();
+            self.alu(r.inverse(), 4, result, rhs);
+            lhs = Place::Register(4);
+        }
+        let first = if r.whole { crate::C } else { crate::P };
+        let repeated = crate::ir::Arithmetic {
+            high_byte: false,
+            carry: Carry::Output,
+            op: r.op,
+            // Only the places count.
+            args: [crate::ir::Value::Imm(0); 2],
+            bits: r.bits,
+            dst: None,
+            live: (first..=crate::A).fold(0, |live, flag| live | 1 << flag),
+        };
+        self.integer_arithmetic(repeated, [lhs, rhs], FlagSource::Inverted);
+    }
+
     // Keep inverted carry at links. A subtraction already has the
     // required polarity, so unsigned comparisons map directly to B.cond.
     pub(super) fn invert_carry(&mut self) {

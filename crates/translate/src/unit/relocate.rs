@@ -253,6 +253,8 @@ mod tests {
             (X86, Arm, &[0x0f, 0x05]),
             (X86, Arm, &[0xf7, 0xf1, 0x75, 0xfc, 0xc3]),
             (X86, Arm, &[0xf3, 0xa6, 0xc3]),
+            // The fault of the load finds its flags by a recipe.
+            (X86, Arm, super::super::replay::SEARCH),
         ] {
             for tier in [Tier::Cold, Tier::Hot(&|_| 1)] {
                 let compile = |pc, base| {

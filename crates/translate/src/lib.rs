@@ -21,6 +21,7 @@ mod simd;
 mod unit;
 mod x86;
 pub use emit::{gate, Gate};
+pub use unit::replay::Replay;
 pub use unit::{tiered_unit, unit, Incoming, Link, Tier, Unit};
 
 pub use simd::fused::Fma;
@@ -182,6 +183,8 @@ pub enum FlagSource {
     Zero,
     /// A shift defers its status until a synchronous fault.
     Shift(ShiftRecovery),
+    /// The operands are still in their registers.
+    Replay(Replay),
     /// The x86 host is re-entering an Arm loop with CMP flags still live.
     ArmCompare,
     /// A paired store is using RBX as a compare-exchange operand.
@@ -213,6 +216,13 @@ impl FlagSource {
                 (c ^ 1, v)
             }
             Self::Inverted => (c ^ 1, v),
+            Self::Replay(r) => {
+                let flags = r.flags(regs);
+                if r.whole {
+                    return flags;
+                }
+                return [c ^ 1, z, n, v, flags[4], flags[5]];
+            }
             Self::ArmCompare | Self::SavedRbx => unreachable!(),
             Self::Direct => (c, v),
             Self::Zero => return [0, 1, 0, 0, 1, 0],

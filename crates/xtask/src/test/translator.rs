@@ -49,7 +49,12 @@ pub(super) fn programs(target: Target, files: &mut Vec<TestFile>) -> Result<(), 
             files.push(TestFile::Tool(file.clone(), guests.join(file)));
         }
     }
-    for file in ["lse-aarch64", "alignment-x86_64", "divide-x86_64"] {
+    for file in [
+        "lse-aarch64",
+        "alignment-x86_64",
+        "divide-x86_64",
+        "loops-x86_64",
+    ] {
         files.push(TestFile::Tool(file.into(), guests.join(file)));
     }
     Ok(())

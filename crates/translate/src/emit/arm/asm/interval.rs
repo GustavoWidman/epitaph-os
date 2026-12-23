@@ -206,7 +206,7 @@ impl Arm {
         nodes: &'a [Node],
         features: Features,
         sites: &mut Vec<Site>,
-        branches: &mut Vec<(usize, u64)>,
+        branches: &mut Vec<crate::emit::Edge>,
     ) {
         let mut bounds = Bounds::default();
         let mut chain = Vec::new();
@@ -279,9 +279,11 @@ impl Arm {
             branches.push((
                 self.condition(tail.last().unwrap().condition),
                 block.targets[1],
+                block.leaves,
             ));
         }
-        branches.push((self.jump(false), chain.last().unwrap().0.targets[0]));
+        let last = chain.last().unwrap().0;
+        branches.push((self.jump(false), last.targets[0], last.leaves));
         self.bind(fallback);
     }
 }

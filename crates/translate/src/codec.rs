@@ -6,8 +6,8 @@ use alloc::{boxed::Box, vec::Vec};
 use core::sync::atomic::AtomicU64;
 
 use crate::{
-    ir::{Shift, ShiftKind},
-    unit::{Fixup, Link, Unit, MAX_NODES, THRESHOLD},
+    ir::{Alu, Shift, ShiftKind},
+    unit::{replay::Operand, Fixup, Link, Replay, Unit, MAX_NODES, THRESHOLD},
     Arch, Block, Division, Exit, Features, FlagSource, Fma, ShiftRecovery, Site, X87,
 };
 
@@ -264,6 +264,61 @@ fn decode_shift(r: &mut Reader<'_>) -> Option<Shift> {
     })
 }
 
+fn encode_replay(w: &mut Writer<'_>, r: Replay) {
+    w.put_u8(match r.op {
+        Alu::Add => 0,
+        Alu::Sub => 1,
+        Alu::And => 2,
+        Alu::Or => 3,
+        Alu::Xor => 4,
+        _ => unreachable!(),
+    });
+    w.put_u8(r.bits);
+    w.put_u8(r.lhs);
+    match r.rhs {
+        Operand::Register(r) => {
+            w.put_bool(true);
+            w.put_u8(r);
+        }
+        Operand::Immediate(k) => {
+            w.put_bool(false);
+            w.put_u64(k as u64);
+        }
+    }
+    w.put_bool(r.undo);
+    w.put_bool(r.whole);
+}
+
+fn decode_replay(r: &mut Reader<'_>) -> Option<Replay> {
+    let op = match r.get_u8()? {
+        0 => Alu::Add,
+        1 => Alu::Sub,
+        2 => Alu::And,
+        3 => Alu::Or,
+        4 => Alu::Xor,
+        _ => return None,
+    };
+    let bits = r.get_u8()?;
+    let lhs = r.get_u8()?;
+    let rhs = if r.get_bool()? {
+        Operand::Register(r.get_u8()?)
+    } else {
+        Operand::Immediate(i32::try_from(r.get_u64()? as i64).ok()?)
+    };
+    let register = matches!(rhs, Operand::Register(16..));
+    if !matches!(bits, 8 | 16 | 32 | 64) || lhs >= 16 || register {
+        return None;
+    }
+    Some(Replay {
+        op,
+        bits,
+        lhs,
+        rhs,
+        undo: r.get_bool()?,
+        whole: r.get_bool()?,
+    })
+}
+
 fn encode_flag_source(w: &mut Writer<'_>, f: FlagSource) {
     match f {
         FlagSource::Inverted => w.put_u8(0),
@@ -277,6 +332,10 @@ fn encode_flag_source(w: &mut Writer<'_>, f: FlagSource) {
         }
         FlagSource::ArmCompare => w.put_u8(6),
         FlagSource::SavedRbx => w.put_u8(7),
+        FlagSource::Replay(r) => {
+            w.put_u8(8);
+            encode_replay(w, r);
+        }
     }
 }
 
@@ -290,6 +349,7 @@ fn decode_flag_source(r: &mut Reader<'_>) -> Option<FlagSource> {
         5 => Some(FlagSource::Shift(ShiftRecovery(decode_shift(r)?))),
         6 => Some(FlagSource::ArmCompare),
         7 => Some(FlagSource::SavedRbx),
+        8 => Some(FlagSource::Replay(decode_replay(r)?)),
         _ => None,
     }
 }

@@ -536,6 +536,8 @@ pub(super) fn indirect_links() {
     }
 }
 
+#[path = "program/loops.rs"]
+pub(super) mod loops;
 #[path = "program/vector.rs"]
 pub(super) mod vector;
 
