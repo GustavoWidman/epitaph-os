@@ -25,6 +25,10 @@ pub const HZ: u64 = if cfg!(target_arch = "aarch64") {
     1000
 };
 
+/// How far the coarse clocks go at a time, in nanoseconds. The vDSO has the
+/// same number.
+const COARSE_STEP: u64 = 1_000_000;
+
 /// A point on the monotonic clock (CLOCK_MONOTONIC), in nanoseconds since
 /// `init`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -40,6 +44,11 @@ impl Instant {
 
     pub const fn as_nanos(self) -> u64 {
         self.0
+    }
+
+    /// The last step of the coarse clocks up to here.
+    fn coarse(self) -> Instant {
+        Instant(self.0 - self.0 % COARSE_STEP)
     }
 
     pub fn saturating_duration_since(self, earlier: Instant) -> Duration {
@@ -79,6 +88,11 @@ impl Params {
     fn scaled(&self, ticks: u64) -> u128 {
         let ticks = ticks.saturating_sub(self.base_ticks);
         (u128::from(self.base_nanos) << 32) + u128::from(ticks) * u128::from(self.nanos_per_tick)
+    }
+
+    /// The monotonic clock when the counter reads `ticks`.
+    fn monotonic(&self, ticks: u64) -> Instant {
+        Instant((self.scaled(ticks) >> 32) as u64)
     }
 }
 
@@ -204,7 +218,21 @@ pub fn since_boot() -> u64 {
 #[inline]
 pub fn now() -> Instant {
     let (params, ticks) = CURRENT.read();
-    Instant((params.scaled(ticks) >> 32) as u64)
+    params.monotonic(ticks)
+}
+
+/// The last step of the monotonic clock (CLOCK_MONOTONIC_COARSE).
+pub fn coarse() -> Instant {
+    now().coarse()
+}
+
+/// What the wall clock said at that step (CLOCK_REALTIME_COARSE), had it
+/// been set by then: the two step together, and setting the clock moves
+/// this by as much as [`realtime`].
+pub fn coarse_realtime() -> Duration {
+    let (params, ticks) = CURRENT.read();
+    let step = params.monotonic(ticks).coarse();
+    Duration::from_nanos(step.as_nanos() + params.wall_offset)
 }
 
 /// Time since boot by the counter alone (CLOCK_MONOTONIC_RAW).
@@ -228,7 +256,7 @@ pub fn realtime() -> Duration {
 }
 
 fn wall_time(params: &Params, ticks: u64) -> Duration {
-    Duration::from_nanos((params.scaled(ticks) >> 32) as u64 + params.wall_offset)
+    Duration::from_nanos(params.monotonic(ticks).as_nanos() + params.wall_offset)
 }
 
 /// When the wall clock reads `wall` unless it is set before, or the start

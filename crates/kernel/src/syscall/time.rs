@@ -42,8 +42,10 @@ const TIMER_ABSTIME: u32 = 1;
 /// The clock of time `id` names.
 fn clock(id: i32) -> Option<Clock> {
     match id {
-        CLOCK_REALTIME | CLOCK_REALTIME_COARSE => Some(Clock::Realtime),
-        CLOCK_MONOTONIC | CLOCK_MONOTONIC_COARSE => Some(Clock::Monotonic),
+        CLOCK_REALTIME => Some(Clock::Realtime),
+        CLOCK_MONOTONIC => Some(Clock::Monotonic),
+        CLOCK_REALTIME_COARSE => Some(Clock::CoarseRealtime),
+        CLOCK_MONOTONIC_COARSE => Some(Clock::CoarseMonotonic),
         CLOCK_MONOTONIC_RAW => Some(Clock::Raw),
         CLOCK_BOOTTIME => Some(Clock::Boottime),
         CLOCK_TAI => Some(Clock::Atomic),
@@ -92,12 +94,11 @@ pub fn clock_gettime(id: i32, buf: u64) -> Result {
 
 /// `clock_getres`: every clock reads the same nanosecond counter, so each
 /// resolves to a nanosecond, but for the CPU clocks, which count ticks, and
-/// the coarse ones, by which programs learn how long a tick is.
+/// the coarse ones. Those go in steps shorter than a tick, but say a tick,
+/// as programs take it for how late a timer on CPU time may be.
 pub fn clock_getres(id: i32, buf: u64) -> Result {
     let resolution = match readable_clock(id) {
-        Some(_) if matches!(id, CLOCK_REALTIME_COARSE | CLOCK_MONOTONIC_COARSE) => {
-            crate::sched::TICK
-        }
+        Some(Clock::CoarseRealtime | Clock::CoarseMonotonic) => crate::sched::TICK,
         Some(_) => Duration::from_nanos(1),
         None => CpuClock::from_id(id)?.resolution(),
     };
