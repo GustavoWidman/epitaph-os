@@ -222,7 +222,10 @@ impl Deref for Net {
         static STACK: Once<Stack> = Once::new();
         match &self.0 {
             Some(stack) => stack,
-            None => STACK.call_once(|| Stack::new(Origin::initial(INITIAL))),
+            None => STACK.call_once(|| Stack {
+                inet: inet::Tables::of_first(),
+                ..Stack::new(Origin::initial(INITIAL))
+            }),
         }
     }
 }

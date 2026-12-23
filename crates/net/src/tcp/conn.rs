@@ -748,24 +748,6 @@ impl Connection {
         self.close_at = Some(now + TIME_WAIT);
     }
 
-    /// Whether a SYN for this connection's addresses may end its
-    /// `TIME_WAIT` and start a new one, RFC 6191.
-    pub fn time_wait_accepts(&self, now: Instant, syn: &Segment) -> bool {
-        if self.state != State::TimeWait {
-            return false;
-        }
-        let age = self
-            .timestamp_of(syn)
-            .map_or(0, |value| self.peer_clock.age(value, now));
-        age < 0 || age == 0 && syn.seq() > self.rcv_nxt
-    }
-
-    /// Where a new connection's ISS may start after this one's
-    /// `TIME_WAIT`, past anything it sent.
-    pub fn next_iss(&self) -> Seq {
-        self.snd_max + 65535 + 2
-    }
-
     /// Whether it only has to answer late segments any more: the peer closed
     /// too, or nobody is left here to read what it sends.
     pub fn is_over(&self) -> bool {
@@ -1279,8 +1261,6 @@ impl Connection {
             return Events::NONE;
         }
         if !self.acceptable(segment) {
-            // A SYN for a connection still in TIME_WAIT is the caller's,
-            // through `time_wait_accepts`.
             if !flags.has(Flags::RST) {
                 self.object(now, segment);
             }
@@ -2548,31 +2528,6 @@ mod tests {
         rx.input(Instant(0), &old, &mut wire);
         assert!(wire.is_empty());
         assert_eq!(rx.objected_at, None);
-    }
-
-    #[test]
-    fn a_syn_of_the_same_tick_ends_time_wait() {
-        let (_, mut rx) = connected(Config::default());
-        rx.enter_time_wait(Instant(0));
-        let (local, remote) = (rx.remote(), rx.local());
-        let mut wire = Vec::new();
-        let config = Config::default();
-        let mut syn = |iss, stamp| {
-            let mut tx = Connection::connect(config, local, remote, iss, stamp, Instant(0));
-            tx.output(Instant(0), &mut wire);
-            segment(wire.pop().unwrap())
-        };
-        let (older, later) = (rx.rcv_nxt - 1, rx.rcv_nxt + 1);
-        rx.peer_clock.set(5, Instant(0));
-        for (iss, stamp, accepts) in [
-            (later, 5, true),
-            (older, 5, false),
-            (older, 6, true),
-            (later, 4, false),
-        ] {
-            let syn = syn(iss, stamp);
-            assert_eq!(rx.time_wait_accepts(Instant(0), &syn), accepts);
-        }
     }
 
     /// Has `rx` take `packets` and `tx` what it answers, until neither has

@@ -12,7 +12,7 @@ use cred::UserNs;
 
 use super::{
     ports::SHARDS,
-    tcp::{TcpSocket, BUCKETS},
+    tcp::{Row, TcpSocket, BUCKETS},
 };
 use crate::{
     namespace::Net,
@@ -107,39 +107,39 @@ pub(super) const TCP_SECTIONS: usize = SHARDS + BUCKETS;
 
 /// The listeners of `net`, then the connections: those of one section from
 /// place `from` on, for a [`Walk`](crate::walk::Walk).
-pub(super) fn tcp_sockets(net: &Net, section: usize, from: usize) -> Vec<Option<Arc<TcpSocket>>> {
+pub(super) fn tcp_sockets(net: &Net, section: usize, from: usize) -> Vec<Option<Row>> {
     // A listener is in the port table alone; a connection, accepted ones
     // too, is in the connection table.
     if let Some(bucket) = section.checked_sub(SHARDS) {
         return net.inet.connections.some(bucket, from, MOST);
     }
-    let mut sockets = net.inet.tcp.sockets_from(section, from, MOST);
-    for socket in &mut sockets {
-        socket.take_if(|socket| !socket.listening());
-    }
-    sockets
+    in_ports(net, section, from, |socket| socket.listening())
 }
 
 /// The sockets of `net` in a section of the port table that neither listen nor
 /// have a connection, as [`tcp_sockets`] gives the others. `/proc/net/tcp` has
 /// none of them, as on Linux.
-pub(super) fn bound_tcp_sockets(
+pub(super) fn bound_tcp_sockets(net: &Net, shard: usize, from: usize) -> Vec<Option<Row>> {
+    in_ports(net, shard, from, |socket| socket.is_closed())
+}
+
+/// The sockets in a section of the port table that are `wanted`.
+fn in_ports(
     net: &Net,
     shard: usize,
     from: usize,
-) -> Vec<Option<Arc<TcpSocket>>> {
-    let mut sockets = net.inet.tcp.sockets_from(shard, from, MOST);
-    for socket in &mut sockets {
-        socket.take_if(|socket| !socket.is_closed());
-    }
-    sockets
+    wanted: impl Fn(&TcpSocket) -> bool,
+) -> Vec<Option<Row>> {
+    let sockets = net.inet.tcp.sockets_from(shard, from, MOST);
+    let row = |socket: Arc<TcpSocket>| wanted(&socket).then_some(Row::Open(socket));
+    sockets.into_iter().map(|socket| row(socket?)).collect()
 }
 
 fn tcp(net: &Net, names: &UserNs, piece: &mut Piece, v6: bool) {
     write_header(piece, v6, false);
     let list = |section, from| tcp_sockets(net, section, from);
-    piece.sections(TCP_SECTIONS, list, |piece, socket| {
-        write_line(piece, socket.proc_entry(), names, v6, false);
+    piece.sections(TCP_SECTIONS, list, |piece, row| {
+        write_line(piece, row.line(), names, v6, false);
     });
 }
 

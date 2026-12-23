@@ -550,7 +550,17 @@ static SYS_NET_IPV4: Table = Table {
             "tcp_abort_on_overflow",
             net_number!(tcp_abort_on_overflow, (0..=255)),
         ),
+        (
+            "tcp_max_tw_buckets",
+            net_number!(tcp_max_tw_buckets, (i32::MIN..)),
+        ),
         ("tcp_migrate_req", net_number!(tcp_migrate_req, (0..=1))),
+        ("tcp_rfc1337", net_number!(tcp_rfc1337, (0..=255))),
+        ("tcp_tw_reuse", net_number!(tcp_tw_reuse, (0..=2))),
+        (
+            "tcp_tw_reuse_delay",
+            net_number!(tcp_tw_reuse_delay, (1..=60_000)),
+        ),
     ],
 };
 

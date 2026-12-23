@@ -2,8 +2,8 @@
 //! interface. A machine with links to two others, which both have the same
 //! address there, and one of its own that is the same on both links: what a
 //! socket names decides where its packets go, connections with the same four
-//! numbers on two links are two, and every address that a call returns has
-//! the interface as its scope.
+//! numbers on two links are two, also once one is over, and every address that
+//! a call returns has the interface as its scope.
 
 use std::io::{Read, Write};
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
@@ -186,6 +186,33 @@ impl Links {
         });
         talks(&pairs[1].0, &pairs[1].1, b"gh");
         talks(&pairs[0].0, &pairs[0].1, b"ij");
+
+        // One that waits after its end does so on its own link.
+        let [(client, mut server), (near, far)] = pairs;
+        drop(client);
+        expect(must(server.read(&mut [0]), "a read"), 0, "the end");
+        drop(server);
+        eventually("a closed connection that waits", || self.waiting(7001) == 1);
+        talks(&near, &far, b"kl");
+        let index = self.near[0];
+        let client = || stream(at(HERE, 7001, index), at(THERE, 6001, index));
+        let client = self.here.on(client);
+        let (server, _) = must(listeners[0].accept(), "an accept");
+        talks(&client, &server, b"mn");
+        talks(&near, &far, b"op");
+        expect(self.waiting(7001), 0, "closed connections that made way");
+    }
+
+    /// How many connections from `port` are in `TIME_WAIT` here.
+    fn waiting(&self, port: u16) -> usize {
+        let table = || std::fs::read_to_string("/proc/net/tcp6");
+        let table = must(self.here.on(table), "/proc/net/tcp6");
+        let local = format!(":{port:04X}");
+        let is_one = |line: &&str| {
+            let mut words = line.split_whitespace().skip(1);
+            words.next().is_some_and(|end| end.ends_with(&local)) && words.nth(1) == Some("06")
+        };
+        table.lines().filter(is_one).count()
     }
 
     /// A machine that talks to its own address of a link does so on it.
