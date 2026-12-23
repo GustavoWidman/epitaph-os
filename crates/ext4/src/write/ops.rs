@@ -1341,10 +1341,10 @@ impl<S: BlockSource> Filesystem<S> {
             (ino - 1) / sb.inodes_per_group,
             (ino - 1) % sb.inodes_per_group,
         );
-        let group = self.group(group)?;
-        if !group.holds(index, sb) {
+        if !self.inode_slot(ino)?.1 {
             return Ok(None);
         }
+        let group = self.group(group)?;
         let bitmap = self.read_block(group.inode_bitmap)?;
         if bitmap[index as usize / 8] & 1 << (index % 8) == 0 {
             return Ok(None);

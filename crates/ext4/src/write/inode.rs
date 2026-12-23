@@ -59,15 +59,9 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// The block holding inode `ino` and its byte offset there.
     pub(crate) fn inode_location(&self, ino: u32) -> Result<(u64, usize), Error> {
-        let sb = &self.sb;
-        if ino == 0 || ino > sb.inodes_count {
-            return Err(Error::Corrupt("inode number"));
-        }
-        let index = ino - 1;
-        let group = self.group(index / sb.inodes_per_group)?;
-        let within = (index % sb.inodes_per_group) as u64 * sb.inode_size as u64;
-        let block = group.inode_table + within / sb.block_size as u64;
-        Ok((block, (within % sb.block_size as u64) as usize))
+        let (place, _) = self.inode_slot(ino)?;
+        let block_size = u64::from(self.sb.block_size);
+        Ok((place / block_size, (place % block_size) as usize))
     }
 
     /// Brings the block of inode `ino` into the transaction, so that

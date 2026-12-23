@@ -165,6 +165,7 @@ impl<S: BlockSource> Filesystem<S> {
             set16(d, 0x32, (g.itable_unused >> 16) as u16);
         }
         self.seal_group(group)?;
+        self.inode_tables[group as usize].used = g.inodes_used(&self.sb);
         self.state()?.dirty_groups.insert(group, g.clone());
         Ok(())
     }
