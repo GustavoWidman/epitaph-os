@@ -191,6 +191,9 @@ pub struct Service {
     pub restart_force: ExitSet,
     pub success: ExitSet,
     pub start_timeout: Option<Usec>,
+    /// The manager's `DefaultTimeoutStartSec=`, which counts without a time
+    /// of the unit's own unless the service is `oneshot`.
+    pub default_start_timeout: Usec,
     pub stop_timeout: Usec,
     pub abort_timeout: Option<Usec>,
     pub runtime_max: Usec,
@@ -230,6 +233,7 @@ impl Default for Service {
             restart_force: ExitSet::default(),
             success: ExitSet::default(),
             start_timeout: None,
+            default_start_timeout: DEFAULT_TIMEOUT,
             stop_timeout: DEFAULT_TIMEOUT,
             abort_timeout: None,
             runtime_max: INFINITY,
@@ -497,7 +501,7 @@ impl Service {
     pub fn start_timeout(&self) -> Usec {
         self.start_timeout.unwrap_or(match self.kind {
             Type::Oneshot => INFINITY,
-            _ => DEFAULT_TIMEOUT,
+            _ => self.default_start_timeout,
         })
     }
 

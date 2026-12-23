@@ -181,6 +181,22 @@ macro_rules! limits {
     };
 }
 
+macro_rules! default_limits {
+    ($($resource:literal $name:literal),* $(,)?) => {
+        &[$(
+            row(concat!("DefaultLimit", $name), "t", |limits, _| U64(limits[$resource].1)),
+            row(concat!("DefaultLimit", $name, "Soft"), "t", |limits, _| U64(limits[$resource].0)),
+        )*]
+    };
+}
+
+/// The limits of a unit whose files say nothing of them.
+pub(super) const DEFAULT_LIMITS: Table<InheritedLimits> = default_limits! {
+    0 "CPU", 1 "FSIZE", 2 "DATA", 3 "STACK", 4 "CORE", 5 "RSS", 6 "NPROC", 7 "NOFILE",
+    8 "MEMLOCK", 9 "AS", 10 "LOCKS", 11 "SIGPENDING", 12 "MSGQUEUE", 13 "NICE",
+    14 "RTPRIO", 15 "RTTIME",
+};
+
 pub(super) const LIMIT_PROPERTIES: Table<Exec, InheritedLimits> = limits! {
     0 "CPU", 1 "FSIZE", 2 "DATA", 3 "STACK", 4 "CORE", 5 "RSS", 6 "NPROC", 7 "NOFILE",
     8 "MEMLOCK", 9 "AS", 10 "LOCKS", 11 "SIGPENDING", 12 "MSGQUEUE", 13 "NICE",
@@ -195,7 +211,7 @@ fn descriptor_name(stream: &Stream) -> Value {
     }
 }
 
-fn stream_name(stream: &Stream) -> Value {
+pub(super) fn stream_name(stream: &Stream) -> Value {
     string(match stream {
         Stream::Inherit => "inherit",
         Stream::Null => "null",

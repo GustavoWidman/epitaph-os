@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use crate::config::{Body, Dep, Load, Source, Unit};
 use crate::name::{Kind, Name};
 use crate::specifier::Host;
+use crate::system_conf::UnitDefaults;
 
 pub const PERSISTENT_CONTROL: &str = "/etc/systemd/system.control";
 pub const RUNTIME_CONTROL: &str = "/run/systemd/system.control";
@@ -85,6 +86,7 @@ pub trait Files: 'static {
 pub struct Loader<F> {
     files: F,
     host: Host,
+    defaults: UnitDefaults,
     paths: Vec<String>,
     index: OnceCell<Index>,
     /// How often the states of the unit files were forgotten, from one on.
@@ -113,6 +115,7 @@ impl<F: Files> Loader<F> {
     pub fn new(files: F, host: Host, paths: Vec<String>) -> Loader<F> {
         Loader {
             files,
+            defaults: UnitDefaults::of(host.tasks),
             host,
             paths,
             index: OnceCell::new(),
@@ -135,6 +138,24 @@ impl<F: Files> Loader<F> {
             || name
                 .template()
                 .is_some_and(|t| self.provided.contains(&t.as_str()))
+    }
+
+    /// Takes what units have of the manager, which those read from then on
+    /// start from.
+    pub fn set_defaults(&mut self, defaults: UnitDefaults) {
+        self.defaults = defaults;
+    }
+
+    pub fn defaults(&self) -> &UnitDefaults {
+        &self.defaults
+    }
+
+    /// A unit of which no file says anything.
+    pub(crate) fn empty(&self, name: Name) -> Unit {
+        let mut unit = Unit::empty(name);
+        unit.start_from(&self.defaults);
+        unit.fill_in(&self.defaults);
+        unit
     }
 
     pub fn files(&self) -> &F {
@@ -318,12 +339,17 @@ impl<F: Files> Loader<F> {
                 .iter()
                 .any(|file| Some(&file.path) == unit.source.as_ref())
         {
-            return Unit::failed(
-                name.clone(),
-                Load::Bad("scope units must be transient".into()),
-            );
+            return self.failed(name, Load::Bad("scope units must be transient".into()));
         }
         unit
+    }
+
+    /// A unit that [`Unit::failed`] stands for.
+    fn failed(&self, name: &Name, load: Load) -> Unit {
+        Unit {
+            load,
+            ..self.empty(name.clone())
+        }
     }
 
     pub(crate) fn load_fragment(&self, name: &Name) -> Unit {
@@ -351,7 +377,7 @@ impl<F: Files> Loader<F> {
             match self.read(&path) {
                 Some(text) if !text.is_empty() => fragment = Some(Source { path, text }),
                 // A link to /dev/null or an empty file.
-                Some(_) => return Unit::failed(name.clone(), Load::Masked),
+                Some(_) => return self.failed(name, Load::Masked),
                 None => continue,
             }
             break;
@@ -363,7 +389,7 @@ impl<F: Files> Loader<F> {
         // when someone ships it, though ordering against it is harmless.
         let built_in = matches!(name.kind(), Kind::Device | Kind::Slice);
         if fragment.is_none() && drop_ins.is_empty() && !built_in {
-            return Unit::failed(name.clone(), Load::NotFound);
+            return self.failed(name, Load::NotFound);
         }
         let programs = fragment.as_ref().and_then(|file| self.programs(&file.path));
         let mut unit = Unit::parse_with_programs(
@@ -371,6 +397,7 @@ impl<F: Files> Loader<F> {
             fragment.as_ref(),
             &drop_ins,
             &self.host,
+            &self.defaults,
             &|line| {
                 let (dir, files) = programs.as_ref()?;
                 let file = files.iter().find(|file| **file == format!("{line}.json"))?;

@@ -10,12 +10,12 @@ use std::time::UNIX_EPOCH;
 
 use unit::config::exec::COREDUMP_FILTER;
 use unit::defaults::Barriers;
-use unit::file;
 use unit::generate::{self, Generated};
 use unit::journal::{Id, Identity};
 use unit::load::snapshot::{Snapshot, Tree};
 use unit::load::Files;
 use unit::specifier::Host;
+use unit::system_conf::{self, SystemConf};
 use unit::virtualization::Signs;
 use unit::words::{self, Environment};
 use unit::zone::Zones;
@@ -273,9 +273,38 @@ fn memory() -> u64 {
     kilobytes.unwrap_or(0) * 1024
 }
 
-/// The text of `system.conf`.
-pub fn system_conf() -> String {
-    fs::read_to_string("/etc/systemd/system.conf").unwrap_or_default()
+/// `system.conf` and its drop-ins, each at its path with its text.
+fn system_conf_files() -> Vec<(String, String)> {
+    let names = |dir: &str| -> Vec<String> {
+        let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+        entries
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect()
+    };
+    system_conf::files(|path| Path::new(path).exists(), names)
+        .into_iter()
+        .filter_map(|path| {
+            let text = fs::read_to_string(&path).ok()?;
+            Some((path, text))
+        })
+        .collect()
+}
+
+/// What `system.conf` and its drop-ins say of the manager.
+pub fn system_settings() -> SystemConf {
+    let files = system_conf_files();
+    SystemConf::parse(files.iter().map(|(path, text)| (&**path, &**text)))
+}
+
+/// `fs.nr_open`, the most descriptors a process can be given.
+pub fn nr_open() -> u64 {
+    read_line("/proc/sys/fs/nr_open").parse().unwrap_or(1 << 20)
+}
+
+/// Turns core dumps off until `sysctl.d` says where they go, as services may
+/// make them of any size.
+pub fn hold_core_dumps() {
+    let _ = fs::write("/proc/sys/kernel/core_pattern", "|/bin/false");
 }
 
 /// The environments of `system.conf`: the manager's own, and what every
@@ -285,20 +314,7 @@ pub struct Environments {
     pub services: Environment,
 }
 
-pub fn environments() -> Environments {
-    let text = system_conf();
-    let (assignments, _) = file::parse(&text);
-    let read = |key: &str| -> Environment {
-        assignments
-            .iter()
-            .filter(|setting| setting.section == "Manager" && setting.key == key)
-            .flat_map(|setting| words::split(&setting.value).unwrap_or_default())
-            .filter_map(|word| {
-                let (name, value) = words::variable(&word)?;
-                Some((name.to_string(), value.to_string()))
-            })
-            .collect()
-    };
+pub fn environments(settings: &SystemConf) -> Environments {
     let mut services: Environment = BTreeMap::new();
     services.insert("PATH".to_string(), PROGRAMS.to_string());
     services.extend(
@@ -306,9 +322,9 @@ pub fn environments() -> Environments {
             .into_iter()
             .filter(|(name, _)| name == "LANG" || name.starts_with("LC_")),
     );
-    services.extend(read("DefaultEnvironment"));
+    services.extend(settings.environment("DefaultEnvironment"));
     Environments {
-        manager: read("ManagerEnvironment"),
+        manager: settings.environment("ManagerEnvironment"),
         services,
     }
 }
@@ -374,15 +390,14 @@ TimeoutSec=90s
 
 /// Writes the units that come from `/etc/fstab`, from the consoles and from
 /// the manager itself. Returns what was wrong in them.
-pub fn generate(writer: bool) -> Vec<String> {
+pub fn generate(writer: bool, environment: &Environment) -> Vec<String> {
     for directory in [EARLY, GENERATED] {
         let _ = fs::remove_dir_all(directory);
     }
     let fstab = fs::read_to_string("/etc/fstab").unwrap_or_default();
     let consoles = fs::read_to_string("/sys/class/tty/console/active").unwrap_or_default();
     // The programs that check filesystems are in the manager's own path.
-    let environment = environments().manager;
-    let unit_paths = unit_paths(&environment);
+    let unit_paths = unit_paths(environment);
     let path = environment.get("PATH").map_or(PROGRAMS, String::as_str);
     let has_program = |name: &str| {
         path.split(':')

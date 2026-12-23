@@ -347,6 +347,30 @@ pub struct Limit {
     pub hard: u64,
 }
 
+/// The soft and the hard value of `Limit*=` for `resource`.
+pub(crate) fn resource_limit(resource: usize, value: &str) -> Result<(u64, u64), String> {
+    let one = |text: &str| match LIMITS[resource] {
+        "CPU" => value::span(text).map(|span| match span {
+            INFINITY => INFINITY,
+            span => span.div_ceil(SEC),
+        }),
+        "RTTIME" => value::span(text),
+        // `Nice` as a niceness, +5 or -5, stands for 20 minus it.
+        "NICE" if text.starts_with(['+', '-']) => text
+            .parse::<i64>()
+            .ok()
+            .and_then(|nice| u64::try_from(20 - nice).ok()),
+        _ => value::size(text),
+    };
+    let (soft, hard) = value.split_once(':').unwrap_or((value, value));
+    let soft = one(soft).ok_or("not a resource limit")?;
+    let hard = one(hard).ok_or("not a resource limit")?;
+    if soft > hard {
+        return Err("the soft limit is above the hard one".to_string());
+    }
+    Ok((soft, hard))
+}
+
 /// More CPUs than a set of them can name.
 const CPUS: u32 = 8192;
 
@@ -1007,25 +1031,7 @@ impl Exec {
         if value.is_empty() {
             return Ok(Outcome::Applied);
         }
-        let one = |text: &str| match LIMITS[resource as usize] {
-            "CPU" => value::span(text).map(|span| match span {
-                INFINITY => INFINITY,
-                span => span.div_ceil(SEC),
-            }),
-            "RTTIME" => value::span(text),
-            // `Nice` as a niceness, +5 or -5, stands for 20 minus it.
-            "NICE" if text.starts_with(['+', '-']) => text
-                .parse::<i64>()
-                .ok()
-                .and_then(|nice| u64::try_from(20 - nice).ok()),
-            _ => value::size(text),
-        };
-        let (soft, hard) = value.split_once(':').unwrap_or((value, value));
-        let soft = one(soft).ok_or("not a resource limit")?;
-        let hard = one(hard).ok_or("not a resource limit")?;
-        if soft > hard {
-            return Err("the soft limit is above the hard one".to_string());
-        }
+        let (soft, hard) = resource_limit(resource as usize, value)?;
         self.limits.push(Limit {
             resource,
             soft,

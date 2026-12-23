@@ -98,6 +98,8 @@ fn signature(name: &str) -> &'static str {
         | "Virtualization"
         | "ControlGroup"
         | "DefaultStandardOutput"
+        | "DefaultStandardError"
+        | "DefaultOOMPolicy"
         | "SystemState"
         | "Id"
         | "Following"
@@ -249,9 +251,14 @@ fn signature(name: &str) -> &'static str {
         | "SyslogLevelPrefix"
         | "AssertResult"
         | "IOAccounting"
-        | "IPAccounting" => "b",
+        | "IPAccounting"
+        | "DefaultIOAccounting"
+        | "DefaultIPAccounting"
+        | "DefaultMemoryAccounting"
+        | "DefaultTasksAccounting" => "b",
         "NFailedUnits"
         | "NNames"
+        | "DefaultStartLimitBurst"
         | "NJobs"
         | "MainPID"
         | "ControlPID"
@@ -267,7 +274,12 @@ fn signature(name: &str) -> &'static str {
         | "RestartSteps"
         | "ManagedOOMMemoryPressureLimit" => "u",
         "KillSignal" | "ExecMainCode" | "ExecMainStatus" | "Priority" => "i",
-        "RestartKillSignal" | "SyslogPriority" | "SyslogLevel" | "SyslogFacility" | "Nice" => "i",
+        "RestartKillSignal"
+        | "SyslogPriority"
+        | "SyslogLevel"
+        | "SyslogFacility"
+        | "Nice"
+        | "DefaultOOMScoreAdjust" => "i",
         "RestartPreventExitStatus" | "RestartForceExitStatus" => "(aiai)",
         "StandardInputData" => "ay",
         "CPUWeight"
@@ -282,6 +294,7 @@ fn signature(name: &str) -> &'static str {
         | "StartupMemoryMax"
         | "StartupMemorySwapMax"
         | "TasksMax"
+        | "DefaultTasksMax"
         | "MemoryCurrent"
         | "MemoryPeak"
         | "TasksCurrent"
@@ -309,7 +322,7 @@ fn signature(name: &str) -> &'static str {
         "Conditions" | "Asserts" => "a(sbbsi)",
         "SoftRebootsCount" => "u",
         "LoadError" => "(ss)",
-        _ if name.starts_with("Limit") => "t",
+        _ if name.starts_with("Limit") || name.starts_with("DefaultLimit") => "t",
         _ if name.starts_with("Exec") && !name.contains("Timestamp") => {
             match name.ends_with("Ex") {
                 true => "a(sasasttttuii)",
@@ -1201,7 +1214,8 @@ mod calls {
     #[test]
     fn the_log_level_starts_as_it_is_configured() {
         let mut world = World::new(&[]);
-        let conf = "[Manager]\nLogLevel=warning\n";
+        let text = "[Manager]\nLogLevel=warning\n";
+        let conf = &unit::system_conf::SystemConf::parse([("system.conf", text)]);
         world.manager.configure_log(conf, "quiet");
         assert!(world.manager.logs(4) && !world.manager.logs(5));
         // The command line has the last word, unless it makes no sense.

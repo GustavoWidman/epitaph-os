@@ -6,6 +6,7 @@ use crate::config::service::Type;
 use crate::config::{Body, Condition};
 use crate::load::Files;
 use crate::name::{Kind, Name};
+use crate::system_conf::SystemConf;
 use crate::value::{boolean, exit_name, Exit};
 
 /// A line of the manager's own.
@@ -40,12 +41,8 @@ impl Line {
 /// The least important priority of the lines that the console gets, from
 /// `ShowStatus=` of `system.conf`, which `systemd.show_status` on the
 /// kernel's command line overrides. Without either only errors are for it.
-pub fn show_status(system_conf: &str, command_line: &str) -> u8 {
-    let (assignments, _) = crate::file::parse(system_conf);
-    let configured = assignments
-        .iter()
-        .filter(|setting| setting.section == "Manager" && setting.key == "ShowStatus")
-        .map(|setting| setting.value.as_str());
+pub fn show_status(settings: &SystemConf, command_line: &str) -> u8 {
+    let configured = settings.values("ShowStatus");
     let forced = command_line
         .split_whitespace()
         .filter_map(|word| word.strip_prefix("systemd.show_status"))

@@ -14,7 +14,7 @@ use super::execution;
 use super::introspect::{specific, JOB, LOG_CONTROL, MANAGER, UNIT};
 use super::path::{job_path, unit_path};
 use super::Error;
-use crate::config::exec::{Command, Exec, Privileges};
+use crate::config::exec::{Command, Exec, Privileges, Stream};
 use crate::config::networks::BindRule;
 use crate::config::service::{Kill, Service, DEFAULT_TIMEOUT};
 use crate::config::socket::{Listen, Socket};
@@ -255,6 +255,8 @@ impl<F: Files> Manager<F> {
                 known(&[MANAGER])?;
                 reader.read(Self::SUMMARY, self, &());
                 reader.read(Self::MANAGER, self, &());
+                reader.read(Self::DEFAULTS, self, &());
+                reader.read(execution::DEFAULT_LIMITS, &self.default_limits(), &());
                 reader.read(Self::LOG_CONTROL, self, &());
                 reader.read(BOOT, &self.boot, &());
                 reader.read(REBOOTS, &(), &());
@@ -384,6 +386,8 @@ impl<F: Files> Manager<F> {
     pub(crate) fn summary(&self) -> Vec<Property> {
         let mut reader = Reader::new(Wanted::All);
         reader.read(Self::SUMMARY, self, &());
+        reader.read(Self::DEFAULTS, self, &());
+        reader.read(execution::DEFAULT_LIMITS, &self.default_limits(), &());
         let loaded = self.canonical().count();
         reader.read(LOADED, &loaded, &());
         reader.found
@@ -428,7 +432,61 @@ impl<F: Files> Manager<F> {
         }),
         // The manager reports its cgroup prefix without the trailing slash.
         row("ControlGroup", "s", |_, _| string("")),
-        row("DefaultStandardOutput", "s", |_, _| string("journal")),
+        row("DefaultStandardOutput", "s", |m, _| {
+            match &m.loader.defaults().stdout {
+                Stream::Inherit => string("journal"),
+                other => execution::stream_name(other),
+            }
+        }),
+    ];
+
+    /// What units have of the manager.
+    const DEFAULTS: Table<Self> = &[
+        row("DefaultStandardError", "s", |m, _| {
+            execution::stream_name(&m.loader.defaults().stderr)
+        }),
+        row("DefaultTimerAccuracyUSec", "t", |m, _| {
+            U64(m.loader.defaults().accuracy)
+        }),
+        row("DefaultTimeoutStartUSec", "t", |m, _| {
+            U64(m.loader.defaults().start_timeout)
+        }),
+        row("DefaultTimeoutStopUSec", "t", |m, _| {
+            U64(m.loader.defaults().stop_timeout)
+        }),
+        row("DefaultTimeoutAbortUSec", "t", |m, _| {
+            let defaults = m.loader.defaults();
+            U64(defaults.abort_timeout.unwrap_or(defaults.stop_timeout))
+        }),
+        row("DefaultDeviceTimeoutUSec", "t", |m, _| {
+            U64(m.loader.defaults().device_timeout)
+        }),
+        row("DefaultRestartUSec", "t", |m, _| {
+            U64(m.loader.defaults().restart_delay)
+        }),
+        row("DefaultStartLimitIntervalUSec", "t", |m, _| {
+            U64(m.loader.defaults().start_limit_interval)
+        }),
+        row("DefaultStartLimitBurst", "u", |m, _| {
+            U32(m.loader.defaults().start_limit_burst)
+        }),
+        row("DefaultIOAccounting", "b", |_, _| Bool(false)),
+        row("DefaultIPAccounting", "b", |_, _| Bool(false)),
+        row("DefaultMemoryAccounting", "b", |m, _| {
+            Bool(m.loader.defaults().memory_accounting)
+        }),
+        row("DefaultTasksAccounting", "b", |m, _| {
+            Bool(m.loader.defaults().tasks_accounting)
+        }),
+        row("DefaultTasksMax", "t", |m, _| {
+            U64(m.loader.defaults().tasks_max.unwrap_or(INFINITY))
+        }),
+        row("DefaultOOMPolicy", "s", |m, _| {
+            string(m.loader.defaults().oom_policy.as_str())
+        }),
+        row("DefaultOOMScoreAdjust", "i", |m, _| {
+            I32(m.loader.defaults().oom_score_adjust.unwrap_or(0))
+        }),
     ];
 
     const LOG_CONTROL: Table<Self> = &[row("LogLevel", "s", |m, _| string(m.log_level_name()))];

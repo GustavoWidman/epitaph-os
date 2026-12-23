@@ -8,7 +8,7 @@ use super::service::Outcome;
 use super::{Active, JobResult, Manager, Pid, Role, SpawnWith, State, Task, UnitId, Whom};
 use crate::config::exec::{Exec, Stream};
 use crate::config::service::DEFAULT_TIMEOUT;
-use crate::config::{Body, Load, Unit};
+use crate::config::{Body, Load};
 use crate::load::Files;
 use crate::mount_table::{Changes, Mounted};
 use crate::name::{Kind, Name};
@@ -366,7 +366,7 @@ impl<F: Files> Manager<F> {
             return unit;
         }
         // Mounted by somebody else, or before the manager ran.
-        entry.unit = Unit::empty(name.clone());
+        entry.unit = self.loader.empty(name.clone());
         if let Body::Mount(mount) = &mut entry.unit.body {
             mount.what = mounted.what.clone();
             mount.kind = mounted.kind.clone();
@@ -395,7 +395,7 @@ impl<F: Files> Manager<F> {
             };
             let unit = self.unit(&name);
             if self.units[unit].unit.load == Load::NotFound {
-                let mut config = Unit::empty(name);
+                let mut config = self.loader.empty(name);
                 if let Body::Swap(swap) = &mut config.body {
                     swap.what = what.clone();
                 }

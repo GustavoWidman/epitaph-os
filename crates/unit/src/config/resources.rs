@@ -4,7 +4,7 @@
 use super::networks::{BindRules, Interfaces};
 use super::{flag, span, Outcome, Scope};
 use crate::name::{normalize_path, Kind};
-use crate::specifier::Host;
+use crate::system_conf::UnitDefaults;
 use crate::value::{self, Usec, INFINITY, MSEC, SEC};
 use crate::words;
 
@@ -655,15 +655,17 @@ impl Resources {
         }
     }
 
-    /// Fills in what the unit leaves to the manager: 15% of the tasks the
-    /// machine can have, so one unit cannot take them all.
-    pub(super) fn settle(&mut self, kind: Kind, host: &Host) {
+    /// Fills in what the unit leaves to the manager.
+    pub(super) fn settle(&mut self, kind: Kind, defaults: &UnitDefaults) {
         if self.memory_pressure.watch == PressureWatch::On {
             self.memory_accounting = true;
         }
-        if kind != Kind::Slice && host.tasks > 0 {
-            let most = host.tasks * 15 / 100;
-            self.tasks_max.get_or_insert(most.max(1));
+        if kind != Kind::Slice {
+            self.tasks_max = self.tasks_max.or(defaults.tasks_max);
+        }
+        // Who divides its group knows which part of it ran out.
+        if self.delegate.is_none() {
+            self.oom_policy = self.oom_policy.or(Some(defaults.oom_policy));
         }
     }
 
