@@ -26,6 +26,7 @@ fn main() {
     flag();
     running_orphan();
     ended_orphan();
+    parent_before_orphans();
     unheard_orphan();
     orphans_that_end_together();
     further_up();
@@ -140,6 +141,44 @@ fn ended_orphan() {
         expect(ended[0], (middle, Some(1)), "the child");
         expect(ended[1].1, Some(7), "the orphan");
         expect(reap(0), Err(ECHILD), "a wait without children");
+    });
+}
+
+/// One that ends is there to reap before its orphans are, whether they ended
+/// earlier or do so once they have a new parent.
+fn parent_before_orphans() {
+    const RUNNING: usize = 3;
+    const ENDED: usize = 97;
+    subreaper("the parent of many orphans", || {
+        let [ready] = shared::<1>();
+        for round in 0..5 {
+            ready.store(0, Ordering::Relaxed);
+            let middle = sys::spawn(|| {
+                let middle = std::process::id() as Pid;
+                for _ in 0..RUNNING {
+                    sys::spawn(|| {
+                        ready.fetch_add(1, Ordering::Relaxed);
+                        while parent() == middle {
+                            hint::spin_loop();
+                        }
+                        0
+                    });
+                }
+                let ended: Vec<Pid> = (0..ENDED).map(|_| sys::spawn(|| 0)).collect();
+                ended.into_iter().for_each(until_ended);
+                until("all to run", || {
+                    ready.load(Ordering::Relaxed) == RUNNING as u64
+                });
+                1
+            });
+            let first = must(reap(0), "the first wait");
+            let what = format!("the first to reap in round {round}");
+            expect(first, (middle, Some(1)), &what);
+            for _ in 0..RUNNING + ENDED {
+                expect(must(reap(0), "a wait").1, Some(0), "an orphan");
+            }
+            expect(reap(0), Err(ECHILD), "a wait without children");
+        }
     });
 }
 
