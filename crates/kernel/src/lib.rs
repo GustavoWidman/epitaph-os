@@ -24,6 +24,7 @@ pub mod epoll;
 pub mod eventfd;
 pub mod exception;
 pub mod exec;
+mod fanotify;
 pub mod fatal;
 pub mod firmware;
 pub mod fs;

@@ -10,7 +10,10 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::{
+    any::Any,
+    sync::atomic::{AtomicU32, Ordering},
+};
 
 use abi::{Errno, Signal};
 use cred::{Cred, NsCount, NsKind, UserNs};
@@ -195,13 +198,24 @@ impl PidNs {
                 }
             }
         }
+        Ok(self.named(pid, numbers))
+    }
+
+    /// Who `pid` is, with `numbers` from here up.
+    fn named(&self, pid: Pid, mut numbers: Vec<Pid>) -> Identity {
         numbers.reverse();
         let ns = self.clone();
         let nested = !numbers.is_empty();
-        Ok(Identity {
+        Identity {
             pid,
             names: nested.then(|| Arc::new(Names { ns, numbers })),
-        })
+        }
+    }
+
+    /// Who `pid`, a member, is.
+    pub fn identity(&self, pid: Pid) -> Identity {
+        let numbers = self.nested().map(|ns| ns.numbers.lock().number(pid));
+        self.named(pid, numbers.map(|number| number.unwrap_or(0)).collect())
     }
 
     /// Keeps the numbers of `pid` in use: a member has it for its own id,
@@ -305,6 +319,21 @@ impl Identity {
             pid,
             ..Identity::NOBODY
         }
+    }
+
+    /// The one of `pid` with the `names` that [`Identity::names`] gave.
+    pub fn with_names(pid: Pid, names: Option<Arc<dyn Any + Send + Sync>>) -> Identity {
+        let names = names.and_then(|names| names.downcast().ok());
+        Identity { pid, names }
+    }
+
+    /// What names it below the initial namespace, for who keeps it without
+    /// knowing it, and the memory that takes.
+    pub fn names(&self) -> Option<(Arc<dyn Any + Send + Sync>, usize)> {
+        let names = self.names.clone()?;
+        let counts = 2 * size_of::<usize>();
+        let size = counts + size_of::<Names>() + size_of_val(&names.numbers[..]);
+        Some((names, size))
     }
 
     /// Nobody, whom every namespace shows as 0.

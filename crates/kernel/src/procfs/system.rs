@@ -14,7 +14,7 @@ use ::cgroup::memory::Kind;
 use abi::Timespec;
 use cred::{Capability, NsKind, UserNs, OVERFLOW_ID};
 use filter::conntrack::settings::Setting;
-use vfs::notify::LIMITS;
+use vfs::notify::{GROUP_LIMITS, LIMITS};
 
 use super::{
     conf, cpuinfo,
@@ -654,6 +654,7 @@ static SYS_FS: Table = Table {
             Entry::File(|| format!("{}\t0\t{FILE_MAX}\n", vfs::OpenFile::allocated())),
         ),
         ("epoll", Entry::Dir(&SYS_FS_EPOLL)),
+        ("fanotify", Entry::Dir(&SYS_FS_FANOTIFY)),
         ("inotify", Entry::Dir(&SYS_FS_INOTIFY)),
         (
             "lease-break-time",
@@ -760,6 +761,33 @@ static SYS_FS_EPOLL: Table = Table {
             },
         ),
     )],
+};
+
+static SYS_FS_FANOTIFY: Table = Table {
+    id: 25,
+    entries: &[
+        (
+            "max_queued_events",
+            Entry::Control(
+                || limit(&GROUP_LIMITS.queued_events),
+                |text| set_limit(&GROUP_LIMITS.queued_events, text),
+            ),
+        ),
+        (
+            "max_user_groups",
+            Entry::Control(
+                || limit(&GROUP_LIMITS.user_groups),
+                |text| set_limit(&GROUP_LIMITS.user_groups, text),
+            ),
+        ),
+        (
+            "max_user_marks",
+            Entry::Control(
+                || limit(&GROUP_LIMITS.user_marks),
+                |text| set_limit(&GROUP_LIMITS.user_marks, text),
+            ),
+        ),
+    ],
 };
 
 static SYS_FS_INOTIFY: Table = Table {

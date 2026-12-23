@@ -61,6 +61,8 @@ numbers! {
     faccessat2 439 439
     fadvise64 221 223
     fallocate 285 47
+    fanotify_init 300 262
+    fanotify_mark 301 263
     fchmod 91 52
     fchmodat 268 53
     fchown 93 55
