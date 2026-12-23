@@ -12,6 +12,7 @@ use core::{
 use abi::Errno;
 use net::{
     bytes::Checksum,
+    ip,
     netlink::ifla_br,
     route::{protocol, table, Flow, Insert, Kind as RouteKind, Prefix, Route, Selector},
     vnet,
@@ -19,6 +20,7 @@ use net::{
         arp,
         ethernet::{self, ethertype, Mac},
         ndp,
+        protocol::UDP,
     },
     Bytes, Payload,
 };
@@ -30,8 +32,8 @@ use crate::{
     mm,
     namespace::{skip_inodes, Net, NetNs},
     netdev::{
-        self, above::bridge_of, bridge, config, ethernet as link, flags, links, neighbor, Address,
-        Device, Frame, Interface, Offloads, ETHERNET_MTU,
+        self, above::bridge_of, bridge, config, doorbell::Bell, ethernet as link, flags, links,
+        neighbor, Address, Device, Frame, Interface, Offloads, ETHERNET_MTU,
     },
     percpu::{self, CpuSet},
     process::work,
@@ -62,6 +64,7 @@ pub(super) const TESTS: &[Test] = &[
     ("last_hold_in_interrupt", last_hold_in_interrupt),
     ("last_snapshot_in_interrupt", last_snapshot_in_interrupt),
     ("numbers_do_not_repeat", numbers_do_not_repeat),
+    ("told_once_of_a_cut_packet", told_once_of_a_cut_packet),
 ];
 
 const MAC: Mac = Mac([0x02, 0, 0, 0, 0, 0x01]);
@@ -867,4 +870,62 @@ fn numbers_do_not_repeat() -> TestResult {
         *third != Net::INITIAL && third.origin.inode != Net::INITIAL.origin.inode,
         "a new namespace passes for the initial one",
     )
+}
+
+/// A card that cuts no packets and has a doorbell.
+struct Ringing {
+    bell: Once<Bell>,
+    /// The frames it was given.
+    frames: AtomicUsize,
+    /// How many of them were there each time it was told.
+    told: IrqSpinLock<Vec<usize>>,
+}
+
+impl Device for Ringing {
+    fn transmit(&self, _frame: Frame) {
+        self.frames.fetch_add(1, Ordering::Relaxed);
+        if !self.bell.get().is_some_and(|bell| bell.waits()) {
+            self.ring();
+        }
+    }
+
+    fn ring(&self) {
+        self.told.lock().push(self.frames.load(Ordering::Relaxed));
+    }
+
+    fn offloads(&self) -> Offloads {
+        Offloads::default()
+    }
+
+    fn set_receive_mode(&self, _promiscuous: bool, _all_multicast: bool) {}
+}
+
+/// A card is told of all the frames that one packet is cut into at once, not of
+/// each.
+fn told_once_of_a_cut_packet() -> TestResult {
+    const SIZE: usize = 1000;
+    const COUNT: usize = 4;
+    let card = Arc::new(Ringing {
+        bell: Once::new(),
+        frames: AtomicUsize::new(0),
+        told: IrqSpinLock::new(Vec::new()),
+    });
+    let bell = Bell::of(card.clone()).ok_or("no doorbell is left")?;
+    card.bell.call_once(|| bell);
+    let interface = netdev::add_ethernet(card.clone(), MAC, ETHERNET_MTU, ETHERNET_MTU);
+    let route = ip::Route {
+        src: IpAddr::V4(ADDRESS),
+        dst: IpAddr::V4(PEER),
+        ttl: 64,
+        tos: 0,
+        dont_fragment: true,
+        offload: true,
+    };
+    let udp = [0x30, 0x39, 0, 9, 0, 0, 0, 0];
+    let data = Payload::from_bytes(Bytes::from_vec(vec![0; COUNT * SIZE]));
+    let mut packet = ip::build(&route, UDP, &udp, 6, data);
+    packet.gso = Some(SIZE as u16);
+    link::send(&interface, PEER_MAC, packet);
+    let told = card.told.lock().clone();
+    check(told == [COUNT], "the card was not told once of all frames")
 }
