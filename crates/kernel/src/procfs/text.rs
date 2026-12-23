@@ -173,9 +173,9 @@ impl Key for Mac {
 /// passed with [`Piece::takes`], and those that keys tell apart in each of its
 /// sections with [`Piece::by_key`]. A piece then misses no entry because one
 /// before it is gone. Others are told apart by where they are in a section,
-/// such as a bucket of a hash table, with [`Piece::takes_at`] or
-/// [`Piece::sections`]. A table that finds the entries behind one by itself
-/// says where that was with [`Piece::passes`].
+/// such as a bucket of a hash table, with [`Piece::sections`]. A table that
+/// finds the entries behind one by itself says where that was with
+/// [`Piece::passes`].
 pub struct Piece {
     pub lines: Lines,
     from: Place,
@@ -219,16 +219,6 @@ impl Piece {
         }
         self.next.at = number + 1;
         number >= self.from.at
-    }
-
-    /// Whether the entry in place `within` of `section` is to be written.
-    pub fn takes_at(&mut self, section: u64, within: u64) -> bool {
-        if self.is_over() || section == self.from.at && within < self.from.within {
-            return false;
-        }
-        self.next.at = section;
-        self.next.within = within + 1;
-        true
     }
 
     /// The last entry that [`Piece::passes`] was given.

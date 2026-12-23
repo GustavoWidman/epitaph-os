@@ -28,6 +28,7 @@ use vfs::{
 };
 
 use crate::{
+    fs::text::Place,
     process::{
         self, current,
         signal::{self, Restart},
@@ -35,6 +36,7 @@ use crate::{
     procfs::Piece,
     sched::WaitQueue,
     sync::SpinLock,
+    walk::MOST,
 };
 
 /// Every file with an entry, by its [`key`], spread over several locks.
@@ -586,41 +588,69 @@ pub fn table(piece: &mut Piece) {
     }
 }
 
-/// Writes the locks on one file.
+/// Writes the locks on one file: the leases, and then those of each kind by
+/// owner and by where they start.
 fn list(entry: &Entry, piece: &mut Piece) {
-    let (key, file) = (entry.key as u64, entry.locks());
-    let mut state = file.state.lock();
-    let leases = state.leases.list(file, key, piece);
-    let whole = state.whole.held.iter().map(|held| ("FLOCK ", held));
-    let records = state.records.held.iter().map(|held| match held.owner.pid {
-        -1 => ("OFDLCK", held),
-        _ => ("POSIX ", held),
-    });
-    for (place, (class, held)) in (leases..).zip(whole.chain(records)) {
-        if piece.is_over() {
-            break;
+    let (at, file) = (entry.key as u64, entry.locks());
+    file.state.lock().leases.list(file, at, piece);
+    for (kind, space) in [(2, Space::Whole), (3, Space::Records)] {
+        loop {
+            let last = piece.last();
+            if last.at == at && last.within > kind {
+                break;
+            }
+            let last = (last.at == at && last.within == kind).then(|| {
+                let [address, first] = last.key;
+                let address = address as usize;
+                (Owner { address, pid: 0 }, first as u64)
+            });
+            let some: Vec<_> = {
+                let mut state = file.state.lock();
+                state.table(space).held.after(last).take(MOST).collect()
+            };
+            if some.is_empty() {
+                break;
+            }
+            for held in some {
+                let place = Place {
+                    at,
+                    within: kind,
+                    key: [held.owner.address as u128, held.span.first.into()],
+                    ..Place::default()
+                };
+                if !piece.passes(place) {
+                    return;
+                }
+                show(file, space, &held, piece);
+            }
         }
-        if !piece.takes_at(key, place) {
-            continue;
-        }
-        let owner = shown_owner(held.owner.pid);
-        if owner == 0 {
-            continue;
-        }
-        let (dev, ino) = file.id;
-        let kind = match held.kind {
-            LockKind::Shared => "READ ",
-            LockKind::Exclusive => "WRITE",
-        };
-        let last = match held.span.last {
-            LAST_BYTE => String::from("EOF"),
-            last => format!("{last}"),
-        };
-        let number = piece.count();
-        let _ = writeln!(
-            piece.lines,
-            "{number}: {class} ADVISORY  {kind} {} {:02x}:{:02x}:{ino} {} {last}",
-            owner, dev.major, dev.minor, held.span.first
-        );
     }
+}
+
+/// Writes one of them, unless its owner is of no process that the reader sees.
+fn show(file: &FileLocks, space: Space, held: &Lock<Owner>, piece: &mut Piece) {
+    let owner = shown_owner(held.owner.pid);
+    if owner == 0 {
+        return;
+    }
+    let class = match (space, held.owner.pid) {
+        (Space::Whole, _) => "FLOCK ",
+        (Space::Records, -1) => "OFDLCK",
+        (Space::Records, _) => "POSIX ",
+    };
+    let (dev, ino) = file.id;
+    let kind = match held.kind {
+        LockKind::Shared => "READ ",
+        LockKind::Exclusive => "WRITE",
+    };
+    let last = match held.span.last {
+        LAST_BYTE => String::from("EOF"),
+        last => format!("{last}"),
+    };
+    let number = piece.count();
+    let _ = writeln!(
+        piece.lines,
+        "{number}: {class} ADVISORY  {kind} {} {:02x}:{:02x}:{ino} {} {last}",
+        owner, dev.major, dev.minor, held.span.first
+    );
 }

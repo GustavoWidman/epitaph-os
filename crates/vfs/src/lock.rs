@@ -3,7 +3,10 @@
 //! that wait may try again. Putting them to sleep is the kernel's business.
 
 use alloc::{collections::BTreeMap, vec::Vec};
-use core::iter;
+use core::{
+    iter,
+    ops::Bound::{Excluded, Unbounded},
+};
 
 /// The last byte a lock may cover; one that reaches it covers whatever the
 /// file grows to.
@@ -131,12 +134,15 @@ impl<O: Copy> Runs<O> {
         self.0.insert(span.first, (span.last, owner));
     }
 
-    fn iter(&self, kind: LockKind) -> impl Iterator<Item = Lock<O>> + '_ {
-        self.0.iter().map(move |(&first, &(last, owner))| Lock {
-            owner,
-            kind,
-            span: Span { first, last },
-        })
+    /// Those that start at `first` or behind it.
+    fn from(&self, first: u64, kind: LockKind) -> impl Iterator<Item = Lock<O>> + '_ {
+        self.0
+            .range(first..)
+            .map(move |(&first, &(last, owner))| Lock {
+                owner,
+                kind,
+                span: Span { first, last },
+            })
     }
 }
 
@@ -154,9 +160,10 @@ impl<O: Copy> Held<O> {
         self.shared.0.is_empty() && self.exclusive.0.is_empty()
     }
 
-    fn iter(&self) -> impl Iterator<Item = Lock<O>> + '_ {
-        let mut shared = self.shared.iter(LockKind::Shared).peekable();
-        let mut exclusive = self.exclusive.iter(LockKind::Exclusive).peekable();
+    /// Those that start at `first` or behind it.
+    fn from(&self, first: u64) -> impl Iterator<Item = Lock<O>> + '_ {
+        let mut shared = self.shared.from(first, LockKind::Shared).peekable();
+        let mut exclusive = self.exclusive.from(first, LockKind::Exclusive).peekable();
         iter::from_fn(move || match (shared.peek(), exclusive.peek()) {
             (Some(one), Some(other)) if one.span.first < other.span.first => shared.next(),
             (Some(_), None) => shared.next(),
@@ -197,7 +204,20 @@ impl<O: Copy + Ord> Locks<O> {
     /// The locks of one owner after those of another, each by where they
     /// start.
     pub fn iter(&self) -> impl Iterator<Item = Lock<O>> + '_ {
-        self.owners.values().flat_map(Held::iter)
+        self.owners.values().flat_map(|held| held.from(0))
+    }
+
+    /// Those after the one of `owner` that starts at `first`, which may be
+    /// gone, or all of them.
+    pub fn after(&self, last: Option<(O, u64)>) -> impl Iterator<Item = Lock<O>> + '_ {
+        let of_owner = last.and_then(|(owner, first)| {
+            let held = self.owners.get(&owner)?;
+            Some(held.from(first + 1))
+        });
+        let owners = last.map_or(Unbounded, |(owner, _)| Excluded(owner));
+        let others = self.owners.range((owners, Unbounded));
+        let others = others.flat_map(|(_, held)| held.from(0));
+        of_owner.into_iter().flatten().chain(others)
     }
 
     /// Which kind of lock `owner` has on the first byte that it has any of.
