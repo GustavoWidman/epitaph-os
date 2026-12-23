@@ -385,13 +385,23 @@ impl Queues {
         Ok(())
     }
 
+    /// How many queues there are, and the messages and bytes in them.
+    pub fn totals(&self) -> [usize; 3] {
+        let table = self.table.lock();
+        let each = table.iter().map(|(_, perm, it)| it.status(perm));
+        each.fold([0; 3], |[queues, messages, bytes], queue| {
+            [queues + 1, messages + queue.messages, bytes + queue.bytes]
+        })
+    }
+
     pub fn highest(&self) -> i32 {
         self.table.lock().highest()
     }
 
-    pub fn list(&self) -> Vec<(i32, Status)> {
+    /// Those from the place `from` in the table on, but no more than `most`.
+    pub fn list(&self, from: u32, most: usize) -> Vec<(i32, Status)> {
         let table = self.table.lock();
-        let each = table.iter();
+        let each = table.iter_from(from).take(most);
         each.map(|(id, perm, it)| (id, it.status(perm))).collect()
     }
 }

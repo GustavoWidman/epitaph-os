@@ -20,6 +20,7 @@
 pub mod leases;
 
 use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
+use core::fmt::Write;
 
 use abi::{Errno, FcntlCmd, Flock, FlockOp, LockType};
 use vfs::{Dev, FdTable, Lock, LockKind, LockWaiters, Locks, OpenFile, Span, Whence, LAST_BYTE};
@@ -29,6 +30,7 @@ use crate::{
         self, current,
         signal::{self, Restart},
     },
+    procfs::Piece,
     sched::WaitQueue,
     sync::SpinLock,
 };
@@ -203,8 +205,13 @@ fn key(file: &OpenFile) -> Result<usize, Errno> {
 }
 
 fn bucket(key: usize) -> &'static SpinLock<BTreeMap<usize, Arc<FileLocks>>> {
+    &FILES[number_of(key)]
+}
+
+/// Which of [`FILES`] has the entry of `key`.
+fn number_of(key: usize) -> usize {
     // Allocations are at least 16 bytes apart.
-    &FILES[(key >> 4 ^ key >> 10) % FILES.len()]
+    (key >> 4 ^ key >> 10) % FILES.len()
 }
 
 /// The entry of `file`, while the caller uses it.
@@ -525,49 +532,66 @@ pub fn descriptor_closed(table: &FdTable, file: &OpenFile) {
     }
 }
 
-/// `/proc/locks`: the locks that are held.
-pub fn table() -> String {
-    let mut out = String::new();
-    let mut number = 0;
-    for files in &FILES {
-        let entries: Vec<Entry> = files
-            .lock()
-            .iter()
-            .map(|(&key, locks)| Entry {
-                key,
-                locks: Some(locks.clone()),
-            })
-            .collect();
-        for entry in entries {
-            let file = entry.locks();
-            let mut state = file.state.lock();
-            state.leases.list(file, &mut out, &mut number);
-            let whole = state.whole.held.iter().map(|held| ("FLOCK ", held));
-            let records = state.records.held.iter().map(|held| match held.owner.pid {
-                -1 => ("OFDLCK", held),
-                _ => ("POSIX ", held),
-            });
-            for (class, held) in whole.chain(records) {
-                let owner = shown_owner(held.owner.pid);
-                if owner == 0 {
-                    continue;
-                }
-                number += 1;
-                let (dev, ino) = file.id;
-                let kind = match held.kind {
-                    LockKind::Shared => "READ ",
-                    LockKind::Exclusive => "WRITE",
-                };
-                let last = match held.span.last {
-                    LAST_BYTE => String::from("EOF"),
-                    last => format!("{last}"),
-                };
-                out += &format!(
-                    "{number}: {class} ADVISORY  {kind} {} {:02x}:{:02x}:{ino} {} {last}\n",
-                    owner, dev.major, dev.minor, held.span.first
-                );
-            }
+/// `/proc/locks`: the locks that are held. A piece goes on in the file, by its
+/// key, that the last one ended in. No file has the key 0, which is where the
+/// first piece starts.
+pub fn table(piece: &mut Piece) {
+    let mut from = piece.from() as usize;
+    for files in &FILES[number_of(from)..] {
+        while !piece.is_over() {
+            let found = files
+                .lock()
+                .range(from..)
+                .next()
+                .map(|(&key, locks)| Entry {
+                    key,
+                    locks: Some(locks.clone()),
+                });
+            let Some(entry) = found else {
+                break;
+            };
+            list(&entry, piece);
+            from = entry.key + 1;
         }
+        from = 0;
     }
-    out
+}
+
+/// Writes the locks on one file.
+fn list(entry: &Entry, piece: &mut Piece) {
+    let (key, file) = (entry.key as u64, entry.locks());
+    let mut state = file.state.lock();
+    let leases = state.leases.list(file, key, piece);
+    let whole = state.whole.held.iter().map(|held| ("FLOCK ", held));
+    let records = state.records.held.iter().map(|held| match held.owner.pid {
+        -1 => ("OFDLCK", held),
+        _ => ("POSIX ", held),
+    });
+    for (place, (class, held)) in (leases..).zip(whole.chain(records)) {
+        if piece.is_over() {
+            break;
+        }
+        if !piece.takes_at(key, place) {
+            continue;
+        }
+        let owner = shown_owner(held.owner.pid);
+        if owner == 0 {
+            continue;
+        }
+        let (dev, ino) = file.id;
+        let kind = match held.kind {
+            LockKind::Shared => "READ ",
+            LockKind::Exclusive => "WRITE",
+        };
+        let last = match held.span.last {
+            LAST_BYTE => String::from("EOF"),
+            last => format!("{last}"),
+        };
+        let number = piece.count();
+        let _ = writeln!(
+            piece.lines,
+            "{number}: {class} ADVISORY  {kind} {} {:02x}:{:02x}:{ino} {} {last}",
+            owner, dev.major, dev.minor, held.span.first
+        );
+    }
 }

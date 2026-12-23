@@ -37,7 +37,7 @@ use core::{
 
 use abi::{Errno, Ioctl, Signal, Ucred};
 use buffer::Bytes;
-use cred::Capability;
+use cred::{Capability, UserNs};
 use landlock::{Domain, Scope};
 use vfs::{FileOps, OpenFile, OwnedInode, Path, PollEvents, PollHead};
 
@@ -54,7 +54,7 @@ use crate::{
         signal::{self, Restart, SI_USER},
         Process,
     },
-    procfs::Lines,
+    procfs::{Lines, Piece},
     sched,
     stamp::Stamps,
     sync::IrqSpinLock,
@@ -1819,6 +1819,14 @@ impl Shown {
     pub const LISTENING: u8 = 10;
 }
 
+/// The sockets of `net` with their inode numbers, from `first` on, at most
+/// [`Piece::MOST`].
+fn sockets_from(net: &Net, first: u64) -> Vec<(u64, Option<Arc<Socket>>)> {
+    let all = net.unix.lock();
+    let some = all.range(first..).take(Piece::MOST);
+    some.map(|(&ino, socket)| (ino, socket.upgrade())).collect()
+}
+
 /// Every open socket of `net`, in the order they were made.
 pub fn sockets(net: &Net) -> Vec<Arc<Socket>> {
     let all = net.unix.lock();
@@ -1893,48 +1901,66 @@ impl Socket {
 }
 
 /// `/proc/net/unix`
-pub fn proc_unix(net: &Net) -> Vec<u8> {
-    const ACCEPTS: u32 = 1 << 16;
-    let mut out = Lines::default();
-    out.push("Num       RefCount Protocol Flags    Type St Inode Path\n");
-    for socket in sockets(net) {
-        let shown = socket.shown();
-        let flags = if shown.state == Shown::LISTENING {
-            ACCEPTS
-        } else {
-            0
+pub fn proc_unix(net: &Net, _names: &UserNs, piece: &mut Piece) {
+    if piece.is_first() {
+        let header = "Num       RefCount Protocol Flags    Type St Inode Path\n";
+        piece.lines.push(header);
+    }
+    let mut first = piece.from();
+    while !piece.is_over() {
+        let sockets = sockets_from(net, first);
+        let Some(&(last, _)) = sockets.last() else {
+            break;
         };
-        // `SS_CONNECTED` and `SS_UNCONNECTED`.
-        let state = if shown.state == Shown::ESTABLISHED {
-            3
-        } else {
-            1
-        };
-        let _ = write!(
-            out,
-            "{:016}: {:08X} {:08X} {flags:08X} {:04X} {state:02X} {:5}",
-            0,
-            2,
-            0,
-            shown.kind.raw(),
-            shown.ino,
-        );
-        match &shown.address {
-            Address::Unnamed => {}
-            Address::Path(path) => {
-                out.push(" ");
-                out.push_bytes(path);
+        first = last + 1;
+        for (ino, socket) in sockets {
+            if !piece.takes(ino) {
+                break;
             }
-            Address::Abstract(name) => {
-                out.push(" @");
-                for &byte in name.iter() {
-                    out.push_bytes(&[if byte == 0 { b'@' } else { byte }]);
-                }
+            if let Some(socket) = socket.filter(|socket| !socket.state.lock().closed) {
+                write_line(&mut piece.lines, &socket.shown());
             }
         }
-        out.push("\n");
     }
-    out.into_bytes()
+}
+
+/// Writes what the table says of a socket.
+fn write_line(out: &mut Lines, shown: &Shown) {
+    const ACCEPTS: u32 = 1 << 16;
+    let flags = if shown.state == Shown::LISTENING {
+        ACCEPTS
+    } else {
+        0
+    };
+    // `SS_CONNECTED` and `SS_UNCONNECTED`.
+    let state = if shown.state == Shown::ESTABLISHED {
+        3
+    } else {
+        1
+    };
+    let _ = write!(
+        out,
+        "{:016}: {:08X} {:08X} {flags:08X} {:04X} {state:02X} {:5}",
+        0,
+        2,
+        0,
+        shown.kind.raw(),
+        shown.ino,
+    );
+    match &shown.address {
+        Address::Unnamed => {}
+        Address::Path(path) => {
+            out.push(" ");
+            out.push_bytes(path);
+        }
+        Address::Abstract(name) => {
+            out.push(" @");
+            for &byte in name.iter() {
+                out.push_bytes(&[if byte == 0 { b'@' } else { byte }]);
+            }
+        }
+    }
+    out.push("\n");
 }
 
 impl Drop for Socket {

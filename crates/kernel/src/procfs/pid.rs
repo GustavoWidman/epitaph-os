@@ -14,7 +14,10 @@ use vfs::{Access, FdTable, MountNs, OpenFile, Result};
 use ::{cgroup::number as numeral, coredump::Filter, sched::Scheduling};
 
 use super::{
-    memory::Sizes, mounts, text::Lines, thread, Dir, File as ProcFile, Link as ProcLink, Node,
+    memory::Sizes,
+    mounts,
+    text::{Lines, Piece},
+    thread, Dir, File as ProcFile, Link as ProcLink, Node,
 };
 use crate::{
     cgroup,
@@ -481,6 +484,17 @@ fn traceable<R>(pid: Pid, f: impl Fn(&Arc<Process>, &Arc<Task>) -> Result<R>) ->
     })
 }
 
+/// Writes a piece of `file`, which is a table of the mounts that `pid` sees.
+pub(super) fn write_mounts(pid: Pid, file: File, piece: &mut Piece) -> Result<()> {
+    let (mounts, root) = (mounts(pid)?, root(pid)?);
+    match file {
+        File::Mountinfo => mounts::info(&mounts, &root, piece),
+        File::Mountstats => mounts::stats(&mounts, &root, piece),
+        _ => mounts::table(&mounts, &root, piece),
+    }
+    Ok(())
+}
+
 /// What `file` of process or thread `pid` says, with processes as `view`
 /// numbers them.
 pub(super) fn read(pid: Pid, file: File, view: &PidNs, opener: &Cred) -> Result<Vec<u8>> {
@@ -562,9 +576,7 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs, opener: &Cred) -> Result<
             };
             Ok(format!("{:08x}\n", mm.core.filter().0).into_bytes())
         }
-        File::Mountinfo => Ok(mounts::info(&*mounts(pid)?, &root(pid)?)),
-        File::Mounts => Ok(mounts::table(&*mounts(pid)?, &root(pid)?)),
-        File::Mountstats => Ok(mounts::stats(&*mounts(pid)?, &root(pid)?)),
+        File::Mountinfo | File::Mounts | File::Mountstats => Err(Errno::EIO),
         File::OomScore => {
             let score = cgroup::memory::score(&*process(pid)?);
             Ok(format!("{score}\n").into_bytes())

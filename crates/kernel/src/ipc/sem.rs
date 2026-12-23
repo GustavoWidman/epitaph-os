@@ -353,9 +353,10 @@ impl Sets {
         (table.ids.len(), table.semaphores)
     }
 
-    pub fn list(&self) -> Vec<(i32, Status)> {
+    /// Those from the place `from` in the table on, but no more than `most`.
+    pub fn list(&self, from: u32, most: usize) -> Vec<(i32, Status)> {
         let table = self.table.lock();
-        let each = table.ids.iter();
+        let each = table.ids.iter_from(from).take(most);
         each.map(|(id, perm, set)| (id, set.status(perm))).collect()
     }
 }

@@ -6,8 +6,9 @@
 //! until the earliest relevant deadline. For a nonblocking break with no
 //! waiter, the next observer applies the timeout before using the lease.
 
-use alloc::{format, string::String, sync::Arc, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
 use core::{
+    fmt::Write,
     sync::atomic::{AtomicI32, Ordering},
     time::Duration,
 };
@@ -22,6 +23,7 @@ use crate::{
         self, current,
         signal::{self, Restart},
     },
+    procfs::Piece,
     sched,
     sigio::Notice,
     time::{self, Instant},
@@ -141,15 +143,21 @@ impl Leases {
             .min()
     }
 
-    pub(super) fn list(&mut self, locks: &FileLocks, out: &mut String, number: &mut usize) {
+    /// Writes the leases on the file with `key` in `piece`. Returns how many
+    /// there are.
+    pub(super) fn list(&mut self, locks: &FileLocks, key: u64, piece: &mut Piece) -> u64 {
         self.expire(locks);
         let (dev, ino) = locks.id;
         for (index, lease) in self.held.iter().enumerate() {
+            if !piece.takes_at(key, index as u64) {
+                continue;
+            }
             let pid = shown_owner(lease.owner.pid);
             if pid == 0 {
                 continue;
             }
-            *number += 1;
+            let number = piece.count();
+            let out = &mut piece.lines;
             let state = if lease.breaking() {
                 "BREAKING  "
             } else {
@@ -160,8 +168,9 @@ impl Leases {
                 LockType::F_RDLCK => "READ",
                 _ => "UNLCK",
             };
-            *out += &format!(
-                "{number}: LEASE  {state}{kind} {pid} {:02x}:{:02x}:{ino} 0 EOF\n",
+            let _ = writeln!(
+                out,
+                "{number}: LEASE  {state}{kind} {pid} {:02x}:{:02x}:{ino} 0 EOF",
                 dev.major, dev.minor
             );
             // The holders are either a single writer or all readers.
@@ -173,10 +182,14 @@ impl Leases {
                 let pid = shown_owner(waiter.pid);
                 if pid != 0 && lease.conflicts(waiter.write) {
                     let kind = if waiter.write { "WRITE" } else { "READ" };
-                    *out += &format!("{number}: -> LEASE  BREAKER   {kind} {pid} <none>:0 0 EOF\n");
+                    let _ = writeln!(
+                        out,
+                        "{number}: -> LEASE  BREAKER   {kind} {pid} <none>:0 0 EOF"
+                    );
                 }
             }
         }
+        self.held.len() as u64
     }
 }
 

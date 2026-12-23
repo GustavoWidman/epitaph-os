@@ -20,7 +20,7 @@ use net::ports::{bind, connect, datagram, Order, UsedUp};
 use super::{flow_hash, now, Family};
 use crate::sync::IrqSpinLock;
 
-const SHARDS: usize = 64;
+pub const SHARDS: usize = 64;
 
 /// The ephemeral range, Linux's `ip_local_port_range`: low in the high
 /// half, high in the low half.
@@ -435,7 +435,15 @@ impl<S> Ports<S> {
             .collect()
     }
 
-    /// Every socket in the table, for `/proc/net`.
+    /// The sockets in `shard` from place `from` on, at most `most`, for
+    /// `/proc/net`.
+    pub fn sockets_from(&self, shard: usize, from: usize, most: usize) -> Vec<Option<Arc<S>>> {
+        let shard = self.shards[shard].lock();
+        let held = shard.iter().skip(from).take(most);
+        held.map(|held| held.socket.upgrade()).collect()
+    }
+
+    /// Every socket in the table.
     pub fn sockets(&self) -> Vec<Arc<S>> {
         let mut sockets = Vec::new();
         for shard in self.shards.iter() {

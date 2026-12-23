@@ -72,7 +72,7 @@ const TELL_EVERY: usize = 256 << 10;
 
 type Key = (SocketAddr, SocketAddr);
 type Bucket = IrqSpinLock<Vec<(Key, Arc<TcpSocket>)>>;
-const BUCKETS: usize = 256;
+pub const BUCKETS: usize = 256;
 
 /// The connections of a network namespace by their addresses, local first.
 pub struct Connections(Box<[Bucket]>);
@@ -118,7 +118,15 @@ impl Connections {
             .retain(|(held, held_socket)| !(*held == key && Arc::as_ptr(held_socket) == socket));
     }
 
-    /// Every connection, for `/proc/net/tcp`.
+    /// The connections in `bucket` from place `from` on, at most `most`, for
+    /// `/proc/net/tcp`.
+    pub fn some(&self, bucket: usize, from: usize, most: usize) -> Vec<Option<Arc<TcpSocket>>> {
+        let bucket = self.0[bucket].lock();
+        let some = bucket.iter().skip(from).take(most);
+        some.map(|(_, socket)| Some(socket.clone())).collect()
+    }
+
+    /// Every connection.
     pub fn all(&self) -> Vec<Arc<TcpSocket>> {
         let mut all = Vec::new();
         for bucket in self.0.iter() {

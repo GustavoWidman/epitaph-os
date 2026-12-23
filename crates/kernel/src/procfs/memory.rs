@@ -11,6 +11,7 @@ use super::{
     text::{Lines, LINE},
 };
 use crate::{
+    fs::text::Place,
     mm::{
         user::{AddressSpace, Backing, Protection, Resident, Sharing, Traits, Usage, Vma, VmaName},
         VirtAddr, PAGE_SIZE,
@@ -28,16 +29,21 @@ const fn kib(pages: u64) -> u64 {
 fn for_each_mapping(mm: &Mm, mut f: impl FnMut(&AddressSpace, &Vma)) {
     let mut next = Some(VirtAddr::new(0));
     while let Some(at) = next {
-        next = mm.with(|space| {
-            let vma = space.mapping_from(at)?;
-            // A translator is no part of its program.
-            if space.layout().is_of_translator(vma.start.as_u64()) {
-                return None;
-            }
+        next = mapping_after(mm, at, |space, vma| {
             f(space, vma);
-            Some(vma.end)
+            vma.end
         });
     }
+}
+
+/// What `f` makes of the first mapping that ends after `at`.
+fn mapping_after<T>(mm: &Mm, at: VirtAddr, f: impl FnOnce(&AddressSpace, &Vma) -> T) -> Option<T> {
+    mm.with(|space| {
+        let vma = space.mapping_from(at)?;
+        // A translator is no part of its program.
+        let is_shown = !space.layout().is_of_translator(vma.start.as_u64());
+        is_shown.then(|| f(space, vma))
+    })
 }
 
 /// The offset, device, inode number and name that a mapping is listed with.
@@ -192,18 +198,18 @@ fn line(vma: &Vma, root: &vfs::Path) -> Lines {
 /// first mapping that ends after `at`, and where that one ends. The files go
 /// on from there, so what changes while they are read shows or not, as it
 /// comes.
-pub(super) fn piece(mm: &Mm, at: u64, detailed: bool, root: &vfs::Path) -> Option<(Vec<u8>, u64)> {
-    mm.with(|space| {
-        let vma = space.mapping_from(VirtAddr::new(at))?;
-        // A translator is no part of its program.
-        if space.layout().is_of_translator(vma.start.as_u64()) {
-            return None;
-        }
+pub(super) fn piece(
+    mm: &Mm,
+    at: u64,
+    detailed: bool,
+    root: &vfs::Path,
+) -> Option<(Vec<u8>, Place)> {
+    mapping_after(mm, VirtAddr::new(at), |space, vma| {
         let mut out = line(vma, root);
         if detailed {
             write_details(&mut out, space, vma);
         }
-        Some((out.into_bytes(), vma.end.as_u64()))
+        (out.into_bytes(), Place::from(vma.end.as_u64()))
     })
 }
 
@@ -228,17 +234,21 @@ fn write_details(out: &mut Lines, space: &AddressSpace, vma: &Vma) {
 }
 
 /// `/proc/<pid>/numa_maps` of a thread whose memory policy reads `policy`:
-/// how much of each mapping the only node has.
-pub(super) fn numa_maps(mm: &Mm, policy: &str) -> Vec<u8> {
-    let root = caller_root();
-    let mut out = Vec::new();
-    for_each_mapping(mm, |space, vma| {
+/// how much of the first mapping that ends after `at` the only node has, and
+/// where that one ends.
+pub(super) fn numa_piece(
+    mm: &Mm,
+    at: u64,
+    policy: &str,
+    root: &vfs::Path,
+) -> Option<(Vec<u8>, Place)> {
+    mapping_after(mm, VirtAddr::new(at), |space, vma| {
         let mut line = format!("{:08x} {policy}", vma.start.as_u64()).into_bytes();
         match vma.name {
             VmaName::Heap => line.extend_from_slice(b" heap"),
             VmaName::Stack => line.extend_from_slice(b" stack"),
             _ => {
-                let (.., name) = describe(vma, &root);
+                let (.., name) = describe(vma, root);
                 if name.starts_with(b"/") {
                     line.extend_from_slice(b" file=");
                     escape(&mut line, &name);
@@ -252,9 +262,8 @@ pub(super) fn numa_maps(mm: &Mm, policy: &str) -> Vec<u8> {
         };
         line.extend_from_slice(pages_text(&usage).as_bytes());
         line.push(b'\n');
-        out.append(&mut line);
-    });
-    out
+        (line, Place::from(vma.end.as_u64()))
+    })
 }
 
 /// What a line of `numa_maps` says of the pages in memory.

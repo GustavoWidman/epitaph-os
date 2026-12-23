@@ -104,13 +104,17 @@ impl FileOps for Opened {
             }
             (File::Environ, None) => Ok(0),
             (File::Environ, Some(mm)) => Ok(pid::read_strings(&mm, self.file, offset, buf)),
-            (File::NumaMaps, mm) => self.text.read_at(offset, buf, || {
+            (File::NumaMaps, mm) => {
                 self.inode.live()?;
-                match mm {
-                    Some(mm) => Ok(memory::numa_maps(&mm, &pid::policy(self.pid)?)),
-                    None => Ok(Vec::new()),
-                }
-            }),
+                let root = pid::caller_root();
+                self.text.read_pieces(offset, buf, |from| match &mm {
+                    Some(mm) => {
+                        let policy = pid::policy(self.pid)?;
+                        Ok(memory::numa_piece(mm, from.at, &policy, &root))
+                    }
+                    None => Ok(None),
+                })
+            }
             (File::SmapsRollup, mm) => self.text.read_at(offset, buf, || {
                 self.inode.live()?;
                 let mm = mm.ok_or(Errno::ESRCH)?;
@@ -125,8 +129,8 @@ impl FileOps for Opened {
                 self.inode.live()?;
                 let detailed = matches!(self.file, File::Smaps);
                 let root = pid::caller_root();
-                self.text.read_pieces(offset, buf, |at| {
-                    let piece = |mm: &Arc<Mm>| memory::piece(mm, at, detailed, &root);
+                self.text.read_pieces(offset, buf, |from| {
+                    let piece = |mm: &Arc<Mm>| memory::piece(mm, from.at, detailed, &root);
                     Ok(mm.as_ref().and_then(piece))
                 })
             }
