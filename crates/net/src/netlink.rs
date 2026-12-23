@@ -51,6 +51,8 @@ pub mod kind {
     pub const NEW_CLASS: u16 = 40;
     pub const DEL_CLASS: u16 = 41;
     pub const GET_CLASS: u16 = 42;
+    pub const NEW_NAMESPACE: u16 = 88;
+    pub const GET_NAMESPACE: u16 = 90;
     pub const NEW_STATS: u16 = 92;
     pub const GET_STATS: u16 = 94;
     pub const NEW_NEXTHOP: u16 = 104;
@@ -357,6 +359,18 @@ pub mod nda {
     pub const VLAN: u16 = 5;
     pub const IFINDEX: u16 = 8;
     pub const MASTER: u16 = 9;
+}
+
+/// Attributes of the number of a network namespace, `NETNSA_*`.
+pub mod netnsa {
+    pub const NUMBER: u16 = 1;
+    /// A process in it, or a descriptor of it.
+    pub const PID: u16 = 2;
+    pub const FD: u16 = 3;
+    /// The number of the namespace to look in, and what is the number in the
+    /// one that asks then.
+    pub const TARGET: u16 = 4;
+    pub const CURRENT: u16 = 5;
 }
 
 /// Attributes of a nexthop, `NHA_*`.
@@ -759,6 +773,24 @@ impl Body for RuleBody {
         out.extend([self.family, self.dst_len, self.src_len, self.tos]);
         out.extend([self.table, 0, 0, self.action]);
         out.extend(self.flags.to_ne_bytes());
+    }
+}
+
+/// `struct rtgenmsg`, with the padding before the attributes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GeneralBody {
+    pub family: u8,
+}
+
+impl Body for GeneralBody {
+    const LEN: usize = 1;
+
+    fn parse(bytes: &[u8]) -> GeneralBody {
+        GeneralBody { family: bytes[0] }
+    }
+
+    fn emit(&self, out: &mut Room) {
+        out.extend([self.family, 0, 0, 0]);
     }
 }
 
@@ -1210,6 +1242,11 @@ mod tests {
             assert_eq!(bytes.len(), T::LEN);
             assert_eq!(T::parse(&bytes), body);
         }
+        let mut general = Room::new(Vec::new(), 4);
+        GeneralBody { family: 10 }.emit(&mut general);
+        let general = general.bytes;
+        assert_eq!(general, [10, 0, 0, 0], "padded to the attributes");
+        assert_eq!(GeneralBody::parse(&general), GeneralBody { family: 10 });
         check(LinkBody {
             family: 1,
             hardware: 772,

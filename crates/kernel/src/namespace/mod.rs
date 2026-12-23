@@ -22,7 +22,7 @@ use vfs::{FsContext, MountNs, Path};
 
 pub use self::{
     cgroup::CgroupNs,
-    net::{Net, NetNs},
+    net::{Net, NetNs, Taken},
     origin::Origin,
     pid::{Identity, PidNs},
     time::{Clock, TimeNs},

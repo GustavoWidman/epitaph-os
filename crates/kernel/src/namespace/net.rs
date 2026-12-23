@@ -7,7 +7,11 @@
 //! last one goes the namespace ends, though closed connections may still
 //! point to it: they are reset, and its interfaces go.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::{
     ops::Deref,
     sync::atomic::{AtomicUsize, Ordering},
@@ -34,11 +38,10 @@ pub struct Stack {
     /// A timer or an old configuration can keep the stack past teardown
     /// and return its namespace quota from an interrupt.
     pub origin: work::DropInTask<Origin>,
-    /// The [`NetNs`] there are.
-    holds: AtomicUsize,
-    /// The inodes of the others that programs here were shown, each at the
-    /// number they know it by.
-    others: IrqSpinLock<Vec<u64>>,
+    /// The [`NetNs`] there are. Those with a number for it read this too.
+    holds: Arc<AtomicUsize>,
+    /// The numbers by which programs here know namespaces.
+    numbers: IrqSpinLock<BTreeMap<u32, Other>>,
     pub config: config::Current,
     /// Made when the first neighbor is: `lo` has none.
     pub neighbors: Once<neighbor::Neighbors>,
@@ -53,8 +56,8 @@ impl Stack {
     fn new(origin: Origin) -> Stack {
         Stack {
             origin: origin.into(),
-            holds: AtomicUsize::new(1),
-            others: IrqSpinLock::new(Vec::new()),
+            holds: Arc::new(AtomicUsize::new(1)),
+            numbers: IrqSpinLock::default(),
             config: config::Current::default(),
             neighbors: Once::new(),
             packets: packet::Hooks::default(),
@@ -62,6 +65,41 @@ impl Stack {
             inet: inet::Tables::default(),
             netfilter: Netfilter::default(),
             unix: unix::Sockets::default(),
+        }
+    }
+}
+
+/// A namespace that has a number in another one, or in itself.
+#[derive(Clone)]
+struct Other {
+    inode: u64,
+    /// `None` for the initial one.
+    stack: Option<Weak<Stack>>,
+    /// The holds of the stack.
+    holds: Option<Arc<AtomicUsize>>,
+}
+
+impl Other {
+    fn new(net: &Net) -> Other {
+        Other {
+            inode: net.origin.inode,
+            stack: net.0.as_ref().map(Arc::downgrade),
+            holds: net.0.as_ref().map(|stack| stack.holds.clone()),
+        }
+    }
+
+    /// Whether it ended. Its stack may still be there.
+    fn is_gone(&self) -> bool {
+        let holds = self.holds.as_ref();
+        holds.is_some_and(|holds| holds.load(Ordering::Acquire) == 0)
+    }
+
+    /// `None` once it is gone. The last hold of it may go with this one, so
+    /// not under a lock.
+    fn hold(&self) -> Option<NetNs> {
+        match &self.stack {
+            None => Some(NetNs::INITIAL),
+            Some(stack) => Net(Some(stack.upgrade()?)).try_hold(),
         }
     }
 }
@@ -78,15 +116,50 @@ impl Net {
         current().thread().namespaces().net.clone()
     }
 
-    /// The number by which messages here name `other`.
+    /// The number by which messages here name `other`, which gets the first
+    /// free one if it has none.
     pub fn number_of(&self, other: &Net) -> u32 {
-        let mut others = self.others.lock();
-        let inode = other.origin.inode;
-        let known = others.iter().position(|&known| known == inode);
-        known.unwrap_or_else(|| {
-            others.push(inode);
-            others.len() - 1
-        }) as u32
+        match self.give_number(other, None) {
+            Ok(number) | Err(Taken::Has(number)) => number,
+            Err(Taken::Used) => unreachable!("no number was asked for"),
+        }
+    }
+
+    /// The number of `other` here, if it has one.
+    pub fn known_number(&self, other: &Net) -> Option<u32> {
+        number_in(&self.numbers.lock(), other)
+    }
+
+    /// Has messages here name `other` by `number`, or by the first free one.
+    pub fn give_number(&self, other: &Net, number: Option<u32>) -> Result<u32, Taken> {
+        if let Some(number) = self.known_number(other) {
+            return Err(Taken::Has(number));
+        }
+        let mut numbers = self.numbers.lock();
+        numbers.retain(|_, other| !other.is_gone());
+        if let Some(number) = number_in(&numbers, other) {
+            return Err(Taken::Has(number));
+        }
+        let is_free = |number: &u32| !numbers.contains_key(number);
+        let number = match number {
+            Some(number) => Some(number).filter(is_free),
+            None => (0..).find(is_free),
+        };
+        let number = number.ok_or(Taken::Used)?;
+        numbers.insert(number, Other::new(other));
+        Ok(number)
+    }
+
+    fn others(&self) -> Vec<(u32, Other)> {
+        let numbers = self.numbers.lock();
+        let others = numbers.iter();
+        others.map(|(&n, other)| (n, other.clone())).collect()
+    }
+
+    /// The namespaces with a number here, in the order of these.
+    pub fn numbered(&self) -> Vec<(u32, NetNs)> {
+        let held = |(number, other): (u32, Other)| Some((number, other.hold()?));
+        self.others().into_iter().filter_map(held).collect()
     }
 
     /// Whether the calling thread has `capability` over it.
@@ -118,6 +191,21 @@ impl Net {
         }
         Some(NetNs(self.clone()))
     }
+}
+
+/// Why a namespace does not get a number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Taken {
+    /// It has this one.
+    Has(u32),
+    /// Another one has the number.
+    Used,
+}
+
+fn number_in(numbers: &BTreeMap<u32, Other>, net: &Net) -> Option<u32> {
+    let mut numbers = numbers.iter();
+    let inode = net.origin.inode;
+    numbers.find_map(|(&number, other)| (other.inode == inode).then_some(number))
 }
 
 impl PartialEq for Net {

@@ -17,20 +17,18 @@ use net::{
 };
 
 use super::{
-    info,
+    info, namespace,
     request::{check_filter, parse, parse_filter, refuse, unsupported, with, Answer, Dump, Result},
     stats, Rights,
 };
 use crate::{
-    fs::nsfs::NsFile,
-    namespace::{Namespace, Net, NetNs},
+    namespace::{Net, NetNs},
     netdev::{
         config::{Config, Draft, Link, Origin, MOST_ALIAS, QUEUE_LEN},
         flags,
         links::{self, Wanted},
         veth, Interface, Kind, What, ETHERNET_MTU, MIN_MTU, NAME_SIZE,
     },
-    process::{self, Pid},
     walk::Walk,
 };
 
@@ -133,26 +131,13 @@ fn find<'a>(
     config.link_named(name).ok_or(Errno::ENODEV)
 }
 
-/// The namespace a link goes to, by a process in it or by a descriptor of
-/// it, for who has `rights` over it.
+/// The namespace a link goes to, for who has `rights` over it.
 fn destination(rights: &Rights, attributes: &Attributes) -> Result<Option<NetNs>> {
-    let net = if let Some(pid) = attributes.u32(ifla::NET_NS_PID)? {
-        let process = process::find_here(pid as Pid).ok_or(Errno::ESRCH)?;
-        process.net().ok_or(Errno::ESRCH)?
-    } else if let Some(fd) = attributes.u32(ifla::NET_NS_FD)? {
-        let file = process::file(fd as i32)?;
-        let file = file.ops_as::<NsFile>().ok_or(Errno::EINVAL)?;
-        match file.namespace() {
-            Namespace::Net(net) => net.clone(),
-            _ => return Err(Errno::EINVAL.into()),
-        }
-    } else {
-        return Ok(None);
-    };
-    if !rights.over(&net) {
+    let net = namespace::named(attributes, ifla::NET_NS_PID, ifla::NET_NS_FD)?;
+    if net.as_ref().is_some_and(|net| !rights.over(net)) {
         return Err(Errno::EPERM.into());
     }
-    Ok(Some(net))
+    Ok(net)
 }
 
 /// RTEXT_FILTER_NAME_ONLY limits the reply to names and the link header.
