@@ -76,6 +76,10 @@ jobs:
             suffix: " (store and disk)"
             filters: store disk
             artifact: -store-and-disk
+          - root: disk
+            suffix: " (server)"
+            filters: server
+            artifact: -server
           # The swap boot needs the runner's CPUs to itself under emulation.
           - root: disk
             suffix: " (swap)"
