@@ -3,13 +3,14 @@
 //! Pages are keyed by their index on the device. A missing page is read
 //! with the few after it that are missing too, in one batch the block layer
 //! merges into one request. The map is split in shards by page index, so
-//! readers of different pages rarely meet on a lock.
+//! readers of different places rarely meet on a lock. A shard takes pages in
+//! rows of neighbours, as its map keeps them.
 
 use alloc::{sync::Arc, vec::Vec};
 use core::{mem, ops::Range};
 
 use abi::Errno;
-use vfs::{Page, PAGE_SIZE};
+use vfs::{Page, PAGES_PER_NODE, PAGE_SIZE};
 
 use super::{
     pages::{Lookup, Pages},
@@ -22,6 +23,9 @@ use crate::{
 };
 
 const SHARDS: usize = 32;
+/// Neighbouring pages that share a shard. They share a node of its map too,
+/// which would take as much memory for one of them.
+const ROW: u64 = PAGES_PER_NODE as u64;
 /// Pages read after a missing page, when they are missing too.
 pub const READAHEAD: u64 = 8;
 const PAGE: u64 = PAGE_SIZE as u64;
@@ -63,7 +67,7 @@ impl Cache {
     }
 
     fn shard(&self, index: u64) -> &Pages {
-        &self.shards[index as usize % SHARDS]
+        &self.shards[(index / ROW) as usize % SHARDS]
     }
 
     /// The page at `index` of `device`, read from the disk if the cache
@@ -356,8 +360,9 @@ impl Cache {
 
     /// Drops cached pages in `range`, so the next read goes to the disk.
     pub fn forget(&self, range: Range<u64>) {
-        for index in range.clone().take(SHARDS) {
-            self.shard(index).forget(range.clone());
+        let rows = range.start / ROW..range.end.div_ceil(ROW);
+        for row in rows.take(SHARDS) {
+            self.shard(row * ROW).forget(range.clone());
         }
     }
 

@@ -188,8 +188,9 @@ fn word_part(at: u64, end: u64) -> (u64, u64, u64) {
     (key, mask, next)
 }
 
-/// How many pages one node of a [`PageMap`] stands for.
-const CHUNK: usize = 16;
+/// How many neighbouring pages one node of a [`PageMap`] stands for. It takes
+/// as much memory for one of them as for all.
+pub const CHUNK: usize = 16;
 
 type Chunk<T> = [Option<T>; CHUNK];
 
