@@ -115,6 +115,15 @@ impl Target {
         }
     }
 
+    /// The variable naming the proxies that `apps::bench_proxy` measures, and
+    /// what it measures them with.
+    pub(crate) fn proxies_env(self) -> &'static str {
+        match self {
+            Self::X86_64 => "EPITAPH_PROXIES_X86_64",
+            Self::Aarch64 => "EPITAPH_PROXIES_AARCH64",
+        }
+    }
+
     /// The variable naming the programs of the debug image.
     pub(crate) fn debug_env(self) -> &'static str {
         match self {

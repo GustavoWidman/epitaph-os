@@ -1,5 +1,5 @@
 [workspace]
-members = ["cairn-loads", "cases", "debug", "disk", "nixos", "programs", "runner", "services"]
+members = ["cairn-loads", "cases", "debug", "disk", "nixos", "origin", "programs", "runner", "services"]
 resolver = "2"
 
 [workspace.package]

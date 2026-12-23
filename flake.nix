@@ -122,6 +122,18 @@
           util-linux
           valkey
         ]);
+        # What `apps::bench_proxy` measures on that disk, and with what. Its
+        # disk alone holds them.
+        proxies = storePaths (p: with p; [
+          curl
+          diffutils
+          gawk
+          haproxy
+          iproute2
+          nghttp2
+          nginx
+          openssl
+        ]);
         # What the xfstests image's disk holds, likewise: the tests, and the
         # tools that they look for.
         xfstestsPrograms = storePaths (p: with p; [
@@ -254,6 +266,8 @@
           export EPITAPH_STORE_AARCH64="${storePrograms "aarch64-linux"}"
           export EPITAPH_APPS_X86_64="${appPrograms "x86_64-linux"}"
           export EPITAPH_APPS_AARCH64="${appPrograms "aarch64-linux"}"
+          export EPITAPH_PROXIES_X86_64="${proxies "x86_64-linux"}"
+          export EPITAPH_PROXIES_AARCH64="${proxies "aarch64-linux"}"
           export EPITAPH_XFSTESTS_X86_64="${xfstestsPrograms "x86_64-linux"}"
           export EPITAPH_XFSTESTS_AARCH64="${xfstestsPrograms "aarch64-linux"}"
           export EPITAPH_DEBUG_X86_64="${debugPrograms "x86_64-linux"}"
