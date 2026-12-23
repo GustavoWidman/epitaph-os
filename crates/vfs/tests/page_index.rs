@@ -140,7 +140,15 @@ fn a_map_holds_what_was_inserted() {
     let (mut map, mut model) = (PageMap::new(), BTreeMap::new());
     for round in 0..20_000 {
         let index = random.below(300);
-        match random.below(8) {
+        match random.below(9) {
+            8 => {
+                let mut wanted = model.get(&index).copied().filter(|value| value % 2 == 0);
+                if wanted.is_none() {
+                    model.remove(&index);
+                }
+                let got = map.get_if(index, |value| *value % 2 == 0);
+                assert_eq!(got, wanted.as_mut());
+            }
             0..=4 => {
                 let vacant = !model.contains_key(&index);
                 model.entry(index).or_insert(round);
@@ -157,6 +165,11 @@ fn a_map_holds_what_was_inserted() {
         assert_eq!(map.get(index), model.get(&index));
         assert_eq!(map.get_mut(index), model.get_mut(&index));
         assert_eq!(map.len(), model.len());
+        let near: Vec<_> = map.near_mut(index).map(|value| value.copied()).collect();
+        let wanted: Vec<_> = (index..(index / 16 + 1) * 16)
+            .map(|index| model.get(&index).copied())
+            .collect();
+        assert_eq!(near, wanted);
         let range = index..index + random.below(60);
         assert!(map
             .range(range.clone())
