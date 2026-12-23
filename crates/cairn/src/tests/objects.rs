@@ -606,16 +606,18 @@ fn promise(held: &[Held]) -> Promise {
 }
 
 /// What fits when it is promised finds room when it is stored, whatever
-/// names, attributes, holes and overwrites come before.
+/// names, attributes, holes, cuts and overwrites come before. Blocks beside it
+/// that the file has already may be stored with it.
 #[test]
 fn promised_data_finds_room() -> Result<()> {
+    let mut mixed = 0;
     for seed in 0..40 {
         let mut rng = Rng(seed + 1);
         let mut fs = format_disk(small([600, 1500, 4000][seed as usize % 3]))?;
         let large = fs.file(ROOT, b"large", b"")?;
         let mut held: Vec<Held> = Vec::new();
         let (mut stored, mut refused, mut made) = (0, 0, 0);
-        for step in 0..3000 {
+        for step in 0..5000 {
             fs.promised = promise(&held);
             match rng.below(12) {
                 0..=3 => {
@@ -657,10 +659,26 @@ fn promised_data_finds_room() -> Result<()> {
                         ..=16 => end,
                         count => start + 16 + rng.below(count - 15),
                     };
-                    let len = size.min(end * BLOCK) - start * BLOCK;
-                    fs.store(id, start * BLOCK, &vec![3; len], None, true)?;
+                    // With what is dirty beside it in its 16 blocks.
+                    let has_block = |page: usize| {
+                        let place = fs.place(id, page)?;
+                        Result::Ok(!matches!(place, Place::Inline(_) | Place::Hole(_)))
+                    };
+                    let (mut first, mut last) = (start, end);
+                    while first % 16 != 0 && has_block(first - 1)? {
+                        first -= 1;
+                    }
+                    while last % 16 != 0
+                        && last * BLOCK < size
+                        && (held[at].pages.contains(&last) || has_block(last)?)
+                    {
+                        last += 1;
+                    }
+                    mixed += usize::from(first != start || last != end);
+                    let len = size.min(last * BLOCK) - first * BLOCK;
+                    fs.store(id, first * BLOCK, &vec![3; len], None, true)?;
                     stored += 1;
-                    for page in start..end {
+                    for page in first..last {
                         held[at].pages.remove(&page);
                     }
                     if held[at].pages.is_empty() {
@@ -676,6 +694,8 @@ fn promised_data_finds_room() -> Result<()> {
                             let len = 1 + rng.below(3800);
                             fs.set_attribute(large, name.as_bytes(), Some(&vec![1; len]))
                         }
+                        // Room for the next ones, also on the smallest volume.
+                        7 if rng.below(8) == 0 => fs.truncate(large, rng.below(blocks + 1) * BLOCK),
                         7 => fs.punch(large, rng.below(blocks + 1) * BLOCK, BLOCK),
                         8 => fs.append(large, &vec![2; (1 + rng.below(40)) * BLOCK]),
                         9 => {
@@ -694,11 +714,15 @@ fn promised_data_finds_room() -> Result<()> {
                 }
             }
         }
-        assert!(stored > 20 && refused > 200 && made > 200);
+        assert!(
+            stored > 20 && refused > 200 && made > 200,
+            "seed {seed}: {stored} stored, {refused} refused, {made} made"
+        );
         fs.promised = Promise::default();
         fs.checkpoint()?;
         clean(&mut fs.disk);
     }
+    assert!(mixed > 200, "{mixed} stored with blocks beside them");
     Ok(())
 }
 
