@@ -55,13 +55,17 @@ impl Direct {
     }
 
     /// Starts to write `vectors` to `file` at `offset`, as `manner` says.
-    /// `None` if only a call that waits can do it.
+    /// `None` if only a call that waits can do it, as for one that has to be
+    /// atomic, which [`rw::write_vectors`] checks.
     pub fn write(
         file: &OpenFile,
         offset: i64,
         manner: Manner,
         vectors: &[Iovec],
     ) -> Result<Option<Direct>> {
+        if manner.atomic {
+            return Ok(None);
+        }
         Direct::start(file, vectors, true, |len| {
             if rw::write_room(file, Some(offset), len as u64)? < len as u64 {
                 return Ok(None);
