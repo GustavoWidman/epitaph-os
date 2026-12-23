@@ -7,11 +7,12 @@ use core::{
     time::Duration,
 };
 
-use abi::{Errno, FallocFlags, Pod, Statx, Timespec};
+use abi::{Errno, FallocFlags, OpenFlags, Pod, Statx, Timespec, AT_FDCWD};
 use cairn::{Device, Format, Volume, BLOCK};
+use cred::UserNs;
 use vfs::{
-    ahead::Nearby, flags::STATX_DIOALIGN, FileSystem, Inode, NodeKind, RenameMode, SetAttr,
-    TimeSet, TrimRange, WriteAt, PAGE_SIZE,
+    ahead::Nearby, flags::STATX_DIOALIGN, Caller, Cred, FdTable, FileSystem, FsContext, Inode,
+    NodeKind, RenameMode, SetAttr, TimeSet, TrimRange, Vfs, WriteAt, PAGE_SIZE,
 };
 
 use super::{
@@ -22,8 +23,17 @@ use super::{
 };
 use crate::{
     block::{Backend, BlockDevice, Driver, Op, Request, SECTOR_SIZE},
+    dev,
     fs::cairn as cairnfs,
-    mm::{contents, PhysAddr},
+    mm::{
+        contents,
+        user::{
+            Access, AddressSpace, Backing, Fault, FileObject, Placement, Protection, Sharing,
+            VmaName,
+        },
+        PhysAddr, VirtAddr,
+    },
+    process::Mm,
     sched,
     sync::IrqSpinLock,
     time,
@@ -713,6 +723,12 @@ fn ends_a_truncation() -> TestResult {
     let mut bytes = [0; 2];
     let read = file.read_at(CUT - 1, &mut bytes);
     check(read == Ok(2) && bytes == *b"xy", "the file reads wrong")?;
+    let last = (file.metadata().size - 1) / PAGE;
+    let read = file.read_at(last * PAGE, &mut bytes);
+    check(read == Ok(2), "the last page cannot be read")?;
+    let (mm, address) = mapped(fs.clone(), b"/cut", last)?;
+    let touch = || mm.with(|space| space.handle_fault(address, Access::Read));
+    check(touch() == Ok(()), "the last page cannot be mapped")?;
 
     fs.remount(false).map_err(|_| "remounting failed")?;
     check(file.metadata().size == CUT, "the truncation did not end")?;
@@ -720,9 +736,48 @@ fn ends_a_truncation() -> TestResult {
         file.read_at(CUT, &mut bytes) == Ok(0),
         "the file has bytes after its end",
     )?;
+    check(
+        touch() == Err(Fault::Bus),
+        "a program still has a page after the end of the file",
+    )?;
     resize(&file, CUT + 1)?;
     let read = file.read_at(CUT - 1, &mut bytes);
     check(read == Ok(2) && bytes == *b"x\0", "a file has what was cut")
+}
+
+/// A process that has the page at `index` of the file at `path` mapped, and
+/// where.
+fn mapped(
+    fs: Arc<cairnfs::CairnFs>,
+    path: &[u8],
+    index: u64,
+) -> Result<(Arc<Mm>, VirtAddr), &'static str> {
+    let vfs = Vfs::new(fs, Arc::new(dev::Devices));
+    let (context, files) = (FsContext::new(vfs.root()), FdTable::new(0));
+    let caller = Caller {
+        fs: &context,
+        files: &files,
+        cred: &Arc::new(Cred::root()),
+    };
+    let file = vfs
+        .open(&caller, AT_FDCWD, path, OpenFlags::O_RDONLY, 0)
+        .map_err(|_| "a file was not opened")?;
+    let object = FileObject::new(file).ok_or("a file has no pages to map")?;
+    let mut space = AddressSpace::new().map_err(|_| "no memory for an address space")?;
+    let address = space
+        .map(
+            Placement::Anywhere,
+            PAGE_SIZE,
+            Protection::READ,
+            Sharing::Shared,
+            Backing::Object {
+                object: Arc::new(object),
+                first_page: index,
+            },
+            VmaName::Anonymous,
+        )
+        .map_err(|_| "mapping a file failed")?;
+    Ok((Mm::new(space, UserNs::INITIAL), address))
 }
 
 /// What `fsync` returned for is there after a power cut, with the names of
