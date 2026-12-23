@@ -17,7 +17,7 @@ use core::{
 use abi::Errno;
 use net::ports::{bind, connect, datagram, Order, UsedUp};
 
-use super::{flow_hash, now, Family};
+use super::{flow_hash, now, sent_hash, Family, Sent, Table};
 use crate::sync::IrqSpinLock;
 
 pub const SHARDS: usize = 64;
@@ -234,7 +234,7 @@ impl<S> Ports<S> {
                 // and go on by a random distance past those tried.
                 let step = if own { 1 } else { 2 };
                 let local = SocketAddr::new(entry.addr, 0);
-                let peer = flow_hash(local, entry.remote.unwrap_or(local), 5) as u32;
+                let peer = sent_hash(local, entry.remote.unwrap_or(local), Sent::Ports);
                 let start = peer.wrapping_add(self.hint.fetch_add(step, Ordering::Relaxed));
                 let order = match own {
                     true => Order::Turn,
@@ -368,7 +368,7 @@ impl<S> Ports<S> {
         if best == 0 {
             return None;
         }
-        let pick = flow_hash(SocketAddr::new(dst, port), src, 2) % group;
+        let pick = flow_hash(SocketAddr::new(dst, port), src, Table::Groups) % group;
         let mut index = 0;
         for held in shard.iter() {
             if score(held) != Some(best) {
@@ -410,7 +410,7 @@ impl<S> Ports<S> {
         if count == 0 {
             return None;
         }
-        let pick = flow_hash(local, remote, 2) % count;
+        let pick = flow_hash(local, remote, Table::Groups) % count;
         let candidates = shard.iter().filter(|held| matches(held));
         candidates
             .clone()

@@ -2,10 +2,13 @@
 //! looked up in, `ip rule`.
 
 use alloc::{vec, vec::Vec};
-use core::net::IpAddr;
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use super::{table, Prefix};
-use crate::wire::protocol::{TCP, UDP};
+use crate::{
+    hash::{Ends, Secret},
+    wire::protocol::{TCP, UDP},
+};
 
 /// `IFNAMSIZ`.
 pub const NAME_SIZE: usize = 16;
@@ -62,21 +65,17 @@ impl Flow {
     /// Sets the hash that chooses among the hops of a route, from the
     /// addresses and, with `ports`, from the protocol and the ports too.
     /// `secret` keeps others from knowing what goes where.
-    pub fn spread(&mut self, secret: u64, ports: bool) {
-        let mut hash = secret;
-        let mut mix = |value: u64| {
-            hash = (hash ^ value).wrapping_mul(0xff51_afd7_ed55_8ccd);
-            hash ^= hash >> 33;
+    pub fn spread(&mut self, secret: &Secret, ports: bool) {
+        let src = self.src.unwrap_or(match self.dst {
+            IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+            IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+        });
+        let (sport, dport, protocol) = match ports {
+            true => (self.sport, self.dport, self.protocol),
+            false => (0, 0, 0),
         };
-        for addr in self.src.into_iter().chain([self.dst]) {
-            let bits = u128::from_le_bytes(crate::checksum::ip_octets(addr));
-            mix(bits as u64);
-            mix((bits >> 64) as u64);
-        }
-        if ports {
-            let both = u64::from(self.sport) << 16 | u64::from(self.dport);
-            mix(both << 8 | u64::from(self.protocol));
-        }
+        let [src, dst] = [(src, sport), (self.dst, dport)].map(SocketAddr::from);
+        let hash = secret.hash(Ends::new(src, dst, protocol.into()).words());
         self.hash = (hash >> 32) as u32;
     }
 }
@@ -352,6 +351,22 @@ impl Rules {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_flow_is_spread_by_its_ports_only_if_they_count() {
+        let secret = Secret([7, 9]);
+        let hash = |dst: &str, sport: u16, ports: bool| {
+            let mut flow = Flow::to(dst.parse().unwrap());
+            (flow.protocol, flow.sport) = (TCP, sport);
+            flow.spread(&secret, ports);
+            flow.hash
+        };
+        for (one, other) in [("10.0.0.1", "10.0.0.2"), ("2001:db8::1", "2001:db8::2")] {
+            assert_eq!(hash(one, 1, false), hash(one, 2, false));
+            assert_ne!(hash(one, 1, true), hash(one, 2, true));
+            assert_ne!(hash(one, 1, false), hash(other, 1, false));
+        }
+    }
 
     /// The tables a packet of `flow` is looked up in.
     fn tables(rules: &Rules, flow: &Flow) -> (Vec<u32>, Refusal) {

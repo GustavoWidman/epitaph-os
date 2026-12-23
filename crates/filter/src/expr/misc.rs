@@ -4,7 +4,7 @@ use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use abi::Errno;
-use net::netlink::AttributeWriter;
+use net::{hash::Secret, netlink::AttributeWriter};
 
 use super::{need_length, Build, Expression};
 use crate::{
@@ -150,7 +150,7 @@ impl Expression for Hash {
                     (flow.src, flow.dst) = (Some(flow.dst), flow.src.unwrap_or(flow.dst));
                     (flow.sport, flow.dport) = (flow.dport, flow.sport);
                 }
-                flow.spread(seed.into(), true);
+                flow.spread(&Secret([seed.into(), 0]), true);
                 flow.hash
             }
         };

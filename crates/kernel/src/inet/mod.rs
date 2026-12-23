@@ -52,6 +52,7 @@ use net::{
     bytes::Checksum,
     exception::Exceptions,
     frag::{self, Reassembler},
+    hash::{Ends, Secret},
     icmp::{Error, Limiter},
     ip::{self, Datagram},
     route::{Flow, Kind as RouteKind, NoRoute},
@@ -919,44 +920,79 @@ pub fn destination(dst: SocketAddr) -> SocketAddr {
     }
 }
 
-/// A secret for sequence numbers and port choices, chosen at first use.
-pub(crate) fn secret() -> u64 {
-    static SECRET: Once<u64> = Once::new();
-    *SECRET.call_once(|| {
-        let mut bytes = [0u8; 8];
+/// The keys of the hashes, chosen at first use.
+struct Keys {
+    /// For tables and other choices that only this machine knows of.
+    tables: Secret,
+    /// For what goes out to others.
+    sent: Secret,
+}
+
+fn keys() -> &'static Keys {
+    static KEYS: Once<Keys> = Once::new();
+    KEYS.call_once(|| {
+        let mut bytes = [0u8; 32];
         random::fill(&mut bytes);
-        u64::from_le_bytes(bytes)
+        let word =
+            |at: usize| u64::from_le_bytes(core::array::from_fn(|byte| bytes[at * 8 + byte]));
+        Keys {
+            tables: Secret([word(0), word(1)]),
+            sent: Secret([word(2), word(3)]),
+        }
     })
 }
 
-/// A keyed hash of a connection's addresses.
-pub fn flow_hash(local: SocketAddr, remote: SocketAddr, salt: u64) -> u64 {
-    let mut hash = secret() ^ salt.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    let mut mix = |value: u64| {
-        hash ^= value;
-        hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
-        hash ^= hash >> 33;
-    };
-    for address in [local, remote] {
-        let octets = net::checksum::ip_octets(address.ip());
-        mix(u64::from_le_bytes(octets[..8].try_into().expect("8 bytes")));
-        mix(u64::from_le_bytes(octets[8..].try_into().expect("8 bytes")));
-        mix(u64::from(address.port()));
-    }
-    hash
+/// The key of hashes that never leave the machine.
+pub(crate) fn secret() -> &'static Secret {
+    &keys().tables
+}
+
+/// What the hash of a connection's ends finds or chooses here. Each has hashes
+/// of its own.
+#[derive(Clone, Copy)]
+pub enum Table {
+    /// The connection.
+    Connections,
+    /// The one of a `SO_REUSEPORT` group that takes it.
+    Groups,
+    /// What the limiter knows of a peer.
+    Peers,
+}
+
+/// A keyed hash of a connection's addresses, for this machine alone.
+#[inline]
+pub fn flow_hash(local: SocketAddr, remote: SocketAddr, table: Table) -> u64 {
+    secret().hash(Ends::new(local, remote, table as u32).words())
+}
+
+/// What goes out to others that is made from the hash of a connection's ends.
+/// Each has hashes of its own, so that one tells nothing of another.
+#[derive(Clone, Copy)]
+pub enum Sent {
+    Sequence,
+    Timestamps,
+    /// Where the ports for connections to a peer start.
+    Ports,
+}
+
+/// A keyed hash of a connection's addresses that others may see: it tells them
+/// nothing of the hash of any other connection.
+pub fn sent_hash(local: SocketAddr, remote: SocketAddr, sent: Sent) -> u32 {
+    let ends = Ends::new(local, remote, sent as u32);
+    keys().sent.shown(ends.words()) as u32
 }
 
 /// Which of the limiter's slots a peer has.
 fn peer_hash(peer: IpAddr) -> u32 {
     let peer = SocketAddr::new(peer, 0);
-    (flow_hash(peer, peer, 9) >> 32) as u32
+    flow_hash(peer, peer, Table::Peers) as u32
 }
 
 /// The initial sequence number of RFC 6528: a 4 µs clock plus a keyed
 /// hash of the connection's addresses.
 pub fn initial_sequence(local: SocketAddr, remote: SocketAddr) -> net::tcp::Seq {
     let clock = (crate::time::now().as_nanos() / 4000) as u32;
-    net::tcp::Seq(clock.wrapping_add(flow_hash(local, remote, 1) as u32))
+    net::tcp::Seq(clock.wrapping_add(sent_hash(local, remote, Sent::Sequence)))
 }
 
 impl Net {
