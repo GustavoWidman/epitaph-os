@@ -1,7 +1,6 @@
 //! Open file descriptions.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
@@ -15,9 +14,9 @@ use landlock::Fs;
 use spin::{Mutex, Once};
 
 use crate::cpus::{self, Apart};
+use crate::hooks::Hooks;
 use crate::inode::{holder_of, same_object};
 use crate::inotify;
-use crate::line::address_of;
 use crate::path::{Path, STATX_ATTRS_KNOWN, STATX_BASIC_STATS, STATX_SIZE};
 use crate::position::Position;
 use crate::xattr::SocketXattrs;
@@ -571,9 +570,8 @@ pub struct OpenFile {
     pub(crate) offset: Position,
     /// What the kernel keeps with the description, once it needs to.
     attachment: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
-    /// What hears of the description going away, by its address: `epoll`
-    /// interests in it.
-    release_hooks: Mutex<BTreeMap<usize, Arc<dyn Watcher>>>,
+    /// What hears of the description going away: `epoll` interests in it.
+    release_hooks: Mutex<Hooks>,
     /// What gives up the locks it holds when it goes away.
     unlock: Once<fn(&OpenFile)>,
     /// What the Landlock domain of the thread that opened the file left it,
@@ -862,7 +860,7 @@ impl OpenFile {
             flags: AtomicU32::new(flags.0 & !OPEN_ONLY),
             offset: Position::default(),
             attachment: Mutex::new(None),
-            release_hooks: Mutex::new(BTreeMap::new()),
+            release_hooks: Mutex::default(),
             unlock: Once::new(),
             rights: !Fs(0),
             writes: false,
@@ -935,7 +933,7 @@ impl OpenFile {
     /// Calls `hook.released()` when the description goes away, unless
     /// `forget_release` takes the hook back first.
     pub fn on_release(&self, hook: Arc<dyn Watcher>) {
-        self.release_hooks.lock().insert(address_of(&hook), hook);
+        self.release_hooks.lock().add(hook);
     }
 
     /// Calls `unlock` when the description goes away. The first call sets
@@ -945,7 +943,8 @@ impl OpenFile {
     }
 
     pub fn forget_release(&self, hook: &Arc<dyn Watcher>) {
-        self.release_hooks.lock().remove(&address_of(hook));
+        let hook = self.release_hooks.lock().remove(hook);
+        drop(hook);
     }
 
     /// Up to `most` of the hooks after `last`, which goes on to the last of
@@ -955,14 +954,7 @@ impl OpenFile {
         last: &mut Bound<usize>,
         most: usize,
     ) -> Option<Vec<Arc<dyn Watcher>>> {
-        let hooks = self.release_hooks.lock();
-        let rest = hooks.range((*last, Bound::Unbounded)).take(most);
-        let mut next = Vec::new();
-        for (&address, hook) in rest {
-            next.push(hook.clone());
-            *last = Bound::Excluded(address);
-        }
-        (!next.is_empty()).then_some(next)
+        self.release_hooks.lock().next(last, most)
     }
 
     /// The location it was opened by; `None` for an anonymous description.
@@ -1855,9 +1847,8 @@ impl Drop for OpenFile {
     fn drop(&mut self) {
         crate::ending();
         local_count().fetch_sub(1, Ordering::Relaxed);
-        for hook in core::mem::take(&mut *self.release_hooks.lock()).into_values() {
-            hook.released();
-        }
+        let hooks = core::mem::take(&mut *self.release_hooks.lock());
+        hooks.release();
         if let Some(unlock) = self.unlock.get() {
             unlock(self);
         }

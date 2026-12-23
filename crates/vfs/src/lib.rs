@@ -28,6 +28,7 @@ mod fdtable;
 mod file;
 pub mod flags;
 mod hold;
+mod hooks;
 mod idmap;
 mod initramfs;
 mod inode;
