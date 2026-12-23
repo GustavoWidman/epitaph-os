@@ -3,6 +3,7 @@
 //! until no reader from the old generation can still reach the text.
 use crate::{
     access,
+    archive::Archive,
     arena::{Arena, CAPACITY},
     mappings::{self, page, Fetch, Images, Maps, LENT},
     process::World,
@@ -147,7 +148,9 @@ struct Cache {
     threads: crate::thread::Pool,
     features: Features,
     log: bool,
-    archive: Option<crate::archive::Archive>,
+    /// Where to look for the archive once the program's memory is readable.
+    directory: Option<Vec<u8>>,
+    archive: Option<Archive>,
     maps: Maps,
     images: Option<Images>,
     arena: Arena,
@@ -161,15 +164,12 @@ struct Cache {
 }
 
 pub fn initialize(
-    mut features: Features,
+    features: Features,
     log: bool,
     first: *mut Thread,
     images: Images,
     directory: Option<Vec<u8>>,
 ) {
-    features.relocatable = directory.is_some();
-    let archive = directory.and_then(|path| crate::archive::Archive::load(&path, features));
-    features.relocatable = archive.is_some();
     let start = system::map(CAPACITY, READ | WRITE | EXEC).unwrap();
     let mut arena = Arena::new(start);
     let gate = translate::gate(GUEST, HOST, features);
@@ -182,7 +182,8 @@ pub fn initialize(
         threads: crate::thread::Pool::new(first),
         features,
         log,
-        archive,
+        directory,
+        archive: None,
         maps: Maps::default(),
         images: Some(images),
         arena,
@@ -197,24 +198,42 @@ pub fn initial() {
     let mut guard = CACHE.lock();
     let cache = guard.as_mut().unwrap();
     if let Some(images) = cache.images.take() {
-        cache.maps.initial(images);
+        if let Some(path) = cache.directory.take() {
+            let features = Features {
+                relocatable: true,
+                ..cache.features
+            };
+            cache.archive = Archive::open(&path, features);
+            cache.features.relocatable = cache.archive.is_some();
+        }
+        let files = cache.maps.initial(images);
+        if let Some(archive) = &mut cache.archive {
+            archive.start(files.program, b"/proc/self/exe\0");
+            if let Some((range, path)) = files.interpreter {
+                archive.start(range, &path);
+            }
+        }
     }
 }
 
-impl Cache {
-    // Writers can use the same bucket chains as epoch readers. Holding
-    // CACHE excludes both unlink and reclamation for the entire borrow.
-    fn find(&self, pc: u64) -> Option<&Text> {
-        let mut node = bucket(pc).load(Ordering::Relaxed);
-        while !node.is_null() {
-            // SAFETY: self.text owns every reachable allocation under CACHE.
-            let text = unsafe { &*node };
-            if text.pc == pc {
-                return Some(text);
-            }
-            node = text.next.load(Ordering::Relaxed);
+// Writers can use the same bucket chains as epoch readers. Holding
+// CACHE excludes both unlink and reclamation for the entire borrow.
+fn find(_owner: &BTreeMap<usize, Arc<Text>>, pc: u64) -> Option<&Text> {
+    let mut node = bucket(pc).load(Ordering::Relaxed);
+    while !node.is_null() {
+        // SAFETY: the owner has every reachable allocation under CACHE.
+        let text = unsafe { &*node };
+        if text.pc == pc {
+            return Some(text);
         }
-        None
+        node = text.next.load(Ordering::Relaxed);
+    }
+    None
+}
+
+impl Cache {
+    fn find(&self, pc: u64) -> Option<&Text> {
+        find(&self.text, pc)
     }
 
     fn unlink(&self, pc: u64, address: usize) {
@@ -424,19 +443,11 @@ fn compile(pc: u64) -> Result<(), i32> {
         let mut features = cache.features;
         features.checked = checked;
         if let Some(archive) = &mut cache.archive {
-            if let Some((unit, observed, moved)) =
-                archive.lookup(&mut cache.maps, pc, base, features.private_memory, hot)
-            {
-                if observed.iter().all(|&(offset, count)| {
-                    cache
-                        .find(pc.wrapping_add(offset))
-                        .map_or(0, |text| text.unit.visits())
-                        == count
-                }) {
-                    cache.archive.as_mut().unwrap().hit(moved);
-                    cache.install(pc, unit, storage, false);
-                    return Ok(());
-                }
+            let entered = |pc| find(&cache.text, pc).is_some_and(|text| text.unit.visits() != 0);
+            let private = features.private_memory;
+            if let Some(unit) = archive.lookup(&mut cache.maps, pc, base, private, hot, entered) {
+                cache.install(pc, unit, storage, false);
+                return Ok(());
             }
             features.relocatable = cache.maps.cacheable(pc);
         }
@@ -448,7 +459,9 @@ fn compile(pc: u64) -> Result<(), i32> {
         let cache = guard.as_ref().unwrap();
         let count = cache.find(target).map_or(0, |text| text.unit.visits());
         if features.relocatable {
-            observed.borrow_mut().push((target.wrapping_sub(pc), count));
+            observed
+                .borrow_mut()
+                .push((target.wrapping_sub(pc), count != 0));
         }
         count
     };
@@ -842,7 +855,14 @@ pub fn change(op: abi::Sysno, nr: u64, args: [u64; 6]) -> epitaph::Result<u64> {
             cache.invalidate(r);
         }
     }
-    cache.maps.change(op, nr, args)
+    let result = cache.maps.change(op, nr, args)?;
+    if op == abi::Sysno::mmap && cache.maps.cacheable(result) {
+        if let Some(archive) = &mut cache.archive {
+            let range = mappings::range(result, args[1]);
+            archive.map(range, args[4], cache.threads.alone());
+        }
+    }
+    Ok(result)
 }
 
 /// The program names one line of its instruction cache. Units made from

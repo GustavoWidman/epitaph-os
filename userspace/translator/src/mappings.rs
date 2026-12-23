@@ -89,7 +89,7 @@ fn unprotected(prot: u64) -> bool {
     prot & SHARED != 0 || prot & (WRITE | EXEC) == WRITE | EXEC && LENT.load(Ordering::Relaxed) != 0
 }
 
-fn range(start: u64, len: u64) -> Range<u64> {
+pub fn range(start: u64, len: u64) -> Range<u64> {
     page(start)..page(start.saturating_add(len).saturating_add(MASK))
 }
 
@@ -102,6 +102,13 @@ pub struct Images {
     pub headers: u64,
     pub count: u64,
     pub interpreter: u64,
+}
+
+/// The files that the kernel mapped at the start.
+pub struct Files {
+    pub program: Range<u64>,
+    /// With its path, which ends in a NUL.
+    pub interpreter: Option<(Range<u64>, Vec<u8>)>,
 }
 
 #[derive(Default)]
@@ -155,8 +162,9 @@ impl Maps {
     /// Read the load permissions and those of the stack. The kernel has
     /// already laid out both files. AT_PHDR can name unmapped memory, hence
     /// the checked reads.
-    pub fn initial(&mut self, images: Images) {
+    pub fn initial(&mut self, images: Images) -> Files {
         const PT_LOAD: u32 = 1;
+        const PT_INTERP: u32 = 3;
         const PT_PHDR: u32 = 6;
         const ELF: u32 = u32::from_le_bytes(*b"\x7fELF");
         self.stack(&images);
@@ -181,22 +189,35 @@ impl Maps {
                         .then(|| file.wrapping_sub(first[2]))
                 })
                 .unwrap_or(0);
+            let path = headers().find(|h| h[0] as u32 == PT_INTERP).map(|h| {
+                let mut path = vec![0; h[4].min(SIZE) as usize];
+                access::read(bias.wrapping_add(h[2]), &mut path);
+                path
+            });
+            let (mut first, mut last) = (u64::MAX, 0);
             for h in headers().filter(|h| h[0] as u32 == PT_LOAD) {
                 let flags = h[0] >> 32;
                 let prot = (flags & 1) << 2 | (flags & 2) | (flags & 4) >> 2;
                 let start = bias.wrapping_add(h[2]);
                 self.set(range(start, h[5]), prot);
                 if h[4] != 0 && prot & WRITE == 0 {
-                    self.set(range(start, h[4].min(h[5])), prot | FILE);
+                    let part = range(start, h[4].min(h[5]));
+                    (first, last) = (first.min(part.start), last.max(part.end));
+                    self.set(part, prot | FILE);
                 }
             }
+            (first..last, path)
         };
-        image(images.headers, images.count, None);
+        let (program, path) = image(images.headers, images.count, None);
         let base = images.interpreter;
-        if base != 0 {
-            if let Some(header) = access::value::<[u64; 8]>(base) {
-                image(base.wrapping_add(header[4]), header[7] & 0xffff, Some(base));
-            }
+        let header = access::value::<[u64; 8]>(base).filter(|_| base != 0);
+        let interpreter = header.map(|header| {
+            let table = base.wrapping_add(header[4]);
+            image(table, header[7] & 0xffff, Some(base)).0
+        });
+        Files {
+            program,
+            interpreter: interpreter.zip(path.filter(|path| path.last() == Some(&0))),
         }
     }
 

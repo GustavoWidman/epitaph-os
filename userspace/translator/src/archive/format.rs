@@ -1,10 +1,15 @@
 //! Reject an incompatible image before decoding any native instructions.
 extern crate alloc;
 use alloc::vec::Vec;
-use translate::{Arch, Features, Unit};
+use translate::{Arch, Features};
 
-const FORMAT: u32 = 5;
+const FORMAT: u32 = 6;
 pub const MAX_OBSERVATIONS: usize = 256;
+
+/// The successors that a promoted unit was offered, as offsets from its
+/// start, and whether the program had entered each by then. Only those are
+/// part of the unit, so it is the one to run wherever the same are entered.
+pub type Observations = Vec<(u64, bool)>;
 
 pub const AT_UID: u64 = 11;
 pub const AT_EUID: u64 = 12;
@@ -54,32 +59,31 @@ pub fn header(build: [u8; 20], guest: Arch, host: Arch, abi: u8, features: Featu
     out
 }
 
-pub fn encode_observations(counts: &[(u64, u64)], out: &mut Vec<u8>) {
-    let len = counts.len().min(MAX_OBSERVATIONS);
+pub fn encode_observations(observed: &[(u64, bool)], out: &mut Vec<u8>) {
+    let len = observed.len().min(MAX_OBSERVATIONS);
     out.extend_from_slice(&(len as u32).to_le_bytes());
-    for &(offset, visits) in &counts[..len] {
+    for &(offset, entered) in &observed[..len] {
         out.extend_from_slice(&offset.to_le_bytes());
-        out.extend_from_slice(&visits.to_le_bytes());
+        out.push(entered.into());
     }
 }
 
-pub fn decode_observations(bytes: &[u8]) -> Option<(Vec<(u64, u64)>, usize)> {
+pub fn decode_observations(bytes: &[u8]) -> Option<(Observations, usize)> {
     let count = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
     if count > MAX_OBSERVATIONS {
         return None;
     }
-    let total = 4usize.checked_add(count.checked_mul(16)?)?;
-    let body = bytes.get(4..total)?;
+    let total = 4 + count * 9;
     let mut out = Vec::with_capacity(count);
-    for chunk in body.as_chunks::<16>().0 {
+    for chunk in bytes.get(4..total)?.as_chunks::<9>().0 {
         let offset = u64::from_le_bytes(chunk[..8].try_into().ok()?);
-        let visits = u64::from_le_bytes(chunk[8..16].try_into().ok()?);
-        out.push((offset, visits));
+        out.push((offset, chunk[8] != 0));
     }
     Some((out, total))
 }
 
-fn checksum(bytes: &[u8]) -> u64 {
+/// Detects damage. It is no defence against whoever can write the file.
+pub fn checksum(bytes: &[u8]) -> u64 {
     const P1: u64 = 0x9e37_79b1_85eb_ca87;
     const P2: u64 = 0xc2b2_ae3d_27d4_eb4f;
     const P3: u64 = 0x1656_67b1_9e37_79f9;
@@ -150,84 +154,6 @@ pub fn verify(mut bytes: Vec<u8>, expected: &[u8]) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn word(bytes: &[u8], offset: usize) -> Option<u32> {
-    let end = offset.checked_add(4)?;
-    Some(u32::from_le_bytes(bytes.get(offset..end)?.try_into().ok()?))
-}
-
-/// Walk a bucket chain starting at `head`, skipping any corrupt record so a
-/// valid entry later in the chain can still be returned by `accept`.
-#[allow(clippy::too_many_arguments)]
-pub fn lookup_bucket<T>(
-    bytes: &[u8],
-    chain: &[(u32, u32)],
-    head: u32,
-    tag: u32,
-    shared_prefix: &[u8],
-    hot: bool,
-    limit: usize,
-    mut accept: impl FnMut(Unit, Vec<(u64, u64)>) -> Option<T>,
-) -> Option<T> {
-    let mut index = head;
-    while index != 0 {
-        let Some(&(at, next)) = chain.get(index as usize - 1) else {
-            break;
-        };
-        index = next;
-        let at = at as usize;
-        let Some(record_tag) = word(bytes, at + 4) else {
-            continue;
-        };
-        if record_tag != tag {
-            continue;
-        }
-        let Some(len) = word(bytes, at) else {
-            continue;
-        };
-        let Some(end) = at.checked_add(len as usize) else {
-            continue;
-        };
-        let Some(kind) = bytes.get(at + 8).copied() else {
-            continue;
-        };
-        let prefix = match kind {
-            0 => &[][..],
-            1 => shared_prefix,
-            _ => continue,
-        };
-        let Some(mut payload) = bytes.get(at + 9..end) else {
-            continue;
-        };
-        let mut observed = Vec::new();
-        if hot {
-            let Some((counts, size)) = decode_observations(payload) else {
-                continue;
-            };
-            observed = counts;
-            payload = &payload[size..];
-        }
-        let Some((mut unit, n)) = Unit::decode(payload, limit) else {
-            continue;
-        };
-        if !unit.text.code.is_empty() || n == payload.len() {
-            continue;
-        }
-        let Some(total) = prefix.len().checked_add(payload.len() - n) else {
-            continue;
-        };
-        if total > limit {
-            continue;
-        }
-        unit.text.code.reserve_exact(total);
-        unit.text.code.extend_from_slice(prefix);
-        unit.text.code.extend_from_slice(&payload[n..]);
-        if let Some(found) = accept(unit, observed) {
-            return Some(found);
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,12 +205,13 @@ mod tests {
             ),
         ] {
             assert!(verify(bytes.clone(), &foreign).is_none());
+            assert_ne!(checksum(&foreign), checksum(&expected), "one name");
         }
     }
 
     #[test]
     fn observations_round_trip_and_reject_oversized() {
-        let sample = alloc::vec![(0, 1), (u64::MAX, 32), (4096, 17)];
+        let sample = alloc::vec![(0, true), (u64::MAX, false), (4096, true)];
         let mut encoded = Vec::new();
         encode_observations(&sample, &mut encoded);
         let (decoded, consumed) = decode_observations(&encoded).unwrap();
@@ -373,70 +300,6 @@ mod tests {
                 .enumerate()
                 .filter_map(|(i, pair)| (i != drop_idx).then_some(pair));
             assert!(!trusted_auxv(partial, [(AT_SECURE, 0)]), "drop {drop_idx}");
-        }
-    }
-
-    #[test]
-    fn lookup_skips_corrupt_records_in_bucket() {
-        let code_in = [0xc3u8];
-        let mut unit = translate::tiered_unit(
-            X86,
-            Arm,
-            Features {
-                relocatable: true,
-                ..Default::default()
-            },
-            0x4000,
-            0x10000,
-            translate::Tier::Cold,
-            |a| code_in.get(a.wrapping_sub(0x4000) as usize..),
-        )
-        .unwrap();
-        let raw_code = core::mem::take(&mut unit.text.code);
-        let tag = 0x1234_5678u32;
-
-        let push = |buf: &mut Vec<u8>, chain: &mut Vec<(u32, u32)>, kind: u8, payload: &[u8]| {
-            let at = buf.len();
-            let len = (9 + payload.len()) as u32;
-            buf.extend_from_slice(&len.to_le_bytes());
-            buf.extend_from_slice(&tag.to_le_bytes());
-            buf.push(kind);
-            buf.extend_from_slice(payload);
-            let prev = chain.len() as u32;
-            chain.push((at as u32, prev));
-        };
-
-        for hot in [false, true] {
-            let mut buf = Vec::new();
-            let mut chain = Vec::new();
-            let mut valid = Vec::new();
-            if hot {
-                encode_observations(&[(0, 5)], &mut valid);
-            }
-            unit.encode(&mut valid);
-            valid.extend_from_slice(&raw_code);
-            // Valid record goes first, so corrupt records pushed after it are visited first.
-            push(&mut buf, &mut chain, 0, &valid);
-            // Bad prefix kind.
-            push(&mut buf, &mut chain, 99, &valid);
-            // Corrupt unit (or observations) bytes.
-            push(&mut buf, &mut chain, 0, &[0xff, 0xff, 0xff]);
-            // Oversized observations count when hot.
-            if hot {
-                push(
-                    &mut buf,
-                    &mut chain,
-                    0,
-                    &(MAX_OBSERVATIONS as u32 + 1).to_le_bytes(),
-                );
-            }
-            let head = chain.len() as u32;
-            let found = lookup_bucket(&buf, &chain, head, tag, &[], hot, 1 << 20, |u, obs| {
-                Some((u, obs))
-            });
-            let (got, obs) = found.expect("valid record after corrupt entries must be found");
-            assert_eq!(got.text.code, raw_code);
-            assert_eq!(obs, if hot { alloc::vec![(0, 5)] } else { Vec::new() });
         }
     }
 }

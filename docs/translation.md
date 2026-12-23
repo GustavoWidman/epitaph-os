@@ -308,8 +308,33 @@ with `mkdir -m 700 "$HOME/translations"` and run
 `EPITAPH_TRANSLATOR_CACHE=` entry in the environment is read, matching
 `getenv`, even if it is empty or longer than 4,000 bytes. Unset the variable or
 set it to an empty value to disable both reads and writes. To clear the cache,
-stop writers and remove `units-arm`, `units-x86` and any `units-*.tmp.*` files
-from that directory.
+stop writers and remove the files `units-arm.*` and `units-x86.*` from that
+directory.
+
+Each file that programs run code from has a file of translations: the
+executable, its loader and every library. All programs with the same libc so
+share what was translated of it, and a start reads only the files of what it
+maps. The name is `units-arm.` or `units-x86.` for the machine and two numbers
+of 16 hexadecimal digits, with a dot between them. The first is a checksum of
+what made the translations: the build ID of the translator, the format, both
+architectures and ABIs, and the features of the CPU that it uses. Two builds, or
+two machines with different CPUs, that share a directory so keep their files
+beside each other. The second is a checksum of what `stat` tells of the file
+(inode, size, and the times of the last modification and change to the
+nanosecond) and of its first page, where the headers are and usually the build
+ID. A file that is replaced, or written to in place, gets a new name, and so do
+two files that have the same path in two containers. The device number is left
+out because an overlay gets another one with each mount. The executable is what
+`/proc/self/exe` leads to, for a script its interpreter. Without `/proc` its
+translations are not saved.
+
+The translations of the executable and its loader are read before the program
+starts, those of a library when the program maps it to run code from it. That
+happens only while the process has one thread, as another could close the
+descriptor. What a program with threads opens with `dlopen` is translated anew
+in each run. Neither is anything read when no descriptor is free. A file that
+is mapped without the right to execute and gets it from `mprotect` later has no
+file of translations either.
 
 Because cached files supply native machine code, the directory must be dedicated
 to one user and never writable by a sandboxed or less-trusted process that
@@ -323,23 +348,24 @@ not authenticate the writer. The runtime enforces the following trust policy:
   rejecting a symlink in any path component. It must be a directory owned by the
   effective UID with no group or other write bits (`mode & 0o022 == 0`);
   otherwise the cache stays off.
-- No descriptor is kept while the guest runs. Another thread could close it, or
-  get its number for a file of its own that the translations would then go into.
-  At the end of a process with other threads the flush takes a descriptor table
-  of its own first, with `unshare(CLONE_FILES)`. Before an `execve`, which can
-  fail and leave the program running, a process with other threads saves
-  nothing, and neither does the child of a `vfork`, whose parent has the same
-  translations. After loading the snapshot, the runtime records `st_dev` and
-  `st_ino` and closes both descriptors. At flush time, it reopens the directory
-  with the same `openat2` and `fstat` checks and publishes only if `st_dev` and
-  `st_ino` still match.
+- No descriptor is kept while the guest runs. Files are read before it starts
+  and within its `mmap`, and closed before that returns or a handler runs.
+  Another thread could close a descriptor, or get its number for a file of its
+  own that the translations would then go into. At the end of a process with
+  other threads the flush takes a descriptor table of its own first, with
+  `unshare(CLONE_FILES)`. Before an `execve`, which can fail and leave the
+  program running, a process with other threads saves nothing, and neither does
+  the child of a `vfork`, whose parent has the same translations. The runtime
+  records `st_dev` and `st_ino` of the directory at the start. Each time that it
+  opens the directory again it does so with the same `openat2` and `fstat`
+  checks, and goes on only if `st_dev` and `st_ino` still match.
 - Every snapshot `openat`, `newfstatat`, `renameat` and `unlinkat` runs strictly
   relative to the opened directory descriptor.
 - After opening the snapshot, `fstat` must report a regular file owned by the
   effective UID with `mode & 0o022 == 0` and `nlink == 1`, and the read length
   comes from `fstat`. Otherwise the snapshot is ignored.
-- At publication, the write is skipped if the effective UID differs from the one
-  observed when the directory was opened.
+- Nothing is read or written if the effective UID differs from the one at the
+  start.
 - Files are neither read nor written for the rest of a process that changes who
   it is, what it may do or where its paths lead: after a successful call that
   sets a user, group, `fsuid` or `fsgid`, after `seccomp`,
@@ -348,13 +374,14 @@ not authenticate the writer. The runtime enforces the following trust policy:
   shares descriptors or the root without the memory. The kernel would refuse
   the runtime's own calls in a process with a filter, with `EPERM`.
 
-The [archive](../userspace/translator/src/archive.rs) reads a bounded
-snapshot before guest entry, closes both descriptors and indexes the
-records in memory. Its header identifies the linker build ID, format,
-guest ABI, both architectures and all emitter features. The lookup
-includes the memory ordering mode and promotion tier. A page offset and
-first byte narrow the search across all programs and libraries. No file
-name, inode or timestamp can authorize a hit.
+The [archive](../userspace/translator/src/archive.rs) indexes the records of
+each file in memory. The header identifies the linker build ID, format, guest
+ABI, both architectures, all emitter features and the mapped file. The lookup
+includes the memory ordering mode and promotion tier. A page offset and first
+byte narrow the search within the file that the address belongs to. No file
+name, inode or timestamp can authorize a hit. They only say which file is worth
+reading. A unit is saved only if all its instructions come from one file, and
+without links to other units.
 
 The decoder retains the exact bytes consumed at every node. Before
 publication the runtime checks that each rebased span still belongs to
@@ -371,31 +398,45 @@ applies a page-aligned slide to guest fields, recovery PCs, links and
 continuations. It binds each token to the new exit table and each cold
 entry to a fresh countdown. The ordinary installer publishes the text
 and resolves links. Each process collects its own visits and promotes
-at the same threshold. A promoted graph also carries the successor
-counts used to select its nodes. A different profile triggers compilation.
+at the same threshold. A promoted graph takes in the successors that the
+program has entered by then, and its record says of each whether it had. The
+graph serves another process that has entered the same ones, however often. Any
+other graph would run the program just as well, only with more exits.
 
 New templates enter the memory buffer before link patching. Units whose direct
 branch targets fall outside the guest user address range or wrap around are not
 cached because their back-edge poll placement depends on the load address.
 `exit_group`, the `exit` of the last live thread, `execve` and `execveat` flush
-dirty snapshots (individual non-final thread exits do not). Before publishing,
-the writer scans the directory and removes up to 64 regular files per flush
-matching `units-arm.tmp.<16-hex-pid>.<16-hex-nonce>` or
-`units-x86.tmp.<16-hex-pid>.<16-hex-nonce>` (lowercase hexadecimal, 47 bytes
-total) that are owned by the effective UID and whose `mtime` is more than an
-hour old (`newfstatat` with `AT_SYMLINK_NOFOLLOW`, so directories and symlinks
-are left alone). Publication writes to an exclusively created temporary file
-with the same pattern, calls `fsync`, and renames the complete file into place
-relative to the reopened directory descriptor so a killed writer cannot block
-later writes. Concurrent
-readers get one complete version. Concurrent writers can lose additions when the
-last rename wins. A signal can discard unflushed work. Each host has a limit of
-8 MiB per snapshot and evicts the oldest complete records in batches. A
+what is new (individual non-final thread exits do not). The new translations
+of a file have to be at least 1/32 of it, as writing it costs its whole size. A
+few units that differ from run to run so leave it alone. One process writes at
+most 32 files and 64 MiB, those with the most new translations first. The rest
+waits for another run.
+
+The writer puts the complete file under a temporary name,
+`units-arm.tmp.<16-hex-pid>.<16-hex-nonce>`, and renames it. It adds to what the
+file has just before. Of two processes that do so at the same time the last one
+wins, and a later run makes again what only the other had. A reader gets one
+complete version. A write that fails, for lack of space or because of
+`RLIMIT_FSIZE`, leaves the file that was there. Nothing waits for the disk: the
+checksum rejects what a power failure may leave.
+
+A file holds up to 128 MiB. Beyond that the units go first that the last run
+did not use. A program that uses more than that keeps the units that it
+has, so that the next run finds them. The files of a directory hold up to 512
+MiB together, with those that other writers have not finished. Before a writer
+adds to them it removes those that nobody has used for 30 days, such as those of
+a library or a translator that an update replaced, and then those used longest
+ago until there is room. That takes the names, sizes and modification times
+alone, and only a run that writes looks at them. A run that finds its file older
+than an hour sets the modification time to the present. The writer also removes
+temporary files that are more than an hour old. It touches only regular files of
+the effective UID with exactly these names. A signal can discard unsaved work. A
 hand-written bounded binary format validates every length, discriminant,
 register index, sorted table, fixup offset/range and link offset before use
 (skipping any corrupt record in a bucket rather than aborting lookup), and a
-4-lane 64-bit word-at-a-time checksum (format 5, measured at 0.039 ms/MiB on
-AArch64) covers the header and all records. A failed read, a different build or
+4-lane 64-bit word-at-a-time checksum (measured at 0.039 ms/MiB on AArch64)
+covers the header and all records. A failed read, a different build or
 a checksum mismatch starts an empty cache.
 `EPITAPH_TRANSLATE_LOG=1` reports generated, restored and relocated
 unit counts at flush time. In the four-CPU cache test, x86 `true` on Arm
@@ -535,18 +576,25 @@ The translator test harness repeats commands with caching disabled,
 with an empty directory and with the preceding run's cache. The foreign
 glibc programs take long on emulated CPUs, so the last two are a test of
 their own there, `user::translator_dynamic_cached`.
-`user::translator_cache` checks unit counts across exec, cross-program reuse
-and fork and exec chains. `user::translator_cache_integrity` covers concurrent
+`user::translator_cache` checks unit counts across fork and exec chains.
+`user::translator_cache_files` replaces programs, shares a directory between two
+roots, ends processes at the same time, and fills the file system and the
+directory. `user::translator_cache_integrity` covers concurrent
 writers, corrupted files, rewrites with restored timestamps, replacement by
 rename and truncation; it maps a text fixture at two different addresses and
 checks the fault PC, saved registers and resumption across a page boundary.
+A program that changes an instruction of a library before the first call must
+run the changed one, and so must one whose debugger does. One that has no free
+descriptor, or a second thread, when it maps a library must translate it anew.
 Writable and anonymous copies of the same instructions must still miss after
 becoming executable. `user::translator_cache_trust` covers the trust policy,
-stale temporary-file reaping and exit/flush lifecycle.
-Run `cargo test -p translate` to compare relocated units with fresh output from
-both emitters, including the seeded randomized differential test across all four
-guest/host pairs and every tier. The vectors example also checks every
-single-bit flip and truncation of a sample archive.
+stale temporary-file reaping and exit/flush lifecycle. It also checks that
+nothing is saved after each of the calls that change where the runtime's own
+files lead, and that a process that shares its descriptors with another leaves
+that one's alone. Run `cargo test -p translate` to compare relocated units with
+fresh output from both emitters, including the seeded randomized differential
+test across all four guest/host pairs and every tier. The vectors example also
+checks every single-bit flip and truncation of a sample archive.
 
 The [inventory test](../crates/translate/src/tests/inventory.rs) enumerates
 legacy long-mode opcodes in the independent decoder's MMX, FXSR,

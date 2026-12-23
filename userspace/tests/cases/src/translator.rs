@@ -1,11 +1,13 @@
 //! Each test installs the translator for the lifetime of its commands.
+use crate::raw::{self, Sys};
 use std::{
     fs::{self, File},
     os::{
         fd::AsRawFd,
         unix::fs::{DirBuilderExt, PermissionsExt},
     },
-    process::Command,
+    path::PathBuf,
+    process::{Command, Output},
 };
 
 pub const NATIVE: &str = std::env::consts::ARCH;
@@ -28,6 +30,48 @@ pub fn make_cache_dir(path: &str, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
+/// The files with translations for this machine in a directory. Their names
+/// say which translator made them on which CPU, and of what.
+pub fn snapshots(dir: &str) -> Vec<PathBuf> {
+    let number = |text: &str| text.len() == 16 && text.bytes().all(|b| b.is_ascii_hexdigit());
+    let named = |name: &str| {
+        let (version, file) = name
+            .strip_prefix(STEM)?
+            .strip_prefix('.')?
+            .split_once('.')?;
+        (number(version) && number(file)).then_some(())
+    };
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| named(path.file_name().unwrap().to_str().unwrap()).is_some())
+        .collect()
+}
+
+/// The file that a program puts its translations into, wherever that is.
+pub fn snapshot_name(path: &str, args: &[&str]) -> String {
+    const DIR: &str = "/tmp/translations-name";
+    make_cache_dir(DIR, 0o700);
+    cache_counts(DIR, path, args);
+    let [file]: [PathBuf; 1] = snapshots(DIR).try_into().unwrap();
+    fs::remove_dir_all(DIR).unwrap();
+    file.file_name().unwrap().to_str().unwrap().into()
+}
+
+/// Sets when a file, and not what it links to, was modified.
+pub fn set_modified(path: &str, seconds: i64) {
+    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+    let path = raw::text(path);
+    let times = [seconds, 0, seconds, 0];
+    let args = [
+        raw::CWD,
+        raw::at(&path),
+        times.as_ptr() as u64,
+        AT_SYMLINK_NOFOLLOW,
+    ];
+    raw::call(Sys::utimensat, args).unwrap();
+}
+
 pub fn cache_counts(dir: &str, path: &str, args: &[&str]) -> (usize, usize, usize) {
     let output = Command::new(path)
         .args(args)
@@ -35,11 +79,16 @@ pub fn cache_counts(dir: &str, path: &str, args: &[&str]) -> (usize, usize, usiz
         .env(LOG, "1")
         .output()
         .unwrap();
+    logged_counts(&output, &format!("{path} {args:?}"))
+}
+
+/// The units that a program made, found and moved, as its log tells.
+pub fn logged_counts(output: &Output, what: &str) -> (usize, usize, usize) {
     let log = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{path} {} {log}", output.status);
+    assert!(output.status.success(), "{what} {} {log}", output.status);
     let field = |name: &str| {
         log.rsplit_once(name)
-            .unwrap_or_else(|| panic!("{path} {log}"))
+            .unwrap_or_else(|| panic!("{what} {log}"))
             .1
             .split_whitespace()
             .next()
@@ -47,7 +96,7 @@ pub fn cache_counts(dir: &str, path: &str, args: &[&str]) -> (usize, usize, usiz
             .parse::<usize>()
             .unwrap()
     };
-    assert!(log.contains("dirty=false"), "{path} {args:?} {log:?}");
+    assert!(log.contains("dirty=false"), "{what} {log:?}");
     (field("generated="), field("restored="), field("relocated="))
 }
 
@@ -104,12 +153,19 @@ fn loader(path: &str) -> String {
     String::from_utf8(name.to_vec()).unwrap()
 }
 
+pub const TRANSLATOR: &str = "/bin/translator";
+
+/// Has the kernel start foreign programs with the translator at `path`.
+pub fn install(path: &str) {
+    let translator = File::open(path).unwrap();
+    epitaph::translation::install(Some(translator.as_raw_fd())).unwrap();
+}
+
 pub fn installed_once(test: impl FnOnce()) {
     if !crate::turns::is_epitaph() {
         crate::skip("requires Epitaph translation");
     }
-    let translator = File::open("/bin/translator").unwrap();
-    epitaph::translation::install(Some(translator.as_raw_fd())).unwrap();
+    install(TRANSLATOR);
     test();
     epitaph::translation::install(None).unwrap();
 }

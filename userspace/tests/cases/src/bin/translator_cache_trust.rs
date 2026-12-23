@@ -2,7 +2,10 @@
 use cases::{
     raw::{self, Sys},
     trace,
-    translator::{cache_counts, installed_once, make_cache_dir, CACHE, FOREIGN, LOG, STEM},
+    translator::{
+        cache_counts, installed_once, make_cache_dir, set_modified, snapshot_name, snapshots,
+        CACHE, FOREIGN, LOG, STEM,
+    },
 };
 use std::{
     fs,
@@ -28,7 +31,10 @@ fn counts(path: &str, args: &[&str]) -> (usize, usize, usize) {
 
 fn trust_and_lifecycle() {
     let small = format!("/bin/c-{FOREIGN}");
-    let snapshot = format!("{DIR}/{STEM}");
+    let threads = format!("/bin/threads-{FOREIGN}");
+    let named = |name| format!("{DIR}/{name}");
+    let snapshot = named(snapshot_name(&small, &[SMALL_ARG]));
+    let threaded_snapshot = named(snapshot_name(&threads, &["f"]));
     let assert_cache_off = |mut cmd: Command, label: &str| {
         let output = cmd.output().unwrap();
         let log = String::from_utf8_lossy(&output.stderr);
@@ -171,16 +177,6 @@ fn trust_and_lifecycle() {
     for slot in ["tmp0", "tmp1", "tmp2", "tmp3", "tmp.0.0"] {
         fs::write(format!("{DIR}/{STEM}.{slot}"), b"planted").unwrap();
     }
-    let set_old_mtime = |path: &str, secs: i64| {
-        let p = raw::text(path);
-        let times = [secs, 0, secs, 0];
-        // AT_SYMLINK_NOFOLLOW (0x100) sets mtime on symlinks without following them.
-        raw::call(
-            Sys::utimensat,
-            [raw::CWD, raw::at(&p), times.as_ptr() as u64, 0x100],
-        )
-        .unwrap();
-    };
     let old_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -190,7 +186,7 @@ fn trust_and_lifecycle() {
     let fresh_tmp = format!("{DIR}/{STEM}.tmp.0000000000000002.0000000000000002");
     fs::write(&old_tmp, b"stale").unwrap();
     fs::write(&fresh_tmp, b"fresh").unwrap();
-    set_old_mtime(&old_tmp, old_secs);
+    set_modified(&old_tmp, old_secs);
     let wrong_stem = format!("{DIR}/units-other.tmp.0000000000000003.0000000000000003");
     let wrong_width = format!("{DIR}/{STEM}.tmp.000000000000004.0000000000000004");
     let non_hex = format!("{DIR}/{STEM}.tmp.000000000000000g.0000000000000005");
@@ -198,12 +194,12 @@ fn trust_and_lifecycle() {
     let matching_sym = format!("{DIR}/{STEM}.tmp.0000000000000007.0000000000000007");
     for f in [&wrong_stem, &wrong_width, &non_hex] {
         fs::write(f, b"keep").unwrap();
-        set_old_mtime(f, old_secs);
+        set_modified(f, old_secs);
     }
     fs::create_dir(&matching_dir).unwrap();
-    set_old_mtime(&matching_dir, old_secs);
+    set_modified(&matching_dir, old_secs);
     symlink(&fresh_tmp, &matching_sym).unwrap();
-    set_old_mtime(&matching_sym, old_secs);
+    set_modified(&matching_sym, old_secs);
     assert_eq!(counts(&small, &[SMALL_ARG]).1, 0);
     assert!(Path::new(&snapshot).exists());
     assert!(
@@ -228,7 +224,6 @@ fn trust_and_lifecycle() {
     // Relative EPITAPH_TRANSLATOR_CACHE works normally, and is disabled when
     // getcwd is outside the chroot root (does not start with '/').
     let rel_dir = "/tmp/rel-cache";
-    let rel_snap = format!("{rel_dir}/{STEM}");
     make_cache_dir(rel_dir, 0o700);
     let run_rel = || {
         let output = Command::new(&small)
@@ -251,12 +246,11 @@ fn trust_and_lifecycle() {
             .unwrap()
     };
     assert_eq!(run_rel(), 0);
-    assert!(Path::new(&rel_snap).exists());
+    assert_eq!(snapshots(rel_dir).len(), 1);
     assert!(run_rel() > cold_small.0 * 9 / 10);
 
     let jail = "/tmp/jail";
     let jail_cache = "/tmp/jail/rel-cache";
-    let jail_snap = format!("{jail_cache}/{STEM}");
     make_cache_dir(jail, 0o700);
     make_cache_dir(jail_cache, 0o700);
     make_cache_dir(rel_dir, 0o700);
@@ -292,14 +286,13 @@ fn trust_and_lifecycle() {
             });
         }
         assert_cache_off(cmd, "chroot outside root");
-        assert!(!Path::new(&jail_snap).exists());
-        assert!(!Path::new(&rel_snap).exists());
+        assert_eq!(fs::read_dir(jail_cache).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(rel_dir).unwrap().count(), 0);
     }
     fs::remove_dir_all(jail).unwrap();
     fs::remove_dir_all(rel_dir).unwrap();
 
     // No directory descriptor stays open across guest execution.
-    let threads = format!("/bin/threads-{FOREIGN}");
     make_cache_dir(DIR, 0o700);
     counts(&threads, &["f"]);
 
@@ -320,8 +313,8 @@ fn trust_and_lifecycle() {
         replaced.status
     );
     assert!(log.contains("dirty=true"), "replace dir: {log:?}");
-    assert!(!Path::new(&snapshot).exists());
-    assert!(!Path::new(&format!("{backup}/{STEM}")).exists());
+    assert_eq!(fs::read_dir(DIR).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(backup).unwrap().count(), 0);
     fs::remove_dir_all(backup).unwrap();
 
     // Changing effective uid before exit skips publication even when fsuid stays 0.
@@ -342,7 +335,7 @@ fn trust_and_lifecycle() {
         log.contains("dirty=true"),
         "expected skipped publish, got {log:?}"
     );
-    assert!(!Path::new(&snapshot).exists());
+    assert_eq!(fs::read_dir(DIR).unwrap().count(), 0);
 
     departures(&threads);
     shared_descriptors(&threads);
@@ -350,8 +343,8 @@ fn trust_and_lifecycle() {
     // Thread exits do not publish; exit_group and last-thread plain exit each
     // publish exactly once.
     for (label, args) in [
-        ("exit_group", vec![snapshot.as_str()]),
-        ("last_thread_exit", vec!["e", snapshot.as_str()]),
+        ("exit_group", vec![threaded_snapshot.as_str()]),
+        ("last_thread_exit", vec!["e", threaded_snapshot.as_str()]),
     ] {
         make_cache_dir(DIR, 0o700);
         let threaded = Command::new(&threads)
@@ -371,7 +364,10 @@ fn trust_and_lifecycle() {
             .filter(|line| line.starts_with("translator: generated="))
             .count();
         assert_eq!(flushes, 1, "{label}: got {log:?}");
-        assert!(Path::new(&snapshot).exists(), "{label}: missing snapshot");
+        assert!(
+            Path::new(&threaded_snapshot).exists(),
+            "{label}: missing snapshot"
+        );
         assert!(log.contains("dirty=false"), "{label}: {log:?}");
     }
 
@@ -385,7 +381,7 @@ fn trust_and_lifecycle() {
     let prog = raw::text(&threads);
     let arg0 = raw::text("threads");
     let arg1 = raw::text("c");
-    let arg2 = raw::text(&snapshot);
+    let arg2 = raw::text(&threaded_snapshot);
     let env0 = raw::text(&format!("{CACHE}={DIR}"));
     let env1 = raw::text(&format!("{LOG}=1"));
     let pid = trace::traced(
@@ -457,7 +453,7 @@ fn trust_and_lifecycle() {
     assert_eq!(flushes, 1, "cancel_exit: got {log:?}");
     assert!(log.contains("dirty=false"), "cancel_exit: {log:?}");
     assert!(
-        Path::new(&snapshot).exists(),
+        Path::new(&threaded_snapshot).exists(),
         "cancel_exit: missing snapshot"
     );
 }
@@ -494,6 +490,7 @@ fn shared_descriptors(threads: &str) {
         let status = command.status().unwrap();
         assert!(status.success(), "round {round}: {status}");
         assert_eq!(fs::metadata(VICTIM).unwrap().len(), 0, "round {round}");
+        assert_eq!(snapshots(DIR).len(), 1, "round {round}");
         assert_eq!(fs::read_dir(DIR).unwrap().count(), 1, "round {round}");
     }
     fs::remove_file(VICTIM).unwrap();

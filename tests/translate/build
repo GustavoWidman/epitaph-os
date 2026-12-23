@@ -24,7 +24,9 @@ for arch in aarch64 x86_64; do
     "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c stack.c -o "$out/stack-$arch.o"
     cp "$out/stack-$arch.o" "$out/trampoline-$arch.o"
     "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c misaligned.c -o "$out/misaligned-$arch.o"
-    names="c rust atomic float simd files sandboxed clock signals threads code alias stack trampoline library misaligned"
+    "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c parts.c -o "$out/parts-$arch.o"
+    "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c mapped.c -o "$out/mapped-$arch.o"
+    names="c rust atomic float simd files sandboxed clock signals threads code alias stack trampoline library misaligned parts mapped"
     set --
     if [ "$arch" = aarch64 ]; then
         "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -march=armv8-a+lse -c atomic.c -o "$out/lse-$arch.o"

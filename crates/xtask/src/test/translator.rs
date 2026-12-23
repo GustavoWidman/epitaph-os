@@ -42,6 +42,8 @@ pub(super) fn programs(target: Target, files: &mut Vec<TestFile>) -> Result<(), 
             "illegal",
             "library",
             "misaligned",
+            "parts",
+            "mapped",
         ] {
             let file = format!("{name}-{arch}");
             files.push(TestFile::Tool(file.clone(), guests.join(file)));
