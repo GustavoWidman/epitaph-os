@@ -201,6 +201,8 @@ pub struct Next {
     entry: Entry,
     /// The page that leads to the programs that go on under it, if any do.
     handover: Option<Memory>,
+    /// How many pages of memory it finds that it is not in itself.
+    usable: u64,
     /// What it consists of.
     _image: Memory,
     _initramfs: Option<Memory>,
@@ -285,6 +287,8 @@ impl Next {
             Errno::ENOMEM
         })?;
         check_layout(&map, keeps_programs)?;
+        let usable = map::usable(map::in_reach(map.iter().copied()));
+        let usable = usable.map(|frames| frames.len() as u64).sum();
 
         // SAFETY: none of these types has padding.
         let boot_info = unsafe {
@@ -326,6 +330,7 @@ impl Next {
         Ok(Self {
             entry,
             handover,
+            usable,
             _image: image,
             _initramfs: initramfs,
             data,
@@ -342,7 +347,7 @@ impl Next {
         let Some(page) = &mut self.handover else {
             return Ok(None);
         };
-        Programs::leave(find()?, page).map(Some)
+        Programs::leave(find()?, page, self.usable).map(Some)
     }
 
     /// Starts it.

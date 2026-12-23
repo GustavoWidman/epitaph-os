@@ -133,7 +133,7 @@ pub fn has_all_of_a_process() -> TestResult {
         let first = holding().map_err(|_| "the process cannot be kept")?;
         has_what_changed(first.record(), before)?;
         // That checks whether the parts of the record fit together, too.
-        let programs = Programs::leave(first, &mut page()?);
+        let programs = Programs::leave(first, &mut page()?, u64::MAX);
         drop(programs.map_err(|_| "leaving the process failed")?);
         leaves_alone(&program, holding)
     });
