@@ -15,8 +15,11 @@ const SCTLR_STACK_ALIGNMENT: u64 = 1 << 3 | 1 << 4;
 /// the CPU, `TSCXT` keeps `SCXTNUM_EL0` from EL0, and `LSMAOE` and `nTLSMD`
 /// leave AArch32 as it was. `SED` is of AArch32 too, which no program uses.
 const SCTLR_ONES: u64 = 1 << 8 | 1 << 11 | 1 << 20 | 1 << 22 | 1 << 28 | 1 << 29;
-/// EL0 may use `DC ZVA`, run cache maintenance, `WFE` and `WFI`.
-const SCTLR_EL0_ACCESS: u64 = 1 << 14 | 1 << 16 | 1 << 18 | 1 << 26;
+/// EL0 may use `DC ZVA`, run cache maintenance, and `WFE`.
+const SCTLR_EL0_ACCESS: u64 = 1 << 14 | 1 << 18 | 1 << 26;
+/// `nTWI`: EL0 may wait for an interrupt. Clear, its `WFI` traps.
+#[cfg(feature = "ktest")]
+const SCTLR_NTWI: u64 = 1 << 16;
 /// EL0 may read `CTR_EL0`.
 const SCTLR_UCT: u64 = 1 << 15;
 /// `IESB` and `ITFSB`: an exception to EL1 first waits for the errors and the
@@ -176,14 +179,14 @@ pub(super) fn init_cpu() {
     }
 }
 
-/// Turns on what a reset may leave on and no program may have: `SCTLR_EL1.UMA`,
-/// SVE and SME, the timers, and the counters; and `DSSBS`.
+/// Turns on what a reset may leave on and no program may have: `SCTLR_EL1.UMA`
+/// and `nTWI`, SVE and SME, the timers, and the counters; and `DSSBS`.
 #[cfg(feature = "ktest")]
 fn leave_unknown(features: &Features) {
     let sctlr = read!("sctlr_el1");
     // SAFETY: the bits only concern programs, and none runs yet.
     unsafe {
-        write!("sctlr_el1", sctlr | 1 << 9 | SCTLR_DSSBS);
+        write!("sctlr_el1", sctlr | 1 << 9 | SCTLR_NTWI | SCTLR_DSSBS);
         write!("cpacr_el1", 0b11u64 << 16 | 0b11 << 24);
         write!("cntkctl_el1", 0x303u64);
         write!("tpidrro_el0", u64::MAX);

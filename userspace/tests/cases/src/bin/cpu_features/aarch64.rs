@@ -4,6 +4,7 @@ use abi::AuxType;
 use cases::memory::{Region, MAP_ANONYMOUS, MAP_PRIVATE};
 use std::arch::asm;
 use std::ffi::c_int;
+use std::time::{Duration, Instant};
 use std::{fs, mem};
 
 pub const FIELD: &str = "Features";
@@ -105,8 +106,21 @@ fn check_caches() {
     page.unmap(0..1);
 }
 
+/// A program that waits for an interrupt goes on at once: thousands of waits
+/// for the next tick would take much longer than this.
+fn wait_often(what: &str, wait: impl Fn()) {
+    let start = Instant::now();
+    for count in 1..=10_000 {
+        wait();
+        let taken = start.elapsed();
+        assert!(taken < Duration::from_secs(2), "{count} {what}: {taken:?}");
+    }
+}
+
 pub fn check(section: &str, flags: &[&str]) -> Registers {
     check_caches();
+    // SAFETY: it changes nothing.
+    wait_often("WFI", || unsafe { asm!("wfi") });
     let words = auxv();
     assert_ne!(words[0] & (1 << 11), 0);
     let ids = registers(section);
@@ -269,7 +283,13 @@ fn exercise(name: &str) {
                 asm!("frecpe s0, s0", inout("s0") 1.0f32 => estimate);
                 assert!((0.99..=1.0).contains(&estimate));
             }
-            "wfxt" => asm!(".arch armv8.7-a", "wfet xzr"),
+            "wfxt" => {
+                asm!(".arch armv8.7-a", "wfet xzr");
+                // The moment it names never comes.
+                wait_often("WFIT", || {
+                    asm!(".arch armv8.7-a", "wfit {}", in(reg) u64::MAX);
+                });
+            }
             "cssc" => {
                 asm!(".arch_extension cssc", "cnt {}, {}", out(reg) result, in(reg) 0x31u64);
                 assert_eq!(result, 3);

@@ -19,6 +19,8 @@ const PSTATE_SSBS: u64 = 1 << 12;
 /// An instruction that the CPU does not know or may not run. Before Armv8.4
 /// that is also what a read of an ID register gives.
 const EC_UNKNOWN: u64 = 0;
+/// `WFI`, `WFE`, or one of them with a timeout.
+const EC_WAIT: u64 = 0x01;
 const EC_SVC64: u64 = 0x15;
 /// A system instruction, or a move from or to a system register.
 const EC_SYSTEM: u64 = 0x18;
@@ -39,6 +41,8 @@ const ESR_WNR: u64 = 1 << 6;
 /// Data abort: a cache maintenance instruction, which counts as a read.
 const ESR_CM: u64 = 1 << 8;
 const ESR_FSC_MASK: u64 = 0x3f;
+/// Wait: it was `WFE` or `WFET`, for an event.
+const ESR_WAIT_EVENT: u64 = 1 << 0;
 /// There is no table at the first level.
 const ESR_FSC_TRANSLATION: u64 = 0b00_0100;
 /// Floating-point exception: the bits below say which one it was.
@@ -47,6 +51,8 @@ const ESR_TFV: u64 = 1 << 23;
 /// The thread has yet to run an instruction before the CPU stops it, if it
 /// steps.
 const PSTATE_SS: u64 = 1 << 21;
+/// `BTYPE`: the branch that led to the instruction, which may allow only some.
+const PSTATE_BTYPE: u64 = 0b11 << 10;
 
 unsafe extern "C" {
     fn aarch64_enter_user(frame: *const TrapFrame) -> !;
@@ -335,6 +341,12 @@ extern "C" fn aarch64_el0_sync_entry(frame: &mut TrapFrame) {
         EC_SYSTEM if read_id(frame, RegisterRead::of_syndrome(esr)) => {
             crate::trap::return_to_user(frame)
         }
+        // `WFI` and `WFIT`. Interrupts are the kernel's, so there is none to
+        // wait for, and a CPU may always end such a wait at once.
+        EC_WAIT if esr & ESR_WAIT_EVENT == 0 => {
+            step_past(frame);
+            crate::trap::return_to_user(frame)
+        }
         EC_UNKNOWN => {
             Aarch64::cpu().enable_interrupts();
             let instruction = uaccess::read(frame.pc).ok();
@@ -482,10 +494,15 @@ fn read_id(frame: &mut TrapFrame, read: Option<RegisterRead>) -> bool {
     if let Some(register) = frame.x.get_mut(to) {
         *register = value;
     }
-    frame.pc += 4;
-    // A thread that steps has made its step.
-    frame.pstate &= !PSTATE_SS;
+    step_past(frame);
     true
+}
+
+/// Takes the program past an instruction that the kernel carried out for it.
+/// A thread that steps has made its step.
+fn step_past(frame: &mut TrapFrame) {
+    frame.pc += 4;
+    frame.pstate &= !(PSTATE_SS | PSTATE_BTYPE);
 }
 
 /// Translation, access flag and permission faults at any level; the rest

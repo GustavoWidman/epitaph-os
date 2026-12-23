@@ -38,6 +38,13 @@ extern "C" fn processor() {
     core::arch::naked_asm!("mrs x0, midr_el1", "nop", "nop", "ret");
 }
 
+/// Waits for an interrupt, which the kernel does not let a program do.
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+extern "C" fn waiting() {
+    core::arch::naked_asm!("wfi", "nop", "nop", "ret");
+}
+
 /// The lengths of a `nop`, of the instruction that loads a call's number,
 /// and of the one that makes it.
 const NOP: u64 = if X86_64 { 1 } else { 4 };
@@ -138,7 +145,7 @@ fn steps_over_a_call() {
 
 /// An instruction that the kernel carries out is a step like any other.
 #[cfg(target_arch = "aarch64")]
-fn steps_over_a_register() {
+fn steps_over_what_traps() {
     let pid = traced(0, pause);
     let start = enter(pid, processor);
     for n in 1..=2 {
@@ -146,6 +153,12 @@ fn steps_over_a_register() {
         let registers = Registers::of(pid);
         expect(registers.pc(), start + n * NOP, "a step over a register");
         expect(registers.result() != 0, true, "what the register has");
+    }
+    let start = enter(pid, waiting);
+    for n in 1..=2 {
+        step(pid);
+        let pc = Registers::of(pid).pc();
+        expect(pc, start + n * NOP, "a step over a wait");
     }
     put_down(pid);
 }
@@ -308,7 +321,7 @@ fn main() {
     steps_over_instructions();
     steps_over_a_call();
     #[cfg(target_arch = "aarch64")]
-    steps_over_a_register();
+    steps_over_what_traps();
     steps_into_a_handler();
     breakpoint();
     hardware(Watch::Execute, "a hardware breakpoint");
