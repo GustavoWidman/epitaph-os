@@ -2030,9 +2030,10 @@ impl Thread {
     }
 
     /// Makes the thread look for signals, stops and exits on its way back
-    /// to user mode.
+    /// to user mode. Whoever does this after the thread took its last notice
+    /// sees what the thread did before that.
     pub fn notify(&self) {
-        self.notify.store(true, Ordering::Release);
+        self.notify.swap(true, Ordering::AcqRel);
     }
 
     fn is_notified(&self) -> bool {

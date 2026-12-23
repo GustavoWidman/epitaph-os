@@ -90,6 +90,8 @@ pub(super) struct Queue {
     /// they do soon whatever happens. The thread waits for them before it
     /// ends.
     expected: AtomicUsize,
+    /// The thread is [`Attending`].
+    is_attended: AtomicBool,
 }
 
 struct Left {
@@ -111,6 +113,7 @@ impl Queue {
             }),
             any: AtomicBool::new(false),
             expected: AtomicUsize::new(0),
+            is_attended: AtomicBool::new(false),
         }
     }
 
@@ -139,26 +142,21 @@ impl Queue {
 /// Leaves `work` for `task` to do soon, whatever it is doing. May be called
 /// from an interrupt handler.
 pub fn leave(task: &Arc<Task>, work: Arc<dyn Work>) {
-    if put(task, work, false) {
-        sched::interrupt(task);
-    }
+    put(task, work, false);
 }
 
 /// [`leave`] for a thread that is in no hurry: one that runs its program does
 /// the work the next time it is in the kernel.
 pub fn leave_quietly(task: &Arc<Task>, work: Arc<dyn Work>) {
-    if put(task, work, true) {
-        sched::wake(task);
-    }
+    put(task, work, true);
 }
 
-/// Leaves `work`, and reports whether `task` is to be told: not if it has
-/// ended, nor if it has yet to come for what was left before. An interrupt for
-/// each piece would cost a thread that is behind more than the work itself.
-fn put(task: &Arc<Task>, work: Arc<dyn Work>, is_quiet: bool) -> bool {
+/// Leaves `work` and tells `task` of it, unless that has ended or has yet to
+/// come for what was left before. An interrupt for each piece would cost a
+/// thread that is behind more than the work itself.
+fn put(task: &Arc<Task>, work: Arc<dyn Work>, is_quiet: bool) {
     let Some(thread) = task.user() else {
-        orphan(work);
-        return false;
+        return orphan(work);
     };
     {
         let mut left = thread.work.left.lock();
@@ -168,15 +166,43 @@ fn put(task: &Arc<Task>, work: Arc<dyn Work>, is_quiet: bool) -> bool {
             left.work.push_back(work);
             thread.work.any.store(true, Ordering::Release);
             drop(left);
-            if !knows {
-                thread.notify();
-                task.set_woken();
+            if knows {
+                return;
             }
-            return !knows;
+            thread.notify();
+            task.set_woken();
+            return match is_quiet || thread.work.is_attended.load(Ordering::Relaxed) {
+                true => sched::wake(task),
+                false => sched::interrupt(task),
+            };
         }
     }
     orphan(work);
-    false
+}
+
+/// The calling thread is in the kernel until this is dropped, and finds what
+/// is left for it on its way out. Another CPU that leaves work wakes it if it
+/// sleeps, and sends it no interrupt: that would cost both of them, and the
+/// file that has the news is locked meanwhile.
+pub struct Attending(());
+
+impl Attending {
+    pub(crate) fn new() -> Attending {
+        let current = current();
+        let queue = &current.thread().work;
+        queue.is_attended.store(true, Ordering::Relaxed);
+        Attending(())
+    }
+}
+
+impl Drop for Attending {
+    /// The thread takes its notice after this. Whoever gives one later than
+    /// that sees that nobody attends.
+    fn drop(&mut self) {
+        let current = current();
+        let queue = &current.thread().work;
+        queue.is_attended.store(false, Ordering::Relaxed);
+    }
 }
 
 /// Whether work is left for the calling thread.
