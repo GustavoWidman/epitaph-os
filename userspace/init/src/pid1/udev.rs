@@ -2,12 +2,24 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use unit::manager::Event;
-use unit::udev::Records;
+use unit::udev::{target, Records};
 
 pub const DATA: &str = "/run/udev/data";
+
+/// The directory in `/sys` at `path`, which is a link to it in most cases.
+fn directory(path: &str) -> Option<PathBuf> {
+    let whole = || fs::canonicalize(path).ok();
+    match fs::read_link(path) {
+        Ok(text) => target(path, text.to_str()?).or_else(whole),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        // The key of a module is that of a directory.
+        Err(_) => whole(),
+    }
+}
 
 /// The database key identifies a device independently of its current name.
 fn syspath(key: &str) -> Option<PathBuf> {
@@ -22,19 +34,19 @@ fn syspath(key: &str) -> Option<PathBuf> {
             .find(|card| {
                 fs::read_to_string(card.path().join("ifindex")).is_ok_and(|s| s.trim() == index)
             })?;
-        return card.path().canonicalize().ok();
+        return directory(card.path().to_str()?);
     } else {
         let (bus, name) = key.strip_prefix('+')?.split_once(':')?;
-        [
+        return [
             format!("/sys/bus/{bus}/devices/{name}"),
             format!("/sys/class/{bus}/{name}"),
             format!("/sys/subsystem/{bus}/devices/{name}"),
             format!("/sys/{bus}/{name}"),
         ]
         .into_iter()
-        .find(|path| Path::new(path).exists())?
+        .find_map(|path| directory(&path));
     };
-    fs::canonicalize(path).ok()
+    directory(&path)
 }
 
 #[derive(Default)]

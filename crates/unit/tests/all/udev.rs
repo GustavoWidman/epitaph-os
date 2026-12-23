@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use unit::manager::Device;
 use unit::name::Name;
-use unit::udev::Records;
+use unit::udev::{target, Records};
 
 const DISK: &str = "S:disk/by-label/data\nE:ID_MODEL=Disk\nG:systemd\nQ:systemd\nV:1\n";
 
@@ -118,4 +118,29 @@ fn records_that_are_gone_are_a_change() {
     assert!(records.retain(&["sdb".to_string()].into()));
     assert!(device(&records, "dev-sda.device").is_none());
     assert!(device(&records, "dev-sdb.device").is_some());
+}
+
+#[test]
+fn a_link_leads_to_its_device() {
+    let leads = |link, text| target(link, text).map(|path| path.to_str().unwrap().to_string());
+    assert_eq!(
+        leads("/sys/dev/char/4:64", "../../devices/pnp0/00:04/tty/ttyS0").unwrap(),
+        "/sys/devices/pnp0/00:04/tty/ttyS0"
+    );
+    assert_eq!(
+        leads(
+            "/sys/bus/pci/devices/0000:00:01.0",
+            "../../../devices/pci0000:00/0000:00:01.0"
+        )
+        .unwrap(),
+        "/sys/devices/pci0000:00/0000:00:01.0"
+    );
+    for (link, text) in [
+        ("/sys/class/net/eth0", "/sys/devices/net/eth0"),
+        ("/sys/class/net/eth0", "../../module/e1000"),
+        ("/sys/class/net/eth0", "../../devices"),
+        ("/sys/class/net/eth0", "../../../../devices/net/eth0"),
+    ] {
+        assert_eq!(leads(link, text), None, "{text}");
+    }
 }
