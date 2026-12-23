@@ -6,7 +6,7 @@ use std::thread;
 use std::time::Duration;
 
 use cases::cputime::compute;
-use cases::groups::{hog, ratios, spawn_in, usage, Group};
+use cases::groups::{hog, ratios, spawn_in, usage, weigh_alone, Group};
 use cases::identity::expect;
 use cases::raw::{EINVAL, ENOENT};
 use cases::sys;
@@ -14,6 +14,7 @@ use cases::sys;
 const ERANGE: i32 = 34;
 
 fn main() {
+    weigh_alone();
     values();
     counted();
     weights_on_one_cpu();
@@ -126,8 +127,6 @@ fn weights_on_one_cpu() {
     let (small, large) = (heavy.below("small"), heavy.below("large"));
     heavy.set("cpu.weight", 300);
     large.set("cpu.weight", 200);
-    // As many on each side: Linux gives a group more for each CPU that its
-    // tasks could keep busy.
     for group in [&light, &light, &small, &large] {
         hog(group, true);
     }
