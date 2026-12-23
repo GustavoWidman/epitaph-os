@@ -14,6 +14,7 @@ mod hang;
 mod host_console;
 mod installed;
 mod journal;
+mod layouts;
 mod net;
 mod profile;
 mod protocol;
