@@ -9,8 +9,8 @@ use std::{
 use abi::Errno;
 
 use super::{
-    amount, limit, line, Account, Bytes, Kind, Loose, Protection, Settings, Stock, SwapEvent,
-    BATCH, NO_LIMIT,
+    amount, limit, line, Account, Batch, Bytes, Kind, Looks, Loose, Protection, Reclaimer,
+    Settings, Stock, SwapEvent, BATCH, NO_LIMIT,
 };
 
 fn account(
@@ -165,7 +165,14 @@ fn tallies_add_up_over_groups_and_cpus() {
     top.add(2, Kind::File, 1);
     low.faulted(3);
     low.read(3);
-    low.reclaimed(0, 9);
+    let looks = |scanned, taken, aged| Looks {
+        scanned,
+        taken,
+        aged,
+    };
+    low.reclaimed(0, Reclaimer::Direct, looks(12, 9, 5));
+    low.reclaimed(1, Reclaimer::Background, looks(4, 3, 1));
+    top.reclaimed(1, Reclaimer::Asked, looks(2, 1, 0));
     // Freed on another CPU than it was first used on.
     low.remove(3, Kind::Private, 1);
     low.remove(3, Kind::Buffer, 2);
@@ -176,7 +183,10 @@ fn tallies_add_up_over_groups_and_cpus() {
         assert_eq!((tally.stacks, tally.tables), (5, 3));
         assert_eq!((tally.buffers, tally.objects), (2, 2));
     }
-    assert_eq!((top.faults, top.major_faults, top.reclaimed), (1, 1, 9));
+    assert_eq!((top.faults, top.major_faults), (1, 1));
+    assert_eq!(low.reclaimed.scanned, [4, 12, 0]);
+    assert_eq!(top.reclaimed.scanned, [4, 12, 2]);
+    assert_eq!(top.reclaimed.taken, [3, 9, 1]);
     let text = top.text();
     for line in [
         "anon 0",
@@ -188,10 +198,66 @@ fn tallies_add_up_over_groups_and_cpus() {
         "slab 8192",
         "shmem 4096",
         "inactive_file 8192",
+        "pgsteal_kswapd 3",
+        "pgsteal_direct 9",
+        "pgsteal_proactive 1",
+        "pgscan_kswapd 4",
+        "pgscan_direct 12",
+        "pgscan_proactive 2",
+        "pgrefill 6",
+        "pgscan 18",
+        "pgsteal 13",
         "pgfault 1",
     ] {
         assert!(text.lines().any(|found| found == line), "{line} in {text}");
     }
+}
+
+/// What reclaim looks at is counted for whoever pays for the page, though it
+/// is added for many pages at once and the payer may be gone by then.
+#[test]
+fn a_batch_counts_for_each_payer() {
+    let top = account("top", None);
+    let groups = [account("one", Some(&top)), account("other", Some(&top))];
+    let (batch, adds) = (Batch::new(), AtomicUsize::new(0));
+    let add = |payer: &Arc<Account<&str>>, looks| {
+        adds.fetch_add(1, Ordering::Relaxed);
+        payer.reclaimed(0, Reclaimer::Direct, looks);
+    };
+    let count = |group: usize, look| {
+        batch.count(group as u32, look, || groups[group].clone(), add);
+    };
+    for _ in 0..3 {
+        count(0, Looks::AGED);
+        count(0, Looks::SCANNED);
+        count(0, Looks::TAKEN);
+    }
+    assert_eq!(adds.load(Ordering::Relaxed), 0);
+    count(1, Looks::SCANNED);
+    let one = groups[0].tally().reclaimed;
+    assert_eq!((one.scanned[1], one.taken[1], one.aged), (3, 3, 3));
+    assert_eq!(groups[1].tally().reclaimed.scanned, [0; 3]);
+    batch.flush(add);
+    batch.flush(add);
+    assert_eq!(adds.load(Ordering::Relaxed), 2);
+    assert_eq!(groups[1].tally().reclaimed.scanned, [0, 1, 0]);
+    assert_eq!(top.tally().reclaimed.scanned, [0, 4, 0]);
+
+    // A long shortage of one group shows before it is over.
+    for _ in 0..Batch::<()>::MOST + 7 {
+        count(1, Looks::SCANNED);
+    }
+    assert_eq!(
+        groups[1].tally().reclaimed.scanned[1],
+        1 + Batch::<()>::MOST
+    );
+    let group = Arc::downgrade(&groups[1]);
+    drop(groups);
+    batch.flush(add);
+    assert!(group.upgrade().is_some());
+    drop(batch);
+    assert!(group.upgrade().is_none());
+    assert_eq!(top.tally().reclaimed.scanned[1], 4 + Batch::<()>::MOST + 7);
 }
 
 #[test]

@@ -287,5 +287,5 @@ fn drop_mapped_of<N: InMemory>(
     }
     // Holding them, no other page comes to be at their addresses.
     process::for_each_mm(|mm| mm.with(|space| space.unmap_file(&inode, &pages)));
-    (node.pages().drop_these(&pages, &keep), is_over)
+    (node.pages().drop_these(choice, &pages, &keep), is_over)
 }

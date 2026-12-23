@@ -28,7 +28,7 @@ use super::{
     PhysAddr, PAGE_SIZE,
 };
 use crate::{
-    cgroup::memory::{self, Waited},
+    cgroup::memory::{self, Choice, Looks, Waited},
     mm::user::Fault,
     sched::WaitQueue,
     sync::IrqSpinLock,
@@ -558,7 +558,7 @@ const WRITE_AT_ONCE: usize = 64;
 /// Writes the pages of `pushed`, of one area, that are not in swap yet,
 /// waits for the writes, and frees the frames that only the swap cache has
 /// of all of them. Returns how many it freed.
-fn write_out(area: &Area, pushed: &[Pushed]) -> u64 {
+fn write_out(area: &Area, pushed: &[Pushed], choice: &Choice) -> u64 {
     for some in pushed.chunks(WRITE_AT_ONCE) {
         let mut writing = [(0u32, PhysAddr::new(0)); WRITE_AT_ONCE];
         let mut count = 0;
@@ -587,12 +587,19 @@ fn write_out(area: &Area, pushed: &[Pushed]) -> u64 {
             PAGES_OUT.fetch_add(count as u64, Ordering::Relaxed);
         }
     }
-    drop_clean(area, pushed.iter().map(|pushed| pushed.entry.slot()))
+    let slots = pushed.iter().map(|pushed| pushed.entry.slot());
+    drop_clean(area, slots, choice, Looks::TAKEN)
 }
 
 /// Frees the frames of `slots` that only the swap cache has, of pages that
-/// are in swap or that nothing names any longer, and returns how many.
-fn drop_clean(area: &Area, wanted: impl Iterator<Item = u32>) -> u64 {
+/// are in swap or that nothing names any longer, and returns how many. Each
+/// counts as `looks` for `choice`.
+fn drop_clean(
+    area: &Area,
+    wanted: impl Iterator<Item = u32>,
+    choice: &Choice,
+    looks: Looks,
+) -> u64 {
     let mut freed = 0;
     for slot in wanted {
         let mut slots = area.slots.lock();
@@ -608,6 +615,7 @@ fn drop_clean(area: &Area, wanted: impl Iterator<Item = u32>) -> u64 {
         let owner = slots.forget(slot);
         uncache(frame);
         drop(slots);
+        choice.count(frame, looks);
         Gone {
             owner,
             frame: Some(frame),

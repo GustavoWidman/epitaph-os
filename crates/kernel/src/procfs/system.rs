@@ -1466,6 +1466,17 @@ fn vmstat(out: &mut Lines) {
     ] {
         let _ = writeln!(out, "{name} {value}");
     }
+    let [private, files] = memory::reclaimed();
+    let both = private.and(&files);
+    for (name, value) in both.named().into_iter().chain([
+        ("pgsteal_anon", private.taken()),
+        ("pgsteal_file", files.taken()),
+        ("pgscan_anon", private.scanned()),
+        ("pgscan_file", files.scanned()),
+        ("pgrefill", both.aged),
+    ]) {
+        let _ = writeln!(out, "{name} {value}");
+    }
 }
 
 /// How many pages programs asked for. Whoever may write to a private mapping

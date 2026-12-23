@@ -6,7 +6,11 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use super::{protection::Claim, Settings, NO_LIMIT};
+use super::{
+    protection::Claim,
+    reclaim::{Looks, Reclaimed, Reclaimer, Reclaims},
+    Settings, NO_LIMIT,
+};
 
 /// Set in [`Account::pages`] until the group is gone.
 const LIVE: u64 = 1 << 63;
@@ -63,7 +67,7 @@ pub struct Tally {
     pub tables: u64,
     pub buffers: u64,
     pub objects: u64,
-    pub reclaimed: u64,
+    pub reclaimed: Reclaimed,
     pub faults: u64,
     pub major_faults: u64,
 }
@@ -74,7 +78,7 @@ pub struct Tally {
 #[repr(align(64))]
 struct Counts {
     pages: [AtomicU64; Kind::ALL.len()],
-    reclaimed: AtomicU64,
+    reclaimed: Reclaims,
     faults: AtomicU64,
     major_faults: AtomicU64,
 }
@@ -381,12 +385,10 @@ impl<T> Account<T> {
         }
     }
 
-    /// Counts `pages` that were taken back on `cpu` for a limit.
-    pub fn reclaimed(&self, cpu: usize, pages: u64) {
+    /// Counts on `cpu` what `by` did with pages charged here.
+    pub fn reclaimed(&self, cpu: usize, by: Reclaimer, looks: Looks) {
         for account in self.upward() {
-            account.cpus[cpu]
-                .reclaimed
-                .fetch_add(pages, Ordering::Relaxed);
+            account.cpus[cpu].reclaimed.add(by, looks);
         }
     }
 
@@ -413,7 +415,7 @@ impl<T> Account<T> {
             tables: pages(Kind::Table),
             buffers: pages(Kind::Buffer),
             objects: pages(Kind::Object),
-            reclaimed: sum(|cpu| &cpu.reclaimed),
+            reclaimed: Reclaims::sum(self.cpus.iter().map(|cpu| &cpu.reclaimed)),
             faults: sum(|cpu| &cpu.faults),
             major_faults: sum(|cpu| &cpu.major_faults),
         }

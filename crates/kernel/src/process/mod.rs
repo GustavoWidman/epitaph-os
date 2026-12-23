@@ -92,7 +92,7 @@ pub use self::wait::{wait, Event, Selector, WaitOptions, Waited};
 use crate::{
     aio,
     arch::{TrapFrame, UserContext},
-    cgroup::memory::{self, Preference},
+    cgroup::memory::{self, Choice, Preference},
     futex,
     ipc::sem::Undo,
     mm::{
@@ -1421,7 +1421,7 @@ impl Mm {
         let pushed = space.take_pushed();
         drop(space);
         if !pushed.is_empty() {
-            crate::mm::swap::write(pushed);
+            crate::mm::swap::write(pushed, &Choice::all());
         }
         advised.map(|()| Some(step))
     }

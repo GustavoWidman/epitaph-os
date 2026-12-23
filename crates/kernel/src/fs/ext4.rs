@@ -1552,12 +1552,17 @@ impl Shared {
                     .is_none_or(|unsaved| unsaved.contains(index))
             });
         }
-        dropped + self.reclaim_rest(&nodes, want.saturating_sub(dropped))
+        dropped + self.reclaim_rest(choice, &nodes, want.saturating_sub(dropped))
     }
 
     /// [`reclaim`](Self::reclaim) without the pages of files.
-    fn reclaim_rest(&self, nodes: &BTreeMap<u32, Arc<Node>>, want: usize) -> usize {
-        let mut dropped = self.device.cache.reclaim(want);
+    fn reclaim_rest(
+        &self,
+        choice: &Choice,
+        nodes: &BTreeMap<u32, Arc<Node>>,
+        want: usize,
+    ) -> usize {
+        let mut dropped = self.device.cache.reclaim(choice, want);
         for node in nodes.values() {
             if dropped >= want {
                 break;
@@ -1893,7 +1898,8 @@ pub(super) fn sweep(choice: &Choice, want: usize, visits: &mut usize) -> usize {
         dropped += shared
             .clock
             .sweep(&shared.nodes, choice, want - dropped, visits);
-        dropped += shared.device.cache.reclaim(want.saturating_sub(dropped));
+        let left = want.saturating_sub(dropped);
+        dropped += shared.device.cache.reclaim(choice, left);
     }
     dropped
 }
@@ -1932,7 +1938,7 @@ pub fn reclaim_of(choice: &Choice, want: usize) -> usize {
         }
         if account.is_none() && dropped < want {
             if let Some(nodes) = shared.nodes.try_lock() {
-                dropped += shared.reclaim_rest(&nodes, want - dropped);
+                dropped += shared.reclaim_rest(choice, &nodes, want - dropped);
             }
         }
     }
