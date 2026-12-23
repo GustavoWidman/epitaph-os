@@ -153,7 +153,9 @@ impl Life {
                 End::Shutdown("panics"),
                 End::Failure("a target that never comes", "epitaph-root: mounted", 30),
                 End::Shutdown("waits"),
-                End::Failure("a mount that fails", "You are in emergency mode", 40),
+                // What systemd says before that may be lost, as sulogin first
+                // throws away what a serial line has not sent yet.
+                End::Failure("a mount that fails", "the root account is locked", 40),
                 End::Shutdown("unmounted"),
                 End::Shutdown("stays"),
                 End::Shutdown("uncounted"),
