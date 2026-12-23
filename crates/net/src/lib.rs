@@ -12,6 +12,9 @@
 //! A bridge forwards frames between such cards by where it heard each
 //! station, and by VLAN, and agrees with others on a tree without loops.
 //!
+//! A packet on its way out may hold a part of its socket's send buffer, which
+//! it gives back when it is dropped, wherever that is.
+//!
 //! Nothing here locks, sleeps or reads a clock. The kernel owns the sockets,
 //! their locks and the timers, and calls in with the time; the host tests
 //! drive two hosts against each other through simulated links.
@@ -28,6 +31,7 @@ extern crate std;
 
 pub mod bridge;
 pub mod bytes;
+pub mod charge;
 pub mod checksum;
 pub mod conf;
 pub mod diag;

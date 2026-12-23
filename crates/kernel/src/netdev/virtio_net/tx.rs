@@ -47,6 +47,10 @@ impl Ring for Tx {
         &slot.frame
     }
 
+    fn frame_mut(slot: &mut TxSlot) -> &mut Frame {
+        &mut slot.frame
+    }
+
     fn queue(slot: Box<TxSlot>) -> Pending {
         Pending::Virtio(slot)
     }

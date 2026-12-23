@@ -276,7 +276,7 @@ pub fn transmit(interface: &Interface, frame: Frame, sender: Option<&PacketSocke
 /// `offloads` takes: a super-segment is cut and a missing checksum computed
 /// if the device does not.
 pub fn finish(
-    frame: Frame,
+    mut frame: Frame,
     offloads: Offloads,
     send: &mut impl FnMut(Frame),
 ) -> Result<(), Malformed> {
@@ -290,9 +290,11 @@ pub fn finish(
     let Some(mss) = cut(&frame, offloads) else {
         return finish(frame);
     };
+    let mut segments = gso::segment(&frame.packet, usize::from(mss))?;
+    frame.packet.leave_charge_to(&mut segments);
     // The card finds all of them at once.
     let _held = doorbell::hold();
-    for packet in gso::segment(&frame.packet, usize::from(mss))? {
+    for packet in segments {
         finish(Frame::new(frame.header, packet))?;
     }
     Ok(())

@@ -6,6 +6,8 @@ use core::ops::Range;
 
 pub use buffer::Bytes;
 
+use crate::charge::Charge;
+
 /// The most slices one payload holds.
 pub const PIECES: usize = 4;
 
@@ -13,8 +15,8 @@ pub const PIECES: usize = 4;
 #[derive(Clone, Default, Debug)]
 pub struct Payload {
     pieces: [Bytes; PIECES],
-    count: usize,
-    len: usize,
+    count: u32,
+    len: u32,
 }
 
 impl Payload {
@@ -29,7 +31,7 @@ impl Payload {
     }
 
     pub fn len(&self) -> usize {
-        self.len
+        self.len as usize
     }
 
     pub fn is_empty(&self) -> bool {
@@ -37,7 +39,7 @@ impl Payload {
     }
 
     pub fn is_full(&self) -> bool {
-        self.count == PIECES
+        self.pieces().len() == PIECES
     }
 
     /// Adds `bytes` at the end; false when the payload has no slot left.
@@ -45,21 +47,21 @@ impl Payload {
         if bytes.is_empty() {
             return true;
         }
-        if self.count == PIECES {
+        if self.is_full() {
             return false;
         }
-        self.len += bytes.len();
-        self.pieces[self.count] = bytes;
+        self.len += bytes.len() as u32;
+        self.pieces[self.count as usize] = bytes;
         self.count += 1;
         true
     }
 
     pub fn pieces(&self) -> &[Bytes] {
-        &self.pieces[..self.count]
+        &self.pieces[..self.count as usize]
     }
 
     pub fn into_pieces(self) -> impl Iterator<Item = Bytes> {
-        let count = self.count;
+        let count = self.count as usize;
         self.pieces.into_iter().take(count)
     }
 
@@ -80,10 +82,10 @@ impl Payload {
 
     /// Drops the first `count` bytes.
     pub fn advance(&mut self, count: usize) {
-        let mut left = count.min(self.len);
-        self.len -= left;
+        let mut left = count.min(self.len());
+        self.len -= left as u32;
         let mut kept = 0;
-        for index in 0..self.count {
+        for index in 0..self.count as usize {
             let mut piece = core::mem::take(&mut self.pieces[index]);
             let skip = left.min(piece.len());
             left -= skip;
@@ -93,13 +95,13 @@ impl Payload {
                 kept += 1;
             }
         }
-        self.count = kept;
+        self.count = kept as u32;
     }
 
     /// Keeps the first `count` bytes.
     pub fn truncate(&mut self, count: usize) {
         let mut left = count;
-        for index in 0..self.count {
+        for index in 0..self.count as usize {
             let piece = &mut self.pieces[index];
             if left >= piece.len() {
                 left -= piece.len();
@@ -107,13 +109,13 @@ impl Payload {
             }
             piece.truncate(left);
             let keep = if piece.is_empty() { index } else { index + 1 };
-            for dropped in &mut self.pieces[keep..self.count] {
+            for dropped in &mut self.pieces[keep..self.count as usize] {
                 *dropped = Bytes::default();
             }
-            self.count = keep;
+            self.count = keep as u32;
             break;
         }
-        self.len = self.len.min(count);
+        self.len = self.len().min(count) as u32;
     }
 
     /// Copies the payload into `out`, which must hold at least its length.
@@ -126,7 +128,7 @@ impl Payload {
     }
 
     pub fn to_vec(&self) -> Vec<u8> {
-        let mut out = alloc::vec![0; self.len];
+        let mut out = alloc::vec![0; self.len()];
         self.copy_to(&mut out);
         out
     }
@@ -181,10 +183,9 @@ impl Default for Transmit {
 /// A packet: its network and transport headers inline, its payload in
 /// shared slices. A packet from the wire keeps everything in its payload
 /// and no head, until something writes to its headers.
-#[derive(Clone)]
 pub struct Packet {
     head: [u8; HEAD],
-    head_len: usize,
+    head_len: u8,
     pub payload: Payload,
     pub checksum: Checksum,
     /// A super-segment's MSS, or the length of each of the datagrams that a
@@ -195,6 +196,29 @@ pub struct Packet {
     /// A transmit queue selected by the firewall, if the device has it.
     pub tx_queue: Option<u16>,
     pub transmit: Transmit,
+    /// What it takes of the send buffer of its socket, while it waits for
+    /// something that goes on without that socket and in bounded time.
+    /// Whoever keeps it for longer lets go of this.
+    pub charge: Option<Charge>,
+}
+
+// It is moved from hand to hand on its way.
+const _: () = assert!(size_of::<Packet>() <= 248);
+
+/// A copy takes nothing of the send buffer: one packet was sent.
+impl Clone for Packet {
+    fn clone(&self) -> Packet {
+        Packet {
+            head: self.head,
+            head_len: self.head_len,
+            payload: self.payload.clone(),
+            checksum: self.checksum,
+            gso: self.gso,
+            tx_queue: self.tx_queue,
+            transmit: self.transmit,
+            charge: None,
+        }
+    }
 }
 
 impl Packet {
@@ -202,12 +226,13 @@ impl Packet {
     pub fn new(head: &[u8], payload: Payload, checksum: Checksum) -> Packet {
         let mut packet = Packet {
             head: [0; HEAD],
-            head_len: head.len(),
+            head_len: head.len() as u8,
             payload,
             checksum,
             gso: None,
             tx_queue: None,
             transmit: Transmit::default(),
+            charge: None,
         };
         packet.head[..head.len()].copy_from_slice(head);
         packet
@@ -229,11 +254,24 @@ impl Packet {
             gso: None,
             tx_queue: None,
             transmit: Transmit::default(),
+            charge: None,
         }
     }
 
+    /// Leaves the charge to the last of `pieces`, which this packet was cut
+    /// into and which go in order.
+    pub fn leave_charge_to(&mut self, pieces: &mut [Packet]) {
+        if let Some(last) = pieces.last_mut() {
+            last.charge = self.charge.take();
+        }
+    }
+
+    fn head_len(&self) -> usize {
+        self.head_len.into()
+    }
+
     pub fn head(&self) -> &[u8] {
-        &self.head[..self.head_len]
+        &self.head[..self.head_len()]
     }
 
     /// The packet's front to write to, with at least its first `len` bytes
@@ -242,22 +280,23 @@ impl Packet {
     /// behind headers longer than a head, when the whole packet is copied.
     pub fn front_mut(&mut self, len: usize) -> &mut [u8] {
         debug_assert!(len <= self.len());
-        if len <= self.head_len {
-            return &mut self.head[..self.head_len];
+        let head_len = self.head_len();
+        if len <= head_len {
+            return &mut self.head[..head_len];
         }
         if len <= HEAD {
-            let missing = len - self.head_len;
-            let mut at = self.head_len;
+            let missing = len - head_len;
+            let mut at = head_len;
             for piece in self.payload.pieces() {
                 let take = piece.len().min(len - at);
                 self.head[at..at + take].copy_from_slice(&piece.as_slice()[..take]);
                 at += take;
             }
             self.payload.advance(missing);
-            self.head_len = len;
+            self.head_len = len as u8;
             return &mut self.head[..len];
         }
-        let whole = self.head_len == 0 && self.payload.pieces().len() == 1;
+        let whole = head_len == 0 && self.payload.pieces().len() == 1;
         if !whole || self.payload.pieces[0].unshared().is_none() {
             self.payload = Payload::from_bytes(Bytes::from_vec(self.to_wire()));
             self.head_len = 0;
@@ -269,28 +308,30 @@ impl Packet {
 
     /// Puts `bytes`, a few, in front.
     pub fn prepend(&mut self, bytes: &[u8]) {
-        let len = self.head_len + bytes.len();
+        let head_len = self.head_len();
+        let len = head_len + bytes.len();
         if len > HEAD {
             let whole = [bytes, &self.to_wire()].concat();
             self.payload = Payload::from_bytes(Bytes::from_vec(whole));
             self.head_len = 0;
             return;
         }
-        self.head.copy_within(..self.head_len, bytes.len());
+        self.head.copy_within(..head_len, bytes.len());
         self.head[..bytes.len()].copy_from_slice(bytes);
-        self.head_len = len;
+        self.head_len = len as u8;
     }
 
     /// Drops the first `count` bytes.
     pub fn advance(&mut self, count: usize) {
-        let of_head = count.min(self.head_len);
-        self.head.copy_within(of_head..self.head_len, 0);
-        self.head_len -= of_head;
+        let head_len = self.head_len();
+        let of_head = count.min(head_len);
+        self.head.copy_within(of_head..head_len, 0);
+        self.head_len -= of_head as u8;
         self.payload.advance(count - of_head);
     }
 
     pub fn len(&self) -> usize {
-        self.head_len + self.payload.len()
+        self.head_len() + self.payload.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -310,7 +351,7 @@ impl Packet {
     /// The packet's bytes from `offset` on. Those in the head, which hold
     /// none of a payload the stack built or passed on, are copied.
     pub fn tail(&self, offset: usize) -> Payload {
-        if let Some(into_payload) = offset.checked_sub(self.head_len) {
+        if let Some(into_payload) = offset.checked_sub(self.head_len()) {
             return self.payload.split_off_front(into_payload);
         }
         let mut tail = Payload::from_bytes(Bytes::copy_from(&self.head()[offset..]));
