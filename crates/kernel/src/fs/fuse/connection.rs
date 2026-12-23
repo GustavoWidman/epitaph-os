@@ -9,6 +9,9 @@
 //! copies, never to who made the request. So a request can end at any time,
 //! also while the server is stuck in the middle of a copy.
 
+#[cfg(feature = "ktest")]
+pub(crate) mod test;
+
 use alloc::{
     boxed::Box,
     collections::{BTreeMap, BTreeSet},
@@ -17,7 +20,7 @@ use alloc::{
 };
 use core::{
     ops::Bound,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use ::cgroup::memory::Kind;
@@ -44,6 +47,7 @@ use super::{
     READABLE, WRITABLE,
 };
 use crate::{
+    block::BlockFile,
     cgroup::memory,
     fs::clock::{Clock, Files},
     mm::{self, contents, PhysAddr},
@@ -173,8 +177,8 @@ pub struct Connection {
     pub owner: UserNs,
     pids: PidNs,
     pub rules: Rules,
-    /// The number that `/sys/fs/fuse/connections` has it by, while it has a
-    /// mount.
+    /// The number that `/sys/fs/fuse/connections` has it by, until it ended
+    /// and has no mount.
     number: SpinLock<Option<u64>>,
     /// Goes on when no name that is remembered holds any more.
     epoch: AtomicU64,
@@ -193,6 +197,13 @@ pub struct Connection {
     /// The writes of pages that failed, for `syncfs` to tell.
     pub lost: WriteErrors,
     pub(in crate::fs) clock: Clock,
+    /// The block device that a `fuseblk` is on, which nobody else takes until
+    /// the connection has ended and the mounts are gone.
+    disk: Mutex<Option<BlockFile>>,
+    is_unmounted: AtomicBool,
+    /// It has no mount any more, and ends once the server has what it does not
+    /// have yet.
+    is_saving: AtomicBool,
 }
 
 impl Connection {
@@ -203,6 +214,7 @@ impl Connection {
         owner: UserNs,
         pids: PidNs,
         readers: Arc<Head>,
+        disk: Option<BlockFile>,
     ) -> (Arc<Connection>, u32) {
         let mut key = [0; 16];
         random::fill(&mut key);
@@ -228,6 +240,9 @@ impl Connection {
             unsaved: Unsaved::new(),
             lost: WriteErrors::default(),
             clock: Clock::new(),
+            disk: Mutex::new(disk),
+            is_unmounted: AtomicBool::new(false),
+            is_saving: AtomicBool::new(false),
         };
         (Arc::new(connection), device)
     }
@@ -315,11 +330,10 @@ impl Connection {
         self.session.get()
     }
 
-    /// Waits until the connection has ended.
+    /// Waits until the connection without a mount has ended, and its disk is
+    /// free.
     pub fn wait_for_end(&self) -> Result<()> {
-        wait_owing(&self.senders, || {
-            self.with(|queue| queue.is_dead()).then_some(())
-        })
+        wait_owing(&self.senders, || self.number().is_none().then_some(()))
     }
 
     /// Whether the server said that it can do what `flag` stands for.
@@ -713,6 +727,11 @@ impl Connection {
 
     /// Goes on with what comes after a request that is over.
     pub fn end(self: &Arc<Self>, ended: Ended<Arc<Call>>, answer: Bytes) {
+        self.go_on(ended, answer);
+        self.finish_if_saved();
+    }
+
+    fn go_on(self: &Arc<Self>, ended: Ended<Arc<Call>>, answer: Bytes) {
         let Ended {
             what: call,
             orphan,
@@ -775,6 +794,53 @@ impl Connection {
         let _ = self.send(request, Body::default(), true, Some(Box::new(then)));
     }
 
+    /// The last mount is gone. The connection ends, but unless all `is_saved`
+    /// only once the server has what changed, or goes away itself. Waits for
+    /// nothing.
+    pub fn unmounted(self: &Arc<Self>, is_saved: bool) {
+        self.is_unmounted.store(true, Ordering::Release);
+        if is_saved || self.session.get().is_none() || self.with(|queue| queue.is_dead()) {
+            return self.finish();
+        }
+        self.is_saving.store(true, Ordering::Release);
+        self.write_back();
+        self.finish_if_saved();
+    }
+
+    /// Ends a connection without a mount if the server has everything. Whoever
+    /// ends a request looks, so the last one finds nothing left. The worker
+    /// looks too, for what could not be written back then, and what was clean
+    /// without a request.
+    pub fn finish_if_saved(self: &Arc<Self>) {
+        if !self.is_saving.load(Ordering::Acquire) {
+            return;
+        }
+        let is_idle = || self.with(|queue| !queue.is_dead() && !queue.has_background());
+        if is_idle() && !self.unsaved.is_empty() {
+            // Pages that had changed again while they were on their way.
+            self.write_back();
+        }
+        let is_saved = is_idle() && self.unsaved.is_empty();
+        if is_saved && self.is_saving.swap(false, Ordering::AcqRel) {
+            self.finish();
+        }
+    }
+
+    fn finish(self: &Arc<Self>) {
+        let has_disk = self.disk.lock().is_some();
+        if has_disk && self.session.get().is_some() {
+            // The server of a disk leaves it clean before the disk is free
+            // for others.
+            let then = |connection: &Arc<Connection>, _| connection.abort(false);
+            let last: Then = Box::new(then);
+            let sent = self.send(Request::destroy(), Body::default(), false, Some(last));
+            if sent.is_ok() {
+                return;
+            }
+        }
+        self.abort(false);
+    }
+
     /// Ends the connection and every request on its way. `told` is whether
     /// somebody asked for that, which some servers want to know.
     pub fn abort(self: &Arc<Self>, told: bool) {
@@ -790,6 +856,10 @@ impl Connection {
 
     fn over(self: &Arc<Self>, ending: Ending) {
         if self.with(|queue| queue.is_dead()) {
+            if self.is_unmounted.load(Ordering::Acquire) {
+                drop(self.disk.lock().take());
+                self.set_number(None);
+            }
             let gone = READABLE | WRITABLE | PollEvents::ERR | PollEvents::HUP;
             self.readers.notify_all(gone);
             self.senders.notify_all(gone);

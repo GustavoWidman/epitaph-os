@@ -344,6 +344,11 @@ impl<T: Clone> Queue<T> {
         self.entries.len()
     }
 
+    /// Whether background requests are not over yet.
+    pub fn has_background(&self) -> bool {
+        self.background > 0
+    }
+
     /// Whether the server is behind with background requests, so that only
     /// what has to be done should be added.
     pub fn is_congested(&self) -> bool {
@@ -1140,6 +1145,11 @@ mod tests {
         let held = queue.put(3, BACKGROUND);
         assert_eq!(queue.abandon(held), Abandoned::Unsent);
         queue.check();
+        assert!(queue.has_background());
+        for key in &keys[1..] {
+            assert!(queue.reply(device, *key, 0, 0).is_ok());
+        }
+        assert!(!queue.has_background());
     }
 
     #[test]

@@ -1718,7 +1718,7 @@ fn ext4_too_large_for_a_commit() -> TestResult {
 }
 
 /// Runs `work` while no memory is left for the contents of files.
-pub(super) fn short_of_memory<T>(work: impl FnOnce() -> T) -> Result<T, &'static str> {
+pub(crate) fn short_of_memory<T>(work: impl FnOnce() -> T) -> Result<T, &'static str> {
     short_but_for(0, work)
 }
 
