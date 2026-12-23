@@ -6,7 +6,8 @@ mod common;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once, Weak};
-use std::thread;
+use std::thread::{self, Scope, ScopedJoinHandle};
+use std::time::Duration;
 
 use abi::{AtFlags, AT_FDCWD};
 use common::*;
@@ -65,6 +66,24 @@ fn unmount(world: &World, path: &str) -> Result<()> {
     world.mounts.unmount(at, false)
 }
 
+/// Has another thread unmount `/mnt`, which is the mount `id` and which the
+/// caller looks at. That goes out of the tree at once, but the filesystem
+/// stays and the unmount waits.
+fn unmount_elsewhere<'scope, 'env>(
+    scope: &'scope Scope<'scope, 'env>,
+    world: &'env World,
+    (id, fs): (u64, &Weak<Tmpfs>),
+) -> ScopedJoinHandle<'scope, Result<()>> {
+    let unmounts = scope.spawn(|| on(1, || unmount(world, "/mnt")));
+    while world.mounts.listed_root(id).is_some() {
+        thread::yield_now();
+    }
+    thread::sleep(Duration::from_millis(5));
+    assert!(!unmounts.is_finished());
+    assert!(!is_gone(world, fs));
+    unmounts
+}
+
 fn is_gone(world: &World, fs: &Weak<Tmpfs>) -> bool {
     world.vfs.forget_dentries();
     fs.strong_count() == 0
@@ -100,14 +119,18 @@ fn only_a_path_kept_from_the_mount_table_keeps_a_mount_busy() {
             use_a_lot(&world, "/mnt/dir/file");
         }
         let id = world.lookup("/mnt").unwrap().mount_id();
-        world.mounts.visit_roots(|at| {
-            if at.mount_id() == id {
-                let held = at.clone();
-                assert_eq!(on(1, || unmount(&world, "/mnt")), Err(Errno::EBUSY));
-                drop(held);
-                on(1, || unmount(&world, "/mnt")).unwrap();
-                assert_eq!(at.mount_id(), id);
-            }
+        thread::scope(|scope| {
+            let mut unmounts = None;
+            world.mounts.visit_roots(|at| {
+                if at.mount_id() == id {
+                    let held = at.clone();
+                    assert_eq!(on(1, || unmount(&world, "/mnt")), Err(Errno::EBUSY));
+                    drop(held);
+                    unmounts = Some(unmount_elsewhere(scope, &world, (id, &fs)));
+                    assert_eq!(at.mount_id(), id);
+                }
+            });
+            unmounts.unwrap().join().unwrap().unwrap();
         });
         assert!(is_gone(&world, &fs));
     }
@@ -122,18 +145,20 @@ fn a_reader_of_the_mount_table_does_not_keep_a_mount_that_moves() {
             use_a_lot(&world, "/mnt/dir/file");
         }
         let id = world.lookup("/mnt").unwrap().mount_id();
-        let mut kept = None;
-        world.mounts.visit_roots(|at| {
-            if at.mount_id() == id {
-                kept = Some(at.for_look());
-                for (from, to) in [("/mnt", "/other"), ("/other", "/mnt")] {
-                    let (at, place) = (world.lookup(from).unwrap(), world.lookup(to).unwrap());
-                    world.mounts.move_mount(&at, &place).unwrap();
+        thread::scope(|scope| {
+            let mut unmounts = None;
+            world.mounts.visit_roots(|at| {
+                if at.mount_id() == id && unmounts.is_none() {
+                    for (from, to) in [("/mnt", "/other"), ("/other", "/mnt")] {
+                        let (at, place) = (world.lookup(from).unwrap(), world.lookup(to).unwrap());
+                        world.mounts.move_mount(&at, &place).unwrap();
+                    }
+                    unmounts = Some(unmount_elsewhere(scope, &world, (id, &fs)));
+                    assert_eq!(at.mount_id(), id);
                 }
-                on(1, || unmount(&world, "/mnt")).unwrap();
-            }
+            });
+            unmounts.unwrap().join().unwrap().unwrap();
         });
-        assert_eq!(kept.take().map(|at| at.mount_id()), Some(id));
         assert!(is_gone(&world, &fs));
     }
 }

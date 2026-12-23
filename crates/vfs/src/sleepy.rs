@@ -39,6 +39,22 @@ pub struct Sleep {
 
 static SLEEP: Once<Sleep> = Once::new();
 
+/// Has the caller sleep for `word` while it is `value`. It may return early.
+pub(crate) fn wait(word: &AtomicU32, value: u32) {
+    match SLEEP.get() {
+        Some(sleep) => _ = (sleep.wait)(word, value, false),
+        None => spin_loop(),
+    }
+}
+
+/// Wakes one of those that sleep for the word at `address`, where there may
+/// be something else by now.
+pub(crate) fn wake(address: usize) {
+    if let Some(sleep) = SLEEP.get() {
+        (sleep.wake)(address);
+    }
+}
+
 /// Sets how the waiters of every [`SleepyMutex`] sleep. Until then they spin.
 pub fn set_sleep(sleep: Sleep) {
     SLEEP.call_once(|| sleep);
@@ -166,9 +182,7 @@ impl<T: ?Sized> Drop for SleepyGuard<'_, T> {
         // Another may free the lock as soon as it is let go of.
         let address = self.lock.state.as_ptr() as usize;
         if self.lock.state.swap(FREE, Ordering::Release) == AWAITED {
-            if let Some(sleep) = SLEEP.get() {
-                (sleep.wake)(address);
-            }
+            wake(address);
         }
     }
 }

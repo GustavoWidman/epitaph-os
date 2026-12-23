@@ -53,13 +53,14 @@ pub fn quotactl(command: u32, special: u64, id: u32, addr: u64) -> Result {
     if device.file_type != FileType::BlockDevice {
         return Err(Errno::ENOTBLK);
     }
-    let mut mounted = None;
+    let mut found = None;
     let namespace = current().thread().namespaces().mounts.clone();
     namespace.visit_roots(|root| {
         if root.filesystem().dev() == device.rdev {
-            mounted = Some(root.clone());
+            found = Some(root.mount_id());
         }
     });
+    let mounted = found.and_then(|id| namespace.held_root(id));
     let mounted = mounted.ok_or(Errno::ENODEV)?;
     control(&**mounted.filesystem(), command, kind, id, addr, || {
         lookup(addr).map(drop)

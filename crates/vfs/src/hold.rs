@@ -4,12 +4,13 @@ use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::ops::Deref;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use spin::{Mutex, Once};
 
 use crate::cpus::{self, Heat};
 use crate::mount::Mount;
-use crate::Path;
+use crate::{sleepy, Path};
 
 /// Keeps a mount alive. Only paths in use keep it busy.
 pub(crate) enum Hold {
@@ -72,7 +73,7 @@ impl Hold {
     /// mounts below are no busier either.
     pub fn mountpoint(&self) -> Option<Path> {
         match self {
-            Hold::Listed(entry) => entry.mount.with_mountpoint(|at| Path {
+            Hold::Listed(entry) => entry.mount().with_mountpoint(|at| Path {
                 mount: at.mount.listed.hold().unwrap_or_else(|| at.mount.clone()),
                 dentry: at.dentry.clone(),
             }),
@@ -86,7 +87,7 @@ impl Hold {
         match self {
             Hold::Whole(mount) => Some(mount),
             Hold::Part(share) => Arc::into_inner(share).map(|share| share.mount),
-            Hold::Listed(entry) => Arc::into_inner(entry).map(|entry| entry.mount),
+            Hold::Listed(entry) => Arc::into_inner(entry)?.mount.take(),
         }
     }
 
@@ -109,7 +110,7 @@ impl Clone for Hold {
     fn clone(&self) -> Hold {
         self.shares.hold().unwrap_or_else(|| match self {
             // A path retained by a reader is a use in its own right.
-            Hold::Listed(entry) => Hold::Whole(entry.mount.clone()),
+            Hold::Listed(entry) => Hold::Whole(entry.mount().clone()),
             Hold::Whole(mount) => Hold::Whole(mount.clone()),
             // The mount went out of its tree, and this CPU's share with it.
             Hold::Part(share) => Hold::Part(share.clone()),
@@ -123,7 +124,7 @@ impl Deref for Hold {
     #[inline]
     fn deref(&self) -> &Arc<Mount> {
         match self {
-            Hold::Listed(entry) => &entry.mount,
+            Hold::Listed(entry) => entry.mount(),
             Hold::Whole(mount) => mount,
             Hold::Part(share) => &share.mount,
         }
@@ -133,29 +134,75 @@ impl Deref for Hold {
 /// One reference per mount in the namespace, shared by all readers of
 /// the mount table. Readers need no references to the CPU shares.
 pub(crate) struct Entry {
-    mount: Arc<Mount>,
+    /// There until the entry goes.
+    mount: Option<Arc<Mount>>,
+    listed: Arc<Listed>,
+}
+
+impl Entry {
+    fn mount(&self) -> &Arc<Mount> {
+        self.mount.as_ref().expect("an entry has its mount")
+    }
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        // Who waits for this has the last reference to the mount then.
+        drop(self.mount.take());
+        self.listed.let_go();
+    }
 }
 
 /// The entry of a mount while a list or a reader of one has it. A mount that
 /// moves goes back into the list with the same one, as a reader that came
 /// before may still have it.
 #[derive(Default)]
-pub(crate) struct Listed(Mutex<Weak<Entry>>);
+pub(crate) struct Listed {
+    entry: Mutex<Weak<Entry>>,
+    /// How many entries there are, one of which may be on its way out, and
+    /// [`Listed::AWAITED`].
+    entries: AtomicU32,
+}
 
 impl Listed {
-    /// A look at the mount, which does not keep it busy.
+    /// Somebody sleeps until there are no entries.
+    const AWAITED: u32 = 1 << 31;
+
+    /// A look at the mount, which does not keep it busy. Who unmounts it
+    /// waits until the look is over.
     pub fn hold(&self) -> Option<Hold> {
-        self.0.lock().upgrade().map(Hold::Listed)
+        self.entry.lock().upgrade().map(Hold::Listed)
     }
 
-    fn entry(&self, mount: &Arc<Mount>) -> Arc<Entry> {
-        let mut known = self.0.lock();
+    fn entry(self: &Arc<Self>, mount: &Arc<Mount>) -> Arc<Entry> {
+        let mut known = self.entry.lock();
         known.upgrade().unwrap_or_else(|| {
-            let mount = mount.clone();
-            let entry = Arc::new(Entry { mount });
+            self.entries.fetch_add(1, Ordering::Relaxed);
+            let entry = Arc::new(Entry {
+                mount: Some(mount.clone()),
+                listed: self.clone(),
+            });
             *known = Arc::downgrade(&entry);
             entry
         })
+    }
+
+    fn let_go(&self) {
+        if self.entries.fetch_sub(1, Ordering::Release) == Self::AWAITED | 1 {
+            sleepy::wake(self.entries.as_ptr() as usize);
+        }
+    }
+
+    /// Sleeps until nobody looks at the mount, which is in no list and so
+    /// gets no more looks. The caller has no lock and does not look at one
+    /// itself.
+    pub fn wait_for_looks(&self) {
+        while self.entries.load(Ordering::Acquire) & !Self::AWAITED != 0 {
+            let there = self.entries.fetch_or(Self::AWAITED, Ordering::Acquire);
+            if there & !Self::AWAITED != 0 {
+                sleepy::wait(&self.entries, there | Self::AWAITED);
+            }
+        }
     }
 }
 
@@ -175,9 +222,15 @@ impl Member {
         !self.shares.is_empty()
     }
 
+    /// The shares of the mount. Without these each goes with its last hold,
+    /// and no hold is made at one that has none.
+    pub fn take_shares(&mut self) -> Vec<Arc<Share>> {
+        core::mem::take(&mut self.shares)
+    }
+
     /// Gives the mount a share for each CPU.
     pub fn split(&mut self) {
-        let mount = &self.entry.mount;
+        let mount = self.entry.mount();
         mount.shares.each.call_once(|| {
             let share = || Share {
                 mount: mount.clone(),
@@ -203,7 +256,7 @@ impl Deref for Member {
     type Target = Arc<Mount>;
 
     fn deref(&self) -> &Arc<Mount> {
-        &self.entry.mount
+        self.entry.mount()
     }
 }
 
@@ -215,4 +268,12 @@ pub(crate) fn holders(mount: &Arc<Mount>) -> usize {
     // Each is in the list and, for now, here.
     let of_shares = shares.iter().map(|share| Arc::strong_count(share) - 2);
     of_shares.sum::<usize>() + Arc::strong_count(mount) - shares.len() - 1
+}
+
+/// Whether `references` of the caller and the one of the list it is in are
+/// all that `mount` has. The list no longer has its shares. Then this misses
+/// none, unlike [`holders`]: no hold comes to a share without any, so once
+/// each was seen without they stay so, and the mount itself counts all.
+pub(crate) fn is_free(mount: &Arc<Mount>, references: usize) -> bool {
+    mount.shares.living().is_empty() && Arc::strong_count(mount) == references + 1
 }

@@ -317,7 +317,7 @@ impl Drop for NsRef {
         let Some(ns) = self.0.take().and_then(Arc::into_inner) else {
             return;
         };
-        ENDED.lock().push(ns);
+        ENDED.lock().push(ns.for_others());
         // Whoever holds it now lets go after the push, and ends it.
         if let Some(guard) = TREE.try_lock() {
             drop(guard);
@@ -385,6 +385,8 @@ fn spot(dentry: &Arc<Dentry>) -> Spot {
 struct Above {
     on: Arc<Dentry>,
     mount: Weak<Mount>,
+    /// Somebody finds out whether the mount can go, see [`Closed`].
+    is_closed: bool,
     /// Grows with each that comes to sit on another.
     turn: u64,
 }
@@ -573,9 +575,33 @@ impl Mount {
         }
     }
 
-    /// The mount that sits on `dentry` of this one.
+    /// The mount that sits on `dentry` of this one. Waits while somebody
+    /// finds out whether it can go.
     pub(crate) fn on(&self, dentry: &Arc<Dentry>) -> Option<Arc<Mount>> {
+        loop {
+            let above = self.above.read();
+            let there = above.get(&spot(dentry))?;
+            if !there.is_closed {
+                return there.mount.upgrade();
+            }
+            drop(above);
+            drop(tree());
+        }
+    }
+
+    /// The same for who has the tree, whether or not it can go.
+    pub(crate) fn on_in_tree(&self, dentry: &Arc<Dentry>) -> Option<Arc<Mount>> {
         self.above.read().get(&spot(dentry))?.mount.upgrade()
+    }
+
+    /// Closes the mount's place to walks, or opens it.
+    fn close(&self, is_closed: bool) {
+        self.with_mountpoint(|at| {
+            let mut above = at.mount.above.write();
+            if let Some(there) = above.get_mut(&spot(&at.dentry)) {
+                there.is_closed = is_closed;
+            }
+        });
     }
 
     /// Like [`Mount::on`] for a directory from the name table. Its
@@ -592,7 +618,8 @@ impl Mount {
         }
         let above = self.above.read();
         let (_, found) = above.range((number, 0)..=(number, usize::MAX)).next()?;
-        if !current() {
+        // The slow way waits for one that is closed.
+        if !current() || found.is_closed {
             return None;
         }
         found.mount.upgrade()
@@ -629,6 +656,7 @@ impl Mount {
         let above = Above {
             on: at.dentry.clone(),
             mount: Arc::downgrade(self),
+            is_closed: false,
             turn: TURNS.fetch_add(1, Ordering::Relaxed),
         };
         let before = at.mount.above.write().insert(spot(&at.dentry), above);
@@ -740,6 +768,33 @@ impl Mount {
                 None => return false,
             }
         }
+    }
+}
+
+/// Mounts that no walk comes to for as long as this is there. Without that a
+/// walk could take a hold of one between the look at its holds and its
+/// removal, and end the filesystem long after the unmount. The caller has
+/// the tree.
+pub(crate) struct Closed(Vec<Arc<Mount>>);
+
+impl Closed {
+    pub(crate) fn new(mounts: Vec<Arc<Mount>>) -> Closed {
+        mounts.iter().for_each(|mount| mount.close(true));
+        Closed(mounts)
+    }
+}
+
+impl Deref for Closed {
+    type Target = [Arc<Mount>];
+
+    fn deref(&self) -> &[Arc<Mount>] {
+        &self.0
+    }
+}
+
+impl Drop for Closed {
+    fn drop(&mut self) {
+        self.0.iter().for_each(|mount| mount.close(false));
     }
 }
 

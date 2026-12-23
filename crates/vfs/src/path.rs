@@ -141,7 +141,7 @@ impl Path {
 
     /// The same location. One from a listing of the mounts stays part of it
     /// and does not keep its mount busy, as a clone would.
-    pub fn for_look(&self) -> Path {
+    pub(crate) fn for_look(&self) -> Path {
         Path {
             mount: self.mount.for_walk(),
             dentry: self.dentry.clone(),
