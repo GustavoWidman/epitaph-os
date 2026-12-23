@@ -1581,6 +1581,17 @@ pub trait FileSystem: Send + Sync {
         None
     }
 
+    /// The name that people gave the filesystem, with zeros after its end, if
+    /// it has room for one.
+    fn label(&self) -> Option<[u8; 16]> {
+        None
+    }
+
+    /// Gives the filesystem another label, on its disk too.
+    fn set_label(&self, _label: [u8; 16]) -> Result<()> {
+        Err(Errno::ENOTTY)
+    }
+
     /// The number of the inode that `handle` names, if it is still there.
     fn inode_of(&self, handle: &Handle) -> Option<u64> {
         let inode = self.by_handle(handle).ok()?;

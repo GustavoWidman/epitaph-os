@@ -29,6 +29,7 @@ mod dir;
 mod extent;
 mod in_place;
 mod inode;
+mod names;
 mod ops;
 mod search;
 mod trim;

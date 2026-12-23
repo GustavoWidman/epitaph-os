@@ -64,6 +64,7 @@ pub(super) const TESTS: &[Test] = &[
     ("ext4_unlinked_while_open", ext4_unlinked_while_open),
     ("ext4_room_beside_others", ext4_room_beside_others),
     ("ext4_inode_beside_others", ext4_inode_beside_others),
+    ("ext4_label_beside_a_remount", ext4_label_beside_a_remount),
     ("ext4_too_large_for_a_commit", ext4_too_large_for_a_commit),
     ("ext4_short_of_memory", ext4_short_of_memory),
     ("ext4_blocks_for_others", ext4_blocks_for_others),
@@ -1672,7 +1673,7 @@ fn ext4_room_beside_others() -> TestResult {
                 // Somebody else commits first.
                 Point::NoRoom => drop(fs.sync()),
                 Point::Turn if turns.fetch_add(1, Ordering::Relaxed) < tries => other.work(),
-                Point::Turn => {}
+                _ => {}
             }
         };
         let made = with_pauses(hook, || mine.fallocate(FallocFlags(0), 0, len));
@@ -1733,7 +1734,7 @@ fn ext4_inode_beside_others() -> TestResult {
         move |point| match point {
             Point::NoRoom => drop(root.unlink(b"file-0")),
             Point::Turn if turns.fetch_add(1, Ordering::Relaxed) == 0 => other.work(),
-            Point::Turn => {}
+            _ => {}
         }
     };
     let made = with_pauses(hook, || create(b"mine"));
@@ -1742,6 +1743,34 @@ fn ext4_inode_beside_others() -> TestResult {
     other.end()?;
     check(made.is_ok(), "somebody else took the inode")?;
     check(removed.is_ok(), "unlink failed")?;
+    fs.unmounted();
+    Ok(())
+}
+
+/// A label that comes while the filesystem becomes read-only is refused, and
+/// the disk stays as it is.
+fn ext4_label_beside_a_remount() -> TestResult {
+    let (device, _) = ram_device(writable_image(), 128);
+    let mount = || {
+        ext4fs::mount(device.clone(), b"ram".to_vec(), false)
+            .map_err(|_| "the image did not mount read-write")
+    };
+    let fs = mount()?;
+    let old = fs.label();
+    let hook = {
+        let fs = fs.clone();
+        move |point| {
+            if point == ext4fs::pause::Point::Superblocks {
+                let _ = fs.remount(true);
+            }
+        }
+    };
+    let made = with_pauses(hook, || fs.set_label(*b"sixteen letters!"));
+    check(made == Err(Errno::EROFS), "a label for a read-only disk")?;
+    check(fs.label() == old, "the label is another one")?;
+    fs.unmounted();
+    let fs = mount()?;
+    check(fs.label() == old, "the disk has the label")?;
     fs.unmounted();
     Ok(())
 }
