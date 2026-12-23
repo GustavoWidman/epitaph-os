@@ -232,6 +232,7 @@ numbers! {
     sched_get_priority_max 146 125
     sched_get_priority_min 147 126
     sched_getattr 315 275
+    sched_getaffinity 204 123
     sched_getparam 143 121
     sched_getscheduler 145 120
     sched_rr_get_interval 148 127

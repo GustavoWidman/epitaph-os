@@ -658,12 +658,15 @@ pub fn execveat(
     Ok(0)
 }
 
-/// The process the caller knows as `pid`, for the calls where 0 means the caller.
+/// The process that the caller knows as `pid` or that has a thread it knows as
+/// that, for the calls where 0 means the caller.
 pub(super) fn process_or_self(pid: Pid) -> Result<Arc<Process>> {
     match pid {
         0 => Ok(current().process().clone()),
         pid if pid < 0 => Err(Errno::ESRCH),
-        pid => process::find_here(pid).ok_or(Errno::ESRCH),
+        pid => process::named(pid)
+            .and_then(process::find_any)
+            .ok_or(Errno::ESRCH),
     }
 }
 
@@ -675,13 +678,11 @@ pub fn setpgid(pid: Pid, pgid: Pid) -> Result {
     if pgid < 0 || (pgid == 0 && pid < 0) {
         return Err(Errno::EINVAL);
     }
-    let target = process_or_self(pid).map_err(|err| {
-        if pid > 0 && find_thread(None, pid).is_ok() {
-            Errno::EINVAL
-        } else {
-            err
-        }
-    })?;
+    let target = process_or_self(pid)?;
+    // A thread cannot go without its process.
+    if pid != 0 && process::named(pid) != Some(target.pid()) {
+        return Err(Errno::EINVAL);
+    }
     if !Arc::ptr_eq(&target, &caller) && !caller.is_parent_of(&target) {
         return Err(Errno::ESRCH);
     }
