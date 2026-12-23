@@ -677,7 +677,7 @@ impl MountNs {
             {
                 return Err(Errno::EINVAL)
             }
-            false if has_locked_under(from)? => return Err(Errno::EINVAL),
+            false if from.mount.has_locked_under(&from.dentry) => return Err(Errno::EINVAL),
             false => alloc::vec![from.mount.copy(&from.dentry, how)],
         };
         copy[0].lock(false);
@@ -706,7 +706,7 @@ impl MountNs {
             }
             cred.require_in(&ns.owner, Capability::SysAdmin)?;
         }
-        if has_locked_under(from)? {
+        if from.mount.has_locked_under(&from.dentry) {
             return Err(Errno::EINVAL);
         }
         Ok(from.apart())
@@ -1332,14 +1332,6 @@ fn lock_tree(tree: &[Arc<Mount>]) {
         mount.keep_flags();
         mount.lock(index != 0);
     }
-}
-
-fn has_locked_under(path: &Path) -> Result<bool> {
-    let children = path.mount.children()?;
-    Ok(children.iter().any(|child| {
-        let at = child.mountpoint().expect("a child has a place");
-        child.is_locked() && at.dentry.is_within(&path.dentry)
-    }))
 }
 
 /// Whether it is a directory without anything in it.

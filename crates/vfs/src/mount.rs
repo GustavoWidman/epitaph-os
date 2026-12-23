@@ -346,6 +346,9 @@ pub(crate) struct Mount {
     /// Came from a more privileged namespace together with the mount below,
     /// and so may not show what it covers.
     locked: AtomicBool,
+    /// Whether a locked mount sits on this one, or did. [`Mount::put`] and
+    /// [`Mount::lock`] mark it, with the tree or before others know the mount.
+    has_locked: AtomicBool,
     /// Marked by MNT_EXPIRE and not visited since.
     pub(crate) expiring: AtomicBool,
     /// The user namespace whose ids own the files, if it is an ID-mapped
@@ -415,6 +418,7 @@ impl Mount {
             usage: Usage::new(flags),
             kept_flags: AtomicU32::new(0),
             locked: AtomicBool::new(false),
+            has_locked: AtomicBool::new(false),
             expiring: AtomicBool::new(false),
             owners: Once::new(),
             place: RwLock::default(),
@@ -521,6 +525,39 @@ impl Mount {
 
     pub(crate) fn lock(&self, locked: bool) {
         self.locked.store(locked, Ordering::Relaxed);
+        if locked {
+            self.with_mountpoint(|at| at.mount.has_locked.store(true, Ordering::Relaxed));
+        }
+    }
+
+    /// Whether a locked mount sits on `dentry` of this one or below that. The
+    /// caller has the tree.
+    pub(crate) fn has_locked_under(&self, dentry: &Arc<Dentry>) -> bool {
+        // How many are held at a time, as there is no limit to their number.
+        const SOME: usize = 128;
+        // Most mounts have none.
+        if !self.has_locked.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut next = (0, 0);
+        loop {
+            let mut some = Vec::with_capacity(SOME);
+            let mut last = None;
+            for (spot, above) in self.above.read().range(next..).take(SOME) {
+                last = Some(*spot);
+                some.extend(above.mount.upgrade());
+            }
+            let covers = |at: &Path| at.dentry.is_within(dentry);
+            let mut locked = some.iter().filter(|mount| mount.is_locked());
+            if locked.any(|mount| mount.with_mountpoint(covers) == Some(true)) {
+                return true;
+            }
+            // No dentry has the last address.
+            next = match last {
+                Some((number, address)) => (number, address + 1),
+                None => return false,
+            };
+        }
     }
 
     pub(crate) fn mountpoint(&self) -> Option<Path> {
@@ -659,6 +696,9 @@ impl Mount {
             is_closed: false,
             turn: TURNS.fetch_add(1, Ordering::Relaxed),
         };
+        if self.is_locked() {
+            at.mount.has_locked.store(true, Ordering::Relaxed);
+        }
         let before = at.mount.above.write().insert(spot(&at.dentry), above);
         // One that went without being taken off.
         if before.is_none() {
