@@ -5,7 +5,7 @@ use alloc::{sync::Arc, vec::Vec};
 use core::ops::Range;
 
 use buffer::{Buffer, Bytes};
-use net::{bytes::Checksum, gso, Packet, Payload};
+use net::{bytes::Checksum, charge, gso, Packet, Payload};
 use wireguard::{
     inner,
     message::Data,
@@ -48,6 +48,13 @@ impl Batch {
         charge: None,
     };
 
+    /// Takes no more of the send buffer of the socket that it is from.
+    pub fn let_go(&mut self) {
+        if let Some(packet) = &mut self.packet {
+            packet.charge = None;
+        }
+    }
+
     /// The memory that it takes until it left.
     pub fn bytes(&self) -> usize {
         bytes_of(self.packet.as_ref().map_or(0, Packet::len), self.messages)
@@ -82,6 +89,8 @@ pub struct Sealed {
     /// It is a sign of life.
     pub empty: bool,
     pub charge: Option<Charge>,
+    /// What the packet takes of the send buffer of the socket that it is from.
+    pub buffer: Option<charge::Charge>,
 }
 
 /// Where the messages of a batch go. A packet is copied once, into the
@@ -121,12 +130,13 @@ pub fn seal(work: ToSeal) -> Option<Sealed> {
     let ToSeal { ready, mtu } = work;
     let Ready { key, first, packet } = ready;
     let Batch {
-        packet,
+        mut packet,
         messages,
         class,
         charge,
     } = packet;
     let empty = packet.is_none();
+    let buffer = packet.as_mut().and_then(|packet| packet.charge.take());
     let packets = match packet {
         None => Vec::from([Packet::from_pieces(Payload::new())]),
         Some(packet) => match packet.gso {
@@ -173,6 +183,7 @@ pub fn seal(work: ToSeal) -> Option<Sealed> {
         class,
         empty,
         charge,
+        buffer,
     })
 }
 
