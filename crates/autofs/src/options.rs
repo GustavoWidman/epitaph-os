@@ -27,13 +27,24 @@ pub struct Options {
 pub struct Shown {
     oldest: u32,
     newest: u32,
-    /// `offset` instead of `direct`.
-    is_offset: bool,
+    kind: Type,
     /// Only what makes the daemon mount something counts as a use, and not
     /// each walk into the mount.
     pub is_strict: bool,
     /// Tools leave the mount out of what they show.
     is_ignored: bool,
+}
+
+/// Where in an autofs something is mounted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Type {
+    /// On the names in its root.
+    #[default]
+    Indirect,
+    /// On its root.
+    Direct,
+    /// The same, for an autofs within what is mounted on another.
+    Offset,
 }
 
 /// The options as they are given, of which some may be missing.
@@ -45,7 +56,7 @@ struct Given {
     gid: Option<u32>,
     oldest: Option<u32>,
     newest: Option<u32>,
-    is_offset: Option<bool>,
+    kind: Type,
     is_strict: bool,
     is_ignored: bool,
 }
@@ -62,9 +73,9 @@ impl Given {
                 Some(("gid", value)) => given.gid = Some(number(value)?),
                 Some(("minproto", value)) => given.oldest = Some(number(value)?),
                 Some(("maxproto", value)) => given.newest = Some(number(value)?),
-                None if option == "direct" => given.is_offset = Some(false),
-                None if option == "offset" => given.is_offset = Some(true),
-                None if option == "indirect" => given.is_offset = None,
+                None if option == "direct" => given.kind = Type::Direct,
+                None if option == "offset" => given.kind = Type::Offset,
+                None if option == "indirect" => given.kind = Type::Indirect,
                 None if option == "strictexpire" => given.is_strict = true,
                 None if option == "ignore" => given.is_ignored = true,
                 _ => return Err(Errno::EINVAL),
@@ -81,9 +92,8 @@ pub fn check(text: &[u8]) -> Result<(), Errno> {
 }
 
 impl Options {
-    /// `EINVAL` for an option that autofs does not have, for a daemon that
-    /// does not speak protocol 5, and for an indirect autofs, which is what
-    /// one without `direct` or `offset` is.
+    /// `EINVAL` for an option that autofs does not have, and for a daemon
+    /// that does not speak protocol 5.
     pub fn parse(text: &[u8]) -> Result<Options, Errno> {
         let given = Given::parse(text)?;
         let oldest = given.oldest.unwrap_or(OLDEST);
@@ -99,7 +109,7 @@ impl Options {
             shown: Shown {
                 oldest,
                 newest,
-                is_offset: given.is_offset.ok_or(Errno::EINVAL)?,
+                kind: given.kind,
                 is_strict: given.is_strict,
                 is_ignored: given.is_ignored,
             },
@@ -138,12 +148,17 @@ pub struct Current {
 }
 
 impl Shown {
-    /// `AUTOFS_TYPE_DIRECT` or `AUTOFS_TYPE_OFFSET`.
+    /// The number that `AUTOFS_TYPE_*` has for its type.
     pub fn kind(&self) -> u32 {
-        match self.is_offset {
-            true => 4,
-            false => 2,
+        match self.kind {
+            Type::Indirect => 1,
+            Type::Direct => 2,
+            Type::Offset => 4,
         }
+    }
+
+    pub fn is_indirect(&self) -> bool {
+        self.kind == Type::Indirect
     }
 
     /// The options as `/proc/mounts` shows them, each after a comma.
@@ -164,7 +179,11 @@ impl Shown {
             now.timeout,
             self.oldest,
             self.newest,
-            if self.is_offset { "offset" } else { "direct" }
+            match self.kind {
+                Type::Indirect => "indirect",
+                Type::Direct => "direct",
+                Type::Offset => "offset",
+            }
         );
         if self.is_strict {
             text += ",strictexpire";

@@ -19,7 +19,7 @@ impl Asked {
         let words = bytes.as_chunks().0;
         let word = |at: usize| u32::from_ne_bytes(words[at]);
         let mut kinds = [Kind::Missing, Kind::Expire].into_iter();
-        let kind = kinds.find(|kind| kind.number() == word(1))?;
+        let kind = kinds.find(|kind| kind.number(false) == word(1))?;
         (word(0) == crate::PROTOCOL).then(|| Asked {
             kind,
             token: word(2),
@@ -41,11 +41,13 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// `autofs_ptype_missing_direct` or `autofs_ptype_expire_direct`.
-    const fn number(self) -> u32 {
-        match self {
-            Kind::Missing => 5,
-            Kind::Expire => 6,
+    /// `autofs_ptype_missing_*` or `autofs_ptype_expire_*`.
+    const fn number(self, is_indirect: bool) -> u32 {
+        match (self, is_indirect) {
+            (Kind::Missing, true) => 3,
+            (Kind::Expire, true) => 4,
+            (Kind::Missing, false) => 5,
+            (Kind::Expire, false) => 6,
         }
     }
 }
@@ -64,14 +66,16 @@ pub struct Requester {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Packet<'a> {
     pub kind: Kind,
+    /// Of an indirect autofs.
+    pub is_indirect: bool,
     /// Names the request in the answer. Never 0.
     pub token: u32,
     /// The device number of the autofs, and the inode number of its root.
     pub dev: u32,
     pub ino: u64,
     pub requester: Requester,
-    /// Tells the directory from others of the same daemon. A longer one is
-    /// cut off.
+    /// The name in an indirect autofs. For another it tells the directory
+    /// from others of the same daemon. A longer one is cut off.
     pub name: &'a [u8],
 }
 
@@ -89,7 +93,7 @@ impl Packet<'_> {
             .map(|half| u32::from_ne_bytes(half.try_into().expect("half of eight bytes")));
         let words = [
             crate::PROTOCOL,
-            self.kind.number(),
+            self.kind.number(self.is_indirect),
             self.token,
             self.dev,
             ino_first,

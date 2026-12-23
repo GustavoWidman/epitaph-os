@@ -9,7 +9,7 @@ use abi::{AtFlags, Errno, OpenFlags, AT_FDCWD};
 use cred::Capability;
 use vfs::{FileOps, OpenFile, Path, PollEvents, Result};
 
-use super::{directory, Directory};
+use super::{autofs, Shared};
 use crate::{
     dev::mem,
     fs::vfs,
@@ -65,7 +65,7 @@ fn serve(command: Command, header: &mut Header, path: &[u8]) -> Result<u64> {
         file => file?,
     };
     let at = file.path().ok_or(Errno::EINVAL)?;
-    let autofs = directory(at).ok_or(Errno::EINVAL)?;
+    let autofs = autofs(at).ok_or(Errno::EINVAL)?;
     if command != Command::Catatonic && !autofs.obeys_caller() {
         return Err(Errno::EACCES);
     }
@@ -76,7 +76,7 @@ fn serve(command: Command, header: &mut Header, path: &[u8]) -> Result<u64> {
         Command::Fail => autofs.answer(header.word(0), Err(header.failure()))?,
         Command::SetPipe => autofs.take_over(header.word(0) as i32)?,
         Command::Catatonic => autofs.lose(None),
-        // Only a directory within an autofs has a timeout of its own.
+        // Only a name in an autofs has a timeout of its own.
         Command::Timeout if !path.is_empty() => return Err(Errno::EINVAL),
         Command::Timeout => {
             let seconds = header.number();
@@ -85,23 +85,23 @@ fn serve(command: Command, header: &mut Header, path: &[u8]) -> Result<u64> {
         }
         Command::Requester => {
             find(path, |other| other.dev().encode() == autofs.dev.encode())?;
-            let (uid, gid) = autofs.now.lock().place.owner();
+            let (uid, gid) = autofs.root.place.lock().owner();
             let users = &process::cred().user_ns;
             header.set_words([users.shown_uid(uid), users.shown_gid(gid)]);
         }
         Command::Expire => autofs.expire(at, header.word(0))?,
         Command::AskUnmount => header.set_word((!at.is_used_by_others()).into()),
-        Command::IsMountPoint => return is_covered(header, path, &autofs),
+        Command::IsMountPoint => return is_covered(header, path, autofs),
         Command::Version | Command::OpenMount | Command::CloseMount => {}
     }
     Ok(0)
 }
 
-impl Directory {
+impl Shared {
     /// Whether the caller is of the daemon, or there is none.
     fn obeys_caller(&self) -> bool {
         let now = self.now.lock();
-        !now.state.has_daemon() || current().process().group().pgid == now.pgrp
+        !now.state.has_daemon() || now.is_of_daemon(current().process())
     }
 }
 
@@ -119,7 +119,7 @@ fn look_up(path: &[u8], follow: bool) -> Result<Path> {
 fn find(path: &[u8], suits: impl Fn(&Path) -> bool) -> Result<Path> {
     let mut at = look_up(path, false)?;
     while at.is_mount_root() {
-        if directory(&at).is_some() && suits(&at) {
+        if autofs(&at).is_some() && suits(&at) {
             return Ok(at);
         }
         at = at.beneath().ok_or(Errno::ENOENT)?;
@@ -142,7 +142,7 @@ fn open(path: &[u8], dev: u32) -> Result<i32> {
 fn is_mount_point(header: &mut Header, path: &[u8]) -> Result<u64> {
     let wanted = header.word(0);
     header.set_words([0, 0]);
-    let suits = |at: &Path| directory(at).is_some_and(|it| it.shown.kind() & wanted != 0);
+    let suits = |at: &Path| autofs(at).is_some_and(|it| it.shown.kind() & wanted != 0);
     let at = match wanted {
         0 => look_up(path, true)?,
         _ => find(path, suits)?,
@@ -153,12 +153,12 @@ fn is_mount_point(header: &mut Header, path: &[u8]) -> Result<u64> {
     Ok(is_root.into())
 }
 
-/// Whether something is mounted on `autofs` where it is at `path`.
-fn is_covered(header: &mut Header, path: &[u8], autofs: &Directory) -> Result<u64> {
+/// Whether something is mounted in `autofs` where it is at `path`.
+fn is_covered(header: &mut Header, path: &[u8], autofs: &Shared) -> Result<u64> {
     header.set_words([0, 0]);
     let at = find(path, |at| at.dev().encode() == autofs.dev.encode())?;
     let above = at.above();
     let magic = above.as_ref().map_or(0, |above| magic_of(above) as u32);
     header.set_words([at.dev().encode() as u32, magic]);
-    Ok(above.is_some().into())
+    Ok(at.has_mounts().into())
 }

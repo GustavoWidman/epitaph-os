@@ -8,9 +8,11 @@
 //! been idle for a while, the kernel tells it the same way to let it
 //! [expire](packet::Kind::Expire).
 //!
-//! This is protocol 5 of Linux for `direct` and `offset` mounts, whose root
-//! is the one directory that anything is mounted on: what the pipe carries
-//! ([`packet`]), the calls on `/dev/autofs` ([`control`]), the options of a
+//! This is protocol 5 of Linux. Its `direct` and `offset` mounts have a root
+//! that is the one directory something is mounted on. In an `indirect` one
+//! that is each name in the root ([`names`]), and the daemon makes a missing
+//! one for who asks for it. Here is what the pipe carries ([`packet`]), the
+//! calls on `/dev/autofs` ([`control`]), the options of a
 //! mount ([`options`]), what the daemon has yet to answer ([`requests`]) and
 //! what one goes through ([`state`]).
 

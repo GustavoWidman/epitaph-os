@@ -2,6 +2,7 @@ use autofs::packet::{Asked, Kind, Packet, Requester, SIZE};
 
 const PACKET: Packet = Packet {
     kind: Kind::Missing,
+    is_indirect: false,
     token: 7,
     dev: 0x2a,
     ino: 0x1_0000_0002,
@@ -35,6 +36,22 @@ fn a_packet_is_laid_out_as_the_daemon_reads_it() {
 fn an_expiry_has_a_type_of_its_own() {
     let kind = Kind::Expire;
     assert_eq!(word(&Packet { kind, ..PACKET }.encode(), 4), 6);
+}
+
+#[test]
+fn an_indirect_autofs_has_types_of_its_own() {
+    for (kind, number) in [(Kind::Missing, 3), (Kind::Expire, 4)] {
+        let packet = Packet {
+            kind,
+            is_indirect: true,
+            name: b"home",
+            ..PACKET
+        };
+        let bytes = packet.encode();
+        assert_eq!((word(&bytes, 4), word(&bytes, 40)), (number, 4));
+        assert_eq!(&bytes[44..49], b"home\0");
+        assert_eq!(Asked::decode(&bytes), None);
+    }
 }
 
 #[test]

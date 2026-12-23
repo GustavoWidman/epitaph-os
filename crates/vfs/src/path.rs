@@ -147,6 +147,11 @@ impl Path {
         echoes.map_or(true, |echoes| echoes.iter().any(|echo| holders(echo) > 1))
     }
 
+    /// Whether anything is mounted on the mount that this is in.
+    pub fn has_mounts(&self) -> bool {
+        self.mount.has_children()
+    }
+
     /// Whether anybody uses what is mounted here, or what would go with it
     /// in the other trees that hear of it. So it is without the memory to
     /// find out.

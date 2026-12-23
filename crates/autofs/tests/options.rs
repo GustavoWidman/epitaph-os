@@ -47,13 +47,27 @@ fn all_options_are_shown_again() {
 }
 
 #[test]
+fn an_autofs_is_indirect_unless_it_says_otherwise() {
+    // This is how `automount` asks for the protocol.
+    let text = "fd=4,pgrp=1,minproto=3,maxproto=5";
+    for (text, kind) in [
+        (text.into(), 1),
+        (format!("{text},indirect"), 1),
+        (format!("{text},direct,indirect"), 1),
+        (format!("{text},indirect,direct"), 2),
+    ] {
+        let shown = parse(&text).unwrap().shown;
+        assert_eq!((shown.kind(), shown.is_indirect()), (kind, kind == 1));
+        let word = if kind == 1 { ",indirect," } else { ",direct," };
+        assert!(shown.text(&NOW).contains(word), "{text}");
+    }
+}
+
+#[test]
 fn what_is_missing_unknown_or_no_number_is_refused() {
     for wrong in [
         "",
         "direct",
-        "fd=42",
-        "fd=42,indirect",
-        "fd=42,direct,indirect",
         "fd=42,direct,minproto=6",
         "fd=42,direct,maxproto=4",
         "fd=42,direct,size=1",

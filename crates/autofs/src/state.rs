@@ -13,14 +13,27 @@ const IMMEDIATE: u32 = 1;
 /// Nor at whether somebody uses it: `AUTOFS_EXP_FORCED`.
 const FORCED: u32 = 4;
 
+/// What is at a place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum There {
+    /// No directory yet. Whoever comes wants one.
+    Nothing,
+    /// An empty directory, for something to be mounted on.
+    Bare,
+    /// A directory that something is mounted on.
+    Covered,
+    /// Something instead of a mount: a symlink, or a directory with others
+    /// in it.
+    Made,
+}
+
 /// Someone who is not the daemon, at a place where something is to be
 /// mounted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Visit<'a> {
     /// Of the place, empty for the root.
     pub name: &'a [u8],
-    /// Something is mounted there.
-    pub is_covered: bool,
+    pub there: There,
     /// Something is to be mounted for them.
     pub wants: bool,
 }
@@ -132,9 +145,9 @@ impl<S: Clone> State<S> {
                 Kind::Expire => Step::Outlast(token),
             };
         }
-        match self.has_daemon && visit.is_covered {
-            true => Step::Enter,
-            false => Step::Pass,
+        match visit.there {
+            There::Covered if self.has_daemon => Step::Enter,
+            _ => Step::Pass,
         }
     }
 
@@ -144,7 +157,12 @@ impl<S: Clone> State<S> {
 
     /// Whether someone who comes like that would make a new request.
     pub fn asks(&self, visit: &Visit) -> bool {
-        self.has_daemon && !visit.is_covered && visit.wants && self.pending(visit).is_none()
+        let lacks = match visit.there {
+            There::Nothing => true,
+            There::Bare => visit.wants,
+            There::Covered | There::Made => false,
+        };
+        self.has_daemon && lacks && self.pending(visit).is_none()
     }
 
     /// Whether someone who comes like that would have to wait.
