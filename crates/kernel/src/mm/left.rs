@@ -10,10 +10,10 @@ use handover::{
     bitmap::free_runs,
     page::{self, Handover, Page, Piece, Pieces, Place},
     section::Sum,
-    Error, Record, Why,
+    Error, Record, Surroundings, Why,
 };
 
-use super::{frame, memory_map, PhysAddr, PAGE_SIZE};
+use super::{frame, memory_map, PhysAddr, PAGE_SIZE, USER_END};
 use crate::sync::IrqSpinLock;
 
 const WORD: usize = size_of::<u64>();
@@ -78,9 +78,10 @@ impl<'a> Left<'a> {
         Record::read(&bytes, sum)
     }
 
-    /// Reads the record and makes free memory of the pages that it and the
-    /// bitmap are in. Only once there is a heap, and before anyone but this
-    /// kernel's start takes memory.
+    /// Reads the record, checks it, and makes free memory of the pages that it
+    /// and the bitmap are in. The frames of its programs have one owner each,
+    /// which is whoever goes on with them. Only once there is a heap, and
+    /// before anyone but this kernel's start takes memory.
     pub fn take_over(self) -> Result<(), Error> {
         let fail = |why| Error {
             part: "record",
@@ -88,7 +89,10 @@ impl<'a> Left<'a> {
         };
         let record = self.record()?;
         if !record.processes.is_empty() {
-            return Err(fail("programs, which this kernel cannot go on with"));
+            record.check(Surroundings {
+                user_end: USER_END,
+                take: &mut self.programs_frames(),
+            })?;
         }
         // The lists are read to the end before the first page of them is free.
         let mut own = Vec::new();
@@ -101,6 +105,23 @@ impl<'a> Left<'a> {
         }
         *RECORD.lock() = Some(record);
         Ok(())
+    }
+
+    /// Takes a frame for a program, by its number.
+    fn programs_frames(&self) -> impl FnMut(u64) -> bool + '_ {
+        // The next one is mostly in the same range of the map.
+        let mut last = 0..0;
+        move |frame| {
+            let frame = frame as usize;
+            if !last.contains(&frame) {
+                let mut usable = map::usable(self.memory_map());
+                let Some(range) = usable.find(|range| range.contains(&frame)) else {
+                    return false;
+                };
+                last = range;
+            }
+            frame::go_on_with(frame)
+        }
     }
 
     /// Adds the pages of `place` and those that list them to `own`, by number.

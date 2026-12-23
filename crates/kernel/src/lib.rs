@@ -87,6 +87,7 @@ use epitaph_boot::{
     BootInfo, BOOT_INFO_VERSION, RAM_END,
 };
 use errata::leaks::{Leak, NOT_AFFECTED};
+use handover::Record;
 
 use crate::arch::{Arch, Cpu, CurrentArch, Paging, Platform, Serial};
 
@@ -207,7 +208,7 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
     });
     random::start();
 
-    if let Err(err) = sched::spawn_large("init", finish_boot) {
+    if let Err(err) = sched::spawn_large("init", || finish_boot(left)) {
         fail(format_args!("cannot start the init thread: {err:?}"));
     }
     sched::idle()
@@ -223,7 +224,7 @@ fn interruptibly(part: impl FnOnce()) {
 }
 
 #[cfg(feature = "ktest")]
-fn finish_boot() {
+fn finish_boot(_left: Option<Record>) {
     if test::probes() {
         arch::run_probe()
     }
@@ -241,7 +242,7 @@ fn finish_boot() {
 }
 
 #[cfg(not(feature = "ktest"))]
-fn finish_boot() {
+fn finish_boot(left: Option<Record>) {
     dev::rtc::set_wall_clock();
     console::port::start_queue();
     checksum_with_instructions();
@@ -250,7 +251,7 @@ fn finish_boot() {
     netdev::bridge::start();
     psi::start();
     sched::load::start();
-    process::start_init()
+    process::start_init(left)
 }
 
 /// Has the disk filesystems compute their checksums with the CPU's CRC-32C

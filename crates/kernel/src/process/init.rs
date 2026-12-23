@@ -7,15 +7,17 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use abi::{Errno, OpenFlags, AT_FDCWD};
 use cred::Cred;
-use vfs::{Caller, FdTable, FsContext};
+use handover::Record;
+use vfs::{Caller, FdTable, FsContext, Vfs};
 
 use super::{
-    clone::enter_user, exit_thread, limits, pid, table, work, Birth, Completion, Counted,
+    arrive, clone::enter_user, exit_thread, limits, pid, table, work, Birth, Completion, Counted,
     ExitStatus, Group, Mm, Pid, Process, Resources, SignalHandlers, Thread, ThreadSignals,
     NO_ALTSTACK,
 };
 use crate::{
     arch::{CurrentArch, User},
+    cgroup::memory,
     cmdline, epoll,
     exec::{self, Strings},
     fs, inotify, log,
@@ -23,6 +25,7 @@ use crate::{
     namespace::{Identity, Namespaces},
     percpu::CpuSet,
     sched::{self, Task},
+    vdso,
 };
 
 const INIT_ENV: [&[u8]; 3] = [b"PATH=/bin:/sbin", b"HOME=/root", b"TERM=vt100"];
@@ -30,12 +33,22 @@ const INIT_ENV: [&[u8]; 3] = [b"PATH=/bin:/sbin", b"HOME=/root", b"TERM=vt100"];
 /// Mounts the root filesystem and starts PID 1 on a new task,
 /// with descriptors 0, 1 and 2 open on the console. As on Linux, the
 /// console is nobody's controlling terminal until a session leader asks
-/// for it with `TIOCSCTTY`.
-pub fn start_init() {
+/// for it with `TIOCSCTTY`. If the last kernel `left` PID 1, that one goes on
+/// instead.
+pub fn start_init(left: Option<Record>) {
     work::start_orphans();
     let (vfs, rdinit) = fs::init();
     epoll::init();
     inotify::init();
+    let namespaces = Namespaces::initial(vfs.mounts().clone());
+    if let Some(record) = left {
+        if !record.processes.is_empty() {
+            return go_on(record, vfs);
+        }
+        if let Err(error) = namespaces.uts.go_on_as(&record.machine) {
+            crate::fail(format_args!("cannot take the machine's names: {error:?}"));
+        }
+    }
     let number = pid::allocate().expect("no process has taken an id");
     debug_assert_eq!(number.get(), 1);
     let files = Arc::new(FdTable::new(vfs::DEFAULT_NOFILE));
@@ -55,7 +68,6 @@ pub fn start_init() {
             return;
         }
     }
-    let namespaces = Namespaces::initial(vfs.mounts().clone());
     match orphan(&number, None, files, fs_context, namespaces, move || {
         run_init(rdinit)
     }) {
@@ -66,6 +78,22 @@ pub fn start_init() {
         }
         Err(err) => log!(Emergency, "Epitaph init failed: no kernel stack: {err:?}"),
     }
+}
+
+/// Has the first process go on that the last kernel left in `record`. There is
+/// no way back: its memory is nowhere else.
+fn go_on(record: Record, vfs: &Vfs) {
+    // Each frame has one owner so far, for the one place that names it.
+    let mut own = |frame, kind| memory::charge(frame, kind);
+    let arrived = match arrive::first(&record, vfs, &mut own) {
+        Ok(arrived) => arrived,
+        Err(error) => crate::fail(format_args!("cannot go on with the programs: {error}")),
+    };
+    vdso::keep(arrived.objects.all());
+    pid::set_next(record.machine.next_pid);
+    let task = arrived.enter();
+    log!(Info, "Epitaph goes on with its first process");
+    sched::wake(&task);
 }
 
 /// A process of root's without a parent, in the address space `mm` if it is to
