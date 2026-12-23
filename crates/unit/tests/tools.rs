@@ -1340,6 +1340,19 @@ fn a_command_through_a_shell_keeps_its_words_until_it_runs() {
 }
 
 #[test]
+fn an_escape_that_means_nothing_stays_in_a_command() {
+    let mut world = world(&[(
+        "a.service",
+        "[Service]\nExecStart=/daemon a\\ b c\\qd \\x41",
+    )]);
+    world.start("a.service");
+    assert_eq!(
+        world.running("a.service")[0].command,
+        "/daemon a\\ b c\\qd A"
+    );
+}
+
+#[test]
 fn what_processes_run_in_has_the_words_of_systemctl() {
     let mut world = world(&[
         (
