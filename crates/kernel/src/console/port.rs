@@ -360,6 +360,10 @@ pub(super) fn serve() {
         let Some(_port) = PORT.lock_patiently() else {
             return serial().stop_sending();
         };
+        // The timer may have sent in its place meanwhile and turned it off.
+        if SENDER.load(Ordering::Relaxed) != INTERRUPT {
+            return;
+        }
         #[cfg(feature = "ktest")]
         if tap::loses_interrupt() {
             return serial().stop_sending();
