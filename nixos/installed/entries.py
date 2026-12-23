@@ -32,6 +32,8 @@ RESTARTS = 3
 LOADER = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
 # Has the garbage collector keep the NixOS that the machine returns to.
 ROOT = "/nix/var/nix/gcroots/epitaph-nixos"
+# Links to `system-N-link`, where N is the number of the current generation.
+PROFILE = "/nix/var/nix/profiles/system"
 # There is one once a switch on NixOS has chosen what to return to.
 SWITCHED = "/run/epitaph-switched"
 COUNTS = {
@@ -275,18 +277,38 @@ class Fallback:
         self.entry = f"epitaph-nixos-{digest(self.text)[:32]}.conf"
 
 
+def current(machine):
+    """The number of the generation that the system profile is at, or None."""
+    try:
+        link = os.readlink(machine.path(PROFILE))
+    except OSError:
+        return None
+    number = re.fullmatch(r"(?:.*/)?system-(\d+)-link", link)
+    return int(number[1]) if number else None
+
+
 def installed(machine):
-    """The systems that NixOS's entries start, with the fields of the entry."""
+    """The systems that NixOS's entries start, with the fields of the entry.
+    Of generations with the same system, the current one counts, or else the
+    newest. The names of the entries are hashes, whose order says nothing."""
+    now = current(machine)
+
+    def rank(fields):
+        number = fields.get("version", "")
+        number = int(number) if number.isdecimal() else 0
+        return number == now, number
+
     found = {}
     for path in sorted(machine.entries.glob("nixos-*.conf")):
         lines = path.read_text().splitlines()
         fields = {k: v for k, _, v in (line.partition(" ") for line in lines)}
         init = re.search(r"(?:^| )init=(\S+)/init(?: |$)", fields.get("options", ""))
-        if init:
-            files = [l.split(" ", 1)[1] for l in lines if l.startswith(("linux ", "initrd "))]
-            files = [machine.esp / name.lstrip("/") for name in files]
-            room = sum(file.stat().st_size for file in files if file.exists())
-            found[init[1]] = fields | {"id": path.name, "room": room}
+        if not init or init[1] in found and rank(found[init[1]]) >= rank(fields):
+            continue
+        files = [l.split(" ", 1)[1] for l in lines if l.startswith(("linux ", "initrd "))]
+        files = [machine.esp / name.lstrip("/") for name in files]
+        room = sum(file.stat().st_size for file in files if file.exists())
+        found[init[1]] = fields | {"id": path.name, "room": room}
     return found
 
 
