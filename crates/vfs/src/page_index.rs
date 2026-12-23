@@ -5,7 +5,10 @@
 //! tree node stands for 64 pages of a set and 16 of a map, and walking a run
 //! searches the tree once per node instead of once per page.
 
-use alloc::{boxed::Box, collections::BTreeMap};
+use alloc::{
+    boxed::Box,
+    collections::{btree_map::Entry, BTreeMap},
+};
 use core::ops::Range;
 
 const WORD: u64 = u64::BITS as u64;
@@ -285,6 +288,32 @@ impl<T> PageMap<T> {
     pub fn get_mut(&mut self, index: u64) -> Option<&mut T> {
         let (key, at) = place(index);
         self.chunks.get_mut(&key)?[at].as_mut()
+    }
+
+    /// The value at `index`, which goes if `keep` refuses it.
+    pub fn get_if(&mut self, index: u64, keep: impl FnOnce(&mut T) -> bool) -> Option<&mut T> {
+        let (key, at) = place(index);
+        let Entry::Occupied(mut chunk) = self.chunks.entry(key) else {
+            return None;
+        };
+        if keep(chunk.get_mut()[at].as_mut()?) {
+            return chunk.into_mut()[at].as_mut();
+        }
+        chunk.get_mut()[at] = None;
+        self.len -= 1;
+        if chunk.get().iter().all(Option::is_none) {
+            chunk.remove();
+        }
+        None
+    }
+
+    /// What is at `index` and at the indexes after it, as far as the one search
+    /// for `index` reaches, which is 16 of them at most.
+    pub fn near_mut(&mut self, index: u64) -> impl Iterator<Item = Option<&mut T>> {
+        let (key, at) = place(index);
+        let chunk = self.chunks.get_mut(&key);
+        let mut values = chunk.map(|chunk| chunk[at..].iter_mut());
+        (at..CHUNK).map(move |_| values.as_mut()?.next()?.as_mut())
     }
 
     /// Puts `value` at `index` unless a value is there; returns whether it
