@@ -17,8 +17,9 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use ::autofs::{
     options::{Current, Options, Shown},
-    packet::{self, Kind, Packet, Requester},
-    state::{State, Step},
+    packet::{self, Packet, Requester},
+    requests::{New, Request},
+    state::{self, Place, Step, Visit},
     MAGIC,
 };
 use abi::Errno;
@@ -41,6 +42,16 @@ use crate::{
     time,
 };
 
+/// What a pipe says to who needs room in it.
+const ROOM: PollEvents = PollEvents(PollEvents::OUT.0 | PollEvents::WRNORM.0);
+
+/// Has those who watch the heads look again.
+fn wake(heads: impl IntoIterator<Item = Arc<Head>>) {
+    for head in heads {
+        head.notify_all(poll::ALWAYS);
+    }
+}
+
 /// The number of the one inode of each.
 const ROOT: u64 = 1;
 
@@ -58,6 +69,9 @@ fn next_token() -> u32 {
 fn now() -> u64 {
     time::now().as_nanos()
 }
+
+/// Who waits for the answer to a request watches a head of its own.
+type State = state::State<Arc<Head>>;
 
 pub struct Autofs(Arc<Directory>);
 
@@ -83,12 +97,11 @@ impl Autofs {
             user_ns: cred.user_ns.clone(),
             own: Attributes::new(0o755, uid, gid),
             now: IrqSpinLock::new(Now {
-                state: State::new(now()),
+                state: State::new(),
+                place: Place::new(now()),
                 pgrp: daemon.pgrp,
                 daemon: Some(Arc::new(daemon)),
-                unsent: None,
             }),
-            answers: Head::new(),
         }))))
     }
 }
@@ -142,24 +155,19 @@ struct Directory {
     user_ns: UserNs,
     own: Attributes,
     now: IrqSpinLock<Now>,
-    /// Hears of answers.
-    answers: Head,
 }
 
 struct Now {
     state: State,
+    place: Place,
     /// Of the daemon, or of the last.
     pgrp: Pid,
     /// There is one if the state says so.
     daemon: Option<Arc<Daemon>>,
-    /// The request, until the pipe has it.
-    unsent: Option<Unsent>,
 }
 
-struct Unsent {
-    token: u32,
-    packet: [u8; packet::SIZE],
-}
+/// What the name of the one directory is to its requests.
+const ITSELF: &[u8] = b"";
 
 impl Automount for Directory {
     fn arrive(&self, root: &Path, wants: bool) -> Result<bool> {
@@ -180,15 +188,23 @@ impl Automount for Directory {
                 if thread.process().group().pgid == now.pgrp {
                     return Ok(true);
                 }
-                let covered = root.is_covered();
-                let daemon = now.daemon.as_deref();
-                if now.state.asks(covered, wants) && daemon.is_some_and(is_apart) {
+                let visit = Visit {
+                    name: ITSELF,
+                    is_covered: root.is_covered(),
+                    wants,
+                };
+                let asks = now.state.asks(&visit);
+                if asks && now.daemon.as_deref().is_some_and(is_apart) {
                     return Err(Errno::EPERM);
                 }
-                if !sched::may_wait() && now.state.makes_wait(covered, wants) {
+                if !sched::may_wait() && now.state.makes_wait(&visit) {
                     return Err(Errno::EAGAIN);
                 }
-                self.step(&mut now, covered, wants, requester)?
+                // The daemon could not name them.
+                if asks && (requester.pid == 0 || requester.tgid == 0) {
+                    return Err(Errno::ENOENT);
+                }
+                self.step(&mut now, &visit, requester)
             };
             match step {
                 Step::Pass => return Ok(true),
@@ -206,28 +222,31 @@ impl Automount for Directory {
     }
 }
 
+/// A request that the calling thread makes.
+fn new_request(requester: Requester) -> New<Arc<Head>> {
+    let (user, owner) = process::with_cred(|cred| {
+        let user = cred.user_ns.answers_for(cred.uid);
+        (user, (cred.uid, cred.gid))
+    });
+    New {
+        token: next_token(),
+        user,
+        requester,
+        owner,
+        signal: Arc::new(Head::new()),
+    }
+}
+
 impl Directory {
-    /// The caller's next step in the directory, for which there may be a new
-    /// request to send. `ENOENT` for one the daemon could not name.
-    fn step(
-        &self,
-        now: &mut Now,
-        covered: bool,
-        wants: bool,
-        requester: Requester,
-    ) -> Result<Step> {
-        let at = self::now();
-        if now.state.asks(covered, wants) && (requester.pid == 0 || requester.tgid == 0) {
-            return Err(Errno::ENOENT);
-        }
-        let owner = process::with_cred(|cred| (cred.uid, cred.gid));
-        let step = now.state.arrive(at, covered, wants, owner, next_token);
+    /// The caller's next step in the directory.
+    fn step(&self, now: &mut Now, visit: &Visit, requester: Requester) -> Step {
+        let step = now.state.arrive(visit, || new_request(requester));
         match step {
-            Step::Ask(token) => now.unsent = Some(self.request(Kind::Missing, token, requester)),
-            Step::Pass | Step::Enter if !self.shown.is_strict => now.state.touch(at),
+            Step::Ask(_) => now.place.touch(self::now()),
+            Step::Pass | Step::Enter if !self.shown.is_strict => now.place.touch(self::now()),
             _ => {}
         }
-        Ok(step)
+        step
     }
 
     /// `thread` by the numbers that the daemon knows it by.
@@ -241,39 +260,59 @@ impl Directory {
         }
     }
 
-    fn request(&self, kind: Kind, token: u32, requester: Requester) -> Unsent {
-        let packet = Packet {
-            kind,
+    fn packet(&self, token: u32, request: &Request<Arc<Head>>) -> [u8; packet::SIZE] {
+        Packet {
+            kind: request.kind,
             token,
             dev: self.dev.encode() as u32,
             ino: ROOT,
-            requester,
+            requester: request.requester,
             name: format!("{:x}", self.dev.encode()).as_bytes(),
         }
-        .encode();
-        Unsent { token, packet }
+        .encode()
     }
 
-    /// Waits for the answer to the request with `token`, and sends it first
-    /// if nobody has. Whoever waits does, as the one who made it may be gone.
-    /// `EINTR` if the thread is killed.
+    /// Waits for the answer to the request with `token`, for which the
+    /// thread counts as a visitor until then, and writes it first if it has
+    /// a place and nobody has. `EINTR` if the thread is killed.
     fn wait(&self, thread: &Thread, token: u32) -> Result<Result<()>> {
-        let daemon = self.now.lock().daemon.clone();
+        let (daemon, signal) = {
+            let now = self.now.lock();
+            (now.daemon.clone(), now.state.requests.signal(token))
+        };
+        let signal = signal.expect("a request stays while somebody waits for it");
         let task = sched::current();
         let watcher: Arc<dyn Watcher> = task.clone();
-        self.answers.watch(watcher.clone(), poll::ALWAYS);
-        if let Some(daemon) = &daemon {
-            let room = PollEvents::OUT | PollEvents::WRNORM;
-            daemon.pipe.head().watch(watcher.clone(), room);
+        signal.watch(watcher.clone(), poll::ALWAYS);
+        let pipe = daemon.as_ref().map(|daemon| daemon.pipe.head());
+        if let Some(pipe) = pipe {
+            pipe.watch(watcher.clone(), poll::ALWAYS);
         }
+        let mut hears_of_room = false;
         let result = loop {
             // Cleared before the look, so a wake during it is kept.
             task.take_woken();
             if let Some(daemon) = &daemon {
-                self.send(daemon);
+                self.send(daemon, token);
             }
-            if let Some(answer) = self.now.lock().state.answer_to(token) {
+            let (answer, needs_room) = {
+                let requests = &self.now.lock().state.requests;
+                (requests.answer_to(token), requests.needs_room(token))
+            };
+            if let Some(answer) = answer {
                 break Ok(answer);
+            }
+            // Only for as long as that is all it lacks: each read of the
+            // daemon makes room.
+            if let Some(pipe) = pipe.filter(|_| needs_room != hears_of_room) {
+                hears_of_room = needs_room;
+                pipe.unwatch(&watcher);
+                pipe.watch(
+                    watcher.clone(),
+                    if needs_room { ROOM } else { poll::ALWAYS },
+                );
+                // There may have been some before.
+                continue;
             }
             let killed = || signal::is_killed(thread);
             if killed() {
@@ -281,57 +320,60 @@ impl Directory {
             }
             sched::sleep_until_woken(None, || task.is_woken() || killed());
         };
-        if let Some(daemon) = &daemon {
-            daemon.pipe.head().unwatch(&watcher);
+        if let Some(pipe) = pipe {
+            pipe.unwatch(&watcher);
         }
-        self.answers.unwatch(&watcher);
+        signal.unwatch(&watcher);
+        let next = self.now.lock().state.requests.leave(token);
+        wake(next);
         result
     }
 
-    /// Writes the request to the pipe if there is one to send and room for
-    /// it. Without a reader the daemon is gone.
-    fn send(&self, daemon: &Arc<Daemon>) {
+    /// Writes the request with `token` to the pipe if it has a place, nobody
+    /// has written it and there is room. Without a reader the daemon is gone.
+    fn send(&self, daemon: &Arc<Daemon>, token: u32) {
         if !daemon.pipe.has_reader() {
             return self.lose(Some(daemon));
         }
-        let Some(unsent) = self.now.lock().unsent.take() else {
+        let packet = {
+            let mut now = self.now.lock();
+            let request = now.state.requests.to_write(token);
+            request.map(|request| self.packet(token, request))
+        };
+        let Some(packet) = packet else {
             return;
         };
-        match daemon.pipe.write(&unsent.packet) {
-            Ok(true) => {}
-            Ok(false) => {
-                let mut now = self.now.lock();
-                if now.state.answer_to(unsent.token).is_none() {
-                    now.unsent = Some(unsent);
-                }
-            }
+        match daemon.pipe.write(&packet) {
+            Ok(is_written) => self.now.lock().state.requests.written(token, is_written),
             Err(Errno::EPIPE) => self.lose(Some(daemon)),
             Err(err) => {
-                let _ = self.answer(unsent.token, Err(err));
+                let _ = self.answer(token, Err(err));
             }
         }
     }
 
     /// Goes on without a daemon, if it still is `which` where that is given.
     fn lose(&self, which: Option<&Arc<Daemon>>) {
-        let lost = {
+        let (lost, waiting) = {
             let mut now = self.now.lock();
             let is_it = |daemon: &Arc<Daemon>| which.is_none_or(|which| Arc::ptr_eq(which, daemon));
-            let lost = now.daemon.take_if(|daemon| is_it(daemon));
-            if lost.is_some() {
-                now.unsent = None;
-                now.state.lose_daemon();
-            }
-            lost
+            let Some(lost) = now.daemon.take_if(|daemon| is_it(daemon)) else {
+                return;
+            };
+            (lost, now.state.lose_daemon())
         };
-        if lost.is_some() {
-            self.answers.notify_all(poll::ALWAYS);
-        }
+        drop(lost);
+        wake(waiting);
     }
 
     fn answer(&self, token: u32, result: Result<()>) -> Result<()> {
-        self.now.lock().state.answer(now(), token, result)?;
-        self.answers.notify_all(poll::ALWAYS);
+        let answered = {
+            let mut now = self.now.lock();
+            let answered = now.state.answer(token, result)?;
+            now.place.hear(self::now(), &answered, result);
+            answered
+        };
+        wake([answered.signal].into_iter().chain(answered.next));
         Ok(())
     }
 
@@ -370,22 +412,19 @@ impl Directory {
         let requester = self.requester(thread);
         let step = {
             let mut now = self.now.lock();
-            now.state.expire(self::now(), how, used, next_token)?
+            let Now { state, place, .. } = &mut *now;
+            let new = || new_request(requester);
+            state.expire(place, ITSELF, self::now(), how, used, new)?
         };
         let (Step::Ask(token) | Step::Wait(token)) = step else {
             return Err(Errno::EAGAIN);
         };
-        if let Step::Ask(token) = step {
-            // Nobody gets in from here on, but somebody may have before.
-            if is_used() {
-                self.now.lock().state.give_up(self::now(), token);
-                self.answers.notify_all(poll::ALWAYS);
-                return Err(Errno::EAGAIN);
-            }
-            let request = self.request(Kind::Expire, token, requester);
-            let mut now = self.now.lock();
-            if now.state.answer_to(token).is_none() {
-                now.unsent = Some(request);
+        // Nobody gets in from here on, but somebody may have before.
+        if matches!(step, Step::Ask(_)) {
+            match is_used() {
+                // Without a daemon it has its answer.
+                true => drop(self.answer(token, Err(Errno::EAGAIN))),
+                false => self.now.lock().state.requests.written(token, false),
             }
         }
         self.wait(thread, token)?
