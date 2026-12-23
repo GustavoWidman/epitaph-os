@@ -19,10 +19,12 @@ use std::time::{Duration, Instant};
 use cases::fail;
 use cases::identity::become_user;
 use cases::mount_fds::fsopen;
-use cases::namespaces::{unshare, CLONE_NEWIPC, CLONE_NEWNS, CLONE_NEWUSER};
+use cases::namespaces::{
+    mount, unshare, CLONE_NEWIPC, CLONE_NEWNS, CLONE_NEWUSER, MS_BIND, MS_PRIVATE, MS_REC,
+};
 use cases::net::{recv, MSG_DONTWAIT};
 use cases::netlink::{open_of, Request, NLM_F_DUMP};
-use cases::raw::{at, call, text, Sys, CWD, EINVAL, ENOLCK, ENOMEM};
+use cases::raw::{at, call, text, Sys, CWD, EINVAL, ENOLCK, ENOMEM, ENOSPC};
 use disk::written::{must, Rng};
 
 const MIB: usize = 1 << 20;
@@ -30,7 +32,7 @@ const SIGKILL: i32 = 9;
 const FSCONFIG_SET_STRING: u64 = 1;
 
 /// How a program takes memory.
-const HOGS: [&str; 14] = [
+const HOGS: [&str; 15] = [
     "touch",
     "threads",
     "read",
@@ -39,6 +41,7 @@ const HOGS: [&str; 14] = [
     "watchers",
     "arguments",
     "options",
+    "mounts",
     "tables",
     "names",
     "texts",
@@ -81,6 +84,7 @@ const OPTIONS: usize = 200_000;
 const VALUE: usize = 240;
 /// How many threads read a long table at once.
 const READERS: usize = 32;
+const MOUNTS: &str = "/mounts";
 const QUEUES: &str = "/proc/sysvipc/msg";
 const IPC_RMID: u64 = 0;
 const EPOLL_CTL_ADD: u64 = 1;
@@ -245,6 +249,31 @@ fn take_by_options(total: usize) {
             Err(EINVAL | ENOMEM) => break,
             Err(err) => fail(format!("fsconfig: {err}")),
         }
+    }
+    take(total, "touch");
+    drop(held);
+}
+
+/// Mounts all there is once more until a namespace may have no more mounts, as
+/// the root of a user namespace. Then takes most of the memory and has them
+/// copied for another namespace, and takes what is left.
+fn take_by_mounts(total: usize) {
+    must(fs::create_dir_all(MOUNTS), "a place for mounts");
+    become_user(NOBODY, NOBODY, &[]);
+    must_call(unshare(CLONE_NEWUSER | CLONE_NEWNS), "unshare");
+    must_call(mount("", "/", "", MS_REC | MS_PRIVATE), "private mounts");
+    // Each time as many as before.
+    loop {
+        match mount("/", MOUNTS, "", MS_BIND | MS_REC) {
+            Ok(_) => {}
+            Err(ENOSPC) => break,
+            Err(err) => fail(format!("a bind mount: {err}")),
+        }
+    }
+    let held = take_all_but(LEFT);
+    match unshare(CLONE_NEWNS) {
+        Ok(_) | Err(ENOMEM) => {}
+        Err(err) => fail(format!("unshare: {err}")),
     }
     take(total, "touch");
     drop(held);
@@ -515,6 +544,7 @@ fn hog(how: &str) -> ! {
         "watchers" => take_by_waits(total, true),
         "arguments" => take_by_arguments(total),
         "options" => take_by_options(total),
+        "mounts" => take_by_mounts(total),
         "tables" => take_by_tables(total),
         "names" => take_by_names(total),
         "texts" => take_by_texts(total),

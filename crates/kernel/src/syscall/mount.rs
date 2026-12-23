@@ -327,7 +327,7 @@ fn may_show(
 ) -> Result<NewMount> {
     let name = new.name();
     let tells = matches!(name, "proc" | "sysfs") && !mounts.owner().is_initial();
-    if tells && !mounts.shows_all_of(name, flags) {
+    if tells && !mounts.shows_all_of(name, flags)? {
         return Err(Errno::EPERM);
     }
     // There is one of each of these, whoever mounts it.

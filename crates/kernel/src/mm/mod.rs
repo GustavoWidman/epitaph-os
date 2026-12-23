@@ -22,9 +22,9 @@ pub mod user;
 #[cfg(feature = "ktest")]
 pub use cache::with_bytes;
 pub use cache::{drain_if_asked, empty_bytes, CpuCaches};
-pub use heap::{bytes_taken, shared_size};
 #[cfg(feature = "ktest")]
 pub(crate) use heap::{alloc_at_hand, slabs, Slabs, SLAB_SIZES};
+pub use heap::{bytes_taken, shared_size};
 pub use row::{kept_page, Row};
 
 use core::ptr;

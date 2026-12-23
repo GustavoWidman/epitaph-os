@@ -170,6 +170,11 @@ impl Member {
         Hold::Listed(self.entry.clone())
     }
 
+    /// Whether CPUs have shares of the mount, which go with this.
+    pub fn is_split(&self) -> bool {
+        !self.shares.is_empty()
+    }
+
     /// Gives the mount a share for each CPU.
     pub fn split(&mut self) {
         let mount = &self.entry.mount;

@@ -3,9 +3,10 @@
 
 mod common;
 
+use std::cell::Cell;
 use std::hint;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::thread;
 use std::time::Duration;
 
@@ -37,7 +38,7 @@ impl<'a> Seat<'a> {
     fn unshare(&self, owner: UserNs) -> Seat<'a> {
         let fs = self.fs.fork();
         let counted = owner.count(NsKind::Mount, 0).unwrap();
-        let mounts = self.mounts.copy(owner, 2, counted, &fs);
+        let mounts = self.mounts.copy(owner, 2, counted, &fs).unwrap();
         Seat {
             world: self.world,
             mounts,
@@ -534,7 +535,7 @@ fn a_whole_filesystem_is_shown_unless_something_covers_it_for_good() {
     let world = world();
     let first = Seat::first(&world);
     let flags = MountFlags::RELATIME;
-    let shown = |seat: &Seat| seat.mounts.shows_all_of("tmpfs", flags);
+    let shown = |seat: &Seat| seat.mounts.shows_all_of("tmpfs", flags).unwrap();
     first
         .mounts
         .set_flags(&first.at("/"), false, None, |_| flags)
@@ -696,6 +697,164 @@ fn what_a_change_makes_everywhere_fits_or_nothing_changes() {
     assert_eq!((count(), first.shows("/peer9/a")), (before + 401, 3));
     first.unmount("/a/a").unwrap();
     assert_eq!(count(), before);
+}
+
+thread_local! {
+    /// How often there is memory before there is none.
+    static LEFT: Cell<usize> = const { Cell::new(usize::MAX) };
+}
+
+/// What `call` returns, with memory only for the first `steps` times that it
+/// asks for some, and how often it asked.
+fn with_memory<T>(steps: usize, call: impl FnOnce() -> T) -> (T, usize) {
+    vfs::set_room(|_| {
+        let left = LEFT.get().checked_sub(1);
+        left.inspect(|&left| LEFT.set(left)).is_some()
+    });
+    LEFT.set(steps);
+    let result = call();
+    (result, steps - LEFT.replace(usize::MAX))
+}
+
+/// A change that copies many mounts at once.
+type Change = for<'a> fn(&Seat<'a>) -> Result<()>;
+
+/// `/a` and `/b` hear of each other, `/c` hears of both, and `/sub` has a
+/// line of private mounts, which are of the filesystem returned.
+fn with_many(world: &World) -> (Seat<'_>, Weak<Tmpfs>) {
+    let first = Seat::first(world);
+    first.mount("/a", 2).unwrap();
+    first.set("/a", Propagation::Shared);
+    first.bind("/a", "/b").unwrap();
+    first.bind("/a", "/c").unwrap();
+    first.set("/c", Propagation::Slave);
+    let fs = world.tmpfs(3);
+    let mounts = &first.mounts;
+    let flags = MountFlags::default();
+    mounts.mount(&first.at("/sub"), fs.clone(), flags).unwrap();
+    world.mkdir("/sub/sub").unwrap();
+    for _ in 0..150 {
+        let (from, to) = (first.at("/sub"), first.at("sub"));
+        mounts.bind(&from, &to, false).unwrap();
+        first.chdir("sub");
+    }
+    first.chdir("/");
+    (first, Arc::downgrade(&fs))
+}
+
+/// A mount, the one that it is on, and with whom it shares.
+type Shown = (u64, u64, Option<u32>, Option<u32>, bool);
+
+fn all_mounts(seat: &Seat) -> Vec<Shown> {
+    let mut all = Vec::new();
+    seat.mounts.visit_roots(|root| {
+        let groups = root.peer_groups(&seat.fs.root());
+        let (id, parent) = (root.mount_id(), root.parent_mount_id());
+        all.push((id, parent, groups.shared, groups.master, groups.unbindable));
+    });
+    all
+}
+
+fn copied(seat: &Seat, owner: UserNs) -> Result<()> {
+    let counted = owner.count(NsKind::Mount, 0).unwrap();
+    let copy = seat.mounts.copy(owner, 2, counted, &seat.fs.fork());
+    copy.map(|_| ())
+}
+
+#[test]
+fn a_change_without_memory_leaves_no_trace_at_any_step() {
+    let changes: [(&str, Change); 9] = [
+        ("a namespace", |seat| copied(seat, UserNs::INITIAL)),
+        ("a lesser one", |seat| copied(seat, lesser())),
+        ("a bind mount", |seat| seat.bind("/sub", "/sub/sub")),
+        ("one that is heard of", |seat| seat.bind("/sub", "/a/a")),
+        ("a move", |seat| {
+            let (from, to) = (seat.at("/sub/sub"), seat.at("/b/a"));
+            seat.mounts.move_mount(&from, &to)
+        }),
+        ("a tree apart", |seat| {
+            let copy = seat.mounts.copy_apart(&seat.at("/sub"), true);
+            copy.map(|_| ())
+        }),
+        ("sharing", |seat| {
+            let (at, to) = (seat.at("/sub"), Propagation::Shared);
+            seat.mounts.set_propagation(&at, to, true)
+        }),
+        ("an unmount", |seat| {
+            seat.mounts.unmount(seat.at("/sub"), true)
+        }),
+        ("one that is heard of, too", |seat| {
+            seat.mounts.unmount(seat.at("/a"), true)
+        }),
+    ];
+    for (what, change) in changes {
+        let steps = {
+            let world = world();
+            let (first, _) = with_many(&world);
+            let (done, steps) = with_memory(usize::MAX - 1, || change(&first));
+            assert_eq!(done, Ok(()), "{what}");
+            steps
+        };
+        assert!(steps > 2, "{what} asks {steps} times");
+        let world = world();
+        let (first, fs) = with_many(&world);
+        let before = all_mounts(&first);
+        for step in 0..steps {
+            let (done, asked) = with_memory(step, || change(&first));
+            assert_eq!((done, asked), (Err(Errno::ENOMEM), step), "{what}");
+            assert_eq!(all_mounts(&first), before, "{what} after {step} steps");
+        }
+        // The last that leaves a group hears of nobody, unless one is left in
+        // it that no namespace has.
+        for path in ["/a", "/b"] {
+            first.set(path, Propagation::Slave);
+        }
+        assert_eq!(first.groups("/b"), (None, None), "{what}");
+        assert_eq!(first.groups("/c"), (None, None), "{what}");
+        // The line, and the mount that it is on.
+        for _ in 0..2 {
+            first.unmount("/sub").unwrap();
+        }
+        assert_eq!(fs.strong_count(), 0, "{what} keeps a filesystem");
+    }
+}
+
+/// Fails before the first copy is made, between two and once some of them are
+/// in their places, where other mounts are already.
+#[test]
+fn a_mount_that_many_hear_of_leaves_no_trace_without_memory() {
+    let world = world();
+    let first = Seat::first(&world);
+    first.mount("/a", 2).unwrap();
+    first.set("/a", Propagation::Shared);
+    first.mount("/sub", 3).unwrap();
+    for peer in 0..200 {
+        let place = format!("/sub/peer{peer}");
+        world.mkdir(&place).unwrap();
+        first.bind("/a", &place).unwrap();
+        first.set(&place, Propagation::Slave);
+        if peer % 2 == 0 {
+            first.mount(&format!("{place}/a"), 4).unwrap();
+        }
+    }
+    first.mount("/b", 5).unwrap();
+    let shows = |peer: usize| first.shows(&format!("/sub/peer{peer}/a"));
+    let shown = || (0..200).map(shows).collect::<Vec<_>>();
+    let (before, shown_before) = (all_mounts(&first), shown());
+    let change = || {
+        let (from, to) = (first.at("/b"), first.at("/a/a"));
+        first.mounts.move_mount(&from, &to)
+    };
+    let mut steps = 0;
+    while with_memory(steps, change).0 == Err(Errno::ENOMEM) {
+        assert_eq!(all_mounts(&first), before, "after {steps} steps");
+        assert_eq!(shown(), shown_before, "after {steps} steps");
+        steps += 1;
+    }
+    assert!(steps > 9, "{steps} steps");
+    assert_eq!((first.shows("/a/a"), shows(0), shows(1)), (5, 4, 5));
+    first.unmount("/sub/peer0/a").unwrap();
+    assert_eq!(shows(0), 5);
 }
 
 /// All of it happens under the lock that every mount of the machine takes.
