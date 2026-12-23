@@ -2,6 +2,7 @@
 //! is read before there is an allocator, through the direct map: what is not
 //! free has to be known before the first page is handed out or written to.
 
+use alloc::vec::Vec;
 use core::{ops::Range, slice};
 
 use epitaph_boot::{elf::Machine, map, BootInfo, EfiMemoryDescriptor, MEMORY_TYPE_HANDOVER};
@@ -9,7 +10,7 @@ use handover::{
     bitmap::free_runs,
     page::{Handover, Page, Piece, Pieces, Place},
     section::Sum,
-    Error, Why,
+    Error, Record, Why,
 };
 
 use super::{memory_map, PhysAddr, PAGE_SIZE};
@@ -30,14 +31,42 @@ impl<'a> Left<'a> {
         let Some(range) = ranges.find(|range| range.memory_type == MEMORY_TYPE_HANDOVER) else {
             return Ok(None);
         };
-        // SAFETY: the range is RAM of at least a page, and nothing changes it.
-        let page = unsafe { page_at(range.physical_start) };
+        Self::at(boot_info, range.physical_start).map(Some)
+    }
+
+    /// What the page at `address` leads to, which is RAM that nobody changes.
+    pub fn at(boot_info: &'a BootInfo, address: u64) -> Result<Self, Error> {
+        // SAFETY: the caller says so.
+        let page = unsafe { page_at(address) };
         let left = Self {
             boot_info,
             handover: Handover::read(page, Machine::THIS.number())?,
         };
         left.check_bitmap()?;
-        Ok(Some(left))
+        Ok(left)
+    }
+
+    /// Reads the record. Only once there is a heap.
+    pub fn record(&self) -> Result<Record, Error> {
+        let fail = |why| Error {
+            part: "record",
+            why,
+        };
+        let sum = self.handover.record.sum;
+        let len = usize::try_from(sum.len).map_err(|_| fail(Why::NoMemory))?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(|_| fail(Why::NoMemory))?;
+        for piece in self.pieces(&self.handover.record) {
+            let piece = piece?;
+            if !self.is_ram(piece.start, piece.len) {
+                return Err(fail(Why::Value("a piece that is not in RAM")));
+            }
+            let piece = bytes_of(&piece);
+            bytes.extend_from_slice(&piece[..piece.len().min(len - bytes.len())]);
+        }
+        Record::read(&bytes, sum)
     }
 
     fn check_bitmap(&self) -> Result<(), Error> {

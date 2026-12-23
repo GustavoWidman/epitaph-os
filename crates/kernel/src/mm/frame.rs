@@ -260,13 +260,26 @@ static mut PAGES: *const PageInfo = ptr::null();
 static mut RUNS: Runs = Runs::NONE;
 /// The pages that `PAGES` has for itself, by number.
 static mut NOTES: Range<usize> = 0..0;
+/// Those behind them for the boot information of the next kernel, if any.
+static mut ROOM: Range<usize> = 0..0;
 
 /// Where the notes on all frames are: whole pages, one after the other.
 pub fn notes() -> Range<u64> {
     let notes = &raw const NOTES;
     // SAFETY: `init` wrote it before anyone asked.
-    let notes = unsafe { (*notes).clone() };
-    PhysAddr::from_pfn(notes.start).as_u64()..PhysAddr::from_pfn(notes.end).as_u64()
+    addresses(unsafe { (*notes).clone() })
+}
+
+/// Where the next kernel's boot information goes if programs go on under it:
+/// whole pages right behind [`notes`]. Empty if the machine has none to spare.
+pub fn room() -> Range<u64> {
+    let room = &raw const ROOM;
+    // SAFETY: as above.
+    addresses(unsafe { (*room).clone() })
+}
+
+fn addresses(pages: Range<usize>) -> Range<u64> {
+    PhysAddr::from_pfn(pages.start).as_u64()..PhysAddr::from_pfn(pages.end).as_u64()
 }
 
 /// Takes the free memory in `memory_map`, or what is free of it if the last
@@ -317,6 +330,7 @@ pub(super) fn init(
         PAGES = array;
         RUNS = layout.frames;
         NOTES = layout.notes.clone();
+        ROOM = layout.room.clone();
     }
 
     let kept = layout.notes.start..layout.room.end;

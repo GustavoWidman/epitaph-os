@@ -12,7 +12,8 @@
 //! through the firmware, as the next kernel's memory would not be safe from it.
 
 mod load;
-mod memory;
+pub(crate) mod memory;
+pub(crate) mod programs;
 
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -23,7 +24,8 @@ use abi::Errno;
 use crate::{
     arch::kexec::{mask_lines, quiet_cpu, quiet_platform},
     block::Shutdown,
-    console, device, fatal, kprintln,
+    console, device, fatal, kprintln, log,
+    namespace::UtsNs,
     percpu::{self, CpuSet},
     power, process, sched,
     sync::IrqSpinLock,
@@ -31,6 +33,7 @@ use crate::{
 };
 use load::Next;
 pub use load::Roots;
+use programs::Holding;
 
 const UNLOAD: u64 = 1 << 0;
 const ON_CRASH: u64 = 1 << 1;
@@ -129,7 +132,8 @@ pub fn file_load(
     if text.last().is_some_and(|&byte| byte != 0) {
         return Err(Errno::EINVAL);
     }
-    let next = Next::new(&image, initramfs, &text, &mut supply)?;
+    let keeps_programs = flags & KEEP_PROGRAMS != 0;
+    let next = Next::new(&image, initramfs, &text, keeps_programs, &mut supply)?;
     replace(Some(Box::new(next)));
     Ok(0)
 }
@@ -147,8 +151,16 @@ pub fn start() -> Errno {
         Ok(turn) => turn,
         Err(busy) => return busy,
     };
-    let Some(next) = NEXT.lock().take() else {
+    let Some(mut next) = NEXT.lock().take() else {
         return Errno::EINVAL;
+    };
+    // While everything still runs: what fails here changes nothing.
+    let _programs = match next.leave_programs(find_programs) {
+        Ok(programs) => programs,
+        Err(why) => {
+            *NEXT.lock() = Some(next);
+            return why;
+        }
     };
     move_to_boot_cpu();
     kprintln!("Epitaph starts the next kernel");
@@ -168,6 +180,20 @@ pub fn start() -> Errno {
     }
     // SAFETY: nothing else runs, and nothing outside the CPU writes to memory.
     unsafe { next.enter() }
+}
+
+/// What the next kernel gets to go on with. `EBUSY` if there is something
+/// that it cannot take, which the log names.
+fn find_programs() -> Result<Holding, Errno> {
+    let in_the_way = process::survey::report()?;
+    if !in_the_way.is_empty() {
+        for line in in_the_way.lines() {
+            log!(Error, "Epitaph cannot leave its programs: {line}");
+        }
+        return Err(Errno::EBUSY);
+    }
+    let record = process::leave::record(&UtsNs::current());
+    Ok(Holding::new(record))
 }
 
 /// The firmware started this kernel on the boot CPU, and the next one must

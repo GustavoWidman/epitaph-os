@@ -2,7 +2,7 @@
 //! loader does for the first one.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::{fmt::Display, ops::Range, ptr, slice};
+use core::{fmt::Display, iter, ops::Range, ptr, slice};
 
 use abi::{Errno, OpenFlags};
 use epitaph_boot::{
@@ -10,13 +10,17 @@ use epitaph_boot::{
     map::{self, Layout},
     tables::{self, Access, Frames, Native, Tables},
     BootInfo, BootRange, EfiMemoryDescriptor, BOOT_INFO_VERSION, MEMORY_TYPE_BOOT_DATA,
-    MEMORY_TYPE_INITRD, MEMORY_TYPE_INTERRUPT_TABLES, MEMORY_TYPE_KERNEL_IMAGE,
-    MEMORY_TYPE_PAGE_TABLES, PHYS_OFFSET, RAM_END, SEED_MAX,
+    MEMORY_TYPE_FRAME_NOTES, MEMORY_TYPE_HANDOVER, MEMORY_TYPE_INITRD,
+    MEMORY_TYPE_INTERRUPT_TABLES, MEMORY_TYPE_KERNEL_IMAGE, MEMORY_TYPE_PAGE_TABLES, PHYS_OFFSET,
+    RAM_END, SEED_MAX,
 };
 use kexec::Taken;
 use vfs::{FileType, OpenFile, Running};
 
-use super::memory::{Memory, Supply, TableBuilder, TableFrames, STEP};
+use super::{
+    memory::{Memory, Supply, TableBuilder, TableFrames, STEP},
+    programs::{Holding, Programs},
+};
 use crate::{
     arch::{
         kexec::{self as leave, Entry},
@@ -165,8 +169,12 @@ fn interrupt_tables() -> impl Iterator<Item = Taken> {
 
 /// Whole pages at the addresses in `range` that hold boot information.
 fn boot_data(range: Range<u64>) -> Taken {
+    pages_of(MEMORY_TYPE_BOOT_DATA, range)
+}
+
+fn pages_of(memory_type: u32, range: Range<u64>) -> Taken {
     Taken {
-        memory_type: MEMORY_TYPE_BOOT_DATA,
+        memory_type,
         start: range.start,
         pages: (range.end - range.start) / PAGE,
     }
@@ -191,6 +199,8 @@ pub fn read_initramfs(fd: i32, supply: &mut Supply) -> Result<Initramfs, Errno> 
 /// A kernel in memory, ready to run.
 pub struct Next {
     entry: Entry,
+    /// The page that leads to the programs that go on under it, if any do.
+    handover: Option<Memory>,
     /// What it consists of.
     _image: Memory,
     _initramfs: Option<Memory>,
@@ -203,6 +213,7 @@ impl Next {
         kernel: &KernelImage<'_>,
         initramfs: Option<Initramfs>,
         command_line: &[u8],
+        keeps_programs: bool,
         supply: &mut Supply,
     ) -> Result<Self, Errno> {
         let now = mm::boot_info();
@@ -224,6 +235,23 @@ impl Next {
         taken.extend(initramfs.iter().flat_map(Memory::taken));
         taken.extend(tables.taken(MEMORY_TYPE_PAGE_TABLES));
         taken.extend(interrupt_tables());
+        let handover = match keeps_programs {
+            true => Some(
+                Memory::new(MEMORY_TYPE_HANDOVER, PAGE, supply)
+                    .ok_or_else(|| no_room("what leads to the programs"))?,
+            ),
+            false => None,
+        };
+        taken.extend(handover.iter().flat_map(Memory::taken));
+        // With programs in memory it cannot look for a place for its notes, and
+        // takes this kernel's.
+        let place = match keeps_programs {
+            true => {
+                taken.push(pages_of(MEMORY_TYPE_FRAME_NOTES, frame::notes()));
+                frame::room()
+            }
+            false => frame::notes(),
+        };
 
         let initrd_ranges: Vec<BootRange> = initramfs
             .iter()
@@ -245,14 +273,18 @@ impl Next {
             + command_line.len()
             + smbios.len()
             + efi_attributes.len();
-        let mut data = Data::new(len as u64)?;
+        let mut data = Data::new(len as u64, place.clone())?;
         data.used = size_of::<BootInfo>() as u64;
-        taken.push(boot_data(data.place.clone()));
+        // All of the room stays that, for the kernel after the next.
+        taken.push(match keeps_programs {
+            true => boot_data(place),
+            false => boot_data(data.place.clone()),
+        });
         let map = kexec::with_kernel(&free, taken).map_err(|why| {
             log!(Error, "Epitaph cannot load the next kernel: {why}");
             Errno::ENOMEM
         })?;
-        check_layout(&map)?;
+        check_layout(&map, keeps_programs)?;
 
         // SAFETY: none of these types has padding.
         let boot_info = unsafe {
@@ -293,11 +325,24 @@ impl Next {
             .ok_or_else(|| no_room(TABLES))?;
         Ok(Self {
             entry,
+            handover,
             _image: image,
             _initramfs: initramfs,
             data,
             _tables: tables,
         })
+    }
+
+    /// Has the programs go on under it, if it was loaded for that. What this
+    /// returns has to stay until [`Next::enter`].
+    pub fn leave_programs(
+        &mut self,
+        find: impl FnOnce() -> Result<Holding, Errno>,
+    ) -> Result<Option<Programs>, Errno> {
+        let Some(page) = &mut self.handover else {
+            return Ok(None);
+        };
+        Programs::leave(find()?, page).map(Some)
     }
 
     /// Starts it.
@@ -322,7 +367,8 @@ impl Next {
 /// The boot information and what it points at, one after the other, which the
 /// next kernel reads as one piece. A piece of free memory of that size may not
 /// be there, so it goes where this kernel has its notes on frames, once it
-/// needs them no more.
+/// needs them no more. If programs go on, the next kernel wants that place for
+/// its own notes, and the boot information goes behind it.
 struct Data {
     /// Holds it until then.
     memory: Memory,
@@ -332,13 +378,12 @@ struct Data {
 }
 
 impl Data {
-    /// Room for `len` bytes.
-    fn new(len: u64) -> Result<Self, Errno> {
-        let notes = frame::notes();
-        let place = notes.start..notes.start + len.next_multiple_of(PAGE);
+    /// Room for `len` bytes, that go to the start of `room` in the end.
+    fn new(len: u64, room: Range<u64>) -> Result<Self, Errno> {
+        let place = room.start..room.start + len.next_multiple_of(PAGE);
         let kib = len.div_ceil(1024);
-        if place.end > notes.end {
-            let most = (notes.end - notes.start) / 1024;
+        if place.end > room.end {
+            let most = (room.end - room.start) / 1024;
             log!(
                 Error,
                 "Epitaph cannot load the next kernel: its boot information has {kib} KiB, \
@@ -357,15 +402,17 @@ impl Data {
         })
     }
 
-    /// Puts it in its place, over this kernel's notes on frames, and leaves
-    /// nothing of the seed elsewhere. The next kernel reads it with its caches
+    /// Puts it in its place, which may be over this kernel's notes on frames,
+    /// and leaves nothing of the seed elsewhere. The next kernel reads it with its caches
     /// on, so it may still be in them.
     ///
     /// # Safety
     ///
     /// Nothing else runs, and the caller never needs a note on a frame again.
     unsafe fn put(&self) {
-        fatal::give_up_notes();
+        if self.place.start == frame::notes().start {
+            fatal::give_up_notes();
+        }
         let mut to = PhysAddr::new(self.place.start).to_virt().as_ptr::<u8>();
         for piece in self.memory.pieces() {
             let from = PhysAddr::new(piece.phys).to_virt().as_ptr::<u8>();
@@ -511,8 +558,14 @@ fn errno(err: tables::Error) -> Errno {
 
 /// Makes sure that the next kernel finds room for what it needs before it can
 /// allocate memory, as it could not say what is wrong.
-fn check_layout(map: &[EfiMemoryDescriptor]) -> Result<(), Errno> {
-    let why = match Layout::of(map.iter().copied()) {
+fn check_layout(map: &[EfiMemoryDescriptor], keeps_programs: bool) -> Result<(), Errno> {
+    let map = map.iter().copied();
+    let layout = match keeps_programs {
+        // Nobody has the low pages, whichever the programs have.
+        true => Layout::after(map, iter::once(0..usize::MAX)),
+        false => Layout::of(map),
+    };
+    let why = match layout {
         Ok(layout) if layout.low.is_some() || frame::low_pages().is_none() => return Ok(()),
         Ok(_) => "it finds no free pages below 1 MiB",
         Err(map::Error::NoRoomForNotes | map::Error::NoPlace) => {

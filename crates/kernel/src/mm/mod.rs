@@ -9,7 +9,7 @@ pub mod frame;
 mod heap;
 #[cfg(feature = "check-heap")]
 mod heap_check;
-mod left;
+pub(crate) mod left;
 pub mod paging;
 pub mod promise;
 mod row;

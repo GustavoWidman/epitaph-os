@@ -67,3 +67,22 @@ impl<I: Iterator<Item = u64>> Iterator for FreeRuns<I> {
         Some(start..self.frame())
     }
 }
+
+/// The number of each word that the frames in `frames` have a bit in, with
+/// their bits.
+pub fn bits_of(frames: Range<u64>) -> impl Iterator<Item = (usize, u64)> {
+    let mut at = frames.start;
+    core::iter::from_fn(move || {
+        let left = frames.end.checked_sub(at).filter(|&left| left != 0)?;
+        let first = at % u64::from(u64::BITS);
+        let count = left.min(u64::from(u64::BITS) - first);
+        let word = (at / u64::from(u64::BITS)) as usize;
+        at += count;
+        Some((word, u64::MAX >> (u64::from(u64::BITS) - count) << first))
+    })
+}
+
+/// The bytes of a bitmap for all frames up to the number `end`.
+pub const fn bytes_for(end: usize) -> usize {
+    end.div_ceil(BITS) * size_of::<u64>()
+}

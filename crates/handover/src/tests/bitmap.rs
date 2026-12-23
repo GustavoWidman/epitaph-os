@@ -1,4 +1,4 @@
-use crate::bitmap::free_runs;
+use crate::bitmap::{bits_of, bytes_for, free_runs};
 
 /// The start and the end of each.
 fn runs(words: &[u64]) -> Vec<[usize; 2]> {
@@ -49,4 +49,27 @@ fn agrees_with_the_bits() {
             assert_eq!(free, !is_set, "frame {frame} of {words:x?}");
         }
     }
+}
+
+#[test]
+fn marks_what_it_is_told() {
+    for start in [0, 1, 63, 64, 65] {
+        for len in [0, 1, 2, 63, 64, 65, 128, 200] {
+            let mut words = [0; 5];
+            for (word, bits) in bits_of(start..start + len) {
+                assert_ne!(bits, 0);
+                assert_eq!(words[word] & bits, 0, "the same frame twice");
+                words[word] |= bits;
+            }
+            let [first, end] = [start, start + len].map(|frame| frame as usize);
+            let wanted = [[0, first], [end, 320]].into_iter();
+            let wanted = wanted.filter(|[start, end]| start < end && len != 0);
+            let wanted: Vec<_> = wanted.collect();
+            match len {
+                0 => assert_eq!(words, [0; 5]),
+                _ => assert_eq!(runs(&words), wanted),
+            }
+        }
+    }
+    assert_eq!([0, 1, 64, 65].map(bytes_for), [0, 8, 8, 16]);
 }

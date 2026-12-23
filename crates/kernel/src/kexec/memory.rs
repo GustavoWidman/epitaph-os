@@ -22,6 +22,37 @@ const ENTRIES: usize = PAGE_SIZE / size_of::<u64>();
 /// How many bytes are worked on before another task may have the CPU.
 pub const STEP: u64 = 1 << 20;
 
+/// An empty list with room for `count`, so that adding those does not fail.
+pub fn list_of<T>(count: usize) -> Result<Vec<T>, Errno> {
+    #[cfg(feature = "ktest")]
+    if scarce::is_refused() {
+        return Err(Errno::ENOMEM);
+    }
+    let mut list = Vec::new();
+    list.try_reserve_exact(count).map_err(|_| Errno::ENOMEM)?;
+    Ok(list)
+}
+
+/// Memory that a test has run out at a chosen point.
+#[cfg(feature = "ktest")]
+pub mod scarce {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    static LEFT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+    /// Grants `count` more requests and refuses all after them. Returns how
+    /// many of the last number were left.
+    pub fn after(count: usize) -> usize {
+        LEFT.swap(count, Ordering::Relaxed)
+    }
+
+    pub(super) fn is_refused() -> bool {
+        let less = |left: usize| left.checked_sub(1);
+        LEFT.try_update(Ordering::Relaxed, Ordering::Relaxed, less)
+            .is_err()
+    }
+}
+
 /// Where the pages of the next kernel come from: anywhere but where it wants
 /// to put its notes on frames.
 pub struct Supply {
@@ -42,6 +73,10 @@ impl Supply {
 
     /// `2^order` pages in one piece.
     fn row(&mut self, order: usize) -> Option<PhysAddr> {
+        #[cfg(feature = "ktest")]
+        if scarce::is_refused() {
+            return None;
+        }
         loop {
             let frames = match order {
                 0 => frame::alloc_frame(Purpose::Program)?,
@@ -165,6 +200,25 @@ impl Memory {
         };
         let _ = self.fill(at..end, copy);
         assert!(bytes.is_empty(), "a part of the next kernel is cut off");
+    }
+
+    /// The page with the number `index`.
+    pub fn page(&mut self, index: u64) -> &mut [u8; PAGE_SIZE] {
+        let place = self.runs(index * PAGE..(index + 1) * PAGE).next();
+        let place = PhysAddr::new(place.expect("a page past the end").phys);
+        // SAFETY: the page is this memory's own, and it is borrowed whole.
+        unsafe { &mut *place.to_virt().as_ptr() }
+    }
+
+    /// The page at the physical address `phys`, which is one of these.
+    pub fn bytes(&self, phys: u64) -> &[u8; PAGE_SIZE] {
+        let has = |piece: &BootRange| (piece.phys..piece.phys + piece.len).contains(&phys);
+        assert!(
+            phys.is_multiple_of(PAGE) && self.pieces.iter().any(has),
+            "a page of somebody else"
+        );
+        // SAFETY: as above, and who writes to it borrows all of it.
+        unsafe { &*PhysAddr::new(phys).to_virt().as_ptr() }
     }
 
     pub fn taken(&self) -> impl Iterator<Item = Taken> + '_ {

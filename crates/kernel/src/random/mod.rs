@@ -131,6 +131,16 @@ pub fn seeded() -> bool {
     generation() != 0
 }
 
+/// The random bytes that tell this boot from any other.
+pub fn boot_id() -> [u8; 16] {
+    static ID: spin::Once<[u8; 16]> = spin::Once::new();
+    *ID.call_once(|| {
+        let mut id = [0; 16];
+        fill(&mut id);
+        id
+    })
+}
+
 /// Counts the keys taken from the pool; 0 until it is seeded.
 pub fn generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
