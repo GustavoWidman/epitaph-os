@@ -21,13 +21,12 @@ use core::{
 };
 
 use abi::Errno;
-use net::Instant;
+use net::{hash::Secret, Instant};
 
 use crate::{
     conntrack::tuple,
     ipset::{Allowance, Charge},
     lock::Lock,
-    map::Secret,
 };
 
 /// The most addresses of a list, `ip_list_tot`.

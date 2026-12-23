@@ -1,65 +1,8 @@
-//! A hash table whose chains and size nobody outside can steer: the hash is
-//! SipHash-1-3 with a secret key, which its user computes once for what may
-//! be several lookups.
+//! A hash table whose chains and size nobody outside can steer: the hash has a
+//! secret key, a [`net::hash::Secret`], and its user computes it once for what
+//! may be several lookups.
 
 use alloc::{boxed::Box, vec::Vec};
-
-/// The key of a hash, which only this machine knows.
-#[derive(Clone, Copy)]
-pub struct Secret(pub [u64; 2]);
-
-impl Secret {
-    /// SipHash-1-3 of `words`.
-    #[inline]
-    pub fn hash(&self, words: &[u64]) -> u64 {
-        let [k0, k1] = self.0;
-        let mut v = [
-            k0 ^ 0x736f_6d65_7073_6575,
-            k1 ^ 0x646f_7261_6e64_6f6d,
-            k0 ^ 0x6c79_6765_6e65_7261,
-            k1 ^ 0x7465_6462_7974_6573,
-        ];
-        for &word in words {
-            v[3] ^= word;
-            round(&mut v);
-            v[0] ^= word;
-        }
-        let last = (words.len() as u64 * 8) << 56;
-        v[3] ^= last;
-        round(&mut v);
-        v[0] ^= last;
-        v[2] ^= 0xff;
-        for _ in 0..3 {
-            round(&mut v);
-        }
-        v[0] ^ v[1] ^ v[2] ^ v[3]
-    }
-
-    /// The hash of `bytes`, at most 64 of them.
-    pub fn hash_bytes(&self, bytes: &[u8]) -> u64 {
-        let mut words = [0; 8];
-        for (word, chunk) in words.iter_mut().zip(bytes.chunks(8)) {
-            let mut raw = [0; 8];
-            raw[..chunk.len()].copy_from_slice(chunk);
-            *word = u64::from_le_bytes(raw);
-        }
-        self.hash(&words[..bytes.len().div_ceil(8).min(words.len())])
-    }
-}
-
-#[inline]
-fn round(v: &mut [u64; 4]) {
-    v[0] = v[0].wrapping_add(v[1]);
-    v[1] = v[1].rotate_left(13) ^ v[0];
-    v[0] = v[0].rotate_left(32);
-    v[2] = v[2].wrapping_add(v[3]);
-    v[3] = v[3].rotate_left(16) ^ v[2];
-    v[0] = v[0].wrapping_add(v[3]);
-    v[3] = v[3].rotate_left(21) ^ v[0];
-    v[2] = v[2].wrapping_add(v[1]);
-    v[1] = v[1].rotate_left(17) ^ v[2];
-    v[2] = v[2].rotate_left(32);
-}
 
 type Link<T> = Option<Box<Node<T>>>;
 
@@ -234,6 +177,8 @@ impl<T> Drop for Map<T> {
 
 #[cfg(test)]
 mod tests {
+    use net::hash::Secret;
+
     use super::*;
 
     #[test]
@@ -254,17 +199,5 @@ mod tests {
         assert_eq!(map.len(), 500);
         assert_eq!(map.iter().count(), 500);
         assert!(map.iter().all(|value| value % 2 == 0));
-    }
-
-    #[test]
-    fn a_hash_depends_on_every_bit() {
-        let secret = Secret([7, 9]);
-        let all = secret.hash(&[1, 2, 3]);
-        for bit in 0..64 {
-            assert_ne!(all, secret.hash(&[1 ^ 1 << bit, 2, 3]));
-            assert_ne!(all, Secret([7 ^ 1 << bit, 9]).hash(&[1, 2, 3]));
-        }
-        assert_ne!(secret.hash(&[0]), secret.hash(&[0, 0]));
-        assert_eq!(secret.hash_bytes(&[1, 0, 0]), secret.hash(&[1]));
     }
 }

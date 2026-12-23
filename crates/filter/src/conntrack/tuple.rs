@@ -2,9 +2,10 @@
 
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use net::wire::{icmp, protocol};
-
-use crate::map::Secret;
+use net::{
+    hash::Secret,
+    wire::{icmp, protocol},
+};
 
 /// An address, IPv4 or IPv6 as [`Tuple::v6`] says, as a number.
 pub type Address = u128;
