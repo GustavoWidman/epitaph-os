@@ -12,7 +12,7 @@
 //! before, and a set can have it done in pieces, between which its owner lets
 //! go of its lock.
 
-use alloc::{collections::BTreeMap, vec, vec::Vec};
+use alloc::{collections::BTreeMap, vec::Vec};
 
 use abi::Errno;
 
@@ -43,8 +43,9 @@ pub struct Caller {
     pub owner: Owner,
 }
 
+/// Zero, which nobody has changed yet, by default.
 #[derive(Clone, Copy, Default)]
-struct Semaphore {
+pub struct Semaphore {
     value: i32,
     /// Who changed it last.
     pid: i32,
@@ -127,17 +128,12 @@ pub enum Attempt {
 }
 
 impl<W: PartialEq> Set<W> {
-    /// One of `count` semaphores that settles at once whatever changes.
-    pub fn new(count: usize) -> Set<W> {
-        Set::in_pieces(count, usize::MAX)
-    }
-
-    /// One that tries about `piece` operations of those who wait after a
-    /// change, and leaves the others to [`Set::go_on`].
-    pub fn in_pieces(count: usize, piece: usize) -> Set<W> {
+    /// One of `semaphores`. After a change it tries about `piece` operations
+    /// of those who wait, and leaves the others to [`Set::go_on`].
+    pub fn in_pieces(semaphores: Vec<Semaphore>, piece: usize) -> Set<W> {
         Set {
             values: Values {
-                semaphores: vec![Semaphore::default(); count],
+                semaphores,
                 undo: BTreeMap::new(),
                 met_zero: false,
             },
@@ -187,9 +183,22 @@ impl<W: PartialEq> Set<W> {
         Ok(pending.filter(waits).count())
     }
 
+    /// Whether there is room to note what is to be taken back for `owner`.
+    /// Once there is, it stays until the owner [ends](Set::end).
+    pub fn has_undo(&self, owner: Owner) -> bool {
+        self.values.undo.contains_key(&owner)
+    }
+
+    /// Gives `owner` that `room`, which is a zero for each semaphore.
+    pub fn give_undo(&mut self, owner: Owner, room: Vec<i32>) {
+        debug_assert!(room.len() == self.len(), "room for another set");
+        self.values.undo.entry(owner).or_insert(room);
+    }
+
     /// Does all of `ops`, if nothing is in the way, and then adds who else
     /// can go on to `finished`, as far as a piece goes. Otherwise the caller
-    /// may [wait](Set::wait).
+    /// may [wait](Set::wait). `ENOMEM` if some are to be undone and the owner
+    /// [has no room](Set::has_undo) for that.
     pub fn operate(
         &mut self,
         ops: &[Op],
@@ -198,6 +207,9 @@ impl<W: PartialEq> Set<W> {
     ) -> Result<Attempt> {
         if ops.iter().any(|op| op.semaphore >= self.len()) {
             return Err(Errno::EFBIG);
+        }
+        if ops.iter().any(|op| op.undo) && !self.has_undo(caller.owner) {
+            return Err(Errno::ENOMEM);
         }
         let attempt = self.values.attempt(ops, caller)?;
         if attempt == Attempt::Done && changes(ops) {
@@ -337,7 +349,9 @@ impl<W: PartialEq> Set<W> {
             let value = value.into();
             *semaphore = Semaphore { value, pid };
         }
-        self.values.undo.clear();
+        for undo in self.values.undo.values_mut() {
+            undo.fill(0);
+        }
         self.settle(finished);
         Ok(())
     }
@@ -410,8 +424,7 @@ impl Values {
     /// Notes that `op` is to be taken back when `owner` ends. Reports
     /// whether there is room for it.
     fn remember(&mut self, op: &Op, owner: Owner) -> bool {
-        let count = self.semaphores.len();
-        let undo = self.undo.entry(owner).or_insert_with(|| vec![0; count]);
+        let undo = self.undo.get_mut(&owner).expect("the owner has room");
         let undo = &mut undo[op.semaphore];
         let sum = *undo - op.change;
         let fits = (-UNDO_MAX - 1..=UNDO_MAX).contains(&sum);
@@ -447,7 +460,23 @@ fn changes(ops: &[Op]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use super::*;
+
+    /// One of `count` semaphores that settles in pieces of `piece` operations.
+    fn set_of(count: usize, piece: usize) -> Set<u32> {
+        Set::in_pieces(vec![Semaphore::default(); count], piece)
+    }
+
+    /// Makes room for what `caller` wants undone in a set with `values`.
+    fn make_room(values: &mut Values, ops: &[Op], caller: Caller) {
+        if ops.iter().any(|op| op.undo) {
+            let count = values.semaphores.len();
+            let undo = values.undo.entry(caller.owner);
+            undo.or_insert_with(|| vec![0; count]);
+        }
+    }
 
     const ME: Caller = Caller { pid: 1, owner: 1 };
     const OTHER: Caller = Caller { pid: 2, owner: 2 };
@@ -477,6 +506,7 @@ mod tests {
         waiter: u32,
     ) -> Result<(bool, Vec<u32>)> {
         let mut finished = Vec::new();
+        make_room(&mut set.values, ops, caller);
         let attempt = set.operate(ops, caller, &mut finished)?;
         if let Attempt::Blocked(blocking) = attempt {
             set.wait(ops.to_vec(), caller, blocking, waiter);
@@ -494,7 +524,7 @@ mod tests {
 
     #[test]
     fn operations_happen_all_at_once_or_not_at_all() {
-        let mut set = Set::new(3);
+        let mut set = set_of(3, usize::MAX);
         run(&mut set, &[op(0, 2), op(1, 1)], ME, 0).unwrap();
         assert_eq!(values(&set), [2, 1, 0]);
         let mut take = [op(0, -1), undone(1, -1), op(2, -1)];
@@ -515,7 +545,7 @@ mod tests {
 
     #[test]
     fn later_operations_of_a_list_see_the_earlier() {
-        let mut set = Set::new(1);
+        let mut set = set_of(1, usize::MAX);
         // The lock of the man page: wait for zero, then take it.
         let lock = [op(0, 0), op(0, 1)];
         assert_eq!(run(&mut set, &lock, ME, 0), Ok((true, vec![])));
@@ -529,7 +559,7 @@ mod tests {
 
     #[test]
     fn a_zero_that_does_not_last_is_seen() {
-        let mut set = Set::new(1);
+        let mut set = set_of(1, usize::MAX);
         run(&mut set, &[op(0, 1)], ME, 0).unwrap();
         run(&mut set, &[op(0, 0), op(0, 3)], ME, 1).unwrap();
         run(&mut set, &[op(0, 0)], ME, 2).unwrap();
@@ -542,7 +572,7 @@ mod tests {
 
     #[test]
     fn waiters_go_in_turn_as_far_as_the_value_goes() {
-        let mut set = Set::new(1);
+        let mut set = set_of(1, usize::MAX);
         for (waiter, change) in [(1, -2), (2, -1), (3, -1), (4, -5)] {
             run(&mut set, &[op(0, change)], ME, waiter).unwrap();
         }
@@ -555,7 +585,7 @@ mod tests {
 
     #[test]
     fn what_was_to_be_undone_is() {
-        let mut set = Set::new(2);
+        let mut set = set_of(2, usize::MAX);
         run(&mut set, &[op(0, 5), undone(1, 3)], ME, 0).unwrap();
         run(&mut set, &[undone(0, -2), undone(0, -1)], OTHER, 0).unwrap();
         run(&mut set, &[op(0, -4)], ME, 9).unwrap();
@@ -571,7 +601,7 @@ mod tests {
 
     #[test]
     fn a_new_value_forgets_the_undo() {
-        let mut set = Set::new(2);
+        let mut set = set_of(2, usize::MAX);
         let mut finished = Vec::new();
         run(&mut set, &[undone(0, 1), undone(1, 1)], ME, 0).unwrap();
         set.set_value(0, 4, 3, &mut finished).unwrap();
@@ -597,7 +627,7 @@ mod tests {
 
     #[test]
     fn values_and_undo_have_their_bounds() {
-        let mut set = Set::new(1);
+        let mut set = set_of(1, usize::MAX);
         run(&mut set, &[op(0, VALUE_MAX)], ME, 0).unwrap();
         assert_eq!(run(&mut set, &[op(0, 1)], ME, 0), Err(Errno::ERANGE));
         run(&mut set, &[undone(0, -VALUE_MAX)], ME, 0).unwrap();
@@ -609,7 +639,7 @@ mod tests {
 
     #[test]
     fn a_waiter_whose_turn_goes_wrong_learns_so() {
-        let mut set = Set::new(2);
+        let mut set = set_of(2, usize::MAX);
         run(&mut set, &[op(1, VALUE_MAX)], ME, 0).unwrap();
         run(&mut set, &[op(0, -1), op(1, 1)], OTHER, 6).unwrap();
         let mut finished = Vec::new();
@@ -714,9 +744,9 @@ mod tests {
     fn compare(seed: u64, piece: usize, longest: u64) -> usize {
         const SEMAPHORES: usize = 3;
         let mut random = Random(seed);
-        let mut set = Set::in_pieces(SEMAPHORES, piece);
+        let mut set = set_of(SEMAPHORES, piece);
         let mut model = Model {
-            values: Set::<u32>::new(SEMAPHORES).values,
+            values: set_of(SEMAPHORES, piece).values,
             pending: Vec::new(),
         };
         let mut done = 0;
@@ -739,6 +769,13 @@ mod tests {
                     model.settle()
                 }
                 1 => {
+                    // An owner ends after its last operation did.
+                    let waits = model.pending.iter();
+                    let waits = waits.into_iter().any(|it| it.caller.owner == caller.owner);
+                    let caller = Caller {
+                        owner: if waits { Owner::MAX } else { caller.owner },
+                        ..caller
+                    };
                     let had = set.end(caller, &mut finished);
                     let undo = model.values.undo.remove(&caller.owner);
                     assert_eq!(had, undo.is_some());
@@ -765,6 +802,8 @@ mod tests {
                 _ => {
                     let count = 1 + random.below(longest);
                     let ops: Vec<_> = (0..count).map(|_| random.op(SEMAPHORES)).collect();
+                    make_room(&mut set.values, &ops, caller);
+                    make_room(&mut model.values, &ops, caller);
                     let attempt = set.operate(&ops, caller, &mut finished);
                     if let Ok(Attempt::Blocked(blocking)) = attempt {
                         set.wait(ops.clone(), caller, blocking, waiter);
@@ -803,7 +842,7 @@ mod tests {
     #[test]
     fn those_a_change_cannot_help_are_passed_once() {
         const EACH: u32 = 1000;
-        let mut set = Set::in_pieces(2, 1);
+        let mut set = set_of(2, 1);
         for waiter in 0..2 * EACH {
             let ops = [op((waiter / EACH) as usize, -1)];
             run(&mut set, &ops, ME, waiter).unwrap();

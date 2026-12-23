@@ -15,6 +15,7 @@ use cred::{Capability, UserNs};
 
 use super::{now, Limit, Waiter};
 use crate::{
+    mm::asked,
     process::{current, signal, Pid, Restart},
     sched::WaitQueue,
     sync::IrqSpinLock,
@@ -323,7 +324,10 @@ impl Queues {
     /// `MSG_COPY`: message number `at`, which stays in the queue.
     pub fn copy(&self, id: i32, at: usize, max: usize) -> Result<Message, Errno> {
         let mut allowed = self.access(id, READ)?;
-        self.with(id, READ, &mut allowed, |state| state.queue.copy(at, max))
+        let room = asked::room(max.min(self.message.count()))?;
+        self.with(id, READ, &mut allowed, |state| {
+            state.queue.copy(at, max, room)
+        })
     }
 
     /// The id of the queue in the place `index`.

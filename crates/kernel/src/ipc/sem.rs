@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 pub use ::ipc::sem::Op;
 use ::ipc::{
-    sem::{Attempt, Caller, Finished, Owner, Set, Settled},
+    sem::{Attempt, Caller, Finished, Owner, Semaphore, Set, Settled},
     Ids, Perm, READ, WRITE,
 };
 use abi::Errno;
@@ -19,6 +19,7 @@ use cred::UserNs;
 
 use super::{now, Limit, Namespace};
 use crate::{
+    mm::asked,
     process::{self, current, Pid},
     sched,
     sync::{IrqSpinLock, IrqSpinLockGuard},
@@ -184,21 +185,30 @@ impl Sets {
             return Err(Errno::EINVAL);
         }
         let cred = current().thread().cred();
-        let mut table = self.table.lock();
-        let suits = |set: &Arc<Shared>| set.count >= count;
-        if let Some(id) = table.ids.find(key, flags, &cred, suits)? {
-            return Ok(id);
-        }
-        if count == 0 {
-            return Err(Errno::EINVAL);
-        }
-        if table.semaphores + count > self.all.count() {
-            return Err(Errno::ENOSPC);
-        }
+        let mut semaphores = None;
+        let (mut table, semaphores) = loop {
+            let table = self.table.lock();
+            let suits = |set: &Arc<Shared>| set.count >= count;
+            if let Some(id) = table.ids.find(key, flags, &cred, suits)? {
+                return Ok(id);
+            }
+            if count == 0 {
+                return Err(Errno::EINVAL);
+            }
+            if table.semaphores + count > self.all.count() {
+                return Err(Errno::ENOSPC);
+            }
+            if let Some(semaphores) = semaphores.take() {
+                break (table, semaphores);
+            }
+            // Memory may take a while to find, which nobody else is to wait for.
+            drop(table);
+            semaphores = Some(asked::filled(Semaphore::default(), count)?);
+        };
         let set = Shared {
             count,
             state: IrqSpinLock::new(State {
-                set: Some(Set::in_pieces(count, PIECE)),
+                set: Some(Set::in_pieces(semaphores, PIECE)),
                 operated: 0,
                 changed: now(),
             }),
@@ -242,6 +252,11 @@ impl Sets {
                 false => 0,
             },
         };
+        let owner = caller.owner;
+        if undone && !set.with(|set, _| Ok((set.has_undo(owner), Touched::No)))? {
+            let room = asked::filled(0, set.count)?;
+            set.with(|set, _| Ok((set.give_undo(owner, room), Touched::No)))?;
+        }
         let waiter = set.with(|set, finished| match set.operate(&ops, caller, finished)? {
             Attempt::Done => Ok((None, Touched::Operated)),
             Attempt::Blocked(blocking) => {
@@ -289,10 +304,12 @@ impl Sets {
 
     pub fn values(&self, id: i32) -> Result<Vec<u16>, Errno> {
         let set = self.access(id, READ)?;
+        let mut values = asked::room(set.count)?;
         set.with(|set, _| {
-            let values = set.values().map(|value| value as u16).collect();
-            Ok((values, Touched::No))
-        })
+            values.extend(set.values().map(|value| value as u16));
+            Ok(((), Touched::No))
+        })?;
+        Ok(values)
     }
 
     pub fn set_value(&self, id: i32, number: i32, value: i32) -> Result<(), Errno> {
