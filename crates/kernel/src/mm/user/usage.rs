@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     cgroup::memory,
-    mm::{frame, paging, PhysAddr, VirtAddr, PAGE_SIZE},
+    mm::{frame, paging, promise, PhysAddr, VirtAddr, PAGE_SIZE},
 };
 
 /// How many pages are in memory, by what they hold.
@@ -111,6 +111,8 @@ pub(super) struct Counts {
     /// The pages that mappings cover, and the most they ever did.
     mapped: u64,
     most_mapped: u64,
+    /// Those of them that count in what programs asked for.
+    asked: u64,
     resident: Resident,
     /// The most pages that were in memory when some of them went.
     most_resident: u64,
@@ -134,6 +136,15 @@ impl Counts {
 
     pub fn shrink(&mut self, pages: u64) {
         self.mapped -= pages;
+    }
+
+    /// Counts `pages` more that the program asked for, fewer if negative,
+    /// here and in what all programs asked for.
+    pub fn ask(&mut self, pages: i64) {
+        if pages != 0 {
+            self.asked = self.asked.wrapping_add_signed(pages);
+            promise::ask(pages);
+        }
     }
 
     pub fn bring(&mut self, pages: Resident) {
@@ -160,6 +171,7 @@ impl Counts {
     /// Forgets what mappings covered, all of which are gone. Their pages stay
     /// counted until they are free.
     pub fn clear(&mut self) {
+        self.ask(-(self.asked as i64));
         *self = Self {
             resident: self.resident,
             ..Self::default()
@@ -272,6 +284,12 @@ impl AddressSpace {
     /// The most pages that mappings ever covered.
     pub fn most_mapped(&self) -> u64 {
         self.counts.most_mapped
+    }
+
+    /// The pages that count in what programs asked for: the sum of
+    /// [`Vma::asked`].
+    pub fn asked(&self) -> u64 {
+        self.counts.asked
     }
 
     /// The pages of private memory that the program may change, but for the

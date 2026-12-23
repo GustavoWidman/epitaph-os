@@ -199,6 +199,15 @@ impl Vma {
         self.is_data() && !self.traits.contains(Traits::NO_RESERVE)
     }
 
+    /// How many of its pages count in what programs have the machine promise.
+    /// A stack does, however little of it is there.
+    pub fn asked(&self) -> u64 {
+        match self.is_asked_for() || self.traits.contains(Traits::GROWS_DOWN) {
+            true => self.pages(),
+            false => 0,
+        }
+    }
+
     /// Whether stores through a shared mapping may reach what backs it.
     pub fn writable(&self) -> bool {
         match &self.backing {

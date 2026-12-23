@@ -288,6 +288,7 @@ impl AddressSpace {
 
     fn insert(&mut self, vma: Vma) {
         self.counts.grow(vma.pages());
+        self.counts.ask(vma.asked() as i64);
         self.vmas.insert(vma.start.as_u64(), vma);
     }
 

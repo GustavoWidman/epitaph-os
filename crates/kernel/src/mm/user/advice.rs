@@ -207,13 +207,17 @@ impl AddressSpace {
     pub fn change_traits(&mut self, range: Range<u64>, add: Traits, remove: Traits) {
         self.split_at(range.start);
         self.split_at(range.end);
+        let mut asked = 0;
         for (_, vma) in self.vmas.range_mut(range.clone()) {
             let add = match vma.traits.contains(Traits::DROPPABLE) {
                 true => add.changed(Traits::NONE, Traits::LOCK),
                 false => add,
             };
+            asked -= vma.asked() as i64;
             vma.traits = vma.traits.changed(add, remove);
+            asked += vma.asked() as i64;
         }
+        self.counts.ask(asked);
         self.join(range.start, range.end);
     }
 
