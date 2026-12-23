@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use vfs::{Inode, PAGE_SIZE};
 
 use super::{connection::Body, open::View};
-use crate::{process, uaccess};
+use crate::{mm::asked, process, uaccess};
 
 type Result<T> = core::result::Result<T, Errno>;
 
@@ -58,7 +58,9 @@ fn read_verity(input: &mut Vec<u8>) -> Result<()> {
     }
     for (len, at) in parts {
         if len > 0 {
-            input.extend(uaccess::read_vec(at, len as usize)?);
+            let part = uaccess::read_vec(at, len as usize)?;
+            asked::grow(input, part.len())?;
+            input.extend(part);
         }
     }
     Ok(())
