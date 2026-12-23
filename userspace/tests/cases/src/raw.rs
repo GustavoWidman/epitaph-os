@@ -209,6 +209,7 @@ numbers! {
     readlinkat 267 78
     reboot 169 142
     recvfrom 45 207
+    recvmmsg 299 243
     recvmsg 47 212
     removexattr 197 14
     removexattrat 466 466

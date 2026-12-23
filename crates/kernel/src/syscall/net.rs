@@ -4,7 +4,7 @@
 //! control data between user memory and the canonical types of `unix`.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::ops::Deref;
+use core::{mem::offset_of, ops::Deref};
 
 use abi::{
     socket::*, AtFlags, Cmsghdr, Errno, Iovec, Mmsghdr, Msghdr, OpenFlags, Pod, SocketOption,
@@ -1353,12 +1353,26 @@ fn address_bytes(name: &Address, out: &mut [u8; ADDRESS_ROOM]) -> usize {
     PATH_OFFSET + tail
 }
 
+/// Writes what a receive says in the header at `address`. The rest of it is
+/// the program's to change meanwhile.
+pub(crate) fn write_received(address: u64, header: &Msghdr) -> Result<()> {
+    let at = |offset: usize| address.wrapping_add(offset as u64);
+    if header.msg_name != 0 {
+        uaccess::write(at(offset_of!(Msghdr, msg_namelen)), &header.msg_namelen)?;
+    }
+    uaccess::write(
+        at(offset_of!(Msghdr, msg_controllen)),
+        &header.msg_controllen,
+    )?;
+    uaccess::write(at(offset_of!(Msghdr, msg_flags)), &header.msg_flags)
+}
+
 pub fn recvmsg(fd: i32, message: u64, raw_flags: u32) -> Result {
     let (file, socket) = socket_of(fd)?;
     let mut header: Msghdr = uaccess::read(message)?;
     let vectors = message_vectors(&header)?;
     let length = socket.receive_message(&file, &vectors, &mut header, raw_flags)?;
-    uaccess::write(message, &header)?;
+    write_received(message, &header)?;
     Ok(length)
 }
 
@@ -1381,9 +1395,8 @@ pub fn recvmmsg(fd: i32, messages: u64, count: u32, raw_flags: u32, timeout: u64
         let result = uaccess::read::<Mmsghdr>(at).and_then(|mut entry| {
             let vectors = message_vectors(&entry.msg_hdr)?;
             let length = socket.receive_message(&file, &vectors, &mut entry.msg_hdr, raw_flags)?;
-            entry.msg_len = length as u32;
-            uaccess::write(at, &entry)?;
-            Ok(())
+            write_received(at, &entry.msg_hdr)?;
+            uaccess::write(at + offset_of!(Mmsghdr, msg_len) as u64, &(length as u32))
         });
         match result {
             Ok(()) => received += 1,
