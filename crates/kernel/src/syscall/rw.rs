@@ -2,7 +2,7 @@
 //! the requests of a ring and of AIO, which read and write the same way but
 //! find their file and their buffers elsewhere.
 
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
 use core::ops::Deref;
 
 use abi::{rw::*, Errno, Iovec, OpenFlags};
@@ -12,6 +12,7 @@ use vfs::{FileType, OpenFile};
 use super::{between_steps, Result};
 use crate::{
     cgroup::memory,
+    mm::asked,
     process::{self, file, file_for_call},
     sched, uaccess,
 };
@@ -523,7 +524,7 @@ pub(crate) fn iovecs(iov: u64, count: u64) -> Result<Vec<Iovec>> {
     if count > IOV_MAX {
         return Err(Errno::EINVAL);
     }
-    let mut vectors = vec![NOTHING; count as usize];
+    let mut vectors = asked::filled(NOTHING, count as usize)?;
     read_vectors_at(iov, &mut vectors)?;
     Ok(vectors)
 }

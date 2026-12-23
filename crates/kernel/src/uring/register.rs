@@ -22,7 +22,7 @@ use super::{
 };
 use crate::{
     eventfd::EventFd,
-    mm::PAGE_SIZE,
+    mm::{asked, PAGE_SIZE},
     percpu::CpuSet,
     poll::BY_RING,
     process::{self, cred, current},
@@ -85,7 +85,7 @@ pub fn io_uring_register(fd: i32, raw_opcode: u32, address: u64, count: u32) -> 
 /// Reads the `count` values at `address`.
 fn read_all<T: Pod>(address: u64, count: u32) -> Result<Vec<T>> {
     let bytes = uaccess::read_vec(address, count as usize * size_of::<T>())?;
-    Ok(T::all_from(&bytes).collect())
+    asked::list(count as usize, T::all_from(&bytes))
 }
 
 /// What `make` makes of every one of `items`. Of one that cannot be made,
@@ -94,7 +94,7 @@ fn all_or_none<I, T>(
     items: impl ExactSizeIterator<Item = I>,
     make: impl Fn(I) -> Result<Option<Arc<Node<T>>>>,
 ) -> Result<Vec<Option<Arc<Node<T>>>>> {
-    let mut made = Vec::with_capacity(items.len());
+    let mut made = asked::room(items.len())?;
     for item in items {
         match make(item) {
             Ok(node) => made.push(node),
@@ -311,7 +311,7 @@ impl Ring {
         }
         let room = self.room(u64::from(count) * 64)?;
         let fds = match is_sparse || data == 0 {
-            true => vec![-1; count as usize],
+            true => asked::filled(-1, count as usize)?,
             false => read_all::<i32>(data, count)?,
         };
         let tags = read_tags(tags, count)?;
@@ -339,7 +339,7 @@ impl Ring {
         }
         let room = self.room(u64::from(count) * 64)?;
         let vectors = match is_sparse || data == 0 {
-            true => vec![Iovec::zeroed(); count as usize],
+            true => asked::filled(Iovec::zeroed(), count as usize)?,
             false => read_all::<Iovec>(data, count)?,
         };
         let tags = read_tags(tags, count)?;
@@ -627,10 +627,11 @@ impl Ring {
             return Err(Errno::EINVAL);
         }
         let room = self.room(u64::from(new_end.max(there)) * 64)?;
-        let mut slots: Vec<_> = {
+        let mut slots = asked::room(new_end.max(there) as usize)?;
+        {
             let own = self.buffers.lock();
-            (0..new_end.max(there)).map(|at| own.get(at)).collect()
-        };
+            slots.extend((0..new_end.max(there)).map(|at| own.get(at)));
+        }
         for at in 0..count {
             let node = source.buffers.lock().get(src_off + at);
             slots[(dst_off + at) as usize] =
@@ -682,7 +683,7 @@ fn read_tag(tags: u64, at: u32) -> Result {
 
 fn read_tags(tags: u64, count: u32) -> Result<Vec<u64>> {
     match tags {
-        0 => Ok(vec![0; count as usize]),
+        0 => asked::filled(0, count as usize),
         tags => read_all(tags, count),
     }
 }

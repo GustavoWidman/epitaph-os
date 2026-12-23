@@ -7,6 +7,7 @@ use cred::{Ambient, CapSet, Cred, IdKind};
 
 use super::{signal::find_thread, Result};
 use crate::{
+    mm::asked,
     process::{self, change_cred, current, Pid},
     uaccess,
 };
@@ -149,11 +150,8 @@ pub fn getgroups(size: i32, list: u64) -> Result {
     if (size as usize) < count {
         return Err(Errno::EINVAL);
     }
-    let bytes: Vec<u8> = cred
-        .groups
-        .iter()
-        .flat_map(|&gid| cred.user_ns.shown_gid(gid).to_ne_bytes())
-        .collect();
+    let shown = |&gid: &u32| cred.user_ns.shown_gid(gid).to_ne_bytes();
+    let bytes = asked::list(count * size_of::<u32>(), cred.groups.iter().flat_map(shown))?;
     uaccess::copy_to_user(list, &bytes)?;
     Ok(count as u64)
 }
@@ -163,9 +161,10 @@ pub fn setgroups(count: i32, list: u64) -> Result {
     let cred = cred();
     cred.may_setgroups(count)?;
     let bytes = uaccess::read_vec(list, count * size_of::<u32>())?;
-    let groups = u32::all_from(&bytes)
-        .map(|gid| cred.user_ns.global_gid(gid).ok_or(Errno::EINVAL))
-        .collect::<Result<_>>()?;
+    let mut groups = asked::room(count)?;
+    for gid in u32::all_from(&bytes) {
+        groups.push(cred.user_ns.global_gid(gid).ok_or(Errno::EINVAL)?);
+    }
     change(|cred| cred.setgroups(groups))
 }
 

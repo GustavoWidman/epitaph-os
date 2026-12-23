@@ -1,6 +1,6 @@
 //! Descriptors, file I/O and names.
 
-use alloc::{sync::Arc, vec};
+use alloc::sync::Arc;
 
 use abi::{
     resolve::{self, RESOLVE_BENEATH, RESOLVE_CACHED, RESOLVE_IN_ROOT},
@@ -15,7 +15,7 @@ use super::{mount_ids, net::AnySocket, read_path, rw::is_append_only, with_calle
 use crate::{
     fs::vfs,
     locks,
-    mm::PAGE_SIZE,
+    mm::{asked, PAGE_SIZE},
     process::{self, current, file, file_for_call, with_files},
     sched,
     sigio::{self, Owner},
@@ -260,7 +260,7 @@ pub(crate) fn stat_path(dirfd: i32, path: &[u8], flags: AtFlags, mask: u32, buf:
 
 pub fn getdents64(fd: i32, buf: u64, count: u64) -> Result {
     let file = file_for_call(fd)?;
-    let mut data = vec![0u8; (count as usize).min(LIST_MAX)];
+    let mut data = asked::filled(0u8, (count as usize).min(LIST_MAX))?;
     let written = file.getdents64(&mut data)?;
     file.listed();
     uaccess::copy_to_user(buf, &data[..written])?;
