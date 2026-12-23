@@ -29,11 +29,11 @@
 //! `fsync` writes back its own file, then commits only if a transaction
 //! not yet durable changed the file's inode, `fdatasync` only if it changed
 //! the size or blocks, and otherwise flushes the disk if it may still hold
-//! file data in its cache. A writer past a
-//! fifth of memory in dirty pages writes its own file back. A shared
-//! writable mapping maps a clean page read-only; its first store faults and
-//! marks the page dirty, and writeback maps it read-only again before it
-//! writes it.
+//! file data in its cache. Past a tenth of memory in dirty pages, a thread
+//! that is there for as long as that lasts writes them back, and past a
+//! fifth writers wait for it; see `pressure`. A shared writable mapping maps
+//! a clean page read-only; its first store faults and marks the page dirty,
+//! and writeback maps it read-only again before it writes it.
 //!
 //! `O_DIRECT` moves whole sectors between the disk and a page-aligned
 //! bounce buffer: a read writes the file's dirty pages back first, and a
@@ -96,6 +96,7 @@ use super::{
 
 mod fiemap;
 mod freeze;
+mod pressure;
 mod shift;
 mod trim;
 pub use fiemap::{fiemap, start_swap};
@@ -505,6 +506,7 @@ struct Shared {
     room: sched::WaitQueue,
     /// Whether the filesystem takes changes; see [`Shared::freeze`].
     freezing: freeze::Freezing,
+    pressure: pressure::Pressure,
     /// How many wait to commit, which a trim lets go first.
     commits_waiting: AtomicUsize,
     /// `discard`: commits tell the disk which blocks they freed.
@@ -531,8 +533,6 @@ struct Shared {
     /// The inodes on the orphan list: unlinked while something held them, or
     /// not named yet.
     orphans: SpinLock<BTreeSet<u32>>,
-    /// Wakes the flusher before its interval ends.
-    kick: AtomicBool,
     /// Has it commit what there is and write no file back.
     filling: AtomicBool,
     /// Files the flusher writes back at once, without a commit.
@@ -700,11 +700,6 @@ impl Shared {
             true => Err(Errno::EROFS),
             false => Ok(()),
         }
-    }
-
-    fn kick(&self) {
-        self.kick.store(true, Ordering::Release);
-        self.flusher.wake_all();
     }
 
     fn source(&self) -> Source {
@@ -1023,7 +1018,7 @@ impl Shared {
     /// writebacks others have in flight.
     fn write_back_all(&self) -> Result<(), Errno> {
         let files: Vec<u32> = self.dirty.lock().keys().copied().collect();
-        self.write_back_files(&files)
+        self.write_back_files(&files, Flushes::BetweenPieces)
     }
 
     /// Has the flusher write the file `ino` back now.
@@ -1040,11 +1035,11 @@ impl Shared {
     /// before the wait for any, so their writes reach the disk together. A
     /// larger file goes in pieces, with its writeback lock let go between
     /// them. The locks are taken in inode order like every other holder of
-    /// more than one. The disk's cache is flushed before a piece that would
-    /// leave more than one in it. A wave leaves out a file that nobody can
-    /// read any more, which stays listed as dirty for one who opens it by its
-    /// handle before a commit frees it.
-    fn write_back_files(&self, files: &[u32]) -> Result<(), Errno> {
+    /// more than one. `flushes` says whether the disk's cache is flushed before
+    /// a piece that would leave more than one in it. A wave leaves out a file
+    /// that nobody can read any more, which stays listed as dirty for one who
+    /// opens it by its handle before a commit frees it.
+    fn write_back_files(&self, files: &[u32], flushes: Flushes) -> Result<(), Errno> {
         let mut result = Ok(());
         let mut unflushed = 0;
         for files in files.chunks(WRITEBACK_WAVE) {
@@ -1052,7 +1047,7 @@ impl Shared {
             let mut nodes = wave.files.iter().peekable();
             let mut due = None;
             while nodes.peek().is_some() {
-                if unflushed >= WRITEBACK_PIECE {
+                if flushes == Flushes::BetweenPieces && unflushed >= WRITEBACK_PIECE {
                     result = self.flush_data().and(result);
                     unflushed = 0;
                 }
@@ -1094,6 +1089,7 @@ impl Shared {
                         wave.is_through_with(node);
                     }
                 }
+                self.pressure.eased();
             }
         }
         result
@@ -1182,17 +1178,15 @@ impl Shared {
     }
 
     /// Holds back a writer of `node` while dirty pages pass a fifth of the
-    /// memory they could take, free memory and themselves, by having it
-    /// write its own back, and wakes the flusher past a tenth. Dirty pages
-    /// cannot be dropped for room, so memory that programs hold does not
-    /// count.
-    fn throttle(&self, node: &Node, pages: usize) {
+    /// memory they could take, free memory and themselves, and has them
+    /// written back past a tenth. Dirty pages cannot be dropped for room, so
+    /// memory that programs hold does not count.
+    fn throttle(self: &Arc<Self>, node: &Node, pages: usize) {
         let (dirty, dirtyable) = dirty_and_dirtyable();
         if dirty > dirtyable / 5 {
-            let _ = node.write_back_what(What::Data);
-            self.kick();
+            self.hold_back(node);
         } else if dirty > dirtyable / 10 {
-            self.kick();
+            self.press();
         }
         make_room(pages);
     }
@@ -1546,6 +1540,7 @@ impl OnDisk for Shared {
     fn shut_down(&self) {
         self.stop.store(true, Ordering::Release);
         self.flusher.wake_all();
+        self.pressure.stop();
         if !self.read_only.load(Ordering::Relaxed) {
             if let Err(err) = self.close() {
                 log!(
@@ -1686,7 +1681,7 @@ fn is_doomed(node: &Arc<Node>, dirty: &BTreeMap<u32, Arc<Node>>) -> bool {
 }
 
 /// Runs the flusher of `shared`: a commit every [`COMMIT_INTERVAL`] that
-/// something changed, and whenever a writer kicks it. Between commits it
+/// something changed, and when the transaction fills. Between commits it
 /// writes back the files [`Shared::write_back_soon`] names.
 fn flusher(shared: Arc<Shared>) {
     /// What it was woken for.
@@ -1700,8 +1695,7 @@ fn flusher(shared: Arc<Shared>) {
         let work = shared
             .flusher
             .wait_until_deadline(Some(deadline), || {
-                if shared.kick.swap(false, Ordering::AcqRel) || shared.stop.load(Ordering::Acquire)
-                {
+                if shared.stop.load(Ordering::Acquire) {
                     return Some(Work::Everything);
                 }
                 if shared.filling.swap(false, Ordering::AcqRel) {
@@ -1722,7 +1716,7 @@ fn flusher(shared: Arc<Shared>) {
                     continue;
                 }
                 // An error is the file's next `fsync`'s to tell.
-                let _ = shared.write_back_files(&Vec::from_iter(soon));
+                let _ = shared.write_back_files(&Vec::from_iter(soon), Flushes::BetweenPieces);
                 continue;
             }
             Work::Transaction if read_only => continue,
@@ -1886,7 +1880,7 @@ pub fn write_back_of(account: Option<&Account>) {
             mine.map(|(&ino, _)| ino).collect()
         };
         // An error is the file's next `fsync`'s to tell.
-        let _ = shared.write_back_files(&dirty);
+        let _ = shared.write_back_files(&dirty, Flushes::BetweenPieces);
         // It leaves out a file that a commit frees with its pages. Removed
         // files without a page of `account` are not worth a commit here.
         if shared.any_doomed_of(&dirty) {
@@ -2067,6 +2061,7 @@ fn start(
         committing: Mutex::new(()),
         room: sched::WaitQueue::new(),
         freezing: freeze::Freezing::new(),
+        pressure: pressure::Pressure::new(),
         commits_waiting: AtomicUsize::new(0),
         discard: AtomicBool::new(false),
         noload: options.noload,
@@ -2076,7 +2071,6 @@ fn start(
         reserved: AtomicU64::new(0),
         claimed: AtomicU64::new(0),
         orphans: SpinLock::new(BTreeSet::new()),
-        kick: AtomicBool::new(false),
         filling: AtomicBool::new(false),
         soon: SpinLock::new(BTreeSet::new()),
         flusher: sched::WaitQueue::new(),
@@ -2559,6 +2553,14 @@ impl Drop for Direct {
 /// try may do better, with more room on the disk or in memory.
 fn stays_dirty(err: Errno) -> bool {
     matches!(err, Errno::ENOSPC | Errno::ENOMEM)
+}
+
+/// Whether a writeback of several files has the disk make them durable on the
+/// way, for an `fsync` beside it to wait for less.
+#[derive(Clone, Copy, PartialEq)]
+enum Flushes {
+    BetweenPieces,
+    Never,
 }
 
 /// Which of a file's changes a writeback is for.
