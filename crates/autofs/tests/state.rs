@@ -2,18 +2,18 @@ use abi::Errno;
 use autofs::{
     packet::Requester,
     requests::New,
-    state::{Place, State, Step, Visit},
+    state::{Place, State, Step, There, Visit},
 };
 
 const SECOND: u64 = 1_000_000_000;
 const USER: (u32, u32) = (1000, 100);
 const WANTED: Visit = Visit {
     name: b"",
-    is_covered: false,
+    there: There::Bare,
     wants: true,
 };
 const COVERED: Visit = Visit {
-    is_covered: true,
+    there: There::Covered,
     ..WANTED
 };
 const LOOK: Visit = Visit {
@@ -68,6 +68,24 @@ fn all_who_come_wait_for_one_request() {
 #[test]
 fn who_does_not_want_the_mount_stays_outside() {
     assert_eq!(arrive(&mut State::new(), LOOK, 1), Step::Pass);
+}
+
+#[test]
+fn whoever_comes_wants_what_is_missing_and_nobody_what_is_made() {
+    let mut state = State::new();
+    let at = |name, there, wants| Visit { name, there, wants };
+    let missing = at(b"home", There::Nothing, false);
+    assert_eq!(arrive(&mut state, missing, 1), Step::Ask(1));
+    // Each name has a request of its own, which stays when the name is made.
+    let other = at(b"data", There::Bare, true);
+    assert_eq!(arrive(&mut state, other, 2), Step::Ask(2));
+    let made = at(b"home", There::Bare, false);
+    assert_eq!(arrive(&mut state, made, 3), Step::Wait(1));
+    assert_eq!(arrive(&mut state, missing, 4), Step::Wait(1));
+    let link = at(b"link", There::Made, true);
+    assert_eq!(arrive(&mut state, link, 5), Step::Pass);
+    state.lose_daemon();
+    assert_eq!(arrive(&mut state, missing, 6), Step::Pass);
 }
 
 #[test]

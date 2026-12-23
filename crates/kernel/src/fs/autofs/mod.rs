@@ -1,36 +1,39 @@
-//! autofs: a directory that a daemon mounts something on once somebody goes
+//! autofs: directories that a daemon mounts something on once somebody goes
 //! there, as the `autofs` crate says.
 //!
-//! Who waits at the directory holds no lock, only the path it came by, and
+//! Who waits at such a place holds no lock, only the path it came by, and
 //! nothing but its end interrupts it. It hears of the daemon's answer and of
 //! the daemon's end of the pipe: an autofs whose pipe nobody reads any more
 //! goes on without a daemon, and whoever waits goes on with an error.
 
 mod control;
+mod node;
 
 use alloc::{
+    borrow::Cow,
     format,
     string::String,
     sync::{Arc, Weak},
 };
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use ::autofs::{
+    names::Names,
     options::{Current, Options, Shown},
     packet::{self, Packet, Requester},
     requests::{New, Request},
-    state::{self, Place, Step, Visit},
+    state::{self, Place, Step, There, Visit},
     MAGIC,
 };
 use abi::Errno;
 use cred::UserNs;
 use vfs::{
-    Automount, Dev, DirEntry, FileSystem, FileType, FsStats, Inode, Metadata, MountNs, NameLock,
-    NewNode, Path, PollEvents, PollHead, Result, SetAttr, Watcher, Way,
+    Automount, Dev, FileSystem, FsStats, Inode, MountNs, NameLock, Path, PollEvents, PollHead,
+    Result, Watcher, Way,
 };
 
 pub use self::control::Control;
-use super::attributes::Attributes;
+use self::node::{Entry, Node, Own};
 use crate::{
     mm::PAGE_SIZE,
     namespace::PidNs,
@@ -52,8 +55,11 @@ fn wake(heads: impl IntoIterator<Item = Arc<Head>>) {
     }
 }
 
-/// The number of the one inode of each.
+/// The number of the root of each.
 const ROOT: u64 = 1;
+
+/// The name of the root in the requests for it.
+const ITSELF: &[u8] = b"";
 
 /// The token of a request, which no other of any autofs has at the time.
 fn next_token() -> u32 {
@@ -73,7 +79,11 @@ fn now() -> u64 {
 /// Who waits for the answer to a request watches a head of its own.
 type State = state::State<Arc<Head>>;
 
-pub struct Autofs(Arc<Directory>);
+pub struct Autofs {
+    shared: Arc<Shared>,
+    root: Arc<Node>,
+    name_lock: NameLock,
+}
 
 impl Autofs {
     /// One with the options that the caller gave. `EBADF` and `EINVAL` if
@@ -90,19 +100,26 @@ impl Autofs {
             None => cred.gid,
         };
         let daemon = Daemon::new(options.fd, options.pgrp)?;
-        Ok(Arc::new(Autofs(Arc::new(Directory {
+        let shared = Arc::new(Shared {
             dev,
             shown: options.shown,
             pid_ns: current().process().pid_ns().clone(),
             user_ns: cred.user_ns.clone(),
-            own: Attributes::new(0o755, uid, gid),
+            root: Own::new(0o755, uid, gid),
+            next_number: AtomicU64::new(ROOT + 1),
+            names: IrqSpinLock::new(Names::new(ROOT)),
             now: IrqSpinLock::new(Now {
                 state: State::new(),
-                place: Place::new(now()),
                 pgrp: daemon.pgrp,
                 daemon: Some(Arc::new(daemon)),
             }),
-        }))))
+        });
+        let root = Arc::new(Node::root(shared.clone()));
+        Ok(Arc::new(Autofs {
+            shared,
+            root,
+            name_lock: NameLock::new(),
+        }))
     }
 }
 
@@ -111,7 +128,7 @@ struct Daemon {
     pipe: Outlet,
     /// The number the pipe had in the daemon, which only tells people.
     fd: i32,
-    /// Its processes have the directory as it is.
+    /// Its processes have the directories as they are.
     pgrp: Pid,
     /// The mounts among which it makes its own.
     mounts: Weak<MountNs>,
@@ -145,79 +162,90 @@ fn has_members(pgid: Pid) -> bool {
     found
 }
 
-/// The one directory of an autofs.
-struct Directory {
+/// What all files of an autofs share.
+struct Shared {
     dev: Dev,
     shown: Shown,
     /// Those of who mounted it, in which the daemon knows processes and
     /// users.
     pid_ns: PidNs,
     user_ns: UserNs,
-    own: Attributes,
+    root: Own,
+    next_number: AtomicU64,
+    /// What the daemon has made. Only this lock and that of a place are
+    /// taken while `now` is held.
+    names: IrqSpinLock<Names<Entry>>,
     now: IrqSpinLock<Now>,
 }
 
 struct Now {
     state: State,
-    place: Place,
     /// Of the daemon, or of the last.
     pgrp: Pid,
     /// There is one if the state says so.
     daemon: Option<Arc<Daemon>>,
 }
 
-/// What the name of the one directory is to its requests.
-const ITSELF: &[u8] = b"";
+impl Now {
+    fn is_of_daemon(&self, process: &process::Process) -> bool {
+        process.group().pgid == self.pgrp
+    }
+}
 
-impl Automount for Directory {
-    fn arrive(&self, root: &Path, wants: bool) -> Result<Way> {
-        let task = sched::current();
-        // A thread of the kernel must not wait for a program.
-        let Some(thread) = task.user() else {
+/// Someone who comes to a place.
+struct Visitor<'a> {
+    /// Of the place, or of the directory where it is missing.
+    at: &'a Path,
+    /// Empty for the root.
+    name: &'a [u8],
+    /// `None` if nothing is there yet.
+    node: Option<&'a Node>,
+    wants: bool,
+}
+
+impl Visitor<'_> {
+    /// What they find. `None` if it is not what they came for any more.
+    fn look(&self, autofs: &Shared) -> Option<There> {
+        let Some(node) = self.node else {
+            return (!autofs.has(self.name)).then_some(There::Nothing);
+        };
+        node.is_there().then(|| match self.at.is_covered() {
+            true => There::Covered,
+            false if node.is_filled() || node.is_symlink() => There::Made,
+            false => There::Bare,
+        })
+    }
+}
+
+impl Automount for Shared {
+    fn arrive(&self, at: &Path, wants: bool) -> Result<Way> {
+        let Some((node, name)) = Node::at(at).and_then(|node| Some((node, node.awaits.as_ref()?)))
+        else {
             return Ok(Way::On);
         };
-        let namespaces = thread.namespaces();
-        let mounts = Arc::as_ptr(&namespaces.mounts);
-        // Nothing that the daemon mounts would come here.
-        let is_private = root.is_private();
-        let is_apart = |daemon: &Daemon| is_private && daemon.mounts.as_ptr() != mounts;
-        loop {
-            let requester = self.requester(thread);
-            let step = {
-                let mut now = self.now.lock();
-                if thread.process().group().pgid == now.pgrp {
-                    return Ok(Way::On);
-                }
-                let visit = Visit {
-                    name: ITSELF,
-                    is_covered: root.is_covered(),
-                    wants,
-                };
-                let asks = now.state.asks(&visit);
-                if asks && now.daemon.as_deref().is_some_and(is_apart) {
-                    return Err(Errno::EPERM);
-                }
-                if !sched::may_wait() && now.state.makes_wait(&visit) {
-                    return Err(Errno::EAGAIN);
-                }
-                // The daemon could not name them.
-                if asks && (requester.pid == 0 || requester.tgid == 0) {
-                    return Err(Errno::ENOENT);
-                }
-                self.step(&mut now, &visit, requester)
-            };
-            match step {
-                Step::Pass => return Ok(Way::On),
-                Step::Enter => return Ok(Way::In),
-                Step::Wait(token) => self.wait(thread, token)??,
-                Step::Outlast(token) => {
-                    let _ = self.wait(thread, token)?;
-                }
-                Step::Ask(token) => {
-                    self.wait(thread, token)??;
-                    return Ok(Way::In);
-                }
-            }
+        self.receive(&Visitor {
+            at,
+            name,
+            node: Some(node),
+            wants,
+        })
+    }
+
+    fn makes_names(&self, dir: &Path) -> bool {
+        self.shown.is_indirect() && Node::at(dir).is_some_and(Node::is_root)
+    }
+
+    fn miss(&self, dir: &Path, name: &[u8]) -> Result<()> {
+        let way = self.receive(&Visitor {
+            at: dir,
+            name,
+            node: None,
+            wants: true,
+        })?;
+        match way {
+            Way::Back => Ok(()),
+            Way::In if self.has(name) => Ok(()),
+            Way::In | Way::On => Err(Errno::ENOENT),
         }
     }
 }
@@ -237,16 +265,108 @@ fn new_request(requester: Requester) -> New<Arc<Head>> {
     }
 }
 
-impl Directory {
-    /// The caller's next step in the directory.
-    fn step(&self, now: &mut Now, visit: &Visit, requester: Requester) -> Step {
+impl Shared {
+    /// Lets the calling thread go on once nothing is about to change where it
+    /// comes.
+    fn receive(&self, visitor: &Visitor) -> Result<Way> {
+        let task = sched::current();
+        // A thread of the kernel must not wait for a program.
+        let Some(thread) = task.user() else {
+            return Ok(Way::On);
+        };
+        let namespaces = thread.namespaces();
+        let mounts = Arc::as_ptr(&namespaces.mounts);
+        // Nothing that the daemon mounts would come here.
+        let is_private = visitor.at.is_private();
+        let is_apart = |daemon: &Daemon| is_private && daemon.mounts.as_ptr() != mounts;
+        loop {
+            let requester = self.requester(thread);
+            let (step, there) = {
+                let mut now = self.now.lock();
+                if now.is_of_daemon(thread.process()) {
+                    return Ok(Way::On);
+                }
+                let Some(there) = visitor.look(self) else {
+                    return Ok(Way::Back);
+                };
+                let visit = Visit {
+                    name: visitor.name,
+                    there,
+                    wants: visitor.wants,
+                };
+                let asks = now.state.asks(&visit);
+                if asks && now.daemon.as_deref().is_some_and(is_apart) {
+                    return Err(Errno::EPERM);
+                }
+                if !sched::may_wait() && now.state.makes_wait(&visit) {
+                    return Err(Errno::EAGAIN);
+                }
+                // The daemon could not name them.
+                if asks && (requester.pid == 0 || requester.tgid == 0) {
+                    return Err(Errno::ENOENT);
+                }
+                let place = visitor.node.map(|node| &node.own().place);
+                (self.step(&mut now, &visit, place, requester), there)
+            };
+            match step {
+                Step::Pass => return Ok(Way::On),
+                Step::Enter => return Ok(Way::In),
+                Step::Outlast(token) => {
+                    let _ = self.wait(thread, token)?;
+                }
+                // The daemon has made what was to come, or never will.
+                Step::Wait(token) if there == There::Nothing => {
+                    self.wait(thread, token)??;
+                    return Ok(Way::In);
+                }
+                Step::Wait(token) => self.wait(thread, token)??,
+                Step::Ask(token) => {
+                    self.wait(thread, token)??;
+                    return Ok(Way::In);
+                }
+            }
+        }
+    }
+
+    /// The caller's next step at `place`, if there is one yet.
+    fn step(
+        &self,
+        now: &mut Now,
+        visit: &Visit,
+        place: Option<&IrqSpinLock<Place>>,
+        requester: Requester,
+    ) -> Step {
         let step = now.state.arrive(visit, || new_request(requester));
-        match step {
-            Step::Ask(_) => now.place.touch(self::now()),
-            Step::Pass | Step::Enter if !self.shown.is_strict => now.place.touch(self::now()),
-            _ => {}
+        let is_use = match step {
+            Step::Ask(_) => true,
+            Step::Pass | Step::Enter => !self.shown.is_strict,
+            Step::Wait(_) | Step::Outlast(_) => false,
+        };
+        if let Some(place) = place.filter(|_| is_use) {
+            place.lock().touch(self::now());
         }
         step
+    }
+
+    /// Whether `name` is in the root.
+    fn has(&self, name: &[u8]) -> bool {
+        self.names.lock().find(ROOT, name).is_some()
+    }
+
+    fn next_number(&self) -> u64 {
+        self.next_number.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Whether there is a daemon and the caller is not of it.
+    fn is_withheld_from_caller(&self) -> bool {
+        let now = self.now.lock();
+        now.state.has_daemon() && !now.is_of_daemon(current().process())
+    }
+
+    /// Whether the caller is of the daemon, while there is one.
+    fn is_changed_by_caller(&self) -> bool {
+        let now = self.now.lock();
+        now.state.has_daemon() && now.is_of_daemon(current().process())
     }
 
     /// `thread` by the numbers that the daemon knows it by.
@@ -261,13 +381,19 @@ impl Directory {
     }
 
     fn packet(&self, token: u32, request: &Request<Arc<Head>>) -> [u8; packet::SIZE] {
+        // One without names tells itself from others.
+        let name = match self.shown.is_indirect() {
+            true => Cow::Borrowed(&*request.name),
+            false => Cow::Owned(format!("{:x}", self.dev.encode()).into_bytes()),
+        };
         Packet {
             kind: request.kind,
+            is_indirect: self.shown.is_indirect(),
             token,
             dev: self.dev.encode() as u32,
             ino: ROOT,
             requester: request.requester,
-            name: format!("{:x}", self.dev.encode()).as_bytes(),
+            name: &name,
         }
         .encode()
     }
@@ -370,7 +496,16 @@ impl Directory {
         let answered = {
             let mut now = self.now.lock();
             let answered = now.state.answer(token, result)?;
-            now.place.hear(self::now(), &answered, result);
+            let hear = |own: &Own| own.place.lock().hear(self::now(), &answered, result);
+            match &*answered.name {
+                ITSELF => hear(&self.root),
+                name => {
+                    let names = self.names.lock();
+                    if let Some(entry) = names.find(ROOT, name) {
+                        hear(entry.0.own());
+                    }
+                }
+            }
             answered
         };
         wake([answered.signal].into_iter().chain(answered.next));
@@ -404,7 +539,7 @@ impl Directory {
     fn expire(&self, root: &Path, how: u32) -> Result<()> {
         let task = sched::current();
         let thread = task.user().ok_or(Errno::EAGAIN)?;
-        if !root.is_covered() {
+        if self.shown.is_indirect() || !root.is_covered() {
             return Err(Errno::EAGAIN);
         }
         let is_used = || State::heeds_use(how) && root.is_used_above();
@@ -412,9 +547,10 @@ impl Directory {
         let requester = self.requester(thread);
         let step = {
             let mut now = self.now.lock();
-            let Now { state, place, .. } = &mut *now;
+            let mut place = self.root.place.lock();
             let new = || new_request(requester);
-            state.expire(place, ITSELF, self::now(), how, used, new)?
+            now.state
+                .expire(&mut place, ITSELF, self::now(), how, used, new)?
         };
         let (Step::Ask(token) | Step::Wait(token)) = step else {
             return Err(Errno::EAGAIN);
@@ -433,19 +569,19 @@ impl Directory {
 
 impl FileSystem for Autofs {
     fn root(&self) -> Arc<dyn Inode> {
-        Arc::new(Root(self.0.clone()))
+        self.root.clone()
     }
 
     fn name_lock(&self) -> Option<&NameLock> {
-        None
+        Some(&self.name_lock)
     }
 
     fn automount(&self) -> Option<&dyn Automount> {
-        Some(&*self.0)
+        Some(&*self.shared)
     }
 
     fn dev(&self) -> Dev {
-        self.0.dev
+        self.shared.dev
     }
 
     fn name(&self) -> &'static str {
@@ -463,16 +599,13 @@ impl FileSystem for Autofs {
 
     fn options(&self) -> String {
         let (pipe, pgrp, timeout) = {
-            let now = self.0.now.lock();
+            let now = self.shared.now.lock();
             let daemon = now.daemon.as_ref();
             let pipe = daemon.map(|daemon| (daemon.fd, daemon.pipe.ino()));
             (pipe, now.pgrp, now.state.timeout())
         };
-        let own = self
-            .0
-            .own
-            .metadata(ROOT, FileType::Directory, Dev::new(0, 0));
-        self.0.shown.text(&Current {
+        let own = self.root.metadata();
+        self.shared.shown.text(&Current {
             pipe,
             pgrp: process::shown(pgrp),
             uid: own.uid,
@@ -483,44 +616,14 @@ impl FileSystem for Autofs {
 
     /// The daemon sees the end of the pipe.
     fn unmounted(&self) {
-        self.0.lose(None);
+        self.shared.lose(None);
+        // They hold what they are in.
+        let names = core::mem::take(&mut *self.shared.names.lock());
+        drop(names);
     }
 }
 
-/// The directory as it is seen where nothing is mounted: empty, and nobody
-/// makes anything in it.
-struct Root(Arc<Directory>);
-
-impl Inode for Root {
-    fn metadata(&self) -> Metadata {
-        self.0
-            .own
-            .metadata(ROOT, FileType::Directory, Dev::new(0, 0))
-    }
-
-    fn setattr(&self, attr: &SetAttr) -> Result<()> {
-        self.0.own.set(attr)
-    }
-
-    fn awaits_visitors(&self) -> bool {
-        true
-    }
-
-    fn lookup(&self, _name: &[u8]) -> Result<Arc<dyn Inode>> {
-        Err(Errno::ENOENT)
-    }
-
-    fn create(&self, _name: &[u8], _node: NewNode<'_>) -> Result<Arc<dyn Inode>> {
-        Err(Errno::EACCES)
-    }
-
-    fn readdir(&self, _pos: u64, _emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> Result<()> {
-        Ok(())
-    }
-}
-
-/// The directory of the autofs that `at` is in, if it is in one.
-fn directory(at: &Path) -> Option<Arc<Directory>> {
-    let inode: &dyn core::any::Any = &**at.inode();
-    Some(inode.downcast_ref::<Root>()?.0.clone())
+/// The autofs that `at` is in, if it is in one.
+fn autofs(at: &Path) -> Option<&Arc<Shared>> {
+    Some(&Node::at(at)?.autofs)
 }
