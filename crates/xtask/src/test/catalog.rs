@@ -763,7 +763,7 @@ const DEVICE_TESTS: [&str; 13] = [
 
 /// The files of the disk suite that the boot on Cairn runs too: all but the
 /// benchmarks and [`NOT_ON_CAIRN`].
-const CAIRN_TESTS: [&str; 74] = [
+const CAIRN_TESTS: [&str; 75] = [
     "access_lists_on_ext4",
     "access_times",
     "append_only_on_ext4",
@@ -794,6 +794,7 @@ const CAIRN_TESTS: [&str; 74] = [
     "inline_grow.sh",
     "inode_flags",
     "least_dirty",
+    "listings_beside_changes",
     "listings_while_removing",
     "loop.sh",
     "loop_direct.sh",
