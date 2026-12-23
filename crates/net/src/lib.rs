@@ -10,7 +10,7 @@
 //! checksums for a device, the header virtio and TUN devices say so in, the
 //! settings of interfaces, and the netlink messages that configure them.
 //! A bridge forwards frames between such cards by where it heard each
-//! station, and by VLAN.
+//! station, and by VLAN, and agrees with others on a tree without loops.
 //!
 //! Nothing here locks, sleeps or reads a clock. The kernel owns the sockets,
 //! their locks and the timers, and calls in with the time; the host tests
@@ -46,6 +46,7 @@ pub mod ports;
 pub mod route;
 pub mod slaac;
 pub mod source;
+pub mod spanning_tree;
 pub mod tcp;
 pub mod time;
 pub mod tun;

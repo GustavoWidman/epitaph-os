@@ -470,7 +470,7 @@ add each kind of test.
 
 - **most drivers have only met qemu.** the intel, usb, sata and nvme ones have never seen the
   hardware they are written for, and the realtek one has only host tests.
-- **the network has gaps.** bridges don't speak spanning tree, so a loop of them is a loop.
+- **the network has gaps.** bridges don't look into igmp, so multicast goes out of every port.
 - **the firewall has no flowtables.** it filters ip, arp, bridges and individual devices.
   `nfnetlink_queue`, connection helpers (so active ftp) and all of `iptables-legacy` are missing.
   `docs/architecture.md` has the whole list.

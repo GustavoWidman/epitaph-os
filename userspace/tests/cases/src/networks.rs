@@ -7,6 +7,8 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
+use std::process::Command;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -539,6 +541,28 @@ pub fn eventually_or(what: &str, mut done: impl FnMut() -> bool, state: impl FnO
             fail(format!("{what}: not in time{}", state()));
         }
         std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Runs the `parts` of a test at once, in a process each: only the first
+/// thread of one has machines. It is the `main` of the test, which each
+/// process enters again.
+pub fn at_once(parts: &[(&str, fn())]) {
+    if let Some(name) = std::env::args().nth(1) {
+        let part = parts.iter().find(|part| part.0 == name);
+        return part.expect("a part").1();
+    }
+    // A program with many tests in it knows by its name which one it is.
+    let own = std::env::args_os().next().expect("a name");
+    let start = |&(name, _): &(&str, fn())| {
+        let mut command = Command::new("/proc/self/exe");
+        let child = command.arg0(&own).arg(name).spawn();
+        must(child, "spawn")
+    };
+    let children: Vec<_> = parts.iter().map(start).collect();
+    for ((name, _), mut child) in parts.iter().zip(children) {
+        let status = must(child.wait(), "wait");
+        expect(status.success(), true, name);
     }
 }
 

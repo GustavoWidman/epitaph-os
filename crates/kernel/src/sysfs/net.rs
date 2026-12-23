@@ -26,7 +26,8 @@ use crate::{
     netdev::{
         above::bridge_of,
         bridge::{
-            Bridge, Layout, Setting, GROUP_ADDRESS, PORT_SETTINGS, SETTINGS, SHARDS, SWITCHES,
+            Bridge, Layout, PortReport, Report, Setting, GROUP_ADDRESS, PORT_SETTINGS, SETTINGS,
+            SHARDS, SWITCHES,
         },
         config::{Draft, Link},
         netlink::uevent,
@@ -305,6 +306,16 @@ fn bridge(link: &Link) -> Result<&Bridge> {
     bridge_of(&link.interface).ok_or(Errno::ENODEV)
 }
 
+/// What the bridge `link` says of the spanning tree.
+fn report(link: &Link) -> Result<Report> {
+    let bridge = bridge(link)?;
+    Ok(bridge.report(&bridge.layout()))
+}
+
+fn of_tree(link: &Link, read: impl FnOnce(&Report) -> u64) -> Result<String> {
+    Ok(format!("{}\n", read(&report(link)?)))
+}
+
 /// `bridge`: how it forwards and what it found out.
 const OF_BRIDGE: &[File<Link>] = &[
     File::text("bridge_id", |link| Ok(id_text(bridge(link)?.layout().id()))),
@@ -320,13 +331,24 @@ const OF_BRIDGE: &[File<Link>] = &[
     },
     File::fixed("gc_timer", "0\n"),
     File::text("group_addr", |_| Ok(format!("{GROUP_ADDRESS}\n"))),
-    File::fixed("hello_timer", "0\n"),
-    File::text("root_id", |link| Ok(id_text(bridge(link)?.layout().id()))),
-    File::fixed("root_path_cost", "0\n"),
-    File::fixed("root_port", "0\n"),
-    File::fixed("tcn_timer", "0\n"),
-    File::fixed("topology_change", "0\n"),
-    File::fixed("topology_change_detected", "0\n"),
+    File::text("hello_timer", |link| of_tree(link, |tree| tree.hello)),
+    File::text("root_id", |link| Ok(id_text(report(link)?.root))),
+    File::text("root_path_cost", |link| {
+        of_tree(link, |tree| tree.cost.into())
+    }),
+    File::text("root_port", |link| {
+        of_tree(link, |tree| tree.root_port.into())
+    }),
+    File::text("tcn_timer", |link| of_tree(link, |tree| tree.notice)),
+    File::text("topology_change", |link| {
+        of_tree(link, |tree| tree.change.into())
+    }),
+    File::text("topology_change_detected", |link| {
+        of_tree(link, |tree| tree.detected.into())
+    }),
+    File::text("topology_change_timer", |link| {
+        of_tree(link, |tree| tree.settled)
+    }),
 ];
 
 /// The [`SETTINGS`] of a bridge, in `bridge` too.
@@ -346,7 +368,7 @@ impl Files for BridgeSettings<'_> {
     fn read(&self, name: &str) -> Option<Result<Vec<u8>>> {
         let setting = SETTINGS.iter().find(|setting| setting.name == name)?;
         Some(bridge(self.0).map(|bridge| {
-            let value = bridge.layout().get(setting.kind);
+            let value = bridge.shown(&bridge.layout(), setting.kind);
             setting_text(setting, value).into_bytes()
         }))
     }
@@ -392,22 +414,38 @@ fn change_port(link: &Link, make: impl FnOnce(&mut Layout, usize) -> Result<()>)
     Ok(())
 }
 
+/// What the bridge says of the spanning tree on the link of its port `link`.
+fn port_report(link: &Link) -> Result<PortReport> {
+    let (bridge, _) = link.interface.bridge().ok_or(Errno::ENODEV)?;
+    let bridge = bridge_of(&bridge).ok_or(Errno::ENODEV)?;
+    let layout = bridge.layout();
+    let place = layout.find(&link.interface).ok_or(Errno::ENODEV)?;
+    Ok(bridge.port_report(&layout, place))
+}
+
+fn of_port_tree(link: &Link, read: impl FnOnce(&PortReport) -> u64) -> Result<String> {
+    Ok(format!("{}\n", read(&port_report(link)?)))
+}
+
 /// `brport`: how the bridge treats the port and what it found out there.
 const OF_PORT: &[File<Link>] = &[
-    File::fixed("change_ack", "0\n"),
-    File::fixed("config_pending", "0\n"),
-    File::text("designated_bridge", |link| {
-        with_port(link, |layout, _| id_text(layout.id()))
+    File::text("change_ack", |link| {
+        of_port_tree(link, |port| port.acknowledge.into())
     }),
-    File::fixed("designated_cost", "0\n"),
+    File::text("config_pending", |link| {
+        of_port_tree(link, |port| port.pending.into())
+    }),
+    File::text("designated_bridge", |link| {
+        Ok(id_text(port_report(link)?.bridge))
+    }),
+    File::text("designated_cost", |link| {
+        of_port_tree(link, |port| port.cost.into())
+    }),
     File::text("designated_port", |link| {
-        with_port(link, |layout, at| {
-            let number = layout.switch.ports[at].number;
-            format!("{}\n", layout.members[at].id(number))
-        })
+        of_port_tree(link, |port| port.port.into())
     }),
     File::text("designated_root", |link| {
-        with_port(link, |layout, _| id_text(layout.id()))
+        Ok(id_text(port_report(link)?.root))
     }),
     File {
         name: "flush",
@@ -420,9 +458,13 @@ const OF_PORT: &[File<Link>] = &[
             Ok(())
         }),
     },
-    File::fixed("forward_delay_timer", "0\n"),
-    File::fixed("hold_timer", "0\n"),
-    File::fixed("message_age_timer", "0\n"),
+    File::text("forward_delay_timer", |link| {
+        of_port_tree(link, |port| port.forward)
+    }),
+    File::text("hold_timer", |link| of_port_tree(link, |port| port.hold)),
+    File::text("message_age_timer", |link| {
+        of_port_tree(link, |port| port.aged)
+    }),
     File::text("port_id", |link| {
         with_port(link, |layout, at| {
             let number = layout.switch.ports[at].number;

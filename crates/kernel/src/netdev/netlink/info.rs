@@ -247,7 +247,15 @@ fn change_bridge(bridge: &Bridge, data: &Attributes) -> Result<()> {
         };
         values.push((kind, value));
     }
+    // Whatever order the request has them in: some depend on others.
+    let place = |kind| SETTINGS.iter().position(|setting| setting.kind == kind);
+    values.sort_by_key(|&(kind, _)| place(kind));
+    // The mode may change in the request that stops the protocol.
+    let stops = values.contains(&(ifla_br::STP_STATE, 0));
     bridge.change(|layout| {
+        if stops {
+            layout.set(ifla_br::STP_STATE, 0)?;
+        }
         for (kind, value) in &values {
             layout.set(*kind, *value)?;
         }
@@ -310,7 +318,7 @@ pub(super) fn describe(out: &mut AttributeWriter, interface: &Interface) {
             if let Some(bridge) = bridge_of(bridge) {
                 out.string(info::SLAVE_KIND, b"bridge");
                 out.nested(info::SLAVE_DATA, |out| {
-                    port_data(out, &bridge.layout(), interface);
+                    port_data(out, bridge, &bridge.layout(), interface);
                 });
             }
         }
@@ -358,31 +366,30 @@ fn bridge_data(out: &mut AttributeWriter, bridge: &Bridge) {
                 let protocol = layout.get(setting.kind) as u16;
                 out.bytes(setting.kind, &protocol.to_be_bytes());
             }
-            kind => put(out, setting, layout.get(kind)),
+            kind => put(out, setting, bridge.shown(&layout, kind)),
         }
     }
-    // It is the root of a tree of its own.
-    for id in [ifla_br::ROOT_ID, ifla_br::BRIDGE_ID] {
-        out.bytes(id, &layout.id());
-    }
-    out.u16(ifla_br::ROOT_PORT, 0);
-    out.u32(ifla_br::ROOT_PATH_COST, 0);
-    out.u8(ifla_br::TOPOLOGY_CHANGE, 0);
-    out.u8(ifla_br::TOPOLOGY_CHANGE_DETECTED, 0);
-    for timer in [
-        ifla_br::HELLO_TIMER,
-        ifla_br::TCN_TIMER,
-        ifla_br::TOPOLOGY_CHANGE_TIMER,
-        ifla_br::GC_TIMER,
+    let report = bridge.report(&layout);
+    out.bytes(ifla_br::ROOT_ID, &report.root);
+    out.bytes(ifla_br::BRIDGE_ID, &layout.id());
+    out.u16(ifla_br::ROOT_PORT, report.root_port);
+    out.u32(ifla_br::ROOT_PATH_COST, report.cost);
+    out.u8(ifla_br::TOPOLOGY_CHANGE, report.change.into());
+    out.u8(ifla_br::TOPOLOGY_CHANGE_DETECTED, report.detected.into());
+    for (timer, left) in [
+        (ifla_br::HELLO_TIMER, report.hello),
+        (ifla_br::TCN_TIMER, report.notice),
+        (ifla_br::TOPOLOGY_CHANGE_TIMER, report.settled),
+        (ifla_br::GC_TIMER, 0),
     ] {
-        out.bytes(timer, &[0; 8]);
+        out.bytes(timer, &left.to_ne_bytes());
     }
     out.bytes(ifla_br::GROUP_ADDR, &bridge::GROUP_ADDRESS.0);
     out.u32(ifla_br::FDB_N_LEARNED, bridge.count_learned() as u32);
 }
 
 /// Writes the `IFLA_BRPORT_*` of `port`.
-pub(super) fn port_data(out: &mut AttributeWriter, layout: &Layout, port: &Port) {
+pub(super) fn port_data(out: &mut AttributeWriter, bridge: &Bridge, layout: &Layout, port: &Port) {
     let Some(at) = layout.find(port) else {
         return;
     };
@@ -394,21 +401,20 @@ pub(super) fn port_data(out: &mut AttributeWriter, layout: &Layout, port: &Port)
     for (flag, kind, _) in SWITCHES {
         out.u8(kind, held.flags.has(flag).into());
     }
-    for id in [ifla_brport::ROOT_ID, ifla_brport::BRIDGE_ID] {
-        out.bytes(id, &layout.id());
-    }
-    let id = member.id(held.number);
-    out.u16(ifla_brport::DESIGNATED_PORT, id);
-    out.u16(ifla_brport::DESIGNATED_COST, 0);
-    out.u16(ifla_brport::ID, id);
+    let report = bridge.port_report(layout, at);
+    out.bytes(ifla_brport::ROOT_ID, &report.root);
+    out.bytes(ifla_brport::BRIDGE_ID, &report.bridge);
+    out.u16(ifla_brport::DESIGNATED_PORT, report.port);
+    out.u16(ifla_brport::DESIGNATED_COST, report.cost as u16);
+    out.u16(ifla_brport::ID, member.id(held.number));
     out.u16(ifla_brport::NO, held.number);
-    out.u8(ifla_brport::TOPOLOGY_CHANGE_ACK, 0);
-    out.u8(ifla_brport::CONFIG_PENDING, 0);
-    for timer in [
-        ifla_brport::MESSAGE_AGE_TIMER,
-        ifla_brport::FORWARD_DELAY_TIMER,
-        ifla_brport::HOLD_TIMER,
+    out.u8(ifla_brport::TOPOLOGY_CHANGE_ACK, report.acknowledge.into());
+    out.u8(ifla_brport::CONFIG_PENDING, report.pending.into());
+    for (timer, left) in [
+        (ifla_brport::MESSAGE_AGE_TIMER, report.aged),
+        (ifla_brport::FORWARD_DELAY_TIMER, report.forward),
+        (ifla_brport::HOLD_TIMER, report.hold),
     ] {
-        out.bytes(timer, &[0; 8]);
+        out.bytes(timer, &left.to_ne_bytes());
     }
 }

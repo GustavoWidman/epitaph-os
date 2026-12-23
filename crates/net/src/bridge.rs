@@ -6,8 +6,9 @@
 //! each was heard on and when; a caller may split it by the address to keep
 //! the CPUs that learn apart. Neither sends anything nor reads a clock.
 //!
-//! The rules are those of Linux's bridge without its spanning tree: the
-//! states of ports are settings, and a port that works forwards.
+//! The rules are those of Linux's bridge. The states of ports are settings
+//! here; [`crate::spanning_tree`] says what they are to be when bridges
+//! agree on them.
 
 use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
 use core::{ops::Bound, time::Duration};

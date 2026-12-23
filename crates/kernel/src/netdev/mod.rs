@@ -600,6 +600,16 @@ impl Port {
 
     /// Notes and announces whether there is a link; whether that is new.
     fn change_carrier(&self, up: bool) -> bool {
+        let new = self.note_carrier(up);
+        if new {
+            self.announce();
+        }
+        new
+    }
+
+    /// Notes whether there is a link, for a caller with a lock that telling
+    /// of it takes; whether that is new.
+    fn note_carrier(&self, up: bool) -> bool {
         let new = self.carrier.swap(up, Ordering::Relaxed) != up;
         if new {
             let count = if up {
@@ -608,7 +618,6 @@ impl Port {
                 &self.carrier_down
             };
             count.fetch_add(1, Ordering::Relaxed);
-            self.announce();
         }
         new
     }
