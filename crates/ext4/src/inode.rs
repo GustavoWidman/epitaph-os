@@ -44,7 +44,7 @@ pub const VISIBLE_FLAGS: u32 = 0x725b_dfff;
 /// Those of them that [`Filesystem::set_flags`](crate::Filesystem::set_flags)
 /// changes.
 pub const CHANGEABLE_FLAGS: u32 =
-    COMPR_FL | SYNC_FL | IMMUTABLE_FL | APPEND_FL | NODUMP_FL | NOATIME_FL | DIRSYNC_FL;
+    COMPR_FL | SYNC_FL | IMMUTABLE_FL | APPEND_FL | NODUMP_FL | NOATIME_FL | DIRSYNC_FL | DAX_FL;
 
 /// The flags that a new inode of `file_type` gets from its directory, which
 /// has `flags`.
@@ -127,6 +127,13 @@ impl Inode {
     /// Permission bits with setuid, setgid and sticky: `mode & 0o7777`.
     pub fn perm(&self) -> u32 {
         (self.mode & 0o7777) as u32
+    }
+
+    /// Whether the inode may have the flag for mappings of persistent memory:
+    /// its data has neither to be in the inode nor to go through the journal.
+    pub fn takes_dax(&self) -> bool {
+        let inline = self.is_inline() && self.file_type != FileType::Directory;
+        !inline && self.flags & JOURNAL_DATA_FL == 0
     }
 
     /// The data lives in the inode itself (`inline_data`).

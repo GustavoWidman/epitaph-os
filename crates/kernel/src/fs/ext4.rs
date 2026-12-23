@@ -4735,12 +4735,16 @@ impl Inode for Node {
         self.shared.writable()?;
         let _io = self.alone();
         let mut fs = self.shared.fs.write();
-        let old = self.raw.lock().flags;
+        let (old, takes_dax) = {
+            let raw = self.raw.lock();
+            (raw.flags, raw.takes_dax())
+        };
         let only_of_directories = match self.directory {
             true => 0,
             false => vfs::flags::DIRSYNC,
         };
-        if flags & (!ext4::CHANGEABLE_FLAGS | only_of_directories) & !old != 0 {
+        let refused = !ext4::CHANGEABLE_FLAGS | only_of_directories;
+        if flags & refused & !old != 0 || flags & vfs::flags::DAX != 0 && !takes_dax {
             return Err(Errno::EOPNOTSUPP);
         }
         let changes = (old ^ flags) & ext4::CHANGEABLE_FLAGS != 0;

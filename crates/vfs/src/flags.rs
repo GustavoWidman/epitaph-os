@@ -14,6 +14,9 @@ pub const NODUMP: u32 = 0x40;
 pub const NOATIME: u32 = 0x80;
 /// So are those of the names in the directory.
 pub const DIRSYNC: u32 = 0x1_0000;
+/// The file would be mapped from persistent memory, or what is made in the
+/// directory.
+pub const DAX: u32 = 0x200_0000;
 /// What makes a file or a directory synchronous.
 pub const SYNCHRONOUS: u32 = SYNC | DIRSYNC;
 /// Nobody may replace, remove or rename a file with one of these, nor change
