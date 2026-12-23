@@ -182,7 +182,7 @@ const XTABLES: [&str; 73] = [
 /// What the user boot loads: the packet sockets its tests open, the interfaces
 /// they make, overlay, FUSE and configfs mounts, some extensions of iptables,
 /// what lists sockets, and the virtio console.
-pub(crate) const USER: [&str; 36] = [
+pub(crate) const USER: [&str; 37] = [
     "virtio_pci",
     "virtio_console",
     "xhci_pci",
@@ -191,6 +191,7 @@ pub(crate) const USER: [&str; 36] = [
     "evdev",
     "sch_fq",
     "sch_fq_codel",
+    "sch_tbf",
     "af_packet",
     "overlay",
     "fuse",

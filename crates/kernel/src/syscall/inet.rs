@@ -1880,7 +1880,7 @@ pub fn send(
         }
         Socket::Raw(raw) => {
             let length = datagram(socket, total)?;
-            raw.send(&source.gather(0, length)?, to, &asked)
+            raw.send(&source.gather(0, length)?, to, &asked, nonblocking)
         }
     };
     if result == Err(Errno::EPIPE) && !flags.no_signal {

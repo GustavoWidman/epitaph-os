@@ -301,6 +301,22 @@ impl Machine {
         expect(code, 0, "a queueing discipline");
     }
 
+    /// Has interface `name` send `rate` bytes a second, with up to `limit`
+    /// bytes that wait for it.
+    pub fn slow_down(&self, name: &str, rate: u32, limit: u32) {
+        const TCA_TBF_PARMS: u16 = 1;
+        const TCA_TBF_BURST: u16 = 6;
+        const BURST: u32 = 10_000;
+        // `struct tc_tbf_qopt`: two `struct tc_ratespec` of 12 bytes, whose
+        // last word is the rate, then the limit, the burst in ticks and the
+        // MTU.
+        let words = [0, 0, rate, 0, 0, 0, limit, 0, 0];
+        let parameters: Vec<u8> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
+        let burst = BURST.to_ne_bytes();
+        let options: [(u16, &[u8]); 2] = [(TCA_TBF_PARMS, &parameters), (TCA_TBF_BURST, &burst)];
+        self.queue_with(name, "tbf", &options);
+    }
+
     /// The names of the interfaces, in the order they are listed.
     pub fn names(&self) -> Vec<String> {
         let request = Request::new(RTM_GETLINK, NLM_F_DUMP, 8, &link_body(0, 0, 0));

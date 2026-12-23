@@ -18,6 +18,7 @@ use core::{
 use abi::{Errno, Ioctl};
 use net::{
     bytes::{Checksum, HEAD},
+    charge,
     checksum::Sum,
     conf::V4,
     exception,
@@ -45,7 +46,7 @@ use crate::{
     fs::nameless::socket_inode,
     mm::asked,
     namespace::{Net, NetNs},
-    netdev::{config::scope_of, ioctl},
+    netdev::{config::scope_of, ioctl, send_buffer::SendBuffer, socket::WRITABLE},
     poll::Head,
     process::signal::Restart,
     stamp::{self, Last},
@@ -213,6 +214,11 @@ pub fn too_big(quoted: &Quoted, mtu: usize, index: u32, out: &mut Queue) {
 }
 
 fn send(route: Route, header: Header, payload: Payload, sender: Sender, out: &mut Queue) {
+    out.send_from(build(&route, header, payload), sender);
+}
+
+/// The packet of an ICMP message, whose checksum the stack fills in.
+fn build(route: &Route, header: Header, payload: Payload) -> Packet {
     let protocol = if route.dst.is_ipv6() {
         ip::ICMPV6
     } else {
@@ -220,7 +226,7 @@ fn send(route: Route, header: Header, payload: Payload, sender: Sender, out: &mu
     };
     let mut bytes = [0u8; icmp::HEADER];
     header.emit(&mut bytes);
-    out.send_from(ip::build(&route, protocol, &bytes, 2, payload), sender);
+    ip::build(route, protocol, &bytes, 2, payload)
 }
 
 /// An ICMP message arriving on interface `index`, for the filters of sockets
@@ -618,6 +624,7 @@ pub struct RawSocket {
     state: IrqSpinLock<State>,
     head: Arc<Head>,
     inode: OwnedInode,
+    buffer: SendBuffer,
 }
 
 impl RawSocket {
@@ -629,7 +636,7 @@ impl RawSocket {
         }
         Ok(match queue {
             super::Held::Received => self.state.lock().inbox.next_len() as i32,
-            super::Held::Sent => 0,
+            super::Held::Sent => self.buffer.taken() as i32,
         })
     }
 
@@ -658,6 +665,7 @@ impl RawSocket {
         owner: Owner,
         net: NetNs,
     ) -> Result<Arc<RawSocket>, Errno> {
+        let head = Arc::new(Head::new());
         let socket = Arc::new(RawSocket {
             family,
             protocol,
@@ -683,13 +691,14 @@ impl RawSocket {
                 filter: Filter::default(),
                 errors: Errors::default(),
             }),
-            head: Arc::new(Head::new()),
             inode: socket_inode(match (family, ping) {
                 (Family::V4, false) => c"RAW",
                 (Family::V6, false) => c"RAWv6",
                 (Family::V4, true) => c"PING",
                 (Family::V6, true) => c"PINGv6",
             }),
+            buffer: SendBuffer::new(&head),
+            head,
         });
         socket.net.inet.raw.add(&socket)?;
         Ok(socket)
@@ -898,8 +907,60 @@ impl RawSocket {
     /// from its header on, whose checksum the stack fills in, a whole IPv4
     /// datagram for `IPPROTO_RAW`, or the payload of a datagram of the
     /// socket's protocol; as `asked`. A ping socket sends echo requests
-    /// only, with its own ident.
-    pub fn send(&self, data: &[u8], to: Option<SocketAddr>, asked: &Asked) -> Result<usize, Errno> {
+    /// only, with its own ident. If it waits for room in the send buffer, it
+    /// does so unless `nonblocking`.
+    pub fn send(
+        &self,
+        data: &[u8],
+        to: Option<SocketAddr>,
+        asked: &Asked,
+        nonblocking: bool,
+    ) -> Result<usize, Errno> {
+        let ready = || {
+            let state = self.state.lock();
+            state.errors.pending.is_some() || self.buffer.has_room(state.options.send_space())
+        };
+        let timeout = || self.options().send_timeout;
+        let send = || self.try_send(data, to, asked);
+        self.buffer.send(nonblocking, timeout, ready, send)?;
+        Ok(data.len())
+    }
+
+    /// Hands `packet` to `sender`, unless the send buffer has no room for one
+    /// more and it might wait on `path`. A raw socket that leaves the header of
+    /// its packets to the kernel, which `is_plain` says, never waits: as on
+    /// Linux it may have twice the buffer, and gets `ENOBUFS` after that.
+    fn try_leave(
+        &self,
+        mut packet: Packet,
+        path: &Path,
+        sender: Sender,
+        is_plain: bool,
+    ) -> Result<bool, Errno> {
+        // As on Linux, only a send that may wait hears of an error.
+        let error = if is_plain { None } else { self.take_error() };
+        if let Some(error) = error {
+            return Err(error);
+        }
+        if self.net.may_wait(path) {
+            let most = self.options().send_space();
+            if is_plain && self.buffer.taken() > 2 * most {
+                return Err(Errno::ENOBUFS);
+            }
+            if !is_plain && !self.buffer.has_room(most) {
+                return Ok(false);
+            }
+            let cost = charge::size_of_pieces(packet.len(), path.mtu);
+            packet.charge = Some(self.buffer.charge(cost));
+        }
+        let mut out = Queue::new(&self.net);
+        out.send_from(packet, sender);
+        out.send()?;
+        Ok(true)
+    }
+
+    /// [`Self::send`] if there is room for it, or `false`.
+    fn try_send(&self, data: &[u8], to: Option<SocketAddr>, asked: &Asked) -> Result<bool, Errno> {
         let (local, dst, options, hdrincl, checksum_at, seen) = {
             let state = self.state.lock();
             let dst = match to {
@@ -940,15 +1001,12 @@ impl RawSocket {
                 if data.len() > mtu {
                     return Err(self.too_long(dst, TooLong { mtu, whole }));
                 }
-                self.report()?;
-                let mut out = Queue::new(&self.net);
                 let sender = Sender {
                     cuts6: 0,
                     ..self.sender(&options, &path, seen)
                 };
-                out.send_from(Packet::from_wire(Bytes::copy_from(data)), sender);
-                out.send()?;
-                return Ok(data.len());
+                let packet = Packet::from_wire(Bytes::copy_from(data));
+                return self.try_leave(packet, &path, sender, false);
             }
             return self.send_whole(data, options, seen);
         }
@@ -976,9 +1034,6 @@ impl RawSocket {
         let whole = options
             .forbids_cutting(&path, header_len + data.len(), heeds)
             .map_err(|too_long| self.too_long(dst, too_long))?;
-        if self.ping {
-            self.report()?;
-        }
         let route = Route {
             src,
             dst,
@@ -988,8 +1043,8 @@ impl RawSocket {
             offload: false,
         };
         let sender = self.sender(&options, &path, seen);
-        let mut out = Queue::new(&self.net);
-        if self.protocol == ip::ICMP || checksum_at == Some(ICMP_CHECKSUM) && self.is_icmp() {
+        let of_icmp = checksum_at == Some(ICMP_CHECKSUM) && self.is_icmp();
+        let packet = if self.protocol == ip::ICMP || of_icmp {
             if data.len() < icmp::HEADER {
                 // Too short to carry the checksum the stack fills in.
                 return Err(Errno::EINVAL);
@@ -1000,7 +1055,7 @@ impl RawSocket {
                 header.rest[..2].copy_from_slice(&self.ident().to_be_bytes());
             }
             let payload = Payload::from_bytes(Bytes::copy_from(&data[icmp::HEADER..]));
-            send(route, header, payload, sender, &mut out);
+            build(&route, header, payload)
         } else {
             let mut data = data.to_vec();
             if let Some(at) = checksum_at {
@@ -1012,19 +1067,9 @@ impl RawSocket {
                 sum.add(&data);
                 data[at..at + 2].copy_from_slice(&sum.finish().to_be_bytes());
             }
-            let packet = plain(&route, self.protocol, Bytes::from_vec(data));
-            out.send_from(packet, sender);
-        }
-        out.send()?;
-        Ok(data.len())
-    }
-
-    /// Fails with the error of an earlier send, once.
-    fn report(&self) -> Result<(), Errno> {
-        match self.take_error() {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+            plain(&route, self.protocol, Bytes::from_vec(data))
+        };
+        self.try_leave(packet, &path, sender, !self.ping)
     }
 
     /// What sends a packet with `options` for a socket that rules see as `seen`.
@@ -1038,7 +1083,7 @@ impl RawSocket {
     /// Sends `data`, an IPv4 datagram with its header, filling in the
     /// total length, the checksum, an id and a source the header leaves
     /// zero, as Linux's `IP_HDRINCL` does.
-    fn send_whole(&self, data: &[u8], options: Common, seen: Seen) -> Result<usize, Errno> {
+    fn send_whole(&self, data: &[u8], options: Common, seen: Seen) -> Result<bool, Errno> {
         let invalid = || Errno::EINVAL;
         if data.len() < ipv4::HEADER || data.len() > 65_535 {
             return Err(invalid());
@@ -1060,7 +1105,6 @@ impl RawSocket {
         if path.local.is_none() && data.len() > mtu {
             return Err(self.too_long(dst.into(), TooLong { mtu, whole }));
         }
-        self.report()?;
         if head[12..16] == [0; 4] {
             let IpAddr::V4(src) = path.source()? else {
                 return Err(invalid());
@@ -1074,10 +1118,7 @@ impl RawSocket {
         let rest = Payload::from_bytes(Bytes::copy_from(&data[head.len()..]));
         let packet = Packet::new(&head, rest, Checksum::Unchecked);
         let packet = with_headers_in_front(packet, header_len);
-        let mut out = Queue::new(&self.net);
-        out.send_from(packet, self.sender(&options, &path, seen));
-        out.send()?;
-        Ok(data.len())
+        self.try_leave(packet, &path, self.sender(&options, &path, seen), false)
     }
 
     pub fn recv(
@@ -1192,7 +1233,7 @@ impl RawSocket {
             remote: SocketAddr::new(state.remote.unwrap_or(self.family.any()), 0),
             // `TCP_ESTABLISHED` for a connected socket, `TCP_CLOSE` else.
             state: if state.remote.is_some() { 1 } else { 7 },
-            send_queue: 0,
+            send_queue: self.buffer.taken() as u32,
             receive_queue: state.inbox.queued() as u32,
             uid: state.options.owner.uid,
             inode: self.inode.ino,
@@ -1221,7 +1262,15 @@ impl RawSocket {
     }
 
     pub fn set_options(&self, change: impl FnOnce(&mut Common)) {
-        change(&mut self.state.lock().options);
+        let has_other_room = {
+            let options = &mut self.state.lock().options;
+            let before = options.send_buffer;
+            change(options);
+            options.send_buffer != before
+        };
+        if has_other_room {
+            self.head.notify(WRITABLE);
+        }
     }
 
     /// Whether the socket is one of `family` that chooses among the types of
@@ -1274,13 +1323,16 @@ impl FileOps for RawSocket {
         Ok(received.copied)
     }
 
-    fn write(&self, _file: &OpenFile, buf: &[u8]) -> vfs::Result<usize> {
-        self.send(buf, None, &Asked::default())
+    fn write(&self, file: &OpenFile, buf: &[u8]) -> vfs::Result<usize> {
+        self.send(buf, None, &Asked::default(), file.nonblocking())
     }
 
     fn poll(&self, _file: &OpenFile) -> PollEvents {
         let state = self.state.lock();
-        let mut ready = PollEvents::OUT | PollEvents::WRNORM;
+        let mut ready = PollEvents(0);
+        if self.buffer.is_half_free(state.options.send_space()) {
+            ready = ready | WRITABLE;
+        }
         if !state.inbox.is_empty() {
             ready = ready | PollEvents::IN | PollEvents::RDNORM;
         }
@@ -1300,7 +1352,7 @@ impl FileOps for RawSocket {
         }
         match Ioctl(cmd) {
             Ioctl::TIOCOUTQ if !self.ping => {
-                uaccess::write(arg, &0i32)?;
+                uaccess::write(arg, &(self.buffer.taken() as i32))?;
                 Ok(0)
             }
             Ioctl::FIONREAD => {
