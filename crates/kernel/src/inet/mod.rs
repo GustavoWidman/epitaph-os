@@ -767,6 +767,8 @@ pub struct Tables {
     /// What holds back the errors to senders.
     limiter: IrqSpinLock<Limiter>,
     learned: Learned,
+    /// How many shards of the TCP ports are cleared as the namespace ends.
+    ended: AtomicUsize,
 }
 
 impl Tables {
@@ -816,15 +818,25 @@ pub fn routes_changed(net: &Net) {
     }
 }
 
-/// Resets what closed sockets left in `net`, whose last hold went.
-pub fn end(net: &Net) {
-    for bucket in 0..tcp::BUCKETS {
-        for connection in net.inet.connections.some(bucket, 0, usize::MAX) {
-            if let Some(tcp::Row::Open(connection)) = connection {
-                connection.abort();
-            }
+/// Resets what closed sockets left in `net`, whose last hold went, a piece at
+/// a time: whether there is more.
+pub fn end_some(net: &Net) -> bool {
+    /// Takes well below a millisecond.
+    const PIECE: usize = 256;
+    let ended = &net.inet.ended;
+    let mut left = PIECE;
+    for shard in ended.load(Ordering::Relaxed)..ports::SHARDS {
+        left = left.saturating_sub(net.inet.tcp.clear(shard));
+        ended.store(shard + 1, Ordering::Relaxed);
+        if left == 0 {
+            return true;
         }
     }
+    net.inet.connections.end_some(left)
+}
+
+/// Ends the rest of `net` after [`end_some`].
+pub fn end(net: &Net) {
     net.netfilter.end();
     net.inet.groups.end(net);
 }
