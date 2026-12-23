@@ -22,6 +22,7 @@ pub struct Alarm(IrqSpinLock<State>);
 
 struct State {
     interval: Duration,
+    /// The timer, until it has sent its signal.
     armed: Option<TimerKey>,
     /// When the timer ran out, while its signal is not taken yet.
     ran_out: Option<Instant>,
@@ -119,16 +120,40 @@ impl Process {
     }
 }
 
-impl Expiry for Process {
-    fn expire(self: Arc<Self>, key: TimerKey) {
+impl Process {
+    /// The timer `key` ran out. Does `first` before it sends the signal.
+    fn run_out(self: &Arc<Self>, key: TimerKey, first: impl FnOnce()) {
         {
             let mut state = self.alarm.0.lock();
             if state.armed != Some(key) {
                 return;
             }
-            state.armed = None;
             state.ran_out = Some(key.deadline());
         }
-        let _ = signal::send_process(&self, signal::info(Signal::SIGALRM, SI_KERNEL));
+        first();
+        let _ = signal::send_process(self, signal::info(Signal::SIGALRM, SI_KERNEL));
+        // Only now, so that whoever sees no timer finds the signal. The
+        // process may have taken that and set another one since.
+        let mut state = self.alarm.0.lock();
+        if state.armed == Some(key) {
+            state.armed = None;
+        }
+    }
+
+    /// Has the alarm run out at once, and does `first` before it sends the
+    /// signal.
+    #[cfg(feature = "ktest")]
+    pub(crate) fn run_out_now(self: &Arc<Self>, first: impl FnOnce()) {
+        let armed = self.alarm.0.lock().armed;
+        if let Some(key) = armed {
+            timer::cancel(key);
+            self.run_out(key, first);
+        }
+    }
+}
+
+impl Expiry for Process {
+    fn expire(self: Arc<Self>, key: TimerKey) {
+        self.run_out(key, || {});
     }
 }

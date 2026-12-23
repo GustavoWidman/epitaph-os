@@ -54,6 +54,10 @@ pub(super) const TESTS: &[Test] = &[
     ("names_every_page_once", names_every_page_once),
     ("a_page_nobody_keeps_is_seen", a_page_nobody_keeps_is_seen),
     ("has_all_of_a_process", process::has_all_of_a_process),
+    (
+        "an_alarm_that_runs_out_stays",
+        process::an_alarm_that_runs_out_stays,
+    ),
 ];
 
 fn machine() -> Record {

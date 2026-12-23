@@ -83,15 +83,50 @@ fn change(lone: &Lone) -> TestResult {
     Ok(())
 }
 
-pub fn has_all_of_a_process() -> TestResult {
-    let program = Program::new()?;
+/// The first process, which has `files`.
+fn first(program: &Program, files: FdTable) -> Result<Lone, &'static str> {
     let number = pid::claim(1).map_err(|_| "there is a first process")?;
     let mm = Some(program.mm.clone());
-    let lone = Lone::with(number, &program.vfs, mm, files(&program)?, || {})?;
-    let registers = Registers {
+    Lone::with(number, &program.vfs, mm, files, || {})
+}
+
+fn registers() -> Registers {
+    Registers {
         frame: TrapFrame::new_user(ENTRY, STACK),
         context: CurrentArch::new_user_context(),
+    }
+}
+
+/// The timer has run out and the signal is not sent yet, or it is: the record
+/// has one of both.
+pub fn an_alarm_that_runs_out_stays() -> TestResult {
+    let program = Program::new()?;
+    let lone = first(&program, FdTable::new(0))?;
+    let registers = registers();
+    let handlers = lone.process.signal_handlers();
+    handlers.set_action(Signal::SIGALRM, HANDLER);
+    lone.process.set_alarm(Setting {
+        value: WAIT,
+        interval: Duration::ZERO,
+    });
+    let left = || {
+        let holding = leave::programs(&lone.task, &registers, &UtsNs::initial());
+        let holding = holding.map_err(|_| "the process cannot be kept")?;
+        let process = &holding.record().processes[0];
+        Ok::<_, &str>((process.timers[0].next != 0, process.pending.len()))
     };
+    let mut between = Err("the alarm is not set");
+    lone.process.run_out_now(|| between = left());
+    let after = left();
+    lone.end();
+    check(between? == (true, 0), "an alarm got lost on its way")?;
+    check(after? == (false, 1), "an alarm did not become a signal")
+}
+
+pub fn has_all_of_a_process() -> TestResult {
+    let program = Program::new()?;
+    let lone = first(&program, files(&program)?)?;
+    let registers = registers();
     let before = time::now().as_nanos();
     let result = change(&lone).and_then(|()| {
         let holding = || leave::programs(&lone.task, &registers, &UtsNs::initial());
