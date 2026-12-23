@@ -8,6 +8,8 @@
 
 use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
+    iter,
+    ops::Bound,
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed},
     time::Duration,
 };
@@ -43,7 +45,7 @@ use tuple::Tuple;
 use zone::{change, Zone};
 
 /// The parts of the table, each with a lock.
-const PARTS: usize = 256;
+pub const PARTS: usize = 256;
 /// The events that wait for the kernel to tell them, at most.
 const MOST_EVENTS: usize = 4096;
 /// After this time of packets both ways UDP counts as a stream.
@@ -206,21 +208,32 @@ impl Space {
         true
     }
 
-    /// Every connection there is in one part of the table.
-    fn of_part(&self, index: usize) -> Vec<Arc<Conn>> {
+    /// Some connections of one part of the table, from a place on: `most` and
+    /// those in the place of the last, or fewer if there are no more. They
+    /// keep their places, whatever comes and goes.
+    pub fn some(&self, index: usize, from: Bound<u64>, most: usize) -> Vec<(u64, Arc<Conn>)> {
         let Some(table) = self.table.get() else {
             return Vec::new();
         };
         let part = table.parts[index].lock();
-        part.iter()
-            .filter(|entry| !entry.reply)
-            .map(|entry| entry.conn.clone())
-            .collect()
+        part.some(from, most, |entry| {
+            (!entry.reply).then(|| entry.conn.clone())
+        })
     }
 
-    /// The connections, a part of them at a time.
+    /// The connections, a few of them at a time.
     pub fn all(&self) -> impl Iterator<Item = Arc<Conn>> + '_ {
-        (0..PARTS).flat_map(|index| self.of_part(index))
+        const SOME: usize = 32;
+        let of_part = move |index| {
+            let mut from = Bound::Unbounded;
+            iter::from_fn(move || {
+                let some = self.some(index, from, SOME);
+                from = Bound::Excluded(some.last()?.0);
+                Some(some)
+            })
+        };
+        let all = (0..PARTS).flat_map(of_part).flatten();
+        all.map(|(_, conn)| conn)
     }
 
     /// Forgets the connections `which` says.
@@ -512,10 +525,16 @@ impl Space {
         let start = self.hash(tuple, 0) as usize % PARTS;
         let tries = if max == 0 { 0 } else { TRIED };
         for index in 0..tries {
-            let loose = self
-                .of_part((start + index) % PARTS)
-                .into_iter()
-                .find(|conn| !conn.has(status::ASSURED) || conn.is_expired(now));
+            let Some(table) = self.table.get() else {
+                break;
+            };
+            let is_loose = |conn: &Conn| !conn.has(status::ASSURED) || conn.is_expired(now);
+            let loose = {
+                let part = table.parts[(start + index) % PARTS].lock();
+                let mut entries = part.iter();
+                let loose = entries.find(|entry| !entry.reply && is_loose(&entry.conn));
+                loose.map(|entry| entry.conn.clone())
+            };
             if loose.is_some_and(|conn| self.kill(&conn, now)) {
                 self.statistics.own().early_drop.fetch_add(1, Relaxed);
                 return true;

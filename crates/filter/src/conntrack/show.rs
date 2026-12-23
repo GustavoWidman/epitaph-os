@@ -50,13 +50,11 @@ impl Space {
         out
     }
 
-    /// A line for each connection.
-    pub fn list(&self, now: Instant, out: &mut impl Write) {
-        let counted = self.settings.is_on(Setting::Accounting);
-        for conn in self.all().filter(|conn| !conn.is_expired(now)) {
-            if line(out, &conn, now, counted).is_err() {
-                return;
-            }
+    /// The line for `conn`, unless it is past its time.
+    pub fn show(&self, conn: &Conn, now: Instant, out: &mut impl Write) -> core::fmt::Result {
+        match conn.is_expired(now) {
+            true => Ok(()),
+            false => line(out, conn, now, self.settings.is_on(Setting::Accounting)),
         }
     }
 }

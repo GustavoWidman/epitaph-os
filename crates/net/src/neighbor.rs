@@ -18,7 +18,7 @@ use alloc::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     vec::Vec,
 };
-use core::{net::IpAddr, time::Duration};
+use core::{net::IpAddr, ops::Bound, time::Duration};
 
 use crate::{time::Instant, wire::ethernet::Mac};
 
@@ -348,7 +348,13 @@ impl<P> Cache<P> {
 
     /// Every entry, by interface and then address.
     pub fn iter(&self) -> impl Iterator<Item = Neighbor> + '_ {
-        self.entries.iter().map(|(&key, entry)| view(key, entry))
+        self.from(Bound::Unbounded)
+    }
+
+    /// Those from `first` on.
+    pub fn from(&self, first: Bound<Key>) -> impl Iterator<Item = Neighbor> + '_ {
+        let entries = self.entries.range((first, Bound::Unbounded));
+        entries.map(|(&key, entry)| view(key, entry))
     }
 
     /// The earliest timer.
@@ -695,6 +701,19 @@ mod tests {
 
     fn state(cache: &Cache<u32>, key: Key) -> Option<State> {
         cache.get(key).map(|neighbor| neighbor.state)
+    }
+
+    #[test]
+    fn a_walk_goes_on_behind_an_entry_that_is_gone() {
+        let mut cache: Cache<u32> = Cache::new(Config::default());
+        for last in 1..=6 {
+            cache.set(at(0.0), key(last), GATEWAY, State::Permanent);
+        }
+        cache.remove(key(3));
+        let from = |first| cache.from(first).map(|neighbor| neighbor.key);
+        assert!(from(Bound::Excluded(key(3))).eq([4, 5, 6].map(key)));
+        assert!(from(Bound::Included(key(4))).eq([4, 5, 6].map(key)));
+        assert!(from(Bound::Unbounded).eq([1, 2, 4, 5, 6].map(key)));
     }
 
     #[test]

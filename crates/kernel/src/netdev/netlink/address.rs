@@ -1,7 +1,7 @@
 //! The requests about addresses.
 
 use alloc::vec::Vec;
-use core::{net::IpAddr, time::Duration};
+use core::{net::IpAddr, ops::Bound, time::Duration};
 
 use abi::Errno;
 use net::{
@@ -116,7 +116,7 @@ pub(super) fn multicast(
         if only != 0 && only != link.index() {
             continue;
         }
-        for (group, users) in crate::netdev::proc::groups(net, &config, link) {
+        for (group, users) in crate::netdev::proc::groups(net, &config, link, Bound::Unbounded)? {
             if lists(family, group) {
                 groups.push((link.index(), group, users));
             }

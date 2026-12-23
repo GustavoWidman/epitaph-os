@@ -36,7 +36,7 @@
 //! them than a packet has room for.
 
 use alloc::{boxed::Box, string::String, sync::Arc, vec, vec::Vec};
-use core::{sync::atomic::AtomicBool, time::Duration};
+use core::{ops::Bound, sync::atomic::AtomicBool, time::Duration};
 
 use net::wire::ethernet::{self, Mac};
 use spin::Once;
@@ -506,14 +506,16 @@ impl Device for Net {
                     if net.inet.groups.exceeds(link.index(), MAX_FILTERS) {
                         return false;
                     }
-                    let groups = super::proc::hardware_groups(net, &net.config(), &link);
-                    if groups.len() > MAX_FILTERS {
+                    let config = net.config();
+                    let all = Bound::Unbounded;
+                    let groups = super::proc::hardware_groups(net, &config, &link, all);
+                    let Some(groups) = groups.ok().filter(|all| all.len() <= MAX_FILTERS) else {
                         return false;
-                    }
+                    };
                     // No extra unicast addresses, then the multicast count and MACs.
                     let mut table = vec![0; 4];
                     table.extend((groups.len() as u32).to_le_bytes());
-                    for mac in groups.keys() {
+                    for (mac, _) in &groups {
                         table.extend(mac.0);
                     }
                     self.command(CTRL_MAC, CTRL_MAC_TABLE_SET, &table).is_ok()

@@ -30,6 +30,16 @@ impl Key {
     fn depth(self) -> u8 {
         self.len / STRIDE * STRIDE
     }
+
+    /// The last address with the key's bits.
+    pub fn last(self) -> u128 {
+        self.bits | u128::MAX.checked_shr(self.len.into()).unwrap_or(0)
+    }
+
+    /// Whether `other` is the key or has it as its start.
+    pub fn holds(self, other: Key) -> bool {
+        self.len <= other.len && mask(other.bits, self.len) == self.bits
+    }
 }
 
 #[derive(Clone)]
@@ -108,11 +118,29 @@ impl<T> Node<T> {
             .find_map(|more| take(self.value(self.inner_bit(bits, more))?))
     }
 
-    fn walk<'a>(&'a self, visit: &mut impl FnMut(&'a T)) {
-        self.values.iter().for_each(&mut *visit);
-        for child in &self.children {
-            child.walk(visit);
+    fn walk<'a>(&'a self, from: u128, visit: &mut impl FnMut(Key, &'a T) -> bool) -> bool {
+        for slot in 0..1 << STRIDE {
+            // What starts with these five bits: the shorter keys are the
+            // node's own.
+            let bits = self.bits | (u128::from(slot) << (128 - STRIDE)) >> self.len;
+            for more in (0..STRIDE).filter(|more| slot % (1 << (STRIDE - more)) == 0) {
+                let len = self.len + more;
+                let value = self.value(self.inner_bit(bits, more));
+                let key = Key { bits, len };
+                if value.is_some_and(|value| key.last() >= from && !visit(key, value)) {
+                    return false;
+                }
+            }
+            if self.outer & 1 << slot != 0 {
+                let child = &self.children[rank(self.outer, slot)];
+                let (bits, len) = (child.bits, child.len);
+                let under = Key { bits, len };
+                if under.last() >= from && !child.walk(from, visit) {
+                    return false;
+                }
+            }
         }
+        true
     }
 }
 
@@ -225,11 +253,11 @@ impl<T> Trie<T> {
         }
     }
 
-    /// Every value, in no order to rely on.
-    pub fn walk<'a>(&'a self, mut visit: impl FnMut(&'a T)) {
-        if let Some(root) = &self.root {
-            root.walk(&mut visit);
-        }
+    /// Offers `visit` the values in the order of their bits, of the same bits
+    /// the shortest key first, until it returns `false`. Those that end
+    /// before `from` are left out. Returns whether that was all.
+    pub fn walk<'a>(&'a self, from: u128, mut visit: impl FnMut(Key, &'a T) -> bool) -> bool {
+        (self.root.as_ref()).is_none_or(|root| root.walk(from, &mut visit))
     }
 }
 
@@ -319,9 +347,22 @@ mod tests {
                     if let Some(root) = &trie.root {
                         check(root, true);
                     }
-                    let mut count = 0;
-                    trie.walk(|_| count += 1);
-                    assert_eq!(count, list.len());
+                    let mut walked = Vec::new();
+                    assert!(trie.walk(0, |key, &value| {
+                        walked.push(((key.bits, key.len), value));
+                        true
+                    }));
+                    assert!(walked.into_iter().eq(list.clone()));
+                    let (from, _) = address(true);
+                    let last = |(bits, len)| Key { bits, len }.last();
+                    let rest = list.iter().filter(|(&key, _)| last(key) >= from);
+                    let rest: Vec<u32> = rest.map(|(_, &value)| value).take(9).collect();
+                    let mut walked = Vec::new();
+                    trie.walk(from, |_, &value| {
+                        walked.push(value);
+                        walked.len() < 9
+                    });
+                    assert_eq!(walked, rest);
                     for (&(bits, len), value) in &list {
                         assert_eq!(trie.get(Key { bits, len }), Some(value));
                     }

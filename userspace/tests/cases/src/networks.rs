@@ -1,6 +1,7 @@
 //! Networks of machines, each a network namespace, joined by pairs of
 //! `veth` interfaces and set up through netlink.
 
+use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -341,6 +342,23 @@ impl Machine {
         ];
         let code = self.ask(RTM_NEWADDR, CREATE, &body, &attributes);
         expect(code, 0, "an address");
+    }
+
+    /// Waits until interface `name` is in the groups of its own IPv6 address
+    /// and of `count` others, where machines ask for who has an address. Linux
+    /// joins them a little after the calls that add the addresses.
+    pub fn in_groups_of(&self, name: &str, count: usize) {
+        let path = "/proc/self/net/igmp6";
+        let joined = || {
+            let text = must(fs::read_to_string(path), path);
+            let of_name = text.lines().filter_map(|line| {
+                let mut fields = line.split_whitespace().skip(1);
+                let group = (fields.next()? == name).then(|| fields.next())??;
+                group.strip_prefix("ff0200000000000000000001ff")
+            });
+            of_name.collect::<BTreeSet<_>>().len() > count
+        };
+        eventually("the groups of addresses", || self.on(joined));
     }
 
     /// Asks for a route of `kind` to `to`, `default` or `default6`, in the

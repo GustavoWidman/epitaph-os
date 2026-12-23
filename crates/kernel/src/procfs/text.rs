@@ -2,9 +2,14 @@
 //! they mean, except those that would end the field it is in.
 
 use alloc::vec::Vec;
-use core::fmt;
+use core::{
+    fmt,
+    net::IpAddr,
+    ops::Bound::{self, Excluded, Unbounded},
+};
 
 use abi::Errno;
+use net::{neighbor, wire::ethernet::Mac};
 
 use crate::{fs::text::Place, mm::asked};
 
@@ -59,11 +64,15 @@ impl Lines {
         }
         match asked::grow(&mut self.text, bytes.len()) {
             Ok(()) => self.text.extend_from_slice(bytes),
-            Err(_) => {
-                self.text = Vec::new();
-                self.is_lost = true;
-            }
+            Err(_) => self.lose(),
         }
+    }
+
+    /// Has whoever reads the file get `ENOMEM`: there was no memory for what
+    /// the lines tell of.
+    fn lose(&mut self) {
+        self.text = Vec::new();
+        self.is_lost = true;
     }
 
     /// Adds `name`, with each byte of it that is one of `special` as a
@@ -82,14 +91,88 @@ impl Lines {
     }
 }
 
+/// What tells the entries of a section of a table apart, in the order that
+/// they come in.
+pub trait Key: Copy {
+    /// The key as a [`Place`] keeps it.
+    fn halves(self) -> [u128; 2];
+    fn from_halves(halves: [u128; 2]) -> Self;
+}
+
+impl Key for [u128; 2] {
+    fn halves(self) -> [u128; 2] {
+        self
+    }
+
+    fn from_halves(halves: [u128; 2]) -> [u128; 2] {
+        halves
+    }
+}
+
+impl Key for u64 {
+    fn halves(self) -> [u128; 2] {
+        [0, self.into()]
+    }
+
+    fn from_halves([_, key]: [u128; 2]) -> u64 {
+        key as u64
+    }
+}
+
+impl Key for IpAddr {
+    fn halves(self) -> [u128; 2] {
+        match self {
+            IpAddr::V4(addr) => [0, addr.to_bits().into()],
+            IpAddr::V6(addr) => [1, addr.to_bits()],
+        }
+    }
+
+    fn from_halves([six, bits]: [u128; 2]) -> IpAddr {
+        match six {
+            0 => IpAddr::V4((bits as u32).into()),
+            _ => IpAddr::V6(bits.into()),
+        }
+    }
+}
+
+/// An address on an interface.
+impl Key for neighbor::Key {
+    fn halves(self) -> [u128; 2] {
+        let [six, bits] = self.addr.halves();
+        [u128::from(self.ifindex) << 1 | six, bits]
+    }
+
+    fn from_halves([first, bits]: [u128; 2]) -> neighbor::Key {
+        neighbor::Key {
+            ifindex: (first >> 1) as u32,
+            addr: IpAddr::from_halves([first & 1, bits]),
+        }
+    }
+}
+
+impl Key for Mac {
+    fn halves(self) -> [u128; 2] {
+        let [a, b, c, d, e, f] = self.0;
+        [0, u64::from_be_bytes([0, 0, a, b, c, d, e, f]).into()]
+    }
+
+    fn from_halves([_, bits]: [u128; 2]) -> Mac {
+        let [_, _, address @ ..] = (bits as u64).to_be_bytes();
+        Mac(address)
+    }
+}
+
 /// The part of a long table that one step of reading it takes: its entries
 /// from a [`Place`] on, until they are enough.
 ///
 /// Entries that a number tells apart, which grows from one to the next, are
-/// passed with [`Piece::takes`]. A piece then misses no entry because one
-/// before it is gone. Others lie in sections, such as the buckets of a hash
-/// table, and are told apart by where they are in those, with
-/// [`Piece::takes_at`] or [`Piece::sections`].
+/// passed with [`Piece::takes`], and those that keys tell apart in each of its
+/// sections with [`Piece::by_key`]. A piece then misses no entry because one
+/// before it is gone. Others are told apart by where they are in a section,
+/// such as a bucket of a hash table, with [`Piece::takes_at`] or
+/// [`Piece::sections`]. A table that
+/// finds the entries behind one by itself says where that was with
+/// [`Piece::passes`].
 pub struct Piece {
     pub lines: Lines,
     from: Place,
@@ -145,6 +228,25 @@ impl Piece {
         true
     }
 
+    /// The last entry that [`Piece::passes`] was given.
+    pub fn last(&self) -> Place {
+        self.next
+    }
+
+    /// Whether the entry at `place`, which is behind the last one, is to be
+    /// written.
+    pub fn passes(&mut self, place: Place) -> bool {
+        if self.is_over() {
+            return false;
+        }
+        self.next = Place {
+            is_inside: true,
+            count: self.next.count,
+            ..place
+        };
+        true
+    }
+
     /// Has `show` write the entries of a table in `count` sections. `list`
     /// gives those of a section from a place on, at most [`Piece::MOST`], with
     /// nothing for one that is not to be shown.
@@ -171,6 +273,65 @@ impl Piece {
                 self.next.within = 0;
             }
         }
+    }
+
+    /// Has `show` write the entries of a table whose `sections` have numbers,
+    /// which grow. `list` gives those of a section from a key on, in order,
+    /// and only if they are the last ones fewer than [`Piece::MOST`]. If
+    /// several have the same key it gives all of them.
+    pub fn by_key<S: Copy, K: Key, T>(
+        &mut self,
+        sections: impl IntoIterator<Item = (usize, S)>,
+        list: impl Fn(S, Bound<K>) -> Result<Vec<(K, T)>, Errno>,
+        mut show: impl FnMut(&mut Piece, S, K, T),
+    ) {
+        // Within a section it is behind the entry with the key.
+        let start = |at| Place {
+            is_inside: true,
+            at,
+            ..Place::default()
+        };
+        let (from, mut next) = (self.next.at, self.next);
+        for (number, section) in sections {
+            let number = number as u64;
+            if number < from {
+                continue;
+            }
+            if number > next.at {
+                next = start(number);
+            }
+            loop {
+                let from = match next.within {
+                    0 => Unbounded,
+                    _ => Excluded(K::from_halves(next.key)),
+                };
+                let Ok(entries) = list(section, from) else {
+                    return self.lines.lose();
+                };
+                let is_last = entries.len() < Piece::MOST;
+                for (key, entry) in entries {
+                    let at = (1, key.halves());
+                    let is_other = (next.within, next.key) != at;
+                    if self.is_over() && is_other {
+                        self.next = Place {
+                            count: self.next.count,
+                            ..next
+                        };
+                        return;
+                    }
+                    show(self, section, key, entry);
+                    (next.within, next.key) = at;
+                }
+                if is_last {
+                    break;
+                }
+            }
+            next = start(number + 1);
+        }
+        self.next = Place {
+            count: self.next.count,
+            ..next
+        };
     }
 
     /// Whether no other entry is to be written.
