@@ -16,7 +16,7 @@ use net::{
     icmp::{Error, Quoted},
     ip::{self, Datagram},
     route::Flow,
-    tunnel::{Ends, Sort, Table},
+    tunnel::{key, Ends, Sort, Table},
     wire::protocol,
     Packet,
 };
@@ -204,6 +204,7 @@ fn sorts(v6: bool, protocol: u8) -> &'static [Sort] {
     match protocol {
         protocol::IPIP if !v6 => &[Sort::Ipip, Sort::Sit],
         protocol::IPV6 if !v6 => &[Sort::Sit],
+        protocol::IPIP | protocol::IPV6 => &[Sort::Ip6],
         _ => &[],
     }
 }
@@ -222,7 +223,7 @@ fn find(
             sort,
             remote,
             local,
-            key: None,
+            key: key(None, v6),
             link,
         })
     })
@@ -271,6 +272,6 @@ pub fn returned(net: &Net, quoted: &Quoted, report: &Report) {
         return;
     };
     if let What::Tunnel(tunnel) = port.what() {
-        tunnel.returned(&inside, report);
+        tunnel.returned(quoted, &inside, report);
     }
 }

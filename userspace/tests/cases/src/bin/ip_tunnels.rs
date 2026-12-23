@@ -3,7 +3,7 @@
 //! wrapped over and over.
 
 use std::io::ErrorKind;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::fd::OwnedFd;
 use std::thread;
 use std::time::Duration;
@@ -14,7 +14,7 @@ use cases::namespaces::must;
 use cases::net::*;
 use cases::netlink::*;
 use cases::networks::*;
-use cases::packet::{self, ETH_P_IP, QUIET_MS, WAIT_MS};
+use cases::packet::{self, ETH_P_IP, ETH_P_IPV6, QUIET_MS, WAIT_MS};
 use cases::tunnel::{carries, checksum, datagram};
 use cases::turns::is_epitaph;
 
@@ -27,6 +27,9 @@ const LOCAL: u16 = 2;
 const REMOTE: u16 = 3;
 const TTL: u16 = 4;
 const TOS: u16 = 5;
+const ENCAP_LIMIT: u16 = 6;
+const FLOWINFO: u16 = 7;
+const FLAGS: u16 = 8;
 const PROTO: u16 = 9;
 const PMTUDISC: u16 = 10;
 const RD_PREFIX: u16 = 11;
@@ -38,8 +41,14 @@ const IFF_POINTOPOINT: u32 = 0x10;
 const IFF_NOARP: u32 = 0x80;
 const ARPHRD_TUNNEL: u16 = 768;
 const ARPHRD_SIT: u16 = 776;
+const ARPHRD_TUNNEL6: u16 = 769;
 const RTNH_F_ONLINK: u32 = 4;
 const RTA_OIF: u16 = 4;
+
+const IGNORE_LIMIT: u32 = 0x1;
+const INHERIT_CLASS: u32 = 0x2;
+/// What the ends can do: send and receive.
+const ABLE: u32 = 0x3_0000;
 
 const IP_RECVERR: i32 = 11;
 const IPV6_RECVERR: i32 = 25;
@@ -85,6 +94,22 @@ impl Path {
         }
     }
 
+    /// Gives it IPv6 as well.
+    fn add_v6(&self) {
+        let Path {
+            left,
+            router,
+            right,
+        } = self;
+        left.address("up", &format!("{LEFT_V6}/64"));
+        router.address("left", "fd00:1::2/64");
+        router.address("right", "fd00:2::2/64");
+        right.address("up", &format!("{RIGHT_V6}/64"));
+        router.set("ipv6/conf/all/forwarding", 1);
+        left.route("fd00:2::/64", "fd00:1::2");
+        right.route("fd00:1::/64", "fd00:2::2");
+    }
+
     /// A path with a tunnel `t` from end to end.
     fn with_tunnel() -> Path {
         let path = Path::new();
@@ -114,8 +139,11 @@ impl Path {
 }
 
 /// The attributes with the ends of a tunnel.
-fn ends(local: Ipv4Addr, remote: Ipv4Addr) -> [(u16, [u8; 4]); 2] {
-    [(LOCAL, local.octets()), (REMOTE, remote.octets())]
+fn ends(local: impl Into<IpAddr>, remote: impl Into<IpAddr>) -> [(u16, Vec<u8>); 2] {
+    [(LOCAL, local.into()), (REMOTE, remote.into())].map(|(kind, end)| match end {
+        IpAddr::V4(end) => (kind, end.octets().to_vec()),
+        IpAddr::V6(end) => (kind, end.octets().to_vec()),
+    })
 }
 
 /// Asks for a tunnel, with other settings in `more`.
@@ -132,8 +160,8 @@ fn try_tunnel(
 fn try_kind(
     machine: &Machine,
     (kind, name): (&str, &str),
-    local: Ipv4Addr,
-    remote: Ipv4Addr,
+    local: impl Into<IpAddr>,
+    remote: impl Into<IpAddr>,
     more: &[(u16, &[u8])],
 ) -> i32 {
     let ends = ends(local, remote);
@@ -633,6 +661,157 @@ fn embedded() {
     expect(made, -EINVAL, "a prefix that is longer than it says");
 }
 
+const LEFT_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 1, 0, 0, 0, 0, 0, 1);
+const RIGHT_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 2, 0, 0, 0, 0, 0, 1);
+
+/// Both protocols in IPv6.
+fn over_v6() {
+    let path = Path::new();
+    let Path {
+        left,
+        router,
+        right,
+    } = &path;
+    path.add_v6();
+    let make = |machine, name, more: &[(u16, &[u8])]| {
+        try_kind(machine, ("ip6tnl", name), LEFT_V6, RIGHT_V6, more)
+    };
+    expect(make(left, "t", &[]), 0, "a tunnel");
+    let again = make(left, "u", &[]);
+    expect(again, -EEXIST, "a tunnel with the same ends");
+    let udp = try_kind(left, ("ip6tnl", "u"), RIGHT_V6, LEFT_V6, &[(PROTO, &[17])]);
+    expect(udp, -EINVAL, "a tunnel for UDP");
+    let made = try_kind(right, ("ip6tnl", "t"), RIGHT_V6, LEFT_V6, &[]);
+    expect(made, 0, "a tunnel");
+
+    let link = left.link("t");
+    let kind = u16::from_ne_bytes([link.body[2], link.body[3]]);
+    expect(kind, ARPHRD_TUNNEL6, "the type of the hardware");
+    let both = IFF_NOARP | IFF_POINTOPOINT;
+    expect(left.flags("t") & both, both, "its flags");
+    expect(mtu_of(left, "t"), 1500 - 40 - 8, "its MTU");
+    let number = |kind| u32::from_ne_bytes(set(left, "t", kind).try_into().unwrap());
+    expect(number(FLAGS), ABLE, "what it can do");
+    let end = RIGHT_V6.octets().to_vec();
+    expect(set(left, "t", REMOTE), end, "the other end");
+
+    let fours = [INNER_LEFT, INNER_RIGHT].map(|address| address.to_string());
+    let fours = [&fours[0][..], &fours[1]];
+    let sixes = ["fd09::1", "fd09::2"];
+    for (at, machine) in [left, right].into_iter().enumerate() {
+        machine.raise("t");
+        machine.address("t", &format!("{}/24", fours[at]));
+        machine.address("t", &format!("{}/64", sixes[at]));
+    }
+    let near = |machine| {
+        let addresses = ipv6_addresses(machine, "t");
+        let near = |(address, _): &(Ipv6Addr, u32)| address.is_unicast_link_local();
+        addresses.iter().any(near)
+    };
+    expect(near(left), true, "an address for the link");
+    for inner in [fours, sixes] {
+        expect(path.passes_to(inner), true, "from end to end");
+        left.streams(right, inner[1], 3 << 20);
+        right.streams(left, inner[0], 3 << 20);
+    }
+
+    let index = router.index("left");
+    let wire = router.on(|| packet::bound(SOCK_DGRAM, ETH_P_IPV6, index));
+    let sockets = [fours, sixes].map(|[from, to]| {
+        let socket = must(left.on(|| UdpSocket::bind((from, 0))), "a socket");
+        must(socket.connect((to, 9)), "connect");
+        socket
+    });
+    must(set_int(&sockets[0], IPPROTO_IP, IP_TOS, 0x28), "IP_TOS");
+    let sent = |socket: &UdpSocket, what: &str| {
+        // The error about an earlier one takes the place of a call.
+        let sent = (0..3).any(|_| socket.send(what.as_bytes()).is_ok());
+        expect(sent, true, "send");
+        let ours = |bytes: &[u8]| bytes.ends_with(what.as_bytes());
+        let seen = packet::receive(&wire, WAIT_MS, ours);
+        let (bytes, _) = seen.unwrap_or_else(|| fail(format!("{what}: nothing passes")));
+        bytes
+    };
+    let limited = |protocol: u8, limit: u8| vec![protocol, 0, 4, 1, limit, 1, 1];
+    let bytes = sent(&sockets[0], "four");
+    // Linux makes a label of the packet inside.
+    expect((bytes[0], bytes[1] & 0xf0), (0x60, 0), "the class");
+    expect((bytes[6], bytes[7]), (60, 64), "a header and the hop limit");
+    expect(bytes[40..47].to_vec(), limited(IPIP, 0), "a limit");
+    expect(bytes[48], 0x45, "the packet inside");
+    let bytes = sent(&sockets[1], "six");
+    expect(bytes[40..47].to_vec(), limited(IPV6, 0), "a limit");
+
+    let retune = |more: &[(u16, &[u8])]| {
+        let ends = ends(LEFT_V6, RIGHT_V6);
+        let mut data: Vec<(u16, &[u8])> =
+            ends.iter().map(|(kind, end)| (*kind, &end[..])).collect();
+        data.extend(more);
+        let info = nest(&[(INFO_KIND, b"ip6tnl"), (INFO_DATA, &nest(&data))]);
+        expect(left.change("t", &[(IFLA_LINKINFO, &info)]), 0, "settings");
+    };
+    retune(&[
+        (TTL, &[33]),
+        (ENCAP_LIMIT, &[3]),
+        (FLOWINFO, &[2, 0x81, 2, 3]),
+    ]);
+    let bytes = sent(&sockets[0], "as set");
+    let first = vec![0x62, 0x81, 2, 3];
+    expect(bytes[..4].to_vec(), first, "class and label");
+    expect(bytes[7], 33, "the hop limit");
+    expect(bytes[40..47].to_vec(), limited(IPIP, 3), "a limit");
+    let flags = (IGNORE_LIMIT | INHERIT_CLASS).to_ne_bytes();
+    retune(&[(FLAGS, &flags)]);
+    let bytes = sent(&sockets[0], "as inside");
+    expect((bytes[0], bytes[1] & 0xf0), (0x62, 0x80), "the class");
+    expect((bytes[6], bytes[40]), (IPIP, 0x45), "no limit");
+    let told = number(FLAGS);
+    expect(told, ABLE | IGNORE_LIMIT | INHERIT_CLASS, "its flags");
+
+    // A packet that may not enter another tunnel, and one that may.
+    let raw = |limit: u8| {
+        let mut packet = vec![0x60, 0, 0, 0, 0, 16, 60, 64];
+        for end in sixes {
+            packet.extend(end.parse::<Ipv6Addr>().unwrap().octets());
+        }
+        packet.extend([59, 0, 4, 1, limit, 1, 1, 0]);
+        packet.extend(b"a limit.");
+        packet
+    };
+    let place = left.index("t");
+    let out = left.on(|| packet::bound(SOCK_DGRAM, ETH_P_IPV6, place));
+    let inside = |limit| {
+        let packet = raw(limit);
+        must(send(&out, &packet, 0), "send");
+        packet
+    };
+    let packet = inside(4);
+    let ours = |bytes: &[u8]| bytes.ends_with(&packet);
+    let (bytes, _) = packet::receive(&wire, WAIT_MS, ours).expect("a packet");
+    expect(bytes[40..47].to_vec(), limited(IPV6, 3), "one less");
+    let packet = inside(0);
+    let ours = |bytes: &[u8]| bytes.ends_with(&packet);
+    let seen = packet::receive(&wire, QUIET_MS, ours);
+    expect(seen.is_none(), true, "one that may not enter a tunnel");
+
+    // Less in the middle than at the ends. Linux loses what is inside if a
+    // packet of 1280 bytes does not fit with the headers.
+    router.mtu("right", 1400);
+    right.mtu("up", 1400);
+    for inner in [fours, sixes] {
+        left.streams(right, inner[1], 1 << 20);
+        right.streams(left, inner[0], 1 << 20);
+    }
+
+    let [four, six] = &sockets;
+    must(set_int(four, IPPROTO_IP, IP_RECVERR, 1), "IP_RECVERR");
+    let hears = set_int(six, IPPROTO_IPV6, IPV6_RECVERR, 1);
+    must(hears, "IPV6_RECVERR");
+    expect(router.forget("fd00:2::/64"), 0, "a route that goes");
+    is_told(four);
+    is_told(six);
+}
+
 fn main() {
     at_once(&[
         ("settings", settings),
@@ -645,5 +824,6 @@ fn main() {
         ("group", group),
         ("sit", sit),
         ("embedded", embedded),
+        ("over_v6", over_v6),
     ]);
 }

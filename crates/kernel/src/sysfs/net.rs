@@ -54,7 +54,8 @@ fn tunnel_address(link: &Link, end: usize) -> String {
     let What::Tunnel(tunnel) = link.interface.what() else {
         return "\n".into();
     };
-    let bytes: Vec<String> = (tunnel.addresses()[end].iter())
+    let address = tunnel.addresses()[end];
+    let bytes: Vec<String> = (address.as_bytes().iter())
         .map(|byte| format!("{byte:02x}"))
         .collect();
     format!("{}\n", bytes.join(":"))
@@ -68,7 +69,7 @@ const OWN: &[File<Link>] = &[
     File::text("addr_len", |link| {
         let len = match link.interface.what() {
             _ if link.interface.kind != Kind::Bare => 6,
-            What::Tunnel(_) => 4,
+            What::Tunnel(tunnel) => tunnel.addresses()[0].as_bytes().len(),
             _ => 0,
         };
         Ok(format!("{len}\n"))

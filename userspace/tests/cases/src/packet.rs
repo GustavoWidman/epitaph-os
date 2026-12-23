@@ -7,6 +7,7 @@ use crate::net::*;
 
 pub const ETH_P_ALL: u16 = 0x0003;
 pub const ETH_P_IP: u16 = 0x0800;
+pub const ETH_P_IPV6: u16 = 0x86dd;
 /// The ethertype IEEE keeps for local experiments, which nothing else on
 /// `lo` sends.
 pub const ETH_P_TEST: u16 = 0x88b5;

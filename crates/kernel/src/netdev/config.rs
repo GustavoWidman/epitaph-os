@@ -1360,7 +1360,9 @@ impl Draft {
         match interface.what() {
             // Linux gives none to a tunnel for IPv4 only.
             What::Tunnel(tunnel) if tunnel.flavor == Flavor::Ipip => {}
-            What::Tunnel(tunnel) => self.add_addresses_of_ends(link, tunnel),
+            What::Tunnel(tunnel) if tunnel.has_addresses_of_ends() => {
+                self.add_addresses_of_ends(link, tunnel);
+            }
             _ => self.add_link_local(link),
         }
         let groups = IpAddr::V6(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0));
@@ -1444,7 +1446,13 @@ impl Draft {
         let Ok(current) = self.link_mut(index) else {
             return;
         };
-        if interface.kind == Kind::Bare && current.conf6.get(V6::AddrGenMode) == 0 {
+        let id = match interface.what() {
+            What::Tunnel(tunnel) if interface.kind == Kind::Bare => tunnel.interface_id(),
+            _ => Some(interface.mac)
+                .filter(|mac| !mac.is_zero())
+                .map(slaac::interface_id),
+        };
+        if id.is_none() && interface.kind == Kind::Bare && current.conf6.get(V6::AddrGenMode) == 0 {
             current.conf6.set(V6::AddrGenMode, 3);
         }
         let mode = current.conf6.get(V6::AddrGenMode);
@@ -1456,10 +1464,10 @@ impl Draft {
         let Some(link) = self.config.link(index) else {
             return;
         };
-        let formed = match mode {
-            0 if !interface.mac.is_zero() => slaac::link_local(interface.mac),
-            2 | 3 => {
-                let prefix = Ipv6Addr::from(0xfe80u128 << 112);
+        let prefix = Ipv6Addr::from(0xfe80u128 << 112);
+        let formed = match (mode, id) {
+            (0, Some(id)) => slaac::address_of(prefix, id),
+            (2 | 3, _) => {
                 let Some(addr) = self.stable_address(link, prefix, 0) else {
                     return;
                 };
