@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use super::build::{image_path, initramfs_path, kernel_path, other_kernel_path, PROXY_BENCH};
 use super::catalog::{
-    Boot, BootKind, Image, Kernel, CONSOLE_TEST, FULL_STORE_TEST, KEXEC_DISKS, NO_SCREEN,
-    RESTART_TEST, SCREEN_PANIC, SHUTDOWN_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
+    Boot, BootKind, Image, Kernel, CONSOLE_TEST, DAMAGE_TEST, FULL_STORE_TEST, KEXEC_DISKS,
+    NO_SCREEN, RESTART_TEST, SCREEN_PANIC, SHUTDOWN_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
     SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, XFSTESTS_DISKS,
 };
 use super::expect::{Script, Step};
@@ -27,8 +27,8 @@ use crate::commands::build::service_manager;
 use crate::commands::{
     behind_bridges, boot_disk_args, drive_args, firmware_args, linux_command, null_drive_args,
     prepare_firmware_vars, prepare_runtime_image, qemu_command, run_exception_test, scaled,
-    spawn_stderr_reader, spawn_stdout_reader, DiskDevice, Drive, QemuOutput, DEFAULT_MEMORY,
-    HEADLESS, HOST_CONSOLE, RNG_ARGS,
+    spawn_stderr_reader, spawn_stdout_reader, wait_for_serial_contains, DiskDevice, Drive,
+    QemuOutput, DEFAULT_MEMORY, HEADLESS, HOST_CONSOLE, RNG_ARGS,
 };
 use crate::disk::{
     self, spare_faults_path, spare_image_path, RootFs, ROOT_LABEL, ROOT_PARTUUID, ROOT_UUID,
@@ -156,6 +156,23 @@ fn run_once(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
             });
             return report;
         }
+        BootKind::Image(Image::Kexec) if boot.expected.iter().any(|it| it == DAMAGE_TEST) => {
+            let mut ordinary = boot.clone();
+            ordinary.expected.retain(|name| name != DAMAGE_TEST);
+            let mut report = run_once(&ordinary, work_dir, log);
+            if report.interrupted {
+                return report;
+            }
+            let start = Instant::now();
+            let log = log.with_extension("damage.log");
+            let result = run_damaged(ordinary, &work_dir.join("damage"), &log);
+            let name = DAMAGE_TEST.to_string();
+            report.results.push(match result {
+                Ok(()) => Raw::pass(name, start.elapsed()),
+                Err(why) => Raw::fail(name, Some(start.elapsed()), why),
+            });
+            return report;
+        }
         BootKind::Image(image) => {
             let mut report = match Session::start(boot, work_dir) {
                 Ok(session) => session.run(boot, work_dir, log),
@@ -187,6 +204,40 @@ fn run_once(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
             tail: Some(tail(&output)),
             interrupted: false,
         },
+    }
+}
+
+/// Has the second kernel of the machine leave a damaged bitmap to the third,
+/// which must stop with the reason and before it has an allocator, as any page
+/// that it writes to may be a program's.
+fn run_damaged(mut boot: Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const STARTS: &str = "Epitaph starts the next kernel";
+    const STOPS: &str =
+        "Epitaph boot failed: the last kernel left something else: bitmap: wrong checksum";
+    /// What a kernel prints once it has one.
+    const ENTERED: &str = "Epitaph kernel entered";
+    boot.variant.options = Some("epitaph.handover=damaged".to_string());
+    let mut machine = Session::start(&boot, work_dir)?;
+    let (mut console, mut stderr) = (Vec::new(), String::new());
+    let result = wait_for_serial_contains(
+        &mut machine.child,
+        &machine.rx,
+        Instant::now() + scaled(boot.time_limit()),
+        &mut console,
+        &mut stderr,
+        STOPS.as_bytes(),
+    );
+    let _ = machine.child.kill();
+    let _ = machine.child.wait();
+    let text = String::from_utf8_lossy(&console);
+    fs::write(log, format!("{text}{stderr}"))
+        .map_err(|err| format!("failed to write {}: {err}", log.display()))?;
+    result?;
+    let kernels: Vec<&str> = text.split(STARTS).collect();
+    let entered: Vec<bool> = kernels.iter().map(|it| it.contains(ENTERED)).collect();
+    match entered[..] {
+        [true, true, false] => Ok(()),
+        _ => Err(format!("which kernels went past their memory: {entered:?}")),
     }
 }
 

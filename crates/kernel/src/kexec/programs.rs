@@ -156,6 +156,16 @@ impl Programs {
             .try_for_each(|mm| user::leave::check(mm, is_marked))
     }
 
+    /// Changes one bit of the bitmap, which the next kernel has to notice.
+    #[cfg(feature = "handover")]
+    pub fn damage(&mut self) {
+        let word = PhysAddr::new(self.bitmap.pages[0])
+            .to_virt()
+            .as_ptr::<u64>();
+        // SAFETY: the page is the bitmap's, and `self` has that alone.
+        unsafe { *word ^= 1 << 40 };
+    }
+
     /// The frames that have to have a bit in the bitmap, and no others.
     pub fn marked(&self) -> impl Iterator<Item = Range<u64>> + '_ {
         let own = self.others.iter().chain([&self.bitmap.memory]);
