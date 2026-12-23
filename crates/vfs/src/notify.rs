@@ -556,7 +556,8 @@ pub(crate) fn released(inode: &dyn Inode) {
 
 #[cold]
 fn end_unnamed(inode: &dyn Inode) {
-    if hears(inode, WatchMask::IN_IGNORED) && inode.metadata().nlink == 0 {
+    let is_over = || inode.metadata().nlink == 0 || inode.is_removed();
+    if hears(inode, WatchMask::IN_IGNORED) && is_over() {
         let identity = inode.identity();
         with(|registry, after| registry.end(identity, WatchMask::IN_DELETE_SELF, |_| true, after));
     }

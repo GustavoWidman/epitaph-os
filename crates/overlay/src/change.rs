@@ -226,7 +226,11 @@ impl Node {
             self.update(|body| body.gone = true);
             return;
         }
-        let Some(links) = self.body().indexed else {
+        let body = self.body();
+        let Some(links) = body.indexed else {
+            if body.upper.is_none() {
+                self.update(|body| body.covered = true);
+            }
             return;
         };
         let links = links.saturating_sub(1);
