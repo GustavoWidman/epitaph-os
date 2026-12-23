@@ -146,6 +146,7 @@ pub(super) const TESTS: &[Test] = &[
     ("idle_cpu_hears_of_work", idle_cpu_hears_of_work),
     ("exits_free_stacks", exits_free_stacks),
     ("task_report", task_report),
+    ("no_yield_while_blocked", no_yield_while_blocked),
     ("cpu_time_split", cpu_time_split),
     ("moves_between_groups", moves_between_groups),
     ("lifted_quota", lifted_quota),
@@ -672,6 +673,34 @@ fn task_report() -> TestResult {
     check(
         report.ends_with("Epitaph tasks end\n"),
         "the report is not complete",
+    )
+}
+
+/// A task that looks at what it waits for the second time is marked blocked,
+/// and is told not to yield. Before that and once the wait is over it may.
+fn no_yield_while_blocked() -> TestResult {
+    let looks = |wait: &dyn Fn(&mut dyn FnMut() -> bool)| {
+        let mut looks = Vec::new();
+        wait(&mut || {
+            looks.push(sched::may_give_way());
+            looks.len() == 2
+        });
+        looks.push(sched::may_give_way());
+        looks == [true, false, true]
+    };
+    let queue = WaitQueue::new();
+    let soon = || Some(time::now() + Duration::from_secs(10));
+    check(
+        looks(&|look| queue.wait_until(|| look().then_some(()))),
+        "a wait without a deadline",
+    )?;
+    check(
+        looks(&|look| _ = queue.wait_until_deadline(soon(), || look().then_some(()))),
+        "a wait with a deadline",
+    )?;
+    check(
+        looks(&|look| _ = sched::sleep_until_woken(soon(), look)),
+        "a sleep until woken",
     )
 }
 
