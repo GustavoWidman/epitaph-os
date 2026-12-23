@@ -36,6 +36,7 @@ pub const INFO_SLAVE_DATA: u16 = 5;
 const RTM_DELLINK: u16 = 17;
 const RTM_NEWQDISC: u16 = 36;
 const TCA_KIND: u16 = 1;
+const TCA_OPTIONS: u16 = 2;
 const TC_H_ROOT: u32 = u32::MAX;
 pub const VETH_PEER: u16 = 1;
 pub const RT_SCOPE_NOWHERE: u8 = 255;
@@ -281,12 +282,22 @@ impl Machine {
     /// Queues what interface `name` sends in a discipline of `kind`, as
     /// `tc qdisc replace dev name root kind` does.
     pub fn queue(&self, name: &str, kind: &str) {
+        self.queue_with(name, kind, &[]);
+    }
+
+    /// The same with the `options` of the discipline.
+    pub fn queue_with(&self, name: &str, kind: &str, options: &[(u16, &[u8])]) {
         let index = self.index(name) as u32;
         let words = [AF_UNSPEC as u32, index, 0, TC_H_ROOT, 0];
         let body: Vec<u8> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
         let kind = [kind.as_bytes(), &[0]].concat();
         let flags = NLM_F_CREATE | NLM_F_REPLACE;
-        let code = self.ask(RTM_NEWQDISC, flags, &body, &[(TCA_KIND, &kind)]);
+        let options = nest(options);
+        let mut attributes: Vec<(u16, &[u8])> = vec![(TCA_KIND, &kind)];
+        if !options.is_empty() {
+            attributes.push((TCA_OPTIONS, &options));
+        }
+        let code = self.ask(RTM_NEWQDISC, flags, &body, &attributes);
         expect(code, 0, "a queueing discipline");
     }
 

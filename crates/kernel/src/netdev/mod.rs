@@ -39,6 +39,7 @@ pub mod netlink;
 pub mod packet;
 pub mod proc;
 pub mod qdisc;
+pub mod send_buffer;
 pub mod socket;
 pub(crate) mod transmit;
 pub mod tun;
