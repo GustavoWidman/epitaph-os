@@ -1160,6 +1160,85 @@ impl Node {
         Ok((written, end))
     }
 
+    /// Writes `data`, whole pages, straight to the volume, and to the pages of
+    /// it that are in the cache. Up to [`RUN`] of them make one change of the
+    /// volume, so a power cut leaves all of them as they were or as they are
+    /// after this. The caller holds `io`.
+    ///
+    /// Dirty pages go to the volume first, and no others come while the caller
+    /// has `io`.
+    pub(super) fn write_through(&self, offset: u64, data: &[u8]) -> Result<usize, Errno> {
+        debug_assert!(offset.is_multiple_of(PAGE) && data.len().is_multiple_of(PAGE_SIZE));
+        let end = offset.checked_add(data.len() as u64);
+        end.filter(|&end| end <= cairn::MAX_SIZE as u64)
+            .ok_or(Errno::EFBIG)?;
+        self.write_back()?;
+        let old_size = self.size();
+        if offset > old_size {
+            self.zero_tail(old_size)?;
+        }
+        // One in flight may have found the size before this write.
+        let _writeback = self.writeback.lock();
+        let mut done = 0;
+        for part in data.chunks(RUN as usize * PAGE_SIZE) {
+            match self.store_through(offset + done as u64, part) {
+                Ok(()) => done += part.len(),
+                Err(err) if done == 0 => return Err(err),
+                Err(_) => break,
+            }
+        }
+        Ok(done)
+    }
+
+    /// Has the volume store one part of [`Node::write_through`], and waits
+    /// until the disk has what goes there by itself.
+    fn store_through(&self, offset: u64, data: &[u8]) -> Result<(), Errno> {
+        let end = offset + data.len() as u64;
+        let pages = offset / PAGE..end / PAGE;
+        self.shared.writes.throttle();
+        self.shared.after_data();
+        let promised = self.promise(pages.clone())?;
+        // The caller waits for the disk anyway. If this fails, the volume says
+        // so or takes the checkpoint.
+        let _ = self.shared.save_if(|| {
+            let needs = |volume: &Volume<Disk>| {
+                volume.needs_checkpoint(self.id, offset as usize, data.len())
+            };
+            self.shared.volume.look(needs).unwrap_or(false)
+        });
+        let stored = {
+            let mut volume = self.shared.volume.write_anyway();
+            let now = volume.now;
+            let before = self.shared.writes.sent();
+            let is_promised = promised.count != 0;
+            let stored = self.change_data(&mut volume, |volume| {
+                volume.store(self.id, offset as usize, data, Some(now), is_promised)
+            });
+            let old = promised.promise();
+            self.shared.volume.promise_instead(old, Promise::default());
+            self.gave_up();
+            let after = self.shared.writes.sent();
+            stored.map(|()| (after != before).then_some(after))
+        };
+        let sent = stored?;
+        for (index, bytes) in pages.zip(data.chunks(PAGE_SIZE)) {
+            match self.pages.get(index) {
+                Lookup::Ready(page) => cache::store(&page, 0, bytes),
+                // It reads what was there before.
+                Lookup::Loading(..) => self.pages.remove(index..index + 1),
+                // Who reads it finds what the volume has by now.
+                Lookup::Absent => {}
+            }
+        }
+        self.size.fetch_max(end, Ordering::AcqRel);
+        process::count_disk_write(data.len() as u64, false);
+        let written = sent.map_or(Ok(()), |sent| self.shared.writes.wait_for(sent));
+        written.inspect_err(|_| {
+            self.lost.record(Errno::EIO);
+            self.shared.lost.record(Errno::EIO);
+        })
+    }
+
     /// Readies the page `index` for stores of a mapping.
     pub(super) fn dirty_mapped(&self, index: u64) -> Result<(), Errno> {
         let _io = self.io.write();

@@ -185,6 +185,10 @@ struct Shared {
     /// Whether a change left the volume with so much that it needs a
     /// checkpoint, and where the thread waits that takes it.
     is_heavy: AtomicBool,
+    /// Whether a commit comes before each part of a writeback or of a direct
+    /// write.
+    #[cfg(feature = "ktest")]
+    commits_between: AtomicBool,
     saver: sched::WaitQueue,
     stop: AtomicBool,
     /// The mounts of it in the tree.
@@ -459,6 +463,10 @@ impl Shared {
 
     /// [`after_change`](Self::after_change) for who writes data back.
     fn after_data(&self) {
+        #[cfg(feature = "ktest")]
+        if self.commits_between.load(Ordering::Acquire) {
+            let _ = self.commit(None);
+        }
         self.relieve(|| self.volume.holds_too_much_data());
     }
 
@@ -1119,6 +1127,8 @@ fn start(
         soon: SpinLock::new(BTreeSet::new()),
         flusher: sched::WaitQueue::new(),
         is_heavy: AtomicBool::new(false),
+        #[cfg(feature = "ktest")]
+        commits_between: AtomicBool::new(false),
         saver: sched::WaitQueue::new(),
         stop: AtomicBool::new(false),
         mounts: Mounts::new(claim),
@@ -1172,6 +1182,14 @@ impl CairnFs {
     /// Writes all files back, without a flush of the disk.
     pub(crate) fn write_back(&self) -> Result<(), Errno> {
         self.shared.write_back_all()
+    }
+
+    /// Whether what goes to the volume in two parts has a commit in between,
+    /// as others can make one there.
+    pub(crate) fn commit_between(&self, commits: bool) {
+        self.shared
+            .commits_between
+            .store(commits, Ordering::Release);
     }
 
     /// Bytes of its leaves that are in memory, and of those that could go.
