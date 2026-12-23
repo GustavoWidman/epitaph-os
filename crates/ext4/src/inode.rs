@@ -7,6 +7,8 @@ use crate::superblock::Superblock;
 use crate::{le16, le32, xattr, Error, FileType};
 
 pub(crate) const ROOT: u32 = 2;
+/// What is said of an inode that is not in use.
+pub(crate) const UNUSED: &str = "unused inode";
 /// The fixed part of every inode; larger inodes add `i_extra_isize` bytes of
 /// fields and keep extended attributes after them.
 pub(crate) const GOOD_OLD_SIZE: usize = 128;
@@ -142,6 +144,16 @@ impl Inode {
         self.flags & EXTENTS_FL != 0
     }
 
+    /// Takes over where the blocks of the directory `other` are, or what an
+    /// inline one holds.
+    pub(crate) fn take_layout(&mut self, other: &Self) {
+        self.size = other.size;
+        self.blocks = other.blocks;
+        self.flags = other.flags;
+        self.block = other.block;
+        self.ibody.clone_from(&other.ibody);
+    }
+
     pub(crate) fn is_indexed(&self) -> bool {
         self.flags & INDEX_FL != 0
     }
@@ -199,7 +211,7 @@ pub(crate) fn parse(
         return Err(Error::Corrupt("inode extra size"));
     }
     if raw.iter().all(|&byte| byte == 0) {
-        return Err(Error::Corrupt("unused inode"));
+        return Err(Error::Corrupt(UNUSED));
     }
     let generation = le32(raw, 0x64);
     let csum_seed = match sb.csum_seed {
@@ -220,7 +232,7 @@ pub(crate) fn parse(
         None => 0,
     };
     if le16(raw, 0x1A) == 0 && !unlinked {
-        return Err(Error::Corrupt("unused inode"));
+        return Err(Error::Corrupt(UNUSED));
     }
     decode(sb, (ino, place, csum_seed), raw, extra_isize)
 }

@@ -197,14 +197,13 @@ impl<S: BlockSource> Filesystem<S> {
             return self.alloc_blocks(goal, want);
         }
         self.may_allocate()?;
-        let want = want.clamp(1, self.spare_blocks());
         let goal = self.clamp_goal(goal);
         match self.find_run(goal, joins, fit as u32)? {
             Some(Found { group, run }) => {
-                let g = self.ready_block_bitmap(group)?;
-                let len = want.min(run.len() as u64);
                 let start = self.group_first_block(group) + run.start as u64;
-                self.take_blocks(group, g, start, len)
+                self.counted(want.min(run.len() as u64), |len| {
+                    self.take_found(group, start, len)
+                })
             }
             // What the search knows of the groups has no part in whether
             // there is room.
@@ -330,13 +329,13 @@ impl<S: BlockSource> Filesystem<S> {
         let mut bitmap = self.block_bitmap(group, g)?;
         let first = self.group_first_block(group);
         let blocks = first..first + u64::from(self.group_blocks(group));
-        for run in self
-            .uncommitted_frees()
-            .flat_map(|runs| runs.within(blocks.clone()))
-        {
-            let bits = (run.start - first) as usize..(run.end - first) as usize;
-            set_bits(&mut bitmap, bits, true);
-        }
+        self.with_freed(group, |freed| {
+            let held_back = self.uncommitted_frees(freed);
+            for run in held_back.flat_map(|runs| runs.within(blocks.clone())) {
+                let bits = (run.start - first) as usize..(run.end - first) as usize;
+                set_bits(&mut bitmap, bits, true);
+            }
+        });
         Ok(bitmap)
     }
 
@@ -364,10 +363,14 @@ impl<S: BlockSource> Filesystem<S> {
             let first = self.group_first_block(group);
             let blocks = self.group_blocks(group) as usize;
             let (mut at, mut longest) = (0, 0);
-            while let Some((start, len)) = self.free_run(&bitmap, first, at..blocks, u64::MAX) {
-                longest = longest.max(len as u32);
-                at = (start + len - first) as usize;
-            }
+            self.with_freed(group, |freed| {
+                while let Some((start, len)) =
+                    self.free_run(freed, &bitmap, first, at..blocks, u64::MAX)
+                {
+                    longest = longest.max(len as u32);
+                    at = (start + len - first) as usize;
+                }
+            });
             runs.push((bound, longest));
         }
         Ok(runs)

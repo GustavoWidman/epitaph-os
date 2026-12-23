@@ -355,7 +355,7 @@ mod mounted {
         const UNCOMMITTED: u64 = 1 << 63;
 
         pub(super) fn new(stats: &ext4::Stats) -> Self {
-            let available = stats.free_blocks - stats.uncommitted_blocks;
+            let available = stats.takeable_blocks();
             Self(if stats.uncommitted_blocks == 0 {
                 available
             } else {
@@ -1206,7 +1206,7 @@ impl Shared {
         let promised = self
             .reserved
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |promised| {
-                let free = stats.free_blocks - stats.uncommitted_blocks;
+                let free = stats.takeable_blocks();
                 (promised + claimed + lacks <= free).then_some(promised + blocks)
             });
         match promised {
@@ -1365,7 +1365,7 @@ impl Shared {
         }
         // From the choice of an inode to its end, so that nobody finds it
         // in between.
-        let mut fs = self.fs.write();
+        let fs = self.fs.write();
         let mut next = 0;
         while let Some(node) = self.take_doomed(next) {
             next = node.ino + 1;
@@ -1399,7 +1399,7 @@ impl Shared {
     /// The inode `ino` lost its last link: frees it at once if nothing
     /// holds it, it is small and the transaction has room, else puts it on
     /// the orphan list for the next commit to free once nothing holds it.
-    fn unlinked(&self, fs: &mut Filesystem<Source>, ino: u32) -> Result<(), Errno> {
+    fn unlinked(&self, fs: &Filesystem<Source>, ino: u32) -> Result<(), Errno> {
         let is_full = fs.pending_blocks() > fs.transaction_limit();
         let (waits, unused) = {
             let mut nodes = self.nodes.lock();
@@ -5206,14 +5206,14 @@ impl Inode for Node {
         self.shared.writable()?;
         let _changing = self.known.changing(name);
         {
-            let mut fs = self.shared.fs.write();
+            let fs = self.shared.fs.write();
             let gone = fs.unlink(self.ino, name, now()).map_err(report)?;
             let (ino, links) = (gone.inode.ino, gone.inode.links);
             self.changed(&fs, gone.dir, false);
             self.shared.changed(&fs, gone.inode);
             self.name(name, None);
             if links == 0 {
-                self.shared.unlinked(&mut fs, ino)?;
+                self.shared.unlinked(&fs, ino)?;
             }
         }
         self.shared.after_change();
@@ -5226,13 +5226,13 @@ impl Inode for Node {
         self.shared.writable()?;
         let _changing = self.known.changing(name);
         {
-            let mut fs = self.shared.fs.write();
+            let fs = self.shared.fs.write();
             let gone = fs.rmdir(self.ino, name, now()).map_err(report)?;
             let ino = gone.inode.ino;
             self.changed(&fs, gone.dir, false);
             self.shared.changed(&fs, gone.inode);
             self.name(name, None);
-            self.shared.unlinked(&mut fs, ino)?;
+            self.shared.unlinked(&fs, ino)?;
         }
         self.shared.after_change();
         Ok(())

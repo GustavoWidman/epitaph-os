@@ -11,11 +11,13 @@
 //! makes, and a `Filesystem` is `Sync` when its source is.
 //!
 //! Over a [`BlockDevice`], [`Filesystem::mount`] opens the filesystem to
-//! write it: it replays a journal that needs recovery, then takes changes
-//! (`create`, `unlink`, `rename`, `truncate`, block allocation for file
-//! data...) as `&mut self` calls. Each call changes metadata blocks in a
-//! running transaction held in memory, which every read sees first, so the
-//! filesystem reads as it will be once the transaction is on disk.
+//! write it: it replays a journal that needs recovery, then takes changes.
+//! Most of those of names (`create`, `unlink`, `rename`) are `&self` calls, which
+//! may run side by side, and those of contents and attributes (`truncate`,
+//! block allocation for file data...) are `&mut self` calls. Each changes
+//! metadata blocks in a running transaction held in memory, which every read
+//! sees first, so the filesystem reads as it will be once the transaction is
+//! on disk.
 //! [`Filesystem::commit`] writes the transaction to the jbd2 journal's
 //! log, where it joins the transactions committed before it; a crash at
 //! any point leaves either all of it or none after replay. A checkpoint
@@ -32,7 +34,7 @@ extern crate alloc;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 #[cfg(feature = "craft")]
 pub mod craft;
@@ -263,18 +265,25 @@ pub struct Stats {
     pub label: [u8; 16],
 }
 
+impl Stats {
+    /// The free blocks that a call may get: those that no transaction holds
+    /// back.
+    pub fn takeable_blocks(&self) -> u64 {
+        self.free_blocks.saturating_sub(self.uncommitted_blocks)
+    }
+}
+
 /// An open ext4 filesystem. Every read goes through the running
 /// transaction, then the blocks committed but not yet in their places,
-/// then the source; only the `&mut self` calls of a mounted filesystem
-/// change anything.
+/// then the source; only a mounted filesystem takes changes.
 pub struct Filesystem<S: BlockSource> {
     source: S,
     sb: Superblock,
     own_blocks: u64,
-    free_blocks: u64,
+    free_blocks: AtomicU64,
     /// How many of them allocations have to leave.
     kept_blocks: u64,
-    free_inodes: u32,
+    free_inodes: AtomicU32,
     /// What a mounted filesystem keeps to write; `None` for [`open`].
     ///
     /// [`open`]: Filesystem::open
@@ -417,26 +426,29 @@ impl<S: BlockSource> Filesystem<S> {
             source,
             own_blocks: sb.first_data_block.into(),
             sb,
-            free_blocks: 0,
+            free_blocks: AtomicU64::new(0),
             kept_blocks: 0,
-            free_inodes: 0,
+            free_inodes: AtomicU32::new(0),
             state: None,
             verified: Verified::new(),
             inode_tables: Vec::new(),
         };
+        let (mut free_blocks, mut free_inodes) = (0, 0);
         for group in 0..fs.sb.groups {
             fs.own_blocks += fs.sb.own_blocks(group);
             let group = fs.group(group)?;
-            fs.free_blocks += group.free_blocks as u64;
-            fs.free_inodes += group.free_inodes;
+            free_blocks += u64::from(group.free_blocks);
+            free_inodes += group.free_inodes;
             fs.inode_tables.push(InodeTable {
                 start: group.inode_table << fs.sb.block_shift,
                 used: AtomicU32::new(group.inodes_used(&fs.sb)),
             });
         }
-        if fs.free_blocks > fs.sb.blocks_count || fs.free_inodes > fs.sb.inodes_count {
+        if free_blocks > fs.sb.blocks_count || free_inodes > fs.sb.inodes_count {
             return Err(Error::Corrupt("free counts"));
         }
+        fs.free_blocks = free_blocks.into();
+        fs.free_inodes = free_inodes.into();
         if fs.has_journal() {
             // One that cannot be read fails who uses it.
             let journal = fs.unlinked_inode(fs.sb.journal_inum);
@@ -471,16 +483,21 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     pub fn stats(&self) -> Stats {
+        // Blocks that get free are held back first, so in this order the
+        // counts never say that more are to be had than there are. Those
+        // freed between the two are only among the held back ones.
+        let free_blocks = self.free_blocks.load(Ordering::Acquire);
+        let uncommitted_blocks = self.uncommitted_blocks();
         Stats {
             block_size: self.sb.block_size,
             blocks: self.sb.blocks_count,
             own_blocks: self.own_blocks,
-            free_blocks: self.free_blocks,
-            uncommitted_blocks: self.uncommitted_blocks(),
+            free_blocks,
+            uncommitted_blocks,
             reserved_blocks: self.sb.reserved_blocks,
             reserved_for: self.sb.reserved_for,
             inodes: self.sb.inodes_count,
-            free_inodes: self.free_inodes,
+            free_inodes: self.free_inodes.load(Ordering::Acquire),
             name_max: dir::NAME_MAX as u32,
             uuid: self.sb.uuid,
             label: self.sb.label,
@@ -507,6 +524,8 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Inode `ino` if it is a file that was made with `generation`, wherever
     /// the caller has the two from. Nobody may hold it if it has no links.
+    /// `None` too for one whose number a new file got just now, which is
+    /// empty until it is written.
     pub fn inode_made_with(&self, ino: u32, generation: u32) -> Result<Option<Inode>, Error> {
         let sb = &self.sb;
         let may_be_file = (sb.first_ino..=sb.inodes_count).contains(&ino);
@@ -516,8 +535,10 @@ impl<S: BlockSource> Filesystem<S> {
         if !self.inode_slot(ino)?.1 {
             return Ok(None);
         }
-        let inode = self.read_inode(ino, true)?;
-        Ok((inode.generation == generation).then_some(inode))
+        match self.read_inode(ino, true) {
+            Err(Error::Corrupt(inode::UNUSED)) => Ok(None),
+            inode => Ok(Some(inode?).filter(|inode| inode.generation == generation)),
+        }
     }
 
     /// Where inode `ino` is on the disk, in bytes, and whether it may be in
@@ -539,7 +560,7 @@ impl<S: BlockSource> Filesystem<S> {
         let sb = &self.sb;
         let (offset, may_be_used) = self.inode_slot(ino)?;
         if !may_be_used {
-            return Err(Error::Corrupt("unused inode"));
+            return Err(Error::Corrupt(inode::UNUSED));
         }
         let chunk = sb.inode_size.max(1024);
         let base = offset & !(chunk as u64 - 1);

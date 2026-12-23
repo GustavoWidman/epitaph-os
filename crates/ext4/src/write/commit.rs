@@ -14,7 +14,7 @@ use super::{InFlight, State};
 use crate::crc::crc32c;
 use crate::journal::BlockWrite;
 use crate::superblock::{self, INCOMPAT_RECOVER};
-use crate::{le32, set32, BlockDevice, BlockSource, Error, Filesystem, Locks};
+use crate::{le32, set32, BlockDevice, BlockSource, Error, Filesystem, Locks, Time};
 
 /// A committed transaction on its way to the disk, from
 /// [`Filesystem::prepare_commit`]: [`Commit::write`] writes it, then
@@ -103,11 +103,13 @@ impl<L: Locks> State<L> {
     /// The blocks the running transaction freed that a transaction in the
     /// log holds a copy of: each needs a revoke record.
     fn revokes(&self) -> Vec<u64> {
-        self.freed
-            .iter()
-            .flat_map(|(start, len)| self.committed.range(start..start + len))
-            .map(|(&block, _)| block)
-            .collect()
+        let mut revokes = Vec::new();
+        self.groups.each_freed(|start, len| {
+            let held = self.committed.range(start..start + len);
+            revokes.extend(held.map(|(&block, _)| block));
+        });
+        revokes.sort_unstable();
+        revokes
     }
 }
 
@@ -219,7 +221,7 @@ impl<S: BlockDevice> Filesystem<S> {
                 .map(|(block, bytes)| (block * bs, bytes.clone()))
                 .collect();
             state.committed = blocks.into_iter().collect();
-            let freed = core::mem::take(&mut state.freed);
+            let freed = state.groups.take_freed();
             let runs = freed
                 .iter()
                 .map(|(start, len)| (start * bs, len * bs))
@@ -247,11 +249,11 @@ impl<S: BlockDevice> Filesystem<S> {
         let state = self.state()?;
         let revokes = state.revokes();
         let blocks = state.txn.take();
-        let now = (state.now.sec, state.now.nsec);
+        let Time { sec, nsec } = state.now.get();
         let journal = state.journal.as_mut().ok_or(Error::Invalid)?;
-        let logged = journal.log(&blocks, &revokes, now)?;
+        let logged = journal.log(&blocks, &revokes, (sec, nsec))?;
         state.committed.extend(blocks);
-        let freed = core::mem::take(&mut state.freed);
+        let freed = state.groups.take_freed();
         let runs = freed
             .iter()
             .map(|(start, len)| (start * bs, len * bs))

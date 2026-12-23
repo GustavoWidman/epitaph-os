@@ -2,6 +2,11 @@
 //! consistent, so a commit between any two of them is safe. One that fails
 //! leaves the filesystem as it was: it reads and allocates what it needs
 //! before it changes what others see, and takes back what it cannot finish.
+//!
+//! Changes of names other than `link` may run side by side. The caller keeps
+//! the directories of a call to itself meanwhile: those whose names it
+//! changes, those it removes, and those it moves to another directory. It has
+//! only one call at a time that renames from one directory to another.
 
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -17,7 +22,8 @@ use crate::inode::{
 };
 use crate::xattr::{inline_tail, INDEX_SYSTEM, INLINE_DATA_NAME};
 use crate::{
-    le16, le32, set16, set32, BlockDevice, BlockSource, Error, FileType, Filesystem, Time, Xattr,
+    le16, le32, set16, set32, BlockDevice, BlockSource, Error, FileType, Filesystem, Lock, Time,
+    Xattr,
 };
 
 /// The most links an inode takes; a directory with `dir_nlink` counts as
@@ -36,7 +42,7 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// [`Filesystem::load`], with the inode's block in the transaction.
-    fn load_to_change(&mut self, ino: u32) -> Result<Inode, Error> {
+    fn load_to_change(&self, ino: u32) -> Result<Inode, Error> {
         let inode = self.load(ino)?;
         self.ready_inode(&inode)?;
         Ok(inode)
@@ -90,13 +96,12 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Creates `node` as entry `name` of directory `dir`.
     pub fn create(
-        &mut self,
+        &self,
         dir: u32,
         name: &[u8],
         node: NewNode<'_>,
         now: Time,
     ) -> Result<Named, Error> {
-        self.state()?;
         self.stamp(now)?;
         Self::check_name(name)?;
         let mut parent = self.directory(dir)?;
@@ -137,12 +142,8 @@ impl<S: BlockSource> Filesystem<S> {
     /// `dir`, and the times.
     fn names_changed(&self, dir: &Inode, now: Time) -> Result<Inode, Error> {
         self.change_inode(dir, |inode| {
+            inode.take_layout(dir);
             inode.links = dir.links;
-            inode.size = dir.size;
-            inode.blocks = dir.blocks;
-            inode.flags = dir.flags;
-            inode.block = dir.block;
-            inode.ibody.clone_from(&dir.ibody);
             inode.mtime = now;
             inode.ctime = now;
         })
@@ -151,7 +152,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// An inode of `file_type` with the owner and permissions of `node`,
     /// for a child of directory `parent`. It has nothing else yet.
     fn new_inode(
-        &mut self,
+        &self,
         parent: &Inode,
         file_type: FileType,
         node: &NewNode<'_>,
@@ -175,7 +176,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// as `node` in directory `dir`, and its links. The caller erases it
     /// if this fails.
     fn fill_new(
-        &mut self,
+        &self,
         inode: &mut Inode,
         dir: u32,
         node: &NewNode<'_>,
@@ -200,7 +201,7 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// Gives `inode` its first attributes.
-    fn start_with(&mut self, inode: &mut Inode, xattrs: &[Xattr]) -> Result<(), Error> {
+    fn start_with(&self, inode: &mut Inode, xattrs: &[Xattr]) -> Result<(), Error> {
         xattrs.iter().try_for_each(|Xattr { name, value }| {
             self.change_xattr(inode, name, Some(value), XattrSet::Any)
         })
@@ -208,10 +209,21 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Frees an inode that nothing names, and its blocks. When it fails the
     /// inode keeps those not freed yet.
-    fn erase_inode(&mut self, inode: &mut Inode, now: Time) -> Result<(), Error> {
-        let is_dir = inode.file_type() == FileType::Directory;
+    fn erase_inode(&self, inode: &mut Inode, now: Time) -> Result<(), Error> {
+        self.ready_to_erase(inode)?;
+        self.erase_ready_inode(inode, now)
+    }
+
+    /// Brings into the transaction what is left to change of `inode` and its
+    /// group once its blocks are free.
+    fn ready_to_erase(&self, inode: &Inode) -> Result<(), Error> {
         self.ready_inode(inode)?;
-        self.ready_to_free_inode(inode.ino, is_dir)?;
+        self.ready_to_free_inode(inode.ino, inode.file_type() == FileType::Directory)
+    }
+
+    /// [`Filesystem::erase_inode`] after [`Filesystem::ready_to_erase`].
+    fn erase_ready_inode(&self, inode: &mut Inode, now: Time) -> Result<(), Error> {
+        let is_dir = inode.file_type() == FileType::Directory;
         if let Err(err) = self.free_contents(inode) {
             self.write_inode(inode)?;
             return Err(err);
@@ -232,7 +244,7 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Stores a symlink's target: in `i_block` when it fits, else in a
     /// block of its own.
-    fn set_symlink(&mut self, inode: &mut Inode, target: &[u8]) -> Result<(), Error> {
+    fn set_symlink(&self, inode: &mut Inode, target: &[u8]) -> Result<(), Error> {
         self.check_target(target)?;
         inode.size = target.len() as u64;
         if target.len() < BLOCK_LEN {
@@ -249,7 +261,7 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Gives `inode`, which maps nothing, an extent tree with one new block
     /// at its start, and returns that block.
-    fn map_first_block(&mut self, inode: &mut Inode) -> Result<u64, Error> {
+    fn map_first_block(&self, inode: &mut Inode) -> Result<u64, Error> {
         inode.flags |= EXTENTS_FL;
         inode.block = super::inode::empty_extent_root();
         let goal = self.inode_goal(inode.ino);
@@ -271,13 +283,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// Creates `node`, a regular file, that no directory names, near `dir`,
     /// and returns it. It is on the orphan list, until [`Filesystem::link`]
     /// gives it a name or [`Filesystem::release`] frees it.
-    pub fn create_unnamed(
-        &mut self,
-        dir: u32,
-        node: NewNode<'_>,
-        now: Time,
-    ) -> Result<Inode, Error> {
-        self.state()?;
+    pub fn create_unnamed(&self, dir: u32, node: NewNode<'_>, now: Time) -> Result<Inode, Error> {
         self.stamp(now)?;
         if node.kind != NodeKind::Regular {
             return Err(Error::Invalid);
@@ -299,12 +305,12 @@ impl<S: BlockSource> Filesystem<S> {
     /// a directory, and takes it off the orphan list if it has no other
     /// name. `NotFound` for one with no names that is not on the list.
     pub fn link(&mut self, dir: u32, name: &[u8], ino: u32, now: Time) -> Result<Named, Error> {
-        self.state()?;
         self.stamp(now)?;
         Self::check_name(name)?;
         let mut parent = self.directory(dir)?;
-        let inode = self.load_to_change(ino)?;
-        if inode.links == 0 && !self.running()?.orphans.previous.contains_key(&ino) {
+        let inode = self.load(ino)?;
+        let orphans = &self.running()?.orphans;
+        if inode.links == 0 && !orphans.with(|orphans| orphans.previous.contains_key(&ino)) {
             return Err(Error::NotFound);
         }
         if inode.file_type() == FileType::Directory {
@@ -316,15 +322,16 @@ impl<S: BlockSource> Filesystem<S> {
         if self.lookup(&parent, name)?.is_some() {
             return Err(Error::Exists);
         }
+        self.ready_inode(&inode)?;
         self.ready_inode(&parent)?;
         if inode.links == 0 {
-            self.ready_to_unorphan(&inode)?;
+            self.ready_to_unorphan(ino)?;
         }
         let kind = self.dirent_type(inode.file_type());
         self.dir_add(&mut parent, name, ino, kind)?;
         let dir = self.names_changed(&parent, now)?;
         if inode.links == 0 {
-            self.unorphan(&inode)?;
+            self.unorphan(ino)?;
         }
         let inode = self.change_inode(&inode, |inode| {
             if inode.links == 0 {
@@ -343,13 +350,23 @@ impl<S: BlockSource> Filesystem<S> {
         self.edit_sb(|_| ())
     }
 
+    /// Takes a link from `inode`, which is no directory. `Corrupt` if it has
+    /// none, as a file with more names than links after others took theirs.
+    fn lose_link(&self, inode: &Inode, now: Time) -> Result<Inode, Error> {
+        self.try_change_inode(inode, |inode| {
+            let left = inode.links.checked_sub(1);
+            inode.links = left.ok_or(Error::Corrupt("link count"))?;
+            inode.ctime = now;
+            Ok(())
+        })
+    }
+
     /// Removes entry `name`, not a directory, from `dir`. The inode it named
     /// has one link fewer. At no links the caller frees it
     /// with [`Filesystem::release`] once nothing uses it, after putting it
     /// on the orphan list with [`Filesystem::orphan`] if that may take a
     /// commit.
-    pub fn unlink(&mut self, dir: u32, name: &[u8], now: Time) -> Result<Named, Error> {
-        self.state()?;
+    pub fn unlink(&self, dir: u32, name: &[u8], now: Time) -> Result<Named, Error> {
         self.stamp(now)?;
         let mut parent = self.directory(dir)?;
         let entry = self.find_entry(&parent, name)?.ok_or(Error::NotFound)?;
@@ -358,20 +375,17 @@ impl<S: BlockSource> Filesystem<S> {
             return Err(Error::IsDir);
         }
         self.ready_inode(&parent)?;
+        self.ready_entry(&entry)?;
         self.ready_to_lose_link(&inode)?;
+        let inode = self.lose_link(&inode, now)?;
         self.dir_remove(&mut parent, entry)?;
         let dir = self.names_changed(&parent, now)?;
-        let inode = self.change_inode(&inode, |inode| {
-            inode.links -= 1;
-            inode.ctime = now;
-        })?;
         Ok(Named { inode, dir })
     }
 
     /// Removes the empty directory `name` from `dir`. It has no links left;
     /// the caller frees it as after `unlink`.
-    pub fn rmdir(&mut self, dir: u32, name: &[u8], now: Time) -> Result<Named, Error> {
-        self.state()?;
+    pub fn rmdir(&self, dir: u32, name: &[u8], now: Time) -> Result<Named, Error> {
         self.stamp(now)?;
         let mut parent = self.directory(dir)?;
         let entry = self.find_entry(&parent, name)?.ok_or(Error::NotFound)?;
@@ -399,7 +413,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// The caller frees an inode that lost its last name as after `unlink`.
     /// `Invalid` for a directory that would come to lie below itself.
     pub fn rename(
-        &mut self,
+        &self,
         old_dir: u32,
         old_name: &[u8],
         new_dir: u32,
@@ -407,7 +421,6 @@ impl<S: BlockSource> Filesystem<S> {
         mode: Rename,
         now: Time,
     ) -> Result<Option<Renamed>, Error> {
-        self.state()?;
         self.stamp(now)?;
         Self::check_name(new_name)?;
         let mut from = self.directory(old_dir)?;
@@ -482,8 +495,17 @@ impl<S: BlockSource> Filesystem<S> {
         for inode in inodes.into_iter().flatten() {
             self.ready_inode(inode)?;
         }
+        // Nobody has seen yet that a file loses a link when this takes it
+        // away, so nothing after it may fail.
+        let loses_link = other
+            .as_ref()
+            .filter(|_| mode != Rename::Exchange && !other_dir);
         if let Some(victim) = &other {
             self.ready_to_lose_link(victim)?;
+        }
+        if let (Some(_), Some(target)) = (loses_link, &target) {
+            self.ready_entry(&source)?;
+            self.ready_entry(target)?;
         }
         let crosses = to.is_some();
         let moved_dots = match crosses && moved_dir {
@@ -507,14 +529,21 @@ impl<S: BlockSource> Filesystem<S> {
         }
         .map(|inode| (inode.ino, self.dirent_type(inode.file_type())));
         let new = (moved.ino, self.dirent_type(moved.file_type()));
+        let lost = loses_link.map(|other| self.lose_link(other, now));
         let to_dir = to.as_mut();
-        let entries = self.move_entry((&mut from, source, left), (to_dir, target, new_name, new));
-        if let Err(err) = entries {
-            if let Some(whiteout) = &mut whiteout {
-                self.erase_inode(whiteout, now)?;
+        let entries = lost.transpose().and_then(|lost| {
+            self.move_entry((&mut from, source, left), (to_dir, target, new_name, new))
+                .map(|()| lost)
+        });
+        let lost = match entries {
+            Ok(lost) => lost,
+            Err(err) => {
+                if let Some(whiteout) = &mut whiteout {
+                    self.erase_inode(whiteout, now)?;
+                }
+                return Err(err);
             }
-            return Err(err);
-        }
+        };
 
         let left = left.map(|(ino, _)| ino);
         if let Some(dots) = moved_dots {
@@ -524,16 +553,14 @@ impl<S: BlockSource> Filesystem<S> {
             self.dir_set_parent(other, dots, old_dir)?;
         }
         let moved = self.change_inode(&moved, |inode| inode.ctime = now)?;
-        let other = other.map(|other| {
-            self.change_inode(&other, |inode| {
+        let other = other.map(|other| match lost {
+            Some(lost) => Ok(lost),
+            None => self.change_inode(&other, |inode| {
                 if mode != Rename::Exchange {
-                    inode.links = match other_dir {
-                        true => 0,
-                        false => inode.links - 1,
-                    };
+                    inode.links = 0;
                 }
                 inode.ctime = now;
-            })
+            }),
         });
         let to = to.map(|to| self.names_changed(&to, now));
         Ok(Some(Renamed {
@@ -547,7 +574,7 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Whether directory `dir` is directory `other` or lies below it, as the
     /// `..` of each says.
-    fn is_within(&mut self, mut dir: u32, other: u32) -> Result<bool, Error> {
+    fn is_within(&self, mut dir: u32, other: u32) -> Result<bool, Error> {
         // The directories of a damaged tree may go round: the walk then
         // comes back to one it passed, of which it keeps the 1st, the 2nd,
         // the 4th and so on in turn.
@@ -570,7 +597,7 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// The character device with number 0, 0 that a rename leaves in
     /// directory `dir`, not named yet.
-    fn new_whiteout(&mut self, dir: &Inode, uid: u32, gid: u32, now: Time) -> Result<Inode, Error> {
+    fn new_whiteout(&self, dir: &Inode, uid: u32, gid: u32, now: Time) -> Result<Inode, Error> {
         let node = NewNode {
             kind: NodeKind::CharDevice(0, 0),
             perm: 0,
@@ -594,7 +621,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// if it is there already. Both or none, but for `from` and `to`
     /// themselves, which the caller drops on a failure.
     fn move_entry(
-        &mut self,
+        &self,
         (from, entry, left): (&mut Inode, Place, Option<(u32, u8)>),
         (to, target, new_name, new): (Option<&mut Inode>, Option<Place>, &[u8], (u32, u8)),
     ) -> Result<(), Error> {
@@ -617,7 +644,6 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Gives inode `ino` those of `flags` that are [`CHANGEABLE_FLAGS`].
     pub fn set_flags(&mut self, ino: u32, flags: u32, now: Time) -> Result<Inode, Error> {
-        self.state()?;
         self.stamp(now)?;
         let mut inode = self.load_to_change(ino)?;
         inode.flags = inode.flags & !CHANGEABLE_FLAGS | flags & CHANGEABLE_FLAGS;
@@ -628,7 +654,6 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Records that inode `ino` was read, which changes only its access time.
     pub fn accessed(&mut self, ino: u32, now: Time) -> Result<Inode, Error> {
-        self.state()?;
         self.stamp(now)?;
         let mut inode = self.load_to_change(ino)?;
         inode.atime = now;
@@ -639,7 +664,6 @@ impl<S: BlockSource> Filesystem<S> {
     /// Changes `ino`'s permissions, owner or times, and sets its `ctime`. A
     /// time that inodes cannot hold becomes the nearest that they can.
     pub fn set_attr(&mut self, ino: u32, attr: Attr, now: Time) -> Result<Inode, Error> {
-        self.state()?;
         self.stamp(now)?;
         let mut inode = self.load_to_change(ino)?;
         if let Some(perm) = attr.perm {
@@ -679,7 +703,6 @@ impl<S: BlockSource> Filesystem<S> {
         size: u64,
         now: Time,
     ) -> Result<Inode, Error> {
-        self.state()?;
         self.stamp(now)?;
         let mut inode = self.load_to_change(ino)?;
         self.truncate_inode(&mut inode, old, size)?;
@@ -730,7 +753,7 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Writes `data` as `inode`'s inline data: `i_block`, then
     /// `system.data`.
-    fn put_inline(&mut self, inode: &mut Inode, data: &[u8]) -> Result<(), Error> {
+    fn put_inline(&self, inode: &mut Inode, data: &[u8]) -> Result<(), Error> {
         let head = data.len().min(BLOCK_LEN);
         inode.block = [0; BLOCK_LEN];
         inode.block[..head].copy_from_slice(&data[..head]);
@@ -764,7 +787,6 @@ impl<S: BlockSource> Filesystem<S> {
         now: Time,
         write: impl FnOnce(u64, &[u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        self.state()?;
         self.stamp(now)?;
         let mut inode = self.load_to_change(ino)?;
         if !inode.is_inline() {
@@ -883,7 +905,7 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Regular file `ino`, which keeps its data in blocks, to change.
     fn writable_file(&mut self, ino: u32) -> Result<Inode, Error> {
-        self.state()?;
+        self.running()?;
         let inode = self.read_inode(ino, true)?;
         if inode.file_type() != FileType::Regular || inode.is_inline() {
             return Err(Error::Invalid);
@@ -1064,7 +1086,6 @@ impl<S: BlockSource> Filesystem<S> {
         len: u64,
         now: Time,
     ) -> Result<(Inode, Range<u64>), Error> {
-        self.state()?;
         self.stamp(now)?;
         let inode = self.load_to_change(ino)?;
         if inode.file_type() != FileType::Regular || inode.is_inline() {
@@ -1087,8 +1108,7 @@ impl<S: BlockSource> Filesystem<S> {
             end.saturating_sub(e.logical.max(blocks.start))
         };
         let mapped: u64 = extents.iter().map(inside).sum();
-        let stats = self.stats();
-        match blocks.end - blocks.start - mapped > stats.free_blocks - stats.uncommitted_blocks {
+        match blocks.end - blocks.start - mapped > self.stats().takeable_blocks() {
             true => Err(Error::NoSpace),
             false => Ok(()),
         }
@@ -1104,7 +1124,6 @@ impl<S: BlockSource> Filesystem<S> {
     /// regular file `ino`, leaving a hole; the size stays. The caller
     /// zeroes the partial blocks at the edges in the file's data.
     pub fn punch(&mut self, ino: u32, offset: u64, len: u64, now: Time) -> Result<Inode, Error> {
-        self.state()?;
         self.stamp(now)?;
         let mut inode = self.load_to_change(ino)?;
         if inode.file_type() != FileType::Regular || inode.is_inline() {
@@ -1171,7 +1190,6 @@ impl<S: BlockSource> Filesystem<S> {
         len: u64,
         now: Time,
     ) -> Result<(Inode, Range<u64>), Error> {
-        self.state()?;
         self.stamp(now)?;
         let inode = self.load_to_change(ino)?;
         let bs = u64::from(self.sb.block_size);
@@ -1192,7 +1210,6 @@ impl<S: BlockSource> Filesystem<S> {
         how: XattrSet,
         now: Time,
     ) -> Result<(), Error> {
-        self.state()?;
         self.stamp(now)?;
         let mut inode = self.load(ino)?;
         self.change_xattr(&mut inode, name, Some(value), how)?;
@@ -1202,7 +1219,6 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Removes attribute `name` of `ino`; `NotFound` if it has none.
     pub fn remove_xattr(&mut self, ino: u32, name: &[u8], now: Time) -> Result<(), Error> {
-        self.state()?;
         self.stamp(now)?;
         let mut inode = self.load(ino)?;
         self.change_xattr(&mut inode, name, None, XattrSet::Any)?;
@@ -1213,92 +1229,105 @@ impl<S: BlockSource> Filesystem<S> {
     /// Puts inode `ino`, which has no links but is still in use, on the
     /// orphan list, so a crash before [`Filesystem::release`] frees it at
     /// the next mount.
-    pub fn orphan(&mut self, ino: u32) -> Result<(), Error> {
-        let state = self.running()?;
-        if state.orphans.previous.contains_key(&ino) {
-            return Ok(());
-        }
-        let head = state.orphans.head;
-        self.edit_sb(|_| ())?;
-        self.change_inode(&self.load(ino)?, |inode| inode.dtime = head)?;
-        self.edit_sb(|sb| set32(sb, 0xE8, ino))?;
-        let orphans = &mut self.state()?.orphans;
-        orphans.previous.insert(ino, 0);
-        if head != 0 {
-            orphans.previous.insert(head, ino);
-        }
-        orphans.head = ino;
-        Ok(())
+    ///
+    /// This changes the inode and the superblock. The calls that take a last
+    /// link ([`Filesystem::unlink`], [`Filesystem::rmdir`] and
+    /// [`Filesystem::rename`]) bring both into the transaction.
+    pub fn orphan(&self, ino: u32) -> Result<(), Error> {
+        self.running()?.orphans.with(|orphans| {
+            if orphans.previous.contains_key(&ino) {
+                return Ok(());
+            }
+            let head = orphans.head;
+            self.edit_sb(|_| ())?;
+            self.change_inode(&self.load(ino)?, |inode| inode.dtime = head)?;
+            self.edit_sb(|sb| set32(sb, 0xE8, ino))?;
+            orphans.previous.insert(ino, 0);
+            if head != 0 {
+                orphans.previous.insert(head, ino);
+            }
+            orphans.head = ino;
+            Ok(())
+        })
     }
 
-    /// Checks the neighbours of `inode` on the orphan list, if it is on it,
-    /// and brings what taking it off changes into the transaction, so that
-    /// [`Filesystem::unorphan`] cannot fail after other changes. Returns
-    /// the inode before it, 0 for the first.
-    fn ready_to_unorphan(&self, inode: &Inode) -> Result<Option<u32>, Error> {
+    /// Checks the neighbours of inode `ino` on the orphan list, if it is on
+    /// it, and brings what taking it off changes into the transaction, so that
+    /// [`Filesystem::unorphan`] cannot fail after other changes. It may get
+    /// another neighbour until then, but only from who changed that one in
+    /// the same transaction.
+    fn ready_to_unorphan(&self, ino: u32) -> Result<(), Error> {
         let orphans = &self.running()?.orphans;
-        let Some(&previous) = orphans.previous.get(&inode.ino) else {
+        orphans
+            .with(|orphans| self.neighbours(orphans, ino))
+            .map(drop)
+    }
+
+    /// The inodes before and after `ino` on the list `orphans`, 0 for none,
+    /// if it is on it, with what taking it off changes in the transaction.
+    fn neighbours(&self, orphans: &Orphans, ino: u32) -> Result<Option<(u32, u32)>, Error> {
+        let Some(&previous) = orphans.previous.get(&ino) else {
             return Ok(None);
         };
-        let next = inode.dtime;
-        if next != 0 && orphans.previous.get(&next) != Some(&inode.ino) {
+        let next = self.load(ino)?.dtime;
+        if next != 0 && orphans.previous.get(&next) != Some(&ino) {
             return Err(Error::Corrupt("orphan list"));
         }
         match previous {
             0 => self.edit_sb(|_| ())?,
             before => self.ready_inode(&self.load(before)?)?,
         }
-        Ok(Some(previous))
+        Ok(Some((previous, next)))
     }
 
-    /// Takes a freshly loaded inode off the orphan list if it is on it.
-    fn unorphan(&mut self, inode: &Inode) -> Result<(), Error> {
-        let Some(previous) = self.ready_to_unorphan(inode)? else {
-            return Ok(());
-        };
-        let next = inode.dtime;
-        if previous == 0 {
-            self.edit_sb(|sb| set32(sb, 0xE8, next))?;
-        } else {
-            self.change_inode(&self.load(previous)?, |before| before.dtime = next)?;
-        }
-        let orphans = &mut self.state()?.orphans;
-        orphans.previous.remove(&inode.ino);
-        if previous == 0 {
-            orphans.head = next;
-        }
-        if next != 0 {
-            orphans.previous.insert(next, previous);
-        }
-        Ok(())
+    /// Takes inode `ino` off the orphan list if it is on it. What it holds of
+    /// the list, in place of the time it was deleted, stays there.
+    fn unorphan(&self, ino: u32) -> Result<(), Error> {
+        self.running()?.orphans.with(|orphans| {
+            let Some((previous, next)) = self.neighbours(orphans, ino)? else {
+                return Ok(());
+            };
+            if previous == 0 {
+                self.edit_sb(|sb| set32(sb, 0xE8, next))?;
+            } else {
+                self.change_inode(&self.load(previous)?, |before| before.dtime = next)?;
+            }
+            orphans.previous.remove(&ino);
+            if previous == 0 {
+                orphans.head = next;
+            }
+            if next != 0 {
+                orphans.previous.insert(next, previous);
+            }
+            Ok(())
+        })
     }
 
     /// Frees inode `ino`, which has no links: its blocks, its attribute
     /// block and the inode itself, and takes it off the orphan list. One
     /// that cannot be read right now stays on the list, or goes there, for
     /// the next mount to free.
-    pub fn release(&mut self, ino: u32, now: Time) -> Result<(), Error> {
-        self.state()?;
+    pub fn release(&self, ino: u32, now: Time) -> Result<(), Error> {
         self.stamp(now)?;
-        let mut inode = self.load_to_change(ino)?;
+        let mut inode = self.load(ino)?;
         if inode.links != 0 {
             return Err(Error::Invalid);
         }
-        self.ready_to_unorphan(&inode)?;
-        let listed = inode.clone();
-        match self.erase_inode(&mut inode, now) {
+        // With these, it can go back on the list whatever fails.
+        self.ready_to_erase(&inode)?;
+        self.edit_sb(|_| ())?;
+        // Off the list first: from then on nobody else changes the inode.
+        self.unorphan(ino)?;
+        match self.erase_ready_inode(&mut inode, now) {
             Err(err @ (Error::Io | Error::NoMemory | Error::WouldWait)) => {
                 self.orphan(ino)?;
                 Err(err)
             }
-            erased => {
-                self.unorphan(&listed)?;
-                erased
-            }
+            erased => erased,
         }
     }
 
-    fn free_contents(&mut self, inode: &mut Inode) -> Result<(), Error> {
+    fn free_contents(&self, inode: &mut Inode) -> Result<(), Error> {
         if self.has_data_blocks(inode) {
             self.remove_extents(inode, 0, LOGICAL_LIMIT)?;
         }
@@ -1371,7 +1400,7 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Ends the orphan list on disk after inode `last`, 0 for none. What the
     /// rest of it named stays in use, so `e2fsck` is to check the filesystem.
-    pub(super) fn cut_orphans(&mut self, last: u32) -> Result<(), Error> {
+    pub(super) fn cut_orphans(&self, last: u32) -> Result<(), Error> {
         if last == 0 {
             self.edit_sb(|sb| set32(sb, 0xE8, 0))?;
         } else {
@@ -1386,9 +1415,9 @@ impl<S: BlockDevice> Filesystem<S> {
     /// that still have links to their size, as Linux does at mount. It
     /// commits as often as the journal asks for.
     pub(crate) fn release_orphans(&mut self) -> Result<(), Error> {
-        let now = self.state()?.now;
+        let now = self.running()?.now.get();
         loop {
-            let ino = self.state()?.orphans.head;
+            let ino = self.running()?.orphans.with(|orphans| orphans.head);
             if ino == 0 {
                 break;
             }
@@ -1396,7 +1425,7 @@ impl<S: BlockDevice> Filesystem<S> {
             if inode.links == 0 {
                 self.release(ino, now)?;
             } else {
-                self.unorphan(&inode)?;
+                self.unorphan(ino)?;
                 self.cut_to_size(ino)?;
             }
             self.commit_if_full()?;
@@ -1464,7 +1493,7 @@ impl<S: BlockDevice> Filesystem<S> {
         if blocks > 1024 {
             return Err(Error::Corrupt("orphan file size"));
         }
-        let now = self.state()?.now;
+        let now = self.running()?.now.get();
         for logical in 0..blocks {
             let physical = self
                 .map(&file, logical)?

@@ -154,7 +154,7 @@ fn a_directory_does_not_move_into_a_tree_that_goes_round() {
         for &above in &blocks {
             image[above..above + 4].copy_from_slice(&to.to_le_bytes());
         }
-        let mut fs = Filesystem::mount(Mem::new(image), rw::at(1_700_000_100)).unwrap();
+        let fs = Filesystem::mount(Mem::new(image), rw::at(1_700_000_100)).unwrap();
         let now = rw::at(1_700_000_200);
         let moved = fs.rename(ROOT, b"moved", dirs[9], b"moved", Rename::Replace, now);
         assert!(matches!(moved, Err(Error::Corrupt(_))), "{moved:?}");

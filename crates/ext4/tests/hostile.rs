@@ -281,7 +281,7 @@ fn entries_in_an_inode_are_not_taken_for_blocks() {
     let (a, b) = (entry(area, b'a'), entry(area, b'b'));
     area.copy_within(a + 2..a + 12, b + 2);
 
-    let mut fs = Filesystem::mount(rw::Mem::new(image), rw::at(3)).unwrap();
+    let fs = Filesystem::mount(rw::Mem::new(image), rw::at(3)).unwrap();
     let free = fs.stats().free_blocks;
     let node = rw::Rig::new_node(ext4::NodeKind::Regular);
     let made = fs.create(dir, b"file", node, rw::at(4)).map(drop);

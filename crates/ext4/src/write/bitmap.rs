@@ -6,9 +6,10 @@ use alloc::vec::Vec;
 use core::ops::Range;
 use core::sync::atomic::Ordering;
 
+use super::group::Held;
 use crate::crc::crc32c;
 use crate::superblock::{desc_checksum, Group, BG_BLOCK_UNINIT, BG_INODE_UNINIT, DESC_CHECKSUM_AT};
-use crate::{le16, set16, BlockSource, Error, Filesystem};
+use crate::{le16, set16, BlockSource, Error, Filesystem, Lock};
 
 /// The bit `index` of `bitmap`.
 fn bit(bitmap: &[u8], index: usize) -> bool {
@@ -111,42 +112,45 @@ impl<S: BlockSource> Filesystem<S> {
     /// fails one with `NoSpace`. `None` calls that off. Returns whether the
     /// failure asked for before is yet to come.
     pub fn fail_allocation(&mut self, after: Option<u32>) -> bool {
-        let state = self.state.as_mut().expect("a mounted filesystem");
-        core::mem::replace(&mut state.allocations_left, after).is_some()
+        let state = self.state.as_ref().expect("a mounted filesystem");
+        let left = &state.allocations_left;
+        left.with(|left| core::mem::replace(left, after)).is_some()
     }
 
-    pub(super) fn may_allocate(&mut self) -> Result<(), Error> {
-        let left = &mut self.state()?.allocations_left;
-        match left.take() {
-            Some(0) => return Err(Error::NoSpace),
-            Some(more) => *left = Some(more - 1),
-            None => {}
-        }
-        Ok(())
+    pub(super) fn may_allocate(&self) -> Result<(), Error> {
+        self.running()?.allocations_left.with(|left| {
+            match left.take() {
+                Some(0) => return Err(Error::NoSpace),
+                Some(more) => *left = Some(more - 1),
+                None => {}
+            }
+            Ok(())
+        })
     }
 }
 
 #[cfg(not(feature = "craft"))]
 impl<S: BlockSource> Filesystem<S> {
-    pub(super) fn may_allocate(&mut self) -> Result<(), Error> {
+    pub(super) fn may_allocate(&self) -> Result<(), Error> {
         Ok(())
     }
 }
 
 impl<S: BlockSource> Filesystem<S> {
-    /// Brings group `group`'s descriptor into the transaction and checks the
+    /// Brings the descriptor of `held` into the transaction and checks the
     /// counts of `g`, so that [`Filesystem::put_group`] with it cannot fail
     /// once the group's bitmaps have changed.
-    fn ready_group(&mut self, group: u32, g: &Group) -> Result<(), Error> {
+    fn ready_group(&self, held: &Held<'_>, g: &Group) -> Result<(), Error> {
         g.check_counts(&self.sb)?;
-        let (block, _) = self.sb.desc_location(group)?;
+        let (block, _) = self.sb.desc_location(held.group)?;
         self.ready(block)
     }
 
-    /// Writes `g`'s counts, flags and unused count into group `group`'s
-    /// descriptor, with its checksum, and marks the group's bitmaps for their
+    /// Writes `g`'s counts, flags and unused count into the descriptor of
+    /// `held`, with its checksum, and marks the group's bitmaps for their
     /// checksums at commit.
-    fn put_group(&mut self, group: u32, g: &Group) -> Result<(), Error> {
+    fn put_group(&self, held: &Held<'_>, g: &Group) -> Result<(), Error> {
+        let group = held.group;
         // Only counts and flags change. The table locations were checked
         // when the descriptor first came from disk.
         g.check_counts(&self.sb)?;
@@ -168,11 +172,13 @@ impl<S: BlockSource> Filesystem<S> {
             }
             self.seal_group(group, d);
         })?;
+        // The slot of an inode that this adds is empty by then: who has its
+        // number from before may look there from here on.
         let used = g.inodes_used(&self.sb);
         self.inode_tables[group as usize]
             .used
             .store(used, Ordering::Release);
-        self.state()?.dirty_groups.insert(group, g.clone());
+        self.running()?.groups.put(group, g.clone());
         Ok(())
     }
 
@@ -186,7 +192,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// Recomputes the checksums that group `group`'s descriptor holds of
     /// the bitmaps the running transaction has, then its own. The checksum
     /// of any other bitmap still holds, so nothing is read from the disk.
-    pub(crate) fn update_bitmap_checksums(&mut self, group: u32) -> Result<(), Error> {
+    pub(crate) fn update_bitmap_checksums(&self, group: u32) -> Result<(), Error> {
         let Some(seed) = self.sb.csum_seed else {
             return Ok(());
         };
@@ -284,30 +290,28 @@ impl<S: BlockSource> Filesystem<S> {
         bitmap
     }
 
-    /// Group `group`'s descriptor with its block bitmap initialized in the
+    /// `g`, the descriptor of `held`, with its block bitmap initialized in the
     /// transaction if it was not.
-    pub(super) fn ready_block_bitmap(&mut self, group: u32) -> Result<Group, Error> {
-        let mut g = self.group(group)?;
+    fn ready_block_bitmap(&self, held: &Held<'_>, mut g: Group) -> Result<Group, Error> {
         if g.flags & BG_BLOCK_UNINIT != 0 {
-            let bitmap = self.initial_block_bitmap(group, &g);
+            let bitmap = self.initial_block_bitmap(held.group, &g);
             self.put(g.block_bitmap, bitmap)?;
             g.flags &= !BG_BLOCK_UNINIT;
-            self.put_group(group, &g)?;
+            self.put_group(held, &g)?;
         }
         Ok(g)
     }
 
-    /// Group `group`'s descriptor with its inode bitmap initialized in the
+    /// `g`, the descriptor of `held`, with its inode bitmap initialized in the
     /// transaction if it was not.
-    fn ready_inode_bitmap(&mut self, group: u32) -> Result<Group, Error> {
-        let mut g = self.group(group)?;
+    fn ready_inode_bitmap(&self, held: &Held<'_>, mut g: Group) -> Result<Group, Error> {
         if g.flags & BG_INODE_UNINIT != 0 {
             let mut bitmap = alloc::vec![0u8; self.sb.block_size as usize];
             set_padding(&mut bitmap, self.sb.inodes_per_group as usize);
             self.put(g.inode_bitmap, bitmap)?;
             g.flags &= !BG_INODE_UNINIT;
             g.itable_unused = self.sb.inodes_per_group;
-            self.put_group(group, &g)?;
+            self.put_group(held, &g)?;
         }
         Ok(g)
     }
@@ -315,44 +319,36 @@ impl<S: BlockSource> Filesystem<S> {
     /// The blocks freed by transactions that have not committed, and those
     /// that a trim holds.
     pub(crate) fn uncommitted_blocks(&self) -> u64 {
-        self.uncommitted_frees().map(|runs| runs.blocks).sum()
-    }
-
-    /// The runs of free blocks that nobody may take yet: those freed by the
-    /// running transaction, and by the one being committed or held by a
-    /// trim, if one is out.
-    pub(super) fn uncommitted_frees(&self) -> impl Iterator<Item = &Runs> {
         let state = self.state.as_ref();
-        let running = state.map(|state| &state.freed);
         let in_flight = state.and_then(|state| state.held_in_flight());
-        running.into_iter().chain(in_flight)
+        state.map_or(0, |state| state.groups.freed()) + in_flight.map_or(0, |runs| runs.blocks)
     }
 
-    /// Whether `block` was freed by a transaction that has not committed,
-    /// and where the freed run it is in ends.
-    fn freed_until(&self, block: u64) -> Option<u64> {
-        self.uncommitted_frees().find_map(|runs| runs.until(block))
-    }
-
-    /// The first block at or after `block` freed by a transaction that has
-    /// not committed, if any.
-    fn next_freed(&self, block: u64) -> u64 {
-        self.uncommitted_frees()
-            .filter_map(|runs| runs.next(block))
-            .min()
-            .unwrap_or(u64::MAX)
+    /// The runs of free blocks that nobody may take yet: those of `freed`,
+    /// which the running transaction freed, and those that the one being
+    /// committed freed or a trim holds, if one is out.
+    pub(super) fn uncommitted_frees<'a>(
+        &'a self,
+        freed: &'a Runs,
+    ) -> impl Iterator<Item = &'a Runs> + Clone {
+        let state = self.state.as_ref();
+        let in_flight = state.and_then(|state| state.held_in_flight());
+        [Some(freed), in_flight].into_iter().flatten()
     }
 
     /// The first run of up to `want` free blocks in the bits `range` of
-    /// `bitmap`, whose first bit is block `first`, that no transaction which
-    /// has not committed freed and no trim holds.
+    /// `bitmap`, whose first bit is block `first`, that are not among
+    /// `freed`, those the running transaction freed, nor kept back by a
+    /// commit or a trim.
     pub(super) fn free_run(
         &self,
+        freed: &Runs,
         bitmap: &[u8],
         first: u64,
         range: Range<usize>,
         want: u64,
     ) -> Option<(u64, u64)> {
+        let held_back = self.uncommitted_frees(freed);
         let mut index = range.start;
         while index < range.end {
             if index.is_multiple_of(8) && bitmap[index / 8] == 0xFF {
@@ -364,11 +360,13 @@ impl<S: BlockSource> Filesystem<S> {
                 continue;
             }
             let block = first + index as u64;
-            if let Some(end) = self.freed_until(block) {
+            if let Some(end) = held_back.clone().find_map(|runs| runs.until(block)) {
                 index = (end - first) as usize;
                 continue;
             }
-            let limit = self.next_freed(block).min(first + range.end as u64);
+            let next = held_back.clone().filter_map(|runs| runs.next(block)).min();
+            let end = first + range.end as u64;
+            let limit = next.unwrap_or(u64::MAX).min(end);
             let mut len = 1;
             while len < want && block + len < limit && !bit(bitmap, index + len as usize) {
                 len += 1;
@@ -409,25 +407,35 @@ impl<S: BlockSource> Filesystem<S> {
     /// Takes the first free run in group `group` at or after index `from`,
     /// up to `want` blocks, skipping blocks freed by transactions that have
     /// not committed.
-    fn take_run(&mut self, group: u32, from: u32, want: u64) -> Result<Option<(u64, u64)>, Error> {
-        let g = self.ready_block_bitmap(group)?;
-        let first = self.group_first_block(group);
-        let blocks = self.group_blocks(group) as usize;
-        let found = {
-            let bitmap = self.read_block(g.block_bitmap)?;
-            self.free_run(&bitmap, first, from as usize..blocks, want)
-        };
-        let Some((start, len)) = found else {
-            return Ok(None);
-        };
-        self.take_blocks(group, g, start, len).map(Some)
+    fn take_run(&self, group: u32, from: u32, want: u64) -> Result<Option<(u64, u64)>, Error> {
+        self.in_group(group, |held| {
+            let g = self.ready_block_bitmap(held, self.group(group)?)?;
+            let first = self.group_first_block(group);
+            let blocks = self.group_blocks(group) as usize;
+            let found = {
+                let bitmap = self.read_block(g.block_bitmap)?;
+                self.free_run(held.freed, &bitmap, first, from as usize..blocks, want)
+            };
+            let Some((start, len)) = found else {
+                return Ok(None);
+            };
+            self.take_blocks(held, g, start, len).map(Some)
+        })
     }
 
-    /// Takes the free blocks `start..start + len` of group `group`, whose
-    /// descriptor is `g` and whose block bitmap is initialized.
-    pub(super) fn take_blocks(
-        &mut self,
-        group: u32,
+    /// Takes the free blocks `start..start + len` of group `group`.
+    pub(super) fn take_found(&self, group: u32, start: u64, len: u64) -> Result<(u64, u64), Error> {
+        self.in_group(group, |held| {
+            let g = self.ready_block_bitmap(held, self.group(group)?)?;
+            self.take_blocks(held, g, start, len)
+        })
+    }
+
+    /// Takes the free blocks `start..start + len` of `held`, whose descriptor
+    /// is `g` and whose block bitmap is initialized.
+    fn take_blocks(
+        &self,
+        held: &Held<'_>,
         mut g: Group,
         start: u64,
         len: u64,
@@ -436,14 +444,35 @@ impl<S: BlockSource> Filesystem<S> {
             .free_blocks
             .checked_sub(len as u32)
             .ok_or(Error::Corrupt("group free block count"))?;
-        self.ready_group(group, &g)?;
-        let from = (start - self.group_first_block(group)) as usize;
+        self.ready_group(held, &g)?;
+        let from = (start - self.group_first_block(held.group)) as usize;
         self.edit(g.block_bitmap, |bitmap| {
             set_bits(bitmap, from..from + len as usize, true)
         })?;
-        self.put_group(group, &g)?;
-        self.free_blocks -= len;
+        self.put_group(held, &g)?;
         Ok((start, len))
+    }
+
+    /// Counts up to `want` blocks, at least one, off the free ones, has `take`
+    /// take no more than these, and counts back those that it did not.
+    /// `NoSpace` when there is none to be had.
+    pub(super) fn counted(
+        &self,
+        want: u64,
+        take: impl FnOnce(u64) -> Result<(u64, u64), Error>,
+    ) -> Result<(u64, u64), Error> {
+        let most = |free: u64| want.max(1).min(free.saturating_sub(self.kept_blocks));
+        let before = self
+            .free_blocks
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |free| {
+                (most(free) != 0).then(|| free - most(free))
+            })
+            .map_err(|_| Error::NoSpace)?;
+        let taken = take(most(before));
+        let used = taken.as_ref().map_or(0, |&(_, len)| len);
+        self.free_blocks
+            .fetch_add(most(before) - used, Ordering::AcqRel);
+        taken
     }
 
     /// Has the calls from here on fail with `NoSpace` rather than leave
@@ -454,7 +483,8 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// The free blocks that a call may take.
     pub(super) fn spare_blocks(&self) -> u64 {
-        self.free_blocks.saturating_sub(self.kept_blocks)
+        let free = self.free_blocks.load(Ordering::Acquire);
+        free.saturating_sub(self.kept_blocks)
     }
 
     /// `goal`, or the closest block that the filesystem has.
@@ -465,17 +495,16 @@ impl<S: BlockSource> Filesystem<S> {
     /// Allocates a run of up to `want` blocks, at least one: the first
     /// free one at or after `goal` in its group, else the first free one of
     /// the next groups with any. `NoSpace` when there is none.
-    pub(crate) fn alloc_blocks(&mut self, goal: u64, want: u64) -> Result<(u64, u64), Error> {
+    pub(crate) fn alloc_blocks(&self, goal: u64, want: u64) -> Result<(u64, u64), Error> {
         self.may_allocate()?;
         self.first_run(goal, want)
     }
 
-    pub(super) fn first_run(&mut self, goal: u64, want: u64) -> Result<(u64, u64), Error> {
-        let spare = self.spare_blocks();
-        if spare == 0 {
-            return Err(Error::NoSpace);
-        }
-        let want = want.clamp(1, spare);
+    pub(super) fn first_run(&self, goal: u64, want: u64) -> Result<(u64, u64), Error> {
+        self.counted(want, |want| self.find_first(goal, want))
+    }
+
+    fn find_first(&self, goal: u64, want: u64) -> Result<(u64, u64), Error> {
         let goal = self.clamp_goal(goal);
         let goal_group = self.group_of(goal);
         let groups = self.sb.groups;
@@ -521,7 +550,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// Checks that blocks `start..start + len` are in use, and brings what
     /// freeing them changes into the transaction, so that
     /// [`Filesystem::release_blocks`] cannot fail after other changes.
-    pub(crate) fn ready_to_free(&mut self, start: u64, len: u64) -> Result<(), Error> {
+    pub(crate) fn ready_to_free(&self, start: u64, len: u64) -> Result<(), Error> {
         let end = start.checked_add(len);
         if start <= self.sb.first_data_block as u64
             || end.is_none_or(|end| end > self.sb.blocks_count)
@@ -529,12 +558,14 @@ impl<S: BlockSource> Filesystem<S> {
             return Err(Error::Corrupt("block range"));
         }
         for (group, bits) in self.by_group(start, len) {
-            let mut g = self.ready_block_bitmap(group)?;
-            if !self.edit(g.block_bitmap, |bitmap| all_set(bitmap, bits.clone()))? {
-                return Err(Error::Corrupt("freeing a free block"));
-            }
-            g.free_blocks += bits.len() as u32;
-            self.ready_group(group, &g)?;
+            self.in_group(group, |held| {
+                let mut g = self.ready_block_bitmap(held, self.group(group)?)?;
+                if !self.edit(g.block_bitmap, |bitmap| all_set(bitmap, bits.clone()))? {
+                    return Err(Error::Corrupt("freeing a free block"));
+                }
+                g.free_blocks += bits.len() as u32;
+                self.ready_group(held, &g)
+            })?;
         }
         Ok(())
     }
@@ -543,35 +574,39 @@ impl<S: BlockSource> Filesystem<S> {
     /// out of reach of the allocator until the transaction has committed,
     /// and any copy of them in the transaction is dropped. Changes nothing
     /// when it fails.
-    pub(crate) fn free_blocks(&mut self, start: u64, len: u64) -> Result<(), Error> {
+    pub(crate) fn free_blocks(&self, start: u64, len: u64) -> Result<(), Error> {
         self.ready_to_free(start, len)?;
         self.release_blocks(start, len)
     }
 
     /// [`Filesystem::free_blocks`] of blocks that
     /// [`Filesystem::ready_to_free`] found in use.
-    pub(crate) fn release_blocks(&mut self, start: u64, len: u64) -> Result<(), Error> {
+    pub(crate) fn release_blocks(&self, start: u64, len: u64) -> Result<(), Error> {
         for (group, bits) in self.by_group(start, len) {
-            let mut g = self.group(group)?;
-            g.free_blocks += bits.len() as u32;
-            let was_set = self.edit(g.block_bitmap, |bitmap| {
-                let was_set = all_set(bitmap, bits.clone());
-                if was_set {
-                    set_bits(bitmap, bits, false);
+            let (first, count) = (
+                self.group_first_block(group) + bits.start as u64,
+                bits.len() as u64,
+            );
+            self.in_group(group, |held| {
+                let mut g = self.group(group)?;
+                g.free_blocks += count as u32;
+                let was_set = self.edit(g.block_bitmap, |bitmap| {
+                    let was_set = all_set(bitmap, bits.clone());
+                    if was_set {
+                        set_bits(bitmap, bits, false);
+                    }
+                    was_set
+                })?;
+                // A damaged file may name a block twice.
+                if !was_set {
+                    return Err(Error::Corrupt("freeing a free block"));
                 }
-                was_set
+                self.put_group(held, &g)?;
+                self.verified.forget(first, count);
+                self.running()?.txn.drop_blocks(first..first + count);
+                self.hold_back(held, first, count)
             })?;
-            // A damaged file may name a block twice.
-            if !was_set {
-                return Err(Error::Corrupt("freeing a free block"));
-            }
-            self.put_group(group, &g)?;
         }
-        self.free_blocks += len;
-        self.verified.forget(start, len);
-        let state = self.state()?;
-        state.txn.drop_blocks(start..start + len);
-        state.freed.insert(start, len);
         Ok(())
     }
 
@@ -579,17 +614,18 @@ impl<S: BlockSource> Filesystem<S> {
     /// from a rotating start, with at least the average share of free
     /// inodes and some free blocks, so trees spread; anything else goes to
     /// its parent's group, or the next one with a free inode.
-    fn inode_group(&mut self, parent: u32, dir: bool) -> Result<u32, Error> {
+    fn inode_group(&self, parent: u32, dir: bool) -> Result<u32, Error> {
         let groups = self.sb.groups;
         let parent_group = (parent.max(1) - 1) / self.sb.inodes_per_group;
         if dir {
-            let average = self.free_inodes / groups;
-            let rotor = self.state()?.dir_rotor;
+            let average = self.free_inodes.load(Ordering::Acquire) / groups;
+            let rotor = &self.running()?.dir_rotor;
+            let from = rotor.load(Ordering::Relaxed);
             for step in 0..groups {
-                let group = (rotor + step) % groups;
+                let group = (from + step) % groups;
                 let g = self.group(group)?;
                 if g.free_inodes > 0 && g.free_inodes >= average && g.free_blocks > 0 {
-                    self.state()?.dir_rotor = (group + 1) % groups;
+                    rotor.store((group + 1) % groups, Ordering::Relaxed);
                     return Ok(group);
                 }
             }
@@ -604,82 +640,120 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// Allocates an inode for a child of `parent`, a directory if `dir`.
-    pub(crate) fn alloc_inode(&mut self, parent: u32, dir: bool) -> Result<u32, Error> {
+    pub(crate) fn alloc_inode(&self, parent: u32, dir: bool) -> Result<u32, Error> {
         self.may_allocate()?;
-        if self.free_inodes == 0 {
-            return Err(Error::NoSpace);
-        }
-        let ipg = self.sb.inodes_per_group;
         let start = self.inode_group(parent, dir)?;
+        self.free_inodes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |free| {
+                free.checked_sub(1)
+            })
+            .map_err(|_| Error::NoSpace)?;
+        let taken = self.take_inode(start, dir);
+        if taken.is_err() {
+            self.free_inodes.fetch_add(1, Ordering::AcqRel);
+        }
+        taken
+    }
+
+    /// Takes the first free inode of group `start`, which had one just now, or
+    /// of the next with one.
+    fn take_inode(&self, start: u32, dir: bool) -> Result<u32, Error> {
         for step in 0..self.sb.groups {
             let group = (start + step) % self.sb.groups;
-            if self.group(group)?.free_inodes == 0 {
+            if step != 0 && self.group(group)?.free_inodes == 0 {
                 continue;
             }
-            let g = self.ready_inode_bitmap(group)?;
-            let index = {
-                let bitmap = self.read_block(g.inode_bitmap)?;
-                first_clear(&bitmap[..(ipg as usize).div_ceil(8)]).filter(|&i| i < ipg as usize)
-            };
-            let Some(index) = index else {
-                continue;
-            };
-            let ino = group * ipg + index as u32 + 1;
-            if ino < self.sb.first_ino {
-                return Err(Error::Corrupt("reserved inode free"));
+            if let Some(ino) = self.in_group(group, |held| self.take_inode_in(held, dir))? {
+                return Ok(ino);
             }
-            // An inode in a group makes its blocks worth tracking too.
-            let mut g = self.ready_block_bitmap(group)?;
-            g.free_inodes -= 1;
-            if dir {
-                g.used_dirs += 1;
-            }
-            let unused_from = ipg - g.itable_unused;
-            if index as u32 >= unused_from {
-                g.itable_unused = ipg - index as u32 - 1;
-            }
-            self.ready_group(group, &g)?;
-            self.edit(g.inode_bitmap, |bitmap| set_bit(bitmap, index, true))?;
-            self.put_group(group, &g)?;
-            self.free_inodes -= 1;
-            return Ok(ino);
         }
         Err(Error::NoSpace)
     }
 
+    /// Takes the first free inode of `held`, if it has one.
+    fn take_inode_in(&self, held: &Held<'_>, dir: bool) -> Result<Option<u32>, Error> {
+        let ipg = self.sb.inodes_per_group;
+        let g = self.ready_inode_bitmap(held, self.group(held.group)?)?;
+        let index = {
+            let bitmap = self.read_block(g.inode_bitmap)?;
+            first_clear(&bitmap[..(ipg as usize).div_ceil(8)]).filter(|&i| i < ipg as usize)
+        };
+        let Some(index) = index else {
+            return Ok(None);
+        };
+        let ino = held.group * ipg + index as u32 + 1;
+        if ino < self.sb.first_ino {
+            return Err(Error::Corrupt("reserved inode free"));
+        }
+        // An inode in a group makes its blocks worth tracking too.
+        let mut g = self.ready_block_bitmap(held, g)?;
+        let left = g.free_inodes.checked_sub(1);
+        g.free_inodes = left.ok_or(Error::Corrupt("group free inode count"))?;
+        if dir {
+            g.used_dirs += 1;
+        }
+        let unused_from = ipg - g.itable_unused;
+        if index as u32 >= unused_from {
+            // Until now nobody looks at what is in the slot.
+            self.clear_slot(ino)?;
+            g.itable_unused = ipg - index as u32 - 1;
+        }
+        self.ready_group(held, &g)?;
+        self.edit(g.inode_bitmap, |bitmap| set_bit(bitmap, index, true))?;
+        self.put_group(held, &g)?;
+        Ok(Some(ino))
+    }
+
     /// Frees inode `ino`, a directory if `dir`.
-    pub(crate) fn free_inode(&mut self, ino: u32, dir: bool) -> Result<(), Error> {
-        let (group, index, g) = self.ready_to_free_inode(ino, dir)?;
-        self.state()?.above.forget(ino);
-        self.edit(g.inode_bitmap, |bitmap| set_bit(bitmap, index, false))?;
-        self.put_group(group, &g)?;
-        self.free_inodes += 1;
+    pub(crate) fn free_inode(&self, ino: u32, dir: bool) -> Result<(), Error> {
+        let (group, index) = self.inode_bit(ino);
+        if dir {
+            self.running()?.above.with(|above| above.forget(ino));
+        }
+        self.in_group(group, |held| {
+            let g = self.ready_inode_bitmap(held, self.group(group)?)?;
+            let was_used = self.edit(g.inode_bitmap, |bitmap| {
+                let was_used = bit(bitmap, index);
+                set_bit(bitmap, index, false);
+                was_used
+            })?;
+            match was_used {
+                true => self.put_group(held, &without_inode(g, dir)),
+                false => Err(Error::Corrupt("freeing a free inode")),
+            }
+        })?;
+        self.free_inodes.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
     /// Checks that inode `ino` is in use and brings what freeing it changes
     /// into the transaction, so that [`Filesystem::free_inode`] cannot fail
-    /// after other changes. Returns its group, its bit there and the group
-    /// as it will be.
-    pub(crate) fn ready_to_free_inode(
-        &mut self,
-        ino: u32,
-        dir: bool,
-    ) -> Result<(u32, usize, Group), Error> {
-        let ipg = self.sb.inodes_per_group;
-        let group = (ino - 1) / ipg;
-        let index = ((ino - 1) % ipg) as usize;
-        let mut g = self.ready_inode_bitmap(group)?;
-        if !self.edit(g.inode_bitmap, |bitmap| bit(bitmap, index))? {
-            return Err(Error::Corrupt("freeing a free inode"));
-        }
-        g.free_inodes += 1;
-        if dir {
-            g.used_dirs = g.used_dirs.saturating_sub(1);
-        }
-        self.ready_group(group, &g)?;
-        Ok((group, index, g))
+    /// after other changes.
+    pub(crate) fn ready_to_free_inode(&self, ino: u32, dir: bool) -> Result<(), Error> {
+        let (group, index) = self.inode_bit(ino);
+        self.in_group(group, |held| {
+            let g = self.ready_inode_bitmap(held, self.group(group)?)?;
+            match self.edit(g.inode_bitmap, |bitmap| bit(bitmap, index))? {
+                true => self.ready_group(held, &without_inode(g, dir)),
+                false => Err(Error::Corrupt("freeing a free inode")),
+            }
+        })
     }
+
+    /// The group of inode `ino` and its bit there.
+    fn inode_bit(&self, ino: u32) -> (u32, usize) {
+        let ipg = self.sb.inodes_per_group;
+        ((ino - 1) / ipg, ((ino - 1) % ipg) as usize)
+    }
+}
+
+/// `g` with an inode more that is free, which was a directory if `dir`.
+fn without_inode(mut g: Group, dir: bool) -> Group {
+    g.free_inodes += 1;
+    if dir {
+        g.used_dirs = g.used_dirs.saturating_sub(1);
+    }
+    g
 }
 
 /// The index of the first clear bit of `bitmap`, if it has one.

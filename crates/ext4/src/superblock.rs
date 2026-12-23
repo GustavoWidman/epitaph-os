@@ -480,10 +480,9 @@ impl Superblock {
 impl<S: BlockSource> Filesystem<S> {
     /// Group descriptor `group`, its checksum and table locations checked.
     pub(crate) fn group(&self, group: u32) -> Result<Group, Error> {
-        if let Some(state) = &self.state {
-            if let Some(g) = state.dirty_groups.get(&group) {
-                return Ok(g.clone());
-            }
+        let state = self.state.as_ref();
+        if let Some(g) = state.and_then(|state| state.groups.changed(group)) {
+            return Ok(g);
         }
         let sb = &self.sb;
         let (block, within) = sb.desc_location(group)?;

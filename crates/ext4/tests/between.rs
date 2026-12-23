@@ -1,0 +1,279 @@
+//! What one caller finds, or changes, between two steps of a change by
+//! another, on every such spot of a few changes: wherever the first caller
+//! holds no lock of the filesystem.
+
+mod common;
+mod rw;
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use ext4::{Error, Filesystem, NewNode, NodeKind, Rename};
+use rw::locks::with_beside;
+use rw::{assert_clean, at, debugfs, debugfs_script, mkfs, Mem, EXT4};
+
+type Fs = Filesystem<Mem>;
+
+const ROOT: u32 = 2;
+const BS: usize = 1024;
+
+fn image() -> Vec<u8> {
+    let features = format!("none,{EXT4}");
+    #[rustfmt::skip]
+    let args = ["-b", "1024", "-I", "256", "-N", "256", "-J", "size=1", "-O", &features];
+    mkfs(8 << 20, &args)
+}
+
+fn mount(image: &[u8]) -> Fs {
+    mount_at(image, 10)
+}
+
+/// The time of a mount decides which generations new files get.
+fn mount_at(image: &[u8], sec: i64) -> Fs {
+    Filesystem::mount(Mem::new(image.to_vec()), at(sec)).unwrap()
+}
+
+fn node(kind: NodeKind<'_>) -> NewNode<'_> {
+    NewNode {
+        kind,
+        perm: 0o700,
+        uid: 1,
+        gid: 1,
+        xattrs: &[],
+    }
+}
+
+fn make(fs: &Fs, dir: u32, name: &[u8], kind: NodeKind<'_>) -> u32 {
+    fs.create(dir, name, node(kind), at(11)).unwrap().inode.ino
+}
+
+/// Does `change` with `beside` at one of its spots, the first in the first
+/// round and so on, and has `check` look at what the two did and left, until
+/// there are no more spots.
+fn at_each_spot<T: 'static, U>(
+    mounted: impl Fn() -> Fs,
+    change: impl Fn(&Fs) -> U,
+    beside: impl Fn(&Fs) -> T + Clone + 'static,
+    check: impl Fn(&Fs, U, T),
+) {
+    for spot in 0.. {
+        let fs = Rc::new(mounted());
+        let found = Rc::new(RefCell::new(None));
+        let hook = {
+            let (fs, found, beside) = (fs.clone(), found.clone(), beside.clone());
+            let mut left = spot;
+            move || {
+                if left == 0 {
+                    *found.borrow_mut() = Some(beside(&fs));
+                }
+                left = usize::wrapping_sub(left, 1);
+            }
+        };
+        let changed = with_beside(hook, || change(&fs));
+        let Some(found) = found.take() else {
+            assert!(spot > 3, "only {spot} spots");
+            return;
+        };
+        let mut fs = Rc::into_inner(fs).unwrap();
+        check(&fs, changed, found);
+        fs.unmount().unwrap();
+        let mut fs = mount(&fs.source().bytes());
+        fs.unmount().unwrap();
+        assert_clean(&fs.source().bytes());
+    }
+}
+
+/// A handle to a file that is gone finds nothing or a file without links
+/// while another file gets its inode.
+#[test]
+fn a_handle_finds_no_half_made_file() {
+    let mut fs = mount(&image());
+    let old = fs
+        .create_unnamed(ROOT, node(NodeKind::Regular), at(11))
+        .unwrap();
+    fs.release(old.ino, at(11)).unwrap();
+    fs.unmount().unwrap();
+    let image = fs.source().bytes();
+    let (ino, generation) = (old.ino, old.generation);
+    at_each_spot(
+        || mount_at(&image, 20),
+        |fs| make(fs, ROOT, b"new", NodeKind::Regular),
+        move |fs| fs.inode_made_with(ino, generation),
+        |_, made, found| {
+            assert_eq!(made, ino);
+            let found = found.unwrap();
+            assert!(found.is_none_or(|inode| inode.links == 0));
+        },
+    );
+}
+
+/// The same for an inode that no file ever had, whose place on the disk is
+/// full of junk.
+#[test]
+fn a_handle_finds_no_junk_in_an_inode_that_was_never_used() {
+    let mut image = image();
+    let first = {
+        let fs = mount(&image);
+        make(&fs, ROOT, b"new", NodeKind::Regular)
+    };
+    let table = debugfs(&image, &format!("imap <{first}>"));
+    let (block, offset) = table
+        .split("located at block ")
+        .nth(1)
+        .and_then(|rest| rest.trim().split_once(", offset 0x"))
+        .unwrap();
+    let place = block.parse::<usize>().unwrap() * BS + usize::from_str_radix(offset, 16).unwrap();
+    image[place..place + 256].fill(0xDD);
+    assert_clean(&image);
+    at_each_spot(
+        || mount(&image),
+        |fs| make(fs, ROOT, b"new", NodeKind::Regular),
+        move |fs| fs.inode_made_with(first, 0xDDDD_DDDD),
+        |_, made, found| {
+            assert_eq!(made, first);
+            assert_eq!(found, Ok(None));
+        },
+    );
+}
+
+/// A name of 200 bytes, of which four fill a block.
+fn long(i: usize) -> Vec<u8> {
+    format!("{i:0200}").into_bytes()
+}
+
+/// A directory that is moved goes up from its new place by way of one that
+/// gets blocks at the time: it turns into one with an index, or a leaf of it
+/// splits.
+#[test]
+fn a_move_looks_through_a_directory_that_grows() {
+    for names in [4, 40] {
+        let mut fs = mount(&image());
+        let grown = make(&fs, ROOT, b"grown", NodeKind::Directory);
+        let below = make(&fs, grown, b"below", NodeKind::Directory);
+        make(&fs, ROOT, b"moved", NodeKind::Directory);
+        for i in 0..names {
+            make(&fs, grown, &long(i), NodeKind::Fifo);
+        }
+        let blocks = fs.inode(grown).unwrap().size;
+        fs.unmount().unwrap();
+        let image = fs.source().bytes();
+        // Which leaf a name goes to depends on the seed of the image.
+        let full = (names..names + 200)
+            .find(|&i| {
+                let fs = mount(&image);
+                make(&fs, grown, &long(i), NodeKind::Fifo);
+                fs.inode(grown).unwrap().size != blocks
+            })
+            .expect("a name that takes a block");
+        at_each_spot(
+            || mount(&image),
+            |fs| make(fs, grown, &long(full), NodeKind::Fifo),
+            move |fs| {
+                let how = Rename::NoReplace;
+                fs.rename(ROOT, b"moved", below, b"moved", how, at(12))
+            },
+            |fs, _, renamed| {
+                assert!(renamed.unwrap().is_some());
+                let grown = fs.inode(grown).unwrap();
+                for i in (0..names).chain([full]) {
+                    assert!(fs.lookup(&grown, &long(i)).unwrap().is_some());
+                }
+            },
+        );
+    }
+}
+
+fn listed(fs: &Fs, dir: u32) -> Vec<Vec<u8>> {
+    let mut names = Vec::new();
+    fs.read_dir(&fs.inode(dir).unwrap(), 0, &mut |entry| {
+        names.push(entry.name.to_vec());
+        true
+    })
+    .unwrap();
+    names
+}
+
+/// A listing beside a removal has the name or not, and all others.
+#[test]
+fn a_listing_sees_a_whole_block_beside_a_removal() {
+    let mut fs = mount(&image());
+    let dir = make(&fs, ROOT, b"dir", NodeKind::Directory);
+    for name in [b"a", b"b", b"c"] {
+        make(&fs, dir, name, NodeKind::Fifo);
+    }
+    fs.unmount().unwrap();
+    let image = fs.source().bytes();
+    for gone in [b"a", b"b", b"c"] {
+        at_each_spot(
+            || mount(&image),
+            |fs| {
+                let gone = fs.unlink(dir, gone, at(12)).unwrap().inode;
+                fs.release(gone.ino, at(12)).unwrap();
+            },
+            move |fs| listed(fs, dir),
+            |fs, (), mut found| {
+                let left = listed(fs, dir);
+                assert_eq!(left.len(), 2);
+                found.retain(|name| name != gone);
+                assert_eq!(found, left);
+            },
+        );
+    }
+}
+
+/// A file with two names and one link, as on a damaged disk, whose names go at
+/// the same time: one call takes the link, and the other finds the damage and
+/// leaves the name.
+#[test]
+fn a_link_that_two_take_goes_once() {
+    let mut fs = mount(&image());
+    let dirs = [b"d", b"e"].map(|name| make(&fs, ROOT, name, NodeKind::Directory));
+    let file = make(&fs, dirs[0], b"f", NodeKind::Regular);
+    fs.link(dirs[1], b"f", file, at(11)).unwrap();
+    make(&fs, dirs[0], b"other", NodeKind::Fifo);
+    fs.unmount().unwrap();
+    let script = format!("set_inode_field <{file}> links_count 1\n");
+    let image = debugfs_script(&fs.source().bytes(), &script, &[]);
+    let [first, second] = dirs;
+    let unlink = move |fs: &Fs| fs.unlink(first, b"f", at(12)).map(|_| ());
+    let replace = move |fs: &Fs| {
+        let how = Rename::Replace;
+        fs.rename(first, b"other", first, b"f", how, at(12))
+            .map(|_| ())
+    };
+    for change in [&unlink as &dyn Fn(&Fs) -> Result<(), Error>, &replace] {
+        for spot in 0.. {
+            let fs = Rc::new(mount(&image));
+            let found = Rc::new(RefCell::new(None));
+            let hook = {
+                let (fs, found, mut left) = (fs.clone(), found.clone(), spot);
+                move || {
+                    if left == 0 {
+                        *found.borrow_mut() = Some(fs.unlink(second, b"f", at(12)).map(|_| ()));
+                    }
+                    left = usize::wrapping_sub(left, 1);
+                }
+            };
+            let changed = with_beside(hook, || change(&fs));
+            let Some(beside) = found.take() else {
+                assert!(spot > 3, "only {spot} spots");
+                break;
+            };
+            let damaged = |done: &Result<(), Error>| matches!(done, Err(Error::Corrupt(_)));
+            assert!(
+                (changed == Ok(()) && damaged(&beside)) || (damaged(&changed) && beside == Ok(())),
+                "spot {spot}: {changed:?} and {beside:?}"
+            );
+            assert_eq!(fs.unlinked_inode(file).unwrap().links, 0);
+            let has = |dir| {
+                let dir = fs.inode(dir).unwrap();
+                let entry = fs.lookup(&dir, b"f").unwrap();
+                entry.is_some_and(|entry| entry.ino == file)
+            };
+            assert_eq!(
+                [has(first), has(second)],
+                [changed.is_err(), beside.is_err()]
+            );
+        }
+    }
+}

@@ -437,7 +437,7 @@ impl Tree {
     fn new(image: &[u8], model: &Model, rng: &mut Rng) -> Tree {
         let device = Shared::new(image.to_vec());
         let mut fs = Filesystem::mount(device.clone(), at(1_800_000_000)).unwrap();
-        let mut make = |dir, name: &[u8], kind, node| {
+        let make = |dir, name: &[u8], kind, node| {
             let node = new_node(kind, node);
             let made = fs.create(dir, name, node, at(1_800_000_001));
             made.unwrap().inode.ino
@@ -536,7 +536,7 @@ impl Tree {
     }
 
     /// Frees what lost its last name, or keeps it for who holds it.
-    fn unlinked(&self, fs: &mut Filesystem<Shared>, inode: &Inode) {
+    fn unlinked(&self, fs: &Filesystem<Shared>, inode: &Inode) {
         if inode.links != 0 {
             return;
         }
@@ -559,7 +559,7 @@ impl Tree {
                     Kind::Whiteout => NodeKind::CharDevice(0, 0),
                 };
                 let node = new_node(kind, node as u32);
-                let mut fs = self.fs.write().unwrap();
+                let fs = self.fs.read().unwrap();
                 fs.create(self.held[at.dir], &name(at.name), node, now)?;
             }
             Call::Link { file, at } => {
@@ -576,24 +576,24 @@ impl Tree {
             }
             Call::Unlink(at) => {
                 let _held = self.hold(&[at]);
-                let mut fs = self.fs.write().unwrap();
+                let fs = self.fs.read().unwrap();
                 let gone = fs.unlink(self.held[at.dir], &name(at.name), now)?;
-                self.unlinked(&mut fs, &gone.inode);
+                self.unlinked(&fs, &gone.inode);
             }
             Call::Rmdir(at) => {
                 let _held = self.hold(&[at]);
-                let mut fs = self.fs.write().unwrap();
+                let fs = self.fs.read().unwrap();
                 let gone = fs.rmdir(self.held[at.dir], &name(at.name), now)?;
-                self.unlinked(&mut fs, &gone.inode);
+                self.unlinked(&fs, &gone.inode);
             }
             Call::Rename { from, to, how } => {
                 let _held = self.hold(&[from, to]);
                 let (old, new) = (name(from.name), name(to.name));
                 let (from, to) = (self.held[from.dir], self.held[to.dir]);
-                let mut fs = self.fs.write().unwrap();
+                let fs = self.fs.read().unwrap();
                 let renamed = fs.rename(from, &old, to, &new, how, now)?;
                 if let Some(other) = renamed.and_then(|renamed| renamed.other) {
-                    self.unlinked(&mut fs, &other);
+                    self.unlinked(&fs, &other);
                 }
             }
             Call::Look(at) => {
@@ -651,7 +651,7 @@ impl Tree {
         std::thread::scope(|scope| {
             for &ino in &gone {
                 let fs = &self.fs;
-                scope.spawn(move || fs.write().unwrap().release(ino, at(1_800_000_100)).unwrap());
+                scope.spawn(move || fs.read().unwrap().release(ino, at(1_800_000_100)).unwrap());
             }
         });
         self.fs.into_inner().unwrap().unmount().unwrap();
@@ -866,4 +866,142 @@ fn one_thread_does_what_the_model_says() {
 #[test]
 fn changes_at_the_same_time_have_an_order() {
     for_seeds(0..2000, history);
+}
+
+/// Threads take the names of one file out of a directory each, and rename one
+/// of them there meanwhile. The directories have nothing in common but the
+/// file, whose links have to come out right.
+#[test]
+fn names_of_one_file_change_side_by_side() {
+    const LINKS: usize = 200;
+    let device = Shared::new(small_image());
+    let mut fs = Filesystem::mount(device.clone(), at(1_800_000_000)).unwrap();
+    let now = at(1_800_000_001);
+    let make = |fs: &Filesystem<Shared>, name: &[u8], kind| {
+        let made = fs.create(2, name, new_node(kind, 0), now);
+        made.unwrap().inode.ino
+    };
+    let file = make(&fs, b"file", NodeKind::Regular);
+    let dirs: [u32; THREADS] =
+        std::array::from_fn(|dir| make(&fs, format!("dir-{dir}").as_bytes(), NodeKind::Directory));
+    for round in 0..20 {
+        for dir in dirs {
+            for name in 0..LINKS {
+                let name = name.to_string();
+                fs.link(dir, name.as_bytes(), file, now).unwrap();
+            }
+        }
+        let (fs, ready) = (&fs, &AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for dir in dirs {
+                scope.spawn(move || {
+                    ready.fetch_add(1, Ordering::SeqCst);
+                    while ready.load(Ordering::SeqCst) < THREADS {
+                        std::hint::spin_loop();
+                    }
+                    for name in 0..LINKS {
+                        let name = name.to_string();
+                        let moved =
+                            fs.rename(dir, name.as_bytes(), dir, b"moved", Rename::NoReplace, now);
+                        assert!(moved.unwrap().is_some());
+                        fs.unlink(dir, b"moved", now).unwrap();
+                    }
+                });
+            }
+        });
+        let links = fs.unlinked_inode(file).unwrap().links;
+        assert_eq!(links, 1, "links lost in round {round}");
+    }
+    fs.unmount().unwrap();
+    assert_clean(&device.bytes());
+}
+
+/// A listing that holds nothing goes on beside one who removes names. It sees
+/// all that were there from its beginning to its end, and none that were gone
+/// by then.
+#[test]
+fn listings_go_on_beside_removals() {
+    const FILES: usize = 300;
+    let device = Shared::new(small_image());
+    let mut fs = Filesystem::mount(device.clone(), at(1_800_000_000)).unwrap();
+    let now = at(1_800_000_001);
+    let make = |fs: &Filesystem<Shared>, dir, name: &[u8], kind| {
+        let made = fs.create(dir, name, new_node(kind, 0), now);
+        made.unwrap().inode.ino
+    };
+    let dir = make(&fs, 2, b"dir", NodeKind::Directory);
+    let file = make(&fs, 2, b"file", NodeKind::Regular);
+    let name = |i: usize| format!("{i:0>width$}", width = [3, 40, 200][i % 3]).into_bytes();
+    for _ in 0..10 {
+        for i in 0..FILES {
+            fs.link(dir, &name(i), file, now).unwrap();
+        }
+        let (begun, ended) = (&AtomicUsize::new(0), &AtomicUsize::new(0));
+        let fs = &fs;
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                for i in 0..FILES {
+                    begun.store(i + 1, Ordering::SeqCst);
+                    fs.unlink(dir, &name(i), now).unwrap();
+                    ended.store(i + 1, Ordering::SeqCst);
+                }
+            });
+            while ended.load(Ordering::SeqCst) < FILES {
+                let gone = ended.load(Ordering::SeqCst);
+                let mut listed = [false; FILES];
+                fs.read_dir(&fs.inode(dir).unwrap(), 0, &mut |entry| {
+                    let i = std::str::from_utf8(entry.name).unwrap().parse();
+                    let i: usize = i.unwrap();
+                    assert_eq!((entry.name, entry.ino), (&name(i)[..], file));
+                    assert!(!std::mem::replace(&mut listed[i], true), "{i} twice");
+                    true
+                })
+                .unwrap();
+                let going = begun.load(Ordering::SeqCst);
+                assert!(!listed[..gone].contains(&true));
+                assert!(!listed[going..].contains(&false));
+            }
+        });
+    }
+    fs.unmount().unwrap();
+    assert_clean(&device.bytes());
+}
+
+/// On a disk that is full, who counts what a call may get beside others that
+/// free blocks finds no more than there was before.
+#[test]
+fn freed_blocks_are_never_to_be_had_too_early() {
+    const FILES: usize = 60;
+    let device = Shared::new(small_image());
+    let mut fs = Filesystem::mount(device.clone(), at(1_800_000_000)).unwrap();
+    let now = at(1_800_000_001);
+    for _ in 0..10 {
+        let files: Vec<u32> = (0..FILES)
+            .map(|_| {
+                let node = new_node(NodeKind::Regular, 0);
+                let ino = fs.create_unnamed(2, node, now).unwrap().ino;
+                let _ = fs.allocate_unwritten(ino, 0, 60);
+                ino
+            })
+            .collect();
+        fs.commit().unwrap();
+        let (fs, before) = (&fs, fs.stats().takeable_blocks());
+        let left = &AtomicUsize::new(THREADS);
+        std::thread::scope(|scope| {
+            for files in files.chunks(FILES / THREADS) {
+                scope.spawn(move || {
+                    for &ino in files {
+                        fs.release(ino, now).unwrap();
+                    }
+                    left.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+            while left.load(Ordering::SeqCst) != 0 {
+                let takeable = fs.stats().takeable_blocks();
+                assert!(takeable <= before, "{takeable} blocks, not {before}");
+            }
+        });
+    }
+    fs.unmount().unwrap();
+    assert_clean(&device.bytes());
 }

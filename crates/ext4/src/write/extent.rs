@@ -372,13 +372,13 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(())
     }
 
-    fn ready_to_free_each(&mut self, blocks: &[u64]) -> Result<(), Error> {
+    fn ready_to_free_each(&self, blocks: &[u64]) -> Result<(), Error> {
         blocks
             .iter()
             .try_for_each(|&block| self.ready_to_free(block, 1))
     }
 
-    fn free_each(&mut self, blocks: &[u64]) -> Result<(), Error> {
+    fn free_each(&self, blocks: &[u64]) -> Result<(), Error> {
         blocks
             .iter()
             .try_for_each(|&block| self.free_blocks(block, 1))
@@ -390,7 +390,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// inode. The tree stays as it was when there is no room for a larger
     /// one, or on any other failure.
     pub(crate) fn store_extents(
-        &mut self,
+        &self,
         inode: &mut Inode,
         extents: &[Extent],
         mut old: Vec<u64>,
@@ -488,7 +488,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// merging it into the last extent or adding it to the last leaf, when
     /// that changes one block or the root only. `false` when it does not
     /// fit that way.
-    fn append_extent(&mut self, inode: &mut Inode, extent: Extent) -> Result<bool, Error> {
+    fn append_extent(&self, inode: &mut Inode, extent: Extent) -> Result<bool, Error> {
         if !inode.has_extents() {
             return Ok(false);
         }
@@ -535,7 +535,7 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     fn put_leaf(
-        &mut self,
+        &self,
         inode: &mut Inode,
         block: Option<u64>,
         mut node: Vec<u8>,
@@ -559,17 +559,13 @@ impl<S: BlockSource> Filesystem<S> {
     /// Maps the hole `extent` covers in `inode`, merging with neighbours.
     /// The caller counts the data blocks in `i_blocks`. Changes nothing when
     /// the tree needs a block and there is none.
-    pub(crate) fn insert_extent(&mut self, inode: &mut Inode, extent: Extent) -> Result<(), Error> {
+    pub(crate) fn insert_extent(&self, inode: &mut Inode, extent: Extent) -> Result<(), Error> {
         self.insert_extents(inode, &[extent])
     }
 
     /// [`Filesystem::insert_extent`] for the holes that `new`, which are in
     /// the order of the file, cover.
-    pub(crate) fn insert_extents(
-        &mut self,
-        inode: &mut Inode,
-        new: &[Extent],
-    ) -> Result<(), Error> {
+    pub(crate) fn insert_extents(&self, inode: &mut Inode, new: &[Extent]) -> Result<(), Error> {
         if new.is_empty() {
             return Ok(());
         }
@@ -594,7 +590,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// Unmaps logical blocks `start..end` of `inode` and frees the blocks
     /// they mapped. Updates `i_blocks`. Changes nothing when it fails.
     pub(crate) fn remove_extents(
-        &mut self,
+        &self,
         inode: &mut Inode,
         start: u64,
         end: u64,
@@ -605,7 +601,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// [`Filesystem::remove_extents`] that also moves what follows `end`
     /// back to `start` if it is to `close` the gap.
     pub(crate) fn cut_extents(
-        &mut self,
+        &self,
         inode: &mut Inode,
         start: u64,
         end: u64,
@@ -674,12 +670,7 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Moves what `inode` maps from logical block `at` on up by `len`
     /// blocks, which leaves a hole. Changes nothing when it fails.
-    pub(crate) fn insert_hole(
-        &mut self,
-        inode: &mut Inode,
-        at: u64,
-        len: u64,
-    ) -> Result<(), Error> {
+    pub(crate) fn insert_hole(&self, inode: &mut Inode, at: u64, len: u64) -> Result<(), Error> {
         let (extents, nodes) = self.load_extents(inode)?;
         let Some(last) = extents.last().filter(|last| last.end() > at) else {
             return Ok(());
@@ -708,7 +699,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// Marks the logical blocks `ranges` of `inode`, which are in order and
     /// apart, written where unwritten extents map them.
     pub(crate) fn mark_written(
-        &mut self,
+        &self,
         inode: &mut Inode,
         ranges: &[Range<u64>],
     ) -> Result<(), Error> {
@@ -724,7 +715,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// The caller counts the data blocks in `i_blocks`. Changes nothing when
     /// it fails.
     pub(crate) fn zero_extents(
-        &mut self,
+        &self,
         inode: &mut Inode,
         (extents, nodes): (Vec<Extent>, Vec<u64>),
         whole: Range<u64>,

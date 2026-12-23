@@ -216,23 +216,28 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Lets go of `inode`'s attribute block: frees it if `inode` was its
     /// last user, else lowers its reference count. Updates `i_blocks`.
-    pub(crate) fn release_xattr_block(&mut self, inode: &mut Inode) -> Result<(), Error> {
+    pub(crate) fn release_xattr_block(&self, inode: &mut Inode) -> Result<(), Error> {
         if inode.file_acl == 0 {
             return Ok(());
         }
         let number = inode.file_acl;
-        let (_, refcount) = self.block_attrs(inode)?;
-        if refcount <= 1 {
-            self.free_blocks(number, 1)?;
-        } else {
-            let seed = self.sb.csum_seed;
-            self.edit(number, |block| {
-                set32(block, 4, refcount - 1);
-                if let Some(seed) = seed {
-                    let sum = block_checksum(seed, number, block);
-                    set32(block, BLOCK_CHECKSUM_AT, sum);
+        let is_shared = self.block_attrs(inode)?.1 > 1;
+        let seed = self.sb.csum_seed;
+        // Another user may let go of it at the same time.
+        let was_last = !is_shared
+            || self.edit(number, |block| {
+                let users = le32(block, 4);
+                if users > 1 {
+                    set32(block, 4, users - 1);
+                    if let Some(seed) = seed {
+                        let sum = block_checksum(seed, number, block);
+                        set32(block, BLOCK_CHECKSUM_AT, sum);
+                    }
                 }
+                users <= 1
             })?;
+        if was_last {
+            self.free_blocks(number, 1)?;
         }
         inode.file_acl = 0;
         inode.blocks = inode.blocks.saturating_sub(self.sectors_per_block());
@@ -240,7 +245,7 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// Writes `attrs` as `inode`'s attribute block, in a block of its own.
-    fn put_block_attrs(&mut self, inode: &mut Inode, mut attrs: Vec<Stored>) -> Result<(), Error> {
+    fn put_block_attrs(&self, inode: &mut Inode, mut attrs: Vec<Stored>) -> Result<(), Error> {
         if attrs.is_empty() {
             return self.release_xattr_block(inode);
         }
@@ -291,7 +296,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// the caller writes the inode, whose block is in the transaction, or
     /// drops it when this fails, which changes nothing else.
     pub(crate) fn change_xattr(
-        &mut self,
+        &self,
         inode: &mut Inode,
         name: &[u8],
         value: Option<&[u8]>,

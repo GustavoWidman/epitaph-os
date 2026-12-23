@@ -1,6 +1,6 @@
 //! Changes that fail partway: with each allocation and each read of an
-//! operation failing in turn, the filesystem must be as it was before the
-//! operation, and take it once nothing fails.
+//! operation failing in turn, or every read from one on, the filesystem must
+//! be as it was before the operation, and take it once nothing fails.
 
 mod common;
 mod rw;
@@ -39,6 +39,8 @@ enum Layout {
 enum Fault {
     Allocation(u32),
     Read(usize),
+    /// A read and all after it, as on a disk that is gone.
+    Reads(usize),
     /// A write of the operation itself, not of a commit.
     Write(usize),
     /// A read of the operation or of the commit after it would have to
@@ -50,7 +52,7 @@ impl Fault {
     fn error(self) -> Error {
         match self {
             Fault::Allocation(_) => Error::NoSpace,
-            Fault::Read(_) | Fault::Write(_) => Error::Io,
+            Fault::Read(_) | Fault::Reads(_) | Fault::Write(_) => Error::Io,
             Fault::Wait(_) => Error::WouldWait,
         }
     }
@@ -387,9 +389,10 @@ fn each_fault(
     operation: Operation<'_>,
     check: Outcome<'_>,
 ) {
-    let faults: [fn(usize) -> Fault; 4] = [
+    let faults: [fn(usize) -> Fault; 5] = [
         |after| Fault::Allocation(after as u32),
         Fault::Read,
+        Fault::Reads,
         Fault::Write,
         Fault::Wait,
     ];
@@ -401,7 +404,9 @@ fn each_fault(
                 Fault::Allocation(after) => {
                     fs.fail_allocation(Some(after));
                 }
-                Fault::Read(after) | Fault::Wait(after) => {
+                Fault::Read(after) | Fault::Reads(after) | Fault::Wait(after) => {
+                    let keeps_failing = matches!(fault, Fault::Reads(_));
+                    fs.source().keeps_failing.set(keeps_failing);
                     fs.source().read_error.set(fault.error());
                     fs.source().fail_read.set(Some(after));
                 }
@@ -421,7 +426,7 @@ fn each_fault(
             }
             let last = fs.source().fail_at.take();
             let to_come = fs.fail_allocation(None)
-                || fs.source().fail_read.take().is_some()
+                || fs.source().fail_read.take().is_some() && fs.source().failed_reads.get() == 0
                 || last.is_some_and(|at| fs.source().events.borrow().len() <= at && result.is_ok());
             if to_come {
                 result.unwrap();

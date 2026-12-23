@@ -149,10 +149,15 @@ impl<S: BlockSource> Filesystem<S> {
         let bitmap = self.checked_block_bitmap(group, &g)?;
         let shift = self.sb.block_shift;
         let mut at = trimming.next;
+        let run_from = |at: u64| {
+            let bits = (at - first) as usize..(stop - first) as usize;
+            self.with_freed(group, |freed| {
+                self.free_run(freed, &bitmap, first, bits, u64::MAX)
+            })
+        };
         // A run that starts in the range counts with what it has past it.
         while at < stop.min(trimming.end) {
-            let bits = (at - first) as usize..(stop - first) as usize;
-            let Some((start, len)) = self.free_run(&bitmap, first, bits, u64::MAX) else {
+            let Some((start, len)) = run_from(at) else {
                 break;
             };
             if start >= trimming.end {

@@ -1,6 +1,7 @@
 //! Writing inodes back into the inode table.
 
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
 
 use crate::inode::{
     checksum, csum_seed, decode, has_checksum_hi, Inode, BLOCK_AT, BLOCK_LEN, CHECKSUM_HI_AT,
@@ -140,6 +141,13 @@ impl<S: BlockSource> Filesystem<S> {
         self.edit(place >> self.sb.block_shift, |bytes| edit(&mut bytes[slot]))
     }
 
+    /// Empties the slot of inode `ino`, which no file ever had: it may hold
+    /// anything.
+    pub(super) fn clear_slot(&self, ino: u32) -> Result<(), Error> {
+        self.edit_slot(self.inode_slot(ino)?.0, |raw| raw.fill(0))?;
+        Ok(())
+    }
+
     /// Brings the block of `inode` into the transaction, so that
     /// [`Filesystem::write_inode`] and [`Filesystem::change_inode`] cannot
     /// fail after other changes.
@@ -161,10 +169,23 @@ impl<S: BlockSource> Filesystem<S> {
         inode: &Inode,
         change: impl FnOnce(&mut Inode),
     ) -> Result<Inode, Error> {
+        self.try_change_inode(inode, |inode| {
+            change(inode);
+            Ok(())
+        })
+    }
+
+    /// [`Filesystem::change_inode`], but the inode stays as it is if `change`
+    /// fails.
+    pub(crate) fn try_change_inode(
+        &self,
+        inode: &Inode,
+        change: impl FnOnce(&mut Inode) -> Result<(), Error>,
+    ) -> Result<Inode, Error> {
         let known = (inode.ino, inode.place, inode.csum_seed);
         self.edit_slot(inode.place, |raw| {
             let mut inode = decode(&self.sb, known, raw, inode.extra_isize as usize)?;
-            change(&mut inode);
+            change(&mut inode)?;
             encode(&self.sb, &inode, raw).map(|()| inode)
         })?
     }
@@ -173,7 +194,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// stamped `now`, its slot cleared and written: no links, no blocks, an
     /// empty extent tree for a regular file or directory.
     pub(crate) fn fresh_inode(
-        &mut self,
+        &self,
         ino: u32,
         file_type: FileType,
         perm: u16,
@@ -192,15 +213,9 @@ impl<S: BlockSource> Filesystem<S> {
         } else {
             0
         };
-        self.edit_slot(place, |raw| {
-            raw.fill(0);
-            if size > GOOD_OLD_SIZE {
-                set16(raw, 0x80, extra as u16);
-            }
-        })?;
-        let state = self.state()?;
-        let generation = state.generation;
-        state.generation = generation.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        let after = |generation: u32| generation.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        let next = &self.running()?.generation;
+        let generation = next.update(Ordering::Relaxed, Ordering::Relaxed, after);
         let seed = self
             .sb
             .csum_seed
@@ -233,7 +248,15 @@ impl<S: BlockSource> Filesystem<S> {
             extra_isize: extra as u16,
             place,
         };
-        self.write_inode(&inode)?;
+        // In one hold, as a handle to the last file that had the inode may
+        // come by.
+        self.edit_slot(place, |raw| {
+            raw.fill(0);
+            if size > GOOD_OLD_SIZE {
+                set16(raw, 0x80, extra as u16);
+            }
+            encode(&self.sb, &inode, raw)
+        })??;
         Ok(inode)
     }
 

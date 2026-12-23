@@ -27,6 +27,7 @@ mod bitmap;
 mod commit;
 mod dir;
 mod extent;
+pub(crate) mod group;
 mod inode;
 mod ops;
 mod search;
@@ -38,15 +39,17 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Range;
+use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 
 use crate::crc::crc32c;
 use crate::inode::Inode;
 use crate::journal::{Block, Journal};
-use crate::superblock::{self, Group, INCOMPAT_RECOVER};
-use crate::{le16, le32, set16, set32, BlockDevice, BlockSource, Error, Filesystem, Locks};
+use crate::superblock::{self, INCOMPAT_RECOVER};
+use crate::{le16, le32, set16, set32, BlockDevice, BlockSource, Error, Filesystem, Lock, Locks};
 use crate::{Options, Time, Xattr};
 use bitmap::Runs;
 pub use commit::{Checkpoint, Commit};
+use group::Groups;
 use search::Longest;
 use trim::Trims;
 pub use trim::{Trim, Trimming};
@@ -188,23 +191,21 @@ pub(crate) struct State<L: Locks> {
     /// those of transactions in the log, and without a journal those of the
     /// commit being written.
     committed: BTreeMap<u64, Block>,
-    /// Blocks the running transaction freed.
-    freed: Runs,
+    /// What the running transaction has of the groups.
+    pub(crate) groups: Groups<L>,
     in_flight: Option<InFlight>,
     trims: Trims,
     longest: Longest,
-    /// Descriptors written in this transaction, until their bitmap
-    /// checksums are finalized. Inode lookups reuse the parsed fields.
-    pub(crate) dirty_groups: BTreeMap<u32, Group>,
     journal: Option<Journal>,
-    orphans: Orphans,
-    above: dir::Above,
+    orphans: L::Mutex<Orphans>,
+    above: L::Spin<dir::Above>,
+    layouts: dir::Layouts<L>,
     /// The generation the next inode gets.
-    generation: u32,
+    generation: AtomicU32,
     /// The time of the latest change, for the commit block.
-    now: Time,
+    now: Latest,
     /// The group the next directory search starts from.
-    dir_rotor: u32,
+    dir_rotor: AtomicU32,
     /// A commit failed: the disk holds an unknown mix, so nothing more is
     /// written.
     failed: bool,
@@ -213,7 +214,29 @@ pub(crate) struct State<L: Locks> {
     clean: bool,
     /// See [`Filesystem::fail_allocation`].
     #[cfg(feature = "craft")]
-    allocations_left: Option<u32>,
+    allocations_left: L::Spin<Option<u32>>,
+}
+
+/// The time of the latest change. Of two changes at once it may have the
+/// seconds of one and the nanoseconds of the other.
+struct Latest(AtomicI64, AtomicU32);
+
+impl Latest {
+    fn new(now: Time) -> Self {
+        Self(now.sec.into(), now.nsec.into())
+    }
+
+    fn set(&self, now: Time) {
+        self.0.store(now.sec, Ordering::Relaxed);
+        self.1.store(now.nsec, Ordering::Relaxed);
+    }
+
+    fn get(&self) -> Time {
+        Time {
+            sec: self.0.load(Ordering::Relaxed),
+            nsec: self.1.load(Ordering::Relaxed),
+        }
+    }
 }
 
 impl<L: Locks> State<L> {
@@ -333,12 +356,13 @@ impl<S: BlockSource> Filesystem<S> {
             let sum = crate::dir::leaf_checksum(seed, &bytes[..at]);
             set32(bytes, at + 8, sum);
         });
-        let groups = core::mem::take(&mut state.dirty_groups);
-        let now = state.now;
-        for group in groups.into_keys() {
+        let groups = state.groups.take_changed();
+        let now = state.now.get();
+        for group in groups {
             self.update_bitmap_checksums(group)?;
         }
-        let (free_blocks, free_inodes) = (self.free_blocks, self.free_inodes);
+        let free_blocks = self.free_blocks.load(Ordering::Acquire);
+        let free_inodes = self.free_inodes.load(Ordering::Acquire);
         let is_64bit = self.sb.is_64bit;
         let csum = self.sb.csum_seed.is_some();
         // The superblock records whole seconds. Successive commits can
@@ -373,8 +397,8 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// Records the time of the change being made.
-    pub(crate) fn stamp(&mut self, now: Time) -> Result<(), Error> {
-        self.state()?.now = now;
+    pub(crate) fn stamp(&self, now: Time) -> Result<(), Error> {
+        self.running()?.now.set(now);
         Ok(())
     }
 }
@@ -450,21 +474,21 @@ impl<S: BlockDevice> Filesystem<S> {
         self.state = Some(State {
             txn: Txn::new(),
             committed: BTreeMap::new(),
-            freed: Runs::default(),
+            groups: Groups::new(),
             in_flight: None,
             trims: Trims::default(),
             longest: Longest::new(self.sb.groups),
-            dirty_groups: BTreeMap::new(),
             journal,
-            orphans,
-            above: dir::Above::new(),
-            generation: (now.sec as u32) ^ now.nsec.rotate_left(16),
-            now,
-            dir_rotor: 0,
+            orphans: Lock::new(orphans),
+            layouts: dir::Layouts::new(),
+            above: Lock::new(dir::Above::new()),
+            generation: AtomicU32::new((now.sec as u32) ^ now.nsec.rotate_left(16)),
+            now: Latest::new(now),
+            dir_rotor: AtomicU32::new(0),
             failed: false,
             clean: false,
             #[cfg(feature = "craft")]
-            allocations_left: None,
+            allocations_left: Lock::new(None),
         });
         if let Some(last) = cut_after {
             self.cut_orphans(last)?;

@@ -96,7 +96,7 @@ impl Shared {
     fn can_spare(&self, fs: &Filesystem<Source>, blocks: u64) -> bool {
         let stats = fs.stats();
         let promised = self.reserved.load(Ordering::Relaxed);
-        let free = stats.free_blocks - stats.uncommitted_blocks;
+        let free = stats.takeable_blocks();
         blocks + promised + spare_blocks(&stats) <= free
     }
 }

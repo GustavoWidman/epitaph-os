@@ -17,7 +17,8 @@ use crate::dir::{
 };
 use crate::hash::{name_hash, HashKind};
 use crate::inode::{Inode, BLOCK_LEN, EXTENTS_FL, INDEX_FL, INLINE_DATA_FL};
-use crate::{le16, le32, set16, set32, xattr, BlockSource, Error, FileType, Filesystem};
+use crate::{le16, le32, set16, set32, xattr};
+use crate::{BlockSource, Error, FileType, Filesystem, Lock, Locks};
 
 /// The `rec_len` of `.` in a block that starts with it.
 const DOT_LEN: usize = 12;
@@ -53,6 +54,32 @@ impl Above {
     }
 }
 
+/// How many locks the layouts of directories share.
+const LAYOUTS: usize = 64;
+
+/// Who changes where the blocks of a directory are, or what they are for, has
+/// its layout until the inode says so too. A directory whose blocks and inode
+/// do not fit together looks damaged to who reads it without holding it: that
+/// is a rename on its way up from its new directory, which looks at one after
+/// another.
+///
+/// The holder may wait for the disk, and with it that one rename, of which
+/// there is only one at a time, and those who add a block to a directory with
+/// the same lock. Nobody has two layouts.
+pub(crate) struct Layouts<L: Locks>(Box<[L::Mutex<()>]>);
+
+impl<L: Locks> Layouts<L> {
+    pub(crate) fn new() -> Self {
+        let layout = |_| Lock::new(());
+        Self((0..LAYOUTS).map(layout).collect())
+    }
+
+    /// Runs `use_it` while the layout of `dir` is the caller's.
+    fn with<R>(&self, dir: u32, use_it: impl FnOnce() -> R) -> R {
+        self.0[dir as usize % LAYOUTS].with(|()| use_it())
+    }
+}
+
 /// An entry being moved between blocks.
 #[derive(Clone)]
 struct Moved {
@@ -81,6 +108,13 @@ pub(crate) struct Place {
     at: usize,
     len: u16,
     previous: Option<usize>,
+}
+
+/// Whether a name found room in the blocks that a directory has.
+enum Added {
+    Done,
+    /// It did not. The way to its leaf, if the directory has an index.
+    NoRoom(Option<Way>),
 }
 
 /// Where the index of a directory leads for a name.
@@ -187,7 +221,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// Finds room and inserts in one pass. Take a writable copy only if
     /// the name fits, so a full leaf stays out of the transaction.
     fn add_to_leaf(
-        &mut self,
+        &self,
         dir: &Inode,
         logical: u64,
         name: &[u8],
@@ -285,7 +319,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// Adds `count` blocks at the end of `dir` and returns the logical and
     /// the disk block of each, for the caller to fill with
     /// [`Filesystem::put`]. Changes nothing when it fails.
-    fn dir_grow(&mut self, dir: &mut Inode, count: usize) -> Result<Vec<(u64, u64)>, Error> {
+    fn dir_grow(&self, dir: &mut Inode, count: usize) -> Result<Vec<(u64, u64)>, Error> {
         let bs = self.sb.block_size as u64;
         let first = dir.size / bs;
         let end = first + count as u64;
@@ -328,7 +362,7 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// Adds one block at the end of `dir`, with `block` in it.
-    fn dir_append(&mut self, dir: &mut Inode, block: Vec<u8>) -> Result<(), Error> {
+    fn dir_append(&self, dir: &mut Inode, block: Vec<u8>) -> Result<(), Error> {
         let grown = self.dir_grow(dir, 1)?.pop();
         let (_, physical) = grown.ok_or(Error::Corrupt("directory size"))?;
         self.put(physical, block)
@@ -342,7 +376,7 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// Gives the new directory `dir` its first block, with `.` and `..`.
-    pub(crate) fn dir_init(&mut self, dir: &mut Inode, parent: u32) -> Result<(), Error> {
+    pub(crate) fn dir_init(&self, dir: &mut Inode, parent: u32) -> Result<(), Error> {
         let region = self.leaf_region();
         let kind = self.dirent_type(FileType::Directory);
         let mut block = alloc::vec![0u8; self.sb.block_size as usize];
@@ -354,7 +388,7 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Turns the inline directory `dir` into one with a block holding its
     /// entries. On a failure `dir` may hold some of them already.
-    fn dir_uninline(&mut self, dir: &mut Inode) -> Result<(), Error> {
+    fn dir_uninline(&self, dir: &mut Inode) -> Result<(), Error> {
         let parent = le32(&dir.block, 0);
         let mut entries = Vec::new();
         for (region, _) in self.inline_regions(dir)? {
@@ -376,17 +410,17 @@ impl<S: BlockSource> Filesystem<S> {
         dir.size = 0;
         self.dir_init(dir, parent)?;
         for entry in entries {
-            self.dir_add(dir, &entry.name, entry.ino, entry.file_type)?;
+            self.dir_add_to_new(dir, &entry.name, entry.ino, entry.file_type)?;
         }
         Ok(())
     }
 
     /// Adds entry `name` for inode `ino` of type byte `file_type`. The
-    /// caller has checked that the name is new. Updates `dir`'s size and
-    /// blocks; the caller writes it. The entries stay as they were when it
-    /// fails.
+    /// caller has checked that the name is new. The inode of `dir` is in the
+    /// transaction, and gets what changes of its blocks; the caller writes
+    /// the rest. The entries stay as they were when it fails.
     pub(crate) fn dir_add(
-        &mut self,
+        &self,
         dir: &mut Inode,
         name: &[u8],
         ino: u32,
@@ -395,11 +429,75 @@ impl<S: BlockSource> Filesystem<S> {
         if name.is_empty() || name.len() > crate::dir::NAME_MAX {
             return Err(Error::NameTooLong);
         }
+        let way = match self.add_where_room(dir, name, ino, file_type)? {
+            Added::Done => return Ok(()),
+            Added::NoRoom(way) => way,
+        };
+        self.running()?.layouts.with(dir.ino, || {
+            self.add_with_blocks(dir, name, ino, file_type, way)?;
+            self.change_inode(dir, |inode| inode.take_layout(dir))?;
+            Ok(())
+        })
+    }
+
+    /// [`Filesystem::dir_add`] to a directory with blocks that no inode on the
+    /// disk names yet.
+    fn dir_add_to_new(
+        &self,
+        dir: &mut Inode,
+        name: &[u8],
+        ino: u32,
+        file_type: u8,
+    ) -> Result<(), Error> {
+        match self.add_where_room(dir, name, ino, file_type)? {
+            Added::Done => Ok(()),
+            Added::NoRoom(way) => self.add_with_blocks(dir, name, ino, file_type, way),
+        }
+    }
+
+    /// The part of [`Filesystem::dir_add`] that needs no new block.
+    fn add_where_room(
+        &self,
+        dir: &Inode,
+        name: &[u8],
+        ino: u32,
+        file_type: u8,
+    ) -> Result<Added, Error> {
+        if dir.is_inline() {
+            return Ok(Added::NoRoom(None));
+        }
+        if self.indexed(dir) {
+            let way = self.htree_path(dir, name)?;
+            return Ok(
+                match self.add_to_leaf(dir, way.leaf, name, ino, file_type)? {
+                    true => Added::Done,
+                    false => Added::NoRoom(Some(way)),
+                },
+            );
+        }
+        for logical in 0..dir.size / u64::from(self.sb.block_size) {
+            if self.add_to_leaf(dir, logical, name, ino, file_type)? {
+                return Ok(Added::Done);
+            }
+        }
+        Ok(Added::NoRoom(None))
+    }
+
+    /// The part of [`Filesystem::dir_add`] that adds blocks to `dir`, whose
+    /// `way` to the leaf for the name leads to a full one.
+    fn add_with_blocks(
+        &self,
+        dir: &mut Inode,
+        name: &[u8],
+        ino: u32,
+        file_type: u8,
+        way: Option<Way>,
+    ) -> Result<(), Error> {
         if dir.is_inline() {
             let before = dir.clone();
             let added = self
                 .dir_uninline(dir)
-                .and_then(|()| self.dir_add(dir, name, ino, file_type));
+                .and_then(|()| self.dir_add_to_new(dir, name, ino, file_type));
             if added.is_err() {
                 // It has blocks only once its entries are out of the inode.
                 if !dir.is_inline() {
@@ -409,22 +507,15 @@ impl<S: BlockSource> Filesystem<S> {
             }
             return added;
         }
-        if self.indexed(dir) {
-            return self.htree_add(dir, name, ino, file_type);
+        if let Some(way) = way {
+            return self.htree_split(dir, name, ino, file_type, way);
         }
         let bs = self.sb.block_size as u64;
-        let region = self.leaf_region();
-        let blocks = dir.size / bs;
-        for logical in 0..blocks {
-            if self.add_to_leaf(dir, logical, name, ino, file_type)? {
-                return Ok(());
-            }
-        }
-        if self.sb.dir_index && blocks == 1 {
+        if self.sb.dir_index && dir.size / bs == 1 {
             return self.make_indexed(dir, name, ino, file_type);
         }
         let mut block = alloc::vec![0u8; bs as usize];
-        put_entry(&mut block, 0, ino, region, name, file_type);
+        put_entry(&mut block, 0, ino, self.leaf_region(), name, file_type);
         self.seal_leaf(dir, &mut block);
         self.dir_append(dir, block)
     }
@@ -441,7 +532,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// its entries and the new one spread over new leaves, block 0 becoming
     /// the index root.
     fn make_indexed(
-        &mut self,
+        &self,
         dir: &mut Inode,
         name: &[u8],
         ino: u32,
@@ -558,26 +649,26 @@ impl<S: BlockSource> Filesystem<S> {
         })
     }
 
-    fn htree_add(
-        &mut self,
+    /// Splits the full leaf that `way` leads to, and puts the new entry in
+    /// one of the two.
+    fn htree_split(
+        &self,
         dir: &mut Inode,
         name: &[u8],
         ino: u32,
         file_type: u8,
+        way: Way,
     ) -> Result<(), Error> {
         let Way {
             kind,
             hash,
             path,
             leaf,
-        } = self.htree_path(dir, name)?;
+        } = way;
         let region = self.leaf_region();
-        if self.add_to_leaf(dir, leaf, name, ino, file_type)? {
-            return Ok(());
-        }
         let physical = self.dir_physical(dir, leaf)?;
         let block = self.read_block(physical)?;
-        // Split the leaf by hash, about half the bytes each way.
+        // By hash, about half the bytes each way.
         let mut entries = Vec::new();
         walk(&block[..region], self.sb.inodes_count, |_, raw| {
             if raw.ino != 0 {
@@ -627,7 +718,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// What indexing one more leaf after the one `path` leads to changes.
     /// Brings the index blocks concerned into the transaction. `NoSpace`
     /// when the index is full.
-    fn index_change(&mut self, dir: &Inode, path: &[Level]) -> Result<IndexChange, Error> {
+    fn index_change(&self, dir: &Inode, path: &[Level]) -> Result<IndexChange, Error> {
         let bs = self.sb.block_size as usize;
         let is_full =
             |level: usize| path[level].count >= dx_limit(bs, entries_at(level), self.csum());
@@ -657,7 +748,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// [`Filesystem::index_change`] found, and `new_block` hands out the
     /// blocks it asked for.
     fn dx_insert(
-        &mut self,
+        &self,
         dir: &Inode,
         path: &[Level],
         change: &IndexChange,
@@ -780,7 +871,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// Changes the head of the entry at `at` of `region`, and says how to
     /// take that back.
     fn edit_head(
-        &mut self,
+        &self,
         dir: &mut Inode,
         region: Region,
         at: usize,
@@ -816,8 +907,18 @@ impl<S: BlockSource> Filesystem<S> {
         }
     }
 
+    /// Brings the block of `entry` into the transaction, so that
+    /// [`Filesystem::dir_remove`] and [`Filesystem::dir_retarget`] cannot fail
+    /// after other changes.
+    pub(crate) fn ready_entry(&self, entry: &Place) -> Result<(), Error> {
+        match entry.region {
+            Region::Block(physical) => self.ready(physical),
+            Region::Inline(_) => Ok(()),
+        }
+    }
+
     /// Removes `entry` from `dir`; the caller writes `dir`.
-    pub(crate) fn dir_remove(&mut self, dir: &mut Inode, entry: Place) -> Result<Undo, Error> {
+    pub(crate) fn dir_remove(&self, dir: &mut Inode, entry: Place) -> Result<Undo, Error> {
         let Place {
             region,
             at,
@@ -837,7 +938,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// Points `entry` of `dir` at inode `ino` of type byte `file_type`; the
     /// caller writes `dir`.
     pub(crate) fn dir_retarget(
-        &mut self,
+        &self,
         dir: &mut Inode,
         entry: Place,
         ino: u32,
@@ -850,7 +951,7 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// Takes back a change of one entry, the last that its block had.
-    pub(crate) fn dir_undo(&mut self, undo: Undo) -> Result<(), Error> {
+    pub(crate) fn dir_undo(&self, undo: Undo) -> Result<(), Error> {
         if let Undo::Head(physical, at, old) = undo {
             self.edit(physical, |block| {
                 block[at..at + ENTRY_HEAD].copy_from_slice(&old)
@@ -862,7 +963,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// Finds `..` of directory `dir` and brings its block into the
     /// transaction, so that [`Filesystem::dir_set_parent`] cannot fail
     /// after other changes.
-    pub(crate) fn dir_dots(&mut self, dir: &Inode) -> Result<Dots, Error> {
+    pub(crate) fn dir_dots(&self, dir: &Inode) -> Result<Dots, Error> {
         if dir.is_inline() {
             return Ok(Dots::Inline);
         }
@@ -873,23 +974,21 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// The directory that `..` of directory `dir` leads to.
-    pub(crate) fn dir_above(&mut self, dir: u32) -> Result<u32, Error> {
-        if let Some(above) = self.state()?.above.get(dir) {
+    pub(crate) fn dir_above(&self, dir: u32) -> Result<u32, Error> {
+        let known = &self.running()?.above;
+        if let Some(above) = known.with(|known| known.get(dir)) {
             return Ok(above);
         }
-        let above = self.parent(&self.read_inode(dir, false)?)?;
-        *self.state()?.above.slot(dir) = (dir, above);
+        // Nobody keeps the directory from getting another name meanwhile.
+        let read = || self.parent(&self.read_inode(dir, false)?);
+        let above = self.running()?.layouts.with(dir, read)?;
+        known.with(|known| *known.slot(dir) = (dir, above));
         Ok(above)
     }
 
     /// Points `..` of directory `dir`, which is at `dots`, at `parent`.
-    pub(crate) fn dir_set_parent(
-        &mut self,
-        dir: &Inode,
-        dots: Dots,
-        parent: u32,
-    ) -> Result<(), Error> {
-        self.state()?.above.forget(dir.ino);
+    pub(crate) fn dir_set_parent(&self, dir: &Inode, dots: Dots, parent: u32) -> Result<(), Error> {
+        self.running()?.above.with(|above| above.forget(dir.ino));
         let Dots::Block(physical, second) = dots else {
             let change = |inode: &mut Inode| set32(&mut inode.block, 0, parent);
             return self.change_inode(dir, change).map(drop);
@@ -915,7 +1014,7 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// Removes `inode`'s inline data attribute, `system.data`.
-    pub(crate) fn drop_inline_data(&mut self, inode: &mut Inode) -> Result<(), Error> {
+    pub(crate) fn drop_inline_data(&self, inode: &mut Inode) -> Result<(), Error> {
         let mut attrs = self.ibody_attrs(inode)?;
         attrs.retain(|attr| {
             !(attr.index == xattr::INDEX_SYSTEM && attr.name == xattr::INLINE_DATA_NAME)

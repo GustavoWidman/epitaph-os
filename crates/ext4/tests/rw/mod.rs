@@ -35,8 +35,12 @@ pub struct Mem {
     pub events: Rc<RefCell<Vec<Event>>>,
     /// Writes and flushes fail once `events` holds this many.
     pub fail_at: Rc<RefCell<Option<usize>>>,
-    /// The read after this many more fails, that one only.
+    /// The read after this many more fails.
     pub fail_read: Rc<Cell<Option<usize>>>,
+    /// And so does every read after that one.
+    pub keeps_failing: Rc<Cell<bool>>,
+    /// How many failed.
+    pub failed_reads: Rc<Cell<usize>>,
     /// What it fails with.
     pub read_error: Rc<Cell<Error>>,
     /// The 4 KiB pages that a read has to wait for, until one does.
@@ -50,6 +54,8 @@ impl Mem {
             events: Rc::new(RefCell::new(Vec::new())),
             fail_at: Rc::new(RefCell::new(None)),
             fail_read: Rc::new(Cell::new(None)),
+            keeps_failing: Rc::default(),
+            failed_reads: Rc::default(),
             read_error: Rc::new(Cell::new(Error::Io)),
             cold: Rc::default(),
         }
@@ -82,11 +88,16 @@ impl BlockSource for Mem {
                 && offset / 4096 == (offset + len as u64 - 1) / 4096,
             "read of {len} bytes at {offset} breaks the source contract"
         );
-        let fail = self.fail_read.get();
-        self.fail_read
-            .set(fail.and_then(|after| after.checked_sub(1)));
-        if fail == Some(0) {
-            return Err(self.read_error.get());
+        match self.fail_read.get() {
+            Some(0) => {
+                if !self.keeps_failing.get() {
+                    self.fail_read.set(None);
+                }
+                self.failed_reads.set(self.failed_reads.get() + 1);
+                return Err(self.read_error.get());
+            }
+            Some(after) => self.fail_read.set(Some(after - 1)),
+            None => {}
         }
         self.cold.borrow_mut().remove(&(offset / 4096));
         let image = self.image.borrow();
