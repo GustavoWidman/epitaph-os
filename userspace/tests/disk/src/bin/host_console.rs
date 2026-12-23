@@ -34,14 +34,11 @@ fn ask(step: &str) {
     must(fs::write("/dev/console", line), "/dev/console");
 }
 
-/// Writes all of `data`, and says how long that took.
-fn write_all(console: c_int, mut data: &[u8]) -> Duration {
-    let start = Instant::now();
+fn write_all(console: c_int, mut data: &[u8]) {
     while !data.is_empty() {
         let count = must(pty::write(console, data), "write");
         data = &data[count..];
     }
-    start.elapsed()
 }
 
 /// Expects the `count` bytes of the pattern from `start` on.
@@ -103,8 +100,13 @@ fn main() {
     expect(pty::poll(console, 0) & POLLIN, 0, "a second later");
     let slept = sleeps() - before;
     expect(slept < 10, true, "a thread sleeps on");
-    let time = write_all(console, &bytes(0, PASTE));
-    expect(time < Duration::from_secs(5), true, "output for nobody");
+    let start = Instant::now();
+    write_all(console, &bytes(0, PASTE));
+    // Linux writes until the host has the bytes. Epitaph may return with four
+    // pages queued, which a host that comes back would get.
+    must(pty::drain(console), "tcdrain");
+    let is_soon = start.elapsed() < Duration::from_secs(5);
+    expect(is_soon, true, "output for nobody");
     connect(console);
     write_all(console, b"again");
     pty::expect_data(console, b"again", "a host that is back");

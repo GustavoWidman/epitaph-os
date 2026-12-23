@@ -11,6 +11,7 @@ use crate::sys;
 pub const TCGETS: u64 = 0x5401;
 pub const TCSETS: u64 = 0x5402;
 pub const TCSETSF: u64 = 0x5404;
+pub const TCSBRK: u64 = 0x5409;
 pub const TCXONC: u64 = 0x540a;
 pub const TCFLSH: u64 = 0x540b;
 pub const TIOCEXCL: u64 = 0x540c;
@@ -96,6 +97,11 @@ pub fn termios(fd: c_int) -> Termios {
 
 pub fn set_termios(fd: c_int, termios: Termios) -> Result<u64, i32> {
     control(fd, TCSETS, &termios as *const Termios as u64)
+}
+
+/// `tcdrain`: waits until all output has gone.
+pub fn drain(fd: c_int) -> Result<u64, i32> {
+    control(fd, TCSBRK, 1)
 }
 
 /// Passes bytes through both ways as they are.

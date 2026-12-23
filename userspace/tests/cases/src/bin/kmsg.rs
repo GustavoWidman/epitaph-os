@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use cases::fail;
 use cases::identity::{become_user, become_user_with, cap, expect, isolated, must, GROUP, USER};
+use cases::pty;
 use cases::raw::{call, Sys, EINVAL, EPERM};
 use cases::supervise::{poll, ready, until, POLLIN};
 
@@ -66,15 +67,11 @@ fn main() {
 /// Waits until the console has sent what the runner wrote: a message that the
 /// kernel prints would cut into it.
 fn drain_console() {
-    const TCSBRK: u64 = 0x5409;
     let console = must(
         errno(OpenOptions::new().write(true).open("/dev/console")),
         "/dev/console",
     );
-    must(
-        call(Sys::ioctl, [console.as_raw_fd() as u64, TCSBRK, 1]),
-        "draining the console",
-    );
+    must(pty::drain(console.as_raw_fd()), "draining the console");
 }
 
 fn setting(path: &str) -> String {
