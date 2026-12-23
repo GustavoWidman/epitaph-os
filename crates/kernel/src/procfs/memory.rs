@@ -47,6 +47,17 @@ fn mapping_after<T>(mm: &Mm, at: VirtAddr, f: impl FnOnce(&AddressSpace, &Vma) -
     })
 }
 
+/// The offset of a mapping that has no file. One of a file that went with the
+/// last kernel keeps its own, as whoever looks for symbols counts with it.
+fn offset_without_file(vma: &Vma) -> u64 {
+    match (&vma.backing, &vma.name) {
+        (Backing::Object { object, first_page }, VmaName::Path(_)) if object.kept().is_some() => {
+            first_page * PAGE_SIZE as u64
+        }
+        _ => 0,
+    }
+}
+
 /// The offset, device, inode number and name that a mapping is listed with.
 fn describe(vma: &Vma, root: &vfs::Path) -> (u64, vfs::Dev, u64, Vec<u8>) {
     let file = match &vma.backing {
@@ -59,7 +70,7 @@ fn describe(vma: &Vma, root: &vfs::Path) -> (u64, vfs::Dev, u64, Vec<u8>) {
             let dev = vfs::Dev::decode(stat.dev);
             (first_page * PAGE_SIZE as u64, dev, stat.ino)
         }
-        None => (0, vfs::Dev::default(), 0),
+        None => (offset_without_file(vma), vfs::Dev::default(), 0),
     };
     let name = match (&vma.name, file) {
         (_, Some((file, _))) => path_name(file, root),
@@ -458,10 +469,14 @@ impl Sizes {
                     sizes.stack += pages;
                 } else if vma.protection.contains(Protection::EXEC) && !writable {
                     let of_program = match &vma.backing {
-                        Backing::Object { object, .. } => object
-                            .file()
-                            .zip(program)
-                            .is_some_and(|(file, program)| file.same(program)),
+                        Backing::Object { object, .. } => match (object.file(), program) {
+                            (Some(file), Some(program)) => file.same(program),
+                            // Both went with the last kernel.
+                            (None, None) => object
+                                .kept()
+                                .is_some_and(|kept| kept.is_file(&space.image().last_name)),
+                            _ => false,
+                        },
                         Backing::Anonymous => false,
                     };
                     match of_program {
