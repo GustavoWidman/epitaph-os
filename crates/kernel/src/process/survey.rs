@@ -258,6 +258,10 @@ fn look_at_mounts(namespaces: &Namespaces, top: &Path, lines: &mut Lines<'_>) {
             has_devices = true;
             return;
         }
+        // The empty one that every kernel has its root on.
+        if name == b"/" && path.filesystem_name() == "nullfs" {
+            return;
+        }
         others.push(name);
     });
     for name in others {

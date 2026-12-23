@@ -53,6 +53,9 @@ fn compare() -> Result<(), String> {
         }
     }
 
+    // The root is not one that the next kernel would have to mount.
+    check("/ is mounted", false)?;
+
     for file in fs::read_dir("/proc/1/fd").unwrap() {
         let file = file.unwrap();
         let Ok(target) = fs::read_link(file.path()) else {
