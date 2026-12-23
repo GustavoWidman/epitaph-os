@@ -614,6 +614,10 @@ fn unlinked_while_open() -> TestResult {
         fs.by_handle(&handle).is_ok(),
         "an unlinked open file has no handle",
     )?;
+    // Its pages and times still wait to be written then.
+    doomed
+        .write_at(WriteAt::Offset(0), &data)
+        .map_err(|_| "writing an unlinked file failed")?;
     drop(doomed);
     check(
         matches!(fs.by_handle(&handle), Err(Errno::ESTALE)),
