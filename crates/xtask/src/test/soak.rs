@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::boot;
 use super::build;
-use super::catalog::{Boot, Kernel, Suites};
+use super::catalog::{Boot, BootKind, Kernel, Suites};
 use super::report::{self, Entry, ExpectedFailures, Outcome};
 use super::{judge, matches, Options};
 use crate::commands::build::Flavor;
@@ -612,9 +612,11 @@ struct FailureArchive<'a> {
 }
 
 /// Saves everything needed to debug one failure into a dedicated directory
-/// under `build/<arch>/soak/`. Returns `(failure_dir, console_log_path)`.
-fn save_failure(archive: &FailureArchive<'_>) -> Result<(PathBuf, PathBuf), String> {
-    let soak_dir = build_dir(archive.boot.target).join("soak");
+/// under `soak_dir`. Returns `(failure_dir, console_log_path)`.
+fn save_failure(
+    soak_dir: &Path,
+    archive: &FailureArchive<'_>,
+) -> Result<(PathBuf, PathBuf), String> {
     let (stamp, iso) = format_utc(archive.now);
     let safe_name = sanitize_name(&archive.entry.raw.name);
     let dir_name = format!(
@@ -629,7 +631,9 @@ fn save_failure(archive: &FailureArchive<'_>) -> Result<(PathBuf, PathBuf), Stri
         .map_err(|err| format!("failed to write {}: {err}", console_path.display()))?;
 
     let mut copied_kernel = None;
-    if archive.boot.kernels().contains(&Kernel::Epitaph) {
+    // An installed machine starts the kernels on its disk.
+    let is_installed = matches!(archive.boot.kind, BootKind::Installed(_));
+    if archive.boot.kernels().contains(&Kernel::Epitaph) && !is_installed {
         let source = build::kernel_path(archive.boot.target, archive.boot.kind);
         if source.exists() {
             let dest = dir.join("kernel.elf");
@@ -952,7 +956,7 @@ pub(super) fn run(
                             signature: &signature,
                             now: SystemTime::now(),
                         };
-                        match save_failure(&archive) {
+                        match save_failure(&build_dir(boot.target).join("soak"), &archive) {
                             Ok((dir, console_log)) => {
                                 println!("  saved failure: {}", report::relative(&dir));
                                 saved_log = Some(console_log.clone());
@@ -1026,7 +1030,8 @@ pub(super) fn run(
 mod tests {
     use super::*;
     use crate::commands::DiskDevice;
-    use crate::test::catalog::{BootKind, Image, Variant};
+    use crate::test::catalog::{Image, Variant};
+    use crate::test::installed::Life;
     use crate::test::report::{Raw, Status};
 
     #[test]
@@ -1112,6 +1117,58 @@ mod tests {
         dedup_boots(&mut boots);
         assert_eq!(boots.len(), 1);
         assert_eq!(boots[0].cpus, 4);
+    }
+
+    #[test]
+    fn a_failed_installed_boot_keeps_its_log() {
+        let boot = Boot {
+            kernel: Kernel::Epitaph,
+            target: Target::X86_64,
+            accel: Accel::Kvm,
+            cpus: 4,
+            disk: DiskDevice::VirtioBlk,
+            kind: BootKind::Installed(Life::Failed),
+            scripts: vec![],
+            expected: vec![],
+            only: vec![],
+            without: vec![],
+            shared: vec![],
+            variant: Variant::default(),
+        };
+        let reason = "good: a check of the step failed".to_string();
+        let entry = Entry {
+            kernel: boot.kernel,
+            target: boot.target,
+            cpus: boot.cpus,
+            raw: Raw::fail(boot.name(), None, reason.clone()),
+            outcome: Outcome::Fail,
+            log: PathBuf::new(),
+            tail: None,
+        };
+        let soak_dir = std::env::temp_dir().join(format!("epitaph-soak-{}", std::process::id()));
+        let saved = save_failure(
+            &soak_dir,
+            &FailureArchive {
+                boot: &boot,
+                entry: &entry,
+                round: 1,
+                seq: 1,
+                flavor: Flavor::Debug,
+                git_commit: "unknown",
+                console_bytes: b"== good\n",
+                signature: &Signature {
+                    message: reason,
+                    frames: vec![],
+                },
+                now: UNIX_EPOCH,
+            },
+        );
+        let (dir, console) = saved.unwrap();
+        assert_eq!(fs::read(console).unwrap(), b"== good\n");
+        assert!(!dir.join("kernel.elf").exists());
+        let info = fs::read_to_string(dir.join("info.txt")).unwrap();
+        assert!(info.contains("reason: good: a check of the step failed\n"));
+        fs::remove_dir_all(soak_dir).unwrap();
     }
 
     #[test]

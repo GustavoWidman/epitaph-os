@@ -69,7 +69,7 @@ Each machine boots only the images it needs. The guest gets the names to run thr
 Every failure — a kernel panic, an exception, a failed test assertion, or a hang that exceeds a test or boot timeout — is archived in a directory of its own under `build/<arch>/soak/`:
 
 - `console.log`: the full console log, including the symbolized panic backtrace or hung-machine CPU and task report
-- `kernel.elf`: a copy of the Epitaph kernel binary that ran, so symbols stay intact across later rebuilds
+- `kernel.elf`: a copy of the Epitaph kernel binary that ran, so symbols stay intact across later rebuilds. A `nixos-installed` boot has none, as its kernels are on its disk
 - `info.txt`: the test, boot, round, kernel, architecture, build flavor, acceleration, CPU count, UTC timestamp, git revision, failure reason and panic signature
 
 `--check-heap` builds the kernel with its `check-heap` feature. The heap then fills each object of up to 3 KiB that is freed, and stops the machine when one is freed twice, when one is freed in the layout of a larger size and does not lie where that size has its objects, or when one was written to while it was free, which it sees as it hands the object out again. A mistake shows where it is made or soon after, and not as a fault in whoever has the memory next. Larger blocks are not checked. A fuzzer's kernel takes `--features kcov,check-heap`.
