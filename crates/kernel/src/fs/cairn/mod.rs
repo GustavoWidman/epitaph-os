@@ -1162,6 +1162,11 @@ impl CairnFs {
         self.shared.save_if(|| true)
     }
 
+    /// Writes all files back, without a flush of the disk.
+    pub(crate) fn write_back(&self) -> Result<(), Errno> {
+        self.shared.write_back_all()
+    }
+
     /// Bytes of its leaves that are in memory, and of those that could go.
     pub(crate) fn leaves(&self) -> (usize, usize) {
         self.shared.volume.leaves()

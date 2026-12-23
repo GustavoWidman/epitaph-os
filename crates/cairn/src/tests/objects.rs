@@ -768,6 +768,43 @@ fn large_overwrites_of_a_full_volume_stay_in_place() -> Result<()> {
     Ok(())
 }
 
+/// A small overwrite of what a large write put in new blocks begins with a
+/// checkpoint, and the volume says so before.
+#[test]
+fn overwrites_of_new_blocks_take_a_checkpoint() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    let id = fs.file(ROOT, b"x", &[1; 40 * BLOCK])?;
+    let needs = |fs: &mut Volume<Disk>, at: usize, count: usize| {
+        fs.look(|fs| fs.needs_checkpoint(id, at * BLOCK, count * BLOCK))
+    };
+    // Past the end, over all of the extent, and in it.
+    for (at, count, expected) in [(40, 1, false), (0, 40, false), (3, 1, true)] {
+        assert_eq!(needs(&mut fs, at, count)?, expected);
+    }
+    let before = fs.checkpoint_generation;
+    fs.write(id, 3 * BLOCK, &[2; BLOCK])?;
+    assert!(fs.checkpoint_generation > before);
+
+    fs.append(id, &[1; 40 * BLOCK])?;
+    assert!(needs(&mut fs, 43, 1)?);
+    fs.checkpoint()?;
+    assert!(!needs(&mut fs, 43, 1)?);
+    let before = fs.checkpoint_generation;
+    fs.write(id, 43 * BLOCK, &[2; BLOCK])?;
+    assert_eq!(fs.checkpoint_generation, before);
+    assert!(!needs(&mut fs, 43, 1)?);
+
+    // Data that is new in another file changes nothing for this one, and what
+    // a replay finds in the log counts too.
+    let other = fs.file(ROOT, b"y", &[1; 40 * BLOCK])?;
+    assert!(!needs(&mut fs, 43, 1)?);
+    fs.log()?;
+    let mut fs = recover(fs.disk)?;
+    assert!(!needs(&mut fs, 43, 1)?);
+    assert!(fs.look(|fs| fs.needs_checkpoint(other, 0, BLOCK))?);
+    Ok(())
+}
+
 /// A file with as many extents of one block each as fill some leaves.
 fn sparse(fs: &mut Volume<Disk>, name: &[u8]) -> Result<u64> {
     let id = fs.file(ROOT, name, b"")?;

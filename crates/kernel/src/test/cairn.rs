@@ -63,6 +63,7 @@ pub(super) const TESTS: &[Test] = &[
     ("changes_beside_a_checkpoint", changes_beside_a_checkpoint),
     ("changes_beside_a_superblock", changes_beside_a_superblock),
     ("room_from_a_checkpoint", room_from_a_checkpoint),
+    ("overwrite_of_new_blocks", overwrite_of_new_blocks),
     ("failed_write", failed_write),
     ("lost_growth", lost_growth),
     ("refused_cuts", refused_cuts),
@@ -1609,6 +1610,60 @@ fn room_from_a_checkpoint() -> TestResult {
     check(
         data.len() == PAGES * PAGE_SIZE && data.iter().all(|&byte| byte == 0x3f),
         "a file differs that waited for room",
+    )
+}
+
+/// What a large write put in new blocks takes a checkpoint before a small one
+/// goes to its place. Nobody else waits for that.
+fn overwrite_of_new_blocks() -> TestResult {
+    let (fs, disk) = mount(empty()?)?;
+    let root = fs.root();
+    let mut data = pattern(1, 40 * PAGE_SIZE);
+    let db = file(&root, b"db", &data)?;
+    fs.sync().map_err(|_| "sync failed")?;
+    let page = pattern(2, PAGE_SIZE);
+    data[3 * PAGE_SIZE..][..PAGE_SIZE].copy_from_slice(&page);
+    db.write_at(WriteAt::Offset(3 * PAGE), &page)
+        .map_err(|_| "a write failed")?;
+
+    disk.holds_flushes.store(true, Ordering::Relaxed);
+    let is_over = Arc::new(AtomicBool::new(false));
+    let is_named = Arc::new(AtomicBool::new(false));
+    let join = Join::new();
+    let (same, over) = (fs.clone(), is_over.clone());
+    join.spawn(move || {
+        same.write_back().map_err(|_| "a writeback failed")?;
+        over.store(true, Ordering::Release);
+        Ok(())
+    })?;
+    // One flush comes before the checkpoint, and does not have the volume.
+    let is_flushing = (0..2).all(|_| {
+        disk.release();
+        waits_for(|| !disk.held.lock().is_empty())
+    });
+    let (dir, named) = (root.clone(), is_named.clone());
+    join.spawn(move || {
+        dir.create(b"name", new_node(NodeKind::Regular))
+            .map_err(|_| "no name beside a checkpoint")?;
+        named.store(true, Ordering::Release);
+        Ok(())
+    })?;
+    let is_named = waits_for(|| is_named.load(Ordering::Acquire));
+    let is_early = is_over.load(Ordering::Acquire);
+    disk.holds_flushes.store(false, Ordering::Relaxed);
+    let is_over = waits_for(|| {
+        disk.release();
+        is_over.load(Ordering::Acquire)
+    });
+    join.wait(2)?;
+    check(is_flushing, "no checkpoint was taken")?;
+    check(is_named, "a name waited for the overwrite of a file")?;
+    check(!is_early && is_over, "an overwrite did not wait")?;
+    fs.sync().map_err(|_| "sync failed at last")?;
+    let mut volume = open(disk.durable.lock().clone())?;
+    check(
+        contents(&mut volume, &[b"db"])? == data,
+        "a file differs that was written over",
     )
 }
 

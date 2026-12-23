@@ -335,11 +335,20 @@ impl Node {
                 // A large file alone may fill the log.
                 self.shared.after_data();
                 // The leaves that the volume needs for it come before the
-                // lock. If one does not, the volume says so.
-                let _ = self.shared.volume.look(|volume| {
-                    volume.place(self.id, run.start as usize)?;
-                    volume.place(self.id, run.end as usize - 1).map(drop)
-                });
+                // lock, and so does the checkpoint. If one does not, the
+                // volume says so or takes it.
+                let needs_checkpoint = || {
+                    let offset = (run.start * PAGE) as usize;
+                    let looked = self.shared.volume.look(|volume| {
+                        volume.place(self.id, run.start as usize)?;
+                        volume.place(self.id, run.end as usize - 1)?;
+                        volume.needs_checkpoint(self.id, offset, buffer.len())
+                    });
+                    looked.unwrap_or(false)
+                };
+                if sched::may_wait() {
+                    let _ = self.shared.save_if(needs_checkpoint);
+                }
                 let mut volume = self.shared.volume.write_anyway();
                 if self.is_gone() {
                     return Ok(());
