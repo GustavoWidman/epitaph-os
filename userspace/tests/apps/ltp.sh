@@ -164,4 +164,8 @@ mremap07
 sendto03 setsockopt02 setsockopt09
 # LTP reads a limit from the kernel configuration.
 shmget02
+# LTP expects EPERM for user.* on a socket below version 7.1, the kernel allows
+# it as Linux does since then. Only the subtest "set attr to sock" fails, but
+# the list is per test: the six other subtests of this one do not run either.
+setxattr02
 SKIP
