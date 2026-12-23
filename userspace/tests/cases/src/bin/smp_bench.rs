@@ -43,6 +43,11 @@ fn main() {
         "/s",
     );
     report(
+        &format!("thread_start_join_{threads}threads"),
+        per_second(threads, starts),
+        "/s",
+    );
+    report(
         "pipe_roundtrip_same_cpu",
         pipe_round_trip(cpus[0], cpus[0]),
         "us",
@@ -97,6 +102,16 @@ fn forks(stop: &AtomicBool, _: &Mutex<u64>) -> u64 {
             pid => pid,
         };
         sys::wait(pid);
+        count += 1;
+    }
+    count
+}
+
+fn starts(stop: &AtomicBool, _: &Mutex<u64>) -> u64 {
+    let mut count = 0;
+    while !stop.load(Ordering::Relaxed) {
+        let started = thread::spawn(|| ());
+        started.join().unwrap_or_else(|_| fail("a thread panicked"));
         count += 1;
     }
     count

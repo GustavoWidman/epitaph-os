@@ -208,14 +208,8 @@ pub(super) fn entries(pid: Pid, scope: Scope) -> impl Iterator<Item = (Vec<u8>, 
     names(pid, scope).map(|(name, node)| (name.as_bytes().to_vec(), node))
 }
 
-/// The process `pid`, or the one that has a thread `pid`.
-pub(super) fn find(pid: Pid) -> Option<Arc<Process>> {
-    let of_thread = || Some(process::find_thread(pid)?.user()?.process().clone());
-    process::find(pid).or_else(of_thread)
-}
-
 fn process(pid: Pid) -> Result<Arc<Process>> {
-    find(pid).ok_or(Errno::ENOENT)
+    process::find_any(pid).ok_or(Errno::ENOENT)
 }
 
 /// The ids of the threads of `process`: those that live, and its own, which

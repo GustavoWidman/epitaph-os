@@ -178,17 +178,13 @@ impl Target {
     /// The task of the thread the target is, or starts with, while it runs.
     pub fn task(&self) -> Option<Arc<Task>> {
         let process = self.process().ok()?;
-        process.with_threads(|threads| {
-            threads
-                .iter()
-                .find(|task| {
-                    task.user().is_some_and(|thread| match self {
-                        Target::Process(process) => thread.tid() == process.pid(),
-                        Target::Thread(_, end) => thread.ends_with(end),
-                    })
-                })
-                .cloned()
-        })
+        match self {
+            Target::Process(_) => process.thread(process.pid()),
+            // Its id may be another's by now.
+            Target::Thread(_, end) => process
+                .thread(end.tid)
+                .filter(|task| task.user().is_some_and(|thread| thread.ends_with(end))),
+        }
     }
 }
 

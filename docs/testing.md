@@ -784,7 +784,7 @@ The `fuse` cases mount a filesystem that a thread or a process of the test serve
 
 `user::gap_bench` prints for how long others wait while a thread frees, protects or forks 1 and 16 GiB: another process on its CPU (`same_cpu_gap`) and another thread that uses other memory (`same_memory_gap`), and how long the call takes. A filter has to name it.
 
-`user::poll_bench` prints what a `poll` of 1, 10 and 1000 event counters costs that finds none ready (`_idle`) and one that finds the last (`_ready`), and what a call costs that names a thread by its number, next to 50 processes of ten threads each: the caller's own, another of its process, and the first and another one of one of those.
+`user::poll_bench` prints what a `poll` of 1, 10 and 1000 event counters costs that finds none ready (`_idle`) and one that finds the last (`_ready`), and what a call costs that names a thread by its number, next to 50 processes of ten threads each: the caller's own, another of its process, and the first and another one of one of those: `sched_getscheduler` and, with `_kill`, `kill` with signal 0.
 
 `user::connections_bench` prints what a connection costs beside 100, 10,000, 60,000 and 500,000 others that wait in `TIME_WAIT`, and beside up to 60,000 open ones: the time to make and end one, the time of a byte there and back over a link, from one CPU and from all at once, and the memory of one of the others. It makes no more others after 8 seconds or with less than 256 MiB free, so a small or slow machine stops earlier. It runs only when a filter names it, on an emulated machine with `EPITAPH_TIMEOUT_SCALE` raised.
 

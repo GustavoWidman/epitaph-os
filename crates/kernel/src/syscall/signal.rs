@@ -214,9 +214,7 @@ pub(super) fn sent_by_caller(signal: Signal, code: i32) -> Siginfo {
 /// A positive id in a process-directed send may name any of its threads.
 fn recipient(number: Pid) -> Result<Arc<Process>> {
     let id = process::named(number).ok_or(Errno::ESRCH)?;
-    process::find(id)
-        .or_else(|| process::find_thread_end(id).map(|(process, _)| process))
-        .ok_or(Errno::ESRCH)
+    process::find_any(id).ok_or(Errno::ESRCH)
 }
 
 pub fn kill(pid: Pid, number: u32) -> Result {

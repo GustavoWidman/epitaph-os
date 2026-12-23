@@ -61,9 +61,7 @@ pub fn process_vm(
         return Ok(0);
     }
     let pid = process::named(pid).ok_or(Errno::ESRCH)?;
-    let process = process::find(pid)
-        .or_else(|| process::find_thread_end(pid).map(|(process, _)| process))
-        .ok_or(Errno::ESRCH)?;
+    let process = process::find_any(pid).ok_or(Errno::ESRCH)?;
     let mm = memory_to_change(&process)?;
     let (mut local, mut remote) = (Cursor::new(&local), Cursor::new(&remote));
     let mut buf = vec![0u8; CHUNK];

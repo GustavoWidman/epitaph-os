@@ -149,7 +149,6 @@ fn hand_on(chain: &mut Chain, id: Pid) -> Gone {
 }
 
 /// The living thread with `id`.
-#[cfg(feature = "ktest")]
 pub(crate) fn find(id: Pid) -> Option<Arc<Task>> {
     let chain = bucket(id).lock();
     seek(&chain, id).map(|(_, held)| held.task)

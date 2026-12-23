@@ -145,11 +145,7 @@ pub fn find_here(number: Pid) -> Option<Arc<Process>> {
 
 /// The thread of the caller's process that it knows as `number`.
 pub fn sibling(number: Pid) -> Option<Arc<Task>> {
-    let tid = named(number)?;
-    current().process().with_threads(|threads| {
-        let named = |task: &&Arc<Task>| task.user().is_some_and(|it| it.tid() == tid);
-        threads.iter().find(named).cloned()
-    })
+    current().process().thread(named(number)?)
 }
 
 /// The id of what the caller knows as `number`.
@@ -179,23 +175,21 @@ pub(crate) fn next_after(pid: Pid) -> Result<Option<Arc<Process>>, Held> {
 #[derive(Debug)]
 pub(crate) struct Held;
 
-/// The thread `tid`, with its process and its end.
+/// The process `id`, or the one that has a living thread `id`.
+pub fn find_any(id: Pid) -> Option<Arc<Process>> {
+    find(id).or_else(|| Some(find_thread(id)?.user()?.process().clone()))
+}
+
+/// The living thread `tid`, with its process and its end.
 pub fn find_thread_end(tid: Pid) -> Option<(Arc<Process>, Arc<ThreadEnd>)> {
-    let mut found = None;
-    for_each(|process| {
-        if found.is_some() {
-            return;
-        }
-        let end = process.with_threads(|threads| {
-            threads
-                .iter()
-                .filter_map(|task| task.user())
-                .find(|thread| thread.tid() == tid)
-                .map(Thread::end)
-        });
-        found = end.map(|end| (process.clone(), end));
+    let task = find_thread(tid)?;
+    let process = task.user()?.process();
+    // It may have ended since, or have another id.
+    let end = process.with_threads(|_| {
+        let same = |_: &&Thread| table::is(tid, &task);
+        task.user().filter(same).map(Thread::end)
     });
-    found
+    Some((process.clone(), end?))
 }
 
 /// What the number `serial` is of: a process, or one thread of it.
@@ -220,18 +214,11 @@ pub fn find_serial(serial: u64) -> Option<(Arc<Process>, Option<Arc<ThreadEnd>>)
     found.filter(|_| serial != 0)
 }
 
-/// The living thread `tid`. Most calls that name one mean a thread of the
-/// caller's process or the first one of another, which take no walk through
-/// every process.
+/// The living thread `tid`. While a thread that runs a new program waits for
+/// the others of its process to end, the id of the process names it as soon as
+/// the first one is gone, though it keeps its own until all are.
 pub fn find_thread(tid: Pid) -> Option<Arc<Task>> {
-    let own = || sched::current().user()?.process().thread(tid);
-    let first = || find(tid)?.thread(tid);
-    let any = || {
-        let processes = PROCESSES.lock();
-        let mut living = processes.values().filter_map(Weak::upgrade);
-        living.find_map(|process| process.thread(tid))
-    };
-    own().or_else(first).or_else(any)
+    table::find(tid)
 }
 
 /// The thread that stands for the parent of `process`: the one that forked
@@ -1107,10 +1094,8 @@ impl Process {
 
     /// The living thread `tid` of the process.
     pub fn thread(&self, tid: Pid) -> Option<Arc<Task>> {
-        self.with_threads(|threads| {
-            let is = |task: &&Arc<Task>| task.user().is_some_and(|thread| thread.tid() == tid);
-            threads.iter().find(is).cloned()
-        })
+        let is_own = |thread: &Thread| core::ptr::eq(&**thread.process(), self);
+        find_thread(tid).filter(|task| task.user().is_some_and(is_own))
     }
 
     /// [`Process::with_threads`] for a report on a kernel that may hang.
