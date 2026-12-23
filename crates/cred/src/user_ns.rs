@@ -212,6 +212,17 @@ impl UserNs {
         self.quotas().set_limit(kind, limit);
     }
 
+    /// Who answers for user `uid` of this namespace in the initial one: the
+    /// same user there, or the owner of the outermost of the others.
+    pub fn answers_for(&self, uid: u32) -> u32 {
+        let (mut at, mut of) = (self, uid);
+        while let Some(nested) = &at.0 {
+            of = nested.owner;
+            at = &nested.parent;
+        }
+        of
+    }
+
     /// Counts a namespace of `kind` that user `uid` makes here, for that
     /// user and for the owner of each user namespace up to the initial one.
     /// `ENOSPC` when one of them has too many.

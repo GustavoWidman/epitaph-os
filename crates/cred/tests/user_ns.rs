@@ -332,3 +332,12 @@ fn namespaces_count_for_everyone_above() {
     drop(last);
     assert!(host.count(NsKind::Uts, 1000).is_ok());
 }
+
+#[test]
+fn the_owner_of_the_outermost_namespace_answers_for_its_users() {
+    assert_eq!(UserNs::INITIAL.answers_for(ALICE), ALICE);
+    let cred = inside();
+    assert_eq!(cred.user_ns.answers_for(1005), ALICE);
+    let within = cred.enter_new_user_ns(2).unwrap();
+    assert_eq!(within.user_ns.answers_for(1005), ALICE);
+}
