@@ -967,6 +967,8 @@ nix develop -c cargo xtask test nixos::home_manager nixos-systemd::home_manager 
 
 `nixos::freeze` runs `systemctl freeze` and `thaw` on a service with a watchdog and on its slice, under Epitaph's manager and under systemd. What is frozen must not run and must outlive its watchdog's time, a stop, restart or start that would touch it must fail, and under Epitaph's manager a unit that is killed while frozen must start again afterwards. systemd leaves such a unit frozen and refuses the start. `console::frozen_shutdown`, which runs when a filter names `nixos-login`, powers a machine off with a frozen service and waits for what its handler of `SIGTERM` writes.
 
+`nixos::exec_commands` runs units whose commands have each prefix, words with quotes and backslashes and each way to end, and compares what `systemctl show` and the bus say of every `Exec` property with what systemd says under `nixos-systemd`.
+
 `nixos::kill_value` sends a signal with a value to a service under both managers and reads with `strace` what arrived.
 
 `nixos::log_level` reads and sets the level with `systemctl log-level` under both managers and counts what the manager writes about a service at each.
