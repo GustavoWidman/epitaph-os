@@ -66,6 +66,10 @@ pub struct Config {
     /// Retransmissions of a SYN before connecting fails, Linux's
     /// `tcp_syn_retries`.
     pub syn_retries: u32,
+    /// How often a connection that no program has any more tries again without
+    /// an answer, Linux's `tcp_orphan_retries`: 0 for 8 times, or fewer once
+    /// the longest time passes between two.
+    pub orphan_retries: u32,
     /// How long data may wait for an acknowledgment or an open window
     /// before the connection fails, zero for no user limit.
     pub user_timeout: Duration,
@@ -102,6 +106,7 @@ impl Default for Config {
             keep_interval: Duration::from_secs(75),
             keep_count: 9,
             syn_retries: 6,
+            orphan_retries: 0,
             user_timeout: Duration::ZERO,
             linger2: Some(Duration::from_secs(60)),
             quick_ack: true,

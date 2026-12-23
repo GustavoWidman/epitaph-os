@@ -160,6 +160,8 @@ impl Options {
             keep_interval: self.keep_interval,
             keep_count: self.keep_count,
             syn_retries: self.syn_count,
+            // Each run of the timer looks at the setting.
+            orphan_retries: 0,
             user_timeout: Duration::from_millis(self.user_timeout.into()),
             quick_ack: self.quickack,
             low_water: self.common.low_water,
@@ -2939,6 +2941,8 @@ impl Expiry for TcpSocket {
             let Phase::Connected(connection) = &mut state.phase else {
                 return;
             };
+            let retries = &self.net.inet.settings.tcp_orphan_retries;
+            connection.config.orphan_retries = retries.load(Ordering::Relaxed) as u32;
             let events = connection.on_timer(now(), &mut self.through(&mut out, sender));
             let waited = state.defer_until.is_some_and(|until| now() >= until);
             if waited && state.is_refused() && !events.has(Events::CLOSED) {
