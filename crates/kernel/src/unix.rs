@@ -29,6 +29,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
+    borrow::Borrow,
     cell::Cell,
     fmt::Write,
     ptr,
@@ -186,20 +187,21 @@ impl Address<&[u8]> {
     }
 }
 
-/// Where a bound socket is found.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Key {
-    /// The socket inode's address, which the bound socket keeps alive.
-    Inode(usize),
-    /// An abstract name, in the network namespace of this number. Sockets of
-    /// each kind have names of their own.
-    Abstract(u64, Kind, Vec<u8>),
+/// The sockets bound to something, by that.
+type Bound<K> = IrqSpinLock<BTreeMap<K, Weak<Socket>>>;
+
+/// Those bound to a path, by the address of the socket inode, which the bound
+/// socket keeps alive.
+static INODES: Bound<usize> = IrqSpinLock::new(BTreeMap::new());
+
+/// The sockets of a network namespace.
+#[derive(Default)]
+pub struct Sockets {
+    /// All of them by their inode numbers.
+    all: Bound<u64>,
+    /// Those with an abstract name, of which each [`Kind`] has its own.
+    names: [Bound<Arc<[u8]>>; 3],
 }
-
-/// Every socket of a network namespace by its inode number.
-pub type Sockets = IrqSpinLock<BTreeMap<u64, Weak<Socket>>>;
-
-static NAMES: IrqSpinLock<BTreeMap<Key, Weak<Socket>>> = IrqSpinLock::new(BTreeMap::new());
 
 /// How many names there are for sockets bound without one: five hex digits,
 /// as Linux picks.
@@ -220,8 +222,8 @@ pub(crate) fn unused_name(count: u64, claim: impl Fn(&[u8]) -> bool) -> Result<V
     Err(Errno::ENOSPC)
 }
 
-fn inode_key(path: &Path) -> Key {
-    Key::Inode(Arc::as_ptr(path.inode()) as *const () as usize)
+fn inode_key(path: &Path) -> usize {
+    Arc::as_ptr(path.inode()) as *const () as usize
 }
 
 /// What a datagram adds to the bytes its sender has outstanding, at however
@@ -812,7 +814,7 @@ impl Socket {
                 Kind::Datagram | Kind::SeqPacket => c"UNIX",
             }),
         });
-        let mut all = socket.net.unix.lock();
+        let mut all = socket.net.unix.all.lock();
         all.insert(socket.inode.ino, Arc::downgrade(&socket));
         drop(all);
         socket
@@ -840,17 +842,25 @@ impl Socket {
         (a, b)
     }
 
-    /// The key of the abstract name `name`.
-    fn abstract_key(&self, name: &[u8]) -> Key {
-        Key::Abstract(self.net.origin.inode, self.kind, name.to_vec())
+    /// The abstract names that sockets of its kind have in its namespace.
+    fn names(&self) -> &Bound<Arc<[u8]>> {
+        &self.net.unix.names[self.kind as usize]
     }
 
-    /// What it is found by at `address`, whose socket inode is `bound`.
-    fn key(&self, address: &Address, bound: Option<&Path>) -> Option<Key> {
-        match (address, bound) {
-            (_, Some(path)) => Some(inode_key(path)),
-            (Address::Abstract(name), None) => Some(self.abstract_key(name)),
-            _ => None,
+    /// Takes it from where it is found, by the socket inode `bound` or by its
+    /// abstract name.
+    fn forget(&self, bound: Option<&Path>) {
+        fn remove<K: Ord + Borrow<Q>, Q: Ord + ?Sized>(from: &Bound<K>, key: &Q, socket: &Socket) {
+            let mut bound = from.lock();
+            let is_its = |found: &Weak<Socket>| ptr::eq(found.as_ptr(), socket);
+            if bound.get(key).is_some_and(is_its) {
+                bound.remove(key);
+            }
+        }
+        match (bound, self.address.get()) {
+            (Some(path), _) => remove(&INODES, &inode_key(path), self),
+            (None, Some(Address::Abstract(name))) => remove(self.names(), &**name, self),
+            _ => {}
         }
     }
 
@@ -876,18 +886,24 @@ impl Socket {
         self.me.upgrade().expect("a socket is alive while in use")
     }
 
-    /// Binds it to `address`, whose socket inode is `bound`, so that `key`
-    /// stands for it. `EADDRINUSE` if that stands for another, and `EINVAL` if
-    /// it has an address, which another thread may have given it.
+    /// Binds it to `address`, whose socket inode is `bound`, so that `key` of
+    /// `names` stands for it. `EADDRINUSE` if that stands for another, and
+    /// `EINVAL` if it has an address, which another thread may have given it.
     ///
     /// It has the address before the lock of the names goes, so that who finds
     /// it by `key` sees that: it says who may reach the socket.
-    fn claim(&self, key: Key, address: Address, bound: Option<Path>) -> Result<(), Errno> {
+    fn claim<K: Ord>(
+        &self,
+        names: &Bound<K>,
+        key: K,
+        address: Address,
+        bound: Option<Path>,
+    ) -> Result<(), Errno> {
         let mut state = self.state.lock();
         if self.is_named() {
             return Err(Errno::EINVAL);
         }
-        let mut names = NAMES.lock();
+        let mut names = names.lock();
         match names.entry(key) {
             Entry::Occupied(taken) if taken.get().strong_count() > 0 => {
                 return Err(Errno::EADDRINUSE);
@@ -929,8 +945,9 @@ impl Socket {
             Address::Unnamed => {
                 let bound = Cell::new(Ok(()));
                 unused_name(UNUSED_NAMES, |name| {
-                    let address = Address::Abstract(name.into());
-                    bound.set(self.claim(self.abstract_key(name), address, None));
+                    let name: Arc<[u8]> = name.into();
+                    let address = Address::Abstract(name.clone());
+                    bound.set(self.claim(self.names(), name, address, None));
                     bound.get() != Err(Errno::EADDRINUSE)
                 })?;
                 bound.get()
@@ -940,10 +957,10 @@ impl Socket {
                     Errno::EEXIST => Errno::EADDRINUSE,
                     other => other,
                 })?;
-                self.claim(inode_key(&node), Address::Path(path), Some(node))
+                self.claim(&INODES, inode_key(&node), Address::Path(path), Some(node))
             }
             Address::Abstract(name) => {
-                self.claim(self.abstract_key(&name), Address::Abstract(name), None)
+                self.claim(self.names(), name.clone(), Address::Abstract(name), None)
             }
         }
     }
@@ -1677,28 +1694,19 @@ impl Socket {
     /// connection end, and pending connections are reset. `reset` resets
     /// the peer's connection too, as for a connection never accepted.
     fn close(&self, reset: bool) {
-        let (role, mut queue, bound_key) = {
+        let (role, mut queue, bound) = {
             let mut state = self.state.lock();
             state.closed = true;
             state.read_shut = true;
             state.write_shut = true;
-            let key = self.key(&self.address(), state.bound.as_ref());
             state.queued = 0;
             (
                 core::mem::replace(&mut state.role, Role::Unconnected),
                 core::mem::take(&mut state.queue),
-                key,
+                state.bound.clone(),
             )
         };
-        if let Some(key) = bound_key {
-            let mut names = NAMES.lock();
-            if names
-                .get(&key)
-                .is_some_and(|socket| ptr::eq(socket.as_ptr(), self))
-            {
-                names.remove(&key);
-            }
-        }
+        self.forget(bound.as_ref());
         // Unread data resets the connection, as on Linux.
         let reset = reset || !queue.is_empty();
         let rights = queue
@@ -1749,31 +1757,30 @@ pub fn find(
     address: Address<&[u8]>,
     lookup: impl FnOnce(&[u8]) -> Result<Path, Errno>,
 ) -> Result<Arc<Socket>, Errno> {
-    let (key, path) = match address {
-        Address::Unnamed => return Err(Errno::EINVAL),
+    match address {
+        Address::Unnamed => Err(Errno::EINVAL),
         Address::Path(path) => {
             let node = lookup(path)?;
             if node.file_type() != vfs::FileType::Socket {
                 return Err(Errno::ECONNREFUSED);
             }
-            (inode_key(&node), Some(node))
+            let found = bound_to(from.kind, &node)?;
+            process::with_cred(|cred| node.resolve_unix(cred, found.domain.as_ref()))?;
+            Ok(found)
         }
-        Address::Abstract(name) => (from.abstract_key(name), None),
-    };
-    let found = named(from, &key)?;
-    if let Some(path) = path {
-        process::with_cred(|cred| path.resolve_unix(cred, found.domain.as_ref()))?;
+        Address::Abstract(name) => {
+            let found = from.names().lock().get(name).and_then(Weak::upgrade);
+            found.ok_or(Errno::ECONNREFUSED)
+        }
     }
-    Ok(found)
 }
 
-/// The socket whose name has `key`, of the kind that `from` is.
-fn named(from: &Socket, key: &Key) -> Result<Arc<Socket>, Errno> {
-    let found = NAMES.lock().get(key).and_then(Weak::upgrade);
-    let found = found
-        .filter(|socket| !socket.state.lock().closed)
-        .ok_or(Errno::ECONNREFUSED)?;
-    match found.kind == from.kind {
+/// The socket bound to `path`, which is to be of `kind`. It may be closed by
+/// the time that somebody sends or connects to it, which looks for that.
+fn bound_to(kind: Kind, path: &Path) -> Result<Arc<Socket>, Errno> {
+    let found = INODES.lock().get(&inode_key(path)).and_then(Weak::upgrade);
+    let found = found.ok_or(Errno::ECONNREFUSED)?;
+    match found.kind == kind {
         true => Ok(found),
         false => Err(Errno::EPROTOTYPE),
     }
@@ -1786,7 +1793,7 @@ pub fn reach(path: &Path) -> Result<Arc<Socket>, Errno> {
         return Err(Errno::ECONNREFUSED);
     }
     let socket = Socket::new(Kind::Stream, NetNs::INITIAL);
-    let server = named(&socket, &inode_key(path))?;
+    let server = bound_to(Kind::Stream, path)?;
     socket.connect(server, true)?;
     Ok(socket)
 }
@@ -1829,7 +1836,7 @@ impl Shown {
 /// The sockets of `net` with their inode numbers, from `first` on, at most
 /// [`MOST`].
 fn sockets_from(net: &Net, first: u64) -> Vec<(u64, Option<Arc<Socket>>)> {
-    let all = net.unix.lock();
+    let all = net.unix.all.lock();
     let some = all.range(first..).take(MOST);
     some.map(|(&ino, socket)| (ino, socket.upgrade())).collect()
 }
@@ -1973,7 +1980,7 @@ fn write_line(out: &mut Lines, shown: &Shown) {
 
 impl Drop for Socket {
     fn drop(&mut self) {
-        self.net.unix.lock().remove(&self.inode.ino);
+        self.net.unix.all.lock().remove(&self.inode.ino);
     }
 }
 
