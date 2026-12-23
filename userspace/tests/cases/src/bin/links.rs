@@ -13,11 +13,18 @@ use cases::namespaces::must;
 use cases::net::{AF_INET, IFF_RUNNING, IFF_UP};
 use cases::netlink::*;
 use cases::networks::*;
+use cases::packet::{bound, receive as receive_frame};
 
 const IFLA_TXQLEN: u16 = 13;
 const IFLA_IFALIAS: u16 = 20;
 const IFLA_GROUP: u16 = 27;
 const RTM_DELLINK: u16 = 17;
+
+const NDA_DST: u16 = 1;
+const NDA_LLADDR: u16 = 2;
+const NUD_PERMANENT: u16 = 0x80;
+const SOCK_RAW: i32 = 3;
+const ETH_P_ARP: u16 = 0x0806;
 
 const VLAN_ID: u16 = 1;
 const VLAN_FLAGS: u16 = 2;
@@ -384,8 +391,91 @@ fn stations() {
     expect(one.flags("joint") & IFF_RUNNING, 0, "the bridge");
 }
 
+/// The neighbors in 10.0.0.0/8 that `machine` knows on interface `index`.
+fn neighbors(machine: &Machine, index: i32) -> Vec<Vec<u8>> {
+    let mut body = [0; 12];
+    body[0] = AF_INET as u8;
+    let request = Request::new(RTM_GETNEIGH, NLM_F_DUMP, 3, &body);
+    let all = dump(&machine.netlink, request, RTM_NEWNEIGH, 3);
+    all.iter()
+        .filter(|entry| entry.body[4..8] == index.to_ne_bytes())
+        .filter_map(|entry| entry.attr(12, NDA_DST))
+        .filter(|address| address[0] == 10)
+        .collect()
+}
+
+/// An interface that gets another address forgets its neighbors, even those
+/// an administrator set, takes the VLANs along that have its address, and
+/// tells its neighbors if `arp_notify` says so.
+fn addresses() {
+    let [one, two] = &wired();
+    let (wire, far) = (one.index("wire"), two.index("wire"));
+    one.address("wire", "10.0.0.1/24");
+    two.address("wire", "10.0.0.2/24");
+    let id = 10u16.to_ne_bytes();
+    let lower = (IFLA_LINK, &wire.to_ne_bytes()[..]);
+    expect(
+        one.add("vlan", "ten", &[(VLAN_ID, &id)], &[lower]),
+        0,
+        "a VLAN",
+    );
+    one.raise("ten");
+    let mut body = [0; 12];
+    body[0] = AF_INET as u8;
+    body[4..8].copy_from_slice(&wire.to_ne_bytes());
+    body[8..10].copy_from_slice(&NUD_PERMANENT.to_ne_bytes());
+    let entry = [
+        (NDA_DST, &[10, 0, 0, 9][..]),
+        (NDA_LLADDR, &[2, 0, 0, 0, 0, 9]),
+    ];
+    expect(
+        one.ask(RTM_NEWNEIGH, NLM_F_CREATE, &body, &entry),
+        0,
+        "a neighbor",
+    );
+    expect(one.reaches(two, "10.0.0.2", SOON), true, "the other end");
+    expect(neighbors(one, wire).len(), 2, "two neighbors");
+
+    let heard = two.on(|| bound(SOCK_RAW, ETH_P_ARP, far));
+    let announced = |mac: &[u8], wait| {
+        let is_it = |frame: &[u8]| frame[22..32] == [mac, &[10, 0, 0, 1]].concat();
+        receive_frame(&heard, wait, is_it).is_some()
+    };
+    let change = |mac: &[u8; 6]| {
+        expect(one.change("wire", &[(IFLA_ADDRESS, mac)]), 0, "an address");
+        expect(
+            one.link("wire").attr(16, IFLA_ADDRESS),
+            Some(mac.to_vec()),
+            "it",
+        );
+        let followed = || one.link("ten").attr(16, IFLA_ADDRESS).as_deref() == Some(&mac[..]);
+        eventually("the address of the VLAN", followed);
+    };
+    let [quiet, told] = [[2, 0, 0, 0, 1, 1], [2, 0, 0, 0, 1, 2]];
+    change(&quiet);
+    expect(
+        neighbors(one, wire),
+        Vec::<Vec<u8>>::new(),
+        "what it still knows",
+    );
+    expect(
+        announced(&quiet, 200),
+        false,
+        "an announcement nobody asked for",
+    );
+    one.set("ipv4/conf/wire/arp_notify", 1);
+    change(&told);
+    expect(announced(&told, 3000), true, "the announcement");
+    expect(
+        one.reaches(two, "10.0.0.2", SOON),
+        true,
+        "the other end after that",
+    );
+}
+
 fn main() {
     dummies();
+    addresses();
     vlans();
     stations();
 }

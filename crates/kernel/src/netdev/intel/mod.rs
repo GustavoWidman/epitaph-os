@@ -25,6 +25,7 @@ use crate::{
     sync::{IrqSpinLock, Mutex},
     time,
 };
+use abi::Errno;
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
@@ -82,7 +83,10 @@ struct Net {
     function: Function,
     model: &'static Model,
     io: Bar,
-    mac: Mac,
+    /// The address the card was made with.
+    permanent: Mac,
+    /// The one it receives frames to, which a reset has it told again.
+    mac: IrqSpinLock<Mac>,
     irq: Interrupts,
     pairs: Vec<Pair>,
     port: Once<Arc<Port>>,
@@ -156,7 +160,8 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<()> {
         function,
         model,
         io,
-        mac,
+        permanent: mac,
+        mac: IrqSpinLock::new(mac),
         irq,
         pairs,
         port: Once::new(),
@@ -220,8 +225,9 @@ impl Net {
             random::fill(&mut bytes);
             *word = u32::from_ne_bytes(bytes);
         }
+        let mac = *self.mac.lock();
         self.model
-            .configure(&self.io, self.mac.0, self.pairs.len(), &key);
+            .configure(&self.io, mac.0, self.pairs.len(), &key);
         for (index, pair) in self.pairs.iter().enumerate() {
             let rx = pair.rx.lock().reset();
             let tx = {
@@ -241,6 +247,8 @@ impl Net {
         }
         {
             let _rx = self.pairs[0].rx.lock();
+            // It may have changed since the card was configured.
+            self.model.set_address(&self.io, self.mac.lock().0);
             self.model
                 .start(&self.io, self.promiscuous.load(Ordering::Relaxed));
             self.running.store(true, Ordering::Release);
@@ -510,6 +518,21 @@ impl Device for Net {
                 if promiscuous { UNICAST_PROMISC } else { 0 },
             );
         }
+    }
+
+    fn permanent_mac(&self) -> Option<Mac> {
+        Some(self.permanent)
+    }
+
+    fn set_mac(&self, mac: Mac) -> core::result::Result<(), Errno> {
+        // A reset must not see its registers touched, and ends with the
+        // address that is kept here.
+        let _rx = self.pairs[0].rx.lock();
+        *self.mac.lock() = mac;
+        if self.running.load(Ordering::Acquire) {
+            self.model.set_address(&self.io, mac.0);
+        }
+        Ok(())
     }
 
     fn speed_duplex(&self) -> Option<(u32, bool)> {

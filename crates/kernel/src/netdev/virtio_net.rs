@@ -42,6 +42,7 @@ use core::{
     time::Duration,
 };
 
+use abi::Errno;
 use net::wire::ethernet::{self, Mac};
 use spin::Once;
 use virtio::Segment;
@@ -85,11 +86,12 @@ const F_STATUS: u64 = 1 << 16;
 const F_CTRL_VQ: u64 = 1 << 17;
 const F_CTRL_RX: u64 = 1 << 18;
 const F_MQ: u64 = 1 << 22;
+const F_CTRL_MAC_ADDR: u64 = 1 << 23;
 /// Frames past the MTU, which it takes a lot of small buffers to receive.
 const LARGE_RECEIVE: u64 = F_GUEST_TSO4 | F_GUEST_TSO6 | F_GUEST_ECN;
 
 /// The features the boot line names, in bit order.
-const FEATURE_NAMES: [(u64, &str); 17] = [
+const FEATURE_NAMES: [(u64, &str); 18] = [
     (F_CSUM, "csum"),
     (F_GUEST_CSUM, "guest_csum"),
     (F_MTU, "mtu"),
@@ -104,6 +106,7 @@ const FEATURE_NAMES: [(u64, &str); 17] = [
     (F_CTRL_VQ, "ctrl_vq"),
     (F_CTRL_RX, "ctrl_rx"),
     (F_MQ, "mq"),
+    (F_CTRL_MAC_ADDR, "ctrl_mac_addr"),
     (virtio_pci::F_INDIRECT_DESC, "indirect_desc"),
     (virtio_pci::F_EVENT_IDX, "event_idx"),
     (virtio_pci::F_VERSION_1, "version_1"),
@@ -124,6 +127,7 @@ const CTRL_RX_PROMISC: u8 = 0;
 const CTRL_RX_ALLMULTI: u8 = 1;
 const CTRL_MAC: u8 = 1;
 const CTRL_MAC_TABLE_SET: u8 = 0;
+const CTRL_MAC_ADDR_SET: u8 = 1;
 const MAX_FILTERS: usize = 64;
 const COMMAND_BYTES: usize = 2 + 8 + 6 * MAX_FILTERS;
 const CTRL_MQ: u8 = 4;
@@ -175,6 +179,8 @@ struct Net {
     on: Arc<device::Device>,
     transport: Transport,
     features: u64,
+    /// The address the device was made with, if it has one.
+    permanent: Option<Mac>,
     offloads: Offloads,
     indirect: bool,
     /// The bytes of each receive buffer, unless it is a large one.
@@ -230,7 +236,8 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<(), &'stati
         | F_STATUS
         | F_CTRL_VQ
         | F_CTRL_RX
-        | F_MQ;
+        | F_MQ
+        | F_CTRL_MAC_ADDR;
     let mut features = transport.negotiate(wanted)?;
     if features & LARGE_RECEIVE != 0 && features & F_MRG_RXBUF == 0 {
         // Every buffer would have to have room for the longest frame.
@@ -299,6 +306,7 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<(), &'stati
         port: Once::new(),
         bell: Once::new(),
         features,
+        permanent: has(F_MAC).then_some(mac),
         transport,
     });
     let mut targets: Vec<(usize, Handler)> = Vec::with_capacity(2 * count + 1);
@@ -349,6 +357,9 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<(), &'stati
 
     if has(F_MQ) && count > 1 {
         net.command(CTRL_MQ, CTRL_MQ_VQ_PAIRS_SET, &(count as u16).to_le_bytes())?;
+    }
+    if !has(F_MAC) && has(F_CTRL_MAC_ADDR) {
+        net.command(CTRL_MAC, CTRL_MAC_ADDR_SET, &mac.0)?;
     }
     if has(F_CTRL_RX) {
         // Every group, until the thread has looked for those of the interface.
@@ -499,9 +510,13 @@ impl Net {
             let mode = told.map_or(test::REFUSED, |()| mode);
             self.filter.told.store(mode, Ordering::Release);
         }
-        let Err(err) = told else {
-            return;
-        };
+        if let Err(err) = told {
+            self.log_once(err);
+        }
+    }
+
+    /// Logs that the device does not do as told, unless the log has that.
+    fn log_once(&self, err: &str) {
         if !self.filter.is_logged.swap(true, Ordering::Relaxed) {
             let address = self.transport.function.address;
             log!(Warning, "Epitaph virtio-net {address}: {err}");
@@ -585,6 +600,24 @@ impl Device for Net {
     }
     fn offloads(&self) -> Offloads {
         self.offloads
+    }
+
+    fn permanent_mac(&self) -> Option<Mac> {
+        self.permanent
+    }
+
+    /// A device of version 1 has no other way than the command, as its
+    /// configuration is read-only. One without it is not told, as on Linux:
+    /// most of these deliver every frame of their wire.
+    fn set_mac(&self, mac: Mac) -> Result<(), Errno> {
+        if self.features & F_CTRL_MAC_ADDR == 0 {
+            return Ok(());
+        }
+        self.command(CTRL_MAC, CTRL_MAC_ADDR_SET, &mac.0)
+            .map_err(|err| {
+                self.log_once(err);
+                Errno::EINVAL
+            })
     }
 
     /// Leaves it to the thread, which knows the groups itself. The upper
