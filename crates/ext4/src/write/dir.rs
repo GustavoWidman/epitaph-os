@@ -70,6 +70,13 @@ fn put_entry(block: &mut [u8], at: usize, ino: u32, rec_len: usize, name: &[u8],
     block[at + ENTRY_HEAD..at + ENTRY_HEAD + name.len()].copy_from_slice(name);
 }
 
+/// The head of the entry at `at` of `entries`.
+fn head_at(entries: &[u8], at: usize) -> Head {
+    let mut head = [0; ENTRY_HEAD];
+    head.copy_from_slice(&entries[at..at + ENTRY_HEAD]);
+    head
+}
+
 /// An entry of a directory and the inode it names: the region of the
 /// directory it is in, its offset there and that of the entry before it.
 /// Good until something else in the directory changes than what its entries
@@ -89,10 +96,14 @@ enum Region {
     Inline(usize),
 }
 
+/// An entry's fixed part.
+type Head = [u8; ENTRY_HEAD];
+
 /// How [`Filesystem::dir_undo`] takes back a change of one entry.
 pub(crate) enum Undo {
-    /// The head of the entry at a disk block and offset.
-    Head(u64, usize, [u8; ENTRY_HEAD]),
+    /// The head of the entry at a disk block and offset, and that of the
+    /// removed one, if it is about one, with its distance.
+    Head(u64, usize, Head, Option<(usize, Head)>),
     /// The change is in the directory's inode only, which the caller drops.
     Inode,
 }
@@ -748,26 +759,26 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(None)
     }
 
-    /// Changes the head of the entry at `at` of `region`, and says how to
-    /// take that back.
-    fn edit_head(
+    /// Changes the entry at `at` of `region`, of which `edit` gets the bytes
+    /// from there on, and says how to take that back. `edit` returns the head
+    /// of the entry that it removes, with its distance.
+    fn edit_entry(
         &mut self,
         dir: &mut Inode,
         region: Region,
         at: usize,
-        edit: impl FnOnce(&mut [u8]),
+        edit: impl FnOnce(&mut [u8]) -> Option<(usize, Head)>,
     ) -> Result<Undo, Error> {
         match region {
             Region::Block(physical) => {
-                let head = &mut self.block_mut(physical)?[at..at + ENTRY_HEAD];
-                let mut old = [0; ENTRY_HEAD];
-                old.copy_from_slice(head);
-                edit(head);
+                let entries = &mut self.block_mut(physical)?[at..];
+                let old = head_at(entries, 0);
+                let removed = edit(entries);
                 self.changed_leaf(dir, physical)?;
-                Ok(Undo::Head(physical, at, old))
+                Ok(Undo::Head(physical, at, old, removed))
             }
             Region::Inline(0) => {
-                edit(&mut dir.block[4 + at..4 + at + ENTRY_HEAD]);
+                edit(&mut dir.block[4 + at..]);
                 Ok(Undo::Inode)
             }
             Region::Inline(_) => {
@@ -778,34 +789,28 @@ impl<S: BlockSource> Filesystem<S> {
                         attr.index == xattr::INDEX_SYSTEM && attr.name == xattr::INLINE_DATA_NAME
                     })
                     .ok_or(Error::Corrupt("inline directory"))?;
-                edit(&mut data.value[at..at + ENTRY_HEAD]);
+                edit(&mut data.value[at..]);
                 self.put_ibody(dir, &attrs)?;
                 Ok(Undo::Inode)
             }
         }
     }
 
-    /// Removes `entry` from `dir`; the caller writes `dir`.
+    /// Removes `entry` from `dir`; the caller writes `dir`. Nothing of its
+    /// name stays: the entry before it takes its place, which is zeros then,
+    /// or its own length if there is none before it.
     pub(crate) fn dir_remove(&mut self, dir: &mut Inode, entry: Place) -> Result<Undo, Error> {
-        let Place {
-            region,
-            at,
-            previous,
-            ..
-        } = entry;
-        match previous {
-            Some(before) => {
-                let len = match region {
-                    Region::Block(physical) => le16(&self.read_block(physical)?, at + 4),
-                    Region::Inline(part) => le16(self.inline_regions(dir)?[part].0, at + 4),
-                };
-                self.edit_head(dir, region, before, |head| {
-                    let merged = le16(head, 4) + len;
-                    set16(head, 4, merged);
-                })
-            }
-            None => self.edit_head(dir, region, at, |head| set32(head, 0, 0)),
-        }
+        let start = entry.previous.unwrap_or(entry.at);
+        let distance = entry.at - start;
+        self.edit_entry(dir, entry.region, start, |entries| {
+            let head = head_at(entries, distance);
+            let len = le16(&head, 4);
+            entries[distance..distance + len as usize].fill(0);
+            // Without one before it, its own length is what was just cleared.
+            let joined = le16(entries, 4) + len;
+            set16(entries, 4, joined);
+            Some((distance, head))
+        })
     }
 
     /// Points `entry` of `dir` at inode `ino` of type byte `file_type`; the
@@ -817,16 +822,23 @@ impl<S: BlockSource> Filesystem<S> {
         ino: u32,
         file_type: u8,
     ) -> Result<Undo, Error> {
-        self.edit_head(dir, entry.region, entry.at, |head| {
-            set32(head, 0, ino);
-            head[7] = file_type;
+        self.edit_entry(dir, entry.region, entry.at, |entries| {
+            set32(entries, 0, ino);
+            entries[7] = file_type;
+            None
         })
     }
 
-    /// Takes back a change of one entry, the last that its block had.
-    pub(crate) fn dir_undo(&mut self, undo: Undo) -> Result<(), Error> {
-        if let Undo::Head(physical, at, old) = undo {
-            self.block_mut(physical)?[at..at + ENTRY_HEAD].copy_from_slice(&old);
+    /// Takes back a change of the entry `name`, the last that its block had.
+    pub(crate) fn dir_undo(&mut self, undo: Undo, name: &[u8]) -> Result<(), Error> {
+        if let Undo::Head(physical, at, old, removed) = undo {
+            let entries = &mut self.block_mut(physical)?[at..];
+            entries[..ENTRY_HEAD].copy_from_slice(&old);
+            if let Some((distance, head)) = removed {
+                let entry = &mut entries[distance..];
+                entry[..ENTRY_HEAD].copy_from_slice(&head);
+                entry[ENTRY_HEAD..ENTRY_HEAD + name.len()].copy_from_slice(name);
+            }
         }
         Ok(())
     }

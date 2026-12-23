@@ -760,7 +760,7 @@ const DEVICE_TESTS: [&str; 12] = [
 /// The files of the disk suite that ask nothing of ext4 in particular. The
 /// rest look at its image, its journal, its preallocated blocks, how it
 /// counts the links of directories, or its devices.
-const CAIRN_TESTS: [&str; 48] = [
+const CAIRN_TESTS: [&str; 49] = [
     "access_lists_on_ext4",
     "access_times",
     "big_dir.sh",
@@ -779,6 +779,7 @@ const CAIRN_TESTS: [&str; 48] = [
     "idmapped_on_ext4",
     "inline_grow.sh",
     "inode_flags",
+    "listings_while_removing",
     "loop.sh",
     "mapped_times",
     "meminfo.sh",
