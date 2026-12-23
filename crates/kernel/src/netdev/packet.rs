@@ -400,20 +400,10 @@ pub struct Shown {
     pub drops: u32,
 }
 
-/// The packet sockets of `net`.
-pub fn sockets(net: &Net) -> Vec<Shown> {
-    let mut all = Vec::new();
-    visit(net, &mut 0, |shown| {
-        all.push(shown);
-        true
-    });
-    all
-}
-
 /// Goes through the packet sockets of `net`, from that with the inode number
 /// `next` or the first after it, until `visit` is false for one, at which
 /// `next` stays. True at the end.
-fn visit(net: &Net, next: &mut u64, mut visit: impl FnMut(Shown) -> bool) -> bool {
+pub fn visit(net: &Net, next: &mut u64, mut visit: impl FnMut(Shown) -> bool) -> bool {
     let Some(hooks) = net.packets.published.get() else {
         return true;
     };

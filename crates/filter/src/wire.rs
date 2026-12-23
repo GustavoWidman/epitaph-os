@@ -4,7 +4,7 @@
 use alloc::{boxed::Box, vec::Vec};
 
 use abi::Errno;
-use net::netlink::{AttributeWriter, Attributes, Body, Header, Writer};
+use net::netlink::{AttributeWriter, Attributes, Body, Header, Room, Writer};
 
 /// Why a request fails: the error, the attribute it is about and more of it
 /// for a person to read.
@@ -74,7 +74,7 @@ impl Body for Generic {
         }
     }
 
-    fn emit(&self, out: &mut Vec<u8>) {
+    fn emit(&self, out: &mut Room) {
         out.extend([self.family, self.version]);
         out.extend(self.resource.to_be_bytes());
     }

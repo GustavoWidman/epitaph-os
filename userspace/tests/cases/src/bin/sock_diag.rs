@@ -40,6 +40,7 @@ fn main() {
         datagrams(&diag);
         refusals(&diag);
         unix(&diag);
+        many(&diag);
         links(&diag);
         families();
     });
@@ -429,6 +430,30 @@ fn unix(diag: &OwnedFd) {
     assert!(line(format!(" {} @{name}", inode(&listener))), "{text}");
     assert!(line(format!(" {} {path}", inode(&bound))), "{text}");
     must(fs::remove_file(&path), "unlink");
+}
+
+/// A list that takes many reads has each socket once.
+fn many(diag: &OwnedFd) {
+    const PAIRS: usize = 200;
+    let pairs: Vec<_> = (0..PAIRS)
+        .map(|_| must(UnixStream::pair(), "a pair"))
+        .collect();
+    let bind = |_| must(UdpSocket::bind("127.0.0.1:0"), "bind");
+    let bound: Vec<UdpSocket> = (0..PAIRS).map(bind).collect();
+    let all = unix_list(diag, 1 << ESTABLISHED);
+    for (one, other) in &pairs {
+        for end in [one, other] {
+            let wanted = inode(end);
+            let found = all.iter().filter(|socket| socket.inode == wanted);
+            expect(found.count(), 1, "times that a list has a socket");
+        }
+    }
+    let all = list(diag, &wanted(17, EVERY, None, false), None);
+    for socket in &bound {
+        let wanted = inode(socket);
+        let found = all.iter().filter(|socket| socket.inode == wanted);
+        expect(found.count(), 1, "times that a list has a socket");
+    }
 }
 
 extern "C" {

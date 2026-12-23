@@ -77,6 +77,7 @@ pub mod uring;
 mod usb;
 pub mod vdso;
 pub mod virtio_pci;
+mod walk;
 
 use core::panic::PanicInfo;
 

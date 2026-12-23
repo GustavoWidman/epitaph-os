@@ -62,6 +62,7 @@ use crate::{
     sync::IrqSpinLock,
     time::{self, Instant},
     uaccess,
+    walk::MOST,
 };
 
 /// What a message costs in a queue besides its bytes.
@@ -1822,22 +1823,31 @@ impl Shown {
 }
 
 /// The sockets of `net` with their inode numbers, from `first` on, at most
-/// [`Piece::MOST`].
+/// [`MOST`].
 fn sockets_from(net: &Net, first: u64) -> Vec<(u64, Option<Arc<Socket>>)> {
     let all = net.unix.lock();
-    let some = all.range(first..).take(Piece::MOST);
+    let some = all.range(first..).take(MOST);
     some.map(|(&ino, socket)| (ino, socket.upgrade())).collect()
 }
 
-/// Every open socket of `net`, in the order they were made.
-pub fn sockets(net: &Net) -> Vec<Arc<Socket>> {
-    let all = net.unix.lock();
-    let sockets: Vec<_> = all.values().filter_map(Weak::upgrade).collect();
-    drop(all);
-    sockets
-        .into_iter()
-        .filter(|s| !s.state.lock().closed)
-        .collect()
+/// Goes through the open sockets of `net` in the order they were made, from
+/// inode number `next` on, until `visit` is false for one, whose number `next`
+/// then is. True at the end.
+pub fn visit(net: &Net, next: &mut u64, mut visit: impl FnMut(&Socket) -> bool) -> bool {
+    loop {
+        let sockets = sockets_from(net, *next);
+        if sockets.is_empty() {
+            return true;
+        }
+        for (ino, socket) in sockets {
+            *next = ino;
+            let open = socket.filter(|socket| !socket.state.lock().closed);
+            if open.is_some_and(|socket| !visit(&socket)) {
+                return false;
+            }
+            *next = ino + 1;
+        }
+    }
 }
 
 impl Socket {
@@ -1908,22 +1918,14 @@ pub fn proc_unix(net: &Net, _names: &UserNs, piece: &mut Piece) {
         let header = "Num       RefCount Protocol Flags    Type St Inode Path\n";
         piece.lines.push(header);
     }
-    let mut first = piece.from();
-    while !piece.is_over() {
-        let sockets = sockets_from(net, first);
-        let Some(&(last, _)) = sockets.last() else {
-            break;
-        };
-        first = last + 1;
-        for (ino, socket) in sockets {
-            if !piece.takes(ino) {
-                break;
-            }
-            if let Some(socket) = socket.filter(|socket| !socket.state.lock().closed) {
-                write_line(&mut piece.lines, &socket.shown());
-            }
+    let mut next = piece.from();
+    visit(net, &mut next, |socket| {
+        let takes = piece.takes(socket.inode.ino);
+        if takes {
+            write_line(&mut piece.lines, &socket.shown());
         }
-    }
+        takes
+    });
 }
 
 /// Writes what the table says of a socket.

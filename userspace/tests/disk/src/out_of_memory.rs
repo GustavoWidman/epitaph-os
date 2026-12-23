@@ -7,6 +7,7 @@ use std::fs::{self, File};
 use std::hint::black_box;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
@@ -19,6 +20,8 @@ use cases::fail;
 use cases::identity::become_user;
 use cases::mount_fds::fsopen;
 use cases::namespaces::{unshare, CLONE_NEWIPC, CLONE_NEWNS, CLONE_NEWUSER};
+use cases::net::{recv, MSG_DONTWAIT};
+use cases::netlink::{open_of, Request, NLM_F_DUMP};
 use cases::raw::{at, call, text, Sys, CWD, EINVAL, ENOLCK, ENOMEM};
 use disk::written::{must, Rng};
 
@@ -27,7 +30,7 @@ const SIGKILL: i32 = 9;
 const FSCONFIG_SET_STRING: u64 = 1;
 
 /// How a program takes memory.
-const HOGS: [&str; 13] = [
+const HOGS: [&str; 14] = [
     "touch",
     "threads",
     "read",
@@ -39,6 +42,7 @@ const HOGS: [&str; 13] = [
     "tables",
     "names",
     "texts",
+    "dumps",
     "locks",
     "messages",
 ];
@@ -59,6 +63,8 @@ const NOBODY: u32 = 65534;
 /// that a user may ask for.
 const POLLERS: usize = 64;
 const DESCRIPTORS: u64 = 4096;
+/// How many of them read the lists that they ask for.
+const LISTERS: usize = 8;
 /// What is left for a long list, such as that of all who wait for one file:
 /// less than it takes in one piece.
 const LEFT_FOR_LISTS: usize = 4 * MIB;
@@ -78,6 +84,9 @@ const READERS: usize = 32;
 const QUEUES: &str = "/proc/sysvipc/msg";
 const IPC_RMID: u64 = 0;
 const EPOLL_CTL_ADD: u64 = 1;
+const NETLINK_SOCK_DIAG: i32 = 4;
+const BY_FAMILY: u16 = 20;
+const AF_UNIX: u8 = 1;
 /// How many locks a file gets: a list of all in one piece takes more than is
 /// left.
 const LOCKS: i64 = 70_000;
@@ -355,6 +364,54 @@ fn take_by_texts(total: usize) {
     drop(held);
 }
 
+/// Makes many sockets, takes most of the memory and has many threads ask at
+/// once for the list of them. Most never read it, and [`LISTERS`] read one
+/// after the other, each in many parts, while the rest is taken.
+fn take_by_dumps(total: usize) {
+    become_user(NOBODY, NOBODY, &[]);
+    let most = [DESCRIPTORS; 2];
+    let limit = [0, RLIMIT_NOFILE, most.as_ptr() as u64, 0];
+    must_call(call(Sys::prlimit64, limit), "prlimit64");
+    // The threads need one each.
+    let pair = |_| must(UnixStream::pair(), "a pair of sockets");
+    let pairs = (DESCRIPTORS as usize - 2 * POLLERS) / 2;
+    let _sockets: Vec<_> = (0..pairs).map(pair).collect();
+    // `struct unix_diag_req` for all that is known of all of them.
+    let mut wanted = vec![AF_UNIX, 0, 0, 0];
+    wanted.extend([0xff; 4]);
+    wanted.extend([0; 4]);
+    wanted.extend(0x7fu32.to_ne_bytes());
+    wanted.extend([0xff; 8]);
+    let held = take_all_but(LEFT);
+    let start = Barrier::new(POLLERS + 1);
+    thread::scope(|scope| {
+        for number in 0..POLLERS {
+            let (start, wanted) = (&start, &wanted);
+            let ask = move || {
+                let mut diag = open_of(NETLINK_SOCK_DIAG, 0);
+                start.wait();
+                loop {
+                    Request::new(BY_FAMILY, NLM_F_DUMP, 1, wanted).send(&diag);
+                    if number >= LISTERS {
+                        thread::sleep(Duration::from_secs(60));
+                    }
+                    // Up to the end of the list, or to a part that there is
+                    // no memory for.
+                    let mut part = [0; 32 << 10];
+                    while recv(&diag, &mut part, MSG_DONTWAIT).is_ok() {}
+                    diag = open_of(NETLINK_SOCK_DIAG, 0);
+                }
+            };
+            let small = thread::Builder::new().stack_size(128 << 10);
+            must(small.spawn_scoped(scope, ask), "starting a thread");
+        }
+        start.wait();
+        thread::sleep(Duration::from_secs(1));
+        take(total, "touch");
+    });
+    drop(held);
+}
+
 /// `struct flock`.
 #[repr(C)]
 struct Flock {
@@ -461,6 +518,7 @@ fn hog(how: &str) -> ! {
         "tables" => take_by_tables(total),
         "names" => take_by_names(total),
         "texts" => take_by_texts(total),
+        "dumps" => take_by_dumps(total),
         "locks" => take_by_locks(total),
         "messages" => take_by_messages(total),
         _ => take(total, how),
