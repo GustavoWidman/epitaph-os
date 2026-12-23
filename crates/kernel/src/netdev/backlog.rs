@@ -45,6 +45,12 @@ const DRAIN: usize = 8;
 /// With fewer frames than this on their way, the next one enters a tunnel.
 const FEW: usize = 64;
 
+/// The most bytes of frames that wait to enter tunnels: a super-segment for
+/// each of [`FEW`]. They stay in memory meanwhile, and nobody is charged for
+/// those that only pass this machine. A frame that has been in a tunnel gets
+/// twice the room, as work was done for it already.
+const MOST_BYTES: usize = FEW << 16;
+
 enum Work {
     /// The interface receives the frame, which is for this machine, whatever
     /// its address, if `ours` says so.
@@ -71,6 +77,8 @@ struct Hops {
     /// Frames for tunnels, by how many they were in: the packets that one
     /// tunnel made of a super-segment enter the next before it gets another.
     wraps: [VecDeque<Hop>; tunnel::MOST_NESTED as usize],
+    /// The bytes of those.
+    bytes: usize,
     /// How many of `ready` went before the first of `wraps`.
     passed: usize,
 }
@@ -87,6 +95,24 @@ impl Hops {
         }
     }
 
+    /// Whether there is no room for `work` besides the `limit` hops that each
+    /// queue takes.
+    fn is_full(&mut self, work: &Work, limit: usize) -> bool {
+        let is_heavy = match work {
+            Work::Wrap(frame) if frame.packet.nested == 0 => self.bytes >= MOST_BYTES,
+            Work::Wrap(_) => self.bytes >= 2 * MOST_BYTES,
+            _ => false,
+        };
+        is_heavy || self.queue(work).len() >= limit
+    }
+
+    fn push(&mut self, hop: Hop) {
+        if let Work::Wrap(frame) = &hop.work {
+            self.bytes += frame.len();
+        }
+        self.queue(&hop.work).push_back(hop);
+    }
+
     /// The next hop. A frame that goes round for ever does not keep others
     /// out of their tunnels: they wait for `limit` hops at most.
     fn pop(&mut self, limit: usize) -> Option<Hop> {
@@ -94,6 +120,9 @@ impl Hops {
             let mut wraps = self.wraps.iter_mut().rev();
             if let Some(wrap) = wraps.find_map(VecDeque::pop_front) {
                 self.passed = 0;
+                if let Work::Wrap(frame) = &wrap.work {
+                    self.bytes -= frame.len();
+                }
                 return Some(wrap);
             }
         }
@@ -134,6 +163,7 @@ impl Backlog {
             hops: IrqSpinLock::new(Hops {
                 ready: VecDeque::new(),
                 wraps: [const { VecDeque::new() }; tunnel::MOST_NESTED as usize],
+                bytes: 0,
                 passed: 0,
             }),
             waiting: AtomicBool::new(false),
@@ -172,8 +202,7 @@ impl Backlog {
 
     fn push(&self, port: &Arc<Port>, work: Work) {
         let mut hops = self.hops.lock();
-        let queue = hops.queue(&work);
-        let full = queue.len() >= qdisc::BACKLOG.load(Ordering::Relaxed) as usize;
+        let full = hops.is_full(&work, qdisc::BACKLOG.load(Ordering::Relaxed) as usize);
         match work {
             Work::In { .. } if full => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -186,7 +215,7 @@ impl Backlog {
             _ => {}
         }
         let port = port.clone();
-        queue.push_back(Hop { port, work });
+        hops.push(Hop { port, work });
         self.waiting.store(true, Ordering::Relaxed);
     }
 
