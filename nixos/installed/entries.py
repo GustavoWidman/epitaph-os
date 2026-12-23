@@ -554,7 +554,10 @@ def status(machine):
         runs = own.get(system, {}).get("title", "NixOS")
         failed = not left
     title = next((l.removeprefix("title ") for p in paths for l in p.read_text().splitlines()), chosen)
-    if failed:
+    once = (machine.variable(f"LoaderEntryOneShot-{LOADER}") or b"").decode("utf-16-le", "replace")
+    if chosen and once.rstrip("\0") == chosen:
+        outcome = "starts next, once"
+    elif failed:
         outcome = "its boot failed, and it starts again after the next switch"
     elif conf.get("preferred") == chosen:
         outcome = "starts next"
