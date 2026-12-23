@@ -1727,10 +1727,13 @@ pub(crate) fn short_of_memory<T>(work: impl FnOnce() -> T) -> Result<T, &'static
 /// Runs `work` while `spare` pages are left for the contents of files.
 fn short_but_for<T>(spare: usize, work: impl FnOnce() -> T) -> Result<T, &'static str> {
     let mut held = Vec::with_capacity(mm::stats().total_bytes as usize / PAGE_SIZE);
-    while let Some(frame) = frame::alloc_frame(frame::Purpose::Contents) {
-        held.push(frame);
-    }
-    let short = Page::uninit().is_err();
+    // Another thread may free some meanwhile.
+    let short = (0..100).any(|_| {
+        while let Some(frame) = frame::alloc_frame(frame::Purpose::Contents) {
+            held.push(frame);
+        }
+        Page::uninit().is_err()
+    });
     for frame in held.drain(held.len().saturating_sub(spare)..) {
         frame::free_frames(frame, 0);
     }
