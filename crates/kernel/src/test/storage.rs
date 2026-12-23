@@ -1867,6 +1867,7 @@ struct ImageSource<'a>(&'a [u8]);
 
 impl<'a> ext4::BlockSource for ImageSource<'a> {
     type Bytes = &'a [u8];
+    type Locks = crate::fs::ext4::Waiting;
 
     fn read(&self, offset: u64, len: usize) -> Result<&'a [u8], ext4::Error> {
         let offset = offset as usize;

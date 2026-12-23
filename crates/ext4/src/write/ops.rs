@@ -228,8 +228,9 @@ impl<S: BlockSource> Filesystem<S> {
             return Ok(());
         }
         let physical = self.map_first_block(inode)?;
-        self.block_new(physical)?[..target.len()].copy_from_slice(target);
-        Ok(())
+        let mut block = target.to_vec();
+        block.resize(self.sb.block_size as usize, 0);
+        self.put(physical, block)
     }
 
     /// Gives `inode`, which maps nothing, an extent tree with one new block
@@ -289,7 +290,7 @@ impl<S: BlockSource> Filesystem<S> {
         Self::check_name(name)?;
         let mut parent = self.directory(dir)?;
         let mut inode = self.load_to_change(ino)?;
-        if inode.links == 0 && !self.state()?.orphans.previous.contains_key(&ino) {
+        if inode.links == 0 && !self.running()?.orphans.previous.contains_key(&ino) {
             return Err(Error::NotFound);
         }
         if inode.file_type() == FileType::Directory {
@@ -322,9 +323,9 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Brings into the transaction what one link less changes of `inode`,
     /// and what [`Filesystem::orphan`] changes if it was the last.
-    fn ready_to_lose_link(&mut self, inode: &Inode) -> Result<(), Error> {
+    fn ready_to_lose_link(&self, inode: &Inode) -> Result<(), Error> {
         self.ready_inode(inode.ino)?;
-        self.sb_mut().map(drop)
+        self.edit_sb(|_| ())
     }
 
     /// Removes entry `name`, not a directory, from `dir`. The inode it named
@@ -1206,16 +1207,16 @@ impl<S: BlockSource> Filesystem<S> {
     /// orphan list, so a crash before [`Filesystem::release`] frees it at
     /// the next mount.
     pub fn orphan(&mut self, ino: u32) -> Result<(), Error> {
-        let state = self.state()?;
+        let state = self.running()?;
         if state.orphans.previous.contains_key(&ino) {
             return Ok(());
         }
         let head = state.orphans.head;
-        self.sb_mut()?;
+        self.edit_sb(|_| ())?;
         let mut inode = self.load_to_change(ino)?;
         inode.dtime = head;
         self.write_inode(&inode)?;
-        set32(self.sb_mut()?, 0xE8, ino);
+        self.edit_sb(|sb| set32(sb, 0xE8, ino))?;
         let orphans = &mut self.state()?.orphans;
         orphans.previous.insert(ino, 0);
         if head != 0 {
@@ -1229,8 +1230,8 @@ impl<S: BlockSource> Filesystem<S> {
     /// and brings what taking it off changes into the transaction, so that
     /// [`Filesystem::unorphan`] cannot fail after other changes. Returns
     /// the inode before it, 0 for the first.
-    fn ready_to_unorphan(&mut self, inode: &Inode) -> Result<Option<u32>, Error> {
-        let orphans = &self.state()?.orphans;
+    fn ready_to_unorphan(&self, inode: &Inode) -> Result<Option<u32>, Error> {
+        let orphans = &self.running()?.orphans;
         let Some(&previous) = orphans.previous.get(&inode.ino) else {
             return Ok(None);
         };
@@ -1239,8 +1240,11 @@ impl<S: BlockSource> Filesystem<S> {
             return Err(Error::Corrupt("orphan list"));
         }
         match previous {
-            0 => self.sb_mut().map(drop)?,
-            before => self.load_to_change(before).map(drop)?,
+            0 => self.edit_sb(|_| ())?,
+            before => {
+                self.load(before)?;
+                self.ready_inode(before)?;
+            }
         }
         Ok(Some(previous))
     }
@@ -1252,7 +1256,7 @@ impl<S: BlockSource> Filesystem<S> {
         };
         let next = inode.dtime;
         if previous == 0 {
-            set32(self.sb_mut()?, 0xE8, next);
+            self.edit_sb(|sb| set32(sb, 0xE8, next))?;
         } else {
             let mut before = self.load(previous)?;
             before.dtime = next;
@@ -1357,20 +1361,25 @@ impl<S: BlockSource> Filesystem<S> {
         Ok((inode.links == 0 || has_size).then_some(inode))
     }
 
+    /// Notes in the superblock that `e2fsck` is to check the filesystem.
+    fn has_errors(&self) -> Result<(), Error> {
+        self.edit_sb(|sb| {
+            let state = le16(sb, 0x3A) | ERROR_FS;
+            set16(sb, 0x3A, state);
+        })
+    }
+
     /// Ends the orphan list on disk after inode `last`, 0 for none. What the
     /// rest of it named stays in use, so `e2fsck` is to check the filesystem.
     pub(super) fn cut_orphans(&mut self, last: u32) -> Result<(), Error> {
         if last == 0 {
-            set32(self.sb_mut()?, 0xE8, 0);
+            self.edit_sb(|sb| set32(sb, 0xE8, 0))?;
         } else {
             let mut inode = self.load_to_change(last)?;
             inode.dtime = 0;
             self.write_inode(&inode)?;
         }
-        let sb = self.sb_mut()?;
-        let state = le16(sb, 0x3A) | ERROR_FS;
-        set16(sb, 0x3A, state);
-        Ok(())
+        self.has_errors()
     }
 }
 
@@ -1446,7 +1455,7 @@ impl<S: BlockDevice> Filesystem<S> {
         {
             return Ok(());
         }
-        let ino = le32(self.sb_mut()?, ORPHAN_FILE_INUM_AT);
+        let ino = self.edit_sb(|sb| le32(sb, ORPHAN_FILE_INUM_AT))?;
         if ino == 0 || ino > self.sb.inodes_count {
             return Err(Error::Corrupt("orphan file inode"));
         }
@@ -1477,27 +1486,24 @@ impl<S: BlockDevice> Filesystem<S> {
                 match self.possible_orphan(orphan)? {
                     Some(inode) if inode.links == 0 => self.release(orphan, now)?,
                     Some(_) if orphan != ino => self.cut_to_size(orphan)?,
-                    _ => {
-                        let sb = self.sb_mut()?;
-                        let state = le16(sb, 0x3A) | ERROR_FS;
-                        set16(sb, 0x3A, state);
-                    }
+                    _ => self.has_errors()?,
                 }
                 let has_csum = self.sb.csum_seed.is_some();
-                let block = self.block_mut(physical)?;
-                set32(block, slot * 4, 0);
-                if has_csum {
-                    let sum = crate::crc::crc32c(file.csum_seed, &physical.to_le_bytes());
-                    let sum = crate::crc::crc32c(sum, &block[..slots * 4]);
-                    set32(block, block_size - 4, sum);
-                }
+                self.edit(physical, |block| {
+                    set32(block, slot * 4, 0);
+                    if has_csum {
+                        let sum = crate::crc::crc32c(file.csum_seed, &physical.to_le_bytes());
+                        let sum = crate::crc::crc32c(sum, &block[..slots * 4]);
+                        set32(block, block_size - 4, sum);
+                    }
+                })?;
                 self.commit_if_full()?;
             }
         }
-        let sb = self.sb_mut()?;
-        let ro_compat = le32(sb, 0x64) & !RO_COMPAT_ORPHAN_PRESENT;
-        set32(sb, 0x64, ro_compat);
-        Ok(())
+        self.edit_sb(|sb| {
+            let ro_compat = le32(sb, 0x64) & !RO_COMPAT_ORPHAN_PRESENT;
+            set32(sb, 0x64, ro_compat);
+        })
     }
 }
 

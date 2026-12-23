@@ -228,7 +228,7 @@ impl<S: BlockSource> Filesystem<S> {
     fn check_node(
         &self,
         inode: &Inode,
-        bytes: &crate::Bytes<'_, S::Bytes>,
+        bytes: &crate::Bytes<S::Bytes>,
         depth: u16,
     ) -> Result<usize, Error> {
         let node: &[u8] = bytes;
@@ -457,16 +457,17 @@ impl<S: BlockSource> Filesystem<S> {
                 next_block += 1;
                 let seed = inode.csum_seed;
                 let csum = self.sb.csum_seed.is_some();
-                let node = self.block_new(block)?;
-                header(node, range.len(), per, level as u16);
+                let mut node = alloc::vec![0u8; self.sb.block_size as usize];
+                header(&mut node, range.len(), per, level as u16);
                 for (i, entry) in entries[range.clone()].iter().enumerate() {
                     node[EXTENT_LEN * (i + 1)..EXTENT_LEN * (i + 2)].copy_from_slice(entry);
                 }
                 if csum {
                     let tail = EXTENT_LEN * (per + 1);
                     let sum = crc32c(seed, &node[..tail]);
-                    set32(node, tail, sum);
+                    set32(&mut node, tail, sum);
                 }
+                self.put(block, node)?;
                 upper_keys.push(keys[range.start]);
                 upper.push(index_entry(keys[range.start], block));
             }
@@ -549,7 +550,7 @@ impl<S: BlockSource> Filesystem<S> {
                     let sum = crc32c(inode.csum_seed, &node[..tail]);
                     set32(&mut node, tail, sum);
                 }
-                self.block_mut(block)?.copy_from_slice(&node);
+                self.put(block, node)?;
             }
         }
         Ok(())

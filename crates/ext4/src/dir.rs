@@ -319,7 +319,7 @@ impl<S: BlockSource> Filesystem<S> {
         &self,
         dir: &Inode,
         block: u64,
-    ) -> Result<crate::Bytes<'_, S::Bytes>, Error> {
+    ) -> Result<crate::Bytes<S::Bytes>, Error> {
         if block >= dir.size.div_ceil(self.sb.block_size as u64) {
             return Err(Error::Corrupt("directory block"));
         }
@@ -334,7 +334,7 @@ impl<S: BlockSource> Filesystem<S> {
     pub(crate) fn leaf_entries<'b>(
         &self,
         dir: &Inode,
-        bytes: &'b crate::Bytes<'_, S::Bytes>,
+        bytes: &'b crate::Bytes<S::Bytes>,
     ) -> Result<&'b [u8], Error> {
         let block: &'b [u8] = bytes;
         if self.sb.csum_seed.is_none() {
@@ -411,7 +411,7 @@ impl<S: BlockSource> Filesystem<S> {
     fn dx_entries(
         &self,
         dir: &Inode,
-        bytes: &crate::Bytes<'_, S::Bytes>,
+        bytes: &crate::Bytes<S::Bytes>,
         at: usize,
     ) -> Result<usize, Error> {
         let block: &[u8] = bytes;
@@ -442,7 +442,7 @@ impl<S: BlockSource> Filesystem<S> {
     pub(crate) fn dx_root(
         &self,
         dir: &Inode,
-        bytes: &crate::Bytes<'_, S::Bytes>,
+        bytes: &crate::Bytes<S::Bytes>,
     ) -> Result<(HashKind, usize, usize), Error> {
         let block: &[u8] = bytes;
         let bs = block.len();
@@ -468,7 +468,7 @@ impl<S: BlockSource> Filesystem<S> {
         &self,
         dir: &Inode,
         number: u64,
-    ) -> Result<(crate::Bytes<'_, S::Bytes>, usize), Error> {
+    ) -> Result<(crate::Bytes<S::Bytes>, usize), Error> {
         let block = self.dir_block(dir, number)?;
         if !self.is_index_block(dir, number, &block) || number == 0 {
             return Err(Error::Corrupt("htree node"));

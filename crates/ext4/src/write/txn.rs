@@ -1,0 +1,163 @@
+//! The running transaction: the metadata blocks changed since the last one.
+//!
+//! The blocks are spread by number over parts with a lock each, so that
+//! changes of different blocks seldom meet. A change edits a block in one
+//! hold of its part and reads nothing from the disk meanwhile. Who reads a
+//! block shares it and lets go of the part; an edit then makes a copy, so
+//! nobody sees half of one.
+
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::ops::Range;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::journal::Block;
+use crate::{Lock, Locks};
+
+const PARTS: usize = 64;
+
+/// The metadata blocks the running transaction changed, by block number.
+/// Each is the transaction's own until it commits, so a change edits it
+/// without a copy; a commit then shares it with the committed blocks and
+/// with the commit's writes.
+pub(crate) struct Txn<L: Locks> {
+    parts: Box<[L::Spin<Part>]>,
+    /// How many blocks the parts have.
+    len: AtomicUsize,
+}
+
+#[derive(Default)]
+struct Part {
+    blocks: BTreeMap<u64, Block>,
+    /// Directory leaves edited in place, by physical block and inode seed.
+    /// Their tails stay in place. Only the checksum needs updating.
+    leaves: BTreeMap<u64, u32>,
+}
+
+impl<L: Locks> Txn<L> {
+    pub(super) fn new() -> Self {
+        Self {
+            parts: (0..PARTS).map(|_| Lock::new(Part::default())).collect(),
+            len: AtomicUsize::new(0),
+        }
+    }
+
+    fn part(&self, block: u64) -> &L::Spin<Part> {
+        &self.parts[block as usize % PARTS]
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.len.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn contains(&self, block: u64) -> bool {
+        self.part(block)
+            .with(|part| part.blocks.contains_key(&block))
+    }
+
+    pub(super) fn get(&self, block: u64) -> Option<Block> {
+        self.part(block)
+            .with(|part| part.blocks.get(&block).cloned())
+    }
+
+    /// Has `edit` change block `block`, if the transaction has it, and
+    /// returns what it does. Else hands `edit` back.
+    pub(super) fn edit<R, F: FnOnce(&mut [u8]) -> R>(&self, block: u64, edit: F) -> Result<R, F> {
+        self.part(block)
+            .with(|part| match part.blocks.get_mut(&block) {
+                // A block shared with the committed ones or a reader is copied
+                // here.
+                Some(bytes) => Ok(edit(&mut Arc::make_mut(bytes)[..])),
+                None => Err(edit),
+            })
+    }
+
+    /// Adds block `block`, which has `bytes`, unless the transaction has it.
+    pub(super) fn bring(&self, block: u64, bytes: Block) {
+        self.part(block).with(|part| {
+            part.blocks.entry(block).or_insert_with(|| {
+                self.len.fetch_add(1, Ordering::Relaxed);
+                bytes
+            });
+        });
+    }
+
+    /// Gives block `block` the contents `bytes`, whatever it had.
+    pub(super) fn put(&self, block: u64, bytes: Vec<u8>) {
+        self.part(block).with(|part| {
+            // A directory leaf can become the root of an htree.
+            part.leaves.remove(&block);
+            if part.blocks.insert(block, Arc::new(bytes)).is_none() {
+                self.len.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+    }
+
+    /// Notes that block `block`, a directory leaf that the transaction has,
+    /// needs its checksum, with `seed`, at the commit.
+    pub(super) fn changed_leaf(&self, block: u64, seed: u32) {
+        self.part(block)
+            .with(|part| part.leaves.insert(block, seed));
+    }
+
+    /// Drops the copies of `blocks`, which were freed.
+    pub(super) fn drop_blocks(&self, blocks: Range<u64>) {
+        let dropped = |part: &mut Part, block: u64| {
+            part.leaves.remove(&block);
+            if part.blocks.remove(&block).is_some() {
+                self.len.fetch_sub(1, Ordering::Relaxed);
+            }
+        };
+        if blocks.end - blocks.start <= PARTS as u64 {
+            for block in blocks {
+                self.part(block).with(|part| dropped(part, block));
+            }
+            return;
+        }
+        for part in &self.parts {
+            part.with(|part| {
+                while let Some((&block, _)) = part.blocks.range(blocks.clone()).next() {
+                    dropped(part, block);
+                }
+            });
+        }
+    }
+
+    /// Has `seal` write the checksum of each changed leaf, given its bytes
+    /// and seed.
+    pub(super) fn seal_leaves(&mut self, seal: impl Fn(&mut [u8], u32)) {
+        for part in &self.parts {
+            part.with(|part| {
+                for (block, seed) in core::mem::take(&mut part.leaves) {
+                    let bytes = part.blocks.get_mut(&block).expect("dirty directory leaf");
+                    seal(&mut Arc::make_mut(bytes)[..], seed);
+                }
+            });
+        }
+    }
+
+    /// All blocks, in the order of their numbers.
+    pub(super) fn blocks(&mut self) -> Vec<(u64, Block)> {
+        let mut blocks = Vec::with_capacity(self.len());
+        for part in &self.parts {
+            part.with(|part| {
+                let part = part.blocks.iter();
+                blocks.extend(part.map(|(&block, bytes)| (block, bytes.clone())));
+            });
+        }
+        blocks.sort_unstable_by_key(|&(block, _)| block);
+        blocks
+    }
+
+    /// Takes all blocks out, in the order of their numbers.
+    pub(super) fn take(&mut self) -> Vec<(u64, Block)> {
+        let blocks = self.blocks();
+        for part in &self.parts {
+            part.with(|part| part.blocks.clear());
+        }
+        *self.len.get_mut() = 0;
+        blocks
+    }
+}

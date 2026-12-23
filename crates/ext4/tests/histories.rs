@@ -21,6 +21,7 @@ use ext4::{
     BlockDevice, BlockSource, Error, FileType, Filesystem, Inode, NewNode, NodeKind, Rename,
 };
 use rw::churn::Rng;
+use rw::locks::{may_read, Checked};
 use rw::{assert_clean, at, mkfs, EXT4};
 
 const THREADS: usize = 4;
@@ -55,8 +56,10 @@ impl Shared {
 
 impl BlockSource for Shared {
     type Bytes = Vec<u8>;
+    type Locks = Checked;
 
     fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>, Error> {
+        may_read();
         let start = offset as usize;
         let image = self.0.lock().unwrap();
         let bytes = image.get(start..start + len);

@@ -6,6 +6,9 @@
 
 pub mod churn;
 pub mod cut;
+#[allow(clippy::duplicate_mod)] // Some tests use both helpers.
+#[path = "../locks/mod.rs"]
+pub mod locks;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,8 +71,10 @@ impl Mem {
 
 impl BlockSource for Mem {
     type Bytes = Vec<u8>;
+    type Locks = locks::Checked;
 
     fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>, Error> {
+        locks::may_read();
         assert!(
             offset.is_multiple_of(1024)
                 && len.is_multiple_of(1024)

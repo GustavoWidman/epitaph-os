@@ -31,22 +31,26 @@ mod inode;
 mod ops;
 mod search;
 mod trim;
+mod txn;
 mod xattr;
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::ops::Range;
 
 use crate::crc::crc32c;
 use crate::inode::Inode;
 use crate::journal::{Block, Journal};
 use crate::superblock::{self, Group, INCOMPAT_RECOVER};
-use crate::{le16, le32, set16, set32, BlockDevice, BlockSource, Error, Filesystem, Options};
-use crate::{Time, Xattr};
+use crate::{le16, le32, set16, set32, BlockDevice, BlockSource, Error, Filesystem, Locks};
+use crate::{Options, Time, Xattr};
 use bitmap::Runs;
 pub use commit::{Checkpoint, Commit};
 use search::Longest;
 use trim::Trims;
 pub use trim::{Trim, Trimming};
+use txn::Txn;
 
 /// What a new inode is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,18 +155,6 @@ pub struct Run {
     pub fresh: bool,
 }
 
-/// The metadata blocks the running transaction changed, by block number.
-/// Each is the transaction's own until it commits, so a change edits it
-/// without a copy; a commit then shares it with the committed blocks and
-/// with the commit's writes.
-#[derive(Default)]
-pub(crate) struct Txn {
-    blocks: BTreeMap<u64, Block>,
-    /// Directory leaves edited in place, by physical block and inode seed.
-    /// Their tails stay in place. Only the checksum needs updating.
-    leaves: BTreeMap<u64, u32>,
-}
-
 /// A commit, checkpoint or trim taken out of the filesystem and not yet
 /// handed back.
 enum InFlight {
@@ -190,8 +182,8 @@ struct Orphans {
 }
 
 /// What a mounted filesystem keeps besides the transaction.
-pub(crate) struct State {
-    pub(crate) txn: Txn,
+pub(crate) struct State<L: Locks> {
+    txn: Txn<L>,
     /// The latest committed contents of blocks not yet in their places:
     /// those of transactions in the log, and without a journal those of the
     /// commit being written.
@@ -224,16 +216,13 @@ pub(crate) struct State {
     allocations_left: Option<u32>,
 }
 
-impl State {
+impl<L: Locks> State<L> {
     /// Block `block` as the next commit would leave it, if it differs from
     /// the disk: from the running transaction, else from the blocks
     /// committed but not yet in place.
-    pub(crate) fn latest(&self, block: u64) -> Option<&[u8]> {
-        self.txn
-            .blocks
-            .get(&block)
-            .or_else(|| self.committed.get(&block))
-            .map(|bytes| &bytes[..])
+    pub(crate) fn latest(&self, block: u64) -> Option<Block> {
+        let running = self.txn.get(block);
+        running.or_else(|| self.committed.get(&block).cloned())
     }
 
     /// The free blocks that the commit or trim in flight keeps, if one is.
@@ -247,69 +236,82 @@ impl State {
 }
 
 impl<S: BlockSource> Filesystem<S> {
-    pub(crate) fn state(&mut self) -> Result<&mut State, Error> {
-        let state = self.state.as_mut().ok_or(Error::Invalid)?;
+    pub(crate) fn state(&mut self) -> Result<&mut State<S::Locks>, Error> {
+        self.running()?;
+        self.state.as_mut().ok_or(Error::Invalid)
+    }
+
+    /// What a filesystem to write keeps, while no commit has failed.
+    pub(crate) fn running(&self) -> Result<&State<S::Locks>, Error> {
+        let state = self.state.as_ref().ok_or(Error::Invalid)?;
         if state.failed {
             return Err(Error::Io);
         }
         Ok(state)
     }
 
-    /// Block `block`, in the transaction, to change: copied there the first
-    /// time from its committed contents, or the source.
-    pub(crate) fn block_mut(&mut self, block: u64) -> Result<&mut [u8], Error> {
+    /// Has `edit` change block `block` in the transaction, in one hold:
+    /// nobody reads half of what it does. It is a short one and looks at no
+    /// other block. The block gets there the first time, from its committed
+    /// contents or the source.
+    pub(crate) fn edit<R>(
+        &self,
+        block: u64,
+        edit: impl FnOnce(&mut [u8]) -> R,
+    ) -> Result<R, Error> {
+        let state = self.state.as_ref().ok_or(Error::Invalid)?;
+        let edit = match state.txn.edit(block, edit) {
+            Ok(done) => return Ok(done),
+            Err(edit) => edit,
+        };
         if block >= self.sb.blocks_count {
             return Err(Error::Corrupt("block number"));
         }
-        let shift = self.sb.block_shift;
-        let len = self.sb.block_size as usize;
-        let state = self.state.as_mut().ok_or(Error::Invalid)?;
-        let bytes = match state.txn.blocks.entry(block) {
-            alloc::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            alloc::collections::btree_map::Entry::Vacant(entry) => {
-                let bytes = match state.committed.get(&block) {
-                    Some(committed) => committed.clone(),
-                    None => {
-                        Arc::new(crate::read_exact(&self.source, block << shift, len)?.to_vec())
-                    }
-                };
-                entry.insert(bytes)
+        let bytes = match state.committed.get(&block) {
+            Some(committed) => committed.clone(),
+            None => {
+                let (offset, len) = (block << self.sb.block_shift, self.sb.block_size as usize);
+                Arc::new(crate::read_exact(&self.source, offset, len)?.to_vec())
             }
         };
-        // A block shared with the committed ones is copied here.
-        Ok(&mut Arc::make_mut(bytes)[..])
+        state.txn.bring(block, bytes);
+        let done = state.txn.edit(block, edit);
+        Ok(done.unwrap_or_else(|_| unreachable!("the block was brought")))
     }
 
-    /// Block `block` in the transaction, zeroed, for a block that held
-    /// nothing worth reading.
-    pub(crate) fn block_new(&mut self, block: u64) -> Result<&mut [u8], Error> {
+    /// Brings block `block` into the transaction, so that an edit of it
+    /// cannot fail after other changes.
+    pub(crate) fn ready(&self, block: u64) -> Result<(), Error> {
+        self.edit(block, |_| ())
+    }
+
+    /// Gives block `block` the contents `bytes` in the transaction, whatever
+    /// it held.
+    pub(crate) fn put(&self, block: u64, bytes: Vec<u8>) -> Result<(), Error> {
         if block >= self.sb.blocks_count {
             return Err(Error::Corrupt("block number"));
         }
-        let len = self.sb.block_size as usize;
-        let state = self.state.as_mut().ok_or(Error::Invalid)?;
-        // A directory leaf can become the root of an htree.
-        state.txn.leaves.remove(&block);
-        state
-            .txn
-            .blocks
-            .insert(block, Arc::new(alloc::vec![0u8; len]));
-        let bytes = state.txn.blocks.get_mut(&block).expect("just inserted");
-        Ok(&mut Arc::make_mut(bytes)[..])
+        let state = self.state.as_ref().ok_or(Error::Invalid)?;
+        state.txn.put(block, bytes);
+        Ok(())
     }
 
-    /// The superblock's 1024 bytes, in the transaction.
-    pub(crate) fn sb_mut(&mut self) -> Result<&mut [u8], Error> {
+    /// Where the superblock is: its block and its place there.
+    fn sb_location(&self) -> (u64, Range<usize>) {
         let block = superblock::OFFSET >> self.sb.block_shift;
         let at = (superblock::OFFSET - (block << self.sb.block_shift)) as usize;
-        Ok(&mut self.block_mut(block)?[at..at + superblock::LEN])
+        (block, at..at + superblock::LEN)
+    }
+
+    /// [`Filesystem::edit`] for the superblock's 1024 bytes.
+    pub(crate) fn edit_sb<R>(&self, edit: impl FnOnce(&mut [u8]) -> R) -> Result<R, Error> {
+        let (block, at) = self.sb_location();
+        self.edit(block, |bytes| edit(&mut bytes[at]))
     }
 
     /// Blocks the running transaction changed.
     pub fn pending_blocks(&self) -> usize {
-        self.state
-            .as_ref()
-            .map_or(0, |state| state.txn.blocks.len())
+        self.state.as_ref().map_or(0, |state| state.txn.len())
     }
 
     /// The most blocks one transaction may change, a quarter of the
@@ -326,17 +328,11 @@ impl<S: BlockSource> Filesystem<S> {
     /// the running transaction, with or without a journal.
     fn finish_transaction(&mut self) -> Result<(), Error> {
         let state = self.state()?;
-        for (block, seed) in core::mem::take(&mut state.txn.leaves) {
-            let bytes = state
-                .txn
-                .blocks
-                .get_mut(&block)
-                .expect("dirty directory leaf");
-            let bytes = Arc::make_mut(bytes);
+        state.txn.seal_leaves(|bytes, seed| {
             let at = bytes.len() - crate::dir::TAIL_LEN;
             let sum = crate::dir::leaf_checksum(seed, &bytes[..at]);
             set32(bytes, at + 8, sum);
-        }
+        });
         let groups = core::mem::take(&mut state.dirty_groups);
         let now = state.now;
         for group in groups.into_keys() {
@@ -349,12 +345,11 @@ impl<S: BlockSource> Filesystem<S> {
         // share its last logged copy when the counters also stayed put.
         // Always finish a block the transaction itself touched, including
         // orphan list and recovery flag changes that need a new checksum.
-        let block = superblock::OFFSET >> self.sb.block_shift;
-        let at = (superblock::OFFSET - (block << self.sb.block_shift)) as usize;
-        let state = self.state()?;
-        if !state.txn.blocks.contains_key(&block)
+        let (block, at) = self.sb_location();
+        let state = self.running()?;
+        if !state.txn.contains(block)
             && state.committed.get(&block).is_some_and(|bytes| {
-                let sb = &bytes[at..];
+                let sb = &bytes[at];
                 le32(sb, 0x30) == now.sec as u32
                     && le32(sb, 0x0C) == free_blocks as u32
                     && (!is_64bit || le32(sb, 0x158) == (free_blocks >> 32) as u32)
@@ -363,18 +358,18 @@ impl<S: BlockSource> Filesystem<S> {
         {
             return Ok(());
         }
-        let sb = self.sb_mut()?;
-        set32(sb, 0x0C, free_blocks as u32);
-        if is_64bit {
-            set32(sb, 0x158, (free_blocks >> 32) as u32);
-        }
-        set32(sb, 0x10, free_inodes);
-        set32(sb, 0x30, now.sec as u32);
-        if csum {
-            let crc = crc32c(!0, &sb[..superblock::CHECKSUM_AT]);
-            set32(sb, superblock::CHECKSUM_AT, crc);
-        }
-        Ok(())
+        self.edit_sb(|sb| {
+            set32(sb, 0x0C, free_blocks as u32);
+            if is_64bit {
+                set32(sb, 0x158, (free_blocks >> 32) as u32);
+            }
+            set32(sb, 0x10, free_inodes);
+            set32(sb, 0x30, now.sec as u32);
+            if csum {
+                let crc = crc32c(!0, &sb[..superblock::CHECKSUM_AT]);
+                set32(sb, superblock::CHECKSUM_AT, crc);
+            }
+        })
     }
 
     /// Records the time of the change being made.
@@ -453,7 +448,7 @@ impl<S: BlockDevice> Filesystem<S> {
         }
         let (orphans, cut_after) = self.orphan_chain()?;
         self.state = Some(State {
-            txn: Txn::default(),
+            txn: Txn::new(),
             committed: BTreeMap::new(),
             freed: Runs::default(),
             in_flight: None,
@@ -478,14 +473,15 @@ impl<S: BlockDevice> Filesystem<S> {
             .state
             .as_ref()
             .is_some_and(|state| state.journal.is_some());
-        let sb = self.sb_mut()?;
-        if has_journal {
-            let incompat = le32(sb, 0x60) | INCOMPAT_RECOVER;
-            set32(sb, 0x60, incompat);
-        }
-        set32(sb, 0x2C, now.sec as u32);
-        let count = le16(sb, 0x34).wrapping_add(1);
-        set16(sb, 0x34, count);
+        self.edit_sb(|sb| {
+            if has_journal {
+                let incompat = le32(sb, 0x60) | INCOMPAT_RECOVER;
+                set32(sb, 0x60, incompat);
+            }
+            set32(sb, 0x2C, now.sec as u32);
+            let count = le16(sb, 0x34).wrapping_add(1);
+            set16(sb, 0x34, count);
+        })?;
         self.finish_transaction()
     }
 }

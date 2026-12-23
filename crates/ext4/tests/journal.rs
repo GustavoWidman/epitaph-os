@@ -358,6 +358,7 @@ struct Reads {
 
 impl BlockSource for Reads {
     type Bytes = Vec<u8>;
+    type Locks = rw::locks::Checked;
 
     fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>, Error> {
         self.blocks.borrow_mut().insert(offset / BS as u64);

@@ -302,7 +302,7 @@ impl<S: BlockSource> Filesystem<S> {
         &self,
         inode: &Inode,
         node: &[u8],
-        bytes: Option<&crate::Bytes<'_, S::Bytes>>,
+        bytes: Option<&crate::Bytes<S::Bytes>>,
         depth: Option<u16>,
         range: (u64, u64),
         block: u64,

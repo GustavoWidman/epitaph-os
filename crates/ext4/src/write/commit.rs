@@ -12,9 +12,9 @@ use alloc::vec::Vec;
 
 use super::{InFlight, State};
 use crate::crc::crc32c;
-use crate::journal::{Block, BlockWrite};
+use crate::journal::BlockWrite;
 use crate::superblock::{self, INCOMPAT_RECOVER};
-use crate::{le32, set32, BlockDevice, BlockSource, Error, Filesystem};
+use crate::{le32, set32, BlockDevice, BlockSource, Error, Filesystem, Locks};
 
 /// A committed transaction on its way to the disk, from
 /// [`Filesystem::prepare_commit`]: [`Commit::write`] writes it, then
@@ -99,7 +99,7 @@ impl Checkpoint {
     }
 }
 
-impl State {
+impl<L: Locks> State<L> {
     /// The blocks the running transaction freed that a transaction in the
     /// log holds a copy of: each needs a revoke record.
     fn revokes(&self) -> Vec<u64> {
@@ -144,7 +144,7 @@ impl<S: BlockSource> Filesystem<S> {
         let Some(journal) = &state.journal else {
             return false;
         };
-        let blocks = state.txn.blocks.len().max(self.transaction_limit());
+        let blocks = state.txn.len().max(self.transaction_limit());
         !journal.is_empty()
             && (journal.free() as usize) < journal.log_blocks(blocks, state.revokes().len())
     }
@@ -175,7 +175,7 @@ impl<S: BlockDevice> Filesystem<S> {
     /// the transaction runs on then, for a later commit.
     pub fn prepare_commit(&mut self) -> Result<Option<Commit>, Error> {
         let state = self.state()?;
-        if state.txn.blocks.is_empty() {
+        if state.txn.len() == 0 {
             return Ok(None);
         }
         if state.in_flight.is_some() {
@@ -204,7 +204,7 @@ impl<S: BlockDevice> Filesystem<S> {
         let block = superblock::OFFSET >> self.sb.block_shift;
         match self.state()?.latest(block) {
             Some(_) => Ok(()),
-            None => self.sb_mut().map(drop),
+            None => self.edit_sb(|_| ()),
         }
     }
 
@@ -213,12 +213,12 @@ impl<S: BlockDevice> Filesystem<S> {
         let bs = self.sb.block_size as u64;
         let state = self.state()?;
         let Some(journal) = &state.journal else {
-            let blocks = core::mem::take(&mut state.txn.blocks);
+            let blocks = state.txn.take();
             let writes = blocks
                 .iter()
-                .map(|(&block, bytes)| (block * bs, bytes.clone()))
+                .map(|(block, bytes)| (block * bs, bytes.clone()))
                 .collect();
-            state.committed = blocks;
+            state.committed = blocks.into_iter().collect();
             let freed = core::mem::take(&mut state.freed);
             let runs = freed
                 .iter()
@@ -237,7 +237,7 @@ impl<S: BlockDevice> Filesystem<S> {
                 freed: runs,
             });
         };
-        let count = state.txn.blocks.len();
+        let count = state.txn.len();
         if journal.log_blocks(count, 0) > journal.capacity() as usize {
             return Err(Error::NoSpace);
         }
@@ -246,8 +246,7 @@ impl<S: BlockDevice> Filesystem<S> {
         }
         let state = self.state()?;
         let revokes = state.revokes();
-        let blocks: Vec<(u64, Block)> =
-            core::mem::take(&mut state.txn.blocks).into_iter().collect();
+        let blocks = state.txn.take();
         let now = (state.now.sec, state.now.nsec);
         let journal = state.journal.as_mut().ok_or(Error::Invalid)?;
         let logged = journal.log(&blocks, &revokes, now)?;
@@ -400,10 +399,10 @@ impl<S: BlockDevice> Filesystem<S> {
             set32(sb, superblock::CHECKSUM_AT, crc);
         }
         self.source.write_durable(&[(block << shift, &bytes)])?;
-        let sb = self.sb_mut()?;
-        let incompat = le32(sb, 0x60) | INCOMPAT_RECOVER;
-        set32(sb, 0x60, incompat);
-        Ok(())
+        self.edit_sb(|sb| {
+            let incompat = le32(sb, 0x60) | INCOMPAT_RECOVER;
+            set32(sb, 0x60, incompat);
+        })
     }
 
     /// Writes the transaction's blocks to their places, flushes, and starts
@@ -411,23 +410,17 @@ impl<S: BlockDevice> Filesystem<S> {
     /// with the log empty and free no blocks.
     pub(super) fn write_in_place(&mut self) -> Result<(), Error> {
         let bs = self.sb.block_size as u64;
-        let state = self.state.as_ref().ok_or(Error::Invalid)?;
-        let list: Vec<(u64, &[u8])> = state
-            .txn
-            .blocks
+        let state = self.state.as_mut().ok_or(Error::Invalid)?;
+        let blocks = state.txn.blocks();
+        let list: Vec<(u64, &[u8])> = blocks
             .iter()
-            .map(|(&block, bytes)| (block * bs, &bytes[..]))
+            .map(|(block, bytes)| (block * bs, &bytes[..]))
             .collect();
         if !list.is_empty() {
             self.source.write(&list)?;
         }
         self.source.flush()?;
-        self.state
-            .as_mut()
-            .ok_or(Error::Invalid)?
-            .txn
-            .blocks
-            .clear();
+        state.txn.take();
         Ok(())
     }
 
@@ -438,9 +431,10 @@ impl<S: BlockDevice> Filesystem<S> {
         self.commit()?;
         self.checkpoint()?;
         if self.state()?.journal.is_some() {
-            let sb = self.sb_mut()?;
-            let incompat = le32(sb, 0x60) & !INCOMPAT_RECOVER;
-            set32(sb, 0x60, incompat);
+            self.edit_sb(|sb| {
+                let incompat = le32(sb, 0x60) & !INCOMPAT_RECOVER;
+                set32(sb, 0x60, incompat);
+            })?;
         }
         self.finish_transaction()?;
         self.write_in_place()?;

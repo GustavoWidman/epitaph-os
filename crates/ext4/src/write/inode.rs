@@ -6,6 +6,7 @@ use crate::inode::{
     checksum, csum_seed, has_checksum_hi, Inode, BLOCK_AT, BLOCK_LEN, CHECKSUM_HI_AT,
     CHECKSUM_LO_AT, EXTENTS_FL, GOOD_OLD_SIZE, HUGE_FILE_FL,
 };
+use crate::superblock::Superblock;
 use crate::{le16, set16, set32, BlockSource, Error, FileType, Filesystem, Time};
 
 /// The largest `i_blocks` in 512-byte units without `HUGE_FILE_FL`.
@@ -31,6 +32,81 @@ pub(crate) fn empty_extent_root() -> [u8; BLOCK_LEN] {
     set16(&mut block, 0, EXTENT_MAGIC);
     set16(&mut block, 4, 4);
     block
+}
+
+/// Writes `inode` into `raw`, its slot: every field `Inode` carries, over the
+/// bytes there, so fields it does not carry keep their values; then the
+/// checksum.
+fn encode(sb: &Superblock, inode: &Inode, raw: &mut [u8]) -> Result<(), Error> {
+    let size = raw.len();
+    let huge_file = sb.huge_file;
+    let is_64bit = sb.is_64bit;
+    let csum = sb.csum_seed.is_some();
+    if inode.blocks > BLOCKS_MAX || (!huge_file && inode.blocks > u32::MAX as u64) {
+        return Err(Error::FileTooBig);
+    }
+    let extra = if size > GOOD_OLD_SIZE {
+        le16(raw, 0x80) as usize
+    } else {
+        0
+    };
+    let area = size - GOOD_OLD_SIZE - extra;
+    if !inode.ibody.is_empty() && inode.ibody.len() != area {
+        return Err(Error::Corrupt("inode attribute area"));
+    }
+    set16(raw, 0x00, inode.mode);
+    set16(raw, 0x02, inode.uid as u16);
+    set32(raw, 0x04, inode.size as u32);
+    let (atime, atime_extra) = encode_time(inode.atime);
+    let (ctime, ctime_extra) = encode_time(inode.ctime);
+    let (mtime, mtime_extra) = encode_time(inode.mtime);
+    set32(raw, 0x08, atime);
+    set32(raw, 0x0C, ctime);
+    set32(raw, 0x10, mtime);
+    set32(raw, 0x14, inode.dtime);
+    set16(raw, 0x18, inode.gid as u16);
+    set16(raw, 0x1A, inode.links);
+    set32(raw, 0x1C, inode.blocks as u32);
+    set32(raw, 0x20, inode.flags & !HUGE_FILE_FL);
+    raw[BLOCK_AT..BLOCK_AT + BLOCK_LEN].copy_from_slice(&inode.block);
+    set32(raw, 0x64, inode.generation);
+    set32(raw, 0x68, inode.file_acl as u32);
+    set32(raw, 0x6C, (inode.size >> 32) as u32);
+    set16(raw, 0x74, (inode.blocks >> 32) as u16);
+    if is_64bit {
+        set16(raw, 0x76, (inode.file_acl >> 32) as u16);
+    }
+    set16(raw, 0x78, (inode.uid >> 16) as u16);
+    set16(raw, 0x7A, (inode.gid >> 16) as u16);
+    let fits = |end: usize| end <= GOOD_OLD_SIZE + extra;
+    if fits(0x88) {
+        set32(raw, 0x84, ctime_extra);
+    }
+    if fits(0x8C) {
+        set32(raw, 0x88, mtime_extra);
+    }
+    if fits(0x90) {
+        set32(raw, 0x8C, atime_extra);
+    }
+    if fits(0x98) {
+        let (crtime, crtime_extra) = encode_time(inode.crtime.unwrap_or_default());
+        set32(raw, 0x90, crtime);
+        set32(raw, 0x94, crtime_extra);
+    }
+    let area = &mut raw[GOOD_OLD_SIZE + extra..];
+    if inode.ibody.is_empty() {
+        area.fill(0);
+    } else {
+        area.copy_from_slice(&inode.ibody);
+    }
+    if csum {
+        let sum = checksum(inode.csum_seed, raw, extra);
+        set16(raw, CHECKSUM_LO_AT, sum as u16);
+        if size > GOOD_OLD_SIZE && has_checksum_hi(extra) {
+            set16(raw, CHECKSUM_HI_AT, (sum >> 16) as u16);
+        }
+    }
+    Ok(())
 }
 
 impl<S: BlockSource> Filesystem<S> {
@@ -72,84 +148,18 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Brings the block of inode `ino` into the transaction, so that
     /// [`Filesystem::write_inode`] cannot fail after other changes.
-    pub(crate) fn ready_inode(&mut self, ino: u32) -> Result<(), Error> {
+    pub(crate) fn ready_inode(&self, ino: u32) -> Result<(), Error> {
         let (block, _) = self.inode_location(ino)?;
-        self.block_mut(block).map(drop)
+        self.ready(block)
     }
 
-    /// Writes `inode` into its slot: every field `Inode` carries, over the
-    /// bytes there, so fields it does not carry keep their values; then the
-    /// checksum.
-    pub(crate) fn write_inode(&mut self, inode: &Inode) -> Result<(), Error> {
+    /// Writes `inode` into its slot.
+    pub(crate) fn write_inode(&self, inode: &Inode) -> Result<(), Error> {
         let (block, at) = self.inode_location(inode.ino)?;
         let size = self.sb.inode_size as usize;
-        let huge_file = self.sb.huge_file;
-        let is_64bit = self.sb.is_64bit;
-        let csum = self.sb.csum_seed.is_some();
-        if inode.blocks > BLOCKS_MAX || (!huge_file && inode.blocks > u32::MAX as u64) {
-            return Err(Error::FileTooBig);
-        }
-        let raw = &mut self.block_mut(block)?[at..at + size];
-        set16(raw, 0x00, inode.mode);
-        set16(raw, 0x02, inode.uid as u16);
-        set32(raw, 0x04, inode.size as u32);
-        let (atime, atime_extra) = encode_time(inode.atime);
-        let (ctime, ctime_extra) = encode_time(inode.ctime);
-        let (mtime, mtime_extra) = encode_time(inode.mtime);
-        set32(raw, 0x08, atime);
-        set32(raw, 0x0C, ctime);
-        set32(raw, 0x10, mtime);
-        set32(raw, 0x14, inode.dtime);
-        set16(raw, 0x18, inode.gid as u16);
-        set16(raw, 0x1A, inode.links);
-        set32(raw, 0x1C, inode.blocks as u32);
-        set32(raw, 0x20, inode.flags & !HUGE_FILE_FL);
-        raw[BLOCK_AT..BLOCK_AT + BLOCK_LEN].copy_from_slice(&inode.block);
-        set32(raw, 0x64, inode.generation);
-        set32(raw, 0x68, inode.file_acl as u32);
-        set32(raw, 0x6C, (inode.size >> 32) as u32);
-        set16(raw, 0x74, (inode.blocks >> 32) as u16);
-        if is_64bit {
-            set16(raw, 0x76, (inode.file_acl >> 32) as u16);
-        }
-        set16(raw, 0x78, (inode.uid >> 16) as u16);
-        set16(raw, 0x7A, (inode.gid >> 16) as u16);
-        let extra = if size > GOOD_OLD_SIZE {
-            le16(raw, 0x80) as usize
-        } else {
-            0
-        };
-        let fits = |end: usize| end <= GOOD_OLD_SIZE + extra;
-        if fits(0x88) {
-            set32(raw, 0x84, ctime_extra);
-        }
-        if fits(0x8C) {
-            set32(raw, 0x88, mtime_extra);
-        }
-        if fits(0x90) {
-            set32(raw, 0x8C, atime_extra);
-        }
-        if fits(0x98) {
-            let (crtime, crtime_extra) = encode_time(inode.crtime.unwrap_or_default());
-            set32(raw, 0x90, crtime);
-            set32(raw, 0x94, crtime_extra);
-        }
-        let area = &mut raw[GOOD_OLD_SIZE + extra..];
-        if inode.ibody.is_empty() {
-            area.fill(0);
-        } else if inode.ibody.len() == area.len() {
-            area.copy_from_slice(&inode.ibody);
-        } else {
-            return Err(Error::Corrupt("inode attribute area"));
-        }
-        if csum {
-            let sum = checksum(inode.csum_seed, raw, extra);
-            set16(raw, CHECKSUM_LO_AT, sum as u16);
-            if size > GOOD_OLD_SIZE && has_checksum_hi(extra) {
-                set16(raw, CHECKSUM_HI_AT, (sum >> 16) as u16);
-            }
-        }
-        Ok(())
+        self.edit(block, |bytes| {
+            encode(&self.sb, inode, &mut bytes[at..at + size])
+        })?
     }
 
     /// A new inode `ino` of `file_type` with `perm`, `uid` and `gid`,
@@ -175,11 +185,13 @@ impl<S: BlockSource> Filesystem<S> {
         } else {
             0
         };
-        let raw = &mut self.block_mut(block)?[at..at + size];
-        raw.fill(0);
-        if size > GOOD_OLD_SIZE {
-            set16(raw, 0x80, extra as u16);
-        }
+        self.edit(block, |bytes| {
+            let raw = &mut bytes[at..at + size];
+            raw.fill(0);
+            if size > GOOD_OLD_SIZE {
+                set16(raw, 0x80, extra as u16);
+            }
+        })?;
         let state = self.state()?;
         let generation = state.generation;
         state.generation = generation.wrapping_mul(1_103_515_245).wrapping_add(12_345);

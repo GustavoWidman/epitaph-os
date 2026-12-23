@@ -226,12 +226,13 @@ impl<S: BlockSource> Filesystem<S> {
             self.free_blocks(number, 1)?;
         } else {
             let seed = self.sb.csum_seed;
-            let block = self.block_mut(number)?;
-            set32(block, 4, refcount - 1);
-            if let Some(seed) = seed {
-                let sum = block_checksum(seed, number, block);
-                set32(block, BLOCK_CHECKSUM_AT, sum);
-            }
+            self.edit(number, |block| {
+                set32(block, 4, refcount - 1);
+                if let Some(seed) = seed {
+                    let sum = block_checksum(seed, number, block);
+                    set32(block, BLOCK_CHECKSUM_AT, sum);
+                }
+            })?;
         }
         inode.file_acl = 0;
         inode.blocks = inode.blocks.saturating_sub(self.sectors_per_block());
@@ -269,7 +270,7 @@ impl<S: BlockSource> Filesystem<S> {
         } else {
             if shared {
                 // Before the allocation, so that nothing fails after it.
-                self.block_mut(inode.file_acl)?;
+                self.ready(inode.file_acl)?;
             }
             let goal = self.inode_goal(inode.ino);
             let (number, _) = self.alloc_blocks(goal, 1)?;
@@ -282,8 +283,7 @@ impl<S: BlockSource> Filesystem<S> {
             let sum = block_checksum(seed, number, &block);
             set32(&mut block, BLOCK_CHECKSUM_AT, sum);
         }
-        self.block_new(number)?.copy_from_slice(&block);
-        Ok(())
+        self.put(number, block)
     }
 
     /// Sets `name` to `value` on `inode`, or removes it when `value` is

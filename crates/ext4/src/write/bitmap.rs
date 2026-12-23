@@ -139,11 +139,11 @@ impl<S: BlockSource> Filesystem<S> {
     fn ready_group(&mut self, group: u32, g: &Group) -> Result<(), Error> {
         g.check_counts(&self.sb)?;
         let (block, _) = self.sb.desc_location(group)?;
-        self.block_mut(block).map(drop)
+        self.ready(block)
     }
 
     /// Writes `g`'s counts, flags and unused count into group `group`'s
-    /// descriptor and its checksum, and marks the group's bitmaps for their
+    /// descriptor, with its checksum, and marks the group's bitmaps for their
     /// checksums at commit.
     fn put_group(&mut self, group: u32, g: &Group) -> Result<(), Error> {
         // Only counts and flags change. The table locations were checked
@@ -152,35 +152,30 @@ impl<S: BlockSource> Filesystem<S> {
         let (block, at) = self.sb.desc_location(group)?;
         let size = self.sb.desc_size as usize;
         let wide = size >= 64;
-        let d = &mut self.block_mut(block)?[at..at + size];
-        set16(d, 0x0C, g.free_blocks as u16);
-        set16(d, 0x0E, g.free_inodes as u16);
-        set16(d, 0x10, g.used_dirs as u16);
-        set16(d, 0x12, g.flags);
-        set16(d, 0x1C, g.itable_unused as u16);
-        if wide {
-            set16(d, 0x2C, (g.free_blocks >> 16) as u16);
-            set16(d, 0x2E, (g.free_inodes >> 16) as u16);
-            set16(d, 0x30, (g.used_dirs >> 16) as u16);
-            set16(d, 0x32, (g.itable_unused >> 16) as u16);
-        }
-        self.seal_group(group)?;
+        self.edit(block, |bytes| {
+            let d = &mut bytes[at..at + size];
+            set16(d, 0x0C, g.free_blocks as u16);
+            set16(d, 0x0E, g.free_inodes as u16);
+            set16(d, 0x10, g.used_dirs as u16);
+            set16(d, 0x12, g.flags);
+            set16(d, 0x1C, g.itable_unused as u16);
+            if wide {
+                set16(d, 0x2C, (g.free_blocks >> 16) as u16);
+                set16(d, 0x2E, (g.free_inodes >> 16) as u16);
+                set16(d, 0x30, (g.used_dirs >> 16) as u16);
+                set16(d, 0x32, (g.itable_unused >> 16) as u16);
+            }
+            self.seal_group(group, d);
+        })?;
         self.state()?.dirty_groups.insert(group, g.clone());
         Ok(())
     }
 
-    /// Recomputes group `group`'s descriptor checksum.
-    fn seal_group(&mut self, group: u32) -> Result<(), Error> {
-        let (block, at) = self.sb.desc_location(group)?;
-        let size = self.sb.desc_size as usize;
-        let sum = {
-            let bytes = self.read_block(block)?;
-            desc_checksum(&self.sb, group, &bytes[at..at + size])
-        };
-        if let Some(sum) = sum {
-            set16(self.block_mut(block)?, at + DESC_CHECKSUM_AT, sum);
+    /// Recomputes the checksum of `d`, group `group`'s descriptor.
+    fn seal_group(&self, group: u32, d: &mut [u8]) {
+        if let Some(sum) = desc_checksum(&self.sb, group, d) {
+            set16(d, DESC_CHECKSUM_AT, sum);
         }
-        Ok(())
     }
 
     /// Recomputes the checksums that group `group`'s descriptor holds of
@@ -191,9 +186,9 @@ impl<S: BlockSource> Filesystem<S> {
             return Ok(());
         };
         let g = self.group(group)?;
-        let blocks = &self.state()?.txn.blocks;
-        let has_blocks = blocks.contains_key(&g.block_bitmap);
-        let has_inodes = blocks.contains_key(&g.inode_bitmap);
+        let txn = &self.running()?.txn;
+        let has_blocks = txn.contains(g.block_bitmap);
+        let has_inodes = txn.contains(g.inode_bitmap);
         let block_sum = if has_blocks && g.flags & BG_BLOCK_UNINIT == 0 {
             let bitmap = self.read_block(g.block_bitmap)?;
             Some(crc32c(
@@ -214,20 +209,22 @@ impl<S: BlockSource> Filesystem<S> {
         };
         let (block, at) = self.sb.desc_location(group)?;
         let size = self.sb.desc_size as usize;
-        let d = &mut self.block_mut(block)?[at..at + size];
-        if let Some(sum) = block_sum {
-            set16(d, 0x18, sum as u16);
-            if size >= 64 {
-                set16(d, 0x38, (sum >> 16) as u16);
+        self.edit(block, |bytes| {
+            let d = &mut bytes[at..at + size];
+            if let Some(sum) = block_sum {
+                set16(d, 0x18, sum as u16);
+                if size >= 64 {
+                    set16(d, 0x38, (sum >> 16) as u16);
+                }
             }
-        }
-        if let Some(sum) = inode_sum {
-            set16(d, 0x1A, sum as u16);
-            if size >= 64 {
-                set16(d, 0x3A, (sum >> 16) as u16);
+            if let Some(sum) = inode_sum {
+                set16(d, 0x1A, sum as u16);
+                if size >= 64 {
+                    set16(d, 0x3A, (sum >> 16) as u16);
+                }
             }
-        }
-        self.seal_group(group)
+            self.seal_group(group, d);
+        })
     }
 
     pub(super) fn group_first_block(&self, group: u32) -> u64 {
@@ -288,7 +285,7 @@ impl<S: BlockSource> Filesystem<S> {
         let mut g = self.group(group)?;
         if g.flags & BG_BLOCK_UNINIT != 0 {
             let bitmap = self.initial_block_bitmap(group, &g);
-            self.block_new(g.block_bitmap)?.copy_from_slice(&bitmap);
+            self.put(g.block_bitmap, bitmap)?;
             g.flags &= !BG_BLOCK_UNINIT;
             self.put_group(group, &g)?;
         }
@@ -302,7 +299,7 @@ impl<S: BlockSource> Filesystem<S> {
         if g.flags & BG_INODE_UNINIT != 0 {
             let mut bitmap = alloc::vec![0u8; self.sb.block_size as usize];
             set_padding(&mut bitmap, self.sb.inodes_per_group as usize);
-            self.block_new(g.inode_bitmap)?.copy_from_slice(&bitmap);
+            self.put(g.inode_bitmap, bitmap)?;
             g.flags &= !BG_INODE_UNINIT;
             g.itable_unused = self.sb.inodes_per_group;
             self.put_group(group, &g)?;
@@ -436,8 +433,9 @@ impl<S: BlockSource> Filesystem<S> {
             .ok_or(Error::Corrupt("group free block count"))?;
         self.ready_group(group, &g)?;
         let from = (start - self.group_first_block(group)) as usize;
-        let bitmap = self.block_mut(g.block_bitmap)?;
-        set_bits(bitmap, from..from + len as usize, true);
+        self.edit(g.block_bitmap, |bitmap| {
+            set_bits(bitmap, from..from + len as usize, true)
+        })?;
         self.put_group(group, &g)?;
         self.free_blocks -= len;
         Ok((start, len))
@@ -527,7 +525,7 @@ impl<S: BlockSource> Filesystem<S> {
         }
         for (group, bits) in self.by_group(start, len) {
             let mut g = self.ready_block_bitmap(group)?;
-            if !all_set(self.block_mut(g.block_bitmap)?, bits.clone()) {
+            if !self.edit(g.block_bitmap, |bitmap| all_set(bitmap, bits.clone()))? {
                 return Err(Error::Corrupt("freeing a free block"));
             }
             g.free_blocks += bits.len() as u32;
@@ -550,28 +548,24 @@ impl<S: BlockSource> Filesystem<S> {
     pub(crate) fn release_blocks(&mut self, start: u64, len: u64) -> Result<(), Error> {
         for (group, bits) in self.by_group(start, len) {
             let mut g = self.group(group)?;
-            let bitmap = self.block_mut(g.block_bitmap)?;
+            g.free_blocks += bits.len() as u32;
+            let was_set = self.edit(g.block_bitmap, |bitmap| {
+                let was_set = all_set(bitmap, bits.clone());
+                if was_set {
+                    set_bits(bitmap, bits, false);
+                }
+                was_set
+            })?;
             // A damaged file may name a block twice.
-            if !all_set(bitmap, bits.clone()) {
+            if !was_set {
                 return Err(Error::Corrupt("freeing a free block"));
             }
-            g.free_blocks += bits.len() as u32;
-            set_bits(bitmap, bits, false);
             self.put_group(group, &g)?;
         }
         self.free_blocks += len;
         self.verified.forget(start, len);
         let state = self.state()?;
-        let stale: Vec<u64> = state
-            .txn
-            .blocks
-            .range(start..start + len)
-            .map(|(&b, _)| b)
-            .collect();
-        for block in stale {
-            state.txn.blocks.remove(&block);
-            state.txn.leaves.remove(&block);
-        }
+        state.txn.drop_blocks(start..start + len);
         state.freed.insert(start, len);
         Ok(())
     }
@@ -640,7 +634,7 @@ impl<S: BlockSource> Filesystem<S> {
                 g.itable_unused = ipg - index as u32 - 1;
             }
             self.ready_group(group, &g)?;
-            set_bit(self.block_mut(g.inode_bitmap)?, index, true);
+            self.edit(g.inode_bitmap, |bitmap| set_bit(bitmap, index, true))?;
             self.put_group(group, &g)?;
             self.free_inodes -= 1;
             return Ok(ino);
@@ -652,7 +646,7 @@ impl<S: BlockSource> Filesystem<S> {
     pub(crate) fn free_inode(&mut self, ino: u32, dir: bool) -> Result<(), Error> {
         let (group, index, g) = self.ready_to_free_inode(ino, dir)?;
         self.state()?.above.forget(ino);
-        set_bit(self.block_mut(g.inode_bitmap)?, index, false);
+        self.edit(g.inode_bitmap, |bitmap| set_bit(bitmap, index, false))?;
         self.put_group(group, &g)?;
         self.free_inodes += 1;
         Ok(())
@@ -671,7 +665,7 @@ impl<S: BlockSource> Filesystem<S> {
         let group = (ino - 1) / ipg;
         let index = ((ino - 1) % ipg) as usize;
         let mut g = self.ready_inode_bitmap(group)?;
-        if !bit(self.block_mut(g.inode_bitmap)?, index) {
+        if !self.edit(g.inode_bitmap, |bitmap| bit(bitmap, index))? {
             return Err(Error::Corrupt("freeing a free inode"));
         }
         g.free_inodes += 1;

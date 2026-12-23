@@ -30,6 +30,8 @@
 
 extern crate alloc;
 
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 #[cfg(feature = "craft")]
@@ -40,6 +42,7 @@ mod dir;
 mod hash;
 mod inode;
 mod journal;
+mod locks;
 mod superblock;
 mod write;
 mod xattr;
@@ -49,6 +52,7 @@ use core::fmt;
 pub use data::Mapping;
 pub use dir::{DirEntry, Entry};
 pub use inode::{Inode, Time, CHANGEABLE_FLAGS, VISIBLE_FLAGS};
+pub use locks::{Lock, Locks};
 pub use write::{
     Attr, Checkpoint, Commit, Named, NewNode, NodeKind, Rename, Renamed, Run, Trim, Trimming,
     XattrSet,
@@ -121,6 +125,8 @@ impl fmt::Display for Error {
 /// so a read costs no copy.
 pub trait BlockSource {
     type Bytes: core::ops::Deref<Target = [u8]>;
+    /// What a filesystem on this source keeps its state under.
+    type Locks: Locks;
 
     /// `len` bytes at byte `offset` of the filesystem. Both are multiples
     /// of 1024 and the range never crosses a 4096-byte boundary.
@@ -272,7 +278,7 @@ pub struct Filesystem<S: BlockSource> {
     /// What a mounted filesystem keeps to write; `None` for [`open`].
     ///
     /// [`open`]: Filesystem::open
-    state: Option<write::State>,
+    state: Option<write::State<S::Locks>>,
     verified: Verified,
 }
 
@@ -342,18 +348,18 @@ impl Verified {
 /// Bytes the reader holds: from the source, with the number of the block
 /// they lie in, or from a block this writer changed that is not yet in its
 /// place, in the running transaction or committed.
-pub(crate) enum Bytes<'a, B> {
+pub(crate) enum Bytes<B> {
     Source(B, u64),
-    Txn(&'a [u8]),
+    Txn(Arc<Vec<u8>>, core::ops::Range<usize>),
 }
 
-impl<B: core::ops::Deref<Target = [u8]>> core::ops::Deref for Bytes<'_, B> {
+impl<B: core::ops::Deref<Target = [u8]>> core::ops::Deref for Bytes<B> {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
         match self {
             Self::Source(bytes, _) => bytes,
-            Self::Txn(bytes) => bytes,
+            Self::Txn(bytes, range) => &bytes[range.clone()],
         }
     }
 }
@@ -364,12 +370,12 @@ impl<S: BlockSource> Filesystem<S> {
     /// `Checksum(what)` when it fails.
     pub(crate) fn verify<B: core::ops::Deref<Target = [u8]>>(
         &self,
-        bytes: &Bytes<'_, B>,
+        bytes: &Bytes<B>,
         what: &'static str,
         holds: impl FnOnce(&[u8]) -> bool,
     ) -> Result<(), Error> {
         let block = match bytes {
-            Bytes::Txn(_) => return Ok(()),
+            Bytes::Txn(..) => return Ok(()),
             Bytes::Source(_, block) if self.verified.contains(*block) => return Ok(()),
             Bytes::Source(_, block) => *block,
         };
@@ -528,12 +534,12 @@ impl<S: BlockSource> Filesystem<S> {
     /// keeps them inside one filesystem block: from the running
     /// transaction if it changed that block, else from the blocks committed
     /// but not yet in their places.
-    fn read_bytes(&self, offset: u64, len: usize) -> Result<Bytes<'_, S::Bytes>, Error> {
+    fn read_bytes(&self, offset: u64, len: usize) -> Result<Bytes<S::Bytes>, Error> {
         if let Some(state) = &self.state {
             let block = offset >> self.sb.block_shift;
             if let Some(bytes) = state.latest(block) {
                 let start = (offset - (block << self.sb.block_shift)) as usize;
-                return Ok(Bytes::Txn(&bytes[start..start + len]));
+                return Ok(Bytes::Txn(bytes, start..start + len));
             }
         }
         let block = offset >> self.sb.block_shift;
@@ -541,7 +547,7 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// Filesystem block `block`.
-    pub(crate) fn read_block(&self, block: u64) -> Result<Bytes<'_, S::Bytes>, Error> {
+    pub(crate) fn read_block(&self, block: u64) -> Result<Bytes<S::Bytes>, Error> {
         if block >= self.sb.blocks_count {
             return Err(Error::Corrupt("block number"));
         }

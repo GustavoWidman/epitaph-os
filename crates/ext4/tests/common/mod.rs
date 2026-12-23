@@ -4,6 +4,10 @@
 
 #![allow(dead_code)]
 
+#[allow(clippy::duplicate_mod)] // Some tests use both helpers.
+#[path = "../locks/mod.rs"]
+mod locks;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,6 +38,7 @@ impl<'a> Disk<'a> {
 
 impl<'a> BlockSource for Disk<'a> {
     type Bytes = &'a [u8];
+    type Locks = locks::Checked;
 
     fn read(&self, offset: u64, len: usize) -> Result<&'a [u8], Error> {
         assert!(

@@ -95,9 +95,11 @@ use super::{
 
 mod fiemap;
 mod freeze;
+mod locks;
 mod shift;
 mod trim;
 pub use fiemap::{fiemap, start_swap};
+pub use locks::Waiting;
 
 const PAGE: u64 = PAGE_SIZE as u64;
 /// Files whose writeback is in flight at once.
@@ -172,6 +174,7 @@ impl Deref for Bytes {
 
 impl BlockSource for Source {
     type Bytes = Bytes;
+    type Locks = Waiting;
 
     fn read(&self, offset: u64, len: usize) -> Result<Bytes, Error> {
         let start = (offset % PAGE) as usize;

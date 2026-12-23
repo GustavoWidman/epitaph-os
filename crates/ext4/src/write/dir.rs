@@ -152,9 +152,9 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// A leaf read from the transaction is already trusted. A hundred
     /// edits to the same leaf need just one checksum, before commit.
-    fn changed_leaf(&mut self, dir: &Inode, physical: u64) -> Result<(), Error> {
+    fn changed_leaf(&self, dir: &Inode, physical: u64) -> Result<(), Error> {
         if self.csum() {
-            self.state()?.txn.leaves.insert(physical, dir.csum_seed);
+            self.running()?.txn.changed_leaf(physical, dir.csum_seed);
         }
         Ok(())
     }
@@ -192,11 +192,12 @@ impl<S: BlockSource> Filesystem<S> {
         let Some((at, used, len)) = space else {
             return Ok(false);
         };
-        let block = self.block_mut(physical)?;
-        if used != 0 {
-            set16(block, at + 4, used as u16);
-        }
-        put_entry(block, at + used, ino, len, name, file_type);
+        self.edit(physical, |block| {
+            if used != 0 {
+                set16(block, at + 4, used as u16);
+            }
+            put_entry(block, at + used, ino, len, name, file_type);
+        })?;
         self.changed_leaf(dir, physical)?;
         Ok(true)
     }
@@ -259,7 +260,7 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Adds `count` blocks at the end of `dir` and returns the logical and
     /// the disk block of each, for the caller to fill with
-    /// [`Filesystem::block_new`]. Changes nothing when it fails.
+    /// [`Filesystem::put`]. Changes nothing when it fails.
     fn dir_grow(&mut self, dir: &mut Inode, count: usize) -> Result<Vec<(u64, u64)>, Error> {
         let bs = self.sb.block_size as u64;
         let first = dir.size / bs;
@@ -303,11 +304,10 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// Adds one block at the end of `dir`, with `block` in it.
-    fn dir_append(&mut self, dir: &mut Inode, block: &[u8]) -> Result<(), Error> {
-        for (_, physical) in self.dir_grow(dir, 1)? {
-            self.block_new(physical)?.copy_from_slice(block);
-        }
-        Ok(())
+    fn dir_append(&mut self, dir: &mut Inode, block: Vec<u8>) -> Result<(), Error> {
+        let grown = self.dir_grow(dir, 1)?.pop();
+        let (_, physical) = grown.ok_or(Error::Corrupt("directory size"))?;
+        self.put(physical, block)
     }
 
     /// The first block of the group inode `ino` is in, where its data
@@ -325,7 +325,7 @@ impl<S: BlockSource> Filesystem<S> {
         put_entry(&mut block, 0, dir.ino, DOT_LEN, b".", kind);
         put_entry(&mut block, DOT_LEN, parent, region - DOT_LEN, b"..", kind);
         self.seal_leaf(dir, &mut block);
-        self.dir_append(dir, &block)
+        self.dir_append(dir, block)
     }
 
     /// Turns the inline directory `dir` into one with a block holding its
@@ -402,7 +402,7 @@ impl<S: BlockSource> Filesystem<S> {
         let mut block = alloc::vec![0u8; bs as usize];
         put_entry(&mut block, 0, ino, region, name, file_type);
         self.seal_leaf(dir, &mut block);
-        self.dir_append(dir, &block)
+        self.dir_append(dir, block)
     }
 
     fn hash_kind(&self) -> HashKind {
@@ -468,12 +468,12 @@ impl<S: BlockSource> Filesystem<S> {
         let mut index: Vec<(u32, u64)> = Vec::new();
         let mut previous_last: Option<u32> = None;
         // All that can fail comes before the first change.
-        self.block_mut(root_physical)?;
+        self.ready(root_physical)?;
         let blocks = self.dir_grow(dir, leaves.len())?;
         for (leaf, (logical, physical)) in leaves.iter().zip(blocks) {
             let mut block = alloc::vec![0u8; self.sb.block_size as usize];
             self.pack_leaf(dir, &mut block, leaf);
-            self.block_new(physical)?.copy_from_slice(&block);
+            self.put(physical, block)?;
             let first = leaf[0].hash;
             let key = first | u32::from(previous_last == Some(first));
             index.push((key, logical));
@@ -499,8 +499,7 @@ impl<S: BlockSource> Filesystem<S> {
             set32(&mut root, at + 4, logical as u32);
         }
         self.seal_index(dir, &mut root, ROOT_ENTRIES_AT);
-        self.block_new(root_physical)?.copy_from_slice(&root);
-        Ok(())
+        self.put(root_physical, root)
     }
 
     /// The htree path to the leaf for `hash`: each index level's block,
@@ -584,15 +583,15 @@ impl<S: BlockSource> Filesystem<S> {
         // All that can fail comes before the first change: the blocks that
         // change are in the transaction, and those the split needs are there.
         let index = self.index_change(dir, &path)?;
-        self.block_mut(physical)?;
+        self.ready(physical)?;
         let mut blocks = self.dir_grow(dir, 1 + index.new_blocks)?.into_iter();
         let mut new_block = || blocks.next().ok_or(Error::Corrupt("htree split"));
         let (new_leaf, new_physical) = new_block()?;
-        let mut block = alloc::vec![0u8; self.sb.block_size as usize];
-        self.pack_leaf(dir, &mut block, &entries);
-        self.block_mut(physical)?.copy_from_slice(&block);
-        self.pack_leaf(dir, &mut block, &upper);
-        self.block_new(new_physical)?.copy_from_slice(&block);
+        for (physical, entries) in [(physical, &entries), (new_physical, &upper)] {
+            let mut block = alloc::vec![0u8; self.sb.block_size as usize];
+            self.pack_leaf(dir, &mut block, entries);
+            self.put(physical, block)?;
+        }
         self.dx_insert(dir, &path, &index, (key, new_leaf), &mut new_block)
     }
 
@@ -617,7 +616,7 @@ impl<S: BlockSource> Filesystem<S> {
         };
         for level in path.iter().rev().take(full + 1) {
             let physical = self.dir_physical(dir, level.block)?;
-            self.block_mut(physical)?;
+            self.ready(physical)?;
             change.physical.push(physical);
         }
         Ok(change)
@@ -644,8 +643,7 @@ impl<S: BlockSource> Filesystem<S> {
             if count < dx_limit(bs, entries, self.csum()) {
                 insert_index(&mut block, entries, at, new);
                 self.seal_index(dir, &mut block, entries);
-                self.block_mut(physical)?.copy_from_slice(&block);
-                return Ok(());
+                return self.put(physical, block);
             }
             let (node_logical, node_physical) = new_block()?;
             // A full root keeps one entry, for the node that takes all of
@@ -676,9 +674,9 @@ impl<S: BlockSource> Filesystem<S> {
                 None => insert_index(&mut block, entries, at, new),
             }
             self.seal_index(dir, &mut node, NODE_ENTRIES_AT);
-            self.block_new(node_physical)?.copy_from_slice(&node);
+            self.put(node_physical, node)?;
             self.seal_index(dir, &mut block, entries);
-            self.block_mut(physical)?.copy_from_slice(&block);
+            self.put(physical, block)?;
             new = (moved_key, node_logical);
         }
         Ok(())
@@ -759,10 +757,13 @@ impl<S: BlockSource> Filesystem<S> {
     ) -> Result<Undo, Error> {
         match region {
             Region::Block(physical) => {
-                let head = &mut self.block_mut(physical)?[at..at + ENTRY_HEAD];
-                let mut old = [0; ENTRY_HEAD];
-                old.copy_from_slice(head);
-                edit(head);
+                let old = self.edit(physical, |block| {
+                    let head = &mut block[at..at + ENTRY_HEAD];
+                    let mut old = [0; ENTRY_HEAD];
+                    old.copy_from_slice(head);
+                    edit(head);
+                    old
+                })?;
                 self.changed_leaf(dir, physical)?;
                 Ok(Undo::Head(physical, at, old))
             }
@@ -826,7 +827,9 @@ impl<S: BlockSource> Filesystem<S> {
     /// Takes back a change of one entry, the last that its block had.
     pub(crate) fn dir_undo(&mut self, undo: Undo) -> Result<(), Error> {
         if let Undo::Head(physical, at, old) = undo {
-            self.block_mut(physical)?[at..at + ENTRY_HEAD].copy_from_slice(&old);
+            self.edit(physical, |block| {
+                block[at..at + ENTRY_HEAD].copy_from_slice(&old)
+            })?;
         }
         Ok(())
     }
@@ -840,7 +843,7 @@ impl<S: BlockSource> Filesystem<S> {
         }
         self.parent(dir)?;
         let physical = self.dir_physical(dir, 0)?;
-        let second = le16(self.block_mut(physical)?, 4) as usize;
+        let second = self.edit(physical, |block| le16(block, 4))? as usize;
         Ok(Dots::Block(physical, second))
     }
 
@@ -874,8 +877,7 @@ impl<S: BlockSource> Filesystem<S> {
         } else {
             self.seal_leaf(dir, &mut block);
         }
-        self.block_mut(physical)?.copy_from_slice(&block);
-        Ok(())
+        self.put(physical, block)
     }
 
     /// Whether `dir` holds nothing but `.` and `..`.
