@@ -12,20 +12,22 @@
 //! copy, whose `clock_gettime` is the system call, as only the kernel knows
 //! what their clocks say.
 
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 use core::{
     ptr, slice,
     sync::atomic::{fence, AtomicU32, AtomicU64, Ordering},
 };
 
 use abi::Errno;
+use handover::parts::Contents;
 use spin::Once;
 
 use crate::{
     mm::{
-        user::{AddressSpace, KernelPages, MemoryObject, Placement, VmaName},
-        VirtAddr, PAGE_SIZE,
+        user::{arrive::KeptPages, AddressSpace, KernelPages, MemoryObject, Placement, VmaName},
+        PhysAddr, VirtAddr, PAGE_SIZE,
     },
+    random,
     time::{self, Params},
 };
 
@@ -79,7 +81,23 @@ impl Data {
     fn of(pages: &KernelPages) -> &Data {
         // SAFETY: the frame is the vDSO's for good, starts zeroed, and the
         // kernel only ever uses it as this, through atomics.
-        unsafe { &*pages.frame(0).to_virt().as_ptr::<Data>() }
+        unsafe { Data::at(pages.frame(0)) }
+    }
+
+    /// # Safety
+    ///
+    /// `frame` is the data page of a vDSO for good.
+    unsafe fn at(frame: PhysAddr) -> &'static Data {
+        // SAFETY: the caller's.
+        unsafe { &*frame.to_virt().as_ptr::<Data>() }
+    }
+
+    /// Fills in what stays.
+    fn write_raw(&self) {
+        let (raw_base_ticks, raw_nanos_per_tick) = time::raw_params();
+        self.raw_base_ticks.store(raw_base_ticks, Ordering::Relaxed);
+        self.raw_nanos_per_tick
+            .store(raw_nanos_per_tick, Ordering::Relaxed);
     }
 
     /// There is one caller at a time.
@@ -153,10 +171,7 @@ fn copy() -> Option<KernelPages> {
         unsafe { ptr::copy_nonoverlapping(chunk.as_ptr(), to, chunk.len()) };
     }
     let data = Data::of(&pages);
-    let (raw_base_ticks, raw_nanos_per_tick) = time::raw_params();
-    data.raw_base_ticks.store(raw_base_ticks, Ordering::Relaxed);
-    data.raw_nanos_per_tick
-        .store(raw_nanos_per_tick, Ordering::Relaxed);
+    data.write_raw();
     data.write(time::params());
     Some(pages)
 }
@@ -188,10 +203,45 @@ pub fn init() {
     });
 }
 
+/// Those of earlier kernels that programs have mapped since.
+static KEPT: Once<Vec<(Arc<KeptPages>, &'static Data)>> = Once::new();
+
+/// Whether this kernel can write the data page of `pages`, if they are a vDSO.
+pub fn knows(pages: &KeptPages) -> bool {
+    match pages.contents() {
+        Contents::Vdso(layout) => *layout == LAYOUT,
+        Contents::File(_) => true,
+    }
+}
+
+/// Goes on with those of `objects` that are the vDSO of an earlier kernel, as
+/// their programs have looked up its functions. This kernel [knows](knows)
+/// them all. Runs once, before the programs do.
+pub fn keep<'a>(objects: impl Iterator<Item = &'a Arc<KeptPages>>) {
+    let is_vdso = |pages: &&Arc<KeptPages>| matches!(pages.contents(), Contents::Vdso(_));
+    let kept = objects.filter(is_vdso).filter_map(|pages| {
+        // SAFETY: the data page comes first, and stays with `pages`, which
+        // stay with `KEPT`.
+        let data = unsafe { Data::at(pages.first()?) };
+        // The last kernel may have stopped while it wrote.
+        let seq = data.seq.load(Ordering::Relaxed);
+        data.seq.store(seq.next_multiple_of(2), Ordering::Relaxed);
+        data.write_raw();
+        Some((pages.clone(), data))
+    });
+    KEPT.call_once(|| kept.collect());
+    time::wall::tell_vdso();
+    // The pool may have been seeded already.
+    if random::seeded() {
+        set_random_generation(random::generation());
+    }
+}
+
 /// The data pages of the copies, once there are any.
 fn data() -> impl Iterator<Item = &'static Data> {
     let vdso = VDSO.get().and_then(Option::as_ref).into_iter();
-    vdso.flat_map(|vdso| [&vdso.pages, &vdso.asking].map(|pages| Data::of(pages)))
+    let own = vdso.flat_map(|vdso| [&vdso.pages, &vdso.asking].map(|pages| Data::of(pages)));
+    own.chain(KEPT.get().into_iter().flatten().map(|(_, data)| *data))
 }
 
 /// Tells the programs that the kernel's generation of random keys is now
