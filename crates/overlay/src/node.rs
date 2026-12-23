@@ -733,7 +733,8 @@ impl Inode for Node {
             .is_some_and(|upper| upper.inode.awaits_access(times))
     }
 
-    /// Reads change nothing in a lower layer.
+    /// The mount of the overlay decides, not that of the layer. Reads change
+    /// nothing in a lower layer.
     fn accessed(&self, times: AccessTimes) {
         let upper = self.body.read().upper.as_ref().map(|it| it.inode.clone());
         if let Some(upper) = upper {
