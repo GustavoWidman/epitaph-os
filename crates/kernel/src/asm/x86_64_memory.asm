@@ -6,7 +6,7 @@
 # A copy of up to 32 bytes loads all of it before it stores any: the blocks
 # from the start and those from the end meet or overlap in the middle.
 
-.text
+.pushsection .text.memory, "ax", @progbits
 
 # memmove(rdi dst, rsi src, rdx len) -> dst.
 .balign 64
@@ -246,3 +246,5 @@ bcmp:
     jnz 4b
 6:  ret
 .size memcmp, .-memcmp
+
+.popsection

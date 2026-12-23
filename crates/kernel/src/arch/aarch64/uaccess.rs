@@ -9,7 +9,7 @@ use crate::uaccess::Copied;
 #[cfg(not(test))]
 core::arch::global_asm!(
     r#"
-    .text
+    .pushsection .text.memory, "ax", %progbits
     .global aarch64_uaccess_start
 aarch64_uaccess_start:
 
@@ -97,6 +97,7 @@ aarch64_uaccess_end:
 aarch64_uaccess_fault:
     mov x0, x2
     ret
+    .popsection
 "#
 );
 
