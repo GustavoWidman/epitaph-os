@@ -2,12 +2,14 @@
 //! CPU: a fault inside one resolves as a fault from user mode would, or
 //! ends the copy at the first byte out of reach.
 
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 use core::array;
 
 use super::{check, Test, TestResult};
 use crate::{
-    mm::user::{self, Access, AddressSpace, Backing, Placement, Protection, Sharing, VmaName},
+    mm::user::{
+        self, Access, AddressSpace, Advice, Backing, Placement, Protection, Sharing, VmaName,
+    },
     mm::{VirtAddr, PAGE_SIZE, USER_END},
     uaccess,
 };
@@ -18,6 +20,7 @@ const RW: Protection = Protection::READ.union(Protection::WRITE);
 pub(super) const TESTS: &[Test] = &[
     ("partial_copy", partial_copy),
     ("short_copies", short_copies),
+    ("every_distance", every_distance),
     ("read_only", read_only),
     ("no_access", no_access),
     ("copy_on_write", copy_on_write),
@@ -307,6 +310,76 @@ fn short_copies() -> TestResult {
                 check(
                     is_copy(&found, reachable),
                     "a short copy from user memory brought other bytes",
+                )?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Copies that meet a page out of reach at every distance from their start,
+/// however either side is aligned, stop at its first byte, which is the
+/// address they report. Once that page is there they go on from it.
+fn every_distance() -> TestResult {
+    const BEFORE: usize = PAGE_SIZE;
+    /// Less and more than what x86_64 leaves to `rep movsb`.
+    const BEHIND: [usize; 2] = [100, 4200];
+    const PAGES_BEHIND: u64 = BEHIND[1].div_ceil(PAGE_SIZE) as u64;
+    let discard = Advice::Discard { locked: false };
+    let data: Vec<u8> = (0..BEFORE + BEHIND[1] + 8)
+        .map(|at| (at % 251) as u8)
+        .collect();
+    let mut back = vec![0; data.len()];
+    let mut space = new_space()?;
+    let base = map(&mut space, 1 + PAGES_BEHIND, RW)?;
+    let border = base + PAGE;
+    loaded(space, |mm| {
+        // One byte at a time near the ends of what a round takes, and in steps
+        // that are no multiple of anything further away.
+        for before in (0..=300).chain((301..=BEFORE).step_by(61)) {
+            let from = before % 8;
+            let start = border - before as u64;
+            for (behind, is_there) in BEHIND
+                .into_iter()
+                .flat_map(|len| [(len, false), (len, true)])
+            {
+                let bytes = &data[from..from + before + behind];
+                mm.advise(border..border + PAGES_BEHIND * PAGE, discard)
+                    .map_err(|_| "madvise failed")?;
+                let mut faults = Vec::new();
+                let mut resolve = |address: VirtAddr| {
+                    let is_first = address.as_u64() < border;
+                    if !is_first {
+                        faults.push(address.as_u64());
+                    }
+                    (is_first || is_there) && mm.handle_fault(address, Access::Write).is_ok()
+                };
+                let whole = if is_there { bytes.len() } else { before };
+                let wrote = uaccess::copy_to_user_with(start, bytes, &mut resolve);
+                check(wrote == whole, "a copy to user memory ended elsewhere")?;
+                check(
+                    faults
+                        .iter()
+                        .all(|&address| address == border || is_there && address == border + PAGE),
+                    "a copy to user memory reported another address",
+                )?;
+                back[from..].fill(0);
+                faults.clear();
+                let read = &mut back[from..from + bytes.len()];
+                let mut resolve = |address: VirtAddr| {
+                    faults.push(address.as_u64());
+                    false
+                };
+                let took = uaccess::copy_from_user_with(start, read, &mut resolve);
+                check(took == whole, "a copy from user memory ended elsewhere")?;
+                check(
+                    faults.iter().all(|&address| address == border),
+                    "a copy from user memory reported another address",
+                )?;
+                check(read[..whole] == bytes[..whole], "a copy changed the bytes")?;
+                check(
+                    read[whole..].iter().all(|&byte| byte == 0),
+                    "a copy wrote past what it says",
                 )?;
             }
         }
