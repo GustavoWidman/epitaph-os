@@ -1226,7 +1226,7 @@ expect ^hello-42$
 | `kernel <kernel>` | Run only on `epitaph` or `linux` |
 | `arch <architecture>` | Run only on `x86_64` or `aarch64` |
 | `options <text>` | Add to the kernel's command line. The script gets a boot of its own |
-| `timeout <seconds>` | Time each later `expect` may wait; 20 by default |
+| `timeout <seconds>` | Time each later `expect` may wait; 20 by default. `timeout boot` is as long as the boot may take |
 | `expect <regex>` | Wait until the regex matches console output that no earlier `expect` consumed |
 | `send <text>` | Type the text and a newline |
 | `machine <name>` | Another board of QEMU's than the usual one, on aarch64 alone and in a boot of its own: `virt-el2`, whose firmware runs at EL2, `virt-unknown`, whose tables do not say that QEMU made them, `virt-screen`, which has a screen and no `console=` on the kernel's command line, or `sbsa-ref`, with the firmware that QEMU's own tests take. It needs `kernel epitaph` |
@@ -1259,7 +1259,7 @@ Exception tests sit in `crates/xtask/src/commands/qemu/exception.rs` and `crates
 
 ## Timeouts
 
-A boot may run for 60 seconds, each of a crash test's two boots too, and the `user`, `disk`, `store` and `nixos` boots, which do the most, for 120. A userspace test may run for 10, one of the store's for 20, and a console may stay silent for 5 more than that while records are due, that of a `nixos` boot for 90. A machine has 20 seconds to power off once its suite has ended, and 60 under systemd or on either server because Loki takes about 40 seconds to stop. An `expect` waits 20 unless its script says otherwise. `EPITAPH_TIMEOUT_SCALE` multiplies all of them; CI sets it, because its hosts are slow and emulate `aarch64`.
+A boot may run for 60 seconds, each of a crash test's two boots too, the `ktest` boot for 90, the `disk`, `store` and `nixos` boots for 120, and the `user` boot, which does the most, for 180. A userspace test may run for 10, one of the store's for 20, and a console may stay silent for 5 more than that while records are due, that of a `nixos` boot for 90. A machine has 20 seconds to power off once its suite has ended, and 60 under systemd or on either server because Loki takes about 40 seconds to stop. An `expect` waits 20 unless its script says otherwise. `EPITAPH_TIMEOUT_SCALE` multiplies all of them; CI sets it, because its hosts are slow and emulate `aarch64`.
 
 `EPITAPH_SHARED_HOST=1` tells the tests that the host's cores are shared, as on a CI runner with fewer cores than the boots it runs at once have vCPUs. xtask then puts `/etc/test-shared-host` in the test images, and a test that compares wall-clock times, such as `user::smp_speedup`, skips with its measurements instead of failing (`cases::shared_host`). CI sets it.
 

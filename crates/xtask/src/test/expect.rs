@@ -130,6 +130,11 @@ pub(crate) fn parse(stem: &str, text: &str) -> Result<Script, String> {
                 })?)
             }
             "options" => options = Some(argument.to_string()),
+            "timeout" if argument == "boot" => {
+                timeout = image
+                    .map(Image::boot_timeout)
+                    .ok_or_else(|| error("`timeout boot` needs the `boot` line first".into()))?;
+            }
             "timeout" => {
                 let seconds = argument
                     .parse::<f64>()
@@ -232,6 +237,15 @@ mod tests {
             }
             _ => panic!("expected an expect step"),
         }
+    }
+
+    #[test]
+    fn a_step_can_wait_as_long_as_the_boot_may_take() {
+        let script = parse("x", "boot ktest\ntimeout boot\nexpect a\n").unwrap();
+        let limit = Image::Ktest.boot_timeout();
+        assert!(matches!(&script.steps[0], Step::Expect { timeout, .. } if *timeout == limit));
+        assert!(parse("x", "timeout boot\nboot ktest\nexpect a\n").is_err());
+        assert!(parse("x", "timeout boot\nexpect a\n").is_err());
     }
 
     #[test]

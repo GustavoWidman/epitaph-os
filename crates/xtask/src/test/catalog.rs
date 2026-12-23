@@ -341,6 +341,7 @@ impl Image {
     pub(crate) fn boot_timeout(self) -> Duration {
         match self {
             Self::User => Duration::from_secs(180),
+            Self::Ktest => Duration::from_secs(90),
             Self::Disk
             | Self::Cairn
             | Self::Store
