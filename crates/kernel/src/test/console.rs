@@ -67,11 +67,13 @@ fn sent_since(start: usize) -> Result<Vec<String>, &'static str> {
     Ok(lines_since(start))
 }
 
+/// The whole lines of these tests that went out after the first `start` bytes.
+/// Those may end between the two bytes that end the line of someone else.
 fn lines_since(start: usize) -> Vec<String> {
     let bytes = tap::since(start);
     String::from_utf8_lossy(&bytes)
-        .split("\r\n")
-        .filter_map(|line| line.strip_prefix(MARK))
+        .split('\n')
+        .filter_map(|line| line.strip_prefix(MARK)?.strip_suffix('\r'))
         .map(String::from)
         .collect()
 }
