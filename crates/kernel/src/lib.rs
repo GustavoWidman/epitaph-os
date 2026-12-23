@@ -174,7 +174,7 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
     #[cfg(feature = "ktest")]
     test::reach("platform");
     CurrentArch::init_platform(&madt);
-    time::init();
+    time::init(left.as_ref().map(|record| &record.clock));
     vdso::init();
     sched::pressure::init();
     sched::init_cpu();

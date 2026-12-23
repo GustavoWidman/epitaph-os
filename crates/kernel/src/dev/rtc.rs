@@ -26,7 +26,7 @@ pub const DEV: Dev = Dev::new(253, 0);
 pub const PLATFORM: &str = "rtc-efi.0";
 pub const DRIVER: &str = "rtc-efi";
 
-/// Whether the firmware set the wall clock.
+/// Whether the firmware set the wall clock, under this kernel or the first.
 static IS_USED: AtomicBool = AtomicBool::new(false);
 /// One program at a time has the clock.
 static IS_OPEN: AtomicBool = AtomicBool::new(false);
@@ -40,10 +40,20 @@ pub fn set_wall_clock() {
     let Ok(now) = read() else {
         log!(
             Warning,
-            "rtc-efi: can't read time, so the clock starts in 1970"
+            "rtc-efi: can't read time{}",
+            if time::goes_on() {
+                ""
+            } else {
+                ", so the clock starts in 1970"
+            }
         );
         return;
     };
+    if time::goes_on() {
+        // The last kernel's clock knows it better.
+        IS_USED.store(true, Ordering::Relaxed);
+        return;
+    }
     let seconds = now.unix_seconds().unwrap_or(0);
     if wall::set(core::time::Duration::from_secs(seconds)).is_ok() {
         let took = time::now().saturating_duration_since(start);
