@@ -170,7 +170,7 @@ const WITHOUT_EFFECT: [&str; 21] = [
 ];
 
 /// Settings of systemd that are not done.
-const NOT_DONE: [&str; 23] = [
+const NOT_DONE: [&str; 21] = [
     "CPUAffinity",
     "CapabilityBoundingSet",
     "CtrlAltDelBurstAction",
@@ -187,21 +187,22 @@ const NOT_DONE: [&str; 23] = [
     "NUMAPolicy",
     "NoNewPrivileges",
     "ProtectSystem",
-    "RebootWatchdogSec",
     "RestrictFileSystemAccess",
     "RuntimeWatchdogPreGovernor",
     "RuntimeWatchdogPreSec",
-    "RuntimeWatchdogSec",
     "SystemCallArchitectures",
     "TimerSlackNSec",
 ];
 
 /// Settings that are done elsewhere.
-const ELSEWHERE: [&str; 5] = [
+const ELSEWHERE: [&str; 8] = [
     "DefaultEnvironment",
     "LogLevel",
     "ManagerEnvironment",
+    "RebootWatchdogSec",
+    "RuntimeWatchdogSec",
     "ShowStatus",
+    "ShutdownWatchdogSec",
     "StatusUnitFormat",
 ];
 
@@ -236,6 +237,13 @@ impl SystemConf {
             }
         }
         variables
+    }
+
+    /// Each setting with the path of its file, in order.
+    pub fn assignments(&self) -> impl Iterator<Item = (&str, &str, &str)> {
+        self.settings
+            .iter()
+            .map(|(path, setting)| (&**path, &*setting.key, &*setting.value))
     }
 
     /// The values that `key` has been given, in order.

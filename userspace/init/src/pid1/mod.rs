@@ -234,7 +234,6 @@ struct Init {
     first_boot: bool,
     command_line: String,
     trial_check: Option<TrialCheck>,
-    watchdog: Option<Watchdog>,
     turns: Turns,
     epoll: Epoll,
     sources: HashMap<u64, Source>,
@@ -318,8 +317,12 @@ pub fn run() -> ! {
         if let Some(action) = init.end {
             // Neither a disk nor a filesystem that no longer answers may keep
             // the machine from its end.
-            if let Some(watchdog) = &init.watchdog {
-                let _ = set_watchdog(watchdog.end());
+            let restart = matches!(
+                action,
+                EmergencyAction::Reboot | EmergencyAction::RebootForce
+            );
+            if let Some(seconds) = init.manager.watchdog().end(restart) {
+                let _ = set_watchdog(seconds);
             }
             init.drain_writer();
             // Among them may be the device of a filesystem whose server is
@@ -443,6 +446,8 @@ impl Init {
         let (complaints, complain) = sys::socket_pair(libc::SOCK_DGRAM)?;
         let mut manager = Manager::new(loader, generated, seed);
         manager.configure_log(&settings, &command_line);
+        *manager.watchdog() = Watchdog::new(&command_line);
+        problems.extend(manager.watchdog().configure(&settings));
         manager.set_inherited_limits(inherited_limits);
         manager.set_boot(Boot {
             initrd: initrd_began(),
@@ -471,7 +476,6 @@ impl Init {
                     next: 0,
                     grace: u64::from((seconds / 3).clamp(1, 90)),
                 }),
-            watchdog: Watchdog::new(&command_line),
             turns: Turns::default(),
             command_line,
             epoll: Epoll::new()?,
@@ -771,19 +775,18 @@ impl Init {
             return;
         }
         let now = sys::clock();
-        let watchdog = self.watchdog.as_mut();
-        let Some(seconds) = watchdog.and_then(|w| w.renew(now.monotonic)) else {
+        let Some(seconds) = self.manager.watchdog().renew(now.monotonic) else {
             return;
         };
         match set_watchdog(seconds) {
             Ok(()) => {
                 let ping = watchdog_left().map(|seconds| Ping { seconds, at: now });
-                self.manager.set_watchdog(ping);
+                self.manager.set_ping(ping);
             }
             Err(error) => {
+                self.manager.watchdog().give_up();
+                self.manager.set_ping(None);
                 self.say(None, 4, format!("the kernel takes no watchdog: {error}"));
-                self.watchdog = None;
-                self.manager.set_watchdog(None);
             }
         }
     }
@@ -795,15 +798,13 @@ impl Init {
         self.read_held();
         let due = self.manager.deadline();
         // It rests until the end of a trial, as `renew_watchdog` does.
-        let watchdog = self
-            .watchdog
-            .as_ref()
-            .filter(|_| self.trial_check.is_none());
+        let watchdog = self.manager.watchdog().next();
+        let watchdog = watchdog.filter(|_| self.trial_check.is_none());
         let deadline = due
             .into_iter()
             .chain(self.bus.deadline())
             .chain(self.trial_check.map(|check| check.next))
-            .chain(watchdog.map(Watchdog::next))
+            .chain(watchdog)
             .chain(self.resting.iter().map(|(_, until)| *until))
             .chain(
                 self.log
@@ -1295,7 +1296,8 @@ impl Init {
         self.manager.set_unit_defaults(defaults);
         let environments = setup::environments(&settings);
         self.environment = environments.services;
-        for problem in unsupported {
+        let watchdog = self.manager.watchdog().configure(&settings);
+        for problem in unsupported.into_iter().chain(watchdog) {
             self.say(None, 4, problem);
         }
         let writer = self.log.writer.as_ref().is_some_and(|w| w.enabled);

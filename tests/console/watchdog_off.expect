@@ -1,0 +1,10 @@
+# epitaph.watchdog=0 on the command line keeps the watchdog off, whatever
+# system.conf says.
+boot default
+kernel epitaph
+options epitaph.watchdog=0
+expect # $
+send mkdir -p /etc/systemd/system.conf.d; printf '[Manager]\nRuntimeWatchdogSec=30\nRebootWatchdogSec=60\n' > /etc/systemd/system.conf.d/watchdog.conf
+send systemctl daemon-reload; sleep 2; cat /proc/sys/kernel/epitaph_watchdog; systemctl show -p RuntimeWatchdogUSec -p RebootWatchdogUSec
+expect ^0$
+expect ^RuntimeWatchdogUSec=0\nRebootWatchdogUSec=0$

@@ -44,7 +44,7 @@ use crate::mount_table::Changes;
 use crate::name::{Kind, Name};
 use crate::system_conf::{SystemConf, UnitDefaults};
 use crate::value::{Exit, Usec, INFINITY};
-use crate::watchdog::Ping;
+use crate::watchdog::{Ping, Watchdog};
 
 pub use self::clean::Resource;
 use self::job::{Job, JobState};
@@ -887,7 +887,7 @@ pub struct Manager<F> {
     clock: Clock,
     boot: Boot,
     /// What the kernel's watchdog was last told, if it is told anything.
-    watchdog: Option<Ping>,
+    ping: Option<Ping>,
     inherited: InheritedLimits,
     /// Whether the groups have the limits for the start and the stop of the
     /// system.
@@ -902,6 +902,7 @@ pub struct Manager<F> {
     doubts: VecDeque<UnitId>,
     /// The lowest priority of its own that the manager still logs.
     log_level: u8,
+    watchdog: Watchdog,
     /// Units that lost a job, for what triggers them to hear of it.
     settled: VecDeque<UnitId>,
     deferred: Vec<UnitId>,
@@ -937,13 +938,14 @@ impl<F: Files> Manager<F> {
                 userspace: clock,
                 ..Boot::default()
             },
-            watchdog: None,
+            ping: None,
             startup_limits: true,
             freezers_held: 0,
             actions: Vec::new(),
             queue: VecDeque::new(),
             doubts: VecDeque::new(),
             log_level: 6,
+            watchdog: Watchdog::default(),
             settled: VecDeque::new(),
             deferred: Vec::new(),
             reconsider_deferred: false,
@@ -984,8 +986,8 @@ impl<F: Files> Manager<F> {
 
     /// Takes what the manager's machine told the kernel's watchdog, or that it
     /// has none to tell.
-    pub fn set_watchdog(&mut self, ping: Option<Ping>) {
-        self.watchdog = ping;
+    pub fn set_ping(&mut self, ping: Option<Ping>) {
+        self.ping = ping;
     }
 
     /// Keep the control plane alive after a failed boot prerequisite. This
@@ -1049,6 +1051,11 @@ impl<F: Files> Manager<F> {
             }
         }
         actions
+    }
+
+    /// The kernel's watchdog, which whoever runs the manager tells.
+    pub fn watchdog(&mut self) -> &mut Watchdog {
+        &mut self.watchdog
     }
 
     /// Takes the level to start logging at from `LogLevel=` of `system.conf`,

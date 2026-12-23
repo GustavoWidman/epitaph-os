@@ -1260,6 +1260,8 @@ fn show_prints_properties_and_cat_the_files() {
     assert_eq!(reply.out, "998\n100\n\n[not set]\n[not set]\n");
     let reply = ask(&mut world, "show");
     assert!(reply.out.contains("SystemState=degraded\nNFailedUnits=1\n"));
+    let reply = ask(&mut world, "show -p RuntimeWatchdogUSec,RebootWatchdogUSec");
+    assert_eq!(reply.out, "RuntimeWatchdogUSec=0\nRebootWatchdogUSec=0\n");
 
     world.tree.file(
         "/etc/systemd/system/side.service.d/more.conf",
