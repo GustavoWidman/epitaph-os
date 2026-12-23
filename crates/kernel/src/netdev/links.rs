@@ -2,27 +2,34 @@
 //! namespaces.
 
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
-use core::mem;
+use core::{mem, sync::atomic::Ordering};
 
 use abi::Errno;
 use net::wire::ethernet::Mac;
 
 use super::{
     above::{self, MOST_LAYERS},
-    config::{Membership, Origin, QUEUE_LEN},
+    config::{Draft, Membership, Origin, QUEUE_LEN},
     macvlan::mode,
     neighbor, veth, Device, Interface, Kind, Link, Place, Port, What, ETHERNET_MTU, MIN_MTU,
 };
 use crate::{
+    log,
     namespace::Net,
     percpu::{self, MAX_CPUS},
-    sync::IrqSpinLock,
+    sync::{IrqSpinLock, Mutex},
 };
 
 /// Held by who makes, moves, joins or deletes an interface, so that nobody
 /// comes upon one that is nowhere for the moment, and what stands where
 /// changes one step at a time. What follows a change takes it never.
 static MOVING: IrqSpinLock<()> = IrqSpinLock::new(());
+
+/// Held by who gives a card another address, from what the card had to what
+/// its interface has in the end, so that of two changes one comes after the
+/// other. Nothing else waits for a device that takes its time to answer, as
+/// [`MOVING`] is not held meanwhile.
+static ADDRESSING: Mutex<()> = Mutex::new(());
 
 /// The interfaces whose change others are still to follow, with what
 /// [`changed`] was told of each.
@@ -382,6 +389,63 @@ fn dismantle(port: &Port, origin: Option<Origin>) -> bool {
         }
     }
     true
+}
+
+/// Changes link `index` of `net` as `edit` does, which gives it the address
+/// `mac`. The device of a card takes that first. When it refuses, or `edit`
+/// fails, both keep the address they had.
+///
+/// The link may move or go while the device takes its time to answer. The
+/// change of the configuration sees that, under its own lock, and fails.
+pub fn set_mac<E: From<Errno>>(
+    net: &Net,
+    index: u32,
+    mac: Mac,
+    origin: Option<Origin>,
+    edit: impl FnOnce(&mut Draft) -> Result<(), E>,
+) -> Result<(), E> {
+    let is_card = |interface: &Interface| {
+        matches!(interface.what(), What::Card) && interface.kind == Kind::Ethernet
+    };
+    let interface = || {
+        let config = net.config();
+        let link = config.link(index).ok_or(Errno::ENODEV)?;
+        Ok::<_, Errno>(link.interface.clone())
+    };
+    if !is_card(&*interface()?) {
+        return net.change_from(origin, edit);
+    }
+    if !mac.is_unicast() {
+        return Err(Errno::EADDRNOTAVAIL.into());
+    }
+    let _addressing = ADDRESSING.lock();
+    let interface = interface()?;
+    let port = &interface.port;
+    let card = interface.device().filter(|_| is_card(&interface));
+    let card = card.ok_or(Errno::ENODEV)?;
+    let old = interface.mac;
+    if mac != old {
+        card.set_mac(mac)?;
+    }
+    let changed = net.change_from(origin, |draft| {
+        // Another link may have the index by then.
+        let link = draft.config().link(index).ok_or(Errno::ENODEV)?;
+        if !Arc::ptr_eq(&link.interface.port, port) {
+            return Err(Errno::ENODEV.into());
+        }
+        edit(draft)
+    });
+    match &changed {
+        Ok(()) => port.chosen_mac.store(true, Ordering::Relaxed),
+        Err(_) if mac != old => {
+            if let Err(err) = card.set_mac(old) {
+                let name = interface.name;
+                log!(Warning, "Epitaph {name} keeps receiving for {mac}: {err:?}");
+            }
+        }
+        Err(_) => {}
+    }
+    changed
 }
 
 /// Moves `interface` to `net`, where it is down and without addresses. It

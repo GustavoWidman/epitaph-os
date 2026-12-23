@@ -218,6 +218,9 @@ fn describe(
                 };
                 out.bytes(ifla::ADDRESS, &interface.mac.0);
                 out.bytes(ifla::BROADCAST, &everybody.0);
+                if let Some(permanent) = interface.permanent_mac() {
+                    out.bytes(ifla::PERM_ADDRESS, &permanent.0);
+                }
             }
         }
         let other = interface.counterpart();
@@ -321,6 +324,15 @@ impl<'a> Edit<'a> {
         })
     }
 
+    /// Changes link `index` of `net`.
+    fn make(&self, net: &Net, index: u32, origin: Origin) -> Result<()> {
+        let edit = |draft: &mut Draft| self.apply(draft, index);
+        match self.mac {
+            Some(mac) => links::set_mac(net, index, mac, Some(origin), edit),
+            None => net.change_from(Some(origin), edit),
+        }
+    }
+
     fn apply(&self, draft: &mut Draft, index: u32) -> Result<()> {
         if let Some(mac) = self.mac {
             draft.set_mac(index, mac)?;
@@ -384,7 +396,7 @@ pub(super) fn set(net: &Net, rights: &Rights, request: &Message, origin: Origin)
         net = target;
     }
     let index = interface.index;
-    net.change_from(Some(origin), |draft| edit.apply(draft, index))?;
+    edit.make(net, index, origin)?;
     if let Some(master) = attributes.u32(ifla::MASTER)? {
         join(net, &interface, master)?;
     }
@@ -419,7 +431,7 @@ fn set_group(
     let master = attributes.u32(ifla::MASTER)?;
     for link in config.links.iter().filter(|link| link.group == group) {
         let index = link.index();
-        net.change_from(Some(origin), |draft| edit.apply(draft, index))?;
+        edit.make(net, index, origin)?;
         if let Some(master) = master {
             join(net, &link.interface, master)?;
         }

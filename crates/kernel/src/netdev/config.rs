@@ -135,7 +135,6 @@ pub struct Link {
     pub conf6: Values6,
     desync: Option<u32>,
     secret: Option<Secret>,
-    permanent_mac: Mac,
 }
 
 /// What a packet socket asks a link to receive.
@@ -166,11 +165,6 @@ impl Link {
     /// A link that is down and that nobody asked anything of.
     pub fn new(interface: Arc<Interface>, mtu: usize) -> Link {
         Link {
-            permanent_mac: if matches!(interface.what(), What::Card) {
-                interface.mac
-            } else {
-                Mac::ZERO
-            },
             secret: None,
             flags: if matches!(interface.what(), What::Dummy) {
                 flags::NOARP
@@ -1152,14 +1146,14 @@ impl Draft {
     }
 
     /// Gives link `index` the address `mac` an administrator chose, which
-    /// any Ethernet interface but a card takes: `EOPNOTSUPP` for the others.
+    /// any Ethernet interface takes: `EOPNOTSUPP` for the others. The device
+    /// of a card has to have it already: see [`super::links::set_mac`].
     pub fn set_mac(&mut self, index: u32, mac: Mac) -> Result<(), Errno> {
         let interface = self.link_mut(index)?.interface.clone();
-        let card = matches!(interface.what(), What::Card) && interface.mac != mac;
-        if card || interface.kind != Kind::Ethernet {
+        if interface.kind != Kind::Ethernet {
             return Err(Errno::EOPNOTSUPP);
         }
-        if mac.is_multicast() || mac == Mac::ZERO {
+        if !mac.is_unicast() {
             return Err(Errno::EADDRNOTAVAIL);
         }
         match interface.what() {
@@ -1170,14 +1164,25 @@ impl Draft {
         self.take_mac(index, mac)
     }
 
-    /// Gives link `index` the address `mac`.
+    /// Gives link `index` the address `mac`. What it knew of its neighbors
+    /// goes, and with `arp_notify` they hear of the new address.
     pub fn take_mac(&mut self, index: u32, mac: Mac) -> Result<(), Errno> {
         let old = self.link_mut(index)?.interface.clone();
         if old.mac == mac {
             return Ok(());
         }
         self.replace(index, old.name, mac)?;
-        let interface = self.link_mut(index)?.interface.clone();
+        let link = self.link_mut(index)?.clone();
+        let interface = link.interface.clone();
+        self.effects.push(Effect::ForgetNeighbors(index));
+        if link.is_up() && self.config.conf4.on(&link.conf4, V4::ArpNotify) {
+            let own = self.config.addresses_of(index);
+            let own = own.filter_map(|address| match address.addr {
+                IpAddr::V4(addr) => Some(Effect::Announce(interface.clone(), addr)),
+                IpAddr::V6(_) => None,
+            });
+            self.effects.extend(own);
+        }
         self.effects.push(Effect::Follow(interface, None));
         Ok(())
     }
@@ -1369,7 +1374,8 @@ impl Draft {
 
     fn stable_address(&self, link: &Link, prefix: Ipv6Addr, count: u8) -> Option<Ipv6Addr> {
         let secret = link.secret.or(self.config.default_secret)?;
-        slaac::stable(prefix, secret.0, link.permanent_mac, count)
+        let mac = link.interface.permanent_mac().unwrap_or(Mac::ZERO);
+        slaac::stable(prefix, secret.0, mac, count)
     }
 
     /// A TUN has no EUI. Pick a secret once and keep it across down/up.

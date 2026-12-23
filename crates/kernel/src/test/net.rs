@@ -9,6 +9,7 @@ use core::{
     time::Duration,
 };
 
+use abi::Errno;
 use net::{
     bytes::Checksum,
     route::{protocol, table, Flow, Insert, Kind as RouteKind, Prefix, Route, Selector},
@@ -37,6 +38,7 @@ use crate::{
         timer::{self, Expiry, TimerKey},
         WaitQueue,
     },
+    sync::IrqSpinLock,
     time,
 };
 
@@ -52,6 +54,8 @@ pub(super) const TESTS: &[Test] = &[
     ("martian_sources", martian_sources),
     ("config_on_every_cpu", config_on_every_cpu),
     ("card_in_a_namespace", card_in_a_namespace),
+    ("card_address", card_address),
+    ("slow_card_address", slow_card_address),
     ("last_hold_in_interrupt", last_hold_in_interrupt),
     ("last_snapshot_in_interrupt", last_snapshot_in_interrupt),
     ("numbers_do_not_repeat", numbers_do_not_repeat),
@@ -541,13 +545,8 @@ fn card_in_a_namespace() -> TestResult {
     });
     let card = netdev::add_ethernet(wire, MAC, ETHERNET_MTU, ETHERNET_MTU);
     let port = card.port.clone();
-    let origin = config::Origin {
-        port: 0,
-        seq: 0,
-        echo: false,
-    };
     let net = NetNs::new(&cred::Cred::root()).map_err(|_| "no new namespace")?;
-    let moved = links::relocate(&card, &net, None, origin).map_err(|_| "it did not move")?;
+    let moved = links::relocate(&card, &net, None, NOBODY).map_err(|_| "it did not move")?;
     let here = |net: &Net| net.config().link_named(card.name.as_bytes()).is_some();
     check(moved.index == card.index, "it has another index")?;
     check(here(&net) && !here(&Net::INITIAL), "it is in both or none")?;
@@ -576,6 +575,147 @@ fn card_in_a_namespace() -> TestResult {
     wait_for_work()?;
     check(here(&Net::INITIAL), "it did not come back")?;
     check(!port.is_up(), "it came back up")
+}
+
+/// No socket asked for a change.
+const NOBODY: config::Origin = config::Origin {
+    port: 0,
+    seq: 0,
+    echo: false,
+};
+
+/// A card that keeps the address it was told, or refuses to, once it is let
+/// answer.
+#[derive(Default)]
+struct Station {
+    mac: IrqSpinLock<Mac>,
+    refuses: AtomicBool,
+    /// It answers nothing before this is gone again.
+    waits: AtomicBool,
+    /// It was told an address.
+    told: AtomicBool,
+}
+
+impl Device for Station {
+    fn transmit(&self, _: Frame) {}
+
+    fn offloads(&self) -> Offloads {
+        Offloads::default()
+    }
+
+    fn set_receive_mode(&self, _promiscuous: bool, _all_multicast: bool) {}
+
+    fn permanent_mac(&self) -> Option<Mac> {
+        Some(MAC)
+    }
+
+    fn set_mac(&self, mac: Mac) -> Result<(), Errno> {
+        self.told.store(true, Ordering::Release);
+        while self.waits.load(Ordering::Acquire) {
+            sched::sleep(Duration::from_millis(1));
+        }
+        if self.refuses.load(Ordering::Relaxed) {
+            return Err(Errno::EINVAL);
+        }
+        *self.mac.lock() = mac;
+        Ok(())
+    }
+}
+
+/// A card's device and its interface have the same address after a change,
+/// after one the device refuses, and after one that fails for another reason
+/// once the device had agreed.
+fn card_address() -> TestResult {
+    const CHOSEN: Mac = Mac([0x02, 0, 0, 0, 0, 0x11]);
+    const OTHER: Mac = Mac([0x02, 0, 0, 0, 0, 0x12]);
+    let station = Arc::new(Station {
+        mac: IrqSpinLock::new(MAC),
+        ..Station::default()
+    });
+    let card = netdev::add_ethernet(station.clone(), MAC, ETHERNET_MTU, ETHERNET_MTU);
+    let index = card.index;
+    let set = |mac, mtu| {
+        links::set_mac(&Net::INITIAL, index, mac, None, |draft| {
+            draft.set_mac(index, mac)?;
+            draft.set_mtu(index, mtu)
+        })
+    };
+    let has = |mac| {
+        let config = Net::INITIAL.config();
+        let link = config.link(index).map(|link| link.interface.mac);
+        *station.mac.lock() == mac && link == Some(mac)
+    };
+    check(card.mac_origin() == 0, "its first address is not its own")?;
+    check(set(CHOSEN, ETHERNET_MTU).is_ok(), "it took no address")?;
+    check(has(CHOSEN), "it has another address")?;
+    check(card.mac_origin() == 3, "nobody chose its address")?;
+    let failed = set(OTHER, ETHERNET_MTU + 1);
+    check(failed == Err(Errno::EINVAL), "it took too large an MTU")?;
+    check(has(CHOSEN), "a change that failed left an address behind")?;
+    let failed = set(Mac::BROADCAST, ETHERNET_MTU);
+    check(failed == Err(Errno::EADDRNOTAVAIL), "it took every address")?;
+    station.refuses.store(true, Ordering::Relaxed);
+    let refused = set(OTHER, ETHERNET_MTU);
+    check(refused == Err(Errno::EINVAL), "nobody heard of the refusal")?;
+    check(has(CHOSEN), "a refusal left an address behind")?;
+    check(
+        card.permanent_mac() == Some(MAC),
+        "it was made with another",
+    )
+}
+
+/// While a card takes its time to take an address, other interfaces come and
+/// go. One that moves away meanwhile keeps the address it had, and so does
+/// its device.
+fn slow_card_address() -> TestResult {
+    const CHOSEN: Mac = Mac([0x02, 0, 0, 0, 0, 0x13]);
+    let station = Arc::new(Station {
+        mac: IrqSpinLock::new(MAC),
+        waits: AtomicBool::new(true),
+        ..Station::default()
+    });
+    let card = netdev::add_ethernet(station.clone(), MAC, ETHERNET_MTU, ETHERNET_MTU);
+    let (index, port) = (card.index, card.port.clone());
+    let away = NetNs::new(&cred::Cred::root()).map_err(|_| "no new namespace")?;
+    let join = Join::new();
+    join.spawn(move || {
+        let set = |draft: &mut config::Draft| draft.set_mac(index, CHOSEN);
+        let set = links::set_mac(&Net::INITIAL, index, CHOSEN, None, set);
+        check(set == Err(Errno::ENODEV), "a link that is gone took it")
+    })?;
+    let meanwhile = || {
+        let told = comes_soon(|| station.told.load(Ordering::Acquire));
+        check(told, "the card was told no address")?;
+        let [one, other] = [CHOSEN, MAC].map(|mac| links::Wanted {
+            mac,
+            ..links::Wanted::default()
+        });
+        let made = links::add_veth((&away, one), (&away, other), NOBODY);
+        let made = made.map_err(|_| "no pair of interfaces")?;
+        let gone = links::delete(&made, None);
+        check(gone.is_ok(), "the pair does not go")?;
+        let moved = links::relocate(&card, &away, None, NOBODY);
+        check(moved.is_ok(), "the card does not move")
+    };
+    let result = meanwhile();
+    station.waits.store(false, Ordering::Release);
+    join.wait(1)?;
+    result?;
+    check(*station.mac.lock() == MAC, "its device has the address")?;
+    let link = port.interface().ok_or("the card is nowhere")?;
+    check(link.mac == MAC, "its interface has the address")
+}
+
+/// Whether `done` comes to hold in time, while others run.
+fn comes_soon(mut done: impl FnMut() -> bool) -> bool {
+    let deadline = time::now() + Duration::from_secs(2);
+    while !done() {
+        if time::now() >= deadline {
+            return false;
+        }
+        sched::sleep(Duration::from_millis(1));
+    }
+    true
 }
 
 /// A marker behind the work the test left on the FIFO.

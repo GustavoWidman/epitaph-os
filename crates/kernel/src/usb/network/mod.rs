@@ -24,6 +24,7 @@ use ::usb::{
     cdc::{Function, Protocol},
     rndis, rtl,
 };
+use abi::Errno;
 use alloc::{
     collections::VecDeque,
     sync::{Arc, Weak},
@@ -46,6 +47,9 @@ pub(super) struct Card {
     tx: IrqSpinLock<Transmit<Tx>>,
     wake: Arc<Signal>,
     mode: AtomicU16,
+    /// The address it was made with, and the one it receives frames to.
+    permanent: Mac,
+    mac: IrqSpinLock<Mac>,
     speed: AtomicU32,
     full: AtomicBool,
     realtek: bool,
@@ -67,6 +71,8 @@ pub(super) fn attach(
         tx: IrqSpinLock::new(Transmit::new(Tx::new(wake.clone()))),
         wake,
         mode: AtomicU16::new(2),
+        permanent: mac,
+        mac: IrqSpinLock::new(mac),
         speed: AtomicU32::new(control.speed),
         full: AtomicBool::new(true),
         realtek: f.protocol == Protocol::Realtek,
@@ -154,6 +160,7 @@ impl Card {
             .map(|ep| Stream::<Vec<u8>>::new(dev, ep, &self.wake))
             .transpose()?;
         let mut mode = u16::MAX;
+        let mut mac = None;
         let mut pending = VecDeque::new();
         let mut frames = VecDeque::new();
         let mut seq = 0u16;
@@ -173,6 +180,11 @@ impl Card {
             if mode != wanted {
                 control.filter(wanted)?;
                 mode = wanted;
+            }
+            let wanted = *self.mac.lock();
+            if self.realtek && mac != Some(wanted) {
+                control.address(wanted)?;
+                mac = Some(wanted);
             }
             if let (Some(pipe), Some(ep)) = (&mut status, f.status) {
                 if let Some((b, Ok(n))) = pipe.take() {
@@ -341,6 +353,19 @@ impl Device for Card {
             tso6: self.realtek,
             uso: false,
         }
+    }
+    fn permanent_mac(&self) -> Option<Mac> {
+        Some(self.permanent)
+    }
+    /// The worker tells a Realtek adapter. The USB classes have no request
+    /// for it: such a card sends from another address, once it is down.
+    fn set_mac(&self, mac: Mac) -> core::result::Result<(), Errno> {
+        if !self.realtek && transmit::Card::port(self).is_some_and(|port| port.is_up()) {
+            return Err(Errno::EBUSY);
+        }
+        *self.mac.lock() = mac;
+        self.wake.notify();
+        Ok(())
     }
     fn hardware(&self) -> Option<&Arc<device::Device>> {
         Some(&self.on)

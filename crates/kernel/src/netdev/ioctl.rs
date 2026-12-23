@@ -237,7 +237,7 @@ fn perform(net: &Net, cmd: u32, arg: u64, scope: Scope) -> Result<u64, Errno> {
                 return Err(Errno::EINVAL);
             }
             let mac = Mac::from_slice(&value[2..8]);
-            net.change(|draft| draft.set_mac(index, mac))?;
+            super::links::set_mac(net, index, mac, None, |draft| draft.set_mac(index, mac))?;
             return Ok(0);
         }
         SIOCSIFTXQLEN => {

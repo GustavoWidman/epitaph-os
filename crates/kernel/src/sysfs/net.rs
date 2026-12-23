@@ -51,8 +51,7 @@ fn may_change(link: &Link) -> Result<()> {
 /// What there is of every interface.
 const OWN: &[File<Link>] = &[
     File::text("addr_assign_type", |link| {
-        let chosen = !matches!(link.interface.what(), What::Card);
-        Ok(format!("{}\n", if chosen { 3 } else { 0 }))
+        Ok(format!("{}\n", link.interface.mac_origin()))
     }),
     File::text("addr_len", |link| {
         let len = if link.interface.kind == Kind::Bare {

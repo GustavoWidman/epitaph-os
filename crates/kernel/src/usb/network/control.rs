@@ -7,6 +7,7 @@ use ::usb::{
 };
 use alloc::{vec, vec::Vec};
 use core::sync::atomic::Ordering;
+use net::wire::ethernet::Mac;
 
 impl rtl::Io for &Peripheral {
     fn control(&mut self, setup: Setup, bytes: &mut [u8; 4]) -> Option<usize> {
@@ -137,6 +138,12 @@ impl<'a> Control<'a> {
             self.request(false, 0x43, 4 | 8 | mode, &mut [])?;
         }
         Ok(())
+    }
+    /// Has a Realtek adapter receive the frames to `mac`.
+    pub fn address(&mut self, mac: Mac) -> Result<()> {
+        rtl::Registers(self.dev)
+            .set_address(mac.0)
+            .ok_or("Realtek address change failed".into())
     }
     pub fn status(&mut self, b: &[u8], card: &Card) {
         if self.f.protocol == Protocol::Realtek {

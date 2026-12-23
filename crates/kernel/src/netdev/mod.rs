@@ -58,6 +58,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 
+use abi::Errno;
 use net::{
     wire::ethernet::{Header, Mac},
     Packet,
@@ -317,6 +318,17 @@ pub trait Device: Send + Sync {
     /// those for this card and broadcast, as packet sockets ask.
     fn set_receive_mode(&self, promiscuous: bool, all_multicast: bool);
 
+    /// The address a card was made with, if it has one.
+    fn permanent_mac(&self) -> Option<Mac> {
+        None
+    }
+
+    /// Has a card receive the frames to `mac` in place of those to the
+    /// address it has. When it fails, it still receives the latter.
+    fn set_mac(&self, _mac: Mac) -> Result<(), Errno> {
+        Err(Errno::EOPNOTSUPP)
+    }
+
     /// The other end, if the device is one of a `veth`.
     fn peer(&self) -> Option<Arc<Port>> {
         None
@@ -430,6 +442,8 @@ pub struct Port {
     /// a router has answered.
     solicitations: AtomicU32,
     advertised: AtomicBool,
+    /// An administrator chose the address of the card.
+    chosen_mac: AtomicBool,
 }
 
 /// A link in its namespace. One that moves, or gets another name or
@@ -494,11 +508,27 @@ impl Port {
             counters: (0..MAX_CPUS).map(|_| Counters::default()).collect(),
             solicitations: AtomicU32::new(0),
             advertised: AtomicBool::new(false),
+            chosen_mac: AtomicBool::new(false),
         }
     }
 
     pub fn device(&self) -> Option<&Arc<dyn Device>> {
         self.device.as_ref()
+    }
+
+    /// The address a card was made with, if it has one.
+    pub fn permanent_mac(&self) -> Option<Mac> {
+        self.device()?.permanent_mac()
+    }
+
+    /// `NET_ADDR_*`: whether the address was the card's, or made up when it
+    /// had none, or chosen.
+    pub fn mac_origin(&self) -> u8 {
+        let chosen = self.chosen_mac.load(Ordering::Relaxed);
+        match self.what() {
+            What::Card if !chosen => u8::from(self.permanent_mac().is_none()),
+            _ => 3,
+        }
     }
 
     /// The other end of a `veth`.
