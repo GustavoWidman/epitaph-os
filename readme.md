@@ -58,9 +58,9 @@ behind that sit the pieces a linux program expects to find:
   the virtio console of a hypervisor or as pseudo-terminals from `/dev/ptmx`, with job control.
   nixpkgs' `sshd` logs an ordinary user in over loopback, privilege separation and sandbox on.
 - **files** through a vfs with tmpfs, procfs, devtmpfs, devpts, cgroup2, overlayfs, vfat and ext4.
-  ext4 is read-write through a jbd2 journal that replays what linux leaves behind. file data lives in a page cache that `read`,
-  `mmap` and `execve` share, so mapping a library or starting a program maps cache pages instead
-  of copying them. blocks are picked only when a flusher or an `fsync` writes the data back, and
+  ext4 is read-write through a jbd2 journal that replays what linux leaves behind. file data lives
+  in a page cache that `read`, `mmap` and `execve` share, so mapping a library or starting a program
+  maps cache pages instead of copying them. blocks are picked only when a flusher or an `fsync` writes the data back, and
   `O_DIRECT` skips the cache. an overlay has no page cache of its own: it maps the pages of the
   layer a file is in, and what it writes down about its layers is what linux writes down.
 - **[cairn](docs/cairn.md)**, a copy-on-write filesystem of epitaph's own that keeps a checksum of
@@ -106,22 +106,72 @@ behind that sit the pieces a linux program expects to find:
   machine whose kernel or pid 1 hangs. `/sys` lays it all out as linux does and the kernel announces
   each device, so the stock udev names disks and network cards as usual.
 
-how fast is it? these are both kernels as guests on the same apple m6 core, release builds, the same
-binaries, the median of three runs:
+how fast is it? these are linux 7.3.9 and epitaph as guests on the same apple m6, release builds with
+four cpus and the same binaries, the median of five rounds in turn. in each group the faster rows come
+first, then those where the rounds of the two overlap, then the slower ones:
 
 | | linux | epitaph |
 | --- | --- | --- |
-| spawn `true` and wait for it | 130 µs | 37 µs |
-| `ssh localhost true` | 114 ms | 30 ms |
-| memory an idle nixos with nginx has touched | 260 MiB | 117 MiB |
-| pipe throughput | 1.1 GiB/s | 3.4 GiB/s |
-| udp round trip over loopback | 57 µs | 13 µs |
-| null system call | 115 ns | 112 ns |
-| `open` and `close` | 0.4 µs | 0.6 µs |
-| signal round trip | 0.5 µs | 1.2 µs |
-| `nix-build` of ten derivations | 46 ms | 99 ms |
+| **processes and threads** | | |
+| round trip through a pipe between two cpus | 12.9 µs | 2.1 µs |
+| start a thread and join it | 27.4 µs | 6.7 µs |
+| fork, exit and wait | 34 µs | 15 µs |
+| pipe throughput | 3.6 GiB/s | 6.0 GiB/s |
+| null system call | 101 ns | 62 ns |
+| spawn `true` and wait for it | 44 µs | 31 µs |
+| switch between two processes | 0.6 µs | 0.6 µs |
+| start python and quit | 6.1 ms | 6.4 ms |
+| take and release a futex lock that four threads want | 28 million/s | 24 million/s |
+| signal round trip | 0.4 µs | 0.5 µs |
+| **memory** | | |
+| touch fresh memory, per page | 328 ns | 46 ns |
+| map a page and unmap it | 596 ns | 254 ns |
+| memory an idle nixos with nginx has touched | 345 MiB | 192 MiB |
+| write to a page shared by a fork | 627 ns | 451 ns |
+| memory of an idle tcp connection | 6.3 KiB | 5.8 KiB |
+| memory of an epoll instance | 0.3 KiB | 0.8 KiB |
+| **files on ext4** | | |
+| list a directory of 10,000 files | 0.69 ms | 0.10 ms |
+| `open` and `close` | 0.4 µs | 0.3 µs |
+| append 4 KiB and `fsync` | 166 µs | 146 µs |
+| create a file of 64 KiB | 15 µs | 10 µs |
+| unpack coreutils and its libraries | 47 ms | 45 ms |
+| copy 64 MiB with `copy_file_range` | 4.5 ms | 8.2 ms |
+| read from the disk, nothing cached in the guest | 11.1 GiB/s | 7.2 GiB/s |
+| `stat` 10,000 files | 2.3 ms | 4.3 ms |
+| `stat` through a symlink, four threads in one directory | 370 ns | 760 ns |
+| `find` over an overlay of 20 layers, nothing cached in the guest | 49 ms | 101 ms |
+| create a file of 4 KiB, four threads in a directory each | 4.3 µs | 9.6 µs |
+| overwrite 4 KiB and `fsync` | 31 µs | 96 µs |
+| rename a file, four threads in a directory each | 3.8 µs | 18.2 µs |
+| **network** | | |
+| udp round trip over loopback | 12.9 µs | 2.7 µs |
+| tcp over loopback, one stream | 15.8 GiB/s | 36.0 GiB/s |
+| python's http server, a new connection each time | 14,500 requests/s | 21,200 requests/s |
+| open and close a tcp connection | 219,000/s | 273,000/s |
+| upload to the host with curl | 503 MiB/s | 460 MiB/s |
+| tcp through a tunnel in user space | 1,016 MiB/s | 716 MiB/s |
+| download from the host with curl | 1,309 MiB/s | 873 MiB/s |
+| send 100 bytes to a unix socket by its path | 426 ns | 760 ns |
+| **boot, services and containers** | | |
+| from the start of the kernel to a dhcp address | 220 ms | 10 ms |
+| `ssh localhost true` | 117 ms | 29 ms |
+| from the start of the kernel to nginx on nixos | 422 ms | 113 ms |
+| `podman run` of a small image | 46 ms | 13 ms |
+| memory of a network namespace | 246 KiB | 83 KiB |
+| start a sandboxed systemd service | 509 µs | 468 µs |
+| **nix** | | |
+| evaluate a sum over 300,000 numbers | 24 ms | 20 ms |
+| `nix-build` with nothing to do | 8 ms | 7 ms |
+| `nix-build` of ten derivations | 52 ms | 53 ms |
 
-the bottom three are on the list.
+of 628 results that the benches print, epitaph is better in 253 and worse in 141, and in the other 234
+the rounds overlap. most of the slower rows are files. an ext4 filesystem has one lock for every change
+of its names, so four threads that create or rename files get less done than one does alone. linux runs
+with its default options, which guard against more
+[side channels of the cpu](docs/architecture.md#leaks-of-the-cpu) than epitaph does. `cargo xtask bench`
+times both kernels on your machine, and [docs/testing.md](docs/testing.md#comparing-kernels) says what
+the tests measure.
 
 ## commands
 
@@ -176,6 +226,9 @@ cargo xtask test
 
 # nixos with sshd and nginx, on both kernels
 cargo xtask test nixos
+
+# five rounds of a test that prints timings, epitaph and linux in turn
+cargo xtask bench user::bench
 ```
 
 a session on the default image looks like this:
@@ -297,9 +350,9 @@ switch. if the firmware can't count tries, which the first boot finds out, epita
 you ask for it with `bootctl set-oneshot`. `/etc`, `/var` and `/nix` are the same on both sides.
 
 it needs systemd-boot 260 or newer and a plain ext4 root, without lvm, raid or luks below it and
-with `/nix`, `/etc`, `/usr` and `/var` on it, and with secure boot on the machine just keeps
-starting nixos. have another way to
-reset the machine the first time: a hang in the firmware is out of everyone's reach.
+with `/nix`, `/etc`, `/usr` and `/var` on it. while secure boot is on, the machine keeps starting
+nixos. have another way to reset the machine the first time, since nothing here can end a hang in the
+firmware.
 [docs/installed.md](docs/installed.md) has the options, the ways a boot can fail and how to remove
 it again.
 
@@ -491,8 +544,9 @@ tests compare against. `docs/architecture.md` explains how the kernel is put tog
 memory layout to the lock order.
 
 every pull request runs `cargo fmt --check`, the host tests of the pure crates and the whole
-qemu suite on both architectures, and it has to raise the workspace version in `Cargo.toml` and
-`Cargo.lock` unless it's labeled `no-release`.
+qemu suite on epitaph for both architectures and on linux for x86_64. linux on aarch64 has its turn on
+`main`, since github emulates it and it takes its time. a pull request has to raise the workspace
+version in `Cargo.toml` and `Cargo.lock` unless it's labeled `no-release`.
 
 ## license
 
