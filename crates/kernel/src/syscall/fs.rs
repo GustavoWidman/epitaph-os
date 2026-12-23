@@ -4,8 +4,8 @@ use alloc::sync::Arc;
 
 use abi::{
     resolve::{self, RESOLVE_BENEATH, RESOLVE_CACHED, RESOLVE_IN_ROOT},
-    AtFlags, Errno, FcntlCmd, Flock, Ioctl, MemfdFlags, OpenFlags, OpenHow, Personality, Seals,
-    Stat, AT_FDCWD,
+    AtFlags, Dirent64, Errno, FcntlCmd, Flock, Ioctl, MemfdFlags, OpenFlags, OpenHow, Personality,
+    Seals, Stat, AT_FDCWD,
 };
 use cred::Capability;
 use landlock::Fs;
@@ -286,10 +286,14 @@ pub(crate) fn stat_path(dirfd: i32, path: &[u8], flags: AtFlags, mask: u32, buf:
     Ok(0)
 }
 
-pub fn getdents64(fd: i32, buf: u64, count: u64) -> Result {
+/// `getdents64`, or `getdents` for the `old` form of the records.
+pub fn getdents64(fd: i32, buf: u64, count: u32, old: bool) -> Result {
     let file = file_for_call(fd)?;
     let mut data = asked::filled(0u8, (count as usize).min(LIST_MAX))?;
     let written = file.getdents64(&mut data)?;
+    if old {
+        Dirent64::make_old(&mut data[..written]);
+    }
     file.listed();
     uaccess::copy_to_user(buf, &data[..written])?;
     Ok(written as u64)

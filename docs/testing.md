@@ -655,7 +655,7 @@ The tests run in order on the init thread of one boot. A failing test does not s
 
 `user::core_pipe` compares the core pattern, the first register note and the thread marked `PF_DUMPCORE` with the IDs of the task that took the signal, once for the leader and once for another thread. `server::coredump` checks the thread ID recorded by systemd and looks for failures to identify it in the journal.
 
-`user::file_queries` checks descriptor queries and tmpfs attributes. `user::mount_options` checks option errors and mount expiry, and `user::root_mounts` unmounts the root of a private namespace.
+`user::file_queries` checks descriptor queries and tmpfs attributes. `user::older_calls` makes calls that only `x86_64` has and that its C libraries made until a few years ago, `getdents`, `utime`, `utimes` and `futimesat`. `user::mount_options` checks option errors and mount expiry, and `user::root_mounts` unmounts the root of a private namespace.
 
 Userspace tests run under any Linux-compatible kernel. They live in the `userspace/tests` workspace, and xtask builds them for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`, linked statically by `rust-lld`.
 

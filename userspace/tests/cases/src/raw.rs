@@ -85,8 +85,10 @@ numbers! {
     futex_wait 455 455
     futex_waitv 449 449
     futex_wake 454 454
+    futimesat 261 -1
     get_mempolicy 239 236
     get_robust_list 274 100
+    getdents 78 -1
     getdents64 217 61
     getgroups 115 158
     getitimer 36 102
@@ -303,7 +305,9 @@ numbers! {
     uname 63 160
     unlinkat 263 35
     unshare 272 97
+    utime 132 -1
     utimensat 280 88
+    utimes 235 -1
     vfork 58 -1
     vhangup 153 58
     vmsplice 278 75
