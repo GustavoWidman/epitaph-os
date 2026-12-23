@@ -206,8 +206,18 @@ impl Tree {
         slots.map(|(&key, slot)| (key, slot))
     }
 
+    /// The same from the last to the first, which finds one leaf alone with a
+    /// single search.
+    fn under_back(&self, (low, high): (Key, Key)) -> impl Iterator<Item = &Slot> {
+        let mut is_over = false;
+        let slots = self.slots.range(..=high).rev();
+        slots
+            .take_while(move |(&key, _)| !core::mem::replace(&mut is_over, key <= low))
+            .map(|(_, slot)| slot)
+    }
+
     pub fn leaves_of(&self, range: (Key, Key)) -> usize {
-        self.under(range).count()
+        self.under_back(range).count()
     }
 
     /// Where the last `count` leaves of `range` begin, if there are more.
@@ -229,6 +239,10 @@ impl Tree {
     /// Fails with [`Error::Absent`] unless all leaves of `low..=high` are in
     /// memory.
     pub fn need(&self, low: Key, high: Key) -> Result<()> {
+        let last = self.slots.range(..=high).next_back();
+        if last.is_some_and(|(&key, slot)| key <= low && slot.leaf.is_some()) {
+            return Ok(());
+        }
         match self
             .under((low, high))
             .find(|(_, slot)| slot.leaf.is_none())
@@ -278,11 +292,14 @@ impl Tree {
     /// `range`, whose leaves are in memory. One with room for all of them
     /// does not split. See [`SPLIT`].
     pub fn splits(&self, range: (Key, Key), bytes: usize) -> usize {
-        let is_short = |(_, slot): &(Key, &Slot)| {
+        if bytes == 0 {
+            return 0;
+        }
+        let is_short = |slot: &&Slot| {
             let leaf = slot.leaf.as_ref();
             leaf.is_none_or(|leaf| HEADER + leaf.bytes() + bytes > NODE)
         };
-        match self.under(range).filter(is_short).count() {
+        match self.under_back(range).filter(is_short).count() {
             0 => 0,
             full => full + bytes / SPLIT,
         }
@@ -412,24 +429,27 @@ impl Tree {
         Ok(leaf.find(key).ok().map(|slot| leaf.item(slot).1))
     }
 
-    // A checksum update changes neither the key nor the length of the item.
-    pub fn edit(&mut self, key: Key) -> Result<&mut [u8]> {
-        let (&low, slot) = self
-            .slots
-            .range_mut(..=key)
-            .next_back()
-            .ok_or(Error::Corrupt)?;
-        let leaf = slot.leaf.as_deref_mut().ok_or_else(|| absent(low, key))?;
-        let index = leaf.find(key).map_err(|_| Error::Corrupt)?;
-        *slot.used.get_mut() = true;
-        if let Some(ptr) = slot.saved.take() {
-            self.obsolete.push(ptr.0);
-            self.changed += 1;
-            self.clean -= leaf.memory();
+    /// The value to change of the last item whose key is `key` or before it.
+    /// It keeps its length.
+    pub fn edit(&mut self, key: Key) -> Result<(Key, &mut [u8])> {
+        for (&low, slot) in self.slots.range_mut(..=key).rev() {
+            let leaf = slot.leaf.as_deref_mut().ok_or_else(|| absent(low, key))?;
+            let (Ok(end) | Err(end)) = leaf.find(key).map(|slot| slot + 1);
+            let Some(index) = end.checked_sub(1) else {
+                continue;
+            };
+            *slot.used.get_mut() = true;
+            if let Some(ptr) = slot.saved.take() {
+                self.obsolete.push(ptr.0);
+                self.changed += 1;
+                self.clean -= leaf.memory();
+            }
+            let key = leaf.key(index);
+            #[cfg(test)]
+            self.replaced.push(key);
+            return Ok((key, leaf.value_mut(index)));
         }
-        #[cfg(test)]
-        self.replaced.push(key);
-        Ok(leaf.value_mut(index))
+        Err(Error::Corrupt)
     }
 
     /// Gives `key` a value, or takes its item away. Its leaf is in memory.
