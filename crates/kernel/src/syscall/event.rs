@@ -25,7 +25,7 @@ use crate::{
     namespace::Clock,
     process::{self, signal::Restart, slack, work},
     signalfd::SignalFd,
-    time::{wall::Deadline, Instant},
+    time::wall::Deadline,
     timerfd::{Setting, TimerFd},
     uaccess,
 };
@@ -99,8 +99,8 @@ pub fn epoll_wait(
     max: i32,
     timeout: i32,
 ) -> Result {
-    let deadline = (timeout >= 0).then(|| deadline_after(Duration::from_millis(timeout as u64)));
-    wait(personality, epfd, events, max, deadline)
+    let timeout = u64::try_from(timeout).ok().map(Duration::from_millis);
+    wait(personality, epfd, events, max, timeout)
 }
 
 pub fn epoll_pwait(
@@ -127,12 +127,12 @@ pub fn epoll_pwait2(
     sigmask: u64,
     set_size: u64,
 ) -> Result {
-    let deadline = match timeout {
+    let timeout = match timeout {
         0 => None,
-        address => Some(deadline_after(read_duration(address)?)),
+        address => Some(read_duration(address)?),
     };
     with_sigmask(sigmask, set_size, || {
-        wait(personality, epfd, events, max, deadline)
+        wait(personality, epfd, events, max, timeout)
     })
 }
 
@@ -184,12 +184,14 @@ pub(crate) fn collect(epoll: &Epoll, personality: Personality, address: u64, max
     Ok(count as u64)
 }
 
+/// Waits for events for as long as `timeout` says. With one of zero it looks
+/// once, and whether a signal is there makes no difference, as on Linux.
 fn wait(
     personality: Personality,
     epfd: i32,
     address: u64,
     max: i32,
-    deadline: Option<Instant>,
+    timeout: Option<Duration>,
 ) -> Result {
     if max <= 0 || max as usize > i32::MAX as usize / EpollEvent::size(personality) {
         return Err(Errno::EINVAL);
@@ -199,6 +201,10 @@ fn wait(
         Ok(0) => None,
         other => Some(other),
     };
+    if timeout == Some(Duration::ZERO) {
+        return collect(&epoll, personality, address, max as usize);
+    }
+    let deadline = timeout.map(deadline_after);
     let end = Deadline::from(deadline).within(slack::of_poll(deadline));
     let ready = work::through(|| {
         epoll
