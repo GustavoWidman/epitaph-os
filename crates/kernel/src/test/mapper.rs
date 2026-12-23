@@ -39,6 +39,7 @@ pub const TESTS: &[Test] = &[
         small_disks_get_small_requests,
     ),
     ("flushes_reach_every_disk", flushes_reach_every_disk),
+    ("flakey_disks_fail_and_forget", flakey_disks_fail_and_forget),
     ("durable_writes_pass_through", durable_writes_pass_through),
     ("discards_ask_for_leave", discards_ask_for_leave),
     ("targets_split_requests", targets_split_requests),
@@ -497,6 +498,57 @@ fn flushes_reach_every_disk() -> TestResult {
     check(
         !upper.device.disk.features().fua,
         "a disk without FUA promises it",
+    )
+}
+
+/// What does not go wrong reaches the disk below, and a flush fails or gets
+/// lost with the writes before it, unless another target needs it.
+fn flakey_disks_fail_and_forget() -> TestResult {
+    let below = below(64, CACHED);
+    let old = pattern(5, PAGE_SIZE);
+    write(
+        &upper(&[(0, 64, "linear", &format!("{} 0", below.name))])?.device,
+        8,
+        &old,
+        SECTOR,
+    )?;
+    below.ram.take_served();
+    let new = pattern(6, PAGE_SIZE);
+    let (write_op, flush_op) = ((Op::Write, 8, 8, false), (Op::Flush, 0, 0, false));
+    let all = [write_op, flush_op];
+    // The seconds and faults, whether a read, a write and a flush go well,
+    // and what the disk below gets of the last two.
+    for (faults, goes, reaches) in [
+        ("0 180 1 drop_writes", [true, true, true], &all[..0]),
+        ("0 180 1 error_writes", [true, false, false], &all[..0]),
+        ("0 180 1 error_reads", [false, true, true], &all[..]),
+        ("0 180", [false, false, false], &all[..0]),
+        ("180 0", [true, true, true], &all[..]),
+    ] {
+        let line = format!("{} 0 {faults}", below.name);
+        let upper = upper(&[(0, 64, "flakey", &line)])?;
+        let was = below.ram.bytes.lock()[8 * SECTOR..][..PAGE_SIZE].to_vec();
+        let found = read(&upper.device, 8, PAGE_SIZE);
+        check(found.is_ok() == goes[0], "a read ended otherwise")?;
+        check(found.is_err() || found == Ok(was), "a read differs")?;
+        let written = write(&upper.device, 8, &new, PAGE_SIZE);
+        check(written.is_ok() == goes[1], "a write ended otherwise")?;
+        let flushed = upper.device.flush();
+        check(flushed.is_ok() == goes[2], "a flush ended otherwise")?;
+        check(
+            below.ram.take_served() == reaches,
+            "something else reached the disk",
+        )?;
+    }
+    let line = |rest: &str| format!("{} {rest}", below.name);
+    let upper = upper(&[
+        (0, 8, "flakey", &line("0 0 180 1 drop_writes")),
+        (8, 8, "linear", &line("8")),
+    ])?;
+    upper.device.flush().map_err(|_| "a flush failed")?;
+    check(
+        below.ram.take_served() == [flush_op],
+        "a target went without its flush",
     )
 }
 

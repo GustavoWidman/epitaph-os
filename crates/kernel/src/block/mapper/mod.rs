@@ -2,8 +2,9 @@
 //!
 //! A program gives each a [`Table`] whose lines say which target serves which
 //! sectors. `linear` passes requests on to a range of a device, `crypt` does
-//! so with AES-XTS in between, `zero` and `error` need no device. The
-//! programs talk to `/dev/mapper/control` ([`control`]).
+//! so with AES-XTS in between, `flakey` does so but when it is to fail them,
+//! `zero` and `error` need no device. The programs talk to
+//! `/dev/mapper/control` ([`control`]).
 //!
 //! A request goes to the disks below on the CPU that submits it, without a
 //! queue in between, and ends where the last of those disks' requests does,

@@ -3,7 +3,7 @@
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::fmt::Write;
 
-use ::mapper::{Extent, Layout, Linear, Reply, SECTOR};
+use ::mapper::{Extent, Faults, Layout, Linear, Reply, SECTOR};
 use abi::{AtFlags, Errno};
 use vfs::Dev;
 
@@ -11,6 +11,7 @@ use super::{crypt::Crypt, Parent};
 use crate::{
     block::{self, stats::Ticket, Batch, BlockDevice, BlockFile, Features, Op, Request, Segment},
     sync::Mutex,
+    time,
 };
 
 /// A device that tables are on. All of them together have it open once, for
@@ -147,9 +148,36 @@ impl Part {
     }
 }
 
+/// A part whose requests go wrong at times.
+pub(super) struct Flakey {
+    part: Part,
+    faults: Faults,
+    /// When the table was made.
+    since: time::Instant,
+}
+
+impl Flakey {
+    fn new(line: &str, sectors: u64) -> Result<Flakey, Errno> {
+        let flakey = ::mapper::Flakey::parse(line)?;
+        Ok(Flakey {
+            part: Part::open(flakey.device, flakey.start, sectors)?,
+            faults: flakey.faults,
+            since: time::now(),
+        })
+    }
+
+    /// How a request ends now that the device does not get, or `None` if it
+    /// does.
+    fn end(&self, op: Op) -> Option<bool> {
+        let elapsed = time::now().saturating_duration_since(self.since);
+        self.faults.end(elapsed.as_secs(), op == Op::Read)
+    }
+}
+
 /// What serves some of the sectors.
 pub(super) enum Target {
     Linear(Part),
+    Flakey(Flakey),
     Crypt(Arc<Crypt>),
     /// Reads zeroes and forgets what is written.
     Zero,
@@ -163,6 +191,7 @@ impl Target {
                 let linear = Linear::parse(line)?;
                 Target::Linear(Part::open(linear.device, linear.start, sectors)?)
             }
+            "flakey" => Target::Flakey(Flakey::new(line, sectors)?),
             "crypt" => Target::Crypt(Arc::new(Crypt::new(line, sectors)?)),
             "zero" if line.trim().is_empty() => Target::Zero,
             "error" => Target::Error,
@@ -173,6 +202,7 @@ impl Target {
     fn kind(&self) -> &'static str {
         match self {
             Target::Linear(_) => "linear",
+            Target::Flakey(_) => "flakey",
             Target::Crypt(_) => "crypt",
             Target::Zero => "zero",
             Target::Error => "error",
@@ -182,6 +212,7 @@ impl Target {
     fn part(&self) -> Option<&Part> {
         match self {
             Target::Linear(part) => Some(part),
+            Target::Flakey(flakey) => Some(&flakey.part),
             Target::Crypt(crypt) => Some(&crypt.part),
             Target::Zero | Target::Error => None,
         }
@@ -205,7 +236,7 @@ impl Target {
             unit => unit.max(self.logical()),
         };
         match self {
-            Target::Linear(part) => below(part),
+            Target::Linear(part) | Target::Flakey(Flakey { part, .. }) => below(part),
             Target::Crypt(crypt) if !crypt.options.allow_discards => 0,
             Target::Crypt(crypt) => below(&crypt.part),
             Target::Zero | Target::Error => self.logical(),
@@ -330,10 +361,36 @@ impl Table {
         for (extent, target) in self.layout.iter() {
             reply.table(extent, target.kind(), |out| match target {
                 Target::Linear(part) if lines => part.write(out),
+                Target::Flakey(flakey) if lines => {
+                    flakey.part.write(out);
+                    let _ = write!(out, " {}", flakey.faults);
+                }
                 Target::Crypt(crypt) if lines => crypt.write(out),
                 _ => {}
             });
         }
+    }
+
+    /// How a flush of `lower` ends now without the device: badly if it does
+    /// for one of the targets on it, and well if it does for all of them.
+    /// `None` if the device is to be flushed.
+    fn flush_end(&self, lower: &BlockDevice) -> Option<bool> {
+        let targets = self.layout.iter().map(|(_, target)| target);
+        let on_it = targets.filter(|target| {
+            target
+                .part()
+                .is_some_and(|part| part.device().dev == lower.dev)
+        });
+        let mut ends = on_it.map(|target| match target {
+            Target::Flakey(flakey) => flakey.end(Op::Flush),
+            _ => None,
+        });
+        let first = ends.next()?;
+        ends.fold(first, |all, end| match (all, end) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        })
     }
 
     /// How many steps `work` takes: a flush one for each device, everything
@@ -355,6 +412,14 @@ impl Table {
         if work.op == Op::Flush {
             let lower = &self.lowers[*done as usize];
             *done += 1;
+            if !lower.disk.features().flush {
+                return None;
+            }
+            parent.expect();
+            if let Some(ok) = self.flush_end(lower) {
+                parent.end(ok);
+                return None;
+            }
             return flush(lower, parent);
         }
         let at = work.sector + *done;
@@ -380,12 +445,8 @@ impl Table {
     }
 }
 
-/// A flush of `lower`, if it has anything to flush.
+/// A flush of `lower`, which ends `parent` once.
 fn flush<'a>(lower: &'a BlockDevice, parent: &Arc<Parent>) -> Option<Batch<'a>> {
-    if !lower.disk.features().flush {
-        return None;
-    }
-    parent.expect();
     let parent = parent.clone();
     let mut batch = Batch::below(lower);
     batch.completion().then(move |ok| parent.end(ok));
@@ -404,6 +465,12 @@ impl Target {
         memory: Memory<'_>,
         parent: &Arc<Parent>,
     ) -> (u64, Option<Batch<'_>>) {
+        if let Target::Flakey(flakey) = self {
+            if let Some(ok) = flakey.end(work.op) {
+                parent.end(ok);
+                return (piece.sectors, None);
+            }
+        }
         let batch = match (self, work.op) {
             (Target::Error, _) | (_, Op::Flush | Op::WriteZeroes) => {
                 parent.end(false);
@@ -416,14 +483,14 @@ impl Target {
                 parent.end(true);
                 None
             }
-            (Target::Linear(part), Op::Discard) => {
+            (Target::Linear(part) | Target::Flakey(Flakey { part, .. }), Op::Discard) => {
                 part.discard(piece.start, piece.sectors, parent.clone())
             }
             (Target::Crypt(crypt), Op::Discard) => {
                 let parent = parent.clone();
                 crypt.part.discard(piece.start, piece.sectors, parent)
             }
-            (Target::Linear(part), op) => {
+            (Target::Linear(part) | Target::Flakey(Flakey { part, .. }), op) => {
                 let parent = parent.clone();
                 let end = move |ok| parent.end(ok);
                 part.transfer(op, piece.start, memory.pieces(), work.fua, end)
