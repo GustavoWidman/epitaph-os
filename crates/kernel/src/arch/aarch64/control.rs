@@ -29,6 +29,10 @@ const SCTLR_SYNC_ERRORS: u64 = 1 << 21 | 1 << 37;
 const SCTLR_DSSBS: u64 = 1 << 44;
 /// Clear, an exception to EL1 sets `PSTATE.PAN`.
 const SCTLR_SPAN: u64 = 1 << 23;
+/// `ITD`: no `IT` blocks in AArch32. A CPU whose EL0 runs AArch64 alone has it
+/// as a one that no write clears.
+#[cfg(feature = "ktest")]
+const SCTLR_ITD: u64 = 1 << 7;
 /// `PSTATE.PAN` holds for pages too that EL0 may only run.
 const SCTLR_EPAN: u64 = 1 << 57;
 
@@ -49,6 +53,11 @@ const SSBS_WRITABLE: u64 = 2;
 const DFR0_PMUVER_SHIFT: u64 = 8;
 const PMUVER_NOT_ARM: u64 = 0xf;
 const PFR0_AMU_SHIFT: u64 = 44;
+#[cfg(feature = "ktest")]
+const PFR0_EL0_SHIFT: u64 = 0;
+/// EL0 runs AArch64, and no AArch32.
+#[cfg(feature = "ktest")]
+const EL0_AARCH64: u64 = 1;
 
 macro_rules! read {
     ($name:literal) => {{
@@ -83,6 +92,9 @@ struct Features {
     ssbs: bool,
     /// Programs may see `CTR_EL0` as it is.
     plain_cache_type: bool,
+    /// EL0 may run AArch32.
+    #[cfg(feature = "ktest")]
+    aarch32: bool,
 }
 
 impl Features {
@@ -95,6 +107,8 @@ impl Features {
             activity_counters: field(read!("id_aa64pfr0_el1"), PFR0_AMU_SHIFT) != 0,
             ssbs: field(read!("id_aa64pfr1_el1"), PFR1_SSBS_SHIFT) >= SSBS_WRITABLE,
             plain_cache_type: cache_type() == read!("ctr_el0"),
+            #[cfg(feature = "ktest")]
+            aarch32: field(read!("id_aa64pfr0_el1"), PFR0_EL0_SHIFT) != EL0_AARCH64,
         }
     }
 
@@ -217,12 +231,12 @@ pub(crate) fn unlike_written() -> Option<&'static str> {
     ]
     .into_iter()
     .find(|&(name, value, written)| {
-        let may_miss = if name == "sctlr_el1" {
-            SCTLR_BY_FEATURE
-        } else {
-            0
+        let (may_miss, may_add) = match (name, features.aarch32) {
+            ("sctlr_el1", false) => (SCTLR_BY_FEATURE, SCTLR_ITD),
+            ("sctlr_el1", true) => (SCTLR_BY_FEATURE, 0),
+            _ => (0, 0),
         };
-        value & !written != 0 || written & !value & !may_miss != 0
+        value & !written & !may_add != 0 || written & !value & !may_miss != 0
     })
     .map(|(name, ..)| name)
 }
