@@ -126,6 +126,8 @@ struct Group {
     memory: Option<File>,
     /// How many processes the kernel has ended for lack of memory.
     starved: u64,
+    /// The kills of systemd-oomd in it when it was last asked.
+    oomd_kills: u64,
     /// What the files with its limits say.
     limits: [(&'static str, String); 11],
     /// Applied `ManagedOOMPreference=` extended attribute state.
@@ -175,6 +177,7 @@ impl Cgroups {
                 events: None,
                 memory: None,
                 starved: 0,
+                oomd_kills: 0,
                 limits: Resources::default().files(),
                 oom_preference: ManagedOomPreference::None,
             };
@@ -297,6 +300,17 @@ impl Cgroups {
         group.starved > before
     }
 
+    /// Whether systemd-oomd killed processes of the unit since this was last
+    /// asked, and how many in all if it said so by then. It counts the kill
+    /// on the group before it sends the signals.
+    pub fn killed_by_oomd(&mut self, unit: &Name) -> Option<Option<u64>> {
+        let group = self.units.get_mut(unit)?;
+        let kills = noted(&group.path, "user.oomd_ooms")?;
+        let more = kills > group.oomd_kills;
+        group.oomd_kills = kills;
+        more.then(|| noted(&group.path, "user.oomd_kill").filter(|number| *number > 0))
+    }
+
     pub fn usage(&self, unit: &Name, headroom: &mut Headroom) -> Usage {
         let Some(group) = self.units.get(unit) else {
             return Usage::default();
@@ -315,13 +329,7 @@ impl Cgroups {
             swap_peak: number("memory.swap.peak"),
             available: memory_available(ROOT, &group.path, headroom),
             oom_kills: read("memory.events").and_then(|text| number_after(&text, "oom_kill ")),
-            managed_oom_kills: match sys::get_xattr(&group.path, "user.oomd_ooms") {
-                Ok(None) => Some(0),
-                Ok(Some(value)) => std::str::from_utf8(&value)
-                    .ok()
-                    .and_then(|text| text.parse().ok()),
-                Err(_) => None,
-            },
+            managed_oom_kills: noted(&group.path, "user.oomd_ooms"),
         }
     }
 
@@ -415,6 +423,15 @@ impl Cgroups {
         let group = self.units.get_mut(unit)?;
         group.events = File::open(format!("{}/cgroup.events", group.path)).ok();
         group.events.as_ref().map(AsRawFd::as_raw_fd)
+    }
+}
+
+/// A number that systemd-oomd keeps in an attribute of a group, zero before
+/// its first kill there.
+fn noted(path: &str, attribute: &str) -> Option<u64> {
+    match sys::get_xattr(path, attribute).ok()? {
+        None => Some(0),
+        Some(value) => std::str::from_utf8(&value).ok()?.parse().ok(),
     }
 }
 

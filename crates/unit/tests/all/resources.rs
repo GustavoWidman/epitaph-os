@@ -411,6 +411,40 @@ fn a_service_ends_with_a_process_that_ran_out_of_memory() {
 }
 
 #[test]
+fn a_kill_by_oomd_ends_a_service_as_one_by_the_kernel_does() {
+    for (settings, state, result) in [
+        ("", "failed (failed)", "oom-kill"),
+        ("OOMPolicy=kill", "failed (failed)", "oom-kill"),
+        ("OOMPolicy=continue", "failed (failed)", "signal"),
+        ("Type=notify", "failed (failed)", "oom-kill"),
+        (
+            "Restart=on-failure\nRestartSec=9",
+            "activating (auto-restart)",
+            "oom-kill",
+        ),
+    ] {
+        let mut world = started(&format!("ExecStart=/daemon\n{settings}"));
+        let unit = world.id("a.service");
+        let main = world.main_pid("a.service");
+        world.event(Event::KilledByOomd {
+            unit,
+            processes: Some(2),
+        });
+        if world.running("a.service").iter().any(|it| it.pid == main) {
+            let exit = unit::value::Exit::Signal {
+                signal: 9,
+                core: false,
+            };
+            world.exit_pid(main, exit);
+        }
+        assert_eq!(world.state("a.service"), state, "{settings}");
+        assert_eq!(world.result("a.service"), result, "{settings}");
+        let said = "systemd-oomd killed 2 process(es) in this unit.";
+        assert!(world.logged(said), "{settings}");
+    }
+}
+
+#[test]
 fn a_service_that_ran_out_of_memory_restarts_as_a_failure_does() {
     for (restart, again) in [
         ("no", false),
