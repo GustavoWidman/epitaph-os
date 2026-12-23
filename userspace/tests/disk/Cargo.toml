@@ -6,6 +6,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+cairn-check = { path = "../../../crates/cairn-check" }
+cairn-device = { path = "../../../crates/cairn-device" }
 cases = { path = "../cases" }
 
 # Programs xtask runs in boots of their own, not in the disk suite: they
@@ -13,6 +15,10 @@ cases = { path = "../cases" }
 [[bin]]
 name = "crash"
 path = "src/crash.rs"
+
+[[bin]]
+name = "replay"
+path = "src/replay.rs"
 
 [[bin]]
 name = "pressure"

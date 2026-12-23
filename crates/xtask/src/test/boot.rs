@@ -170,6 +170,7 @@ fn run_once(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
             return report;
         }
         BootKind::Crash(crash) => return super::crash::run(boot, crash, work_dir, log),
+        BootKind::Replay(crash) => return super::replay::run(boot, crash, work_dir, log),
         BootKind::Installed(life) => return super::installed::run(boot, life, work_dir, log),
     };
     let _ = fs::write(log, &output);
@@ -1189,7 +1190,7 @@ fn faulty_swap_faults() -> String {
 
 /// A new file at `path` of `bytes` zeros, which take no room on the host
 /// until written.
-fn blank_file(path: &Path, bytes: u64) -> Result<(), String> {
+pub(super) fn blank_file(path: &Path, bytes: u64) -> Result<(), String> {
     let _ = fs::remove_file(path);
     fs::File::create(path)
         .and_then(|file| file.set_len(bytes))

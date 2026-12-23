@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use super::boot::{copy_disk, data_drive, Report, Session};
 use super::catalog::{Boot, Crash, Kernel, Workload};
 use super::report::Raw;
-use crate::commands::{drive_args, scaled, QemuOutput};
+use crate::commands::{drive_args, scaled, Drive, QemuOutput};
 use crate::disk::{self, RootFs};
 
 const BOOT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -34,9 +34,21 @@ const JOURNAL_MIB: u32 = 4;
 type Files = BTreeMap<String, String>;
 
 pub(super) fn run(boot: &Boot, crash: Crash, work_dir: &Path, log: &Path) -> Report {
+    report(boot, log, |output| {
+        crash_and_check(boot, crash, work_dir, output)
+    })
+}
+
+/// The result of a boot whose driver is `work`, which leaves in `log` what it
+/// put out.
+pub(super) fn report(
+    boot: &Boot,
+    log: &Path,
+    work: impl FnOnce(&mut String) -> Result<(), String>,
+) -> Report {
     let start = Instant::now();
     let mut output = String::new();
-    let result = crash_and_check(boot, crash, work_dir, &mut output);
+    let result = work(&mut output);
     if super::soak::interrupted() {
         return Report {
             results: Vec::new(),
@@ -181,8 +193,38 @@ fn check(
     work_dir: &Path,
     output: &mut String,
 ) -> Result<Files, String> {
-    let disks = drive_args(boot.target, boot.disk, &[data_drive(image)])?;
-    let mut session = Session::spawn(kernel, boot, disks, None, MEMORY, work_dir)?;
+    let drives = [data_drive(image)];
+    let console = run_to_end(
+        boot,
+        kernel,
+        &drives,
+        MEMORY,
+        BOOT_TIMEOUT,
+        work_dir,
+        output,
+    )?;
+    if !console.has("crash: checked") || !console.has("EPT test crash pass") {
+        return Err("the checker did not list the disk".to_string());
+    }
+    if console.has(" abort reason=") {
+        return Err("the checker's boot did not end as it should".to_string());
+    }
+    Ok(console.records("crash: file "))
+}
+
+/// Boots `kernel` with `drives` until it powers off, which it has to within
+/// `limit`, and returns what it said.
+pub(super) fn run_to_end(
+    boot: &Boot,
+    kernel: Kernel,
+    drives: &[Drive],
+    memory: &str,
+    limit: Duration,
+    work_dir: &Path,
+    output: &mut String,
+) -> Result<Console, String> {
+    let disks = drive_args(boot.target, boot.disk, drives)?;
+    let mut session = Session::spawn(kernel, boot, disks, None, memory, work_dir)?;
     let mut console = Console::default();
     let start = Instant::now();
     let stopped = loop {
@@ -191,28 +233,21 @@ fn check(
         }
         let open = console.poll(&session.rx);
         if let Some(line) = console.fatal() {
-            break Err(format!("the checker's kernel failed: {line}"));
+            break Err(format!("the kernel failed: {line}"));
         }
         if let Ok(Some(_)) = session.child.try_wait() {
             if !open {
                 break Ok(());
             }
-        } else if Instant::now().duration_since(start) > scaled(BOOT_TIMEOUT) {
-            break Err("the checker did not power off".to_string());
+        } else if start.elapsed() > scaled(limit) {
+            break Err("the machine did not power off".to_string());
         }
     };
     let _ = session.child.kill();
     let _ = session.child.wait();
     while console.poll(&session.rx) {}
     output.push_str(&console.text());
-    stopped?;
-    if !console.has("crash: checked") || !console.has("EPT test crash pass") {
-        return Err("the checker did not list the disk".to_string());
-    }
-    if console.has(" abort reason=") {
-        return Err("the checker's boot did not end as it should".to_string());
-    }
-    Ok(console.records("crash: file "))
+    stopped.map(|()| console)
 }
 
 /// A machine's console and stderr as they arrive.
@@ -252,6 +287,11 @@ impl Console {
 
     pub(super) fn has(&self, needle: &str) -> bool {
         self.lines().iter().any(|line| line.contains(needle))
+    }
+
+    /// The first line with `needle` in it.
+    pub(super) fn line_with(&self, needle: &str) -> Option<String> {
+        self.lines().into_iter().find(|line| line.contains(needle))
     }
 
     /// The first line of those that came since the last call in which a

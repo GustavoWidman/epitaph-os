@@ -57,6 +57,10 @@ const BYTES_PER_INODE: u64 = 16 * 1024;
 /// [`CLOSURE_PROGRAM`], which `disk::bench_untar` unpacks.
 const CLOSURE_ARCHIVE: &str = "closure.tar";
 const CLOSURE_PROGRAM: &str = "-coreutils-";
+/// The size of a filesystem made empty, and of an ext4 one's journal: the
+/// smallest that `mke2fs` makes, so that it is checkpointed often.
+const EMPTY_BYTES: u64 = 64 * MIB;
+const EMPTY_JOURNAL_MIB: u32 = 4;
 const FEATURES: &str = "metadata_csum,64bit,extents,huge_file,dir_index,inline_data";
 /// The bytes of an inode's `i_block`, which holds a file that is no longer.
 const INLINE_ROOM: usize = 60;
@@ -148,6 +152,29 @@ impl RootFs {
         match self {
             Self::Ext4 => set_etc(image, scratch, files),
             Self::Cairn => cairn::set_etc(image, files),
+        }
+    }
+
+    /// What `mount` calls it.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Ext4 => "ext4",
+            Self::Cairn => "cairn",
+        }
+    }
+
+    /// Makes a small empty filesystem that takes all of the disk at `image`.
+    pub(crate) fn make_empty(self, image: &Path) -> Result<(), String> {
+        match self {
+            Self::Ext4 => make_filesystem(
+                image,
+                0,
+                EMPTY_BYTES,
+                &Tree::default(),
+                &["-J", &format!("size={EMPTY_JOURNAL_MIB}")],
+            )
+            .map(drop),
+            Self::Cairn => cairn::make_empty(image, EMPTY_BYTES),
         }
     }
 

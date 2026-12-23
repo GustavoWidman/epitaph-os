@@ -403,6 +403,7 @@ Every machine has 4 CPUs, passed to QEMU as `-smp 4`. Epitaph also boots `ktest`
 | `usbnet` | Epitaph, Linux | 4 | USB Ethernet over xHCI, with QMP removal during a download. Only x86_64 runs by default. |
 | `net`, `e1000e`, `igb` | Epitaph, Linux | 4 | The disk boot with a network card on QEMU's user network, running the scripts of `userspace/tests/net` against servers xtask runs on the host; see [the net boot](#the-net-boot). |
 | `crash::<writer>-<checker>::<workload>-<n>` | Epitaph, Linux | 4 | Two boots of one disk with a power cut between them; see [crash tests](#crash-tests). |
+| `replay::<writer>-<checker>::<workload>-<seed>` | Epitaph, Linux | 4 | Only when named: every power cut of one run; see [replay tests](#replay-tests). |
 | `store` | Epitaph, Linux | 4 | An ext4 root with nix, bash, coreutils, util-linux, bubblewrap, runc, crun, iproute2, iperf3, wireguard-go, acl and liburing's tests from nixpkgs in its store, and the scripts of `userspace/tests/store`, which have nix evaluate, build, substitute and collect garbage. The machine has 2 GiB. |
 | `hello` | Epitaph, Linux | 4 | The store boot's disk with the compiler, the source and the nixpkgs derivation of GNU hello, which nix builds. Only on request. |
 | `apps` | Epitaph, Linux | 4 | An ext4 root with git, node, a JDK, podman, PostgreSQL, Valkey, fio and QEMU's disk tools from nixpkgs, and the scripts of `userspace/tests/apps`, which put each to work. The machine has 2 GiB. Only on request. |
@@ -530,6 +531,16 @@ CPU 3 in the kernel with interrupts masked: kernel::sync::IrqSpinLock<T>::lock a
 An idle CPU is in `wait_for_interrupt`, which `aarch64` runs with interrupts masked.
 
 When a panic or an exception stops the kernel, the log ends with the calls it prints, named the same way, and the summary shows the 12 innermost. `cargo xtask run` ends QEMU in that case and prints the calls by name; what its console showed stays in `build/<arch>/console.log`.
+
+### Replay tests
+
+A crash test looks at one moment of a run. A replay test, `replay::<writer>-<checker>::<workload>-<seed>`, with `cairn::` before the workload for a volume of Cairn, looks at the moment after every flush and every durable write. No run takes them unless a filter starts with `replay`:
+
+```bash
+nix develop -c cargo xtask test replay::epitaph-linux::mixed-1 --arch x86_64
+```
+
+The writer mounts a small empty filesystem through the device mapper's `log-writes`, which logs what reaches the disk and in what order, and runs `mixed` or `journal` of the crash tests, with fewer and smaller files, or `fsstress` of xfstests. The programs of the crash tests also mark in the log which files they made durable. The checker boots with the filesystem as it was before and with the log. `/libexec/replay` applies the log entry by entry to a copy in memory. After each flush and each durable write it mounts the copy, reads every file that was durable by then, writes a new one, unmounts and runs `e2fsck -fn` or the checks of `cairn-check`. Then it takes back what the mount wrote and goes on. Every CPU has a copy of its own and takes its share of the moments. The ext4 filesystem has 64 MiB and a journal of 4 MiB, so that it is checkpointed often. The log of the boot says how many moments were looked at, how many a minute, and after which entry of the log a fault was found.
 
 ## Instruction translation
 
