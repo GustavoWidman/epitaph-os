@@ -4,7 +4,10 @@
 use alloc::vec::Vec;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use crate::{ip, netlink::Body};
+use crate::{
+    ip,
+    netlink::{Body, Room},
+};
 
 /// `SOCK_DIAG_BY_FAMILY`, the type of every answer too, and `SOCK_DESTROY`.
 pub const BY_FAMILY: u16 = 20;
@@ -112,7 +115,7 @@ impl SocketId {
         }
     }
 
-    fn emit(&self, v6: bool, out: &mut Vec<u8>) {
+    fn emit(&self, v6: bool, out: &mut Room) {
         out.extend(self.local.port().to_be_bytes());
         out.extend(self.remote.port().to_be_bytes());
         for end in [self.local, self.remote] {
@@ -167,7 +170,7 @@ impl Body for InetRequest {
         }
     }
 
-    fn emit(&self, out: &mut Vec<u8>) {
+    fn emit(&self, out: &mut Room) {
         out.extend([self.family, self.protocol, self.extensions, 0]);
         out.extend(self.states.to_ne_bytes());
         self.id.emit(self.family == AF_INET6, out);
@@ -209,7 +212,7 @@ impl Body for InetBody {
         }
     }
 
-    fn emit(&self, out: &mut Vec<u8>) {
+    fn emit(&self, out: &mut Room) {
         out.extend([self.family, self.state, self.timer, self.tries]);
         self.id.emit(self.family == AF_INET6, out);
         for word in [
@@ -274,7 +277,7 @@ impl Body for LocalBody {
         LocalBody(bytes.to_vec())
     }
 
-    fn emit(&self, out: &mut Vec<u8>) {
+    fn emit(&self, out: &mut Room) {
         out.extend_from_slice(&self.0);
     }
 }
@@ -320,7 +323,7 @@ pub struct Filter(Vec<u8>);
 impl Filter {
     /// The program in `bytes`, unless an operation is unknown, lacks its
     /// operands or does not go on.
-    pub fn parse(bytes: &[u8]) -> Option<Filter> {
+    pub fn parse(bytes: Vec<u8>) -> Option<Filter> {
         let mut at = 0;
         while at < bytes.len() {
             let rest = &bytes[at..];
@@ -358,7 +361,7 @@ impl Filter {
             }
             at += yes;
         }
-        Some(Filter(bytes.to_vec()))
+        Some(Filter(bytes))
     }
 
     /// Whether the program chooses `socket`.
@@ -457,6 +460,7 @@ mod tests {
     use alloc::vec;
 
     use super::*;
+    use crate::netlink::{Header, Writer, HEADER};
 
     fn socket(local: &str, remote: &str) -> Seen {
         let (local, remote): (SocketAddr, SocketAddr) =
@@ -491,7 +495,9 @@ mod tests {
     }
 
     fn keeps(program: &[u8], socket: &Seen) -> bool {
-        Filter::parse(program).expect("a program").keeps(socket)
+        Filter::parse(program.to_vec())
+            .expect("a program")
+            .keeps(socket)
     }
 
     #[test]
@@ -584,9 +590,9 @@ mod tests {
             operation(op::SOURCE, 16, 16, &host(AF_INET6, 8, 0, &[1, 2, 3, 4])),
             operation(99, 4, 4, &[]),
         ] {
-            assert!(Filter::parse(&program).is_none(), "{program:?}");
+            assert!(Filter::parse(program.clone()).is_none(), "{program:?}");
         }
-        assert!(Filter::parse(&[]).is_some());
+        assert!(Filter::parse(Vec::new()).is_some());
     }
 
     /// Whatever a program is, running it ends.
@@ -611,7 +617,7 @@ mod tests {
                     _ => 0,
                 })
                 .collect();
-            if let Some(filter) = Filter::parse(&program) {
+            if let Some(filter) = Filter::parse(program) {
                 parsed += 1;
                 filter.keeps(&seen);
             }
@@ -643,10 +649,11 @@ mod tests {
                 uid: 8,
                 inode: 9,
             };
-            let mut bytes = Vec::new();
-            body.emit(&mut bytes);
-            assert_eq!(bytes.len(), InetBody::LEN);
-            assert_eq!(InetBody::parse(&bytes), body);
+            let mut writer = Writer::new(usize::MAX);
+            writer.message(Header::default(), &body, |_| ());
+            let bytes = writer.into_bytes();
+            assert_eq!(bytes.len(), HEADER + InetBody::LEN);
+            assert_eq!(InetBody::parse(&bytes[HEADER..]), body);
         }
     }
 }

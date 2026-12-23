@@ -4,7 +4,9 @@
 mod ethtool;
 use abi::{Errno, Pod, Taskstats};
 use cred::Capability;
-use net::netlink::{flags as nlm, AttributeWriter, Attributes, Body, Header, Message, Writer};
+use net::netlink::{
+    flags as nlm, AttributeWriter, Attributes, Body, Header, Message, Room, Writer,
+};
 
 use super::request::{refuse, Answer, Asker, Dump, Result};
 use crate::{mm::PAGE_SIZE, process, time};
@@ -64,7 +66,7 @@ impl Body for GenericBody {
         }
     }
 
-    fn emit(&self, out: &mut alloc::vec::Vec<u8>) {
+    fn emit(&self, out: &mut Room) {
         out.extend([self.command, self.version, 0, 0]);
     }
 }

@@ -222,10 +222,9 @@ pub(super) fn unsupported(attributes: &Attributes, kinds: &[u16]) -> Result<()> 
 }
 
 /// Writes the messages of a dump that fit; true when all are written.
-type Fill = Box<dyn FnMut(&mut Writer, Header) -> bool + Send>;
+type Fill = Box<dyn FnMut(&Net, &mut Writer, Header) -> bool + Send>;
 
-/// A dump under way: what it lists, as it was when asked for, and how far
-/// it got.
+/// A dump under way, and how far it got.
 pub struct Dump {
     header: Header,
     fill: Fill,
@@ -235,7 +234,7 @@ impl Dump {
     /// A multipart answer whose sender keeps a cursor into a large table.
     pub(super) fn streaming(
         header: Header,
-        fill: impl FnMut(&mut Writer, Header) -> bool + Send + 'static,
+        fill: impl FnMut(&Net, &mut Writer, Header) -> bool + Send + 'static,
     ) -> Dump {
         Dump {
             header,
@@ -251,7 +250,7 @@ impl Dump {
         mut write: impl FnMut(&mut Writer, Header, &T) -> bool + Send + 'static,
     ) -> Dump {
         let mut at = 0;
-        let fill = move |writer: &mut Writer, header: Header| {
+        let fill = move |_: &Net, writer: &mut Writer, header: Header| {
             while let Some(item) = items.get(at) {
                 if !write(writer, header, item) {
                     return false;
@@ -266,13 +265,14 @@ impl Dump {
         }
     }
 
-    /// The next messages, at most `limit` bytes of them, and whether they
-    /// are the last. The end of the dump comes on its own, as it does from
-    /// Linux: a program that has found what it looked for may skip the rest
-    /// of what it received, and still read until the end comes.
-    pub fn fill(&mut self, limit: usize) -> (Vec<u8>, bool) {
-        let mut writer = Writer::new(limit);
-        let complete = (self.fill)(&mut writer, self.header);
+    /// The next messages, which tell of what is in `net`, as many as fit in
+    /// `room`, and whether they are the last. The end of the dump comes on
+    /// its own, as it does from Linux: a program that has found what it
+    /// looked for may skip the rest of what it received, and still read until
+    /// the end comes.
+    pub fn fill(&mut self, net: &Net, room: Vec<u8>) -> (Vec<u8>, bool) {
+        let mut writer = Writer::within(room);
+        let complete = (self.fill)(net, &mut writer, self.header);
         let ended = complete && writer.is_empty() && writer.done(self.header.seq, self.header.port);
         (writer.into_bytes(), ended)
     }

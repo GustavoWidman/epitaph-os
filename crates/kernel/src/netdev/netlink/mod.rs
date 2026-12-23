@@ -6,10 +6,10 @@
 //!
 //! A send runs the requests in it before it returns, under the locks of
 //! the configuration they read or change, and queues the answers on the
-//! socket. A dump takes a snapshot of what it lists when it is asked for,
-//! and writes a buffer of it at a time as the program reads, so a long one
-//! costs the program's pace and no more. Changes are announced to the
-//! sockets in their group whoever made them.
+//! socket. A dump is written a buffer at a time as the program reads, so a
+//! long one costs the program's pace and no more. One of sockets goes on from
+//! where it was; the others keep what they list as it was when it was asked
+//! for. Changes are announced to the sockets in their group whoever made them.
 //!
 //! What waits to be read stays within `SO_RCVBUF`: past that, messages are
 //! dropped and the next receive fails with `ENOBUFS`, as on Linux, so a
@@ -59,8 +59,10 @@ use super::{
     socket::{self, Control, LinkSocket, Received, Settings, OVERHEAD, READABLE, WRITABLE},
 };
 use crate::{
+    cgroup::memory::patiently,
     fs::nameless::socket_inode,
     inet::filter::Filter,
+    mm::asked,
     namespace::{Net, NetNs},
     poll::Head,
     process::{self, current},
@@ -68,6 +70,7 @@ use crate::{
     random,
     sync::IrqSpinLock,
     unix::Sender,
+    walk::MOST,
 };
 pub use address::group_changed;
 pub use bridge::station_changed;
@@ -193,6 +196,23 @@ impl Queued {
     }
 }
 
+/// The dump of a socket, of which there is one at a time.
+#[derive(Default)]
+enum Dumping {
+    #[default]
+    Nothing,
+    /// The next part is to come once there is room for it.
+    Waits(Dump),
+    /// A thread is writing the next part.
+    IsWritten,
+}
+
+impl Dumping {
+    fn is_some(&self) -> bool {
+        !matches!(self, Dumping::Nothing)
+    }
+}
+
 #[derive(Default)]
 struct State {
     /// `nl_pid`: zero until bound.
@@ -206,7 +226,7 @@ struct State {
     /// Messages were dropped since the queue was last empty.
     congested: bool,
     error: Option<Errno>,
-    dump: Option<Dump>,
+    dump: Dumping,
     /// The most room a receive has had, at most [`LARGE_CHUNK`].
     room: usize,
     settings: Settings,
@@ -250,20 +270,18 @@ impl State {
         self.queue.push_back(message);
     }
 
-    /// Writes the next buffer of the dump under way, if there is room.
-    /// Dropped announcements do not cost the dump a part of it.
-    fn continue_dump(&mut self) {
+    /// The dump under way, for its next part, if there is room for that.
+    fn take_dump(&mut self) -> Option<Dump> {
         if self.bytes > self.settings.receive_buffer / 2 {
-            return;
+            return None;
         }
-        let Some(dump) = &mut self.dump else {
-            return;
-        };
-        let (data, ended) = dump.fill(self.room.max(SMALL_CHUNK));
-        if ended {
-            self.dump = None;
+        match core::mem::replace(&mut self.dump, Dumping::IsWritten) {
+            Dumping::Waits(dump) => Some(dump),
+            other => {
+                self.dump = other;
+                None
+            }
         }
-        self.enqueue(Queued::new(data, 0));
     }
 
     fn take(&mut self, peek: bool) -> Option<Result<Queued, Errno>> {
@@ -278,7 +296,6 @@ impl State {
         if self.queue.is_empty() {
             self.congested = false;
         }
-        self.continue_dump();
         Some(Ok(message))
     }
 }
@@ -309,7 +326,7 @@ fn visit(net: &Net, next: &mut u64, mut visit: impl FnMut(&Arc<NetlinkSocket>) -
         let some: Vec<_> = {
             let sockets = net.netlink.lock();
             let first = sockets.partition_point(|socket| socket.inode.ino < *next);
-            sockets[first..].iter().take(Piece::MOST).cloned().collect()
+            sockets[first..].iter().take(MOST).cloned().collect()
         };
         if some.is_empty() {
             return true;
@@ -612,13 +629,53 @@ impl NetlinkSocket {
                     if state.dump.is_some() {
                         return Err(Errno::EBUSY.into());
                     }
-                    state.dump = Some(dump);
-                    state.continue_dump();
+                    state.dump = Dumping::Waits(dump);
                 }
-                self.head.notify(READABLE);
+                self.continue_dump();
                 Ok(false)
             }
         }
+    }
+
+    /// Writes the next part of the dump under way, if there is room. Dropped
+    /// announcements do not cost the dump a part of it. The socket is not
+    /// locked meanwhile, as the part may tell of the socket itself. Without
+    /// memory for it the next receive fails with `ENOBUFS`, as on Linux, and
+    /// the one after that goes on.
+    fn continue_dump(&self) {
+        let (mut dump, most) = {
+            let mut state = self.state.lock();
+            let Some(dump) = state.take_dump() else {
+                return;
+            };
+            (dump, state.room.max(SMALL_CHUNK))
+        };
+        let room = || asked::room(most).or_else(|_| asked::room(SMALL_CHUNK));
+        let part = patiently(room).map(|room| {
+            let (mut data, ended) = dump.fill(&self.net, room);
+            // It may wait for long, so a short one gives back what it left,
+            // unless there is no memory to move it to.
+            if data.len() <= data.capacity() / 2 {
+                if let Ok(mut short) = asked::room(data.len()) {
+                    short.append(&mut data);
+                    data = short;
+                }
+            }
+            (data, ended)
+        });
+        let is_over = matches!(part, Ok((_, true)));
+        {
+            let mut state = self.state.lock();
+            match part {
+                Ok((data, _)) => state.enqueue(Queued::new(data, 0)),
+                Err(_) => state.error = Some(Errno::ENOBUFS),
+            }
+            state.dump = Dumping::Nothing;
+            if !is_over {
+                state.dump = Dumping::Waits(dump);
+            }
+        }
+        self.head.notify(READABLE);
     }
 
     fn answer(&self, data: Vec<u8>) {
@@ -806,17 +863,22 @@ impl LinkSocket for NetlinkSocket {
         if flags & MSG_OOB != 0 {
             return Err(Errno::EOPNOTSUPP);
         }
-        let timeout = {
+        let (timeout, is_empty) = {
             let mut state = self.state.lock();
             state.room = state.room.max(max.min(LARGE_CHUNK));
-            state.settings.receive_timeout
+            (state.settings.receive_timeout, state.queue.is_empty())
         };
+        // There was no memory for the part that comes next.
+        if is_empty {
+            self.continue_dump();
+        }
         let nonblocking = nonblocking || flags & MSG_DONTWAIT != 0;
         let peek = flags & MSG_PEEK != 0;
         let message = socket::wait(&self.head, timeout, nonblocking, || {
             self.state.lock().take(peek)
         })?;
         if !peek {
+            self.continue_dump();
             self.room.notify(WRITABLE);
         }
         let data = message.data.as_slice();
@@ -968,7 +1030,7 @@ impl FileOps for NetlinkSocket {
     fn poll(&self, _file: &OpenFile) -> PollEvents {
         let state = self.state.lock();
         let mut ready = WRITABLE;
-        if !state.queue.is_empty() {
+        if !state.queue.is_empty() || matches!(state.dump, Dumping::Waits(_)) {
             ready = ready | READABLE;
         }
         if state.error.is_some() {

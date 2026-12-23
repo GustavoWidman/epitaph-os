@@ -544,7 +544,7 @@ pub trait Body: Sized {
     /// Reads the body at the front of `bytes`, at least `LEN` of them.
     fn parse(bytes: &[u8]) -> Self;
     /// Appends the body to `out`.
-    fn emit(&self, out: &mut Vec<u8>);
+    fn emit(&self, out: &mut Room);
 }
 
 /// `struct tcmsg`, for disciplines and their classes.
@@ -567,7 +567,7 @@ impl Body for TrafficBody {
             info: word(bytes, 16),
         }
     }
-    fn emit(&self, out: &mut Vec<u8>) {
+    fn emit(&self, out: &mut Room) {
         out.extend([self.family, 0, 0, 0]);
         for value in [self.index as u32, self.handle, self.parent, self.info] {
             out.extend(value.to_ne_bytes());
@@ -598,7 +598,7 @@ impl Body for LinkBody {
         }
     }
 
-    fn emit(&self, out: &mut Vec<u8>) {
+    fn emit(&self, out: &mut Room) {
         out.extend([self.family, 0]);
         out.extend(self.hardware.to_ne_bytes());
         out.extend(self.index.to_ne_bytes());
@@ -630,7 +630,7 @@ impl Body for AddressBody {
         }
     }
 
-    fn emit(&self, out: &mut Vec<u8>) {
+    fn emit(&self, out: &mut Room) {
         out.extend([self.family, self.prefix_len, self.flags, self.scope]);
         out.extend(self.index.to_ne_bytes());
     }
@@ -667,7 +667,7 @@ impl Body for RouteBody {
         }
     }
 
-    fn emit(&self, out: &mut Vec<u8>) {
+    fn emit(&self, out: &mut Room) {
         out.extend([self.family, self.dst_len, self.src_len, self.tos]);
         out.extend([self.table, self.protocol, self.scope, self.kind]);
         out.extend(self.flags.to_ne_bytes());
@@ -695,7 +695,7 @@ impl Body for StatsBody {
         }
     }
 
-    fn emit(&self, out: &mut Vec<u8>) {
+    fn emit(&self, out: &mut Room) {
         out.extend([0; 4]);
         out.extend(self.index.to_ne_bytes());
         out.extend(self.filter.to_ne_bytes());
@@ -729,7 +729,7 @@ impl Body for RuleBody {
         }
     }
 
-    fn emit(&self, out: &mut Vec<u8>) {
+    fn emit(&self, out: &mut Room) {
         out.extend([self.family, self.dst_len, self.src_len, self.tos]);
         out.extend([self.table, 0, 0, self.action]);
         out.extend(self.flags.to_ne_bytes());
@@ -790,7 +790,7 @@ impl Body for NeighborBody {
         }
     }
 
-    fn emit(&self, out: &mut Vec<u8>) {
+    fn emit(&self, out: &mut Room) {
         out.extend([self.family, 0, 0, 0]);
         out.extend(self.index.to_ne_bytes());
         out.extend(self.state.to_ne_bytes());
@@ -798,26 +798,79 @@ impl Body for NeighborBody {
     }
 }
 
+/// Bytes that get no longer than they may: what does not fit any more is left
+/// out, with all that comes after it.
+#[derive(Debug)]
+pub struct Room {
+    bytes: Vec<u8>,
+    limit: usize,
+    is_over: bool,
+}
+
+impl Room {
+    fn new(bytes: Vec<u8>, limit: usize) -> Room {
+        Room {
+            bytes,
+            limit,
+            is_over: false,
+        }
+    }
+
+    pub fn extend<const N: usize>(&mut self, bytes: [u8; N]) {
+        self.extend_from_slice(&bytes);
+    }
+
+    pub fn extend_from_slice(&mut self, bytes: &[u8]) {
+        self.is_over |= bytes.len() > self.limit.saturating_sub(self.bytes.len());
+        if !self.is_over {
+            self.bytes.extend_from_slice(bytes);
+        }
+    }
+
+    /// Ends what is written with zeroes, up to where the next may start.
+    fn pad(&mut self) {
+        let length = self.bytes.len();
+        self.extend_from_slice(&[0; 3][..align(length) - length]);
+    }
+
+    /// Writes over what is at `at`, if that much was written.
+    fn put(&mut self, at: usize, bytes: &[u8]) {
+        if let Some(place) = self.bytes.get_mut(at..at + bytes.len()) {
+            place.copy_from_slice(bytes);
+        }
+    }
+}
+
 /// Messages in a buffer of limited length.
 pub struct Writer {
-    bytes: Vec<u8>,
+    room: Room,
     limit: usize,
 }
 
 impl Writer {
     pub fn new(limit: usize) -> Writer {
         Writer {
-            bytes: Vec::new(),
+            room: Room::new(Vec::new(), limit),
+            limit,
+        }
+    }
+
+    /// One for as many messages as `room`, which is empty, holds without
+    /// growing. Only the first may be longer, for which it grows.
+    pub fn within(room: Vec<u8>) -> Writer {
+        let limit = room.capacity();
+        Writer {
+            room: Room::new(room, limit),
             limit,
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
+        self.room.bytes.is_empty()
     }
 
     pub fn into_bytes(self) -> Vec<u8> {
-        self.bytes
+        self.room.bytes
     }
 
     /// Adds a message of `body` and the attributes `fill` gives it. False,
@@ -829,9 +882,9 @@ impl Writer {
         body: &impl Body,
         fill: impl FnOnce(&mut AttributeWriter),
     ) -> bool {
-        self.raw(header, |bytes| {
-            body.emit(bytes);
-            fill(&mut AttributeWriter(bytes));
+        self.raw(header, |room| {
+            body.emit(room);
+            fill(&mut AttributeWriter(room));
         })
     }
 
@@ -861,16 +914,16 @@ impl Writer {
             seq: request.header.seq,
             port,
         };
-        self.raw(header, |bytes| {
-            bytes.extend((-error).to_ne_bytes());
+        self.raw(header, |room| {
+            room.extend((-error).to_ne_bytes());
             let length = if quote { request.whole.len() } else { HEADER };
-            bytes.extend_from_slice(&request.whole[..length]);
-            bytes.resize(align(bytes.len()), 0);
+            room.extend_from_slice(&request.whole[..length]);
+            room.pad();
             if let Some(why) = why {
-                AttributeWriter(bytes).string(MESSAGE, why.as_bytes());
+                AttributeWriter(room).string(MESSAGE, why.as_bytes());
             }
             if let Some(offset) = offset {
-                AttributeWriter(bytes).u32(OFFSET, offset);
+                AttributeWriter(room).u32(OFFSET, offset);
             }
         });
     }
@@ -883,30 +936,35 @@ impl Writer {
             seq,
             port,
         };
-        self.raw(header, |bytes| bytes.extend(0i32.to_ne_bytes()))
+        self.raw(header, |room| room.extend(0i32.to_ne_bytes()))
     }
 
-    fn raw(&mut self, header: Header, fill: impl FnOnce(&mut Vec<u8>)) -> bool {
-        let start = self.bytes.len();
-        self.bytes.extend([0; 4]);
-        self.bytes.extend(header.kind.to_ne_bytes());
-        self.bytes.extend(header.flags.to_ne_bytes());
-        self.bytes.extend(header.seq.to_ne_bytes());
-        self.bytes.extend(header.port.to_ne_bytes());
-        fill(&mut self.bytes);
-        let length = self.bytes.len() - start;
-        self.bytes.resize(start + align(length), 0);
-        if start != 0 && self.bytes.len() > self.limit {
-            self.bytes.truncate(start);
+    fn raw(&mut self, header: Header, fill: impl FnOnce(&mut Room)) -> bool {
+        let room = &mut self.room;
+        let start = room.bytes.len();
+        room.limit = match start {
+            0 => usize::MAX,
+            _ => self.limit,
+        };
+        room.extend([0; 4]);
+        room.extend(header.kind.to_ne_bytes());
+        room.extend(header.flags.to_ne_bytes());
+        room.extend(header.seq.to_ne_bytes());
+        room.extend(header.port.to_ne_bytes());
+        fill(room);
+        let length = room.bytes.len() - start;
+        room.pad();
+        if core::mem::take(&mut room.is_over) {
+            room.bytes.truncate(start);
             return false;
         }
-        self.bytes[start..start + 4].copy_from_slice(&(length as u32).to_ne_bytes());
+        room.put(start, &(length as u32).to_ne_bytes());
         true
     }
 }
 
 /// Adds attributes to a message.
-pub struct AttributeWriter<'a>(&'a mut Vec<u8>);
+pub struct AttributeWriter<'a>(&'a mut Room);
 
 impl AttributeWriter<'_> {
     pub fn bytes(&mut self, kind: u16, value: &[u8]) {
@@ -914,7 +972,7 @@ impl AttributeWriter<'_> {
         self.0.extend(length.to_ne_bytes());
         self.0.extend(kind.to_ne_bytes());
         self.0.extend_from_slice(value);
-        self.0.resize(align(self.0.len()), 0);
+        self.0.pad();
     }
 
     pub fn u8(&mut self, kind: u16, value: u8) {
@@ -931,8 +989,11 @@ impl AttributeWriter<'_> {
 
     /// Words in a row, such as a `struct ifa_cacheinfo`.
     pub fn words(&mut self, kind: u16, values: &[u32]) {
-        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
-        self.bytes(kind, &bytes);
+        self.within(kind, |out| {
+            values
+                .iter()
+                .for_each(|value| out.extend(value.to_ne_bytes()));
+        });
     }
 
     pub fn ip(&mut self, kind: u16, value: IpAddr) {
@@ -966,27 +1027,36 @@ impl AttributeWriter<'_> {
         index: u32,
         fill: impl FnOnce(&mut AttributeWriter),
     ) {
-        let start = self.0.len();
+        let start = self.0.bytes.len();
         self.0.extend([0, 0, flags, hops]);
         self.0.extend(index.to_ne_bytes());
         fill(&mut AttributeWriter(self.0));
-        let length = (self.0.len() - start) as u16;
-        self.0[start..start + 2].copy_from_slice(&length.to_ne_bytes());
+        let length = (self.0.bytes.len() - start) as u16;
+        self.0.put(start, &length.to_ne_bytes());
     }
 
     /// Attributes in an attribute.
     pub fn nested(&mut self, kind: u16, fill: impl FnOnce(&mut AttributeWriter)) {
-        let mut bytes = Vec::new();
-        fill(&mut AttributeWriter(&mut bytes));
-        self.bytes(kind, &bytes);
+        self.within(kind, |out| fill(&mut AttributeWriter(out)));
     }
 
     /// A string with the zero that ends it.
     pub fn string(&mut self, kind: u16, value: &[u8]) {
-        let mut bytes = Vec::with_capacity(value.len() + 1);
-        bytes.extend_from_slice(value);
-        bytes.push(0);
-        self.bytes(kind, &bytes);
+        self.within(kind, |out| {
+            out.extend_from_slice(value);
+            out.extend([0]);
+        });
+    }
+
+    /// An attribute with the value that `fill` writes.
+    fn within(&mut self, kind: u16, fill: impl FnOnce(&mut Room)) {
+        let start = self.0.bytes.len();
+        self.0.extend([0; 2]);
+        self.0.extend(kind.to_ne_bytes());
+        fill(self.0);
+        let length = (self.0.bytes.len() - start) as u16;
+        self.0.put(start, &length.to_ne_bytes());
+        self.0.pad();
     }
 }
 
@@ -1050,8 +1120,9 @@ mod tests {
     #[test]
     fn bodies_round_trip() {
         fn check<T: Body + PartialEq + core::fmt::Debug>(body: T) {
-            let mut bytes = Vec::new();
-            body.emit(&mut bytes);
+            let mut room = Room::new(Vec::new(), T::LEN);
+            body.emit(&mut room);
+            let bytes = room.bytes;
             assert_eq!(bytes.len(), T::LEN);
             assert_eq!(T::parse(&bytes), body);
         }
@@ -1098,6 +1169,28 @@ mod tests {
         assert_eq!(messages(&bytes).count(), 3);
         // The first goes in however long, or a dump would never end.
         assert_eq!(address(1, 10).1, 1);
+    }
+
+    #[test]
+    fn a_writer_stays_within_the_room_that_it_got() {
+        let (whole, _) = address(usize::MAX, 10);
+        for length in [HEADER, 100, whole.len() / 2, whole.len()] {
+            let mut writer = Writer::within(Vec::with_capacity(length));
+            let (at, capacity) = (writer.room.bytes.as_ptr(), writer.limit);
+            let written = messages(&whole).take_while(|message| {
+                let (body, rest) = message.parse::<AddressBody>().unwrap();
+                writer.message(message.header, &body, |out| {
+                    out.nested(1, |out| {
+                        let all = attributes(rest);
+                        all.for_each(|(kind, value)| out.bytes(kind, value));
+                    });
+                })
+            });
+            if written.count() > 1 {
+                assert_eq!(writer.room.bytes.as_ptr(), at);
+                assert_eq!(writer.room.bytes.capacity(), capacity);
+            }
+        }
     }
 
     #[test]

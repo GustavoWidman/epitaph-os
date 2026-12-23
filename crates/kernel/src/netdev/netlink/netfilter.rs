@@ -195,7 +195,7 @@ pub(super) fn request(socket: &NetlinkSocket, port: u32, message: &Message) -> R
                 ipset::Reply::Message(data) => Answer::Reply(data),
                 ipset::Reply::Error(data) => Answer::Error(data),
                 ipset::Reply::Dump(mut dump) => {
-                    Answer::Dump(Dump::streaming(dump.header, move |writer, _| {
+                    Answer::Dump(Dump::streaming(dump.header, move |_, writer, _| {
                         dump.fill(writer)
                     }))
                 }

@@ -119,21 +119,11 @@ impl Connections {
             .retain(|(held, held_socket)| !(*held == key && Arc::as_ptr(held_socket) == socket));
     }
 
-    /// The connections in `bucket` from place `from` on, at most `most`, for
-    /// `/proc/net/tcp`.
+    /// The connections in `bucket` from place `from` on, at most `most`.
     pub fn some(&self, bucket: usize, from: usize, most: usize) -> Vec<Option<Arc<TcpSocket>>> {
         let bucket = self.0[bucket].lock();
         let some = bucket.iter().skip(from).take(most);
         some.map(|(_, socket)| Some(socket.clone())).collect()
-    }
-
-    /// Every connection.
-    pub fn all(&self) -> Vec<Arc<TcpSocket>> {
-        let mut all = Vec::new();
-        for bucket in self.0.iter() {
-            all.extend(bucket.lock().iter().map(|(_, socket)| socket.clone()));
-        }
-        all
     }
 }
 

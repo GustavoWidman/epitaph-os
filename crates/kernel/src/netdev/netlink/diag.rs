@@ -1,8 +1,8 @@
 //! `NETLINK_SOCK_DIAG`: the sockets of a network namespace by family, as
-//! `ss` asks for them. A list is of the sockets there are when it is asked
-//! for. Destroying a socket is refused.
+//! `ss` asks for them. A list is written as it is read, and is of the sockets
+//! there are by then. Destroying a socket is refused.
 
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
 
 use abi::{
     socket::{AF_INET, AF_INET6, AF_NETLINK, AF_PACKET, AF_UNIX},
@@ -20,13 +20,13 @@ use super::{
     NetlinkSocket,
 };
 use crate::{
-    inet::diag::{self as sockets, Shown},
+    inet::diag::{self as sockets, Shown, Sockets},
+    mm::asked,
     namespace::Net,
     netdev::packet,
     process, unix,
 };
 
-const IPPROTO_RAW: u8 = 255;
 /// The state by which a request asks for TCP's sockets that only have a port.
 /// The answer has them closed.
 const BOUND_INACTIVE: u8 = 13;
@@ -57,9 +57,9 @@ pub(super) fn request(net: &Net, asker: &Asker, request: &Message) -> Result<Ans
     };
     match u32::from(family) {
         AF_INET | AF_INET6 => internet(net, request, reply, dump),
-        AF_UNIX => local(request, true, reply, dump, || unix_sockets(net)),
-        AF_NETLINK => local(request, false, reply, dump, || netlink_sockets(net)),
-        AF_PACKET => local(request, false, reply, dump, || packet_sockets(net)),
+        AF_UNIX => local(net, request, true, reply, dump, unix_sockets()),
+        AF_NETLINK => local(net, request, false, reply, dump, netlink_sockets()),
+        AF_PACKET => local(net, request, false, reply, dump, packet_sockets()),
         _ if family >= AF_MAX => Err(Errno::EINVAL.into()),
         _ => Err(Errno::ENOENT.into()),
     }
@@ -96,21 +96,12 @@ fn internet(net: &Net, request: &Message, header: Header, dump: bool) -> Result<
         Some(protocol) => u8::try_from(protocol).map_err(|_| Errno::ENOENT)?,
         None => wanted.protocol,
     };
-    let sockets = match protocol {
-        ip::TCP if dump && wanted.states & 1 << BOUND_INACTIVE != 0 => {
-            let mut all = sockets::tcp(net);
-            all.extend(sockets::bound_tcp(net));
-            all
-        }
-        ip::TCP => sockets::tcp(net),
-        ip::UDP => sockets::udp(net),
-        IPPROTO_RAW => sockets::raw(net),
-        _ => return Err(Errno::ENOENT.into()),
-    };
+    let bound = dump && wanted.states & 1 << BOUND_INACTIVE != 0;
+    let mut sockets = Sockets::of(protocol, bound).ok_or(Errno::ENOENT)?;
     let v6 = u32::from(wanted.family) == AF_INET6;
     let privileged = net.allows(Capability::NetAdmin);
     let names = process::user_ns();
-    let write = move |writer: &mut Writer, header: Header, (shown, uid): &(Shown, u32)| {
+    let write = move |writer: &mut Writer, header: Header, shown: &Shown| {
         let body = InetBody {
             family: wanted.family,
             state: shown.line.state,
@@ -120,7 +111,7 @@ fn internet(net: &Net, request: &Message, header: Header, dump: bool) -> Result<
             id: id(shown),
             receive_queue: shown.line.receive_queue,
             send_queue: shown.line.send_queue,
-            uid: *uid,
+            uid: names.shown_uid(shown.line.uid),
             inode: number(shown.line.inode),
         };
         writer.message(header, &body, |out| {
@@ -128,23 +119,25 @@ fn internet(net: &Net, request: &Message, header: Header, dump: bool) -> Result<
         })
     };
     if !dump {
-        let shown = find(&wanted, protocol, v6, sockets).ok_or(Errno::ENOENT)?;
+        let shown = find(net, &wanted, protocol, sockets).ok_or(Errno::ENOENT)?;
         let cookie = wanted.id.cookie;
         if cookie != diag::ANY_COOKIE && cookie != id(&shown).cookie {
             // Linux says of TCP's that there is none.
             let tcp = protocol == ip::TCP;
             return Err(if tcp { Errno::ENOENT } else { Errno::ESTALE }.into());
         }
-        let uid = names.shown_uid(shown.line.uid);
         let mut writer = Writer::new(usize::MAX);
-        write(&mut writer, header, &(shown, uid));
+        write(&mut writer, header, &shown);
         return Ok(Answer::Reply(writer.into_bytes()));
     }
     let filter = match attributes.get(attribute::BYTECODE) {
-        Some(program) => Some(Filter::parse(program).ok_or(Errno::EINVAL)?),
+        Some(program) => {
+            let program = asked::list(program.len(), program.iter().copied())?;
+            Some(Filter::parse(program).ok_or(Errno::EINVAL)?)
+        }
         None => None,
     };
-    let matches = |shown: &Shown| {
+    let matches = move |shown: &Shown| {
         let (line, ports) = (&shown.line, wanted.id);
         let port = |wanted: u16, port: u16| wanted == 0 || wanted == port;
         let state = match (protocol, line.state) {
@@ -166,15 +159,14 @@ fn internet(net: &Net, request: &Message, header: Header, dump: bool) -> Result<
                 })
             })
     };
-    let found: Vec<(Shown, u32)> = sockets
-        .into_iter()
-        .filter(matches)
-        .map(|shown| {
-            let uid = names.shown_uid(shown.line.uid);
-            (shown, uid)
-        })
-        .collect();
-    Ok(Answer::Dump(Dump::new(header, found, write)))
+    Ok(Answer::Dump(Dump::streaming(
+        header,
+        move |net, writer, header| {
+            sockets.on(net, |shown| {
+                !matches(&shown) || write(writer, header, &shown)
+            })
+        },
+    )))
 }
 
 fn id(shown: &Shown) -> diag::SocketId {
@@ -188,7 +180,8 @@ fn id(shown: &Shown) -> diag::SocketId {
 
 /// The one of `sockets` that takes what comes from the remote end of the
 /// request to its local one: a connection, or else who listens there.
-fn find(wanted: &InetRequest, protocol: u8, v6: bool, sockets: Vec<Shown>) -> Option<Shown> {
+fn find(net: &Net, wanted: &InetRequest, protocol: u8, mut sockets: Sockets) -> Option<Shown> {
+    let v6 = u32::from(wanted.family) == AF_INET6;
     let (mut local, mut remote) = (wanted.id.local, wanted.id.remote);
     if protocol == ip::UDP {
         // Linux has the ends of UDP's the other way round.
@@ -208,8 +201,15 @@ fn find(wanted: &InetRequest, protocol: u8, v6: bool, sockets: Vec<Shown>) -> Op
             _ => 0,
         }
     };
-    let best = sockets.into_iter().max_by_key(score)?;
-    (score(&best) != 0).then_some(best)
+    let (mut best, mut most) = (None, 1);
+    sockets.on(net, |shown| {
+        let score = score(&shown);
+        if score >= most {
+            (best, most) = (Some(shown), score);
+        }
+        true
+    });
+    best
 }
 
 /// Adds what `wanted` asks for of a socket, and what every one tells.
@@ -275,29 +275,42 @@ struct Local {
 /// Writes what a request with these bits asks of a socket.
 type Describe = alloc::boxed::Box<dyn Fn(&mut AttributeWriter, u32) + Send>;
 
-/// Answers `request` for one of the sockets `list` gives, or for all.
+/// Goes on through the sockets of a family until what it is given is false
+/// for one, before which it stays. True at the end.
+trait Locals: FnMut(&Net, &mut dyn FnMut(Local) -> bool) -> bool + Send + 'static {}
+
+impl<F: FnMut(&Net, &mut dyn FnMut(Local) -> bool) -> bool + Send + 'static> Locals for F {}
+
+/// Answers `request` for one of `sockets`, or for all.
 fn local(
+    net: &Net,
     request: &Message,
     states: bool,
     header: Header,
     dump: bool,
-    list: impl FnOnce() -> Vec<Local>,
+    mut sockets: impl Locals,
 ) -> Result<Answer> {
     let wanted = LocalRequest::read(request.body(), states).ok_or(Errno::EINVAL)?;
     let write = move |writer: &mut Writer, header: Header, socket: &Local| {
         let fill = |out: &mut AttributeWriter| (socket.describe)(out, wanted.show);
         writer.message(header, &socket.body, fill)
     };
-    let mut sockets = list();
     if dump {
         // Only a request with states has nothing to say of the protocol.
         let every = states || wanted.protocol == diag::netlink::EVERY_PROTOCOL;
         let packets = u32::from(wanted.family) == AF_PACKET;
-        sockets.retain(|socket| {
+        let wants = move |socket: &Local| {
             (every || packets || socket.protocol == wanted.protocol)
                 && wanted.states & 1 << socket.state != 0
-        });
-        return Ok(Answer::Dump(Dump::new(header, sockets, write)));
+        };
+        return Ok(Answer::Dump(Dump::streaming(
+            header,
+            move |net, writer, header| {
+                sockets(net, &mut |socket| {
+                    !wants(&socket) || write(writer, header, &socket)
+                })
+            },
+        )));
     }
     if !states {
         return Err(Errno::EOPNOTSUPP.into());
@@ -305,20 +318,27 @@ fn local(
     if wanted.inode == 0 {
         return Err(Errno::EINVAL.into());
     }
-    let socket = sockets.iter().find(|s| number(s.inode) == wanted.inode);
-    let socket = socket.ok_or(Errno::ENOENT)?;
+    let mut found = None;
+    sockets(net, &mut |socket| {
+        let is_it = number(socket.inode) == wanted.inode;
+        if is_it {
+            found = Some(socket);
+        }
+        !is_it
+    });
+    let socket = found.ok_or(Errno::ENOENT)?;
     if wanted.cookie != diag::ANY_COOKIE && wanted.cookie != socket.inode {
         return Err(Errno::ESTALE.into());
     }
     let mut writer = Writer::new(usize::MAX);
-    write(&mut writer, header, socket);
+    write(&mut writer, header, &socket);
     Ok(Answer::Reply(writer.into_bytes()))
 }
 
-fn unix_sockets(net: &Net) -> Vec<Local> {
+fn unix_sockets() -> impl Locals {
     use net::diag::unix::*;
     let names = process::user_ns();
-    let one = |socket: &alloc::sync::Arc<unix::Socket>| {
+    let one = move |socket: &unix::Socket| {
         let shown = socket.shown();
         let uid = names.shown_uid(shown.uid);
         let first = [AF_UNIX as u8, shown.kind.raw() as u8, shown.state, 0];
@@ -363,13 +383,15 @@ fn unix_sockets(net: &Net) -> Vec<Local> {
             }),
         }
     };
-    unix::sockets(net).iter().map(one).collect()
+    let mut next = 0;
+    move |net: &Net, visit: &mut dyn FnMut(Local) -> bool| {
+        unix::visit(net, &mut next, |socket| visit(one(socket)))
+    }
 }
 
-fn netlink_sockets(net: &Net) -> Vec<Local> {
+fn netlink_sockets() -> impl Locals {
     use net::diag::netlink::*;
-    let sockets = net.netlink.lock().clone();
-    let one = |socket: &alloc::sync::Arc<NetlinkSocket>| {
+    let one = |socket: &Arc<NetlinkSocket>| {
         let state = socket.state.lock();
         let protocol = socket.protocol as u8;
         let (port, groups) = (state.port, state.groups);
@@ -396,13 +418,16 @@ fn netlink_sockets(net: &Net) -> Vec<Local> {
             }),
         }
     };
-    sockets.iter().map(one).collect()
+    let mut next = 0;
+    move |net: &Net, visit: &mut dyn FnMut(Local) -> bool| {
+        super::visit(net, &mut next, |socket| visit(one(socket)))
+    }
 }
 
-fn packet_sockets(net: &Net) -> Vec<Local> {
+fn packet_sockets() -> impl Locals {
     use net::diag::packet::*;
     let names = process::user_ns();
-    let one = |shown: packet::Shown| {
+    let one = move |shown: packet::Shown| {
         let [low, high] = shown.protocol.to_ne_bytes();
         let uid = names.shown_uid(shown.uid);
         Local {
@@ -425,5 +450,8 @@ fn packet_sockets(net: &Net) -> Vec<Local> {
             }),
         }
     };
-    packet::sockets(net).into_iter().map(one).collect()
+    let mut next = 0;
+    move |net: &Net, visit: &mut dyn FnMut(Local) -> bool| {
+        packet::visit(net, &mut next, |shown| visit(one(shown)))
+    }
 }

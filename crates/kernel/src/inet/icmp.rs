@@ -409,16 +409,11 @@ impl RawSockets {
             .collect()
     }
 
-    /// The sockets from place `from` on, at most `most`, for `/proc/net`.
+    /// The sockets from place `from` on, at most `most`.
     pub fn sockets_from(&self, from: usize, most: usize) -> Vec<Option<Arc<RawSocket>>> {
         let all = self.all.lock();
         let some = all.iter().skip(from).take(most);
         some.map(Weak::upgrade).collect()
-    }
-
-    /// Every socket of the namespace.
-    pub fn sockets(&self) -> Vec<Arc<RawSocket>> {
-        self.all.lock().iter().filter_map(Weak::upgrade).collect()
     }
 
     /// The ping socket whose requests carry `ident`, for a message to `dst`

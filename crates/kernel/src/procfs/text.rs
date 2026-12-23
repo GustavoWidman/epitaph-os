@@ -11,7 +11,11 @@ use core::{
 use abi::Errno;
 use net::{neighbor, wire::ethernet::Mac};
 
-use crate::{fs::text::Place, mm::asked};
+use crate::{
+    fs::text::Place,
+    mm::asked,
+    walk::{self, Walk},
+};
 
 /// What ends a field or a line, or begins an escape.
 pub(super) const FIELD: [u8; 4] = *b" \t\n\\";
@@ -170,9 +174,8 @@ impl Key for Mac {
 /// sections with [`Piece::by_key`]. A piece then misses no entry because one
 /// before it is gone. Others are told apart by where they are in a section,
 /// such as a bucket of a hash table, with [`Piece::takes_at`] or
-/// [`Piece::sections`]. A table that
-/// finds the entries behind one by itself says where that was with
-/// [`Piece::passes`].
+/// [`Piece::sections`]. A table that finds the entries behind one by itself
+/// says where that was with [`Piece::passes`].
 pub struct Piece {
     pub lines: Lines,
     from: Place,
@@ -184,7 +187,7 @@ impl Piece {
     /// How long a piece is, but for the end of its last entry.
     const ENOUGH: usize = 32 << 10;
     /// How many entries of a section are looked at in one go.
-    pub const MOST: usize = 128;
+    pub const MOST: usize = walk::MOST;
 
     /// The piece at `from`, which is the default or what [`Piece::finish`]
     /// gave.
@@ -256,23 +259,19 @@ impl Piece {
         list: impl Fn(usize, usize) -> Vec<Option<T>>,
         mut show: impl FnMut(&mut Piece, T),
     ) {
-        while !self.is_over() && self.next.at < count as u64 {
-            let (section, within) = (self.next.at, self.next.within);
-            let entries = list(section as usize, within as usize);
-            let is_last = entries.len() < Piece::MOST;
-            for (within, entry) in (within..).zip(entries) {
-                if !self.takes_at(section, within) {
-                    return;
-                }
-                if let Some(entry) = entry {
-                    show(self, entry);
-                }
+        let mut walk = Walk {
+            section: self.next.at as usize,
+            within: self.next.within as usize,
+        };
+        walk.on(count, list, |entry| {
+            let takes = !self.is_over();
+            if takes {
+                show(self, entry);
             }
-            if is_last {
-                self.next.at = section + 1;
-                self.next.within = 0;
-            }
-        }
+            takes
+        });
+        self.next.at = walk.section as u64;
+        self.next.within = walk.within as u64;
     }
 
     /// Has `show` write the entries of a table whose `sections` have numbers,

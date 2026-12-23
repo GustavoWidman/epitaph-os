@@ -18,6 +18,7 @@ use crate::{
     namespace::Net,
     process,
     procfs::{Lines, Piece},
+    walk::MOST,
 };
 
 /// What one line of `/proc/net/tcp` or `/proc/net/udp` shows.
@@ -101,52 +102,50 @@ fn write_line(piece: &mut Piece, line: SocketLine, names: &UserNs, v6: bool, udp
     }
 }
 
-/// The listeners of `net`, then the connections.
-pub(super) fn tcp_sockets(net: &Net) -> Vec<Arc<TcpSocket>> {
-    let listeners = net
-        .inet
-        .tcp
-        .sockets()
-        .into_iter()
-        .filter(|socket| socket.listening());
+/// The sections of [`tcp_sockets`].
+pub(super) const TCP_SECTIONS: usize = SHARDS + BUCKETS;
+
+/// The listeners of `net`, then the connections: those of one section from
+/// place `from` on, for a [`Walk`](crate::walk::Walk).
+pub(super) fn tcp_sockets(net: &Net, section: usize, from: usize) -> Vec<Option<Arc<TcpSocket>>> {
     // A listener is in the port table alone; a connection, accepted ones
     // too, is in the connection table.
-    listeners.chain(net.inet.connections.all()).collect()
+    if let Some(bucket) = section.checked_sub(SHARDS) {
+        return net.inet.connections.some(bucket, from, MOST);
+    }
+    let mut sockets = net.inet.tcp.sockets_from(section, from, MOST);
+    for socket in &mut sockets {
+        socket.take_if(|socket| !socket.listening());
+    }
+    sockets
 }
 
-/// The sockets of `net` that have a port and neither listen nor have a
-/// connection. `/proc/net/tcp` has none of them, as on Linux.
-pub(super) fn bound_tcp_sockets(net: &Net) -> impl Iterator<Item = Arc<TcpSocket>> {
-    let sockets = net.inet.tcp.sockets().into_iter();
-    sockets.filter(|socket| socket.is_closed())
+/// The sockets of `net` in a section of the port table that neither listen nor
+/// have a connection, as [`tcp_sockets`] gives the others. `/proc/net/tcp` has
+/// none of them, as on Linux.
+pub(super) fn bound_tcp_sockets(
+    net: &Net,
+    shard: usize,
+    from: usize,
+) -> Vec<Option<Arc<TcpSocket>>> {
+    let mut sockets = net.inet.tcp.sockets_from(shard, from, MOST);
+    for socket in &mut sockets {
+        socket.take_if(|socket| !socket.is_closed());
+    }
+    sockets
 }
 
-pub(super) fn tcp_lines(net: &Net) -> impl Iterator<Item = SocketLine> {
-    let sockets = tcp_sockets(net);
-    sockets.into_iter().map(|socket| socket.proc_entry())
-}
-
-/// The table of the listeners of `net`, then the connections.
 fn tcp(net: &Net, names: &UserNs, piece: &mut Piece, v6: bool) {
     write_header(piece, v6, false);
-    let list = |section: usize, from| match section.checked_sub(SHARDS) {
-        Some(bucket) => net.inet.connections.some(bucket, from, Piece::MOST),
-        None => {
-            let mut sockets = net.inet.tcp.sockets_from(section, from, Piece::MOST);
-            for socket in &mut sockets {
-                socket.take_if(|socket| !socket.listening());
-            }
-            sockets
-        }
-    };
-    piece.sections(SHARDS + BUCKETS, list, |piece, socket| {
+    let list = |section, from| tcp_sockets(net, section, from);
+    piece.sections(TCP_SECTIONS, list, |piece, socket| {
         write_line(piece, socket.proc_entry(), names, v6, false);
     });
 }
 
 fn udp(net: &Net, names: &UserNs, piece: &mut Piece, v6: bool) {
     write_header(piece, v6, true);
-    let list = |shard, from| net.inet.udp.sockets_from(shard, from, Piece::MOST);
+    let list = |shard, from| net.inet.udp.sockets_from(shard, from, MOST);
     piece.sections(SHARDS, list, |piece, socket| {
         write_line(piece, socket.proc_entry(), names, v6, true);
     });
@@ -174,7 +173,7 @@ pub fn udp6(net: &Net, names: &UserNs, piece: &mut Piece) {
 
 fn raw(net: &Net, names: &UserNs, piece: &mut Piece, ping: bool, v6: bool) {
     write_header(piece, v6, true);
-    let list = |_, from| net.inet.raw.sockets_from(from, Piece::MOST);
+    let list = |_, from| net.inet.raw.sockets_from(from, MOST);
     piece.sections(1, list, |piece, socket| {
         if socket.ping == ping {
             write_line(piece, socket.proc_entry(), names, v6, true);

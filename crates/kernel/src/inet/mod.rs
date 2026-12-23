@@ -815,8 +815,10 @@ pub fn routes_changed(net: &Net) {
 
 /// Resets what closed sockets left in `net`, whose last hold went.
 pub fn end(net: &Net) {
-    for connection in net.inet.connections.all() {
-        connection.abort();
+    for bucket in 0..tcp::BUCKETS {
+        for connection in net.inet.connections.some(bucket, 0, usize::MAX) {
+            connection.inspect(|connection| connection.abort());
+        }
     }
     net.netfilter.end();
     net.inet.groups.end(net);

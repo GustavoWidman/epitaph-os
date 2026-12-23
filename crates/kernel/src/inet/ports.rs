@@ -435,20 +435,10 @@ impl<S> Ports<S> {
             .collect()
     }
 
-    /// The sockets in `shard` from place `from` on, at most `most`, for
-    /// `/proc/net`.
+    /// The sockets in `shard` from place `from` on, at most `most`.
     pub fn sockets_from(&self, shard: usize, from: usize, most: usize) -> Vec<Option<Arc<S>>> {
         let shard = self.shards[shard].lock();
         let held = shard.iter().skip(from).take(most);
         held.map(|held| held.socket.upgrade()).collect()
-    }
-
-    /// Every socket in the table.
-    pub fn sockets(&self) -> Vec<Arc<S>> {
-        let mut sockets = Vec::new();
-        for shard in self.shards.iter() {
-            sockets.extend(shard.lock().iter().filter_map(|held| held.socket.upgrade()));
-        }
-        sockets
     }
 }
