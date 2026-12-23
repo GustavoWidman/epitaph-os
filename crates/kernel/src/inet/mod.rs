@@ -39,6 +39,7 @@ pub mod udp;
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    num::NonZeroU32,
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
@@ -156,10 +157,9 @@ pub struct Common {
     /// `IPV6_V6ONLY`: an IPv6 socket that takes no IPv4 traffic.
     pub v6only: bool,
     pub preferences: net::source::Preferences,
-    /// `SO_SNDBUF` and `SO_RCVBUF` as set, already doubled as Linux does;
-    /// `None` until set.
-    pub send_buffer: Option<usize>,
-    pub receive_buffer: Option<usize>,
+    /// `SO_SNDBUF` and `SO_RCVBUF`, already doubled as Linux does.
+    pub send_buffer: BufferSize,
+    pub receive_buffer: BufferSize,
     pub receive_timeout: Option<Duration>,
     pub send_timeout: Option<Duration>,
     pub tos: u8,
@@ -209,6 +209,26 @@ pub struct Common {
     pub tells: Tells,
     pub stamps: Stamps,
     pub discover: Discover,
+}
+
+/// The size of a buffer, unless a program set none. It takes four bytes, as a
+/// TCP socket has no room to spare.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BufferSize(Option<NonZeroU32>);
+
+impl BufferSize {
+    /// `size`, which no option leaves zero or makes longer than an `i32`.
+    pub fn of(size: usize) -> BufferSize {
+        BufferSize(NonZeroU32::new(size as u32))
+    }
+
+    pub fn is_set(self) -> bool {
+        self.0.is_some()
+    }
+
+    pub fn unwrap_or(self, default: usize) -> usize {
+        self.0.map_or(default, |size| size.get() as usize)
+    }
 }
 
 /// Who opened the file of a socket, as the user and group that files are made
@@ -395,8 +415,8 @@ impl Default for Common {
             reuseport: false,
             v6only: false,
             preferences: net::source::Preferences::default(),
-            send_buffer: None,
-            receive_buffer: None,
+            send_buffer: BufferSize::default(),
+            receive_buffer: BufferSize::default(),
             receive_timeout: None,
             send_timeout: None,
             tos: 0,

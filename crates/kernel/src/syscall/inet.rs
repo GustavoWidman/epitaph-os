@@ -36,7 +36,7 @@ use crate::{
         netfilter,
         tcp::{self, TcpSocket},
         udp::{self, UdpSocket},
-        Arrival, Asked, Common, Discover, Family, Owner, Socket, Tells,
+        Arrival, Asked, BufferSize, Common, Discover, Family, Owner, Socket, Tells,
     },
     namespace::Net,
     process::{self, capable, cred},
@@ -1176,12 +1176,16 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 SocketOption::SO_SNDBUF | SocketOption::SO_SNDBUFFORCE => {
                     let force = SocketOption(name) == SocketOption::SO_SNDBUFFORCE;
                     let size = buffer_size(read_int(value, length)?, force, &SEND_BUFFER);
-                    set_common(&socket, |options| options.send_buffer = Some(size));
+                    set_common(&socket, |options| {
+                        options.send_buffer = BufferSize::of(size)
+                    });
                 }
                 SocketOption::SO_RCVBUF | SocketOption::SO_RCVBUFFORCE => {
                     let force = SocketOption(name) == SocketOption::SO_RCVBUFFORCE;
                     let size = buffer_size(read_int(value, length)?, force, &RECEIVE_BUFFER);
-                    set_common(&socket, |options| options.receive_buffer = Some(size));
+                    set_common(&socket, |options| {
+                        options.receive_buffer = BufferSize::of(size)
+                    });
                 }
                 SocketOption::SO_PEEK_OFF => {
                     if matches!(socket, Socket::Raw(_)) {

@@ -1816,7 +1816,7 @@ impl TcpSocket {
                 connection.config.keep_count = config.keep_count;
                 connection.config.ttl = config.ttl;
                 connection.config.tos = config.tos;
-                if options.common.send_buffer.is_some() {
+                if options.common.send_buffer.is_set() {
                     connection.config.send_buffer = config.send_buffer;
                 }
                 connection.config.receive_buffer = config.receive_buffer;
