@@ -339,6 +339,7 @@ pub fn read_c_string(src: u64, max: usize) -> Result<Vec<u8>, Errno> {
             .min(page.len())
             .min(len - string.len());
         copy_from_user(at, &mut page[..chunk])?;
+        string.try_reserve(chunk).map_err(|_| Errno::ENOMEM)?;
         if let Some(end) = string_end(&page[..chunk]) {
             string.extend_from_slice(&page[..end]);
             return Ok(string);

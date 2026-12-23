@@ -5,7 +5,9 @@ use abi::{AuxType, Errno};
 
 use super::{check, memory::Memory, Test, TestResult};
 use crate::{
-    exec::{self, Credentials, ExecArgs, ExecFile, Image, Loaded, Script, HOST_PERSONALITY},
+    exec::{
+        self, Credentials, ExecArgs, ExecFile, Image, Loaded, Script, Strings, HOST_PERSONALITY,
+    },
     initrd,
     mm::{
         code::seen,
@@ -74,12 +76,12 @@ fn find_busybox() -> Result<&'static [u8], &'static str> {
         .ok_or("the initramfs has no bin/busybox")
 }
 
-fn args<'a>(path: &'a [u8], argv: &'a [&'a [u8]]) -> ExecArgs<'a> {
+fn args<'a>(path: &'a [u8], argv: &'a Strings, envp: &'a Strings) -> ExecArgs<'a> {
     ExecArgs {
         path,
         started_as: path,
         argv,
-        envp: ENVP,
+        envp,
         credentials: Credentials {
             uid: 1000,
             euid: 1000,
@@ -101,7 +103,11 @@ fn load(file: &[u8], path: &[u8], interpreter: Option<&'static [u8]>) -> Result<
             _ => Err(Errno::ENOENT),
         }
     };
-    exec::load(&file, &args(path, ARGV), &mut open)
+    let (argv, envp) = (
+        Strings::of(ARGV.iter().copied())?,
+        Strings::of(ENVP.iter().copied())?,
+    );
+    exec::load(&file, &args(path, &argv, &envp), &mut open)
 }
 
 fn image(loaded: Result<Loaded, Errno>) -> Result<Image, &'static str> {

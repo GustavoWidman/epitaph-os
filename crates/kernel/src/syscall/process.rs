@@ -12,6 +12,8 @@ use abi::{
 use super::{cred, pidfd, read_path, seccomp, signal::find_thread, with_caller, Result, ARG_MAX};
 use crate::{
     arch::{CurrentArch, TrapFrame, User},
+    cgroup::memory,
+    exec::Strings,
     mm::{user::MMAP_MIN, VirtAddr, PAGE_SIZE, USER_END},
     power,
     process::{
@@ -586,9 +588,9 @@ fn room_for_strings() -> usize {
 }
 
 /// Reads a null-terminated array of string pointers, as long as they fit in
-/// `room`.
-fn read_strings(array: u64, room: &mut usize) -> Result<Vec<Vec<u8>>> {
-    let mut strings = Vec::new();
+/// `room`. Before each piece of them it waits for the machine to have memory.
+fn read_strings(array: u64, room: &mut usize) -> Result<Strings> {
+    let mut strings = Strings::default();
     if array == 0 {
         return Ok(strings);
     }
@@ -603,7 +605,10 @@ fn read_strings(array: u64, room: &mut usize) -> Result<Vec<Vec<u8>>> {
         })?;
         let takes = string.len() + 1 + size_of::<u64>();
         *room = room.checked_sub(takes).ok_or(Errno::E2BIG)?;
-        strings.push(string);
+        if strings.is_full(string.len()) {
+            memory::wait_for_room(Strings::PIECE)?;
+        }
+        strings.push(&string)?;
     }
 }
 
@@ -635,7 +640,7 @@ pub fn execveat(
     // A program starting at argv[1] must never walk into the environment.
     if argv.is_empty() {
         room = room.checked_sub(1 + size_of::<u64>()).ok_or(Errno::E2BIG)?;
-        argv.push(Vec::new());
+        argv.push(b"")?;
     }
     let envp = read_strings(envp, &mut room)?;
     match flags.contains(AtFlags::AT_EXECVE_CHECK) {

@@ -15,7 +15,9 @@ use super::{
 };
 use crate::{
     arch::{CurrentArch, User},
-    cmdline, epoll, exec, fs, inotify, log,
+    cmdline, epoll,
+    exec::{self, Strings},
+    fs, inotify, log,
     mm::paging::MapError,
     namespace::{Identity, Namespaces},
     percpu::CpuSet,
@@ -168,10 +170,12 @@ fn execute(
     // SAFETY: the frame is in the stack of the task itself, which has not
     // been to user mode.
     let frame = unsafe { &mut *sched::current().trap_frame() };
-    let envp: Vec<Vec<u8>> = env.iter().map(|var| var.to_vec()).collect();
-    let path = arguments[0].clone();
-    let result = super::execve(super::Named::path(&path), arguments, envp, frame);
-    drop(path);
+    let path = super::Named::path(&arguments[0]);
+    let result = Strings::of(arguments.iter().map(Vec::as_slice)).and_then(|argv| {
+        let envp = Strings::of(env.iter().copied())?;
+        super::execve(path, argv, envp, frame)
+    });
+    drop(arguments);
     let runs = result.is_ok();
     then(result);
     match runs {

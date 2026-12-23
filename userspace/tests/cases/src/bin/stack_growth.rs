@@ -5,6 +5,8 @@
 //! stacks. The arguments of `execve` get a quarter of the limit.
 
 use std::ffi::c_int;
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
@@ -32,6 +34,7 @@ fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("deep") => return deep(),
         Some("nothing") => return,
+        Some("whole") => return whole(),
         _ => {}
     }
     let (start, end) = stack();
@@ -46,6 +49,7 @@ fn main() {
     apart("PROT_GROWSDOWN", protected_from_its_start);
     apart("the limit of a new program", inherited);
     arguments();
+    many_arguments();
 }
 
 /// Runs `test` in a child, whose stack it may change.
@@ -212,6 +216,10 @@ fn protected_from_its_start() {
 fn again(stack: u64, args: &[String]) -> std::io::Result<std::process::ExitStatus> {
     let mut command = Command::new("/proc/self/exe");
     command.args(args);
+    limited_to(stack, command)
+}
+
+fn limited_to(stack: u64, mut command: Command) -> std::io::Result<std::process::ExitStatus> {
     // SAFETY: the child only makes a system call.
     unsafe {
         command.pre_exec(move || {
@@ -259,4 +267,50 @@ fn arguments() {
     check("3 MiB with 8", error(8, 3), Some(E2BIG));
     check("3 MiB with 64", error(64, 3), None);
     check("7 MiB with 64", error(64, 7), Some(E2BIG));
+}
+
+/// How many strings `whole` is started with, as arguments and in its environment.
+const STRINGS: usize = 6000;
+
+/// The one with the number `index`: some short, some empty, and one long.
+fn string(index: usize) -> String {
+    match index {
+        _ if index.is_multiple_of(5) => String::new(),
+        3001 => "x".repeat(100 << 10),
+        _ => format!("{index}{}", "x".repeat(index * 37 % 701)),
+    }
+}
+
+/// A program gets all of a great many arguments and variables, as does the
+/// interpreter of a script.
+fn many_arguments() {
+    let script = "/tmp/stack_growth_script";
+    let made = fs::write(script, "#!/proc/self/exe whole\n")
+        .and_then(|()| fs::set_permissions(script, Permissions::from_mode(0o755)));
+    made.unwrap_or_else(|err| fail(err));
+    for (program, first) in [("/proc/self/exe", Some("whole")), (script, None)] {
+        let mut command = Command::new(program);
+        command.args(first).arg("--").args((0..STRINGS).map(string));
+        command.env_clear();
+        command.envs((0..STRINGS).map(|index| (format!("v{index}"), string(index))));
+        match limited_to(64 * MIB as u64, command) {
+            Ok(status) if status.success() => {}
+            Ok(status) => fail(format!("{program} with many arguments: {status}")),
+            Err(err) => fail(format!("{program} with many arguments: {err}")),
+        }
+    }
+    let _ = fs::remove_file(script);
+}
+
+fn whole() {
+    let mut args = std::env::args().skip_while(|arg| arg != "--").skip(1);
+    for index in 0..STRINGS {
+        if args.next() != Some(string(index)) {
+            fail(format!("argument {index} is another"));
+        }
+        if std::env::var(format!("v{index}")).ok() != Some(string(index)) {
+            fail(format!("variable {index} is another"));
+        }
+    }
+    check("arguments behind the last", args.count(), 0);
 }

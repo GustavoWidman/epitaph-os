@@ -16,14 +16,22 @@ use std::time::{Duration, Instant};
 
 use cases::fail;
 use cases::identity::become_user;
-use cases::raw::{call, Sys};
+use cases::raw::{call, Sys, ENOMEM};
 use disk::written::{must, Rng};
 
 const MIB: usize = 1 << 20;
 const SIGKILL: i32 = 9;
 
 /// How a program takes memory.
-const HOGS: [&str; 6] = ["touch", "threads", "read", "vforks", "polls", "watchers"];
+const HOGS: [&str; 7] = [
+    "touch",
+    "threads",
+    "read",
+    "vforks",
+    "polls",
+    "watchers",
+    "arguments",
+];
 /// How many threads work on files meanwhile.
 const WORKERS: usize = 2;
 /// How many files each of them must have done after a program ended.
@@ -42,6 +50,9 @@ const DESCRIPTORS: u64 = 4096;
 /// What is left as more of them come to wait for one file: less than a list of
 /// all the others in one piece takes.
 const LEFT_FOR_WATCHERS: usize = 4 * MIB;
+/// How many arguments a program is started with: almost as many as may be.
+const ARGUMENTS: usize = 600_000;
+const RLIMIT_STACK: u64 = 3;
 const RLIMIT_NOFILE: u64 = 7;
 const POLLIN: u64 = 1;
 const CLONE_VM: u64 = 0x100;
@@ -148,6 +159,28 @@ fn take_by_waits(total: usize, shared: bool) {
     });
 }
 
+/// Starts itself with as many arguments as may be once most of the memory is
+/// taken. The new program goes on to take the rest, or this one if there is no
+/// memory for so many.
+fn take_by_arguments(total: usize) {
+    become_user(NOBODY, NOBODY, &[]);
+    let stack = [64 * MIB as u64, u64::MAX];
+    let limit = [0, RLIMIT_STACK, stack.as_ptr() as u64, 0];
+    let limited = call(Sys::prlimit64, limit).map_err(io::Error::from_raw_os_error);
+    must(limited, "prlimit64");
+    let me = c"/proc/self/exe".as_ptr() as u64;
+    let mut arguments = vec![c"".as_ptr() as u64; ARGUMENTS];
+    arguments[..2].copy_from_slice(&[me, c"touch".as_ptr() as u64]);
+    arguments.push(0);
+    let held = take_all_but(LEFT);
+    let started = call(Sys::execve, [me, arguments.as_ptr() as u64, 0]);
+    if started != Err(ENOMEM) {
+        fail(format!("execve: {started:?}"));
+    }
+    take(total, "touch");
+    drop(held);
+}
+
 fn hog(how: &str) -> ! {
     let total = meminfo("MemTotal");
     match how {
@@ -159,6 +192,7 @@ fn hog(how: &str) -> ! {
         "vforks" => take_by_vforks(total),
         "polls" => take_by_waits(total, false),
         "watchers" => take_by_waits(total, true),
+        "arguments" => take_by_arguments(total),
         _ => take(total, how),
     }
     fail("more memory than the machine has")

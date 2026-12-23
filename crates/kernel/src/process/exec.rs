@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     arch::{CurrentArch, TrapFrame, User, UserFrame},
-    exec::{self, Credentials, ExecArgs, ExecFile, Image, Loaded},
+    exec::{self, Credentials, ExecArgs, ExecFile, Image, Loaded, Strings},
     fs, futex,
     mm::user::{
         layout::{Layout, RANDOMIZE},
@@ -35,8 +35,8 @@ const MAX_INTERPRETERS: usize = 4;
 /// credentials they give. On failure the old image is untouched.
 pub fn execve(
     named: Named,
-    argv: Vec<Vec<u8>>,
-    envp: Vec<Vec<u8>>,
+    argv: Strings,
+    envp: Strings,
     frame: &mut TrapFrame,
 ) -> Result<(), Errno> {
     let current = current();
@@ -276,8 +276,8 @@ pub fn set_translator(file: Option<Arc<OpenFile>>) -> Result<(), Errno> {
 fn load<'a>(
     thread: &'a Thread,
     named: Named,
-    mut argv: Vec<Vec<u8>>,
-    envp: Vec<Vec<u8>>,
+    mut argv: Strings,
+    envp: Strings,
 ) -> Result<Program<'a>, Errno> {
     let cred = thread.cred();
     let (files, fs_context) = (thread.files(), thread.fs());
@@ -297,7 +297,6 @@ fn load<'a>(
     // A descriptor that closes on exec is gone when an interpreter looks
     // for the script.
     let unreachable = named.is_under_descriptor() && files.cloexec(named.dirfd)?;
-    let envp: Vec<&[u8]> = envp.iter().map(Vec::as_slice).collect();
     let started_as = named.shown();
     let mut path = started_as.clone();
     let mut file = open(&named)?;
@@ -328,11 +327,10 @@ fn load<'a>(
             true => Layout::fixed(stack_limit),
             false => Layout::new(stack_limit),
         };
-        let argv_slices: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
         let args = ExecArgs {
             path: &path,
             started_as: &started_as,
-            argv: &argv_slices,
+            argv: &argv,
             envp: &envp,
             credentials,
             layout,
@@ -346,12 +344,11 @@ fn load<'a>(
         match exec::load(&file, &args, &mut open_interpreter)? {
             Loaded::Script(_) if unreachable => return Err(Errno::ENOENT),
             Loaded::Script(script) => {
-                let mut script_argv = Vec::with_capacity(argv.len() + 2);
-                script_argv.push(script.interpreter.clone());
-                script_argv.extend(script.argument);
-                script_argv.push(path);
-                script_argv.extend(argv.into_iter().skip(1));
-                argv = script_argv;
+                let interpreter = &script.interpreter[..];
+                match &script.argument {
+                    Some(argument) => argv.replace_first(&[interpreter, argument, &path])?,
+                    None => argv.replace_first(&[interpreter, &path])?,
+                }
                 path = script.interpreter;
                 file = open(&Named::path(&path))?;
             }
