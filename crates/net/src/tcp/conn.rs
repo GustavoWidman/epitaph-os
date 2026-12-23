@@ -489,6 +489,14 @@ impl Connection {
         self.snd_end.since(self.snd_max)
     }
 
+    /// The bytes that, written next, fill the last packet of what was not sent
+    /// yet, or a whole one if none is left open.
+    pub fn completes_packet(&self) -> usize {
+        let size = self.segment_size();
+        let whole = whole_segments(self.super_segment(size), size);
+        whole - self.unsent() % whole
+    }
+
     /// Whether `poll` reports the socket writable: the queue at most two
     /// thirds full, as Linux's `sk_stream_is_writeable` has it.
     pub fn writable(&self) -> bool {
@@ -3319,6 +3327,41 @@ mod tests {
         let (_, probe) = expire(&mut tx);
         assert_eq!(probe[0].seq(), tx.snd_max - tx.mss());
         assert_eq!(probe[0].len(), tx.mss());
+    }
+
+    #[test]
+    fn what_completes_a_packet_fills_it() {
+        let config = Config {
+            segment_limit: 65_215,
+            ..Config::default()
+        };
+        let (mut tx, _) = far_apart(config);
+        let whole = 65_215 / tx.mss() * tx.mss();
+        tx.cwnd = 10 * whole;
+        tx.snd_wnd = 10 * whole as u32;
+        tx.config.cork = true;
+        assert_eq!(tx.completes_packet(), whole);
+        assert_eq!(tx.write(&[1; 250], false), 250);
+        tx.output(Instant(0), &mut Vec::new());
+        assert_eq!(tx.completes_packet(), whole - 250);
+        for _ in 0..3 {
+            let next = tx.completes_packet();
+            tx.write_bytes(Bytes::copy_from(&vec![2; next]), false);
+            let mut wire = Vec::new();
+            tx.output(Instant(0), &mut wire);
+            let sizes: Vec<_> = wire.into_iter().map(|out| segment(out).len()).collect();
+            assert_eq!(sizes, [whole]);
+            assert_eq!(tx.completes_packet(), whole);
+        }
+    }
+
+    #[test]
+    fn without_offload_a_packet_is_a_segment() {
+        let (mut tx, _) = far_apart(Config::default());
+        assert_eq!(tx.completes_packet(), tx.mss());
+        tx.config.cork = true;
+        tx.write(&[1; 1], false);
+        assert_eq!(tx.completes_packet(), tx.mss() - 1);
     }
 
     #[test]
