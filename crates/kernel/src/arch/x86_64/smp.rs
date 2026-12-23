@@ -26,7 +26,7 @@ use core::{
 
 use super::{
     apic, clock,
-    control::{read_cr0, read_cr4, write_cr0, write_cr4},
+    control::{read_cr0, read_cr4, write_cr0, write_cr4, CR4_FSGSBASE},
     exception, gdt,
 };
 use crate::{
@@ -126,7 +126,9 @@ pub(super) unsafe fn prepare_cpu(
         }
     }
     CR0.store(read_cr0(), Ordering::Relaxed);
-    CR4.store(read_cr4(), Ordering::Relaxed);
+    // A CPU has no stacks for its exceptions at first, as
+    // `control::take_from_firmware` says, and `control::init_cpu` sets the bit.
+    CR4.store(read_cr4() & !CR4_FSGSBASE, Ordering::Relaxed);
     clock::share_adjustment();
     Ok(CpuStart {
         hardware_id: apic_id,

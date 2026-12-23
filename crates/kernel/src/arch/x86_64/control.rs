@@ -2,9 +2,12 @@
 //! boot CPU comes with what the firmware and the loader left in them, so each
 //! is written as a whole.
 
-use core::arch::{
-    asm,
-    x86_64::{__cpuid, __cpuid_count},
+use core::{
+    arch::{
+        asm,
+        x86_64::{__cpuid, __cpuid_count},
+    },
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use super::{
@@ -35,8 +38,8 @@ const CR4_OSXSAVE: u64 = 1 << 18;
 const CR4_SMEP: u64 = 1 << 20;
 /// It touches none but after `stac`.
 const CR4_SMAP: u64 = 1 << 21;
-/// Programs may write the base of GS.
-const CR4_FSGSBASE: u64 = 1 << 16;
+/// Programs may read and write the bases of FS and GS.
+pub(super) const CR4_FSGSBASE: u64 = 1 << 16;
 
 pub(super) const IA32_EFER: u32 = 0xc000_0080;
 /// `syscall`, long mode and pages that do not run. `LMA` says that long mode is
@@ -47,10 +50,12 @@ pub(super) const IA32_EFER: u32 = 0xc000_0080;
 /// of other pages that the CPU has cached.
 const EFER: u64 = 1 << 0 | 1 << 8 | 1 << 10 | 1 << 11;
 
+/// [`CR4_FSGSBASE`] is set on every CPU.
+static WRITES_BASES: AtomicBool = AtomicBool::new(false);
+
 /// ECX of CPUID leaf 1.
 const CPUID_XSAVE: u32 = 1 << 26;
 /// EBX of CPUID leaf 7.
-#[cfg(feature = "ktest")]
 const CPUID_FSGSBASE: u32 = 1 << 0;
 const CPUID_SMEP: u32 = 1 << 7;
 const CPUID_SMAP: u32 = 1 << 20;
@@ -81,6 +86,7 @@ fn cr4() -> u64 {
         | CR4_SSE
         | has(paging::has_tags(), CR4_PCIDE)
         | has(has_xsave(), CR4_OSXSAVE)
+        | has(features & CPUID_FSGSBASE != 0, CR4_FSGSBASE)
         | has(features & CPUID_SMEP != 0, CR4_SMEP)
         | has(features & CPUID_SMAP != 0, CR4_SMAP)
 }
@@ -96,32 +102,25 @@ pub(super) fn take_from_firmware() {
     }
 }
 
-/// Runs `test` while programs of this CPU could write the base of GS, if it has
-/// the instructions for that. Interrupts are masked.
-#[cfg(feature = "ktest")]
-pub(super) fn with_fsgsbase<T>(test: impl FnOnce() -> T) -> Option<T> {
-    if extended_features().0 & CPUID_FSGSBASE == 0 {
-        return None;
-    }
-    let cr4 = read_cr4();
-    // SAFETY: the kernel does not count on the bit, and no program runs.
-    unsafe { write_cr4(cr4 | CR4_FSGSBASE) };
-    let result = test();
-    // SAFETY: the value was there.
-    unsafe { write_cr4(cr4) };
-    Some(result)
+/// Whether a program may write the bases of FS and GS, and the kernel with the
+/// same instructions.
+#[inline]
+pub(super) fn programs_write_bases() -> bool {
+    WRITES_BASES.load(Ordering::Relaxed)
 }
 
 /// Runs on each CPU, once the kernel's address space is there.
 pub(super) fn init_cpu() {
     #[cfg(feature = "ktest")]
     leave_on();
+    let value = cr4();
     // SAFETY: the kernel runs under these values. Paging and the tags are on
     // already.
     unsafe {
         write_cr0(CR0);
-        write_cr4(cr4() | read_cr4() & CR4_MCE);
+        write_cr4(value | read_cr4() & CR4_MCE);
     }
+    WRITES_BASES.store(value & CR4_FSGSBASE != 0, Ordering::Relaxed);
     // Some hypervisors refuse a guest even the value that is there.
     if read_msr(IA32_EFER) != EFER {
         write_msr(IA32_EFER, EFER);
@@ -129,19 +128,15 @@ pub(super) fn init_cpu() {
 }
 
 /// Turns on what a firmware may leave on and no program may have, or that
-/// changes what the kernel's own instructions do: `CR4.TSD`, `CR4.PCE`,
-/// `CR4.FSGSBASE` and `CR4.UMIP`; and `EFER.FFXSR`. Turns `CR0.AM` off, which
-/// programs count on.
+/// changes what the kernel's own instructions do: `CR4.TSD`, `CR4.PCE` and
+/// `CR4.UMIP`; and `EFER.FFXSR`. Turns `CR0.AM` off, which programs count on.
 #[cfg(feature = "ktest")]
 fn leave_on() {
     const CPUID_UMIP: u32 = 1 << 2;
     /// EDX of CPUID leaf 0x80000001.
     const CPUID_FFXSR: u32 = 1 << 25;
-    let (ebx, ecx) = extended_features();
+    let (_, ecx) = extended_features();
     let mut cr4 = read_cr4() | 1 << 2 | 1 << 8;
-    if ebx & CPUID_FSGSBASE != 0 {
-        cr4 |= CR4_FSGSBASE;
-    }
     if ecx & CPUID_UMIP != 0 {
         cr4 |= 1 << 11;
     }

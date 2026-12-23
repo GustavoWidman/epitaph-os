@@ -38,7 +38,7 @@ const TSS_WORDS: usize = 26;
 /// descriptor busy and the kernel updates RSP0 on every switch.
 pub struct CpuLocal {
     /// The base of GS for programs that the kernel last wrote to the CPU or
-    /// read from it. No other CPU reads it.
+    /// read from it, where they do not write it. No other CPU reads it.
     pub(crate) gs_base: AtomicU64,
     gdt: UnsafeCell<[u64; TSS_INDEX + 2]>,
     /// The 104-byte 64-bit TSS as 32-bit words; its 64-bit fields sit at
