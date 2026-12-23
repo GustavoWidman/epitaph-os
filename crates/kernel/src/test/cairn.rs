@@ -61,6 +61,8 @@ pub(super) const TESTS: &[Test] = &[
     ("leaves_beside_others", leaves_beside_others),
     ("leaves_that_go", leaves_that_go),
     ("changes_beside_a_checkpoint", changes_beside_a_checkpoint),
+    ("changes_beside_a_superblock", changes_beside_a_superblock),
+    ("room_from_a_checkpoint", room_from_a_checkpoint),
     ("failed_write", failed_write),
     ("lost_growth", lost_growth),
     ("refused_cuts", refused_cuts),
@@ -147,6 +149,8 @@ struct Fragile {
     /// Whether writes to blocks of files and nodes wait there as well, which
     /// reads find already.
     holds_writes: AtomicBool,
+    /// Whether flushes wait there, which made durable what they found.
+    holds_flushes: AtomicBool,
     /// Whether reads wait there too, with what they found.
     holds_reads: AtomicBool,
     held: IrqSpinLock<Vec<Request>>,
@@ -193,6 +197,7 @@ impl Driver for Fragile {
                         && request.sector >= u64::from(LOG_BLOCKS) * BLOCK as u64 / SECTOR_SIZE
                 }
                 Op::Read => self.holds_reads.load(Ordering::Relaxed),
+                Op::Flush => self.holds_flushes.load(Ordering::Relaxed),
                 _ => false,
             };
             if is_held {
@@ -1483,6 +1488,127 @@ fn changes_beside_a_checkpoint() -> TestResult {
             .look(|volume| Ok(volume.attribute(id, b"user.count")? == value(last)))
             .is_ok_and(|is_last| is_last),
         "the last change is not there",
+    )
+}
+
+/// Has `join` run a thread that takes a checkpoint of `fs`, and returns once
+/// that waits for the disk to make its nodes durable. The disk ends no flush
+/// from then on until it is told to.
+fn begin_checkpoint(fs: &Arc<cairnfs::CairnFs>, disk: &Fragile, join: &Arc<Join>) -> TestResult {
+    let is_flushing = || !disk.held.lock().is_empty();
+    disk.holds_flushes.store(true, Ordering::Relaxed);
+    let fs = fs.clone();
+    join.spawn(move || fs.take_checkpoint().map_err(|_| "a checkpoint failed"))?;
+    // The first empties the cache of the disk ahead of the checkpoint.
+    let is_first = waits_for(is_flushing);
+    disk.release();
+    check(
+        is_first && waits_for(is_flushing),
+        "no flush of a checkpoint waited",
+    )
+}
+
+/// While the disk makes a checkpoint durable, programs change files and look
+/// at them. The disk has either all from before it or all that came until the
+/// next `sync`.
+fn changes_beside_a_superblock() -> TestResult {
+    let (fs, disk) = mount(empty()?)?;
+    let root = fs.root();
+    let old = pattern(1, 8 * PAGE_SIZE);
+    let kept = file(&root, b"kept", &old)?;
+    file(&root, b"gone", &old)?;
+    fs.sync().map_err(|_| "sync failed")?;
+    fs.take_checkpoint().map_err(|_| "no first checkpoint")?;
+    let join = Join::new();
+    file(&root, b"before", &old)?;
+    fs.sync().map_err(|_| "sync of a file failed")?;
+    begin_checkpoint(&fs, &disk, &join)?;
+
+    let is_over = Arc::new(AtomicBool::new(false));
+    let (dir, over, new) = (root.clone(), is_over.clone(), pattern(2, 8 * PAGE_SIZE));
+    let data = new.clone();
+    join.spawn(move || {
+        for i in 0..100 {
+            dir.create(format!("new-{i}").as_bytes(), new_node(NodeKind::Regular))
+                .map_err(|_| "no name beside a checkpoint")?;
+        }
+        dir.unlink(b"gone").map_err(|_| "unlink failed")?;
+        kept.write_at(WriteAt::Offset(0), &data)
+            .map_err(|_| "a write failed")?;
+        kept.setxattr(b"user.note", b"beside", 0)
+            .map_err(|_| "an attribute was not set")?;
+        check(reads(&kept, &data), "a file reads wrong")?;
+        over.store(true, Ordering::Release);
+        Ok(())
+    })?;
+    let is_over = waits_for(|| is_over.load(Ordering::Acquire));
+    let is_held = !disk.held.lock().is_empty();
+    let cut = disk.durable.lock().clone();
+    disk.holds_flushes.store(false, Ordering::Relaxed);
+    disk.release();
+    join.wait(2)?;
+    check(is_held, "the checkpoint did not wait")?;
+    check(is_over, "a change waited for a checkpoint")?;
+
+    let mut volume = open(cut)?;
+    for name in [&b"kept"[..], b"gone", b"before"] {
+        check(
+            contents(&mut volume, &[name])? == old,
+            "a power cut during a checkpoint loses data",
+        )?;
+    }
+    check(
+        named(&mut volume, b"new-0").is_err(),
+        "a name is durable before its record",
+    )?;
+    fs.sync().map_err(|_| "sync after the checkpoint failed")?;
+    let mut volume = open(disk.durable.lock().clone())?;
+    check(
+        contents(&mut volume, &[b"kept"])? == new && contents(&mut volume, &[b"before"])? == old,
+        "a file differs after a checkpoint",
+    )?;
+    check(
+        named(&mut volume, b"new-99").is_ok() && named(&mut volume, b"gone").is_err(),
+        "names differ after a checkpoint",
+    )
+}
+
+/// Who needs the blocks that a checkpoint sets free gets them once another
+/// thread has made it durable.
+fn room_from_a_checkpoint() -> TestResult {
+    // More than half of the volume.
+    const PAGES: usize = 2400;
+    let (fs, disk) = mount(empty()?)?;
+    let root = fs.root();
+    drop(file(&root, b"old", &vec![0x3e; PAGES * PAGE_SIZE])?);
+    fs.sync().map_err(|_| "sync failed")?;
+    fs.take_checkpoint().map_err(|_| "no first checkpoint")?;
+    root.unlink(b"old").map_err(|_| "unlink failed")?;
+    fs.sync().map_err(|_| "sync of the removal failed")?;
+    let join = Join::new();
+    begin_checkpoint(&fs, &disk, &join)?;
+
+    let is_over = Arc::new(AtomicBool::new(false));
+    let (dir, over) = (root.clone(), is_over.clone());
+    join.spawn(move || {
+        let made = file(&dir, b"new", &vec![0x3f; PAGES * PAGE_SIZE]);
+        over.store(true, Ordering::Release);
+        made?.fsync(false).map_err(|_| "fsync failed")
+    })?;
+    // The disk still has the file that this one takes the place of.
+    sched::sleep(Duration::from_millis(100));
+    let is_early =
+        disk.count(0x3f) > (DATA_BLOCKS as usize - PAGES) * PAGE_SIZE / SECTOR_SIZE as usize;
+    disk.holds_flushes.store(false, Ordering::Relaxed);
+    disk.release();
+    join.wait(2)?;
+    check(!is_early, "a file has blocks of another too early")?;
+    check(is_over.load(Ordering::Acquire), "a write did not end")?;
+    let mut volume = open(disk.durable.lock().clone())?;
+    let data = contents(&mut volume, &[b"new"])?;
+    check(
+        data.len() == PAGES * PAGE_SIZE && data.iter().all(|&byte| byte == 0x3f),
+        "a file differs that waited for room",
     )
 }
 

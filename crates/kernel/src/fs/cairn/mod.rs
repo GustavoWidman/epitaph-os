@@ -2,8 +2,10 @@
 //!
 //! The crate keeps the tree of a volume in memory, of which all trees
 //! together get a quarter at most, and has no locks, so every
-//! change takes the volume's lock and none waits for the disk under it, but
-//! for a checkpoint. Who writes data waits before that for the disk to catch
+//! change takes the volume's lock and none waits for the disk under it. A
+//! checkpoint has the volume twice for a moment, and writes and flushes in
+//! between. Only who needs what it is about to set free waits for that with
+//! the lock. Who writes data waits before that for the disk to catch
 //! up. Reading takes the lock shared, for as long as it takes
 //! to find where the blocks are. What programs use again comes from the
 //! names, inodes and pages that are kept outside of it.
@@ -83,8 +85,8 @@ const WRITEBACK_WAVE: usize = 64;
 const COMMIT_INTERVAL: Duration = Duration::from_secs(5);
 /// How old a checkpoint gets while there are changes.
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
-/// How many bytes of data a checkpoint may send to their blocks while it has
-/// the volume. More go before it.
+/// How many bytes of data a checkpoint may send to their blocks while nobody
+/// else can commit. More go before it.
 const MOST_AT_ONCE: usize = 1 << 20;
 /// How often what came meanwhile goes before a checkpoint too.
 const ROUNDS: usize = 4;
@@ -269,8 +271,8 @@ impl Shared {
             return Ok(());
         }
         self.send_unsent()?;
-        // The checkpoint flushes with the volume held, which takes a disk
-        // long that has much in its cache.
+        // Commits wait for the flushes of a checkpoint, which take a disk long
+        // that has much in its cache.
         self.writes.flush()?;
         self.shrink_orphans();
         let _one = self.committing.lock();
@@ -278,11 +280,18 @@ impl Shared {
             return Ok(());
         }
         self.reap();
+        let saving = {
+            let mut volume = self.volume.write_anyway();
+            if volume.is_saved() {
+                return Ok(());
+            }
+            volume.begin_checkpoint().map_err(report)?
+        };
+        // The volume says below if that fails.
+        let _ = saving.write(&mut Disk(self.writes.clone()));
         let mut volume = self.volume.write_anyway();
-        if !volume.is_saved() {
-            volume.checkpoint().map_err(report)?;
-            self.saved_now(&volume);
-        }
+        volume.end_checkpoint(&saving).map_err(report)?;
+        self.saved_now(&volume);
         Ok(())
     }
 
@@ -1146,6 +1155,11 @@ impl CairnFs {
     /// than `bytes`.
     pub(crate) fn limit_leaves(&self, bytes: usize) {
         self.shared.volume.limit_leaves(bytes);
+    }
+
+    /// Takes a checkpoint, as the threads of the volume do.
+    pub(crate) fn take_checkpoint(&self) -> Result<(), Errno> {
+        self.shared.save_if(|| true)
     }
 
     /// Bytes of its leaves that are in memory, and of those that could go.

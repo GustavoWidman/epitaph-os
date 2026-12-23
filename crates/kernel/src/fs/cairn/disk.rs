@@ -20,6 +20,7 @@ use crate::{
     block::{cache, Batch, BlockDevice, Completion, Op},
     log,
     mm::{self, Row},
+    sched::WaitQueue,
     sync::SpinLock,
 };
 
@@ -59,6 +60,9 @@ pub(super) struct Writes {
     sent: AtomicU64,
     /// The discards that a trim started last.
     discards: SpinLock<Option<Arc<Completion>>>,
+    /// Where a thread with the volume waits for the one that writes a
+    /// checkpoint without it.
+    saving: WaitQueue,
     failed: AtomicBool,
 }
 
@@ -69,6 +73,7 @@ impl Writes {
             under_way: SpinLock::new(UnderWay::default()),
             sent: AtomicU64::new(0),
             discards: SpinLock::new(None),
+            saving: WaitQueue::new(),
             failed: AtomicBool::new(false),
         })
     }
@@ -361,5 +366,13 @@ impl Device for Disk {
     fn finish_discards(&mut self) {
         // The trim hears whether they went well.
         let _ = self.0.finish_discards();
+    }
+
+    fn wait_until(&mut self, is_over: &dyn Fn() -> bool) {
+        self.0.saving.wait_until(|| is_over().then_some(()));
+    }
+
+    fn wake(&mut self) {
+        self.0.saving.wake_all();
     }
 }
