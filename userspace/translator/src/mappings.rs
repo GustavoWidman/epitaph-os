@@ -158,6 +158,7 @@ impl Maps {
     pub fn initial(&mut self, images: Images) {
         const PT_LOAD: u32 = 1;
         const PT_PHDR: u32 = 6;
+        const ELF: u32 = u32::from_le_bytes(*b"\x7fELF");
         self.stack(&images);
         let mut image = |table: u64, count: u64, base: Option<u64>| {
             let headers = || {
@@ -169,6 +170,15 @@ impl Maps {
                     headers()
                         .find(|h| h[0] as u32 == PT_PHDR)
                         .map(|h| table.wrapping_sub(h[2]))
+                })
+                .or_else(|| {
+                    // A loader that is started as a program has no PT_PHDR.
+                    // Its file header is mapped before the table.
+                    let file = table & !(SIZE - 1);
+                    let header = access::value::<[u64; 8]>(file)?;
+                    let first = headers().find(|h| h[0] as u32 == PT_LOAD && h[1] == 0)?;
+                    (header[0] as u32 == ELF && file.wrapping_add(header[4]) == table)
+                        .then(|| file.wrapping_sub(first[2]))
                 })
                 .unwrap_or(0);
             for h in headers().filter(|h| h[0] as u32 == PT_LOAD) {
