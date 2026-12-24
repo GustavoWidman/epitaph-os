@@ -54,6 +54,9 @@ fn is_left(mut refuses: bool) {
         let setup = || Setup {
             flags: Setup::default().flags | flags::WRITEBACK_CACHE,
             max_write: PAGE as u32,
+            // Linux waits for the writes, and not for the `RELEASE` after
+            // them, which the server may be about to read then.
+            may_be_cut_off: true,
             ..Setup::default()
         };
         // The end comes long before the server is done.
