@@ -26,18 +26,41 @@ fi
 # the unit are like then, and what the entries and Home Manager said.
 setup=$(systemctl show -P ExecStart "$unit" | grep -oE '/nix/store/[^ ]*-hm-setup-env' | head -1)
 settings=$(systemctl show -P Environment "$unit")
+look() { # UNIT
+    systemctl show -p ActiveState -p SubState -p Result -p ExecMainCode -p ExecMainStatus "$1"
+    cat "$home/record"
+    # %Y is N for a link to nothing.
+    find "$home" ! -name record ! -name .epitaph-cache -printf '%P %y %Y %u %l\n' | sort
+}
 activate() { # NAME SCRIPT STATE
-    local run="home-$1-$3"
+    local run="home-$1-$3" path lacked=()
     systemd-run -q --unit="$run" -p Type=oneshot -p User=writer -p RemainAfterExit=yes \
         -p "Environment=$settings" "$setup" "$2" || :
-    {
-        systemctl show -p ActiveState -p SubState -p Result -p ExecMainCode -p ExecMainStatus "$run"
-        cat "$home/record"
-        find "$home" ! -name record ! -name .epitaph-cache -printf '%P %y %u %l\n' | sort
-    } > "$1-$3"
+    look "$run" > "$1-$3"
+    # The home after a call of nix-env by the user. The next state is without it.
+    for path in "$home/.nix-profile" "$home/.nix-defexpr"; do
+        if [ ! -L "$path" ] && [ ! -e "$path" ]; then lacked+=("$path"); fi
+    done
+    setpriv --reuid writer --regid users --init-groups env HOME="$home" USER=writer nix-env -q
+    look "$run" > "$1-$3-later"
+    rm -rf "${lacked[@]}"
     journalctl --sync
     journalctl -b -o cat -u "$run" > "$1-$3.log"
     systemctl reset-failed "$run" 2> /dev/null || systemctl stop "$run"
+}
+# Nix makes these at the first call of nix-env. Home Manager's script has such
+# a call and the other has none, so they can be missing until the user calls it.
+compare() { # STATE
+    local made
+    cp "stock-$1" expected
+    for made in '\.nix-profile l N' '\.nix-defexpr d d' '\.nix-defexpr/channels l .' '\.nix-defexpr/channels_root l .'; do
+        if ! grep -q "^${made%% *} " "mixed-$1"; then
+            grep -v "^$made " expected > rest
+            mv rest expected
+        fi
+    done
+    diff -u expected "mixed-$1"
+    diff -u "stock-$1-later" "mixed-$1-later"
 }
 fresh() { find "$home" -mindepth 1 -delete; }
 mkdir -p /run/home-mixed
@@ -63,7 +86,7 @@ for name in stock mixed; do
     activate "$name" "$how" collision
 done
 for state in first again stopped replaced same collision; do
-    diff -u "stock-$state" "mixed-$state"
+    compare "$state"
 done
 grep -x ActiveState=active mixed-again
 grep -x ActiveState=active mixed-same
@@ -75,3 +98,19 @@ for state in stopped collision; do
 done
 if grep -q behind mixed-stopped; then echo "an entry ran after a failed one"; exit 1; fi
 grep -F .linked.bak mixed-collision.log
+
+# A home that installs its packages itself does it with Nix, in Bash.
+if [ "$(cat /etc/test-suite)" = nixos ]; then
+    read -r generation script < /etc/test-home-packages
+    if grep -q ' --step packages' "$script/activate"; then exit 1; fi
+    for name in stock mixed; do
+        if [ "$name" = stock ]; then how=$generation; else how=$script; fi
+        fresh
+        activate "$name" "$how" packages
+        test "$("$home/.nix-profile/bin/own-program")" = "a package of its own"
+    done
+    diff -u stock-packages mixed-packages
+    diff -u stock-packages-later mixed-packages-later
+    grep -x ActiveState=active mixed-packages
+    grep '^\.nix-profile l ' mixed-packages
+fi

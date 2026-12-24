@@ -287,6 +287,16 @@ let
     });
   };
 
+  # Both scripts of a home that installs its packages itself, for home_mixed.
+  ownPackages = lib.findFirst (home: home.name == "writer") null (homesOf (extendModules {
+    modules = [ {
+      home-manager.useUserPackages = lib.mkForce false;
+      home-manager.users.writer.home.packages = [
+        (pkgs.writeShellScriptBin "own-program" "echo a package of its own")
+      ];
+    } ];
+  })).homes;
+
   server = config.virtualisation.podman.enable;
   accounts = {
     nscd = 901;
@@ -340,6 +350,9 @@ in
   # Prefetch is opt-in. The x86_64 machines boot with it so the suites
   # cover both settings, and aarch64 keeps the default.
   boot.epitaph.compiled.prefetch = lib.mkDefault pkgs.stdenv.hostPlatform.isx86_64;
+  environment.etc."test-home-packages" = lib.mkIf (config ? home-manager.users.writer) {
+    text = "${ownPackages.generation} ${ownPackages.partial}\n";
+  };
   environment.etc."test-prefetch".text =
     if config.boot.epitaph.compiled.prefetch then "on" else "off";
   system.checks = lib.mkIf config.boot.epitaph.compiled.enable (builtins.seq activationTests [

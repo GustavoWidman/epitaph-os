@@ -383,10 +383,11 @@ impl Image {
     /// the store's starts nix and syncs its database dozens of times. One of
     /// the small machine's runs out of memory three times, before each of
     /// which Linux reads the same pages from the disk over and over, for half
-    /// a minute when it is emulated.
+    /// a minute when it is emulated. One of NixOS activates a home a dozen
+    /// times, each with a call of nix after it.
     pub(crate) fn test_deadline(self) -> Duration {
         match self {
-            Self::Store => Duration::from_secs(20),
+            Self::Store | Self::Nixos | Self::NixosSystemd => Duration::from_secs(20),
             Self::Pressure => Duration::from_secs(30),
             Self::Swap | Self::Firmware => Duration::from_secs(60),
             Self::Hello => Duration::from_secs(600),
