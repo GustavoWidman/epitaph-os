@@ -36,7 +36,7 @@ use crate::{
     inet::{
         self,
         buffers::{BufferLimit, RECEIVE_BUFFER, SEND_BUFFER},
-        netfilter,
+        memory as sockets, netfilter,
         tcp::orphans,
     },
     ipc::proc as ipc,
@@ -249,6 +249,22 @@ fn set_most_orphans(text: &[u8]) -> vfs::Result<()> {
     }
     let most = conf::parse(text)?;
     orphans::limit().store(most, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Up to three numbers, of which those that are missing stay.
+fn set_tcp_memory(text: &[u8]) -> vfs::Result<()> {
+    if *Net::current() != Net::INITIAL {
+        return Err(abi::Errno::EACCES);
+    }
+    let text = core::str::from_utf8(text).map_err(|_| abi::Errno::EINVAL)?;
+    let mut marks = sockets::tcp().marks();
+    let mut words = text.split_ascii_whitespace();
+    for mark in &mut marks {
+        let Some(word) = words.next() else { break };
+        *mark = word.parse().map_err(|_| abi::Errno::EINVAL)?;
+    }
+    sockets::set_tcp(marks);
     Ok(())
 }
 
@@ -591,6 +607,16 @@ static SYS_NET_IPV4: Table = Table {
         (
             "tcp_max_tw_buckets",
             net_number!(tcp_max_tw_buckets, (i32::MIN..)),
+        ),
+        (
+            "tcp_mem",
+            Entry::Control(
+                || {
+                    let [low, pressure, high] = sockets::tcp().marks();
+                    format!("{low}\t{pressure}\t{high}\n")
+                },
+                set_tcp_memory,
+            ),
         ),
         ("tcp_migrate_req", net_number!(tcp_migrate_req, (0..=1))),
         (

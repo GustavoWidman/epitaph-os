@@ -1,5 +1,5 @@
 //! The memory that the queues of TCP sockets keep, in pages and for the whole
-//! machine, as `/proc/net/sockstat` has it.
+//! machine, as `net.ipv4.tcp_mem` and `/proc/net/sockstat` have it.
 //!
 //! Each socket has a [`Share`], which follows what its queues keep.
 
@@ -21,6 +21,11 @@ pub fn tcp() -> &'static Budget<MAX_CPUS> {
         TCP.set_marks([low, most, 2 * low], percpu::all().count());
     });
     &TCP
+}
+
+/// Sets `net.ipv4.tcp_mem`.
+pub fn set_tcp(marks: [usize; 3]) {
+    tcp().set_marks(marks, percpu::all().count());
 }
 
 /// The pages that one TCP socket has of the budget.

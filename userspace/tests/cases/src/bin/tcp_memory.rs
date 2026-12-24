@@ -6,13 +6,14 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::thread::available_parallelism;
 
-use cases::identity::must;
+use cases::identity::{expect, must};
 use cases::net::*;
 use cases::networks::*;
 use cases::turns::{is_epitaph, reset};
 
 const PAGE: usize = 4096;
 const TCP_USER_TIMEOUT: i32 = 18;
+const MARKS: &str = "/proc/sys/net/ipv4/tcp_mem";
 /// How many connections there are at a time.
 const COUNT: usize = 8;
 
@@ -60,7 +61,23 @@ fn full(machine: &Machine, listener: &TcpListener, segments: bool) -> (Vec<TcpSt
 }
 
 fn main() {
+    let marks = read(MARKS);
+    let marks: Vec<usize> = marks
+        .split_whitespace()
+        .map(|mark| must(mark.parse(), "a number"))
+        .collect();
+    let [low, pressure, high] = marks[..] else {
+        cases::fail(format!("three marks: {marks:?}"))
+    };
+    assert!(0 < low && low < pressure && pressure < high, "{marks:?}");
+    must(std::fs::write(MARKS, "1000 2000"), "two marks");
+    expect(read(MARKS), format!("1000\t2000\t{high}\n"), MARKS);
+    let all = format!("{low} {pressure} {high}");
+    must(std::fs::write(MARKS, all), "all marks");
+
     let machine = Machine::new();
+    let elsewhere = machine.on(|| std::fs::write(MARKS, "1 2 3"));
+    assert!(elsewhere.is_err(), "the marks of another namespace");
     machine.raise("lo");
     // The first page that a connection hands over directly does not count, and
     // each CPU of Linux has up to a megabyte that it counts later.
