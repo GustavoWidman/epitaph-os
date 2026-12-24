@@ -2059,11 +2059,27 @@ fn open(
     read_only: bool,
     noload: bool,
 ) -> Result<Filesystem<Source>, Errno> {
-    let source_of = || Source {
-        device: device.clone(),
-        discards: false,
-    };
-    let opened = Filesystem::open(source_of(), Options { read_only: true }).map_err(report)?;
+    if let Some(fs) = open_as_it_is(device, read_only, noload)? {
+        return Ok(fs);
+    }
+    let mut fs = mount_to_write(device)?;
+    if read_only {
+        fs.unmount().map_err(report)?;
+    }
+    Ok(fs)
+}
+
+/// The filesystem on `device` for a mount that writes nothing, not even what
+/// the journal holds, and `None` for any other. It is never inlined, so that
+/// the filesystem it looks at is not in the frame of the caller.
+#[inline(never)]
+fn open_as_it_is(
+    device: &Arc<BlockDevice>,
+    read_only: bool,
+    noload: bool,
+) -> Result<Option<Filesystem<Source>>, Errno> {
+    let opened = Filesystem::open(source_of(device), Options { read_only: true });
+    let opened = opened.map_err(report)?;
     let stats = opened.stats();
     let bytes = stats.blocks.checked_mul(u64::from(stats.block_size));
     if bytes.is_none_or(|bytes| bytes > device.bytes()) {
@@ -2105,50 +2121,52 @@ fn open(
         );
         return Err(Errno::EROFS);
     }
-    let fs = if !read_only || replays {
-        drop(opened);
-        let mut fs = mount_to_write(device)?;
-        if read_only {
-            fs.unmount().map_err(report)?;
-        }
-        fs
-    } else {
-        if opened.needs_recovery() {
-            log!(
-                Warning,
-                "Epitaph ext4: {} needs journal recovery; reading it as it is on disk",
-                device.name
-            );
-        }
-        opened
-    };
-    Ok(fs)
+    if !read_only || replays {
+        return Ok(None);
+    }
+    if opened.needs_recovery() {
+        log!(
+            Warning,
+            "Epitaph ext4: {} needs journal recovery; reading it as it is on disk",
+            device.name
+        );
+    }
+    Ok(Some(opened))
 }
 
 /// Mounts the filesystem on `device` in the crate, which replays the
-/// journal. A journal that cannot be trusted says where and what to do, as
-/// the machine may have no other way to its root.
+/// journal.
 fn mount_to_write(device: &Arc<BlockDevice>) -> Result<Filesystem<Source>, Errno> {
-    let source_of = || Source {
+    Filesystem::mount(source_of(device), now()).map_err(|err| tell_damage(device, err))
+}
+
+/// Logs why the filesystem on `device` did not mount. A journal that cannot be
+/// trusted says where and what to do, as the machine may have no other way to
+/// its root. It is never inlined, so that the filesystem it opens for that is
+/// not in the frame of the caller.
+#[inline(never)]
+fn tell_damage(device: &Arc<BlockDevice>, err: Error) -> Errno {
+    let damaged = matches!(err, Error::Checksum(_))
+        .then(|| Filesystem::open(source_of(device), Options { read_only: true }).ok())
+        .flatten()
+        .and_then(|fs| fs.damaged_journal_block().ok().flatten());
+    let Some(block) = damaged else {
+        return report(err);
+    };
+    log!(
+        Error,
+        "Epitaph ext4: {}: block {block} of the journal has a wrong checksum, so the \
+         changes it holds are not replayed; run e2fsck on the filesystem to mount it again",
+        device.name
+    );
+    errno(err)
+}
+
+fn source_of(device: &Arc<BlockDevice>) -> Source {
+    Source {
         device: device.clone(),
         discards: false,
-    };
-    Filesystem::mount(source_of(), now()).map_err(|err| {
-        let damaged = matches!(err, Error::Checksum(_))
-            .then(|| Filesystem::open(source_of(), Options { read_only: true }).ok())
-            .flatten()
-            .and_then(|fs| fs.damaged_journal_block().ok().flatten());
-        let Some(block) = damaged else {
-            return report(err);
-        };
-        log!(
-            Error,
-            "Epitaph ext4: {}: block {block} of the journal has a wrong checksum, so the \
-             changes it holds are not replayed; run e2fsck on the filesystem to mount it again",
-            device.name
-        );
-        errno(err)
-    })
+    }
 }
 
 /// Wraps the opened `fs` for [`mount`] and starts its flusher.
