@@ -106,6 +106,7 @@ pi = { path = "crates/pi" }
 pressure = { path = "crates/pressure" }
 ptrace = { path = "crates/ptrace" }
 ram = { path = "crates/ram" }
+refault = { path = "crates/refault" }
 sched = { path = "crates/sched" }
 smbios = { path = "crates/smbios" }
 screen = { path = "crates/screen" }

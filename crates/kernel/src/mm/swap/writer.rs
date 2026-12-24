@@ -164,7 +164,8 @@ pub(super) fn start_over() {
 /// there.
 pub fn may_take(account: Option<&Account>) -> bool {
     let cached = super::CACHED.load(Ordering::Relaxed) > 0;
-    if HOPELESS.load(Ordering::Relaxed) || super::stats().free == 0 && !cached {
+    let has_none = account.is_none() && is_full() || super::stats().free == 0;
+    if HOPELESS.load(Ordering::Relaxed) || has_none && !cached {
         return false;
     }
     account.is_none_or(|account| {
@@ -172,6 +173,44 @@ pub fn may_take(account: Option<&Account>) -> bool {
             .upward()
             .all(|above| above.swap() < above.swap_max())
     })
+}
+
+static SCARCE: AtomicBool = AtomicBool::new(false);
+static FULL: AtomicBool = AtomicBool::new(false);
+
+/// Whether at most an eighth of swap is free.
+pub fn is_scarce() -> bool {
+    let swap = super::stats();
+    let is_scarce = swap.total > 0 && swap.free <= swap.total / 8;
+    SCARCE.store(is_scarce, Ordering::Relaxed);
+    is_scarce
+}
+
+/// What [`is_scarce`] said last.
+pub fn was_scarce() -> bool {
+    SCARCE.load(Ordering::Relaxed)
+}
+
+/// Whether swap has no room for pages of the machine. Once it had none, a
+/// part of it must be free again: a program that reads a page back frees its
+/// slot, and to fill those one by one costs a look at much of the memory for
+/// each, while the machine does nothing else.
+pub fn is_full() -> bool {
+    /// The part of swap that has to be free, as a divisor.
+    const AGAIN: u64 = 64;
+    let swap = super::stats();
+    let is_full = match was_full() {
+        true => swap.free <= swap.total / AGAIN,
+        false => swap.free == 0,
+    };
+    let is_full = is_full && swap.total > 0;
+    FULL.store(is_full, Ordering::Relaxed);
+    is_full
+}
+
+/// What [`is_full`] said last.
+pub fn was_full() -> bool {
+    FULL.load(Ordering::Relaxed)
 }
 
 /// Whether there are areas at all.
@@ -241,6 +280,16 @@ fn make_room() -> bool {
 /// [`TURNS`] of it at most. Called with nothing held; waits for the writes,
 /// and for another reclaim that runs.
 pub fn reclaim(choice: &Choice, pages: u64) -> u64 {
+    take(choice, pages, false)
+}
+
+/// [`reclaim`] for the machine before a process ends: also into what is free
+/// of a swap that was full.
+pub fn reclaim_rest(choice: &Choice, pages: u64) -> u64 {
+    take(choice, pages, true)
+}
+
+fn take(choice: &Choice, pages: u64, takes_rest: bool) -> u64 {
     if !has_areas() {
         return 0;
     }
@@ -249,6 +298,10 @@ pub fn reclaim(choice: &Choice, pages: u64) -> u64 {
     let _scanning = SCANNING.lock();
     let mut freed = shrink_cache(choice, pages);
     if freed >= pages {
+        return freed;
+    }
+    if account.is_none() && is_full() && !takes_rest {
+        HOPELESS.store(freed == 0 && !choice.may_deepen(), Ordering::Relaxed);
         return freed;
     }
     let hand = account.map_or(&HAND, |account| &account.owner.hand);
