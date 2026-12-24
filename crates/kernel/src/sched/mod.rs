@@ -293,7 +293,7 @@ pub fn spawn(
     name: &'static str,
     body: impl FnOnce() + Send + 'static,
 ) -> Result<Arc<Task>, MapError> {
-    spawn_task(name, None, CpuSet::ALL, TASK_STACK_PAGES, body)
+    spawn_task(name, CpuSet::ALL, TASK_STACK_PAGES, body)
 }
 
 /// [`spawn`] on a stack of `LARGE_STACK_PAGES`.
@@ -301,7 +301,7 @@ pub fn spawn_large(
     name: &'static str,
     body: impl FnOnce() + Send + 'static,
 ) -> Result<Arc<Task>, MapError> {
-    spawn_task(name, None, CpuSet::ALL, LARGE_STACK_PAGES, body)
+    spawn_task(name, CpuSet::ALL, LARGE_STACK_PAGES, body)
 }
 
 /// Starts a kernel thread that runs only on `cpus`.
@@ -310,13 +310,16 @@ pub fn spawn_on(
     cpus: CpuSet,
     body: impl FnOnce() + Send + 'static,
 ) -> Result<Arc<Task>, MapError> {
-    spawn_task(name, None, cpus, TASK_STACK_PAGES, body)
+    spawn_task(name, cpus, TASK_STACK_PAGES, body)
 }
 
 /// What a task does for the rest of its life once its body has run: enter
 /// user mode, or end. The body could do so itself, but nothing would free
 /// what it holds then.
 pub type Next = fn() -> !;
+
+/// What a task does first.
+type Body = Box<dyn FnOnce() -> Next + Send>;
 
 /// A stack for a task with a user side.
 pub fn user_stack() -> Result<KernelStack, MapError> {
@@ -334,45 +337,64 @@ pub fn new_user_task(
     cpus: CpuSet,
     body: impl FnOnce() -> Next + Send + 'static,
 ) -> Arc<Task> {
-    new_task(name, stack, Some(thread), cpus, body)
+    new_task(name, stack, Some(thread), cpus, Box::new(body))
 }
 
 fn spawn_task(
     name: &'static str,
-    thread: Option<Thread>,
     cpus: CpuSet,
     stack_pages: usize,
     body: impl FnOnce() + Send + 'static,
 ) -> Result<Arc<Task>, MapError> {
-    let body = move || {
-        body();
-        exit as Next
-    };
-    let purpose = match thread {
-        Some(_) => Purpose::Contents,
-        None => Purpose::Kernel,
-    };
-    let stack = KernelStack::new(stack_pages, purpose)?;
-    let task = new_task(name, stack, thread, cpus, body);
+    let stack = KernelStack::new(stack_pages, Purpose::Kernel)?;
+    let task = new_kernel_task(name, stack, cpus, body);
     report::remember(&task);
     wake(&task);
     Ok(task)
 }
 
+fn new_kernel_task(
+    name: &'static str,
+    stack: KernelStack,
+    cpus: CpuSet,
+    body: impl FnOnce() + Send + 'static,
+) -> Arc<Task> {
+    let body = Box::new(move || {
+        body();
+        exit as Next
+    });
+    new_threadless_task(name, stack, cpus, body)
+}
+
+/// Not part of its callers, whose stack would have the room for a [`Thread`]
+/// for as long as they run.
+#[inline(never)]
+fn new_threadless_task(
+    name: &'static str,
+    stack: KernelStack,
+    cpus: CpuSet,
+    body: Body,
+) -> Arc<Task> {
+    new_task(name, stack, None, cpus, body)
+}
+
+/// Builds a task on the stack and moves it to where it stays. The room for it,
+/// several KiB, is taken for as long as this runs: it is not part of its
+/// callers, which go on to wake the task and to call each other.
+#[inline(never)]
 fn new_task(
     name: &'static str,
     stack: KernelStack,
     thread: Option<Thread>,
     cpus: CpuSet,
-    body: impl FnOnce() -> Next + Send + 'static,
+    body: Body,
 ) -> Arc<Task> {
-    let body: Box<Box<dyn FnOnce() -> Next + Send>> = Box::new(Box::new(body));
     let task = Arc::new(Task::new(
         name,
         percpu::this().id,
         stack,
         kernel_thread_entry,
-        Box::into_raw(body) as usize,
+        Box::into_raw(Box::new(body)) as usize,
         thread,
     ));
     let granted = match task.user() {
@@ -390,7 +412,7 @@ fn new_task(
 extern "C" fn kernel_thread_entry(body: usize) -> ! {
     finish_switch();
     CurrentArch::cpu().enable_interrupts();
-    let body = unsafe { Box::from_raw(body as *mut Box<dyn FnOnce() -> Next + Send>) };
+    let body = unsafe { Box::from_raw(body as *mut Body) };
     let next = body();
     next()
 }
