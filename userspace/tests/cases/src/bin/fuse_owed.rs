@@ -14,6 +14,7 @@ use std::time::Duration;
 use cases::groups::{adjust, spawn_in, touch, Group};
 use cases::memory::{check, Region, ENOMEM, PAGE};
 use cases::namespaces::{inside, must};
+use cases::raw::{call, Sys};
 use cases::served::{honest, Hook, Server, Setup, S_IFREG};
 use cases::supervise::{end_with_parent, shared, until};
 use cases::sys;
@@ -49,6 +50,16 @@ fn wait_for(stage: &AtomicU64, value: u64) {
     });
 }
 
+/// Has all of the program in memory, with room on its stack and in its heap.
+/// It then takes no page of its own to tell that its group is full, which it
+/// has to before the group gets more: a fault would wait for that.
+fn stay_in_memory(stage: &AtomicU64) {
+    const MCL_CURRENT: u64 = 1;
+    std::hint::black_box([1u8; 64 << 10]);
+    wait_for(stage, 0);
+    must(call(Sys::mlockall, [MCL_CURRENT]), "mlockall");
+}
+
 /// Writes until there is no memory, and again once there is.
 fn write(stage: &AtomicU64, result: &AtomicU64) -> i32 {
     end_with_parent();
@@ -58,6 +69,7 @@ fn write(stage: &AtomicU64, result: &AtomicU64) -> i32 {
     options.read(true).write(true).custom_flags(O_SYNC);
     let file = must(options.open(format!("{HERE}/file")), "open");
     let block = vec![2u8; PAGES * PAGE];
+    stay_in_memory(stage);
     reach(stage, READY);
     wait_for(stage, TIGHT);
 
