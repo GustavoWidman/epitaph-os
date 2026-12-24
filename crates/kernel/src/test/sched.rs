@@ -35,13 +35,13 @@ const SHORT_LIVED: usize = 200;
 const LEAK_SLACK_PAGES: u64 = 64;
 
 /// Collects the results of threads and wakes the thread joining them.
-pub(super) struct Join {
+pub(crate) struct Join {
     results: IrqSpinLock<Vec<TestResult>>,
     finished: WaitQueue,
 }
 
 impl Join {
-    pub(super) fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             results: IrqSpinLock::new(Vec::new()),
             finished: WaitQueue::new(),
@@ -56,7 +56,7 @@ impl Join {
     }
 
     /// Starts a thread that runs only on `cpus`.
-    pub(super) fn spawn_on(
+    pub(crate) fn spawn_on(
         self: &Arc<Self>,
         cpus: CpuSet,
         body: impl FnOnce() -> TestResult + Send + 'static,
@@ -74,7 +74,7 @@ impl Join {
         self.finished.wake_all();
     }
 
-    pub(super) fn wait(&self, threads: usize) -> TestResult {
+    pub(crate) fn wait(&self, threads: usize) -> TestResult {
         self.finished.wait_until(|| {
             let results = self.results.lock();
             (results.len() == threads).then(|| results.iter().copied().collect::<TestResult>())

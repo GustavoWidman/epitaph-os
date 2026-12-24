@@ -5,7 +5,7 @@
 use alloc::sync::Arc;
 use core::{
     net::Ipv4Addr,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -19,23 +19,29 @@ use net::{
 };
 use spin::Once;
 
-use super::{Device, Frame, Net, Pair, ALL_MULTICAST, F_CTRL_RX, PROMISCUOUS};
+use super::{rx::Left, Device, Frame, Net, Pair, ALL_MULTICAST, F_CTRL_RX, PROMISCUOUS};
 use crate::{
     device::poll,
+    percpu::CpuSet,
     sched,
     sync::IrqSpinLock,
-    test::{Test, TestResult},
+    test::{check, sched::Join, Test, TestResult},
     time,
 };
 
 pub(crate) const TESTS: &[Test] = &[
     ("no_memory_to_receive", no_memory_to_receive),
     ("silent_device", silent_device),
+    ("flood_beside_a_program", flood_beside_a_program),
 ];
 
 pub(super) static CARD: Once<Arc<Net>> = Once::new();
 /// Has every request for a receive buffer fail.
 pub(super) static NO_MEMORY: AtomicBool = AtomicBool::new(false);
+/// Has every poll of the thread leave more frames.
+static FLOOD: AtomicBool = AtomicBool::new(false);
+/// How often the thread polled during a flood.
+static POLLS: AtomicU64 = AtomicU64::new(0);
 
 /// The device answers no control command.
 pub(super) static SILENT: AtomicBool = AtomicBool::new(false);
@@ -51,6 +57,18 @@ const ANSWER: Duration = Duration::from_secs(2);
 /// run.
 const SHORTAGE: Duration = Duration::from_millis(500);
 const MOST_RUN: Duration = Duration::from_millis(100);
+
+/// What a poll of the thread left, which is never nothing during a flood.
+pub(super) fn flood(left: Left) -> Left {
+    if !FLOOD.load(Ordering::Relaxed) {
+        return left;
+    }
+    POLLS.fetch_add(1, Ordering::Relaxed);
+    match left {
+        Left::Nothing => Left::Frames,
+        left => left,
+    }
+}
 
 /// Asks the gateway for its address and returns whether a frame came.
 fn is_answered(net: &Net) -> bool {
@@ -139,4 +157,34 @@ fn silent_device() -> TestResult {
         true => Ok(()),
         false => Err("the device was not told what to receive"),
     }
+}
+
+/// While frames never end, the thread that takes them shares its CPU with a
+/// thread that never rests, and neither has it for itself.
+fn flood_beside_a_program() -> TestResult {
+    const BUSY: Duration = Duration::from_millis(200);
+    let net = CARD.get().ok_or("no virtio network card")?;
+    let pair = net.pairs().first().ok_or("no queues")?;
+    let receiver = pair.poller.get().ok_or("no receive thread")?;
+    let before = (receiver.time().ran, POLLS.load(Ordering::Relaxed));
+    FLOOD.store(true, Ordering::Relaxed);
+    pair.polling.store(true, Ordering::Release);
+    sched::wake(receiver);
+    let (join, end) = (Join::new(), time::now() + BUSY);
+    let computes = join.spawn_on(CpuSet(1 << pair.cpu), move || {
+        while time::now() < end {
+            sched::reschedule_if_needed();
+        }
+        Ok(())
+    });
+    let result = computes.and_then(|task| join.wait(1).map(|()| task.time().ran));
+    let received = receiver.time().ran - before.0;
+    let polls = POLLS.load(Ordering::Relaxed) - before.1;
+    FLOOD.store(false, Ordering::Relaxed);
+    let computed = result?;
+    check(polls > 0, "the thread never polled")?;
+    check(
+        received >= computed / 4 && computed >= received / 4,
+        "the receive thread and a busy one do not share their CPU",
+    )
 }
