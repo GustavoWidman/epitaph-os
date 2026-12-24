@@ -689,8 +689,11 @@ impl Session {
                 " rw panic=5 epitaph.trial=270 init=/usr/lib/epitaph/sh -- \
                  /usr/lib/epitaph/boot /nix/var/nix/profiles/system",
             );
-        } else if boot.kind.root_fs() == RootFs::Cairn {
-            options.push_str(" rw rootfstype=cairn init=/init");
+        } else if boot.kind.starts_on_root(kernel) {
+            if boot.kind.root_fs() == RootFs::Cairn {
+                options.push_str(" rootfstype=cairn");
+            }
+            options.push_str(" rw init=/init");
         } else if boot.kind.direct_root(kernel) {
             options.push_str(
                 " rw init=/usr/lib/epitaph/init -- --epitaph-activation \

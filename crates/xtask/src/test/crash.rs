@@ -19,6 +19,7 @@ use super::catalog::{Boot, Crash, Kernel, Workload};
 use super::report::Raw;
 use crate::commands::{drive_args, scaled, Drive, QemuOutput};
 use crate::disk::{self, RootFs};
+use crate::net::Card;
 
 const BOOT_TIMEOUT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(20);
@@ -29,6 +30,8 @@ const KILL_AFTER: Duration = Duration::from_millis(300);
 const KILL_SPAN_MS: u64 = 3500;
 /// The journal of the `journal` workload's disk: 1024 blocks.
 const JOURNAL_MIB: u32 = 4;
+/// What a thread that starts Epitaph has to leave of its stack of 32 KiB.
+const SPARE_STACK: usize = 8 << 10;
 
 /// What the writer says it made durable, by path: `hash size`.
 type Files = BTreeMap<String, String>;
@@ -133,6 +136,15 @@ fn crash_and_check(
     Ok(())
 }
 
+/// The machine's network card, which nothing uses: its driver starts before the
+/// root is mounted, as on a server.
+fn card() -> Card {
+    Card {
+        isolated: true,
+        ..Card::default()
+    }
+}
+
 /// Boots `kernel` on `image`, which runs the writer, and kills QEMU
 /// `delay` after the writer is ready. Returns what it synced.
 fn write_until_killed(
@@ -144,7 +156,7 @@ fn write_until_killed(
     output: &mut String,
 ) -> Result<Files, String> {
     let disks = drive_args(boot.target, boot.disk, &[data_drive(image)])?;
-    let mut session = Session::spawn(kernel, boot, disks, None, MEMORY, work_dir)?;
+    let mut session = Session::spawn(kernel, boot, disks, Some(&card()), MEMORY, work_dir)?;
     let mut console = Console::default();
     let start = Instant::now();
     let mut kill_at = None;
@@ -209,7 +221,31 @@ fn check(
     if console.has(" abort reason=") {
         return Err("the checker's boot did not end as it should".to_string());
     }
+    if kernel == Kernel::Epitaph {
+        spares_its_stack(&console)?;
+    }
     Ok(console.records("crash: file "))
+}
+
+/// Fails unless each thread that started Epitaph, one of which mounts the
+/// root, left enough of its stack.
+fn spares_its_stack(console: &Console) -> Result<(), String> {
+    let left = console
+        .lines()
+        .iter()
+        .filter_map(|line| stack_left(line))
+        .min();
+    match left {
+        Some(left) if left >= SPARE_STACK => Ok(()),
+        Some(left) => Err(format!("a thread left {left} bytes of its stack")),
+        None => Err("the kernel did not say what is left of a stack".to_string()),
+    }
+}
+
+/// What `line` says that a thread with a large stack left of it.
+fn stack_left(line: &str) -> Option<usize> {
+    let (_, left) = line.split_once("Epitaph large stack bytes left=")?;
+    left.trim().parse().ok()
 }
 
 /// Boots `kernel` with `drives` until it powers off, which it has to within
@@ -224,7 +260,7 @@ pub(super) fn run_to_end(
     output: &mut String,
 ) -> Result<Console, String> {
     let disks = drive_args(boot.target, boot.disk, drives)?;
-    let mut session = Session::spawn(kernel, boot, disks, None, memory, work_dir)?;
+    let mut session = Session::spawn(kernel, boot, disks, Some(&card()), memory, work_dir)?;
     let mut console = Console::default();
     let start = Instant::now();
     let stopped = loop {

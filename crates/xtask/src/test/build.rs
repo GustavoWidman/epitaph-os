@@ -72,7 +72,7 @@ enum Initramfs {
 }
 
 fn parts(kernel: Kernel, kind: BootKind) -> (KernelBuild, Initramfs) {
-    if kind.direct_root(kernel) || kind.root_fs() == RootFs::Cairn {
+    if kind.direct_root(kernel) || kind.starts_on_root(kernel) {
         return (KernelBuild::Default, Initramfs::Direct);
     }
     match kind {
