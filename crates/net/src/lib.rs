@@ -31,6 +31,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod bridge;
+pub mod budget;
 pub mod bytes;
 pub mod charge;
 pub mod checksum;
