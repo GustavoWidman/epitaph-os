@@ -2593,10 +2593,10 @@ name = "wireguard"
 version = "0.0.0"
 dependencies = [
  "chacha20poly1305",
+ "lock",
  "net",
  "poly1305",
  "random",
- "spin",
  "subtle",
  "x25519-dalek",
 ]
