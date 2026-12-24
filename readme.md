@@ -188,18 +188,18 @@ kernel lends to the program, and a proxy sends it on from there without copying 
 that the program is one of these, and everything else in it is an ordinary linux program.
 
 [upstreamer](https://github.com/GustavoWidman/upstreamer) is my reverse proxy. its linux package, as
-released, runs on both kernels here, and the version with epitaph's calls is the same code with another
-way to wait, read and write. requests per second:
+released, runs on both kernels here. the build for epitaph makes these calls, and is the same code with
+another way to wait, read and write. requests per second:
 
 | | linux | epitaph |
 | --- | --- | --- |
 | **answers of 1 KiB** | | |
-| upstreamer with epitaph's calls | | 698,000 |
+| upstreamer 0.12.0 for epitaph | | 698,000 |
 | upstreamer 0.11.0 | 282,000 | 479,000 |
 | nginx 1.30.9 | 220,000 | 356,000 |
 | haproxy 3.5.0 | 203,000 | 319,000 |
 | **answers of 1 MiB** | | |
-| upstreamer with epitaph's calls | | at least 34,100 |
+| upstreamer 0.12.0 for epitaph | | at least 34,100 |
 | upstreamer 0.11.0 | 8,230 | 18,500 |
 | haproxy 3.5.0 | 5,940 | 10,300 |
 | nginx 1.30.9 | 3,000 | 7,100 |
@@ -207,8 +207,8 @@ way to wait, read and write. requests per second:
 both kernels are guests with four cpus on an apple m6. the proxy has one worker on one of the cpus, the
 origin has another, and 64 clients on the other two ask over http/1.1 and keep their connections. these
 are medians of five rounds, in turn, and in no row do the rounds of the two kernels overlap. at 1 MiB the
-origin ran out of cpu while the version with epitaph's calls still had 64% of its own to spare, so it can
-do at least that much.
+origin ran out of cpu while the build for epitaph still had 64% of its own to spare, so it can do at
+least that much.
 
 a version of upstreamer that uses io_uring answers 447,000 requests of 1 KiB per second on epitaph and
 260,000 on linux. with `IORING_SETUP_DEFER_TASKRUN` it's 426,000 and 252,000. all of this stays inside one
@@ -219,9 +219,12 @@ machine, so it says nothing about a network card.
 EPITAPH_TIMEOUT_SCALE=5 nix develop -c cargo xtask bench apps::bench_proxy --kernel both --rounds 5
 ```
 
-[docs/testing.md](docs/testing.md#reverse-proxies) says how to add an upstreamer to it. the versions with
-epitaph's calls and with io_uring aren't in a release of upstreamer, so for those two you have to take my
-word for it.
+`nix build github:GustavoWidman/upstreamer/v0.12.0#epitaph` makes the build for epitaph on linux. on a mac
+with a linux builder, the part after the `#` is `packages.aarch64-linux.epitaph`.
+[docs/testing.md](docs/testing.md#reverse-proxies) says how to add an upstreamer to the bench. the 0.12.0
+in the table is the released code compiled for the instructions of an apple m1. the package is for any arm
+cpu, so it may not give the same numbers. the version with io_uring isn't in a release, so for that one
+you have to take my word for it.
 
 ## programs of the other architecture
 
