@@ -20,10 +20,6 @@ pub(super) fn check() {
     super::program::vector::fused_faults();
     super::mxcsr::half_precision();
     super::program::string_faults();
-    super::program::loops::flags_behind_a_loop();
-    super::program::loops::move_faults();
-    super::program::loops::moves_onto_themselves();
-    super::program::loops::comparison_behind_a_branch();
     register_shuffles(&mut Random(SEED ^ 0xa16));
     wide_runs(&mut Random(SEED ^ 0x2f0));
     super::program::stack_runs();

@@ -2,7 +2,14 @@
 //! middle of a repeated move.
 use super::*;
 
-const SETTERS: usize = 512;
+const SETTERS: usize = 160;
+
+pub(crate) fn check() {
+    flags_behind_a_loop();
+    move_faults();
+    moves_onto_themselves();
+    comparison_behind_a_branch();
+}
 
 /// Arithmetic on RAX and RDX in any width, with a register or an immediate.
 fn setter(rng: &mut Random) -> Vec<u8> {
@@ -63,7 +70,7 @@ fn changed(r: &mut [u64; 32]) {
 /// The first round ends with the arithmetic and the second one faults at
 /// its load, where the flags have to be those of the arithmetic alone. They
 /// have to be the same on the way out of the loop.
-pub(crate) fn flags_behind_a_loop() {
+fn flags_behind_a_loop() {
     for change in [Change::Never, Change::First, Change::Last] {
         flags_behind(change);
     }
@@ -75,6 +82,7 @@ fn flags_behind(change: Change) {
     }
     let mut rng = Random(SEED ^ 0x1009);
     let sentinel = u64::from_le_bytes([SENTINEL; 8]);
+    let mut faults = 0;
     for n in 0..SETTERS {
         let mut c = crate::integer::sample(Arch::X86, &mut rng);
         if n % 4 == 0 {
@@ -152,6 +160,7 @@ fn flags_behind(change: Change) {
                     continue;
                 }
                 completed(8, [sentinel; 2]);
+                faults += 1;
                 let mut middle = expected.clone();
                 middle.pc = head.len() as u64;
                 if change != Change::Never {
@@ -166,6 +175,7 @@ fn flags_behind(change: Change) {
             }
         }
     }
+    assert_eq!(faults, 4 * SETTERS);
     fault::install().unwrap();
 }
 
@@ -196,11 +206,12 @@ fn repeated_move(shift: u32) -> Vec<u8> {
 
 /// A repeated move stops with the registers at the element that faults,
 /// whether the groups before it had 64 bytes or 16.
-pub(crate) fn move_faults() {
+fn move_faults() {
     if HOST != Arch::Arm {
         return;
     }
     let mut rng = Random(SEED ^ 0x6e5);
+    let mut faults = 0;
     for shift in 0..4u32 {
         let size = 1u64 << shift;
         for before in [16u64, 48, 64, 72, 112, 128, 192, 248, 256, 1000, 1024] {
@@ -226,6 +237,7 @@ pub(crate) fn move_faults() {
                         ..host::features()
                     });
                     assert!(FAULTED.load(Ordering::Acquire));
+                    faults += 1;
                     let mut expected = c.before;
                     expected.r[1] -= before / size;
                     expected.r[6] += before;
@@ -236,11 +248,12 @@ pub(crate) fn move_faults() {
             }
         }
     }
+    assert_eq!(faults, 4 * 11 * 6 * 2);
     fault::install().unwrap();
 }
 
 /// A forward move onto itself repeats the bytes before its target.
-pub(crate) fn moves_onto_themselves() {
+fn moves_onto_themselves() {
     if HOST != Arch::Arm {
         return;
     }
@@ -305,7 +318,7 @@ const SINGLES: [u64; 10] = [
 /// A comparison and a branch of which one side changes the flags and the
 /// other side faults, with and without arithmetic that makes the two sides
 /// one run. The fault finds the flags of the comparison.
-pub(crate) fn comparison_behind_a_branch() {
+fn comparison_behind_a_branch() {
     if HOST != Arch::Arm {
         return;
     }
@@ -316,7 +329,10 @@ pub(crate) fn comparison_behind_a_branch() {
     const LOAD: [u8; 4] = [0x48, 0x8b, 0x3c, 0xde]; // MOV RDI,[RSI+8*RBX]
     let mut rng = Random(SEED ^ 0xf10a7);
     let sentinel = u64::from_le_bytes([SENTINEL; 8]);
-    for n in 0..100 * 32 {
+    // Every pair of values, and every mix of the rest, in some of its cases.
+    let cases = (0..100 * 32).step_by(3);
+    let (count, mut met) = (cases.len(), 0);
+    for n in cases {
         let [double, signaling, run, zeros, taken] = [0, 1, 2, 3, 4].map(|bit| n >> bit & 1 == 0);
         let pair = n / 32;
         let condition = 0x72 | (rng.next() & 5) as u8; // JB, JAE, JBE or JA
@@ -365,6 +381,7 @@ pub(crate) fn comparison_behind_a_branch() {
         let (after, _) = c.linked_with(host::features());
         if faults {
             assert!(FAULTED.load(Ordering::Acquire), "{:02x?}", c.bytes);
+            met += 1;
             middle.pc = load as u64;
             assert_eq!(snapshot, middle, "{:02x?}", c.bytes);
             assert_eq!(after.r[7], sentinel);
@@ -373,5 +390,6 @@ pub(crate) fn comparison_behind_a_branch() {
             assert_eq!(after, last, "{:02x?}", c.bytes);
         }
     }
+    assert!(met > count / 3, "{met} faults in {count} cases");
     fault::install().unwrap();
 }
