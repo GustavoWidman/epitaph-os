@@ -32,7 +32,7 @@ mod task;
 pub mod timer;
 mod wait;
 
-use alloc::{boxed::Box, collections::BTreeMap, sync::Arc};
+use alloc::{boxed::Box, sync::Arc};
 use core::{
     hint::spin_loop,
     ptr,
@@ -56,7 +56,7 @@ pub use wait::WaitQueue;
 
 use ::{
     cgroup::cpu::RunQueue,
-    sched::{Policy, Rank, Stolen},
+    sched::{sleepers::Sleepers, Policy, Rank, Stolen},
 };
 
 use crate::{
@@ -99,7 +99,7 @@ pub(crate) struct CpuSched {
     queue: RunQueue<Group, Task>,
     realtime: policy::Realtime,
     /// By when each has to be up, with the time from which it may be.
-    sleepers: BTreeMap<(Instant, TaskId), (Instant, Arc<Task>)>,
+    sleepers: Sleepers<Task>,
     timers: timer::Timers,
     /// When this CPU switched to the current task from another.
     began: Instant,
@@ -144,7 +144,8 @@ impl CpuSched {
             id,
             queue: RunQueue::new(id as u32),
             realtime: policy::Realtime::new(),
-            sleepers: BTreeMap::new(),
+            // SAFETY: a CPU has one scheduler, and no other has its number.
+            sleepers: unsafe { Sleepers::new(id) },
             timers: timer::Timers::new(),
             began: Instant::from_nanos(0),
             slice_end: None,
@@ -190,11 +191,11 @@ impl CpuSched {
     /// When the timer interrupt has something to do next.
     fn next_deadline(&self) -> Instant {
         let slice = self.slice_end.filter(|_| self.waits());
-        let sleeper = self.sleepers.first_key_value();
+        let sleeper = self.sleepers.first();
         // Each switch asks, so without a branch for each.
         [
             slice,
-            sleeper.map(|(&(deadline, _), _)| deadline),
+            sleeper.map(|due| due.by),
             self.timers.next(),
             self.tick,
             self.runs_out,
@@ -673,28 +674,40 @@ fn cancel_block(task: &Task) {
     }
 }
 
-/// A task's place in one CPU's sleepers, taken back from that CPU however
-/// the task moved since.
-struct Sleeper {
-    cpu: usize,
-    key: (Instant, TaskId),
+/// When a sleeper wakes. Of those that have to by the same time the oldest
+/// task is first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Due {
+    /// It has to be up by then.
+    by: Instant,
+    task: TaskId,
+    /// It may be up from then on.
+    from: Instant,
 }
 
-impl Sleeper {
-    /// Has `task` woken at `deadline`, or up to `slack` later along with
-    /// something else that is due then.
-    fn add(task: &Arc<Task>, deadline: Instant, slack: Duration) -> Sleeper {
-        let cpu = percpu::this();
-        let key = (deadline + slack, task.id());
-        let mut sched = cpu.sched.lock();
-        sched.sleepers.insert(key, (deadline, task.clone()));
-        let_go(sched);
-        Sleeper { cpu: cpu.id, key }
-    }
+/// Has `task`, the caller, woken at `deadline`, or up to `slack` later along
+/// with something else that is due then. Takes no memory.
+fn fall_asleep(task: &Arc<Task>, deadline: Instant, slack: Duration) {
+    // What it looks at before it sleeps may have it sleep as well. It looks
+    // again after that, so that the other sleep is over.
+    get_up(task);
+    let due = Due {
+        by: deadline + slack,
+        task: task.id(),
+        from: deadline,
+    };
+    let mut sched = percpu::this().sched.lock();
+    sched.sleepers.push(task.clone(), due);
+    let_go(sched);
+}
 
-    fn remove(self) {
-        let cpu = percpu::get(self.cpu).expect("a sleeper's CPU is up");
-        cpu.sched.lock().sleepers.remove(&self.key);
+/// Takes `task`, the caller, out of the sleepers of the CPU where it fell
+/// asleep, unless that has woken it.
+fn get_up(task: &Task) {
+    if let Some(cpu) = task.sleeps.heap() {
+        let cpu = percpu::get(cpu).expect("a sleeper's CPU is up");
+        let left = cpu.sched.lock().sleepers.remove(task);
+        drop(left);
     }
 }
 
@@ -703,9 +716,9 @@ pub fn sleep_until(deadline: Instant) {
     let task = current();
     while time::now() < deadline {
         prepare_to_block(&task);
-        let sleeper = Sleeper::add(&task, deadline, Duration::ZERO);
+        fall_asleep(&task, deadline, Duration::ZERO);
         schedule();
-        sleeper.remove();
+        get_up(&task);
     }
 }
 
@@ -750,18 +763,16 @@ fn sleep_as(
         prepare_to_block(task);
         #[cfg(feature = "ktest")]
         pause::come_to(pause::Point::Marked);
-        let sleeper = deadline.map(|deadline| Sleeper::add(&current(), deadline, slack));
+        if let Some(deadline) = deadline {
+            fall_asleep(&current(), deadline, slack);
+        }
         if woken() {
             cancel_block(task);
-            if let Some(sleeper) = sleeper {
-                sleeper.remove();
-            }
+            get_up(task);
             return true;
         }
         schedule();
-        if let Some(sleeper) = sleeper {
-            sleeper.remove();
-        }
+        get_up(task);
     }
 }
 
@@ -823,10 +834,7 @@ pub(crate) fn on_timer_interrupt(user: bool) {
     loop {
         let due = {
             let mut sched = cpu.sched.lock();
-            match sched.sleepers.first_entry() {
-                Some(entry) if entry.get().0 <= now => Some(entry.remove().1),
-                _ => None,
-            }
+            sched.sleepers.pop_if(|due| due.from <= now)
         };
         match due {
             Some(task) => wake(&task),

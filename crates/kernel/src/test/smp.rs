@@ -71,6 +71,7 @@ pub(super) const TESTS: &[Test] = &[
     ("sleepy_mutex", sleepy_mutex),
     ("sleepy_mutex_in_order", sleepy_mutex_in_order),
     ("sleepy_mutex_without_memory", sleepy_mutex_without_memory),
+    ("sleep_without_memory", sleep_without_memory),
     ("pressure_without_memory", pressure_without_memory),
     ("tlb_shootdown", tlb_shootdown),
     ("barrier_waits", barrier_waits),
@@ -461,6 +462,42 @@ fn sleepy_mutex_without_memory() -> TestResult {
     join.wait(MANY_WAITERS + 1)?;
     let total = *lock.lock();
     check(total == MANY_WAITERS, "a waiter did not get the lock")
+}
+
+/// Sleeping until a time takes no memory: many threads that begin to when there
+/// is none all wake.
+fn sleep_without_memory() -> TestResult {
+    let here = only(percpu::this().id);
+    let [begun, woken] = [(); 2].map(|()| Arc::new(AtomicUsize::new(0)));
+    let until = |count: &AtomicUsize, least| {
+        while count.load(Ordering::Acquire) < least {
+            sched::yield_now();
+        }
+    };
+    let join = Join::new();
+    for number in 0..MANY_WAITERS {
+        let (begun, woken) = (begun.clone(), woken.clone());
+        join.spawn_on(here, move || {
+            until(&begun, 1);
+            let nap = Duration::from_millis(20 + number as u64 % 7);
+            let end = time::now() + nap;
+            sched::sleep(nap);
+            let slept = time::now() >= end;
+            woken.fetch_add(1, Ordering::AcqRel);
+            // With memory again it can end.
+            until(&begun, 2);
+            check(slept, "a thread woke too early")
+        })?;
+    }
+    join.spawn_on(here, move || {
+        let result = without_memory(|| {
+            begun.store(1, Ordering::Release);
+            until(&woken, MANY_WAITERS);
+        });
+        begun.store(2, Ordering::Release);
+        result
+    })?;
+    join.wait(MANY_WAITERS + 1)
 }
 
 /// The sampler of pressure looks at every group and tells of a stall while
