@@ -15,43 +15,7 @@ use cases::namespaces::must;
 use cases::networks::{eventually, Machine, IFLA_LINK};
 use cases::nftables::*;
 
-const ARP: u8 = 3;
-const BRIDGE: u8 = 7;
 const ARP_OUTPUT: u32 = 1;
-/// The most jumps there may be on the way of a packet.
-const JUMPS: usize = 15;
-
-/// Rules of `family` that lead from each of `hooks` through [`JUMPS`] chains
-/// to one with a counter, that goes by the state of a connection and by a
-/// match of iptables where `family` has those.
-fn deep(family: u8, hooks: &[u32]) -> Batch {
-    let each = [1u32, 0, 0, 0, 0, 0].map(u32::to_ne_bytes).concat();
-    let mut batch = Batch::of_family(family).table().counter("last");
-    for number in (1..=JUMPS).rev() {
-        let name = format!("chain{number}");
-        batch = batch.chain(&name);
-        if number < JUMPS {
-            let next = format!("chain{}", number + 1);
-            batch = batch.rule(&name, &[verdict(JUMP, &next)]);
-            continue;
-        }
-        if family == INET {
-            batch = batch.rule(&name, &[in_state(!0), count("last")]);
-        }
-        if family != ARP {
-            let each = extension("match", "statistic", 0, &each);
-            batch = batch.rule(&name, &[each]);
-        }
-        batch = batch.rule(&name, &[count("last")]);
-    }
-    for hook in hooks {
-        let name = format!("base{hook}");
-        batch = batch
-            .base(&name, ("filter", *hook, 0), ACCEPT)
-            .rule(&name, &[verdict(JUMP, "chain1")]);
-    }
-    batch
-}
 
 /// Sends a datagram from a thread of its own, whose stack in the kernel the
 /// log tells of once it is gone.
@@ -85,14 +49,14 @@ fn main() {
         }
     }
 
-    deep(INET, &[OUTPUT, POSTROUTING]).load(&machine);
+    deep_rules(INET, &[OUTPUT, POSTROUTING]).load(&machine);
     Batch::named(INET, "nat")
         .table()
         .base("nat", ("nat", POSTROUTING, SOURCE), ACCEPT)
         .rule("nat", &[masquerade()])
         .load(&machine);
-    deep(ARP, &[ARP_OUTPUT]).load(&machine);
-    deep(BRIDGE, &[OUTPUT, POSTROUTING]).load(&machine);
+    deep_rules(ARP, &[ARP_OUTPUT]).load(&machine);
+    deep_rules(BRIDGE, &[OUTPUT, POSTROUTING]).load(&machine);
 
     let mut log = KernelLog::from_now();
     for (from, to) in [

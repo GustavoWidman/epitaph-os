@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use super::boot::{copy_disk, data_drive, Report, Session};
 use super::catalog::{Boot, Crash, Kernel, Workload};
 use super::report::Raw;
+use super::stacks;
 use crate::commands::{drive_args, scaled, Drive, QemuOutput};
 use crate::disk::{self, RootFs};
 use crate::net::Card;
@@ -230,22 +231,11 @@ fn check(
 /// Fails unless each thread that started Epitaph, one of which mounts the
 /// root, left enough of its stack.
 fn spares_its_stack(console: &Console) -> Result<(), String> {
-    let left = console
-        .lines()
-        .iter()
-        .filter_map(|line| stack_left(line))
-        .min();
-    match left {
+    match stacks::least_left(console.lines().iter().map(|line| &**line), "large") {
         Some(left) if left >= SPARE_STACK => Ok(()),
         Some(left) => Err(format!("a thread left {left} bytes of its stack")),
         None => Err("the kernel did not say what is left of a stack".to_string()),
     }
-}
-
-/// What `line` says that a thread with a large stack left of it.
-fn stack_left(line: &str) -> Option<usize> {
-    let (_, left) = line.split_once("Epitaph large stack bytes left=")?;
-    left.trim().parse().ok()
 }
 
 /// Boots `kernel` with `drives` until it powers off, which it has to within

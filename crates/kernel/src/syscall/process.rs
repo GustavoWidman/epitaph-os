@@ -17,7 +17,7 @@ use crate::{
     device,
     exec::Strings,
     kexec,
-    mm::{user::MMAP_MIN, VirtAddr, PAGE_SIZE, USER_END},
+    mm::{self, user::MMAP_MIN, VirtAddr, PAGE_SIZE, USER_END},
     power,
     process::{
         self, alarm::Setting, coredump::Dumpable, cputime::CpuTimer, current, persona, signal,
@@ -570,6 +570,7 @@ pub fn reboot(magic1: u32, magic2: u32, cmd: u32) -> Result {
             Ok(0)
         }
         REBOOT_CMD_POWER_OFF | REBOOT_CMD_HALT => {
+            mm::stack::tell_of_interrupts();
             // What does not stop must not keep the machine on.
             let _ = device::shut_down(Shutdown::PowerOff);
             power::power_off()

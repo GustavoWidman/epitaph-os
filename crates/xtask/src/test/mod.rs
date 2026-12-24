@@ -22,6 +22,7 @@ mod replay;
 mod report;
 mod shard;
 mod soak;
+mod stacks;
 mod touched;
 mod usb;
 mod vt;

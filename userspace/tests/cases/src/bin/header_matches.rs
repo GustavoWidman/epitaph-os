@@ -15,7 +15,6 @@ use cases::raw::{EINVAL, ENOENT};
 
 const EPROTONOSUPPORT: i32 = 93;
 
-const ARP: u8 = 3;
 const IPV4: u8 = 2;
 const IPV6: u8 = 10;
 const ICMP: u8 = 1;

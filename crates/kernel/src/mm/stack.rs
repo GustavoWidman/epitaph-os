@@ -17,6 +17,7 @@ use super::{
 };
 use crate::{
     cgroup::memory::{Charge, Kind},
+    log, percpu,
     sync::IrqSpinLock,
 };
 
@@ -112,14 +113,25 @@ impl Drop for KernelStack {
     }
 }
 
-/// What a thread leaves of its stack, which the kernel looks at once the
-/// thread is gone, as Linux does with `DEBUG_STACK_USAGE`: that of the few
-/// threads with a large stack, and that of a task with debug assertions alone,
-/// as there are many.
+/// Says what the stack of each CPU for interrupts has left so far, if the
+/// kernel has debug assertions.
+pub fn tell_of_interrupts() {
+    if cfg!(debug_assertions) {
+        for cpu in percpu::all() {
+            let left = room::left(&cpu.interrupt_stack);
+            log!(Info, "Epitaph interrupt stack bytes left={left}");
+        }
+    }
+}
+
+/// What is left of a stack. The kernel looks at that of a thread once the
+/// thread is gone, as Linux does with `DEBUG_STACK_USAGE`: at that of the few
+/// threads with a large stack, and at that of a task with debug assertions
+/// alone, as there are many.
 mod room {
     use core::slice;
 
-    use super::{KernelStack, LARGE_STACK_PAGES, PAGE_SIZE, TASK_STACK_PAGES};
+    use super::{KernelStack, LARGE_STACK_PAGES, PAGE_SIZE};
     use crate::log;
 
     /// What a stack holds where its thread never was.
@@ -131,8 +143,7 @@ mod room {
     const SPARE: usize = PAGE_SIZE;
 
     fn looks_at(stack: &KernelStack) -> bool {
-        let of_task = stack.pages == TASK_STACK_PAGES;
-        stack.pages == LARGE_STACK_PAGES || of_task && cfg!(debug_assertions)
+        stack.pages == LARGE_STACK_PAGES || cfg!(debug_assertions)
     }
 
     pub fn begin(stack: &KernelStack) {
@@ -144,14 +155,22 @@ mod room {
         }
     }
 
+    /// The bytes that nobody has written to, up to the first that somebody
+    /// has.
+    pub fn left(stack: &KernelStack) -> usize {
+        let words = stack.bottom.as_ptr::<u64>();
+        // SAFETY: the stack is mapped, and a word that its user writes
+        // meanwhile is read before or after.
+        let is_untouched = |&at: &usize| unsafe { words.add(at).read_volatile() } == UNTOUCHED;
+        let count = stack.pages * PAGE_SIZE / 8;
+        8 * (0..count).take_while(is_untouched).count()
+    }
+
     pub fn end(stack: &KernelStack) {
         if !looks_at(stack) {
             return;
         }
-        let words = stack.pages * PAGE_SIZE / 8;
-        // SAFETY: the stack is mapped, and its thread is gone.
-        let words = unsafe { slice::from_raw_parts(stack.bottom.as_ptr::<u64>(), words) };
-        let left = 8 * words.iter().take_while(|&&word| word == UNTOUCHED).count();
+        let left = left(stack);
         if stack.pages == LARGE_STACK_PAGES {
             log!(Info, "Epitaph large stack bytes left={left}");
             return;
