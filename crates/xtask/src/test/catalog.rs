@@ -1254,6 +1254,15 @@ impl BootKind {
         }
     }
 
+    /// Whether `kernel` mounts the root itself and starts with its `/init`,
+    /// with no initramfs before.
+    pub(super) fn starts_on_root(self, kernel: Kernel) -> bool {
+        match self {
+            Self::Crash(crash) if crash.workload == Workload::Journal => kernel == Kernel::Epitaph,
+            _ => self.root_fs() == RootFs::Cairn,
+        }
+    }
+
     /// The compiled systems have a known root driver and activation manifest.
     pub(super) fn direct_root(self, kernel: Kernel) -> bool {
         kernel == Kernel::Epitaph
