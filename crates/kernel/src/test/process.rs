@@ -315,11 +315,16 @@ impl Lone {
 
     /// Exits, and is reaped. The scheduler lets go of a dead task with
     /// interrupts masked, so the last places of the thread wait for that.
+    ///
+    /// The task goes before the process. A new process takes the memory that was
+    /// freed last, so a new task finds that of the old one even if both are of
+    /// one size.
     pub(super) fn end(self) {
         self.process.remove_thread(&self.task, self.thread(), false);
         while Arc::strong_count(&self.task) > 1 {
             sched::yield_now();
         }
+        drop(self.task);
         process::release(&self.process);
         drop(self.number);
     }
@@ -763,16 +768,31 @@ const NAP: Duration = Duration::from_millis(1);
 /// starts has none of those that ran before. The TLS base stands for all.
 fn registers_stay() -> TestResult {
     const NAPS: u64 = 5;
+    const TRIES: u64 = 100;
     let cpu = percpu::this().id;
     let start = move |own: u64| {
+        let place = Arc::new(AtomicUsize::new(0));
+        let own_place = place.clone();
         on_cpu(cpu, move || {
             let found = CurrentArch::tls();
             CurrentArch::set_tls(own);
+            own_place.store(Arc::as_ptr(current().task()).addr(), Ordering::Release);
             check(found == 0, "a new thread with registers of an old one")
-        })
+        })?;
+        Ok(place.load(Ordering::Acquire))
     };
-    // Each gets the memory of the last.
-    (1..5).try_for_each(start)?;
+    // Until one gets the memory of the last.
+    let mut last = start(1)?;
+    let mut has_place = false;
+    for own in 2..TRIES {
+        let place = start(own)?;
+        has_place = place == last;
+        if has_place {
+            break;
+        }
+        last = place;
+    }
+    check(has_place, "no thread in the place of the last one")?;
 
     let kept = move || sched::KEPT[cpu].load(Ordering::Relaxed);
     on_cpu(cpu, move || {
@@ -783,7 +803,7 @@ fn registers_stay() -> TestResult {
         has(5, "other registers after a sleep")?;
         check(kept() - before >= NAPS, "registers loaded that were there")?;
 
-        start(6)?;
+        start(6).map(drop)?;
         has(5, "the registers of another thread")?;
 
         let Some(other) = percpu::online().iter().find(|&other| other != cpu) else {
