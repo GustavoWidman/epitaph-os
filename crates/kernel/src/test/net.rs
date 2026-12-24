@@ -12,7 +12,7 @@ use core::{
 use abi::Errno;
 use net::{
     bytes::{Checksum, PIECES},
-    conf::{Whose, V4},
+    conf::{Whose, V4, V6},
     gso, ip,
     netlink::ifla_br,
     route::{protocol, table, Flow, Insert, Kind as RouteKind, Prefix, Route, Selector},
@@ -1048,6 +1048,9 @@ impl Router {
         };
         let net = NetNs::new(&cred::Cred::root()).map_err(|_| "no new namespace")?;
         let forwards = |draft: &mut config::Draft| {
+            // A card with IPv6 sends frames of its own at any time, to see that
+            // nobody else has its address and to find routers.
+            draft.configure_v6(Whose::Default, V6::DisableIpv6, 1)?;
             draft.configure_v4(Whose::Default, V4::Forwarding, 1)?;
             draft.configure_v4(Whose::All, V4::Forwarding, 1)
         };
