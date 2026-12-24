@@ -17,6 +17,7 @@ use ::sched::Held;
 
 use crate::{
     arch::{Context, CurrentArch},
+    block,
     cgroup::memory,
     irq,
     mm::{
@@ -100,6 +101,8 @@ pub struct PerCpu {
     pub(crate) tally: mm::tally::Tally,
     /// The pages that programs asked for on this CPU, less those they gave up.
     pub(crate) asked: mm::promise::Asked,
+    /// What this CPU sent to disks.
+    pub(crate) paged: block::Paged,
     pub(crate) profile: CpuProfile,
     pub(crate) echoes: Echoes,
     /// Serves this CPU's requests for random bytes.
@@ -200,6 +203,7 @@ pub fn create(id: usize, hardware_id: u64) -> &'static PerCpu {
         pages: memory::Pages::new(),
         tally: mm::tally::Tally::new(),
         asked: mm::promise::Asked::new(),
+        paged: block::Paged::default(),
         profile: CpuProfile::new(),
         echoes: Echoes::new(),
         random: IrqSpinLock::new(Generator::new()),

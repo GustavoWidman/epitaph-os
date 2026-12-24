@@ -1,6 +1,6 @@
 //! Request accounting shared by the hardware queues and loop workers.
 
-use alloc::{string::String, sync::Arc};
+use alloc::{boxed::Box, string::String, sync::Arc};
 use core::{
     fmt::Write,
     sync::atomic::{
@@ -10,43 +10,47 @@ use core::{
 };
 
 use super::{BlockDevice, Completion, Op, PAGE_SECTORS};
-use crate::time;
+use crate::{percpu, time};
 
-// Paging counts sectors submitted, including a loop device after detach.
-// Discards, cache flushes and write-zeroes carry no user data.
-static READ: AtomicU64 = AtomicU64::new(0);
-static WRITTEN: AtomicU64 = AtomicU64::new(0);
+/// The sectors that one CPU sent for reads and for writes, including those of
+/// a loop device after detach. Discards, cache flushes and write-zeroes carry
+/// no user data.
+#[derive(Default)]
+pub struct Paged([AtomicU64; 2]);
 
+/// The KiB that all CPUs sent for reads and for writes.
 pub fn paging() -> [u64; 2] {
-    [&READ, &WRITTEN].map(|sectors| sectors.load(Relaxed) / 2)
+    let sent = |way: usize| percpu::all().map(move |cpu| cpu.paged.0[way].load(Relaxed));
+    [0, 1].map(|way| sent(way).sum::<u64>() / 2)
 }
 
 const NS_PER_MS: u64 = 1_000_000;
 
+/// The requests of one kind that a CPU completed.
 #[derive(Default)]
 struct Operations {
     completed: AtomicU64,
-    merged: AtomicU64,
     sectors: AtomicU64,
     nanos: AtomicU64,
+    /// Counted where they are sent.
+    merged: AtomicU64,
 }
 
+/// What one CPU counted. A read touches the first cache line only.
 #[derive(Default)]
-pub struct IoStats {
+#[repr(C, align(64))]
+struct Part {
     reads: Operations,
+    /// The requests that the CPU sent: reads, and all others.
+    sent: [AtomicU64; 2],
+    /// Milliseconds in which the disk had requests.
+    busy: AtomicU64,
     writes: Operations,
     discards: Operations,
     flushes: Operations,
-    pending: [AtomicU64; 2],
-    stamp: AtomicU64,
-    busy: AtomicU64,
-    /// How many requests may have changed its first page, and how many of those
-    /// have yet to end.
-    starts: AtomicU64,
-    starting: AtomicU64,
 }
 
-impl IoStats {
+impl Part {
     fn operations(&self, op: Op) -> &Operations {
         match op {
             Op::Read => &self.reads,
@@ -55,20 +59,59 @@ impl IoStats {
             Op::Flush => &self.flushes,
         }
     }
+}
 
-    pub fn inflight(&self) -> [u64; 2] {
-        self.pending.each_ref().map(|n| n.load(Relaxed))
+/// The requests of a disk or a partition. Each CPU counts what it sends and
+/// what it completes on lines of its own, and a reader adds them up.
+///
+/// A request may be sent on one CPU and complete on another, so only the sums
+/// mean something. A reader stops nobody: each of its sums has all that was
+/// counted before it began and nothing counted after it ended, so a sum never
+/// goes back and is exact while the disk rests.
+pub struct IoStats {
+    parts: Box<[Part]>,
+    /// The millisecond up to which `busy` says whether the disk had requests.
+    stamp: AtomicU64,
+    /// How many requests may have changed its first page, and how many of those
+    /// have yet to end.
+    starts: AtomicU64,
+    starting: AtomicU64,
+}
+
+impl Default for IoStats {
+    fn default() -> Self {
+        let cpus = percpu::all().count();
+        Self {
+            parts: (0..cpus).map(|_| Part::default()).collect(),
+            stamp: AtomicU64::new(0),
+            starts: AtomicU64::new(0),
+            starting: AtomicU64::new(0),
+        }
+    }
+}
+
+impl IoStats {
+    /// The calling CPU's.
+    fn part(&self) -> &Part {
+        &self.parts[percpu::this().id]
+    }
+
+    fn sum(&self, count: impl Fn(&Part) -> u64) -> u64 {
+        self.parts.iter().map(count).fold(0, u64::wrapping_add)
     }
 
     /// How many requests the disk is done with, whatever came of them.
     pub fn completed(&self) -> u64 {
-        let all = [&self.reads, &self.writes, &self.discards, &self.flushes];
-        all.map(|op| op.completed.load(Relaxed)).iter().sum()
+        let done = |of: &Operations| of.completed.load(Relaxed);
+        self.sum(|part| {
+            let kinds = [&part.reads, &part.writes, &part.discards, &part.flushes];
+            kinds.map(done).iter().sum()
+        })
     }
 
     /// How many of them were reads and writes.
     pub fn finished(&self) -> [u64; 2] {
-        [&self.reads, &self.writes].map(|op| op.completed.load(Relaxed))
+        [Op::Read, Op::Write].map(|op| self.sum(|part| part.operations(op).completed.load(Relaxed)))
     }
 
     /// How many requests were sent that may have changed its first page. `None`
@@ -79,36 +122,65 @@ impl IoStats {
         (self.starting.load(Acquire) == 0).then_some(starts)
     }
 
-    /// Charge each interval only once, even when several queues complete
-    /// requests together. The first submission after an idle gap skips it.
-    fn advance(&self, now: u64) {
-        let last = self.stamp.fetch_max(now, Relaxed);
-        if last < now && self.inflight() != [0, 0] {
-            self.busy.fetch_add(now - last, Relaxed);
+    /// The reads that the disk has to complete, and the other requests: no
+    /// fewer than there are, and more by at most those that are sent meanwhile.
+    pub fn inflight(&self) -> [u64; 2] {
+        // Whoever sees that a request completed sees that it was sent.
+        let completed = |of: &Operations| of.completed.load(Acquire);
+        let ended = [
+            self.sum(|part| completed(&part.reads)),
+            self.sum(|part| {
+                [&part.writes, &part.discards, &part.flushes]
+                    .map(completed)
+                    .into_iter()
+                    .fold(0, u64::wrapping_add)
+            }),
+        ];
+        let sent = [0, 1].map(|way| self.sum(|part| part.sent[way].load(Relaxed)));
+        [0, 1].map(|way| sent[way].wrapping_sub(ended[way]))
+    }
+
+    /// Counts the time up to `now` as busy if a request `ended` just now or
+    /// others are under way. Only the first to come in a millisecond looks, so
+    /// the line of the stamp and those of the other CPUs are rarely asked for.
+    fn advance(&self, now: u64, ended: bool) {
+        let now = now / NS_PER_MS;
+        let last = self.stamp.load(Relaxed);
+        if last < now
+            && self
+                .stamp
+                .compare_exchange(last, now, Relaxed, Relaxed)
+                .is_ok()
+            && (ended || self.inflight() != [0, 0])
+        {
+            self.part().busy.fetch_add(now - last, Relaxed);
         }
     }
 
     /// Linux's 17 fields, in 512-byte sectors and milliseconds. Weighted
     /// time includes every completed request's full duration.
     pub fn line(&self) -> String {
-        self.advance(time::now().as_nanos());
+        self.advance(time::now().as_nanos(), false);
         let [reads, writes] = self.inflight();
-        let busy = self.busy.load(Relaxed) / NS_PER_MS;
-        let ops = [&self.reads, &self.writes, &self.discards, &self.flushes];
-        let durations = ops.map(|op| op.nanos.load(Relaxed));
+        let busy = self.sum(|part| part.busy.load(Relaxed));
+        let kinds = [Op::Read, Op::Write, Op::Discard, Op::Flush];
+        let total = |op: Op, count: fn(&Operations) -> &AtomicU64| {
+            self.sum(|part| count(part.operations(op)).load(Relaxed))
+        };
+        let durations = kinds.map(|op| total(op, |of| &of.nanos));
         let weighted = durations.into_iter().fold(0u64, u64::wrapping_add) / NS_PER_MS;
         let mut line = String::new();
-        for (i, op) in ops.into_iter().enumerate() {
+        for (i, op) in kinds.into_iter().enumerate() {
             if i == 2 {
                 let _ = write!(line, "{:8} {busy:8} {weighted:8} ", reads + writes);
             }
-            let _ = write!(line, "{:8} ", op.completed.load(Relaxed));
+            let _ = write!(line, "{:8} ", total(op, |of| &of.completed));
             if i != 3 {
                 let _ = write!(
                     line,
                     "{:8} {:8} ",
-                    op.merged.load(Relaxed),
-                    op.sectors.load(Relaxed)
+                    total(op, |of| &of.merged),
+                    total(op, |of| &of.sectors)
                 );
             }
             let _ = write!(line, "{:8}", durations[i] / NS_PER_MS);
@@ -161,32 +233,22 @@ impl Ticket {
         accounts.filter_map(|(stats, starts)| starts.then_some(stats))
     }
 
-    fn pending<'a>(&self, stats: &'a IoStats) -> &'a AtomicU64 {
-        &stats.pending[usize::from(self.op != Op::Read)]
-    }
-
     /// Starts the clock. A request that `counts` is one of the machine's, and
     /// not of a disk above.
     pub(super) fn submit(&mut self, sectors: u64, counts: bool) {
         self.start = time::now().as_nanos();
         self.sectors = sectors;
-        match self.op {
-            Op::Read if counts => {
-                READ.fetch_add(sectors, Relaxed);
-            }
-            Op::Write if counts => {
-                WRITTEN.fetch_add(sectors, Relaxed);
-            }
-            _ => {}
+        if let (Op::Read | Op::Write, true) = (self.op, counts) {
+            let way = usize::from(self.op == Op::Write);
+            percpu::this().paged.0[way].fetch_add(sectors, Relaxed);
         }
         for stats in self.accounts() {
-            stats.advance(self.start);
-            self.pending(stats).fetch_add(1, Relaxed);
+            stats.advance(self.start, false);
+            let part = stats.part();
+            part.sent[usize::from(self.op != Op::Read)].fetch_add(1, Relaxed);
             if self.merges != 0 {
-                stats
-                    .operations(self.op)
-                    .merged
-                    .fetch_add(self.merges, Relaxed);
+                let merged = &part.operations(self.op).merged;
+                merged.fetch_add(self.merges, Relaxed);
             }
         }
         for stats in self.changed() {
@@ -198,12 +260,11 @@ impl Ticket {
     pub(crate) fn complete(&self, ok: bool) {
         let end = time::now().as_nanos();
         for stats in self.accounts() {
-            stats.advance(end);
-            let ops = stats.operations(self.op);
+            stats.advance(end, true);
+            let ops = stats.part().operations(self.op);
             ops.nanos.fetch_add(end.saturating_sub(self.start), Relaxed);
-            ops.completed.fetch_add(1, Relaxed);
             ops.sectors.fetch_add(self.sectors, Relaxed);
-            self.pending(stats).fetch_sub(1, Relaxed);
+            ops.completed.fetch_add(1, Release);
         }
         for stats in self.changed() {
             stats.starting.fetch_sub(1, Release);
