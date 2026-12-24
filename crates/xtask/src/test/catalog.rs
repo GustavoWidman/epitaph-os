@@ -1060,7 +1060,7 @@ pub(crate) const KEXEC_DISKS: [(DiskDevice, u64); 4] = [
 ];
 
 /// The cases of `/libexec/swap` that the swap boot runs, in order.
-const SWAP_TESTS: [&str; 31] = [
+const SWAP_TESTS: [&str; 34] = [
     "tools",
     "encrypted",
     "touch",
@@ -1089,7 +1089,10 @@ const SWAP_TESTS: [&str; 31] = [
     "crypt_timings",
     "hog",
     "crowd",
+    "crowd_beside_server",
     "streamed",
+    "beside_idle",
+    "crowded_group",
     "killed",
     "low",
 ];

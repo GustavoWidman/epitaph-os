@@ -463,6 +463,12 @@ EPITAPH_SWAP_STRESS=7:200000 EPITAPH_TIMEOUT_SCALE=20 nix develop -c cargo xtask
 
 `swap::streamed` has a program read through a mapped file of half the memory for eight seconds, while another holds all but a sixteenth of the swap. Both must live.
 
+`swap::beside_idle` fills swap with memory that its program does not use again, and has another write and read a file of twice the memory that is left for eight seconds. Halfway the first takes an eighth of what is left as well, bit by bit. Both must live.
+
+`swap::crowd_beside_server` does what `swap::crowd` does while 4 MiB of changed pages are on their way to a FUSE server that never answers. The hog must end as well, and the server must live. It prints the same as `bench swap_crowd_beside_server_<what>`.
+
+`swap::crowded_group` does what `swap::crowd` does in a control group with a limit of 32 MiB and 4 MiB of swap, half of the limit in files that 30 processes run. The hog must end by itself. It prints when, and how long after the group's swap was full, as `bench swap_crowded_group_<what>`.
+
 `swap::killed` kills 256 processes whose robust lists are in swap, a few at a time while another takes all memory and most of the swap, and expects the kernel to mark the futexes that they held.
 
 `swap::low` has a program take all memory and a small swap area while another looks at all of its mapped file twice a second. That file must go before what `memory.low` keeps for a third group, which read its own file once. On Linux it turns the multi-generational LRU off meanwhile, which takes from a group within its `memory.low` while others still have memory to give.

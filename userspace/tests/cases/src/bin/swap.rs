@@ -32,9 +32,11 @@ use cases::memory::{
 };
 use cases::namespaces::{mount, umount};
 use cases::raw::{at, call, text, Sys};
-use cases::supervise::{alive, close, end_with_parent, shared, until, PATIENCE};
+use cases::served::{self, Hook, Setup, Tree, S_IFREG};
+use cases::supervise::{alive, close, end_with_parent, put_down, shared, until, PATIENCE};
 use cases::turns::is_epitaph;
 use cases::{cpu, fail, sys};
+use fuse::proto::{flags, Opcode};
 
 const MADV_WILLNEED: c_int = 3;
 const MADV_DONTNEED: c_int = 4;
@@ -157,8 +159,11 @@ fn run(case: &str, disk: &str, seed: u64, steps: Option<usize>) {
         "timings" => timings(disk),
         "crypt_timings" => crypt_timings(disk),
         "hog" => hog(disk),
-        "crowd" => crowd(disk),
+        "crowd" => crowd(disk, false),
+        "crowd_beside_server" => crowd(disk, true),
         "streamed" => streamed(disk),
+        "beside_idle" => beside_idle(disk),
+        "crowded_group" => crowded_group(disk),
         "killed" => killed(disk),
         "low" => low(disk),
         _ => fail(format!("no case {case}")),
@@ -889,7 +894,7 @@ fn stand_by(told: &CrowdTold, me: usize, files: &[File], pages: usize, tables: u
     (0..tables).for_each(|table| use_table(table, 1));
     let (run, private) = (5, 2);
     let files: [usize; FILES_OF_ONE] = std::array::from_fn(|at| {
-        let file = &files[(me * 7 + at * 11) % CROWD_FILES];
+        let file = &files[(me * 7 + at * 11) % files.len()];
         mapped(pages * PAGE, run, private, Some(file))
     });
     let own = me * OF_FILE % (pages - OF_FILE);
@@ -935,8 +940,10 @@ fn keep_writing(told: &CrowdTold, file: &File, pages: usize) {
 
 /// A program takes all memory and swap as fast as it can on a machine with
 /// [`CROWD`] others, whose many page tables have little in them. The kernel
-/// must end it, soon and without most of the CPUs' time.
-fn crowd(disk: &str) {
+/// must end it, soon and without most of the CPUs' time. With `has_server`,
+/// pages are on their way to a server that never takes them, which must not put
+/// that off for long.
+fn crowd(disk: &str, has_server: bool) {
     const LOOK: Duration = Duration::from_millis(500);
     const LONGEST: Duration = Duration::from_secs(50);
     let area = Area::on(disk, 0);
@@ -983,6 +990,7 @@ fn crowd(disk: &str) {
         let given = told.answers.each_ref();
         given.map(|it| it.load(Ordering::SeqCst) as usize)
     };
+    let server = has_server.then(SilentServer::start);
     let mut log = KernelLog::from_now();
     std::thread::sleep(Duration::from_secs(1));
 
@@ -1040,6 +1048,11 @@ fn crowd(disk: &str) {
     }
     took.sort_by(f64::total_cmp);
     let system = 100.0 * (cpu[0] - cpu_before[0]) / (cpu[1] - cpu_before[1]);
+    let of = if has_server {
+        "crowd_beside_server"
+    } else {
+        "crowd"
+    };
     let mut bench = report();
     for (name, value, unit) in [
         ("ended", ended, "s"),
@@ -1051,14 +1064,177 @@ fn crowd(disk: &str) {
         ("pages_out_a_second", pages_out as f64 / ended, "pages"),
         ("system", system, "%"),
     ] {
-        bench(&format!("swap_crowd_{name}"), value, unit);
+        bench(&format!("swap_{of}_{name}"), value, unit);
     }
+    let server_lives = server.is_none_or(SilentServer::end);
     let _ = fs::remove_dir_all(DIR);
     let _ = fs::remove_file(WRITTEN);
     check("whether the hog ended by itself", has_gone, true);
     check("the crowd that ended with it", killed, 0);
     check("the writer", writer, 0);
+    check("whether the server lives", server_lives, true);
     log.killed("Out of memory", taker, "swap");
+    area.off();
+}
+
+/// A filesystem whose server never answers a write, with changed pages on
+/// their way to it.
+struct SilentServer {
+    server: sys::Pid,
+    /// Wrote the pages, and waits for the answer.
+    sender: sys::Pid,
+}
+
+impl SilentServer {
+    const HERE: &str = "/crowd-served";
+
+    fn start() -> SilentServer {
+        const PAGES: usize = 1024;
+        let asked = shared::<1>();
+        let hook: Hook = Box::new(move |call, _| {
+            if call.is(Opcode::Write) {
+                asked[0].store(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_secs(3600));
+            }
+            None
+        });
+        let setup = Setup {
+            flags: Setup::default().flags | flags::WRITEBACK_CACHE,
+            ..Setup::default()
+        };
+        let fill = |tree: &mut Tree| {
+            // It may end for want of memory like any other.
+            unlock();
+            tree.put("file", S_IFREG | 0o644, b"");
+        };
+        let server = served::spawn(Self::HERE, setup, fill, hook);
+        let sender = sys::spawn(|| {
+            end_with_parent();
+            unlock();
+            // Nobody else has the file open: on Linux a process that ends
+            // waits for the server before it closes it.
+            let path = format!("{}/file", Self::HERE);
+            let file = OpenOptions::new().write(true).open(&path);
+            let file = file.unwrap_or_else(|err| fail(format!("{path}: {err}")));
+            // Who has written that much waits, too, until the server has some.
+            let written = file.write_all_at(&vec![1; PAGES * PAGE], 0);
+            let _ = written.and_then(|()| file.sync_all());
+            0
+        });
+        until("a page on its way", || asked[0].load(Ordering::SeqCst) == 1);
+        SilentServer { server, sender }
+    }
+
+    /// Whether the server was still there.
+    fn end(self) -> bool {
+        let lives = alive(self.server);
+        put_down(self.server);
+        sys::wait(self.sender);
+        must(umount(Self::HERE, 0), "the end of the mount");
+        let _ = fs::remove_dir(Self::HERE);
+        lives
+    }
+}
+
+/// The same in a control group that is at its limit and has used up its part of
+/// swap, on a machine with memory left: its files take half of the limit.
+fn crowded_group(disk: &str) {
+    const LONGEST: Duration = Duration::from_secs(40);
+    const MEMBERS: usize = 30;
+    const FILES: usize = 50;
+    const LIMIT: usize = 32 * MIB;
+    const SWAP: usize = LIMIT / 8;
+    const DIR: &str = "/crowded-group";
+    let area = Area::on(disk, 0);
+    must_lock();
+    let shared = Region::anonymous(size_of::<CrowdTold>().div_ceil(PAGE), memory::MAP_SHARED);
+    // SAFETY: the pages are there until the case ends, and only used as this.
+    let told = unsafe { &*shared.at.cast::<CrowdTold>() };
+    let group = Group::new("crowded", "+memory");
+    group.set("memory.max", LIMIT);
+    group.set("memory.swap.max", SWAP);
+    let pages = LIMIT / 2 / PAGE / FILES;
+    fs::create_dir_all(DIR).unwrap_or_else(|err| fail(format!("{DIR}: {err}")));
+    let files: Vec<File> = (0..FILES)
+        .map(|file| {
+            let path = format!("{DIR}/{file}");
+            let file = fs::write(&path, vec![5; pages * PAGE]).and_then(|()| File::open(&path));
+            file.unwrap_or_else(|err| fail(format!("{path}: {err}")))
+        })
+        .collect();
+    call(Sys::sync, [0; 6]).unwrap_or_else(|errno| fail(format!("sync: {errno}")));
+    // Whoever reads a page first has it counted for its group.
+    for file in &files {
+        let _ = call(Sys::fadvise64, [file.as_raw_fd() as u64, 0, 0, DONTNEED]);
+    }
+    let mut me = 0;
+    let members = [(); MEMBERS].map(|()| {
+        let one = spawn_in(&group, || {
+            end_with_parent();
+            unlock();
+            stand_by(told, me, &files, pages, 8);
+            0
+        });
+        me += 1;
+        one
+    });
+    until("the group is ready", || {
+        told.ready.load(Ordering::SeqCst) == MEMBERS as u32
+    });
+    let start = Instant::now();
+    let taker = spawn_in(&group, || {
+        end_with_parent();
+        unlock();
+        loop {
+            let more = private(256);
+            fill(&more, 0..256, 9);
+            std::mem::forget(more);
+            told.held.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let number = |name: &str| group.number(name, "");
+    let (mut looked, mut has_gone, mut full) = (start, false, None);
+    while start.elapsed() < LONGEST && !has_gone {
+        std::thread::sleep(Duration::from_millis(10));
+        has_gone = has_ended(taker);
+        if full.is_none() && number("memory.swap.current") > (SWAP - SWAP / 16) as u64 {
+            full = Some(start.elapsed().as_secs_f64());
+        }
+        if has_gone || looked.elapsed() >= Duration::from_millis(500) {
+            looked = Instant::now();
+            eprintln!(
+                "{:.2} s: {} MiB taken, {} kB in the group, {} kB of it in swap",
+                start.elapsed().as_secs_f64(),
+                told.held.load(Ordering::SeqCst),
+                number("memory.current") / 1024,
+                number("memory.swap.current") / 1024,
+            );
+        }
+    }
+    let ended = start.elapsed().as_secs_f64();
+    if !has_gone {
+        // SAFETY: a signal to a child that nobody has reaped.
+        unsafe { sys::kill(taker, SIGKILL) };
+        sys::wait(taker);
+    }
+    told.is_over.store(1, Ordering::SeqCst);
+    let killed = members.map(sys::wait).iter().filter(|&&it| it != 0).count();
+    let mut bench = report();
+    bench("swap_crowded_group_ended", ended, "s");
+    bench(
+        "swap_crowded_group_ended_after_full",
+        ended - full.unwrap_or(ended),
+        "s",
+    );
+    let _ = fs::remove_dir_all(DIR);
+    check("whether the hog ended by itself", has_gone, true);
+    // Memory comes back a while after a process was ended for it, and Linux may
+    // end one or two more until then.
+    check(
+        "whether most members stayed",
+        (killed, killed <= MEMBERS / 10),
+        (killed, true),
+    );
     area.off();
 }
 
@@ -1239,6 +1415,113 @@ fn low(disk: &str) {
     }
     must(umount(SYS, 0), "the end of the mount of sysfs");
     let _ = fs::remove_dir(SYS);
+    area.off();
+}
+
+/// A program writes a file of twice the memory that is left and reads it, while
+/// swap is full of memory that another took and does not use. Halfway that one
+/// takes an eighth of what is left as well. All of it is slow at worst, so nobody
+/// has to end.
+fn beside_idle(disk: &str) {
+    const FILE: &str = "/beside-idle";
+    const LONG: Duration = Duration::from_secs(8);
+    const AT_ONCE: usize = 64;
+    let hold = |pages: usize| {
+        let more = private(pages);
+        fill(&more, 0..pages, 9);
+        std::mem::forget(more);
+    };
+    let area = Area::on(disk, 0);
+    must_lock();
+    let shared = Region::anonymous(1, memory::MAP_SHARED);
+    // SAFETY: the page is there until the case ends, and only used as this.
+    let [is_held, is_over, rounds] = unsafe { &*shared.at.cast::<[AtomicU32; 3]>() };
+    let idle = sys::spawn(|| {
+        end_with_parent();
+        unlock();
+        while meminfo("SwapFree") > meminfo("SwapTotal") / 128 {
+            hold(64);
+        }
+        is_held.store(1, Ordering::SeqCst);
+        let (start, mut has_more) = (Instant::now(), false);
+        while is_over.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(50));
+            if !has_more && start.elapsed() > LONG / 2 {
+                // Slow enough for the files to go in time.
+                for _ in 0..pages_of(meminfo("MemAvailable") * 1024) / 8 / 32 {
+                    hold(32);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                has_more = true;
+                is_held.store(2, Ordering::SeqCst);
+            }
+        }
+        0
+    });
+    while is_held.load(Ordering::SeqCst) == 0 && !has_ended(idle) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    check("the swap full", is_held.load(Ordering::SeqCst), 1);
+
+    let left = meminfo("MemAvailable").max(meminfo("MemTotal") / 16);
+    let parts = pages_of(2 * left * 1024) / AT_ONCE;
+    let copier = sys::spawn(|| {
+        end_with_parent();
+        unlock();
+        let open = |options: &mut OpenOptions| {
+            let file = options.open(FILE);
+            file.unwrap_or_else(|err| fail(format!("{FILE}: {err}")))
+        };
+        let file = open(OpenOptions::new().read(true).write(true).create(true));
+        file.set_len((parts * AT_ONCE * PAGE) as u64)
+            .unwrap_or_else(|err| fail(format!("{FILE}: {err}")));
+        let at = mapped(parts * AT_ONCE * PAGE, 1, 1, Some(&file));
+        let mut data = vec![0; AT_ONCE * PAGE];
+        let start = Instant::now();
+        while start.elapsed() < LONG {
+            let round = rounds.load(Ordering::SeqCst) as usize;
+            let of = |part: usize| ((part + round) % 251) as u8;
+            let place = |part: usize| (part * AT_ONCE * PAGE) as u64;
+            for part in 0..parts {
+                data.fill(of(part));
+                file.write_all_at(&data, place(part))
+                    .unwrap_or_else(|err| fail(format!("{FILE}: {err}")));
+            }
+            // Every other time through a mapping.
+            let is_mapped = !round.is_multiple_of(2);
+            let (pages, parts) = match is_mapped {
+                true => (parts * AT_ONCE, 0),
+                false => (0, parts),
+            };
+            for page in 0..pages {
+                // SAFETY: the file is mapped there, and nobody shortens it.
+                let got = unsafe { ((at + page * PAGE) as *const u8).read_volatile() };
+                check("a page of it", (page, got), (page, of(page / AT_ONCE)));
+            }
+            for part in 0..parts {
+                file.read_exact_at(&mut data, place(part))
+                    .unwrap_or_else(|err| fail(format!("{FILE}: {err}")));
+                let wrong = data.iter().find(|&&got| got != of(part));
+                check("a part of the file", (part, wrong), (part, None));
+            }
+            rounds.fetch_add(1, Ordering::SeqCst);
+        }
+        0
+    });
+    let copier = sys::wait(copier);
+    eprintln!(
+        "wrote and read {} MiB {} times, {} kB of files, {} kB of swap free",
+        parts * AT_ONCE * PAGE / MIB,
+        rounds.load(Ordering::SeqCst),
+        meminfo("Cached"),
+        meminfo("SwapFree"),
+    );
+    check("the program with the file", copier, 0);
+    check("whether the idle one ended", has_ended(idle), false);
+    check("whether it got more", is_held.load(Ordering::SeqCst), 2);
+    is_over.store(1, Ordering::SeqCst);
+    check("the idle one", sys::wait(idle), 0);
+    let _ = fs::remove_file(FILE);
     area.off();
 }
 
