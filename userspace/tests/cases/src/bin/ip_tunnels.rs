@@ -54,6 +54,7 @@ mod gre {
     pub const OKEY: u16 = 5;
     pub const LOCAL: u16 = 6;
     pub const REMOTE: u16 = 7;
+    pub const TTL: u16 = 8;
     pub const ENCAP_TYPE: u16 = 14;
     pub const ENCAP_FLAGS: u16 = 15;
     pub const ENCAP_DPORT: u16 = 17;
@@ -918,6 +919,23 @@ fn frames() {
         for machine in [left, right] {
             expect(machine.remove("t"), 0, "a tunnel that goes");
         }
+
+        // The router says that nothing gets to the other end. The switch keeps
+        // that to itself.
+        let made = try_kind(left, (kind, "t"), from, to, &[(gre::TTL, &[1])]);
+        expect(made, 0, kind);
+        left.enslave("t", "br");
+        left.raise("t");
+        let socket = must(near.on(|| UdpSocket::bind(("10.7.0.3", 0))), "a socket");
+        must(set_int(&socket, IPPROTO_IP, IP_RECVERR, 1), "IP_RECVERR");
+        must(socket.connect(("10.7.0.4", 9)), "connect");
+        for _ in 0..4 {
+            must(socket.send(what.as_bytes()), "send");
+            thread::sleep(Duration::from_millis(50));
+        }
+        let error = must(socket.take_error(), "SO_ERROR");
+        expect(error.map(|error| error.raw_os_error()), None, &what);
+        expect(left.remove("t"), 0, "a tunnel that goes");
     }
 }
 
