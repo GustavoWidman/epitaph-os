@@ -403,7 +403,7 @@ Every machine has 4 CPUs, passed to QEMU as `-smp 4`. Epitaph also boots `ktest`
 | `usbnet` | Epitaph, Linux | 4 | USB Ethernet over xHCI, with QMP removal during a download. Only x86_64 runs by default. |
 | `net`, `e1000e`, `igb` | Epitaph, Linux | 4 | The disk boot with a network card on QEMU's user network, running the scripts of `userspace/tests/net` against servers xtask runs on the host; see [the net boot](#the-net-boot). |
 | `crash::<writer>-<checker>::<workload>-<n>` | Epitaph, Linux | 4 | Two boots of one disk with a power cut between them; see [crash tests](#crash-tests). |
-| `replay::<writer>-<checker>::<workload>-<seed>` | Epitaph, Linux | 4 | Only when named: every power cut of one run; see [replay tests](#replay-tests). |
+| `replay::<writer>-<checker>::<workload>` | Epitaph, Linux | 4 | Only when named: every power cut of some runs; see [replay tests](#replay-tests). |
 | `store` | Epitaph, Linux | 4 | An ext4 root with nix, bash, coreutils, util-linux, bubblewrap, runc, crun, iproute2, iperf3, wireguard-go, acl and liburing's tests from nixpkgs in its store, and the scripts of `userspace/tests/store`, which have nix evaluate, build, substitute and collect garbage. The machine has 2 GiB. |
 | `hello` | Epitaph, Linux | 4 | The store boot's disk with the compiler, the source and the nixpkgs derivation of GNU hello, which nix builds. Only on request. |
 | `apps` | Epitaph, Linux | 4 | An ext4 root with git, node, a JDK, podman, PostgreSQL, Valkey, fio and QEMU's disk tools from nixpkgs, and the scripts of `userspace/tests/apps`, which put each to work. The machine has 2 GiB. Only on request. |
@@ -534,13 +534,25 @@ When a panic or an exception stops the kernel, the log ends with the calls it pr
 
 ### Replay tests
 
-A crash test looks at one moment of a run. A replay test, `replay::<writer>-<checker>::<workload>-<seed>`, with `cairn::` before the workload for a volume of Cairn, looks at the moment after every flush and every durable write. No run takes them unless a filter starts with `replay`:
+A crash test looks at one moment of a run. A replay test, `replay::<writer>-<checker>::<workload>`, with `cairn::` before the workload for a volume of Cairn, looks at the moment after every flush and every durable write, and at what a power cut between two flushes can leave. No run takes them unless a filter starts with `replay`. One boot takes four seeds, 1 to 4; `EPITAPH_REPLAY=17+8` takes eight from 17 on, and `EPITAPH_REPLAY=17` that one alone:
 
 ```bash
-nix develop -c cargo xtask test replay::epitaph-linux::mixed-1 --arch x86_64
+EPITAPH_REPLAY=17+8 nix develop -c cargo xtask test replay::epitaph-linux::orders --arch x86_64
 ```
 
-The writer mounts a small empty filesystem through the device mapper's `log-writes`, which logs what reaches the disk and in what order, and runs `mixed` or `journal` of the crash tests, with fewer and smaller files, or `fsstress` of xfstests. The programs of the crash tests also mark in the log which files they made durable. The checker boots with the filesystem as it was before and with the log. `/libexec/replay` applies the log entry by entry to a copy in memory. After each flush and each durable write it mounts the copy, reads every file that was durable by then, writes a new one, unmounts and runs `e2fsck -fn` or the checks of `cairn-check`. Then it takes back what the mount wrote and goes on. Between two flushes a disk may do the writes in any order and lose any of them. So it also looks at up to eight disks for the writes before each flush: one that has none of them, and others with an eighth, half or seven eighths of them, picked by the seed, some of them torn between two blocks of 4 KiB. Every durable write of that time is there, and every file that was durable must be whole. Every CPU has a copy of its own and takes its share. The ext4 filesystem has 64 MiB and a journal of 4 MiB, so that it is checkpointed often. The log of the boot says how many disks were looked at, how many a minute, and for a fault after which entry of the log it was found, or amid which, and what blocks the disk had lost.
+For each seed the writer mounts a small empty filesystem through the device mapper's `log-writes`, which logs what reaches the disk and in what order, and runs a workload:
+
+- `mixed` or `journal` of the crash tests, with fewer and smaller files;
+- `orders`: four threads change durable files. They write over them with `O_DIRECT` and `O_DSYNC`, append to them, rename others over them, link, move and remove them, some while they are open. Each also appends to a file that it never syncs;
+- `fsstress`: that of xfstests, beside `orders`.
+
+Linux's `log-writes` logs what a flush covers when that flush ends, so with two at once the log may have a flush before writes that it made durable. A Linux writer therefore flushes from one thread: `orders` has one there and leaves out the file that is never synced, `fsstress` runs before it, and the journal commits only when asked.
+
+The programs mark in the log what each file must be, or may be while it changes. The checker boots with the filesystem as it was before and with the logs. `/libexec/replay` applies a log entry by entry to a copy in memory. After each flush and each durable write it mounts the copy, reads every file that has a mark, writes a new one, unmounts and runs `e2fsck -fn` or the checks of `cairn-check`. Then it takes back what the mount wrote and goes on.
+
+Between two flushes a disk may do the writes in any order and lose any of them. So for the writes before each flush it also looks at up to eight disks: one that has none of them, one that has all but one, and others with an eighth, half or seven eighths of them, picked by the seed, some of them torn between two blocks of 4 KiB. Every durable write of that time is there. A file that was never synced may end anywhere, but Epitaph must not show a byte in it that was not written.
+
+Every CPU has a copy of its own and takes its share. The ext4 filesystem has 64 MiB and a journal of 4 MiB, so that it is checkpointed often. The log of the boot says for each seed how many disks were looked at and how many a minute, and for a fault the seed, the entry of the log, and what blocks the disk had lost. The seed decides what the workload does, but not when the kernel writes, so a fault may take a few runs of its seed to show again.
 
 ## Instruction translation
 

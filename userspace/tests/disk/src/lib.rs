@@ -163,6 +163,50 @@ pub mod written {
     }
 }
 
+/// Marks in the log of a `log-writes` disk of the device mapper.
+pub mod log {
+    use std::ffi::c_ulong;
+    use std::fs::{File, OpenOptions};
+    use std::io::Error;
+    use std::os::fd::AsRawFd;
+    use std::sync::OnceLock;
+
+    use cases::fail;
+
+    use super::written::must;
+
+    extern "C" {
+        fn ioctl(fd: i32, request: c_ulong, ...) -> i32;
+    }
+
+    /// Puts `text`, a single word, in the log of `disk`.
+    pub fn mark(disk: &str, text: &str) {
+        /// `struct dm_ioctl`, and where what the call is about starts.
+        const HEADER: usize = 312;
+        const NAME: usize = 48;
+        const DM_TARGET_MSG: c_ulong = 0xc138_fd0e;
+        static CONTROL: OnceLock<File> = OnceLock::new();
+        let control = CONTROL.get_or_init(|| {
+            let mut options = OpenOptions::new();
+            let control = options.read(true).write(true).open("/dev/mapper/control");
+            must(control, "opening the device mapper")
+        });
+        // The sector of the target follows the header, and then the message.
+        let mut call = vec![0; HEADER + 8];
+        call.extend_from_slice(format!("mark {text}\0").as_bytes());
+        let len = call.len() as u32;
+        for (at, field) in [(0, 4), (12, len), (16, HEADER as u32)] {
+            call[at..at + 4].copy_from_slice(&u32::to_ne_bytes(field));
+        }
+        call[NAME..NAME + disk.len()].copy_from_slice(disk.as_bytes());
+        // SAFETY: the call reads and writes the bytes that it says it has.
+        if unsafe { ioctl(control.as_raw_fd(), DM_TARGET_MSG, call.as_mut_ptr()) } != 0 {
+            let error = Error::last_os_error();
+            fail(format!("marking the log of {disk}: {error}"));
+        }
+    }
+}
+
 /// What the tests that count the disk's requests share: the counters of
 /// the device a path lives on, from `/proc/diskstats`, and memory aligned
 /// to the page for `O_DIRECT`.
