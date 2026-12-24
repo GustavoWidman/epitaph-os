@@ -350,10 +350,9 @@ impl Image {
     /// test past its own limit.
     pub(crate) fn boot_timeout(self) -> Duration {
         match self {
-            Self::User => Duration::from_secs(180),
+            Self::User | Self::Disk => Duration::from_secs(180),
             Self::Ktest | Self::Pressure => Duration::from_secs(90),
-            Self::Disk
-            | Self::Cairn
+            Self::Cairn
             | Self::Kexec
             | Self::Store
             | Self::Firmware
