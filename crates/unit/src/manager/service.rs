@@ -589,6 +589,10 @@ impl<F: Files> Manager<F> {
         if state.watchdog > 0 && role == Role::Main {
             set("WATCHDOG_USEC", state.watchdog.to_string());
         }
+        // Programs look for it before they store a descriptor.
+        if service.fd_store_max > 0 {
+            set("FDSTORE", service.fd_store_max.to_string());
+        }
         if matches!(state.phase, Phase::Stop | Phase::StopPost) {
             set("SERVICE_RESULT", state.outcome.as_str().to_string());
             if let Some(exit) = state.main_exit {

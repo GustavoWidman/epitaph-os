@@ -4,5 +4,5 @@ Description=Has a file kept for it
 [Service]
 Type=notify
 NotifyAccess=all
-FileDescriptorStoreMax=1
+FileDescriptorStoreMax=2
 ExecStart=/usr/lib/epitaph/peer keep

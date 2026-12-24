@@ -387,7 +387,11 @@ fn keep() -> io::Result<()> {
     let count = text.trim().parse().unwrap_or(0) + 1;
     file.seek(SeekFrom::Start(0))?;
     write!(file, "{count}")?;
-    if !kept {
+    if std::env::var("FDSTORE").as_deref() != Ok("2") {
+        return Err(io::Error::other("FDSTORE is not the size of the store"));
+    }
+    // The manager keeps one descriptor of a file, however often it gets it.
+    for _ in 0..2 {
         notify("FDSTORE=1\nFDNAME=count", file.as_raw_fd())?;
     }
     let ready = Command::new("systemd-notify")

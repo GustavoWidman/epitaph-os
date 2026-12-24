@@ -548,6 +548,14 @@ pub fn stream_access(fd: &OwnedFd, write: bool) -> bool {
         && (mode == libc::O_RDWR || mode == wanted)
 }
 
+/// Whether both descriptors are of one open file, as `dup` makes them.
+pub fn is_same_file(one: &impl AsRawFd, other: &impl AsRawFd) -> bool {
+    // Not among the constants of `libc`.
+    const F_DUPFD_QUERY: i32 = 1027;
+    // SAFETY: it only compares what the descriptors stand for.
+    unsafe { libc::fcntl(one.as_raw_fd(), F_DUPFD_QUERY, other.as_raw_fd()) == 1 }
+}
+
 pub fn set_non_blocking(fd: RawFd, on: bool) -> io::Result<()> {
     let flags = status_flags(fd)?;
     let wanted = match on {
