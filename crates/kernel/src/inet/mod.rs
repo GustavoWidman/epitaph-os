@@ -28,6 +28,7 @@ pub mod filter;
 pub mod forward;
 pub mod fou;
 pub mod icmp;
+pub mod memory;
 pub mod mib;
 pub mod multicast;
 pub mod netfilter;

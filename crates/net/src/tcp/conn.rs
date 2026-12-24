@@ -470,11 +470,6 @@ impl Connection {
 
     // The program's side.
 
-    /// Payload charged to the socket, including data ahead of a gap.
-    pub fn buffered(&self) -> usize {
-        self.send.len() + self.receive.held()
-    }
-
     /// The memory that the queues keep, with what waits past a gap.
     pub fn memory(&self) -> usize {
         self.send.kept() + self.flight.memory() + self.receive.kept()
