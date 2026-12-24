@@ -46,6 +46,7 @@ use cgroup::{
     },
     Id,
 };
+use refault::{Dropped, Look, Memory, Need};
 
 use super::with_tree;
 use crate::{
@@ -63,7 +64,7 @@ use crate::{
         Mm, Process, Thread,
     },
     sched::{self, Task, WaitQueue},
-    sync::{IrqSpinLock, Mutex},
+    sync::{IrqSpinLock, Mutex, SpinLock},
     time::{self, Instant},
 };
 
@@ -1376,25 +1377,42 @@ fn relieve(thread: &Thread, short: Short, holds: Holds) -> Result<(), Errno> {
     let takes_turns = holds == Holds::Nothing && matches!(short, Short::Machine);
     let mut turn = None;
     let mut servers = None;
-    while short.excess(0) > 0 {
+    let mut is_waiting = false;
+    let relieved = loop {
+        if short.excess(0) == 0 {
+            break Ok(());
+        }
         if signal::ends(thread) {
-            return Err(Errno::EINTR);
+            break Err(Errno::EINTR);
         }
         if takes_turns && turn.is_none() {
             turn = sched::memory_stall(|| Turn::wait(thread));
             continue;
         }
-        match make_room(short, 0, false, &mut servers) {
+        let room = make_room(short, 0, false, &mut servers);
+        is_waiting = !matches!(room, Room::Made);
+        match room {
             Room::Made => {}
-            Room::Never => return Err(Errno::ENOMEM),
+            Room::Never => break Err(Errno::ENOMEM),
             Room::Soon if rest(thread, SOON) => {}
-            Room::Soon => return Err(Errno::EINTR),
+            Room::Soon => break Err(Errno::EINTR),
+        }
+    };
+    // Others may have given back what it waited for.
+    if is_waiting && short.is_for_need() {
+        let mut need = NEED.lock();
+        match relieved {
+            Ok(()) => {
+                let now = time::now().as_nanos();
+                need.asked(now, now, true);
+            }
+            Err(_) => need.gave_up(),
         }
     }
-    if let Some(turn) = turn {
+    if let (Ok(()), Some(turn)) = (relieved, turn) {
         turn.give_back();
     }
-    Ok(())
+    relieved
 }
 
 /// Has the calling thread, which may hold something that a process of its
@@ -1542,6 +1560,11 @@ impl<'a> Short<'a> {
         }
     }
 
+    /// Whether [`NEED`] tells when it is out of memory.
+    fn is_for_need(self) -> bool {
+        matches!(self, Short::Machine) && swap::stats().total > 0
+    }
+
     fn count(self, event: Event) {
         if let Short::Group(account) = self {
             count(account, event);
@@ -1564,27 +1587,37 @@ enum Room {
 /// [`may_come_back`] keeps for it from one call to the next. The caller is
 /// stalled on memory meanwhile.
 fn make_room(short: Short, pages: u64, busy: bool, servers: &mut Option<Instant>) -> Room {
-    sched::memory_stall(|| room_for(short, pages, busy, servers))
+    sched::memory_stall(|| {
+        let began = time::now().as_nanos();
+        let room = room_for(short, pages, busy, servers);
+        // One that may hold something gets less than there is.
+        if !busy && short.is_for_need() {
+            let got = matches!(room, Room::Made);
+            NEED.lock().asked(began, time::now().as_nanos(), got);
+        }
+        room
+    })
 }
 
 /// Whether memory of `short` may come free because a server takes pages of
-/// files. A server may be slow for good, so that counts only up to `until`,
-/// which the first look sets: each page that a server takes would begin a new
-/// [`NEED`]. For who would end a process next, and holds nothing.
+/// files. A server may be slow for good, so that counts only for a while: for
+/// a group up to `until`, which the first look sets, and for the machine as
+/// [`NEED`] says. For who would end a process next, and holds nothing.
 fn may_come_back(short: Short, until: &mut Option<Instant>) -> bool {
     /// How long a group waits. Linux waits as long for what is being written.
     const WITHIN: Duration = Duration::from_millis(100);
     if !fuse::is_writing_of(short.account()) {
         return false;
     }
-    let (is_over, longest) = match short {
-        Short::Machine => (NEED.go_on(short.files()).1, Need::LONGEST),
-        Short::Group(_) => (false, WITHIN),
-    };
     let now = time::now();
-    !is_over && now < *until.get_or_insert(now + longest)
+    match short {
+        Short::Machine => NEED.lock().waits_for_server(now.as_nanos()),
+        Short::Group(_) => now < *until.get_or_insert(now + WITHIN),
+    }
 }
 
+/// One round: goes through what is protected less and less until something
+/// went, or else ends a process.
 fn room_for(short: Short, pages: u64, busy: bool, servers: &mut Option<Instant>) -> Room {
     let areas = swap::opened();
     short.empty_stocks();
@@ -1592,9 +1625,17 @@ fn room_for(short: Short, pages: u64, busy: bool, servers: &mut Option<Instant>)
         return Room::Made;
     }
     short.count(Event::Max);
+    let need = look_at_need(short);
+    // The time that servers get runs from the first round that may count.
+    let waits = need.is_some() && !busy && may_come_back(short, servers);
+    let is_over = need.is_some_and(|need| need.is_over) && !busy && !waits;
+    let kept = need.map_or(0, |need| need.kept);
     let choice = Choice::new(short.account(), Reclaimer::Direct);
     let room = loop {
-        let room = take_back(&choice, short, pages, busy);
+        let room = match is_over {
+            true => take_rest(&choice, short, pages),
+            false => take_back(&choice, short, pages, busy, kept),
+        };
         if room.is_some() || !choice.deepen() {
             break room;
         }
@@ -1606,25 +1647,55 @@ fn room_for(short: Short, pages: u64, busy: bool, servers: &mut Option<Instant>)
     if !busy && may_come_back(short, servers) {
         return Room::Soon;
     }
-    static ENDING: Mutex<()> = Mutex::new(());
-    let _ending = ENDING.lock();
-    short.empty_stocks();
-    if short.excess(pages) == 0 {
-        return Room::Made;
+    end_for(short, pages, areas)
+}
+
+/// What the rounds so far say of a machine whose swap is full. `None` for a
+/// group, and as long as swap has room.
+fn look_at_need(short: Short) -> Option<Look> {
+    let is_full = !swap::may_take(None) || swap::is_full();
+    if !short.is_for_need() || !is_full && !swap::is_scarce() {
+        return None;
     }
-    // What `swapoff` brings back is not worth a process.
-    if matches!(short, Short::Machine) && swap::reopens(areas) {
-        return Room::Soon;
+    let now = time::now().as_nanos();
+    let memory = Memory {
+        all: all_pages(),
+        files: short.files(),
+        programs: in_use(Kind::Private),
+    };
+    let look = NEED.lock().look(now, memory, DROPPED.counts());
+    is_full.then_some(look)
+}
+
+/// Notes that a look for the machine found all it wanted among pages that
+/// nobody used.
+fn found_enough() {
+    let mut need = NEED.lock();
+    match swap::stats().total {
+        0 => need.end(),
+        _ => need.found_enough(),
     }
-    end_one(short, pages)
+}
+
+/// How many pages of files go beyond those that are missing: a good part of
+/// `files` at a time, as each time looks at all of them.
+fn ahead(files: u64) -> u64 {
+    (files / 16).clamp(BATCH.into(), 1024)
+}
+
+/// The pass of [`room_for`] before a process ends. The last of swap may still
+/// do. Pages of files do not: those there are would only be read again.
+fn take_rest(choice: &Choice, short: Short, pages: u64) -> Option<Room> {
+    let want = short.excess(pages) + ahead(short.files());
+    (swap::reclaim_rest(choice, want) >= want).then_some(Room::Made)
 }
 
 /// One pass of [`room_for`] over what `choice` has. `None` if nothing is left
-/// of that, so that `memory.low` gives way or a process ends.
-fn take_back(choice: &Choice, short: Short, pages: u64, busy: bool) -> Option<Room> {
-    // A good part of them at a time, as each time looks at all of them.
-    let (files, spared) = (short.files(), short.spared());
-    let ahead = (files / 16).clamp(BATCH.into(), 1024);
+/// of that, so that `memory.low` gives way or a process ends. `kept` pages of
+/// files stay for the programs of a machine with swap.
+fn take_back(choice: &Choice, short: Short, pages: u64, busy: bool, kept: u64) -> Option<Room> {
+    let spared = short.spared();
+    let ahead = ahead(short.files());
     let swap_first = swap_first(short);
     let is_machine = matches!(short, Short::Machine);
     let want = short.excess(pages) + ahead;
@@ -1638,11 +1709,11 @@ fn take_back(choice: &Choice, short: Short, pages: u64, busy: bool) -> Option<Ro
     }
     let gone = reclaim(choice, short, want, spared, busy, swap_first);
     if is_machine && gone >= want {
-        NEED.end();
+        found_enough();
     }
     // With swap, a few pages are no reason to look for a few more: what is
     // missing comes from the programs, or it shows that nothing is left.
-    let has_swap = is_machine && swap::stats().total > 0;
+    let has_swap = short.is_for_need();
     let is_enough = || !has_swap || !swaps && short.excess(pages) == 0;
     if gone >= want || gone > 0 && is_enough() {
         return Some(Room::Made);
@@ -1655,7 +1726,11 @@ fn take_back(choice: &Choice, short: Short, pages: u64, busy: bool) -> Option<Ro
         let want = short.excess(pages) + ahead;
         let gone = swap::reclaim(choice, want);
         if is_machine && gone >= want {
-            NEED.end();
+            if swap::was_full() {
+                found_enough();
+            } else if !swap::is_scarce() {
+                NEED.lock().end();
+            }
         }
         short.empty_stocks();
         gone > 0
@@ -1673,10 +1748,6 @@ fn take_back(choice: &Choice, short: Short, pages: u64, busy: bool) -> Option<Ro
     // of them for as long as another process could end instead, or something
     // could go that only `memory.low` protects.
     if is_machine && short.files() > spared {
-        let (kept, is_over) = match has_swap {
-            false => (0, true),
-            true => NEED.go_on(short.files()),
-        };
         if short.files() > kept.max(spared) {
             let want = usize::try_from(short.excess(pages) + ahead).unwrap_or(usize::MAX);
             let mut dropped = caches::drop_all_unused(choice, want);
@@ -1687,7 +1758,7 @@ fn take_back(choice: &Choice, short: Short, pages: u64, busy: bool) -> Option<Ro
                 return Some(Room::Made);
             }
         }
-        if !is_over {
+        if has_swap {
             return match gone {
                 0 if choice.may_deepen() => None,
                 0 => Some(Room::Soon),
@@ -1701,7 +1772,7 @@ fn take_back(choice: &Choice, short: Short, pages: u64, busy: bool) -> Option<Ro
     }
     // With swap full a look at all of memory finds next to nothing, so only
     // who is about to end a process takes one.
-    if !busy && !swaps && is_machine && to_swap() {
+    if !busy && !swaps && is_machine && swap::reclaim_rest(choice, want) > 0 {
         return Some(Room::Made);
     }
     // The looks at files so far may have been at a part of them, and what a
@@ -1714,11 +1785,27 @@ fn take_back(choice: &Choice, short: Short, pages: u64, busy: bool) -> Option<Ro
             gone += caches::drop_all_unused(choice, want - gone);
         }
         if gone >= want || gone > 0 && !has_swap {
-            NEED.end();
+            found_enough();
             return Some(Room::Made);
         }
     }
     None
+}
+
+/// Ends a process for `pages` more in `short`, unless there is room by now or
+/// an area of swap opened since [`swap::opened`] returned `areas`.
+fn end_for(short: Short, pages: u64, areas: u32) -> Room {
+    static ENDING: Mutex<()> = Mutex::new(());
+    let _ending = ENDING.lock();
+    short.empty_stocks();
+    if short.excess(pages) == 0 {
+        return Room::Made;
+    }
+    // What `swapoff` brings back is not worth a process.
+    if matches!(short, Short::Machine) && swap::reopens(areas) {
+        return Room::Soon;
+    }
+    end_one(short, pages)
 }
 
 /// Whether pages of programs go to swap before the pages of files that
@@ -1727,71 +1814,31 @@ fn take_back(choice: &Choice, short: Short, pages: u64, busy: bool) -> Option<Ro
 /// never. The last of swap goes beside the files that nobody used for a
 /// while, so that those are known once it is full.
 fn swap_first(short: Short) -> bool {
-    let has_plenty = || {
-        let swap = swap::stats();
-        swap.free > swap.total / 8
-    };
-    matches!(short, Short::Machine) && swap::may_take(None) && has_plenty()
+    matches!(short, Short::Machine) && swap::may_take(None) && !swap::is_scarce()
 }
 
-/// A time in which the machine is short of memory and has nothing left to
-/// give but pages of files that programs used a moment ago, or that a server
-/// is about to have.
-///
-/// It keeps a part of those, as Linux's MGLRU does with `min_ttl_ms`, and ends
-/// a process if that leaves too little: the programs would only read them
-/// again, and the one that took the memory would go on.
-struct Need {
-    /// When it began, and when it was last seen, in ns since boot; 0 for
-    /// never.
-    since: AtomicU64,
-    seen: AtomicU64,
-    /// The pages of files there were as it began.
-    files: AtomicU64,
+/// The time in which the machine is short of memory while swap is scarce.
+static NEED: SpinLock<Need> = SpinLock::new(Need::new());
+
+/// The pages of files that went lately for want of memory. Only kept while
+/// swap is scarce, as nobody asks for them otherwise.
+static DROPPED: Dropped<4096> = Dropped::new();
+
+fn one_in() -> u32 {
+    Dropped::<4096>::one_in(all_pages())
 }
 
-static NEED: Need = Need {
-    since: AtomicU64::new(0),
-    seen: AtomicU64::new(0),
-    files: AtomicU64::new(0),
-};
-
-impl Need {
-    /// The part of the memory that is kept for files. With a sixty-fourth, as
-    /// without swap, hundreds of processes only wait for their code.
-    const KEPT: u64 = 8;
-    /// The part of the files there were that may go, if that leaves less than
-    /// [`Need::KEPT`]. Where a program reads through a large file, new pages
-    /// come for those that go, and it never gets to this.
-    const GONE: u64 = 4;
-    /// How long it lasts before a process ends for it: a turn of the clock
-    /// over the pages that programs map, of a second at least, and half of
-    /// that to go through them. All that nobody used have gone by then.
-    const LONGEST: Duration = Duration::from_millis(1500);
-    /// How long nobody sees it before it is over. Who is short of memory
-    /// looks again after [`SOON`].
-    const APART: Duration = Duration::from_secs(1);
-
-    /// Says that it is so with `files` pages of files. Returns how many of
-    /// them are to stay, and whether it lasted for long enough to end a
-    /// process.
-    fn go_on(&self, files: u64) -> (u64, bool) {
-        let now = time::now();
-        let seen = self.seen.swap(now.as_nanos(), Ordering::Relaxed);
-        if seen == 0 || now.saturating_duration_since(Instant::from_nanos(seen)) > Self::APART {
-            self.since.store(now.as_nanos(), Ordering::Relaxed);
-            self.files.store(files, Ordering::Relaxed);
-        }
-        let had = self.files.load(Ordering::Relaxed);
-        let kept = (all_pages() / Self::KEPT).min(had - had / Self::GONE);
-        let since = Instant::from_nanos(self.since.load(Ordering::Relaxed));
-        (kept, now.saturating_duration_since(since) >= Self::LONGEST)
+/// Notes that the page `key` of a file goes for want of memory.
+pub fn file_page_dropped(key: [u64; 2]) {
+    if swap::was_scarce() {
+        DROPPED.drop_page(key, one_in());
     }
+}
 
-    /// Says that it is over: enough went that nobody used or that swap took,
-    /// or a process ends for it.
-    fn end(&self) {
-        self.seen.store(0, Ordering::Relaxed);
+/// Notes that the page `key` of a file is read from its disk.
+pub fn file_page_read(key: [u64; 2]) {
+    if swap::was_scarce() {
+        DROPPED.read_page(key, one_in(), || in_use(Kind::File));
     }
 }
 
@@ -2213,7 +2260,7 @@ fn end_one(short: Short, pages: u64) -> Room {
     }
     say_killed(short, victim, mm.as_deref());
     if matches!(short, Short::Machine) {
-        NEED.end();
+        NEED.lock().end();
     }
     end(victim);
     // Who shares its memory keeps it, too, but is not counted.

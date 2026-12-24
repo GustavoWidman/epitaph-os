@@ -22,7 +22,7 @@ use vfs::{Page, PageMap, RunSink, PAGE_SIZE};
 
 use super::{cache::page_address, Completion};
 use crate::{
-    cgroup::memory::{is_charged_to, Account, Choice, Looks, Payers},
+    cgroup::memory::{self, is_charged_to, Account, Choice, Looks, Payers},
     mm::{contents, frame, PhysAddr},
     sched,
     sync::IrqSpinLock,
@@ -331,6 +331,18 @@ impl Pages {
         });
     }
 
+    /// What names the page at `index` among all pages of files.
+    fn key(&self, index: u64) -> [u64; 2] {
+        [core::ptr::from_ref(self).addr() as u64, index]
+    }
+
+    /// Notes that the page at `index` goes for want of memory.
+    fn note_dropped(&self, index: u64) {
+        if self.payers.is_some() {
+            memory::file_page_dropped(self.key(index));
+        }
+    }
+
     /// Claims the empty slot at `index` for `page`, which `done` reads, or
     /// fails with what the slot holds. A reader that waits for the one or
     /// the other hears of a read that fails, even one that fails at once.
@@ -376,6 +388,9 @@ impl Pages {
             return Err(found(slot));
         }
         slots.insert(index, Slot::Loading(load));
+        if self.payers.is_some() {
+            memory::file_page_read(self.key(index));
+        }
         Ok(())
     }
 
@@ -591,7 +606,10 @@ impl Pages {
             };
             *visits -= 1;
             cursor = index + 1;
-            dropped += usize::from(drop_if_unused(&mut slots, index, choice, keep));
+            if drop_if_unused(&mut slots, index, choice, keep) {
+                self.note_dropped(index);
+                dropped += 1;
+            }
         };
         let hand = if is_over { 0 } else { cursor };
         self.hand.store(hand, Ordering::Relaxed);
@@ -670,6 +688,7 @@ impl Pages {
                 if Arc::ptr_eq(held, page) && Arc::strong_count(held) == 2);
             if is_unused && !mapped(page) && !keep(*index) {
                 choice.count(frame_of(page), Looks::TAKEN);
+                self.note_dropped(*index);
                 slots.remove(*index);
                 dropped += 1;
             }
@@ -774,7 +793,10 @@ impl Pages {
                 break;
             };
             cursor = index + 1;
-            dropped += usize::from(drop_if_unused(slots, index, choice, keep));
+            if drop_if_unused(slots, index, choice, keep) {
+                self.note_dropped(index);
+                dropped += 1;
+            }
         }
         self.hand.store(cursor, Ordering::Relaxed);
         dropped
