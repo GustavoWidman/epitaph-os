@@ -784,21 +784,34 @@ fn refuse_damaged() {
             load(2, INITRAMFS);
         }
     }
-    let result = load_with(&open(KERNEL), INITRAMFS, 2, KEEP_PROGRAMS);
-    if result.as_ref().map_err(io::Error::raw_os_error) != Err(Some(EOPNOTSUPP)) || !is_loaded() {
-        fail(format!("a load that keeps programs gave {result:?}"));
-    }
-    // A kernel must not say that it takes programs before it can.
-    let log = kernel_log();
-    let why = log.iter().rfind(|record| record.contains(NOT_KEPT));
-    if !why.is_some_and(|record| record.contains("it does not take programs")) {
-        fail(format!("the log on a load that keeps programs has {why:?}"));
-    }
+    refuse_programs(kernel);
     unload();
     if is_loaded() {
         fail("an unloaded kernel still shows");
     }
     must(fs::remove_file("/tmp/kernel"), "removing the last copy");
+}
+
+/// Tries to keep programs under `kernel` without its note on them, which must
+/// leave what is loaded alone. With the note it loads.
+fn refuse_programs(mut kernel: Vec<u8>) {
+    // The type and the name.
+    let note = b"\x02\0\0\0Epitaph\0";
+    let at = kernel.windows(note.len()).position(|bytes| bytes == note);
+    kernel[at.unwrap_or_else(|| fail("the kernel has no note on programs"))] = 0x55;
+    let path = "/tmp/kernel";
+    must(fs::write(path, kernel), "writing a kernel without a note");
+    let result = load_with(&open(path), INITRAMFS, 2, KEEP_PROGRAMS);
+    if result.as_ref().map_err(io::Error::raw_os_error) != Err(Some(EOPNOTSUPP)) || !is_loaded() {
+        fail(format!("a load that keeps programs gave {result:?}"));
+    }
+    let log = kernel_log();
+    let why = log.iter().rfind(|record| record.contains(NOT_KEPT));
+    if !why.is_some_and(|record| record.contains("it does not take programs")) {
+        fail(format!("the log on a load that keeps programs has {why:?}"));
+    }
+    let result = load_with(&open(KERNEL), INITRAMFS, 2, KEEP_PROGRAMS);
+    must(result, "loading a kernel that takes programs");
 }
 
 /// Has every device work until the machine is another kernel's.

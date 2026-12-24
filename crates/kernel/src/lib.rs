@@ -99,7 +99,7 @@ use crate::arch::{Arch, Cpu, CurrentArch, Paging, Platform, Serial};
 static BOOT_NOTE: Note<u32> = Note::new(NOTE_BOOT_VERSION, BOOT_INFO_VERSION);
 
 /// Tells it which records of its programs this one reads.
-#[cfg(all(target_os = "none", feature = "handover"))]
+#[cfg(target_os = "none")]
 #[used]
 #[unsafe(link_section = ".note.epitaph")]
 static HANDOVER_NOTE: Note<handover::note::Accepts> = Note::new(
