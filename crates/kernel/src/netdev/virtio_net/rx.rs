@@ -20,7 +20,7 @@ const RETRY: Duration = Duration::from_millis(20);
 
 /// What is left to do after a poll.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Left {
+pub(super) enum Left {
     /// Nothing: the queue's interrupts are back on.
     Nothing,
     /// More frames may wait.
@@ -287,7 +287,9 @@ impl Net {
 
     /// The receive thread of pair `index`, on its CPU: polls while frames
     /// keep coming, a budget at a time, then sleeps until the interrupt
-    /// finds more than one budget, or no memory for buffers.
+    /// finds more than one budget, or no memory for buffers. Between budgets
+    /// others run once its slice is over. To give way after each would leave
+    /// it one budget for every slice of a program that never rests.
     pub(super) fn poll_forever(&self, index: usize) {
         let pair = &self.pairs()[index];
         sched::current().count_as_deferred();
@@ -295,9 +297,12 @@ impl Net {
         sched::serve(
             || sched::sleep_until_woken(None, frames).then_some(()),
             |()| loop {
-                match self.poll(pair, qdisc::budget(usize::from(QUEUE_SIZE)), true) {
+                let left = self.poll(pair, qdisc::budget(usize::from(QUEUE_SIZE)), true);
+                #[cfg(feature = "ktest")]
+                let left = super::test::flood(left);
+                match left {
                     Left::Nothing => break,
-                    Left::Frames => sched::yield_now(),
+                    Left::Frames => sched::reschedule_if_needed(),
                     Left::Buffers => sched::sleep(RETRY),
                 }
             },
