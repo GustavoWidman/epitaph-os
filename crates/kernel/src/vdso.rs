@@ -31,9 +31,24 @@ use crate::{
     time::{self, Params},
 };
 
+/// The kernel of another layout has the functions at other addresses.
+#[cfg(all(not(test), feature = "handover"))]
+macro_rules! vdso_apart {
+    () => {
+        ".set VDSO_APART, 256"
+    };
+}
+#[cfg(all(not(test), not(feature = "handover")))]
+macro_rules! vdso_apart {
+    () => {
+        ".set VDSO_APART, 0"
+    };
+}
+
 #[cfg(all(not(test), target_arch = "x86_64"))]
 core::arch::global_asm!(
     include_str!("asm/vdso_x86_64.S"),
+    vdso_apart!(),
     include_str!("asm/vdso_elf.S"),
     include_str!("../../random/src/chacha/x86_64.S"),
     include_str!("asm/vdso_x86_64_text.S"),
@@ -42,6 +57,7 @@ core::arch::global_asm!(
 #[cfg(all(not(test), target_arch = "aarch64"))]
 core::arch::global_asm!(
     include_str!("asm/vdso_aarch64.S"),
+    vdso_apart!(),
     include_str!("asm/vdso_elf.S"),
     include_str!("../../random/src/chacha/aarch64.S"),
     include_str!("asm/vdso_aarch64_text.S"),

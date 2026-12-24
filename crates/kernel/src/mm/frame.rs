@@ -42,13 +42,15 @@ pub enum FrameState {
 }
 
 const _: () = assert!(size_of::<PageInfo>() == FRAME_NOTE_SIZE);
+// The kernel of another layout has the fields in another order.
+const _: () = assert!((core::mem::offset_of!(PageInfo, state) != 4) == cfg!(feature = "handover"));
 
 /// Per-frame metadata, indexed by physical frame number.
 ///
 /// `state`, `order` and the free-list links change only under the allocator
 /// lock. `refcount` counts owners of an allocated block and is touched
 /// without the lock.
-#[repr(C)]
+#[cfg_attr(not(feature = "handover"), repr(C))]
 pub struct PageInfo {
     refcount: AtomicU32,
     state: AtomicU8,
