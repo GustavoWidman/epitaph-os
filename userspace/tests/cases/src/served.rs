@@ -838,10 +838,13 @@ impl Server {
         let (hook, calls) = (server.hook.clone(), server.calls.clone());
         server.thread = Some(thread::spawn(move || {
             while let Some(call) = take_until(&device, &mut room, ends) {
-                lock(&calls).push(call.clone());
                 let answer = {
+                    // Whoever sees the request there and sets another hook then
+                    // waits until this one has seen it.
+                    let mut hook = lock(&hook);
+                    lock(&calls).push(call.clone());
                     let mut tree = lock(&tree);
-                    let own = lock(&hook)(&call, &mut tree);
+                    let own = hook(&call, &mut tree);
                     own.unwrap_or_else(|| tree.answer(&call))
                 };
                 // A wrong answer is refused, which the test looks at with
