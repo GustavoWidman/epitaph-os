@@ -40,6 +40,17 @@ impl KernelLog {
         }
     }
 
+    /// The bytes that a task left of its stack in the kernel, for each that
+    /// left less than a page. Only Epitaph with debug assertions says so.
+    pub fn short_stacks(&mut self) -> Vec<usize> {
+        let mut left = Vec::new();
+        while let Some(message) = self.next() {
+            let bytes = message.strip_prefix("Epitaph task stack bytes left=");
+            left.extend(bytes.and_then(|bytes| bytes.parse::<usize>().ok()));
+        }
+        left
+    }
+
     /// Waits for the message that `why`, which is what ran out of memory,
     /// ended the process `pid` called `name`, and fails unless it says what
     /// Linux does. Returns how many KiB of its own the process had in memory.

@@ -30,7 +30,7 @@ use net::{
 
 use super::{Count, Interface};
 use crate::{
-    inet,
+    inet, irq,
     namespace::Net,
     percpu::{self, MAX_CPUS},
     sched::timer::{self, Expiry, TimerKey},
@@ -260,7 +260,9 @@ fn resolve_pending(interface: &Interface, addr: IpAddr, packet: Pending) -> Opti
             for _ in 0..dropped {
                 interface.count(Count::SendDropped);
             }
-            super::ethernet::solicit(interface, addr, None);
+            // The question is a send within the one that waits for the answer,
+            // which is more than a task deep in a system call has room for.
+            irq::with_room(|| super::ethernet::solicit(interface, addr, None));
             None
         }
         Resolve::Dropped(_) => {
