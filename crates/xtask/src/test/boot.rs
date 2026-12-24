@@ -657,11 +657,17 @@ impl Session {
         // files without being asked.
         let journal = (boot.kind == BootKind::Image(Image::Services))
             .then(|| "epitaph.journal-writer=1".to_string());
+        // Linux copies a tree before it counts its mounts, and no kill frees
+        // them. Twice as many as a namespace may have by default are more than
+        // the memory of this boot, and Linux panics.
+        let mounts = (kernel == Kernel::Linux && boot.kind == BootKind::Image(Image::Pressure))
+            .then(|| "sysctl.fs.mount-max=50000".to_string());
         let options = options
             .chain(emulated)
             .chain(terminal)
             .chain(journal)
             .chain(first)
+            .chain(mounts)
             .chain(more);
         let options: Vec<String> = options.collect();
         let mut options = options.join(" ");
