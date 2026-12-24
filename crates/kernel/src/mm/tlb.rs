@@ -22,9 +22,11 @@
 //! interrupts it, and waits until every target has flushed. While it
 //! waits, and while any CPU spins on a lock, it serves requests sent to
 //! itself, so two CPUs that shoot at each other, or a target spinning on a
-//! lock the sender holds, cannot deadlock. Only the CPUs that translate
-//! through a user root get a request for it. On the others its entries stop
-//! being current.
+//! lock the sender holds, cannot deadlock. It takes no interrupts meanwhile:
+//! the handler of one may shoot as well, for a large buffer that it frees,
+//! and would put its request in the slots of the one that waits. Only the
+//! CPUs that translate through a user root get a request for it. On the
+//! others its entries stop being current.
 //!
 //! On `aarch64` the TLB maintenance instructions can broadcast to every CPU,
 //! so only leaving a root that is about to be freed needs a request. They
@@ -519,6 +521,8 @@ fn shoot(scope: Scope, pages: Pages, action: Action) {
     if targets == 0 {
         return;
     }
+    // Until the request is out of the slots again.
+    let interrupts = CurrentArch::cpu().disable_interrupts();
     let me = percpu::this().id;
     request
         .remaining
@@ -533,6 +537,7 @@ fn shoot(scope: Scope, pages: Pages, action: Action) {
         poll();
         spin_loop();
     }
+    CurrentArch::cpu().restore_interrupts(interrupts);
 }
 
 /// Serves the shootdowns other CPUs sent this one, stops if one of them
