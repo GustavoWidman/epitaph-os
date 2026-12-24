@@ -19,7 +19,7 @@ use core::{
 };
 
 use abi::Errno;
-use handover::parts::Contents;
+use handover::{note::VDSO_DATA, parts::Contents};
 use spin::Once;
 
 use crate::{
@@ -57,8 +57,8 @@ unsafe extern "C" {
     static vdso_rt_sigreturn: u8;
 }
 
-/// The data page, as the vDSO reads it. `seq` is odd while the kernel
-/// writes the rest.
+/// The data page, as the vDSO reads it, in the version [`VDSO_DATA`]. `seq` is odd
+/// while the kernel writes the rest.
 #[repr(C)]
 struct Data {
     seq: AtomicU32,
@@ -127,11 +127,6 @@ const CLOCK_GETTIME: &[u32] = &[
     0x0000_e4b8, // mov eax, 228
     0xc305_0f00, // the rest of it; syscall; ret
 ];
-
-/// The version of [`Data`], for a kernel that goes on with the page of
-/// another one. It goes up with a change to a field that is there. One that is
-/// new comes behind them and leaves it.
-const LAYOUT: u32 = 1;
 
 struct Vdso {
     /// The data page, then the image.
@@ -209,7 +204,9 @@ static KEPT: Once<Vec<(Arc<KeptPages>, &'static Data)>> = Once::new();
 /// Whether this kernel can write the data page of `pages`, if they are a vDSO.
 pub fn knows(pages: &KeptPages) -> bool {
     match pages.contents() {
-        Contents::Vdso(layout) => *layout == LAYOUT,
+        Contents::Vdso(version) => {
+            (VDSO_DATA.oldest.into()..=VDSO_DATA.newest.into()).contains(version)
+        }
         Contents::File(_) => true,
     }
 }
@@ -280,7 +277,17 @@ impl Vdso {
 pub fn recorded(serial: u64) -> Option<(u32, u64)> {
     let vdso = get().ok()?;
     let len = (vdso.pages.len() * PAGE_SIZE) as u64;
-    (vdso.pages.serial() == serial).then_some((LAYOUT, len))
+    (vdso.pages.serial() == serial).then_some((VDSO_DATA.newest.into(), len))
+}
+
+/// The versions of the data pages that programs may have.
+pub fn versions() -> Vec<u16> {
+    let kept = KEPT.get().into_iter().flatten();
+    let kept = kept.filter_map(|(pages, _)| match pages.contents() {
+        Contents::Vdso(version) => u16::try_from(*version).ok(),
+        Contents::File(_) => None,
+    });
+    kept.chain([VDSO_DATA.newest]).collect()
 }
 
 /// Maps the vDSO into the address space of a new image and returns where its

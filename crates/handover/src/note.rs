@@ -14,6 +14,20 @@ use crate::{
     section::{Reads, Section},
 };
 
+/// The data page of the vDSO, which has a version like a section but is none:
+/// it stays where programs have it, and each kernel after writes it. It
+/// changes with a field that is there. A new one comes behind the others and
+/// leaves it.
+pub const VDSO_DATA: Reads = Reads {
+    kind: 1 << 16,
+    name: "the vDSO's data page",
+    oldest: 1,
+    newest: 1,
+};
+
+/// The sections and the vDSO.
+const ENTRIES: usize = READS.len() + 1;
+
 const X86_64: u16 = 62;
 const HEAD: usize = 8;
 const ENTRY: usize = 8;
@@ -27,7 +41,7 @@ pub struct Accepts {
     /// How many bytes the kernel notes on a frame. The notes take the place
     /// of the last kernel's, so they cannot be longer.
     frame_note_size: u32,
-    sections: [Versions; READS.len()],
+    sections: [Versions; ENTRIES],
 }
 
 /// The kind of a section, and the versions of it that the kernel reads.
@@ -46,13 +60,18 @@ impl Accepts {
             kind: 0,
             oldest: 0,
             newest: 0,
-        }; READS.len()];
+        }; ENTRIES];
         let mut at = 0;
-        while at < READS.len() {
+        while at < ENTRIES {
+            let reads = if at < READS.len() {
+                READS[at]
+            } else {
+                VDSO_DATA
+            };
             sections[at] = Versions {
-                kind: READS[at].kind,
-                oldest: READS[at].oldest,
-                newest: READS[at].newest,
+                kind: reads.kind,
+                oldest: reads.oldest,
+                newest: reads.newest,
             };
             at += 1;
         }
@@ -86,8 +105,14 @@ pub enum Unfit {
 }
 
 /// Compares the value of a kernel's note with what this kernel writes for a
-/// CPU of the architecture `machine`, by its number in ELF files.
-pub fn check(note: Option<&[u8]>, machine: u16, frame_note_size: u32) -> Result<(), Unfit> {
+/// CPU of the architecture `machine`, by its number in ELF files, and with the
+/// versions of the [`VDSO_DATA`] that programs may have.
+pub fn check(
+    note: Option<&[u8]>,
+    machine: u16,
+    frame_note_size: u32,
+    vdso: &[u16],
+) -> Result<(), Unfit> {
     let note = note.ok_or(Unfit::NoNote)?;
     let (head, sections) = note.split_at_checked(HEAD).ok_or(Unfit::Damaged)?;
     let (sections, rest) = sections.as_chunks::<ENTRY>();
@@ -108,13 +133,13 @@ pub fn check(note: Option<&[u8]>, machine: u16, frame_note_size: u32) -> Result<
         _ => X86Registers::KIND,
     };
     let written = READS.iter().filter(|section| section.kind != of_others);
-    for section in written {
+    let written = written.map(|section| (section, section.newest));
+    for (section, writes) in written.chain(vdso.iter().map(|&version| (&VDSO_DATA, version))) {
         let reads = sections
             .iter()
             .map(|entry| versions(entry, section.name))
             .find(|reads| reads.kind == section.kind)
             .ok_or(Unfit::Unknown(section.name))?;
-        let writes = section.newest;
         if !(reads.oldest..=reads.newest).contains(&writes) {
             return Err(Unfit::Versions { reads, writes });
         }

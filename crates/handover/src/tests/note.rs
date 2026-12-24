@@ -1,7 +1,7 @@
 use crate::{
-    note::{check, Accepts, Unfit},
+    note::{check, Accepts, Unfit, VDSO_DATA},
     parts::{Aarch64Registers, Clock, X86Registers, READS},
-    section::Section,
+    section::{Reads, Section},
 };
 
 const X86_64: u16 = 62;
@@ -11,7 +11,7 @@ const AARCH64: u16 = 183;
 /// `versions` gives; none are left out.
 fn note(versions: impl Fn(u32) -> Option<(u16, u16)>) -> Vec<u8> {
     let mut note = [1u32, 16].map(u32::to_le_bytes).concat();
-    for section in READS {
+    for section in entries() {
         if let Some((oldest, newest)) = versions(section.kind) {
             note.extend(section.kind.to_le_bytes());
             note.extend([oldest, newest].map(u16::to_le_bytes).concat());
@@ -20,13 +20,17 @@ fn note(versions: impl Fn(u32) -> Option<(u16, u16)>) -> Vec<u8> {
     note
 }
 
+fn entries() -> impl Iterator<Item = &'static Reads> {
+    READS.iter().chain([&VDSO_DATA])
+}
+
 fn present(kind: u32) -> Option<(u16, u16)> {
-    let section = READS.iter().find(|section| section.kind == kind)?;
+    let section = entries().find(|section| section.kind == kind)?;
     Some((section.oldest, section.newest))
 }
 
 fn on_both(note: &[u8]) -> [Result<(), Unfit>; 2] {
-    [X86_64, AARCH64].map(|machine| check(Some(note), machine, 16))
+    [X86_64, AARCH64].map(|machine| check(Some(note), machine, 16, &[VDSO_DATA.newest]))
 }
 
 #[test]
@@ -49,7 +53,7 @@ fn a_later_kernel_takes_them_too() {
 
 #[test]
 fn what_does_not_fit_has_a_name() {
-    assert_eq!(check(None, X86_64, 16), Err(Unfit::NoNote));
+    assert_eq!(check(None, X86_64, 16, &[]), Err(Unfit::NoNote));
     let whole = note(present);
     for cut in [0, 7, 9, whole.len() - 1] {
         assert_eq!(on_both(&whole[..cut]), [Err(Unfit::Damaged); 2], "{cut}");
@@ -93,5 +97,21 @@ fn only_registers_of_the_cpu_count() {
     assert_eq!(
         on_both(&without(Aarch64Registers::KIND)),
         [Ok(()), no_aarch64]
+    );
+}
+
+/// A program may have the vDSO of a kernel before this one.
+#[test]
+fn each_vdso_counts() {
+    let note = note(|kind| match kind == VDSO_DATA.kind {
+        true => Some((2, 4)),
+        false => present(kind),
+    });
+    let on = |versions: &[u16]| check(Some(&note), X86_64, 16, versions);
+    assert_eq!(on(&[4, 2]), Ok(()));
+    let why = on(&[3, 1]).unwrap_err().to_string();
+    assert_eq!(
+        why,
+        "it reads the vDSO's data page 2 to 4, and this kernel writes 1"
     );
 }

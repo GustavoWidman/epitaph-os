@@ -31,11 +31,11 @@ pub fn kernel(file: &[u8]) -> Result<KernelImage<'_>, &'static str> {
     Ok(image)
 }
 
-/// Whether the programs of this kernel can go on under the one in `image`, and
-/// if not, why.
-pub fn takes_programs(image: &KernelImage<'_>) -> Result<(), Unfit> {
+/// Whether the programs of this kernel, with the versions `vdso` of its data
+/// page, can go on under the one in `image`, and if not, why.
+pub fn takes_programs(image: &KernelImage<'_>, vdso: &[u16]) -> Result<(), Unfit> {
     let note = image.note(NOTE_HANDOVER);
-    note::check(note, Machine::THIS.number(), FRAME_NOTE_SIZE as u32)
+    note::check(note, Machine::THIS.number(), FRAME_NOTE_SIZE as u32, vdso)
 }
 
 /// The command line as the loader passes one: its printable ASCII, with `?`
