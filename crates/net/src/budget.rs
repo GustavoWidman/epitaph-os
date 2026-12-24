@@ -59,6 +59,23 @@ impl<const CPUS: usize> Budget<CPUS> {
         self.shared.0.fetch_add(sum, Relaxed);
     }
 
+    /// Whether the pages are past the highest mark. Only `cpu` itself may ask, as
+    /// for [`Self::count`].
+    pub fn is_full(&self, cpu: usize) -> bool {
+        let most = self.marks[2].load(Relaxed) as isize;
+        if self.shared.0.load(Relaxed) + self.spare.load(Relaxed) as isize <= most {
+            return false;
+        }
+        // Near the mark, what this CPU has in its own count must not decide.
+        let own = &self.own[cpu].0;
+        let sum = own.load(Relaxed);
+        if sum != 0 {
+            own.store(0, Relaxed);
+            self.shared.0.fetch_add(sum, Relaxed);
+        }
+        self.shared.0.load(Relaxed) > most
+    }
+
     /// Counts `pages` fewer, from anywhere.
     pub fn give_back(&self, pages: usize) {
         self.shared.0.fetch_sub(pages as isize, Relaxed);
@@ -133,6 +150,27 @@ mod tests {
         assert_eq!((budget.sum(), error(&budget)), (101, 0));
         budget.give_back(101);
         assert_eq!(budget.sum(), 0);
+    }
+
+    #[test]
+    fn it_is_full_past_the_highest_mark_whatever_a_cpu_keeps() {
+        let budget = Budget::<CPUS>::new();
+        budget.set_marks([600, 800, 1200], CPUS);
+        assert!(!budget.is_full(0));
+        budget.count(0, 1200);
+        assert!(!budget.is_full(0));
+        // One page that stays with the CPU.
+        budget.count(0, 1);
+        assert!(budget.is_full(0) && budget.is_full(5));
+        // The same the other way round: it does not stay full.
+        budget.count(5, -1);
+        assert!(!budget.is_full(5) && !budget.is_full(0));
+
+        // What the others keep is less than an eighth.
+        (1..CPUS).for_each(|cpu| budget.count(cpu, -18));
+        budget.count(0, 100);
+        assert!(budget.is_full(0));
+        assert!(budget.sum() >= 1200 - 1200 / 8, "{}", budget.sum());
     }
 
     #[test]
