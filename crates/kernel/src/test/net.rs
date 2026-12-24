@@ -4,6 +4,7 @@
 
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use core::{
+    hint::black_box,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
@@ -24,7 +25,7 @@ use net::{
         protocol::UDP,
         tcp::{self, Flags},
     },
-    Bytes, Payload,
+    Bytes, Packet, Payload,
 };
 use spin::Once;
 
@@ -41,10 +42,10 @@ use crate::{
     netdev::{
         self,
         above::bridge_of,
-        bridge, config,
+        backlog, bridge, config,
         doorbell::{self, Bell},
         ethernet as link, flags, links, macvlan, neighbor,
-        qdisc::{Outgoing, Pending},
+        qdisc::{self, Outgoing, Pending},
         transmit, wireguard, Address, Device, Frame, Interface, Offloads, Port, ETHERNET_MTU,
     },
     percpu::{self, CpuSet},
@@ -79,6 +80,7 @@ pub(super) const TESTS: &[Test] = &[
     ("last_snapshot_in_interrupt", last_snapshot_in_interrupt),
     ("numbers_do_not_repeat", numbers_do_not_repeat),
     ("told_once_of_a_cut_packet", told_once_of_a_cut_packet),
+    ("hops_leave_the_task", hops_leave_the_task),
     ("closed_connections_limits", closed_connections_limits),
     ("merged_segments_pass_through", merged_segments_pass_through),
     ("merged_segments_too_big", merged_segments_too_big),
@@ -361,7 +363,7 @@ fn held_packets_bounded() -> TestResult {
     let body = Bytes::from_vec(vec![0x5a; 1400]);
     for n in 0..4_000u32 {
         let target = IpAddr::V4(Ipv4Addr::from(u32::from(Ipv4Addr::new(10, 9, 64, 0)) + n));
-        let packet = net::Packet::new(
+        let packet = Packet::new(
             &[0x45; 20],
             Payload::from_bytes(body.clone()),
             Checksum::Unchecked,
@@ -1019,6 +1021,64 @@ fn told_once_of_a_cut_packet() -> TestResult {
     link::send(&interface, PEER_MAC, packet);
     let told = card.told.lock().clone();
     check(told == [COUNT], "the card was not told once of all frames")
+}
+
+/// A card that sends nothing, and counts the frames that it was given on the
+/// interrupt stack and on that of a task.
+#[derive(Default)]
+struct Standing {
+    interrupt: AtomicUsize,
+    task: AtomicUsize,
+}
+
+impl Device for Standing {
+    fn transmit(&self, _frame: Frame) {
+        let frames = match irq::on_stack() {
+            true => &self.interrupt,
+            false => &self.task,
+        };
+        frames.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn offloads(&self) -> Offloads {
+        Offloads::default()
+    }
+
+    fn set_receive_mode(&self, _promiscuous: bool, _all_multicast: bool) {}
+}
+
+/// Has `work` find less of the stack free than a frame needs to go on at once.
+#[inline(never)]
+fn far_down(work: impl FnOnce()) {
+    let above = [0u8; 24 << 10];
+    black_box(&above);
+    work();
+    black_box(&above);
+}
+
+/// What a task sends by a lower interface goes on on the interrupt stack, also
+/// after a frame that came with little of that free and found the queue full.
+fn hops_leave_the_task() -> TestResult {
+    let device = Arc::new(Standing::default());
+    let card = netdev::add_ethernet(device.clone(), MAC, ETHERNET_MTU, ETHERNET_MTU);
+    card.set_carrier(true);
+    Net::INITIAL
+        .change(|draft| draft.set_flags(card.index, flags::UP))
+        .map_err(|_| "the card does not come up")?;
+    let send = || {
+        let header = ethernet::Header::new(PEER_MAC, MAC, ethertype::ARP);
+        let payload = Payload::from_bytes(Bytes::from_vec(vec![0; 28]));
+        backlog::send(&card.port, Frame::new(header, Packet::from_pieces(payload)));
+    };
+    let counts = || [&device.interrupt, &device.task].map(|count| count.load(Ordering::Relaxed));
+    let (before, limit) = (counts(), qdisc::BACKLOG.swap(0, Ordering::Relaxed));
+    irq::with_room(|| far_down(send));
+    qdisc::BACKLOG.store(limit, Ordering::Relaxed);
+    check(counts() == before, "a full queue took a frame")?;
+    send();
+    let [interrupt, task] = counts();
+    check(task == 0, "a frame went on on the stack of a task")?;
+    check(interrupt == before[0] + 1, "a frame did not go on")
 }
 
 /// Those of the first network namespace leave no room for others and take none
