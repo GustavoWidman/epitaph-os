@@ -77,7 +77,6 @@ impl KernelStack {
             pages,
             _charge: Charge::new(Kind::Stack, pages),
         };
-        #[cfg(debug_assertions)]
         room::begin(&stack);
         stack
     }
@@ -95,7 +94,6 @@ impl KernelStack {
 
 impl Drop for KernelStack {
     fn drop(&mut self) {
-        #[cfg(debug_assertions)]
         room::end(self);
         if self.pages == TASK_STACK_PAGES {
             let mut cache = CACHE.lock();
@@ -110,40 +108,51 @@ impl Drop for KernelStack {
     }
 }
 
-/// Whether a task leaves enough of its stack, which a kernel with debug
-/// assertions looks at once the task is gone, as Linux does with
-/// `DEBUG_STACK_USAGE`.
-#[cfg(debug_assertions)]
+/// What a thread leaves of its stack, which the kernel looks at once the
+/// thread is gone, as Linux does with `DEBUG_STACK_USAGE`: that of the few
+/// threads with a large stack, and that of a task with debug assertions alone,
+/// as there are many.
 mod room {
     use core::slice;
 
-    use super::{KernelStack, PAGE_SIZE, TASK_STACK_PAGES};
+    use super::{KernelStack, LARGE_STACK_PAGES, PAGE_SIZE, TASK_STACK_PAGES};
     use crate::log;
 
-    /// What a stack holds where its task never was.
+    /// What a stack holds where its thread never was.
     const UNTOUCHED: u64 = 0x7374_6163_6b20_6f6b;
-
-    const WORDS: usize = TASK_STACK_PAGES * PAGE_SIZE / 8;
 
     /// A task that leaves less is close to the end of its stack: a compiler
     /// that lays the frames of the same code out otherwise may use it up.
+    #[cfg(debug_assertions)]
     const SPARE: usize = PAGE_SIZE;
 
+    fn looks_at(stack: &KernelStack) -> bool {
+        let of_task = stack.pages == TASK_STACK_PAGES;
+        stack.pages == LARGE_STACK_PAGES || of_task && cfg!(debug_assertions)
+    }
+
     pub fn begin(stack: &KernelStack) {
-        if stack.pages != TASK_STACK_PAGES {
-            return;
+        if looks_at(stack) {
+            let words = stack.pages * PAGE_SIZE / 8;
+            // SAFETY: the stack is mapped, and no thread has it yet.
+            unsafe { slice::from_raw_parts_mut(stack.bottom.as_ptr::<u64>(), words) }
+                .fill(UNTOUCHED);
         }
-        // SAFETY: the stack is mapped, and no task has it yet.
-        unsafe { slice::from_raw_parts_mut(stack.bottom.as_ptr::<u64>(), WORDS) }.fill(UNTOUCHED);
     }
 
     pub fn end(stack: &KernelStack) {
-        if stack.pages != TASK_STACK_PAGES {
+        if !looks_at(stack) {
             return;
         }
-        // SAFETY: the stack is mapped, and its task is gone.
-        let words = unsafe { slice::from_raw_parts(stack.bottom.as_ptr::<u64>(), WORDS) };
+        let words = stack.pages * PAGE_SIZE / 8;
+        // SAFETY: the stack is mapped, and its thread is gone.
+        let words = unsafe { slice::from_raw_parts(stack.bottom.as_ptr::<u64>(), words) };
         let left = 8 * words.iter().take_while(|&&word| word == UNTOUCHED).count();
+        if stack.pages == LARGE_STACK_PAGES {
+            log!(Info, "Epitaph large stack bytes left={left}");
+            return;
+        }
+        #[cfg(debug_assertions)]
         if left < SPARE {
             log!(Debug, "Epitaph task stack bytes left={left}");
         }
