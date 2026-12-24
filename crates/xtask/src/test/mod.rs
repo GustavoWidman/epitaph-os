@@ -604,9 +604,9 @@ fn exclude<'a>(boots: &mut Vec<Boot>, filters: &'a [String], skip: &[String]) ->
     unmatched
 }
 
-/// Tests that run only together: what the host does, and the guest's end of
-/// it.
-const PAIRS: [[&str; 2]; 7] = [
+/// Tests that run only together: what the host does and the guest's end of it,
+/// and a step with the one before.
+const PAIRS: [[&str; 2]; 9] = [
     ["disk::vfat_host", "disk::vfat"],
     ["usbnet::hostfwd_host", "usbnet::hostfwd"],
     ["e1000e::hostfwd_host", "e1000e::hostfwd"],
@@ -614,6 +614,8 @@ const PAIRS: [[&str; 2]; 7] = [
     [net::HOSTFWD_TEST, "net::hostfwd"],
     ["console::console_input", "ktest::console::echo"],
     ["nixos::beside_disk", "nixos::beside"],
+    ["nixos::switch_home", "nixos::switch_home_back"],
+    ["nixos::switch_scripts", "nixos::switch_scripts_back"],
 ];
 
 /// Measurements that judge nothing and take long, and boots that need the
