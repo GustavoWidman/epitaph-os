@@ -128,6 +128,7 @@ impl TcpSocket {
         let mut given = None;
         let result = {
             let mut state = self.state.lock();
+            state.look_for_memory();
             self.may_send(&mut state).map(|()| {
                 let mut left = pieces.len();
                 for piece in pieces.drain(..) {

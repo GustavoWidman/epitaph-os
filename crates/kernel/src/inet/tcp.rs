@@ -38,7 +38,7 @@ use super::{
     diag::Shown,
     errno,
     filter::Filter,
-    memory::Share,
+    memory::{self, Share},
     needs_scope, now,
     pair::{self, End, Given, Pair, Wish},
     ports::{Held, Hold, Holder, ReuseportGroup, Taker},
@@ -428,6 +428,15 @@ impl State {
         if connection.state().synchronized() {
             let at = now();
             pair.take(|bytes| connection.take_over(at, bytes));
+        }
+    }
+
+    /// Has the connection know whether there is memory for more in its queues.
+    /// Comes before whatever may add to them.
+    #[inline]
+    fn look_for_memory(&mut self) {
+        if let Phase::Connected(connection) = &mut self.phase {
+            connection.is_short = memory::tcp_is_full();
         }
     }
 
@@ -871,8 +880,7 @@ impl TcpSocket {
         };
         match &state.pair {
             Some(pair) if self.goes_straight(state) => {
-                let room = connection.config.send_buffer + pair.room();
-                room.saturating_sub(pair.unread(connection.written_to()))
+                pair_room(pair, connection).saturating_sub(pair.unread(connection.written_to()))
             }
             _ if state.options.notsent_lowat != 0
                 && connection.unsent() >= state.options.notsent_lowat as usize =>
@@ -1297,6 +1305,7 @@ impl TcpSocket {
             let mut out = Queue::new(&self.net);
             let step = {
                 let mut state = self.state.lock();
+                state.look_for_memory();
                 let left = source.slice(sent..total);
                 let direct = if flags.urgent {
                     None
@@ -1411,8 +1420,8 @@ impl TcpSocket {
         }
         if space < len {
             pair.call_below(writable_below(pair, connection));
-            let room = connection.config.send_buffer + pair.room();
-            space = room.saturating_sub(pair.unread(connection.written_to()));
+            let unread = pair.unread(connection.written_to());
+            space = pair_room(pair, connection).saturating_sub(unread);
         }
         Some(space.min(len))
     }
@@ -1507,7 +1516,7 @@ impl TcpSocket {
             return Ok(0);
         }
         let take = match connection.send_space() {
-            1.. if flags.whole => source.len(),
+            1.. if flags.whole && !connection.is_short => source.len(),
             space => space.min(source.len()),
         };
         if take > 0 || source.len() == 0 {
@@ -2654,6 +2663,9 @@ impl TcpSocket {
                 let data = keep.saturating_sub(segment.header.header_len);
                 segment.payload.truncate(data);
             }
+            if !segment.payload.is_empty() {
+                state.look_for_memory();
+            }
             if state.is_refused() && state.is_opened_by(segment) {
                 // What is dropped comes again, with the data that it had.
                 self.refuse(&mut state, out)
@@ -3015,7 +3027,21 @@ impl TcpSocket {
 /// socket writable: those past its receive buffer take at most two thirds of
 /// the send buffer, as Linux's `sk_stream_is_writeable` has it.
 fn writable_below(pair: &End, connection: &Connection) -> usize {
-    pair.room() + connection.config.send_buffer / 3 * 2 + 1
+    match connection.is_short {
+        true => pair_room(pair, connection),
+        false => pair.room() + connection.config.send_buffer / 3 * 2 + 1,
+    }
+}
+
+/// How many bytes the program at the other end of a pair may leave unread: what
+/// both buffers hold, or a little if there is no memory for more. Its next read
+/// then makes room.
+fn pair_room(pair: &End, connection: &Connection) -> usize {
+    let room = connection.config.send_buffer + pair.room();
+    match connection.is_short {
+        true => room.min(tcp::LEAST_SEND),
+        false => room,
+    }
 }
 
 /// What a send takes its bytes from.

@@ -259,12 +259,11 @@ pub fn netstat(net: &Net, out: &mut Lines) {
             ("TCPTimeWaitOverflow", get(Stat::TimeWaitOverflow)),
             ("TCPAbortOnMemory", get(Stat::TcpAbortOnMemory)),
             ("TCPReqQFullDrop", get(Stat::RequestQueueFull)),
-            // There are no SYN cookies or TCP receive memory reservations.
-            // A full advertised window is a separate event.
+            // There are no SYN cookies.
             ("SyncookiesSent", 0),
             ("SyncookiesRecv", 0),
             ("SyncookiesFailed", 0),
-            ("TCPRcvQDrop", 0),
+            ("TCPRcvQDrop", get(Stat::ReceiveDrop)),
             ("TCPTimeouts", get(Stat::Timeout)),
             ("TCPLossProbes", get(Stat::LossProbe)),
             ("TCPLossProbeRecovery", get(Stat::LossProbeRecovery)),

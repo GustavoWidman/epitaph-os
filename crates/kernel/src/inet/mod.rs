@@ -1376,6 +1376,7 @@ impl net::tcp::Output for From<'_, '_> {
             Counter::LossProbeRecovery => Stat::LossProbeRecovery,
             Counter::OutOfOrder => Stat::OutOfOrder,
             Counter::OutOfOrderDrop => Stat::OutOfOrderDrop,
+            Counter::ReceiveDrop => Stat::ReceiveDrop,
             Counter::ZeroWindowDrop => Stat::ZeroWindowDrop,
             Counter::WindowProbe => Stat::WindowProbe,
             Counter::KeepAlive => Stat::KeepAlive,
