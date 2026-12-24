@@ -25,6 +25,9 @@ const INITIAL_RTO: Duration = Duration::from_secs(1);
 /// Linux's `TCP_RTO_MIN` and `TCP_RTO_MAX`.
 const MIN_RTO: Duration = Duration::from_millis(200);
 const MAX_RTO: Duration = Duration::from_secs(120);
+/// The timers of connections go off at multiples of this, like those of Linux
+/// with 250 ticks per second.
+const TIMER_STEP: Duration = Duration::from_millis(4);
 /// How long `TCP_CORK` or `MSG_MORE` may hold a partial segment.
 const CORK_TIMEOUT: Duration = Duration::from_millis(200);
 /// How often at most a segment without data that is out of place gets an
@@ -924,12 +927,29 @@ impl Connection {
 
     /// When [`Connection::on_timer`] wants to run next.
     pub fn deadline(&self) -> Option<Instant> {
+        self.deadline_in_steps()
+            .into_iter()
+            .chain(self.acks.held_until())
+            .min()
+    }
+
+    /// When to run [`Connection::on_timer`] next. Many connections with data on
+    /// its way want that every few milliseconds, each at a time of its own, and
+    /// in a virtual machine an interrupt for each can cost more than what it
+    /// does. So they wait for the next [`TIMER_STEP`], which they have in common.
+    /// Only an acknowledgment that is held back for a millisecond at most cannot.
+    pub fn wakes_at(&self) -> Option<Instant> {
+        let step = self.deadline_in_steps().map(|at| at.round_up(TIMER_STEP));
+        step.into_iter().chain(self.acks.held_until()).min()
+    }
+
+    /// The first of the deadlines that may wait for a step.
+    fn deadline_in_steps(&self) -> Option<Instant> {
         [
             self.rto_at,
             self.flight.look_at(),
             self.user_deadline(),
             self.ack_at,
-            self.acks.held_until(),
             self.persist_at,
             self.keepalive_at,
             self.close_at,
@@ -3380,6 +3400,26 @@ mod tests {
         assert_eq!(tx.snd_una, tx.snd_max);
         assert_eq!(tx.ssthresh, before / 2);
         assert_eq!(tx.recovery, None);
+    }
+
+    #[test]
+    fn timers_wait_for_a_common_step() {
+        let (mut tx, mut rx) = far_apart(Config::default());
+        assert_eq!(tx.wakes_at(), None);
+        let sent = stream(&mut tx, 10);
+        assert_eq!(tx.deadline(), Some(millis(42)));
+        assert_eq!(tx.wakes_at(), Some(millis(44)));
+        // One that is due at a step does not wait for the next.
+        let (mut tx, _) = far_apart(Config::default());
+        stream_at(&mut tx, millis(2), 10);
+        assert_eq!(tx.wakes_at(), Some(millis(44)));
+        // What says how much arrived is not held back for longer.
+        rx.input(millis(20), &sent[0], &mut Vec::new());
+        for segment in &sent[2..] {
+            rx.input(millis(20), segment, &mut Vec::new());
+        }
+        assert!(rx.acks.held_until().is_some());
+        assert_eq!(rx.wakes_at(), rx.acks.held_until());
     }
 
     #[test]
