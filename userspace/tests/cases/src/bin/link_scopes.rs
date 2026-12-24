@@ -10,6 +10,7 @@ use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSo
 use std::os::fd::OwnedFd;
 use std::time::Duration;
 
+use cases::cputime::clock;
 use cases::identity::expect;
 use cases::namespaces::must;
 use cases::net::{self, get_int, set_int, AF_INET6, SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET};
@@ -19,6 +20,7 @@ use cases::raw::{EADDRNOTAVAIL, EINVAL, ENODEV};
 const SO_REUSEADDR: i32 = 2;
 const SO_BINDTOIFINDEX: i32 = 62;
 const IPPROTO_ICMPV6: i32 = 58;
+const CLOCK_MONOTONIC_COARSE: i32 = 6;
 
 const HERE: &str = "fe80::1";
 const THERE: &str = "fe80::99";
@@ -187,8 +189,13 @@ impl Links {
         talks(&pairs[1].0, &pairs[1].1, b"gh");
         talks(&pairs[0].0, &pairs[0].1, b"ij");
 
-        // One that waits after its end does so on its own link.
+        // One that waits after its end does so on its own link. It makes way
+        // for another if it has seen a timestamp. Linux keeps the second at
+        // which that was, by the clock of the timer tick, and takes 0 for none.
         let [(client, mut server), (near, far)] = pairs;
+        eventually("the first second of the clock", || {
+            clock(CLOCK_MONOTONIC_COARSE).as_secs() > 0
+        });
         drop(client);
         expect(must(server.read(&mut [0]), "a read"), 0, "the end");
         drop(server);
