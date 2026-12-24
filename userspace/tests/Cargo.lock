@@ -186,6 +186,7 @@ version = "0.1.0"
 dependencies = [
  "cases",
  "dbus",
+ "epitaph",
  "fuse",
 ]
 

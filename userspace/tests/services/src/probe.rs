@@ -15,6 +15,7 @@
 //!   `io-pressure` and `memory-pressure` try programming the other two.
 //! - `bind:tcp:<address>` and `bind:udp:<address>` bind a socket.
 //! - `leave` makes an object of every kind of IPC and leaves it there.
+//! - `queue` makes a queue of Epitaph's own.
 //!
 //! These print a value: `scheduler` the policy and priority, `reset` whether
 //! children fall back to the normal one, `cpus` those it may run on as bits,
@@ -30,6 +31,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::process::ExitCode;
 use std::ptr::null_mut;
+
+epitaph::native!();
 
 extern "C" {
     fn clock_gettime(clock: c_int, time: *mut [i64; 2]) -> c_int;
@@ -288,6 +291,11 @@ fn attempt(what: &str) -> io::Result<i64> {
                 check(semget(key, 1, CREATE).into())?;
                 check(msgget(key, CREATE).into())?;
                 std::fs::write("/dev/shm/left", "")?;
+                0
+            }
+            "queue" => {
+                let queue = epitaph::Queue::new(1 << 20);
+                queue.map_err(|error| io::Error::from_raw_os_error(error.0))?;
                 0
             }
             _ => return Err(io::Error::other("no such probe")),

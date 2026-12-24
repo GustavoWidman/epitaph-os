@@ -1,6 +1,7 @@
 //! System call filters, run as the kernel would run them.
 
 use crate::common::Tree;
+use abi::native::{ATTACH, DESCRIPTOR, QUEUE, TURN};
 use abi::Personality;
 use bpf::Program;
 use unit::config::Body;
@@ -113,6 +114,36 @@ fn allow_lists_deny_the_rest() {
         assert_eq!(filter.call("mount"), KILL);
         assert_eq!(filter.call("socket"), EPERM);
         assert_eq!(filter.number(5000), KILL);
+    }
+}
+
+/// `SystemCallFilter=` has no names for them.
+#[test]
+fn queues_go_by_the_calls_that_they_stand_for() {
+    let verdicts = |settings: &str| {
+        Personality::ALL.map(|personality| {
+            let filter = Filter::new(personality, settings);
+            let next = filter.number(DESCRIPTOR as u32 + 1);
+            assert_eq!(next, filter.number(5000), "one that is no queue's");
+            let all = [QUEUE, ATTACH, TURN, DESCRIPTOR].map(|number| filter.number(number as u32));
+            assert!(all.iter().all(|verdict| *verdict == all[0]), "{all:x?}");
+            all[0]
+        })
+    };
+    for allows in [
+        "SystemCallFilter=@system-service\nSystemCallFilter=~@privileged",
+        "SystemCallFilter=~@mount",
+        "LockPersonality=yes\nMemoryDenyWriteExecute=yes",
+    ] {
+        assert_eq!(verdicts(allows), [ALLOW; 2], "{allows}");
+    }
+    for refuses in [
+        "SystemCallFilter=@system-service\nSystemCallFilter=~accept4",
+        "SystemCallFilter=@basic-io @io-event",
+        "SystemCallFilter=~sendto:EPERM",
+        "SystemCallFilter=~@network-io",
+    ] {
+        assert_eq!(verdicts(refuses), [ENOSYS; 2], "{refuses}");
     }
 }
 

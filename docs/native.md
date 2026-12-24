@@ -20,6 +20,8 @@ epitaph::native!();
 
 Numbers are those of the architecture's Linux calls with bit 28 set (`abi::native::CALL`). Registers, results and errors are as for Linux calls. `seccomp` filters and tracers see these calls like all others.
 
+`SystemCallFilter=` of a unit has no names for them. Epitaph's service manager lets a program use queues if the filter allows the Linux calls that a queue stands for: `accept4`, `close`, `epoll_create1`, `epoll_ctl`, `epoll_pwait`, `mmap`, `recvfrom`, `sendto` and `shutdown`. `@system-service` has all of them. If the filter refuses one, the calls fail with `ENOSYS`, and the program goes on with those of Linux. Other filters know nothing of this. One that ends the process for a number that it does not list also ends a program that asks for a queue.
+
 ## Queues
 
 A queue serves the connections of a program. It replaces `epoll_wait`, `accept4`, `recv` and `send` with one call, `turn`, which sends what the program has for any of its connections, returns what arrived for any of them and waits if nothing did.
