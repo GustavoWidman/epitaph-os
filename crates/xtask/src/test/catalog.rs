@@ -1072,7 +1072,10 @@ pub(crate) enum Workload {
     /// Files of many times what a kernel writes back at once, appended, some
     /// of them made durable.
     Large,
-    /// What `fsstress` of xfstests does, for a replay test only.
+    /// Changes to durable files that each need an order of their own, for a
+    /// replay test only.
+    Orders,
+    /// `orders` beside `fsstress` of xfstests, for a replay test only.
     Fsstress,
 }
 
@@ -1087,6 +1090,7 @@ impl Workload {
             Self::Trim => "trim",
             Self::Luks => "luks",
             Self::Large => "large",
+            Self::Orders => "orders",
             Self::Fsstress => "fsstress",
         }
     }
@@ -1137,28 +1141,33 @@ const CRASHES: [(Kernel, Kernel, Workload, DiskDevice, u64); 25] = {
     ]
 };
 
-/// The replay tests, writer, checker, workload, filesystem and seeds. They run
-/// only when a filter names them.
-const REPLAYS: [(Kernel, Kernel, Workload, RootFs, u64); 15] = {
+/// The replay tests, writer, checker, workload and filesystem. They run only
+/// when a filter names them.
+const REPLAYS: [(Kernel, Kernel, Workload, RootFs); 20] = {
     use Kernel::{Epitaph, Linux};
     use RootFs::{Cairn, Ext4};
-    use Workload::{Fsstress, Journal, Mixed};
+    use Workload::{Fsstress, Journal, Mixed, Orders};
     [
-        (Epitaph, Epitaph, Mixed, Ext4, 8),
-        (Epitaph, Epitaph, Journal, Ext4, 8),
-        (Epitaph, Epitaph, Fsstress, Ext4, 8),
-        (Epitaph, Linux, Mixed, Ext4, 8),
-        (Epitaph, Linux, Journal, Ext4, 8),
-        (Epitaph, Linux, Fsstress, Ext4, 8),
-        (Linux, Epitaph, Mixed, Ext4, 2),
-        (Linux, Epitaph, Journal, Ext4, 2),
-        (Linux, Epitaph, Fsstress, Ext4, 2),
-        (Linux, Linux, Mixed, Ext4, 2),
-        (Linux, Linux, Journal, Ext4, 2),
-        (Linux, Linux, Fsstress, Ext4, 2),
-        (Epitaph, Epitaph, Mixed, Cairn, 8),
-        (Epitaph, Epitaph, Journal, Cairn, 8),
-        (Epitaph, Epitaph, Fsstress, Cairn, 8),
+        (Epitaph, Epitaph, Mixed, Ext4),
+        (Epitaph, Epitaph, Journal, Ext4),
+        (Epitaph, Epitaph, Orders, Ext4),
+        (Epitaph, Epitaph, Fsstress, Ext4),
+        (Epitaph, Linux, Mixed, Ext4),
+        (Epitaph, Linux, Journal, Ext4),
+        (Epitaph, Linux, Orders, Ext4),
+        (Epitaph, Linux, Fsstress, Ext4),
+        (Linux, Epitaph, Mixed, Ext4),
+        (Linux, Epitaph, Journal, Ext4),
+        (Linux, Epitaph, Orders, Ext4),
+        (Linux, Epitaph, Fsstress, Ext4),
+        (Linux, Linux, Mixed, Ext4),
+        (Linux, Linux, Journal, Ext4),
+        (Linux, Linux, Orders, Ext4),
+        (Linux, Linux, Fsstress, Ext4),
+        (Epitaph, Epitaph, Mixed, Cairn),
+        (Epitaph, Epitaph, Journal, Cairn),
+        (Epitaph, Epitaph, Orders, Cairn),
+        (Epitaph, Epitaph, Fsstress, Cairn),
     ]
 };
 
@@ -1380,9 +1389,10 @@ impl Boot<'_> {
             BootKind::Exception(kind) => format!("exception::{}", kind.as_str()),
             BootKind::Installed(life) => format!("boot::{}", life.as_str()),
             BootKind::Crash(crash) | BootKind::Replay(crash) => {
-                let kind = match self.kind {
-                    BootKind::Replay(_) => "replay",
-                    _ => "crash",
+                // One boot of a replay test takes many seeds.
+                let (kind, seed) = match self.kind {
+                    BootKind::Replay(_) => ("replay", String::new()),
+                    _ => ("crash", format!("-{}", crash.seed)),
                 };
                 let disk = match crash.disk {
                     DiskDevice::VirtioBlk => String::new(),
@@ -1393,11 +1403,10 @@ impl Boot<'_> {
                     RootFs::Cairn => format!("cairn::{disk}"),
                 };
                 format!(
-                    "{kind}::{}-{}::{disk}{}-{}",
+                    "{kind}::{}-{}::{disk}{}{seed}",
                     crash.writer.as_str(),
                     crash.checker.as_str(),
                     crash.workload.as_str(),
-                    crash.seed
                 )
             }
         }
@@ -1726,9 +1735,9 @@ pub(crate) fn boots<'a>(
                 .map(|run| (BootKind::Crash as fn(_) -> _, run));
             let replays = REPLAYS
                 .into_iter()
-                .map(|(writer, checker, workload, root, seeds)| {
+                .map(|(writer, checker, workload, root)| {
                     let disk = DiskDevice::VirtioBlk;
-                    let run = (writer, checker, workload, root, disk, seeds);
+                    let run = (writer, checker, workload, root, disk, 1);
                     (BootKind::Replay as fn(_) -> _, run)
                 });
             for (kind, (writer, checker, workload, root, disk, seeds)) in crashes.chain(replays) {

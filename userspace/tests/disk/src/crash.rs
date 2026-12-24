@@ -46,6 +46,7 @@ use cases::namespaces::umount;
 use cases::overlays;
 use disk::device::{Aligned, O_DIRECT};
 use disk::fnv64;
+use disk::log::mark;
 use disk::written::{must, Rng, PAGE};
 
 const ROOT: &str = "/crash";
@@ -128,33 +129,6 @@ fn log() -> Option<&'static str> {
     static LOG: OnceLock<Option<String>> = OnceLock::new();
     LOG.get_or_init(|| std::env::var("CRASH_LOG").ok())
         .as_deref()
-}
-
-/// Puts `text`, a single word, in the log of `disk`.
-fn mark(disk: &str, text: &str) {
-    /// `struct dm_ioctl`, and where what the call is about starts.
-    const HEADER: usize = 312;
-    const NAME: usize = 48;
-    const DM_TARGET_MSG: std::ffi::c_ulong = 0xc138_fd0e;
-    static CONTROL: OnceLock<File> = OnceLock::new();
-    let control = CONTROL.get_or_init(|| {
-        let mut options = OpenOptions::new();
-        let control = options.read(true).write(true).open("/dev/mapper/control");
-        must(control, "opening the device mapper")
-    });
-    // The sector of the target follows the header, and then the message.
-    let mut call = vec![0; HEADER + 8];
-    call.extend_from_slice(format!("mark {text}\0").as_bytes());
-    let len = call.len() as u32;
-    for (at, field) in [(0, 4), (12, len), (16, HEADER as u32)] {
-        call[at..at + 4].copy_from_slice(&u32::to_ne_bytes(field));
-    }
-    call[NAME..NAME + disk.len()].copy_from_slice(disk.as_bytes());
-    // SAFETY: the call reads and writes the bytes that it says it has.
-    if unsafe { ioctl(control.as_raw_fd(), DM_TARGET_MSG, call.as_mut_ptr()) } != 0 {
-        let error = std::io::Error::last_os_error();
-        cases::fail(format!("marking the log of {disk}: {error}"));
-    }
 }
 
 /// `len`, or an eighth of it for a log.
