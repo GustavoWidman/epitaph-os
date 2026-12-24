@@ -74,6 +74,7 @@ fn reserved(name: &str) -> bool {
             | "CREDENTIALS_DIRECTORY"
             | "EXIT_CODE"
             | "EXIT_STATUS"
+            | "FDSTORE"
             | "IO_PRESSURE_WATCH"
             | "IO_PRESSURE_WRITE"
             | "INVOCATION_ID"

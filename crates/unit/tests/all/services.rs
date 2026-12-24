@@ -1597,6 +1597,19 @@ fn the_start_limit_forgets() {
 }
 
 #[test]
+fn a_service_is_told_how_many_descriptors_it_may_store() {
+    let told = |settings: &str| {
+        let world = started(&format!("ExecStart=/daemon\n{settings}"));
+        let environment = &world.running("a.service")[0].environment;
+        let value = environment.iter().find(|(key, _)| key == "FDSTORE");
+        value.map(|(_, value)| value.clone())
+    };
+    assert_eq!(told("FileDescriptorStoreMax=7").as_deref(), Some("7"));
+    assert_eq!(told("FileDescriptorStoreMax=0"), None);
+    assert_eq!(told(""), None);
+}
+
+#[test]
 fn stored_descriptors_last_through_restarts() {
     let mut world = started("ExecStart=/daemon\nRestart=on-failure\nFileDescriptorStoreMax=1");
     world.request(Request::Restart, "a.service", JobMode::Replace);

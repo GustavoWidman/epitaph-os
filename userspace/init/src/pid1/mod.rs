@@ -1528,7 +1528,8 @@ impl Init {
             };
             let stored = self.stored.entry(name.clone()).or_default();
             for descriptor in descriptors {
-                if stored.len() < most {
+                let is_known = |(held, _): &(OwnedFd, String)| sys::is_same_file(held, &descriptor);
+                if stored.len() < most && !stored.iter().any(is_known) {
                     stored.push((descriptor, label.clone()));
                 }
             }
