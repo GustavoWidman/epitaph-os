@@ -148,7 +148,7 @@ pub struct Call {
     pub body: Body,
     /// What of a file it changes, which others keep off until the server is
     /// done with it, whoever still waits for the answer.
-    _span: Option<Span>,
+    span: Option<Span>,
     /// Who waits for the answer.
     waiter: Option<Arc<sched::Task>>,
     then: SpinLock<Option<Then>>,
@@ -523,8 +523,18 @@ impl Connection {
         request: Request,
         read: impl FnOnce(&[u8]) -> Result<T>,
     ) -> Result<T> {
+        self.ask_for_change(request, None, read)
+    }
+
+    /// [`Connection::ask_for`] of a request that changes `span`.
+    pub fn ask_for_change<T>(
+        self: &Arc<Self>,
+        request: Request,
+        span: Option<Span>,
+        read: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<T> {
         let asked = request.clone();
-        let answer = self.ask(request)?;
+        let answer = self.ask_with(request, Body::default(), span)?;
         read(&answer).inspect_err(|_| self.give_back(&asked, &answer))
     }
 
@@ -589,7 +599,7 @@ impl Connection {
         let call = Arc::new(Call {
             request,
             body,
-            _span: span,
+            span,
             waiter: Some(task.clone()),
             then: SpinLock::new(None),
             answer: SpinLock::new(None),
@@ -682,7 +692,7 @@ impl Connection {
         let call = Arc::new(Call {
             request,
             body,
-            _span: None,
+            span: None,
             waiter: None,
             then: SpinLock::new(then),
             answer: SpinLock::new(None),
@@ -700,7 +710,7 @@ impl Connection {
         let call = Arc::new(Call {
             request,
             body,
-            _span: None,
+            span: None,
             waiter: None,
             then: SpinLock::new(None),
             answer: SpinLock::new(None),
@@ -744,6 +754,10 @@ impl Connection {
         }
         if orphan {
             if let Ok(answer) = answer {
+                // Before the span ends, which later writes wait for.
+                if let Some(span) = &call.span {
+                    span.node().was_changed_late(&call.request, &answer);
+                }
                 self.give_back(&call.request, &answer);
             }
             return;

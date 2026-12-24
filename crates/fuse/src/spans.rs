@@ -1,6 +1,6 @@
 //! What of a file is on its way to the server, and how much of it may be.
 
-use alloc::collections::BTreeMap;
+use alloc::{collections::BTreeMap, vec::Vec};
 use core::{iter, mem, ops::Range};
 
 /// The least pages that a server may owe an answer for, so that a write gets
@@ -42,9 +42,35 @@ impl Spans {
         earlier.any(|(_, span)| span.start < range.end && range.start < span.end)
     }
 
+    /// The blocks of `size` bytes that they change some byte of, as runs in
+    /// order, none of which touches the next.
+    pub fn blocks(&self, size: u64) -> Vec<Range<u64>> {
+        let spans = self.on_the_way.values().filter(|span| !span.is_empty());
+        let mut blocks: Vec<_> = spans
+            .map(|span| span.start / size..span.end.div_ceil(size))
+            .collect();
+        blocks.sort_unstable_by_key(|run| run.start);
+        blocks.dedup_by(|next, run| {
+            let is_joined = next.start <= run.end;
+            if is_joined {
+                run.end = run.end.max(next.end);
+            }
+            is_joined
+        });
+        blocks
+    }
+
     pub fn is_empty(&self) -> bool {
         self.on_the_way.is_empty()
     }
+}
+
+/// What of `range` is in `runs`, which are in order and apart.
+pub fn parts_in(runs: &[Range<u64>], range: Range<u64>) -> impl Iterator<Item = Range<u64>> + '_ {
+    let first = runs.partition_point(|run| run.end <= range.start);
+    let runs = runs[first..].iter();
+    runs.map(move |run| run.start.max(range.start)..run.end.min(range.end))
+        .take_while(|part| !part.is_empty())
 }
 
 /// What of `range` none of `busy` has. Those are in it, in order.
@@ -79,7 +105,7 @@ pub fn allowance(dirty: u64, group: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{vec, vec::Vec};
+    use alloc::vec;
 
     use super::*;
 
@@ -113,6 +139,29 @@ mod tests {
         assert!(!spans.has_any(&(0..5), u64::MAX));
         spans.begin(0..10);
         assert!(!spans.has_any(&(10..10), u64::MAX));
+    }
+
+    #[test]
+    fn blocks_are_those_that_change() {
+        let mut spans = Spans::default();
+        assert_eq!(spans.blocks(10), vec![]);
+        for span in [95..101, 20..30, 3..4, 25..41, 70..70, 60..61] {
+            spans.begin(span);
+        }
+        assert_eq!(spans.blocks(10), vec![0..1, 2..5, 6..7, 9..11]);
+        spans.begin(35..u64::MAX);
+        assert_eq!(spans.blocks(10), vec![0..1, 2..u64::MAX.div_ceil(10)]);
+    }
+
+    #[test]
+    fn parts_are_cut_to_the_range() {
+        let runs = [0..2, 4..6, 8..12];
+        let parts = |range| parts_in(&runs, range).collect::<Vec<_>>();
+        assert_eq!(parts(0..20), runs);
+        assert_eq!(parts(5..9), vec![5..6, 8..9]);
+        assert_eq!(parts(2..4), vec![]);
+        assert_eq!(parts(12..20), vec![]);
+        assert_eq!(parts(9..10), vec![9..10]);
     }
 
     #[test]
