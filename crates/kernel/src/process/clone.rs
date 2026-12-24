@@ -9,7 +9,7 @@ use cred::{Capability, Cred};
 
 use super::{
     current,
-    limits::count_new_thread,
+    limits::{count_new_thread, Counted},
     membership::Birthplace,
     pid,
     signal::{self, SI_KERNEL},
@@ -18,10 +18,10 @@ use super::{
 use crate::{
     arch::{CurrentArch, TrapFrame, User, UserFrame},
     cgroup::memory,
-    mm::VirtAddr,
+    mm::{stack::KernelStack, VirtAddr},
     namespace::{self, PidNs},
     pidfd::{self, PidFd},
-    sched,
+    sched::{self, Task},
     syscall::keys,
     uaccess, vdso,
 };
@@ -264,91 +264,21 @@ pub fn clone(frame: &mut TrapFrame, mut args: CloneArgs) -> Result<Pid, Errno> {
         (child, Some(family_parent))
     };
 
-    let (mask, altstack) = thread.with_signals(|signals| (signals.mask, signals.altstack));
-    // A thread on its own stack starts without the caller's alternate
-    // signal stack; a forked or vforked child keeps it.
-    let shares_stack =
-        args.flags & (CloneFlags::CLONE_VM.0 | CloneFlags::CLONE_VFORK.0) != CloneFlags::CLONE_VM.0;
-    let mut context = CurrentArch::new_user_context();
-    unsafe { CurrentArch::save_user_context(&mut context) };
-    if args.has(CloneFlags::CLONE_SETTLS) {
-        CurrentArch::set_context_tls(&mut context, args.tls);
-    }
     let mut resources = Resources::new(Some(mm.clone()), files, fs, namespaces);
     if args.has(CloneFlags::CLONE_SYSVSEM) {
         resources.undo = Some(thread.semaphore_undo());
     }
-    let child = Thread::new(
+    let parts = Parts {
         tid,
-        process.clone(),
+        process: process.clone(),
         // Kept here too, so that the thread lets go of nothing when it gets
         // the limits of its maker.
-        cred.clone(),
-        Some(counted),
+        cred: cred.clone(),
+        counted,
         resources,
-        ThreadSignals::new(mask, if shares_stack { altstack } else { NO_ALTSTACK }),
-        context,
-    );
-    if let Some(context) = thread.io_context.get() {
-        let priority = context.load(Ordering::Relaxed);
-        if args.has(CloneFlags::CLONE_IO) {
-            child.io_context.call_once(|| context.clone());
-        } else if priority != 0 {
-            child.io_context.call_once(|| Arc::new(priority.into()));
-        }
-    }
-    let persona = thread.persona.load(Ordering::Relaxed);
-    child.persona.store(persona, Ordering::Relaxed);
-    *child.login.lock() = *thread.login.lock();
-    child.set_comm(&thread.comm());
-    let policy = thread.policy.load(Ordering::Relaxed);
-    child.policy.store(policy, Ordering::Relaxed);
-    child.timer_slack.inherit(&thread.timer_slack);
-    child.store_bypass.inherit(&thread.store_bypass);
-    child.branches.inherit(&thread.branches);
-    if args.has(CloneFlags::CLONE_NNP) {
-        child.set_no_new_privs();
-    }
-    child.set_translated(thread.is_translated());
-    // A thread in the same memory registers structures of its own.
-    if !args.has(CloneFlags::CLONE_VM) {
-        child.rseq.inherit(&thread.rseq);
-        child.translation.inherit(&thread.translation);
-    }
-    *child.keyrings.lock() = match sibling {
-        true => keys::for_thread(thread),
-        false => thread.keyrings.lock().for_process(),
+        stack,
     };
-    if args.has(CloneFlags::CLONE_CHILD_CLEARTID) {
-        child.set_clear_child_tid(args.child_tid);
-    }
-    let vfork = args.has(CloneFlags::CLONE_VFORK).then(Completion::new);
-    *child.vfork.lock() = vfork.clone();
-
-    let pidfd = if args.has(CloneFlags::CLONE_PIDFD) {
-        let target = if sibling {
-            PidFd::of_thread(process.clone(), child.end())
-        } else {
-            PidFd::of_process(process.clone())
-        };
-        let flags = if args.has(CloneFlags::CLONE_PIDFD_AUTOKILL) {
-            OpenFlags::O_TRUNC
-        } else {
-            OpenFlags::empty()
-        };
-        Some(NewFd::install(target, args.pidfd, flags)?)
-    } else {
-        None
-    };
-
-    let mut child_frame = *frame;
-    child_frame.set_return(0);
-    if args.stack != 0 {
-        child_frame.set_sp(args.stack);
-    }
-
-    let cpus = current.task().wish();
-    let task = sched::new_user_task("user", stack, child, cpus, move || start_child(child_frame));
+    let Made { task, pidfd, vfork } = new_thread(frame, &args, thread, parts)?;
 
     // Nothing fails from here on, so nobody finds a child that never runs.
     FORKS.fetch_add(1, Ordering::Relaxed);
@@ -425,6 +355,117 @@ pub fn clone(frame: &mut TrapFrame, mut args: CloneArgs) -> Result<Pid, Errno> {
         }
     }
     Ok(identity.shown(parent.pid_ns()))
+}
+
+/// What `clone` got together for a new thread.
+struct Parts {
+    tid: Pid,
+    process: Arc<Process>,
+    cred: Arc<Cred>,
+    counted: Counted,
+    resources: Resources,
+    stack: KernelStack,
+}
+
+/// A new thread that nobody finds yet.
+struct Made {
+    task: Arc<Task>,
+    /// The descriptor of `CLONE_PIDFD`.
+    pidfd: Option<NewFd>,
+    /// What the caller waits for with `CLONE_VFORK`.
+    vfork: Option<Arc<Completion>>,
+}
+
+/// Makes the thread that the caller's `thread` asks for. It is never inlined, so
+/// that the thread and its registers are not in the frame of `clone`.
+#[inline(never)]
+fn new_thread(
+    frame: &TrapFrame,
+    args: &CloneArgs,
+    thread: &Thread,
+    parts: Parts,
+) -> Result<Made, Errno> {
+    let (mask, altstack) = thread.with_signals(|signals| (signals.mask, signals.altstack));
+    // A thread on its own stack starts without the caller's alternate
+    // signal stack; a forked or vforked child keeps it.
+    let shares_stack =
+        args.flags & (CloneFlags::CLONE_VM.0 | CloneFlags::CLONE_VFORK.0) != CloneFlags::CLONE_VM.0;
+    let mut context = CurrentArch::new_user_context();
+    unsafe { CurrentArch::save_user_context(&mut context) };
+    if args.has(CloneFlags::CLONE_SETTLS) {
+        CurrentArch::set_context_tls(&mut context, args.tls);
+    }
+    let child = Thread::new(
+        parts.tid,
+        parts.process.clone(),
+        parts.cred,
+        Some(parts.counted),
+        parts.resources,
+        ThreadSignals::new(mask, if shares_stack { altstack } else { NO_ALTSTACK }),
+        context,
+    );
+    if let Some(context) = thread.io_context.get() {
+        let priority = context.load(Ordering::Relaxed);
+        if args.has(CloneFlags::CLONE_IO) {
+            child.io_context.call_once(|| context.clone());
+        } else if priority != 0 {
+            child.io_context.call_once(|| Arc::new(priority.into()));
+        }
+    }
+    let persona = thread.persona.load(Ordering::Relaxed);
+    child.persona.store(persona, Ordering::Relaxed);
+    *child.login.lock() = *thread.login.lock();
+    child.set_comm(&thread.comm());
+    let policy = thread.policy.load(Ordering::Relaxed);
+    child.policy.store(policy, Ordering::Relaxed);
+    child.timer_slack.inherit(&thread.timer_slack);
+    child.store_bypass.inherit(&thread.store_bypass);
+    child.branches.inherit(&thread.branches);
+    if args.has(CloneFlags::CLONE_NNP) {
+        child.set_no_new_privs();
+    }
+    child.set_translated(thread.is_translated());
+    // A thread in the same memory registers structures of its own.
+    if !args.has(CloneFlags::CLONE_VM) {
+        child.rseq.inherit(&thread.rseq);
+        child.translation.inherit(&thread.translation);
+    }
+    *child.keyrings.lock() = match args.has(CloneFlags::CLONE_THREAD) {
+        true => keys::for_thread(thread),
+        false => thread.keyrings.lock().for_process(),
+    };
+    if args.has(CloneFlags::CLONE_CHILD_CLEARTID) {
+        child.set_clear_child_tid(args.child_tid);
+    }
+    let vfork = args.has(CloneFlags::CLONE_VFORK).then(Completion::new);
+    *child.vfork.lock() = vfork.clone();
+
+    let pidfd = if args.has(CloneFlags::CLONE_PIDFD) {
+        let target = if args.has(CloneFlags::CLONE_THREAD) {
+            PidFd::of_thread(parts.process, child.end())
+        } else {
+            PidFd::of_process(parts.process)
+        };
+        let flags = if args.has(CloneFlags::CLONE_PIDFD_AUTOKILL) {
+            OpenFlags::O_TRUNC
+        } else {
+            OpenFlags::empty()
+        };
+        Some(NewFd::install(target, args.pidfd, flags)?)
+    } else {
+        None
+    };
+
+    let mut child_frame = *frame;
+    child_frame.set_return(0);
+    if args.stack != 0 {
+        child_frame.set_sp(args.stack);
+    }
+
+    let cpus = current().task().wish();
+    let body = move || start_child(child_frame);
+    let task = sched::new_user_task("user", parts.stack, child, cpus, body);
+    Ok(Made { task, pidfd, vfork })
 }
 
 /// `EPERM` unless a caller with `cred` may choose numbers in `levels` pid
