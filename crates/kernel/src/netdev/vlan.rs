@@ -119,6 +119,5 @@ pub fn port(lower: &Arc<Port>, protocol: u16, id: u16, flags: u32, own_mac: bool
         own_mac: AtomicBool::new(own_mac),
         asks: AtomicBool::new(false),
     };
-    let port = Port::new(Kind::Ethernet, lower.max_mtu, Some(Arc::new(vlan)));
-    Arc::new(port)
+    Port::new(Kind::Ethernet, lower.max_mtu, Some(Arc::new(vlan)))
 }

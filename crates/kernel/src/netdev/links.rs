@@ -134,7 +134,7 @@ pub fn add_ethernet(
     mtu: usize,
     max_mtu: usize,
 ) -> Arc<Interface> {
-    let port = Arc::new(Port::new(Kind::Ethernet, max_mtu, Some(device)));
+    let port = Port::new(Kind::Ethernet, max_mtu, Some(device));
     let wanted = Wanted {
         name: b"eth%d",
         mac,

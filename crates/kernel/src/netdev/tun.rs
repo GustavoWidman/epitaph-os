@@ -250,7 +250,7 @@ fn port(tap: bool, features: u32) -> Arc<Port> {
         queues: Published::new(),
         steering: Steering::default(),
     });
-    let port = Arc::new(Port::new(kind, max_mtu, Some(tun.clone())));
+    let port = Port::new(kind, max_mtu, Some(tun.clone()));
     tun.port.call_once(|| Arc::downgrade(&port));
     port
 }

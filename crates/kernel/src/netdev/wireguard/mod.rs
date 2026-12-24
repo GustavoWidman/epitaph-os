@@ -162,7 +162,7 @@ pub fn port(origin: &Net) -> Result<Arc<Port>, Errno> {
         mtu: AtomicUsize::new(MTU),
     });
     DEVICES.lock().insert(number, Arc::downgrade(&device));
-    let port = Arc::new(Port::new(Kind::Bare, MAX_MTU, Some(device.clone())));
+    let port = Port::new(Kind::Bare, MAX_MTU, Some(device.clone()));
     port.set_carrier(true);
     device.port.call_once(|| Arc::downgrade(&port));
     Ok(port)

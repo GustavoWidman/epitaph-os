@@ -67,6 +67,13 @@ impl Stack {
             unix: unix::Sockets::default(),
         }
     }
+
+    /// One on the heap. It is never inlined, so that the stack is not in the
+    /// frame of the caller.
+    #[inline(never)]
+    fn shared(origin: Origin) -> Arc<Stack> {
+        Arc::new(Stack::new(origin))
+    }
 }
 
 /// A namespace that has a number in another one, or in itself.
@@ -238,8 +245,8 @@ impl NetNs {
 
     /// A new one for a thread with `cred`, with `lo` alone, down.
     pub fn new(cred: &Cred) -> Result<NetNs, Errno> {
-        let stack = Stack::new(Origin::new(NsKind::Net, cred)?);
-        let net = NetNs(Net(Some(Arc::new(stack))));
+        let stack = Stack::shared(Origin::new(NsKind::Net, cred)?);
+        let net = NetNs(Net(Some(stack)));
         netdev::add_loopback(&net);
         Ok(net)
     }

@@ -1219,7 +1219,6 @@ pub fn port(net: &Net, flavor: Flavor, settings: Settings) -> Arc<Port> {
     };
     let port = Port::new(kind, max_mtu, Some(tunnel.clone()));
     port.set_carrier(true);
-    let port = Arc::new(port);
     tunnel.own.call_once(|| Arc::downgrade(&port));
     port
 }

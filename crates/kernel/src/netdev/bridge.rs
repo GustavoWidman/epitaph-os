@@ -1161,7 +1161,6 @@ pub fn port(chosen: bool) -> Arc<Port> {
     });
     bridge.layout.lock().publish(Layout::new());
     let port = Port::new(Kind::Ethernet, MAX_MTU, Some(bridge.clone()));
-    let port = Arc::new(port);
     bridge.own.call_once(|| Arc::downgrade(&port));
     port
 }
