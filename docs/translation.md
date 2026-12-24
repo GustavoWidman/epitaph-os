@@ -746,28 +746,28 @@ Lua, the JSON parser and the small programs each come from one compiler for
 both architectures. The rest are static builds of nixpkgs, but OpenSSL for
 Arm is the ordinary package, since the static one has no assembly.
 
-Epitaph 0.241.0, box64 0.4.4, FEX 2612.1 and QEMU 11.1.2 took these
+Epitaph 0.252, box64 0.4.4, FEX 2612.1 and QEMU 11.1.2 took these
 multiples of the native time, as medians of three boots. The last column
 is Arm programs on an x86-64 machine under KVM. Epitaph has a warm cache in
 all three of its columns.
 
 | Workload | Epitaph | Epitaph, ordered | FEX | box64 | box64, ordered | QEMU | Epitaph, Arm on x86 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| sqlite | 2.41 | 3.92 | 3.58 | 2.72 | 16.15 | 17.15 | 3.70 |
-| zstd | 1.64 | 2.89 | 2.46 | 1.18 | 4.70 | 5.06 | 4.73 |
-| sha256sum | 0.54 | 0.67 | 0.37 | 0.76 | 0.75 | 1.81 | 12.47 |
-| bzip2 | 1.43 | 1.70 | 1.52 | 1.23 | 3.65 | 3.82 | 2.73 |
-| dense | 1.16 | 2.00 | 1.88 | 0.72 | 2.41 | 3.42 | 7.07 |
-| gzip | 1.02 | 1.31 | 1.24 | 1.28 | 1.63 | 2.27 | 1.78 |
-| links | 0.99 | 1.28 | 1.28 | 1.28 | 1.29 | 1.31 | 1.03 |
-| vm | 1.46 | 1.56 | 1.49 | 1.82 | 1.97 | 4.32 | 1.75 |
-| mandelbrot | 1.65 | 1.64 | 1.06 | 2.00 | 1.98 | 12.84 | 65.17 |
-| strings | 1.69 | 2.34 | 1.18 | 1.45 | 1.58 | 7.81 | 3.50 |
-| lua | 3.83 | 4.81 | 2.26 | 3.43 | 14.30 | 17.78 | 7.70 |
-| json | 2.23 | 3.57 | 2.23 | 1.93 | 11.35 | 12.51 | 4.24 |
-| aes-ctr | 1.51 | 2.37 | 1.22 | 1.36 | 2.18 | 8.17 | 23.37 |
-| sha256 | 3.26 | 3.36 | 2.66 | 4.89 | 5.10 | 10.74 | 30.16 |
-| geometric mean | 1.58 | 2.11 | 1.55 | 1.62 | 3.20 | 5.82 | 5.95 |
+| sqlite | 2.30 | 4.02 | 3.66 | 2.77 | 16.12 | 17.09 | 3.72 |
+| zstd | 1.55 | 2.85 | 2.50 | 1.19 | 4.81 | 5.13 | 4.77 |
+| sha256sum | 0.54 | 0.67 | 0.37 | 0.76 | 0.75 | 1.83 | 12.86 |
+| bzip2 | 1.36 | 1.67 | 1.53 | 1.22 | 3.67 | 3.97 | 2.76 |
+| dense | 1.14 | 2.03 | 1.89 | 0.72 | 2.52 | 3.38 | 7.12 |
+| gzip | 1.01 | 1.27 | 1.25 | 1.28 | 1.63 | 2.21 | 1.91 |
+| links | 1.00 | 1.28 | 1.28 | 1.28 | 1.28 | 1.31 | 1.03 |
+| vm | 1.42 | 1.52 | 1.45 | 1.75 | 1.75 | 4.56 | 1.77 |
+| mandelbrot | 1.22 | 1.22 | 1.05 | 2.04 | 2.05 | 14.23 | 6.93 |
+| strings | 1.12 | 1.97 | 1.15 | 1.56 | 1.93 | 8.54 | 3.50 |
+| lua | 3.06 | 4.86 | 2.53 | 3.69 | 16.76 | 27.18 | 3.91 |
+| json | 2.19 | 3.65 | 2.28 | 2.04 | crashes | 12.73 | 4.27 |
+| aes-ctr | 1.49 | 2.37 | 1.22 | 1.39 | 2.39 | 11.50 | 23.42 |
+| sha256 | 3.28 | 3.37 | 2.66 | 5.00 | 5.09 | 10.11 | 30.18 |
+| geometric mean | 1.46 | 2.04 | 1.56 | 1.64 | 3.00 | 6.25 | 4.89 |
 
 The emulators have their default settings, and box64 also has
 `BOX64_DYNAREC_STRONGMEM=4` in the ordered column. They differ in what they
@@ -782,17 +782,18 @@ Every load and store then has to be one that Arm keeps in order, and vector
 accesses need a barrier each. FEX's column is the one to compare it with.
 QEMU has no setting that keeps the order of a program with one thread.
 
-box64 ended with a segmentation fault on `json` in one of three boots with
-its defaults and in two of three with the order kept. The table has the
-boots that passed. Most medians lie within a tenth of every boot. QEMU's
-vary the most, by up to 84% for `sha256sum`.
+box64 ended with a segmentation fault on `json` in four of six boots with
+its defaults and in all six with the order kept. The table has the median
+of the two that passed, and the mean of the ordered column is of the other
+thirteen workloads. On Arm all medians but QEMU's lie within a tenth of
+every boot. QEMU's vary by up to 78%, for `sha256sum`. On x86-64 a boot was
+up to 14% off.
 
 BusyBox computes `sha256sum` with the SHA instructions of x86 and in plain C
 on Arm, so the translated program is the faster one. Mandelbrot is a loop of
-double arithmetic. An Arm guest on x86 pays there for installing its rounding
-mode and collecting its exceptions at every instruction. It is told of no
-AES or SHA instructions either, so OpenSSL computes both with ordinary vector
-code while the native program uses the processor's.
+double arithmetic. An Arm guest on x86 is told of no AES or SHA instructions,
+so OpenSSL computes both with ordinary vector code while the native program
+uses the processor's.
 
 Whole programs count from `execve` until the parent has waited for them.
 `EPITAPH_TRANSLATE_WORK` was `startup`, `script` and `programs`. Without
@@ -802,12 +803,12 @@ not. The programs are python3 3.14.10 and node 24.22.3.
 
 | Program | Native | Epitaph | Epitaph, warm | FEX | box64 | QEMU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `true` | 0.15 ms | 9.9 ms | 2.7 ms | 12.7 ms | 4.5 ms | 11.5 ms |
-| Bash running `true` 200 times | 29 ms | 2.10 s | 1.14 s | 2.68 s | 0.99 s | 2.37 s |
-| python3 compiling five packages | 89 ms | 453 ms | 490 ms | 399 ms | 203 ms | 1087 ms |
-| node sorting and parsing records | 55 ms | 0.62 s | 0.68 s | 0.72 s | does not finish | 1.29 s |
+| `true` | 0.12 ms | 9.6 ms | 2.4 ms | 12.3 ms | 4.7 ms | 11.5 ms |
+| Bash running `true` 200 times | 27 ms | 2.05 s | 0.61 s | 2.62 s | 0.95 s | 2.31 s |
+| python3 compiling five packages | 89 ms | 466 ms | 298 ms | 391 ms | 201 ms | 1037 ms |
+| node sorting and parsing records | 53 ms | 0.61 s | 0.55 s | 0.72 s | does not finish | 1.31 s |
 
-The native times are Epitaph's. On Linux they are 0.19, 41, 91 and 62 ms.
+The native times are Epitaph's. On Linux they are 0.19, 40, 90 and 61 ms.
 
 box64 0.4.4 with its defaults and `BOX64_NOBANNER=1` does not get node to
 an end, also not on another aarch64 Linux machine with 4 KiB pages. There
@@ -817,4 +818,4 @@ minutes. One of their three threads waited for events and the others for a
 futex. `BOX64_DYNACACHE=0` changes nothing, and `node --version` ends.
 
 The first instruction of a static program comes 7 µs after `execve` when it
-is native and 27 µs after it when it is translated.
+is native and 25 µs after it when it is translated.
