@@ -318,8 +318,7 @@ struct Used {
     orphans: usize,
     udp: usize,
     raw: usize,
-    /// The bytes that TCP and UDP sockets have in their queues.
-    tcp_bytes: usize,
+    /// The bytes that UDP sockets have in their queues.
     udp_bytes: usize,
 }
 
@@ -346,7 +345,6 @@ impl Used {
                 let used = &mut both[place(socket.family)];
                 used.tcp += 1;
                 used.orphans += usize::from(socket.proc_entry().inode == 0);
-                used.tcp_bytes += socket.buffered();
             }
             true
         });
@@ -366,10 +364,10 @@ pub fn sockstat(net: &Net, out: &mut Lines) {
     let all = |used: &Used| used.tcp - used.orphans + used.udp + used.raw;
     let (pieces, held) = pieces(net, false);
     let tcp = v4.tcp + v6.tcp;
-    // Both families share each protocol's memory budget. Charge what
-    // the queues hold, in pages, without touching a counter on enqueue.
+    // Both families share each protocol's memory. That of TCP is for all
+    // network namespaces, and that of UDP is what the queues have in them.
     let pages = |bytes: usize| bytes.div_ceil(crate::mm::PAGE_SIZE);
-    let tcp_mem = pages(v4.tcp_bytes + v6.tcp_bytes);
+    let tcp_mem = super::memory::tcp().sum();
     let udp_mem = pages(v4.udp_bytes + v6.udp_bytes);
     let _ = write!(
         out,

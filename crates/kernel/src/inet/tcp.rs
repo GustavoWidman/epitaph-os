@@ -17,7 +17,7 @@ use alloc::{
 };
 use core::{
     net::{IpAddr, SocketAddr},
-    ops::Range,
+    ops::{Deref, DerefMut, Range},
     sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering},
     time::Duration,
 };
@@ -38,6 +38,7 @@ use super::{
     diag::Shown,
     errno,
     filter::Filter,
+    memory::Share,
     needs_scope, now,
     pair::{self, End, Given, Pair, Wish},
     ports::{Held, Hold, Holder, ReuseportGroup, Taker},
@@ -377,6 +378,8 @@ struct State {
     waiting: order::Waiting,
     /// The CPU whose queue of a card its packets take.
     cpu: u16,
+    /// What the queues have of the memory of all TCP sockets.
+    share: Share,
 }
 
 /// From where a connection goes.
@@ -410,14 +413,13 @@ impl State {
         }
     }
 
-    /// Takes in what came without segments.
+    /// Whether something came without segments that is not taken in.
     #[inline]
-    fn settle(&mut self) {
-        if self.pair.as_ref().is_some_and(|pair| pair.has_mail()) {
-            self.take_in();
-        }
+    fn has_mail(&self) -> bool {
+        self.pair.as_ref().is_some_and(|pair| pair.has_mail())
     }
 
+    /// Takes in what came without segments.
     #[inline(never)]
     fn take_in(&mut self) {
         let (Some(pair), Phase::Connected(connection)) = (&self.pair, &mut self.phase) else {
@@ -427,6 +429,14 @@ impl State {
             let at = now();
             pair.take(|bytes| connection.take_over(at, bytes));
         }
+    }
+
+    #[inline]
+    fn count_memory(&mut self) {
+        self.share.settle(match &self.phase {
+            Phase::Connected(connection) => connection.memory(),
+            Phase::Idle | Phase::Listening(_) => 0,
+        });
     }
 
     /// Lets the other end of a pair know how far the program has read. That
@@ -578,6 +588,58 @@ fn paced_info(connection: &Connection, rate: u64) -> tcp::Info {
     info
 }
 
+/// The lock of a socket's [`State`].
+struct StateLock(IrqSpinLock<State>);
+
+impl StateLock {
+    fn new(state: State) -> StateLock {
+        StateLock(IrqSpinLock::new(state))
+    }
+
+    #[inline(always)]
+    fn lock(&self) -> Locked<'_> {
+        Locked {
+            state: self.0.lock(),
+            may_differ: false,
+        }
+    }
+}
+
+/// The state of a socket whose lock is held. If something could change it, its
+/// share of the memory of all TCP sockets follows what the queues keep, right
+/// before the lock goes. So no way out can miss that, and who only looks pays
+/// nothing.
+struct Locked<'a> {
+    state: IrqSpinLockGuard<'a, State>,
+    may_differ: bool,
+}
+
+impl Deref for Locked<'_> {
+    type Target = State;
+
+    #[inline(always)]
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+
+impl DerefMut for Locked<'_> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut State {
+        self.may_differ = true;
+        &mut self.state
+    }
+}
+
+impl Drop for Locked<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.may_differ {
+            self.state.count_memory();
+        }
+    }
+}
+
 /// A TCP socket.
 ///
 /// `order` lies on the cache line with the counts of the socket's `Arc`. Who
@@ -591,7 +653,7 @@ pub struct TcpSocket {
     pub family: Family,
     me: Weak<TcpSocket>,
     pub net: Net,
-    state: IrqSpinLock<State>,
+    state: StateLock,
     head: Arc<Head>,
     /// The pair that a connection from this machine made here, until the other
     /// end takes it.
@@ -688,7 +750,7 @@ impl TcpSocket {
             me: me.clone(),
             family,
             net: net.clone(),
-            state: IrqSpinLock::new(State {
+            state: StateLock::new(State {
                 group,
                 groups,
                 phase: Phase::Idle,
@@ -714,6 +776,7 @@ impl TcpSocket {
                 direct: None,
                 waiting: None,
                 cpu: 0,
+                share: Share::default(),
             }),
             head: Arc::new(Head::new()),
             offer: IrqSpinLock::new(None),
@@ -730,9 +793,11 @@ impl TcpSocket {
 
     /// The state, with what came without segments taken in.
     #[inline]
-    fn look(&self) -> IrqSpinLockGuard<'_, State> {
+    fn look(&self) -> Locked<'_> {
         let mut state = self.state.lock();
-        state.settle();
+        if state.has_mail() {
+            state.take_in();
+        }
         state
     }
 
@@ -886,7 +951,7 @@ impl TcpSocket {
     fn with_port(
         &self,
         wants: impl Fn(&State) -> Result<Option<SocketAddr>, Errno>,
-    ) -> Result<IrqSpinLockGuard<'_, State>, Errno> {
+    ) -> Result<Locked<'_>, Errno> {
         let tables = &self.net.inet;
         loop {
             let state = self.state.lock();
@@ -2786,7 +2851,9 @@ impl TcpSocket {
             if let Some(pair) = &state.pair {
                 pair.close();
             }
-            state.settle();
+            if state.has_mail() {
+                state.take_in();
+            }
             let sender = state.sender();
             state.released = true;
             hold = state.hold.take();
@@ -2896,13 +2963,6 @@ impl TcpSocket {
             info: Some(info),
             options: common,
             line,
-        }
-    }
-
-    pub(super) fn buffered(&self) -> usize {
-        match &self.look().phase {
-            Phase::Connected(connection) => connection.buffered(),
-            _ => 0,
         }
     }
 

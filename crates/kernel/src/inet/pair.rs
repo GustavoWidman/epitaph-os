@@ -18,12 +18,15 @@ use alloc::{
 };
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
-use net::{tcp::Seq, Bytes};
+use net::{
+    tcp::{recv::kept, Seq},
+    Bytes,
+};
 use order::store_first;
 use spin::Once;
 
-use super::tcp::TcpSocket;
-use crate::{poll::Head, sync::IrqSpinLock};
+use super::{memory::Share, tcp::TcpSocket};
+use crate::{mm::PAGE_SIZE, poll::Head, sync::IrqSpinLock};
 
 /// How many pieces an inbox holds before the sender takes them in for the
 /// receiver, which puts short ones together.
@@ -62,6 +65,11 @@ struct Pieces {
     /// The oldest, apart from the others so that one alone is in this line.
     first: Bytes,
     others: VecDeque<Bytes>,
+    /// The memory that they keep, and what of it counts for all sockets. A
+    /// receiver that never looks at its socket has it here and not in its
+    /// queues.
+    kept: usize,
+    share: Share,
     /// The receiver takes no more.
     is_closed: bool,
 }
@@ -122,6 +130,15 @@ pub struct Socket<'a> {
     pub wants_segments: bool,
 }
 
+impl Pieces {
+    /// Counts what they keep but for the first page, so that a short message
+    /// goes through without a change of the count.
+    #[inline]
+    fn settle(&mut self) {
+        self.share.settle(self.kept.saturating_sub(PAGE_SIZE));
+    }
+}
+
 impl Way {
     fn new(begin: Seq) -> Way {
         Way {
@@ -130,6 +147,8 @@ impl Way {
                 pieces: IrqSpinLock::new(Pieces {
                     first: Bytes::default(),
                     others: VecDeque::new(),
+                    kept: 0,
+                    share: Share::default(),
                     is_closed: false,
                 }),
             }),
@@ -256,6 +275,14 @@ impl End {
                 return Err(bytes);
             }
             let count = inbox.count.load(Ordering::Relaxed);
+            let last = match count {
+                0 => None,
+                1 => Some(&pieces.first),
+                _ => pieces.others.back(),
+            };
+            let more = kept(last, &bytes, None);
+            pieces.kept += more;
+            pieces.settle();
             match count {
                 0 => pieces.first = bytes,
                 _ => pieces.others.push_back(bytes),
@@ -286,6 +313,8 @@ impl End {
         }
         each(core::mem::take(&mut pieces.first));
         pieces.others.drain(..).for_each(each);
+        pieces.kept = 0;
+        pieces.settle();
         inbox.count.store(0, Ordering::Relaxed);
     }
 
