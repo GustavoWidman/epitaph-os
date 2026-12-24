@@ -362,7 +362,7 @@ pub fn orphan(work: Arc<dyn Work>) {
 pub fn start_orphans() {
     static STARTED: Once<()> = Once::new();
     STARTED.call_once(|| {
-        let started = sched::spawn("orphaned_work", || loop {
+        let started = sched::spawn_large("orphaned_work", || loop {
             let work = ORPHANS.come.wait_until(|| ORPHANS.work.lock().pop_front());
             run_each([work], By::Kernel);
         });

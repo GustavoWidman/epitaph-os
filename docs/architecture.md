@@ -101,7 +101,7 @@ On `aarch64` with four CPUs and 512 MiB, an optimized kernel with a shell and no
 | Room for the boot information of the next kernel | 1024 |
 | The files of the initramfs, in a tmpfs, half of it the service manager | 3250 |
 | Slabs of the heap, a fifth of them for nodes and names of that tmpfs | 1000 |
-| Kernel stacks: 32 for each CPU's interrupts and 20 for each thread, the idle ones too | 370 |
+| Kernel stacks: 32 for each CPU's interrupts and for a kernel thread that goes deep, 20 for every other thread, the idle ones too | 590 |
 | Page tables | 190 |
 | Larger buffers of the heap: per-CPU blocks, hash tables, device rings and counters of the network | 720 |
 | Memory of programs, the service manager and the shell | 230 |

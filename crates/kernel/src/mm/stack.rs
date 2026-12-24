@@ -26,7 +26,8 @@ use crate::{
 /// no more.
 pub const TASK_STACK_PAGES: usize = 5;
 /// The size of the stacks of which there are few: the one each CPU serves
-/// interrupts on, and that of the thread that finishes the boot.
+/// interrupts on, and those of the kernel threads that go deepest, such as the
+/// one that finishes the boot.
 pub const LARGE_STACK_PAGES: usize = 8;
 /// Freed task stacks kept mapped for reuse.
 const CACHED_STACKS: usize = 4;
