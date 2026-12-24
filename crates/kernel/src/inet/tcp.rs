@@ -148,7 +148,7 @@ impl Options {
     fn config(&self, path: Path) -> Config {
         Config {
             mtu: path.mtu,
-            advmss: path.advmss,
+            advmss: path.advmss as u32,
             max_segment: (self.max_segment != 0).then_some(self.max_segment),
             send_buffer: self.common.send_buffer.unwrap_or(tcp::DEFAULT_SEND_BUFFER),
             receive_buffer: self.receive_space(),
@@ -169,7 +169,7 @@ impl Options {
             segment_limit: if path.local.is_some() {
                 0
             } else {
-                SEGMENT_LIMIT
+                SEGMENT_LIMIT as u32
             },
         }
     }
@@ -1851,7 +1851,7 @@ impl TcpSocket {
                         .then_some(connection.config.ttl),
                     own_mtu: connection.config.mtu,
                     mtu: connection.config.mtu,
-                    advmss: connection.config.advmss,
+                    advmss: connection.config.advmss as usize,
                     local: sender.local,
                     broadcast: false,
                     device: 0,

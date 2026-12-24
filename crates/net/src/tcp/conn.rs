@@ -249,7 +249,7 @@ impl Connection {
     ) -> Connection {
         let adv_mss = match config.advmss {
             0 => advertised_mss(remote, config.mtu),
-            mss => mss,
+            mss => mss as usize,
         }
         .min(config.max_segment.map_or(usize::MAX, |most| most as usize));
         Connection {
@@ -1945,7 +1945,7 @@ impl Connection {
     fn super_segment(&self, size: usize) -> usize {
         match self.urgent_out {
             Some(_) => size,
-            None => size.max(self.config.segment_limit),
+            None => size.max(self.config.segment_limit as usize),
         }
     }
 

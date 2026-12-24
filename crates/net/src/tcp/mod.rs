@@ -50,7 +50,7 @@ pub struct Config {
     /// The largest packet the path to the peer takes.
     pub mtu: usize,
     /// The MSS to offer to the peer, zero for what `mtu` allows.
-    pub advmss: usize,
+    pub advmss: u32,
     /// `TCP_MAXSEG`: the most the segments of both directions may have.
     pub max_segment: Option<u32>,
     pub send_buffer: usize,
@@ -84,7 +84,7 @@ pub struct Config {
     /// `Packet::gso`. Below one MSS, every packet is one segment.
     /// Congestion control, Nagle, retransmission and SACK count in MSS
     /// either way.
-    pub segment_limit: usize,
+    pub segment_limit: u32,
 }
 
 impl Default for Config {
