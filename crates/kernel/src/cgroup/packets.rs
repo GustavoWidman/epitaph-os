@@ -179,7 +179,7 @@ impl PacketFilters {
             let dir = tree.handle(id);
             dir.packets
                 .call_once(|| {
-                    let filters = Self::default();
+                    let filters = Arc::new(Self::default());
                     filters
                         .ingress
                         .replace(tree.effective_filters(id, Hook::Ingress));
@@ -187,7 +187,7 @@ impl PacketFilters {
                         .egress
                         .replace(tree.effective_filters(id, Hook::Egress));
                     filters.events.fill(tree, id);
-                    Arc::new(filters)
+                    filters
                 })
                 .clone()
         })
