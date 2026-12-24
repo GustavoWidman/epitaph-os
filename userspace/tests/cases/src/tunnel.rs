@@ -194,6 +194,20 @@ pub fn datagram(from: (Ipv4Addr, u16), to: (Ipv4Addr, u16), data: &[u8]) -> Vec<
     packet
 }
 
+/// An IPv4 packet with an ICMP echo request from one address to the other.
+pub fn ping((from, to): (Ipv4Addr, Ipv4Addr), number: u16) -> Vec<u8> {
+    let mut packet = datagram((from, 0), (to, 0), &[]);
+    packet[9] = 1;
+    packet[10..12].fill(0);
+    let sum = checksum(&packet[..20]);
+    packet[10..12].copy_from_slice(&sum.to_be_bytes());
+    packet[20..28].copy_from_slice(&[8, 0, 0, 0, 0, 0, 0, 0]);
+    packet[26..28].copy_from_slice(&number.to_be_bytes());
+    let sum = checksum(&packet[20..]);
+    packet[22..24].copy_from_slice(&sum.to_be_bytes());
+    packet
+}
+
 /// Whether `packet` is an IPv4 UDP datagram with `data`.
 pub fn carries(packet: &[u8], data: &[u8]) -> bool {
     packet.len() == 28 + data.len() && packet[9] == 17 && packet.ends_with(data)
