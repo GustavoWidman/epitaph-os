@@ -630,9 +630,17 @@ const OPT_IN: [&str; 14] = [
     "swap::crypt_timings",
 ];
 
-/// Tests that take too long where the CPUs are emulated. There they run only
-/// when a filter names them.
-const OPT_IN_EMULATED: [&str; 1] = ["swap::crowd"];
+/// Tests that take too long where the CPUs are emulated, most of them because
+/// they time a kernel, which such a machine says nothing about. There they run
+/// only when a filter names them.
+const OPT_IN_EMULATED: [&str; 6] = [
+    "swap::crowd",
+    "disk::bench_direct_reads",
+    "disk::bench_file_data",
+    "disk::bench_synced_writes",
+    "disk::bench_syncs_beside_names",
+    "disk::bench_syncs_beside_stream",
+];
 
 /// Exercise both DMA directions, carrier and the driver's public settings.
 /// Other network scripts still run on these cards when named explicitly.
