@@ -271,7 +271,29 @@ enum Entry {
     Confs(conf::Family),
 }
 
+// Two tables with one id would give two files the same inode number.
+const _: u64 = system::ROOT.ids(0);
+
 impl Table {
+    /// Adds the ids of this table and of those below it to `seen`, a bit for
+    /// each, and stops the build at one that is there already.
+    const fn ids(&self, seen: u64) -> u64 {
+        assert!(seen & (1 << self.id) == 0, "two tables have the same id");
+        assert!(
+            self.entries.len() < 256,
+            "an inode number has 8 bits for the entry"
+        );
+        let mut seen = seen | 1 << self.id;
+        let mut index = 0;
+        while index < self.entries.len() {
+            if let Entry::Dir(table) = self.entries[index].1 {
+                seen = table.ids(seen);
+            }
+            index += 1;
+        }
+        seen
+    }
+
     fn visible(&self, index: usize) -> bool {
         !matches!(self.entries[index].1, Entry::Dir(table) if core::ptr::eq(table, &system::PRESSURE))
             || crate::sched::pressure::kept()
