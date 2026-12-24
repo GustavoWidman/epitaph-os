@@ -75,6 +75,7 @@ pub(super) const TESTS: &[Test] = &[
     ("sleep_without_memory", sleep_without_memory),
     ("pressure_without_memory", pressure_without_memory),
     ("tlb_shootdown", tlb_shootdown),
+    ("shootdown_in_interrupt", shootdown_in_interrupt),
     ("barrier_waits", barrier_waits),
     ("root_in_use", root_in_use),
     ("root_left_to_halt", root_left_to_halt),
@@ -1362,6 +1363,65 @@ impl Shootdown {
             "a CPU read the old frame through a stale translation",
         )
     }
+}
+
+/// The interrupt that comes while a CPU waits for the answers to a shootdown
+/// may send one too, as that of a disk does which frees a large buffer. Both
+/// get all of theirs. A third CPU looks on, as the one that waits would never
+/// come back.
+fn shootdown_in_interrupt() -> TestResult {
+    const ROUNDS: usize = 20;
+    /// How long a CPU gives no answer, and when the interrupt comes to the one
+    /// that waits for it.
+    const SILENT: Duration = Duration::from_micros(200);
+    const SOON: Duration = Duration::from_micros(50);
+    struct Shoot(VirtAddr);
+    impl Expiry for Shoot {
+        fn expire(self: Arc<Self>, _: TimerKey) {
+            tlb::flush_page(tlb::Scope::Kernel, self.0);
+        }
+    }
+    let me = percpu::this().id;
+    let mut others = percpu::online().iter().filter(|&cpu| cpu != me);
+    let (Some(asks), Some(answers)) = (others.next(), others.next()) else {
+        return Ok(());
+    };
+    // The rounds in which the one is silent, and those the other is through.
+    let silent = Arc::new(AtomicUsize::new(0));
+    let through = Arc::new(AtomicUsize::new(0));
+    let join = Join::new();
+    let (is_silent, is_through) = (silent.clone(), through.clone());
+    join.spawn_on(only(answers), move || {
+        for round in 1..=ROUNDS {
+            let interrupts = CurrentArch::cpu().disable_interrupts();
+            is_silent.store(round, Ordering::Release);
+            let until = time::now() + SILENT;
+            while time::now() < until {
+                spin_loop();
+            }
+            CurrentArch::cpu().restore_interrupts(interrupts);
+            let ended = spin_until(|| is_through.load(Ordering::Acquire) == round);
+            check(ended, "a shootdown never got its answers")?;
+        }
+        Ok(())
+    })?;
+    let rounds = through.clone();
+    join.spawn_on(only(asks), move || {
+        // Any address of the kernel does.
+        let page = VirtAddr::new(Arc::as_ptr(&rounds) as u64);
+        let shoot = Arc::new(Shoot(page));
+        for round in 1..=ROUNDS {
+            let begun = spin_until(|| silent.load(Ordering::Acquire) == round);
+            check(begun, "a pinned thread did not go on")?;
+            timer::arm(time::now() + SOON, shoot.clone());
+            tlb::flush_page(tlb::Scope::Kernel, page);
+            rounds.store(round, Ordering::Release);
+        }
+        Ok(())
+    })?;
+    let ended = spin_until(|| through.load(Ordering::Acquire) == ROUNDS);
+    check(ended, "a shootdown never got its answers")?;
+    join.wait(2)
 }
 
 /// A barrier returns once every CPU that runs in its scope has taken part,
