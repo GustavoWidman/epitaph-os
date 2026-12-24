@@ -1796,8 +1796,14 @@ fn whole(hides: bool, narrow: bool) {
     // of a connection, or what a tunnel of frames says of its groups as it
     // comes up. An error would come back, and the next to send something would
     // hear of it.
+    //
+    // Each tunnel has addresses of its own inside, so that a connection cannot
+    // send its lost last packets again through the next tunnel. With the same
+    // ports in UDP the first of them would open the way through the router from
+    // the wrong side: the router takes it for itself, has to hide the left
+    // behind another port, and gets every answer to the left.
     passed.cut(true);
-    for carrier in &carriers {
+    for (number, carrier) in carriers.iter().enumerate() {
         let Carrier {
             kind,
             settings,
@@ -1819,24 +1825,27 @@ fn whole(hides: bool, narrow: bool) {
                 expect(ports.open(FOU_PORT, *protocol, &[]), 0, "a port");
             }
         }
-        for (at, machine, local) in [(1, &left, LEFT), (2, &right, RIGHT)] {
+        let v4 = [1, 2].map(|at| format!("10.9.{number}.{at}"));
+        let v6 = [1, 2].map(|at| format!("fd09:{number}::{at}"));
+        for (at, machine, local) in [(0, &left, LEFT), (1, &right, RIGHT)] {
             let local = if ends[0].is_ipv6() {
-                ends[at - 1]
+                ends[at]
             } else {
                 local.into()
             };
-            let made = try_kind(machine, (kind, "t"), local, ends[2 - at], settings);
+            let made = try_kind(machine, (kind, "t"), local, ends[1 - at], settings);
             expect(made, 0, &what);
             machine.raise("t");
             if inside[0] {
-                machine.address("t", &format!("10.9.0.{at}/24"));
+                machine.address("t", &format!("{}/24", v4[at]));
             }
             if inside[1] {
-                machine.address("t", &format!("fd09::{at}/64"));
+                machine.address("t", &format!("{}/64", v6[at]));
             }
         }
         passed.cut(false);
-        for (own, address) in [("10.9.0.1", "10.9.0.2"), ("fd09::1", "fd09::2")] {
+        for ends in [&v4, &v6] {
+            let [own, address] = ends.each_ref().map(String::as_str);
             if !inside[usize::from(own.contains(':'))] {
                 continue;
             }
