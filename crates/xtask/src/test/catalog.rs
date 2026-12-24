@@ -351,7 +351,7 @@ impl Image {
     pub(crate) fn boot_timeout(self) -> Duration {
         match self {
             Self::User => Duration::from_secs(180),
-            Self::Ktest => Duration::from_secs(90),
+            Self::Ktest | Self::Pressure => Duration::from_secs(90),
             Self::Disk
             | Self::Cairn
             | Self::Kexec
@@ -381,15 +381,14 @@ impl Image {
 
     /// How long the runner gives one of its tests before it kills it. One of
     /// the store's starts nix and syncs its database dozens of times. One of
-    /// the small machine's runs out of memory three times, before each of
-    /// which Linux reads the same pages from the disk over and over, for half
-    /// a minute when it is emulated. One of NixOS activates a home a dozen
-    /// times, each with a call of nix after it.
+    /// the small machine's runs out of memory in many ways, before each of
+    /// which Linux reads the same pages from the disk over and over, for ten
+    /// seconds and at times for minutes when it is emulated. One of NixOS
+    /// activates a home a dozen times, each with a call of nix after it.
     pub(crate) fn test_deadline(self) -> Duration {
         match self {
             Self::Store | Self::Nixos | Self::NixosSystemd => Duration::from_secs(20),
-            Self::Pressure => Duration::from_secs(30),
-            Self::Swap | Self::Firmware => Duration::from_secs(60),
+            Self::Pressure | Self::Swap | Self::Firmware => Duration::from_secs(60),
             Self::Hello => Duration::from_secs(600),
             Self::Xfstests => XFSTESTS_DEADLINE,
             Self::Apps | Self::Server | Self::ServerEpitaph => Duration::from_secs(60),
