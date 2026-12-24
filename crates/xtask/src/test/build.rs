@@ -2,6 +2,7 @@
 
 #[path = "translator.rs"]
 mod translator;
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -238,6 +239,7 @@ fn build_kernels(target: Target, kinds: &[BootKind], flavor: Flavor) -> Result<(
         return Ok(());
     }
     build_loader(target)?;
+    let package = env::var_os("EPITAPH_PACKAGE").map(PathBuf::from);
     let mut built = Vec::new();
     let kernels = kinds.iter().map(|&kind| parts(Kernel::Epitaph, kind).0);
     let other = kinds.contains(&BootKind::Image(Image::Kexec));
@@ -245,11 +247,14 @@ fn build_kernels(target: Target, kinds: &[BootKind], flavor: Flavor) -> Result<(
         if !built.contains(&kernel) {
             // Every kernel is built to the same output path, so each build is
             // copied away before the next.
-            build_kernel(target, kernel.features(), flavor, kernel.linker_args())?;
-            copy_file(
-                &target.kernel_output_path(flavor),
-                &build_path(target, kernel),
-            )?;
+            let file = match &package {
+                Some(package) if kernel == KernelBuild::Default => package.join("kernel.elf"),
+                _ => {
+                    build_kernel(target, kernel.features(), flavor, kernel.linker_args())?;
+                    target.kernel_output_path(flavor)
+                }
+            };
+            copy_file(&file, &build_path(target, kernel))?;
             built.push(kernel);
         }
     }
