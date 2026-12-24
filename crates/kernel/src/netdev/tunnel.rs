@@ -778,7 +778,9 @@ impl Tunnel {
             }
             Fit::Never => return None,
         };
-        if self.is_lost() {
+        // What comes from a bridge was not routed here, and its sender knows of
+        // no tunnel.
+        if self.is_lost() && port.bridge().is_none() {
             outer::refuse(port, packet.clone(), Error::Host);
         }
         let outer = Outer {
