@@ -59,8 +59,9 @@ use crate::{
     trial, unix, uring,
 };
 
-/// The release `uname` reports.
-pub const RELEASE: &str = "6.18.0-epitaph";
+/// The release `uname` reports: the Linux whose interface programs may expect,
+/// and the version of Epitaph.
+pub const RELEASE: &str = concat!("6.18.0-epitaph-", env!("CARGO_PKG_VERSION"));
 pub const VERSION: &str = "#1 SMP Epitaph";
 
 pub(super) static ROOT: Table = Table {

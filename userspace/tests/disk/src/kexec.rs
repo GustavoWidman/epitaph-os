@@ -405,10 +405,10 @@ fn entry(log: &[String]) -> &str {
     log.iter()
         .find_map(|record| {
             record
-                .split_once("kernel entered entry=")?
+                .split_once("kernel entered ")?
                 .1
                 .split_whitespace()
-                .next()
+                .find_map(|field| field.strip_prefix("entry="))
         })
         .unwrap_or_else(|| fail("the kernel does not say where it starts"))
 }

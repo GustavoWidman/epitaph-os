@@ -33,7 +33,7 @@ SystemCallFilter=~capset
 SystemCallErrorNumber=EPERM' 'probe unshare:10000000; sed -n "s/^NoNewPrivs:.//p" /proc/self/status')" "EPERM 1"
 # A filter has no names for the calls of a queue. Linux has no queues.
 case $(uname -r) in
-    *-epitaph) queue=ok ;;
+    *epitaph*) queue=ok ;;
     *) queue=ENOSYS ;;
 esac
 same "a queue" "$(as_service "" "probe queue")" "$queue"
