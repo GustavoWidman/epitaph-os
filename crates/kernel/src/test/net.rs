@@ -81,6 +81,7 @@ pub(super) const TESTS: &[Test] = &[
     ("numbers_do_not_repeat", numbers_do_not_repeat),
     ("told_once_of_a_cut_packet", told_once_of_a_cut_packet),
     ("hops_leave_the_task", hops_leave_the_task),
+    ("cards_leave_their_thread", cards_leave_their_thread),
     ("closed_connections_limits", closed_connections_limits),
     ("merged_segments_pass_through", merged_segments_pass_through),
     ("merged_segments_too_big", merged_segments_too_big),
@@ -1023,8 +1024,8 @@ fn told_once_of_a_cut_packet() -> TestResult {
     check(told == [COUNT], "the card was not told once of all frames")
 }
 
-/// A card that sends nothing, and counts the frames that it was given on the
-/// interrupt stack and on that of a task.
+/// A card that sends nothing, and counts the ARP messages that it was given on
+/// the interrupt stack and on that of a task.
 #[derive(Default)]
 struct Standing {
     interrupt: AtomicUsize,
@@ -1032,12 +1033,13 @@ struct Standing {
 }
 
 impl Device for Standing {
-    fn transmit(&self, _frame: Frame) {
-        let frames = match irq::on_stack() {
+    fn transmit(&self, frame: Frame) {
+        let messages = match irq::on_stack() {
             true => &self.interrupt,
             false => &self.task,
         };
-        frames.fetch_add(1, Ordering::Relaxed);
+        let is_counted = frame.header.ethertype == ethertype::ARP;
+        messages.fetch_add(usize::from(is_counted), Ordering::Relaxed);
     }
 
     fn offloads(&self) -> Offloads {
@@ -1045,6 +1047,29 @@ impl Device for Standing {
     }
 
     fn set_receive_mode(&self, _promiscuous: bool, _all_multicast: bool) {}
+}
+
+impl Standing {
+    /// One that is up, with an address of its own.
+    fn new() -> Result<(Arc<Standing>, Arc<Interface>), &'static str> {
+        let device = Arc::new(Standing::default());
+        let card = netdev::add_ethernet(device.clone(), MAC, ETHERNET_MTU, ETHERNET_MTU);
+        card.set_carrier(true);
+        let address = IpAddr::V4(Standing::ADDRESS);
+        let changed = Net::INITIAL.change(|draft| {
+            draft.set_flags(card.index, flags::UP)?;
+            draft.add_address(Address::permanent(card.index, card.name, address, 24))
+        });
+        changed.map_err(|_| "the card does not come up")?;
+        Ok((device, card))
+    }
+
+    const ADDRESS: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+    const PEER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
+
+    fn counts(&self) -> [usize; 2] {
+        [&self.interrupt, &self.task].map(|count| count.load(Ordering::Relaxed))
+    }
 }
 
 /// Has `work` find less of the stack free than a frame needs to go on at once.
@@ -1059,26 +1084,40 @@ fn far_down(work: impl FnOnce()) {
 /// What a task sends by a lower interface goes on on the interrupt stack, also
 /// after a frame that came with little of that free and found the queue full.
 fn hops_leave_the_task() -> TestResult {
-    let device = Arc::new(Standing::default());
-    let card = netdev::add_ethernet(device.clone(), MAC, ETHERNET_MTU, ETHERNET_MTU);
-    card.set_carrier(true);
-    Net::INITIAL
-        .change(|draft| draft.set_flags(card.index, flags::UP))
-        .map_err(|_| "the card does not come up")?;
+    let (device, card) = Standing::new()?;
     let send = || {
         let header = ethernet::Header::new(PEER_MAC, MAC, ethertype::ARP);
         let payload = Payload::from_bytes(Bytes::from_vec(vec![0; 28]));
         backlog::send(&card.port, Frame::new(header, Packet::from_pieces(payload)));
     };
-    let counts = || [&device.interrupt, &device.task].map(|count| count.load(Ordering::Relaxed));
-    let (before, limit) = (counts(), qdisc::BACKLOG.swap(0, Ordering::Relaxed));
+    let (before, limit) = (device.counts(), qdisc::BACKLOG.swap(0, Ordering::Relaxed));
     irq::with_room(|| far_down(send));
     qdisc::BACKLOG.store(limit, Ordering::Relaxed);
-    check(counts() == before, "a full queue took a frame")?;
+    check(device.counts() == before, "a full queue took a frame")?;
     send();
-    let [interrupt, task] = counts();
-    check(task == 0, "a frame went on on the stack of a task")?;
+    let [interrupt, task] = device.counts();
+    check(task == before[1], "a frame went on on the stack of a task")?;
     check(interrupt == before[0] + 1, "a frame did not go on")
+}
+
+/// What the thread of a card found goes up and is answered on the interrupt
+/// stack, one frame alone and many that may be merged.
+fn cards_leave_their_thread() -> TestResult {
+    let (device, card) = Standing::new()?;
+    let request = arp::Message::request(PEER_MAC, Standing::PEER, Standing::ADDRESS);
+    let frame = arp_frame(&request);
+    for count in [1, 3] {
+        let before = device.counts();
+        let found = (0..count).map(|_| {
+            let frame = Payload::from_bytes(Bytes::copy_from(&frame));
+            (frame, vnet::Header::default())
+        });
+        link::receive_all(&card.port, found);
+        let [interrupt, task] = device.counts();
+        check(task == before[1], "a frame went up on the stack of a task")?;
+        check(interrupt == before[0] + count, "a frame has no answer")?;
+    }
+    Ok(())
 }
 
 /// Those of the first network namespace leave no room for others and take none

@@ -48,6 +48,7 @@ use super::{
 };
 use crate::{
     inet::{self, netfilter::frame as filter},
+    irq,
     namespace::Net,
     sched::timer::{self, Expiry, TimerKey},
 };
@@ -75,15 +76,19 @@ pub fn receive(port: &Port, frame: Payload, offload: &vnet::Header) {
 /// the frames as they came. Nobody can tell from a merged packet that the
 /// checksum of one of its segments was wrong, so [`Merger`] has none in it that
 /// it did not check, or the card. A frame with a wrong one arrives by itself.
+///
+/// Each goes all the way to its socket on the CPU's interrupt stack, also from
+/// the thread of a card, and interrupts come in between them.
 pub fn receive_all(port: &Port, frames: impl ExactSizeIterator<Item = (Payload, vnet::Header)>) {
     if frames.len() < 2 || !port.merges() {
         for (frame, offload) in frames {
-            receive(port, frame, &offload);
+            irq::with_room(|| receive(port, frame, &offload));
         }
         return;
     }
     let mut merger = Merger::default();
-    let mut enter = |header, packet| enter(port, Frame::new(header, packet), false);
+    let mut enter =
+        |header, packet| irq::with_room(|| enter(port, Frame::new(header, packet), false));
     for (frame, offload) in frames {
         if let Some(mut frame) = parsed(port, frame, &offload) {
             port.count(Count::Received(port.length_of(&frame)));
