@@ -71,6 +71,7 @@ pub(super) const TESTS: &[Test] = &[
     ("sleepy_mutex", sleepy_mutex),
     ("sleepy_mutex_in_order", sleepy_mutex_in_order),
     ("sleepy_mutex_without_memory", sleepy_mutex_without_memory),
+    ("monitor_without_memory", monitor_without_memory),
     ("sleep_without_memory", sleep_without_memory),
     ("pressure_without_memory", pressure_without_memory),
     ("tlb_shootdown", tlb_shootdown),
@@ -421,10 +422,13 @@ fn without_memory(work: impl FnOnce()) -> TestResult {
 }
 
 /// Waiting for a lock takes no memory: many threads that begin to when there
-/// is none all get it.
-fn sleepy_mutex_without_memory() -> TestResult {
+/// is none all get it. `hold` has the lock while it runs what it is given, and
+/// `take` takes it.
+fn wait_without_memory(
+    hold: impl FnOnce(&dyn Fn()) + Send + 'static,
+    take: impl Fn() + Clone + Send + 'static,
+) -> TestResult {
     let here = only(percpu::this().id);
-    let lock = Arc::new(SleepyMutex::new(0));
     // The waiters that may start, those at the lock, and those that had it.
     let [begun, waiting, done] = [(); 3].map(|()| Arc::new(AtomicUsize::new(0)));
     let until = |count: &AtomicUsize, least| {
@@ -434,34 +438,51 @@ fn sleepy_mutex_without_memory() -> TestResult {
     };
     let join = Join::new();
     for _ in 0..MANY_WAITERS {
-        let (lock, begun) = (lock.clone(), begun.clone());
+        let (take, begun) = (take.clone(), begun.clone());
         let (waiting, done) = (waiting.clone(), done.clone());
         join.spawn_on(here, move || {
             until(&begun, 1);
             waiting.fetch_add(1, Ordering::AcqRel);
-            *lock.lock() += 1;
+            take();
             done.fetch_add(1, Ordering::AcqRel);
             // With memory again it can end.
             until(&begun, 2);
             Ok(())
         })?;
     }
-    let shared = lock.clone();
     join.spawn_on(here, move || {
         let result = without_memory(|| {
-            let held = shared.lock();
-            begun.store(1, Ordering::Release);
-            until(&waiting, MANY_WAITERS);
-            (0..100).for_each(|_| sched::yield_now());
-            drop(held);
+            hold(&|| {
+                begun.store(1, Ordering::Release);
+                until(&waiting, MANY_WAITERS);
+                (0..100).for_each(|_| sched::yield_now());
+            });
             until(&done, MANY_WAITERS);
         });
         begun.store(2, Ordering::Release);
         result
     })?;
-    join.wait(MANY_WAITERS + 1)?;
+    join.wait(MANY_WAITERS + 1)
+}
+
+fn sleepy_mutex_without_memory() -> TestResult {
+    let lock = Arc::new(SleepyMutex::new(0));
+    let (held, taken) = (lock.clone(), lock.clone());
+    let hold = move |work: &dyn Fn()| {
+        let _held = held.lock();
+        work();
+    };
+    wait_without_memory(hold, move || *taken.lock() += 1)?;
     let total = *lock.lock();
     check(total == MANY_WAITERS, "a waiter did not get the lock")
+}
+
+/// Nor does waiting for what a monitor of pressure knows.
+fn monitor_without_memory() -> TestResult {
+    let take = || {
+        let _ = psi::machine().keep(true);
+    };
+    wait_without_memory(|work| psi::machine().hold(work), take)
 }
 
 /// Sleeping until a time takes no memory: many threads that begin to when there
