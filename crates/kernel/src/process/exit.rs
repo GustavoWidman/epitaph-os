@@ -200,23 +200,25 @@ impl Process {
         Some(family.children.remove(place))
     }
 
-    /// Makes `reaper` the parent, whose children end `alone` or do not. How the
-    /// process ended if the caller has to tell `reaper` of that.
-    fn pass_on(&self, reaper: &Arc<Process>, alone: bool) -> Option<ExitStatus> {
+    /// Makes `reaper` the parent, whose children end `alone` or do not. The
+    /// signal that the end of the old parent is to bring, and how the process
+    /// ended if the caller has to tell `reaper` of that.
+    fn pass_on(&self, reaper: &Arc<Process>, alone: bool) -> (Signal, Option<ExitStatus>) {
         let mut family = self.family.lock();
         self.set_parent(&mut family, reaper);
+        let death_signal = Signal(self.controls.death_signal.load(Ordering::Relaxed));
         family.exit_signal = (!self.autoreap).then_some(Signal::SIGCHLD);
         *self.mother.lock() = Weak::new();
         let mut state = self.state.lock();
         let Life::Zombie(status) = state.life else {
-            return None;
+            return (death_signal, None);
         };
         if state.tracer.is_some() {
-            return None;
+            return (death_signal, None);
         }
         state.alone = alone || self.autoreap;
         self.will_tell();
-        Some(status)
+        (death_signal, Some(status))
     }
 
     /// What `parent` hears when the process, whose `family` that is in, ends.
@@ -250,18 +252,11 @@ fn end_process(process: &Arc<Process>, status: ExitStatus) {
         core::mem::take(&mut family.children)
     };
     job::process_ends(process, &children);
-    for child in &children {
-        let death_signal = Signal(child.controls.death_signal.load(Ordering::Relaxed));
-        // As if the thread that is ending sent it, which it may have lost
-        // the right to.
-        if death_signal != Signal(0) && signal::may_signal(child, death_signal) {
-            let uid = process.cred().uid;
-            let info = signal::info_from(death_signal, signal::SI_USER, process.pid, uid);
-            let _ = signal::send_process(child, info);
-        }
-    }
+    // Whoever collects the process finds that its children have their signals.
+    process.will_tell();
     let mut hearers = None;
     hand_on(process, &children, || hearers = is_over(process, status));
+    process.has_told();
     if let Some(hearers) = hearers {
         tell_end(process, status, hearers);
     }
@@ -438,9 +433,21 @@ pub(super) fn end_info((pid, uid): (Pid, u32), signal: Signal, status: ExitStatu
 /// How many orphans go to a new parent at once, which holds off interrupts.
 const ORPHANS_AT_ONCE: usize = 256;
 
+/// Sends `orphan` the signal it asked for at the end of its parent, `process`,
+/// as if the thread that is ending sent it, which it may have lost the right
+/// to.
+fn warn(process: &Process, orphan: &Arc<Process>, death_signal: Signal) {
+    if signal::may_signal(orphan, death_signal) {
+        let uid = process.cred().uid;
+        let info = signal::info_from(death_signal, signal::SI_USER, process.pid, uid);
+        let _ = signal::send_process(orphan, info);
+    }
+}
+
 /// Gives the `orphans` of `process` a new parent, the nearest process above
 /// it in its pid namespace that takes orphans or else the first one there,
-/// and tells that one of those that have already ended.
+/// and tells that one of those that have already ended. Sends each the signal
+/// it asked for, once `getppid` names the new parent.
 ///
 /// Calls `end`, which ends `process`, along with the last of them. A new
 /// parent that is the old one of `process` finds that before them among its
@@ -468,6 +475,7 @@ fn hand_on(process: &Process, orphans: &[Arc<Process>], end: impl FnOnce()) {
     let mut left = orphans;
     while !left.is_empty() {
         let mut ended = Vec::new();
+        let mut warned = Vec::new();
         {
             let alone = ends_alone(&reaper, Some(Signal::SIGCHLD));
             // One that ends once it has the new parent tells it, and so does
@@ -481,7 +489,11 @@ fn hand_on(process: &Process, orphans: &[Arc<Process>], end: impl FnOnce()) {
             }
             let (these, others) = left.split_at(left.len().min(ORPHANS_AT_ONCE));
             for orphan in these {
-                if let Some(status) = orphan.pass_on(&reaper, alone) {
+                let (death_signal, status) = orphan.pass_on(&reaper, alone);
+                if death_signal != Signal(0) {
+                    warned.push((orphan, death_signal));
+                }
+                if let Some(status) = status {
                     ended.push((orphan, status));
                 }
                 family.children.push(orphan.clone());
@@ -492,6 +504,10 @@ fn hand_on(process: &Process, orphans: &[Arc<Process>], end: impl FnOnce()) {
             if left.is_empty() && reaper.pid != process.pid {
                 end.take().into_iter().for_each(|end| end());
             }
+        }
+        // With no lock held: SIGCONT takes that of the new parent's family.
+        for (orphan, death_signal) in warned {
+            warn(process, orphan, death_signal);
         }
         for (orphan, status) in ended {
             tell(&reaper, orphan, Some(Signal::SIGCHLD), status);
