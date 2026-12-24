@@ -30,7 +30,7 @@ use overlay::{options::Asked, Overlay};
 use spin::Once;
 use vfs::{
     directories, tmpfs::Tmpfs, unpack_initramfs, Acls, Caller, Cred, Dev, FdTable, FileSystem,
-    FsContext, Host, Inode, MountFlags, MountNs, NewNode, NodeKind, Page, Path, Vfs,
+    FileType, FsContext, Host, Inode, MountFlags, MountNs, NewNode, NodeKind, Page, Path, Vfs,
 };
 
 use crate::{
@@ -171,9 +171,7 @@ fn archive_root(root: Arc<Tmpfs>) -> Option<(Vfs, Option<&'static str>)> {
 }
 
 fn mount_devfs(vfs: &Vfs, host: Arc<dyn Host>) -> vfs::Result<()> {
-    let devfs = DEVFS
-        .call_once(|| Tmpfs::named("devtmpfs", DEVFS_DEV, host, 0o755))
-        .clone();
+    let devfs = Tmpfs::named("devtmpfs", DEVFS_DEV, host, 0o755);
     let root = devfs.root();
     for node in dev::nodes() {
         let parts = node.name.iter().position(|&byte| byte == b'/');
@@ -197,12 +195,10 @@ fn mount_devfs(vfs: &Vfs, host: Arc<dyn Host>) -> vfs::Result<()> {
         )?;
     }
     disk::directories(&root)?;
-    for d in crate::device::all().iter() {
-        add_char(d);
-    }
-    for device in block::devices() {
-        add_block(&device)?;
-    }
+    // From here on a driver makes the nodes of what it finds, and whatever it
+    // found before is listed. A device may be both.
+    let devfs = DEVFS.call_once(|| devfs).clone();
+    add_listed(&root, crate::device::all().iter(), &block::devices());
     let cred = Arc::new(Cred::root());
     let files = FdTable::new(0);
     let fs = FsContext::new(vfs.root());
@@ -215,9 +211,24 @@ fn mount_devfs(vfs: &Vfs, host: Arc<dyn Host>) -> vfs::Result<()> {
     vfs.mounts().mount(&at, devfs, MountFlags::RELATIME)
 }
 
-/// Walks the parent directories of a dynamic character node. Removal
-/// must leave missing directories alone, including during early boot.
-fn char_location(device: &crate::device::Device, create: bool) -> Option<(Arc<dyn Inode>, &str)> {
+/// Creates the nodes of devices that were found before. A driver may have
+/// made some of them since they were listed.
+pub(crate) fn add_listed<'a>(
+    root: &Arc<dyn Inode>,
+    devices: impl Iterator<Item = &'a Arc<crate::device::Device>>,
+    disks: &[Arc<block::BlockDevice>],
+) {
+    devices.for_each(|device| add_char_in(root, device));
+    disks.iter().for_each(|disk| add_block_in(root, disk));
+}
+
+/// Walks the parent directories of a dynamic character node from `root`.
+/// Removal must leave missing directories alone.
+fn char_location(
+    root: Arc<dyn Inode>,
+    device: &crate::device::Device,
+    create: bool,
+) -> Option<(Arc<dyn Inode>, &str)> {
     use crate::device::What;
     let is_dynamic = match device.what {
         What::Input(_) | What::Clock | What::Usb(_) | What::Virtual(_) | What::Vcs(_) => true,
@@ -227,48 +238,77 @@ fn char_location(device: &crate::device::Device, create: bool) -> Option<(Arc<dy
     if !is_dynamic {
         return None;
     }
-    let mut dir = DEVFS.get()?.root();
+    let mut dir = root;
     let (_, path, _) = device.node()?;
     let mut parts = path.rsplitn(2, '/');
     let name = parts.next()?;
     if let Some(parent) = parts.next() {
         for part in parent.split('/') {
-            dir = match dir.lookup(part.as_bytes()) {
-                Ok(next) => next,
-                Err(_) if create => make(&dir, part, NodeKind::Directory, 0o755).ok()?,
-                Err(_) => return None,
+            dir = match create {
+                true => disk::directory(&dir, part).ok()?,
+                false => dir.lookup(part.as_bytes()).ok()?,
             };
         }
     }
     Some((dir, name))
 }
 
-/// An existing node always keeps its owner.
+/// Creates the node of a character device once devtmpfs is available.
 pub fn add_char(device: &crate::device::Device) {
-    if let (Some((dir, name)), Some((dev, _, mode))) = (char_location(device, true), device.node())
-    {
-        let _ = make(&dir, name, NodeKind::CharDevice(dev), mode.unwrap_or(0o600));
+    if let Some(fs) = DEVFS.get() {
+        add_char_in(&fs.root(), device);
+    }
+}
+
+pub(crate) fn add_char_in(root: &Arc<dyn Inode>, device: &crate::device::Device) {
+    let place = char_location(root.clone(), device, true);
+    if let (Some((dir, name)), Some((dev, _, mode))) = (place, device.node()) {
+        add_node(&dir, name, NodeKind::CharDevice(dev), mode.unwrap_or(0o600));
     }
 }
 
 pub fn remove_char(device: &crate::device::Device) {
-    if let (Some((dir, name)), Some((dev, _, _))) = (char_location(device, false), device.node()) {
+    let Some(fs) = DEVFS.get() else { return };
+    let place = char_location(fs.root(), device, false);
+    if let (Some((dir, name)), Some((dev, _, _))) = (place, device.node()) {
         remove(&dir, name, dev);
     }
 }
 
 /// Creates the node of a block device once devtmpfs is available.
-pub fn add_block(device: &block::BlockDevice) -> vfs::Result<()> {
+pub fn add_block(device: &block::BlockDevice) {
     if let Some(fs) = DEVFS.get() {
-        make(
-            &fs.root(),
-            &device.name,
-            NodeKind::BlockDevice(device.dev),
-            0o600,
-        )?;
+        add_block_in(&fs.root(), device);
+    }
+}
+
+pub(crate) fn add_block_in(root: &Arc<dyn Inode>, device: &block::BlockDevice) {
+    if add_node(root, &device.name, NodeKind::BlockDevice(device.dev), 0o600) {
         block::refresh_links(device);
     }
-    Ok(())
+}
+
+/// Makes the node `name` of a device and returns whether it did. Both the
+/// driver that finds a device and [`mount_devfs`], which goes through all of
+/// them meanwhile, may come here for it, so one that is there is right if it
+/// is that of the same device. It keeps its owner in any case.
+fn add_node(dir: &Arc<dyn Inode>, name: &str, kind: NodeKind<'_>, perm: u32) -> bool {
+    let what = match kind {
+        NodeKind::BlockDevice(dev) => (FileType::BlockDevice, dev),
+        NodeKind::CharDevice(dev) => (FileType::CharDevice, dev),
+        _ => return false,
+    };
+    let is_there = || {
+        let node = dir.lookup(name.as_bytes()).map(|node| node.metadata());
+        node.is_ok_and(|node| (node.file_type, node.rdev) == what)
+    };
+    match make(dir, name, kind, perm) {
+        Ok(_) => return true,
+        Err(Errno::EEXIST) if is_there() => {}
+        Err(Errno::EEXIST) => log!(Error, "Epitaph /dev/{name} is no node of the new device"),
+        Err(err) => log!(Error, "Epitaph cannot create /dev/{name}: {err:?}"),
+    }
+    false
 }
 
 /// Removes a device node if it still names this device.
