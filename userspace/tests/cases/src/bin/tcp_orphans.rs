@@ -28,9 +28,10 @@ fn main() {
     expect(limit, places / 2, LIMIT);
 
     let scene = Scene::default();
-    // Those of other programs end when they would try again.
+    // Those of other programs end when they would try again. The runner ends a
+    // case that takes 20 s, and the limit would stay for all that follow.
     must(fs::write(LIMIT, "0"), LIMIT);
-    let until = Instant::now() + Duration::from_secs(30);
+    let until = Instant::now() + Duration::from_secs(10);
     while orphans(&scene.machine) > 0 && Instant::now() < until {
         sleep(Duration::from_millis(100));
     }
