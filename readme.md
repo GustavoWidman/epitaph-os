@@ -34,6 +34,9 @@ service manager, which reads systemd's unit files. in the default image the unit
 `userspace/console` lease an address and run busybox `sh` on the serial console, and the machine
 powers off when that exits.
 
+`systemctl kexec` goes from one kernel to the next without the firmware, which takes most of the time
+of a restart on a server. it stops the services and starts what systemd-boot would start by itself.
+
 ## how linux programs run on it
 
 a program's system calls go through a personality: the `abi` crate decodes the raw call number
@@ -93,10 +96,13 @@ behind that sit the pieces a linux program expects to find:
   used for what has to sleep. liburing's own tests and qemu's block layer run on it.
 - **tcp/ip** over loopback, virtio-net, intel ethernet and usb ethernet. tcp, udp, icmp and raw sockets for ipv4 and
   ipv6, with arp, neighbor discovery, slaac and duplicate address detection, and no lock shared by every packet. it routes
-  between interfaces by tables and rules, bridges them, and gives programs tun and tap devices:
-  `ip`, `bridge` and `ss` set it up and look at it, and `wireguard-go` runs a tunnel through it. python's `http.server` answers `urllib` over `127.0.0.1`, `::1` and `localhost`
+  between interfaces by tables and rules, bridges them, and gives programs tun and tap devices.
+  `ip`, `bridge` and `ss` set it up and look at it. python's `http.server` answers `urllib` over `127.0.0.1`, `::1` and `localhost`
   unmodified, busybox `udhcpc` leases an address for `eth0` and `ip` shows it, and nixpkgs' `curl`
   fetches through it.
+- **tunnels**: ipip, sit, gre and their kin over ipv6, also inside udp, and wireguard in the kernel. `wg` and
+  `wg-quick` set a wireguard interface up, and every cpu seals and opens its packets. its sockets stay in the
+  network namespace it was made in, so a container can have the tunnel and no other way out.
 - **a vdso**, so glibc and musl read the clock without entering the kernel.
 - **hardware** means every cpu, with per-cpu run queues and tlb shootdown, pci with msi-x,
   virtio-blk, virtio-scsi, sata and nvme disks and network cards with a queue per cpu when the device
@@ -519,9 +525,9 @@ add each kind of test.
   there that you don't trust. a line at boot says so, and `docs/architecture.md` lists the
   other leaks and what is guarded.
 - **some of a unit file is only read.** under epitaph's own pid 1 services run in their sandbox,
-  but a few settings, such as `IOWeight`, `AllowedCPUs` and `IPAccounting`, are named in
+  but a few settings, such as `IOWeight`, `IPAccounting` and `NUMAPolicy`, are named in
   `systemctl status` as not applied, and a service that wants a disk image for its root doesn't
-  start. automounts are mounted at boot instead of at the first use.
+  start.
 - **one kind of real machine has booted it.** that is a cloud vm on an arm server, with a hypervisor
   between epitaph and the metal. everything else was qemu, on aarch64 its `virt` and `sbsa-ref`
   machines.
@@ -537,12 +543,14 @@ add each kind of test.
 │   ├── efi/           # uefi's runtime services, and the variables of `efivarfs`
 │   ├── smbios/        # what the firmware says the machine is
 │   ├── kexec/         # which files another kernel may start from, and what memory it finds
+│   ├── handover/      # what a kernel leaves to the next one, so that a program goes on under it
 │   ├── abi/           # the linux abi as personalities, tables generated from the headers
 │   ├── cred/          # users, groups and capabilities, and linux's rules for changing them
 │   ├── errata/        # which cpus leak or misbehave, by linux's lists
 │   ├── keys/          # keys and keyrings, and who may use them
 │   ├── clock/         # the arithmetic of timers, and how ntp steers the clock
 │   ├── sched/         # which thread runs next, and who may ask to be it
+│   ├── pi/            # locks that lend their owner the rank of whoever waits for them
 │   ├── pids/          # the numbers of processes in nested pid namespaces
 │   ├── cgroup/        # the tree of control groups and linux's rules for it
 │   ├── pressure/      # how long tasks wait for a cpu, memory or a disk, counted as linux does
@@ -556,11 +564,14 @@ add each kind of test.
 │   ├── klog/          # the kernel's log as a ring of bytes
 │   ├── buffer/        # bytes that one owner fills and many share
 │   ├── order/         # a store that the other cpus see before this one looks elsewhere
+│   ├── lock/          # the lock under every spinlock
 │   ├── ram/           # where a machine has memory, and the holes between
 │   ├── swap/          # swap areas, their slots and the entries that stand for a page
 │   ├── random/        # the random number generator behind getrandom and the vdso
 │   ├── vfs/           # inodes, dentries, mounts, path resolution and tmpfs
+│   ├── places/        # things with a path in one tree, such as the devices in sysfs
 │   ├── overlay/       # several directories shown as one, with linux's layout on disk
+│   ├── fuse/          # the protocol of filesystems that a program serves
 │   ├── autofs/        # directories that a daemon mounts something on once somebody goes there
 │   ├── keymap/        # keyboard tables, modifiers and console keys
 │   ├── screen/        # console cells, scrollback, fonts and rendering
@@ -585,6 +596,7 @@ add each kind of test.
 │   ├── uevent/        # the events that tell udev of devices, and the requests for one
 │   ├── net/           # tcp/ip as pure state machines, tested over simulated lossy links
 │   ├── queue/         # the queues in front of a network card: fq, fq_codel and their kind
+│   ├── wireguard/     # wireguard's handshakes, keys and packets, without a socket or a clock
 │   ├── intel-net/     # the registers and descriptors of intel's ethernet controllers
 │   ├── filter/        # nftables, iptables' extensions, connection tracking and nat
 │   ├── cpio/          # the initramfs format
