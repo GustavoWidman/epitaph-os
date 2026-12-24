@@ -7,12 +7,11 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use cases::fail;
 use cases::identity::{become_user, expect, isolated, must};
-use cases::kernel_log::KernelLog;
+use cases::kernel_log::spares_its_stack;
 use cases::net::{
     accept, bind, listen, local_addr, poll_one, raw, set_int, shutdown, socket, PollFd, AF_INET,
     AF_INET6, EAGAIN, POLLIN, SOCK_NONBLOCK, SOCK_STREAM, SOL_SOCKET, SO_REUSEPORT,
@@ -935,20 +934,6 @@ fn separate_groups_no_migrate() {
     });
 }
 
-/// Runs `body`, which has connections answered while it writes to a tunnel, and
-/// fails if that left less than a page of its stack in the kernel.
-fn spares_its_stack(body: fn()) {
-    let mut log = KernelLog::from_now();
-    isolated(body);
-    // A process gives its stack back a moment after it was waited for.
-    thread::sleep(Duration::from_millis(50));
-    if let Some(left) = log.short_stacks().first() {
-        fail(format!(
-            "a process left {left} bytes of its stack in the kernel"
-        ));
-    }
-}
-
 fn main() {
     sysctl_isolation();
     for ip in [
@@ -963,6 +948,7 @@ fn main() {
     last_listener_resets();
     three_listeners_spread();
     separate_groups_no_migrate();
+    // Its connections are answered while it writes to a tunnel.
     spares_its_stack(|| {
         half_open_case(true);
         half_open_case(false);

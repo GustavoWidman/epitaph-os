@@ -86,6 +86,7 @@ pub struct Asker<'a> {
 
 /// Runs `request` on `net`, or fails as it is refused: only who has rights
 /// over it changes anything.
+#[inline(never)]
 pub fn request(net: &Net, asker: &Asker, request: &Message) -> Result<Answer> {
     let header = request.header;
     if header.kind > kind::MAX {

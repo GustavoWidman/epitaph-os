@@ -923,9 +923,17 @@ enum Effect {
     ReceiveMode(Arc<Interface>),
 }
 
+/// The set of `items`, put in one by one: `collect` sorts them before, which
+/// takes 4 KiB of the stack.
+fn set_of<T: Ord>(items: impl Iterator<Item = T>) -> BTreeSet<T> {
+    let mut set = BTreeSet::new();
+    set.extend(items);
+    set
+}
+
 /// The next configuration, as a change builds it.
 pub struct Draft {
-    config: Config,
+    config: Box<Config>,
     steps: LinkedList<Step>,
     /// The configuration differs in something no [`Change`] tells, such as
     /// when a route ends.
@@ -1512,7 +1520,7 @@ impl Draft {
         prefix_len: u8,
     ) {
         let index = link.index();
-        let mut held: BTreeSet<IpAddr> = self.config.addresses_of(index).map(|a| a.addr).collect();
+        let mut held = set_of(self.config.addresses_of(index).map(|a| a.addr));
         let new: Pieces<Address> = formed
             .map(IpAddr::V6)
             .filter(|&addr| held.insert(addr))
@@ -1832,7 +1840,7 @@ impl Draft {
         for v6 in [false, true] {
             *routes.rules_mut(v6) = route::Rules::new(v6);
         }
-        self.config = Config {
+        *self.config = Config {
             generation: self.config.generation,
             routes,
             ..Config::default()
@@ -1998,9 +2006,9 @@ impl Draft {
         for (index, ended) in by_link {
             let primary = |a: &&Address| a.addr.is_ipv4() && !a.is_secondary();
             let subnets = ended.iter().filter(primary).map(|a| a.identity().1);
-            let subnets: BTreeSet<_> = subnets.collect();
+            let subnets = set_of(subnets);
             let public = |a: &&Address| a.flags & address_flags::MANAGETEMPADDR != 0;
-            let publics: BTreeSet<_> = ended.iter().filter(public).map(|a| a.addr).collect();
+            let publics = set_of(ended.iter().filter(public).map(|a| a.addr));
             let follows = |a: &&Address| {
                 let public = a.temporary.map(|temporary| temporary.public.into());
                 public.is_some_and(|public| publics.contains(&public))
@@ -2012,7 +2020,7 @@ impl Draft {
                 .filter(follows)
                 .copied()
                 .collect();
-            let known: BTreeSet<_> = gone.iter().map(Address::identity).collect();
+            let known = set_of(gone.iter().map(Address::identity));
             let others = ended.iter().filter(|a| !known.contains(&a.identity()));
             gone.extend(others.copied());
             self.withdraw(index, &gone);
@@ -2039,7 +2047,7 @@ impl Draft {
                 same.push(route.clone());
             }
         }
-        let identities: BTreeSet<_> = gone.iter().map(Address::identity).collect();
+        let identities = set_of(gone.iter().map(Address::identity));
         self.config
             .addresses
             .retain(|a| a.ifindex != index || !identities.contains(&a.identity()));
@@ -2099,7 +2107,7 @@ impl Draft {
     /// as the source of routes. An IPv4 route of the main table goes with the
     /// source it prefers, and an IPv6 one stays without.
     fn forget_sources(&mut self, gone: &Pieces<Address>) {
-        let mut lost: BTreeSet<IpAddr> = gone.iter().map(|a| a.addr).collect();
+        let mut lost = set_of(gone.iter().map(|a| a.addr));
         for held in self.config.addresses.iter() {
             lost.remove(&held.addr);
         }
@@ -2672,7 +2680,7 @@ impl Net {
                 return LinkedList::new();
             };
             let mut draft = Draft {
-                config: Config::clone(current),
+                config: Box::new(Config::clone(current)),
                 steps: LinkedList::new(),
                 dirty: false,
                 effects: LinkedList::new(),
@@ -2749,7 +2757,7 @@ impl Net {
     fn advance(
         &self,
         published: &mut Publisher<Config>,
-        mut config: Config,
+        mut config: Box<Config>,
         steps: Option<(LinkedList<Step>, Option<Origin>)>,
     ) {
         let mut rest = self.config.rest.lock();
@@ -2775,7 +2783,10 @@ impl Net {
     fn sweep_on(&self) {
         let mut published = self.config.published.lock();
         if self.config.is_sweeping.load(Ordering::Acquire) {
-            if let Some(config) = published.current().map(|config| Config::clone(config)) {
+            if let Some(config) = published
+                .current()
+                .map(|config| Box::new(Config::clone(config)))
+            {
                 self.advance(&mut published, config, None);
             }
         }
@@ -2816,7 +2827,10 @@ impl Net {
     /// the configuration, such as its carrier.
     pub(super) fn link_changed(&self, index: u32) {
         let mut published = self.config.published.lock();
-        if let Some(config) = published.current().map(|config| Config::clone(config)) {
+        if let Some(config) = published
+            .current()
+            .map(|config| Box::new(Config::clone(config)))
+        {
             let probes = config.addresses_of(index).any(|a| a.dad.is_some());
             let cut = (config.link(index)).is_some_and(|link| !link.interface.carrier());
             let by = |nexthop: &Nexthop| nexthop.oif() == Some(index);

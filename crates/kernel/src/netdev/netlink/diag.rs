@@ -34,6 +34,7 @@ const BOUND_INACTIVE: u8 = 13;
 const AF_MAX: u8 = 46;
 
 /// Answers `request`, one for what one socket or all that it describes are.
+#[inline(never)]
 pub(super) fn request(net: &Net, asker: &Asker, request: &Message) -> Result<Answer> {
     let header = request.header;
     match header.kind {

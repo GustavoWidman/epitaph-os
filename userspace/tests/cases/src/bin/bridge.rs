@@ -9,6 +9,7 @@ use std::net::UdpSocket;
 use std::time::Duration;
 
 use cases::identity::expect;
+use cases::kernel_log::spares_its_stack;
 use cases::namespaces::{mount, must, umount};
 use cases::net::{ioctl_ifreq, send, IfReq, IFF_RUNNING, SOCK_RAW};
 use cases::netlink::*;
@@ -648,10 +649,12 @@ fn refusals() {
 }
 
 fn main() {
-    joins();
-    streams();
-    ports();
-    vlans();
-    files();
-    refusals();
+    spares_its_stack(|| {
+        joins();
+        streams();
+        ports();
+        vlans();
+        files();
+        refusals();
+    });
 }

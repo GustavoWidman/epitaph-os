@@ -5,6 +5,7 @@
 use std::time::{Duration, Instant};
 
 use cases::identity::expect;
+use cases::kernel_log::spares_its_stack;
 use cases::networks::*;
 use cases::turns::is_epitaph;
 
@@ -49,6 +50,10 @@ fn change(machine: &Machine, lower: &str) -> Duration {
 }
 
 fn main() {
+    spares_its_stack(layers);
+}
+
+fn layers() {
     let machine = Machine::new();
     machine.join("a", &machine, "b");
     expect(vlan(&machine, "a", "a.1", 1), 0, "a VLAN");
