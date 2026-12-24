@@ -244,8 +244,14 @@ class Generation:
             self.sources[name] = source
             names[kind] = f"/EFI/epitaph/{name}"
         options = f"epitaph.kernel={names['kernel']} epitaph.initramfs={names['initramfs']}"
+        epitaph, title = "Epitaph", fields.get("title", "")
+        # A generation without it keeps the entry that it has.
+        if version := spec.get("version"):
+            epitaph = f"Epitaph {version}"
+            # The kernel of the NixOS half, which this entry does not start.
+            title = re.sub(r" \(Linux [^()]*\)", "", title)
         head = [
-            f"title Epitaph ({fields.get('title', '')})",
+            f"title {epitaph} ({title})",
             f"version {fields.get('version', '0')}",
             # Behind the entry of NixOS. systemd-boot starts the first of all
             # if loader.conf is lost, or if its default is.

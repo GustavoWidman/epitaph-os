@@ -47,7 +47,8 @@ pub(crate) fn build(target: Target, flavor: Flavor) -> Result<(), String> {
     let dir = build_dir(target).join("installed");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|err| format!("failed to make {}: {err}", dir.display()))?;
-    let programs = dir.join("epitaph");
+    // The boot menu shows the version in this name.
+    let programs = dir.join("epitaph-1.2.3");
     match env::var_os("EPITAPH_PACKAGE") {
         Some(given) => copy(Path::new(&given), &programs)?,
         None => side_by_side(vec![

@@ -101,7 +101,7 @@ A switch goes through the generation, as in `/nix/var/nix/profiles/system/bin/sw
 
 ## Boot entries
 
-After NixOS writes its entries, `nixos/installed/entries.py` gives each generation that has a half for Epitaph an entry of its own. Generations with the same system share one, which has the title of the one that the system profile is at, or else of the newest. Entries and files go once no generation names them. The kernel, the loader and the initramfs are in `/EFI/epitaph`, named by their contents, so that generations share them. Each of the files is written beside its final name, synced and renamed. A switch reads those that are there and writes a damaged one again. Before a copy the script checks that the ESP has room for it and for a kernel and an initrd of NixOS as large as those of the generation, with 1 MiB to spare, so that the next `nixos-rebuild` does not find a full ESP. If it has none for the new generation, the switch fails and the machine starts NixOS. The same goes for a kernel's command line of more than 3792 characters, which [the loader refuses](boot.md).
+After NixOS writes its entries, `nixos/installed/entries.py` gives each generation that has a half for Epitaph an entry of its own. Generations with the same system share one, which has the title of the one that the system profile is at, or else of the newest. Before that title stands the version of Epitaph, from the name of `boot.epitaph.package`, and the version of Linux in it is left out. Entries and files go once no generation names them. The kernel, the loader and the initramfs are in `/EFI/epitaph`, named by their contents, so that generations share them. Each of the files is written beside its final name, synced and renamed. A switch reads those that are there and writes a damaged one again. Before a copy the script checks that the ESP has room for it and for a kernel and an initrd of NixOS as large as those of the generation, with 1 MiB to spare, so that the next `nixos-rebuild` does not find a full ESP. If it has none for the new generation, the switch fails and the machine starts NixOS. The same goes for a kernel's command line of more than 3792 characters, which [the loader refuses](boot.md).
 
 ### The count
 
@@ -144,7 +144,7 @@ After a failed boot the machine starts NixOS on every restart. It does not try E
 ```
 runs:       NixOS (Generation 41 …)
             /nix/store/…-nixos-system-machine
-installed:  Epitaph (NixOS (Generation 42 …))
+installed:  Epitaph 0.252.4 (NixOS (Generation 42 …))
             its boot failed, and it starts again after the next switch
 falls back: NixOS (Generation 41 …)
             /nix/store/…-nixos-system-machine

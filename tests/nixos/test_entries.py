@@ -656,6 +656,21 @@ class Entries(unittest.TestCase):
         machine.start()
         self.assertNixos(machine.start(), "two")
 
+    def test_the_title_has_the_version_of_epitaph(self):
+        machine = self.machine
+        linux = "NixOS (Generation 7 NixOS 27.05 (Linux 7.3.9), built on 2026-12-24)"
+        for version, title in [
+            ({"version": "1.2.3"}, "Epitaph 1.2.3 (NixOS (Generation 7 NixOS 27.05, built on 2026-12-24))"),
+            ({"version": ""}, f"Epitaph ({linux})"),
+            ({}, f"Epitaph ({linux})"),
+        ]:
+            with self.subTest(version):
+                system = machine.generation(f"titled-{version.get('version', 'none')}")
+                path = machine.path(f"{system}/epitaph-boot.json")
+                path.write_text(json.dumps(json.loads(path.read_text()) | version))
+                made = entries.Generation(machine, system, {"title": linux}, 0)
+                self.assertEqual(made.text.decode().splitlines()[0], f"title {title}")
+
     def test_the_last_nixos_outlives_its_generation(self):
         machine = self.machine
         self.proven()
