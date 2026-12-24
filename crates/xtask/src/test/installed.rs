@@ -43,7 +43,7 @@ const SILENCE: Duration = Duration::from_secs(20);
 /// NixOS is the first there, above the selected one of Epitaph. More steps up
 /// than the menu has entries end there.
 const MENU: &str = "menu";
-const MENU_ENTRY: &str = "Epitaph (NixOS";
+const MENU_ENTRY: &str = "Epitaph 1.2.3 (NixOS";
 const NEWEST_NIXOS: &[u8] = b"kkkkkkkk\r";
 
 /// How long after a hang the machine resets at the latest: the watchdog of the

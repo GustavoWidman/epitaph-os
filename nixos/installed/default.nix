@@ -172,6 +172,8 @@ let
     inherit kernel;
     loader = "${cfg.package}/loader.efi";
     initramfs = "${initramfs}";
+    # For the boot menu. It is empty for a package whose name has none.
+    version = lib.getVersion (builtins.unsafeDiscardStringContext (baseNameOf "${cfg.package}"));
     inherit options;
   });
 
