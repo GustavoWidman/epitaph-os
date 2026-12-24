@@ -4,7 +4,7 @@ use core::{
     time::Duration,
 };
 
-use super::{cancel_block, current, prepare_to_block, schedule, wake, Sleeper, Task};
+use super::{cancel_block, current, fall_asleep, get_up, prepare_to_block, schedule, wake, Task};
 use crate::{
     sync::IrqSpinLock,
     time::{self, Instant},
@@ -80,16 +80,16 @@ impl WaitQueue {
                 return None;
             }
             self.enqueue(&task);
-            let sleeper = Sleeper::add(&task, deadline, slack);
+            fall_asleep(&task, deadline, slack);
             if let Some(value) = condition() {
                 self.remove(&task);
-                sleeper.remove();
+                get_up(&task);
                 cancel_block(&task);
                 return Some(value);
             }
             schedule();
             self.remove(&task);
-            sleeper.remove();
+            get_up(&task);
         }
     }
 
