@@ -91,6 +91,10 @@ struct Filled {
     partial: Option<Arriving>,
 }
 
+/// What takes bytes out of a file that were there.
+const EMPTIES: FallocFlags =
+    FallocFlags(FallocFlags::FALLOC_FL_PUNCH_HOLE.0 | FallocFlags::FALLOC_FL_ZERO_RANGE.0);
+
 impl View {
     /// Whether the server wants every read and write itself.
     pub fn goes_past(&self) -> bool {
@@ -120,6 +124,7 @@ impl View {
             node.connection.wait_for_room()?;
         }
         let _turn = data.turns.change()?;
+        node.wait_for_end(data, at)?;
         let range = node.range_at(at, len)?;
         if range.is_empty() {
             return Ok((0, range.start));
@@ -378,6 +383,7 @@ impl View {
         let data = node.data()?;
         let WriteAt::Offset(offset) = at else {
             let _turn = data.turns.change()?;
+            node.wait_for_end(data, at)?;
             return self.write_past_in(data, node.range_at(at, len)?, fill);
         };
         let range = node.range_at(at, len)?;
@@ -532,8 +538,7 @@ impl View {
         let (node, connection) = (&self.node, &self.node.connection);
         let data = node.data()?;
         let keeps_size = mode.contains(FallocFlags::FALLOC_FL_KEEP_SIZE);
-        let empties =
-            mode.intersects(FallocFlags::FALLOC_FL_PUNCH_HOLE | FallocFlags::FALLOC_FL_ZERO_RANGE);
+        let empties = mode.intersects(EMPTIES);
         let known = FallocFlags::FALLOC_FL_KEEP_SIZE
             | FallocFlags::FALLOC_FL_PUNCH_HOLE
             | FallocFlags::FALLOC_FL_ZERO_RANGE;
@@ -565,14 +570,7 @@ impl View {
         connection
             .ask_with(request, Body::default(), span)
             .inspect_err(|_| node.drop_pages(pages_of(offset..end)))?;
-        if empties {
-            node.punch(offset..end);
-        }
-        match keeps_size {
-            true => node.modified(),
-            false => node.was_written(end, len as usize),
-        }
-        node.touched();
+        node.was_allocated(mode, offset..end);
         Ok(())
     }
 
@@ -662,6 +660,30 @@ impl View {
 }
 
 impl Node {
+    /// The server did what `mode` stands for with the bytes of `range`.
+    pub fn was_allocated(self: &Arc<Self>, mode: FallocFlags, range: Range<u64>) {
+        let (end, len) = (range.end, range.end - range.start);
+        if mode.intersects(EMPTIES) {
+            self.punch(range);
+        }
+        match mode.contains(FallocFlags::FALLOC_FL_KEEP_SIZE) {
+            true => self.modified(),
+            false => self.was_written(end, len as usize),
+        }
+        self.touched();
+    }
+
+    /// Waits until nothing that a killed caller asked for may move the end of
+    /// the file, for one who holds the turn to change it and writes at `at`.
+    /// Only a write that goes there needs to know the end, and any if the
+    /// kernel keeps it, as the server hears of the write later.
+    fn wait_for_end(&self, data: &Data, at: WriteAt) -> Result<()> {
+        match self.keeps_own() || matches!(at, WriteAt::End) {
+            true => data.wait_for_asked(),
+            false => Ok(()),
+        }
+    }
+
     /// The bytes that a write of `len` at `at` goes to: `EFBIG` past the
     /// longest a file can be.
     fn range_at(&self, at: WriteAt, len: usize) -> Result<Range<u64>> {

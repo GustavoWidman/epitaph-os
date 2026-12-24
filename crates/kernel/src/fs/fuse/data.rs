@@ -8,6 +8,7 @@
 
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{
+    mem,
     ops::{Bound, Range},
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
@@ -84,6 +85,9 @@ pub struct Data {
     unstored: AtomicUsize,
     /// Shared mappings that may write.
     writable_maps: AtomicUsize,
+    /// Changes on their way to the server that are no pages written back. One
+    /// whose caller was killed is among them for as long as the server takes.
+    asked: AtomicUsize,
     /// Somebody mapped the file at some time.
     was_mapped: AtomicBool,
     pub runs: AtomicBool,
@@ -100,6 +104,8 @@ struct State {
     holds: usize,
     /// The open file that the changed pages go to the server through.
     view: Option<Arc<View>>,
+    /// Changed pages wait for the end of one of the changes in `asked`.
+    is_behind: bool,
 }
 
 impl State {
@@ -139,6 +145,12 @@ impl Unsaved {
 
     pub fn is_empty(&self) -> bool {
         self.files.lock().is_empty()
+    }
+
+    /// Has what changed written without the usual wait. Waits for nothing.
+    fn write_soon(&self) {
+        self.is_urgent.store(true, Ordering::Release);
+        worker::wake();
     }
 
     pub fn takes_urgent(&self) -> bool {
@@ -262,6 +274,10 @@ pub struct Span {
 }
 
 impl Span {
+    pub fn node(&self) -> &Arc<Node> {
+        &self.node
+    }
+
     /// Whether the server took what it was to write.
     pub fn end(mut self, outcome: Result<()>) {
         self.outcome = outcome;
@@ -298,11 +314,19 @@ impl Drop for Span {
     fn drop(&mut self) {
         let (node, pages) = (&self.node, self.pages.clone());
         let Some(data) = &node.data else { return };
-        let count = {
+        let (count, was_behind) = {
             let mut state = data.state.lock();
             state.spans.end(self.number);
-            state.writing.remove(pages.clone())
+            let is_asked = pages.is_empty();
+            if is_asked {
+                data.asked.fetch_sub(1, Ordering::Release);
+            }
+            let was_behind = is_asked && mem::take(&mut state.is_behind);
+            (state.writing.remove(pages.clone()), was_behind)
         };
+        if was_behind {
+            node.connection.unsaved.write_soon();
+        }
         if count > 0 {
             if let Err(err) = self.outcome {
                 data.lost.record(err);
@@ -396,6 +420,7 @@ impl Data {
             lost_at_close: SpinLock::new(None),
             unstored: AtomicUsize::new(0),
             writable_maps: AtomicUsize::new(0),
+            asked: AtomicUsize::new(0),
             was_mapped: AtomicBool::new(false),
             runs: AtomicBool::new(false),
         });
@@ -474,6 +499,15 @@ impl Data {
         };
         let is_over = || !self.state.lock().spans.has_any(&range, before);
         wait_for_changes(&self.calm, || is_over().then_some(()))
+    }
+
+    /// Waits until the changes that killed callers asked for are over, for one
+    /// who holds the turn to change the file.
+    pub fn wait_for_asked(&self) -> Result<()> {
+        match self.asked.load(Ordering::Acquire) {
+            0 => Ok(()),
+            _ => self.wait_for_spans(0..u64::MAX),
+        }
     }
 
     /// Whether a page of `range` waits to be written back.
@@ -557,7 +591,12 @@ impl Node {
 
     /// Announces a change of `range`, in bytes, to the server.
     pub fn begin(self: &Arc<Self>, range: Range<u64>) -> Option<Span> {
-        let number = self.data.as_ref()?.state.lock().spans.begin(range);
+        let data = self.data.as_ref()?;
+        let number = {
+            let mut state = data.state.lock();
+            data.asked.fetch_add(1, Ordering::Relaxed);
+            state.spans.begin(range)
+        };
         Some(Span {
             node: self.clone(),
             number,
@@ -647,23 +686,39 @@ impl Node {
     }
 
     /// Takes the changed pages from `from` on that are not on their way yet, as
-    /// on their way: a few pieces of up to `most`, each for a request. `None`
-    /// if no page changed, or if nothing is to be written back now.
+    /// on their way: a few pieces of up to `most`, each for a request. Leaves
+    /// out what the server has yet to change otherwise, as it may do so in any
+    /// order; the result says whether that has some of `wanted`. `None` if no
+    /// page changed, or if nothing is to be written back now.
     fn take_dirty(
         self: &Arc<Self>,
         data: &Data,
         from: u64,
         most: u64,
-    ) -> Option<(Arc<View>, Vec<Span>)> {
+        wanted: &Range<u64>,
+    ) -> Option<(Arc<View>, Vec<Span>, bool)> {
         let mut state = data.state.lock();
         if state.holds > 0 || state.dirty.is_empty() {
             return None;
         }
         let view = state.view.clone()?;
         let runs = state.dirty.runs(from..u64::MAX);
-        let free = runs.flat_map(|run| spans::gaps(run.clone(), state.writing.runs(run)));
+        let left = runs.flat_map(|run| spans::gaps(run.clone(), state.writing.runs(run)));
+        let late = match data.asked.load(Ordering::Relaxed) {
+            0 => Vec::new(),
+            _ => state.spans.blocks(PAGE),
+        };
+        let (mut is_behind, mut is_late) = (false, false);
+        let free = left.flat_map(|run| {
+            for late in spans::parts_in(&late, run.clone()) {
+                is_behind = true;
+                is_late |= late.start < wanted.end && wanted.start < late.end;
+            }
+            spans::gaps(run.clone(), spans::parts_in(&late, run))
+        });
         let pieces = free.flat_map(|run| spans::pieces(run, most));
         let pieces: Vec<_> = pieces.take(SPANS_AT_ONCE).collect();
+        state.is_behind |= is_behind;
         let spans: Vec<Span> = pieces
             .into_iter()
             .map(|pages| {
@@ -678,27 +733,36 @@ impl Node {
                 }
             })
             .collect();
-        Some((view, spans))
+        Some((view, spans, is_late))
     }
 
     /// Sends the pages that changed to the server, and does not wait for it.
     /// `false` if there was nothing to send, or not all may go now. Allocates
     /// memory.
     pub fn start_write_back(self: &Arc<Self>) -> bool {
+        self.start_write_back_of(&(0..u64::MAX))
+    }
+
+    /// [`Node::start_write_back`], whose result is about the pages of `wanted`
+    /// alone.
+    fn start_write_back_of(self: &Arc<Self>, wanted: &Range<u64>) -> bool {
         let Some((data, session)) = self.data.as_ref().zip(self.connection.session_now()) else {
             return false;
         };
         let most = (session.write_limit() / PAGE_SIZE).max(1) as u64;
         let mut from = 0;
+        let mut is_late = false;
         loop {
-            let Some((view, spans)) = self.take_dirty(data, from, most) else {
+            let taken = self.take_dirty(data, from, most, wanted);
+            let Some((view, spans, has_late)) = taken else {
                 return false;
             };
+            is_late |= has_late;
             let is_all = spans.len() < SPANS_AT_ONCE;
             from = spans.last().map_or(from, |last| last.pages.end);
             self.send_spans(data, &view, spans);
             if is_all {
-                return true;
+                return !is_late;
             }
         }
     }
@@ -763,10 +827,13 @@ impl Node {
                 };
             }
             // A page that was on its way as it was before goes once it got
-            // there, and those of a file that changes its size after that.
+            // there, and those of a file that changes its size after that. One
+            // of which the server has yet to change other bytes than these
+            // goes after those, so all of its bytes count here.
+            data.wait_for_spans(pages.start * PAGE..pages.end.saturating_mul(PAGE))?;
             wait_for_changes(&data.calm, || (data.state.lock().holds == 0).then_some(()))?;
             before = unstored();
-            is_all = self.start_write_back();
+            is_all = self.start_write_back_of(&pages);
         }
     }
 
@@ -856,9 +923,7 @@ impl Node {
     /// Has what changed written back soon, by somebody else.
     pub fn write_back_soon(&self) {
         if self.data.as_ref().is_some_and(|data| !data.is_clean()) {
-            let unsaved = &self.connection.unsaved;
-            unsaved.is_urgent.store(true, Ordering::Release);
-            worker::wake();
+            self.connection.unsaved.write_soon();
         }
     }
 

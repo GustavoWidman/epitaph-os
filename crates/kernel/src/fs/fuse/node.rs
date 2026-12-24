@@ -13,7 +13,7 @@ use core::{
 
 use ::fuse::{
     answer::{self, Attributes, Entry, Time, STATX_BASIC_STATS, STATX_BTIME},
-    proto::{fattr, flags, Forget, Opcode, SetattrIn, ROOT},
+    proto::{fattr, flags, FallocateIn, Forget, Opcode, SetattrIn, Wire, ROOT},
     queue::Ticket,
     request::Request,
 };
@@ -457,10 +457,42 @@ impl Node {
 
     /// The server emptied the file as it opened it.
     pub fn was_emptied(&self) {
+        self.was_cut(0);
+    }
+
+    /// The server did `request`, whose caller was killed before. If that moved
+    /// the end of the file, or took bytes out of it, it did so here too before
+    /// anybody writes there and before a page goes to the server that has them.
+    pub fn was_changed_late(self: &Arc<Self>, request: &Request, answer: &[u8]) {
+        if request.opcode == Opcode::Fallocate {
+            if let Some(how) = FallocateIn::read(&request.args) {
+                let range = how.offset..how.offset + how.length;
+                self.was_allocated(FallocFlags(how.mode), range);
+            }
+            return;
+        }
+        let is_sized =
+            || SetattrIn::read(&request.args).is_some_and(|change| change.valid & fattr::SIZE != 0);
+        let size = match request.opcode {
+            Opcode::Open => Some(0),
+            Opcode::Setattr if is_sized() => {
+                let answer = answer::attributes(answer, self.file_type.mode_bits());
+                answer.ok().map(|(attr, _)| attr.size)
+            }
+            _ => None,
+        };
+        if let Some(size) = size {
+            self.was_cut(size);
+            self.cut(size);
+            self.drop_pages(0..u64::MAX);
+        }
+    }
+
+    fn was_cut(&self, size: u64) {
         {
             let mut state = self.state.lock();
             state.version = self.connection.changed();
-            state.attr.size = 0;
+            state.attr.size = size;
             state.stale |= CONTENTS | STATX_SIZE;
         }
         self.touched();

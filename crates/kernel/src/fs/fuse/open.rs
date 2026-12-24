@@ -94,16 +94,16 @@ impl View {
         };
         let request = Request::open(node.id, is_dir, told);
         // Nothing is written to a file while the server empties it.
-        let (_turn, _hold) = match node.data.as_ref().filter(|_| empties) {
-            None => (None, None),
+        let (_turn, _hold, span) = match node.data.as_ref().filter(|_| empties) {
+            None => (None, None, None),
             Some(data) => {
                 let turn = data.turns.change()?;
                 let hold = node.hold();
                 data.wait_for_spans(0..u64::MAX)?;
-                (Some(turn), hold)
+                (Some(turn), hold, node.begin(0..u64::MAX))
             }
         };
-        let (handle, said) = match connection.ask_for(request, answer::opened) {
+        let (handle, said) = match connection.ask_for_change(request, span, answer::opened) {
             Ok(opened) => (Some(opened.handle), opened.flags),
             Err(Errno::ENOSYS) => (None, fopen::KEEP_CACHE),
             Err(err) => return Err(err),
