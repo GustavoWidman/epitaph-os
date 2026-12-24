@@ -28,5 +28,5 @@ impl Device for Dummy {
 pub fn port() -> Arc<Port> {
     let port = Port::new(Kind::Ethernet, MAX_MTU, Some(Arc::new(Dummy)));
     port.set_carrier(true);
-    Arc::new(port)
+    port
 }

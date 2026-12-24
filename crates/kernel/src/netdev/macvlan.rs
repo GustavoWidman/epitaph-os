@@ -111,6 +111,5 @@ pub fn port(lower: &Arc<Port>, mode: u32) -> Arc<Port> {
         lower: lower.clone(),
         mode: AtomicU32::new(mode),
     };
-    let port = Port::new(Kind::Ethernet, lower.max_mtu, Some(Arc::new(macvlan)));
-    Arc::new(port)
+    Port::new(Kind::Ethernet, lower.max_mtu, Some(Arc::new(macvlan)))
 }

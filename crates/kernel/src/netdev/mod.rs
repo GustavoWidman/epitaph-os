@@ -530,10 +530,12 @@ impl Port {
         device::place(on.map(|on| &**on), Some(class), &name.to_string())
     }
 
-    fn new(kind: Kind, max_mtu: usize, device: Option<Arc<dyn Device>>) -> Port {
+    /// It is never inlined, so that the port is not in the frame of the caller.
+    #[inline(never)]
+    fn new(kind: Kind, max_mtu: usize, device: Option<Arc<dyn Device>>) -> Arc<Port> {
         let what = device.as_ref().map(|device| device.what());
         let counts_itself = matches!(what, Some(What::Wireguard(_)));
-        Port {
+        Arc::new(Port {
             traffic: qdisc::Traffic::default(),
             kind,
             max_mtu,
@@ -550,7 +552,7 @@ impl Port {
             advertised: AtomicBool::new(false),
             chosen_mac: AtomicBool::new(false),
             merges: AtomicBool::new(true),
-        }
+        })
     }
 
     pub fn device(&self) -> Option<&Arc<dyn Device>> {
@@ -803,7 +805,7 @@ pub fn add_loopback(net: &Net) {
         LOOPBACK,
         Name::new(b"lo").expect("a short name"),
         Mac::ZERO,
-        Arc::new(Port::new(Kind::Loopback, LOOPBACK_MTU, None)),
+        Port::new(Kind::Loopback, LOOPBACK_MTU, None),
     ));
     lo.port.place.lock().publish(Place {
         net: net.clone(),

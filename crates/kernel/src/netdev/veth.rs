@@ -53,7 +53,7 @@ pub fn pair() -> (Arc<Port>, Arc<Port>) {
     let end = || {
         let veth = Arc::new(Veth { peer: Once::new() });
         let port = Port::new(Kind::Ethernet, MAX_MTU, Some(veth.clone()));
-        (veth, Arc::new(port))
+        (veth, port)
     };
     let ((one, one_port), (other, other_port)) = (end(), end());
     one.peer.call_once(|| Arc::downgrade(&other_port));
