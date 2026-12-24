@@ -237,7 +237,7 @@ fn run_kexec_apart(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
 fn run_program(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     const DONE: &str = "kexec: the program went on under 10 kernels";
     // If it fails, the machine is off at once.
-    let options = "init=/libexec/goes_on epitaph.handover=programs panic=1";
+    let options = "init=/libexec/goes_on panic=1";
     run_until(boot, options, DONE, work_dir, log).map(drop)
 }
 

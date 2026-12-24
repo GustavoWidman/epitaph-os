@@ -1,8 +1,9 @@
 //! Goes on under one kernel after another. The machine's first kernel starts
 //! it as the first process, and it has a second one start in the usual way,
-//! with itself in the initramfs. That one takes programs, and so do all after
-//! it: each time the call to start the next kernel returns, and the program
-//! looks whether it has all that it had before.
+//! with itself in the initramfs. From there on the call to start the next
+//! kernel returns under that one, and the program looks whether it has all
+//! that it had before. The kernels are two builds in turn, which differ in
+//! what they keep for themselves.
 
 use std::arch::asm;
 use std::cell::Cell;
@@ -25,11 +26,12 @@ use disk::written::PAGE;
 
 /// How many kernels it goes on under.
 const KERNELS: u32 = 10;
-/// Where the first kernel's root has the one that takes programs.
-const OTHER_KERNEL: &str = "/etc/kexec-other-kernel";
-/// Where it is once it starts under that one.
+/// Where the root of the first kernel has the two builds.
+const INSTALLED: [&str; 2] = ["/etc/kexec-kernel", "/etc/kexec-other-kernel"];
+/// Where the initramfs has them. The first is that of the even numbers.
+const BUILDS: [&str; 2] = ["/kernel", "/other-kernel"];
+/// Where this program is there.
 const INIT: &str = "/init";
-const KERNEL: &str = "/kernel";
 const INITRAMFS: &str = "/next";
 
 const SIGUSR1: c_int = 10;
@@ -53,17 +55,19 @@ fn say(line: &str) {
     println!("kexec: {line}");
 }
 
-/// Starts the kernel that takes programs, with this one and itself in the
-/// initramfs, as programs go on only where the root is one.
+/// Starts a kernel with both builds and itself in the initramfs, as programs go
+/// on only where the root is one.
 fn start_again() -> ! {
     let own = std::env::args().next().expect("a program has a name");
-    let read = |path: &str| must(fs::read(path), path);
-    let archive = archive(&read(OTHER_KERNEL), &read(&own));
+    let archive = archive(INSTALLED, &own);
     must(fs::write(INITRAMFS, archive), "writing an initramfs");
     let line = with_proc(|| must(fs::read_to_string("/proc/cmdline"), "the command line"));
-    let is_ours = |option: &&str| !option.starts_with("root=") && !option.starts_with("init=");
+    // What is for this kernel alone. The last one has another test's kernels
+    // leave no program.
+    const NOT_OURS: [&str; 3] = ["root=", "init=", "epitaph.handover="];
+    let is_ours = |option: &&str| !NOT_OURS.iter().any(|name| option.starts_with(name));
     let options: Vec<&str> = line.split_whitespace().filter(is_ours).collect();
-    load(OTHER_KERNEL, &options.join(" "), 0);
+    load(INSTALLED[0], &options.join(" "), 0);
     let failed = next_kernel(&mut Registers::new(0));
     fail(format!("the second kernel does not start: {failed}"));
 }
@@ -74,16 +78,20 @@ fn load(kernel: &str, line: &str, flags: u64) {
     must(loaded, "loading a kernel");
 }
 
-/// An archive of `kernel`, of `init` and of the directories to mount on.
-fn archive(kernel: &[u8], init: &[u8]) -> Vec<u8> {
+/// An archive of the `builds`, of `init` and of the directories to mount on.
+fn archive(builds: [&str; 2], init: &str) -> Vec<u8> {
     const DIRECTORY: u32 = 0o040755;
     const PROGRAM: u32 = 0o100755;
     let mut archive = Vec::new();
-    let entries: [(&str, u32, &[u8]); 5] = [
+    let read = |path: &str| must(fs::read(path), path);
+    let [first, second] = builds.map(read);
+    let init = read(init);
+    let entries: [(&str, u32, &[u8]); 6] = [
         ("dev", DIRECTORY, &[]),
         ("proc", DIRECTORY, &[]),
-        ("kernel", PROGRAM, kernel),
-        ("init", PROGRAM, init),
+        (&BUILDS[0][1..], PROGRAM, &first),
+        (&BUILDS[1][1..], PROGRAM, &second),
+        (&INIT[1..], PROGRAM, &init),
         ("TRAILER!!!", 0, &[]),
     ];
     for (number, (name, mode, data)) in entries.into_iter().enumerate() {
@@ -126,14 +134,13 @@ fn with_proc<T>(look: impl FnOnce() -> T) -> T {
 }
 
 fn go_on() -> ! {
-    let read = |path: &str| must(fs::read(path), path);
-    let archive = archive(&read(KERNEL), &read(INIT));
+    let archive = archive(BUILDS, INIT);
     let line = with_proc(|| must(fs::read_to_string("/proc/cmdline"), "the command line"));
     let mut state = State::new();
     for number in 1..=KERNELS {
         // The root is another kernel's, and has what that one was loaded with.
         must(fs::write(INITRAMFS, &archive), "writing an initramfs");
-        load(KERNEL, line.trim(), KEEP_PROGRAMS);
+        load(BUILDS[number as usize % 2], line.trim(), KEEP_PROGRAMS);
         if number == 1 {
             refuse();
         }
@@ -148,7 +155,7 @@ fn go_on() -> ! {
 
 /// With a file open it cannot go on, and all stays as it is.
 fn refuse() {
-    let file = must(File::open(KERNEL), KERNEL);
+    let file = must(File::open(INIT), INIT);
     let result = next_kernel(&mut Registers::new(0));
     expect(result, -i64::from(EBUSY), "leaving with an open file");
     drop(file);
@@ -157,10 +164,14 @@ fn refuse() {
 /// What the program has, in each place where it can have something.
 struct State {
     pages: Region,
+    /// With what the kernel notes of it for the program.
+    _marked: Region,
     /// Many small pieces of the heap.
     small: Vec<String>,
     clocks: Clocks,
     looks: [Look; 2],
+    /// What `/proc/meminfo` said under each kernel.
+    memory: Vec<String>,
     last_child: i32,
 }
 
@@ -200,6 +211,23 @@ fn word(page: usize) -> u64 {
     (page as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
+/// Pages with one mark each.
+fn marked() -> Region {
+    const RANDOM: c_int = 1;
+    const SEQUENTIAL: c_int = 2;
+    const DONTFORK: c_int = 10;
+    const DONTDUMP: c_int = 16;
+    const WIPEONFORK: c_int = 18;
+    let marks = [RANDOM, SEQUENTIAL, DONTFORK, DONTDUMP, WIPEONFORK];
+    let pages = Region::anonymous(marks.len() + 1, MAP_PRIVATE);
+    for (page, mark) in marks.into_iter().enumerate() {
+        must(pages.advise(page..page + 1, mark), "madvise");
+    }
+    let last = pages.page(marks.len()) as u64;
+    must(call(Sys::mlock, [last, PAGE as u64]), "mlock");
+    pages
+}
+
 fn small_pieces() -> Vec<String> {
     (0..10_000)
         .map(|number| format!("piece {number}"))
@@ -235,9 +263,11 @@ impl State {
         }
         State {
             pages,
+            _marked: marked(),
             small: small_pieces(),
             clocks: Clocks::read(),
             looks: [Look::new(), Look::new()],
+            memory: Vec::new(),
             last_child: 1,
         }
     }
@@ -264,13 +294,16 @@ impl State {
         expect(result, 0, "starting the next kernel");
         self.clocks.check_next(&clocks);
         before.compare(after);
-        // The kernel before the first of them was started without programs, and
-        // has what it was told in other places.
-        let [had, has] = [before, after].map(|look| look.memory());
-        say(&format!("{has}, after {had}"));
-        if number > 1 {
-            expect(has, had, "the size of the memory");
-        }
+        // Of the last kernel of the same build, as the two have another size.
+        let had = self.memory.iter().nth_back(1);
+        let has = after.memory();
+        say(&has);
+        expect(
+            had.is_none_or(|had| *had == has),
+            true,
+            "the size of the memory",
+        );
+        self.memory.push(has);
         expect(registers == Registers::new(number), true, "the registers");
         expect(OWN.get(), u64::from(number) << 32, "a value of the thread");
         expect(pty::termios(0), termios, "the terminal's settings");
@@ -439,13 +472,14 @@ fn monotonic() -> Duration {
 /// What the kernel says of the program and the machine. It takes no memory
 /// to read, so that the program's own does not change meanwhile.
 struct Look {
-    files: [(&'static str, Vec<u8>); 7],
+    files: [(&'static str, Vec<u8>); 8],
 }
 
 impl Look {
     fn new() -> Look {
         let files = [
             "/proc/self/maps",
+            "/proc/self/smaps",
             "/proc/self/status",
             "/proc/self/stat",
             "/proc/self/limits",
@@ -517,6 +551,7 @@ fn what_stays(path: &str, text: &[u8]) -> Vec<String> {
                 format!("{} {} {} {name}", fields[0], fields[1], fields[2])
             })
             .collect(),
+        "/proc/self/smaps" => lines.filter(|line| line.starts_with("VmFlags:")).collect(),
         "/proc/self/status" => {
             let changes = [
                 "VmRSS",
