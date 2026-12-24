@@ -12,7 +12,9 @@ use epitaph::{Event, Names, Op, Queue};
 
 use crate::{
     identity::must,
-    net::{set_opt, SOL_SOCKET, SO_LINGER},
+    net::{get_opt, set_opt, TcpInfo, IPPROTO_TCP, SOL_SOCKET, SO_LINGER, TCP_CLOSE, TCP_INFO},
+    networks::eventually,
+    pty::{self, FIONREAD},
 };
 
 /// `ENOSYS`, which a kernel without these calls fails them with.
@@ -146,6 +148,15 @@ impl Turns {
 
     /// Reads `handle` to the end of its stream.
     pub fn read_to_end(&mut self, handle: u32) -> Vec<u8> {
+        self.read_to(epitaph::END, handle).0
+    }
+
+    /// Reads `handle` until it fails, and returns with what.
+    pub fn read_to_error(&mut self, handle: u32) -> (Vec<u8>, u32) {
+        self.read_to(epitaph::ERROR, handle)
+    }
+
+    fn read_to(&mut self, last: u32, handle: u32) -> (Vec<u8>, u32) {
         let mut all = Vec::new();
         loop {
             let event = self.event();
@@ -155,7 +166,7 @@ impl Turns {
                     all.extend_from_slice(self.lent(&event));
                     self.release(&event);
                 }
-                epitaph::END => return all,
+                kind if kind == last => return (all, event.value),
                 _ => crate::fail(format!("reading: {event:?}")),
             }
         }
@@ -210,6 +221,19 @@ pub fn reset(socket: TcpStream) {
     let at_once = [1i32, 0];
     let option = set_opt(&socket, SOL_SOCKET, SO_LINGER, &at_once);
     must(option, "SO_LINGER");
+}
+
+/// Resets the connection of `near` from its other end once `unread` bytes wait
+/// at `near`, and waits until the reset is there too.
+pub fn reset_behind(near: &TcpStream, other: TcpStream, unread: usize) {
+    eventually("all bytes are there", || {
+        must(pty::get(near.as_raw_fd(), FIONREAD), "FIONREAD") as usize == unread
+    });
+    reset(other);
+    eventually("the reset is there", || {
+        let info: TcpInfo = must(get_opt(near, IPPROTO_TCP, TCP_INFO), "TCP_INFO");
+        info.state == TCP_CLOSE
+    });
 }
 
 /// Writes all of `data` to `socket` and ends the stream.

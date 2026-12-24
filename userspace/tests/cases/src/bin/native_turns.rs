@@ -15,7 +15,7 @@ use cases::{
     fail,
     identity::{expect, isolated, must},
     networks::Machine,
-    turns::{noise, read_all, reset, write_all, Turns},
+    turns::{noise, read_all, reset, reset_behind, write_all, Turns},
 };
 use epitaph::*;
 
@@ -86,6 +86,7 @@ fn through(address: &str, here: On, there: On) {
     ends(&net);
     answers_early(&net);
     resets(&net);
+    sends_after_a_reset(&net);
     closes(&net);
 }
 
@@ -396,6 +397,66 @@ fn resets(net: &Net) {
         turns.expect_silence("after a reset");
         turns.tell(CLOSE, handle);
         turns.expect_silence("closed");
+    }
+}
+
+/// A program that sends before it heard of a reset hears first what arrived
+/// before that, and last what its own bytes met.
+fn sends_after_a_reset(net: &Net) {
+    const CREDIT: usize = 512 << 10;
+    let many = noise(60_000, 8);
+    for (ends_before, held, data) in [
+        (false, 0, &b"last"[..]),
+        (false, 0, many),
+        (false, CREDIT, many),
+        (true, 0, many),
+    ] {
+        let mut turns = Turns::new(4 << 20);
+        let (near, mut other) = net.pair();
+        let handle = turns.attach(&near);
+        turns.flush();
+        let mut lent = Vec::new();
+        thread::scope(|scope| {
+            scope.spawn(|| must((&other).write_all(noise(held, 9)), "write"));
+            let mut left = held;
+            while left > 0 {
+                let event = turns.expect(DATA, "all that the credit is for");
+                left -= event.len as usize;
+                lent.push(event);
+            }
+        });
+        // More pieces than a turn has events for.
+        for part in data.chunks(1000) {
+            must(other.write_all(part), "write");
+        }
+        if ends_before {
+            must(other.shutdown(Shutdown::Write), "shutdown");
+        }
+        reset_behind(&near, other, data.len());
+        turns.send(handle, b"too late");
+        // SAFETY: the op names bytes that stay.
+        let turn = unsafe { turns.queue.turn(&turns.ops, &mut [], None) };
+        must(turn, "a turn");
+        turns.ops.clear();
+        if held > 0 {
+            turns.expect_silence("without credit");
+            lent.iter().for_each(|event| turns.release(event));
+        }
+        if ends_before {
+            // That is about sending alone.
+            let event = turns.expect(ERROR, "sending");
+            expect((event.handle, event.value), (handle, EPIPE), "which error");
+            expect(turns.read_to_end(handle) == data, true, "what came first");
+        } else {
+            let (got, error) = turns.read_to_error(handle);
+            expect(got == data, true, "what came first");
+            expect(error, ECONNRESET, "which error");
+        }
+        turns.expect_silence("after the last word");
+        turns.send(handle, b"again");
+        let event = turns.expect(ERROR, "sending again");
+        expect((event.handle, event.value), (handle, EPIPE), "which error");
+        turns.expect_silence("after that");
     }
 }
 

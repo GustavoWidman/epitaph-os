@@ -71,7 +71,7 @@ An op that cannot be carried out gives `REFUSED`, and the others go on. A `SEND`
 | --- | --- |
 | `DATA` | `len` bytes arrived. They are at `at` in the queue's memory. |
 | `END` | The other end sends no more. |
-| `ERROR` | The connection failed with `value`, and no more arrives. `EPIPE` is only about what the program sends, and comes after `END` if the other end is gone altogether. |
+| `ERROR` | The connection failed with `value`, and no more arrives. It comes after all that arrived before, also if a `SEND` met the failure first. `EPIPE` is only about what the program sends: a `SEND` may get it before everything that arrived is told. Without one it comes after `END`, if the other end is gone altogether. |
 | `BEHIND`, `ROOM` | The other end does not read what it is sent; it has read some. |
 | `ACCEPTED` | Somebody connected to a listener. The connection has the handle `value` and is served already. `Names` with both addresses are lent. |
 | `READY` | What is watched is ready for the bits of `poll` in `value`. It comes once each time that something happens, as with `EPOLLET`. |

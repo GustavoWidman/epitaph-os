@@ -638,9 +638,15 @@ impl Queue {
             Err(error @ (Errno::EFAULT | Errno::EMSGSIZE | Errno::ENOBUFS | Errno::ENOMEM)) => {
                 Err(error)
             }
+            Err(Errno::EPIPE) => {
+                said = Some(of(ERROR, Errno::EPIPE as u32));
+                Ok(())
+            }
+            // There may be bytes that arrived before, and nothing rings for
+            // them again.
             Err(error) => {
-                connection.has_failed |= error != Errno::EPIPE;
-                said = Some(of(ERROR, error as u32));
+                connection.unsaid = Some(error);
+                state.look_soon(op.handle & INDEX);
                 Ok(())
             }
         };
@@ -781,10 +787,14 @@ impl Queue {
         let most = CREDIT - connection.held;
         let (count, has_more) = match connection.socket.take_pieces(most, &mut pieces) {
             Ok((Take::Data(count), has_more)) => (count, has_more),
-            Ok((Take::Empty, _)) => return,
-            Ok((Take::End, _)) => {
-                connection.has_ended = true;
-                batch.add(of(END));
+            Ok((Take::Empty, _)) if connection.unsaid.is_none() => return,
+            Ok((Take::Empty | Take::End, _)) => {
+                // Without the error that a `SEND` took, a reset looks like an
+                // end.
+                if connection.unsaid.is_none() || connection.socket.has_end() {
+                    connection.has_ended = true;
+                    batch.add(of(END));
+                }
                 if let Some(error) = connection.failure() {
                     batch.add(failure(error));
                 }
@@ -792,7 +802,7 @@ impl Queue {
             }
             Err(error) => {
                 connection.has_failed = true;
-                batch.add(failure(error));
+                batch.add(failure(connection.unsaid.take().unwrap_or(error)));
                 return;
             }
         };

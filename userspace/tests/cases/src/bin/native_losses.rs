@@ -1,6 +1,7 @@
 //! A queue loses nothing where something goes wrong: not the bytes that it had
 //! no memory for, not the events that it could not write, not what came of ops
-//! in a turn without room for events, and no memory for a queue that never was.
+//! in a turn without room for events, not what a failed connection was sent, and
+//! no memory for a queue that never was.
 
 use std::{
     io::{Read, Write},
@@ -14,7 +15,7 @@ use cases::{
     identity::{expect, must},
     memory::kib,
     raw::{call, Sys},
-    turns::{noise, pair, write_all, Turns},
+    turns::{noise, pair, reset_behind, write_all, Turns},
 };
 use epitaph::*;
 
@@ -23,12 +24,16 @@ epitaph::native!();
 const EBADF: u32 = 9;
 const EFAULT: i32 = 14;
 const EMFILE: i32 = 24;
+const EPIPE: u32 = 32;
+const ECONNRESET: u32 = 104;
 const NOWHERE: u64 = 8;
 const BRIEFLY: Duration = Duration::from_millis(50);
 
 fn main() {
     drop(Turns::new(1 << 20));
     leaves_bytes_in_the_stream();
+    waits_for_memory_to_fail();
+    gives_back_what_nobody_gets();
     keeps_events();
     stops_at_ops_it_cannot_read();
     tells_the_thread_that_waits();
@@ -87,6 +92,77 @@ fn leaves_bytes_in_the_stream() {
     let mut got = Vec::new();
     must(near.read_to_end(&mut got), "read");
     expect(got == data, true, "what the stream has");
+}
+
+/// What arrived before a reset comes once there is memory for it, and then the
+/// error of who sent something in the meantime.
+fn waits_for_memory_to_fail() {
+    let mut turns = Turns::new(1 << 20);
+    let others: Vec<_> = (0..4).map(|_| pair("127.0.0.1")).collect();
+    for (near, far) in &others {
+        turns.attach(near);
+        must((&mut &*far).write_all(noise(700_000, 1)), "write");
+    }
+    let mut lent = Vec::new();
+    while let Some(event) = turns.next_within(BRIEFLY) {
+        lent.push(event);
+    }
+    let (near, mut far) = pair("127.0.0.1");
+    let data = noise(100_000, 2);
+    must(far.write_all(data), "write");
+    reset_behind(&near, far, data.len());
+    let handle = turns.attach(&near);
+    turns.send(handle, b"too late");
+    turns.expect_silence("without memory");
+    lent.iter().for_each(|event| turns.release(event));
+    let mut got = Vec::new();
+    loop {
+        let event = turns.event();
+        match event.kind {
+            DATA => {
+                if event.handle == handle {
+                    got.extend_from_slice(turns.lent(&event));
+                }
+                turns.release(&event);
+            }
+            ERROR => {
+                let which = (event.handle, event.value);
+                expect(which, (handle, ECONNRESET), "which error");
+                break;
+            }
+            _ => fail(format!("with memory: {event:?}")),
+        }
+    }
+    expect(got == data, true, "what came before the error");
+}
+
+/// Lent bytes that go to a connection that was reset are given back, both those
+/// that meet the reset and those after them.
+fn gives_back_what_nobody_gets() {
+    let mut turns = Turns::new(1 << 20);
+    let (source, mut far) = pair("127.0.0.1");
+    let source = turns.attach(&source);
+    // More than the queue has memory for.
+    for round in 0..40 {
+        let (near, other) = pair("127.0.0.1");
+        let handle = turns.attach(&near);
+        let lent = [(); 2].map(|()| {
+            must(far.write_all(noise(30_000, 3)), "write");
+            let event = turns.expect(DATA, "what to send on");
+            expect((event.handle, event.len), (source, 30_000), "of whom");
+            event
+        });
+        reset_behind(&near, other, 0);
+        lent.iter().for_each(|event| turns.give(handle, event));
+        // The second send meets no more than the end of the connection.
+        for error in [EPIPE, ECONNRESET] {
+            let event = turns.expect(ERROR, &format!("round {round}"));
+            expect((event.handle, event.value), (handle, error), "which error");
+        }
+        turns.tell(CLOSE, handle);
+        turns.flush();
+    }
+    turns.expect_silence("at the end");
 }
 
 fn keeps_events() {
