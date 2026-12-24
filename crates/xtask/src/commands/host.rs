@@ -24,10 +24,14 @@ const SCRIPTS: &str = "service-script";
 /// is built as for a release.
 const UNPACKS: &str = "the_built_initramfs_runs_sh_through_busybox";
 
-/// A test of more than a minute on one CPU, which would leave the others idle
-/// while the rest wait for it: changes to an indexed ext4 directory with each
-/// of their allocations and reads failing in turn.
-const ALONE: &str = "names_in_an_index";
+/// Tests of about a minute, each on one CPU for most of it, which would leave
+/// the others idle while the rest wait for them: changes to an indexed ext4
+/// directory with each of their allocations and reads failing in turn, and
+/// all tests of `cairn` on volumes that lose leaves.
+const ALONE: [&str; 2] = [
+    "names_in_an_index",
+    "tests::everything_again_with_leaves_that_go",
+];
 
 /// What looks at NixOS systems from outside: a comparison of the units of two
 /// versions of the modules, and a look for packages that the binary cache does
@@ -58,14 +62,17 @@ fn crates() -> Result<(), String> {
         cargo_test(action, &all)
     };
     test("build the tests of the crates", &["--no-run"])?;
-    side_by_side(vec![
+    let mut others = vec!["--", "--exact", "--skip", UNPACKS];
+    let mut lanes: Vec<Lane> = Vec::new();
+    for alone in ALONE {
+        others.extend(["--skip", alone]);
         // In whatever crate it is: it is left out of all of them below.
-        Box::new(move || test(ALONE, &["--", "--exact", ALONE])),
-        Box::new(move || {
-            let others = ["--", "--exact", "--skip", ALONE, "--skip", UNPACKS];
-            test("tests of the crates", &others)
-        }),
-    ])
+        lanes.push(Box::new(move || {
+            test(alone, &["--tests", "--", "--exact", alone])
+        }));
+    }
+    lanes.push(Box::new(move || test("tests of the crates", &others)));
+    side_by_side(lanes)
 }
 
 fn services() -> [Lane<'static>; 4] {
