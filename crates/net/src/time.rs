@@ -23,6 +23,12 @@ impl Instant {
     pub fn since(self, earlier: Instant) -> Duration {
         Duration::from_nanos(self.0.saturating_sub(earlier.0))
     }
+
+    /// The first multiple of `step` from here on.
+    pub fn round_up(self, step: Duration) -> Instant {
+        let step = step.as_nanos() as u64;
+        Instant(self.0.div_ceil(step).saturating_mul(step))
+    }
 }
 
 impl Add<Duration> for Instant {

@@ -2199,7 +2199,7 @@ impl TcpSocket {
             return;
         }
         let Some(deadline) = connection
-            .deadline()
+            .wakes_at()
             .into_iter()
             .chain(state.defer_until)
             .min()
