@@ -38,6 +38,8 @@ const SYNACK_RETRIES: u32 = 5;
 const ORPHAN_RETRIES: u32 = 8;
 /// The initial congestion window in segments, RFC 6928.
 const INITIAL_WINDOW: usize = 10;
+/// What a send queue may hold when there is no memory: a page, as on Linux.
+pub const LEAST_SEND: usize = 4096;
 /// The window scale offered, Linux's for its default `tcp_rmem`.
 const WINDOW_SCALE: u8 = 7;
 /// The MSS assumed when the peer sends none, RFC 9293 and RFC 8200.
@@ -136,6 +138,9 @@ pub struct Connection {
     fin_wanted: bool,
     /// The program wants the segment it is filling held, `MSG_MORE`.
     hold: bool,
+    /// There is no memory for more in the queues of any connection. Whoever has
+    /// data for one says so before.
+    pub is_short: bool,
 
     irs: Seq,
     rcv_nxt: Seq,
@@ -276,6 +281,7 @@ impl Connection {
             send: SendQueue::default(),
             fin_wanted: false,
             hold: false,
+            is_short: false,
             irs: Seq(0),
             rcv_nxt: Seq(0),
             rcv_acked: Seq(0),
@@ -479,7 +485,16 @@ impl Connection {
     /// each was sent.
     pub fn send_space(&self) -> usize {
         let taken = self.queued() + self.flight.memory();
-        self.config.send_buffer.saturating_sub(taken)
+        self.send_limit().saturating_sub(taken)
+    }
+
+    /// How much the send queue may hold. A little always: its acknowledgment
+    /// wakes who waits for room, which nobody else does once there is memory.
+    fn send_limit(&self) -> usize {
+        match self.is_short {
+            true => self.config.send_buffer.min(LEAST_SEND),
+            false => self.config.send_buffer,
+        }
     }
 
     /// The bytes written that the peer did not acknowledge yet.
@@ -1841,6 +1856,17 @@ impl Connection {
                 // Nobody will read it: reset, as Linux does.
                 return self.abort(out);
             }
+            let in_order = seq == self.rcv_nxt;
+            if self.is_short && !(in_order && self.receive.ready() == 0) {
+                // The peer sends it again. What the program waits for comes in,
+                // so that it can read and make room.
+                out.count(match in_order {
+                    true => Counter::ReceiveDrop,
+                    false => Counter::OutOfOrderDrop,
+                });
+                self.ack_now = true;
+                return Events::NONE;
+            }
             let length = payload.len();
             self.is_seen = false;
             self.stats.data_segs_in += segment.count();
@@ -1848,7 +1874,6 @@ impl Connection {
             let sent_as = segment.size.map_or(length, |size| length.min(size.into()));
             let is_end = sent_as < self.rcv_mss as usize || segment.has(Flags::PSH);
             self.rcv_mss = self.rcv_mss.max(sent_as.min(self.adv_mss as usize) as u32);
-            let in_order = seq == self.rcv_nxt;
             let had_gap = self.receive.has_gap();
             if had_gap {
                 let held = self.receive.held_part(seq, seq + length);
@@ -3721,6 +3746,58 @@ mod tests {
         let records = 10 * 16;
         let free = tx.config.send_buffer - 10 * tx.mss();
         assert_eq!(tx.send_space(), free - records);
+    }
+
+    #[test]
+    fn without_memory_only_what_a_reader_waits_for_comes_in() {
+        let (mut tx, mut rx) = connected(Config::default());
+        let sent = burst(&mut tx, 6);
+        let mss = tx.mss();
+        let kept = |rx: &Connection| (rx.readable(), rx.receive.held());
+        let (start, mut wire) = (rx.rcv_nxt, Vec::new());
+        rx.is_short = true;
+        // A hole at the front: nothing past it comes in, but it is answered.
+        for past in &sent[1..3] {
+            rx.input(LATER, past, &mut wire);
+            assert_eq!(kept(&rx), (0, 0));
+            assert_eq!(segment(wire.pop().unwrap()).header.ack, start.0);
+        }
+        // The first that the program waits for does, and no other until it reads.
+        assert_eq!(rx.input(LATER, &sent[0], &mut wire), Events::READABLE);
+        assert_eq!(kept(&rx), (mss, mss));
+        wire.clear();
+        assert_eq!(rx.input(LATER, &sent[1], &mut wire), Events::NONE);
+        assert_eq!(kept(&rx), (mss, mss));
+        assert_eq!(segment(wire.pop().unwrap()).header.ack, (start + mss).0);
+        assert_eq!(rx.read(mss).unwrap().len(), mss);
+        rx.input(LATER, &sent[1], &mut wire);
+        assert_eq!(kept(&rx), (mss, mss));
+        // What was past a hole before memory ran out comes with what fills it.
+        rx.is_short = false;
+        rx.input(LATER, &sent[3], &mut wire);
+        rx.is_short = true;
+        assert_eq!(rx.read(mss).unwrap().len(), mss);
+        rx.input(LATER, &sent[2], &mut wire);
+        assert_eq!(kept(&rx), (2 * mss, 2 * mss));
+    }
+
+    #[test]
+    fn without_memory_a_little_goes_out_and_its_answer_makes_room() {
+        let (mut tx, mut rx) = connected(Config::default());
+        tx.is_short = true;
+        assert_eq!(tx.write(&[7; 100_000], false), LEAST_SEND);
+        assert_eq!(tx.send_space(), 0);
+        assert!(!tx.writable());
+        let mut sent = Vec::new();
+        tx.output(LATER, &mut sent);
+        let sent: Vec<_> = sent.into_iter().map(segment).collect();
+        let mut events = Events::NONE;
+        for answer in answers(&mut rx, LATER, &sent) {
+            events |= tx.input(LATER, &answer, &mut Vec::new());
+        }
+        assert!(events.has(Events::WRITABLE) && tx.writable());
+        tx.is_short = false;
+        assert_eq!(tx.write(&[7; 100_000], false), 100_000);
     }
 
     #[test]

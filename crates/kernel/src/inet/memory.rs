@@ -28,6 +28,12 @@ pub fn set_tcp(marks: [usize; 3]) {
     tcp().set_marks(marks, percpu::all().count());
 }
 
+/// Whether the queues of TCP sockets may take no more. Interrupts are off.
+#[inline]
+pub fn tcp_is_full() -> bool {
+    tcp().is_full(percpu::this().id)
+}
+
 /// The pages that one TCP socket has of the budget.
 #[derive(Default)]
 pub struct Share {

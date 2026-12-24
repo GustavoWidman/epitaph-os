@@ -27,7 +27,7 @@ pub mod waiting;
 use alloc::vec::Vec;
 use core::{net::SocketAddr, time::Duration};
 
-pub use conn::Connection;
+pub use conn::{Connection, LEAST_SEND};
 pub use seq::Seq;
 
 use crate::{
@@ -242,6 +242,8 @@ pub enum Counter {
     LossProbeRecovery,
     OutOfOrder,
     OutOfOrderDrop,
+    /// Data in order that there was no memory for.
+    ReceiveDrop,
     ZeroWindowDrop,
     WindowProbe,
     KeepAlive,

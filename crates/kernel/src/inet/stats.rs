@@ -105,6 +105,7 @@ pub enum Stat {
     LossProbeRecovery,
     OutOfOrder,
     OutOfOrderDrop,
+    ReceiveDrop,
     ZeroWindowDrop,
     WindowProbe,
     KeepAlive,

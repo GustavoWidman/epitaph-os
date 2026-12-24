@@ -156,6 +156,7 @@ impl TcpSocket {
     /// at once. `None` if a send does not take any now.
     fn next_packet(&self, nonblocking: bool) -> Option<usize> {
         let mut state = self.state.lock();
+        state.look_for_memory();
         self.renew_path(&mut state);
         let space = match nonblocking {
             true => self.send_space(&state),
