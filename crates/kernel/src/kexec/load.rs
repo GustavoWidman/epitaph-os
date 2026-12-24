@@ -30,6 +30,7 @@ use crate::{
     mm::{self, frame, PhysAddr},
     process, random,
     sched::reschedule_if_needed,
+    vdso,
 };
 
 const PAGE: u64 = mm::PAGE_SIZE as u64;
@@ -138,7 +139,7 @@ pub fn parse(file: &[u8]) -> Result<KernelImage<'_>, Errno> {
 /// without them all the same. This kernel leaves none to another one, so but
 /// for the test of the way there is always a reason.
 pub fn check_programs(kernel: &KernelImage<'_>) -> Result<(), Errno> {
-    let why = kexec::takes_programs(kernel).err();
+    let why = kexec::takes_programs(kernel, &vdso::versions()).err();
     let why: &dyn Display = match &why {
         Some(why) => why,
         None if cfg!(feature = "handover") => return Ok(()),
