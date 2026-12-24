@@ -840,6 +840,14 @@ impl Process {
         self.own_ppid.store(shown, Ordering::Relaxed);
     }
 
+    /// Has `signal` sent to the process once its parent ends, or none for 0.
+    /// With the lock under which it gets a new parent: either the end of the
+    /// old one finds the signal, or `getppid` names the new one from here on.
+    pub fn set_death_signal(&self, signal: u32) {
+        let _family = self.family.lock();
+        self.controls.death_signal.store(signal, Ordering::Relaxed);
+    }
+
     /// The number of the parent as the process itself sees it.
     #[inline]
     pub fn own_ppid(&self) -> Pid {

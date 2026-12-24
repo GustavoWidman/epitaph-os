@@ -793,7 +793,7 @@ pub fn prctl(frame: &mut TrapFrame, option: u32, [arg2, arg3, arg4, arg5]: [u64;
             if arg2 > SIGRTMAX {
                 return Err(Errno::EINVAL);
             }
-            controls.death_signal.store(arg2 as u32, Ordering::Relaxed);
+            process.set_death_signal(arg2 as u32);
             Ok(0)
         }
         PR_GET_PDEATHSIG => {
