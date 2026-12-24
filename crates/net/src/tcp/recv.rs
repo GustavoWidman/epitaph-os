@@ -2,6 +2,7 @@
 //! segments that arrived ahead of a gap, kept until it fills.
 
 use alloc::{collections::VecDeque, vec::Vec};
+use core::num::NonZeroU32;
 
 use super::seq::Seq;
 use crate::bytes::{Bytes, Payload};
@@ -33,10 +34,9 @@ pub struct ReceiveQueue {
     ahead_len: usize,
     /// The memory that the pieces keep, more than their bytes: each has the
     /// whole buffer that its packet came in.
-    ready_kept: usize,
-    ahead_kept: usize,
+    kept: usize,
     /// How much they may keep before short ones are copied, if there is a limit.
-    limit: Option<usize>,
+    limit: Option<NonZeroU32>,
     dropped: bool,
     /// Where the latest out-of-order piece started, for the first SACK
     /// block.
@@ -46,7 +46,7 @@ pub struct ReceiveQueue {
 /// What `piece` adds to the memory that is kept, between two others. Those in
 /// the same buffer keep it once, as far as they are next to each other, so
 /// `piece` may come between two that then keep it once each.
-fn kept(before: Option<&Bytes>, piece: &Bytes, after: Option<&Bytes>) -> usize {
+pub fn kept(before: Option<&Bytes>, piece: &Bytes, after: Option<&Bytes>) -> usize {
     let shares = |other: Option<&Bytes>| other.is_some_and(|other| other.shares_with(piece));
     if shares(before) || shares(after) {
         return PIECE;
@@ -59,17 +59,18 @@ impl ReceiveQueue {
     /// Lets the pieces keep `limit` bytes of memory, about: past it, a piece
     /// that would keep much more than its bytes is copied out of its buffer.
     pub fn limit(&mut self, limit: usize) {
-        self.limit = Some(limit);
+        self.limit = NonZeroU32::new(limit.clamp(1, u32::MAX as usize) as u32);
     }
 
     /// The memory that the pieces keep.
-    fn kept(&self) -> usize {
-        self.ready_kept + self.ahead_kept
+    pub fn kept(&self) -> usize {
+        self.kept
     }
 
     /// Whether there is no room to keep `more`.
     fn is_past(&self, more: usize) -> bool {
-        self.limit.is_some_and(|limit| self.kept() + more > limit)
+        self.limit
+            .is_some_and(|limit| self.kept() + more > limit.get() as usize)
     }
 
     /// Whether `piece` would keep memory that there is no room for.
@@ -141,7 +142,7 @@ impl ReceiveQueue {
             let (start, mut piece) = self.ahead.pop_front().expect("a front");
             self.ahead_len -= piece.len();
             let next_piece = self.ahead.front().map(|(_, piece)| piece);
-            self.ahead_kept -= kept(None, &piece, next_piece);
+            self.kept -= kept(None, &piece, next_piece);
             let overlap = expected.since(start);
             if overlap >= piece.len() {
                 continue;
@@ -191,7 +192,7 @@ impl ReceiveQueue {
                 piece = copy;
             }
         }
-        self.ready_kept += kept(self.ready.back(), &piece, None);
+        self.kept += kept(self.ready.back(), &piece, None);
         self.ready.push_back(piece);
     }
 
@@ -226,7 +227,7 @@ impl ReceiveQueue {
                     self.ahead_len += part.len();
                     let held = |index: usize| self.ahead.get(index).map(|(_, piece)| piece);
                     let before = index.checked_sub(1).and_then(held);
-                    self.ahead_kept += kept(before, &part, held(index));
+                    self.kept += kept(before, &part, held(index));
                     self.ahead.insert(index, (cursor, part));
                     index += 1;
                     cursor = gap_end;
@@ -244,7 +245,7 @@ impl ReceiveQueue {
         if front.len() <= max {
             let piece = self.ready.pop_front().expect("a front");
             self.ready_len -= piece.len();
-            self.ready_kept -= kept(None, &piece, self.ready.front());
+            self.kept -= kept(None, &piece, self.ready.front());
             return Some(piece);
         }
         let piece = front.slice(0..max);
@@ -256,7 +257,7 @@ impl ReceiveQueue {
     /// Puts back what [`Self::take`] returned last.
     pub fn put_back(&mut self, piece: Bytes) {
         self.ready_len += piece.len();
-        self.ready_kept += kept(None, &piece, self.ready.front());
+        self.kept += kept(None, &piece, self.ready.front());
         self.ready.push_front(piece);
     }
 
@@ -278,9 +279,10 @@ impl ReceiveQueue {
     /// Drops every ready byte; returns how many.
     pub fn discard(&mut self) -> usize {
         let dropped = self.ready_len;
-        self.ready.clear();
+        while let Some(piece) = self.ready.pop_front() {
+            self.kept -= kept(None, &piece, self.ready.front());
+        }
         self.ready_len = 0;
-        self.ready_kept = 0;
         dropped
     }
 
