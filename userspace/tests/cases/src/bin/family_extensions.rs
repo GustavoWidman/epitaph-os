@@ -10,8 +10,6 @@ use cases::networks::{eventually, Machine};
 use cases::nftables::*;
 use cases::raw::{EINVAL, ENOENT};
 
-const ARP: u8 = 3;
-const BRIDGE: u8 = 7;
 const ARP_OUTPUT: u32 = 1;
 
 fn words(words: &[u32]) -> Vec<u8> {

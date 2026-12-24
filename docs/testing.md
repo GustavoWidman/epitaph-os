@@ -562,6 +562,8 @@ An Epitaph boot that fails because nothing moves any more, for the silence, the 
 
 Linux is the reference: it says whether a test is right. A test that fails there by chance, on a busy host or through a bug of Linux, would say nothing about Epitaph, so xtask runs what failed on Linux once more in a new boot, when up to three boots had failures, and calls `flaky` what passes then. The second log is `<boot>.again.log`. Epitaph never gets a second boot: what fails on it once in a hundred runs is a bug to find.
 
+With debug assertions Epitaph prints as it powers off what the stack that each CPU serves interrupts on has left, and the boot fails unless that is 16 of the 64 KiB. `user::tunnel_behind_rules` sends streams through a WireGuard tunnel that runs by a VLAN of a bridge, with rules of nftables on every hook, to a machine behind the tunnel and back.
+
 One Linux boot in some hundreds on an emulated x86_64 loses a CPU's timer interrupt, after which everything that sleeps on that CPU sleeps for good, and Linux prints `Possible timer handling issue on cpu=`. xtask boots it once more, says so, and keeps the first log as `<boot>.lost-timer.log`.
 
 ```

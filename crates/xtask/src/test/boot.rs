@@ -22,6 +22,7 @@ use super::host_console::{self, HostConsole, LAST_WORDS_TEST};
 use super::net::Host;
 use super::protocol::{self, End, Suite};
 use super::report::{Raw, Status};
+use super::stacks;
 use super::touched;
 use super::usb;
 use crate::commands::build::service_manager;
@@ -47,6 +48,9 @@ use crate::utils::{copy_file, workspace_root};
 const GRACE: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(20);
 const TAIL_LINES: usize = 15;
+/// What the stack that a CPU of Epitaph serves interrupts on, of 64 KiB, has
+/// left at the end of a boot.
+const SPARE_INTERRUPT_STACK: usize = 16 << 10;
 
 /// Console lines after which the boot cannot go on. A user process the
 /// kernel kills is not one: tests kill their own children on purpose, and
@@ -1088,6 +1092,7 @@ impl Session {
                 None => Ok(()),
             },
         });
+        let stopped = stopped.and_then(|()| spares_interrupt_stacks(&output));
         let why = stopped.as_ref().err().cloned().unwrap_or_default();
         let mut results: Vec<Raw> = hooked.into_iter().map(|(raw, _)| raw).collect();
         if let Some(suite) = suite {
@@ -1237,6 +1242,17 @@ fn check_disk(boot: &Boot, work_dir: &Path) -> Vec<Raw> {
             }
         })
         .collect()
+}
+
+/// Fails if a CPU of Epitaph used more of its stack for interrupts than it
+/// should. Linux and a kernel without debug assertions say nothing of it.
+fn spares_interrupt_stacks(output: &str) -> Result<(), String> {
+    match stacks::least_left(output.lines(), "interrupt") {
+        Some(left) if left < SPARE_INTERRUPT_STACK => {
+            Err(format!("a CPU left {left} bytes of its interrupt stack"))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Two adjacent priorities straddle the forwarding threshold, and a burst past

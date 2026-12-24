@@ -148,6 +148,7 @@ pub(crate) fn run() -> ! {
         "suite ktest end pass={passed} fail={failed} skip=0 ms={}",
         millis_since(start)
     ));
+    crate::mm::stack::tell_of_interrupts();
     power::power_off()
 }
 
