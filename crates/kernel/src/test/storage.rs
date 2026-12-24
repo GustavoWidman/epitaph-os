@@ -68,6 +68,7 @@ pub(super) const TESTS: &[Test] = &[
     ("batch_merges", batch_merges),
     ("batch_by_the_page", batch_by_the_page),
     ("counters_of_every_cpu", counters_of_every_cpu),
+    ("counters_of_the_next_disk", counters_of_the_next_disk),
     ("pages_outlive_reads", pages_outlive_reads),
     ("immediate_read_error", immediate_read_error),
     ("looked_up_as_it_fails", looked_up_as_it_fails),
@@ -542,7 +543,7 @@ pub(crate) fn ram_device_with(
         protection: Default::default(),
         cache: Cache::new(),
         lost: Default::default(),
-        stats: Default::default(),
+        stats: None,
     });
     (device, ram)
 }
@@ -956,6 +957,38 @@ impl Held {
             request.done.complete(true);
         }
     }
+}
+
+/// A disk that takes the place of one that is gone starts from nothing, also
+/// while the other still has a request to complete.
+fn counters_of_the_next_disk() -> TestResult {
+    let page = frame::alloc_zeroed_frames(0).ok_or("no frame for the read")?;
+    let segment = Segment {
+        phys: page.as_u64(),
+        len: PAGE_SIZE as u32,
+    };
+    let result = (|| {
+        let (device, held) = Held::device();
+        let mut batch = Batch::new(&device);
+        batch.read(0, segment).map_err(|_| "a read was refused")?;
+        let done = batch.submit();
+        drop(device);
+        // More than one, as others may have left the memory of theirs.
+        let next: Vec<_> = (0..64).map(|_| Held::device().0).collect();
+        held.complete_all();
+        done.wait().map_err(|_| "the read failed")?;
+        let after: Vec<_> = (0..64).map(|_| Held::device().0).collect();
+        for device in next.iter().chain(&after) {
+            let line = device.stats().line();
+            check(
+                line.split_whitespace().all(|count| count == "0"),
+                "a new disk has requests of another",
+            )?;
+        }
+        Ok(())
+    })();
+    frame::free_frames(page, 0);
+    result
 }
 
 /// While every CPU sends requests and completes those of others, what a disk

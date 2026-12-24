@@ -279,7 +279,7 @@ fn device_of(
         protection: whole.protection.of_partition(),
         cache: Cache::new(),
         lost: WriteErrors::default(),
-        stats: Arc::default(),
+        stats: Some(Default::default()),
     })
 }
 

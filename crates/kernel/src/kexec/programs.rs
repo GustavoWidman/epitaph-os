@@ -254,7 +254,7 @@ const COSTS: Costs = Costs {
     bpf_check: 8 << 20,
     bpf_programs: 1024,
     // With its places among devices, those of its table, and its names.
-    made_disk: (6 << 10) + 2 * DISK_ON_CPU,
+    made_disk: (6 << 10) + DISK_ON_CPU,
     partition: (3 << 10) + DISK_ON_CPU,
     memory_store: STREAM + (64 << 10),
     // What a list that begins has of it, and lists that may be twice as long.
@@ -287,8 +287,7 @@ const GROUP_ON_CPU: u64 = 1024;
 const BRIDGE_ON_CPU: u64 = 4096;
 const BRIDGE_PORT_ON_CPU: u64 = 3072;
 
-/// What each CPU counts of the requests of a disk or of a partition. A disk
-/// that is no partition has it twice.
+/// What each CPU counts of the requests of a disk or of a partition.
 const DISK_ON_CPU: u64 = 256;
 
 /// What it takes for each thing here.
@@ -303,7 +302,7 @@ fn costs() -> Costs {
         // All disks in memory share them.
         memory_store: COSTS.memory_store + others * STREAM,
         other_algorithms: COSTS.other_algorithms + others * ZSTD,
-        made_disk: COSTS.made_disk + others * 2 * DISK_ON_CPU,
+        made_disk: COSTS.made_disk + others * DISK_ON_CPU,
         partition: COSTS.partition + others * DISK_ON_CPU,
         ..COSTS
     }

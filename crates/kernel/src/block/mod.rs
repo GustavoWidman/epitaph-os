@@ -29,7 +29,7 @@ mod partition;
 pub(crate) mod settings;
 pub(crate) mod stack;
 mod stats;
-pub use stats::{paging, IoStats, Paged};
+pub use stats::{paging, Counted, IoStats, Paged};
 pub mod virtio_blk;
 pub mod virtio_scsi;
 pub mod watchdog;
@@ -462,7 +462,7 @@ pub struct Disk {
     pub limits: Limits,
     pub driver: Backend,
     /// Every request sent to the disk, through any of its devices.
-    pub stats: Arc<IoStats>,
+    pub stats: Counted,
     /// Tells the disk from every other that was there before, given by
     /// [`add_disk`].
     pub sequence: u64,
@@ -528,19 +528,15 @@ pub struct BlockDevice {
     pub cache: Cache,
     /// The writes through the cache that the disk did not take.
     pub lost: WriteErrors,
-    /// The requests sent through this device; a whole disk's are the
+    /// The requests sent through this partition; a whole disk's are the
     /// disk's.
-    pub stats: Arc<IoStats>,
+    pub stats: Option<Counted>,
 }
 
 impl BlockDevice {
     /// The requests sent to this device, as `/proc/diskstats` shows them.
     pub fn stats(&self) -> &IoStats {
-        if self.is_whole() {
-            &self.disk.stats
-        } else {
-            &self.stats
-        }
+        self.stats.as_ref().unwrap_or(&self.disk.stats)
     }
 
     fn is_whole(&self) -> bool {
@@ -1353,7 +1349,7 @@ pub(crate) fn whole_disk(disk: Disk, number: impl Into<Number>) -> Arc<BlockDevi
         protection: Protection::default(),
         cache: Cache::new(),
         lost: WriteErrors::default(),
-        stats: Arc::default(),
+        stats: None,
     })
 }
 
