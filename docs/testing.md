@@ -463,7 +463,7 @@ EPITAPH_SWAP_STRESS=7:200000 EPITAPH_TIMEOUT_SCALE=20 nix develop -c cargo xtask
 
 `swap::streamed` has a program read through a mapped file of half the memory for eight seconds, while another holds all but a sixteenth of the swap. Both must live.
 
-`swap::beside_idle` fills swap with memory that its program does not use again, and has another write and read a file of twice the memory that is left for eight seconds. Halfway the first takes an eighth of what is left as well, bit by bit. Both must live.
+`swap::beside_idle` fills swap with memory that its program does not use again, and has another write and read a file of twice the memory that is left for eight seconds. Halfway the first takes an eighth of what is left as well, bit by bit. Both must live. Linux ends the first at times, and the case is skipped then.
 
 `swap::crowd_beside_server` does what `swap::crowd` does while 4 MiB of changed pages are on their way to a FUSE server that never answers. The hog must end as well, and the server must live. It prints the same as `bench swap_crowd_beside_server_<what>`.
 
