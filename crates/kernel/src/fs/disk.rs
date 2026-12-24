@@ -37,8 +37,9 @@ pub(crate) fn encode(bytes: &[u8]) -> String {
     name
 }
 
-/// udev may have pruned the last empty directory since the previous disk.
-fn directory(parent: &Arc<dyn Inode>, name: &str) -> Result<Arc<dyn Inode>> {
+/// The directory `name` of `parent`, which it makes if there is none: udev may
+/// have pruned the last empty one since the previous disk.
+pub(super) fn directory(parent: &Arc<dyn Inode>, name: &str) -> Result<Arc<dyn Inode>> {
     match parent.lookup(name.as_bytes()) {
         Err(Errno::ENOENT) => match make(parent, name, NodeKind::Directory, 0o755) {
             Err(Errno::EEXIST) => parent.lookup(name.as_bytes()),

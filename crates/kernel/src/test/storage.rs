@@ -13,7 +13,9 @@ use core::{
 
 use abi::{Errno, FallocFlags};
 use ext4::craft::{Builder, DirFormat, Options, Piece, ROOT};
-use vfs::{ahead::Nearby, Dev, FileOps, FileSystem, FileType, Page, PAGE_SIZE};
+use vfs::{
+    ahead::Nearby, tmpfs::Tmpfs, Dev, FileOps, FileSystem, FileType, Host, Inode, Page, PAGE_SIZE,
+};
 use virtio::{Descriptor, Layout, Segment as Buffer, SplitQueue, DESC_F_NEXT, DESC_F_WRITE};
 
 use super::{check, mm::in_single_frames, sched::Join, Test, TestResult};
@@ -26,8 +28,9 @@ use crate::{
         SECTOR_SIZE,
     },
     cgroup::memory::{self, Choice},
+    device,
     dma::Shared,
-    fs::ext4 as ext4fs,
+    fs::{self, ext4 as ext4fs},
     mm::{self, frame, PhysAddr},
     pci::Function,
     sched,
@@ -41,6 +44,7 @@ pub(super) const TESTS: &[Test] = &[
     ("virtqueue_round_trip", virtqueue_round_trip),
     ("unplugged_virtio", unplugged_virtio),
     ("disk_links", disk_links),
+    ("nodes_made_by_a_driver", nodes_made_by_a_driver),
     ("batch_merges", batch_merges),
     ("batch_by_the_page", batch_by_the_page),
     ("pages_outlive_reads", pages_outlive_reads),
@@ -2327,17 +2331,61 @@ fn ext4_corrupt_metadata() -> TestResult {
     )
 }
 
+struct Clock;
+
+impl Host for Clock {
+    fn now(&self) -> abi::Timespec {
+        abi::Timespec::default()
+    }
+}
+
+/// A driver makes the nodes of what it finds while those of all devices are
+/// made from a list, which has the same ones.
+fn nodes_made_by_a_driver() -> TestResult {
+    let devfs = || Tmpfs::new(Dev::new(0, 42), Arc::new(Clock), 0o755).root();
+    let disk = |name: &str, minor| {
+        let (mut disk, _) = ram_device(vec![0; PAGE_SIZE], 8);
+        let device = Arc::get_mut(&mut disk).expect("nobody else has it");
+        (device.name, device.dev) = (name.into(), Dev::new(259, minor));
+        disk
+    };
+    let disks = [disk("late", 1), disk("next", 2)];
+    let devices = device::all();
+    let number = |root: &Arc<dyn Inode>, name: &str| {
+        let node = root.lookup(name.as_bytes()).ok()?.metadata();
+        (node.file_type == FileType::BlockDevice).then_some(node.rdev)
+    };
+
+    let root = devfs();
+    devices
+        .iter()
+        .for_each(|device| fs::add_char_in(&root, device));
+    fs::add_block_in(&root, &disks[0]);
+    fs::add_listed(&root, devices.iter(), &disks);
+    for disk in &disks {
+        let is_own = number(&root, &disk.name) == Some(disk.dev);
+        check(is_own, "a disk without its node")?;
+    }
+
+    // The node of another disk stays, and keeps no other one away.
+    let root = devfs();
+    let other = disk("late", 3);
+    fs::add_block_in(&root, &other);
+    fs::add_listed(&root, devices.iter(), &disks);
+    check(
+        number(&root, "late") == Some(other.dev),
+        "the node of another disk is gone",
+    )?;
+    check(
+        number(&root, "next") == Some(disks[1].dev),
+        "one node kept the next one away",
+    )
+}
+
 fn disk_links() -> TestResult {
     use crate::block::Partition;
     use crate::fs::disk::{encode, Links};
-    use vfs::{tmpfs::Tmpfs, Host};
 
-    struct Clock;
-    impl Host for Clock {
-        fn now(&self) -> abi::Timespec {
-            abi::Timespec::default()
-        }
-    }
     let fs = Tmpfs::new(Dev::new(0, 42), Arc::new(Clock), 0o755);
     let target = |kind: &str, name: &str| {
         fs.root()

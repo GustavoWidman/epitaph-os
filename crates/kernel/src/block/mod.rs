@@ -1233,13 +1233,7 @@ pub(crate) fn publish(on: Option<&Arc<Device>>, block: Arc<BlockDevice>) -> Arc<
             links: Default::default(),
         },
     );
-    if let Err(err) = crate::fs::add_block(&block) {
-        log!(
-            Warning,
-            "Epitaph cannot create /dev/{}: {err:?}",
-            block.name
-        );
-    }
+    crate::fs::add_block(&block);
     device::add(on, block.name.clone(), What::Block(block))
 }
 
