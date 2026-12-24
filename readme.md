@@ -194,26 +194,25 @@ way to wait, read and write. requests per second:
 | | linux | epitaph |
 | --- | --- | --- |
 | **answers of 1 KiB** | | |
-| upstreamer with epitaph's calls | | 407,000 |
-| upstreamer 0.11.0 | 261,000 | 325,000 |
-| haproxy 3.5.0 | 166,000 | 290,000 |
-| nginx 1.30.9 | 155,000 | 264,000 |
+| upstreamer with epitaph's calls | | 698,000 |
+| upstreamer 0.11.0 | 282,000 | 479,000 |
+| nginx 1.30.9 | 220,000 | 356,000 |
+| haproxy 3.5.0 | 203,000 | 319,000 |
 | **answers of 1 MiB** | | |
-| upstreamer with epitaph's calls | | at least 33,600 |
-| upstreamer 0.11.0 | 7,260 | 12,500 |
-| haproxy 3.5.0 | 4,330 | 9,070 |
-| nginx 1.30.9 | 2,490 | 6,670 |
+| upstreamer with epitaph's calls | | at least 34,100 |
+| upstreamer 0.11.0 | 8,230 | 18,500 |
+| haproxy 3.5.0 | 5,940 | 10,300 |
+| nginx 1.30.9 | 3,000 | 7,100 |
 
 both kernels are guests with four cpus on an apple m6. the proxy has one worker on one of the cpus, the
 origin has another, and 64 clients on the other two ask over http/1.1 and keep their connections. these
-are medians of five rounds, in turn. the rounds of haproxy and nginx spread so far at 1 KiB that those of
-the two kernels overlap. at 1 MiB the origin and the clients ran out of cpu before the version with
-epitaph's calls did, so it can do at least that much.
+are medians of five rounds, in turn, and in no row do the rounds of the two kernels overlap. at 1 MiB the
+origin ran out of cpu while the version with epitaph's calls still had 64% of its own to spare, so it can
+do at least that much.
 
-epitaph isn't faster at everything here. a version of upstreamer that uses io_uring answers 195,000
-requests of 1 KiB per second on it, and 267,000 on linux. with `IORING_SETUP_DEFER_TASKRUN` the two
-change places, 269,000 and 195,000, but those rounds overlap. and all of this stays inside one machine,
-so it says nothing about a network card.
+a version of upstreamer that uses io_uring answers 447,000 requests of 1 KiB per second on epitaph and
+260,000 on linux. with `IORING_SETUP_DEFER_TASKRUN` it's 426,000 and 252,000. all of this stays inside one
+machine, so it says nothing about a network card.
 
 ```bash
 # nginx and haproxy on both kernels. leave the computer alone while it runs
