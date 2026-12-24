@@ -19,6 +19,8 @@ use cases::net::{
 };
 use cases::netlink::{self, *};
 use cases::raw::*;
+use cases::supervise::{clone3, CloneArgs};
+use cases::sys;
 
 const HERE: &str = "/tmp/net_namespaces";
 const SIOCSIFFLAGS: i32 = 0x8914;
@@ -312,6 +314,20 @@ fn links() {
     expect(cases::sys::wait(pid), 0, "the other");
 }
 
+/// A child may begin in a new namespace, along with new ones of the other
+/// kinds.
+fn cloned() {
+    let others = CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWPID | CLONE_NEWCGROUP;
+    for flags in [CLONE_NEWNET, CLONE_NEWNET | CLONE_NEWUSER | others] {
+        let args = CloneArgs {
+            flags,
+            ..CloneArgs::fork()
+        };
+        let child = must(clone3(&args, || (interfaces() != ["lo"]) as i32), "clone3");
+        expect(sys::wait(child), 0, "the child finds lo");
+    }
+}
+
 /// A namespace ends with its last process, whatever the connections closed
 /// in it wait for. A user namespace of its own, which may have one at a time,
 /// counts no other test's.
@@ -389,5 +405,6 @@ fn main() {
     unix_names();
     capabilities();
     links();
+    isolated(cloned);
     isolated(ended);
 }
