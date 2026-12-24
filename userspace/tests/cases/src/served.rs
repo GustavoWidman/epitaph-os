@@ -25,6 +25,7 @@ pub const S_IFREG: u32 = 0o100000;
 pub const S_IFLNK: u32 = 0o120000;
 
 const ENODEV: i32 = 19;
+const ECONNABORTED: i32 = 103;
 const RENAME_NOREPLACE: u32 = 1;
 const RENAME_EXCHANGE: u32 = 2;
 const XATTR_CREATE: u32 = 1;
@@ -52,6 +53,8 @@ pub struct Setup {
     pub open_flags: u32,
     /// Who the filesystem belongs to.
     pub owner: (u32, u32),
+    /// Whether its end may cut off a request that the server is about to read.
+    pub may_be_cut_off: bool,
 }
 
 impl Default for Setup {
@@ -67,6 +70,7 @@ impl Default for Setup {
             knows_absence: false,
             open_flags: 0,
             owner: (0, 0),
+            may_be_cut_off: false,
         }
     }
 }
@@ -738,11 +742,16 @@ pub fn connection(control: &str, on: &str) -> String {
 }
 
 /// The next request, or none once the filesystem is gone.
-pub fn take(mut device: &File, room: &mut [u8]) -> Option<Call> {
+pub fn take(device: &File, room: &mut [u8]) -> Option<Call> {
+    take_until(device, room, &[ENODEV])
+}
+
+/// The next request, or none once a read fails with one of `ends`.
+fn take_until(mut device: &File, room: &mut [u8], ends: &[i32]) -> Option<Call> {
     loop {
         let len = match device.read(room) {
             Ok(len) => len,
-            Err(err) if err.raw_os_error() == Some(ENODEV) => return None,
+            Err(err) if err.raw_os_error().is_some_and(|err| ends.contains(&err)) => return None,
             // The request was interrupted before it was read.
             Err(err) if matches!(err.raw_os_error(), Some(ENOENT | sys::EINTR)) => continue,
             Err(err) => crate::fail(format!("a read of the device failed: {err}")),
@@ -813,6 +822,10 @@ impl Server {
     /// Serves a filesystem that is mounted on `on`, or will be.
     pub fn serve(device: File, on: &str, setup: Setup, hook: Hook) -> Server {
         let mut room = room(&setup);
+        let ends = match setup.may_be_cut_off {
+            true => &[ENODEV, ECONNABORTED][..],
+            false => &[ENODEV],
+        };
         let mut server = Server {
             device: Arc::new(device),
             on: on.to_string(),
@@ -824,7 +837,7 @@ impl Server {
         let (device, tree) = (server.device.clone(), server.tree.clone());
         let (hook, calls) = (server.hook.clone(), server.calls.clone());
         server.thread = Some(thread::spawn(move || {
-            while let Some(call) = take(&device, &mut room) {
+            while let Some(call) = take_until(&device, &mut room, ends) {
                 lock(&calls).push(call.clone());
                 let answer = {
                     let mut tree = lock(&tree);
