@@ -378,9 +378,9 @@ fn new_threadless_task(
     new_task(name, stack, None, cpus, body)
 }
 
-/// Builds a task on the stack and moves it to where it stays. The room for it,
-/// several KiB, is taken for as long as this runs: it is not part of its
-/// callers, which go on to wake the task and to call each other.
+/// Not part of its callers, which go on to wake the task and to call each other.
+/// The compiler may build the task on the stack and move it to where it stays,
+/// and the room for that, several KiB, is taken only for as long as this runs.
 #[inline(never)]
 fn new_task(
     name: &'static str,

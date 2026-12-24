@@ -11,8 +11,6 @@ use core::{
 
 /// What a task has for the heap it is in. Only who has that heap to itself
 /// looks at the node or changes it.
-// A line of the cache, as a way down a heap goes through many.
-#[repr(align(64))]
 pub struct Place<T, K> {
     /// The number of the heap and one, or [`NOWHERE`].
     heap: AtomicUsize,
