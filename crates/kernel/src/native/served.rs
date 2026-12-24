@@ -166,6 +166,8 @@ pub struct Connection {
     pub is_behind: bool,
     /// The program knows that no more arrives.
     pub has_ended: bool,
+    /// What a `SEND` met, until the program has all that arrived before.
+    pub unsaid: Option<Errno>,
     /// The program knows what the connection failed with.
     pub has_failed: bool,
 }
@@ -178,13 +180,14 @@ impl Connection {
             held: 0,
             is_behind: false,
             has_ended: false,
+            unsaid: None,
             has_failed: false,
         }
     }
 
-    /// What it failed with, once the program knows that the stream ended.
+    /// What it failed with, once the program knows of all that arrived.
     pub fn failure(&mut self) -> Option<Errno> {
-        let error = self.socket.take_failure()?;
+        let error = self.unsaid.take().or_else(|| self.socket.take_failure())?;
         self.has_failed = true;
         Some(error)
     }

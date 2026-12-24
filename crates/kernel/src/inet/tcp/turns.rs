@@ -241,6 +241,15 @@ impl TcpSocket {
         }
     }
 
+    /// Whether everything up to an end of the stream was taken.
+    pub fn has_end(&self) -> bool {
+        let state = self.state.lock();
+        match &state.phase {
+            Phase::Connected(connection) => connection.read_closed() || state.read_shut,
+            _ => false,
+        }
+    }
+
     /// What the connection failed with, once.
     pub fn take_failure(&self) -> Option<Errno> {
         match &mut self.state.lock().phase {

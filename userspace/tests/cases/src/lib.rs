@@ -603,6 +603,7 @@ pub mod net {
 
     /// `tcpi_state` values, from `include/net/tcp_states.h`.
     pub const TCP_ESTABLISHED: u8 = 1;
+    pub const TCP_CLOSE: u8 = 7;
     pub const TCP_LISTEN: u8 = 10;
 
     pub const MSG_PEEK: c_int = 0x2;
