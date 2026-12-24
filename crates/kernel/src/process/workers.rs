@@ -404,6 +404,23 @@ fn start_thread(
     cpus: CpuSet,
     body: impl FnOnce() + Send + 'static,
 ) -> Option<Arc<Task>> {
+    let body = move || {
+        body();
+        end();
+        sched::exit as sched::Next
+    };
+    let stack = sched::user_stack().ok()?;
+    let thread = new_thread(process, name);
+    let task = sched::new_user_task("worker", stack, thread, cpus, body);
+    process.add_helper(&task);
+    sched::wake(&task);
+    Some(task)
+}
+
+/// The user side of a kernel thread of `process`. It is never inlined, so that
+/// what it is built from is not in the frame of the caller.
+#[inline(never)]
+fn new_thread(process: &Arc<Process>, name: &str) -> Thread {
     let thread = Thread::new(
         process.pid(),
         process.clone(),
@@ -414,16 +431,7 @@ fn start_thread(
         CurrentArch::new_user_context(),
     );
     thread.set_comm(name.as_bytes());
-    let body = move || {
-        body();
-        end();
-        sched::exit as sched::Next
-    };
-    let stack = sched::user_stack().ok()?;
-    let task = sched::new_user_task("worker", stack, thread, cpus, body);
-    process.add_helper(&task);
-    sched::wake(&task);
-    Some(task)
+    thread
 }
 
 /// A kernel thread of a process that does one thing as one identity for as
