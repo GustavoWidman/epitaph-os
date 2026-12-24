@@ -3,7 +3,7 @@
 
 use alloc::sync::Arc;
 
-use spin::Mutex;
+use lock::Mutex;
 
 /// What leads from a thing to the one behind it. A thing needs one for each
 /// [`Chain`] that it can be in at the same time.

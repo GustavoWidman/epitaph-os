@@ -12,7 +12,7 @@
 
 use alloc::sync::Arc;
 
-use spin::Mutex;
+use lock::Mutex;
 
 use crate::chain::{Chain, Link};
 
