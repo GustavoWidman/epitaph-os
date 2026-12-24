@@ -21,7 +21,7 @@ use pressure::{
     Averages, Line, Resource, State, States, Threshold, Totals, Trigger, Watch, PERIOD,
 };
 use spin::Once;
-use vfs::{FileOps, OpenFile, PollEvents, PollHead, Result};
+use vfs::{FileOps, OpenFile, PollEvents, PollHead, Result, SleepyMutex};
 
 use crate::{
     fs::text::Text,
@@ -29,7 +29,7 @@ use crate::{
     percpu,
     poll::Head,
     sched::{self, pressure as source, Group, WaitQueue},
-    sync::{IrqSpinLock, Mutex},
+    sync::IrqSpinLock,
     time::{self, Instant},
 };
 
@@ -129,7 +129,8 @@ pub struct Monitor {
     group: Option<Arc<Group>>,
     enabled: AtomicBool,
     gone: AtomicBool,
-    data: Mutex<Data>,
+    // A wait for it takes no memory.
+    data: SleepyMutex<Data>,
 }
 
 struct Data {
@@ -162,7 +163,7 @@ impl Monitor {
             group,
             enabled: AtomicBool::new(true),
             gone: AtomicBool::new(false),
-            data: Mutex::new(Data {
+            data: SleepyMutex::new(Data {
                 avg: Averages::new(percpu::all().count(), now()),
                 fast: None,
                 next: 0,
@@ -199,6 +200,13 @@ impl Monitor {
             data.avg
                 .update(at, |cpu| source::read(self.group.as_deref(), cpu, at));
         }
+    }
+
+    /// Runs `work` with the data locked.
+    #[cfg(feature = "ktest")]
+    pub fn hold(&self, work: impl FnOnce()) {
+        let _data = self.data.lock();
+        work();
     }
 
     pub fn keep(&self, enabled: bool) -> Result<()> {
