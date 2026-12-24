@@ -38,7 +38,7 @@ use super::{
     diag::Shown,
     errno,
     filter::Filter,
-    now,
+    needs_scope, now,
     pair::{self, End, Given, Pair, Wish},
     ports::{Held, Hold, Holder, ReuseportGroup, Taker},
     scoped,
@@ -2671,7 +2671,7 @@ impl TcpSocket {
             let mut options = state.options;
             // A connection with a machine on a link stays on it.
             if options.common.device == 0 && scope_of(remote.ip()) == scope::LINK {
-                options.common.device = arrived.index;
+                options.common.device = arrived.reached();
             }
             let reuseport = self.reuseport_group(&state);
             let Phase::Listening(listen) = &mut state.phase else {
@@ -2735,7 +2735,7 @@ impl TcpSocket {
         state.phase = Phase::Connected(connection);
         state.local = Some(local);
         state.released = true;
-        let key = (local, scoped(remote, arrived.index));
+        let key = arrived.key(local, remote);
         state.hashed = Some(key);
         state.parent = Some(Parent {
             listener: self.me.clone(),
@@ -3087,11 +3087,29 @@ impl Arrived<'_> {
         self.net.interface_reached(self.datagram.dst, self.index)
     }
 
+    /// The key of the connection that it may be of.
+    #[inline]
+    fn key(&self, local: SocketAddr, remote: SocketAddr) -> Key {
+        key_of(self.net, local, remote, self.index)
+    }
+
     /// How much of the segment `filter` keeps, its header included.
     fn kept(&self, filter: &Filter) -> usize {
         let range = self.datagram.upper..self.datagram.end;
         filter.keep_datagram(self.net, self.datagram, range, self.came_by)
     }
+}
+
+/// The key of the connection that a segment from `remote` to `local` may be
+/// of, which came by interface `index`: an address of a link has the interface
+/// that the segment reached as its scope.
+#[inline]
+fn key_of(net: &Net, local: SocketAddr, remote: SocketAddr, index: u32) -> Key {
+    if needs_scope(remote.ip()) {
+        let reached = net.interface_reached(local.ip(), index);
+        return (local, scoped(remote, reached));
+    }
+    (local, scoped(remote, 0))
 }
 
 /// Hands an ICMP error about the segment a connection of `net` sent to it.
@@ -3153,7 +3171,7 @@ pub fn socket_for(net: &Net, local: SocketAddr, remote: SocketAddr, index: u32) 
         let ports = &net.inet.tcp;
         ports.lookup(local.port(), local.ip(), remote, Some(index), listening)
     };
-    let socket = match net.inet.connections.see((local, scoped(remote, index))) {
+    let socket = match net.inet.connections.see(key_of(net, local, remote, index)) {
         Some(Err(closed)) => return Some(closed),
         Some(Ok(socket)) => socket,
         None => lookup()?,
@@ -3186,7 +3204,7 @@ pub fn input(datagram: &Datagram, index: u32, came_by: u32, out: &mut Queue) {
     let local = SocketAddr::new(datagram.dst, segment.header.dst_port);
     let remote = SocketAddr::new(datagram.src, segment.header.src_port);
     let syn = segment.has(Flags::SYN) && !segment.has(Flags::ACK) && !segment.has(Flags::RST);
-    let key = (local, scoped(remote, index));
+    let key = arrived.key(local, remote);
     let connections = &net.inet.connections;
     let resists = net.inet.settings.tcp_rfc1337.load(Ordering::Relaxed) != 0;
     let (mut begin, mut is_refused) = (None, false);
@@ -3229,7 +3247,7 @@ pub fn input(datagram: &Datagram, index: u32, came_by: u32, out: &mut Queue) {
             SocketAddr::V4(_) => Sender::machine(),
             SocketAddr::V6(_) => Sender {
                 device: match scope_of(remote.ip()) {
-                    scope::LINK => index,
+                    scope::LINK => arrived.reached(),
                     _ => 0,
                 },
                 ..Sender::default()

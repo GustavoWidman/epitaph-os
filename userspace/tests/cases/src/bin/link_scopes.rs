@@ -237,6 +237,28 @@ impl Links {
         }
     }
 
+    /// So does one that talks from there to an address of its own that is of
+    /// no link.
+    fn itself_from_a_link(&self) {
+        for (name, own) in [("one", "fd05::1"), ("two", "fd06::1")] {
+            self.here.address(name, &format!("{own}/64"));
+            eventually("the address", || ipv6_ready(&self.here, name, 3));
+        }
+        for (index, own) in self.near.into_iter().zip(["fd05::1", "fd06::1"]) {
+            self.here.on(|| {
+                let listener = must(TcpListener::bind(at("::", 5003, 0)), "a listener");
+                let client = stream(at(HERE, 7002, index), at(own, 5003, 0));
+                let (server, peer) = must(listener.accept(), "an accept");
+                expect(peer, at(HERE, 7002, index), "the peer on the link");
+                let local = must(server.local_addr(), "getsockname");
+                expect(local, at(own, 5003, 0), "the address of no link");
+                let device = must(get_int(&server, SOL_SOCKET, SO_BINDTOIFINDEX), "a device");
+                expect(device, index, "the interface of that connection");
+                talks(&client, &server, b"us");
+            });
+        }
+    }
+
     fn refusals(&self) {
         self.here.set("ipv4/ping_group_range", "0 2147483647");
         self.here.on(|| {
@@ -294,4 +316,5 @@ fn main() {
     links.streams();
     links.itself();
     links.refusals();
+    links.itself_from_a_link();
 }
