@@ -41,6 +41,13 @@ pub fn start_init(left: Option<Record>) {
     epoll::init();
     inotify::init();
     fanotify::init();
+    start_first(left, vfs, rdinit);
+}
+
+/// Starts the first process, whose root is that of `vfs`. It is never inlined,
+/// so that the process is not in the frame of `start_init`.
+#[inline(never)]
+fn start_first(left: Option<Record>, vfs: &Vfs, rdinit: Option<&'static str>) {
     let namespaces = Namespaces::initial(vfs.mounts().clone());
     if let Some(record) = left {
         if !record.processes.is_empty() {
