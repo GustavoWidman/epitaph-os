@@ -3,14 +3,16 @@
 use alloc::{boxed::Box, string::String, sync::Arc};
 use core::{
     fmt::Write,
+    iter::successors,
+    ops::Deref,
     sync::atomic::{
-        AtomicU64,
+        AtomicBool, AtomicU64,
         Ordering::{Acquire, Relaxed, Release},
     },
 };
 
 use super::{BlockDevice, Completion, Op, PAGE_SECTORS};
-use crate::{percpu, time};
+use crate::{percpu, sync::IrqSpinLock, time};
 
 /// The sectors that one CPU sent for reads and for writes, including those of
 /// a loop device after detach. Discards, cache flushes and write-zeroes carry
@@ -76,21 +78,86 @@ pub struct IoStats {
     /// have yet to end.
     starts: AtomicU64,
     starting: AtomicU64,
+    /// Whether its disk or partition is gone, so that the next may have it.
+    unused: AtomicBool,
+    /// The one that was made before it, see [`ALL`].
+    before: Option<&'static IoStats>,
 }
 
-impl Default for IoStats {
+/// The [`IoStats`] of a disk or a partition, for as long as it is there. Their
+/// memory stays for the next one, so that a request may name them without
+/// counting a reference on a line that all CPUs share.
+pub struct Counted(&'static IoStats);
+
+/// The last one that was made, from which `before` leads to all others.
+static ALL: IrqSpinLock<Option<&'static IoStats>> = IrqSpinLock::new(None);
+
+impl Default for Counted {
     fn default() -> Self {
+        let last = *ALL.lock();
+        if let Some(stats) = successors(last, |stats| stats.before).find(|stats| stats.take()) {
+            stats.clear();
+            return Self(stats);
+        }
         let cpus = percpu::all().count();
-        Self {
+        let stats = Box::leak(Box::new(IoStats {
             parts: (0..cpus).map(|_| Part::default()).collect(),
             stamp: AtomicU64::new(0),
             starts: AtomicU64::new(0),
             starting: AtomicU64::new(0),
-        }
+            unused: AtomicBool::new(false),
+            before: None,
+        }));
+        let mut last = ALL.lock();
+        stats.before = *last;
+        let stats: &'static IoStats = stats;
+        *last = Some(stats);
+        Self(stats)
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.unused.store(true, Release);
+    }
+}
+
+impl Deref for Counted {
+    type Target = IoStats;
+
+    fn deref(&self) -> &IoStats {
+        self.0
     }
 }
 
 impl IoStats {
+    /// Takes it for another disk if nobody has it. Nobody sends requests to a
+    /// disk that is gone, but it may have some to complete.
+    fn take(&self) -> bool {
+        if !self.unused.swap(false, Acquire) {
+            return false;
+        }
+        let rests = self.inflight() == [0, 0];
+        self.unused.store(!rests, Release);
+        rests
+    }
+
+    fn clear(&self) {
+        for part in &self.parts {
+            for of in [&part.reads, &part.writes, &part.discards, &part.flushes] {
+                for count in [&of.completed, &of.sectors, &of.nanos, &of.merged] {
+                    count.store(0, Relaxed);
+                }
+            }
+            for count in [&part.sent[0], &part.sent[1], &part.busy] {
+                count.store(0, Relaxed);
+            }
+        }
+        for count in [&self.stamp, &self.starts, &self.starting] {
+            count.store(0, Relaxed);
+        }
+    }
+
     /// The calling CPU's.
     fn part(&self) -> &Part {
         &self.parts[percpu::this().id]
@@ -194,8 +261,8 @@ impl IoStats {
 /// retries, including when a driver converts it to another command type.
 pub(crate) struct Ticket {
     batch: Arc<Completion>,
-    disk: Arc<IoStats>,
-    partition: Option<Arc<IoStats>>,
+    disk: &'static IoStats,
+    partition: Option<&'static IoStats>,
     op: Op,
     pub(super) merges: u64,
     start: u64,
@@ -213,8 +280,11 @@ impl Ticket {
         let starts = [0, device.start].map(|start| changes && sector < start + PAGE_SECTORS);
         Self {
             batch,
-            disk: device.disk.stats.clone(),
-            partition: (!device.is_whole() && op != Op::Flush).then(|| device.stats.clone()),
+            disk: device.disk.stats.0,
+            partition: match &device.stats {
+                Some(stats) if op != Op::Flush => Some(stats.0),
+                _ => None,
+            },
             op,
             merges: 0,
             start: 0,
@@ -223,12 +293,12 @@ impl Ticket {
         }
     }
 
-    fn accounts(&self) -> impl Iterator<Item = &IoStats> {
-        core::iter::once(self.disk.as_ref()).chain(self.partition.as_deref())
+    fn accounts(&self) -> impl Iterator<Item = &'static IoStats> {
+        core::iter::once(self.disk).chain(self.partition)
     }
 
     /// The accounts of those whose first page it may change.
-    fn changed(&self) -> impl Iterator<Item = &IoStats> {
+    fn changed(&self) -> impl Iterator<Item = &'static IoStats> {
         let accounts = self.accounts().zip(self.starts);
         accounts.filter_map(|(stats, starts)| starts.then_some(stats))
     }
@@ -259,15 +329,17 @@ impl Ticket {
 
     pub(crate) fn complete(&self, ok: bool) {
         let end = time::now().as_nanos();
+        // Before it counts as completed, after which the counters may serve
+        // another disk.
+        for stats in self.changed() {
+            stats.starting.fetch_sub(1, Release);
+        }
         for stats in self.accounts() {
             stats.advance(end, true);
             let ops = stats.part().operations(self.op);
             ops.nanos.fetch_add(end.saturating_sub(self.start), Relaxed);
             ops.sectors.fetch_add(self.sectors, Relaxed);
             ops.completed.fetch_add(1, Release);
-        }
-        for stats in self.changed() {
-            stats.starting.fetch_sub(1, Release);
         }
         self.batch.complete(ok);
     }
