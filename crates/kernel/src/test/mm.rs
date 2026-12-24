@@ -29,6 +29,7 @@ pub(super) const TESTS: &[Test] = &[
     ("asked_memory", asked_memory),
     ("pages_in_rows", pages_in_rows),
     ("map_round_trip", map_round_trip),
+    ("addresses_in_blocks", addresses_in_blocks),
     ("returns_memory", returns_memory),
     ("spared_stacks", spared_stacks),
     ("one_object_left", one_object_left),
@@ -534,6 +535,23 @@ fn map_round_trip() -> TestResult {
     )?;
     frame::free_frames(frame, 0);
     Ok(())
+}
+
+/// The physical address of what a block maps is found as that of what a page
+/// maps is. The direct map consists of blocks, and so does the kernel itself
+/// where the loader got memory that is aligned like its addresses.
+fn addresses_in_blocks() -> TestResult {
+    // The second page is never at the start of a block.
+    let frames = frame::alloc_zeroed_frames(1).ok_or("frame allocation failed")?;
+    let found = [0, 5, PAGE_SIZE as u64, 2 * PAGE_SIZE as u64 - 1]
+        .into_iter()
+        .all(|offset| {
+            let virt = VirtAddr::new(frames.to_virt().as_u64() + offset);
+            let phys = PhysAddr::new(frames.as_u64() + offset);
+            paging::translate(paging::kernel_root(), virt) == Some(phys)
+        });
+    frame::free_frames(frames, 1);
+    check(found, "the direct map translates elsewhere")
 }
 
 /// A page for the kernel, taken when only those are left that are not for
