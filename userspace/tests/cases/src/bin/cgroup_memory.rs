@@ -22,6 +22,12 @@ const M: u64 = 1 << 20;
 /// What counts of a group's memory may be off by: what the kernel keeps of
 /// a process, and what a CPU has charged ahead.
 const SLACK: u64 = 3 * M;
+/// How far a group may go past its limit for a moment. Epitaph charges its own
+/// memory, such as heap objects and page tables, whatever the limit is, since
+/// it takes that with locks held, and the thread settles it before it is in
+/// user mode again: `Payer::charge` with `must` in the kernel's
+/// `cgroup/memory.rs`. Linux makes room first for what the test uses.
+const KERNEL_AHEAD: u64 = 64 << 10;
 
 fn main() {
     limits();
@@ -242,7 +248,12 @@ fn kills_inside() {
     });
     killed(large, "past the limit");
     assert!(killed_total() > before);
-    expect(tight.number("memory.peak", ""), 16 * M, "the peak");
+    let ahead = if is_epitaph() { KERNEL_AHEAD } else { 0 };
+    let peak = tight.number("memory.peak", "");
+    let is_close = (16 * M..=16 * M + ahead).contains(&peak);
+    expect(is_close, true, &format!("a peak of {peak}"));
+    let rest = tight.number("memory.current", "");
+    expect(rest <= 16 * M, true, &format!("{rest} in use at rest"));
     expect(event(&tight, "max") > 0, true, "the limit was in the way");
     for (group, file, kills) in [
         (&tight, "memory.events", 1),
