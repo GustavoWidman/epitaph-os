@@ -805,6 +805,9 @@ fn registers_stay() -> TestResult {
     let mut last = start(1)?;
     let mut has_place = false;
     for own in 2..TRIES {
+        // Where the registers of a thread take as much memory as the thread,
+        // the two swap places each time. One that never runs is in between.
+        Lone::new(&Arc::new(Gone::default()), || {})?.end();
         let place = start(own)?;
         has_place = place == last;
         if has_place {
