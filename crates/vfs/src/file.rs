@@ -1448,7 +1448,8 @@ impl OpenFile {
             }
             _ => return None,
         };
-        if self.wants_buffer() {
+        let is_direct = self.flags().contains(OpenFlags::O_DIRECT);
+        if is_direct && self.wants_buffer() {
             return None;
         }
         if !access.writable() {
@@ -1456,8 +1457,9 @@ impl OpenFile {
         }
         Some((|| {
             let inode = self.data_inode()?;
-            let written =
-                self.at_offset(|offset| self.fill(inode, write_at(flags, offset), len, fill))?;
+            let written = self.at_offset(|offset| {
+                self.fill(inode, write_at(flags, offset), len, is_direct, fill)
+            })?;
             self.sync_written(flags, inode)?;
             Ok(written)
         })())
@@ -1472,13 +1474,14 @@ impl OpenFile {
         offset: i64,
         fill: &mut dyn FnMut(usize, &mut [u8]) -> Result<usize>,
     ) -> Option<Result<usize>> {
-        if !matches!(self.io, Io::Inode(_)) || self.wants_buffer() {
+        let is_direct = self.flags().contains(OpenFlags::O_DIRECT);
+        if !matches!(self.io, Io::Inode(_)) || is_direct && self.wants_buffer() {
             return None;
         }
         Some((|| {
             let inode = self.positional(offset, |access| access.writable())?;
             let at = write_at(flags, offset as u64);
-            let written = self.fill(inode, at, len, fill)?.0;
+            let written = self.fill(inode, at, len, is_direct, fill)?.0;
             self.sync_written(flags, inode)?;
             Ok(written)
         })())
@@ -1573,22 +1576,26 @@ impl OpenFile {
         }
     }
 
-    /// Whether a write takes its bytes from a buffer, as one that a disk
-    /// reads from memory does.
+    /// Whether a write with `O_DIRECT` takes its bytes from a buffer, as one
+    /// that a disk reads from memory does.
     fn wants_buffer(&self) -> bool {
-        self.direct_alignment().is_some()
-            && !self.inode().is_some_and(|inode| inode.copies_direct())
+        self.inode()
+            .is_some_and(|inode| inode.direct_alignment().is_some() && !inode.copies_direct())
     }
 
     /// Has `fill` copy what is written into the memory of `inode`.
+    /// `is_direct` is whether the file had `O_DIRECT` when the caller looked
+    /// if the write [wants a buffer](Self::wants_buffer): a file that gets the
+    /// flag after that is still written through its pages.
     fn fill(
         &self,
         inode: &Arc<dyn Inode>,
         at: WriteAt,
         len: usize,
+        is_direct: bool,
         fill: &mut dyn FnMut(usize, &mut [u8]) -> Result<usize>,
     ) -> Result<(usize, u64)> {
-        match self.direct_at(inode, at, len)? {
+        match is_direct && self.direct_at(inode, at, len)? {
             true => inode.write_direct_from(at, len, fill),
             false => inode.write_from(at, len, fill),
         }
