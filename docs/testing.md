@@ -1416,7 +1416,7 @@ nix develop -c cargo xtask lint    # the format, clippy on every target and feat
 | `x86_64 on initramfs (1/2)` and `(2/2)`, `x86_64 on disk` | `cargo xtask test --arch x86_64`, on the runner's CPUs through KVM. Two runners split the initramfs tests. |
 | `aarch64 on initramfs (1/3)` to `(3/3)`, `aarch64 on disk` | Epitaph on emulated `aarch64`. Three runners split the initramfs tests. |
 | `x86_64 on disk (nixos)`, `aarch64 on disk (nixos)`, `aarch64 on disk (nixos-mixed)` | The boots of whole NixOS systems. On aarch64 the plain one has a runner of its own. |
-| `aarch64 on disk (server)` | The `server-epitaph` boot alone on emulated aarch64, including Docker, Podman, the scope checks and Prometheus. |
+| `aarch64 on disk (server, store, swap)` | The `server-epitaph` boot on emulated aarch64, including Docker, Podman, the scope checks and Prometheus, and the `store` and `swap` boots, which `aarch64 on disk` has no time for. |
 | `Translated shell commands on x86_64` | The host tests of the translator, `cargo test --example vectors` in `userspace/translator`, and `apps::commands` with foreign bash and coreutils |
 | `Rust targets` | The `rust` boot on Epitaph for both architectures. The job builds the toolchain once and runs alongside the other QEMU jobs. |
 | `xfstests on x86_64` | The `short` tests of [xfstests](#xfstests) on Epitaph. In a pull request only if it touches `crates/ext4`, `crates/vfs`, `fs` or `block` in `crates/kernel/src`, `userspace/tests/xfstests` or the workflow, which the job `changes` finds out. |
