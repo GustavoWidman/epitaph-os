@@ -319,25 +319,27 @@ cargo xtask bench user::bench
 a session on the default image looks like this:
 
 ```text
-Epitaph kernel entered entry=0xffffffff805f89b0 memory_total_kib=500416 memory_free_kib=499368 initrd_bytes=6216388
-Epitaph cpu 0 up hardware_id=0x0 clock_hz=999988334 realtime_s=1797993820
+Epitaph kernel entered version=0.252.4 entry=0xffffffff806b1cb0 memory_total_kib=497288 memory_free_kib=495216 initrd_bytes=6546716
+Epitaph cpu 0 up hardware_id=0x0 clock_hz=1000012718 realtime_s=1798153510
 Epitaph random seed_bits=256 cpu_bits=256
-Epitaph random seeded ms=3
+Epitaph random seeded ms=2
 Epitaph cpu 1 up hardware_id=0x1 clock_skew_ns=0
 Epitaph cpu 2 up hardware_id=0x2 clock_skew_ns=0
 Epitaph cpu 3 up hardware_id=0x3 clock_skew_ns=0
 Epitaph disk vda sectors=147456 sector_size=512 read_only=false flush=true fua=false discard=true write_zeroes=true
 Epitaph partition vda1 start=2048 sectors=131072
 Epitaph disk sr0 sectors=0 sector_size=2048 read_only=true flush=false fua=false discard=false write_zeroes=false
-Epitaph e1000e 82574 0000:00:02.0 eth0 mac=52:54:00:12:34:56 queues=2
+Epitaph e1000e 82574 0000:00:03.0 eth0 mac=52:54:00:12:34:56 queues=2
+Epitaph large stack bytes left=22832
 epitaph init started
-/ # uname -sm
-Linux x86_64
+/ # uname -srm
+Linux 6.18.0-epitaph-0.252.4 x86_64
 / # echo hello | tr a-z A-Z
 HELLO
 ```
 
-yes, `uname` says linux. programs ask, and lying is the polite thing to do.
+yes, `uname` says linux. programs ask, and lying is the polite thing to do. the end of the release
+is the honest part: that's the version of epitaph.
 
 `--with` takes any attribute of nixpkgs. the binaries are the ones nixos gets, straight from its
 cache, on an ext4 disk that is made anew for every run. give it `nix` and the machine can fetch
