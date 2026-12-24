@@ -21,9 +21,8 @@ use crate::{
 };
 
 /// The size of every task's kernel stack, in pages: 20 KiB. The deepest that
-/// the tests bring one is 15 KiB, where `io_uring` starts requests on ext4;
-/// nearly all stay below 10 KiB. An interrupt adds the registers it saves and
-/// no more.
+/// the tests bring one is 17 KiB, where a bridge gets a port; nearly all stay
+/// below 10 KiB. An interrupt adds the registers it saves and no more.
 pub const TASK_STACK_PAGES: usize = 5;
 /// The size of the stacks of which there are few: the one each CPU serves
 /// interrupts on, and that of the thread that finishes the boot.
@@ -72,11 +71,14 @@ impl KernelStack {
     }
 
     fn at(bottom: VirtAddr, pages: usize) -> Self {
-        Self {
+        let stack = Self {
             bottom,
             pages,
             _charge: Charge::new(Kind::Stack, pages),
-        }
+        };
+        #[cfg(debug_assertions)]
+        room::begin(&stack);
+        stack
     }
 
     /// The address just past the highest byte; the first push lands below.
@@ -92,6 +94,8 @@ impl KernelStack {
 
 impl Drop for KernelStack {
     fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        room::end(self);
         if self.pages == TASK_STACK_PAGES {
             let mut cache = CACHE.lock();
             if cache.len() < CACHED_STACKS {
@@ -102,6 +106,46 @@ impl Drop for KernelStack {
         unmap(self.bottom, self.pages);
         let reserved = VirtAddr::new(self.bottom.as_u64() - PAGE_SIZE as u64);
         paging::free_kernel_pages(reserved, self.pages + 1);
+    }
+}
+
+/// Whether a task leaves enough of its stack, which a kernel with debug
+/// assertions looks at once the task is gone, as Linux does with
+/// `DEBUG_STACK_USAGE`.
+#[cfg(debug_assertions)]
+mod room {
+    use core::slice;
+
+    use super::{KernelStack, PAGE_SIZE, TASK_STACK_PAGES};
+    use crate::log;
+
+    /// What a stack holds where its task never was.
+    const UNTOUCHED: u64 = 0x7374_6163_6b20_6f6b;
+
+    const WORDS: usize = TASK_STACK_PAGES * PAGE_SIZE / 8;
+
+    /// A task that leaves less is close to the end of its stack: a compiler
+    /// that lays the frames of the same code out otherwise may use it up.
+    const SPARE: usize = PAGE_SIZE;
+
+    pub fn begin(stack: &KernelStack) {
+        if stack.pages != TASK_STACK_PAGES {
+            return;
+        }
+        // SAFETY: the stack is mapped, and no task has it yet.
+        unsafe { slice::from_raw_parts_mut(stack.bottom.as_ptr::<u64>(), WORDS) }.fill(UNTOUCHED);
+    }
+
+    pub fn end(stack: &KernelStack) {
+        if stack.pages != TASK_STACK_PAGES {
+            return;
+        }
+        // SAFETY: the stack is mapped, and its task is gone.
+        let words = unsafe { slice::from_raw_parts(stack.bottom.as_ptr::<u64>(), WORDS) };
+        let left = 8 * words.iter().take_while(|&&word| word == UNTOUCHED).count();
+        if left < SPARE {
+            log!(Debug, "Epitaph task stack bytes left={left}");
+        }
     }
 }
 

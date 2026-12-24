@@ -854,6 +854,25 @@ impl Bridge {
         }
     }
 
+    /// Sends what this machine sends by the bridge.
+    pub(super) fn send_own(&self, frame: Frame) {
+        let Some(layout) = self.layout.get() else {
+            return;
+        };
+        let header = frame.header;
+        let Some(vid) = layout.switch.enter(&layout.switch.own, header.tag) else {
+            return;
+        };
+        if header.dst.is_multicast() {
+            return self.flood(&layout, None, vid, &frame);
+        }
+        match self.find(&layout, header.dst, vid, inet::now()) {
+            Some(station) if station.origin == Origin::Local => {}
+            Some(station) => self.forward(&layout, None, vid, station.port, frame),
+            None => self.flood(&layout, None, vid, &frame),
+        }
+    }
+
     /// Hands `frame` to the bridge's own interface, for this machine if
     /// `ours` says so.
     fn up(&self, layout: &Layout, from: usize, vid: u16, mut frame: Frame, ours: bool) {
@@ -1084,22 +1103,9 @@ impl Expiry for Sweep {
 }
 
 impl Device for Bridge {
-    /// Sends what this machine sends by the bridge.
     fn transmit(&self, frame: Frame) {
-        let Some(layout) = self.layout.get() else {
-            return;
-        };
-        let header = frame.header;
-        let Some(vid) = layout.switch.enter(&layout.switch.own, header.tag) else {
-            return;
-        };
-        if header.dst.is_multicast() {
-            return self.flood(&layout, None, vid, &frame);
-        }
-        match self.find(&layout, header.dst, vid, inet::now()) {
-            Some(station) if station.origin == Origin::Local => {}
-            Some(station) => self.forward(&layout, None, vid, station.port, frame),
-            None => self.flood(&layout, None, vid, &frame),
+        if let Some(own) = self.own() {
+            backlog::across(&own, frame);
         }
     }
 

@@ -1,13 +1,14 @@
 //! Frames on their way from one interface of this machine to the next: over
-//! the wire of a `veth`, up to who stands on an interface, and down to what
-//! one stands on.
+//! the wire of a `veth`, up to who stands on an interface, down to what one
+//! stands on, and across a bridge.
 //!
 //! They go the way on the CPU's interrupt stack, where most frames come from:
 //! what a frame sets off at its socket, an answer among it, is more than a
-//! task deep in a system call has room for. An interface calls the next one
-//! while there is plenty of that stack left. From there on it queues the
-//! frame on its CPU, and who began to send empties the queue, a hop at a
-//! time, so any number of interfaces may stand on each other.
+//! task deep in a system call has room for, and so are the rules of a bridge.
+//! An interface calls the next one while there is plenty of that stack left.
+//! From there on it queues the frame on its CPU, and who began to send
+//! empties the queue, a hop at a time, so any number of interfaces may stand
+//! on each other.
 //!
 //! Interfaces may also form a loop, a bridge with both ends of a `veth` for
 //! one, in which a frame goes round for ever. After [`BUDGET`] hops a thread
@@ -17,7 +18,7 @@
 use alloc::{collections::VecDeque, sync::Arc};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use super::{above, ethernet, qdisc, Count, Frame, Port};
+use super::{above, ethernet, qdisc, Count, Frame, Port, What};
 use crate::{
     irq, log,
     percpu::{self, CpuSet},
@@ -42,6 +43,8 @@ enum Work {
     In { frame: Frame, ours: bool },
     /// The interface sends the frame.
     Out(Frame),
+    /// The interface is a bridge, which sends the frame by its ports.
+    Across(Frame),
     /// The interface sends what waits in its queueing discipline, for who set
     /// its `running`.
     Drain,
@@ -119,7 +122,7 @@ impl Backlog {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 return port.count(Count::ReceiveDropped);
             }
-            Work::Out(_) if full => return port.count(Count::SendDropped),
+            Work::Out(_) | Work::Across(_) if full => return port.count(Count::SendDropped),
             // There is one at most for each interface, which waits for it.
             _ => {}
         }
@@ -169,6 +172,11 @@ impl Backlog {
         match work {
             Work::In { frame, ours } => ethernet::arrive(port, frame, ours),
             Work::Out(frame) => above::send_by(port, frame),
+            Work::Across(frame) => {
+                if let What::Bridge(bridge) = port.what() {
+                    bridge.send_own(frame);
+                }
+            }
             Work::Drain => {
                 let (sent, more) = qdisc::drain(port, DRAIN);
                 if more {
@@ -220,6 +228,11 @@ pub fn receive_as(port: &Arc<Port>, frame: Frame, ours: bool) {
 /// Has `port` send `frame`, for an interface that stands on it.
 pub fn send(port: &Arc<Port>, frame: Frame) {
     take(port, Work::Out(frame));
+}
+
+/// Has the bridge whose interface `port` is send `frame` by its ports.
+pub(super) fn across(port: &Arc<Port>, frame: Frame) {
+    take(port, Work::Across(frame));
 }
 
 /// Has `port` send what waits in its queueing discipline, for who set its
