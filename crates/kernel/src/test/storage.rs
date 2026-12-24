@@ -67,6 +67,7 @@ pub(super) const TESTS: &[Test] = &[
     ("nodes_made_by_a_driver", nodes_made_by_a_driver),
     ("batch_merges", batch_merges),
     ("batch_by_the_page", batch_by_the_page),
+    ("counters_of_every_cpu", counters_of_every_cpu),
     ("pages_outlive_reads", pages_outlive_reads),
     ("immediate_read_error", immediate_read_error),
     ("looked_up_as_it_fails", looked_up_as_it_fails),
@@ -928,6 +929,105 @@ fn batch_merges() -> TestResult {
     })();
     frame::free_frames(buffer, 4);
     result
+}
+
+/// Keeps the requests until somebody completes them.
+#[derive(Default)]
+struct Held(IrqSpinLock<Vec<Request>>);
+
+impl Driver for Held {
+    fn submit(&self, requests: Vec<Request>) {
+        self.0.lock().extend(requests);
+    }
+}
+
+impl Held {
+    fn device() -> (Arc<BlockDevice>, Arc<Held>) {
+        let held = Arc::new(Held::default());
+        let (device, _) = ram_device_with(Vec::new(), 1 << 20, |disk| {
+            disk.driver = crate::block::Backend::Hardware(held.clone());
+        });
+        (device, held)
+    }
+
+    fn complete_all(&self) {
+        let requests = core::mem::take(&mut *self.0.lock());
+        for request in requests {
+            request.done.complete(true);
+        }
+    }
+}
+
+/// While every CPU sends requests and completes those of others, what a disk
+/// says of itself only grows and no request ends before it began. Afterwards
+/// nothing is missing.
+fn counters_of_every_cpu() -> TestResult {
+    const ROUNDS: u64 = 5000;
+    let (device, held) = Held::device();
+    let page = frame::alloc_zeroed_frames(0).ok_or("no frame for the reads")?;
+    let segment = Segment {
+        phys: page.as_u64(),
+        len: PAGE_SIZE as u32,
+    };
+    let cpus = percpu::online();
+    let left = Arc::new(AtomicUsize::new(cpus.len()));
+    let join = Join::new();
+    let begun = time::now();
+    for cpu in cpus.iter() {
+        let (device, held, left) = (device.clone(), held.clone(), left.clone());
+        join.spawn_on(CpuSet(1 << cpu), move || {
+            for round in 0..ROUNDS {
+                let op = if round % 4 == 0 { Op::Write } else { Op::Read };
+                let mut batch = Batch::new(&device);
+                let added = batch.push(op, 0, 8, Some(segment));
+                batch.submit();
+                held.complete_all();
+                added.map_err(|_| "a request was refused")?;
+                sched::reschedule_if_needed();
+            }
+            left.fetch_sub(1, Ordering::Release);
+            Ok(())
+        })?;
+    }
+    let fields = || -> Vec<u64> {
+        let line = device.stats().line();
+        line.split_whitespace().flat_map(str::parse).collect()
+    };
+    // Those that only grow: all but the requests under way.
+    let growing = |fields: &[u64]| [&fields[..8], &fields[9..]].concat();
+    let mut before = fields();
+    let mut result = Ok(());
+    while left.load(Ordering::Acquire) != 0 && result.is_ok() {
+        let now = fields();
+        let grew = growing(&before)
+            .iter()
+            .zip(growing(&now))
+            .all(|(a, b)| *a <= b);
+        result = check(grew, "a count of a disk went back");
+        let most = 2 * ROUNDS * cpus.len() as u64;
+        result = result.and(check(
+            device.stats().inflight().iter().all(|&count| count <= most),
+            "more requests ended than were sent",
+        ));
+        before = now;
+        sched::yield_now();
+    }
+    let joined = join.wait(cpus.len());
+    let took = time::now().saturating_duration_since(begun).as_millis() as u64;
+    frame::free_frames(page, 0);
+    result.and(joined)?;
+    let sent = ROUNDS * cpus.len() as u64;
+    let after = fields();
+    let (reads, writes) = (sent * 3 / 4, sent / 4);
+    check(
+        [after[0], after[2], after[4], after[6]] == [reads, 8 * reads, writes, 8 * writes],
+        "requests or sectors are missing from a disk's counts",
+    )?;
+    check(after[8] == 0, "a completed request is still in flight")?;
+    check(
+        after[9] <= took + 1,
+        "a disk was busy for longer than it was used",
+    )
 }
 
 /// On a disk with 4 KiB logical blocks that takes memory by the page, a

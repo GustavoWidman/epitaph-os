@@ -29,7 +29,7 @@ mod partition;
 pub(crate) mod settings;
 pub(crate) mod stack;
 mod stats;
-pub use stats::{paging, IoStats};
+pub use stats::{paging, IoStats, Paged};
 pub mod virtio_blk;
 pub mod virtio_scsi;
 pub mod watchdog;
