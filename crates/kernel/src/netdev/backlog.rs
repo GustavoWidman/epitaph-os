@@ -8,7 +8,9 @@
 //! An interface calls the next one while there is plenty of that stack left.
 //! From there on it queues the frame on its CPU, and who began to send
 //! empties the queue, a hop at a time, so any number of interfaces may stand
-//! on each other.
+//! on each other. Who begins with less than that free leaves the frame to a
+//! thread of the CPU. A frame goes on at once only while none waits, so none
+//! overtakes another on its CPU.
 //!
 //! A tunnel makes many packets of one super-segment. So frames wait to enter
 //! one in queues of their own, while there are enough others to go on with:
@@ -28,14 +30,17 @@ use super::{above, ethernet, qdisc, tunnel, Count, Frame, Port, What};
 use crate::{
     inet::tcp,
     irq, log,
+    mm::{stack::INTERRUPT_STACK_PAGES, PAGE_SIZE},
     percpu::{self, CpuSet},
     sched::{self, WaitQueue},
     sync::IrqSpinLock,
 };
 
 /// The part of the interrupt stack that a frame has to find free to go on at
-/// once: twice what the last hop and the socket after it take.
-const ROOM: usize = 20 << 10;
+/// once. The longest way that the calls of a hop can take, down to a socket
+/// and out again with its answer until the next hop, has 42 KiB of frames.
+const ROOM: usize = 48 << 10;
+const _: () = assert!(ROOM < INTERRUPT_STACK_PAGES * PAGE_SIZE);
 
 /// How many hops in a row one makes that began to send, or the thread before
 /// it lets others run. Linux's `netdev_budget`.
@@ -381,6 +386,10 @@ fn take(port: &Arc<Port>, work: Work) {
         return;
     }
     backlog.emptied.store(true, Ordering::Relaxed);
+    if !irq::has_room(ROOM) {
+        backlog.push(port, work);
+        return backlog.hand_over();
+    }
     let mut waiting = backlog.step(|| {
         backlog.go(port, work);
     });
