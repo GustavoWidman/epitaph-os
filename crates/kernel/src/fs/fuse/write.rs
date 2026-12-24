@@ -548,6 +548,9 @@ impl View {
         if empties {
             node.write_back_range(offset..u64::MAX)?;
         }
+        // Nothing is written back until the bytes are gone here too: they would
+        // get to the server after it took them away.
+        let _hold = empties.then(|| node.hold());
         data.wait_for_spans(offset..u64::MAX)?;
         let _unstable = (!keeps_size).then(|| node.unsettle(end));
         let range = FallocateIn {
