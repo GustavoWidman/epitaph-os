@@ -28,6 +28,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::{above, ethernet, qdisc, tunnel, Count, Frame, Port, What};
 use crate::{
+    arch::{Arch, Cpu, CurrentArch},
     inet::tcp,
     irq, log,
     mm::{stack::INTERRUPT_STACK_PAGES, PAGE_SIZE},
@@ -155,7 +156,8 @@ pub(crate) struct Backlog {
     /// There are some in `hops`. It changes under the lock.
     waiting: AtomicBool,
     /// A hop is under way, and who began it empties `hops` after it. It is
-    /// cleared with interrupts masked, when none wait.
+    /// cleared with interrupts masked, when none wait. Only an interrupt finds
+    /// it set while none wait.
     emptied: AtomicBool,
     /// The CPU's thread runs, and waits in `work` until it is to empty `hops`
     /// in place of who began.
@@ -277,8 +279,14 @@ impl Backlog {
         true
     }
 
-    /// Does `work` at `port`, and says how many hops that were.
+    /// Does `work` at `port`, and says how many hops that were. The caller is
+    /// on the interrupt stack, with interrupts masked.
     fn go(&self, port: &Arc<Port>, work: Work) -> usize {
+        debug_assert!(irq::on_stack(), "a hop on the stack of a task");
+        debug_assert!(
+            !CurrentArch::cpu().disable_interrupts(),
+            "a hop with interrupts let in"
+        );
         match work {
             Work::In { frame, ours } => ethernet::arrive(port, frame, ours),
             Work::Out(frame) => above::send_by(port, frame),
@@ -369,8 +377,11 @@ pub(super) fn drain(port: &Arc<Port>) {
 #[cold]
 pub fn go_on_with(turn: tcp::Turn) {
     let backlog = &percpu::this().backlog;
+    // The flag is first: an interrupt that finds it leaves the turn in the
+    // queue, so the flag does not outlast what waits.
+    let is_under_way = backlog.emptied.swap(true, Ordering::Relaxed);
     backlog.push_turn(turn);
-    if !backlog.emptied.swap(true, Ordering::Relaxed) {
+    if !is_under_way {
         backlog.hand_over();
     }
 }
@@ -381,15 +392,22 @@ fn take(port: &Arc<Port>, work: Work) {
         if backlog.waiting.load(Ordering::Relaxed) || !irq::has_room(ROOM) {
             backlog.push(port, work);
         } else {
-            backlog.go(port, work);
+            irq::with_room(|| {
+                backlog.go(port, work);
+            });
+        }
+        return;
+    }
+    if !irq::has_room(ROOM) {
+        // On the interrupt stack, so nothing comes in between.
+        backlog.push(port, work);
+        if backlog.waiting.load(Ordering::Relaxed) {
+            backlog.emptied.store(true, Ordering::Relaxed);
+            backlog.hand_over();
         }
         return;
     }
     backlog.emptied.store(true, Ordering::Relaxed);
-    if !irq::has_room(ROOM) {
-        backlog.push(port, work);
-        return backlog.hand_over();
-    }
     let mut waiting = backlog.step(|| {
         backlog.go(port, work);
     });
