@@ -2,6 +2,7 @@
 //! to share and on the addresses, but not on how the connection came to its port
 //! or whether it is over.
 
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::os::fd::OwnedFd;
 
@@ -126,8 +127,16 @@ fn main() {
         Holder::ClientOver,
         Holder::AskedOver,
     ];
-    let try_all = |holder: Holder, held: (bool, bool)| {
-        let (_all, port) = hold(holder, held);
+    let mut had = HashSet::new();
+    let mut try_all = |holder: Holder, held: (bool, bool)| {
+        // A connection to another address may get the port of one that is over,
+        // and whoever binds the port then meets both.
+        let (_all, port) = loop {
+            let (all, port) = hold(holder, held);
+            if had.insert(port) {
+                break (all, port);
+            }
+        };
         for (address, only, meets) in addresses {
             for asks in SHARES {
                 let family = if address.is_ipv4() { AF_INET } else { AF_INET6 };
