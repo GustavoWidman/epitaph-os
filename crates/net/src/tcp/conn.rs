@@ -475,6 +475,11 @@ impl Connection {
         self.send.len() + self.receive.held()
     }
 
+    /// The memory that the queues keep, with what waits past a gap.
+    pub fn memory(&self) -> usize {
+        self.send.kept() + self.flight.memory() + self.receive.kept()
+    }
+
     /// Bytes the send queue has room for, beside what it takes to know when
     /// each was sent.
     pub fn send_space(&self) -> usize {

@@ -3,6 +3,7 @@
 
 use alloc::{collections::VecDeque, vec::Vec};
 
+use super::recv::kept;
 use crate::bytes::{Bytes, Payload};
 
 /// The room a buffer for a small write gets, so later small writes fill
@@ -13,6 +14,8 @@ const SMALL_BUFFER: usize = 4096;
 pub struct SendQueue {
     buffers: VecDeque<Bytes>,
     len: usize,
+    /// The memory that the buffers keep.
+    kept: usize,
 }
 
 impl SendQueue {
@@ -22,6 +25,16 @@ impl SendQueue {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// The memory that the queue keeps.
+    pub fn kept(&self) -> usize {
+        self.kept
+    }
+
+    fn add(&mut self, bytes: Bytes) {
+        self.kept += kept(self.buffers.back(), &bytes, None);
+        self.buffers.push_back(bytes);
     }
 
     /// Copies `data` to the end of the queue, into the last buffer while it
@@ -35,7 +48,7 @@ impl SendQueue {
         if !rest.is_empty() {
             let mut buffer = Vec::with_capacity(rest.len().max(SMALL_BUFFER));
             buffer.extend_from_slice(rest);
-            self.buffers.push_back(Bytes::from_vec(buffer));
+            self.add(Bytes::from_vec(buffer));
         }
         self.len += data.len();
     }
@@ -46,7 +59,7 @@ impl SendQueue {
             return;
         }
         self.len += bytes.len();
-        self.buffers.push_back(bytes);
+        self.add(bytes);
     }
 
     /// Drops the first `count` bytes, which the peer acknowledged.
@@ -60,7 +73,8 @@ impl SendQueue {
                 .expect("the queue holds count bytes");
             if front.len() <= count {
                 count -= front.len();
-                self.buffers.pop_front();
+                let gone = self.buffers.pop_front().expect("it is there");
+                self.kept -= kept(None, &gone, self.buffers.front());
             } else {
                 front.advance(count);
                 count = 0;
@@ -94,6 +108,7 @@ impl SendQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn small_writes_share_a_buffer() {
@@ -111,5 +126,32 @@ mod tests {
         assert_eq!(queue.payload(995, 100).to_vec(), b"56789abc");
         queue.consume(998);
         assert_eq!(queue.payload(0, 100).to_vec(), b"89abc");
+    }
+
+    #[test]
+    fn a_buffer_counts_once_and_until_its_last_byte_is_gone() {
+        let mut queue = SendQueue::default();
+        queue.write(&[1; 10]);
+        let small = queue.kept();
+        assert!((SMALL_BUFFER..2 * SMALL_BUFFER).contains(&small), "{small}");
+        queue.write(&[1; 90]);
+        assert_eq!(queue.kept(), small);
+
+        // Two parts of a buffer that is much larger than they are.
+        let large = Bytes::from_vec(vec![2; 1 << 20]);
+        queue.push(large.slice(0..100));
+        queue.push(large.slice(200..300));
+        let both = queue.kept();
+        assert!((1 << 20..3 << 19).contains(&(both - small)), "{both}");
+
+        queue.consume(99);
+        assert_eq!(queue.kept(), both);
+        queue.consume(1);
+        let rest = queue.kept();
+        assert_eq!(rest, both - small);
+        queue.consume(150);
+        assert!((1 << 20..rest).contains(&queue.kept()), "{}", queue.kept());
+        queue.consume(50);
+        assert_eq!(queue.kept(), 0);
     }
 }
