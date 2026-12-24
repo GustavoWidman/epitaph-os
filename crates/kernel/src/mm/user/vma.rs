@@ -90,30 +90,39 @@ pub struct Traits(u16);
 
 impl Traits {
     pub const NONE: Self = Self(0);
+
+    /// The kernel of another layout counts from the other end.
+    const fn bit(number: u32) -> Self {
+        match cfg!(feature = "handover") {
+            true => Self(1 << (u16::BITS - 1 - number)),
+            false => Self(1 << number),
+        }
+    }
+
     /// A child of `fork` does not get the mapping.
-    pub const DONT_FORK: Self = Self(1);
+    pub const DONT_FORK: Self = Self::bit(0);
     /// A child of `fork` gets the mapping without its pages.
-    pub const WIPE_ON_FORK: Self = Self(1 << 1);
-    pub const DONT_DUMP: Self = Self(1 << 2);
+    pub const WIPE_ON_FORK: Self = Self::bit(1);
+    pub const DONT_DUMP: Self = Self::bit(2);
     /// Its pages stay in memory, and come there at once.
-    pub const LOCKED: Self = Self(1 << 3);
+    pub const LOCKED: Self = Self::bit(3);
     /// With `LOCKED`: a page comes with its first use, and stays.
-    pub const ON_FAULT: Self = Self(1 << 4);
+    pub const ON_FAULT: Self = Self::bit(4);
     /// Everything `mlock` sets.
     pub const LOCK: Self = Self(Self::LOCKED.0 | Self::ON_FAULT.0);
-    pub const RANDOM: Self = Self(1 << 5);
-    pub const SEQUENTIAL: Self = Self(1 << 6);
-    pub const HUGE: Self = Self(1 << 7);
-    pub const NO_HUGE: Self = Self(1 << 8);
+    pub const RANDOM: Self = Self::bit(5);
+    pub const SEQUENTIAL: Self = Self::bit(6);
+    pub const HUGE: Self = Self::bit(7);
+    pub const NO_HUGE: Self = Self::bit(8);
     /// Nobody may change the mapping, nor take its contents.
-    pub const SEALED: Self = Self(1 << 10);
+    pub const SEALED: Self = Self::bit(10);
     /// `MAP_DROPPABLE`: the kernel may take its pages at any time, which it
     /// never does. It cannot be locked, and a child always finds it empty.
-    pub const DROPPABLE: Self = Self(1 << 11);
+    pub const DROPPABLE: Self = Self::bit(11);
     /// A stack: a fault below it makes it longer, up to a limit.
-    pub const GROWS_DOWN: Self = Self(1 << 12);
+    pub const GROWS_DOWN: Self = Self::bit(12);
     /// `MAP_NORESERVE`: it may be larger than the memory of the machine.
-    pub const NO_RESERVE: Self = Self(1 << 13);
+    pub const NO_RESERVE: Self = Self::bit(13);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0

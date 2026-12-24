@@ -1,8 +1,9 @@
 // The ELF image of the vDSO: a shared object with no relocations, laid out
 // at virtual address 0, that the kernel copies into a page of its own. The
 // architecture's file defines VDSO_MACHINE, VDSO_VERSION_HASH, the macros
-// vdso_version_name and vdso_each_symbol, and the functions; the data page
-// sits in the page before the image, at vdso_image_start - 4096.
+// vdso_version_name and vdso_each_symbol, and the functions, which come
+// VDSO_APART bytes later than they could; the data page sits in the page
+// before the image, at vdso_image_start - 4096.
 
 .set .Lvdso_symbols, 1
 .macro vdso_count name, function
@@ -117,4 +118,5 @@ vdso_each_symbol vdso_versym
     .quad 0, 0
 .Lvdso_dynamic_end:
 
+    .skip VDSO_APART
     .balign 16

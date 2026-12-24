@@ -21,6 +21,7 @@ macro_rules! image {
     ($symbols:literal,$trap:literal) => {
         core::arch::global_asm!(
             include_str!($symbols),
+            ".set VDSO_APART, 0",
             include_str!("../../../crates/kernel/src/asm/vdso_elf.S"),
             ".global traps",
             "traps:",
