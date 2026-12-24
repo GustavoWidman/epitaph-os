@@ -161,12 +161,14 @@ impl Reader {
         }))
     }
 
-    /// The next message that `wanted` is in, if any is there.
+    /// The next message that `wanted` is in, if any is there. A full log loses
+    /// its oldest messages to new ones, and says `EPIPE` once to who was to
+    /// read them.
     fn find(&self, wanted: &str) -> Option<Message> {
         loop {
             match self.next() {
                 Ok(message) if message.text.contains(wanted) => return Some(message),
-                Ok(_) => {}
+                Ok(_) | Err(EPIPE) => {}
                 Err(EAGAIN) => return None,
                 Err(errno) => fail(format!("a read failed with error {errno}")),
             }
