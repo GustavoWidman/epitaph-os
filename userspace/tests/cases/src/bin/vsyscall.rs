@@ -54,8 +54,9 @@ mod x86_64 {
 
     /// Where the kernel half starts. A program can return there, and faults.
     const KERNEL: u64 = 0xffff_8000_0000_0000;
-    /// No address at all: it is not canonical.
-    const NOWHERE: u64 = 1 << 47;
+    /// No address at all: it is not canonical, also with page tables of five
+    /// levels, with which Linux gives programs 56 bits where the CPU has them.
+    const NOWHERE: u64 = 1 << 63;
 
     fn enter(entry: u64, first: u64, second: u64) -> u64 {
         const THIRD: u64 = 0x1234_5678_9abc_def0;
