@@ -811,11 +811,24 @@ pub fn free_user_tables(root: PhysAddr) {
     while tables.free_one(&mut |_| {}) {}
 }
 
+/// The physical address of `virt`, which a page or a block maps.
 pub fn translate(root: PhysAddr, virt: VirtAddr) -> Option<PhysAddr> {
-    let (_, entry) = leaf(root, virt).ok()?;
-    Some(PhysAddr::new(
-        CurrentArch::entry_address(entry).as_u64() + virt.as_u64() % PAGE_SIZE as u64,
-    ))
+    let mut current = root;
+    for level in (1..=LEVELS).rev() {
+        let entry = table(current)[index(virt, level)].load(Ordering::Relaxed);
+        if !CurrentArch::is_present(entry) {
+            return None;
+        }
+        let address = CurrentArch::entry_address(entry);
+        if level == 1 || !CurrentArch::is_table(entry) {
+            // The entry of a block may have flags where that of a page has
+            // address bits.
+            let start = address.as_u64() & !(span(level) - 1);
+            return Some(PhysAddr::new(start + virt.as_u64() % span(level)));
+        }
+        current = address;
+    }
+    None
 }
 
 /// Whether an access to `virt` finds a page or a block there.
