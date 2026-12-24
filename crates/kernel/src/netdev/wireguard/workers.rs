@@ -284,7 +284,7 @@ pub fn start() -> Result<(), Errno> {
     });
     let mut running = RUNNING.lock();
     let wanted = percpu::online().iter().count();
-    while running.crypt < wanted && sched::spawn("wg-crypt", || run_crypt()).is_ok() {
+    while running.crypt < wanted && sched::spawn_large("wg-crypt", || run_crypt()).is_ok() {
         running.crypt += 1;
     }
     while running.shake < wanted && sched::spawn_large("wg-kex", || run_shake()).is_ok() {
