@@ -16,7 +16,7 @@ use crate::{
     console, fatal,
     mm::{
         paging::{self, kernel_root},
-        stack::LARGE_STACK_PAGES,
+        stack::INTERRUPT_STACK_PAGES,
         VirtAddr, PAGE_SIZE,
     },
 };
@@ -92,7 +92,7 @@ fn words(stack_pointer: usize) -> impl Iterator<Item = u64> {
         true => stack_pointer.next_multiple_of(8),
         false => (stack_pointer + 1).next_multiple_of(PAGE_SIZE),
     };
-    let end = start.saturating_add(LARGE_STACK_PAGES * PAGE_SIZE);
+    let end = start.saturating_add(INTERRUPT_STACK_PAGES * PAGE_SIZE);
     let mut mapped = None;
     (start..end)
         .step_by(8)

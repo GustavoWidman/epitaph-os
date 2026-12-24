@@ -22,7 +22,7 @@ use crate::{
     mm::{
         self,
         frame::Purpose,
-        stack::{KernelStack, LARGE_STACK_PAGES},
+        stack::{KernelStack, INTERRUPT_STACK_PAGES},
         tlb,
     },
     netdev::{backlog::Backlog, doorbell::Doorbells},
@@ -194,7 +194,7 @@ pub fn create(id: usize, hardware_id: u64) -> &'static PerCpu {
         served: irq::time::Served::new(),
         backlog: Backlog::new(),
         doorbells: Doorbells::new(),
-        interrupt_stack: KernelStack::new(LARGE_STACK_PAGES, Purpose::Kernel)
+        interrupt_stack: KernelStack::new(INTERRUPT_STACK_PAGES, Purpose::Kernel)
             .expect("no memory for an interrupt stack"),
         arch: CurrentArch::new_cpu_local(),
     }));
