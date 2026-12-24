@@ -25,14 +25,17 @@ use crate::{
 /// nine in ten stay below 12 KiB. An interrupt adds the registers it saves and
 /// no more.
 pub const TASK_STACK_PAGES: usize = 5;
-/// The size of the stacks of which there are few: the one each CPU serves
-/// interrupts on, and those of the kernel threads that go deepest, such as the
-/// one that finishes the boot.
+/// The size of the stacks of the few kernel threads that go deepest, such as
+/// the one that finishes the boot.
 pub const LARGE_STACK_PAGES: usize = 8;
+/// The size of the stack that each CPU serves interrupts on, on which frames
+/// also go from one network interface to the next: 64 KiB.
+pub const INTERRUPT_STACK_PAGES: usize = 16;
 /// Freed task stacks kept mapped for reuse.
 const CACHED_STACKS: usize = 4;
 
 const _: () = assert!(TASK_STACK_PAGES < LARGE_STACK_PAGES);
+const _: () = assert!(LARGE_STACK_PAGES < INTERRUPT_STACK_PAGES);
 
 static CACHE: IrqSpinLock<Vec<VirtAddr>> = IrqSpinLock::new(Vec::new());
 

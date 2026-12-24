@@ -21,7 +21,7 @@ use crate::{
     mm::{
         self, frame,
         paging::{self, PageFlags},
-        stack::LARGE_STACK_PAGES,
+        stack::INTERRUPT_STACK_PAGES,
         tlb,
         user::{AddressSpace, Backing, Placement, Protection, Sharing, VmaName},
         VirtAddr, PAGE_SIZE,
@@ -1629,7 +1629,7 @@ fn interrupt_stack() -> TestResult {
     let top = percpu::this().interrupt_stack.top();
     CurrentArch::cpu().restore_interrupts(enabled);
     check(time::now() >= before, "the caller's locals changed")?;
-    let room = LARGE_STACK_PAGES * PAGE_SIZE;
+    let room = INTERRUPT_STACK_PAGES * PAGE_SIZE;
     check(
         ran_at < top && ran_at > top - room / 8,
         "an interrupt was served away from the top of its stack",

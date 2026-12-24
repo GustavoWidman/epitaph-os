@@ -101,7 +101,7 @@ On `aarch64` with four CPUs and 512 MiB, an optimized kernel with a shell and no
 | Room for the boot information of the next kernel | 1024 |
 | The files of the initramfs, in a tmpfs, half of it the service manager | 3250 |
 | Slabs of the heap, a fifth of them for nodes and names of that tmpfs | 1000 |
-| Kernel stacks: 32 for each CPU's interrupts and for a kernel thread that goes deep, 20 for every other thread, the idle ones too | 590 |
+| Kernel stacks: 64 for each CPU's interrupts, 32 for a kernel thread that goes deep, 20 for every other thread, the idle ones too | 720 |
 | Page tables | 190 |
 | Larger buffers of the heap: per-CPU blocks, hash tables, device rings and counters of the network | 720 |
 | Memory of programs, the service manager and the shell | 230 |
@@ -251,7 +251,7 @@ User space enters the kernel through `syscall` on `x86_64` and `svc #0` on `aarc
 
 Before it returns to user space, the kernel disables interrupts and switches tasks while a reschedule is pending, so a slice that ends during a syscall or interrupt takes effect there. The same path takes pending signals and rewrites the frame for a handler, as described under Signals.
 
-A task's kernel stack has 20 KiB. The stack that a CPU serves interrupts on has 32 KiB, and so have those of the few kernel threads that go deepest. An interrupt saves the registers on the stack it finds and moves on to the CPU's. A value aligned to more than the 16 bytes of the stack pointer, such as one with a cache line of its own, does not belong in a stack frame but is built on the heap, where it stays. A frame that holds one aligns the stack pointer, and for such a frame of more than a page the compiler for `aarch64` moves the pointer by whole pages and then back to where the frame ends. Until it is back, an interrupt saves its registers up to a page further down than the frame reaches.
+A task's kernel stack has 20 KiB. The stack that a CPU serves interrupts on has 64 KiB, and those of the few kernel threads that go deepest have 32. An interrupt saves the registers on the stack it finds and moves on to the CPU's. A value aligned to more than the 16 bytes of the stack pointer, such as one with a cache line of its own, does not belong in a stack frame but is built on the heap, where it stays. A frame that holds one aligns the stack pointer, and for such a frame of more than a page the compiler for `aarch64` moves the pointer by whole pages and then back to where the frame ends. Until it is back, an interrupt saves its registers up to a page further down than the frame reaches.
 
 A user page fault goes to `AddressSpace::handle_fault`. When the fault does not resolve, or a user instruction raises any other exception, the kernel forces the matching signal on the thread (`SIGSEGV` with `SEGV_MAPERR` or `SEGV_ACCERR`, `SIGBUS`, `SIGILL`, `SIGFPE`, `SIGTRAP`), unblocking it and resetting it to the default action when it is blocked or ignored, as Linux does. A handler may catch it; a process the signal kills prints `Epitaph process killed pid=N signal=NAME ip=0x...` first, of which there are 10 lines in 5 seconds at most. A fault in kernel code is still a kernel exception report.
 
