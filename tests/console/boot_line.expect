@@ -1,5 +1,6 @@
-# The kernel runs from its high half and sees memory and the initramfs.
+# The kernel says its version, runs from its high half and sees memory and the
+# initramfs.
 boot default
 kernel epitaph
 timeout 45
-expect ^Epitaph kernel entered entry=0xffffffff8[0-9a-f]{7} memory_total_kib=[1-9][0-9]* memory_free_kib=[1-9][0-9]* initrd_bytes=[1-9][0-9]*$
+expect ^Epitaph kernel entered version=[0-9]+[.][0-9]+[.][0-9]+ entry=0xffffffff8[0-9a-f]{7} memory_total_kib=[1-9][0-9]* memory_free_kib=[1-9][0-9]* initrd_bytes=[1-9][0-9]*$

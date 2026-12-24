@@ -360,6 +360,10 @@ fn write(target: Target, path: PathBuf, archive: Vec<u8>) -> Result<PathBuf, Str
     Ok(path)
 }
 
+/// The release of Epitaph, as `RELEASE` in the kernel's `procfs`. `modprobe`
+/// looks for the modules in a directory of that name.
+const RELEASE: &str = concat!("6.18.0-epitaph-", env!("CARGO_PKG_VERSION"));
+
 fn overlay_dir() -> PathBuf {
     workspace_root().join("userspace").join("rootfs")
 }
@@ -383,6 +387,9 @@ fn tree(busybox_root: &Path, overlay: &Path, extra: Tree) -> Result<Tree, String
     );
     add_busybox(&mut tree, busybox_root)?;
     add_overlay(&mut tree, overlay, "")?;
+    if tree.contains_key("lib/modules/epitaph") {
+        tree.insert(format!("lib/modules/{RELEASE}"), Node::symlink("epitaph"));
+    }
     tree.extend(extra);
     check_parents(&tree)?;
     Ok(tree)

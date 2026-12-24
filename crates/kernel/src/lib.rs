@@ -150,7 +150,8 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
 
     let stats = mm::stats();
     kprintln!(
-        "Epitaph kernel entered entry={:#018x} memory_total_kib={} memory_free_kib={} initrd_bytes={}",
+        "Epitaph kernel entered version={} entry={:#018x} memory_total_kib={} memory_free_kib={} initrd_bytes={}",
+        env!("CARGO_PKG_VERSION"),
         kernel_main as *const () as usize,
         stats.total_bytes / 1024,
         stats.free_bytes / 1024,
