@@ -1433,7 +1433,7 @@ GitHub runs 40 jobs of the repository at a time. To measure something on its run
 | `A version without a release` | Ends the run if the version is released. |
 | `Checks that passed for this tree` | Looks for a run of `check` that passed for the same files, which the pull request mostly has. Otherwise it waits for the run on `main`. It takes the files of a run from GitHub's API, and only runs for branches of this repository count. |
 | `Package for x86_64`, `Package for aarch64` | Build the flake's package `epitaph`, each on a runner of its own architecture, upload it to the binary cache and pack the same files into an archive. |
-| `Installed on x86_64`, `Installed on aarch64` | Fetch the package that [the module](installed.md) gives a machine, with building forbidden, and have the machines of [`boot::nixos-installed-*`](#the-installed-machine) run it. `EPITAPH_PACKAGE` below [the installed machine](#the-installed-machine) does the same by hand. |
+| `Boots on x86_64`, `Boots on aarch64` | Fetch the package that [the module](installed.md) gives a machine, with building forbidden, and have the machines of [`boot::nixos-installed-*`](#the-installed-machine) and of one [crash test](#crash-tests) run it. `EPITAPH_PACKAGE` below [the installed machine](#the-installed-machine) does the same by hand. |
 | `Tag and release` | Publishes the archives with a tag at the merged commit. |
 | `Move stable` | Pins the package in the cache, where the three releases before it stay as well, and moves the branch `stable` forward to the commit. It leaves `stable` alone unless the repository's variable `MOVE_STABLE` is `true`. |
 

@@ -130,7 +130,7 @@ jobs:
   # The machine that the `nixos-installed` boots of check.yml take through its
   # lives with a kernel for debugging, here with what a machine downloads.
   boot:
-    name: Installed on ${{ matrix.arch }} (${{ matrix.lives }})
+    name: Boots on ${{ matrix.arch }} (${{ matrix.tests }})
     needs: package
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -139,8 +139,13 @@ jobs:
       matrix:
         arch: [x86_64, aarch64]
         # No more than two at a time: with four emulated machines on a runner,
-        # systemd gives up on the disk of /boot after its 90 s.
-        lives: [confirmed failed, leave hang]
+        # systemd gives up on the disk of /boot after its 90 s. An installed
+        # machine's initramfs mounts its root, and in the crash test the
+        # kernel does, which replays the journal.
+        tests:
+          - nixos-installed-confirmed nixos-installed-failed
+          - nixos-installed-leave nixos-installed-hang
+          - crash::epitaph-epitaph::journal-1
     defaults:
       run:
         # The profile alone sends Nix to the registry for another copy of
@@ -172,7 +177,7 @@ jobs:
             --option extra-substituters "$NIKS3_SERVER_URL" \
             --option extra-trusted-public-keys "$CACHE_KEY"
           test "$(readlink package)" = "$BUILT"
-      - name: Take an installed machine through its life
+      - name: Boot the machines
         timeout-minutes: 50
         env:
           EPITAPH_PACKAGE: package
@@ -180,15 +185,15 @@ jobs:
           EPITAPH_TIMEOUT_SCALE: ${{ matrix.arch == 'aarch64' && 6 || 2 }}
           EPITAPH_SHARED_HOST: "1"
           ARCH: ${{ matrix.arch }}
-          LIVES: ${{ matrix.lives }}
+          TESTS: ${{ matrix.tests }}
         run: |
-          read -ra lives <<< "$LIVES"
-          cargo xtask test "${lives[@]/#/nixos-installed-}" --arch "$ARCH" --kernel epitaph
+          read -ra tests <<< "$TESTS"
+          cargo xtask test "${tests[@]}" --arch "$ARCH" --kernel epitaph
       - name: Keep the boot logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: installed-logs-${{ matrix.arch }}-${{ strategy.job-index }}
+          name: boot-logs-${{ matrix.arch }}-${{ strategy.job-index }}
           path: build/test-logs/
           if-no-files-found: ignore
 
