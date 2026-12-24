@@ -754,6 +754,8 @@ impl Connection {
         self.close_at = None;
         self.cork_at = None;
         self.flight = Flight::new(self.snd_max);
+        // Nothing goes out any more, but the program may keep the socket.
+        self.send = SendQueue::default();
         let mut events = Events::CLOSED | Events::READABLE | Events::WRITABLE;
         if error.is_some() {
             events |= Events::ERROR;
@@ -3696,6 +3698,25 @@ mod tests {
         tx.output(LATER, &mut wire);
         assert_eq!(wire.len(), 1);
         assert_eq!(segment(wire.pop().unwrap()).len(), 100);
+    }
+
+    #[test]
+    fn the_end_drops_what_did_not_go_out_and_keeps_what_came_in() {
+        let (mut tx, mut rx) = connected(Config::default());
+        for sent in burst(&mut rx, 1) {
+            tx.input(LATER, &sent, &mut Vec::new());
+        }
+        let came = tx.readable();
+        assert_eq!(tx.write(&[7; 100_000], false), 100_000);
+        assert!(came > 0 && tx.memory() > 100_000);
+        let mut wire = Vec::new();
+        rx.abort(&mut wire);
+        let reset = segment(wire.pop().unwrap());
+        tx.input(LATER, &reset, &mut Vec::new());
+        assert_eq!((tx.state(), tx.send.kept()), (State::Closed, 0));
+        assert_eq!(tx.queued(), 100_000);
+        assert_eq!(tx.read(came).unwrap().len(), came);
+        assert_eq!(tx.memory(), 0);
     }
 
     #[test]
