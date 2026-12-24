@@ -39,13 +39,17 @@ jobs:
       matrix:
         include:
           - root: initramfs
-            suffix: " (1/2)"
-            filters: --shard 1/2
+            suffix: " (1/3)"
+            filters: --shard 1/3
             artifact: -1
           - root: initramfs
-            suffix: " (2/2)"
-            filters: --shard 2/2
+            suffix: " (2/3)"
+            filters: --shard 2/3
             artifact: -2
+          - root: initramfs
+            suffix: " (3/3)"
+            filters: --shard 3/3
+            artifact: -3
           - root: disk
             suffix: " (other boots)"
             filters: >-
@@ -55,11 +59,17 @@ jobs:
             artifact: -other
           # Two NixOS systems on one runner take more time than their tests have.
           - root: disk
-            suffix: " (nixos)"
+            suffix: " (nixos 1/2)"
             filters: >-
               nixos --skip boot::nixos-mixed --skip boot::nixos-mixed-bash
-              --skip boot::nixos-fallback
-            artifact: -nixos
+              --skip boot::nixos-fallback --shard 1/2
+            artifact: -nixos-1
+          - root: disk
+            suffix: " (nixos 2/2)"
+            filters: >-
+              nixos --skip boot::nixos-mixed --skip boot::nixos-mixed-bash
+              --skip boot::nixos-fallback --shard 2/2
+            artifact: -nixos-2
           - root: disk
             suffix: " (nixos-mixed)"
             filters: >-
@@ -77,9 +87,13 @@ jobs:
             filters: store disk
             artifact: -store-and-disk
           - root: disk
-            suffix: " (server)"
-            filters: server
-            artifact: -server
+            suffix: " (server 1/2)"
+            filters: server --shard 1/2
+            artifact: -server-1
+          - root: disk
+            suffix: " (server 2/2)"
+            filters: server --shard 2/2
+            artifact: -server-2
           # The swap boot needs the runner's CPUs to itself under emulation.
           - root: disk
             suffix: " (swap)"
