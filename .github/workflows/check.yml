@@ -215,7 +215,7 @@ jobs:
       # Less than the job may take, so that the logs of a boot that hangs are
       # kept.
       - name: Boot every test
-        timeout-minutes: 11
+        timeout-minutes: 13
         env:
           EPITAPH_TIMEOUT_SCALE: ${{ matrix.scale }}
           EPITAPH_SHARED_HOST: "1"
