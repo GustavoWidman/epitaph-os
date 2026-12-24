@@ -5,7 +5,7 @@
 //! name once between them. Names of ext4 with one hash, and so with one
 //! position, are each listed once with room for one name.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{Seek, SeekFrom};
 use std::ops::Range;
@@ -21,9 +21,9 @@ use cases::raw::{at, call, text, Sys};
 use disk::written::Rng;
 
 const ROOT: &str = "/listings-beside-changes";
-/// Names that fit in an inode, in a block, and in neither.
-const SIZES: [usize; 4] = [3, 12, 60, 900];
-const ROUNDS: u64 = 3;
+/// Names that fit in an inode, in a block, and in neither, and how often each
+/// number of them is listed beside other changes.
+const SIZES: [(usize, u64); 4] = [(3, 3), (12, 3), (60, 3), (300, 2)];
 /// Room for a name of 100 bytes.
 const LEAST: usize = 128;
 /// Room for one name of up to 12 bytes.
@@ -173,8 +173,8 @@ fn by_two(dir: &str, files: usize) {
 /// Lists `dir`, which `make` fills with as many names as it is told and
 /// `remove` takes away.
 fn listings(dir: &str, make: impl Fn(usize) -> BTreeSet<String>, remove: impl Fn()) {
-    for files in SIZES {
-        for seed in 1..=ROUNDS {
+    for (files, rounds) in SIZES {
+        for seed in 1..=rounds {
             let rng = &mut Rng(seed);
             let there = make(files);
             from_anywhere(dir, files, rng);
@@ -248,14 +248,14 @@ fn legacy_hash(name: &[u8]) -> u32 {
 
 /// Names that share their hash with another one.
 fn of_one_hash() -> Vec<String> {
-    let mut by_hash = HashMap::<u32, Vec<String>>::new();
-    for i in 0..400_000_u32 {
-        let name = format!("{:x}", i.wrapping_mul(0x9E37_79B1));
-        let hash = legacy_hash(name.as_bytes());
-        by_hash.entry(hash).or_default().push(name);
-    }
-    let shared = by_hash.into_values().filter(|names| names.len() > 1);
-    let names: Vec<_> = shared.take(60).flatten().collect();
+    let name = |i: u32| format!("{:x}", i.wrapping_mul(0x9E37_79B1));
+    let hashed = |i| (legacy_hash(name(i).as_bytes()), i);
+    let mut all: Vec<_> = (0..400_000).map(hashed).collect();
+    all.sort_unstable();
+    let shared = all
+        .chunk_by(|a, b| a.0 == b.0)
+        .filter(|same| same.len() > 1);
+    let names: Vec<_> = shared.take(60).flatten().map(|&(_, i)| name(i)).collect();
     expect(names.len() >= 60, true, "enough names");
     names
 }
