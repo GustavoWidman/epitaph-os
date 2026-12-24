@@ -50,6 +50,7 @@ fn main() {
     devices();
     isolated(owners);
     packets();
+    answers();
     headers();
     ends();
     queues();
@@ -379,6 +380,23 @@ fn packets() {
     let count = |at: usize| u64::from_ne_bytes(stats[at * 8..][..8].try_into().unwrap());
     expect(count(0), 1, "packets received");
     expect(count(2), answer.len() as u64, "bytes received");
+}
+
+/// What answers a packet is there to read when its write returns, in order.
+fn answers() {
+    let (_machine, tunnel) = machine_with(IFF_NO_PI);
+    for first in (0..1000u16).step_by(3) {
+        let numbers = first..first + 3;
+        for number in numbers.clone() {
+            let ping = ping((THERE, HERE), number);
+            expect(tunnel.write(&ping), Ok(ping.len()), "a ping");
+        }
+        for number in numbers {
+            let answer = must(tunnel.read(), "an answer");
+            let told = (answer[20], &answer[26..28]);
+            expect(told, (0, &number.to_be_bytes()[..]), "the answer to it");
+        }
+    }
 }
 
 /// The headers before a packet: its protocol, and the virtio one.

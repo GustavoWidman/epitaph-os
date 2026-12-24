@@ -36,6 +36,7 @@ use super::{
 };
 use crate::{
     fs::nsfs,
+    irq,
     namespace::{Namespace, Net, NetNs},
     poll::Head,
     process::{cred, signal::Restart},
@@ -766,7 +767,9 @@ impl FileOps for TunFile {
         if let (Some(number), true) = (number, tun.has(flags::MULTI_QUEUE)) {
             tun.steering.learn(&packet, number);
         }
-        ethernet::receive_frame(&port, Frame::new(header, packet));
+        // As from the interrupt of a card: what the packet sets off at its
+        // socket, an answer among it, is more than a task has room for.
+        irq::with_room(|| ethernet::receive_frame(&port, Frame::new(header, packet)));
         Ok(len)
     }
 
