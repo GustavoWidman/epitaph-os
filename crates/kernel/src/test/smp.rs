@@ -700,8 +700,18 @@ fn idle_watch() -> TestResult {
                     false => sched::sleep(Watcher::LONG),
                 }
             }
-            if seen.len() >= ROUNDS {
+            let quiet = seen.len();
+            if quiet < ROUNDS {
+                kprintln!(
+                    "idle_watch: not judged while the host takes little, as it did so in only \
+                     {quiet} of {TRIES} rounds"
+                );
+            } else {
                 let learnt: Vec<&Round> = seen.iter().filter(has_learnt).collect();
+                kprintln!(
+                    "idle_watch: judged while the host takes little, by {} of {quiet} rounds",
+                    learnt.len()
+                );
                 let watches = !learnt.is_empty();
                 check(watches, "a CPU did not watch as its own timer was to come")?;
                 stops_watching(&learnt)?;
