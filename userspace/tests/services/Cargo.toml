@@ -20,4 +20,5 @@ path = "src/served.rs"
 [dependencies]
 cases = { path = "../cases" }
 dbus = { path = "../../../crates/dbus" }
+epitaph = { path = "../../epitaph" }
 fuse = { path = "../../../crates/fuse" }

@@ -7,6 +7,7 @@ mod program;
 
 use std::collections::BTreeMap;
 
+use abi::native::{DESCRIPTOR, QUEUE};
 use abi::{i386_number, Errno, Personality, Sysno};
 use bpf::Instruction;
 
@@ -27,6 +28,20 @@ const EAFNOSUPPORT: u32 = Errno::EAFNOSUPPORT as u32;
 /// second table, which a filter on the first would not cover.
 const END: u32 = 1024;
 const X32: u32 = 0x4000_0000;
+
+/// The calls that a program makes on Linux for what a queue of Epitaph's own
+/// does for it. A queue lets it do no more than all of them do.
+const DONE_BY_QUEUES: [&str; 9] = [
+    "accept4",
+    "close",
+    "epoll_create1",
+    "epoll_ctl",
+    "epoll_pwait",
+    "mmap",
+    "recvfrom",
+    "sendto",
+    "shutdown",
+];
 
 /// A set of calls by number, which one architecture has.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -172,12 +187,17 @@ pub fn compile(
 /// Whether the filter lets the process give up the rights it needs to load
 /// the filter.
 pub fn allows_dropping(exec: &Exec, personality: Personality) -> bool {
+    let table = Table::Native(personality);
+    allows_all(exec, table, &["capget", "capset", "prctl"])
+}
+
+/// Whether `SystemCallFilter=` lets each of these calls through.
+fn allows_all(exec: &Exec, table: Table, names: &[&str]) -> bool {
     let Some(filter) = &exec.call_filter else {
         return true;
     };
-    let table = Table::Native(personality);
     let (rest, verdicts) = verdicts(filter, KILL, table);
-    ["capget", "capset", "prctl"].into_iter().all(|name| {
+    names.iter().all(|name| {
         let verdict = table.number(name).and_then(|number| verdicts.get(&number));
         verdict.copied().unwrap_or(rest) == ALLOW
     })
@@ -201,6 +221,16 @@ fn ranges(exec: &Exec, table: Table, keeps_memory: bool) -> Vec<(u32, Rule)> {
         if ranges.last().is_none_or(|(_, last)| *last != rule) {
             ranges.push((number, rule));
         }
+    }
+    if let Table::Native(_) = table {
+        // No filter can name these. A program that hears that there are no
+        // queues goes on with Linux's calls.
+        let queues = match allows_all(exec, table, &DONE_BY_QUEUES) {
+            true => ALLOW,
+            false => FAIL | ENOSYS,
+        };
+        ranges.push((QUEUE as u32, Rule::Always(queues)));
+        ranges.push((DESCRIPTOR as u32 + 1, Rule::Always(rest)));
     }
     ranges
 }

@@ -31,4 +31,16 @@ same "a user that may not" "$(as_service 'User=user
 RestrictNamespaces=yes
 SystemCallFilter=~capset
 SystemCallErrorNumber=EPERM' 'probe unshare:10000000; sed -n "s/^NoNewPrivs:.//p" /proc/self/status')" "EPERM 1"
+# A filter has no names for the calls of a queue. Linux has no queues.
+case $(uname -r) in
+    *-epitaph) queue=ok ;;
+    *) queue=ENOSYS ;;
+esac
+same "a queue" "$(as_service "" "probe queue")" "$queue"
+same "a queue for what the filter allows anyway" \
+    "$(as_service 'SystemCallFilter=@system-service
+SystemCallFilter=~@privileged' 'probe queue')" "$queue"
+same "a queue for what the filter refuses" \
+    "$(as_service 'SystemCallFilter=@system-service
+SystemCallFilter=~accept4' 'probe queue')" ENOSYS
 same "the secure bits" "$(as_service 'SecureBits=noroot noroot-locked' 'probe securebits')" 0x3
