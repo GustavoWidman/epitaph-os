@@ -171,6 +171,7 @@ jobs:
             kernel: epitaph
             scale: 4
             filters: >-
+              --skip boot::store --skip boot::swap
               --skip crash --skip boot::nixos --skip boot::nixos-mixed
               --skip boot::nixos-mixed-bash --skip boot::nixos-fallback
               --skip boot::nixos-beside
@@ -204,8 +205,8 @@ jobs:
             root: disk
             kernel: epitaph
             scale: 4
-            suffix: " (server)"
-            filters: server-epitaph
+            suffix: " (server, store, swap)"
+            filters: server-epitaph store swap --skip boot::nixos
             key: "-server"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
