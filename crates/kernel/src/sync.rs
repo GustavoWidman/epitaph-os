@@ -1,4 +1,4 @@
-use alloc::{boxed::Box, sync::Arc};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     cell::UnsafeCell,
     hint::spin_loop,
@@ -694,7 +694,7 @@ impl<T: Clone> Publisher<'_, T> {
 
     /// Publishes `value`: every CPU reads it once this returns. A CPU that
     /// comes up later shares the writer's copy until the next one.
-    pub fn publish(&mut self, value: T) {
+    pub fn publish(&mut self, value: impl Into<Arc<T>>) {
         self.put(&mut Copies::new(value));
     }
 
@@ -714,18 +714,19 @@ impl<T: Clone> Publisher<'_, T> {
 /// nobody waiting for that, and can wait for memory.
 pub struct Copies<T> {
     writer: Option<Arc<T>>,
-    slots: [Option<Arc<T>>; MAX_CPUS],
+    /// One for each of [`MAX_CPUS`], on the heap: they are too many for a stack.
+    slots: Vec<Option<Arc<T>>>,
 }
 
 impl<T: Clone> Copies<T> {
-    pub fn new(value: T) -> Self {
-        let value = Arc::new(value);
+    pub fn new(value: impl Into<Arc<T>>) -> Self {
+        let value = value.into();
         let copy = |cpu| match percpu::get(cpu) {
             Some(_) => Arc::new(T::clone(&value)),
             None => value.clone(),
         };
         Copies {
-            slots: core::array::from_fn(|cpu| Some(copy(cpu))),
+            slots: (0..MAX_CPUS).map(|cpu| Some(copy(cpu))).collect(),
             writer: Some(value),
         }
     }

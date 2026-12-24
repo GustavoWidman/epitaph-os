@@ -147,6 +147,7 @@ pub(super) fn wipe_keys(message: &mut [u8]) {
     }
 }
 
+#[inline(never)]
 pub(super) fn request(
     net: &crate::namespace::Net,
     asker: &Asker,

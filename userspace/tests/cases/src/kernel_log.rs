@@ -3,9 +3,26 @@
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
+use std::thread;
+use std::time::Duration;
 
+use crate::identity::isolated;
 use crate::supervise::until;
 use crate::{fail, sys};
+
+/// Runs `body` in a process of its own, and fails if that left less than a page
+/// of its stack in the kernel.
+pub fn spares_its_stack(body: impl FnOnce()) {
+    let mut log = KernelLog::from_now();
+    isolated(body);
+    // A process gives its stack back a moment after it was waited for.
+    thread::sleep(Duration::from_millis(50));
+    if let Some(left) = log.short_stacks().first() {
+        fail(format!(
+            "a process left {left} bytes of its stack in the kernel"
+        ));
+    }
+}
 
 /// The kernel's log from when it was opened on.
 pub struct KernelLog(File);

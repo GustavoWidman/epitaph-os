@@ -7,6 +7,7 @@ use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
 use cases::identity::expect;
+use cases::kernel_log::spares_its_stack;
 use cases::net::AF_INET;
 use cases::netlink::*;
 use cases::networks::*;
@@ -18,8 +19,10 @@ const PATIENCE: Duration = Duration::from_secs(5);
 const FIRST: Ipv4Addr = Ipv4Addr::new(10, 64, 0, 1);
 
 fn main() {
-    apart();
-    of_one_subnet();
+    spares_its_stack(|| {
+        apart();
+        of_one_subnet();
+    });
 }
 
 /// The IPv4 routes in every table that leave by interface `index`.

@@ -171,6 +171,7 @@ pub(super) fn closed(socket: &NetlinkSocket, port: u32) {
 }
 
 /// Answers one message that is in no batch.
+#[inline(never)]
 pub(super) fn request(socket: &NetlinkSocket, port: u32, message: &Message) -> Result<Answer> {
     /// `NFNL_SUBSYS_CTNETLINK_EXP`
     const EXPECTATIONS: u8 = conntrack::netlink::EXPECTATIONS;

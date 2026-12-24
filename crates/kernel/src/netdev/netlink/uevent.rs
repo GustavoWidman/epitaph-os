@@ -127,6 +127,7 @@ pub(in crate::netdev) fn link_changed(config: &Config, change: &Change) {
 /// Sends the event that a program wrote to the listeners in its network with
 /// its number after it. It comes from the kernel's port, but with the
 /// credentials of the program.
+#[inline(never)]
 pub(super) fn request(net: &Net, asker: &Asker, request: &Message) -> Result<Answer> {
     if !asker.rights.have(Capability::SysAdmin, net) {
         return refuse(Errno::EPERM, "missing CAP_SYS_ADMIN capability");

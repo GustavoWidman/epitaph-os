@@ -21,8 +21,9 @@ use crate::{
 };
 
 /// The size of every task's kernel stack, in pages: 20 KiB. The deepest that
-/// the tests bring one is 17 KiB, where a bridge gets a port; nearly all stay
-/// below 10 KiB. An interrupt adds the registers it saves and no more.
+/// the tests bring one is 16 KiB, in a released kernel, where a socket sends;
+/// nine in ten stay below 12 KiB. An interrupt adds the registers it saves and
+/// no more.
 pub const TASK_STACK_PAGES: usize = 5;
 /// The size of the stacks of which there are few: the one each CPU serves
 /// interrupts on, and that of the thread that finishes the boot.
