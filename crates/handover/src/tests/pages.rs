@@ -133,4 +133,15 @@ fn damaged_lists_end() {
     let mut page = [0; PAGE_SIZE];
     write_list(&[], PAGE, &mut page);
     assert!(read(&Lists::from([(PAGE, page)]), len).is_err());
+
+    // Nothing is at address 0, even if there is RAM.
+    let mut page = [0; PAGE_SIZE];
+    write_list(&good, 0, &mut page);
+    let place = Place {
+        sum: Sum { len, checksum: 0 },
+        list: 0,
+    };
+    let mut pieces = Pieces::of(&place, |_| Some(&page));
+    let error = pieces.next().unwrap().unwrap_err().to_string();
+    assert_eq!(error, "list of pieces: no such list");
 }

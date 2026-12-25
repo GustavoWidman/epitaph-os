@@ -335,8 +335,12 @@ pub(super) fn init(
         ROOM = layout.room.clone();
     }
 
+    // An address of 0 stands for no page, as in the lists for the next kernel,
+    // so nobody gets the page there. A program that the last kernel left may
+    // have it all the same.
+    let none = 0..1;
     let kept = layout.notes.start..layout.room.end;
-    let mut holes = [kept, layout.low.clone().unwrap_or(0..0)];
+    let mut holes = [none, kept, layout.low.clone().unwrap_or(0..0)];
     holes.sort_unstable_by_key(|hole| hole.start);
 
     let mut frames = FRAMES.lock();
