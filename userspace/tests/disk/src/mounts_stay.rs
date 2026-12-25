@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::ffi::{c_int, CString, OsString};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
@@ -18,7 +19,7 @@ use std::time::{Duration, Instant};
 use cases::identity::{expect, must};
 use cases::memory::{Region, MAP_PRIVATE};
 use cases::pty::{self, TIOCSCTTY};
-use cases::raw::{at, call, text, Sys, CWD, EBUSY, EIO, ENOENT};
+use cases::raw::{at, call, text, Sys, CWD, EBUSY, EIO, ENOENT, ESRCH};
 use cases::{fail, sys};
 use disk::next::{self, say, Next};
 use disk::stay::{
@@ -266,9 +267,38 @@ fn children() -> Vec<Child> {
     all.push(removed);
     let place = format!("/proc/{gone}/task");
     all.push(child("in the directory of another", || enter(&place)));
+    all.push(where_one_was());
     all.push(with_files());
     all.push(on_its_terminal());
     all
+}
+
+/// Is in the directory of a process that has ended.
+fn where_one_was() -> Child {
+    Child::new("in the directory of one that has ended", || {
+        let pid = sys::spawn(|| loop {
+            std::thread::park();
+        });
+        let place = format!("/proc/{pid}");
+        enter(&place);
+        let directory = must(File::open(&place), &place);
+        must(call(Sys::kill, [pid as u64, 9]), "kill");
+        sys::wait(pid);
+        let view = move || {
+            let working = std::env::current_dir();
+            let names = fs::read_dir(".").and_then(|mut all| all.next().transpose());
+            let lost = [working.map(|_| ()), names.map(|_| ())];
+            let lost = lost.map(|it| it.map_err(|why| why.raw_os_error()));
+            // It names a process as a pidfd does.
+            let args = [directory.as_raw_fd() as u64, 0, 0, 0];
+            let signal = call(Sys::pidfd_send_signal, args);
+            expect(signal, Err(ESRCH), "a signal for one that has ended");
+            (lost, file(".", 0))
+        };
+        let first = view();
+        expect(first.0[1].is_err(), true, "it is gone");
+        move || expect(view(), first, "a directory that is gone")
+    })
 }
 
 /// Maps files, and looks at one more page of each under each kernel.
@@ -279,12 +309,7 @@ fn with_files() -> Child {
         must(fs::write(path, bytes), path);
         must(call(Sys::sync, [0; 0]), "sync");
         let file = must(File::open(path), path);
-        let pages = Region::map(
-            PAGES,
-            3,
-            MAP_PRIVATE,
-            std::os::fd::AsRawFd::as_raw_fd(&file),
-        );
+        let pages = Region::map(PAGES, 3, MAP_PRIVATE, file.as_raw_fd());
         must(pages.map_err(|why| why.to_string()), "mmap")
     };
     Child::new("that maps files", || {
