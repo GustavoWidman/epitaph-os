@@ -40,10 +40,10 @@ use crate::{
 const PAGE: u64 = PAGE_SIZE as u64;
 const WORD: usize = size_of::<u64>();
 
-/// How many times the length of the record the next kernel needs to read it. It
-/// has the bytes and what they say at once, the pages take a seventh more than
-/// their bytes, and a large block may be twice as long as what is in it.
-const READING: u64 = 5;
+/// How many times the length of the record the next kernel needs for what it
+/// reads there. The pages take a seventh more than their bytes, and a large
+/// block may be twice as long as what is in it.
+const READING: u64 = 3;
 
 /// How many pages a kernel takes to make the programs in `record`, which has
 /// been read.
