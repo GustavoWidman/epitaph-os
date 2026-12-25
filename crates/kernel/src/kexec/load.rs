@@ -19,7 +19,7 @@ use vfs::{FileType, OpenFile, Running};
 
 use super::{
     memory::{Memory, Supply, TableBuilder, TableFrames, STEP},
-    programs::{Holding, Programs},
+    programs::{Holding, Programs, Room},
 };
 use crate::{
     arch::{
@@ -28,7 +28,7 @@ use crate::{
     },
     fatal, log,
     mm::{self, frame, PhysAddr},
-    process, random,
+    percpu, process, random,
     sched::reschedule_if_needed,
     vdso,
 };
@@ -193,13 +193,18 @@ pub fn read_initramfs(fd: i32, supply: &mut Supply) -> Result<Initramfs, Errno> 
     Ok(Initramfs(memory, source.size))
 }
 
+/// What a kernel takes for itself and its devices before it goes on with
+/// programs, in bytes: with 4 CPUs and a dozen devices it was 14 MiB.
+const OWN_MEMORY: u64 = 32 << 20;
+/// The same for each CPU.
+const FOR_CPU: u64 = 1 << 20;
+
 /// A kernel in memory, ready to run.
 pub struct Next {
     entry: Entry,
     /// The page that leads to the programs that go on under it, if any do.
     handover: Option<Memory>,
-    /// How many pages of memory it finds that it is not in itself.
-    usable: u64,
+    room: Room,
     /// What it consists of.
     _image: Memory,
     _initramfs: Option<Memory>,
@@ -285,7 +290,14 @@ impl Next {
         })?;
         check_layout(&map, keeps_programs)?;
         let usable = map::usable(map::in_reach(map.iter().copied()));
-        let usable = usable.map(|frames| frames.len() as u64).sum();
+        let cpus = percpu::all().count() as u64;
+        let room = Room {
+            frames: usable
+                .map(|frames| frames.start as u64..frames.end as u64)
+                .collect(),
+            // It has the files of its initramfs once more.
+            own: (OWN_MEMORY + cpus * FOR_CPU + initrd_len).div_ceil(PAGE),
+        };
 
         // SAFETY: none of these types has padding.
         let boot_info = unsafe {
@@ -327,7 +339,7 @@ impl Next {
         Ok(Self {
             entry,
             handover,
-            usable,
+            room,
             _image: image,
             _initramfs: initramfs,
             data,
@@ -344,7 +356,7 @@ impl Next {
         let Some(page) = &mut self.handover else {
             return Ok(None);
         };
-        Programs::leave(find()?, page, self.usable).map(Some)
+        Programs::leave(find()?, page, &self.room).map(Some)
     }
 
     /// Starts it.

@@ -14,7 +14,7 @@ use handover::{
 };
 use vfs::{Dev, FdTable};
 
-use super::{leaves_alone, page, pages_in, Program};
+use super::{leaves_alone, page, pages_in, room, Program};
 use crate::{
     arch::{CurrentArch, Debug, Registers, TrapFrame, User, UserFrame},
     kexec::{
@@ -160,7 +160,7 @@ pub fn has_all_of_a_process() -> TestResult {
         let first = holding().map_err(|_| "the process cannot be kept")?;
         has_what_changed(first.record(), before)?;
         // That checks whether the parts of the record fit together, too.
-        let programs = Programs::leave(first, &mut page()?, u64::MAX);
+        let programs = Programs::leave(first, &mut page()?, &room(u64::MAX));
         drop(programs.map_err(|_| "leaving the process failed")?);
         leaves_alone(&program, holding)
     });
@@ -554,7 +554,7 @@ fn leaves_family(
     let again = leave::programs(all, &names.uts).map_err(|_| "they cannot be kept again")?;
     is_same(&again, record)?;
     // That checks whether the parts of the record fit together, too.
-    let programs = Programs::leave(again, &mut page()?, u64::MAX);
+    let programs = Programs::leave(again, &mut page()?, &room(u64::MAX));
     programs.map(drop).map_err(|_| "leaving them failed")
 }
 

@@ -187,7 +187,15 @@ pub fn start() -> Errno {
             freeze.give_up(&"a program ended meanwhile");
             Err(Errno::EBUSY)
         }
-        _ => Ok(programs),
+        Some(freeze) => {
+            let micros = freeze.lasts().as_micros();
+            log!(
+                Info,
+                "Epitaph has the record of its programs after {micros} us"
+            );
+            Ok(programs)
+        }
+        None => Ok(programs),
     });
     let _programs = match left {
         #[cfg(feature = "handover")]
@@ -246,7 +254,13 @@ fn find_programs(still: &mut Still) -> Result<Holding, Errno> {
     let freeze = Freeze::begin(current.task())?;
     let freeze = still.programs.insert(freeze);
     // Something may have come since.
+    let rested = freeze.lasts().as_micros();
     look_around().inspect_err(|_| freeze.give_up(&"something came in the way"))?;
+    let looked = freeze.lasts().as_micros();
+    log!(
+        Info,
+        "Epitaph has its programs at rest after {rested} us, and nothing in the way after {looked} us"
+    );
     still.files = Some(rest::begin()?);
     let everybody = Everybody::at_rest(freeze, current.task())?;
     process::leave::programs(everybody, &UtsNs::current())

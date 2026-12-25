@@ -22,6 +22,7 @@ extern crate alloc;
 
 pub mod bitmap;
 mod check;
+mod need;
 pub mod note;
 mod order;
 pub mod page;
@@ -35,6 +36,7 @@ mod wire;
 use core::fmt;
 
 pub use check::{copied_frames, Surroundings};
+pub use need::Costs;
 pub use order::sort_by_key;
 pub use record::Record;
 pub use wire::Bytes;
