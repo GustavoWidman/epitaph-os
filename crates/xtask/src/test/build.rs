@@ -843,6 +843,7 @@ const DISK_PROGRAMS: &[&str] = &[
     "opened_stay",
     "volume_stays",
     "groups_stay",
+    "interfaces",
 ];
 
 /// What the replay boots run, on the disk of the xfstests boot, which has
