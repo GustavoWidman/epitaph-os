@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::{
-    parts::{Contents, Owner, Run, RunMarks},
+    parts::{Contents, MemoryNode, Owner, Run, RunMarks},
     Record,
 };
 
@@ -30,6 +30,14 @@ pub struct Costs {
     pub shared_page: u64,
     /// A table of pages.
     pub table: u64,
+    /// A page of a file in memory.
+    pub page_of_file: u64,
+    /// A file, directory or whatever else a filesystem in memory has.
+    pub inode: u64,
+    /// A name in one of its directories, but for the bytes of it.
+    pub name: u64,
+    /// An extended attribute, but for the bytes of it.
+    pub attribute: u64,
 }
 
 /// By how many bits of the number of a page the tables of each level differ,
@@ -37,6 +45,34 @@ pub struct Costs {
 const LEVELS: [u32; 3] = [9, 18, 27];
 
 impl Record {
+    /// The bytes that a kernel takes to make the filesystems in memory, besides
+    /// the pages that their files have.
+    pub fn bytes_for_files(&self, costs: &Costs) -> u64 {
+        let inodes: usize = self.memory_inodes.iter().map(|all| all.inodes.len()).sum();
+        let names = self.memory_names.iter().flat_map(|all| &all.names);
+        let names = names.map(|name| costs.name + name.name.0.len() as u64);
+        let attributes = self.memory_attributes.iter();
+        let attributes = attributes.flat_map(|all| &all.attributes).map(|one| {
+            let bytes = one.name.0.len() + one.value.0.len();
+            costs.attribute + bytes as u64
+        });
+        inodes as u64 * costs.inode
+            + names.sum::<u64>()
+            + attributes.sum::<u64>()
+            + self.pages_of_files() * costs.page_of_file
+    }
+
+    /// Of files in memory.
+    fn pages_of_files(&self) -> u64 {
+        let inodes = self.memory_inodes.iter().flat_map(|all| &all.inodes);
+        let objects = inodes.filter_map(|inode| match &inode.node {
+            MemoryNode::File(file) => Some(Owner::Object(file.object)),
+            _ => None,
+        });
+        let runs = objects.flat_map(|owner| self.runs_of(owner)).flatten();
+        runs.map(|run| u64::from(run.count)).sum()
+    }
+
     /// The bytes that a kernel takes to make the programs, besides the pages
     /// that they have.
     pub fn bytes_to_go_on(&self, costs: &Costs) -> u64 {
@@ -73,6 +109,7 @@ impl Record {
             let runs = self.runs.iter().filter(move |runs| runs.owner == own);
             tables(runs.flat_map(|runs| &runs.runs))
         });
+        let shared = shared.saturating_sub(self.pages_of_files());
         costs.once
             + self.threads.len() as u64 * costs.thread
             + self.processes.len() as u64 * costs.process
@@ -158,6 +195,10 @@ mod tests {
             run: 0,
             shared_page: 0,
             table: 0,
+            page_of_file: 0,
+            inode: 0,
+            name: 0,
+            attribute: 0,
         };
         change(&mut costs);
         costs
@@ -187,6 +228,30 @@ mod tests {
         let mut pending = pending.chain(record.threads.iter().map(|one| one.pending.len()));
         assert_eq!(count(|costs| costs.signal = 1), lens(&mut pending));
         assert!(count(|costs| costs.table = 1) > record.spaces.len() as u64);
+    }
+
+    #[test]
+    fn files_in_memory_count() {
+        let record = crate::tests::sample::x86();
+        let count = |change: fn(&mut Costs)| record.bytes_for_files(&costs(change));
+        let names = &record.memory_names;
+        let names: Vec<_> = names.iter().flat_map(|all| &all.names).collect();
+        let bytes_of_names: usize = names.iter().map(|name| name.name.0.len()).sum();
+        let attributes = &record.memory_attributes[0].attributes;
+        let of_attributes = attributes
+            .iter()
+            .map(|one| one.name.0.len() + one.value.0.len());
+        let bytes = (bytes_of_names + of_attributes.sum::<usize>()) as u64;
+        assert_eq!(count(|_| ()), bytes);
+        let inodes = record.memory_inodes[0].inodes.len() as u64;
+        assert_eq!(count(|costs| costs.inode = 1), bytes + inodes);
+        assert_eq!(count(|costs| costs.name = 1), bytes + names.len() as u64);
+        let of_attributes = bytes + attributes.len() as u64;
+        assert_eq!(count(|costs| costs.attribute = 1), of_attributes);
+        // Two of a file, and one of the memory that programs share.
+        assert_eq!(count(|costs| costs.page_of_file = 1), bytes + 2);
+        let programs = record.bytes_to_go_on(&costs(|costs| costs.shared_page = 1));
+        assert_eq!(programs, 1);
     }
 
     #[test]

@@ -29,8 +29,9 @@ use crate::{
         programs,
     },
     log,
-    mm::{user::arrive::Own, PhysAddr, PAGE_SIZE},
+    mm::{self, user::arrive::Own, PhysAddr, PAGE_SIZE},
     sched::reschedule_if_needed,
+    time,
 };
 
 const PAGE: u64 = PAGE_SIZE as u64;
@@ -148,6 +149,7 @@ pub fn arrive(record: &mut Record, own: Own<'_>) -> Result<Arrived, Error> {
         names: mem::take(&mut record.memory_names),
         attributes: mem::take(&mut record.memory_attributes),
     };
+    let (start, free) = (time::now(), mm::stats().free_bytes);
     let mut all = Vec::new();
     for filesystem in mem::take(&mut record.memory_filesystems) {
         let arrived = build(&filesystem, &tree, record, own).map_err(|why| Error {
@@ -162,7 +164,14 @@ pub fn arrive(record: &mut Record, own: Own<'_>) -> Result<Arrived, Error> {
     let objects = tree.inodes.iter().flat_map(|section| &section.inodes);
     let of_files = objects.filter_map(|inode| object_of(&inode.node)).count();
     if of_files != 0 {
-        log!(Info, "Epitaph goes on with {of_files} files in memory");
+        let took = time::now().saturating_duration_since(start);
+        let used = free.saturating_sub(mm::stats().free_bytes);
+        log!(
+            Info,
+            "Epitaph goes on with {of_files} files in memory, made in {} us and {} KiB",
+            took.as_micros(),
+            used / 1024
+        );
     }
     Ok(Arrived(all))
 }
