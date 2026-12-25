@@ -13,6 +13,7 @@ use std::thread::sleep;
 use std::time::Duration;
 
 use cases::{
+    cputime::clock_of,
     fail,
     ip_bpf::{instruction, load_for},
     namespaces::{
@@ -22,7 +23,8 @@ use cases::{
     networks::Machine,
     nftables::{Batch, NETLINK_NETFILTER},
     raw::{call, Sys},
-    sys,
+    supervise::put_down,
+    sys, timers,
     turns::is_epitaph,
 };
 
@@ -359,6 +361,31 @@ fn look_at_network() {
     }
 }
 
+/// A timer on the CPU time of a process that is gone never runs out, and no
+/// record has a place for that process.
+fn look_at_timers() {
+    const GONE: &str = "it has a timer on the CPU time of something that is gone";
+    let own = std::process::id();
+    let is_told = || lines(own).iter().any(|line| line == GONE);
+    let child = sys::spawn(|| {
+        sleep(Duration::from_secs(3600));
+        0
+    });
+    let made = timers::create_with(clock_of(child), timers::SIGEV_NONE, 0, 0, 0);
+    let timer = made.unwrap_or_else(|errno| fail(format!("timer_create: {errno}")));
+    if is_told() {
+        fail(format!("{GONE}, while it is there"));
+    }
+    put_down(child);
+    if !is_told() {
+        fail(format!("{GONE}: that should be in {:?}", lines(own)));
+    }
+    timers::delete(timer);
+    if is_told() {
+        fail(format!("{GONE}, after it was deleted"));
+    }
+}
+
 /// Has a second thread that may only read, write and end, until it is killed.
 fn wait() {
     std::thread::spawn(|| {
@@ -417,6 +444,7 @@ fn main() {
         }
 
         look_at_threads();
+        look_at_timers();
         look_at_machine();
         look_at_network();
         look_at_disks();

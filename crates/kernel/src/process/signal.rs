@@ -28,7 +28,7 @@ use super::{
     coredump, current, exit, group,
     limits::{Counted, SIGNALS},
     rest::{self, GoesOn},
-    timers::Shot,
+    timers::{next_shot, record::Sent, Shot},
     trace, translation, with_thread, Current, Group, Life, Notice, Pid, Process, Thread,
     ThreadSignals, NSIG, SS_DISABLE,
 };
@@ -396,9 +396,10 @@ impl Pending {
         self.set
     }
 
-    /// What waits, but for the signals of timers: those of a timer that is
-    /// gone wait for nobody. One without a message has that of [`info`].
-    fn messages(&self) -> impl Iterator<Item = Message> + Clone + '_ {
+    /// What waits, but for the signals that no timer in `sent` waits for: those
+    /// of a timer that is gone are for nobody. One without a message has that of
+    /// [`info`].
+    fn messages<'a>(&'a self, sent: &'a Sent) -> impl Iterator<Item = Message> + Clone + 'a {
         // Without `..`, as whoever adds a field has to see to it here.
         let Pending {
             set,
@@ -413,7 +414,9 @@ impl Pending {
         let bare = set & !has_message;
         let bare = (1..=NSIG as u32).filter(move |&number| bare & bit(Signal(number)) != 0);
         let bare = bare.map(|number| info(Signal(number), SI_USER).into());
-        queued.filter(|one| one.shot.is_none()).chain(bare)
+        queued
+            .filter(|one| one.shot.is_none_or(|shot| sent.takes(shot)))
+            .chain(bare)
     }
 
     /// Detaches the queue so its charges can be dropped outside the lock.
@@ -545,12 +548,13 @@ impl Pending {
 pub(super) fn recorded<T: Show>(
     lock: &SignedLock<T>,
     of: impl Fn(&T) -> &Pending,
+    sent: &Sent,
 ) -> Result<Vec<handover::parts::Signal>, Errno> {
     loop {
-        let count = of(&lock.lock()).messages().count();
+        let count = of(&lock.lock()).messages(sent).count();
         let mut signals = list_of(count)?;
         let state = lock.lock();
-        let messages = of(&state).messages();
+        let messages = of(&state).messages(sent);
         if messages.clone().count() <= signals.capacity() {
             signals.extend(messages.map(|message| message.recorded()));
             return Ok(signals);
@@ -565,7 +569,8 @@ pub(super) fn arrived(signals: &[handover::parts::Signal], uid: u32) -> Option<P
     let mut pending = Pending::default();
     for signal in signals {
         let message = Message::arrived(signal)?;
-        let place = match message.signal().0 < FIRST_REALTIME {
+        let is_free = message.signal().0 < FIRST_REALTIME || message.shot.is_some();
+        let place = match is_free {
             true => Place::Free,
             false => Place::Counted {
                 _held: SIGNALS.count(uid, u64::MAX)?,
@@ -574,6 +579,16 @@ pub(super) fn arrived(signals: &[handover::parts::Signal], uid: u32) -> Option<P
         pending.add(Queued { message, place }).ok()?;
     }
     Some(pending)
+}
+
+/// Tells the timers of `process` which of the signals that wait in `pending` is
+/// theirs.
+pub(super) fn tell_timers(process: &Process, pending: &Pending) {
+    for Queued { message, .. } in &pending.queue {
+        if let Some(shot) = message.shot {
+            process.wait_for_shot(message.info._sifields[0] as i32, shot);
+        }
+    }
 }
 
 /// The calling thread makes a process. A signal to all processes of its group
@@ -718,25 +733,29 @@ impl Message {
         let Message {
             info,
             claimed,
-            // It has none, as `Pending::messages` sees to.
-            shot: _,
+            shot,
             // For processes that are being made, of which there is none.
             wide: _,
         } = self;
         handover::parts::Signal {
             info: info.as_bytes().try_into().expect("the size of siginfo_t"),
             is_claimed: *claimed,
+            is_of_timer: shot.is_some(),
         }
     }
 
     /// The opposite of [`Message::recorded`]. None if there is no such signal.
     fn arrived(left: &handover::parts::Signal) -> Option<Message> {
         // Without `..`, as whoever adds a field has to see to it here.
-        let handover::parts::Signal { info, is_claimed } = left;
+        let handover::parts::Signal {
+            info,
+            is_claimed,
+            is_of_timer,
+        } = left;
         let message = Message {
             info: Siginfo::read_from(info)?,
             claimed: *is_claimed,
-            shot: None,
+            shot: is_of_timer.then(next_shot),
             wide: false,
         };
         let is_signal = (1..=NSIG as u32).contains(&message.signal().0);

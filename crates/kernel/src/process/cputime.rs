@@ -17,6 +17,7 @@ use core::{
 };
 
 use abi::{Errno, Rlimit, Signal};
+use handover::parts::{self, TimeKind, Worker};
 
 use super::{
     alarm::Setting,
@@ -223,6 +224,57 @@ impl CpuClock {
             (false, false) => super::find_here(pid).map(Subject::Process),
         };
         clock(of.ok_or(Errno::EINVAL)?, kind)
+    }
+
+    /// That of all that `process` runs.
+    #[cfg(feature = "ktest")]
+    pub fn of_process(process: Arc<Process>) -> Self {
+        Self {
+            of: Subject::Process(process),
+            kind: Kind::Sched,
+        }
+    }
+
+    /// That in the record, or none if what it is of is gone.
+    pub(super) fn recorded(&self) -> Option<parts::CpuTime> {
+        let Self { of, kind } = self;
+        let of = match of {
+            Subject::Process(process) => {
+                (!process.reaped()).then(|| Worker::Process(process.pid()))?
+            }
+            Subject::Thread(task) => {
+                let thread = task.user()?;
+                let there = thread.process().thread(thread.tid())?;
+                Arc::ptr_eq(&there, task).then(|| Worker::Thread(thread.tid()))?
+            }
+        };
+        let kind = match kind {
+            Kind::Prof => TimeKind::Ticks,
+            Kind::Virtual => TimeKind::UserTicks,
+            Kind::Sched => TimeKind::All,
+        };
+        Some(parts::CpuTime { of, kind })
+    }
+
+    /// The opposite of [`CpuClock::recorded`], among the processes and threads
+    /// that these find.
+    pub(super) fn arrived(
+        left: &parts::CpuTime,
+        process: impl FnOnce(Pid) -> Option<Arc<Process>>,
+        thread: impl FnOnce(Pid) -> Option<Arc<Task>>,
+    ) -> Option<Self> {
+        let parts::CpuTime { of, kind } = left;
+        Some(Self {
+            of: match *of {
+                Worker::Process(pid) => Subject::Process(process(pid)?),
+                Worker::Thread(tid) => Subject::Thread(thread(tid)?),
+            },
+            kind: match kind {
+                TimeKind::Ticks => Kind::Prof,
+                TimeKind::UserTicks => Kind::Virtual,
+                TimeKind::All => Kind::Sched,
+            },
+        })
     }
 
     pub fn now(&self) -> Duration {

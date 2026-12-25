@@ -8,8 +8,9 @@ use crate::{
     order::sort_by_key,
     parts::{
         Address, Clock, Contents, Countdown, Descriptors, DiskFilesystem, File, GoesOn, Handlers,
-        Host, Interest, Interests, Life, Mapping, News, Owner, Phase, Pipe, Place, Process, Run,
-        RunMarks, Runs, Setting, Space, TcpLife, TcpSocket, Thread, To,
+        Host, Interest, Interests, Life, Mapping, News, Owner, Phase, Pipe, Place, Process,
+        ProcessTimer, Run, RunMarks, Runs, Setting, Space, TcpLife, TcpSocket, Thread, TimerClock,
+        TimerTells, To, Worker,
     },
     record::place_of,
     section::Section,
@@ -78,6 +79,7 @@ impl Record {
         each(&self.processes, |process| self.check_process(process))?;
         self.check_who_has_threads()?;
         each(&self.threads, |thread| self.check_thread(thread))?;
+        self.check_timers()?;
         self.check_interests()?;
         self.check_registers()?;
         self.check_frames(around.take)
@@ -97,7 +99,8 @@ impl Record {
             && self.tcp_sockets.is_empty()
             && self.waiting.is_empty()
             && self.epolls.is_empty()
-            && self.interests.is_empty();
+            && self.interests.is_empty()
+            && self.timers.is_empty();
         if !has_none {
             return Err(Why::Value("something of a program").of("record"));
         }
@@ -420,6 +423,9 @@ impl Record {
         if process.mother != 0 {
             exists(&self.threads, |at| at.tid, process.mother, NO_THREAD)?;
         }
+        if process.next_timer < 0 {
+            return Err("no such id of a timer");
+        }
         let mut signals = [process.exit_signal, process.death_signal, 0, 0];
         if let Life::Stopped(signal) = process.life {
             signals[2] = signal;
@@ -495,6 +501,79 @@ impl Record {
         match child == thread.tid {
             true => Err("one that waits for itself"),
             false => Ok(()),
+        }
+    }
+
+    fn check_timers(&self) -> Result<(), Error> {
+        let key = |timer: &ProcessTimer| (timer.process, timer.id);
+        if !self.timers.is_sorted_by(|one, next| key(one) < key(next)) {
+            return Err(Why::Value("timers out of order").of(ProcessTimer::NAME));
+        }
+        each(&self.timers, |timer| self.check_timer(timer))?;
+        // Each stands still for one signal at the most.
+        let mut is_waited_for = list_of(self.timers.len()).map_err(|why| why.of("timer"))?;
+        is_waited_for.resize(self.timers.len(), false);
+        let of_processes = self.processes.iter().map(|at| (at.pid, &at.pending));
+        let of_threads = self.threads.iter().map(|at| (at.process, &at.pending));
+        for (process, signals) in of_processes.chain(of_threads) {
+            for signal in signals.iter().filter(|signal| signal.is_of_timer) {
+                let id = signal.timer_id();
+                let at = self.timers.binary_search_by_key(&(process, id), key).ok();
+                let fits = at.is_some_and(|at| {
+                    let timer = &self.timers[at];
+                    timer.countdown.phase == Phase::Due
+                        && !timer.is_unsent
+                        && timer.signal == signal.number()
+                        && !core::mem::replace(&mut is_waited_for[at], true)
+                });
+                if !fits {
+                    let why = "a signal that its timer did not send";
+                    return Err(Why::Value(why).of(ProcessTimer::NAME));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_timer(&self, timer: &ProcessTimer) -> Checked {
+        let owner = find(&self.processes, |at| at.pid, timer.process).ok_or(NO_PROCESS)?;
+        if matches!(owner.life, Life::Ended(_)) {
+            return Err("one of a process that ended");
+        }
+        if timer.id < 0 {
+            return Err("no such id");
+        }
+        check_countdown(&timer.countdown)?;
+        let is_walled = matches!(timer.clock, TimerClock::Wall | TimerClock::Atomic);
+        if timer.is_relative && !is_walled {
+            return Err("a clock that knows no other times");
+        }
+        if let TimerClock::Cpu(time) = &timer.clock {
+            match time.of {
+                Worker::Process(pid) => {
+                    exists(&self.processes, |at| at.pid, pid, NO_PROCESS)?;
+                }
+                Worker::Thread(tid) => exists(&self.threads, |at| at.tid, tid, NO_THREAD)?,
+            }
+        }
+        if timer.is_unsent && timer.countdown.phase != Phase::Due {
+            return Err("a signal before its time");
+        }
+        let is_signal = (1..=SIGNALS as i32).contains(&timer.signal);
+        match timer.tells {
+            TimerTells::Nobody if timer.countdown.phase == Phase::Due => {
+                Err("one that stands still for nobody")
+            }
+            TimerTells::Nobody => Ok(()),
+            _ if !is_signal => Err("no such signal"),
+            TimerTells::Process | TimerTells::Helper | TimerTells::Ended(_) => Ok(()),
+            TimerTells::Thread(tid) => {
+                let thread = find(&self.threads, |at| at.tid, tid).ok_or(NO_THREAD)?;
+                match thread.process == timer.process {
+                    true => Ok(()),
+                    false => Err("a thread of another process"),
+                }
+            }
         }
     }
 

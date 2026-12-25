@@ -62,8 +62,9 @@ sections! {
     13 Handlers "signal handlers" version 1,
     14 Places "places" version 2,
     15 Descriptors "descriptors" version 1,
-    9 Process "process" version 2,
-    10 Thread "thread" version 2,
+    9 Process "process" version 3,
+    10 Thread "thread" version 3,
+    23 ProcessTimer "timer" version 1,
     29 Interests "interests" version 1,
     11 X86Registers "x86_64 registers" version 2,
     12 Aarch64Registers "aarch64 registers" version 2,
@@ -621,6 +622,8 @@ fields! {
         pub pending: Vec<Signal>,
         /// `SIGALRM`'s, and those that count the time of the process.
         pub timers: [Timer; 3],
+        /// The id from which `timer_create` looks for a free one.
+        pub next_timer: i32,
         /// `PR_SET_PDEATHSIG`, or 0.
         pub death_signal: u32,
         /// `PR_SET_PTRACER`: a process, or 0 for none and -1 for any.
@@ -665,6 +668,38 @@ fields! {
         pub info: [u8; 128],
         /// The sender made it up.
         pub is_claimed: bool,
+        /// It is the one of the timer that it names, which stands still until
+        /// somebody takes it.
+        pub is_of_timer: bool,
+    }
+
+    /// A timer of `timer_create`.
+    pub struct ProcessTimer {
+        pub process: i32,
+        /// What the process knows it by, from 0.
+        pub id: i32,
+        /// Whose timers it counts among.
+        pub counts_for: u32,
+        /// The clock, and the number that it was named by.
+        pub clock: TimerClock,
+        pub named: i32,
+        /// Its times are on the monotonic clock, as they were relative ones, and
+        /// setting the wall clock does not change them.
+        pub is_relative: bool,
+        pub countdown: Countdown,
+        pub tells: TimerTells,
+        /// `sigev_signo`, and `sigev_value` if there was one.
+        pub signal: i32,
+        pub value: Option<u64>,
+        /// Its signal is still to be sent: nobody would have taken it, or it
+        /// was on its way.
+        pub is_unsent: bool,
+    }
+
+    /// A clock of CPU time.
+    pub struct CpuTime {
+        pub of: Worker,
+        pub kind: TimeKind,
     }
 
     /// What `getrusage` and `/proc/<pid>/io` add up.
@@ -857,6 +892,23 @@ fields! {
     }
 }
 
+impl Signal {
+    fn word(&self, at: usize) -> i32 {
+        let word = self.info[at..].first_chunk().expect("it is in there");
+        i32::from_le_bytes(*word)
+    }
+
+    /// `si_signo`
+    pub fn number(&self) -> i32 {
+        self.word(0)
+    }
+
+    /// `si_timerid`, of the signal of a timer.
+    pub fn timer_id(&self) -> i32 {
+        self.word(16)
+    }
+}
+
 impl Interests {
     /// The most interests that one section has room for.
     pub const MOST: usize = (section::MOST_BYTES - 2 * u32::LEAST) / Interest::LEAST;
@@ -932,6 +984,45 @@ choices! {
         1 => Running,
         /// It ran out, and stands still until somebody takes notice.
         2 => Due,
+    }
+
+    pub enum TimerClock {
+        1 => Wall,
+        /// `CLOCK_TAI`
+        2 => Atomic,
+        3 => Monotonic,
+        4 => Boottime,
+        5 => Cpu(CpuTime),
+    }
+
+    /// Whose CPU time a clock shows.
+    pub enum Worker {
+        1 => Process(i32),
+        2 => Thread(i32),
+    }
+
+    /// What a clock of CPU time shows.
+    pub enum TimeKind {
+        /// `CPUCLOCK_PROF`: all of it, in ticks.
+        1 => Ticks,
+        /// `CPUCLOCK_VIRT`: that in user mode, in ticks.
+        2 => UserTicks,
+        /// `CPUCLOCK_SCHED`: all of it.
+        3 => All,
+    }
+
+    /// Whom a timer sends its signal, as `sigev_notify` has it.
+    pub enum TimerTells {
+        /// `SIGEV_NONE`
+        0 => Nobody,
+        /// `SIGEV_SIGNAL`
+        1 => Process,
+        /// `SIGEV_THREAD`, which is a matter of the C library.
+        2 => Helper,
+        /// `SIGEV_THREAD_ID`
+        3 => Thread(i32),
+        /// The same, but that thread has ended.
+        4 => Ended(i32),
     }
 
     /// What `/proc/<pid>/maps` calls a mapping.

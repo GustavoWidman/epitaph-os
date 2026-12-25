@@ -86,7 +86,7 @@ pub fn recorded(
         vfork: _,
         end: _,
     } = thread;
-    let pending = signal::recorded(signals, |signals| &signals.pending)?;
+    let pending = signal::recorded(signals, |signals| &signals.pending, &numbers.sent)?;
     let Blocked {
         blocked,
         blocked_before,

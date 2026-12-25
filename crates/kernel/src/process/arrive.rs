@@ -11,22 +11,29 @@ mod files;
 mod process;
 mod thread;
 
-use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+use alloc::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::sync::atomic::{AtomicU16, Ordering};
 
 use abi::Errno;
 use cred::{Cred, UserNs};
 use handover::{
-    parts::{self, GoesOn, Life, Place},
+    parts::{self, GoesOn, Life, Place, ProcessTimer, TimerClock, TimerTells},
+    section::Section,
     sort_by_key, Error, Record, Why,
 };
 use vfs::{FdTable, FsContext, Vfs};
 
 use super::{
     clone::{self, Behind},
-    coredump, limits, rest,
+    coredump,
+    cputime::CpuClock,
+    limits, rest,
     rseq::Registration,
-    table,
+    signal, table, timers,
     usage::Usage,
     Completion, Group, Mm, Pid, Process, Resources, SignalHandlers, Thread,
 };
@@ -119,6 +126,9 @@ impl Entered {
         for (process, left) in all() {
             let [alarm, ..] = &left.timers;
             process.go_on_with_recorded_alarm(alarm);
+        }
+        for (process, _) in all() {
+            process.go_on_with_timers();
         }
         self.timers.iter().for_each(|timer| timer.go_on());
     }
@@ -238,6 +248,12 @@ pub fn all(
     let watched = files.watch(record, &processes);
     watched.map_err(of("interests"))?;
     let threads = threads(record, &processes, &mut parts).map_err(of("thread"))?;
+    let timed = timers(record, &processes, &threads);
+    if timed.is_err() {
+        // One on the CPU time of its own process would keep that.
+        processes.iter().for_each(|process| process.delete_timers());
+    }
+    timed.map_err(of(ProcessTimer::NAME))?;
     Ok(Arrived {
         processes,
         threads,
@@ -367,6 +383,49 @@ fn threads(record: &Record, processes: &[Arc<Process>], parts: &mut Parts) -> Ma
         )
     });
     Ok(made)
+}
+
+/// Gives the `processes` the timers of `timer_create`, which do not run yet.
+fn timers(record: &Record, processes: &[Arc<Process>], threads: &[Arc<Task>]) -> Made<()> {
+    if record.timers.is_empty() {
+        return Ok(());
+    }
+    let process = |pid: Pid| {
+        let at = processes.binary_search_by_key(&pid, |process| process.pid());
+        at.ok().map(|at| processes[at].clone())
+    };
+    let mut by_tid = list_of(threads.len()).map_err(|_| Why::NoMemory)?;
+    by_tid.extend(
+        threads
+            .iter()
+            .filter_map(|task| Some((task.user()?.tid(), task))),
+    );
+    sort_by_key(&mut by_tid, |(tid, _)| *tid);
+    let thread = |tid: Pid| {
+        let at = by_tid.binary_search_by_key(&tid, |(tid, _)| *tid);
+        at.ok().map(|at| by_tid[at].1.clone())
+    };
+    for left in &record.timers {
+        let owner = process(left.process).ok_or(wrong("no such process"))?;
+        let time = match &left.clock {
+            TimerClock::Cpu(time) => CpuClock::arrived(time, process, thread),
+            _ => None,
+        };
+        let told = match left.tells {
+            TimerTells::Thread(tid) => thread(tid),
+            _ => None,
+        };
+        let told = told.map_or_else(Weak::new, |task| Arc::downgrade(&task));
+        timers::record::arrive(left, &owner, time, told).ok_or(wrong("no such clock"))?;
+        sched::reschedule_if_needed();
+    }
+    for process in processes {
+        signal::tell_timers(process, &process.pending.lock());
+    }
+    for thread in threads.iter().filter_map(|task| task.user()) {
+        thread.with_signals(|signals| signal::tell_timers(thread.process(), &signals.pending));
+    }
+    Ok(())
 }
 
 /// The thread `left` of `process`, with its registers in its frame.

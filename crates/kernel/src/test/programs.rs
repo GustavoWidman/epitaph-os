@@ -87,6 +87,10 @@ pub(super) const TESTS: &[Test] = &[
         process::an_alarm_that_runs_out_stays,
     ),
     (
+        "a_timer_that_runs_out_stays",
+        process::a_timer_that_runs_out_stays,
+    ),
+    (
         "what_somebody_set_up_is_named",
         network::what_somebody_set_up_is_named,
     ),

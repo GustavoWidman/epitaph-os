@@ -14,6 +14,8 @@
 //! signal says which shot of its timer it is, and one that is no longer the
 //! timer's is dropped.
 
+pub mod record;
+
 use alloc::{
     collections::BTreeMap,
     sync::{Arc, Weak},
@@ -94,6 +96,12 @@ pub struct Notify {
     pub kind: &'static str,
     /// `sigev_signo`, which `SIGEV_NONE` ignores.
     pub number: i32,
+}
+
+impl Notify {
+    pub const SIGNAL: &str = "signal";
+    pub const NOBODY: &str = "none";
+    pub const HELPER: &str = "thread";
 }
 
 /// The timers of a process.
@@ -252,18 +260,22 @@ impl PosixTimer {
 
     /// The timer runs out, if it is still due at `due`: sends its signal.
     pub(super) fn run_out(self: &Arc<Self>, due: u64) {
-        let shot = {
-            let mut state = self.state.lock();
-            if state.timer.due() != Some(due) {
-                return;
-            }
-            state.armed = Armed::No;
-            state.timer.expire();
-            let shot = next_shot();
-            state.shot = Some(shot);
-            shot
-        };
-        self.send(shot);
+        if let Some(shot) = self.expire_at(due) {
+            self.send(shot);
+        }
+    }
+
+    /// The signal to send as the timer runs out, if it is still due at `due`.
+    fn expire_at(&self, due: u64) -> Option<Shot> {
+        let mut state = self.state.lock();
+        if state.timer.due() != Some(due) {
+            return None;
+        }
+        state.armed = Armed::No;
+        state.timer.expire();
+        let shot = next_shot();
+        state.shot = Some(shot);
+        Some(shot)
     }
 
     /// Sends the signal `shot`, and again for as long as it is ignored when it
@@ -370,6 +382,20 @@ impl PosixTimer {
         }
     }
 
+    /// Goes on from what the last kernel left, once its process can take a
+    /// signal.
+    fn go_on(self: &Arc<Self>) {
+        let due = {
+            let mut state = self.state.lock();
+            let due = state.timer.due();
+            due.filter(|_| self.arm(&mut state))
+        };
+        match due {
+            Some(due) => self.run_out(due),
+            None => self.resume(),
+        }
+    }
+
     fn delete(self: &Arc<Self>) {
         let stale = {
             let mut state = self.state.lock();
@@ -385,7 +411,7 @@ impl PosixTimer {
     }
 }
 
-fn next_shot() -> Shot {
+pub(super) fn next_shot() -> Shot {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     Shot::new(NEXT.fetch_add(1, Ordering::Relaxed)).expect("the count does not wrap")
 }
@@ -461,10 +487,6 @@ impl Process {
         Ok(id)
     }
 
-    pub fn has_timers(&self) -> bool {
-        !self.timers.0.lock().timers.is_empty()
-    }
-
     fn timer(&self, id: i32) -> Result<Arc<PosixTimer>, Errno> {
         let table = self.timers.0.lock();
         table.timers.get(&id).cloned().ok_or(Errno::EINVAL)
@@ -490,8 +512,26 @@ impl Process {
         Ok(())
     }
 
+    /// Has the timer `id` run out at once, and does `first` before it sends the
+    /// signal.
+    #[cfg(feature = "ktest")]
+    pub fn run_timer_out(&self, id: i32, first: impl FnOnce()) {
+        let Ok(timer) = self.timer(id) else {
+            return;
+        };
+        let due = {
+            let mut state = timer.state.lock();
+            timer.disarm(&mut state);
+            state.timer.due()
+        };
+        if let Some(shot) = due.and_then(|due| timer.expire_at(due)) {
+            first();
+            timer.send(shot);
+        }
+    }
+
     /// Deletes every timer, as `execve` and the end of the process do.
-    pub(super) fn delete_timers(&self) {
+    pub fn delete_timers(&self) {
         let timers = core::mem::take(&mut self.timers.0.lock().timers);
         timers.values().for_each(PosixTimer::delete);
     }

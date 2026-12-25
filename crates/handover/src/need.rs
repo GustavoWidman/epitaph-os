@@ -20,8 +20,8 @@ pub struct Costs {
     pub mapping: u64,
     /// An open file, or one that programs map.
     pub file: u64,
-    /// A pipe, an eventfd, a timerfd or an epoll, without the bytes in a pipe
-    /// and what an epoll watches.
+    /// A pipe, an eventfd, a timerfd, an epoll or a timer, without the bytes in
+    /// a pipe and what an epoll watches.
     pub object: u64,
     pub socket: u64,
     /// A page of the bytes in a pipe.
@@ -108,8 +108,11 @@ impl Record {
             let last = table.descriptors.last();
             last.map_or(0, |last| (u64::from(last.number) + 1).next_power_of_two())
         });
-        let objects =
-            self.pipes.len() + self.eventfds.len() + self.timerfds.len() + self.epolls.len();
+        let objects = self.pipes.len()
+            + self.eventfds.len()
+            + self.timerfds.len()
+            + self.epolls.len()
+            + self.timers.len();
         let interests: usize = self.interests.iter().map(|some| some.interests.len()).sum();
         let pipe_pages = self.pipes.iter().map(|pipe| pipe.waiting.div_ceil(PAGE));
         let (mut runs, mut shared) = (0, 0);
@@ -261,9 +264,9 @@ mod tests {
         // One is mapped and not open.
         let files = record.files.len() as u64 + 1;
         assert_eq!(count(|costs| costs.file = 1), files);
-        // Two pipes, of which one has bytes, an eventfd, a timerfd and two
-        // epolls.
-        assert_eq!(count(|costs| costs.object = 1), 6);
+        // Two pipes, of which one has bytes, an eventfd, a timerfd, two epolls
+        // and four timers.
+        assert_eq!(count(|costs| costs.object = 1), 10);
         assert_eq!(count(|costs| costs.pipe_page = 1), 1);
         assert_eq!(count(|costs| costs.interest = 1), 5);
         assert_eq!(

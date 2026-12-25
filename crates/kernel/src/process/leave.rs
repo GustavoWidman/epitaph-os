@@ -24,6 +24,7 @@ use self::shared::Shared;
 use super::{
     following, pid,
     rest::{Freeze, GoesOn},
+    timers::record::Sent,
     trace, Mm, Pid, Process, SignalHandlers, Thread,
 };
 use crate::{
@@ -136,11 +137,14 @@ struct Numbers {
     /// Those of the I/O of threads.
     priorities: Shared<AtomicU16>,
     undos: Shared<Undo>,
+    /// The signals of timers.
+    sent: Sent,
 }
 
 impl Numbers {
     /// Adds the files and terminals of `all` to `record`, as those of the
-    /// terminals are found through the files.
+    /// terminals are found through the files, and the timers, as those are read
+    /// before any signal.
     fn of(all: &Everybody, locate: Locate<'_>, record: &mut Record) -> Result<Self, Errno> {
         let threads = || all.threads.iter().filter_map(|leaving| leaving.task.user());
         let processes = || all.processes.iter();
@@ -148,6 +152,8 @@ impl Numbers {
         let terminals = files::add(&tables, &all.processes, locate, record)?;
         let of_threads = threads().map(Thread::own_cred);
         let of_processes = processes().map(|process| process.cred());
+        let (sent, timers) = Sent::with_timers(&all.processes)?;
+        record.timers = timers;
         Ok(Self {
             spaces: Shared::of(threads().filter_map(Thread::live_mm))?,
             credentials: Shared::of(of_threads.chain(of_processes))?,
@@ -159,6 +165,7 @@ impl Numbers {
                 threads().filter_map(|thread| thread.io_context.get().cloned()),
             )?,
             undos: Shared::of(threads().filter_map(Thread::live_undo))?,
+            sent,
         })
     }
 }
@@ -290,6 +297,7 @@ fn add(mut all: Everybody, locate: Locate<'_>, record: &mut Record) -> Result<Ve
         push(&mut record.threads, recorded)?;
         sched::reschedule_if_needed();
     }
+    numbers.sent.send_the_rest_again(&mut record.timers);
     let Everybody { processes, threads } = all;
     for leaving in threads {
         let tid = leaving.tid();

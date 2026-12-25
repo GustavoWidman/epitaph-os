@@ -69,14 +69,14 @@ fn notification(event: u64) -> Result<Notify> {
     };
     if event == 0 {
         let alarm = Signal::SIGALRM.0 as i32;
-        return Ok(process_signal(alarm, "signal", None));
+        return Ok(process_signal(alarm, Notify::SIGNAL, None));
     }
     let event: Sigevent = uaccess::read(event)?;
     let (number, value) = (event.sigev_signo, Some(event.sigev_value));
     if event.sigev_notify == SIGEV_NONE {
         return Ok(Notify {
             signal: None,
-            ..process_signal(number, "none", value)
+            ..process_signal(number, Notify::NOBODY, value)
         });
     }
     let thread = match event.sigev_notify {
@@ -95,8 +95,8 @@ fn notification(event: u64) -> Result<Notify> {
         return Err(Errno::EINVAL);
     }
     let kind = match event.sigev_notify {
-        SIGEV_THREAD => "thread",
-        _ => "signal",
+        SIGEV_THREAD => Notify::HELPER,
+        _ => Notify::SIGNAL,
     };
     Ok(Notify {
         thread,

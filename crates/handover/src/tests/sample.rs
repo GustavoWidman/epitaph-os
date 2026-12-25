@@ -172,7 +172,71 @@ fn signal(number: u8) -> Signal {
     Signal {
         info,
         is_claimed: number == 12,
+        is_of_timer: false,
     }
+}
+
+/// The one of timer `id`.
+fn signal_of_timer(number: u8, id: u8) -> Signal {
+    let mut signal = signal(number);
+    signal.info[8] = 0xfe;
+    signal.info[16] = id;
+    Signal {
+        is_of_timer: true,
+        ..signal
+    }
+}
+
+/// The signal of the first waits for the process, and that of the second for a
+/// thread.
+fn timers() -> Vec<ProcessTimer> {
+    let timer = |id, clock, named, tells| ProcessTimer {
+        process: 1,
+        id,
+        counts_for: 1000,
+        clock,
+        named,
+        is_relative: false,
+        countdown: Countdown {
+            phase: Phase::Due,
+            due: 6_900_000_300,
+            interval: 1_000_000,
+            passed: 2,
+            overrun: 1,
+        },
+        tells,
+        signal: 34,
+        value: Some(0x7000_3000),
+        is_unsent: false,
+    };
+    let by_ticks = TimerClock::Cpu(CpuTime {
+        of: Worker::Process(1),
+        kind: TimeKind::UserTicks,
+    });
+    vec![
+        ProcessTimer {
+            is_relative: true,
+            value: None,
+            ..timer(0, TimerClock::Wall, 0, TimerTells::Process)
+        },
+        timer(3, TimerClock::Boottime, 7, TimerTells::Thread(4)),
+        ProcessTimer {
+            is_unsent: true,
+            ..timer(4, by_ticks, -15, TimerTells::Helper)
+        },
+        ProcessTimer {
+            process: 2,
+            countdown: Countdown {
+                phase: Phase::Running,
+                due: 1 << 60,
+                interval: 0,
+                passed: 0,
+                overrun: 0,
+            },
+            signal: -1,
+            ..timer(0, TimerClock::Atomic, 11, TimerTells::Nobody)
+        },
+    ]
 }
 
 fn terminal() -> Terminal {
@@ -250,6 +314,7 @@ fn process() -> Process {
         hung_up: Some([8, 9]),
         limits: core::array::from_fn(|at| [at as u64 + 1, u64::MAX]),
         pending: vec![signal(12)],
+        next_timer: 5,
         timers: [
             Timer {
                 next: 90_000_000_000,
@@ -288,7 +353,10 @@ fn processes() -> Vec<Process> {
         ..process()
     };
     vec![
-        process(),
+        Process {
+            pending: vec![signal(12), signal_of_timer(34, 0)],
+            ..process()
+        },
         Process {
             space: 2,
             news: News::Stopped(19),
@@ -375,7 +443,10 @@ fn threads() -> Vec<Thread> {
     vec![
         thread(),
         other(2, 2, GoesOn::InUserMode),
-        other(4, 1, GoesOn::BehindChild(2)),
+        Thread {
+            pending: vec![signal_of_timer(34, 3)],
+            ..other(4, 1, GoesOn::BehindChild(2))
+        },
     ]
 }
 
@@ -907,6 +978,7 @@ fn machine_and_program() -> Record {
         descriptors: vec![descriptors()],
         processes: processes(),
         threads: threads(),
+        timers: timers(),
         x86_registers: Vec::new(),
         aarch64_registers: Vec::new(),
         disk_filesystems: vec![disk_filesystem()],

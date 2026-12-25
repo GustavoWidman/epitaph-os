@@ -15,7 +15,8 @@ use epitaph_boot::elf::Machine;
 use handover::{
     parts::{
         self, Call, Descriptor, Descriptors, End, File, First, Handler, Handlers, Holder, Life,
-        Like, Nameless, News, Phase, Places, Sleeping, Timer, To, Usage,
+        Like, Nameless, News, Phase, Places, Sleeping, Timer, TimerClock, TimerTells, To, Usage,
+        Worker,
     },
     Bytes, Record,
 };
@@ -41,11 +42,12 @@ use crate::{
         self,
         alarm::Setting,
         arrive::{self, Arrived},
-        cputime::CpuTimer,
+        cputime::{CpuClock, CpuTimer},
         leave::{self, Everybody, Leaving},
         pid,
         rest::GoesOn,
         signal::{self, SI_QUEUE},
+        timers::{self, Clock, Notify},
     },
     procfs,
     sched::{self, Task},
@@ -233,6 +235,127 @@ const ONCE: u32 = EpollFlags::EPOLLONESHOT.0;
 /// What an epoll says of each file.
 const DATA: u64 = 0xda7a << 40;
 
+/// The value of the signals of timers.
+const TIMED: u64 = 9;
+/// The timer whose signal waits for the process.
+const WAITS: i32 = 3;
+/// The timer whose signal the process ignores.
+const IGNORED: i32 = 4;
+
+/// Timers of each clock and of each kind of notification. All run, but for
+/// [`WAITS`] and [`IGNORED`], which ran out.
+fn add_timers(lone: &Lone) -> TestResult {
+    let process = &lone.process;
+    let heard = |signal: Signal, kind| Notify {
+        signal: Some(signal),
+        thread: None,
+        value: Some(TIMED),
+        kind,
+        number: signal.0 as i32,
+    };
+    let by_signal = || heard(CALLS, Notify::SIGNAL);
+    let to_thread = Notify {
+        thread: Some((1, Arc::downgrade(&lone.task))),
+        value: None,
+        ..by_signal()
+    };
+    let to_nobody = Notify {
+        signal: None,
+        ..heard(Signal(0), Notify::NOBODY)
+    };
+    let used = Clock::Cpu(CpuClock::of_process(process.clone()));
+    let wall_end = time::realtime() + WAIT;
+    let timers = [
+        (Clock::Monotonic, 1, by_signal(), WAIT, false),
+        (Clock::Realtime, 0, to_thread, wall_end, true),
+        (used, 2, by_signal(), WAIT, false),
+        (Clock::Monotonic, 1, by_signal(), WAIT, false),
+        (
+            Clock::Boottime,
+            7,
+            heard(Signal::SIGURG, Notify::SIGNAL),
+            WAIT,
+            false,
+        ),
+        (Clock::Atomic, 11, to_nobody, WAIT, true),
+        (
+            Clock::Realtime,
+            0,
+            heard(CALLS, Notify::HELPER),
+            WAIT,
+            false,
+        ),
+    ];
+    for (clock, named, notify, value, is_absolute) in timers {
+        let interval = INTERVAL;
+        let setting = timers::Setting { value, interval };
+        let made = process.create_timer(clock, named, notify);
+        let set = made.and_then(|id| process.set_timer(id, setting, is_absolute));
+        set.map_err(|_| "a timer cannot be set")?;
+    }
+    for id in [WAITS, IGNORED] {
+        process.run_timer_out(id, || {});
+    }
+    Ok(())
+}
+
+fn has_timers(record: &Record, before: u64) -> TestResult {
+    let [runs, walled, used, waits, ignored, silent, relative] = &record.timers[..] else {
+        return Err("not all timers");
+    };
+    let ids = record.timers.iter().map(|timer| (timer.process, timer.id));
+    check(ids.eq((0..7).map(|id| (1, id))), "other ids of timers")?;
+    let next = record.processes[0].next_timer;
+    check(next == 7, "another next id of a timer")?;
+    let (wait, interval) = (WAIT.as_nanos() as u64, INTERVAL.as_nanos() as u64);
+    let is_ahead = |due| (before + wait..time::now().as_nanos() + wait).contains(&due);
+    check(
+        [runs, relative].iter().all(|one| {
+            one.countdown.phase == Phase::Running
+                && one.countdown.interval == interval
+                && is_ahead(one.countdown.due)
+        }),
+        "a timer runs out at another time",
+    )?;
+    check(
+        !runs.is_relative && relative.is_relative && !walled.is_relative,
+        "a timer on another clock than it says",
+    )?;
+    let clocks = [runs, walled, silent].map(|one| &one.clock);
+    check(
+        clocks
+            == [
+                &TimerClock::Monotonic,
+                &TimerClock::Wall,
+                &TimerClock::Atomic,
+            ],
+        "other clocks of timers",
+    )?;
+    let TimerClock::Cpu(time) = &used.clock else {
+        return Err("a timer on no CPU time");
+    };
+    check(time.of == Worker::Process(1), "the time of something else")?;
+    let told = [runs, walled, silent, relative].map(|one| &one.tells);
+    check(
+        told == [
+            &TimerTells::Process,
+            &TimerTells::Thread(1),
+            &TimerTells::Nobody,
+            &TimerTells::Helper,
+        ],
+        "timers tell others",
+    )?;
+    let values = [runs.value, walled.value];
+    check(values == [Some(TIMED), None], "other values of timers")?;
+    let named = record.timers.iter().map(|timer| timer.named);
+    check(named.eq([1, 0, 2, 1, 7, 11, 0]), "other names of clocks")?;
+    let ran_out = [waits, ignored].map(|one| (&one.countdown.phase, one.is_unsent));
+    check(
+        ran_out == [(&Phase::Due, false), (&Phase::Due, true)],
+        "timers that ran out do not say so",
+    )
+}
+
 fn change(lone: &Lone) -> TestResult {
     let (process, thread) = (&lone.process, lone.thread());
     process.signal_handlers().set_action(CALLS, HANDLER);
@@ -242,6 +365,7 @@ fn change(lone: &Lone) -> TestResult {
         info._sifields[1] = value;
         signal::send_process(process, info).map_err(|_| "a signal is not sent")?;
     }
+    add_timers(lone)?;
     let setting = Setting {
         value: WAIT,
         interval: INTERVAL,
@@ -311,6 +435,43 @@ pub fn an_alarm_that_runs_out_stays() -> TestResult {
     check(after? == (false, 1), "an alarm did not become a signal")
 }
 
+/// The same with a timer of `timer_create`, whose signal is still to be sent
+/// if the record does not have it.
+pub fn a_timer_that_runs_out_stays() -> TestResult {
+    let program = Program::new()?;
+    let lone = first(&program, FdTable::new(0))?;
+    lone.process.signal_handlers().set_action(CALLS, HANDLER);
+    let look = || {
+        let holding = left(&lone, &UtsNs::initial(), &program.vfs);
+        let holding = holding.map_err(|_| "the process cannot be kept")?;
+        let (process, timers) = (&holding.record().processes[0], &holding.record().timers);
+        let timer = &timers[WAITS as usize];
+        let ran_out = timer.countdown.phase == Phase::Due;
+        let waiting = process.pending.iter().filter(|signal| signal.is_of_timer);
+        Ok::<_, &str>((ran_out, timer.is_unsent, waiting.count()))
+    };
+    let (mut before, mut between) = (Err("no timer"), Err("the timer is not set"));
+    let set = add_timers(&lone).and_then(|()| {
+        // It stands still for as long as its signal waits.
+        let setting = timers::Setting {
+            value: WAIT,
+            interval: Duration::ZERO,
+        };
+        let set = lone.process.set_timer(WAITS, setting, false);
+        set.map(drop).map_err(|_| "a timer cannot be set")
+    });
+    if set.is_ok() {
+        before = look();
+        lone.process.run_timer_out(WAITS, || between = look());
+    }
+    let after = set.and_then(|()| look());
+    lone.process.delete_timers();
+    lone.end();
+    check(before? == (false, false, 0), "a timer has its signal early")?;
+    check(between? == (true, true, 0), "a signal got lost on its way")?;
+    check(after? == (true, false, 1), "a signal is not there once")
+}
+
 pub fn has_all_of_a_process() -> TestResult {
     let program = Program::new()?;
     let lone = first(&program, files(&program)?)?;
@@ -327,6 +488,7 @@ pub fn has_all_of_a_process() -> TestResult {
     lone.process.set_alarm(Setting::default());
     lone.process
         .set_cpu_timer(CpuTimer::Prof, Setting::default());
+    lone.process.delete_timers();
     lone.end();
     result
 }
@@ -341,6 +503,7 @@ fn left_by_one(program: &Program) -> Result<Holding, &'static str> {
     let _ = lone.process.set_alarm(Setting::default());
     let timer = CpuTimer::Prof;
     lone.process.set_cpu_timer(timer, Setting::default());
+    lone.process.delete_timers();
     lone.end();
     holding
 }
@@ -428,6 +591,7 @@ pub fn a_process_comes_back() -> TestResult {
         entered.set_timers(&record);
         let result = leaves(&lone, &record, &next.vfs);
         lone.process.set_alarm(Setting::default());
+        lone.process.delete_timers();
         lone.end();
         check(!is_early, "an alarm runs before the programs do")?;
         check(
@@ -562,6 +726,7 @@ fn is_same(holding: &Holding, record: &Record) -> TestResult {
     let same = [
         (again.processes == record.processes, "another process"),
         (again.threads == record.threads, "another thread"),
+        (again.timers == record.timers, "other timers"),
         (again.credentials == record.credentials, "other credentials"),
         (again.handlers == record.handlers, "other handlers"),
         (again.places == record.places, "other places"),
@@ -613,6 +778,9 @@ fn add_family(record: &mut Record) -> TestResult {
     };
     let (process, thread) = (process.clone(), thread.clone());
     let [first, child, ended, stopped] = FAMILY;
+    let mut pending = process.pending.clone();
+    // Its timers are its own.
+    pending.retain(|signal| !signal.is_of_timer);
     let relative = |pid, parent, place, life| parts::Process {
         pid,
         parent,
@@ -622,6 +790,7 @@ fn add_family(record: &mut Record) -> TestResult {
         exit_signal: 17,
         parent_programs: process.programs_run,
         timers: Default::default(),
+        pending: pending.clone(),
         tracer: 0,
         ..process.clone()
     };
@@ -792,6 +961,7 @@ fn leaves_family(
 fn end_all(tasks: Vec<Arc<Task>>, processes: Vec<Arc<process::Process>>) {
     for process in &processes {
         process.set_alarm(Setting::default());
+        process.delete_timers();
     }
     for task in tasks {
         let thread = task.user().expect("a user task");
@@ -822,7 +992,7 @@ type Damage = (&'static str, fn(&mut Record));
 
 /// Each of these is refused, and nothing of it stays.
 pub fn takes_no_process_that_it_cannot_run() -> TestResult {
-    let wrong: [Damage; 16] = [
+    let wrong: [Damage; 17] = [
         ("a thread of a process that ended", |record| {
             record.processes[0].life = Life::Ended(0)
         }),
@@ -854,6 +1024,11 @@ pub fn takes_no_process_that_it_cannot_run() -> TestResult {
         }),
         ("a period without a number", |record| {
             record.timerfds[0].interval[1] = 1_000_000_000
+        }),
+        ("a timer on the time of nobody", |record| {
+            if let TimerClock::Cpu(time) = &mut record.timers[2].clock {
+                time.of = Worker::Thread(7);
+            }
         }),
         ("a descriptor that no file has", |record| {
             record.interests[0].interests.pop();
@@ -904,7 +1079,10 @@ fn has_what_changed(record: &Record, before: u64) -> TestResult {
     check(record.handlers[0].handlers == [handler], "other handlers")?;
     let value = |info: &[u8; 128]| info[24];
     let values = process.pending.iter().map(|signal| value(&signal.info));
-    check(values.eq([7, 8]), "other signals wait")?;
+    check(values.eq([7, 8, TIMED as u8]), "other signals wait")?;
+    let of_timers = process.pending.iter().map(|signal| signal.is_of_timer);
+    check(of_timers.eq([false, false, true]), "a signal of no timer")?;
+    has_timers(record, before)?;
 
     let [alarm, virtual_timer, prof_timer] = process.timers;
     let (wait, interval) = (WAIT.as_nanos() as u64, INTERVAL.as_nanos() as u64);
