@@ -99,6 +99,10 @@ pub(super) const TESTS: &[Test] = &[
         "rests_with_data_that_was_lost",
         rest::with_data_that_was_lost,
     ),
+    (
+        "rests_with_a_direct_write_that_nobody_waits_for",
+        rest::with_a_direct_write_that_nobody_waits_for,
+    ),
     ("rests_with_a_disk_that_fails", rest::with_a_disk_that_fails),
     (
         "rests_with_a_disk_that_is_silent",

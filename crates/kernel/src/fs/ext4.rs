@@ -1064,10 +1064,10 @@ impl Shared {
     }
 
     /// Makes everything written so far durable: `sync`, `syncfs` and the
-    /// flusher.
+    /// flusher. On a frozen filesystem all is.
     fn sync(&self) -> Result<(), Errno> {
         self.is_up()?;
-        match self.read_only.load(Ordering::Relaxed) {
+        match self.read_only.load(Ordering::Relaxed) || self.freezing.is_frozen() {
             true => Ok(()),
             false => self.write_out(),
         }
@@ -2799,8 +2799,6 @@ impl DirectIo for Direct {
                 return Err(Errno::EIO);
             }
         }
-        self.node.modified();
-        self.node.listed();
         Ok(self.len)
     }
 }
@@ -4477,6 +4475,9 @@ impl Node {
         len: usize,
     ) -> Option<Box<dyn DirectIo>> {
         let landing = self.announce_landing(&batch, pages, runs, false)?;
+        // Not once it is over, as the filesystem may be frozen by then.
+        self.modified();
+        self.listed();
         let mut direct = self.send_direct(batch, bounce, Op::Write, len);
         direct.landing = Some(landing);
         Some(direct)
