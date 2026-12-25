@@ -23,6 +23,12 @@ pub fn clock_of(pid: Pid) -> i32 {
     (!pid << 3) | 2
 }
 
+/// The clock of a thread's CPU time for others, as `pthread_getcpuclockid`
+/// makes it.
+pub fn clock_of_thread(tid: i32) -> i32 {
+    (!tid << 3) | 6
+}
+
 pub fn try_clock(id: i32) -> Result<Duration, i32> {
     let mut now = [0i64; 2];
     call(

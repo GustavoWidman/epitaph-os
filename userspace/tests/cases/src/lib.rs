@@ -47,6 +47,7 @@ pub mod stopped_server;
 pub mod supervise;
 pub mod tcp_memory;
 pub mod tcp_peer;
+pub mod timers;
 pub mod timex;
 pub mod trace;
 pub mod translator;
