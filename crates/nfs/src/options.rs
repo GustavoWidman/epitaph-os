@@ -11,10 +11,10 @@ use abi::Errno;
 
 const PORT: u16 = 2049;
 /// How long a client waits for a reply before it does something, in tenths of
-/// a second, and the longest that it can be told to.
+/// a second, and the longest that it can be told to, with all its retries.
 const PATIENCE: u32 = 600;
 const MOST_PATIENCE: u32 = 6000;
-const MOST_RETRIES: u32 = 2;
+const RETRIES: u32 = 2;
 const PAGE_SIZE: u32 = 4096;
 /// The most data in one request.
 pub const MOST_IO: u32 = 1 << 20;
@@ -63,6 +63,17 @@ pub enum Recovery {
     SoftError,
 }
 
+impl Recovery {
+    /// The error for one who waited for long enough.
+    pub fn error(self) -> Option<Errno> {
+        match self {
+            Recovery::Hard => None,
+            Recovery::Soft => Some(Errno::EIO),
+            Recovery::SoftError => Some(Errno::ETIMEDOUT),
+        }
+    }
+}
+
 /// Which names are taken for right while the directory's attributes are.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NameCache {
@@ -83,13 +94,6 @@ pub enum ListAttributes {
     Always,
 }
 
-/// Which locks other clients do not see.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LocalLocks {
-    pub flock: bool,
-    pub posix: bool,
-}
-
 /// In whose name requests are made.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Security {
@@ -105,7 +109,7 @@ pub enum Security {
 pub struct Ages {
     /// For a file that has just changed.
     pub least: u32,
-    /// For one that has not changed for long.
+    /// For one that has not changed for long. It may be less than `least`.
     pub most: u32,
 }
 
@@ -120,8 +124,9 @@ pub struct Options {
     /// Only shown: a server calls back over the connection of the client.
     pub client_address: Option<IpAddr>,
     pub recovery: Recovery,
-    /// How long a reply may take, in tenths of a second. Each time that it is
-    /// late it may take as much more.
+    /// How long a reply may take, in tenths of a second, before the client
+    /// counts it as late, and how often it may be that before it has taken too
+    /// long. See [`limit`](Options::limit).
     pub patience: u32,
     pub retries: u32,
     /// The most data in one read. `None` leaves it to the server.
@@ -134,7 +139,6 @@ pub struct Options {
     pub close_to_open: bool,
     pub names: NameCache,
     pub list: ListAttributes,
-    pub local_locks: LocalLocks,
     pub security: Security,
     /// Connects from a port that only a privileged program can have.
     pub reserved_port: bool,
@@ -152,7 +156,7 @@ impl Default for Options {
             client_address: None,
             recovery: Recovery::Hard,
             patience: PATIENCE,
-            retries: MOST_RETRIES,
+            retries: RETRIES,
             read_size: None,
             write_size: None,
             caches_attributes: true,
@@ -164,7 +168,6 @@ impl Default for Options {
             close_to_open: true,
             names: NameCache::All,
             list: ListAttributes::Auto,
-            local_locks: LocalLocks::default(),
             security: Security::Sys,
             reserved_port: true,
             shares_cache: true,
@@ -182,6 +185,8 @@ pub struct Parser {
     minor: Option<u32>,
     /// Passes over options that nobody knows.
     is_sloppy: bool,
+    /// The address has to be one of IPv6.
+    is_v6: bool,
 }
 
 impl Parser {
@@ -229,13 +234,15 @@ impl Parser {
             "tcp" | "nosoftreval" | "nofsc" | "notrunkdiscovery" => {}
             // Writes have the bytes that programs wrote, and no others.
             "alignwrite" | "noalignwrite" => {}
+            // Means the same as none.
+            "noposix" => {}
             // Means something to `mount.nfs`, to other versions of the
             // protocol or to nobody any more.
             "bg" | "fg" | "intr" | "nointr" | "lock" | "nolock" | "acl" | "noacl" | "migration"
             | "nomigration" => {}
             // The flags of the mount say these.
             "ro" | "rw" | "sync" | "async" | "dirsync" | "lazytime" | "nolazytime" | "nomand" => {}
-            "softreval" | "fsc" | "trunkdiscovery" | "rdma" | "udp" => {
+            "softreval" | "fsc" | "trunkdiscovery" | "rdma" | "udp" | "posix" => {
                 return Err(Why::Unsupported)
             }
             _ => return Err(Why::Unknown),
@@ -263,7 +270,8 @@ impl Parser {
                 options.port = if port == 0 { PORT } else { port };
             }
             "proto" => match value {
-                "tcp" | "tcp6" => {}
+                "tcp" => self.is_v6 = false,
+                "tcp6" => self.is_v6 = true,
                 "rdma" | "rdma6" | "udp" | "udp6" => return Err(Why::Unsupported),
                 _ => return Err(Why::BadValue),
             },
@@ -304,16 +312,16 @@ impl Parser {
                     _ => return Err(Why::BadValue),
                 }
             }
-            "local_lock" => {
-                let (flock, posix) = match value {
-                    "none" => (false, false),
-                    "flock" => (true, false),
-                    "posix" => (false, true),
-                    "all" => (true, true),
-                    _ => return Err(Why::BadValue),
-                };
-                options.local_locks = LocalLocks { flock, posix };
-            }
+            // Only version 3 has such locks. In version 4 all are the server's.
+            "local_lock" => match value {
+                "none" | "flock" | "posix" | "all" => {}
+                _ => return Err(Why::BadValue),
+            },
+            "write" => match value {
+                "lazy" => {}
+                "eager" | "wait" => return Err(Why::Unsupported),
+                _ => return Err(Why::BadValue),
+            },
             "sec" => options.security = security(value)?,
             "xprtsec" => match value {
                 "none" => {}
@@ -332,8 +340,10 @@ impl Parser {
             },
             // `mount.nfs` tries again by itself.
             "retry" | "source" => {}
-            "fsc" | "mountport" | "mountproto" | "mounthost" | "mountvers" | "mountaddr"
-            | "namlen" => return Err(Why::Unsupported),
+            // The server says how long a name can be. The others are about
+            // another service, which version 4 does without.
+            "namlen" | "mountport" | "mountproto" | "mounthost" | "mountvers" | "mountaddr" => {}
+            "fsc" | "bsize" => return Err(Why::Unsupported),
             _ => return Err(Why::Unknown),
         }
         Ok(())
@@ -358,19 +368,28 @@ impl Parser {
                 return refuse(Why::BadValue, format!("vers={version}.{minor}"));
             }
         };
-        for (name, ages) in [
-            ("acreg", options.file_ages),
-            ("acdir", options.directory_ages),
-        ] {
-            if ages.least > ages.most {
-                return refuse(Why::BadValue, format!("{name}min={}", ages.least));
-            }
+        if self.is_v6 && matches!(options.address, Some(IpAddr::V4(_))) {
+            return refuse(Why::BadValue, "proto=tcp6".to_string());
+        }
+        if !options.caches_attributes {
+            let ages = Ages { least: 0, most: 0 };
+            (options.file_ages, options.directory_ages) = (ages, ages);
         }
         Ok(options)
     }
 }
 
 impl Options {
+    /// After how many nanoseconds a request fails if the server is away then. If
+    /// it is not, the request waits for as long again. `None` for one that waits
+    /// for ever.
+    pub fn limit(&self) -> Option<u64> {
+        const TENTH: u64 = 100_000_000;
+        let times = self.retries.saturating_add(1);
+        let tenths = self.patience.saturating_mul(times).min(MOST_PATIENCE);
+        self.recovery.error().map(|_| u64::from(tenths) * TENTH)
+    }
+
     /// Reads the text that `mount` takes, options with commas between them.
     pub fn parse(text: &[u8]) -> Result<Options, Refusal> {
         let mut parser = Parser::new();
@@ -443,20 +462,20 @@ fn security(list: &str) -> Outcome<Security> {
     found.ok_or(Why::Unsupported)
 }
 
-/// Splits what is mounted into the server and the path of the directory there.
-/// The address of an IPv6 server is in brackets.
+/// Splits what is mounted into the server and the path of the directory there,
+/// which starts at the server's root with or without a slash. The address of an
+/// IPv6 server is in brackets.
 pub fn split_source(source: &[u8]) -> Option<(&[u8], &[u8])> {
-    let (server, path) = match source.strip_prefix(b"[") {
+    match source.strip_prefix(b"[") {
         Some(rest) => {
             let end = rest.iter().position(|&byte| byte == b']')?;
-            (&rest[..end], rest[end + 1..].strip_prefix(b":")?)
+            Some((&rest[..end], rest[end + 1..].strip_prefix(b":")?))
         }
         None => {
             let end = source.iter().position(|&byte| byte == b':')?;
-            (&source[..end], &source[end + 1..])
+            Some((&source[..end], &source[end + 1..]))
         }
-    };
-    (!server.is_empty() && path.starts_with(b"/")).then_some((server, path))
+    }
 }
 
 /// The names that lead from the server's root to `path`.
@@ -528,12 +547,7 @@ impl Options {
             NameCache::Positive => ",lookupcache=pos",
             NameCache::None => ",lookupcache=none",
         };
-        text += match (self.local_locks.flock, self.local_locks.posix) {
-            (false, false) => ",local_lock=none",
-            (true, false) => ",local_lock=flock",
-            (false, true) => ",local_lock=posix",
-            (true, true) => ",local_lock=all",
-        };
+        text += ",local_lock=none";
         if let Some(address) = self.address {
             text += &format!(",addr={address}");
             if let Some(scope) = &self.scope {
