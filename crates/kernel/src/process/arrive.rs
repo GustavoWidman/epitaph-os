@@ -55,11 +55,17 @@ pub struct Arrived {
     pub objects: arrive::Objects,
 }
 
+/// Processes that everybody finds and whose threads do not run yet.
+pub struct Entered {
+    /// Both in the order of [`Arrived`].
+    processes: Vec<Arc<Process>>,
+    /// They run once they are woken.
+    pub threads: Vec<Arc<Task>>,
+}
+
 impl Arrived {
-    /// Enters the processes of `record` where everybody finds them and has
-    /// their timers go on. The threads, which it returns, run once they are
-    /// woken.
-    pub fn enter(self, record: &Record) -> Vec<Arc<Task>> {
+    /// Enters the processes where everybody finds them.
+    pub fn enter(self) -> Entered {
         let Self {
             processes,
             threads,
@@ -72,12 +78,25 @@ impl Arrived {
             let process = task.user().map(Thread::process);
             process.expect("a user task").begin_with(task);
         }
-        for (process, left) in processes.iter().zip(&record.processes) {
-            let [alarm, cpu @ ..] = &left.timers;
-            process.go_on_with_recorded_alarm(alarm);
+        Entered { processes, threads }
+    }
+}
+
+impl Entered {
+    /// Has the timers of the processes go on as `record` has them. An alarm
+    /// that runs out wakes a thread for its signal, so nothing that has to
+    /// come before the programs may be left to do.
+    pub fn set_timers(&self, record: &Record) {
+        let all = || self.processes.iter().zip(&record.processes);
+        // Those do not run out before a thread runs, which may set them anew.
+        for (process, left) in all() {
+            let [_, cpu @ ..] = &left.timers;
             process.go_on_with_recorded_cpu_timers(cpu);
         }
-        threads
+        for (process, left) in all() {
+            let [alarm, ..] = &left.timers;
+            process.go_on_with_recorded_alarm(alarm);
+        }
     }
 }
 

@@ -254,11 +254,16 @@ pub fn a_process_comes_back() -> TestResult {
         "it cannot be made"
     });
     let result = arrived.and_then(|arrived| {
-        let task = arrived.enter(&record).pop().ok_or("no thread")?;
+        let mut entered = arrived.enter();
+        let task = entered.threads.pop().ok_or("no thread")?;
         let lone = Lone::of(task);
+        // It would wake the thread before all else is there.
+        let is_early = lone.process.alarm().value != Duration::ZERO;
+        entered.set_timers(&record);
         let result = leaves(&lone, &record);
         lone.process.set_alarm(Setting::default());
         lone.end();
+        check(!is_early, "an alarm runs before the programs do")?;
         result
     });
     let line = console::line(Dev::decode(terminal.device)).ok_or("no console")?;
@@ -506,7 +511,9 @@ pub fn a_family_comes_back() -> TestResult {
         "it cannot be made"
     });
     let result = arrived.and_then(|arrived| {
-        let tasks = arrived.enter(&record);
+        let entered = arrived.enter();
+        entered.set_timers(&record);
+        let tasks = entered.threads;
         let found = FAMILY.iter().map(|pid| process::find(*pid));
         let found: Option<Vec<_>> = found.collect();
         let result = match &found {
