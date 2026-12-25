@@ -598,9 +598,8 @@ pub fn connections_are_the_same_again() -> TestResult {
     Ok(())
 }
 
-/// The next kernel may give a card another number, and the answers of a closed
-/// connection would leave by the wrong one.
-pub fn closed_ones_of_a_card_do_not_go_on() -> TestResult {
+/// Closed connections go on by whatever interface they are.
+pub fn closed_ones_go_on() -> TestResult {
     const CARD: u32 = LOOPBACK + 1;
     let all = [
         closed_one(1, 0, 0),
@@ -617,10 +616,7 @@ pub fn closed_ones_of_a_card_do_not_go_on() -> TestResult {
     let left = left.map_err(|_| "cannot record the closed connections")?;
     let mut ports: Vec<u16> = left.iter().map(|it| it.found_at.local.port).collect();
     ports.sort_unstable();
-    check(
-        ports == [1, 2],
-        "other closed connections go on than those by no card",
-    )
+    check(ports == [1, 2, 3, 4], "not all closed connections go on")
 }
 
 /// A connection at the port `port` that both ends closed. Its socket was bound

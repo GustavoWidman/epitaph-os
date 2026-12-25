@@ -17,7 +17,7 @@ use super::{Closed, Connections, Held, Key, Part};
 use crate::{
     inet::{
         now,
-        record::{address, is_there_anew},
+        record::address,
         tcp::{
             record::{clock, clock_again, key_again, port_rights, rights_again},
             TcpSocket,
@@ -38,14 +38,11 @@ impl Connections {
         })
     }
 
-    /// The closed connections as a record has them, but for those by an
-    /// interface that may have another number under the next kernel: their
-    /// answers would leave by the wrong one, or no segment would find them.
+    /// The closed connections as a record has them.
     pub fn recorded_closed(&self) -> Result<Vec<TcpClosed>, Errno> {
         let at = now();
         self.of_each(|key, held| match held {
             Held::Open(_) => None,
-            Held::Closed(closed) if !closed.is_there_anew(key) => None,
             Held::Closed(closed) => Some(closed.recorded(key, at)),
         })
     }
@@ -119,11 +116,6 @@ impl Connections {
 }
 
 impl Closed {
-    fn is_there_anew(&self, (local, remote): Key) -> bool {
-        let scopes = [local, remote].map(|end| address(end).scope);
-        is_there_anew(self.device) && scopes.into_iter().all(is_there_anew)
-    }
-
     /// It as it is at `at`. The patterns have no `..`, as whoever adds a field
     /// has to see to it here.
     fn recorded(&self, (local, remote): Key, at: Instant) -> TcpClosed {
