@@ -5,7 +5,7 @@
 
 use std::ffi::{c_int, c_ulong};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::UdpSocket;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::{fs::PermissionsExt, net::UnixListener, process::CommandExt};
@@ -569,6 +569,90 @@ fn look_at_watches() {
     fs::remove_file(path).unwrap();
 }
 
+/// Openings of files that the kernel writes, which the next one cannot go on
+/// with.
+fn look_at_written() {
+    let sees = |pid: u32, file: &File, wanted: Option<&str>| {
+        let start = format!("descriptor {} leads to ", file.as_raw_fd());
+        let found = lines(pid);
+        let found = found.iter().find_map(|line| line.strip_prefix(&start));
+        if found != wanted {
+            fail(format!("the survey says {found:?}, not {wanted:?}"));
+        }
+    };
+    let own = std::process::id();
+    let open = |path: &str| must(File::open(path), path);
+
+    const PRESSURE: &str = "/proc/pressure/cpu";
+    let options = &mut File::options();
+    let trigger = must(options.read(true).write(true).open(PRESSURE), PRESSURE);
+    sees(own, &trigger, None);
+    must((&trigger).write_all(b"some 150000 1000000\0"), PRESSURE);
+    sees(own, &trigger, Some("/proc/pressure/cpu, with a trigger"));
+
+    let (here, there) = turns();
+    let pid = sys::spawn(|| {
+        there.take();
+        0
+    });
+    let of_child = open(&format!("/proc/{pid}/status"));
+    sees(own, &of_child, None);
+    here.give();
+    sys::wait(pid);
+    let gone = format!("/proc/{pid}/status, of a process that is gone");
+    sees(own, &of_child, Some(&gone));
+
+    // One that goes back to where it was.
+    let pid = sys::spawn(|| {
+        let first = open("/proc/self/ns/net");
+        must(unshare(CLONE_NEWNET), "unshare");
+        let path = "/proc/sys/net/ipv4/ip_forward";
+        let setting = open(path);
+        let back = [first.as_raw_fd() as u64, CLONE_NEWNET];
+        must(call(Sys::setns, back), "setns");
+        let of_other = format!("{path}, of another network namespace");
+        sees(std::process::id(), &setting, Some(&of_other));
+        0
+    });
+    expect_success(pid, "with a setting of another network");
+
+    let (here, there) = turns();
+    let pid = sys::spawn(|| {
+        let mut maps = open("/proc/self/maps");
+        must(maps.read_exact(&mut [0]), "maps");
+        must(std::os::unix::fs::chroot("/tmp"), "chroot");
+        there.pass();
+        must(maps.read_to_end(&mut Vec::new()), "maps");
+        there.pass();
+        0
+    });
+    here.take();
+    let descriptor = |pid| {
+        let found = lines(pid);
+        found.into_iter().find(|line| line.contains("/maps"))
+    };
+    let found = descriptor(pid as u32);
+    let says =
+        |line: &String| line.ends_with(&format!("/proc/{pid}/maps, half read from another root"));
+    if !found.as_ref().is_some_and(says) {
+        fail(format!(
+            "of a table with other names the survey says {found:?}"
+        ));
+    }
+    here.pass();
+    if let Some(found) = descriptor(pid as u32) {
+        fail(format!("of a table that is over the survey says {found}"));
+    }
+    here.give();
+    expect_success(pid, "with another root");
+}
+
+fn expect_success(pid: sys::Pid, who: &str) {
+    if sys::exit_code(sys::wait(pid)) != Some(0) {
+        fail(format!("the process {who} fails"));
+    }
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("wait") {
         return wait();
@@ -591,6 +675,7 @@ fn main() {
         look_at_disks();
         look_at_mounts();
         look_at_watches();
+        look_at_written();
 
         let mut tries = 0;
         while let Err(difference) = compare() {
