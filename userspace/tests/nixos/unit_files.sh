@@ -82,7 +82,14 @@ systemctl list-timers --no-legend files-probe.timer | grep -q 'files-probe.timer
 
 systemctl start files-probe.service
 systemctl kill --signal=TERM files-probe.service
-while systemctl is-active -q files-probe.service; do sleep 0.1; done
+while systemctl is-active -q files-probe.service; do
+    sleep 0.1
+    # systemd's child may lose a signal that comes before it is the program.
+    case $(uname -r) in
+    *epitaph*) ;;
+    *) systemctl kill --signal=TERM files-probe.service || true ;;
+    esac
+done
 systemctl show-environment | grep -q '^PATH=' || fail "show-environment"
 case $(systemctl get-default) in
 *.target) ;;
