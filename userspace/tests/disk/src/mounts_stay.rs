@@ -14,13 +14,16 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::time::Duration;
 
-use cases::fail;
 use cases::identity::{expect, must};
 use cases::memory::{Region, MAP_PRIVATE};
 use cases::pty::{self, TIOCSCTTY};
 use cases::raw::{at, call, text, Sys, CWD, EBUSY, EIO, ENOENT};
-use cases::sys::{self, Pid, SIGUSR1, SIGUSR2};
+use cases::sys;
 use disk::next::{self, say, Next};
+use disk::stay::{
+    self, compare, make, mount, names, unmount, Child, BIND, DETACH, NOATIME, NODEV, NOEXEC,
+    NOSUID, RDONLY, REMOUNT, SHARED, SLAVE, UNBINDABLE,
+};
 use disk::written::PAGE;
 
 /// How many kernels they go on under.
@@ -34,39 +37,14 @@ const IN_MEMORY: &str = "/run/program";
 /// Has this program wait where it is.
 const WAIT: &str = "wait";
 
-const RDONLY: u64 = 1;
-const NOSUID: u64 = 1 << 1;
-const NODEV: u64 = 1 << 2;
-const NOEXEC: u64 = 1 << 3;
-const REMOUNT: u64 = 1 << 5;
-const NOATIME: u64 = 1 << 10;
-const BIND: u64 = 1 << 12;
-const UNBINDABLE: u64 = 1 << 17;
-const SLAVE: u64 = 1 << 19;
-const SHARED: u64 = 1 << 20;
-const DETACH: u64 = 2;
 const READ_WRITE: u64 = 2;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
-        Some(WAIT) => stay(None),
+        Some(WAIT) => stay::answer(viewed()),
         _ => go_on(),
     }
-}
-
-fn mount(source: &str, target: &str, kind: &str, flags: u64, options: &str) {
-    let [from, to, kind, options] = [source, target, kind, options].map(text);
-    let args = [at(&from), at(&to), at(&kind), flags, at(&options)];
-    must(call(Sys::mount, args), &format!("mounting {target}"));
-}
-
-fn unmount(target: &str, flags: u64) -> Result<u64, i32> {
-    call(Sys::umount2, [at(&text(target)), flags])
-}
-
-fn make(directory: &str) {
-    must(fs::create_dir_all(directory), directory);
 }
 
 /// Mounts one of each kind, and some that belong together.
@@ -151,13 +129,6 @@ impl View {
     }
 }
 
-fn names(directory: &str) -> BTreeSet<OsString> {
-    let entries = must(fs::read_dir(directory), directory);
-    entries
-        .map(|entry| must(entry, "an entry").file_name())
-        .collect()
-}
-
 /// The mount, the device, the inode and the mode of the file at `path`.
 fn file(path: &str, flags: u64) -> [u64; 5] {
     const BASIC_AND_MOUNT: u64 = 0x7ff | 0x1000;
@@ -181,88 +152,37 @@ fn file(path: &str, flags: u64) -> [u64; 5] {
     ]
 }
 
-/// Waits where the caller is. Looks around whenever the first process asks, and
-/// tells it that nothing has changed.
-fn stay(mut also: Option<&mut dyn FnMut()>) -> ! {
-    let asks = 1u64 << (SIGUSR1 - 1);
+/// Looks around, and finds each time what was there at first.
+fn viewed() -> impl FnMut() {
     let first = View::now();
-    loop {
-        // It has blocked the signal since before it began.
-        match call(Sys::rt_sigtimedwait, [&raw const asks as u64, 0, 0, 8]) {
-            Ok(_) => {}
-            Err(sys::EINTR) => continue,
-            other => fail(format!("waiting for a question: {other:?}")),
-        }
-        expect(View::now(), first.clone(), "where a program is");
-        if let Some(also) = &mut also {
-            also();
-        }
-        must(call(Sys::kill, [1, SIGUSR2 as u64]), "an answer");
-    }
+    move || expect(View::now(), first.clone(), "where a program is")
+}
+
+/// A child that goes somewhere, and stays there.
+fn child(name: &'static str, go: impl FnOnce()) -> Child {
+    Child::new(name, || {
+        go();
+        viewed()
+    })
+}
+
+/// One that runs `program`.
+fn running(name: &'static str, program: &str, directory: &str) -> Child {
+    let pid = sys::spawn(|| {
+        enter(directory);
+        // The library would unblock the signals.
+        let [path, name, wait] = [program, "a name", WAIT].map(text);
+        let args = [at(&name), at(&wait), 0];
+        let (args, none) = (args.as_ptr() as u64, [0u64]);
+        let args = [at(&path), args, none.as_ptr() as u64];
+        must(call(Sys::execve, args), program);
+        1
+    });
+    Child { name, pid }.ready()
 }
 
 fn enter(directory: &str) {
     must(std::env::set_current_dir(directory), directory);
-}
-
-struct Child {
-    name: &'static str,
-    pid: Pid,
-}
-
-impl Child {
-    /// One that goes somewhere, and stays there.
-    fn new(name: &'static str, go: impl FnOnce()) -> Self {
-        let pid = sys::spawn(|| {
-            go();
-            stay(None)
-        });
-        Self { name, pid }.ready()
-    }
-
-    /// One that runs `program`.
-    fn of(name: &'static str, program: &str, directory: &str) -> Self {
-        let pid = sys::spawn(|| {
-            enter(directory);
-            // The library would unblock the signals.
-            let [path, name, wait] = [program, "a name", WAIT].map(text);
-            let args = [at(&name), at(&wait), 0];
-            let (args, none) = (args.as_ptr() as u64, [0u64]);
-            let args = [at(&path), args, none.as_ptr() as u64];
-            must(call(Sys::execve, args), program);
-            1
-        });
-        Self { name, pid }.ready()
-    }
-
-    /// Once it has seen what there is.
-    fn ready(self) -> Self {
-        self.look();
-        self
-    }
-
-    /// Has it look around.
-    fn look(&self) {
-        must(call(Sys::kill, [self.pid as u64, SIGUSR1 as u64]), "kill");
-        let answers = 1u64 << (SIGUSR2 - 1);
-        let mut info = [0u32; 32];
-        let time = [10u64, 0];
-        let args = [
-            &raw const answers as u64,
-            info.as_mut_ptr() as u64,
-            time.as_ptr() as u64,
-            8,
-        ];
-        match call(Sys::rt_sigtimedwait, args) {
-            Ok(_) => expect(info[4], self.pid as u32, "who answers"),
-            Err(why) => fail(format!("the one {} does not answer: {why}", self.name)),
-        }
-    }
-
-    fn end(self) {
-        must(call(Sys::kill, [self.pid as u64, 9]), "kill");
-        expect(sys::term_signal(sys::wait(self.pid)), Some(9), self.name);
-    }
 }
 
 fn install(program: &str) {
@@ -276,18 +196,18 @@ fn install(program: &str) {
 fn children() -> Vec<Child> {
     install(ON_DISK);
     let mut all = vec![
-        Child::new("in a directory that is gone", || {
+        child("in a directory that is gone", || {
             make("/run/gone/below");
             enter("/run/gone/below");
             must(fs::remove_dir("/run/gone/below"), "removing a directory");
             must(fs::remove_dir("/run/gone"), "removing a directory");
         }),
-        Child::new("in a directory of a disk that is gone", || {
+        child("in a directory of a disk that is gone", || {
             make("/disk/gone");
             enter("/disk/gone");
             must(fs::remove_dir("/disk/gone"), "removing a directory");
         }),
-        Child::new("in a mount that nobody finds", || {
+        child("in a mount that nobody finds", || {
             make("/alone/lost");
             mount("lost", "/alone/lost", "tmpfs", 0, "size=128k");
             make("/alone/lost/one/two");
@@ -296,33 +216,33 @@ fn children() -> Vec<Child> {
             enter("/alone/lost/one");
             must(unmount("/alone/lost", DETACH), "detaching a mount");
         }),
-        Child::new("in the lower one of two", || {
+        child("in the lower one of two", || {
             must(unmount("/alone/twice", 0), "unmounting the upper one");
             enter("/alone/twice");
             mount("upper", "/alone/twice", "tmpfs", 0, "");
             make("/alone/twice/upper");
         }),
-        Child::new("with a root of its own", || {
+        child("with a root of its own", || {
             must(call(Sys::chroot, [at(&text("/disk"))]), "chroot");
             enter("/libexec");
         }),
-        Child::new("out of its own root", || {
+        child("out of its own root", || {
             enter("/copy/below");
             must(call(Sys::chroot, [at(&text("/disk"))]), "chroot");
         }),
-        Child::new("in a part of a filesystem", || enter("/alone/part")),
-        Child::new("in /sys", || enter("/sys/kernel")),
-        Child::new("in /proc", || enter("/proc")),
-        Child::new("in /dev", || enter("/dev/pts")),
-        Child::of("that is a file on a disk", ON_DISK, "/disk/etc"),
+        child("in a part of a filesystem", || enter("/alone/part")),
+        child("in /sys", || enter("/sys/kernel")),
+        child("in /proc", || enter("/proc")),
+        child("in /dev", || enter("/dev/pts")),
+        running("that is a file on a disk", ON_DISK, "/disk/etc"),
     ];
     install(IN_MEMORY);
-    let removed = Child::of("whose file is gone", IN_MEMORY, "/slave/below");
+    let removed = running("whose file is gone", IN_MEMORY, "/slave/below");
     must(fs::remove_file(IN_MEMORY), IN_MEMORY);
     let gone = removed.pid;
     all.push(removed);
     let place = format!("/proc/{gone}/task");
-    all.push(Child::new("in the directory of another", || enter(&place)));
+    all.push(child("in the directory of another", || enter(&place)));
     all.push(with_files());
     all.push(on_its_terminal());
     all
@@ -331,7 +251,6 @@ fn children() -> Vec<Child> {
 /// Maps files, and looks at one more page of each under each kernel.
 fn with_files() -> Child {
     const PAGES: usize = 3 * KERNELS as usize;
-    const NAME: &str = "that maps files";
     let mapped = |path: &str| {
         let bytes: Vec<u8> = (0..PAGES * PAGE).map(|at| (at / PAGE) as u8 + 1).collect();
         must(fs::write(path, bytes), path);
@@ -345,14 +264,16 @@ fn with_files() -> Child {
         );
         must(pages.map_err(|why| why.to_string()), "mmap")
     };
-    let pid = sys::spawn(|| {
+    Child::new("that maps files", || {
         make("/disk/written");
         let paths = ["/run/mapped", "/disk/written/mapped", "/disk/written/gone"];
         let all = paths.map(mapped);
         must(fs::remove_file(paths[2]), paths[2]);
         must(fs::rename(paths[0], "/run/moved"), "renaming a file");
+        let mut look = viewed();
         let mut looked = 0;
-        stay(Some(&mut || {
+        move || {
+            look();
             for pages in &all {
                 for page in 0..PAGES {
                     let is_seen = page < looked * 2;
@@ -368,9 +289,8 @@ fn with_files() -> Child {
                 }
             }
             looked += 1;
-        }))
-    });
-    Child { name: NAME, pid }.ready()
+        }
+    })
 }
 
 /// Has its terminal open under three more names, one of them a node that it
@@ -384,20 +304,20 @@ fn on_its_terminal() -> Child {
         call(Sys::mknodat, [CWD, at(&path), CHARACTER, CONSOLE]),
         OWN,
     );
-    let pid = sys::spawn(|| {
+    Child::new("with a terminal", || {
         let names = ["/dev/tty", "/dev/console", OWN];
         let open = names.map(|name| (must(pty::open(name, READ_WRITE), name), name));
-        stay(Some(&mut || {
+        let mut look = viewed();
+        move || {
+            look();
             for (fd, name) in open {
                 let path = fs::read_link(format!("/proc/self/fd/{fd}"));
                 expect(must(path, name).to_str(), Some(name), "a name");
                 must(pty::write(fd, b""), name);
                 expect(pty::size(fd), pty::size(0), "the size of the terminal");
             }
-        }))
-    });
-    let name = "with a terminal";
-    Child { name, pid }.ready()
+        }
+    })
 }
 
 /// What the kernel says of `children`, of the mounts and of the devices.
@@ -473,29 +393,6 @@ fn room(path: &str) -> String {
         "{:?}",
         [kind, block, blocks, files, id, len, fragment, flags]
     )
-}
-
-/// Names all that differs before it fails, as each try takes long.
-fn compare(before: &[(String, String)], after: &[(String, String)]) {
-    let paths = |all: &[(String, String)]| -> Vec<String> {
-        all.iter().map(|(path, _)| path.clone()).collect()
-    };
-    expect(paths(after), paths(before), "the files that there are");
-    let mut is_same = true;
-    for ((path, before), (_, after)) in before.iter().zip(after) {
-        let lines = before.lines().count().max(after.lines().count());
-        let line = |text: &str, at| text.lines().nth(at).map(str::to_string);
-        for at in 0..lines {
-            let (before, after) = (line(before, at), line(after, at));
-            if before != after {
-                say(&format!("{path} has {after:?} and not {before:?}"));
-                is_same = false;
-            }
-        }
-    }
-    if !is_same {
-        fail("the kernel says something else");
-    }
 }
 
 fn id_of(path: &str) -> u64 {
@@ -597,9 +494,7 @@ fn hang_up(terminal: c_int) {
 fn go_on() -> ! {
     let next = Next::on_disk();
     must(pty::set(0, TIOCSCTTY, 0), "TIOCSCTTY");
-    let set = 1u64 << (SIGUSR1 - 1) | 1 << (SIGUSR2 - 1);
-    let block = [0, &raw const set as u64, 0, 8];
-    must(call(Sys::rt_sigprocmask, block), "the mask");
+    stay::begin();
     mount_all();
     let terminal = must(pty::open("/dev/tty", READ_WRITE), "/dev/tty");
     let children = children();

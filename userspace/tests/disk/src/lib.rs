@@ -6,6 +6,7 @@ pub mod changes;
 pub mod next;
 pub mod objects;
 pub mod settings;
+pub mod stay;
 pub mod steering;
 pub mod together;
 
