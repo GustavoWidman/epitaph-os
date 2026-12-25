@@ -124,6 +124,11 @@ pub fn tell_of_interrupts() {
     }
 }
 
+/// What `stack` has left so far, if the kernel has debug assertions.
+pub fn left_of(stack: &KernelStack) -> Option<usize> {
+    cfg!(debug_assertions).then(|| room::left(stack))
+}
+
 /// What is left of a stack. The kernel looks at that of a thread once the
 /// thread is gone, as Linux does with `DEBUG_STACK_USAGE`: at that of the few
 /// threads with a large stack, and at that of a task with debug assertions

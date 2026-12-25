@@ -209,6 +209,9 @@ pub fn start() -> Errno {
     };
     say_how_long(still.held_from);
     move_to_boot_cpu();
+    if let Some(left) = sched::current().stack_left() {
+        log!(Info, "Epitaph leaving stack bytes left={left}");
+    }
     kprintln!("Epitaph starts the next kernel");
     if let Err(why) = device::shut_down(Shutdown::NextKernel) {
         reset_instead(why);
@@ -249,6 +252,10 @@ struct Still {
 /// What the next kernel gets to go on with. From then on no program runs and no
 /// file changes until `still` is dropped. `EBUSY` if there is something that
 /// the next kernel cannot take, which the log names. That one takes `settings`.
+///
+/// Never inlined, as writing the record needs the room on the stack that this
+/// has taken.
+#[inline(never)]
 fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
     // Tests of the way alone, with whatever runs.
     #[cfg(feature = "handover")]

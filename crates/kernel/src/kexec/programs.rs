@@ -9,7 +9,7 @@
 //! what the allocator does between now and the start of the next kernel**:
 //! each frame with a bit has a reference that keeps it.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{mem, ops::Range};
 
 use abi::Errno;
@@ -103,7 +103,7 @@ pub fn pages_to_mount(record: &Record) -> u64 {
 /// A record that has a reference to each frame that it names, and the address
 /// spaces that those are from.
 pub struct Holding {
-    record: Record,
+    record: Box<Record>,
     spaces: Vec<Arc<Mm>>,
     /// The frames that several of those have, each once.
     copied: Vec<Range<u64>>,
@@ -111,7 +111,11 @@ pub struct Holding {
 
 impl Holding {
     /// `record` has no pages yet, and gets those in `kept`.
-    pub fn new(mut record: Record, mut kept: Kept, spaces: Vec<Arc<Mm>>) -> Result<Self, Errno> {
+    pub fn new(
+        mut record: Box<Record>,
+        mut kept: Kept,
+        spaces: Vec<Arc<Mm>>,
+    ) -> Result<Self, Errno> {
         assert!(record.runs.is_empty(), "a record with frames of others");
         record.runs = kept.take();
         let mut holding = Self {
@@ -179,6 +183,7 @@ impl Programs {
     /// Writes `holding` and what leads to it, and `page` last. Reads all of it
     /// again as the next kernel will. That one has `room` for them, which
     /// the pages that they have are a part of.
+    #[inline(never)]
     pub fn leave(holding: Holding, page: &mut Memory, room: &Room) -> Result<Self, Errno> {
         let (record, record_sum) = write_record(holding.record())?;
         let mut bitmap = Bitmap::new(frames_end())?;
@@ -236,6 +241,7 @@ impl Programs {
 
     /// Reads it all as the next kernel will, and looks at the programs once
     /// more: whatever they have in place has to be among it.
+    #[inline(never)]
     fn check(&self, page: &Memory) -> Result<(), Errno> {
         let is_marked = |frame| self.bitmap.has(frame);
         let again = left::Left::at(mm::boot_info(), page.pieces()[0].phys)

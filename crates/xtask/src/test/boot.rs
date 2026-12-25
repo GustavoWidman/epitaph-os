@@ -54,6 +54,10 @@ const TAIL_LINES: usize = 15;
 /// What the stack that a CPU of Epitaph serves interrupts on, of 64 KiB, has
 /// left at the end of a boot.
 const SPARE_INTERRUPT_STACK: usize = 16 << 10;
+/// The same of the stack, of 20 KiB, of a thread that starts the next kernel.
+/// How much of it an optimized kernel takes differs with what the compiler
+/// inlines.
+const SPARE_LEAVING_STACK: usize = 4 << 10;
 
 /// Console lines after which the boot cannot go on. A user process the
 /// kernel kills is not one: tests kill their own children on purpose, and
@@ -237,6 +241,7 @@ fn run_kexec_apart(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         let log = log.with_extension(format!("{short}.log"));
         let name = name.to_string();
         let result = run(&ordinary, &work_dir.join(short), &log);
+        let result = result.and_then(|()| spares_leaving_stacks(&log));
         report.results.push(match result {
             Ok(()) => Raw::pass(name, start.elapsed()),
             Err(why) => Raw::fail(name, Some(start.elapsed()), why),
@@ -1379,6 +1384,20 @@ fn spares_interrupt_stacks(output: &str) -> Result<(), String> {
             Err(format!("a CPU left {left} bytes of its interrupt stack"))
         }
         _ => Ok(()),
+    }
+}
+
+/// Fails if a thread that started the next kernel came close to the end of its
+/// stack, by what the `log` of the boot says.
+fn spares_leaving_stacks(log: &Path) -> Result<(), String> {
+    let text = fs::read(log).map_err(|err| format!("failed to read {}: {err}", log.display()))?;
+    let text = String::from_utf8_lossy(&text);
+    match stacks::least_left(text.lines(), "leaving") {
+        Some(left) if left < SPARE_LEAVING_STACK => Err(format!(
+            "a thread that started the next kernel left {left} bytes of its stack"
+        )),
+        Some(_) => Ok(()),
+        None => Err("no kernel says what its last thread left of its stack".into()),
     }
 }
 

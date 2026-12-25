@@ -26,7 +26,7 @@ use super::{
 };
 use crate::{
     arch::{Context, CurrentArch, TrapFrame},
-    mm::stack::KernelStack,
+    mm::stack::{self, KernelStack},
     percpu::{self, CpuSet},
     process::{Thread, COMM_LEN},
     profile::TaskWork,
@@ -516,6 +516,12 @@ impl Task {
             voluntary: self.waits.load(Ordering::Relaxed),
             involuntary: self.turns.load(Ordering::Relaxed),
         }
+    }
+
+    /// What its kernel stack has left so far, if the kernel has debug
+    /// assertions.
+    pub fn stack_left(&self) -> Option<usize> {
+        stack::left_of(self.kernel_stack.lock().as_ref()?)
     }
 
     pub fn kernel_stack_top(&self) -> usize {
