@@ -75,3 +75,28 @@ fn is_untold_until_somebody_hears_of_it() {
         assert_eq!(errors.tell(&told), Ok(()));
     }
 }
+
+/// What was lost under an earlier kernel is news to those only who had it open
+/// then and did not ask.
+#[test]
+fn a_loss_goes_on_with_whoever_has_not_heard() {
+    let (errors, heard, unheard) = (WriteErrors::default(), Told::default(), Told::default());
+    assert_eq!(errors.unheard(&heard), None);
+    errors.record(EIO);
+    assert_eq!(errors.unheard(&heard), Some(EIO));
+    assert_eq!(errors.tell(&heard), Err(EIO));
+    assert_eq!(errors.unheard(&heard), None);
+    assert_eq!(errors.unheard(&unheard), Some(EIO));
+
+    let (errors, heard, unheard) = (WriteErrors::default(), Told::default(), Told::default());
+    errors.lost_before(EIO);
+    heard.hear(&errors);
+    assert!(!errors.is_untold());
+    assert_eq!(errors.tell(&errors.told()), Ok(()));
+    assert_eq!(errors.tell(&heard), Ok(()));
+    assert_eq!(errors.tell(&unheard), Err(EIO));
+    assert_eq!(errors.tell(&unheard), Ok(()));
+    errors.record(ENOSPC);
+    errors.lost_before(EIO);
+    assert_eq!(errors.tell(&heard), Err(ENOSPC));
+}

@@ -1,0 +1,192 @@
+//! Open files with a place in a filesystem on their way to another kernel.
+
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use core::result::Result;
+
+use abi::OpenFlags;
+use cred::Cred;
+use handover::{
+    parts::{Node, Place},
+    Bytes, Why,
+};
+use landlock::Fs;
+
+use super::{Io, OpenFile};
+use crate::{AccessMode, Errno, FileOps, Listing, Path, Told, WriteErrors};
+
+impl OpenFile {
+    /// Why another kernel cannot have the description again, if it cannot.
+    /// This leaves out whom it signals, what it has locked, and what a file
+    /// with operations of its own keeps behind those.
+    pub fn why_not_left(&self) -> Option<&'static str> {
+        if matches!(self.io, Io::Path { _with: Some(_) }) {
+            return Some("a tree of mounts that is in no place");
+        }
+        let has_other = self.backing.is_some() || self.view.is_some();
+        has_other.then_some("a file whose data is elsewhere")
+    }
+
+    /// Who opened the file by a name.
+    pub fn opener(&self) -> Option<&Arc<Cred>> {
+        self.opener.as_ref()
+    }
+
+    /// The description at `place`, which the one with the number `opener`
+    /// opened. Nobody uses it meanwhile.
+    pub fn recorded(&self, place: Place, opener: u32) -> Result<Node, Why> {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let OpenFile {
+            path,
+            // These follow from the flags and from what is at the place.
+            io: _,
+            flags: _,
+            offset,
+            listing,
+            // Whoever asks for the record has these.
+            attachment: _,
+            release_hooks: _,
+            unlock: _,
+            rights,
+            writes,
+            // Of interest while it is opened.
+            created: _,
+            // The caller has the number.
+            opener: _,
+            // `why_not_left` looks at these.
+            backing: _,
+            view: _,
+            told,
+            filesystem_told,
+            is_unheard,
+        } = self;
+        if let Some(why) = self.why_not_left() {
+            return Err(Why::Value(why));
+        }
+        let path = path.as_ref().ok_or(Why::Value("a file without a place"))?;
+        let position = offset.get();
+        let listed = {
+            let listing = listing.try_lock();
+            let listing = listing.ok_or(Why::Value("a directory that somebody reads"))?;
+            let listing = listing.as_deref().filter(|at| at.offset == position);
+            copy_of(listing.map_or(&[], |listing| &listing.after))?
+        };
+        let filesystem = path.filesystem();
+        let unheard = |errors: Option<&WriteErrors>, told: &Told| {
+            let error = errors.and_then(|errors| errors.unheard(told));
+            error.map_or(0, |error| error as u32)
+        };
+        Ok(Node {
+            place,
+            position,
+            listed: Bytes(listed),
+            opener,
+            rights: rights.0,
+            is_writer: *writes,
+            is_unheard: *is_unheard,
+            errors: [
+                unheard(path.inode().lost(), told),
+                unheard(filesystem.lost(), filesystem_told),
+            ],
+        })
+    }
+
+    /// The description `left` of what is at `path`, which goes through `ops` if
+    /// it is a device. Nobody asks whether it may be opened, and no watch hears
+    /// of it. [`OpenFile::hear`] has to follow once all are there.
+    pub fn go_on(
+        path: Path,
+        ops: Option<Arc<dyn FileOps>>,
+        flags: OpenFlags,
+        opener: Option<Arc<Cred>>,
+        left: &Node,
+    ) -> Result<OpenFile, Errno> {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let Node {
+            place: _,
+            position,
+            listed,
+            opener: _,
+            rights,
+            is_writer,
+            is_unheard,
+            errors: _,
+        } = left;
+        let io = match flags.contains(OpenFlags::O_PATH) {
+            true => Io::Path { _with: None },
+            false => {
+                let access = AccessMode::from_flags(flags)?;
+                ops.map_or(Io::Inode(access), |ops| Io::Ops(access, ops))
+            }
+        };
+        let writable = io.access().is_some_and(AccessMode::writable);
+        if *is_writer {
+            path.start_writing()?;
+        }
+        if let Some(usage) = path.regular_usage().filter(|_| io.access().is_some()) {
+            let undo = |_: &Errno| {
+                if *is_writer {
+                    path.stop_writing();
+                }
+            };
+            usage.open(writable, flags).inspect_err(undo)?;
+        }
+        // From here on the end of the description takes back what was counted.
+        let mut file = OpenFile::new(Some(path), io, flags);
+        file.writes = *is_writer;
+        file.rights = Fs(*rights);
+        file.is_unheard = *is_unheard;
+        file.opener = opener;
+        file.offset.hold()?.set(*position);
+        if !listed.0.is_empty() {
+            let listing = Listing {
+                after: copy_of(&listed.0).map_err(|_| Errno::ENOMEM)?,
+                offset: *position,
+                ..Listing::default()
+            };
+            *file.listing.lock() = Some(Box::new(listing));
+        }
+        Ok(file)
+    }
+
+    /// Notes on the file the lost data that others were told of but not the
+    /// description `left`, whose next `fsync` tells of it. Does the same for
+    /// its filesystem and `syncfs`.
+    pub fn lose(&self, left: &Node) -> Result<(), Errno> {
+        for (errors, _, error) in self.losses(left) {
+            if let (Some(errors), 1..) = (errors, error) {
+                let error = u16::try_from(error).ok().and_then(Errno::from_raw);
+                errors.lost_before(error.ok_or(Errno::EINVAL)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Has the description `left` know of all lost data that it has nothing to
+    /// hear of. By then [`OpenFile::lose`] has noted what others have.
+    pub fn hear(&self, left: &Node) {
+        for (errors, told, error) in self.losses(left) {
+            if let (Some(errors), 0) = (errors, error) {
+                told.hear(errors);
+            }
+        }
+    }
+
+    fn losses(&self, left: &Node) -> [(Option<&WriteErrors>, &Told, u32); 2] {
+        let path = self.path.as_ref();
+        let [own, all] = left.errors;
+        [
+            (path.and_then(|path| path.inode().lost()), &self.told, own),
+            (
+                path.and_then(|path| path.filesystem().lost()),
+                &self.filesystem_told,
+                all,
+            ),
+        ]
+    }
+}
+
+fn copy_of(bytes: &[u8]) -> Result<Vec<u8>, Why> {
+    let mut copy = crate::room(bytes.len()).map_err(|_| Why::NoMemory)?;
+    copy.extend_from_slice(bytes);
+    Ok(copy)
+}

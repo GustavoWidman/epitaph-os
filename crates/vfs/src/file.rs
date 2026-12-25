@@ -1,5 +1,7 @@
 //! Open file descriptions.
 
+mod record;
+
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;

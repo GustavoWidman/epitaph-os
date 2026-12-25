@@ -8,14 +8,14 @@ use std::sync::Arc;
 use abi::{OpenFlags, Seals};
 use common::*;
 use cred::{IdKind, NsKind, UserNs};
-use handover::parts::{Clock, KernelFilesystem, Machine, NamedFile, Place, Steering};
+use handover::parts::{Clock, KernelFilesystem, Machine, NamedFile, Node, Place, Steering};
 use handover::section::Sink;
 use handover::{Bytes, Record, Why};
 use vfs::places::{Arrived, Files, Known, Leaving};
 use vfs::tmpfs::{self, Keeper, Tmpfs, Tree};
 use vfs::{
-    Dev, FileSystem, FsContext, Inode, MountFlags, NewMount, Page, Path, PeerGroups, Propagation,
-    RenameMode, Vfs, NOTHING,
+    Dev, Errno, FileSystem, FsContext, Inode, MountFlags, NewMount, OpenFile, Page, Path,
+    PeerGroups, Propagation, RenameMode, Vfs, Whence, NOTHING,
 };
 
 /// The numbers that the record has the filesystem at the bottom of the tree
@@ -721,4 +721,172 @@ fn a_place_has_the_file_that_it_had() {
     kernel.open("/c/d/named");
     let wanted = Why::Value("a name that leads to another file");
     assert_eq!(place(&record), Err(wanted));
+}
+
+/// `file` under the next kernel, and what the record has of it after `change`.
+fn go_on_open(
+    kernel: &Kernel,
+    file: &OpenFile,
+    change: impl FnOnce(&mut Node),
+) -> (Kernel, OpenFile, Node) {
+    let (next, mut paths) = kernel.next(&[file.path().unwrap()]);
+    let mut left = file
+        .recorded(
+            Place { mount: 1, file: 1 },
+            u32::from(file.opener().is_some()),
+        )
+        .unwrap();
+    change(&mut left);
+    let opener = (left.opener != 0).then(|| next.world.cred.clone());
+    let path = paths.pop().unwrap();
+    let there = OpenFile::go_on(path, None, file.flags(), opener, &left).unwrap();
+    (next, there, left)
+}
+
+#[test]
+fn an_open_file_goes_on() {
+    let kernel = a_few_mounts();
+    let fd = kernel
+        .world
+        .open("/c/file", RDWR | CREAT | OpenFlags::O_APPEND, 0o600);
+    let file = kernel.world.file(fd.unwrap());
+    file.truncate(5000).unwrap();
+    file.seek(4999, Whence::Set).unwrap();
+    let (_, there, left) = go_on_open(&kernel, &file, |_| ());
+    assert_eq!(there.flags(), file.flags());
+    assert_eq!(there.position(), 4999);
+    assert!(there.opener().is_some());
+    let mut last = [1; 4];
+    assert_eq!(there.read(&mut last), Ok(1));
+    assert_eq!(last, [0, 1, 1, 1]);
+    assert_eq!(there.write(b"end"), Ok(3));
+    assert_eq!(there.stat().size, 5003);
+
+    // Whatever else it may have is there as well.
+    let (_, there, changed) = go_on_open(&kernel, &file, |left| {
+        left.opener = 0;
+        left.rights = 5;
+        left.is_unheard = true;
+    });
+    assert_ne!(changed, left);
+    assert!(there.opener().is_none());
+    assert_eq!(there.recorded(changed.place.clone(), 0), Ok(changed));
+}
+
+/// Who writes a file keeps it from running, and its mount from being for
+/// reading only, until its last use ends.
+#[test]
+fn a_writer_goes_on_as_one() {
+    let kernel = a_few_mounts();
+    for (flags, is_writer) in [(RDWR, true), (RDONLY, false), (OpenFlags::O_PATH, false)] {
+        kernel.open("/a/file");
+        let file = kernel
+            .world
+            .file(kernel.world.open("/a/file", flags, 0).unwrap());
+        let (next, there, left) = go_on_open(&kernel, &file, |_| ());
+        assert_eq!(left.is_writer, is_writer);
+        assert_eq!(there.is_path_only(), flags == OpenFlags::O_PATH);
+        let path = next.at("/a/file");
+        let runs = || path.run().err();
+        let protects = || {
+            let done = next
+                .world
+                .mounts
+                .set_flags(&next.at("/a"), false, None, |flags| {
+                    flags | MountFlags::RDONLY
+                });
+            done.err()
+        };
+        let wanted = |errno| is_writer.then_some(errno);
+        assert_eq!(runs(), wanted(Errno::ETXTBSY));
+        assert_eq!(protects(), wanted(Errno::EBUSY));
+        drop(there);
+        assert_eq!(runs(), None);
+        assert_eq!(protects(), None);
+    }
+    // As a `memfd` that is open to write may.
+    let (_, there, left) = {
+        let path = kernel.open("/a/file");
+        let file = OpenFile::regular(path, RDWR).unwrap();
+        go_on_open(&kernel, &file, |_| ())
+    };
+    assert!(!left.is_writer);
+    there.path().unwrap().run().unwrap();
+}
+
+#[test]
+fn a_file_without_a_name_goes_on() {
+    let kernel = a_few_mounts();
+    let unnamed = RDWR | OpenFlags::O_TMPFILE;
+    let new = kernel.world.open("/c", unnamed, 0o600).unwrap();
+    let removed = kernel.world.open("/c/file", RDWR | CREAT, 0o600).unwrap();
+    kernel.world.unlink("/c/file").unwrap();
+    for (fd, is_linkable) in [(new, true), (removed, false)] {
+        let file = kernel.world.file(fd);
+        file.truncate(77).unwrap();
+        let (next, there, _) = go_on_open(&kernel, &file, |_| ());
+        assert_eq!(there.stat().size, 77);
+        assert_eq!(there.stat().nlink, 0);
+        let (vfs, path) = (&next.world.vfs, there.path().unwrap().clone());
+        let fd = next.world.files.insert(Arc::new(there), false).unwrap();
+        let named = vfs.linkat(
+            &next.world.caller(),
+            fd,
+            b"",
+            abi::AT_FDCWD,
+            b"/c/again",
+            abi::AtFlags::AT_EMPTY_PATH,
+        );
+        assert_eq!(named.is_ok(), is_linkable);
+        assert_eq!(path.stat().nlink, u32::from(is_linkable));
+    }
+}
+
+/// No name is there twice, and none is left out.
+#[test]
+fn a_listing_goes_on_where_it_was() {
+    let kernel = a_few_mounts();
+    let mut wanted = vec![String::from("."), String::from("..")];
+    for at in 0..20 {
+        let name = format!("entry-{at}");
+        kernel.open(&format!("/c/{name}"));
+        wanted.push(name);
+    }
+    let all = kernel.world.list("/c").len();
+    let directory = RDONLY | OpenFlags::O_DIRECTORY;
+    for before in [0, 1, 2, 3, 9] {
+        let file = kernel
+            .world
+            .file(kernel.world.open("/c", directory, 0).unwrap());
+        let mut seen = Vec::new();
+        for _ in 0..before {
+            let some = getdents(&file, 40).unwrap();
+            seen.extend(some.into_iter().map(|entry| entry.name));
+        }
+        let (_, there, left) = go_on_open(&kernel, &file, |_| ());
+        assert_eq!(left.listed.0.is_empty(), before < 3);
+        assert_eq!(there.recorded(left.place.clone(), 1), Ok(left));
+        loop {
+            let some = getdents(&there, 100).unwrap();
+            if some.is_empty() {
+                break;
+            }
+            seen.extend(some.into_iter().map(|entry| entry.name));
+        }
+        assert!(wanted.iter().all(|name| seen.contains(name)));
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), all.max(wanted.len()));
+    }
+}
+
+/// What the kernel only found itself, and what another has the bytes of.
+#[test]
+fn some_open_files_are_refused() {
+    let kernel = a_few_mounts();
+    let naming = OpenFile::naming(kernel.at("/c"), Arc::new(()));
+    let wanted = "a tree of mounts that is in no place";
+    assert_eq!(naming.why_not_left(), Some(wanted));
+    let place = Place { mount: 1, file: 1 };
+    assert_eq!(naming.recorded(place, 0), Err(Why::Value(wanted)));
 }

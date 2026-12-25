@@ -22,7 +22,7 @@ use cred::{Capability, Cred};
 use vfs::{
     ahead::Nearby, Access, Acl, AclKind, Arrival, Cached, Created, Dev, DirEntry, FileType,
     FileUsage, Inode, Metadata, NewNode, Page, Refresh, RenameMode, SetAttr, Shown, Tag, TimeSet,
-    Told, Watcher, WriteAt, S_ISGID, S_ISUID,
+    Told, Watcher, WriteAt, WriteErrors, S_ISGID, S_ISUID,
 };
 
 use super::{
@@ -1070,9 +1070,8 @@ impl Inode for Node {
         self.view(flags)?.fsync_told(datasync, told)
     }
 
-    fn told(&self) -> Told {
-        let data = self.data.as_ref();
-        data.map_or_else(Told::default, |data| data.lost.told())
+    fn lost(&self) -> Option<&WriteErrors> {
+        self.data.as_ref().map(|data| &data.lost)
     }
 
     fn load_page(&self, index: u64, nearby: Nearby) -> Result<()> {
