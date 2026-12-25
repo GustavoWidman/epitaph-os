@@ -534,13 +534,18 @@ fn control(files: &FdTable, personality: Personality, fd: i32, cmd: u32, arg: u6
             Ok(0)
         }
         FcntlCmd::F_GETOWN_EX => {
-            let owner = match sigio::owner(&*files.get(fd)?) {
-                Owner::Nobody => [F_OWNER_PID, 0],
-                Owner::Thread(pid, _) => [F_OWNER_TID, process::shown(pid)],
-                Owner::Process(pid, _) => [F_OWNER_PID, process::shown(pid)],
-                Owner::Group(pgid) => [F_OWNER_PGRP, process::shown(pgid)],
+            let owner = sigio::owner(&*files.get(fd)?);
+            let (kind, number) = match owner {
+                Owner::Nobody => (F_OWNER_PID, 0),
+                Owner::Thread(tid, _) => (F_OWNER_TID, tid),
+                Owner::Process(pid, _) => (F_OWNER_PID, pid),
+                Owner::Group(pgid) => (F_OWNER_PGRP, pgid),
             };
-            uaccess::write(arg, &owner)?;
+            let number = match owner.is_there() {
+                true => process::shown(number),
+                false => 0,
+            };
+            uaccess::write(arg, &[kind, number])?;
             Ok(0)
         }
         _ => Err(Errno::EINVAL),
@@ -645,6 +650,7 @@ fn set_owner(file: &Arc<OpenFile>, pid: i32) -> Result {
 
 fn get_owner(file: &Arc<OpenFile>) -> i32 {
     match sigio::owner(file) {
+        gone if !gone.is_there() => 0,
         Owner::Nobody => 0,
         Owner::Thread(pid, _) | Owner::Process(pid, _) => process::shown(pid),
         Owner::Group(pgid) => -process::shown(pgid),
