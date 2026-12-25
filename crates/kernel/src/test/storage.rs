@@ -109,6 +109,10 @@ pub(super) const TESTS: &[Test] = &[
         rest::with_a_disk_that_is_silent,
     ),
     (
+        "rests_after_a_disk_that_is_silent",
+        rest::after_a_disk_that_is_silent,
+    ),
+    (
         "rests_beside_a_disk_that_is_silent",
         rest::beside_a_disk_that_is_silent,
     ),
