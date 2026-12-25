@@ -40,6 +40,12 @@ impl WriteErrors {
         let _ = self.0.try_update(Ordering::AcqRel, Ordering::Acquire, next);
     }
 
+    /// Whether data was lost and nobody has heard of it.
+    pub fn is_untold(&self) -> bool {
+        let last = self.0.load(Ordering::Acquire);
+        last != 0 && last & TOLD == 0
+    }
+
     /// What someone who opens the file now has no need to hear.
     pub fn told(&self) -> Told {
         let last = self.0.load(Ordering::Acquire);
