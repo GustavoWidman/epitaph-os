@@ -295,7 +295,7 @@ fn registers_of(task: &Arc<Task>) -> Result<Box<Registers>, Errno> {
 
 /// Adds the memory of `spaces`, whose files have their names from `top`, to
 /// `record`. The number of each is its place, counted from 1.
-pub fn memory(spaces: Vec<Arc<Mm>>, top: &Path, mut record: Record) -> Result<Holding, Errno> {
+pub fn memory(spaces: Vec<Arc<Mm>>, top: &Path, mut record: Box<Record>) -> Result<Holding, Errno> {
     let mut kept = Kept::default();
     let objects = user::leave::objects(&spaces, top, &mut kept)?;
     for (place, mm) in spaces.iter().enumerate() {
@@ -351,8 +351,8 @@ pub fn nothing(
 }
 
 /// The record of a machine without a program, whose names are in `uts`.
-pub fn machine_only(uts: &UtsNs) -> Record {
-    Record::of_machine(machine(uts), wall::recorded())
+pub fn machine_only(uts: &UtsNs) -> Box<Record> {
+    Box::new(Record::of_machine(machine(uts), wall::recorded()))
 }
 
 fn machine(uts: &UtsNs) -> Machine {

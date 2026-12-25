@@ -231,6 +231,9 @@ impl Parts {
     }
 }
 
+/// Never inlined, or whoever reads any kind has room on its stack for one of
+/// each.
+#[inline(never)]
 fn push<T: Section>(sections: &mut Vec<T>, found: Found<'_>) -> Result<(), Error> {
     let section = found.read()?;
     sections
