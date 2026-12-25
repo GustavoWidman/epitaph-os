@@ -18,13 +18,18 @@ const SEALS: u32 = 0x3f;
 /// The inode flags of a file in memory: `IMMUTABLE`, `APPEND`, `NODUMP` and
 /// `NOATIME`.
 const FLAGS: u32 = 0xf0;
+const HUGE: &[u8] = b"hugetlbfs";
 /// `NAME_MAX`.
 const LONGEST_NAME: usize = 255;
 
 pub fn check(record: &Record) -> Result<(), Error> {
     rising(&record.memory_filesystems, |at| at.number)?;
     each(&record.memory_filesystems, |at| {
-        check_synchrony(at.synchrony)
+        check_synchrony(at.synchrony)?;
+        match at.huge.is_some() == (at.kind.0 == HUGE) {
+            true => Ok(()),
+            false => Err("huge pages where there are none, or none"),
+        }
     })?;
     let mut tree = Tree::of(record)?;
     let inodes = |why: Why| why.of(MemoryInodes::NAME);

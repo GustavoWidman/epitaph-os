@@ -510,6 +510,25 @@ fn the_disks_of_filesystems_fit_together() {
 }
 
 #[test]
+fn huge_pages_are_of_their_filesystem() {
+    let huge = "memory filesystem: huge pages where there are none, or none";
+    let other = after(|record| record.memory_filesystems[0].kind = Bytes(b"hugetlbfs".to_vec()));
+    assert_eq!(other, huge);
+    let of_huge = || HugePages {
+        most: Some(3),
+        least: None,
+    };
+    let other = after(|record| record.memory_filesystems[0].huge = Some(of_huge()));
+    assert_eq!(other, huge);
+    let right = after(|record| {
+        let filesystem = &mut record.memory_filesystems[0];
+        filesystem.kind = Bytes(b"hugetlbfs".to_vec());
+        filesystem.huge = Some(of_huge());
+    });
+    assert_eq!(right, "fits");
+}
+
+#[test]
 fn a_filesystem_is_synchronous_in_a_known_way() {
     let other = after(|record| record.disk_filesystems[0].synchrony |= 0x10);
     assert_eq!(other, "disk filesystem: no such synchrony");
