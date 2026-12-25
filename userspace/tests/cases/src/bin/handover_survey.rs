@@ -15,11 +15,14 @@ use std::time::Duration;
 use cases::{
     fail,
     ip_bpf::{instruction, load_for},
-    namespaces::must,
+    namespaces::{
+        enter, mount, must, turns, umount, unshare, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID,
+    },
     netlink::{self, RTM_NEWNEIGH},
     networks::Machine,
     nftables::{Batch, NETLINK_NETFILTER},
     raw::{call, Sys},
+    sys,
     turns::is_epitaph,
 };
 
@@ -101,6 +104,122 @@ fn look_at_disks() {
     fs::remove_file(path).unwrap();
 }
 
+/// Mounts that the next kernel cannot make as they are, each from a process of
+/// its own that puts it where the first process sees it.
+fn look_at_mounts() {
+    const CGROUPS: &str = "/tmp/handover-cgroup2";
+    const TERMINALS: &str = "/tmp/handover-devpts";
+    let mode = |path: &str, mode| {
+        let set = fs::set_permissions(path, PermissionsExt::from_mode(mode));
+        must(set, path);
+    };
+    let sees = |place: &str, kind: &str, wanted: Option<&str>| {
+        let start = format!("{place}, of type {kind}, is ");
+        let found = lines(1);
+        let found = found.iter().find_map(|line| line.strip_prefix(&start));
+        // Another test may have control groups just then.
+        if found != wanted && found != Some("control groups") {
+            fail(format!(
+                "of {place} the survey says {found:?}, not {wanted:?}"
+            ));
+        }
+    };
+
+    let other = "a sysfs of another network namespace";
+    with_mount("sysfs", CLONE_NEWNET, |place| {
+        sees(place, "sysfs", Some(other))
+    });
+    let other = "a procfs of another pid namespace";
+    with_mount("proc", CLONE_NEWPID, |place| {
+        sees(place, "proc", Some(other))
+    });
+    with_mount("sysfs", 0, |place| sees(place, "sysfs", None));
+    with_mount("proc", 0, |place| sees(place, "proc", None));
+
+    let other = "control groups with other owners or attributes";
+    with_mount("cgroup2", 0, |place| {
+        assert_eq!(place, CGROUPS);
+        sees(place, "cgroup2", None);
+        in_first(|| mode(CGROUPS, 0o700));
+        sees(place, "cgroup2", Some(other));
+        in_first(|| mode(CGROUPS, 0o555));
+        sees(place, "cgroup2", None);
+    });
+
+    let (other, open) = (
+        "devpts with other owners or permissions",
+        "devpts with terminals",
+    );
+    with_mount("devpts", 0, |place| {
+        assert_eq!(place, TERMINALS);
+        sees(place, "devpts", None);
+        for (path, usual) in [("/tmp/handover-devpts/ptmx", 0), (TERMINALS, 0o755)] {
+            in_first(|| mode(path, 0o711));
+            sees(place, "devpts", Some(other));
+            in_first(|| mode(path, usual));
+            sees(place, "devpts", None);
+        }
+        let (here, there) = turns();
+        let pid = sys::spawn(|| {
+            enter_first();
+            let options = &mut File::options();
+            let terminal = options
+                .read(true)
+                .write(true)
+                .open("/tmp/handover-devpts/ptmx");
+            let terminal = must(terminal, "a terminal");
+            there.pass();
+            drop(terminal);
+            0
+        });
+        here.take();
+        sees(place, "devpts", Some(open));
+        here.give();
+        sys::wait(pid);
+        sees(place, "devpts", None);
+    });
+}
+
+/// Has the caller see the mounts of the first process.
+fn enter_first() {
+    must(enter("/proc/1/ns/mnt", CLONE_NEWNS), "the first mounts");
+}
+
+/// Runs `body` where the mounts of the first process are.
+fn in_first(body: impl FnOnce()) {
+    let pid = sys::spawn(|| {
+        enter_first();
+        body();
+        0
+    });
+    if sys::exit_code(sys::wait(pid)) != Some(0) {
+        fail("a process among the first mounts fails");
+    }
+}
+
+/// Runs `body` with the place of a filesystem of the `kind` that the first
+/// process sees, made in new namespaces of the kinds `flags` asks for.
+fn with_mount(kind: &str, flags: u64, body: impl FnOnce(&str)) {
+    let place = format!("/tmp/handover-{kind}");
+    in_first(|| {
+        must(unshare(flags), "unshare");
+        // Only a child is in a new pid namespace.
+        let pid = sys::spawn(|| {
+            must(fs::create_dir_all(&place), &place);
+            must(mount(kind, &place, kind, 0), &place);
+            0
+        });
+        if sys::exit_code(sys::wait(pid)) != Some(0) {
+            fail(format!("no {kind}"));
+        }
+    });
+    body(&place);
+    in_first(|| {
+        must(umount(&place, 0), &place);
+        must(fs::remove_dir(&place), &place);
+    });
+}
+
 /// Looks at the first process here and there, which it does not wait for.
 fn compare() -> Result<(), String> {
     let first = lines(1);
@@ -112,13 +231,20 @@ fn compare() -> Result<(), String> {
     for mount in mounts.lines() {
         let fields: Vec<&str> = mount.split(' ').collect();
         let (place, kind) = (fields[1], fields[2]);
-        if place != "/" && !place.contains('\\') && kind != "devtmpfs" {
-            check(&format!("{place} is mounted"), true)?;
+        let goes_on = match kind {
+            _ if place == "/" => true,
+            "ext4" | "tmpfs" | "devtmpfs" | "proc" | "sysfs" => true,
+            // Of these it depends on what is in them.
+            "cgroup2" | "devpts" => continue,
+            _ if place.contains('\\') => continue,
+            _ => false,
+        };
+        let line = format!("{place}, of type {kind}, is ");
+        if first.iter().any(|one| one.starts_with(&line)) == goes_on {
+            let should = if goes_on { "not be" } else { "be" };
+            return Err(format!("{line}: that should {should} in {first:?}"));
         }
     }
-
-    // The root is not one that the next kernel would have to mount.
-    check("/ is mounted", false)?;
 
     for file in fs::read_dir("/proc/1/fd").unwrap() {
         let file = file.unwrap();
@@ -293,6 +419,7 @@ fn main() {
         look_at_machine();
         look_at_network();
         look_at_disks();
+        look_at_mounts();
 
         let mut tries = 0;
         while let Err(difference) = compare() {

@@ -61,7 +61,7 @@ fn space() -> Space {
     const RX: Protection = Protection::READ.with(Protection::EXECUTE);
     Space {
         number: 1,
-        executable: bytes(b"/bin/init"),
+        executable: Some(Place { mount: 1, file: 3 }),
         stack_top: 0x7fff_f000,
         below_strings: 0x1000,
         mmap_top: 0x7000_0000,
@@ -160,7 +160,6 @@ fn runs() -> Vec<Runs> {
             Owner::Space(2),
             vec![copied(0x500, 0x120, 1), run(0x501, 0x140, 1)],
         ),
-        of(Owner::Object(1), vec![run(0, 0x150, 3)]),
         of(Owner::Object(2), vec![run(0, 0x161, 1), run(1, 0x160, 1)]),
         of(Owner::Object(3), vec![run(2, 0x170, 1)]),
         of(Owner::Object(4), vec![run(0, 0x174, 2)]),
@@ -554,8 +553,9 @@ fn timerfd() -> TimerFd {
 /// One of each.
 fn files() -> Vec<File> {
     let line = To::Line(Line {
-        name: bytes(b"/dev/console"),
+        place: Place { mount: 0, file: 9 },
         terminal: 1,
+        outlives_hangup: true,
     });
     let end = |pipe, alone_since| To::Pipe(End { pipe, alone_since });
     let to = [
@@ -700,8 +700,8 @@ fn machine_and_program() -> Record {
         objects: vec![
             Object {
                 number: 1,
-                contents: Contents::File(bytes(b"/init")),
-                len: 0x2f00,
+                contents: Contents::File(Place { mount: 3, file: 7 }),
+                len: 0,
             },
             Object {
                 number: 2,
@@ -746,6 +746,8 @@ fn machine_and_program() -> Record {
         handlers: vec![handlers()],
         places: vec![Places {
             number: 1,
+            root: Place { mount: 1, file: 1 },
+            working: Place { mount: 4, file: 6 },
             umask: 0o27,
         }],
         descriptors: vec![descriptors()],

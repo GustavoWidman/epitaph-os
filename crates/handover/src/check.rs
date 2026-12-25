@@ -7,8 +7,8 @@ use alloc::vec::Vec;
 use crate::{
     order::sort_by_key,
     parts::{
-        Clock, Countdown, Descriptors, DiskFilesystem, GoesOn, Handlers, Life, Mapping, News,
-        Owner, Phase, Pipe, Process, Run, RunMarks, Runs, Setting, Space, Thread, To,
+        Clock, Contents, Countdown, Descriptors, DiskFilesystem, GoesOn, Handlers, Life, Mapping,
+        News, Owner, Phase, Pipe, Place, Process, Run, RunMarks, Runs, Setting, Space, Thread, To,
     },
     record::place_of,
     section::Section,
@@ -38,6 +38,8 @@ impl Record {
         self.check_numbers()?;
         self.check_clock()?;
         self.check_settings()?;
+        self.check_filesystems()?;
+        self.check_places()?;
         each(&self.spaces, |space| {
             self.check_space(space, around.user_end)
         })?;
@@ -67,7 +69,6 @@ impl Record {
         self.check_who_has_threads()?;
         each(&self.threads, |thread| self.check_thread(thread))?;
         self.check_registers()?;
-        self.check_filesystems()?;
         self.check_frames(around.take)
     }
 
@@ -125,6 +126,27 @@ impl Record {
         })?;
         tmpfs::check(self)?;
         mounts::check(self)
+    }
+
+    /// Whatever a program has a file for says where that is.
+    fn check_places(&self) -> Result<(), Error> {
+        let is_there = |place: &Place| mounts::check_place(self, place).map(|_| ());
+        each(&self.objects, |object| match &object.contents {
+            Contents::File(_) if object.len != 0 => Err("a length that is the file's"),
+            Contents::File(place) => is_there(place),
+            Contents::Vdso(_) | Contents::Memory(_) => Ok(()),
+        })?;
+        each(&self.spaces, |space| {
+            space.executable.iter().try_for_each(is_there)
+        })?;
+        each(&self.files, |file| match &file.to {
+            To::Line(line) => is_there(&line.place),
+            To::Pipe(_) | To::EventFd(_) | To::TimerFd(_) | To::Signals(_) => Ok(()),
+        })?;
+        each(&self.places, |places| {
+            is_there(&places.root)?;
+            is_there(&places.working)
+        })
     }
 
     fn check_clock(&self) -> Result<(), Error> {

@@ -8,16 +8,17 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::ops::Range;
 
-use abi::{Errno, ProtFlags};
+use abi::{Errno, OpenFlags, ProtFlags};
 use cgroup::memory::Kind;
 use handover::{
     copied_frames,
-    parts::{Contents, Mapping, Marks, Name, Owner, Run, RunMarks, Space},
+    parts::{Contents, Mapping, Marks, Name, Owner, Place, Run, RunMarks, Space},
     Record,
 };
-use vfs::Serial;
+use vfs::{OpenFile, Path, Serial};
 
 use super::{
+    file::FileObject,
     layout::{Layout, STACK_LIMIT},
     leave::MARKS,
     object::{guard_page, shared_ref, zero_page, SharedAnonymous},
@@ -43,10 +44,13 @@ const PAGE: u64 = PAGE_SIZE as u64;
 /// this kind.
 pub type Own<'a> = &'a mut dyn FnMut(PhysAddr, Kind);
 
-/// The pages that the last kernel had of an object. Nothing can read another
-/// one: those that are not there were zeroes.
+/// Gives the file at a place, whose use as a program or as memory this is.
+pub type Find<'a> = &'a mut dyn FnMut(&Place) -> Result<Path, Errno>;
+
+/// The vDSO of an earlier kernel, whose programs have it still.
 pub struct KeptPages {
-    contents: Contents,
+    /// Of the page with its data.
+    version: u32,
     /// In bytes.
     len: u64,
     /// In the order of their pages. The object has a reference to each frame.
@@ -55,26 +59,21 @@ pub struct KeptPages {
 }
 
 impl KeptPages {
-    fn new(contents: Contents, len: u64, runs: Vec<Run>, own: Own<'_>) -> Self {
+    fn new(version: u32, len: u64, runs: Vec<Run>, own: Own<'_>) -> Self {
         for frame in runs.iter().flat_map(frames_of) {
             own(frame, Kind::File);
             reschedule_if_needed();
         }
         Self {
-            contents,
+            version,
             len,
             runs,
             serial: Serial::new(),
         }
     }
 
-    pub fn contents(&self) -> &Contents {
-        &self.contents
-    }
-
-    /// Whether they are of the file `name`.
-    pub fn is_file(&self, name: &[u8]) -> bool {
-        matches!(&self.contents, Contents::File(own) if own.0 == name)
+    pub fn version(&self) -> u32 {
+        self.version
     }
 
     pub fn bytes(&self) -> u64 {
@@ -117,8 +116,6 @@ impl MemoryObject for KeptPages {
         }
     }
 
-    /// Only private mappings of it have come along, and nobody can open the
-    /// file.
     fn writable(&self) -> bool {
         false
     }
@@ -148,29 +145,31 @@ fn frames_of(run: &Run) -> impl Iterator<Item = PhysAddr> {
 pub struct Objects(Vec<(u32, One)>);
 
 enum One {
-    Kept(Arc<KeptPages>),
+    Vdso(Arc<KeptPages>),
     Memory(Arc<SharedAnonymous>),
+    File(Arc<FileObject>),
 }
 
 impl Objects {
-    /// Those that are read only.
-    pub fn kept(&self) -> impl Iterator<Item = &Arc<KeptPages>> {
+    /// Those that are a vDSO.
+    pub fn vdsos(&self) -> impl Iterator<Item = &Arc<KeptPages>> {
         self.0.iter().filter_map(|(_, object)| match object {
-            One::Kept(pages) => Some(pages),
-            One::Memory(_) => None,
+            One::Vdso(pages) => Some(pages),
+            One::Memory(_) | One::File(_) => None,
         })
     }
 
     fn get(&self, number: u32) -> Result<Arc<dyn MemoryObject>, Errno> {
         let at = self.0.binary_search_by_key(&number, |(number, _)| *number);
         Ok(match &self.0[at.map_err(|_| Errno::EINVAL)?].1 {
-            One::Kept(pages) => pages.clone(),
+            One::Vdso(pages) => pages.clone(),
             One::Memory(memory) => memory.clone(),
+            One::File(file) => file.clone(),
         })
     }
 }
 
-pub fn objects(record: &Record, own: Own<'_>) -> Result<Objects, Errno> {
+pub fn objects(record: &Record, find: Find<'_>, own: Own<'_>) -> Result<Objects, Errno> {
     let mut objects = list_of(record.objects.len())?;
     for object in &record.objects {
         let runs = || record.runs_of(Owner::Object(object.number));
@@ -188,19 +187,25 @@ pub fn objects(record: &Record, own: Own<'_>) -> Result<Objects, Errno> {
                 let memory = SharedAnonymous::arrived(pages, *writable, frames);
                 One::Memory(Arc::new(memory))
             }
-            Contents::File(_) | Contents::Vdso(_) => {
+            Contents::File(place) => One::File(Arc::new(mapped(find(place)?)?)),
+            Contents::Vdso(version) => {
                 let mut all = Vec::new();
                 for some in runs() {
                     make_room(&mut all, some.len())?;
                     all.extend_from_slice(some);
                 }
-                let pages = KeptPages::new(object.contents.clone(), object.len, all, own);
-                One::Kept(Arc::new(pages))
+                let pages = KeptPages::new(*version, object.len, all, own);
+                One::Vdso(Arc::new(pages))
             }
         };
         objects.push((object.number, made));
     }
     Ok(Objects(objects))
+}
+
+/// The file at `path` as a private mapping has it.
+fn mapped(path: Path) -> Result<FileObject, Errno> {
+    FileObject::new(OpenFile::regular(path, OpenFlags::O_RDONLY)?, false)
 }
 
 /// The frames that several address spaces have, with a reference to each until
@@ -236,9 +241,13 @@ pub fn space(
     record: &Record,
     space: &Space,
     objects: &Objects,
+    find: Find<'_>,
     own: Own<'_>,
 ) -> Result<AddressSpace, Errno> {
     let mut made = AddressSpace::arrived(space)?;
+    if let Some(place) = &space.executable {
+        made.image.exe = Some(find(place)?.run()?);
+    }
     for mapping in &space.mappings {
         made.insert(mapping_of(mapping, objects)?);
     }
@@ -260,18 +269,29 @@ fn mapping_of(mapping: &Mapping, objects: &Objects) -> Result<Vma, Errno> {
         first_page,
         name,
     } = mapping;
+    let protection = Protection::from_prot(ProtFlags(protection.0));
+    let object = match *object {
+        0 => None,
+        number => Some(objects.get(number)?),
+    };
+    if let Some(object) = object
+        .as_ref()
+        .filter(|_| protection.contains(Protection::EXEC))
+    {
+        object.will_run();
+    }
     Ok(Vma {
         start: VirtAddr::new(*start),
         end: VirtAddr::new(*end),
-        protection: Protection::from_prot(ProtFlags(protection.0)),
+        protection,
         sharing: match is_shared {
             true => Sharing::Shared,
             false => Sharing::Private,
         },
-        backing: match *object {
-            0 => Backing::Anonymous,
-            number => Backing::Object {
-                object: objects.get(number)?,
+        backing: match object {
+            None => Backing::Anonymous,
+            Some(object) => Backing::Object {
+                object,
                 first_page: *first_page,
             },
         },
@@ -293,12 +313,13 @@ fn traits_of(marks: Marks) -> Traits {
 }
 
 impl AddressSpace {
-    /// One without its mappings.
+    /// One without its mappings and its program.
     fn arrived(space: &Space) -> Result<Self, Errno> {
         // Without `..`, as whoever adds a field has to see to it here.
         let Space {
             number: _,
-            executable,
+            // The caller finds it.
+            executable: _,
             stack_top,
             below_strings,
             mmap_top,
@@ -338,7 +359,6 @@ impl AddressSpace {
         made.counts = Counts::arrived(*most_pages);
         made.image = Image {
             exe: None,
-            last_name: executable.0.clone(),
             args: arguments[0]..arguments[1],
             env: environment[0]..environment[1],
             auxv: auxv.0.clone(),

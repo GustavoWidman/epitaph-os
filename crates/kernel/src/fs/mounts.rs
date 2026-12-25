@@ -110,7 +110,7 @@ impl<T: OnDisk> Mount<T> {
     }
 
     /// Another mount of `of`, unless its last unmount shuts it down.
-    fn another(of: &Arc<T>) -> Option<Self> {
+    pub(super) fn another(of: &Arc<T>) -> Option<Self> {
         let kept = {
             let mut state = of.mounts().state.lock();
             if state.count == 0 && state.kept.is_none() {

@@ -6,9 +6,9 @@ use alloc::{sync::Arc, vec::Vec};
 use abi::Errno;
 use handover::{
     parts::{self, Descriptor, Line, To},
-    Bytes, Record,
+    Record,
 };
-use vfs::{FdTable, OpenFile, Path};
+use vfs::{FdTable, OpenFile};
 
 use super::shared::Shared;
 use crate::{
@@ -18,6 +18,7 @@ use crate::{
         memory::{list_of, push},
         programs::refused,
     },
+    mm::user::leave::Locate,
     pipe::{
         self,
         record::{end_of, Ends},
@@ -38,12 +39,11 @@ struct Behind {
 }
 
 /// Adds all `tables` to `record`, with the files in them and the terminals of
-/// those and of the `processes`, which it returns. The names of files are as
-/// seen from `top`.
+/// those and of the `processes`, which it returns.
 pub fn add(
     tables: &Shared<FdTable>,
     processes: &[Arc<Process>],
-    top: &Path,
+    locate: Locate<'_>,
     record: &mut Record,
 ) -> Result<Shared<Terminal>, Errno> {
     let all = tables.all();
@@ -52,7 +52,10 @@ pub fn add(
     let behind = Behind::of(&files, processes)?;
     behind.add(&files, record)?;
     for (number, file) in files.all() {
-        push(&mut record.files, recorded(file, number, top, &behind)?)?;
+        push(
+            &mut record.files,
+            recorded(file, number, &mut *locate, &behind)?,
+        )?;
     }
     for (number, table) in tables.all() {
         let mut descriptors = Vec::new();
@@ -121,15 +124,16 @@ impl Behind {
 fn recorded(
     file: &OpenFile,
     number: u32,
-    top: &Path,
+    locate: Locate<'_>,
     behind: &Behind,
 ) -> Result<parts::File, Errno> {
     let to = if let Some(on_terminal) = file.ops_as::<TerminalFile>() {
         let path = file.path();
         let path = path.ok_or_else(|| refused(&"a terminal without a name"))?;
         To::Line(Line {
-            name: Bytes(path.name_from(top)),
+            place: locate(path)?,
             terminal: behind.terminals.number_of(on_terminal.terminal())?,
+            outlives_hangup: on_terminal.outlives_hangup(),
         })
     } else if file.path().is_some() {
         return Err(refused(&"a file with a name that is no terminal"));

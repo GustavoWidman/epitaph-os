@@ -158,6 +158,12 @@ impl<T: Clone> Tree<T> {
         tree
     }
 
+    /// Whether it is as [`Tree::new`] made it, but for who is in it.
+    pub fn is_unused(&self) -> bool {
+        let root = &self.groups[&ROOT];
+        self.groups.len() == 1 && root.subtree_control == Controllers::NONE
+    }
+
     fn insert(&mut self, handle: T, parent: Option<Id>, name: Vec<u8>, freezing: bool) -> Id {
         let id = self.next;
         self.next += 1;

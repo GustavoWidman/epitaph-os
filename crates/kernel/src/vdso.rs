@@ -19,7 +19,7 @@ use core::{
 };
 
 use abi::Errno;
-use handover::{note::VDSO_DATA, parts::Contents};
+use handover::note::VDSO_DATA;
 use spin::Once;
 
 use crate::{
@@ -217,22 +217,16 @@ pub fn init() {
 /// Those of earlier kernels that programs have mapped since.
 static KEPT: Once<Vec<(Arc<KeptPages>, &'static Data)>> = Once::new();
 
-/// Whether this kernel can write the data page of `pages`, if they are a vDSO.
+/// Whether this kernel can write the data page of `pages`.
 pub fn knows(pages: &KeptPages) -> bool {
-    match pages.contents() {
-        Contents::Vdso(version) => {
-            (VDSO_DATA.oldest.into()..=VDSO_DATA.newest.into()).contains(version)
-        }
-        Contents::File(_) | Contents::Memory(_) => true,
-    }
+    (VDSO_DATA.oldest.into()..=VDSO_DATA.newest.into()).contains(&pages.version())
 }
 
-/// Goes on with those of `objects` that are the vDSO of an earlier kernel, as
-/// their programs have looked up its functions. This kernel [knows](knows)
-/// them all. Runs once, before the programs do.
-pub fn keep<'a>(objects: impl Iterator<Item = &'a Arc<KeptPages>>) {
-    let is_vdso = |pages: &&Arc<KeptPages>| matches!(pages.contents(), Contents::Vdso(_));
-    let kept = objects.filter(is_vdso).filter_map(|pages| {
+/// Goes on with those of earlier kernels, `all`, as their programs have looked
+/// up the functions in them. This kernel [knows](knows) them all. Runs once,
+/// before the programs do.
+pub fn keep<'a>(all: impl Iterator<Item = &'a Arc<KeptPages>>) {
+    let kept = all.filter_map(|pages| {
         // SAFETY: the data page comes first, and stays with `pages`, which
         // stay with `KEPT`.
         let data = unsafe { Data::at(pages.first()?) };
@@ -299,10 +293,7 @@ pub fn recorded(serial: u64) -> Option<(u32, u64)> {
 /// The versions of the data pages that programs may have.
 pub fn versions() -> Vec<u16> {
     let kept = KEPT.get().into_iter().flatten();
-    let kept = kept.filter_map(|(pages, _)| match pages.contents() {
-        Contents::Vdso(version) => u16::try_from(*version).ok(),
-        Contents::File(_) | Contents::Memory(_) => None,
-    });
+    let kept = kept.filter_map(|(pages, _)| u16::try_from(pages.version()).ok());
     kept.chain([VDSO_DATA.newest]).collect()
 }
 

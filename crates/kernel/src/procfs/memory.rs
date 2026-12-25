@@ -471,10 +471,6 @@ impl Sizes {
                     let of_program = match &vma.backing {
                         Backing::Object { object, .. } => match (object.file(), program) {
                             (Some(file), Some(program)) => file.same(program),
-                            // Both went with the last kernel.
-                            (None, None) => object
-                                .kept()
-                                .is_some_and(|kept| kept.is_file(&space.image().last_name)),
                             _ => false,
                         },
                         Backing::Anonymous => false,

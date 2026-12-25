@@ -1,21 +1,20 @@
 //! The memory of a program in the form that the next kernel reads. The pages
 //! stay where they are. The record names those that are the program's alone,
-//! and of each file that it maps all pages that a mapping covers, as the next
-//! kernel has no file to read them from.
+//! and says of each file that it maps where that is.
 
 use alloc::{sync::Arc, vec::Vec};
 
 use abi::Errno;
 use handover::{
-    parts::{Contents, Mapping, Marks, Name, Object, Owner, Protection as Rights, Space},
-    sort_by_key, Bytes,
+    parts::{Contents, Mapping, Marks, Name, Object, Owner, Place, Protection as Rights, Space},
+    sort_by_key, Record,
 };
-use vfs::{ahead::Nearby, Path};
+use vfs::Path;
 
 use super::{
     layout::Layout,
     object::{is_guard, zero_page, SharedAnonymous},
-    AddressSpace, Backing, Fault, Image, MemoryObject, Sharing, Traits, Vma, VmaName,
+    AddressSpace, Backing, Image, MemoryObject, Sharing, Traits, Vma, VmaName,
 };
 use crate::{
     kexec::{
@@ -37,87 +36,87 @@ const PAGE: u64 = PAGE_SIZE as u64;
 /// The pages that one last-level table has.
 const IN_TABLE: usize = (TABLE_SPAN / PAGE) as usize;
 
-/// The objects that mappings show. Each has its place in the list, counted
-/// from 1, for its number.
+/// Says where in the tree of files one is.
+pub type Locate<'a> = &'a mut dyn FnMut(&Path) -> Result<Place, Errno>;
+
+/// The objects that mappings show, by [`MemoryObject::serial`] in rising order.
+/// A file that was mapped under two names is there twice.
 #[derive(Default)]
-pub struct Objects {
-    all: Vec<Object>,
-    /// [`MemoryObject::serial`] of each, in rising order.
-    serials: Vec<u64>,
+pub struct Objects(Vec<Known>);
+
+struct Known {
+    serial: u64,
+    name: Option<Path>,
+    number: u32,
+}
+
+impl Known {
+    fn is(&self, object: &dyn MemoryObject) -> bool {
+        let is_named = match (&self.name, object.file()) {
+            (Some(own), Some(name)) => own.same(name),
+            (own, name) => own.is_none() && name.is_none(),
+        };
+        self.serial == object.serial() && is_named
+    }
 }
 
 impl Objects {
-    pub fn into_all(self) -> Vec<Object> {
-        self.all
-    }
-
     fn number_of(&self, object: &dyn MemoryObject) -> Option<u32> {
-        let at = self.serials.binary_search(&object.serial()).ok()?;
-        Some(self.all[at].number)
+        let serial = object.serial();
+        let first = self.0.partition_point(|known| known.serial < serial);
+        let same = self.0[first..].iter();
+        let mut same = same.take_while(|known| known.serial == serial);
+        Some(same.find(|known| known.is(object))?.number)
     }
 }
 
-/// The pages of an object that one mapping covers.
-struct Covered {
-    object: Arc<dyn MemoryObject>,
-    first: u64,
-    end: u64,
-}
-
-impl Covered {
-    fn by(vma: &Vma) -> Option<Self> {
-        match &vma.backing {
-            Backing::Anonymous => None,
-            Backing::Object { object, first_page } => Some(Self {
-                object: object.clone(),
-                first: *first_page,
-                end: first_page + vma.pages(),
-            }),
-        }
-    }
-}
-
-/// Brings all pages that the mappings of all `spaces` cover of a file into
-/// memory, and keeps them, and those of memory that they share. The names of
-/// files are as seen from `top`.
-pub fn objects(spaces: &[Arc<Mm>], top: &Path, kept: &mut Kept) -> Result<Objects, Errno> {
+/// Adds to `record` what the mappings of all `spaces` show, and keeps the pages
+/// of those that are no files.
+pub fn objects(
+    spaces: &[Arc<Mm>],
+    locate: Locate<'_>,
+    record: &mut Record,
+    kept: &mut Kept,
+) -> Result<Objects, Errno> {
     let mut objects = Objects::default();
-    let covered = covered(spaces)?;
-    let is_same = |one: &Covered, next: &Covered| one.object.serial() == next.object.serial();
-    for same in covered.chunk_by(is_same) {
-        let object = &*same[0].object;
-        let number = objects.all.len() as u32 + 1;
-        let (contents, len) = contents_of(object, top)?;
-        let owner = Owner::Object(number);
-        // A mapping of memory may get longer than it is.
-        let same = match object.memory() {
-            Some(memory) => {
-                keep_memory(memory, &owner, kept)?;
-                &[]
-            }
-            None => same,
-        };
-        let mut next = 0;
-        for Covered { first, end, .. } in same {
-            for index in next.max(*first)..len.div_ceil(PAGE).min(*end) {
-                if let Some(frame) = bring(object, index)? {
-                    let added = kept.add(&owner, index, Page::Frame(frame), false);
-                    frame::put_frames(frame);
-                    added?;
-                }
-                reschedule_if_needed();
-            }
-            next = next.max(*end);
+    for object in mapped(spaces)? {
+        let object = &*object;
+        if objects.number_of(object).is_some() {
+            continue;
         }
-        push(
-            &mut objects.all,
-            Object {
-                number,
-                contents,
-                len,
-            },
-        )?;
-        push(&mut objects.serials, object.serial())?;
+        let number = record.objects.last().map_or(0, |last| last.number) + 1;
+        let owner = Owner::Object(number);
+        let (contents, len) = if let Some(memory) = object.memory() {
+            keep_memory(memory, &owner, kept)?;
+            let contents = Contents::Memory(memory.writable());
+            (contents, memory.pages() * PAGE)
+        } else if let Some((version, len)) = vdso_of(object) {
+            for index in 0..len.div_ceil(PAGE) {
+                let frame = object.frame(index, false);
+                let frame = frame.map_err(|_| refused(&"a vDSO that is not whole"))?;
+                let added = kept.add(&owner, index, Page::Frame(frame), false);
+                frame::put_frames(frame);
+                added?;
+            }
+            (Contents::Vdso(version), len)
+        } else if let (Some(name), Some(_)) = (object.file(), object.open_file()) {
+            (Contents::File(locate(name)?), 0)
+        } else {
+            return Err(refused(&"a mapping of what is no file"));
+        };
+        let object_of_record = Object {
+            number,
+            contents,
+            len,
+        };
+        push(&mut record.objects, object_of_record)?;
+        let known = Known {
+            serial: object.serial(),
+            name: object.file().cloned(),
+            number,
+        };
+        push(&mut objects.0, known)?;
+        reschedule_if_needed();
     }
     Ok(objects)
 }
@@ -139,85 +138,47 @@ fn keep_memory(memory: &SharedAnonymous, owner: &Owner, kept: &mut Kept) -> Resu
     Ok(())
 }
 
-/// What each mapping covers, by object and then by page.
-fn covered(spaces: &[Arc<Mm>]) -> Result<Vec<Covered>, Errno> {
-    let mut all = Vec::new();
+/// What the mappings show, by [`MemoryObject::serial`] and with many of them
+/// more than once.
+fn mapped(spaces: &[Arc<Mm>]) -> Result<Vec<Arc<dyn MemoryObject>>, Errno> {
+    let mut all: Vec<Arc<dyn MemoryObject>> = Vec::new();
     for mm in spaces {
         make_room(&mut all, mm.with(|space| space.vmas.len()))?;
         mm.with(|space| {
-            let mut covered = space.vmas().filter_map(Covered::by);
-            covered.try_for_each(|covered| push(&mut all, covered))
+            space.vmas().try_for_each(|vma| match &vma.backing {
+                Backing::Object { object, .. } => push(&mut all, object.clone()),
+                Backing::Anonymous => Ok(()),
+            })
         })?;
         reschedule_if_needed();
     }
-    sort_by_key(&mut all, |covered: &Covered| {
-        (covered.object.serial(), covered.first)
-    });
+    sort_by_key(&mut all, |object| object.serial());
     Ok(all)
 }
 
-fn contents_of(object: &dyn MemoryObject, top: &Path) -> Result<(Contents, u64), Errno> {
-    if let Some((version, len)) = vdso::recorded(object.serial()) {
-        return Ok((Contents::Vdso(version), len));
-    }
-    if let Some(memory) = object.memory() {
-        let contents = Contents::Memory(memory.writable());
-        return Ok((contents, memory.pages() * PAGE));
-    }
-    if let Some(kept) = object.kept() {
-        return Ok((kept.contents().clone(), kept.bytes()));
-    }
-    match (object.file(), object.inode()) {
-        (Some(file), Some(inode)) => {
-            let name = Bytes(file.name_from(top));
-            Ok((Contents::File(name), inode.metadata().size))
-        }
-        _ => Err(refused(&"a mapping of what is no file")),
-    }
-}
-
-/// Page `index` with a reference for the caller, or `None` for one of zeroes
-/// that the object does not have.
-fn bring(object: &dyn MemoryObject, index: u64) -> Result<Option<PhysAddr>, Errno> {
-    loop {
-        let why = match object.frame(index, false) {
-            Ok(frame) if frame == zero_page() => return Ok(None),
-            Ok(frame) => return Ok(Some(frame)),
-            Err(Fault::Missing) => match object.load(index, Nearby::Following) {
-                Ok(()) => continue,
-                Err(why) => why,
-            },
-            Err(why) => why,
-        };
-        return Err(match why {
-            Fault::OutOfMemory => Errno::ENOMEM,
-            Fault::Unmapped | Fault::Forbidden | Fault::Bus | Fault::Missing => {
-                refused(&"a page of a file that cannot be read")
-            }
-        });
-    }
+/// The version and the length of the vDSO, if `object` is one, this kernel's or
+/// that of an earlier one.
+fn vdso_of(object: &dyn MemoryObject) -> Option<(u32, u64)> {
+    let earlier = || object.kept().map(|kept| (kept.version(), kept.bytes()));
+    vdso::recorded(object.serial()).or_else(earlier)
 }
 
 /// The address space of `mm` with the number `number`, but for what `mm` says
-/// of it besides, which is 0 here. Keeps the pages that are its own.
+/// of it besides, which is 0 here. Keeps the pages that are its own. Its
+/// program is in the file at `executable`.
 pub fn space(
     mm: &Mm,
     number: u32,
+    executable: Option<Place>,
     objects: &Objects,
-    top: &Path,
     kept: &mut Kept,
 ) -> Result<Space, Errno> {
-    let (exe, last_name) = mm.with(|space| {
-        let Image { exe, last_name, .. } = &space.image;
-        (exe.clone(), last_name.clone())
-    });
-    let executable = exe.map_or(last_name, |exe| exe.name_from(top));
     let mut mappings = list_of(mm.with(|space| space.vmas.len()))?;
     let space = mm.with(|space| {
         for vma in space.vmas() {
             push(&mut mappings, mapping(vma, objects)?)?;
         }
-        space.recorded(number, Bytes(executable), mappings)
+        space.recorded(number, executable, mappings)
     })?;
     let owner = Owner::Space(number);
     let mut at = 0;
@@ -235,25 +196,28 @@ pub fn space(
     Ok(space)
 }
 
-/// Fails if a frame that `mm` has in place is not `marked`, by its number.
-/// That finds a kind of page that [`space`] does not know to be one.
+/// Fails if a frame that `mm` has in place is not `marked`, by its number, and
+/// no file has it, which the next kernel reads again. That finds a kind of page
+/// that [`space`] does not know to be one.
 pub fn check(mm: &Mm, marked: impl Fn(u64) -> bool) -> Result<(), Errno> {
     let mut at = 0;
     while at < USER_END {
         at = mm.with(|space| {
-            space.look_at_table(at, |entry| match entry {
-                // It went there after its frame was kept.
-                Entry::Swapped(_) => Ok(()),
-                Entry::Page(leaf) => {
-                    let frame = leaf.frame();
-                    let is_special = is_guard(frame) || frame == zero_page();
-                    match is_special || marked(frame.pfn() as u64) {
-                        true => Ok(()),
-                        false => Err(refused(&format_args!(
-                            "nobody keeps the page at {:#x}",
-                            leaf.virt.as_u64()
-                        ))),
-                    }
+            let mut last = None;
+            space.look_at_table(at, |entry| {
+                let Entry::Page(leaf) = &entry else {
+                    // It went there after its frame was kept.
+                    return Ok(());
+                };
+                let (virt, frame) = (leaf.virt.as_u64(), leaf.frame());
+                let is_special = is_guard(frame) || frame == zero_page();
+                if is_special || marked(frame.pfn() as u64) {
+                    return Ok(());
+                }
+                let vma = vma_of(space, &mut last, &entry)?;
+                match shown_by(vma, virt) {
+                    Some((object, index)) if is_of_file(object, index, frame) => Ok(()),
+                    _ => Err(refused(&format_args!("nobody keeps the page at {virt:#x}"))),
                 }
             })
         })?;
@@ -303,18 +267,35 @@ fn keep(
         false if frame::page_info(frame).refcount() > 1 => Page::Copied(frame),
         false => Page::Frame(frame),
     };
-    match &vma.backing {
-        Backing::Anonymous => {}
-        Backing::Object { object, first_page } => {
-            let number = objects.number_of(&**object).ok_or(Errno::EAGAIN)?;
-            let index = first_page + (virt - vma.start.as_u64()) / PAGE;
-            let of_object = kept.frame_of(&Owner::Object(number), index);
-            if of_object == Some(frame.pfn() as u64) {
-                return Ok(());
-            }
+    if let Some((object, index)) = shown_by(vma, virt) {
+        let number = objects.number_of(object).ok_or(Errno::EAGAIN)?;
+        let own = kept.frame_of(&Owner::Object(number), index);
+        if own == Some(frame.pfn() as u64) || is_of_file(object, index, frame) {
+            return Ok(());
         }
     }
     kept.add(owner, virt / PAGE, what, virt == vma.start.as_u64())
+}
+
+/// The object that `vma` shows at `virt`, and which page of it.
+fn shown_by(vma: &Vma, virt: u64) -> Option<(&dyn MemoryObject, u64)> {
+    match &vma.backing {
+        Backing::Anonymous => None,
+        Backing::Object { object, first_page } => {
+            let index = first_page + (virt - vma.start.as_u64()) / PAGE;
+            Some((&**object, index))
+        }
+    }
+}
+
+/// Whether `frame` is page `index` of the file that `object` is of, which the
+/// next kernel finds there.
+fn is_of_file(object: &dyn MemoryObject, index: u64, frame: PhysAddr) -> bool {
+    let mut is_its = false;
+    if object.file().is_some() {
+        object.frames_in(index..index + 1, &mut |_, own| is_its |= own == frame);
+    }
+    is_its
 }
 
 impl AddressSpace {
@@ -343,7 +324,7 @@ impl AddressSpace {
     fn recorded(
         &self,
         number: u32,
-        executable: Bytes,
+        executable: Option<Place>,
         mappings: Vec<Mapping>,
     ) -> Result<Space, Errno> {
         // Without `..`, as whoever adds a field has to see to it here.
@@ -378,9 +359,8 @@ impl AddressSpace {
             has_translator: _,
         } = *layout;
         let Image {
-            // Its name is `executable`.
+            // It is at `executable`.
             exe: _,
-            last_name: _,
             args,
             env,
             auxv,

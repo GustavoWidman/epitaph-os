@@ -16,8 +16,11 @@ use core::sync::atomic::Ordering;
 
 use ext4::{Filesystem, NoResume, Rest, Unlinked};
 use handover::{parts::DiskFilesystem, Record};
+use vfs::{FileSystem, Inode};
 
-use super::{now, share, source_of, start, Ext4Fs, MountOptions, Node, Source};
+use super::{
+    super::mounts::Mount, now, share, source_of, start, Ext4Fs, MountOptions, Node, Source,
+};
 use crate::{
     block::{self, known, BlockDevice, BlockFile},
     cgroup::memory::ForAll,
@@ -36,6 +39,26 @@ pub struct Resumed {
     fs: Arc<Ext4Fs>,
 }
 
+impl Resumed {
+    /// Another mount of it.
+    pub fn mount(&self) -> Option<Arc<dyn FileSystem>> {
+        let shared = Mount::another(self.fs.shared.filesystem())?;
+        let root = self.fs.root.clone();
+        Some(Arc::new(Ext4Fs { shared, root }))
+    }
+
+    /// The file with this number, whether or not it has a name.
+    pub fn inode(&self, number: u64) -> Option<Arc<dyn Inode>> {
+        let mut unnamed = self.unnamed.iter();
+        if let Some(node) = unnamed.find(|node| u64::from(node.ino) == number) {
+            return Some(node.clone());
+        }
+        let node = Node::get(self.fs.shared.filesystem(), number.try_into().ok()?);
+        let node = node.ok()?;
+        (node.metadata().nlink != 0).then_some(node as _)
+    }
+}
+
 #[cfg(feature = "ktest")]
 impl Resumed {
     pub fn filesystem(&self) -> &Arc<Ext4Fs> {
@@ -51,17 +74,19 @@ impl Resumed {
 }
 
 /// Goes on with all filesystems in `record`, of which each comes before those
-/// that it is on. There is no way back: if that fails, the machine stops with the
-/// reason, and its disks are at rest.
-pub fn all(record: &Record) -> Vec<Resumed> {
+/// that it is on, and returns them with their numbers. There is no way back:
+/// if that fails, the machine stops with the reason, and its disks are at
+/// rest.
+pub fn all(record: &Record) -> Vec<(u32, Resumed)> {
     let free = mm::stats().free_bytes;
     let lower_first = record.disk_filesystems.iter().rev();
     let resumed = lower_first.map(|part| {
         let resumed = known::find(part).and_then(|device| one(device, part));
-        resumed.unwrap_or_else(|why| {
+        let resumed = resumed.unwrap_or_else(|why| {
             let disk = name_of(part);
             fail(format_args!("cannot go on with the files of {disk}: {why}"))
-        })
+        });
+        (part.number, resumed)
     });
     let resumed: Vec<_> = resumed.collect();
     known::all_are_found();

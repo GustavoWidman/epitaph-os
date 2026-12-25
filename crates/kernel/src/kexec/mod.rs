@@ -28,7 +28,7 @@ use crate::cmdline;
 use crate::{
     arch::kexec::{mask_lines, quiet_cpu, quiet_platform},
     block::Shutdown,
-    console, device, fatal,
+    console, device, fatal, fs,
     fs::ext4::rest::{self, Rest},
     kprintln, log,
     namespace::UtsNs,
@@ -283,8 +283,9 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
     let rest = still.files.insert(rest::begin()?);
     still.clock = Some(wall::hold());
     let everybody = Everybody::at_rest(freeze, current.task())?;
-    let programs = process::leave::programs(everybody, &UtsNs::current(), changed)?;
-    Ok(programs.with_files(rest.take_parts()))
+    let mounts = fs::vfs().mounts();
+    let names = UtsNs::current();
+    process::leave::programs(everybody, &names, changed, mounts, rest.take_parts())
 }
 
 /// The settings that somebody changed. Fails with `EBUSY` if something stands in

@@ -55,6 +55,11 @@ impl SysFs {
         });
         Arc::new(SysFs { root })
     }
+
+    /// Whether it has the interfaces of the first namespace.
+    pub fn is_of_host(&self) -> bool {
+        self.root.tree.net == Net::INITIAL
+    }
 }
 
 impl FileSystem for SysFs {

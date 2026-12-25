@@ -1,8 +1,8 @@
 //! What keeps programs from going on under the next kernel. The record of
 //! them that the next one takes holds processes with their threads and their
-//! memory, on serial lines and an initramfs, and pipes and the like between
-//! them. Whatever else there is stands in the way, and each thing gets a line
-//! here.
+//! memory, the mounts with the places that they have files at, and the serial
+//! lines, pipes and the like that they have open. Whatever else there is stands
+//! in the way, and each thing gets a line here.
 //!
 //! The patterns here name every field and have no `..`. A new field does not
 //! compile until it stands with those that the record has, with those that
@@ -13,11 +13,11 @@ use core::{fmt::Display, iter, mem};
 
 use ::cgroup::ROOT;
 use abi::Errno;
-use vfs::{FdTable, FsContext, OpenFile, Path};
+use vfs::{FdTable, FsContext, OpenFile};
 
 use super::{seccomp::Mode, Controls, Life, Mm, Process, Thread};
 use crate::{
-    block, dev,
+    block,
     eventfd::EventFd,
     fs,
     kexec::memory::list_of,
@@ -282,9 +282,9 @@ fn look_at_places(
         // The record has the third, the umask.
         let (root, working, _) = fs.all();
         for (what, path) in [("root", root), ("working", working)] {
-            if !path.same(&top) {
+            if let Some(why) = fs::places::in_the_way(&path) {
                 let name = shown(&path.name_from(&top));
-                lines.add(format_args!("its {what} directory is {name}"));
+                lines.add(format_args!("its {what} directory {name} is on {why}"));
             }
         }
     }
@@ -297,29 +297,17 @@ fn look_at_machine(namespaces: &Namespaces, lines: &mut Lines<'_>) {
     lines.add_if(bpf::has_programs(), "there are BPF programs");
 }
 
-/// The next kernel mounts its initramfs and devtmpfs, and nothing else.
+/// Those that the next kernel cannot make again.
 fn look_at_mounts(namespaces: &Namespaces, lines: &mut Lines<'_>) {
     let top = &namespaces.mounts.root();
-    lines.add_if(!fs::is_initramfs(top), "the root is no initramfs");
     let mut others = Vec::new();
-    let mut has_devices = false;
     namespaces.mounts.visit_roots(|path| {
-        if path.same(top) {
-            return;
+        if let Some(why) = fs::places::in_the_way(path) {
+            others.push((path.name_from(top), path.filesystem_name(), why));
         }
-        let name = path.name_from(top);
-        if name == b"/dev" && path.filesystem_name() == "devtmpfs" && !has_devices {
-            has_devices = true;
-            return;
-        }
-        // The empty one that every kernel has its root on.
-        if name == b"/" && path.filesystem_name() == "nullfs" {
-            return;
-        }
-        others.push(name);
     });
-    for name in others {
-        lines.add(format_args!("{} is mounted", shown(&name)));
+    for (name, kind, why) in others {
+        lines.add(format_args!("{}, of type {kind}, is {why}", shown(&name)));
     }
 }
 
@@ -385,11 +373,11 @@ pub(super) fn open_files(files: &FdTable) -> impl Iterator<Item = (i32, Arc<Open
 /// What the record has no place for in an open file, whose name is one from the
 /// root of `fs`.
 fn why_no_file(file: &OpenFile, fs: &FsContext) -> Option<String> {
-    let (root, ..) = fs.all();
     let why = match file.ops_as::<TerminalFile>() {
-        Some(on_terminal) => why_no_line(file, &on_terminal, &root).map(String::from),
+        Some(on_terminal) => why_no_line(&on_terminal).map(String::from),
         None if is_kept(file) => None,
         None => {
+            let (root, ..) = fs.all();
             let name = file.path().map(|path| path.name_from(&root));
             let name = name.unwrap_or_else(|| file.anonymous_name());
             Some(format!("leads to {}", shown(&name)))
@@ -399,18 +387,14 @@ fn why_no_file(file: &OpenFile, fs: &FsContext) -> Option<String> {
     why.or_else(|| has_more().then(|| "has a lock, or somebody to signal".into()))
 }
 
-fn why_no_line(file: &OpenFile, on_terminal: &TerminalFile, root: &Path) -> Option<&'static str> {
+fn why_no_line(on_terminal: &TerminalFile) -> Option<&'static str> {
     if !on_terminal.terminal().is_on_line() {
         return Some("is on a terminal that is no serial line");
     }
     if on_terminal.hung_up() {
         return Some("is of a terminal that hung up");
     }
-    // The next kernel opens it by its name, when it can no longer refuse.
-    let is_there_anew =
-        |path: &Path| dev::is_there_anew(&path.name_from(root), path.metadata().rdev);
-    let has_name = file.path().is_some_and(is_there_anew);
-    (!has_name).then_some("is on a serial line, but not by the line's own name")
+    None
 }
 
 /// Whether the record has a place for what `file` leads to, which is not a
@@ -481,9 +465,14 @@ fn why_not(vma: &Vma) -> Option<&'static str> {
         _ if *sharing == Sharing::Shared => Some("is mapped as shared"),
         Backing::Anonymous => None,
         Backing::Object { object, .. } if object.kept().is_some() => None,
-        Backing::Object { object, .. } => match object.file() {
-            Some(file) if fs::is_initramfs(file) => None,
-            _ => Some("maps what is no file of the initramfs"),
+        Backing::Object { object, .. } => match (object.file(), object.open_file()) {
+            (Some(_), Some(open)) if open.has_attachments() => {
+                Some("maps a file with a lock, or with somebody to signal")
+            }
+            (Some(file), Some(_)) => {
+                fs::places::in_the_way(file).map(|_| "maps a file that the next kernel cannot find")
+            }
+            _ => Some("maps what is no file"),
         },
     }
 }

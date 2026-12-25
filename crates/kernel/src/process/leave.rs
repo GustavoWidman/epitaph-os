@@ -15,10 +15,10 @@ use core::{
 use abi::Errno;
 use cred::Cred;
 use handover::{
-    parts::{self, Machine, Setting, Space},
+    parts::{self, DiskFilesystem, Machine, Place, Setting, Space},
     sort_by_key, Bytes, Record,
 };
-use vfs::{FdTable, FsContext, Path};
+use vfs::{places, FdTable, FsContext, MountNs, Path};
 
 use self::shared::Shared;
 use super::{
@@ -29,14 +29,14 @@ use super::{
 use crate::{
     arch::{CurrentArch, Debug, Registers, UserFrame},
     eventfd,
-    fs::nameless,
+    fs::{self, nameless, places::Filesystems},
     ipc::sem::Undo,
     kexec::{
         kept::Kept,
         memory::push,
         programs::{refused, Holding},
     },
-    mm::user,
+    mm::user::{self, leave::Locate},
     namespace::UtsNs,
     random,
     sched::{self, Task},
@@ -140,13 +140,12 @@ struct Numbers {
 
 impl Numbers {
     /// Adds the files and terminals of `all` to `record`, as those of the
-    /// terminals are found through the files. Files have their names from
-    /// `top`.
-    fn of(all: &Everybody, top: &Path, record: &mut Record) -> Result<Self, Errno> {
+    /// terminals are found through the files.
+    fn of(all: &Everybody, locate: Locate<'_>, record: &mut Record) -> Result<Self, Errno> {
         let threads = || all.threads.iter().filter_map(|leaving| leaving.task.user());
         let processes = || all.processes.iter();
         let tables = Shared::of(threads().filter_map(Thread::live_files))?;
-        let terminals = files::add(&tables, &all.processes, top, record)?;
+        let terminals = files::add(&tables, &all.processes, locate, record)?;
         let of_threads = threads().map(Thread::own_cred);
         let of_processes = processes().map(|process| process.cred());
         Ok(Self {
@@ -215,17 +214,51 @@ impl<'a> Families<'a> {
     }
 }
 
-/// The record of `all`, on a machine whose names are in `uts` and whose changed
-/// settings are these, in which [`super::survey`] found nothing in the way.
-pub fn programs(mut all: Everybody, uts: &UtsNs, settings: Vec<Setting>) -> Result<Holding, Errno> {
-    let first = all.threads.iter().find_map(|leaving| leaving.task.user());
-    let first = first.and_then(Thread::live_fs).ok_or(Errno::ESRCH)?;
-    let (top, ..) = first.all();
-    drop(first);
+/// The record of `all`, on a machine whose names are in `uts`, whose changed
+/// settings are these and whose filesystems have these `mounts`, in which
+/// [`super::survey`] found nothing in the way. Those on disks are at rest, as `on_disks` says.
+pub fn programs(
+    all: Everybody,
+    uts: &UtsNs,
+    settings: Vec<Setting>,
+    mounts: &MountNs,
+    on_disks: Vec<DiskFilesystem>,
+) -> Result<Holding, Errno> {
     let mut record = machine_only(uts);
     record.settings = settings;
+    record.disk_filesystems = on_disks;
+    with_files(record, mounts, |locate, record| add(all, locate, record))
+}
+
+/// Adds `mounts` to `record`, which has the filesystems on disks, then what
+/// `add` finds, then the memory that it returns, and the files of all that.
+pub fn with_files(
+    mut record: Box<Record>,
+    mounts: &MountNs,
+    add: impl FnOnce(Locate<'_>, &mut Record) -> Result<Vec<Arc<Mm>>, Errno>,
+) -> Result<Holding, Errno> {
+    let mut filesystems = Filesystems::of(&record)?;
+    let mut know = |filesystem: &_, is_internal| filesystems.know(filesystem, is_internal);
+    let mut places = places::Leaving::new(&mut know);
+    let in_the_way = |why| fs::places::refused_at(&mounts.root(), why);
+    places.add_tree(mounts).map_err(in_the_way)?;
+    let mut locate = |path: &Path| {
+        let place = places.place(path);
+        place.map_err(|why| fs::places::refused_at(path, why))
+    };
+    let spaces = add(&mut locate, &mut record)?;
+    let mut kept = Kept::default();
+    let shown = Shown::by(&spaces, &mut locate, &mut record, &mut kept)?;
+    let nameless = places.finish(&mut record, fs::places::next_minor());
+    let nameless = nameless.map_err(in_the_way)?;
+    filesystems.leave(nameless, &mut record, &mut kept)?;
+    memory(spaces, shown, record, kept)
+}
+
+/// Adds `all` to `record`, and returns the memory that they have.
+fn add(mut all: Everybody, locate: Locate<'_>, record: &mut Record) -> Result<Vec<Arc<Mm>>, Errno> {
     sort_by_key(&mut all.threads, Leaving::tid);
-    let numbers = Numbers::of(&all, &top, &mut record)?;
+    let numbers = Numbers::of(&all, &mut *locate, record)?;
     for (number, cred) in numbers.credentials.all() {
         push(&mut record.credentials, thread::credentials(number, cred)?)?;
     }
@@ -233,10 +266,15 @@ pub fn programs(mut all: Everybody, uts: &UtsNs, settings: Vec<Setting>) -> Resu
         let handlers = process::handlers(actions)?;
         push(&mut record.handlers, parts::Handlers { number, handlers })?;
     }
-    for (number, places) in numbers.places.all() {
-        // The survey found the others to be at the top.
-        let (_, _, umask) = places.all();
-        push(&mut record.places, parts::Places { number, umask })?;
+    for (number, own) in numbers.places.all() {
+        let (root, working, umask) = own.all();
+        let own = parts::Places {
+            number,
+            root: locate(&root)?,
+            working: locate(&working)?,
+            umask,
+        };
+        push(&mut record.places, own)?;
     }
     let families = Families::of(&all.processes, &all.threads)?;
     for process in &all.processes {
@@ -255,11 +293,11 @@ pub fn programs(mut all: Everybody, uts: &UtsNs, settings: Vec<Setting>) -> Resu
     let Everybody { processes, threads } = all;
     for leaving in threads {
         let tid = leaving.tid();
-        CurrentArch::record(&*leaving.registers()?, tid, &mut record)?;
+        CurrentArch::record(&*leaving.registers()?, tid, record)?;
         sched::reschedule_if_needed();
     }
     drop(processes);
-    memory(numbers.spaces.into_all(), &top, record)
+    Ok(numbers.spaces.into_all())
 }
 
 /// What the calling thread goes on with when its call returns 0.
@@ -295,24 +333,52 @@ fn registers_of(task: &Arc<Task>) -> Result<Box<Registers>, Errno> {
     Err(refused(&"a thread that rests does not sleep"))
 }
 
-/// Adds the memory of `spaces`, whose files have their names from `top`, to
-/// `record`. The number of each is its place, counted from 1.
-pub fn memory(spaces: Vec<Arc<Mm>>, top: &Path, mut record: Box<Record>) -> Result<Holding, Errno> {
-    let mut kept = Kept::default();
-    let objects = user::leave::objects(&spaces, top, &mut kept)?;
-    for (place, mm) in spaces.iter().enumerate() {
-        let space = space(mm, place as u32 + 1, &objects, top, &mut kept)?;
+/// What address spaces show besides pages of their own.
+struct Shown {
+    objects: user::leave::Objects,
+    /// Where the program of each is.
+    programs: Vec<Option<Place>>,
+}
+
+impl Shown {
+    /// Adds what `spaces` show to `record`, and its pages to `kept`.
+    fn by(
+        spaces: &[Arc<Mm>],
+        locate: Locate<'_>,
+        record: &mut Record,
+        kept: &mut Kept,
+    ) -> Result<Self, Errno> {
+        let mut programs = Vec::new();
+        for mm in spaces {
+            let file = mm.with(|space| space.image().exe.clone());
+            push(&mut programs, file.map(|file| locate(&file)).transpose()?)?;
+        }
+        let objects = user::leave::objects(spaces, locate, record, kept)?;
+        Ok(Self { objects, programs })
+    }
+}
+
+/// Adds the memory of `spaces`, which have `shown` the rest, to `record`, and
+/// all pages in `kept`. The number of each is its place, counted from 1.
+fn memory(
+    spaces: Vec<Arc<Mm>>,
+    shown: Shown,
+    mut record: Box<Record>,
+    mut kept: Kept,
+) -> Result<Holding, Errno> {
+    let Shown { objects, programs } = shown;
+    for ((number, mm), program) in (1..).zip(&spaces).zip(programs) {
+        let space = space(mm, number, program, &objects, &mut kept)?;
         push(&mut record.spaces, space)?;
     }
-    record.objects = objects.into_all();
     Holding::new(record, kept, spaces)
 }
 
 fn space(
     mm: &Mm,
     number: u32,
+    program: Option<Place>,
     objects: &user::leave::Objects,
-    top: &Path,
     kept: &mut Kept,
 ) -> Result<Space, Errno> {
     // Without `..`, as whoever adds a field has to see to it here.
@@ -334,17 +400,14 @@ fn space(
         dumpable: core.dumpable() as u32,
         dump_filter: core.filter().0,
         barriers: barriers.load(Ordering::Relaxed),
-        ..user::leave::space(mm, number, objects, top, kept)?
+        ..user::leave::space(mm, number, program, objects, kept)?
     })
 }
 
 /// What a machine without a program leaves, whose names are in `uts`: its
 /// `filesystems` on disks and those in memory.
 #[cfg(feature = "handover")]
-pub fn nothing(
-    uts: &UtsNs,
-    filesystems: alloc::vec::Vec<handover::parts::DiskFilesystem>,
-) -> Result<Holding, Errno> {
+pub fn nothing(uts: &UtsNs, filesystems: Vec<DiskFilesystem>) -> Result<Holding, Errno> {
     let mut record = machine_only(uts);
     record.disk_filesystems = filesystems;
     let mut kept = Kept::default();

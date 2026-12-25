@@ -123,7 +123,10 @@ fn check_mount(record: &Record, mount: &Mount) -> Checked {
 }
 
 /// Whether the place is there. Returns its mount if it has one.
-fn check_place<'a>(record: &'a Record, place: &Place) -> Result<Option<&'a Mount>, &'static str> {
+pub fn check_place<'a>(
+    record: &'a Record,
+    place: &Place,
+) -> Result<Option<&'a Mount>, &'static str> {
     let file = named(record, place.file)?;
     if place.mount == 0 {
         return match mounted(record, file.mounted)?.is_internal {

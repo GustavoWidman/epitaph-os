@@ -15,6 +15,7 @@ pub mod memory;
 mod mounts;
 pub mod nameless;
 pub mod nsfs;
+pub mod places;
 mod pseudo;
 pub(crate) mod root;
 pub mod text;
@@ -28,6 +29,7 @@ use core::{
 
 use ::cgroup::memory::Kind;
 use abi::{AtFlags, Errno, Seals, Timespec, WatchMask, AT_FDCWD};
+use handover::Record;
 use overlay::{options::Asked, Overlay};
 use spin::Once;
 use vfs::{
@@ -60,11 +62,6 @@ static NEXT_MINOR: AtomicU32 = AtomicU32::new(16);
 const ROOT_DEV: Dev = Dev::new(0, 1);
 const DEVFS_DEV: Dev = Dev::new(0, 2);
 const MEMFD_DEV: Dev = Dev::new(0, 4);
-
-/// Whether `path` is in what the kernel unpacked its initramfs into.
-pub fn is_initramfs(path: &Path) -> bool {
-    path.dev() == ROOT_DEV
-}
 
 /// The VFS; `init` must have run.
 pub fn vfs() -> &'static Vfs {
@@ -129,11 +126,16 @@ pub(crate) fn host() -> Arc<dyn Host> {
     Arc::new(Kernel)
 }
 
-/// Returns the initial VFS and the executable from the archive, if any. What
-/// an earlier kernel unpacked its archive into, which has `arrived`, goes on as
-/// the root in place of this one's. One without a first program, which whoever
-/// moves on to a disk leaves empty, is of no use to anyone.
-pub fn init(arrived: &memory::Arrived) -> (&'static Vfs, Option<&'static str>) {
+/// Returns the initial VFS and the executable from the archive, if any. The
+/// mounts in the `record` of an earlier kernel go on in place of this one's,
+/// and without those what that one unpacked its archive into goes on as the
+/// root. Both are among the filesystems that have `arrived`. A root without a
+/// first program, which whoever moves on to a disk leaves empty, is of no use
+/// to anyone unless it has its mount.
+pub fn init(
+    arrived: &mut places::Arrived,
+    record: Option<&mut Record>,
+) -> (&'static Vfs, Option<&'static str>) {
     let (vfs, rdinit) = VFS.call_once(|| {
         let host: Arc<dyn Host> = Arc::new(Kernel);
         let archive = initrd::archive();
@@ -157,23 +159,54 @@ pub fn init(arrived: &memory::Arrived) -> (&'static Vfs, Option<&'static str>) {
         let names = mm::stats().total_bytes as usize / NAMES_SHARE;
         vfs::init_names(names.min(MOST_NAMES));
         crate::mm::frame::set_reclaim(caches::reclaim_at_once);
+        let goes_on = record
+            .as_ref()
+            .is_some_and(|record| !record.mounts.is_empty());
+        let root = arrived.in_memory.root();
         let used = |root: Arc<Tmpfs>| {
             let this = Arc::downgrade(&root);
             let used = archive_root(root)?;
             memory::ROOT.call_once(|| this);
             Some(used)
         };
-        let used = arrived
-            .root()
-            .and_then(used)
-            .or_else(|| (!archive.is_empty()).then(unpacked).and_then(used));
+        let used = if goes_on {
+            if let Some(root) = root {
+                memory::ROOT.call_once(|| Arc::downgrade(&root));
+            }
+            None
+        } else {
+            root.and_then(used)
+                .or_else(|| (!archive.is_empty()).then(unpacked).and_then(used))
+        };
         // SAFETY: the archive was only read by the unpacking above.
         unsafe { initrd::release() };
-        let (vfs, rdinit) = used.unwrap_or_else(|| (root::mount(), None));
-        if let Err(err) = mount_devfs(&vfs, host) {
-            fail(format_args!("cannot mount devtmpfs on /dev: {err:?}"));
+        if let Some(record) = record {
+            if let Err(error) = arrived.mount(record) {
+                fail(format_args!("cannot go on with the mounts: {error}"));
+            }
         }
-        if let Some(nameless) = arrived.nameless() {
+        let devices = arrived.in_memory.devices();
+        let (vfs, rdinit) = match (arrived.namespace(), devices) {
+            (Some(mounts), Some(devices)) => {
+                if let Err(err) = add_nodes(devices) {
+                    fail(format_args!("cannot go on with /dev: {err:?}"));
+                }
+                (Vfs::arrived(mounts.clone(), Arc::new(dev::Devices)), None)
+            }
+            (Some(_), None) => {
+                fail(format_args!(
+                    "cannot go on with /dev: none of the filesystems has its device number"
+                ));
+            }
+            (None, _) => {
+                let (vfs, rdinit) = used.unwrap_or_else(|| (root::mount(), None));
+                if let Err(err) = mount_devfs(&vfs, host) {
+                    fail(format_args!("cannot mount devtmpfs on /dev: {err:?}"));
+                }
+                (vfs, rdinit)
+            }
+        };
+        if let Some(nameless) = arrived.in_memory.nameless() {
             MEMFD.call_once(|| detached(&vfs, nameless));
         }
         (vfs, rdinit)
@@ -201,34 +234,7 @@ fn archive_root(root: Arc<Tmpfs>) -> Option<(Vfs, Option<&'static str>)> {
 }
 
 fn mount_devfs(vfs: &Vfs, host: Arc<dyn Host>) -> vfs::Result<()> {
-    let devfs = Tmpfs::named("devtmpfs", DEVFS_DEV, host, 0o755);
-    let root = devfs.root();
-    for node in dev::nodes() {
-        let parts = node.name.iter().position(|&byte| byte == b'/');
-        let (dir, name) = match parts.map(|at| node.name.split_at(at)) {
-            Some((dir, name)) => {
-                let dir = str::from_utf8(dir).map_err(|_| Errno::EINVAL)?;
-                (make(&root, dir, NodeKind::Directory, 0o755)?, &name[1..])
-            }
-            None => (root.clone(), node.name),
-        };
-        directories::create(
-            &dir,
-            name,
-            NewNode {
-                kind: NodeKind::CharDevice(node.dev),
-                perm: node.perm,
-                uid: 0,
-                gid: 0,
-                acls: Acls::default(),
-            },
-        )?;
-    }
-    disk::directories(&root)?;
-    // From here on a driver makes the nodes of what it finds, and whatever it
-    // found before is listed. A device may be both.
-    let devfs = DEVFS.call_once(|| devfs).clone();
-    add_listed(&root, crate::device::all().iter(), &block::devices());
+    let devfs = add_nodes(Tmpfs::named("devtmpfs", DEVFS_DEV, host, 0o755))?;
     let cred = Arc::new(Cred::root());
     let files = FdTable::new(0);
     let fs = FsContext::new(vfs.root());
@@ -239,6 +245,30 @@ fn mount_devfs(vfs: &Vfs, host: Arc<dyn Host>) -> vfs::Result<()> {
     };
     let at = vfs.lookup(&caller, AT_FDCWD, b"/dev", AtFlags::empty())?;
     vfs.mounts().mount(&at, devfs, MountFlags::RELATIME)
+}
+
+/// Has `devfs`, which may have some from an earlier kernel, be the filesystem
+/// with the nodes of all devices. A node that is there stays as it is.
+fn add_nodes(devfs: Arc<Tmpfs>) -> vfs::Result<Arc<Tmpfs>> {
+    let root = devfs.root();
+    for node in dev::nodes() {
+        let parts = node.name.iter().position(|&byte| byte == b'/');
+        let (dir, name) = match parts.map(|at| node.name.split_at(at)) {
+            Some((dir, name)) => {
+                let dir = str::from_utf8(dir).map_err(|_| Errno::EINVAL)?;
+                (disk::directory(&root, dir)?, &name[1..])
+            }
+            None => (root.clone(), node.name),
+        };
+        let name = str::from_utf8(name).map_err(|_| Errno::EINVAL)?;
+        add_node(&dir, name, NodeKind::CharDevice(node.dev), node.perm);
+    }
+    disk::directories(&root)?;
+    // From here on a driver makes the nodes of what it finds, and whatever it
+    // found before is listed. A device may be both.
+    let devfs = DEVFS.call_once(|| devfs).clone();
+    add_listed(&root, crate::device::all().iter(), &block::devices());
+    Ok(devfs)
 }
 
 /// Creates the nodes of devices that were found before. A driver may have

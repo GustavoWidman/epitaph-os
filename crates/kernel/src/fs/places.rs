@@ -1,0 +1,301 @@
+//! What the mounts of the machine show, on its way to the next kernel. The
+//! files on a disk are there again once its filesystem
+//! [goes on](super::ext4::resume), and those [in memory](super::memory) are
+//! in the record. A filesystem whose files the kernel makes itself is made
+//! anew, and has its device number and its options from the last one.
+
+use alloc::{string::String, sync::Arc, vec::Vec};
+use core::{any::Any, mem, sync::atomic::Ordering};
+
+use abi::Errno;
+use handover::{
+    parts::{KernelFilesystem, Place},
+    Error, Record, Why,
+};
+use vfs::{
+    nothing,
+    places::{self, Files, Known, Nameless},
+    tmpfs::Tmpfs,
+    Dev, FileSystem, Inode, MountNs, Path, NOTHING,
+};
+
+use super::{
+    devpts::DevPts,
+    ext4::{resume::Resumed, Ext4Fs},
+    memory, vfs, DEVFS, MEMFD, NEXT_MINOR,
+};
+use crate::{
+    cgroup,
+    kexec::{
+        kept::Kept,
+        memory::{bytes_of, list_of, push},
+        programs::refused,
+    },
+    log,
+    namespace::{CgroupNs, Net},
+    procfs::ProcFs,
+    sysfs::SysFs,
+};
+
+/// How the next kernel has a filesystem again.
+enum Way {
+    /// From its disk.
+    Disk,
+    Memory(Arc<Tmpfs>),
+    /// Made by itself.
+    Made,
+}
+
+/// Why the next kernel cannot have the mount at `path`, or what that shows, if
+/// it cannot.
+pub fn in_the_way(path: &Path) -> Option<&'static str> {
+    let of_mount = places::in_the_way(path);
+    of_mount.or_else(|| way_of(path.filesystem()).err())
+}
+
+fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
+    let any: Arc<dyn Any + Send + Sync> = filesystem.clone();
+    let any = match any.downcast::<Tmpfs>() {
+        Ok(tmpfs) => return Ok(Way::Memory(tmpfs)),
+        Err(any) => any,
+    };
+    if any.is::<Ext4Fs>() {
+        return Ok(Way::Disk);
+    }
+    let why_not = if let Some(proc) = any.downcast_ref::<ProcFs>() {
+        (!proc.is_of_host()).then_some("a procfs of another pid namespace")
+    } else if let Some(sys) = any.downcast_ref::<SysFs>() {
+        (!sys.is_of_host()).then_some("a sysfs of another network namespace")
+    } else if let Some(terminals) = any.downcast_ref::<DevPts>() {
+        terminals.why_not_left()
+    } else {
+        match filesystem.name() {
+            NOTHING => None,
+            cgroup::files::NAME => cgroup::files::why_not_left(&**filesystem),
+            _ => Some("a filesystem that the next kernel cannot make again"),
+        }
+    };
+    why_not.map_or(Ok(Way::Made), Err)
+}
+
+/// The filesystems that go into a record, with a number each.
+pub struct Filesystems {
+    on_disks: Vec<(Dev, u32)>,
+    in_memory: Vec<(u32, Arc<Tmpfs>)>,
+    made: Vec<KernelFilesystem>,
+    /// The numbers rise, those of disks come first.
+    last: u32,
+}
+
+impl Filesystems {
+    /// Those of `record`, which are on disks, and that of `/dev`, which is
+    /// there whether or not somebody mounted it.
+    pub fn of(record: &Record) -> Result<Self, Errno> {
+        let parts = &record.disk_filesystems;
+        let mut on_disks = list_of(parts.len())?;
+        on_disks.extend(parts.iter().map(|at| (Dev::decode(at.device), at.number)));
+        let mut filesystems = Self {
+            on_disks,
+            in_memory: Vec::new(),
+            made: Vec::new(),
+            last: parts.last().map_or(0, |last| last.number),
+        };
+        if let Some(devices) = DEVFS.get() {
+            filesystems.number_in_memory(devices)?;
+        }
+        Ok(filesystems)
+    }
+
+    /// The number of `filesystem`, which gets one if it has none.
+    pub fn know(
+        &mut self,
+        filesystem: &Arc<dyn FileSystem>,
+        is_internal: bool,
+    ) -> Result<Known, Why> {
+        let dev = filesystem.dev();
+        if is_internal && MEMFD.get().is_none_or(|(own, _)| own.dev() != dev) {
+            return Err(Why::Value("a file that only this kernel has"));
+        }
+        let (number, is_made) = match way_of(filesystem).map_err(Why::Value)? {
+            Way::Disk => {
+                let own = self.on_disks.iter().find(|(own, _)| *own == dev);
+                let own = own.ok_or(Why::Value("a disk that is not at rest"))?;
+                (Ok(own.1), false)
+            }
+            Way::Memory(tmpfs) => (self.number_in_memory(&tmpfs), false),
+            Way::Made => (self.number_made(&**filesystem), true),
+        };
+        let number = number.map_err(|_| Why::NoMemory)?;
+        Ok(Known { number, is_made })
+    }
+
+    fn number_in_memory(&mut self, filesystem: &Arc<Tmpfs>) -> Result<u32, Errno> {
+        let is_it = |(_, own): &&(u32, Arc<Tmpfs>)| Arc::ptr_eq(own, filesystem);
+        if let Some((number, _)) = self.in_memory.iter().find(is_it) {
+            return Ok(*number);
+        }
+        self.last += 1;
+        push(&mut self.in_memory, (self.last, filesystem.clone()))?;
+        Ok(self.last)
+    }
+
+    /// Two that look the same are one to whoever uses them.
+    fn number_made(&mut self, filesystem: &dyn FileSystem) -> Result<u32, Errno> {
+        // With a comma before each.
+        let options = filesystem.options();
+        let options = options.strip_prefix(',').unwrap_or(&options);
+        let mut part = KernelFilesystem {
+            number: 0,
+            kind: bytes_of(filesystem.name().as_bytes())?,
+            device: filesystem.dev().encode(),
+            options: bytes_of(options.as_bytes())?,
+        };
+        for own in &self.made {
+            part.number = own.number;
+            if *own == part {
+                return Ok(own.number);
+            }
+        }
+        self.last += 1;
+        part.number = self.last;
+        push(&mut self.made, part)?;
+        Ok(self.last)
+    }
+
+    /// Adds all but those on disks to `record`, and the pages of files to
+    /// `kept`. Those files that are `nameless` go along.
+    pub fn leave(
+        self,
+        nameless: Nameless,
+        record: &mut Record,
+        kept: &mut Kept,
+    ) -> Result<(), Errno> {
+        record.kernel_filesystems = self.made;
+        memory::leave_all(&self.in_memory, &nameless, record, kept)
+    }
+}
+
+/// The minor number that the next filesystem without a disk gets.
+pub fn next_minor() -> u32 {
+    NEXT_MINOR.load(Ordering::Relaxed)
+}
+
+/// Says why the file at `path` has no place in the record.
+pub fn refused_at(path: &Path, why: Why) -> Errno {
+    match why {
+        Why::NoMemory => Errno::ENOMEM,
+        why => {
+            let name = String::from_utf8_lossy(&path.name_from(&vfs().root())).into_owned();
+            refused(&format_args!("{}: {why}", name.escape_debug()))
+        }
+    }
+}
+
+/// The filesystems of the last kernel, and what it had mounted. Whatever nobody
+/// took from here is gone with this.
+pub struct Arrived {
+    on_disks: Vec<(u32, Resumed)>,
+    pub(super) in_memory: memory::Arrived,
+    made: Vec<(u32, Arc<dyn FileSystem>)>,
+    tree: Option<places::Arrived>,
+}
+
+impl Arrived {
+    pub fn new(on_disks: Vec<(u32, Resumed)>, in_memory: memory::Arrived) -> Self {
+        Self {
+            on_disks,
+            in_memory,
+            made: Vec::new(),
+            tree: None,
+        }
+    }
+
+    /// Makes the mounts of `record`, if it has any, and what the kernel makes
+    /// itself for them. Those are not in the record any more then.
+    pub fn mount(&mut self, record: &mut Record) -> Result<(), Error> {
+        for part in mem::take(&mut record.kernel_filesystems) {
+            let made = make(&part).map_err(|why| Error {
+                part: "kernel filesystem",
+                why,
+            })?;
+            self.made.push((part.number, made));
+        }
+        if record.mounts.is_empty() {
+            return Ok(());
+        }
+        if let Some(next) = &record.next_numbers {
+            NEXT_MINOR.fetch_max(next.device, Ordering::Relaxed);
+        }
+        let tree = places::Arrived::build(record, &*self);
+        self.tree = Some(tree.map_err(|why| Error { part: "mount", why })?);
+        Ok(())
+    }
+
+    /// The first namespace, if the last kernel left its mounts.
+    pub fn namespace(&self) -> Option<&Arc<MountNs>> {
+        self.tree.as_ref().map(places::Arrived::namespace)
+    }
+
+    /// The location that the last kernel had at `place`.
+    pub fn path(&mut self, place: &Place) -> Result<Path, Why> {
+        let tree = self.tree.take();
+        let mut tree = tree.ok_or(Why::Value("no mounts"))?;
+        let path = tree.path(place, &*self);
+        self.tree = Some(tree);
+        path
+    }
+}
+
+impl Files for Arrived {
+    fn filesystem(&self, number: u32) -> Option<Arc<dyn FileSystem>> {
+        if let Some((_, disk)) = self.on_disks.iter().find(|(own, _)| *own == number) {
+            return disk.mount();
+        }
+        if let Some(memory) = self.in_memory.with_number(number) {
+            return Some(memory.filesystem().clone());
+        }
+        let made = self.made.iter().find(|(own, _)| *own == number);
+        made.map(|(_, filesystem)| filesystem.clone())
+    }
+
+    fn internal(&self, filesystem: u32) -> Option<Path> {
+        let memory = self.in_memory.with_number(filesystem)?;
+        let (own, root) = MEMFD.get()?;
+        Arc::ptr_eq(own, memory.filesystem()).then(|| root.clone())
+    }
+
+    fn inode(&self, filesystem: u32, inode: u64) -> Option<Arc<dyn Inode>> {
+        if let Some((_, disk)) = self.on_disks.iter().find(|(own, _)| *own == filesystem) {
+            return disk.inode(inode);
+        }
+        self.in_memory.with_number(filesystem)?.inode(inode)
+    }
+}
+
+/// The filesystem `part` as the last kernel had it.
+fn make(part: &KernelFilesystem) -> Result<Arc<dyn FileSystem>, Why> {
+    let KernelFilesystem {
+        number: _,
+        kind,
+        device,
+        options,
+    } = part;
+    let (dev, options) = (Dev::decode(*device), &options.0[..]);
+    let kind = str::from_utf8(&kind.0).unwrap_or_default();
+    let made: Result<Arc<dyn FileSystem>, Errno> = match kind {
+        NOTHING => Ok(nothing()),
+        "proc" => ProcFs::arrived(options, dev).map(|made| made as _),
+        "sysfs" => Ok(SysFs::new(&Net::INITIAL)),
+        "devpts" => DevPts::arrived(dev, options).map(|made| made as _),
+        cgroup::files::NAME => cgroup::files::filesystem(|| dev, options, &CgroupNs::initial()),
+        _ => return Err(Why::Value("no such kind of filesystem")),
+    };
+    let made = made.map_err(|_| Why::Value("options that are not known"))?;
+    match made.dev() == dev {
+        true => Ok(made),
+        false => {
+            log!(Error, "Epitaph has {kind} with another device number");
+            Err(Why::Value("the device number of another filesystem"))
+        }
+    }
+}

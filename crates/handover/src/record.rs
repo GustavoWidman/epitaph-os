@@ -129,6 +129,13 @@ impl Record {
         taker.take(&self.machine)?;
         taker.take(&self.clock)?;
         all(taker, &self.settings)?;
+        all(taker, &self.disk_filesystems)?;
+        all(taker, &self.memory_filesystems)?;
+        all(taker, &self.kernel_filesystems)?;
+        all(taker, &self.mounted_filesystems)?;
+        all(taker, &self.named_files)?;
+        all(taker, &self.mounts)?;
+        all(taker, self.next_numbers.as_slice())?;
         all(taker, &self.objects)?;
         all(taker, &self.spaces)?;
         all(taker, &self.runs)?;
@@ -145,16 +152,9 @@ impl Record {
         all(taker, &self.threads)?;
         all(taker, &self.x86_registers)?;
         all(taker, &self.aarch64_registers)?;
-        all(taker, &self.disk_filesystems)?;
-        all(taker, &self.memory_filesystems)?;
         all(taker, &self.memory_inodes)?;
         all(taker, &self.memory_names)?;
         all(taker, &self.memory_attributes)?;
-        all(taker, &self.kernel_filesystems)?;
-        all(taker, &self.mounted_filesystems)?;
-        all(taker, &self.named_files)?;
-        all(taker, &self.mounts)?;
-        all(taker, self.next_numbers.as_slice())?;
         all(taker, &self.waiting)
     }
 
