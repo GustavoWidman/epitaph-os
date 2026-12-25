@@ -56,7 +56,7 @@ pub use inode::{Inode, Time, BLOCK_LEN, CHANGEABLE_FLAGS, VISIBLE_FLAGS};
 pub use listing::Entry;
 pub use superblock::{DataMode, Defaults};
 pub use write::{
-    Attr, Checkpoint, Commit, Named, NewNode, NodeKind, Rename, Renamed, Run, Trim, Trimming,
+    Attr, Checkpoint, Commit, Named, NewNode, NodeKind, Rename, Renamed, Rest, Run, Trim, Trimming,
     XattrSet,
 };
 pub use xattr::Xattr;

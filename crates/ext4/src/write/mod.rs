@@ -31,6 +31,7 @@ mod in_place;
 mod inode;
 mod names;
 mod ops;
+mod rest;
 mod search;
 mod trim;
 mod xattr;
@@ -46,6 +47,7 @@ use crate::{le16, le32, set16, set32, BlockDevice, BlockSource, Error, Filesyste
 use crate::{Time, Xattr};
 use bitmap::Runs;
 pub use commit::{Checkpoint, Commit};
+pub use rest::Rest;
 use search::Longest;
 use trim::Trims;
 pub use trim::{Trim, Trimming};
