@@ -1041,7 +1041,7 @@ fn swap_run(variable: &str) -> Option<String> {
 }
 
 /// The tests of the kexec boot that have a machine of their own: one whose
-/// last kernel must stop, three whose programs go on under each, one whose
+/// last kernel must stop, four whose programs go on under each, one whose
 /// disks change, and two whose files in memory and mounts go on.
 pub(super) const DAMAGE_TEST: &str = "kexec::damage";
 pub(super) const PROGRAM_TEST: &str = "kexec::program";
@@ -1050,8 +1050,9 @@ pub(super) const DISKS_TEST: &str = "kexec::disks_again";
 pub(super) const PIPELINE_TEST: &str = "kexec::pipeline";
 pub(super) const MEMORY_FILES_TEST: &str = "kexec::memory_files";
 pub(super) const MOUNTS_TEST: &str = "kexec::mounts";
+pub(super) const NETWORK_TEST: &str = "kexec::network";
 /// All of them.
-pub(super) const KEXEC_APART: [&str; 7] = [
+pub(super) const KEXEC_APART: [&str; 8] = [
     DAMAGE_TEST,
     PROGRAM_TEST,
     FAMILY_TEST,
@@ -1059,6 +1060,7 @@ pub(super) const KEXEC_APART: [&str; 7] = [
     PIPELINE_TEST,
     MEMORY_FILES_TEST,
     MOUNTS_TEST,
+    NETWORK_TEST,
 ];
 
 /// What `/libexec/kexec` looks at once the last kernel has started.
