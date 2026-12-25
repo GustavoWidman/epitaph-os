@@ -1128,6 +1128,11 @@ fn before_fault(thread: &Thread) -> Ahead {
             Ok(Charged::Nobody) => return Ahead::Room,
             Err(full) => full,
         };
+        // Others may take what it makes room for each time, and it needs no
+        // page to end.
+        if signal::ends(thread) {
+            return Ahead::Other;
+        }
         let Some(full) = find(full) else {
             continue;
         };
