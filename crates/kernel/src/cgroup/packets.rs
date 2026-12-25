@@ -9,7 +9,10 @@ use core::{
 };
 
 use bpf::skb::{self, Action, Flow};
-use cgroup::devices::{Filter, Hook, Program};
+use cgroup::{
+    devices::{Filter, Hook, Program},
+    ROOT,
+};
 use net::{ip::Datagram, tcp::Seq, Bytes, Packet};
 
 use super::{with_tree, Id, Tree};
@@ -174,8 +177,18 @@ pub struct PacketFilters {
 impl PacketFilters {
     pub fn current() -> Arc<Self> {
         let process = process::current().process().clone();
+        Self::of(|| process.membership().group())
+    }
+
+    /// Those of the group that all others are in.
+    pub fn of_root() -> Arc<Self> {
+        Self::of(|| ROOT)
+    }
+
+    /// `group` is asked while the groups stay as they are.
+    fn of(group: impl FnOnce() -> Id) -> Arc<Self> {
         with_tree(|tree| {
-            let id = process.membership().group();
+            let id = group();
             let dir = tree.handle(id);
             dir.packets
                 .call_once(|| {

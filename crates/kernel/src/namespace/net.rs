@@ -118,6 +118,11 @@ pub struct Net(Option<Arc<Stack>>);
 impl Net {
     pub const INITIAL: Net = Net(None);
 
+    /// Whether it is the one that the system starts with.
+    pub fn is_initial(&self) -> bool {
+        self.0.is_none()
+    }
+
     /// The calling thread's.
     pub fn current() -> NetNs {
         current().thread().namespaces().net.clone()

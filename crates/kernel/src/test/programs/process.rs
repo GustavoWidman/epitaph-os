@@ -1,7 +1,12 @@
 //! A process that has changed whatever it can, and its record.
 
 use alloc::{sync::Arc, vec, vec::Vec};
-use core::{array, sync::atomic::Ordering, time::Duration};
+use core::{
+    array,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::atomic::Ordering,
+    time::Duration,
+};
 
 use abi::{Errno, EventFlags, KernelSigaction, OpenFlags, Signal, AT_FDCWD};
 use epitaph_boot::elf::Machine;
@@ -20,13 +25,14 @@ use super::{
 use crate::{
     arch::{CurrentArch, Debug, Registers, TrapFrame, User, UserFrame},
     eventfd::EventFd,
+    inet::{tcp::TcpSocket, Family, Owner},
     kexec::{
         kept::has_frames,
         programs::{Holding, Programs},
     },
     log,
     mm::{frame, PhysAddr, PAGE_SIZE},
-    namespace::UtsNs,
+    namespace::{NetNs, UtsNs},
     pipe::Pipe,
     process::{
         self,
@@ -79,7 +85,19 @@ fn files(program: &Program) -> Result<FdTable, &'static str> {
     let last = opened.map_err(|_| "the console does not open")?;
     check(last == 2, "other descriptors")?;
     add_objects(&files)?;
+    add_sockets(&files)?;
     Ok(files)
+}
+
+fn add(
+    files: &FdTable,
+    ops: Arc<dyn FileOps>,
+    flags: OpenFlags,
+) -> Result<Arc<OpenFile>, &'static str> {
+    let file = OpenFile::anonymous(ops, flags).map_err(|_| "a file does not open")?;
+    let added = files.insert(file.clone(), false);
+    added.map_err(|_| "no place for a file")?;
+    Ok(file)
 }
 
 const PIPE_SIZE: usize = 2 * PAGE_SIZE;
@@ -98,12 +116,7 @@ const GONE: usize = 5000;
 /// runs, one that ran out and stands still, and one that setting the wall
 /// clock would cancel.
 fn add_objects(files: &FdTable) -> TestResult {
-    let add = |ops: Arc<dyn FileOps>, flags| {
-        let file = OpenFile::anonymous(ops, flags).map_err(|_| "a file does not open")?;
-        let added = files.insert(file.clone(), false);
-        added.map_err(|_| "no place for a file")?;
-        Ok::<_, &str>(file)
-    };
+    let add = |ops, flags| add(files, ops, flags);
     let left = parts::Pipe {
         number: 1,
         file: Nameless {
@@ -160,6 +173,39 @@ fn add_objects(files: &FdTable) -> TestResult {
         sched::yield_now();
     }
     Ok(())
+}
+
+/// Several sockets of TCP at one port, whose order says who gets a connection,
+/// one of IPv6 with an address alone, and a new one.
+fn add_sockets(files: &FdTable) -> TestResult {
+    const MEMBERS: usize = 4;
+    let new = |family| {
+        let owner = Owner { uid: 5, gid: 6 };
+        let groups = Some([7, 8].into());
+        let socket = TcpSocket::opened(family, owner, NetNs::INITIAL, Arc::default(), groups);
+        add(files, socket.clone(), OpenFlags::O_RDWR)?;
+        Ok::<_, &str>(socket)
+    };
+    let mut place = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    for member in 0..MEMBERS {
+        let socket = new(Family::V4)?;
+        socket.set_options(|options| options.common.reuseport = true);
+        socket.bind(place).map_err(|_| "no port")?;
+        place = socket.local_address();
+        // One of them only has the port.
+        if member != 2 {
+            let listens = socket.listen(member + 1);
+            listens.map_err(|_| "it does not listen")?;
+        }
+    }
+    let socket = new(Family::V6)?;
+    socket.set_options(|options| {
+        options.common.no_port = true;
+        (options.nodelay, options.linger2) = (true, 7);
+    });
+    let place = SocketAddr::from((Ipv6Addr::LOCALHOST, 0));
+    socket.bind(place).map_err(|_| "no address")?;
+    new(Family::V6).map(drop)
 }
 
 fn change(lone: &Lone) -> TestResult {
@@ -443,11 +489,13 @@ fn in_order(record: &Record) -> Record {
     own.for_each(|number| of_all(&mut files, number));
     record.files.sort_unstable_by_key(|one| one.number);
     let (mut pipes, mut eventfds, mut timerfds) = <(Order, Order, Order)>::default();
+    let mut tcp_sockets = Order::default();
     for file in &mut record.files {
         match &mut file.to {
             To::Pipe(end) => pipes.put(&mut end.pipe),
             To::EventFd(number) => eventfds.put(number),
             To::TimerFd(number) => timerfds.put(number),
+            To::TcpSocket(number) => tcp_sockets.put(number),
             To::Line(_) | To::Signals(_) => {}
         }
     }
@@ -463,6 +511,9 @@ fn in_order(record: &Record) -> Record {
     let own = record.timerfds.iter_mut().map(|one| &mut one.number);
     own.for_each(|number| of_all(&mut timerfds, number));
     record.timerfds.sort_unstable_by_key(|one| one.number);
+    let own = record.tcp_sockets.iter_mut().map(|one| &mut one.number);
+    own.for_each(|number| of_all(&mut tcp_sockets, number));
+    record.tcp_sockets.sort_unstable_by_key(|one| one.number);
     record
 }
 
@@ -486,6 +537,7 @@ fn is_same(holding: &Holding, record: &Record) -> TestResult {
         (again.waiting == record.waiting, "other bytes in pipes"),
         (again.eventfds == record.eventfds, "other eventfds"),
         (again.timerfds == record.timerfds, "other timerfds"),
+        (again.tcp_sockets == record.tcp_sockets, "other TCP sockets"),
         (again.spaces == record.spaces, "another address space"),
         (again.objects == record.objects, "other objects"),
         (pages_in(again) == pages_in(record), "other pages"),

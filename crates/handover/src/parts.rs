@@ -55,7 +55,8 @@ sections! {
     17 Pipe "pipe" version 1,
     18 EventFd "eventfd" version 1,
     19 TimerFd "timerfd" version 1,
-    7 File "file" version 3,
+    72 TcpSocket "tcp socket" version 1,
+    7 File "file" version 4,
     8 Credentials "credentials" version 1,
     13 Handlers "signal handlers" version 1,
     14 Places "places" version 2,
@@ -360,6 +361,133 @@ fields! {
         pub is_new: bool,
         /// `SIOCGSTAMP` asked before.
         pub was_asked: bool,
+    }
+
+    /// A socket of TCP that some file is open for.
+    pub struct TcpSocket {
+        pub number: u32,
+        pub file: Nameless,
+        /// Of IPv6, which may take connections over IPv4 too.
+        pub is_v6: bool,
+        pub options: SocketOptions,
+        pub own_options: TcpOptions,
+        /// The other groups of who opened it.
+        pub groups: Vec<u32>,
+        /// What it is bound to.
+        pub local: Option<Address>,
+        /// None if it is bound to an address alone, or to nothing.
+        pub hold: Option<PortHold>,
+        /// A program chose the port and not the kernel.
+        pub has_chosen_port: bool,
+        pub life: TcpLife,
+    }
+
+    /// One end of what a socket sends and receives.
+    pub struct Address {
+        pub host: Host,
+        pub port: u16,
+        /// Those of `struct sockaddr_in6`, or 0.
+        pub flow: u32,
+        pub scope: u32,
+    }
+
+    /// How a socket has its port. That stays as it was when it took the port,
+    /// whatever became of its options since.
+    pub struct PortHold {
+        /// Its place among all that have the port. Of several that could get a
+        /// packet it says who does.
+        pub place: u32,
+        pub user: u32,
+        /// The only interface that it takes packets from, or 0.
+        pub device: u32,
+        pub marks: HoldMarks,
+    }
+
+    pub struct TcpListener {
+        /// How many connections may wait for `accept`.
+        pub backlog: u32,
+    }
+
+    /// The options that every socket of the Internet has. Most are 0 if nobody
+    /// set them.
+    pub struct SocketOptions {
+        /// Who opened the socket, as files have it.
+        pub user: u32,
+        pub group: u32,
+        pub switches: Switches,
+        pub priority: u32,
+        /// `SO_MAX_PACING_RATE`, in bytes for a second.
+        pub rate: u64,
+        /// `SO_INCOMING_CPU`.
+        pub cpu: Option<u16>,
+        /// The flags of `SO_TXTIME`.
+        pub departures: Option<u32>,
+        pub mark: u32,
+        /// `SO_BINDTODEVICE`, by the number of the interface.
+        pub device: u32,
+        /// `SO_SNDBUF` and `SO_RCVBUF`, as `getsockopt` shows them.
+        pub buffers: [u32; 2],
+        /// `SO_SNDTIMEO` and `SO_RCVTIMEO`.
+        pub timeouts: [Option<u64>; 2],
+        /// `SO_RCVLOWAT`.
+        pub low_water: u32,
+        /// `SO_PEEK_OFF`.
+        pub peek_offset: i32,
+        /// The seconds of `SO_LINGER`.
+        pub linger: Option<u32>,
+        /// `IP_LOCAL_PORT_RANGE`.
+        pub port_range: u32,
+        pub type_of_service: u8,
+        pub hops: u8,
+        /// `IPV6_UNICAST_HOPS`.
+        pub hops6: Option<u8>,
+        /// `IP_UNICAST_IF`, `IPV6_UNICAST_IF` and `IPV6_PKTINFO`.
+        pub interfaces: [u32; 3],
+        /// `IP_MTU_DISCOVER` and `IPV6_MTU_DISCOVER`.
+        pub discover: [u32; 2],
+        /// `IPV6_MTU`.
+        pub fragments6: u32,
+        /// `IPV6_ADDR_PREFERENCES`.
+        pub preferences: u32,
+        pub multicast: MulticastOptions,
+        pub multicast6: MulticastOptions,
+        /// `IP_MULTICAST_IF`.
+        pub multicast_address: [u8; 4],
+        pub tells: Tells,
+        pub stamps: StampOptions,
+    }
+
+    /// How packets to a group leave, and which come.
+    pub struct MulticastOptions {
+        pub interface: u32,
+        pub hops: u8,
+        pub is_looped: bool,
+        /// `IP_MULTICAST_ALL`.
+        pub takes_all: bool,
+    }
+
+    /// The options of `IPPROTO_TCP`.
+    pub struct TcpOptions {
+        pub has_no_delay: bool,
+        pub is_corked: bool,
+        pub has_quick_ack: bool,
+        /// `TCP_KEEPIDLE` and `TCP_KEEPINTVL`.
+        pub keep_times: [Option<u64>; 2],
+        pub keep_count: Option<u8>,
+        /// `TCP_DEFER_ACCEPT`, in seconds.
+        pub defer_accept: u32,
+        pub syn_count: u32,
+        pub max_segment: u32,
+        /// In milliseconds.
+        pub user_timeout: u32,
+        /// `TCP_FASTOPEN`.
+        pub fast_open: u32,
+        pub linger2: i32,
+        pub window_clamp: u32,
+        /// `TCP_NOTSENT_LOWAT`.
+        pub unsent_low_water: u32,
+        /// That of the packet that began an accepted connection.
+        pub arrived_type_of_service: u8,
     }
 
     /// An open file, which several descriptors may name.
@@ -749,6 +877,18 @@ choices! {
         4 => TimerFd(u32),
         /// A signalfd, for this set of signals.
         5 => Signals(u64),
+        16 => TcpSocket(u32),
+    }
+
+    pub enum Host {
+        4 => V4([u8; 4]),
+        6 => V6([u8; 16]),
+    }
+
+    pub enum TcpLife {
+        /// It has no connection and does not listen.
+        0 => New,
+        1 => Listens(TcpListener),
     }
 
     pub enum Phase {
@@ -850,6 +990,58 @@ bits! {
         DROPPABLE = 1 << 10,
         GROWS_DOWN = 1 << 11,
         NO_RESERVE = 1 << 12,
+    }
+
+    /// The options of a socket that are on or off.
+    pub struct Switches: u32 {
+        REUSE_ADDRESS = 1,
+        REUSE_PORT = 1 << 1,
+        V6_ONLY = 1 << 2,
+        KEEP_ALIVE = 1 << 3,
+        BROADCAST = 1 << 4,
+        NO_CHECK = 1 << 5,
+        DONT_ROUTE = 1 << 6,
+        URGENT_INLINE = 1 << 7,
+        /// `IP_BIND_ADDRESS_NO_PORT`.
+        NO_PORT = 1 << 8,
+        FREE_BIND = 1 << 9,
+        TRANSPARENT = 1 << 10,
+        /// `IPV6_DONTFRAG`.
+        WHOLE6 = 1 << 11,
+        /// `IP_RECVERR` and `IPV6_RECVERR`.
+        ERRORS = 1 << 12,
+        ERRORS6 = 1 << 13,
+    }
+
+    /// Which options a socket had when it took its port.
+    pub struct HoldMarks: u32 {
+        V6_ONLY = 1,
+        REUSE_ADDRESS = 1 << 1,
+        REUSE_PORT = 1 << 2,
+    }
+
+    /// What a receive tells besides the bytes: `IP_PKTINFO` and the like.
+    pub struct Tells: u32 {
+        INFO = 1,
+        TTL = 1 << 1,
+        TOS = 1 << 2,
+        INFO6 = 1 << 3,
+        HOP_LIMIT = 1 << 4,
+        CLASS = 1 << 5,
+        DESTINATION = 1 << 6,
+        DESTINATION6 = 1 << 7,
+        MARK = 1 << 8,
+        PRIORITY = 1 << 9,
+        DROPS = 1 << 10,
+        SELECT_ERROR = 1 << 11,
+        TCP_INQ = 1 << 12,
+        PATH_MTU = 1 << 13,
+        FRAGMENT = 1 << 14,
+        FRAGMENT6 = 1 << 15,
+        OPTIONS = 1 << 16,
+        RETURN_OPTIONS = 1 << 17,
+        OLD_INFO6 = 1 << 18,
+        OLD_HOP_LIMIT = 1 << 19,
     }
 
     pub struct RunMarks: u32 {

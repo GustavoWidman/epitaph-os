@@ -32,6 +32,11 @@ pub fn kept_pipe_inode(ino: u64, perm: u32) -> OwnedInode {
     OwnedInode::new(FileType::Fifo, PIPE_DEV, ino, perm)
 }
 
+/// The inode of a socket that comes from the last kernel, with its number.
+pub fn kept_socket_inode(ino: u64, protocol: &'static core::ffi::CStr) -> OwnedInode {
+    OwnedInode::socket(SOCKET_DEV, ino, protocol)
+}
+
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 fn next_inode() -> u64 {

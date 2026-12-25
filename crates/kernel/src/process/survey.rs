@@ -20,6 +20,7 @@ use crate::{
     block,
     eventfd::EventFd,
     fs,
+    inet::tcp::TcpSocket,
     kexec::memory::list_of,
     mm::user::{Backing, Sharing, Vma, VmaName},
     namespace::{Namespaces, Net, LINKS},
@@ -375,7 +376,11 @@ pub(super) fn open_files(files: &FdTable) -> impl Iterator<Item = (i32, Arc<Open
 fn why_no_file(file: &OpenFile, fs: &FsContext) -> Option<String> {
     let why = match file.ops_as::<TerminalFile>() {
         Some(on_terminal) => why_no_line(&on_terminal).map(String::from),
-        None if is_kept(file) => None,
+        None if is_kept(file) => {
+            let socket = file.ops_as::<TcpSocket>();
+            let why = socket.and_then(|socket| socket.why_not_kept());
+            why.map(|why| format!("leads to a TCP socket that {why}"))
+        }
         None => {
             let (root, ..) = fs.all();
             let name = file.path().map(|path| path.name_from(&root));
@@ -403,7 +408,8 @@ fn is_kept(file: &OpenFile) -> bool {
     let has_place = pipe::is_pipe(file)
         || file.is_ops::<EventFd>()
         || file.is_ops::<TimerFd>()
-        || file.is_ops::<SignalFd>();
+        || file.is_ops::<SignalFd>()
+        || file.is_ops::<TcpSocket>();
     has_place && file.path().is_none()
 }
 

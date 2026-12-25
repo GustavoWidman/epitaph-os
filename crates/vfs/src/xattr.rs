@@ -128,6 +128,11 @@ impl SocketXattrs {
             .ok_or(Errno::ENODATA)
     }
 
+    /// Whether a program set some.
+    pub fn has_more(&self) -> bool {
+        !self.entries.lock().is_empty()
+    }
+
     pub fn list(&self) -> Vec<u8> {
         let mut names = Vec::new();
         for (name, _) in self.entries.lock().iter() {
