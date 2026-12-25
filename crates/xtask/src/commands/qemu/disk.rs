@@ -104,7 +104,7 @@ pub(crate) fn drive_args(
                 };
                 format!("ide-hd,bus={bus}.{port},serial={id},wwn=0x500000000000000{port}")
             }
-            DiskDevice::Usb => format!("usb-storage,bus=xhci.0,port={}", port + 1),
+            DiskDevice::Usb => format!("usb-storage,id=usb{port},bus=xhci.0,port={}", port + 1),
             DiskDevice::Nvme => format!("nvme,serial={id}"),
             DiskDevice::Nvme4k => {
                 format!("nvme,serial={id},logical_block_size=4096,physical_block_size=4096")

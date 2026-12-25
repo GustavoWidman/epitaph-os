@@ -13,10 +13,10 @@ use super::build::{
     image_path, initramfs_path, kernel_path, other_kernel_path, paths_of, PROXY_BENCH,
 };
 use super::catalog::{
-    Boot, BootKind, Image, Kernel, CONSOLE_TEST, DAMAGE_TEST, FAMILY_TEST, FULL_STORE_TEST,
-    KEXEC_DISKS, NO_SCREEN, PROGRAM_TEST, RESTART_TEST, SCREEN_PANIC, SHUTDOWN_TEST, SWAP_DISK_MIB,
-    SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND,
-    XFSTESTS_DISKS,
+    Boot, BootKind, Image, Kernel, CONSOLE_TEST, DAMAGE_TEST, DISKS_TEST, FAMILY_TEST,
+    FULL_STORE_TEST, KEXEC_DISKS, NO_SCREEN, PROGRAM_TEST, RESTART_TEST, SCREEN_PANIC,
+    SHUTDOWN_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB,
+    SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, XFSTESTS_DISKS,
 };
 use super::expect::{Script, Step};
 use super::hang;
@@ -44,7 +44,7 @@ use crate::monitor::Monitor;
 use crate::net::{tap_args, Card, Model};
 use crate::platform::{Accel, Board};
 use crate::stop::{describe_stop, Description, STOPPED};
-use crate::utils::{copy_file, workspace_root};
+use crate::utils::{copy_file, path_as_str, workspace_root};
 
 /// How long a machine may take to finish printing after a fatal line, and to
 /// list its tasks.
@@ -204,7 +204,7 @@ fn run_once(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
 /// Whether the test `name` of the kexec boot is not of the machine that the
 /// others look at.
 fn has_own_machine(name: &str) -> bool {
-    [DAMAGE_TEST, PROGRAM_TEST, FAMILY_TEST].contains(&name)
+    [DAMAGE_TEST, PROGRAM_TEST, FAMILY_TEST, DISKS_TEST].contains(&name)
 }
 
 /// Runs the tests of the kexec boot that have a machine of their own after
@@ -221,10 +221,11 @@ fn run_kexec_apart(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         false => run_once(&ordinary, work_dir, log),
     };
     type Run = fn(&Boot, &Path, &Path) -> Result<(), String>;
-    let runs: [(&str, Run); 3] = [
+    let runs: [(&str, Run); 4] = [
         (DAMAGE_TEST, run_damaged),
         (PROGRAM_TEST, run_program),
         (FAMILY_TEST, run_family),
+        (DISKS_TEST, run_disks_again),
     ];
     for (name, run) in runs {
         if report.interrupted || !boot.expected.iter().any(|it| it == name) {
@@ -264,6 +265,66 @@ fn run_family(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     const DONE: &str = "kexec: a family went on under 6 kernels";
     let options = "init=/libexec/family panic=1";
     run_until(boot, options, DONE, work_dir, log).map(drop)
+}
+
+/// Changes the disks of a machine while it runs, whose kernels go on with them
+/// one after another, and checks what they leave there.
+fn run_disks_again(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const DONE: &str = "kexec: disks went on under 4 kernels";
+    const MIB: u64 = 1 << 20;
+    let image = |device: DiskDevice| work_dir.join(format!("{}.img", device.as_str()));
+    let stick = image(DiskDevice::Usb);
+    let resize = format!(
+        r#"{{"execute":"block_resize","arguments":{{"device":"{}","size":{}}}}}"#,
+        DiskDevice::VirtioScsi.as_str(),
+        24 * MIB
+    );
+    let take = r#"{"execute":"device_del","arguments":{"id":"usb0"}}"#;
+    // QEMU forgets the drive with the device.
+    let open = format!(
+        r#"{{"execute":"blockdev-add","arguments":{{"node-name":"again","driver":"raw","file":{{"driver":"file","filename":"{}"}}}}}}"#,
+        path_as_str(&stick)?
+    );
+    let put = r#"{"execute":"device_add","arguments":{"driver":"usb-storage","id":"usb1","bus":"xhci.0","port":"1","drive":"again"}}"#;
+    let steps: [(&str, &[&str]); 4] = [
+        ("kexec: make the disk larger", &[&resize]),
+        ("kexec: take the stick", &[take]),
+        ("kexec: put the stick back", &[&open, put]),
+        (DONE, &[]),
+    ];
+
+    let mut boot = boot.clone();
+    boot.variant.options = Some("init=/libexec/disks_again panic=1".to_string());
+    let mut machine = Session::start(&boot, work_dir)?;
+    let deadline = Instant::now() + scaled(boot.time_limit());
+    let (mut console, mut stderr) = (Vec::new(), String::new());
+    let result = steps.iter().try_for_each(|(asked, commands)| {
+        wait_for_serial_contains(
+            &mut machine.child,
+            &machine.rx,
+            deadline,
+            &mut console,
+            &mut stderr,
+            asked.as_bytes(),
+        )?;
+        let mut commands = commands.iter();
+        commands.try_for_each(|command| machine.monitor.connect()?.run(command))
+    });
+    let _ = machine.child.kill();
+    let _ = machine.child.wait();
+    let text = String::from_utf8_lossy(&console);
+    fs::write(log, format!("{text}{stderr}"))
+        .map_err(|err| format!("failed to write {}: {err}", log.display()))?;
+    result?;
+    let filesystems = [
+        (DiskDevice::Usb, 0),
+        (DiskDevice::VirtioScsi, 0),
+        (DiskDevice::Nvme, 1),
+        (DiskDevice::Nvme, 9),
+        (DiskDevice::Sata, 1),
+    ];
+    let mut filesystems = filesystems.into_iter();
+    filesystems.try_for_each(|(device, start)| disk::fsck_at(&image(device), start * MIB))
 }
 
 /// Boots `boot` with the `options` until it prints `last`, and returns what
@@ -1399,6 +1460,8 @@ fn set_next_kernels(boot: &Boot, disk: &Path, work_dir: &Path) -> Result<(), Str
         .map(|(_, mib)| format!("{}\n", mib << 11))
         .collect();
     let cards: String = every_card().map(|card| card.mac() + "\n").collect();
+    let small = work_dir.join("small.img");
+    disk::make_small(&small, 7 << 20)?;
     disk::set_etc(
         disk,
         work_dir,
@@ -1410,6 +1473,7 @@ fn set_next_kernels(boot: &Boot, disk: &Path, work_dir: &Path) -> Result<(), Str
             ("kexec-units", units.as_bytes()),
             ("kexec-disks", disks.as_bytes()),
             ("kexec-cards", cards.as_bytes()),
+            ("kexec-filesystem", &read(&small)?),
         ],
     )
 }
