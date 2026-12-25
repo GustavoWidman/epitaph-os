@@ -42,6 +42,8 @@ const KEPT: RangeInclusive<u32> = 4..=5;
 const DAMAGED: &str = "epitaph.handover=damaged";
 /// What a kernel logs that has read one.
 const GOES_ON: &str = "goes on from the last kernel, with 0 programs";
+/// What a kernel logs that finds a disk which was not at rest.
+const REPLAYS: &str = ": replaying the journal";
 /// The start that loads the next kernel while no free memory is in one piece.
 const SCATTERED: u32 = 2;
 /// The length of the initramfs that it loads.
@@ -64,6 +66,8 @@ const DIR: &str = "/kexec";
 /// How long the load runs before the next kernel starts.
 const LOAD: Duration = Duration::from_millis(500);
 const MIB: usize = 1 << 20;
+/// The length of a file that nobody syncs.
+const LOOSE_MIB: usize = 32;
 
 const UNLOAD: c_ulong = 1;
 const EOPNOTSUPP: i32 = 95;
@@ -190,6 +194,10 @@ fn start() {
         become_manager();
     }
     put_load();
+    if KEPT.contains(&(number + 1)) {
+        let (path, bytes) = loose_file_of(number);
+        must(fs::write(path, bytes), "writing a file");
+    }
     LEAVES.store(true, Ordering::Relaxed);
     note_leaving(number);
     // SAFETY: it takes no pointer.
@@ -325,7 +333,7 @@ fn record(number: u32) {
     cards.sort();
     let log = kernel_log();
     let text = format!(
-        "memory {}\ncpus {}\nentry {}\ngoes-on {}\nunstopped {}\ndisks {}\ncards {}\n\
+        "memory {}\ncpus {}\nentry {}\ngoes-on {}\nreplays {}\nunstopped {}\ndisks {}\ncards {}\n\
          machine {:x}\nvariables {:x}\n",
         total_memory(),
         must(
@@ -335,6 +343,7 @@ fn record(number: u32) {
         .trim(),
         entry(&log),
         log.iter().any(|record| record.contains(GOES_ON)),
+        log.iter().any(|record| record.contains(REPLAYS)),
         unstopped(&log).join(" "),
         disks.join(" "),
         cards.join(" "),
@@ -880,6 +889,12 @@ fn file_of(number: u32) -> (String, Vec<u8>) {
     (format!("{DIR}/file-{number}"), bytes)
 }
 
+/// What start `number` leaves without a word on when it has to be on the disk.
+fn loose_file_of(number: u32) -> (String, Vec<u8>) {
+    let bytes = Rng(!u64::from(number)).bytes(LOOSE_MIB * MIB);
+    (format!("{DIR}/unsynced-{number}"), bytes)
+}
+
 fn leave_file(number: u32) {
     let (path, bytes) = file_of(number);
     must(durable(&path, &bytes), "leaving a file");
@@ -890,6 +905,17 @@ fn check_files() {
         let (path, bytes) = file_of(number);
         if must(fs::read(&path), "reading a file") != bytes {
             fail(format!("{path} has changed"));
+        }
+    }
+    // The fourth start puts load on the root and leaves a record. The first
+    // and the fifth put it there and leave none.
+    let (path, bytes) = loose_file_of(*KEPT.start());
+    if must(fs::read(&path), "reading a file") != bytes {
+        fail(format!("{path} is not what was written before the record"));
+    }
+    for (number, replays) in [(2, "true"), (*KEPT.end(), "false"), (LAST, "true")] {
+        if recorded(number, "replays") != replays {
+            fail(format!("start {number} did not find the root as it should"));
         }
     }
 }
