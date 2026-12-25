@@ -508,12 +508,13 @@ impl State {
 
     /// Whether nothing is left to read of a connection that failed.
     fn has_only_failed(&self) -> bool {
-        match &self.phase {
-            Phase::Connected(connection) => {
-                connection.readable() == 0 && connection.error().is_some()
-            }
-            _ => false,
-        }
+        self.has_failed()
+            && matches!(&self.phase, Phase::Connected(connection) if connection.readable() == 0)
+    }
+
+    /// Whether there is an error that the next call tells.
+    fn has_failed(&self) -> bool {
+        matches!(&self.phase, Phase::Connected(connection) if connection.error().is_some())
     }
 
     /// Whether the next byte to read is the urgent one.
@@ -1250,7 +1251,7 @@ impl TcpSocket {
         &self,
         length: usize,
         gather: Gather,
-        flags: SendFlags,
+        mut flags: SendFlags,
         nonblocking: bool,
     ) -> Result<usize, Errno> {
         let (mut sent, mut told) = (0, 0);
@@ -1267,6 +1268,7 @@ impl TcpSocket {
             match self.send_some(Data::Owned(room.freeze()), flags, nonblocking, &mut given) {
                 Ok(taken) => {
                     sent += taken;
+                    flags.after = true;
                     if sent == length || taken < count {
                         break Ok(sent);
                     }
@@ -1324,8 +1326,12 @@ impl TcpSocket {
         let mut sent = 0;
         loop {
             let mut out = Queue::new(&self.net);
+            let has_sent = sent > 0 || flags.after;
             let step = {
                 let mut state = self.state.lock();
+                if has_sent && state.has_failed() {
+                    return Ok(sent);
+                }
                 state.look_for_memory();
                 let left = source.slice(sent..total);
                 let direct = if flags.urgent {
@@ -1352,7 +1358,7 @@ impl TcpSocket {
                         return Ok(sent);
                     }
                 }
-                Err(err) => return if sent > 0 { Ok(sent) } else { Err(err) },
+                Err(err) => return if has_sent { Ok(sent) } else { Err(err) },
             }
             if nonblocking {
                 return if sent > 0 {
@@ -3107,6 +3113,9 @@ pub struct SendFlags {
     /// it is past its limit, what fills a packet is not cut to the last bytes
     /// of room.
     pub whole: bool,
+    /// The call has sent something before. It says how much, and what goes wrong
+    /// waits for the next one.
+    pub after: bool,
 }
 
 /// `recv` flags TCP acts on.
@@ -3398,6 +3407,14 @@ impl FileOps for TcpSocket {
 
     fn write_with(&self, file: &OpenFile, len: usize, gather: Gather) -> vfs::Result<usize> {
         self.signalled(self.send_with(len, gather, SendFlags::default(), file.nonblocking()))
+    }
+
+    fn write_more(&self, file: &OpenFile, len: usize, gather: Gather) -> vfs::Result<usize> {
+        let flags = SendFlags {
+            after: true,
+            ..SendFlags::default()
+        };
+        self.send_with(len, gather, flags, file.nonblocking())
     }
 
     fn poll(&self, _file: &OpenFile) -> PollEvents {
