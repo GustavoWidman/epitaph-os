@@ -1,6 +1,6 @@
 use alloc::{string::ToString, vec, vec::Vec};
 
-use super::{read, sample, written};
+use super::{read, sample, tcp, written};
 use crate::{
     parts::*,
     waiting::{Writer, PART},
@@ -13,7 +13,7 @@ fn stream(len: usize) -> Vec<u8> {
 }
 
 /// A record with two pipes, of which the first has `len` bytes, that came in
-/// pieces of `piece` bytes.
+/// pieces of `piece` bytes. Nobody else has any.
 fn with_waiting(len: usize, piece: usize) -> Record {
     let mut record = sample::x86();
     let mut parts = Vec::new();
@@ -31,6 +31,7 @@ fn with_waiting(len: usize, piece: usize) -> Record {
     let sockets = record.unix_sockets.iter_mut();
     sockets.for_each(|socket| socket.waiting = 0);
     record.waiting = parts;
+    record.tcp_connections.iter_mut().for_each(tcp::empty);
     record
 }
 

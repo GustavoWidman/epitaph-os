@@ -41,6 +41,7 @@ use crate::{
     arch::{CurrentArch, Debug, Registers},
     eventfd,
     fs::{nameless, places},
+    inet::tcp::{self, TcpSocket},
     ipc::sem::Undo,
     kexec::memory::list_of,
     mm::user::arrive::{self, Copied, Own},
@@ -80,6 +81,7 @@ pub struct Entered {
     /// They run once they are woken.
     pub threads: Vec<Arc<Task>>,
     timers: Vec<Arc<TimerFd>>,
+    sockets: Numbered<Arc<TcpSocket>>,
 }
 
 impl Arrived {
@@ -93,10 +95,12 @@ impl Arrived {
             part: "terminal",
             why,
         })?;
+        let (timers, sockets) = self.behind.into_waiting();
         Ok(Entered {
             processes: self.processes,
             threads: self.threads,
-            timers: self.behind.into_timers(),
+            timers,
+            sockets,
         })
     }
 
@@ -137,8 +141,9 @@ impl Arrived {
 
 impl Entered {
     /// Has the timers of the processes and those behind their files go on as
-    /// `record` has them. An alarm that runs out wakes a thread for its signal,
-    /// so nothing that has to come before the programs may be left to do.
+    /// `record` has them, and then the connections. An alarm that runs out wakes
+    /// a thread for its signal, so nothing that has to come before the programs
+    /// may be left to do.
     pub fn set_timers(&self, record: &Record) {
         let all = || self.processes.iter().zip(&record.processes);
         // Those do not run out before a thread runs, which may set them anew.
@@ -154,6 +159,9 @@ impl Entered {
             process.go_on_with_timers();
         }
         self.timers.iter().for_each(|timer| timer.go_on());
+        if let Some(network) = &record.network {
+            tcp::record::go_on(&self.sockets.0, net::Instant(network.quiet_since));
+        }
     }
 }
 

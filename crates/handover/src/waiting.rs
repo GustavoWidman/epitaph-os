@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 
 use crate::{
     order::sort_by_key,
-    parts::{Holder, Pipe, UnixSocket, Waiting},
+    parts::{Holder, Pipe, TcpConnection, UnixSocket, Waiting},
     section::Section,
     Bytes, Error, Record, Why,
 };
@@ -80,16 +80,24 @@ pub struct Reader<'a> {
 
 impl Reader<'_> {
     /// Fills `out` with the next bytes.
-    pub fn take(&mut self, mut out: &mut [u8]) -> Result<(), Why> {
-        while !out.is_empty() {
+    pub fn take(&mut self, out: &mut [u8]) -> Result<(), Why> {
+        let mut filled = 0;
+        self.each(out.len(), |piece| {
+            out[filled..filled + piece.len()].copy_from_slice(piece);
+            filled += piece.len();
+        })
+    }
+
+    /// Hands out the next `count` bytes, piece by piece.
+    pub fn each(&mut self, mut count: usize, mut take: impl FnMut(&[u8])) -> Result<(), Why> {
+        while count != 0 {
             let (first, rest) = (self.parts.split_first())
                 .ok_or(Why::Value("fewer bytes than their holder has"))?;
             let left = &first.data.0[self.taken..];
-            let count = left.len().min(out.len());
-            let (next, later) = out.split_at_mut(count);
-            next.copy_from_slice(&left[..count]);
-            out = later;
-            self.taken += count;
+            let piece = &left[..left.len().min(count)];
+            take(piece);
+            count -= piece.len();
+            self.taken += piece.len();
             if self.taken == first.data.0.len() {
                 (self.parts, self.taken) = (rest, 0);
             }
@@ -109,6 +117,14 @@ impl Holder {
         Self {
             kind: Pipe::KIND,
             number,
+        }
+    }
+
+    /// The connection of the socket with this number.
+    pub fn connection(socket: u32) -> Self {
+        Self {
+            kind: TcpConnection::KIND,
+            number: socket,
         }
     }
 
@@ -137,12 +153,24 @@ impl Record {
         }
     }
 
+    /// Puts the parts in the order of their holders, in which everybody looks
+    /// for them.
+    pub fn sort_waiting(&mut self) {
+        sort_by_key(&mut self.waiting, |part| (part.holder.key(), part.part));
+    }
+
     /// Everybody who may have bytes that wait, with how many.
     fn holders(&self) -> impl Iterator<Item = (Holder, u64)> + '_ {
         let of_pipe = |pipe: &Pipe| (Holder::pipe(pipe.number), pipe.waiting);
         let of_socket = |socket: &UnixSocket| (Holder::unix(socket.number), socket.waiting);
-        let of_sockets = self.unix_sockets.iter().map(of_socket);
-        self.pipes.iter().map(of_pipe).chain(of_sockets)
+        let of_connection = |connection: &TcpConnection| {
+            let bytes = connection.queues().map(u64::from).sum();
+            (Holder::connection(connection.socket), bytes)
+        };
+        let pipes = self.pipes.iter().map(of_pipe);
+        let sockets = self.unix_sockets.iter().map(of_socket);
+        let connections = self.tcp_connections.iter().map(of_connection);
+        pipes.chain(sockets).chain(connections)
     }
 
     /// Each holder has the bytes that it says, in parts of which none is missing

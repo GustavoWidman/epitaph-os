@@ -6,6 +6,7 @@ use core::ops::Range;
 
 use crate::{
     parts::{Contents, MemoryNode, Object, Owner, Run, RunMarks},
+    waiting::PART,
     Record, PAGE_SIZE,
 };
 
@@ -35,6 +36,15 @@ pub struct Costs {
     pub message: u64,
     pub message_byte: u64,
     pub message_file: u64,
+    /// The rest of a socket that has a connection, and one without a socket,
+    /// each with its place in the table.
+    pub connection: u64,
+    pub closed_connection: u64,
+    /// What a connection knows of a part of the bytes on their way.
+    pub sent: u64,
+    /// A buffer of the bytes in its queues, and each byte of room in one.
+    pub buffer: u64,
+    pub buffer_byte: u64,
     /// A page of the bytes in a pipe.
     pub pipe_page: u64,
     /// A file that an epoll watches.
@@ -143,6 +153,16 @@ impl Record {
         let on_their_way: usize = on_their_way.map(|message| message.files.len()).sum();
         let interests: usize = self.interests.iter().map(|some| some.interests.len()).sum();
         let pipe_pages = self.pipes.iter().map(|pipe| pipe.waiting.div_ceil(PAGE));
+        let connections = || self.tcp_connections.iter();
+        let sent = connections().map(|at| {
+            let flight = &at.flight;
+            flight.sent.len() + flight.arrived.len() + flight.lost.len() + flight.repeats.len()
+        });
+        let queues = connections().flat_map(|connection| connection.queues());
+        let queues = queues.map(|len| {
+            let len = u64::from(len);
+            len.div_ceil(PART as u64) * costs.buffer + in_buffers(len) * costs.buffer_byte
+        });
         let (mut runs, mut shared) = (0, 0);
         for part in &self.runs {
             match self.is_shared_memory(&part.owner) {
@@ -188,6 +208,10 @@ impl Record {
             + (of_messages.sum::<usize>() + attributes) as u64 * costs.message
             + of_sockets.sum::<u64>() * costs.message_byte
             + on_their_way as u64 * costs.message_file
+            + self.tcp_connections.len() as u64 * costs.connection
+            + self.tcp_closed.len() as u64 * costs.closed_connection
+            + sent.sum::<usize>() as u64 * costs.sent
+            + queues.sum::<u64>()
             + pipe_pages.sum::<u64>() * costs.pipe_page
             + interests as u64 * costs.interest
             + watches as u64 * costs.watch
@@ -211,6 +235,16 @@ impl Record {
     }
 }
 
+/// The memory of `len` bytes in buffers of [`PART`], of which the last may have
+/// room for twice what is in it.
+fn in_buffers(len: u64) -> u64 {
+    let rest = match len % PART as u64 {
+        0 => 0,
+        rest => rest.next_power_of_two(),
+    };
+    len / PART as u64 * PART as u64 + rest
+}
+
 /// Whether the next kernel keeps a list with `run`, and not only the entries of
 /// page tables.
 fn listed(owner: &Owner, run: &Run) -> bool {
@@ -230,6 +264,51 @@ fn tables<'a>(runs: impl Iterator<Item = &'a Run>) -> u64 {
         }
     }
     count
+}
+
+#[cfg(test)]
+impl Costs {
+    /// Nothing but `change`, which says what each costs.
+    pub fn of(change: impl FnOnce(&mut Costs)) -> Costs {
+        let mut costs = Costs {
+            once: 0,
+            thread: 0,
+            process: 0,
+            mapping: 0,
+            file: 0,
+            locked: 0,
+            lock: 0,
+            object: 0,
+            socket: 0,
+            unix_socket: 0,
+            message: 0,
+            message_byte: 0,
+            message_file: 0,
+            connection: 0,
+            closed_connection: 0,
+            sent: 0,
+            buffer: 0,
+            buffer_byte: 0,
+            pipe_page: 0,
+            interest: 0,
+            watch: 0,
+            event: 0,
+            descriptor: 0,
+            group: 0,
+            signal: 0,
+            run: 0,
+            shared_page: 0,
+            table: 0,
+            page_of_file: 0,
+            inode: 0,
+            name: 0,
+            attribute: 0,
+            mount: 0,
+            named_file: 0,
+        };
+        change(&mut costs);
+        costs
+    }
 }
 
 #[cfg(test)]
@@ -258,43 +337,6 @@ mod tests {
         assert_eq!(count(&[(0, 1), (1 << 18, 1), (1 << 27, 1)]), 1 + 3 + 3 + 2);
     }
 
-    /// Nothing but `change`, which says what each costs.
-    fn costs(change: impl FnOnce(&mut Costs)) -> Costs {
-        let mut costs = Costs {
-            once: 0,
-            thread: 0,
-            process: 0,
-            mapping: 0,
-            file: 0,
-            locked: 0,
-            lock: 0,
-            object: 0,
-            socket: 0,
-            unix_socket: 0,
-            message: 0,
-            message_byte: 0,
-            message_file: 0,
-            pipe_page: 0,
-            interest: 0,
-            watch: 0,
-            event: 0,
-            descriptor: 0,
-            group: 0,
-            signal: 0,
-            run: 0,
-            shared_page: 0,
-            table: 0,
-            page_of_file: 0,
-            inode: 0,
-            name: 0,
-            attribute: 0,
-            mount: 0,
-            named_file: 0,
-        };
-        change(&mut costs);
-        costs
-    }
-
     /// One whose events have no names, so that nothing counts by itself.
     fn sample() -> Record {
         let mut record = crate::tests::sample::x86();
@@ -306,7 +348,7 @@ mod tests {
     #[test]
     fn everything_counts() {
         let record = sample();
-        let count = |change: fn(&mut Costs)| record.bytes_to_go_on(&costs(change));
+        let count = |change: fn(&mut Costs)| record.bytes_to_go_on(&Costs::of(change));
         let lens = |lens: &mut dyn Iterator<Item = usize>| lens.sum::<usize>() as u64;
         assert_eq!(count(|costs| costs.once = 7), 7);
         assert_eq!(count(|costs| costs.thread = 1), record.threads.len() as u64);
@@ -329,7 +371,7 @@ mod tests {
         assert_eq!(count(|costs| costs.event = 1), events);
         let mut named = record.clone();
         named.heard[0].events[1].name.0 = alloc::vec![b'x'; 30];
-        assert_eq!(named.bytes_to_go_on(&costs(|_| ())), 30);
+        assert_eq!(named.bytes_to_go_on(&Costs::of(|_| ())), 30);
         let locked = record.locks.len() + record.leases.len();
         assert_eq!(count(|costs| costs.locked = 1), locked as u64);
         // Two pipes, of which one has bytes, an eventfd, a timerfd, two epolls,
@@ -371,7 +413,7 @@ mod tests {
     #[test]
     fn files_in_memory_count() {
         let record = sample();
-        let count = |change: fn(&mut Costs)| record.bytes_for_files(&costs(change));
+        let count = |change: fn(&mut Costs)| record.bytes_for_files(&Costs::of(change));
         let names = &record.memory_names;
         let names: Vec<_> = names.iter().flat_map(|all| &all.names).collect();
         let bytes_of_names: usize = names.iter().map(|name| name.name.0.len()).sum();
@@ -394,7 +436,7 @@ mod tests {
         assert_eq!(count(|costs| costs.mount = 1), bytes + mounts as u64);
         // Two of a file, and one of the memory that programs share.
         assert_eq!(count(|costs| costs.page_of_file = 1), bytes + 2);
-        let programs = record.bytes_to_go_on(&costs(|costs| costs.shared_page = 1));
+        let programs = record.bytes_to_go_on(&Costs::of(|costs| costs.shared_page = 1));
         assert_eq!(programs, 1);
     }
 
@@ -406,7 +448,7 @@ mod tests {
             let own = &mut record.descriptors[0].descriptors;
             own.truncate(1);
             own[0].number = number;
-            record.bytes_to_go_on(&costs(|costs| costs.descriptor = 1))
+            record.bytes_to_go_on(&Costs::of(|costs| costs.descriptor = 1))
         };
         assert_eq!([0, 2, 3, 1000].map(&mut count), [1, 4, 4, 1024]);
     }
@@ -423,8 +465,8 @@ mod tests {
         };
         let own = record.objects[0].number;
         let count = |record: &Record| {
-            let runs = record.bytes_to_go_on(&costs(|costs| costs.run = 1));
-            let pages = record.bytes_to_go_on(&costs(|costs| costs.shared_page = 1));
+            let runs = record.bytes_to_go_on(&Costs::of(|costs| costs.run = 1));
+            let pages = record.bytes_to_go_on(&Costs::of(|costs| costs.shared_page = 1));
             [runs, pages]
         };
         let with = |record: &mut Record, owner, contents| {

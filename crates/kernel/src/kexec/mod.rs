@@ -21,7 +21,10 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use ::cred::Capability;
 use abi::Errno;
-use handover::{note::has_setting, parts::Setting};
+use handover::{
+    note::has_setting,
+    parts::{Setting, TcpConnection},
+};
 
 #[cfg(feature = "handover")]
 use crate::cmdline;
@@ -308,6 +311,15 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
     let mounts = fs::vfs().mounts();
     let names = UtsNs::current();
     let programs = process::leave::programs(everybody, &names, changed, mounts, rest.take_parts())?;
+    let connections = &programs.record().tcp_connections;
+    let bytes = connections.iter().flat_map(TcpConnection::queues);
+    log!(
+        Info,
+        "Epitaph leaves {} connections of TCP with {} bytes, and {} closed ones",
+        connections.len(),
+        bytes.map(u64::from).sum::<u64>(),
+        programs.record().tcp_closed.len()
+    );
     Ok(programs.with_network(network))
 }
 

@@ -19,7 +19,7 @@ use alloc::{
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use net::{
-    tcp::{recv::kept, Seq},
+    tcp::{recv::kept, Connection, Seq},
     Bytes,
 };
 use order::store_first;
@@ -337,6 +337,15 @@ impl End {
             0 => Wish::Nothing,
             SEGMENTS => Wish::Window,
             _ => Wish::Call,
+        }
+    }
+
+    /// The pair is a new one for `connection`, which is that of this end and has
+    /// been going on for a while.
+    pub fn go_on_from(&self, connection: &Connection) {
+        self.back_to(connection.read_to());
+        if !connection.is_up_to_date() {
+            self.goes_by_segments();
         }
     }
 

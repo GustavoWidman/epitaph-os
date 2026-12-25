@@ -9,8 +9,8 @@ use crate::{
         Gone, Handlers, Heard, Interests, KernelFilesystem, Lease, Locks, Machine,
         MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames, Messages, Mount,
         MountedFilesystem, NamedFile, Network, NextNumbers, Object, Owner, Pipe, Places, Process,
-        ProcessTimer, Run, Runs, Setting, Space, TcpSocket, Terminal, Thread, TimerFd, UnixSocket,
-        Waiting, Watches, X86Registers, READS,
+        ProcessTimer, Run, Runs, Setting, Space, TcpClosed, TcpConnection, TcpSocket, Terminal,
+        Thread, TimerFd, UnixSocket, Waiting, Watches, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -32,6 +32,9 @@ pub struct Record {
     pub eventfds: Vec<EventFd>,
     pub timerfds: Vec<TimerFd>,
     pub tcp_sockets: Vec<TcpSocket>,
+    /// One for each socket that has or had one.
+    pub tcp_connections: Vec<TcpConnection>,
+    pub tcp_closed: Vec<TcpClosed>,
     pub epolls: Vec<Epoll>,
     pub unix_sockets: Vec<UnixSocket>,
     pub files: Vec<File>,
@@ -104,6 +107,8 @@ impl Record {
             eventfds: Vec::new(),
             timerfds: Vec::new(),
             tcp_sockets: Vec::new(),
+            tcp_connections: Vec::new(),
+            tcp_closed: Vec::new(),
             epolls: Vec::new(),
             unix_sockets: Vec::new(),
             files: Vec::new(),
@@ -174,6 +179,8 @@ impl Record {
         all(taker, &self.eventfds)?;
         all(taker, &self.timerfds)?;
         all(taker, &self.tcp_sockets)?;
+        all(taker, &self.tcp_connections)?;
+        all(taker, &self.tcp_closed)?;
         all(taker, &self.epolls)?;
         all(taker, &self.unix_sockets)?;
         all(taker, &self.credentials)?;
@@ -307,6 +314,8 @@ pub(crate) struct Parts {
     eventfds: Vec<EventFd>,
     timerfds: Vec<TimerFd>,
     tcp_sockets: Vec<TcpSocket>,
+    tcp_connections: Vec<TcpConnection>,
+    tcp_closed: Vec<TcpClosed>,
     epolls: Vec<Epoll>,
     unix_sockets: Vec<UnixSocket>,
     files: Vec<File>,
@@ -354,6 +363,8 @@ impl Parts {
             EventFd::KIND => push(&mut self.eventfds, found),
             TimerFd::KIND => push(&mut self.timerfds, found),
             TcpSocket::KIND => push(&mut self.tcp_sockets, found),
+            TcpConnection::KIND => push(&mut self.tcp_connections, found),
+            TcpClosed::KIND => push(&mut self.tcp_closed, found),
             Epoll::KIND => push(&mut self.epolls, found),
             UnixSocket::KIND => push(&mut self.unix_sockets, found),
             File::KIND => push(&mut self.files, found),
@@ -411,6 +422,8 @@ impl Parts {
             eventfds: self.eventfds,
             timerfds: self.timerfds,
             tcp_sockets: self.tcp_sockets,
+            tcp_connections: self.tcp_connections,
+            tcp_closed: self.tcp_closed,
             epolls: self.epolls,
             unix_sockets: self.unix_sockets,
             files: self.files,
