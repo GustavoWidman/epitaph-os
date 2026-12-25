@@ -716,7 +716,7 @@ fn in_order(record: &Record) -> Record {
             To::TimerFd(number) => timerfds.put(number),
             To::TcpSocket(number) => tcp_sockets.put(number),
             To::Epoll(number) => epolls.put(number),
-            To::Line(_) | To::Signals(_) | To::PidFd(_) => {}
+            To::Line(_) | To::Signals(_) | To::PidFd(_) | To::Node(_) => {}
             // `sockets` has its own.
             To::Unix(_) => {}
         }
@@ -854,6 +854,7 @@ fn add_pidfds(record: &mut Record) {
         record.files.push(File {
             number: file,
             flags: OpenFlags::O_RDWR.0,
+            notice: None,
             to: To::PidFd(serial),
         });
         descriptors.push(Descriptor {

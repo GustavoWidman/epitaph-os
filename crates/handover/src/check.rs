@@ -19,6 +19,7 @@ use crate::{
     Error, Record, Why, PAGE_SIZE,
 };
 
+mod files;
 mod mounts;
 mod tmpfs;
 
@@ -54,35 +55,17 @@ impl Record {
         each(&self.pipes, check_pipe)?;
         self.check_waiting()?;
         each(&self.timerfds, |timer| check_countdown(&timer.countdown))?;
-        each(&self.files, |file| match &file.to {
-            To::Line(line) => exists(&self.terminals, |at| at.number, line.terminal, NO_TERMINAL),
-            To::Pipe(end) => exists(&self.pipes, |pipe| pipe.number, end.pipe, "no such pipe"),
-            To::EventFd(number) => {
-                exists(&self.eventfds, |at| at.number, *number, "no such eventfd")
-            }
-            To::TimerFd(number) => {
-                exists(&self.timerfds, |at| at.number, *number, "no such timerfd")
-            }
-            To::Signals(_) => Ok(()),
-            To::TcpSocket(number) => {
-                exists(&self.tcp_sockets, |at| at.number, *number, "no such socket")
-            }
-            To::Epoll(number) => exists(&self.epolls, |at| at.number, *number, NO_EPOLL),
-            // Whoever has it comes after the files.
-            To::PidFd(_) => Ok(()),
-            // Each has one file.
-            To::Unix(_) => Ok(()),
-        })?;
         each(&self.tcp_sockets, check_socket)?;
         self.check_ports()?;
-        self.check_files_of_sockets()?;
-        self.check_sockets()?;
         each(&self.handlers, check_handlers)?;
         each(&self.descriptors, |table| self.check_descriptors(table))?;
         let is_first = |first: &Process| first.pid == 1 && !matches!(first.life, Life::Ended(_));
         if !self.processes.first().is_some_and(is_first) {
             return Err(Why::Value("no first process").of("record"));
         }
+        files::check(self)?;
+        self.check_files_of_sockets()?;
+        self.check_sockets()?;
         each(&self.processes, |process| self.check_process(process))?;
         self.check_who_has_threads()?;
         each(&self.threads, |thread| self.check_thread(thread))?;
@@ -100,6 +83,8 @@ impl Record {
             && self.threads.is_empty()
             && self.spaces.is_empty()
             && self.files.is_empty()
+            && self.locks.is_empty()
+            && self.leases.is_empty()
             && self.terminals.is_empty()
             && self.pipes.is_empty()
             && self.eventfds.is_empty()
@@ -172,6 +157,7 @@ impl Record {
         })?;
         each(&self.files, |file| match &file.to {
             To::Line(line) => is_there(&line.place),
+            To::Node(node) => is_there(&node.place),
             To::Pipe(_)
             | To::EventFd(_)
             | To::TimerFd(_)

@@ -202,6 +202,7 @@ pub fn add(record: &mut Record, [peer, sender]: [u64; 2]) {
         record.files.push(File {
             number: file,
             flags: OpenFlags::O_RDWR.0,
+            notice: None,
             to: To::Unix(socket),
         });
         descriptors.push(Descriptor {
