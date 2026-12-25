@@ -853,15 +853,21 @@ impl TcpSocket {
         }
     }
 
+    /// The socket of this machine that `connection` is with, which is that of
+    /// `state`.
+    fn other_end(&self, state: &State, connection: &Connection) -> Option<Arc<TcpSocket>> {
+        let device = state.options.common.device;
+        let key = (connection.remote(), scoped(connection.local(), device));
+        self.net.inet.connections.find(key)
+    }
+
     /// Joins the pair of the connection that was made with `state`'s, if that
     /// is another socket of this machine.
     fn join(&self, state: &mut State) {
         let Phase::Connected(connection) = &state.phase else {
             return;
         };
-        let device = state.options.common.device;
-        let key = (connection.remote(), scoped(connection.local(), device));
-        let other = self.net.inet.connections.find(key);
+        let other = self.other_end(state, connection);
         if let Some(pair) = other.and_then(|other| other.offer.lock().take()) {
             state.pair = pair.join(self.as_end(state), connection.begins());
         }
