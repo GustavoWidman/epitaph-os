@@ -79,7 +79,7 @@ sections! {
     39 NamedFile "named file" version 2,
     40 Mount "mount" version 1,
     41 NextNumbers "next numbers" version 1,
-    64 Network "network" version 1,
+    64 Network "network" version 2,
     71 Interfaces "interfaces" version 1,
     65 Interface "interface" version 1,
     66 InterfaceAddress "interface address" version 1,
@@ -214,6 +214,9 @@ fields! {
         /// Of the hashes that others see: where the sequence numbers, the
         /// timestamps and the ports of connections start.
         pub key: [u64; 2],
+        /// Of the hashes that stay within the machine, one of which says who of
+        /// several sockets at one port gets the packets of a peer.
+        pub key_of_tables: [u64; 2],
         /// Since when no packet came or went.
         pub quiet_since: u64,
     }

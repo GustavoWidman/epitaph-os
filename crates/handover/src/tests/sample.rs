@@ -1801,6 +1801,7 @@ fn machine_and_program() -> Record {
         }],
         network: Some(Network {
             key: [0x1234, 0x5678],
+            key_of_tables: [0x9abc, 0xdef0],
             quiet_since: 6_895_000_000,
         }),
         all_interfaces: Some(Interfaces {
