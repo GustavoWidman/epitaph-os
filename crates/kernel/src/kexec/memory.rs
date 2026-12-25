@@ -5,8 +5,9 @@ use alloc::vec::Vec;
 use core::{ops::Range, slice};
 
 use abi::Errno;
+use buffer::Buffer;
 use epitaph_boot::{tables, BootRange};
-use handover::Bytes;
+use handover::{waiting::Reader, Bytes, Why};
 use kexec::Taken;
 
 use crate::{
@@ -77,6 +78,16 @@ pub fn bytes_of(bytes: &[u8]) -> Result<Bytes, Errno> {
     let mut copy = list_of(bytes.len())?;
     copy.extend_from_slice(bytes);
     Ok(Bytes(copy))
+}
+
+/// The next `len` of `bytes`, in one piece.
+pub fn buffer_of(bytes: &mut Reader<'_>, len: usize) -> Result<buffer::Bytes, Why> {
+    if len == 0 {
+        return Ok(buffer::Bytes::default());
+    }
+    let mut buffer = Buffer::try_new(len).ok_or(Why::NoMemory)?;
+    bytes.each(len, |piece| buffer.extend(piece))?;
+    Ok(buffer.freeze())
 }
 
 /// Memory that a test has run out at a chosen point.

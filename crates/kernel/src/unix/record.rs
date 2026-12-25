@@ -16,7 +16,6 @@ use core::{
 };
 
 use abi::Errno;
-use buffer::{Buffer, Bytes};
 use handover::{
     parts::{self, Holder, Listening, Messages, Nameless, SocketKind, UnixOptions},
     sort_by_key,
@@ -33,7 +32,7 @@ use super::{
 use crate::{
     fs::nameless::kept_socket_inode,
     kexec::{
-        memory::{bytes_of, gather, list_of, push},
+        memory::{buffer_of, bytes_of, gather, list_of, push},
         programs::refused,
     },
     namespace::NetNs,
@@ -667,7 +666,7 @@ impl Message {
             sent_by,
         } = left;
         let mut message = Self {
-            data: next(bytes, *len as usize)?,
+            data: buffer_of(bytes, *len as usize)?,
             taken: *taken as usize,
             peeked: *is_peeked,
             rights: files
@@ -694,14 +693,4 @@ impl Message {
         }
         Ok(message)
     }
-}
-
-/// The next `len` of `bytes`, in one piece.
-fn next(bytes: &mut Reader<'_>, len: usize) -> Result<Bytes, Why> {
-    if len == 0 {
-        return Ok(Bytes::default());
-    }
-    let mut buffer = Buffer::try_new(len).ok_or(Why::NoMemory)?;
-    bytes.each(len, |piece| buffer.extend(piece))?;
-    Ok(buffer.freeze())
 }
