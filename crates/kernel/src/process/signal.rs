@@ -1407,6 +1407,11 @@ pub(crate) fn is_killed(thread: &Thread) -> bool {
         || is_ending(thread.process()) && !coredump::goes_on(thread)
 }
 
+/// Whether the caller is a thread that [`is_killed`]. One of the kernel is not.
+pub(crate) fn caller_is_killed() -> bool {
+    sched::with_current(|task| task.user().is_some_and(is_killed))
+}
+
 /// Whether `thread`, which is the caller, stops waiting for a program that
 /// may never answer. That is [`is_killed`], but a thread that closes its files
 /// at the end of a process that ends by itself waits as `close` does, until
