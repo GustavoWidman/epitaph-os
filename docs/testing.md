@@ -495,7 +495,7 @@ Each start records the memory, CPUs, disks, cards and firmware it finds, leaves 
 | `kexec::firmware` | Every start reads the same SMBIOS table and, through the firmware's runtime services, the same variables. |
 | `kexec::files` | The files of all starts are whole, and so are 32 MiB that the fourth wrote just before the call and never synced. The fourth and the fifth start went on with the root's filesystem as the kernel before left it, though the fourth was writing to it; the fifth got a deleted file with it that a program had open. The second and the sixth had to replay the journal. |
 | `kexec::fsck` | `e2fsck -fn` finds the root clean. |
-| `kexec::damage` | On a machine of its own, where `epitaph.handover=damaged` has the second kernel change a bit of the bitmap that it leaves, the third stops with the reason before it takes any memory. |
+| `kexec::damage` | On a machine of its own, where `epitaph.handover=damaged` has the second kernel change a bit of the bitmap that it leaves, the third fails with the reason before it takes any memory, and resets the machine though there is no `panic=`. |
 | `kexec::program` | On a machine of its own, a static program that is the first process goes on under ten kernels of two builds in turn, and then with as much memory in use as the kernel allows. |
 | `kexec::family` | On a machine of its own, more than thirty processes, some with several threads, go on under six kernels of two builds in turn. |
 

@@ -14,7 +14,7 @@ use handover::{
 };
 
 use super::{frame, memory_map, PhysAddr, PAGE_SIZE, USER_END};
-use crate::sync::IrqSpinLock;
+use crate::{fatal, sync::IrqSpinLock};
 
 const WORD: usize = size_of::<u64>();
 
@@ -40,6 +40,7 @@ impl<'a> Left<'a> {
         let Some(range) = ranges.find(|range| range.memory_type == MEMORY_TYPE_HANDOVER) else {
             return Ok(None);
         };
+        fatal::takes_over();
         Self::at(boot_info, range.physical_start).map(Some)
     }
 

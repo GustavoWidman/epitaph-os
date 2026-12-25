@@ -18,6 +18,14 @@ use crate::{
 /// Seconds until the machine resets: never if 0, at once if below.
 pub static RESET_AFTER: AtomicI32 = AtomicI32::new(0);
 
+/// Whether this kernel still takes over what the last one left. Then a machine
+/// that stood still would be gone for whoever is not beside it, while an
+/// ordinary start finds its disks in order.
+static TAKES_OVER: AtomicBool = AtomicBool::new(false);
+/// Seconds until the reset where standing still would be for good and
+/// `panic=` says nothing.
+const UNASKED: i32 = 5;
+
 /// The CPU that failed first, plus one.
 static FAILED: AtomicUsize = AtomicUsize::new(0);
 /// The CPUs that stopped for it, a bit each.
@@ -45,9 +53,31 @@ const SPINS: u32 = 4_000_000;
 /// comes before anything that can fail.
 pub(crate) fn init() {
     let on_trial = trial::init();
-    let seconds = cmdline::value("panic").and_then(|text| text.parse().ok());
-    if let Some(seconds) = seconds.or(on_trial.then_some(5)) {
+    if let Some(seconds) = asked().or(on_trial.then_some(UNASKED)) {
         RESET_AFTER.store(seconds, Ordering::Relaxed);
+    }
+}
+
+/// What `panic=` says.
+fn asked() -> Option<i32> {
+    cmdline::value("panic")?.parse().ok()
+}
+
+/// From here until [`has_taken_over`] a failure resets the machine unless
+/// `panic=0` has it stand still.
+pub(crate) fn takes_over() {
+    TAKES_OVER.store(true, Ordering::Relaxed);
+}
+
+/// What the last kernel left goes on, and `/proc/sys/kernel/panic` holds.
+pub(crate) fn has_taken_over() {
+    TAKES_OVER.store(false, Ordering::Relaxed);
+}
+
+fn reset_after() -> i32 {
+    match TAKES_OVER.load(Ordering::Relaxed) {
+        true => asked().unwrap_or(UNASKED),
+        false => RESET_AFTER.load(Ordering::Relaxed),
     }
 }
 
@@ -149,7 +179,7 @@ pub(crate) fn end() -> ! {
     }
     console::finish_report();
     display::show_log();
-    let seconds = RESET_AFTER.load(Ordering::Relaxed);
+    let seconds = reset_after();
     if seconds == 0 {
         CurrentArch::cpu().halt()
     }

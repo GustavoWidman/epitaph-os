@@ -20,7 +20,7 @@ use crate::{
     cgroup::memory,
     cmdline, epoll,
     exec::{self, Strings},
-    fanotify,
+    fanotify, fatal,
     fs::{self, ext4::resume},
     inotify,
     kexec::programs::pages_to_make,
@@ -65,6 +65,7 @@ fn start_first(left: Option<Record>, vfs: &Vfs, rdinit: Option<&'static str>) {
         if let Err(error) = namespaces.uts.go_on_as(&record.machine) {
             crate::fail(format_args!("cannot take the machine's names: {error:?}"));
         }
+        fatal::has_taken_over();
     }
     let number = pid::allocate().expect("no process has taken an id");
     debug_assert_eq!(number.get(), 1);
@@ -110,6 +111,7 @@ fn go_on(record: Record, vfs: &Vfs) {
     vdso::keep(arrived.objects.kept());
     pid::set_next(record.machine.next_pid);
     let threads = arrived.enter(&record);
+    fatal::has_taken_over();
     let took = time::now().saturating_duration_since(start);
     let left = mm::stats().free_bytes;
     let counted = pages_to_make(&record) * PAGE_SIZE as u64;
