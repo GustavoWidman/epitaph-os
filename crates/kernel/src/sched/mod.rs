@@ -605,6 +605,13 @@ fn waiting(cpu: &PerCpu) -> usize {
 /// Puts a runnable task in `cpu`'s queue, and tells that CPU if it has to
 /// know: it is idle, or is to switch to the task sooner than its timer comes.
 fn enqueue(cpu: &PerCpu, task: Arc<Task>) {
+    enqueue_by(CpuSched::add, cpu, task);
+}
+
+/// [`enqueue`] by a way to `add` the task to those that do not share their time
+/// with the one that runs.
+#[inline(always)]
+fn enqueue_by(add: impl Fn(&mut CpuSched, Arc<Task>), cpu: &PerCpu, task: Arc<Task>) {
     let mut sched = cpu.sched.lock();
     let moment = sched.moment();
     let now = moment.now;
@@ -629,14 +636,14 @@ fn enqueue(cpu: &PerCpu, task: Arc<Task>) {
     let tell = if running == Rank::NOTHING {
         // The next task that wakes up goes to another one.
         idle::claim(cpu);
-        sched.add(task);
+        add(&mut sched, task);
         was_empty
     } else if rank == Rank::ORDINARY && running == Rank::ORDINARY {
         let ends = sched.slice_end.filter(|_| !was_empty);
         let switches = sched.meet_equal(cpu, task, moment);
         switches || sched.slice_end != ends && sched.slice_end < Some(sched.armed)
     } else {
-        sched.add(task);
+        add(&mut sched, task);
         rank != running && sched.meet(cpu, rank, running) || was_empty
     };
     sched.show(cpu);

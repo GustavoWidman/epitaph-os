@@ -108,6 +108,46 @@ fn equals_wait_for_their_turn(one: usize) {
     });
 }
 
+/// A thread that waits for the CPU as its priority falls goes before those of
+/// the new one, and as it rises, behind them.
+fn a_new_priority_has_its_place(one: usize) {
+    for (old, expected) in [(12, ["moved", "stayed"]), (8, ["stayed", "moved"])] {
+        let (come, came) = channel();
+        thread::scope(|scope| {
+            // Above both, which run only while this thread waits.
+            must(set(0, FIFO, 20), "sched_setscheduler");
+            let threads = [("stayed", 10), ("moved", old)].map(|(name, priority)| {
+                let (tell, told) = channel();
+                let come = come.clone();
+                let thread = scope.spawn(move || {
+                    cpu::pin(one);
+                    must(set(0, FIFO, priority), "sched_setscheduler");
+                    let _ = tell.send(must(call(Sys::gettid, []), "gettid") as i32);
+                    thread::park();
+                    let _ = come.send(name);
+                });
+                let Ok(tid) = told.recv() else {
+                    fail("a thread did not start");
+                };
+                (thread, tid)
+            });
+            // Until both are parked.
+            thread::sleep(WHILE);
+            for (thread, _) in &threads {
+                thread.thread().unpark();
+            }
+            must(set(threads[1].1, FIFO, 10), "sched_setscheduler");
+        });
+        must(set(0, OTHER, 0), "sched_setscheduler");
+        drop(come);
+        if came.iter().ne(expected) {
+            fail(format!(
+                "a thread that waits has the wrong place after its priority went from {old} to 10"
+            ));
+        }
+    }
+}
+
 /// Threads of `SCHED_RR` and one priority take turns though none waits.
 fn round_robin_rotates(one: usize) {
     let (theirs, ours) = (AtomicBool::new(false), AtomicBool::new(false));
@@ -175,6 +215,7 @@ fn main() {
             real_time_goes_first(one, RR);
             higher_priorities_preempt(one);
             equals_wait_for_their_turn(one);
+            a_new_priority_has_its_place(one);
             round_robin_rotates(one);
             idle_threads_give_way(one);
         });

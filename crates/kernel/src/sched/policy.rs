@@ -19,8 +19,8 @@ use ::sched::{Policy, Queue, Rank, Relief, Scheduling};
 use abi::Errno;
 
 use super::{
-    choose_cpu, enqueue, group::Starving, let_go, pressure, schedule, wake, with_current, CpuSched,
-    State, Task, SHORT_SLICE, SLICE,
+    choose_cpu, enqueue, enqueue_by, group::Starving, let_go, pressure, schedule, wake,
+    with_current, CpuSched, State, Task, SHORT_SLICE, SLICE,
 };
 use crate::{
     percpu::{self, CpuSet, PerCpu},
@@ -412,10 +412,12 @@ fn reclass(task: &Arc<Task>, new: Scheduling, lent: Rank) {
             sched.show(cpu);
             drop(sched);
             let target = choose_cpu(&task, cpu.id);
-            enqueue(
-                percpu::get(target).expect("chose a CPU that is not up"),
-                task,
-            );
+            let target = percpu::get(target).expect("chose a CPU that is not up");
+            // One that others went behind goes before those it is equal to.
+            match rank.is_realtime() && rank < was {
+                true => enqueue_by(CpuSched::requeue_realtime, target, task),
+                false => enqueue(target, task),
+            }
         }
         starving.tell_here();
         return;
