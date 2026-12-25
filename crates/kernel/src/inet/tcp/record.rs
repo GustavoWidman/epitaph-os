@@ -12,8 +12,8 @@ use core::sync::atomic::Ordering;
 use abi::Errno;
 use handover::{
     parts::{
-        HoldMarks, Nameless, PortHold, PortRights, PortShare, TcpConnection, TcpEnds, TcpHandshake,
-        TcpLife, TcpListener, TcpMarks, TcpOptions, TcpStage,
+        PortHold, PortShare, TcpConnection, TcpEnds, TcpHandshake, TcpLife, TcpListener, TcpMarks,
+        TcpOptions, TcpStage,
     },
     waiting::Writer,
     Record, Why,
@@ -22,7 +22,6 @@ use net::{
     tcp::{parts::Parts, Room, State as TcpState},
     Instant,
 };
-use vfs::SetAttr;
 
 pub(super) use self::connection::{clock, clock_again};
 use self::connection::{Around, Queues};
@@ -32,11 +31,10 @@ use super::{
 };
 use crate::{
     cgroup::PacketFilters,
-    fs::nameless::kept_socket_inode,
     inet::{
         pair::Pair,
-        ports::{Held, Hold, Holder, Place, Places, Rights},
-        record::{address, address_again},
+        ports::{Held, Hold, Holder, Place, Places},
+        record::{address, address_again, file, inode_again, port_rights, rights_again, rights_of},
         Common, Family, Queue,
     },
     kexec::{
@@ -158,13 +156,7 @@ impl TcpSocket {
             // Nothing is on its way out.
             memory: _,
         } = self;
-        let meta = inode.metadata();
-        let file = Nameless {
-            inode: inode.ino,
-            user: meta.uid,
-            group: meta.gid,
-            mode: inode.perm(),
-        };
+        let file = file(inode);
         let group = self.state.lock().group.clone();
         let place = places.of(self);
         let mut waiting = Vec::new();
@@ -316,15 +308,7 @@ impl TcpSocket {
         let options = Options::arrived(own_options, Common::arrived(options)?);
         let groups = (!groups.is_empty()).then(|| Arc::from(&groups[..]));
         let net = NetNs::INITIAL;
-        let inode = kept_socket_inode(file.inode, family.protocol_name());
-        let owner = SetAttr {
-            uid: Some(file.user),
-            gid: Some(file.group),
-            perm: Some(file.mode),
-            ..SetAttr::default()
-        };
-        let set = inode.setattr(&owner);
-        set.map_err(|_| Why::Value("an owner that no socket has"))?;
+        let inode = inode_again(file, family.protocol_name())?;
         let group = PacketFilters::of_group(*control_group);
         let socket = Self::with_inode(family, &net, options, group, groups, inode);
         {
@@ -683,75 +667,6 @@ fn take_ports(record: &Record, sockets: &Numbered) -> Result<(), Why> {
         socket.state.lock().port = Some(Held::Own);
     }
     Ok(())
-}
-
-fn rights_of(hold: &Hold) -> PortRights {
-    let Hold {
-        // The socket has these.
-        addr: _,
-        v6,
-        listening: _,
-        device,
-        uid,
-        v6only,
-        reuseaddr,
-        reuseport,
-    } = *hold;
-    let rights = Rights {
-        family: match v6 {
-            true => Family::V6,
-            false => Family::V4,
-        },
-        v6only,
-        reuseaddr,
-        reuseport,
-        device,
-    };
-    // Only a closed connection is nobody's.
-    port_rights(rights, uid.unwrap_or(0))
-}
-
-pub(super) fn port_rights(rights: Rights, user: u32) -> PortRights {
-    let Rights {
-        // That of the socket.
-        family: _,
-        v6only,
-        reuseaddr,
-        reuseport,
-        device,
-    } = rights;
-    let mut marks = HoldMarks::default();
-    for (is_on, mark) in [
-        (v6only, HoldMarks::V6_ONLY),
-        (reuseaddr, HoldMarks::REUSE_ADDRESS),
-        (reuseport, HoldMarks::REUSE_PORT),
-    ] {
-        if is_on {
-            marks = marks.with(mark);
-        }
-    }
-    PortRights {
-        user,
-        device,
-        marks,
-    }
-}
-
-/// What a socket of `family` has of its port, and the user whose it is.
-pub(super) fn rights_again(left: &PortRights, family: Family) -> (Rights, u32) {
-    let PortRights {
-        user,
-        device,
-        marks,
-    } = *left;
-    let rights = Rights {
-        family,
-        v6only: marks.contains(HoldMarks::V6_ONLY),
-        reuseaddr: marks.contains(HoldMarks::REUSE_ADDRESS),
-        reuseport: marks.contains(HoldMarks::REUSE_PORT),
-        device,
-    };
-    (rights, user)
 }
 
 impl Listen {
