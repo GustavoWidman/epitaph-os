@@ -17,6 +17,7 @@ use super::{
     AddressSpace, Backing, Image, MemoryObject, Sharing, Traits, Vma, VmaName,
 };
 use crate::{
+    fs::places::Places,
     kexec::{
         kept::{Kept, Page},
         memory::{bytes_of, list_of, make_room, push},
@@ -35,9 +36,6 @@ use crate::{
 const PAGE: u64 = PAGE_SIZE as u64;
 /// The pages that one last-level table has.
 const IN_TABLE: usize = (TABLE_SPAN / PAGE) as usize;
-
-/// Says where in the tree of files one is.
-pub type Locate<'a> = &'a mut dyn FnMut(&Path) -> Result<Place, Errno>;
 
 /// The objects that mappings show, by [`MemoryObject::serial`] in rising order.
 /// A file that was mapped under two names is there twice.
@@ -74,7 +72,7 @@ impl Objects {
 /// of those that are no files.
 pub fn objects(
     spaces: &[Arc<Mm>],
-    locate: Locate<'_>,
+    places: &mut Places<'_>,
     record: &mut Record,
     kept: &mut Kept,
 ) -> Result<Objects, Errno> {
@@ -100,7 +98,7 @@ pub fn objects(
             }
             (Contents::Vdso(version), len)
         } else if let (Some(name), Some(_)) = (object.file(), object.open_file()) {
-            (Contents::File(locate(name)?), 0)
+            (Contents::File(places.place(name)?), 0)
         } else {
             return Err(refused(&"a mapping of what is no file"));
         };

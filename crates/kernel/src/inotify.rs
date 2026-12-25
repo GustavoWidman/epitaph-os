@@ -1,16 +1,27 @@
 //! `inotify`: the descriptor through which a program reads what happened to
 //! the files it watches. The watches themselves are [`vfs::notify`]'s.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::{fmt, sync::atomic::Ordering};
 
 use abi::{Errno, Ioctl, WatchMask};
+use handover::{
+    parts::{Heard, Watcher, Watches},
+    Record, Why,
+};
 use vfs::{
     notify::{Instance, LIMITS},
     FileOps, OpenFile, Path, PollEvents, PollHead,
 };
 
-use crate::{mm, poll::Head, process::signal::Restart, uaccess};
+use crate::{
+    fs::places::{self, Places},
+    kexec::programs::refused,
+    mm,
+    poll::Head,
+    process::signal::Restart,
+    uaccess,
+};
 
 const READABLE: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
 
@@ -45,6 +56,50 @@ impl Inotify {
 
     pub fn unwatch(&self, wd: i32) -> Result<(), Errno> {
         self.instance.unwatch(wd)
+    }
+
+    /// What of it the next kernel cannot have, if there is any.
+    pub fn why_not_left(&self) -> Option<String> {
+        let found = self.instance.visit(|_, _, filesystem, _| {
+            let why = places::why_not_watched(filesystem);
+            why.map_or(Ok(()), Err)
+        });
+        let why = found.err()?;
+        Some(format!("watches a file on {why}"))
+    }
+
+    /// The instance that is open as `file`. Its watches and events go to
+    /// `record`.
+    pub fn recorded(
+        &self,
+        file: u32,
+        places: &mut Places<'_>,
+        record: &mut Record,
+    ) -> Result<Watcher, Errno> {
+        let number_of = |filesystem: &_| places.number_of(filesystem);
+        let watcher = self.instance.recorded(file, number_of, record);
+        watcher.map_err(|why| match why {
+            Why::NoMemory => Errno::ENOMEM,
+            why => refused(&format_args!("a watch: {why}")),
+        })
+    }
+
+    /// The instance that the last kernel `left`, still without its watches.
+    pub fn go_on(left: &Watcher) -> Arc<Inotify> {
+        let head = Arc::new(Head::new());
+        let readers = head.clone();
+        let instance = Instance::go_on(left, move || readers.notify(READABLE));
+        Arc::new(Inotify { instance, head })
+    }
+
+    /// Watches what it `left`, which is `among` the files that came along.
+    pub fn take_watches(&self, left: &Watches, among: &places::Arrived) -> Result<(), Why> {
+        let mut file_of = |filesystem, inode| among.file(filesystem, inode);
+        self.instance.take_watches(left, &mut file_of)
+    }
+
+    pub fn take_events(&self, left: &Heard) -> Result<(), Why> {
+        self.instance.take_events(left)
     }
 }
 

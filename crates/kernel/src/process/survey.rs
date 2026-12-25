@@ -22,6 +22,7 @@ use crate::{
     eventfd::EventFd,
     fs,
     inet::tcp::TcpSocket,
+    inotify::Inotify,
     kexec::memory::list_of,
     mm::user::{Backing, Sharing, Vma, VmaName},
     namespace::{Namespaces, Net, LINKS},
@@ -447,6 +448,9 @@ fn why_no_file(file: &OpenFile, top: &Path) -> Option<String> {
                 .then_some("is of a terminal that hung up"),
         };
         return why.map(String::from);
+    }
+    if let Some(inotify) = file.ops_as::<Inotify>() {
+        return inotify.why_not_left();
     }
     if is_kept(file) {
         let socket = file.ops_as::<TcpSocket>();

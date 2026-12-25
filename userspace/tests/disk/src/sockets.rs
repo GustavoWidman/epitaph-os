@@ -824,8 +824,8 @@ fn refuse() {
         }),
         ("a file of no kind that goes on, on its way", || {
             let [a, b] = pair(SOCK_STREAM);
-            let watches = file(call(Sys::inotify_init1, [0]), "inotify_init1");
-            send_files(&a, b".", &[&watches.into()]);
+            let group = file(call(Sys::fanotify_init, [0, 0]), "fanotify_init");
+            send_files(&a, b".", &[&group.into()]);
             Box::new((a, b))
         }),
     ];

@@ -14,6 +14,7 @@ use handover::{
 };
 use vfs::{
     nothing,
+    notify::Watched,
     places::{self, Files, Known, Nameless},
     tmpfs::Tmpfs,
     Dev, FileSystem, Inode, MountNs, Path, NOTHING,
@@ -175,13 +176,48 @@ impl Filesystems {
     }
 }
 
-/// The minor number that the next filesystem without a disk gets.
-pub fn next_minor() -> u32 {
-    NEXT_MINOR.load(Ordering::Relaxed)
+/// Where in the tree of files somebody has something, by the numbers of a
+/// record.
+pub struct Places<'a>(places::Leaving<'a>);
+
+impl<'a> Places<'a> {
+    /// With all mounts of `namespace`, whose filesystems `know` numbers.
+    pub fn of(namespace: &MountNs, know: &'a mut places::Know<'a>) -> Result<Self, Errno> {
+        let mut places = places::Leaving::new(know);
+        let added = places.add_tree(namespace);
+        added.map_err(|why| refused_at(&namespace.root(), why))?;
+        Ok(Self(places))
+    }
+
+    pub fn place(&mut self, path: &Path) -> Result<Place, Errno> {
+        let place = self.0.place(path);
+        place.map_err(|why| refused_at(path, why))
+    }
+
+    /// The number of `filesystem`, whose files have the same numbers under the
+    /// next kernel.
+    pub fn number_of(&mut self, filesystem: &Arc<dyn FileSystem>) -> Result<u32, Why> {
+        self.0.number_of(filesystem)
+    }
+
+    /// Puts all into `record`. Returns the files that no name leads to.
+    pub fn finish(self, namespace: &MountNs, record: &mut Record) -> Result<Nameless, Errno> {
+        let nameless = self.0.finish(record, NEXT_MINOR.load(Ordering::Relaxed));
+        nameless.map_err(|why| refused_at(&namespace.root(), why))
+    }
+}
+
+/// Why the next kernel cannot watch files of `filesystem`, if it cannot.
+pub fn why_not_watched(filesystem: &Arc<dyn FileSystem>) -> Option<&'static str> {
+    match way_of(filesystem) {
+        Ok(Way::Disk | Way::Memory(_)) => None,
+        Ok(Way::Made) => Some(places::MADE),
+        Err(why) => Some(why),
+    }
 }
 
 /// Says why the file at `path` has no place in the record.
-pub fn refused_at(path: &Path, why: Why) -> Errno {
+fn refused_at(path: &Path, why: Why) -> Errno {
     match why {
         Why::NoMemory => Errno::ENOMEM,
         why => {
@@ -234,6 +270,15 @@ impl Arrived {
     /// The first namespace, if the last kernel left its mounts.
     pub fn namespace(&self) -> Option<&Arc<MountNs>> {
         self.tree.as_ref().map(places::Arrived::namespace)
+    }
+
+    /// The file with this number in the filesystem with that one.
+    pub fn file(&self, filesystem: u32, inode: u64) -> Result<Watched, Why> {
+        let tree = self.tree.as_ref();
+        let own = tree.and_then(|tree| tree.filesystem(filesystem)).cloned();
+        let file = Files::inode(self, filesystem, inode);
+        let file = own.zip(file);
+        file.ok_or(Why::Value("a file that is not there"))
     }
 
     /// The location that the last kernel had at `place`.

@@ -766,8 +766,8 @@ fn refuse() {
             must(fs::remove_file("/fifo"), "removing a FIFO");
             Box::new(fifo)
         }),
-        ("watches of files", || {
-            Box::new(file(call(Sys::inotify_init1, [0]), "inotify_init1"))
+        ("a group of fanotify", || {
+            Box::new(file(call(Sys::fanotify_init, [0, 0]), "fanotify_init"))
         }),
     ];
     for (name, open) in cases {
