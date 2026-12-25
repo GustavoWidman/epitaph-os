@@ -130,7 +130,6 @@ impl PosixTimer {
             clock_id,
             notify,
             state,
-            _counted: counted,
         } = self;
         let Notify {
             signal: heard,
@@ -140,6 +139,7 @@ impl PosixTimer {
             number,
         } = notify;
         let gone = || refused(&"a timer runs on the time of something that is gone");
+        let deleted = || refused(&"a timer is deleted meanwhile");
         let state = state.lock();
         let State {
             timer,
@@ -148,9 +148,9 @@ impl PosixTimer {
             armed: _,
             shot,
             unsent,
-            // It would not be in the table.
-            deleted: _,
+            counted,
         } = &*state;
+        let counted = counted.as_ref().ok_or_else(deleted)?;
         let recorded = ProcessTimer {
             process: owner.pid(),
             id: *id,
@@ -254,7 +254,7 @@ pub fn arrive(
         // If there is one, `wait_for_shot` says so.
         shot: None,
         unsent: is_unsent,
-        deleted: false,
+        counted: Some(SIGNALS.count(counts_for, u64::MAX)?),
     };
     let timer = Arc::new(PosixTimer {
         id,
@@ -269,7 +269,6 @@ pub fn arrive(
             number,
         },
         state: IrqSpinLock::new(state),
-        _counted: SIGNALS.count(counts_for, u64::MAX)?,
     });
     if is_watched {
         wall::watch(&timer);

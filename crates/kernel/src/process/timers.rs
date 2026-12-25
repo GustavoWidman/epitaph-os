@@ -125,7 +125,6 @@ pub struct PosixTimer {
     clock_id: i32,
     notify: Notify,
     state: IrqSpinLock<State>,
-    _counted: Counted,
 }
 
 struct State {
@@ -140,7 +139,9 @@ struct State {
     /// The signal is to be sent again: it was ignored, and waits until it is
     /// not, or there was no memory for it, and `armed` says when.
     unsent: bool,
-    deleted: bool,
+    /// Its place among the signals of its user, until it is deleted. A CPU
+    /// that it runs out on may hold the timer for longer.
+    counted: Option<Counted>,
 }
 
 enum Armed {
@@ -167,7 +168,7 @@ impl PosixTimer {
         }
         let (old, stale, due) = {
             let mut state = self.state.lock();
-            if state.deleted {
+            if state.counted.is_none() {
                 return Err(Errno::EINVAL);
             }
             let old = self.setting(&mut state);
@@ -397,11 +398,10 @@ impl PosixTimer {
     }
 
     fn delete(self: &Arc<Self>) {
-        let stale = {
+        let (stale, _counted) = {
             let mut state = self.state.lock();
-            state.deleted = true;
             state.timer.set(None, 0);
-            self.stop(&mut state)
+            (self.stop(&mut state), state.counted.take())
         };
         self.forget(stale);
     }
@@ -472,7 +472,7 @@ impl Process {
             armed: Armed::No,
             shot: None,
             unsent: false,
-            deleted: false,
+            counted: Some(counted),
         };
         let timer = PosixTimer {
             id,
@@ -481,7 +481,6 @@ impl Process {
             clock_id,
             notify,
             state: IrqSpinLock::new(state),
-            _counted: counted,
         };
         table.timers.insert(id, Arc::new(timer));
         Ok(id)

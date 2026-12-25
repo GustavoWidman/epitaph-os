@@ -472,6 +472,29 @@ pub fn a_timer_that_runs_out_stays() -> TestResult {
     check(after? == (true, false, 1), "a signal is not there once")
 }
 
+/// Also if a CPU is about to send its signal, which holds the timer.
+pub fn a_deleted_timer_counts_for_nobody() -> TestResult {
+    let program = Program::new()?;
+    let lone = first(&program, FdTable::new(0))?;
+    let process = &lone.process;
+    let count = || process.signal_queue().0;
+    let before = count();
+    let (mut with, mut without) = (before, before);
+    let set = add_timers(&lone);
+    if set.is_ok() {
+        process.run_timer_out(0, || {
+            with = count();
+            process.delete_timers();
+            without = count();
+        });
+    }
+    process.delete_timers();
+    lone.end();
+    set?;
+    check(with == before + 7, "not every timer counts")?;
+    check(without == before, "a deleted timer counts")
+}
+
 pub fn has_all_of_a_process() -> TestResult {
     let program = Program::new()?;
     let lone = first(&program, files(&program)?)?;
