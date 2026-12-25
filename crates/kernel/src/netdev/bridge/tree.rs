@@ -22,13 +22,13 @@ use net::{
     Bytes, Instant, Packet, View,
 };
 
-use super::{stp, Bridge, Layout, GROUP_ADDRESS};
+use super::{stp, Alarms, Bridge, Layout, GROUP_ADDRESS};
 use crate::{
     inet, log,
     netdev::{Frame, Port},
     sched::{
         self,
-        timer::{self, Expiry, TimerKey},
+        timer::{self, TimerKey},
         WaitQueue,
     },
     sync::{Copies, IrqSpinLock},
@@ -74,14 +74,13 @@ const MESSAGE: usize = 64;
 pub(super) struct Speaker {
     pub tree: Tree,
     timer: Option<TimerKey>,
+    alarms: Arc<Alarms>,
 }
 
 impl Drop for Speaker {
     fn drop(&mut self) {
         CALLS.bridges.lock().speakers -= 1;
-        if let Some(key) = self.timer.take() {
-            timer::cancel(key);
-        }
+        self.alarms.tree.cancel();
     }
 }
 
@@ -140,7 +139,7 @@ fn setup(layout: &Layout, up: bool) -> Setup {
 
 impl Speaker {
     /// The speaker for a bridge, if it needs one.
-    pub fn new(layout: &Layout) -> Option<Box<Speaker>> {
+    pub fn new(layout: &Layout, alarms: &Arc<Alarms>) -> Option<Box<Speaker>> {
         let setup = setup(layout, false);
         if !setup.speaks {
             return None;
@@ -153,6 +152,7 @@ impl Speaker {
         Some(Box::new(Speaker {
             tree: Tree::new(setup),
             timer: None,
+            alarms: alarms.clone(),
         }))
     }
 
@@ -188,34 +188,21 @@ impl Speaker {
 
     /// Arms the timer for what the tree does next. One that comes too early
     /// is left: it arms the next.
-    pub fn arm(&mut self, bridge: &Bridge) {
+    pub fn arm(&mut self) {
         let Some(due) = self.tree.deadline().map(inet::kernel_instant) else {
             return;
         };
         if self.timer.is_some_and(|key| key.deadline() <= due) {
             return;
         }
-        let next = timer::arm(due, Arc::new(Due(bridge.me.clone())));
-        if let Some(key) = self.timer.replace(next) {
-            timer::cancel(key);
-        }
-    }
-}
-
-/// The timer of a tree.
-struct Due(alloc::sync::Weak<Bridge>);
-
-impl Expiry for Due {
-    fn expire(self: Arc<Self>, _key: TimerKey) {
-        if let Some(bridge) = self.0.upgrade() {
-            bridge.call();
-        }
+        let armed = timer::arm_as(due, &self.alarms, Alarms::TREE, |alarms| &alarms.tree);
+        self.timer = Some(armed);
     }
 }
 
 impl Bridge {
     /// Has the thread look at the tree.
-    fn call(self: Arc<Self>) {
+    pub(super) fn call(self: Arc<Self>) {
         if !self.called.swap(true, Ordering::AcqRel) {
             CALLS.bridges.lock().waiting.push_back(self);
             CALLS.come.wake_one();
@@ -266,7 +253,7 @@ impl Bridge {
                 outcome.turned = own.note_carrier(*carrier);
             }
             outcome.messages.extend(speaker.tree.take_messages());
-            speaker.arm(&self);
+            speaker.arm();
             if speaker.tree.is_idle() {
                 *held = None;
             }

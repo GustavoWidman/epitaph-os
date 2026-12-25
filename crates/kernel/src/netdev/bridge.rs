@@ -53,7 +53,7 @@ use super::{
 };
 use crate::{
     inet,
-    sched::timer::{self, Expiry, TimerKey},
+    sched::timer::{self, Expiry, Slot, TimerKey},
     sync::{IrqSpinLock, Published},
 };
 
@@ -505,7 +505,8 @@ pub struct Bridge {
     /// How many stations were learned since the last sweep found none, and
     /// the timer of the next.
     learned: AtomicUsize,
-    sweeping: IrqSpinLock<Option<TimerKey>>,
+    sweeping: IrqSpinLock<bool>,
+    alarms: Arc<Alarms>,
 }
 
 impl Bridge {
@@ -685,14 +686,14 @@ impl Bridge {
             next.mtu = mtus.min().unwrap_or(ETHERNET_MTU).max(MIN_MTU);
             self.know_own(&next, link.interface.mac);
             if speaker.is_none() {
-                *speaker = Speaker::new(&next);
+                *speaker = Speaker::new(&next, &self.alarms);
             }
             match speaker.as_deref_mut() {
                 Some(speaker) => {
                     speaker.align(&next, link.is_up(), &wanted);
                     speaker.lead(&mut next, &mut outcome);
                     outcome.messages.extend(speaker.tree.take_messages());
-                    speaker.arm(self);
+                    speaker.arm();
                 }
                 None => {
                     // A program that speaks for the tree opens them.
@@ -1049,17 +1050,35 @@ impl Bridge {
     /// Has the stations swept in a while.
     fn arm(&self) {
         let mut sweeping = self.sweeping.lock();
-        if sweeping.is_none() {
+        if !core::mem::replace(&mut *sweeping, true) {
             let at = crate::time::now() + SWEEP;
-            *sweeping = Some(timer::arm(at, Arc::new(Sweep(self.me.clone()))));
+            timer::arm_as(at, &self.alarms, Alarms::SWEEP, |alarms| &alarms.sweep);
+        }
+    }
+
+    /// Forgets the stations nobody heard for long.
+    fn forget_old(&self) {
+        *self.sweeping.lock() = false;
+        self.learned.store(0, Ordering::Relaxed);
+        let (now, ageing) = (inet::now(), self.layout().ageing());
+        let mut left = false;
+        self.sweep(|_, _, station| {
+            let gone = station.expired(now, ageing);
+            left |= !gone && matches!(station.origin, Origin::Learned | Origin::Added);
+            gone
+        });
+        if left || self.learned.load(Ordering::Relaxed) != 0 {
+            self.arm();
         }
     }
 
     /// The bridge's interface is gone.
     pub(super) fn end(&self) {
         *self.speaker.lock() = None;
-        if let Some(key) = self.sweeping.lock().take() {
-            timer::cancel(key);
+        {
+            let mut sweeping = self.sweeping.lock();
+            self.alarms.sweep.cancel();
+            *sweeping = false;
         }
         for shard in &self.stations {
             self.edit(shard, |shard| shard.sweep(|_, _, _| true));
@@ -1079,25 +1098,27 @@ fn passes(layout: &Layout, from: usize, last: u8) -> bool {
     }
 }
 
-/// The timer that forgets stations nobody heard for long.
-struct Sweep(Weak<Bridge>);
+/// The timers of a bridge, which do not keep it.
+struct Alarms {
+    bridge: Weak<Bridge>,
+    /// Forgets stations nobody heard for long.
+    sweep: Slot,
+    /// For what the spanning tree does next.
+    tree: Slot,
+}
 
-impl Expiry for Sweep {
-    fn expire(self: Arc<Self>, _key: TimerKey) {
-        let Some(bridge) = self.0.upgrade() else {
-            return;
-        };
-        *bridge.sweeping.lock() = None;
-        bridge.learned.store(0, Ordering::Relaxed);
-        let (now, ageing) = (inet::now(), bridge.layout().ageing());
-        let mut left = false;
-        bridge.sweep(|_, _, station| {
-            let gone = station.expired(now, ageing);
-            left |= !gone && matches!(station.origin, Origin::Learned | Origin::Added);
-            gone
-        });
-        if left || bridge.learned.load(Ordering::Relaxed) != 0 {
-            bridge.arm();
+impl Alarms {
+    /// The tags of the two.
+    const SWEEP: u32 = 0;
+    const TREE: u32 = 1;
+}
+
+impl Expiry for Alarms {
+    fn expire(self: Arc<Self>, key: TimerKey) {
+        match (self.bridge.upgrade(), key.tag()) {
+            (None, _) => (),
+            (Some(bridge), Alarms::TREE) => bridge.call(),
+            (Some(bridge), _) => bridge.forget_old(),
         }
     }
 }
@@ -1157,7 +1178,12 @@ pub fn port(chosen: bool) -> Arc<Port> {
         promiscuous: AtomicBool::new(false),
         known: AtomicUsize::new(0),
         learned: AtomicUsize::new(0),
-        sweeping: IrqSpinLock::new(None),
+        sweeping: IrqSpinLock::new(false),
+        alarms: Arc::new(Alarms {
+            bridge: me.clone(),
+            sweep: Slot::new(),
+            tree: Slot::new(),
+        }),
     });
     bridge.layout.lock().publish(Layout::new());
     let port = Port::new(Kind::Ethernet, MAX_MTU, Some(bridge.clone()));

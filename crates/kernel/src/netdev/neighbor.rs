@@ -14,7 +14,7 @@
 //! sends the probes and drops what waited for a neighbor that never
 //! answered, from the timer interrupt.
 
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, vec::Vec};
 use core::{
     net::IpAddr,
     ops::Bound,
@@ -31,9 +31,9 @@ use net::{
 use super::{Count, Interface};
 use crate::{
     inet, irq,
-    namespace::Net,
+    namespace::{Net, NetTimer as Timer},
     percpu::{self, MAX_CPUS},
-    sched::timer::{self, Expiry, TimerKey},
+    sched::timer::{Slot, TimerKey},
     sync::IrqSpinLock,
 };
 
@@ -51,9 +51,6 @@ struct Shard {
     cache: Cache<Pending>,
     armed: Option<TimerKey>,
 }
-
-/// The timer of shard `.1` of a namespace.
-struct ShardTimer(Net, usize);
 
 fn shard_of(key: Key) -> usize {
     let octets = net::checksum::ip_octets(key.addr);
@@ -82,6 +79,8 @@ struct NextHops {
 /// The neighbors of a network namespace.
 pub struct Neighbors {
     shards: Box<[IrqSpinLock<Shard>]>,
+    /// For the timer of each.
+    slots: [Slot; SHARDS],
     /// Bumped by every update a CPU's next hops may not have seen.
     generation: AtomicU64,
     /// Each CPU's next hops.
@@ -102,6 +101,7 @@ impl Default for Neighbors {
         };
         Neighbors {
             shards: (0..SHARDS).map(|_| IrqSpinLock::new(shard())).collect(),
+            slots: [const { Slot::new() }; SHARDS],
             generation: AtomicU64::new(1),
             next: (0..MAX_CPUS).map(|_| IrqSpinLock::default()).collect(),
         }
@@ -109,6 +109,10 @@ impl Default for Neighbors {
 }
 
 impl Neighbors {
+    pub fn slot(&self, shard: usize) -> &Slot {
+        &self.slots[shard]
+    }
+
     /// Makes every CPU ask its shard again.
     fn changed(&self) {
         self.generation.fetch_add(1, Ordering::Release);
@@ -148,11 +152,7 @@ fn rearm(net: &Net, index: usize, shard: &mut Shard) {
     if shard.armed.is_some_and(|key| key.deadline() <= at) {
         return;
     }
-    if let Some(old) = shard.armed.take() {
-        timer::cancel(old);
-    }
-    let timer = Arc::new(ShardTimer(net.clone(), index));
-    shard.armed = Some(timer::arm(at, timer));
+    shard.armed = Some(net.arm(at, Timer::Neighbors(index)));
 }
 
 /// A packet waiting for resolution. After bridge DNAT, forwarding resumes
@@ -327,15 +327,11 @@ pub fn flush(net: &Net, index: u32) {
 
 /// Stops the timers of `net`, whose last hold went.
 pub fn end(net: &Net) {
-    let shards = net
-        .neighbors
-        .get()
-        .into_iter()
-        .flat_map(|n| n.shards.iter());
-    for shard in shards {
-        if let Some(armed) = shard.lock().armed.take() {
-            timer::cancel(armed);
-        }
+    let shards = net.neighbors.get().map(|neighbors| &neighbors.shards);
+    for (index, shard) in shards.into_iter().flatten().enumerate() {
+        let mut shard = shard.lock();
+        net.disarm(Timer::Neighbors(index));
+        shard.armed = None;
     }
 }
 
@@ -425,39 +421,37 @@ pub fn held(net: &Net) -> (usize, usize, usize) {
         })
 }
 
-impl Expiry for ShardTimer {
-    fn expire(self: Arc<Self>, key: TimerKey) {
-        let ShardTimer(net, index) = &*self;
-        let neighbors = net.neighbors();
-        let actions = {
-            let mut shard = neighbors.shards[*index].lock();
-            if shard.armed == Some(key) {
-                shard.armed = None;
-            }
-            let actions = shard.cache.poll(inet::now());
-            rearm(net, *index, &mut shard);
-            actions
-        };
-        if actions.is_empty() {
-            return;
+/// The timer of shard `index` of `net`.
+pub fn expire(net: &Net, index: usize, key: TimerKey) {
+    let neighbors = net.neighbors();
+    let actions = {
+        let mut shard = neighbors.shards[index].lock();
+        if shard.armed == Some(key) {
+            shard.armed = None;
         }
-        let config = net.config();
-        for action in actions {
-            match action {
-                Action::Solicit { key, to } => {
-                    if let Some(link) = config.link(key.ifindex) {
-                        super::ethernet::solicit(&link.interface, key.addr, to);
-                    }
+        let actions = shard.cache.poll(inet::now());
+        rearm(net, index, &mut shard);
+        actions
+    };
+    if actions.is_empty() {
+        return;
+    }
+    let config = net.config();
+    for action in actions {
+        match action {
+            Action::Solicit { key, to } => {
+                if let Some(link) = config.link(key.ifindex) {
+                    super::ethernet::solicit(&link.interface, key.addr, to);
                 }
-                Action::Failed { key, held } => {
-                    neighbors.changed();
-                    let link = config.link(key.ifindex);
-                    for packet in held {
-                        if let Some(link) = link {
-                            link.interface.count(Count::SendDropped);
-                        }
-                        inet::forward::no_neighbor(net, packet.packet);
+            }
+            Action::Failed { key, held } => {
+                neighbors.changed();
+                let link = config.link(key.ifindex);
+                for packet in held {
+                    if let Some(link) = link {
+                        link.interface.count(Count::SendDropped);
                     }
+                    inet::forward::no_neighbor(net, packet.packet);
                 }
             }
         }

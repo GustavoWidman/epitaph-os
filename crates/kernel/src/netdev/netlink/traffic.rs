@@ -106,7 +106,7 @@ pub(super) fn request(net: &Net, request: &Message, reply: Header) -> Result<Ans
             interface.traffic.mq.store(handle, Ordering::Relaxed);
             for index in 0..interface.tx_queues() {
                 interface.discipline(index, |d| {
-                    d.cancel();
+                    d.forget_timer();
                     d.queue = qdisc::default_queue(link.queue_len);
                 });
             }

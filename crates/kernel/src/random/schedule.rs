@@ -6,7 +6,7 @@ use core::time::Duration;
 use super::{jitter, reseed, seeded, virtio_rng};
 use crate::{
     log, sched,
-    sched::timer::{self, Expiry, TimerKey},
+    sched::timer::{self, Expiry, Slot, TimerKey},
     time::{self, Instant},
 };
 
@@ -15,7 +15,8 @@ const INTERVAL: Duration = Duration::from_secs(60);
 /// The same at boot, when the pool still learns much at a time.
 const FIRST_INTERVAL: Duration = Duration::from_secs(1);
 
-struct Reseed;
+#[derive(Default)]
+struct Reseed(Slot);
 
 impl Expiry for Reseed {
     fn expire(self: Arc<Self>, _key: TimerKey) {
@@ -24,7 +25,7 @@ impl Expiry for Reseed {
             // For the next key.
             virtio_rng::refresh();
         }
-        timer::arm(next(), self);
+        timer::arm_in(next(), &self, |reseed| &reseed.0);
     }
 }
 
@@ -39,7 +40,7 @@ fn next() -> Instant {
 /// Starts the timer for new keys, and looks for a seed if there is none.
 /// Runs on a CPU that takes tasks.
 pub fn start() {
-    timer::arm(next(), Arc::new(Reseed));
+    timer::arm_in(next(), &Arc::new(Reseed::default()), |reseed| &reseed.0);
     if !seeded() {
         if let Err(err) = sched::spawn("random", jitter::gather) {
             log!(

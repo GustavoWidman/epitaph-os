@@ -4,7 +4,7 @@
 //! the reports of a namespace.
 
 use abi::Errno;
-use alloc::{sync::Arc, vec::Vec};
+use alloc::vec::Vec;
 use core::{
     iter,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -26,11 +26,11 @@ pub use net::multicast::{Change, Filter};
 
 use super::{kernel_instant, now, settings::Settings};
 use crate::{
-    namespace::Net,
+    namespace::{Net, NetTimer as Timer},
     netdev::{ethernet, Kind, LOOPBACK},
     procfs::Key,
     random,
-    sched::timer::{self, Expiry, TimerKey},
+    sched::timer::{Slot, TimerKey},
     sync::IrqSpinLock,
 };
 
@@ -64,7 +64,7 @@ struct State {
 }
 
 #[derive(Default)]
-pub struct Memberships(IrqSpinLock<State>);
+pub struct Memberships(IrqSpinLock<State>, Slot);
 
 pub fn limit(settings: &Settings, v6: bool) -> usize {
     let limit = if v6 {
@@ -113,23 +113,24 @@ impl State {
     /// earliest.
     fn arm(&mut self, net: &Net, earliest: net::Instant) {
         let Some(next) = self.held.next() else {
-            if let Some(key) = self.armed.take() {
-                timer::cancel(key);
-            }
+            net.disarm(Timer::Groups);
+            self.armed = None;
             return;
         };
         let at = kernel_instant(next.max(earliest));
         if self.armed.is_some_and(|timer| timer.deadline() <= at) {
             return;
         }
-        if let Some(key) = self.armed.take() {
-            timer::cancel(key);
-        }
-        self.armed = Some(timer::arm(at, Arc::new(Wake(net.clone()))));
+        self.armed = Some(net.arm(at, Timer::Groups));
     }
 }
 
 impl Memberships {
+    /// For the timer of the reports.
+    pub fn slot(&self) -> &Slot {
+        &self.1
+    }
+
     pub fn change(
         &self,
         net: &Net,
@@ -305,25 +306,20 @@ pub(crate) fn input(net: &Net, index: u32, datagram: &Datagram) {
 }
 
 /// The timer of a namespace's reports.
-struct Wake(Net);
-
-impl Expiry for Wake {
-    fn expire(self: Arc<Self>, key: TimerKey) {
-        let net = &self.0;
-        let told = {
-            let mut state = net.inet.groups.0.lock();
-            if state.armed != Some(key) {
-                return;
-            }
-            state.armed = None;
-            let at = now();
-            let told = state.held.expire(at, &mut number);
-            state.arm(net, at + PAUSE);
-            told
-        };
-        for told in &told {
-            send(net, told);
+pub fn expire(net: &Net, key: TimerKey) {
+    let told = {
+        let mut state = net.inet.groups.0.lock();
+        if state.armed != Some(key) {
+            return;
         }
+        state.armed = None;
+        let at = now();
+        let told = state.held.expire(at, &mut number);
+        state.arm(net, at + PAUSE);
+        told
+    };
+    for told in &told {
+        send(net, told);
     }
 }
 

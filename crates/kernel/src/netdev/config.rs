@@ -55,11 +55,11 @@ use super::{
 };
 use crate::{
     inet,
-    namespace::Net,
+    namespace::{Net, NetTimer as Timer},
     process::work::{self, By, Work},
     sched::{
         self,
-        timer::{self, Expiry, TimerKey},
+        timer::{Slot, TimerKey},
     },
     sync::{check_unlocked, IrqSpinLock, Published, Publisher},
 };
@@ -2572,6 +2572,13 @@ pub struct Current {
     is_left: AtomicBool,
     /// The next address probe, regeneration or expiry, or route expiry.
     armed: IrqSpinLock<Option<TimerKey>>,
+    slot: Slot,
+}
+
+impl Current {
+    pub fn slot(&self) -> &Slot {
+        &self.slot
+    }
 }
 
 impl Net {
@@ -2601,9 +2608,9 @@ impl Net {
             draft.end();
             Ok::<_, Errno>(())
         });
-        if let Some(armed) = self.config.armed.lock().take() {
-            timer::cancel(armed);
-        }
+        let mut armed = self.config.armed.lock();
+        self.disarm(Timer::Config);
+        *armed = None;
     }
 
     /// The configuration as this CPU sees it.
@@ -2909,10 +2916,7 @@ impl Net {
         if armed.is_some_and(|key| key.deadline() <= at) {
             return;
         }
-        if let Some(old) = armed.take() {
-            timer::cancel(old);
-        }
-        *armed = Some(timer::arm(at, Arc::new(Expiration(self.clone()))));
+        *armed = Some(self.arm(at, Timer::Config));
     }
 }
 
@@ -2933,26 +2937,22 @@ pub(crate) fn set_receive_mode(interface: &Interface) {
     }
 }
 
-/// The network namespace shares one timer across all interfaces.
-struct Expiration(Net);
-
-impl Expiry for Expiration {
-    fn expire(self: Arc<Self>, key: TimerKey) {
-        {
-            let mut armed = self.0.config.armed.lock();
-            if *armed == Some(key) {
-                *armed = None;
-            }
+/// The timer of `net`, which all its interfaces share.
+pub fn expire(net: &Net, key: TimerKey) {
+    {
+        let mut armed = net.config.armed.lock();
+        if *armed == Some(key) {
+            *armed = None;
         }
-        let _ = self.0.change(|draft| {
-            draft.expire(inet::now());
-            Ok::<_, Errno>(())
-        });
-        // If the earliest address went away or was refreshed, the old
-        // deadline can pass without publishing anything to rearm the timer.
-        if let Some(next) = self.0.config().next_deadline() {
-            self.0.arm_expiry(next);
-        }
+    }
+    let _ = net.change(|draft| {
+        draft.expire(inet::now());
+        Ok::<_, Errno>(())
+    });
+    // If the earliest address went away or was refreshed, the old
+    // deadline can pass without publishing anything to rearm the timer.
+    if let Some(next) = net.config().next_deadline() {
+        net.arm_expiry(next);
     }
 }
 

@@ -553,16 +553,14 @@ pub fn solicit_routers(interface: Arc<Interface>) {
     send(&interface, Mac::ipv6_multicast(ndp::ALL_ROUTERS), packet);
     if sent < ROUTER_SOLICITATIONS {
         let at = crate::time::now() + SOLICITATION_INTERVAL;
-        timer::arm(at, Arc::new(Resolicit(interface)));
+        timer::arm_in(at, &interface, |interface| &interface.solicits);
     }
 }
 
 /// The timer of the next router solicitation.
-struct Resolicit(Arc<Interface>);
-
-impl Expiry for Resolicit {
+impl Expiry for Interface {
     fn expire(self: Arc<Self>, _key: TimerKey) {
-        solicit_routers(self.0.clone());
+        solicit_routers(self);
     }
 }
 

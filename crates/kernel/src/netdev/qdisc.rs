@@ -6,10 +6,10 @@
 //! few at a time as hops of its [`backlog`], so that no sender does so for
 //! as long as others, or a loop of links, bring more.
 
-use super::{backlog, Count, Frame, Interface, Port};
+use super::{backlog, Count, Device, Frame, Interface, Port};
 use crate::{
     inet,
-    sched::timer::{self, Expiry, TimerKey},
+    sched::timer::{self, Expiry, Slot, TimerKey},
     sync::IrqSpinLock,
     time,
 };
@@ -178,20 +178,16 @@ impl Discipline {
             running: false,
         }
     }
-    pub fn cancel(&mut self) {
-        if let Some(key) = self.timer.take() {
-            timer::cancel(key);
-        }
+    /// Has the timer do nothing if it comes.
+    pub fn forget_timer(&mut self) {
+        self.timer = None;
     }
     /// A changed rate or child may make the head eligible immediately.
     /// Resume outside the device lock, even for an immediate departure.
     pub fn restart(&mut self, port: &Arc<Port>, index: usize) {
-        self.cancel();
+        self.forget_timer();
         if !self.queue.empty() {
-            self.timer = Some(timer::arm(
-                time::now(),
-                Arc::new(Wake(Arc::downgrade(port), index)),
-            ));
+            self.timer = Some(port.wakes.arm(time::now(), index));
         }
     }
     pub fn arm(&mut self, port: &Arc<Port>, index: usize) {
@@ -202,8 +198,7 @@ impl Discipline {
         if self.timer.is_some_and(|key| key.deadline() <= at) {
             return;
         }
-        self.cancel();
-        self.timer = Some(timer::arm(at, Arc::new(Wake(Arc::downgrade(port), index))));
+        self.timer = Some(port.wakes.arm(at, index));
     }
     pub fn expired(&mut self, key: TimerKey) -> bool {
         if self.timer != Some(key) {
@@ -213,14 +208,37 @@ impl Discipline {
         true
     }
 }
-struct Wake(Weak<Port>, usize);
-impl Expiry for Wake {
+
+/// The timers of a port's disciplines, one for each transmit ring of a card.
+/// They do not keep the port.
+pub struct Wakes {
+    port: Weak<Port>,
+    slots: Box<[Slot]>,
+}
+
+impl Wakes {
+    /// Those of `port` on `device`.
+    pub fn new(port: &Weak<Port>, device: Option<&dyn Device>) -> Arc<Wakes> {
+        let card = device.filter(|device| device.hardware().is_some());
+        let rings = card.map_or(1, |card| card.queue_pairs().max(1));
+        Arc::new(Wakes {
+            port: port.clone(),
+            slots: (0..rings).map(|_| Slot::new()).collect(),
+        })
+    }
+
+    fn arm(self: &Arc<Self>, at: time::Instant, index: usize) -> TimerKey {
+        timer::arm_as(at, self, index as u32, |wakes| &wakes.slots[index])
+    }
+}
+
+impl Expiry for Wakes {
     fn expire(self: Arc<Self>, key: TimerKey) {
-        let Some(port) = self.0.upgrade() else {
+        let Some(port) = self.port.upgrade() else {
             return;
         };
         if let Some(device) = port.device().filter(|d| d.hardware().is_some()) {
-            device.resume(self.1, key);
+            device.resume(key.tag() as usize, key);
         } else if port
             .traffic
             .state

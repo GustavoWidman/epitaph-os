@@ -126,7 +126,7 @@ impl Card {
             // discipline and account for the cancelled USB requests.
             {
                 let mut tx = self.tx.lock();
-                tx.discipline.cancel();
+                tx.discipline.forget_timer();
                 *tx = Transmit::new(Tx::new(self.wake.clone()));
             }
             if let Err(why) = result {

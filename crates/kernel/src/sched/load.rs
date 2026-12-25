@@ -13,7 +13,7 @@ use ::sched::{Loads, Rank};
 
 use super::{
     pressure,
-    timer::{self, Expiry, TimerKey},
+    timer::{self, Expiry, Slot, TimerKey},
 };
 use crate::{percpu, time};
 
@@ -59,7 +59,8 @@ pub fn averages() -> Loads {
     Loads(AVERAGES.each_ref().map(|load| load.load(Ordering::Relaxed)))
 }
 
-struct Sample;
+#[derive(Default)]
+struct Sample(Slot);
 
 impl Expiry for Sample {
     fn expire(self: Arc<Self>, key: TimerKey) {
@@ -77,13 +78,14 @@ impl Expiry for Sample {
         for (average, load) in AVERAGES.iter().zip(loads.0) {
             average.store(load, Ordering::Relaxed);
         }
-        timer::arm(next, self);
+        timer::arm_in(next, &self, |sample| &sample.0);
     }
 }
 
 /// Starts the samples, on the calling CPU.
 pub fn start() {
-    timer::arm(time::now() + PERIOD, Arc::new(Sample));
+    let sample = Arc::new(Sample::default());
+    timer::arm_in(time::now() + PERIOD, &sample, |sample| &sample.0);
 }
 
 /// Every thread: those of processes, zombies included, and the kernel's.

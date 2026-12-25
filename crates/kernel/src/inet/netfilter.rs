@@ -54,15 +54,12 @@ use crate::{
     cgroup::memory,
     log,
     mm::asked,
-    namespace::Net,
+    namespace::{Net, NetTimer as Timer},
     netdev::{netlink, Config, Link, LOOPBACK},
     percpu,
     procfs::Piece,
     random,
-    sched::{
-        self,
-        timer::{self, Expiry, TimerKey},
-    },
+    sched::{self, timer::Slot},
     sync::{Mutex, MutexGuard, Published},
     time,
 };
@@ -126,6 +123,9 @@ pub struct Netfilter {
     pub recent: filter::recent::Lists,
     /// The timer that takes away what timed out runs.
     sweeping: AtomicBool,
+    sweep: Slot,
+    /// How often it came.
+    turns: AtomicU32,
     /// The namespace went.
     ended: AtomicBool,
 }
@@ -186,11 +186,11 @@ impl Netfilter {
         if self.ended.load(Ordering::Relaxed) || self.sweeping.swap(true, Ordering::AcqRel) {
             return;
         }
-        let sweep = Arc::new(Sweep {
-            net: net.clone(),
-            turn: AtomicU32::new(0),
-        });
-        timer::arm(time::now() + SWEEP, sweep);
+        net.arm(time::now() + SWEEP, Timer::Netfilter);
+    }
+
+    pub fn slot(&self) -> &Slot {
+        &self.sweep
     }
 
     /// Takes the rules and the connections away, once nobody is in the
@@ -219,33 +219,26 @@ fn gone(ruleset: Arc<Ruleset>) {
 }
 
 /// The timer of a namespace's filter.
-struct Sweep {
-    net: Net,
-    turn: AtomicU32,
-}
-
-impl Expiry for Sweep {
-    fn expire(self: Arc<Self>, _: TimerKey) {
-        let filter = &self.net.netfilter;
-        let turn = self.turn.fetch_add(1, Ordering::Relaxed);
-        filter.space.sweep(now(), turn as usize);
-        filter.ruleset().sweep(now());
-        filter.ipsets.sweep(now(), turn as usize);
-        tell(&self.net);
-        let is_idle = || {
-            filter.active.load(Ordering::Relaxed) == 0
-                && filter.space.count() == 0
-                && !filter.ipsets.timed()
-        };
-        if !is_idle() && !filter.ended.load(Ordering::Relaxed) {
-            timer::arm(time::now() + SWEEP, self);
-            return;
-        }
-        // Rules that came since the look above found the timer running.
-        filter.sweeping.swap(false, Ordering::AcqRel);
-        if !is_idle() {
-            filter.sweep(&self.net);
-        }
+pub fn expire(net: &Net) {
+    let filter = &net.netfilter;
+    let turn = filter.turns.fetch_add(1, Ordering::Relaxed);
+    filter.space.sweep(now(), turn as usize);
+    filter.ruleset().sweep(now());
+    filter.ipsets.sweep(now(), turn as usize);
+    tell(net);
+    let is_idle = || {
+        filter.active.load(Ordering::Relaxed) == 0
+            && filter.space.count() == 0
+            && !filter.ipsets.timed()
+    };
+    if !is_idle() && !filter.ended.load(Ordering::Relaxed) {
+        net.arm(time::now() + SWEEP, Timer::Netfilter);
+        return;
+    }
+    // Rules that came since the look above found the timer running.
+    filter.sweeping.swap(false, Ordering::AcqRel);
+    if !is_idle() {
+        filter.sweep(net);
     }
 }
 

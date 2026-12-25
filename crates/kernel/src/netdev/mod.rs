@@ -79,6 +79,7 @@ use crate::{
     inet::stats::Stat,
     namespace::Net,
     percpu::{self, MAX_CPUS},
+    sched::timer::{Slot, TimerKey},
     sync::Published,
 };
 
@@ -310,7 +311,7 @@ pub trait Device: Send + Sync {
     /// Visit the discipline under the lock of transmit ring `index` (zero based).
     fn discipline(&self, _index: usize, _visit: &mut dyn FnMut(&mut qdisc::Discipline)) {}
     /// Drain transmit ring `index` if `key` is its current pacing timer.
-    fn resume(&self, _index: usize, _key: crate::sched::timer::TimerKey) {}
+    fn resume(&self, _index: usize, _key: TimerKey) {}
 
     /// The receive and transmit queue pairs in use, as listed in sysfs.
     fn queue_pairs(&self) -> usize {
@@ -451,6 +452,8 @@ pub struct Place {
 pub struct Port {
     /// Software transmit queue and the handle of a multiqueue root.
     pub traffic: qdisc::Traffic,
+    /// The timers of the queues.
+    wakes: Arc<qdisc::Wakes>,
     pub kind: Kind,
     /// The largest MTU the device takes.
     pub max_mtu: usize,
@@ -490,6 +493,8 @@ pub struct Interface {
     pub mac: Mac,
     pub port: Arc<Port>,
     path: String,
+    /// For the next router solicitation.
+    solicits: Slot,
 }
 
 impl Deref for Interface {
@@ -510,6 +515,7 @@ impl Interface {
             mac,
             path: port.path_as(&name),
             port,
+            solicits: Slot::new(),
         }
     }
 
@@ -545,8 +551,9 @@ impl Port {
     fn new(kind: Kind, max_mtu: usize, device: Option<Arc<dyn Device>>) -> Arc<Port> {
         let what = device.as_ref().map(|device| device.what());
         let counts_itself = matches!(what, Some(What::Wireguard(_)));
-        Arc::new(Port {
+        Arc::new_cyclic(|me| Port {
             traffic: qdisc::Traffic::default(),
+            wakes: qdisc::Wakes::new(me, device.as_deref()),
             kind,
             max_mtu,
             device,

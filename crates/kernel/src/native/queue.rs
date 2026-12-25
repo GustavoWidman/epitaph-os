@@ -477,13 +477,13 @@ impl Queue {
             self.gate.remind();
         }
         if !state.starved.is_empty() && state.pause.is_none() {
-            let gate = self.gate.clone();
-            state.pause = Some(timer::arm(crate::time::now() + PAUSE, gate));
+            let at = crate::time::now() + PAUSE;
+            state.pause = Some(timer::arm_in(at, &self.gate, |gate| &gate.pause));
         }
         self.pool.keep_up();
         if state.trim.is_none() && self.pool.is_large() {
-            let gate = self.gate.clone();
-            state.trim = Some(timer::arm(crate::time::now() + TRIM_EVERY, gate));
+            let at = crate::time::now() + TRIM_EVERY;
+            state.trim = Some(timer::arm_in(at, &self.gate, |gate| &gate.trim));
         }
         result
     }
@@ -1095,9 +1095,8 @@ impl FileOps for Queue {
                 }
             }
         }
-        for key in [state.pause, state.trim].into_iter().flatten() {
-            timer::cancel(key);
-        }
+        self.gate.pause.cancel();
+        self.gate.trim.cancel();
         self.pool.close();
     }
 

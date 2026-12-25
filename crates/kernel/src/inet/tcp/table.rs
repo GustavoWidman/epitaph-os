@@ -38,8 +38,8 @@ use crate::{
         Family, Queue, Seen, Sender, Table,
     },
     mm,
-    namespace::Net,
-    sched::timer::{self, Expiry, TimerKey},
+    namespace::{Net, NetTimer as Timer},
+    sched::timer::{Slot, TimerKey},
     sync::IrqSpinLock,
 };
 
@@ -290,13 +290,8 @@ impl Inner {
             if key.deadline() <= at {
                 return;
             }
-            timer::cancel(key);
         }
-        let round = Round {
-            net: net.clone(),
-            part: index,
-        };
-        self.timer = Some(timer::arm(at, Arc::new(round)));
+        self.timer = Some(net.arm(at, Timer::Closed(index)));
     }
 }
 
@@ -355,6 +350,8 @@ impl Drop for Count {
 
 pub struct Connections {
     parts: Box<[Part]>,
+    /// For the timer of each.
+    slots: Box<[Slot]>,
     closed: Count,
 }
 
@@ -362,6 +359,7 @@ impl Default for Connections {
     fn default() -> Connections {
         Connections {
             parts: (0..PARTS).map(|_| Part::default()).collect(),
+            slots: (0..PARTS).map(|_| Slot::new()).collect(),
             closed: Count::new(Some(&SHARED)),
         }
     }
@@ -374,6 +372,10 @@ impl Connections {
             closed: Count::new(None),
             ..Connections::default()
         }
+    }
+
+    pub fn slot(&self, part: usize) -> &Slot {
+        &self.slots[part]
     }
 
     fn hash(key: Key) -> u64 {
@@ -601,7 +603,7 @@ impl Connections {
     /// reports whether there are more. The ports are nobody's any more.
     pub fn end_some(&self, most: usize) -> bool {
         let mut left = most;
-        for part in self.parts.iter() {
+        for (part, slot) in self.parts.iter().zip(&self.slots) {
             let (mut from, mut is_last) = (0, false);
             while !is_last {
                 if left == 0 {
@@ -609,9 +611,8 @@ impl Connections {
                 }
                 let mut some = Vec::with_capacity(left);
                 let mut inner = part.0.lock();
-                if let Some(key) = inner.timer.take() {
-                    timer::cancel(key);
-                }
+                slot.cancel();
+                inner.timer = None;
                 is_last = inner.map.page(&mut from, &mut left, |_, (key, held)| {
                     let socket = match held {
                         Held::Open(socket) => Some(socket.clone()),
@@ -658,12 +659,12 @@ impl Closed {
 }
 
 /// Ends the closed connections of a part whose time is up.
-struct Round {
-    net: Net,
+struct Round<'a> {
+    net: &'a Net,
     part: usize,
 }
 
-impl Round {
+impl Round<'_> {
     /// Takes up to [`STEP`] of them out of the part, and says whether others may
     /// be over too.
     fn step(&self) -> bool {
@@ -696,21 +697,21 @@ impl Round {
     }
 }
 
-impl Expiry for Round {
-    fn expire(self: Arc<Self>, key: TimerKey) {
-        let are_more = (0..ROUND / STEP).all(|_| self.step());
-        let mut inner = self.net.inet.connections.parts[self.part].0.lock();
-        if inner.timer != Some(key) {
-            // Another is armed, or the namespace is over.
-            return;
-        }
-        inner.timer = None;
-        if let Some(&(next, _)) = inner.ends.first() {
-            let next = match are_more {
-                true => now() + SOON,
-                false => next.max(now() + SPACING),
-            };
-            inner.arm(&self.net, self.part, next);
-        }
+/// The timer of a part of the connections of `net`.
+pub fn expire(net: &Net, part: usize, key: TimerKey) {
+    let round = Round { net, part };
+    let are_more = (0..ROUND / STEP).all(|_| round.step());
+    let mut inner = net.inet.connections.parts[part].0.lock();
+    if inner.timer != Some(key) {
+        // Another is armed, or the namespace is over.
+        return;
+    }
+    inner.timer = None;
+    if let Some(&(next, _)) = inner.ends.first() {
+        let next = match are_more {
+            true => now() + SOON,
+            false => next.max(now() + SPACING),
+        };
+        inner.arm(net, part, next);
     }
 }

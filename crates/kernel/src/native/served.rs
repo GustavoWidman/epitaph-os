@@ -13,7 +13,7 @@ use super::pool::Pool;
 use crate::{
     inet::tcp::TcpSocket,
     poll::Head,
-    sched::timer::{Expiry, TimerKey},
+    sched::timer::{Expiry, Slot, TimerKey},
     sync::IrqSpinLock,
 };
 
@@ -29,6 +29,9 @@ pub struct Gate {
     waker: AtomicU64,
     /// Whoever waits for the queue watches it.
     pub head: Arc<Head>,
+    /// For the timers of the queue.
+    pub pause: Slot,
+    pub trim: Slot,
 }
 
 impl Gate {
@@ -39,6 +42,8 @@ impl Gate {
             is_due: AtomicBool::new(false),
             waker: AtomicU64::new(0),
             head: Arc::new(Head::new()),
+            pause: Slot::new(),
+            trim: Slot::new(),
         })
     }
 

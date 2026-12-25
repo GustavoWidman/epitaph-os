@@ -54,7 +54,7 @@ use crate::{
     process::work,
     sched::{
         self,
-        timer::{self, Expiry, TimerKey},
+        timer::{self, Expiry, Slot, TimerKey},
         WaitQueue,
     },
     sync::IrqSpinLock,
@@ -957,21 +957,29 @@ pub(crate) fn ended(net: &Net) {
 
 /// The local timer must be able to return to the interrupted quota holder.
 fn drop_in_interrupt<T: Send + Sync + 'static>(value: T) -> TestResult {
-    struct Last<T>(T, Arc<AtomicBool>);
+    struct Last<T> {
+        value: IrqSpinLock<Option<T>>,
+        is_done: AtomicBool,
+        slot: Slot,
+    }
 
     impl<T: Send + Sync> Expiry for Last<T> {
         fn expire(self: Arc<Self>, _: TimerKey) {
-            let Last(value, done) = Arc::into_inner(self).expect("only the timer holds it");
+            let value = self.value.lock().take();
             drop(value);
-            done.store(true, Ordering::Release);
+            self.is_done.store(true, Ordering::Release);
         }
     }
 
-    let done = Arc::new(AtomicBool::new(false));
+    let last = Arc::new(Last {
+        value: IrqSpinLock::new(Some(value)),
+        is_done: AtomicBool::new(false),
+        slot: Slot::new(),
+    });
     cred::NsCount::with_quotas_locked(|| {
         let deadline = time::now() + Duration::from_secs(2);
-        timer::arm(time::now(), Arc::new(Last(value, done.clone())));
-        while !done.load(Ordering::Acquire) {
+        timer::arm_in(time::now(), &last, |last| &last.slot);
+        while !last.is_done.load(Ordering::Acquire) {
             check(time::now() < deadline, "the timer did not run")?;
             crate::sync::relax();
         }
