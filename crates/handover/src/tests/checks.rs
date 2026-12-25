@@ -474,6 +474,43 @@ fn a_file_without_a_name_is_there_once() {
 }
 
 #[test]
+fn the_files_of_a_fat_volume_have_numbers() {
+    fn with(change: impl Fn(&mut DiskFilesystem, &mut FatVolume)) -> String {
+        after(|record| {
+            let filesystem = &mut record.disk_filesystems[0];
+            let file = |position, inode| NumberedFile { position, inode };
+            let mut fat = FatVolume {
+                table: 512,
+                last_inode: 7,
+                files: vec![file(0, 7), file(64, 2), file(4096, 5)],
+            };
+            filesystem.is_frozen = false;
+            filesystem.unnamed.clear();
+            change(filesystem, &mut fat);
+            filesystem.fat = Some(fat);
+        })
+    }
+    assert_eq!(with(|_, _| ()), "fits");
+    assert_eq!(with(|_, fat| fat.files.clear()), "fits");
+    let wanted = "disk filesystem: files out of order";
+    assert_eq!(with(|_, fat| fat.files[1].position = 0), wanted);
+    let wanted = "disk filesystem: no such numbers";
+    assert_eq!(with(|_, fat| fat.files[1].inode = 5), wanted);
+    assert_eq!(with(|_, fat| fat.files[1].inode = 1), wanted);
+    assert_eq!(with(|_, fat| fat.last_inode = 6), wanted);
+    let wanted = "disk filesystem: a FAT volume with what none has";
+    assert_eq!(with(|filesystem, _| filesystem.is_frozen = true), wanted);
+    let with_a_file = with(|filesystem, _| {
+        filesystem.unnamed.push(UnnamedFile {
+            inode: 2,
+            generation: 0,
+            is_linkable: false,
+        });
+    });
+    assert_eq!(with_a_file, wanted);
+}
+
+#[test]
 fn the_disks_of_filesystems_fit_together() {
     fn with_two(change: impl Fn(&mut DiskFilesystem)) -> String {
         after(|record| {
