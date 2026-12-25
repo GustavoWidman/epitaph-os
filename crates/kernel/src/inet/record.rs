@@ -23,7 +23,7 @@ use vfs::{OwnedInode, SetAttr};
 use super::{
     multicast,
     ports::{Hold, Rights},
-    sent_key, BufferSize, Common, Discover, Family, Owner, Tells,
+    secret, sent_key, BufferSize, Common, Discover, Family, Owner, Tells,
 };
 use crate::{
     fs::nameless::kept_socket_inode,
@@ -35,6 +35,7 @@ use crate::{
 pub fn recorded(quiet_since: Instant) -> Network {
     Network {
         key: sent_key().0,
+        key_of_tables: secret().0,
         quiet_since: quiet_since.as_nanos(),
     }
 }

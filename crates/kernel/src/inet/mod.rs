@@ -1009,22 +1009,25 @@ pub fn scoped(mut address: SocketAddr, index: u32) -> SocketAddr {
 
 /// The key of the hashes that go out to others, chosen at first use.
 static SENT: Once<Secret> = Once::new();
+/// The key of hashes that never leave the machine: for tables and other
+/// choices that only it knows of. It is chosen at first use.
+static TABLES: Once<Secret> = Once::new();
 
 fn sent_key() -> &'static Secret {
     SENT.call_once(new_key)
 }
 
-/// Has others see the hashes of the last kernel, before anybody asks for one:
-/// the sequence numbers and the timestamps of a new connection have to begin
-/// past those of the one before it between the same ends.
+/// Takes the keys of the last kernel, before anybody asks for a hash. The
+/// sequence numbers and the timestamps of a new connection have to begin past
+/// those of the one before it between the same ends. And of several sockets
+/// that share a port a peer goes on with the same one, which may be the only
+/// one that knows it.
 pub fn go_on_from(left: &handover::parts::Network) {
     SENT.call_once(|| Secret(left.key));
+    TABLES.call_once(|| Secret(left.key_of_tables));
 }
 
-/// The key of hashes that never leave the machine: for tables and other
-/// choices that only it knows of. It is chosen at first use.
 pub(crate) fn secret() -> &'static Secret {
-    static TABLES: Once<Secret> = Once::new();
     TABLES.call_once(new_key)
 }
 
