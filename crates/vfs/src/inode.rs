@@ -1272,10 +1272,15 @@ pub trait Inode: Any + Send + Sync {
         Ok(())
     }
 
+    /// The writes of the file's data that failed, if it counts them.
+    fn lost(&self) -> Option<&WriteErrors> {
+        None
+    }
+
     /// Of the data lost so far, what someone who opens the file now has no
     /// need to hear from an `fsync`.
     fn told(&self) -> Told {
-        Told::default()
+        self.lost().map(WriteErrors::told).unwrap_or_default()
     }
 
     /// `fallocate`: gives the range room, or takes or zeroes what is there,

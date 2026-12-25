@@ -1077,8 +1077,8 @@ impl Inode for Node {
         self.dirty_mapped(index)
     }
 
-    fn told(&self) -> Told {
-        self.lost.told()
+    fn lost(&self) -> Option<&WriteErrors> {
+        Some(&self.lost)
     }
 
     fn synchrony(&self) -> u32 {

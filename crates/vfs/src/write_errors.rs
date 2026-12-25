@@ -46,6 +46,22 @@ impl WriteErrors {
         last != 0 && last & TOLD == 0
     }
 
+    /// Data of the file was lost under an earlier kernel, for the reason
+    /// `err`, of which somebody has heard.
+    pub fn lost_before(&self, err: Errno) {
+        let next = |last: u32| (last == 0).then_some(TOLD | err as u32);
+        let _ = self.0.try_update(Ordering::AcqRel, Ordering::Acquire, next);
+    }
+
+    /// The error of data that was lost and that `told` has not heard of.
+    pub fn unheard(&self, told: &Told) -> Option<Errno> {
+        let last = self.0.load(Ordering::Acquire);
+        if last == 0 || last == told.0.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(error_of(last))
+    }
+
     /// What someone who opens the file now has no need to hear.
     pub fn told(&self) -> Told {
         let last = self.0.load(Ordering::Acquire);
@@ -76,8 +92,20 @@ impl WriteErrors {
                 .0
                 .compare_exchange(heard, seen, Ordering::AcqRel, Ordering::Acquire);
             if swapped.is_ok() {
-                return Err(Errno::from_raw((last & ERROR) as u16).unwrap_or(Errno::EIO));
+                return Err(error_of(last));
             }
         }
     }
+}
+
+impl Told {
+    /// It has heard of what anybody has.
+    pub fn hear(&self, errors: &WriteErrors) {
+        let Told(told) = errors.told();
+        self.0.store(told.into_inner(), Ordering::Release);
+    }
+}
+
+fn error_of(last: u32) -> Errno {
+    Errno::from_raw((last & ERROR) as u16).unwrap_or(Errno::EIO)
 }
