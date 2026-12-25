@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use cases::fail;
 use cases::namespaces::must;
+use cases::net::IPPROTO_TCP;
 use cases::networks::Machine;
 use cases::tunnel::{Tunnel, IFF_NO_PI, IFF_TUN};
 
@@ -18,8 +19,12 @@ const LENGTH: usize = 3 * FULL + 100;
 /// How long the path waits for a packet before it looks for one again.
 const NAP: Duration = Duration::from_micros(50);
 
-/// How much data a TCP segment over IPv4 has, and where it starts.
+/// How much data a TCP segment over IPv4 has, and where it starts. The system
+/// sends packets of its own as well, such as those that look for a router.
 fn parse(packet: &[u8]) -> Option<(u32, usize)> {
+    if packet.first()? >> 4 != 4 || i32::from(*packet.get(9)?) != IPPROTO_TCP {
+        return None;
+    }
     let header = usize::from(packet.first()? & 0xf) * 4;
     let data = header + usize::from(packet.get(header + 12)? >> 4) * 4;
     let start = packet.get(header + 4..header + 8)?;
