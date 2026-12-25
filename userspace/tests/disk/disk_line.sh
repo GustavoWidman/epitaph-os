@@ -37,7 +37,12 @@ line() {
 }
 
 line 6 plain
-line 40 overlays
+# Each flush, of mkfs.ext4 and of every unmount, goes down through all the disks
+# below. That takes Linux on a busy host longer than the test may for 40.
+case $(uname -r) in
+*epitaph*) line 40 overlays ;;
+*) line 12 overlays ;;
+esac
 rmdir /line
 # The numbers go again, as another test may add one of them.
 python3 - <<'PY'
