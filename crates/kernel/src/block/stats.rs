@@ -53,6 +53,12 @@ impl IoStats {
         self.pending.each_ref().map(|n| n.load(Relaxed))
     }
 
+    /// How many requests the disk is done with, whatever came of them.
+    pub fn completed(&self) -> u64 {
+        let all = [&self.reads, &self.writes, &self.discards, &self.flushes];
+        all.map(|op| op.completed.load(Relaxed)).iter().sum()
+    }
+
     /// Charge each interval only once, even when several queues complete
     /// requests together. The first submission after an idle gap skips it.
     fn advance(&self, now: u64) {

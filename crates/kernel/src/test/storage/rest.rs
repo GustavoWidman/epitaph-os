@@ -576,6 +576,29 @@ pub(super) fn beside_a_disk_that_is_silent() -> TestResult {
     )
 }
 
+/// Writing ahead, for which programs go on, ends with such a disk as well.
+pub(super) fn after_a_disk_that_is_silent() -> TestResult {
+    let (fs, disk) = failing()?;
+    let (other, _) = mounted(writable_image())?;
+    write(&fs.root(), b"new", b"x")?;
+    *disk.silent.lock() = Some(Vec::new());
+    let start = time::now();
+    let result = rest::write_ahead();
+    let took = time::now().saturating_duration_since(start);
+    disk.answer();
+    check(
+        result == Err(Errno::EIO),
+        "files are written to a silent disk",
+    )?;
+    check(took < Duration::from_secs(9), "a wait without an end")?;
+    let ahead = rest::write_ahead();
+    ahead.map_err(|_| "writing ahead failed once the disk answered")?;
+    drop(begin()?);
+    fs.unmounted();
+    other.unmounted();
+    Ok(())
+}
+
 /// With every filesystem at rest, memory for the record comes out of the clean
 /// pages of files, and does not wait for a filesystem. When there is none, that
 /// is told, and all goes on.

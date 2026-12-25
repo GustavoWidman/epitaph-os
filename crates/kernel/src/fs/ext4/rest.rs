@@ -35,30 +35,76 @@ use crate::{
 const PASSES: usize = 3;
 const LITTLE: usize = (32 << 20) / PAGE_SIZE;
 
-/// How long the disks may take for [`begin`], for which programs stand still.
-/// A disk that does not answer has 30 s and more until its driver gives up, or
-/// no end at all.
+/// How long the disks may take for [`begin`], for which programs stand still,
+/// and one request of [`write_ahead`]. A disk that does not answer has 30 s and
+/// more until its driver gives up, or no end at all.
 const LIMIT: Duration = match cfg!(feature = "ktest") {
     true => Duration::from_secs(3),
     false => Duration::from_secs(10),
 };
 
 /// Writes out all that programs changed, while they go on, so that little is
-/// left for [`begin`], for which they stand still.
+/// left for [`begin`], for which they stand still. Takes as long as the disks
+/// need for it, but fails if one of them stops to answer.
 pub fn write_ahead() -> Result<(), Errno> {
     let all = upper_first()?.concat();
     may_wait_for_disks(&all)?;
     let start = time::now();
+    let ahead = Arc::new(Ahead {
+        result: SpinLock::new(None),
+        over: WaitQueue::new(),
+    });
+    let of_thread = (ahead.clone(), all.clone());
+    let thread = sched::spawn("files-ahead", move || {
+        let (ahead, all) = of_thread;
+        let result = write_out(&all);
+        *ahead.result.lock() = Some(result);
+        ahead.over.wake_all();
+    });
+    thread.map_err(|_| Errno::ENOMEM)?;
+    loop {
+        let before: Vec<u64> = all.iter().map(done_by).collect();
+        let deadline = Some(time::now() + LIMIT);
+        let is_over = || *ahead.result.lock();
+        if let Some(result) = ahead.over.wait_until_deadline(deadline, is_over) {
+            result?;
+            break;
+        }
+        let mut disks = all.iter().zip(before);
+        let is_silent = |(shared, before): &(&Arc<Shared>, u64)| {
+            shared.device.disk.stats.inflight() != [0, 0] && done_by(shared) == *before
+        };
+        if let Some((shared, _)) = disks.find(is_silent) {
+            let why = format!("its disk does not answer for {} s", LIMIT.as_secs());
+            return Err(refused(shared, &why, Errno::EIO));
+        }
+    }
+    let ms = time::now().saturating_duration_since(start).as_millis();
+    log!(Info, "Epitaph wrote its files ahead in {ms} ms");
+    Ok(())
+}
+
+/// What the thread of [`write_ahead`] came to, which goes on alone once nobody
+/// waits for it.
+struct Ahead {
+    result: SpinLock<Option<Result<(), Errno>>>,
+    over: WaitQueue,
+}
+
+/// How many requests the disk of `shared` is done with.
+fn done_by(shared: &Arc<Shared>) -> u64 {
+    shared.device.disk.stats.completed()
+}
+
+fn write_out(all: &[Arc<Shared>]) -> Result<(), Errno> {
     for _ in 0..PASSES {
-        for shared in &all {
+        for shared in all {
             shared.sync().map_err(|err| refused_with(shared, err))?;
         }
         if DIRTY.load(Ordering::Relaxed) <= LITTLE {
             break;
         }
     }
-    let ms = time::now().saturating_duration_since(start).as_millis();
-    log!(Info, "Epitaph wrote its files ahead in {ms} ms");
     Ok(())
 }
 
