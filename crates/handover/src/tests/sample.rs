@@ -260,6 +260,96 @@ fn terminal() -> Terminal {
     }
 }
 
+/// One of each, the terminal a second time, and a file on the disk that no table
+/// has.
+fn files() -> Vec<File> {
+    let line = |outlives_hangup| {
+        To::Line(Line {
+            place: Place { mount: 0, file: 9 },
+            terminal: 1,
+            outlives_hangup,
+        })
+    };
+    let end = |pipe, alone_since| To::Pipe(End { pipe, alone_since });
+    let of_group = Notice {
+        signal: 0,
+        descriptor: -1,
+        to: Hearer::Group(5),
+        chooser: None,
+    };
+    let of_process = Notice {
+        signal: 40,
+        descriptor: 11,
+        to: Hearer::Process(2),
+        chooser: Some(Chooser {
+            credentials: 1,
+            process: 3,
+        }),
+    };
+    let node = To::Node(Node {
+        place: Place { mount: 4, file: 7 },
+        position: 0x1_2345,
+        listed: bytes(b"last"),
+        opener: 1,
+        rights: 0x3fff,
+        is_writer: true,
+        is_unheard: false,
+        errors: [5, 28],
+    });
+    let to = [
+        (0o2, None, line(true)),
+        (0, None, end(1, Some(0))),
+        (0o4001, None, end(3, None)),
+        (0o2, None, To::EventFd(1)),
+        (0o4002, None, To::TimerFd(1)),
+        (0o2, None, To::Signals(1 << 14)),
+        (0o4002, None, To::TcpSocket(2)),
+        (0o2, None, To::TcpSocket(1)),
+        (0o2, None, To::Epoll(1)),
+        (0o4002, None, To::Epoll(2)),
+        (0o2, None, To::PidFd(89)),
+        (0o202, None, To::PidFd(88)),
+        (0o4002, None, To::PidFd(70)),
+        (0o4002, None, To::Unix(1)),
+        (0o2, None, To::Unix(2)),
+        (0o2, None, To::Unix(4)),
+        (0o2, None, To::Unix(5)),
+        (0o2, None, To::Unix(6)),
+        (0o2001, Some(of_group), line(false)),
+        (0o100_002, Some(of_process), node),
+    ];
+    let numbered = (1..).zip(to);
+    let file = |(number, (flags, notice, to))| File {
+        number,
+        flags,
+        notice,
+        to,
+    };
+    numbered.map(file).collect()
+}
+
+/// The file's own, and what the first process has on a part of it.
+fn locks() -> Vec<Locks> {
+    let of = |descriptors, is_whole, locks| Locks {
+        file: 20,
+        descriptors,
+        is_whole,
+        locks,
+    };
+    let lock = |first, last, process| Lock {
+        first,
+        last,
+        is_exclusive: first != 0,
+        process,
+    };
+    const END: u64 = i64::MAX as u64;
+    vec![
+        of(0, true, vec![lock(0, END, -1)]),
+        of(1, false, vec![lock(0, 9, 1), lock(10, 99, 1)]),
+        of(1, false, vec![lock(4096, END, 2)]),
+    ]
+}
+
 fn descriptors() -> Descriptors {
     let descriptor = |number, file| Descriptor {
         number,
@@ -736,39 +826,6 @@ fn new_socket() -> TcpSocket {
     }
 }
 
-/// One of each.
-fn files() -> Vec<File> {
-    let line = To::Line(Line {
-        place: Place { mount: 0, file: 9 },
-        terminal: 1,
-        outlives_hangup: true,
-    });
-    let end = |pipe, alone_since| To::Pipe(End { pipe, alone_since });
-    let to = [
-        (0o2, line),
-        (0, end(1, Some(0))),
-        (0o4001, end(3, None)),
-        (0o2, To::EventFd(1)),
-        (0o4002, To::TimerFd(1)),
-        (0o2, To::Signals(1 << 14)),
-        (0o4002, To::TcpSocket(2)),
-        (0o2, To::TcpSocket(1)),
-        (0o2, To::Epoll(1)),
-        (0o4002, To::Epoll(2)),
-        (0o2, To::PidFd(89)),
-        (0o202, To::PidFd(88)),
-        (0o4002, To::PidFd(70)),
-        (0o4002, To::Unix(1)),
-        (0o2, To::Unix(2)),
-        (0o2, To::Unix(4)),
-        (0o2, To::Unix(5)),
-        (0o2, To::Unix(6)),
-    ];
-    let numbered = (1..).zip(to);
-    let file = |(number, (flags, to))| File { number, flags, to };
-    numbered.map(file).collect()
-}
-
 fn mounted_filesystems() -> Vec<MountedFilesystem> {
     let of = |number, filesystem, source: Option<&[u8]>| MountedFilesystem {
         number,
@@ -1189,6 +1246,14 @@ fn machine_and_program() -> Record {
             umask: 0o27,
         }],
         descriptors: vec![descriptors()],
+        locks: locks(),
+        leases: vec![Lease {
+            file: 20,
+            process: 2,
+            is_exclusive: true,
+            shared_at: Some(75_000_000_000),
+            over_at: None,
+        }],
         processes: processes(),
         threads: threads(),
         timers: timers(),

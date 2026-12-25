@@ -1,6 +1,6 @@
 use alloc::{string::ToString, vec, vec::Vec};
 
-use super::{parse, read, sample, written};
+use super::{parse, read, sample, written, Whole};
 use crate::{parts::*, Bytes, Record};
 
 /// What the checks say of a record after `change`.
@@ -46,11 +46,10 @@ fn what_is_named_is_there() {
             )
         }),
         ("file: no such terminal", |record| {
-            record.files[0].to = To::Line(Line {
-                place: Place { mount: 0, file: 9 },
-                terminal: 2,
-                outlives_hangup: false,
-            })
+            let To::Line(line) = &mut record.files[0].to else {
+                unreachable!()
+            };
+            line.terminal = 2;
         }),
         ("file: no such pipe", |record| {
             record.files[1].to = To::Pipe(End {
@@ -71,7 +70,7 @@ fn what_is_named_is_there() {
             record.interests[1].epoll = 3
         }),
         ("interests: no such file", |record| {
-            record.interests[1].interests[0].file = 19
+            record.interests[1].interests[0].file = 99
         }),
         ("interests: interests out of order", |record| {
             record.interests[0].interests.swap(0, 1)
@@ -139,7 +138,7 @@ fn what_is_named_is_there() {
             record.processes[1].mother = 3
         }),
         ("descriptors: no such file", |record| {
-            record.descriptors[0].descriptors[3].file = 19
+            record.descriptors[0].descriptors[3].file = 99
         }),
         ("thread: no such credentials", |record| {
             record.threads[0].credentials = 2
@@ -357,7 +356,8 @@ fn family(record: &mut Record, parents: [i32; 3]) {
     record.threads.clear();
     record.timers.clear();
     // The pidfds are of others, and so are the senders.
-    record.files.truncate(10);
+    let is_kept = |file: &File| !matches!(file.to, To::PidFd(_) | To::Unix(_));
+    record.files.retain(is_kept);
     without_sockets(record);
     record.gone.clear();
     record.x86_registers.clear();
@@ -538,11 +538,14 @@ fn epolls_may_be_in_one_another_so_deep() {
             let file = |number| File {
                 number,
                 flags: 2,
+                notice: None,
                 to: To::Epoll(number),
             };
             record.files = numbers.clone().map(file).collect();
             record.tcp_sockets.clear();
             without_sockets(record);
+            record.locks.clear();
+            record.leases.clear();
             for table in &mut record.descriptors {
                 table.descriptors.clear();
             }
@@ -642,7 +645,7 @@ fn messages_have_a_socket() {
     let bytes = "waiting bytes: not the bytes of the messages";
     assert_eq!(some(0, |some| some.messages[0].len = 5), bytes);
     assert_eq!(some(0, |some| some.socket = 2), bytes);
-    let file = some(0, |some| some.messages[1].files[0] = 19);
+    let file = some(0, |some| some.messages[1].files[0] = 99);
     assert_eq!(file, "messages: no such file");
     let taken = "messages: a message that is taken";
     assert_eq!(some(0, |some| some.messages[0].taken = 4), taken);
@@ -1200,4 +1203,116 @@ fn there_is_one_network() {
     let mut record = sample::x86();
     record.network = None;
     assert_eq!(parse(&written(&record).0), Ok(record));
+}
+
+fn node(record: &mut Record) -> &mut Node {
+    match &mut record.files[19].to {
+        To::Node(node) => node,
+        _ => unreachable!(),
+    }
+}
+
+fn notice(record: &mut Record) -> &mut Notice {
+    record.files[19].notice.as_mut().unwrap()
+}
+
+#[test]
+fn open_files_name_what_is_there() {
+    let cases: [(&str, Damage); 11] = [
+        ("file: no such file", |record| node(record).place.file = 99),
+        ("file: no such credentials", |record| {
+            node(record).opener = 2
+        }),
+        ("file: no such error", |record| {
+            node(record).errors[1] = 4096
+        }),
+        ("file: no such signal", |record| notice(record).signal = 65),
+        ("file: no such process", |record| {
+            notice(record).to = Hearer::Process(4)
+        }),
+        ("file: no such thread", |record| {
+            notice(record).to = Hearer::Thread(3)
+        }),
+        ("file: no such credentials", |record| {
+            notice(record).chooser.as_mut().unwrap().credentials = 2
+        }),
+        ("file: no such process", |record| {
+            notice(record).chooser.as_mut().unwrap().process = 9
+        }),
+        ("lease: a file without a place", |record| {
+            record.leases[0].file = 1
+        }),
+        ("lease: no such file", |record| record.leases[0].file = 99),
+        ("lease: leases out of order", |record| {
+            record.leases.push(record.leases[0].clone())
+        }),
+    ];
+    for (wanted, change) in cases {
+        assert_eq!(after(change), wanted);
+    }
+    let mut without = sample::x86();
+    node(&mut without).opener = 0;
+    notice(&mut without).chooser.as_mut().unwrap().process = 0;
+    assert_eq!(sample::check(&without), Ok(()));
+}
+
+#[test]
+fn locks_are_in_order() {
+    let cases: [(&str, Damage); 12] = [
+        ("locks: no such file", |record| record.locks[2].file = 99),
+        ("locks: no such table", |record| {
+            record.locks[1].descriptors = 2
+        }),
+        ("locks: a lock of another owner", |record| {
+            record.locks[1].locks[1].process = -1
+        }),
+        ("locks: a lock of another owner", |record| {
+            record.locks[0].locks[0].process = 1
+        }),
+        ("locks: a lock on a part of a whole", |record| {
+            record.locks[0].locks[0].first = 1
+        }),
+        ("locks: a lock on a part of a whole", |record| {
+            record.locks[2].is_whole = true
+        }),
+        ("locks: bytes out of order", |record| {
+            record.locks[1].locks.swap(0, 1)
+        }),
+        ("locks: bytes out of order", |record| {
+            record.locks[1].locks[0].last = 10
+        }),
+        ("locks: bytes out of order", |record| {
+            record.locks[2].locks[0].last += 1
+        }),
+        ("locks: bytes out of order", |record| {
+            record.locks[1].locks.clear()
+        }),
+        ("locks: locks out of order", |record| {
+            record.locks[2].locks[0].first = 99
+        }),
+        ("locks: locks out of order", |record| {
+            record.locks.swap(0, 1)
+        }),
+    ];
+    for (wanted, change) in cases {
+        assert_eq!(after(change), wanted);
+    }
+}
+
+/// So that whoever leaves them knows where to go on in another.
+#[test]
+fn a_section_has_room_for_so_many_locks() {
+    let mut record = sample::x86();
+    let locks = &mut record.locks[1].locks;
+    let mut lock = locks[0].clone();
+    *locks = (0..Locks::MOST as u64)
+        .map(|at| {
+            (lock.first, lock.last) = (at, at);
+            lock.clone()
+        })
+        .collect();
+    assert!(record.write(Whole::default()).is_ok());
+    record.locks[1].locks.push(lock);
+    let error = record.write(Whole::default()).err().unwrap().to_string();
+    assert_eq!(error, "locks: longer than a section may be");
 }

@@ -15,9 +15,11 @@ use crate::{
     wire::{bits, choices, fields, Bytes, Field},
 };
 
+mod files;
 mod mounts;
 mod tmpfs;
 
+pub use files::*;
 pub use mounts::*;
 pub use tmpfs::*;
 
@@ -58,11 +60,13 @@ sections! {
     72 TcpSocket "tcp socket" version 1,
     20 Epoll "epoll" version 1,
     21 UnixSocket "UNIX socket" version 1,
-    7 File "file" version 6,
     8 Credentials "credentials" version 1,
+    7 File "file" version 7,
     13 Handlers "signal handlers" version 1,
     14 Places "places" version 2,
     15 Descriptors "descriptors" version 1,
+    42 Locks "locks" version 1,
+    43 Lease "lease" version 1,
     9 Process "process" version 3,
     10 Thread "thread" version 3,
     23 ProcessTimer "timer" version 1,
@@ -629,10 +633,11 @@ fields! {
         pub number: u32,
         /// `O_*`.
         pub flags: u32,
+        pub notice: Option<Notice>,
         pub to: To,
     }
 
-    /// A terminal that was opened by a name, such as `/dev/console`.
+    /// A terminal, on a serial line.
     pub struct Line {
         pub place: Place,
         pub terminal: u32,
@@ -1113,6 +1118,7 @@ choices! {
         7 => PidFd(u64),
         8 => Unix(u32),
         16 => TcpSocket(u32),
+        32 => Node(Node),
     }
 
     pub enum Host {

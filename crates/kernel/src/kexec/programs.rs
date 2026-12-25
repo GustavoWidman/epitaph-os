@@ -53,6 +53,9 @@ const COSTS: Costs = Costs {
     process: 16 * PAGE,
     mapping: 256,
     file: 1024,
+    // With the first node of each tree in there.
+    locked: 2048,
+    lock: 96,
     object: 512,
     // Itself, who waits for it, and its place at a port, whose list may be
     // twice as long.

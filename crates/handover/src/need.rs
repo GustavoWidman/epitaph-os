@@ -20,6 +20,10 @@ pub struct Costs {
     pub mapping: u64,
     /// An open file, or one that programs map.
     pub file: u64,
+    /// A file that one owner has locks on, or a lease.
+    pub locked: u64,
+    /// One of those locks.
+    pub lock: u64,
     /// A pipe, an eventfd, a timerfd, an epoll, a timer or something that is
     /// gone, without the bytes in a pipe and what an epoll watches.
     pub object: u64,
@@ -162,11 +166,15 @@ impl Record {
         let shared = shared.saturating_sub(self.pages_of_files());
         let is_file = |object: &&Object| matches!(object.contents, Contents::File(_));
         let files = self.files.len() + self.objects.iter().filter(is_file).count();
+        let locks: usize = self.locks.iter().map(|own| own.locks.len()).sum();
+        let locked = self.locks.len() + self.leases.len();
         costs.once
             + self.threads.len() as u64 * costs.thread
             + self.processes.len() as u64 * costs.process
             + mappings as u64 * costs.mapping
             + files as u64 * costs.file
+            + locked as u64 * costs.locked
+            + locks as u64 * costs.lock
             + objects as u64 * costs.object
             + self.tcp_sockets.len() as u64 * costs.socket
             + self.unix_sockets.len() as u64 * costs.unix_socket
@@ -249,6 +257,8 @@ mod tests {
             process: 0,
             mapping: 0,
             file: 0,
+            locked: 0,
+            lock: 0,
             object: 0,
             socket: 0,
             unix_socket: 0,
@@ -292,6 +302,10 @@ mod tests {
         // One is mapped and not open.
         let files = record.files.len() as u64 + 1;
         assert_eq!(count(|costs| costs.file = 1), files);
+        let locks = lens(&mut record.locks.iter().map(|own| own.locks.len()));
+        assert_eq!(count(|costs| costs.lock = 1), locks);
+        let locked = record.locks.len() + record.leases.len();
+        assert_eq!(count(|costs| costs.locked = 1), locked as u64);
         // Two pipes, of which one has bytes, an eventfd, a timerfd, two epolls,
         // four timers and two that are gone.
         assert_eq!(count(|costs| costs.object = 1), 12);

@@ -240,6 +240,7 @@ fn recorded(
     Ok(parts::File {
         number,
         flags: file.flags().encode(HOST_PERSONALITY),
+        notice: None,
         to,
     })
 }

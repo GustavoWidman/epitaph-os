@@ -223,6 +223,7 @@ fn opened(
     let parts::File {
         number: _,
         flags,
+        notice: _,
         to,
     } = left;
     let flags = OpenFlags::decode(HOST_PERSONALITY, *flags);
@@ -236,6 +237,7 @@ fn opened(
         To::Epoll(number) => behind.epolls.get(*number)?,
         To::PidFd(serial) => targets.pidfd(*serial)?,
         To::Unix(number) => behind.unix.get(*number)?,
+        To::Node(_) => return Err(wrong("a file that is no terminal")),
     };
     OpenFile::anonymous(ops, flags).map_err(|_| wrong("one that does not open"))
 }
