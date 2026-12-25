@@ -2076,6 +2076,12 @@ pub fn mount_with(
     start(share(fs, claim, source, read_only, options))
 }
 
+/// Whether the filesystem that is mounted on `device` is read-only, or `None`
+/// if none is.
+pub(super) fn is_read_only_on(device: &Arc<BlockDevice>) -> Option<bool> {
+    mounts::is_read_only_on(&MOUNTED, device)
+}
+
 /// Opens the filesystem on `device` for [`mount`]: replays the journal
 /// and frees orphans if it is to be written or needs recovery.
 #[inline(never)]

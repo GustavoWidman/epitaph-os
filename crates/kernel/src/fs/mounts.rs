@@ -204,6 +204,15 @@ pub(super) fn find<T: OnDisk>(
     }
 }
 
+/// Whether the filesystem among `all` that has `device` is read-only, or `None`
+/// if none has it.
+pub(super) fn is_read_only_on<T: OnDisk>(
+    all: &SpinLock<Vec<Weak<T>>>,
+    device: &Arc<BlockDevice>,
+) -> Option<bool> {
+    holder_of(all, device).map(|holder| holder.is_read_only())
+}
+
 fn holder_of<T: OnDisk>(all: &SpinLock<Vec<Weak<T>>>, device: &Arc<BlockDevice>) -> Option<Arc<T>> {
     let filesystems: Vec<Arc<T>> = {
         let mut all = all.lock();
