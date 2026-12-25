@@ -16,7 +16,7 @@ use chart::{Chart, Look};
 
 const SOURCE: &str = "docs/assets/numbers.txt";
 /// The documents that have places for tables and charts.
-const DOCUMENTS: [&str; 1] = ["readme.md"];
+const DOCUMENTS: [&str; 2] = ["readme.md", "docs/performance.md"];
 const CHARTS: [&str; 3] = ["wait", "speed", "proxy"];
 const TABLE: &str = "<!-- table: ";
 const CHART: &str = "<!-- chart: ";
@@ -141,7 +141,7 @@ impl Numbers {
 
     /// The table `name` in Markdown.
     fn table(&self, name: &str) -> Option<String> {
-        let mut text = "| | linux | epitaph |\n| --- | --- | --- |\n".to_string();
+        let mut text = "| | Linux | Epitaph |\n| --- | --- | --- |\n".to_string();
         for line in self.tables.get(name)? {
             match line {
                 Line::Group(group) => writeln!(text, "| **{group}** | | |"),
@@ -183,20 +183,22 @@ impl Numbers {
             }
         );
         let alt = self.chart(name).says();
-        let mut text = "<picture>\n".to_string();
+        // GitHub makes every source with `dark` match for whoever has chosen its
+        // dark theme, whatever else the source asks, so the wide one is first.
+        let mut text = "<p>\n<picture>\n".to_string();
         for (look, media) in [
             (
-                Look::NARROW_DARK,
-                "(max-width: 500px) and (prefers-color-scheme: dark)",
+                Look::WIDE_DARK,
+                "(min-width: 501px) and (prefers-color-scheme: dark)",
             ),
+            (Look::NARROW_DARK, "(prefers-color-scheme: dark)"),
             (Look::NARROW, "(max-width: 500px)"),
-            (Look::WIDE_DARK, "(prefers-color-scheme: dark)"),
         ] {
             let file = format!("{base}{}.svg", look.suffix);
             writeln!(text, "  <source media=\"{media}\" srcset=\"{file}\">")
                 .expect("a string takes all");
         }
-        Some(text + &format!("  <img src=\"{base}.svg\" alt=\"{alt}\">\n</picture>\n"))
+        Some(text + &format!("  <img src=\"{base}.svg\" alt=\"{alt}\">\n</picture>\n</p>\n"))
     }
 
     /// `document` with everything between its markers written anew.
@@ -336,7 +338,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             filled,
-            "x\n<!-- table: t -->\n\n| | linux | epitaph |\n| --- | --- | --- |\n\
+            "x\n<!-- table: t -->\n\n| | Linux | Epitaph |\n| --- | --- | --- |\n\
              | a | 2 µs | 1 µs |\n\n<!-- end -->\ny\n"
         );
         assert_eq!(numbers.fill(&filled, 0).unwrap(), filled);
