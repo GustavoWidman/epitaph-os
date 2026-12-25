@@ -25,7 +25,7 @@ use crate::{
         stack::INTERRUPT_STACK_PAGES,
         tlb,
         user::{AddressSpace, Backing, Placement, Protection, Sharing, VmaName},
-        VirtAddr, PAGE_SIZE,
+        PhysAddr, VirtAddr, PAGE_SIZE,
     },
     percpu::{self, CpuSet},
     poll::Head,
@@ -457,28 +457,55 @@ fn sleepy_mutex_in_order() -> TestResult {
     Ok(())
 }
 
-/// Takes all memory there is on this CPU while `work` runs.
-fn without_memory(work: impl FnOnce()) -> TestResult {
-    let mut frames = Vec::with_capacity(mm::stats().total_bytes as usize / PAGE_SIZE);
-    let mut objects: Vec<Vec<u8>> = Vec::with_capacity(1 << 16);
-    while let Some(frame) = frame::alloc_frame(frame::Purpose::Kernel) {
-        frames.push(frame);
-    }
-    for size in (16..=1024).rev().step_by(16) {
-        while objects.len() < objects.capacity() {
-            let mut object = Vec::new();
-            if object.try_reserve_exact(size).is_err() {
-                break;
-            }
-            objects.push(object);
+/// Memory that nobody else gets, as this has it.
+struct Taken {
+    frames: Vec<PhysAddr>,
+    objects: Vec<Vec<u8>>,
+}
+
+impl Taken {
+    fn nothing() -> Self {
+        Self {
+            frames: Vec::with_capacity(mm::stats().total_bytes as usize / PAGE_SIZE),
+            objects: Vec::with_capacity(1 << 16),
         }
     }
-    let is_all = objects.len() < objects.capacity();
-    work();
-    drop(objects);
-    for frame in frames {
-        frame::free_frames(frame, 0);
+
+    /// Takes all that there is on this CPU, and says whether it had room for
+    /// it.
+    fn take(&mut self) -> bool {
+        while let Some(frame) = frame::alloc_frame(frame::Purpose::Kernel) {
+            self.frames.push(frame);
+        }
+        for size in (16..=1024).rev().step_by(16) {
+            while self.objects.len() < self.objects.capacity() {
+                let mut object = Vec::new();
+                if object.try_reserve_exact(size).is_err() {
+                    break;
+                }
+                self.objects.push(object);
+            }
+        }
+        self.objects.len() < self.objects.capacity()
     }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        self.objects.clear();
+        for frame in self.frames.drain(..) {
+            frame::free_frames(frame, 0);
+        }
+    }
+}
+
+/// Takes all memory there is on this CPU while `work` runs, which may take
+/// what others give back meanwhile.
+fn without_memory(work: impl FnOnce(&mut Taken)) -> TestResult {
+    let mut taken = Taken::nothing();
+    let is_all = taken.take();
+    work(&mut taken);
+    drop(taken);
     check(is_all, "small objects were left")
 }
 
@@ -512,7 +539,7 @@ fn wait_without_memory(
         })?;
     }
     join.spawn_on(here, move || {
-        let result = without_memory(|| {
+        let result = without_memory(|_| {
             hold(&|| {
                 begun.store(1, Ordering::Release);
                 until(&waiting, MANY_WAITERS);
@@ -572,7 +599,7 @@ fn sleep_without_memory() -> TestResult {
         })?;
     }
     join.spawn_on(here, move || {
-        let result = without_memory(|| {
+        let result = without_memory(|_| {
             begun.store(1, Ordering::Release);
             until(&woken, MANY_WAITERS);
         });
@@ -589,6 +616,13 @@ fn pressure_without_memory() -> TestResult {
     if !source::kept() {
         return Ok(());
     }
+    // Another CPU may have memory still.
+    let join = Join::new();
+    join.spawn_on(only(percpu::this().id), triggers_without_memory)?;
+    join.wait(1)
+}
+
+fn triggers_without_memory() -> TestResult {
     let open = || {
         let opened = psi::machine()
             .open(
@@ -611,10 +645,13 @@ fn pressure_without_memory() -> TestResult {
     }
     let mut refused = None;
     let mut is_told = false;
-    without_memory(|| {
-        refused = others
-            .iter()
-            .find_map(|file| Some((file, set(file).err()?)));
+    without_memory(|taken| {
+        refused = others.iter().find_map(|file| {
+            // The threads of an earlier test may give their stacks back only
+            // now, and those would do for all triggers.
+            taken.take();
+            Some((file, set(file).err()?))
+        });
         sched::memory_stall(|| {
             let end = time::now() + PATIENCE;
             while !is_told && time::now() < end {
