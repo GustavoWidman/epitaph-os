@@ -1850,11 +1850,12 @@ pub fn send(
     };
     let result = match socket {
         Socket::Tcp(tcp) => {
-            let send_flags = tcp::SendFlags {
+            let mut send_flags = tcp::SendFlags {
                 urgent: flags.urgent,
                 dont_wait: flags.dont_wait,
                 more: flags.more,
                 whole: false,
+                after: false,
             };
             let mut cursor = source.cursor();
             let gather = &mut |buffer: &mut Buffer, length: usize| cursor.append(buffer, length);
@@ -1864,6 +1865,7 @@ pub fn send(
                 match tcp.send_with(take, gather, send_flags, nonblocking) {
                     Ok(sent) => {
                         done += sent;
+                        send_flags.after = true;
                         if done == total || sent < take || between_steps().is_err() {
                             break Ok(done);
                         }
