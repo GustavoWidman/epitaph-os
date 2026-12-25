@@ -433,13 +433,25 @@ impl Loop {
 
     fn configure(&self, open: &BlockFile, file: &OpenFile, config: LoopConfig) -> Result<()> {
         let source = backing_file(config.fd)?;
+        self.bind(open, writable(file), source, config.info, config.block_size)
+    }
+
+    /// Has the disk that `open` has open be the file `source`.
+    pub(crate) fn bind(
+        &self,
+        open: &BlockFile,
+        may_write: bool,
+        source: Arc<OpenFile>,
+        info: LoopInfo64,
+        block_size: u32,
+    ) -> Result<()> {
         let _attach = ATTACH.lock();
         let disk = &open.device.disk;
         let users = disk.users.lock();
         if (!open.exclusive && users.claimed(&open.device)) || self.bound() {
             return Err(Errno::EBUSY);
         }
-        let mut backing = Backing::new(source.clone(), config.info, disk)?;
+        let mut backing = Backing::new(source.clone(), info, disk)?;
         let below: Vec<_> = backing.below.iter().cloned().collect();
         stack::check(ptr::from_ref(self).addr(), &below)?;
         let info = &mut backing.info;
@@ -447,13 +459,13 @@ impl Loop {
             return Err(Errno::EINVAL);
         }
         check(info)?;
-        if !writable(file) || !writable(&source) {
+        if !may_write || !writable(&source) {
             info.lo_flags |= LO_FLAGS_READ_ONLY;
         }
         if source.flags().contains(OpenFlags::O_DIRECT) {
             info.lo_flags |= LO_FLAGS_DIRECT_IO;
         }
-        let size = backing.block_size(config.block_size)?;
+        let size = backing.block_size(block_size)?;
         backing.check_direct(size);
         let _ = backing.flush();
         let flags = backing.info.lo_flags;
