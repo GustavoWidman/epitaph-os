@@ -8,8 +8,9 @@ use std::{fs, ptr};
 
 use cases::identity::{expect, isolated, must};
 use cases::raw::{call, Sys, EINVAL, ENOENT, ESRCH};
-use cases::supervise::{close, end_with_parent, pause, pidfd_open, put_down, shared, until};
-use cases::supervise::{until_counted, PIDFD_THREAD};
+use cases::supervise::{
+    close, end_with_parent, pause, pidfd_open, put_down, shared, until, PIDFD_THREAD,
+};
 use cases::trace::{ptrace, SEIZE};
 use cases::{fail, sys};
 
@@ -256,7 +257,7 @@ fn main() {
         told[4].store(1, Ordering::Release);
         pause()
     });
-    until_counted("the other process", &told[4]);
+    until("the other process", || told[4].load(Ordering::Acquire) == 1);
     let [process, second, third, robust] =
         [0, 1, 2, 3].map(|place| told[place].load(Ordering::Relaxed));
     let numbers = Numbers {
