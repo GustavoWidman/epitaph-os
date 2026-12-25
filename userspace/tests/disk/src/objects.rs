@@ -6,6 +6,7 @@ use std::io::{pipe, PipeReader, PipeWriter, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::Duration;
 
+use cases::ev::epoll_add;
 use cases::identity::{expect, must};
 use cases::raw::{call, Sys};
 
@@ -64,6 +65,15 @@ pub fn eventfd(count: u64, flags: u64) -> File {
         expect(add(&made, count), Ok(8), "a write to an eventfd");
     }
     made
+}
+
+pub fn epoll() -> File {
+    file(call(Sys::epoll_create1, [0]), "epoll_create1")
+}
+
+/// Has `epoll` tell of `events` at `file`, with this `data`.
+pub fn watch(epoll: &File, file: &impl AsRawFd, events: u32, data: u64) {
+    epoll_add(epoll.as_raw_fd(), file.as_raw_fd(), events, data);
 }
 
 pub fn timerfd(clock: u64) -> File {

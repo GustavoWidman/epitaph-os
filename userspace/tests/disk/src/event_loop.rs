@@ -12,8 +12,8 @@ use std::thread;
 use std::time::Duration;
 
 use cases::ev::{
-    epoll_add, epoll_ctl, epoll_events, EpollEvent, EPOLLET, EPOLLHUP, EPOLLIN, EPOLLONESHOT,
-    EPOLLOUT, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD,
+    epoll_ctl, epoll_events, EpollEvent, EPOLLET, EPOLLHUP, EPOLLIN, EPOLLONESHOT, EPOLLOUT,
+    EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD,
 };
 use cases::fail;
 use cases::identity::{expect, must};
@@ -21,8 +21,8 @@ use cases::raw::{call, Sys, EEXIST, ELOOP, ENOENT};
 use cases::sys::{self, Pid};
 use disk::next::{self, say, with_proc, Next, INIT};
 use disk::objects::{
-    add, eventfd, file, keep_only, new_pipe, number, poll, read, read_count, set, signalfd,
-    timerfd, write, EFD_SEMAPHORE, IN, O_NONBLOCK,
+    add, epoll, eventfd, file, keep_only, new_pipe, number, poll, read, read_count, set, signalfd,
+    timerfd, watch, write, EFD_SEMAPHORE, IN, O_NONBLOCK,
 };
 use disk::together::{
     at, now, send, timespec, Answer, Timed, Waiter, Words, Worker, MONOTONIC, TIMEOUT,
@@ -37,14 +37,6 @@ fn main() {
         Some(INIT) => go_on(),
         _ => next::start_again(),
     }
-}
-
-fn epoll() -> File {
-    file(call(Sys::epoll_create1, [0]), "epoll_create1")
-}
-
-fn watch(epoll: &File, file: &impl AsRawFd, events: u32, data: u64) {
-    epoll_add(epoll.as_raw_fd(), file.as_raw_fd(), events, data);
 }
 
 /// `epoll_ctl` that may fail.
