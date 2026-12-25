@@ -2,18 +2,21 @@
 //! here on nothing that comes or goes changes one, so what is written down of
 //! them stays right.
 //!
-//! Packets under way inside this machine arrive before it. No other machine
-//! knows of them, and both ends of their connections stand still here. Then
-//! each link gets a mark, and what still sends finds no way out: the timers of
-//! connections, whose segments get lost like any others and go out once more
-//! later. The interfaces stay up and keep their addresses and routes, and if
-//! this kernel goes on after all, nobody has to make anything of it.
+//! The cards come first, as other machines may send without an end. Then the
+//! packets under way inside this machine arrive. No other machine knows of
+//! them, and both ends of their connections stand still here. Then every other
+//! link closes as well. Each gets a mark, and what still sends finds no way
+//! out: the timers of connections, whose segments get lost like any others and
+//! go out once more later. The interfaces stay up and keep their addresses and
+//! routes, and if this kernel goes on after all, nobody has to make anything
+//! of it.
 
 use core::{
     sync::atomic::{fence, Ordering},
     time::Duration,
 };
 
+use super::Link;
 use crate::{
     namespace::Net,
     percpu, sched,
@@ -39,14 +42,15 @@ impl Quiet {
     /// Says why if it does not.
     pub fn begin() -> Result<Self, &'static str> {
         const LOOP: &str = "packets keep going round in this machine";
+        // Whatever fails from here on opens all links again.
+        let mut quiet = Self { since: time::now() };
+        close(Link::is_of_card)?;
         if !comes_true(ARRIVAL, none_under_way) {
             return Err(LOOP);
         }
-        let quiet = Self { since: time::now() };
-        let earlier = Net::INITIAL.close();
-        if !comes_true(WORK, || earlier.strong_count() == 0) {
-            return Err("something does not end its work with the network");
-        }
+        // By `lo` packets came until now.
+        quiet.since = time::now();
+        close(|_| true)?;
         // What they did comes before what follows, as they let go with
         // `Release`.
         fence(Ordering::Acquire);
@@ -68,7 +72,19 @@ impl Drop for Quiet {
     }
 }
 
-fn none_under_way() -> bool {
+/// Closes the links that `which` picks, and waits for those who may still have
+/// something come in by one.
+fn close(which: impl Fn(&Link) -> bool) -> Result<(), &'static str> {
+    let earlier = Net::INITIAL.close(which);
+    match comes_true(WORK, || earlier.strong_count() == 0) {
+        true => Ok(()),
+        false => Err("something does not end its work with the network"),
+    }
+}
+
+/// Whether no packet goes on inside this machine. One that comes in while they
+/// are looked at may be missed.
+pub fn none_under_way() -> bool {
     let mut cpus = percpu::online().iter().filter_map(percpu::get);
     cpus.all(|cpu| cpu.backlog.is_empty())
 }

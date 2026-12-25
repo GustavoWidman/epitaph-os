@@ -46,7 +46,7 @@ use crate::{
         doorbell::{self, Bell},
         ethernet as link, flags, links, macvlan, neighbor,
         qdisc::{self, Outgoing, Pending},
-        quiet::Quiet,
+        quiet::{self, Quiet},
         transmit, wireguard, Address, Device, Frame, Interface, Offloads, Port, ETHERNET_MTU,
         LOOPBACK,
     },
@@ -103,6 +103,7 @@ pub(super) const TESTS: &[Test] = &[
     ("full_pair_stays_full", full_pair_stays_full),
     ("quiet_lets_nothing_pass", quiet_lets_nothing_pass),
     ("quiet_waits_for_work", quiet_waits_for_work),
+    ("quiet_comes_in_a_flood", quiet_comes_in_a_flood),
 ];
 
 const MAC: Mac = Mac([0x02, 0, 0, 0, 0, 0x01]);
@@ -688,6 +689,76 @@ fn quiet_waits_for_work() -> TestResult {
     drop(quiet);
     check(is_open(), "it stays quiet")?;
     join.wait(1)
+}
+
+/// The network comes to rest while another machine sends without an end, and
+/// more than a CPU can pass on, so that packets always wait in this one.
+fn quiet_comes_in_a_flood() -> TestResult {
+    /// More than a CPU passes on before it lets others run.
+    const AT_ONCE: usize = 512;
+    let wire = Arc::new(Wire {
+        replies: AtomicUsize::new(0),
+    });
+    let card = netdev::add_ethernet(wire, MAC, ETHERNET_MTU, ETHERNET_MTU);
+    card.set_carrier(true);
+    let wanted = || links::Wanted {
+        mac: MAC,
+        ..links::Wanted::default()
+    };
+    let up = |index| {
+        Net::INITIAL
+            .change(|draft| draft.set_flags(index, flags::UP))
+            .map_err(|_| "an interface does not come up")
+    };
+    let bridge = links::add(&Net::INITIAL, &bridge::port(false), &wanted(), None);
+    let bridge = bridge.map_err(|_| "no bridge")?;
+    links::enslave(&card, &bridge).map_err(|_| "it takes no card")?;
+    up(card.index)?;
+    up(bridge.index)?;
+    let is_over = Arc::new(AtomicBool::new(false));
+    let join = Join::new();
+    let online = percpu::online();
+    for cpu in online.iter() {
+        let (is_over, port) = (is_over.clone(), card.port.clone());
+        join.spawn_on(CpuSet(1 << cpu), move || {
+            let sent = frame(Mac::BROADCAST, ethertype::IPV4, &[0; 64]);
+            while !is_over.load(Ordering::Relaxed) {
+                for _ in 0..AT_ONCE {
+                    let packet = Payload::from_bytes(Bytes::copy_from(&sent));
+                    link::receive(&port, packet, &vnet::Header::default());
+                }
+                sched::reschedule_if_needed();
+            }
+            Ok(())
+        })?;
+    }
+    // A bridge passes a packet on at once while none waits. In a loop they pile
+    // up, and once it is gone the flood alone has to keep them waiting.
+    let stay = links::add_veth((&Net::INITIAL, wanted()), (&Net::INITIAL, wanted()), NOBODY)
+        .map_err(|_| "no veth")
+        .and_then(|one| {
+            let other = one.port.peer().and_then(|port| port.interface());
+            let other = other.ok_or("a veth without a peer")?;
+            for end in [&one, &other] {
+                links::enslave(end, &bridge).map_err(|_| "it takes no veth")?;
+                up(end.index)?;
+            }
+            sched::sleep(Duration::from_millis(20));
+            links::delete(&one, None).map_err(|_| "the veth does not go")?;
+            let end = time::now() + Duration::from_millis(20);
+            while time::now() < end {
+                check(!quiet::none_under_way(), "the flood is too weak")?;
+                sched::sleep(Duration::from_micros(20));
+            }
+            Ok(())
+        });
+    let rests = stay.and_then(|()| Quiet::begin().map(drop));
+    is_over.store(true, Ordering::Relaxed);
+    join.wait(online.len())?;
+    let is_gone = links::delete(&bridge, None).is_ok();
+    links::unplug(&card.port);
+    rests?;
+    check(is_gone, "the bridge does not go")
 }
 
 /// A card moved to a network namespace receives there, and comes back when
