@@ -1,7 +1,7 @@
 //! Has programs go on with their open files under one kernel after another:
 //! files on a disk and in memory, with and without a name, directories that are
-//! half read, devices, locks and leases, also those that somebody waits for, and
-//! what `inotify` watches.
+//! half read, devices, locks and leases, also those that somebody waits for,
+//! what `inotify` watches, and what the kernel writes as somebody reads it.
 //! Each looks itself whether all is as it was. The first process looks whether
 //! the kernel says the same of all of them, and starts the next one.
 
@@ -25,10 +25,13 @@ use disk::stay::{
     REMOUNT,
 };
 
+mod reading;
 mod watching;
 
 /// How many kernels they go on under.
 const KERNELS: u32 = 6;
+/// Has this program do nothing but wait.
+const WAIT: &str = "wait";
 /// What the root is on.
 const DISK: &str = "/dev/vda1";
 /// A place on the disk, and one in memory.
@@ -68,6 +71,11 @@ const O_DIRECTORY: i32 = if cfg!(target_arch = "aarch64") {
 const TOLD: c_int = 41;
 
 fn main() -> ! {
+    if std::env::args().nth(1).as_deref() == Some(WAIT) {
+        loop {
+            std::thread::park();
+        }
+    }
     let next = Next::on_disk();
     must(pty::set(0, TIOCSCTTY, 0), "TIOCSCTTY");
     stay::begin();
@@ -104,9 +112,11 @@ fn mount_all() {
     let bare = NOSUID | NODEV | NOEXEC;
     mount("devtmpfs", "/dev", "devtmpfs", NOSUID, "");
     mount("proc", "/proc", "proc", bare, "");
-    for directory in ["/run", "/disk"] {
+    for directory in ["/run", "/disk", "/sys"] {
         make(directory);
     }
+    mount("sysfs", "/sys", "sysfs", bare, "");
+    mount("cgroup2", "/sys/fs/cgroup", "cgroup2", bare, "");
     mount("run", "/run", "tmpfs", NOSUID | NODEV, "");
     mount(DISK, "/disk", "ext4", 0, "");
     PLACES.into_iter().for_each(make);
@@ -143,6 +153,11 @@ fn children() -> Vec<Child> {
         Child::new("that watches memory", || watching::events(memory)),
         Child::new("with a reader that waits", watching::waits),
         Child::new("with many watches", || watching::many(PLACES)),
+        Child::new("that reads what the kernel writes", reading::texts),
+        Child::new("that reads a long table", reading::pieces),
+        Child::new("that hears of news", reading::news),
+        Child::new("that sets something", reading::settings),
+        Child::new("that looks into memory", reading::memory),
         Child::new("with many files", many),
     ]
 }
