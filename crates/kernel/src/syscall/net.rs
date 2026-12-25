@@ -31,7 +31,7 @@ use crate::{
     mm::asked,
     namespace::Net,
     netdev::socket::Kept,
-    pidfd::{self, PidFd},
+    pidfd::{self, Known, PidFd},
     process::{
         self, current,
         signal::{self, Room},
@@ -850,7 +850,7 @@ fn unix_option(socket: &Socket, level: u32, name: u32, room: OptionRoom) -> Resu
         SocketOption::SO_ACCEPTCONN => int(socket.listening().into()),
         SocketOption::SO_PEERPIDFD => {
             let peer = socket.peer_cred().ok_or(Errno::ENODATA)?;
-            let fd = pidfd::install(PidFd::of_process(peer.process), OpenFlags::empty())?;
+            let fd = pidfd::install(PidFd::of_known(peer.process), OpenFlags::empty())?;
             return room.fill(&fd.to_ne_bytes()).inspect_err(|_| {
                 let _ = current().thread().files().close(fd);
             });
@@ -1114,7 +1114,7 @@ fn claimed_cred(claimed: Ucred) -> Result<Sender> {
         }
     };
     let claimed = Sender {
-        process,
+        process: Known::Process(process),
         uid: names.global_uid(claimed.uid).ok_or(Errno::EINVAL)?,
         gid: names.global_gid(claimed.gid).ok_or(Errno::EINVAL)?,
     };
@@ -1263,7 +1263,7 @@ impl ControlRoom {
             return;
         }
         if let Some(sender) = sender {
-            let pidfd = PidFd::of_process(sender.process);
+            let pidfd = PidFd::of_known(sender.process);
             let fd = pidfd::install(pidfd, OpenFlags::empty()).unwrap_or_else(|err| -(err as i32));
             self.put(SCM_PIDFD, &fd.to_ne_bytes());
         }

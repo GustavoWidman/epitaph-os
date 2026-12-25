@@ -27,6 +27,9 @@ fn with_waiting(len: usize, piece: usize) -> Record {
         pipe.size = 1 << 20;
         pipe.waiting = len as u64;
     }
+    record.messages.clear();
+    let sockets = record.unix_sockets.iter_mut();
+    sockets.for_each(|socket| socket.waiting = 0);
     record.waiting = parts;
     record
 }

@@ -2,6 +2,8 @@
 //! one which passes finds every object that another names, no page twice, and
 //! no frame twice but where all that name it say that.
 
+mod sockets;
+
 use alloc::vec::Vec;
 
 use crate::{
@@ -68,10 +70,13 @@ impl Record {
             To::Epoll(number) => exists(&self.epolls, |at| at.number, *number, NO_EPOLL),
             // Whoever has it comes after the files.
             To::PidFd(_) => Ok(()),
+            // Each has one file.
+            To::Unix(_) => Ok(()),
         })?;
         each(&self.tcp_sockets, check_socket)?;
         self.check_ports()?;
         self.check_files_of_sockets()?;
+        self.check_sockets()?;
         each(&self.handlers, check_handlers)?;
         each(&self.descriptors, |table| self.check_descriptors(table))?;
         let is_first = |first: &Process| first.pid == 1 && !matches!(first.life, Life::Ended(_));
@@ -104,7 +109,9 @@ impl Record {
             && self.epolls.is_empty()
             && self.interests.is_empty()
             && self.timers.is_empty()
-            && self.gone.is_empty();
+            && self.gone.is_empty()
+            && self.unix_sockets.is_empty()
+            && self.messages.is_empty();
         if !has_none {
             return Err(Why::Value("something of a program").of("record"));
         }
@@ -171,7 +178,8 @@ impl Record {
             | To::TcpSocket(_)
             | To::Signals(_)
             | To::Epoll(_)
-            | To::PidFd(_) => Ok(()),
+            | To::PidFd(_)
+            | To::Unix(_) => Ok(()),
         })?;
         each(&self.places, |places| {
             is_there(&places.root)?;
@@ -179,7 +187,8 @@ impl Record {
         })
     }
 
-    /// No two have the same serial number, and no pidfd one that nobody has.
+    /// No two have the same serial number, and neither a pidfd nor a sender has
+    /// one that nobody has.
     fn check_serials(&self) -> Result<(), Error> {
         let known = self.processes.len() + self.threads.len() + self.gone.len();
         let mut all = list_of(known).map_err(|why| why.of(Gone::NAME))?;
@@ -199,7 +208,8 @@ impl Record {
         each(&self.files, |file| match &file.to {
             To::PidFd(serial) if all.binary_search(serial).is_err() => Err("a pidfd of nobody"),
             _ => Ok(()),
-        })
+        })?;
+        self.check_senders(&all)
     }
 
     fn check_clock(&self) -> Result<(), Error> {

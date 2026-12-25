@@ -26,13 +26,14 @@ use crate::{
     mm::user::{Backing, Sharing, Vma, VmaName},
     namespace::{Namespaces, Net, LINKS},
     netdev::config,
-    pidfd::PidFd,
+    pidfd::{PidFd, Target},
     pipe,
     sched::reschedule_if_needed,
     signalfd::SignalFd,
     syscall::bpf,
     terminal::{job, TerminalFile},
     timerfd::TimerFd,
+    unix::{self, record::Reached},
 };
 
 /// One line for each thing, and nothing if there is none. What no process has
@@ -41,6 +42,7 @@ pub fn report() -> Result<String, Errno> {
     let mut all = String::new();
     let mut last = 0;
     let mut has_machine = false;
+    let mut seen = Seen::default();
     while let Some(process) = super::next_after(last).map_err(|_| Errno::EAGAIN)? {
         last = process.pid();
         let mut lines = Lines {
@@ -53,7 +55,8 @@ pub fn report() -> Result<String, Errno> {
             all.extend(threads.iter().cloned());
             Ok::<_, Errno>(all)
         })?;
-        let mut seen = Seen::default();
+        seen.files = None;
+        seen.memory = None;
         for thread in threads.iter().filter_map(|task| task.user()) {
             let name = format!("{last} {}", shown(&process.comm()));
             lines.about = match thread.tid() {
@@ -87,9 +90,12 @@ pub fn report() -> Result<String, Errno> {
     Ok(all)
 }
 
-/// What a thread of the process had that another one shares with it.
+/// What a thread of the process had that another one shares with it, and what
+/// sockets of any process led to.
 #[derive(Default)]
 struct Seen {
+    /// None of it stays open for that.
+    reached: unix::record::Seen,
     files: Option<Arc<FdTable>>,
     memory: Option<Arc<Mm>>,
 }
@@ -361,6 +367,48 @@ fn look_at_files(thread: &Thread, seen: &mut Seen, lines: &mut Lines<'_>) {
         if let Some(why) = why_no_file(&file, &fs) {
             lines.add(format_args!("descriptor {number} {why}"));
         }
+        if file.is_ops::<unix::Socket>() {
+            look_through(file, number, &fs, seen, lines);
+        }
+    }
+}
+
+/// What is on its way through the socket behind descriptor `number`, or through
+/// one that this leads to. Each gets its line once.
+fn look_through(
+    file: Arc<OpenFile>,
+    number: i32,
+    fs: &FsContext,
+    seen: &mut Seen,
+    lines: &mut Lines<'_>,
+) {
+    // A program may close any of it meanwhile, and whoever is at the other end
+    // has to hear of that, so it goes with this descriptor.
+    let mut reached = Reached::default();
+    // The files that descriptors lead to have a line there.
+    if reached.add(file, &mut seen.reached).is_err() {
+        lines.add(format_args!(
+            "descriptor {number} leads to more sockets than there is memory for"
+        ));
+    }
+    for file in reached.files.iter().skip(1) {
+        if let Some(why) = why_no_file(file, fs) {
+            lines.add(format_args!(
+                "a file on its way through descriptor {number} {why}"
+            ));
+        }
+    }
+    for socket in &reached.sockets {
+        if let Some(why) = socket.why_not() {
+            lines.add(format_args!("descriptor {number} leads to {why}"));
+        }
+    }
+    let senders = unix::record::senders(reached.sockets.iter()).unwrap_or_default();
+    let mut senders = senders.into_iter().map(Target::from);
+    if senders.any(|sender| sender.is_of_another_group()) {
+        lines.add(format_args!(
+            "descriptor {number} leads to a socket that names a process that ended in a control group"
+        ));
     }
 }
 
@@ -418,6 +466,8 @@ fn is_kept(file: &OpenFile) -> bool {
         || file.is_ops::<EventFd>()
         || file.is_ops::<TimerFd>()
         || file.is_ops::<PidFd>()
+        // What it leads to has lines of its own.
+        || file.is_ops::<unix::Socket>()
         || file.is_ops::<SignalFd>()
         || file.is_ops::<TcpSocket>()
         || file.is_ops::<Epoll>();

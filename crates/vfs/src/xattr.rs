@@ -163,6 +163,22 @@ impl SocketXattrs {
         Ok(())
     }
 
+    /// Those that programs gave it, with their values.
+    /// `ENOMEM` if there is no memory for a copy of them.
+    pub fn all(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let copy = |bytes: &[u8]| {
+            let mut copy = crate::room(bytes.len())?;
+            copy.extend_from_slice(bytes);
+            Ok(copy)
+        };
+        let entries = self.entries.lock();
+        let mut all = crate::room(entries.len())?;
+        for (name, value) in entries.iter() {
+            all.push((copy(name)?, copy(value)?));
+        }
+        Ok(all)
+    }
+
     pub fn remove(&self, name: &[u8]) -> Result<()> {
         if !name.starts_with(b"user.") {
             return Err(Errno::EOPNOTSUPP);

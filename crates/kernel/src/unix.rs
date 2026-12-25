@@ -22,6 +22,8 @@
 //! once it has more in flight than its descriptor limit, which bounds what
 //! such cycles can pin.
 
+pub mod record;
+
 use alloc::{
     collections::{btree_map::Entry, BTreeMap, VecDeque},
     format,
@@ -31,6 +33,7 @@ use alloc::{
 use core::{
     borrow::Borrow,
     cell::Cell,
+    ffi::CStr,
     fmt::Write,
     ptr,
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -53,11 +56,11 @@ use crate::{
         ioctl,
         socket::{Control, Kept},
     },
+    pidfd::Known,
     poll::Head,
     process::{
         self, current,
         signal::{self, Restart, SI_USER},
-        Process,
     },
     procfs::{Lines, Piece},
     sched,
@@ -162,6 +165,14 @@ impl Kind {
 
     fn connected(self) -> bool {
         self != Kind::Datagram
+    }
+
+    /// What its file calls it.
+    fn protocol(self) -> &'static CStr {
+        match self {
+            Kind::Stream => c"UNIX-STREAM",
+            Kind::Datagram | Kind::SeqPacket => c"UNIX",
+        }
     }
 }
 
@@ -334,7 +345,6 @@ enum Role {
 }
 
 /// Who was at the other end of a connection when it was made.
-#[derive(Clone)]
 struct Peer {
     cred: Sender,
     /// The supplementary groups it had.
@@ -342,16 +352,16 @@ struct Peer {
 }
 
 impl Peer {
-    fn caller() -> Peer {
+    fn caller() -> Arc<Peer> {
         let cred = process::cred();
-        Peer {
+        Arc::new(Peer {
             cred: Sender {
-                process: current().process().clone(),
+                process: Known::Process(current().process().clone()),
                 uid: cred.euid,
                 gid: cred.egid,
             },
             groups: cred.groups.clone(),
-        }
+        })
     }
 }
 
@@ -469,7 +479,7 @@ struct State {
     read_shut: bool,
     /// No more to write: `SHUT_WR`, or the peer's `SHUT_RD` or close.
     write_shut: bool,
-    peer: Option<Peer>,
+    peer: Option<Arc<Peer>>,
     /// What `SO_ERROR` takes.
     error: Option<Errno>,
     /// The server end of a connection that nobody has accepted.
@@ -769,17 +779,11 @@ pub struct Flags {
 
 /// Who sent a message or made a connection: a process, and the user and
 /// group it acted as, with ids as the kernel has them.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Sender {
-    pub process: Arc<Process>,
+    pub process: Known,
     pub uid: u32,
     pub gid: u32,
-}
-
-impl PartialEq for Sender {
-    fn eq(&self, other: &Sender) -> bool {
-        Arc::ptr_eq(&self.process, &other.process) && (self.uid, self.gid) == (other.uid, other.gid)
-    }
 }
 
 impl Sender {
@@ -787,7 +791,7 @@ impl Sender {
     pub fn sending() -> Sender {
         let cred = process::cred();
         Sender {
-            process: current().process().clone(),
+            process: Known::Process(current().process().clone()),
             uid: cred.uid,
             gid: cred.gid,
         }
@@ -797,7 +801,7 @@ impl Sender {
     pub fn shown(&self) -> Ucred {
         let names = process::user_ns();
         Ucred {
-            pid: self.process.identity().shown(current().process().pid_ns()),
+            pid: self.process.shown(current().process().pid_ns()),
             uid: names.shown_uid(self.uid),
             gid: names.shown_gid(self.gid),
         }
@@ -806,11 +810,16 @@ impl Sender {
 
 impl Socket {
     pub fn new(kind: Kind, net: NetNs) -> Arc<Socket> {
+        let domain = process::cred().domain.clone();
+        Self::made(kind, net, domain, socket_inode(kind.protocol()))
+    }
+
+    fn made(kind: Kind, net: NetNs, domain: Option<Domain>, inode: OwnedInode) -> Arc<Socket> {
         let socket = Arc::new_cyclic(|me| Socket {
             me: me.clone(),
             kind,
             net,
-            domain: process::cred().domain.clone(),
+            domain,
             address: Once::new(),
             outstanding: Arc::new(AtomicUsize::new(0)),
             state: IrqSpinLock::new(State {
@@ -828,10 +837,7 @@ impl Socket {
                 closed: false,
             }),
             head: Arc::new(Head::new()),
-            inode: socket_inode(match kind {
-                Kind::Stream => c"UNIX-STREAM",
-                Kind::Datagram | Kind::SeqPacket => c"UNIX",
-            }),
+            inode,
         });
         let mut all = socket.net.unix.all.lock();
         all.insert(socket.inode.ino, Arc::downgrade(&socket));

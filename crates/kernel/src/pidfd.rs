@@ -51,9 +51,48 @@ pub enum Target {
 pub struct Gone {
     serial: u64,
     /// None for a thread.
-    process: Option<(ExitStatus, Told)>,
+    process: Option<End>,
     /// Nothing comes there any more.
     head: Arc<Head>,
+}
+
+/// How a process that is gone ended.
+struct End {
+    /// The id that it had, which another may have.
+    pid: Pid,
+    status: ExitStatus,
+    dump: Told,
+}
+
+/// A process that something names for as long as it likes, which may be gone.
+#[derive(Clone)]
+pub enum Known {
+    Process(Arc<Process>),
+    Gone(Arc<Gone>),
+}
+
+impl Known {
+    /// The id that it has or had, as those in `reader` know it.
+    pub fn shown(&self, reader: &PidNs) -> Pid {
+        match self {
+            Known::Process(process) => process.identity().shown(reader),
+            // It was in no other namespace than the first.
+            Known::Gone(gone) => match &gone.process {
+                Some(end) if reader.is_initial() => end.pid,
+                _ => 0,
+            },
+        }
+    }
+}
+
+impl PartialEq for Known {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Known::Process(one), Known::Process(other)) => Arc::ptr_eq(one, other),
+            (Known::Gone(one), Known::Gone(other)) => Arc::ptr_eq(one, other),
+            _ => false,
+        }
+    }
 }
 
 impl Target {
@@ -139,7 +178,7 @@ impl Target {
             let told = match self {
                 Target::Process(process) => Some(&process.controls.dumped),
                 Target::Thread(..) => None,
-                Target::Gone(gone) => gone.process.as_ref().map(|(_, dump)| dump),
+                Target::Gone(gone) => gone.process.as_ref().map(|end| &end.dump),
             };
             let cause = told.and_then(Told::cause);
             // The dump goes on being what it was once the memory is gone.
@@ -198,7 +237,7 @@ impl Target {
                 _ => None,
             },
             Target::Thread(..) => None,
-            Target::Gone(gone) => gone.process.as_ref().map(|(status, _)| *status),
+            Target::Gone(gone) => gone.process.as_ref().map(|end| end.status),
         }
     }
 
@@ -234,6 +273,12 @@ impl PidFd {
     pub fn of_process(process: Arc<Process>) -> PidFd {
         PidFd {
             target: Target::Process(process),
+        }
+    }
+
+    pub fn of_known(known: Known) -> PidFd {
+        PidFd {
+            target: known.into(),
         }
     }
 

@@ -6,8 +6,9 @@
 use std::ffi::{c_int, c_ulong};
 use std::fs::{self, File};
 use std::io::Read;
+use std::net::UdpSocket;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::{fs::PermissionsExt, net::UnixStream, process::CommandExt};
+use std::os::unix::{fs::PermissionsExt, net::UnixListener, process::CommandExt};
 use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
@@ -19,6 +20,7 @@ use cases::{
     namespaces::{
         enter, mount, must, turns, umount, unshare, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID,
     },
+    net::SOCK_STREAM,
     netlink::{self, RTM_NEWNEIGH},
     networks::Machine,
     nftables::{Batch, NETLINK_NETFILTER},
@@ -26,6 +28,7 @@ use cases::{
     supervise::put_down,
     sys, timers,
     turns::is_epitaph,
+    unix::{pair, send_files},
 };
 
 const FILE: &str = "/sys/kernel/epitaph_handover";
@@ -33,7 +36,8 @@ const FILE: &str = "/sys/kernel/epitaph_handover";
 const SOCKET_FILTER: u32 = 1;
 const PR_SET_SECCOMP: u64 = 22;
 const SECCOMP_MODE_STRICT: u64 = 1;
-/// What the record has a place for besides serial lines.
+/// What the record has a place for besides serial lines. Sockets are for
+/// [`look_at_sockets`], as it takes more than the link to tell.
 const KEPT: [&str; 6] = [
     "pipe:[",
     "anon_inode:[eventfd]",
@@ -257,6 +261,9 @@ fn compare() -> Result<(), String> {
         };
         let number = file.file_name().into_string().unwrap();
         let target = target.to_string_lossy();
+        if target.starts_with("socket:[") {
+            continue;
+        }
         let is_line = ["/dev/console", "/dev/ttyS", "/dev/ttyAMA", "/dev/hvc"]
             .iter()
             .any(|line| target.starts_with(line));
@@ -387,6 +394,43 @@ fn look_at_timers() {
     }
 }
 
+/// UNIX sockets have a place, but for some, and so has what is on its way
+/// through them.
+fn look_at_sockets() {
+    let own = std::process::id();
+    let look_for = |about: &str, wanted: &[&str]| {
+        let mut told = lines(own);
+        // Whoever started this program gave it the first three.
+        told.retain(|line| line.contains(about));
+        if told != wanted {
+            fail(format!("about {about} the survey says {told:?}"));
+        }
+    };
+    let [one, other] = pair(SOCK_STREAM);
+    let number = one.as_raw_fd();
+    let (behind, on_way) = (
+        format!("descriptor {number} "),
+        format!("through descriptor {number} "),
+    );
+    look_for(&behind, &[]);
+
+    let inet = OwnedFd::from(UdpSocket::bind("0.0.0.0:0").unwrap());
+    let inode = fs::read_link(format!("/proc/self/fd/{}", inet.as_raw_fd()));
+    let inode = inode.unwrap().into_os_string().into_string().unwrap();
+    send_files(&other, b".", &[&inet]);
+    drop(inet);
+    let line = format!("a file on its way through descriptor {number} leads to {inode}");
+    look_for(&on_way, &[&line]);
+    drop((one, other));
+
+    let path = "/tmp/handover-survey-socket";
+    let listener = UnixListener::bind(path).unwrap();
+    fs::remove_file(path).unwrap();
+    let behind = format!("descriptor {} ", listener.as_raw_fd());
+    let line = format!("{behind}leads to a socket with a path");
+    look_for(&behind, &[&line]);
+}
+
 /// Has a second thread that may only read, write and end, until it is killed.
 fn wait() {
     std::thread::spawn(|| {
@@ -402,7 +446,7 @@ fn wait() {
 
 /// A process gets its lines, and a thread those in which it differs.
 fn look_at_threads() {
-    let (socket, _other) = UnixStream::pair().unwrap();
+    let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
     // A program with many tests in it knows by its name which one it is.
     let own = std::env::args_os().next().unwrap();
     let mut child = Command::new("/proc/self/exe")
@@ -445,6 +489,7 @@ fn main() {
         }
 
         look_at_threads();
+        look_at_sockets();
         look_at_timers();
         look_at_machine();
         look_at_network();

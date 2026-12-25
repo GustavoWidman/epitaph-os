@@ -5,7 +5,8 @@ use alloc::{sync::Arc, vec::Vec};
 
 use abi::OpenFlags;
 use handover::{
-    parts::{self, Line, To},
+    parts::{self, Line, To, UnixSocket},
+    section::Section,
     Error, Record,
 };
 use vfs::{Dev, FdTable, FileOps, OpenFile, PollHead};
@@ -25,6 +26,7 @@ use crate::{
     signalfd::SignalFd,
     terminal::{console, Terminal, TerminalFile},
     timerfd::TimerFd,
+    unix,
 };
 
 /// The terminals of a record.
@@ -61,9 +63,17 @@ pub struct Files {
     pub timers: Vec<Arc<TimerFd>>,
     /// Those that watch nothing yet.
     pub epolls: Numbered<Arc<Epoll>>,
+    /// Those that have no messages yet.
+    unix: Numbered<Arc<unix::Socket>>,
 }
 
 impl Files {
+    /// Gives the sockets their messages, in which there may be any file.
+    pub fn fill(&self, record: &Record, targets: &Targets) -> Made<()> {
+        let socket = |number| self.unix.get(number);
+        unix::record::fill(record, socket, |number| self.all.get(number), targets)
+    }
+
     /// Has the epolls watch what they did. That may be any file, another epoll
     /// among them, and the signals of one of the `processes`, which are in the
     /// order of their ids.
@@ -102,7 +112,7 @@ pub fn open(
     targets: &Targets,
     among: &mut places::Arrived,
 ) -> Result<Files, Error> {
-    let behind = Behind::of(record)?;
+    let behind = Behind::of(record, targets)?;
     let all = Numbered::of(
         &record.files,
         |left| left.number,
@@ -113,6 +123,7 @@ pub fn open(
         all: all.map_err(of("file"))?,
         timers: timers.collect(),
         epolls: behind.epolls,
+        unix: behind.unix,
     })
 }
 
@@ -148,10 +159,11 @@ struct Behind {
     timerfds: Numbered<Arc<TimerFd>>,
     tcp_sockets: Numbered<Arc<TcpSocket>>,
     epolls: Numbered<Arc<Epoll>>,
+    unix: Numbered<Arc<unix::Socket>>,
 }
 
 impl Behind {
-    fn of(record: &Record) -> Result<Self, Error> {
+    fn of(record: &Record, targets: &Targets) -> Result<Self, Error> {
         let pipes = Numbered::of(
             &record.pipes,
             |left| left.number,
@@ -181,8 +193,23 @@ impl Behind {
             eventfds: eventfds.map_err(of("eventfd"))?,
             timerfds: timerfds.map_err(of("timerfd"))?,
             epolls: epolls.map_err(of("epoll"))?,
+            unix: unix_sockets(record, targets).map_err(of(UnixSocket::NAME))?,
         })
     }
+}
+
+/// The UNIX sockets, which lead to each other.
+fn unix_sockets(record: &Record, targets: &Targets) -> Made<Numbered<Arc<unix::Socket>>> {
+    let all = Numbered::of(
+        &record.unix_sockets,
+        |left| left.number,
+        unix::Socket::arrived,
+    )?;
+    for ((_, socket), left) in all.0.iter().zip(&record.unix_sockets) {
+        socket.go_on_as(left, |number| all.get(number), targets)?;
+        reschedule_if_needed();
+    }
+    Ok(all)
 }
 
 fn opened(
@@ -208,6 +235,7 @@ fn opened(
         To::TcpSocket(number) => behind.tcp_sockets.get(*number)?,
         To::Epoll(number) => behind.epolls.get(*number)?,
         To::PidFd(serial) => targets.pidfd(*serial)?,
+        To::Unix(number) => behind.unix.get(*number)?,
     };
     OpenFile::anonymous(ops, flags).map_err(|_| wrong("one that does not open"))
 }

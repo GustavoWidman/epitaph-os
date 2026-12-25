@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 
 use crate::{
     order::sort_by_key,
-    parts::{Holder, Pipe, Waiting},
+    parts::{Holder, Pipe, UnixSocket, Waiting},
     section::Section,
     Bytes, Error, Record, Why,
 };
@@ -112,6 +112,13 @@ impl Holder {
         }
     }
 
+    pub fn unix(number: u32) -> Self {
+        Self {
+            kind: UnixSocket::KIND,
+            number,
+        }
+    }
+
     fn key(&self) -> (u32, u32) {
         (self.kind, self.number)
     }
@@ -133,7 +140,9 @@ impl Record {
     /// Everybody who may have bytes that wait, with how many.
     fn holders(&self) -> impl Iterator<Item = (Holder, u64)> + '_ {
         let of_pipe = |pipe: &Pipe| (Holder::pipe(pipe.number), pipe.waiting);
-        self.pipes.iter().map(of_pipe)
+        let of_socket = |socket: &UnixSocket| (Holder::unix(socket.number), socket.waiting);
+        let of_sockets = self.unix_sockets.iter().map(of_socket);
+        self.pipes.iter().map(of_pipe).chain(of_sockets)
     }
 
     /// Each holder has the bytes that it says, in parts of which none is missing

@@ -21,7 +21,7 @@ use core::sync::atomic::{AtomicU16, Ordering};
 use abi::Errno;
 use cred::{Cred, UserNs};
 use handover::{
-    parts::{self, GoesOn, Life, Place, ProcessTimer, TimerClock, TimerTells},
+    parts::{self, GoesOn, Life, Messages, Place, ProcessTimer, TimerClock, TimerTells},
     section::Section,
     sort_by_key, Error, Record, Why,
 };
@@ -228,6 +228,8 @@ pub fn all(
         processes(record, &credentials, &handlers, &terminals).map_err(of("process"))?;
     let targets = Targets::of(record, &processes).map_err(of("pidfd"))?;
     let files = files::open(record, &terminals, &targets, among)?;
+    let filled = files.fill(record, &targets);
+    filled.map_err(of(Messages::NAME))?;
     let tables = Numbered::of(
         &record.descriptors,
         |left| left.number,

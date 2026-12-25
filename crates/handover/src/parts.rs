@@ -57,7 +57,8 @@ sections! {
     19 TimerFd "timerfd" version 1,
     72 TcpSocket "tcp socket" version 1,
     20 Epoll "epoll" version 1,
-    7 File "file" version 5,
+    21 UnixSocket "UNIX socket" version 1,
+    7 File "file" version 6,
     8 Credentials "credentials" version 1,
     13 Handlers "signal handlers" version 1,
     14 Places "places" version 2,
@@ -65,8 +66,9 @@ sections! {
     9 Process "process" version 3,
     10 Thread "thread" version 3,
     23 ProcessTimer "timer" version 1,
-    28 Gone "something that is gone" version 1,
+    28 Gone "something that is gone" version 2,
     29 Interests "interests" version 1,
+    30 Messages "messages" version 1,
     11 X86Registers "x86_64 registers" version 2,
     12 Aarch64Registers "aarch64 registers" version 2,
     34 MemoryInodes "memory inodes" version 1,
@@ -524,6 +526,104 @@ fields! {
         pub signals_of: i32,
     }
 
+    /// An `AF_UNIX` socket.
+    pub struct UnixSocket {
+        pub number: u32,
+        pub file: Nameless,
+        /// The extended attributes that programs gave it, in their order.
+        pub attributes: Vec<Attribute>,
+        pub kind: SocketKind,
+        pub address: UnixAddress,
+        /// Others find it by its address. An end that `accept` returns has that
+        /// of its listener, which others find instead.
+        pub is_found: bool,
+        pub role: Role,
+        /// It is an end of a connection that nobody has accepted.
+        pub is_unaccepted: bool,
+        /// No file leads to it any more, but another socket does.
+        pub is_closed: bool,
+        /// `SHUT_RD` and `SHUT_WR`, of this end or the other.
+        pub is_read_shut: bool,
+        pub is_write_shut: bool,
+        /// What `SO_ERROR` takes, or 0.
+        pub error: u32,
+        pub peer: Option<Peer>,
+        pub options: UnixOptions,
+        /// How many bytes its messages have, which are in sections of their own.
+        pub waiting: u64,
+    }
+
+    pub struct Attribute {
+        pub name: Bytes,
+        pub value: Bytes,
+    }
+
+    /// Who was at the other end of a connection when it was made.
+    pub struct Peer {
+        pub sender: Sender,
+        pub groups: Vec<u32>,
+    }
+
+    /// A process, which may be gone, and the user and the group that it acted
+    /// as.
+    pub struct Sender {
+        /// The serial number of the process.
+        pub process: u64,
+        pub user: u32,
+        pub group: u32,
+    }
+
+    pub struct Listening {
+        pub backlog: u64,
+        /// The other ends of the connections that nobody has accepted, the
+        /// first one first.
+        pub pending: Vec<u32>,
+    }
+
+    /// What `setsockopt` set.
+    pub struct UnixOptions {
+        pub send_buffer: u32,
+        pub receive_buffer: u32,
+        /// `SO_PASSCRED`, `SO_PASSPIDFD` and `SO_PASSRIGHTS`.
+        pub passes: [bool; 3],
+        pub kept: KeptOptions,
+        pub stamps: StampOptions,
+        pub peek_offset: i32,
+        /// `SO_INQ`
+        pub tells_what_is_left: bool,
+        pub low_water: i32,
+        pub receive_timeout: Option<u64>,
+        pub send_timeout: Option<u64>,
+    }
+
+    /// Messages that wait in a socket. There may be several of these for one,
+    /// one after the other, as each has [so many](Messages::MOST) at the most.
+    /// The bytes of all messages of a socket follow each other in [`Waiting`].
+    pub struct Messages {
+        pub socket: u32,
+        pub messages: Vec<Message>,
+    }
+
+    pub struct Message {
+        pub len: u32,
+        /// How many of its bytes a reader of a stream has taken.
+        pub taken: u32,
+        pub is_peeked: bool,
+        /// The files that go with it.
+        pub files: Vec<u32>,
+        /// The user whose files in flight it counts among, and as how many. It
+        /// does so until all of it is read, also if somebody has the files.
+        pub counts_for: u32,
+        pub counts: u32,
+        /// If one of the ends wanted to know.
+        pub sender: Option<Sender>,
+        pub from: UnixAddress,
+        /// When it came, on the wall clock.
+        pub at: Option<u64>,
+        /// For a datagram: the socket that sent it, or 0 if that is gone.
+        pub sent_by: u32,
+    }
+
     /// An open file, which several descriptors may name.
     pub struct File {
         pub number: u32,
@@ -660,8 +760,8 @@ fields! {
         pub dumpable: u32,
     }
 
-    /// A process that somebody waited for, or a thread that has ended. Only
-    /// pidfds still name it.
+    /// A process that somebody waited for, or a thread that has ended. Pidfds
+    /// still name it, and sockets if it is a process.
     pub struct Gone {
         pub serial: u64,
         /// None for a thread, of which there is nothing more to tell.
@@ -669,6 +769,8 @@ fields! {
     }
 
     pub struct Ended {
+        /// The id that it had, which another may have.
+        pub pid: i32,
         /// As `wait4` had it.
         pub status: u32,
         pub dump: Option<Dump>,
@@ -946,6 +1048,15 @@ impl Interests {
     pub const MOST: usize = (section::MOST_BYTES - 2 * u32::LEAST) / Interest::LEAST;
 }
 
+impl Messages {
+    /// The most messages that one section has room for. One has the longest
+    /// address and up to 253 files.
+    pub const MOST: usize = {
+        let largest = Message::LEAST + Sender::LEAST + 253 * u32::LEAST + 128;
+        (section::MOST_BYTES - 2 * u32::LEAST) / largest
+    };
+}
+
 impl Runs {
     /// The most runs that one section has room for.
     pub const MOST: usize = {
@@ -1000,6 +1111,7 @@ choices! {
         /// A pidfd of the process or thread with this serial number, which may be
         /// gone.
         7 => PidFd(u64),
+        8 => Unix(u32),
         16 => TcpSocket(u32),
     }
 
@@ -1012,6 +1124,31 @@ choices! {
         /// It has no connection and does not listen.
         0 => New,
         1 => Listens(TcpListener),
+    }
+
+    /// The numbers of `SOCK_*`.
+    pub enum SocketKind {
+        1 => Stream,
+        2 => Datagram,
+        5 => Packets,
+    }
+
+    pub enum UnixAddress {
+        0 => Unnamed,
+        /// A path as a program had it, without its NUL.
+        1 => Path(Bytes),
+        /// A name in the abstract namespace, without the leading NUL.
+        2 => Abstract(Bytes),
+    }
+
+    pub enum Role {
+        /// A new one, or one for datagrams that sends to nobody in particular.
+        0 => Unconnected,
+        1 => Listening(Listening),
+        /// The other end, or whom datagrams go to.
+        2 => Connected(u32),
+        /// The other end had this address and is gone.
+        3 => Disconnected(UnixAddress),
     }
 
     pub enum Phase {
