@@ -1825,7 +1825,7 @@ pub(crate) fn resume_loopback(net: &Net, packet: Packet, mut context: netdev::qd
 fn loopback_input(
     config: &Config,
     lo: &Link,
-    packet: Packet,
+    mut packet: Packet,
     local: bool,
     direct: bool,
     meta: &mut Meta,
@@ -1842,9 +1842,13 @@ fn loopback_input(
     if out.net.packets.watched() {
         let kind = netdev::ethernet::ethertype_of(&packet);
         let header = Header::new(Mac::ZERO, Mac::ZERO, kind);
-        for direction in [Direction::Outgoing, Direction::Host] {
-            netdev::packet::tap(&lo.interface, &header, &packet, direction);
-        }
+        let tap = |packet: &Packet, direction| {
+            netdev::packet::tap(&lo.interface, &header, packet, direction);
+        };
+        tap(&packet, Direction::Outgoing);
+        // It arrived, before anybody can read that it did.
+        packet.charge = None;
+        tap(&packet, Direction::Host);
     }
     let entrance = Entrance {
         link: lo,
