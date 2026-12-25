@@ -116,6 +116,8 @@ how fast is it? these are linux 7.3.9 and epitaph as guests on the same apple m6
 four cpus and the same binaries, the median of five rounds in turn. in each group the faster rows come
 first, then those where the rounds of the two overlap, then the slower ones:
 
+<!-- table: speed -->
+
 | | linux | epitaph |
 | --- | --- | --- |
 | **processes and threads** | | |
@@ -171,6 +173,8 @@ first, then those where the rounds of the two overlap, then the slower ones:
 | `nix-build` of ten derivations | 54 ms | 54 ms |
 | `nix-build` with nothing to do | 7 ms | 7 ms |
 
+<!-- end -->
+
 of 667 results that the benches print, epitaph is better in 351 and worse in 211, and in the other 105
 the rounds overlap. most of the slower ones are files, and 135 of them are four threads that look up
 paths at once. an ext4 filesystem has one lock for every change of its names, so four threads that
@@ -191,6 +195,8 @@ that the program is one of these, and everything else in it is an ordinary linux
 released, runs on both kernels here. the build for epitaph makes these calls, and is the same code with
 another way to wait, read and write. requests per second:
 
+<!-- table: proxy -->
+
 | | linux | epitaph |
 | --- | --- | --- |
 | **answers of 1 KiB** | | |
@@ -203,6 +209,8 @@ another way to wait, read and write. requests per second:
 | upstreamer 0.11.0 | 8,230 | 18,500 |
 | haproxy 3.5.0 | 5,940 | 10,300 |
 | nginx 1.30.9 | 3,000 | 7,100 |
+
+<!-- end -->
 
 both kernels are guests with four cpus on an apple m6. the proxy has one worker on one of the cpus, the
 origin has another, and 64 clients on the other two ask over http/1.1 and keep their connections. these

@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="712" height="248" viewBox="0 0 712 248" role="img">
+<title>the time until each is done. kernel to nginx, on nixos: linux 483 ms, epitaph 156 ms; kernel to a dhcp address: linux 220 ms, epitaph 10 ms; ssh localhost true: linux 132 ms, epitaph 29 ms; podman run, small image: linux 46 ms, epitaph 13 ms.</title>
+<style>
+text { font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: #1f2328; stroke: #ffffff; stroke-width: 4px; stroke-linejoin: round; paint-order: stroke; }
+.muted { font-size: 12px; fill: #59636e; }
+.end { text-anchor: end; }
+.middle { text-anchor: middle; }
+line { stroke: #d1d9e0; }
+.base { stroke: #59636e; }
+</style>
+<rect x="0.0" y="5" width="10" height="10" rx="2" fill="#8f8f8f"/>
+<text x="16.0" y="14.5">linux 7.3.9</text>
+<rect x="108.6" y="5" width="10" height="10" rx="2" fill="#338ced"/>
+<text x="124.6" y="14.5">epitaph 0.252</text>
+<line x1="250.0" x2="250.0" y1="38" y2="224" class="base"/>
+<text x="250.0" y="240.5" class="muted middle">0</text>
+<line x1="334.9" x2="334.9" y1="38" y2="224"/>
+<text x="334.9" y="240.5" class="muted middle">100 ms</text>
+<line x1="419.8" x2="419.8" y1="38" y2="224"/>
+<text x="419.8" y="240.5" class="muted middle">200 ms</text>
+<line x1="504.7" x2="504.7" y1="38" y2="224"/>
+<text x="504.7" y="240.5" class="muted middle">300 ms</text>
+<line x1="589.5" x2="589.5" y1="38" y2="224"/>
+<text x="589.5" y="240.5" class="muted middle">400 ms</text>
+<text x="240.0" y="65.5" class="end">kernel to nginx, on nixos</text>
+<path fill="#8f8f8f" d="M250.0 46.0H656.0a4.0 4.0 0 0 1 4.0 4.0V56.0a4.0 4.0 0 0 1 -4.0 4.0H250.0Z"/>
+<text x="666.0" y="57.5">483 ms</text>
+<path fill="#338ced" d="M250.0 62.0H378.4a4.0 4.0 0 0 1 4.0 4.0V72.0a4.0 4.0 0 0 1 -4.0 4.0H250.0Z"/>
+<text x="388.4" y="73.5">156 ms</text>
+<text x="240.0" y="111.5" class="end">kernel to a dhcp address</text>
+<path fill="#8f8f8f" d="M250.0 92.0H432.7a4.0 4.0 0 0 1 4.0 4.0V102.0a4.0 4.0 0 0 1 -4.0 4.0H250.0Z"/>
+<text x="442.7" y="103.5">220 ms</text>
+<path fill="#338ced" d="M250.0 108.0H254.5a4.0 4.0 0 0 1 4.0 4.0V118.0a4.0 4.0 0 0 1 -4.0 4.0H250.0Z"/>
+<text x="264.5" y="119.5">10 ms</text>
+<text x="240.0" y="157.5" class="end">ssh localhost true</text>
+<path fill="#8f8f8f" d="M250.0 138.0H358.0a4.0 4.0 0 0 1 4.0 4.0V148.0a4.0 4.0 0 0 1 -4.0 4.0H250.0Z"/>
+<text x="368.0" y="149.5">132 ms</text>
+<path fill="#338ced" d="M250.0 154.0H270.6a4.0 4.0 0 0 1 4.0 4.0V164.0a4.0 4.0 0 0 1 -4.0 4.0H250.0Z"/>
+<text x="280.6" y="165.5">29 ms</text>
+<text x="240.0" y="203.5" class="end">podman run, small image</text>
+<path fill="#8f8f8f" d="M250.0 184.0H285.0a4.0 4.0 0 0 1 4.0 4.0V194.0a4.0 4.0 0 0 1 -4.0 4.0H250.0Z"/>
+<text x="295.0" y="195.5">46 ms</text>
+<path fill="#338ced" d="M250.0 200.0H257.0a4.0 4.0 0 0 1 4.0 4.0V210.0a4.0 4.0 0 0 1 -4.0 4.0H250.0Z"/>
+<text x="267.0" y="211.5">13 ms</text>
+</svg>
