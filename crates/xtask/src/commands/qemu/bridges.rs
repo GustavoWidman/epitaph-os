@@ -20,11 +20,18 @@ const CARDS: [&str; 7] = [
 ];
 
 /// `command` with every card of [`CARDS`] that names no bus of its own
-/// behind a bridge of its own.
+/// behind a bridge of its own. One with an option `function=0`, which QEMU
+/// does not have, is that function of its device, and the cards with other
+/// numbers after it are the others.
 pub(crate) fn behind_bridges(command: &Command, target: Target) -> Command {
     let mut args: Vec<String> = Vec::new();
     let mut count = 0;
     let mut device = false;
+    // A root port has one slot, and the first of a bridge may be taken.
+    let slot = match target {
+        Target::Aarch64 => 0,
+        Target::X86_64 => 1,
+    };
     for arg in command.get_args() {
         let arg = arg.to_string_lossy().into_owned();
         let card = device
@@ -32,8 +39,19 @@ pub(crate) fn behind_bridges(command: &Command, target: Target) -> Command {
             && !arg.split(',').any(|option| option.starts_with("bus="));
         device = arg == "-device";
         if card {
-            count += 1;
-            args.push(format!("{arg},bus=bridge{count}"));
+            let (card, function) = match arg.split_once(",function=") {
+                Some((card, function)) => (card, Some(function)),
+                None => (arg.as_str(), None),
+            };
+            if matches!(function, None | Some("0")) {
+                count += 1;
+            }
+            let place = match function {
+                Some("0") => format!(",multifunction=on,addr={slot}.0"),
+                Some(function) => format!(",addr={slot}.{function}"),
+                None => String::new(),
+            };
+            args.push(format!("{card},bus=bridge{count}{place}"));
         } else {
             args.push(arg);
         }
@@ -85,7 +103,9 @@ mod tests {
             "-device",
             "scsi-hd,bus=scsi.0",
             "-device",
-            "virtio-net-pci,netdev=net0",
+            "virtio-net-pci,netdev=net0,function=0",
+            "-device",
+            "virtio-net-pci,netdev=net1,function=1",
             "-device",
             "qemu-xhci,id=xhci,bus=pcie.0",
         ]);
@@ -105,7 +125,9 @@ mod tests {
                 "-device",
                 "scsi-hd,bus=scsi.0",
                 "-device",
-                "virtio-net-pci,netdev=net0,bus=bridge2",
+                "virtio-net-pci,netdev=net0,bus=bridge2,multifunction=on,addr=1.0",
+                "-device",
+                "virtio-net-pci,netdev=net1,bus=bridge2,addr=1.1",
                 "-device",
                 "qemu-xhci,id=xhci,bus=pcie.0",
             ]

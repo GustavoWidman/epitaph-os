@@ -72,6 +72,9 @@ pub(crate) struct Card {
     /// The host port on 127.0.0.1 of the DNS server that the guest reaches
     /// at [`DNS_SERVER`] port 53.
     pub(crate) dns: Option<u16>,
+    /// The functions of its PCI device after its own are the cards of
+    /// [`with_few_vectors`].
+    pub(crate) has_others: bool,
     /// The guest gets its address and reaches nothing: not the host, and not
     /// the world.
     pub(crate) isolated: bool,
@@ -111,17 +114,49 @@ impl Card {
         if matches!(self.model, Model::UsbNet) {
             args.extend(["-device".to_string(), "qemu-xhci,id=netusb".to_string()]);
         }
+        let place = if self.has_others { ",function=0" } else { "" };
         args.extend([
             "-netdev".into(),
             netdev,
             "-device".into(),
             format!(
-                "{device},id=nic{index},netdev=net{index},mac={}",
+                "{device},id=nic{index},netdev=net{index},mac={}{place}",
                 self.mac()
             ),
         ]);
+        if self.has_others {
+            args.extend(with_few_vectors());
+        }
         args
     }
+}
+
+/// QEMU's arguments for virtio cards that have fewer vectors than a pair of
+/// queues and the configuration take. The first two have none, as the one of
+/// `-nic user,model=virtio-net-pci`, and share an interrupt pin. Card `n` is
+/// on a network of its own, 10.0.`10 + n`.0/24, and reaches only its gateway
+/// there.
+fn with_few_vectors() -> Vec<String> {
+    let card = |(index, vectors): (u8, u8)| {
+        let card = Card {
+            index,
+            ..Card::default()
+        };
+        [
+            "-netdev".into(),
+            format!(
+                "user,id=net{index},net=10.0.{}.0/24,restrict=on",
+                10 + index
+            ),
+            "-device".into(),
+            format!(
+                "virtio-net-pci,id=nic{index},netdev=net{index},mac={},vectors={vectors},\
+                 function={index}",
+                card.mac()
+            ),
+        ]
+    };
+    (1..).zip([0, 0, 1, 2]).flat_map(card).collect()
 }
 
 /// QEMU's arguments for a second card, if `EPITAPH_TAP` names a tap device of
