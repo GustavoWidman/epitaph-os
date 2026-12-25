@@ -4,7 +4,9 @@
 //!
 //! It is what `FIFREEZE` does, for all of them. A loop disk writes to a file
 //! of another filesystem, which has to take those changes until the ones on
-//! the loop disk are at rest. So the upper ones come first.
+//! the loop disk are at rest. So the upper ones come first. Those that do not
+//! lie on each other come to rest at the same time, as each takes a few flushes
+//! of its disk.
 
 use alloc::{
     format,
@@ -20,7 +22,7 @@ use handover::parts::{DiskFilesystem, UnnamedFile};
 use super::{mounted, report, resume, Shared, DIRTY, ROOT_INO};
 use crate::{
     block::loop_device,
-    kexec::memory::{bytes_of, list_of, push},
+    kexec::memory::{bytes_of, list_of},
     log,
     mm::PAGE_SIZE,
     sched::{self, WaitQueue},
@@ -44,7 +46,7 @@ const LIMIT: Duration = match cfg!(feature = "ktest") {
 /// Writes out all that programs changed, while they go on, so that little is
 /// left for [`begin`], for which they stand still.
 pub fn write_ahead() -> Result<(), Errno> {
-    let all = upper_first()?;
+    let all = upper_first()?.concat();
     may_wait_for_disks(&all)?;
     let start = time::now();
     for _ in 0..PASSES {
@@ -90,20 +92,26 @@ impl Drop for Rest {
 /// program runs. If it fails, or a disk does not answer in time, all go on,
 /// and the log says which one did not come to rest and why.
 pub fn begin() -> Result<Rest, Errno> {
-    let all = upper_first()?;
-    may_wait_for_disks(&all)?;
+    let waves = upper_first()?;
+    may_wait_for_disks(&waves.concat())?;
     let start = time::now();
+    let count = waves.iter().map(Vec::len).sum();
     let trial = Arc::new(Trial {
         state: SpinLock::new(State {
-            rest: Some(Rest::default()),
-            at: None,
+            rest: Some(Rest {
+                frozen: list_of(count)?,
+                parts: list_of(count)?,
+            }),
+            left: Vec::new(),
+            at: list_of(count)?,
+            error: None,
             result: None,
         }),
         over: WaitQueue::new(),
     });
     let of_thread = trial.clone();
     let thread = sched::spawn("files-at-rest", move || {
-        let result = of_thread.bring_to_rest(&all);
+        let result = of_thread.bring_to_rest(waves);
         of_thread.state.lock().result = Some(result);
         of_thread.over.wake_all();
     });
@@ -113,22 +121,26 @@ pub fn begin() -> Result<Rest, Errno> {
     let result = trial.over.wait_until_deadline(deadline, is_over);
     let (rest, at) = {
         let mut state = trial.state.lock();
-        (state.rest.take().unwrap_or_default(), state.at.take())
+        (state.rest.take().unwrap_or_default(), state.at.clone())
     };
-    match (result, at) {
-        (Some(result), _) => result?,
-        (None, Some(shared)) => {
-            let why = format!("does not come to rest in {} s", LIMIT.as_secs());
-            return Err(refused(&shared, &why, Errno::EIO));
+    let Some(result) = result else {
+        let why = format!("does not come to rest in {} s", LIMIT.as_secs());
+        for shared in &at {
+            refused(shared, &why, Errno::EIO);
         }
-        (None, None) => return Err(Errno::EIO),
-    }
+        return Err(Errno::EIO);
+    };
+    result?;
     let ms = time::now().saturating_duration_since(start).as_millis();
     log!(Info, "Epitaph has its files at rest after {ms} ms");
     Ok(rest)
 }
 
-/// One attempt of [`begin`], by a thread that may wait for a disk for as long
+/// How many threads bring filesystems to rest at the same time. Most of the
+/// time they wait for the flushes of their disks.
+const THREADS: usize = 16;
+
+/// One attempt of [`begin`], by threads that may wait for a disk for as long
 /// as that takes, while who asked for it does not.
 struct Trial {
     state: SpinLock<State>,
@@ -136,42 +148,88 @@ struct Trial {
 }
 
 struct State {
-    /// Those at rest. `None` once nobody waits for the thread.
+    /// Those at rest. `None` once nobody waits for the threads.
     rest: Option<Rest>,
-    /// The one on its way there.
-    at: Option<Arc<Shared>>,
+    /// Those that no thread has begun with, of the ones that may come to rest
+    /// at the same time.
+    left: Vec<Arc<Shared>>,
+    /// The ones on their way there.
+    at: Vec<Arc<Shared>>,
+    /// The first failure, after which no thread begins with another one.
+    error: Option<Errno>,
     result: Option<Result<(), Errno>>,
 }
 
 impl Trial {
-    fn bring_to_rest(&self, all: &[Arc<Shared>]) -> Result<(), Errno> {
-        for shared in all {
-            self.state.lock().at = Some(shared.clone());
-            shared.may_rest()?;
-            let settled = loop_device::settle_above(&shared.device.disk, time::now() + LIMIT);
-            settled.map_err(|name| {
-                let why = format!("{name}, which is on it, does not come to rest");
-                refused(shared, &why, Errno::EBUSY)
-            })?;
-            let is_frozen = match shared.freeze() {
-                Ok(()) => self.is_at_rest(shared).map(|()| false)?,
-                // A program did it.
-                Err(Errno::EBUSY) => true,
-                Err(err) => return Err(refused_with(shared, err)),
-            };
-            // What was lost on the way there counts as well.
-            shared.may_rest()?;
-            let checked = shared.fs.read().check_rest().map_err(report);
-            let known =
-                checked.map_err(|err| refused(shared, "is not at rest on its disk", err))?;
-            let mut part = shared.part(known, is_frozen)?;
-            // As the next kernel will. It could not go back.
-            let read = resume::open(&shared.device, &part);
-            read.map_err(|why| refused(shared, &why, Errno::EIO))?;
-            if let Some(rest) = &mut self.state.lock().rest {
-                part.number = rest.parts.len() as u32 + 1;
-                push(&mut rest.parts, part)?;
+    /// Brings one of `waves` to rest after the other.
+    fn bring_to_rest(self: &Arc<Self>, waves: Vec<Vec<Arc<Shared>>>) -> Result<(), Errno> {
+        for wave in waves {
+            let helpers = wave.len().min(THREADS) - 1;
+            self.state.lock().left = wave;
+            for _ in 0..helpers {
+                let trial = self.clone();
+                // This thread does the work of those that memory lacks for.
+                if sched::spawn("files-at-rest", move || trial.work()).is_err() {
+                    break;
+                }
             }
+            self.work();
+            let is_over = || self.state.lock().at.is_empty().then_some(());
+            self.over.wait_until(is_over);
+            self.state.lock().error.map_or(Ok(()), Err)?;
+        }
+        Ok(())
+    }
+
+    /// Brings to rest what is left, until something fails.
+    fn work(&self) {
+        while let Some(shared) = self.next() {
+            let done = self.bring_one_to_rest(&shared);
+            {
+                let mut state = self.state.lock();
+                state.at.retain(|at| !Arc::ptr_eq(at, &shared));
+                if let Err(err) = done {
+                    state.error.get_or_insert(err);
+                }
+            }
+            self.over.wake_all();
+        }
+    }
+
+    fn next(&self) -> Option<Arc<Shared>> {
+        let mut state = self.state.lock();
+        if state.error.is_some() || state.rest.is_none() {
+            return None;
+        }
+        let shared = state.left.pop()?;
+        state.at.push(shared.clone());
+        Some(shared)
+    }
+
+    fn bring_one_to_rest(&self, shared: &Arc<Shared>) -> Result<(), Errno> {
+        shared.may_rest()?;
+        let settled = loop_device::settle_above(&shared.device.disk, time::now() + LIMIT);
+        settled.map_err(|name| {
+            let why = format!("{name}, which is on it, does not come to rest");
+            refused(shared, &why, Errno::EBUSY)
+        })?;
+        let is_frozen = match shared.freeze() {
+            Ok(()) => self.is_at_rest(shared).map(|()| false)?,
+            // A program did it.
+            Err(Errno::EBUSY) => true,
+            Err(err) => return Err(refused_with(shared, err)),
+        };
+        // What was lost on the way there counts as well.
+        shared.may_rest()?;
+        let checked = shared.fs.read().check_rest().map_err(report);
+        let known = checked.map_err(|err| refused(shared, "is not at rest on its disk", err))?;
+        let mut part = shared.part(known, is_frozen)?;
+        // As the next kernel will. It could not go back.
+        let read = resume::open(&shared.device, &part);
+        read.map_err(|why| refused(shared, &why, Errno::EIO))?;
+        if let Some(rest) = &mut self.state.lock().rest {
+            part.number = rest.parts.len() as u32 + 1;
+            rest.parts.push(part);
         }
         Ok(())
     }
@@ -220,24 +278,29 @@ fn in_use() -> Vec<Arc<Shared>> {
     all
 }
 
-/// Every filesystem, before each that it lies on through a loop disk or a
-/// mapped one.
-fn upper_first() -> Result<Vec<Arc<Shared>>, Errno> {
+/// Every filesystem, each after all that lie on it through a loop disk or a
+/// mapped one. Those that come together do not lie on each other.
+fn upper_first() -> Result<Vec<Vec<Arc<Shared>>>, Errno> {
     let mut left = in_use();
-    let mut sorted = Vec::with_capacity(left.len());
+    let mut waves = Vec::new();
     while !left.is_empty() {
-        let mut next = None;
-        for (index, shared) in left.iter().enumerate() {
-            if !has_one_above(shared, &left)? {
-                next = Some(index);
-                break;
+        let (mut wave, mut below) = (Vec::new(), Vec::new());
+        for shared in &left {
+            match has_one_above(shared, &left)? {
+                true => below.push(shared.clone()),
+                false => wave.push(shared.clone()),
             }
         }
-        // No disk is on itself, so there always is one.
-        let index = next.ok_or(Errno::EIO)?;
-        sorted.push(left.swap_remove(index));
+        if wave.is_empty() {
+            // No disk is on itself, so there always is one.
+            return Err(Errno::EIO);
+        }
+        // Threads take them from the end.
+        wave.reverse();
+        waves.push(wave);
+        left = below;
     }
-    Ok(sorted)
+    Ok(waves)
 }
 
 fn has_one_above(shared: &Shared, among: &[Arc<Shared>]) -> Result<bool, Errno> {

@@ -442,19 +442,30 @@ pub(super) fn with_a_disk_that_fails() -> TestResult {
     Ok(())
 }
 
-/// A disk that does not answer ends the rest in time. The other filesystems go
-/// on at once, and its own does when it answers.
+/// Disks that do not answer end the rest in time, and none of them keeps
+/// another filesystem from its own way there. The others go on at once, and
+/// theirs do when they answer.
 pub(super) fn with_a_disk_that_is_silent() -> TestResult {
     let (before, _) = mounted(writable_image())?;
-    let (silent, disk) = failing()?;
+    let silent = [failing()?, failing()?];
     let (after, _) = mounted(writable_image())?;
-    write(&silent.root(), b"new", b"x")?;
-    *disk.silent.lock() = Some(Vec::new());
+    for (fs, disk) in &silent {
+        write(&fs.root(), b"new", b"x")?;
+        *disk.silent.lock() = Some(Vec::new());
+    }
     let start = time::now();
     let result = rest::begin();
     let took = time::now().saturating_duration_since(start);
     let frozen = [&before, &after].map(|fs| fs.thaw());
-    disk.answer();
+    let was_asked = |(_, disk): &(_, Arc<Failing>)| {
+        let silent = disk.silent.lock();
+        silent.as_ref().is_some_and(|kept| !kept.is_empty())
+    };
+    let were_asked = silent.iter().all(was_asked);
+    for (_, disk) in &silent {
+        disk.answer();
+    }
+    check(were_asked, "a silent disk kept another one waiting")?;
     check(result.err() == Some(Errno::EIO), "a silent disk is at rest")?;
     check(took < Duration::from_secs(5), "a rest without an end")?;
     check(
@@ -462,11 +473,15 @@ pub(super) fn with_a_disk_that_is_silent() -> TestResult {
         "a filesystem stayed frozen with a silent disk",
     )?;
     // It waits for the thaw.
-    write(&silent.root(), b"later", b"y")?;
+    for (fs, _) in &silent {
+        write(&fs.root(), b"later", b"y")?;
+    }
     drop(begin()?);
-    for fs in [before, silent, after] {
+    for (fs, _) in silent {
         fs.unmounted();
     }
+    before.unmounted();
+    after.unmounted();
     Ok(())
 }
 
