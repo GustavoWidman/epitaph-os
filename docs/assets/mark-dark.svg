@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="112" height="112" viewBox="0 0 120 120" role="img" fill="none" stroke="#f0f6fc" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+<title>a tombstone with a prompt and a blinking cursor</title>
+<path d="M26 106V50a34 34 0 0 1 68 0v56M10 106h100M43 56l11 10-11 10"/>
+<rect x="60" y="71" width="17" height="5.5" rx="1" fill="#338ced" stroke="none">
+<animate attributeName="opacity" values="1;0" keyTimes="0;0.5" calcMode="discrete" dur="1.2s" repeatCount="indefinite"/>
+</rect>
+</svg>
