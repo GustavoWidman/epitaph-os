@@ -36,6 +36,7 @@ use crate::{
     process::{self, leave::Everybody, rest::Freeze},
     sched,
     sync::IrqSpinLock,
+    time::{self, Instant},
     uaccess,
 };
 use load::Next;
@@ -187,15 +188,7 @@ pub fn start() -> Errno {
             freeze.give_up(&"a program ended meanwhile");
             Err(Errno::EBUSY)
         }
-        Some(freeze) => {
-            let micros = freeze.lasts().as_micros();
-            log!(
-                Info,
-                "Epitaph has the record of its programs after {micros} us"
-            );
-            Ok(programs)
-        }
-        None => Ok(programs),
+        _ => Ok(programs),
     });
     let _programs = match left {
         #[cfg(feature = "handover")]
@@ -205,11 +198,14 @@ pub fn start() -> Errno {
         }
         Ok(programs) => programs,
         Err(why) => {
+            let held_from = still.held_from;
             drop(still);
+            say_how_long(held_from);
             *NEXT.lock() = Some(next);
             return why;
         }
     };
+    say_how_long(still.held_from);
     move_to_boot_cpu();
     kprintln!("Epitaph starts the next kernel");
     if let Err(why) = device::shut_down(Shutdown::NextKernel) {
@@ -230,12 +226,21 @@ pub fn start() -> Errno {
     unsafe { next.enter() }
 }
 
+/// Logs how long programs stood still, whether the next kernel starts or not.
+fn say_how_long(held_from: Option<Instant>) {
+    if let Some(from) = held_from {
+        let us = time::now().saturating_duration_since(from).as_micros();
+        log!(Info, "Epitaph held its programs for {us} us");
+    }
+}
+
 /// What stands still from before the record is made until the next kernel has
 /// the machine. Files go on before the programs that use them.
 #[derive(Default)]
 struct Still {
     files: Option<Rest>,
     programs: Option<Freeze>,
+    held_from: Option<Instant>,
 }
 
 /// What the next kernel gets to go on with. From then on no program runs and no
@@ -245,6 +250,7 @@ fn find_programs(still: &mut Still) -> Result<Holding, Errno> {
     // Tests of the way alone, with whatever runs.
     #[cfg(feature = "handover")]
     if let Some("nothing" | "damaged") = cmdline::value("epitaph.handover") {
+        still.held_from = Some(time::now());
         let rest = still.files.insert(rest::begin()?);
         let nothing = process::leave::nothing(&UtsNs::current())?;
         return Ok(nothing.with_files(rest.take_parts()));
@@ -252,6 +258,7 @@ fn find_programs(still: &mut Still) -> Result<Holding, Errno> {
     // While everything runs, so that what cannot go on costs no pause.
     look_around()?;
     let current = process::current();
+    still.held_from = Some(time::now());
     let freeze = Freeze::begin(current.task())?;
     let freeze = still.programs.insert(freeze);
     // Something may have come since.
