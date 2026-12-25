@@ -61,5 +61,9 @@ name = "files_stay"
 path = "src/files_stay.rs"
 
 [[bin]]
+name = "mounts_stay"
+path = "src/mounts_stay.rs"
+
+[[bin]]
 name = "direct_reads"
 path = "src/direct_reads.rs"

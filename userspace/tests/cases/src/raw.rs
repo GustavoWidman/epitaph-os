@@ -91,6 +91,7 @@ numbers! {
     get_mempolicy 239 236
     get_robust_list 274 100
     getdents 78 -1
+    getcwd 79 17
     getdents64 217 61
     getgroups 115 158
     getitimer 36 102

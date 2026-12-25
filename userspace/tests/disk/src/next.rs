@@ -1,7 +1,7 @@
 //! What the programs share that go on under one kernel after another. The
-//! machine's first kernel starts such a program from the disk, and it has a
-//! second one start in the usual way, with itself in the initramfs. From there
-//! on it loads the next kernel to keep programs. The kernels are two builds in
+//! machine's first kernel starts such a program from the disk. Most have a
+//! second one start in the usual way, with themselves in the initramfs. From
+//! there on each loads the next kernel to keep programs. The kernels are two builds in
 //! turn, which differ in what they keep for themselves.
 
 use std::fs::{self, File, OpenOptions};
@@ -37,13 +37,9 @@ pub fn start_again() -> ! {
     let own = std::env::args().next().expect("a program has a name");
     let archive = archive(INSTALLED, &own);
     must(fs::write(INITRAMFS, archive), "writing an initramfs");
-    // What is for this kernel alone. The last one has another test's kernels
-    // leave no program.
-    const NOT_OURS: [&str; 3] = ["root=", "init=", "epitaph.handover="];
-    let line = command_line();
-    let is_ours = |option: &&str| !NOT_OURS.iter().any(|name| option.starts_with(name));
-    let options: Vec<&str> = line.split_whitespace().filter(is_ours).collect();
-    load(INSTALLED[0], &options.join(" "), 0);
+    // The next kernel starts the program of its initramfs.
+    let line = line_without(&["root=", "init=", ANOTHERS]);
+    load(INSTALLED[0], &line, 0);
     let failed = reboot();
     fail(format!("the second kernel does not start: {failed:?}"));
 }
@@ -51,6 +47,17 @@ pub fn start_again() -> ! {
 /// `reboot` into the kernel that is loaded.
 pub fn reboot() -> Result<u64, i32> {
     call(Sys::reboot, [0xfee1_dead, 672_274_793, CMD_KEXEC])
+}
+
+/// Has the kernels of another test leave no program.
+const ANOTHERS: &str = "epitaph.handover=";
+
+/// The command line but for the options that begin with one of `names`.
+fn line_without(names: &[&str]) -> String {
+    let line = command_line();
+    let stays = |option: &&str| !names.iter().any(|name| option.starts_with(name));
+    let options: Vec<&str> = line.split_whitespace().filter(stays).collect();
+    options.join(" ")
 }
 
 pub fn command_line() -> String {
@@ -65,6 +72,7 @@ fn load(kernel: &str, line: &str, flags: u64) {
 
 /// What each kernel loads for the next one.
 pub struct Next {
+    builds: [&'static str; 2],
     archive: Vec<u8>,
     line: String,
 }
@@ -73,8 +81,19 @@ impl Next {
     /// Under the first kernel that has the initramfs.
     pub fn found() -> Self {
         Self {
+            builds: BUILDS,
             archive: archive(BUILDS, INIT),
             line: command_line(),
+        }
+    }
+
+    /// Under the machine's first kernel, on its disk. The initramfs has no
+    /// program: whoever unpacks it finds nothing to start.
+    pub fn on_disk() -> Self {
+        Self {
+            builds: INSTALLED,
+            archive: archive_of(&[]),
+            line: line_without(&[ANOTHERS]),
         }
     }
 
@@ -88,7 +107,7 @@ impl Next {
         // The root is another kernel's, and has what that one was loaded with.
         must(fs::write(INITRAMFS, &self.archive), "writing an initramfs");
         let line = format!("{} {options}", self.line.trim());
-        load(BUILDS[number as usize % 2], line.trim(), KEEP_PROGRAMS);
+        load(self.builds[number as usize % 2], line.trim(), KEEP_PROGRAMS);
     }
 }
 
@@ -140,8 +159,7 @@ pub fn archive_of(files: &[(&str, &[u8])]) -> Vec<u8> {
     archive
 }
 
-/// Runs `look` while `/proc` is mounted. The next kernel mounts nothing that
-/// this one has mounted, so it takes no program that sees more.
+/// Runs `look` while `/proc` is mounted.
 pub fn with_proc<T>(look: impl FnOnce() -> T) -> T {
     let (kind, place) = (text("proc"), text("/proc"));
     let args = [at(&kind), at(&place), at(&kind), 0, 0];
@@ -279,14 +297,6 @@ fn what_stays(path: &str, text: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(text);
     let lines = text.lines().map(str::to_string);
     match path.rsplit('/').next().unwrap_or_default() {
-        // The kept pages of a file have no device and no inode.
-        "maps" => lines
-            .map(|line| {
-                let fields: Vec<&str> = line.split_whitespace().collect();
-                let name = fields.get(5..).unwrap_or_default().join(" ");
-                format!("{} {} {} {name}", fields[0], fields[1], fields[2])
-            })
-            .collect(),
         "smaps" => lines.filter(|line| line.starts_with("VmFlags:")).collect(),
         "status" => {
             let changes = [

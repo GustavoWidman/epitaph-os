@@ -14,9 +14,10 @@ use super::build::{
 };
 use super::catalog::{
     Boot, BootKind, Image, Kernel, CONSOLE_TEST, DAMAGE_TEST, DISKS_TEST, FAMILY_TEST,
-    FULL_STORE_TEST, KEXEC_APART, KEXEC_DISKS, MEMORY_FILES_TEST, NO_SCREEN, PIPELINE_TEST,
-    PROGRAM_TEST, RESTART_TEST, SCREEN_PANIC, SHUTDOWN_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
-    SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, XFSTESTS_DISKS,
+    FULL_STORE_TEST, KEXEC_APART, KEXEC_DISKS, MEMORY_FILES_TEST, MOUNTS_TEST, NO_SCREEN,
+    PIPELINE_TEST, PROGRAM_TEST, RESTART_TEST, SCREEN_PANIC, SHUTDOWN_TEST, SWAP_DISK_MIB,
+    SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND,
+    XFSTESTS_DISKS,
 };
 use super::expect::{Script, Step};
 use super::hang;
@@ -225,13 +226,14 @@ fn run_kexec_apart(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         false => run_once(&ordinary, work_dir, log),
     };
     type Run = fn(&Boot, &Path, &Path) -> Result<(), String>;
-    let runs: [(&str, Run); 6] = [
+    let runs: [(&str, Run); 7] = [
         (DAMAGE_TEST, run_damaged),
         (PROGRAM_TEST, run_program),
         (FAMILY_TEST, run_family),
         (DISKS_TEST, run_disks_again),
         (PIPELINE_TEST, run_pipeline),
         (MEMORY_FILES_TEST, run_memory_files),
+        (MOUNTS_TEST, run_mounts),
     ];
     for (name, run) in runs {
         if report.interrupted || !boot.expected.iter().any(|it| it == name) {
@@ -347,6 +349,14 @@ fn run_memory_files(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), Stri
     const DONE: &str = "kexec: the files went on under 6 kernels";
     let options = "init=/libexec/files_stay panic=1";
     run_until(boot, options, DONE, work_dir, log).map(drop)
+}
+
+/// Has mounts and programs that are in odd places of them go on.
+fn run_mounts(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const DONE: &str = "kexec: the mounts went on under 6 kernels";
+    let options = "init=/libexec/mounts_stay panic=1";
+    run_until(boot, options, DONE, work_dir, log)?;
+    boot.kind.root_fs().fsck(&work_dir.join(DISK))
 }
 
 /// Boots `boot` with the `options` until it prints `last`, and returns what
