@@ -24,7 +24,11 @@ use core::{
 use abi::{timex::Timex, timex::ADJ_NANO, timex::ADJ_SETOFFSET, Errno};
 use clock::{Steering, FRACTION};
 
-use super::{instant_of, now, params, realtime, Instant, Params, CURRENT, NOMINAL};
+use handover::parts;
+
+use super::{
+    instant_of, now, params, raw_params, realtime, steering, Instant, Params, CURRENT, NOMINAL,
+};
 use crate::{
     arch::{CurrentArch, Platform},
     sched::{
@@ -51,6 +55,8 @@ struct State {
     /// What it gained when the CPUs last set their timers.
     armed_gain: i64,
     next: Option<TimerKey>,
+    /// The next kernel goes on from the rate as it is.
+    is_held: bool,
 }
 
 static STATE: IrqSpinLock<State> = IrqSpinLock::new(State {
@@ -58,6 +64,7 @@ static STATE: IrqSpinLock<State> = IrqSpinLock::new(State {
     gain: 0,
     armed_gain: 0,
     next: None,
+    is_held: false,
 });
 
 /// How often the clock was set.
@@ -192,7 +199,8 @@ impl Expiry for Second {
                 return;
             }
             state.next = None;
-            state.advance()
+            // Whoever holds it sees to the rest.
+            !state.is_held && state.advance()
         };
         if leapt {
             announce();
@@ -215,6 +223,64 @@ fn change<R>(change: impl FnOnce(&mut State) -> Result<(R, bool), Errno>) -> Res
         announce();
     }
     result
+}
+
+/// Keeps the clocks at the rate that they have. What the steering has left to
+/// do waits, and as that knows how long the clock ran, nothing is lost.
+pub struct Held(());
+
+pub fn hold() -> Held {
+    STATE.lock().is_held = true;
+    Held(())
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        STATE.lock().is_held = false;
+        go_on();
+    }
+}
+
+/// Has the steering do what is due by now, and the rest in time.
+pub fn go_on() {
+    let _ = change(|_| Ok(((), false)));
+}
+
+/// The clocks and what steers them, as the next kernel goes on with them. It
+/// stays right for as long as they are held.
+pub fn recorded() -> parts::Clock {
+    let state = STATE.lock();
+    let Params {
+        base_ticks,
+        base_nanos,
+        nanos_per_tick,
+        wall_offset,
+    } = params();
+    let (boot_ticks, boot_nanos_per_tick) = raw_params();
+    parts::Clock {
+        base_ticks,
+        base_nanos,
+        nanos_per_tick,
+        wall_offset,
+        boot_ticks,
+        boot_nanos_per_tick,
+        steering: steering::recorded(&state.steering),
+    }
+}
+
+/// Goes on with the steering of the last kernel, which has the clock run as it
+/// does. Nothing happens until [`go_on`], as there are no timers yet. Reports
+/// whether the steering can be one.
+pub(super) fn steer_as(left: &parts::Steering) -> bool {
+    let steering = steering::arrived(left);
+    if !steering.is_sound() {
+        return false;
+    }
+    let mut state = STATE.lock();
+    state.gain = steering.gain();
+    state.armed_gain = state.gain;
+    state.steering = steering;
+    true
 }
 
 /// Whether the clock may be set to `wall`, as far as that does not depend

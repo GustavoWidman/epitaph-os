@@ -15,7 +15,7 @@ use core::{
 use abi::Errno;
 use cred::Cred;
 use handover::{
-    parts::{self, Clock, Machine, Setting, Space},
+    parts::{self, Machine, Setting, Space},
     sort_by_key, Bytes, Record,
 };
 use vfs::{FdTable, FsContext, Path};
@@ -39,7 +39,7 @@ use crate::{
     random,
     sched::{self, Task},
     terminal::Terminal,
-    time,
+    time::{self, wall},
 };
 
 /// How long a thread may take to fall asleep once it is said to rest.
@@ -346,7 +346,7 @@ pub fn nothing(uts: &UtsNs) -> Result<Holding, Errno> {
 pub fn machine_only(uts: &UtsNs) -> Record {
     Record {
         machine: machine(uts),
-        clock: clock(),
+        clock: wall::recorded(),
         settings: Default::default(),
         objects: Default::default(),
         spaces: Default::default(),
@@ -372,23 +372,5 @@ fn machine(uts: &UtsNs) -> Machine {
         host_name: Bytes(uts.host.get()),
         domain_name: Bytes(uts.domain.get()),
         random_generation: random::generation(),
-    }
-}
-
-fn clock() -> Clock {
-    let time::Params {
-        base_ticks,
-        base_nanos,
-        nanos_per_tick,
-        wall_offset,
-    } = time::params();
-    let (boot_ticks, boot_nanos_per_tick) = time::raw_params();
-    Clock {
-        base_ticks,
-        base_nanos,
-        nanos_per_tick,
-        wall_offset,
-        boot_ticks,
-        boot_nanos_per_tick,
     }
 }

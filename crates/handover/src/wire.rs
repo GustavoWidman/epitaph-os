@@ -92,7 +92,7 @@ macro_rules! numbers {
     )*};
 }
 
-numbers!(u8, u16, u32, u64, i32);
+numbers!(u8, u16, u32, u64, i32, i64, i128);
 
 impl Field for bool {
     const LEAST: usize = 1;

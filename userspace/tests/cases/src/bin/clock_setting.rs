@@ -13,6 +13,11 @@ use cases::raw::{
 };
 use cases::signals::{self, SI_TIMER};
 use cases::supervise::{close, poll, PATIENCE, POLLIN};
+use cases::timex::{
+    adjust, adjusted, Timex, ADJTIME, ADJTIME_READ, ADJ_FREQUENCY, ADJ_MAXERROR, ADJ_MICRO,
+    ADJ_NANO, ADJ_OFFSET, ADJ_SETOFFSET, ADJ_STATUS, ADJ_TAI, ADJ_TICK, STA_NANO, STA_PLL,
+    STA_UNSYNC, TIME_ERROR, TIME_OK,
+};
 use cases::{fail, skip, sys};
 
 const REALTIME: u64 = 0;
@@ -79,60 +84,6 @@ fn near(time: i64, want: i64, what: &str) {
     if !(want..want + MINUTE).contains(&time) {
         fail(format!("{what} is {time}, want {want}"));
     }
-}
-
-const ADJ_OFFSET: u32 = 0x1;
-const ADJ_FREQUENCY: u32 = 0x2;
-const ADJ_MAXERROR: u32 = 0x4;
-const ADJ_STATUS: u32 = 0x10;
-const ADJ_TAI: u32 = 0x80;
-const ADJ_SETOFFSET: u32 = 0x100;
-const ADJ_MICRO: u32 = 0x1000;
-const ADJ_NANO: u32 = 0x2000;
-const ADJ_TICK: u32 = 0x4000;
-const ADJTIME: u32 = 0x8001;
-const ADJTIME_READ: u32 = 0xa001;
-const STA_PLL: i32 = 0x1;
-const STA_UNSYNC: i32 = 0x40;
-const STA_NANO: i32 = 0x2000;
-const TIME_OK: u64 = 0;
-const TIME_ERROR: u64 = 5;
-
-/// `struct timex`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-struct Timex {
-    modes: u32,
-    offset: i64,
-    freq: i64,
-    maxerror: i64,
-    esterror: i64,
-    status: i32,
-    constant: i64,
-    precision: i64,
-    tolerance: i64,
-    time: [i64; 2],
-    tick: i64,
-    pps: [i64; 8],
-    tai: i32,
-    pad: [i32; 11],
-}
-
-const _: () = assert!(size_of::<Timex>() == 208);
-
-/// Makes a request and returns the state after it, and what the call said.
-fn adjust(modes: u32, change: impl FnOnce(&mut Timex)) -> Result<(Timex, u64), i32> {
-    let mut timex = Timex {
-        modes,
-        ..Timex::default()
-    };
-    change(&mut timex);
-    let stands = call(Sys::adjtimex, [&raw mut timex as u64])?;
-    Ok((timex, stands))
-}
-
-fn adjusted(modes: u32, change: impl FnOnce(&mut Timex)) -> (Timex, u64) {
-    must(adjust(modes, change), "adjtimex")
 }
 
 fn who_may() {
