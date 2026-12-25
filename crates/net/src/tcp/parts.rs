@@ -20,7 +20,7 @@ pub use super::{
     paws::PeerClock,
     records::Record,
     recv::ReceiveParts,
-    waiting::Waiting,
+    waiting::{Waiting, WaitingParts},
 };
 use crate::time::Instant;
 
