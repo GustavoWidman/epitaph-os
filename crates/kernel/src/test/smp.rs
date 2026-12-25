@@ -22,7 +22,7 @@ use crate::{
     mm::{
         self, frame,
         paging::{self, PageFlags},
-        stack::INTERRUPT_STACK_PAGES,
+        stack::{INTERRUPT_STACK_PAGES, TASK_STACK_PAGES},
         tlb,
         user::{AddressSpace, Backing, Placement, Protection, Sharing, VmaName},
         PhysAddr, VirtAddr, PAGE_SIZE,
@@ -76,6 +76,7 @@ pub(super) const TESTS: &[Test] = &[
     ("monitor_without_memory", monitor_without_memory),
     ("sleep_without_memory", sleep_without_memory),
     ("pressure_without_memory", pressure_without_memory),
+    ("end_without_memory", end_without_memory),
     ("tlb_shootdown", tlb_shootdown),
     ("shootdown_in_interrupt", shootdown_in_interrupt),
     ("barrier_waits", barrier_waits),
@@ -664,6 +665,41 @@ fn triggers_without_memory() -> TestResult {
     let (file, error) = refused.ok_or("room for every trigger")?;
     check(error == Errno::ENOMEM, "another error than ENOMEM")?;
     check(set(file).is_ok(), "no trigger after a refusal")
+}
+
+/// Threads that end give their stacks back, which takes no memory.
+fn end_without_memory() -> TestResult {
+    // A few stacks are kept for the next threads.
+    const THREADS: usize = 40;
+    const WANTED: usize = THREADS / 2 * TASK_STACK_PAGES;
+    // All on this CPU, which then has the pages.
+    let here = only(percpu::this().id);
+    let may_end = Arc::new(AtomicBool::new(false));
+    for _ in 0..THREADS {
+        let may_end = may_end.clone();
+        let ends = sched::spawn_on("ktest", here, move || {
+            while !may_end.load(Ordering::Acquire) {
+                sched::yield_now();
+            }
+        });
+        ends.map_err(|_| "cannot spawn a thread")?;
+    }
+    let join = Join::new();
+    join.spawn_on(here, move || {
+        let mut came_back = 0;
+        without_memory(|taken| {
+            let before = taken.frames.len();
+            may_end.store(true, Ordering::Release);
+            let end = time::now() + PATIENCE;
+            while came_back < WANTED && time::now() < end {
+                sched::yield_now();
+                taken.take();
+                came_back = taken.frames.len() - before;
+            }
+        })?;
+        check(came_back >= WANTED, "the stacks do not come back")
+    })?;
+    join.wait(1)
 }
 
 /// CPUs that share a lock never see what one that has it alone is in the
