@@ -23,6 +23,8 @@ mod watch;
 use self::next_id::NextId;
 use self::pid::Scope;
 use self::system::NetText;
+#[cfg(feature = "ktest")]
+pub(crate) use self::thread::state;
 use self::view::View;
 pub use self::{
     system::{RELEASE, VERSION},

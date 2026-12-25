@@ -411,6 +411,7 @@ fn new_task(
 
 extern "C" fn kernel_thread_entry(body: usize) -> ! {
     finish_switch();
+    with_current(Task::begin);
     CurrentArch::cpu().enable_interrupts();
     let body = unsafe { Box::from_raw(body as *mut Body) };
     let next = body();
