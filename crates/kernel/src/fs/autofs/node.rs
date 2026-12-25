@@ -4,7 +4,7 @@
 use alloc::{sync::Arc, vec::Vec};
 
 use ::autofs::{names, state::Place};
-use abi::Errno;
+use abi::{Errno, Timespec};
 use vfs::{
     Access, Dev, DirEntry, FileType, Inode, Metadata, NewNode, NodeKind, Path, RenameMode, Result,
     SetAttr,
@@ -29,16 +29,24 @@ impl Own {
             place: IrqSpinLock::new(Place::new(now())),
         }
     }
+
+    /// That of a file of the last kernel.
+    pub fn arrived(perm: u32, uid: u32, gid: u32, times: [Timespec; 3], place: Place) -> Own {
+        Own {
+            attributes: Attributes::arrived(perm, uid, gid, times),
+            place: IrqSpinLock::new(place),
+        }
+    }
 }
 
 pub(super) struct Node {
     pub autofs: Arc<Shared>,
-    number: u64,
+    pub number: u64,
     file_type: FileType,
     /// `None` for the root, whose is in `autofs`.
     own: Option<Own>,
     /// Where a symlink leads.
-    target: Vec<u8>,
+    pub target: Vec<u8>,
     /// Of the directory it is in.
     parent: u64,
     /// What it is called, from the root on, which never changes. Empty for a
@@ -130,6 +138,22 @@ impl Node {
         }
     }
 
+    /// A file for `name` in it: a symlink to `target`, or a directory.
+    pub fn with_file(&self, number: u64, name: &[u8], target: Option<&[u8]>, own: Own) -> Node {
+        Node {
+            autofs: self.autofs.clone(),
+            number,
+            file_type: match target {
+                Some(_) => FileType::Symlink,
+                None => FileType::Directory,
+            },
+            own: Some(own),
+            target: target.unwrap_or_default().to_vec(),
+            parent: self.number,
+            name: self.autofs.shown.is_indirect().then(|| self.path_to(name)),
+        }
+    }
+
     fn remove(&self, name: &[u8], is_directory: bool) -> Result<()> {
         let removed = self
             .autofs
@@ -192,22 +216,16 @@ impl Inode for Node {
 
     fn create(&self, name: &[u8], node: NewNode<'_>) -> Result<Arc<dyn Inode>> {
         let (perm, target) = match node.kind {
-            NodeKind::Directory => (node.perm, Vec::new()),
-            NodeKind::Symlink { target } => (0o555, target.to_vec()),
+            NodeKind::Directory => (node.perm, None),
+            NodeKind::Symlink { target } => (0o555, Some(target)),
             NodeKind::Regular => return Err(Errno::EACCES),
             _ => return Err(Errno::EPERM),
         };
         let root = &self.autofs.root.attributes;
         let root = root.metadata(ROOT, FileType::Directory, Dev::new(0, 0));
-        let new = Arc::new(Node {
-            autofs: self.autofs.clone(),
-            number: self.autofs.next_number(),
-            file_type: node.kind.file_type(),
-            own: Some(Own::new(perm, root.uid, root.gid)),
-            target,
-            parent: self.number,
-            name: self.autofs.shown.is_indirect().then(|| self.path_to(name)),
-        });
+        let own = Own::new(perm, root.uid, root.gid);
+        let number = self.autofs.next_number();
+        let new = Arc::new(self.with_file(number, name, target, own));
         let entry = Entry(new.clone());
         self.autofs.names.lock().add(self.number, name, entry)?;
         self.own().attributes.modified();

@@ -7,13 +7,14 @@ use std::ffi::{c_int, c_ulong};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::UdpSocket;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::{fs::PermissionsExt, net::UnixListener, process::CommandExt};
 use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
 
 use cases::{
+    autofs::mount_autofs,
     cputime::clock_of,
     fail,
     groups::Group,
@@ -27,7 +28,7 @@ use cases::{
     netlink::{self, RTM_NEWNEIGH},
     networks::Machine,
     nftables::{Batch, NETLINK_NETFILTER},
-    raw::{call, Sys},
+    raw::{at, call, text, Sys, CWD},
     supervise::put_down,
     sys, timers,
     turns::is_epitaph,
@@ -238,6 +239,48 @@ fn look_at_mounts() {
         sys::wait(pid);
         sees(place, "devpts", None);
     });
+}
+
+/// An autofs goes on if the first process could be its daemon.
+fn look_at_autofs() {
+    const PLACE: &str = "/tmp/handover-autofs";
+    const FIFO: &str = "/tmp/handover-autofs-fifo";
+    let why = |flags, pipe: fn() -> i32| {
+        in_first(|| {
+            must(unshare(flags), "unshare");
+            // Only a child is in a new pid namespace.
+            let pid = sys::spawn(|| {
+                must(fs::create_dir_all(PLACE), PLACE);
+                let options = format!("fd={},minproto=5,maxproto=5,direct", pipe());
+                must(mount_autofs(PLACE, &options), PLACE);
+                0
+            });
+            expect_success(pid, "who mounts an autofs");
+        });
+        let start = format!("{PLACE}, of type autofs, is ");
+        let found = lines(1);
+        let found = found.iter().find_map(|line| line.strip_prefix(&start));
+        let found = found.map(String::from);
+        in_first(|| {
+            must(umount(PLACE, 0), PLACE);
+            must(fs::remove_dir(PLACE), PLACE);
+        });
+        found
+    };
+    let pipe = || sys::pipe_pair().1;
+    assert_eq!(why(0, pipe), None);
+    let other = why(CLONE_NEWPID, pipe);
+    assert_eq!(other.as_deref(), Some("an autofs of another pid namespace"));
+    let fifo = why(0, || {
+        let path = text(FIFO);
+        const FIFO_MODE: u64 = 0o010_600;
+        must(call(Sys::mknodat, [CWD, at(&path), FIFO_MODE, 0]), FIFO);
+        let file = File::options().read(true).write(true).open(FIFO);
+        let file = must(file, FIFO);
+        must(fs::remove_file(FIFO), FIFO);
+        file.into_raw_fd()
+    });
+    assert_eq!(fifo.as_deref(), Some("an autofs that writes to a FIFO"));
 }
 
 /// A mount in the directory of a process.
@@ -785,6 +828,7 @@ fn main() {
         look_at_network();
         look_at_disks();
         look_at_mounts();
+        look_at_autofs();
         look_at_mount_of_process();
         look_at_watches();
         look_at_written();

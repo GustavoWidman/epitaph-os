@@ -45,6 +45,24 @@ impl Attributes {
         }
     }
 
+    /// Those that a file had under the last kernel, with the times of its last
+    /// use, of its contents and of its other changes.
+    pub fn arrived(perm: u32, uid: u32, gid: u32, times: [Timespec; 3]) -> Attributes {
+        let [atime, mtime, ctime] = times;
+        let own = Changeable {
+            perm,
+            uid,
+            gid,
+            atime,
+            mtime,
+            ctime,
+        };
+        Attributes {
+            own: IrqSpinLock::new(own),
+            tag: Tag::default(),
+        }
+    }
+
     /// The tag of the inode that has them.
     pub fn tag(&self) -> &Tag {
         &self.tag

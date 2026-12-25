@@ -201,6 +201,7 @@ fn of_nobody(rdev: Dev) -> Option<Arc<dyn FileOps>> {
         RANDOM | URANDOM => Arc::new(random::Random {
             waits: rdev == RANDOM,
         }),
+        AUTOFS => Arc::new(crate::fs::autofs::Control),
         _ => return None,
     })
 }
@@ -233,7 +234,6 @@ impl SpecialFiles for Devices {
         Ok(match rdev {
             crate::block::loop_device::CONTROL => Arc::new(crate::block::loop_device::Control),
             crate::block::mapper::CONTROL => Arc::new(crate::block::mapper::Control),
-            AUTOFS => Arc::new(crate::fs::autofs::Control),
             KMSG => Arc::new(Kmsg::open(AccessMode::from_flags(flags)?)?),
             TTY => {
                 let terminal = job::controlling().ok_or(Errno::ENXIO)?;
