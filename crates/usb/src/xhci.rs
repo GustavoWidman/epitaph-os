@@ -27,6 +27,8 @@ pub mod trb {
 
 /// Completion codes in the high byte of an event's status word.
 pub mod completion {
+    /// What an event that never came has.
+    pub const INVALID: u8 = 0;
     pub const SUCCESS: u8 = 1;
     pub const BABBLE: u8 = 3;
     pub const TRANSACTION_ERROR: u8 = 4;

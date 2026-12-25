@@ -2,10 +2,7 @@
 //! no emulated machine does. Its registers and its configuration space are
 //! plain memory that the thread looks at over and over. It serves the rings
 //! without waiting for a doorbell.
-use super::{
-    super::{topology::Bus, tree},
-    *,
-};
+use super::{super::topology::Bus, *};
 use crate::{
     dma, sched,
     test::{check, Test, TestResult},
@@ -23,6 +20,11 @@ pub(crate) const TESTS: &[Test] = &[
     ("keyboard", keyboard),
     ("hid_without_input", hid_without_input),
     ("silent_device", silent_device),
+    ("gone_in_setup", gone_in_setup),
+    ("loose_plug", loose_plug),
+    ("refused_thread", refused_thread),
+    ("order_of_setups", order_of_setups),
+    ("numbers_by_port", numbers_by_port),
     ("stop_before_start", stop_before_start),
     ("dropped_report", dropped_report),
     ("stuck_disk", stuck_disk),
@@ -41,6 +43,9 @@ const PORT_CHANGES: u32 = 0xfe_0000;
 const CONNECT_CHANGE: u32 = 1 << 17;
 /// The bytes of a context, as the controller has short ones.
 const CONTEXT: u64 = 32;
+
+/// Whether there is no memory for the thread of another device.
+pub(in super::super) static NO_THREADS: AtomicBool = AtomicBool::new(false);
 
 /// Where the controller reads next in a ring that a driver fills.
 #[derive(Clone, Copy)]
@@ -176,6 +181,10 @@ struct Gadget {
     buffers: Vec<u64>,
     /// Whether it never answers the controller that gives it an address.
     is_silent: bool,
+    /// Whether it leaves control transfers without an answer.
+    is_mute: bool,
+    /// Until when it does.
+    is_slow_until: Option<time::Instant>,
 }
 impl Gadget {
     /// A device whose one interface has the descriptors `function`.
@@ -286,6 +295,11 @@ struct Controller {
     registers: Registers,
     function: Function,
     commands: Option<Reader>,
+    /// The kind of each command, and the port that it is for.
+    log: Vec<(u8, usize)>,
+    /// When a slot was last given back, and when a port was last reset.
+    disabled: Option<time::Instant>,
+    reset: Option<time::Instant>,
     /// The address of a command that does not end by itself, and its slot.
     stuck: Option<(u64, u8)>,
     /// How many events it has sent.
@@ -309,6 +323,25 @@ impl Controller {
         self.ports[port] = port::CONNECTED | CONNECT_CHANGE | 1 << 9 | u32::from(speed::HIGH) << 10;
         self.op()
             .write(PORTSC + PORT_STRIDE * port, self.ports[port]);
+    }
+    fn unplug(&mut self, port: usize) {
+        self.gadgets[port] = None;
+        self.ports[port] = CONNECT_CHANGE | 1 << 9;
+        self.op()
+            .write(PORTSC + PORT_STRIDE * port, self.ports[port]);
+    }
+    fn port_changes(&mut self, port: usize) {
+        let number = port as u64 + 1;
+        let status = u32::from(completion::SUCCESS) << 24;
+        self.event(Trb::new(trb::PORT_CHANGE, number << 24, status, 0));
+    }
+    /// How many commands of `kind` there were for `port`.
+    fn count(&self, kind: u8, port: usize) -> usize {
+        let is_one = |one: &&(u8, usize)| **one == (kind, port);
+        self.log.iter().filter(is_one).count()
+    }
+    fn is_stuck(&self) -> bool {
+        self.stuck.is_some()
     }
 
     /// Sees to everything that waits for the controller.
@@ -349,6 +382,7 @@ impl Controller {
         *status &= !(written & PORT_CHANGES);
         if written & port::RESETTING != 0 && *status & port::CONNECTED != 0 {
             *status = *status & !PORT_CHANGES | port::ENABLED;
+            self.reset = Some(time::now());
         }
         op.write(at, *status);
     }
@@ -372,6 +406,14 @@ impl Controller {
                 break;
             };
             op.write(CRCR, COMMAND_RING_RUNNING);
+            let port = match trb.kind() {
+                trb::ADDRESS_DEVICE => root_port(trb),
+                _ => {
+                    let slot = self.slots[usize::from(trb.slot())].as_ref();
+                    slot.map_or(0, |slot| slot.port)
+                }
+            };
+            self.log.push((trb.kind(), port));
             if trb.kind() == trb::ADDRESS_DEVICE && self.is_silent(trb) {
                 self.stuck = Some((at, trb.slot()));
             } else {
@@ -404,6 +446,9 @@ impl Controller {
         };
         let number = usize::from(trb.slot());
         match trb.kind() {
+            trb::ADDRESS_DEVICE if self.gadgets[root_port(trb)].is_none() => {
+                return (completion::TRANSACTION_ERROR, number);
+            }
             trb::ENABLE_SLOT => {
                 return match (1..=SLOTS).find(|&slot| self.slots[slot].is_none()) {
                     Some(free) => {
@@ -416,7 +461,10 @@ impl Controller {
                     None => (NO_SLOTS, 0),
                 };
             }
-            trb::DISABLE_SLOT => self.slots[number] = None,
+            trb::DISABLE_SLOT => {
+                self.slots[number] = None;
+                self.disabled = Some(time::now());
+            }
             trb::ADDRESS_DEVICE | trb::CONFIGURE_ENDPOINT => {
                 let input = |index: u64, word: u64| {
                     dma::device_load::<u32>(trb.pointer + index * CONTEXT + word * 4)
@@ -484,6 +532,10 @@ impl Controller {
             let Some(gadget) = &mut self.gadgets[slot.port] else {
                 return;
             };
+            let is_slow = gadget.is_slow_until.is_some_and(|end| time::now() < end);
+            if gadget.is_mute || is_slow {
+                return;
+            }
             let mut ring = endpoint.ring;
             let Some((mut at, mut trb)) = ring
                 .next()
@@ -586,6 +638,9 @@ impl Machine {
             registers: registers.clone(),
             function: function.clone(),
             commands: None,
+            log: Vec::new(),
+            disabled: None,
+            reset: None,
             stuck: None,
             events: 0,
             interrupt: false,
@@ -628,14 +683,7 @@ impl Machine {
         let on = device::add(None, "simulated-xhci", What::Platform { modalias: "" });
         Ok(Self {
             controller,
-            bus: Bus {
-                roots: tree::roots(&running, &on),
-                host: running,
-                on,
-                devices: Vec::new(),
-                failed: Vec::new(),
-                started: true,
-            },
+            bus: Bus::new(running, on, true),
             is_over,
         })
     }
@@ -646,6 +694,40 @@ impl Machine {
             self.bus.service();
             done(&self.controller.lock())
         })
+    }
+    /// Serves the bus until no device is being set up.
+    fn settle(&mut self) -> TestResult {
+        let is_done = poll(20 * SECOND, || {
+            self.bus.service();
+            self.bus.arrivals.is_empty() && !self.bus.host.changed.load(Ordering::Acquire)
+        });
+        check(is_done, "a setup without an end")
+    }
+    /// Serves the bus until it has a device.
+    fn find_device(&mut self) -> TestResult {
+        let is_there = poll(3 * SECOND, || {
+            self.bus.service();
+            !self.bus.devices.is_empty()
+        });
+        check(is_there, "no device")
+    }
+    fn plug(&self, port: usize, gadget: Gadget) {
+        let mut controller = self.controller.lock();
+        controller.plug(port, gadget);
+        controller.port_changes(port);
+        drop(controller);
+        self.wait_for_event();
+    }
+    fn unplug(&self, port: usize) {
+        let mut controller = self.controller.lock();
+        controller.unplug(port);
+        controller.port_changes(port);
+        drop(controller);
+        self.wait_for_event();
+    }
+    /// Waits until the driver knows that a port changed.
+    fn wait_for_event(&self) {
+        poll(SECOND, || self.bus.host.changed.load(Ordering::Acquire));
     }
     fn report(&self, port: usize, bytes: &[u8]) {
         let mut controller = self.controller.lock();
@@ -662,6 +744,7 @@ impl Machine {
 }
 impl Drop for Machine {
     fn drop(&mut self) {
+        poll(20 * SECOND, || self.bus.end_arrivals());
         while let Some(device) = self.bus.devices.pop() {
             Bus::remove(device);
         }
@@ -681,7 +764,7 @@ impl Drop for Machine {
 fn keyboard() -> TestResult {
     let gadget = Gadget::hid([1, 1], &[]);
     let mut machine = Machine::start([Some(gadget), None]).map_err(reason)?;
-    machine.serve(|_| true);
+    machine.settle()?;
     check(machine.bus.devices.len() == 1, "no device")?;
     check(machine.bus.devices[0].hid.len() == 1, "no keyboard")?;
     for key in [4, 0, 5, 0] {
@@ -704,7 +787,7 @@ fn hid_without_input() -> TestResult {
     ];
     let gadget = Gadget::hid([0, 0], MEDIA_KEYS);
     let mut machine = Machine::start([Some(gadget), None]).map_err(reason)?;
-    machine.serve(|_| true);
+    machine.settle()?;
     check(machine.bus.devices.len() == 1, "no device")?;
     check(machine.bus.devices[0].hid.is_empty(), "an input device")?;
     machine.report(0, &[0xe9, 0]);
@@ -714,7 +797,8 @@ fn hid_without_input() -> TestResult {
 }
 
 /// A device that never answers costs its own port alone. The controller
-/// goes on with the other devices once the driver ends the command.
+/// goes on with the other devices once the driver ends the command, and those
+/// do not wait for the next tries. No command is lost for that, or sent twice.
 fn silent_device() -> TestResult {
     let silent = Gadget {
         is_silent: true,
@@ -722,18 +806,151 @@ fn silent_device() -> TestResult {
     };
     let keyboard = Gadget::hid([1, 1], &[]);
     let mut machine = Machine::start([Some(silent), Some(keyboard)]).map_err(reason)?;
-    machine.serve(|_| true);
-    check(!machine.bus.host.dead(), "the controller was given up")?;
-    check(machine.bus.devices.len() == 1, "not one device")?;
+    machine.find_device()?;
+    check(machine.bus.arrivals.len() == 1, "the keyboard came last")?;
+    check(machine.serve(Controller::is_stuck), "no second try")?;
     machine.report(1, &[0, 0, 4, 0, 0, 0, 0, 0]);
-    check(machine.serve(Machine::is_heard(1)), "a report that stays")
+    check(machine.serve(Machine::is_heard(1)), "a report that stays")?;
+    let tries = machine.controller.lock().count(trb::ADDRESS_DEVICE, 0);
+    check(tries < 4, "the keyboard waited for each try")?;
+    // This one waits behind the command that does not end.
+    check(machine.serve(Controller::is_stuck), "no other try")?;
+    let host = machine.bus.host.clone();
+    let slot = host.command(Trb::command(trb::ENABLE_SLOT, 0, 0, 0));
+    host.disable(slot.map_err(reason)?);
+    machine.settle()?;
+    check(!host.dead(), "the controller was given up")?;
+    check(machine.bus.devices.len() == 1, "not one device")?;
+    machine.report(1, &[0, 0, 5, 0, 0, 0, 0, 0]);
+    check(machine.serve(Machine::is_heard(1)), "a report that stays")?;
+    let controller = machine.controller.lock();
+    for (kind, port, count) in [
+        (trb::ADDRESS_DEVICE, 0, 4),
+        (trb::ADDRESS_DEVICE, 1, 1),
+        (trb::CONFIGURE_ENDPOINT, 1, 1),
+    ] {
+        check(controller.count(kind, port) == count, "a command too many")?;
+    }
+    let of_kind = |kind| controller.log.iter().filter(|one| one.0 == kind).count();
+    check(of_kind(trb::ENABLE_SLOT) == 6, "not a slot for each try")?;
+    check(of_kind(trb::DISABLE_SLOT) == 5, "a slot that nobody has")
+}
+
+/// A device that goes away while it is set up makes room at its port at once,
+/// whether the controller waits for it or the driver does.
+fn gone_in_setup() -> TestResult {
+    for (is_silent, is_mute) in [(true, false), (false, true)] {
+        let gadget = Gadget {
+            is_silent,
+            is_mute,
+            ..Gadget::hid([1, 1], &[])
+        };
+        let mut machine = Machine::start([Some(gadget), None]).map_err(reason)?;
+        let is_waiting = |controller: &Controller| match is_silent {
+            true => controller.is_stuck(),
+            false => controller.count(trb::ADDRESS_DEVICE, 0) == 1,
+        };
+        check(machine.serve(is_waiting), "nobody sets it up")?;
+        sched::sleep(Duration::from_millis(20));
+        machine.unplug(0);
+        machine.serve(|_| true);
+        machine.plug(0, Gadget::hid([1, 1], &[]));
+        let start = time::now();
+        machine.find_device()?;
+        machine.settle()?;
+        // Each wait for an answer of the first one is one of 2 seconds.
+        let took = time::now().saturating_duration_since(start);
+        check(
+            took < Duration::from_millis(1900),
+            "it waited for the other",
+        )?;
+        check(machine.bus.devices.len() == 1, "not one device")?;
+        machine.report(0, &[0, 0, 4, 0, 0, 0, 0, 0]);
+        check(machine.serve(Machine::is_heard(0)), "a report that stays")?;
+        check(!machine.bus.host.dead(), "the controller was given up")?;
+        let tries = machine.controller.lock().count(trb::ADDRESS_DEVICE, 0);
+        check(tries == 2, "another try for a device that is gone")?;
+        let controller = machine.controller.lock();
+        let (disabled, reset) = (controller.disabled, controller.reset);
+        let (disabled, reset) = (disabled.ok_or("no slot")?, reset.ok_or("no reset")?);
+        // The plug of the second one bounces as any does.
+        let rested = reset.saturating_duration_since(disabled);
+        check(rested >= Duration::from_millis(100), "no rest for its plug")?;
+    }
+    Ok(())
+}
+
+/// A plug that comes and goes has one thread at a time, and leaves the device
+/// that stays.
+fn loose_plug() -> TestResult {
+    let mut machine = Machine::start([None, None]).map_err(reason)?;
+    for round in 0..40u64 {
+        machine.plug(0, Gadget::hid([1, 1], &[]));
+        for _ in 0..3 {
+            machine.bus.service();
+            check(machine.bus.arrivals.len() <= 1, "two threads for a port")?;
+            sched::sleep(Duration::from_millis(round * 7 % 60));
+        }
+        machine.unplug(0);
+        machine.bus.service();
+        check(machine.bus.arrivals.len() <= 1, "two threads for a port")?;
+    }
+    machine.settle()?;
+    check(machine.bus.devices.is_empty(), "a device that is gone")?;
+    machine.plug(0, Gadget::hid([1, 1], &[]));
+    machine.find_device()?;
+    machine.settle()?;
+    check(machine.bus.devices.len() == 1, "not one device")?;
+    let controller = machine.controller.lock();
+    let slots = controller.slots.iter().flatten().count();
+    check(slots == 1, "a slot that nobody has")
+}
+
+/// Without memory for its thread a device waits until there is some.
+fn refused_thread() -> TestResult {
+    let mut machine = Machine::start([Some(Gadget::hid([1, 1], &[])), None]).map_err(reason)?;
+    NO_THREADS.store(true, Ordering::Relaxed);
+    machine.serve(|_| false);
+    NO_THREADS.store(false, Ordering::Relaxed);
+    check(machine.bus.devices.is_empty(), "a device without a thread")?;
+    machine.find_device()
+}
+
+/// A keyboard that is ready before the one at the port before it has the
+/// higher number all the same.
+fn numbers_by_port() -> TestResult {
+    let slow = Gadget {
+        is_slow_until: Some(time::now() + Duration::from_millis(500)),
+        ..Gadget::hid([1, 1], &[])
+    };
+    let keyboard = Gadget::hid([1, 1], &[]);
+    let mut machine = Machine::start([Some(slow), Some(keyboard)]).map_err(reason)?;
+    machine.settle()?;
+    check(machine.bus.devices.len() == 2, "not two devices")?;
+    let number = |port: u8| {
+        let mut devices = machine.bus.devices.iter();
+        let device = devices.find(|device| device.location.port == port)?;
+        let on = &device.entry.path;
+        device::all().iter().find_map(|entry| match &entry.what {
+            What::Input(input) if entry.path.starts_with(on) => Some(input.dev.minor),
+            _ => None,
+        })
+    };
+    let (first, second) = (number(1).ok_or("no input")?, number(2).ok_or("no input")?);
+    check(first < second, "the numbers do not follow the ports")
+}
+
+/// A device that gets a number waits for the devices found before it.
+fn order_of_setups() -> TestResult {
+    let machine = Machine::start([None, None]).map_err(reason)?;
+    super::super::arrival::tests::order(&machine.bus.host)
 }
 
 /// An endpoint that has not started when the command to stop it comes is
 /// stopped a moment later, and nothing of the transfer is left.
 fn stop_before_start() -> TestResult {
     let mut machine = Machine::start([Some(Gadget::hid([1, 1], &[])), None]).map_err(reason)?;
-    machine.serve(|_| true);
+    machine.settle()?;
     let device = machine.bus.devices.first().ok_or("no device")?;
     let dev = device.dev.clone();
     let host = dev.host.clone();
@@ -799,7 +1016,7 @@ fn unready_slot() -> TestResult {
 /// was there for it.
 fn dropped_report() -> TestResult {
     let mut machine = Machine::start([Some(Gadget::hid([1, 1], &[])), None]).map_err(reason)?;
-    machine.serve(|_| true);
+    machine.settle()?;
     let device = machine.bus.devices.first_mut().ok_or("no device")?;
     let keyboard = device.hid.pop().ok_or("no keyboard")?;
     keyboard.remove();

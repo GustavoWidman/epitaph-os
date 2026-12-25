@@ -1,6 +1,6 @@
 //! A USB device's immutable descriptor snapshot lives as long as an open
 //! descriptor file. No usbfs request can submit a transfer or claim a pipe.
-use super::{Device, Host, Identity, Interface, Location, Peripheral};
+use super::{arrival::Site, Device, Host, Identity, Interface, Location, Peripheral};
 use crate::device::{self, What};
 use ::usb::{class, descriptor::kind, endpoint, speed, xhci::Capability};
 use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
@@ -70,12 +70,16 @@ impl FileOps for Descriptors {
 }
 
 pub(super) struct Root {
-    bus: u32,
+    pub(super) bus: u32,
     first: u8,
     count: u8,
     entry: Arc<Device>,
 }
 impl Root {
+    /// Whether the port `number` of the controller is one of this hub.
+    pub(super) fn has(&self, number: u8) -> bool {
+        number >= self.first && number - self.first < self.count
+    }
     pub(super) fn remove(&self) {
         for device in device::all().iter() {
             if device
@@ -138,7 +142,7 @@ fn root_descriptors(super_speed: bool) -> Vec<u8> {
     bytes
 }
 
-pub(super) fn roots(host: &Host, on: &Arc<Device>) -> Vec<Root> {
+pub(super) fn roots(host: &Host, on: &Arc<Device>) -> Vec<Arc<Root>> {
     static NEXT: AtomicU32 = AtomicU32::new(1);
     let mut roots = Vec::new();
     for major in [2, 3] {
@@ -199,66 +203,51 @@ pub(super) fn roots(host: &Host, on: &Arc<Device>) -> Vec<Root> {
                 )
                 .bind("hub");
             }
-            Root {
+            Arc::new(Root {
                 bus,
                 first,
                 count,
                 entry,
-            }
+            })
         })
         .collect()
 }
-pub(super) fn publish(
-    bus: &super::Bus,
-    device: &Peripheral,
-    loc: Location,
-    id: Identity,
-    mut raw: Vec<u8>,
-    bytes: &[u8],
-) -> super::Result<Arc<Device>> {
-    let root = bus
-        .roots
-        .iter()
-        .find(|root| loc.slot.root >= root.first && loc.slot.root - root.first < root.count)
-        .ok_or("unknown root hub")?;
-    let parent = bus
-        .devices
-        .iter()
-        .find(|device| device.dev.slot == loc.parent)
-        .map(|device| &device.entry);
-    let route = if let Some(parent) = parent {
-        format!(
-            "{}.{}",
-            parent.name.split_once('-').ok_or("bad USB path")?.1,
-            loc.port
-        )
-    } else {
-        format!("{}", loc.port - root.first + 1)
-    };
-    let number = (2..=127)
-        .find(|number| {
-            !bus.devices.iter().any(|attached| {
-                matches!(&attached.entry.what, What::Usb(node)
-                if node.bus == root.bus && node.number == *number)
-            })
-        })
-        .ok_or("USB bus full")?;
-    let (dev, path) = device_number(root.bus, number);
-    raw.truncate(18);
-    raw.extend_from_slice(bytes);
-    let node = Node {
-        bus: root.bus,
-        number,
-        route,
-        path,
-        dev,
-        descriptors: raw,
-        id,
-        rate: loc.rate,
-        ports: loc.slot.ports,
-        manufacturer: device.string(id.manufacturer).unwrap_or_default(),
-        product: device.string(id.name).unwrap_or_default(),
-        serial: device.string(id.serial).unwrap_or_default(),
-    };
-    Ok(node.publish(parent.unwrap_or(&root.entry)))
+impl Site {
+    pub(super) fn publish(
+        &self,
+        device: &Peripheral,
+        loc: Location,
+        id: Identity,
+        mut raw: Vec<u8>,
+        bytes: &[u8],
+    ) -> super::Result<Arc<Device>> {
+        let root = &self.root;
+        let route = if let Some(hub) = &self.hub {
+            format!(
+                "{}.{}",
+                hub.name.split_once('-').ok_or("bad USB path")?.1,
+                loc.port
+            )
+        } else {
+            format!("{}", loc.port - root.first + 1)
+        };
+        let (dev, path) = device_number(root.bus, self.number);
+        raw.truncate(18);
+        raw.extend_from_slice(bytes);
+        let node = Node {
+            bus: root.bus,
+            number: self.number,
+            route,
+            path,
+            dev,
+            descriptors: raw,
+            id,
+            rate: loc.rate,
+            ports: loc.slot.ports,
+            manufacturer: device.string(id.manufacturer).unwrap_or_default(),
+            product: device.string(id.name).unwrap_or_default(),
+            serial: device.string(id.serial).unwrap_or_default(),
+        };
+        Ok(node.publish(self.hub.as_ref().unwrap_or(&root.entry)))
+    }
 }
