@@ -15,15 +15,19 @@ const TIDS: [i32; 3] = [1, 2, 4];
 
 /// What the checks say of `record`, in a machine that kept these frames.
 pub fn check(record: &Record) -> Result<(), Error> {
-    let mut is_taken = [false; (KEPT.end - KEPT.start) as usize];
-    let mut take = |frame| {
-        let at = KEPT.contains(&frame).then(|| (frame - KEPT.start) as usize);
-        at.is_some_and(|at| !core::mem::replace(&mut is_taken[at], true))
-    };
     record.check(Surroundings {
         user_end: 0x8000_0000,
-        take: &mut take,
+        take: &mut kept(),
     })
+}
+
+/// Takes each frame that the machine kept once.
+pub fn kept() -> impl FnMut(u64) -> bool {
+    let mut is_taken = [false; (KEPT.end - KEPT.start) as usize];
+    move |frame| {
+        let at = KEPT.contains(&frame).then(|| (frame - KEPT.start) as usize);
+        at.is_some_and(|at| !core::mem::replace(&mut is_taken[at], true))
+    }
 }
 
 fn bytes(text: &[u8]) -> Bytes {
@@ -159,6 +163,7 @@ fn runs() -> Vec<Runs> {
         of(Owner::Object(1), vec![run(0, 0x150, 3)]),
         of(Owner::Object(2), vec![run(0, 0x161, 1), run(1, 0x160, 1)]),
         of(Owner::Object(3), vec![run(2, 0x170, 1)]),
+        of(Owner::Object(4), vec![run(0, 0x174, 2)]),
     ]
 }
 
@@ -401,8 +406,117 @@ fn disk_filesystem() -> DiskFilesystem {
     }
 }
 
+/// The filesystem, its inodes, names and attributes.
+type Files = (
+    MemoryFilesystem,
+    Vec<MemoryInodes>,
+    Vec<MemoryNames>,
+    Vec<MemoryAttributes>,
+);
+
+/// A directory with a file of two names, a link in one below it, and what has
+/// no name: a new file, and the directory that was removed.
+fn memory_filesystem() -> Files {
+    let filesystem = 2;
+    let time = |seconds| FileTime {
+        seconds,
+        nanos: 999_999_999,
+    };
+    let inode = |inode, node, links, above| MemoryInode {
+        inode,
+        node,
+        mode: 0o1751,
+        user: 1000,
+        group: 100,
+        links,
+        is_linkable: false,
+        above,
+        born: time(-1),
+        accessed: time(4),
+        modified: time(3),
+        changed: time(2),
+        flags: 0x40,
+        is_handed_out: true,
+        access: bytes(b""),
+        default_access: bytes(b"\x02\0\0\0"),
+    };
+    let file = |object| {
+        MemoryNode::File(MemoryFile {
+            len: 5000,
+            seals: 1,
+            object,
+        })
+    };
+    let inodes = vec![
+        inode(1, MemoryNode::Directory(5), 3, 1),
+        inode(2, file(4), 2, 3),
+        inode(3, MemoryNode::Directory(9), 2, 1),
+        inode(4, MemoryNode::Link(bytes(b"../a")), 1, 3),
+        MemoryInode {
+            is_linkable: true,
+            ..inode(5, file(0), 0, 0)
+        },
+        inode(7, MemoryNode::Directory(1), 0, 3),
+    ];
+    let name = |directory, cookie, name, inode| MemoryName {
+        directory,
+        cookie,
+        name: bytes(name),
+        inode,
+    };
+    let attribute = |inode, name, value| MemoryAttribute {
+        inode,
+        name: bytes(name),
+        value: bytes(value),
+    };
+    let usual = |most| Limit {
+        most,
+        is_usual: true,
+    };
+    let is_never_swapped = true;
+    let root = MemoryFilesystem {
+        number: filesystem,
+        kind: bytes(b"tmpfs"),
+        device: 0x1b,
+        uuid: core::array::from_fn(|at| 0x30 + at as u8),
+        root: 1,
+        next_inode: 8,
+        pages: usual(1 << 18),
+        inodes: Limit {
+            most: 40_000,
+            is_usual: false,
+        },
+        mode: 0o1777,
+        user: 5,
+        group: 6,
+        is_never_swapped,
+        synchrony: 8,
+    };
+    let names = [
+        vec![name(1, 0, b"run", 3), name(1, 4, b"a", 2)],
+        vec![name(3, 1, b"b", 2), name(3, 2, b"link", 4)],
+    ];
+    let attributes = vec![
+        attribute(2, b"security.capability", b"\x01\0"),
+        attribute(2, b"user.empty", b""),
+        attribute(3, b"trusted.x", b"y"),
+    ];
+    (
+        root,
+        vec![MemoryInodes { filesystem, inodes }],
+        names
+            .map(|names| MemoryNames { filesystem, names })
+            .to_vec(),
+        vec![MemoryAttributes {
+            filesystem,
+            attributes,
+        }],
+    )
+}
+
 /// All but the registers.
 fn machine_and_program() -> Record {
+    let (filesystem, memory_inodes, memory_names, memory_attributes) = memory_filesystem();
     Record {
         machine: Machine {
             next_pid: 42,
@@ -463,6 +577,11 @@ fn machine_and_program() -> Record {
                 contents: Contents::Memory(true),
                 len: 0x3000,
             },
+            Object {
+                number: 4,
+                contents: Contents::Memory(true),
+                len: 0x2000,
+            },
         ],
         spaces: vec![space(), other_space()],
         runs: runs(),
@@ -498,6 +617,10 @@ fn machine_and_program() -> Record {
         x86_registers: Vec::new(),
         aarch64_registers: Vec::new(),
         disk_filesystems: vec![disk_filesystem()],
+        memory_filesystems: vec![filesystem],
+        memory_inodes,
+        memory_names,
+        memory_attributes,
     }
 }
 

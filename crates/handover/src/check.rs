@@ -10,9 +10,12 @@ use crate::{
         Clock, Descriptors, DiskFilesystem, GoesOn, Handlers, Life, Mapping, News, Owner, Process,
         Run, RunMarks, Runs, Setting, Space, Thread,
     },
+    record::place_of,
     section::Section,
     Error, Record, Why, PAGE_SIZE,
 };
+
+mod tmpfs;
 
 const PAGE: u64 = PAGE_SIZE as u64;
 /// The highest number of a signal.
@@ -56,6 +59,25 @@ impl Record {
         self.check_frames(around.take)
     }
 
+    /// The same for a record of filesystems alone. `take` is as in
+    /// [`Surroundings`].
+    pub fn check_without_programs(&self, take: &mut dyn FnMut(u64) -> bool) -> Result<(), Error> {
+        let has_none = self.processes.is_empty()
+            && self.threads.is_empty()
+            && self.spaces.is_empty()
+            && self.files.is_empty()
+            && self.terminals.is_empty();
+        if !has_none {
+            return Err(Why::Value("something of a program").of("record"));
+        }
+        self.check_numbers()?;
+        self.check_clock()?;
+        self.check_order_of_runs()?;
+        each(&self.runs, |runs| self.check_runs(runs))?;
+        self.check_filesystems()?;
+        self.check_frames(take)
+    }
+
     fn check_numbers(&self) -> Result<(), Error> {
         rising(&self.objects, |object| object.number)?;
         rising(&self.spaces, |space| space.number)?;
@@ -66,8 +88,23 @@ impl Record {
         rising(&self.places, |places| places.number)?;
         rising(&self.descriptors, |descriptors| descriptors.number)?;
         rising(&self.processes, |process| process.pid)?;
-        rising(&self.threads, |thread| thread.tid)?;
-        rising(&self.disk_filesystems, |filesystem| filesystem.number)
+        rising(&self.threads, |thread| thread.tid)
+    }
+
+    /// The part of [`Record::check`] that is about filesystems, which need
+    /// nothing of the programs.
+    pub fn check_filesystems(&self) -> Result<(), Error> {
+        rising(&self.disk_filesystems, |filesystem| filesystem.number)?;
+        self.check_disks()?;
+        // A number is one filesystem's, whichever kind that is.
+        each(&self.memory_filesystems, |filesystem| {
+            let number = filesystem.number;
+            match find(&self.disk_filesystems, |at| at.number, number) {
+                Some(_) => Err("the number of another filesystem"),
+                None => Ok(()),
+            }
+        })?;
+        tmpfs::check(self)
     }
 
     fn check_clock(&self) -> Result<(), Error> {
@@ -121,10 +158,7 @@ impl Record {
     fn check_order_of_runs(&self) -> Result<(), Error> {
         let mut last = ((0, 0), 0);
         for runs in &self.runs {
-            let owner = match runs.owner {
-                Owner::Space(number) => (1, number),
-                Owner::Object(number) => (2, number),
-            };
+            let owner = place_of(&runs.owner);
             if owner < last.0 {
                 return Err(Why::Value("owners out of order").of(Runs::NAME));
             }
@@ -320,8 +354,8 @@ impl Record {
 }
 
 impl Record {
-    /// Several may be on partitions of one disk.
-    fn check_filesystems(&self) -> Result<(), Error> {
+    /// Several filesystems may be on partitions of one disk.
+    fn check_disks(&self) -> Result<(), Error> {
         each(&self.disk_filesystems, |filesystem| {
             check_filesystem(filesystem)?;
             let others = self.disk_filesystems.iter();
@@ -348,12 +382,17 @@ impl Record {
     }
 }
 
-fn check_filesystem(filesystem: &DiskFilesystem) -> Checked {
+fn check_synchrony(synchrony: u32) -> Checked {
     /// The inode flags `SYNC` and `DIRSYNC`.
     const SYNCHRONOUS: u32 = 0x1_0008;
-    if filesystem.synchrony & !SYNCHRONOUS != 0 {
-        return Err("no such synchrony");
+    match synchrony & !SYNCHRONOUS {
+        0 => Ok(()),
+        _ => Err("no such synchrony"),
     }
+}
+
+fn check_filesystem(filesystem: &DiskFilesystem) -> Checked {
+    check_synchrony(filesystem.synchrony)?;
     let is_whole = filesystem.partition == 0;
     if is_whole != (filesystem.device == filesystem.disk_device) {
         return Err("a partition that is its disk");

@@ -110,6 +110,10 @@ fn try_to_read(bytes: &[u8], seen: &mut Seen) {
 
 fn cut_off_anywhere(mut record: Record) {
     record.disk_filesystems.clear();
+    record.memory_filesystems.clear();
+    record.memory_inodes.clear();
+    record.memory_names.clear();
+    record.memory_attributes.clear();
     let (bytes, _) = written(&record);
     let mut seen = Seen::default();
     for end in 0..bytes.len() {
