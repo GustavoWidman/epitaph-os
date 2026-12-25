@@ -236,6 +236,18 @@ impl Rules {
         }
     }
 
+    /// The rules `list`, which are in their order.
+    pub fn from_list(v6: bool, list: impl Iterator<Item = Rule>) -> Rules {
+        let at_boot = Rules::new(v6);
+        let mut rules = Rules {
+            list: Pieces::new(),
+            ..at_boot
+        };
+        list.for_each(|rule| rules.add(rule));
+        rules.custom = !rules.iter().eq(Rules::new(v6).iter());
+        rules
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &Rule> {
         self.list.iter()
     }
@@ -404,6 +416,26 @@ mod tests {
         assert_eq!(tables(&rules, &flow()).0, [255, 254, 253]);
         assert_eq!(tables(&Rules::new(true), &flow()).0, [255, 254]);
         assert_eq!(rules.free_priority(), 32765);
+    }
+
+    #[test]
+    fn rules_from_a_list_are_as_they_were() {
+        for v6 in [false, true] {
+            let at_boot = Rules::from_list(v6, Rules::new(v6).iter().cloned());
+            assert!(at_boot.is_plain() && !at_boot.are_custom());
+            let mut rules = Rules::new(v6);
+            for mark in [2, 1] {
+                rules.add(Rule {
+                    mark,
+                    mask: 3,
+                    ..Rule::new(100, Action::Lookup(7))
+                });
+            }
+            let again = Rules::from_list(v6, rules.iter().cloned());
+            assert!(again.iter().eq(rules.iter()));
+            assert!(!again.is_plain() && again.are_custom());
+            assert!(Rules::from_list(v6, core::iter::empty()).are_custom());
+        }
     }
 
     #[test]

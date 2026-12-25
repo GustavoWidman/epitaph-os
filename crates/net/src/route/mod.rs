@@ -801,6 +801,17 @@ impl Tables {
         })
     }
 
+    /// Offers `visit` the routes of all tables, which [are
+    /// settled](Tables::are_settled), until it returns `false`. Returns whether
+    /// that was all. Those to one prefix come in the order that lookups try them
+    /// in, and the prefixes in one that is always the same. It takes no memory.
+    pub fn walk(&self, mut visit: impl FnMut(&Route) -> bool) -> bool {
+        self.tables.iter().all(|table| {
+            let mut families = [&table.v4, &table.v6].into_iter();
+            families.all(|routes| routes.walk(0, |_, routes| routes.iter().all(&mut visit)))
+        })
+    }
+
     /// Whether both have the same routes.
     pub fn has_same_routes(&self, other: &Tables) -> bool {
         self.has_routes_of(other) && other.has_routes_of(self)
@@ -827,9 +838,7 @@ impl Tables {
     pub fn insert(&mut self, route: Route, flags: Insert) -> Result<Option<Route>, Error> {
         let v6 = route.dst.addr.is_ipv6();
         let (id, dst) = (route.table, route.dst);
-        // IPv6 makes one route with several hops of routes with one.
-        self.particular |= route.tos != 0 || !route.several().is_empty();
-        self.local |= !v6 && route.kind == Kind::Local && route.protocol != protocol::KERNEL;
+        self.note(&route);
         let list = self.at(id, dst);
         let start = list.partition_point(|r| r.order() < route.order());
         let end = list.partition_point(|r| r.order() <= route.order());
@@ -886,6 +895,32 @@ impl Tables {
         let inserted = route.clone();
         self.change(id, dst, |list| list.insert(at, route));
         Ok(Some(inserted))
+    }
+
+    /// Whether no route is about to go or to change.
+    pub fn are_settled(&self) -> bool {
+        self.leaving.is_none()
+    }
+
+    /// Puts `route` behind those to its prefix that lookups try before it, or
+    /// that they try as soon. So routes that are put back in the order that
+    /// [`Tables::walk`] or [`Tables::each`] has them in are as they were: none
+    /// joins another.
+    pub fn put_back(&mut self, route: Route) {
+        self.note(&route);
+        self.edit(route.table, route.dst, |list| {
+            let at = list.partition_point(|held| held.order() <= route.order());
+            list.insert(at, route);
+        });
+    }
+
+    /// Notes what few routes have and lookups have to know of.
+    fn note(&mut self, route: &Route) {
+        // IPv6 makes one route with several hops of routes with one.
+        self.particular |= route.tos != 0 || !route.several().is_empty();
+        self.local |= route.dst.addr.is_ipv4()
+            && route.kind == Kind::Local
+            && route.protocol != protocol::KERNEL;
     }
 
     /// Removes the first route `selector` matches, or of an IPv6 route with
@@ -1154,6 +1189,60 @@ mod tests {
             assert!(!both.has_same_routes(&of(fewer)));
             assert!(!of(fewer).has_same_routes(&both));
         }
+    }
+
+    /// Routes that would join, and those that lookups try as soon.
+    #[test]
+    fn routes_that_are_put_back_are_as_they_were() {
+        let far = prefix(v6("2001:db8::"), 32);
+        let near = prefix(v4(10, 0, 0, 0), 8);
+        let by = |last: u16, oif| unicast(far, Some(v6(&alloc::format!("fe80::{last}"))), oif, 1);
+        let mut two = by(1, 2);
+        two.set_hops(&[hop(v6("fe80::1"), 2, 1), hop(v6("fe80::2"), 2, 1)]);
+        let [older, newer] = [3, 2].map(|oif| unicast(near, None, oif, 0));
+        let for_some = Route {
+            tos: 0x10,
+            ..unicast(near, None, 4, 7)
+        };
+        let routes = [
+            for_some,
+            older,
+            newer,
+            two,
+            by(3, 3),
+            local(v4(10, 0, 0, 1), 2),
+        ];
+        let back = |routes: &[Route]| {
+            let mut tables = Tables::new();
+            routes.iter().cloned().for_each(|it| tables.put_back(it));
+            tables
+        };
+        let tables = back(&routes);
+        assert!(!tables.by_destination(false) && !tables.decide_sources());
+        let listed = all(&tables);
+        assert_eq!(listed.len(), routes.len());
+        let of_near: Vec<&Route> = listed.iter().filter(|it| it.dst == near).collect();
+        assert_eq!(of_near, [&routes[0], &routes[1], &routes[2]]);
+        assert_eq!(all(&back(&listed)), listed);
+        let mut walked = Vec::new();
+        let was_all = tables.walk(|route| {
+            walked.push(route.clone());
+            true
+        });
+        assert!(was_all && !tables.walk(|_| false));
+        assert_eq!(walked.len(), routes.len());
+        assert_eq!(all(&back(&walked)), listed);
+        // Whatever the order, those that lookups try first come first.
+        let turned: Vec<Route> = listed.iter().rev().cloned().collect();
+        assert_eq!(
+            all(&back(&turned))[0..2],
+            [listed[0].clone(), listed[2].clone()]
+        );
+
+        let mut own = local(v4(10, 0, 0, 1), 2);
+        own.protocol = protocol::STATIC;
+        assert!(back(&[own]).decide_sources());
+        assert!(back(&[by(1, 2)]).by_destination(true));
     }
 
     fn all(tables: &Tables) -> Vec<Route> {

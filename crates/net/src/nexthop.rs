@@ -154,6 +154,26 @@ impl Nexthops {
         self.list.is_empty()
     }
 
+    /// The id last given to one that named none.
+    pub fn last_id(&self) -> u32 {
+        self.last
+    }
+
+    /// `list`, in any order, with the id last given to one that named none.
+    pub fn from_list(list: &[Nexthop], last: u32) -> Result<Nexthops, Error> {
+        let mut nexthops = Nexthops {
+            last,
+            ..Nexthops::default()
+        };
+        // A group is of others.
+        for are_groups in [false, true] {
+            for nexthop in list.iter().filter(|it| it.is_group() == are_groups) {
+                nexthops.insert(nexthop.clone(), true, false)?;
+            }
+        }
+        Ok(nexthops)
+    }
+
     fn held(&self, id: u32) -> Option<&Held> {
         self.list.get(key(id)).map(|held| &**held)
     }
@@ -420,6 +440,19 @@ mod tests {
         table.last = u32::MAX - 1;
         assert_eq!(table.take_id(), u32::MAX);
         assert_eq!(table.take_id(), 3);
+    }
+
+    #[test]
+    fn a_list_is_as_it_was() {
+        let of = [group(1, &[(3, 2), (2, 1)]), single(2, 1), single(3, 2)];
+        let mut again = Nexthops::from_list(&of, 1).unwrap();
+        assert_eq!(again.list(|_| true), of.iter().collect::<Vec<_>>());
+        assert_eq!(again.groups_of(3), [1]);
+        assert_eq!((again.last_id(), again.take_id()), (1, 4));
+        assert_eq!(
+            Nexthops::from_list(&of[..2], 0).err(),
+            Some(Error::NoMember)
+        );
     }
 
     #[test]
