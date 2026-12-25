@@ -6,7 +6,7 @@ mod rw;
 use ext4::{Error, Filesystem, NodeKind, Options, Rest};
 use rw::churn::{churn, Rng};
 use rw::cut::cut_at;
-use rw::{at, crashed, ext4_image, fsck, Mem, Model, Node, Rig, TempFile};
+use rw::{at, crashed, ext4_image, fsck, Event, Mem, Model, Node, Rig, TempFile};
 
 const MIB: u64 = 1 << 20;
 const ROOT: u32 = 2;
@@ -97,6 +97,31 @@ fn a_cut_at_rest_and_as_changes_go_on() {
     rig.commit();
     held.iter().for_each(|held| held.check(&rig));
     cut_after_each(&base, &rig, from, &mut Rng(17));
+}
+
+/// Linux and `e2fsck` throw a log away whose filesystem does not say that it
+/// needs one. So from the first write to the log after a rest on, the disk
+/// says so, whatever else of the commit is there.
+#[test]
+fn a_log_after_a_rest_counts() {
+    let base = ext4_image(16 * MIB, &[]);
+    let mut rig = Rig::mount(base.clone());
+    rest(&mut rig);
+    let from = rig.dev.events.borrow().len();
+    rig.create(ROOT, b"after", NodeKind::Regular).unwrap();
+    rig.commit();
+    let events = rig.dev.events.borrow();
+    let log = rw::journal_blocks(&base);
+    let is_log = |event: &Event| matches!(event, Event::Write(at, _) if log.contains(&(at / 4096)));
+    let first = from + events[from..].iter().position(is_log).unwrap();
+    for upto in first..=events.len() {
+        let image = crashed(&base, &events, upto, &mut || false);
+        let fs = Filesystem::open(Mem::new(image), Options { read_only: true }).unwrap();
+        assert!(
+            fs.needs_recovery(),
+            "not at event {upto}, the log at {first}"
+        );
+    }
 }
 
 /// Without a cut, `e2fsck` frees what is on the list and finds nothing else.
