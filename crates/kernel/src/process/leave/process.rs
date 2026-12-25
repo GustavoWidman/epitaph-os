@@ -40,6 +40,7 @@ pub fn recorded(
         execs: _,
         oom,
         // They have functions of their own.
+        timers: _,
         alarm: _,
         account: _,
         controlling,
@@ -49,7 +50,6 @@ pub fn recorded(
         threads: _,
         // The survey found none.
         is_native: _,
-        timers: _,
         membership: _,
         helpers: _,
         workers: _,
@@ -137,8 +137,9 @@ pub fn recorded(
             .all()
             .map(|Rlimit { rlim_cur, rlim_max }| [rlim_cur, rlim_max]),
         // After the timers.
-        pending: signal::recorded(pending, |pending| pending)?,
+        pending: signal::recorded(pending, |pending| pending, &numbers.sent)?,
         timers,
+        next_timer: process.next_timer(),
         death_signal: death_signal.load(Ordering::Relaxed),
         tracer: tracer(exception.lock().as_ref()),
         is_subreaper: subreaper.load(Ordering::Relaxed),

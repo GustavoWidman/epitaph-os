@@ -180,7 +180,7 @@ fn files_go_on_without_a_program() {
     };
     assert_eq!(without(|_| {}), Ok(()));
     let wrong = |change| without(change).unwrap_err();
-    let of_a_program: [fn(&mut Record); 8] = [
+    let of_a_program: [fn(&mut Record); 9] = [
         |record| record.spaces = sample::x86().spaces,
         |record| record.pipes = sample::x86().pipes,
         |record| record.eventfds = sample::x86().eventfds,
@@ -189,6 +189,7 @@ fn files_go_on_without_a_program() {
         |record| record.waiting = sample::x86().waiting,
         |record| record.epolls = sample::x86().epolls,
         |record| record.interests = sample::x86().interests,
+        |record| record.timers = sample::x86().timers,
     ];
     for change in of_a_program {
         assert_eq!(wrong(change), "record: something of a program");
@@ -323,12 +324,14 @@ fn family(record: &mut Record, parents: [i32; 3]) {
     let registers = record.x86_registers[0].clone();
     record.processes.clear();
     record.threads.clear();
+    record.timers.clear();
     record.x86_registers.clear();
     for (pid, parent) in (1..).zip(parents) {
         record.processes.push(Process {
             pid,
             parent,
             mother: 0,
+            pending: Vec::new(),
             ..process.clone()
         });
         record.threads.push(Thread {
@@ -538,6 +541,80 @@ fn only_a_timer_that_stands_still_has_periods_pass() {
     assert_eq!(running, wanted);
     let once = after(|record| record.timerfds[0].countdown.interval = 0);
     assert_eq!(once, wanted);
+}
+
+#[test]
+fn a_timer_belongs_to_a_process() {
+    let timer = |at: usize, change: fn(&mut ProcessTimer)| {
+        after(move |record| change(&mut record.timers[at]))
+    };
+    let order = "timer: timers out of order";
+    assert_eq!(after(|record| record.timers.swap(0, 1)), order);
+    assert_eq!(timer(1, |it| it.id = 0), order);
+    assert_eq!(timer(0, |it| it.id = -1), "timer: no such id");
+    let next = after(|record| record.processes[0].next_timer = -1);
+    assert_eq!(next, "process: no such id of a timer");
+    assert_eq!(timer(3, |it| it.process = 7), "timer: no such process");
+    let ended = "timer: one of a process that ended";
+    assert_eq!(timer(3, |it| it.process = 3), ended);
+    let relative = "timer: a clock that knows no other times";
+    assert_eq!(timer(1, |it| it.is_relative = true), relative);
+    let none = "timer: no such signal";
+    assert_eq!(timer(2, |it| it.signal = 65), none);
+    assert_eq!(timer(2, |it| it.signal = 0), none);
+    let of = |of: fn() -> Worker| {
+        after(move |record| {
+            record.timers[2].clock = TimerClock::Cpu(CpuTime {
+                of: of(),
+                kind: TimeKind::All,
+            });
+        })
+    };
+    assert_eq!(of(|| Worker::Process(3)), "fits");
+    assert_eq!(of(|| Worker::Process(4)), "timer: no such process");
+    assert_eq!(of(|| Worker::Thread(4)), "fits");
+    assert_eq!(of(|| Worker::Thread(3)), "timer: no such thread");
+    let tells = |tells: fn() -> TimerTells| after(move |record| record.timers[2].tells = tells());
+    assert_eq!(tells(|| TimerTells::Thread(1)), "fits");
+    assert_eq!(tells(|| TimerTells::Ended(77)), "fits");
+    let other = "timer: a thread of another process";
+    assert_eq!(tells(|| TimerTells::Thread(2)), other);
+    assert_eq!(tells(|| TimerTells::Thread(3)), "timer: no such thread");
+    let nobody = "timer: one that stands still for nobody";
+    assert_eq!(tells(|| TimerTells::Nobody), nobody);
+    let early = timer(3, |it| it.is_unsent = true);
+    assert_eq!(early, "timer: a signal before its time");
+}
+
+#[test]
+fn a_timer_waits_for_one_signal() {
+    let wanted = "timer: a signal that its timer did not send";
+    let cases: [Damage; 7] = [
+        |record| {
+            let signal = record.processes[0].pending[1].clone();
+            record.processes[0].pending.push(signal);
+        },
+        // It waits for a thread as well.
+        |record| record.processes[0].pending[1].info[16] = 3,
+        |record| record.processes[0].pending[1].info[16] = 1,
+        |record| record.processes[0].pending[1].info[0] = 35,
+        |record| record.timers[0].is_unsent = true,
+        |record| {
+            let countdown = &mut record.timers[0].countdown;
+            (countdown.phase, countdown.passed) = (Phase::Running, 0);
+        },
+        |record| {
+            let signal = record.processes[0].pending[1].clone();
+            record.processes[1].pending.push(signal);
+        },
+    ];
+    for change in cases {
+        assert_eq!(after(change), wanted);
+    }
+    // A handler that nobody has drops the signal, and the timer stays where it
+    // is.
+    let dropped = after(|record| record.processes[0].pending.truncate(1));
+    assert_eq!(dropped, "fits");
 }
 
 #[test]

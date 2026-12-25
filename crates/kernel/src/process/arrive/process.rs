@@ -17,7 +17,7 @@ use crate::{
     mm::PAGE_SIZE,
     namespace::Identity,
     process::{
-        coredump::Told, cputime::Account, cred::Login, limits::RLIMIT_CPU,
+        coredump::Told, cputime::Account, cred::Login, limits::RLIMIT_CPU, timers::Timers,
         trace::access::Exception, usage::Usage, Birth, Controls, Counted, ExitStatus, Group, Life,
         Notice, Process, SignalHandlers,
     },
@@ -48,6 +48,7 @@ pub fn made(
         machine,
         started,
         limits,
+        next_timer,
         pending: waiting,
         death_signal,
         tracer,
@@ -103,6 +104,7 @@ pub fn made(
     made.started = Instant::from_nanos(*started);
     made.execs = AtomicU64::new(*programs_run);
     made.pending = SignedLock::new(pending(waiting, cred)?);
+    made.timers = Timers::arrived(*next_timer);
     made.controls = Controls {
         death_signal: AtomicU32::new(*death_signal),
         subreaper: AtomicBool::new(*is_subreaper),

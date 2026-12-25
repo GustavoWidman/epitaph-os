@@ -189,7 +189,10 @@ fn look_at(process: &Arc<Process>, lines: &mut Lines<'_>) {
     };
     lines.add_if(is_traced, "it is traced");
     lines.add_if(process.is_native(), "it makes calls of Epitaph's own");
-    lines.add_if(process.has_timers(), "it has timers of timer_create");
+    lines.add_if(
+        process.times_the_gone(),
+        "it has a timer on the CPU time of something that is gone",
+    );
     lines.add_if(membership.group() != ROOT, "it is in a control group");
     let is_elsewhere = job::of(process).is_some_and(|terminal| !terminal.is_on_line());
     lines.add_if(is_elsewhere, "its terminal is not a serial line");
