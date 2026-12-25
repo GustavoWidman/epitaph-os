@@ -8,19 +8,19 @@ use alloc::{sync::Arc, vec::Vec};
 use abi::Errno;
 use handover::{
     parts::{Contents, Mapping, Marks, Name, Object, Owner, Protection as Rights, Space},
-    Bytes,
+    sort_by_key, Bytes,
 };
 use vfs::{ahead::Nearby, Path};
 
 use super::{
     layout::Layout,
-    object::{is_guard, zero_page},
+    object::{is_guard, zero_page, SharedAnonymous},
     AddressSpace, Backing, Fault, Image, MemoryObject, Sharing, Traits, Vma, VmaName,
 };
 use crate::{
     kexec::{
         kept::{Kept, Page},
-        memory::{bytes_of, list_of, push},
+        memory::{bytes_of, list_of, make_room, push},
         programs::refused,
     },
     mm::{
@@ -77,17 +77,26 @@ impl Covered {
     }
 }
 
-/// Brings all pages that the mappings of `mm` cover of an object into memory,
-/// and keeps them. The names of files are as seen from `top`.
-pub fn objects(mm: &Mm, top: &Path, kept: &mut Kept) -> Result<Objects, Errno> {
+/// Brings all pages that the mappings of all `spaces` cover of a file into
+/// memory, and keeps them, and those of memory that they share. The names of
+/// files are as seen from `top`.
+pub fn objects(spaces: &[Arc<Mm>], top: &Path, kept: &mut Kept) -> Result<Objects, Errno> {
     let mut objects = Objects::default();
-    let covered = covered(mm)?;
+    let covered = covered(spaces)?;
     let is_same = |one: &Covered, next: &Covered| one.object.serial() == next.object.serial();
     for same in covered.chunk_by(is_same) {
         let object = &*same[0].object;
         let number = objects.all.len() as u32 + 1;
         let (contents, len) = contents_of(object, top)?;
         let owner = Owner::Object(number);
+        // A mapping of memory may get longer than it is.
+        let same = match object.memory() {
+            Some(memory) => {
+                keep_memory(memory, &owner, kept)?;
+                &[]
+            }
+            None => same,
+        };
         let mut next = 0;
         for Covered { first, end, .. } in same {
             for index in next.max(*first)..len.div_ceil(PAGE).min(*end) {
@@ -113,20 +122,47 @@ pub fn objects(mm: &Mm, top: &Path, kept: &mut Kept) -> Result<Objects, Errno> {
     Ok(objects)
 }
 
+/// Keeps all pages that `memory` has.
+fn keep_memory(memory: &SharedAnonymous, owner: &Owner, kept: &mut Kept) -> Result<(), Errno> {
+    for first in (0..memory.pages()).step_by(IN_TABLE) {
+        kept.make_room(owner, IN_TABLE)?;
+        let end = memory.pages().min(first + IN_TABLE as u64);
+        let mut result = Ok(());
+        memory.frames_in(first..end, &mut |index, frame| {
+            if result.is_ok() {
+                result = kept.add(owner, index, Page::Frame(frame), false);
+            }
+        });
+        result?;
+        reschedule_if_needed();
+    }
+    Ok(())
+}
+
 /// What each mapping covers, by object and then by page.
-fn covered(mm: &Mm) -> Result<Vec<Covered>, Errno> {
-    let mut all = list_of(mm.with(|space| space.vmas.len()))?;
-    mm.with(|space| {
-        let mut covered = space.vmas().filter_map(Covered::by);
-        covered.try_for_each(|covered| push(&mut all, covered))
-    })?;
-    all.sort_unstable_by_key(|covered| (covered.object.serial(), covered.first));
+fn covered(spaces: &[Arc<Mm>]) -> Result<Vec<Covered>, Errno> {
+    let mut all = Vec::new();
+    for mm in spaces {
+        make_room(&mut all, mm.with(|space| space.vmas.len()))?;
+        mm.with(|space| {
+            let mut covered = space.vmas().filter_map(Covered::by);
+            covered.try_for_each(|covered| push(&mut all, covered))
+        })?;
+        reschedule_if_needed();
+    }
+    sort_by_key(&mut all, |covered: &Covered| {
+        (covered.object.serial(), covered.first)
+    });
     Ok(all)
 }
 
 fn contents_of(object: &dyn MemoryObject, top: &Path) -> Result<(Contents, u64), Errno> {
     if let Some((version, len)) = vdso::recorded(object.serial()) {
         return Ok((Contents::Vdso(version), len));
+    }
+    if let Some(memory) = object.memory() {
+        let contents = Contents::Memory(memory.writable());
+        return Ok((contents, memory.pages() * PAGE));
     }
     if let Some(kept) = object.kept() {
         return Ok((kept.contents().clone(), kept.bytes()));
@@ -263,6 +299,8 @@ fn keep(
     }
     let what = match is_guard(frame) {
         true => Page::Guard,
+        // What `kept` has of it is of another address space.
+        false if frame::page_info(frame).refcount() > 1 => Page::Copied(frame),
         false => Page::Frame(frame),
     };
     match &vma.backing {
@@ -384,10 +422,11 @@ fn mapping(vma: &Vma, objects: &Objects) -> Result<Mapping, Errno> {
         traits,
         name,
     } = vma;
-    match sharing {
-        Sharing::Private => {}
-        Sharing::Shared => return Err(refused(&"a shared mapping")),
-    }
+    let is_shared = match (sharing, backing) {
+        (Sharing::Private, _) => false,
+        (Sharing::Shared, Backing::Object { object, .. }) if object.memory().is_some() => true,
+        (Sharing::Shared, _) => return Err(refused(&"a shared mapping of a file")),
+    };
     let (object, first_page) = match backing {
         Backing::Anonymous => (0, 0),
         Backing::Object { object, first_page } => {
@@ -411,6 +450,7 @@ fn mapping(vma: &Vma, objects: &Objects) -> Result<Mapping, Errno> {
         protection: Rights(protection.to_prot().into()),
         marks: marks_of(*traits)?,
         object,
+        is_shared,
         first_page,
         name,
     })

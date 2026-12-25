@@ -8,7 +8,7 @@ use ::sched::{Policy, Scheduling};
 use abi::SigaltStack;
 use handover::parts;
 
-use super::{wrong, Made, Registration, Resources};
+use super::{call, wrong, Made, Registration, Resources};
 use crate::{
     arch::UserContext,
     process::{
@@ -40,12 +40,13 @@ pub fn made(
         robust_list,
         rseq,
         blocked,
+        blocked_before,
+        resumes,
         alternate_stack: [ss_sp, ss_flags, ss_size],
         pending: waiting,
         memory_policy,
         memory_nodes,
         timer_slack,
-        io_priority,
         has_no_new_privs,
         is_over_limit,
         persona,
@@ -53,8 +54,13 @@ pub fn made(
         used,
         // The caller sees to them.
         process: _,
+        goes_on: _,
         credentials: _,
-        umask: _,
+        places: _,
+        descriptors: _,
+        io_priority: _,
+        io_context: _,
+        semaphores: _,
         // The task has them.
         policy: _,
         priority: _,
@@ -69,6 +75,7 @@ pub fn made(
         ..crate::process::NO_ALTSTACK
     };
     let mut signals = ThreadSignals::new(blocked & !UNBLOCKABLE, altstack);
+    signals.saved_mask = blocked_before.map(|blocked| blocked & !UNBLOCKABLE);
     signals.pending = pending(waiting, &cred)?;
     let counted = Counted::thread(cred.uid);
     let mut thread = Thread::new(
@@ -98,10 +105,7 @@ pub fn made(
     thread.shown_time = IrqSpinLock::new(usage(used).time);
     thread.faults = FaultCounter::of(events.faults);
     thread.io = IoCounter::of(events.io);
-    let priority = u16::try_from(*io_priority).map_err(|_| wrong("no such I/O priority"))?;
-    if priority != 0 {
-        thread.io_context.call_once(|| Arc::new(priority.into()));
-    }
+    thread.set_resume(resumes.as_ref().map(call::resume));
     thread.set_comm(name);
     // It may have a signal to take, or have to learn its CPU.
     thread.notify();

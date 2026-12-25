@@ -4,8 +4,8 @@ use alloc::vec::Vec;
 
 use crate::{
     parts::{
-        Aarch64Registers, Clock, Credentials, File, Machine, Object, Process, Runs, Space,
-        Terminal, Thread, X86Registers,
+        Aarch64Registers, Clock, Credentials, Descriptors, File, Handlers, Machine, Object, Places,
+        Process, Runs, Space, Terminal, Thread, X86Registers, READS,
     },
     section::{Found, Section, Sink, Sum, Writer},
     wire::Input,
@@ -22,6 +22,9 @@ pub struct Record {
     pub terminals: Vec<Terminal>,
     pub files: Vec<File>,
     pub credentials: Vec<Credentials>,
+    pub handlers: Vec<Handlers>,
+    pub places: Vec<Places>,
+    pub descriptors: Vec<Descriptors>,
     pub processes: Vec<Process>,
     pub threads: Vec<Thread>,
     /// One for each thread, of the one kind or the other.
@@ -43,6 +46,9 @@ impl Record {
         all(&mut writer, &self.terminals)?;
         all(&mut writer, &self.files)?;
         all(&mut writer, &self.credentials)?;
+        all(&mut writer, &self.handlers)?;
+        all(&mut writer, &self.places)?;
+        all(&mut writer, &self.descriptors)?;
         all(&mut writer, &self.processes)?;
         all(&mut writer, &self.threads)?;
         all(&mut writer, &self.x86_registers)?;
@@ -60,14 +66,18 @@ impl Record {
 
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, Error> {
         let mut input = Input::new(bytes);
-        let mut last = 0;
+        let mut last = None;
         let mut parts = Parts::default();
         while !input.is_empty() {
             let found = Found::next(&mut input)?;
-            if found.kind < last {
-                return Err(Why::Value("sections out of order").of("record"));
+            // One of an unknown kind may be anywhere.
+            let place = READS.iter().position(|reads| reads.kind == found.kind);
+            if place.is_some() {
+                if place < last {
+                    return Err(Why::Value("sections out of order").of("record"));
+                }
+                last = place;
             }
-            last = found.kind;
             parts.take(found)?;
         }
         parts.whole()
@@ -85,6 +95,9 @@ pub(crate) struct Parts {
     terminals: Vec<Terminal>,
     files: Vec<File>,
     credentials: Vec<Credentials>,
+    handlers: Vec<Handlers>,
+    places: Vec<Places>,
+    descriptors: Vec<Descriptors>,
     processes: Vec<Process>,
     threads: Vec<Thread>,
     x86_registers: Vec<X86Registers>,
@@ -102,6 +115,9 @@ impl Parts {
             Terminal::KIND => push(&mut self.terminals, found),
             File::KIND => push(&mut self.files, found),
             Credentials::KIND => push(&mut self.credentials, found),
+            Handlers::KIND => push(&mut self.handlers, found),
+            Places::KIND => push(&mut self.places, found),
+            Descriptors::KIND => push(&mut self.descriptors, found),
             Process::KIND => push(&mut self.processes, found),
             Thread::KIND => push(&mut self.threads, found),
             X86Registers::KIND => push(&mut self.x86_registers, found),
@@ -120,6 +136,9 @@ impl Parts {
             terminals: self.terminals,
             files: self.files,
             credentials: self.credentials,
+            handlers: self.handlers,
+            places: self.places,
+            descriptors: self.descriptors,
             processes: self.processes,
             threads: self.threads,
             x86_registers: self.x86_registers,

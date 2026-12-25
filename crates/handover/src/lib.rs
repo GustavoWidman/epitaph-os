@@ -7,10 +7,10 @@
 //! little-endian. Objects name each other by number, never by address. What a
 //! program can see has the form that Linux gave it.
 //!
-//! A kernel writes the present version of each section, and reads that and the
-//! [two before it](section::Reads). The version of a section goes up when its
-//! bytes change and at no other time. `tests/records` has an example of every
-//! version that is read.
+//! A kernel writes the present version of each section, and reads that and those
+//! before it that the section [says](section::Section::OLDEST). The version of a
+//! section goes up when its bytes change and at no other time. `tests/records`
+//! has an example of every version that is read.
 //!
 //! The record comes from another kernel, which may be wrong. A number that
 //! says how much follows is compared with what is there before any memory is
@@ -34,7 +34,7 @@ mod wire;
 
 use core::fmt;
 
-pub use check::Surroundings;
+pub use check::{copied_frames, Surroundings};
 pub use order::sort_by_key;
 pub use record::Record;
 pub use wire::Bytes;

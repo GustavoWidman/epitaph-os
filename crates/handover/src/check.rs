@@ -1,9 +1,15 @@
 //! Whether the objects of a record fit together. A kernel that builds from
-//! one which passes finds every object that another names, and no page or
-//! frame twice.
+//! one which passes finds every object that another names, no page twice, and
+//! no frame twice but where all that name it say that.
+
+use alloc::vec::Vec;
 
 use crate::{
-    parts::{Clock, Mapping, Owner, Process, Run, RunMarks, Runs, Space, Thread},
+    order::sort_by_key,
+    parts::{
+        Clock, Descriptors, GoesOn, Handlers, Life, Mapping, News, Owner, Process, Run, RunMarks,
+        Runs, Space, Thread,
+    },
     section::Section,
     Error, Record, Why, PAGE_SIZE,
 };
@@ -35,10 +41,14 @@ impl Record {
         each(&self.files, |file| {
             exists(&self.terminals, |at| at.number, file.terminal, NO_TERMINAL)
         })?;
-        if self.processes.first().is_none_or(|first| first.pid != 1) {
+        each(&self.handlers, check_handlers)?;
+        each(&self.descriptors, |table| self.check_descriptors(table))?;
+        let is_first = |first: &Process| first.pid == 1 && !matches!(first.life, Life::Ended(_));
+        if !self.processes.first().is_some_and(is_first) {
             return Err(Why::Value("no first process").of("record"));
         }
         each(&self.processes, |process| self.check_process(process))?;
+        self.check_who_has_threads()?;
         each(&self.threads, |thread| self.check_thread(thread))?;
         self.check_registers()?;
         self.check_frames(around.take)
@@ -50,6 +60,9 @@ impl Record {
         rising(&self.terminals, |terminal| terminal.number)?;
         rising(&self.files, |file| file.number)?;
         rising(&self.credentials, |credentials| credentials.number)?;
+        rising(&self.handlers, |handlers| handlers.number)?;
+        rising(&self.places, |places| places.number)?;
+        rising(&self.descriptors, |descriptors| descriptors.number)?;
         rising(&self.processes, |process| process.pid)?;
         rising(&self.threads, |thread| thread.tid)
     }
@@ -84,6 +97,8 @@ impl Record {
                 let pages = (end - start) / PAGE;
                 let last = mapping.first_page.checked_add(pages);
                 last.ok_or("a mapping past the end of all pages")?;
+            } else if mapping.is_shared {
+                return Err("a shared mapping of nothing");
             }
         }
         Ok(())
@@ -125,7 +140,7 @@ impl Record {
                 let pages = object.len.div_ceil(PAGE);
                 runs.runs.iter().try_for_each(|run| {
                     if run.marks != RunMarks::default() {
-                        return Err("a guard in an object");
+                        return Err("a marked page of an object");
                     }
                     match end_of(run.page, run)? <= pages {
                         true => Ok(()),
@@ -136,26 +151,57 @@ impl Record {
         }
     }
 
-    /// Each frame is there once, and is one that the old kernel kept.
+    /// Each frame is one that the old kernel kept, and is there once unless
+    /// everybody who has it says otherwise.
     fn check_frames(&self, take: &mut dyn FnMut(u64) -> bool) -> Result<(), Error> {
-        let wrong = |why| Why::Value(why).of(Runs::NAME);
-        for run in self.runs.iter().flat_map(|runs| &runs.runs) {
+        let wrong = |why: Why| why.of(Runs::NAME);
+        let mut taken = |mut frames: core::ops::Range<u64>| match frames.all(&mut *take) {
+            true => Ok(()),
+            false => Err(wrong(Why::Value(
+                "a frame that was not kept, or is there twice",
+            ))),
+        };
+        let runs = || self.runs.iter().flat_map(|runs| &runs.runs);
+        for run in runs() {
             if run.marks.contains(RunMarks::GUARD) {
-                if run.frame != 0 {
-                    return Err(wrong("a guard with a frame"));
+                if run.frame != 0 || run.marks != RunMarks::GUARD {
+                    return Err(wrong(Why::Value("a guard with a frame")));
                 }
                 continue;
             }
-            let end = end_of(run.frame, run).map_err(wrong)?;
-            if !(run.frame..end).all(&mut *take) {
-                return Err(wrong("a frame that was not kept, or is there twice"));
+            let end = end_of(run.frame, run).map_err(|why| wrong(Why::Value(why)))?;
+            if !run.marks.contains(RunMarks::COPIED) {
+                taken(run.frame..end)?;
             }
         }
-        Ok(())
+        copied_frames(runs().cloned())
+            .map_err(wrong)?
+            .into_iter()
+            .try_for_each(taken)
+    }
+
+    fn check_descriptors(&self, table: &Descriptors) -> Checked {
+        let descriptors = &table.descriptors;
+        if !descriptors.is_sorted_by(|one, next| one.number < next.number) {
+            return Err("descriptors out of order");
+        }
+        descriptors
+            .iter()
+            .try_for_each(|at| exists(&self.files, |file| file.number, at.file, "no such file"))
     }
 
     fn check_process(&self, process: &Process) -> Checked {
-        exists(&self.spaces, |at| at.number, process.space, NO_SPACE)?;
+        match process.life {
+            Life::Ended(_) if process.space != 0 => return Err("one that ended with memory"),
+            Life::Ended(_) => {}
+            Life::Runs | Life::Stopped(_) => {
+                exists(&self.spaces, |at| at.number, process.space, NO_SPACE)?;
+            }
+        }
+        let number = process.credentials;
+        exists(&self.credentials, |at| at.number, number, NO_CREDENTIALS)?;
+        let number = process.handlers;
+        exists(&self.handlers, |at| at.number, number, "no such handlers")?;
         if process.terminal != 0 {
             let number = process.terminal;
             exists(&self.terminals, |at| at.number, number, NO_TERMINAL)?;
@@ -163,27 +209,40 @@ impl Record {
         if process.tracer > 0 {
             exists(&self.processes, |at| at.pid, process.tracer, NO_PROCESS)?;
         }
-        self.check_parents(process)?;
-        if !self.threads.iter().any(|at| at.process == process.pid) {
-            return Err("a process without a thread");
+        if process.mother != 0 {
+            exists(&self.threads, |at| at.tid, process.mother, NO_THREAD)?;
         }
-        let signals = process.handlers.iter().map(|handler| handler.signal);
-        if !signals
-            .clone()
-            .all(|signal| (1..=SIGNALS).contains(&signal))
-        {
-            return Err("a handler of no signal");
+        let mut signals = [process.exit_signal, process.death_signal, 0, 0];
+        if let Life::Stopped(signal) = process.life {
+            signals[2] = signal;
         }
-        if !signals.is_sorted_by(|one, next| one < next) {
-            return Err("handlers out of order");
+        if let News::Stopped(signal) = process.news {
+            signals[3] = signal;
         }
-        let descriptors = &process.descriptors;
-        if !descriptors.is_sorted_by(|one, next| one.number < next.number) {
-            return Err("descriptors out of order");
+        if signals.iter().any(|&signal| signal > SIGNALS) {
+            return Err("no such signal");
         }
-        descriptors
-            .iter()
-            .try_for_each(|at| exists(&self.files, |file| file.number, at.file, "no such file"))
+        self.check_parents(process)
+    }
+
+    /// All processes have threads, but for those that ended.
+    fn check_who_has_threads(&self) -> Result<(), Error> {
+        let mut has_threads = list_of(self.processes.len()).map_err(|why| why.of(Process::NAME))?;
+        has_threads.resize(self.processes.len(), false);
+        for thread in &self.threads {
+            let place = (self.processes).binary_search_by_key(&thread.process, |at| at.pid);
+            let place = place.map_err(|_| Why::Value(NO_PROCESS).of(Thread::NAME))?;
+            has_threads[place] = true;
+        }
+        for (process, has_threads) in self.processes.iter().zip(has_threads) {
+            let why = match process.life {
+                Life::Ended(_) if has_threads => "one that ended with a thread",
+                Life::Runs | Life::Stopped(_) if !has_threads => "a process without a thread",
+                _ => continue,
+            };
+            return Err(Why::Value(why).of(Process::NAME));
+        }
+        Ok(())
     }
 
     /// The way up from `process` ends.
@@ -194,7 +253,11 @@ impl Record {
                 return Ok(());
             }
             let above = find(&self.processes, |at| at.pid, parent);
-            parent = above.ok_or(NO_PROCESS)?.parent;
+            let above = above.ok_or(NO_PROCESS)?;
+            if matches!(above.life, Life::Ended(_)) {
+                return Err("a parent that ended");
+            }
+            parent = above.parent;
         }
         match parent {
             0 => Ok(()),
@@ -203,18 +266,28 @@ impl Record {
     }
 
     fn check_thread(&self, thread: &Thread) -> Checked {
-        exists(&self.processes, |at| at.pid, thread.process, NO_PROCESS)?;
         let is_first = thread.tid == thread.process;
         if !is_first && find(&self.processes, |at| at.pid, thread.tid).is_some() {
             return Err("the number of another process");
         }
         let number = thread.credentials;
-        exists(
-            &self.credentials,
-            |at| at.number,
-            number,
-            "no such credentials",
-        )
+        exists(&self.credentials, |at| at.number, number, NO_CREDENTIALS)?;
+        let number = thread.places;
+        exists(&self.places, |at| at.number, number, "no such places")?;
+        let number = thread.descriptors;
+        exists(&self.descriptors, |at| at.number, number, "no such table")?;
+        let GoesOn::BehindChild(child) = thread.goes_on else {
+            return Ok(());
+        };
+        exists(&self.threads, |at| at.tid, child, NO_THREAD)?;
+        let mut waiting = self.threads.iter();
+        if waiting.any(|at| at.tid != thread.tid && at.goes_on == thread.goes_on) {
+            return Err("two that wait for one child");
+        }
+        match child == thread.tid {
+            true => Err("one that waits for itself"),
+            false => Ok(()),
+        }
     }
 
     /// Every thread has registers, all of them those of one CPU's.
@@ -238,6 +311,44 @@ const NO_OBJECT: &str = "no such object";
 const NO_SPACE: &str = "no such address space";
 const NO_TERMINAL: &str = "no such terminal";
 const NO_PROCESS: &str = "no such process";
+const NO_THREAD: &str = "no such thread";
+const NO_CREDENTIALS: &str = "no such credentials";
+
+/// The frames of the `runs` that several address spaces may have, by number,
+/// in rising order and each only once.
+pub fn copied_frames(
+    runs: impl Iterator<Item = Run> + Clone,
+) -> Result<Vec<core::ops::Range<u64>>, Why> {
+    let copied = runs.filter(|run| run.marks.contains(RunMarks::COPIED));
+    let mut all = list_of(copied.clone().count())?;
+    all.extend(copied.map(|run| run.frame..run.frame.saturating_add(run.count.into())));
+    sort_by_key(&mut all, |frames| frames.start);
+    let mut next = 0;
+    for frames in &mut all {
+        frames.start = frames.start.max(next);
+        next = next.max(frames.end);
+    }
+    all.retain(|frames| !frames.is_empty());
+    Ok(all)
+}
+
+/// An empty list with room for `count`.
+fn list_of<T>(count: usize) -> Result<Vec<T>, Why> {
+    let mut list = Vec::new();
+    list.try_reserve_exact(count).map_err(|_| Why::NoMemory)?;
+    Ok(list)
+}
+
+fn check_handlers(table: &Handlers) -> Checked {
+    let signals = || table.handlers.iter().map(|handler| handler.signal);
+    if signals().any(|signal| !(1..=SIGNALS).contains(&signal)) {
+        return Err("a handler of no signal");
+    }
+    match signals().is_sorted_by(|one, next| one < next) {
+        true => Ok(()),
+        false => Err("handlers out of order"),
+    }
+}
 
 /// Looks at all of `sections` and names the first that is wrong.
 fn each<T: Section>(sections: &[T], check: impl FnMut(&T) -> Checked) -> Result<(), Error> {
@@ -287,7 +398,12 @@ fn is_mapped(space: &Space, run: &Run) -> Checked {
     let mappings = &space.mappings;
     let after = mappings.partition_point(|mapping| mapping.start / PAGE <= run.page);
     match after.checked_sub(1).map(|at| &mappings[at]) {
-        Some(mapping) if end <= mapping.end / PAGE => Ok(()),
+        Some(mapping) if end <= mapping.end / PAGE => {
+            match mapping.is_shared && run.marks != RunMarks::GUARD {
+                true => Err("a page of its own in a shared mapping"),
+                false => Ok(()),
+            }
+        }
         _ => Err("a page outside the mappings"),
     }
 }

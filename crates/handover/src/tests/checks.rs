@@ -1,4 +1,4 @@
-use alloc::{string::ToString, vec};
+use alloc::{string::ToString, vec, vec::Vec};
 
 use super::sample;
 use crate::{parts::*, Record};
@@ -22,7 +22,7 @@ fn the_samples_fit() {
 
 #[test]
 fn numbers_name_one_object() {
-    let twice = after(|record| record.spaces.push(record.spaces[0].clone()));
+    let twice = after(|record| record.spaces.push(record.spaces[1].clone()));
     assert_eq!(twice, "address space: numbers out of order");
     let none = after(|record| record.terminals[0].number = 0);
     assert_eq!(none, "terminal: numbers out of order");
@@ -32,13 +32,13 @@ type Damage = fn(&mut Record);
 
 #[test]
 fn what_is_named_is_there() {
-    let cases: [(&str, Damage); 10] = [
+    let cases: [(&str, Damage); 17] = [
         ("address space: no such object", |record| {
-            record.spaces[0].mappings[0].object = 3
+            record.spaces[0].mappings[0].object = 4
         }),
         ("pages: no such address space", |record| {
             record.runs.insert(
-                2,
+                3,
                 Runs {
                     owner: Owner::Space(9),
                     runs: vec![],
@@ -49,7 +49,7 @@ fn what_is_named_is_there() {
             record.files[1].terminal = 2
         }),
         ("process: no such address space", |record| {
-            record.processes[0].space = 2
+            record.processes[0].space = 3
         }),
         ("process: no such terminal", |record| {
             record.processes[0].terminal = 2
@@ -60,14 +60,35 @@ fn what_is_named_is_there() {
         ("process: no such process", |record| {
             record.processes[0].tracer = 7
         }),
-        ("process: no such file", |record| {
-            record.processes[0].descriptors[3].file = 3
+        ("process: no such credentials", |record| {
+            record.processes[2].credentials = 2
+        }),
+        ("process: no such handlers", |record| {
+            record.processes[0].handlers = 2
+        }),
+        ("process: no such thread", |record| {
+            record.processes[1].mother = 3
+        }),
+        ("descriptors: no such file", |record| {
+            record.descriptors[0].descriptors[3].file = 3
         }),
         ("thread: no such credentials", |record| {
             record.threads[0].credentials = 2
         }),
-        ("process: a process without a thread", |record| {
-            record.threads[0].process = 2
+        ("thread: no such places", |record| {
+            record.threads[1].places = 2
+        }),
+        ("thread: no such table", |record| {
+            record.threads[1].descriptors = 2
+        }),
+        ("thread: no such thread", |record| {
+            record.threads[2].goes_on = GoesOn::BehindChild(3)
+        }),
+        ("thread: no such process", |record| {
+            record.threads[1].process = 7
+        }),
+        ("address space: a shared mapping of nothing", |record| {
+            record.spaces[0].mappings[4].object = 0
         }),
     ];
     for (wanted, change) in cases {
@@ -77,8 +98,10 @@ fn what_is_named_is_there() {
 
 #[test]
 fn the_first_process_is_there() {
-    let none = after(|record| record.processes.clear());
-    assert_eq!(none, "record: no first process");
+    let wanted = "record: no first process";
+    assert_eq!(after(|record| record.processes.clear()), wanted);
+    let ended = after(|record| record.processes[0].life = Life::Ended(0));
+    assert_eq!(ended, wanted);
 }
 
 #[test]
@@ -100,24 +123,21 @@ fn pages_have_a_place() {
     let run = |runs: usize, at: usize, change: fn(&mut Run)| {
         after(move |record| change(&mut record.runs[runs].runs[at]))
     };
-    assert_eq!(
-        run(0, 1, |run| run.page = 0x402),
-        "pages: pages out of order"
-    );
-    assert_eq!(run(0, 1, |run| run.count = 0), "pages: pages out of order");
+    let order = "pages: pages out of order";
+    assert_eq!(run(0, 1, |run| run.page = 0x402), order);
+    assert_eq!(run(0, 1, |run| run.count = 0), order);
     // The first pages of the second part follow those of the first.
-    assert_eq!(
-        run(1, 0, |run| run.page = 0x501),
-        "pages: pages out of order"
-    );
+    assert_eq!(run(1, 0, |run| run.page = 0x502), order);
     let outside = "pages: a page outside the mappings";
     assert_eq!(run(0, 0, |run| run.page = 0x3ff), outside);
-    assert_eq!(run(0, 1, |run| run.count = 5), outside);
+    assert_eq!(run(0, 2, |run| run.count = 4), outside);
+    let shared = after(|record| record.runs[2].runs[1].page = 0x6_1000);
+    assert_eq!(shared, "pages: a page of its own in a shared mapping");
     let past = "pages: a page past the end of its object";
-    assert_eq!(run(2, 0, |run| run.count = 4), past);
+    assert_eq!(run(3, 0, |run| run.count = 4), past);
     let far = "pages: a run past the end of all pages";
     assert_eq!(run(1, 2, |run| run.page = u64::MAX), far);
-    let owners = after(|record| record.runs.swap(0, 3));
+    let owners = after(|record| record.runs.swap(0, 4));
     assert_eq!(owners, "pages: owners out of order");
 }
 
@@ -127,15 +147,62 @@ fn frames_have_one_owner() {
         after(move |record| change(&mut record.runs[runs].runs[at]))
     };
     let free = "pages: a frame that was not kept, or is there twice";
-    assert_eq!(run(2, 0, |run| run.frame = 0x10e), free);
-    assert_eq!(run(2, 0, |run| run.frame = 0x1fe), free);
-    assert_eq!(run(2, 0, |run| run.frame = 0), free);
+    assert_eq!(run(3, 0, |run| run.frame = 0x10e), free);
+    assert_eq!(run(3, 0, |run| run.frame = 0x1fe), free);
+    assert_eq!(run(3, 0, |run| run.frame = 0), free);
     let far = "pages: a run past the end of all pages";
-    assert_eq!(run(2, 0, |run| run.frame = u64::MAX), far);
+    assert_eq!(run(3, 0, |run| run.frame = u64::MAX), far);
     let guard = "pages: a guard with a frame";
     assert_eq!(run(1, 1, |run| run.frame = 0x1f0), guard);
-    let object = "pages: a guard in an object";
-    assert_eq!(run(2, 0, |run| run.marks = RunMarks::GUARD), object);
+    let object = "pages: a marked page of an object";
+    assert_eq!(run(3, 0, |run| run.marks = RunMarks::GUARD), object);
+    assert_eq!(run(3, 0, |run| run.marks = RunMarks::COPIED), object);
+}
+
+/// Both address spaces have frame 0x120.
+#[test]
+fn copied_frames_have_several_owners() {
+    let marks = |marks: [RunMarks; 2]| {
+        after(move |record| {
+            record.runs[0].runs[1].marks = marks[0];
+            record.runs[2].runs[0].marks = marks[1];
+        })
+    };
+    let (own, copied) = (RunMarks::default(), RunMarks::COPIED);
+    let twice = "pages: a frame that was not kept, or is there twice";
+    assert_eq!(marks([copied, copied]), "fits");
+    assert_eq!(marks([copied, own]), twice);
+    assert_eq!(marks([own, own]), twice);
+    let lost = after(|record| {
+        record.runs[0].runs[1].frame = 0x1ff;
+        record.runs[2].runs[0].frame = 0x200;
+    });
+    assert_eq!(lost, twice);
+}
+
+#[test]
+fn copied_frames_are_told_once() {
+    let runs = [
+        (5, 3, true),
+        (6, 1, true),
+        (7, 4, true),
+        (20, 1, true),
+        (9, 9, false),
+    ];
+    let runs = runs.map(|(frame, count, is_copied)| Run {
+        page: 0,
+        frame,
+        count,
+        marks: match is_copied {
+            true => RunMarks::COPIED,
+            false => RunMarks::default(),
+        },
+    });
+    let frames = crate::copied_frames(runs.into_iter()).unwrap();
+    assert_eq!(
+        frames.into_iter().flatten().collect::<Vec<_>>(),
+        [5, 6, 7, 8, 9, 10, 20]
+    );
 }
 
 #[test]
@@ -157,11 +224,13 @@ fn family(record: &mut Record, parents: [i32; 3]) {
         record.processes.push(Process {
             pid,
             parent,
+            mother: 0,
             ..process.clone()
         });
         record.threads.push(Thread {
             tid: pid,
             process: pid,
+            goes_on: GoesOn::InUserMode,
             ..thread.clone()
         });
         record.x86_registers.push(X86Registers {
@@ -184,16 +253,6 @@ fn parents_make_no_circle() {
 
 #[test]
 fn a_thread_has_no_number_of_another_process() {
-    let second = after(|record| {
-        let thread = record.threads[0].clone();
-        record.threads.push(Thread { tid: 2, ..thread });
-        let registers = record.x86_registers[0].clone();
-        record.x86_registers.push(X86Registers {
-            thread: 2,
-            ..registers
-        });
-    });
-    assert_eq!(second, "fits");
     let swapped = after(|record| {
         family(record, [0, 1, 1]);
         (record.threads[1].process, record.threads[2].process) = (3, 2);
@@ -202,17 +261,57 @@ fn a_thread_has_no_number_of_another_process() {
 }
 
 #[test]
-fn lists_of_a_process_are_in_order() {
-    let handlers = "process: handlers out of order";
+fn who_ended_has_nothing_left() {
+    let life = |place: usize, life: Life| {
+        after(move |record| {
+            record.processes[place].space = u32::from(life == Life::Runs);
+            record.processes[place].life = life;
+        })
+    };
+    let ended = "process: one that ended with a thread";
+    assert_eq!(life(1, Life::Ended(0)), ended);
+    let runs = "process: a process without a thread";
+    assert_eq!(life(2, Life::Runs), runs);
+    let memory = after(|record| record.processes[2].space = 2);
+    assert_eq!(memory, "process: one that ended with memory");
+    let parent = after(|record| record.processes[1].parent = 3);
+    assert_eq!(parent, "process: a parent that ended");
+}
+
+#[test]
+fn a_child_lets_one_other_go_on() {
+    let waits = |place: usize, child| {
+        after(move |record| record.threads[place].goes_on = GoesOn::BehindChild(child))
+    };
+    assert_eq!(waits(0, 2), "thread: two that wait for one child");
+    assert_eq!(waits(2, 4), "thread: one that waits for itself");
+}
+
+#[test]
+fn signals_have_numbers() {
+    let wanted = "process: no such signal";
+    let cases: [Damage; 4] = [
+        |record| record.processes[1].exit_signal = 65,
+        |record| record.processes[1].death_signal = 65,
+        |record| record.processes[1].life = Life::Stopped(65),
+        |record| record.processes[1].news = News::Stopped(65),
+    ];
+    for change in cases {
+        assert_eq!(after(change), wanted);
+    }
+}
+
+#[test]
+fn tables_are_in_order() {
     let twice = |record: &mut Record| {
-        let handlers = &mut record.processes[0].handlers;
+        let handlers = &mut record.handlers[0].handlers;
         handlers.push(handlers[0].clone());
     };
-    assert_eq!(after(twice), handlers);
-    let none = after(|record| record.processes[0].handlers[0].signal = 65);
-    assert_eq!(none, "process: a handler of no signal");
-    let descriptors = after(|record| record.processes[0].descriptors.swap(0, 1));
-    assert_eq!(descriptors, "process: descriptors out of order");
+    assert_eq!(after(twice), "signal handlers: handlers out of order");
+    let none = after(|record| record.handlers[0].handlers[0].signal = 65);
+    assert_eq!(none, "signal handlers: a handler of no signal");
+    let descriptors = after(|record| record.descriptors[0].descriptors.swap(0, 1));
+    assert_eq!(descriptors, "descriptors: descriptors out of order");
 }
 
 #[test]

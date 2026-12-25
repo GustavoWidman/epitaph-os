@@ -12,9 +12,6 @@ use crate::{
 /// notice.
 const REQUIRED: u16 = 1;
 
-/// How many versions before the present one a kernel reads.
-const OLDER: u16 = 2;
-
 /// The most bytes of an object. They are in one piece of memory while they
 /// are written, and what is read from them may be. The next kernel reads when
 /// there is no way back, so it must not need a piece that is hard to find.
@@ -28,6 +25,8 @@ pub trait Section: Field {
     const NAME: &'static str;
     /// Goes up when the bytes change, and at no other time.
     const VERSION: u16;
+    /// The first version that [`Section::older`] reads, if it reads any.
+    const OLDEST: u16 = Self::VERSION;
 
     /// Reads an older version, and gives what it did not have the value that
     /// says so.
@@ -38,10 +37,7 @@ pub trait Section: Field {
     const READS: Reads = Reads {
         kind: Self::KIND,
         name: Self::NAME,
-        oldest: match Self::VERSION > OLDER {
-            true => Self::VERSION - OLDER,
-            false => 1,
-        },
+        oldest: Self::OLDEST,
         newest: Self::VERSION,
     };
 }

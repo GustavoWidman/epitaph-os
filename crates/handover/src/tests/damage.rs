@@ -100,47 +100,40 @@ fn try_to_read(bytes: &[u8], seen: &mut Seen) {
     }
 }
 
-#[test]
-fn records_cut_off_anywhere() {
-    for record in sample::both() {
-        let (bytes, _) = written(&record);
-        let mut seen = Seen::default();
-        for end in 0..bytes.len() {
-            try_to_read(&bytes[..end], &mut seen);
-        }
-        // Only what ends where a section does is a record, and the registers
-        // are the last section.
-        assert_eq!(seen.passed, 0);
-    }
-}
-
-#[test]
-fn records_with_any_byte_changed() {
-    for record in sample::both() {
-        let (mut bytes, _) = written(&record);
-        let mut seen = Seen::default();
-        for at in 0..bytes.len() {
-            let byte = bytes[at];
-            for changed in [byte ^ 1, byte ^ 0x80, 0, 0xff] {
-                bytes[at] = changed;
-                try_to_read(&bytes, &mut seen);
-            }
-            bytes[at] = byte;
-        }
-        // Most bytes are values, of which any will do.
-        assert!(seen.read > bytes.len());
-        assert!(seen.passed < seen.read);
-    }
-}
-
-#[test]
-fn records_with_random_damage() {
-    const ROUNDS: usize = 100_000;
-    let clean = sample::both().map(|record| written(&record).0);
-    let mut random = Random(0x5EED_0280);
+fn cut_off_anywhere(record: &Record) {
+    let (bytes, _) = written(record);
     let mut seen = Seen::default();
-    for round in 0..ROUNDS {
-        let mut bytes = clean[round % 2].clone();
+    for end in 0..bytes.len() {
+        try_to_read(&bytes[..end], &mut seen);
+    }
+    // Only what ends where a section does is a record, and the registers are
+    // the last section.
+    assert_eq!(seen.passed, 0);
+}
+
+fn any_byte_changed(record: &Record) {
+    let (mut bytes, _) = written(record);
+    let mut seen = Seen::default();
+    for at in 0..bytes.len() {
+        let byte = bytes[at];
+        for changed in [byte ^ 1, byte ^ 0x80, 0, 0xff] {
+            bytes[at] = changed;
+            try_to_read(&bytes, &mut seen);
+        }
+        bytes[at] = byte;
+    }
+    // Most bytes are values, of which any will do.
+    assert!(seen.read > bytes.len());
+    assert!(seen.passed < seen.read);
+}
+
+fn random_damage(record: &Record, seed: u64) {
+    const ROUNDS: usize = 25_000;
+    let (clean, _) = written(record);
+    let mut random = Random(seed);
+    let mut seen = Seen::default();
+    for _ in 0..ROUNDS {
+        let mut bytes = clean.clone();
         for _ in 0..=random.below(3) {
             let at = random.below(bytes.len() - 8);
             let len = 1 + random.below(8);
@@ -163,6 +156,27 @@ fn records_with_random_damage() {
         try_to_read(&bytes, &mut seen);
     }
     assert!(seen.read > 0 && seen.read < ROUNDS);
+}
+
+/// One test for each, so that they run side by side.
+macro_rules! damaged {
+    ($($name:ident: $damage:expr;)*) => {$(
+        #[test]
+        fn $name() {
+            $damage
+        }
+    )*};
+}
+
+damaged! {
+    x86_records_cut_off: cut_off_anywhere(&sample::x86());
+    aarch64_records_cut_off: cut_off_anywhere(&sample::aarch64());
+    x86_records_with_a_changed_byte: any_byte_changed(&sample::x86());
+    aarch64_records_with_a_changed_byte: any_byte_changed(&sample::aarch64());
+    x86_records_with_random_damage: random_damage(&sample::x86(), 0x5EED_0280);
+    more_x86_records_with_random_damage: random_damage(&sample::x86(), 0x5EED_0281);
+    aarch64_records_with_random_damage: random_damage(&sample::aarch64(), 0x5EED_0282);
+    more_aarch64_records_with_random_damage: random_damage(&sample::aarch64(), 0x5EED_0283);
 }
 
 #[test]

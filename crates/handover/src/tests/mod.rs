@@ -5,13 +5,13 @@ mod examples;
 mod note;
 mod order;
 mod pages;
-mod sample;
+pub mod sample;
 
 use alloc::vec::Vec;
 
 use crate::{
     parts::Runs,
-    section::{Sink, Sum, MOST_BYTES},
+    section::{Section, Sink, Sum, MOST_BYTES},
     Error, Record, Why,
 };
 
@@ -66,6 +66,22 @@ fn an_unknown_section_may_be_left_out_if_it_says_so() {
     assert_eq!(error.to_string(), "a section's head: unknown kind 99");
 }
 
+/// Whatever names another object comes after it, whichever kind has the lower
+/// number.
+#[test]
+fn sections_have_an_order() {
+    let (bytes, _) = written(&sample::x86());
+    // The first two sections trade places.
+    let len =
+        |at: usize| 16 + u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap()) as usize;
+    let (first, second) = (len(0), len(len(0)));
+    let mut changed = bytes[first..first + second].to_vec();
+    changed.extend_from_slice(&bytes[..first]);
+    changed.extend_from_slice(&bytes[first + second..]);
+    let error = Record::parse(&changed).unwrap_err().to_string();
+    assert_eq!(error, "record: sections out of order");
+}
+
 #[test]
 fn only_versions_in_reach_are_read() {
     let (mut bytes, _) = written(&sample::x86());
@@ -116,7 +132,7 @@ fn a_longer_section_is_not_read() {
     let head = |len: usize| {
         let mut bytes = alloc::vec![0; 16 + len];
         bytes[0] = 5;
-        bytes[4] = 1;
+        bytes[4] = Runs::VERSION as u8;
         bytes[6] = 1;
         bytes[8..16].copy_from_slice(&(len as u64).to_le_bytes());
         Record::parse(&bytes).unwrap_err().to_string()

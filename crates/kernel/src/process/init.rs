@@ -88,20 +88,26 @@ fn start_first(left: Option<Record>, vfs: &Vfs, rdinit: Option<&'static str>) {
     }
 }
 
-/// Has the first process go on that the last kernel left in `record`. There is
-/// no way back: its memory is nowhere else.
+/// Has the processes go on that the last kernel left in `record`. There is no
+/// way back: their memory is nowhere else.
 fn go_on(record: Record, vfs: &Vfs) {
-    // Each frame has one owner so far, for the one place that names it.
+    // Each frame has one owner so far, for whoever asks for it.
     let mut own = |frame, kind| memory::charge(frame, kind);
-    let arrived = match arrive::first(&record, vfs, &mut own) {
+    let arrived = match arrive::all(&record, vfs, &mut own) {
         Ok(arrived) => arrived,
         Err(error) => crate::fail(format_args!("cannot go on with the programs: {error}")),
     };
-    vdso::keep(arrived.objects.all());
+    vdso::keep(arrived.objects.kept());
     pid::set_next(record.machine.next_pid);
-    let task = arrived.enter();
-    log!(Info, "Epitaph goes on with its first process");
-    sched::wake(&task);
+    let threads = arrived.enter(&record);
+    log!(
+        Info,
+        "Epitaph goes on with {} processes and {} threads",
+        record.processes.len(),
+        threads.len()
+    );
+    drop(record);
+    threads.iter().for_each(sched::wake);
 }
 
 /// A process of root's without a parent, in the address space `mm` if it is to

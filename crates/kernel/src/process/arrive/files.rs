@@ -1,89 +1,85 @@
-//! The descriptors of a process, the files behind them, and the terminals
-//! behind those.
+//! The tables of descriptors, the files behind them, and the terminals behind
+//! those.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc;
 
 use ::cred::Cred;
 use abi::{OpenFlags, AT_FDCWD};
-use handover::{parts, Record, Why};
+use handover::{parts, Record};
 use vfs::{Caller, Dev, FdTable, FsContext, OpenFile, Vfs};
 
-use super::{wrong, Made};
+use super::{wrong, Made, Numbered};
 use crate::{
     exec::HOST_PERSONALITY,
-    kexec::memory::list_of,
     process::limits::RLIMIT_NOFILE,
     terminal::{console, Terminal, TerminalFile},
 };
 
-/// The terminals of a record, by their numbers.
-pub struct Terminals(Vec<(u32, Arc<Terminal>)>);
+/// The terminals of a record.
+pub struct Terminals(Numbered<Arc<Terminal>>);
 
 impl Terminals {
     /// This kernel finds the lines out of the machine anew. The record has the
     /// device number of each.
     pub fn of(record: &Record) -> Made<Terminals> {
-        let mut found = list_of(record.terminals.len()).map_err(|_| Why::NoMemory)?;
-        for left in &record.terminals {
+        let line = |left: &parts::Terminal| {
             let terminal = console::line(Dev::decode(left.device));
-            let terminal = terminal.ok_or(wrong("a line that is not there"))?;
-            found.push((left.number, terminal));
-        }
-        Ok(Terminals(found))
+            terminal.ok_or(wrong("a line that is not there"))
+        };
+        Numbered::of(&record.terminals, |left| left.number, line).map(Terminals)
     }
 
-    pub fn get(&self, number: u32) -> Option<&Arc<Terminal>> {
-        let mut all = self.0.iter();
-        all.find_map(|(own, terminal)| (*own == number).then_some(terminal))
+    pub fn get(&self, number: u32) -> Made<Arc<Terminal>> {
+        self.0.get(number)
     }
 
-    /// Gives each the state that it had. Once the files on it are open, as one
-    /// may keep others from that.
+    /// Gives each the state that it had.
     pub fn go_on(&self, record: &Record) -> Made<()> {
-        for ((_, terminal), left) in self.0.iter().zip(&record.terminals) {
+        for ((_, terminal), left) in self.0 .0.iter().zip(&record.terminals) {
             terminal.go_on_as(left).map_err(wrong)?;
         }
         Ok(())
     }
 }
 
-/// The descriptors of `process`, whose files have their names from `fs`.
-pub fn table(
-    record: &Record,
-    process: &parts::Process,
-    terminals: &Terminals,
-    vfs: &Vfs,
-    fs: &FsContext,
-) -> Made<FdTable> {
-    // The limit may be below a descriptor that was open before it.
-    let files = FdTable::new(u32::MAX);
-    let mut open: Vec<Arc<OpenFile>> = list_of(record.files.len()).map_err(|_| Why::NoMemory)?;
-    // It had them open, whatever it may open as who it is.
+/// The open files of `record` in the tree `vfs`.
+pub fn open(record: &Record, terminals: &Terminals, vfs: &Vfs) -> Made<Numbered<Arc<OpenFile>>> {
+    // Somebody had them open, whatever that one may open as who it is.
     let caller = Caller {
-        fs,
-        files: &files,
+        fs: &FsContext::new(vfs.root()),
+        files: &FdTable::new(0),
         cred: &Arc::new(Cred::root()),
     };
-    for left in &record.files {
-        open.push(opened(left, terminals, vfs, &caller)?);
-    }
-    for descriptor in &process.descriptors {
+    Numbered::of(
+        &record.files,
+        |left| left.number,
+        |left| opened(left, terminals, vfs, &caller),
+    )
+}
+
+/// The table `left`, whose descriptors name some of `files`.
+pub fn table(left: &parts::Descriptors, files: &Numbered<Arc<OpenFile>>) -> Made<FdTable> {
+    // The limit may be below a descriptor that was open before it.
+    let table = FdTable::new(u32::MAX);
+    for descriptor in &left.descriptors {
         // Without `..`, as whoever adds a field has to see to it here.
         let parts::Descriptor {
             number,
             is_closed_by_exec,
             file,
         } = *descriptor;
-        let place = record.files.iter().position(|left| left.number == file);
-        let file = open[place.ok_or(wrong("no such file"))?].clone();
         let number = i32::try_from(number).map_err(|_| wrong("no such descriptor"))?;
-        files
-            .insert_at(number, file, is_closed_by_exec)
+        table
+            .insert_at(number, files.get(file)?, is_closed_by_exec)
             .map_err(|_| wrong("no place for a descriptor"))?;
     }
+    Ok(table)
+}
+
+/// Gives `table` the limit of `process`, which has it.
+pub fn set_limit(table: &FdTable, process: &parts::Process) {
     let [limit, _] = process.limits[RLIMIT_NOFILE];
-    files.set_limit(u32::try_from(limit).unwrap_or(u32::MAX));
-    Ok(files)
+    table.set_limit(u32::try_from(limit).unwrap_or(u32::MAX));
 }
 
 fn opened(
@@ -104,8 +100,8 @@ fn opened(
     let file = file.map_err(|_| wrong("one that does not open"))?;
     let on_terminal = file.ops_as::<TerminalFile>();
     let own = on_terminal.as_deref().map(TerminalFile::terminal);
-    match (own, terminals.get(*terminal)) {
-        (Some(own), Some(wanted)) if Arc::ptr_eq(own, wanted) => Ok(file),
+    match own {
+        Some(own) if Arc::ptr_eq(own, &terminals.get(*terminal)?) => Ok(file),
         _ => Err(wrong("one that is on another terminal")),
     }
 }
