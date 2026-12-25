@@ -1,5 +1,6 @@
 //! The frame around each object: a kind, a version and a length.
 
+use alloc::vec::Vec;
 use core::fmt;
 
 use crate::{
@@ -127,6 +128,65 @@ crate::wire::fields! {
     }
 }
 
+/// The bytes of a record that are yet to read, in the pieces of memory that
+/// they are in.
+pub struct Source<'a, I> {
+    pieces: I,
+    piece: &'a [u8],
+    /// The part that was read last, if it is in more than one of them.
+    joined: Vec<u8>,
+}
+
+impl<'a, I: Iterator<Item = &'a [u8]>> Source<'a, I> {
+    pub fn new(pieces: I) -> Self {
+        Self {
+            pieces,
+            piece: &[],
+            joined: Vec::new(),
+        }
+    }
+
+    /// Whether there are no more bytes.
+    pub fn is_at_end(&mut self) -> bool {
+        while self.piece.is_empty() {
+            let Some(piece) = self.pieces.next() else {
+                return true;
+            };
+            self.piece = piece;
+        }
+        false
+    }
+
+    fn take(&mut self, len: usize) -> Result<&[u8], Why> {
+        if len != 0 && self.is_at_end() {
+            return Err(Why::CutOff);
+        }
+        if let Some((taken, rest)) = self.piece.split_at_checked(len) {
+            self.piece = rest;
+            return Ok(taken);
+        }
+        self.joined.clear();
+        while self.joined.len() < len {
+            if self.is_at_end() {
+                return Err(Why::CutOff);
+            }
+            let count = self.piece.len().min(len - self.joined.len());
+            let (part, rest) = self.piece.split_at(count);
+            let read = self.joined.len();
+            if self.joined.capacity() - read < count {
+                // At most twice what is there, whatever the length says, and
+                // never more than that.
+                let more = read.max(count).min(len - read);
+                let room = self.joined.try_reserve_exact(more);
+                room.map_err(|_| Why::NoMemory)?;
+            }
+            self.joined.extend_from_slice(part);
+            self.piece = rest;
+        }
+        Ok(&self.joined)
+    }
+}
+
 /// One section of a record, whose body nobody has read yet.
 pub struct Found<'a> {
     pub kind: u32,
@@ -137,12 +197,14 @@ pub struct Found<'a> {
 
 impl<'a> Found<'a> {
     /// Takes the next section off `record`.
-    pub fn next(record: &mut Input<'a>) -> Result<Self, Error> {
+    pub fn next<'b>(
+        record: &'a mut Source<'b, impl Iterator<Item = &'b [u8]>>,
+    ) -> Result<Self, Error> {
         Self::take(record).map_err(|why| why.of("a section's head"))
     }
 
-    fn take(record: &mut Input<'a>) -> Result<Self, Why> {
-        let head = Head::get(record)?;
+    fn take<'b>(record: &'a mut Source<'b, impl Iterator<Item = &'b [u8]>>) -> Result<Self, Why> {
+        let head = Head::get(&mut Input::new(record.take(Head::LEAST)?))?;
         if head.flags & !REQUIRED != 0 {
             return Err(Why::Value("unknown flags"));
         }

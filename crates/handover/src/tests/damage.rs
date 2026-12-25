@@ -8,20 +8,23 @@ use std::{
     cell::Cell,
 };
 
-use super::{sample, written};
-use crate::Record;
+use super::{parse, sample, with_runs, written};
+use crate::{parts::Runs, Record};
 
-/// Counts what each thread allocates.
+/// Counts what each thread allocates, and keeps how much it was at most in one
+/// piece.
 struct Counting;
 
 thread_local! {
     static ALLOCATED: Cell<usize> = const { Cell::new(0) };
+    static LARGEST: Cell<usize> = const { Cell::new(0) };
 }
 
 // SAFETY: the system's allocator does everything.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let _ = ALLOCATED.try_with(|sum| sum.set(sum.get() + layout.size()));
+        let _ = LARGEST.try_with(|most| most.set(most.get().max(layout.size())));
         // SAFETY: the caller sees to what the other one asks for.
         unsafe { System.alloc(layout) }
     }
@@ -61,6 +64,10 @@ impl Random {
     }
 }
 
+/// How long the pieces are that a record is in. Its sections begin anywhere in
+/// them, and most end in another one, as those of a record in pages do.
+const PIECE: usize = 100;
+
 /// How often the record was read, and how often it even passed the checks.
 #[derive(Default)]
 struct Seen {
@@ -84,12 +91,13 @@ fn required(mut record: &[u8]) -> Vec<u8> {
 
 fn try_to_read(bytes: &[u8], seen: &mut Seen) {
     let before = ALLOCATED.get();
-    let record = Record::parse(bytes);
+    let record = Record::parse(bytes.chunks(PIECE));
     let checked = record.as_ref().map(sample::check);
     let allocated = ALLOCATED.get() - before;
     let most = 4096 + 16 * bytes.len();
     assert!(allocated <= most, "{allocated} bytes for {}", bytes.len());
     let passed = matches!(checked, Ok(Ok(())));
+    assert!(record == parse(bytes), "the pieces make a difference");
     if let Ok(record) = record {
         assert!(
             written(&record).0 == required(bytes),
@@ -178,6 +186,20 @@ damaged! {
     more_x86_records_with_random_damage: random_damage(&sample::x86(), 0x5EED_0281);
     aarch64_records_with_random_damage: random_damage(&sample::aarch64(), 0x5EED_0282);
     more_aarch64_records_with_random_damage: random_damage(&sample::aarch64(), 0x5EED_0283);
+}
+
+/// Free memory may be in small pieces by then, and there is no way back.
+#[test]
+fn a_long_record_takes_no_large_block() {
+    let mut record = with_runs(Runs::MOST);
+    record.runs = vec![record.runs[0].clone(); 8];
+    let (bytes, sum) = written(&record);
+    drop(record);
+    LARGEST.set(0);
+    let record = Record::read(bytes.chunks(4096), sum);
+    let largest = LARGEST.get();
+    assert_eq!(record.unwrap().runs.len(), 8);
+    assert!(bytes.len() > 7 << 20 && largest < 2 << 20, "{largest}");
 }
 
 #[test]

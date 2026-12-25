@@ -8,6 +8,7 @@ mod pages;
 pub mod sample;
 
 use alloc::vec::Vec;
+use core::iter;
 
 use crate::{
     parts::Runs,
@@ -31,12 +32,20 @@ fn written(record: &Record) -> (Vec<u8>, Sum) {
     (whole.0, sum)
 }
 
+fn read(bytes: &[u8], sum: Sum) -> Result<Record, Error> {
+    Record::read(iter::once(bytes), sum)
+}
+
+fn parse(bytes: &[u8]) -> Result<Record, Error> {
+    Record::parse(iter::once(bytes))
+}
+
 #[test]
 fn a_record_comes_back_as_it_was() {
     for record in sample::both() {
         let (bytes, sum) = written(&record);
         assert_eq!(sum, Sum::of(&bytes));
-        assert_eq!(Record::read(&bytes, sum), Ok(record));
+        assert_eq!(read(&bytes, sum), Ok(record));
     }
 }
 
@@ -48,10 +57,26 @@ fn a_record_that_changed_is_refused() {
         why: Why::Checksum,
     });
     bytes[100] ^= 1;
-    assert_eq!(Record::read(&bytes, sum), changed);
+    assert_eq!(read(&bytes, sum), changed);
     bytes[100] ^= 1;
     bytes.pop();
-    assert_eq!(Record::read(&bytes, sum), changed);
+    assert_eq!(read(&bytes, sum), changed);
+}
+
+/// The pages that it is in lie anywhere, so a section may begin in one and end
+/// in another.
+#[test]
+fn a_record_may_be_in_pieces() {
+    for record in sample::both() {
+        let (bytes, sum) = written(&record);
+        for len in [1, 7, 16, 100, bytes.len() - 1] {
+            let pieces = || bytes.chunks(len).flat_map(|piece| [piece, &[]]);
+            assert_eq!(Record::read(pieces(), sum).as_ref(), Ok(&record));
+            let cut_off = bytes[..bytes.len() - 1].chunks(len);
+            let error = Record::parse(cut_off).unwrap_err();
+            assert_eq!(error.why, Why::CutOff);
+        }
+    }
 }
 
 /// Only what no program can notice says that it may be left out.
@@ -60,9 +85,9 @@ fn an_unknown_section_may_be_left_out_if_it_says_so() {
     let (mut bytes, _) = written(&sample::x86());
     let len = bytes.len();
     bytes.extend([99, 0, 0, 0, 7, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 5]);
-    assert_eq!(Record::parse(&bytes), Ok(sample::x86()));
+    assert_eq!(parse(&bytes), Ok(sample::x86()));
     bytes[len + 6] = 1;
-    let error = Record::parse(&bytes).unwrap_err();
+    let error = parse(&bytes).unwrap_err();
     assert_eq!(error.to_string(), "a section's head: unknown kind 99");
 }
 
@@ -78,7 +103,7 @@ fn sections_have_an_order() {
     let mut changed = bytes[first..first + second].to_vec();
     changed.extend_from_slice(&bytes[..first]);
     changed.extend_from_slice(&bytes[first + second..]);
-    let error = Record::parse(&changed).unwrap_err().to_string();
+    let error = parse(&changed).unwrap_err().to_string();
     assert_eq!(error, "record: sections out of order");
 }
 
@@ -87,7 +112,7 @@ fn only_versions_in_reach_are_read() {
     let (mut bytes, _) = written(&sample::x86());
     for version in [0, 2] {
         bytes[4] = version;
-        let error = Record::parse(&bytes).unwrap_err();
+        let error = parse(&bytes).unwrap_err();
         assert_eq!(error.part, "machine");
         assert_eq!(error.why, Why::Version(version.into()));
     }
@@ -119,7 +144,7 @@ fn with_runs(count: usize) -> Record {
 fn a_section_has_a_most() {
     let most = with_runs(Runs::MOST);
     let (bytes, sum) = written(&most);
-    assert!(Record::read(&bytes, sum) == Ok(most));
+    assert!(read(&bytes, sum) == Ok(most));
 
     let error = with_runs(Runs::MOST + 1).write(Whole::default());
     let error = error.err().unwrap().to_string();
@@ -135,7 +160,7 @@ fn a_longer_section_is_not_read() {
         bytes[4] = Runs::VERSION as u8;
         bytes[6] = 1;
         bytes[8..16].copy_from_slice(&(len as u64).to_le_bytes());
-        Record::parse(&bytes).unwrap_err().to_string()
+        parse(&bytes).unwrap_err().to_string()
     };
     let longest = head(MOST_BYTES);
     assert_eq!(longest, "pages: unknown Owner");

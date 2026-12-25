@@ -5,14 +5,13 @@
 //! `cargo test -p handover -- --ignored`, which writes the examples that are
 //! not there. It leaves the others alone.
 
-use std::{collections::BTreeMap, fs, path::PathBuf};
+use std::{collections::BTreeMap, fs, iter, path::PathBuf};
 
 use super::{sample, written};
 use crate::{
     parts::READS,
     record::Parts,
-    section::{Found, Reads},
-    wire::Input,
+    section::{Found, Reads, Source},
 };
 
 const LINE: usize = 32;
@@ -65,7 +64,8 @@ fn every_version_in_reach_can_be_read() {
             let text = fs::read_to_string(path(section, version))
                 .unwrap_or_else(|err| panic!("no example of {section}, version {version}: {err}"));
             let bytes = unhex(&text);
-            let found = Found::next(&mut Input::new(&bytes)).unwrap();
+            let mut source = Source::new(iter::once(&bytes[..]));
+            let found = Found::next(&mut source).unwrap();
             assert_eq!(found.kind, section.kind);
             Parts::default().take(found).unwrap();
         }

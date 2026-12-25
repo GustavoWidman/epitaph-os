@@ -7,8 +7,7 @@ use crate::{
         Aarch64Registers, Clock, Credentials, Descriptors, DiskFilesystem, File, Handlers, Machine,
         Object, Places, Process, Runs, Setting, Space, Terminal, Thread, X86Registers, READS,
     },
-    section::{Found, Section, Sink, Sum, Writer},
-    wire::Input,
+    section::{Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
 };
 
@@ -61,20 +60,27 @@ impl Record {
         Ok(writer.finish())
     }
 
-    /// Reads a record that has to be the one that `sum` is of.
-    pub fn read(bytes: &[u8], sum: Sum) -> Result<Self, Error> {
-        match Sum::of(bytes) == sum {
-            true => Self::parse(bytes),
+    /// Reads a record that has to be the one that `sum` is of. It is in these
+    /// `pieces`, which nobody has to join: that would take as much memory in one
+    /// piece as the record is long.
+    pub fn read<'a>(
+        pieces: impl Iterator<Item = &'a [u8]> + Clone,
+        sum: Sum,
+    ) -> Result<Self, Error> {
+        let mut found = Sum::default();
+        pieces.clone().for_each(|piece| found.add(piece));
+        match found == sum {
+            true => Self::parse(pieces),
             false => Err(Why::Checksum.of("record")),
         }
     }
 
-    pub(crate) fn parse(bytes: &[u8]) -> Result<Self, Error> {
-        let mut input = Input::new(bytes);
+    pub(crate) fn parse<'a>(pieces: impl Iterator<Item = &'a [u8]>) -> Result<Self, Error> {
+        let mut source = Source::new(pieces);
         let mut last = None;
         let mut parts = Parts::default();
-        while !input.is_empty() {
-            let found = Found::next(&mut input)?;
+        while !source.is_at_end() {
+            let found = Found::next(&mut source)?;
             // One of an unknown kind may be anywhere.
             let place = READS.iter().position(|reads| reads.kind == found.kind);
             if place.is_some() {

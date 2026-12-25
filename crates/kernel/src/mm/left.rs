@@ -58,25 +58,8 @@ impl<'a> Left<'a> {
 
     /// Reads the record. Only once there is a heap.
     pub fn record(&self) -> Result<Record, Error> {
-        let fail = |why| Error {
-            part: "record",
-            why,
-        };
-        let sum = self.handover.record.sum;
-        let len = usize::try_from(sum.len).map_err(|_| fail(Why::NoMemory))?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(len)
-            .map_err(|_| fail(Why::NoMemory))?;
-        for piece in self.pieces(&self.handover.record) {
-            let piece = piece?;
-            if !self.is_ram(piece.start, piece.len) {
-                return Err(fail(Why::Value("a piece that is not in RAM")));
-            }
-            let piece = bytes_of(&piece);
-            bytes.extend_from_slice(&piece[..piece.len().min(len - bytes.len())]);
-        }
-        Record::read(&bytes, sum)
+        let place = self.handover.record;
+        Record::read(self.bytes_in("record", place)?, place.sum)
     }
 
     /// Reads the record, checks it, and makes free memory of the pages that it
@@ -152,16 +135,9 @@ impl<'a> Left<'a> {
             why,
         };
         let place = self.handover.bitmap;
-        let mut left = place.sum.len;
         let mut sum = Sum::default();
-        for piece in self.pieces(&place) {
-            let piece = piece?;
-            if !self.is_ram(piece.start, piece.len) {
-                return Err(fail(Why::Value("a piece that is not in RAM")));
-            }
-            let len = left.min(piece.len);
-            sum.add(&bytes_of(&piece)[..len as usize]);
-            left -= len;
+        for bytes in self.bytes_in("bitmap", place)? {
+            sum.add(bytes);
         }
         if sum != place.sum {
             return Err(fail(Why::Checksum));
@@ -186,6 +162,29 @@ impl<'a> Left<'a> {
             .map(|word| u64::from_le_bytes(*word))
             .take(place.sum.len as usize / WORD);
         free_runs(words)
+    }
+
+    /// The bytes at `place`, piece by piece and no more than its sum is of.
+    /// Fails if one of them is not in RAM.
+    fn bytes_in(
+        &self,
+        part: &'static str,
+        place: Place,
+    ) -> Result<impl Iterator<Item = &'static [u8]> + Clone + '_, Error> {
+        for piece in self.pieces(&place) {
+            let piece = piece?;
+            if !self.is_ram(piece.start, piece.len) {
+                let why = Why::Value("a piece that is not in RAM");
+                return Err(Error { part, why });
+            }
+        }
+        let mut left = place.sum.len;
+        let pieces = self.pieces(&place).filter_map(Result::ok);
+        Ok(pieces.map(move |piece| {
+            let len = left.min(piece.len);
+            left -= len;
+            &bytes_of(&piece)[..len as usize]
+        }))
     }
 
     fn pieces(
