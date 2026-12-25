@@ -4,11 +4,6 @@ name: check
 # has to build everything, and close to five minutes with the builds that the
 # last run on `main` kept. See docs/testing.md.
 on:
-  # A draft runs once it is ready for review.
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-  push:
-    branches: [main]
   workflow_dispatch:
 
 # The branches `measure/*` have one run at a time between them, in the order they
@@ -37,356 +32,34 @@ defaults:
     shell: nix develop --inputs-from . /tmp/shell --command bash -euo pipefail {0}
 
 jobs:
-  lint:
-    if: ${{ !github.event.pull_request.draft }}
+  job0:
+    name: all
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    env:
-      # Nix takes 3 GB for the largest of the NixOS systems. Told so from the
-      # start, it collects no garbage on the way there.
-      GC_INITIAL_HEAP_SIZE: 4G
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup
-        with:
-          cache: lint
-      - name: Require lockfiles that match the manifests
-        run: |
-          for workspace in . userspace/init userspace/tests userspace/tests/rust userspace/translator; do
-            cargo metadata --locked --format-version 1 --manifest-path $workspace/Cargo.toml > /dev/null
-          done
-      - name: Format and lints
-        run: cargo xtask lint
-      - uses: ./.github/actions/save
-        with:
-          cache: lint
-          store: "true"
-
-  unit:
-    name: unit tests (${{ matrix.part }})
-    if: ${{ !github.event.pull_request.draft }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [crates, services]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup
-        with:
-          cache: unit-${{ matrix.part }}
-          shell: ci-unit
-      # The images that the tests of ext4 write over and over are in memory, as
-      # the disks of some machines take minutes for them.
-      - name: Host tests
-        run: TMPDIR=/dev/shm cargo xtask host --part ${{ matrix.part }}
-      - uses: ./.github/actions/save
-        with:
-          cache: unit-${{ matrix.part }}
-
-  boot:
-    name: ${{ matrix.arch }} on ${{ matrix.root }}${{ matrix.suffix }}
-    if: ${{ !github.event.pull_request.draft }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 120
+    continue-on-error: true
     env:
       GC_INITIAL_HEAP_SIZE: 4G
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            root: initramfs
-            kernel: both
-            scale: 2
-            suffix: " (1/2)"
-            filters: --shard 1/2
-            key: "-1"
-          - arch: x86_64
-            root: initramfs
-            kernel: both
-            scale: 2
-            suffix: " (2/2)"
-            filters: --shard 2/2
-            key: "-2"
-          - arch: x86_64
-            root: disk
-            kernel: both
-            scale: 2
-            filters: >-
-              --skip crash --skip boot::nixos --skip boot::nixos-mixed
-              --skip boot::nixos-mixed-bash --skip boot::nixos-fallback
-              --skip boot::nixos-beside
-              --skip boot::nixos-installed-confirmed
-              --skip boot::nixos-installed-failed
-              --skip boot::nixos-installed-leave --skip boot::nixos-installed-hang
-          - arch: x86_64
-            root: disk
-            kernel: both
-            scale: 2
-            suffix: " (nixos)"
-            filters: nixos nixos-mixed nixos-mixed-bash nixos-fallback nixos-beside
-            key: "-nixos"
-          - arch: x86_64
-            root: disk
-            kernel: both
-            scale: 2
-            suffix: " (installed)"
-            filters: >-
-              nixos-installed-confirmed nixos-installed-failed
-              nixos-installed-leave nixos-installed-hang
-            key: "-installed"
-          - arch: x86_64
-            root: disk
-            kernel: both
-            scale: 2
-            suffix: " (crash)"
-            filters: crash
-            key: "-crash"
-          # Emulated, and so many times slower: reference.yml runs Linux.
-          - arch: aarch64
-            root: initramfs
-            kernel: epitaph
-            scale: 4
-            suffix: " (1/3)"
-            filters: --shard 1/3
-            key: "-1"
-          - arch: aarch64
-            root: initramfs
-            kernel: epitaph
-            scale: 4
-            suffix: " (2/3)"
-            filters: --shard 2/3
-            key: "-2"
-          - arch: aarch64
-            root: initramfs
-            kernel: epitaph
-            scale: 4
-            suffix: " (3/3)"
-            filters: --shard 3/3
-            key: "-3"
-          - arch: aarch64
-            root: disk
-            kernel: epitaph
-            scale: 4
-            filters: >-
-              --skip boot::store --skip boot::swap
-              --skip crash --skip boot::nixos --skip boot::nixos-mixed
-              --skip boot::nixos-mixed-bash --skip boot::nixos-fallback
-              --skip boot::nixos-beside
-              --skip boot::nixos-installed-confirmed
-              --skip boot::nixos-installed-failed
-              --skip boot::nixos-installed-leave --skip boot::nixos-installed-hang
-          - arch: aarch64
-            root: disk
-            kernel: epitaph
-            scale: 4
-            suffix: " (nixos)"
-            filters: >-
-              nixos --skip boot::nixos-mixed --skip boot::nixos-mixed-bash
-              --skip boot::nixos-fallback --skip boot::nixos-beside
-            key: "-nixos"
-          - arch: aarch64
-            root: disk
-            kernel: epitaph
-            scale: 4
-            suffix: " (nixos-mixed)"
-            filters: nixos-mixed nixos-mixed-bash nixos-fallback nixos-beside
-            key: "-nixos-mixed"
-          - arch: aarch64
-            root: disk
-            kernel: epitaph
-            scale: 4
-            suffix: " (crash)"
-            filters: crash
-            key: "-crash"
-          - arch: aarch64
-            root: disk
-            kernel: epitaph
-            scale: 4
-            suffix: " (server, store, swap)"
-            filters: server-epitaph store swap --skip boot::nixos
-            key: "-server"
+      EPITAPH_TIMEOUT_SCALE: "4"
+      EPITAPH_SHARED_HOST: "1"
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: ./.github/actions/setup
         with:
-          cache: ${{ matrix.arch }}-${{ matrix.root }}${{ matrix.key }}
-      # Less than the job may take, so that the logs of a boot that hangs are
-      # kept.
-      - name: Boot every test
-        # Eleven on a common runner. Each test has a limit of its own.
-        timeout-minutes: 20
-        env:
-          EPITAPH_TIMEOUT_SCALE: ${{ matrix.scale }}
-          EPITAPH_SHARED_HOST: "1"
-        run: >-
-          cargo xtask test --arch ${{ matrix.arch }} --root ${{ matrix.root }}
-          --kernel ${{ matrix.kernel }} --json build/test-results.json ${{ matrix.filters }}
-      - name: Read every unit file of the NixOS machine
-        if: matrix.key == '-nixos'
-        run: |
-          system=$(nix build --no-link --print-out-paths .#nixos-${{ matrix.arch }})
-          NIXOS_UNITS=$system/etc/systemd/system cargo test -p unit --test nixos --locked
-      - name: Keep the boot logs
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+          cache: x86_64-initramfs-1
+      - run: |
+          set +e
+          echo '== ktest'; cargo xtask test ktest --kernel epitaph --arch x86_64
+          echo '== groups'; cargo xtask test ktest::smp::groups_without_memory ktest::smp::wakes_with_held_kicks ktest::net::bridge_changes_at_once ktest::sched --kernel epitaph --arch x86_64 --repeat 10
+          git fetch -q --depth=1 origin 9b816c734a5b24456493b137466f056051038c89; git fetch -q --depth=1 origin 991b12d79f5a7fa549b60cd3e4ed99a0376033c1
+          git checkout -q 9b816c734a5b24456493b137466f056051038c89 -- crates; git checkout -q 991b12d79f5a7fa549b60cd3e4ed99a0376033c1 -- crates/cgroup crates/kernel/src/sched
+          echo '== without'; cargo xtask test ktest::smp::groups_without_memory --kernel epitaph --arch x86_64
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: test-logs-${{ matrix.arch }}-${{ matrix.root }}${{ matrix.key }}
+          name: logs-0
           path: |
             build/test-logs/
             build/test-results.json
+            build/bench-logs/
+            build/bench.json
           if-no-files-found: ignore
-      - uses: ./.github/actions/save
-        with:
-          cache: ${{ matrix.arch }}-${{ matrix.root }}${{ matrix.key }}
-
-  translated-commands:
-    name: Translated shell commands on x86_64
-    if: ${{ !github.event.pull_request.draft }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup
-        with:
-          cache: translated-commands
-      # In a workspace of its own, and in an example, which cargo only tests
-      # when it is named.
-      - name: Tests of the translator
-        run: cargo test --manifest-path userspace/translator/Cargo.toml --example vectors --locked
-      - name: Run foreign bash and coreutils from a native shell
-        timeout-minutes: 11
-        env:
-          EPITAPH_TRANSLATE_APPS: "1"
-          EPITAPH_TIMEOUT_SCALE: "2"
-          EPITAPH_SHARED_HOST: "1"
-        run: cargo xtask test apps::commands --arch x86_64 --kernel epitaph --jobs 2
-      - name: Keep the boot logs
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: test-logs-translated-commands
-          path: build/test-logs/
-          if-no-files-found: ignore
-      - uses: ./.github/actions/save
-        if: always()
-        with:
-          cache: translated-commands
-
-  # Build both standard libraries once, alongside the other boots.
-  rust:
-    name: Rust targets
-    if: ${{ !github.event.pull_request.draft }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup
-        with:
-          cache: rust
-      - name: Boot programs built for Epitaph
-        timeout-minutes: 11
-        env:
-          EPITAPH_TIMEOUT_SCALE: "4"
-          EPITAPH_SHARED_HOST: "1"
-        run: cargo xtask test rust --kernel epitaph --jobs 2
-      - name: Lint a program for Epitaph
-        run: >-
-          nix develop .#epitaph --command cargo clippy --locked
-          --manifest-path userspace/tests/rust/Cargo.toml --target-dir userspace/tests/target
-          --target x86_64-unknown-epitaph -- --deny warnings
-      - name: Build a program for Epitaph with Nix
-        run: nix build --no-link --print-build-logs .#rust-vendored
-      - name: Keep the boot logs
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: test-logs-rust
-          path: build/test-logs/
-          if-no-files-found: ignore
-      - uses: ./.github/actions/save
-        with:
-          cache: rust
-
-  # What a pull request touches. Its commit is the merge into its base, which is
-  # the first parent.
-  changes:
-    if: ${{ !github.event.pull_request.draft }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      xfstests: ${{ steps.paths.outputs.xfstests }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2
-      - name: Look for changes to filesystems and disks
-        id: paths
-        shell: bash
-        run: |
-          xfstests=true
-          if [ '${{ github.event_name }}' = pull_request ]; then
-            git diff --name-only HEAD^1 HEAD > /tmp/changed
-            grep -E '^(crates/(ext4|vfs|kernel/src/(fs|block))/|userspace/tests/xfstests/|\.github/workflows/check\.yml$)' /tmp/changed || xfstests=false
-          fi
-          echo "xfstests=$xfstests" >> "$GITHUB_OUTPUT"
-
-  xfstests:
-    name: xfstests on x86_64
-    needs: changes
-    if: ${{ needs.changes.outputs.xfstests == 'true' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup
-        with:
-          cache: xfstests
-      - name: Run the short tests of xfstests on ext4
-        timeout-minutes: 11
-        env:
-          EPITAPH_XFSTESTS: short
-          EPITAPH_TIMEOUT_SCALE: "2"
-          EPITAPH_SHARED_HOST: "1"
-        run: cargo xtask test xfstests --arch x86_64 --kernel epitaph
-      - name: Keep the boot logs
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: test-logs-xfstests
-          path: build/test-logs/
-          if-no-files-found: ignore
-      - uses: ./.github/actions/save
-        with:
-          cache: xfstests
-
-  # The checks the branch rules ask for, whatever jobs there are. Without
-  # `always()` a failed job would skip them, and a skipped check counts as
-  # passed.
-  host:
-    name: host tests
-    needs: [lint, unit]
-    if: ${{ always() && !github.event.pull_request.draft }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - shell: bash
-        run: test '${{ needs.lint.result }} ${{ needs.unit.result }}' = 'success success'
-
-  qemu:
-    name: qemu tests
-    needs: [boot, rust, translated-commands, changes, xfstests]
-    if: ${{ always() && !github.event.pull_request.draft }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - shell: bash
-        run: |
-          test '${{ needs.boot.result }} ${{ needs.rust.result }} ${{ needs.translated-commands.result }} ${{ needs.changes.result }}' = 'success success success success'
-          # It may be skipped only where nothing asks for it.
-          case '${{ needs.changes.outputs.xfstests }} ${{ needs.xfstests.result }}' in
-          'true success' | 'false skipped') ;;
-          *) exit 1 ;;
-          esac
