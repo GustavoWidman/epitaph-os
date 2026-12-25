@@ -76,7 +76,7 @@ mod trim;
 mod volume;
 
 use disk::{Disk, Writes};
-use node::Node;
+use node::{Node, Stamps};
 use volume::{Shelf, Writer};
 
 const PAGE: u64 = PAGE_SIZE as u64;
@@ -138,7 +138,16 @@ fn report(err: Error) -> Errno {
 
 /// Nanoseconds since 1970.
 fn now() -> i64 {
-    i64::try_from(time::timestamp().as_nanos()).unwrap_or(i64::MAX)
+    since_1970(time::timestamp())
+}
+
+/// A time after every one that a file has; see [`time::later_timestamp`].
+fn later() -> i64 {
+    since_1970(time::later_timestamp())
+}
+
+fn since_1970(time: Duration) -> i64 {
+    i64::try_from(time.as_nanos()).unwrap_or(i64::MAX)
 }
 
 struct Shared {
@@ -671,11 +680,12 @@ impl Shared {
         drop(listed);
     }
 
-    /// Takes the newest copy of inode `id` into its node, if one is cached.
+    /// Takes the newest copy of inode `id` into its node, if one is cached,
+    /// after a change that gave the inode its `ctime`.
     fn refresh(&self, volume: &mut Volume<Disk>, id: u64) {
         let node = self.nodes.lock().get(&id).cloned();
         if let Some(node) = node {
-            node.changed(volume, false);
+            node.stamped(volume, false, Stamps::Changed);
         }
     }
 

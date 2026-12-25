@@ -18,15 +18,15 @@ use vfs::{
     ahead::{Faults, Marks, Nearby, Reads},
     flags, AccessTimes, Acl, AclKind, Acls, Arrival, Cached, Dev, DirEntry, DirectIo, FileOps,
     FileType, FileUsage, Handle, Inode, Known, Metadata, NewNode, NodeKind, Page, PageSet,
-    RenameMode, RunSink, SetAttr, Tag, TimeSet, Told, Watcher, WriteAt, WriteErrors, PAGE_SIZE,
-    S_ISGID, S_ISUID, XATTR_CREATE, XATTR_REPLACE,
+    RenameMode, RunSink, SetAttr, Tag, TimeSet, Times, Told, Watcher, WriteAt, WriteErrors,
+    PAGE_SIZE, S_ISGID, S_ISUID, XATTR_CREATE, XATTR_REPLACE,
 };
 
 use super::{
     disk::Disk,
     errno,
     file::{Promised, Unsaved, UNIT},
-    now, report, Shared, INO64_GENERATION, PAGE,
+    later, now, report, Shared, INO64_GENERATION, PAGE,
 };
 use crate::{
     block::{
@@ -53,6 +53,15 @@ const ACLS_NONE: u8 = 1;
 const ACLS_DEFAULT: u8 = 2;
 const ACLS_ACCESS: u8 = 3;
 
+/// The times that a change of an inode sets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Stamps {
+    /// `ctime` alone.
+    Changed,
+    /// `mtime` too.
+    Both,
+}
+
 pub(super) struct Node {
     pub(super) shared: Arc<Shared>,
     pub(super) id: u64,
@@ -61,9 +70,10 @@ pub(super) struct Node {
     /// covers only what writeback handed on; `size` is the one programs see.
     pub(super) raw: SpinLock<cairn::Inode>,
     pub(super) size: AtomicU64,
-    /// A modification time that the volume does not have yet: writes set it
-    /// in memory and writeback stores it, as Linux keeps the inode dirty.
-    pub(super) mtime: SpinLock<Option<i64>>,
+    /// A modification time that the volume does not have yet, and what programs
+    /// saw of the times. Writes set it in memory and writeback stores it, as
+    /// Linux keeps the inode dirty. Its lock comes before that of `raw`.
+    pub(super) times: SpinLock<Times<i64>>,
     /// The blocks that the volume has of a file.
     pub(super) blocks: AtomicU64,
     /// The second until which reads leave the access time as it is, or 0
@@ -185,6 +195,26 @@ impl Node {
     /// any more, so it is taken to be the next.
     fn insert(shared: &Arc<Shared>, volume: &Volume<Disk>, id: u64) -> cairn::Result<Arc<Node>> {
         let raw = volume.inode(id)?;
+        Node::insert_with(shared, volume, id, raw, Times::of_known(raw.ctime))
+    }
+
+    /// [`Node::insert`] for an inode that was just made, which no program has
+    /// looked at.
+    fn insert_new(
+        shared: &Arc<Shared>,
+        volume: &Volume<Disk>,
+        id: u64,
+    ) -> cairn::Result<Arc<Node>> {
+        Node::insert_with(shared, volume, id, volume.inode(id)?, Times::of_new())
+    }
+
+    fn insert_with(
+        shared: &Arc<Shared>,
+        volume: &Volume<Disk>,
+        id: u64,
+        raw: cairn::Inode,
+        times: Times<i64>,
+    ) -> cairn::Result<Arc<Node>> {
         let blocks = match raw.kind {
             Kind::File => volume.blocks(id)?,
             _ => 0,
@@ -206,7 +236,7 @@ impl Node {
             size: AtomicU64::new(raw.size as u64),
             synchrony: AtomicU32::new(raw.flags & flags::SYNCHRONOUS),
             raw: SpinLock::new(raw),
-            mtime: SpinLock::new(None),
+            times: SpinLock::new(times),
             blocks: AtomicU64::new(blocks as u64),
             read_until: AtomicI64::new(0),
             pages: Pages::of_checked_file(),
@@ -296,10 +326,94 @@ impl Node {
         self.read_until.store(0, Ordering::Relaxed);
     }
 
+    /// Takes the inode as [`Node::changed`] does, after a change that set the
+    /// times `what`. They become later ones if a program saw a `ctime` that is
+    /// not before this one, which it may have done until the change was over.
+    pub(super) fn stamped(&self, volume: &mut Volume<Disk>, data: bool, what: Stamps) {
+        self.changed(volume, data);
+        if !self.hides_change(what) {
+            return;
+        }
+        let time = later();
+        let again = volume.update(self.id, |inode| {
+            inode.ctime = time;
+            if what == Stamps::Both {
+                inode.mtime = time;
+            }
+        });
+        // The change itself is made. One that went with its last name has no
+        // times any more.
+        if again.is_ok() {
+            self.changed(volume, data);
+        }
+    }
+
+    /// Whether a program could miss the change that `raw` has, which set the
+    /// times `what`.
+    fn hides_change(&self, what: Stamps) -> bool {
+        let mut times = self.times.lock();
+        let raw = self.raw.lock();
+        // That of a write before the change has nothing to say any more.
+        if what == Stamps::Both && times.written.is_some_and(|written| written <= raw.mtime) {
+            times.written = None;
+        }
+        let (_, ctime) = times.of((raw.mtime, raw.ctime));
+        times.hides(ctime)
+    }
+
+    /// [`Inode::metadata`], which programs get to see if it is `to_show`.
+    fn metadata_for(&self, to_show: bool) -> Metadata {
+        // Blocks promised to pages count as the file's, as on Linux.
+        let blocks = self.blocks.load(Ordering::Relaxed) + self.promised.lock().len() as u64;
+        let mut times = self.times.lock();
+        let raw = *self.raw.lock();
+        let (mtime, ctime) = times.of((raw.mtime, raw.ctime));
+        if to_show {
+            times.show(ctime);
+        }
+        drop(times);
+        let size = match raw.kind {
+            Kind::File => self.size(),
+            _ => raw.size as u64,
+        };
+        // Data that is in the tree counts as allocated too.
+        let blocks = match blocks {
+            0 if raw.kind != Kind::File || (raw.size as u64) < PAGE => {
+                (raw.size as u64).div_ceil(512)
+            }
+            blocks => blocks * (PAGE / 512),
+        };
+        Metadata {
+            ino: self.id,
+            file_type: file_type(raw.kind),
+            perm: u32::from(raw.perm),
+            nlink: raw.links,
+            uid: raw.uid,
+            gid: raw.gid,
+            is_decided_elsewhere: false,
+            may_have_acl: matches!(
+                self.knows_acls.load(Ordering::Acquire),
+                ACLS_UNKNOWN | ACLS_ACCESS
+            ),
+            rdev: Dev::decode(u64::from(raw.rdev)),
+            size,
+            blocks,
+            atime: timespec(raw.atime),
+            mtime: timespec(mtime),
+            ctime: timespec(ctime),
+        }
+    }
+
     /// Records that the file's data changed, for the writeback to store.
     pub(super) fn modified(&self) {
-        *self.mtime.lock() = Some(now());
-        self.read_until.store(0, Ordering::Relaxed);
+        let mut times = self.times.lock();
+        let stored = {
+            let raw = self.raw.lock();
+            (raw.mtime, raw.ctime)
+        };
+        if times.write(stored, now(), later) {
+            self.read_until.store(0, Ordering::Relaxed);
+        }
     }
 
     /// Keeps what `name` stands for, for a caller that holds the lock of the
@@ -474,12 +588,12 @@ impl Node {
         }
         .map_err(report)?;
         let made = volume
-            .look(|volume| Node::insert(&self.shared, volume, id))
+            .look(|volume| Node::insert_new(&self.shared, volume, id))
             .map_err(report)?;
         made.keep_acls(node.acls);
         match name {
             Some(name) => {
-                self.changed(&mut volume, false);
+                self.stamped(&mut volume, false, Stamps::Both);
                 self.name(name, Some(id));
             }
             None => drop(self.shared.orphans.lock().insert(id)),
@@ -506,7 +620,7 @@ impl Node {
             self.losing_a_name(&mut volume, id, raw, |volume, keep| {
                 volume.unlink(self.id, name, keep)
             })?;
-            self.changed(&mut volume, false);
+            self.stamped(&mut volume, false, Stamps::Both);
             self.name(name, None);
         }
         self.shared.after_change();
@@ -667,7 +781,7 @@ impl Inode for Node {
             volume
                 .update(self.id, |inode| (inode.flags, inode.ctime) = (flags, now))
                 .map_err(report)?;
-            self.changed(&mut volume, false);
+            self.stamped(&mut volume, false, Stamps::Changed);
             let synchrony = flags & flags::SYNCHRONOUS;
             self.synchrony.store(synchrony, Ordering::Relaxed);
         }
@@ -682,28 +796,30 @@ impl Inode for Node {
         }
     }
 
-    fn accessed(&self, times: AccessTimes) {
+    fn accessed(&self, how: AccessTimes) {
         const DAY: i64 = 86400;
         let now = now();
         {
             // A change comes before both locks, or resets the answer.
-            let written = self.mtime.lock();
+            let times = self.times.lock();
             let raw = self.raw.lock();
+            let (mtime, ctime) = times.of((raw.mtime, raw.ctime));
             let until = if raw.flags & (flags::IMMUTABLE | flags::NOATIME) != 0
                 || !matches!(raw.kind, Kind::File | Kind::Directory | Kind::Symlink)
             {
                 i64::MAX
-            } else if raw.atime > written.unwrap_or(raw.mtime).max(raw.ctime) {
+            } else if raw.atime > mtime.max(ctime) {
                 raw.atime / SECOND + DAY
             } else {
                 0
             };
             self.read_until.store(until, Ordering::Relaxed);
-            let is_kept = match times {
+            let is_kept = match how {
                 AccessTimes::Relative => now / SECOND < until,
-                AccessTimes::Strict => until == i64::MAX || raw.atime == now,
+                AccessTimes::Strict => until == i64::MAX,
             };
-            if is_kept {
+            // Many reads may come in one step of the clock.
+            if is_kept || raw.atime == now {
                 return;
             }
         }
@@ -749,40 +865,11 @@ impl Inode for Node {
     }
 
     fn metadata(&self) -> Metadata {
-        let mtime = *self.mtime.lock();
-        // Blocks promised to pages count as the file's, as on Linux.
-        let blocks = self.blocks.load(Ordering::Relaxed) + self.promised.lock().len() as u64;
-        let raw = *self.raw.lock();
-        let size = match raw.kind {
-            Kind::File => self.size(),
-            _ => raw.size as u64,
-        };
-        // Data that is in the tree counts as allocated too.
-        let blocks = match blocks {
-            0 if raw.kind != Kind::File || (raw.size as u64) < PAGE => {
-                (raw.size as u64).div_ceil(512)
-            }
-            blocks => blocks * (PAGE / 512),
-        };
-        Metadata {
-            ino: self.id,
-            file_type: file_type(raw.kind),
-            perm: u32::from(raw.perm),
-            nlink: raw.links,
-            uid: raw.uid,
-            gid: raw.gid,
-            is_decided_elsewhere: false,
-            may_have_acl: matches!(
-                self.knows_acls.load(Ordering::Acquire),
-                ACLS_UNKNOWN | ACLS_ACCESS
-            ),
-            rdev: Dev::decode(u64::from(raw.rdev)),
-            size,
-            blocks,
-            atime: timespec(raw.atime),
-            mtime: timespec(mtime.unwrap_or(raw.mtime)),
-            ctime: timespec(mtime.map_or(raw.ctime, |written| written.max(raw.ctime))),
-        }
+        self.metadata_for(false)
+    }
+
+    fn metadata_to_show(&self) -> Metadata {
+        self.metadata_for(true)
     }
 
     fn setattr(&self, attr: &SetAttr) -> vfs::Result<()> {
@@ -832,10 +919,14 @@ impl Inode for Node {
                     inode.ctime = now;
                 })
                 .map_err(report)?;
+            let what = match attr.mtime {
+                Some(TimeSet::Now) => Stamps::Both,
+                _ => Stamps::Changed,
+            };
+            self.stamped(&mut volume, false, what);
             if attr.mtime.is_some() {
-                *self.mtime.lock() = None;
+                self.times.lock().written = None;
             }
-            self.changed(&mut volume, false);
         }
         self.shared.after_change();
         Ok(())
@@ -1247,12 +1338,12 @@ impl Inode for Node {
                 return Err(Errno::ENOENT);
             }
             volume.link(target.id, self.id, name).map_err(report)?;
-            target.changed(&mut volume, false);
+            target.stamped(&mut volume, false, Stamps::Changed);
             if first {
                 target.linkable.store(false, Ordering::Relaxed);
                 self.shared.orphans.lock().remove(&target.id);
             }
-            self.changed(&mut volume, false);
+            self.stamped(&mut volume, false, Stamps::Both);
             self.name(name, Some(target.id));
         }
         self.shared.after_change();
@@ -1323,8 +1414,8 @@ impl Inode for Node {
                 }
                 None => rename(&mut volume, false).map_err(report)?,
             }
-            self.changed(&mut volume, false);
-            target.changed(&mut volume, false);
+            self.stamped(&mut volume, false, Stamps::Both);
+            target.stamped(&mut volume, false, Stamps::Both);
             self.shared.refresh(&mut volume, moved);
             if other != Some(moved) {
                 let left = match mode {
@@ -1444,7 +1535,7 @@ impl Inode for Node {
                     }
                 })
                 .map_err(report)?;
-            self.changed(&mut volume, false);
+            self.stamped(&mut volume, false, Stamps::Changed);
         }
         self.shared.after_change();
         Ok(())
@@ -1490,7 +1581,7 @@ impl Inode for Node {
             volume
                 .set_attribute(self.id, name, Some(value))
                 .map_err(report)?;
-            self.changed(&mut volume, false);
+            self.stamped(&mut volume, false, Stamps::Changed);
         }
         self.shared.after_change();
         Ok(())
@@ -1505,7 +1596,7 @@ impl Inode for Node {
                 Err(Error::Missing) => return Err(Errno::ENODATA),
                 Err(err) => return Err(errno(err)),
             }
-            self.changed(&mut volume, false);
+            self.stamped(&mut volume, false, Stamps::Changed);
         }
         self.shared.after_change();
         Ok(())
