@@ -305,34 +305,49 @@ impl Host {
         core::mem::take(&mut port.has_news)
     }
 
-    /// Sends as much of the log and of the terminal's output as there is room
-    /// for, but not what a lock that somebody holds is for. Whether the host
-    /// has read everything.
-    fn push(&self, state: &IrqSpinLock<State>) -> bool {
-        let is_shown = self.shown.try_lock().is_some_and(|mut shown| {
-            let Some(shown) = shown.as_mut() else {
-                return true;
-            };
-            // One message at a time: others may come as fast as they go.
-            let is_any = shown.try_load();
-            if let (Some(true), Some(mut port)) = (is_any, self.port.try_lock()) {
-                shown.send(&mut port);
+    /// Sends as much of the terminal's output and of the log as there is room
+    /// for, but not what a lock that somebody holds is for. The first `ahead`
+    /// bytes of the output go before the log. Whether the host has read
+    /// everything.
+    fn push(&self, state: &IrqSpinLock<State>, ahead: &mut usize) -> bool {
+        let is_written = match state.try_lock() {
+            Some(mut state) => {
+                let pending = state.tty.pending_output();
+                if let Some(mut port) = self.port.try_lock() {
+                    port.transmit(&mut state.tty);
+                }
+                let left = state.tty.pending_output();
+                *ahead = (*ahead).min(pending).saturating_sub(pending - left);
+                left == 0
             }
-            is_any == Some(false)
-        });
-        let is_written = state.try_lock().is_some_and(|mut state| {
-            let Some(mut port) = self.port.try_lock() else {
-                return false;
-            };
-            port.transmit(&mut state.tty);
-            state.tty.pending_output() == 0
-        });
+            // Nobody knows what waits there.
+            None => {
+                *ahead = 0;
+                false
+            }
+        };
+        let is_shown = *ahead == 0 && self.push_log();
         let port = self.port.try_lock();
         let is_read = port.is_some_and(|mut port| {
             port.reap();
             port.sending.is_empty()
         });
-        is_shown && is_written && is_read
+        is_written && is_shown && is_read
+    }
+
+    /// Sends one message of the log, as others may come as fast as they go.
+    /// Whether there was none left.
+    fn push_log(&self) -> bool {
+        self.shown.try_lock().is_some_and(|mut shown| {
+            let Some(shown) = shown.as_mut() else {
+                return true;
+            };
+            let is_any = shown.try_load();
+            if let (Some(true), Some(mut port)) = (is_any, self.port.try_lock()) {
+                shown.send(&mut port);
+            }
+            is_any == Some(false)
+        })
     }
 
     pub(super) fn next(&self) -> Option<u8> {
@@ -452,14 +467,16 @@ pub(crate) fn finish() {
 
 /// Needs no thread, no interrupt and no memory, and waits for no lock longer
 /// than for the host: the calling CPU may have them all, if it failed in here.
-/// A host that reads nothing holds up only the first call. Between two looks
-/// at the queue it calls `pause`.
+/// The log may say why the machine stops, so the output from before goes first,
+/// as on the serial port. A host that reads nothing holds up only the first
+/// call. Between two looks at the queue it calls `pause`.
 fn finish_on(terminal: &Terminal, mut pause: impl FnMut()) {
     let Line::Host(host) = &terminal.line else {
         return;
     };
     let deadline = time::now() + PATIENCE;
-    while !host.push(&terminal.state) {
+    let mut ahead = usize::MAX;
+    while !host.push(&terminal.state, &mut ahead) {
         if host.is_silent.load(Ordering::Relaxed) {
             return;
         }
