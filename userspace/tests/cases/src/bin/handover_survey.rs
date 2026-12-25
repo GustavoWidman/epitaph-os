@@ -19,6 +19,7 @@ use cases::{
     ip_bpf::{instruction, load_for},
     namespaces::{
         enter, mount, must, turns, umount, unshare, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID,
+        CLONE_NEWUSER,
     },
     net::SOCK_STREAM,
     netlink::{self, RTM_NEWNEIGH},
@@ -374,6 +375,38 @@ fn look_at_network() {
     }
 }
 
+/// A file remembers who opened it, and the record has no other user namespace.
+fn look_at_openers() {
+    let own = std::process::id();
+    let (here, there) = turns();
+    let child = sys::spawn(|| {
+        must(unshare(CLONE_NEWUSER), "a user namespace");
+        let _file = must(File::open("/dev/null"), "/dev/null");
+        there.pass();
+        0
+    });
+    here.take();
+    let pidfd = must(call(Sys::pidfd_open, [child as u64, 0]), "pidfd_open");
+    // The child has the files of this process and one more, which is the last.
+    let taken = (0..64)
+        .rev()
+        .find_map(|number| call(Sys::pidfd_getfd, [pidfd, number, 0]).ok());
+    let taken = taken.unwrap_or_else(|| fail("the child has no file"));
+    here.give();
+    sys::wait(child);
+    cases::supervise::close(pidfd as i32);
+    let line =
+        format!("descriptor {taken} was opened by somebody that the next kernel does not know");
+    let is_told = || lines(own).contains(&line);
+    if !is_told() {
+        fail(format!("{line}: that should be in {:?}", lines(own)));
+    }
+    cases::supervise::close(taken as i32);
+    if is_told() {
+        fail(format!("{line}, after it was closed"));
+    }
+}
+
 /// A timer on the CPU time of a process that is gone never runs out, and no
 /// record has a place for that process.
 fn look_at_timers() {
@@ -495,6 +528,7 @@ fn main() {
 
         look_at_threads();
         look_at_sockets();
+        look_at_openers();
         look_at_timers();
         look_at_machine();
         look_at_network();
