@@ -83,6 +83,22 @@ impl Given {
         }
         Ok(given)
     }
+
+    /// `EINVAL` for a daemon that does not speak protocol 5.
+    fn shown(&self) -> Result<Shown, Errno> {
+        let oldest = self.oldest.unwrap_or(OLDEST);
+        let newest = self.newest.unwrap_or(PROTOCOL);
+        match oldest <= PROTOCOL && newest >= PROTOCOL {
+            true => Ok(Shown {
+                oldest,
+                newest,
+                kind: self.kind,
+                is_strict: self.is_strict,
+                is_ignored: self.is_ignored,
+            }),
+            false => Err(Errno::EINVAL),
+        }
+    }
 }
 
 /// `EINVAL` if one of the options in `text` is none of an autofs. Others may
@@ -96,23 +112,13 @@ impl Options {
     /// that does not speak protocol 5.
     pub fn parse(text: &[u8]) -> Result<Options, Errno> {
         let given = Given::parse(text)?;
-        let oldest = given.oldest.unwrap_or(OLDEST);
-        let newest = given.newest.unwrap_or(PROTOCOL);
-        if oldest > PROTOCOL || newest < PROTOCOL {
-            return Err(Errno::EINVAL);
-        }
+        let shown = given.shown()?;
         Ok(Options {
             fd: given.fd.ok_or(Errno::EINVAL)?,
             pgrp: given.pgrp,
             uid: given.uid,
             gid: given.gid,
-            shown: Shown {
-                oldest,
-                newest,
-                kind: given.kind,
-                is_strict: given.is_strict,
-                is_ignored: given.is_ignored,
-            },
+            shown,
         })
     }
 }
@@ -174,9 +180,19 @@ impl Shown {
             }
         }
         text += &format!(
-            ",pgrp={},timeout={},minproto={},maxproto={},{}",
+            ",pgrp={},timeout={},{},pipe_ino={ino}",
             now.pgrp,
             now.timeout,
+            self.settings()
+        );
+        text
+    }
+
+    /// Those of the options that stay as they are, in the form that `mount`
+    /// takes.
+    pub fn settings(&self) -> String {
+        let mut text = format!(
+            "minproto={},maxproto={},{}",
             self.oldest,
             self.newest,
             match self.kind {
@@ -191,7 +207,11 @@ impl Shown {
         if self.is_ignored {
             text += ",ignore";
         }
-        text += &format!(",pipe_ino={ino}");
         text
+    }
+
+    /// From what [`Shown::settings`] returns.
+    pub fn parse(text: &[u8]) -> Result<Shown, Errno> {
+        Given::parse(text)?.shown()
     }
 }

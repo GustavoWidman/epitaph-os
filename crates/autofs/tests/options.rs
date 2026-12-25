@@ -1,5 +1,5 @@
 use abi::Errno;
-use autofs::options::{check, Current, Options};
+use autofs::options::{check, Current, Options, Shown};
 
 const SYSTEMD: &str = "fd=42,pgrp=1,minproto=5,maxproto=5,direct";
 
@@ -91,4 +91,18 @@ fn options_are_checked_before_all_are_there() {
         assert_eq!(check(text.as_bytes()), Ok(()), "{text}");
     }
     assert_eq!(check(b"fd=42,size=1"), Err(Errno::EINVAL));
+}
+
+#[test]
+fn what_stays_is_shown_as_mount_takes_it() {
+    for text in [
+        "minproto=5,maxproto=5,direct",
+        "minproto=3,maxproto=6,indirect,strictexpire",
+        "minproto=4,maxproto=5,offset,strictexpire,ignore",
+    ] {
+        let shown = Shown::parse(text.as_bytes()).unwrap();
+        assert_eq!(shown.settings(), text);
+        assert_eq!(parse(&format!("fd=3,{text}")).unwrap().shown, shown);
+    }
+    assert_eq!(Shown::parse(b"minproto=6"), Err(Errno::EINVAL));
 }

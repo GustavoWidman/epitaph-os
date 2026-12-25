@@ -13,6 +13,15 @@ pub trait Node: Clone {
     fn is_directory(&self) -> bool;
 }
 
+/// A name, and where it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Named<'a, N> {
+    pub directory: u64,
+    pub place: u64,
+    pub name: &'a [u8],
+    pub node: &'a N,
+}
+
 /// All of them, by the numbers of the directories they are in.
 pub struct Names<N> {
     directories: BTreeMap<u64, Directory<N>>,
@@ -120,6 +129,70 @@ impl<N: Node> Names<N> {
         let place = within.places.remove(name).ok_or(Errno::ENOENT)?;
         let (_, node) = within.entries.remove(&place).ok_or(Errno::ENOENT)?;
         Ok(node)
+    }
+
+    /// The name that comes after the one at `last`, a directory and a place in
+    /// it, or the first. They are in the order of those two numbers.
+    pub fn after(&self, last: Option<(u64, u64)>) -> Option<Named<'_, N>> {
+        let from = last.map_or(0, |(directory, _)| directory);
+        let mut directories = self.directories.range(from..);
+        directories.find_map(|(&directory, within)| {
+            let last = last.filter(|&(own, _)| own == directory);
+            let from = last.map_or(0, |(_, place)| place + 1);
+            let (&place, (name, node)) = within.entries.range(from..).next()?;
+            Some(Named {
+                directory,
+                place,
+                name,
+                node,
+            })
+        })
+    }
+
+    /// The place that the next name in `directory` gets, which may be gone.
+    pub fn next_place(&self, directory: u64) -> u64 {
+        let directory = self.directories.get(&directory);
+        directory.map_or(0, |directory| directory.next)
+    }
+
+    /// Those of an autofs whose root is the directory `root`, where the next
+    /// name gets the place `next`. What was in there is yet to
+    /// [come](Names::put).
+    pub fn arrived(root: u64, next: u64) -> Names<N> {
+        let mut names = Names::new(root);
+        names.set_next(root, next);
+        names
+    }
+
+    /// Puts something back where it was, after the directory it is in. If it is
+    /// a directory itself, the next name in it gets the place `next`. `EEXIST`
+    /// if the name or the place is taken.
+    pub fn put(&mut self, named: Named<'_, N>, next: u64) -> Result<(), Errno> {
+        let Named {
+            directory,
+            place,
+            name,
+            node,
+        } = named;
+        let within = self.directories.get(&directory).ok_or(Errno::ENOENT)?;
+        if within.entries.contains_key(&place) {
+            return Err(Errno::EEXIST);
+        }
+        let after = within.next;
+        self.set_next(directory, place);
+        let added = self.add(directory, name, node.clone());
+        self.set_next(directory, after);
+        added?;
+        if node.is_directory() {
+            self.set_next(node.number(), next);
+        }
+        Ok(())
+    }
+
+    fn set_next(&mut self, directory: u64, next: u64) {
+        if let Some(directory) = self.directories.get_mut(&directory) {
+            directory.next = next;
+        }
     }
 
     /// At most `most` of what is in `directory` from `place` on, each with
