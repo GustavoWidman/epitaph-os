@@ -14,8 +14,8 @@ use super::build::{
 };
 use super::catalog::{
     Boot, BootKind, Image, Kernel, CONSOLE_TEST, DAMAGE_TEST, DISKS_TEST, EVENT_LOOP_TEST,
-    FAMILY_TEST, FULL_STORE_TEST, GROUPS_TEST, KEXEC_APART, KEXEC_DISKS, MAIL_RESETS,
-    MEMORY_FILES_TEST, MOUNTS_TEST, NETWORK_TEST, NO_SCREEN, OPENED_TEST, PIDFDS_TEST,
+    FAMILY_TEST, FULL_STORE_TEST, GROUPS_TEST, INTERFACES_TEST, KEXEC_APART, KEXEC_DISKS,
+    MAIL_RESETS, MEMORY_FILES_TEST, MOUNTS_TEST, NETWORK_TEST, NO_SCREEN, OPENED_TEST, PIDFDS_TEST,
     PIPELINE_TEST, PROGRAM_TEST, RESTART_TEST, SCREEN_PANIC, SHUTDOWN_TEST, SOCKETS_TEST,
     SWAP_DISK_MIB, SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB,
     SWAP_SLOW_MIB_A_SECOND, TIMERS_TEST, VOLUME_TEST, XFSTESTS_DISKS,
@@ -251,6 +251,7 @@ fn run_kexec_apart(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         (OPENED_TEST, run_opened),
         (VOLUME_TEST, run_volume),
         (GROUPS_TEST, run_groups),
+        (INTERFACES_TEST, run_interfaces),
     ];
     for (name, run) in runs {
         if report.interrupted || !boot.expected.iter().any(|it| it == name) {
@@ -435,6 +436,13 @@ fn run_groups(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     let options = "init=/libexec/groups_stay panic=1";
     run_until(boot, options, DONE, work_dir, log)?;
     boot.kind.root_fs().fsck(&work_dir.join(DISK))
+}
+
+/// Has the cards of a machine go on as somebody set them up.
+fn run_interfaces(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const DONE: &str = "kexec: the interfaces went on under 6 kernels";
+    let options = "init=/libexec/interfaces panic=1";
+    run_until(boot, options, DONE, work_dir, log).map(drop)
 }
 
 /// Boots `boot` with the `options` until it prints `last`, and returns what
