@@ -65,6 +65,13 @@ pub trait FileOps: Send + Sync + Any {
         self.write_owned(file, gathered(len, gather)?)
     }
 
+    /// Writes like [`FileOps::write_with`] for a call that has written something
+    /// before, which is what it says. A file that keeps an error for the next
+    /// call does so, and raises no signal.
+    fn write_more(&self, file: &OpenFile, len: usize, gather: Gather) -> Result<usize> {
+        self.write_with(file, len, gather)
+    }
+
     /// Reads like [`FileOps::read`], up to `len` bytes, handing them to
     /// `sink` in pieces, so a file that holds its data in buffers of its
     /// own, such as a socket, hands them without a copy in between.
@@ -1449,6 +1456,16 @@ impl OpenFile {
                 ops.write_with(self, len, gather)
             }
             _ => self.write_as(flags, &gathered(len, gather)?),
+        }
+    }
+
+    /// [`OpenFile::write_with`] for a call that has written something before.
+    pub fn write_more(&self, flags: OpenFlags, len: usize, gather: Gather) -> Result<usize> {
+        match &self.io {
+            Io::Ops(access, ops) if access.writable() && ops.size().is_none() => {
+                ops.write_more(self, len, gather)
+            }
+            _ => self.write_with(flags, len, gather),
         }
     }
 

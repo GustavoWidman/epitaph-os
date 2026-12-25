@@ -401,6 +401,7 @@ fn write_from(
         memory::wait_for_room(len)?;
         let gather = &mut |buffer: &mut Buffer, len: usize| source.append(buffer, len);
         match at {
+            None if done > 0 => file.write_more(flags, len, gather),
             None => file.write_with(flags, len, gather),
             Some(at) => file.pwrite_as(flags, &vfs::gathered(len, gather)?, at),
         }
