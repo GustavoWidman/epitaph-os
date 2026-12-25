@@ -180,11 +180,18 @@ pub(super) fn a_loop_disk_and_what_is_below() -> TestResult {
     let more = pattern(2, 9 * PAGE_SIZE);
     write(&stack.upper.root(), b"later", &more)?;
     write(&stack.lower.root(), b"later", &more)?;
-    let _at_rest = begin()?;
+    let at_rest = begin()?;
     has(&*found(stack.disk.bytes.lock().clone())?, b"later", &more)?;
     let above = found(stack.upper_disk()?)?;
     has(&above, b"above", &data)?;
-    has(&above, b"later", &more)
+    has(&above, b"later", &more)?;
+    drop(at_rest);
+
+    // Unmounted, its loop disk has no file any more.
+    let _upper = stack.upper.clone();
+    drop(stack);
+    let written = rest::write_ahead();
+    written.map_err(|_| "a filesystem without a disk is in the way")
 }
 
 /// A filesystem that a program froze stays frozen. One on it that is not

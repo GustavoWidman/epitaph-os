@@ -172,7 +172,7 @@ impl Trial {
 
 /// What keeps the filesystems from coming to rest, one line for each.
 pub fn in_the_way() -> Vec<String> {
-    let all = mounted();
+    let all = in_use();
     let lines = all.iter().filter_map(|shared| {
         let why = shared.why_no_rest()?;
         Some(format!("{}: {why}", shared.device.name))
@@ -196,10 +196,17 @@ fn refused_with(shared: &Shared, err: Errno) -> Errno {
     refused(shared, &why, err)
 }
 
+/// The filesystems that have their disks.
+fn in_use() -> Vec<Arc<Shared>> {
+    let mut all = mounted();
+    all.retain(|shared| !shared.mounts.is_gone());
+    all
+}
+
 /// Every filesystem, before each that it lies on through a loop disk or a
 /// mapped one.
 fn upper_first() -> Result<Vec<Arc<Shared>>, Errno> {
-    let mut left = mounted();
+    let mut left = in_use();
     let mut sorted = Vec::with_capacity(left.len());
     while !left.is_empty() {
         let mut next = None;
