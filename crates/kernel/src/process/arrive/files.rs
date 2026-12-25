@@ -15,6 +15,7 @@ use crate::{
     eventfd::EventFd,
     exec::HOST_PERSONALITY,
     fs::places,
+    inet::tcp::{record::take_ports, TcpSocket},
     pipe::Pipe,
     process::limits::RLIMIT_NOFILE,
     signalfd::SignalFd,
@@ -106,6 +107,7 @@ struct Behind {
     pipes: Numbered<Arc<Pipe>>,
     eventfds: Numbered<Arc<EventFd>>,
     timerfds: Numbered<Arc<TimerFd>>,
+    tcp_sockets: Numbered<Arc<TcpSocket>>,
 }
 
 impl Behind {
@@ -121,7 +123,15 @@ impl Behind {
             |left| Ok(EventFd::arrived(left)),
         );
         let timerfds = Numbered::of(&record.timerfds, |left| left.number, TimerFd::arrived);
+        let sockets = &record.tcp_sockets;
+        let tcp_sockets = Numbered::of(sockets, |left| left.number, TcpSocket::arrived);
+        let tcp_sockets = tcp_sockets.and_then(|made| {
+            let made_ones = made.0.iter().map(|(_, socket)| socket);
+            take_ports(sockets.iter().zip(made_ones))?;
+            Ok(made)
+        });
         Ok(Self {
+            tcp_sockets: tcp_sockets.map_err(of("tcp socket"))?,
             pipes: pipes.map_err(of("pipe"))?,
             eventfds: eventfds.map_err(of("eventfd"))?,
             timerfds: timerfds.map_err(of("timerfd"))?,
@@ -148,6 +158,7 @@ fn opened(
         To::EventFd(number) => behind.eventfds.get(*number)?,
         To::TimerFd(number) => behind.timerfds.get(*number)?,
         To::Signals(mask) => SignalFd::new(*mask),
+        To::TcpSocket(number) => behind.tcp_sockets.get(*number)?,
     };
     OpenFile::anonymous(ops, flags).map_err(|_| wrong("one that does not open"))
 }

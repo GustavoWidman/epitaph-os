@@ -7,8 +7,9 @@ use alloc::vec::Vec;
 use crate::{
     order::sort_by_key,
     parts::{
-        Clock, Contents, Countdown, Descriptors, DiskFilesystem, GoesOn, Handlers, Life, Mapping,
-        News, Owner, Phase, Pipe, Place, Process, Run, RunMarks, Runs, Setting, Space, Thread, To,
+        Address, Clock, Contents, Countdown, Descriptors, DiskFilesystem, File, GoesOn, Handlers,
+        Host, Life, Mapping, News, Owner, Phase, Pipe, Place, Process, Run, RunMarks, Runs,
+        Setting, Space, TcpLife, TcpSocket, Thread, To,
     },
     record::place_of,
     section::Section,
@@ -58,7 +59,13 @@ impl Record {
                 exists(&self.timerfds, |at| at.number, *number, "no such timerfd")
             }
             To::Signals(_) => Ok(()),
+            To::TcpSocket(number) => {
+                exists(&self.tcp_sockets, |at| at.number, *number, "no such socket")
+            }
         })?;
+        each(&self.tcp_sockets, check_socket)?;
+        self.check_ports()?;
+        self.check_files_of_sockets()?;
         each(&self.handlers, check_handlers)?;
         each(&self.descriptors, |table| self.check_descriptors(table))?;
         let is_first = |first: &Process| first.pid == 1 && !matches!(first.life, Life::Ended(_));
@@ -83,6 +90,7 @@ impl Record {
             && self.pipes.is_empty()
             && self.eventfds.is_empty()
             && self.timerfds.is_empty()
+            && self.tcp_sockets.is_empty()
             && self.waiting.is_empty();
         if !has_none {
             return Err(Why::Value("something of a program").of("record"));
@@ -102,6 +110,7 @@ impl Record {
         rising(&self.pipes, |pipe| pipe.number)?;
         rising(&self.eventfds, |eventfd| eventfd.number)?;
         rising(&self.timerfds, |timerfd| timerfd.number)?;
+        rising(&self.tcp_sockets, |socket| socket.number)?;
         rising(&self.files, |file| file.number)?;
         rising(&self.credentials, |credentials| credentials.number)?;
         rising(&self.handlers, |handlers| handlers.number)?;
@@ -141,7 +150,9 @@ impl Record {
         })?;
         each(&self.files, |file| match &file.to {
             To::Line(line) => is_there(&line.place),
-            To::Pipe(_) | To::EventFd(_) | To::TimerFd(_) | To::Signals(_) => Ok(()),
+            To::Pipe(_) | To::EventFd(_) | To::TimerFd(_) | To::TcpSocket(_) | To::Signals(_) => {
+                Ok(())
+            }
         })?;
         each(&self.places, |places| {
             is_there(&places.root)?;
@@ -266,6 +277,38 @@ impl Record {
             .map_err(wrong)?
             .into_iter()
             .try_for_each(taken)
+    }
+
+    /// Each has a place of its own at its port.
+    fn check_ports(&self) -> Result<(), Error> {
+        let wrong = |why: Why| why.of(TcpSocket::NAME);
+        let mut places = list_of(self.tcp_sockets.len()).map_err(wrong)?;
+        places.extend(self.tcp_sockets.iter().filter_map(|socket| {
+            let hold = socket.hold.as_ref()?;
+            Some((socket.local.as_ref()?.port, hold.place))
+        }));
+        sort_by_key(&mut places, |place| *place);
+        match places.is_sorted_by(|one, next| one < next) {
+            true => Ok(()),
+            false => Err(wrong(Why::Value("two at one place of a port"))),
+        }
+    }
+
+    /// Each has the one file that it was made with.
+    fn check_files_of_sockets(&self) -> Result<(), Error> {
+        let mut numbers = list_of(self.files.len()).map_err(|why| why.of(File::NAME))?;
+        numbers.extend(self.files.iter().filter_map(|file| match file.to {
+            To::TcpSocket(number) => Some(number),
+            _ => None,
+        }));
+        sort_by_key(&mut numbers, |number| *number);
+        match numbers
+            .iter()
+            .eq(self.tcp_sockets.iter().map(|at| &at.number))
+        {
+            true => Ok(()),
+            false => Err(Why::Value("not one file for each socket").of(File::NAME)),
+        }
     }
 
     fn check_descriptors(&self, table: &Descriptors) -> Checked {
@@ -488,6 +531,21 @@ fn check_pipe(pipe: &Pipe) -> Checked {
     match pipe.waiting <= pipe.size {
         true => Ok(()),
         false => Err("more bytes than it has room for"),
+    }
+}
+
+fn check_socket(socket: &TcpSocket) -> Checked {
+    let is_of_family = |local: &Address| socket.is_v6 || matches!(local.host, Host::V4(_));
+    if !socket.local.as_ref().is_none_or(is_of_family) {
+        return Err("an address of another family");
+    }
+    let has_port = socket.local.as_ref().is_some_and(|local| local.port != 0);
+    if has_port != socket.hold.is_some() {
+        return Err("a port that it does not have");
+    }
+    match socket.life {
+        TcpLife::Listens(_) if !has_port => Err("one that listens nowhere"),
+        TcpLife::Listens(_) | TcpLife::New => Ok(()),
     }
 }
 

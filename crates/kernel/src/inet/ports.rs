@@ -11,6 +11,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
+    marker::PhantomData,
     net::{IpAddr, SocketAddr},
     ops::RangeInclusive,
     sync::atomic::{AtomicU16, AtomicU32, Ordering},
@@ -25,7 +26,7 @@ use net::ports::{
 };
 
 use super::{flow_hash, now, sent_hash, Family, Sent, Table};
-use crate::{mm::asked, sched, sync::IrqSpinLock};
+use crate::{kexec::memory::list_of, mm::asked, sched, sync::IrqSpinLock};
 
 pub const SHARDS: usize = 64;
 
@@ -175,6 +176,25 @@ const TURN: usize = 256;
 /// its ports how many connections the others got, so there are as many counts as
 /// Linux has: they take 256 KiB.
 static TAKEN: [AtomicU32; 1 << 16] = [const { AtomicU32::new(0) }; 1 << 16];
+
+/// How a socket has its port.
+pub struct Place {
+    /// Counted among those that have it, in the order in which they came.
+    pub number: u32,
+    pub port: u16,
+    pub hold: Hold,
+    pub is_connected: bool,
+}
+
+/// The places of all sockets that hold a port, by the address of each.
+pub struct Places<S>(Vec<(usize, Place)>, PhantomData<fn(&S)>);
+
+impl<S> Places<S> {
+    pub fn of(&self, socket: *const S) -> Option<&Place> {
+        let at = self.0.binary_search_by_key(&socket.addr(), |(own, _)| *own);
+        Some(&self.0[at.ok()?].1)
+    }
+}
 
 type Shard<S> = IrqSpinLock<BTreeMap<u16, Holders<Weak<S>>>>;
 
@@ -348,6 +368,45 @@ impl<S> Ports<S> {
             self.used_up.note(peer, now());
         }
         Some(port)
+    }
+
+    /// The sockets that hold a port. `EAGAIN` if some come meanwhile.
+    pub fn places(&self) -> Result<Places<S>, Errno> {
+        let each = |shard: &Shard<S>| {
+            let shard = shard.lock();
+            let counts = shard.values().map(|holders| holders.sockets().len());
+            counts.sum::<usize>()
+        };
+        let mut all = list_of(self.shards.iter().map(each).sum())?;
+        for shard in &self.shards {
+            for (&port, holders) in shard.lock().iter() {
+                for (number, holder) in (0..).zip(holders.sockets()) {
+                    if all.len() == all.capacity() {
+                        return Err(Errno::EAGAIN);
+                    }
+                    let place = Place {
+                        number,
+                        port,
+                        hold: holder.hold,
+                        is_connected: holder.remote.is_some(),
+                    };
+                    all.push((Weak::as_ptr(&holder.socket).addr(), place));
+                }
+            }
+            sched::reschedule_if_needed();
+        }
+        handover::sort_by_key(&mut all, |(socket, _)| *socket);
+        Ok(Places(all, PhantomData))
+    }
+
+    /// Has the socket of `holder` have `port` behind those that came before, as
+    /// it did under the last kernel. Nobody asks whether it may.
+    pub fn add_as_before(&self, port: u16, holder: Holder<S>) -> Result<(), Errno> {
+        self.change(port, |holders| {
+            asked::grow(holders.list(), 1)?;
+            holders.add(holder);
+            Ok(())
+        })
     }
 
     /// Counts a connection that a listener accepted, which shares its port.

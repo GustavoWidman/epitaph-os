@@ -8,8 +8,8 @@ use crate::{
         Aarch64Registers, Clock, Credentials, Descriptors, DiskFilesystem, EventFd, File, Handlers,
         KernelFilesystem, Machine, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames,
         Mount, MountedFilesystem, NamedFile, Network, NextNumbers, Object, Owner, Pipe, Places,
-        Process, Run, Runs, Setting, Space, Terminal, Thread, TimerFd, Waiting, X86Registers,
-        READS,
+        Process, Run, Runs, Setting, Space, TcpSocket, Terminal, Thread, TimerFd, Waiting,
+        X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -30,6 +30,7 @@ pub struct Record {
     pub pipes: Vec<Pipe>,
     pub eventfds: Vec<EventFd>,
     pub timerfds: Vec<TimerFd>,
+    pub tcp_sockets: Vec<TcpSocket>,
     pub files: Vec<File>,
     pub credentials: Vec<Credentials>,
     pub handlers: Vec<Handlers>,
@@ -89,6 +90,7 @@ impl Record {
             pipes: Vec::new(),
             eventfds: Vec::new(),
             timerfds: Vec::new(),
+            tcp_sockets: Vec::new(),
             files: Vec::new(),
             credentials: Vec::new(),
             handlers: Vec::new(),
@@ -148,6 +150,7 @@ impl Record {
         all(taker, &self.pipes)?;
         all(taker, &self.eventfds)?;
         all(taker, &self.timerfds)?;
+        all(taker, &self.tcp_sockets)?;
         all(taker, &self.files)?;
         all(taker, &self.credentials)?;
         all(taker, &self.handlers)?;
@@ -270,6 +273,7 @@ pub(crate) struct Parts {
     pipes: Vec<Pipe>,
     eventfds: Vec<EventFd>,
     timerfds: Vec<TimerFd>,
+    tcp_sockets: Vec<TcpSocket>,
     files: Vec<File>,
     credentials: Vec<Credentials>,
     handlers: Vec<Handlers>,
@@ -306,6 +310,7 @@ impl Parts {
             Pipe::KIND => push(&mut self.pipes, found),
             EventFd::KIND => push(&mut self.eventfds, found),
             TimerFd::KIND => push(&mut self.timerfds, found),
+            TcpSocket::KIND => push(&mut self.tcp_sockets, found),
             File::KIND => push(&mut self.files, found),
             Credentials::KIND => push(&mut self.credentials, found),
             Handlers::KIND => push(&mut self.handlers, found),
@@ -352,6 +357,7 @@ impl Parts {
             pipes: self.pipes,
             eventfds: self.eventfds,
             timerfds: self.timerfds,
+            tcp_sockets: self.tcp_sockets,
             files: self.files,
             credentials: self.credentials,
             handlers: self.handlers,

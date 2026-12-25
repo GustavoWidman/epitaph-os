@@ -86,7 +86,7 @@ fn what_is_named_is_there() {
             record.processes[1].mother = 3
         }),
         ("descriptors: no such file", |record| {
-            record.descriptors[0].descriptors[3].file = 7
+            record.descriptors[0].descriptors[3].file = 9
         }),
         ("thread: no such credentials", |record| {
             record.threads[0].credentials = 2
@@ -130,6 +130,7 @@ fn files_go_on_without_a_program() {
         record.pipes.clear();
         record.eventfds.clear();
         record.timerfds.clear();
+        record.tcp_sockets.clear();
         record.waiting.clear();
         record.files.clear();
         record.spaces.clear();
@@ -142,11 +143,12 @@ fn files_go_on_without_a_program() {
     };
     assert_eq!(without(|_| {}), Ok(()));
     let wrong = |change| without(change).unwrap_err();
-    let of_a_program: [fn(&mut Record); 5] = [
+    let of_a_program: [fn(&mut Record); 6] = [
         |record| record.spaces = sample::x86().spaces,
         |record| record.pipes = sample::x86().pipes,
         |record| record.eventfds = sample::x86().eventfds,
         |record| record.timerfds = sample::x86().timerfds,
+        |record| record.tcp_sockets = sample::x86().tcp_sockets,
         |record| record.waiting = sample::x86().waiting,
     ];
     for change in of_a_program {
@@ -860,6 +862,42 @@ fn directories_lead_to_the_root() {
         inodes(record)[0].links = 4;
     });
     assert_eq!(two_names, "memory inodes: a directory with two names");
+}
+
+#[test]
+fn a_socket_fits_its_port() {
+    let first =
+        |change: fn(&mut TcpSocket)| after(move |record| change(&mut record.tcp_sockets[0]));
+    let family = first(|socket| socket.is_v6 = false);
+    assert_eq!(family, "tcp socket: an address of another family");
+    let port = "tcp socket: a port that it does not have";
+    assert_eq!(first(|socket| socket.hold = None), port);
+    assert_eq!(first(|socket| socket.local = None), port);
+    let nowhere = first(|socket| (socket.local, socket.hold) = (None, None));
+    assert_eq!(nowhere, "tcp socket: one that listens nowhere");
+    let second = |place| {
+        after(move |record| {
+            let [first, second] = &mut record.tcp_sockets[..] else {
+                panic!("a sample with others");
+            };
+            second.local = first.local.clone();
+            second.is_v6 = true;
+            second.hold = first.hold.clone();
+            second.hold.iter_mut().for_each(|hold| hold.place = place);
+        })
+    };
+    assert_eq!(second(0), "fits");
+    assert_eq!(second(1), "tcp socket: two at one place of a port");
+}
+
+#[test]
+fn a_socket_has_one_file() {
+    let wanted = "file: not one file for each socket";
+    let to = |file: usize, to: fn() -> To| after(move |record| record.files[file].to = to());
+    assert_eq!(to(6, || To::TcpSocket(1)), wanted);
+    assert_eq!(to(6, || To::Signals(0)), wanted);
+    let none = to(6, || To::TcpSocket(3));
+    assert_eq!(none, "file: no such socket");
 }
 
 #[test]

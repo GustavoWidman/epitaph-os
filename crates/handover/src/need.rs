@@ -22,12 +22,13 @@ pub struct Costs {
     pub file: u64,
     /// A pipe, an eventfd or a timerfd, without the bytes in a pipe.
     pub object: u64,
+    pub socket: u64,
     /// A page of the bytes in a pipe.
     pub pipe_page: u64,
     /// A descriptor that a table has room for. It has that up to a power of
     /// two above its highest number.
     pub descriptor: u64,
-    /// One of the other groups in credentials.
+    /// One of the other groups in credentials, or of a socket.
     pub group: u64,
     /// A signal that waits.
     pub signal: u64,
@@ -97,7 +98,9 @@ impl Record {
         let of_processes = self.processes.iter().map(|process| &process.pending);
         let of_threads = self.threads.iter().map(|thread| &thread.pending);
         let signals: usize = of_processes.chain(of_threads).map(Vec::len).sum();
-        let groups: usize = self.credentials.iter().map(|own| own.others.len()).sum();
+        let of_users = self.credentials.iter().map(|own| own.others.len());
+        let of_sockets = self.tcp_sockets.iter().map(|own| own.groups.len());
+        let groups: usize = of_users.chain(of_sockets).sum();
         let descriptors = self.descriptors.iter().map(|table| {
             let last = table.descriptors.last();
             last.map_or(0, |last| (u64::from(last.number) + 1).next_power_of_two())
@@ -137,6 +140,7 @@ impl Record {
             + mappings as u64 * costs.mapping
             + files as u64 * costs.file
             + objects as u64 * costs.object
+            + self.tcp_sockets.len() as u64 * costs.socket
             + pipe_pages.sum::<u64>() * costs.pipe_page
             + descriptors.sum::<u64>() * costs.descriptor
             + groups as u64 * costs.group
@@ -213,6 +217,7 @@ mod tests {
             mapping: 0,
             file: 0,
             object: 0,
+            socket: 0,
             pipe_page: 0,
             descriptor: 0,
             group: 0,
@@ -255,6 +260,11 @@ mod tests {
         assert_eq!(
             count(|costs| costs.group = 1),
             lens(&mut record.credentials.iter().map(|own| own.others.len()))
+                + lens(&mut record.tcp_sockets.iter().map(|own| own.groups.len()))
+        );
+        assert_eq!(
+            count(|costs| costs.socket = 1),
+            record.tcp_sockets.len() as u64
         );
         let pending = record.processes.iter().map(|process| process.pending.len());
         let mut pending = pending.chain(record.threads.iter().map(|one| one.pending.len()));

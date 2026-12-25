@@ -14,17 +14,20 @@ use super::shared::Shared;
 use crate::{
     eventfd::EventFd,
     exec::HOST_PERSONALITY,
+    inet::tcp::TcpSocket,
     kexec::{
         memory::{list_of, push},
         programs::refused,
     },
     mm::user::leave::Locate,
+    namespace::Net,
     pipe::{
         self,
         record::{end_of, Ends},
         Pipe,
     },
     process::{survey, Process},
+    sched::reschedule_if_needed,
     signalfd::SignalFd,
     terminal::{job, Terminal, TerminalFile},
     timerfd::TimerFd,
@@ -36,6 +39,7 @@ struct Behind {
     pipes: Shared<Pipe>,
     eventfds: Shared<EventFd>,
     timerfds: Shared<TimerFd>,
+    tcp_sockets: Shared<TcpSocket>,
 }
 
 /// Adds all `tables` to `record`, with the files in them and the terminals of
@@ -89,6 +93,7 @@ impl Behind {
             pipes: Shared::of(all().filter_map(|file| pipe::record::behind(file)))?,
             eventfds: Shared::of(all().filter_map(|file| file.ops_as()))?,
             timerfds: Shared::of(all().filter_map(|file| file.ops_as()))?,
+            tcp_sockets: Shared::of(all().filter_map(|file| file.ops_as()))?,
         })
     }
 
@@ -116,6 +121,13 @@ impl Behind {
         }
         for (number, timerfd) in self.timerfds.all() {
             push(&mut record.timerfds, timerfd.recorded(number))?;
+        }
+        if self.tcp_sockets.len() != 0 {
+            let places = Net::INITIAL.inet.tcp.places()?;
+            for (number, socket) in self.tcp_sockets.all() {
+                push(&mut record.tcp_sockets, socket.recorded(number, &places)?)?;
+                reschedule_if_needed();
+            }
         }
         Ok(())
     }
@@ -146,6 +158,8 @@ fn recorded(
         To::TimerFd(behind.timerfds.number_of(&timerfd)?)
     } else if let Some(signals) = file.ops_as::<SignalFd>() {
         To::Signals(signals.mask())
+    } else if let Some(socket) = file.ops_as::<TcpSocket>() {
+        To::TcpSocket(behind.tcp_sockets.number_of(&socket)?)
     } else {
         return Err(refused(&"a file of a kind that has no place in a record"));
     };

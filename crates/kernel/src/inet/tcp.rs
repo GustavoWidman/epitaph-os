@@ -65,6 +65,7 @@ use crate::{
 mod order;
 pub mod orphans;
 pub mod packets;
+pub mod record;
 mod table;
 mod turns;
 
@@ -732,6 +733,16 @@ struct After {
     parent_lost: Option<(Arc<TcpSocket>, Arc<AtomicU8>)>,
 }
 
+impl Family {
+    /// What a socket's inode calls TCP over it.
+    fn protocol_name(self) -> &'static core::ffi::CStr {
+        match self {
+            Family::V4 => c"TCP",
+            Family::V6 => c"TCPv6",
+        }
+    }
+}
+
 impl TcpSocket {
     pub fn new(family: Family, owner: Owner, net: NetNs) -> Arc<TcpSocket> {
         let group = crate::cgroup::PacketFilters::current();
@@ -761,6 +772,18 @@ impl TcpSocket {
         options: Options,
         group: Arc<crate::cgroup::PacketFilters>,
         groups: Option<Arc<[u32]>>,
+    ) -> Arc<TcpSocket> {
+        let inode = socket_inode(family.protocol_name());
+        TcpSocket::with_inode(family, net, options, group, groups, inode)
+    }
+
+    fn with_inode(
+        family: Family,
+        net: &Net,
+        options: Options,
+        group: Arc<crate::cgroup::PacketFilters>,
+        groups: Option<Arc<[u32]>>,
+        inode: OwnedInode,
     ) -> Arc<TcpSocket> {
         Arc::new_cyclic(|me| TcpSocket {
             me: me.clone(),
@@ -798,10 +821,7 @@ impl TcpSocket {
             head: Arc::new(Head::new()),
             offer: IrqSpinLock::new(None),
             memory: Once::new(),
-            inode: socket_inode(match family {
-                Family::V4 => c"TCP",
-                Family::V6 => c"TCPv6",
-            }),
+            inode,
             destination: turns::Destination::default(),
             is_served: AtomicBool::new(false),
             order: order::Order::default(),

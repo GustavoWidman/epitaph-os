@@ -550,6 +550,114 @@ fn timerfd() -> TimerFd {
     }
 }
 
+/// One that listens for both families.
+fn listener() -> TcpSocket {
+    let multicast = |interface| MulticastOptions {
+        interface,
+        hops: 1,
+        is_looped: true,
+        takes_all: false,
+    };
+    TcpSocket {
+        number: 1,
+        file: Nameless {
+            inode: 77,
+            user: 2,
+            group: 3,
+            mode: 0o777,
+        },
+        is_v6: true,
+        options: SocketOptions {
+            user: 4,
+            group: 5,
+            switches: Switches::REUSE_ADDRESS.with(Switches::KEEP_ALIVE),
+            priority: 6,
+            rate: u64::MAX,
+            cpu: Some(1),
+            departures: Some(2),
+            mark: 7,
+            device: 1,
+            buffers: [0x8000, 0x1_0000],
+            timeouts: [None, Some(2_000_000_000)],
+            low_water: 3,
+            peek_offset: -1,
+            linger: Some(8),
+            port_range: 0xea60_8000,
+            type_of_service: 0x10,
+            hops: 64,
+            hops6: Some(65),
+            interfaces: [0, 1, 2],
+            discover: [1, 2],
+            fragments6: 1280,
+            preferences: 0x500,
+            multicast: multicast(2),
+            multicast6: multicast(3),
+            multicast_address: [127, 0, 0, 1],
+            tells: Tells::MARK.with(Tells::TOS),
+            stamps: StampOptions {
+                legacy: Some(29),
+                flags: 0x18,
+                is_new: false,
+                was_asked: true,
+            },
+        },
+        own_options: TcpOptions {
+            has_no_delay: true,
+            is_corked: false,
+            has_quick_ack: true,
+            keep_times: [Some(60_000_000_000), None],
+            keep_count: Some(9),
+            defer_accept: 10,
+            syn_count: 11,
+            max_segment: 1200,
+            user_timeout: 12,
+            fast_open: 13,
+            linger2: -1,
+            window_clamp: 14,
+            unsent_low_water: 15,
+            arrived_type_of_service: 16,
+        },
+        groups: vec![10, 20],
+        local: Some(Address {
+            host: Host::V6([0; 16]),
+            port: 443,
+            flow: 17,
+            scope: 18,
+        }),
+        hold: Some(PortHold {
+            place: 1,
+            user: 4,
+            device: 1,
+            marks: HoldMarks::V6_ONLY.with(HoldMarks::REUSE_PORT),
+        }),
+        has_chosen_port: true,
+        life: TcpLife::Listens(TcpListener { backlog: 128 }),
+    }
+}
+
+/// One that is bound to an address and has no port yet.
+fn new_socket() -> TcpSocket {
+    let listener = listener();
+    TcpSocket {
+        number: 2,
+        file: Nameless {
+            inode: 76,
+            ..listener.file
+        },
+        is_v6: false,
+        local: Some(Address {
+            host: Host::V4([127, 0, 0, 1]),
+            port: 0,
+            flow: 0,
+            scope: 0,
+        }),
+        hold: None,
+        has_chosen_port: false,
+        life: TcpLife::New,
+        ..listener
+    }
+}
+
 /// One of each.
 fn files() -> Vec<File> {
     let line = To::Line(Line {
@@ -565,6 +673,8 @@ fn files() -> Vec<File> {
         (0o2, To::EventFd(1)),
         (0o4002, To::TimerFd(1)),
         (0o2, To::Signals(1 << 14)),
+        (0o4002, To::TcpSocket(2)),
+        (0o2, To::TcpSocket(1)),
     ];
     let numbered = (1..).zip(to);
     let file = |(number, (flags, to))| File { number, flags, to };
@@ -734,6 +844,7 @@ fn machine_and_program() -> Record {
             is_semaphore: true,
         }],
         timerfds: vec![timerfd()],
+        tcp_sockets: vec![listener(), new_socket()],
         files: files(),
         credentials: vec![Credentials {
             number: 1,
