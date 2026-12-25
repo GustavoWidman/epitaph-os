@@ -45,35 +45,40 @@ const WORD: usize = size_of::<u64>();
 /// block may be twice as long as what is in it.
 const READING: u64 = 3;
 
+/// What it takes for each thing.
+const COSTS: Costs = Costs {
+    once: 64 * PAGE,
+    // The stack, and what the kernel and the CPU keep of the thread.
+    thread: (TASK_STACK_PAGES as u64 + 3) * PAGE,
+    process: 16 * PAGE,
+    mapping: 256,
+    file: 1024,
+    descriptor: 40,
+    // They and the pages of files are in one block, which may be twice as
+    // long.
+    group: 2 * size_of::<u32>() as u64,
+    signal: 256,
+    run: 2 * size_of::<Run>() as u64,
+    // A node of the tree has 7 of them, and takes 224 bytes. Those above it
+    // add a fifth.
+    shared_page: 48,
+    table: PAGE,
+    // The same, and 32 bytes that lead to the page.
+    page_of_file: 80,
+    inode: 1024,
+    name: 256,
+    attribute: 256,
+};
+
 /// How many pages a kernel takes to make the programs in `record`, which has
 /// been read.
 pub fn pages_to_make(record: &Record) -> u64 {
-    // The stack, and what the kernel and the CPU keep of the thread.
-    let thread = (TASK_STACK_PAGES as u64 + 3) * PAGE;
-    let process = 16 * PAGE;
     // A process of the kernel's own sets them.
     let settings = match record.settings.is_empty() {
         true => 0,
-        false => thread + process,
+        false => COSTS.thread + COSTS.process,
     };
-    let bytes = record.bytes_to_go_on(&Costs {
-        once: 64 * PAGE + settings,
-        thread,
-        process,
-        mapping: 256,
-        file: 1024,
-        descriptor: 40,
-        // They and the pages of files are in one block, which may be twice as
-        // long.
-        group: 2 * size_of::<u32>() as u64,
-        signal: 256,
-        run: 2 * size_of::<Run>() as u64,
-        // A node of the tree has 7 of them, and takes 224 bytes. Those above it
-        // add a fifth.
-        shared_page: 48,
-        table: PAGE,
-    });
-    bytes.div_ceil(PAGE)
+    (record.bytes_to_go_on(&COSTS) + settings).div_ceil(PAGE)
 }
 
 /// What a mounted ext4 filesystem takes at most, in bytes: 128 KiB of it are
@@ -92,7 +97,7 @@ pub fn pages_to_mount(record: &Record) -> u64 {
         let of_disk = part.len.div_ceil(1 << 20) * FOR_MIB;
         FILESYSTEM + of_disk + part.unnamed.len() as u64 * UNNAMED_FILE
     });
-    bytes.sum::<u64>().div_ceil(PAGE)
+    (bytes.sum::<u64>() + record.bytes_for_files(&COSTS)).div_ceil(PAGE)
 }
 
 /// A record that has a reference to each frame that it names, and the address
