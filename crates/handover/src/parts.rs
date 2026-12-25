@@ -15,6 +15,10 @@ use crate::{
     wire::{bits, choices, fields, Bytes, Field},
 };
 
+mod tmpfs;
+
+pub use tmpfs::*;
+
 macro_rules! sections {
     ($($kind:literal $section:ident $name:literal version $version:literal,)*) => {
         $(impl Section for $section {
@@ -48,6 +52,10 @@ sections! {
     11 X86Registers "x86_64 registers" version 2,
     12 Aarch64Registers "aarch64 registers" version 2,
     32 DiskFilesystem "disk filesystem" version 2,
+    33 MemoryFilesystem "memory filesystem" version 1,
+    34 MemoryInodes "memory inodes" version 1,
+    35 MemoryNames "memory names" version 1,
+    36 MemoryAttributes "memory attributes" version 1,
 }
 
 fields! {
@@ -585,8 +593,9 @@ choices! {
         /// The vDSO: the page with its data, whose layout has this version,
         /// and its code.
         2 => Vdso(u32),
-        /// Memory without a file. A page that is in none of the runs is
-        /// zeroes, and nobody may store to it if this says no.
+        /// Memory without a file, or the pages of a file in memory. A page that
+        /// is in none of the runs is zeroes, and nobody may store to it if this
+        /// says no.
         3 => Memory(bool),
     }
 

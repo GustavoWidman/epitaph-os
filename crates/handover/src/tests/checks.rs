@@ -34,7 +34,7 @@ type Damage = fn(&mut Record);
 fn what_is_named_is_there() {
     let cases: [(&str, Damage); 17] = [
         ("address space: no such object", |record| {
-            record.spaces[0].mappings[0].object = 4
+            record.spaces[0].mappings[0].object = 5
         }),
         ("pages: no such address space", |record| {
             record.runs.insert(
@@ -102,6 +102,32 @@ fn the_first_process_is_there() {
     assert_eq!(after(|record| record.processes.clear()), wanted);
     let ended = after(|record| record.processes[0].life = Life::Ended(0));
     assert_eq!(ended, wanted);
+}
+
+#[test]
+fn files_go_on_without_a_program() {
+    let without = |change: fn(&mut Record)| {
+        let mut record = sample::x86();
+        record.processes.clear();
+        record.threads.clear();
+        record.terminals.clear();
+        record.files.clear();
+        record.spaces.clear();
+        record
+            .runs
+            .retain(|at| matches!(at.owner, Owner::Object(_)));
+        change(&mut record);
+        let checked = record.check_without_programs(&mut sample::kept());
+        checked.map_err(|error| error.to_string())
+    };
+    assert_eq!(without(|_| {}), Ok(()));
+    let wrong = |change| without(change).unwrap_err();
+    let space = wrong(|record| record.spaces = sample::x86().spaces);
+    assert_eq!(space, "record: something of a program");
+    let twice = wrong(|record| record.runs[2].runs[0].frame = 0x161);
+    assert_eq!(twice, "pages: a frame that was not kept, or is there twice");
+    let inode = wrong(|record| inodes(record)[1].links = 1);
+    assert_eq!(inode, "memory inodes: not as many links as names");
 }
 
 #[test]
@@ -340,7 +366,7 @@ fn the_disks_of_filesystems_fit_together() {
     fn with_two(change: impl Fn(&mut DiskFilesystem)) -> String {
         after(|record| {
             let mut other = record.disk_filesystems[0].clone();
-            other.number += 1;
+            other.number = 100;
             (other.partition, other.device) = (2, other.device + 1);
             change(&mut other);
             record.disk_filesystems.push(other);
@@ -375,6 +401,8 @@ fn the_disks_of_filesystems_fit_together() {
 fn a_filesystem_is_synchronous_in_a_known_way() {
     let other = after(|record| record.disk_filesystems[0].synchrony |= 0x10);
     assert_eq!(other, "disk filesystem: no such synchrony");
+    let other = after(|record| record.memory_filesystems[0].synchrony |= 0x10);
+    assert_eq!(other, "memory filesystem: no such synchrony");
 }
 
 #[test]
@@ -386,4 +414,175 @@ fn a_thread_has_registers_of_one_kind() {
         record.aarch64_registers = sample::aarch64().aarch64_registers;
     };
     assert_eq!(after(both), wanted);
+}
+
+#[test]
+fn a_filesystem_in_memory_is_whole() {
+    let cases: [(&str, Damage); 35] = [
+        ("memory filesystem: numbers out of order", |record| {
+            record.memory_filesystems[0].number = 0
+        }),
+        (
+            "memory filesystem: the number of another filesystem",
+            |record| record.disk_filesystems[0].number = 2,
+        ),
+        ("memory inodes: no such filesystem", |record| {
+            let mut other = record.memory_inodes[0].clone();
+            other.filesystem = 7;
+            record.memory_inodes.push(other);
+        }),
+        ("memory inodes: inodes out of order", |record| {
+            inodes(record).swap(1, 2)
+        }),
+        ("memory inodes: inodes out of order", |record| {
+            let again = record.memory_inodes[0].clone();
+            record.memory_inodes.push(again);
+        }),
+        ("memory inodes: no root directory", |record| {
+            record.memory_filesystems[0].root = 2
+        }),
+        ("memory inodes: no root directory", |record| {
+            record.memory_filesystems[0].root = 6
+        }),
+        ("memory inodes: a number that is still free", |record| {
+            record.memory_filesystems[0].next_inode = 7
+        }),
+        ("memory inodes: no such permissions", |record| {
+            inodes(record)[1].mode = 0o10000
+        }),
+        ("memory inodes: no such flags", |record| {
+            inodes(record)[1].flags = 0x8
+        }),
+        ("memory inodes: no such seals", |record| {
+            inodes(record)[1].node = MemoryNode::File(MemoryFile {
+                len: 0,
+                seals: 0x40,
+                object: 0,
+            })
+        }),
+        ("memory inodes: a name to come for what has one", |record| {
+            inodes(record)[1].is_linkable = true
+        }),
+        ("memory inodes: a name to come for what has one", |record| {
+            inodes(record)[5].is_linkable = true
+        }),
+        ("memory inodes: a time past its second", |record| {
+            inodes(record)[1].changed.nanos = 1_000_000_000
+        }),
+        ("memory inodes: no such directory", |record| {
+            inodes(record)[1].above = 2
+        }),
+        ("memory inodes: no such object", |record| {
+            inodes(record)[1].node = file(9)
+        }),
+        ("memory inodes: two files with one object", |record| {
+            inodes(record)[4].node = file(4)
+        }),
+        (
+            "memory inodes: an object that is no file in memory",
+            |record| inodes(record)[4].node = file(1),
+        ),
+        ("memory inodes: not as many links as names", |record| {
+            inodes(record)[1].links = 1
+        }),
+        ("memory inodes: not as many links as names", |record| {
+            inodes(record)[0].links = 2
+        }),
+        ("memory inodes: a root below another directory", |record| {
+            inodes(record)[0].above = 3
+        }),
+        ("memory inodes: names in a removed directory", |record| {
+            names(record, 1)[1].directory = 7;
+            names(record, 1)[1].cookie = 0;
+        }),
+        ("memory names: names out of order", |record| {
+            names(record, 0).swap(0, 1)
+        }),
+        ("memory names: names out of order", |record| {
+            record.memory_names.swap(0, 1)
+        }),
+        ("memory names: no name of a file", |record| {
+            names(record, 0)[0].name.0 = b"..".to_vec()
+        }),
+        ("memory names: no name of a file", |record| {
+            names(record, 0)[0].name.0 = b"a/b".to_vec()
+        }),
+        ("memory names: no name of a file", |record| {
+            names(record, 0)[0].name.0 = vec![b'x'; 256]
+        }),
+        ("memory names: no such directory", |record| {
+            names(record, 1)[1].directory = 4
+        }),
+        ("memory names: a cookie that is still free", |record| {
+            names(record, 0)[1].cookie = 5
+        }),
+        ("memory names: no such inode", |record| {
+            names(record, 0)[1].inode = 6
+        }),
+        (
+            "memory names: a directory with another one above",
+            |record| inodes(record)[2].above = 7,
+        ),
+        ("memory names: a name that is there twice", |record| {
+            names(record, 1)[1].name.0 = b"b".to_vec()
+        }),
+        ("memory attributes: attributes out of order", |record| {
+            record.memory_attributes[0].attributes.swap(0, 1)
+        }),
+        ("memory attributes: no such inode", |record| {
+            record.memory_attributes[0].attributes[2].inode = 6
+        }),
+        ("memory attributes: no name of an attribute", |record| {
+            record.memory_attributes[0].attributes[2].name.0.clear()
+        }),
+    ];
+    for (wanted, change) in cases {
+        assert_eq!(after(change), wanted);
+    }
+}
+
+fn inodes(record: &mut Record) -> &mut Vec<MemoryInode> {
+    &mut record.memory_inodes[0].inodes
+}
+
+fn names(record: &mut Record, section: usize) -> &mut Vec<MemoryName> {
+    &mut record.memory_names[section].names
+}
+
+fn file(object: u32) -> MemoryNode {
+    MemoryNode::File(MemoryFile {
+        len: 0,
+        seals: 0,
+        object,
+    })
+}
+
+/// Two directories that are in each other have a name each, and nobody finds
+/// either.
+#[test]
+fn directories_lead_to_the_root() {
+    let around = after(|record| {
+        // The removed one is in 3, and 3 in that one.
+        names(record, 0).remove(0);
+        inodes(record)[0].links = 2;
+        inodes(record)[2].above = 7;
+        inodes(record)[2].links = 3;
+        inodes(record)[5].links = 3;
+        let name = |directory, cookie, inode| MemoryName {
+            directory,
+            cookie,
+            name: Bytes(b"in".to_vec()),
+            inode,
+        };
+        names(record, 1).push(name(3, 3, 7));
+        names(record, 1).push(name(7, 0, 3));
+    });
+    assert_eq!(around, "memory inodes: a directory below itself");
+    let two_names = after(|record| {
+        let mut again = names(record, 0)[0].clone();
+        (again.cookie, again.name.0) = (1, b"again".to_vec());
+        names(record, 0).insert(1, again);
+        inodes(record)[0].links = 4;
+    });
+    assert_eq!(two_names, "memory inodes: a directory with two names");
 }

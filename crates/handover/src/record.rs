@@ -5,7 +5,8 @@ use alloc::vec::Vec;
 use crate::{
     parts::{
         Aarch64Registers, Clock, Credentials, Descriptors, DiskFilesystem, File, Handlers, Machine,
-        Object, Places, Process, Runs, Setting, Space, Terminal, Thread, X86Registers, READS,
+        MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames, Object, Owner, Places,
+        Process, Run, Runs, Setting, Space, Terminal, Thread, X86Registers, READS,
     },
     section::{Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -32,9 +33,59 @@ pub struct Record {
     pub x86_registers: Vec<X86Registers>,
     pub aarch64_registers: Vec<Aarch64Registers>,
     pub disk_filesystems: Vec<DiskFilesystem>,
+    pub memory_filesystems: Vec<MemoryFilesystem>,
+    pub memory_inodes: Vec<MemoryInodes>,
+    pub memory_names: Vec<MemoryNames>,
+    pub memory_attributes: Vec<MemoryAttributes>,
+}
+
+/// The place of the pages of `owner` among those of a record.
+pub(crate) fn place_of(owner: &Owner) -> (u8, u32) {
+    match *owner {
+        Owner::Space(number) => (1, number),
+        Owner::Object(number) => (2, number),
+    }
 }
 
 impl Record {
+    /// The pages of `owner`.
+    pub fn runs_of(&self, owner: Owner) -> impl Iterator<Item = &[Run]> {
+        let place = place_of(&owner);
+        let first = self
+            .runs
+            .partition_point(|runs| place_of(&runs.owner) < place);
+        let from_there = self.runs[first..].iter();
+        let of_owner = from_there.take_while(move |runs| runs.owner == owner);
+        of_owner.map(|runs| &runs.runs[..])
+    }
+
+    /// A record without programs and without files.
+    pub fn of_machine(machine: Machine, clock: Clock) -> Self {
+        Self {
+            machine,
+            clock,
+            settings: Vec::new(),
+            objects: Vec::new(),
+            spaces: Vec::new(),
+            runs: Vec::new(),
+            terminals: Vec::new(),
+            files: Vec::new(),
+            credentials: Vec::new(),
+            handlers: Vec::new(),
+            places: Vec::new(),
+            descriptors: Vec::new(),
+            processes: Vec::new(),
+            threads: Vec::new(),
+            x86_registers: Vec::new(),
+            aarch64_registers: Vec::new(),
+            disk_filesystems: Vec::new(),
+            memory_filesystems: Vec::new(),
+            memory_inodes: Vec::new(),
+            memory_names: Vec::new(),
+            memory_attributes: Vec::new(),
+        }
+    }
+
     pub fn write<S: Sink>(&self, sink: S) -> Result<(S, Sum), Error> {
         fn all<S: Sink, T: Section>(writer: &mut Writer<S>, sections: &[T]) -> Result<(), Error> {
             sections.iter().try_for_each(|section| writer.add(section))
@@ -57,6 +108,10 @@ impl Record {
         all(&mut writer, &self.x86_registers)?;
         all(&mut writer, &self.aarch64_registers)?;
         all(&mut writer, &self.disk_filesystems)?;
+        all(&mut writer, &self.memory_filesystems)?;
+        all(&mut writer, &self.memory_inodes)?;
+        all(&mut writer, &self.memory_names)?;
+        all(&mut writer, &self.memory_attributes)?;
         Ok(writer.finish())
     }
 
@@ -115,6 +170,10 @@ pub(crate) struct Parts {
     x86_registers: Vec<X86Registers>,
     aarch64_registers: Vec<Aarch64Registers>,
     disk_filesystems: Vec<DiskFilesystem>,
+    memory_filesystems: Vec<MemoryFilesystem>,
+    memory_inodes: Vec<MemoryInodes>,
+    memory_names: Vec<MemoryNames>,
+    memory_attributes: Vec<MemoryAttributes>,
 }
 
 impl Parts {
@@ -137,6 +196,10 @@ impl Parts {
             X86Registers::KIND => push(&mut self.x86_registers, found),
             Aarch64Registers::KIND => push(&mut self.aarch64_registers, found),
             DiskFilesystem::KIND => push(&mut self.disk_filesystems, found),
+            MemoryFilesystem::KIND => push(&mut self.memory_filesystems, found),
+            MemoryInodes::KIND => push(&mut self.memory_inodes, found),
+            MemoryNames::KIND => push(&mut self.memory_names, found),
+            MemoryAttributes::KIND => push(&mut self.memory_attributes, found),
             _ => found.skip(),
         }
     }
@@ -160,6 +223,10 @@ impl Parts {
             x86_registers: self.x86_registers,
             aarch64_registers: self.aarch64_registers,
             disk_filesystems: self.disk_filesystems,
+            memory_filesystems: self.memory_filesystems,
+            memory_inodes: self.memory_inodes,
+            memory_names: self.memory_names,
+            memory_attributes: self.memory_attributes,
         })
     }
 }

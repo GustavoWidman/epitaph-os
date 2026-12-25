@@ -344,25 +344,7 @@ pub fn nothing(uts: &UtsNs) -> Result<Holding, Errno> {
 
 /// The record of a machine without a program, whose names are in `uts`.
 pub fn machine_only(uts: &UtsNs) -> Record {
-    Record {
-        machine: machine(uts),
-        clock: wall::recorded(),
-        settings: Default::default(),
-        objects: Default::default(),
-        spaces: Default::default(),
-        runs: Default::default(),
-        terminals: Default::default(),
-        files: Default::default(),
-        credentials: Default::default(),
-        handlers: Default::default(),
-        places: Default::default(),
-        descriptors: Default::default(),
-        processes: Default::default(),
-        threads: Default::default(),
-        x86_registers: Default::default(),
-        aarch64_registers: Default::default(),
-        disk_filesystems: Default::default(),
-    }
+    Record::of_machine(machine(uts), wall::recorded())
 }
 
 fn machine(uts: &UtsNs) -> Machine {
