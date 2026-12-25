@@ -32,6 +32,9 @@ const LATE: Duration = Duration::from_millis(400);
 pub fn all() -> Vec<Case> {
     let (read_end, write_end) = sys::pipe_pair();
     let (socket, other) = socket_pair();
+    // Made before any case starts: the first store to that much memory can take
+    // longer than a case may.
+    let long: &[u8] = Box::leak(vec![7u8; LONG].into_boxed_slice());
     vec![
         given(
             "a sleep that a handler ends",
@@ -40,8 +43,12 @@ pub fn all() -> Vec<Case> {
             send_signal,
         ),
         at_time("a recvfrom that a reset ends", Ok(0), receive_until_reset),
-        at_time("a write that a reset ends", Ok(0), write_until_reset),
-        at_time("a write that the reader leaves", Ok(0), write_until_left),
+        at_time("a write that a reset ends", Ok(0), move || {
+            write_until_reset(long)
+        }),
+        at_time("a write that the reader leaves", Ok(0), move || {
+            write_until_left(long)
+        }),
         given(
             "pwritev2 at the position of the file",
             Ok(BULK as u64),
@@ -149,35 +156,35 @@ fn receive_until_reset() -> Answer {
     Ok(0)
 }
 
-/// Writes more than there is room for, until the other end is no more.
-fn write_a_part(socket: &OwnedFd) {
+/// Writes `bytes`, for which there is no room, until the other end is no more.
+fn write_a_part(socket: &OwnedFd, bytes: &[u8]) {
     end_at_sigpipe();
     must(
         set_int(socket, SOL_SOCKET, SO_SNDBUF, 16 * PIECE as i32),
         "SO_SNDBUF",
     );
-    let bytes = vec![7u8; LONG];
-    let args = [socket.as_raw_fd() as u64, at(&bytes[..]), LONG as u64];
+    let length = bytes.len() as u64;
+    let args = [socket.as_raw_fd() as u64, at(bytes), length];
     let count = must(call(Sys::write, args), "a write that ends early");
-    if !(1..LONG as u64).contains(&count) {
+    if !(1..length).contains(&count) {
         fail(format!("a write that ends early wrote {count} bytes"));
     }
 }
 
-fn write_until_reset() -> Answer {
+fn write_until_reset(bytes: &[u8]) -> Answer {
     let (one, other) = tcp_pair();
     let one = owned(one);
     let resets = reset_later(owned(other));
-    write_a_part(&one);
+    write_a_part(&one, bytes);
     expect_reset(&one);
     must(resets.join().map_err(|_| "it failed"), "the reset");
     Ok(0)
 }
 
-fn write_until_left() -> Answer {
+fn write_until_left(bytes: &[u8]) -> Answer {
     let (one, other) = socket_pair();
     let leaves = leave_later(owned(other));
-    write_a_part(&owned(one));
+    write_a_part(&owned(one), bytes);
     must(leaves.join().map_err(|_| "it failed"), "the end");
     Ok(0)
 }
