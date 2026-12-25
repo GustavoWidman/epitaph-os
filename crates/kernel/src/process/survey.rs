@@ -564,19 +564,30 @@ fn why_not(vma: &Vma) -> Option<&'static str> {
     if matches!(name, VmaName::Vdso | VmaName::Vvar) {
         return None;
     }
-    match backing {
-        Backing::Object { object, .. } if object.memory().is_some() => None,
-        _ if *sharing == Sharing::Shared => Some("is mapped as shared"),
-        Backing::Anonymous => None,
-        Backing::Object { object, .. } if object.kept().is_some() => None,
-        Backing::Object { object, .. } => match (object.file(), object.open_file()) {
-            (Some(_), Some(open)) if open.has_attachments() => {
-                Some("maps a file with a lock, or with somebody to signal")
-            }
-            (Some(file), Some(_)) => {
-                fs::places::in_the_way(file).map(|_| "maps a file that the next kernel cannot find")
-            }
-            _ => Some("maps what is no file"),
-        },
+    let object = match backing {
+        Backing::Object { object, .. } => object,
+        Backing::Anonymous => {
+            return (*sharing == Sharing::Shared).then_some("is mapped as shared")
+        }
+    };
+    if object.memory().is_some() || object.kept().is_some() {
+        return None;
     }
+    let (Some(place), Some(_)) = (object.file(), object.open_file()) else {
+        return Some("maps what is no file");
+    };
+    if matches!(name, VmaName::Segment(_)) {
+        return Some("maps shared memory of shmget");
+    }
+    if let Some(open) = vma.keeps_open() {
+        if files::credentials(open).any(|cred| !goes_on(&cred)) {
+            return Some(
+                "maps a file that was opened by somebody that the next kernel does not know",
+            );
+        }
+        if open.why_not_left().is_some() {
+            return Some("maps a file that the next kernel cannot open");
+        }
+    }
+    fs::places::in_the_way(place).map(|_| "maps a file that the next kernel cannot find")
 }

@@ -1,7 +1,7 @@
 //! The tables of descriptors, the files behind them, and the terminals, pipes
 //! and the like behind those.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 
 use abi::{Errno, OpenFlags};
 use cred::Cred;
@@ -66,6 +66,39 @@ impl Terminals {
     }
 }
 
+/// The open files that programs have mapped. Their memory needs them before
+/// anybody finds the processes that they may signal.
+pub struct Mapped(BTreeMap<u32, Arc<OpenFile>>);
+
+impl Mapped {
+    pub fn of(
+        record: &Record,
+        credentials: &Numbered<Arc<Cred>>,
+        among: &mut places::Arrived,
+    ) -> Made<Self> {
+        let mut all = BTreeMap::new();
+        for mapped in &record.mapped_files {
+            if all.contains_key(&mapped.file) {
+                continue;
+            }
+            let at = record
+                .files
+                .binary_search_by_key(&mapped.file, |file| file.number);
+            let file = &record.files[at.map_err(|_| wrong("a file that is not there"))?];
+            let To::Node(node) = &file.to else {
+                return Err(wrong("a file without a place"));
+            };
+            let opened = at_place(node, flags_of(file), credentials, among)?;
+            all.insert(mapped.file, opened);
+        }
+        Ok(Self(all))
+    }
+
+    pub fn get(&self, number: u32) -> Option<Arc<OpenFile>> {
+        self.0.get(&number).cloned()
+    }
+}
+
 /// What of a record its open files need.
 pub struct Needs<'a> {
     pub record: &'a Record,
@@ -79,6 +112,8 @@ pub struct Needs<'a> {
     pub tables: &'a Numbered<Arc<FdTable>>,
     /// Those of all programs.
     pub namespaces: &'a Arc<Namespaces>,
+    /// Those that are open already.
+    pub mapped: &'a Mapped,
 }
 
 impl Needs<'_> {
@@ -201,16 +236,18 @@ impl Needs<'_> {
         // Without `..`, as whoever adds a field has to see to it here.
         let parts::File {
             number,
-            flags,
+            flags: all_flags,
             notice,
             to,
         } = left;
-        let all_flags = OpenFlags::decode(HOST_PERSONALITY, *flags);
-        // That comes with whom it signals.
-        let flags = all_flags & !OpenFlags::FASYNC;
+        let all_flags = OpenFlags::decode(HOST_PERSONALITY, *all_flags);
+        let flags = flags_of(left);
         let file = match to {
             To::Line(line) => self.on_line(line, flags, among),
-            To::Node(node) => self.at_place(node, flags, among),
+            To::Node(node) => match self.mapped.get(*number) {
+                Some(file) => Ok(file),
+                None => at_place(node, flags, self.credentials, among),
+            },
             To::Written(written) => self.written(*number, written, flags, among),
             To::Pipe(end) => {
                 let pipe = self.behind.pipes.get(end.pipe)?;
@@ -246,29 +283,6 @@ impl Needs<'_> {
         file.map_err(|_| wrong(NOT_OPEN))
     }
 
-    fn at_place(
-        &self,
-        left: &Node,
-        flags: OpenFlags,
-        among: &mut places::Arrived,
-    ) -> Made<Arc<OpenFile>> {
-        let path = among.path(&left.place)?;
-        let ops = match path.file_type() {
-            _ if flags.contains(OpenFlags::O_PATH) => None,
-            FileType::Regular | FileType::Directory => None,
-            FileType::CharDevice => {
-                let ops = dev::opened_before(path.metadata().rdev, flags);
-                Some(ops.ok_or(wrong("no such device"))?)
-            }
-            _ => return Err(wrong(NOT_OPEN)),
-        };
-        let opener = match left.opener {
-            0 => None,
-            number => Some(self.credentials.get(number)?),
-        };
-        opened(OpenFile::go_on(path, ops, flags, opener, left))
-    }
-
     /// The file `number`, which the kernel writes as somebody reads it.
     fn written(
         &self,
@@ -301,6 +315,36 @@ impl Needs<'_> {
             &left.node,
         ))
     }
+}
+
+/// The flags that `left` is opened with. That it signals somebody comes with
+/// whom.
+fn flags_of(left: &parts::File) -> OpenFlags {
+    OpenFlags::decode(HOST_PERSONALITY, left.flags) & !OpenFlags::FASYNC
+}
+
+/// Opens what is at a place.
+fn at_place(
+    left: &Node,
+    flags: OpenFlags,
+    credentials: &Numbered<Arc<Cred>>,
+    among: &mut places::Arrived,
+) -> Made<Arc<OpenFile>> {
+    let path = among.path(&left.place)?;
+    let ops = match path.file_type() {
+        _ if flags.contains(OpenFlags::O_PATH) => None,
+        FileType::Regular | FileType::Directory => None,
+        FileType::CharDevice => {
+            let ops = dev::opened_before(path.metadata().rdev, flags);
+            Some(ops.ok_or(wrong("no such device"))?)
+        }
+        _ => return Err(wrong(NOT_OPEN)),
+    };
+    let opener = match left.opener {
+        0 => None,
+        number => Some(credentials.get(number)?),
+    };
+    opened(OpenFile::go_on(path, ops, flags, opener, left))
 }
 
 fn opened(file: Result<OpenFile, Errno>) -> Made<Arc<OpenFile>> {

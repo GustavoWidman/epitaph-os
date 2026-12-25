@@ -18,7 +18,7 @@ use handover::{
     parts::{self, DiskFilesystem, Machine, Place, Setting, Space},
     sort_by_key, Bytes, Record,
 };
-use vfs::{FdTable, FsContext, MountNs};
+use vfs::{FdTable, FsContext, MountNs, OpenFile};
 
 use self::shared::Shared;
 use super::{
@@ -132,6 +132,7 @@ impl Everybody {
 /// What the threads and processes name, some of it together.
 struct Numbers {
     spaces: Shared<Mm>,
+    files: Shared<OpenFile>,
     credentials: Shared<Cred>,
     handlers: Shared<SignalHandlers>,
     places: Shared<FsContext>,
@@ -151,7 +152,8 @@ impl Numbers {
         let threads = || all.threads.iter().filter_map(|leaving| leaving.task.user());
         let processes = || all.processes.iter();
         let tables = Shared::of(threads().filter_map(Thread::live_files))?;
-        let (files, sockets) = files::of(&tables)?;
+        let spaces = Shared::of(threads().filter_map(Thread::live_mm))?;
+        let (files, sockets) = files::of(&tables, spaces.list())?;
         let credentials = {
             let of_threads = threads().map(Thread::own_cred);
             let of_processes = processes().map(|process| process.cred());
@@ -170,7 +172,8 @@ impl Numbers {
         let (sent, timers) = Sent::with_timers(&all.processes)?;
         record.timers = timers;
         Ok(Self {
-            spaces: Shared::of(threads().filter_map(Thread::live_mm))?,
+            spaces,
+            files,
             credentials,
             handlers: Shared::of(processes().map(|process| process.signal_handlers()))?,
             places: Shared::of(threads().filter_map(Thread::live_fs))?,
@@ -256,30 +259,29 @@ pub fn programs(
     with_files(record, mounts, |places, record| add(all, places, record))
 }
 
+/// The memory of programs, and their open files, which a record has.
+pub type Added = (Vec<Arc<Mm>>, Shared<OpenFile>);
+
 /// Adds `mounts` to `record`, which has the filesystems on disks, then what
 /// `add` finds, then the memory that it returns, and the files of all that.
 pub fn with_files(
     mut record: Box<Record>,
     mounts: &MountNs,
-    add: impl FnOnce(&mut Places<'_>, &mut Record) -> Result<Vec<Arc<Mm>>, Errno>,
+    add: impl FnOnce(&mut Places<'_>, &mut Record) -> Result<Added, Errno>,
 ) -> Result<Holding, Errno> {
     let mut filesystems = Filesystems::of(&record)?;
     let mut know = |filesystem: &_, is_internal| filesystems.know(filesystem, is_internal);
     let mut places = Places::of(mounts, &mut know)?;
-    let spaces = add(&mut places, &mut record)?;
+    let (spaces, files) = add(&mut places, &mut record)?;
     let mut kept = Kept::default();
-    let shown = Shown::by(&spaces, &mut places, &mut record, &mut kept)?;
+    let shown = Shown::by(&spaces, &files, &mut places, &mut record, &mut kept)?;
     let nameless = places.finish(mounts, &mut record)?;
     filesystems.leave(nameless, &mut record, &mut kept)?;
     memory(spaces, shown, record, kept)
 }
 
-/// Adds `all` to `record`, and returns the memory that they have.
-fn add(
-    mut all: Everybody,
-    places: &mut Places<'_>,
-    record: &mut Record,
-) -> Result<Vec<Arc<Mm>>, Errno> {
+/// Adds `all` to `record`, but for the memory that they have.
+fn add(mut all: Everybody, places: &mut Places<'_>, record: &mut Record) -> Result<Added, Errno> {
     sort_by_key(&mut all.threads, Leaving::tid);
     let numbers = Numbers::of(&all, places, record)?;
     for (number, cred) in numbers.credentials.all() {
@@ -323,7 +325,7 @@ fn add(
     drop(processes);
     // What names a process may have given it its serial number just before.
     record.machine.next_serial = NEXT_SERIAL.load(Ordering::Relaxed);
-    Ok(numbers.spaces.into_all())
+    Ok((numbers.spaces.into_all(), numbers.files))
 }
 
 /// What the calling thread goes on with when its call returns 0.
@@ -360,16 +362,18 @@ fn registers_of(task: &Arc<Task>) -> Result<Box<Registers>, Errno> {
 }
 
 /// What address spaces show besides pages of their own.
-struct Shown {
-    objects: user::leave::Objects,
+struct Shown<'a> {
+    objects: user::leave::Objects<'a>,
     /// Where the program of each is.
     programs: Vec<Option<Place>>,
 }
 
-impl Shown {
-    /// Adds what `spaces` show to `record`, and its pages to `kept`.
+impl<'a> Shown<'a> {
+    /// Adds what `spaces` show to `record`, which has their open `files`, and
+    /// its pages to `kept`.
     fn by(
         spaces: &[Arc<Mm>],
+        files: &'a Shared<OpenFile>,
         places: &mut Places<'_>,
         record: &mut Record,
         kept: &mut Kept,
@@ -382,7 +386,7 @@ impl Shown {
                 file.map(|file| places.place(&file)).transpose()?,
             )?;
         }
-        let objects = user::leave::objects(spaces, places, record, kept)?;
+        let objects = user::leave::objects(spaces, files, places, record, kept)?;
         Ok(Self { objects, programs })
     }
 }
@@ -391,7 +395,7 @@ impl Shown {
 /// all pages in `kept`. The number of each is its place, counted from 1.
 fn memory(
     spaces: Vec<Arc<Mm>>,
-    shown: Shown,
+    shown: Shown<'_>,
     mut record: Box<Record>,
     mut kept: Kept,
 ) -> Result<Holding, Errno> {
@@ -407,7 +411,7 @@ fn space(
     mm: &Mm,
     number: u32,
     program: Option<Place>,
-    objects: &user::leave::Objects,
+    objects: &user::leave::Objects<'_>,
     kept: &mut Kept,
 ) -> Result<Space, Errno> {
     // Without `..`, as whoever adds a field has to see to it here.

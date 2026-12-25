@@ -43,7 +43,10 @@ use crate::{
         PhysAddr, VirtAddr, PAGE_SIZE, USER_END,
     },
     namespace::UtsNs,
-    process::{leave as left_by, Mm},
+    process::{
+        leave::{self as left_by, shared::Shared},
+        Mm,
+    },
     vdso,
 };
 
@@ -130,9 +133,16 @@ fn holding() -> Result<Holding, Errno> {
     Holding::new(machine(), Kept::default(), Vec::new())
 }
 
-/// What is left of a program that has just this memory, and files in `vfs`.
+/// What is left of a program that has just this memory, and files in `vfs` that
+/// it does not share.
 fn left(spaces: Vec<Arc<Mm>>, vfs: &Vfs) -> Result<Holding, Errno> {
-    left_by::with_files(machine(), vfs.mounts(), |_, _| Ok(spaces))
+    let files = Shared::of(iter::empty())?;
+    left_by::with_files(machine(), vfs.mounts(), |_, _| Ok((spaces, files)))
+}
+
+/// None of its files is open.
+fn nothing_open(_: u32) -> Result<Arc<OpenFile>, Errno> {
+    Err(Errno::ENOENT)
 }
 
 /// The files of a record as the next kernel has them.
@@ -222,6 +232,10 @@ impl Program {
         let file = file_map::create_in(&vfs, b"file")?;
         let len = (FILE_PAGES * PAGE) as i64;
         file.truncate(len).map_err(|_| "sizing the file failed")?;
+        // One that is open for writing would have to be in the record itself.
+        let path = file.path().ok_or("a file without a place")?.clone();
+        let file = OpenFile::regular(path, OpenFlags::O_RDONLY);
+        let file = file.map_err(|_| "opening the file failed")?;
         let mut space = AddressSpace::new().map_err(|_| "no memory for an address space")?;
         let file = Self::fill(&mut space, file).map_err(|_| "filling the memory failed")?;
         let mm = Mm::new(space, UserNs::INITIAL);
@@ -626,7 +640,8 @@ fn memory_comes_back() -> TestResult {
     let mut next = Next::of(record).map_err(|_| "no files")?;
     let left_over = of_programs(record);
     let mut find = next.find();
-    let objects = arrive::objects(&left_over, &mut find, &mut own).map_err(|_| "no objects")?;
+    let objects = arrive::objects(&left_over, &nothing_open, &mut find, &mut own)
+        .map_err(|_| "no objects")?;
     let space = &record.spaces[0];
     let space = arrive::space(record, space, &objects, &mut find, &mut own);
     let mm = Mm::new(space.map_err(|_| "no address space")?, UserNs::INITIAL);
@@ -717,7 +732,8 @@ fn shared_memory_comes_back() -> TestResult {
     let mut next = Next::of(record).map_err(|_| "no files")?;
     let left_over = of_programs(record);
     let mut find = next.find();
-    let objects = arrive::objects(&left_over, &mut find, &mut own).map_err(|_| "no objects")?;
+    let objects = arrive::objects(&left_over, &nothing_open, &mut find, &mut own)
+        .map_err(|_| "no objects")?;
     let mut made = Vec::new();
     for space in &record.spaces {
         let space = arrive::space(record, space, &objects, &mut find, &mut own);

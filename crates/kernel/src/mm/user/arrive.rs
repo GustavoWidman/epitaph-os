@@ -47,6 +47,9 @@ pub type Own<'a> = &'a mut dyn FnMut(PhysAddr, Kind);
 /// Gives the file at a place, whose use as a program or as memory this is.
 pub type Find<'a> = &'a mut dyn FnMut(&Place) -> Result<Path, Errno>;
 
+/// Gives the open file with a number.
+pub type Opened<'a> = &'a dyn Fn(u32) -> Result<Arc<OpenFile>, Errno>;
+
 /// The vDSO of an earlier kernel, whose programs have it still.
 pub struct KeptPages {
     /// Of the page with its data.
@@ -169,7 +172,13 @@ impl Objects {
     }
 }
 
-pub fn objects(record: &Record, find: Find<'_>, own: Own<'_>) -> Result<Objects, Errno> {
+/// `opened` has the files that mappings [keep open](parts::MappedFile).
+pub fn objects(
+    record: &Record,
+    opened: Opened<'_>,
+    find: Find<'_>,
+    own: Own<'_>,
+) -> Result<Objects, Errno> {
     let mut objects = list_of(record.objects.len())?;
     for object in &record.objects {
         let runs = || record.runs_of(Owner::Object(object.number));
@@ -187,7 +196,15 @@ pub fn objects(record: &Record, find: Find<'_>, own: Own<'_>) -> Result<Objects,
                 let memory = SharedAnonymous::arrived(pages, *writable, frames);
                 One::Memory(Arc::new(memory))
             }
-            Contents::File(place) => One::File(Arc::new(mapped(find(place)?)?)),
+            Contents::File(place) => {
+                let mapped = &record.mapped_files;
+                let through = mapped.binary_search_by_key(&object.number, |own| own.object);
+                let file = match through.map(|at| &mapped[at]) {
+                    Ok(own) => FileObject::go_on(opened(own.file)?, own.takes_stores)?,
+                    Err(_) => private(find(place)?)?,
+                };
+                One::File(Arc::new(file))
+            }
             Contents::Vdso(version) => {
                 let mut all = Vec::new();
                 for some in runs() {
@@ -204,7 +221,7 @@ pub fn objects(record: &Record, find: Find<'_>, own: Own<'_>) -> Result<Objects,
 }
 
 /// The file at `path` as a private mapping has it.
-fn mapped(path: Path) -> Result<FileObject, Errno> {
+fn private(path: Path) -> Result<FileObject, Errno> {
     FileObject::new(OpenFile::regular(path, OpenFlags::O_RDONLY)?, false)
 }
 

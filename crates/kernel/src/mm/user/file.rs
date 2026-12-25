@@ -90,6 +90,18 @@ impl FileObject {
         Ok(())
     }
 
+    /// The pages of `file` as programs mapped them under the last kernel, which
+    /// `takes_stores` of theirs if they share them.
+    pub fn go_on(file: Arc<OpenFile>, takes_stores: bool) -> Result<FileObject, Errno> {
+        let mut object = FileObject::new(file, takes_stores)?;
+        object.writable = takes_stores;
+        if takes_stores {
+            object.inode.map_writable_again()?;
+            object.holds_writes = true;
+        }
+        Ok(object)
+    }
+
     /// Makes this object one that can never write the file.
     pub fn read_only(&mut self) {
         self.writable = false;
