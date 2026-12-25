@@ -72,13 +72,13 @@ pub fn quiet_platform() -> bool {
 
 /// Turns the calling CPU off, which is what the next kernel finds it as.
 pub fn park() -> ! {
-    psci_call(&power::fadt(), PSCI_CPU_OFF, 0, 0, 0);
+    psci_call(power::fadt(), PSCI_CPU_OFF, 0, 0, 0);
     CurrentArch::cpu().halt()
 }
 
 /// Whether the CPU that called [`park`] is off.
 pub fn is_parked(hardware_id: u64) -> bool {
-    psci_call(&power::fadt(), PSCI_AFFINITY_INFO, hardware_id, 0, 0) == AFFINITY_OFF
+    psci_call(power::fadt(), PSCI_AFFINITY_INFO, hardware_id, 0, 0) == AFFINITY_OFF
 }
 
 /// The way into the next kernel.
