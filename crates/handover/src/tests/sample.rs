@@ -1863,6 +1863,7 @@ fn machine_and_program() -> Record {
         tcp_sockets: vec![listener(), new_socket()],
         tcp_connections: Vec::new(),
         tcp_closed: Vec::new(),
+        udp_sockets: Vec::new(),
         epolls: vec![
             Epoll { number: 1, user: 0 },
             Epoll {
@@ -1874,6 +1875,8 @@ fn machine_and_program() -> Record {
         files: files(),
         interests: interests(),
         messages: messages(),
+        datagrams: Vec::new(),
+        sent_datagrams: Vec::new(),
         credentials: vec![Credentials {
             number: 1,
             users: [0, 1, 2, 3],
@@ -1991,9 +1994,10 @@ fn machine_and_program() -> Record {
     }
 }
 
-fn with_connections() -> Record {
+fn with_sockets() -> Record {
     let mut record = machine_and_program();
     super::tcp::add(&mut record);
+    super::udp::add(&mut record);
     record
 }
 
@@ -2008,7 +2012,7 @@ pub fn x86() -> Record {
                 extended: Bytes((0..832 / thread).map(|at| at as u8).collect()),
             })
             .to_vec(),
-        ..with_connections()
+        ..with_sockets()
     }
 }
 
@@ -2026,7 +2030,7 @@ pub fn aarch64() -> Record {
                 fpcr: 0x20,
             })
             .to_vec(),
-        ..with_connections()
+        ..with_sockets()
     }
 }
 

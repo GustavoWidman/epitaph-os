@@ -20,7 +20,10 @@ use crate::{
     epoll::Epoll,
     eventfd::EventFd,
     fs::{self, written},
-    inet::tcp::{self, TcpSocket},
+    inet::{
+        tcp::{self, TcpSocket},
+        udp::UdpSocket,
+    },
     inotify::Inotify,
     kexec::memory::list_of,
     mm::user::{Backing, Sharing, Vma, VmaName},
@@ -446,9 +449,13 @@ fn why_no_file(file: &OpenFile, top: &Path, root: Option<&Path>) -> Option<Strin
         return inotify.why_not_left();
     }
     if is_kept(file) {
-        let socket = file.ops_as::<TcpSocket>();
-        let why = socket.and_then(|socket| socket.why_not_kept());
-        return why.map(|why| format!("leads to a TCP socket that {why}"));
+        let (kind, why) = if let Some(socket) = file.ops_as::<TcpSocket>() {
+            ("TCP", socket.why_not_kept())
+        } else {
+            let socket = file.ops_as::<UdpSocket>()?;
+            ("UDP", socket.why_not_kept())
+        };
+        return why.map(|why| format!("leads to a {kind} socket that {why}"));
     }
     let name = || {
         let name = file.path().map(|path| path.name_from(top));
@@ -492,6 +499,7 @@ fn is_kept(file: &OpenFile) -> bool {
         || file.is_ops::<unix::Socket>()
         || file.is_ops::<SignalFd>()
         || file.is_ops::<TcpSocket>()
+        || file.is_ops::<UdpSocket>()
         || file.is_ops::<Epoll>();
     has_place && file.path().is_none()
 }

@@ -42,6 +42,7 @@ const FILE_OF_ANOTHER: &str = "/tmp/handover-of-another";
 /// `BPF_PROG_TYPE_SOCKET_FILTER`
 const SOCKET_FILTER: u32 = 1;
 const LOCK_EX: u64 = 2;
+const MSG_MORE: u64 = 0x8000;
 const PR_SET_SECCOMP: u64 = 22;
 const SECCOMP_MODE_STRICT: u64 = 1;
 /// What the record has a place for, whatever filesystem that is on. Sockets are
@@ -601,11 +602,30 @@ fn look_at_sockets() {
     );
     look_for(&behind, &[]);
 
-    let inet = OwnedFd::from(UdpSocket::bind("0.0.0.0:0").unwrap());
-    let inode = fs::read_link(format!("/proc/self/fd/{}", inet.as_raw_fd()));
+    // A datagram has to have all its parts.
+    let datagrams = UdpSocket::bind("127.0.0.1:0").unwrap();
+    datagrams.connect(datagrams.local_addr().unwrap()).unwrap();
+    let of_datagrams = format!("descriptor {} ", datagrams.as_raw_fd());
+    look_for(&of_datagrams, &[]);
+    let part = b"part";
+    let args = [
+        datagrams.as_raw_fd() as u64,
+        part.as_ptr() as u64,
+        part.len() as u64,
+        MSG_MORE,
+        0,
+        0,
+    ];
+    must(call(Sys::sendto, args), "send of a part");
+    let line = "leads to a UDP socket that has a datagram that waits for the rest of it";
+    look_for(&of_datagrams, &[&format!("{of_datagrams}{line}")]);
+    drop(datagrams);
+
+    let netlink = netlink::open_of(netlink::NETLINK_ROUTE, 0);
+    let inode = fs::read_link(format!("/proc/self/fd/{}", netlink.as_raw_fd()));
     let inode = inode.unwrap().into_os_string().into_string().unwrap();
-    send_files(&other, b".", &[&inet]);
-    drop(inet);
+    send_files(&other, b".", &[&netlink]);
+    drop(netlink);
     let line = format!("a file on its way through descriptor {number} leads to {inode}");
     look_for(&on_way, &[&line]);
 
@@ -649,13 +669,13 @@ fn wait() {
 
 /// A process gets its lines, and a thread those in which it differs.
 fn look_at_threads() {
-    let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+    let socket = netlink::open_of(netlink::NETLINK_ROUTE, 0);
     // A program with many tests in it knows by its name which one it is.
     let own = std::env::args_os().next().unwrap();
     let mut child = Command::new("/proc/self/exe")
         .arg0(own)
         .arg("wait")
-        .stdin(OwnedFd::from(socket))
+        .stdin(socket)
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();

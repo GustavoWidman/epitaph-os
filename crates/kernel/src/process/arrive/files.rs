@@ -22,7 +22,10 @@ use crate::{
         places,
         written::{self, Arriving},
     },
-    inet::tcp::{record::enter, TcpSocket},
+    inet::{
+        tcp::{self, TcpSocket},
+        udp::{self, UdpSocket},
+    },
     inotify::Inotify,
     kexec::memory::make_room,
     locks,
@@ -241,6 +244,7 @@ impl Needs<'_> {
                 | To::Epoll(_)
                 | To::PidFd(_)
                 | To::TcpSocket(_)
+                | To::UdpSocket(_)
                 | To::Unix(_)
                 | To::Watcher(_) => None,
             })
@@ -277,6 +281,7 @@ impl Needs<'_> {
             To::TimerFd(number) => without_place(self.behind.timerfds.get(*number)?, flags),
             To::Signals(mask) => without_place(SignalFd::new(*mask), flags),
             To::TcpSocket(number) => without_place(self.behind.tcp_sockets.get(*number)?, flags),
+            To::UdpSocket(number) => without_place(self.behind.udp_sockets.get(*number)?, flags),
             To::Epoll(number) => without_place(self.behind.epolls.get(*number)?, flags),
             To::PidFd(serial) => without_place(self.targets.pidfd(*serial)?, flags),
             To::Unix(number) => without_place(self.behind.unix.get(*number)?, flags),
@@ -415,6 +420,7 @@ pub struct Behind {
     eventfds: Numbered<Arc<EventFd>>,
     timerfds: Numbered<Arc<TimerFd>>,
     tcp_sockets: Numbered<Arc<TcpSocket>>,
+    udp_sockets: Numbered<Arc<UdpSocket>>,
     epolls: Numbered<Arc<Epoll>>,
     unix: Numbered<Arc<unix::Socket>>,
 }
@@ -439,7 +445,16 @@ impl Behind {
             |left| TcpSocket::arrived(left, record),
         );
         let tcp_sockets = tcp_sockets.and_then(|made| {
-            enter(record, &made.0)?;
+            tcp::record::enter(record, &made.0)?;
+            Ok(made)
+        });
+        let udp_sockets = Numbered::of(
+            &record.udp_sockets,
+            |left| left.number,
+            |left| UdpSocket::arrived(left, record),
+        );
+        let udp_sockets = udp_sockets.and_then(|made| {
+            udp::record::enter(record, &made.0)?;
             Ok(made)
         });
         let epolls = Numbered::of(
@@ -449,6 +464,7 @@ impl Behind {
         );
         Ok(Self {
             tcp_sockets: tcp_sockets.map_err(of("tcp socket"))?,
+            udp_sockets: udp_sockets.map_err(of("udp socket"))?,
             pipes: pipes.map_err(of("pipe"))?,
             eventfds: eventfds.map_err(of("eventfd"))?,
             timerfds: timerfds.map_err(of("timerfd"))?,
@@ -457,13 +473,21 @@ impl Behind {
         })
     }
 
-    /// What does not run yet: the timers, and all sockets of TCP, also those
-    /// that no file is of.
-    pub fn into_waiting(self) -> (Vec<Arc<TimerFd>>, Numbered<Arc<TcpSocket>>) {
-        let timers = self.timerfds.0.into_iter();
-        let timers = timers.map(|(_, timer)| timer).collect();
-        (timers, self.tcp_sockets)
+    pub fn into_waiting(self) -> Waiting {
+        Waiting {
+            timers: self.timerfds,
+            tcp_sockets: self.tcp_sockets,
+            udp_sockets: self.udp_sockets,
+        }
     }
+}
+
+/// What does not run yet.
+pub struct Waiting {
+    pub timers: Numbered<Arc<TimerFd>>,
+    /// Also those that no file is of.
+    pub tcp_sockets: Numbered<Arc<TcpSocket>>,
+    pub udp_sockets: Numbered<Arc<UdpSocket>>,
 }
 
 /// The UNIX sockets, which lead to each other.

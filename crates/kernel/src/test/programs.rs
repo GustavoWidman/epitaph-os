@@ -1,6 +1,7 @@
 //! What a kernel leaves to the next one of its programs, read again in the
 //! same kernel.
 
+mod datagrams;
 mod files;
 mod network;
 mod opened;

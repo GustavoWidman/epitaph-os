@@ -24,7 +24,10 @@ use crate::{
         places::Places,
         written::{self, OfGroup, Written},
     },
-    inet::tcp::{self, TcpSocket},
+    inet::{
+        tcp::{self, TcpSocket},
+        udp::UdpSocket,
+    },
     inotify::Inotify,
     kexec::{
         memory::{bytes_of, list_of, push},
@@ -59,6 +62,7 @@ pub struct Behind {
     eventfds: Shared<EventFd>,
     timerfds: Shared<TimerFd>,
     tcp_sockets: Shared<TcpSocket>,
+    udp_sockets: Shared<UdpSocket>,
     epolls: Shared<Epoll>,
     unix: Shared<unix::Socket>,
 }
@@ -108,6 +112,7 @@ impl Behind {
             eventfds: Shared::of(all().filter_map(|file| file.ops_as()))?,
             timerfds: Shared::of(all().filter_map(|file| file.ops_as()))?,
             tcp_sockets: sockets(all().filter_map(|file| file.ops_as()))?,
+            udp_sockets: Shared::of(all().filter_map(|file| file.ops_as()))?,
             epolls: Shared::of(all().filter_map(|file| file.ops_as()))?,
             unix,
         })
@@ -151,6 +156,13 @@ impl Behind {
             }
         }
         record.tcp_closed = Net::INITIAL.inet.connections.recorded_closed()?;
+        if self.udp_sockets.len() != 0 {
+            let places = Net::INITIAL.inet.udp.places()?;
+            for (number, socket) in self.udp_sockets.all() {
+                socket.record(number, &places, record)?;
+                reschedule_if_needed();
+            }
+        }
         for (number, epoll) in self.epolls.all() {
             push(&mut record.epolls, epoll.recorded(number))?;
             add_interests(number, epoll, files, processes, &mut record.interests)?;
@@ -299,6 +311,8 @@ impl Numbers<'_> {
             To::Signals(signals.mask())
         } else if let Some(socket) = file.ops_as::<TcpSocket>() {
             To::TcpSocket(self.behind.tcp_sockets.number_of(&socket)?)
+        } else if let Some(socket) = file.ops_as::<UdpSocket>() {
+            To::UdpSocket(self.behind.udp_sockets.number_of(&socket)?)
         } else if let Some(epoll) = file.ops_as::<Epoll>() {
             To::Epoll(self.behind.epolls.number_of(&epoll)?)
         } else if let Some(pidfd) = file.ops_as::<PidFd>() {

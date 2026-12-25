@@ -2,6 +2,8 @@
 //! routers and hosts said of the datagrams that a socket sent, which of them
 //! were too long to leave, and when the others left.
 
+mod record;
+
 use alloc::{collections::VecDeque, vec, vec::Vec};
 use core::net::{IpAddr, SocketAddr};
 

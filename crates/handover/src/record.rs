@@ -4,15 +4,15 @@ use alloc::vec::Vec;
 
 use crate::{
     parts::{
-        Aarch64Registers, Autofs, AutofsFiles, Clock, Credentials, Descriptors, DiskFilesystem,
-        Epoll, EventFd, File, Gone, Group, GroupFile, GroupOpening, Groups, Handlers, Heard,
-        Interests, Interface, InterfaceAddress, Interfaces, KernelFilesystem, Lease, Locks, Log,
-        LogReader, Machine, MappedFile, MemoryAttributes, MemoryFilesystem, MemoryInodes,
-        MemoryNames, Messages, Mount, MountedFilesystem, NamedFile, Neighbor, Network, NextNumbers,
-        Nexthop, Object, Owner, Payers, Pipe, Places, Process, ProcessTimer, Route, RouteRule,
-        Routing, Run, Runs, Setting, Space, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread,
-        TimedRoute, TimerFd, UnixSocket, Unread, VariableFile, Waiting, Watches, X86Registers,
-        READS,
+        Aarch64Registers, Autofs, AutofsFiles, Clock, Credentials, Datagrams, Descriptors,
+        DiskFilesystem, Epoll, EventFd, File, Gone, Group, GroupFile, GroupOpening, Groups,
+        Handlers, Heard, Interests, Interface, InterfaceAddress, Interfaces, KernelFilesystem,
+        Lease, Locks, Log, LogReader, Machine, MappedFile, MemoryAttributes, MemoryFilesystem,
+        MemoryInodes, MemoryNames, Messages, Mount, MountedFilesystem, NamedFile, Neighbor,
+        Network, NextNumbers, Nexthop, Object, Owner, Payers, Pipe, Places, Process, ProcessTimer,
+        Route, RouteRule, Routing, Run, Runs, SentDatagram, Setting, Space, TcpClosed,
+        TcpConnection, TcpSocket, Terminal, Thread, TimedRoute, TimerFd, UdpSocket, UnixSocket,
+        Unread, VariableFile, Waiting, Watches, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -56,12 +56,16 @@ pub struct Record {
     /// One for each socket that has or had one.
     pub tcp_connections: Vec<TcpConnection>,
     pub tcp_closed: Vec<TcpClosed>,
+    pub udp_sockets: Vec<UdpSocket>,
     pub epolls: Vec<Epoll>,
     pub unix_sockets: Vec<UnixSocket>,
     pub files: Vec<File>,
     pub interests: Vec<Interests>,
     /// By their sockets, and then in order.
     pub messages: Vec<Messages>,
+    /// The same.
+    pub datagrams: Vec<Datagrams>,
+    pub sent_datagrams: Vec<SentDatagram>,
     pub credentials: Vec<Credentials>,
     pub handlers: Vec<Handlers>,
     pub places: Vec<Places>,
@@ -151,11 +155,14 @@ impl Record {
             tcp_sockets: Vec::new(),
             tcp_connections: Vec::new(),
             tcp_closed: Vec::new(),
+            udp_sockets: Vec::new(),
             epolls: Vec::new(),
             unix_sockets: Vec::new(),
             files: Vec::new(),
             interests: Vec::new(),
             messages: Vec::new(),
+            datagrams: Vec::new(),
+            sent_datagrams: Vec::new(),
             credentials: Vec::new(),
             handlers: Vec::new(),
             places: Vec::new(),
@@ -244,6 +251,7 @@ impl Record {
         all(taker, &self.tcp_sockets)?;
         all(taker, &self.tcp_connections)?;
         all(taker, &self.tcp_closed)?;
+        all(taker, &self.udp_sockets)?;
         all(taker, &self.epolls)?;
         all(taker, &self.unix_sockets)?;
         all(taker, &self.credentials)?;
@@ -268,6 +276,8 @@ impl Record {
         all(taker, &self.gone)?;
         all(taker, &self.interests)?;
         all(taker, &self.messages)?;
+        all(taker, &self.datagrams)?;
+        all(taker, &self.sent_datagrams)?;
         all(taker, &self.x86_registers)?;
         all(taker, &self.aarch64_registers)?;
         all(taker, &self.memory_inodes)?;
@@ -419,11 +429,14 @@ pub(crate) struct Parts {
     tcp_sockets: Vec<TcpSocket>,
     tcp_connections: Vec<TcpConnection>,
     tcp_closed: Vec<TcpClosed>,
+    udp_sockets: Vec<UdpSocket>,
     epolls: Vec<Epoll>,
     unix_sockets: Vec<UnixSocket>,
     files: Vec<File>,
     interests: Vec<Interests>,
     messages: Vec<Messages>,
+    datagrams: Vec<Datagrams>,
+    sent_datagrams: Vec<SentDatagram>,
     credentials: Vec<Credentials>,
     handlers: Vec<Handlers>,
     places: Vec<Places>,
@@ -489,11 +502,14 @@ impl Parts {
             TcpSocket::KIND => push(&mut self.tcp_sockets, found),
             TcpConnection::KIND => push(&mut self.tcp_connections, found),
             TcpClosed::KIND => push(&mut self.tcp_closed, found),
+            UdpSocket::KIND => push(&mut self.udp_sockets, found),
             Epoll::KIND => push(&mut self.epolls, found),
             UnixSocket::KIND => push(&mut self.unix_sockets, found),
             File::KIND => push(&mut self.files, found),
             Interests::KIND => push(&mut self.interests, found),
             Messages::KIND => push(&mut self.messages, found),
+            Datagrams::KIND => push(&mut self.datagrams, found),
+            SentDatagram::KIND => push(&mut self.sent_datagrams, found),
             Credentials::KIND => push(&mut self.credentials, found),
             Handlers::KIND => push(&mut self.handlers, found),
             Places::KIND => push(&mut self.places, found),
@@ -574,11 +590,14 @@ impl Parts {
             tcp_sockets: self.tcp_sockets,
             tcp_connections: self.tcp_connections,
             tcp_closed: self.tcp_closed,
+            udp_sockets: self.udp_sockets,
             epolls: self.epolls,
             unix_sockets: self.unix_sockets,
             files: self.files,
             interests: self.interests,
             messages: self.messages,
+            datagrams: self.datagrams,
+            sent_datagrams: self.sent_datagrams,
             credentials: self.credentials,
             handlers: self.handlers,
             places: self.places,

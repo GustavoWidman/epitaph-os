@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 
 use crate::{
     order::sort_by_key,
-    parts::{Holder, Pipe, TcpConnection, UnixSocket, Waiting},
+    parts::{Datagrams, Holder, Pipe, SentDatagram, TcpConnection, UdpSocket, UnixSocket, Waiting},
     section::Section,
     Bytes, Error, Record, Why,
 };
@@ -128,6 +128,13 @@ impl Holder {
         }
     }
 
+    pub fn udp(number: u32) -> Self {
+        Self {
+            kind: UdpSocket::KIND,
+            number,
+        }
+    }
+
     pub fn unix(number: u32) -> Self {
         Self {
             kind: UnixSocket::KIND,
@@ -135,22 +142,37 @@ impl Holder {
         }
     }
 
-    fn key(&self) -> (u32, u32) {
+    pub(crate) fn key(&self) -> (u32, u32) {
         (self.kind, self.number)
     }
+}
+
+/// Those of `all`, which is in the order of their keys, that have this `key`.
+fn run_of<T, K: Ord>(all: &[T], key_of: impl Fn(&T) -> K, key: K) -> &[T] {
+    let first = all.partition_point(|one| key_of(one) < key);
+    let count = all[first..].partition_point(|one| key_of(one) == key);
+    &all[first..first + count]
 }
 
 impl Record {
     /// The bytes of `holder`, none if it has no part. The parts have to be in
     /// order, as [`Record::check`] sees to.
     pub fn waiting_in(&self, holder: &Holder) -> Reader<'_> {
-        let key = holder.key();
-        let first = (self.waiting).partition_point(|part| part.holder.key() < key);
-        let count = self.waiting[first..].partition_point(|part| part.holder.key() == key);
         Reader {
-            parts: &self.waiting[first..first + count],
+            parts: run_of(&self.waiting, |part| part.holder.key(), holder.key()),
             taken: 0,
         }
+    }
+
+    /// The datagrams that wait in the socket `holder`, in sections of which there
+    /// may be none.
+    pub fn datagrams_in(&self, holder: &Holder) -> &[Datagrams] {
+        run_of(&self.datagrams, |some| some.socket.key(), holder.key())
+    }
+
+    /// What the socket `holder` is told of the datagrams that it sent.
+    pub fn sent_by(&self, holder: &Holder) -> &[SentDatagram] {
+        run_of(&self.sent_datagrams, |sent| sent.socket.key(), holder.key())
     }
 
     /// Puts the parts in the order of their holders, in which everybody looks
@@ -163,6 +185,7 @@ impl Record {
     fn holders(&self) -> impl Iterator<Item = (Holder, u64)> + '_ {
         let of_pipe = |pipe: &Pipe| (Holder::pipe(pipe.number), pipe.waiting);
         let of_socket = |socket: &UnixSocket| (Holder::unix(socket.number), socket.waiting);
+        let of_datagrams = |socket: &UdpSocket| (Holder::udp(socket.number), socket.waiting);
         let of_connection = |connection: &TcpConnection| {
             let bytes = connection.queues().map(u64::from).sum();
             (Holder::connection(connection.socket), bytes)
@@ -170,7 +193,8 @@ impl Record {
         let pipes = self.pipes.iter().map(of_pipe);
         let sockets = self.unix_sockets.iter().map(of_socket);
         let connections = self.tcp_connections.iter().map(of_connection);
-        pipes.chain(sockets).chain(connections)
+        let datagrams = self.udp_sockets.iter().map(of_datagrams);
+        pipes.chain(sockets).chain(connections).chain(datagrams)
     }
 
     /// Each holder has the bytes that it says, in parts of which none is missing

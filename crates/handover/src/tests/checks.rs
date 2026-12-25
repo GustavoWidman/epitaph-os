@@ -201,7 +201,7 @@ fn files_go_on_without_a_program() {
     };
     assert_eq!(without(|_| {}), Ok(()));
     let wrong = |change| without(change).unwrap_err();
-    let of_a_program: [fn(&mut Record); 23] = [
+    let of_a_program: [fn(&mut Record); 26] = [
         |record| record.spaces = sample::x86().spaces,
         |record| record.pipes = sample::x86().pipes,
         |record| record.eventfds = sample::x86().eventfds,
@@ -225,6 +225,9 @@ fn files_go_on_without_a_program() {
         |record| record.group_files = sample::x86().group_files,
         |record| record.payers = sample::x86().payers,
         |record| record.group_openings = sample::x86().group_openings,
+        |record| record.udp_sockets = sample::x86().udp_sockets,
+        |record| record.datagrams = sample::x86().datagrams,
+        |record| record.sent_datagrams = sample::x86().sent_datagrams,
     ];
     for change in of_a_program {
         assert_eq!(wrong(change), "record: something of a program");
@@ -615,15 +618,17 @@ fn epolls_may_be_in_one_another_so_deep() {
             };
             record.files = numbers.clone().map(file).collect();
             record.tcp_sockets.clear();
+            record.udp_sockets.clear();
+            record.datagrams.clear();
+            record.sent_datagrams.clear();
             without_sockets(record);
             record.locks.clear();
             record.leases.clear();
             record.watches.clear();
             record.heard.clear();
             record.tcp_connections.clear();
-            record
-                .waiting
-                .retain(|at| at.holder != Holder::connection(3));
+            let of_pipes = Holder::pipe(0).kind;
+            record.waiting.retain(|at| at.holder.kind == of_pipes);
             record.unread.clear();
             record.autofs[0].daemon = None;
             record.autofs[0].requests.clear();
@@ -1778,7 +1783,7 @@ fn control_groups_make_a_tree() {
 
 #[test]
 fn who_is_in_a_control_group_names_one() {
-    let cases: [(&str, Damage); 18] = [
+    let cases: [(&str, Damage); 19] = [
         ("process: no such control group", |record| {
             record.processes[0].control_group = 8
         }),
@@ -1791,6 +1796,9 @@ fn who_is_in_a_control_group_names_one() {
         ),
         ("tcp socket: no such control group", |record| {
             record.tcp_sockets[0].control_group = 8
+        }),
+        ("udp socket: no such control group", |record| {
+            record.udp_sockets[0].control_group = 8
         }),
         ("file of a control group: no such control group", |record| {
             record.group_files[0].group = 8
@@ -1862,6 +1870,9 @@ fn who_is_in_a_control_group_names_one() {
             process.control_group = Group::ROOT;
         }
         for socket in &mut record.tcp_sockets {
+            socket.control_group = Group::ROOT;
+        }
+        for socket in &mut record.udp_sockets {
             socket.control_group = Group::ROOT;
         }
     });

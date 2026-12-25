@@ -16,9 +16,10 @@ use net::{
 
 use super::{
     super::{ports::Held, Path},
-    Message, Owner, UdpSocket,
+    protocol_name, Message, Owner, UdpSocket,
 };
 use crate::{
+    fs::nameless::socket_inode,
     inet::{path, Common, Family, Queue, Sender},
     namespace::Net,
 };
@@ -111,6 +112,7 @@ impl Socket {
                 Owner::default(),
                 (net.clone(), None),
                 Arc::default(),
+                socket_inode(protocol_name(family)),
             )
         });
         let own = bound.local.ip();

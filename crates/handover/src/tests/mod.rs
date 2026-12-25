@@ -7,6 +7,7 @@ mod order;
 mod pages;
 pub mod sample;
 mod tcp;
+mod udp;
 mod waiting;
 
 use alloc::vec::Vec;
