@@ -24,6 +24,7 @@ pub mod ops;
 pub mod options;
 pub mod record;
 pub mod rpc;
+pub mod slots;
 pub mod status;
 pub mod xdr;
 
@@ -44,4 +45,14 @@ impl From<TryReserveError> for Error {
     fn from(_: TryReserveError) -> Error {
         Error::NoMemory
     }
+}
+
+/// How long the client waits before it asks again after the server said "not
+/// now", in nanoseconds. It doubles from the first to the last.
+const FIRST_PAUSE: u64 = 100_000_000;
+const LAST_PAUSE: u64 = 4_000_000_000;
+
+/// The pause after one of `last`, which is 0 for none.
+fn next_pause(last: u64) -> u64 {
+    (last * 2).clamp(FIRST_PAUSE, LAST_PAUSE)
 }

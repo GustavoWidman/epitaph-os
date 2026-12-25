@@ -72,6 +72,20 @@ operations! {
 }
 
 impl Operation {
+    /// Whether it makes, changes or ends something that the server keeps for
+    /// the client.
+    fn changes_state(self) -> bool {
+        matches!(
+            self,
+            Operation::CLOSE
+                | Operation::DELEGRETURN
+                | Operation::LOCK
+                | Operation::LOCKU
+                | Operation::OPEN
+                | Operation::OPEN_DOWNGRADE
+        )
+    }
+
     /// Whether carrying it out twice is not the same as once. The server has to
     /// keep the reply to such a one for a client that lost it.
     fn is_once(self) -> bool {
@@ -277,6 +291,7 @@ pub struct Compound {
     operations: u32,
     turn: Option<usize>,
     is_once: bool,
+    changes_state: bool,
 }
 
 /// A request that lacks only its number and its place in a session.
@@ -286,6 +301,7 @@ pub struct Request {
     /// Where the arguments of SEQUENCE are.
     turn: Option<usize>,
     is_once: bool,
+    changes_state: bool,
 }
 
 impl Request {
@@ -317,6 +333,12 @@ impl Request {
     /// Whether carrying it out twice is not the same as once.
     pub fn is_once(&self) -> bool {
         self.is_once
+    }
+
+    /// Whether it makes, changes or ends something that the server keeps for
+    /// the client. Such a request has to come to its end without its caller.
+    pub fn changes_state(&self) -> bool {
+        self.changes_state
     }
 }
 
@@ -359,6 +381,7 @@ impl Compound {
             operations: 0,
             turn: None,
             is_once: false,
+            changes_state: false,
         }
     }
 
@@ -373,12 +396,14 @@ impl Compound {
             message,
             turn: self.turn,
             is_once: self.is_once,
+            changes_state: self.changes_state,
         })
     }
 
     fn operation(&mut self, operation: Operation) -> &mut Writer {
         self.operations += 1;
         self.is_once |= operation.is_once();
+        self.changes_state |= operation.changes_state();
         self.writer.u32(operation.0);
         &mut self.writer
     }
