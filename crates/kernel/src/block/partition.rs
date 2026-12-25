@@ -7,7 +7,11 @@ use core::{fmt::Write, sync::atomic::AtomicBool};
 use abi::Errno;
 use vfs::WriteErrors;
 
-use super::{file, publish, withdraw, BlockDevice, Cache, Numbers, SECTOR_SIZE};
+use super::{
+    file,
+    names::{Number, Numbers},
+    publish, withdraw, BlockDevice, Cache, SECTOR_SIZE,
+};
 use crate::{
     device::{self, What},
     kprintln, log,
@@ -139,21 +143,24 @@ impl BlockDevice {
             .find(
                 |entry| matches!(&entry.what, What::Block(block) if core::ptr::eq(self, &**block)),
             )
-            .ok_or(Errno::ENODEV)?;
+            .ok_or(Errno::ENODEV)?
+            .clone();
         for entry in entries.iter() {
             if entry
                 .parent
                 .as_ref()
-                .is_some_and(|parent| Arc::ptr_eq(parent, on))
+                .is_some_and(|parent| Arc::ptr_eq(parent, &on))
             {
                 withdraw(entry);
             }
         }
+        // They give their numbers back.
+        drop(entries);
         self.cache.drop_unused();
         let numbers = Numbers::starting_at(self.dev);
         if self.bytes() != 0 {
             for partition in partitions(self, &numbers) {
-                publish(Some(on), partition);
+                publish(Some(&on), partition);
             }
         }
         Ok(())
@@ -182,10 +189,12 @@ fn partition(
     let sectors = count * per_sector;
     let name = partition_name(&whole.name, entry.number);
     kprintln!("Epitaph partition {name} start={start} sectors={sectors}");
+    let Number { dev, minor } = numbers.of(entry.number);
     Arc::new(BlockDevice {
         disk: whole.disk.clone(),
         name,
-        dev: numbers.of(entry.number),
+        dev,
+        minor,
         start,
         sectors,
         partition: Some(entry),

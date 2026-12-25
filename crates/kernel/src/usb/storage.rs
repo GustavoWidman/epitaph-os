@@ -437,6 +437,7 @@ impl Transport {
             driver: block::Backend::Hardware(Arc::new(unit)),
             stats: Default::default(),
             sequence: 0,
+            index: None,
             users: Default::default(),
             ahead: Default::default(),
             wwid: None,

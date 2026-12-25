@@ -415,6 +415,7 @@ impl Mapped {
             features: Features::default(),
             stats: Default::default(),
             sequence: 0,
+            index: None,
             users: Default::default(),
             ahead: Default::default(),
             wwid: None,

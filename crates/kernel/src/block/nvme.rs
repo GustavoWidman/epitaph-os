@@ -319,6 +319,7 @@ fn add_namespace(
         })),
         stats: Default::default(),
         sequence: 0,
+        index: None,
         users: Default::default(),
         ahead: Default::default(),
         wwid: Some(name.wwid),
