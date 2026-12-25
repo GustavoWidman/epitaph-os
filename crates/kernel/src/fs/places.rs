@@ -27,7 +27,7 @@ use super::{
     fuse, memory,
     pseudo::{self, Huge},
     resume::Resumed,
-    vfs, DEVFS, MEMFD, NEXT_MINOR,
+    vfat, vfs, DEVFS, MEMFD, NEXT_MINOR,
 };
 use crate::{
     cgroup,
@@ -68,7 +68,7 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
     if let Some(huge) = any.downcast_ref::<Huge>() {
         return Ok(Way::Memory(huge.tree().clone()));
     }
-    if any.is::<Ext4Fs>() {
+    if any.is::<Ext4Fs>() || filesystem.name() == vfat::NAME {
         return Ok(Way::Disk);
     }
     let why_not = if let Some(proc) = any.downcast_ref::<ProcFs>() {

@@ -9,7 +9,7 @@ use alloc::{format, string::String, sync::Arc, vec::Vec};
 use handover::{parts::DiskFilesystem, Record};
 use vfs::{FileSystem, Inode};
 
-use super::ext4;
+use super::{ext4, vfat};
 use crate::{
     block::{self, known, BlockDevice},
     fail,
@@ -23,14 +23,21 @@ use crate::{
 #[derive(Clone, Copy)]
 pub enum Mark {
     Ext4(::ext4::Rest),
+    Fat(::fat::Rest),
 }
 
 impl Mark {
     pub fn of(part: &DiskFilesystem) -> Self {
-        Self::Ext4(::ext4::Rest {
-            superblock: part.superblock,
-            sequence: part.sequence,
-        })
+        match part.fat {
+            None => Self::Ext4(::ext4::Rest {
+                superblock: part.superblock,
+                sequence: part.sequence,
+            }),
+            Some(_) => Self::Fat(::fat::Rest {
+                boot: part.superblock,
+                table: part.sequence,
+            }),
+        }
     }
 
     /// Fails, with the reason, unless `device` has the filesystem of `len`
@@ -39,6 +46,7 @@ impl Mark {
         has_room(device, len)?;
         match self {
             Self::Ext4(rest) => ext4::resume::is_left_on(device, rest),
+            Self::Fat(rest) => vfat::resume::is_left_on(device, rest),
         }
     }
 }
@@ -47,17 +55,22 @@ impl Mark {
 /// there.
 pub enum Resumed {
     Ext4(ext4::resume::Resumed),
+    Fat(vfat::resume::Resumed),
 }
 
 impl Resumed {
     fn new(device: Arc<BlockDevice>, part: &DiskFilesystem) -> Result<Self, String> {
-        ext4::resume::one(device, part).map(Self::Ext4)
+        match part.fat {
+            None => ext4::resume::one(device, part).map(Self::Ext4),
+            Some(_) => vfat::resume::one(device, part).map(Self::Fat),
+        }
     }
 
     /// Another mount of it.
     pub fn mount(&self) -> Option<Arc<dyn FileSystem>> {
         match self {
             Self::Ext4(own) => own.mount(),
+            Self::Fat(own) => own.mount(),
         }
     }
 
@@ -65,6 +78,7 @@ impl Resumed {
     pub fn inode(&self, number: u64) -> Option<Arc<dyn Inode>> {
         match self {
             Self::Ext4(own) => own.inode(number),
+            Self::Fat(own) => own.inode(number),
         }
     }
 }
@@ -108,7 +122,18 @@ fn name_of(part: &DiskFilesystem) -> String {
     }
 }
 
-pub(super) fn has_room(device: &BlockDevice, len: u64) -> Result<(), String> {
+/// Fails, with the reason, if `device` cannot be the disk of `part`, whatever is
+/// on it.
+pub(super) fn may_go_on(device: &BlockDevice, part: &DiskFilesystem) -> Result<(), String> {
+    has_room(device, part.len)?;
+    // `BLKROSET` does not stop a filesystem that is mounted.
+    match device.takes_writes() || part.is_read_only {
+        true => Ok(()),
+        false => Err("the disk cannot be written".into()),
+    }
+}
+
+fn has_room(device: &BlockDevice, len: u64) -> Result<(), String> {
     match device.bytes() {
         bytes if bytes < len => Err(format!("the disk has {bytes} bytes, not {len}")),
         _ => Ok(()),

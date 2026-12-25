@@ -117,20 +117,28 @@ pub fn pages_to_make(record: &Record) -> u64 {
 }
 
 /// What a mounted ext4 filesystem takes at most, in bytes: 128 KiB of it are
-/// the checks that passed, and the rest its flusher and what it reads first.
+/// the checks that passed, and the rest its flusher and what it reads first. A
+/// FAT volume takes less beside its table.
 const FILESYSTEM: u64 = 512 << 10;
 /// The same for each MiB of its disk. A group takes 20 bytes, and is as small
 /// as 8 MiB.
 const FOR_MIB: u64 = 4;
 /// A file without a name.
 const UNNAMED_FILE: u64 = 2048;
+/// The number of a file on a FAT volume, whose node of the tree may be half
+/// empty.
+const NUMBERED_FILE: u64 = 64;
 
 /// How many pages a kernel takes to go on with the filesystems in `record`,
 /// which has been read.
 pub fn pages_to_mount(record: &Record) -> u64 {
     let bytes = record.disk_filesystems.iter().map(|part| {
         let of_disk = part.len.div_ceil(1 << 20) * FOR_MIB;
-        FILESYSTEM + of_disk + part.unnamed.len() as u64 * UNNAMED_FILE
+        // The table is one block, which may be twice as long.
+        let of_volume = part.fat.as_ref().map_or(0, |fat| {
+            2 * u64::from(fat.table) + fat.files.len() as u64 * NUMBERED_FILE
+        });
+        FILESYSTEM + of_disk + of_volume + part.unnamed.len() as u64 * UNNAMED_FILE
     });
     (bytes.sum::<u64>() + record.bytes_for_files(&COSTS)).div_ceil(PAGE)
 }
