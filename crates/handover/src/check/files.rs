@@ -1,12 +1,12 @@
 //! Whether what is about open files names what is there, and whether the locks
-//! on a file are in order.
+//! on a file and the watches of an instance are in order.
 
 use super::{
-    each, exists, find, Checked, NO_CREDENTIALS, NO_EPOLL, NO_FILE, NO_PROCESS, NO_TERMINAL,
-    NO_THREAD, SIGNALS,
+    each, exists, find, mounts::is_disk_or_memory, Checked, NO_CREDENTIALS, NO_EPOLL, NO_FILE,
+    NO_PROCESS, NO_TERMINAL, NO_THREAD, SIGNALS,
 };
 use crate::{
-    parts::{File, Hearer, Lease, Lock, Locks, Notice, To},
+    parts::{Event, File, Heard, Hearer, Lease, Lock, Locks, Notice, To, Watch, Watcher, Watches},
     section::Section,
     Error, Record, Why,
 };
@@ -15,6 +15,14 @@ use crate::{
 const LAST_BYTE: u64 = i64::MAX as u64;
 /// The highest number of an error.
 const ERRORS: u32 = 4095;
+/// All `IN_*` of an event that a watch may ask for.
+const EVENTS: u32 = 0xfff;
+/// `IN_EXCL_UNLINK` and `IN_ONESHOT`, which a watch keeps besides.
+const WAYS: u32 = 1 << 26 | 1 << 31;
+/// `IN_UNMOUNT`, `IN_Q_OVERFLOW`, `IN_IGNORED` and `IN_ISDIR`, which an event
+/// may be or have besides.
+const TOLD: u32 = 1 << 13 | OVERFLOW | 1 << 15 | 1 << 30;
+const OVERFLOW: u32 = 1 << 14;
 /// The process of a lock that a file has itself.
 const NOBODY: i32 = -1;
 
@@ -31,9 +39,22 @@ pub fn check(record: &Record) -> Result<(), Error> {
         return Err(Why::Value("locks out of order").of(Locks::NAME));
     }
     each(&record.leases, |lease| is_node(record, lease.file))?;
-    match record.leases.is_sorted_by(|one, next| one.file < next.file) {
+    if !record.leases.is_sorted_by(|one, next| one.file < next.file) {
+        return Err(Why::Value("leases out of order").of(Lease::NAME));
+    }
+    each(&record.watches, |own| check_watches(record, own))?;
+    let last_of = |own: &Watches| own.watches.last().map(|watch| watch.descriptor);
+    let first_of = |own: &Watches| own.watches.first().map(|watch| watch.descriptor);
+    let in_order = record.watches.is_sorted_by(|one, next| {
+        one.file < next.file || one.file == next.file && last_of(one) < first_of(next)
+    });
+    if !in_order {
+        return Err(Why::Value("watches out of order").of(Watches::NAME));
+    }
+    each(&record.heard, |own| check_events(record, own))?;
+    match record.heard.is_sorted_by_key(|own| own.file) {
         true => Ok(()),
-        false => Err(Why::Value("leases out of order").of(Lease::NAME)),
+        false => Err(Why::Value("events out of order").of(Heard::NAME)),
     }
 }
 
@@ -70,6 +91,10 @@ fn check_file(record: &Record, file: &File) -> Checked {
                 false => Ok(()),
             }
         }
+        To::Watcher(watcher) => match watcher.last < 0 {
+            true => Err("a descriptor below 0"),
+            false => Ok(()),
+        },
     }
 }
 
@@ -116,8 +141,72 @@ fn is_node(record: &Record, number: u32) -> Checked {
         | To::Epoll(_)
         | To::PidFd(_)
         | To::TcpSocket(_)
-        | To::Unix(_) => Err("a file without a place"),
+        | To::Unix(_)
+        | To::Watcher(_) => Err("a file without a place"),
     }
+}
+
+fn watcher(record: &Record, number: u32) -> Result<&Watcher, &'static str> {
+    let file = find(&record.files, |at| at.number, number).ok_or(NO_FILE)?;
+    match &file.to {
+        To::Watcher(watcher) => Ok(watcher),
+        To::Line(_)
+        | To::Pipe(_)
+        | To::EventFd(_)
+        | To::TimerFd(_)
+        | To::Signals(_)
+        | To::Epoll(_)
+        | To::PidFd(_)
+        | To::TcpSocket(_)
+        | To::Unix(_)
+        | To::Node(_) => Err("a file that watches nothing"),
+    }
+}
+
+fn check_watches(record: &Record, own: &Watches) -> Checked {
+    let last = watcher(record, own.file)?.last;
+    let is_there = |watch: &Watch| 0 < watch.descriptor && watch.descriptor <= last;
+    let rise = |one: &Watch, next: &Watch| one.descriptor < next.descriptor;
+    let watches = &own.watches[..];
+    if watches.is_empty() || !watches.iter().all(is_there) || !watches.is_sorted_by(rise) {
+        return Err("descriptors out of order");
+    }
+    watches.iter().try_for_each(|watch| {
+        if watch.mask & !(EVENTS | WAYS) != 0 {
+            return Err("no such events");
+        }
+        if !is_disk_or_memory(record, watch.filesystem) {
+            return Err("no such filesystem");
+        }
+        let mut mounted = record.mounted_filesystems.iter();
+        match mounted.any(|own| own.filesystem == watch.filesystem) {
+            true => Ok(()),
+            false => Err("a filesystem that is mounted nowhere"),
+        }
+    })
+}
+
+fn check_events(record: &Record, own: &Heard) -> Checked {
+    let last = watcher(record, own.file)?.last;
+    if own.events.is_empty() {
+        return Err("no events");
+    }
+    own.events.iter().try_for_each(|event| {
+        let says_that_some_are_lost = event.mask == OVERFLOW;
+        let is_of_none = event.watch == -1;
+        let is_there = is_of_none || 0 < event.watch && event.watch <= last;
+        if !is_there || is_of_none != says_that_some_are_lost {
+            return Err("an event of no watch");
+        }
+        if event.mask & !(EVENTS | TOLD) != 0 {
+            return Err("no such event");
+        }
+        let name = &event.name.0;
+        match name.len() <= Event::NAME && !name.contains(&0) {
+            true => Ok(()),
+            false => Err("no such name"),
+        }
+    })
 }
 
 fn check_locks(record: &Record, locks: &Locks) -> Checked {

@@ -1,5 +1,5 @@
-//! Open files with a place in a filesystem, whom any open file signals, and
-//! the locks that programs have on files.
+//! Open files with a place in a filesystem, whom any open file signals, the
+//! locks that programs have on files, and what `inotify` watches.
 
 use alloc::vec::Vec;
 
@@ -82,6 +82,53 @@ fields! {
         pub shared_at: Option<u64>,
         pub over_at: Option<u64>,
     }
+
+    /// An instance of `inotify`.
+    pub struct Watcher {
+        /// The user whose limits count it.
+        pub user: u32,
+        /// How many events it holds for its reader before it drops more.
+        pub limit: u32,
+        /// The last descriptor that a watch got. None is given out twice.
+        pub last: i32,
+    }
+
+    /// What an instance watches. There may be several for one, one after the
+    /// other, as each has [so many](Watches::MOST) at the most.
+    pub struct Watches {
+        pub file: u32,
+        /// In the order of their descriptors.
+        pub watches: Vec<Watch>,
+    }
+
+    pub struct Watch {
+        pub descriptor: i32,
+        /// `IN_*`: the events, and `IN_EXCL_UNLINK` and `IN_ONESHOT`.
+        pub mask: u32,
+        /// One on a disk or in memory.
+        pub filesystem: u32,
+        pub inode: u64,
+    }
+
+    /// What an instance heard and nobody read, the oldest first. There may be
+    /// several for one, one after the other, as each has
+    /// [so many](Heard::MOST) at the most.
+    pub struct Heard {
+        pub file: u32,
+        pub events: Vec<Event>,
+    }
+
+    pub struct Event {
+        /// The descriptor of the watch, which may be over, or -1 for the event
+        /// that says that others were dropped.
+        pub watch: i32,
+        /// `IN_*`.
+        pub mask: u32,
+        /// What the two halves of a rename have in common, or 0.
+        pub cookie: u32,
+        /// The entry of the directory that it happened to, or nothing.
+        pub name: Bytes,
+    }
 }
 
 choices! {
@@ -96,4 +143,19 @@ choices! {
 impl Locks {
     /// How many fit into one section.
     pub const MOST: usize = (section::MOST_BYTES - Self::LEAST) / Lock::LEAST;
+}
+
+impl Watches {
+    /// How many fit into one section.
+    pub const MOST: usize = (section::MOST_BYTES - Self::LEAST) / Watch::LEAST;
+}
+
+impl Event {
+    /// The longest name.
+    pub const NAME: usize = 255;
+}
+
+impl Heard {
+    /// How many fit into one section, whatever their names.
+    pub const MOST: usize = (section::MOST_BYTES - Self::LEAST) / (Event::LEAST + Event::NAME);
 }

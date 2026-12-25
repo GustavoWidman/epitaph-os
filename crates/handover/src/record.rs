@@ -6,11 +6,11 @@ use core::mem;
 use crate::{
     parts::{
         Aarch64Registers, Clock, Credentials, Descriptors, DiskFilesystem, Epoll, EventFd, File,
-        Gone, Handlers, Interests, KernelFilesystem, Lease, Locks, Machine, MemoryAttributes,
-        MemoryFilesystem, MemoryInodes, MemoryNames, Messages, Mount, MountedFilesystem, NamedFile,
-        Network, NextNumbers, Object, Owner, Pipe, Places, Process, ProcessTimer, Run, Runs,
-        Setting, Space, TcpSocket, Terminal, Thread, TimerFd, UnixSocket, Waiting, X86Registers,
-        READS,
+        Gone, Handlers, Heard, Interests, KernelFilesystem, Lease, Locks, Machine,
+        MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames, Messages, Mount,
+        MountedFilesystem, NamedFile, Network, NextNumbers, Object, Owner, Pipe, Places, Process,
+        ProcessTimer, Run, Runs, Setting, Space, TcpSocket, Terminal, Thread, TimerFd, UnixSocket,
+        Waiting, Watches, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -44,6 +44,8 @@ pub struct Record {
     pub descriptors: Vec<Descriptors>,
     pub locks: Vec<Locks>,
     pub leases: Vec<Lease>,
+    pub watches: Vec<Watches>,
+    pub heard: Vec<Heard>,
     pub processes: Vec<Process>,
     pub threads: Vec<Thread>,
     /// In the order of their processes and ids.
@@ -113,6 +115,8 @@ impl Record {
             descriptors: Vec::new(),
             locks: Vec::new(),
             leases: Vec::new(),
+            watches: Vec::new(),
+            heard: Vec::new(),
             processes: Vec::new(),
             threads: Vec::new(),
             timers: Vec::new(),
@@ -179,6 +183,8 @@ impl Record {
         all(taker, &self.descriptors)?;
         all(taker, &self.locks)?;
         all(taker, &self.leases)?;
+        all(taker, &self.watches)?;
+        all(taker, &self.heard)?;
         all(taker, &self.processes)?;
         all(taker, &self.threads)?;
         all(taker, &self.timers)?;
@@ -312,6 +318,8 @@ pub(crate) struct Parts {
     descriptors: Vec<Descriptors>,
     locks: Vec<Locks>,
     leases: Vec<Lease>,
+    watches: Vec<Watches>,
+    heard: Vec<Heard>,
     processes: Vec<Process>,
     threads: Vec<Thread>,
     timers: Vec<ProcessTimer>,
@@ -357,6 +365,8 @@ impl Parts {
             Descriptors::KIND => push(&mut self.descriptors, found),
             Locks::KIND => push(&mut self.locks, found),
             Lease::KIND => push(&mut self.leases, found),
+            Watches::KIND => push(&mut self.watches, found),
+            Heard::KIND => push(&mut self.heard, found),
             Process::KIND => push(&mut self.processes, found),
             Thread::KIND => push(&mut self.threads, found),
             ProcessTimer::KIND => push(&mut self.timers, found),
@@ -412,6 +422,8 @@ impl Parts {
             descriptors: self.descriptors,
             locks: self.locks,
             leases: self.leases,
+            watches: self.watches,
+            heard: self.heard,
             processes: self.processes,
             threads: self.threads,
             timers: self.timers,

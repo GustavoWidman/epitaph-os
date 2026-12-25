@@ -167,7 +167,8 @@ impl Needs<'_> {
                 | To::Epoll(_)
                 | To::PidFd(_)
                 | To::TcpSocket(_)
-                | To::Unix(_) => None,
+                | To::Unix(_)
+                | To::Watcher(_) => None,
             })
         };
         for (file, node) in nodes() {
@@ -202,6 +203,7 @@ impl Needs<'_> {
             To::Epoll(number) => without_place(self.behind.epolls.get(*number)?, flags),
             To::PidFd(serial) => without_place(self.targets.pidfd(*serial)?, flags),
             To::Unix(number) => without_place(self.behind.unix.get(*number)?, flags),
+            To::Watcher(_) => Err(wrong("one that watches others")),
         }?;
         let credentials = |number| self.credentials.get(number);
         sigio::record::go_on(&file, all_flags, notice.as_ref(), credentials)?;

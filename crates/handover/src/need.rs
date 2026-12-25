@@ -39,6 +39,10 @@ pub struct Costs {
     pub pipe_page: u64,
     /// A file that an epoll watches.
     pub interest: u64,
+    /// A file that `inotify` watches.
+    pub watch: u64,
+    /// An event that it heard, but for the bytes of the name in there.
+    pub event: u64,
     /// A descriptor that a table has room for. It has that up to a power of
     /// two above its highest number.
     pub descriptor: u64,
@@ -168,6 +172,9 @@ impl Record {
         let files = self.files.len() + self.objects.iter().filter(is_file).count();
         let locks: usize = self.locks.iter().map(|own| own.locks.len()).sum();
         let locked = self.locks.len() + self.leases.len();
+        let watches: usize = self.watches.iter().map(|own| own.watches.len()).sum();
+        let events = self.heard.iter().flat_map(|own| &own.events);
+        let events = events.map(|event| costs.event + event.name.0.len() as u64);
         costs.once
             + self.threads.len() as u64 * costs.thread
             + self.processes.len() as u64 * costs.process
@@ -183,6 +190,8 @@ impl Record {
             + on_their_way as u64 * costs.message_file
             + pipe_pages.sum::<u64>() * costs.pipe_page
             + interests as u64 * costs.interest
+            + watches as u64 * costs.watch
+            + events.sum::<u64>()
             + descriptors.sum::<u64>() * costs.descriptor
             + groups as u64 * costs.group
             + signals as u64 * costs.signal
@@ -267,6 +276,8 @@ mod tests {
             message_file: 0,
             pipe_page: 0,
             interest: 0,
+            watch: 0,
+            event: 0,
             descriptor: 0,
             group: 0,
             signal: 0,
@@ -284,9 +295,17 @@ mod tests {
         costs
     }
 
+    /// One whose events have no names, so that nothing counts by itself.
+    fn sample() -> Record {
+        let mut record = crate::tests::sample::x86();
+        let events = record.heard.iter_mut().flat_map(|own| &mut own.events);
+        events.for_each(|event| event.name.0.clear());
+        record
+    }
+
     #[test]
     fn everything_counts() {
-        let record = crate::tests::sample::x86();
+        let record = sample();
         let count = |change: fn(&mut Costs)| record.bytes_to_go_on(&costs(change));
         let lens = |lens: &mut dyn Iterator<Item = usize>| lens.sum::<usize>() as u64;
         assert_eq!(count(|costs| costs.once = 7), 7);
@@ -304,6 +323,13 @@ mod tests {
         assert_eq!(count(|costs| costs.file = 1), files);
         let locks = lens(&mut record.locks.iter().map(|own| own.locks.len()));
         assert_eq!(count(|costs| costs.lock = 1), locks);
+        let watches = lens(&mut record.watches.iter().map(|own| own.watches.len()));
+        assert_eq!(count(|costs| costs.watch = 1), watches);
+        let events = lens(&mut record.heard.iter().map(|own| own.events.len()));
+        assert_eq!(count(|costs| costs.event = 1), events);
+        let mut named = record.clone();
+        named.heard[0].events[1].name.0 = alloc::vec![b'x'; 30];
+        assert_eq!(named.bytes_to_go_on(&costs(|_| ())), 30);
         let locked = record.locks.len() + record.leases.len();
         assert_eq!(count(|costs| costs.locked = 1), locked as u64);
         // Two pipes, of which one has bytes, an eventfd, a timerfd, two epolls,
@@ -344,7 +370,7 @@ mod tests {
 
     #[test]
     fn files_in_memory_count() {
-        let record = crate::tests::sample::x86();
+        let record = sample();
         let count = |change: fn(&mut Costs)| record.bytes_for_files(&costs(change));
         let names = &record.memory_names;
         let names: Vec<_> = names.iter().flat_map(|all| &all.names).collect();
@@ -374,7 +400,7 @@ mod tests {
 
     #[test]
     fn a_table_has_room_up_to_its_last_descriptor() {
-        let mut record = crate::tests::sample::x86();
+        let mut record = sample();
         let mut count = |number| {
             record.descriptors.truncate(1);
             let own = &mut record.descriptors[0].descriptors;
@@ -388,7 +414,7 @@ mod tests {
     /// Those of files are in a list by their runs, and shared ones each.
     #[test]
     fn pages_count_by_who_has_them() {
-        let mut record = crate::tests::sample::x86();
+        let mut record = sample();
         let run = |count, marks| Run {
             page: 0,
             frame: 0,
