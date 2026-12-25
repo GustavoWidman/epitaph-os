@@ -8,6 +8,7 @@ use std::io::Read;
 use cases::groups::{spawn_in, Group};
 use cases::identity::{expect, must};
 use cases::supervise::until;
+use cases::turns::is_epitaph;
 use cases::{fail, sys};
 use disk::RANDOM_PATH;
 
@@ -58,10 +59,19 @@ fn main() {
     until("the group above has its share", above_has);
     let idle = Reclaim::of(&other);
     expect((idle.scanned, idle.taken), (0, 0), "a group beside it");
-    let [scanned_now, taken_now] = machine();
-    let of_all = [scanned_now - scanned, taken_now - taken];
+    let more = || {
+        let [scanned_now, taken_now] = machine();
+        [scanned_now - scanned, taken_now - taken]
+    };
+    let enough = |of_all: [u64; 2]| of_all[0] >= last.scanned && of_all[1] >= last.taken;
+    if !is_epitaph() {
+        // Each CPU of Linux keeps some of what it counts to itself for up to
+        // a second before `/proc/vmstat` has it.
+        until("/proc/vmstat has the group's share", || enough(more()));
+    }
+    let of_all = more();
     expect(
-        of_all[0] >= last.scanned && of_all[1] >= last.taken,
+        enough(of_all),
         true,
         &format!("/proc/vmstat has {of_all:?} more, the group {last:?}"),
     );
