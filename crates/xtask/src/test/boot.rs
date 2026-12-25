@@ -14,13 +14,14 @@ use super::build::{
 };
 use super::catalog::{
     Boot, BootKind, Image, Kernel, CONSOLE_TEST, DAMAGE_TEST, DISKS_TEST, EVENT_LOOP_TEST,
-    FAMILY_TEST, FULL_STORE_TEST, GROUPS_TEST, INTERFACES_TEST, KEXEC_APART, KEXEC_DISKS,
-    MAIL_RESETS, MEMORY_FILES_TEST, MOUNTS_TEST, NETWORK_TEST, NO_SCREEN, OPENED_TEST, PIDFDS_TEST,
-    PIPELINE_TEST, PROGRAM_TEST, RESTART_TEST, SCREEN_PANIC, SHUTDOWN_TEST, SOCKETS_TEST,
-    SWAP_DISK_MIB, SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB,
-    SWAP_SLOW_MIB_A_SECOND, TIMERS_TEST, VOLUME_TEST, XFSTESTS_DISKS,
+    FAMILY_TEST, FAR_END_TEST, FULL_STORE_TEST, GROUPS_TEST, INTERFACES_TEST, KEXEC_APART,
+    KEXEC_DISKS, MAIL_RESETS, MEMORY_FILES_TEST, MOUNTS_TEST, NETWORK_TEST, NO_SCREEN, OPENED_TEST,
+    PIDFDS_TEST, PIPELINE_TEST, PROGRAM_TEST, RESTART_TEST, SCREEN_PANIC, SHUTDOWN_TEST,
+    SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB,
+    SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TIMERS_TEST, VOLUME_TEST, XFSTESTS_DISKS,
 };
 use super::expect::{Script, Step};
+use super::far_end::FarEnd;
 use super::hang;
 use super::host_console::{self, HostConsole, LAST_WORDS_TEST};
 use super::net::Host;
@@ -252,6 +253,7 @@ fn run_kexec_apart(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         (VOLUME_TEST, run_volume),
         (GROUPS_TEST, run_groups),
         (INTERFACES_TEST, run_interfaces),
+        (FAR_END_TEST, run_far_end),
     ];
     for (name, run) in runs {
         if report.interrupted || !boot.expected.iter().any(|it| it == name) {
@@ -443,6 +445,22 @@ fn run_interfaces(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String
     const DONE: &str = "kexec: the interfaces went on under 6 kernels";
     let options = "init=/libexec/interfaces panic=1";
     run_until(boot, options, DONE, work_dir, log).map(drop)
+}
+
+/// Has connections with another machine go on.
+fn run_far_end(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const DONE: &str = "kexec: connections by a card went on under 6 kernels";
+    let far_end = FarEnd::start()?;
+    let mut boot = boot.clone();
+    boot.variant.far_end = Some(far_end.port());
+    let options = "init=/libexec/far_end panic=1";
+    let result = run_until(&boot, options, DONE, work_dir, log);
+    match (result, far_end.end()) {
+        (Ok(text), Ok(seen)) => fs::write(log, format!("{text}\n{seen}\n"))
+            .map_err(|err| format!("failed to write {}: {err}", log.display())),
+        (Ok(_), Err(wrong)) => Err(wrong),
+        (Err(why), Ok(seen) | Err(seen)) => Err(format!("{why}; {seen}")),
+    }
 }
 
 /// Boots `boot` with the `options` until it prints `last`, and returns what
@@ -765,7 +783,9 @@ impl Session {
                 };
                 disks.extend(drive_args(boot.target, device, &[drive])?);
             }
-            disks.extend(every_card().flat_map(|card| card.args()));
+            let mut cards: Vec<Card> = every_card().collect();
+            cards[0].cable = boot.variant.far_end;
+            disks.extend(cards.iter().flat_map(Card::args));
         }
         if image == Image::Usb {
             let stick = work_dir.join("hotplug.img");

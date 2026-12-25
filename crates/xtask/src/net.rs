@@ -78,6 +78,9 @@ pub(crate) struct Card {
     /// The guest gets its address and reaches nothing: not the host, and not
     /// the world.
     pub(crate) isolated: bool,
+    /// The port of 127.0.0.1 that has the other end of its cable, instead of
+    /// QEMU's user network.
+    pub(crate) cable: Option<u16>,
 }
 
 impl Card {
@@ -103,6 +106,11 @@ impl Card {
         }
         if let Some(port) = self.dns {
             let _ = write!(netdev, ",guestfwd=tcp:{DNS_SERVER}:53-tcp:127.0.0.1:{port}");
+        }
+        if let Some(port) = self.cable {
+            netdev = format!(
+                "stream,id=net{index},server=off,addr.type=inet,addr.host=127.0.0.1,addr.port={port}"
+            );
         }
         let device = match self.model {
             Model::Virtio => "virtio-net-pci,mq=on",

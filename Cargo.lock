@@ -2771,6 +2771,7 @@ dependencies = [
  "gpt 4.1.0",
  "jobserver",
  "libc",
+ "net",
  "regex",
  "rustc-demangle",
  "screen",

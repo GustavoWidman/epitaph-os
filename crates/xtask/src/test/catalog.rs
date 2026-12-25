@@ -1087,8 +1087,8 @@ fn swap_run(variable: &str) -> Option<String> {
 
 /// The tests of the kexec boot that have a machine of their own: one whose
 /// last kernel must stop, those whose programs go on under each, one whose
-/// disks change, two whose files in memory and mounts go on, and one whose
-/// interfaces do.
+/// disks change, two whose files in memory and mounts go on, one whose
+/// interfaces do, and one whose connections with another machine do.
 pub(super) const DAMAGE_TEST: &str = "kexec::damage";
 pub(super) const PROGRAM_TEST: &str = "kexec::program";
 pub(super) const FAMILY_TEST: &str = "kexec::family";
@@ -1105,6 +1105,7 @@ pub(super) const OPENED_TEST: &str = "kexec::opened";
 pub(super) const VOLUME_TEST: &str = "kexec::volume";
 pub(super) const GROUPS_TEST: &str = "kexec::groups";
 pub(super) const INTERFACES_TEST: &str = "kexec::interfaces";
+pub(super) const FAR_END_TEST: &str = "kexec::far_end";
 /// All of them.
 pub(super) const KEXEC_APART: &[&str] = &[
     DAMAGE_TEST,
@@ -1123,6 +1124,7 @@ pub(super) const KEXEC_APART: &[&str] = &[
     VOLUME_TEST,
     GROUPS_TEST,
     INTERFACES_TEST,
+    FAR_END_TEST,
 ];
 
 /// What `/libexec/kexec` looks at once the last kernel has started.
@@ -1460,6 +1462,8 @@ pub(crate) struct Variant {
     /// Whether all programs come to rest over and over, which takes a kernel
     /// that lets them.
     pub(crate) rests: bool,
+    /// The port of the [`super::far_end`] of the cable of its first card.
+    pub(super) far_end: Option<u16>,
 }
 
 impl Boot<'_> {
