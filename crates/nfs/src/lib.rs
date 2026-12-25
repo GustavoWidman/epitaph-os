@@ -11,6 +11,12 @@
 //! a row of [operations](ops), and its reply has [the result](answer) of each.
 //! Files have [handles](handle) and [attributes](attr). [`options`] are those
 //! of a mount.
+//!
+//! A [`client`] is what one machine is to one server, whatever it has mounted
+//! from there. It says when to connect, sends what keeps the server's trust and
+//! puts things right after a restart of either. Requests go in the [`slots`] of
+//! its session, files are [open](opens) through it, and the server [calls
+//! back](callback) with what it wants from it.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -20,6 +26,7 @@ extern crate alloc;
 pub mod answer;
 pub mod attr;
 pub mod callback;
+pub mod client;
 pub mod handle;
 pub mod opens;
 pub mod ops;
