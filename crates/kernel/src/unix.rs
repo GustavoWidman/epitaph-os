@@ -1274,7 +1274,14 @@ impl Socket {
         while sent < length {
             // Takes as much of the rest as the peer's queue has room for.
             let push = || -> Result<Option<usize>, Errno> {
-                let named = self.state.lock().writer()?;
+                let named = {
+                    let mut state = self.state.lock();
+                    // Whoever waits for room hears of a reset.
+                    if let Some(error) = state.error.take() {
+                        return Err(error);
+                    }
+                    state.writer()?
+                };
                 let mut state = peer.state.lock();
                 if state.closed || state.read_shut {
                     return Err(Errno::EPIPE);
