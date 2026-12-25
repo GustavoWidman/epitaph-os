@@ -23,7 +23,10 @@ use crate::{
     block::{self, Backend, BlockDevice, BlockFile, Driver, Op, Request, SECTOR_SIZE},
     cgroup::memory::Choice,
     device::Device,
-    fs::ext4::{self as ext4fs, rest, Ext4Fs},
+    fs::{
+        ext4::{self as ext4fs, Ext4Fs},
+        rest,
+    },
     kexec::memory::{Memory, Supply},
     log,
     mm::frame,

@@ -1,6 +1,6 @@
 //! What the mounts of the machine show, on its way to the next kernel. The
 //! files on a disk are there again once its filesystem
-//! [goes on](super::ext4::resume), and those [in memory](super::memory) are
+//! [goes on](super::resume), and those [in memory](super::memory) are
 //! in the record. A filesystem whose files the kernel makes itself is made
 //! anew, and has its device number and its options from the last one.
 
@@ -23,9 +23,10 @@ use vfs::{
 use super::{
     devpts::DevPts,
     efivars,
-    ext4::{resume::Resumed, Ext4Fs},
+    ext4::Ext4Fs,
     fuse, memory,
     pseudo::{self, Huge},
+    resume::Resumed,
     vfs, DEVFS, MEMFD, NEXT_MINOR,
 };
 use crate::{

@@ -21,7 +21,7 @@ use crate::{
     cmdline, epoll,
     exec::{self, Strings},
     fanotify, fatal,
-    fs::{self, ext4::resume, places::Arrived},
+    fs::{self, places::Arrived, resume},
     inotify,
     kexec::programs::pages_to_make,
     log,

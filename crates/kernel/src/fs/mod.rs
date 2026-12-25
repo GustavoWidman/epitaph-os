@@ -17,6 +17,8 @@ pub mod nameless;
 pub mod nsfs;
 pub mod places;
 mod pseudo;
+pub mod rest;
+pub mod resume;
 pub(crate) mod root;
 pub mod text;
 pub mod vfat;

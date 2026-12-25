@@ -81,9 +81,7 @@ pub fn report() -> Result<String, Errno> {
         all: &mut all,
         about: String::from("files"),
     };
-    fs::ext4::rest::in_the_way()
-        .iter()
-        .for_each(|why| lines.add(why));
+    fs::rest::in_the_way().iter().for_each(|why| lines.add(why));
     lines.about = String::from("disks");
     block::made_disks()
         .iter()

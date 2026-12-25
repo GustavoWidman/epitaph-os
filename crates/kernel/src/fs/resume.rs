@@ -1,0 +1,116 @@
+//! Going on with the filesystems that the last kernel left at rest, before
+//! anything is mounted. A mount of one of their disks, such as the root's, then
+//! finds it in use by that same filesystem.
+//!
+//! Nothing is written: a disk stays at rest until the first change.
+
+use alloc::{format, string::String, sync::Arc, vec::Vec};
+
+use handover::{parts::DiskFilesystem, Record};
+use vfs::{FileSystem, Inode};
+
+use super::ext4;
+use crate::{
+    block::{self, known, BlockDevice},
+    fail,
+    kexec::programs::pages_to_mount,
+    log,
+    mm::{self, PAGE_SIZE},
+};
+
+/// What tells the disk of a filesystem at rest from that of another one, and
+/// from its own after anybody used it.
+#[derive(Clone, Copy)]
+pub enum Mark {
+    Ext4(::ext4::Rest),
+}
+
+impl Mark {
+    pub fn of(part: &DiskFilesystem) -> Self {
+        Self::Ext4(::ext4::Rest {
+            superblock: part.superblock,
+            sequence: part.sequence,
+        })
+    }
+
+    /// Fails, with the reason, unless `device` has the filesystem of `len`
+    /// bytes that was left so. It may have room for more.
+    pub fn is_on(self, device: &Arc<BlockDevice>, len: u64) -> Result<(), String> {
+        has_room(device, len)?;
+        match self {
+            Self::Ext4(rest) => ext4::resume::is_left_on(device, rest),
+        }
+    }
+}
+
+/// A filesystem of the last kernel, which stays mounted for as long as this is
+/// there.
+pub enum Resumed {
+    Ext4(ext4::resume::Resumed),
+}
+
+impl Resumed {
+    fn new(device: Arc<BlockDevice>, part: &DiskFilesystem) -> Result<Self, String> {
+        ext4::resume::one(device, part).map(Self::Ext4)
+    }
+
+    /// Another mount of it.
+    pub fn mount(&self) -> Option<Arc<dyn FileSystem>> {
+        match self {
+            Self::Ext4(own) => own.mount(),
+        }
+    }
+
+    /// The file with this number, whether or not it has a name.
+    pub fn inode(&self, number: u64) -> Option<Arc<dyn Inode>> {
+        match self {
+            Self::Ext4(own) => own.inode(number),
+        }
+    }
+}
+
+/// Goes on with all filesystems in `record`, of which each comes before those
+/// that it is on, and returns them with their numbers. There is no way back:
+/// if that fails, the machine stops with the reason, and its disks are at
+/// rest.
+pub fn all(record: &Record) -> Vec<(u32, Resumed)> {
+    let free = mm::stats().free_bytes;
+    let lower_first = record.disk_filesystems.iter().rev();
+    let resumed = lower_first.map(|part| {
+        let resumed = known::find(part).and_then(|device| Resumed::new(device, part));
+        let resumed = resumed.unwrap_or_else(|why| {
+            let disk = name_of(part);
+            fail(format_args!("cannot go on with the files of {disk}: {why}"))
+        });
+        (part.number, resumed)
+    });
+    let resumed: Vec<_> = resumed.collect();
+    known::all_are_found();
+    if !resumed.is_empty() {
+        let took = free.saturating_sub(mm::stats().free_bytes);
+        log!(
+            Info,
+            "Epitaph goes on with {} filesystems, in {} of {} KiB",
+            resumed.len(),
+            took / 1024,
+            pages_to_mount(record) * PAGE_SIZE as u64 / 1024
+        );
+    }
+    resumed
+}
+
+/// The name of the disk or partition of `part`.
+fn name_of(part: &DiskFilesystem) -> String {
+    let disk = String::from_utf8_lossy(&part.disk.0);
+    match part.partition {
+        0 => disk.into(),
+        number => block::partition_name(&disk, number),
+    }
+}
+
+pub(super) fn has_room(device: &BlockDevice, len: u64) -> Result<(), String> {
+    match device.bytes() {
+        bytes if bytes < len => Err(format!("the disk has {bytes} bytes, not {len}")),
+        _ => Ok(()),
+    }
+}

@@ -32,7 +32,7 @@ use crate::{
     arch::kexec::{mask_lines, quiet_cpu, quiet_platform},
     block::Shutdown,
     console, device, fatal, fs,
-    fs::ext4::rest::{self, Rest},
+    fs::rest::{self, Rest},
     inet, kprintln, log,
     namespace::UtsNs,
     netdev::quiet::Quiet,

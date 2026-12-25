@@ -13,7 +13,6 @@ use core::{
     time::Duration,
 };
 
-use ext4::Rest;
 use handover::parts::DiskFilesystem;
 use vfs::Dev;
 
@@ -23,7 +22,7 @@ use super::{
     partition::{self, Extent},
     whole_disk, whole_of, Backend, BlockDevice, Disk, Kind,
 };
-use crate::{device::Device, fail, fs::ext4::resume, sched::WaitQueue, sync::Mutex, time};
+use crate::{device::Device, fail, fs::resume::Mark, sched::WaitQueue, sync::Mutex, time};
 
 /// How long a disk may take to show up, such as one on USB.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -87,7 +86,7 @@ struct Left {
     /// 0 for the whole disk.
     partition: u32,
     len: u64,
-    rest: Rest,
+    mark: Mark,
 }
 
 impl KnownDisk {
@@ -141,10 +140,7 @@ impl KnownDisk {
         self.filesystems.push(Left {
             partition,
             len: filesystem.len,
-            rest: Rest {
-                superblock: filesystem.superblock,
-                sequence: filesystem.sequence,
-            },
+            mark: Mark::of(filesystem),
         });
         Ok(())
     }
@@ -198,7 +194,7 @@ impl Candidate {
                     partition::unnamed(&self.whole, extent)
                 }
             };
-            resume::is_left_on(&device, left.len, left.rest)
+            left.mark.is_on(&device, left.len)
         })
     }
 }
@@ -399,13 +395,14 @@ pub(crate) fn is_in_table(device: &BlockDevice, len: u64) -> Result<(), String> 
 }
 
 /// Fails, with the reason, if another kernel could take the disk of another
-/// device for that of `device`, which has `len` bytes and is at `rest`. It
+/// device for that of `device`, which has `len` bytes and a filesystem
+/// at rest that is known by `mark`. It
 /// finds two with the same on them, and has only the names that it gives them.
 /// `asks` is called with the name of each disk before that is read.
 pub(crate) fn is_unmistakable(
     device: &BlockDevice,
     len: u64,
-    rest: Rest,
+    mark: Mark,
     asks: impl Fn(&str),
 ) -> Result<(), String> {
     let number = |device: &BlockDevice| device.partition.as_ref().map(|at| at.number);
@@ -417,7 +414,7 @@ pub(crate) fn is_unmistakable(
     });
     let is_twin = |other: &&Arc<BlockDevice>| {
         asks(&other.name);
-        resume::is_left_on(other, len, rest).is_ok()
+        mark.is_on(other, len).is_ok()
     };
     match others.iter().find(is_twin) {
         Some(twin) if !gets_its_name_again(&device.disk) => {
