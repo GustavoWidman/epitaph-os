@@ -22,6 +22,7 @@ use crate::{
     arch::{Arch, Context, Cpu, CurrentArch, Platform},
     log, percpu,
     profile::{self, Interrupt, Interrupted},
+    smp,
 };
 
 pub type Handler = Box<dyn Fn() + Send + Sync>;
@@ -198,6 +199,7 @@ pub(crate) fn on_interrupt_stack<F: FnMut()>(from: &Interrupted, mut handle: F) 
     // stack is free.
     unsafe { switch_stack(&mut handle) };
     cpu.served.leave();
+    smp::send_waiting_kicks();
     if let Some(interrupt) = interrupt {
         interrupt.leave();
     }
