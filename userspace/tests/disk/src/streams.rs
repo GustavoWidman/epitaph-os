@@ -19,7 +19,7 @@ use disk::objects::{epoll, watch};
 use disk::together::{at, out, send, Answer, Waiter, Words, Worker};
 use disk::written::Rng;
 
-use super::{connect, exchange, raw, Socket, LOCALHOST, LOCALHOST6, SIGKILL};
+use super::{connect, datagrams, exchange, raw, Socket, LOCALHOST, LOCALHOST6, SIGKILL};
 
 const POLLOUT: u64 = 4;
 const POLLERR: u64 = 8;
@@ -90,9 +90,9 @@ fn state_of(local: SocketAddr, remote: SocketAddr) -> Option<String> {
 }
 
 /// What the first process looks at under the next kernel.
-type Look = Box<dyn FnOnce()>;
+pub type Look = Box<dyn FnOnce()>;
 
-/// Connections in one state each, for one start.
+/// Connections and sockets of UDP in one state each, for one start.
 pub struct Moments(Vec<Look>);
 
 impl Moments {
@@ -115,7 +115,8 @@ impl Moments {
             writable_again,
             in_a_unix_socket,
         ];
-        Self(cases.into_iter().map(|case| case(rng)).collect())
+        let cases = cases.into_iter().chain(datagrams::CASES);
+        Self(cases.map(|case| case(rng)).collect())
     }
 
     /// They go on from there. While `/proc` is mounted.
@@ -307,7 +308,7 @@ fn many(rng: &mut Rng) -> Look {
 }
 
 /// The next events that `epoll` tells of its only file, within `millis`.
-fn told(epoll: &File, millis: i32) -> Option<u32> {
+pub fn told(epoll: &File, millis: i32) -> Option<u32> {
     match epoll_events(epoll.as_raw_fd(), millis)[..] {
         [] => None,
         [(events, 0)] => Some(events),
@@ -316,7 +317,7 @@ fn told(epoll: &File, millis: i32) -> Option<u32> {
 }
 
 /// Long enough for what has to come.
-const SOON: i32 = 20_000;
+pub const SOON: i32 = 20_000;
 
 /// An epoll tells of bytes for as long as they are there.
 fn watched_by_level(_: &mut Rng) -> Look {
