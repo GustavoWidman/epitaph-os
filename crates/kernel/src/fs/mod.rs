@@ -26,6 +26,7 @@ use alloc::sync::Arc;
 use core::{
     ops::Range,
     sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
 };
 
 use ::cgroup::memory::Kind;
@@ -76,13 +77,20 @@ const MOST_NAMES: usize = 64 << 20;
 
 struct Kernel;
 
+fn timespec(time: Duration) -> Timespec {
+    Timespec {
+        tv_sec: time.as_secs() as i64,
+        tv_nsec: i64::from(time.subsec_nanos()),
+    }
+}
+
 impl Host for Kernel {
     fn now(&self) -> Timespec {
-        let now = time::timestamp();
-        Timespec {
-            tv_sec: now.as_secs() as i64,
-            tv_nsec: i64::from(now.subsec_nanos()),
-        }
+        timespec(time::timestamp())
+    }
+
+    fn later(&self) -> Timespec {
+        timespec(time::later_timestamp())
     }
 
     fn uuid(&self) -> [u8; 16] {
