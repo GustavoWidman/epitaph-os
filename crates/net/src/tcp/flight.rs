@@ -329,6 +329,11 @@ impl Flight {
         self.gaps.as_ref()?.lost.first()
     }
 
+    /// Does not look for losses before something more arrives.
+    pub fn look_later(&mut self) {
+        self.look_at = None;
+    }
+
     pub fn look_at(&self) -> Option<Instant> {
         self.look_at
     }

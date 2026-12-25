@@ -160,7 +160,7 @@ impl Wild {
             is_full: self.rng.chance(0.1),
         };
         let connection = &mut self.connection;
-        match self.rng.below(24) {
+        match self.rng.below(25) {
             0..=9 => {
                 let segment = self.segment();
                 self.connection.input(now, &segment, out);
@@ -227,6 +227,10 @@ impl Wild {
                     let bytes = vec![7; 1 + self.rng.below(9000) as usize];
                     connection.take_over(now, Bytes::from_vec(bytes));
                 }
+            }
+            24 if self.rng.chance(0.2) => {
+                self.now = now + Duration::from_micros(self.rng.below(20_000_000));
+                connection.resume(now, self.now, out);
             }
             _ => {}
         }

@@ -1730,6 +1730,60 @@ impl Connection {
         self.rto_at = Some(now + self.rto());
     }
 
+    /// Goes on at `now` after nobody listened since `quiet`, as while another
+    /// kernel starts.
+    ///
+    /// What measures how long the peer is silent leaves that time out, as it was
+    /// not the peer. What is a promise about time does not: `TIME_WAIT` and
+    /// acknowledgments that wait. Answers that came meanwhile are lost, and the
+    /// peer does not repeat them. So a connection that waits for one asks for it
+    /// at once with a single segment. A timeout would take all for lost that is
+    /// on its way.
+    pub fn resume(&mut self, quiet: Instant, now: Instant, out: &mut impl Output) {
+        if self.state == State::Closed {
+            return;
+        }
+        let pause = now.since(quiet);
+        for timer in [
+            &mut self.rto_at,
+            &mut self.persist_at,
+            &mut self.keepalive_at,
+        ] {
+            *timer = timer.map(|at| at + pause);
+        }
+        // Something may have happened since the end of the pause.
+        let later = |at: Instant| (at + pause).min(now);
+        self.unacked_since = self.unacked_since.map(later);
+        self.repeats_since = later(self.repeats_since);
+        self.last_heard = later(self.last_heard);
+        self.stats.last_ack_received = later(self.stats.last_ack_received);
+        // The answer took as long as the pause.
+        self.rtt_sample = None;
+        if self.state.synchronized() && self.is_under_way() {
+            self.ask(now, out);
+        } else if self.persist_at.is_some() {
+            // The peer says only once that its window opened.
+            self.send_probe(out);
+            self.persist_at = Some(now + self.probe_interval());
+        }
+        self.output(now, out);
+    }
+
+    /// Has the peer say what it has of the data on its way: by the last segment
+    /// again or a new one, or if that says nothing, by the first.
+    fn ask(&mut self, now: Instant, out: &mut impl Output) {
+        // The answer may be on its way back already.
+        self.flight.look_later();
+        self.probe = Probe::None;
+        let is_open = self.recovery.is_none() && self.flight.sacked() == 0;
+        if self.sack && self.snd_wnd > 0 && is_open {
+            return self.send_tail_probe(now, out);
+        }
+        self.probes_then = false;
+        let size = self.segment_size();
+        self.send_again(now, self.snd_una, self.snd_max, size, out);
+    }
+
     /// Sends the last segment again, of `size` at most.
     fn repeat_last(&mut self, now: Instant, size: usize, out: &mut impl Output) -> bool {
         let start = self.flight.last_start();
@@ -2595,6 +2649,28 @@ mod tests {
         tx.output(now, &mut sent);
         assert_eq!(sent.len(), count);
         sent.into_iter().map(segment).collect()
+    }
+
+    /// A peer that tells no more than how far it got is asked by the first
+    /// segment, as it has the last.
+    #[test]
+    fn asks_a_peer_without_selective_acknowledgments_after_a_pause() {
+        let (mut tx, mut rx) = connected(Config::default());
+        (tx.sack, rx.sack) = (false, false);
+        let mut lost = Vec::new();
+        for segment in stream(&mut tx, 8) {
+            rx.input(LATER, &segment, &mut lost);
+        }
+        let cwnd = tx.cwnd;
+        let (again, mut wire) = (LATER + Duration::from_secs(5), Vec::new());
+        tx.resume(LATER, again, &mut wire);
+        let asks = segment(wire.pop().unwrap());
+        assert!(wire.is_empty());
+        assert_eq!((asks.seq(), asks.payload.len()), (tx.snd_una, tx.mss()));
+        rx.input(again, &asks, &mut wire);
+        tx.input(again, &segment(wire.pop().unwrap()), &mut Vec::new());
+        assert_eq!((tx.snd_una, tx.rto_at), (tx.snd_max, None));
+        assert!(tx.cwnd >= cwnd);
     }
 
     /// An acknowledgment that waits for more data past a gap does not keep the
