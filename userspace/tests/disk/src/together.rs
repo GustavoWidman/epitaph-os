@@ -139,7 +139,7 @@ impl Waiter {
 /// One that does something over and over, and counts how often it did.
 pub struct Worker {
     name: &'static str,
-    pid: Pid,
+    pub pid: Pid,
     count: &'static AtomicU64,
     is_over: &'static AtomicU64,
     /// What the count was under the last kernel.

@@ -8,6 +8,7 @@ use super::raw::{call, Sys, EAGAIN};
 use super::sys;
 
 const SIG_BLOCK: u64 = 0;
+const SIG_UNBLOCK: u64 = 1;
 
 pub const SI_TIMER: i32 = -2;
 pub const SI_MESGQ: i32 = -3;
@@ -35,8 +36,16 @@ fn set_of(signals: &[i32]) -> u64 {
 
 /// Blocks `signals` in the calling thread.
 pub fn block(signals: &[i32]) {
+    change_mask(SIG_BLOCK, signals);
+}
+
+pub fn unblock(signals: &[i32]) {
+    change_mask(SIG_UNBLOCK, signals);
+}
+
+fn change_mask(how: u64, signals: &[i32]) {
     let set = set_of(signals);
-    let args = [SIG_BLOCK, &raw const set as u64, 0, 8];
+    let args = [how, &raw const set as u64, 0, 8];
     must(call(Sys::rt_sigprocmask, args), "rt_sigprocmask");
 }
 

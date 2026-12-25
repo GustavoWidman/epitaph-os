@@ -57,6 +57,10 @@ name = "event_loop"
 path = "src/event_loop.rs"
 
 [[bin]]
+name = "timers"
+path = "src/timers.rs"
+
+[[bin]]
 name = "pipeline"
 path = "src/pipeline.rs"
 
