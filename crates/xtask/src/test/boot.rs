@@ -14,8 +14,8 @@ use super::build::{
 };
 use super::catalog::{
     Boot, BootKind, Image, Kernel, CONSOLE_TEST, DAMAGE_TEST, DISKS_TEST, FAMILY_TEST,
-    FULL_STORE_TEST, KEXEC_APART, KEXEC_DISKS, MEMORY_FILES_TEST, NO_SCREEN, PROGRAM_TEST,
-    RESTART_TEST, SCREEN_PANIC, SHUTDOWN_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
+    FULL_STORE_TEST, KEXEC_APART, KEXEC_DISKS, MEMORY_FILES_TEST, NO_SCREEN, PIPELINE_TEST,
+    PROGRAM_TEST, RESTART_TEST, SCREEN_PANIC, SHUTDOWN_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
     SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, XFSTESTS_DISKS,
 };
 use super::expect::{Script, Step};
@@ -225,11 +225,12 @@ fn run_kexec_apart(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         false => run_once(&ordinary, work_dir, log),
     };
     type Run = fn(&Boot, &Path, &Path) -> Result<(), String>;
-    let runs: [(&str, Run); 5] = [
+    let runs: [(&str, Run); 6] = [
         (DAMAGE_TEST, run_damaged),
         (PROGRAM_TEST, run_program),
         (FAMILY_TEST, run_family),
         (DISKS_TEST, run_disks_again),
+        (PIPELINE_TEST, run_pipeline),
         (MEMORY_FILES_TEST, run_memory_files),
     ];
     for (name, run) in runs {
@@ -270,6 +271,13 @@ fn run_program(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
 fn run_family(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     const DONE: &str = "kexec: a family went on under 6 kernels";
     let options = "init=/libexec/family panic=1";
+    run_until(boot, options, DONE, work_dir, log).map(drop)
+}
+
+/// The same with programs that have pipes and the like between them.
+fn run_pipeline(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const DONE: &str = "kexec: pipes went on under 6 kernels";
+    let options = "init=/libexec/pipeline panic=1";
     run_until(boot, options, DONE, work_dir, log).map(drop)
 }
 
