@@ -41,6 +41,10 @@ pub struct Setting {
 pub struct Ports(Mutex<Vec<(Setting, Socket)>>);
 
 impl Ports {
+    pub fn is_empty(&self) -> bool {
+        self.0.lock().is_empty()
+    }
+
     /// Opens the port of `setting` in `net`, whose ports these are:
     /// `EADDRINUSE` if a socket has it.
     pub fn add(&self, net: &Net, setting: Setting) -> Result<(), Errno> {

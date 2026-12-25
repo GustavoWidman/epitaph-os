@@ -18,7 +18,8 @@ use super::{seccomp::Mode, Controls, Life, Mm, Pid, Process, Thread};
 use crate::{
     fs,
     mm::user::{Backing, Sharing, Vma, VmaName},
-    namespace::{Namespaces, LINKS},
+    namespace::{Namespaces, Net, LINKS},
+    netdev::config,
     sched::reschedule_if_needed,
     syscall::bpf,
     terminal::{job, TerminalFile},
@@ -239,8 +240,7 @@ fn look_at_places(process: &Process, thread: &Thread, lines: &mut Lines<'_>) {
     }
     look_at_mounts(&namespaces, &top, lines);
     look_at_ipc(&namespaces, lines);
-    let has_rules = !namespaces.net.netfilter.ruleset().is_empty();
-    lines.add_if(has_rules, "there are rules of a packet filter");
+    look_at_network(lines);
     lines.add_if(bpf::has_programs(), "there are BPF programs");
 }
 
@@ -267,6 +267,19 @@ fn look_at_mounts(namespaces: &Namespaces, top: &Path, lines: &mut Lines<'_>) {
     for name in others {
         lines.add(format_args!("{} is mounted", shown(&name)));
     }
+}
+
+/// The next kernel starts with a network that nobody set up. Others than the
+/// first there are none, as a process or a file would have them.
+fn look_at_network(lines: &mut Lines<'_>) {
+    config::start::changes()
+        .iter()
+        .for_each(|line| lines.add(line));
+    let filter = &Net::INITIAL.netfilter;
+    let has_rules = !filter.ruleset().is_empty();
+    lines.add_if(has_rules, "there are rules of a packet filter");
+    let has_sets = !filter.ipsets.is_empty();
+    lines.add_if(has_sets, "there are sets of a packet filter");
 }
 
 fn look_at_ipc(namespaces: &Namespaces, lines: &mut Lines<'_>) {

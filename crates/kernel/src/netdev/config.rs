@@ -13,6 +13,7 @@
 //! made.
 
 mod dad;
+pub mod start;
 mod temporary;
 
 use alloc::{
