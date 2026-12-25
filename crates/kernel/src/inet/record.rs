@@ -17,7 +17,6 @@ use net::{bytes::Transmit, source::Preferences};
 
 use super::{multicast, sent_key, BufferSize, Common, Discover, Owner, Tells};
 use crate::{
-    netdev::LOOPBACK,
     stamp::Stamps,
     time::{nanos, Instant},
 };
@@ -28,12 +27,6 @@ pub fn recorded(quiet_since: Instant) -> Network {
         key: sent_key().0,
         quiet_since: quiet_since.as_nanos(),
     }
-}
-
-/// Whether the next kernel finds the interface `index` under that number, or
-/// it stands for none.
-pub fn is_there_anew(index: u32) -> bool {
-    index <= LOOPBACK
 }
 
 pub fn host(address: IpAddr) -> Host {
@@ -129,20 +122,6 @@ const _: () = {
 };
 
 impl Common {
-    /// What of the options the record has no place for.
-    pub fn why_not_kept(&self) -> Option<&'static str> {
-        let interfaces = [
-            self.device,
-            self.unicast_if,
-            self.unicast_if6,
-            self.sticky_if6,
-            self.multicast.index,
-            self.multicast6.index,
-        ];
-        let is_elsewhere = !interfaces.into_iter().all(is_there_anew);
-        is_elsewhere.then_some("names another interface than lo")
-    }
-
     pub fn recorded(mut self) -> SocketOptions {
         let mut on = Switches::default();
         for (switch, is_on) in switches(&mut self) {

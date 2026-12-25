@@ -7,7 +7,7 @@
 pub mod connection;
 
 use alloc::{format, string::String, sync::Arc, vec::Vec};
-use core::{net::SocketAddr, sync::atomic::Ordering};
+use core::sync::atomic::Ordering;
 
 use abi::Errno;
 use handover::{
@@ -36,7 +36,7 @@ use crate::{
     inet::{
         pair::Pair,
         ports::{Held, Hold, Holder, Place, Places, Rights},
-        record::{address, address_again, is_there_anew},
+        record::{address, address_again},
         Common, Family, Queue,
     },
     kexec::{
@@ -94,15 +94,8 @@ impl TcpSocket {
         if state.parent.as_ref().is_some_and(|own| !own.listens()) {
             return Some("begins at one that does not listen any more");
         }
-        if let Some((_, SocketAddr::V6(remote))) = state.hashed {
-            if !is_there_anew(remote.scope_id()) {
-                return Some("has its peer on another interface than lo");
-            }
-        }
-        if state.filter.is_set() || state.filter.locked() {
-            return Some("has a filter");
-        }
-        state.options.common.why_not_kept()
+        let has_filter = state.filter.is_set() || state.filter.locked();
+        has_filter.then_some("has a filter")
     }
 
     /// The connections in its accept queue.

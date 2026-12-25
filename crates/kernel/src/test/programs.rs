@@ -134,10 +134,7 @@ pub(super) const TESTS: &[Test] = &[
         "connections_are_the_same_again",
         network::connections_are_the_same_again,
     ),
-    (
-        "closed_ones_of_a_card_do_not_go_on",
-        network::closed_ones_of_a_card_do_not_go_on,
-    ),
+    ("closed_ones_go_on", network::closed_ones_go_on),
     (
         "readers_of_the_log_come_back",
         reading::readers_of_the_log_come_back,
