@@ -121,6 +121,10 @@ A range that overlaps that of the other side is no difference. Linux guards syst
 
 Two cards of one machine on a QEMU `hubport` are no measure of what a kernel sends again. While the receiving card has no buffers, frames wait both in its queue and at the entrance of the hub, and QEMU empties the entrance first, so some pass others. A stream of Linux has gaps there as well. Cards joined by `-netdev dgram` over two unix sockets keep the order, but take only about 130 MiB/s.
 
+### The numbers in the documents
+
+[docs/assets/numbers.txt](assets/numbers.txt) has the timings that the readme and the other documents show, with what the rounds say of each: better, worse, or the same where they overlap. `cargo xtask numbers` writes the tables between `<!-- table: NAME -->` and `<!-- end -->` from it, the pictures between `<!-- chart: NAME -->` and `<!-- end -->`, and the charts in `docs/assets/`, each for light and dark pages and for wide and narrow ones. A host test fails if a table or a chart is out of date. Another fails if the speed chart shows a better or a worse picture than all results together.
+
 ### The same code in other places
 
 Some code gets slower or faster by where it lies alone: how it falls on cache lines and in the tables that predict branches changes with everything linked before it. So two kernels can differ by a few percent on some CPUs without the change having a part in it, and more rounds don't show that. `--layouts` does:
