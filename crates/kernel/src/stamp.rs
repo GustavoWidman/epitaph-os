@@ -4,6 +4,7 @@
 use core::time::Duration;
 
 use abi::{Errno, Ioctl, SocketOption};
+use handover::{parts::StampOptions, Why};
 
 use crate::{netdev::socket::Control, time};
 
@@ -38,6 +39,47 @@ pub struct Stamps {
     new: bool,
     /// `SIOCGSTAMP` asked before.
     asked: bool,
+}
+
+impl From<Stamps> for StampOptions {
+    fn from(own: Stamps) -> Self {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let Stamps {
+            legacy,
+            flags,
+            new,
+            asked,
+        } = own;
+        Self {
+            legacy,
+            flags,
+            is_new: new,
+            was_asked: asked,
+        }
+    }
+}
+
+impl TryFrom<&StampOptions> for Stamps {
+    type Error = Why;
+
+    fn try_from(left: &StampOptions) -> Result<Self, Why> {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let StampOptions {
+            legacy,
+            flags,
+            is_new,
+            was_asked,
+        } = *left;
+        if flags >= FLAGS_END || !legacy.is_none_or(Self::have) {
+            return Err(Why::Value("no such option"));
+        }
+        Ok(Self {
+            legacy,
+            flags,
+            new: is_new,
+            asked: was_asked,
+        })
+    }
 }
 
 /// When the last message read came, for `SIOCGSTAMP`. No message is stamped

@@ -7,6 +7,7 @@ use core::time::Duration;
 
 use abi::{Errno, SocketOption};
 use buffer::Bytes;
+use handover::parts::KeptOptions;
 use vfs::{FileOps, PollEvents};
 
 use crate::{
@@ -78,6 +79,42 @@ impl Kept {
             SocketOption::SO_REUSEPORT => Some(int(0)),
             _ if Kept::is_switch(option) => Some(int((self.on >> option.0 & 1) as i32)),
             _ => None,
+        }
+    }
+}
+
+impl From<Kept> for KeptOptions {
+    fn from(own: Kept) -> Self {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let Kept {
+            on,
+            linger,
+            priority,
+            device,
+        } = own;
+        Self {
+            on,
+            linger,
+            priority,
+            device,
+        }
+    }
+}
+
+impl From<&KeptOptions> for Kept {
+    fn from(left: &KeptOptions) -> Self {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let KeptOptions {
+            on,
+            linger,
+            priority,
+            device,
+        } = *left;
+        Self {
+            on,
+            linger,
+            priority,
+            device,
         }
     }
 }
