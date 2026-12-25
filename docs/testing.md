@@ -681,7 +681,7 @@ FAIL   epitaph x86_64  smp1  ktest::sched::sleep                    212 ms  a 50
 xfail  epitaph x86_64  smp4  user::pipe_echo                          0 ms  could not run: Function not implemented (os error 38)
 ```
 
-Outcomes are `pass`, `FAIL`, `flaky`, `skip`, `xfail` and `XPASS`. The summary lists every failure, and every test that passed on Linux only the second time, with its reason, its log and the last 20 lines on the console while it ran. The `smpN` column is the CPU count of the boot. When both kernels ran, a table puts each test's outcomes side by side, a column per kernel and CPU count: `linux smp4`, `epitaph smp4`, `epitaph smp1`. xtask exits nonzero on any `FAIL` or `XPASS`.
+Outcomes are `pass`, `FAIL`, `flaky`, `skip`, `xfail` and `XPASS`. The summary lists every failure, and every test that passed on Linux only the second time, with its reason, its log and the last 20 lines on the console while it ran. The `smpN` column is the CPU count of the boot. The time of a `boot::` row runs until the machine is off, its tests included. When both kernels ran, a table puts each test's outcomes side by side, a column per kernel and CPU count: `linux smp4`, `epitaph smp4`, `epitaph smp1`. xtask exits nonzero on any `FAIL` or `XPASS`.
 
 The full console log of every boot is in `build/test-logs/<kernel>-<arch>-smp<N>-<boot>.log`, such as `epitaph-x86_64-smp1-boot-user.log`. `--json` writes an array of objects with `kernel`, `arch`, `cpus`, `name`, `outcome`, `duration_ms`, `reason` and `log`.
 
@@ -1465,6 +1465,8 @@ nix develop -c cargo xtask lint    # the format, clippy on every target and feat
 | `Rust targets` | The `rust` boot on Epitaph for both architectures. The job builds the toolchain once and runs alongside the other QEMU jobs. |
 | `xfstests on x86_64` | The `short` tests of [xfstests](#xfstests) on Epitaph. In a pull request only if it touches `crates/ext4`, `crates/vfs`, `fs` or `block` in `crates/kernel/src`, `userspace/tests/xfstests` or the workflow, which the job `changes` finds out. |
 | `host tests`, `qemu tests` | Nothing: they pass when the jobs above did, and are what the branch rules ask for |
+
+A pull request also has to raise the workspace version in `Cargo.toml` and `Cargo.lock`, unless it has the label `no-release`; `.github/workflows/version-check.yml` looks at that.
 
 No job may take more than 15 minutes, which its `timeout-minutes` enforces, and the whole should take about five. `.github/workflows/reference.yml` runs the `aarch64` suite on Linux after a merge that touches the tests, and builds the flake's package `epitaph` from source. `.github/workflows/release-kernel.yml` boots the `user` and `disk` tests on `x86_64` with the kernel of a release after a merge that touches code.
 
