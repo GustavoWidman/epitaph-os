@@ -315,6 +315,24 @@ fn tables_are_in_order() {
 }
 
 #[test]
+fn a_file_without_a_name_is_there_once() {
+    let wanted = "disk filesystem: files out of order";
+    let twice = |record: &mut Record| {
+        let files = &mut record.disk_filesystems[0].unnamed;
+        files.push(files[1].clone());
+    };
+    assert_eq!(after(twice), wanted);
+    let none = after(|record| record.disk_filesystems[0].number = 0);
+    assert_eq!(none, "disk filesystem: numbers out of order");
+}
+
+#[test]
+fn a_filesystem_is_synchronous_in_a_known_way() {
+    let other = after(|record| record.disk_filesystems[0].synchrony |= 0x10);
+    assert_eq!(other, "disk filesystem: no such synchrony");
+}
+
+#[test]
 fn a_thread_has_registers_of_one_kind() {
     let wanted = "record: not the registers of its threads";
     assert_eq!(after(|record| record.x86_registers.clear()), wanted);
