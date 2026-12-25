@@ -407,8 +407,15 @@ impl<'a> Batch<'a> {
         self.pages = Pages::All;
     }
 
-    /// Drops a reference to `frame` once no CPU can reach it any more.
+    /// Drops a reference to `frame`, whose translation the batch has, once no
+    /// CPU can reach it any more.
     pub fn release(&mut self, frame: PhysAddr) {
+        // This gives memory back, and there may be none for the list.
+        if self.frames.try_reserve(1).is_err() {
+            self.flush();
+            frame::put_frames(frame);
+            return;
+        }
         self.frames.push(frame);
         if self.frames.len() >= BATCH_FRAMES {
             self.flush();
