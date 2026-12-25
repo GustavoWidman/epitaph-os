@@ -1305,6 +1305,19 @@ fn withdraw_with(entry: &Arc<Device>, first: &[String]) -> Result<(), Errno> {
     device::remove_with(entry, first)
 }
 
+/// The names of the disks that a program made of a file or of other disks. No
+/// other kernel would find them.
+pub fn made_disks() -> Vec<String> {
+    let is_made = |disk: &Disk| match &disk.driver {
+        Backend::Hardware(_) => false,
+        Backend::File(driver) => driver.bound(),
+        Backend::Mapped(_) => true,
+    };
+    let mut disks = devices();
+    disks.retain(|device| device.is_whole() && is_made(&device.disk));
+    disks.iter().map(|device| device.name.clone()).collect()
+}
+
 /// Empties the disks' own caches and shuts their hardware down, before the
 /// machine is powered off or reset. What filesystems still hold in memory
 /// is lost, as on Linux.
