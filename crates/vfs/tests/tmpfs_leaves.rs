@@ -1,13 +1,16 @@
 //! A tmpfs that another kernel builds again from what this one left of it is
 //! the same to every program.
 
+mod record;
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
 use abi::{FallocFlags, Seals, Timespec};
-use handover::parts::{Clock, Contents, Machine, MemoryFilesystem, Object, Steering};
+use handover::parts::{Contents, MemoryFilesystem, Object};
 use handover::{Bytes, Record};
+use record::empty_record;
 use vfs::tmpfs::{Arrived, Keeper, Tmpfs, Tree};
 use vfs::{
     flags, Acl, AclKind, Acls, Cred, Dev, Errno, FileSystem, FileType, Host, Inode, Metadata,
@@ -131,7 +134,6 @@ fn leave(fs: &Tmpfs, held: &[Node]) -> Left {
 
 impl Left {
     fn check(&self) -> std::result::Result<(), handover::Error> {
-        let nothing = || Bytes(Vec::new());
         let objects = (1..).zip(&self.kept.inodes).map(|(number, _)| Object {
             number,
             contents: Contents::Memory(true),
@@ -143,44 +145,7 @@ impl Left {
             memory_inodes: self.tree.inodes.clone(),
             memory_names: self.tree.names.clone(),
             memory_attributes: self.tree.attributes.clone(),
-            ..Record::of_machine(
-                Machine {
-                    next_pid: 1,
-                    boot_id: [0; 16],
-                    host_name: nothing(),
-                    domain_name: nothing(),
-                    random_generation: 0,
-                    next_inode: 1,
-                    next_eventfd: 0,
-                    next_serial: 1,
-                },
-                Clock {
-                    base_ticks: 0,
-                    base_nanos: 0,
-                    nanos_per_tick: 1,
-                    wall_offset: 0,
-                    boot_ticks: 0,
-                    boot_nanos_per_tick: 1,
-                    steering: Steering {
-                        status: 0,
-                        state: 0,
-                        leap: 0,
-                        offset: 0,
-                        piece: 0,
-                        adjustment: 0,
-                        adjustment_piece: 0,
-                        frequency: 0,
-                        constant: 0,
-                        tick: 0,
-                        max_error: 0,
-                        estimated_error: 0,
-                        reference: 0,
-                        tai: 0,
-                        last: 0,
-                        second: 0,
-                    },
-                },
-            )
+            ..empty_record()
         };
         record.check_filesystems()
     }

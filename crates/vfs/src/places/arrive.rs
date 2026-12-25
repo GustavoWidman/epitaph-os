@@ -76,6 +76,17 @@ impl Arrived {
         &self.namespace
     }
 
+    /// The filesystem with this number in the record as it is mounted, if it is.
+    /// What [`Files`] has may be another handle to it, which goes as it came.
+    pub fn filesystem(&self, number: u32) -> Option<&Arc<dyn FileSystem>> {
+        let mut mounted = self.names.mounted.iter();
+        let mounted = mounted.find_map(|(part, mounted)| {
+            let mounted = mounted.as_ref()?;
+            (part.filesystem == number).then_some(mounted)
+        });
+        mounted.map(|mounted| &mounted.fs)
+    }
+
     /// The location that the last kernel had at `place`.
     pub fn path(&mut self, place: &Place, files: &dyn Files) -> Result<Path, Why> {
         locate(place, &mut self.names, &self.mounts, files)

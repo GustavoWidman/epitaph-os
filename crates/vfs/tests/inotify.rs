@@ -3,12 +3,16 @@
 //! operation against Linux.
 
 mod common;
+mod record;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use abi::{InotifyEvent, Pod, WatchMask};
 use common::World;
+use handover::parts::{Heard, Watcher, Watches};
+use handover::{Record, Why};
+use record::empty_record;
 use vfs::notify::{self, Happened, Instance, LIMITS};
 use vfs::{Errno, MountFlags};
 
@@ -194,4 +198,213 @@ fn unread_events_take_a_bounded_share_of_memory() {
     events(&late);
     make(queued);
     assert_eq!(late.pending(), queued * event);
+}
+
+/// What `instance` leaves as the file 7, with all files of the filesystem 3.
+fn left(instance: &Instance) -> (Watcher, Record) {
+    let mut record = empty_record();
+    let watcher = instance.recorded(7, |_| Ok(3), &mut record).unwrap();
+    (watcher, record)
+}
+
+/// The same instance once more, from the record.
+fn next(world: &World, (watcher, record): (Watcher, Record)) -> Instance {
+    let next = Instance::go_on(&watcher, || {});
+    let mounts = &world.mounts;
+    for own in &record.watches {
+        assert_eq!(own.file, 7);
+        next.take_watches(own, &mut |filesystem, inode| {
+            assert_eq!(filesystem, 3);
+            let root = mounts.root();
+            let names = ["/", "/dir", "/file", "/other"];
+            let paths = names.iter().filter_map(|name| world.lookup(name).ok());
+            let mut inodes = paths.map(|path| path.inode().clone());
+            let inode = inodes.find(|at| at.metadata().ino == inode);
+            Ok((root.filesystem().clone(), inode.ok_or(Why::Value("none"))?))
+        })
+        .unwrap();
+    }
+    let mut heard = record.heard.iter();
+    heard.try_for_each(|own| next.take_events(own)).unwrap();
+    next
+}
+
+fn fdinfo(instance: &Instance) -> String {
+    let mut text = String::new();
+    instance.fdinfo(&mut text).unwrap();
+    text
+}
+
+#[test]
+fn another_kernel_goes_on_with_an_instance() {
+    let world = World::new();
+    world.mkdir("/dir").unwrap();
+    world.write_file("/file", b"data");
+    world.write_file("/other", b"data");
+    let instance = instance(21);
+    let watch = |name, mask| {
+        let path = world.lookup(name).unwrap();
+        instance.watch(&path, mask).unwrap()
+    };
+    let gone = watch("/other", ALL);
+    let dir = watch("/dir", ALL | WatchMask::IN_EXCL_UNLINK);
+    let once = watch("/file", WatchMask::IN_ATTRIB | WatchMask::IN_ONESHOT);
+    instance.unwatch(gone).unwrap();
+    world.write_file("/dir/a", b"");
+    world.rename("/dir/a", "/dir/b", 0).unwrap();
+    let shown = fdinfo(&instance);
+    let pending = instance.pending();
+
+    let mut left = left(&instance);
+    assert_eq!(left.0.last, once);
+    // As if the last kernel had seen more renames than this one.
+    const LATE: u32 = 1 << 30;
+    let events_left = left.1.heard.iter_mut().flat_map(|own| &mut own.events);
+    let renames = events_left.filter(|event| event.cookie != 0);
+    renames.for_each(|event| event.cookie += LATE);
+    let mut heard = events(&instance);
+    let renames = heard.iter_mut().filter(|event| event.2 != 0);
+    renames.for_each(|event| event.2 += LATE);
+    drop(instance);
+    let next = next(&world, left);
+    assert_eq!(fdinfo(&next), shown);
+    assert_eq!(next.pending(), pending);
+    assert_eq!(events(&next), heard);
+    assert_eq!(next.pending(), 0);
+
+    // It hears as before, a descriptor is not given out twice, and a watch for
+    // one event ends with that.
+    world.write_file("/dir/c", b"");
+    assert!(events(&next).iter().all(|event| event.0 == dir));
+    world
+        .lookup("/file")
+        .unwrap()
+        .chmod(&world.cred, 0o600)
+        .unwrap();
+    let ends = [WatchMask::IN_ATTRIB.0, WatchMask::IN_IGNORED.0];
+    assert_eq!(masks(&next), ends);
+    let other = world.lookup("/other").unwrap();
+    assert_eq!(next.watch(&other, ALL), Ok(once + 1));
+    // A rename from here on has a cookie of its own.
+    let cookies = heard.iter().map(|event| event.2);
+    let last = cookies.max().unwrap();
+    assert!(last > LATE);
+    world.rename("/dir/b", "/dir/d", 0).unwrap();
+    assert!(events(&next).iter().all(|event| event.2 > last));
+}
+
+/// The event that says that some were dropped is there once until somebody
+/// reads it, under whichever kernel.
+#[test]
+fn an_instance_that_overflowed_goes_on_with_that() {
+    let world = World::new();
+    world.mkdir("/dir").unwrap();
+    let instance = instance(22);
+    let dir = world.lookup("/dir").unwrap();
+    let wd = instance.watch(&dir, WatchMask::IN_CREATE).unwrap();
+    let mut left = left(&instance);
+    left.0.limit = 2;
+    let small = next(&world, left);
+    let create = |names: &[&str]| {
+        for name in names {
+            world.write_file(&format!("/dir/{name}"), b"");
+        }
+    };
+    create(&["a", "b", "c", "d"]);
+    let next = next(&world, self::left(&small));
+    drop(small);
+    create(&["e"]);
+    let (made, lost) = (WatchMask::IN_CREATE, WatchMask::IN_Q_OVERFLOW);
+    let event = |wd, mask, name: &str| (wd, mask, 0, name.to_owned());
+    let first = [
+        event(wd, made, "a"),
+        event(wd, made, "b"),
+        event(-1, lost, ""),
+    ];
+    assert_eq!(events(&next), first);
+    create(&["f", "g", "h"]);
+    let more = [
+        event(wd, made, "f"),
+        event(wd, made, "g"),
+        event(-1, lost, ""),
+    ];
+    assert_eq!(events(&next), more);
+}
+
+/// A section has a most of bytes.
+#[test]
+fn many_watches_and_events_go_to_several_sections() {
+    let world = World::new();
+    let instance = instance(24);
+    LIMITS.user_watches.fetch_max(1 << 20, Ordering::Relaxed);
+    let root = world.lookup("/").unwrap();
+    instance.watch(&root, WatchMask::IN_CREATE).unwrap();
+    for at in 0..Watches::MOST {
+        let name = format!("/{at}");
+        world.write_file(&name, b"");
+        let file = world.lookup(&name).unwrap();
+        instance.watch(&file, WatchMask::IN_ATTRIB).unwrap();
+    }
+    let (_, record) = left(&instance);
+    let watches: Vec<usize> = record.watches.iter().map(|own| own.watches.len()).collect();
+    assert_eq!(watches, [Watches::MOST, 1]);
+    let events = record.heard.iter().map(|own| own.events.len());
+    assert!(events.clone().all(|len| len <= Heard::MOST));
+    let event = size_of::<InotifyEvent>() + 16;
+    assert_eq!(events.sum::<usize>(), instance.pending().div_ceil(event));
+}
+
+/// Nothing of an instance is left out in silence.
+#[test]
+fn a_watch_on_what_is_gone_is_refused() {
+    let world = World::new();
+    let instance = instance(25);
+    world.write_file("/file", b"");
+    let file = world.lookup("/file").unwrap();
+    let watch = instance.watch(&file, WatchMask::IN_ATTRIB).unwrap();
+    let (watcher, record) = left(&instance);
+    let next = Instance::go_on(&watcher, || {});
+    let mut file_of = |_, _| Ok((world.tmpfs(77) as _, file.inode().clone()));
+    next.take_watches(&record.watches[0], &mut file_of).unwrap();
+    let recorded = next.recorded(7, |_| Ok(3), &mut empty_record());
+    assert_eq!(recorded.err(), Some(Why::Value("its filesystem is gone")));
+    next.unwatch(watch).unwrap();
+    assert!(next.recorded(7, |_| Ok(3), &mut empty_record()).is_ok());
+}
+
+/// More than are looked at in one go, and more than a user may have.
+#[test]
+fn as_many_watches_go_on_as_there_were() {
+    let world = World::new();
+    let instance = instance(23);
+    let names: Vec<String> = (0..200).map(|at| format!("/{at}")).collect();
+    for name in &names {
+        world.write_file(name, b"");
+        let file = world.lookup(name).unwrap();
+        instance.watch(&file, WatchMask::IN_ATTRIB).unwrap();
+    }
+    let (watcher, record) = left(&instance);
+    let [own] = &record.watches[..] else {
+        panic!("one instance has one section");
+    };
+    let descriptors = own.watches.iter().map(|watch| watch.descriptor);
+    assert!(descriptors.eq(1..=200));
+    let next = Instance::go_on(&watcher, || {});
+    let root = world.mounts.root();
+    let inode = |ino| {
+        let mut paths = names.iter().map(|name| world.lookup(name).unwrap());
+        let path = paths.find(|path| path.metadata().ino == ino);
+        path.unwrap().inode().clone()
+    };
+    let take = |own: &Watches| {
+        next.take_watches(own, &mut |_, ino| {
+            Ok((root.filesystem().clone(), inode(ino)))
+        })
+    };
+    take(own).unwrap();
+    assert_eq!(fdinfo(&next), fdinfo(&instance));
+    let mut twice = own.clone();
+    twice.watches.truncate(1);
+    twice.watches[0].descriptor = 300;
+    assert_eq!(take(&twice), Err(Why::Value("two watches on one file")));
 }

@@ -2,15 +2,17 @@
 //! this one wrote of them are the same to every program.
 
 mod common;
+mod record;
 
 use std::sync::Arc;
 
 use abi::{OpenFlags, Seals};
 use common::*;
 use cred::{IdKind, NsKind, UserNs};
-use handover::parts::{Clock, KernelFilesystem, Machine, NamedFile, Node, Place, Steering};
+use handover::parts::{KernelFilesystem, NamedFile, Node, Place};
 use handover::section::Sink;
 use handover::{Bytes, Record, Why};
+use record::empty_record;
 use vfs::places::{Arrived, Files, Known, Leaving};
 use vfs::tmpfs::{self, Keeper, Tmpfs, Tree};
 use vfs::{
@@ -254,49 +256,12 @@ impl Keeper for Empty {
 
 /// A record of the filesystem at the bottom.
 fn empty() -> Record {
-    let nothing = || Bytes(Vec::new());
-    let machine = Machine {
-        next_pid: 1,
-        boot_id: [0; 16],
-        host_name: nothing(),
-        domain_name: nothing(),
-        random_generation: 0,
-        next_inode: 1,
-        next_eventfd: 0,
-        next_serial: 1,
-    };
-    let clock = Clock {
-        base_ticks: 0,
-        base_nanos: 0,
-        nanos_per_tick: 1,
-        wall_offset: 0,
-        boot_ticks: 0,
-        boot_nanos_per_tick: 1,
-        steering: Steering {
-            status: 0,
-            state: 0,
-            leap: 0,
-            offset: 0,
-            piece: 0,
-            adjustment: 0,
-            adjustment_piece: 0,
-            frequency: 0,
-            constant: 0,
-            tick: 0,
-            max_error: 0,
-            estimated_error: 0,
-            reference: 0,
-            tai: 0,
-            last: 0,
-            second: 0,
-        },
-    };
-    let mut record = Record::of_machine(machine, clock);
+    let mut record = empty_record();
     record.kernel_filesystems.push(KernelFilesystem {
         number: BOTTOM,
         kind: Bytes(NOTHING.into()),
         device: 0,
-        options: nothing(),
+        options: Bytes(Vec::new()),
     });
     record
 }
@@ -676,6 +641,55 @@ fn some_mounts_are_refused() {
     kernel.world.unlink("/c/gone").unwrap();
     let wanted = Why::Value("a file of the kernel that is gone");
     assert_eq!(why(&kernel, &[&gone]), wanted);
+}
+
+/// Whoever keeps a filesystem has the one that is mounted, as another handle to
+/// it may be gone at once.
+#[test]
+fn a_filesystem_is_the_one_that_is_mounted() {
+    struct Handle(Arc<dyn FileSystem>);
+    impl FileSystem for Handle {
+        fn root(&self) -> Arc<dyn Inode> {
+            self.0.root()
+        }
+        fn name_lock(&self) -> Option<&vfs::NameLock> {
+            self.0.name_lock()
+        }
+        fn dev(&self) -> Dev {
+            self.0.dev()
+        }
+        fn name(&self) -> &'static str {
+            self.0.name()
+        }
+    }
+    /// The filesystems of a kernel, with another handle each time.
+    struct Handles<'a>(&'a Kernel);
+    impl Files for Handles<'_> {
+        fn filesystem(&self, number: u32) -> Option<Arc<dyn FileSystem>> {
+            let mut all = self.0.filesystems.iter();
+            let found = all.find(|at| at.dev().minor == number);
+            match number {
+                BOTTOM => Some(vfs::nothing()),
+                _ => found.map(|at| Arc::new(Handle(at.clone())) as _),
+            }
+        }
+        fn internal(&self, _: u32) -> Option<Path> {
+            None
+        }
+        fn inode(&self, _: u32, _: u64) -> Option<Arc<dyn Inode>> {
+            None
+        }
+    }
+    let kernel = a_few_mounts();
+    let path = kernel.open("/c/d/named");
+    let number = path.filesystem().dev().minor;
+    let (mut record, places) = kernel.leave(&[&path]).unwrap();
+    let handles = Handles(&kernel);
+    let mut arrived = Arrived::build(&mut record, &handles).unwrap();
+    let path = arrived.path(&places[0], &handles).unwrap();
+    let there = arrived.filesystem(number).unwrap();
+    assert!(Arc::ptr_eq(there, path.filesystem()));
+    assert!(arrived.filesystem(98).is_none());
 }
 
 /// A file that is not where the record says stops the next kernel.

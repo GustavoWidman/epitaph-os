@@ -25,7 +25,7 @@
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::fmt;
 use core::ops::Bound;
@@ -37,10 +37,12 @@ use lock::Mutex;
 pub(crate) use self::group::{evicted, unmounted_at, Slots, OPEN_EXEC, RENAME};
 pub use self::group::{set_actor, Actor, Event as GroupEvent, Extent, Group, GROUP_LIMITS};
 use self::group::{GroupMark, Object, Report, ANYWHERE};
+pub use self::record::{FileOf, Watched};
 use crate::dentry::Dentry;
 use crate::{pause, Dev, Errno, FileSystem, FileType, Handle, Inode, Path, Result, Tag};
 
 mod group;
+mod record;
 
 /// The limits under `/proc/sys/fs/inotify`.
 pub struct Limits {
@@ -203,8 +205,8 @@ struct Mark {
     /// [`KEPT`] bits.
     mask: WatchMask,
     inode: Arc<dyn Inode>,
-    /// The address of the filesystem the inode was reached in.
-    filesystem: usize,
+    /// The filesystem the inode was reached in.
+    filesystem: Weak<dyn FileSystem>,
     dev: Dev,
 }
 
@@ -249,6 +251,19 @@ impl Event {
 }
 
 impl State {
+    /// What an instance has at first, whose user has the memory `of_user`.
+    fn new(of_user: Arc<AtomicUsize>) -> State {
+        State {
+            events: VecDeque::new(),
+            bytes: 0,
+            share: Share::new(of_user),
+            overflowed: false,
+            limit: LIMITS.queued_events.load(Ordering::Relaxed) as usize,
+            last: 0,
+            watches: BTreeMap::new(),
+        }
+    }
+
     /// Reports whether `event` or an overflow record joined the queue. The
     /// first one too many is left out for one that says so, and those
     /// after it are left out alone.
@@ -261,7 +276,7 @@ impl State {
                 return false;
             }
             event
-        } else if core::mem::replace(&mut self.overflowed, true) {
+        } else if self.overflowed {
             return false;
         } else {
             Event {
@@ -271,10 +286,15 @@ impl State {
                 name: Vec::new(),
             }
         };
+        self.add(event);
+        true
+    }
+
+    fn add(&mut self, event: Event) {
+        self.overflowed |= event.mask == WatchMask::IN_Q_OVERFLOW;
         self.bytes += event.len();
         self.share.take(event.memory());
         self.events.push_back(event);
-        true
     }
 
     fn pop(&mut self) {
@@ -799,7 +819,7 @@ pub(crate) fn unmounted(filesystem: &Arc<dyn FileSystem>) {
     }
     group::unmounted(filesystem);
     let address = address(filesystem);
-    let inside = |mark: &Mark| mark.filesystem == address;
+    let inside = |mark: &Mark| mark.filesystem.as_ptr().cast::<()>() as usize == address;
     let mut last = Bound::Unbounded;
     loop {
         let is_over = with(|registry, after| {
@@ -852,15 +872,7 @@ impl Instance {
         })?;
         Ok(Instance {
             queue: Arc::new(Queue {
-                state: Mutex::new(State {
-                    events: VecDeque::new(),
-                    bytes: 0,
-                    share: Share::new(of_user),
-                    overflowed: false,
-                    limit: LIMITS.queued_events.load(Ordering::Relaxed) as usize,
-                    last: 0,
-                    watches: BTreeMap::new(),
-                }),
+                state: Mutex::new(State::new(of_user)),
                 user,
                 ready: Box::new(ready),
             }),
@@ -910,7 +922,7 @@ impl Instance {
                 wd,
                 mask: wanted,
                 inode: path.inode().clone(),
-                filesystem: address(filesystem),
+                filesystem: Arc::downgrade(filesystem),
                 dev: filesystem.dev(),
             };
             registry.insert(identity, mark);

@@ -32,6 +32,9 @@ pub struct Known {
 /// says whether it is one that the kernel has for itself.
 pub type Know<'a> = dyn FnMut(&Arc<dyn FileSystem>, bool) -> Result<Known, Why> + 'a;
 
+/// Why the next kernel does not find a file by its number.
+pub const MADE: &str = "a filesystem whose files the kernel makes itself";
+
 /// Files that no name leads to, each with the number of its filesystem.
 pub type Nameless = Vec<(u32, Arc<dyn Inode>)>;
 
@@ -100,6 +103,15 @@ impl<'a> Leaving<'a> {
             mount: self.ids.get(&mount.id).copied().unwrap_or(0),
             file: self.file(&mount.fs, &path.dentry, mount.internal)?,
         })
+    }
+
+    /// The number of `filesystem`, if the next kernel finds its files by theirs.
+    pub fn number_of(&mut self, filesystem: &Arc<dyn FileSystem>) -> Result<u32, Why> {
+        let known = (self.know)(filesystem, false)?;
+        match known.is_made {
+            true => Err(Why::Value(MADE)),
+            false => Ok(known.number),
+        }
     }
 
     /// Puts everything into `record`. The next filesystem without a disk gets
