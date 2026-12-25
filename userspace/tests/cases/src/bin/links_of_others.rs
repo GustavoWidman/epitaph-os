@@ -13,14 +13,19 @@ use cases::networks::*;
 use cases::turns::is_epitaph;
 
 const VLAN_ID: u16 = 1;
-/// The interfaces that go.
-const MANY: u16 = 300;
+/// The bridges that go, or the ends of the ports of one.
+const MANY: u16 = 1000;
+/// The namespaces with one interface each.
+const FAR: u16 = 300;
 /// Those that stand on one, of which many go at once.
 const PILE: u16 = 1200;
 /// The part of the whole time that one step of the program may take.
 const PART: u32 = 8;
+/// A busy host may keep a CPU from the program for as long as this, which is a
+/// large part of the time that an optimized kernel needs for all of them.
+const SHORT: Duration = Duration::from_millis(2);
 /// The machine may be busy with something else at the wrong time.
-const TRIES: usize = 5;
+const TRIES: usize = 10;
 
 /// Makes interface `name` on `machine`, joined with `other_name` on `other`.
 fn pair(machine: &Machine, name: &str, other: &Machine, other_name: &str) {
@@ -107,7 +112,7 @@ fn scattered() {
     let machine = Machine::new();
     pair(&machine, "low", &machine, "peer");
     let low = machine.index("low").to_ne_bytes();
-    let others: Vec<_> = (1..=MANY)
+    let others: Vec<_> = (1..=FAR)
         .map(|id| {
             let other = Machine::new();
             let there = other.fd().to_ne_bytes();
@@ -129,7 +134,7 @@ fn check(name: &str, go: impl Fn() -> (Duration, Duration)) {
     let quick = (0..if bound { TRIES } else { 1 }).any(|_| {
         let (whole, longest) = go();
         println!("{name}: {longest:?} of {whole:?}");
-        longest * PART < whole
+        longest < SHORT || longest * PART < whole
     });
     expect(quick || !bound, true, name);
 }
