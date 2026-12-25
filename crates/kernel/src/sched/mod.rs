@@ -1004,6 +1004,7 @@ fn schedule() {
 fn switch(yields: bool) {
     let interrupts = CurrentArch::cpu().disable_interrupts();
     sync::check_spinlocks();
+    smp::check_kicks();
     let cpu = percpu::this();
     cpu.doorbells.release();
     let mut sched = cpu.sched.lock();

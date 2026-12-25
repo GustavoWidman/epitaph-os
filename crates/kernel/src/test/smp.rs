@@ -27,7 +27,7 @@ use crate::{
         user::{AddressSpace, Backing, Placement, Protection, Sharing, VmaName},
         PhysAddr, VirtAddr, PAGE_SIZE,
     },
-    percpu::{self, CpuSet},
+    percpu::{self, CpuSet, PerCpu},
     poll::Head,
     profile::Interrupted,
     psi,
@@ -69,6 +69,7 @@ pub(super) const TESTS: &[Test] = &[
     ("idle_watch", idle_watch),
     ("sampler_waits", sampler_waits),
     ("held_kicks", held_kicks),
+    ("gathered_kicks", gathered_kicks),
     ("wakes_with_held_kicks", wakes_with_held_kicks),
     ("sleepy_mutex", sleepy_mutex),
     ("sleepy_mutex_in_order", sleepy_mutex_in_order),
@@ -1309,17 +1310,21 @@ fn failed_try() -> TestResult {
     check(taken, "a free lock could not be taken")
 }
 
-/// IPIs go out once the last of those that hold them back is gone, and those
-/// whose sender waits for the answer at once.
-fn held_kicks() -> TestResult {
-    const TRIES: usize = 20;
+/// How often the tests of IPIs look, as something else may send the CPU one too.
+const KICKS: usize = 20;
+
+/// Runs `test` on one CPU with the block of another one, where a thread runs
+/// meanwhile and takes interrupts. One that is idle may watch for word, and
+/// takes none then. Does nothing with one CPU.
+pub(super) fn beside_a_busy_cpu(
+    test: impl FnOnce(&'static PerCpu) -> TestResult + Send + 'static,
+) -> TestResult {
     let mut online = percpu::online().iter();
     let (Some(one), Some(two)) = (online.next(), online.next()) else {
         return Ok(());
     };
     let over = Arc::new(AtomicBool::new(false));
     let join = Join::new();
-    // A CPU that is idle may watch for word, and takes no interrupt then.
     let ends = over.clone();
     let runs = Arc::new(AtomicBool::new(false));
     let is_up = runs.clone();
@@ -1331,40 +1336,84 @@ fn held_kicks() -> TestResult {
         Ok(())
     })?;
     join.spawn_on(only(one), move || {
-        let result = (|| {
-            check(
-                spin_until(|| runs.load(Ordering::Acquire)),
-                "the other thread does not run",
-            )?;
-            let cpu = percpu::get(two).ok_or("a CPU that is up has no block")?;
-            let taken = || irq::count::kicks(two);
-            let mut waits = false;
-            // Something else may send that CPU one meanwhile.
-            for _ in 0..TRIES {
-                let before = taken();
-                let outer = smp::hold_kicks();
-                let inner = smp::hold_kicks();
-                smp::kick(cpu);
-                drop(inner);
-                let end = time::now() + Duration::from_millis(2);
-                while time::now() < end {
-                    spin_loop();
-                }
-                let early = taken();
-                drop(outer);
-                check(spin_until(|| taken() > early), "a held IPI never came")?;
-                waits |= early == before;
-                let _held = smp::hold_kicks();
-                let before = taken();
-                smp::kick_now(cpu);
-                check(spin_until(|| taken() > before), "an urgent IPI was held")?;
-            }
-            check(waits, "an IPI went out while it was held back")
-        })();
+        let result = check(
+            spin_until(|| runs.load(Ordering::Acquire)),
+            "the other thread does not run",
+        )
+        .and_then(|()| percpu::get(two).ok_or("a CPU that is up has no block"))
+        .and_then(test);
         over.store(true, Ordering::Release);
         result
     })?;
     join.wait(2)
+}
+
+/// Lets time pass in which an IPI would come.
+fn give_time() {
+    let end = time::now() + Duration::from_millis(2);
+    while time::now() < end {
+        spin_loop();
+    }
+}
+
+/// IPIs go out once the last of those that hold them back is gone, and those
+/// whose sender waits for the answer at once.
+fn held_kicks() -> TestResult {
+    beside_a_busy_cpu(|cpu| {
+        let taken = || irq::count::kicks(cpu.id);
+        let mut waits = false;
+        for _ in 0..KICKS {
+            let before = taken();
+            let outer = smp::hold_kicks();
+            let inner = smp::hold_kicks();
+            smp::kick(cpu);
+            drop(inner);
+            give_time();
+            let early = taken();
+            drop(outer);
+            check(spin_until(|| taken() > early), "a held IPI never came")?;
+            waits |= early == before;
+            let _held = smp::hold_kicks();
+            let before = taken();
+            smp::kick_now(cpu);
+            check(spin_until(|| taken() > before), "an urgent IPI was held")?;
+        }
+        check(waits, "an IPI went out while it was held back")
+    })
+}
+
+/// IPIs that are gathered with interrupts on go out as one, at the end or with
+/// the next interrupt.
+fn gathered_kicks() -> TestResult {
+    beside_a_busy_cpu(|cpu| {
+        let taken = || irq::count::kicks(cpu.id);
+        let mut once = false;
+        for _ in 0..KICKS {
+            let before = taken();
+            let gathered = smp::gather_kicks();
+            for _ in 0..8 {
+                // As a wakeup does.
+                let _held = smp::hold_kicks();
+                smp::kick(cpu);
+            }
+            drop(gathered);
+            check(spin_until(|| taken() > before), "gathered IPIs never came")?;
+            give_time();
+            once |= taken() == before + 1;
+            let _gathered = smp::gather_kicks();
+            let enabled = CurrentArch::cpu().disable_interrupts();
+            smp::kick(cpu);
+            let waits = smp::has_waiting_kicks();
+            CurrentArch::cpu().restore_interrupts(enabled);
+            check(waits, "an IPI was not put off")?;
+            // The timer of this CPU comes at each tick.
+            check(
+                spin_until(|| !smp::has_waiting_kicks()),
+                "an interrupt left an IPI waiting",
+            )?;
+        }
+        check(once, "gathered IPIs did not go out as one")
+    })
 }
 
 /// Two CPUs wake each other through a list of watchers, from a thread and from

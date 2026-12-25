@@ -51,6 +51,7 @@ use crate::{
     irq,
     namespace::Net,
     sched::timer::{self, Expiry, TimerKey},
+    smp,
 };
 
 /// Router solicitations an interface sends when it comes up, and how far
@@ -78,8 +79,10 @@ pub fn receive(port: &Port, frame: Payload, offload: &vnet::Header) {
 /// it did not check, or the card. A frame with a wrong one arrives by itself.
 ///
 /// Each goes all the way to its socket on the CPU's interrupt stack, also from
-/// the thread of a card, and interrupts come in between them.
+/// the thread of a card, and interrupts come in between them. A program on
+/// another CPU that they wake is told once of all.
 pub fn receive_all(port: &Port, frames: impl ExactSizeIterator<Item = (Payload, vnet::Header)>) {
+    let _kicks = smp::gather_kicks();
     if frames.len() < 2 || !port.merges() {
         for (frame, offload) in frames {
             irq::with_room(|| receive(port, frame, &offload));
