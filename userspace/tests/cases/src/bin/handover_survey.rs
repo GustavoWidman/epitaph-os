@@ -7,7 +7,7 @@ use std::ffi::{c_int, c_ulong};
 use std::fs::{self, File};
 use std::io::Read;
 use std::net::UdpSocket;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::{fs::PermissionsExt, net::UnixListener, process::CommandExt};
 use std::process::{Command, Stdio};
 use std::thread::sleep;
@@ -35,6 +35,7 @@ use cases::{
 const FILE: &str = "/sys/kernel/epitaph_handover";
 /// `BPF_PROG_TYPE_SOCKET_FILTER`
 const SOCKET_FILTER: u32 = 1;
+const LOCK_EX: u64 = 2;
 const PR_SET_SECCOMP: u64 = 22;
 const SECCOMP_MODE_STRICT: u64 = 1;
 /// What the record has a place for, whatever filesystem that is on. Sockets are
@@ -378,6 +379,23 @@ fn look_at_network() {
 /// A file remembers who opened it, and the record has no other user namespace.
 fn look_at_openers() {
     let own = std::process::id();
+    let taken = opened_by_another();
+    let line = format!(
+        "descriptor {} was opened by somebody that the next kernel does not know",
+        taken.as_raw_fd()
+    );
+    let is_told = || lines(own).contains(&line);
+    if !is_told() {
+        fail(format!("{line}: that should be in {:?}", lines(own)));
+    }
+    drop(taken);
+    if is_told() {
+        fail(format!("{line}, after it was closed"));
+    }
+}
+
+/// A file that a child opened within a user namespace of its own.
+fn opened_by_another() -> OwnedFd {
     let (here, there) = turns();
     let child = sys::spawn(|| {
         must(unshare(CLONE_NEWUSER), "a user namespace");
@@ -395,16 +413,8 @@ fn look_at_openers() {
     here.give();
     sys::wait(child);
     cases::supervise::close(pidfd as i32);
-    let line =
-        format!("descriptor {taken} was opened by somebody that the next kernel does not know");
-    let is_told = || lines(own).contains(&line);
-    if !is_told() {
-        fail(format!("{line}: that should be in {:?}", lines(own)));
-    }
-    cases::supervise::close(taken as i32);
-    if is_told() {
-        fail(format!("{line}, after it was closed"));
-    }
+    // SAFETY: the descriptor is nobody else's.
+    unsafe { OwnedFd::from_raw_fd(taken as i32) }
 }
 
 /// A timer on the CPU time of a process that is gone never runs out, and no
@@ -459,6 +469,22 @@ fn look_at_sockets() {
     drop(inet);
     let line = format!("a file on its way through descriptor {number} leads to {inode}");
     look_for(&on_way, &[&line]);
+
+    let path = "/tmp/handover-survey-lock";
+    let locked = OwnedFd::from(File::create(path).unwrap());
+    fs::remove_file(path).unwrap();
+    must(
+        call(Sys::flock, [locked.as_raw_fd() as u64, LOCK_EX]),
+        "flock",
+    );
+    send_files(&other, b".", &[&locked]);
+    drop(locked);
+    look_for(&on_way, &[&line]);
+    send_files(&other, b".", &[&opened_by_another()]);
+    let of_another = format!(
+        "a file on its way through descriptor {number} was opened by somebody that the next kernel does not know"
+    );
+    look_for(&on_way, &[&line, &of_another]);
     drop((one, other));
 
     let path = "/tmp/handover-survey-socket";
