@@ -36,16 +36,27 @@ pub fn is_there_anew(index: u32) -> bool {
     index <= LOOPBACK
 }
 
+pub fn host(address: IpAddr) -> Host {
+    match address {
+        IpAddr::V4(v4) => Host::V4(v4.octets()),
+        IpAddr::V6(v6) => Host::V6(v6.octets()),
+    }
+}
+
+pub fn host_again(left: &Host) -> IpAddr {
+    match *left {
+        Host::V4(host) => IpAddr::V4(host.into()),
+        Host::V6(host) => IpAddr::V6(host.into()),
+    }
+}
+
 pub fn address(address: SocketAddr) -> Address {
     let (flow, scope) = match address {
         SocketAddr::V4(_) => (0, 0),
         SocketAddr::V6(v6) => (v6.flowinfo(), v6.scope_id()),
     };
     Address {
-        host: match address.ip() {
-            IpAddr::V4(v4) => Host::V4(v4.octets()),
-            IpAddr::V6(v6) => Host::V6(v6.octets()),
-        },
+        host: host(address.ip()),
         port: address.port(),
         flow,
         scope,

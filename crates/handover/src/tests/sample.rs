@@ -99,6 +99,200 @@ fn interfaces() -> Vec<Interface> {
     vec![interface(1, b"lo"), card]
 }
 
+const ROUTER: [u8; 16] = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+/// Of the prefix 2001:db8::/64.
+const PUBLIC: [u8; 16] = [0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x31];
+
+fn addresses() -> Vec<InterfaceAddress> {
+    let address = |interface, host, prefix_len, label| InterfaceAddress {
+        interface,
+        host,
+        prefix_len,
+        peer: None,
+        broadcast: None,
+        label: bytes(label),
+        scope: 0,
+        flags: 0x80,
+        protocol: 0,
+        metric: 0,
+        valid_until: None,
+        preferred_until: None,
+        temporary: None,
+        attempt: 0,
+        is_in_question: false,
+    };
+    let mut random = PUBLIC;
+    random[8..].copy_from_slice(&[0x1c, 2, 3, 4, 5, 6, 7, 8]);
+    vec![
+        InterfaceAddress {
+            peer: Some(Host::V4([192, 0, 2, 2])),
+            broadcast: Some([192, 0, 2, 255]),
+            protocol: 4,
+            metric: 77,
+            ..address(3, Host::V4([192, 0, 2, 1]), 24, b"lan0:1")
+        },
+        InterfaceAddress {
+            scope: 254,
+            protocol: 1,
+            ..address(1, Host::V6(ROUTER), 128, b"lo")
+        },
+        InterfaceAddress {
+            flags: 0x41,
+            valid_until: Some(86_406_900_000_000),
+            preferred_until: Some(14_406_900_000_000),
+            temporary: Some(TemporaryAddress {
+                public: PUBLIC,
+                created: 6_000_000_000,
+                replaced_at: Some(14_401_900_000_000),
+            }),
+            attempt: 1,
+            is_in_question: true,
+            ..address(3, Host::V6(random), 64, b"lan0")
+        },
+    ]
+}
+
+fn hop(gateway: Option<Host>, interface: u32, weight: u16) -> RouteHop {
+    RouteHop {
+        gateway,
+        interface,
+        is_on_link: false,
+        weight,
+    }
+}
+
+fn nexthops() -> Vec<Nexthop> {
+    let nexthop = |number, way| Nexthop {
+        number,
+        is_v6: false,
+        protocol: 4,
+        way,
+    };
+    let gateway = Host::V4([192, 0, 2, 254]);
+    let member = |nexthop, weight| NexthopMember { nexthop, weight };
+    vec![
+        nexthop(10, NexthopWay::Hop(hop(Some(gateway), 3, 1))),
+        Nexthop {
+            is_v6: true,
+            ..nexthop(11, NexthopWay::Hop(hop(None, 3, 1)))
+        },
+        nexthop(12, NexthopWay::Nowhere),
+        nexthop(20, NexthopWay::Group(vec![member(11, 3), member(10, 1)])),
+    ]
+}
+
+fn route(to: Host, len: u8, way: RouteWay) -> Route {
+    Route {
+        table: 254,
+        to: RoutePrefix { host: to, len },
+        kind: 1,
+        type_of_service: 0,
+        way,
+        source: None,
+        metric: 0,
+        protocol: 2,
+        scope: 0,
+        metrics: None,
+    }
+}
+
+/// As a router tells of it.
+fn advertised() -> Route {
+    let hop = hop(Some(Host::V6(ROUTER)), 3, 1);
+    Route {
+        metric: 1024,
+        protocol: 9,
+        ..route(Host::V6([0; 16]), 0, RouteWay::Hops(vec![hop]))
+    }
+}
+
+fn routes() -> Vec<Route> {
+    let gateway = |last| Some(Host::V4([192, 0, 2, last]));
+    let on_link = RouteHop {
+        is_on_link: true,
+        ..hop(gateway(253), 3, 5)
+    };
+    let hops = vec![hop(gateway(254), 3, 2), on_link];
+    let far = Host::V4([198, 51, 100, 0]);
+    let nowhere = RouteWay::Hops(vec![hop(None, 0, 1)]);
+    vec![
+        Route {
+            type_of_service: 0x10,
+            source: Some(Host::V4([192, 0, 2, 1])),
+            metric: 100,
+            protocol: 4,
+            metrics: Some(core::array::from_fn(|at| 10 * at as u32)),
+            ..route(Host::V4([0; 4]), 0, RouteWay::Hops(hops))
+        },
+        route(far.clone(), 24, RouteWay::Nexthop(20)),
+        Route {
+            kind: 7,
+            metric: 200,
+            scope: 253,
+            ..route(far, 24, nowhere)
+        },
+        advertised(),
+    ]
+}
+
+fn rule() -> RouteRule {
+    RouteRule {
+        priority: 100,
+        from: Some(RoutePrefix {
+            host: Host::V4([10, 0, 0, 0]),
+            len: 8,
+        }),
+        to: Some(RoutePrefix {
+            host: Host::V4([192, 0, 2, 128]),
+            len: 25,
+        }),
+        comes_by: Some(bytes(b"lan0")),
+        leaves_by: Some(bytes(b"gone")),
+        type_of_service: 8,
+        mark: 1,
+        mask: 3,
+        users: Some([1000, 1999]),
+        transport: 6,
+        source_ports: Some([1024, 2048]),
+        ports: Some([80, 443]),
+        marks: RuleMarks::IS_INVERTED,
+        action: RuleAction::Lookup(1000),
+        passes_over: Some(0),
+        protocol: 4,
+    }
+}
+
+fn other_rule() -> RouteRule {
+    RouteRule {
+        priority: 0,
+        from: None,
+        to: None,
+        comes_by: None,
+        leaves_by: None,
+        users: None,
+        source_ports: None,
+        ports: None,
+        marks: RuleMarks::V6,
+        action: RuleAction::Goto(32766),
+        passes_over: None,
+        ..rule()
+    }
+}
+
+fn neighbors() -> Vec<Neighbor> {
+    let neighbor = |host, is| Neighbor {
+        interface: 3,
+        host,
+        is,
+    };
+    let mac = [0x52, 0x54, 0, 7, 8, 9];
+    vec![
+        neighbor(Host::V4([192, 0, 2, 9]), NeighborIs::Permanent(mac)),
+        neighbor(Host::V4([192, 0, 2, 10]), NeighborIs::NoArp(mac)),
+        neighbor(Host::V6(PUBLIC), NeighborIs::AnsweredFor),
+    ]
+}
+
 fn run(page: u64, frame: u64, count: u32) -> Run {
     Run {
         page,
@@ -1616,6 +1810,16 @@ fn machine_and_program() -> Record {
             secret: Some([0x5a; 16]),
         }),
         interfaces: interfaces(),
+        addresses: addresses(),
+        routing: Some(Routing { last_nexthop: 12 }),
+        nexthops: nexthops(),
+        routes: routes(),
+        timed_routes: vec![TimedRoute {
+            route: advertised(),
+            until: Some(1_806_900_000_000),
+        }],
+        rules: vec![rule(), other_rule()],
+        neighbors: neighbors(),
         objects: vec![
             Object {
                 number: 1,

@@ -1,8 +1,11 @@
 //! The interfaces in the record of the programs that the next kernel goes on
-//! with: `lo` and the cards, with all that somebody set of them.
+//! with: `lo` and the cards, with all that somebody set of them, and the
+//! [paths](routes) by them.
 //!
 //! The patterns here name every field and have no `..`: whoever adds one has
 //! to see to it here.
+
+pub mod routes;
 
 use alloc::vec::Vec;
 use core::{net::Ipv6Addr, sync::atomic::Ordering};

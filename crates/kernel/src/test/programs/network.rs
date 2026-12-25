@@ -5,20 +5,28 @@ use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use core::{
     cell::Cell,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    time::Duration,
 };
 
 use abi::Errno;
 use handover::parts::{
-    Address as Place, Host, TcpAgreed, TcpAnswers, TcpChoices, TcpClock, TcpClosed, TcpConnection,
-    TcpCounts, TcpEnds, TcpError, TcpFlight, TcpMarks, TcpNewest, TcpPace, TcpPiece, TcpProbe,
-    TcpReceiving, TcpRepeat, TcpSample, TcpSending, TcpSent, TcpSettings, TcpStage, TcpState,
-    TcpStretch, TcpTimers, TcpUndo,
+    Address as Place, Host, Neighbor, NeighborIs, Routing, TcpAgreed, TcpAnswers, TcpChoices,
+    TcpClock, TcpClosed, TcpConnection, TcpCounts, TcpEnds, TcpError, TcpFlight, TcpMarks,
+    TcpNewest, TcpPace, TcpPiece, TcpProbe, TcpReceiving, TcpRepeat, TcpSample, TcpSending,
+    TcpSent, TcpSettings, TcpStage, TcpState, TcpStretch, TcpTimers, TcpUndo,
 };
 use net::{
     conf::{Whose, V4, V6},
-    nexthop::{Nexthop, Way},
-    route::{table, Action, Insert, Kind, Prefix, Route, Rule},
-    wire::ethernet::Mac,
+    neighbor::State,
+    nexthop::{self, Member, Nexthop, Way},
+    route::{
+        protocol, scope, table, Action, Hop, Insert, Interface as Named, Kind as RouteKind, Prefix,
+        Route, Rule,
+    },
+    wire::{
+        ethernet::Mac,
+        ndp::{self, RouterAdvert},
+    },
 };
 
 use crate::{
@@ -34,73 +42,21 @@ use crate::{
     namespace::Net,
     netdev::{
         self,
-        config::{record, start},
-        flags, known, links, Address, Config, Count, Device, Frame, Interface, Offloads,
+        config::{
+            record::{
+                self,
+                routes::{self, Paths},
+            },
+            start, Address, Draft,
+        },
+        flags, known, links, neighbor, Count, Device, Frame, Interface, Name, Offloads,
         ETHERNET_MTU, LOOPBACK,
     },
     test::{check, TestResult},
 };
 
-const FAR: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
-
-type Change = fn(&mut Config);
-
-/// Each changes one thing, and gets one line.
-const CHANGES: &[(&str, Change)] = &[
-    (
-        "the network interface lo has the address 198.51.100.7/24",
-        |config| {
-            let name = config.links[0].interface.name;
-            let address = Address::permanent(LOOPBACK, name, FAR, 24);
-            config.addresses.push(address);
-        },
-    ),
-    (
-        "the network interface lo lacks the address 127.0.0.1/8",
-        |config| {
-            config.addresses.retain(|it| !it.addr.is_ipv4());
-        },
-    ),
-    ("somebody changed the routes of the network", |config| {
-        let _ = config.routes.insert(to_far(), Insert::ADD);
-    }),
-    ("somebody changed the rules for routes", |config| {
-        let rule = Rule::new(100, Action::Lookup(table::MAIN));
-        config.routes.rules_mut(true).add(rule);
-    }),
-    ("somebody changed the rules for routes", |config| {
-        let _ = config.routes.rules_mut(false).remove(|_| true);
-    }),
-    ("there are nexthop objects", |config| {
-        let nexthop = Nexthop {
-            id: 1,
-            v6: false,
-            protocol: 0,
-            way: Way::Blackhole,
-        };
-        let _ = config.nexthops.insert(nexthop, true, false);
-    }),
-    ("the machine answers for neighbors", |config| {
-        config.proxies.push((LOOPBACK, FAR));
-    }),
-];
-
-fn to_far() -> Route {
-    let to = Prefix::masked(FAR, 24).expect("a prefix");
-    Route {
-        oif: LOOPBACK,
-        ..Route::new(table::MAIN, to, Kind::Unicast)
-    }
-}
-
 pub fn what_somebody_set_up_is_named() -> TestResult {
     check_lines("nobody set up", &start::changes(), &[])?;
-    for &(line, change) in CHANGES {
-        let mut config = (*Net::INITIAL.config()).clone();
-        change(&mut config);
-        check_lines(line, &config.changes(), &[line])?;
-    }
-
     let lo = Net::INITIAL.config();
     let lo = &lo.links[0].interface;
     let set_handle = |handle| lo.discipline(0, |it| it.queue.handle = handle);
@@ -110,6 +66,241 @@ pub fn what_somebody_set_up_is_named() -> TestResult {
     let queue = "the network interface lo has a queue of tc";
     check_lines("tc", &lines, &[queue])?;
     check_lines("nobody set up any more", &start::changes(), &[])
+}
+
+/// Addresses, routes, rules, nexthops and proxies of every sort get to their
+/// place in a record and back. The configuration that has them is never
+/// published.
+pub fn paths_are_the_same_again() -> TestResult {
+    let net = &Net::INITIAL;
+    let card = netdev::add_ethernet(Arc::new(Nowhere), MAC, ETHERNET_MTU, ETHERNET_MTU);
+    let index = card.index;
+    let far = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88));
+    neighbor::set(&card, far, OTHER_MAC, State::Permanent);
+    let paths = with_each_refused(8, routes::recorded);
+    let mut result = Err("the network does not change");
+    let _ = net.change(|draft| {
+        result = match set_paths(draft, index) {
+            Ok(()) => have_paths_go_and_come_back(draft),
+            Err(_) => Err("cannot set up addresses and routes"),
+        };
+        Err::<(), _>(Errno::ECANCELED)
+    });
+    links::unplug(&card.port);
+    result?;
+    let set = Neighbor {
+        interface: index,
+        host: Host::V4([198, 51, 100, 88]),
+        is: NeighborIs::Permanent(OTHER_MAC.0),
+    };
+    check(paths?.neighbors.contains(&set), "a neighbor is lost")?;
+    let is_gone = Net::INITIAL.config().link(card.index).is_none();
+    check(is_gone, "the card does not go")
+}
+
+fn have_paths_go_and_come_back(draft: &mut Draft) -> TestResult {
+    let routes = |draft: &Draft| {
+        let mut routes = Vec::new();
+        let tables = &draft.config().routes;
+        for (id, v6) in tables.ids(0).flat_map(|id| [(id, false), (id, true)]) {
+            tables.each(id, v6, None, |_, route| {
+                routes.push(route.clone());
+                true
+            });
+        }
+        routes
+    };
+    // Of all lists, of the names of addresses and rules, of the hops of the
+    // routes and of the members of a group.
+    let left = with_each_refused(20, || draft.config().recorded_paths())?;
+    let before = routes(draft);
+    let record = |paths: Paths| {
+        let mut record = super::machine();
+        paths.add_to(&mut record);
+        record
+    };
+    let nothing = Paths {
+        addresses: Vec::new(),
+        routing: Routing { last_nexthop: 0 },
+        nexthops: Vec::new(),
+        routes: Vec::new(),
+        timed_routes: Vec::new(),
+        rules: Vec::new(),
+        neighbors: Vec::new(),
+    };
+    for (paths, what) in [
+        (&nothing, "something stays of the network"),
+        (&left, "the network is not as it was"),
+    ] {
+        let taken = draft.take_paths_again(&record(paths.clone()));
+        taken.map_err(|_| "a record of addresses and routes is refused")?;
+        let found = draft.config().recorded_paths();
+        let found = found.map_err(|_| "no memory for a record")?;
+        if found != *paths {
+            log!(Error, "ktest: {found:?} and not {paths:?}");
+            return Err(what);
+        }
+    }
+    check(routes(draft) == before, "the routes lead elsewhere")
+}
+
+/// Sets up one of each sort by the card `index`, which comes up for that.
+fn set_paths(draft: &mut Draft, index: u32) -> Result<(), Errno> {
+    let v4 = |last| IpAddr::V4(Ipv4Addr::new(198, 51, 100, last));
+    let v6 = |last| IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 1, last));
+    let far = |last| {
+        let host = IpAddr::V4(Ipv4Addr::new(203, 0, 113, last));
+        Prefix::new(host, 32).ok_or(Errno::EINVAL)
+    };
+    let far6 = |group| {
+        let host = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, group, 0, 0, 0, 0, 0));
+        Prefix::new(host, 48).ok_or(Errno::EINVAL)
+    };
+    let hop = |gateway, weight| Hop {
+        gateway: Some(gateway),
+        oif: index,
+        onlink: weight == 2,
+        weight,
+    };
+    let route = |to, kind| Route {
+        oif: index,
+        protocol: protocol::STATIC,
+        ..Route::new(table::MAIN, to, kind)
+    };
+
+    draft.configure_v6(Whose::Interface(index), V6::UseTempaddr, 2)?;
+    draft.set_flags(index, flags::MULTICAST | flags::UP)?;
+    let label = Name::new(b"card:1").ok_or(Errno::EINVAL)?;
+    let first = Address::permanent(index, label, v4(1), 24);
+    let mut add = |set: fn(&mut Address)| {
+        let mut address = first;
+        set(&mut address);
+        draft.add_address(address)
+    };
+    add(|address| {
+        address.broadcast = Some(Ipv4Addr::new(198, 51, 100, 255));
+        address.metric = 7;
+    })?;
+    add(|address| {
+        address.addr = Ipv4Addr::new(198, 51, 100, 2).into();
+        address.flags = 0;
+        address.valid_until = Some(now() + Duration::from_secs(1000));
+        address.preferred_until = Some(now() + Duration::from_secs(500));
+    })?;
+    add(|address| {
+        address.addr = Ipv4Addr::new(198, 51, 100, 130).into();
+        address.peer = Some(Ipv4Addr::new(203, 0, 113, 1).into());
+        address.prefix_len = 32;
+    })?;
+    // It brings an address for good and one for some time, and two routes.
+    let advert = RouterAdvert {
+        hop_limit: 64,
+        managed: false,
+        other: false,
+        lifetime: 1800,
+        reachable_time: 0,
+        retrans_timer: 0,
+        source: Some(OTHER_MAC),
+        mtu: None,
+        prefixes: vec![ndp::Prefix {
+            prefix: Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, 0),
+            len: 64,
+            on_link: true,
+            autonomous: true,
+            valid: 86_400,
+            preferred: 14_400,
+        }],
+    };
+    draft.router_advert(index, Ipv6Addr::LOCALHOST, &advert, now());
+
+    let nexthop = |id, v6, way| Nexthop {
+        id,
+        v6,
+        protocol: protocol::STATIC,
+        way,
+    };
+    let member = |id, weight| Member { id, weight };
+    let group = Way::Group([member(20, 3), member(10, 1)].into());
+    for nexthop in [
+        nexthop(10, false, Way::Hop(hop(v4(9), 1))),
+        nexthop(20, true, Way::Hop(hop(v6(9), 1))),
+        nexthop(30, false, Way::Blackhole),
+        nexthop(40, false, group),
+    ] {
+        draft
+            .add_nexthop(nexthop, true, false, |_, _| Ok::<_, nexthop::Error>(()))
+            .map_err(|_| Errno::EINVAL)?;
+    }
+    draft.take_nexthop_id();
+
+    let mut several = route(far(2)?, RouteKind::Unicast);
+    several.set_hops(&[hop(v4(7), 5), hop(v4(8), 2)]);
+    several.set_metrics(core::array::from_fn(|at| at as u32));
+    several.prefsrc = Some(v4(2));
+    let mut routes = vec![several];
+    for (last, id) in [(3, 30), (4, 40)] {
+        let mut by = route(far(last)?, RouteKind::Unicast);
+        let leads = draft.config().nexthops.leads(id).ok_or(Errno::ENOENT)?;
+        by.follow(id, leads, LOOPBACK);
+        routes.push(by);
+    }
+    for (last, kind) in [(5, RouteKind::Unreachable), (6, RouteKind::Throw)] {
+        routes.push(Route {
+            oif: 0,
+            tos: 0x10,
+            table: 1000,
+            scope: scope::LINK,
+            ..route(far(last)?, kind)
+        });
+    }
+    // The last two of these become one.
+    for (gateway, metric) in [(1, 9), (2, 5), (3, 5)] {
+        routes.push(Route {
+            gateway: Some(v6(gateway)),
+            metric,
+            ..route(far6(1)?, RouteKind::Unicast)
+        });
+    }
+    let ends = route(far6(2)?, RouteKind::Unicast);
+    routes.push(ends.clone());
+    for route in routes {
+        draft.add_route(route, Insert::APPEND)?;
+    }
+    draft.set_route_end(ends, Some(600), now());
+
+    let named = |name: &[u8]| -> Result<Named, Errno> {
+        let name = Name::new(name).ok_or(Errno::EINVAL)?.padded();
+        Ok(Named { name, index: 0 })
+    };
+    let rule = Rule {
+        src: Some(far(0)?),
+        dst: Some(far(9)?),
+        iif: Some(named(b"lo")?),
+        oif: Some(named(b"gone")?),
+        tos: 8,
+        mark: 1,
+        mask: 3,
+        uids: Some((1000, 1999)),
+        ip_protocol: 6,
+        sports: Some((1024, 2048)),
+        dports: Some((80, 443)),
+        invert: true,
+        suppress_prefix: Some(0),
+        protocol: protocol::STATIC,
+        ..Rule::new(100, Action::Lookup(1000))
+    };
+    draft.add_rule(false, rule);
+    for action in [
+        Action::Goto(32766),
+        Action::Nop,
+        Action::Blackhole,
+        Action::Unreachable,
+        Action::Prohibit,
+    ] {
+        draft.add_rule(true, Rule::new(200, action));
+    }
+    draft.add_proxy(index, v4(77))?;
+    draft.add_proxy(index, v6(77))
 }
 
 /// All that somebody set of a card is there when another kernel finds it, and

@@ -2121,9 +2121,105 @@ fn interfaces_have_the_settings_that_there_are() {
 #[test]
 fn interfaces_have_what_all_have() {
     let mut record = sample::x86();
+    record.routing = None;
+    let read = parse(&bytes_of(&record).0).map_err(|error| error.to_string());
+    assert_eq!(read, Err("routing: not there once".to_string()));
     record.all_interfaces = None;
     let read = parse(&bytes_of(&record).0).map_err(|error| error.to_string());
     assert_eq!(read, Err("interfaces: not there once".to_string()));
     record.interfaces.clear();
     assert_eq!(parse(&bytes_of(&record).0), Ok(record));
+}
+
+#[test]
+fn addresses_and_neighbors_are_of_interfaces() {
+    let with = |at: usize, change: fn(&mut InterfaceAddress)| {
+        after(|record| change(&mut record.addresses[at]))
+    };
+    let no_interface = "interface address: no such interface";
+    assert_eq!(with(0, |address| address.interface = 2), no_interface);
+    let too_long = "interface address: a prefix that is too long";
+    assert_eq!(with(0, |address| address.prefix_len = 32), "fits");
+    assert_eq!(with(0, |address| address.prefix_len = 33), too_long);
+    assert_eq!(with(1, |address| address.prefix_len = 129), too_long);
+    let two = "interface address: addresses of two families";
+    let peer = Some(Host::V4([192, 0, 2, 2]));
+    assert_eq!(after(|record| record.addresses[1].peer = peer), two);
+    assert_eq!(with(1, |address| address.broadcast = Some([1; 4])), two);
+    assert_eq!(with(0, |address| address.is_in_question = true), two);
+    let no_name = "interface address: a name that is too long or empty";
+    assert_eq!(with(0, |address| address.label.0.clear()), no_name);
+    let no_neighbor = after(|record| record.neighbors[1].interface = 0);
+    assert_eq!(no_neighbor, "neighbor: no such interface");
+}
+
+#[test]
+fn routes_lead_somewhere() {
+    let with = |change: fn(&mut Route)| after(|record| change(&mut record.routes[0]));
+    let hop = |change: fn(&mut RouteHop)| {
+        after(|record| match &mut record.routes[0].way {
+            RouteWay::Hops(hops) => change(&mut hops[1]),
+            RouteWay::Nexthop(_) => panic!("a sample with another way"),
+        })
+    };
+    let past = "route: bits past the end of a prefix";
+    assert_eq!(with(|route| route.to.host = Host::V4([1, 0, 0, 0])), past);
+    assert_eq!(
+        with(|route| route.to.len = 33),
+        "route: a prefix that is too long"
+    );
+    let whole = |route: &mut Route| {
+        (route.to.host, route.to.len) = (Host::V4([255; 4]), 32);
+    };
+    assert_eq!(with(whole), "fits");
+    let whole_v6 = after(|record| {
+        let to = &mut record.routes[3].to;
+        (to.host, to.len) = (Host::V6([255; 16]), 128);
+    });
+    assert_eq!(whole_v6, "fits");
+    let no_kind = "route: of no kind that there is";
+    assert_eq!(with(|route| route.kind = 0), no_kind);
+    assert_eq!(with(|route| route.kind = 10), no_kind);
+    assert_eq!(
+        with(|route| route.source = Some(Host::V6([0; 16]))),
+        "route: addresses of two families"
+    );
+    let none = with(|route| route.way = RouteWay::Hops(Vec::new()));
+    assert_eq!(none, "route: no way to go");
+    assert_eq!(hop(|hop| hop.interface = 2), "route: no such interface");
+    assert_eq!(
+        hop(|hop| hop.weight = 0),
+        "route: a hop that nothing goes by"
+    );
+    let none = with(|route| route.way = RouteWay::Nexthop(13));
+    assert_eq!(none, "route: no such nexthop");
+    let timed = after(|record| record.timed_routes[0].route.kind = 0);
+    assert_eq!(timed, "timed route: of no kind that there is");
+}
+
+#[test]
+fn nexthops_lead_somewhere() {
+    let with = |members: &[u32]| {
+        let member = |&nexthop| NexthopMember { nexthop, weight: 1 };
+        let members = members.iter().map(member).collect();
+        after(|record| record.nexthops[3].way = NexthopWay::Group(members))
+    };
+    assert_eq!(with(&[12]), "fits");
+    assert_eq!(with(&[]), "nexthop: a group of none");
+    assert_eq!(with(&[10, 13]), "nexthop: no such nexthop");
+    assert_eq!(with(&[10, 20]), "nexthop: a group in a group");
+    let nowhere = "nexthop: one of a group that leads nowhere";
+    assert_eq!(with(&[10, 12]), nowhere);
+    let again = after(|record| record.nexthops[1].number = 10);
+    assert_eq!(again, "nexthop: numbers out of order");
+}
+
+#[test]
+fn rules_are_of_one_family() {
+    let of_v6 = after(|record| record.rules[0].marks = RuleMarks::V6);
+    assert_eq!(of_v6, "rule for routes: addresses of two families");
+    let past = after(|record| record.rules[0].to.as_mut().unwrap().len = 24);
+    assert_eq!(past, "rule for routes: bits past the end of a prefix");
+    let no_name = after(|record| record.rules[0].leaves_by = Some(Bytes(vec![b'a'; 16])));
+    assert_eq!(no_name, "rule for routes: a name that is too long or empty");
 }

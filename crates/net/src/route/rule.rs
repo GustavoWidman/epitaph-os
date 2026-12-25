@@ -248,7 +248,7 @@ impl Rules {
         rules
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &Rule> {
+    pub fn iter(&self) -> impl Iterator<Item = &Rule> + Clone {
         self.list.iter()
     }
 

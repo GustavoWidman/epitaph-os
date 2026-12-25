@@ -839,7 +839,6 @@ pub fn init() {
     let net = &Net::INITIAL;
     add_loopback(net);
     let _ = net.change(|draft| draft.set_flags(LOOPBACK, flags::UP));
-    config::start::keep(net);
 }
 
 /// Adds the `lo` of a new network namespace, down.

@@ -7,7 +7,7 @@ use net::pieces::Pieces;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Temporary {
     pub public: Ipv6Addr,
-    created: net::Instant,
+    pub created: net::Instant,
     pub regenerate: Option<net::Instant>,
 }
 

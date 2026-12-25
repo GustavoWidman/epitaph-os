@@ -6,12 +6,13 @@ use crate::{
     parts::{
         Aarch64Registers, Autofs, AutofsFiles, Clock, Credentials, Descriptors, DiskFilesystem,
         Epoll, EventFd, File, Gone, Group, GroupFile, GroupOpening, Groups, Handlers, Heard,
-        Interests, Interface, Interfaces, KernelFilesystem, Lease, Locks, Log, LogReader, Machine,
-        MappedFile, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames, Messages, Mount,
-        MountedFilesystem, NamedFile, Network, NextNumbers, Object, Owner, Payers, Pipe, Places,
-        Process, ProcessTimer, Run, Runs, Setting, Space, TcpClosed, TcpConnection, TcpSocket,
-        Terminal, Thread, TimerFd, UnixSocket, Unread, VariableFile, Waiting, Watches,
-        X86Registers, READS,
+        Interests, Interface, InterfaceAddress, Interfaces, KernelFilesystem, Lease, Locks, Log,
+        LogReader, Machine, MappedFile, MemoryAttributes, MemoryFilesystem, MemoryInodes,
+        MemoryNames, Messages, Mount, MountedFilesystem, NamedFile, Neighbor, Network, NextNumbers,
+        Nexthop, Object, Owner, Payers, Pipe, Places, Process, ProcessTimer, Route, RouteRule,
+        Routing, Run, Runs, Setting, Space, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread,
+        TimedRoute, TimerFd, UnixSocket, Unread, VariableFile, Waiting, Watches, X86Registers,
+        READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -35,6 +36,14 @@ pub struct Record {
     pub all_interfaces: Option<Interfaces>,
     /// In the order of their numbers, `lo` first.
     pub interfaces: Vec<Interface>,
+    pub addresses: Vec<InterfaceAddress>,
+    /// There if there are interfaces.
+    pub routing: Option<Routing>,
+    pub nexthops: Vec<Nexthop>,
+    pub routes: Vec<Route>,
+    pub timed_routes: Vec<TimedRoute>,
+    pub rules: Vec<RouteRule>,
+    pub neighbors: Vec<Neighbor>,
     pub objects: Vec<Object>,
     pub spaces: Vec<Space>,
     pub runs: Vec<Runs>,
@@ -124,6 +133,13 @@ impl Record {
             network: None,
             all_interfaces: None,
             interfaces: Vec::new(),
+            addresses: Vec::new(),
+            routing: None,
+            nexthops: Vec::new(),
+            routes: Vec::new(),
+            timed_routes: Vec::new(),
+            rules: Vec::new(),
+            neighbors: Vec::new(),
             objects: Vec::new(),
             spaces: Vec::new(),
             runs: Vec::new(),
@@ -210,6 +226,13 @@ impl Record {
         all(taker, self.network.as_slice())?;
         all(taker, self.all_interfaces.as_slice())?;
         all(taker, &self.interfaces)?;
+        all(taker, &self.addresses)?;
+        all(taker, self.routing.as_slice())?;
+        all(taker, &self.nexthops)?;
+        all(taker, &self.routes)?;
+        all(taker, &self.timed_routes)?;
+        all(taker, &self.rules)?;
+        all(taker, &self.neighbors)?;
         all(taker, &self.objects)?;
         all(taker, &self.spaces)?;
         all(taker, &self.runs)?;
@@ -275,7 +298,7 @@ impl Record {
         check_sum(pieces.clone(), sum)?;
         check_companions(
             &self.interfaces,
-            &self.all_interfaces,
+            (&self.all_interfaces, &self.routing),
             &self.mounts,
             &self.next_numbers,
         )?;
@@ -378,6 +401,13 @@ pub(crate) struct Parts {
     networks: Vec<Network>,
     all_interfaces: Vec<Interfaces>,
     interfaces: Vec<Interface>,
+    addresses: Vec<InterfaceAddress>,
+    routing: Vec<Routing>,
+    nexthops: Vec<Nexthop>,
+    routes: Vec<Route>,
+    timed_routes: Vec<TimedRoute>,
+    rules: Vec<RouteRule>,
+    neighbors: Vec<Neighbor>,
     objects: Vec<Object>,
     spaces: Vec<Space>,
     runs: Vec<Runs>,
@@ -441,6 +471,13 @@ impl Parts {
             Network::KIND => push(&mut self.networks, found),
             Interfaces::KIND => push(&mut self.all_interfaces, found),
             Interface::KIND => push(&mut self.interfaces, found),
+            InterfaceAddress::KIND => push(&mut self.addresses, found),
+            Routing::KIND => push(&mut self.routing, found),
+            Nexthop::KIND => push(&mut self.nexthops, found),
+            Route::KIND => push(&mut self.routes, found),
+            TimedRoute::KIND => push(&mut self.timed_routes, found),
+            RouteRule::KIND => push(&mut self.rules, found),
+            Neighbor::KIND => push(&mut self.neighbors, found),
             Object::KIND => push(&mut self.objects, found),
             Space::KIND => push(&mut self.spaces, found),
             Runs::KIND => push(&mut self.runs, found),
@@ -500,10 +537,11 @@ impl Parts {
         let (log, network) = (one(self.logs)?, one(self.networks)?);
         let groups = one(self.groups)?;
         let all_interfaces = one(self.all_interfaces)?;
+        let routing = one(self.routing)?;
         let next_numbers = one(self.next_numbers)?;
         check_companions(
             &self.interfaces,
-            &all_interfaces,
+            (&all_interfaces, &routing),
             &self.mounts,
             &next_numbers,
         )?;
@@ -517,7 +555,14 @@ impl Parts {
             group_files: self.group_files,
             network,
             all_interfaces,
+            routing,
             interfaces: self.interfaces,
+            addresses: self.addresses,
+            nexthops: self.nexthops,
+            routes: self.routes,
+            timed_routes: self.timed_routes,
+            rules: self.rules,
+            neighbors: self.neighbors,
             objects: self.objects,
             spaces: self.spaces,
             runs: self.runs,
@@ -597,12 +642,15 @@ fn one<T: Section>(mut sections: Vec<T>) -> Result<Option<T>, Error> {
 /// Fails if interfaces or mounts are without what comes once with all of them.
 fn check_companions(
     interfaces: &[Interface],
-    shared: &Option<Interfaces>,
+    (shared, routing): (&Option<Interfaces>, &Option<Routing>),
     mounts: &[Mount],
     next_numbers: &Option<NextNumbers>,
 ) -> Result<(), Error> {
     if !interfaces.is_empty() && shared.is_none() {
         return Err(NOT_ONCE.of(Interfaces::NAME));
+    }
+    if !interfaces.is_empty() && routing.is_none() {
+        return Err(NOT_ONCE.of(Routing::NAME));
     }
     match !mounts.is_empty() && next_numbers.is_none() {
         true => Err(NOT_ONCE.of(NextNumbers::NAME)),
