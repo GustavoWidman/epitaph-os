@@ -103,12 +103,12 @@ fn go_on(record: Record, vfs: &Vfs) {
         };
         vdso::keep(arrived.objects.kept());
         pid::set_next(record.machine.next_pid);
-        arrived.enter(&record)
+        arrived.enter()
     };
     #[cfg(feature = "handover")]
-    let (threads, taken) = mm::taken::by(make);
+    let (entered, taken) = mm::taken::by(make);
     #[cfg(not(feature = "handover"))]
-    let threads = make();
+    let entered = make();
     let took = time::now().saturating_duration_since(start);
     let left = mm::stats().free_bytes;
     let counted = pages_to_make(&record) * PAGE_SIZE as u64;
@@ -117,7 +117,7 @@ fn go_on(record: Record, vfs: &Vfs) {
         "Epitaph goes on with {} processes and {} threads, made in {} us, \
          with {} KiB counted for them and {} KiB left",
         record.processes.len(),
-        threads.len(),
+        entered.threads.len(),
         took.as_micros(),
         counted / 1024,
         left / 1024
@@ -129,8 +129,9 @@ fn go_on(record: Record, vfs: &Vfs) {
         taken * PAGE_SIZE / 1024,
         counted / 1024
     );
+    entered.set_timers(&record);
     drop(record);
-    threads.iter().for_each(sched::wake);
+    entered.threads.iter().for_each(sched::wake);
 }
 
 /// A process of root's without a parent, in the address space `mm` if it is to
