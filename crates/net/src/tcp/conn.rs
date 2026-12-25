@@ -1,7 +1,7 @@
 //! The transmission control block and the segment processing of RFC 9293
 //! section 3.10.
 
-use core::{net::SocketAddr, time::Duration};
+use core::{net::SocketAddr, num::Wrapping, time::Duration};
 
 use super::{
     ack::{micros, Acks},
@@ -232,12 +232,13 @@ pub struct Connection {
 
 #[derive(Default)]
 struct Stats {
-    segs_in: u32,
-    segs_out: u32,
-    data_segs_in: u32,
-    data_segs_out: u32,
-    retransmitted: u32,
-    total_retrans: u32,
+    // These go round after 2^32 segments, as on Linux.
+    segs_in: Wrapping<u32>,
+    segs_out: Wrapping<u32>,
+    data_segs_in: Wrapping<u32>,
+    data_segs_out: Wrapping<u32>,
+    retransmitted: Wrapping<u32>,
+    total_retrans: Wrapping<u32>,
     bytes_acked: u64,
     bytes_received: u64,
     bytes_sent: u64,
@@ -856,8 +857,8 @@ impl Connection {
         self.snd_max = self.snd_end;
         self.flight.restart(self.snd_end);
         let segments = length.div_ceil(self.mss).max(1) as u32;
-        self.stats.segs_out += segments;
-        self.stats.data_segs_out += segments;
+        self.stats.segs_out += Wrapping(segments);
+        self.stats.data_segs_out += Wrapping(segments);
         self.stats.bytes_sent += length as u64;
         self.stats.bytes_acked += length as u64;
         self.stats.last_data_sent = now;
@@ -896,8 +897,8 @@ impl Connection {
             self.rearm_keepalive(now);
         }
         let segments = length.div_ceil(self.mss).max(1) as u32;
-        self.stats.segs_in += segments;
-        self.stats.data_segs_in += segments;
+        self.stats.segs_in += Wrapping(segments);
+        self.stats.data_segs_in += Wrapping(segments);
         self.stats.bytes_received += length as u64;
         self.stats.last_data_received = now;
     }
@@ -1172,7 +1173,7 @@ impl Connection {
             self.snd_nxt = self.snd_una;
         }
         self.rtt_sample = None;
-        self.stats.total_retrans += 1;
+        self.stats.total_retrans += Wrapping(1);
         self.rto_at = Some(now + self.rto());
         if self.snd_wnd == 0 && self.state.synchronized() {
             // Nothing else goes into a shut window, and the answer to this
@@ -1188,7 +1189,7 @@ impl Connection {
     /// window probes and keepalives both use it, as Linux does.
     fn send_probe(&mut self, out: &mut impl Output) {
         let header = self.header(self.snd_una - 1, Flags::ACK, 0);
-        self.stats.segs_out += 1;
+        self.stats.segs_out += Wrapping(1);
         out.send(build(&self.route(), &header, Payload::new()));
     }
 
@@ -1207,7 +1208,7 @@ impl Connection {
 
     /// Processes one segment for this connection.
     pub fn input(&mut self, now: Instant, segment: &Segment, out: &mut impl Output) -> Events {
-        self.stats.segs_in += segment.count();
+        self.stats.segs_in += Wrapping(segment.count());
         let events = match self.state {
             State::Closed => Events::NONE,
             State::SynSent => self.input_syn_sent(now, segment, out),
@@ -1755,7 +1756,7 @@ impl Connection {
 
     /// Without SACK, three acknowledgments that say nothing new mean a loss.
     fn duplicate_ack(&mut self) {
-        self.dupacks += 1;
+        self.dupacks = self.dupacks.saturating_add(1);
         if self.dupacks == 3 && self.recovery.is_none() {
             self.recover();
             self.cwnd = self.ssthresh;
@@ -1891,7 +1892,7 @@ impl Connection {
             }
             let length = payload.len();
             self.is_seen = false;
-            self.stats.data_segs_in += segment.count();
+            self.stats.data_segs_in += Wrapping(segment.count());
             self.stats.last_data_received = now;
             let sent_as = segment.size.map_or(length, |size| length.min(size.into()));
             let is_end = sent_as < self.rcv_mss as usize || segment.has(Flags::PSH);
@@ -2149,11 +2150,11 @@ impl Connection {
         let segments = length.div_ceil(size).max(1) as u32;
         let end = seq + length + usize::from(syn) + usize::from(flags.has(Flags::FIN));
         if length > 0 {
-            self.stats.data_segs_out += segments;
+            self.stats.data_segs_out += Wrapping(segments);
             self.stats.last_data_sent = now;
             if seq < self.snd_max {
-                self.stats.retransmitted += 1;
-                self.stats.total_retrans += 1;
+                self.stats.retransmitted += Wrapping(1);
+                self.stats.total_retrans += Wrapping(1);
                 self.stats.bytes_retrans += length as u64;
             } else {
                 self.stats.bytes_sent += length as u64;
@@ -2196,7 +2197,7 @@ impl Connection {
             self.ack_at = None;
             self.acks.sent(now, length > 0);
         }
-        self.stats.segs_out += segments;
+        self.stats.segs_out += Wrapping(segments);
         let mut packet = build(&self.route(), &header, payload);
         if length > size {
             packet.gso = Some(size as u16);
@@ -2235,7 +2236,7 @@ impl Connection {
                         ..header
                     };
                     self.ack_now = false;
-                    self.stats.segs_out += 1;
+                    self.stats.segs_out += Wrapping(1);
                     out.send(build(&self.route(), &header, Payload::new()));
                 }
                 return;
@@ -2436,13 +2437,13 @@ impl Connection {
             advmss: self.adv_mss,
             reordering: 3,
             rcv_space: self.config.receive_buffer as u32,
-            total_retrans: self.stats.total_retrans,
+            total_retrans: self.stats.total_retrans.0,
             bytes_acked: self.stats.bytes_acked,
             bytes_received: self.stats.bytes_received,
-            segs_out: self.stats.segs_out,
-            segs_in: self.stats.segs_in,
-            data_segs_in: self.stats.data_segs_in,
-            data_segs_out: self.stats.data_segs_out,
+            segs_out: self.stats.segs_out.0,
+            segs_in: self.stats.segs_in.0,
+            data_segs_in: self.stats.data_segs_in.0,
+            data_segs_out: self.stats.data_segs_out.0,
             snd_wnd: self.snd_wnd,
             bytes_sent: self.stats.bytes_sent,
             bytes_retrans: self.stats.bytes_retrans,
@@ -2622,6 +2623,18 @@ mod tests {
             rx.input(LATER, &last, &mut wire);
             assert_eq!((rx.state(), rx.deadline()), (ended, rx.close_at));
         }
+    }
+
+    #[test]
+    fn the_counters_of_segments_go_round() {
+        let (mut tx, mut rx) = connected(Config::default());
+        tx.stats.segs_out = Wrapping(u32::MAX);
+        rx.stats.segs_in = Wrapping(u32::MAX - 1);
+        for sent in stream(&mut tx, 4) {
+            rx.input(Instant(0), &sent, &mut Vec::new());
+        }
+        assert_eq!(tx.info(Instant(0)).segs_out, 3);
+        assert_eq!(rx.info(Instant(0)).segs_in, 2);
     }
 
     /// A receiver knows of a super-segment what it knows of the segments it is
@@ -2978,7 +2991,7 @@ mod tests {
         }
         converse(&mut tx, &mut rx, LATER, wire);
         assert_eq!(rx.readable(), length);
-        assert_eq!(tx.stats.total_retrans, 2);
+        assert_eq!(tx.stats.total_retrans.0, 2);
         assert_eq!((tx.recovery, tx.cwnd), (None, tx.ssthresh));
     }
 
@@ -2997,7 +3010,7 @@ mod tests {
         assert_eq!(tx.info(time).ca_state, 4);
         converse(&mut tx, &mut rx, time + Duration::from_millis(1), wire);
         assert_eq!(rx.readable(), 10 * tx.mss());
-        assert_eq!(tx.stats.total_retrans, 1 + 8);
+        assert_eq!(tx.stats.total_retrans.0, 1 + 8);
         // The last acknowledgment is a delayed one.
         let mut wire = Vec::new();
         rx.on_timer(time + Duration::from_secs(1), &mut wire);
