@@ -16,14 +16,17 @@ use alloc::{
 use core::sync::atomic::Ordering;
 
 use ext4::{Filesystem, NoResume, Rest, Unlinked};
-use handover::parts::DiskFilesystem;
+use handover::{parts::DiskFilesystem, Record};
 use vfs::Dev;
 
 use super::{now, share, source_of, start, Ext4Fs, MountOptions, Node, Source};
 use crate::{
     block::{self, BlockDevice, BlockFile},
     cgroup::memory::ForAll,
-    fail, log,
+    fail,
+    kexec::programs::pages_to_mount,
+    log,
+    mm::{self, PAGE_SIZE},
 };
 
 /// A filesystem of the last kernel, which stays mounted for as long as this is
@@ -49,11 +52,12 @@ impl Resumed {
     }
 }
 
-/// Goes on with all of `filesystems`, of which each comes before those that it
-/// is on. There is no way back: if that fails, the machine stops with the
+/// Goes on with all filesystems in `record`, of which each comes before those
+/// that it is on. There is no way back: if that fails, the machine stops with the
 /// reason, and its disks are at rest.
-pub fn all(filesystems: &[DiskFilesystem]) -> Vec<Resumed> {
-    let lower_first = filesystems.iter().rev();
+pub fn all(record: &Record) -> Vec<Resumed> {
+    let free = mm::stats().free_bytes;
+    let lower_first = record.disk_filesystems.iter().rev();
     let resumed = lower_first.map(|part| {
         let resumed = disk_of(part).and_then(|device| one(device, part));
         resumed.unwrap_or_else(|why| {
@@ -61,7 +65,18 @@ pub fn all(filesystems: &[DiskFilesystem]) -> Vec<Resumed> {
             fail(format_args!("cannot go on with the files of {disk}: {why}"))
         })
     });
-    resumed.collect()
+    let resumed: Vec<_> = resumed.collect();
+    if !resumed.is_empty() {
+        let took = free.saturating_sub(mm::stats().free_bytes);
+        log!(
+            Info,
+            "Epitaph goes on with {} filesystems, in {} of {} KiB",
+            resumed.len(),
+            took / 1024,
+            pages_to_mount(record) * PAGE_SIZE as u64 / 1024
+        );
+    }
+    resumed
 }
 
 fn name_of(part: &DiskFilesystem) -> Cow<'_, str> {
