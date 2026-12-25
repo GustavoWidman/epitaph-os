@@ -46,6 +46,7 @@ pub fn recorded(
         controlling,
         state,
         autoreap,
+        serial,
         // The caller has them.
         threads: _,
         // The survey found none.
@@ -64,7 +65,6 @@ pub fn recorded(
         holds_numbers: _,
         cred: _,
         counted: _,
-        serial: _,
         // `first_of` has these.
         last_comm: _,
         last_guard: _,
@@ -84,8 +84,7 @@ pub fn recorded(
         death_signal,
         subreaper,
         exception,
-        // For the time after the end.
-        dumped: _,
+        dumped,
     } = controls;
     let Group { pgid, sid } = *group.lock();
     let [virtual_timer, prof_timer] = process.recorded_cpu_timers();
@@ -150,6 +149,8 @@ pub fn recorded(
         children: recorded_usage(&children),
         most_resident: [usage, children].map(|usage| usage.most_resident * PAGE_SIZE as u64),
         first: first_of(process),
+        serial: serial.load(Ordering::Relaxed),
+        dump: dumped.recorded(),
     })
 }
 

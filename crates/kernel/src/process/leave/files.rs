@@ -25,6 +25,7 @@ use crate::{
     },
     mm::user::leave::Locate,
     namespace::Net,
+    pidfd::{self, PidFd},
     pipe::{
         self,
         record::{end_of, Ends},
@@ -60,6 +61,7 @@ pub fn add(
     let files = Shared::of(files.map(|(_, file)| file))?;
     let behind = Behind::of(&files, processes)?;
     behind.add(&files, processes, record)?;
+    record.gone = pidfd::record::gone(files.all().map(|(_, file)| file.clone()))?;
     for (number, file) in files.all() {
         push(
             &mut record.files,
@@ -210,6 +212,8 @@ fn recorded(
         To::TcpSocket(behind.tcp_sockets.number_of(&socket)?)
     } else if let Some(epoll) = file.ops_as::<Epoll>() {
         To::Epoll(behind.epolls.number_of(&epoll)?)
+    } else if let Some(pidfd) = file.ops_as::<PidFd>() {
+        To::PidFd(pidfd.serial())
     } else {
         return Err(refused(&"a file of a kind that has no place in a record"));
     };

@@ -60,6 +60,8 @@ pub fn made(
         children,
         most_resident,
         first,
+        serial,
+        dump,
         // The caller sees to them.
         parent: _,
         place: _,
@@ -105,11 +107,11 @@ pub fn made(
     made.execs = AtomicU64::new(*programs_run);
     made.pending = SignedLock::new(pending(waiting, cred)?);
     made.timers = Timers::arrived(*next_timer);
+    made.serial = AtomicU64::new(*serial);
     made.controls = Controls {
         death_signal: AtomicU32::new(*death_signal),
         subreaper: AtomicBool::new(*is_subreaper),
-        // For the time after the end.
-        dumped: Told::default(),
+        dumped: Told::arrived(dump.as_ref()).ok_or(wrong("no such core dump"))?,
         exception: IrqSpinLock::new((*tracer == -1).then_some(Exception::Anyone)),
     };
     let preference = Preference::arrived(*oom_score_adj);

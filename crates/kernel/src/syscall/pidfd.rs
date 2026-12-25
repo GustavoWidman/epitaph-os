@@ -157,7 +157,7 @@ pub(super) fn waited(fd: i32) -> Result<(Arc<Process>, bool)> {
     let (file, target) = target(fd)?;
     match target {
         Target::Process(process) => Ok((process, file.nonblocking())),
-        // A thread is nobody's child.
-        Target::Thread(..) => Err(Errno::ECHILD),
+        // A thread is nobody's child, and what is gone is no longer one.
+        Target::Thread(..) | Target::Gone(_) => Err(Errno::ECHILD),
     }
 }

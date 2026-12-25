@@ -152,6 +152,7 @@ impl Left {
                     random_generation: 0,
                     next_inode: 1,
                     next_eventfd: 0,
+                    next_serial: 1,
                 },
                 Clock {
                     base_ticks: 0,

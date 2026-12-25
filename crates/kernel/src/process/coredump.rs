@@ -16,6 +16,7 @@ use abi::{
     AtFlags, Errno, OpenFlags, Pod, Rlimit, Siginfo, Signal, Timeval, AT_FDCWD,
 };
 use coredump::{Core, Facts, File, Filter, Mapping, Memory, Pattern, Target};
+use handover::parts;
 use vfs::{Caller, FdTable, FileType, FsContext, OpenFile};
 
 use self::server::Server;
@@ -192,6 +193,34 @@ impl Told {
     pub fn dumpable(&self) -> Option<Dumpable> {
         self.cause()?;
         Dumpable::from_raw(self.dumpable.load(Ordering::Relaxed))
+    }
+
+    /// That for the record.
+    pub fn recorded(&self) -> Option<parts::Dump> {
+        let (signal, code) = self.cause()?;
+        Some(parts::Dump {
+            signal,
+            code,
+            dumpable: self.dumpable.load(Ordering::Relaxed),
+        })
+    }
+
+    /// The opposite of [`Told::recorded`]. None if there is no such dump.
+    pub fn arrived(left: Option<&parts::Dump>) -> Option<Told> {
+        let Some(left) = left else {
+            return Some(Told::default());
+        };
+        // Without `..`, as whoever adds a field has to see to it here.
+        let parts::Dump {
+            signal,
+            code,
+            dumpable,
+        } = *left;
+        Dumpable::from_raw(dumpable).filter(|_| signal != 0)?;
+        Some(Told {
+            cause: AtomicU64::new(u64::from(signal) | u64::from(code) << 32),
+            dumpable: AtomicU32::new(dumpable),
+        })
     }
 
     fn tell(&self, info: &Siginfo, dumpable: Dumpable) {

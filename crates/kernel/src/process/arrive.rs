@@ -35,7 +35,7 @@ use super::{
     rseq::Registration,
     signal, table, timers,
     usage::Usage,
-    Completion, Group, Mm, Pid, Process, Resources, SignalHandlers, Thread,
+    Completion, Group, Mm, Pid, Process, Resources, SignalHandlers, Thread, NEXT_SERIAL,
 };
 use crate::{
     arch::{CurrentArch, Debug, Registers},
@@ -46,6 +46,7 @@ use crate::{
     mm::user::arrive::{self, Copied, Own},
     namespace::Namespaces,
     percpu::{self, CpuSet},
+    pidfd::record::Targets,
     sched::{self, Task},
     terminal::job,
     timerfd::TimerFd,
@@ -171,14 +172,13 @@ impl<T: Clone> Numbered<T> {
     }
 }
 
-/// What the threads and processes of a record name, some of it together.
+/// What the threads of a record name, some of it together.
 struct Parts {
     spaces: Numbered<Arc<Mm>>,
     credentials: Numbered<Arc<Cred>>,
-    handlers: Numbered<Arc<SignalHandlers>>,
     places: Numbered<Arc<FsContext>>,
     tables: Numbered<Arc<FdTable>>,
-    terminals: files::Terminals,
+    targets: Targets,
     /// Those of the I/O of threads.
     priorities: BTreeMap<u32, Arc<AtomicU16>>,
     undos: BTreeMap<u32, Arc<Undo>>,
@@ -197,6 +197,7 @@ pub fn all(
 ) -> Result<Arrived, Error> {
     nameless::go_on_from(record.machine.next_inode);
     eventfd::go_on_from(record.machine.next_eventfd);
+    NEXT_SERIAL.store(record.machine.next_serial, Ordering::Relaxed);
     let namespaces = Namespaces::initial(vfs.mounts().clone());
     let named = namespaces.uts.go_on_as(&record.machine);
     named.map_err(|_| of("machine")(wrong("a name that is too long")))?;
@@ -221,7 +222,12 @@ pub fn all(
     )
     .map_err(of("places"))?;
     let terminals = files::Terminals::of(record).map_err(of("terminal"))?;
-    let files = files::open(record, &terminals, among)?;
+    limits::count_most_threads();
+    table::init();
+    let processes =
+        processes(record, &credentials, &handlers, &terminals).map_err(of("process"))?;
+    let targets = Targets::of(record, &processes).map_err(of("pidfd"))?;
+    let files = files::open(record, &terminals, &targets, among)?;
     let tables = Numbered::of(
         &record.descriptors,
         |left| left.number,
@@ -233,18 +239,14 @@ pub fn all(
     let mut parts = Parts {
         spaces,
         credentials,
-        handlers,
         places,
         tables,
-        terminals,
+        targets,
         priorities: BTreeMap::new(),
         undos: BTreeMap::new(),
         behind: BTreeMap::new(),
         namespaces,
     };
-    limits::count_most_threads();
-    table::init();
-    let processes = processes(record, &parts).map_err(of("process"))?;
     let watched = files.watch(record, &processes);
     watched.map_err(of("interests"))?;
     let threads = threads(record, &processes, &mut parts).map_err(of("thread"))?;
@@ -308,7 +310,12 @@ fn memory(
 }
 
 /// All processes, without their threads.
-fn processes(record: &Record, parts: &Parts) -> Made<Vec<Arc<Process>>> {
+fn processes(
+    record: &Record,
+    credentials: &Numbered<Arc<Cred>>,
+    handlers: &Numbered<Arc<SignalHandlers>>,
+    terminals: &files::Terminals,
+) -> Made<Vec<Arc<Process>>> {
     let left = &record.processes;
     let place_of = |pid: Pid| {
         let at = left.binary_search_by_key(&pid, |left| left.pid);
@@ -321,12 +328,12 @@ fn processes(record: &Record, parts: &Parts) -> Made<Vec<Arc<Process>>> {
     }
     let mut made = list_of(left.len()).map_err(|_| Why::NoMemory)?;
     for (left, used) in left.iter().zip(&used) {
-        let cred = parts.credentials.get(left.credentials)?;
-        let handlers = parts.handlers.get(left.handlers)?;
+        let cred = credentials.get(left.credentials)?;
+        let handlers = handlers.get(left.handlers)?;
         let process = process::made(left, used, &cred, handlers)?;
         let terminal = match left.terminal {
             0 => None,
-            number => Some(parts.terminals.get(number)?),
+            number => Some(terminals.get(number)?),
         };
         let hung_up = left.hung_up.map(|[pgid, sid]| Group { pgid, sid });
         job::go_on(&process, terminal, hung_up);
@@ -473,6 +480,7 @@ fn one(
         thread.io_context.call_once(|| shared.clone());
     }
     *thread.vfork.lock() = parts.behind.get(&left.tid).cloned();
+    *thread.end.lock() = parts.targets.end_of(left.tid);
     let behind = match &left.goes_on {
         GoesOn::InUserMode => None,
         GoesOn::InCall(call) => {

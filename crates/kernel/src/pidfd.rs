@@ -2,6 +2,8 @@
 //! holds what it names rather than its id, so it goes on naming a process
 //! that has ended whoever gets the id next.
 
+pub mod record;
+
 use alloc::{sync::Arc, vec::Vec};
 use core::fmt;
 
@@ -9,8 +11,10 @@ use abi::{Errno, OpenFlags, PidfdInfo, Pod};
 use vfs::{AnonymousInode, Dev, FileOps, Handle, OpenFile, PollEvents, PollHead};
 
 use crate::{
+    cgroup,
     namespace::PidNs,
-    process::{self, current, Life, Pid, Process, ThreadEnd},
+    poll::Head,
+    process::{self, coredump::Told, current, ExitStatus, Life, Pid, Process, ThreadEnd},
     sched::Task,
     uaccess,
 };
@@ -38,6 +42,18 @@ pub enum Target {
     /// The process, or its first thread: they end as one.
     Process(Arc<Process>),
     Thread(Arc<Process>, Arc<ThreadEnd>),
+    /// What was gone when this kernel took over from another.
+    Gone(Arc<Gone>),
+}
+
+/// What is left of a process that somebody waited for, or of a thread that has
+/// ended.
+pub struct Gone {
+    serial: u64,
+    /// None for a thread.
+    process: Option<(ExitStatus, Told)>,
+    /// Nothing comes there any more.
+    head: Arc<Head>,
 }
 
 impl Target {
@@ -54,6 +70,8 @@ impl Target {
     pub fn pid_ns(&self) -> &PidNs {
         match self {
             Target::Process(process) | Target::Thread(process, _) => process.pid_ns(),
+            // A namespace of its own went with it, and was within this one.
+            Target::Gone(_) => &PidNs::INITIAL,
         }
     }
 
@@ -80,12 +98,13 @@ impl Target {
             return Err(Errno::EREMOTE);
         }
         let mut info = PidfdInfo::zeroed();
-        let process = match self {
-            Target::Process(process) | Target::Thread(process, _) => process,
+        let group = match self {
+            Target::Process(process) | Target::Thread(process, _) => process.membership().group(),
+            Target::Gone(_) => cgroup::ROOT,
         };
-        info.cgroupid = crate::cgroup::files::inode_number(process.membership().group());
+        info.cgroupid = cgroup::files::inode_number(group);
         info.mask = CGROUP;
-        if let Some(id) = self.id() {
+        if let (Some(id), Ok(process)) = (self.id(), self.process()) {
             let cred = self
                 .task()
                 .and_then(|task| task.user().map(|thread| thread.cred()))
@@ -108,9 +127,7 @@ impl Target {
             info.mask |= PID | CREDS;
         } else {
             // A zombie still has its ids. Only reaping makes its exit status available.
-            let (Target::Process(_), Life::Zombie(status)) = (self, process.life()) else {
-                return Err(Errno::ESRCH);
-            };
+            let status = self.ended().ok_or(Errno::ESRCH)?;
             if request & EXIT == 0 {
                 return Err(Errno::ESRCH);
             }
@@ -119,13 +136,19 @@ impl Target {
         }
         if request & CORE != 0 {
             use crate::process::coredump::Dumpable;
-            let told = &process.controls.dumped;
-            let is_process = matches!(self, Target::Process(_));
-            let cause = is_process.then(|| told.cause()).flatten();
+            let told = match self {
+                Target::Process(process) => Some(&process.controls.dumped),
+                Target::Thread(..) => None,
+                Target::Gone(gone) => gone.process.as_ref().map(|(_, dump)| dump),
+            };
+            let cause = told.and_then(Told::cause);
             // The dump goes on being what it was once the memory is gone.
-            let dumpable = match cause {
-                Some(_) => told.dumpable(),
-                None => process.memory().map(|mm| mm.core.dumpable()),
+            let dumpable = match (cause, self) {
+                (Some(_), _) => told.and_then(Told::dumpable),
+                (None, Target::Process(process) | Target::Thread(process, _)) => {
+                    process.memory().map(|mm| mm.core.dumpable())
+                }
+                (None, Target::Gone(_)) => None,
             };
             if info.mask & PID != 0 || cause.is_some() {
                 info.mask |= CORE;
@@ -167,12 +190,26 @@ impl Target {
         Ok(0)
     }
 
+    /// How the process that it names ended, if it did.
+    fn ended(&self) -> Option<ExitStatus> {
+        match self {
+            Target::Process(process) => match process.life() {
+                Life::Zombie(status) => Some(status),
+                _ => None,
+            },
+            Target::Thread(..) => None,
+            Target::Gone(gone) => gone.process.as_ref().map(|(status, _)| *status),
+        }
+    }
+
     /// The id, as long as it names the target.
     pub fn id(&self) -> Option<Pid> {
-        self.process().ok().map(|process| match self {
-            Target::Process(_) => process.pid(),
-            Target::Thread(_, end) => end.tid,
-        })
+        let process = self.process().ok()?;
+        match self {
+            Target::Process(_) => Some(process.pid()),
+            Target::Thread(_, end) => Some(end.tid),
+            Target::Gone(_) => None,
+        }
     }
 
     /// The task of the thread the target is, or starts with, while it runs.
@@ -184,6 +221,7 @@ impl Target {
             Target::Thread(_, end) => process
                 .thread(end.tid)
                 .filter(|task| task.user().is_some_and(|thread| thread.ends_with(end))),
+            Target::Gone(_) => None,
         }
     }
 }
@@ -223,7 +261,7 @@ impl PidFd {
     pub fn handle(&self) -> Handle {
         Handle {
             kind: INODE_NUMBER,
-            bytes: self.inode().ino.to_ne_bytes().to_vec(),
+            bytes: self.serial().to_ne_bytes().to_vec(),
         }
     }
 
@@ -287,7 +325,7 @@ impl FileOps for PidFd {
         let gone = self.target.process().is_err();
         let ended = match &self.target {
             Target::Process(process) => matches!(process.life(), Life::Zombie(_)),
-            Target::Thread(..) => gone,
+            Target::Thread(..) | Target::Gone(_) => gone,
         };
         match (ended, gone) {
             (_, true) => ENDED | PollEvents::HUP,
@@ -300,6 +338,7 @@ impl FileOps for PidFd {
         Some(match &self.target {
             Target::Process(process) => process.clone(),
             Target::Thread(_, end) => end.head.clone(),
+            Target::Gone(gone) => gone.head.clone(),
         })
     }
 
@@ -324,10 +363,7 @@ impl FileOps for PidFd {
         AnonymousInode {
             mode: 0o700,
             dev: PIDFS_DEV,
-            ino: match &self.target {
-                Target::Process(process) => process.serial(),
-                Target::Thread(_, end) => end.serial,
-            },
+            ino: self.serial(),
             ..AnonymousInode::ANON
         }
     }

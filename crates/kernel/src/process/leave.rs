@@ -25,7 +25,7 @@ use super::{
     following, pid,
     rest::{Freeze, GoesOn},
     timers::record::Sent,
-    trace, Mm, Pid, Process, SignalHandlers, Thread,
+    trace, Mm, Pid, Process, SignalHandlers, Thread, NEXT_SERIAL,
 };
 use crate::{
     arch::{CurrentArch, Debug, Registers, UserFrame},
@@ -305,6 +305,8 @@ fn add(mut all: Everybody, locate: Locate<'_>, record: &mut Record) -> Result<Ve
         sched::reschedule_if_needed();
     }
     drop(processes);
+    // What names a process may have given it its serial number just before.
+    record.machine.next_serial = NEXT_SERIAL.load(Ordering::Relaxed);
     Ok(numbers.spaces.into_all())
 }
 
@@ -437,5 +439,6 @@ fn machine(uts: &UtsNs) -> Machine {
         random_generation: random::generation(),
         next_inode: nameless::next(),
         next_eventfd: eventfd::next(),
+        next_serial: NEXT_SERIAL.load(Ordering::Relaxed),
     }
 }

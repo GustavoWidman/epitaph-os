@@ -340,6 +340,8 @@ fn process() -> Process {
             login: [1000, 3],
             is_guarded: true,
         }),
+        serial: 86,
+        dump: None,
     }
 }
 
@@ -350,6 +352,7 @@ fn processes() -> Vec<Process> {
         place: 3 - pid as u32,
         mother: 4,
         life,
+        serial: 0,
         ..process()
     };
     vec![
@@ -360,10 +363,12 @@ fn processes() -> Vec<Process> {
         Process {
             space: 2,
             news: News::Stopped(19),
+            serial: 89,
             ..child(2, Life::Stopped(19))
         },
         Process {
             space: 0,
+            dump: Some(dump()),
             ..child(3, Life::Ended(0x8b))
         },
     ]
@@ -429,6 +434,7 @@ fn thread() -> Thread {
         persona: 0x4_0000,
         login: [1000, 3],
         used: usage(3000),
+        serial: 0,
     }
 }
 
@@ -445,6 +451,7 @@ fn threads() -> Vec<Thread> {
         other(2, 2, GoesOn::InUserMode),
         Thread {
             pending: vec![signal_of_timer(34, 3)],
+            serial: 88,
             ..other(4, 1, GoesOn::BehindChild(2))
         },
     ]
@@ -748,6 +755,9 @@ fn files() -> Vec<File> {
         (0o2, To::TcpSocket(1)),
         (0o2, To::Epoll(1)),
         (0o4002, To::Epoll(2)),
+        (0o2, To::PidFd(89)),
+        (0o202, To::PidFd(88)),
+        (0o4002, To::PidFd(70)),
     ];
     let numbered = (1..).zip(to);
     let file = |(number, (flags, to))| File { number, flags, to };
@@ -831,6 +841,31 @@ fn mounts() -> Vec<Mount> {
     ]
 }
 
+/// A process and a thread.
+fn gone() -> Vec<Gone> {
+    vec![
+        Gone {
+            serial: 70,
+            process: Some(Ended {
+                status: 0x8b,
+                dump: Some(dump()),
+            }),
+        },
+        Gone {
+            serial: 71,
+            process: None,
+        },
+    ]
+}
+
+fn dump() -> Dump {
+    Dump {
+        signal: 11,
+        code: 1,
+        dumpable: 2,
+    }
+}
+
 /// The second epoll is in the first.
 fn interests() -> Vec<Interests> {
     let interest = |descriptor, file, events, data| Interest {
@@ -872,6 +907,7 @@ fn machine_and_program() -> Record {
             random_generation: 9,
             next_inode: 78,
             next_eventfd: 12,
+            next_serial: 90,
         },
         clock: Clock {
             base_ticks: 7_000_000_000,
@@ -979,6 +1015,7 @@ fn machine_and_program() -> Record {
         processes: processes(),
         threads: threads(),
         timers: timers(),
+        gone: gone(),
         x86_registers: Vec::new(),
         aarch64_registers: Vec::new(),
         disk_filesystems: vec![disk_filesystem()],

@@ -53,6 +53,7 @@ pub fn made(
         login: [uid, session],
         used,
         // The caller sees to them.
+        serial: _,
         process: _,
         goes_on: _,
         credentials: _,

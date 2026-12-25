@@ -401,9 +401,10 @@ pub(crate) fn release(process: &Process) {
 }
 
 /// The next number that tells what pidfds name apart.
+static NEXT_SERIAL: AtomicU64 = AtomicU64::new(1);
+
 fn next_serial() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    NEXT_SERIAL.fetch_add(1, Ordering::Relaxed)
 }
 
 /// How a process ended, as `wait4` reports it.
@@ -421,7 +422,7 @@ pub enum ExitStatus {
 impl ExitStatus {
     /// The opposite of [`ExitStatus::wait_status`]. `None` for a word that is
     /// no end.
-    fn arrived(status: u32) -> Option<ExitStatus> {
+    pub fn arrived(status: u32) -> Option<ExitStatus> {
         let signal = Signal(status & 0x7f);
         let ended = match signal.0 {
             0 => ExitStatus::Exited((status >> 8) as u8),
@@ -1654,6 +1655,15 @@ pub struct ThreadEnd {
 }
 
 impl ThreadEnd {
+    pub fn new(tid: Pid, serial: u64) -> Arc<ThreadEnd> {
+        Arc::new(ThreadEnd {
+            tid,
+            serial,
+            done: AtomicBool::new(false),
+            head: Arc::new(Head::new()),
+        })
+    }
+
     pub fn is_done(&self) -> bool {
         self.done.load(Ordering::Acquire)
     }
@@ -1899,14 +1909,7 @@ impl Thread {
     pub fn end(&self) -> Arc<ThreadEnd> {
         self.end
             .lock()
-            .get_or_insert_with(|| {
-                Arc::new(ThreadEnd {
-                    tid: self.tid(),
-                    serial: next_serial(),
-                    done: AtomicBool::new(false),
-                    head: Arc::new(Head::new()),
-                })
-            })
+            .get_or_insert_with(|| ThreadEnd::new(self.tid(), next_serial()))
             .clone()
     }
 
