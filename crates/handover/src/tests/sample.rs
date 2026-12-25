@@ -916,8 +916,8 @@ fn mounted_filesystems() -> Vec<MountedFilesystem> {
     ]
 }
 
-/// `/run/b` in memory, a directory on the disk whose name is gone, and a file
-/// of the kernel that never had one.
+/// `/run/b` in memory, a directory on the disk whose name is gone, a file of the
+/// kernel that never had one, and the directory of a process that has ended.
 fn named_files() -> Vec<NamedFile> {
     let file = |number, mounted, directory, name, inode| NamedFile {
         number,
@@ -925,7 +925,15 @@ fn named_files() -> Vec<NamedFile> {
         directory,
         name: bytes(name),
         inode,
-        is_gone: matches!(number, 7 | 9),
+        made: (mounted == 3).then(|| Made {
+            inode: number.into(),
+            mode: 0o040_555,
+            user: 1000,
+            group: 100,
+            is_of_process: number == 10,
+            is_removed: false,
+        }),
+        is_gone: matches!(number, 7 | 9 | 10),
     };
     vec![
         file(1, 2, 0, b"", Some(1)),
@@ -937,6 +945,7 @@ fn named_files() -> Vec<NamedFile> {
         file(7, 1, 6, b"www", Some(77)),
         file(8, 4, 0, b"", Some(1)),
         file(9, 4, 8, b"memfd:x/y", Some(5)),
+        file(10, 3, 4, b"99", None),
     ]
 }
 

@@ -10,7 +10,7 @@ use handover::{
     Bytes, Record, Why,
 };
 
-use super::no_memory;
+use super::{gone, no_memory};
 use crate::{
     dentry::Dentry,
     inode::same_object,
@@ -287,6 +287,7 @@ impl<'a> Leaving<'a> {
             directory,
             name: bytes_of(&name)?,
             inode: (!known.is_made).then(|| dentry.inode().metadata().ino),
+            made: known.is_made.then(|| gone::made(&dentry)),
             is_gone,
         };
         self.stock.take().map_err(no_memory)?;

@@ -705,6 +705,10 @@ impl Node {
 }
 
 impl Inode for ProcInode {
+    fn is_of_process(&self) -> bool {
+        self.process.is_some()
+    }
+
     fn metadata(&self) -> Metadata {
         let node = self.node;
         let (perm, nlink) = match node {

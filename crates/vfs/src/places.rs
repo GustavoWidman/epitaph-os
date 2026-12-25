@@ -3,6 +3,7 @@
 //! still there.
 
 mod arrive;
+mod gone;
 mod leave;
 
 pub use arrive::{Arrived, Files};
