@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use super::seq::Seq;
+use super::{parts::are_in_order, seq::Seq};
 
 pub struct Ranges {
     ranges: Vec<(Seq, Seq)>,
@@ -15,6 +15,17 @@ impl Ranges {
             ranges: Vec::new(),
             bytes: 0,
         }
+    }
+
+    /// Those of `ranges`, if they are as they should be and lie within `all`.
+    pub fn from_vec(ranges: Vec<(Seq, Seq)>, all: (Seq, Seq)) -> Option<Ranges> {
+        let stretches = ranges.iter().map(|&(from, to)| (from, to.since(from)));
+        let bytes = stretches.clone().map(|(_, length)| length).sum();
+        are_in_order(stretches, all, 1).then_some(Ranges { ranges, bytes })
+    }
+
+    pub fn as_slice(&self) -> &[(Seq, Seq)] {
+        &self.ranges
     }
 
     pub fn clear(&mut self) {

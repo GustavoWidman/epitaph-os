@@ -1,10 +1,16 @@
 //! The receive queue: bytes in order, ready for the program, and the
 //! segments that arrived ahead of a gap, kept until it fills.
 
-use alloc::{collections::VecDeque, vec::Vec};
+use alloc::{
+    collections::{TryReserveError, VecDeque},
+    vec::Vec,
+};
 use core::num::NonZeroU32;
 
-use super::seq::Seq;
+use super::{
+    parts::{are_in_order, check, listed, Wrong},
+    seq::Seq,
+};
 use crate::bytes::{Bytes, Payload};
 use buffer::Buffer;
 
@@ -43,6 +49,14 @@ pub struct ReceiveQueue {
     latest: Option<Seq>,
 }
 
+/// The memory that all of `pieces` keep, which follow each other.
+pub fn kept_by<'a>(pieces: impl Iterator<Item = &'a Bytes>) -> usize {
+    let mut before = None;
+    pieces
+        .map(|piece| kept(before.replace(piece), piece, None))
+        .sum()
+}
+
 /// What `piece` adds to the memory that is kept, between two others. Those in
 /// the same buffer keep it once, as far as they are next to each other, so
 /// `piece` may come between two that then keep it once each.
@@ -55,7 +69,70 @@ pub fn kept(before: Option<&Bytes>, piece: &Bytes, after: Option<&Bytes>) -> usi
     PIECE + piece.capacity() + parted.map_or(0, |(_, after)| after.capacity())
 }
 
+/// What a [`ReceiveQueue`] has.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReceiveParts {
+    /// What is in order, for the program to read.
+    pub ready: Vec<Bytes>,
+    /// Where each piece past a gap starts.
+    pub ahead: Vec<(Seq, Bytes)>,
+    pub dropped: bool,
+    pub latest: Option<Seq>,
+}
+
 impl ReceiveQueue {
+    pub fn parts(&self) -> Result<ReceiveParts, TryReserveError> {
+        let ReceiveQueue {
+            ready,
+            ready_len: _,
+            ahead,
+            ahead_len: _,
+            kept: _,
+            // It comes from the settings of the connection again.
+            limit: _,
+            dropped,
+            latest,
+        } = self;
+        Ok(ReceiveParts {
+            ready: listed(ready.iter().cloned())?,
+            ahead: listed(ahead.iter().cloned())?,
+            dropped: *dropped,
+            latest: *latest,
+        })
+    }
+
+    /// The queue of a connection whose next byte is `next`.
+    pub fn from_parts(parts: ReceiveParts, next: Seq) -> Result<ReceiveQueue, Wrong> {
+        /// The last sequence number that is after another and not before it.
+        const FARTHEST: usize = i32::MAX as usize;
+        let ReceiveParts {
+            ready,
+            ahead,
+            dropped,
+            latest,
+        } = parts;
+        let ready_len = ready.iter().map(Bytes::len).sum();
+        let is_right = ready_len <= FARTHEST && !ready.iter().any(Bytes::is_empty);
+        check(is_right, "queue of bytes to read")?;
+        let pieces = || ahead.iter().map(|(at, piece)| (*at, piece.len()));
+        let is_right = are_in_order(pieces(), (next, next + FARTHEST), 0);
+        check(is_right, "queue of bytes past a gap")?;
+        let ahead_len = pieces().map(|(_, length)| length).sum();
+        let mut queue = ReceiveQueue {
+            ready: ready.into(),
+            ready_len,
+            ahead: ahead.into(),
+            ahead_len,
+            kept: 0,
+            limit: None,
+            dropped,
+            latest,
+        };
+        queue.kept =
+            kept_by(queue.ready.iter()) + kept_by(queue.ahead.iter().map(|(_, piece)| piece));
+        Ok(queue)
+    }
+
     /// Lets the pieces keep `limit` bytes of memory, about: past it, a piece
     /// that would keep much more than its bytes is copied out of its buffer.
     pub fn limit(&mut self, limit: usize) {

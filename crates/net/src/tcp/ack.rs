@@ -7,13 +7,16 @@
 
 use core::time::Duration;
 
-use super::seq::Seq;
+use super::{
+    parts::{check, is_past, is_within, Wrong},
+    seq::Seq,
+};
 use crate::time::Instant;
 
 /// Linux's `TCP_ATO_MIN`, also its `TCP_DELACK_MIN`, and `TCP_DELACK_MAX`, in
 /// microseconds.
 const LEAST: u32 = 40_000;
-const MOST: u32 = 200_000;
+pub const MOST: u32 = 200_000;
 /// Linux's `TCP_MAX_QUICKACKS`.
 const QUICK: usize = 16;
 /// How many acknowledgments of data past a gap go out at once, as many as let
@@ -25,29 +28,30 @@ const HELD_BACK: u8 = 44;
 const HOLD: Duration = Duration::from_millis(1);
 const HOLD_PERCENT: u32 = 33;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Acks {
     /// Data came since the last acknowledgment.
-    owed: bool,
+    pub owed: bool,
     /// How many microseconds one may wait, from the pace at which data comes.
     /// Zero before the first.
-    patience: u32,
+    pub patience: u32,
     /// When data came last.
-    came: Instant,
+    pub came: Instant,
     /// How many of the next go out at once.
-    quick: u8,
+    pub quick: u8,
     /// The two ends take turns, so that an answer takes the acknowledgment
     /// along.
-    takes_turns: bool,
+    pub takes_turns: bool,
     /// Pieces that end a write of the peer came since the last
     /// acknowledgment: none, one, or more.
-    ends: u8,
+    pub ends: u8,
     /// The next byte when data past a gap came last, and how many times it did
     /// for that one.
-    gap: (Seq, u8),
+    pub gap: (Seq, u8),
     /// Acknowledgments of data past a gap that did not go out, and when one
     /// for all of them does. Zero if there are none.
-    held_back: u8,
-    held_until: Instant,
+    pub held_back: u8,
+    pub held_until: Instant,
 }
 
 impl Acks {
@@ -63,6 +67,29 @@ impl Acks {
             held_back: 0,
             held_until: Instant(0),
         }
+    }
+
+    /// Fails if this cannot be so at `now`.
+    pub fn check(&self, now: Instant) -> Result<(), Wrong> {
+        let &Acks {
+            owed: _,
+            patience,
+            came,
+            quick,
+            takes_turns: _,
+            ends,
+            gap: (_, times),
+            held_back,
+            held_until,
+        } = self;
+        let is_right = patience <= MOST
+            && is_past(came, now)
+            && usize::from(quick) <= QUICK
+            && ends <= 2
+            && times <= AT_ONCE
+            && held_back <= HELD_BACK
+            && is_within(held_until, now, HOLD);
+        check(is_right, "state of its acknowledgments")
     }
 
     /// Data came: the next in order if `follows`, and maybe the end of a write.
