@@ -74,6 +74,12 @@ impl<T: OnDisk> Mounts<T> {
         self.gone.wake_all();
     }
 
+    /// Whether the filesystem has let go of the device, and is only there for
+    /// whoever still holds it.
+    pub(super) fn is_gone(&self) -> bool {
+        self.state.lock().is_gone
+    }
+
     /// Waits until the filesystem has let go of the device. `EINTR` for a
     /// caller that is killed meanwhile.
     fn wait_until_gone(&self) -> Result<(), Errno> {
