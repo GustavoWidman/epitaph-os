@@ -666,8 +666,10 @@ fn has_what_changed(record: &Record, before: u64) -> TestResult {
     let is_due = (before + wait..time::now().as_nanos() + wait).contains(&alarm.next);
     check(is_due && alarm.interval == interval, "another alarm")?;
     check(virtual_timer == Timer::default(), "a timer nobody set")?;
-    // The time that the process used before counts, which is not much.
-    let is_set = (wait..wait + Duration::from_secs(1).as_nanos() as u64).contains(&prof_timer.next);
+    // The time that the process used before counts, which is not much. The
+    // signals wake its thread, which may run while the record is made.
+    let second = Duration::from_secs(1).as_nanos() as u64;
+    let is_set = (wait - second..wait + second).contains(&prof_timer.next);
     check(
         is_set && prof_timer.interval == interval,
         "another timer on the CPU time",
