@@ -12,11 +12,11 @@ use core::{fmt::Display, iter, mem};
 
 use ::cgroup::ROOT;
 use abi::Errno;
-use vfs::{FdTable, OpenFile};
+use vfs::{FdTable, FsContext, OpenFile, Path};
 
 use super::{seccomp::Mode, Controls, Life, Mm, Process, Thread};
 use crate::{
-    block, fs,
+    block, dev, fs,
     kexec::memory::list_of,
     mm::user::{Backing, Sharing, Vma, VmaName},
     namespace::{Namespaces, Net, LINKS},
@@ -351,14 +351,14 @@ fn look_at_ipc(namespaces: &Namespaces, lines: &mut Lines<'_>) {
 }
 
 fn look_at_files(thread: &Thread, seen: &mut Seen, lines: &mut Lines<'_>) {
-    let Some(files) = thread.live_files() else {
+    let (Some(files), Some(fs)) = (thread.live_files(), thread.live_fs()) else {
         return;
     };
     if !is_new(&mut seen.files, &files) {
         return;
     }
     for (number, file) in open_files(&files) {
-        if let Some(why) = why_no_file(&file) {
+        if let Some(why) = why_no_file(&file, &fs) {
             lines.add(format_args!("descriptor {number} {why}"));
         }
     }
@@ -376,8 +376,9 @@ pub(super) fn open_files(files: &FdTable) -> impl Iterator<Item = (i32, Arc<Open
     numbers.filter_map(|number| Some((number, files.get(number).ok()?)))
 }
 
-/// What the record has no place for in an open file.
-fn why_no_file(file: &OpenFile) -> Option<&'static str> {
+/// What the record has no place for in an open file, whose name is one from the
+/// root of `fs`.
+fn why_no_file(file: &OpenFile, fs: &FsContext) -> Option<&'static str> {
     let Some(on_terminal) = file.ops_as::<TerminalFile>() else {
         return Some("is not on a serial line");
     };
@@ -386,6 +387,13 @@ fn why_no_file(file: &OpenFile) -> Option<&'static str> {
     }
     if on_terminal.hung_up() {
         return Some("is of a terminal that hung up");
+    }
+    // The next kernel opens it by its name, when it can no longer refuse.
+    let (root, ..) = fs.all();
+    let is_there_anew =
+        |path: &Path| dev::is_there_anew(&path.name_from(&root), path.metadata().rdev);
+    if !file.path().is_some_and(is_there_anew) {
+        return Some("is on a serial line, but not by the line's own name");
     }
     (file.has_attachments()).then_some("has a lock, or somebody to signal")
 }
