@@ -740,6 +740,11 @@ pub fn connect(file: &OpenFile, socket: Socket, name: &Name) -> Result {
         Target::Address(address) => Some(peer(&socket, address)?),
         Target::Unspecified => None,
     };
+    if let (Socket::Tcp(socket), Some(_)) = (&socket, address) {
+        if let Some(result) = socket.go_on_connecting(file.nonblocking()) {
+            return result.map(|()| 0);
+        }
+    }
     let address = match address {
         Some(address) if inet::needs_scope(address.ip()) => {
             join_link(&socket, address)?;

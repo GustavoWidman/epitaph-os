@@ -345,6 +345,8 @@ struct State {
     /// The program picked the port, which is the socket's until it is closed.
     /// Any other port is free once the connection is over.
     chosen: bool,
+    /// No `connect` has told yet what became of the handshake that one began.
+    is_connecting: bool,
     /// The connection counts as one that is established.
     counted: bool,
     /// It counts as one that no program has any more.
@@ -766,6 +768,7 @@ impl TcpSocket {
                 local: None,
                 port: None,
                 chosen: false,
+                is_connecting: false,
                 counted: false,
                 orphan: None,
                 hashed: None,
@@ -1033,6 +1036,21 @@ impl TcpSocket {
         self.wait_connected()
     }
 
+    /// `connect` on a socket whose handshake another `connect` began that has not
+    /// told how it ended, or was interrupted. `None` if there is no such.
+    pub fn go_on_connecting(&self, nonblocking: bool) -> Option<Result<(), Errno>> {
+        {
+            let state = self.state.lock();
+            if !state.is_connecting {
+                return None;
+            }
+            if nonblocking && state.phase.may_connect() == Err(Errno::EALREADY) {
+                return Some(Err(Errno::EALREADY));
+            }
+        }
+        Some(self.wait_connected())
+    }
+
     /// Whether the socket is free to connect. If not, that is the error of
     /// `connect`.
     pub fn may_connect(&self) -> Result<(), Errno> {
@@ -1151,6 +1169,7 @@ impl TcpSocket {
         let start = now();
         let connection = Connection::connect(config, local, remote, iss, ts_offset, start);
         state.phase = Phase::Connected(connection);
+        state.is_connecting = true;
         if let Some((connection, waiting)) = state.connected() {
             connection.output(start, &mut self.ordered(waiting, out, sender));
         }
@@ -1163,17 +1182,19 @@ impl TcpSocket {
     pub fn wait_connected(&self) -> Result<(), Errno> {
         let check = || -> Option<Result<(), Errno>> {
             let mut state = self.state.lock();
-            let Phase::Connected(connection) = &mut state.phase else {
-                return Some(Err(Errno::ECONNREFUSED));
+            let result = match &mut state.phase {
+                Phase::Connected(connection) => match connection.state() {
+                    TcpState::SynSent | TcpState::SynReceived => return None,
+                    // `SO_ERROR` may have told the error already.
+                    TcpState::Closed => {
+                        Err(connection.take_error().map_or(Errno::ECONNABORTED, errno))
+                    }
+                    _ => Ok(()),
+                },
+                Phase::Idle | Phase::Listening(_) => Err(Errno::ECONNREFUSED),
             };
-            match connection.state() {
-                TcpState::SynSent | TcpState::SynReceived => None,
-                TcpState::Closed => {
-                    let error = connection.take_error().map_or(Errno::ECONNREFUSED, errno);
-                    Some(Err(error))
-                }
-                _ => Some(Ok(())),
-            }
+            state.is_connecting = false;
+            Some(result)
         };
         // A local handshake can finish while flushing the SYN.
         if let Some(result) = check() {

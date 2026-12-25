@@ -1,16 +1,21 @@
 //! TCP connection setup: refusal by a port without a listener and by port 0,
 //! blocking and non-blocking, a non-blocking connect completed through `poll` and
 //! `SO_ERROR`, the names both ends see, `accept4` flags and its `EAGAIN`,
-//! `EISCONN` for a second connect, and a blocking write to a socket that is
-//! still connecting.
+//! `EISCONN` for a second connect, a blocking write to a socket that is still
+//! connecting, and a connect that goes on with the handshake of another one or
+//! after a signal.
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::os::fd::OwnedFd;
 use std::time::Duration;
 
+use cases::ipc::{catch, expect_success, interrupt};
 use cases::net::*;
+use cases::raw::EALREADY;
 use cases::{fail, sys};
+
+const ECONNABORTED: i32 = 103;
 
 fn main() {
     let (unbound, closed) = closed_port();
@@ -20,6 +25,9 @@ fn main() {
     nonblocking_refused(closed);
     accept_nothing_pending();
     connect_twice();
+    connect_after_handshake();
+    connect_after_refusal(closed);
+    connect_while_connecting();
     write_while_connecting();
     drop(unbound);
 }
@@ -152,11 +160,68 @@ fn connect_twice() {
     must_fail(connect(&client, addr), EISCONN, "a second connect");
 }
 
-/// A write waits for the end of the handshake, or for a signal.
-fn write_while_connecting() {
+/// The first connect after the handshake tells of it.
+fn connect_after_handshake() {
+    let (_listener, addr) = listener(0);
+    let client = must(socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK), "socket");
+    must_fail(connect(&client, addr), EINPROGRESS, "the first connect");
+    must(poll_one(&client, POLLOUT, 5000), "poll");
+    must(connect(&client, addr), "the first after the handshake");
+    must_fail(connect(&client, addr), EISCONN, "one more connect");
+}
+
+/// The first connect after a refusal tells of that, unless `SO_ERROR` did, and
+/// the next one tries again.
+fn connect_after_refusal(closed: SocketAddr) {
+    for is_told in [false, true] {
+        let client = must(socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK), "socket");
+        must_fail(connect(&client, closed), EINPROGRESS, "the first connect");
+        must(poll_one(&client, POLLOUT, 5000), "poll");
+        let error = match is_told {
+            true => {
+                must(get_int(&client, SOL_SOCKET, SO_ERROR), "SO_ERROR");
+                ECONNABORTED
+            }
+            false => ECONNREFUSED,
+        };
+        must_fail(connect(&client, closed), error, "a connect once refused");
+        must_fail(
+            connect(&client, closed),
+            EINPROGRESS,
+            "one that tries again",
+        );
+    }
+}
+
+/// A connect that comes during the handshake waits for its end, as does one
+/// that a signal interrupts whose handler restarts calls.
+fn connect_while_connecting() {
+    let (listener, addr, fitting, connecting) = stuck();
+    must_fail(
+        connect(&connecting, addr),
+        EALREADY,
+        "a non-blocking connect",
+    );
+    let connecting = TcpStream::from(connecting);
+    must(connecting.set_nonblocking(false), "a blocking socket");
+    let connecting = OwnedFd::from(connecting);
+    catch(sys::SIGUSR1, sys::SA_RESTART);
+    let waiter = sys::spawn(|| i32::from(connect(&connecting, addr).is_err()));
+    for _ in 0..3 {
+        interrupt(waiter, sys::SIGUSR1);
+    }
+    for _ in &fitting {
+        must(accept(&listener, 0), "accept");
+    }
+    expect_success(waiter, "a connect during the handshake");
+    must_fail(connect(&connecting, addr), EISCONN, "one more connect");
+}
+
+/// A listener without room and its address, the connections that fit, and a
+/// non-blocking socket whose handshake gets no answer until one is accepted.
+fn stuck() -> (OwnedFd, SocketAddr, Vec<OwnedFd>, OwnedFd) {
     let (listener, addr) = listener(0);
     must(listen(&listener, 0), "listen");
-    // Those that fit wait to be accepted. The next gets no answer.
     let mut fitting = Vec::new();
     let connecting = loop {
         let client = must(socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK), "socket");
@@ -169,6 +234,12 @@ fn write_while_connecting() {
             fail("a listener with a backlog of 0 takes any number of connections");
         }
     };
+    (listener, addr, fitting, connecting)
+}
+
+/// A write waits for the end of the handshake, or for a signal.
+fn write_while_connecting() {
+    let (listener, _, fitting, connecting) = stuck();
     let mut stream = TcpStream::from(connecting);
     must(stream.set_nonblocking(false), "a blocking socket");
     let mut write = || i32::from(stream.write_all(b"x").is_err());
