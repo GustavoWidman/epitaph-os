@@ -743,7 +743,12 @@ fn in_order(record: &Record) -> Record {
             To::TimerFd(number) => timerfds.put(number),
             To::TcpSocket(number) => tcp_sockets.put(number),
             To::Epoll(number) => epolls.put(number),
-            To::Line(_) | To::Signals(_) | To::PidFd(_) | To::Node(_) | To::Watcher(_) => {}
+            To::Line(_)
+            | To::Signals(_)
+            | To::PidFd(_)
+            | To::Node(_)
+            | To::Watcher(_)
+            | To::Written(_) => {}
             // `sockets` has its own.
             To::Unix(_) => {}
         }
@@ -798,8 +803,10 @@ fn in_order(record: &Record) -> Record {
     }
     (record.waiting).sort_unstable_by_key(|one| (one.holder.kind, one.holder.number, one.part));
     for file in &mut record.files {
-        if let To::Node(node) = &mut file.to {
-            credentials.put(&mut node.opener);
+        match &mut file.to {
+            To::Node(node) => credentials.put(&mut node.opener),
+            To::Written(written) => credentials.put(&mut written.node.opener),
+            _ => {}
         }
         let chooser = file.notice.as_mut().and_then(|own| own.chooser.as_mut());
         if let Some(chooser) = chooser {
@@ -839,6 +846,9 @@ fn in_order(record: &Record) -> Record {
     let heard = record.heard.iter_mut();
     heard.for_each(|own| files.put(&mut own.file));
     record.heard.sort_by_key(|own| own.file);
+    let unread = record.unread.iter_mut();
+    unread.for_each(|own| files.put(&mut own.file));
+    record.unread.sort_by_key(|own| own.file);
     record
 }
 
@@ -888,6 +898,7 @@ fn by_name(record: &Record) -> Record {
         .filter_map(|file| match &mut file.to {
             To::Line(line) => Some(&mut line.place),
             To::Node(node) => Some(&mut node.place),
+            To::Written(written) => Some(&mut written.node.place),
             To::Pipe(_)
             | To::EventFd(_)
             | To::TimerFd(_)

@@ -6,7 +6,10 @@ use super::{
     NO_PROCESS, NO_TERMINAL, NO_THREAD, SIGNALS,
 };
 use crate::{
-    parts::{Event, File, Heard, Hearer, Lease, Lock, Locks, Notice, To, Watch, Watcher, Watches},
+    parts::{
+        Event, File, Heard, Hearer, Lease, Lock, Locks, Node, Notice, To, Unread, Watch, Watcher,
+        Watches,
+    },
     section::Section,
     Error, Record, Why,
 };
@@ -52,9 +55,13 @@ pub fn check(record: &Record) -> Result<(), Error> {
         return Err(Why::Value("watches out of order").of(Watches::NAME));
     }
     each(&record.heard, |own| check_events(record, own))?;
-    match record.heard.is_sorted_by_key(|own| own.file) {
+    if !record.heard.is_sorted_by_key(|own| own.file) {
+        return Err(Why::Value("events out of order").of(Heard::NAME));
+    }
+    each(&record.unread, |own| check_text(record, own))?;
+    match record.unread.is_sorted_by_key(|own| own.file) {
         true => Ok(()),
-        false => Err(Why::Value("events out of order").of(Heard::NAME)),
+        false => Err(Why::Value("texts out of order").of(Unread::NAME)),
     }
 }
 
@@ -84,17 +91,26 @@ fn check_file(record: &Record, file: &File) -> Checked {
         To::PidFd(_) => Ok(()),
         // Each has one file, which is looked for with the sockets.
         To::Unix(_) => Ok(()),
-        To::Node(node) => {
-            has_credentials(record, node.opener)?;
-            match node.errors.iter().any(|&error| error > ERRORS) {
-                true => Err("no such error"),
-                false => Ok(()),
+        To::Node(node) => check_node(record, node),
+        To::Written(written) => {
+            // It goes by who opened it.
+            if written.node.opener == 0 {
+                return Err(NO_CREDENTIALS);
             }
+            check_node(record, &written.node)
         }
         To::Watcher(watcher) => match watcher.last < 0 {
             true => Err("a descriptor below 0"),
             false => Ok(()),
         },
+    }
+}
+
+fn check_node(record: &Record, node: &Node) -> Checked {
+    has_credentials(record, node.opener)?;
+    match node.errors.iter().any(|&error| error > ERRORS) {
+        true => Err("no such error"),
+        false => Ok(()),
     }
 }
 
@@ -132,7 +148,7 @@ fn check_notice(record: &Record, notice: &Notice) -> Checked {
 fn is_node(record: &Record, number: u32) -> Checked {
     let file = find(&record.files, |at| at.number, number).ok_or(NO_FILE)?;
     match file.to {
-        To::Node(_) => Ok(()),
+        To::Node(_) | To::Written(_) => Ok(()),
         To::Line(_)
         | To::Pipe(_)
         | To::EventFd(_)
@@ -159,7 +175,8 @@ fn watcher(record: &Record, number: u32) -> Result<&Watcher, &'static str> {
         | To::PidFd(_)
         | To::TcpSocket(_)
         | To::Unix(_)
-        | To::Node(_) => Err("a file that watches nothing"),
+        | To::Node(_)
+        | To::Written(_) => Err("a file that watches nothing"),
     }
 }
 
@@ -229,5 +246,24 @@ fn check_locks(record: &Record, locks: &Locks) -> Checked {
     match !all.is_empty() && all.iter().all(is_there) && rise {
         true => Ok(()),
         false => Err("bytes out of order"),
+    }
+}
+
+fn check_text(record: &Record, own: &Unread) -> Checked {
+    let file = find(&record.files, |at| at.number, own.file).ok_or(NO_FILE)?;
+    match &file.to {
+        To::Written(written) if !written.is_over && !own.text.0.is_empty() => Ok(()),
+        To::Written(_) => Err("a text that is over"),
+        To::Line(_)
+        | To::Pipe(_)
+        | To::EventFd(_)
+        | To::TimerFd(_)
+        | To::Signals(_)
+        | To::Epoll(_)
+        | To::PidFd(_)
+        | To::TcpSocket(_)
+        | To::Unix(_)
+        | To::Node(_)
+        | To::Watcher(_) => Err("a text of another file"),
     }
 }

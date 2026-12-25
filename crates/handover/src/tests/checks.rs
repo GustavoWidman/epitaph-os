@@ -1,6 +1,6 @@
 use alloc::{string::ToString, vec, vec::Vec};
 
-use super::{parse, read, sample, written, Whole};
+use super::{parse, read, sample, written as bytes_of, Whole};
 use crate::{parts::*, Bytes, Record};
 
 /// What the checks say of a record after `change`.
@@ -555,6 +555,7 @@ fn epolls_may_be_in_one_another_so_deep() {
             record
                 .waiting
                 .retain(|at| at.holder != Holder::connection(3));
+            record.unread.clear();
             for table in &mut record.descriptors {
                 table.descriptors.clear();
             }
@@ -1088,11 +1089,11 @@ fn mounts_make_a_tree() {
 fn mounts_come_with_the_next_numbers() {
     let mut record = sample::x86();
     record.next_numbers = None;
-    let (bytes, sum) = written(&record);
+    let (bytes, sum) = bytes_of(&record);
     let why = read(&bytes, sum).unwrap_err();
     assert_eq!(why.to_string(), "next numbers: not there once");
     record.mounts.clear();
-    let (bytes, sum) = written(&record);
+    let (bytes, sum) = bytes_of(&record);
     assert_eq!(read(&bytes, sum), Ok(record));
 }
 
@@ -1214,7 +1215,7 @@ fn a_socket_has_one_file() {
 fn there_is_one_network() {
     let mut record = sample::x86();
     record.network = None;
-    assert_eq!(parse(&written(&record).0), Ok(record));
+    assert_eq!(parse(&bytes_of(&record).0), Ok(record));
 }
 
 fn node(record: &mut Record) -> &mut Node {
@@ -1431,4 +1432,53 @@ fn a_section_has_room_for_so_many_watches_and_events() {
     record.watches[0].watches.push(one);
     let error = record.write(Whole::default()).err().unwrap().to_string();
     assert_eq!(error, "watches: longer than a section may be");
+}
+
+fn written(record: &mut Record) -> &mut Written {
+    match &mut record.files[21].to {
+        To::Written(written) => written,
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn text_is_of_a_file_that_somebody_reads() {
+    let cases: [(&str, Damage); 8] = [
+        ("file: no such credentials", |record| {
+            written(record).node.opener = 0
+        }),
+        ("file: no such error", |record| {
+            written(record).node.errors[0] = 4096
+        }),
+        ("file: no such file", |record| {
+            written(record).node.place.file = 99
+        }),
+        ("unread text: no such file", |record| {
+            record.unread[0].file = 99
+        }),
+        ("unread text: a text of another file", |record| {
+            record.unread[0].file = 3
+        }),
+        ("unread text: a text that is over", |record| {
+            written(record).is_over = true
+        }),
+        ("unread text: a text that is over", |record| {
+            record.unread[0].text.0.clear()
+        }),
+        ("unread text: texts out of order", |record| {
+            let number = record.files.len() as u32 + 1;
+            let mut other = record.files[21].clone();
+            other.number = number;
+            record.files.push(other);
+            let mut text = record.unread[0].clone();
+            text.file = number;
+            record.unread.insert(0, text);
+        }),
+    ];
+    for (wanted, change) in cases {
+        assert_eq!(after(change), wanted);
+    }
+    let mut record = sample::x86();
+    record.unread[0].text.0 = vec![b'x'; Unread::MOST];
+    assert!(record.write(Whole::default()).is_ok());
 }
