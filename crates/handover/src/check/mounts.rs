@@ -73,7 +73,7 @@ fn check_file(record: &Record, file: &NamedFile) -> Checked {
         };
     }
     // That of a `memfd` is whatever a program says.
-    let may_have_slash = mounted.is_internal && file.is_gone;
+    let may_have_slash = mounted.internal.is_some() && file.is_gone;
     let is_of_none = |byte: &u8| *byte == 0 || (*byte == b'/' && !may_have_slash);
     if matches!(name, b"" | b"." | b"..") || name.iter().any(is_of_none) {
         return Err("no such name");
@@ -93,7 +93,7 @@ fn check_file(record: &Record, file: &NamedFile) -> Checked {
 
 fn check_mount(record: &Record, mount: &Mount) -> Checked {
     let shown = mounted(record, mount.mounted)?;
-    if shown.is_internal {
+    if shown.internal.is_some() {
         return Err("a mount of an internal filesystem");
     }
     if named(record, mount.root)?.mounted != mount.mounted {
@@ -129,7 +129,7 @@ pub fn check_place<'a>(
 ) -> Result<Option<&'a Mount>, &'static str> {
     let file = named(record, place.file)?;
     if place.mount == 0 {
-        return match mounted(record, file.mounted)?.is_internal {
+        return match mounted(record, file.mounted)?.internal.is_some() {
             true => Ok(None),
             false => Err("no such mount"),
         };
@@ -144,8 +144,11 @@ pub fn check_place<'a>(
 /// Whether no two mounts have one id or one place.
 fn check_once(record: &Record) -> Result<(), Error> {
     let wrong = |why: Why| why.of(Mount::NAME);
-    let mut ids: Vec<u64> = list_of(record.mounts.len()).map_err(wrong)?;
-    ids.extend(record.mounts.iter().map(|mount| mount.id));
+    let internal = record.mounted_filesystems.iter();
+    let internal = internal.filter_map(|mounted| mounted.internal);
+    let count = record.mounts.len() + internal.clone().count();
+    let mut ids: Vec<u64> = list_of(count).map_err(wrong)?;
+    ids.extend(record.mounts.iter().map(|mount| mount.id).chain(internal));
     sort_by_key(&mut ids, |id| *id);
     if ids.first() == Some(&0) || !ids.is_sorted_by(|one, next| one < next) {
         return Err(wrong(Why::Value("an id that is there twice")));
@@ -167,7 +170,9 @@ fn check_next(record: &Record, next: &NextNumbers) -> Checked {
     let is_free = |mount: &Mount| {
         mount.id < next.mount && mount.peers < next.group && mount.master < next.group
     };
-    match record.mounts.iter().all(is_free) {
+    let mut internal = record.mounted_filesystems.iter();
+    let are_free = internal.all(|mounted| mounted.internal.is_none_or(|id| id < next.mount));
+    match record.mounts.iter().all(is_free) && are_free {
         true => Ok(()),
         false => Err("a number that is taken"),
     }

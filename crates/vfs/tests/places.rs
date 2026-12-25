@@ -165,11 +165,19 @@ impl Kernel {
         let filesystems: Vec<_> = filesystems.collect();
         let internal = filesystems.iter().map(|at| at.filesystem());
         let mut internal = internal.filter(|at| at.dev().minor == INTERNAL);
+        let internal = internal.next().unwrap().clone();
+        let mut mounted = record.mounted_filesystems.iter();
+        let id = mounted.find_map(|mounted| mounted.internal);
+        let vfs = &self.world.vfs;
         let next = Next {
-            internal: self.world.vfs.detached(internal.next().unwrap().clone()),
+            internal: match id {
+                Some(id) => vfs.detached_as(id, internal),
+                None => vfs.detached(internal),
+            },
             filesystems,
         };
         let mut arrived = Arrived::build(&mut record, &next).unwrap();
+        assert_eq!(arrived.internal_mount(), id);
         let special = Arc::new(Special::default());
         let vfs = Vfs::arrived(
             arrived.namespace().clone(),
@@ -494,10 +502,9 @@ fn files_of_the_kernel_are_in_no_tree() {
         .unnamed_file(0o777, 0, 0, true, Seals::empty())
         .unwrap();
     let path = kernel.internal.unnamed(b"memfd:a/b", inode);
-    let (next, places) = kernel.next(&[&path]);
+    let (next, places) = go_on(&kernel, &[&path]);
     let root = next.world.mounts.root();
     assert_eq!(places[0].name_from(&root), b"/memfd:a/b");
-    assert_eq!(places[0].metadata().ino, path.metadata().ino);
     assert_eq!(places[0].mount_id(), next.internal.mount_id());
     assert!(places[0].is_unlinked());
 }

@@ -101,7 +101,7 @@ impl<'a> Leaving<'a> {
         }
         Ok(Place {
             mount: self.ids.get(&mount.id).copied().unwrap_or(0),
-            file: self.file(&mount.fs, &path.dentry, mount.internal)?,
+            file: self.file(&mount.fs, &path.dentry, internal_id(mount))?,
         })
     }
 
@@ -173,7 +173,7 @@ impl<'a> Leaving<'a> {
         }
         let at = place.read().at.clone();
         let place = at.map(|at| self.place(&at)).transpose()?;
-        let root = self.file(fs, root, false)?;
+        let root = self.file(fs, root, None)?;
         let (peers, master, is_unbindable) = {
             let sharing = sharing.lock();
             let id = |group: &Option<Arc<Group>>| group.as_ref().map_or(0, |group| group.id);
@@ -183,7 +183,7 @@ impl<'a> Leaving<'a> {
         let part = parts::Mount {
             number,
             id: *id,
-            mounted: self.mounted(fs, false)?,
+            mounted: self.mounted(fs, None)?,
             root,
             place,
             is_in_tree,
@@ -200,12 +200,13 @@ impl<'a> Leaving<'a> {
         push(&mut self.mounts, part)
     }
 
-    /// The number of `mounted`, which is internal or not.
-    fn mounted(&mut self, mounted: &Arc<Mounted>, is_internal: bool) -> Result<u32, Why> {
+    /// The number of `mounted`, of which `internal` is the mount if the kernel
+    /// has it for itself.
+    fn mounted(&mut self, mounted: &Arc<Mounted>, internal: Option<u64>) -> Result<u32, Why> {
         let is_it = |(known, _, _): &&(Arc<Mounted>, _, _)| Arc::ptr_eq(known, mounted);
         if let Some((_, _, part)) = self.mounted.iter().find(is_it) {
             // One of these is of a mount that nobody has put anywhere yet.
-            return match part.is_internal == is_internal {
+            return match part.internal == internal {
                 true => Ok(part.number),
                 false => Err(Why::Value("a mount that is being made")),
             };
@@ -225,7 +226,7 @@ impl<'a> Leaving<'a> {
             // Of programs that go on with their rules or not at all.
             ruled: _,
         } = &**mounted;
-        let known = (self.know)(fs, is_internal)?;
+        let known = (self.know)(fs, internal.is_some())?;
         let number = number_after(self.mounted.len())?;
         let part = MountedFilesystem {
             number,
@@ -233,7 +234,7 @@ impl<'a> Leaving<'a> {
             source: source.as_deref().map(bytes_of).transpose()?,
             is_read_only: usage.flags().contains(MountFlags::RDONLY),
             has_strays: strays.load(Ordering::Relaxed) != 0,
-            is_internal,
+            internal,
         };
         push(&mut self.mounted, (mounted.clone(), known, part))?;
         Ok(number)
@@ -244,9 +245,9 @@ impl<'a> Leaving<'a> {
         &mut self,
         mounted: &Arc<Mounted>,
         dentry: &Arc<Dentry>,
-        is_internal: bool,
+        internal: Option<u64>,
     ) -> Result<u32, Why> {
-        let of = self.mounted(mounted, is_internal)?;
+        let of = self.mounted(mounted, internal)?;
         let mut line = Vec::new();
         let mut at = Some(dentry.clone());
         let mut number = 0;
@@ -293,6 +294,11 @@ impl<'a> Leaving<'a> {
         push(&mut self.files, (dentry, part))?;
         Ok(number)
     }
+}
+
+/// The id of `mount` if it is in no tree and the kernel has it for itself.
+fn internal_id(mount: &Mount) -> Option<u64> {
+    mount.internal.then_some(mount.id)
 }
 
 /// Whether `name` in `directory` is the file at `dentry`. A driver removes the

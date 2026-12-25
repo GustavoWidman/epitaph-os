@@ -330,6 +330,11 @@ impl Drop for NsRef {
 /// The id of the next mount.
 pub(crate) static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// An id that no mount has had.
+pub(crate) fn next_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 pub(crate) struct Mount {
     pub(crate) id: u64,
     pub(crate) slots: notify::Slots,
@@ -410,8 +415,7 @@ impl Mount {
         flags: MountFlags,
         internal: bool,
     ) -> Arc<Mount> {
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        Mount::numbered(id, fs, root, flags, internal)
+        Mount::numbered(next_id(), fs, root, flags, internal)
     }
 
     /// One with an id that no other has.

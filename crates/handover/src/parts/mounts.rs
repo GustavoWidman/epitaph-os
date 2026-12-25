@@ -29,8 +29,8 @@ fields! {
         /// that `..` leads out of that.
         pub has_strays: bool,
         /// It is in no tree: the kernel has it for files such as that of a
-        /// `memfd`.
-        pub is_internal: bool,
+        /// `memfd`. The id of its mount, which those show.
+        pub internal: Option<u64>,
     }
 
     /// A file under one of its names, which a mount shows or a program has.

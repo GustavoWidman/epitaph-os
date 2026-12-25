@@ -906,7 +906,7 @@ fn mounted_filesystems() -> Vec<MountedFilesystem> {
         source: source.map(bytes),
         is_read_only: number == 1,
         has_strays: number == 3,
-        is_internal: number == 4,
+        internal: (number == 4).then_some(5),
     };
     vec![
         of(1, 1, Some(b"/dev/vda1")),
