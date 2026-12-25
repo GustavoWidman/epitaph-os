@@ -8,13 +8,14 @@
 //!
 //! What goes over a connection is a row of [records](record), each a call or a
 //! reply of [ONC RPC](rpc), whose contents are in [XDR](xdr). Files have
-//! [handles](handle).
+//! [handles](handle) and [attributes](attr).
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 
+pub mod attr;
 pub mod handle;
 pub mod record;
 pub mod rpc;
