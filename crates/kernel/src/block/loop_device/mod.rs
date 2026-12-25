@@ -22,6 +22,7 @@ use abi::{loop_device::*, Errno, OpenFlags, Pod};
 use alloc::{
     collections::BTreeMap,
     format,
+    string::String,
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -42,6 +43,7 @@ use crate::{
     device::{Device, What},
     process,
     sync::{IrqSpinLock, Mutex},
+    time::Instant,
     uaccess,
 };
 
@@ -163,6 +165,28 @@ pub fn init() {
     for i in 0..INITIAL {
         let _ = add(&mut disks, i);
     }
+}
+
+/// Waits until no loop disk that is on `disk` in the end has a request under
+/// way, or until `deadline`. The name of one that still has.
+pub fn settle_above(disk: &Arc<Disk>, deadline: Instant) -> core::result::Result<(), String> {
+    for device in super::devices() {
+        let Some(driver) = device.disk.loop_device() else {
+            continue;
+        };
+        // One without a file has nothing under way.
+        if !device.disk.is_on(disk).unwrap_or(false) {
+            continue;
+        }
+        let queue = {
+            let state = driver.state.lock();
+            state.as_ref().map(|binding| binding.queue.clone())
+        };
+        if queue.is_some_and(|queue| !queue.drain_until(deadline)) {
+            return Err(device.name.clone());
+        }
+    }
+    Ok(())
 }
 
 impl FileOps for Control {

@@ -296,6 +296,17 @@ impl Disk {
         Ok(())
     }
 
+    /// Whether the sectors of `lower` are among those that it is made of, in
+    /// as many steps as it takes. A disk is not on itself.
+    pub fn is_on(self: &Arc<Self>, lower: &Arc<Self>) -> Result<bool, Errno> {
+        let mut is_there = false;
+        self.visit(&mut |found| {
+            is_there |= Arc::ptr_eq(found, lower);
+            Ok(())
+        })?;
+        Ok(is_there && !Arc::ptr_eq(self, lower))
+    }
+
     fn media(&self) -> Option<&Media> {
         match &self.driver {
             Backend::Hardware(driver) => driver.media(),

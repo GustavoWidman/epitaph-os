@@ -4,6 +4,8 @@
 //! files and symlinks, then damaged to check that bad metadata is an error
 //! and never a panic.
 
+mod rest;
+
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
 use core::{
     ptr::NonNull,
@@ -75,6 +77,32 @@ pub(super) const TESTS: &[Test] = &[
     ("kernel_waits_for_memory", kernel_waits_for_memory),
     ("loop_short_of_memory", loop_short_of_memory),
     ("ext4_corrupt_metadata", ext4_corrupt_metadata),
+    (
+        "rests_on_a_loop_disk_and_below",
+        rest::a_loop_disk_and_what_is_below,
+    ),
+    (
+        "rests_beside_the_freeze_of_a_program",
+        rest::beside_the_freeze_of_a_program,
+    ),
+    (
+        "rests_under_writes_that_do_not_end",
+        rest::under_writes_that_do_not_end,
+    ),
+    (
+        "rests_with_a_deleted_file_that_is_open",
+        rest::with_a_deleted_file_that_is_open,
+    ),
+    (
+        "rests_with_data_that_was_lost",
+        rest::with_data_that_was_lost,
+    ),
+    ("rests_with_a_disk_that_fails", rest::with_a_disk_that_fails),
+    (
+        "rests_with_a_disk_that_is_silent",
+        rest::with_a_disk_that_is_silent,
+    ),
+    ("rests_with_little_memory", rest::with_little_memory),
 ];
 
 const PAGE: u64 = PAGE_SIZE as u64;

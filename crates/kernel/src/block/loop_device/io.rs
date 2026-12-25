@@ -12,6 +12,7 @@ use crate::{
     block::{cache, Bounce, Op, Piece, Request, SECTOR_SIZE},
     sched::{self, WaitQueue},
     sync::{IrqSpinLock, Mutex, MutexGuard},
+    time::Instant,
 };
 
 /// The most zeroes written to a file at once.
@@ -86,6 +87,15 @@ impl Queue {
     pub(super) fn drain(&self) {
         self.idle
             .wait_until(|| (!self.pending.lock().active).then_some(()));
+    }
+
+    /// [`Queue::drain`] for a caller that has no binding lock, until
+    /// `deadline`. Returns whether the worker is through.
+    pub(super) fn drain_until(&self, deadline: Instant) -> bool {
+        let is_idle = || (!self.pending.lock().active).then_some(());
+        self.idle
+            .wait_until_deadline(Some(deadline), is_idle)
+            .is_some()
     }
 
     /// Finishes outstanding work and asks the worker to exit.
