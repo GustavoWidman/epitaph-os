@@ -2,12 +2,12 @@
 //! Some wait at a listener for as long as the test runs, and who connects
 //! comes only under the last kernel. Two never stop: one takes connections,
 //! and the other makes them and sends bytes around. The first process has
-//! more sockets, each in another state, and looks under each kernel whether
-//! they are as it left them. One of the kernels gives up its first starts,
-//! once it has written down all, and nobody may see anything of that.
-//!
-//! No connection goes on. So a start fails with `EBUSY` as long as somebody has
-//! one, and the first process tries again.
+//! more sockets and connections, each in another state, and looks under each
+//! kernel whether they are as it left them. One of the kernels gives up its
+//! first starts, once it has written down all, and nobody may see anything of
+//! that.
+
+mod streams;
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -24,6 +24,7 @@ use cases::sys::{self, Pid};
 use disk::next::{self, say, with_proc, Next, INIT};
 use disk::together::{at, now, out, Answer, Timed, Waiter, Words, Worker, TIMEOUT};
 use disk::written::Rng;
+use streams::{Endless, Moments};
 
 /// How many kernels they go on under.
 const KERNELS: u32 = 6;
@@ -31,6 +32,8 @@ const KERNELS: u32 = 6;
 /// the odd numbers do that.
 const REFUSING: u32 = 3;
 const REFUSED: u32 = 300;
+/// How many of these come with connections in all states.
+const REFUSED_WITH_ALL: u32 = 20;
 
 const F_GETFL: u64 = 3;
 const NONBLOCK: u64 = 0o4000;
@@ -532,8 +535,9 @@ fn send_around(to: SocketAddr, rng: &mut Rng) {
     thread::sleep(Duration::from_micros(u64::from(word >> 20)));
 }
 
-/// Calls `reboot` until nobody has a connection just then. Returns how often it
-/// said so.
+/// Calls `reboot` until nothing stands in the way just then, such as a
+/// connection that begins as its listener ends. Returns how often something
+/// did.
 fn start_next(wanted: Answer) -> u32 {
     let until = Instant::now() + Duration::from_secs(20);
     let mut busy = 0;
@@ -551,12 +555,6 @@ fn start_next(wanted: Answer) -> u32 {
 
 /// With such a socket open they cannot go on, and all stays as it is.
 fn refuse() {
-    let listener = Socket::new(LOCALHOST).bound(LOCALHOST, 0).listening(5);
-    let client = connect(listener.address());
-    expect(next::reboot(), Err(EBUSY), "a connection nobody accepted");
-    let server = must(listener.accept(0), "accept");
-    expect(next::reboot(), Err(EBUSY), "a connection");
-    exchange(client, server);
     let labeled = Socket::new(LOCALHOST);
     let (name, value) = (c"user.name", b"value");
     let args = [
@@ -580,8 +578,11 @@ fn go_on() -> ! {
     let mut client = Worker::new("sends bytes around", &mut words, || {
         send_around(to, &mut rng)
     });
+    let mut endless = Endless::new(&mut words);
+    waiters.extend(streams::waiters());
     let mut kept = Kept::new();
     let used = words.used();
+    let mut moments_rng = Rng(6);
     for number in 1..=KERNELS {
         match number {
             REFUSING => next.load_with(number, &format!("epitaph.handover=refuses:{REFUSED}")),
@@ -593,13 +594,23 @@ fn go_on() -> ! {
         }
         kept.note();
         if number == REFUSING + 1 {
-            let busy: u32 = (0..REFUSED).map(|_| start_next(Err(ECANCELED))).sum();
+            let busy: u32 = (REFUSED_WITH_ALL..REFUSED)
+                .map(|_| start_next(Err(ECANCELED)))
+                .sum();
             say(&format!("{REFUSED} starts given up, {busy} more refused"));
             kept.look();
             client.look();
+            endless.look();
             kept.note();
         }
+        // Its process has none of the connections that come next.
         let timed = timed(&mut words);
+        let moments = with_proc(|| Moments::new(&mut moments_rng));
+        if number == REFUSING + 1 {
+            for _ in 0..REFUSED_WITH_ALL {
+                start_next(Err(ECANCELED));
+            }
+        }
         // They wait by the time that the next kernel starts.
         thread::sleep(Duration::from_millis(300));
         with_proc(|| waiters.iter_mut().for_each(|it| it.looks[0].take_asleep()));
@@ -611,8 +622,10 @@ fn go_on() -> ! {
             let [before, after] = &waiter.looks;
             before.compare(after);
         }
+        with_proc(|| moments.look());
         kept.look();
         client.look();
+        endless.look();
         timed.end(after);
         words.free(used);
         say(&format!(
@@ -621,6 +634,7 @@ fn go_on() -> ! {
     }
     waiters.into_iter().for_each(Waiter::end);
     client.end();
+    endless.end();
     must(call(Sys::kill, [server as u64, SIGKILL]), "kill");
     expect(sys::wait(server), SIGKILL as i32, "how the server ended");
     kept.end();

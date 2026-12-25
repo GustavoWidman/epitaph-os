@@ -231,6 +231,7 @@ numbers! {
     rt_sigprocmask 14 135
     rt_sigqueueinfo 129 138
     rt_sigreturn 15 139
+    sendto 44 206
     setxattrat 463 463
     sigaltstack 131 132
     rt_sigsuspend 130 133
