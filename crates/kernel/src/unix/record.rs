@@ -726,13 +726,6 @@ fn next(bytes: &mut Reader<'_>, len: usize) -> Result<Bytes, Why> {
         return Ok(Bytes::default());
     }
     let mut buffer = Buffer::try_new(len).ok_or(Why::NoMemory)?;
-    let mut piece = [0; 512];
-    let mut left = len;
-    while left != 0 {
-        let count = left.min(piece.len());
-        bytes.take(&mut piece[..count])?;
-        buffer.extend(&piece[..count]);
-        left -= count;
-    }
+    bytes.each(len, |piece| buffer.extend(piece))?;
     Ok(buffer.freeze())
 }
