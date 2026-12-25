@@ -385,6 +385,44 @@ fn failing_disk(image: Vec<u8>) -> (Arc<BlockDevice>, Arc<Failing>) {
     (device, driver)
 }
 
+/// A direct write whose end a program asks for only once the filesystem is
+/// frozen changes nothing there any more.
+pub(super) fn with_a_direct_write_that_nobody_waits_for() -> TestResult {
+    let (fs, ram) = mounted(writable_image())?;
+    let old = pattern(1, 4 * PAGE_SIZE);
+    let new = pattern(2, 2 * PAGE_SIZE);
+    let file = write(&fs.root(), b"direct", &old)?;
+    file.fsync(false).map_err(|_| "fsync failed")?;
+    fs.drop_caches();
+    let before = file.metadata().mtime;
+    sched::sleep(Duration::from_millis(20));
+    let started = file.start_direct_write(PAGE, new.len(), &mut |buffer| {
+        buffer.copy_from_slice(&new);
+        Ok(())
+    });
+    let started = started.map_err(|_| "a direct write failed")?;
+    let started = started.ok_or("the write is no direct one")?;
+    let sent = file.metadata().mtime;
+    check(sent != before, "the write left the time as it was")?;
+    fs.freeze().map_err(|_| "a freeze failed")?;
+    let written = started.finish(&mut |_| Ok(0));
+    check(written == Ok(new.len()), "a direct write failed")?;
+    check(
+        file.metadata().mtime == sent,
+        "its time is not that of the call",
+    )?;
+    rest::write_ahead().map_err(|_| "writing ahead failed")?;
+    let parts = begin()?.take_parts();
+    check(parts[0].is_frozen, "the freeze of a program is over")?;
+    let after = found(ram.bytes.lock().clone())?;
+    let content = [&old[..PAGE_SIZE], &new, &old[3 * PAGE_SIZE..]].concat();
+    has(&after, b"direct", &content)?;
+    after.unmounted();
+    fs.thaw().map_err(|_| "a thaw failed")?;
+    fs.unmounted();
+    Ok(())
+}
+
 /// Lost data that no program has heard of keeps the files from being left,
 /// with the name of the file, until an fsync tells of it.
 pub(super) fn with_data_that_was_lost() -> TestResult {

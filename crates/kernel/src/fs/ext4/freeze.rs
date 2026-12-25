@@ -211,6 +211,8 @@ impl Shared {
         };
         for node in nodes {
             drop(node.alone());
+            // It counts there only once a program asks how it went.
+            self.data_writes.fetch_add(1, Ordering::AcqRel);
         }
         self.write_out()?;
         let _one = self.turn_to_commit();
