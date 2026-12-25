@@ -61,6 +61,10 @@ name = "timers"
 path = "src/timers.rs"
 
 [[bin]]
+name = "pidfds"
+path = "src/pidfds.rs"
+
+[[bin]]
 name = "pipeline"
 path = "src/pipeline.rs"
 

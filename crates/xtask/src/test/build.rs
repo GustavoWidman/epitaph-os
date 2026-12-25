@@ -816,7 +816,7 @@ fn liburing_tests(target: Target) -> Result<PathBuf, String> {
     nix_store::build(&format!("liburing-tests-{}", target.as_str()))
 }
 
-const DISK_PROGRAMS: [&str; 17] = [
+const DISK_PROGRAMS: [&str; 18] = [
     "crash",
     "pressure",
     "out_of_memory",
@@ -831,6 +831,7 @@ const DISK_PROGRAMS: [&str; 17] = [
     "pipeline",
     "event_loop",
     "timers",
+    "pidfds",
     "files_stay",
     "mounts_stay",
     "network",
