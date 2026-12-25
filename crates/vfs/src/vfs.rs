@@ -133,6 +133,11 @@ impl Vfs {
         }
     }
 
+    /// The tree that an earlier kernel left.
+    pub fn arrived(mounts: Arc<MountNs>, special: Arc<dyn SpecialFiles>) -> Vfs {
+        Vfs { mounts, special }
+    }
+
     /// The mount namespace the first process starts in.
     pub fn mounts(&self) -> &Arc<MountNs> {
         &self.mounts

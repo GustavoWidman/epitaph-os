@@ -1,0 +1,313 @@
+//! The mounts of the first namespace, and where in them somebody has a file.
+//!
+//! Nothing changes a tree or a directory meanwhile.
+
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+use core::sync::atomic::Ordering;
+
+use handover::{
+    parts::{self, MountedFilesystem, NamedFile, NextNumbers, Place},
+    Bytes, Record, Why,
+};
+
+use super::no_memory;
+use crate::{
+    dentry::Dentry,
+    inode::same_object,
+    mount::{self, tree, Mount, MountFlags, Mounted},
+    propagation::{self, Group, Stock},
+    Errno, FileSystem, Inode, MountNs, Path,
+};
+
+/// A filesystem as the record has it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Known {
+    pub number: u32,
+    /// The kernel makes its files itself, and the next one makes others under
+    /// the same names.
+    pub is_made: bool,
+}
+
+/// Says how the record has a filesystem, or why it cannot. The second argument
+/// says whether it is one that the kernel has for itself.
+pub type Know<'a> = dyn FnMut(&Arc<dyn FileSystem>, bool) -> Result<Known, Why> + 'a;
+
+/// Files that no name leads to, each with the number of its filesystem.
+pub type Nameless = Vec<(u32, Arc<dyn Inode>)>;
+
+/// Why no record has a place for the mount that `path` is in, if none has.
+pub fn in_the_way(path: &Path) -> Option<&'static str> {
+    why_not(&path.mount)
+}
+
+fn why_not(mount: &Mount) -> Option<&'static str> {
+    if mount.owners.get().is_some() {
+        return Some("a mount with other owners");
+    }
+    if !mount.covers.lock().is_empty() {
+        return Some("a mount that covers one out of the tree");
+    }
+    let is_other = !mount.fs.owner.is_initial();
+    is_other.then_some("a filesystem of another user namespace")
+}
+
+/// What is known so far of the mounts and files that go into a record.
+pub struct Leaving<'a> {
+    know: &'a mut Know<'a>,
+    mounted: Vec<(Arc<Mounted>, Known, MountedFilesystem)>,
+    files: Vec<(Arc<Dentry>, NamedFile)>,
+    /// The number of each file, by the address of its dentry, which stays
+    /// taken as long as this has the dentry.
+    numbers: BTreeMap<*const Dentry, u32>,
+    mounts: Vec<parts::Mount>,
+    /// The number of each mount, by its id.
+    ids: BTreeMap<u64, u32>,
+    stock: Stock,
+}
+
+impl<'a> Leaving<'a> {
+    pub fn new(know: &'a mut Know<'a>) -> Self {
+        Self {
+            know,
+            mounted: Vec::new(),
+            files: Vec::new(),
+            numbers: BTreeMap::new(),
+            mounts: Vec::new(),
+            ids: BTreeMap::new(),
+            stock: Stock::default(),
+        }
+    }
+
+    /// Adds all mounts of `namespace`, which come before any other.
+    pub fn add_tree(&mut self, namespace: &MountNs) -> Result<(), Why> {
+        let all = {
+            let _tree = tree();
+            namespace.bottom().tree().map_err(no_memory)?
+        };
+        all.iter().try_for_each(|mount| self.add_mount(mount, true))
+    }
+
+    /// Where a program has the file at `path`.
+    pub fn place(&mut self, path: &Path) -> Result<Place, Why> {
+        let mount: &Arc<Mount> = &path.mount;
+        if !mount.internal && !self.ids.contains_key(&mount.id) {
+            if mount.ns().is_some() {
+                return Err(Why::Value("a mount of another namespace"));
+            }
+            self.add_mount(mount, false)?;
+        }
+        Ok(Place {
+            mount: self.ids.get(&mount.id).copied().unwrap_or(0),
+            file: self.file(&mount.fs, &path.dentry, mount.internal)?,
+        })
+    }
+
+    /// Puts everything into `record`. The next filesystem without a disk gets
+    /// the minor number `device`. Returns the files that no name leads to, each
+    /// with the number of its filesystem.
+    pub fn finish(self, record: &mut Record, device: u32) -> Result<Nameless, Why> {
+        let mut nameless = Nameless::new();
+        for (dentry, part) in &self.files {
+            let (_, known, _) = &self.mounted[part.mounted as usize - 1];
+            if part.is_gone {
+                push(&mut nameless, (known.number, dentry.inode().clone()))?;
+            }
+        }
+        record.mounted_filesystems = room(self.mounted.len())?;
+        let mounted = self.mounted.into_iter().map(|(_, _, part)| part);
+        record.mounted_filesystems.extend(mounted);
+        record.named_files = room(self.files.len())?;
+        record
+            .named_files
+            .extend(self.files.into_iter().map(|(_, part)| part));
+        record.mounts = self.mounts;
+        record.next_numbers = Some(NextNumbers {
+            mount: mount::NEXT_ID.load(Ordering::Relaxed),
+            group: propagation::NEXT_GROUP.load(Ordering::Relaxed),
+            device,
+        });
+        Ok(nameless)
+    }
+
+    fn add_mount(&mut self, mount: &Arc<Mount>, is_in_tree: bool) -> Result<(), Why> {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let Mount {
+            id,
+            // Follows from the id.
+            slots: _,
+            fs,
+            root,
+            // Nobody puts one like that into a tree.
+            internal: _,
+            usage,
+            kept_flags,
+            locked,
+            // Follows from those on it.
+            has_locked: _,
+            expiring,
+            // `why_not` looks at these.
+            owners: _,
+            covers: _,
+            place,
+            // These say themselves where they are.
+            above: _,
+            sharing,
+            // How this kernel counts the uses of a mount.
+            shares: _,
+            listed: _,
+        } = &**mount;
+        if let Some(why) = why_not(mount) {
+            return Err(Why::Value(why));
+        }
+        let at = place.read().at.clone();
+        let place = at.map(|at| self.place(&at)).transpose()?;
+        let root = self.file(fs, root, false)?;
+        let (peers, master, is_unbindable) = {
+            let sharing = sharing.lock();
+            let id = |group: &Option<Arc<Group>>| group.as_ref().map_or(0, |group| group.id);
+            (id(&sharing.peers), id(&sharing.master), sharing.unbindable)
+        };
+        let number = number_after(self.mounts.len())?;
+        let part = parts::Mount {
+            number,
+            id: *id,
+            mounted: self.mounted(fs, false)?,
+            root,
+            place,
+            is_in_tree,
+            flags: usage.flags().0,
+            kept_flags: kept_flags.load(Ordering::Relaxed),
+            is_locked: locked.load(Ordering::Relaxed),
+            is_expiring: expiring.load(Ordering::Relaxed),
+            peers,
+            master,
+            is_unbindable,
+        };
+        self.stock.take().map_err(no_memory)?;
+        self.ids.insert(*id, number);
+        push(&mut self.mounts, part)
+    }
+
+    /// The number of `mounted`, which is internal or not.
+    fn mounted(&mut self, mounted: &Arc<Mounted>, is_internal: bool) -> Result<u32, Why> {
+        let is_it = |(known, _, _): &&(Arc<Mounted>, _, _)| Arc::ptr_eq(known, mounted);
+        if let Some((_, _, part)) = self.mounted.iter().find(is_it) {
+            // One of these is of a mount that nobody has put anywhere yet.
+            return match part.is_internal == is_internal {
+                true => Ok(part.number),
+                false => Err(Why::Value("a mount that is being made")),
+            };
+        }
+        // Without `..`, as whoever adds a field has to see to it here.
+        let Mounted {
+            fs,
+            // The first of its files.
+            root: _,
+            // `why_not` looks at it.
+            owner: _,
+            source,
+            usage,
+            strays,
+            // Follows from the mounts.
+            shows_part: _,
+            // Of programs that go on with their rules or not at all.
+            ruled: _,
+        } = &**mounted;
+        let known = (self.know)(fs, is_internal)?;
+        let number = number_after(self.mounted.len())?;
+        let part = MountedFilesystem {
+            number,
+            filesystem: known.number,
+            source: source.as_deref().map(bytes_of).transpose()?,
+            is_read_only: usage.flags().contains(MountFlags::RDONLY),
+            has_strays: strays.load(Ordering::Relaxed) != 0,
+            is_internal,
+        };
+        push(&mut self.mounted, (mounted.clone(), known, part))?;
+        Ok(number)
+    }
+
+    /// The number of the file at `dentry`, after those of its directories.
+    fn file(
+        &mut self,
+        mounted: &Arc<Mounted>,
+        dentry: &Arc<Dentry>,
+        is_internal: bool,
+    ) -> Result<u32, Why> {
+        let of = self.mounted(mounted, is_internal)?;
+        let mut line = Vec::new();
+        let mut at = Some(dentry.clone());
+        let mut number = 0;
+        while let Some(dentry) = at {
+            if let Some(known) = self.numbers.get(&Arc::as_ptr(&dentry)) {
+                number = *known;
+                break;
+            }
+            at = dentry.parent();
+            push(&mut line, dentry)?;
+        }
+        while let Some(dentry) = line.pop() {
+            number = self.add_file(of, dentry, number)?;
+        }
+        Ok(number)
+    }
+
+    /// Adds the file at `dentry`, whose directory has the number `directory`.
+    fn add_file(&mut self, of: u32, dentry: Arc<Dentry>, directory: u32) -> Result<u32, Why> {
+        let (mounted, known, _) = &self.mounted[of as usize - 1];
+        let name = dentry.name();
+        let is_gone = match directory.checked_sub(1) {
+            Some(directory) => {
+                let (directory, part) = &self.files[directory as usize];
+                part.is_gone || dentry.is_unlinked() || !leads(directory, &name, &dentry)?
+            }
+            None if Arc::ptr_eq(&dentry, &mounted.root) => false,
+            None => return Err(Why::Value("a file in no directory")),
+        };
+        if is_gone && known.is_made {
+            return Err(Why::Value("a file of the kernel that is gone"));
+        }
+        let number = number_after(self.files.len())?;
+        let part = NamedFile {
+            number,
+            mounted: of,
+            directory,
+            name: bytes_of(&name)?,
+            inode: (!known.is_made).then(|| dentry.inode().metadata().ino),
+            is_gone,
+        };
+        self.stock.take().map_err(no_memory)?;
+        self.numbers.insert(Arc::as_ptr(&dentry), number);
+        push(&mut self.files, (dentry, part))?;
+        Ok(number)
+    }
+}
+
+/// Whether `name` in `directory` is the file at `dentry`. A driver removes the
+/// node of its device without a look at who has it open.
+fn leads(directory: &Dentry, name: &[u8], dentry: &Dentry) -> Result<bool, Why> {
+    match directory.inode().lookup(name) {
+        Ok(inode) => Ok(same_object(&inode, dentry.inode())),
+        Err(Errno::ENOENT) => Ok(false),
+        Err(Errno::ENOMEM) => Err(Why::NoMemory),
+        Err(_) => Err(Why::Value("a directory that cannot be read")),
+    }
+}
+
+fn number_after(count: usize) -> Result<u32, Why> {
+    u32::try_from(count + 1).map_err(|_| Why::Value("too many of them"))
+}
+
+fn room<T>(count: usize) -> Result<Vec<T>, Why> {
+    crate::room(count).map_err(no_memory)
+}
+
+fn push<T>(list: &mut Vec<T>, item: T) -> Result<(), Why> {
+    propagation::push(list, item).map_err(no_memory)
+}
+
+fn bytes_of(bytes: &[u8]) -> Result<Bytes, Why> {
+    let mut copy = room(bytes.len())?;
+    copy.extend_from_slice(bytes);
+    Ok(Bytes(copy))
+}

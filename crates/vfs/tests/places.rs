@@ -1,0 +1,723 @@
+//! Mounts and the places of files that another kernel makes again from what
+//! this one wrote of them are the same to every program.
+
+mod common;
+
+use std::sync::Arc;
+
+use abi::{OpenFlags, Seals};
+use common::*;
+use cred::{IdKind, NsKind, UserNs};
+use handover::parts::{Clock, KernelFilesystem, Machine, NamedFile, Place, Steering};
+use handover::section::Sink;
+use handover::{Bytes, Record, Why};
+use vfs::places::{Arrived, Files, Known, Leaving};
+use vfs::tmpfs::{self, Keeper, Tmpfs, Tree};
+use vfs::{
+    Dev, FileSystem, FsContext, Inode, MountFlags, NewMount, Page, Path, PeerGroups, Propagation,
+    RenameMode, Vfs, NOTHING,
+};
+
+/// The numbers that the record has the filesystem at the bottom of the tree
+/// with, and the one that is in none. Any other has its minor number.
+const BOTTOM: u32 = 99;
+const INTERNAL: u32 = 50;
+/// That of one whose files the kernel makes itself.
+const MADE: u32 = 60;
+
+/// A kernel with filesystems in memory.
+struct Kernel {
+    world: World,
+    filesystems: Vec<Arc<Tmpfs>>,
+    internal: Path,
+}
+
+impl Kernel {
+    fn new() -> Kernel {
+        let World { clock, .. } = World::new();
+        let root = Tmpfs::new(Dev::new(0, 1), clock.clone(), 0o755);
+        let special = Arc::new(Special::default());
+        let vfs = Vfs::new(root.clone(), Arc::new(SpecialHandle(special.clone())));
+        let internal = Tmpfs::new(Dev::new(0, INTERNAL), clock.clone(), 0o777);
+        Kernel {
+            filesystems: vec![root, internal.clone()],
+            internal: vfs.detached(internal),
+            world: World {
+                clock,
+                special,
+                mounts: vfs.mounts().clone(),
+                fs: FsContext::new(vfs.root()),
+                vfs,
+                files: vfs::FdTable::new(vfs::DEFAULT_NOFILE),
+                cred: Arc::new(vfs::Cred::root()),
+            },
+        }
+    }
+
+    fn at(&self, path: &str) -> Path {
+        self.world.lookup(path).unwrap()
+    }
+
+    fn directories(&self, paths: &[&str]) {
+        paths
+            .iter()
+            .for_each(|path| self.world.mkdir(path).unwrap());
+    }
+
+    /// Mounts a new filesystem with the number `minor`.
+    fn mount(&mut self, path: &str, minor: u32, with: impl Into<NewMount>) {
+        let filesystem = self.world.tmpfs(minor);
+        self.filesystems.push(filesystem.clone());
+        let at = self.at(path);
+        self.world.mounts.mount(&at, filesystem, with).unwrap();
+    }
+
+    fn bind(&self, from: &str, to: &str) {
+        let (from, to) = (self.at(from), self.at(to));
+        self.world.mounts.bind(&from, &to, true).unwrap();
+    }
+
+    fn set(&self, path: &str, to: Propagation) {
+        let at = self.at(path);
+        self.world.mounts.set_propagation(&at, to, false).unwrap();
+    }
+
+    /// The file at `path`, which is made if there is none.
+    fn open(&self, path: &str) -> Path {
+        let fd = self.world.open(path, RDWR | CREAT, 0o644).unwrap();
+        self.world.file(fd).path().unwrap().clone()
+    }
+
+    /// The record of all mounts and of these `paths`, as the next kernel
+    /// reads it, and where they are in it.
+    fn leave(&self, paths: &[&Path]) -> Result<(Record, Vec<Place>), Why> {
+        let mut know = |filesystem: &Arc<dyn FileSystem>, is_internal: bool| {
+            let number = match filesystem.name() {
+                NOTHING => BOTTOM,
+                _ => filesystem.dev().minor,
+            };
+            let is_made = [BOTTOM, MADE].contains(&number);
+            match is_internal == (number == INTERNAL) {
+                true => Ok(Known { number, is_made }),
+                false => Err(Why::Value("no filesystem of a program")),
+            }
+        };
+        let mut leaving = Leaving::new(&mut know);
+        leaving.add_tree(&self.world.mounts)?;
+        let places = paths.iter().map(|path| leaving.place(path));
+        let places = places.collect::<Result<Vec<_>, _>>()?;
+        let mut record = empty();
+        let nameless = leaving.finish(&mut record, 77)?;
+        let mut tree = Tree::default();
+        let mut filesystems = self.filesystems.clone();
+        filesystems.sort_by_key(|filesystem| filesystem.dev().minor);
+        for filesystem in filesystems {
+            let number = filesystem.dev().minor;
+            let own = nameless.iter().filter(|(of, _)| *of == number);
+            let own: Vec<_> = own.map(|(_, inode)| inode.clone()).collect();
+            let left = filesystem.leave(number, &own, &mut tree, &mut Empty);
+            record.memory_filesystems.push(left.unwrap());
+        }
+        record.memory_inodes = tree.inodes;
+        record.memory_names = tree.names;
+        record.memory_attributes = tree.attributes;
+        let mut bytes = Vec::new();
+        let (_, sum) = record.write(Buffer(&mut bytes)).unwrap();
+        let record = Record::read(std::iter::once(&bytes[..]), sum).unwrap();
+        assert_eq!(record.check_without_programs(&mut |_| true), Ok(()));
+        Ok((record, places))
+    }
+
+    /// The kernel after this one, and where it finds what was at `paths`.
+    fn next(&self, paths: &[&Path]) -> (Kernel, Vec<Path>) {
+        let (record, places) = self.leave(paths).unwrap();
+        self.next_from(record, &places)
+    }
+
+    /// The same for a record of this kernel.
+    fn next_from(&self, mut record: Record, places: &[Place]) -> (Kernel, Vec<Path>) {
+        let tree = Tree {
+            inodes: std::mem::take(&mut record.memory_inodes),
+            names: std::mem::take(&mut record.memory_names),
+            attributes: std::mem::take(&mut record.memory_attributes),
+        };
+        let clock = &self.world.clock;
+        let filesystems = record.memory_filesystems.iter();
+        let filesystems =
+            filesystems.map(|at| tmpfs::Arrived::build(at, &tree, clock.clone()).unwrap());
+        let filesystems: Vec<_> = filesystems.collect();
+        let internal = filesystems.iter().map(|at| at.filesystem());
+        let mut internal = internal.filter(|at| at.dev().minor == INTERNAL);
+        let next = Next {
+            internal: self.world.vfs.detached(internal.next().unwrap().clone()),
+            filesystems,
+        };
+        let mut arrived = Arrived::build(&mut record, &next).unwrap();
+        let special = Arc::new(Special::default());
+        let vfs = Vfs::arrived(
+            arrived.namespace().clone(),
+            Arc::new(SpecialHandle(special.clone())),
+        );
+        let places = places.iter().map(|place| arrived.path(place, &next));
+        let places = places.collect::<Result<_, _>>().unwrap();
+        let filesystems = next.filesystems.iter().map(|at| at.filesystem().clone());
+        let kernel = Kernel {
+            filesystems: filesystems.collect(),
+            internal: next.internal.clone(),
+            world: World {
+                clock: clock.clone(),
+                special,
+                mounts: vfs.mounts().clone(),
+                fs: FsContext::new(vfs.root()),
+                vfs,
+                files: vfs::FdTable::new(vfs::DEFAULT_NOFILE),
+                cred: Arc::new(vfs::Cred::root()),
+            },
+        };
+        (kernel, places)
+    }
+
+    fn mounts(&self) -> Vec<Seen> {
+        let root = self.world.mounts.root();
+        let roots = self.world.mounts.mount_roots();
+        roots.iter().map(|mount| Seen::of(mount, &root)).collect()
+    }
+}
+
+/// What the next kernel has before there are mounts.
+struct Next {
+    filesystems: Vec<tmpfs::Arrived>,
+    internal: Path,
+}
+
+impl Next {
+    fn find(&self, number: u32) -> Option<&tmpfs::Arrived> {
+        let mut all = self.filesystems.iter();
+        all.find(|at| at.filesystem().dev().minor == number)
+    }
+}
+
+impl Files for Next {
+    fn filesystem(&self, number: u32) -> Option<Arc<dyn FileSystem>> {
+        match number {
+            BOTTOM => Some(vfs::nothing()),
+            _ => self.find(number).map(|at| at.filesystem().clone() as _),
+        }
+    }
+
+    fn internal(&self, filesystem: u32) -> Option<Path> {
+        (filesystem == INTERNAL).then(|| self.internal.clone())
+    }
+
+    fn inode(&self, filesystem: u32, inode: u64) -> Option<Arc<dyn Inode>> {
+        self.find(filesystem)?.inode(inode)
+    }
+}
+
+struct Buffer<'a>(&'a mut Vec<u8>);
+
+impl Sink for Buffer<'_> {
+    fn add(&mut self, bytes: &[u8]) -> Result<(), Why> {
+        self.0.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+/// Files without pages.
+struct Empty;
+
+impl Keeper for Empty {
+    fn object_of(&mut self, _: &Arc<dyn Inode>, has_pages: bool) -> vfs::Result<u32> {
+        assert!(!has_pages);
+        Ok(0)
+    }
+
+    fn keep(&mut self, _: u32, _: u64, _: &Arc<Page>) -> vfs::Result<()> {
+        unreachable!("no file has pages")
+    }
+}
+
+/// A record of the filesystem at the bottom.
+fn empty() -> Record {
+    let nothing = || Bytes(Vec::new());
+    let machine = Machine {
+        next_pid: 1,
+        boot_id: [0; 16],
+        host_name: nothing(),
+        domain_name: nothing(),
+        random_generation: 0,
+        next_inode: 1,
+        next_eventfd: 0,
+    };
+    let clock = Clock {
+        base_ticks: 0,
+        base_nanos: 0,
+        nanos_per_tick: 1,
+        wall_offset: 0,
+        boot_ticks: 0,
+        boot_nanos_per_tick: 1,
+        steering: Steering {
+            status: 0,
+            state: 0,
+            leap: 0,
+            offset: 0,
+            piece: 0,
+            adjustment: 0,
+            adjustment_piece: 0,
+            frequency: 0,
+            constant: 0,
+            tick: 0,
+            max_error: 0,
+            estimated_error: 0,
+            reference: 0,
+            tai: 0,
+            last: 0,
+            second: 0,
+        },
+    };
+    let mut record = Record::of_machine(machine, clock);
+    record.kernel_filesystems.push(KernelFilesystem {
+        number: BOTTOM,
+        kind: Bytes(NOTHING.into()),
+        device: 0,
+        options: nothing(),
+    });
+    record
+}
+
+/// What programs see of a mount.
+#[derive(Debug, PartialEq)]
+struct Seen {
+    id: u64,
+    below: u64,
+    at: Vec<u8>,
+    part: Vec<u8>,
+    flags: MountFlags,
+    source: Vec<u8>,
+    is_read_only: bool,
+    groups: PeerGroups,
+    dev: Dev,
+}
+
+impl Seen {
+    fn of(mount: &Path, root: &Path) -> Seen {
+        Seen {
+            id: mount.mount_id(),
+            below: mount.parent_mount_id(),
+            at: mount.name_from(root),
+            part: mount.mounted_part(),
+            flags: mount.mount_flags(),
+            source: mount.filesystem_source(),
+            is_read_only: mount.filesystem_read_only(),
+            groups: mount.peer_groups(root),
+            dev: mount.dev(),
+        }
+    }
+}
+
+/// What a program sees of a file that it has.
+#[derive(Debug, PartialEq)]
+struct Had {
+    name: Vec<u8>,
+    is_unlinked: bool,
+    mount: u64,
+    /// The inodes of the file and of the directories that it is in.
+    lineage: Vec<u64>,
+}
+
+impl Had {
+    fn of(path: &Path, root: &Path) -> Had {
+        let lineage = path.lineage();
+        Had {
+            name: path.name_from(root),
+            is_unlinked: path.is_unlinked(),
+            mount: path.mount_id(),
+            lineage: lineage.iter().map(|inode| inode.metadata().ino).collect(),
+        }
+    }
+}
+
+/// Whether the next kernel has all mounts and what was at `paths`.
+fn go_on(kernel: &Kernel, paths: &[&Path]) -> (Kernel, Vec<Path>) {
+    let (next, places) = kernel.next(paths);
+    assert_eq!(next.mounts(), kernel.mounts());
+    let had = |paths: &[&Path], root: &Path| -> Vec<Had> {
+        paths.iter().map(|path| Had::of(path, root)).collect()
+    };
+    let there: Vec<&Path> = places.iter().collect();
+    assert_eq!(
+        had(&there, &next.world.mounts.root()),
+        had(paths, &kernel.world.mounts.root())
+    );
+    (next, places)
+}
+
+/// A root with something mounted on it, over that, and on a file.
+fn a_few_mounts() -> Kernel {
+    let mut kernel = Kernel::new();
+    kernel.directories(&["/a", "/b", "/c", "/c/d"]);
+    kernel.open("/file");
+    let with = NewMount {
+        flags: MountFlags::NOSUID | MountFlags::NODEV | MountFlags::RELATIME,
+        source: Some(b"some where".into()),
+        ..NewMount::default()
+    };
+    kernel.mount("/a", 20, with);
+    kernel.directories(&["/a/x", "/a/x/y"]);
+    kernel.mount("/a/x", 21, MountFlags::RDONLY);
+    kernel.mount("/a/x", 22, MountFlags::NOEXEC);
+    kernel.open("/a/x/one");
+    kernel.bind("/a/x/one", "/file");
+    kernel.bind("/c/d", "/b");
+    kernel
+}
+
+#[test]
+fn mounts_are_where_they_were() {
+    let kernel = a_few_mounts();
+    let at = kernel.at("/a");
+    let flags = MountFlags::NOSUID | MountFlags::RDONLY;
+    let mounts = &kernel.world.mounts;
+    mounts.set_flags(&at, false, None, |_| flags).unwrap();
+    let (next, _) = go_on(&kernel, &[]);
+    // One more kernel finds the same, and no new mount has the id of another.
+    let (mut last, _) = go_on(&next, &[]);
+    let ids: Vec<u64> = last.mounts().iter().map(|mount| mount.id).collect();
+    last.mount("/c", 23, MountFlags::default());
+    assert!(!ids.contains(&last.at("/c").mount_id()));
+}
+
+/// A record of the next kernel says the same as the one that it came from, also
+/// of what no program sees.
+#[test]
+fn nothing_of_a_mount_is_left_out() {
+    let mut kernel = a_few_mounts();
+    let with = NewMount {
+        read_only: true,
+        ..NewMount::default()
+    };
+    kernel.mount("/c", 30, with);
+    let path = kernel.open("/a/x/one");
+    let expired = kernel.world.mounts.expire(kernel.at("/b"));
+    assert_eq!(expired, Err(vfs::Errno::EAGAIN));
+    let (mut record, places) = kernel.leave(&[&path]).unwrap();
+    assert!(record.mounts.iter().any(|mount| mount.is_expiring));
+    // As in a copy for a less privileged user.
+    record.mounts[2].is_locked = true;
+    record.mounts[2].kept_flags = MountFlags::NODEV.0;
+    let numbers = record.next_numbers.as_mut().unwrap();
+    numbers.mount += 1_000_000;
+    numbers.group += 1_000_000;
+    let numbers = numbers.clone();
+
+    let (mut next, paths) = kernel.next_from(record.clone(), &places);
+    let (again, there) = next.leave(&[&paths[0]]).unwrap();
+    assert_eq!(there, places);
+    assert_eq!(again.mounts, record.mounts);
+    assert_eq!(again.mounted_filesystems, record.mounted_filesystems);
+    assert_eq!(again.named_files, record.named_files);
+
+    next.directories(&["/new"]);
+    next.mount("/new", 31, MountFlags::default());
+    next.set("/new", Propagation::Shared);
+    let new = next.at("/new");
+    assert!(new.mount_id() >= numbers.mount);
+    let groups = new.peer_groups(&next.world.mounts.root());
+    assert!(groups.shared >= Some(numbers.group));
+}
+
+#[test]
+fn files_are_where_they_were() {
+    let kernel = a_few_mounts();
+    let world = &kernel.world;
+    let named = kernel.open("/c/d/named");
+    let through_bind = kernel.open("/b/named");
+    let on_top = kernel.open("/a/x/one");
+    let on_file = kernel.at("/file");
+    let gone = kernel.open("/c/gone");
+    world.unlink("/c/gone").unwrap();
+    // Another file has the name.
+    let replaced = kernel.open("/c/new");
+    world.unlink("/c/new").unwrap();
+    let new = kernel.open("/c/new");
+    // A file that was gone before its directory.
+    kernel.directories(&["/c/old", "/c/old/older"]);
+    let lost = kernel.open("/c/old/older/lost");
+    world.unlink("/c/old/older/lost").unwrap();
+    let older = kernel.at("/c/old/older");
+    for path in ["/c/old/older", "/c/old"] {
+        world.rmdir(path).unwrap();
+    }
+    let fd = world
+        .open("/c", RDWR | OpenFlags::O_TMPFILE, 0o600)
+        .unwrap();
+    let never_named = world.file(fd).path().unwrap().clone();
+    // One whose name went without a word to those who have it.
+    let removed = kernel.open("/c/removed");
+    kernel.at("/c").inode().unlink(b"removed").unwrap();
+    let all = [
+        &named,
+        &through_bind,
+        &on_top,
+        &on_file,
+        &gone,
+        &replaced,
+        &new,
+        &lost,
+        &older,
+        &never_named,
+        &kernel.at("/a/x"),
+        &kernel.at("/"),
+    ];
+    let (next, places) = go_on(&kernel, &all);
+    // Two have the same file, which a third one finds by its name.
+    assert!(next.at("/c/d/named").same(&places[0]));
+    assert!(Arc::ptr_eq(places[0].inode(), places[1].inode()));
+    assert!(next.at("/c/new").same(&places[6]));
+    // The two that are in one directory that is gone.
+    assert!(Arc::ptr_eq(&places[7].lineage()[1], places[8].inode()));
+
+    // One that got the name of its file back, by way of another one.
+    let linked = kernel.open("/c/linked");
+    world.link("/c/linked", "/c/other").unwrap();
+    world.unlink("/c/linked").unwrap();
+    world.link("/c/other", "/c/linked").unwrap();
+    go_on(&kernel, &[&linked]);
+
+    let (_, places) = kernel.next(&[&removed]);
+    let root = kernel.world.mounts.root();
+    let had = Had {
+        is_unlinked: true,
+        ..Had::of(&removed, &root)
+    };
+    assert_eq!(Had::of(&places[0], &root), had);
+
+    // The same for a directory, with a file that still has its name in it.
+    kernel.directories(&["/c/moved"]);
+    let inside = kernel.open("/c/moved/inside");
+    let directory = kernel.at("/c").inode().clone();
+    let to = kernel.at("/c/d").inode().clone();
+    directory
+        .rename(b"moved", &to, b"other", RenameMode::Replace)
+        .unwrap();
+    let (_, places) = kernel.next(&[&inside]);
+    assert_eq!(places[0].metadata().ino, inside.metadata().ino);
+    assert!(places[0].is_unlinked());
+}
+
+#[test]
+fn files_of_the_kernel_are_in_no_tree() {
+    let kernel = a_few_mounts();
+    let files = &kernel.filesystems[1];
+    let inode = files
+        .unnamed_file(0o777, 0, 0, true, Seals::empty())
+        .unwrap();
+    let path = kernel.internal.unnamed(b"memfd:a/b", inode);
+    let (next, places) = kernel.next(&[&path]);
+    let root = next.world.mounts.root();
+    assert_eq!(places[0].name_from(&root), b"/memfd:a/b");
+    assert_eq!(places[0].metadata().ino, path.metadata().ino);
+    assert_eq!(places[0].mount_id(), next.internal.mount_id());
+    assert!(places[0].is_unlinked());
+}
+
+/// A group, those that hear from it and from each other, and one mount that
+/// nobody may bind.
+#[test]
+fn mounts_hear_of_the_same_changes() {
+    let mut kernel = Kernel::new();
+    let places = ["/a", "/b", "/c", "/d", "/e"];
+    kernel.directories(&places);
+    kernel.mount("/a", 20, MountFlags::default());
+    kernel.directories(&["/a/x"]);
+    kernel.set("/a", Propagation::Shared);
+    for path in &places[1..4] {
+        kernel.bind("/a", path);
+    }
+    kernel.set("/c", Propagation::Slave);
+    kernel.set("/d", Propagation::Slave);
+    kernel.set("/d", Propagation::Shared);
+    kernel.mount("/e", 21, MountFlags::default());
+    kernel.set("/e", Propagation::Unbindable);
+
+    let (mut next, _) = go_on(&kernel, &[]);
+    next.mount("/b/x", 22, MountFlags::default());
+    for path in ["/a/x", "/b/x", "/c/x", "/d/x"] {
+        assert_eq!(next.at(path).dev().minor, 22, "{path}");
+    }
+    next.directories(&["/x"]);
+    let unbindable = next.at("/e");
+    let mounts = &next.world.mounts;
+    assert!(mounts.bind(&unbindable, &next.at("/x"), false).is_err());
+    // A new group is none of these.
+    let groups = |kernel: &Kernel| -> Vec<Option<u32>> {
+        kernel
+            .mounts()
+            .iter()
+            .map(|mount| mount.groups.shared)
+            .collect()
+    };
+    let before = groups(&next);
+    next.set("/e", Propagation::Shared);
+    let new = next.at("/e").peer_groups(&next.world.mounts.root());
+    assert!(new.shared.is_some() && !before.contains(&new.shared));
+}
+
+/// `..` from a directory that was moved out of what a mount shows leads
+/// nowhere.
+#[test]
+fn nothing_leads_out_of_a_part() {
+    let kernel = Kernel::new();
+    kernel.directories(&["/a", "/a/part", "/a/part/x", "/b"]);
+    kernel.bind("/a/part", "/b");
+    let inside = kernel.at("/b/x");
+    kernel.world.rename("/a/part/x", "/a/x", 0).unwrap();
+    let (next, places) = go_on(&kernel, &[&inside]);
+    for (kernel, at) in [(&kernel, &inside), (&next, &places[0])] {
+        let World { fs, cred, .. } = &kernel.world;
+        fs.chdir(cred, at.clone()).unwrap();
+        assert_eq!(kernel.world.lookup("..").err(), Some(vfs::Errno::ENOENT));
+    }
+}
+
+#[test]
+fn a_mount_that_was_let_go_stays_with_its_files() {
+    let kernel = a_few_mounts();
+    let root = kernel.world.mounts.root();
+    let below = kernel.open("/a/x/one");
+    let on = kernel.at("/a");
+    kernel.world.mounts.unmount(kernel.at("/a"), true).unwrap();
+    kernel.world.mounts.unmount(kernel.at("/b"), false).unwrap();
+    let (next, places) = go_on(&kernel, &[&below, &on]);
+    assert_eq!(places[0].name_from(&root), b"/one");
+    assert!(places.iter().all(|path| path.namespace().is_none()));
+    // The one on the file is as it was, and shows the same file.
+    assert!(Arc::ptr_eq(next.at("/file").inode(), places[0].inode()));
+}
+
+/// A user namespace that has some users.
+fn mapped_owners() -> UserNs {
+    let root = vfs::Cred::root();
+    let owners = root.enter_new_user_ns(7).unwrap().user_ns;
+    for kind in [IdKind::User, IdKind::Group] {
+        owners.set_map(kind, b"0 5000 10", &root, &root).unwrap();
+    }
+    owners
+}
+
+#[test]
+fn some_mounts_are_refused() {
+    let why = |kernel: &Kernel, paths: &[&Path]| kernel.leave(paths).unwrap_err();
+    let kernel = a_few_mounts();
+    let being_made = kernel.at("/a").apart();
+    let wanted = Why::Value("a mount that is being made");
+    assert_eq!(why(&kernel, &[&being_made]), wanted);
+
+    let counted = UserNs::INITIAL.count(NsKind::Mount, 0).unwrap();
+    let fs = kernel.world.fs.fork();
+    let other = kernel
+        .world
+        .mounts
+        .copy(UserNs::INITIAL, 2, counted, &fs)
+        .unwrap();
+    let wanted = Why::Value("a mount of another namespace");
+    assert_eq!(why(&kernel, &[&other.root()]), wanted);
+
+    // What others may not uncover stays covered after the end of the tree.
+    let lesser = vfs::Cred::root().enter_new_user_ns(9).unwrap().user_ns;
+    let counted = lesser.count(NsKind::Mount, 0).unwrap();
+    let copy = kernel.world.mounts.copy(lesser, 3, counted, &fs).unwrap();
+    let covered = copy.root();
+    drop(copy);
+    let wanted = Why::Value("a mount that covers one out of the tree");
+    assert_eq!(why(&kernel, &[&covered]), wanted);
+
+    let owners = mapped_owners();
+    let world = &kernel.world;
+    let (root, apart) = world.mounts.copy_apart(&kernel.at("/a"), false).unwrap();
+    let owners = Some((&owners, &*world.cred));
+    apart
+        .set_flags(&root, false, owners, |flags| flags)
+        .unwrap();
+    world.mounts.move_mount(&root, &kernel.at("/c")).unwrap();
+    let wanted = Why::Value("a mount with other owners");
+    assert_eq!(why(&kernel, &[]), wanted);
+
+    let mut kernel = a_few_mounts();
+    let owner = vfs::Cred::root().enter_new_user_ns(9).unwrap().user_ns;
+    let with = NewMount {
+        owner,
+        ..NewMount::default()
+    };
+    kernel.mount("/c", 30, with);
+    let wanted = Why::Value("a filesystem of another user namespace");
+    assert_eq!(why(&kernel, &[]), wanted);
+
+    // The next kernel makes no file that this one has removed.
+    let mut kernel = a_few_mounts();
+    kernel.mount("/c", MADE, MountFlags::default());
+    let gone = kernel.open("/c/gone");
+    kernel.world.unlink("/c/gone").unwrap();
+    let wanted = Why::Value("a file of the kernel that is gone");
+    assert_eq!(why(&kernel, &[&gone]), wanted);
+}
+
+/// A file that is not where the record says stops the next kernel.
+#[test]
+fn a_place_has_the_file_that_it_had() {
+    let kernel = a_few_mounts();
+    let path = kernel.open("/c/d/named");
+    let (record, places) = kernel.leave(&[&path]).unwrap();
+    let next = Next {
+        filesystems: vec![],
+        internal: kernel.internal.clone(),
+    };
+    let mut without = record.clone();
+    let why = Arrived::build(&mut without, &next).err().unwrap();
+    assert_eq!(why, Why::Value("no such filesystem"));
+
+    /// The filesystems of the first kernel, which go on changing.
+    struct Same<'a>(&'a Kernel);
+    impl Files for Same<'_> {
+        fn filesystem(&self, number: u32) -> Option<Arc<dyn FileSystem>> {
+            let mut all = self.0.filesystems.iter();
+            let found = all.find(|at| at.dev().minor == number);
+            match number {
+                BOTTOM => Some(vfs::nothing()),
+                _ => found.map(|at| at.clone() as _),
+            }
+        }
+        fn internal(&self, _: u32) -> Option<Path> {
+            None
+        }
+        fn inode(&self, _: u32, _: u64) -> Option<Arc<dyn Inode>> {
+            None
+        }
+    }
+    let same = Same(&kernel);
+    let place = |record: &Record| {
+        let mut arrived = Arrived::build(&mut record.clone(), &same).unwrap();
+        arrived.path(&places[0], &same).map(|path| path.name())
+    };
+    assert_eq!(place(&record), Ok(b"named".to_vec()));
+    // One name with two numbers, and a mount on each.
+    let mut doubled = record.clone();
+    let on = doubled.mounts[2].place.clone().unwrap();
+    let file = doubled.named_files.iter().find(|at| at.number == on.file);
+    let number = doubled.named_files.len() as u32 + 1;
+    let again = NamedFile {
+        number,
+        ..file.unwrap().clone()
+    };
+    doubled.named_files.push(again);
+    doubled.mounts[3].place = Some(Place { file: number, ..on });
+    let why = Arrived::build(&mut doubled, &same).err();
+    assert_eq!(why, Some(Why::Value("two mounts in one place")));
+
+    kernel.world.unlink("/c/d/named").unwrap();
+    let wanted = Why::Value("a name that leads nowhere");
+    assert_eq!(place(&record), Err(wanted));
+    kernel.open("/c/d/named");
+    let wanted = Why::Value("a name that leads to another file");
+    assert_eq!(place(&record), Err(wanted));
+}

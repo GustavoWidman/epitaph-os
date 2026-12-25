@@ -1631,7 +1631,7 @@ pub trait Automount {
 }
 
 /// A mounted or mountable filesystem.
-pub trait FileSystem: Send + Sync {
+pub trait FileSystem: Any + Send + Sync {
     fn root(&self) -> Arc<dyn Inode>;
 
     /// The lock of its names. `None` for a filesystem that refuses every

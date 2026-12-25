@@ -42,6 +42,7 @@ pub mod notify;
 mod page;
 mod page_index;
 mod path;
+pub mod places;
 mod position;
 mod propagation;
 mod shared_dirs;
@@ -78,7 +79,7 @@ pub use self::lock::{
     Held as HeldLocks, Lock, LockKind, LockRequest, LockWaiters, Locks, Span, LAST_BYTE,
 };
 pub use self::mount::MountFlags;
-pub use self::mount_ns::{MountNs, NewMount};
+pub use self::mount_ns::{nothing, MountNs, NewMount, NOTHING};
 pub use self::names::{init as init_names, Known};
 pub use self::page::{Page, PAGE_SIZE};
 pub use self::page_index::{PageMap, PageSet, CHUNK as PAGES_PER_NODE};

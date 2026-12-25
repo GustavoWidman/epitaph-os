@@ -1,0 +1,19 @@
+//! Mounts and names on their way to another kernel, which gives each file the
+//! place that a mount or a program had it at, whether or not its name is
+//! still there.
+
+mod arrive;
+mod leave;
+
+pub use arrive::{Arrived, Files};
+pub use leave::{in_the_way, Know, Known, Leaving, Nameless};
+
+use handover::Why;
+
+use crate::Errno;
+
+/// `ENOMEM` for the maker of a record; the few things here that fail, fail with
+/// that.
+fn no_memory(_: Errno) -> Why {
+    Why::NoMemory
+}
