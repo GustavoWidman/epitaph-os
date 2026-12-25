@@ -13,8 +13,8 @@ use super::build::{
     image_path, initramfs_path, kernel_path, other_kernel_path, paths_of, PROXY_BENCH,
 };
 use super::catalog::{
-    Boot, BootKind, Image, Kernel, CONSOLE_TEST, DAMAGE_TEST, FULL_STORE_TEST, KEXEC_DISKS,
-    NO_SCREEN, PROGRAM_TEST, RESTART_TEST, SCREEN_PANIC, SHUTDOWN_TEST, SWAP_DISK_MIB,
+    Boot, BootKind, Image, Kernel, CONSOLE_TEST, DAMAGE_TEST, FAMILY_TEST, FULL_STORE_TEST,
+    KEXEC_DISKS, NO_SCREEN, PROGRAM_TEST, RESTART_TEST, SCREEN_PANIC, SHUTDOWN_TEST, SWAP_DISK_MIB,
     SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND,
     XFSTESTS_DISKS,
 };
@@ -204,7 +204,7 @@ fn run_once(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
 /// Whether the test `name` of the kexec boot is not of the machine that the
 /// others look at.
 fn has_own_machine(name: &str) -> bool {
-    [DAMAGE_TEST, PROGRAM_TEST].contains(&name)
+    [DAMAGE_TEST, PROGRAM_TEST, FAMILY_TEST].contains(&name)
 }
 
 /// Runs the tests of the kexec boot that have a machine of their own after
@@ -221,7 +221,11 @@ fn run_kexec_apart(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         false => run_once(&ordinary, work_dir, log),
     };
     type Run = fn(&Boot, &Path, &Path) -> Result<(), String>;
-    let runs: [(&str, Run); 2] = [(DAMAGE_TEST, run_damaged), (PROGRAM_TEST, run_program)];
+    let runs: [(&str, Run); 3] = [
+        (DAMAGE_TEST, run_damaged),
+        (PROGRAM_TEST, run_program),
+        (FAMILY_TEST, run_family),
+    ];
     for (name, run) in runs {
         if report.interrupted || !boot.expected.iter().any(|it| it == name) {
             continue;
@@ -245,6 +249,13 @@ fn run_program(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     const DONE: &str = "kexec: the program went on under 10 kernels";
     // If it fails, the machine is off at once.
     let options = "init=/libexec/goes_on panic=1";
+    run_until(boot, options, DONE, work_dir, log).map(drop)
+}
+
+/// The same with many processes and threads.
+fn run_family(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const DONE: &str = "kexec: a family went on under 6 kernels";
+    let options = "init=/libexec/family panic=1";
     run_until(boot, options, DONE, work_dir, log).map(drop)
 }
 
