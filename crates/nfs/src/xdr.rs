@@ -283,6 +283,7 @@ impl Writer {
     /// them in one place at most.
     pub fn data(&mut self, len: usize) {
         debug_assert!(self.data.is_none());
+        self.has_failed |= self.data.is_some();
         self.length(len);
         self.data = Some(Data {
             at: self.bytes.len(),
