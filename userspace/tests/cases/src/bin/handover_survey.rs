@@ -18,6 +18,7 @@ use cases::{
     fail,
     groups::Group,
     ip_bpf::{instruction, load_for},
+    memory::{Region, MAP_SHARED, PAGE, PROT_RW},
     namespaces::{
         enter, mount, must, turns, umount, unshare, CLONE_NEWCGROUP, CLONE_NEWNET, CLONE_NEWNS,
         CLONE_NEWPID, CLONE_NEWUSER,
@@ -664,6 +665,42 @@ fn expect_success(pid: sys::Pid, who: &str) {
     }
 }
 
+/// A mapping of a file may be shared and keep a lock. One of shared memory that
+/// has an owner of its own stands in the way.
+fn look_at_mappings() {
+    const LOCK_EX: u64 = 2;
+    const IPC_CREAT: u64 = 0o1000;
+    const IPC_RMID: u64 = 0;
+    let path = "/tmp/handover-mapped";
+    let options = &mut File::options();
+    let options = options.read(true).write(true).create(true).truncate(true);
+    let file = options.open(path).unwrap();
+    file.set_len(PAGE as u64).unwrap();
+    call(Sys::flock, [file.as_raw_fd() as u64, LOCK_EX]).unwrap();
+    let mapped = Region::map(1, PROT_RW, MAP_SHARED, file.as_raw_fd()).unwrap();
+    drop(file);
+    let line = |start: u64| {
+        let start = format!("{start:x}-{:x} ", start + PAGE as u64);
+        let found = lines(std::process::id()).into_iter();
+        let mut found = found.filter_map(|line| Some(line.strip_prefix(&start)?.to_string()));
+        found.next()
+    };
+    let found = line(mapped.at as u64);
+    if found.is_some() {
+        fail(format!("of a mapped file the survey says {found:?}"));
+    }
+    fs::remove_file(path).unwrap();
+
+    let id = call(Sys::shmget, [0, PAGE as u64, IPC_CREAT | 0o600]).unwrap();
+    let at = call(Sys::shmat, [id, 0, 0]).unwrap();
+    let found = line(at);
+    call(Sys::shmdt, [at]).unwrap();
+    call(Sys::shmctl, [id, IPC_RMID, 0]).unwrap();
+    if found.as_deref() != Some("maps shared memory of shmget") {
+        fail(format!("of a segment the survey says {found:?}"));
+    }
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("wait") {
         return wait();
@@ -687,6 +724,7 @@ fn main() {
         look_at_mounts();
         look_at_watches();
         look_at_written();
+        look_at_mappings();
 
         let mut tries = 0;
         while let Err(difference) = compare() {

@@ -6,10 +6,13 @@ use alloc::{sync::Arc, vec::Vec};
 
 use abi::Errno;
 use handover::{
-    parts::{Contents, Mapping, Marks, Name, Object, Owner, Place, Protection as Rights, Space},
+    parts::{
+        Contents, MappedFile, Mapping, Marks, Name, Object, Owner, Place, Protection as Rights,
+        Space,
+    },
     sort_by_key, Record,
 };
-use vfs::Path;
+use vfs::{OpenFile, Path};
 
 use super::{
     layout::Layout,
@@ -28,7 +31,7 @@ use crate::{
         paging::{self, Entry, TABLE_SPAN},
         PhysAddr, VirtAddr, PAGE_SIZE, USER_END,
     },
-    process::Mm,
+    process::{leave::shared::Shared, Mm},
     sched::reschedule_if_needed,
     vdso,
 };
@@ -38,48 +41,106 @@ const PAGE: u64 = PAGE_SIZE as u64;
 const IN_TABLE: usize = (TABLE_SPAN / PAGE) as usize;
 
 /// The objects that mappings show, by [`MemoryObject::serial`] in rising order.
-/// A file that was mapped under two names is there twice.
-#[derive(Default)]
-pub struct Objects(Vec<Known>);
+/// A file that was mapped under two names, or in two [ways](Way), is there
+/// twice.
+pub struct Objects<'a> {
+    known: Vec<Known>,
+    files: &'a Shared<OpenFile>,
+}
 
 struct Known {
     serial: u64,
     name: Option<Path>,
+    way: Way,
     number: u32,
 }
 
 impl Known {
-    fn is(&self, object: &dyn MemoryObject) -> bool {
+    fn is(&self, object: &dyn MemoryObject, way: &Way) -> bool {
         let is_named = match (&self.name, object.file()) {
             (Some(own), Some(name)) => own.same(name),
             (own, name) => own.is_none() && name.is_none(),
         };
-        self.serial == object.serial() && is_named
+        self.serial == object.serial() && self.way == *way && is_named
     }
 }
 
-impl Objects {
-    fn number_of(&self, object: &dyn MemoryObject) -> Option<u32> {
-        let serial = object.serial();
-        let first = self.0.partition_point(|known| known.serial < serial);
-        let same = self.0[first..].iter();
-        let mut same = same.take_while(|known| known.serial == serial);
-        Some(same.find(|known| known.is(object))?.number)
+/// How a mapping leads to its file.
+#[derive(PartialEq, Eq)]
+struct Way {
+    /// The number of the open file that keeps its locks and its rights, if that
+    /// is in the record.
+    through: Option<u32>,
+    takes_stores: bool,
+}
+
+impl<'a> Objects<'a> {
+    fn new(files: &'a Shared<OpenFile>) -> Self {
+        let known = Vec::new();
+        Self { known, files }
     }
+
+    fn way(&self, object: &dyn MemoryObject, sharing: Sharing) -> Way {
+        let file = object.open_file();
+        let is_shared = sharing == Sharing::Shared;
+        Way {
+            through: file.and_then(|file| self.files.number_of(file).ok()),
+            takes_stores: file.is_some() && is_shared && object.writable(),
+        }
+    }
+
+    /// The number of what a mapping shows.
+    fn number_of(&self, object: &dyn MemoryObject, sharing: Sharing) -> Option<u32> {
+        let (serial, way) = (object.serial(), self.way(object, sharing));
+        let first = self.known.partition_point(|known| known.serial < serial);
+        let same = self.known[first..].iter();
+        let mut same = same.take_while(|known| known.serial == serial);
+        Some(same.find(|known| known.is(object, &way))?.number)
+    }
+}
+
+impl Vma {
+    /// The open file that it shows, if more of that has to go on than its place:
+    /// others see what is stored here, or it has a lock, or it keeps the file
+    /// from being run.
+    pub fn keeps_open(&self) -> Option<&Arc<OpenFile>> {
+        let Backing::Object { object, .. } = &self.backing else {
+            return None;
+        };
+        let file = object.open_file()?;
+        let may_write = file.access().is_some_and(|access| access.writable());
+        let is_shared = self.sharing == Sharing::Shared;
+        (is_shared || may_write || file.has_attachments()).then_some(file)
+    }
+}
+
+/// The open files that the mappings of `spaces` [keep](Vma::keeps_open), many
+/// of them more than once.
+pub fn kept_open(spaces: &[Arc<Mm>]) -> Result<Vec<Arc<OpenFile>>, Errno> {
+    let mut all = Vec::new();
+    for mm in spaces {
+        mm.with(|space| {
+            let mut files = space.vmas().filter_map(Vma::keeps_open);
+            files.try_for_each(|file| push(&mut all, file.clone()))
+        })?;
+        reschedule_if_needed();
+    }
+    Ok(all)
 }
 
 /// Adds to `record` what the mappings of all `spaces` show, and keeps the pages
-/// of those that are no files.
-pub fn objects(
+/// of those that are no files. It has the open `files` by then.
+pub fn objects<'a>(
     spaces: &[Arc<Mm>],
+    files: &'a Shared<OpenFile>,
     places: &mut Places<'_>,
     record: &mut Record,
     kept: &mut Kept,
-) -> Result<Objects, Errno> {
-    let mut objects = Objects::default();
-    for object in mapped(spaces)? {
+) -> Result<Objects<'a>, Errno> {
+    let mut objects = Objects::new(files);
+    for (object, sharing) in mapped(spaces)? {
         let object = &*object;
-        if objects.number_of(object).is_some() {
+        if objects.number_of(object, sharing).is_some() {
             continue;
         }
         let number = record.objects.last().map_or(0, |last| last.number) + 1;
@@ -108,12 +169,22 @@ pub fn objects(
             len,
         };
         push(&mut record.objects, object_of_record)?;
+        let way = objects.way(object, sharing);
+        if let Some(file) = way.through {
+            let mapped = MappedFile {
+                object: number,
+                file,
+                takes_stores: way.takes_stores,
+            };
+            push(&mut record.mapped_files, mapped)?;
+        }
         let known = Known {
             serial: object.serial(),
             name: object.file().cloned(),
+            way,
             number,
         };
-        push(&mut objects.0, known)?;
+        push(&mut objects.known, known)?;
         reschedule_if_needed();
     }
     Ok(objects)
@@ -136,21 +207,24 @@ fn keep_memory(memory: &SharedAnonymous, owner: &Owner, kept: &mut Kept) -> Resu
     Ok(())
 }
 
+/// What a mapping shows, and whether others see what is stored there.
+type Seen = (Arc<dyn MemoryObject>, Sharing);
+
 /// What the mappings show, by [`MemoryObject::serial`] and with many of them
 /// more than once.
-fn mapped(spaces: &[Arc<Mm>]) -> Result<Vec<Arc<dyn MemoryObject>>, Errno> {
-    let mut all: Vec<Arc<dyn MemoryObject>> = Vec::new();
+fn mapped(spaces: &[Arc<Mm>]) -> Result<Vec<Seen>, Errno> {
+    let mut all: Vec<Seen> = Vec::new();
     for mm in spaces {
         make_room(&mut all, mm.with(|space| space.vmas.len()))?;
         mm.with(|space| {
             space.vmas().try_for_each(|vma| match &vma.backing {
-                Backing::Object { object, .. } => push(&mut all, object.clone()),
+                Backing::Object { object, .. } => push(&mut all, (object.clone(), vma.sharing)),
                 Backing::Anonymous => Ok(()),
             })
         })?;
         reschedule_if_needed();
     }
-    sort_by_key(&mut all, |object| object.serial());
+    sort_by_key(&mut all, |(object, _)| object.serial());
     Ok(all)
 }
 
@@ -168,7 +242,7 @@ pub fn space(
     mm: &Mm,
     number: u32,
     executable: Option<Place>,
-    objects: &Objects,
+    objects: &Objects<'_>,
     kept: &mut Kept,
 ) -> Result<Space, Errno> {
     let mut mappings = list_of(mm.with(|space| space.vmas.len()))?;
@@ -245,7 +319,7 @@ fn keep(
     vma: &Vma,
     entry: Entry<'_>,
     owner: &Owner,
-    objects: &Objects,
+    objects: &Objects<'_>,
     kept: &mut Kept,
 ) -> Result<(), Errno> {
     let leaf = match entry {
@@ -266,11 +340,15 @@ fn keep(
         false => Page::Frame(frame),
     };
     if let Some((object, index)) = shown_by(vma, virt) {
-        let number = objects.number_of(object).ok_or(Errno::EAGAIN)?;
+        let number = objects.number_of(object, vma.sharing);
+        let number = number.ok_or(Errno::EAGAIN)?;
         let own = kept.frame_of(&Owner::Object(number), index);
         if own == Some(frame.pfn() as u64) || is_of_file(object, index, frame) {
             return Ok(());
         }
+    }
+    if vma.sharing == Sharing::Shared && !matches!(what, Page::Guard) {
+        return Err(refused(&"a shared page that its file does not have"));
     }
     kept.add(owner, virt / PAGE, what, virt == vma.start.as_u64())
 }
@@ -389,7 +467,7 @@ impl AddressSpace {
     }
 }
 
-fn mapping(vma: &Vma, objects: &Objects) -> Result<Mapping, Errno> {
+fn mapping(vma: &Vma, objects: &Objects<'_>) -> Result<Mapping, Errno> {
     // Without `..`, as whoever adds a field has to see to it here.
     let Vma {
         start,
@@ -402,14 +480,22 @@ fn mapping(vma: &Vma, objects: &Objects) -> Result<Mapping, Errno> {
     } = vma;
     let is_shared = match (sharing, backing) {
         (Sharing::Private, _) => false,
-        (Sharing::Shared, Backing::Object { object, .. }) if object.memory().is_some() => true,
-        (Sharing::Shared, _) => return Err(refused(&"a shared mapping of a file")),
+        (Sharing::Shared, Backing::Object { .. }) => true,
+        (Sharing::Shared, Backing::Anonymous) => {
+            return Err(refused(&"a shared mapping of nothing"))
+        }
     };
     let (object, first_page) = match backing {
         Backing::Anonymous => (0, 0),
         Backing::Object { object, first_page } => {
-            // One that is not there came after the objects were looked at.
-            let number = objects.number_of(&**object).ok_or(Errno::EAGAIN)?;
+            // One that is not there came after the objects were looked at, or
+            // after the open files were.
+            if let Some(file) = vma.keeps_open() {
+                objects.files.number_of(file)?;
+            }
+            let number = objects
+                .number_of(&**object, *sharing)
+                .ok_or(Errno::EAGAIN)?;
             (number, *first_page)
         }
     };

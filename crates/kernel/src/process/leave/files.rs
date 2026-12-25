@@ -30,6 +30,7 @@ use crate::{
         programs::refused,
     },
     locks,
+    mm::user,
     namespace::Net,
     pidfd::{self, PidFd, Target},
     pipe::{
@@ -37,7 +38,7 @@ use crate::{
         record::{end_of, Ends},
         Pipe,
     },
-    process::{survey, Process},
+    process::{survey, Mm, Process},
     sched::reschedule_if_needed,
     sigio,
     signalfd::SignalFd,
@@ -60,16 +61,20 @@ pub struct Behind {
     unix: Shared<unix::Socket>,
 }
 
-/// The files that are open in `tables` or on their way through a socket, and the
-/// UNIX sockets that they lead to.
-pub fn of(tables: &Shared<FdTable>) -> Result<(Shared<OpenFile>, Shared<unix::Socket>), Errno> {
+/// The files that are open in `tables`, on their way through a socket or kept open
+/// by the mappings of `spaces`, and the UNIX sockets that they lead to.
+pub fn of(
+    tables: &Shared<FdTable>,
+    spaces: &[Arc<Mm>],
+) -> Result<(Shared<OpenFile>, Shared<unix::Socket>), Errno> {
     let all = tables.all();
     let (mut reached, mut seen) = (Reached::default(), Seen::default());
     for (_, file) in all.flat_map(|(_, table)| survey::open_files(table)) {
         reached.add(file, &mut seen)?;
     }
     drop(seen);
-    let files = Shared::of(reached.files.into_iter())?;
+    let mapped = user::leave::kept_open(spaces)?;
+    let files = Shared::of(reached.files.into_iter().chain(mapped))?;
     Ok((files, Shared::of(reached.sockets.into_iter())?))
 }
 

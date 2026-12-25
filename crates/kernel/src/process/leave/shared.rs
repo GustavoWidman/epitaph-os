@@ -48,6 +48,11 @@ impl<T> Shared<T> {
         self.0.len()
     }
 
+    /// All in the order of their numbers.
+    pub fn list(&self) -> &[Arc<T>] {
+        &self.0
+    }
+
     pub fn into_all(self) -> Vec<Arc<T>> {
         self.0
     }

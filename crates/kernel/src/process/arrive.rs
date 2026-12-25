@@ -71,6 +71,8 @@ pub struct Arrived {
     behind: files::Behind,
     targets: Targets,
     namespaces: Arc<Namespaces>,
+    /// Those that they have mapped.
+    mapped: files::Mapped,
     /// What they map besides their own pages.
     pub objects: arrive::Objects,
 }
@@ -136,6 +138,7 @@ impl Arrived {
             credentials: &self.credentials,
             tables: &self.tables,
             namespaces: &self.namespaces,
+            mapped: &self.mapped,
         };
         needs.open(files)
     }
@@ -233,13 +236,15 @@ pub fn all(
     let namespaces = Namespaces::initial(vfs.mounts().clone());
     let named = namespaces.uts.go_on_as(&record.machine);
     named.map_err(|_| of("machine")(wrong("a name that is too long")))?;
-    let (spaces, objects) = memory(record, among, own).map_err(of("address space"))?;
     let credentials = Numbered::of(
         &record.credentials,
         |left| left.number,
         |left| thread::credentials(left).map(Arc::new),
     )
     .map_err(of("credentials"))?;
+    let mapped = files::Mapped::of(record, &credentials, among).map_err(of("mapped file"))?;
+    let memory = memory(record, &mapped, among, own);
+    let (spaces, objects) = memory.map_err(of("address space"))?;
     let handlers = Numbered::of(
         &record.handlers,
         |left| left.number,
@@ -295,6 +300,7 @@ pub fn all(
         terminals,
         targets: parts.targets,
         namespaces: parts.namespaces,
+        mapped,
         objects,
     })
 }
@@ -311,6 +317,7 @@ fn wrong(what: &'static str) -> Why {
 
 fn memory(
     record: &Record,
+    mapped: &files::Mapped,
     among: &mut places::Arrived,
     own: Own<'_>,
 ) -> Made<(Numbered<Arc<Mm>>, arrive::Objects)> {
@@ -326,7 +333,8 @@ fn memory(
             _ => Errno::ENOENT,
         })
     };
-    let objects = arrive::objects(record, &mut find, own).map_err(why)?;
+    let opened = |number| mapped.get(number).ok_or(Errno::ENOENT);
+    let objects = arrive::objects(record, &opened, &mut find, own).map_err(why)?;
     if !objects.vdsos().all(|pages| vdso::knows(pages)) {
         return Err(wrong("a vDSO that this kernel does not know"));
     }
