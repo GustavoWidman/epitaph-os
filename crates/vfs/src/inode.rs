@@ -1215,6 +1215,12 @@ pub trait Inode: Any + Send + Sync {
         Ok(())
     }
 
+    /// The same for one that was there under the last kernel, which a seal that
+    /// came after it does not keep from being there.
+    fn map_writable_again(&self) -> Result<()> {
+        self.map_writable()
+    }
+
     fn unmap_writable(&self) {}
 
     /// An open file description that could write the file went away.

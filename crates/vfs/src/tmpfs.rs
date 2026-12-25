@@ -1372,6 +1372,15 @@ impl Inode for Node {
         Ok(())
     }
 
+    fn map_writable_again(&self) -> Result<()> {
+        let mut state = self.state.lock();
+        let Body::Regular(data) = &mut state.body else {
+            return Err(Errno::ENODEV);
+        };
+        data.writable_maps += 1;
+        Ok(())
+    }
+
     fn unmap_writable(&self) {
         if let Body::Regular(data) = &mut self.state.lock().body {
             data.writable_maps -= 1;
