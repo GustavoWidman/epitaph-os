@@ -4,6 +4,7 @@
 //! files and symlinks, then damaged to check that bad metadata is an error
 //! and never a panic.
 
+mod fat;
 mod known;
 mod rest;
 mod resume;
@@ -124,6 +125,12 @@ pub(super) const TESTS: &[Test] = &[
     ("resumes_as_it_was_mounted", resume::as_it_was_mounted),
     ("resumes_ten_times_in_a_row", resume::ten_times_in_a_row),
     ("resumes_no_other_disk", resume::no_other_disk),
+    (
+        "resumes_fat_with_files_in_memory",
+        fat::with_files_in_memory,
+    ),
+    ("resumes_fat_ten_times_in_a_row", fat::ten_times_in_a_row),
+    ("rests_with_fat", fat::what_stands_in_the_way),
     ("finds_disks_by_what_is_on_them", known::by_what_is_on_it),
     ("finds_disks_among_copies", known::among_copies),
     ("finds_disks_with_their_numbers", known::with_its_numbers),

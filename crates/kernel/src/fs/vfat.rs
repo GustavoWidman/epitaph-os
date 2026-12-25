@@ -2,6 +2,9 @@
 //! mutex. File data goes through the block device's write-through page cache.
 //! An inode number follows its short directory slot across a rename.
 
+pub mod rest;
+pub mod resume;
+
 use super::mounts::{self, Found, Mount, Mounts, OnDisk};
 use crate::{
     block::{BlockDevice, BlockFile, Op, SECTOR_SIZE},
@@ -12,6 +15,8 @@ use crate::{
 use abi::{Errno, FallocFlags, Timespec};
 use alloc::{
     collections::BTreeMap,
+    format,
+    string::String,
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -46,8 +51,12 @@ struct Settings {
 
 impl Options {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        let cred = process::cred();
         let mask = process::current().thread().fs().umask();
+        Self::parse_for(bytes, &process::cred(), mask)
+    }
+
+    /// Those of `bytes`, and what they leave out as for `cred` with this umask.
+    pub fn parse_for(bytes: &[u8], cred: &Cred, mask: u32) -> Result<Self> {
         let mut read_only = false;
         let mut opts = Settings {
             uid: cred.fsuid,
@@ -112,6 +121,42 @@ impl Options {
 }
 
 impl Settings {
+    /// All of them, for [`Options::parse_for`].
+    fn text(&self) -> String {
+        let short = match self.short {
+            ShortName::Lower => "lower",
+            ShortName::Win95 => "win95",
+            ShortName::WinNt => "winnt",
+            ShortName::Mixed => "mixed",
+        };
+        let page = match self.page {
+            CodePage::Cp437 => 437,
+            CodePage::Cp850 => 850,
+        };
+        let Self {
+            uid,
+            gid,
+            fmask,
+            dmask,
+            allow_utime,
+            short: _,
+            page: _,
+            quiet,
+            noatime,
+            flush,
+        } = self;
+        let mut text = format!(
+            "uid={uid},gid={gid},fmask={fmask:o},dmask={dmask:o},allow_utime={allow_utime:o},\
+             shortname={short},codepage={page}"
+        );
+        for (is_set, name) in [(quiet, ",quiet"), (noatime, ",noatime"), (flush, ",flush")] {
+            if *is_set {
+                text += name;
+            }
+        }
+        text
+    }
+
     fn mode(&self, dir: bool, ro: bool) -> u32 {
         if dir {
             0o777 & !self.dmask
@@ -298,6 +343,22 @@ pub fn mount(
     let claim = BlockFile::open(device.clone(), true)?;
     let mut fs = Filesystem::mount(Source(device.clone()), !ro, opts.short).map_err(errno)?;
     fs.set_code_page(opts.page);
+    // The root has the first number.
+    let mounted = share(fs, claim, source, opts, (1, BTreeMap::new()))?;
+    Ok(mounted)
+}
+
+/// The volume `fs` on the device of `claim`, mounted once. The files in `known`
+/// have their numbers already, of which the last one comes with them.
+fn share(
+    fs: Filesystem<Source>,
+    claim: BlockFile,
+    source: Vec<u8>,
+    opts: Settings,
+    known: (u64, BTreeMap<u64, Slot>),
+) -> Result<Arc<Mounted>> {
+    let device = claim.device.clone();
+    let (next, slots) = known;
     let root = fs.root();
     let mut meta = Metadata::kept_by_kernel(1, FileType::Directory, opts.mode(true, false));
     meta.uid = opts.uid;
@@ -306,13 +367,13 @@ pub fn mount(
     meta.blocks = meta.size / 512;
     let shared = Arc::new(Shared {
         cluster: fs.stats().cluster_bytes,
-        read_only: AtomicBool::new(ro),
+        read_only: AtomicBool::new(!fs.writable()),
         synchrony: Synchrony::default(),
         opts,
         state: Mutex::new(State {
             fs,
-            next: 1,
-            slots: BTreeMap::new(),
+            next,
+            slots,
             unlinked: Vec::new(),
         }),
     });
@@ -336,6 +397,7 @@ pub fn mount(
     Ok(Arc::new(Mounted(Mount::first(volume))))
 }
 
+pub(super) const NAME: &str = "vfat";
 static MOUNTED: SpinLock<Vec<Weak<Volume>>> = SpinLock::new(Vec::new());
 /// One mount at a time, so a device mounted twice at once is one volume.
 static MOUNTING: Mutex<()> = Mutex::new(());
@@ -393,7 +455,7 @@ impl FileSystem for Mounted {
         self.device.dev
     }
     fn name(&self) -> &'static str {
-        "vfat"
+        NAME
     }
     fn source(&self) -> Option<Vec<u8>> {
         Some(self.source.clone())

@@ -14,7 +14,7 @@ use core::{mem, sync::atomic::Ordering, time::Duration};
 use abi::Errno;
 use handover::parts::DiskFilesystem;
 
-use super::{caches::DIRTY, ext4, resume::Mark};
+use super::{caches::DIRTY, ext4, resume::Mark, vfat};
 use crate::{
     block::{self, known, loop_device, BlockDevice},
     kexec::memory::{bytes_of, list_of},
@@ -376,7 +376,7 @@ fn may_rest(shared: &Shared) -> Result<(), Errno> {
 
 /// The filesystems that have their disks.
 fn in_use() -> Vec<Arc<Shared>> {
-    ext4::rest::in_use().collect()
+    ext4::rest::in_use().chain(vfat::rest::in_use()).collect()
 }
 
 /// Every filesystem, each after all that lie on it through a loop disk or a

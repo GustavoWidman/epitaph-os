@@ -24,13 +24,13 @@ use crate::{
 
 /// What a kernel leaves of its only filesystem: the part of the record, and
 /// the disk.
-struct Left {
-    part: DiskFilesystem,
-    image: Vec<u8>,
+pub(super) struct Left {
+    pub(super) part: DiskFilesystem,
+    pub(super) image: Vec<u8>,
 }
 
 /// Brings the filesystem on `disk` to rest, and has it go on.
-fn leave(disk: &RamDisk) -> Result<Left, &'static str> {
+pub(super) fn leave(disk: &RamDisk) -> Result<Left, &'static str> {
     let mut parts = begin()?.take_parts();
     let part = parts.pop().ok_or("no filesystem is in the record")?;
     check(parts.is_empty(), "there are more filesystems than one")?;

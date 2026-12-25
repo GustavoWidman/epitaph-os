@@ -21,7 +21,7 @@ use super::{
 use crate::{
     block::{BlockDevice, BlockFile},
     cgroup::memory::ForAll,
-    fs::resume::has_room,
+    fs::resume::may_go_on,
     log,
 };
 
@@ -120,11 +120,7 @@ pub(super) fn open(
     device: &Arc<BlockDevice>,
     part: &DiskFilesystem,
 ) -> Result<Filesystem<Source>, String> {
-    has_room(device, part.len)?;
-    // `BLKROSET` does not stop a filesystem that is mounted.
-    if !device.takes_writes() && !part.is_read_only {
-        return Err("the disk cannot be written".to_string());
-    }
+    may_go_on(device, part)?;
     let rest = Rest {
         superblock: part.superblock,
         sequence: part.sequence,
