@@ -1,0 +1,284 @@
+//! All programs come to rest, or one of them does not and all go on. The
+//! programs here are kernel threads with a user side that never leave the
+//! kernel, so each does what a test needs at the time that it needs it.
+
+use alloc::{sync::Arc, vec::Vec};
+use core::{
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    time::Duration,
+};
+
+use abi::{Errno, Signal};
+
+use super::{
+    check,
+    process::{Gone, Lone},
+    Test, TestResult,
+};
+use crate::{
+    kexec::memory::scarce,
+    process::{
+        current,
+        rest::{self, Freeze, GoesOn},
+        signal,
+    },
+    sched::{self, WaitQueue},
+    time::{self, Instant},
+};
+
+pub(super) const TESTS: &[Test] = &[
+    ("all_come_and_go_on", all_come_and_go_on),
+    ("one_that_does_not_come", one_that_does_not_come),
+    ("one_that_ends_is_missed", one_that_ends_is_missed),
+    ("one_between_its_end", one_between_its_end),
+    ("one_that_starts_others", one_that_starts_others),
+    ("no_memory_for_the_list", no_memory_for_the_list),
+];
+
+const MOMENT: Duration = Duration::from_millis(1);
+/// How long anything here may take.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// What a test and its programs share.
+#[derive(Default)]
+struct Shared {
+    is_over: AtomicBool,
+    /// How often one of them rested and went on.
+    rests: AtomicU32,
+}
+
+/// Programs that run until the test is over.
+struct Programs {
+    shared: Arc<Shared>,
+    all: Vec<Lone>,
+    /// The one that asks the others to rest. It never runs.
+    asks: Lone,
+}
+
+fn lone(body: impl FnOnce() + Send + 'static) -> Result<Lone, &'static str> {
+    let lone = Lone::new(&Arc::new(Gone::default()), body)?;
+    lone.process.publish();
+    lone.process.begin_with(&lone.task);
+    Ok(lone)
+}
+
+/// Rests whenever it is to, until the test is over or somebody ends it.
+fn rests(shared: &Shared) {
+    let current = current();
+    while !shared.is_over.load(Ordering::Acquire) && !signal::is_killed(current.thread()) {
+        match rest::is_due(current.thread()) {
+            true => {
+                rest::stand(current.thread(), GoesOn::ToUser(None));
+                shared.rests.fetch_add(1, Ordering::AcqRel);
+            }
+            false => sched::sleep_until(time::now() + MOMENT),
+        }
+    }
+}
+
+impl Programs {
+    /// As many that rest when they are to.
+    fn new(count: usize) -> Result<Self, &'static str> {
+        let mut programs = Self {
+            shared: Arc::default(),
+            all: Vec::new(),
+            asks: lone(|| {})?,
+        };
+        for _ in 0..count {
+            let shared = programs.shared.clone();
+            programs.add(move || rests(&shared))?;
+        }
+        Ok(programs)
+    }
+
+    fn add(&mut self, body: impl FnOnce() + Send + 'static) -> TestResult {
+        let lone = lone(body)?;
+        sched::wake(&lone.task);
+        self.all.push(lone);
+        Ok(())
+    }
+
+    fn freeze(&self) -> Result<Freeze, Errno> {
+        Freeze::begin(&self.asks.task)
+    }
+
+    /// Whether all but `others` of them went on `times` times.
+    fn have_gone_on(&self, times: u32, others: usize) -> TestResult {
+        let wanted = times * (self.all.len() - others) as u32;
+        soon("not all go on", || {
+            self.shared.rests.load(Ordering::Acquire) >= wanted
+        })
+    }
+
+    fn end(self) {
+        self.shared.is_over.store(true, Ordering::Release);
+        self.all.into_iter().for_each(Lone::end);
+        self.asks.end();
+    }
+}
+
+fn soon(why: &'static str, is_so: impl Fn() -> bool) -> TestResult {
+    let end = time::now() + PATIENCE;
+    while !is_so() {
+        check(time::now() < end, why)?;
+        sched::sleep_until(time::now() + MOMENT);
+    }
+    Ok(())
+}
+
+fn since(start: Instant) -> Duration {
+    time::now().saturating_duration_since(start)
+}
+
+/// Has `test` run with `count` programs, which end whatever it says.
+fn with(count: usize, test: impl FnOnce(&mut Programs) -> TestResult) -> TestResult {
+    let mut programs = Programs::new(count)?;
+    let result = test(&mut programs);
+    programs.end();
+    result
+}
+
+fn all_come_and_go_on() -> TestResult {
+    with(3, |programs| {
+        for times in 1..=20 {
+            let freeze = programs.freeze().map_err(|_| "they do not rest")?;
+            for one in &programs.all {
+                let goes_on = freeze.goes_on(one.thread().tid());
+                check(goes_on == Some(GoesOn::ToUser(None)), "one is not there")?;
+            }
+            check(freeze.is_whole(), "one left")?;
+            drop(freeze);
+            programs.have_gone_on(times, 0)?;
+        }
+        Ok(())
+    })
+}
+
+/// It sleeps where nothing but what it waits for ends that. The others go on.
+fn one_that_does_not_come() -> TestResult {
+    static WAITS: WaitQueue = WaitQueue::new();
+    with(2, |programs| {
+        let shared = programs.shared.clone();
+        programs.add(move || {
+            WAITS.wait_until(|| shared.is_over.load(Ordering::Acquire).then_some(()));
+        })?;
+        let start = time::now();
+        let result = programs.freeze().map(drop);
+        let took = since(start);
+        let gone_on = programs.have_gone_on(1, 1);
+        programs.shared.is_over.store(true, Ordering::Release);
+        WAITS.wake_all();
+        check(result == Err(Errno::EBUSY), "all rest without one")?;
+        let is_soon = (Duration::from_secs(1)..PATIENCE).contains(&took);
+        check(is_soon, "it is given up at another time")?;
+        gone_on
+    })
+}
+
+/// `SIGKILL` ends a program that rests, and whoever asked for the rest sees it.
+fn one_that_ends_is_missed() -> TestResult {
+    with(2, |programs| {
+        let freeze = programs.freeze().map_err(|_| "they do not rest")?;
+        let killed = &programs.all[0];
+        let info = signal::info_from(Signal::SIGKILL, signal::SI_USER, 1, 0);
+        signal::send_process(&killed.process, info).map_err(|_| "no signal")?;
+        soon("nobody misses one that ended", || !freeze.is_whole())?;
+        let goes_on = freeze.goes_on(killed.thread().tid());
+        check(goes_on.is_none(), "one that ended rests")
+    })
+}
+
+/// A process that has no thread any more and is no zombie yet is not at rest.
+fn one_between_its_end() -> TestResult {
+    const LASTS: Duration = Duration::from_millis(100);
+    with(1, |programs| {
+        let ends = lone(|| {})?;
+        let process = ends.process.clone();
+        process.remove_thread(&ends.task, ends.thread(), false);
+        let start = time::now();
+        let end = super::sched::Join::new();
+        end.spawn(move || {
+            sched::sleep_until(start + LASTS);
+            ends.end();
+            Ok(())
+        })?;
+        let result = programs.freeze().map(drop);
+        let took = since(start);
+        end.wait(1)?;
+        result.map_err(|_| "they do not rest")?;
+        check(took >= LASTS, "a process that was about to end is at rest")
+    })
+}
+
+/// It starts one after the other, and they rest as well.
+fn one_that_starts_others() -> TestResult {
+    const CHILDREN: u32 = 50;
+    with(1, |programs| {
+        let started = Arc::new(AtomicU32::new(0));
+        let (shared, count) = (programs.shared.clone(), started.clone());
+        programs.add(move || {
+            let current = current();
+            let mut children = Vec::new();
+            while !shared.is_over.load(Ordering::Acquire) {
+                if rest::is_due(current.thread()) {
+                    rest::stand(current.thread(), GoesOn::ToUser(None));
+                } else if count.load(Ordering::Relaxed) == CHILDREN {
+                    sched::sleep_until(time::now() + MOMENT);
+                } else {
+                    let others = shared.clone();
+                    let Ok(child) = lone(move || rests(&others)) else {
+                        break;
+                    };
+                    sched::wake(&child.task);
+                    children.push(child);
+                    count.fetch_add(1, Ordering::Release);
+                    // On one CPU the next rest comes between two of them.
+                    sched::yield_now();
+                }
+            }
+            children.into_iter().for_each(Lone::end);
+        })?;
+        let mut met = 0;
+        let end = time::now() + PATIENCE;
+        loop {
+            let freeze = programs.freeze().map_err(|_| "they do not rest")?;
+            let look = || {
+                let started = started.load(Ordering::Acquire);
+                (started, programs.shared.rests.load(Ordering::Acquire))
+            };
+            let before = look();
+            sched::sleep_until(time::now() + MOMENT);
+            check(look() == before, "one runs")?;
+            check(freeze.is_whole(), "one came")?;
+            drop(freeze);
+            met += u32::from((1..CHILDREN).contains(&before.0));
+            if before.0 == CHILDREN {
+                return check(met > 0, "it started all of them at once");
+            }
+            while started.load(Ordering::Acquire) == before.0 {
+                check(time::now() < end, "it does not get to start them")?;
+                sched::yield_now();
+            }
+        }
+    })
+}
+
+fn no_memory_for_the_list() -> TestResult {
+    with(2, |programs| {
+        for times in 1..=5 {
+            scarce::after(0);
+            let result = programs.freeze().map(drop);
+            scarce::after(usize::MAX);
+            check(result == Err(Errno::ENOMEM), "it needs no memory")?;
+            // One may have seen that it is given up before it was to rest.
+            soon("one still rests", || {
+                let all = programs.all.iter();
+                all.map(Lone::thread).all(|thread| !rest::is_due(thread))
+            })?;
+            let freeze = programs.freeze().map_err(|_| "they do not rest again")?;
+            drop(freeze);
+            programs.have_gone_on(times, 0)?;
+        }
+        Ok(())
+    })
+}
