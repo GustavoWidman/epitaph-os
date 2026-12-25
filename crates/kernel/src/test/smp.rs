@@ -14,6 +14,7 @@ use core::{
 
 use ::sched::Policy;
 use abi::{Errno, EventFlags, OpenFlags};
+use cgroup::cpu::{Limit, Settings};
 use order::store_first;
 use vfs::{OpenFile, PollEvents, PollHead, SleepyMutex};
 
@@ -85,6 +86,7 @@ pub(super) const TESTS: &[Test] = &[
     ("sleep_without_memory", sleep_without_memory),
     ("arm_without_memory", arm_without_memory),
     ("ready_without_memory", ready_without_memory),
+    ("groups_without_memory", groups_without_memory),
     ("pressure_without_memory", pressure_without_memory),
     ("watch_without_memory", watch_without_memory),
     ("end_without_memory", end_without_memory),
@@ -818,6 +820,73 @@ fn arm_without_memory() -> TestResult {
         check(are_armed, "a timer was not armed")
     })?;
     join.wait(1)
+}
+
+/// A thread takes no memory to come to be in groups that the CPU had nothing of,
+/// and those take none to run out of time all at once and to get more.
+fn groups_without_memory() -> TestResult {
+    const LINES: usize = 40;
+    const DEPTH: usize = 3;
+    const TRIES: usize = 20;
+    const QUOTA: Duration = Duration::from_micros(100);
+    const PERIOD: Duration = Duration::from_millis(500);
+    let limit = Limit {
+        quota: Some(QUOTA.as_micros() as u64),
+        period: PERIOD.as_micros() as u64,
+    };
+    let shares = Settings::DEFAULT.shares;
+    let mut groups: Vec<Arc<Group>> = Vec::new();
+    for number in 0..LINES * DEPTH {
+        let above = match number % DEPTH {
+            0 => None,
+            _ => groups.last().cloned(),
+        };
+        let group = Group::new(u64::MAX - 100 - number as u64, above);
+        group.configure(Settings { shares, limit });
+        groups.push(group);
+    }
+    let ours = groups.clone();
+    let join = Join::new();
+    join.spawn_on(only(percpu::this().id), move || {
+        let me = sched::current();
+        let mut ran_out = 0;
+        let result = without_memory(|_| {
+            for line in ours.chunks(DEPTH) {
+                let group = &line[DEPTH - 1];
+                // Others may run here meanwhile, for which the groups do not pay.
+                let is_out = (0..TRIES).any(|_| {
+                    let (group, weighed) = (group.clone(), Some(group.clone()));
+                    sched::set_place(&me, Some(Place { group, weighed }));
+                    let end = time::now() + QUOTA * 3 / 2;
+                    while time::now() < end {
+                        spin_loop();
+                    }
+                    // What it ran counts for the groups that it leaves.
+                    sched::set_place(&me, None);
+                    line.iter().all(|group| !group.has_time_here())
+                });
+                ran_out += usize::from(is_out);
+            }
+            sched::sleep(PERIOD * 2);
+        });
+        // One that ran for too long owes that first.
+        let gets_time = |group: &Arc<Group>| {
+            (0..TRIES).any(|_| {
+                let has_time = group.has_time_here();
+                if !has_time {
+                    sched::sleep(PERIOD);
+                }
+                has_time
+            })
+        };
+        let has_time = ours.iter().all(gets_time);
+        result?;
+        check(ran_out == LINES, "a group did not run out of time")?;
+        check(has_time, "a group got no more time")
+    })?;
+    let result = join.wait(1);
+    groups.iter().rev().for_each(|group| group.retire());
+    result
 }
 
 /// Making many threads of one group ready at once takes no memory, whatever
