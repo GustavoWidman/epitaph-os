@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use cases::groups::{spawn_in, touch, Group};
 use cases::identity::{expect, must};
+use cases::namespaces::mount;
 use cases::raw::{call, Sys};
+use cases::turns::is_epitaph;
 use cases::{fail, sys};
 
 const M: u64 = 1 << 20;
@@ -27,6 +29,8 @@ const LOW: u64 = 44 * M;
 /// Without protection each would have the same part of its own left.
 const OTHER: Range<u64> = 40 * M..100 * M;
 const LEFT: u64 = 34 * M;
+/// Where [`Generations`] has Linux's settings.
+const SYS: &str = "/tmp/memory-low-sys";
 
 fn main() {
     let dropped = fs::write("/proc/sys/vm/drop_caches", "3");
@@ -36,10 +40,12 @@ fn main() {
     let own = Group::new("kept", "+memory");
     let other = Group::new("not_kept", "+memory");
     own.set("memory.low", LOW);
+    let generations = (!is_epitaph()).then(Generations::leave);
     read(&own, OWN);
     read(&other, OTHER);
     press(&other);
     let (kept, left) = (has(&own), has(&other));
+    drop(generations);
     let what = format!("{kept} of the one protected and {left} of the other");
     expect(left <= LEFT + SPARE, true, &what);
     expect(kept + SPARE >= OWN.end, true, &what);
@@ -60,6 +66,36 @@ fn read(group: &Group, range: Range<u64>) {
         i32::from(!offsets.all(|offset| file.read_exact_at(&mut piece, offset).is_ok()))
     });
     expect(sys::exit_code(sys::wait(child)), Some(0), "reading");
+}
+
+/// Linux without its reclaim by generations of pages, until this is dropped.
+/// That one passes over a group with `memory.low` once and takes from it when
+/// it meets it again, whatever others have, so that luck decides how much
+/// stays. The other takes from it only when there is nothing else.
+struct Generations(String);
+
+impl Generations {
+    const ENABLED: &str = "kernel/mm/lru_gen/enabled";
+
+    fn leave() -> Generations {
+        must(fs::create_dir_all(SYS), SYS);
+        must(mount("sysfs", SYS, "sysfs", 0), "a mount of sysfs");
+        let path = format!("{SYS}/{}", Generations::ENABLED);
+        let before = must(fs::read_to_string(&path), &path);
+        Generations::set("n");
+        Generations(before)
+    }
+
+    fn set(how: &str) {
+        let path = format!("{SYS}/{}", Generations::ENABLED);
+        must(fs::write(&path, how), &path);
+    }
+}
+
+impl Drop for Generations {
+    fn drop(&mut self) {
+        Generations::set(self.0.trim_end());
+    }
 }
 
 fn has(group: &Group) -> u64 {
