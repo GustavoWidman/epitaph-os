@@ -16,6 +16,7 @@ const RATE: u32 = 1_000_000;
 const LIMIT: u32 = 1_000_000;
 
 const SIOCOUTQ: i32 = 0x5411;
+const SO_RCVBUFFORCE: i32 = 33;
 const ENOBUFS: i32 = 105;
 const IPPROTO_RAW: i32 = 255;
 /// A protocol number for experiments.
@@ -62,8 +63,7 @@ impl Way {
         }
     }
 
-    /// Waits until the sender may go on. The receiver has no room for all that
-    /// leaves until then, so it takes what arrives meanwhile.
+    /// Waits until the sender may go on, and takes what arrives meanwhile.
     fn wait_for_room(&mut self) {
         loop {
             let mut fds =
@@ -92,6 +92,10 @@ impl Way {
 
     fn run(mut self) {
         let most: i32 = must(get_opt(&self.sender, SOL_SOCKET, SO_SNDBUF), "SO_SNDBUF");
+        // All that waits in the sender's buffer, or twice that for a raw one,
+        // may arrive before this runs again. The system doubles what it is told.
+        let room = set_opt(&self.receiver, SOL_SOCKET, SO_RCVBUFFORCE, &(2 * most));
+        must(room, "SO_RCVBUFFORCE");
         let (most, full) = match self.kind {
             "raw" => (2 * most, ENOBUFS),
             _ => (most, EAGAIN),
