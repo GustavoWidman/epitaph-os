@@ -1,9 +1,9 @@
 //! What the kernel knows of its programs, in the form that the next one reads.
 
 mod call;
-mod files;
+pub mod files;
 mod process;
-pub(crate) mod shared;
+pub mod shared;
 mod thread;
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
@@ -142,25 +142,37 @@ struct Numbers {
 }
 
 impl Numbers {
-    /// Adds the files and terminals of `all` to `record`, as those of the
-    /// terminals are found through the files, and the timers, as those are read
-    /// before any signal.
+    /// Adds the files of `all` to `record`, with their terminals and locks, and
+    /// the timers, as those are read before any signal.
     fn of(all: &Everybody, locate: Locate<'_>, record: &mut Record) -> Result<Self, Errno> {
         let threads = || all.threads.iter().filter_map(|leaving| leaving.task.user());
         let processes = || all.processes.iter();
         let tables = Shared::of(threads().filter_map(Thread::live_files))?;
-        let terminals = files::add(&tables, &all.processes, locate, record)?;
-        let of_threads = threads().map(Thread::own_cred);
-        let of_processes = processes().map(|process| process.cred());
+        let (files, sockets) = files::of(&tables)?;
+        let credentials = {
+            let of_threads = threads().map(Thread::own_cred);
+            let of_processes = processes().map(|process| process.cred());
+            let of_files = files.all().flat_map(|(_, file)| files::credentials(file));
+            Shared::of(of_threads.chain(of_processes).chain(of_files))?
+        };
+        let behind = files::Behind::of(&files, sockets, &all.processes)?;
+        let numbers = files::Numbers {
+            files: &files,
+            tables: &tables,
+            behind: &behind,
+            credentials: &credentials,
+            processes: &all.processes,
+        };
+        numbers.add(locate, record)?;
         let (sent, timers) = Sent::with_timers(&all.processes)?;
         record.timers = timers;
         Ok(Self {
             spaces: Shared::of(threads().filter_map(Thread::live_mm))?,
-            credentials: Shared::of(of_threads.chain(of_processes))?,
+            credentials,
             handlers: Shared::of(processes().map(|process| process.signal_handlers()))?,
             places: Shared::of(threads().filter_map(Thread::live_fs))?,
             tables,
-            terminals,
+            terminals: behind.terminals,
             priorities: Shared::of(
                 threads().filter_map(|thread| thread.io_context.get().cloned()),
             )?,

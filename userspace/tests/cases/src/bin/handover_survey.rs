@@ -36,9 +36,14 @@ const FILE: &str = "/sys/kernel/epitaph_handover";
 const SOCKET_FILTER: u32 = 1;
 const PR_SET_SECCOMP: u64 = 22;
 const SECCOMP_MODE_STRICT: u64 = 1;
-/// What the record has a place for besides serial lines. Sockets are for
-/// [`look_at_sockets`], as it takes more than the link to tell.
-const KEPT: [&str; 6] = [
+/// What the record has a place for, whatever filesystem that is on. Sockets are
+/// for [`look_at_sockets`], as it takes more than the link to tell.
+const KEPT: [&str; 11] = [
+    "/dev/console",
+    "/dev/ttyS",
+    "/dev/ttyAMA",
+    "/dev/hvc",
+    "/dev/null",
     "pipe:[",
     "anon_inode:[eventfd]",
     "anon_inode:[timerfd]",
@@ -264,13 +269,13 @@ fn compare() -> Result<(), String> {
         if target.starts_with("socket:[") {
             continue;
         }
-        let is_line = ["/dev/console", "/dev/ttyS", "/dev/ttyAMA", "/dev/hvc"]
-            .iter()
-            .any(|line| target.starts_with(line));
-        let is_kept = is_line || KEPT.iter().any(|kept| target.starts_with(kept));
-        let about = format!("descriptor {number} ");
-        if first.iter().any(|one| one.starts_with(&about)) == is_kept {
-            return Err(format!("{target} as {number}, in {first:?}"));
+        // Of other files it depends on their filesystem.
+        let has = |starts: &[&str]| starts.iter().any(|start| target.starts_with(start));
+        let line = format!("descriptor {number} leads to {target}");
+        if has(&KEPT) {
+            check(&line, false)?;
+        } else if has(&["pipe:", "anon_inode:"]) {
+            check(&line, true)?;
         }
     }
 

@@ -3,6 +3,7 @@
 
 mod files;
 mod network;
+mod opened;
 mod process;
 mod settings;
 mod sockets;
@@ -79,6 +80,11 @@ pub(super) const TESTS: &[Test] = &[
     ("has_all_of_a_process", process::has_all_of_a_process),
     ("a_process_comes_back", process::a_process_comes_back),
     ("a_family_comes_back", process::a_family_comes_back),
+    ("open_files_come_back", opened::open_files_come_back),
+    (
+        "takes_no_file_that_it_cannot_open",
+        opened::takes_no_file_that_it_cannot_open,
+    ),
     (
         "sockets_are_gone_to_once",
         sockets::sockets_are_gone_to_once,
