@@ -63,6 +63,7 @@ fn mount_all() {
     mount("cgroup2", "/sys/fs/cgroup", "cgroup2", bare, "");
     make("/dev/pts");
     make("/dev/shm");
+    mount_empty(bare);
     let options = "gid=5,mode=620,ptmxmode=666";
     mount("devpts", "/dev/pts", "devpts", NOSUID | NOEXEC, options);
     mount("shm", "/dev/shm", "tmpfs", NOSUID | NODEV, "mode=1777");
@@ -73,6 +74,8 @@ fn mount_all() {
         NODEV,
         "size=64m,mode=751",
     );
+    make("/run/secrets");
+    mount("secrets", "/run/secrets", "ramfs", 0, "mode=751");
     mount("none", "/run", "", SHARED, "");
     mount("/run", "/copy", "", BIND, "");
     mount("/run", "/slave", "", BIND, "");
@@ -97,6 +100,26 @@ fn mount_all() {
         mount(name, "/alone/twice", "tmpfs", 0, "");
         make(&format!("/alone/twice/{name}"));
     }
+}
+
+/// Mounts those that the kernel makes itself and that have hardly a file.
+fn mount_empty(flags: u64) {
+    const HUGE: &str = "/dev/hugepages";
+    make(HUGE);
+    make("/dev/mqueue");
+    for (path, kind, options) in [
+        ("/sys/kernel/debug", "debugfs", "mode=711,gid=5"),
+        ("/sys/kernel/tracing", "tracefs", ""),
+        ("/sys/kernel/config", "configfs", ""),
+        ("/sys/fs/fuse/connections", "fusectl", ""),
+        ("/sys/firmware/efi/efivars", "efivarfs", "gid=5"),
+        ("/dev/mqueue", "mqueue", ""),
+        (HUGE, "hugetlbfs", "size=64M,mode=1770,nr_inodes=9"),
+    ] {
+        mount(kind, path, kind, flags, options);
+    }
+    let file = must(File::create(format!("{HUGE}/file")), HUGE);
+    must(file.set_len(2 << 20), HUGE);
 }
 
 /// Waits until all disks of the machine have their files. USB finds its own after
@@ -258,6 +281,10 @@ fn children() -> Vec<Child> {
         child("in /sys", || enter("/sys/kernel")),
         child("in /proc", || enter("/proc")),
         child("in /dev", || enter("/dev/pts")),
+        child("among huge pages", || enter("/dev/hugepages")),
+        child("among the variables of the firmware", || {
+            enter("/sys/firmware/efi/efivars");
+        }),
         running("that is a file on a disk", ON_DISK, "/disk/etc"),
     ];
     install(IN_MEMORY);
@@ -398,8 +425,9 @@ fn describe(children: &[Child]) -> Vec<(String, String)> {
         all.push((path.clone(), format!("{:?}", file(&path, 0))));
         all.push((path.clone(), room(&path)));
     }
-    // The root of `devpts` is made anew.
-    for name in names("/dev").into_iter().filter(|name| name != "pts") {
+    let is_new = |name: &OsString| name == "pts" || name == "mqueue";
+    // The roots of those are made anew.
+    for name in names("/dev").into_iter().filter(|name| !is_new(name)) {
         let path = Path::new("/dev").join(name);
         let of = must(fs::symlink_metadata(&path), "a device");
         let what = format!(
@@ -456,7 +484,13 @@ fn use_mounts(number: u32, last: u64) -> u64 {
         must(file, &path);
         data
     };
-    for directory in ["/run", "/disk/written", "/dev/shm", "/run/below"] {
+    for directory in [
+        "/run",
+        "/disk/written",
+        "/dev/shm",
+        "/run/below",
+        "/run/secrets",
+    ] {
         for older in 1..number {
             let own = format!("under {older}");
             expect(
