@@ -14,11 +14,15 @@ use super::{Address, Config, Interface, Kind, Link, What, LOOPBACK};
 use crate::{namespace::Net, netdev::neighbor};
 
 /// The configuration of the first namespace, with `lo` alone.
-static START: Once<Arc<Config>> = Once::new();
+static START: Once<Config> = Once::new();
 
 /// Keeps the configuration of `net` as the one that the kernel starts with.
 pub(in crate::netdev) fn keep(net: &Net) {
-    START.call_once(|| net.config());
+    START.call_once(|| Config {
+        // It is no configuration that somebody works with.
+        era: Arc::default(),
+        ..Config::clone(&net.config())
+    });
 }
 
 /// What somebody set up in the first namespace, a line for each thing.
@@ -73,6 +77,7 @@ impl Config {
             conf4,
             conf6,
             default_secret,
+            era: _,
         } = self;
         let mut lines = Vec::new();
         let mut cards = 0;
