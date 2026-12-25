@@ -630,6 +630,7 @@ fn triggers_without_memory() -> TestResult {
                 pressure::Resource::Memory,
                 &cred::Cred::root(),
                 psi::Interface::Proc,
+                crate::fs::text::Text::new(&cred::Cred::root()),
             )
             .map_err(|_| "cannot open the pressure of memory")?;
         OpenFile::anonymous(opened, OpenFlags::O_RDWR).map_err(|_| "no open file")
@@ -1248,6 +1249,7 @@ fn trigger_waits() -> TestResult {
             pressure::Resource::Memory,
             &cred::Cred::root(),
             psi::Interface::Proc,
+            crate::fs::text::Text::new(&cred::Cred::root()),
         )
         .map_err(|_| "cannot open the pressure of memory")?;
 

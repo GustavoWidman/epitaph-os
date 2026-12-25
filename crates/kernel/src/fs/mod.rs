@@ -20,6 +20,7 @@ mod pseudo;
 pub(crate) mod root;
 pub mod text;
 pub mod vfat;
+pub mod written;
 
 use alloc::sync::Arc;
 use core::{

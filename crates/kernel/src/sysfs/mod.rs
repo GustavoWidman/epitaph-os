@@ -14,7 +14,7 @@ mod net;
 mod usb;
 
 use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
-use core::cell::Cell;
+use core::{any::Any, cell::Cell};
 
 use abi::{Errno, Timespec};
 use places::At;
@@ -25,7 +25,10 @@ use vfs::{
 
 use crate::{
     device::{all, Device},
-    fs::text::Text,
+    fs::{
+        text::Text,
+        written::{Arriving, Left, Written},
+    },
     namespace::Net,
     netdev::Link,
 };
@@ -109,7 +112,7 @@ enum Content {
 }
 
 #[derive(Clone)]
-struct Node {
+pub struct Node {
     tree: Arc<Tree>,
     thing: Thing,
     /// From the directory of the thing; from the root, of none.
@@ -363,6 +366,46 @@ impl Node {
 struct Opened {
     node: Node,
     text: Text,
+}
+
+/// What `file` is an opening of, if it is a file here.
+pub fn written(file: &OpenFile) -> Option<Arc<dyn Written>> {
+    file.ops_as::<Opened>().map(|it| it as _)
+}
+
+/// The file at `inode`, if it is one here.
+pub fn node(inode: &Arc<dyn Inode>) -> Option<&Node> {
+    let inode: &(dyn Any + Send + Sync) = &**inode;
+    inode.downcast_ref()
+}
+
+impl Node {
+    /// An opening of the file as it was under the last kernel.
+    pub fn go_on(&self, arriving: Arriving<'_>) -> Arc<dyn FileOps> {
+        let Arriving {
+            left,
+            unread,
+            opener,
+            namespaces: _,
+        } = arriving;
+        Arc::new(Opened {
+            node: self.clone(),
+            text: Text::arrived(opener, left, unread),
+        })
+    }
+}
+
+impl Written for Opened {
+    fn why_not_left(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn leave(&self) -> Result<Left> {
+        Ok(Left {
+            reading: self.text.leave()?,
+            ..Left::default()
+        })
+    }
 }
 
 impl FileOps for Opened {

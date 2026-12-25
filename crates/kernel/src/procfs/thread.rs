@@ -156,8 +156,8 @@ pub(crate) fn state(process: &Process, task: Option<&Arc<Task>>) -> (char, &'sta
 /// Once nobody uses that any more, it is an empty file. Its protection holds
 /// for everyone but who traces the thread.
 pub(super) struct Memory {
-    mm: Weak<Mm>,
-    pid: Pid,
+    pub(super) mm: Weak<Mm>,
+    pub(super) pid: Pid,
 }
 
 impl Memory {
@@ -179,18 +179,21 @@ impl Memory {
 /// An opening of `/proc/<pid>/pagemap`: a number for each page of the memory
 /// that the process had then.
 pub(super) struct PageMap {
-    mm: Weak<Mm>,
+    pub(super) mm: Weak<Mm>,
+    pub(super) pid: Pid,
     /// Who administers the system may know where in memory the pages are.
-    shows_frames: bool,
+    pub(super) shows_frames: bool,
 }
 
 /// How many bytes say what there is to know of one page.
 const PER_PAGE: usize = size_of::<u64>();
 
 impl PageMap {
-    pub(super) fn of(mm: &Arc<Mm>) -> PageMap {
+    /// An opening of `mm`, which is that of process or thread `pid`.
+    pub(super) fn of(mm: &Arc<Mm>, pid: Pid) -> PageMap {
         PageMap {
             mm: Arc::downgrade(mm),
+            pid,
             shows_frames: capable(Capability::SysAdmin),
         }
     }

@@ -6,7 +6,7 @@ use alloc::{sync::Arc, vec::Vec};
 use abi::Errno;
 use cred::Cred;
 use handover::{
-    parts::{self, Descriptor, Interests, Line, To},
+    parts::{self, Descriptor, Interests, Line, Node, To, Unread},
     Record, Why,
 };
 use vfs::{FdTable, OpenFile};
@@ -19,11 +19,14 @@ use crate::{
     },
     eventfd::EventFd,
     exec::HOST_PERSONALITY,
-    fs::places::Places,
+    fs::{
+        places::Places,
+        written::{self, Written},
+    },
     inet::tcp::{self, TcpSocket},
     inotify::Inotify,
     kexec::{
-        memory::{list_of, push},
+        memory::{bytes_of, list_of, push},
         programs::refused,
     },
     locks,
@@ -266,12 +269,11 @@ impl Numbers<'_> {
                 outlives_hangup: on_terminal.outlives_hangup(),
             })
         } else if file.path().is_some() {
-            let opener = file.opener().map(|cred| self.credentials.number_of(cred));
-            let node = file.recorded(place(places)?, opener.transpose()?.unwrap_or(0));
-            To::Node(node.map_err(|why| match why {
-                Why::NoMemory => Errno::ENOMEM,
-                why => refused(&why),
-            })?)
+            let node = self.node(file, place(places)?)?;
+            match written::of(file) {
+                Some(opened) => To::Written(leave_written(&*opened, number, node, record)?),
+                None => To::Node(node),
+            }
         } else if let Some(pipe) = pipe::record::behind(file) {
             let end = end_of(file, self.behind.pipes.number_of(&pipe)?);
             To::Pipe(end.ok_or(Errno::EAGAIN)?)
@@ -302,4 +304,37 @@ impl Numbers<'_> {
             to,
         })
     }
+    fn node(&self, file: &OpenFile, place: parts::Place) -> Result<Node, Errno> {
+        let opener = file.opener().map(|cred| self.credentials.number_of(cred));
+        let node = file.recorded(place, opener.transpose()?.unwrap_or(0));
+        node.map_err(|why| match why {
+            Why::NoMemory => Errno::ENOMEM,
+            why => refused(&why),
+        })
+    }
+}
+
+/// The opening of a file that the kernel writes, which is `node` and has the
+/// number `file`. What it was about to read goes to `record`.
+fn leave_written(
+    opened: &dyn Written,
+    file: u32,
+    node: Node,
+    record: &mut Record,
+) -> Result<parts::Written, Errno> {
+    if let Some(why) = opened.why_not_left() {
+        return Err(refused(&format_args!("a file {why}")));
+    }
+    let left = opened.leave()?;
+    for text in left.reading.unread.chunks(Unread::MOST) {
+        let text = bytes_of(text)?;
+        push(&mut record.unread, Unread { file, text })?;
+    }
+    Ok(parts::Written {
+        node,
+        end: left.reading.end,
+        is_over: left.reading.is_over,
+        has_news: left.has_news,
+        memory: left.memory,
+    })
 }

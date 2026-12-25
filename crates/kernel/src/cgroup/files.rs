@@ -16,6 +16,7 @@ use core::{
 use abi::{Errno, WatchMask};
 use cgroup::{Controllers, File, Id, ROOT};
 use cred::Cred;
+use handover::Why;
 use spin::Once;
 use vfs::{
     notify::{self, Happened},
@@ -29,7 +30,11 @@ use super::{
     with_tree, Doer, MOVE,
 };
 use crate::{
-    fs::{attributes::Attributes, text::Text},
+    fs::{
+        attributes::Attributes,
+        text::Text,
+        written::{Arriving, Left, Written},
+    },
     mm::shared_size,
     namespace::CgroupNs,
     poll::Head,
@@ -562,7 +567,7 @@ fn resource(file: File) -> Option<pressure::Resource> {
 }
 
 /// A file of a group.
-struct Node {
+pub struct Node {
     group: Id,
     file: File,
     attributes: Attributes,
@@ -620,7 +625,12 @@ impl Inode for Node {
             let delegated =
                 self.group != ROOT && delegates() && CgroupNs::current().root() == self.group;
             return monitor
-                .open(resource, cred, crate::psi::Interface::Cgroup { delegated })
+                .open(
+                    resource,
+                    cred,
+                    crate::psi::Interface::Cgroup { delegated },
+                    Text::new(cred),
+                )
                 .map(Some);
         }
         Ok(Some(Arc::new(Opened {
@@ -691,6 +701,65 @@ impl Opened {
         let pages = self.peak.load(Ordering::Relaxed);
         let recent = || self.account().map_or(0, |account| account.recent_peak());
         (pages != NOT_WRITTEN).then(|| pages.max(recent()))
+    }
+}
+
+/// What `file` is an opening of, if it is a file here.
+pub fn written(file: &OpenFile) -> Option<Arc<dyn Written>> {
+    file.ops_as::<Opened>().map(|it| it as _)
+}
+
+/// The file at `inode`, if it is one here.
+pub fn node(inode: &Arc<dyn Inode>) -> Option<&Node> {
+    let inode: &(dyn Any + Send + Sync) = &**inode;
+    inode.downcast_ref()
+}
+
+impl Node {
+    /// An opening of the file as it was under the last kernel, by a program in
+    /// the first namespace.
+    pub fn go_on(&self, arriving: Arriving<'_>) -> core::result::Result<Arc<dyn FileOps>, Why> {
+        let Arriving {
+            left,
+            unread,
+            opener,
+            namespaces,
+        } = arriving;
+        let text = Text::arrived(opener, left, unread);
+        if let Some(resource) = resource(self.file) {
+            let monitor = super::pressure(self.group);
+            let interface = crate::psi::Interface::Cgroup { delegated: false };
+            let opened = monitor.and_then(|own| own.open(resource, opener, interface, text));
+            return opened.map_err(|_| Why::Value("pressure that nobody measures"));
+        }
+        let changes = self.changes.load(Ordering::Acquire);
+        Ok(Arc::new(Opened {
+            node: self.this.upgrade().expect("somebody opens it"),
+            cred: (**opener).clone(),
+            ns: Some(namespaces.cgroup.clone()),
+            text,
+            seen: changes.wrapping_sub(left.has_news.into()).into(),
+            peak: AtomicU64::new(NOT_WRITTEN),
+        }))
+    }
+}
+
+impl Written for Opened {
+    fn why_not_left(&self) -> Option<&'static str> {
+        if self.ns.as_ref().is_some_and(|ns| !ns.is_initial()) {
+            return Some("of another cgroup namespace");
+        }
+        let has_peak = self.peak.load(Ordering::Relaxed) != NOT_WRITTEN;
+        has_peak.then_some("with a peak of its own")
+    }
+
+    fn leave(&self) -> Result<Left> {
+        let changes = self.node.changes.load(Ordering::Acquire);
+        Ok(Left {
+            reading: self.text.leave()?,
+            has_news: self.seen.load(Ordering::Relaxed) != changes,
+            memory: None,
+        })
     }
 }
 
