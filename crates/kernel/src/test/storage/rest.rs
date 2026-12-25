@@ -455,6 +455,15 @@ pub(super) fn with_data_that_was_lost() -> TestResult {
         "the log does not name the file that lost data",
     )?;
     write(&many, b"later", b"x")?;
+    // Nobody has the file open, and its memory is wanted.
+    drop(file);
+    fs.drop_caches();
+    let lines = rest::in_the_way();
+    check(
+        lines.len() == 1 && lines[0].contains("lost data"),
+        "lost data is forgotten with its file",
+    )?;
+    let file = many.lookup(b"lossy").map_err(|_| "the file is gone")?;
     check(
         file.fsync_told(false, &told) == Err(Errno::EIO),
         "fsync does not tell of lost data",
