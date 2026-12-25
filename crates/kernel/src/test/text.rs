@@ -2,12 +2,25 @@
 
 use alloc::{vec, vec::Vec};
 
+use abi::Errno;
 use cred::Cred;
+use handover::{
+    parts::{Node, Place, Written},
+    Bytes,
+};
 
 use super::{check, Test, TestResult};
-use crate::{fs::text::Text, mm::PAGE_SIZE, process::TEXT_BYTES};
+use crate::{
+    fs::text::{self, Reading, Text},
+    mm::PAGE_SIZE,
+    process::TEXT_BYTES,
+};
 
-pub(super) const TESTS: &[Test] = &[("counts_whole_blocks", counts_whole_blocks)];
+pub(super) const TESTS: &[Test] = &[
+    ("counts_whole_blocks", counts_whole_blocks),
+    ("goes_on_with_the_rest", goes_on_with_the_rest),
+    ("goes_on_in_pieces", goes_on_in_pieces),
+];
 
 /// A text counts for the block that the heap gave for it, of a power of two
 /// pages, and for nothing once it was read or its opening is gone.
@@ -44,4 +57,112 @@ fn counts_whole_blocks() -> TestResult {
     )?;
     drop(text);
     check(held() == 0, "a text that is gone still counts")
+}
+
+/// The opening of a file after another kernel, for a user who had `reading`
+/// left.
+fn arrived(user: &Cred, reading: Reading) -> Text {
+    let left = Written {
+        node: Node {
+            place: Place { mount: 1, file: 1 },
+            position: reading.end,
+            listed: Bytes(Vec::new()),
+            opener: 1,
+            rights: 0,
+            is_writer: false,
+            is_unheard: false,
+            errors: [0; 2],
+        },
+        end: reading.end,
+        is_over: reading.is_over,
+        has_news: false,
+        memory: None,
+    };
+    Text::arrived(user, &left, reading.unread)
+}
+
+fn left(reading: Result<Reading, Errno>) -> Result<Reading, &'static str> {
+    reading.map_err(|_| "there is no memory for the rest")
+}
+
+/// Whoever is in the middle of a text gets the rest of that one under another
+/// kernel, also if it has one more after that, and then the new one.
+fn goes_on_with_the_rest() -> TestResult {
+    const USER: u32 = 4322;
+    let user = Cred {
+        uid: USER,
+        ..Cred::root()
+    };
+    let read = |text: &Text, offset, len, says: &[u8]| {
+        let mut read = vec![0; len];
+        let done = text.read_at(offset, &mut read, || Ok(says.to_vec()));
+        read.truncate(done.unwrap_or(0));
+        read
+    };
+    let (first, later) = (b"0123456789", b"anything else");
+    let mut text = Text::new(&user);
+    let reading = left(text.leave())?;
+    let is_new = reading.end == 0 && !reading.is_over && reading.unread.is_empty();
+    check(is_new, "a file that nobody has read has something left")?;
+    text = arrived(&user, reading);
+    check(read(&text, 0, 3, first) == b"012", "the start")?;
+    for (offset, wanted) in [(3, b"34"), (5, b"56")] {
+        let reading = left(text.leave())?;
+        check(
+            reading.unread == first[offset as usize..],
+            "the rest is not left",
+        )?;
+        text = arrived(&user, reading);
+        check(TEXT_BYTES.of(USER) != 0, "the rest counts for nobody")?;
+        check(read(&text, offset, 2, later) == wanted, "another text")?;
+    }
+    check(read(&text, 7, 9, later) == b"789", "the end")?;
+    check(TEXT_BYTES.of(USER) == 0, "a text that is over counts")?;
+    text = arrived(&user, left(text.leave())?);
+    check(read(&text, 10, 9, later).is_empty(), "more than the text")?;
+    check(read(&text, 0, 8, later) == b"anything", "the next text")?;
+    text = arrived(&user, left(text.leave())?);
+    check(read(&text, 2, 3, first) == b"234", "a read elsewhere")
+}
+
+/// The same for a file that is written in pieces, of three bytes each here.
+fn goes_on_in_pieces() -> TestResult {
+    const PIECES: u64 = 5;
+    let of = |name: u8| {
+        move |from: text::Place| {
+            let piece = vec![name, b'0' + from.at as u8, b' '];
+            let next = text::Place::from(from.at + 1);
+            Ok((from.at < PIECES).then_some((piece, next)))
+        }
+    };
+    let read = |text: &Text, offset, len, name| {
+        let mut read = vec![0; len];
+        let done = text.read_pieces(offset, &mut read, of(name));
+        read.truncate(done.unwrap_or(0));
+        read
+    };
+    let user = Cred::root();
+    let mut text = Text::new(&user);
+    check(read(&text, 0, 4, b'a') == b"a0 a", "the start")?;
+    check(text.is_in_pieces(), "nothing is left to write")?;
+    let reading = left(text.leave_pieces(of(b'a')))?;
+    check(reading.unread == b"1 a2 a3 a4 ", "the rest is not left")?;
+    text = arrived(&user, reading);
+    check(!text.is_in_pieces(), "something is left to write")?;
+    check(read(&text, 4, 4, b'b') == b"1 a2", "another text")?;
+    text = arrived(&user, left(text.leave_pieces(of(b'b')))?);
+    check(read(&text, 8, 99, b'b') == b" a3 a4 ", "the end")?;
+    check(read(&text, 15, 9, b'b').is_empty(), "more than the text")?;
+    text = arrived(&user, left(text.leave_pieces(of(b'b')))?);
+    check(read(&text, 15, 9, b'b').is_empty(), "more after the end")?;
+    check(read(&text, 0, 3, b'b') == b"b0 ", "the next text")?;
+    check(read(&text, 3, 3, b'b') == b"b1 ", "the text after it")?;
+    // Just at the end of a piece, and of the last one.
+    text = arrived(&user, left(text.leave_pieces(of(b'b')))?);
+    check(
+        read(&text, 6, 9, b'c') == b"b2 b3 b4 ",
+        "the pieces after one",
+    )?;
+    text = arrived(&user, left(text.leave_pieces(of(b'b')))?);
+    check(read(&text, 15, 9, b'c').is_empty(), "more than all pieces")
 }

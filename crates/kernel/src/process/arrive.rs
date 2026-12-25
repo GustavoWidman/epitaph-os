@@ -70,6 +70,7 @@ pub struct Arrived {
     terminals: files::Terminals,
     behind: files::Behind,
     targets: Targets,
+    namespaces: Arc<Namespaces>,
     /// What they map besides their own pages.
     pub objects: arrive::Objects,
 }
@@ -134,6 +135,7 @@ impl Arrived {
             processes: &self.processes,
             credentials: &self.credentials,
             tables: &self.tables,
+            namespaces: &self.namespaces,
         };
         needs.open(files)
     }
@@ -292,6 +294,7 @@ pub fn all(
         tables: parts.tables,
         terminals,
         targets: parts.targets,
+        namespaces: parts.namespaces,
         objects,
     })
 }

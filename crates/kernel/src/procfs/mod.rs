@@ -20,6 +20,7 @@ mod text;
 mod thread;
 mod view;
 mod watch;
+pub mod written;
 
 use self::next_id::NextId;
 use self::pid::Scope;
@@ -52,8 +53,11 @@ use vfs::{
 };
 
 use crate::{
-    fs::{nsfs, text::Text},
-    namespace::{Name, Net, PidNs, UtsNs},
+    fs::{
+        nsfs,
+        text::{Place, Text},
+    },
+    namespace::{Name, Namespaces, Net, PidNs, UtsNs},
     process::{self, current, Pid, Process},
 };
 
@@ -385,7 +389,7 @@ impl Table {
 }
 
 #[derive(Clone)]
-struct ProcInode {
+pub struct ProcInode {
     node: Node,
     /// The process of a node under `/proc/<pid>`. The node shows nothing
     /// once it is reaped, or the thread that the node is about has ended,
@@ -554,14 +558,26 @@ impl Node {
     /// How often what the file shows has changed, if it is one whose changes
     /// `poll` tells.
     fn changes(self) -> u64 {
+        self.changes_in(|| current().thread().namespaces())
+    }
+
+    /// The same for who has these namespaces.
+    fn changes_in(self, namespaces: impl FnOnce() -> Arc<Namespaces>) -> u64 {
         match self {
-            Node::File(File::Name { which, .. }) => which(&UtsNs::current()).changes(),
-            node if node.shows_mounts() => mounts::changes(),
+            Node::File(File::Name { which, .. }) => which(&namespaces().uts).changes(),
+            node if node.shows_mounts() => namespaces().mounts.changes(),
             Node::File(File::System { ino, .. }) if system::is_swaps(ino) => {
                 crate::mm::swap::changes()
             }
             _ => 0,
         }
+    }
+
+    /// What an opening has seen of the [changes](Node::changes) if it `has_news`
+    /// to tell or not.
+    fn seen(self, namespaces: &Arc<Namespaces>, has_news: bool) -> u64 {
+        let changes = self.changes_in(|| namespaces.clone());
+        changes.wrapping_sub(has_news.into())
     }
 
     /// Whether it is a setting of a network namespace.
@@ -803,7 +819,7 @@ impl Inode for ProcInode {
         match self.node {
             Node::File(File::Pressure { resource, .. }) => {
                 return crate::psi::machine()
-                    .open(resource, cred, crate::psi::Interface::Proc)
+                    .open(resource, cred, crate::psi::Interface::Proc, Text::new(cred))
                     .map(Some)
             }
             Node::File(File::Own { open, .. }) => return open().map(Some),
@@ -820,7 +836,7 @@ impl Inode for ProcInode {
                     }
                     PageMap => {
                         let mm = pid::mm_for(pid, file)?;
-                        return Ok(Some(Arc::new(thread::PageMap::of(&mm))));
+                        return Ok(Some(Arc::new(thread::PageMap::of(&mm, pid))));
                     }
                     Auxv | Environ | Maps | NumaMaps | Smaps | SmapsRollup => {
                         let opened = memory_files::Opened::of(self, pid, file, cred)?;
@@ -1128,6 +1144,13 @@ impl Opened {
         };
         is_allowed.then_some(()).ok_or(Errno::EPERM)
     }
+
+    /// The piece of a long file that starts from a place, and that of the next.
+    fn piece(&self, from: Place) -> Result<Option<(Vec<u8>, Place)>> {
+        let mut piece = Piece::new(from);
+        self.inode.live()?.write(&self.opener, &mut piece)?;
+        piece.finish()
+    }
 }
 
 /// Whether the caller may change the settings of `net`, as the host's root
@@ -1174,11 +1197,7 @@ impl FileOps for Opened {
             return Ok(pid::read_arguments(pid, offset, buf));
         }
         if self.inode.node.is_long() {
-            return self.text.read_pieces(offset, buf, |from| {
-                let mut piece = Piece::new(from);
-                self.inode.live()?.write(&self.opener, &mut piece)?;
-                piece.finish()
-            });
+            return self.text.read_pieces(offset, buf, |from| self.piece(from));
         }
         self.text.read_at(offset, buf, || {
             self.inode

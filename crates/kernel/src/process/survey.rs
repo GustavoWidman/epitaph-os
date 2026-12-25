@@ -20,7 +20,7 @@ use crate::{
     block, dev,
     epoll::Epoll,
     eventfd::EventFd,
-    fs,
+    fs::{self, written},
     inet::tcp::{self, TcpSocket},
     inotify::Inotify,
     kexec::memory::list_of,
@@ -374,12 +374,13 @@ fn look_at_files(thread: &Thread, seen: &mut Seen, lines: &mut Lines<'_>) {
         Some(namespaces) => namespaces.mounts.root(),
         None => return,
     };
+    let root = thread.live_fs().map(|fs| fs.root());
     for (number, file) in open_files(&files) {
-        if let Some(why) = why_no_file(&file, &top) {
+        if let Some(why) = why_no_file(&file, &top, root.as_ref()) {
             lines.add(format_args!("descriptor {number} {why}"));
         }
         if file.is_ops::<unix::Socket>() {
-            look_through(file, number, &top, seen, lines);
+            look_through(file, number, &top, root.as_ref(), seen, lines);
         }
     }
 }
@@ -390,6 +391,7 @@ fn look_through(
     file: Arc<OpenFile>,
     number: i32,
     top: &Path,
+    root: Option<&Path>,
     seen: &mut Seen,
     lines: &mut Lines<'_>,
 ) {
@@ -403,7 +405,7 @@ fn look_through(
         ));
     }
     for file in reached.files.iter().skip(1) {
-        if let Some(why) = why_no_file(file, top) {
+        if let Some(why) = why_no_file(file, top, root) {
             lines.add(format_args!(
                 "a file on its way through descriptor {number} {why}"
             ));
@@ -436,8 +438,8 @@ pub(super) fn open_files(files: &FdTable) -> impl Iterator<Item = (i32, Arc<Open
 }
 
 /// What the record has no place for in an open file, whose name is as seen from
-/// `top`.
-fn why_no_file(file: &OpenFile, top: &Path) -> Option<String> {
+/// `top`. It is one of a program whose root is `root`.
+fn why_no_file(file: &OpenFile, top: &Path, root: Option<&Path>) -> Option<String> {
     let named = file.ops_as::<PidFd>();
     if named.is_some_and(|pidfd| pidfd.target().is_of_another_group()) {
         return Some("names a process that ended in a control group".into());
@@ -467,12 +469,22 @@ fn why_no_file(file: &OpenFile, top: &Path) -> Option<String> {
         let name = file.path().map(|path| path.name_from(top));
         shown(&name.unwrap_or_else(|| file.anonymous_name()))
     };
+    let written = written::of(file);
+    if let Some(written) = &written {
+        let has_other_names = || {
+            let is_same = root.is_none_or(|root| root.same(&super::current().thread().fs().root()));
+            (written.is_in_pieces() && !is_same).then_some("half read from another root")
+        };
+        if let Some(why) = written.why_not_left().or_else(has_other_names) {
+            return Some(format!("leads to {}, {why}", name()));
+        }
+    }
     let has_ops = || {
         let rdev = file.path().map(|path| path.metadata().rdev);
         rdev.is_some_and(|rdev| dev::opened_before(rdev, file.flags()).is_some())
     };
     let path = match file.path() {
-        Some(path) if file.ops().is_none() || has_ops() => path,
+        Some(path) if file.ops().is_none() || written.is_some() || has_ops() => path,
         _ => return Some(format!("leads to {}", name())),
     };
     let why = fs::places::in_the_way(path).or_else(|| file.why_not_left())?;

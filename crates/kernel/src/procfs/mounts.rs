@@ -9,12 +9,7 @@ use vfs::{
 };
 
 use super::text::{Lines, Piece, FIELD, SOURCE};
-use crate::{cgroup, namespace::CgroupNs, process::current};
-
-/// How often the mounts the caller sees changed.
-pub(super) fn changes() -> u64 {
-    current().thread().namespaces().mounts.changes()
-}
+use crate::{cgroup, namespace::CgroupNs};
 
 /// Adds the type of the filesystem at `mount`, with whose files it shows.
 fn push_kind(out: &mut Lines, mount: &Path) {

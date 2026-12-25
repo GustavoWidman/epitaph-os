@@ -24,7 +24,10 @@ use spin::Once;
 use vfs::{FileOps, OpenFile, PollEvents, PollHead, Result, SleepyMutex};
 
 use crate::{
-    fs::text::Text,
+    fs::{
+        text::Text,
+        written::{Left, Written},
+    },
     mm::asked,
     percpu,
     poll::Head,
@@ -343,12 +346,13 @@ impl Monitor {
         resource: Resource,
         cred: &Cred,
         interface: Interface,
+        text: Text,
     ) -> Result<Arc<dyn FileOps>> {
         self.live()?;
         Ok(Arc::new(Opened {
             monitor: self.clone(),
             resource,
-            text: Text::new(cred),
+            text,
             interface,
             fast: cred.capable(Capability::SysResource),
             installed: AtomicBool::new(false),
@@ -383,6 +387,25 @@ struct Opened {
     interface: Interface,
     installed: AtomicBool,
     signal: Arc<Signal>,
+}
+
+/// What `file` is an opening of, if it is about pressure.
+pub fn written(file: &OpenFile) -> Option<Arc<dyn Written>> {
+    file.ops_as::<Opened>().map(|it| it as _)
+}
+
+impl Written for Opened {
+    fn why_not_left(&self) -> Option<&'static str> {
+        let is_set = self.installed.load(Ordering::Acquire);
+        is_set.then_some("with a trigger")
+    }
+
+    fn leave(&self) -> Result<Left> {
+        Ok(Left {
+            reading: self.text.leave()?,
+            ..Left::default()
+        })
+    }
 }
 
 impl FileOps for Opened {

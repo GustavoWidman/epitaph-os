@@ -10,26 +10,27 @@ use alloc::{
 
 use abi::Errno;
 use cred::Cred;
-use vfs::{FileOps, OpenFile, PollEvents, Result};
+use vfs::{FileOps, OpenFile, Path, PollEvents, Result};
 
 use super::{
     memory,
     pid::{self, File},
+    written::in_use,
     ProcInode,
 };
 use crate::{
-    fs::text::Text,
+    fs::text::{Place, Text},
     process::{Mm, Pid},
 };
 
 pub(super) struct Opened {
-    inode: ProcInode,
-    pid: Pid,
-    file: File,
-    mm: Weak<Mm>,
+    pub(super) inode: ProcInode,
+    pub(super) pid: Pid,
+    pub(super) file: File,
+    pub(super) mm: Weak<Mm>,
     /// The auxiliary vector, which outlives the memory.
-    auxv: Vec<u8>,
-    text: Text,
+    pub(super) auxv: Vec<u8>,
+    pub(super) text: Text,
 }
 
 impl Opened {
@@ -57,8 +58,28 @@ impl Opened {
 
     /// The memory, until the last thread has left it. Its mappings go then,
     /// while someone may still hold it for a moment.
-    fn memory(&self) -> Option<Arc<Mm>> {
-        self.mm.upgrade().filter(|mm| mm.has_threads())
+    pub(super) fn memory(&self) -> Option<Arc<Mm>> {
+        in_use(&self.mm)
+    }
+
+    /// The piece of a table of `mm` that starts from a place, and that of the
+    /// next, with names as seen from `root`.
+    pub(super) fn piece(
+        &self,
+        mm: Option<&Arc<Mm>>,
+        from: Place,
+        root: &Path,
+    ) -> Result<Option<(Vec<u8>, Place)>> {
+        let Some(mm) = mm else {
+            return Ok(None);
+        };
+        match self.file {
+            File::NumaMaps => {
+                let policy = pid::policy(self.pid)?;
+                memory::numa_piece(mm, from.at, &policy, root)
+            }
+            file => memory::piece(mm, from.at, matches!(file, File::Smaps), root),
+        }
     }
 }
 
@@ -104,17 +125,6 @@ impl FileOps for Opened {
             }
             (File::Environ, None) => Ok(0),
             (File::Environ, Some(mm)) => Ok(pid::read_strings(&mm, self.file, offset, buf)),
-            (File::NumaMaps, mm) => {
-                self.inode.live()?;
-                let root = pid::caller_root();
-                self.text.read_pieces(offset, buf, |from| match &mm {
-                    Some(mm) => {
-                        let policy = pid::policy(self.pid)?;
-                        memory::numa_piece(mm, from.at, &policy, &root)
-                    }
-                    None => Ok(None),
-                })
-            }
             (File::SmapsRollup, mm) => self.text.read_at(offset, buf, || {
                 self.inode.live()?;
                 let mm = mm.as_ref().ok_or(Errno::ESRCH)?;
@@ -127,12 +137,9 @@ impl FileOps for Opened {
             }),
             (_, mm) => {
                 self.inode.live()?;
-                let detailed = matches!(self.file, File::Smaps);
                 let root = pid::caller_root();
-                self.text.read_pieces(offset, buf, |from| match &mm {
-                    Some(mm) => memory::piece(mm, from.at, detailed, &root),
-                    None => Ok(None),
-                })
+                let piece = |from| self.piece(mm.as_ref(), from, &root);
+                self.text.read_pieces(offset, buf, piece)
             }
         }
     }

@@ -6,7 +6,7 @@ use alloc::{sync::Arc, vec::Vec};
 use abi::{Errno, OpenFlags};
 use cred::Cred;
 use handover::{
-    parts::{self, Line, Messages, Node, To, UnixSocket},
+    parts::{self, Line, Messages, Node, To, UnixSocket, Written},
     section::Section,
     Error, Record, Why,
 };
@@ -18,10 +18,15 @@ use crate::{
     epoll::Epoll,
     eventfd::EventFd,
     exec::HOST_PERSONALITY,
-    fs::places,
+    fs::{
+        places,
+        written::{self, Arriving},
+    },
     inet::tcp::{record::enter, TcpSocket},
     inotify::Inotify,
+    kexec::memory::make_room,
     locks,
+    namespace::Namespaces,
     pidfd::record::Targets,
     pipe::Pipe,
     poll::Head,
@@ -72,6 +77,8 @@ pub struct Needs<'a> {
     pub credentials: &'a Numbered<Arc<Cred>>,
     /// Those of `record`, still without a file.
     pub tables: &'a Numbered<Arc<FdTable>>,
+    /// Those of all programs.
+    pub namespaces: &'a Arc<Namespaces>,
 }
 
 impl Needs<'_> {
@@ -170,6 +177,7 @@ impl Needs<'_> {
             let all = files.0.iter().zip(&self.record.files);
             all.filter_map(|((_, file), left)| match &left.to {
                 To::Node(node) => Some((file, node)),
+                To::Written(written) => Some((file, &written.node)),
                 To::Line(_)
                 | To::Pipe(_)
                 | To::EventFd(_)
@@ -179,8 +187,7 @@ impl Needs<'_> {
                 | To::PidFd(_)
                 | To::TcpSocket(_)
                 | To::Unix(_)
-                | To::Watcher(_)
-                | To::Written(_) => None,
+                | To::Watcher(_) => None,
             })
         };
         for (file, node) in nodes() {
@@ -193,7 +200,7 @@ impl Needs<'_> {
     fn opened(&self, left: &parts::File, among: &mut places::Arrived) -> Made<Arc<OpenFile>> {
         // Without `..`, as whoever adds a field has to see to it here.
         let parts::File {
-            number: _,
+            number,
             flags,
             notice,
             to,
@@ -204,6 +211,7 @@ impl Needs<'_> {
         let file = match to {
             To::Line(line) => self.on_line(line, flags, among),
             To::Node(node) => self.at_place(node, flags, among),
+            To::Written(written) => self.written(*number, written, flags, among),
             To::Pipe(end) => {
                 let pipe = self.behind.pipes.get(end.pipe)?;
                 without_place(pipe.end_again(end, flags)?, flags)
@@ -216,7 +224,6 @@ impl Needs<'_> {
             To::PidFd(serial) => without_place(self.targets.pidfd(*serial)?, flags),
             To::Unix(number) => without_place(self.behind.unix.get(*number)?, flags),
             To::Watcher(watcher) => without_place(Inotify::go_on(watcher), flags),
-            To::Written(_) => Err(wrong("one that the kernel writes")),
         }?;
         let credentials = |number| self.credentials.get(number);
         sigio::record::go_on(&file, all_flags, notice.as_ref(), credentials)?;
@@ -259,12 +266,48 @@ impl Needs<'_> {
             0 => None,
             number => Some(self.credentials.get(number)?),
         };
-        let file = OpenFile::go_on(path, ops, flags, opener, left);
-        file.map(Arc::new).map_err(|why| match why {
-            Errno::ENOMEM => Why::NoMemory,
-            _ => wrong(NOT_OPEN),
-        })
+        opened(OpenFile::go_on(path, ops, flags, opener, left))
     }
+
+    /// The file `number`, which the kernel writes as somebody reads it.
+    fn written(
+        &self,
+        number: u32,
+        left: &Written,
+        flags: OpenFlags,
+        among: &mut places::Arrived,
+    ) -> Made<Arc<OpenFile>> {
+        let path = among.path(&left.node.place)?;
+        let opener = self.credentials.get(left.node.opener)?;
+        let all = &self.record.unread;
+        let first = all.partition_point(|own| own.file < number);
+        let own = || all[first..].iter().take_while(|own| own.file == number);
+        let mut unread = Vec::new();
+        let len = own().map(|own| own.text.0.len()).sum();
+        make_room(&mut unread, len).map_err(|_| Why::NoMemory)?;
+        own().for_each(|own| unread.extend_from_slice(&own.text.0));
+        let arriving = Arriving {
+            left,
+            unread,
+            opener: &opener,
+            namespaces: self.namespaces,
+        };
+        let ops = written::go_on(path.inode(), arriving)?;
+        opened(OpenFile::go_on(
+            path,
+            Some(ops),
+            flags,
+            Some(opener),
+            &left.node,
+        ))
+    }
+}
+
+fn opened(file: Result<OpenFile, Errno>) -> Made<Arc<OpenFile>> {
+    file.map(Arc::new).map_err(|why| match why {
+        Errno::ENOMEM => Why::NoMemory,
+        _ => wrong(NOT_OPEN),
+    })
 }
 
 const NOT_OPEN: &str = "one that does not open";

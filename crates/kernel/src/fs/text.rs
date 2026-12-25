@@ -5,9 +5,11 @@ use alloc::vec::Vec;
 
 use abi::Errno;
 use cred::{Capability, Cred};
+use handover::parts;
 
 use crate::{
     cgroup::memory::patiently,
+    kexec::memory::make_room,
     mm::bytes_taken,
     process::{Counted, TEXT_BYTES},
     sched,
@@ -65,6 +67,8 @@ pub struct Text {
 struct Last {
     /// Nothing once a read has reached the end.
     text: Vec<u8>,
+    /// Where in the file that starts, but for one in pieces.
+    start: u64,
     /// Where the last read ended.
     end: u64,
     /// That was the end of the text.
@@ -75,6 +79,19 @@ struct Last {
     /// the next one starts from.
     used: usize,
     next: Place,
+    /// Nothing comes after `text`.
+    is_last: bool,
+}
+
+/// How far somebody has read a file, and what they get if they go on.
+#[derive(Default)]
+pub struct Reading {
+    /// Where the last read ended.
+    pub end: u64,
+    /// That was the end of the text.
+    pub is_over: bool,
+    /// The rest of the text, or nothing if it is written anew.
+    pub unread: Vec<u8>,
 }
 
 impl Text {
@@ -88,6 +105,86 @@ impl Text {
                 false => LIMIT,
             },
         }
+    }
+
+    /// For a file that somebody with `cred` opened under the last kernel, which
+    /// `left` it with `unread` text. That waits however much the user has.
+    pub fn arrived(cred: &Cred, left: &parts::Written, unread: Vec<u8>) -> Text {
+        let bytes = bytes_taken(&unread) as u64;
+        let held = (!unread.is_empty()).then(|| TEXT_BYTES.add(cred.uid, bytes, u64::MAX));
+        let last = Last {
+            text: unread,
+            start: left.end,
+            end: left.end,
+            is_over: left.is_over,
+            held: held.flatten(),
+            is_last: true,
+            ..Last::default()
+        };
+        Text {
+            last: Mutex::new(last),
+            ..Text::new(cred)
+        }
+    }
+
+    /// What of a file that is written at once is left to read.
+    pub fn leave(&self) -> Result<Reading, Errno> {
+        let last = self.last.lock();
+        let is_kept = last.held.is_some() && !last.is_over;
+        let rest = is_kept.then(|| last.text.get((last.end - last.start) as usize..));
+        let rest = rest.flatten().unwrap_or_default();
+        let mut unread = Vec::new();
+        make_room(&mut unread, rest.len())?;
+        unread.extend_from_slice(rest);
+        Ok(Reading {
+            end: last.end,
+            is_over: last.is_over,
+            unread,
+        })
+    }
+
+    /// The same of a file that `write` gives a piece of at a time. The next
+    /// kernel may give the places of pieces another meaning, so this has all
+    /// of them written.
+    pub fn leave_pieces(
+        &self,
+        mut write: impl FnMut(Place) -> Result<Option<(Vec<u8>, Place)>, Errno>,
+    ) -> Result<Reading, Errno> {
+        let last = self.last.lock();
+        if last.end == 0 {
+            return Ok(Reading::default());
+        }
+        let mut unread = Vec::new();
+        let mut add = |piece: &[u8]| -> Result<(), Errno> {
+            // Twice the room each time, as there may be many pieces.
+            let more = if piece.len() > unread.capacity() - unread.len() {
+                piece.len().max(unread.len())
+            } else {
+                0
+            };
+            make_room(&mut unread, more)?;
+            unread.extend_from_slice(piece);
+            Ok(())
+        };
+        add(&last.text[last.used..])?;
+        let mut next = (!last.is_over && !last.is_last).then_some(last.next);
+        while let Some(place) = next.take() {
+            if let Some((piece, after)) = write(place)? {
+                add(&piece)?;
+                next = Some(after);
+            }
+        }
+        Ok(Reading {
+            end: last.end,
+            is_over: last.is_over,
+            unread,
+        })
+    }
+
+    /// Whether somebody has read some pieces of the file, and not all.
+    pub fn is_in_pieces(&self) -> bool {
+        let last = self.last.lock();
+        last.end != 0 && !last.is_over && !last.is_last
     }
 
     /// A write through this opening ends its current reading.
@@ -114,9 +211,9 @@ impl Text {
                 ..Last::default()
             };
         }
-        let rest = usize::try_from(offset)
-            .ok()
-            .and_then(|offset| last.text.get(offset..))
+        let rest = offset
+            .checked_sub(last.start)
+            .and_then(|offset| last.text.get(usize::try_from(offset).ok()?..))
             .unwrap_or_default();
         let len = rest.len().min(buf.len());
         buf[..len].copy_from_slice(&rest[..len]);
@@ -155,13 +252,18 @@ impl Text {
         let mut len = 0;
         while len < buf.len() && !last.is_over {
             if last.used == last.text.len() {
-                match patiently(|| write(last.next)) {
+                let next = match last.is_last {
+                    true => Ok(None),
+                    false => patiently(|| write(last.next)),
+                };
+                match next {
                     Ok(Some((text, next))) => {
                         last.text = text;
                         last.next = next;
                     }
                     Ok(None) => {
                         last.text = Vec::new();
+                        last.held = None;
                         last.is_over = true;
                     }
                     // The next read meets it again.
