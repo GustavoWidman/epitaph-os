@@ -33,7 +33,7 @@ use crate::{
     namespace::UtsNs,
     percpu::{self, CpuSet},
     power,
-    process::{self, rest::Freeze},
+    process::{self, leave::Everybody, rest::Freeze},
     sched,
     sync::IrqSpinLock,
     uaccess,
@@ -238,7 +238,7 @@ fn find_programs(still: &mut Still) -> Result<Holding, Errno> {
     #[cfg(feature = "handover")]
     if let Some("nothing" | "damaged") = cmdline::value("epitaph.handover") {
         still.files = Some(rest::begin()?);
-        return Ok(process::leave::nothing(&UtsNs::current()));
+        return process::leave::nothing(&UtsNs::current());
     }
     // While everything runs, so that what cannot go on costs no pause.
     look_around()?;
@@ -248,8 +248,8 @@ fn find_programs(still: &mut Still) -> Result<Holding, Errno> {
     // Something may have come since.
     look_around().inspect_err(|_| freeze.give_up(&"something came in the way"))?;
     still.files = Some(rest::begin()?);
-    let registers = process::leave::own_registers(current.task());
-    process::leave::programs(current.task(), &registers, &UtsNs::current())
+    let everybody = Everybody::at_rest(freeze, current.task())?;
+    process::leave::programs(everybody, &UtsNs::current())
 }
 
 /// Fails with `EBUSY` if something stands in the way of the next kernel.

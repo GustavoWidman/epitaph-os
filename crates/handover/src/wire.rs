@@ -110,6 +110,20 @@ impl Field for bool {
     }
 }
 
+/// Whether there is one, and then the value.
+impl<T: Field> Field for Option<T> {
+    const LEAST: usize = bool::LEAST;
+
+    fn put(&self, out: &mut Output) -> Result<(), Why> {
+        self.is_some().put(out)?;
+        self.iter().try_for_each(|value| value.put(out))
+    }
+
+    fn get(input: &mut Input<'_>) -> Result<Self, Why> {
+        bool::get(input)?.then(|| T::get(input)).transpose()
+    }
+}
+
 impl<T: Field + Copy + Default, const N: usize> Field for [T; N] {
     const LEAST: usize = N * T::LEAST;
 

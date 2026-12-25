@@ -17,8 +17,9 @@ use epitaph_boot::{
     elf::Machine, map, memory_type_is_loaded, UEFI_MEMORY_TYPE_CONVENTIONAL as ANY,
 };
 use handover::{
-    bitmap,
+    bitmap, copied_frames,
     page::{self, Handover, Piece, Place, LISTED},
+    parts::RunMarks,
     section::{Sink, Sum},
     Record, Surroundings, Why,
 };
@@ -46,23 +47,35 @@ const READING: u64 = 2;
 pub struct Holding {
     record: Record,
     spaces: Vec<Arc<Mm>>,
+    /// The frames that several of those have, each once.
+    copied: Vec<Range<u64>>,
 }
 
 impl Holding {
     /// `record` has no pages yet, and gets those in `kept`.
-    pub fn new(mut record: Record, mut kept: Kept, spaces: Vec<Arc<Mm>>) -> Self {
+    pub fn new(mut record: Record, mut kept: Kept, spaces: Vec<Arc<Mm>>) -> Result<Self, Errno> {
         assert!(record.runs.is_empty(), "a record with frames of others");
         record.runs = kept.take();
-        Self { record, spaces }
+        let mut holding = Self {
+            record,
+            spaces,
+            copied: Vec::new(),
+        };
+        let runs = holding.record.runs.iter().flat_map(|runs| &runs.runs);
+        holding.copied = copied_frames(runs.cloned()).map_err(|_| Errno::ENOMEM)?;
+        Ok(holding)
     }
 
     pub fn record(&self) -> &Record {
         &self.record
     }
 
-    /// The frames of all runs, by number.
+    /// The frames of all runs, by number, and each once.
     fn frames(&self) -> impl Iterator<Item = Range<u64>> + '_ {
-        self.record.runs.iter().flat_map(frames_of)
+        let runs = self.record.runs.iter().flat_map(|runs| &runs.runs);
+        let alone = runs.filter(|run| !run.marks.contains(RunMarks::COPIED));
+        let alone = alone.filter_map(frames_of);
+        alone.chain(self.copied.iter().cloned())
     }
 }
 

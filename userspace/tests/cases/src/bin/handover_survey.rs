@@ -1,12 +1,13 @@
 //! `/sys/kernel/epitaph_handover` names what stands in the way of a start of
-//! the next kernel under running programs. What it says of the first process
-//! has to agree with that one's files in `/proc`. Linux has no such file.
+//! the next kernel under running programs, for each process and for a
+//! thread that differs from its process. What it says of the first process has
+//! to agree with that one's files in `/proc`. Linux has no such file.
 
 use std::ffi::{c_int, c_ulong};
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::{fs::PermissionsExt, process::CommandExt};
 use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
@@ -18,13 +19,17 @@ use cases::{
     netlink::{self, RTM_NEWNEIGH},
     networks::Machine,
     nftables::{Batch, NETLINK_NETFILTER},
+    raw::{call, Sys},
     turns::is_epitaph,
 };
 
 const FILE: &str = "/sys/kernel/epitaph_handover";
 /// `BPF_PROG_TYPE_SOCKET_FILTER`
 const SOCKET_FILTER: u32 = 1;
-const OTHER: &str = "it is not the first process";
+const PR_SET_SECCOMP: u64 = 22;
+const SECCOMP_MODE_STRICT: u64 = 1;
+const PIPED: &str = "descriptor 0 is not on a serial line";
+const FILTERED: &str = "seccomp filters its calls";
 const LOOP_SET_FD: c_ulong = 0x4c00;
 const LOOP_CLR_FD: c_ulong = 0x4c01;
 const LOOP_CTL_GET_FREE: c_ulong = 0x4c82;
@@ -35,8 +40,13 @@ extern "C" {
 
 /// The lines about the process `pid`, without its number and name.
 fn lines(pid: u32) -> Vec<String> {
+    lines_with(pid, "")
+}
+
+/// The lines about the process `pid` that have `thread` behind its name.
+fn lines_with(pid: u32, thread: &str) -> Vec<String> {
     let name = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap();
-    let start = format!("{pid} {}: ", name.trim_end());
+    let start = format!("{pid} {}{thread}: ", name.trim_end());
     fs::read_to_string(FILE)
         .unwrap()
         .lines()
@@ -92,8 +102,6 @@ fn compare() -> Result<(), String> {
         says if says == is_so => Ok(()),
         _ => Err(format!("{line}: that should be {is_so}, in {first:?}")),
     };
-    check(OTHER, false)?;
-
     let mounts = fs::read_to_string("/proc/1/mounts").unwrap();
     for mount in mounts.lines() {
         let fields: Vec<&str> = mount.split(' ').collect();
@@ -135,8 +143,7 @@ fn compare() -> Result<(), String> {
         let line = status.lines().find_map(|line| line.strip_prefix(name));
         line.unwrap().trim().to_string()
     };
-    check("it has more than one thread", field("Threads:") != "1")?;
-    check("seccomp filters its calls", field("Seccomp:") != "0")?;
+    check(FILTERED, field("Seccomp:") != "0")?;
     check("it is traced", field("TracerPid:") != "0")
 }
 
@@ -216,10 +223,50 @@ fn look_at_network() {
     }
 }
 
+/// Has a second thread that may only read, write and end, until it is killed.
+fn wait() {
+    std::thread::spawn(|| {
+        let tid = call(Sys::gettid, []).unwrap();
+        call(Sys::prctl, [PR_SET_SECCOMP, SECCOMP_MODE_STRICT]).unwrap();
+        let number = (tid as u32).to_ne_bytes();
+        let _ = call(Sys::write, [1, number.as_ptr() as u64, 4]);
+        let mut byte = 0_u8;
+        let _ = call(Sys::read, [0, &raw mut byte as u64, 1]);
+    });
+    let _ = std::io::stdin().read(&mut [0]);
+}
+
+/// A process gets its lines, and a thread those in which it differs.
+fn look_at_threads() {
+    // A program with many tests in it knows by its name which one it is.
+    let own = std::env::args_os().next().unwrap();
+    let mut child = Command::new("/proc/self/exe")
+        .arg0(own)
+        .arg("wait")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut number = [0; 4];
+    let mut out = child.stdout.take().unwrap();
+    out.read_exact(&mut number).unwrap();
+    let thread = format!(", thread {}", u32::from_ne_bytes(number));
+    let (of_child, of_thread) = (lines(child.id()), lines_with(child.id(), &thread));
+    let has = |lines: &[String], line: &str| lines.iter().any(|one| one == line);
+    if !has(&of_child, PIPED) || has(&of_child, FILTERED) {
+        fail(format!("of a child the survey says {of_child:?}"));
+    }
+    // The descriptors are those of the process.
+    if !has(&of_thread, FILTERED) || has(&of_thread, PIPED) {
+        fail(format!("of its thread the survey says {of_thread:?}"));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("wait") {
-        let _ = std::io::stdin().read(&mut [0]);
-        return;
+        return wait();
     }
     cases::namespaces::with_sys(|| {
         if !is_epitaph() {
@@ -230,22 +277,7 @@ fn main() {
             fail(format!("the survey has the mode {mode:o}"));
         }
 
-        let own = lines(std::process::id());
-        if own != [OTHER] {
-            fail(format!("of this process the survey says {own:?}"));
-        }
-        let mut child = Command::new("/proc/self/exe")
-            .arg("wait")
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let of_child = lines(child.id());
-        if of_child != [OTHER] {
-            fail(format!("of a child the survey says {of_child:?}"));
-        }
-        drop(child.stdin.take());
-        child.wait().unwrap();
-
+        look_at_threads();
         look_at_machine();
         look_at_network();
         look_at_disks();

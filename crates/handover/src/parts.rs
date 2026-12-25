@@ -2,8 +2,8 @@
 //! is not 0; a thread's and a process's is its id.
 //!
 //! A change to any of these structures changes the bytes of a section, so it
-//! needs a new [`Section::VERSION`], a way to read the version before in
-//! [`Section::older`], and an example in `tests/records`.
+//! needs a new [`Section::VERSION`] and an example of that in `tests/records`.
+//! The example of the version before stays if [`Section::older`] reads that.
 //!
 //! Times are in nanoseconds of the monotonic clock, unless they say
 //! otherwise. Pages and frames are numbers and not addresses.
@@ -23,7 +23,9 @@ macro_rules! sections {
             const VERSION: u16 = $version;
         })*
 
-        /// What this kernel reads, in the order that a record has.
+        /// What this kernel reads, in the order that a record has: a section
+        /// names only objects of those before it, and of its own kind. The
+        /// numbers of the kinds say nothing about that.
         pub const READS: &[crate::section::Reads] = &[$($section::READS),*];
     };
 }
@@ -31,16 +33,19 @@ macro_rules! sections {
 sections! {
     1 Machine "machine" version 1,
     2 Clock "clock" version 1,
-    3 Object "object" version 1,
-    4 Space "address space" version 1,
-    5 Runs "pages" version 1,
+    3 Object "object" version 2,
+    4 Space "address space" version 2,
+    5 Runs "pages" version 2,
     6 Terminal "terminal" version 1,
     7 File "file" version 1,
     8 Credentials "credentials" version 1,
-    9 Process "process" version 1,
-    10 Thread "thread" version 1,
-    11 X86Registers "x86_64 registers" version 1,
-    12 Aarch64Registers "aarch64 registers" version 1,
+    13 Handlers "signal handlers" version 1,
+    14 Places "places" version 1,
+    15 Descriptors "descriptors" version 1,
+    9 Process "process" version 2,
+    10 Thread "thread" version 2,
+    11 X86Registers "x86_64 registers" version 2,
+    12 Aarch64Registers "aarch64 registers" version 2,
 }
 
 fields! {
@@ -72,7 +77,7 @@ fields! {
         pub boot_nanos_per_tick: u64,
     }
 
-    /// Pages that a program maps and that are not private to it.
+    /// Pages that programs map and that are not private to an address space.
     pub struct Object {
         pub number: u32,
         pub contents: Contents,
@@ -121,8 +126,10 @@ fields! {
         pub end: u64,
         pub protection: Protection,
         pub marks: Marks,
-        /// The object below the private pages, or 0 for zeroes.
+        /// The object below the private pages, or 0 for zeroes. With
+        /// `is_shared`, stores go to the object, which there is then.
         pub object: u32,
+        pub is_shared: bool,
         /// The page of the object at the start.
         pub first_page: u64,
         pub name: Name,
@@ -201,22 +208,64 @@ fields! {
         pub securebits: u32,
     }
 
+    /// What processes do about signals, which some share.
+    pub struct Handlers {
+        pub number: u32,
+        /// Those that a program changed, in the order of their signals.
+        pub handlers: Vec<Handler>,
+    }
+
+    /// What `CLONE_FS` has threads share.
+    pub struct Places {
+        pub number: u32,
+        pub umask: u32,
+    }
+
+    /// The table of descriptors that `CLONE_FILES` has threads share.
+    pub struct Descriptors {
+        pub number: u32,
+        pub descriptors: Vec<Descriptor>,
+    }
+
     pub struct Process {
         pub pid: i32,
         /// 0 without a parent.
         pub parent: i32,
+        /// Its place among the children of that, the oldest one first.
+        pub place: u32,
+        /// The thread of the parent that made it, or 0 if that ended or the
+        /// process has another parent since.
+        pub mother: i32,
+        /// What the parent hears when it ends, or 0.
+        pub exit_signal: u32,
+        /// [`Process::programs_run`] of the parent when that was chosen. If
+        /// it has run another since, it hears `SIGCHLD`.
+        pub parent_programs: u64,
+        /// `CLONE_AUTOREAP`.
+        pub leaves_no_zombie: bool,
         pub group: i32,
         pub session: i32,
+        pub life: Life,
+        /// What the parent has not asked for yet.
+        pub news: News,
+        /// How often signals stopped it, and which one did last.
+        pub stops: u64,
+        pub last_stop: u32,
+        /// Those of its first thread, or 0 once it has ended.
         pub space: u32,
+        /// Those of its first thread, also after the end of that.
+        pub credentials: u32,
+        pub handlers: u32,
         /// The `e_machine` of its program.
         pub machine: u16,
         pub started: u64,
         /// The terminal that controls it, or 0.
         pub terminal: u32,
+        /// For the leader of a session whose terminal hung up: the foreground
+        /// group and the session, which hear of its end.
+        pub hung_up: Option<[i32; 2]>,
         /// Soft and hard, by the numbers of `RLIMIT_*`.
         pub limits: [[u64; 2]; 16],
-        /// Those that a program changed, in the order of their signals.
-        pub handlers: Vec<Handler>,
         pub pending: Vec<Signal>,
         /// `SIGALRM`'s, and those that count the time of the process.
         pub timers: [Timer; 3],
@@ -236,7 +285,18 @@ fields! {
         pub children: Usage,
         /// The most bytes in memory: of itself, and of any of those children.
         pub most_resident: [u64; 2],
-        pub descriptors: Vec<Descriptor>,
+        /// The name and the login of its first thread, if that ended.
+        pub first: Option<First>,
+    }
+
+    /// What is left of a thread that gave its process the number.
+    pub struct First {
+        /// Up to 15 bytes, and zeroes.
+        pub name: [u8; 16],
+        /// The user and the session of the login.
+        pub login: [u32; 2],
+        /// Others of its user may not look into its memory.
+        pub is_guarded: bool,
     }
 
     /// `struct sigaction` as the kernel has it.
@@ -276,8 +336,12 @@ fields! {
     pub struct Thread {
         pub tid: i32,
         pub process: i32,
+        pub goes_on: GoesOn,
+        /// What `restart_syscall` goes on with.
+        pub resumes: Option<Resume>,
         pub credentials: u32,
-        pub umask: u32,
+        pub places: u32,
+        pub descriptors: u32,
         pub started: u64,
         /// Up to 15 bytes, and zeroes.
         pub name: [u8; 16],
@@ -287,6 +351,9 @@ fields! {
         /// The address, the length and the signature of `rseq`, or zeroes.
         pub rseq: [u64; 3],
         pub blocked: u64,
+        /// What it blocks again after a call that waits with other signals
+        /// blocked, such as `rt_sigsuspend`.
+        pub blocked_before: Option<u64>,
         /// The address, the flags and the size of `sigaltstack`.
         pub alternate_stack: [u64; 3],
         pub pending: Vec<Signal>,
@@ -302,8 +369,13 @@ fields! {
         pub memory_nodes: u64,
         /// The one that it has, and the one that it goes back to.
         pub timer_slack: [u64; 2],
-        /// As `ioprio_get` has it.
+        /// As `ioprio_get` has it, and a number that is the same for those that
+        /// `CLONE_IO` has share it, or 0.
         pub io_priority: u32,
+        pub io_context: u32,
+        /// A number that is the same for those that `CLONE_SYSVSEM` has take
+        /// back their semaphore operations together, or 0.
+        pub semaphores: u32,
         pub has_no_new_privs: bool,
         /// It took a user who has more processes than the limit, which its
         /// next `execve` answers for.
@@ -315,10 +387,54 @@ fields! {
         pub used: Usage,
     }
 
+    /// A call that was interrupted, or moved a part of what it was to move. The
+    /// registers have its arguments, and what it returns if it does not go on.
+    pub struct Call {
+        pub like: Like,
+        /// Something else than the change of kernels interrupted it as well,
+        /// so it goes on only if signals let it.
+        pub is_interrupted: bool,
+        /// When it gives up, if it would begin its timeout anew.
+        pub until: Option<u64>,
+        /// How much it has moved: bytes, or whatever else it counts.
+        pub done: u64,
+        /// Of a call that counts messages: how many bytes of the last of them
+        /// have moved, if that one goes on, or 0.
+        pub part: u32,
+        /// The room for a name and for control messages that a receive found
+        /// in a header that it wrote over.
+        pub room: Option<[u64; 2]>,
+        /// When it began, if it works out more than one time from that.
+        pub began: Option<u64>,
+    }
+
+    pub struct Polling {
+        /// The address of the `struct pollfd`s, and their number.
+        pub files: u64,
+        pub count: u64,
+        pub until: u64,
+    }
+
+    pub struct Sleeping {
+        pub until: u64,
+        /// The address that takes the time left if a signal ends the sleep, or
+        /// 0.
+        pub remaining: u64,
+    }
+
+    pub struct WordWait {
+        pub address: u64,
+        pub is_private: bool,
+        pub expected: u32,
+        pub until: u64,
+    }
+
     pub struct X86Registers {
         pub thread: i32,
         /// `struct user_regs_struct`.
         pub general: [u64; 27],
+        /// Why it last came to the kernel: the vector, and the error code.
+        pub fault: [u64; 2],
         /// What the CPU was told to save, `XCR0`, or 0 where it saves with
         /// `fxsave`.
         pub features: u64,
@@ -330,6 +446,11 @@ fields! {
         pub thread: i32,
         /// `struct user_pt_regs`: `x0` to `x30`, `sp`, `pc` and `pstate`.
         pub general: [u64; 34],
+        /// The number of the last system call, or all ones, and its first
+        /// argument, which `x0` loses to the result.
+        pub call: [u64; 2],
+        /// The syndrome of the last fault, and its address.
+        pub fault: [u64; 2],
         /// `TPIDR_EL0`.
         pub thread_pointer: u64,
         /// `v0` to `v31`, the lower half of each first.
@@ -375,6 +496,9 @@ choices! {
         /// The vDSO: the page with its data, whose layout has this version,
         /// and its code.
         2 => Vdso(u32),
+        /// Memory without a file. A page that is in none of the runs is
+        /// zeroes, and nobody may store to it if this says no.
+        3 => Memory(bool),
     }
 
     /// What `/proc/<pid>/maps` calls a mapping.
@@ -390,6 +514,51 @@ choices! {
     pub enum Owner {
         1 => Space(u32),
         2 => Object(u32),
+    }
+
+    pub enum Life {
+        1 => Runs,
+        /// By this signal.
+        2 => Stopped(u32),
+        /// With the status of `wait4`, for which its parent has not asked.
+        3 => Ended(u32),
+    }
+
+    pub enum News {
+        0 => Nothing,
+        /// By this signal.
+        1 => Stopped(u32),
+        2 => Continued,
+    }
+
+    /// What a thread does first.
+    pub enum GoesOn {
+        /// Its registers say all.
+        1 => InUserMode,
+        2 => InCall(Call),
+        /// It waits until this thread, which it made with `CLONE_VFORK`, runs
+        /// another program or ends.
+        3 => BehindChild(i32),
+    }
+
+    /// When a call that a signal interrupts is made again.
+    pub enum Like {
+        /// `ERESTARTSYS`: unless a handler without `SA_RESTART` runs.
+        1 => Restart,
+        /// `ERESTARTNOINTR`
+        2 => Always,
+        /// `ERESTARTNOHAND`: if no handler runs.
+        3 => NoHandler,
+        /// `ERESTART_RESTARTBLOCK`: if no handler runs, as `restart_syscall`.
+        4 => Resume(Resume),
+        /// `EINTR`
+        5 => Never,
+    }
+
+    pub enum Resume {
+        1 => Sleep(Sleeping),
+        2 => Poll(Polling),
+        3 => Futex(WordWait),
     }
 
     /// What a user typed and nobody read.
@@ -429,5 +598,8 @@ bits! {
     pub struct RunMarks: u32 {
         /// `MADV_GUARD_INSTALL`: there are no frames, and an access faults.
         GUARD = 1,
+        /// Other address spaces may have the frames as well, and whoever stores
+        /// to a page gets a copy. All that name such a frame say so.
+        COPIED = 1 << 1,
     }
 }

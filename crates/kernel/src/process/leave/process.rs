@@ -6,21 +6,26 @@ use core::sync::atomic::Ordering;
 use abi::{Errno, KernelSigaction, Rlimit, Signal};
 use handover::parts;
 
-use super::files::Descriptors;
+use super::{thread::used, Families, Numbers};
 use crate::{
     kexec::memory::list_of,
     mm::PAGE_SIZE,
     process::{
+        cred::Login,
         signal,
         trace::access::Exception,
         usage::{Events, Faults, Io, Usage},
-        Controls, Family, Group, Process, SignalHandlers, State, Thread, NSIG,
+        Controls, Family, Group, Life, Notice, Process, SignalHandlers, State, NSIG,
     },
-    sched::{Split, Switches, Task},
+    sched::{Split, Switches},
 };
 
-/// The process of `task`, which is `thread`. `has` are its descriptors.
-pub fn recorded(task: &Task, thread: &Thread, has: Descriptors) -> Result<parts::Process, Errno> {
+/// `process`, whose place among its relatives `families` has.
+pub fn recorded(
+    process: &Process,
+    numbers: &Numbers,
+    families: &Families,
+) -> Result<parts::Process, Errno> {
     // Without `..`, as whoever adds a field has to see to it here.
     let Process {
         pid,
@@ -37,9 +42,9 @@ pub fn recorded(task: &Task, thread: &Thread, has: Descriptors) -> Result<parts:
         // They have functions of their own.
         alarm: _,
         account: _,
-        // `Descriptors` has it.
-        controlling: _,
+        controlling,
         state,
+        autoreap,
         // The caller has them.
         threads: _,
         // The survey found none.
@@ -49,21 +54,22 @@ pub fn recorded(task: &Task, thread: &Thread, has: Descriptors) -> Result<parts:
         helpers: _,
         workers: _,
         pollers: _,
-        // Of the first process they are always the same.
-        autoreap: _,
+        // `Families` has looked.
+        mother: _,
+        // It is the first process that is.
         spared: _,
         own_ppid: _,
-        mother: _,
         // What follows from the rest, and from those of the thread.
         identity: _,
         holds_numbers: _,
         cred: _,
         counted: _,
         serial: _,
-        // For the time after the end, and for those that wait for something.
+        // `first_of` has these.
         last_comm: _,
         last_guard: _,
         last_login: _,
+        // For those that wait for something.
         continues: _,
         child_events: _,
         child_head: _,
@@ -73,8 +79,7 @@ pub fn recorded(task: &Task, thread: &Thread, has: Descriptors) -> Result<parts:
         tellers: _,
         reaped: _,
         ended: _,
-    } = &**thread.process();
-    let process = thread.process();
+    } = process;
     let Controls {
         death_signal,
         subreaper,
@@ -85,22 +90,52 @@ pub fn recorded(task: &Task, thread: &Thread, has: Descriptors) -> Result<parts:
     let Group { pgid, sid } = *group.lock();
     let [virtual_timer, prof_timer] = process.recorded_cpu_timers();
     let timers = [process.recorded_alarm(), virtual_timer, prof_timer];
-    let own = thread.usage(task);
     let usage = process.usage();
     let children = process.children_usage();
+    let ended = process.with_threads(|threads| {
+        let threads = threads.iter().filter_map(|task| Some((task, task.user()?)));
+        threads.fold(usage, |left, (task, thread)| {
+            without(&left, &used(task, thread))
+        })
+    });
+    let Born {
+        parent,
+        exit_signal,
+        parent_programs,
+    } = born(&family.lock());
+    let Now {
+        life,
+        news,
+        stops,
+        last_stop,
+        is_randomized,
+    } = now(&state.lock())?;
+    let (terminal, left) = controlling.lock().recorded();
+    let mm = process.memory();
     Ok(parts::Process {
         pid: *pid,
-        parent: parent_of(&family.lock()),
+        parent,
+        place: families.place_of(*pid),
+        mother: families.mother_of(process),
+        exit_signal,
+        parent_programs,
+        leaves_no_zombie: *autoreap,
         group: pgid,
         session: sid,
-        space: super::SPACE,
+        life,
+        news,
+        stops,
+        last_stop,
+        space: mm.map_or(Ok(0), |mm| numbers.spaces.number_of(&mm))?,
+        credentials: numbers.credentials.number_of(&process.cred())?,
+        handlers: numbers.handlers.number_of(&process.signal_handlers())?,
         machine: process.personality().elf_machine(),
         started: started.as_nanos(),
-        terminal: has.terminal,
+        terminal: terminal.map_or(Ok(0), |at| numbers.terminals.number_of(&at))?,
+        hung_up: left.map(|Group { pgid, sid }| [pgid, sid]),
         limits: rlimits
             .all()
             .map(|Rlimit { rlim_cur, rlim_max }| [rlim_cur, rlim_max]),
-        handlers: handlers(&process.signal_handlers())?,
         // After the timers.
         pending: signal::recorded(pending, |pending| pending)?,
         timers,
@@ -108,40 +143,73 @@ pub fn recorded(task: &Task, thread: &Thread, has: Descriptors) -> Result<parts:
         tracer: tracer(exception.lock().as_ref()),
         is_subreaper: subreaper.load(Ordering::Relaxed),
         oom_score_adj: oom.recorded(),
-        is_randomized: is_randomized(&state.lock()),
+        is_randomized,
         programs_run: process.execs(),
-        ended: recorded_usage(&ended(&usage, &own)),
+        ended: recorded_usage(&ended),
         children: recorded_usage(&children),
         most_resident: [usage, children].map(|usage| usage.most_resident * PAGE_SIZE as u64),
-        descriptors: has.all,
+        first: first_of(process),
     })
 }
 
-fn parent_of(family: &Family) -> i32 {
+/// Whom it is of.
+struct Born {
+    parent: i32,
+    exit_signal: u32,
+    parent_programs: u64,
+}
+
+fn born(family: &Family) -> Born {
     // Without `..`, as whoever adds a field has to see to it here.
     let Family {
         parent,
-        // What the parent hears. The first process has none.
-        exit_signal: _,
-        parent_execs: _,
-        // The survey found no other process.
+        exit_signal,
+        parent_execs,
+        // Each of them says so.
         children: _,
+        // The survey found none.
         tracees: _,
+        // It has ended.
         closed: _,
     } = family;
-    parent.upgrade().map_or(0, |parent| parent.pid())
+    Born {
+        parent: parent.upgrade().map_or(0, |parent| parent.pid()),
+        exit_signal: exit_signal.map_or(0, |signal| signal.0),
+        parent_programs: *parent_execs,
+    }
 }
 
-fn is_randomized(state: &State) -> bool {
+/// What is left of the first thread, once it has ended.
+fn first_of(process: &Process) -> Option<parts::First> {
+    process.thread(process.pid()).is_none().then(|| {
+        let Login { uid, session } = *process.last_login.lock();
+        parts::First {
+            name: *process.last_comm.lock(),
+            login: [uid, session],
+            is_guarded: process.last_guard.lock().is_some(),
+        }
+    })
+}
+
+struct Now {
+    life: parts::Life,
+    news: parts::News,
+    stops: u64,
+    last_stop: u32,
+    is_randomized: bool,
+}
+
+fn now(state: &State) -> Result<Now, Errno> {
     // Without `..`, as whoever adds a field has to see to it here.
     let State {
+        life,
+        notice,
+        stops,
+        last_stop,
         randomized,
-        // It runs, says the survey, and nobody has to hear of the time before.
-        life: _,
-        notice: _,
+        // Whoever ends like that is gone, and the freeze waited for it.
         alone: _,
-        stops: _,
-        last_stop: _,
+        // The survey found none.
         tracer: _,
         lingering: _,
         over: _,
@@ -149,7 +217,23 @@ fn is_randomized(state: &State) -> bool {
         dump_writer: _,
         dump: _,
     } = state;
-    *randomized
+    Ok(Now {
+        life: match life {
+            Life::Running => parts::Life::Runs,
+            // Somebody killed it since it came to rest.
+            Life::Exiting(_) => return Err(Errno::EBUSY),
+            Life::Stopped(signal) => parts::Life::Stopped(signal.0),
+            Life::Zombie(status) => parts::Life::Ended(status.wait_status()),
+        },
+        news: match notice {
+            None => parts::News::Nothing,
+            Some(Notice::Stopped(signal)) => parts::News::Stopped(signal.0),
+            Some(Notice::Continued) => parts::News::Continued,
+        },
+        stops: *stops,
+        last_stop: last_stop.0,
+        is_randomized: *randomized,
+    })
 }
 
 fn tracer(exception: Option<&Exception>) -> i32 {
@@ -161,7 +245,7 @@ fn tracer(exception: Option<&Exception>) -> i32 {
 }
 
 /// Those that are not as a program finds them that changed none.
-fn handlers(actions: &SignalHandlers) -> Result<Vec<parts::Handler>, Errno> {
+pub fn handlers(actions: &SignalHandlers) -> Result<Vec<parts::Handler>, Errno> {
     let mut handlers = list_of(NSIG)?;
     handlers.extend((1..=NSIG as u32).filter_map(|signal| {
         let KernelSigaction {
@@ -182,10 +266,9 @@ fn handlers(actions: &SignalHandlers) -> Result<Vec<parts::Handler>, Errno> {
     Ok(handlers)
 }
 
-/// What the threads that ended used: what the whole process did, without
-/// that of the `own` one, the last there is. The two add up to what the
-/// process was shown.
-fn ended(all: &Usage, own: &Usage) -> Usage {
+/// What is left of `all` without what one thread used, its `own`. That of all
+/// of them and of those that ended add up to what the process was shown.
+fn without(all: &Usage, own: &Usage) -> Usage {
     let mut ended = *all;
     let less = |all: &mut u64, own: u64| *all = all.saturating_sub(own);
     less(&mut ended.time.user, own.time.user);

@@ -419,6 +419,20 @@ pub enum ExitStatus {
 }
 
 impl ExitStatus {
+    /// The opposite of [`ExitStatus::wait_status`]. `None` for a word that is
+    /// no end.
+    fn arrived(status: u32) -> Option<ExitStatus> {
+        let signal = Signal(status & 0x7f);
+        let ended = match signal.0 {
+            0 => ExitStatus::Exited((status >> 8) as u8),
+            _ => ExitStatus::Killed {
+                signal,
+                core: status & 0x80 != 0,
+            },
+        };
+        (ended.wait_status() == status && signal.0 <= NSIG as u32).then_some(ended)
+    }
+
     /// The status word of `wait4`.
     pub fn wait_status(self) -> u32 {
         match self {
@@ -762,7 +776,7 @@ impl Process {
     }
 
     /// Enters the process in the table that finds it by its pid.
-    fn publish(self: &Arc<Self>) {
+    pub(crate) fn publish(self: &Arc<Self>) {
         PROCESSES.lock().insert(self);
     }
 
@@ -1944,6 +1958,11 @@ impl Thread {
 
     pub fn live_fs(&self) -> Option<Arc<FsContext>> {
         self.resources.peek().fs.clone()
+    }
+
+    /// What it takes back when it ends, if there may be some.
+    fn live_undo(&self) -> Option<Arc<Undo>> {
+        self.resources.peek().undo.clone()
     }
 
     pub fn live_namespaces(&self) -> Option<Arc<Namespaces>> {

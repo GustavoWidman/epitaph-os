@@ -3,15 +3,18 @@
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::{array, sync::atomic::Ordering, time::Duration};
 
-use abi::{KernelSigaction, OpenFlags, Signal, AT_FDCWD};
+use abi::{Errno, KernelSigaction, OpenFlags, Signal, AT_FDCWD};
 use epitaph_boot::elf::Machine;
 use handover::{
-    parts::{Descriptor, File, Handler, Timer, Usage},
+    parts::{
+        self, Call, Descriptor, Descriptors, File, First, Handler, Handlers, Life, Like, News,
+        Places, Sleeping, Timer, Usage,
+    },
     Bytes, Record,
 };
 use vfs::{Dev, FdTable};
 
-use super::{leaves_alone, page, Program};
+use super::{leaves_alone, page, pages_in, Program};
 use crate::{
     arch::{CurrentArch, Debug, Registers, TrapFrame, User, UserFrame},
     kexec::{
@@ -26,9 +29,12 @@ use crate::{
         alarm::Setting,
         arrive::{self, Arrived},
         cputime::CpuTimer,
-        leave, pid,
+        leave::{self, Everybody, Leaving},
+        pid,
+        rest::GoesOn,
         signal::{self, SI_QUEUE},
     },
+    sched::{self, Task},
     terminal::console,
     test::{
         check,
@@ -97,7 +103,9 @@ fn change(lone: &Lone) -> TestResult {
 fn first(program: &Program, files: FdTable) -> Result<Lone, &'static str> {
     let number = pid::claim(1).map_err(|_| "there is a first process")?;
     let mm = Some(program.mm.clone());
-    Lone::with(number, &program.vfs, mm, files, || {})
+    let lone = Lone::with(number, &program.vfs, mm, files, || {})?;
+    lone.process.begin_with(&lone.task);
+    Ok(lone)
 }
 
 fn registers() -> Registers {
@@ -107,27 +115,37 @@ fn registers() -> Registers {
     }
 }
 
+/// The record of `lone`, which goes on at [`ENTRY`].
+fn left(lone: &Lone, names: &UtsNs) -> Result<Holding, Errno> {
+    let goes_on = GoesOn::ToUser(None);
+    let thread = Leaving::with(lone.task.clone(), goes_on, registers());
+    let all = Everybody {
+        processes: vec![lone.process.clone()],
+        threads: vec![thread],
+    };
+    leave::programs(all, names)
+}
+
 /// The timer has run out and the signal is not sent yet, or it is: the record
 /// has one of both.
 pub fn an_alarm_that_runs_out_stays() -> TestResult {
     let program = Program::new()?;
     let lone = first(&program, FdTable::new(0))?;
-    let registers = registers();
     let handlers = lone.process.signal_handlers();
     handlers.set_action(Signal::SIGALRM, HANDLER);
     lone.process.set_alarm(Setting {
         value: WAIT,
         interval: Duration::ZERO,
     });
-    let left = || {
-        let holding = leave::programs(&lone.task, &registers, &UtsNs::initial());
+    let look = || {
+        let holding = left(&lone, &UtsNs::initial());
         let holding = holding.map_err(|_| "the process cannot be kept")?;
         let process = &holding.record().processes[0];
         Ok::<_, &str>((process.timers[0].next != 0, process.pending.len()))
     };
     let mut between = Err("the alarm is not set");
-    lone.process.run_out_now(|| between = left());
-    let after = left();
+    lone.process.run_out_now(|| between = look());
+    let after = look();
     lone.end();
     check(between? == (true, 0), "an alarm got lost on its way")?;
     check(after? == (false, 1), "an alarm did not become a signal")
@@ -136,10 +154,9 @@ pub fn an_alarm_that_runs_out_stays() -> TestResult {
 pub fn has_all_of_a_process() -> TestResult {
     let program = Program::new()?;
     let lone = first(&program, files(&program)?)?;
-    let registers = registers();
     let before = time::now().as_nanos();
     let result = change(&lone).and_then(|()| {
-        let holding = || leave::programs(&lone.task, &registers, &UtsNs::initial());
+        let holding = || left(&lone, &UtsNs::initial());
         let first = holding().map_err(|_| "the process cannot be kept")?;
         has_what_changed(first.record(), before)?;
         // That checks whether the parts of the record fit together, too.
@@ -158,7 +175,7 @@ pub fn has_all_of_a_process() -> TestResult {
 fn left_by_one(program: &Program) -> Result<Holding, &'static str> {
     let lone = first(program, files(program)?)?;
     let holding = change(&lone).and_then(|()| {
-        let holding = leave::programs(&lone.task, &registers(), &UtsNs::initial());
+        let holding = left(&lone, &UtsNs::initial());
         holding.map_err(|_| "the process cannot be kept")
     });
     let _ = lone.process.set_alarm(Setting::default());
@@ -204,7 +221,7 @@ fn add_history(record: &mut Record) {
     thread.alternate_stack = [0x10_0000, 0, 0x4000];
     (thread.clear_child_tid, thread.robust_list) = (0x1000, 0x2000);
     thread.rseq = [0x3000, 32, 0x5305_3053];
-    thread.io_priority = 2 << 13 | 4;
+    (thread.io_priority, thread.io_context) = (2 << 13 | 4, 1);
     thread.login = [1, 2];
     let credentials = &mut record.credentials[0];
     credentials.users = [1, 2, 3, 4];
@@ -221,7 +238,7 @@ fn add_history(record: &mut Record) {
 fn arrive_in(program: &Program, record: &Record) -> Result<Arrived, handover::Error> {
     // Its pages have other owners here.
     let mut own = |frame: PhysAddr, _| frame::page_info(frame).get();
-    arrive::first(record, &program.vfs, &mut own)
+    arrive::all(record, &program.vfs, &mut own)
 }
 
 /// A process made from a record leaves the same record.
@@ -237,7 +254,8 @@ pub fn a_process_comes_back() -> TestResult {
         "it cannot be made"
     });
     let result = arrived.and_then(|arrived| {
-        let lone = Lone::of(arrived.enter());
+        let task = arrived.enter(&record).pop().ok_or("no thread")?;
+        let lone = Lone::of(task);
         let result = leaves(&lone, &record);
         lone.process.set_alarm(Setting::default());
         lone.end();
@@ -263,25 +281,298 @@ fn owners(record: &Record) -> Vec<u32> {
         .collect()
 }
 
-/// `record` with its files in the order of their first descriptors. A record
-/// has them by their addresses, which another process has in another order.
+/// `record` with what processes and threads name in the order in which they
+/// name it first. A record has it by its addresses, which other processes have
+/// in another order.
 fn in_order(record: &Record) -> Record {
+    /// The new number of each old one.
+    #[derive(Default)]
+    struct Order(Vec<u32>);
+
+    impl Order {
+        fn put(&mut self, number: &mut u32) {
+            if *number != 0 {
+                let place = self.0.iter().position(|old| old == number);
+                let place = place.unwrap_or_else(|| {
+                    self.0.push(*number);
+                    self.0.len() - 1
+                });
+                *number = place as u32 + 1;
+            }
+        }
+    }
+
     let mut record = record.clone();
-    let mut order: Vec<u32> = Vec::new();
-    for descriptor in &mut record.processes[0].descriptors {
-        let place = order.iter().position(|file| *file == descriptor.file);
-        let place = place.unwrap_or_else(|| {
-            order.push(descriptor.file);
-            order.len() - 1
-        });
-        descriptor.file = place as u32 + 1;
+    let (mut credentials, mut handlers) = <(Order, Order)>::default();
+    let (mut places, mut tables, mut files) = <(Order, Order, Order)>::default();
+    let (mut priorities, mut undos) = <(Order, Order)>::default();
+    for process in &mut record.processes {
+        credentials.put(&mut process.credentials);
+        handlers.put(&mut process.handlers);
     }
-    for file in &mut record.files {
-        let place = order.iter().position(|number| *number == file.number);
-        file.number = place.expect("a file without a descriptor") as u32 + 1;
+    for thread in &mut record.threads {
+        credentials.put(&mut thread.credentials);
+        places.put(&mut thread.places);
+        tables.put(&mut thread.descriptors);
+        priorities.put(&mut thread.io_context);
+        undos.put(&mut thread.semaphores);
     }
-    record.files.sort_unstable_by_key(|file| file.number);
+    let of_all = |order: &mut Order, number: &mut u32| order.put(number);
+    let own = record.credentials.iter_mut().map(|one| &mut one.number);
+    own.for_each(|number| of_all(&mut credentials, number));
+    record.credentials.sort_unstable_by_key(|one| one.number);
+    let own = record.handlers.iter_mut().map(|one| &mut one.number);
+    own.for_each(|number| of_all(&mut handlers, number));
+    record.handlers.sort_unstable_by_key(|one| one.number);
+    let own = record.places.iter_mut().map(|one| &mut one.number);
+    own.for_each(|number| of_all(&mut places, number));
+    record.places.sort_unstable_by_key(|one| one.number);
+    let own = record.descriptors.iter_mut().map(|one| &mut one.number);
+    own.for_each(|number| of_all(&mut tables, number));
+    record.descriptors.sort_unstable_by_key(|one| one.number);
+    let named = record
+        .descriptors
+        .iter_mut()
+        .flat_map(|one| &mut one.descriptors);
+    named.for_each(|one| files.put(&mut one.file));
+    let own = record.files.iter_mut().map(|one| &mut one.number);
+    own.for_each(|number| of_all(&mut files, number));
+    record.files.sort_unstable_by_key(|one| one.number);
     record
+}
+
+/// Whether `holding` has what `record` has.
+fn is_same(holding: &Holding, record: &Record) -> TestResult {
+    let (again, record) = (&in_order(holding.record()), &in_order(record));
+    let host_name = &again.machine.host_name;
+    let same = [
+        (again.processes == record.processes, "another process"),
+        (again.threads == record.threads, "another thread"),
+        (again.credentials == record.credentials, "other credentials"),
+        (again.handlers == record.handlers, "other handlers"),
+        (again.places == record.places, "other places"),
+        (again.descriptors == record.descriptors, "other descriptors"),
+        (again.files == record.files, "other files"),
+        (again.terminals == record.terminals, "another terminal"),
+        (again.spaces == record.spaces, "another address space"),
+        (again.objects == record.objects, "other objects"),
+        (pages_in(again) == pages_in(record), "other pages"),
+        (*host_name == record.machine.host_name, "another name"),
+        (
+            again.x86_registers == record.x86_registers
+                && again.aarch64_registers == record.aarch64_registers,
+            "other registers",
+        ),
+    ];
+    for (one, wanted) in again.processes.iter().zip(&record.processes) {
+        if one != wanted {
+            log!(Error, "ktest: {one:?} and not {wanted:?}");
+        }
+    }
+    for (one, wanted) in again.threads.iter().zip(&record.threads) {
+        if one != wanted {
+            log!(Error, "ktest: {one:?} and not {wanted:?}");
+        }
+    }
+    same.into_iter()
+        .try_for_each(|(is_so, why)| check(is_so, why))
+}
+
+/// The first process and what may be in a family: 20001 runs with a second
+/// thread, 20003, and the first process waits for it in `vfork`; 20005 is
+/// stopped, and a child of 20001 that has ended is 20004.
+const FAMILY: [i32; 4] = [1, 20001, 20004, 20005];
+
+/// Makes the family of the one process in `record`.
+fn add_family(record: &mut Record) -> TestResult {
+    let ([process], [thread]) = (&record.processes[..], &record.threads[..]) else {
+        return Err("not one process with one thread");
+    };
+    let (process, thread) = (process.clone(), thread.clone());
+    let [first, child, ended, stopped] = FAMILY;
+    let relative = |pid, parent, place, life| parts::Process {
+        pid,
+        parent,
+        place,
+        life,
+        mother: parent,
+        exit_signal: 17,
+        parent_programs: process.programs_run,
+        timers: Default::default(),
+        tracer: 0,
+        ..process.clone()
+    };
+    record.processes = vec![
+        process.clone(),
+        parts::Process {
+            leaves_no_zombie: true,
+            ..relative(child, first, 1, Life::Runs)
+        },
+        parts::Process {
+            space: 0,
+            exit_signal: 10,
+            first: Some(First {
+                name: *b"gone\0\0\0\0\0\0\0\0\0\0\0\0",
+                login: [1000, 3],
+                is_guarded: true,
+            }),
+            ..relative(ended, child, 0, Life::Ended(0x8b))
+        },
+        parts::Process {
+            handlers: 2,
+            news: News::Stopped(19),
+            stops: 3,
+            last_stop: 19,
+            tracer: child,
+            ..relative(stopped, first, 0, Life::Stopped(19))
+        },
+    ];
+    record.handlers.push(Handlers {
+        number: 2,
+        handlers: Vec::new(),
+    });
+    let again = record.descriptors[0].clone();
+    record.descriptors.push(Descriptors { number: 2, ..again });
+    record.places.push(Places {
+        number: 2,
+        umask: 0o77,
+    });
+    let other = |tid, process, goes_on| parts::Thread {
+        tid,
+        process,
+        goes_on,
+        pending: Vec::new(),
+        ..thread.clone()
+    };
+    let sleeping = Sleeping {
+        until: 1 << 60,
+        remaining: 1 << 12,
+    };
+    let call = Call {
+        like: Like::Resume(parts::Resume::Sleep(sleeping.clone())),
+        is_interrupted: false,
+        until: Some(1 << 61),
+        done: 77,
+        part: 7,
+        room: Some([16, 64]),
+        began: Some(1 << 59),
+    };
+    record.threads = vec![
+        other(first, first, parts::GoesOn::BehindChild(child)),
+        parts::Thread {
+            io_context: 2,
+            semaphores: 1,
+            ..other(child, child, parts::GoesOn::InUserMode)
+        },
+        parts::Thread {
+            started: thread.started + 1,
+            io_context: 2,
+            semaphores: 1,
+            blocked_before: Some(1 << 13),
+            ..other(20003, child, parts::GoesOn::InCall(call))
+        },
+        parts::Thread {
+            places: 2,
+            descriptors: 2,
+            resumes: Some(parts::Resume::Sleep(sleeping)),
+            ..other(stopped, stopped, parts::GoesOn::InUserMode)
+        },
+    ];
+    (record.x86_registers, record.aarch64_registers) = Default::default();
+    for thread in &record.threads.clone() {
+        let mut own = registers();
+        if let parts::GoesOn::BehindChild(child) = thread.goes_on {
+            own.frame.set_return(child as u64);
+        }
+        let added = CurrentArch::record(&own, thread.tid, record);
+        added.map_err(|_| "no memory for registers")?;
+    }
+    Ok(())
+}
+
+/// Processes made from a record leave the same record: parents and children in
+/// their order, one that ended, one that is stopped, one in `vfork`, and
+/// threads with what they share.
+pub fn a_family_comes_back() -> TestResult {
+    let program = Program::new()?;
+    let holding = left_by_one(&program)?;
+    let mut record = holding.record().clone();
+    let before = owners(&record);
+    let terminal = record.terminals[0].clone();
+    add_history(&mut record);
+    add_family(&mut record)?;
+    let arrived = arrive_in(&program, &record).map_err(|error| {
+        log!(Error, "ktest: {error}");
+        "it cannot be made"
+    });
+    let result = arrived.and_then(|arrived| {
+        let tasks = arrived.enter(&record);
+        let found = FAMILY.iter().map(|pid| process::find(*pid));
+        let found: Option<Vec<_>> = found.collect();
+        let result = match &found {
+            Some(processes) => leaves_family(&tasks, processes, &record),
+            None => Err("nobody finds one of them"),
+        };
+        end_all(tasks, found.unwrap_or_default());
+        result
+    });
+    let line = console::line(Dev::decode(terminal.device)).ok_or("no console")?;
+    line.go_on_as(&terminal)?;
+    result?;
+    let after = owners(&record);
+    drop(holding);
+    check(after == before, "a page has another count of owners")
+}
+
+fn leaves_family(
+    tasks: &[Arc<Task>],
+    processes: &[Arc<process::Process>],
+    record: &Record,
+) -> TestResult {
+    let thread = |task: &Arc<Task>| {
+        task.user()
+            .map(|thread| (thread.tid(), thread.take_restart()))
+    };
+    let threads = tasks.iter().map(|task| {
+        let (tid, restart) = thread(task).ok_or("no user task")?;
+        let left = record.threads.iter().find(|left| left.tid == tid);
+        let mut own = registers();
+        let goes_on = match left.ok_or("a thread that nobody left")?.goes_on {
+            parts::GoesOn::BehindChild(child) => {
+                own.frame.set_return(child as u64);
+                GoesOn::WithChild(child)
+            }
+            _ => GoesOn::ToUser(restart),
+        };
+        Ok::<_, &str>(Leaving::with(task.clone(), goes_on, own))
+    });
+    let all = Everybody {
+        processes: processes.to_vec(),
+        threads: threads.collect::<Result<_, _>>()?,
+    };
+    let names = tasks[0].user().ok_or("no user task")?.namespaces();
+    let again = leave::programs(all, &names.uts).map_err(|_| "they cannot be kept again")?;
+    is_same(&again, record)?;
+    // That checks whether the parts of the record fit together, too.
+    let programs = Programs::leave(again, &mut page()?, u64::MAX);
+    programs.map(drop).map_err(|_| "leaving them failed")
+}
+
+/// Has threads that never ran end, and then their processes.
+fn end_all(tasks: Vec<Arc<Task>>, processes: Vec<Arc<process::Process>>) {
+    for process in &processes {
+        process.set_alarm(Setting::default());
+    }
+    for task in tasks {
+        let thread = task.user().expect("a user task");
+        thread.process().remove_thread(&task, thread, false);
+        while Arc::strong_count(&task) > 1 {
+            sched::yield_now();
+        }
+    }
+    for process in processes.iter().rev() {
+        process::release(process);
+    }
 }
 
 fn leaves(lone: &Lone, record: &Record) -> TestResult {
@@ -291,46 +582,9 @@ fn leaves(lone: &Lone, record: &Record) -> TestResult {
     let found = process::find(1).ok_or("nobody finds it")?;
     check(Arc::ptr_eq(&found, &lone.process), "another first process")?;
     drop(found);
-    let registers = CurrentArch::recorded(record, 1)?;
     let names = lone.thread().namespaces().uts.clone();
-    let holding = leave::programs(&lone.task, &registers, &names);
-    let holding = holding.map_err(|_| "it cannot be kept again")?;
-    let (again, record) = (&in_order(holding.record()), &in_order(record));
-    let host_name = &again.machine.host_name;
-    let same = [
-        (again.processes == record.processes, "another process"),
-        (again.threads == record.threads, "another thread"),
-        (again.credentials == record.credentials, "other credentials"),
-        (again.files == record.files, "other files"),
-        (again.terminals == record.terminals, "another terminal"),
-        (again.spaces == record.spaces, "another address space"),
-        (again.objects == record.objects, "other objects"),
-        (again.runs == record.runs, "other pages"),
-        (*host_name == record.machine.host_name, "another name"),
-        (
-            again.x86_registers == record.x86_registers
-                && again.aarch64_registers == record.aarch64_registers,
-            "other registers",
-        ),
-    ];
-    if !same[0].0 {
-        log!(
-            Error,
-            "ktest: {:?} and not {:?}",
-            again.processes,
-            record.processes
-        );
-    }
-    if !same[1].0 {
-        log!(
-            Error,
-            "ktest: {:?} and not {:?}",
-            again.threads,
-            record.threads
-        );
-    }
-    same.into_iter()
-        .try_for_each(|(is_so, why)| check(is_so, why))
+    let holding = left(lone, &names);
+    is_same(&holding.map_err(|_| "it cannot be kept again")?, record)
 }
 
 /// What is wrong with a record, and how it gets there.
@@ -338,15 +592,19 @@ type Damage = (&'static str, fn(&mut Record));
 
 /// Each of these is refused, and nothing of it stays.
 pub fn takes_no_process_that_it_cannot_run() -> TestResult {
-    let wrong: [Damage; 10] = [
-        ("a second process", |record| {
-            let again = record.processes[0].clone();
-            record.processes.push(again);
+    let wrong: [Damage; 12] = [
+        ("a thread of a process that ended", |record| {
+            record.processes[0].life = Life::Ended(0)
+        }),
+        ("an end by no signal", |record| {
+            record.processes[0].life = Life::Ended(0x7e)
         }),
         ("another architecture", |record| {
             record.processes[0].machine ^= 1
         }),
-        ("a parent", |record| record.processes[0].parent = 1),
+        ("a parent that is not there", |record| {
+            record.processes[0].parent = 7
+        }),
         ("a signal 0", |record| {
             record.processes[0].pending[0].info = [0; 128]
         }),
@@ -358,6 +616,9 @@ pub fn takes_no_process_that_it_cannot_run() -> TestResult {
         }),
         ("securebits", |record| {
             record.credentials[0].securebits = 1 << 31
+        }),
+        ("a priority that no context has", |record| {
+            (record.threads[0].io_priority, record.threads[0].io_context) = (4, 0)
         }),
         ("a policy", |record| record.threads[0].policy = 77),
         ("a priority", |record| record.threads[0].priority = 1),
@@ -395,7 +656,7 @@ fn has_what_changed(record: &Record, before: u64) -> TestResult {
         restorer: HANDLER.sa_restorer,
         mask: HANDLER.sa_mask,
     };
-    check(process.handlers == [handler], "other handlers")?;
+    check(record.handlers[0].handlers == [handler], "other handlers")?;
     let value = |info: &[u8; 128]| info[24];
     let values = process.pending.iter().map(|signal| value(&signal.info));
     check(values.eq([7, 8]), "other signals wait")?;
@@ -405,11 +666,12 @@ fn has_what_changed(record: &Record, before: u64) -> TestResult {
     let is_due = (before + wait..time::now().as_nanos() + wait).contains(&alarm.next);
     check(is_due && alarm.interval == interval, "another alarm")?;
     check(virtual_timer == Timer::default(), "a timer nobody set")?;
-    let prof = Timer {
-        next: wait,
-        interval,
-    };
-    check(prof_timer == prof, "another timer on the CPU time")?;
+    // The time that the process used before counts, which is not much.
+    let is_set = (wait..wait + Duration::from_secs(1).as_nanos() as u64).contains(&prof_timer.next);
+    check(
+        is_set && prof_timer.interval == interval,
+        "another timer on the CPU time",
+    )?;
 
     check(process.oom_score_adj == [-5, -5], "another oom_score_adj")?;
     check(process.death_signal == 15, "another signal at death")?;
@@ -423,13 +685,13 @@ fn has_what_changed(record: &Record, before: u64) -> TestResult {
         (thread.memory_policy, thread.memory_nodes) == (2, 1),
         "another memory policy",
     )?;
-    check(thread.umask == 0o022, "another umask")?;
+    check(record.places[0].umask == 0o022, "another umask")?;
     has_files(record)?;
     has_registers(record)
 }
 
 fn has_files(record: &Record) -> TestResult {
-    let has = &record.processes[0].descriptors;
+    let has = &record.descriptors[0].descriptors;
     let [first, second, third] = &has[..] else {
         return Err("not three descriptors");
     };

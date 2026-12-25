@@ -345,24 +345,53 @@ pub fn clone(frame: &mut TrapFrame, mut args: CloneArgs) -> Result<Pid, Errno> {
     if let Some(event) = event {
         trace::event(frame, event, told());
     }
-    if let Some(vfork) = vfork {
-        // Signals wait until the child lets go of the address space; only
-        // the end of the process or of this thread stops the wait.
-        let ends = || matches!(parent.life(), Life::Exiting(_)) || signal::is_to_end(thread);
-        let over = || vfork.is_done() || ends();
-        thread.while_resting(|| loop {
-            let changed = || (over() || rest::is_due(thread)).then_some(());
-            vfork.finished.wait_until(changed);
-            if over() {
-                break;
-            }
-            rest::stand(thread, GoesOn::WithChild(tid));
-        });
-        if vfork.is_done() {
+    if let Some(runs) = vfork {
+        let behind = Behind { child: tid, runs };
+        if behind.is_let_go() {
             trace::event(frame, TraceEvent::PTRACE_EVENT_VFORK_DONE, told());
         }
     }
     Ok(identity.shown(parent.pid_ns()))
+}
+
+/// What a thread waits for that made another one with `CLONE_VFORK`.
+pub(super) struct Behind {
+    pub child: Pid,
+    /// It runs another program, or has ended.
+    pub runs: Arc<Completion>,
+}
+
+impl Behind {
+    /// Waits, and reports whether the child let the caller go. Signals wait
+    /// until then; only the end of the process or of this thread stops the
+    /// wait.
+    fn is_let_go(&self) -> bool {
+        let Self { child, runs } = self;
+        let current = current();
+        let (thread, process) = (current.thread(), current.process());
+        let ends = || matches!(process.life(), Life::Exiting(_)) || signal::is_to_end(thread);
+        let over = || runs.is_done() || ends();
+        thread.while_resting(|| loop {
+            let changed = || (over() || rest::is_due(thread)).then_some(());
+            runs.finished.wait_until(changed);
+            if over() {
+                break;
+            }
+            rest::stand(thread, GoesOn::WithChild(*child));
+        });
+        runs.is_done()
+    }
+
+    /// Goes on with the wait that began under the last kernel.
+    pub fn wait(self) {
+        if self.is_let_go() {
+            // SAFETY: the frame is in the stack of the task itself, which has
+            // not been to user mode.
+            let frame = unsafe { &mut *sched::current().trap_frame() };
+            let told = self.child as u64;
+            trace::event(frame, TraceEvent::PTRACE_EVENT_VFORK_DONE, told);
+        }
+    }
 }
 
 /// What `clone` got together for a new thread.
@@ -559,6 +588,18 @@ pub(super) fn enter_user() -> ! {
     // filled it in is done.
     let frame = unsafe { &mut *sched::current().trap_frame() };
     crate::trap::return_to_user(frame);
+    // SAFETY: the frame is the task's own, and complete.
+    unsafe { CurrentArch::enter_user(frame) }
+}
+
+/// Has the calling thread, which another kernel left, go on in user mode with
+/// the registers in its trap frame, or in the call that they have.
+pub(super) fn go_on() -> ! {
+    // SAFETY: the frame is in the stack of the task itself, and whoever
+    // filled it in is done.
+    let frame = unsafe { &mut *sched::current().trap_frame() };
+    let restart = current().thread().take_restart();
+    crate::trap::go_on(frame, restart);
     // SAFETY: the frame is the task's own, and complete.
     unsafe { CurrentArch::enter_user(frame) }
 }

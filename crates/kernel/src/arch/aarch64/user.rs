@@ -215,6 +215,7 @@ impl user::TrapFrame for TrapFrame {
 /// The FP/SIMD registers and `TPIDR_EL0`. The layout is the one
 /// `aarch64_fpsimd_save` writes.
 #[repr(C, align(16))]
+#[derive(Clone)]
 pub struct UserContext {
     pub(super) v: [u128; 32],
     pub(super) fpsr: u64,

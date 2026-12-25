@@ -1,110 +1,84 @@
-//! The descriptors of a process, the files behind them, and the terminals
-//! behind those.
+//! The tables of descriptors, the files behind them, and the terminals behind
+//! those.
 
 use alloc::{sync::Arc, vec::Vec};
 
 use abi::Errno;
 use handover::{
-    parts::{Descriptor, File},
+    parts::{self, Descriptor},
     Bytes, Record,
 };
-use vfs::{OpenFile, Path};
+use vfs::{FdTable, OpenFile, Path};
 
+use super::shared::Shared;
 use crate::{
-    kexec::{
-        memory::{list_of, push},
-        programs::refused,
-    },
-    process::{survey, Thread},
+    exec::HOST_PERSONALITY,
+    kexec::{memory::push, programs::refused},
+    process::{survey, Process},
     terminal::{job, Terminal, TerminalFile},
 };
 
-/// The terminals in `record`. The number of each is its place, from 1.
-struct Terminals<'a> {
-    found: Vec<Arc<Terminal>>,
-    record: &'a mut Record,
-}
-
-impl Terminals<'_> {
-    fn number_of(&mut self, terminal: &Arc<Terminal>) -> Result<u32, Errno> {
-        let is_it = |found: &Arc<Terminal>| Arc::ptr_eq(found, terminal);
-        if let Some(place) = self.found.iter().position(is_it) {
-            return Ok(place as u32 + 1);
-        }
-        let number = self.found.len() as u32 + 1;
+/// Adds all `tables` to `record`, with the files in them and the terminals of
+/// those and of the `processes`, which it returns. The names of files are as
+/// seen from `top`.
+pub fn add(
+    tables: &Shared<FdTable>,
+    processes: &[Arc<Process>],
+    top: &Path,
+    record: &mut Record,
+) -> Result<Shared<Terminal>, Errno> {
+    let all = tables.all();
+    let files = all.flat_map(|(_, table)| survey::open_files(table));
+    let files = Shared::of(files.map(|(_, file)| file))?;
+    let terminals = {
+        let of_files = files.all().filter_map(|(_, file)| {
+            let on_terminal = file.ops_as::<TerminalFile>()?;
+            Some(on_terminal.terminal().clone())
+        });
+        let of_processes = processes.iter().filter_map(|process| job::of(process));
+        Shared::of(of_files.chain(of_processes))?
+    };
+    for (number, terminal) in terminals.all() {
         let recorded = terminal.recorded(number);
         let recorded = recorded.ok_or_else(|| refused(&"a terminal that is no serial line"))??;
-        push(&mut self.record.terminals, recorded)?;
-        push(&mut self.found, terminal.clone())?;
-        Ok(number)
+        push(&mut record.terminals, recorded)?;
     }
-}
-
-/// The number that the terminal which controls `thread`'s process has in the
-/// record, or 0, and the descriptors.
-pub struct Descriptors {
-    pub terminal: u32,
-    pub all: Vec<Descriptor>,
-}
-
-/// Adds the terminals and files of `thread` to `record`. The names of files
-/// are as seen from `top`.
-pub fn add(thread: &Thread, top: &Path, record: &mut Record) -> Result<Descriptors, Errno> {
-    let mut terminals = Terminals {
-        found: Vec::new(),
-        record,
-    };
-    let terminal = match job::of(thread.process()) {
-        Some(terminal) => terminals.number_of(&terminal)?,
-        None => 0,
-    };
-    let table = thread.live_files().ok_or(Errno::ESRCH)?;
-    let mut open = Vec::new();
-    for one in survey::open_files(&table) {
-        push(&mut open, one)?;
+    for (number, file) in files.all() {
+        push(&mut record.files, recorded(file, number, top, &terminals)?)?;
     }
-    let mut all = list_of(open.len())?;
-    for (number, _) in &open {
-        all.push(Descriptor {
-            number: *number as u32,
-            is_closed_by_exec: table.cloexec(*number)?,
-            file: 0,
-        });
-    }
-    // Several descriptors may name one file, which has one number.
-    let address = |place: usize| Arc::as_ptr(&open[place].1).addr();
-    let mut places = list_of(open.len())?;
-    places.extend(0..open.len());
-    places.sort_unstable_by_key(|&place| address(place));
-    for (index, same) in places
-        .chunk_by(|&one, &next| address(one) == address(next))
-        .enumerate()
-    {
-        let number = index as u32 + 1;
-        let file = recorded(&open[same[0]].1, number, thread, top, &mut terminals)?;
-        push(&mut terminals.record.files, file)?;
-        for &place in same {
-            all[place].file = number;
+    for (number, table) in tables.all() {
+        let mut descriptors = Vec::new();
+        for (descriptor, file) in survey::open_files(table) {
+            let descriptor = Descriptor {
+                number: descriptor as u32,
+                is_closed_by_exec: table.cloexec(descriptor)?,
+                file: files.number_of(&file)?,
+            };
+            push(&mut descriptors, descriptor)?;
         }
+        let table = parts::Descriptors {
+            number,
+            descriptors,
+        };
+        push(&mut record.descriptors, table)?;
     }
-    Ok(Descriptors { terminal, all })
+    Ok(terminals)
 }
 
 fn recorded(
     file: &OpenFile,
     number: u32,
-    thread: &Thread,
     top: &Path,
-    terminals: &mut Terminals<'_>,
-) -> Result<File, Errno> {
+    terminals: &Shared<Terminal>,
+) -> Result<parts::File, Errno> {
     let on_terminal = file.ops_as::<TerminalFile>();
     let on_terminal = on_terminal.ok_or_else(|| refused(&"a file that is no terminal"))?;
     let path = file.path();
     let path = path.ok_or_else(|| refused(&"a terminal without a name"))?;
-    Ok(File {
+    Ok(parts::File {
         number,
         name: Bytes(path.name_from(top)),
         terminal: terminals.number_of(on_terminal.terminal())?,
-        flags: file.flags().encode(thread.process().personality()),
+        flags: file.flags().encode(HOST_PERSONALITY),
     })
 }

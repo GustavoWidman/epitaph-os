@@ -4,14 +4,14 @@
 mod network;
 mod process;
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{sync::Arc, vec, vec::Vec};
 use core::ops::Range;
 
 use abi::Errno;
 use cred::UserNs;
 use epitaph_boot::UEFI_MEMORY_TYPE_CONVENTIONAL;
 use handover::{
-    parts::{Contents, Owner, Run, RunMarks},
+    parts::{Contents, Object, Owner, Run, RunMarks},
     Record,
 };
 use vfs::{OpenFile, Vfs};
@@ -29,8 +29,9 @@ use crate::{
         left::Left,
         paging,
         user::{
-            arrive, AddressSpace, Advice, Backing, FileObject, Placement, Protection, Sharing,
-            VmaName,
+            arrive::{self, Copied},
+            AddressSpace, Advice, Backing, FileObject, Placement, Protection, SharedAnonymous,
+            Sharing, VmaName,
         },
         PhysAddr, VirtAddr, PAGE_SIZE, USER_END,
     },
@@ -57,8 +58,10 @@ pub(super) const TESTS: &[Test] = &[
     ("names_every_page_once", names_every_page_once),
     ("a_page_nobody_keeps_is_seen", a_page_nobody_keeps_is_seen),
     ("memory_comes_back", memory_comes_back),
+    ("shared_memory_comes_back", shared_memory_comes_back),
     ("has_all_of_a_process", process::has_all_of_a_process),
     ("a_process_comes_back", process::a_process_comes_back),
+    ("a_family_comes_back", process::a_family_comes_back),
     (
         "takes_no_process_that_it_cannot_run",
         process::takes_no_process_that_it_cannot_run,
@@ -77,7 +80,7 @@ fn machine() -> Record {
     left_by::machine_only(&UtsNs::initial())
 }
 
-fn holding() -> Holding {
+fn holding() -> Result<Holding, Errno> {
     Holding::new(machine(), Kept::default(), Vec::new())
 }
 
@@ -153,7 +156,7 @@ impl Program {
     }
 
     fn holding(&self) -> Result<Holding, Errno> {
-        left_by::memory(self.mm.clone(), &self.vfs.root(), machine())
+        left_by::memory(vec![self.mm.clone()], &self.vfs.root(), machine())
     }
 
     /// Each page that is in place, with its frame.
@@ -188,7 +191,8 @@ fn page() -> Result<Memory, &'static str> {
 }
 
 fn leave(page: &mut Memory) -> Result<Programs, &'static str> {
-    Programs::leave(holding(), page, u64::MAX).map_err(|_| "leaving no program failed")
+    let programs = holding().and_then(|holding| Programs::leave(holding, page, u64::MAX));
+    programs.map_err(|_| "leaving no program failed")
 }
 
 /// What `record` says of page `page` of `owner`.
@@ -204,6 +208,57 @@ fn named(record: &Record, owner: &Owner, page: u64) -> Result<Option<Run>, &'sta
     });
     check(has.next().is_none(), "a page is there twice")?;
     Ok(first)
+}
+
+/// Every page that `record` names, with whose it is and its frame, and whether
+/// it is a guard. Not whether others have the frame: here somebody else always
+/// does, as the memory that a record is of stays.
+fn pages_in(record: &Record) -> Vec<(Owner, u64, u64, bool)> {
+    let mut all = Vec::new();
+    for runs in &record.runs {
+        for run in &runs.runs {
+            let is_guard = run.marks.contains(RunMarks::GUARD);
+            let step = u64::from(!is_guard);
+            let pages = (0..run.count.into()).map(|at| (run.page + at, run.frame + at * step));
+            all.extend(pages.map(|(page, frame)| (runs.owner.clone(), page, frame, is_guard)));
+        }
+    }
+    all
+}
+
+/// `record` with its objects in the order in which the mappings name them
+/// first. The kernel numbers them as it comes to look at them.
+fn by_use(record: &Record) -> Record {
+    let mut record = record.clone();
+    let mut order: Vec<u32> = Vec::new();
+    let mut place_of = |object: u32| -> u32 {
+        let place = order.iter().position(|one| *one == object);
+        let place = place.unwrap_or_else(|| {
+            order.push(object);
+            order.len() - 1
+        });
+        place as u32 + 1
+    };
+    let mappings = record.spaces.iter_mut();
+    for mapping in mappings.flat_map(|space| &mut space.mappings) {
+        if mapping.object != 0 {
+            mapping.object = place_of(mapping.object);
+        }
+    }
+    for object in &mut record.objects {
+        object.number = place_of(object.number);
+    }
+    record.objects.sort_unstable_by_key(|object| object.number);
+    for runs in &mut record.runs {
+        if let Owner::Object(number) = &mut runs.owner {
+            *number = place_of(*number);
+        }
+    }
+    record.runs.sort_by_key(|runs| match runs.owner {
+        Owner::Space(number) => (0, number),
+        Owner::Object(number) => (1, number),
+    });
+    record
 }
 
 fn read(page: &Memory) -> Result<Left<'static>, handover::Error> {
@@ -227,7 +282,7 @@ fn joined(frames: impl Iterator<Item = Range<u64>>) -> Option<Vec<Range<u64>>> {
 }
 
 fn marks_what_somebody_owns() -> TestResult {
-    marks_what_is_owned(holding())
+    marks_what_is_owned(holding().map_err(|_| "no memory for a record")?)
 }
 
 fn marks_the_pages_of_a_program() -> TestResult {
@@ -264,11 +319,11 @@ fn the_next_kernel_can_read_it() -> TestResult {
     let programs = leave(&mut page)?;
     let kept = programs.marked().flatten().count() as u64;
     drop(programs);
-    let result = Programs::leave(holding(), &mut page, kept).map(drop);
+    let mut leave = |usable| Programs::leave(holding()?, &mut page, usable).map(drop);
+    let result = leave(kept);
     check(result == Err(Errno::ENOMEM), "it has no memory to read it")?;
     // Without a program it is a few hundred bytes.
-    let result = Programs::leave(holding(), &mut page, kept + 1).map(drop);
-    check(result.is_ok(), "it has the memory to read it")
+    check(leave(kept + 1).is_ok(), "it has the memory to read it")
 }
 
 fn damage_is_seen() -> TestResult {
@@ -294,7 +349,7 @@ fn no_memory_leaves_all_as_it_was() -> TestResult {
     let mut page = page()?;
     drop(leave(&mut page)?);
     let before = Before::now();
-    each_request_fails(&mut page, || Ok(holding()), || before.is_back())
+    each_request_fails(&mut page, holding, || before.is_back())
 }
 
 fn no_memory_leaves_a_program_alone() -> TestResult {
@@ -389,6 +444,7 @@ fn names_every_page_once() -> TestResult {
                 FILE_PAGES - 1
             }
             Contents::Vdso(_) => object.len / PAGE,
+            Contents::Memory(_) => return Err("memory that nobody mapped"),
         };
         let has = runs(&Owner::Object(object.number));
         check(has == pages, "not all pages of an object")?;
@@ -433,16 +489,124 @@ fn memory_comes_back() -> TestResult {
     drop(objects);
     let resident = |mm: &Mm| mm.with(|space| space.resident());
     let is_resident = resident(&mm).anonymous == resident(&program.mm).anonymous;
-    let again = left_by::memory(mm, &program.vfs.root(), machine());
+    let again = left_by::memory(vec![mm], &program.vfs.root(), machine());
     let again = again.map_err(|_| "it cannot be kept again")?;
     check(
         again.record().spaces == record.spaces,
         "another address space",
     )?;
     check(again.record().objects == record.objects, "other objects")?;
-    check(again.record().runs == record.runs, "other pages")?;
+    check(pages_in(again.record()) == pages_in(record), "other pages")?;
     check(is_resident, "another count of pages")?;
     drop(again);
     drop(holding);
     check(program.owners() == before, "a page has too many owners")
+}
+
+/// The pages that a parent and its child have after `fork`, and memory that
+/// both map as shared.
+fn shared_memory_comes_back() -> TestResult {
+    const PAGES: usize = 5;
+    let program = Program::new()?;
+    let map = |space: &mut AddressSpace| {
+        let object = Arc::new(SharedAnonymous::new(PAGES as u64));
+        let start = space.map(
+            Placement::Anywhere,
+            PAGES * PAGE_SIZE,
+            Protection::READ.union(Protection::WRITE),
+            Sharing::Shared,
+            Backing::Object {
+                object,
+                first_page: 0,
+            },
+            VmaName::Anonymous,
+        )?;
+        space.copy_to_user(VirtAddr::new(start.as_u64() + PAGE), b"shared")?;
+        Ok::<_, Errno>(start)
+    };
+    let shared = program.mm.with(map).map_err(|_| "no shared memory")?;
+    let child = program.mm.with(|space| space.fork());
+    let child = Mm::new(child.map_err(|_| "no fork")?, UserNs::INITIAL);
+    // A page of its own, and one that both have from here on.
+    let write = |at: u64, bytes: &[u8]| {
+        let result = child.with(|space| space.copy_to_user(VirtAddr::new(at), bytes));
+        result.map_err(|_| "the child cannot write")
+    };
+    write(program.file.as_u64() + PAGE, b"another copy")?;
+    write(shared.as_u64() + 3 * PAGE, b"by the child")?;
+
+    let both = vec![program.mm.clone(), child];
+    let owners = |all: &[Arc<Mm>]| -> Vec<u32> {
+        let pages = all.iter().map(|mm| {
+            mm.with(|space| {
+                let mut pages = Vec::new();
+                let (start, end) = (VirtAddr::new(0), VirtAddr::new(USER_END));
+                paging::leaves(space.root().table(), start, end, |leaf| {
+                    pages.push(frame::page_info(leaf.frame()).refcount());
+                });
+                pages
+            })
+        });
+        pages.flatten().collect()
+    };
+    let before = owners(&both);
+    let leave = |all: &[Arc<Mm>]| left_by::memory(all.to_vec(), &program.vfs.root(), machine());
+    let holding = leave(&both).map_err(|_| "both cannot be kept")?;
+    let record = holding.record();
+    let has_memory = |object: &Object| object.contents == Contents::Memory(true);
+    let memory = record.objects.iter().find(|object| has_memory(object));
+    let memory = Owner::Object(memory.ok_or("no shared memory in the record")?.number);
+    for (page, is_there) in [(0, false), (1, true), (2, false), (3, true), (4, false)] {
+        let run = named(record, &memory, page)?;
+        check(run.is_some() == is_there, "other pages of shared memory")?;
+    }
+    let is_copied = |run: &Run| run.marks.contains(RunMarks::COPIED);
+    let count = |number| -> u32 {
+        let own = Owner::Space(number);
+        let runs = record.runs.iter().filter(|runs| runs.owner == own);
+        let runs = runs.flat_map(|runs| &runs.runs);
+        runs.filter(|run| is_copied(run)).map(|run| run.count).sum()
+    };
+    // Six private ones. The file's has a copy in each of the two.
+    check([count(1), count(2)] == [6, 6], "other pages after fork")?;
+
+    let mut own = |frame: PhysAddr, _| frame::page_info(frame).get();
+    let copied = Copied::of(record, &mut own).map_err(|_| "no list of frames")?;
+    let objects = arrive::objects(record, &mut own).map_err(|_| "no objects")?;
+    let mut made = Vec::new();
+    for space in &record.spaces {
+        let space = arrive::space(record, space, &objects, &mut own);
+        let space = space.map_err(|_| "no address space")?;
+        made.push(Mm::new(space, UserNs::INITIAL));
+    }
+    drop((copied, objects));
+    let again = leave(&made).map_err(|_| "they cannot be kept again")?;
+    let (found, wanted) = (by_use(again.record()), by_use(record));
+    let same = [
+        (found.spaces == wanted.spaces, "other spaces"),
+        (found.objects == wanted.objects, "other objects"),
+        (pages_in(&found) == pages_in(&wanted), "other pages"),
+    ];
+    same.into_iter()
+        .try_for_each(|(is_so, why)| check(is_so, why))?;
+    drop(again);
+    // Who stores to a page gets a copy, and memory stays shared.
+    let read = |mm: &Mm, at: u64| {
+        let mut byte = [0];
+        let result = mm.with(|space| space.copy_from_user(VirtAddr::new(at), &mut byte));
+        result.map(|()| byte[0]).map_err(|_| "a page is not there")
+    };
+    let mapping = record.spaces[0].mappings.iter();
+    let mut mapping = mapping.filter(|mapping| mapping.object == 0);
+    let private = mapping.next().ok_or("no private mapping")?.start;
+    for (at, seen) in [(private, b'p'), (shared.as_u64() + PAGE, b'X')] {
+        let result = made[0].with(|space| space.copy_to_user(VirtAddr::new(at), b"X"));
+        result.map_err(|_| "the parent cannot write")?;
+        check(read(&made[0], at)? == b'X', "what it wrote is gone")?;
+        check(read(&made[1], at)? == seen, "the child sees something else")?;
+    }
+    check(read(&program.mm, private)? == b'p', "the old page changed")?;
+    drop(made);
+    drop(holding);
+    check(owners(&both) == before, "a page has too many owners")
 }

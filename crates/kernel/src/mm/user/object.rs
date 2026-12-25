@@ -106,6 +106,11 @@ pub trait MemoryObject: Send + Sync {
         None
     }
 
+    /// The memory, if it has no file.
+    fn memory(&self) -> Option<&SharedAnonymous> {
+        None
+    }
+
     /// The pages, if the last kernel left them.
     fn kept(&self) -> Option<&KeptPages> {
         None
@@ -161,6 +166,30 @@ impl SharedAnonymous {
         memory.writable = false;
         memory
     }
+
+    /// Memory of `pages` that has these `frames` already, with a reference to
+    /// each, and may be stored to if it is `writable`.
+    pub(super) fn arrived(
+        pages: u64,
+        writable: bool,
+        frames: impl Iterator<Item = (u64, PhysAddr)>,
+    ) -> Self {
+        // `collect` would make a list of all of them first, and sort that.
+        let mut all = BTreeMap::new();
+        for (index, frame) in frames {
+            all.insert(index, frame);
+        }
+        Self {
+            pages,
+            frames: IrqSpinLock::new(all),
+            writable,
+            serial: Serial::new(),
+        }
+    }
+
+    pub(super) fn pages(&self) -> u64 {
+        self.pages
+    }
 }
 
 impl MemoryObject for SharedAnonymous {
@@ -195,6 +224,10 @@ impl MemoryObject for SharedAnonymous {
 
     fn writable(&self) -> bool {
         self.writable
+    }
+
+    fn memory(&self) -> Option<&SharedAnonymous> {
+        Some(self)
     }
 
     fn grows(&self) -> bool {

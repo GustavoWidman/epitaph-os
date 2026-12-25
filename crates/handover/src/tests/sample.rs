@@ -1,6 +1,7 @@
-//! A record of one program, as a kernel would write it. No two neighbours
-//! have the same value, so that the examples change if two of them trade
-//! places.
+//! A record of some programs, as a kernel would write it: the first process has
+//! two threads, and two children of which one is stopped and one has ended. No
+//! two neighbours have the same value, so that the examples change if two of
+//! them trade places.
 
 use alloc::{vec, vec::Vec};
 
@@ -8,6 +9,9 @@ use crate::{check::Surroundings, parts::*, Bytes, Error, Record};
 
 /// The frames that the old kernel kept.
 pub const KEPT: core::ops::Range<u64> = 0x100..0x200;
+
+/// The threads that there are.
+const TIDS: [i32; 3] = [1, 2, 4];
 
 /// What the checks say of `record`, in a machine that kept these frames.
 pub fn check(record: &Record) -> Result<(), Error> {
@@ -42,6 +46,7 @@ fn mapping(start: u64, end: u64, protection: Protection) -> Mapping {
         protection,
         marks: Marks::default(),
         object: 0,
+        is_shared: false,
         first_page: 0,
         name: Name::Nothing,
     }
@@ -91,6 +96,12 @@ fn space() -> Space {
                 ..mapping(0x6000_0000, 0x6001_0000, RW)
             },
             Mapping {
+                object: 3,
+                is_shared: true,
+                first_page: 1,
+                ..mapping(0x6100_0000, 0x6100_2000, RW)
+            },
+            Mapping {
                 object: 2,
                 name: Name::Vvar,
                 ..mapping(0x6fff_e000, 0x6fff_f000, Protection::READ)
@@ -110,7 +121,19 @@ fn space() -> Space {
     }
 }
 
+/// The one of the child, which stored to a page of its heap since.
+fn other_space() -> Space {
+    Space {
+        number: 2,
+        ..space()
+    }
+}
+
 fn runs() -> Vec<Runs> {
+    let copied = |page, frame, count| Run {
+        marks: RunMarks::COPIED,
+        ..run(page, frame, count)
+    };
     let guard = Run {
         marks: RunMarks::GUARD,
         ..run(0x6_0008, 0, 2)
@@ -119,14 +142,23 @@ fn runs() -> Vec<Runs> {
     vec![
         of(
             Owner::Space(1),
-            vec![run(0x402, 0x110, 1), run(0x500, 0x120, 3)],
+            vec![
+                run(0x402, 0x110, 1),
+                copied(0x500, 0x120, 1),
+                run(0x501, 0x121, 2),
+            ],
         ),
         of(
             Owner::Space(1),
             vec![run(0x6_0000, 0x130, 8), guard, run(0x7_fffc, 0x100, 3)],
         ),
+        of(
+            Owner::Space(2),
+            vec![copied(0x500, 0x120, 1), run(0x501, 0x140, 1)],
+        ),
         of(Owner::Object(1), vec![run(0, 0x150, 3)]),
         of(Owner::Object(2), vec![run(0, 0x161, 1), run(1, 0x160, 1)]),
+        of(Owner::Object(3), vec![run(2, 0x170, 1)]),
     ]
 }
 
@@ -160,22 +192,26 @@ fn terminal() -> Terminal {
     }
 }
 
-fn process() -> Process {
+fn descriptors() -> Descriptors {
     let descriptor = |number, file| Descriptor {
         number,
         is_closed_by_exec: number == 10,
         file,
     };
-    Process {
-        pid: 1,
-        parent: 0,
-        group: 1,
-        session: 1,
-        space: 1,
-        machine: 62,
-        started: 31_000_000,
-        terminal: 1,
-        limits: core::array::from_fn(|at| [at as u64 + 1, u64::MAX]),
+    Descriptors {
+        number: 1,
+        descriptors: vec![
+            descriptor(0, 1),
+            descriptor(1, 2),
+            descriptor(2, 2),
+            descriptor(10, 1),
+        ],
+    }
+}
+
+fn handlers() -> Handlers {
+    Handlers {
+        number: 1,
         handlers: vec![Handler {
             signal: 10,
             function: 0x40_1000,
@@ -183,6 +219,32 @@ fn process() -> Process {
             restorer: 0x40_1100,
             mask: 1 << 11,
         }],
+    }
+}
+
+fn process() -> Process {
+    Process {
+        pid: 1,
+        parent: 0,
+        place: 5,
+        mother: 0,
+        exit_signal: 17,
+        parent_programs: 2,
+        leaves_no_zombie: false,
+        group: 1,
+        session: 1,
+        life: Life::Runs,
+        news: News::Continued,
+        stops: 4,
+        last_stop: 20,
+        space: 1,
+        credentials: 1,
+        handlers: 1,
+        machine: 62,
+        started: 31_000_000,
+        terminal: 1,
+        hung_up: Some([8, 9]),
+        limits: core::array::from_fn(|at| [at as u64 + 1, u64::MAX]),
         pending: vec![signal(12)],
         timers: [
             Timer {
@@ -204,13 +266,35 @@ fn process() -> Process {
         ended: usage(1000),
         children: usage(2000),
         most_resident: [0x30_0000, 0x40_0000],
-        descriptors: vec![
-            descriptor(0, 1),
-            descriptor(1, 2),
-            descriptor(2, 2),
-            descriptor(10, 1),
-        ],
+        first: Some(First {
+            name: *b"gone\0\0\0\0\0\0\0\0\0\0\0\0",
+            login: [1000, 3],
+            is_guarded: true,
+        }),
     }
+}
+
+fn processes() -> Vec<Process> {
+    let child = |pid, life| Process {
+        pid,
+        parent: 1,
+        place: 3 - pid as u32,
+        mother: 4,
+        life,
+        ..process()
+    };
+    vec![
+        process(),
+        Process {
+            space: 2,
+            news: News::Stopped(19),
+            ..child(2, Life::Stopped(19))
+        },
+        Process {
+            space: 0,
+            ..child(3, Life::Ended(0x8b))
+        },
+    ]
 }
 
 fn usage(first: u64) -> Usage {
@@ -226,14 +310,35 @@ fn thread() -> Thread {
     Thread {
         tid: 1,
         process: 1,
+        goes_on: GoesOn::InCall(Call {
+            like: Like::Resume(Resume::Poll(Polling {
+                files: 0x50_0200,
+                count: 3,
+                until: 80_000_000_000,
+            })),
+            is_interrupted: true,
+            until: Some(70_000_000_000),
+            done: 0x1000,
+            part: 0x200,
+            room: Some([16, 64]),
+            began: Some(65_000_000_000),
+        }),
+        resumes: Some(Resume::Futex(WordWait {
+            address: 0x50_0300,
+            is_private: true,
+            expected: 2,
+            until: 60_000_000_000,
+        })),
         credentials: 1,
-        umask: 0o27,
+        places: 1,
+        descriptors: 1,
         started: 31_000_000,
         name: *b"init\0\0\0\0\0\0\0\0\0\0\0\0",
         clear_child_tid: 0x50_0010,
         robust_list: 0x50_0020,
         rseq: [0x50_0040, 32, 0x5305_3053],
         blocked: 1 << 11,
+        blocked_before: Some(1 << 13),
         alternate_stack: [0x6000_0000, 0, 0x4000],
         pending: vec![signal(11)],
         policy: 0,
@@ -245,12 +350,29 @@ fn thread() -> Thread {
         memory_nodes: 1,
         timer_slack: [50_000, 60_000],
         io_priority: 0x4004,
+        io_context: 6,
+        semaphores: 7,
         has_no_new_privs: true,
         is_over_limit: false,
         persona: 0x4_0000,
         login: [1000, 3],
         used: usage(3000),
     }
+}
+
+fn threads() -> Vec<Thread> {
+    let other = |tid, process, goes_on| Thread {
+        tid,
+        process,
+        goes_on,
+        resumes: None,
+        ..thread()
+    };
+    vec![
+        thread(),
+        other(2, 2, GoesOn::InUserMode),
+        other(4, 1, GoesOn::BehindChild(2)),
+    ]
 }
 
 /// All but the registers.
@@ -282,8 +404,13 @@ fn machine_and_program() -> Record {
                 contents: Contents::Vdso(1),
                 len: 0x2000,
             },
+            Object {
+                number: 3,
+                contents: Contents::Memory(true),
+                len: 0x3000,
+            },
         ],
-        spaces: vec![space()],
+        spaces: vec![space(), other_space()],
         runs: runs(),
         terminals: vec![terminal()],
         files: [(1, 0o2), (2, 0o2001)]
@@ -306,8 +433,14 @@ fn machine_and_program() -> Record {
             ambient: 5,
             securebits: 6,
         }],
-        processes: vec![process()],
-        threads: vec![thread()],
+        handlers: vec![handlers()],
+        places: vec![Places {
+            number: 1,
+            umask: 0o27,
+        }],
+        descriptors: vec![descriptors()],
+        processes: processes(),
+        threads: threads(),
         x86_registers: Vec::new(),
         aarch64_registers: Vec::new(),
     }
@@ -315,26 +448,33 @@ fn machine_and_program() -> Record {
 
 pub fn x86() -> Record {
     Record {
-        x86_registers: vec![X86Registers {
-            thread: 1,
-            general: core::array::from_fn(|at| at as u64 + 1),
-            features: 7,
-            extended: Bytes((0..832).map(|at| at as u8).collect()),
-        }],
+        x86_registers: TIDS
+            .map(|thread| X86Registers {
+                thread,
+                general: core::array::from_fn(|at| at as u64 + 1),
+                fault: [14, 6],
+                features: 7,
+                extended: Bytes((0..832 / thread).map(|at| at as u8).collect()),
+            })
+            .to_vec(),
         ..machine_and_program()
     }
 }
 
 pub fn aarch64() -> Record {
     Record {
-        aarch64_registers: vec![Aarch64Registers {
-            thread: 1,
-            general: core::array::from_fn(|at| at as u64 + 1),
-            thread_pointer: 0x50_0100,
-            vectors: core::array::from_fn(|at| at as u64 + 1000),
-            fpsr: 0x10,
-            fpcr: 0x20,
-        }],
+        aarch64_registers: TIDS
+            .map(|thread| Aarch64Registers {
+                thread,
+                general: core::array::from_fn(|at| at as u64 + 1),
+                call: [98, 0x7000_1000],
+                fault: [0x9200_0047, 0x7000_2004],
+                thread_pointer: 0x50_0100,
+                vectors: core::array::from_fn(|at| at as u64 + 1000),
+                fpsr: 0x10,
+                fpcr: 0x20,
+            })
+            .to_vec(),
         ..machine_and_program()
     }
 }

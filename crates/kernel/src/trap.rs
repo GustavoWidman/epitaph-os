@@ -78,6 +78,13 @@ pub(crate) fn return_to_user(frame: &mut TrapFrame) {
     exit_to_user(frame, None, false);
 }
 
+/// The way of a thread that another kernel left, which was in a call if there
+/// is a `restart`.
+pub(crate) fn go_on(frame: &mut TrapFrame, restart: Option<Restart>) {
+    let from_call = restart.is_some();
+    exit_to_user(frame, restart, from_call);
+}
+
 /// The last steps before user mode: switches away while the time slice is
 /// over, stops while the task's groups have no time left, takes signals and
 /// restarts an interrupted system call, and returns with interrupts masked so

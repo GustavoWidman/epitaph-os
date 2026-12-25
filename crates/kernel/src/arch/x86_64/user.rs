@@ -203,6 +203,7 @@ impl user::TrapFrame for TrapFrame {
 }
 
 /// The registers that only programs use, and the bases of FS and GS.
+#[derive(Clone)]
 pub struct UserContext {
     pub(super) registers: Area,
     pub(super) tls: u64,
