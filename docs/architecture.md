@@ -8,13 +8,110 @@ This page records the decisions every subsystem builds on. Change a decision her
 
 1. Run static and dynamic Linux ELF binaries for both architectures.
 2. Keep the user-visible ABI layer independent of the CPU the kernel runs on, so the same syscall code serves an `x86_64` process and an `aarch64` process.
-3. Aim to beat Linux on the paths we measure: syscall entry, `fork` and `exec`, page faults, pipes, and file metadata. The [readme](../readme.md) has the rows where Epitaph is slower. Every speed claim comes from a benchmark that runs the same binary on Linux and on Epitaph in the same virtual machine.
+3. Aim to beat Linux on the paths we measure: syscall entry, `fork` and `exec`, page faults, pipes, and file metadata. [performance.md](performance.md) has the rows where it is slower. Every speed claim comes from a benchmark that runs the same binary on Linux and on Epitaph in the same virtual machine.
 
 Running Mach-O binaries is not a goal. A macOS binary needs `libSystem`, `dyld`, and Apple's frameworks, and Apple does not license those for redistribution.
 
+## Where things are
+
+```text
+.
+├── crates/
+│   ├── kernel/        # the kernel, with arch/x86_64 and arch/aarch64 beside the shared code
+│   ├── loader/        # the uefi loader systemd-boot starts
+│   ├── boot/          # what the loader hands the kernel
+│   ├── efi/           # uefi's runtime services, and the variables of `efivarfs`
+│   ├── smbios/        # what the firmware says the machine is
+│   ├── kexec/         # which files another kernel may start from, and what memory it finds
+│   ├── handover/      # what a kernel leaves to the next one, so that a program goes on under it
+│   ├── abi/           # the linux abi as personalities, tables generated from the headers
+│   ├── cred/          # users, groups and capabilities, and linux's rules for changing them
+│   ├── errata/        # which cpus leak or misbehave, by linux's lists
+│   ├── keys/          # keys and keyrings, and who may use them
+│   ├── clock/         # the arithmetic of timers, and how ntp steers the clock
+│   ├── sched/         # which thread runs next, and who may ask to be it
+│   ├── pi/            # locks that lend their owner the rank of whoever waits for them
+│   ├── pids/          # the numbers of processes in nested pid namespaces
+│   ├── cgroup/        # the tree of control groups and linux's rules for it
+│   ├── pressure/      # how long tasks wait for a cpu, memory or a disk, counted as linux does
+│   ├── refault/       # when a machine with full swap is out of memory rather than slow
+│   ├── bpf/           # checks and runs classic bpf filters and the programs that limit devices
+│   ├── landlock/      # what a program gives up for itself and its children
+│   ├── ptrace/        # stops, register sets and hardware breakpoints, as a debugger sees them
+│   ├── coredump/      # what a core dump holds and where it goes
+│   ├── backtrace/     # the calls on a stack, found without frame pointers
+│   ├── translate/     # x86_64 and arm instructions turned into each other
+│   ├── klog/          # the kernel's log as a ring of bytes
+│   ├── buffer/        # bytes that one owner fills and many share
+│   ├── order/         # a store that the other cpus see before this one looks elsewhere
+│   ├── lock/          # the lock under every spinlock
+│   ├── ram/           # where a machine has memory, and the holes between
+│   ├── swap/          # swap areas, their slots and the entries that stand for a page
+│   ├── random/        # the random number generator behind getrandom and the vdso
+│   ├── vfs/           # inodes, dentries, mounts, path resolution and tmpfs
+│   ├── places/        # things with a path in one tree, such as the devices in sysfs
+│   ├── overlay/       # several directories shown as one, with linux's layout on disk
+│   ├── nfs/           # the messages between a client of nfs and its server
+│   ├── fuse/          # the protocol of filesystems that a program serves
+│   ├── autofs/        # directories that a daemon mounts something on once somebody goes there
+│   ├── keymap/        # keyboard tables, modifiers and console keys
+│   ├── screen/        # console cells, scrollback, fonts and rendering
+│   ├── tty/           # the linux tty line discipline as a pure state machine
+│   ├── ext4/          # ext4 and its jbd2 journal, tested against e2fsck and linux
+│   ├── fat/           # fat12, fat16 and fat32
+│   ├── cairn/         # the copy-on-write filesystem, without a disk, a lock or a clock
+│   ├── cairn-check/   # reads a cairn volume and says what is wrong with it
+│   ├── cairn-device/  # what cairn asks of a disk
+│   ├── checksum/      # crc-32c, on the cpu's instructions where it has them
+│   ├── ipc/           # system v objects and posix message queues
+│   ├── uring/         # the rings of io_uring, and the order its requests run in
+│   ├── gpt/           # gpt partition tables
+│   ├── mapper/        # the tables and ioctls of the device mapper
+│   ├── aes/           # aes-xts for encrypted disks
+│   ├── virtio/        # virtqueues
+│   ├── scsi/          # scsi disk commands and the answers to them
+│   ├── spcr/          # the serial port that acpi names
+│   ├── ata/           # sata commands, identify data and ahci descriptors
+│   ├── nvme/          # nvme queue pairs, commands and identify data
+│   ├── usb/           # xHCI rings, USB descriptors, bulk storage and HID reports
+│   ├── uevent/        # the events that tell udev of devices, and the requests for one
+│   ├── net/           # tcp/ip as pure state machines, tested over simulated lossy links
+│   ├── queue/         # the queues in front of a network card: fq, fq_codel and their kind
+│   ├── wireguard/     # wireguard's handshakes, keys and packets, without a socket or a clock
+│   ├── intel-net/     # the registers and descriptors of intel's ethernet controllers
+│   ├── filter/        # nftables, iptables' extensions, connection tracking and nat
+│   ├── cpio/          # the initramfs format
+│   ├── unit/          # systemd's unit files and the state machine that runs them, without i/o
+│   ├── dbus/          # the wire format of d-bus
+│   ├── activation/    # the files, users and secrets that a nixos generation puts in place
+│   ├── service-script/ # runs the shell wrappers of services without a shell
+│   └── xtask/         # images, qemu, the test runner and the abi generator
+├── userspace/
+│   ├── rootfs/        # files laid over busybox in every image
+│   ├── console/       # the units of the images that boot into a shell
+│   ├── disk-initramfs/ # the init that mounts the disk and switches root
+│   ├── epitaph/       # the calls of epitaph's own, for programs made for it
+│   ├── init/          # the service manager, pid 1 of the shell's images and of nixos, and its systemctl
+│   ├── journal/       # writes the journal files that `journalctl` reads
+│   ├── translator/    # the program that runs binaries of the other architecture
+│   ├── cairn/         # makes, fills and checks cairn volumes
+│   └── tests/         # the userspace tests, their runner, and the suites of the other images
+├── nixos/             # the nixos system the tests boot, how any host evaluates one, and in
+│                      # `installed/` the module for a machine that has nixos
+├── tests/
+│   ├── console/       # console scripts
+│   ├── journal/       # what the journal's writer and reader do, on both kernels
+│   ├── nixos/         # nixos systems, and the life of an installed machine
+│   ├── translate/     # the programs that try the translator
+│   └── expected-failures
+├── loader/            # systemd-boot configuration
+├── targets/           # custom target specs, kept for reference
+└── docs/              # what each part does and how to use it
+```
+
 ## Personalities
 
-A personality is one user ABI: a syscall number table, an argument register convention, flag encodings, structure layouts, a signal frame layout, and an ELF machine type. The `abi` crate defines two:
+A personality is one user ABI: a syscall number table, an argument register convention, flag encodings, structure layouts, a signal frame layout, and an ELF machine type. The tables of the `abi` crate come from the headers of Linux 7.3 through `cargo xtask gen-abi`. It defines two:
 
 - `LinuxX86_64`: `EM_X86_64`, the `syscall_64.tbl` numbers, the `x86_64` `struct stat`, and `O_DIRECTORY = 0o200000`.
 - `LinuxAarch64`: `EM_AARCH64`, the `asm-generic` numbers, the generic `struct stat`, and `O_DIRECTORY = 0o40000`.
