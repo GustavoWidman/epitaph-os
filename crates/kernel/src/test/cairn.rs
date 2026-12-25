@@ -1009,7 +1009,9 @@ fn mapped_pages() -> TestResult {
         .page_mkwrite(1)
         .map_err(|_| "a page takes no stores")?;
     check(mapped.page_writable(1), "a page forgot that it is written")?;
-    let before = mapped.metadata().mtime;
+    // As a program sees it: what it saw is followed by something later, while
+    // stores that nobody looks between may share a time.
+    let before = mapped.metadata_to_show().mtime;
     check(mapped.page_stored(1), "a dirty page takes no stores")?;
     let after = mapped.metadata().mtime;
     let moved = (after.tv_sec, after.tv_nsec) > (before.tv_sec, before.tv_nsec);
