@@ -538,8 +538,9 @@ impl Net {
         if net.inet.groups.exceeds(link.index(), MAX_FILTERS) {
             return false;
         }
-        let config = net.config();
-        let groups = super::proc::hardware_groups(net, &config, &link, Bound::Unbounded);
+        // Nothing of the configuration is held while the device is waited for:
+        // the network could not come to rest for the next kernel.
+        let groups = super::proc::hardware_groups(net, &net.config(), &link, Bound::Unbounded);
         let Some(groups) = groups.ok().filter(|all| all.len() <= MAX_FILTERS) else {
             return false;
         };
