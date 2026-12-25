@@ -443,35 +443,36 @@ fn look_at_machine() {
     }
 }
 
-/// The network of the machine is told with the first process, too.
+/// The network of the machine is told with the first process, too. Addresses,
+/// routes and neighbors go on, so those of an interface that does not are in no
+/// line of their own.
 fn look_at_network() {
     const NAME: &str = "handover0";
     const CREATE: u16 = netlink::NLM_F_CREATE | netlink::NLM_F_EXCL;
     const NUD_PERMANENT: u16 = 0x80;
     const NDA_DST: u16 = 1;
     const NDA_LLADDR: u16 = 2;
-    let has = |line: &str| lines(1).iter().any(|one| one == line);
-    let look_for = |line: &str| {
-        if !has(line) {
-            fail(format!("{line}: that should be in {:?}", lines(1)));
+    let made = format!("the network interface {NAME} is no card");
+    let before = lines(1);
+    let look = |what: &str, added: &[&String]| {
+        let all = lines(1);
+        let is_new = |line: &&String| !before.contains(line);
+        let new: Vec<_> = all.iter().filter(is_new).collect();
+        if new != added {
+            fail(format!("{what}: {new:?} came and not {added:?}"));
         }
     };
-    let made = format!("the network interface {NAME} is no card");
-    let address = format!("the network interface {NAME} has the address 198.51.100.7/24");
 
     let machine = Machine::of(1);
-    if has(&made) {
+    if before.contains(&made) {
         fail(format!("{made}, before anybody made it"));
     }
     if machine.add("dummy", NAME, &[], &[]) != 0 {
         fail("no interface");
     }
-    look_for(&made);
+    look("an interface", &[&made]);
     machine.raise(NAME);
     machine.address(NAME, "198.51.100.7/24");
-    look_for(&address);
-    look_for("somebody changed the routes of the network");
-
     let mut neighbor = [0u8; 12];
     neighbor[0] = cases::net::AF_INET as u8;
     neighbor[4..8].copy_from_slice(&machine.index(NAME).to_ne_bytes());
@@ -483,16 +484,12 @@ fn look_at_network() {
     if machine.ask(RTM_NEWNEIGH, CREATE, &neighbor, &who) != 0 {
         fail("no neighbor");
     }
-    look_for("there are neighbors that somebody set");
+    look("an address, routes and a neighbor", &[&made]);
 
     if machine.remove(NAME) != 0 {
         fail("the interface does not go");
     }
-    for line in [made, address] {
-        if has(&line) {
-            fail(format!("{line}, after it went"));
-        }
-    }
+    look("nothing", &[]);
 }
 
 /// A file remembers who opened it, and the record has no other user namespace.

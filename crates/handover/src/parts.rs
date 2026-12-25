@@ -10,11 +10,13 @@
 //! otherwise. Pages and frames are numbers and not addresses.
 
 mod interfaces;
+mod routes;
 mod tcp;
 
 use alloc::vec::Vec;
 
 pub use interfaces::*;
+pub use routes::*;
 pub use tcp::*;
 
 use crate::{
@@ -80,6 +82,13 @@ sections! {
     64 Network "network" version 1,
     71 Interfaces "interfaces" version 1,
     65 Interface "interface" version 1,
+    66 InterfaceAddress "interface address" version 1,
+    75 Routing "routing" version 1,
+    70 Nexthop "nexthop" version 1,
+    67 Route "route" version 1,
+    76 TimedRoute "timed route" version 1,
+    68 RouteRule "rule for routes" version 1,
+    69 Neighbor "neighbor" version 1,
     3 Object "object" version 3,
     4 Space "address space" version 3,
     5 Runs "pages" version 2,

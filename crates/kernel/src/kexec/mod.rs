@@ -321,9 +321,10 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
         programs.record().tcp_closed.len()
     );
     let interfaces = config::record::recorded()?;
-    let programs = programs.with_network(network).with_interfaces(interfaces);
-    let programs = programs.with_payers()?;
-    programs.with_log()
+    let paths = config::record::routes::recorded()?;
+    let programs = programs.with_network(network);
+    let programs = programs.with_interfaces(interfaces, paths);
+    programs.with_payers()?.with_log()
 }
 
 /// Fails with `EBUSY` if the network does not come to rest.

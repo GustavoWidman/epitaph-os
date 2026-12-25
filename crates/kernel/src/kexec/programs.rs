@@ -33,6 +33,7 @@ use crate::cmdline;
 use crate::{
     cgroup, log,
     mm::{self, left, stack::TASK_STACK_PAGES, user, PhysAddr, PAGE_SIZE, USER_END},
+    netdev::config::record::routes::Paths,
     percpu,
     process::Mm,
     sched::reschedule_if_needed,
@@ -196,8 +197,13 @@ impl Holding {
         self
     }
 
-    /// Adds its interfaces.
-    pub fn with_interfaces(mut self, (all, each): (Interfaces, Vec<Interface>)) -> Self {
+    /// Adds its interfaces and the paths by them.
+    pub fn with_interfaces(
+        mut self,
+        (all, each): (Interfaces, Vec<Interface>),
+        paths: Paths,
+    ) -> Self {
+        paths.add_to(&mut self.record);
         self.record.all_interfaces = Some(all);
         self.record.interfaces = each;
         self

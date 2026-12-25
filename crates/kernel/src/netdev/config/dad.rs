@@ -55,7 +55,7 @@ impl Config {
 }
 
 impl Dad {
-    fn schedule(all: &Values6, link: &Link, flags: u32) -> Dad {
+    pub(super) fn schedule(all: &Values6, link: &Link, flags: u32) -> Dad {
         let left = link.conf6.get(V6::DadTransmits);
         if !link.interface.carrier() {
             return Dad {

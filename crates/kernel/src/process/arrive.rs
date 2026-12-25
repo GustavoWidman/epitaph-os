@@ -53,7 +53,7 @@ use crate::{
         VirtAddr, PAGE_SIZE,
     },
     namespace::Namespaces,
-    netdev::known,
+    netdev::config::record::routes,
     percpu::{self, CpuSet},
     pidfd::record::Targets,
     sched::{self, Task},
@@ -199,8 +199,12 @@ impl Entered {
             process.go_on_with_timers();
         }
         self.timers.iter().for_each(|timer| timer.go_on());
-        if let Err(why) = known::bring_up() {
-            crate::fail(format_args!("cannot go on with the network: {why:?}"));
+        // The sockets have to be there, as whoever sends to one that is not
+        // gets told that there is none.
+        if record.routing.is_some() {
+            if let Err(why) = routes::go_on(record) {
+                crate::fail(format_args!("cannot go on with the network: {why:?}"));
+            }
         }
         if let Some(network) = &record.network {
             tcp::record::go_on(&self.sockets.0, net::Instant(network.quiet_since));

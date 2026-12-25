@@ -402,6 +402,14 @@ pub fn entries(net: &Net) -> Vec<Neighbor> {
     all
 }
 
+/// Offers `take` every neighbor in `net`, in no order, and takes no memory. The
+/// lock that it holds is one that interrupts wait for.
+pub fn each(net: &Net, mut take: impl FnMut(&Neighbor)) {
+    for shard in &net.neighbors().shards {
+        shard.lock().cache.iter().for_each(|entry| take(&entry));
+    }
+}
+
 /// Some of the neighbors of one shard of `net`: `most` at most, from one on.
 pub fn some(net: &Net, shard: usize, from: Bound<Key>, most: usize) -> Vec<(Key, Neighbor)> {
     let shard = net.neighbors().shards[shard].lock();

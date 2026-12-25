@@ -25,6 +25,7 @@ mod groups;
 mod interfaces;
 mod log;
 mod mounts;
+mod routes;
 mod tmpfs;
 
 const PAGE: u64 = PAGE_SIZE as u64;
@@ -50,6 +51,7 @@ impl Record {
         self.check_clock()?;
         self.check_settings()?;
         interfaces::check(self)?;
+        routes::check(self)?;
         self.check_filesystems()?;
         self.check_places()?;
         each(&self.spaces, |space| {
@@ -130,6 +132,7 @@ impl Record {
         self.check_numbers()?;
         self.check_clock()?;
         interfaces::check(self)?;
+        routes::check(self)?;
         self.check_order_of_runs()?;
         each(&self.runs, |runs| self.check_runs(runs))?;
         self.check_filesystems()?;
