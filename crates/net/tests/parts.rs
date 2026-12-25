@@ -19,7 +19,7 @@ use net::{
             Acks, FlightParts, Newest, Parts, PeerClock, Probe, ReceiveParts, Record, Repeat,
             Stats, Undo,
         },
-        Config, Connection, Error, Segment, Seq, State,
+        Config, Connection, Error, Output, Segment, Seq, State,
     },
     wire::tcp::{Flags, Header, Options},
     Bytes, Instant, Packet, Payload,
@@ -156,7 +156,9 @@ impl Wild {
     /// Something happens.
     fn step(&mut self) {
         let now = self.now;
-        let out = &mut Vec::<Packet>::new();
+        let out = &mut Wire {
+            is_full: self.rng.chance(0.1),
+        };
         let connection = &mut self.connection;
         match self.rng.below(24) {
             0..=9 => {
@@ -165,9 +167,18 @@ impl Wild {
             }
             10..=12 => self.now = now + Duration::from_micros(self.rng.below(50_000)),
             13..=15 => {
-                if let Some(at) = connection.deadline() {
+                // The time of one that is damaged may be near the end of the clock,
+                // after which nothing comes.
+                let soon = |at: &Instant| at.nanos() < 1 << 62;
+                if let Some(at) = connection.deadline().filter(soon) {
                     self.now = now.max(at);
-                    connection.on_timer(self.now, out);
+                    // What goes out once a cork's time is up can have the timeout
+                    // of older data be due as well. No timer goes off for ever.
+                    for _ in 0..2 {
+                        connection.on_timer(self.now, out);
+                    }
+                    let left = connection.deadline().filter(|&at| at <= self.now);
+                    assert_eq!(left, None, "a timer that is still due");
                 }
             }
             16..=18 if connection.can_send() => {
@@ -219,6 +230,19 @@ impl Wild {
             }
             _ => {}
         }
+    }
+}
+
+/// Takes packets, and has no room for more behind them at times.
+struct Wire {
+    is_full: bool,
+}
+
+impl Output for Wire {
+    fn send(&mut self, _: Packet) {}
+
+    fn has_room(&mut self, _: impl FnOnce() -> usize) -> bool {
+        !self.is_full
     }
 }
 
@@ -569,14 +593,14 @@ fn samples(count: usize) -> Vec<Parts> {
 const HARMLESS: &str = "
     ack_now acks.owed acks.takes_turns adv_mss backoff came_again
     config.advmss config.cork config.keep_count config.keep_idle
-    config.keep_interval config.keepalive config.linger2 config.low_water
+    config.keepalive config.linger2 config.low_water
     config.max_segment config.nodelay config.offload config.orphan_retries
     config.quick_ack config.syn_retries config.tos config.ttl
     config.user_timeout dupacks ended error fin_ahead flight.careful
     flight.is_reordered flight.lateness flight.lateness_until flight.look_at
     flight.newest flight.newest.end flight.newest.is_repeat
     flight.records.is_repeat flight.records.is_shared flight.repeats hold irs
-    is_seen iss keepalive_probes peer_clock.recent persist_probes probe
+    is_seen keepalive_probes peer_clock.recent persist_probes probe
     probe_end probes_then rcv_acked rcv_adv rcv_mss receive.dropped
     receive.latest repeats_now retries rttvar sack short_end snd_wl1
     stats.data_segs_in stats.data_segs_out stats.retransmitted stats.segs_in
