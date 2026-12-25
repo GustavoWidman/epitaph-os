@@ -89,7 +89,7 @@ jobs:
     name: ${{ matrix.arch }} on ${{ matrix.root }}${{ matrix.suffix }}
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     env:
       GC_INITIAL_HEAP_SIZE: 4G
     strategy:
@@ -216,7 +216,8 @@ jobs:
       # Less than the job may take, so that the logs of a boot that hangs are
       # kept.
       - name: Boot every test
-        timeout-minutes: 13
+        # Eleven on a common runner. Each test has a limit of its own.
+        timeout-minutes: 20
         env:
           EPITAPH_TIMEOUT_SCALE: ${{ matrix.scale }}
           EPITAPH_SHARED_HOST: "1"
