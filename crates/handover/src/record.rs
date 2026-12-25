@@ -6,8 +6,8 @@ use crate::{
     parts::{
         Aarch64Registers, Autofs, AutofsFiles, Clock, Credentials, Descriptors, DiskFilesystem,
         Epoll, EventFd, File, Gone, Group, GroupFile, GroupOpening, Groups, Handlers, Heard,
-        Interests, KernelFilesystem, Lease, Locks, Log, LogReader, Machine, MappedFile,
-        MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames, Messages, Mount,
+        Interests, Interface, Interfaces, KernelFilesystem, Lease, Locks, Log, LogReader, Machine,
+        MappedFile, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames, Messages, Mount,
         MountedFilesystem, NamedFile, Network, NextNumbers, Object, Owner, Payers, Pipe, Places,
         Process, ProcessTimer, Run, Runs, Setting, Space, TcpClosed, TcpConnection, TcpSocket,
         Terminal, Thread, TimerFd, UnixSocket, Unread, VariableFile, Waiting, Watches,
@@ -31,6 +31,10 @@ pub struct Record {
     pub group_files: Vec<GroupFile>,
     /// None from a kernel that keeps no sockets.
     pub network: Option<Network>,
+    /// There if there are any.
+    pub all_interfaces: Option<Interfaces>,
+    /// In the order of their numbers, `lo` first.
+    pub interfaces: Vec<Interface>,
     pub objects: Vec<Object>,
     pub spaces: Vec<Space>,
     pub runs: Vec<Runs>,
@@ -118,6 +122,8 @@ impl Record {
             control_groups: Vec::new(),
             group_files: Vec::new(),
             network: None,
+            all_interfaces: None,
+            interfaces: Vec::new(),
             objects: Vec::new(),
             spaces: Vec::new(),
             runs: Vec::new(),
@@ -202,6 +208,8 @@ impl Record {
         all(taker, &self.mounts)?;
         all(taker, self.next_numbers.as_slice())?;
         all(taker, self.network.as_slice())?;
+        all(taker, self.all_interfaces.as_slice())?;
+        all(taker, &self.interfaces)?;
         all(taker, &self.objects)?;
         all(taker, &self.spaces)?;
         all(taker, &self.runs)?;
@@ -265,7 +273,12 @@ impl Record {
         sum: Sum,
     ) -> Result<bool, Error> {
         check_sum(pieces.clone(), sum)?;
-        check_companions(&self.mounts, &self.next_numbers)?;
+        check_companions(
+            &self.interfaces,
+            &self.all_interfaces,
+            &self.mounts,
+            &self.next_numbers,
+        )?;
         let mut same = Same {
             source: Source::new(pieces),
             so_far: true,
@@ -363,6 +376,8 @@ pub(crate) struct Parts {
     control_groups: Vec<Group>,
     group_files: Vec<GroupFile>,
     networks: Vec<Network>,
+    all_interfaces: Vec<Interfaces>,
+    interfaces: Vec<Interface>,
     objects: Vec<Object>,
     spaces: Vec<Space>,
     runs: Vec<Runs>,
@@ -424,6 +439,8 @@ impl Parts {
             Group::KIND => push(&mut self.control_groups, found),
             GroupFile::KIND => push(&mut self.group_files, found),
             Network::KIND => push(&mut self.networks, found),
+            Interfaces::KIND => push(&mut self.all_interfaces, found),
+            Interface::KIND => push(&mut self.interfaces, found),
             Object::KIND => push(&mut self.objects, found),
             Space::KIND => push(&mut self.spaces, found),
             Runs::KIND => push(&mut self.runs, found),
@@ -482,8 +499,14 @@ impl Parts {
         let clock = one(self.clocks)?.ok_or(NOT_ONCE.of(Clock::NAME))?;
         let (log, network) = (one(self.logs)?, one(self.networks)?);
         let groups = one(self.groups)?;
+        let all_interfaces = one(self.all_interfaces)?;
         let next_numbers = one(self.next_numbers)?;
-        check_companions(&self.mounts, &next_numbers)?;
+        check_companions(
+            &self.interfaces,
+            &all_interfaces,
+            &self.mounts,
+            &next_numbers,
+        )?;
         Ok(Record {
             machine,
             clock,
@@ -493,6 +516,8 @@ impl Parts {
             control_groups: self.control_groups,
             group_files: self.group_files,
             network,
+            all_interfaces,
+            interfaces: self.interfaces,
             objects: self.objects,
             spaces: self.spaces,
             runs: self.runs,
@@ -569,8 +594,16 @@ fn one<T: Section>(mut sections: Vec<T>) -> Result<Option<T>, Error> {
     }
 }
 
-/// Fails if mounts are without what comes once with all of them.
-fn check_companions(mounts: &[Mount], next_numbers: &Option<NextNumbers>) -> Result<(), Error> {
+/// Fails if interfaces or mounts are without what comes once with all of them.
+fn check_companions(
+    interfaces: &[Interface],
+    shared: &Option<Interfaces>,
+    mounts: &[Mount],
+    next_numbers: &Option<NextNumbers>,
+) -> Result<(), Error> {
+    if !interfaces.is_empty() && shared.is_none() {
+        return Err(NOT_ONCE.of(Interfaces::NAME));
+    }
     match !mounts.is_empty() && next_numbers.is_none() {
         true => Err(NOT_ONCE.of(NextNumbers::NAME)),
         false => Ok(()),

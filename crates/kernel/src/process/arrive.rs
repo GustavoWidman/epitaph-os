@@ -53,6 +53,7 @@ use crate::{
         VirtAddr, PAGE_SIZE,
     },
     namespace::Namespaces,
+    netdev::known,
     percpu::{self, CpuSet},
     pidfd::record::Targets,
     sched::{self, Task},
@@ -198,6 +199,9 @@ impl Entered {
             process.go_on_with_timers();
         }
         self.timers.iter().for_each(|timer| timer.go_on());
+        if let Err(why) = known::bring_up() {
+            crate::fail(format_args!("cannot go on with the network: {why:?}"));
+        }
         if let Some(network) = &record.network {
             tcp::record::go_on(&self.sockets.0, net::Instant(network.quiet_since));
         }

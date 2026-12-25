@@ -19,7 +19,7 @@ use epitaph_boot::{
 use handover::{
     bitmap, copied_frames,
     page::{self, Handover, Piece, Place, LISTED},
-    parts::{Network, Payer, Run, RunMarks},
+    parts::{Interface, Interfaces, Network, Payer, Run, RunMarks},
     section::{Sink, Sum},
     sort_by_key, Costs, Record, Surroundings, Why,
 };
@@ -193,6 +193,13 @@ impl Holding {
     /// Adds what the network leaves, which is at rest.
     pub fn with_network(mut self, network: Network) -> Self {
         self.record.network = Some(network);
+        self
+    }
+
+    /// Adds its interfaces.
+    pub fn with_interfaces(mut self, (all, each): (Interfaces, Vec<Interface>)) -> Self {
+        self.record.all_interfaces = Some(all);
+        self.record.interfaces = each;
         self
     }
 
