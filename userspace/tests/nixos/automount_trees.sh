@@ -57,6 +57,17 @@ systemctl reset-failed autofs.service
 systemctl start autofs.service || told "it does not start again"
 for name in $names; do visit $name/tree; done
 
+# A daemon that found a tree mounted removes its directories by paths from its
+# working directory, which its threads share: two trees that go at once are in
+# each other's way.
+exec 3< $hidden/two/three/four/file
+for _ in $(seq 100); do
+    if ! grep -q " /run/automount-shown/" /proc/mounts; then break; fi
+    sleep 0.1
+done
+if grep " /run/automount-shown/" /proc/mounts; then told "a tree does not go"; fi
+exec 3<&-
+
 systemctl stop autofs.service
 trap - EXIT
 mounts | diff /run/automount-before - || told "a stop leaves something"
