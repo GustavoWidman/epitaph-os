@@ -19,6 +19,9 @@ const SLOT: Duration = Duration::from_millis(25);
 /// A datagram each way again and again, from a thread of its own.
 struct Traffic {
     stop: Arc<AtomicBool>,
+    /// The number that datagrams say from here on.
+    turn: Arc<AtomicU64>,
+    /// How many came that said the number of their time.
     came: Arc<AtomicU64>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -26,22 +29,26 @@ struct Traffic {
 impl Traffic {
     fn new(near: &End, far: &End) -> Traffic {
         let stop = Arc::new(AtomicBool::new(false));
-        let came = Arc::new(AtomicU64::new(0));
+        let [turn, came] = [(); 2].map(|()| Arc::new(AtomicU64::new(0)));
         let bind = |end: &End, at: &str| must(end.machine.on(|| UdpSocket::bind(at)), "a socket");
         let (here, there) = (bind(near, "10.8.0.1:7"), bind(far, "10.8.0.2:7"));
         must(here.connect("10.8.0.2:7"), "connect");
         must(there.connect("10.8.0.1:7"), "connect");
         let threads = [here, there].map(|socket| {
-            let (stop, came) = (stop.clone(), came.clone());
+            let (stop, turn, came) = (stop.clone(), turn.clone(), came.clone());
             must(socket.set_nonblocking(true), "a flag");
             std::thread::spawn(move || {
                 let mut data = [0; 1400];
+                let number = || turn.load(Ordering::Relaxed).to_ne_bytes();
                 while !stop.load(Ordering::Relaxed) {
+                    data[..8].copy_from_slice(&number());
                     for _ in 0..32 {
                         let _ = socket.send(&data);
                     }
                     while socket.recv(&mut data).is_ok() {
-                        came.fetch_add(1, Ordering::Relaxed);
+                        if data[..8] == number() {
+                            came.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                     std::thread::yield_now();
                 }
@@ -49,13 +56,16 @@ impl Traffic {
         });
         Traffic {
             stop,
+            turn,
             came,
             threads: threads.into(),
         }
     }
 
-    /// Waits until more datagrams came.
+    /// Waits until datagrams came that left after the call. Others may wait at
+    /// a socket since before the last change, and say nothing of it.
     fn flows(&self, what: &str) {
+        self.turn.fetch_add(1, Ordering::Relaxed);
         let before = self.came.load(Ordering::Relaxed);
         eventually(what, || self.came.load(Ordering::Relaxed) > before + 50);
     }
