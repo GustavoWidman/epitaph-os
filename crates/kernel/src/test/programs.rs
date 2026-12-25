@@ -5,6 +5,7 @@ mod files;
 mod network;
 mod process;
 mod settings;
+mod sockets;
 
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use core::{iter, ops::Range};
@@ -78,6 +79,10 @@ pub(super) const TESTS: &[Test] = &[
     ("has_all_of_a_process", process::has_all_of_a_process),
     ("a_process_comes_back", process::a_process_comes_back),
     ("a_family_comes_back", process::a_family_comes_back),
+    (
+        "sockets_are_gone_to_once",
+        sockets::sockets_are_gone_to_once,
+    ),
     (
         "takes_no_process_that_it_cannot_run",
         process::takes_no_process_that_it_cannot_run,

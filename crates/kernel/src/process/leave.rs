@@ -3,7 +3,7 @@
 mod call;
 mod files;
 mod process;
-mod shared;
+pub(crate) mod shared;
 mod thread;
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};

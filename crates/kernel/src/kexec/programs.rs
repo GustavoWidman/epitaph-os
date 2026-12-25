@@ -61,6 +61,12 @@ const COSTS: Costs = Costs {
     pipe_page: PAGE + 32,
     // With its place in the epoll, at the file, and among those who wait.
     interest: 512,
+    unix_socket: 1024,
+    // With its place in the queue and the name of who sent it.
+    message: 512,
+    // Its buffer may be twice as long.
+    message_byte: 2,
+    message_file: 16,
     descriptor: 40,
     // They and the pages of files are in one block, which may be twice as
     // long.

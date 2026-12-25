@@ -16,14 +16,15 @@ use handover::{
     parts::{
         self, Call, Descriptor, Descriptors, Dump, End, Ended, File, First, Gone, Handler,
         Handlers, Holder, Life, Like, Nameless, News, Phase, Places, Sleeping, Timer, TimerClock,
-        TimerTells, To, Usage, Worker,
+        TimerTells, To, Usage, Waiting, Worker,
     },
     Bytes, Record,
 };
 use vfs::{Dev, FdTable, FileOps, OpenFile, PollEvents, Vfs};
 
 use super::{
-    by_use, leaves_alone, machine, name_at, of_programs, page, pages_in, room, Next, Program,
+    by_use, each_request_fails, leaves_alone, machine, name_at, of_programs, page, pages_in, room,
+    sockets, Before, Next, Program,
 };
 use crate::{
     arch::{CurrentArch, Debug, Registers, TrapFrame, User, UserFrame},
@@ -643,27 +644,32 @@ fn owners(record: &Record) -> Vec<u32> {
         .collect()
 }
 
+/// The new number of each old one.
+#[derive(Default)]
+pub struct Order(Vec<u32>);
+
+impl Order {
+    /// Gives `number` its new one, which is the next if it has none yet.
+    pub fn put(&mut self, number: &mut u32) {
+        if *number != 0 {
+            if self.place_of(*number) == 0 {
+                self.0.push(*number);
+            }
+            *number = self.place_of(*number);
+        }
+    }
+
+    /// The new one of `number`, or 0.
+    pub fn place_of(&self, number: u32) -> u32 {
+        let place = self.0.iter().position(|old| *old == number);
+        place.map_or(0, |place| place as u32 + 1)
+    }
+}
+
 /// `record` with what processes and threads name in the order in which they
 /// name it first. A record has it by its addresses, which other processes have
 /// in another order.
 fn in_order(record: &Record) -> Record {
-    /// The new number of each old one.
-    #[derive(Default)]
-    struct Order(Vec<u32>);
-
-    impl Order {
-        fn put(&mut self, number: &mut u32) {
-            if *number != 0 {
-                let place = self.0.iter().position(|old| old == number);
-                let place = place.unwrap_or_else(|| {
-                    self.0.push(*number);
-                    self.0.len() - 1
-                });
-                *number = place as u32 + 1;
-            }
-        }
-    }
-
     let mut record = record.clone();
     let (mut credentials, mut handlers) = <(Order, Order)>::default();
     let (mut places, mut tables, mut files) = <(Order, Order, Order)>::default();
@@ -711,8 +717,11 @@ fn in_order(record: &Record) -> Record {
             To::TcpSocket(number) => tcp_sockets.put(number),
             To::Epoll(number) => epolls.put(number),
             To::Line(_) | To::Signals(_) | To::PidFd(_) => {}
+            // `sockets` has its own.
+            To::Unix(_) => {}
         }
     }
+    sockets::put_in_order(&mut record, &mut files);
     let own = record.epolls.iter_mut().map(|one| &mut one.number);
     own.for_each(|number| of_all(&mut epolls, number));
     record.epolls.sort_unstable_by_key(|one| one.number);
@@ -726,9 +735,12 @@ fn in_order(record: &Record) -> Record {
     let own = record.pipes.iter_mut().map(|one| &mut one.number);
     own.for_each(|number| of_all(&mut pipes, number));
     record.pipes.sort_unstable_by_key(|one| one.number);
-    let own = record.waiting.iter_mut().map(|one| &mut one.holder.number);
-    own.for_each(|number| of_all(&mut pipes, number));
-    (record.waiting).sort_unstable_by_key(|one| (one.holder.number, one.part));
+    let of_pipes = Holder::pipe(0).kind;
+    let own = record.waiting.iter_mut().map(|one| &mut one.holder);
+    own.filter(|holder| holder.kind == of_pipes)
+        .for_each(|holder| pipes.put(&mut holder.number));
+    let place = |one: &Waiting| (one.holder.kind, one.holder.number, one.part);
+    record.waiting.sort_unstable_by_key(place);
     let own = record.eventfds.iter_mut().map(|one| &mut one.number);
     own.for_each(|number| of_all(&mut eventfds, number));
     record.eventfds.sort_unstable_by_key(|one| one.number);
@@ -760,7 +772,12 @@ fn is_same(holding: &Holding, record: &Record) -> TestResult {
         (again.files == record.files, "other files"),
         (again.terminals == record.terminals, "another terminal"),
         (again.pipes == record.pipes, "other pipes"),
-        (again.waiting == record.waiting, "other bytes in pipes"),
+        (
+            again.unix_sockets == record.unix_sockets,
+            "other UNIX sockets",
+        ),
+        (again.messages == record.messages, "other messages"),
+        (again.waiting == record.waiting, "other bytes that wait"),
         (again.eventfds == record.eventfds, "other eventfds"),
         (again.timerfds == record.timerfds, "other timerfds"),
         (again.tcp_sockets == record.tcp_sockets, "other TCP sockets"),
@@ -820,7 +837,11 @@ fn add_pidfds(record: &mut Record) {
     record.gone = vec![
         Gone {
             serial: first + 3,
-            process: Some(Ended { status, dump }),
+            process: Some(Ended {
+                pid: 20099,
+                status,
+                dump,
+            }),
         },
         Gone {
             serial: first + 4,
@@ -973,6 +994,10 @@ pub fn a_family_comes_back() -> TestResult {
     add_history(&mut record);
     add_family(&mut record)?;
     add_pidfds(&mut record);
+    let of = |pid| record.processes.iter().find(|process| process.pid == pid);
+    let living = of(20001).map_or(0, |process| process.serial);
+    let gone = record.gone[0].serial;
+    sockets::add(&mut record, [gone, living]);
     let arrived = arrive_all(&record).map_err(|error| {
         log!(Error, "ktest: {error}");
         "it cannot be made"
@@ -1012,27 +1037,36 @@ fn leaves_family(
     let threads = tasks.iter().map(|task| {
         let (tid, restart) = thread(task).ok_or("no user task")?;
         let left = record.threads.iter().find(|left| left.tid == tid);
-        let mut own = registers();
         let goes_on = match left.ok_or("a thread that nobody left")?.goes_on {
-            parts::GoesOn::BehindChild(child) => {
-                own.frame.set_return(child as u64);
-                GoesOn::WithChild(child)
-            }
+            parts::GoesOn::BehindChild(child) => GoesOn::WithChild(child),
             _ => GoesOn::ToUser(restart),
         };
-        Ok::<_, &str>(Leaving::with(task.clone(), goes_on, own))
+        Ok::<_, &str>((task, goes_on))
     });
-    let all = Everybody {
-        processes: processes.to_vec(),
-        threads: threads.collect::<Result<_, _>>()?,
-    };
+    let threads = threads.collect::<Result<Vec<_>, _>>()?;
     let names = tasks[0].user().ok_or("no user task")?.namespaces();
-    let again = leave::programs(all, &names.uts, Vec::new(), vfs.mounts(), Vec::new());
-    let again = again.map_err(|_| "they cannot be kept again")?;
-    is_same(&again, record)?;
+    let leaving = |(task, goes_on): &(&Arc<Task>, GoesOn)| {
+        let mut own = registers();
+        if let GoesOn::WithChild(child) = goes_on {
+            own.frame.set_return(*child as u64);
+        }
+        Leaving::with((*task).clone(), *goes_on, own)
+    };
+    let again = || {
+        let all = Everybody {
+            processes: processes.to_vec(),
+            threads: threads.iter().map(leaving).collect(),
+        };
+        leave::programs(all, &names.uts, Vec::new(), vfs.mounts(), Vec::new())
+    };
+    let first = again().map_err(|_| "they cannot be kept again")?;
+    is_same(&first, record)?;
     // That checks whether the parts of the record fit together, too.
-    let programs = Programs::leave(again, &mut page()?, &room(u64::MAX));
-    programs.map(drop).map_err(|_| "leaving them failed")
+    let mut page = page()?;
+    let programs = Programs::leave(first, &mut page, &room(u64::MAX));
+    drop(programs.map_err(|_| "leaving them failed")?);
+    let before = Before::now();
+    each_request_fails(&mut page, again, || before.is_back())
 }
 
 /// Has threads that never ran end, and then their processes.
@@ -1112,6 +1146,7 @@ pub fn takes_no_process_that_it_cannot_run() -> TestResult {
             record.gone.push(Gone {
                 serial: 1,
                 process: Some(Ended {
+                    pid: 7,
                     status: 0x7e,
                     dump: None,
                 }),

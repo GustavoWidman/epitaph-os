@@ -10,7 +10,7 @@ use handover::{
     sort_by_key, Record, Why,
 };
 
-use super::{Gone, PidFd, Target};
+use super::{End, Gone, Known, PidFd, Target};
 use crate::{
     cgroup::ROOT,
     kexec::memory::push,
@@ -38,6 +38,15 @@ impl Target {
     }
 }
 
+impl From<Known> for Target {
+    fn from(known: Known) -> Self {
+        match known {
+            Known::Process(process) => Target::Process(process),
+            Known::Gone(gone) => Target::Gone(gone),
+        }
+    }
+}
+
 /// Those of `targets` that are gone, in the order of the numbers and each once.
 pub fn gone(targets: impl Iterator<Item = Target>) -> Result<Vec<parts::Gone>, Errno> {
     let mut all = Vec::new();
@@ -46,10 +55,14 @@ pub fn gone(targets: impl Iterator<Item = Target>) -> Result<Vec<parts::Gone>, E
             target if target.process().is_ok() => continue,
             Target::Process(process) => ended(process),
             Target::Thread(..) => None,
-            Target::Gone(gone) => gone.process.as_ref().map(|(status, dump)| Ended {
-                status: status.wait_status(),
-                dump: dump.recorded(),
-            }),
+            Target::Gone(gone) => gone
+                .process
+                .as_ref()
+                .map(|End { pid, status, dump }| Ended {
+                    pid: *pid,
+                    status: status.wait_status(),
+                    dump: dump.recorded(),
+                }),
         };
         let serial = target.serial();
         push(&mut all, parts::Gone { serial, process })?;
@@ -62,6 +75,7 @@ pub fn gone(targets: impl Iterator<Item = Target>) -> Result<Vec<parts::Gone>, E
 fn ended(process: &Process) -> Option<Ended> {
     match process.life() {
         Life::Zombie(status) => Some(Ended {
+            pid: process.pid(),
             status: status.wait_status(),
             dump: process.controls.dumped.recorded(),
         }),
@@ -101,8 +115,12 @@ impl Targets {
         for left in &record.gone {
             // Without `..`, as whoever adds a field has to see to it here.
             let parts::Gone { serial, process } = left;
-            let ended = |Ended { status, dump }: &Ended| {
-                Some((ExitStatus::arrived(*status)?, Told::arrived(dump.as_ref())?))
+            let ended = |Ended { pid, status, dump }: &Ended| {
+                Some(End {
+                    pid: *pid,
+                    status: ExitStatus::arrived(*status)?,
+                    dump: Told::arrived(dump.as_ref())?,
+                })
             };
             let process = match process {
                 Some(left) => Some(ended(left).ok_or(Why::Value("no such end"))?),
@@ -124,6 +142,15 @@ impl Targets {
         let target = self.all.get(&serial).cloned();
         let target = target.ok_or(Why::Value("a pidfd of nobody"))?;
         Ok(Arc::new(PidFd { target }))
+    }
+
+    /// The process with this serial number.
+    pub fn known(&self, serial: u64) -> Result<Known, Why> {
+        match self.all.get(&serial) {
+            Some(Target::Process(process)) => Ok(Known::Process(process.clone())),
+            Some(Target::Gone(gone)) => Ok(Known::Gone(gone.clone())),
+            Some(Target::Thread(..)) | None => Err(Why::Value("no such process")),
+        }
     }
 
     /// What the thread `tid` ends with, if a pidfd names it.

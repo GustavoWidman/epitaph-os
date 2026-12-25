@@ -25,7 +25,7 @@ use crate::{
     },
     mm::user::leave::Locate,
     namespace::Net,
-    pidfd::{self, PidFd},
+    pidfd::{self, PidFd, Target},
     pipe::{
         self,
         record::{end_of, Ends},
@@ -36,6 +36,10 @@ use crate::{
     signalfd::SignalFd,
     terminal::{job, Terminal, TerminalFile},
     timerfd::TimerFd,
+    unix::{
+        self,
+        record::{Numbers, Reached, Seen},
+    },
 };
 
 /// What the files lead to.
@@ -46,6 +50,7 @@ struct Behind {
     timerfds: Shared<TimerFd>,
     tcp_sockets: Shared<TcpSocket>,
     epolls: Shared<Epoll>,
+    unix: Shared<unix::Socket>,
 }
 
 /// Adds all `tables` to `record`, with the files in them and the terminals of
@@ -57,12 +62,19 @@ pub fn add(
     record: &mut Record,
 ) -> Result<Shared<Terminal>, Errno> {
     let all = tables.all();
-    let files = all.flat_map(|(_, table)| survey::open_files(table));
-    let files = Shared::of(files.map(|(_, file)| file))?;
-    let behind = Behind::of(&files, processes)?;
+    let (mut reached, mut seen) = (Reached::default(), Seen::default());
+    for (_, file) in all.flat_map(|(_, table)| survey::open_files(table)) {
+        reached.add(file, &mut seen)?;
+    }
+    drop(seen);
+    let files = Shared::of(reached.files.into_iter())?;
+    let unix = Shared::of(reached.sockets.into_iter())?;
+    let behind = Behind::of(&files, unix, processes)?;
     behind.add(&files, processes, record)?;
     let pidfds = files.all().filter_map(|(_, file)| file.ops_as::<PidFd>());
-    record.gone = pidfd::record::gone(pidfds.map(|pidfd| pidfd.target().clone()))?;
+    let pidfds = pidfds.map(|pidfd| pidfd.target().clone());
+    let senders = unix::record::senders(behind.unix.all().map(|(_, socket)| socket))?;
+    record.gone = pidfd::record::gone(pidfds.chain(senders.into_iter().map(Target::from)))?;
     for (number, file) in files.all() {
         push(
             &mut record.files,
@@ -89,7 +101,11 @@ pub fn add(
 }
 
 impl Behind {
-    fn of(files: &Shared<OpenFile>, processes: &[Arc<Process>]) -> Result<Self, Errno> {
+    fn of(
+        files: &Shared<OpenFile>,
+        unix: Shared<unix::Socket>,
+        processes: &[Arc<Process>],
+    ) -> Result<Self, Errno> {
         let all = || files.all().map(|(_, file)| file);
         let on_terminals = all().filter_map(|file| {
             let on_terminal = file.ops_as::<TerminalFile>()?;
@@ -103,6 +119,7 @@ impl Behind {
             timerfds: Shared::of(all().filter_map(|file| file.ops_as()))?,
             tcp_sockets: Shared::of(all().filter_map(|file| file.ops_as()))?,
             epolls: Shared::of(all().filter_map(|file| file.ops_as()))?,
+            unix,
         })
     }
 
@@ -147,7 +164,7 @@ impl Behind {
             push(&mut record.epolls, epoll.recorded(number))?;
             add_interests(number, epoll, files, processes, &mut record.interests)?;
         }
-        Ok(())
+        unix::record::add(&Numbers::of(files, &self.unix)?, record)
     }
 }
 
@@ -215,6 +232,8 @@ fn recorded(
         To::Epoll(behind.epolls.number_of(&epoll)?)
     } else if let Some(pidfd) = file.ops_as::<PidFd>() {
         To::PidFd(pidfd.serial())
+    } else if let Some(socket) = file.ops_as::<unix::Socket>() {
+        To::Unix(behind.unix.number_of(&socket)?)
     } else {
         return Err(refused(&"a file of a kind that has no place in a record"));
     };

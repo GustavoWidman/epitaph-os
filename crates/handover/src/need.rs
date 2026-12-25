@@ -24,6 +24,13 @@ pub struct Costs {
     /// gone, without the bytes in a pipe and what an epoll watches.
     pub object: u64,
     pub socket: u64,
+    /// A UNIX socket, without its extended attributes and its messages.
+    pub unix_socket: u64,
+    /// A message or an attribute, a byte of one, and a file that goes with a
+    /// message.
+    pub message: u64,
+    pub message_byte: u64,
+    pub message_file: u64,
     /// A page of the bytes in a pipe.
     pub pipe_page: u64,
     /// A file that an epoll watches.
@@ -103,7 +110,9 @@ impl Record {
         let signals: usize = of_processes.chain(of_threads).map(Vec::len).sum();
         let of_users = self.credentials.iter().map(|own| own.others.len());
         let of_sockets = self.tcp_sockets.iter().map(|own| own.groups.len());
-        let groups: usize = of_users.chain(of_sockets).sum();
+        let of_peers = self.unix_sockets.iter().flat_map(|socket| &socket.peer);
+        let of_peers = of_peers.map(|peer| peer.groups.len());
+        let groups: usize = of_users.chain(of_sockets).chain(of_peers).sum();
         let descriptors = self.descriptors.iter().map(|table| {
             let last = table.descriptors.last();
             last.map_or(0, |last| (u64::from(last.number) + 1).next_power_of_two())
@@ -114,6 +123,16 @@ impl Record {
             + self.epolls.len()
             + self.timers.len()
             + self.gone.len();
+        let of_messages = self.messages.iter().map(|some| some.messages.len());
+        let attributes = self.unix_sockets.iter();
+        let attributes: usize = attributes.map(|socket| socket.attributes.len()).sum();
+        let of_sockets = self.unix_sockets.iter().map(|socket| {
+            let attributes = socket.attributes.iter();
+            let attributes = attributes.map(|one| one.name.0.len() + one.value.0.len());
+            socket.waiting + attributes.sum::<usize>() as u64
+        });
+        let on_their_way = self.messages.iter().flat_map(|some| &some.messages);
+        let on_their_way: usize = on_their_way.map(|message| message.files.len()).sum();
         let interests: usize = self.interests.iter().map(|some| some.interests.len()).sum();
         let pipe_pages = self.pipes.iter().map(|pipe| pipe.waiting.div_ceil(PAGE));
         let (mut runs, mut shared) = (0, 0);
@@ -150,6 +169,10 @@ impl Record {
             + files as u64 * costs.file
             + objects as u64 * costs.object
             + self.tcp_sockets.len() as u64 * costs.socket
+            + self.unix_sockets.len() as u64 * costs.unix_socket
+            + (of_messages.sum::<usize>() + attributes) as u64 * costs.message
+            + of_sockets.sum::<u64>() * costs.message_byte
+            + on_their_way as u64 * costs.message_file
             + pipe_pages.sum::<u64>() * costs.pipe_page
             + interests as u64 * costs.interest
             + descriptors.sum::<u64>() * costs.descriptor
@@ -228,6 +251,10 @@ mod tests {
             file: 0,
             object: 0,
             socket: 0,
+            unix_socket: 0,
+            message: 0,
+            message_byte: 0,
+            message_file: 0,
             pipe_page: 0,
             interest: 0,
             descriptor: 0,
@@ -269,11 +296,27 @@ mod tests {
         // four timers and two that are gone.
         assert_eq!(count(|costs| costs.object = 1), 12);
         assert_eq!(count(|costs| costs.pipe_page = 1), 1);
+        assert_eq!(
+            count(|costs| costs.unix_socket = 1),
+            record.unix_sockets.len() as u64
+        );
+        // One of them is an attribute, whose bytes are among those.
+        let mut of_messages = record.messages.iter().map(|some| some.messages.len());
+        assert_eq!(count(|costs| costs.message = 1), lens(&mut of_messages) + 1);
+        let waiting = record.unix_sockets.iter().map(|socket| socket.waiting);
+        let of_attribute = "user.what".len() + "for".len();
+        assert_eq!(
+            count(|costs| costs.message_byte = 1),
+            waiting.sum::<u64>() + of_attribute as u64
+        );
+        assert_eq!(count(|costs| costs.message_file = 1), 2);
         assert_eq!(count(|costs| costs.interest = 1), 5);
         assert_eq!(
             count(|costs| costs.group = 1),
+            // Those of a peer are one more.
             lens(&mut record.credentials.iter().map(|own| own.others.len()))
                 + lens(&mut record.tcp_sockets.iter().map(|own| own.groups.len()))
+                + 1
         );
         assert_eq!(
             count(|costs| costs.socket = 1),

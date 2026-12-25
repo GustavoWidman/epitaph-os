@@ -758,6 +758,11 @@ fn files() -> Vec<File> {
         (0o2, To::PidFd(89)),
         (0o202, To::PidFd(88)),
         (0o4002, To::PidFd(70)),
+        (0o4002, To::Unix(1)),
+        (0o2, To::Unix(2)),
+        (0o2, To::Unix(4)),
+        (0o2, To::Unix(5)),
+        (0o2, To::Unix(6)),
     ];
     let numbered = (1..).zip(to);
     let file = |(number, (flags, to))| File { number, flags, to };
@@ -847,6 +852,7 @@ fn gone() -> Vec<Gone> {
         Gone {
             serial: 70,
             process: Some(Ended {
+                pid: 37,
                 status: 0x8b,
                 dump: Some(dump()),
             }),
@@ -854,6 +860,162 @@ fn gone() -> Vec<Gone> {
         Gone {
             serial: 71,
             process: None,
+        },
+    ]
+}
+
+/// A connection, a listener with a connection that nobody has accepted, and a
+/// socket that sends datagrams to one that is closed.
+fn unix_sockets() -> Vec<UnixSocket> {
+    let sender = |process| Sender {
+        process,
+        user: 1003,
+        group: 1004,
+    };
+    let socket = |number, kind, role| UnixSocket {
+        number,
+        file: Nameless {
+            inode: 60 + u64::from(number),
+            user: 1000,
+            group: 1001,
+            mode: 0o755,
+        },
+        attributes: Vec::new(),
+        kind,
+        address: UnixAddress::Unnamed,
+        is_found: false,
+        role,
+        is_unaccepted: false,
+        is_closed: false,
+        is_read_shut: false,
+        is_write_shut: false,
+        error: 0,
+        peer: None,
+        options: unix_options(),
+        waiting: 0,
+    };
+    let service = || UnixAddress::Abstract(bytes(b"service"));
+    vec![
+        UnixSocket {
+            attributes: vec![Attribute {
+                name: bytes(b"user.what"),
+                value: bytes(b"for"),
+            }],
+            address: UnixAddress::Path(bytes(b"/run/socket")),
+            is_write_shut: true,
+            error: 104,
+            peer: Some(Peer {
+                sender: sender(70),
+                groups: vec![1005],
+            }),
+            waiting: 7,
+            ..socket(1, SocketKind::Stream, Role::Connected(2))
+        },
+        socket(2, SocketKind::Stream, Role::Connected(1)),
+        UnixSocket {
+            address: service(),
+            is_unaccepted: true,
+            ..socket(3, SocketKind::Packets, Role::Connected(5))
+        },
+        UnixSocket {
+            address: service(),
+            is_found: true,
+            ..socket(
+                4,
+                SocketKind::Packets,
+                Role::Listening(Listening {
+                    backlog: 128,
+                    pending: vec![3],
+                }),
+            )
+        },
+        socket(5, SocketKind::Packets, Role::Connected(3)),
+        UnixSocket {
+            waiting: 2,
+            ..socket(6, SocketKind::Datagram, Role::Connected(7))
+        },
+        UnixSocket {
+            is_closed: true,
+            is_read_shut: true,
+            is_write_shut: true,
+            ..socket(7, SocketKind::Datagram, Role::Unconnected)
+        },
+    ]
+}
+
+fn unix_options() -> UnixOptions {
+    UnixOptions {
+        send_buffer: 212_992,
+        receive_buffer: 425_984,
+        passes: [true, false, true],
+        kept: KeptOptions {
+            on: 0x44,
+            linger: [1, 30],
+            priority: 6,
+            device: 2,
+        },
+        stamps: StampOptions {
+            legacy: Some(35),
+            flags: 0x18,
+            is_new: false,
+            was_asked: true,
+        },
+        peek_offset: -1,
+        tells_what_is_left: true,
+        low_water: 1,
+        receive_timeout: Some(5_000_000_000),
+        send_timeout: None,
+    }
+}
+
+fn messages() -> Vec<Messages> {
+    let message = |len| Message {
+        len,
+        taken: 0,
+        is_peeked: false,
+        files: Vec::new(),
+        counts_for: 0,
+        counts: 0,
+        sender: None,
+        from: UnixAddress::Unnamed,
+        at: None,
+        sent_by: 0,
+    };
+    vec![
+        Messages {
+            socket: 1,
+            messages: vec![
+                Message {
+                    taken: 2,
+                    counts_for: 1006,
+                    counts: 3,
+                    ..message(4)
+                },
+                Message {
+                    is_peeked: true,
+                    files: vec![14, 2],
+                    counts_for: 1007,
+                    counts: 2,
+                    sender: Some(Sender {
+                        process: 89,
+                        user: 1008,
+                        group: 1009,
+                    }),
+                    ..message(3)
+                },
+            ],
+        },
+        Messages {
+            socket: 6,
+            messages: vec![
+                Message {
+                    from: UnixAddress::Abstract(bytes(b"here")),
+                    at: Some(1_790_000_000_000_000_002),
+                    sent_by: 6,
+                    ..message(2)
+                },
+                message(0),
+            ],
         },
     ]
 }
@@ -892,6 +1054,19 @@ fn interests() -> Vec<Interests> {
             epoll: 2,
             interests: vec![interest(9, 2, 0x8000_0019, 1 << 40)],
         },
+    ]
+}
+
+fn waiting() -> Vec<Waiting> {
+    let first = |holder, data| Waiting {
+        holder,
+        part: 0,
+        data: bytes(data),
+    };
+    vec![
+        first(Holder::pipe(1), b"in it"),
+        first(Holder::unix(1), b"in this"),
+        first(Holder::unix(6), b"or"),
     ]
 }
 
@@ -990,8 +1165,10 @@ fn machine_and_program() -> Record {
                 user: 1000,
             },
         ],
+        unix_sockets: unix_sockets(),
         files: files(),
         interests: interests(),
+        messages: messages(),
         credentials: vec![Credentials {
             number: 1,
             users: [0, 1, 2, 3],
@@ -1037,11 +1214,7 @@ fn machine_and_program() -> Record {
             group: 7,
             device: 29,
         }),
-        waiting: vec![Waiting {
-            holder: Holder::pipe(1),
-            part: 0,
-            data: bytes(b"in it"),
-        }],
+        waiting: waiting(),
     }
 }
 

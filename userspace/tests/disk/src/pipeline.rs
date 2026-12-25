@@ -11,7 +11,6 @@ use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{PipeReader, PipeWriter, Read};
 use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -757,7 +756,7 @@ fn pattern(first: usize, count: usize) -> Vec<u8> {
 /// With such a file open they cannot go on, and all stays as it is.
 fn refuse() {
     type Open = fn() -> Box<dyn Any>;
-    let cases: [(&str, Open); 4] = [
+    let cases: [(&str, Open); 3] = [
         ("a FIFO", || {
             const FIFO: u64 = 0o010_600;
             let node = [CWD, c"/fifo".as_ptr() as u64, FIFO, 0];
@@ -772,9 +771,6 @@ fn refuse() {
             let ends = new_pipe();
             must(call(Sys::fcntl, [number(&ends.0), F_SETOWN, 1]), "F_SETOWN");
             Box::new(ends)
-        }),
-        ("sockets", || {
-            Box::new(must(UnixStream::pair(), "two sockets"))
         }),
         ("watches of files", || {
             Box::new(file(call(Sys::inotify_init1, [0]), "inotify_init1"))

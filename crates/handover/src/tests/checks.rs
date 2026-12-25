@@ -201,7 +201,7 @@ fn files_go_on_without_a_program() {
     };
     assert_eq!(without(|_| {}), Ok(()));
     let wrong = |change| without(change).unwrap_err();
-    let of_a_program: [fn(&mut Record); 10] = [
+    let of_a_program: [fn(&mut Record); 12] = [
         |record| record.spaces = sample::x86().spaces,
         |record| record.pipes = sample::x86().pipes,
         |record| record.eventfds = sample::x86().eventfds,
@@ -212,6 +212,8 @@ fn files_go_on_without_a_program() {
         |record| record.interests = sample::x86().interests,
         |record| record.timers = sample::x86().timers,
         |record| record.gone = sample::x86().gone,
+        |record| record.unix_sockets = sample::x86().unix_sockets,
+        |record| record.messages = sample::x86().messages,
     ];
     for change in of_a_program {
         assert_eq!(wrong(change), "record: something of a program");
@@ -340,6 +342,13 @@ fn a_clock_goes_on() {
     assert_eq!(boot, wanted);
 }
 
+/// Leaves out the sockets, but not the files that lead to them.
+fn without_sockets(record: &mut Record) {
+    record.unix_sockets.clear();
+    record.messages.clear();
+    record.waiting.truncate(1);
+}
+
 /// The first process and two more, whose parents these are.
 fn family(record: &mut Record, parents: [i32; 3]) {
     let (process, thread) = (record.processes[0].clone(), record.threads[0].clone());
@@ -347,8 +356,9 @@ fn family(record: &mut Record, parents: [i32; 3]) {
     record.processes.clear();
     record.threads.clear();
     record.timers.clear();
-    // The pidfds are of others.
+    // The pidfds are of others, and so are the senders.
     record.files.truncate(10);
+    without_sockets(record);
     record.gone.clear();
     record.x86_registers.clear();
     for (pid, parent) in (1..).zip(parents) {
@@ -532,6 +542,7 @@ fn epolls_may_be_in_one_another_so_deep() {
             };
             record.files = numbers.clone().map(file).collect();
             record.tcp_sockets.clear();
+            without_sockets(record);
             for table in &mut record.descriptors {
                 table.descriptors.clear();
             }
@@ -559,6 +570,102 @@ fn epolls_may_be_in_one_another_so_deep() {
         assert_eq!(nested(6, is_last_outside), wanted);
         assert_eq!(nested(9, is_last_outside), wanted);
     }
+}
+
+#[test]
+fn a_unix_socket_has_one_file() {
+    let wanted = "UNIX socket: an open one without a file, or the other way round";
+    let none = after(|record| record.files[13].to = To::EventFd(1));
+    assert_eq!(none, wanted);
+    let two = after(|record| record.files[3].to = To::Unix(1));
+    assert_eq!(two, "file: another one of the same socket");
+    let other = after(|record| record.files[3].to = To::Unix(8));
+    assert_eq!(other, "file: no such socket");
+    // Neither has one, one as it is closed and one as nobody has accepted it.
+    for number in [3, 7] {
+        let changed = after(|record| record.files[3].to = To::Unix(number));
+        assert_eq!(changed, wanted);
+    }
+}
+
+#[test]
+fn a_connection_has_two_ends() {
+    let socket = |at: usize, change: fn(&mut UnixSocket)| {
+        after(move |record| change(&mut record.unix_sockets[at]))
+    };
+    let role = |at, change| socket(at, change);
+    let one = "UNIX socket: a connection with one end";
+    assert_eq!(role(1, |at| at.role = Role::Unconnected), one);
+    assert_eq!(role(1, |at| at.role = Role::Connected(2)), one);
+    let nobody = "UNIX socket: no such socket";
+    assert_eq!(role(5, |at| at.role = Role::Connected(8)), nobody);
+    let kinds = "UNIX socket: two of another kind";
+    assert_eq!(role(5, |at| at.role = Role::Connected(1)), kinds);
+    // Datagrams may go to one that sends its own to somebody else.
+    assert_eq!(role(5, |at| at.role = Role::Connected(6)), "fits");
+    let datagrams = "UNIX socket: a connection of one that makes none";
+    let gone = |at: &mut UnixSocket| at.role = Role::Disconnected(UnixAddress::Unnamed);
+    assert_eq!(role(5, gone), datagrams);
+    let name = "UNIX socket: one that is found by no name";
+    assert_eq!(socket(1, |at| at.is_found = true), name);
+}
+
+#[test]
+fn a_connection_waits_at_one_listener() {
+    let wanted = "UNIX socket: connections that do not wait at one listener";
+    let pending = |pending: Vec<u32>| {
+        after(move |record| {
+            record.unix_sockets[3].role = Role::Listening(Listening {
+                backlog: 1,
+                pending,
+            })
+        })
+    };
+    assert_eq!(pending(vec![3]), "fits");
+    for wrong in [vec![], vec![3, 3], vec![5], vec![9]] {
+        assert_eq!(pending(wrong), wanted);
+    }
+}
+
+#[test]
+fn messages_have_a_socket() {
+    let some = |at: usize, change: fn(&mut Messages)| {
+        after(move |record| change(&mut record.messages[at]))
+    };
+    let order = "messages: messages out of order";
+    assert_eq!(after(|record| record.messages.swap(0, 1)), order);
+    assert_eq!(some(1, |some| some.messages.clear()), order);
+    assert_eq!(some(1, |some| some.socket = 8), "messages: no such socket");
+    let closed = "messages: messages for one that takes none";
+    assert_eq!(some(1, |some| some.socket = 7), closed);
+    assert_eq!(some(0, |some| some.socket = 4), closed);
+    let bytes = "waiting bytes: not the bytes of the messages";
+    assert_eq!(some(0, |some| some.messages[0].len = 5), bytes);
+    assert_eq!(some(0, |some| some.socket = 2), bytes);
+    let file = some(0, |some| some.messages[1].files[0] = 19);
+    assert_eq!(file, "messages: no such file");
+    let taken = "messages: a message that is taken";
+    assert_eq!(some(0, |some| some.messages[0].taken = 4), taken);
+    assert_eq!(some(1, |some| some.messages[0].taken = 1), taken);
+    let sender = |to| after(move |record| record.messages[1].messages[0].sent_by = to);
+    assert_eq!(sender(7), "fits");
+    assert_eq!(sender(8), "messages: no such socket");
+    let stream = "messages: a sender that sends no datagrams";
+    assert_eq!(sender(1), stream);
+}
+
+#[test]
+fn senders_are_known() {
+    let peer = after(|record| {
+        let peer = record.unix_sockets[0].peer.as_mut();
+        peer.expect("it has one").sender.process = 72;
+    });
+    assert_eq!(peer, "UNIX socket: a sender whom nobody knows");
+    let message = after(|record| {
+        let sender = record.messages[0].messages[1].sender.as_mut();
+        sender.expect("it has one").process = 0;
+    });
+    assert_eq!(message, "messages: a sender whom nobody knows");
 }
 
 #[test]

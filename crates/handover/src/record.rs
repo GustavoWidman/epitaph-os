@@ -7,9 +7,9 @@ use crate::{
     parts::{
         Aarch64Registers, Clock, Credentials, Descriptors, DiskFilesystem, Epoll, EventFd, File,
         Gone, Handlers, Interests, KernelFilesystem, Machine, MemoryAttributes, MemoryFilesystem,
-        MemoryInodes, MemoryNames, Mount, MountedFilesystem, NamedFile, Network, NextNumbers,
-        Object, Owner, Pipe, Places, Process, ProcessTimer, Run, Runs, Setting, Space, TcpSocket,
-        Terminal, Thread, TimerFd, Waiting, X86Registers, READS,
+        MemoryInodes, MemoryNames, Messages, Mount, MountedFilesystem, NamedFile, Network,
+        NextNumbers, Object, Owner, Pipe, Places, Process, ProcessTimer, Run, Runs, Setting, Space,
+        TcpSocket, Terminal, Thread, TimerFd, UnixSocket, Waiting, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -32,8 +32,11 @@ pub struct Record {
     pub timerfds: Vec<TimerFd>,
     pub tcp_sockets: Vec<TcpSocket>,
     pub epolls: Vec<Epoll>,
+    pub unix_sockets: Vec<UnixSocket>,
     pub files: Vec<File>,
     pub interests: Vec<Interests>,
+    /// By their sockets, and then in order.
+    pub messages: Vec<Messages>,
     pub credentials: Vec<Credentials>,
     pub handlers: Vec<Handlers>,
     pub places: Vec<Places>,
@@ -97,8 +100,10 @@ impl Record {
             timerfds: Vec::new(),
             tcp_sockets: Vec::new(),
             epolls: Vec::new(),
+            unix_sockets: Vec::new(),
             files: Vec::new(),
             interests: Vec::new(),
+            messages: Vec::new(),
             credentials: Vec::new(),
             handlers: Vec::new(),
             places: Vec::new(),
@@ -161,6 +166,7 @@ impl Record {
         all(taker, &self.timerfds)?;
         all(taker, &self.tcp_sockets)?;
         all(taker, &self.epolls)?;
+        all(taker, &self.unix_sockets)?;
         all(taker, &self.files)?;
         all(taker, &self.credentials)?;
         all(taker, &self.handlers)?;
@@ -171,6 +177,7 @@ impl Record {
         all(taker, &self.timers)?;
         all(taker, &self.gone)?;
         all(taker, &self.interests)?;
+        all(taker, &self.messages)?;
         all(taker, &self.x86_registers)?;
         all(taker, &self.aarch64_registers)?;
         all(taker, &self.memory_inodes)?;
@@ -288,8 +295,10 @@ pub(crate) struct Parts {
     timerfds: Vec<TimerFd>,
     tcp_sockets: Vec<TcpSocket>,
     epolls: Vec<Epoll>,
+    unix_sockets: Vec<UnixSocket>,
     files: Vec<File>,
     interests: Vec<Interests>,
+    messages: Vec<Messages>,
     credentials: Vec<Credentials>,
     handlers: Vec<Handlers>,
     places: Vec<Places>,
@@ -329,8 +338,10 @@ impl Parts {
             TimerFd::KIND => push(&mut self.timerfds, found),
             TcpSocket::KIND => push(&mut self.tcp_sockets, found),
             Epoll::KIND => push(&mut self.epolls, found),
+            UnixSocket::KIND => push(&mut self.unix_sockets, found),
             File::KIND => push(&mut self.files, found),
             Interests::KIND => push(&mut self.interests, found),
+            Messages::KIND => push(&mut self.messages, found),
             Credentials::KIND => push(&mut self.credentials, found),
             Handlers::KIND => push(&mut self.handlers, found),
             Places::KIND => push(&mut self.places, found),
@@ -380,8 +391,10 @@ impl Parts {
             timerfds: self.timerfds,
             tcp_sockets: self.tcp_sockets,
             epolls: self.epolls,
+            unix_sockets: self.unix_sockets,
             files: self.files,
             interests: self.interests,
+            messages: self.messages,
             credentials: self.credentials,
             handlers: self.handlers,
             places: self.places,
