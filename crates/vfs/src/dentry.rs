@@ -136,9 +136,19 @@ impl Dentry {
     /// A child of `parent` that its directory does not list, unlinked from
     /// the start.
     pub(crate) fn unnamed(parent: &Arc<Dentry>, name: &[u8], inode: Arc<dyn Inode>) -> Arc<Dentry> {
-        let dentry = Dentry::new(name.to_vec(), Some(parent.clone()), inode, false);
+        let dentry = Dentry::unlisted(parent, name, inode);
         dentry.unlinked.store(true, Ordering::Relaxed);
         dentry
+    }
+
+    /// A child of `parent` that its directory does not list, though nobody
+    /// removed it.
+    pub(crate) fn unlisted(
+        parent: &Arc<Dentry>,
+        name: &[u8],
+        inode: Arc<dyn Inode>,
+    ) -> Arc<Dentry> {
+        Dentry::new(name.to_vec(), Some(parent.clone()), inode, false)
     }
 
     /// A file with a name that is in no directory, and that is all it shows

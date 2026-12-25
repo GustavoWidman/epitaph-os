@@ -5,11 +5,11 @@ use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{mem::take, sync::atomic::Ordering};
 
 use handover::{
-    parts::{self, MountedFilesystem, NamedFile, Place},
+    parts::{self, Made, MountedFilesystem, NamedFile, Place},
     Bytes, Record, Why,
 };
 
-use super::no_memory;
+use super::{gone::Gone, no_memory};
 use crate::{
     dentry::Dentry,
     hold::Hold,
@@ -38,6 +38,7 @@ pub struct Arrived {
     namespace: Arc<MountNs>,
     names: Names,
     mounts: Vec<(u32, Arc<Mount>)>,
+    let_go: Vec<Vec<u8>>,
 }
 
 impl Arrived {
@@ -57,15 +58,38 @@ impl Arrived {
         let mut mounts = room(parts.len())?;
         let mut tree = room(parts.len())?;
         let mut groups = BTreeMap::new();
+        // Those whose place is gone, and all that are on one of them.
+        let mut out = Vec::new();
+        let mut let_go = Vec::new();
         for part in &parts {
-            let mount = make(part, &mut names, &mounts, files)?;
+            let (mount, place) = make(part, &mut names, &mounts, files)?;
+            let is_gone = place
+                .as_ref()
+                .is_some_and(|at| Gone::at(at.inode()).is_some());
+            let is_on_one = |place: &Place| out.contains(&place.mount);
+            mounts.push((part.number, mount.clone()));
+            if is_gone || part.place.as_ref().is_some_and(is_on_one) {
+                propagation::push(&mut out, part.number).map_err(no_memory)?;
+                let place = place.filter(|_| is_gone).zip(tree.first());
+                if let Some((place, bottom)) = place {
+                    let name = place.name_from(&root_of(bottom));
+                    propagation::push(&mut let_go, name).map_err(no_memory)?;
+                }
+                continue;
+            }
+            if let Some(place) = place {
+                if place.mount.is_under_one(&place.dentry) {
+                    return Err(Why::Value("two mounts in one place"));
+                }
+                mount.put(place);
+            }
             relate(&mount, part, &mut groups);
             if part.is_in_tree {
-                tree.push(mount.clone());
+                tree.push(mount);
             }
-            mounts.push((part.number, mount));
         }
         Ok(Arrived {
+            let_go,
             namespace: MountNs::arrived(&tree).map_err(no_memory)?,
             names,
             mounts,
@@ -92,6 +116,12 @@ impl Arrived {
     pub fn internal_mount(&self) -> Option<u64> {
         let mut mounted = self.names.mounted.iter();
         mounted.find_map(|(part, _)| part.internal)
+    }
+
+    /// Where there were mounts on files that are gone. They are in no tree any
+    /// more, with those that were on them.
+    pub fn let_go(&self) -> &[Vec<u8>] {
+        &self.let_go
     }
 
     /// The location that the last kernel had at `place`.
@@ -179,15 +209,15 @@ impl Names {
         let name = &part.name.0[..];
         let dentry = match directory {
             None => mounted.root.clone(),
-            Some(directory) if part.is_gone => {
-                let inode = part.inode.and_then(|inode| files.inode(filesystem, inode));
-                let inode = inode.ok_or(Why::Value("a file without a name that is not there"))?;
-                Dentry::unnamed(&directory, name, inode)
-            }
-            Some(directory) => directory.lookup(name).map_err(|err| match err {
-                Errno::ENOMEM => Why::NoMemory,
-                _ => Why::Value("a name that leads nowhere"),
-            })?,
+            Some(directory) => match (&part.made, part.is_gone) {
+                (Some(made), is_gone) => made_again(&directory, name, made, is_gone)?,
+                (None, true) => {
+                    let inode = part.inode.and_then(|inode| files.inode(filesystem, inode));
+                    let inode = inode.ok_or(Why::Value("a file without a name that is not there"));
+                    Dentry::unnamed(&directory, name, inode?)
+                }
+                (None, false) => named(&directory, name)?.ok_or(NO_NAME)?,
+            },
         };
         let is_it = |inode| dentry.inode().metadata().ino == inode;
         match part.inode.is_none_or(is_it) {
@@ -195,6 +225,45 @@ impl Names {
             false => Err(Why::Value("a name that leads to another file")),
         }
     }
+}
+
+const NO_NAME: Why = Why::Value("a name that leads nowhere");
+
+/// The file `name` in `directory`, if it is there.
+fn named(directory: &Arc<Dentry>, name: &[u8]) -> Result<Option<Arc<Dentry>>, Why> {
+    match directory.lookup(name) {
+        Ok(found) => Ok(Some(found)),
+        // The second is what `/proc` says of a process.
+        Err(Errno::ENOENT | Errno::ESRCH) => Ok(None),
+        Err(Errno::ENOMEM) => Err(Why::NoMemory),
+        Err(_) => Err(NO_NAME),
+    }
+}
+
+/// The same of a file that each kernel makes itself, or what is left of it if
+/// this one has none. The last one had none any more if it `is_gone`.
+fn made_again(
+    directory: &Arc<Dentry>,
+    name: &[u8],
+    made: &Made,
+    is_gone: bool,
+) -> Result<Arc<Dentry>, Why> {
+    let gone = Gone::new(made)?;
+    if !is_gone {
+        let kind = gone.metadata().file_type;
+        let found = named(directory, name)?.filter(|found| found.file_type() == kind);
+        if let Some(found) = found {
+            return Ok(found);
+        }
+        // Its process is there, so something is wrong here.
+        if made.is_of_process {
+            return Err(NO_NAME);
+        }
+    }
+    Ok(match made.is_removed {
+        true => Dentry::unnamed(directory, name, Arc::new(gone)),
+        false => Dentry::unlisted(directory, name, Arc::new(gone)),
+    })
 }
 
 const NO_FILESYSTEM: &str = "no such filesystem";
@@ -221,27 +290,29 @@ fn locate(
     })
 }
 
-/// The mount as the last kernel had it, on one of `mounts`.
+fn root_of(mount: &Arc<Mount>) -> Path {
+    Path {
+        mount: Hold::from(mount),
+        dentry: mount.root.clone(),
+    }
+}
+
+/// The mount as the last kernel had it, and its place on one of `mounts`.
 fn make(
     part: &parts::Mount,
     names: &mut Names,
     mounts: &[(u32, Arc<Mount>)],
     files: &dyn Files,
-) -> Result<Arc<Mount>, Why> {
+) -> Result<(Arc<Mount>, Option<Path>), Why> {
     let (mounted, _) = names.mounted(part.mounted, files)?;
     let root = names.dentry(part.root, files)?;
     let mount = Mount::numbered(part.id, mounted, root, MountFlags(part.flags), false);
     mount.kept_flags.store(part.kept_flags, Ordering::Relaxed);
     mount.expiring.store(part.is_expiring, Ordering::Relaxed);
     mount.lock(part.is_locked);
-    if let Some(place) = &part.place {
-        let at = locate(place, names, mounts, files)?;
-        if at.mount.is_under_one(&at.dentry) {
-            return Err(Why::Value("two mounts in one place"));
-        }
-        mount.put(at);
-    }
-    Ok(mount)
+    let place = part.place.as_ref();
+    let place = place.map(|place| locate(place, names, mounts, files));
+    Ok((mount, place.transpose()?))
 }
 
 /// Has the mount hear of the same changes as the last kernel had it.
