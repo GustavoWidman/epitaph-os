@@ -47,6 +47,7 @@ impl Host {
             model,
             hostfwd: Some((self.hostfwd, net::GUEST_PORT)),
             dns: Some(self.dns.port()),
+            has_others: matches!(model, net::Model::Virtio),
             ..Card::default()
         }
     }

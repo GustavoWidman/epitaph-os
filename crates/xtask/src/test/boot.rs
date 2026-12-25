@@ -763,6 +763,11 @@ impl Session {
         if boot.expected.iter().any(|test| test == PROXY_BENCH) {
             disks.extend(tap_args());
         }
+        if image == Image::Ktest {
+            // QEMU gives such a card no vectors.
+            let nic = "user,restrict=on,model=virtio-net-pci,mac=52:54:00:12:34:57";
+            disks.extend(["-nic", nic].map(str::to_string));
+        }
         let card = match image {
             // Its driver's tests need no more than the gateway.
             Image::Ktest => Some(Card {
@@ -1132,11 +1137,12 @@ impl Session {
                     }
                 }
                 if image.card().is_some() {
-                    if let Some(state) = line.strip_prefix("net: set_link ") {
-                        if matches!(state, "up" | "down") {
+                    if let Some(change) = line.strip_prefix("net: set_link ") {
+                        let (state, card) = change.split_once(' ').unwrap_or((change, "0"));
+                        if let ("up" | "down", Ok(card)) = (state, card.parse::<u8>()) {
                             let up = state == "up";
                             let cmd = format!(
-                                r#"{{"execute":"set_link","arguments":{{"name":"nic0","up":{up}}}}}"#
+                                r#"{{"execute":"set_link","arguments":{{"name":"nic{card}","up":{up}}}}}"#
                             );
                             if let Err(err) = self.monitor.connect().and_then(|mut m| m.run(&cmd)) {
                                 fatal = Some((err, now));

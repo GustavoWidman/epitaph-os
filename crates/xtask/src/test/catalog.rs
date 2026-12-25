@@ -720,6 +720,17 @@ impl Image {
         }
     }
 
+    /// Whether its machine has what the test `name` of its suite is about.
+    fn has_hardware_for(self, name: &str) -> bool {
+        match (self, name) {
+            // usb-net has no cable switch. Its QMP test removes the adapter.
+            (Self::UsbNet, "link") => false,
+            // Only the card of the net boot has others beside it.
+            (Self::E1000e | Self::Igb | Self::UsbNet, "vectors") => false,
+            _ => true,
+        }
+    }
+
     /// The files of the disk suite that it runs too.
     fn shared_tests(self) -> &'static [&'static str] {
         match self {
@@ -1758,8 +1769,7 @@ pub(crate) fn boots<'a>(
                 let mut expected: Vec<String> = suites
                     .of(image)
                     .iter()
-                    // usb-net has no cable switch. Its QMP test removes the adapter.
-                    .filter(|test| image != Image::UsbNet || test.name() != "link")
+                    .filter(|test| image.has_hardware_for(test.name()))
                     .map(|test| format!("{}::{}", image.as_str(), test.name()))
                     .collect();
                 if image == Image::Default && kernel == Kernel::Epitaph {
@@ -1948,6 +1958,29 @@ mod console_tests {
         let mut guest = Console::default();
         guest.include("nixos::vt_login");
         assert!(guest.screen && guest.keyboard() && guest.login);
+    }
+}
+
+#[cfg(test)]
+mod network_tests {
+    use super::*;
+
+    /// The boots with a network card share their scripts, and not all that
+    /// those need.
+    #[test]
+    fn a_network_boot_runs_what_its_card_can_do() {
+        let suites = Suites::load().expect("the suites");
+        let targets = [(Target::X86_64, Accel::Tcg)];
+        let boots = boots(&targets, &[Kernel::Epitaph], &[], &suites);
+        let runs = |name: &str| {
+            let has_it = |boot: &&Boot| boot.expected.iter().any(|test| test == name);
+            boots.iter().any(|boot| has_it(&boot))
+        };
+        for image in ["net", "e1000e", "igb", "usbnet"] {
+            assert!(runs(&format!("{image}::dhcp")), "{image}");
+            assert_eq!(runs(&format!("{image}::vectors")), image == "net");
+            assert_eq!(runs(&format!("{image}::link")), image != "usbnet");
+        }
     }
 }
 
