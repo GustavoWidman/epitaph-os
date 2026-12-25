@@ -263,7 +263,16 @@ impl Arrived {
             NEXT_MINOR.fetch_max(next.device, Ordering::Relaxed);
         }
         let tree = places::Arrived::build(record, &*self);
-        self.tree = Some(tree.map_err(|why| Error { part: "mount", why })?);
+        let tree = tree.map_err(|why| Error { part: "mount", why })?;
+        for name in tree.let_go() {
+            let name = String::from_utf8_lossy(name);
+            log!(
+                Warning,
+                "Epitaph has nothing at {}, so what was mounted there is gone",
+                name.escape_debug()
+            );
+        }
+        self.tree = Some(tree);
         Ok(())
     }
 

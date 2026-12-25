@@ -41,19 +41,19 @@ pub fn inode(inode: &Arc<dyn Inode>) -> Option<&ProcInode> {
 
 impl Written for Opened {
     fn why_not_left(&self) -> Option<&'static str> {
-        if self.inode.live().is_err() {
-            return Some("of a process that is gone");
-        }
         let net = self.opener.net.as_ref();
         let is_other = net.is_some_and(|net| *net != Net::INITIAL);
         is_other.then_some("of another network namespace")
     }
 
     fn is_in_pieces(&self) -> bool {
-        self.text.is_in_pieces()
+        self.text.is_in_pieces() && self.inode.live().is_ok()
     }
 
     fn leave(&self) -> Result<Left, Errno> {
+        if self.inode.live().is_err() {
+            return Ok(Left::default());
+        }
         let node = self.inode.node;
         let reading = match node.is_long() {
             true => self.text.leave_pieces(|from| self.piece(from)),
@@ -73,26 +73,35 @@ impl Written for memory_files::Opened {
     }
 
     fn is_in_pieces(&self) -> bool {
-        self.text.is_in_pieces()
+        self.text.is_in_pieces() && self.inode.live().is_ok()
     }
 
     fn leave(&self) -> Result<Left, Errno> {
         let memory = self.memory();
         let root = current().thread().fs().root();
-        let reading = match self.file {
-            pid::File::Maps | pid::File::NumaMaps | pid::File::Smaps => {
+        let is_gone = self.inode.live().is_err();
+        let is_table = matches!(
+            self.file,
+            pid::File::Maps | pid::File::NumaMaps | pid::File::Smaps
+        );
+        let reading = match is_table {
+            true if is_gone => return Ok(Left::default()),
+            true => {
                 let piece = |from| self.piece(memory.as_ref(), from, &root);
                 self.text.leave_pieces(piece)
             }
-            _ => self.text.leave(),
+            false => self.text.leave(),
+        };
+        // Nobody adds up the memory of one that is gone.
+        let is_sum = matches!(self.file, pid::File::SmapsRollup);
+        let of_memory = OfMemory {
+            is_there: memory.is_some(),
+            shows_frames: false,
+            auxv: crate::kexec::memory::bytes_of(&self.auxv)?,
         };
         Ok(Left {
             reading: reading?,
-            memory: Some(OfMemory {
-                is_there: memory.is_some(),
-                shows_frames: false,
-                auxv: crate::kexec::memory::bytes_of(&self.auxv)?,
-            }),
+            memory: (!is_gone || !is_sum).then_some(of_memory),
             ..Left::default()
         })
     }

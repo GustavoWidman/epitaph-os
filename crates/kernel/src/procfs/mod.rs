@@ -48,8 +48,8 @@ use abi::{Errno, Timespec};
 use cred::{Capability, NsKind};
 use net::conf::Whose;
 use vfs::{
-    notify::Identity, Access, Cred, Dev, DirEntry, FileOps, FileSystem, FileType, Inode, Metadata,
-    NameLock, NewNode, OpenFile, Path, PollEvents, PollHead, Result, SetAttr,
+    notify::Identity, places::Gone, Access, Cred, Dev, DirEntry, FileOps, FileSystem, FileType,
+    Inode, Metadata, NameLock, NewNode, OpenFile, Path, PollEvents, PollHead, Result, SetAttr,
 };
 
 use crate::{
@@ -432,6 +432,9 @@ impl ProcInode {
 /// for any other file.
 pub fn process_of(file: &OpenFile) -> Result<Arc<Process>> {
     let inode = file.path().ok_or(Errno::EBADF)?.inode().clone();
+    if let Some(gone) = Gone::at(&inode).filter(|_| inode.metadata().is_dir()) {
+        return Err(gone.error());
+    }
     let inode: Arc<dyn core::any::Any + Send + Sync> = inode;
     let inode = inode.downcast::<ProcInode>().map_err(|_| Errno::EBADF)?;
     match (inode.node, &inode.process) {
