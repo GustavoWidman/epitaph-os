@@ -15,8 +15,10 @@ use crate::{
     wire::{bits, choices, fields, Bytes, Field},
 };
 
+mod mounts;
 mod tmpfs;
 
+pub use mounts::*;
 pub use tmpfs::*;
 
 macro_rules! sections {
@@ -59,6 +61,11 @@ sections! {
     34 MemoryInodes "memory inodes" version 1,
     35 MemoryNames "memory names" version 1,
     36 MemoryAttributes "memory attributes" version 1,
+    37 KernelFilesystem "kernel filesystem" version 1,
+    38 MountedFilesystem "mounted filesystem" version 1,
+    39 NamedFile "named file" version 1,
+    40 Mount "mount" version 1,
+    41 NextNumbers "next numbers" version 1,
     79 Waiting "waiting bytes" version 1,
 }
 

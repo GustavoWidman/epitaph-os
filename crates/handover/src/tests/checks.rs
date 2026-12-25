@@ -1,6 +1,6 @@
 use alloc::{string::ToString, vec, vec::Vec};
 
-use super::sample;
+use super::{read, sample, written};
 use crate::{parts::*, Bytes, Record};
 
 /// What the checks say of a record after `change`.
@@ -597,12 +597,193 @@ fn names(record: &mut Record, section: usize) -> &mut Vec<MemoryName> {
     &mut record.memory_names[section].names
 }
 
+/// Of the second mount.
+fn place(record: &mut Record) -> &mut Place {
+    record.mounts[1].place.as_mut().unwrap()
+}
+
+fn next(record: &mut Record) -> &mut NextNumbers {
+    record.next_numbers.as_mut().unwrap()
+}
+
 fn file(object: u32) -> MemoryNode {
     MemoryNode::File(MemoryFile {
         len: 0,
         seals: 0,
         object,
     })
+}
+
+#[test]
+fn names_lead_to_files() {
+    let cases: [(&str, Damage); 22] = [
+        (
+            "kernel filesystem: the number of another filesystem",
+            |record| record.kernel_filesystems[0].number = 2,
+        ),
+        ("mounted filesystem: no such filesystem", |record| {
+            record.mounted_filesystems[2].filesystem = 4
+        }),
+        ("mounted filesystem: numbers out of order", |record| {
+            record.mounted_filesystems[1].number = 1
+        }),
+        ("named file: numbers out of order", |record| {
+            record.named_files.swap(1, 2)
+        }),
+        ("named file: no such filesystem", |record| {
+            record.named_files[0].mounted = 5
+        }),
+        (
+            "named file: an inode where there is none, or none",
+            |record| record.named_files[0].inode = None,
+        ),
+        (
+            "named file: an inode where there is none, or none",
+            |record| record.named_files[3].inode = Some(1),
+        ),
+        ("named file: a file that nothing leads to", |record| {
+            record.named_files[3].is_gone = true
+        }),
+        ("named file: a name without a directory", |record| {
+            record.named_files[0].is_gone = true
+        }),
+        ("named file: a name without a directory", |record| {
+            record.named_files[1].directory = 0
+        }),
+        ("named file: a name without a directory", |record| {
+            record.named_files[7].name.0.push(b'x')
+        }),
+        ("named file: no such name", |record| {
+            record.named_files[8].is_gone = false
+        }),
+        ("named file: no such name", |record| {
+            record.named_files[8].name.0.push(0)
+        }),
+        ("named file: no such name", |record| {
+            record.named_files[6].name.0.push(b'/')
+        }),
+        ("named file: no such name", |record| {
+            record.named_files[1].name.0.clear()
+        }),
+        ("named file: no such name", |record| {
+            record.named_files[1].name.0 = b"..".to_vec()
+        }),
+        ("named file: no such name", |record| {
+            record.named_files[1].name.0.push(b'/')
+        }),
+        ("named file: no such name", |record| {
+            record.named_files[1].name.0.push(0)
+        }),
+        ("named file: a file before its directory", |record| {
+            record.named_files[1].directory = 2
+        }),
+        ("named file: a file before its directory", |record| {
+            record.named_files[1].directory = 9
+        }),
+        ("named file: a directory of another filesystem", |record| {
+            record.named_files[5].directory = 1
+        }),
+        ("named file: a name in a directory that is gone", |record| {
+            record.named_files[5].is_gone = true;
+            record.named_files[6].is_gone = false
+        }),
+    ];
+    for (wanted, change) in cases {
+        assert_eq!(after(change), wanted);
+    }
+}
+
+#[test]
+fn mounts_make_a_tree() {
+    let cases: [(&str, Damage); 25] = [
+        ("mount: numbers out of order", |record| {
+            record.mounts.swap(1, 2)
+        }),
+        ("mount: no such filesystem", |record| {
+            record.mounts[1].mounted = 5
+        }),
+        ("mount: a mount of an internal filesystem", |record| {
+            record.mounts[0].mounted = 4
+        }),
+        ("mount: no such file", |record| record.mounts[1].root = 10),
+        ("mount: a file of another filesystem", |record| {
+            record.mounts[1].root = 1
+        }),
+        ("mount: no such flags", |record| record.mounts[1].flags = 16),
+        ("mount: no such flags", |record| {
+            record.mounts[1].kept_flags = 16
+        }),
+        ("mount: no such propagation", |record| {
+            record.mounts[1].peers = 5
+        }),
+        ("mount: no such propagation", |record| {
+            record.mounts[2].peers = 5
+        }),
+        ("mount: a tree without one bottom", |record| {
+            record.mounts[0].is_in_tree = false
+        }),
+        ("mount: a tree without one bottom", |record| {
+            record.mounts[2].place = None
+        }),
+        ("mount: a tree without one bottom", |record| {
+            record.mounts[3].is_in_tree = true
+        }),
+        ("mount: a place out of the tree", |record| {
+            record.mounts[1].is_in_tree = false
+        }),
+        ("mount: an id that is there twice", |record| {
+            record.mounts[1].id = record.mounts[3].id
+        }),
+        ("mount: an id that is there twice", |record| {
+            record.mounts[1].id = 0
+        }),
+        ("mount: a mount before the one below", |record| {
+            place(record).mount = 2
+        }),
+        ("mount: a mount before the one below", |record| {
+            place(record).mount = 3
+        }),
+        ("mount: no such mount", |record| place(record).mount = 0),
+        ("mount: no such mount", |record| {
+            *place(record) = Place { mount: 0, file: 8 }
+        }),
+        ("mount: no such file", |record| place(record).file = 10),
+        ("mount: a file of another filesystem", |record| {
+            place(record).file = 4
+        }),
+        ("mount: two mounts in one place", |record| {
+            record.mounts[2].place = record.mounts[1].place.clone()
+        }),
+        ("next numbers: a number that is taken", |record| {
+            next(record).mount = 24
+        }),
+        ("next numbers: a number that is taken", |record| {
+            next(record).group = 6
+        }),
+        ("next numbers: a number that is taken", |record| {
+            next(record).group = 5
+        }),
+    ];
+    for (wanted, change) in cases {
+        assert_eq!(after(change), wanted);
+    }
+    // Two may sit on one directory, one on the other.
+    let stacked = |record: &mut Record| {
+        record.mounts[2].place = Some(Place { mount: 2, file: 4 });
+    };
+    assert_eq!(after(stacked), "fits");
+}
+
+#[test]
+fn mounts_come_with_the_next_numbers() {
+    let mut record = sample::x86();
+    record.next_numbers = None;
+    let (bytes, sum) = written(&record);
+    let why = read(&bytes, sum).unwrap_err();
+    assert_eq!(why.to_string(), "next numbers: not there once");
+    record.mounts.clear();
+    let (bytes, sum) = written(&record);
+    assert_eq!(read(&bytes, sum), Ok(record));
 }
 
 /// Two directories that are in each other have a name each, and nobody finds

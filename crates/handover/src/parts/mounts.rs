@@ -1,0 +1,92 @@
+//! Mounts, what they show, and the names under which files were found.
+
+use crate::wire::{fields, Bytes};
+
+fields! {
+    /// A filesystem whose files the kernel makes itself, as `proc` does. The
+    /// next one makes them anew.
+    pub struct KernelFilesystem {
+        pub number: u32,
+        /// Its type as `/proc/mounts` has it.
+        pub kind: Bytes,
+        /// The device number, as `stat` shows it.
+        pub device: u64,
+        /// In the form that `mount` takes.
+        pub options: Bytes,
+    }
+
+    /// What a mount of a filesystem has in common with those that were made
+    /// from it.
+    pub struct MountedFilesystem {
+        pub number: u32,
+        /// Another one may have it too, as each `mount` of `devtmpfs` does.
+        pub filesystem: u32,
+        /// The first field of `/proc/mounts`, if `mount` was given one.
+        pub source: Option<Bytes>,
+        /// Nothing changes through any mount.
+        pub is_read_only: bool,
+        /// A directory may have left the part of it that a mount shows, so
+        /// that `..` leads out of that.
+        pub has_strays: bool,
+        /// It is in no tree: the kernel has it for files such as that of a
+        /// `memfd`.
+        pub is_internal: bool,
+    }
+
+    /// A file under one of its names, which a mount shows or a program has.
+    /// Each comes after the directory it is in.
+    pub struct NamedFile {
+        pub number: u32,
+        pub mounted: u32,
+        /// 0 for the root of the filesystem, which has no name.
+        pub directory: u32,
+        pub name: Bytes,
+        /// Nothing for one that the kernel makes itself.
+        pub inode: Option<u64>,
+        /// The name does not lead to the file, or not any more.
+        pub is_gone: bool,
+    }
+
+    /// Each comes after the one it is on. Of two on one mount the first is
+    /// the one that came first.
+    pub struct Mount {
+        pub number: u32,
+        /// Its id in `/proc/<pid>/mountinfo`.
+        pub id: u64,
+        pub mounted: u32,
+        /// The file that it shows at its place.
+        pub root: u32,
+        /// Nothing for the one at the bottom, and for one that is in no tree
+        /// any more and that a program still uses.
+        pub place: Option<Place>,
+        pub is_in_tree: bool,
+        /// `MNT_*` as `statfs` shows them, and those that stay whatever
+        /// `mount` says.
+        pub flags: u32,
+        pub kept_flags: u32,
+        /// It may not be taken off what it covers.
+        pub is_locked: bool,
+        /// `MNT_EXPIRE` marked it.
+        pub is_expiring: bool,
+        /// The group that it tells of changes, and the one that it only hears
+        /// from, or 0.
+        pub peers: u32,
+        pub master: u32,
+        pub is_unbindable: bool,
+    }
+
+    /// Where a file was found.
+    pub struct Place {
+        /// 0 for an internal file, whose mount nobody sees.
+        pub mount: u32,
+        pub file: u32,
+    }
+
+    /// The numbers that the next ones get. None is used twice.
+    pub struct NextNumbers {
+        pub mount: u64,
+        pub group: u32,
+        /// The minor number of a filesystem without a disk.
+        pub device: u32,
+    }
+}

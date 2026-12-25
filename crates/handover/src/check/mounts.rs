@@ -1,0 +1,171 @@
+//! Whether mounts make a tree, and what they show is there.
+
+use alloc::vec::Vec;
+
+use super::{each, find, list_of, rising, Checked};
+use crate::{
+    order::sort_by_key,
+    parts::{Mount, MountedFilesystem, NamedFile, NextNumbers, Place},
+    section::Section,
+    Error, Record, Why,
+};
+
+/// All `MNT_*` of a mount that `statfs` shows.
+const FLAGS: u32 = 0x3c0f;
+const NO_FILESYSTEM: &str = "no such filesystem";
+const NO_FILE: &str = "no such file";
+
+pub fn check(record: &Record) -> Result<(), Error> {
+    rising(&record.kernel_filesystems, |at| at.number)?;
+    each(&record.kernel_filesystems, |at| {
+        match is_disk_or_memory(record, at.number) {
+            true => Err("the number of another filesystem"),
+            false => Ok(()),
+        }
+    })?;
+    rising(&record.mounted_filesystems, |at| at.number)?;
+    each(&record.mounted_filesystems, |at| {
+        let has = is_disk_or_memory(record, at.filesystem) || is_made(record, at.filesystem);
+        has.then_some(()).ok_or(NO_FILESYSTEM)
+    })?;
+    rising(&record.named_files, |file| file.number)?;
+    each(&record.named_files, |file| check_file(record, file))?;
+    rising(&record.mounts, |mount| mount.number)?;
+    each(&record.mounts, |mount| check_mount(record, mount))?;
+    check_once(record)?;
+    each(record.next_numbers.as_slice(), |next| {
+        check_next(record, next)
+    })
+}
+
+/// Whether a filesystem of a disk or in memory has this number.
+fn is_disk_or_memory(record: &Record, number: u32) -> bool {
+    find(&record.disk_filesystems, |at| at.number, number).is_some()
+        || find(&record.memory_filesystems, |at| at.number, number).is_some()
+}
+
+/// Whether the kernel makes the files of the filesystem itself.
+fn is_made(record: &Record, number: u32) -> bool {
+    find(&record.kernel_filesystems, |at| at.number, number).is_some()
+}
+
+fn mounted(record: &Record, number: u32) -> Result<&MountedFilesystem, &'static str> {
+    find(&record.mounted_filesystems, |at| at.number, number).ok_or(NO_FILESYSTEM)
+}
+
+fn named(record: &Record, number: u32) -> Result<&NamedFile, &'static str> {
+    find(&record.named_files, |at| at.number, number).ok_or(NO_FILE)
+}
+
+fn check_file(record: &Record, file: &NamedFile) -> Checked {
+    let mounted = mounted(record, file.mounted)?;
+    if file.inode.is_none() != is_made(record, mounted.filesystem) {
+        return Err("an inode where there is none, or none");
+    }
+    if file.is_gone && file.inode.is_none() {
+        return Err("a file that nothing leads to");
+    }
+    let name = &file.name.0[..];
+    if file.directory == 0 {
+        return match name.is_empty() && !file.is_gone {
+            true => Ok(()),
+            false => Err("a name without a directory"),
+        };
+    }
+    // That of a `memfd` is whatever a program says.
+    let may_have_slash = mounted.is_internal && file.is_gone;
+    let is_of_none = |byte: &u8| *byte == 0 || (*byte == b'/' && !may_have_slash);
+    if matches!(name, b"" | b"." | b"..") || name.iter().any(is_of_none) {
+        return Err("no such name");
+    }
+    if file.directory >= file.number {
+        return Err("a file before its directory");
+    }
+    let directory = named(record, file.directory)?;
+    if directory.mounted != file.mounted {
+        return Err("a directory of another filesystem");
+    }
+    match directory.is_gone && !file.is_gone {
+        true => Err("a name in a directory that is gone"),
+        false => Ok(()),
+    }
+}
+
+fn check_mount(record: &Record, mount: &Mount) -> Checked {
+    let shown = mounted(record, mount.mounted)?;
+    if shown.is_internal {
+        return Err("a mount of an internal filesystem");
+    }
+    if named(record, mount.root)?.mounted != mount.mounted {
+        return Err("a file of another filesystem");
+    }
+    if (mount.flags | mount.kept_flags) & !FLAGS != 0 {
+        return Err("no such flags");
+    }
+    if mount.peers != 0 && (mount.is_unbindable || mount.peers == mount.master) {
+        return Err("no such propagation");
+    }
+    let is_bottom = record.mounts.first().is_some_and(|first| first == mount);
+    let Some(place) = &mount.place else {
+        return match mount.is_in_tree == is_bottom {
+            true => Ok(()),
+            false => Err("a tree without one bottom"),
+        };
+    };
+    if place.mount >= mount.number {
+        return Err("a mount before the one below");
+    }
+    let below = check_place(record, place)?.ok_or("no such mount")?;
+    match below.is_in_tree && mount.is_in_tree {
+        true => Ok(()),
+        false => Err("a place out of the tree"),
+    }
+}
+
+/// Whether the place is there. Returns its mount if it has one.
+fn check_place<'a>(record: &'a Record, place: &Place) -> Result<Option<&'a Mount>, &'static str> {
+    let file = named(record, place.file)?;
+    if place.mount == 0 {
+        return match mounted(record, file.mounted)?.is_internal {
+            true => Ok(None),
+            false => Err("no such mount"),
+        };
+    }
+    let mount = find(&record.mounts, |at| at.number, place.mount).ok_or("no such mount")?;
+    match mount.mounted == file.mounted {
+        true => Ok(Some(mount)),
+        false => Err("a file of another filesystem"),
+    }
+}
+
+/// Whether no two mounts have one id or one place.
+fn check_once(record: &Record) -> Result<(), Error> {
+    let wrong = |why: Why| why.of(Mount::NAME);
+    let mut ids: Vec<u64> = list_of(record.mounts.len()).map_err(wrong)?;
+    ids.extend(record.mounts.iter().map(|mount| mount.id));
+    sort_by_key(&mut ids, |id| *id);
+    if ids.first() == Some(&0) || !ids.is_sorted_by(|one, next| one < next) {
+        return Err(wrong(Why::Value("an id that is there twice")));
+    }
+    let mut places = list_of(record.mounts.len()).map_err(wrong)?;
+    let taken = record
+        .mounts
+        .iter()
+        .filter_map(|mount| mount.place.as_ref());
+    places.extend(taken.map(|place| (place.mount, place.file)));
+    sort_by_key(&mut places, |place| *place);
+    match places.is_sorted_by(|one, next| one < next) {
+        true => Ok(()),
+        false => Err(wrong(Why::Value("two mounts in one place"))),
+    }
+}
+
+fn check_next(record: &Record, next: &NextNumbers) -> Checked {
+    let is_free = |mount: &Mount| {
+        mount.id < next.mount && mount.peers < next.group && mount.master < next.group
+    };
+    match record.mounts.iter().all(is_free) {
+        true => Ok(()),
+        false => Err("a number that is taken"),
+    }
+}

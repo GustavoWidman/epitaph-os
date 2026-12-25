@@ -571,6 +571,83 @@ fn files() -> Vec<File> {
     numbered.map(file).collect()
 }
 
+fn mounted_filesystems() -> Vec<MountedFilesystem> {
+    let of = |number, filesystem, source: Option<&[u8]>| MountedFilesystem {
+        number,
+        filesystem,
+        source: source.map(bytes),
+        is_read_only: number == 1,
+        has_strays: number == 3,
+        is_internal: number == 4,
+    };
+    vec![
+        of(1, 1, Some(b"/dev/vda1")),
+        of(2, 2, None),
+        of(3, 3, Some(b"proc")),
+        of(4, 2, None),
+    ]
+}
+
+/// `/run/b` in memory, a directory on the disk whose name is gone, and a file
+/// of the kernel that never had one.
+fn named_files() -> Vec<NamedFile> {
+    let file = |number, mounted, directory, name, inode| NamedFile {
+        number,
+        mounted,
+        directory,
+        name: bytes(name),
+        inode,
+        is_gone: matches!(number, 7 | 9),
+    };
+    vec![
+        file(1, 2, 0, b"", Some(1)),
+        file(2, 2, 1, b"run", Some(3)),
+        file(3, 2, 2, b"b", Some(2)),
+        file(4, 3, 0, b"", None),
+        file(5, 1, 0, b"", Some(2)),
+        file(6, 1, 5, b"srv", Some(12)),
+        file(7, 1, 6, b"www", Some(77)),
+        file(8, 4, 0, b"", Some(1)),
+        file(9, 4, 8, b"memfd:x/y", Some(5)),
+    ]
+}
+
+/// A tree of three, and one that is out of it.
+fn mounts() -> Vec<Mount> {
+    let on = |mount, file| Some(Place { mount, file });
+    let mount = |number, mounted, root, place| Mount {
+        number,
+        id: 20 + u64::from(number),
+        mounted,
+        root,
+        place,
+        is_in_tree: number < 4,
+        flags: 0x1006,
+        kept_flags: 6,
+        is_locked: number == 3,
+        is_expiring: number == 2,
+        peers: 0,
+        master: 0,
+        is_unbindable: false,
+    };
+    vec![
+        Mount {
+            peers: 5,
+            ..mount(1, 2, 1, None)
+        },
+        Mount {
+            is_unbindable: true,
+            ..mount(2, 3, 4, on(1, 2))
+        },
+        Mount {
+            peers: 6,
+            master: 5,
+            ..mount(3, 1, 7, on(1, 3))
+        },
+        mount(4, 1, 5, None),
+    ]
+}
+
 /// All but the registers.
 fn machine_and_program() -> Record {
     let (filesystem, memory_inodes, memory_names, memory_attributes) = memory_filesystem();
@@ -681,6 +758,20 @@ fn machine_and_program() -> Record {
         memory_inodes,
         memory_names,
         memory_attributes,
+        kernel_filesystems: vec![KernelFilesystem {
+            number: 3,
+            kind: bytes(b"proc"),
+            device: 0x1c,
+            options: bytes(b"hidepid=2"),
+        }],
+        mounted_filesystems: mounted_filesystems(),
+        named_files: named_files(),
+        mounts: mounts(),
+        next_numbers: Some(NextNumbers {
+            mount: 25,
+            group: 7,
+            device: 29,
+        }),
         waiting: vec![Waiting {
             holder: Holder::pipe(1),
             part: 0,
