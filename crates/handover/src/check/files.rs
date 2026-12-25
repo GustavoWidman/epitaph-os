@@ -22,7 +22,7 @@ const LAST_BYTE: u64 = i64::MAX as u64;
 const ACCESS: u32 = 0o3;
 const READ_AND_WRITE: u32 = 0o2;
 /// The highest number of an error.
-const ERRORS: u32 = 4095;
+pub(super) const ERRORS: u32 = 4095;
 /// All `IN_*` of an event that a watch may ask for.
 const EVENTS: u32 = 0xfff;
 /// `IN_EXCL_UNLINK` and `IN_ONESHOT`, which a watch keeps besides.
@@ -133,7 +133,7 @@ fn check_file(record: &Record, file: &File) -> Checked {
         // Whoever has it is looked for with the serial numbers.
         To::PidFd(_) => Ok(()),
         // Each has one file, which is looked for with the sockets.
-        To::Unix(_) => Ok(()),
+        To::Unix(_) | To::UdpSocket(_) => Ok(()),
         To::Node(node) => check_node(record, node),
         To::Written(written) => {
             // It goes by who opened it.
@@ -200,6 +200,7 @@ pub(super) fn is_node(record: &Record, number: u32) -> Checked {
         | To::Epoll(_)
         | To::PidFd(_)
         | To::TcpSocket(_)
+        | To::UdpSocket(_)
         | To::Unix(_)
         | To::Watcher(_) => Err("a file without a place"),
     }
@@ -217,6 +218,7 @@ fn watcher(record: &Record, number: u32) -> Result<&Watcher, &'static str> {
         | To::Epoll(_)
         | To::PidFd(_)
         | To::TcpSocket(_)
+        | To::UdpSocket(_)
         | To::Unix(_)
         | To::Node(_)
         | To::Written(_) => Err("a file that watches nothing"),
@@ -309,6 +311,7 @@ fn check_text(record: &Record, own: &Unread) -> Checked {
         | To::Epoll(_)
         | To::PidFd(_)
         | To::TcpSocket(_)
+        | To::UdpSocket(_)
         | To::Unix(_)
         | To::Node(_)
         | To::Watcher(_) => Err("a text of another file"),

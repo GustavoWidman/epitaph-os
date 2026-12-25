@@ -11,6 +11,7 @@
 //!
 //! A [`tunnel`] has sockets of its own, which hand it what comes.
 
+pub mod record;
 pub mod tunnel;
 
 use alloc::{
@@ -20,6 +21,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
+    ffi::CStr,
     mem,
     net::{IpAddr, SocketAddr},
     time::Duration,
@@ -273,6 +275,13 @@ pub struct UdpSocket {
     buffer: SendBuffer,
 }
 
+fn protocol_name(family: Family) -> &'static CStr {
+    match family {
+        Family::V4 => c"UDP",
+        Family::V6 => c"UDPv6",
+    }
+}
+
 /// Puts `more` behind `data`, with room for as much again if it has to move.
 fn join(data: &mut Bytes, more: &[u8]) {
     let taken = data.append(more);
@@ -312,9 +321,27 @@ impl UdpSocket {
 
     pub fn new(family: Family, owner: Owner, net: NetNs) -> Arc<UdpSocket> {
         let group = PacketFilters::current();
+        UdpSocket::opened(family, owner, net, group, super::supplementary_groups())
+    }
+
+    /// A socket whose opener is in `group` and has the supplementary `groups`.
+    pub fn opened(
+        family: Family,
+        owner: Owner,
+        net: NetNs,
+        group: Arc<PacketFilters>,
+        groups: Option<Arc<[u32]>>,
+    ) -> Arc<UdpSocket> {
         Arc::new_cyclic(|me| UdpSocket {
-            groups: super::supplementary_groups(),
-            ..UdpSocket::bare(me, family, owner, (Net::clone(&net), Some(net)), group)
+            groups,
+            ..UdpSocket::bare(
+                me,
+                family,
+                owner,
+                (Net::clone(&net), Some(net)),
+                group,
+                socket_inode(protocol_name(family)),
+            )
         })
     }
 
@@ -326,6 +353,7 @@ impl UdpSocket {
         owner: Owner,
         (net, hold): (Net, Option<NetNs>),
         group: Arc<PacketFilters>,
+        inode: OwnedInode,
     ) -> UdpSocket {
         let head = Arc::new(Head::new());
         UdpSocket {
@@ -358,10 +386,7 @@ impl UdpSocket {
                 pending: None,
                 next_id: 0,
             }),
-            inode: socket_inode(match family {
-                Family::V4 => c"UDP",
-                Family::V6 => c"UDPv6",
-            }),
+            inode,
             buffer: SendBuffer::new(&head),
             head,
         }

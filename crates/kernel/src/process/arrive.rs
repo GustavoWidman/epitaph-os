@@ -45,7 +45,7 @@ use crate::{
     cgroup::record::Making,
     eventfd,
     fs::{nameless, places},
-    inet::tcp::{self, TcpSocket},
+    inet::{tcp, udp},
     ipc::sem::Undo,
     kexec::memory::list_of,
     mm::{
@@ -58,7 +58,6 @@ use crate::{
     pidfd::record::Targets,
     sched::{self, Task},
     terminal::job,
-    timerfd::TimerFd,
     vdso,
 };
 
@@ -91,8 +90,7 @@ pub struct Entered {
     processes: Vec<Arc<Process>>,
     /// They run once they are woken.
     pub threads: Vec<Arc<Task>>,
-    timers: Vec<Arc<TimerFd>>,
-    sockets: Numbered<Arc<TcpSocket>>,
+    waiting: files::Waiting,
 }
 
 impl Arrived {
@@ -107,12 +105,10 @@ impl Arrived {
             why,
         })?;
         self.bring_in_locked();
-        let (timers, sockets) = self.behind.into_waiting();
         Ok(Entered {
             processes: self.processes,
             threads: self.threads,
-            timers,
-            sockets,
+            waiting: self.behind.into_waiting(),
         })
     }
 
@@ -198,7 +194,8 @@ impl Entered {
         for (process, _) in all() {
             process.go_on_with_timers();
         }
-        self.timers.iter().for_each(|timer| timer.go_on());
+        let timers = self.waiting.timers.0.iter();
+        timers.for_each(|(_, timer)| timer.go_on());
         // The sockets have to be there, as whoever sends to one that is not
         // gets told that there is none.
         if record.routing.is_some() {
@@ -207,8 +204,10 @@ impl Entered {
             }
         }
         if let Some(network) = &record.network {
-            tcp::record::go_on(&self.sockets.0, net::Instant(network.quiet_since));
+            let quiet = net::Instant(network.quiet_since);
+            tcp::record::go_on(&self.waiting.tcp_sockets.0, quiet);
         }
+        udp::record::go_on(record, &self.waiting.udp_sockets.0);
     }
 }
 

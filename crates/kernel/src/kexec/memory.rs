@@ -91,11 +91,15 @@ pub fn gather<T: Clone>(
     }
 }
 
-/// A copy of `bytes` for a record.
-pub fn bytes_of(bytes: &[u8]) -> Result<Bytes, Errno> {
+pub fn copy_of(bytes: &[u8]) -> Result<Vec<u8>, Errno> {
     let mut copy = list_of(bytes.len())?;
     copy.extend_from_slice(bytes);
-    Ok(Bytes(copy))
+    Ok(copy)
+}
+
+/// A copy of `bytes` for a record.
+pub fn bytes_of(bytes: &[u8]) -> Result<Bytes, Errno> {
+    copy_of(bytes).map(Bytes)
 }
 
 /// The next `len` of `bytes`, in one piece. The kernel before counted the

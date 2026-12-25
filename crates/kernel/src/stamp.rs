@@ -88,6 +88,18 @@ impl TryFrom<&StampOptions> for Stamps {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Last(Option<Option<Duration>>);
 
+impl Last {
+    /// The time in nanoseconds.
+    pub fn recorded(self) -> Option<Option<u64>> {
+        let Self(last) = self;
+        last.map(|came| came.map(time::nanos))
+    }
+
+    pub fn arrived(left: Option<Option<u64>>) -> Self {
+        Self(left.map(|came| came.map(Duration::from_nanos)))
+    }
+}
+
 /// Whether `cmd` is `SIOCGSTAMP` or a relative. The old and the new ones
 /// both give two 64-bit words.
 pub fn is_ioctl(cmd: u32) -> bool {

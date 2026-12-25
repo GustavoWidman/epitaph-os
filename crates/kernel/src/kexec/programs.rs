@@ -75,6 +75,10 @@ const COSTS: Costs = Costs {
     pipe_page: PAGE + 32,
     // With its place in the epoll, at the file, and among those who wait.
     interest: 512,
+    // The same as for one of TCP.
+    udp_socket: 2560,
+    // With its place in a queue that may be twice as long.
+    datagram: 768,
     unix_socket: 1024,
     // With its place in the queue and the name of who sent it.
     message: 512,

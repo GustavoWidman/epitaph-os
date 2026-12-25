@@ -12,6 +12,7 @@ use core::{
     sync::atomic::Ordering,
     time::Duration,
 };
+use handover::parts::JoinedGroup;
 use net::{
     ip::Datagram,
     multicast::{Limits, Refused, Told},
@@ -24,8 +25,14 @@ use net::{
 
 pub use net::multicast::{Change, Filter};
 
-use super::{kernel_instant, now, settings::Settings};
+use super::{
+    kernel_instant, now,
+    record::{host, host_again},
+    settings::Settings,
+};
 use crate::{
+    kexec::memory::{list_of, push},
+    log,
     namespace::Net,
     netdev::{ethernet, Kind, LOOPBACK},
     procfs::Key,
@@ -37,6 +44,12 @@ use crate::{
 /// How long the timer leaves the CPU to others when more is due than it does
 /// at a time.
 const PAUSE: Duration = Duration::from_millis(1);
+
+const NO_LIMITS: Limits = Limits {
+    groups: usize::MAX,
+    sources: usize::MAX,
+    memory: usize::MAX,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
@@ -147,13 +160,24 @@ impl Memberships {
             sources: limit(settings, group.is_ipv6()),
             memory: load(&settings.optmem_max),
         };
+        self.change_within(net, socket, (index, group), change, &limits)
+    }
+
+    fn change_within(
+        &self,
+        net: &Net,
+        socket: u64,
+        (index, group): (u32, IpAddr),
+        change: Change,
+        limits: &Limits,
+    ) -> Result<(), Errno> {
         let at = now();
         let joined = {
             let mut state = self.0.lock();
             let key = (index, group);
             let changed = state
                 .held
-                .change(socket, key, change, &limits, at)
+                .change(socket, key, change, limits, at)
                 .map_err(errno)?;
             state.arm(net, at);
             changed
@@ -163,6 +187,65 @@ impl Memberships {
         }
         refresh(net, index);
         Ok(())
+    }
+
+    /// The groups that `socket` is in, in their order.
+    pub fn recorded(&self, socket: u64) -> Result<Vec<JoinedGroup>, Errno> {
+        let mut all = Vec::new();
+        let mut last = None;
+        loop {
+            // Nothing takes memory under the lock, so it is asked for the length
+            // first.
+            let next = |last| {
+                let state = self.0.lock();
+                let (key, filter) = state.held.group_after(socket, last)?;
+                Some((key, filter.include, filter.sources.len()))
+            };
+            let Some(((interface, group), is_include, count)) = next(last) else {
+                return Ok(all);
+            };
+            let mut sources = list_of(count)?;
+            let state = self.0.lock();
+            let filter = state.held.group_after(socket, last);
+            let of_filter = filter.map_or(&[][..], |(_, filter)| &filter.sources);
+            if of_filter.len() != count {
+                return Err(Errno::EAGAIN);
+            }
+            sources.extend(of_filter.iter().map(|source| host(*source)));
+            drop(state);
+            let joined = JoinedGroup {
+                interface,
+                group: host(group),
+                is_include,
+                sources,
+            };
+            push(&mut all, joined)?;
+            last = Some((interface, group));
+        }
+    }
+
+    /// Has `socket` be in a group that it was in under the last kernel, whatever
+    /// the limits are by now.
+    pub fn join_again(&self, net: &Net, socket: u64, left: &JoinedGroup) {
+        let JoinedGroup {
+            interface,
+            group,
+            is_include,
+            sources,
+        } = left;
+        let filter = Filter {
+            include: *is_include,
+            sources: sources.iter().map(host_again).collect(),
+        };
+        let place = (*interface, host_again(group));
+        let change = Change::Join(filter);
+        if let Err(errno) = self.change_within(net, socket, place, change, &NO_LIMITS) {
+            let (index, group) = place;
+            log!(
+                Warning,
+                "network: socket:[{socket}] is no longer in the group {group} on interface {index}: {errno:?}"
+            );
+        }
     }
 
     pub fn close(&self, net: &Net, socket: u64) {

@@ -1,6 +1,6 @@
 use alloc::{string::ToString, vec, vec::Vec};
 
-use super::{read, sample, tcp, written};
+use super::{read, sample, tcp, udp, written};
 use crate::{
     parts::*,
     waiting::{Writer, PART},
@@ -32,6 +32,7 @@ fn with_waiting(len: usize, piece: usize) -> Record {
     sockets.for_each(|socket| socket.waiting = 0);
     record.waiting = parts;
     record.tcp_connections.iter_mut().for_each(tcp::empty);
+    udp::empty(&mut record);
     record
 }
 

@@ -320,11 +320,7 @@ fn only_an_open_connection_has_a_file() {
     assert_eq!(orphan, wanted);
     let orphan = after(|record| {
         record.tcp_connections[0].stage = TcpStage::Orphan;
-        let last = record.files.pop().unwrap().number;
-        let tables = &mut record.descriptors;
-        tables
-            .iter_mut()
-            .for_each(|table| table.descriptors.retain(|at| at.file != last));
+        record.files.retain(|file| file.to != To::TcpSocket(3));
     });
     assert_eq!(orphan, "fits");
 }

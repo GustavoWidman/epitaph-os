@@ -12,8 +12,8 @@ use core::{
 
 use handover::{
     parts::{
-        Address, HoldMarks, Host, MulticastOptions, Nameless, Network, PortRights, SocketOptions,
-        Switches, Tells as Told,
+        Address, DatagramArrival, HoldMarks, Host, MulticastOptions, Nameless, Network, PortRights,
+        SocketOptions, Switches, Tells as Told,
     },
     Why,
 };
@@ -23,7 +23,7 @@ use vfs::{OwnedInode, SetAttr};
 use super::{
     multicast,
     ports::{Hold, Rights},
-    secret, sent_key, BufferSize, Common, Discover, Family, Owner, Tells,
+    secret, sent_key, Arrival, BufferSize, Common, Discover, Family, Owner, Tells,
 };
 use crate::{
     fs::nameless::kept_socket_inode,
@@ -402,6 +402,66 @@ impl Common {
             *is_on = on.contains(switch);
         }
         Ok(options)
+    }
+}
+
+impl Arrival {
+    pub fn recorded(&self) -> DatagramArrival {
+        let Self {
+            to,
+            port,
+            priority,
+            mark,
+            drops,
+            index,
+            ttl,
+            tos,
+            segment,
+            fragment,
+            at,
+        } = *self;
+        DatagramArrival {
+            to: host(to),
+            port,
+            priority,
+            mark,
+            drops,
+            interface: index,
+            hops: ttl,
+            type_of_service: tos,
+            segment,
+            fragment,
+            at: at.map(nanos),
+        }
+    }
+
+    pub fn arrived(left: &DatagramArrival) -> Self {
+        let DatagramArrival {
+            to,
+            port,
+            priority,
+            mark,
+            drops,
+            interface,
+            hops,
+            type_of_service,
+            segment,
+            fragment,
+            at,
+        } = left;
+        Self {
+            to: host_again(to),
+            port: *port,
+            priority: *priority,
+            mark: *mark,
+            drops: *drops,
+            index: *interface,
+            ttl: *hops,
+            tos: *type_of_service,
+            segment: *segment,
+            fragment: *fragment,
+            at: at.map(Duration::from_nanos),
+        }
     }
 }
 

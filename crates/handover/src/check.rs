@@ -27,6 +27,7 @@ mod log;
 mod mounts;
 mod routes;
 mod tmpfs;
+mod udp;
 
 const PAGE: u64 = PAGE_SIZE as u64;
 /// How many epolls may be around another.
@@ -80,6 +81,7 @@ impl Record {
         autofs::check(self)?;
         self.check_files_of_sockets()?;
         self.check_sockets()?;
+        udp::check(self)?;
         each(&self.processes, |process| self.check_process(process))?;
         self.check_who_has_threads()?;
         each(&self.threads, |thread| self.check_thread(thread))?;
@@ -119,13 +121,16 @@ impl Record {
             && self.tcp_sockets.is_empty()
             && self.tcp_connections.is_empty()
             && self.tcp_closed.is_empty()
+            && self.udp_sockets.is_empty()
             && self.waiting.is_empty()
             && self.epolls.is_empty()
             && self.interests.is_empty()
             && self.timers.is_empty()
             && self.gone.is_empty()
             && self.unix_sockets.is_empty()
-            && self.messages.is_empty();
+            && self.messages.is_empty()
+            && self.datagrams.is_empty()
+            && self.sent_datagrams.is_empty();
         if !has_none {
             return Err(Why::Value("something of a program").of("record"));
         }
@@ -196,6 +201,7 @@ impl Record {
             | To::EventFd(_)
             | To::TimerFd(_)
             | To::TcpSocket(_)
+            | To::UdpSocket(_)
             | To::Signals(_)
             | To::Epoll(_)
             | To::PidFd(_)

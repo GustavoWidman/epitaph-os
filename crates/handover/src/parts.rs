@@ -12,12 +12,14 @@
 mod interfaces;
 mod routes;
 mod tcp;
+mod udp;
 
 use alloc::vec::Vec;
 
 pub use interfaces::*;
 pub use routes::*;
 pub use tcp::*;
+pub use udp::*;
 
 use crate::{
     section::{self, Section},
@@ -100,10 +102,11 @@ sections! {
     72 TcpSocket "tcp socket" version 3,
     73 TcpConnection "tcp connection" version 1,
     74 TcpClosed "closed tcp connection" version 1,
+    77 UdpSocket "udp socket" version 1,
     20 Epoll "epoll" version 1,
     21 UnixSocket "UNIX socket" version 1,
     8 Credentials "credentials" version 1,
-    7 File "file" version 9,
+    7 File "file" version 10,
     13 Handlers "signal handlers" version 1,
     14 Places "places" version 2,
     15 Descriptors "descriptors" version 1,
@@ -124,6 +127,8 @@ sections! {
     28 Gone "something that is gone" version 3,
     29 Interests "interests" version 1,
     30 Messages "messages" version 1,
+    78 Datagrams "datagrams" version 1,
+    80 SentDatagram "sent datagram" version 1,
     11 X86Registers "x86_64 registers" version 2,
     12 Aarch64Registers "aarch64 registers" version 2,
     34 MemoryInodes "memory inodes" version 1,
@@ -1216,6 +1221,7 @@ choices! {
         7 => PidFd(u64),
         8 => Unix(u32),
         16 => TcpSocket(u32),
+        17 => UdpSocket(u32),
         32 => Node(Node),
         33 => Watcher(Watcher),
         34 => Written(Written),
