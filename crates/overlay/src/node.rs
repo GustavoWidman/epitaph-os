@@ -487,6 +487,28 @@ impl Node {
         self.shared.number(fs, ino, is_dir, self.made)
     }
 
+    /// The metadata of the file, whose attributes are those of `meta`.
+    fn metadata_of(&self, body: &Body, mut meta: Metadata) -> Metadata {
+        (_, meta.ino) = self.number(body, meta.ino);
+        if body.gone {
+            meta.nlink = 0;
+        } else if meta.is_dir() && body.is_merged() {
+            // Nobody counted the directories in it.
+            meta.nlink = 1;
+        }
+        if let Some(links) = body.indexed {
+            meta.nlink = links;
+        }
+        if meta.file_type == FileType::Regular && (body.lower.len() > 1 || body.lazy.is_some()) {
+            // The file with the attributes has no room on the disk.
+            let data = body.data().map(Real::metadata);
+            meta.blocks = data.map_or(meta.size.div_ceil(512), |data| data.blocks);
+        } else if !body.whole {
+            meta.blocks = body.data().map_or(0, |data| data.metadata().blocks);
+        }
+        meta
+    }
+
     /// What holds the data of the file.
     fn data(&self) -> Result<Arc<dyn Inode>> {
         let body = self.body.read();
@@ -600,25 +622,12 @@ impl Inode for Node {
 
     fn metadata(&self) -> Metadata {
         let body = self.body();
-        let mut meta = body.top().metadata();
-        (_, meta.ino) = self.number(&body, meta.ino);
-        if body.gone {
-            meta.nlink = 0;
-        } else if meta.is_dir() && body.is_merged() {
-            // Nobody counted the directories in it.
-            meta.nlink = 1;
-        }
-        if let Some(links) = body.indexed {
-            meta.nlink = links;
-        }
-        if meta.file_type == FileType::Regular && (body.lower.len() > 1 || body.lazy.is_some()) {
-            // The file with the attributes has no room on the disk.
-            let data = body.data().map(Real::metadata);
-            meta.blocks = data.map_or(meta.size.div_ceil(512), |data| data.blocks);
-        } else if !body.whole {
-            meta.blocks = body.data().map_or(0, |data| data.metadata().blocks);
-        }
-        meta
+        self.metadata_of(&body, body.top().metadata())
+    }
+
+    fn metadata_to_show(&self) -> Metadata {
+        let body = self.body();
+        self.metadata_of(&body, body.top().metadata_to_show())
     }
 
     fn refresh(&self, mask: u32, how: Refresh) -> Result<Shown> {

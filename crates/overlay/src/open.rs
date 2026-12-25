@@ -217,6 +217,10 @@ impl Inode for View {
         self.node.metadata()
     }
 
+    fn metadata_to_show(&self) -> Metadata {
+        self.node.metadata_to_show()
+    }
+
     fn refresh(&self, mask: u32, how: Refresh) -> Result<Shown> {
         self.node.refresh(mask, how)
     }

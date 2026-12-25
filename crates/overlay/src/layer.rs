@@ -50,6 +50,11 @@ impl Real {
         self.layer.root.shown(self.inode.metadata())
     }
 
+    /// [`Real::metadata`] for a program to see.
+    pub fn metadata_to_show(&self) -> Metadata {
+        self.layer.root.shown(self.inode.metadata_to_show())
+    }
+
     /// Whether `cred` may use the file in the ways `access` says.
     pub fn permits(&self, cred: &Cred, access: Access) -> Result<()> {
         let root = &self.layer.root;
