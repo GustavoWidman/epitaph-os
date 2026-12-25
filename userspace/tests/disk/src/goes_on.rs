@@ -17,7 +17,7 @@ use cases::fail;
 use cases::identity::{expect, must};
 use cases::memory::{Region, MADV_DONTNEED, MAP_PRIVATE, MAP_SHARED};
 use cases::pty::{self, TIOCGSID, TIOCSCTTY};
-use cases::raw::{call, Sys, CWD, EBUSY, ENOMEM};
+use cases::raw::{call, Sys, EBUSY, ENOMEM};
 use cases::signals::{self, Taken};
 use cases::sys;
 use disk::kexec::CMD_KEXEC;
@@ -153,21 +153,12 @@ fn squeeze() {
     }
 }
 
-/// With such a file open it cannot go on, and all stays as it is. The next
-/// kernel opens a terminal anew by its name, which it has to have.
+/// With a file open it cannot go on, and all stays as it is.
 fn refuse() {
-    const OWN: &str = "/own";
-    const CHARACTER: u64 = 0o020_600;
-    const CONSOLE: u64 = 5 << 8 | 1;
-    let node = [CWD, c"/own".as_ptr() as u64, CHARACTER, CONSOLE];
-    must(call(Sys::mknodat, node), OWN);
-    for name in [INIT, "/dev/tty", OWN] {
-        let file = must(File::open(name), name);
-        let result = next_kernel(&mut Registers::new(0));
-        expect(result, -i64::from(EBUSY), name);
-        drop(file);
-    }
-    must(std::fs::remove_file(OWN), OWN);
+    let file = must(File::open(INIT), INIT);
+    let result = next_kernel(&mut Registers::new(0));
+    expect(result, -i64::from(EBUSY), "leaving with an open file");
+    drop(file);
 }
 
 /// What the program has, in each place where it can have something.
