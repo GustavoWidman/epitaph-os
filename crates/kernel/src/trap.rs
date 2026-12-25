@@ -111,7 +111,10 @@ fn exit_to_user(frame: &mut TrapFrame, mut restart: Option<Restart>, mut from_ca
         work::run();
         // What cannot be settled waits until the group uses more.
         let _ = memory::settle(Holds::Nothing);
-        signal::deliver(frame, restart.take());
+        if let Some(call) = signal::deliver(frame, restart.take()) {
+            // Here, so that one that is interrupted once more comes round.
+            restart = crate::syscall::make_again(frame, call);
+        }
         rseq::settle(frame, from_code);
         trace::tense(frame);
     }

@@ -292,19 +292,20 @@ impl Ring {
         }
     }
 
-    /// Waits until there are `least` results, doing what is left for the
-    /// calling thread. `ETIME` after `deadline`; an error only if there are
-    /// no results at all.
-    pub(super) fn wait(&self, least: u32, deadline: Option<Instant>) -> Result<()> {
+    /// How many timeouts ran out.
+    pub(super) fn ended_timeouts(&self) -> u64 {
+        self.completions.timeouts.load(Ordering::Acquire)
+    }
+
+    /// Waits until there are `least` results, or until other than `timeouts`
+    /// have run out, doing what is left for the calling thread. `ETIME` after
+    /// `deadline`; an error only if there are no results at all.
+    pub(super) fn wait(&self, least: u32, deadline: Option<Instant>, timeouts: u64) -> Result<()> {
         let least = least.min(self.layout.cq_entries);
-        let timeouts = self.completions.timeouts.load(Ordering::Acquire);
         loop {
             self.do_work();
             self.make_up();
-            let enough = || {
-                self.unread() >= least
-                    || self.completions.timeouts.load(Ordering::Acquire) != timeouts
-            };
+            let enough = || self.unread() >= least || self.ended_timeouts() != timeouts;
             if enough() {
                 return Ok(());
             }

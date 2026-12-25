@@ -3,7 +3,7 @@
 //! it.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 use abi::Errno;
 use vfs::OpenFile;
@@ -18,13 +18,20 @@ use crate::{
 
 type Tree = ::cgroup::Tree<Arc<cgroup::files::Dir>>;
 
+/// The group of the process is frozen.
+const BY_GROUP: u8 = 1;
+/// All programs rest while the kernel makes way for the next one; see
+/// [`super::rest`].
+const BY_KERNEL: u8 = 2;
+
 /// A process's control group and what that says of it.
 pub struct Membership {
     /// Written under the hierarchy's lock and that of the process's
     /// threads, so that either keeps it as it is.
     group: AtomicU64,
-    /// The threads must rest. Written under the hierarchy's lock.
-    freezing: AtomicBool,
+    /// Why the threads must rest, or 0: [`BY_GROUP`], which is written under
+    /// the hierarchy's lock, and [`BY_KERNEL`].
+    freezing: AtomicU8,
     /// The process is killed, and what it is forking is to end too. Written
     /// before the signal is sent, and for all of a group under the hierarchy's
     /// lock, so that none of its forks comes between.
@@ -37,7 +44,7 @@ impl Membership {
     pub(super) const fn new() -> Membership {
         Membership {
             group: AtomicU64::new(ROOT),
-            freezing: AtomicBool::new(false),
+            freezing: AtomicU8::new(0),
             condemned: AtomicBool::new(false),
             payer: Payer::nobody(),
         }
@@ -53,14 +60,38 @@ impl Membership {
 
     /// Whether the threads of the process must rest instead of running.
     pub fn freezing(&self) -> bool {
-        self.freezing.load(Ordering::Acquire)
+        self.freezing.load(Ordering::Acquire) != 0
+    }
+
+    /// Has the threads rest until [`Membership::let_go`], whatever the group
+    /// says; reports whether that is new, and then who marks has to wake them.
+    pub(super) fn hold(&self) -> bool {
+        self.freezing.fetch_or(BY_KERNEL, Ordering::AcqRel) & BY_KERNEL == 0
+    }
+
+    /// Undoes [`Membership::hold`], after which [`Process::regroup`] must
+    /// follow.
+    pub(super) fn let_go(&self) {
+        self.freezing.fetch_and(!BY_KERNEL, Ordering::AcqRel);
+    }
+
+    pub(super) fn is_frozen_by_group(&self) -> bool {
+        self.freezing.load(Ordering::Acquire) & BY_GROUP != 0
+    }
+
+    pub(super) fn is_held(&self) -> bool {
+        self.freezing.load(Ordering::Acquire) & BY_KERNEL != 0
     }
 
     /// Does what the group says about resting; reports whether that is new,
     /// and then [`Process::regroup`] must follow.
     pub fn freeze(&self, tree: &Tree) -> bool {
         let freezing = tree.freezing(self.group());
-        self.freezing.swap(freezing, Ordering::AcqRel) != freezing
+        let before = match freezing {
+            true => self.freezing.fetch_or(BY_GROUP, Ordering::AcqRel),
+            false => self.freezing.fetch_and(!BY_GROUP, Ordering::AcqRel),
+        };
+        (before & BY_GROUP != 0) != freezing
     }
 
     /// Marks the process as one that is killed along with what it is forking,

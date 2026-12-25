@@ -6,7 +6,10 @@
 //! Other reads and writes are made in the call, as on Linux.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::{
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    time::Duration,
+};
 
 use abi::{aio::*, Errno, Pod};
 use cred::Capability;
@@ -18,7 +21,7 @@ use super::{
     direct::Direct,
     poll::with_sigmask,
     rw::{self, Manner, Vectors},
-    time::{deadline_after, read_duration},
+    time::read_duration,
     Result,
 };
 use crate::{
@@ -27,7 +30,7 @@ use crate::{
     poll::ALWAYS,
     process::{
         capable, current,
-        signal::Restart,
+        signal::{self, Restart},
         slack,
         work::{self, By, Expected, Work},
         workers::{Class, Identity, Job, WAITING_BYTES},
@@ -93,11 +96,8 @@ pub fn io_cancel(id: u64, iocb: u64) -> Result {
 }
 
 pub fn io_getevents(id: u64, least: i64, most: i64, events: u64, timeout: u64) -> Result {
-    let deadline = match timeout {
-        0 => None,
-        address => Some(deadline_after(read_duration(address)?)),
-    };
-    get_events(id, least, most, events, deadline, Restart::Never)
+    let timeout = read_timeout(timeout)?;
+    get_events(id, least, most, events, timeout, Restart::Never)
 }
 
 /// `io_pgetevents`: `io_getevents` under the signal mask that the two words
@@ -110,10 +110,7 @@ pub fn io_pgetevents(
     timeout: u64,
     mask: u64,
 ) -> Result {
-    let deadline = match timeout {
-        0 => None,
-        address => Some(deadline_after(read_duration(address)?)),
-    };
+    let timeout = read_timeout(timeout)?;
     let (mask, size) = match mask {
         0 => (0, 0),
         address => (
@@ -122,11 +119,35 @@ pub fn io_pgetevents(
         ),
     };
     with_sigmask(mask, size, || {
-        get_events(id, least, most, events, deadline, Restart::NoHandler)
+        get_events(id, least, most, events, timeout, Restart::NoHandler)
     })
 }
 
+fn read_timeout(address: u64) -> Result<Option<Duration>> {
+    match address {
+        0 => Ok(None),
+        address => read_duration(address).map(Some),
+    }
+}
+
 fn get_events(
+    id: u64,
+    least: i64,
+    most: i64,
+    events: u64,
+    timeout: Option<Duration>,
+    restart: Restart,
+) -> Result {
+    let Some(timeout) = timeout else {
+        return get_events_until(id, least, most, events, None, restart);
+    };
+    let began = signal::began();
+    let result = get_events_until(id, least, most, events, Some(began + timeout), restart);
+    signal::keep(|left| left.began = Some(began));
+    result
+}
+
+fn get_events_until(
     id: u64,
     least: i64,
     most: i64,

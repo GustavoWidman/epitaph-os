@@ -144,6 +144,7 @@ pub fn rt_sigtimedwait(set: u64, info: u64, timeout: u64, set_size: u64) -> Resu
         0 => None,
         address => Some(deadline_after(read_duration(address)?)),
     };
+    let deadline = signal::deadline_of(Restart::Never, deadline);
     loop {
         if let Some(taken) = signal::dequeue(!set) {
             if info != 0 {
@@ -168,7 +169,7 @@ pub fn rt_sigtimedwait(set: u64, info: u64, timeout: u64, set_size: u64) -> Resu
         });
         work::run();
         if signal::pending_set() & set == 0 && signal::has_arrived() {
-            return Err(Errno::EINTR);
+            return Err(signal::interrupted_until(Restart::Never, deadline));
         }
     }
 }

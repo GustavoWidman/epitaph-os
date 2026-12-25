@@ -42,7 +42,7 @@ use crate::{
     },
     namespace::Net,
     netdev::NAME_SIZE,
-    process::{self, capable, cred},
+    process::{self, capable, cred, signal},
     stamp::Stamps,
     uaccess,
 };
@@ -1855,7 +1855,7 @@ pub fn send(
                 dont_wait: flags.dont_wait,
                 more: flags.more,
                 whole: false,
-                after: false,
+                after: signal::has_moved() > 0,
             };
             let mut cursor = source.cursor();
             let gather = &mut |buffer: &mut Buffer, length: usize| cursor.append(buffer, length);

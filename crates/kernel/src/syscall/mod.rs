@@ -63,8 +63,8 @@ use crate::{
     exec::HOST_PERSONALITY,
     log,
     process::{
-        count_read, count_write, current, trace, with_cred, with_files, with_fs, with_thread,
-        Restart, Thread,
+        count_read, count_write, current, signal::Left, trace, with_cred, with_files, with_fs,
+        with_thread, Like, Restart, Rested, Thread,
     },
     profile::{self, Work},
     uaccess, uring,
@@ -114,6 +114,169 @@ pub(crate) fn dispatch(frame: &mut TrapFrame) -> Option<Restart> {
     interruption(frame, result)
 }
 
+/// Whether the kernel may make the call in `frame` again itself, after nothing
+/// but a rest of all programs interrupted it. These change the registers that
+/// they came with, or what the thread runs.
+pub(crate) fn may_make_again(frame: &TrapFrame) -> bool {
+    let number = frame.syscall_number();
+    if number & abi::native::CALL != 0 {
+        return false;
+    }
+    let call = HOST_PERSONALITY.decode_syscall(number, frame.syscall_args());
+    call.is_ok_and(|call| {
+        !matches!(
+            call.sysno,
+            Sysno::execve
+                | Sysno::execveat
+                | Sysno::clone
+                | Sysno::clone3
+                | Sysno::rt_sigreturn
+                | Sysno::restart_syscall
+        )
+    })
+}
+
+/// Makes the call in `frame` again, which nothing but a rest of all programs
+/// interrupted. The program does not see that, and neither does a filter or a
+/// tracer, which let the call through before.
+#[cold]
+#[inline(never)]
+pub(crate) fn make_again(frame: &mut TrapFrame, rested: Rested) -> Option<Restart> {
+    let Rested { like, left } = rested;
+    let call = HOST_PERSONALITY.decode_syscall(frame.syscall_number(), frame.syscall_args());
+    let waits_on_word = call.is_ok_and(|call| match call.sysno {
+        Sysno::futex => futex::is_wait(call.args[1] as u32),
+        Sysno::futex_wait => true,
+        _ => false,
+    });
+    let result = if let Like::Resume(call) = like {
+        time::go_on(call)
+    } else {
+        let set_left = |left| with_thread(|thread| thread.set_left(left));
+        if like == Like::Never || left != Left::default() {
+            let done = call.map_or(0, |call| bytes_of(call, &left));
+            set_left(Some(Left { done, ..left }));
+        }
+        let result = call
+            .and_then(|call| without(call, &left).ok_or(Errno::EINTR))
+            .and_then(|call| measured(call, |call| handle(HOST_PERSONALITY, frame, call)));
+        set_left(None);
+        result
+    };
+    // Who changed the word meanwhile found nobody to wake.
+    let result = match result {
+        Err(Errno::EAGAIN) if waits_on_word => Ok(0),
+        result => result,
+    };
+    let restart = with_thread(Thread::take_restart);
+    settle(frame, result, restart, left)
+}
+
+/// How many bytes the `call` has moved of what it goes on with.
+fn bytes_of(call: Syscall, left: &Left) -> u64 {
+    match call.sysno {
+        // They count messages.
+        Sysno::sendmmsg | Sysno::recvmmsg => left.part.into(),
+        // These count events, and what they took to do.
+        Sysno::io_getevents | Sysno::io_pgetevents | Sysno::io_uring_enter => 0,
+        _ => left.done,
+    }
+}
+
+/// The `call` without what it has `left` behind. `None` if it is none that says
+/// how much it moved, or if nothing is left of it.
+fn without(mut call: Syscall, left: &Left) -> Option<Syscall> {
+    // The message that has moved in part is still to be there.
+    let done = left.done - u64::from(left.part > 0);
+    if done == 0 {
+        return Some(call);
+    }
+    let args = &mut call.args;
+    // Which argument says how much, and which where the first is, with the
+    // size of each.
+    let (count, places): (usize, &[(usize, u64)]) = match call.sysno {
+        Sysno::read | Sysno::write | Sysno::recvfrom | Sysno::sendto => (2, &[(1, 1)]),
+        Sysno::pread64 | Sysno::pwrite64 => (2, &[(1, 1), (3, 1)]),
+        Sysno::getrandom => (1, &[(0, 1)]),
+        Sysno::sendfile => (3, &[]),
+        Sysno::splice => (4, &[]),
+        Sysno::sendmmsg | Sysno::recvmmsg => {
+            args[2] = net::messages(args[2] as u32).into();
+            (2, &[(1, size_of::<abi::Mmsghdr>() as u64)])
+        }
+        Sysno::io_getevents | Sysno::io_pgetevents => {
+            args[1] = args[1].saturating_sub(done);
+            (2, &[(3, size_of::<abi::aio::IoEvent>() as u64)])
+        }
+        // It has nothing to submit any more, and still waits.
+        Sysno::io_uring_enter => {
+            args[1] = args[1].saturating_sub(done);
+            return Some(call);
+        }
+        // These and the next skip it as they read their vectors. A file moves
+        // its own position, which -1 stands for.
+        Sysno::preadv | Sysno::pwritev | Sysno::preadv2 | Sysno::pwritev2 => {
+            if args[3] as i64 >= 0 {
+                args[3] = args[3].wrapping_add(done);
+            }
+            return Some(call);
+        }
+        Sysno::readv | Sysno::writev | Sysno::vmsplice | Sysno::sendmsg | Sysno::recvmsg => {
+            return Some(call)
+        }
+        _ => return None,
+    };
+    args[count] = args[count].checked_sub(done).filter(|&left| left > 0)?;
+    for &(place, size) in places {
+        args[place] = args[place].wrapping_add(done * size);
+    }
+    Some(call)
+}
+
+/// Has the program see the `result` of a call that says how it starts over, if
+/// it does. One that had moved a part, of which `before` says how much, returns
+/// the sum, unless it goes on after another rest.
+#[cold]
+fn settle(
+    frame: &mut TrapFrame,
+    result: Result,
+    restart: Option<Restart>,
+    before: Left,
+) -> Option<Restart> {
+    let (moved, result) = match result {
+        // A message that had moved in part counts among both.
+        Ok(moved) => {
+            let done = before.done - u64::from(before.part > 0) + moved;
+            (Some(done), Ok(done))
+        }
+        Err(_) if before.done > 0 => (None, Ok(before.done)),
+        failed => (None, failed),
+    };
+    frame.set_return(syscall_return(result));
+    match restart? {
+        Restart::Rested(mut rested) if result.is_ok() => {
+            let call =
+                HOST_PERSONALITY.decode_syscall(frame.syscall_number(), frame.syscall_args());
+            let left = &mut rested.left;
+            *left = match moved {
+                Some(done) => Left { done, ..*left },
+                None => Left {
+                    until: left.until,
+                    began: left.began,
+                    ..before
+                },
+            };
+            // It waits on for as many results, though it has nothing to say of
+            // the first ones.
+            let waits = |call: Syscall| call.sysno == Sysno::io_uring_enter;
+            let is_left = |call| (left.done > 0 || waits(call)) && without(call, left).is_some();
+            let goes_on = call.is_ok_and(is_left);
+            goes_on.then_some(Restart::Rested(rested))
+        }
+        restart => (result == Err(Errno::EINTR)).then_some(restart),
+    }
+}
+
 #[inline]
 fn measured(call: Syscall, handle: impl FnOnce(Syscall) -> Result) -> Result {
     profile::measure(Work::call(call.sysno), || handle(call))
@@ -124,8 +287,8 @@ fn measured(call: Syscall, handle: impl FnOnce(Syscall) -> Result) -> Result {
 #[inline]
 fn interruption(frame: &mut TrapFrame, result: Result) -> Option<Restart> {
     frame.set_return(syscall_return(result));
-    let restart = with_thread(Thread::take_restart);
-    restart.filter(|_| result == Err(Errno::EINTR))
+    let restart = with_thread(Thread::take_restart)?;
+    settle(frame, result, Some(restart), Left::default())
 }
 
 /// Whether the calling process may make calls of Epitaph's own.

@@ -32,7 +32,9 @@ use crate::{
     kprintln, log,
     namespace::UtsNs,
     percpu::{self, CpuSet},
-    power, process, sched,
+    power,
+    process::{self, rest::Freeze},
+    sched,
     sync::IrqSpinLock,
     uaccess,
 };
@@ -156,17 +158,38 @@ pub fn start() -> Errno {
         Ok(turn) => turn,
         Err(busy) => return busy,
     };
+    // For tests that have all programs rest over and over, whatever they are at.
+    #[cfg(feature = "handover")]
+    if cmdline::value("epitaph.handover") == Some("rest") {
+        // Who waits for a server of a FUSE filesystem may hold what others
+        // wait for.
+        let is_apart = crate::fs::fuse::is_in_use;
+        if is_apart() {
+            return Errno::EAGAIN;
+        }
+        return match Freeze::begin(process::current().task()) {
+            Ok(_) => Errno::ECANCELED,
+            Err(_) if is_apart() => Errno::EAGAIN,
+            Err(why) => why,
+        };
+    }
     let Some(mut next) = NEXT.lock().take() else {
         return Errno::EINVAL;
     };
-    // While everything still runs: what fails here changes nothing. The files
-    // are at rest from before the record is written to the end.
-    let mut files = None;
-    let programs = next.leave_programs(|| {
+    // What fails here changes nothing, and all goes on once `still` goes.
+    let mut still = Still::default();
+    let left = next.leave_programs(|| {
         rest::write_ahead()?;
-        find_programs(&mut files)
+        find_programs(&mut still)
     });
-    let _programs = match programs {
+    let left = left.and_then(|programs| match &still.programs {
+        Some(freeze) if !freeze.is_whole() => {
+            freeze.give_up(&"a program ended meanwhile");
+            Err(Errno::EBUSY)
+        }
+        _ => Ok(programs),
+    });
+    let _programs = match left {
         #[cfg(feature = "handover")]
         Ok(Some(mut programs)) if cmdline::value("epitaph.handover") == Some("damaged") => {
             programs.damage();
@@ -174,7 +197,7 @@ pub fn start() -> Errno {
         }
         Ok(programs) => programs,
         Err(why) => {
-            drop(files);
+            drop(still);
             *NEXT.lock() = Some(next);
             return why;
         }
@@ -199,27 +222,46 @@ pub fn start() -> Errno {
     unsafe { next.enter() }
 }
 
-/// What the next kernel gets to go on with, with the filesystems at rest in
-/// `files`. `EBUSY` if there is something that it cannot take, which the log
-/// names.
-fn find_programs(files: &mut Option<Rest>) -> Result<Holding, Errno> {
+/// What stands still from before the record is made until the next kernel has
+/// the machine. Files go on before the programs that use them.
+#[derive(Default)]
+struct Still {
+    files: Option<Rest>,
+    programs: Option<Freeze>,
+}
+
+/// What the next kernel gets to go on with. From then on no program runs and no
+/// file changes until `still` is dropped. `EBUSY` if there is something that
+/// the next kernel cannot take, which the log names.
+fn find_programs(still: &mut Still) -> Result<Holding, Errno> {
     // Tests of the way alone, with whatever runs.
     #[cfg(feature = "handover")]
     if let Some("nothing" | "damaged") = cmdline::value("epitaph.handover") {
-        *files = Some(rest::begin()?);
+        still.files = Some(rest::begin()?);
         return Ok(process::leave::nothing(&UtsNs::current()));
     }
-    let in_the_way = process::survey::report()?;
-    if !in_the_way.is_empty() {
-        for line in in_the_way.lines() {
-            log!(Error, "Epitaph cannot leave its programs: {line}");
-        }
-        return Err(Errno::EBUSY);
-    }
-    *files = Some(rest::begin()?);
+    // While everything runs, so that what cannot go on costs no pause.
+    look_around()?;
     let current = process::current();
+    let freeze = Freeze::begin(current.task())?;
+    let freeze = still.programs.insert(freeze);
+    // Something may have come since.
+    look_around().inspect_err(|_| freeze.give_up(&"something came in the way"))?;
+    still.files = Some(rest::begin()?);
     let registers = process::leave::own_registers(current.task());
     process::leave::programs(current.task(), &registers, &UtsNs::current())
+}
+
+/// Fails with `EBUSY` if something stands in the way of the next kernel.
+fn look_around() -> Result<(), Errno> {
+    let in_the_way = process::survey::report()?;
+    for line in in_the_way.lines() {
+        log!(Error, "Epitaph cannot leave its programs: {line}");
+    }
+    match in_the_way.is_empty() {
+        true => Ok(()),
+        false => Err(Errno::EBUSY),
+    }
 }
 
 /// The firmware started this kernel on the boot CPU, and the next one must

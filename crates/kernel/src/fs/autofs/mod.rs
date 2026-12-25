@@ -40,7 +40,11 @@ use crate::{
     namespace::PidNs,
     pipe::Outlet,
     poll::{self, Head},
-    process::{self, current, signal, Pid, Thread},
+    process::{
+        self, current,
+        rest::{self, GoesOn},
+        signal, Like, Pid, Restart, Rested, Thread,
+    },
     sched,
     sync::IrqSpinLock,
     time,
@@ -450,7 +454,15 @@ impl Shared {
             if killed() {
                 break Err(Errno::EINTR);
             }
-            sched::sleep_until_woken(None, || task.is_woken() || killed());
+            // The daemon rests as well. Under another kernel the thread comes
+            // here again.
+            if rest::is_due(thread) {
+                let again = Restart::Rested(Rested::new(Like::Always));
+                rest::stand(thread, GoesOn::ToUser(Some(again)));
+                continue;
+            }
+            let ends = || killed() || rest::is_due(thread);
+            sched::sleep_until_woken(None, || task.is_woken() || ends());
         };
         if let Some(pipe) = pipe {
             pipe.unwatch(&watcher);
