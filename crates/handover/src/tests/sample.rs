@@ -730,6 +730,7 @@ fn memory_filesystem() -> Files {
         group: 6,
         is_never_swapped,
         synchrony: 8,
+        huge: None,
     };
     let names = [
         vec![name(1, 0, b"run", 3), name(1, 4, b"a", 2)],

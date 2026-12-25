@@ -50,6 +50,7 @@ impl Arrived {
             group,
             is_never_swapped,
             synchrony,
+            huge: _,
         } = filesystem;
         let kinds = ["tmpfs", "ramfs", "devtmpfs"];
         let name = kinds.into_iter().find(|name| name.as_bytes() == kind.0);

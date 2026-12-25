@@ -31,6 +31,14 @@ fields! {
         pub is_never_swapped: bool,
         /// Which of the inode flags `SYNC` and `DIRSYNC` every file has.
         pub synchrony: u32,
+        /// Of a hugetlbfs alone, whose files never have a page.
+        pub huge: Option<HugePages>,
+    }
+
+    /// What a hugetlbfs was mounted with, in huge pages.
+    pub struct HugePages {
+        pub most: Option<u64>,
+        pub least: Option<u64>,
     }
 
     pub struct Limit {

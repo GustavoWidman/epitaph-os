@@ -47,7 +47,7 @@ sections! {
     2 Clock "clock" version 2,
     16 Setting "setting" version 1,
     32 DiskFilesystem "disk filesystem" version 2,
-    33 MemoryFilesystem "memory filesystem" version 1,
+    33 MemoryFilesystem "memory filesystem" version 2,
     37 KernelFilesystem "kernel filesystem" version 1,
     38 MountedFilesystem "mounted filesystem" version 2,
     39 NamedFile "named file" version 2,

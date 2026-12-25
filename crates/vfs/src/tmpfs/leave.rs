@@ -101,6 +101,7 @@ impl Tmpfs {
             group: gid,
             is_never_swapped: noswap,
             synchrony: synchrony.get(),
+            huge: None,
         };
         let mut inodes = Batches::new();
         let mut names = Batches::new();
