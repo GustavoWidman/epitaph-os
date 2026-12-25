@@ -18,7 +18,7 @@ use super::catalog::{
     MOUNTS_TEST, NETWORK_TEST, NO_SCREEN, OPENED_TEST, PIDFDS_TEST, PIPELINE_TEST, PROGRAM_TEST,
     RESTART_TEST, SCREEN_PANIC, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
     SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TIMERS_TEST,
-    XFSTESTS_DISKS,
+    VOLUME_TEST, XFSTESTS_DISKS,
 };
 use super::expect::{Script, Step};
 use super::hang;
@@ -249,6 +249,7 @@ fn run_kexec_apart(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         (MOUNTS_TEST, run_mounts),
         (NETWORK_TEST, run_network),
         (OPENED_TEST, run_opened),
+        (VOLUME_TEST, run_volume),
     ];
     for (name, run) in runs {
         if report.interrupted || !boot.expected.iter().any(|it| it == name) {
@@ -414,6 +415,16 @@ fn run_opened(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     const DONE: &str = "kexec: files stayed open under 6 kernels";
     let options = "init=/libexec/opened_stay panic=1";
     run_until(boot, options, DONE, work_dir, log)?;
+    boot.kind.root_fs().fsck(&work_dir.join(DISK))
+}
+
+/// Has programs go on with files of a FAT volume.
+fn run_volume(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const DONE: &str = "kexec: a volume went on under 6 kernels";
+    let options = "init=/libexec/volume_stays panic=1";
+    run_until(boot, options, DONE, work_dir, log)?;
+    let volume = work_dir.join(format!("{}.img", DiskDevice::Nvme.as_str()));
+    disk::fsck_volume(&volume)?;
     boot.kind.root_fs().fsck(&work_dir.join(DISK))
 }
 
@@ -1602,6 +1613,8 @@ fn set_next_kernels(boot: &Boot, disk: &Path, work_dir: &Path) -> Result<(), Str
     let cards: String = every_card().map(|card| card.mac() + "\n").collect();
     let small = work_dir.join("small.img");
     disk::make_small(&small, 7 << 20)?;
+    let volume = work_dir.join("volume.img");
+    disk::make_volume(&volume, 14 << 20)?;
     disk::set_etc(
         disk,
         work_dir,
@@ -1614,6 +1627,8 @@ fn set_next_kernels(boot: &Boot, disk: &Path, work_dir: &Path) -> Result<(), Str
             ("kexec-disks", disks.as_bytes()),
             ("kexec-cards", cards.as_bytes()),
             ("kexec-filesystem", &read(&small)?),
+            // The rest of it is empty, as the disk is that gets it.
+            ("kexec-volume", &read(&volume)?[..1 << 20]),
         ],
     )
 }

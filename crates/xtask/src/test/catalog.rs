@@ -1098,6 +1098,7 @@ pub(super) const MEMORY_FILES_TEST: &str = "kexec::memory_files";
 pub(super) const MOUNTS_TEST: &str = "kexec::mounts";
 pub(super) const NETWORK_TEST: &str = "kexec::network";
 pub(super) const OPENED_TEST: &str = "kexec::opened";
+pub(super) const VOLUME_TEST: &str = "kexec::volume";
 /// All of them.
 pub(super) const KEXEC_APART: &[&str] = &[
     DAMAGE_TEST,
@@ -1113,6 +1114,7 @@ pub(super) const KEXEC_APART: &[&str] = &[
     MOUNTS_TEST,
     NETWORK_TEST,
     OPENED_TEST,
+    VOLUME_TEST,
 ];
 
 /// What `/libexec/kexec` looks at once the last kernel has started.

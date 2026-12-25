@@ -650,6 +650,26 @@ pub(crate) fn make_small(image: &Path, bytes: u64) -> Result<(), String> {
     make_filesystem(image, 0, bytes, &Tree::default(), &["-J", &journal]).map(drop)
 }
 
+/// Makes an empty FAT volume of `bytes` bytes in the new file `image`.
+pub(crate) fn make_volume(image: &Path, bytes: u64) -> Result<(), String> {
+    let file = File::create(image).and_then(|file| file.set_len(bytes));
+    file.map_err(|err| format!("failed to create {}: {err}", image.display()))?;
+    run_command(
+        Command::new("mkfs.fat")
+            .args(["-F", "16", "-s", "1", "-n", "VOLUME"])
+            .arg(image),
+        "format a FAT volume",
+    )
+}
+
+/// Checks the FAT volume in the file `image`, which was unmounted.
+pub(crate) fn fsck_volume(image: &Path) -> Result<(), String> {
+    run_command(
+        Command::new("fsck.fat").arg("-n").arg(image),
+        "check a FAT volume",
+    )
+}
+
 /// Checks the ext4 filesystem in the file `image` from `offset` on, which was
 /// unmounted.
 pub(crate) fn fsck_at(image: &Path, offset: u64) -> Result<(), String> {
@@ -1319,10 +1339,7 @@ pub(crate) fn test_esp(image: &Path) -> Result<(), String> {
 pub(crate) fn check_esp(work: &Path) -> Result<(), String> {
     let partition = work.join("esp.fat");
     extract_partition(&work.join("esp.img"), &partition)?;
-    run_command(
-        Command::new("fsck.fat").arg("-n").arg(&partition),
-        "check the ESP",
-    )?;
+    fsck_volume(&partition)?;
     let root = work.join("boot");
     fs::create_dir(&root).map_err(|e| e.to_string())?;
     run_command(
