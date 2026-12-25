@@ -22,11 +22,15 @@ use vfs::{
 
 use super::{
     devpts::DevPts,
+    efivars,
     ext4::{resume::Resumed, Ext4Fs},
-    memory, vfs, DEVFS, MEMFD, NEXT_MINOR,
+    fuse, memory,
+    pseudo::{self, Huge},
+    vfs, DEVFS, MEMFD, NEXT_MINOR,
 };
 use crate::{
     cgroup,
+    ipc::mqueue,
     kexec::{
         kept::Kept,
         memory::{bytes_of, list_of, push},
@@ -60,6 +64,9 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
         Ok(tmpfs) => return Ok(Way::Memory(tmpfs)),
         Err(any) => any,
     };
+    if let Some(huge) = any.downcast_ref::<Huge>() {
+        return Ok(Way::Memory(huge.tree().clone()));
+    }
     if any.is::<Ext4Fs>() {
         return Ok(Way::Disk);
     }
@@ -71,8 +78,13 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
         terminals.why_not_left()
     } else {
         match filesystem.name() {
-            NOTHING => None,
+            // There are no files in the second unless something in the way is
+            // mounted.
+            NOTHING | "fusectl" => None,
             cgroup::files::NAME => cgroup::files::why_not_left(&**filesystem),
+            "configfs" | "debugfs" | "tracefs" => pseudo::why_not_left(&**filesystem),
+            "efivarfs" => efivars::why_not_left(&**filesystem),
+            "mqueue" => mqueue::why_not_left(&**filesystem),
             _ => Some("a filesystem that the next kernel cannot make again"),
         }
     };
@@ -311,7 +323,7 @@ impl Files for Arrived {
             return disk.mount();
         }
         if let Some(memory) = self.in_memory.with_number(number) {
-            return Some(memory.filesystem().clone());
+            return Some(Huge::of(memory.filesystem().clone()));
         }
         let made = self.made.iter().find(|(own, _)| *own == number);
         made.map(|(_, filesystem)| filesystem.clone())
@@ -347,6 +359,10 @@ fn make(part: &KernelFilesystem) -> Result<Arc<dyn FileSystem>, Why> {
         "sysfs" => Ok(SysFs::new(&Net::INITIAL)),
         "devpts" => DevPts::arrived(dev, options).map(|made| made as _),
         cgroup::files::NAME => cgroup::files::filesystem(|| dev, options, &CgroupNs::initial()),
+        "configfs" | "debugfs" | "tracefs" => pseudo::arrived(kind, options, dev),
+        "efivarfs" => efivars::arrived(options, dev),
+        "fusectl" => Ok(fuse::control(|| dev)),
+        "mqueue" => Ok(mqueue::arrived(dev)),
         _ => return Err(Why::Value("no such kind of filesystem")),
     };
     let made = made.map_err(|_| Why::Value("options that are not known"))?;

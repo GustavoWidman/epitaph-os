@@ -14,7 +14,7 @@ use vfs::{
 };
 
 use super::{connection::Connection, connections};
-use crate::{fs::next_dev, mm, process, time};
+use crate::{mm, process, time};
 
 /// The most that the limits can be set to.
 const MOST: u32 = u16::MAX as u32;
@@ -39,11 +39,11 @@ struct Control {
     dev: Dev,
 }
 
-/// The filesystem, of which there is one.
-pub fn filesystem() -> Arc<dyn FileSystem> {
+/// The filesystem, of which there is one. It gets the number of `dev` if nobody
+/// has mounted it.
+pub fn filesystem(dev: impl FnOnce() -> Dev) -> Arc<dyn FileSystem> {
     static ONE: Once<Arc<Control>> = Once::new();
-    ONE.call_once(|| Arc::new(Control { dev: next_dev() }))
-        .clone()
+    ONE.call_once(|| Arc::new(Control { dev: dev() })).clone()
 }
 
 /// The connections with a mount after `last`, as [`connections`] has them:

@@ -2,12 +2,12 @@
 //! hugetlbfs on a machine with one huge page size but no reserved pages.
 
 use alloc::{string::String, sync::Arc};
-use core::fmt::Write;
+use core::{any::Any, fmt::Write};
 
 use abi::Errno;
 use spin::Once;
 use vfs::{
-    tmpfs::{Tmpfs, HUGE_PAGE_SIZE},
+    tmpfs::{self, Tmpfs, HUGE_PAGE_SIZE},
     Cred, Dev, DirEntry, FileSystem, FileType, FsStats, Inode, Metadata, NameLock, NewNode, Result,
     SetAttr,
 };
@@ -92,8 +92,35 @@ pub fn check(kind: &[u8], options: &[u8], cred: &Cred) -> Result<()> {
 }
 
 pub fn mount(kind: &[u8], text: &[u8], cred: &Cred) -> Result<Arc<dyn FileSystem>> {
-    // These three filesystems have a single superblock. Mounting one
-    // again changes only the attributes explicitly supplied.
+    match kind {
+        b"hugetlbfs" => Huge::mount(Options::parse(kind, text, cred)?, cred),
+        _ => single(kind, text, cred, next_dev),
+    }
+}
+
+/// The one of `kind` that the last kernel had with the number `dev`.
+pub fn arrived(kind: &str, text: &[u8], dev: Dev) -> Result<Arc<dyn FileSystem>> {
+    single(kind.as_bytes(), text, &Cred::root(), || dev)
+}
+
+/// Why the next kernel cannot make `filesystem` again from its options, if it
+/// cannot.
+pub fn why_not_left(filesystem: &dyn FileSystem) -> Option<&'static str> {
+    let filesystem: Option<&Empty> = (filesystem as &dyn Any).downcast_ref();
+    let is_shown = |own: &Empty| own.name != "configfs" || own.root.own.are_new(0o755, 0, 0);
+    let is_left = filesystem.is_some_and(is_shown);
+    (!is_left).then_some("configfs with other owners or permissions")
+}
+
+/// The one filesystem of `kind`, which gets the number of `dev` if nobody has
+/// mounted it.
+fn single(
+    kind: &[u8],
+    text: &[u8],
+    cred: &Cred,
+    dev: impl FnOnce() -> Dev,
+) -> Result<Arc<dyn FileSystem>> {
+    // Mounting one again changes only the attributes explicitly supplied.
     static CONFIG: Once<Arc<Empty>> = Once::new();
     static DEBUG: Once<Arc<Empty>> = Once::new();
     static TRACE: Once<Arc<Empty>> = Once::new();
@@ -102,12 +129,11 @@ pub fn mount(kind: &[u8], text: &[u8], cred: &Cred) -> Result<Arc<dyn FileSystem
         b"configfs" => (&CONFIG, "configfs", 0x62656570, 0o755),
         b"debugfs" => (&DEBUG, "debugfs", 0x64626720, 0o700),
         b"tracefs" => (&TRACE, "tracefs", 0x74726163, 0o700),
-        b"hugetlbfs" => return Huge::mount(options, cred),
         _ => return Err(Errno::ENODEV),
     };
     let fs = slot.call_once(|| {
         Arc::new(Empty {
-            dev: next_dev(),
+            dev: dev(),
             name,
             magic,
             root: Arc::new(Root {
@@ -222,12 +248,28 @@ impl FileSystem for Empty {
     }
 }
 
-struct Huge {
+/// A hugetlbfs, whose files are in a tree like that of a tmpfs.
+pub struct Huge {
     tree: Arc<Tmpfs>,
-    options: Options,
 }
 
 impl Huge {
+    /// `tree` as what it is mounted as.
+    pub fn of(tree: Arc<Tmpfs>) -> Arc<dyn FileSystem> {
+        match tree.huge() {
+            Some(_) => Arc::new(Self { tree }),
+            None => tree,
+        }
+    }
+
+    pub fn tree(&self) -> &Arc<Tmpfs> {
+        &self.tree
+    }
+
+    fn size(&self) -> tmpfs::Huge {
+        self.tree.huge().unwrap_or_default()
+    }
+
     fn mount(options: Options, cred: &Cred) -> Result<Arc<dyn FileSystem>> {
         let min = options.minimum.unwrap_or(0);
         if options.size.is_some_and(|max| min > max) {
@@ -242,12 +284,12 @@ impl Huge {
             &options.root,
             cred,
             options.inodes,
-            vfs::tmpfs::Huge {
+            tmpfs::Huge {
                 most: options.size,
                 least: options.minimum,
             },
         )?;
-        Ok(Arc::new(Self { tree, options }))
+        Ok(Self::of(tree))
     }
 }
 
@@ -270,12 +312,13 @@ impl FileSystem for Huge {
         let mut stats = self.tree.stats()?;
         stats.magic = 0x958458f6;
         stats.block_size = HUGE_PAGE_SIZE;
-        if self.options.size.is_some() || self.options.minimum.is_some() {
-            let blocks = self.options.size.unwrap_or(u64::MAX);
+        let tmpfs::Huge { most, least } = self.size();
+        if most.is_some() || least.is_some() {
+            let blocks = most.unwrap_or(u64::MAX);
             stats.blocks = blocks;
             stats.free_blocks = blocks;
             stats.available_blocks = blocks;
-            if self.options.inodes.is_none() {
+            if self.tree.most_inodes().is_none() {
                 stats.files = u64::MAX;
                 stats.free_files = u64::MAX;
             }
@@ -288,14 +331,12 @@ impl FileSystem for Huge {
 
     fn options(&self) -> String {
         let mut text = ownership(self.tree.root().metadata(), 0o755);
-        if let Some(limit) = self.options.inodes {
+        if let Some(limit) = self.tree.most_inodes() {
             let _ = write!(text, ",nr_inodes={limit}");
         }
         text += ",pagesize=2M";
-        for (name, count) in [
-            ("size", self.options.size),
-            ("min_size", self.options.minimum),
-        ] {
+        let tmpfs::Huge { most, least } = self.size();
+        for (name, count) in [("size", most), ("min_size", least)] {
             if let Some(n) = count {
                 let _ = write!(text, ",{name}={}", n * HUGE_PAGE_SIZE);
             }

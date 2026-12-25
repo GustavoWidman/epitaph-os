@@ -11,6 +11,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
+    any::Any,
     str,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
@@ -96,23 +97,51 @@ pub fn mount(options: &[u8], cred: &Cred) -> Result<Arc<dyn FileSystem>> {
     if let Some(variables) = mounted.upgrade() {
         return Ok(variables);
     }
-    let variables = Arc::new_cyclic(|this| Variables {
-        dev: next_dev(),
-        options,
-        root: Arc::new(Root {
-            variables: this.clone(),
-            attributes: Attributes::new(0o755, options.uid, options.gid),
-        }),
-        name_lock: NameLock::new(),
-        files: IrqSpinLock::new(BTreeMap::new()),
-        next_ino: AtomicU64::new(ROOT_INO + 1),
-    });
+    let variables = Variables::new(next_dev(), options);
     variables.find()?;
     *mounted = Arc::downgrade(&variables);
     Ok(variables)
 }
 
+/// The one that the last kernel had mounted with the number `dev`. Without the
+/// firmware's help it has no files.
+pub fn arrived(options: &[u8], dev: Dev) -> Result<Arc<dyn FileSystem>> {
+    let variables = Variables::new(dev, Options::parse(options, &Cred::root())?);
+    if let Err(why) = variables.find() {
+        log!(Error, "efivars: the firmware names no variables: {why:?}");
+    }
+    *MOUNTED.lock() = Arc::downgrade(&variables);
+    Ok(variables)
+}
+
+/// Why the next kernel cannot make `filesystem` again, if it cannot.
+pub fn why_not_left(filesystem: &dyn FileSystem) -> Option<&'static str> {
+    let variables: &Variables = (filesystem as &dyn Any).downcast_ref()?;
+    let Options { uid, gid } = variables.options;
+    let is_new = |file: &File| {
+        file.attributes.are_new(0o644, uid, gid)
+            && file.is_immutable.load(Ordering::Relaxed) != file.variable.is_removable()
+    };
+    let are_new = variables.root.attributes.are_new(0o755, uid, gid)
+        && variables.files.lock().values().all(|file| is_new(file));
+    (!are_new).then_some("efivarfs with other owners, permissions or marks")
+}
+
 impl Variables {
+    fn new(dev: Dev, options: Options) -> Arc<Self> {
+        Arc::new_cyclic(|this| Variables {
+            dev,
+            options,
+            root: Arc::new(Root {
+                variables: this.clone(),
+                attributes: Attributes::new(0o755, options.uid, options.gid),
+            }),
+            name_lock: NameLock::new(),
+            files: IrqSpinLock::new(BTreeMap::new()),
+            next_ino: AtomicU64::new(ROOT_INO + 1),
+        })
+    }
+
     /// Makes a file of every variable that the firmware names.
     fn find(self: &Arc<Self>) -> Result<()> {
         let mut variable = Variable {
