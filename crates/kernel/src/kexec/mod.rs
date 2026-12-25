@@ -35,7 +35,7 @@ use crate::{
     fs::rest::{self, Rest},
     inet, kprintln, log,
     namespace::UtsNs,
-    netdev::quiet::Quiet,
+    netdev::{config, quiet::Quiet},
     percpu::{self, CpuSet},
     power,
     process::{self, leave::Everybody, rest::Freeze},
@@ -320,7 +320,9 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
         bytes.map(u64::from).sum::<u64>(),
         programs.record().tcp_closed.len()
     );
-    let programs = programs.with_network(network).with_payers()?;
+    let interfaces = config::record::recorded()?;
+    let programs = programs.with_network(network).with_interfaces(interfaces);
+    let programs = programs.with_payers()?;
     programs.with_log()
 }
 

@@ -33,6 +33,7 @@ pub mod ethernet;
 mod ethtool;
 pub mod intel;
 pub mod ioctl;
+pub mod known;
 pub mod links;
 pub mod macvlan;
 pub mod neighbor;
@@ -61,7 +62,7 @@ use alloc::{
 use core::{
     fmt,
     ops::Deref,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 
 use abi::Errno;
@@ -484,8 +485,6 @@ pub struct Port {
     chosen_mac: AtomicBool,
     /// The segments that its card receives are merged.
     merges: AtomicBool,
-    /// The MTU that a card started with.
-    mtu_found: AtomicUsize,
 }
 
 /// A link in its namespace. One that moves, or gets another name or
@@ -570,7 +569,6 @@ impl Port {
             advertised: AtomicBool::new(false),
             chosen_mac: AtomicBool::new(false),
             merges: AtomicBool::new(true),
-            mtu_found: AtomicUsize::new(0),
         })
     }
 
@@ -776,21 +774,7 @@ impl Port {
     /// The counters summed over the CPUs. What `lo` received is what it sent,
     /// so it counts that once.
     pub fn stats(&self) -> Stats {
-        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-        let mut stats = self
-            .counters
-            .iter()
-            .fold(Stats::default(), |stats, counters| Stats {
-                rx_packets: stats.rx_packets + load(&counters.rx_packets),
-                rx_bytes: stats.rx_bytes + load(&counters.rx_bytes),
-                rx_errors: stats.rx_errors + load(&counters.rx_errors),
-                rx_dropped: stats.rx_dropped + load(&counters.rx_dropped),
-                rx_multicast: stats.rx_multicast + load(&counters.rx_multicast),
-                tx_packets: stats.tx_packets + load(&counters.tx_packets),
-                tx_bytes: stats.tx_bytes + load(&counters.tx_bytes),
-                tx_errors: stats.tx_errors + load(&counters.tx_errors),
-                tx_dropped: stats.tx_dropped + load(&counters.tx_dropped),
-            });
+        let mut stats = self.own_stats();
         if self.kind == Kind::Loopback {
             if let Some(place) = self.place.get() {
                 let counts = &place.net.inet.stats;
@@ -805,6 +789,41 @@ impl Port {
             stats.tx_bytes = stats.rx_bytes;
         }
         stats
+    }
+
+    /// The same without what `lo` leaves to others to count.
+    fn own_stats(&self) -> Stats {
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        self.counters
+            .iter()
+            .fold(Stats::default(), |stats, counters| Stats {
+                rx_packets: stats.rx_packets + load(&counters.rx_packets),
+                rx_bytes: stats.rx_bytes + load(&counters.rx_bytes),
+                rx_errors: stats.rx_errors + load(&counters.rx_errors),
+                rx_dropped: stats.rx_dropped + load(&counters.rx_dropped),
+                rx_multicast: stats.rx_multicast + load(&counters.rx_multicast),
+                tx_packets: stats.tx_packets + load(&counters.tx_packets),
+                tx_bytes: stats.tx_bytes + load(&counters.tx_bytes),
+                tx_errors: stats.tx_errors + load(&counters.tx_errors),
+                tx_dropped: stats.tx_dropped + load(&counters.tx_dropped),
+            })
+    }
+
+    /// Counts what another kernel did before.
+    fn count_all(&self, stats: &Stats) {
+        let counters = &self.counters[0];
+        let add = |counter: &AtomicU64, more: u64| {
+            counter.fetch_add(more, Ordering::Relaxed);
+        };
+        add(&counters.rx_packets, stats.rx_packets);
+        add(&counters.rx_bytes, stats.rx_bytes);
+        add(&counters.rx_errors, stats.rx_errors);
+        add(&counters.rx_dropped, stats.rx_dropped);
+        add(&counters.rx_multicast, stats.rx_multicast);
+        add(&counters.tx_packets, stats.tx_packets);
+        add(&counters.tx_bytes, stats.tx_bytes);
+        add(&counters.tx_errors, stats.tx_errors);
+        add(&counters.tx_dropped, stats.tx_dropped);
     }
 }
 

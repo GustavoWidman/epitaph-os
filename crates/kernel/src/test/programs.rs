@@ -143,6 +143,11 @@ pub(super) const TESTS: &[Test] = &[
         reading::readers_of_the_log_come_back,
     ),
     ("watches_come_back", watches::watches_come_back),
+    ("a_card_is_known_again", network::a_card_is_known_again),
+    (
+        "a_place_has_no_number_of_its_turn",
+        network::a_place_has_no_number_of_its_turn,
+    ),
     ("settings_come_back", settings::settings_come_back),
 ];
 

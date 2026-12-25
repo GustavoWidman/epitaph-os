@@ -267,6 +267,11 @@ fn finish_boot(left: Option<Record>) {
         if let Err(why) = block::known::expect(&record.disk_filesystems) {
             fail(format_args!("cannot go on with the files: {why}"));
         }
+        if let Some(all) = &record.all_interfaces {
+            if let Err(why) = netdev::known::expect(all, &record.interfaces) {
+                fail(format_args!("cannot go on with the network: {why:?}"));
+            }
+        }
     }
     device::probe();
     netdev::backlog::start();

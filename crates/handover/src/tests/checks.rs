@@ -2069,3 +2069,61 @@ fn an_autofs_has_all_its_names() {
     record.autofs_files[0].files = vec![longest; AutofsFiles::MOST];
     assert!(record.write(Whole::default()).is_ok());
 }
+
+#[test]
+fn each_interface_is_another_one() {
+    let with = |change: fn(&mut Interface)| after(move |record| change(&mut record.interfaces[1]));
+    let of_both = |change: fn(&mut Vec<Interface>)| after(|record| change(&mut record.interfaces));
+    assert_eq!(
+        with(|card| card.number = 1),
+        "interface: numbers out of order"
+    );
+    assert_eq!(
+        with(|card| card.card = None),
+        "interface: neither lo nor a card"
+    );
+    assert_eq!(
+        with(|card| card.name = Bytes(b"lo".to_vec())),
+        "interface: two of one name"
+    );
+    let is_no_name = "interface: a name that is too long or empty";
+    assert_eq!(with(|card| card.name.0.clear()), is_no_name);
+    assert_eq!(with(|card| card.name = Bytes(vec![b'a'; 16])), is_no_name);
+    assert_eq!(with(|card| card.name = Bytes(vec![b'a'; 15])), "fits");
+    let again = |all: &mut Vec<Interface>| {
+        let mut other = all[1].clone();
+        (other.number, other.name) = (4, Bytes(b"lan1".to_vec()));
+        all.push(other);
+    };
+    assert_eq!(of_both(again), "interface: two at one place");
+    assert_eq!(of_both(|all| drop(all.remove(0))), "interfaces: no lo");
+}
+
+#[test]
+fn interfaces_have_the_settings_that_there_are() {
+    let wanted = "a setting that there is not";
+    let last = after(|record| record.interfaces[0].settings.chosen4 = 1 << 18);
+    assert_eq!(last, "fits");
+    let past = after(|record| record.interfaces[0].settings.chosen4 = 1 << 19);
+    assert_eq!(past, alloc::format!("interface: {wanted}"));
+    let of_all = |record: &mut Record| {
+        record
+            .all_interfaces
+            .as_mut()
+            .map(|all| all.new.chosen6 = 1 << 28)
+    };
+    let past = after(|record| {
+        of_all(record);
+    });
+    assert_eq!(past, alloc::format!("interfaces: {wanted}"));
+}
+
+#[test]
+fn interfaces_have_what_all_have() {
+    let mut record = sample::x86();
+    record.all_interfaces = None;
+    let read = parse(&bytes_of(&record).0).map_err(|error| error.to_string());
+    assert_eq!(read, Err("interfaces: not there once".to_string()));
+    record.interfaces.clear();
+    assert_eq!(parse(&bytes_of(&record).0), Ok(record));
+}

@@ -13,6 +13,7 @@
 //! made.
 
 mod dad;
+pub mod record;
 pub mod start;
 mod temporary;
 
@@ -644,6 +645,11 @@ impl Config {
     /// the place of a `%d`: `EINVAL` if it is no name, `EEXIST` if it is
     /// taken.
     pub fn free_name(&self, wanted: &[u8]) -> Result<Name, Errno> {
+        self.free_name_besides(wanted, &[])
+    }
+
+    /// The same, where a number that makes one of the names `not` is not free.
+    pub fn free_name_besides(&self, wanted: &[u8], not: &[Name]) -> Result<Name, Errno> {
         let odd = |byte: &u8| matches!(byte, b'/' | b':') || byte.is_ascii_whitespace();
         if wanted.iter().any(odd) || matches!(wanted, b"." | b"..") {
             return Err(Errno::EINVAL);
@@ -664,10 +670,13 @@ impl Config {
             let number = alloc::format!("{number}");
             Name::new(&[front, number.as_bytes(), back].concat())
         };
-        let free = (0..=self.links.len()).map(numbered).find(|name| {
-            let taken = |name: &Name| self.link_named(name.as_bytes()).is_some();
-            !name.as_ref().is_some_and(taken)
-        });
+        let free = (0..=self.links.len() + not.len())
+            .map(numbered)
+            .find(|name| {
+                let taken =
+                    |name: &Name| not.contains(name) || self.link_named(name.as_bytes()).is_some();
+                !name.as_ref().is_some_and(taken)
+            });
         free.flatten().ok_or(Errno::EINVAL)
     }
 

@@ -502,6 +502,7 @@ pub(super) fn wanted<'a>(
     }
     Ok(Wanted {
         name: edit.name.unwrap_or(usual.name),
+        not: &[],
         index: (body.index > 0).then_some(body.index as u32),
         mac: edit.mac.unwrap_or(usual.mac),
         mtu: edit.mtu.map_or(usual.mtu, |mtu| mtu as usize),

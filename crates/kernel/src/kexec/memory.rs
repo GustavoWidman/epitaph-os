@@ -48,6 +48,19 @@ pub fn ask(request: impl FnOnce() -> Result<(), TryReserveError>) -> Result<(), 
     request().map_err(|_| Errno::ENOMEM)
 }
 
+/// What `make` makes of each of `items`, which does not go through them to
+/// count them.
+pub fn list_from<I: Iterator + Clone, T>(
+    items: I,
+    make: impl FnMut(I::Item) -> Result<T, Errno>,
+) -> Result<Vec<T>, Errno> {
+    let mut list = list_of(items.clone().count())?;
+    for item in items.map(make) {
+        list.push(item?);
+    }
+    Ok(list)
+}
+
 pub fn push<T>(list: &mut Vec<T>, item: T) -> Result<(), Errno> {
     make_room(list, 1)?;
     list.push(item);
