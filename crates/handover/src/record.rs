@@ -5,8 +5,8 @@ use alloc::vec::Vec;
 use crate::{
     parts::{
         Aarch64Registers, Clock, Credentials, Descriptors, DiskFilesystem, File, Handlers, Machine,
-        MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames, Object, Owner, Places,
-        Process, Run, Runs, Setting, Space, Terminal, Thread, X86Registers, READS,
+        MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames, Object, Owner, Pipe, Places,
+        Process, Run, Runs, Setting, Space, Terminal, Thread, Waiting, X86Registers, READS,
     },
     section::{Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -22,6 +22,7 @@ pub struct Record {
     pub spaces: Vec<Space>,
     pub runs: Vec<Runs>,
     pub terminals: Vec<Terminal>,
+    pub pipes: Vec<Pipe>,
     pub files: Vec<File>,
     pub credentials: Vec<Credentials>,
     pub handlers: Vec<Handlers>,
@@ -37,6 +38,8 @@ pub struct Record {
     pub memory_inodes: Vec<MemoryInodes>,
     pub memory_names: Vec<MemoryNames>,
     pub memory_attributes: Vec<MemoryAttributes>,
+    /// By their holders, and then in order.
+    pub waiting: Vec<Waiting>,
 }
 
 /// The place of the pages of `owner` among those of a record.
@@ -69,6 +72,7 @@ impl Record {
             spaces: Vec::new(),
             runs: Vec::new(),
             terminals: Vec::new(),
+            pipes: Vec::new(),
             files: Vec::new(),
             credentials: Vec::new(),
             handlers: Vec::new(),
@@ -83,6 +87,7 @@ impl Record {
             memory_inodes: Vec::new(),
             memory_names: Vec::new(),
             memory_attributes: Vec::new(),
+            waiting: Vec::new(),
         }
     }
 
@@ -98,6 +103,7 @@ impl Record {
         all(&mut writer, &self.spaces)?;
         all(&mut writer, &self.runs)?;
         all(&mut writer, &self.terminals)?;
+        all(&mut writer, &self.pipes)?;
         all(&mut writer, &self.files)?;
         all(&mut writer, &self.credentials)?;
         all(&mut writer, &self.handlers)?;
@@ -112,6 +118,7 @@ impl Record {
         all(&mut writer, &self.memory_inodes)?;
         all(&mut writer, &self.memory_names)?;
         all(&mut writer, &self.memory_attributes)?;
+        all(&mut writer, &self.waiting)?;
         Ok(writer.finish())
     }
 
@@ -160,6 +167,7 @@ pub(crate) struct Parts {
     spaces: Vec<Space>,
     runs: Vec<Runs>,
     terminals: Vec<Terminal>,
+    pipes: Vec<Pipe>,
     files: Vec<File>,
     credentials: Vec<Credentials>,
     handlers: Vec<Handlers>,
@@ -174,6 +182,7 @@ pub(crate) struct Parts {
     memory_inodes: Vec<MemoryInodes>,
     memory_names: Vec<MemoryNames>,
     memory_attributes: Vec<MemoryAttributes>,
+    waiting: Vec<Waiting>,
 }
 
 impl Parts {
@@ -186,6 +195,7 @@ impl Parts {
             Space::KIND => push(&mut self.spaces, found),
             Runs::KIND => push(&mut self.runs, found),
             Terminal::KIND => push(&mut self.terminals, found),
+            Pipe::KIND => push(&mut self.pipes, found),
             File::KIND => push(&mut self.files, found),
             Credentials::KIND => push(&mut self.credentials, found),
             Handlers::KIND => push(&mut self.handlers, found),
@@ -200,6 +210,7 @@ impl Parts {
             MemoryInodes::KIND => push(&mut self.memory_inodes, found),
             MemoryNames::KIND => push(&mut self.memory_names, found),
             MemoryAttributes::KIND => push(&mut self.memory_attributes, found),
+            Waiting::KIND => push(&mut self.waiting, found),
             _ => found.skip(),
         }
     }
@@ -213,6 +224,7 @@ impl Parts {
             spaces: self.spaces,
             runs: self.runs,
             terminals: self.terminals,
+            pipes: self.pipes,
             files: self.files,
             credentials: self.credentials,
             handlers: self.handlers,
@@ -227,6 +239,7 @@ impl Parts {
             memory_inodes: self.memory_inodes,
             memory_names: self.memory_names,
             memory_attributes: self.memory_attributes,
+            waiting: self.waiting,
         })
     }
 }

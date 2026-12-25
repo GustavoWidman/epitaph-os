@@ -6,6 +6,7 @@ mod note;
 mod order;
 mod pages;
 pub mod sample;
+mod waiting;
 
 use alloc::vec::Vec;
 use core::iter;

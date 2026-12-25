@@ -42,6 +42,7 @@ sections! {
     4 Space "address space" version 2,
     5 Runs "pages" version 2,
     6 Terminal "terminal" version 1,
+    17 Pipe "pipe" version 1,
     7 File "file" version 1,
     8 Credentials "credentials" version 1,
     13 Handlers "signal handlers" version 1,
@@ -56,6 +57,7 @@ sections! {
     34 MemoryInodes "memory inodes" version 1,
     35 MemoryNames "memory names" version 1,
     36 MemoryAttributes "memory attributes" version 1,
+    79 Waiting "waiting bytes" version 1,
 }
 
 fields! {
@@ -234,6 +236,44 @@ fields! {
         pub start_column: u32,
         /// The next byte is taken as it is.
         pub is_literal_next: bool,
+    }
+
+    /// What programs see of a file that has no name, such as a pipe.
+    pub struct Nameless {
+        pub inode: u64,
+        pub user: u32,
+        pub group: u32,
+        pub mode: u32,
+    }
+
+    pub struct Pipe {
+        pub number: u32,
+        pub file: Nameless,
+        /// Whose pages in pipes it counts among.
+        pub counts_for: u32,
+        /// How many bytes it has room for.
+        pub size: u64,
+        /// How many bytes it has, which are in sections of their own.
+        pub waiting: u64,
+        /// How often an end to read from and one to write to was opened.
+        pub readers_ever: u64,
+        pub writers_ever: u64,
+    }
+
+    /// The object that has some bytes, by the kind of its section and its
+    /// number.
+    pub struct Holder {
+        pub kind: u32,
+        pub number: u32,
+    }
+
+    /// Some of the bytes that wait in an object. All parts of one but the last are
+    /// [`PART`](crate::waiting::PART) long, and none is empty.
+    pub struct Waiting {
+        pub holder: Holder,
+        /// Counted from 0.
+        pub part: u32,
+        pub data: Bytes,
     }
 
     /// An open file, which several descriptors may name.

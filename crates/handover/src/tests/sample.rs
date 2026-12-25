@@ -514,6 +514,23 @@ fn memory_filesystem() -> Files {
     )
 }
 
+fn pipe(number: u32, waiting: u64) -> Pipe {
+    Pipe {
+        number,
+        file: Nameless {
+            inode: 77,
+            user: 1000,
+            group: 1001,
+            mode: 0o600,
+        },
+        counts_for: 1002,
+        size: 0x1_0000,
+        waiting,
+        readers_ever: 2,
+        writers_ever: 6,
+    }
+}
+
 /// All but the registers.
 fn machine_and_program() -> Record {
     let (filesystem, memory_inodes, memory_names, memory_attributes) = memory_filesystem();
@@ -586,6 +603,7 @@ fn machine_and_program() -> Record {
         spaces: vec![space(), other_space()],
         runs: runs(),
         terminals: vec![terminal()],
+        pipes: vec![pipe(1, 5), pipe(3, 0)],
         files: [(1, 0o2), (2, 0o2001)]
             .map(|(number, flags)| File {
                 number,
@@ -621,6 +639,11 @@ fn machine_and_program() -> Record {
         memory_inodes,
         memory_names,
         memory_attributes,
+        waiting: vec![Waiting {
+            holder: Holder::pipe(1),
+            part: 0,
+            data: bytes(b"in it"),
+        }],
     }
 }
 

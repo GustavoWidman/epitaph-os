@@ -31,6 +31,7 @@ mod record;
 pub mod section;
 #[cfg(test)]
 mod tests;
+pub mod waiting;
 mod wire;
 
 use core::fmt;
