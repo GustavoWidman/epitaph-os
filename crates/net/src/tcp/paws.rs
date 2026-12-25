@@ -18,10 +18,10 @@ const WRAP: Duration = Duration::from_secs(2147);
 const LIFETIME: Duration = Duration::from_secs(60);
 
 /// The newest timestamp of the peer, which segments to it repeat.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PeerClock {
-    recent: u32,
-    taken_at: Instant,
+    pub recent: u32,
+    pub taken_at: Instant,
 }
 
 impl PeerClock {

@@ -1,9 +1,15 @@
 //! The send queue: the bytes from the oldest unacknowledged one on, in the
 //! buffers the program's writes filled.
 
-use alloc::{collections::VecDeque, vec::Vec};
+use alloc::{
+    collections::{TryReserveError, VecDeque},
+    vec::Vec,
+};
 
-use super::recv::kept;
+use super::{
+    parts::{check, listed, Wrong},
+    recv::{kept, kept_by},
+};
 use crate::bytes::{Bytes, Payload};
 
 /// The room a buffer for a small write gets, so later small writes fill
@@ -19,6 +25,20 @@ pub struct SendQueue {
 }
 
 impl SendQueue {
+    pub fn from_vec(buffers: Vec<Bytes>) -> Result<SendQueue, Wrong> {
+        let is_right = !buffers.iter().any(Bytes::is_empty);
+        check(is_right, "queue of bytes to send")?;
+        Ok(SendQueue {
+            len: buffers.iter().map(Bytes::len).sum(),
+            kept: kept_by(buffers.iter()),
+            buffers: buffers.into(),
+        })
+    }
+
+    pub fn to_vec(&self) -> Result<Vec<Bytes>, TryReserveError> {
+        listed(self.buffers.iter().cloned())
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }

@@ -16,6 +16,7 @@
 mod ack;
 mod conn;
 mod flight;
+pub mod parts;
 mod paws;
 mod ranges;
 mod records;
@@ -45,7 +46,7 @@ pub const MIN_SEND_BUFFER: usize = 4608;
 pub const MIN_RECEIVE_BUFFER: usize = 2304;
 
 /// What a connection lets a program change.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Config {
     /// The largest packet the path to the peer takes.
     pub mtu: usize,

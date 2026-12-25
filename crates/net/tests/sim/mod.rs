@@ -222,6 +222,19 @@ impl Host {
             .min()
     }
 
+    /// Takes every connection apart and puts it together again, which changes
+    /// nothing, whatever happened to it before.
+    fn remake(&mut self, now: Instant) {
+        for connection in self.connections.values_mut() {
+            let parts = connection.parts(now).unwrap();
+            let memory = connection.memory();
+            let made = Connection::from_parts(parts.clone());
+            *connection = made.unwrap_or_else(|wrong| panic!("{wrong}: {parts:#?}"));
+            assert_eq!(connection.parts(now).unwrap(), parts);
+            assert_eq!(connection.memory(), memory);
+        }
+    }
+
     /// Drops connections that reached `CLOSED`.
     pub fn reap(&mut self) {
         self.connections.retain(|_, c| c.state() != State::Closed);
@@ -420,6 +433,8 @@ impl Net {
                 return false;
             }
             self.now = self.now.max(next);
+            self.a.remake(self.now);
+            self.b.remake(self.now);
             if next_packet.is_some_and(|(p, _)| p <= self.now) {
                 let index = self
                     .queue

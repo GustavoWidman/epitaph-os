@@ -1,6 +1,8 @@
 //! The transmission control block and the segment processing of RFC 9293
 //! section 3.10.
 
+pub mod parts;
+
 use core::{net::SocketAddr, num::Wrapping, time::Duration};
 
 use super::{
@@ -53,16 +55,16 @@ const TIMESTAMP_LEN: usize = 12;
 
 /// What the last recovery took from the congestion window, for when the peer
 /// says that nothing was lost.
-#[derive(Clone, Copy)]
-struct Undo {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Undo {
     /// The window before it, or zero if there is nothing to take back.
-    cwnd: u32,
-    ssthresh: u32,
-    una: Seq,
+    pub cwnd: u32,
+    pub ssthresh: u32,
+    pub una: Seq,
     /// Bytes that went out again of which the peer did not say yet that it had
     /// them already. Repeats of an earlier recovery that lie past `una` count
     /// too, as what the peer says of them looks the same.
-    repeated: u32,
+    pub repeated: u32,
 }
 
 impl Undo {
@@ -96,8 +98,8 @@ impl Undo {
 
 /// What the last probe for a loss at the end was, until it is known what came
 /// of it.
-#[derive(Clone, Copy, PartialEq)]
-enum Probe {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Probe {
     None,
     /// Data that had not been sent.
     New,
@@ -230,22 +232,23 @@ pub struct Connection {
     stats: Stats,
 }
 
-#[derive(Default)]
-struct Stats {
+/// What a connection counted, and when it did last.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Stats {
     // These go round after 2^32 segments, as on Linux.
-    segs_in: Wrapping<u32>,
-    segs_out: Wrapping<u32>,
-    data_segs_in: Wrapping<u32>,
-    data_segs_out: Wrapping<u32>,
-    retransmitted: Wrapping<u32>,
-    total_retrans: Wrapping<u32>,
-    bytes_acked: u64,
-    bytes_received: u64,
-    bytes_sent: u64,
-    bytes_retrans: u64,
-    last_data_sent: Instant,
-    last_data_received: Instant,
-    last_ack_received: Instant,
+    pub segs_in: Wrapping<u32>,
+    pub segs_out: Wrapping<u32>,
+    pub data_segs_in: Wrapping<u32>,
+    pub data_segs_out: Wrapping<u32>,
+    pub retransmitted: Wrapping<u32>,
+    pub total_retrans: Wrapping<u32>,
+    pub bytes_acked: u64,
+    pub bytes_received: u64,
+    pub bytes_sent: u64,
+    pub bytes_retrans: u64,
+    pub last_data_sent: Instant,
+    pub last_data_received: Instant,
+    pub last_ack_received: Instant,
 }
 
 impl Connection {

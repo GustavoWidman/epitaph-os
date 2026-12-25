@@ -7,10 +7,15 @@
 //! segment that is lost too needs no timeout. What the peer selectively
 //! acknowledged tells what arrived.
 
-use alloc::{boxed::Box, collections::VecDeque};
+use alloc::{
+    boxed::Box,
+    collections::{TryReserveError, VecDeque},
+    vec::Vec,
+};
 use core::time::Duration;
 
 use super::{
+    parts::{are_in_order, check, is_past, listed, Wrong},
     ranges::Ranges,
     records::{Record, Records},
     seq::Seq,
@@ -31,20 +36,21 @@ const CAREFUL_RECOVERIES: u8 = 16;
 pub const TIMER_SLACK: Duration = Duration::from_millis(2);
 
 /// Data that was sent again.
-struct Repeat {
-    start: Seq,
-    end: Seq,
-    at: Instant,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Repeat {
+    pub start: Seq,
+    pub end: Seq,
+    pub at: Instant,
 }
 
 /// The last thing sent of all that arrived.
-#[derive(Clone, Copy)]
-struct Newest {
-    at: Instant,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Newest {
+    pub at: Instant,
     /// When its acknowledgment came.
-    acked: Instant,
-    end: Seq,
-    is_repeat: bool,
+    pub acked: Instant,
+    pub end: Seq,
+    pub is_repeat: bool,
 }
 
 impl Newest {
@@ -115,7 +121,150 @@ pub struct Flight {
     repeated: usize,
 }
 
+/// What a [`Flight`] has. The meaning of each is there.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlightParts {
+    pub una: Seq,
+    pub end: Seq,
+    pub last_begins: Seq,
+    pub records: Vec<Record>,
+    pub sacked: Vec<(Seq, Seq)>,
+    pub lost: Vec<(Seq, Seq)>,
+    pub repeats: Vec<Repeat>,
+    pub judged: Seq,
+    pub newest: Option<Newest>,
+    pub min_rtt: Option<(Duration, Instant)>,
+    pub look_at: Option<Instant>,
+    pub is_reordered: bool,
+    pub lateness: u8,
+    pub lateness_until: Seq,
+    pub careful: u8,
+    pub repeated: usize,
+}
+
 impl Flight {
+    pub fn parts(&self) -> Result<FlightParts, TryReserveError> {
+        let &Flight {
+            una,
+            end,
+            last_begins,
+            ref records,
+            gaps: _,
+            judged,
+            newest,
+            min_rtt,
+            look_at,
+            is_reordered,
+            lateness,
+            lateness_until,
+            careful,
+            repeated,
+        } = self;
+        let Gaps {
+            sacked,
+            lost,
+            repeats,
+        } = self.gaps();
+        Ok(FlightParts {
+            una,
+            end,
+            last_begins,
+            records: records.to_vec()?,
+            sacked: listed(sacked.as_slice().iter().copied())?,
+            lost: listed(lost.as_slice().iter().copied())?,
+            repeats: listed(repeats.iter().copied())?,
+            judged,
+            newest,
+            min_rtt,
+            look_at,
+            is_reordered,
+            lateness,
+            lateness_until,
+            careful,
+            repeated,
+        })
+    }
+
+    /// What was on its way at `now`.
+    pub fn from_parts(parts: FlightParts, now: Instant) -> Result<Flight, Wrong> {
+        /// More than any connection sends again.
+        const MOST_REPEATED: usize = 1 << 48;
+        let FlightParts {
+            una,
+            end,
+            last_begins,
+            records,
+            sacked,
+            lost,
+            repeats,
+            judged,
+            newest,
+            min_rtt,
+            look_at,
+            is_reordered,
+            lateness,
+            lateness_until,
+            careful,
+            repeated,
+        } = parts;
+        let is_sent = |seq: Seq| una <= seq && seq <= end;
+        check(una <= end, "end of what was sent")?;
+        let mut start = una;
+        let stretches = records.iter().map(|record| {
+            let from = core::mem::replace(&mut start, record.end);
+            (from, record.end.since(from))
+        });
+        let is_right = are_in_order(stretches, (una, end), 0)
+            && start == end
+            && records.iter().all(|record| is_past(record.at, now))
+            && (records.is_empty() || last_begins < end);
+        check(is_right, "record of when it was sent")?;
+        let ranges = |ranges| Ranges::from_vec(ranges, (una, end));
+        let sacked = ranges(sacked).ok_or(Wrong("list of what arrived past a gap"))?;
+        let lost = ranges(lost).ok_or(Wrong("list of what is lost"))?;
+        let is_apart = |&(from, to): &(Seq, Seq)| sacked.gap(from, to) == Some((from, to));
+        check(lost.as_slice().iter().all(is_apart), "list of what is lost")?;
+        let is_right = |repeat: &Repeat| {
+            repeat.start < repeat.end && repeat.end <= end && is_past(repeat.at, now)
+        };
+        check(repeats.iter().all(is_right), "list of what was sent again")?;
+        // Every round trip was timed by the clock that `now` is of.
+        let is_right = is_sent(judged)
+            && newest.is_none_or(|newest| newest.at <= newest.acked && is_past(newest.acked, now))
+            && min_rtt.is_none_or(|(rtt, at)| rtt <= now.since(Instant(0)) && is_past(at, now))
+            && repeated <= MOST_REPEATED;
+        check(is_right, "state of its search for losses")?;
+        let has_gaps = !(sacked.is_empty() && lost.is_empty() && repeats.is_empty());
+        let gaps = has_gaps.then(|| {
+            Box::new(Gaps {
+                sacked,
+                lost,
+                repeats: repeats.into(),
+            })
+        });
+        Ok(Flight {
+            una,
+            end,
+            last_begins,
+            records: Records::from_vec(records),
+            gaps,
+            judged,
+            newest,
+            min_rtt,
+            look_at,
+            is_reordered,
+            lateness,
+            lateness_until,
+            careful,
+            repeated,
+        })
+    }
+
+    /// The first byte that is not acknowledged, and the end of what was sent.
+    pub fn span(&self) -> (Seq, Seq) {
+        (self.una, self.end)
+    }
+
     pub fn new(una: Seq) -> Flight {
         Flight {
             una,
@@ -589,7 +738,7 @@ impl Flight {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::{vec, vec::Vec};
+    use alloc::vec;
     use core::iter::empty;
 
     const MSS: usize = 1000;

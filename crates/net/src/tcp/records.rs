@@ -1,12 +1,15 @@
 //! When each part of what is on its way was sent.
 
-use alloc::collections::VecDeque;
+use alloc::{
+    collections::{TryReserveError, VecDeque},
+    vec::Vec,
+};
 
 use super::seq::Seq;
 use crate::time::Instant;
 
 /// Data that was sent at one time or nearly so, from the end of the record before.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Record {
     pub end: Seq,
     pub is_repeat: bool,
@@ -26,6 +29,25 @@ pub struct Records {
 }
 
 impl Records {
+    pub fn from_vec(records: Vec<Record>) -> Records {
+        let mut more = VecDeque::from(records);
+        Records {
+            first: more.pop_front(),
+            more,
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Record> {
+        self.first.iter().chain(&self.more)
+    }
+
+    pub fn to_vec(&self) -> Result<Vec<Record>, TryReserveError> {
+        let mut records = Vec::new();
+        records.try_reserve_exact(self.len())?;
+        records.extend(self.iter());
+        Ok(records)
+    }
+
     pub fn len(&self) -> usize {
         usize::from(self.first.is_some()) + self.more.len()
     }
