@@ -10,6 +10,7 @@ use cases::groups::{spawn_in, Group};
 use cases::identity::{become_user, expect, isolated};
 use cases::raw::*;
 use cases::supervise::*;
+use cases::turns::is_epitaph;
 use cases::{fail, sys};
 
 const USER: u32 = 1000;
@@ -42,9 +43,19 @@ fn main() {
     // Who opened the file is who writes to it.
     isolated(|| {
         become_user(USER, USER, &[]);
-        let written = (&opened).write_all(format!("{outside}").as_bytes());
-        let error = written.err().and_then(|err| err.raw_os_error());
-        expect(error, None, "a move through a file root opened");
+        let what = "a move through a file root opened";
+        // Linux removes a group whose last process is still on its way out, and
+        // the one above takes nobody in until that process is gone.
+        let may_be_busy = !is_epitaph();
+        until(what, || {
+            let written = (&opened).write_all(format!("{outside}").as_bytes());
+            let error = written.err().and_then(|err| err.raw_os_error());
+            if may_be_busy && error == Some(EBUSY) {
+                return false;
+            }
+            expect(error, None, what);
+            true
+        });
     });
     expect(first.processes(), vec![outside], "who that moved");
     put_down(inside);
