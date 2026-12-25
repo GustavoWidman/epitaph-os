@@ -21,7 +21,7 @@ use core::sync::atomic::{AtomicU16, Ordering};
 use abi::Errno;
 use cred::{Cred, UserNs};
 use handover::{
-    parts::{self, GoesOn, Life, Messages, Place, ProcessTimer, TimerClock, TimerTells},
+    parts::{self, GoesOn, Life, Place, ProcessTimer, TimerClock, TimerTells},
     section::Section,
     sort_by_key, Error, Record, Why,
 };
@@ -61,10 +61,14 @@ pub struct Arrived {
     processes: Vec<Arc<Process>>,
     /// The first one of each process before its others, and those in the order
     /// in which they started.
-    threads: Vec<Arc<Task>>,
-    /// Those behind files.
-    timers: Vec<Arc<TimerFd>>,
+    pub threads: Vec<Arc<Task>>,
     places: Numbered<Arc<FsContext>>,
+    credentials: Numbered<Arc<Cred>>,
+    /// Without a file yet.
+    tables: Numbered<Arc<FdTable>>,
+    terminals: files::Terminals,
+    behind: files::Behind,
+    targets: Targets,
     /// What they map besides their own pages.
     pub objects: arrive::Objects,
 }
@@ -79,37 +83,55 @@ pub struct Entered {
 }
 
 impl Arrived {
-    /// Enters the processes of `record` where everybody finds them, each where
-    /// it was among the `files`.
+    /// Enters the processes of `record` where everybody finds them, with what
+    /// they had among the `files`.
     pub fn enter(self, record: &Record, files: &mut places::Arrived) -> Result<Entered, Error> {
-        let Self {
-            processes,
-            threads,
-            timers,
-            places,
-            // Their memory has them.
-            objects: _,
-        } = self;
+        self.publish(record, files)?;
+        self.open(record, files)?;
+        // Once the files on them are open, as one may keep others from that.
+        self.terminals.go_on(record).map_err(|why| Error {
+            part: "terminal",
+            why,
+        })?;
+        Ok(Entered {
+            processes: self.processes,
+            threads: self.threads,
+            timers: self.behind.into_timers(),
+        })
+    }
+
+    /// Has everybody find the processes, and those be where they were.
+    pub fn publish(&self, record: &Record, files: &mut places::Arrived) -> Result<(), Error> {
         rest::arrive();
-        processes.iter().for_each(Process::publish);
+        self.processes.iter().for_each(Process::publish);
+        for task in &self.threads {
+            let process = task.user().map(Thread::process);
+            process.expect("a user task").begin_with(task);
+        }
         // Some may be in the directory of a process in `/proc`.
         for left in &record.places {
-            let own = places.get(left.number);
+            let own = self.places.get(left.number);
             own.and_then(|own| go_to(&own, left, files))
                 .map_err(|why| Error {
                     part: "places",
                     why,
                 })?;
         }
-        for task in &threads {
-            let process = task.user().map(Thread::process);
-            process.expect("a user task").begin_with(task);
-        }
-        Ok(Entered {
-            processes,
-            threads,
-            timers,
-        })
+        Ok(())
+    }
+
+    /// Opens the files that they had open.
+    pub fn open(&self, record: &Record, files: &mut places::Arrived) -> Result<(), Error> {
+        let needs = files::Needs {
+            record,
+            terminals: &self.terminals,
+            behind: &self.behind,
+            targets: &self.targets,
+            processes: &self.processes,
+            credentials: &self.credentials,
+            tables: &self.tables,
+        };
+        needs.open(files)
     }
 }
 
@@ -227,17 +249,14 @@ pub fn all(
     let processes =
         processes(record, &credentials, &handlers, &terminals).map_err(of("process"))?;
     let targets = Targets::of(record, &processes).map_err(of("pidfd"))?;
-    let files = files::open(record, &terminals, &targets, among)?;
-    let filled = files.fill(record, &targets);
-    filled.map_err(of(Messages::NAME))?;
+    let behind = files::Behind::of(record, &targets)?;
     let tables = Numbered::of(
         &record.descriptors,
         |left| left.number,
-        |left| files::table(left, &files.all).map(Arc::new),
+        // The limit may be below a descriptor that was open before it.
+        |_| Ok(Arc::new(FdTable::new(u32::MAX))),
     )
     .map_err(of("descriptors"))?;
-    // Once the files on them are open, as one may keep others from that.
-    terminals.go_on(record).map_err(of("terminal"))?;
     let mut parts = Parts {
         spaces,
         credentials,
@@ -249,8 +268,6 @@ pub fn all(
         behind: BTreeMap::new(),
         namespaces,
     };
-    let watched = files.watch(record, &processes);
-    watched.map_err(of("interests"))?;
     let threads = threads(record, &processes, &mut parts).map_err(of("thread"))?;
     let timed = timers(record, &processes, &threads);
     if timed.is_err() {
@@ -261,8 +278,12 @@ pub fn all(
     Ok(Arrived {
         processes,
         threads,
-        timers: files.timers,
+        behind,
         places: parts.places,
+        credentials: parts.credentials,
+        tables: parts.tables,
+        terminals,
+        targets: parts.targets,
         objects,
     })
 }
@@ -453,7 +474,6 @@ fn one(
         return Err(wrong("one of a process that ended"));
     }
     let tables = parts.tables.get(left.descriptors)?;
-    files::set_limit(&tables, leader);
     let places = parts.places.get(left.places)?;
     if Arc::strong_count(&places) > 2 {
         places.share();

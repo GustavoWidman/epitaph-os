@@ -34,7 +34,6 @@ const KERNELS: u32 = 6;
 const F_GETFD: u64 = 1;
 const F_GETFL: u64 = 3;
 const F_SETFL: u64 = 4;
-const F_SETOWN: u64 = 8;
 const F_SETPIPE_SZ: u64 = 1031;
 const F_GETPIPE_SZ: u64 = 1032;
 const FIONREAD: u64 = 0x541b;
@@ -756,7 +755,7 @@ fn pattern(first: usize, count: usize) -> Vec<u8> {
 /// With such a file open they cannot go on, and all stays as it is.
 fn refuse() {
     type Open = fn() -> Box<dyn Any>;
-    let cases: [(&str, Open); 3] = [
+    let cases: [(&str, Open); 2] = [
         ("a FIFO", || {
             const FIFO: u64 = 0o010_600;
             let node = [CWD, c"/fifo".as_ptr() as u64, FIFO, 0];
@@ -766,11 +765,6 @@ fn refuse() {
             let fifo = must(options.open("/fifo"), "a FIFO");
             must(fs::remove_file("/fifo"), "removing a FIFO");
             Box::new(fifo)
-        }),
-        ("a pipe that signals somebody", || {
-            let ends = new_pipe();
-            must(call(Sys::fcntl, [number(&ends.0), F_SETOWN, 1]), "F_SETOWN");
-            Box::new(ends)
         }),
         ("watches of files", || {
             Box::new(file(call(Sys::inotify_init1, [0]), "inotify_init1"))

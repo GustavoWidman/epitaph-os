@@ -80,10 +80,15 @@ impl Kmsg {
         if access.readable() {
             syslog::check_reader()?;
         }
-        Ok(Kmsg {
+        Ok(Kmsg::opened())
+    }
+
+    /// One that somebody opened already.
+    pub fn opened() -> Kmsg {
+        Kmsg {
             next: SpinLock::new(LOG.lock().first()),
             limit: SpinLock::new(RateLimit::default()),
-        })
+        }
     }
 
     /// The next message, with its text in `text`. `EPIPE` if there were

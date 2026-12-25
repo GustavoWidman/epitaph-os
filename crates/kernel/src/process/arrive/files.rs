@@ -3,26 +3,30 @@
 
 use alloc::{sync::Arc, vec::Vec};
 
-use abi::OpenFlags;
+use abi::{Errno, OpenFlags};
+use cred::Cred;
 use handover::{
-    parts::{self, Line, To, UnixSocket},
+    parts::{self, Line, Messages, Node, To, UnixSocket},
     section::Section,
-    Error, Record,
+    Error, Record, Why,
 };
-use vfs::{Dev, FdTable, FileOps, OpenFile, PollHead};
+use vfs::{Dev, FdTable, FileOps, FileType, OpenFile, PollHead};
 
 use super::{of, wrong, Made, Numbered};
 use crate::{
+    dev,
     epoll::Epoll,
     eventfd::EventFd,
     exec::HOST_PERSONALITY,
     fs::places,
     inet::tcp::{record::take_ports, TcpSocket},
+    locks,
     pidfd::record::Targets,
     pipe::Pipe,
     poll::Head,
     process::{limits::RLIMIT_NOFILE, Pid, Process},
     sched::reschedule_if_needed,
+    sigio,
     signalfd::SignalFd,
     terminal::{console, Terminal, TerminalFile},
     timerfd::TimerFd,
@@ -56,34 +60,79 @@ impl Terminals {
     }
 }
 
-/// The open files of a record.
-pub struct Files {
-    pub all: Numbered<Arc<OpenFile>>,
-    /// Those that do not run yet.
-    pub timers: Vec<Arc<TimerFd>>,
-    /// Those that watch nothing yet.
-    pub epolls: Numbered<Arc<Epoll>>,
-    /// Those that have no messages yet.
-    unix: Numbered<Arc<unix::Socket>>,
+/// What of a record its open files need.
+pub struct Needs<'a> {
+    pub record: &'a Record,
+    pub terminals: &'a Terminals,
+    pub behind: &'a Behind,
+    pub targets: &'a Targets,
+    /// In the order of their ids.
+    pub processes: &'a [Arc<Process>],
+    pub credentials: &'a Numbered<Arc<Cred>>,
+    /// Those of `record`, still without a file.
+    pub tables: &'a Numbered<Arc<FdTable>>,
 }
 
-impl Files {
-    /// Gives the sockets their messages, in which there may be any file.
-    pub fn fill(&self, record: &Record, targets: &Targets) -> Made<()> {
-        let socket = |number| self.unix.get(number);
-        unix::record::fill(record, socket, |number| self.all.get(number), targets)
+impl Needs<'_> {
+    /// Opens the files, each at its place `among` those that came along, and
+    /// gives the tables theirs. Everybody finds the processes and threads by
+    /// now, which a file may be about or signal.
+    pub fn open(&self, among: &mut places::Arrived) -> Result<(), Error> {
+        let record = self.record;
+        let files = Numbered::of(
+            &record.files,
+            |left| left.number,
+            |left| self.opened(left, among),
+        );
+        let files = files.map_err(of("file"))?;
+        self.tell_of_losses(&files).map_err(of("file"))?;
+        let socket = |number| self.behind.unix.get(number);
+        let file = |number| files.get(number);
+        let filled = unix::record::fill(record, socket, file, self.targets);
+        filled.map_err(of(Messages::NAME))?;
+        for left in &record.descriptors {
+            let table = self.tables.get(left.number);
+            table
+                .and_then(|table| fill(&table, left, &files))
+                .map_err(of("descriptors"))?;
+        }
+        self.watch(&files).map_err(of("interests"))?;
+        for thread in &record.threads {
+            let process = record
+                .processes
+                .binary_search_by_key(&thread.process, |process| process.pid);
+            let process = process.map_err(|_| of("thread")(wrong("no such process")))?;
+            let table = self.tables.get(thread.descriptors).map_err(of("thread"))?;
+            set_limit(&table, &record.processes[process]);
+        }
+        for left in &record.locks {
+            let table = match left.descriptors {
+                0 => Ok(None),
+                number => self.tables.get(number).map(Some),
+            };
+            let lock = |table: Option<Arc<FdTable>>| {
+                locks::record::go_on(left, &files.get(left.file)?, table.as_ref())
+            };
+            table.and_then(lock).map_err(of("locks"))?;
+        }
+        // Once all are open, or that would break them.
+        for left in &record.leases {
+            let file = files.get(left.file);
+            file.and_then(|file| locks::record::go_on_with_lease(left, &file))
+                .map_err(of("lease"))?;
+        }
+        Ok(())
     }
 
-    /// Has the epolls watch what they did. That may be any file, another epoll
-    /// among them, and the signals of one of the `processes`, which are in the
-    /// order of their ids.
-    pub fn watch(&self, record: &Record, processes: &[Arc<Process>]) -> Made<()> {
-        for parts::Interests { epoll, interests } in &record.interests {
-            let epoll = self.epolls.get(*epoll)?;
+    /// Has the epolls watch those of `files` that they did, another epoll among
+    /// them, and the signals of processes.
+    fn watch(&self, files: &Numbered<Arc<OpenFile>>) -> Made<()> {
+        for parts::Interests { epoll, interests } in &self.record.interests {
+            let epoll = self.behind.epolls.get(*epoll)?;
             for left in interests {
-                let file = self.all.get(left.file)?;
+                let file = files.get(left.file)?;
                 let head = if file.is_ops::<SignalFd>() {
-                    signals_of(left.signals_of, processes)
+                    self.signals_of(left.signals_of)
                 } else {
                     let head = file.poll_head();
                     head.ok_or(wrong("a file that nobody can wait for"))?
@@ -94,43 +143,123 @@ impl Files {
         }
         Ok(())
     }
-}
 
-/// What calls for the signals of process `pid`, or never if that is gone.
-fn signals_of(pid: Pid, processes: &[Arc<Process>]) -> Arc<dyn PollHead> {
-    match processes.binary_search_by_key(&pid, |process| process.pid()) {
-        Ok(at) => processes[at].signal_head().clone(),
-        Err(_) => Arc::new(Head::new()),
+    /// What calls for the signals of process `pid`, or never if that is gone.
+    fn signals_of(&self, pid: Pid) -> Arc<dyn PollHead> {
+        let processes = self.processes;
+        match processes.binary_search_by_key(&pid, |process| process.pid()) {
+            Ok(at) => processes[at].signal_head().clone(),
+            Err(_) => Arc::new(Head::new()),
+        }
+    }
+
+    /// Has each of `files` hear of the lost data that it would have heard of.
+    fn tell_of_losses(&self, files: &Numbered<Arc<OpenFile>>) -> Made<()> {
+        let nodes = || {
+            let all = files.0.iter().zip(&self.record.files);
+            all.filter_map(|((_, file), left)| match &left.to {
+                To::Node(node) => Some((file, node)),
+                To::Line(_)
+                | To::Pipe(_)
+                | To::EventFd(_)
+                | To::TimerFd(_)
+                | To::Signals(_)
+                | To::Epoll(_)
+                | To::PidFd(_)
+                | To::TcpSocket(_)
+                | To::Unix(_) => None,
+            })
+        };
+        for (file, node) in nodes() {
+            file.lose(node).map_err(|_| wrong("no such error"))?;
+        }
+        nodes().for_each(|(file, node)| file.hear(node));
+        Ok(())
+    }
+
+    fn opened(&self, left: &parts::File, among: &mut places::Arrived) -> Made<Arc<OpenFile>> {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let parts::File {
+            number: _,
+            flags,
+            notice,
+            to,
+        } = left;
+        let all_flags = OpenFlags::decode(HOST_PERSONALITY, *flags);
+        // That comes with whom it signals.
+        let flags = all_flags & !OpenFlags::FASYNC;
+        let file = match to {
+            To::Line(line) => self.on_line(line, flags, among),
+            To::Node(node) => self.at_place(node, flags, among),
+            To::Pipe(end) => {
+                let pipe = self.behind.pipes.get(end.pipe)?;
+                without_place(pipe.end_again(end, flags)?, flags)
+            }
+            To::EventFd(number) => without_place(self.behind.eventfds.get(*number)?, flags),
+            To::TimerFd(number) => without_place(self.behind.timerfds.get(*number)?, flags),
+            To::Signals(mask) => without_place(SignalFd::new(*mask), flags),
+            To::TcpSocket(number) => without_place(self.behind.tcp_sockets.get(*number)?, flags),
+            To::Epoll(number) => without_place(self.behind.epolls.get(*number)?, flags),
+            To::PidFd(serial) => without_place(self.targets.pidfd(*serial)?, flags),
+            To::Unix(number) => without_place(self.behind.unix.get(*number)?, flags),
+        }?;
+        let credentials = |number| self.credentials.get(number);
+        sigio::record::go_on(&file, all_flags, notice.as_ref(), credentials)?;
+        Ok(file)
+    }
+
+    fn on_line(
+        &self,
+        left: &Line,
+        flags: OpenFlags,
+        among: &mut places::Arrived,
+    ) -> Made<Arc<OpenFile>> {
+        let Line {
+            place,
+            terminal,
+            outlives_hangup,
+        } = left;
+        let on_terminal = TerminalFile::arrived(self.terminals.get(*terminal)?, *outlives_hangup);
+        let file = OpenFile::arrived(among.path(place)?, Arc::new(on_terminal), flags);
+        file.map_err(|_| wrong(NOT_OPEN))
+    }
+
+    fn at_place(
+        &self,
+        left: &Node,
+        flags: OpenFlags,
+        among: &mut places::Arrived,
+    ) -> Made<Arc<OpenFile>> {
+        let path = among.path(&left.place)?;
+        let ops = match path.file_type() {
+            _ if flags.contains(OpenFlags::O_PATH) => None,
+            FileType::Regular | FileType::Directory => None,
+            FileType::CharDevice => {
+                let ops = dev::opened_before(path.metadata().rdev, flags);
+                Some(ops.ok_or(wrong("no such device"))?)
+            }
+            _ => return Err(wrong(NOT_OPEN)),
+        };
+        let opener = match left.opener {
+            0 => None,
+            number => Some(self.credentials.get(number)?),
+        };
+        let file = OpenFile::go_on(path, ops, flags, opener, left);
+        file.map(Arc::new).map_err(|why| match why {
+            Errno::ENOMEM => Why::NoMemory,
+            _ => wrong(NOT_OPEN),
+        })
     }
 }
 
-/// The open files of `record`, those with a name each at its place `among`
-/// those that came along.
-pub fn open(
-    record: &Record,
-    terminals: &Terminals,
-    targets: &Targets,
-    among: &mut places::Arrived,
-) -> Result<Files, Error> {
-    let behind = Behind::of(record, targets)?;
-    let all = Numbered::of(
-        &record.files,
-        |left| left.number,
-        |left| opened(left, terminals, targets, &behind, among),
-    );
-    let timers = behind.timerfds.0.into_iter().map(|(_, timer)| timer);
-    Ok(Files {
-        all: all.map_err(of("file"))?,
-        timers: timers.collect(),
-        epolls: behind.epolls,
-        unix: behind.unix,
-    })
+const NOT_OPEN: &str = "one that does not open";
+
+fn without_place(ops: Arc<dyn FileOps>, flags: OpenFlags) -> Made<Arc<OpenFile>> {
+    OpenFile::anonymous(ops, flags).map_err(|_| wrong(NOT_OPEN))
 }
 
-/// The table `left`, whose descriptors name some of `files`.
-pub fn table(left: &parts::Descriptors, files: &Numbered<Arc<OpenFile>>) -> Made<FdTable> {
-    // The limit may be below a descriptor that was open before it.
-    let table = FdTable::new(u32::MAX);
+/// Puts those of `files` into `table` that `left` names.
+fn fill(table: &FdTable, left: &parts::Descriptors, files: &Numbered<Arc<OpenFile>>) -> Made<()> {
     for descriptor in &left.descriptors {
         // Without `..`, as whoever adds a field has to see to it here.
         let parts::Descriptor {
@@ -143,17 +272,17 @@ pub fn table(left: &parts::Descriptors, files: &Numbered<Arc<OpenFile>>) -> Made
             .insert_at(number, files.get(file)?, is_closed_by_exec)
             .map_err(|_| wrong("no place for a descriptor"))?;
     }
-    Ok(table)
+    Ok(())
 }
 
 /// Gives `table` the limit of `process`, which has it.
-pub fn set_limit(table: &FdTable, process: &parts::Process) {
+fn set_limit(table: &FdTable, process: &parts::Process) {
     let [limit, _] = process.limits[RLIMIT_NOFILE];
     table.set_limit(u32::try_from(limit).unwrap_or(u32::MAX));
 }
 
 /// What the files lead to.
-struct Behind {
+pub struct Behind {
     pipes: Numbered<Arc<Pipe>>,
     eventfds: Numbered<Arc<EventFd>>,
     timerfds: Numbered<Arc<TimerFd>>,
@@ -163,7 +292,7 @@ struct Behind {
 }
 
 impl Behind {
-    fn of(record: &Record, targets: &Targets) -> Result<Self, Error> {
+    pub fn of(record: &Record, targets: &Targets) -> Result<Self, Error> {
         let pipes = Numbered::of(
             &record.pipes,
             |left| left.number,
@@ -196,6 +325,12 @@ impl Behind {
             unix: unix_sockets(record, targets).map_err(of(UnixSocket::NAME))?,
         })
     }
+
+    /// Those that do not run yet.
+    pub fn into_timers(self) -> Vec<Arc<TimerFd>> {
+        let timers = self.timerfds.0.into_iter();
+        timers.map(|(_, timer)| timer).collect()
+    }
 }
 
 /// The UNIX sockets, which lead to each other.
@@ -210,50 +345,4 @@ fn unix_sockets(record: &Record, targets: &Targets) -> Made<Numbered<Arc<unix::S
         reschedule_if_needed();
     }
     Ok(all)
-}
-
-fn opened(
-    left: &parts::File,
-    terminals: &Terminals,
-    targets: &Targets,
-    behind: &Behind,
-    among: &mut places::Arrived,
-) -> Made<Arc<OpenFile>> {
-    // Without `..`, as whoever adds a field has to see to it here.
-    let parts::File {
-        number: _,
-        flags,
-        notice: _,
-        to,
-    } = left;
-    let flags = OpenFlags::decode(HOST_PERSONALITY, *flags);
-    let ops: Arc<dyn FileOps> = match to {
-        To::Line(line) => return on_line(line, flags, terminals, among),
-        To::Pipe(end) => behind.pipes.get(end.pipe)?.end_again(end, flags)?,
-        To::EventFd(number) => behind.eventfds.get(*number)?,
-        To::TimerFd(number) => behind.timerfds.get(*number)?,
-        To::Signals(mask) => SignalFd::new(*mask),
-        To::TcpSocket(number) => behind.tcp_sockets.get(*number)?,
-        To::Epoll(number) => behind.epolls.get(*number)?,
-        To::PidFd(serial) => targets.pidfd(*serial)?,
-        To::Unix(number) => behind.unix.get(*number)?,
-        To::Node(_) => return Err(wrong("a file that is no terminal")),
-    };
-    OpenFile::anonymous(ops, flags).map_err(|_| wrong("one that does not open"))
-}
-
-fn on_line(
-    left: &Line,
-    flags: OpenFlags,
-    terminals: &Terminals,
-    among: &mut places::Arrived,
-) -> Made<Arc<OpenFile>> {
-    let Line {
-        place,
-        terminal,
-        outlives_hangup,
-    } = left;
-    let on_terminal = TerminalFile::arrived(terminals.get(*terminal)?, *outlives_hangup);
-    let file = OpenFile::arrived(among.path(place)?, Arc::new(on_terminal), flags);
-    file.map_err(|_| wrong("one that does not open"))
 }

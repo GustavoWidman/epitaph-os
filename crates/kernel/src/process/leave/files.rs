@@ -1,12 +1,13 @@
-//! The tables of descriptors, the files behind them, and the terminals, pipes
-//! and the like behind those.
+//! The tables of descriptors, the files behind them with their locks, and the
+//! terminals, pipes and the like behind those.
 
 use alloc::{sync::Arc, vec::Vec};
 
 use abi::Errno;
+use cred::Cred;
 use handover::{
     parts::{self, Descriptor, Interests, Line, To},
-    Record,
+    Record, Why,
 };
 use vfs::{FdTable, OpenFile};
 
@@ -23,6 +24,7 @@ use crate::{
         memory::{list_of, push},
         programs::refused,
     },
+    locks,
     mm::user::leave::Locate,
     namespace::Net,
     pidfd::{self, PidFd, Target},
@@ -33,18 +35,19 @@ use crate::{
     },
     process::{survey, Process},
     sched::reschedule_if_needed,
+    sigio,
     signalfd::SignalFd,
     terminal::{job, Terminal, TerminalFile},
     timerfd::TimerFd,
     unix::{
         self,
-        record::{Numbers, Reached, Seen},
+        record::{Reached, Seen},
     },
 };
 
 /// What the files lead to.
-struct Behind {
-    terminals: Shared<Terminal>,
+pub struct Behind {
+    pub terminals: Shared<Terminal>,
     pipes: Shared<Pipe>,
     eventfds: Shared<EventFd>,
     timerfds: Shared<TimerFd>,
@@ -53,14 +56,9 @@ struct Behind {
     unix: Shared<unix::Socket>,
 }
 
-/// Adds all `tables` to `record`, with the files in them and the terminals of
-/// those and of the `processes`, which it returns.
-pub fn add(
-    tables: &Shared<FdTable>,
-    processes: &[Arc<Process>],
-    locate: Locate<'_>,
-    record: &mut Record,
-) -> Result<Shared<Terminal>, Errno> {
+/// The files that are open in `tables` or on their way through a socket, and the
+/// UNIX sockets that they lead to.
+pub fn of(tables: &Shared<FdTable>) -> Result<(Shared<OpenFile>, Shared<unix::Socket>), Errno> {
     let all = tables.all();
     let (mut reached, mut seen) = (Reached::default(), Seen::default());
     for (_, file) in all.flat_map(|(_, table)| survey::open_files(table)) {
@@ -68,40 +66,19 @@ pub fn add(
     }
     drop(seen);
     let files = Shared::of(reached.files.into_iter())?;
-    let unix = Shared::of(reached.sockets.into_iter())?;
-    let behind = Behind::of(&files, unix, processes)?;
-    behind.add(&files, processes, record)?;
-    let pidfds = files.all().filter_map(|(_, file)| file.ops_as::<PidFd>());
-    let pidfds = pidfds.map(|pidfd| pidfd.target().clone());
-    let senders = unix::record::senders(behind.unix.all().map(|(_, socket)| socket))?;
-    record.gone = pidfd::record::gone(pidfds.chain(senders.into_iter().map(Target::from)))?;
-    for (number, file) in files.all() {
-        push(
-            &mut record.files,
-            recorded(file, number, &mut *locate, &behind)?,
-        )?;
-    }
-    for (number, table) in tables.all() {
-        let mut descriptors = Vec::new();
-        for (descriptor, file) in survey::open_files(table) {
-            let descriptor = Descriptor {
-                number: descriptor as u32,
-                is_closed_by_exec: table.cloexec(descriptor)?,
-                file: files.number_of(&file)?,
-            };
-            push(&mut descriptors, descriptor)?;
-        }
-        let table = parts::Descriptors {
-            number,
-            descriptors,
-        };
-        push(&mut record.descriptors, table)?;
-    }
-    Ok(behind.terminals)
+    Ok((files, Shared::of(reached.sockets.into_iter())?))
+}
+
+/// Those of `file` that the record has: of who opened it, which nobody asks a
+/// terminal for, and of who chose whom it signals.
+pub fn credentials(file: &OpenFile) -> impl Iterator<Item = Arc<Cred>> {
+    let is_on_terminal = file.ops_as::<TerminalFile>().is_some();
+    let opener = file.opener().filter(|_| !is_on_terminal).cloned();
+    opener.into_iter().chain(sigio::record::chooser(file))
 }
 
 impl Behind {
-    fn of(
+    pub fn of(
         files: &Shared<OpenFile>,
         unix: Shared<unix::Socket>,
         processes: &[Arc<Process>],
@@ -164,7 +141,7 @@ impl Behind {
             push(&mut record.epolls, epoll.recorded(number))?;
             add_interests(number, epoll, files, processes, &mut record.interests)?;
         }
-        unix::record::add(&Numbers::of(files, &self.unix)?, record)
+        unix::record::add(&unix::record::Numbers::of(files, &self.unix)?, record)
     }
 }
 
@@ -201,46 +178,98 @@ fn add_interests(
     Ok(())
 }
 
-fn recorded(
-    file: &OpenFile,
-    number: u32,
-    locate: Locate<'_>,
-    behind: &Behind,
-) -> Result<parts::File, Errno> {
-    let to = if let Some(on_terminal) = file.ops_as::<TerminalFile>() {
-        let path = file.path();
-        let path = path.ok_or_else(|| refused(&"a terminal without a name"))?;
-        To::Line(Line {
-            place: locate(path)?,
-            terminal: behind.terminals.number_of(on_terminal.terminal())?,
-            outlives_hangup: on_terminal.outlives_hangup(),
+/// What open files name, and what names them.
+pub struct Numbers<'a> {
+    pub files: &'a Shared<OpenFile>,
+    pub tables: &'a Shared<FdTable>,
+    pub behind: &'a Behind,
+    pub credentials: &'a Shared<Cred>,
+    pub processes: &'a [Arc<Process>],
+}
+
+impl Numbers<'_> {
+    /// Adds the files to `record`, with their tables, terminals and locks.
+    pub fn add(&self, locate: Locate<'_>, record: &mut Record) -> Result<(), Errno> {
+        self.behind.add(self.files, self.processes, record)?;
+        let pidfds = self.files.all();
+        let pidfds = pidfds.filter_map(|(_, file)| file.ops_as::<PidFd>());
+        let pidfds = pidfds.map(|pidfd| pidfd.target().clone());
+        let sockets = self.behind.unix.all().map(|(_, socket)| socket);
+        let senders = unix::record::senders(sockets)?;
+        let senders = senders.into_iter().map(Target::from);
+        record.gone = pidfd::record::gone(pidfds.chain(senders))?;
+        for (number, file) in self.files.all() {
+            let recorded = self.recorded(file, number, &mut *locate)?;
+            push(&mut record.files, recorded)?;
+        }
+        for (number, table) in self.tables.all() {
+            let mut descriptors = Vec::new();
+            for (descriptor, file) in survey::open_files(table) {
+                let descriptor = Descriptor {
+                    number: descriptor as u32,
+                    is_closed_by_exec: table.cloexec(descriptor)?,
+                    file: self.files.number_of(&file)?,
+                };
+                push(&mut descriptors, descriptor)?;
+            }
+            let table = parts::Descriptors {
+                number,
+                descriptors,
+            };
+            push(&mut record.descriptors, table)?;
+        }
+        locks::record::leave(self.files, self.tables, record)
+    }
+
+    fn recorded(
+        &self,
+        file: &OpenFile,
+        number: u32,
+        locate: Locate<'_>,
+    ) -> Result<parts::File, Errno> {
+        let place = |locate: Locate<'_>| {
+            let path = file.path();
+            locate(path.ok_or_else(|| refused(&"a file without a place"))?)
+        };
+        let to = if let Some(on_terminal) = file.ops_as::<TerminalFile>() {
+            To::Line(Line {
+                place: place(locate)?,
+                terminal: self.behind.terminals.number_of(on_terminal.terminal())?,
+                outlives_hangup: on_terminal.outlives_hangup(),
+            })
+        } else if file.path().is_some() {
+            let opener = file.opener().map(|cred| self.credentials.number_of(cred));
+            let node = file.recorded(place(locate)?, opener.transpose()?.unwrap_or(0));
+            To::Node(node.map_err(|why| match why {
+                Why::NoMemory => Errno::ENOMEM,
+                why => refused(&why),
+            })?)
+        } else if let Some(pipe) = pipe::record::behind(file) {
+            let end = end_of(file, self.behind.pipes.number_of(&pipe)?);
+            To::Pipe(end.ok_or(Errno::EAGAIN)?)
+        } else if let Some(eventfd) = file.ops_as::<EventFd>() {
+            To::EventFd(self.behind.eventfds.number_of(&eventfd)?)
+        } else if let Some(timerfd) = file.ops_as::<TimerFd>() {
+            To::TimerFd(self.behind.timerfds.number_of(&timerfd)?)
+        } else if let Some(signals) = file.ops_as::<SignalFd>() {
+            To::Signals(signals.mask())
+        } else if let Some(socket) = file.ops_as::<TcpSocket>() {
+            To::TcpSocket(self.behind.tcp_sockets.number_of(&socket)?)
+        } else if let Some(epoll) = file.ops_as::<Epoll>() {
+            To::Epoll(self.behind.epolls.number_of(&epoll)?)
+        } else if let Some(pidfd) = file.ops_as::<PidFd>() {
+            To::PidFd(pidfd.serial())
+        } else if let Some(socket) = file.ops_as::<unix::Socket>() {
+            To::Unix(self.behind.unix.number_of(&socket)?)
+        } else {
+            return Err(refused(&"a file of a kind that has no place in a record"));
+        };
+        let number_of = |cred: &Arc<Cred>| self.credentials.number_of(cred);
+        Ok(parts::File {
+            number,
+            flags: file.flags().encode(HOST_PERSONALITY),
+            notice: sigio::record::recorded(file, number_of)?,
+            to,
         })
-    } else if file.path().is_some() {
-        return Err(refused(&"a file with a name that is no terminal"));
-    } else if let Some(pipe) = pipe::record::behind(file) {
-        let end = end_of(file, behind.pipes.number_of(&pipe)?);
-        To::Pipe(end.ok_or(Errno::EAGAIN)?)
-    } else if let Some(eventfd) = file.ops_as::<EventFd>() {
-        To::EventFd(behind.eventfds.number_of(&eventfd)?)
-    } else if let Some(timerfd) = file.ops_as::<TimerFd>() {
-        To::TimerFd(behind.timerfds.number_of(&timerfd)?)
-    } else if let Some(signals) = file.ops_as::<SignalFd>() {
-        To::Signals(signals.mask())
-    } else if let Some(socket) = file.ops_as::<TcpSocket>() {
-        To::TcpSocket(behind.tcp_sockets.number_of(&socket)?)
-    } else if let Some(epoll) = file.ops_as::<Epoll>() {
-        To::Epoll(behind.epolls.number_of(&epoll)?)
-    } else if let Some(pidfd) = file.ops_as::<PidFd>() {
-        To::PidFd(pidfd.serial())
-    } else if let Some(socket) = file.ops_as::<unix::Socket>() {
-        To::Unix(behind.unix.number_of(&socket)?)
-    } else {
-        return Err(refused(&"a file of a kind that has no place in a record"));
-    };
-    Ok(parts::File {
-        number,
-        flags: file.flags().encode(HOST_PERSONALITY),
-        notice: None,
-        to,
-    })
+    }
 }

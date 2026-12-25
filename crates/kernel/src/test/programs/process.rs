@@ -15,8 +15,8 @@ use epitaph_boot::elf::Machine;
 use handover::{
     parts::{
         self, Call, Descriptor, Descriptors, Dump, End, Ended, File, First, Gone, Handler,
-        Handlers, Holder, Life, Like, Nameless, News, Phase, Places, Sleeping, Timer, TimerClock,
-        TimerTells, To, Usage, Waiting, Worker,
+        Handlers, Holder, Life, Like, Nameless, News, Phase, Place, Places, Sleeping, Timer,
+        TimerClock, TimerTells, To, Usage, Waiting, Worker,
     },
     Bytes, Record,
 };
@@ -385,7 +385,7 @@ fn change(lone: &Lone) -> TestResult {
 }
 
 /// The first process, which has `files`.
-fn first(program: &Program, files: FdTable) -> Result<Lone, &'static str> {
+pub(super) fn first(program: &Program, files: FdTable) -> Result<Lone, &'static str> {
     let number = pid::claim(1).map_err(|_| "there is a first process")?;
     let mm = Some(program.mm.clone());
     let lone = Lone::with(number, &program.vfs, mm, files, || {})?;
@@ -401,7 +401,7 @@ fn registers() -> Registers {
 }
 
 /// The record of `lone`, which goes on at [`ENTRY`] and has its files in `vfs`.
-fn left(lone: &Lone, names: &UtsNs, vfs: &Vfs) -> Result<Holding, Errno> {
+pub(super) fn left(lone: &Lone, names: &UtsNs, vfs: &Vfs) -> Result<Holding, Errno> {
     let goes_on = GoesOn::ToUser(None);
     let thread = Leaving::with(lone.task.clone(), goes_on, registers());
     let all = Everybody {
@@ -583,7 +583,7 @@ fn add_history(record: &mut Record) {
 }
 
 /// The processes of `record` and their files.
-fn arrive_all(record: &Record) -> Result<(Arrived, Next), handover::Error> {
+pub(super) fn arrive_all(record: &Record) -> Result<(Arrived, Next), handover::Error> {
     let mut next = Next::of(record)?;
     // Its pages have other owners here.
     let mut own = |frame: PhysAddr, _| frame::page_info(frame).get();
@@ -634,7 +634,7 @@ pub fn a_process_comes_back() -> TestResult {
 
 /// How many owners each page has that `record` names. The memory that they
 /// were of went with its last thread.
-fn owners(record: &Record) -> Vec<u32> {
+pub(super) fn owners(record: &Record) -> Vec<u32> {
     let runs = record.runs.iter().flat_map(|runs| &runs.runs);
     let frames = runs
         .filter(|run| has_frames(run))
@@ -686,15 +686,8 @@ fn in_order(record: &Record) -> Record {
         undos.put(&mut thread.semaphores);
     }
     let of_all = |order: &mut Order, number: &mut u32| order.put(number);
-    let own = record.credentials.iter_mut().map(|one| &mut one.number);
-    own.for_each(|number| of_all(&mut credentials, number));
-    record.credentials.sort_unstable_by_key(|one| one.number);
-    let own = record.handlers.iter_mut().map(|one| &mut one.number);
-    own.for_each(|number| of_all(&mut handlers, number));
-    record.handlers.sort_unstable_by_key(|one| one.number);
-    let own = record.places.iter_mut().map(|one| &mut one.number);
-    own.for_each(|number| of_all(&mut places, number));
-    record.places.sort_unstable_by_key(|one| one.number);
+    // The files come in the order of the descriptors, whose tables are in that
+    // of the threads.
     let own = record.descriptors.iter_mut().map(|one| &mut one.number);
     own.for_each(|number| of_all(&mut tables, number));
     record.descriptors.sort_unstable_by_key(|one| one.number);
@@ -750,13 +743,109 @@ fn in_order(record: &Record) -> Record {
     let own = record.tcp_sockets.iter_mut().map(|one| &mut one.number);
     own.for_each(|number| of_all(&mut tcp_sockets, number));
     record.tcp_sockets.sort_unstable_by_key(|one| one.number);
+    for file in &mut record.files {
+        if let To::Node(node) = &mut file.to {
+            credentials.put(&mut node.opener);
+        }
+        let chooser = file.notice.as_mut().and_then(|own| own.chooser.as_mut());
+        if let Some(chooser) = chooser {
+            credentials.put(&mut chooser.credentials);
+        }
+    }
+    let own = record.credentials.iter_mut().map(|one| &mut one.number);
+    own.for_each(|number| of_all(&mut credentials, number));
+    record.credentials.sort_unstable_by_key(|one| one.number);
+    let own = record.handlers.iter_mut().map(|one| &mut one.number);
+    own.for_each(|number| of_all(&mut handlers, number));
+    record.handlers.sort_unstable_by_key(|one| one.number);
+    let own = record.places.iter_mut().map(|one| &mut one.number);
+    own.for_each(|number| of_all(&mut places, number));
+    record.places.sort_unstable_by_key(|one| one.number);
+    for lock in &mut record.locks {
+        files.put(&mut lock.file);
+        tables.put(&mut lock.descriptors);
+        // Those of a process name any open file of the one that is locked.
+        if lock.descriptors != 0 {
+            let place = |number: u32| match &record.files[number as usize - 1].to {
+                To::Node(node) => Some(&node.place),
+                _ => None,
+            };
+            let mut same = (1..=lock.file).filter(|&number| place(number) == place(lock.file));
+            lock.file = same.next().expect("it is one of them");
+        }
+    }
+    let order = |own: &parts::Locks| (own.file, own.descriptors, own.is_whole);
+    record.locks.sort_by_key(order);
+    let leases = record.leases.iter_mut();
+    leases.for_each(|lease| files.put(&mut lease.file));
+    record.leases.sort_unstable_by_key(|lease| lease.file);
+    record
+}
+
+/// `record` with its named files in the order of their paths, as the kernel
+/// numbers them as it comes to look at them.
+fn by_name(record: &Record) -> Record {
+    let mut order: Vec<_> = (1..)
+        .zip(&record.named_files)
+        .map(|(number, own)| {
+            let place = Place {
+                mount: 0,
+                file: number,
+            };
+            ((own.mounted, name_at(record, &place), own.inode), number)
+        })
+        .collect();
+    order.sort_unstable();
+    let new = |file: &mut u32| {
+        let place = order.iter().position(|(_, number)| number == file);
+        *file = place.map_or(0, |place| place as u32 + 1);
+    };
+    let mut record = record.clone();
+    for file in &mut record.named_files {
+        new(&mut file.number);
+        new(&mut file.directory);
+    }
+    record.named_files.sort_unstable_by_key(|file| file.number);
+    for mount in &mut record.mounts {
+        new(&mut mount.root);
+        mount
+            .place
+            .iter_mut()
+            .for_each(|place| new(&mut place.file));
+    }
+    for object in &mut record.objects {
+        if let parts::Contents::File(place) = &mut object.contents {
+            new(&mut place.file);
+        }
+    }
+    let programs = record.spaces.iter_mut();
+    let programs = programs.flat_map(|space| &mut space.executable);
+    let own = record.places.iter_mut();
+    let own = own.flat_map(|own| [&mut own.root, &mut own.working]);
+    let open = record
+        .files
+        .iter_mut()
+        .filter_map(|file| match &mut file.to {
+            To::Line(line) => Some(&mut line.place),
+            To::Node(node) => Some(&mut node.place),
+            To::Pipe(_)
+            | To::EventFd(_)
+            | To::TimerFd(_)
+            | To::Signals(_)
+            | To::Epoll(_)
+            | To::PidFd(_)
+            | To::TcpSocket(_)
+            | To::Unix(_) => None,
+        });
+    let all = programs.chain(own).chain(open);
+    all.for_each(|place| new(&mut place.file));
     record
 }
 
 /// Whether `holding` has what `record` has.
 fn is_same(holding: &Holding, record: &Record) -> TestResult {
-    let record = &in_order(&by_use(record));
-    let again = &in_order(&by_use(holding.record()));
+    let record = &by_name(&in_order(&by_use(record)));
+    let again = &by_name(&in_order(&by_use(holding.record())));
     let host_name = &again.machine.host_name;
     let same = [
         (again.processes == record.processes, "another process"),
@@ -770,6 +859,8 @@ fn is_same(holding: &Holding, record: &Record) -> TestResult {
         (again.named_files == record.named_files, "other files there"),
         (again.descriptors == record.descriptors, "other descriptors"),
         (again.files == record.files, "other files"),
+        (again.locks == record.locks, "other locks"),
+        (again.leases == record.leases, "other leases"),
         (again.terminals == record.terminals, "another terminal"),
         (again.pipes == record.pipes, "other pipes"),
         (
@@ -1088,7 +1179,7 @@ fn end_all(tasks: Vec<Arc<Task>>, processes: Vec<Arc<process::Process>>) {
     }
 }
 
-fn leaves(lone: &Lone, record: &Record, vfs: &Vfs) -> TestResult {
+pub(super) fn leaves(lone: &Lone, record: &Record, vfs: &Vfs) -> TestResult {
     // SAFETY: the thread has not run, and its frame stays as long as it.
     let frame = unsafe { &*lone.task.trap_frame() };
     check([frame.pc(), frame.sp()] == [ENTRY, STACK], "another frame")?;
@@ -1101,11 +1192,11 @@ fn leaves(lone: &Lone, record: &Record, vfs: &Vfs) -> TestResult {
 }
 
 /// What is wrong with a record, and how it gets there.
-type Damage = (&'static str, fn(&mut Record));
+pub(super) type Damage = (&'static str, fn(&mut Record));
 
 /// Each of these is refused, and nothing of it stays.
 pub fn takes_no_process_that_it_cannot_run() -> TestResult {
-    let wrong: [Damage; 18] = [
+    let wrong: [Damage; 16] = [
         ("a thread of a process that ended", |record| {
             record.processes[0].life = Life::Ended(0)
         }),
@@ -1123,11 +1214,6 @@ pub fn takes_no_process_that_it_cannot_run() -> TestResult {
         }),
         ("a line that is not there", |record| {
             record.terminals[0].device ^= 1 << 8
-        }),
-        ("a file that is not there", |record| {
-            let mut files = record.named_files.iter_mut();
-            let console = files.find(|file| file.name.0 == b"console");
-            console.expect("the console is open").name = Bytes(b"none".to_vec())
         }),
         ("a pipe that is too large", |record| {
             record.pipes[0].size = 1 << 27
@@ -1152,10 +1238,6 @@ pub fn takes_no_process_that_it_cannot_run() -> TestResult {
                     dump: None,
                 }),
             });
-        }),
-        ("a descriptor that no file has", |record| {
-            record.interests[0].interests.pop();
-            record.interests[0].interests[0].descriptor = 1 << 31
         }),
         ("securebits", |record| {
             record.credentials[0].securebits = 1 << 31

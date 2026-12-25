@@ -13,11 +13,11 @@ use core::{fmt::Display, iter, mem};
 
 use ::cgroup::ROOT;
 use abi::Errno;
-use vfs::{FdTable, FsContext, OpenFile};
+use vfs::{Cred, FdTable, OpenFile, Path};
 
-use super::{seccomp::Mode, Controls, Life, Mm, Process, Thread};
+use super::{leave::files, seccomp::Mode, Controls, Life, Mm, Process, Thread};
 use crate::{
-    block,
+    block, dev,
     epoll::Epoll,
     eventfd::EventFd,
     fs,
@@ -357,18 +357,22 @@ fn look_at_ipc(namespaces: &Namespaces, lines: &mut Lines<'_>) {
 }
 
 fn look_at_files(thread: &Thread, seen: &mut Seen, lines: &mut Lines<'_>) {
-    let (Some(files), Some(fs)) = (thread.live_files(), thread.live_fs()) else {
+    let Some(files) = thread.live_files() else {
         return;
     };
     if !is_new(&mut seen.files, &files) {
         return;
     }
+    let top = match thread.live_namespaces() {
+        Some(namespaces) => namespaces.mounts.root(),
+        None => return,
+    };
     for (number, file) in open_files(&files) {
-        if let Some(why) = why_no_file(&file, &fs) {
+        if let Some(why) = why_no_file(&file, &top) {
             lines.add(format_args!("descriptor {number} {why}"));
         }
         if file.is_ops::<unix::Socket>() {
-            look_through(file, number, &fs, seen, lines);
+            look_through(file, number, &top, seen, lines);
         }
     }
 }
@@ -378,7 +382,7 @@ fn look_at_files(thread: &Thread, seen: &mut Seen, lines: &mut Lines<'_>) {
 fn look_through(
     file: Arc<OpenFile>,
     number: i32,
-    fs: &FsContext,
+    top: &Path,
     seen: &mut Seen,
     lines: &mut Lines<'_>,
 ) {
@@ -392,7 +396,7 @@ fn look_through(
         ));
     }
     for file in reached.files.iter().skip(1) {
-        if let Some(why) = why_no_file(file, fs) {
+        if let Some(why) = why_no_file(file, top) {
             lines.add(format_args!(
                 "a file on its way through descriptor {number} {why}"
             ));
@@ -424,39 +428,50 @@ pub(super) fn open_files(files: &FdTable) -> impl Iterator<Item = (i32, Arc<Open
     numbers.filter_map(|number| Some((number, files.get(number).ok()?)))
 }
 
-/// What the record has no place for in an open file, whose name is one from the
-/// root of `fs`.
-fn why_no_file(file: &OpenFile, fs: &FsContext) -> Option<String> {
+/// What the record has no place for in an open file, whose name is as seen from
+/// `top`.
+fn why_no_file(file: &OpenFile, top: &Path) -> Option<String> {
     let named = file.ops_as::<PidFd>();
     if named.is_some_and(|pidfd| pidfd.target().is_of_another_group()) {
         return Some("names a process that ended in a control group".into());
     }
-    let why = match file.ops_as::<TerminalFile>() {
-        Some(on_terminal) => why_no_line(&on_terminal).map(String::from),
-        None if is_kept(file) => {
-            let socket = file.ops_as::<TcpSocket>();
-            let why = socket.and_then(|socket| socket.why_not_kept());
-            why.map(|why| format!("leads to a TCP socket that {why}"))
-        }
-        None => {
-            let (root, ..) = fs.all();
-            let name = file.path().map(|path| path.name_from(&root));
-            let name = name.unwrap_or_else(|| file.anonymous_name());
-            Some(format!("leads to {}", shown(&name)))
-        }
+    let by_another = files::credentials(file).any(|cred| !goes_on(&cred));
+    if by_another {
+        return Some("was opened by somebody that the next kernel does not know".into());
+    }
+    if let Some(on_terminal) = file.ops_as::<TerminalFile>() {
+        let why = match on_terminal.terminal().is_on_line() {
+            false => Some("is on a terminal that is no serial line"),
+            true => on_terminal
+                .hung_up()
+                .then_some("is of a terminal that hung up"),
+        };
+        return why.map(String::from);
+    }
+    if is_kept(file) {
+        let socket = file.ops_as::<TcpSocket>();
+        let why = socket.and_then(|socket| socket.why_not_kept());
+        return why.map(|why| format!("leads to a TCP socket that {why}"));
+    }
+    let name = || {
+        let name = file.path().map(|path| path.name_from(top));
+        shown(&name.unwrap_or_else(|| file.anonymous_name()))
     };
-    let has_more = || file.has_attachments();
-    why.or_else(|| has_more().then(|| "has a lock, or somebody to signal".into()))
+    let has_ops = || {
+        let rdev = file.path().map(|path| path.metadata().rdev);
+        rdev.is_some_and(|rdev| dev::opened_before(rdev, file.flags()).is_some())
+    };
+    let path = match file.path() {
+        Some(path) if file.ops().is_none() || has_ops() => path,
+        _ => return Some(format!("leads to {}", name())),
+    };
+    let why = fs::places::in_the_way(path).or_else(|| file.why_not_left())?;
+    Some(format!("leads to {}, on {why}", name()))
 }
 
-fn why_no_line(on_terminal: &TerminalFile) -> Option<&'static str> {
-    if !on_terminal.terminal().is_on_line() {
-        return Some("is on a terminal that is no serial line");
-    }
-    if on_terminal.hung_up() {
-        return Some("is of a terminal that hung up");
-    }
-    None
+/// Whether the record has all of `cred`.
+fn goes_on(cred: &Cred) -> bool {
+    cred.domain.is_none() && cred.user_ns.is_initial()
 }
 
 /// Whether the record has a place for what `file` leads to, which is not a

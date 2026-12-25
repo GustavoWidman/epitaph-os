@@ -8,7 +8,6 @@
 use std::arch::asm;
 use std::cell::Cell;
 use std::ffi::c_int;
-use std::fs::File;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -17,7 +16,7 @@ use cases::fail;
 use cases::identity::{expect, must};
 use cases::memory::{Region, MADV_DONTNEED, MAP_PRIVATE, MAP_SHARED};
 use cases::pty::{self, TIOCGSID, TIOCSCTTY};
-use cases::raw::{call, Sys, EBUSY, ENOMEM};
+use cases::raw::{at, call, text, Sys, CWD, EBUSY, ENOMEM};
 use cases::signals::{self, Taken};
 use cases::sys;
 use disk::kexec::CMD_KEXEC;
@@ -153,12 +152,16 @@ fn squeeze() {
     }
 }
 
-/// With a file open it cannot go on, and all stays as it is.
+/// With mounts that nothing leads to but a descriptor it cannot go on, and all
+/// stays as it is.
 fn refuse() {
-    let file = must(File::open(INIT), INIT);
+    const OPEN_TREE_CLONE: u64 = 1;
+    let root = text("/");
+    let tree = call(Sys::open_tree, [CWD, at(&root), OPEN_TREE_CLONE]);
+    let tree = must(tree, "open_tree");
     let result = next_kernel(&mut Registers::new(0));
-    expect(result, -i64::from(EBUSY), "leaving with an open file");
-    drop(file);
+    expect(result, -i64::from(EBUSY), "leaving with a tree of mounts");
+    must(call(Sys::close, [tree]), "close");
 }
 
 /// What the program has, in each place where it can have something.

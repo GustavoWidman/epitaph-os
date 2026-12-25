@@ -193,6 +193,29 @@ pub(crate) fn in_pieces(
 
 pub struct Devices;
 
+/// A device that keeps nothing for those who open it.
+fn of_nobody(rdev: Dev) -> Option<Arc<dyn FileOps>> {
+    Some(match rdev {
+        NULL => Arc::new(mem::Null),
+        ZERO | FULL => Arc::new(mem::Zero { full: rdev == FULL }),
+        RANDOM | URANDOM => Arc::new(random::Random {
+            waits: rdev == RANDOM,
+        }),
+        _ => return None,
+    })
+}
+
+/// What a file with these `flags` had open under the last kernel, if that is a
+/// device that is no other one here. Who only writes to `/dev/kmsg` has no place
+/// in the log.
+pub fn opened_before(rdev: Dev, flags: OpenFlags) -> Option<Arc<dyn FileOps>> {
+    let writes_only = flags & OpenFlags::O_ACCMODE == OpenFlags::O_WRONLY;
+    match rdev {
+        KMSG if writes_only => Some(Arc::new(Kmsg::opened())),
+        rdev => of_nobody(rdev),
+    }
+}
+
 impl SpecialFiles for Devices {
     fn nameless(&self, file: &vfs::OpenFile) -> Option<Path> {
         crate::fs::nameless::location(file)
@@ -204,15 +227,13 @@ impl SpecialFiles for Devices {
         rdev: Dev,
         flags: OpenFlags,
     ) -> vfs::Result<Arc<dyn FileOps>> {
+        if let Some(ops) = of_nobody(rdev) {
+            return Ok(ops);
+        }
         Ok(match rdev {
             crate::block::loop_device::CONTROL => Arc::new(crate::block::loop_device::Control),
             crate::block::mapper::CONTROL => Arc::new(crate::block::mapper::Control),
             AUTOFS => Arc::new(crate::fs::autofs::Control),
-            NULL => Arc::new(mem::Null),
-            ZERO | FULL => Arc::new(mem::Zero { full: rdev == FULL }),
-            RANDOM | URANDOM => Arc::new(random::Random {
-                waits: rdev == RANDOM,
-            }),
             KMSG => Arc::new(Kmsg::open(AccessMode::from_flags(flags)?)?),
             TTY => {
                 let terminal = job::controlling().ok_or(Errno::ENXIO)?;
