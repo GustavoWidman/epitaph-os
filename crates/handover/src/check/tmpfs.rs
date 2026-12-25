@@ -6,8 +6,8 @@ use alloc::vec::Vec;
 use super::{check_synchrony, each, rising, Checked, NO_OBJECT};
 use crate::{
     parts::{
-        Contents, MemoryAttribute, MemoryAttributes, MemoryFilesystem, MemoryInode, MemoryInodes,
-        MemoryName, MemoryNames, MemoryNode,
+        Contents, FileTime, MemoryAttribute, MemoryAttributes, MemoryFilesystem, MemoryInode,
+        MemoryInodes, MemoryName, MemoryNames, MemoryNode,
     },
     section::Section,
     Error, Record, Why,
@@ -20,7 +20,7 @@ const SEALS: u32 = 0x3f;
 const FLAGS: u32 = 0xf0;
 const HUGE: &[u8] = b"hugetlbfs";
 /// `NAME_MAX`.
-const LONGEST_NAME: usize = 255;
+pub const LONGEST_NAME: usize = 255;
 
 pub fn check(record: &Record) -> Result<(), Error> {
     rising(&record.memory_filesystems, |at| at.number)?;
@@ -140,7 +140,7 @@ impl<'a> Tree<'a> {
                 &inode.modified,
                 &inode.changed,
             ];
-            if times.iter().any(|time| time.nanos >= 1_000_000_000) {
+            if !times.into_iter().all(is_time) {
                 return Err("a time past its second");
             }
             if inode.above != 0 {
@@ -314,6 +314,10 @@ fn list_of<T>(count: usize) -> Result<Vec<T>, Why> {
     let mut list = Vec::new();
     list.try_reserve_exact(count).map_err(|_| Why::NoMemory)?;
     Ok(list)
+}
+
+pub fn is_time(time: &FileTime) -> bool {
+    time.nanos < 1_000_000_000
 }
 
 const NO_FILESYSTEM: &str = "no such filesystem";

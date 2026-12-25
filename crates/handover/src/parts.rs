@@ -19,10 +19,12 @@ use crate::{
     wire::{bits, choices, fields, Bytes, Field},
 };
 
+mod autofs;
 mod files;
 mod mounts;
 mod tmpfs;
 
+pub use autofs::*;
 pub use files::*;
 pub use mounts::*;
 pub use tmpfs::*;
@@ -77,6 +79,8 @@ sections! {
     45 Heard "events of watches" version 1,
     46 Unread "unread text" version 1,
     47 MappedFile "mapped file" version 1,
+    48 Autofs "autofs" version 1,
+    49 AutofsFiles "files of an autofs" version 1,
     9 Process "process" version 3,
     10 Thread "thread" version 3,
     23 ProcessTimer "timer" version 1,

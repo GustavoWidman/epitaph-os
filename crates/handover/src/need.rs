@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::{
-    parts::{Contents, MemoryNode, Object, Owner, Run, RunMarks},
+    parts::{AutofsNode, Contents, MemoryNode, Object, Owner, Run, RunMarks},
     waiting::PART,
     Record, PAGE_SIZE,
 };
@@ -25,8 +25,8 @@ pub struct Costs {
     pub locked: u64,
     /// One of those locks.
     pub lock: u64,
-    /// A pipe, an eventfd, a timerfd, an epoll, a timer or something that is
-    /// gone, without the bytes in a pipe and what an epoll watches.
+    /// A pipe, an eventfd, a timerfd, an epoll, a timer, something that is gone
+    /// or a request to the daemon of an autofs, without the bytes in a pipe and what an epoll watches.
     pub object: u64,
     pub socket: u64,
     /// A UNIX socket, without its extended attributes and its messages.
@@ -69,7 +69,8 @@ pub struct Costs {
     pub table: u64,
     /// A page of a file in memory.
     pub page_of_file: u64,
-    /// A file, directory or whatever else a filesystem in memory has.
+    /// A file, directory or whatever else a filesystem in memory or an autofs
+    /// has.
     pub inode: u64,
     /// A name in one of its directories, but for the bytes of it.
     pub name: u64,
@@ -87,8 +88,9 @@ pub struct Costs {
 const LEVELS: [u32; 3] = [9, 18, 27];
 
 impl Record {
-    /// The bytes that a kernel takes to make the mounts, and the filesystems in
-    /// memory besides the pages that their files have.
+    /// The bytes that a kernel takes to make the mounts, what daemons made in an
+    /// autofs, and the filesystems in memory besides the pages that their files
+    /// have.
     pub fn bytes_for_files(&self, costs: &Costs) -> u64 {
         let inodes = self.memory_inodes.iter().flat_map(|all| &all.inodes);
         let inodes = inodes.map(|inode| {
@@ -108,6 +110,14 @@ impl Record {
             let bytes = one.name.0.len() + one.value.0.len();
             costs.attribute + bytes as u64 * costs.byte
         });
+        let of_autofs = self.autofs_files.iter().flat_map(|all| &all.files);
+        let of_autofs = of_autofs.map(|file| {
+            let to = match &file.node {
+                AutofsNode::Directory(_) => 0,
+                AutofsNode::Link(to) => to.0.len(),
+            };
+            costs.inode + costs.name + (file.name.0.len() + to) as u64 * costs.byte
+        });
         let mounts = self.mounts.len() + self.mounted_filesystems.len();
         let sources = self.mounted_filesystems.iter();
         let sources = sources.filter_map(|own| own.source.as_ref());
@@ -119,6 +129,7 @@ impl Record {
             + sources.sum::<u64>()
             + inodes.sum::<u64>()
             + names.sum::<u64>()
+            + of_autofs.sum::<u64>()
             + attributes.sum::<u64>()
             + self.pages_of_files() * costs.page_of_file
     }
@@ -155,7 +166,12 @@ impl Record {
             + self.timerfds.len()
             + self.epolls.len()
             + self.timers.len()
-            + self.gone.len();
+            + self.gone.len()
+            + self
+                .autofs
+                .iter()
+                .map(|own| own.requests.len())
+                .sum::<usize>();
         let of_messages = self.messages.iter().map(|some| some.messages.len());
         let attributes = self.unix_sockets.iter();
         let attributes: usize = attributes.map(|socket| socket.attributes.len()).sum();
@@ -399,8 +415,8 @@ mod tests {
         let locked = record.locks.len() + record.leases.len();
         assert_eq!(count(|costs| costs.locked = 1), locked as u64);
         // Two pipes, of which one has bytes, an eventfd, a timerfd, two epolls,
-        // four timers and two that are gone.
-        assert_eq!(count(|costs| costs.object = 1), 12);
+        // four timers, two that are gone and two requests to an autofs.
+        assert_eq!(count(|costs| costs.object = 1), 14);
         assert_eq!(count(|costs| costs.pipe_page = 1), 1);
         assert_eq!(
             count(|costs| costs.unix_socket = 1),
@@ -460,12 +476,14 @@ mod tests {
         let sources = record.mounted_filesystems.iter();
         let sources = sources.filter_map(|own| own.source.as_ref());
         let sources: usize = sources.map(|source| source.0.len()).sum();
+        // `srv`, `www`, and `link`, which leads to `/mnt`.
+        let of_autofs = 3 + 3 + 4 + 4;
         let bytes = 2 * bytes_of_names + of_attributes.sum::<usize>() + bytes_of_named;
-        let bytes = (bytes + of_inodes + sources) as u64;
+        let bytes = (bytes + of_inodes + sources + of_autofs) as u64;
         assert_eq!(count(|costs| costs.byte = 1), bytes);
-        let inodes = inodes.len() as u64;
+        let inodes = inodes.len() as u64 + 3;
         assert_eq!(count(|costs| costs.inode = 1), inodes);
-        assert_eq!(count(|costs| costs.name = 1), names.len() as u64);
+        assert_eq!(count(|costs| costs.name = 1), names.len() as u64 + 3);
         let of_attributes = attributes.len() as u64;
         assert_eq!(count(|costs| costs.attribute = 1), of_attributes);
         let of_named = named.len() as u64;

@@ -901,6 +901,71 @@ fn new_socket() -> TcpSocket {
     }
 }
 
+fn autofs_place(mode: u32) -> AutofsPlace {
+    let time = |seconds| FileTime { seconds, nanos: 7 };
+    AutofsPlace {
+        mode,
+        user: 1000,
+        group: 100,
+        accessed: time(1_700_000_001),
+        modified: time(1_700_000_002),
+        changed: time(1_700_000_003),
+        mounted_for: [1000, 100],
+        used_at: 70_000_000_000,
+        timeout: (mode != 0o555).then_some(30),
+    }
+}
+
+/// One whose daemon mounts what is at `home` and unmounts what is at `srv/www`.
+fn autofs() -> Autofs {
+    let request = |token, name, is_expiry| AutofsRequest {
+        token,
+        name: bytes(name),
+        is_expiry,
+        user: 1000,
+        owner: [1000, 100],
+        visitors: 2,
+    };
+    Autofs {
+        filesystem: 6,
+        root: autofs_place(0o755),
+        next_place: 3,
+        next_inode: 6,
+        next_token: 9,
+        timeout: 300,
+        group: 5,
+        daemon: Some(AutofsDaemon {
+            file: 3,
+            descriptor: 7,
+        }),
+        requests: vec![request(5, b"home", false), request(8, b"srv/www", true)],
+    }
+}
+
+/// `srv` with `www` in it, and a link, in two parts.
+fn autofs_files() -> Vec<AutofsFiles> {
+    let file = |inode, directory, place, name, node, mode| AutofsFile {
+        inode,
+        directory,
+        place,
+        name: bytes(name),
+        node,
+        own: autofs_place(mode),
+    };
+    let part = |files| AutofsFiles {
+        filesystem: 6,
+        files,
+    };
+    let to = AutofsNode::Link(bytes(b"/mnt"));
+    vec![
+        part(vec![
+            file(2, 1, 0, b"srv", AutofsNode::Directory(1), 0o700),
+            file(4, 1, 2, b"link", to, 0o555),
+        ]),
+        part(vec![file(5, 2, 0, b"www", AutofsNode::Directory(0), 0o755)]),
+    ]
+}
+
 fn mounted_filesystems() -> Vec<MountedFilesystem> {
     let of = |number, filesystem, source: Option<&[u8]>| MountedFilesystem {
         number,
@@ -1367,12 +1432,22 @@ fn machine_and_program() -> Record {
         memory_inodes,
         memory_names,
         memory_attributes,
-        kernel_filesystems: vec![KernelFilesystem {
-            number: 3,
-            kind: bytes(b"proc"),
-            device: 0x1c,
-            options: bytes(b"hidepid=2"),
-        }],
+        kernel_filesystems: vec![
+            KernelFilesystem {
+                number: 3,
+                kind: bytes(b"proc"),
+                device: 0x1c,
+                options: bytes(b"hidepid=2"),
+            },
+            KernelFilesystem {
+                number: 6,
+                kind: bytes(b"autofs"),
+                device: 0x1b,
+                options: bytes(b"minproto=5,maxproto=5,indirect"),
+            },
+        ],
+        autofs: vec![autofs()],
+        autofs_files: autofs_files(),
         mounted_filesystems: mounted_filesystems(),
         named_files: named_files(),
         mounts: mounts(),
