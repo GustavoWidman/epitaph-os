@@ -172,7 +172,7 @@ pub(super) fn membership(
     let socket = id(socket)?;
     let groups = &net.inet.groups;
     let change = match name {
-        IP_ADD_MEMBERSHIP | IPV6_JOIN_GROUP | MCAST_JOIN_GROUP => Change::Join,
+        IP_ADD_MEMBERSHIP | IPV6_JOIN_GROUP | MCAST_JOIN_GROUP => Change::Join(Filter::default()),
         IP_DROP_MEMBERSHIP | IPV6_LEAVE_GROUP | MCAST_LEAVE_GROUP => Change::Leave,
         IP_MSFILTER | MCAST_MSFILTER => {
             let mode = word(&data, size - 8);

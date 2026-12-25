@@ -55,7 +55,8 @@ pub struct Filter {
 }
 
 pub enum Change {
-    Join,
+    /// It has to be new in the group.
+    Join(Filter),
     Leave,
     Source {
         include: bool,
@@ -311,8 +312,8 @@ impl Memberships {
         let group = self.groups.get(&key);
         let old = group.and_then(|group| group.members.get(&socket));
         let next = match change {
-            Change::Join if old.is_some() => return Err(Refused::Joined),
-            Change::Join => Some(Filter::default()),
+            Change::Join(_) if old.is_some() => return Err(Refused::Joined),
+            Change::Join(filter) => Some(filter),
             Change::Leave => None,
             Change::Replace(filter) if filter.include && filter.sources.is_empty() => None,
             Change::Replace(_) if old.is_none() => return Err(Refused::Mode),
@@ -426,6 +427,19 @@ impl Memberships {
             }
         }
         (was_joined != is_joined).then_some(is_joined)
+    }
+
+    /// The group of `socket` that comes after `last`, by group and then by
+    /// interface, or the first one, and what the socket wants of it.
+    pub fn group_after(&self, socket: u64, last: Option<Key>) -> Option<(Key, &Filter)> {
+        let after = match last {
+            Some((index, group)) => Bound::Excluded((group, index)),
+            None => Bound::Unbounded,
+        };
+        let groups = &self.sockets.get(&socket)?.groups;
+        let &(group, index) = groups.range((after, Bound::Unbounded)).next()?;
+        let key = (index, group);
+        Some((key, self.groups.get(&key)?.members.get(&socket)?))
     }
 
     /// Has `socket`, which is closed, leave one of its groups. Returns that

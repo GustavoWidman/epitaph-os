@@ -63,6 +63,11 @@ fn query(version: Version, group: IpAddr) -> Message {
     })
 }
 
+const JOIN: Change = Change::Join(Filter {
+    include: false,
+    sources: Vec::new(),
+});
+
 const EVERY: IpAddr = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
 
 #[test]
@@ -71,7 +76,7 @@ fn sources_come_in_pieces() {
     let mut wanted = Vec::new();
     // Most have none, and those that have some have more than a piece.
     for at in 0..150 {
-        held.ask(1, group(at), Change::Join).unwrap();
+        held.ask(1, group(at), JOIN).unwrap();
         for from in (0..5).filter(|_| at % 40 == 0) {
             let block = Change::Source {
                 include: false,
@@ -100,27 +105,27 @@ fn sources_come_in_pieces() {
 #[test]
 fn groups_are_charged_to_the_socket() {
     let mut held = Memberships::default();
-    let most = (1..).find(|&at| held.ask(1, group(at), Change::Join).is_err());
+    let most = (1..).find(|&at| held.ask(1, group(at), JOIN).is_err());
     // `sock_kmalloc` keeps what a socket has below `optmem_max`.
     assert_eq!(most, Some((OPTIONS as u32 - 1) / 56 + 1));
-    assert_eq!(held.ask(1, group(9999), Change::Join), Err(Refused::Memory));
+    assert_eq!(held.ask(1, group(9999), JOIN), Err(Refused::Memory));
     // Each socket has its own, and gets back what it leaves.
-    assert_eq!(held.ask(2, group(9999), Change::Join), Ok(Some(true)));
+    assert_eq!(held.ask(2, group(9999), JOIN), Ok(Some(true)));
     assert_eq!(held.ask(1, group(1), Change::Leave), Ok(Some(false)));
-    assert_eq!(held.ask(1, group(9999), Change::Join), Ok(None));
+    assert_eq!(held.ask(1, group(9999), JOIN), Ok(None));
     while held.leave_any(1, START).is_some() {}
-    assert_eq!(held.ask(1, group(1), Change::Join), Ok(Some(true)));
+    assert_eq!(held.ask(1, group(1), JOIN), Ok(Some(true)));
 }
 
 #[test]
 fn both_families_and_one_interface_count() {
     let mut held = Memberships::default();
-    held.ask(1, group(1), Change::Join).unwrap();
-    held.ask(1, group(2), Change::Join).unwrap();
-    held.ask(2, group(2), Change::Join).unwrap();
+    held.ask(1, group(1), JOIN).unwrap();
+    held.ask(1, group(2), JOIN).unwrap();
+    held.ask(2, group(2), JOIN).unwrap();
     let v4 = Ipv4Addr::new(239, 0, 0, 1).into();
-    held.ask(1, (LINK, v4), Change::Join).unwrap();
-    held.ask(1, (LINK + 1, v4), Change::Join).unwrap();
+    held.ask(1, (LINK, v4), JOIN).unwrap();
+    held.ask(1, (LINK + 1, v4), JOIN).unwrap();
     assert!(held.exceeds(LINK, 2));
     assert!(!held.exceeds(LINK, 3));
     assert!(held.exceeds(LINK + 1, 0));
@@ -132,13 +137,13 @@ fn few_groups_of_ipv4() {
     let mut held = Memberships::default();
     let group = |at: u8| (LINK, IpAddr::from([239, 1, 1, at]));
     for at in 0..20 {
-        assert_eq!(held.ask(1, group(at), Change::Join), Ok(Some(true)));
+        assert_eq!(held.ask(1, group(at), JOIN), Ok(Some(true)));
     }
-    assert_eq!(held.ask(1, group(20), Change::Join), Err(Refused::Many));
-    assert_eq!(held.ask(1, group(3), Change::Join), Err(Refused::Joined));
-    assert_eq!(held.ask(1, self::group(1), Change::Join), Ok(Some(true)));
+    assert_eq!(held.ask(1, group(20), JOIN), Err(Refused::Many));
+    assert_eq!(held.ask(1, group(3), JOIN), Err(Refused::Joined));
+    assert_eq!(held.ask(1, self::group(1), JOIN), Ok(Some(true)));
     assert_eq!(held.ask(1, group(3), Change::Leave), Ok(Some(false)));
-    assert_eq!(held.ask(1, group(20), Change::Join), Ok(Some(true)));
+    assert_eq!(held.ask(1, group(20), JOIN), Ok(Some(true)));
 }
 
 #[test]
@@ -169,8 +174,7 @@ fn a_query_is_answered_in_pieces() {
         let mut held = Memberships::default();
         let random = &mut random();
         for at in 0..GROUPS {
-            held.ask(u64::from(at / 1000), group(at), Change::Join)
-                .unwrap();
+            held.ask(u64::from(at / 1000), group(at), JOIN).unwrap();
         }
         held.tell_all(START + Duration::from_secs(60), random);
         held.input(LINK, true, query(version, EVERY), START, random);
@@ -191,7 +195,7 @@ fn a_query_about_a_group_is_about_no_other() {
     let mut held = Memberships::default();
     let random = &mut random();
     for at in 0..10 {
-        held.ask(1, group(at), Change::Join).unwrap();
+        held.ask(1, group(at), JOIN).unwrap();
     }
     held.tell_all(START + Duration::from_secs(60), random);
     held.input(
@@ -229,7 +233,7 @@ fn changes_do_not_pile_up() {
         add,
         source: source(at),
     };
-    held.ask(1, group(1), Change::Join).unwrap();
+    held.ask(1, group(1), JOIN).unwrap();
     held.tell_all(START + Duration::from_secs(60), &mut random());
     for at in 0..5000 {
         held.ask(1, group(1), change(true, at)).unwrap();
@@ -270,8 +274,8 @@ fn nothing_stays_behind() {
         let random = &mut random();
         held.input(LINK, true, query(Version::Legacy, EVERY), START, random);
         for at in 0..200 {
-            held.ask(1, group(at), Change::Join).unwrap();
-            held.ask(2, group(at), Change::Join).unwrap();
+            held.ask(1, group(at), JOIN).unwrap();
+            held.ask(2, group(at), JOIN).unwrap();
         }
         held.tell_all(START + Duration::from_secs(1), random);
         if forget {
@@ -308,12 +312,12 @@ fn the_interface_wants_what_any_socket_does() {
             sources: sources.into_iter().collect(),
         };
         let change = match random() % 3 {
-            0 => Change::Join,
+            0 => JOIN,
             1 => Change::Leave,
             _ => Change::Replace(filter.clone()),
         };
         let next = match &change {
-            Change::Join => Some(Filter::default()),
+            Change::Join(filter) => Some(filter.clone()),
             Change::Replace(filter) if !filter.include || !filter.sources.is_empty() => {
                 Some(filter.clone())
             }
@@ -346,4 +350,33 @@ fn the_interface_wants_what_any_socket_does() {
             }
         }
     }
+}
+
+#[test]
+fn a_socket_says_its_groups() {
+    let mut held = Memberships::default();
+    let v4 = |last| IpAddr::V4(Ipv4Addr::new(239, 0, 0, last));
+    let some = Filter {
+        include: true,
+        sources: vec![Ipv4Addr::new(192, 0, 2, 1).into()],
+    };
+    let wanted = [
+        ((LINK, v4(1)), Filter::default()),
+        ((LINK + 1, v4(1)), some),
+        ((LINK, v4(2)), Filter::default()),
+        (group(1), Filter::default()),
+    ];
+    for (key, filter) in wanted.iter().rev() {
+        held.ask(1, *key, Change::Join(filter.clone())).unwrap();
+    }
+    held.ask(2, (LINK, v4(3)), JOIN).unwrap();
+    let mut last = None;
+    for (key, filter) in &wanted {
+        assert_eq!(held.group_after(1, last), Some((*key, filter)));
+        last = Some(*key);
+    }
+    assert_eq!(held.group_after(1, last), None);
+    assert_eq!(held.group_after(3, None), None);
+    let again = held.ask(1, (LINK, v4(1)), JOIN);
+    assert_eq!(again, Err(Refused::Joined));
 }
