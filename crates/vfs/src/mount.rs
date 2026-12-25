@@ -89,7 +89,7 @@ impl Not for MountFlags {
 /// The flags of a mount or a filesystem, and above them in the same word how
 /// many files are open for writing through it: no file opens for writing
 /// while it becomes read-only.
-struct Usage(AtomicU64);
+pub(crate) struct Usage(AtomicU64);
 
 impl Usage {
     const WRITER: u64 = 1 << 32;
@@ -98,7 +98,7 @@ impl Usage {
         Usage(AtomicU64::new(flags.0.into()))
     }
 
-    fn flags(&self) -> MountFlags {
+    pub(crate) fn flags(&self) -> MountFlags {
         MountFlags(self.0.load(Ordering::Relaxed) as u32)
     }
 
@@ -138,21 +138,21 @@ impl Usage {
 
 /// A filesystem for as long as any mount shows it.
 pub(crate) struct Mounted {
-    fs: Arc<dyn FileSystem>,
+    pub(crate) fs: Arc<dyn FileSystem>,
     pub(crate) root: Arc<Dentry>,
     /// The user namespace it was mounted from, which says whose its files
     /// may be.
     pub(crate) owner: UserNs,
     /// What it was said to be mounted from, if anything was.
-    source: Option<Vec<u8>>,
+    pub(crate) source: Option<Vec<u8>>,
     /// The files open for writing through any mount of it, and
     /// [`MountFlags::RDONLY`] if nothing changes through any.
-    usage: Usage,
+    pub(crate) usage: Usage,
     /// How many directories were moved out of the part of the filesystem that
     /// a mount shows, and one for each that is on its way.
-    strays: AtomicUsize,
+    pub(crate) strays: AtomicUsize,
     /// Whether a mount shows a part of it alone, or did.
-    shows_part: AtomicBool,
+    pub(crate) shows_part: AtomicBool,
     /// What Landlock has rules for.
     pub(crate) ruled: Arc<Ruled>,
 }
@@ -327,7 +327,8 @@ impl Drop for NsRef {
     }
 }
 
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+/// The id of the next mount.
+pub(crate) static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) struct Mount {
     pub(crate) id: u64,
@@ -341,36 +342,36 @@ pub(crate) struct Mount {
     pub(crate) internal: bool,
     /// The mount's [`MountFlags`], which `MS_REMOUNT` changes, and the files
     /// open for writing through it.
-    usage: Usage,
+    pub(crate) usage: Usage,
     /// Those of them that stay, because a more privileged namespace set
     /// them.
-    kept_flags: AtomicU32,
+    pub(crate) kept_flags: AtomicU32,
     /// Came from a more privileged namespace together with the mount below,
     /// and so may not show what it covers.
-    locked: AtomicBool,
+    pub(crate) locked: AtomicBool,
     /// Whether a locked mount sits on this one, or did. [`Mount::put`] and
     /// [`Mount::lock`] mark it, with the tree or before others know the mount.
-    has_locked: AtomicBool,
+    pub(crate) has_locked: AtomicBool,
     /// Marked by MNT_EXPIRE and not visited since.
     pub(crate) expiring: AtomicBool,
     /// The user namespace whose ids own the files, if it is an ID-mapped
     /// mount. It stays once it is there.
-    owners: Once<UserNs>,
-    place: RwLock<Place>,
-    above: RwLock<BTreeMap<Spot, Above>>,
+    pub(crate) owners: Once<UserNs>,
+    pub(crate) place: RwLock<Place>,
+    pub(crate) above: RwLock<BTreeMap<Spot, Above>>,
     /// Mounts on this one that went out of the tree with it, and go on
     /// covering what they cover.
-    covers: Mutex<Vec<Arc<Mount>>>,
+    pub(crate) covers: Mutex<Vec<Arc<Mount>>>,
     pub(crate) sharing: Mutex<Sharing>,
     pub(crate) shares: Shares,
     pub(crate) listed: Arc<Listed>,
 }
 
 #[derive(Default)]
-struct Place {
+pub(crate) struct Place {
     /// Where it is attached; `None` for the root of a tree and for what is
     /// out of any.
-    at: Option<Path>,
+    pub(crate) at: Option<Path>,
     /// Where it was attached until it went, for as long as that must not be
     /// dropped.
     left: Option<Path>,
@@ -380,14 +381,14 @@ struct Place {
 
 /// Where a mount sits on another: the number of the dentry, which only a
 /// directory has, and its address.
-type Spot = (u64, usize);
+pub(crate) type Spot = (u64, usize);
 
 fn spot(dentry: &Arc<Dentry>) -> Spot {
     (dentry.number(), Arc::as_ptr(dentry) as usize)
 }
 
 /// A mount as the one below it knows it.
-struct Above {
+pub(crate) struct Above {
     on: Arc<Dentry>,
     mount: Weak<Mount>,
     /// Somebody finds out whether the mount can go, see [`Closed`].
@@ -409,10 +410,21 @@ impl Mount {
         flags: MountFlags,
         internal: bool,
     ) -> Arc<Mount> {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        Mount::numbered(id, fs, root, flags, internal)
+    }
+
+    /// One with an id that no other has.
+    pub(crate) fn numbered(
+        id: u64,
+        fs: Arc<Mounted>,
+        root: Arc<Dentry>,
+        flags: MountFlags,
+        internal: bool,
+    ) -> Arc<Mount> {
         if !Arc::ptr_eq(&root, &fs.root) {
             fs.show_part(&root);
         }
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         Arc::new(Mount {
             id,
             slots: notify::Slots::of(id, fs.dev()),

@@ -68,12 +68,17 @@ pub(crate) enum Copied {
     SharedSlave,
 }
 
-static NEXT_GROUP: AtomicU32 = AtomicU32::new(1);
+/// The number of the next group.
+pub(crate) static NEXT_GROUP: AtomicU32 = AtomicU32::new(1);
 
 impl Group {
     fn new() -> Arc<Group> {
+        Group::numbered(NEXT_GROUP.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub(crate) fn numbered(id: u32) -> Arc<Group> {
         Arc::new(Group {
-            id: NEXT_GROUP.fetch_add(1, Ordering::Relaxed),
+            id,
             members: Mutex::default(),
             slaves: Mutex::default(),
         })
@@ -147,7 +152,7 @@ impl Group {
     }
 }
 
-fn set_peers(mount: &Arc<Mount>, group: Arc<Group>) {
+pub(crate) fn set_peers(mount: &Arc<Mount>, group: Arc<Group>) {
     let member = Member {
         mount: Arc::downgrade(mount),
         listed: mount.listed.clone(),
@@ -156,7 +161,7 @@ fn set_peers(mount: &Arc<Mount>, group: Arc<Group>) {
     mount.sharing.lock().peers = Some(group);
 }
 
-fn set_master(mount: &Arc<Mount>, master: Option<Arc<Group>>) {
+pub(crate) fn set_master(mount: &Arc<Mount>, master: Option<Arc<Group>>) {
     let old = core::mem::replace(&mut mount.sharing.lock().master, master.clone());
     if let Some(old) = old {
         old.slaves.lock().remove(&mount.id);
@@ -392,7 +397,7 @@ fn grow<T>(list: &mut Vec<T>) -> Result<()> {
 }
 
 /// Adds `value` at the end of `list`, or fails with `ENOMEM`.
-fn push<T>(list: &mut Vec<T>, value: T) -> Result<()> {
+pub(crate) fn push<T>(list: &mut Vec<T>, value: T) -> Result<()> {
     grow(list)?;
     list.push(value);
     Ok(())

@@ -66,6 +66,14 @@ impl Family {
 /// The filesystem at the bottom of every tree, which is one directory.
 struct Nothing;
 
+/// What [`FileSystem::name`] says of the filesystem at the bottom.
+pub const NOTHING: &str = "nullfs";
+
+/// The filesystem at the bottom of every tree.
+pub fn nothing() -> Arc<dyn FileSystem> {
+    Arc::new(Nothing)
+}
+
 impl FileSystem for Nothing {
     fn root(&self) -> Arc<dyn Inode> {
         Arc::new(Nothing)
@@ -80,7 +88,7 @@ impl FileSystem for Nothing {
     }
 
     fn name(&self) -> &'static str {
-        "nullfs"
+        NOTHING
     }
 }
 
@@ -240,6 +248,20 @@ impl MountNs {
         ns
     }
 
+    /// The first namespace as an earlier kernel left it, whose `tree` has each
+    /// mount after the one it is on.
+    pub(crate) fn arrived(tree: &[Arc<Mount>]) -> Result<Arc<MountNs>> {
+        let ns = MountNs::new(&Arc::default(), INITIAL_INODE, UserNs::INITIAL, None);
+        ns.settle(tree, &mut Stock::default())?;
+        Ok(ns)
+    }
+
+    /// The mount that has no other below it.
+    pub(crate) fn bottom(&self) -> Arc<Mount> {
+        let root = self.root.get().and_then(Weak::upgrade);
+        root.expect("a namespace in use has its root")
+    }
+
     /// A named namespace containing just the inaccessible bottom of
     /// the mount stack. It cannot expose any of the caller's files.
     pub fn empty(&self, owner: UserNs, inode: u64, counted: NsCount) -> Arc<MountNs> {
@@ -388,8 +410,7 @@ impl MountNs {
 
     /// What `/` is to a process that enters the namespace.
     pub fn root(&self) -> Path {
-        let root = self.root.get().and_then(Weak::upgrade);
-        cover(root.expect("a namespace in use has its root").root_path())
+        cover(self.bottom().root_path())
     }
 
     /// Makes `tree` that of the namespace, which nobody knows yet. If `stock`

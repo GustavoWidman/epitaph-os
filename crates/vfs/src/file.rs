@@ -810,6 +810,19 @@ impl OpenFile {
         Arc::new(OpenFile::new(Some(path), io, OpenFlags::O_PATH))
     }
 
+    /// A description that came from another kernel, of what is at `path` and
+    /// goes through `ops`. Nobody asks whether it may be opened, and no watch
+    /// hears of it.
+    pub fn arrived(path: Path, ops: Arc<dyn FileOps>, flags: OpenFlags) -> Result<Arc<OpenFile>> {
+        let access = AccessMode::from_flags(flags)?;
+        Ok(Arc::new(OpenFile::open_ops(
+            Some(path),
+            access,
+            ops,
+            flags,
+        )?))
+    }
+
     /// A description with no name, such as either end of a `pipe`.
     pub fn anonymous(ops: Arc<dyn FileOps>, flags: OpenFlags) -> Result<Arc<OpenFile>> {
         let access = AccessMode::from_flags(flags)?;

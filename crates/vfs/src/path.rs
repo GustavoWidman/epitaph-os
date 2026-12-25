@@ -1006,6 +1006,12 @@ impl FsContext {
         Ok(())
     }
 
+    /// Has the context go on where it was under another kernel, which it may
+    /// though it could not go there.
+    pub fn go_on_at(&self, root: Path, cwd: Path) {
+        self.change(|places| (places.root, places.cwd) = (root, cwd));
+    }
+
     /// `chroot` to a resolved location. The working directory stays.
     pub fn chroot(&self, cred: &Cred, to: Path) -> Result<()> {
         if !to.is_dir() {
