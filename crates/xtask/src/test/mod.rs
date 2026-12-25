@@ -10,6 +10,7 @@ mod catalog;
 mod crash;
 mod disks;
 mod expect;
+mod far_end;
 mod firmware;
 mod hang;
 mod host_console;
