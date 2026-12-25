@@ -457,6 +457,8 @@ struct State {
     atime: Timespec,
     mtime: Timespec,
     ctime: Timespec,
+    /// The `ctime` that a program saw last.
+    shown: Option<Timespec>,
     /// The extended attributes, by full name.
     xattrs: Xattrs,
     acls: Acls,
@@ -464,12 +466,20 @@ struct State {
 }
 
 impl State {
+    /// The time that a change at `now` gives the node: a later one if a
+    /// program that looked could miss the change.
+    fn time_of_change(&self, now: Timespec, host: &dyn Host) -> Timespec {
+        match self.shown {
+            Some(shown) if now <= shown => host.later(),
+            _ => now,
+        }
+    }
+
     /// What [`Node::read_until`] is to be.
     fn read_until(&self) -> i64 {
-        let order = |time: Timespec| (time.tv_sec, time.tv_nsec);
         if self.flags & (crate::flags::NOATIME | crate::flags::IMMUTABLE) != 0 {
             i64::MAX
-        } else if order(self.atime) > order(self.mtime).max(order(self.ctime)) {
+        } else if self.atime > self.mtime.max(self.ctime) {
             let until = self.atime.tv_sec.saturating_add(RELATIME_INTERVAL);
             until.min(i64::MAX - 1)
         } else {
@@ -658,6 +668,7 @@ impl Node {
             atime: now,
             mtime: now,
             ctime: now,
+            shown: None,
             xattrs: Xattrs::new(),
             acls: Acls::default(),
             body,
@@ -699,6 +710,41 @@ impl Node {
         }
     }
 
+    /// The metadata of the node, which has `state`.
+    fn metadata_in(&self, state: &State) -> Metadata {
+        let (size, blocks, rdev) = match &state.body {
+            Body::Regular(data) => (
+                data.size,
+                data.pages.len() * (PAGE_SIZE as u64 / 512),
+                Dev::default(),
+            ),
+            Body::Directory(dir) => (
+                (dir.entries.len() as u64 + 2) * DIRENT_SIZE,
+                0,
+                Dev::default(),
+            ),
+            Body::Symlink(target) => (target.len() as u64, target.blocks(), Dev::default()),
+            Body::Device(rdev) => (0, 0, *rdev),
+            Body::Special => (0, 0, Dev::default()),
+        };
+        Metadata {
+            ino: self.ino,
+            file_type: self.file_type,
+            perm: state.perm,
+            nlink: state.nlink,
+            uid: state.uid,
+            gid: state.gid,
+            may_have_acl: state.acls.access.is_some(),
+            is_decided_elsewhere: false,
+            rdev,
+            size,
+            blocks,
+            atime: state.atime,
+            mtime: state.mtime,
+            ctime: state.ctime,
+        }
+    }
+
     fn now(&self) -> Timespec {
         self.fs.host.now()
     }
@@ -730,8 +776,8 @@ impl Node {
     fn dir_changed(&self, nlink_delta: i32, now: Timespec) {
         let mut state = self.change();
         state.nlink = state.nlink.wrapping_add_signed(nlink_delta);
-        state.mtime = now;
-        state.ctime = now;
+        let now = state.time_of_change(now, &*self.fs.host);
+        (state.mtime, state.ctime) = (now, now);
     }
 
     /// Takes a name from the node, and gives back the room of that name if it
@@ -742,7 +788,7 @@ impl Node {
             let mut state = self.change();
             state.nlink = if is_dir { 0 } else { state.nlink - 1 };
             state.linkable = false;
-            state.ctime = now;
+            state.ctime = state.time_of_change(now, &*self.fs.host);
             state.nlink
         };
         if left != 0 {
@@ -762,7 +808,7 @@ impl Node {
         }
         state.nlink += 1;
         state.linkable = false;
-        state.ctime = now;
+        state.ctime = state.time_of_change(now, &*self.fs.host);
         state.above = dir.this.clone();
         Ok(())
     }
@@ -771,7 +817,7 @@ impl Node {
     fn moved(&self, dir: &Node, now: Timespec) {
         let mut state = self.change();
         state.linkable = false;
-        state.ctime = now;
+        state.ctime = state.time_of_change(now, &*self.fs.host);
         state.above = dir.this.clone();
     }
 
@@ -837,7 +883,7 @@ impl Node {
             Body::Directory(_) => return Err(Errno::EISDIR),
             _ => return Err(Errno::EINVAL),
         };
-        state.mtime = now;
+        state.mtime = state.time_of_change(now, &*self.fs.host);
         drop(state);
         self.remove_pages(leaving);
         Ok(())
@@ -1043,7 +1089,7 @@ impl Inode for Node {
         let now = self.fs.host.now();
         let mut state = self.change();
         state.flags = flags;
-        state.ctime = now;
+        state.ctime = state.time_of_change(now, &*self.fs.host);
         Ok(())
     }
 
@@ -1058,38 +1104,13 @@ impl Inode for Node {
     }
 
     fn metadata(&self) -> Metadata {
-        let state = self.state.lock();
-        let (size, blocks, rdev) = match &state.body {
-            Body::Regular(data) => (
-                data.size,
-                data.pages.len() * (PAGE_SIZE as u64 / 512),
-                Dev::default(),
-            ),
-            Body::Directory(dir) => (
-                (dir.entries.len() as u64 + 2) * DIRENT_SIZE,
-                0,
-                Dev::default(),
-            ),
-            Body::Symlink(target) => (target.len() as u64, target.blocks(), Dev::default()),
-            Body::Device(rdev) => (0, 0, *rdev),
-            Body::Special => (0, 0, Dev::default()),
-        };
-        Metadata {
-            ino: self.ino,
-            file_type: self.file_type,
-            perm: state.perm,
-            nlink: state.nlink,
-            uid: state.uid,
-            gid: state.gid,
-            may_have_acl: state.acls.access.is_some(),
-            is_decided_elsewhere: false,
-            rdev,
-            size,
-            blocks,
-            atime: state.atime,
-            mtime: state.mtime,
-            ctime: state.ctime,
-        }
+        self.metadata_in(&self.state.lock())
+    }
+
+    fn metadata_to_show(&self) -> Metadata {
+        let mut state = self.state.lock();
+        state.shown = Some(state.ctime);
+        self.metadata_in(&state)
     }
 
     fn handle(&self) -> Option<Handle> {
@@ -1127,6 +1148,7 @@ impl Inode for Node {
         if let Some(gid) = attr.gid {
             state.gid = gid;
         }
+        let now = state.time_of_change(now, &*self.fs.host);
         let time = |set: TimeSet| match set {
             TimeSet::Now => now,
             TimeSet::At(time) => time,
@@ -1296,6 +1318,7 @@ impl Inode for Node {
                 return Err(Errno::EPERM);
             }
             let leaving = data.punch(offset..end);
+            let now = state.time_of_change(now, &*self.fs.host);
             (state.mtime, state.ctime) = (now, now);
             drop(state);
             self.remove_pages(leaving);
@@ -1321,6 +1344,7 @@ impl Inode for Node {
         }
         if !keep_size && end > data.size {
             data.size = end;
+            let now = state.time_of_change(now, &*self.fs.host);
             (state.mtime, state.ctime) = (now, now);
         }
         Ok(())
@@ -1625,7 +1649,7 @@ impl Inode for Node {
         if kind == AclKind::Access && !keeps_group_id {
             state.perm &= !S_ISGID;
         }
-        state.ctime = now;
+        state.ctime = state.time_of_change(now, &*self.fs.host);
         Ok(())
     }
 
@@ -1650,7 +1674,7 @@ impl Inode for Node {
         let before = state.xattrs.room();
         let set = state.xattrs.set(name, value, flags);
         if set.is_ok() {
-            state.ctime = now;
+            state.ctime = state.time_of_change(now, &*self.fs.host);
         }
         self.fs.inodes.give(before + room - state.xattrs.room());
         set
@@ -1662,7 +1686,7 @@ impl Inode for Node {
         let before = state.xattrs.room();
         state.xattrs.remove(name)?;
         self.fs.inodes.give(before - state.xattrs.room());
-        state.ctime = now;
+        state.ctime = state.time_of_change(now, &*self.fs.host);
         Ok(())
     }
 }

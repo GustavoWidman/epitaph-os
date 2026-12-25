@@ -233,6 +233,7 @@ impl Node {
             atime: time_of(accessed),
             mtime: time_of(modified),
             ctime: time_of(changed),
+            shown: Some(time_of(changed)),
             xattrs: Xattrs::new(),
             acls,
             body,

@@ -120,8 +120,8 @@ fn write_batch(
     }
     if done > 0 {
         data.size = data.size.max(offset + done as u64);
-        state.mtime = now;
-        state.ctime = now;
+        let now = state.time_of_change(now, &*node.fs.host);
+        (state.mtime, state.ctime) = (now, now);
     }
     drop(state);
     node.fs.pages.give(room);

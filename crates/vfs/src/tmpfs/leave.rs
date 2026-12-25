@@ -309,6 +309,8 @@ impl Node {
             atime,
             mtime,
             ctime,
+            // Programs of the next kernel may have seen any.
+            shown: _,
             // In a section of their own.
             xattrs: _,
             acls,
