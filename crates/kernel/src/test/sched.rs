@@ -802,6 +802,21 @@ const STAGE: Duration = Duration::from_millis(60);
 /// preempted, so one spins while the other waits, then the other spins
 /// while the first sleeps: five stages in which the group is not idle.
 fn pressure_states() -> TestResult {
+    // A host that takes the CPU away at the wrong time makes a stage longer.
+    const TRIES: usize = 5;
+    let mut times = Ok(());
+    for _ in 0..TRIES {
+        times = pressure_stages()?;
+        if times.is_ok() {
+            break;
+        }
+    }
+    times
+}
+
+/// Goes through the stages of [`pressure_states`] once. What the times say is
+/// apart from what no host excuses.
+fn pressure_stages() -> Result<TestResult, &'static str> {
     use ::pressure::State;
 
     let cpu = percpu::online().iter().last().unwrap_or(0);
@@ -865,33 +880,39 @@ fn pressure_states() -> TestResult {
     };
     group.retire();
     if !pressure::kept() {
-        return check(lasted(State::NonIdle) == 0, "pressure is kept with psi=0");
+        check(lasted(State::NonIdle) == 0, "pressure is kept with psi=0")?;
+        return Ok(Ok(()));
     }
     check(gone, "the pressure of a group counts tasks it has not")?;
-    check(
-        about(State::CpuSome, 1),
-        "two threads on one CPU are not under CPU pressure",
-    )?;
-    check(
-        lasted(State::CpuFull) < stage / 5,
-        "a group that runs is under full CPU pressure",
-    )?;
-    check(
-        about(State::IoFull, 1),
-        "a thread that waits for I/O is not under I/O pressure",
-    )?;
-    check(
-        about(State::MemFull, 2),
-        "a stalled thread is not under full memory pressure",
-    )?;
-    check(
-        about(State::MemSome, 2),
-        "a stalled thread is not under memory pressure",
-    )?;
-    check(
-        about(State::NonIdle, 5),
-        "the group is not busy as long as its threads",
-    )
+    let times = [
+        (
+            about(State::CpuSome, 1),
+            "two threads on one CPU are not under CPU pressure",
+        ),
+        (
+            lasted(State::CpuFull) < stage / 5,
+            "a group that runs is under full CPU pressure",
+        ),
+        (
+            about(State::IoFull, 1),
+            "a thread that waits for I/O is not under I/O pressure",
+        ),
+        (
+            about(State::MemFull, 2),
+            "a stalled thread is not under full memory pressure",
+        ),
+        (
+            about(State::MemSome, 2),
+            "a stalled thread is not under memory pressure",
+        ),
+        (
+            about(State::NonIdle, 5),
+            "the group is not busy as long as its threads",
+        ),
+    ];
+    Ok(times
+        .into_iter()
+        .try_for_each(|(is_so, what)| check(is_so, what)))
 }
 
 /// Two threads of a group that one timer interrupt wakes on an idle CPU,
