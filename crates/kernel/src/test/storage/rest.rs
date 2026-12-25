@@ -36,24 +36,28 @@ use crate::{
 /// deleted files that are open starts.
 const INCOMPAT: usize = 1024 + 0x60;
 const RECOVER: u32 = 4;
-const ORPHANS: usize = 1024 + 0xE8;
+pub(super) const ORPHANS: usize = 1024 + 0xE8;
 
-type Mounted = (Arc<Ext4Fs>, Arc<RamDisk>);
+pub(super) type Mounted = (Arc<Ext4Fs>, Arc<RamDisk>);
 
-fn mounted(image: Vec<u8>) -> Result<Mounted, &'static str> {
+pub(super) fn mounted(image: Vec<u8>) -> Result<Mounted, &'static str> {
     let (device, ram) = ram_device(image, 128);
     Ok((mount(device)?, ram))
 }
 
-fn mount(device: Arc<BlockDevice>) -> Result<Arc<Ext4Fs>, &'static str> {
+pub(super) fn mount(device: Arc<BlockDevice>) -> Result<Arc<Ext4Fs>, &'static str> {
     ext4fs::mount(device, b"ram".to_vec(), false).map_err(|_| "the image did not mount read-write")
 }
 
-fn begin() -> Result<rest::Rest, &'static str> {
+pub(super) fn begin() -> Result<rest::Rest, &'static str> {
     rest::begin().map_err(|_| "the filesystems did not come to rest")
 }
 
-fn write(root: &Arc<dyn Inode>, name: &[u8], data: &[u8]) -> Result<Arc<dyn Inode>, &'static str> {
+pub(super) fn write(
+    root: &Arc<dyn Inode>,
+    name: &[u8],
+    data: &[u8],
+) -> Result<Arc<dyn Inode>, &'static str> {
     let file = root.create(name, new_node(NodeKind::Regular));
     let file = file.map_err(|_| "creating a file failed")?;
     let written = file.write_at(WriteAt::Offset(0), data);
@@ -61,7 +65,7 @@ fn write(root: &Arc<dyn Inode>, name: &[u8], data: &[u8]) -> Result<Arc<dyn Inod
     Ok(file)
 }
 
-fn word(image: &[u8], at: usize) -> u32 {
+pub(super) fn word(image: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(image[at..at + 4].try_into().unwrap())
 }
 
@@ -83,7 +87,7 @@ fn has(fs: &Ext4Fs, name: &[u8], data: &[u8]) -> TestResult {
     holds(&file, data)
 }
 
-fn holds(file: &Arc<dyn Inode>, data: &[u8]) -> TestResult {
+pub(super) fn holds(file: &Arc<dyn Inode>, data: &[u8]) -> TestResult {
     let mut back = vec![0u8; data.len() + 1];
     let read = file.read_at(0, &mut back);
     check(

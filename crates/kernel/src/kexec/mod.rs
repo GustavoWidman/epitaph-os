@@ -245,8 +245,9 @@ fn find_programs(still: &mut Still) -> Result<Holding, Errno> {
     // Tests of the way alone, with whatever runs.
     #[cfg(feature = "handover")]
     if let Some("nothing" | "damaged") = cmdline::value("epitaph.handover") {
-        still.files = Some(rest::begin()?);
-        return process::leave::nothing(&UtsNs::current());
+        let rest = still.files.insert(rest::begin()?);
+        let nothing = process::leave::nothing(&UtsNs::current())?;
+        return Ok(nothing.with_files(rest.take_parts()));
     }
     // While everything runs, so that what cannot go on costs no pause.
     look_around()?;
@@ -261,9 +262,10 @@ fn find_programs(still: &mut Still) -> Result<Holding, Errno> {
         Info,
         "Epitaph has its programs at rest after {rested} us, and nothing in the way after {looked} us"
     );
-    still.files = Some(rest::begin()?);
+    let rest = still.files.insert(rest::begin()?);
     let everybody = Everybody::at_rest(freeze, current.task())?;
-    process::leave::programs(everybody, &UtsNs::current())
+    let programs = process::leave::programs(everybody, &UtsNs::current())?;
+    Ok(programs.with_files(rest.take_parts()))
 }
 
 /// Fails with `EBUSY` if something stands in the way of the next kernel.
