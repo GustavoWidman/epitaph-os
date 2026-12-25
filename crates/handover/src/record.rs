@@ -6,7 +6,7 @@ use core::mem;
 use crate::{
     parts::{
         Aarch64Registers, Clock, Credentials, Descriptors, DiskFilesystem, Epoll, EventFd, File,
-        Gone, Handlers, Heard, Interests, KernelFilesystem, Lease, Locks, Machine,
+        Gone, Handlers, Heard, Interests, KernelFilesystem, Lease, Locks, Machine, MappedFile,
         MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames, Messages, Mount,
         MountedFilesystem, NamedFile, Network, NextNumbers, Object, Owner, Pipe, Places, Process,
         ProcessTimer, Run, Runs, Setting, Space, TcpClosed, TcpConnection, TcpSocket, Terminal,
@@ -50,6 +50,7 @@ pub struct Record {
     pub watches: Vec<Watches>,
     pub heard: Vec<Heard>,
     pub unread: Vec<Unread>,
+    pub mapped_files: Vec<MappedFile>,
     pub processes: Vec<Process>,
     pub threads: Vec<Thread>,
     /// In the order of their processes and ids.
@@ -124,6 +125,7 @@ impl Record {
             watches: Vec::new(),
             heard: Vec::new(),
             unread: Vec::new(),
+            mapped_files: Vec::new(),
             processes: Vec::new(),
             threads: Vec::new(),
             timers: Vec::new(),
@@ -195,6 +197,7 @@ impl Record {
         all(taker, &self.watches)?;
         all(taker, &self.heard)?;
         all(taker, &self.unread)?;
+        all(taker, &self.mapped_files)?;
         all(taker, &self.processes)?;
         all(taker, &self.threads)?;
         all(taker, &self.timers)?;
@@ -333,6 +336,7 @@ pub(crate) struct Parts {
     watches: Vec<Watches>,
     heard: Vec<Heard>,
     unread: Vec<Unread>,
+    mapped_files: Vec<MappedFile>,
     processes: Vec<Process>,
     threads: Vec<Thread>,
     timers: Vec<ProcessTimer>,
@@ -383,6 +387,7 @@ impl Parts {
             Watches::KIND => push(&mut self.watches, found),
             Heard::KIND => push(&mut self.heard, found),
             Unread::KIND => push(&mut self.unread, found),
+            MappedFile::KIND => push(&mut self.mapped_files, found),
             Process::KIND => push(&mut self.processes, found),
             Thread::KIND => push(&mut self.threads, found),
             ProcessTimer::KIND => push(&mut self.timers, found),
@@ -443,6 +448,7 @@ impl Parts {
             watches: self.watches,
             heard: self.heard,
             unread: self.unread,
+            mapped_files: self.mapped_files,
             processes: self.processes,
             threads: self.threads,
             timers: self.timers,

@@ -34,7 +34,7 @@ type Damage = fn(&mut Record);
 fn what_is_named_is_there() {
     let cases: [(&str, Damage); 36] = [
         ("address space: no such object", |record| {
-            record.spaces[0].mappings[0].object = 5
+            record.spaces[0].mappings[0].object = 6
         }),
         ("pages: no such address space", |record| {
             record.runs.insert(
@@ -556,6 +556,10 @@ fn epolls_may_be_in_one_another_so_deep() {
                 .waiting
                 .retain(|at| at.holder != Holder::connection(3));
             record.unread.clear();
+            record.mapped_files.clear();
+            record.spaces[1]
+                .mappings
+                .retain(|mapping| !mapping.is_shared);
             for table in &mut record.descriptors {
                 table.descriptors.clear();
             }
@@ -1481,4 +1485,55 @@ fn text_is_of_a_file_that_somebody_reads() {
     let mut record = sample::x86();
     record.unread[0].text.0 = vec![b'x'; Unread::MOST];
     assert!(record.write(Whole::default()).is_ok());
+}
+
+#[test]
+fn a_mapped_file_is_open_at_its_place() {
+    let cases: [(&str, Damage); 10] = [
+        ("mapped file: no such object", |record| {
+            record.mapped_files[0].object = 6
+        }),
+        ("mapped file: an object of no file", |record| {
+            record.mapped_files[0].object = 4
+        }),
+        ("mapped file: no such file", |record| {
+            record.mapped_files[0].file = 99
+        }),
+        (
+            "mapped file: a file at another place than its object",
+            |record| record.mapped_files[0].file = 4,
+        ),
+        (
+            "mapped file: a file at another place than its object",
+            |record| record.objects[4].contents = Contents::File(Place { mount: 3, file: 7 }),
+        ),
+        (
+            "mapped file: stores to a file that is not open for them",
+            |record| record.files[19].flags = 0o100_000,
+        ),
+        (
+            "mapped file: stores to a file that is not open for them",
+            |record| record.files[19].flags = 0o100_001,
+        ),
+        ("mapped file: objects out of order", |record| {
+            record.mapped_files.push(record.mapped_files[0].clone())
+        }),
+        (
+            "address space: a shared mapping of a file that is not open",
+            |record| record.mapped_files.clear(),
+        ),
+        (
+            "address space: stores to a file that takes none",
+            |record| record.mapped_files[0].takes_stores = false,
+        ),
+    ];
+    for (wanted, change) in cases {
+        assert_eq!(after(change), wanted);
+    }
+    let reads = after(|record| {
+        record.mapped_files[0].takes_stores = false;
+        record.files[19].flags = 0o100_000;
+        record.spaces[1].mappings[5].protection = Protection::READ;
+    });
+    assert_eq!(reads, "fits");
 }

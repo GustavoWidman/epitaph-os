@@ -125,12 +125,25 @@ fn space() -> Space {
     }
 }
 
-/// The one of the child, which stored to a page of its heap since.
+/// The one of the child, which stored to a page of its heap since and shares a
+/// file with others.
 fn other_space() -> Space {
-    Space {
+    let mut other = Space {
         number: 2,
         ..space()
-    }
+    };
+    let shared = Mapping {
+        object: 5,
+        is_shared: true,
+        name: Name::Path(bytes(b"/disk/log")),
+        ..mapping(
+            0x6200_0000,
+            0x6200_1000,
+            Protection::READ.with(Protection::WRITE),
+        )
+    };
+    other.mappings.insert(5, shared);
+    other
 }
 
 fn runs() -> Vec<Runs> {
@@ -1262,6 +1275,11 @@ fn machine_and_program() -> Record {
                 contents: Contents::Memory(true),
                 len: 0x2000,
             },
+            Object {
+                number: 5,
+                contents: Contents::File(Place { mount: 4, file: 7 }),
+                len: 0,
+            },
         ],
         spaces: vec![space(), other_space()],
         runs: runs(),
@@ -1321,6 +1339,11 @@ fn machine_and_program() -> Record {
         unread: vec![Unread {
             file: 22,
             text: bytes(b"the rest it"),
+        }],
+        mapped_files: vec![MappedFile {
+            object: 5,
+            file: 20,
+            takes_stores: true,
         }],
         processes: processes(),
         threads: threads(),

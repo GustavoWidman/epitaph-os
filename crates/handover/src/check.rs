@@ -89,6 +89,7 @@ impl Record {
             && self.watches.is_empty()
             && self.heard.is_empty()
             && self.unread.is_empty()
+            && self.mapped_files.is_empty()
             && self.terminals.is_empty()
             && self.pipes.is_empty()
             && self.eventfds.is_empty()

@@ -1,5 +1,6 @@
 //! Open files with a place in a filesystem, whom any open file signals, the
-//! locks that programs have on files, and what `inotify` watches.
+//! locks that programs have on files, what `inotify` watches, and the open files
+//! that mappings keep.
 
 use alloc::vec::Vec;
 
@@ -161,6 +162,19 @@ fields! {
         pub cookie: u32,
         /// The entry of the directory that it happened to, or nothing.
         pub name: Bytes,
+    }
+
+    /// An object that shows a file through one that is open, which stays so for
+    /// as long as anybody maps the object, with its locks. An object of a file
+    /// without this is private to those that map it, and nobody has the file open
+    /// for it.
+    pub struct MappedFile {
+        pub object: u32,
+        /// The open file, which has the place of the object.
+        pub file: u32,
+        /// Programs share the object and may store to the file. As long as they
+        /// do, nobody can seal it against that.
+        pub takes_stores: bool,
     }
 }
 
