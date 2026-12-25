@@ -16,7 +16,10 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU16, Ordering};
+use core::{
+    ops::Range,
+    sync::atomic::{AtomicU16, Ordering},
+};
 
 use abi::Errno;
 use cred::{Cred, UserNs};
@@ -44,7 +47,10 @@ use crate::{
     inet::tcp::{self, TcpSocket},
     ipc::sem::Undo,
     kexec::memory::list_of,
-    mm::user::arrive::{self, Copied, Own},
+    mm::{
+        user::arrive::{self, Copied, Own},
+        VirtAddr, PAGE_SIZE,
+    },
     namespace::Namespaces,
     percpu::{self, CpuSet},
     pidfd::record::Targets,
@@ -98,6 +104,7 @@ impl Arrived {
             part: "terminal",
             why,
         })?;
+        self.bring_in_locked();
         let (timers, sockets) = self.behind.into_waiting();
         Ok(Entered {
             processes: self.processes,
@@ -141,6 +148,32 @@ impl Arrived {
             mapped: &self.mapped,
         };
         needs.open(files)
+    }
+
+    /// Brings in the pages of files that programs have locked, as far as that
+    /// works, as those do not wait for a disk later.
+    fn bring_in_locked(&self) {
+        const STEP: u64 = 16 * PAGE_SIZE as u64;
+        let threads = self.threads.iter().filter_map(|task| task.user());
+        let mut last: Option<Arc<Mm>> = None;
+        for mm in threads.filter_map(Thread::live_mm) {
+            if last.as_ref().is_some_and(|last| Arc::ptr_eq(last, &mm)) {
+                continue;
+            }
+            for Range { mut start, end } in mm.with(|space| space.locked_files()) {
+                while start < end {
+                    let step = start..end.min(start + STEP);
+                    start = step.end;
+                    mm.with_faults(|space| {
+                        let mut pages = step.clone().step_by(PAGE_SIZE);
+                        pages.try_for_each(|at| space.bring_in(VirtAddr::new(at)))
+                    })
+                    .unwrap_or_else(|_| start = end);
+                    sched::reschedule_if_needed();
+                }
+            }
+            last = Some(mm);
+        }
     }
 }
 

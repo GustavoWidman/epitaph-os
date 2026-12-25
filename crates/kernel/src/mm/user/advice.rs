@@ -285,6 +285,23 @@ impl AddressSpace {
         )
     }
 
+    /// Where files are mapped that `mlock` keeps in memory from the start.
+    pub fn locked_files(&self) -> Vec<Range<u64>> {
+        let is_one = |vma: &&Vma| {
+            let is_locked = vma.traits.contains(Traits::LOCKED);
+            let waits = vma.traits.contains(Traits::ON_FAULT);
+            let shows_file = match &vma.backing {
+                Backing::Anonymous => false,
+                Backing::Object { object, .. } => object.open_file().is_some(),
+            };
+            is_locked && !waits && shows_file
+        };
+        let locked = self.vmas().filter(is_one);
+        locked
+            .map(|vma| vma.start.as_u64()..vma.end.as_u64())
+            .collect()
+    }
+
     /// The bytes that `mlock` keeps in memory.
     pub fn locked(&self) -> u64 {
         self.vmas()
