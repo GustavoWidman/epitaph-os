@@ -8,12 +8,12 @@ use alloc::{
 use core::sync::atomic::AtomicU64;
 
 use abi::{Seals, Timespec};
-use handover::parts::{FileTime, MemoryFilesystem, MemoryInode, MemoryNode};
+use handover::parts::{FileTime, HugePages, MemoryFilesystem, MemoryInode, MemoryNode};
 use lock::Mutex;
 
 use super::{
-    default_limit, leave::Tree, Body, Data, Directory, Entry, Node, Options, Room, Shared, State,
-    Target, Tmpfs, INODE_SIZE, MAX_FILE_SIZE,
+    default_limit, leave::Tree, Body, Data, Directory, Entry, Huge, Node, Options, Room, Shared,
+    State, Target, Tmpfs, INODE_SIZE, MAX_FILE_SIZE,
 };
 use crate::{Acl, Acls, Dev, FileType, Host, Inode, NameLock, Page, Synchrony, Xattrs};
 
@@ -50,9 +50,9 @@ impl Arrived {
             group,
             is_never_swapped,
             synchrony,
-            huge: _,
+            huge,
         } = filesystem;
-        let kinds = ["tmpfs", "ramfs", "devtmpfs"];
+        let kinds = ["tmpfs", "ramfs", "devtmpfs", "hugetlbfs"];
         let name = kinds.into_iter().find(|name| name.as_bytes() == kind.0);
         // The memory may have another size for this kernel. Who uses the
         // filesystem sees no change of it.
@@ -110,6 +110,9 @@ impl Arrived {
             uid: *user,
             gid: *group,
             noswap: *is_never_swapped,
+            huge: huge
+                .as_ref()
+                .map(|&HugePages { most, least }| Huge { most, least }),
         };
         Ok(Arrived {
             fs: Arc::new(Tmpfs {

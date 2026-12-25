@@ -86,6 +86,14 @@ struct Options {
     uid: u32,
     gid: u32,
     noswap: bool,
+    huge: Option<Huge>,
+}
+
+/// What a hugetlbfs is mounted with, in [huge pages](HUGE_PAGE_SIZE).
+#[derive(Clone, Copy, Default)]
+pub struct Huge {
+    pub most: Option<u64>,
+    pub least: Option<u64>,
 }
 
 struct Shared {
@@ -152,6 +160,7 @@ impl Tmpfs {
             uid: asked.uid.unwrap_or(cred.fsuid),
             gid: asked.gid.unwrap_or(cred.fsgid),
             noswap: asked.noswap,
+            huge: None,
         };
         let limits = [asked.pages, asked.inodes];
         let limits = limits.map(|limit| limit.unwrap_or_else(|| default_limit(&*host)));
@@ -171,6 +180,7 @@ impl Tmpfs {
             uid: cred.fsuid,
             gid: cred.fsgid,
             noswap: false,
+            huge: None,
         };
         Tmpfs::with("ramfs", dev, host, options, [0; 2])
     }
@@ -183,6 +193,7 @@ impl Tmpfs {
         root: &SetAttr,
         cred: &Cred,
         inodes: Option<u64>,
+        huge: Huge,
     ) -> Result<Arc<Tmpfs>> {
         if inodes == Some(0) {
             return Err(Errno::ENOMEM);
@@ -192,6 +203,7 @@ impl Tmpfs {
             uid: root.uid.unwrap_or(cred.fsuid),
             gid: root.gid.unwrap_or(cred.fsgid),
             noswap: false,
+            huge: Some(huge),
         };
         Ok(Tmpfs::with(
             "hugetlbfs",
@@ -243,6 +255,17 @@ impl Tmpfs {
         })
     }
 
+    /// What it is mounted with if it is a hugetlbfs.
+    pub fn huge(&self) -> Option<Huge> {
+        self.options.huge
+    }
+
+    /// The most inodes, if there is a limit.
+    pub fn most_inodes(&self) -> Option<u64> {
+        let limit = self.shared.inodes.limit() / INODE_SIZE;
+        (limit != 0).then_some(limit)
+    }
+
     /// A regular file that no directory names, for `memfd_create`. With
     /// `sealable` it takes seals until `F_SEAL_SEAL`; `seals` start on it.
     pub fn unnamed_file(
@@ -271,6 +294,7 @@ fn owned_by_root(perm: u32) -> Options {
         uid: 0,
         gid: 0,
         noswap: false,
+        huge: None,
     }
 }
 
@@ -353,6 +377,7 @@ impl FileSystem for Tmpfs {
             uid,
             gid,
             noswap,
+            huge: _,
         } = self.options;
         let mut text = String::new();
         if self.shared.name == "ramfs" {
