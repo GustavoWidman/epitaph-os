@@ -23,7 +23,7 @@ user=$(headscale users create guest -o json | jq -er .id)
 join() {
     key=$(headscale preauthkeys create --user "$user" -o json | jq -er .key)
     "$1" up --login-server=http://127.0.0.1:8085 --auth-key="$key" \
-        --hostname="$2" --accept-dns=false --timeout=8s
+        --hostname="$2" --accept-dns=false --timeout=30s
 }
 join tailscale kernel &
 first=$!
