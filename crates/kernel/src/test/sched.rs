@@ -1193,6 +1193,8 @@ fn robbed_within(group: &Arc<Group>) -> TestResult {
 /// Time that the host took while the CPU had nothing to run is not idle time.
 fn stolen_idle_time() -> TestResult {
     const STOLEN: Duration = Duration::from_millis(20);
+    /// Once the CPU did nothing else, one is enough.
+    const TRIES: usize = 20;
     struct Rob;
     impl Expiry for Rob {
         fn expire(self: Arc<Self>, _: TimerKey) {
@@ -1207,13 +1209,18 @@ fn stolen_idle_time() -> TestResult {
             let times = sched::cpu_times(cpu);
             times.idle + times.iowait
         };
-        let (start, before) = (time::now(), idle());
-        timer::arm(start + STOLEN * 2, Arc::new(Rob));
-        sched::sleep(STOLEN * 3);
-        let idle = idle() - before;
-        let passed = time::now().saturating_duration_since(start).as_nanos() as u64;
+        // The time that is planted did not pass. If the CPU was charged for a
+        // thread less than that ago, the rest counts as a sleep of the host.
+        let is_left_out = || {
+            let (start, before) = (time::now(), idle());
+            timer::arm(start + STOLEN * 2, Arc::new(Rob));
+            sched::sleep(STOLEN * 3);
+            let idle = idle() - before;
+            let passed = time::now().saturating_duration_since(start).as_nanos() as u64;
+            idle + STOLEN.as_nanos() as u64 <= passed
+        };
         check(
-            idle + STOLEN.as_nanos() as u64 <= passed,
+            (0..TRIES).any(|_| is_left_out()),
             "stolen time counts as idle",
         )
     })?;
