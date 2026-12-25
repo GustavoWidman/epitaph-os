@@ -9,7 +9,6 @@ use handover::{
     parts::{self, Ended},
     sort_by_key, Record, Why,
 };
-use vfs::OpenFile;
 
 use super::{Gone, PidFd, Target};
 use crate::{
@@ -19,21 +18,31 @@ use crate::{
     process::{coredump::Told, ExitStatus, Life, Process, ThreadEnd},
 };
 
-/// Whether the control group in which what `file` names has ended is another
-/// than the one that the next kernel has. A living process is asked itself.
-pub fn is_of_another_group(file: &OpenFile) -> bool {
-    let pidfd = file.ops_as::<PidFd>();
-    pidfd.is_some_and(|pidfd| match &pidfd.target {
-        Target::Process(process) => process.reaped() && process.membership().group() != ROOT,
-        Target::Thread(..) | Target::Gone(_) => false,
-    })
+impl Target {
+    /// Whether the control group in which it has ended is another than the one
+    /// that the next kernel has. A living process is asked itself.
+    pub fn is_of_another_group(&self) -> bool {
+        match self {
+            Target::Process(process) => process.reaped() && process.membership().group() != ROOT,
+            Target::Thread(..) | Target::Gone(_) => false,
+        }
+    }
+
+    /// The number that tells it from every other.
+    pub fn serial(&self) -> u64 {
+        match self {
+            Target::Process(process) => process.serial(),
+            Target::Thread(_, end) => end.serial,
+            Target::Gone(gone) => gone.serial,
+        }
+    }
 }
 
-/// What `files` name that is gone, in the order of the numbers and each once.
-pub fn gone(files: impl Iterator<Item = Arc<OpenFile>>) -> Result<Vec<parts::Gone>, Errno> {
+/// Those of `targets` that are gone, in the order of the numbers and each once.
+pub fn gone(targets: impl Iterator<Item = Target>) -> Result<Vec<parts::Gone>, Errno> {
     let mut all = Vec::new();
-    for pidfd in files.filter_map(|file| file.ops_as::<PidFd>()) {
-        let process = match &pidfd.target {
+    for target in targets {
+        let process = match &target {
             target if target.process().is_ok() => continue,
             Target::Process(process) => ended(process),
             Target::Thread(..) => None,
@@ -42,7 +51,7 @@ pub fn gone(files: impl Iterator<Item = Arc<OpenFile>>) -> Result<Vec<parts::Gon
                 dump: dump.recorded(),
             }),
         };
-        let serial = pidfd.serial();
+        let serial = target.serial();
         push(&mut all, parts::Gone { serial, process })?;
     }
     sort_by_key(&mut all, |gone| gone.serial);
@@ -63,11 +72,7 @@ fn ended(process: &Process) -> Option<Ended> {
 impl PidFd {
     /// The number that tells its target from every other.
     pub fn serial(&self) -> u64 {
-        match &self.target {
-            Target::Process(process) => process.serial(),
-            Target::Thread(_, end) => end.serial,
-            Target::Gone(gone) => gone.serial,
-        }
+        self.target.serial()
     }
 }
 
