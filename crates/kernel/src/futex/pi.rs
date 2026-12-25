@@ -193,7 +193,7 @@ pub fn lock(address: u64, key: Key, deadline: Deadline, only_tries: bool) -> Res
             return Err(signal::interrupted(Restart::Always));
         }
     };
-    wall::sleep_until_woken(deadline.into(), || {
+    let is_interrupted = wall::sleep_until_woken(deadline.into(), || {
         !me.stake().has(WAITS) || signal::pending()
     });
     let gives_up = {
@@ -205,7 +205,7 @@ pub fn lock(address: u64, key: Key, deadline: Deadline, only_tries: bool) -> Res
     dequeue(&mark);
     if !gives_up {
         settle(address, key, &me)
-    } else if signal::pending() {
+    } else if is_interrupted {
         Err(signal::interrupted(Restart::Always))
     } else {
         Err(Errno::ETIMEDOUT)
