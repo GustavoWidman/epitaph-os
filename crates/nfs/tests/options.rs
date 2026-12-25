@@ -3,8 +3,7 @@ mod common;
 use abi::Errno;
 use common::Noise;
 use nfs::options::{
-    names, split_source, Ages, Agreed, ListAttributes, LocalLocks, NameCache, Options, Recovery,
-    Security, Why,
+    names, split_source, Ages, Agreed, ListAttributes, NameCache, Options, Recovery, Security, Why,
 };
 
 fn parse(text: &str) -> Options {
@@ -108,17 +107,16 @@ fn sizes() {
 #[test]
 fn caches() {
     let ages = |least, most| Ages { least, most };
-    let options = parse("acregmin=1,acregmax=2,acdirmin=3,acdirmax=4,noac,nocto,nosharecache");
+    let options = parse("acregmin=1,acregmax=2,acdirmin=3,acdirmax=4,nocto,nosharecache");
     assert_eq!(options.file_ages, ages(1, 2));
     assert_eq!(options.directory_ages, ages(3, 4));
-    assert!(!options.caches_attributes && !options.close_to_open && !options.shares_cache);
-    let options = parse("actimeo=0");
-    assert_eq!(
-        (options.file_ages, options.directory_ages),
-        (ages(0, 0), ages(0, 0))
-    );
-    refused("acregmin=61", Why::BadValue, "acregmin=61");
-    refused("acdirmax=29", Why::BadValue, "acdirmin=30");
+    assert!(options.caches_attributes && !options.close_to_open && !options.shares_cache);
+    let none = (ages(0, 0), ages(0, 0));
+    for text in ["actimeo=0", "noac", "noac,acregmax=5"] {
+        let options = parse(text);
+        assert_eq!((options.file_ages, options.directory_ages), none, "{text}");
+    }
+    assert_eq!(parse("acregmin=61").file_ages, ages(61, 60));
     assert_eq!(parse("lookupcache=pos").names, NameCache::Positive);
     assert_eq!(parse("lookupcache=none").names, NameCache::None);
     refused("lookupcache=some", Why::BadValue, "lookupcache=some");
@@ -128,10 +126,8 @@ fn caches() {
 
 #[test]
 fn locks_and_names() {
-    let locks = |flock, posix| LocalLocks { flock, posix };
-    assert_eq!(parse("").local_locks, locks(false, false));
-    assert_eq!(parse("local_lock=flock").local_locks, locks(true, false));
-    assert_eq!(parse("local_lock=all").local_locks, locks(true, true));
+    assert_eq!(parse("local_lock=all"), parse(""));
+    refused("local_lock=some", Why::BadValue, "local_lock=some");
     assert_eq!(parse("sec=sys").security, Security::Sys);
     assert_eq!(parse("sec=krb5p:none:sys").security, Security::None);
     refused("sec=krb5", Why::Unsupported, "sec=krb5");
@@ -165,6 +161,7 @@ fn addresses() {
     ] {
         refused(bad, Why::BadValue, bad);
     }
+    refused("proto=tcp6,addr=192.0.2.1", Why::BadValue, "proto=tcp6");
 }
 
 /// None of these is taken without a word.
@@ -180,8 +177,9 @@ fn what_the_client_does_not_do_is_refused_by_name() {
         "fsc",
         "softreval",
         "trunkdiscovery",
-        "mountport=1",
-        "namlen=100",
+        "bsize=4096",
+        "write=eager",
+        "posix",
     ] {
         refused(&format!("hard,{option}"), Why::Unsupported, option);
         // It is known, so this does not help.
@@ -192,6 +190,28 @@ fn what_the_client_does_not_do_is_refused_by_name() {
     refused("red", Why::Unknown, "red");
     parse("color=red,sloppy,red");
     parse("bg,retry=1,nolock,intr,nconnect=1,max_connect=2,xprtsec=none,nofsc,,");
+    parse("namlen=255,mountport=1,mountaddr=192.0.2.1,write=lazy,noposix");
+}
+
+#[test]
+fn limits() {
+    let limit = |text| {
+        let options = parse(text);
+        (options.limit(), options.recovery.error())
+    };
+    let seconds = |seconds: u64| Some(seconds * 1_000_000_000);
+    assert_eq!(limit("timeo=60,retrans=3"), (None, None));
+    let (soft, softerr) = (Some(Errno::EIO), Some(Errno::ETIMEDOUT));
+    assert_eq!(limit("soft,timeo=60,retrans=3"), (seconds(24), soft));
+    assert_eq!(limit("softerr,timeo=100,retrans=0"), (seconds(10), softerr));
+    assert_eq!(limit("soft"), (seconds(180), soft));
+    for text in [
+        "soft,timeo=3000,retrans=2",
+        "soft,timeo=100,retrans=80",
+        "soft,timeo=6000,retrans=4294967295",
+    ] {
+        assert_eq!(limit(text), (seconds(600), soft), "{text}");
+    }
 }
 
 #[test]
@@ -204,9 +224,10 @@ fn sources() {
     assert_eq!(split("server:/a/b"), Some(("server", "/a/b")));
     assert_eq!(split("server:/a:b"), Some(("server", "/a:b")));
     assert_eq!(split("[fe80::1%eth0]:/"), Some(("fe80::1%eth0", "/")));
-    for bad in [
-        "", "server", "server:", "server:a", ":/a", "[::1:/a", "[::1]/a", "[]:/",
-    ] {
+    assert_eq!(split("server:"), Some(("server", "")));
+    assert_eq!(split("server:a"), Some(("server", "a")));
+    assert_eq!(split(":/a"), Some(("", "/a")));
+    for bad in ["", "server", "[::1:/a", "[::1]/a"] {
         assert_eq!(split(bad), None, "{bad}");
     }
     let all: Vec<&[u8]> = names(b"//a/./b/").collect();
