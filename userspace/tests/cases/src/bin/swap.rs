@@ -1139,12 +1139,14 @@ impl SilentServer {
 /// The same in a control group that is at its limit and has used up its part of
 /// swap, on a machine with memory left: its files take half of the limit.
 fn crowded_group(disk: &str) {
-    const LONGEST: Duration = Duration::from_secs(40);
     const MEMBERS: usize = 30;
     const FILES: usize = 50;
     const LIMIT: usize = 32 * MIB;
     const SWAP: usize = LIMIT / 8;
     const DIR: &str = "/crowded-group";
+    // The members read their files anew all the time, which takes emulated CPUs
+    // many times as long.
+    let longest = Duration::from_secs(if cases::emulated() { 120 } else { 40 });
     let area = Area::on(disk, 0);
     must_lock();
     let shared = Region::anonymous(size_of::<CrowdTold>().div_ceil(PAGE), memory::MAP_SHARED);
@@ -1194,7 +1196,7 @@ fn crowded_group(disk: &str) {
     });
     let number = |name: &str| group.number(name, "");
     let (mut looked, mut has_gone, mut full) = (start, false, None);
-    while start.elapsed() < LONGEST && !has_gone {
+    while start.elapsed() < longest && !has_gone {
         std::thread::sleep(Duration::from_millis(10));
         has_gone = has_ended(taker);
         if full.is_none() && number("memory.swap.current") > (SWAP - SWAP / 16) as u64 {
