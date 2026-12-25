@@ -5,6 +5,7 @@
 //! to say whether it goes on or stands in the way.
 
 use alloc::{sync::Arc, vec::Vec};
+use core::num::NonZeroU16;
 
 use abi::Errno;
 use handover::{
@@ -24,8 +25,10 @@ use crate::{
     },
     kexec::{memory::list_of, programs::refused},
     namespace::NetNs,
-    time::nanos,
 };
+
+/// In nanoseconds.
+const SECOND: u64 = 1_000_000_000;
 
 impl TcpSocket {
     /// What the record has no place for in the socket.
@@ -116,7 +119,6 @@ impl TcpSocket {
             defer_until: _,
             deferrals: _,
             direct: _,
-            cpu: _,
             share: _,
         } = &*state;
         let has_more = *released
@@ -338,10 +340,11 @@ impl Options {
             has_no_delay: nodelay,
             is_corked: cork,
             has_quick_ack: quickack,
-            keep_times: [keep_idle, keep_interval].map(|time| time.map(nanos)),
+            keep_times: [keep_idle, keep_interval]
+                .map(|time| time.map(|seconds| u64::from(seconds.get()) * SECOND)),
             keep_count,
             defer_accept,
-            syn_count,
+            syn_count: syn_count.into(),
             max_segment,
             user_timeout,
             fast_open: fastopen,
@@ -369,8 +372,8 @@ impl Options {
             unsent_low_water,
             arrived_type_of_service,
         } = *left;
-        let [keep_idle, keep_interval] =
-            keep_times.map(|time| time.map(core::time::Duration::from_nanos));
+        let seconds = |nanos| u16::try_from(nanos / SECOND).unwrap_or(u16::MAX);
+        let [keep_idle, keep_interval] = keep_times.map(|time| NonZeroU16::new(seconds(time?)));
         Self {
             common,
             nodelay: has_no_delay,
@@ -379,7 +382,7 @@ impl Options {
             keep_interval,
             keep_count,
             defer_accept,
-            syn_count,
+            syn_count: u8::try_from(syn_count).unwrap_or(u8::MAX),
             max_segment,
             user_timeout,
             fastopen: fast_open,
