@@ -7,8 +7,8 @@ use alloc::vec::Vec;
 use crate::{
     order::sort_by_key,
     parts::{
-        Clock, Descriptors, GoesOn, Handlers, Life, Mapping, News, Owner, Process, Run, RunMarks,
-        Runs, Space, Thread,
+        Clock, Descriptors, DiskFilesystem, GoesOn, Handlers, Life, Mapping, News, Owner, Process,
+        Run, RunMarks, Runs, Space, Thread,
     },
     section::Section,
     Error, Record, Why, PAGE_SIZE,
@@ -51,6 +51,7 @@ impl Record {
         self.check_who_has_threads()?;
         each(&self.threads, |thread| self.check_thread(thread))?;
         self.check_registers()?;
+        each(&self.disk_filesystems, check_filesystem)?;
         self.check_frames(around.take)
     }
 
@@ -64,7 +65,8 @@ impl Record {
         rising(&self.places, |places| places.number)?;
         rising(&self.descriptors, |descriptors| descriptors.number)?;
         rising(&self.processes, |process| process.pid)?;
-        rising(&self.threads, |thread| thread.tid)
+        rising(&self.threads, |thread| thread.tid)?;
+        rising(&self.disk_filesystems, |filesystem| filesystem.number)
     }
 
     fn check_clock(&self) -> Result<(), Error> {
@@ -304,6 +306,19 @@ impl Record {
             true => Ok(()),
             false => Err(Why::Value("not the registers of its threads").of("record")),
         }
+    }
+}
+
+fn check_filesystem(filesystem: &DiskFilesystem) -> Checked {
+    /// The inode flags `SYNC` and `DIRSYNC`.
+    const SYNCHRONOUS: u32 = 0x1_0008;
+    if filesystem.synchrony & !SYNCHRONOUS != 0 {
+        return Err("no such synchrony");
+    }
+    let files = &filesystem.unnamed;
+    match files.is_sorted_by(|one, next| one.inode < next.inode) {
+        true => Ok(()),
+        false => Err("files out of order"),
     }
 }
 

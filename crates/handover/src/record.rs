@@ -4,8 +4,8 @@ use alloc::vec::Vec;
 
 use crate::{
     parts::{
-        Aarch64Registers, Clock, Credentials, Descriptors, File, Handlers, Machine, Object, Places,
-        Process, Runs, Space, Terminal, Thread, X86Registers, READS,
+        Aarch64Registers, Clock, Credentials, Descriptors, DiskFilesystem, File, Handlers, Machine,
+        Object, Places, Process, Runs, Space, Terminal, Thread, X86Registers, READS,
     },
     section::{Found, Section, Sink, Sum, Writer},
     wire::Input,
@@ -30,6 +30,7 @@ pub struct Record {
     /// One for each thread, of the one kind or the other.
     pub x86_registers: Vec<X86Registers>,
     pub aarch64_registers: Vec<Aarch64Registers>,
+    pub disk_filesystems: Vec<DiskFilesystem>,
 }
 
 impl Record {
@@ -53,6 +54,7 @@ impl Record {
         all(&mut writer, &self.threads)?;
         all(&mut writer, &self.x86_registers)?;
         all(&mut writer, &self.aarch64_registers)?;
+        all(&mut writer, &self.disk_filesystems)?;
         Ok(writer.finish())
     }
 
@@ -102,6 +104,7 @@ pub(crate) struct Parts {
     threads: Vec<Thread>,
     x86_registers: Vec<X86Registers>,
     aarch64_registers: Vec<Aarch64Registers>,
+    disk_filesystems: Vec<DiskFilesystem>,
 }
 
 impl Parts {
@@ -122,6 +125,7 @@ impl Parts {
             Thread::KIND => push(&mut self.threads, found),
             X86Registers::KIND => push(&mut self.x86_registers, found),
             Aarch64Registers::KIND => push(&mut self.aarch64_registers, found),
+            DiskFilesystem::KIND => push(&mut self.disk_filesystems, found),
             _ => found.skip(),
         }
     }
@@ -143,6 +147,7 @@ impl Parts {
             threads: self.threads,
             x86_registers: self.x86_registers,
             aarch64_registers: self.aarch64_registers,
+            disk_filesystems: self.disk_filesystems,
         })
     }
 }

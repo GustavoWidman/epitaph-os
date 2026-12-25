@@ -100,14 +100,15 @@ fn try_to_read(bytes: &[u8], seen: &mut Seen) {
     }
 }
 
-fn cut_off_anywhere(record: &Record) {
-    let (bytes, _) = written(record);
+fn cut_off_anywhere(mut record: Record) {
+    record.disk_filesystems.clear();
+    let (bytes, _) = written(&record);
     let mut seen = Seen::default();
     for end in 0..bytes.len() {
         try_to_read(&bytes[..end], &mut seen);
     }
     // Only what ends where a section does is a record, and the registers are
-    // the last section.
+    // the last section that must be there.
     assert_eq!(seen.passed, 0);
 }
 
@@ -169,8 +170,8 @@ macro_rules! damaged {
 }
 
 damaged! {
-    x86_records_cut_off: cut_off_anywhere(&sample::x86());
-    aarch64_records_cut_off: cut_off_anywhere(&sample::aarch64());
+    x86_records_cut_off: cut_off_anywhere(sample::x86());
+    aarch64_records_cut_off: cut_off_anywhere(sample::aarch64());
     x86_records_with_a_changed_byte: any_byte_changed(&sample::x86());
     aarch64_records_with_a_changed_byte: any_byte_changed(&sample::aarch64());
     x86_records_with_random_damage: random_damage(&sample::x86(), 0x5EED_0280);

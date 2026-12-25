@@ -46,6 +46,7 @@ sections! {
     10 Thread "thread" version 2,
     11 X86Registers "x86_64 registers" version 2,
     12 Aarch64Registers "aarch64 registers" version 2,
+    32 DiskFilesystem "disk filesystem" version 1,
 }
 
 fields! {
@@ -457,6 +458,43 @@ fields! {
         pub vectors: [u64; 64],
         pub fpsr: u32,
         pub fpcr: u32,
+    }
+
+    /// A mounted filesystem whose disk is at rest: as if it were unmounted,
+    /// but for the files without a name that are still open.
+    pub struct DiskFilesystem {
+        pub number: u32,
+        /// The name of the disk or partition, such as `vda1`, its device
+        /// number as `stat` shows it, and its length in bytes.
+        pub disk: Bytes,
+        pub device: u64,
+        pub len: u64,
+        /// What the disk is known by: the CRC-32C of the superblock without
+        /// its last four bytes, and the sequence of the journal's next
+        /// transaction.
+        pub superblock: u32,
+        pub sequence: u32,
+        pub is_read_only: bool,
+        /// `FIFREEZE` holds changes off.
+        pub is_frozen: bool,
+        /// Which of the inode flags `SYNC` and `DIRSYNC` every file has.
+        pub synchrony: u32,
+        /// The first field of `/proc/mounts`, and all options of the
+        /// filesystem in the form that `mount` takes, also those that are the
+        /// default.
+        pub source: Bytes,
+        pub options: Bytes,
+        /// In the order of their numbers.
+        pub unnamed: Vec<UnnamedFile>,
+    }
+
+    /// A file without a name that somebody has open: a deleted one, or one from
+    /// `O_TMPFILE`.
+    pub struct UnnamedFile {
+        pub inode: u32,
+        pub generation: u32,
+        /// `linkat` may give it a name.
+        pub is_linkable: bool,
     }
 }
 
