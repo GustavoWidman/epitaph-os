@@ -1189,7 +1189,7 @@ dependencies = [
 
 [[package]]
 name = "kernel"
-version = "0.259.0"
+version = "0.259.1"
 dependencies = [
  "abi",
  "aes",
@@ -2749,7 +2749,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.259.0"
+version = "0.259.1"
 dependencies = [
  "backtrace",
  "cairn",
