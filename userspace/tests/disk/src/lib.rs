@@ -3,6 +3,7 @@
 //! files with.
 
 pub mod changes;
+pub mod next;
 
 /// The length of `/fixtures/random`.
 pub const RANDOM_BYTES: u64 = 100 * 1024 * 1024;
