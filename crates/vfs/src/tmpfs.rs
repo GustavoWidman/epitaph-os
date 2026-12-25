@@ -249,14 +249,9 @@ impl Tmpfs {
         }
         let body = Body::Regular(data);
         let perm = perm & 0o7777;
-        Ok(Node::new(
-            &self.shared,
-            FileType::Regular,
-            body,
-            perm,
-            uid,
-            gid,
-        )?)
+        let file = Node::new(&self.shared, FileType::Regular, body, perm, uid, gid)?;
+        file.state.lock().nlink = 0;
+        Ok(file)
     }
 }
 
