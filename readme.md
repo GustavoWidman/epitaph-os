@@ -16,6 +16,11 @@ a kernel in rust that speaks linux's system call abi, so linux programs never fi
 
 </div>
 
+![nixos boots on epitaph to a root shell. `uname -srm` says linux with epitaph's version in the release, fastfetch shows nixos on that kernel, and podman pulls alpine and prints its /etc/os-release](docs/assets/session.gif)
+
+that is a whole nixos in qemu on a mac, recorded from `cargo xtask run` at its true speed. a script does
+the typing. what comes before epitaph's loader is cut, the build and the firmware.
+
 epitaph boots on x86_64 and aarch64 under uefi and runs unmodified linux binaries, straight from
 the nixpkgs binary cache: bash and python, nix, podman and its containers, and a whole nixos with
 sshd and nginx. there is no linux kernel underneath. a program makes a linux system call, and
