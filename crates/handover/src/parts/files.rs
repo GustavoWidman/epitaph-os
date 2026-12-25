@@ -33,6 +33,39 @@ fields! {
         pub errors: [u32; 2],
     }
 
+    /// A file that the kernel writes as somebody reads it, such as those in
+    /// `/proc`.
+    pub struct Written {
+        pub node: Node,
+        /// Where the last read ended. One that goes on there gets the rest of
+        /// the same text, which is in [`Unread`].
+        pub end: u64,
+        /// That was the end of the text.
+        pub is_over: bool,
+        /// It says something else than it did, and `poll` has not told yet.
+        pub has_news: bool,
+        /// Of one that is about the memory of a process.
+        pub memory: Option<OfMemory>,
+    }
+
+    pub struct OfMemory {
+        /// The process still has the memory that it had when somebody opened
+        /// the file. If not, there is nothing more to read of it.
+        pub is_there: bool,
+        /// Who opened it may know where in the machine the pages are.
+        pub shows_frames: bool,
+        /// What `/proc/<pid>/auxv` says, whether or not the memory is there.
+        pub auxv: Bytes,
+    }
+
+    /// Text that somebody is about to read. There may be several for one file,
+    /// one after the other, as a section has [so much](Unread::MOST) at the
+    /// most.
+    pub struct Unread {
+        pub file: u32,
+        pub text: Bytes,
+    }
+
     /// Whom an open file signals, and with what.
     pub struct Notice {
         /// That of `F_SETSIG`, or 0.
@@ -143,6 +176,11 @@ choices! {
 impl Locks {
     /// How many fit into one section.
     pub const MOST: usize = (section::MOST_BYTES - Self::LEAST) / Lock::LEAST;
+}
+
+impl Unread {
+    /// How many bytes fit into one section.
+    pub const MOST: usize = section::MOST_BYTES - Self::LEAST;
 }
 
 impl Watches {

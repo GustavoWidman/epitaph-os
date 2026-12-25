@@ -179,7 +179,8 @@ impl Needs<'_> {
                 | To::PidFd(_)
                 | To::TcpSocket(_)
                 | To::Unix(_)
-                | To::Watcher(_) => None,
+                | To::Watcher(_)
+                | To::Written(_) => None,
             })
         };
         for (file, node) in nodes() {
@@ -215,6 +216,7 @@ impl Needs<'_> {
             To::PidFd(serial) => without_place(self.targets.pidfd(*serial)?, flags),
             To::Unix(number) => without_place(self.behind.unix.get(*number)?, flags),
             To::Watcher(watcher) => without_place(Inotify::go_on(watcher), flags),
+            To::Written(_) => Err(wrong("one that the kernel writes")),
         }?;
         let credentials = |number| self.credentials.get(number);
         sigio::record::go_on(&file, all_flags, notice.as_ref(), credentials)?;

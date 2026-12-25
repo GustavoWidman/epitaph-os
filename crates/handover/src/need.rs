@@ -195,6 +195,7 @@ impl Record {
         let watches: usize = self.watches.iter().map(|own| own.watches.len()).sum();
         let events = self.heard.iter().flat_map(|own| &own.events);
         let events = events.map(|event| costs.event + event.name.0.len() as u64);
+        let unread = self.unread.iter().map(|own| own.text.0.len() as u64);
         costs.once
             + self.threads.len() as u64 * costs.thread
             + self.processes.len() as u64 * costs.process
@@ -216,6 +217,7 @@ impl Record {
             + interests as u64 * costs.interest
             + watches as u64 * costs.watch
             + events.sum::<u64>()
+            + unread.sum::<u64>()
             + descriptors.sum::<u64>() * costs.descriptor
             + groups as u64 * costs.group
             + signals as u64 * costs.signal
@@ -342,6 +344,7 @@ mod tests {
         let mut record = crate::tests::sample::x86();
         let events = record.heard.iter_mut().flat_map(|own| &mut own.events);
         events.for_each(|event| event.name.0.clear());
+        record.unread.clear();
         record
     }
 
@@ -372,6 +375,8 @@ mod tests {
         let mut named = record.clone();
         named.heard[0].events[1].name.0 = alloc::vec![b'x'; 30];
         assert_eq!(named.bytes_to_go_on(&Costs::of(|_| ())), 30);
+        named.unread = crate::tests::sample::x86().unread;
+        assert_eq!(named.bytes_to_go_on(&Costs::of(|_| ())), 30 + 11);
         let locked = record.locks.len() + record.leases.len();
         assert_eq!(count(|costs| costs.locked = 1), locked as u64);
         // Two pipes, of which one has bytes, an eventfd, a timerfd, two epolls,

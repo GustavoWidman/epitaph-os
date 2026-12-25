@@ -88,6 +88,7 @@ impl Record {
             && self.leases.is_empty()
             && self.watches.is_empty()
             && self.heard.is_empty()
+            && self.unread.is_empty()
             && self.terminals.is_empty()
             && self.pipes.is_empty()
             && self.eventfds.is_empty()
@@ -164,6 +165,7 @@ impl Record {
         each(&self.files, |file| match &file.to {
             To::Line(line) => is_there(&line.place),
             To::Node(node) => is_there(&node.place),
+            To::Written(written) => is_there(&written.node.place),
             To::Pipe(_)
             | To::EventFd(_)
             | To::TimerFd(_)

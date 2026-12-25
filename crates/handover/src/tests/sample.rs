@@ -261,7 +261,7 @@ fn terminal() -> Terminal {
 }
 
 /// One of each, the terminal a second time, a file on the disk that no table has,
-/// and an instance of `inotify`.
+/// an instance of `inotify`, and a file of `proc` that is half read.
 fn files() -> Vec<File> {
     let line = |outlives_hangup| {
         To::Line(Line {
@@ -301,6 +301,26 @@ fn files() -> Vec<File> {
         limit: 16384,
         last: 9,
     };
+    let written = Written {
+        node: Node {
+            place: Place { mount: 2, file: 4 },
+            position: 0x77,
+            listed: bytes(b""),
+            opener: 1,
+            rights: 0x3fff,
+            is_writer: false,
+            is_unheard: false,
+            errors: [0, 0],
+        },
+        end: 0x78,
+        is_over: false,
+        has_news: true,
+        memory: Some(OfMemory {
+            is_there: true,
+            shows_frames: false,
+            auxv: bytes(b"vector"),
+        }),
+    };
     let to = [
         (0o2, None, line(true)),
         (0, None, end(1, Some(0))),
@@ -323,6 +343,7 @@ fn files() -> Vec<File> {
         (0o2001, Some(of_group), line(false)),
         (0o100_002, Some(of_process), node),
         (0o4000, None, To::Watcher(watcher)),
+        (0o100_000, None, To::Written(written)),
     ];
     let numbered = (1..).zip(to);
     let file = |(number, (flags, notice, to))| File {
@@ -1297,6 +1318,10 @@ fn machine_and_program() -> Record {
         }],
         watches: watches(),
         heard: heard(),
+        unread: vec![Unread {
+            file: 22,
+            text: bytes(b"the rest it"),
+        }],
         processes: processes(),
         threads: threads(),
         timers: timers(),
