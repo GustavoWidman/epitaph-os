@@ -97,7 +97,10 @@ impl Operation for Wait {
             return None;
         }
         let process = current().process().clone();
-        process.child_head().watch(watcher.clone(), PollEvents::IN);
+        let watched = process.child_head().watch(watcher.clone(), PollEvents::IN);
+        if let Err(err) = watched {
+            return Some(Outcome::error(err));
+        }
         self.watch = Some((process, watcher));
         // What came before the watch called nobody.
         match self.child.look(self.info) {

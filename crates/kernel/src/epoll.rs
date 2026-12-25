@@ -332,12 +332,12 @@ impl Interest {
     }
 
     /// Has the file's head call it from here on.
-    fn listen(&self) {
+    fn listen(&self) -> Result<(), Errno> {
         let shared = match self.flag(EpollFlags::EPOLLEXCLUSIVE) {
             true => PollEvents::SHARED,
             false => PollEvents(0),
         };
-        self.head.watch(self.watcher(), self.wanted() | shared);
+        self.head.watch(self.watcher(), self.wanted() | shared)
     }
 
     /// It may be ready: puts it on the ready list unless it is there.
@@ -509,12 +509,12 @@ impl Epoll {
                 check_paths(file)
             }
         };
-        if let Err(err) = checked {
+        if let Err(err) = checked.and_then(|()| interest.listen()) {
             file.forget_release(&interest.watcher());
             self.forget(&interest);
             return Err(err);
         }
-        self.begin(&interest, file);
+        self.check_now(&interest, file);
         Ok(())
     }
 
@@ -553,12 +553,6 @@ impl Epoll {
         interest
     }
 
-    /// Has `interest` hear of what happens to `file`, and of what did.
-    fn begin(&self, interest: &Arc<Interest>, file: &OpenFile) {
-        interest.listen();
-        self.check_now(interest, file);
-    }
-
     fn modify(&self, key: Key, file: &Arc<OpenFile>, event: EpollEvent) -> Result<(), Errno> {
         if event.events & EpollFlags::EPOLLEXCLUSIVE.0 != 0 {
             return Err(Errno::EINVAL);
@@ -574,11 +568,9 @@ impl Epoll {
             interest.data.store(event.data, Ordering::Relaxed);
             interest
         };
-        // The head filters by what was asked at `ADD`; watch again for the
-        // new events.
+        // The head filters by what was asked before.
         let watcher = interest.watcher();
-        interest.head.unwatch(&watcher);
-        interest.head.watch(watcher, interest.wanted());
+        interest.head.change(&watcher, interest.wanted());
         self.check_now(&interest, file);
         Ok(())
     }

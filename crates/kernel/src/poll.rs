@@ -5,13 +5,17 @@
 //!
 //! A watcher is a task that blocks in `poll`, `select` or a call on the
 //! file itself, or an `epoll` interest. A task watches with itself, so a
-//! wait allocates nothing once its head has room for it.
+//! wait allocates nothing once its head has room for it. More room is made
+//! before the head is locked.
 
 use alloc::{collections::VecDeque, sync::Arc};
-use core::sync::atomic::{fence, AtomicBool, AtomicU32, Ordering};
+use core::{
+    sync::atomic::{fence, AtomicBool, AtomicU32, Ordering},
+    time::Duration,
+};
 
 use abi::Errno;
-use vfs::{PollEvents, PollHead, Watcher, Watchers};
+use vfs::{PollEvents, PollHead, Watcher, WatcherRoom, Watchers};
 
 use crate::{
     cgroup::memory,
@@ -87,6 +91,14 @@ impl Head {
     /// those that watch goes on to see to it.
     pub fn share(&self, events: PollEvents) -> bool {
         self.call(|watchers| watchers.wake_to_share(events))
+    }
+
+    /// Adds `watcher` if there is room for it.
+    fn add(&self, watcher: &Arc<dyn Watcher>, events: PollEvents, room: &mut WatcherRoom) -> bool {
+        let mut watchers = self.watchers.lock();
+        let is_added = watchers.add(watcher, events | ALWAYS, room);
+        self.count.store(watchers.len() as u32, Ordering::Relaxed);
+        is_added
     }
 
     #[inline]
@@ -174,8 +186,11 @@ impl Head {
             memory::settle_before_sleep();
         }
         let watcher: Arc<dyn Watcher> = sched::current();
-        self.watch(watcher.clone(), events);
-        let result = sleep_until_ready(end, restart, ready);
+        if self.watch(watcher.clone(), events).is_err() {
+            // Nobody wakes the task, so it looks again and again.
+            return sleep_until_ready(end, restart, Some(PAUSE), ready);
+        }
+        let result = sleep_until_ready(end, restart, None, ready);
         self.unwatch(&watcher);
         result
     }
@@ -243,12 +258,17 @@ impl Default for Head {
 }
 
 impl PollHead for Head {
-    fn watch(&self, watcher: Arc<dyn Watcher>, events: PollEvents) {
-        {
-            let mut watchers = self.watchers.lock();
-            watchers.add(watcher, events | ALWAYS);
-            self.count.store(watchers.len() as u32, Ordering::Relaxed);
+    fn watch(&self, watcher: Arc<dyn Watcher>, events: PollEvents) -> Result<(), Errno> {
+        let mut room = WatcherRoom::new();
+        while !self.add(&watcher, events, &mut room) {
+            room.make()?;
         }
+        fence(Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn change(&self, watcher: &Arc<dyn Watcher>, events: PollEvents) {
+        self.watchers.lock().change(watcher, events | ALWAYS);
         fence(Ordering::SeqCst);
     }
 
@@ -296,15 +316,22 @@ pub fn block_until<T>(
     if restart.is_some() {
         memory::settle_before_sleep();
     }
-    sleep_until_ready(end.into(), restart, ready)
+    sleep_until_ready(end.into(), restart, None, ready)
 }
 
+/// How long a task sleeps that there was no memory to watch with, before it
+/// looks again.
+pub const PAUSE: Duration = Duration::from_millis(10);
+
+/// Sleeps until `ready` returns a value, which it looks at whenever the task
+/// is woken, and after each `pause`.
 fn sleep_until_ready<T>(
     end: End,
     restart: Option<Restart>,
+    pause: Option<Duration>,
     ready: impl FnMut() -> Option<T>,
 ) -> Result<Option<T>, Errno> {
-    sched::with_current(|task| block_as(task, end, restart, ready))
+    sched::with_current(|task| block_as(task, end, restart, pause, ready))
 }
 
 /// [`sleep_until_ready`] for `task`, which is the caller.
@@ -312,6 +339,7 @@ fn block_as<T>(
     task: &Task,
     end: End,
     restart: Option<Restart>,
+    pause: Option<Duration>,
     mut ready: impl FnMut() -> Option<T>,
 ) -> Result<Option<T>, Errno> {
     let end = match restart {
@@ -331,8 +359,11 @@ fn block_as<T>(
         if let Some(restart) = restart.filter(|_| interrupted()) {
             return Err(signal::interrupted_until(restart, end.instant()));
         }
+        let soon = pause.map(|pause| time::now() + pause);
+        let soon = soon.filter(|&soon| end.instant().is_none_or(|at| soon < at));
+        let until = soon.map_or(end, |soon| Some(soon).into());
         task.set_dozing(true);
-        wall::sleep_until_woken(end, || task.is_woken() || interrupted());
+        wall::sleep_until_woken(until, || task.is_woken() || interrupted());
         task.set_dozing(false);
     }
 }

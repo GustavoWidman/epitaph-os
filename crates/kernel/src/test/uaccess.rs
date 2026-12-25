@@ -2,15 +2,23 @@
 //! CPU: a fault inside one resolves as a fault from user mode would, or
 //! ends the copy at the first byte out of reach.
 
-use alloc::{vec, vec::Vec};
-use core::array;
+use alloc::{sync::Arc, vec, vec::Vec};
+use core::{
+    array,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
-use super::{check, Test, TestResult};
+use abi::Errno;
+use vfs::{PollEvents, Watcher};
+
+use super::{check, sched::Join, smp::without_memory, Test, TestResult};
 use crate::{
+    futex::{self, Key},
     mm::user::{
         self, Access, AddressSpace, Advice, Backing, Placement, Protection, Sharing, VmaName,
     },
     mm::{VirtAddr, PAGE_SIZE, USER_END},
+    percpu::{self, CpuSet},
     uaccess,
 };
 
@@ -29,6 +37,7 @@ pub(super) const TESTS: &[Test] = &[
     ("halves", halves),
     ("halves_cut_off", halves_cut_off),
     ("halves_at_the_end", halves_at_the_end),
+    ("futex_without_memory", futex_without_memory),
 ];
 
 /// What bounds the address of a copy where the CPU runs ahead of the check
@@ -486,5 +495,68 @@ fn forks_during_copy() -> TestResult {
             "a copy gave up on a page that forks kept copy-on-write",
         )?;
         check(children.len() == 5, "the page was not shared again")
+    })
+}
+
+/// One that is to be told of a futex.
+struct Told(AtomicUsize);
+
+impl Watcher for Told {
+    fn wake(self: Arc<Self>, _events: PollEvents) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Without memory no waiter is lost: each of many that come to one futex is
+/// refused or is there for a wake, and those that are to be moved to another
+/// are moved or woken.
+fn futex_without_memory() -> TestResult {
+    // Another CPU may have memory still.
+    let join = Join::new();
+    join.spawn_on(CpuSet(1 << percpu::this().id), many_on_one_futex)?;
+    join.wait(1)
+}
+
+fn many_on_one_futex() -> TestResult {
+    const MANY: usize = 2000;
+    let told = Arc::new(Told(AtomicUsize::new(0)));
+    let mut space = new_space()?;
+    let base = map(&mut space, 1, RW)?;
+    loaded(space, |mm| {
+        let written = uaccess::copy_to_user_in(mm, base, &[0; 8]);
+        check(written == 8, "the word cannot be written")?;
+        // No address space has this number.
+        let mm = u64::MAX;
+        let [from, to] = [base, base + 4].map(|address| Key::Private { mm, address });
+        let enlist = || futex::enlist(base, from, 0, futex::MATCH_ANY, told.clone());
+        let mut enlisted = 0;
+        let mut result = Ok(());
+        without_memory(|taken| {
+            for _ in 0..MANY {
+                // What a waiter itself is made of.
+                taken.give_some(48..=128);
+                match enlist() {
+                    Ok(_) => enlisted += 1,
+                    Err(Errno::ENOMEM) => break,
+                    Err(_) => result = Err("another error than ENOMEM"),
+                }
+            }
+        })?;
+        result?;
+        check(enlisted < MANY, "there was memory for every waiter")?;
+        for _ in enlisted..MANY {
+            enlist().map_err(|_| "refused with memory")?;
+        }
+        let mut moved = Ok(0);
+        without_memory(|_| moved = futex::requeue(base, from, to, 1, u32::MAX, Some(0)))?;
+        check(
+            moved == Ok(MANY as u64),
+            "some were neither moved nor woken",
+        )?;
+        let woken = told.0.load(Ordering::Relaxed);
+        check(woken > 1, "there was memory to move all")?;
+        let left = futex::wake(to, u32::MAX, futex::MATCH_ANY);
+        check(left == Ok((MANY - woken) as u64), "a waiter is gone")?;
+        check(told.0.load(Ordering::Relaxed) == MANY, "one was not told")
     })
 }

@@ -324,7 +324,11 @@ pub fn set_async(file: &OpenFile, fd: i32, on: bool) -> Result<(), Errno> {
                 (Some(FileType::Fifo), Some(AccessMode::Write)) => PollEvents::OUT,
                 _ => READY,
             };
-            head.watch(watcher, events);
+            if let Err(err) = head.watch(watcher.clone(), events) {
+                notice.watched.lock().take();
+                file.forget_release(&watcher);
+                return Err(err);
+            }
         }
         (false, Some(head)) => {
             head.unwatch(&watcher);

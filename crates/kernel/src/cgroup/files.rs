@@ -653,8 +653,12 @@ impl Inode for Node {
 }
 
 impl PollHead for Node {
-    fn watch(&self, watcher: Arc<dyn Watcher>, events: PollEvents) {
-        self.head.watch(watcher, events);
+    fn watch(&self, watcher: Arc<dyn Watcher>, events: PollEvents) -> Result<()> {
+        self.head.watch(watcher, events)
+    }
+
+    fn change(&self, watcher: &Arc<dyn Watcher>, events: PollEvents) {
+        self.head.change(watcher, events);
     }
 
     fn unwatch(&self, watcher: &Arc<dyn Watcher>) {

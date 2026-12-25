@@ -21,7 +21,7 @@ use core::{
 use abi::{futex::*, Errno};
 use pi::{Lent, Locks};
 
-use super::{dequeue, has_plain_waiter, key, mark, Key, Ticket};
+use super::{dequeue, has_plain_waiter, key, mark, Key, Room, Sleeper, Ticket, Waiter};
 use crate::{
     mm::VirtAddr,
     process::{
@@ -162,8 +162,16 @@ enum Attempt {
     Names(u32),
     /// The owner lets go of its futexes, or marks them in memory.
     Leaves(Arc<Task>),
-    /// The thread waits, which this mark says to other calls.
-    Waits(Arc<Ticket>),
+    /// There is to be memory for the mark.
+    NeedsRoom,
+    /// The thread waits, which the mark says to other calls.
+    Waits,
+}
+
+/// What a thread that waits is marked with.
+struct Mark {
+    ticket: Arc<Ticket>,
+    room: Room<Waiter>,
 }
 
 /// A thread that a word named.
@@ -176,11 +184,19 @@ struct Named {
 pub fn lock(address: u64, key: Key, deadline: Deadline, only_tries: bool) -> Result<u64, Errno> {
     let me = Party(current().task().clone());
     let mut named = None;
-    let mark = loop {
-        match attempt(address, key, &me, named.as_ref(), only_tries) {
+    let mut mark: Option<Mark> = None;
+    loop {
+        match attempt(address, key, &me, named.as_ref(), mark.as_mut(), only_tries) {
             Attempt::Has => return Ok(0),
             Attempt::Fails(error) => return Err(error),
-            Attempt::Waits(mark) => break mark,
+            Attempt::Waits => break,
+            Attempt::NeedsRoom => {
+                let new = || Mark {
+                    ticket: Ticket::new(Sleeper::Task(me.0.clone()), key),
+                    room: Room::new(),
+                };
+                mark.get_or_insert_with(new).room.make()?;
+            }
             Attempt::IsAbsent => bring_in(address)?,
             Attempt::Names(tid) => {
                 let task = process::named(tid as i32).and_then(process::find_thread);
@@ -192,7 +208,7 @@ pub fn lock(address: u64, key: Key, deadline: Deadline, only_tries: bool) -> Res
         if signal::pending() {
             return Err(signal::interrupted(Restart::Always));
         }
-    };
+    }
     let is_interrupted = wall::sleep_until_woken(deadline.into(), || {
         !me.stake().has(WAITS) || signal::pending()
     });
@@ -202,7 +218,9 @@ pub fn lock(address: u64, key: Key, deadline: Deadline, only_tries: bool) -> Res
         me.stake().clear(WAITS);
         lent.map(lend).is_some()
     };
-    dequeue(&mark);
+    if let Some(mark) = mark {
+        dequeue(&mark.ticket);
+    }
     if !gives_up {
         settle(address, key, &me)
     } else if is_interrupted {
@@ -212,7 +230,14 @@ pub fn lock(address: u64, key: Key, deadline: Deadline, only_tries: bool) -> Res
     }
 }
 
-fn attempt(address: u64, key: Key, me: &Party, named: Option<&Named>, only_tries: bool) -> Attempt {
+fn attempt(
+    address: u64,
+    key: Key,
+    me: &Party,
+    named: Option<&Named>,
+    marked: Option<&mut Mark>,
+    only_tries: bool,
+) -> Attempt {
     let own = me.shown_tid();
     let refused = |word: u32| match word & FUTEX_TID_MASK == own {
         true => Attempt::Fails(Errno::EDEADLK),
@@ -266,6 +291,12 @@ fn attempt(address: u64, key: Key, me: &Party, named: Option<&Named>, only_tries
     if only_tries {
         return Attempt::Fails(Errno::EAGAIN);
     }
+    let Some(marked) = marked else {
+        return Attempt::NeedsRoom;
+    };
+    if !mark(key, &marked.ticket, &mut marked.room) {
+        return Attempt::NeedsRoom;
+    }
     // Whoever changes the rank from here on sees that the thread waits.
     me.stake().set(OWNS | WAITS);
     fence(Ordering::SeqCst);
@@ -273,9 +304,10 @@ fn attempt(address: u64, key: Key, me: &Party, named: Option<&Named>, only_tries
     match locks.wait(key, &owner, me, rank) {
         Ok(lent) => {
             lend(lent);
-            Attempt::Waits(mark(key, me.0.clone()))
+            Attempt::Waits
         }
         Err(pi::Deadlock) => {
+            dequeue(&marked.ticket);
             me.stake().clear(WAITS);
             Attempt::Fails(Errno::EDEADLK)
         }

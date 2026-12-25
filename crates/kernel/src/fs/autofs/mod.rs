@@ -39,7 +39,7 @@ use crate::{
     mm::PAGE_SIZE,
     namespace::PidNs,
     pipe::Outlet,
-    poll::{self, Head},
+    poll::{self, Head, PAUSE},
     process::{
         self, current,
         rest::{self, GoesOn},
@@ -419,11 +419,14 @@ impl Shared {
         let signal = signal.expect("a request stays while somebody waits for it");
         let task = sched::current();
         let watcher: Arc<dyn Watcher> = task.clone();
-        signal.watch(watcher.clone(), poll::ALWAYS);
         let pipe = daemon.as_ref().map(|daemon| daemon.pipe.head());
-        if let Some(pipe) = pipe {
-            pipe.watch(watcher.clone(), poll::ALWAYS);
-        }
+        let watched = signal.watch(watcher.clone(), poll::ALWAYS);
+        let watched = watched.and_then(|()| match pipe {
+            Some(pipe) => pipe.watch(watcher.clone(), poll::ALWAYS),
+            None => Ok(()),
+        });
+        // Without memory for that it looks now and then.
+        let pause = watched.is_err().then_some(PAUSE);
         let mut hears_of_room = false;
         let result = loop {
             // Cleared before the look, so a wake during it is kept.
@@ -442,11 +445,7 @@ impl Shared {
             // daemon makes room.
             if let Some(pipe) = pipe.filter(|_| needs_room != hears_of_room) {
                 hears_of_room = needs_room;
-                pipe.unwatch(&watcher);
-                pipe.watch(
-                    watcher.clone(),
-                    if needs_room { ROOM } else { poll::ALWAYS },
-                );
+                pipe.change(&watcher, if needs_room { ROOM } else { poll::ALWAYS });
                 // There may have been some before.
                 continue;
             }
@@ -462,7 +461,8 @@ impl Shared {
                 continue;
             }
             let ends = || killed() || rest::is_due(thread);
-            sched::sleep_until_woken(None, || task.is_woken() || ends());
+            let until = pause.map(|pause| time::now() + pause);
+            sched::sleep_until_woken(until, || task.is_woken() || ends());
         };
         if let Some(pipe) = pipe {
             pipe.unwatch(&watcher);

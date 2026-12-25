@@ -52,7 +52,7 @@ use crate::{
     fs::clock::{Clock, Files},
     mm::{self, contents, PhysAddr},
     namespace::PidNs,
-    poll::Head,
+    poll::{Head, PAUSE},
     process::{signal, Thread},
     random, sched,
     sync::{Mutex, SpinLock},
@@ -1028,7 +1028,9 @@ pub fn wait_owing<T>(head: &Head, mut ready: impl FnMut() -> Option<T>) -> Resul
             .is_some_and(|thread: &Thread| signal::gives_up(thread))
     };
     let watcher: Arc<dyn Watcher> = task.clone();
-    head.watch(watcher.clone(), WRITABLE);
+    let watched = head.watch(watcher.clone(), WRITABLE);
+    // Without memory for that it looks now and then.
+    let pause = watched.is_err().then_some(PAUSE);
     let result = loop {
         task.take_woken();
         if let Some(value) = ready() {
@@ -1037,7 +1039,8 @@ pub fn wait_owing<T>(head: &Head, mut ready: impl FnMut() -> Option<T>) -> Resul
         if gives_up() {
             break Err(Errno::EINTR);
         }
-        sched::sleep_until_woken(None, || task.is_woken() || gives_up());
+        let until = pause.map(|pause| time::now() + pause);
+        sched::sleep_until_woken(until, || task.is_woken() || gives_up());
     };
     head.unwatch(&watcher);
     result

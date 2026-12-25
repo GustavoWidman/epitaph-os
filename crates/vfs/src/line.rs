@@ -1,16 +1,19 @@
 //! Lists of those that wait, which stay quick when there are many: a program
 //! may have a hundred thousand requests wait for one file or one futex.
 
-use alloc::{
-    boxed::Box,
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::Arc,
+use alloc::{collections::VecDeque, sync::Arc};
+use core::ops::Range;
+
+use abi::Errno;
+
+use crate::{
+    file::{same_watcher, PollEvents, Watcher},
+    pieces::{Pieces, Spare, Thin},
 };
 
-use crate::file::{same_watcher, PollEvents, Watcher};
-
 /// A queue that keeps its order as its members leave from anywhere in it.
-/// Each has a place, a number that grows from one to the next.
+/// Each has a place, a number that grows from one to the next. Whoever adds one
+/// may hold a lock, as the memory for that is made before, in a [`Room`].
 pub struct Line<T> {
     /// The first [`Line::NEAR`] members, ordered by place. Those that left are
     /// `None` until enough have, and neither the first nor the last is.
@@ -20,12 +23,52 @@ pub struct Line<T> {
     /// The members behind those, which are too many for one piece of memory.
     /// There are none unless `members` is full: whoever takes members out of
     /// that moves as many up before the call returns, in [`Line::move_up`].
-    /// Few lines ever have any, so the others do without the tree.
-    #[expect(
-        clippy::box_collection,
-        reason = "every watched file has room for it, and a box is a third of the tree's own size"
-    )]
-    far: Option<Box<BTreeMap<u64, T>>>,
+    /// Few lines ever have any, so the others have no more than a pointer.
+    far: Option<Thin<Pieces<u64, T>>>,
+}
+
+/// What there is to add a member to a [`Line`] with. It starts with nothing: the
+/// line says what it needs.
+pub struct Room<T> {
+    /// How many members the list is to have room for, or 0.
+    needs_near: usize,
+    near: VecDeque<(u64, Option<T>)>,
+    needs_far: bool,
+    far: Option<Thin<Pieces<u64, T>>>,
+    spare: Spare<u64, T>,
+}
+
+impl<T> Room<T> {
+    pub const fn new() -> Room<T> {
+        Room {
+            needs_near: 0,
+            near: VecDeque::new(),
+            needs_far: false,
+            far: None,
+            spare: Spare::new(),
+        }
+    }
+
+    /// Makes what a line needed that refused a member. The caller holds no
+    /// lock.
+    pub fn make(&mut self) -> Result<(), Errno> {
+        if self.needs_near > 0 {
+            let count = core::mem::take(&mut self.needs_near);
+            self.near = VecDeque::new();
+            let made = self.near.try_reserve_exact(count);
+            made.map_err(|_| Errno::ENOMEM)?;
+        }
+        if core::mem::take(&mut self.needs_far) {
+            self.far = Some(Thin::new(Pieces::new())?);
+        }
+        self.spare.make()
+    }
+}
+
+impl<T> Default for Room<T> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl<T> Line<T> {
@@ -63,21 +106,55 @@ impl<T> Line<T> {
         self.members.is_empty()
     }
 
-    /// Adds `member` at the end and returns its place.
-    pub fn push(&mut self, member: T) -> u64 {
-        let place = self.next;
-        self.next += 1;
-        match self.is_full() {
-            true => drop(self.far.get_or_insert_default().insert(place, member)),
-            false => {
-                // Most lines never have more than one.
-                if self.members.capacity() == 0 {
-                    self.members.reserve_exact(1);
-                }
-                self.members.push_back((place, Some(member)));
+    /// Whether one more member fits, with what `room` has if it takes that. If
+    /// not, that knows what is missing.
+    pub fn fits(&mut self, room: &mut Room<T>) -> bool {
+        if self.is_full() {
+            if self.far.is_none() {
+                self.far = room.far.take();
             }
+            return match &mut self.far {
+                Some(far) => far.fits(&self.next, &mut room.spare),
+                None => {
+                    room.needs_far = true;
+                    false
+                }
+            };
         }
-        place
+        let count = self.members.len();
+        if count < self.members.capacity() {
+            return true;
+        }
+        if room.near.capacity() <= count {
+            // Most lines never have more than one.
+            room.needs_near = match count {
+                0 => 1,
+                _ => (2 * count).clamp(4, Self::NEAR),
+            };
+            return false;
+        }
+        room.near.append(&mut self.members);
+        core::mem::swap(&mut room.near, &mut self.members);
+        true
+    }
+
+    /// Adds `member` at the end and returns its place. Gives it back if it does
+    /// not fit, until `room` has been made.
+    pub fn push(&mut self, member: T, room: &mut Room<T>) -> Result<u64, T> {
+        if !self.fits(room) {
+            return Err(member);
+        }
+        let place = self.next;
+        match self
+            .far
+            .as_mut()
+            .filter(|_| self.members.len() >= Self::NEAR)
+        {
+            Some(far) => far.insert(place, member, &mut room.spare)?,
+            None => self.members.push_back((place, Some(member))),
+        }
+        self.next += 1;
+        Ok(place)
     }
 
     /// Takes out whoever is at `place`.
@@ -98,32 +175,38 @@ impl<T> Line<T> {
         Some(member)
     }
 
-    /// Hands the first `most` members that `is_meant`, which leave, to `each`
-    /// in order, and returns how many that were.
+    /// The place of the next member that is added.
+    pub fn next_place(&self) -> u64 {
+        self.next
+    }
+
+    /// Hands the first `most` members at `places` that `is_meant`, which leave,
+    /// to `each` in order with their places, and returns how many that were.
     pub fn extract(
         &mut self,
+        places: Range<u64>,
         most: u32,
         is_meant: impl Fn(&T) -> bool,
-        mut each: impl FnMut(T),
+        mut each: impl FnMut(u64, T),
     ) -> u32 {
         let mut count = 0;
-        for (_, member) in &mut self.members {
-            if count == most {
+        let first = match places.start {
+            0 => 0,
+            start => self.members.partition_point(|(place, _)| *place < start),
+        };
+        for (place, member) in self.members.range_mut(first..) {
+            if count == most || *place >= places.end {
                 break;
             }
             if let Some(member) = member.take_if(|member| is_meant(member)) {
                 count += 1;
-                each(member);
+                each(*place, member);
             }
         }
         let near = count;
         let has_far = self.is_full() && count < most;
         if let Some(far) = self.far.as_mut().filter(|_| has_far) {
-            let meant = far.extract_if(.., |_, member| is_meant(member));
-            for (_, member) in meant.take((most - count) as usize) {
-                count += 1;
-                each(member);
-            }
+            count += far.extract(places, most - count, &is_meant, &mut each);
         }
         if near > 0 {
             self.gone += near as usize;
@@ -149,6 +232,18 @@ impl<T> Line<T> {
         let near = self.members.iter_mut();
         near.filter_map(|(_, member)| member.as_mut())
             .chain(far.flat_map(|far| far.values_mut()))
+    }
+
+    /// The member at `place`.
+    pub fn get_mut(&mut self, place: u64) -> Option<&mut T> {
+        let at = self
+            .members
+            .binary_search_by_key(&place, |&(place, _)| place);
+        match at {
+            Ok(at) => self.members[at].1.as_mut(),
+            Err(_) if self.is_full() => self.far.as_mut()?.get_mut(&place),
+            Err(_) => None,
+        }
     }
 
     fn close_ranks(&mut self) {
@@ -200,11 +295,44 @@ pub struct Watchers {
     entries: Line<Entry>,
     /// The places by the address of the watcher, once there are too many to
     /// look through.
-    #[expect(
-        clippy::box_collection,
-        reason = "every watched file has room for it, and a box is a third of the tree's own size"
-    )]
-    places: Option<Box<BTreeSet<(usize, u64)>>>,
+    places: Option<Thin<Places>>,
+}
+
+type Places = Pieces<(usize, u64), ()>;
+
+/// What there is to add a watcher to [`Watchers`] with, as a [`Room`] is for a
+/// line.
+pub struct WatcherRoom {
+    entries: Room<Entry>,
+    needs_places: bool,
+    places: Option<Thin<Places>>,
+    spare: Spare<(usize, u64), ()>,
+}
+
+impl WatcherRoom {
+    pub const fn new() -> WatcherRoom {
+        WatcherRoom {
+            entries: Room::new(),
+            needs_places: false,
+            places: None,
+            spare: Spare::new(),
+        }
+    }
+
+    /// Makes what was missing. The caller holds no lock.
+    pub fn make(&mut self) -> Result<(), Errno> {
+        self.entries.make()?;
+        if core::mem::take(&mut self.needs_places) {
+            self.places = Some(Thin::new(Pieces::new())?);
+        }
+        self.spare.make()
+    }
+}
+
+impl Default for WatcherRoom {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Watchers {
@@ -218,15 +346,71 @@ impl Watchers {
         }
     }
 
-    pub fn add(&mut self, watcher: Arc<dyn Watcher>, events: PollEvents) {
-        let address = address_of(&watcher);
-        let place = self.entries.push(Entry { watcher, events });
+    /// Adds `watcher`, or returns false if that takes memory that `room` has
+    /// not: once that is made it is to be tried again.
+    pub fn add(
+        &mut self,
+        watcher: &Arc<dyn Watcher>,
+        events: PollEvents,
+        room: &mut WatcherRoom,
+    ) -> bool {
+        if !self.entries.fits(&mut room.entries) || !self.has_places(room) {
+            return false;
+        }
+        let address = address_of(watcher);
+        let place = self.entries.next;
         if let Some(places) = &mut self.places {
-            places.insert((address, place));
-        } else if self.entries.len() > Self::FEW {
-            let entries = self.entries.iter();
-            let places = entries.map(|(place, entry)| (address_of(&entry.watcher), place));
-            self.places = Some(Box::new(places.collect()));
+            if places
+                .insert((address, place), (), &mut room.spare)
+                .is_err()
+            {
+                return false;
+            }
+        }
+        let watcher = watcher.clone();
+        let added = self
+            .entries
+            .push(Entry { watcher, events }, &mut room.entries);
+        assert!(added.is_ok(), "a line has no room for who fits");
+        true
+    }
+
+    /// Whether the places are there if one more entry needs them.
+    fn has_places(&mut self, room: &mut WatcherRoom) -> bool {
+        if self.places.is_some() || self.entries.len() < Self::FEW {
+            return true;
+        }
+        let Some(places) = &mut room.places else {
+            room.needs_places = true;
+            // It has all of them.
+            room.spare.need_first_piece();
+            return false;
+        };
+        for (place, entry) in self.entries.iter() {
+            let key = (address_of(&entry.watcher), place);
+            if places.insert(key, (), &mut room.spare).is_err() {
+                return false;
+            }
+        }
+        self.places = room.places.take();
+        true
+    }
+
+    /// Has the entries of `watcher` be about `events` from here on.
+    pub fn change(&mut self, watcher: &Arc<dyn Watcher>, events: PollEvents) {
+        let Some(places) = &self.places else {
+            let entries = self.entries.iter_mut();
+            entries
+                .filter(|entry| same_watcher(&entry.watcher, watcher))
+                .for_each(|entry| entry.events = events);
+            return;
+        };
+        let address = address_of(watcher);
+        let own = places.from(&(address, 0)).map(|(&key, _)| key);
+        for (_, place) in own.take_while(|&(other, _)| other == address) {
+            if let Some(entry) = self.entries.get_mut(place) {
+                entry.events = events;
+            }
         }
     }
 
@@ -234,11 +418,16 @@ impl Watchers {
     pub fn remove(&mut self, watcher: &Arc<dyn Watcher>) {
         let Some(places) = &mut self.places else {
             let is_it = |entry: &Entry| same_watcher(&entry.watcher, watcher);
-            self.entries.extract(u32::MAX, is_it, drop);
+            self.entries
+                .extract(0..u64::MAX, u32::MAX, is_it, |_, entry| drop(entry));
             return;
         };
         let address = address_of(watcher);
-        while let Some(&found) = places.range((address, 0)..=(address, u64::MAX)).next() {
+        loop {
+            let found = places.from(&(address, 0)).next().map(|(&key, _)| key);
+            let Some(found) = found.filter(|&(other, _)| other == address) else {
+                break;
+            };
             places.remove(&found);
             self.entries.remove(found.1);
         }

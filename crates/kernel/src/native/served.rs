@@ -215,13 +215,16 @@ impl Served {
             is_starved: false,
             what,
         };
-        served.watch();
+        if let Err(error) = served.watch() {
+            served.end();
+            return Err(error);
+        }
         // Something may have happened before.
         served.bell.clone().ring();
         Ok(served)
     }
 
-    fn watch(&self) {
+    fn watch(&self) -> Result<(), Errno> {
         let bell: Arc<dyn Watcher> = self.bell.clone();
         match &self.what {
             What::Connection(Connection { socket, .. }) | What::Listener { socket, .. } => {

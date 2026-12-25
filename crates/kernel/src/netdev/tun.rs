@@ -841,8 +841,12 @@ impl FileOps for TunFile {
 }
 
 impl PollHead for Queue {
-    fn watch(&self, watcher: Arc<dyn vfs::Watcher>, events: PollEvents) {
-        self.head.watch(watcher, events);
+    fn watch(&self, watcher: Arc<dyn vfs::Watcher>, events: PollEvents) -> Result<(), Errno> {
+        self.head.watch(watcher, events)
+    }
+
+    fn change(&self, watcher: &Arc<dyn vfs::Watcher>, events: PollEvents) {
+        self.head.change(watcher, events);
     }
 
     fn unwatch(&self, watcher: &Arc<dyn vfs::Watcher>) {
