@@ -96,7 +96,7 @@ static IDLE: AtomicU64 = AtomicU64::new(0);
 pub(crate) struct CpuSched {
     /// The number of the CPU.
     id: usize,
-    queue: RunQueue<Group, Task>,
+    queue: RunQueue<Group>,
     realtime: policy::Realtime,
     /// By when each has to be up, with the time from which it may be.
     sleepers: Tree<Task, Due>,

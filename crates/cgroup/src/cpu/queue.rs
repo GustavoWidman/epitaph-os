@@ -10,11 +10,17 @@
 //! long as it takes no more than its part.
 //! Tasks that give way are next only when their group has nothing else to
 //! run, or has kept them waiting for long.
+//!
+//! What a queue knows of a group is in the group itself, in the [`Seat`] that
+//! this has for the CPU, and its lines go through those. So the queue asks for
+//! no memory: its caller holds a lock that others spin on.
 
-use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
+use alloc::sync::Arc;
 use core::{
+    cell::UnsafeCell,
+    iter, mem,
     ptr::NonNull,
-    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
 use sched::turn::{behind, Waiting, Waits};
@@ -26,13 +32,23 @@ use super::{
 use crate::Id;
 
 /// A group as the queues of all CPUs know it.
-pub trait Group {
+///
+/// # Safety
+///
+/// `above` and `seat` give the same each time, for each CPU a seat that no
+/// other group gives and that is there for as long as the group.
+pub unsafe trait Group: Sized {
+    type Task: Task;
+
     fn id(&self) -> Id;
 
     /// The group above, unless that is the root.
     fn above(&self) -> Option<&Arc<Self>>;
 
     fn share(&self) -> &Share;
+
+    /// The group's seat in the queue of `cpu`.
+    fn seat(&self, cpu: u32) -> &Seat<Self>;
 }
 
 /// A task as the queue knows it.
@@ -98,19 +114,93 @@ impl Share {
     }
 }
 
-/// A node by its place in [`RunQueue::groups`], or the top.
-type At = Option<usize>;
+/// What the queue of one CPU has of a group. Only that queue looks at the node
+/// or changes it.
+pub struct Seat<G: Group> {
+    /// The number of the queue, or [`NOBODY`].
+    queue: AtomicUsize,
+    node: UnsafeCell<Node<G>>,
+}
 
-struct Node<G, T: Waits> {
-    /// `None` at the top.
+// SAFETY: a node is that of whoever has the queue to itself, or, in no queue, of
+// whoever changes `queue` from `NOBODY`.
+unsafe impl<G: Group + Send + Sync> Send for Seat<G> where G::Task: Send + Sync {}
+// SAFETY: as above.
+unsafe impl<G: Group + Send + Sync> Sync for Seat<G> where G::Task: Send + Sync {}
+
+const NOBODY: usize = 0;
+
+/// The number of a queue that is to get one.
+const UNNUMBERED: usize = usize::MAX;
+/// The number of the next that gets one.
+static NEXT: AtomicUsize = AtomicUsize::new(1);
+
+impl<G: Group> Seat<G> {
+    pub const fn new() -> Seat<G> {
+        Seat {
+            queue: AtomicUsize::new(NOBODY),
+            node: UnsafeCell::new(Node::new(None, None, 0, 0)),
+        }
+    }
+}
+
+impl<G: Group> Default for Seat<G> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+type Seated<G> = NonNull<Seat<G>>;
+
+/// The seat of a group, or the top.
+type At<G> = Option<Seated<G>>;
+
+/// Some of the groups in a queue.
+struct Line<G: Group> {
+    first: At<G>,
+    last: At<G>,
+}
+
+/// Which groups are next to one in a line.
+struct Links<G: Group> {
+    before: At<G>,
+    behind: At<G>,
+}
+
+impl<G: Group> Line<G> {
+    const EMPTY: Line<G> = Line {
+        first: None,
+        last: None,
+    };
+}
+
+impl<G: Group> Clone for Line<G> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<G: Group> Copy for Line<G> {}
+
+impl<G: Group> Links<G> {
+    const NONE: Links<G> = Links {
+        before: None,
+        behind: None,
+    };
+}
+
+struct Node<G: Group> {
+    /// `None` at the top. The group is there as long as it has the seat.
     group: Option<Arc<G>>,
-    above: At,
+    above: At<G>,
     /// How many groups it is in.
     depth: u32,
+    /// How many groups directly below have a seat.
+    seats_below: u32,
     /// The group's own tasks that wait.
-    tasks: Waiting<T>,
+    tasks: Waiting<G::Task>,
     /// Those of them that give way to the others.
-    idlers: Waiting<T>,
+    idlers: Waiting<G::Task>,
     /// Since when others went before those.
     passed_over: Option<u64>,
     /// How many tasks here and below wait or run, and what they weigh.
@@ -122,14 +212,16 @@ struct Node<G, T: Waits> {
     own_busy: u64,
     /// What the tasks here and below weigh that are.
     busy: u64,
-    /// Where the group is in [`RunQueue::busy`], if any are.
-    busy_at: usize,
+    /// The group's links in [`RunQueue::busy`], if any are.
+    among_busy: Links<G>,
     /// What the group weighed here when that was last counted, and those
     /// directly below together.
     counted: u64,
     below_counted: u64,
     /// The groups directly below with waiting tasks.
-    below: Vec<usize>,
+    below: Line<G>,
+    /// The group's links among those, if it has any.
+    among_waiting: Links<G>,
     /// Where the group is among those it competes with.
     position: u64,
     /// The number of the timeline here.
@@ -138,12 +230,13 @@ struct Node<G, T: Waits> {
     floor: u64,
 }
 
-impl<G, T: Task> Node<G, T> {
-    const fn new(group: Option<Arc<G>>, above: At, depth: u32, timeline: u64) -> Node<G, T> {
+impl<G: Group> Node<G> {
+    const fn new(group: Option<Arc<G>>, above: At<G>, depth: u32, timeline: u64) -> Node<G> {
         Node {
             group,
             above,
             depth,
+            seats_below: 0,
             tasks: Waiting::new(),
             idlers: Waiting::new(),
             passed_over: None,
@@ -152,14 +245,23 @@ impl<G, T: Task> Node<G, T> {
             waiting: 0,
             own_busy: 0,
             busy: 0,
-            busy_at: 0,
+            among_busy: Links::NONE,
             counted: 0,
             below_counted: 0,
-            below: Vec::new(),
+            below: Line::EMPTY,
+            among_waiting: Links::NONE,
             position: 0,
             timeline,
             floor: 0,
         }
+    }
+
+    fn among_busy(&mut self) -> &mut Links<G> {
+        &mut self.among_busy
+    }
+
+    fn among_waiting(&mut self) -> &mut Links<G> {
+        &mut self.among_waiting
     }
 
     /// Whether at `now` the own tasks that give way have waited for too
@@ -187,31 +289,35 @@ static NEXT_TIMELINE: AtomicU64 = AtomicU64::new(1 << 32);
 /// A task counts in the queue from when it [joins](RunQueue::join) until it
 /// [leaves](RunQueue::leave), whether it waits or runs. The caller says
 /// which group a task is in, the same each time, with `None` for the root.
-pub struct RunQueue<G, T: Waits> {
-    top: Node<G, T>,
-    groups: Vec<Option<Node<G, T>>>,
-    /// Which of those are nobody's.
-    free: Vec<usize>,
-    places: BTreeMap<Id, usize>,
-    /// The groups with busy tasks, in no order.
-    busy: Vec<usize>,
-    /// How many of those were counted anew, and how many were looked through
-    /// for a task to move.
-    counted: usize,
-    looked: usize,
+pub struct RunQueue<G: Group> {
+    cpu: u32,
+    /// What the seats know the queue by.
+    number: usize,
+    top: Node<G>,
+    /// The groups with busy tasks, in no order, and how many those are.
+    busy: Line<G>,
+    busy_groups: usize,
+    /// Which of those is the next to be counted anew, and which the next to be
+    /// looked through for a task to move, unless that is the first.
+    to_count: At<G>,
+    to_look: At<G>,
 }
 
-impl<G: Group, T: Task> RunQueue<G, T> {
-    /// The queue of the CPU with this `number`.
-    pub const fn new(number: u32) -> RunQueue<G, T> {
+// SAFETY: the queue has a reference to every group whose seat it has, and those
+// to each of their tasks that waits.
+unsafe impl<G: Group + Send + Sync> Send for RunQueue<G> where G::Task: Send + Sync {}
+
+impl<G: Group> RunQueue<G> {
+    /// The queue of `cpu`.
+    pub const fn new(cpu: u32) -> RunQueue<G> {
         RunQueue {
-            top: Node::new(None, None, 0, number as u64),
-            groups: Vec::new(),
-            free: Vec::new(),
-            places: BTreeMap::new(),
-            busy: Vec::new(),
-            counted: 0,
-            looked: 0,
+            cpu,
+            number: UNNUMBERED,
+            top: Node::new(None, None, 0, cpu as u64),
+            busy: Line::EMPTY,
+            busy_groups: 0,
+            to_count: None,
+            to_look: None,
         }
     }
 
@@ -225,69 +331,126 @@ impl<G: Group, T: Task> RunQueue<G, T> {
         self.top.waiting as usize
     }
 
-    fn node(&self, at: At) -> &Node<G, T> {
+    fn node(&self, at: At<G>) -> &Node<G> {
         match at {
-            Some(at) => self.groups[at].as_ref().expect("a group in use is here"),
+            // SAFETY: as in `node_mut`, and nobody changes a node of a queue
+            // that is borrowed.
+            Some(at) => unsafe { &*at.as_ref().node.get() },
             None => &self.top,
         }
     }
 
-    fn node_mut(&mut self, at: At) -> &mut Node<G, T> {
+    fn node_mut(&mut self, at: At<G>) -> &mut Node<G> {
         match at {
-            Some(at) => self.groups[at].as_mut().expect("a group in use is here"),
+            // SAFETY: a seat that the queue has is there, as its node keeps the
+            // group. The node is the queue's, which the caller has to itself,
+            // and only one at a time.
+            Some(at) => unsafe { &mut *at.as_ref().node.get() },
             None => &mut self.top,
         }
     }
 
+    /// Whether this queue has `seat`.
+    #[inline]
+    fn has(&self, seat: &Seat<G>) -> bool {
+        seat.queue.load(Ordering::Relaxed) == self.number
+    }
+
     /// Where `group` is, which may be new here.
     #[inline]
-    fn place(&mut self, group: Option<&Arc<G>>) -> At {
-        self.place_of(group?)
-    }
-
-    fn place_of(&mut self, group: &Arc<G>) -> At {
-        match self.places.get(&group.id()) {
-            Some(&at) => Some(at),
-            None => self.make_places(group),
+    fn place(&mut self, group: Option<&Arc<G>>) -> At<G> {
+        let group = group?;
+        let seat = group.seat(self.cpu);
+        if !self.has(seat) {
+            self.take_seats(group);
         }
+        Some(NonNull::from(seat))
     }
 
-    /// Makes a place for `group` and for the groups above that have none
-    /// here, the highest first. There is no greatest depth, so this does not
-    /// call itself for them.
+    /// Where `group` is, if it is not new here.
+    fn known_place(&self, group: &G) -> At<G> {
+        let seat = group.seat(self.cpu);
+        self.has(seat).then(|| NonNull::from(seat))
+    }
+
+    /// Takes the seats of `group` and of the groups above that have none here.
+    /// There is no greatest depth, so this does not call itself for them.
     #[cold]
-    fn make_places(&mut self, group: &Arc<G>) -> At {
-        let mut new = vec![group];
-        let mut at = None;
-        while let Some(above) = new[new.len() - 1].above() {
-            if let Some(&known) = self.places.get(&above.id()) {
-                at = Some(known);
+    fn take_seats(&mut self, group: &Arc<G>) {
+        if self.number == UNNUMBERED {
+            self.number = NEXT.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut new = 0;
+        let mut depth = 0;
+        for group in iter::successors(Some(group), |group| group.above()) {
+            if let Some(known) = self.known_place(group) {
+                depth = self.node(Some(known)).depth;
                 break;
             }
-            new.push(above);
+            let queue = &group.seat(self.cpu).queue;
+            let (acquire, relaxed) = (Ordering::Acquire, Ordering::Relaxed);
+            let was = queue.compare_exchange(NOBODY, self.number, acquire, relaxed);
+            assert!(was.is_ok(), "another queue has the group's seat");
+            new += 1;
         }
-        for group in new.into_iter().rev() {
-            at = Some(self.make_place(group, at));
+        let groups = iter::successors(Some(group), |group| group.above());
+        for (group, depth) in groups.zip((depth + 1..=depth + new).rev()) {
+            let above = group.above().map(|above| above.seat(self.cpu).into());
+            let timeline = NEXT_TIMELINE.fetch_add(1, Ordering::Relaxed);
+            let node = Node::new(Some(group.clone()), above, depth, timeline);
+            *self.node_mut(Some(group.seat(self.cpu).into())) = node;
         }
-        at
+        let groups = iter::successors(Some(group), |group| group.above());
+        for group in groups.take(new as usize) {
+            let above = group.above().map(|above| above.seat(self.cpu).into());
+            self.node_mut(above).seats_below += 1;
+        }
     }
 
-    /// Puts `group` below the one at `above`.
-    fn make_place(&mut self, group: &Arc<G>, above: At) -> usize {
-        let depth = self.node(above).depth + 1;
-        let timeline = NEXT_TIMELINE.fetch_add(1, Ordering::Relaxed);
-        let node = Node::new(Some(group.clone()), above, depth, timeline);
-        let at = self.free.pop().unwrap_or_else(|| {
-            self.groups.push(None);
-            self.groups.len() - 1
-        });
-        self.groups[at] = Some(node);
-        self.places.insert(group.id(), at);
-        at
+    /// Adds the group at `at` to the end of `line`, which its `links` are for.
+    #[inline]
+    fn link(
+        &mut self,
+        line: Line<G>,
+        links: impl Fn(&mut Node<G>) -> &mut Links<G>,
+        at: Seated<G>,
+    ) -> Line<G> {
+        *links(self.node_mut(Some(at))) = Links {
+            before: line.last,
+            behind: None,
+        };
+        if line.last.is_some() {
+            links(self.node_mut(line.last)).behind = Some(at);
+        }
+        Line {
+            first: line.first.or(Some(at)),
+            last: Some(at),
+        }
+    }
+
+    /// Takes the group at `at` out of `line`, which its `links` are for.
+    #[inline]
+    fn unlink(
+        &mut self,
+        mut line: Line<G>,
+        links: impl Fn(&mut Node<G>) -> &mut Links<G>,
+        at: Seated<G>,
+    ) -> Line<G> {
+        let own = links(self.node_mut(Some(at)));
+        let Links { before, behind } = mem::replace(own, Links::NONE);
+        match before {
+            Some(_) => links(self.node_mut(before)).behind = behind,
+            None => line.first = behind,
+        }
+        match behind {
+            Some(_) => links(self.node_mut(behind)).before = before,
+            None => line.last = before,
+        }
+        line
     }
 
     /// `task` of `group` comes to this CPU to run.
-    pub fn join(&mut self, group: Option<&Arc<G>>, task: &T) {
+    pub fn join(&mut self, group: Option<&Arc<G>>, task: &G::Task) {
         let mut at = self.place(group);
         if task.is_busy() {
             self.count_busy(at, task, true);
@@ -315,13 +478,13 @@ impl<G: Group, T: Task> RunQueue<G, T> {
     }
 
     /// `task` of `group`, which runs here, turns out to be busy.
-    pub fn turn_busy(&mut self, group: Option<&Arc<G>>, task: &T) {
+    pub fn turn_busy(&mut self, group: Option<&Arc<G>>, task: &G::Task) {
         let at = self.place(group);
         self.count_busy(at, task, true);
     }
 
     /// Counts `task` of the group at `at` among the busy ones, or no more.
-    fn count_busy(&mut self, mut at: At, task: &T, is: bool) {
+    fn count_busy(&mut self, mut at: At<G>, task: &G::Task, is: bool) {
         let shares = u64::from(task.shares());
         let count = |sum: u64| match is {
             true => sum + shares,
@@ -350,24 +513,27 @@ impl<G: Group, T: Task> RunQueue<G, T> {
     }
 
     /// Adds the group at `at` to those with busy tasks, or takes it out.
-    fn set_busy(&mut self, at: usize, is: bool) {
+    fn set_busy(&mut self, at: Seated<G>, is: bool) {
         if is {
-            self.node_mut(Some(at)).busy_at = self.busy.len();
-            self.busy.push(at);
+            self.busy = self.link(self.busy, Node::among_busy, at);
+            self.busy_groups += 1;
             return;
         }
-        let place = self.node(Some(at)).busy_at;
-        self.busy.swap_remove(place);
-        if let Some(&moved) = self.busy.get(place) {
-            self.node_mut(Some(moved)).busy_at = place;
+        let behind = self.node(Some(at)).among_busy.behind;
+        for next in [&mut self.to_count, &mut self.to_look] {
+            if *next == Some(at) {
+                *next = behind;
+            }
         }
+        self.busy = self.unlink(self.busy, Node::among_busy, at);
+        self.busy_groups -= 1;
     }
 
     /// Counts what the group at `at` weighs here now in what is above it.
-    fn count_weight(&mut self, at: usize) {
+    fn count_weight(&mut self, at: Seated<G>) {
         let weight = self.weight(at);
         let node = self.node_mut(Some(at));
-        let counted = core::mem::replace(&mut node.counted, weight);
+        let counted = mem::replace(&mut node.counted, weight);
         let above = node.above;
         let above = self.node_mut(above);
         above.below_counted = above.below_counted - counted + weight;
@@ -375,7 +541,7 @@ impl<G: Group, T: Task> RunQueue<G, T> {
 
     /// `task` of `group`, which does not wait, has nothing to run any more,
     /// or not here.
-    pub fn leave(&mut self, group: Option<&Arc<G>>, task: &T) {
+    pub fn leave(&mut self, group: Option<&Arc<G>>, task: &G::Task) {
         let mut at = self.place(group);
         if task.is_busy() {
             self.count_busy(at, task, false);
@@ -395,7 +561,7 @@ impl<G: Group, T: Task> RunQueue<G, T> {
     }
 
     /// Makes `task` of `group` wait, behind those at its position.
-    pub fn push(&mut self, group: Option<&Arc<G>>, task: Arc<T>) {
+    pub fn push(&mut self, group: Option<&Arc<G>>, task: Arc<G::Task>) {
         let mut at = self.place(group);
         let node = self.node_mut(at);
         match task.gives_way() {
@@ -414,13 +580,14 @@ impl<G: Group, T: Task> RunQueue<G, T> {
             };
             at = node.above;
             if first {
-                self.node_mut(at).below.push(here);
+                let line = self.node(at).below;
+                self.node_mut(at).below = self.link(line, Node::among_waiting, here);
             }
         }
     }
 
     /// One task of the group at `at` waits no more.
-    fn unqueue(&mut self, mut at: At) {
+    fn unqueue(&mut self, mut at: At<G>) {
         loop {
             let node = self.node_mut(at);
             node.waiting -= 1;
@@ -430,7 +597,8 @@ impl<G: Group, T: Task> RunQueue<G, T> {
             };
             at = node.above;
             if last {
-                self.node_mut(at).below.retain(|&below| below != here);
+                let line = self.node(at).below;
+                self.node_mut(at).below = self.unlink(line, Node::among_waiting, here);
             }
         }
     }
@@ -438,20 +606,22 @@ impl<G: Group, T: Task> RunQueue<G, T> {
     /// The position furthest behind at `at` among those that wait, with the
     /// group it is, or `None` for the own tasks. Those that give way do not
     /// compete.
-    fn furthest_behind(&self, at: At) -> Option<(u64, At)> {
+    fn furthest_behind(&self, at: At<G>) -> Option<(u64, At<G>)> {
         let node = self.node(at);
         let mut found = node.tasks.first().map(|position| (position, None));
-        for &below in &node.below {
-            let position = self.node(Some(below)).position;
-            if found.is_none_or(|(first, _)| behind(position, first)) {
-                found = Some((position, Some(below)));
+        let mut below = node.below.first;
+        while below.is_some() {
+            let node = self.node(below);
+            if found.is_none_or(|(first, _)| behind(node.position, first)) {
+                found = Some((node.position, below));
             }
+            below = node.among_waiting.behind;
         }
         found
     }
 
     /// The task that runs next, at `now` in nanoseconds.
-    pub fn pop(&mut self, now: u64) -> Option<Arc<T>> {
+    pub fn pop(&mut self, now: u64) -> Option<Arc<G::Task>> {
         let mut at = None;
         loop {
             let first = self.furthest_behind(at);
@@ -476,7 +646,7 @@ impl<G: Group, T: Task> RunQueue<G, T> {
 
     /// Moves `task` of `group` and the groups it is in on for `nanos` that it
     /// ran.
-    pub fn charge(&mut self, group: Option<&Arc<G>>, task: &T, nanos: u64) {
+    pub fn charge(&mut self, group: Option<&Arc<G>>, task: &G::Task, nanos: u64) {
         let mut at = self.place(group);
         // One that gives way is on no timeline.
         let mut running = (!task.gives_way()).then(|| {
@@ -515,12 +685,12 @@ impl<G: Group, T: Task> RunQueue<G, T> {
     /// or its group where the two are in different ones.
     pub fn goes_before(
         &self,
-        (group, task): (Option<&Arc<G>>, &T),
-        (others, other): (Option<&Arc<G>>, &T),
+        (group, task): (Option<&Arc<G>>, &G::Task),
+        (others, other): (Option<&Arc<G>>, &G::Task),
     ) -> bool {
-        let find = |group: Option<&Arc<G>>| group.and_then(|group| self.places.get(&group.id()));
-        let mut own = (find(group).copied(), task.standing().position());
-        let mut theirs = (find(others).copied(), other.standing().position());
+        let find = |group: Option<&Arc<G>>| self.known_place(group?);
+        let mut own = (find(group), task.standing().position());
+        let mut theirs = (find(others), other.standing().position());
         while own.0 != theirs.0 {
             let deeper = match self.node(own.0).depth >= self.node(theirs.0).depth {
                 true => &mut own,
@@ -534,7 +704,7 @@ impl<G: Group, T: Task> RunQueue<G, T> {
 
     /// Lets others go before `task` of `group`, which runs here: those of its
     /// group as if it had run for `nanos`, and whoever else is next.
-    pub fn give_turn(&mut self, group: Option<&Arc<G>>, task: &T, nanos: u64) {
+    pub fn give_turn(&mut self, group: Option<&Arc<G>>, task: &G::Task, nanos: u64) {
         let mut at = self.place(group);
         let after = distance(nanos, task.shares());
         let after = self.node(at).floor.wrapping_add(after);
@@ -551,14 +721,14 @@ impl<G: Group, T: Task> RunQueue<G, T> {
     }
 
     /// How many tasks of `group` and below wait or run here.
-    pub fn count(&self, group: &Arc<G>) -> u32 {
-        let at = self.places.get(&group.id());
-        at.map_or(0, |&at| self.node(Some(at)).count)
+    pub fn count(&self, group: &G) -> u32 {
+        let at = self.known_place(group);
+        at.map_or(0, |at| self.node(Some(at)).count)
     }
 
     /// `task`, which waited in the group at `at`, is taken from there. It
     /// leaves the queue.
-    fn taken(&mut self, at: At, task: Arc<T>) -> Arc<T> {
+    fn taken(&mut self, at: At<G>, task: Arc<G::Task>) -> Arc<G::Task> {
         let node = self.node_mut(at);
         if node.idlers.is_empty() {
             node.passed_over = None;
@@ -571,51 +741,55 @@ impl<G: Group, T: Task> RunQueue<G, T> {
 
     /// Takes a waiting task that `fits` from the group at `at`, and not the
     /// next one if there is another. It leaves the queue.
-    fn take_from(&mut self, at: At, fits: impl Fn(&T) -> bool) -> Option<Arc<T>> {
+    fn take_from(&mut self, at: At<G>, fits: impl Fn(&G::Task) -> bool) -> Option<Arc<G::Task>> {
         let node = self.node_mut(at);
         let task = node.tasks.take(&fits);
         let task = task.or_else(|| node.idlers.take(&fits))?;
         Some(self.taken(at, task))
     }
 
-    /// The top and every group.
-    fn all(&self) -> impl Iterator<Item = At> + '_ {
-        let places = self.places.values().map(|&at| Some(at));
-        core::iter::once(None).chain(places)
+    /// The top and every group with waiting tasks, a group before those in it.
+    fn waiting(&self) -> impl Iterator<Item = At<G>> + '_ {
+        iter::successors(Some(None), |&at| self.next_waiting(at).map(Some))
+    }
+
+    /// The group after the one at `at` in [`RunQueue::waiting`].
+    fn next_waiting(&self, mut at: At<G>) -> At<G> {
+        let node = self.node(at);
+        if node.below.first.is_some() {
+            return node.below.first;
+        }
+        while at.is_some() {
+            let node = self.node(at);
+            if node.among_waiting.behind.is_some() {
+                return node.among_waiting.behind;
+            }
+            at = node.above;
+        }
+        None
     }
 
     /// Takes a waiting task that `fits`, for another CPU that has none, and
     /// one that gives way only if there is no other. It leaves the queue.
-    pub fn steal(&mut self, fits: impl Fn(&T) -> bool) -> Option<Arc<T>> {
-        let waits = |at: &At| self.node(*at).tasks.iter().any(&fits);
-        let idles = |at: &At| self.node(*at).idlers.iter().any(&fits);
-        let found = self.all().find(waits).or_else(|| self.all().find(idles))?;
+    pub fn steal(&mut self, fits: impl Fn(&G::Task) -> bool) -> Option<Arc<G::Task>> {
+        let waits = |at: &At<G>| self.node(*at).tasks.iter().any(&fits);
+        let idles = |at: &At<G>| self.node(*at).idlers.iter().any(&fits);
+        let found = self.waiting().find(waits);
+        let found = found.or_else(|| self.waiting().find(idles))?;
         self.take_from(found, fits)
     }
 
     /// A waiting task that `is`, which stays in the queue.
-    pub fn find(&self, is: impl Fn(&T) -> bool) -> Option<&T> {
-        let mut left = Vec::new();
-        let mut node = &self.top;
-        loop {
+    pub fn find(&self, is: impl Fn(&G::Task) -> bool) -> Option<&G::Task> {
+        self.waiting().find_map(|at| {
+            let node = self.node(at);
             let mut own = node.tasks.iter().chain(node.idlers.iter());
-            if let Some(found) = own.find(|task| is(task)) {
-                return Some(found);
-            }
-            // A line of groups with one below each takes no memory.
-            let next = match node.below.split_first() {
-                Some((&first, others)) => {
-                    left.extend_from_slice(others);
-                    first
-                }
-                None => left.pop()?,
-            };
-            node = self.node(Some(next));
-        }
+            own.find(|task| is(task))
+        })
     }
 
     /// Takes `task` of `group`, if it waits. It leaves the queue.
-    pub fn remove(&mut self, group: Option<&Arc<G>>, task: &T) -> Option<Arc<T>> {
+    pub fn remove(&mut self, group: Option<&Arc<G>>, task: &G::Task) -> Option<Arc<G::Task>> {
         let at = self.place(group);
         let node = self.node_mut(at);
         let found = node.tasks.remove(task);
@@ -627,22 +801,24 @@ impl<G: Group, T: Task> RunQueue<G, T> {
     /// does here. That also changes with its tasks on other CPUs, and is as it
     /// was at one of the last looks if there are many groups.
     pub fn load(&mut self) -> u64 {
-        for _ in 0..self.busy.len().min(GROUPS_AT_ONCE) {
-            self.counted = self.counted.wrapping_add(1);
-            let at = self.busy[self.counted % self.busy.len()];
+        for _ in 0..self.busy_groups.min(GROUPS_AT_ONCE) {
+            let Some(at) = self.to_count.or(self.busy.first) else {
+                break;
+            };
+            self.to_count = self.node(Some(at)).among_busy.behind;
             self.count_weight(at);
         }
         self.level(None)
     }
 
     /// What competes at `at` weighs.
-    fn level(&self, at: At) -> u64 {
+    fn level(&self, at: At<G>) -> u64 {
         let node = self.node(at);
         node.own_busy * LOAD_UNIT + node.below_counted
     }
 
     /// What the group at `at` weighs here.
-    fn weight(&self, at: usize) -> u64 {
+    fn weight(&self, at: Seated<G>) -> u64 {
         let node = self.node(Some(at));
         let Some(group) = node.group.as_ref().filter(|_| node.busy > 0) else {
             return 0;
@@ -653,7 +829,7 @@ impl<G: Group, T: Task> RunQueue<G, T> {
     }
 
     /// What `shares` of a busy task of the group at `at` add to the load.
-    fn task_load(&self, mut at: At, shares: u32) -> u64 {
+    fn task_load(&self, mut at: At<G>, shares: u32) -> u64 {
         let mut load = u64::from(shares) * LOAD_UNIT;
         while let Some(here) = at {
             let level = u128::from(self.level(at).max(1));
@@ -668,16 +844,22 @@ impl<G: Group, T: Task> RunQueue<G, T> {
     /// `load`, of the first few in each group and not the next one if there is
     /// another. It leaves the queue. With many groups it looks at some of them,
     /// and at others the next time.
-    pub fn take_lighter(&mut self, load: u64, fits: impl Fn(&T) -> bool) -> Option<Arc<T>> {
+    pub fn take_lighter(
+        &mut self,
+        load: u64,
+        fits: impl Fn(&G::Task) -> bool,
+    ) -> Option<Arc<G::Task>> {
         const LOOKS_AT: usize = 32;
         type Rank = (u64, Option<Id>);
-        let groups = self.busy.len().min(GROUPS_AT_ONCE);
-        let first = self.looked;
-        self.looked = first.wrapping_add(groups);
-        let some = (0..groups).map(|n| first.wrapping_add(n) % self.busy.len());
-        let some = some.map(|place| Some(self.busy[place]));
-        let mut found: Option<(Rank, At, NonNull<T>)> = None;
-        for at in core::iter::once(None).chain(some) {
+        let groups = self.busy_groups.min(GROUPS_AT_ONCE);
+        let mut next = self.to_look;
+        let some = iter::from_fn(|| {
+            let at = next.or(self.busy.first)?;
+            next = self.node(Some(at)).among_busy.behind;
+            Some(Some(at))
+        });
+        let mut found: Option<(Rank, At<G>, NonNull<G::Task>)> = None;
+        for at in iter::once(None).chain(some.take(groups)) {
             let id = self.node(at).group.as_ref().map(|group| group.id());
             // Most weigh the same.
             let mut last = None;
@@ -697,6 +879,7 @@ impl<G: Group, T: Task> RunQueue<G, T> {
                 }
             }
         }
+        self.to_look = next;
         let (_, at, found) = found?;
         // SAFETY: it waits here, and nothing changed since.
         let found = unsafe { found.as_ref() };
@@ -704,11 +887,17 @@ impl<G: Group, T: Task> RunQueue<G, T> {
         Some(self.taken(at, task))
     }
 
-    /// Lets go of group `id`, which has no task and no group below it.
-    pub fn forget(&mut self, id: Id) {
-        if let Some(at) = self.places.remove(&id) {
-            self.groups[at] = None;
-            self.free.push(at);
-        }
+    /// Lets go of `group`, which has no task and no group below it. The caller
+    /// drops what this returns once others need not wait for it.
+    pub fn forget(&mut self, group: &G) -> Option<Arc<G>> {
+        let at = self.known_place(group)?;
+        let node = self.node_mut(Some(at));
+        let is_empty = node.count == 0 && node.seats_below == 0;
+        assert!(is_empty, "a group in use is let go");
+        let (group, above) = (node.group.take(), node.above);
+        self.node_mut(above).seats_below -= 1;
+        let seat = group.as_ref().map(|group| &group.seat(self.cpu).queue);
+        seat.inspect(|queue| queue.store(NOBODY, Ordering::Release));
+        group
     }
 }
