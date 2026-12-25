@@ -19,11 +19,17 @@ impl RateLimit {
 
     /// Whether it may speak at `now`. `period` is in nanoseconds; without
     /// one it always may.
+    ///
+    /// Several may ask at once, and one that read the clock earlier may be the
+    /// later one to ask: the period can begin after its `now`.
     pub fn admits(&mut self, now: u64, period: u64, most: u32) -> bool {
         if period == 0 {
             return true;
         }
-        if self.since.is_none_or(|since| now - since >= period) {
+        if self
+            .since
+            .is_none_or(|since| now.saturating_sub(since) >= period)
+        {
             self.since = Some(now);
             self.spoke = 0;
         }

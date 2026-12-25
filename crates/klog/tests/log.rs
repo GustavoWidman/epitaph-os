@@ -171,3 +171,16 @@ fn a_source_speaks_so_often_and_no_more() {
     assert_eq!(spoke(&mut limit, 1100), 10);
     assert_eq!((0..15).filter(|_| limit.admits(1100, 0, 0)).count(), 15);
 }
+
+/// Who asks for a time before the period has a share of it, and does not begin
+/// another.
+#[test]
+fn a_late_question_is_of_the_same_period() {
+    let mut limit = RateLimit::default();
+    let mut ask = |now| limit.admits(now, 100, 2);
+    assert_eq!(
+        [1000, 999, 998, 1099].map(&mut ask),
+        [true, true, false, false]
+    );
+    assert!(ask(1100));
+}
