@@ -824,6 +824,20 @@ fn an_unnamed_file_takes_seals_and_keeps_them() {
     assert_eq!(plain.add_seals(Seals::F_SEAL_GROW), Err(Errno::EPERM));
 }
 
+/// A mapping that was there before the seal is there under the next kernel, too.
+#[test]
+fn a_seal_leaves_the_mappings_before_it() {
+    use abi::Seals;
+    let fs = World::new().tmpfs(9);
+    let inode = fs.unnamed_file(0o600, 0, 0, true, Seals::empty()).unwrap();
+    inode.add_seals(Seals::F_SEAL_FUTURE_WRITE).unwrap();
+    assert_eq!(inode.map_writable(), Err(Errno::EPERM));
+    assert_eq!(inode.map_writable_again(), Ok(()));
+    assert_eq!(inode.add_seals(Seals::F_SEAL_WRITE), Err(Errno::EBUSY));
+    inode.unmap_writable();
+    assert_eq!(inode.add_seals(Seals::F_SEAL_WRITE), Ok(()));
+}
+
 #[test]
 fn a_sealed_program_stays_what_it_is() {
     use abi::Seals;
