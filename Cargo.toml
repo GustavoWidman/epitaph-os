@@ -80,7 +80,7 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 # The version of the project, which only the kernel takes. Cargo builds a crate
 # whose version changes again, and with it every crate that depends on it.
-version = "0.257.1"
+version = "0.258.0"
 
 [workspace.dependencies]
 abi = { path = "crates/abi" }
