@@ -801,6 +801,19 @@ impl Tables {
         })
     }
 
+    /// Whether both have the same routes.
+    pub fn has_same_routes(&self, other: &Tables) -> bool {
+        self.has_routes_of(other) && other.has_routes_of(self)
+    }
+
+    fn has_routes_of(&self, other: &Tables) -> bool {
+        let families = other.ids(0).flat_map(|id| [(id, false), (id, true)]);
+        let has = |_, route: &Route| self.at(route.table, route.dst).iter().any(|it| it == route);
+        families
+            .into_iter()
+            .all(|(id, v6)| other.each(id, v6, None, has))
+    }
+
     /// Whether `selector` matches a route.
     pub fn has(&self, selector: &Selector) -> bool {
         let mut routes = self.at(selector.table, selector.dst).iter();
@@ -1112,6 +1125,35 @@ mod tests {
             ..Flow::to(dst)
         };
         tables.lookup(&flow, |_| true).ok().map(|found| found.route)
+    }
+
+    #[test]
+    fn same_routes() {
+        let (near, far) = (prefix(v4(10, 0, 0, 0), 8), prefix(v6("2001:db8::"), 32));
+        let of = |routes: &[Route]| {
+            let mut tables = Tables::new();
+            for route in routes {
+                tables.insert(route.clone(), Insert::ADD).unwrap();
+            }
+            tables
+        };
+        let [one, two] = [unicast(near, None, 2, 0), unicast(far, None, 2, 1)];
+        let other = Route {
+            protocol: protocol::KERNEL,
+            ..one.clone()
+        };
+        let both = of(&[one.clone(), two.clone()]);
+        assert!(both.has_same_routes(&of(&[two.clone(), one.clone()])));
+        assert!(of(&[]).has_same_routes(&Tables::new()));
+        for fewer in [
+            &[][..],
+            &[one],
+            core::slice::from_ref(&two),
+            &[other, two.clone()],
+        ] {
+            assert!(!both.has_same_routes(&of(fewer)));
+            assert!(!of(fewer).has_same_routes(&both));
+        }
     }
 
     fn all(tables: &Tables) -> Vec<Route> {
