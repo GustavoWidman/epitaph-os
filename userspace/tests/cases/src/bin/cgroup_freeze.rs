@@ -2,6 +2,7 @@
 //! what it does after the thaw, which is all that came meanwhile.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use cases::groups::{spawn_in, Group};
 use cases::identity::{expect, must};
@@ -22,6 +23,7 @@ fn main() {
     moving();
     nested();
     others_at_rest();
+    all_the_time();
 }
 
 fn freeze(group: &Group) {
@@ -245,4 +247,28 @@ fn others_at_rest() {
     until_counted("the vfork child after the thaw", counter);
     group.set("cgroup.kill", 1);
     sys::wait(child);
+}
+
+/// A group whose processes are frozen, one of which is stopped as well, says so
+/// at any time until the thaw.
+fn all_the_time() {
+    const WHILE: Duration = Duration::from_millis(500);
+    let [one, other] = shared::<2>();
+    let group = Group::new("all-the-time", "");
+    let children = [one, other].map(|counter| spawn_in(&group, move || count(counter)));
+    until_counted("the first child", one);
+    until_counted("the second child", other);
+    kill(children[1], SIGSTOP);
+    freeze(&group);
+    let end = Instant::now() + WHILE;
+    while Instant::now() < end {
+        let events = group.read("cgroup.events");
+        if !events.contains("frozen 1") {
+            fail(format!("a frozen group says {events:?}"));
+        }
+    }
+    group.set("cgroup.kill", 1);
+    for child in children {
+        sys::wait(child);
+    }
 }
