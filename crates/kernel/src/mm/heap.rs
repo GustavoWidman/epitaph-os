@@ -182,6 +182,8 @@ pub(crate) fn alloc_at_hand(layout: Layout) -> *mut u8 {
 
 unsafe impl GlobalAlloc for KernelAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        #[cfg(any(feature = "ktest", feature = "check-heap"))]
+        crate::sync::held::note(layout.size());
         let mut object = unsafe { self.alloc_once(layout) };
         // A slab that found no frame held the heap's lock; take one of this
         // CPU's, or reclaim and try again, now that nothing here holds it. A

@@ -57,6 +57,8 @@ pub fn fadt() -> &'static Fadt {
 /// again then.
 pub fn power_off() -> ! {
     trial::call_off();
+    #[cfg(any(feature = "ktest", feature = "check-heap"))]
+    crate::sync::held::tell();
     console::finish();
     let fadt = fadt();
     CurrentArch::power_off(fadt);

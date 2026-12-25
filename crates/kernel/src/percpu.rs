@@ -64,6 +64,8 @@ pub struct PerCpu {
     /// How many [`crate::sync::SpinLock`]s the CPU has.
     #[cfg(debug_assertions)]
     pub(crate) spinlocks: AtomicU32,
+    #[cfg(any(feature = "ktest", feature = "check-heap"))]
+    pub(crate) locks: crate::sync::held::Locks,
     /// The `Rank` of the running task. It changes under `sched`.
     pub(crate) rank: AtomicU8,
     pub(crate) current: AtomicPtr<Task>,
@@ -172,6 +174,8 @@ pub fn create(id: usize, hardware_id: u64) -> &'static PerCpu {
         starved: AtomicBool::new(false),
         #[cfg(debug_assertions)]
         spinlocks: AtomicU32::new(0),
+        #[cfg(any(feature = "ktest", feature = "check-heap"))]
+        locks: crate::sync::held::Locks::new(),
         rank: AtomicU8::new(0),
         current: AtomicPtr::new(null_mut()),
         sched: IrqSpinLock::new(CpuSched::new(id)),

@@ -35,6 +35,18 @@ pub(crate) fn write(out: &mut dyn Write, words: impl Iterator<Item = u64>) -> fm
     calls.try_for_each(|call| write!(out, " {call:#x}"))
 }
 
+/// The return addresses on the stack from `stack_pointer` up, as many as there is
+/// room for.
+#[cfg(any(feature = "ktest", feature = "check-heap"))]
+pub(crate) fn from(stack_pointer: usize, room: &mut [u64]) -> usize {
+    let text = text();
+    let calls = text.calls(words(stack_pointer).take(1024));
+    room.iter_mut()
+        .zip(calls)
+        .map(|(to, call)| *to = call)
+        .count()
+}
+
 /// The return addresses among `words`.
 pub(crate) fn among(words: impl Iterator<Item = u64>) -> Vec<u64> {
     text().calls(words).take(MAX_CALLS).collect()

@@ -20,6 +20,25 @@ use crate::{
     time,
 };
 
+#[cfg(any(feature = "ktest", feature = "check-heap"))]
+pub(crate) mod held;
+#[cfg(not(any(feature = "ktest", feature = "check-heap")))]
+mod held {
+    /// Nothing, where nobody asks for the locks a CPU has.
+    pub(super) struct Held;
+
+    impl Held {
+        #[inline(always)]
+        pub(super) fn new() -> Held {
+            Held
+        }
+
+        #[inline(always)]
+        pub(super) fn end(&self) {}
+    }
+}
+use held::Held;
+
 /// Far longer than any spinlock is held.
 const PATIENCE: Duration = Duration::from_millis(100);
 
@@ -90,16 +109,19 @@ impl<T> IrqSpinLock<T> {
     }
 
     #[inline(always)]
+    #[cfg_attr(any(feature = "ktest", feature = "check-heap"), track_caller)]
     pub fn lock(&self) -> IrqSpinLockGuard<'_, T> {
         let interrupts_enabled = CurrentArch::cpu().disable_interrupts();
         self.raw.take(relax);
         IrqSpinLockGuard {
             lock: self,
+            held: Held::new(),
             interrupts_enabled,
         }
     }
 
     /// Takes the lock if it is free.
+    #[cfg_attr(any(feature = "ktest", feature = "check-heap"), track_caller)]
     pub fn try_lock(&self) -> Option<IrqSpinLockGuard<'_, T>> {
         let interrupts_enabled = CurrentArch::cpu().disable_interrupts();
         if !self.raw.try_take() {
@@ -108,18 +130,21 @@ impl<T> IrqSpinLock<T> {
         }
         Some(IrqSpinLockGuard {
             lock: self,
+            held: Held::new(),
             interrupts_enabled,
         })
     }
 
     /// Takes the lock unless its holder keeps it for [`PATIENCE`], for a
     /// report on a kernel that may hang.
+    #[cfg_attr(any(feature = "ktest", feature = "check-heap"), track_caller)]
     pub fn lock_patiently(&self) -> Option<IrqSpinLockGuard<'_, T>> {
         self.lock_within(PATIENCE)
     }
 
     /// Takes the lock unless its holder keeps it for `patience`. One CPU
     /// runs before the clock does, and a lock held then is its own.
+    #[cfg_attr(any(feature = "ktest", feature = "check-heap"), track_caller)]
     pub fn lock_within(&self, patience: Duration) -> Option<IrqSpinLockGuard<'_, T>> {
         if !time::runs() {
             return self.try_lock();
@@ -144,6 +169,7 @@ impl<T> IrqSpinLock<T> {
 
 pub struct IrqSpinLockGuard<'a, T> {
     lock: &'a IrqSpinLock<T>,
+    held: Held,
     interrupts_enabled: bool,
 }
 
@@ -155,6 +181,7 @@ impl<T> IrqSpinLockGuard<'_, T> {
         let guard = ManuallyDrop::new(self);
         check_masked();
         // SAFETY: the guard holds the lock.
+        guard.held.end();
         unsafe { guard.lock.raw.free() };
         then();
         CurrentArch::cpu().restore_interrupts(guard.interrupts_enabled);
@@ -179,6 +206,7 @@ impl<T> Drop for IrqSpinLockGuard<'_, T> {
     #[inline(always)]
     fn drop(&mut self) {
         check_masked();
+        self.held.end();
         // SAFETY: the guard holds the lock.
         unsafe { self.lock.raw.free() };
         CurrentArch::cpu().restore_interrupts(self.interrupts_enabled);
@@ -219,6 +247,7 @@ impl<T: Show> SignedLock<T> {
     }
 
     #[inline(always)]
+    #[cfg_attr(any(feature = "ktest", feature = "check-heap"), track_caller)]
     pub fn lock(&self) -> SignedLockGuard<'_, T> {
         SignedLockGuard {
             value: self.value.lock(),
@@ -301,6 +330,7 @@ impl<T, P: Default> SplitLock<T, P> {
 
     /// Takes the lock alone.
     #[inline]
+    #[cfg_attr(any(feature = "ktest", feature = "check-heap"), track_caller)]
     pub fn lock(&self) -> SplitLockGuard<'_, T, P> {
         let interrupts_enabled = CurrentArch::cpu().disable_interrupts();
         // Sequentially consistent, as every step of a CPU that shares the
@@ -317,6 +347,7 @@ impl<T, P: Default> SplitLock<T, P> {
         }
         SplitLockGuard {
             lock: self,
+            held: Held::new(),
             interrupts_enabled,
         }
     }
@@ -335,6 +366,7 @@ impl<T, P: Default> SplitLock<T, P> {
     /// Takes the lock together with others that share it, unless it is not
     /// split yet.
     #[inline]
+    #[cfg_attr(any(feature = "ktest", feature = "check-heap"), track_caller)]
     pub fn share(&self) -> Option<SharedGuard<'_, T, P>> {
         let parts = self.parts.get()?;
         let interrupts_enabled = CurrentArch::cpu().disable_interrupts();
@@ -347,6 +379,7 @@ impl<T, P: Default> SplitLock<T, P> {
             if !self.raw.is_held() {
                 return Some(SharedGuard {
                     lock: self,
+                    held: Held::new(),
                     part,
                     interrupts_enabled,
                 });
@@ -362,6 +395,7 @@ impl<T, P: Default> SplitLock<T, P> {
 /// A [`SplitLock`] held alone.
 pub struct SplitLockGuard<'a, T, P> {
     lock: &'a SplitLock<T, P>,
+    held: Held,
     interrupts_enabled: bool,
 }
 
@@ -394,6 +428,7 @@ impl<T, P> Drop for SplitLockGuard<'_, T, P> {
     #[inline]
     fn drop(&mut self) {
         check_masked();
+        self.held.end();
         // SAFETY: the guard holds the lock.
         unsafe { self.lock.raw.free() };
         CurrentArch::cpu().restore_interrupts(self.interrupts_enabled);
@@ -403,6 +438,7 @@ impl<T, P> Drop for SplitLockGuard<'_, T, P> {
 /// A [`SplitLock`] held together with others.
 pub struct SharedGuard<'a, T, P> {
     lock: &'a SplitLock<T, P>,
+    held: Held,
     part: &'a Part<P>,
     interrupts_enabled: bool,
 }
@@ -427,6 +463,7 @@ impl<T, P> Drop for SharedGuard<'_, T, P> {
     #[inline]
     fn drop(&mut self) {
         check_masked();
+        self.held.end();
         self.part.held.store(false, Ordering::Release);
         CurrentArch::cpu().restore_interrupts(self.interrupts_enabled);
     }
@@ -462,6 +499,7 @@ impl<T> Own<T> {
 
     /// Looks at it as anybody may.
     #[inline]
+    #[cfg_attr(any(feature = "ktest", feature = "check-heap"), track_caller)]
     pub fn peek(&self) -> Peek<'_, T> {
         let lock = self.lock.lock();
         // SAFETY: nobody changes the value without the lock.
@@ -546,12 +584,14 @@ impl<T> SpinLock<T> {
         }
     }
 
+    #[cfg_attr(any(feature = "ktest", feature = "check-heap"), track_caller)]
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
         self.raw.take(relax);
         SpinLockGuard::new(self)
     }
 
     /// Takes the lock if it is free.
+    #[cfg_attr(any(feature = "ktest", feature = "check-heap"), track_caller)]
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
         // A guard made for a lock that another holds would free it.
         self.raw.try_take().then(|| SpinLockGuard::new(self))
@@ -560,6 +600,7 @@ impl<T> SpinLock<T> {
 
 pub struct SpinLockGuard<'a, T> {
     lock: &'a SpinLock<T>,
+    held: Held,
     /// Whether the CPU counts it. One that was taken before the CPU had its
     /// block is not.
     #[cfg(debug_assertions)]
@@ -569,9 +610,11 @@ pub struct SpinLockGuard<'a, T> {
 impl<'a, T> SpinLockGuard<'a, T> {
     /// The guard of `lock`, which the caller has taken.
     #[inline]
+    #[cfg_attr(any(feature = "ktest", feature = "check-heap"), track_caller)]
     fn new(lock: &'a SpinLock<T>) -> Self {
         SpinLockGuard {
             lock,
+            held: Held::new(),
             #[cfg(debug_assertions)]
             is_counted: {
                 let is_counted = percpu::ready();
@@ -627,6 +670,7 @@ impl<T> DerefMut for SpinLockGuard<'_, T> {
 
 impl<T> Drop for SpinLockGuard<'_, T> {
     fn drop(&mut self) {
+        self.held.end();
         // SAFETY: the guard holds the lock.
         unsafe { self.lock.raw.free() };
         #[cfg(debug_assertions)]

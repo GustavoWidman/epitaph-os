@@ -519,6 +519,8 @@ fn stock(
 }
 
 fn reclaiming<T>(order: usize, alloc: impl Fn() -> Option<T>) -> Option<T> {
+    #[cfg(any(feature = "ktest", feature = "check-heap"))]
+    crate::sync::held::note(PAGE_SIZE << order);
     for _ in 0..RECLAIM_TRIES {
         if let Some(frames) = alloc() {
             return Some(frames);
