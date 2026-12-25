@@ -307,6 +307,12 @@ impl Backlog {
         1
     }
 
+    /// Whether no hop is under way and none waits. Any CPU may ask.
+    pub(super) fn is_empty(&self) -> bool {
+        let hops = self.hops.lock();
+        hops.is_empty() && !self.emptied.load(Ordering::Relaxed)
+    }
+
     /// Has the CPU's thread go on, for who set `emptied`. If it does not run
     /// yet, it does so once it starts.
     fn hand_over(&self) {

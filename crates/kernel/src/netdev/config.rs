@@ -19,7 +19,7 @@ mod temporary;
 use alloc::{
     boxed::Box,
     collections::{BTreeMap, BTreeSet, LinkedList, VecDeque},
-    sync::Arc,
+    sync::{Arc, Weak},
     vec,
     vec::Vec,
 };
@@ -245,6 +245,12 @@ impl Link {
         self.flags & flags::UP != 0
     }
 
+    /// Whether packets come in by it, and go out for a socket.
+    #[inline]
+    pub fn is_open(&self) -> bool {
+        self.flags & (flags::UP | flags::QUIET) == flags::UP
+    }
+
     /// Whether this machine is one of the routers on the link. A link that
     /// has no multicast has no group of them.
     pub fn is_among_routers(&self) -> bool {
@@ -266,7 +272,7 @@ impl Link {
         } else {
             0
         };
-        self.flags | kind | running
+        self.flags & !flags::QUIET | kind | running
     }
 
     /// Whether the link works, `IF_OPER_*`. Those that know nothing of one
@@ -564,6 +570,9 @@ pub struct Config {
     pub conf4: Shared<Values4>,
     pub conf6: Shared<Values6>,
     default_secret: Option<Secret>,
+    /// All configurations share it that were published since the network was
+    /// [quiet](super::quiet) the last time.
+    era: Arc<()>,
 }
 
 /// Where packets to a destination go, as the route says.
@@ -698,7 +707,7 @@ impl Config {
     /// The route `flow` takes. Of several hops, one whose link is up.
     pub fn find(&self, flow: &Flow) -> Result<Found<'_>, NoRoute> {
         self.routes
-            .lookup(flow, |oif| self.link(oif).is_some_and(Link::is_up))
+            .lookup(flow, |oif| self.link(oif).is_some_and(Link::is_open))
     }
 
     /// Where the packets of `flow` go. The limited broadcast address goes
@@ -736,7 +745,7 @@ impl Config {
             RouteKind::Unicast | RouteKind::Broadcast | RouteKind::Multicast => hop.oif,
             _ => return Err(NoRoute::Network),
         };
-        let link = self.link(oif).filter(|link| link.is_up());
+        let link = self.link(oif).filter(|link| link.is_open());
         let link = link.ok_or(NoRoute::Network)?;
         let metrics = route.metrics();
         let limit = link.ip_mtu(flow.dst);
@@ -775,7 +784,7 @@ impl Config {
 
     /// The path to `dst` straight out of interface `oif`.
     fn on_link(&self, dst: IpAddr, oif: u32) -> Result<Path, NoRoute> {
-        let link = self.link(oif).filter(|link| link.is_up());
+        let link = self.link(oif).filter(|link| link.is_open());
         let link = link.ok_or(NoRoute::Network)?;
         Ok(Path {
             kind: match dst {
@@ -1318,7 +1327,7 @@ impl Draft {
     pub fn set_flags(&mut self, index: u32, wanted: u32) -> Result<(), Errno> {
         let link = self.link_mut(index)?;
         let before = link.flags;
-        let after = wanted & flags::SETTABLE;
+        let after = wanted & flags::SETTABLE | before & flags::QUIET;
         if before == after {
             return Ok(());
         }
@@ -1850,6 +1859,7 @@ impl Draft {
         *self.config = Config {
             generation: self.config.generation,
             routes,
+            era: self.config.era.clone(),
             ..Config::default()
         };
         self.sweep_routes(true, |_| true);
@@ -2797,6 +2807,43 @@ impl Net {
                 self.advance(&mut published, config, None);
             }
         }
+    }
+
+    /// Has no packet come in, or go out for a socket, whoever reads the
+    /// configuration from here on. Nobody is told, as the interfaces stay what
+    /// they are. Returns what others still have while they work with an earlier
+    /// configuration.
+    pub(super) fn close(&self) -> Weak<()> {
+        let mut earlier = Weak::new();
+        self.mark(|config| {
+            earlier = Arc::downgrade(&mem::take(&mut config.era));
+            flags::QUIET
+        });
+        earlier
+    }
+
+    /// Ends what [`Net::close`] began.
+    pub(super) fn open(&self) {
+        self.mark(|_| 0);
+    }
+
+    /// Publishes the configuration with what `begin` says as the mark of each
+    /// link.
+    fn mark(&self, begin: impl FnOnce(&mut Config) -> u32) {
+        let mut published = self.config.published.lock();
+        let Some(current) = published.current() else {
+            return;
+        };
+        let mut config = Box::new(Config::clone(current));
+        let mark = begin(&mut config);
+        config.links.edit(0, |link| {
+            Edit::Replace(Link {
+                flags: link.flags & !flags::QUIET | mark,
+                ..link.clone()
+            })
+        });
+        config.generation += 1;
+        self.advance(&mut published, config, None);
     }
 
     /// Makes a change for a program. The routes that go are out of the tables

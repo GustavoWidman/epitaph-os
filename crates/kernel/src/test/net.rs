@@ -46,7 +46,9 @@ use crate::{
         doorbell::{self, Bell},
         ethernet as link, flags, links, macvlan, neighbor,
         qdisc::{self, Outgoing, Pending},
+        quiet::Quiet,
         transmit, wireguard, Address, Device, Frame, Interface, Offloads, Port, ETHERNET_MTU,
+        LOOPBACK,
     },
     percpu::{self, CpuSet},
     process::work,
@@ -98,6 +100,8 @@ pub(super) const TESTS: &[Test] = &[
     ("acknowledgments_that_wait", acknowledgments_that_wait),
     ("reset_leaves_last", reset_leaves_last),
     ("connection_keeps_its_queue", connection_keeps_its_queue),
+    ("quiet_lets_nothing_pass", quiet_lets_nothing_pass),
+    ("quiet_waits_for_work", quiet_waits_for_work),
 ];
 
 const MAC: Mac = Mac([0x02, 0, 0, 0, 0, 0x01]);
@@ -573,6 +577,77 @@ fn config_on_every_cpu() -> TestResult {
         join.wait(online.len())?;
     }
     Ok(())
+}
+
+/// While the network is quiet nothing comes to a socket, and nobody sees
+/// another interface. What was sent meanwhile comes later.
+fn quiet_lets_nothing_pass() -> TestResult {
+    let new = || {
+        TcpSocket::opened(
+            Family::V4,
+            Owner::default(),
+            NetNs::INITIAL,
+            Arc::default(),
+            None,
+        )
+    };
+    let (listener, client) = (new(), new());
+    let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    listener.bind(any).map_err(|_| "no port")?;
+    listener.listen(1).map_err(|_| "it does not listen")?;
+    let to = listener.local_address();
+    client
+        .connect(to, false)
+        .map_err(|_| "it does not connect")?;
+    // Nobody has to accept a connection for its bytes to come there.
+    let is_under_way = || client.queued(inet::Held::Sent) == Ok(100);
+    let send = || client.send(Data::Slice(&[7; 100]), SendFlags::default(), true);
+    let shown = || {
+        let config = Net::INITIAL.config();
+        config.link(LOOPBACK).map(|lo| (lo.is_up(), lo.all_flags()))
+    };
+    let before = shown();
+    let quiet = Quiet::begin()?;
+    check(shown() == before, "`lo` looks like another")?;
+    check(send() == Ok(100), "the connection took no data")?;
+    sched::sleep(Duration::from_millis(5));
+    check(is_under_way(), "a segment came through")?;
+    drop(quiet);
+    check(shown() == before, "`lo` is another after it")?;
+    let came = comes_soon(|| client.queued(inet::Held::Sent) == Ok(0));
+    client.release();
+    listener.release();
+    check(came, "the segment never came")
+}
+
+/// The network is quiet once nobody works with an earlier configuration, of
+/// whatever age, and goes on if that does not come about.
+fn quiet_waits_for_work() -> TestResult {
+    let is_open = || {
+        let config = Net::INITIAL.config();
+        config.link(LOOPBACK).is_some_and(config::Link::is_open)
+    };
+    let held = Net::INITIAL.config();
+    let length = held.link(LOOPBACK).map_or(0, |lo| lo.queue_len);
+    // It is no longer the last one.
+    for length in [length + 1, length] {
+        Net::INITIAL
+            .change(|draft| draft.set_queue_len(LOOPBACK, length))
+            .map_err(|_| "`lo` does not change")?;
+    }
+    check(Quiet::begin().is_err(), "it did not wait for who works")?;
+    check(is_open(), "it stays quiet after a failure")?;
+    let join = Join::new();
+    join.spawn(move || {
+        sched::sleep(Duration::from_millis(10));
+        drop(held);
+        Ok(())
+    })?;
+    let quiet = Quiet::begin()?;
+    check(!is_open(), "a packet may pass")?;
+    drop(quiet);
+    check(is_open(), "it stays quiet")?;
+    join.wait(1)
 }
 
 /// A card moved to a network namespace receives there, and comes back when

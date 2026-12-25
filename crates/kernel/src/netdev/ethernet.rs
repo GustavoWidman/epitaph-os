@@ -145,7 +145,7 @@ fn enter(port: &Port, mut frame: Frame, ours: bool) {
 /// interface, then the protocol it is for.
 fn input(config: &config::Config, link: &Link, mut frame: Frame, ours: bool) {
     let interface = &link.interface;
-    if !link.is_up() {
+    if !link.is_open() {
         interface.count(Count::ReceiveDropped);
         return;
     }

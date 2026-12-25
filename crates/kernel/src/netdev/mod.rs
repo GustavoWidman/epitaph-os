@@ -40,6 +40,7 @@ pub mod netlink;
 pub mod packet;
 pub mod proc;
 pub mod qdisc;
+pub mod quiet;
 pub mod send_buffer;
 pub mod socket;
 pub(crate) mod transmit;
@@ -106,6 +107,13 @@ pub mod flags {
     pub const LOWER_UP: u32 = 0x10000;
     /// The flags an administrator sets; the others describe the link.
     pub const SETTABLE: u32 = UP | NOARP | PROMISC | ALLMULTI | MULTICAST;
+    /// The kernel's own, which nobody is told of: no packet passes the link
+    /// while the network is [quiet](super::quiet). Only what takes a packet in
+    /// and what finds a path for one ask for it, as the rest either sets
+    /// something up or sends what the kernel itself asks or tells the
+    /// neighbors, which changes no socket here, and any answer to it is
+    /// dropped on its way in.
+    pub(super) const QUIET: u32 = 1 << 31;
 }
 
 /// The link layer an interface speaks.

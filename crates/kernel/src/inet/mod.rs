@@ -1772,7 +1772,7 @@ fn loopback(
     meta: &mut Meta,
     out: &mut Queue,
 ) {
-    let Some(lo) = config.link(LOOPBACK).filter(|link| link.is_up()) else {
+    let Some(lo) = config.link(LOOPBACK).filter(|link| link.is_open()) else {
         return;
     };
     if lo.interface.traffic.active() {
@@ -1805,7 +1805,7 @@ fn schedule_loopback(lo: &Link, packet: Packet, local: bool, direct: bool, meta:
 
 pub(crate) fn resume_loopback(net: &Net, packet: Packet, mut context: netdev::qdisc::Local) {
     let config = net.config();
-    let Some(lo) = config.link(LOOPBACK).filter(|link| link.is_up()) else {
+    let Some(lo) = config.link(LOOPBACK).filter(|link| link.is_open()) else {
         return;
     };
     let mut out = Queue::new(net);
