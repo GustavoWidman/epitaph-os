@@ -185,12 +185,14 @@ pub fn wait(
         bitset,
         Sleeper::Task(sched::current()),
     )?;
-    wall::sleep_until_woken(deadline.within(slack::own()), || {
+    // Another thread may take the signal, or `SIGCONT` end the stop, before
+    // this one could look again.
+    let is_interrupted = wall::sleep_until_woken(deadline.within(slack::own()), || {
         !ticket.is_queued() || signal::pending()
     });
     if !dequeue(&ticket) {
         Ok(0)
-    } else if signal::pending() {
+    } else if is_interrupted {
         Err(signal::interrupted(restart))
     } else {
         Err(Errno::ETIMEDOUT)
@@ -228,12 +230,12 @@ pub fn wait_any(words: &[Wanted], deadline: Deadline) -> Result<u64, Errno> {
             Err(error) => return leave(&tickets).ok_or(error),
         }
     }
-    wall::sleep_until_woken(deadline.within(slack::own()), || {
+    let is_interrupted = wall::sleep_until_woken(deadline.within(slack::own()), || {
         tickets.iter().any(|ticket| !ticket.is_queued()) || signal::pending()
     });
     match leave(&tickets) {
         Some(index) => Ok(index),
-        None if signal::pending() => Err(signal::interrupted(Restart::Sys)),
+        None if is_interrupted => Err(signal::interrupted(Restart::Sys)),
         None => Err(Errno::ETIMEDOUT),
     }
 }
