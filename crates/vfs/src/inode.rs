@@ -25,8 +25,14 @@ const S_IFMT: u32 = 0o170000;
 
 /// What a filesystem that lives in memory needs of the system around it.
 pub trait Host: Send + Sync {
-    /// The current wall-clock time, which inodes are stamped with.
+    /// The current wall-clock time, which inodes are stamped with. It may
+    /// go in steps.
     fn now(&self) -> Timespec;
+
+    /// A time after every one that this and [`Host::now`] gave.
+    fn later(&self) -> Timespec {
+        self.now()
+    }
 
     /// A page for a write to fill, whose bytes are whatever its memory last
     /// held.
@@ -726,6 +732,12 @@ pub fn copy_pieces(pieces: &[&[u8]], mut skip: usize, to: &mut [u8]) -> usize {
 /// that does not support it, so an inode implements only what it is.
 pub trait Inode: Any + Send + Sync {
     fn metadata(&self) -> Metadata;
+
+    /// [`Inode::metadata`] for a program to see: whatever changes the inode
+    /// after this gives it a later `ctime`.
+    fn metadata_to_show(&self) -> Metadata {
+        self.metadata()
+    }
 
     /// Has [`Inode::metadata`] say what holds for a caller of `stat`, which
     /// wants the `STATX_*` fields of `mask`. A filesystem that has to ask

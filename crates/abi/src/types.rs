@@ -35,6 +35,7 @@ pod! {
 
 pod! {
     /// `struct __kernel_timespec`.
+    #[derive(PartialOrd, Ord)]
     pub struct Timespec {
         pub tv_sec: i64,
         pub tv_nsec: i64,

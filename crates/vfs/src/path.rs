@@ -542,7 +542,7 @@ impl Path {
     }
 
     pub fn stat(&self) -> Stat {
-        let meta = self.metadata();
+        let meta = self.shown(self.inode().metadata_to_show());
         Stat {
             dev: self.dev().encode(),
             ino: meta.ino,
@@ -562,7 +562,7 @@ impl Path {
 
     /// The `statx` result, with every basic field and the mount id filled.
     pub fn statx(&self, mask: u32) -> Statx {
-        let meta = self.metadata();
+        let meta = self.shown(self.inode().metadata_to_show());
         let dev = self.dev();
         let mut statx = <Statx as abi::Pod>::zeroed();
         statx.stx_mask = STATX_BASIC_STATS | STATX_MNT_ID;

@@ -49,6 +49,7 @@ mod shared_dirs;
 mod sleepy;
 mod synchrony;
 mod tag;
+mod times;
 pub mod tmpfs;
 mod vfs;
 mod walk;
@@ -92,6 +93,7 @@ pub use self::shared_dirs::{
 pub use self::sleepy::{set_sleep, Sleep, SleepyGuard, SleepyMutex};
 pub use self::synchrony::Synchrony;
 pub use self::tag::{Serial, Tag};
+pub use self::times::Times;
 pub use self::vfs::{Caller, OpenChecks, Vfs, RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT};
 pub use self::write_errors::{Told, WriteErrors};
 pub use self::xattr::Xattrs;
