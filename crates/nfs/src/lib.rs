@@ -1,0 +1,35 @@
+//! The protocol between a client of NFS and its server.
+//!
+//! Nothing here waits, takes a lock, reads a clock or knows of a socket. The
+//! caller hands in the bytes that came from a server and gets back what they
+//! say, or an [`Error`]. A server is not trusted: whatever it sends, nothing
+//! here panics, reads past the end or asks for memory in proportion to a
+//! number that it only claims.
+//!
+//! The contents of every message are in [XDR](xdr).
+
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+pub mod xdr;
+
+use alloc::collections::TryReserveError;
+
+/// Why something could not be read or written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The bytes are not what the protocol allows here.
+    Garbled,
+    /// There is no memory for it.
+    NoMemory,
+}
+
+pub type Result<T> = core::result::Result<T, Error>;
+
+impl From<TryReserveError> for Error {
+    fn from(_: TryReserveError) -> Error {
+        Error::NoMemory
+    }
+}
