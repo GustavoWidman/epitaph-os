@@ -47,7 +47,7 @@ sections! {
     10 Thread "thread" version 2,
     11 X86Registers "x86_64 registers" version 2,
     12 Aarch64Registers "aarch64 registers" version 2,
-    32 DiskFilesystem "disk filesystem" version 1,
+    32 DiskFilesystem "disk filesystem" version 2,
 }
 
 fields! {
@@ -507,10 +507,18 @@ fields! {
     /// but for the files without a name that are still open.
     pub struct DiskFilesystem {
         pub number: u32,
-        /// The name of the disk or partition, such as `vda1`, its device
-        /// number as `stat` shows it, and its length in bytes.
+        /// The name of the disk, such as `vda`, its device number as `stat`
+        /// shows it, and whether `BLKROSET` made it read-only.
         pub disk: Bytes,
+        pub disk_device: u64,
+        pub is_disk_protected: bool,
+        /// The number of the partition, or 0 for the whole disk. Then the
+        /// same of that: another device number only for a partition, and
+        /// whether `BLKROSET` made it read-only alone.
+        pub partition: u32,
         pub device: u64,
+        pub is_protected: bool,
+        /// The length of the partition, or of the disk, in bytes.
         pub len: u64,
         /// What the disk is known by: the CRC-32C of the superblock without
         /// its last four bytes, and the sequence of the journal's next

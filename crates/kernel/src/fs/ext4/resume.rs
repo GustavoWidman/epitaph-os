@@ -7,7 +7,6 @@
 //! after an unmount does, and frees the files that have no name.
 
 use alloc::{
-    borrow::Cow,
     format,
     string::{String, ToString},
     sync::Arc,
@@ -17,11 +16,10 @@ use core::sync::atomic::Ordering;
 
 use ext4::{Filesystem, NoResume, Rest, Unlinked};
 use handover::{parts::DiskFilesystem, Record};
-use vfs::Dev;
 
 use super::{now, share, source_of, start, Ext4Fs, MountOptions, Node, Source};
 use crate::{
-    block::{self, BlockDevice, BlockFile},
+    block::{self, known, BlockDevice, BlockFile},
     cgroup::memory::ForAll,
     fail,
     kexec::programs::pages_to_mount,
@@ -59,13 +57,14 @@ pub fn all(record: &Record) -> Vec<Resumed> {
     let free = mm::stats().free_bytes;
     let lower_first = record.disk_filesystems.iter().rev();
     let resumed = lower_first.map(|part| {
-        let resumed = disk_of(part).and_then(|device| one(device, part));
+        let resumed = known::find(part).and_then(|device| one(device, part));
         resumed.unwrap_or_else(|why| {
             let disk = name_of(part);
             fail(format_args!("cannot go on with the files of {disk}: {why}"))
         })
     });
     let resumed: Vec<_> = resumed.collect();
+    known::all_are_found();
     if !resumed.is_empty() {
         let took = free.saturating_sub(mm::stats().free_bytes);
         log!(
@@ -79,19 +78,27 @@ pub fn all(record: &Record) -> Vec<Resumed> {
     resumed
 }
 
-fn name_of(part: &DiskFilesystem) -> Cow<'_, str> {
-    String::from_utf8_lossy(&part.disk.0)
+/// The name of the disk or partition of `part`.
+fn name_of(part: &DiskFilesystem) -> String {
+    let disk = String::from_utf8_lossy(&part.disk.0);
+    match part.partition {
+        0 => disk.into(),
+        number => block::partition_name(&disk, number),
+    }
 }
 
-/// The disk of `part`. Programs know it by its name and its number, so it has
-/// to have both again.
-fn disk_of(part: &DiskFilesystem) -> Result<Arc<BlockDevice>, String> {
-    let Dev { major, minor } = Dev::decode(part.device);
-    let device = block::device(Dev { major, minor });
-    let device = device.ok_or_else(|| format!("there is no disk {major}:{minor}"))?;
-    match device.name.as_bytes() == part.disk.0 {
-        true => Ok(device),
-        false => Err(format!("disk {major}:{minor} is {}", device.name)),
+/// Fails, with the reason, unless `device` has a filesystem of `len` bytes that
+/// was left at `rest`, and nobody used it since. It may have room for more.
+pub(crate) fn is_left_on(device: &Arc<BlockDevice>, len: u64, rest: Rest) -> Result<(), String> {
+    has_room(device, len)?;
+    let opened = Filesystem::resume_to_read(source_of(device), rest);
+    opened.map(drop).map_err(said)
+}
+
+fn has_room(device: &BlockDevice, len: u64) -> Result<(), String> {
+    match device.bytes() {
+        bytes if bytes < len => Err(format!("the disk has {bytes} bytes, not {len}")),
+        _ => Ok(()),
     }
 }
 
@@ -140,11 +147,9 @@ pub(super) fn open(
     device: &Arc<BlockDevice>,
     part: &DiskFilesystem,
 ) -> Result<Filesystem<Source>, String> {
-    if device.bytes() != part.len {
-        let bytes = device.bytes();
-        return Err(format!("the disk has {bytes} bytes, not {}", part.len));
-    }
-    if device.read_only() && !part.is_read_only {
+    has_room(device, part.len)?;
+    // `BLKROSET` does not stop a filesystem that is mounted.
+    if !device.takes_writes() && !part.is_read_only {
         return Err("the disk cannot be written".to_string());
     }
     let rest = Rest {
@@ -162,11 +167,15 @@ pub(super) fn open(
             Filesystem::resume(source, now(), rest, &held.collect::<Vec<_>>())
         }
     };
-    opened.map_err(|why| match why {
+    opened.map_err(said)
+}
+
+fn said(why: NoResume) -> String {
+    match why {
         NoResume::Unusable(err) => unreadable(err),
         NoResume::Changed => "the disk is not as it was left".to_string(),
         NoResume::Held(ino) => format!("inode {ino} is not the file that a program has open"),
-    })
+    }
 }
 
 fn unreadable(err: ext4::Error) -> String {

@@ -173,6 +173,7 @@ pub fn probe() {
             }
         }
     }
+    block::known::name_all();
     crate::usb::start();
 }
 

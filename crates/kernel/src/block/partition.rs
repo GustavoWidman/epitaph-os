@@ -5,7 +5,7 @@ use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::{fmt::Write, sync::atomic::AtomicBool};
 
 use abi::Errno;
-use vfs::WriteErrors;
+use vfs::{Dev, WriteErrors};
 
 use super::{
     file,
@@ -18,6 +18,7 @@ use crate::{
 };
 
 /// What the disk says of a partition besides where it is.
+#[derive(Clone)]
 pub struct Partition {
     pub number: u32,
     pub label: String,
@@ -115,14 +116,12 @@ impl BlockDevice {
                 uuid: String::new(),
                 label: String::new(),
             };
-            let unit = u64::from(self.disk.logical());
-            let child = partition(
-                self,
-                &Numbers::starting_at(self.dev),
+            let extent = Extent {
                 entry,
-                start / unit,
-                len / unit,
-            );
+                start: start / SECTOR_SIZE,
+                sectors: len / SECTOR_SIZE,
+            };
+            let child = partition(self, &mut Numbers::starting_at(self.dev), extent);
             publish(Some(parent.ok_or(Errno::ENXIO)?), child);
         }
         Ok(())
@@ -157,9 +156,9 @@ impl BlockDevice {
         // They give their numbers back.
         drop(entries);
         self.cache.drop_unused();
-        let numbers = Numbers::starting_at(self.dev);
+        let mut numbers = Numbers::starting_at(self.dev);
         if self.bytes() != 0 {
-            for partition in partitions(self, &numbers) {
+            for partition in partitions(self, &mut numbers) {
                 publish(Some(&on), partition);
             }
         }
@@ -169,27 +168,62 @@ impl BlockDevice {
 
 /// The name of partition `number` of the disk `disk`, which a `p` sets off
 /// from a name that ends in a digit.
-fn partition_name(disk: &str, number: u32) -> String {
+pub(crate) fn name_of(disk: &str, number: u32) -> String {
     match disk.ends_with(|last: char| last.is_ascii_digit()) {
         true => format!("{disk}p{number}"),
         false => format!("{disk}{number}"),
     }
 }
 
-/// Builds a partition from an extent in units of the disk's logical block.
-fn partition(
-    whole: &BlockDevice,
-    numbers: &Numbers,
-    entry: Partition,
-    first: u64,
-    count: u64,
-) -> Arc<BlockDevice> {
-    let per_sector = u64::from(whole.disk.logical()) / SECTOR_SIZE;
-    let start = first * per_sector;
-    let sectors = count * per_sector;
-    let name = partition_name(&whole.name, entry.number);
+/// A partition as a table has it, in sectors.
+#[derive(Clone)]
+pub(super) struct Extent {
+    pub(super) entry: Partition,
+    pub(super) start: u64,
+    pub(super) sectors: u64,
+}
+
+impl Extent {
+    /// One of `count` logical blocks of the disk `whole` from `first` on.
+    fn new(whole: &BlockDevice, entry: Partition, first: u64, count: u64) -> Self {
+        let per_sector = u64::from(whole.disk.logical()) / SECTOR_SIZE;
+        Self {
+            entry,
+            start: first * per_sector,
+            sectors: count * per_sector,
+        }
+    }
+
+    pub(super) fn bytes(&self) -> u64 {
+        self.sectors * SECTOR_SIZE
+    }
+}
+
+fn partition(whole: &BlockDevice, numbers: &mut Numbers, extent: Extent) -> Arc<BlockDevice> {
+    let name = name_of(&whole.name, extent.entry.number);
+    let (start, sectors) = (extent.start, extent.sectors);
     kprintln!("Epitaph partition {name} start={start} sectors={sectors}");
-    let Number { dev, minor } = numbers.of(entry.number);
+    let number = numbers.of(extent.entry.number);
+    device_of(whole, extent, name, number)
+}
+
+/// The partition for a look at what is on it. Nobody finds it.
+pub(super) fn unnamed(whole: &BlockDevice, extent: &Extent) -> Arc<BlockDevice> {
+    device_of(whole, extent.clone(), String::new(), Dev::default().into())
+}
+
+fn device_of(
+    whole: &BlockDevice,
+    extent: Extent,
+    name: String,
+    number: Number,
+) -> Arc<BlockDevice> {
+    let Extent {
+        entry,
+        start,
+        sectors,
+    } = extent;
+    let Number { dev, minor } = number;
     Arc::new(BlockDevice {
         disk: whole.disk.clone(),
         name,
@@ -209,7 +243,7 @@ fn partition(
 
 /// The four primary entries of a DOS partition table. A protective MBR
 /// alone does not make a damaged GPT into a disk with one partition.
-fn primary(whole: &BlockDevice, numbers: &Numbers, sectors: u64) -> Vec<Arc<BlockDevice>> {
+fn primary(whole: &BlockDevice, sectors: u64) -> Vec<Extent> {
     const SIGNATURE: usize = 440;
     const TABLE: usize = 446;
     const ENTRY: usize = 16;
@@ -243,23 +277,26 @@ fn primary(whole: &BlockDevice, numbers: &Numbers, sectors: u64) -> Vec<Arc<Bloc
             }
             let number = index as u32 + 1;
             let uuid = Partition::dos_uuid(signature, number);
-            Some(partition(
-                whole,
-                numbers,
-                Partition {
-                    number,
-                    uuid,
-                    label: String::new(),
-                },
-                first,
-                count,
-            ))
+            let entry = Partition {
+                number,
+                uuid,
+                label: String::new(),
+            };
+            Some(Extent::new(whole, entry, first, count))
         })
         .collect()
 }
 
 /// The partitions of `whole`, numbered as Linux numbers them.
-pub(super) fn partitions(whole: &BlockDevice, numbers: &Numbers) -> Vec<Arc<BlockDevice>> {
+pub(super) fn partitions(whole: &BlockDevice, numbers: &mut Numbers) -> Vec<Arc<BlockDevice>> {
+    let table = table(whole).into_iter();
+    table
+        .map(|extent| partition(whole, numbers, extent))
+        .collect()
+}
+
+/// The partitions in the table on `whole`.
+pub(super) fn table(whole: &BlockDevice) -> Vec<Extent> {
     let sector_size = whole.disk.logical() as usize;
     let per_sector = sector_size as u64 / SECTOR_SIZE;
     let sectors = whole.sectors() / per_sector;
@@ -278,10 +315,10 @@ pub(super) fn partitions(whole: &BlockDevice, numbers: &Numbers) -> Vec<Arc<Bloc
                         .collect(),
                     uuid: Partition::gpt_uuid(part.unique_guid),
                 };
-                partition(whole, numbers, entry, part.first_lba, sectors)
+                Extent::new(whole, entry, part.first_lba, sectors)
             })
             .collect(),
-        Ok(None) => primary(whole, numbers, sectors),
+        Ok(None) => primary(whole, sectors),
         Err(err) => {
             log!(
                 Warning,

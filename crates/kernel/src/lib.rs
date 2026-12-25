@@ -257,6 +257,11 @@ fn finish_boot(left: Option<Record>) {
     time::wall::go_on();
     console::port::start_queue();
     checksum_with_instructions();
+    if let Some(record) = &left {
+        if let Err(why) = block::known::expect(&record.disk_filesystems) {
+            fail(format_args!("cannot go on with the files: {why}"));
+        }
+    }
     device::probe();
     netdev::backlog::start();
     netdev::bridge::start();

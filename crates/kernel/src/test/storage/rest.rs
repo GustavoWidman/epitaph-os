@@ -1,7 +1,7 @@
 //! Every filesystem at rest before another kernel takes the machine, and going
 //! on when nothing comes of that.
 
-use alloc::{format, sync::Arc, vec, vec::Vec};
+use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
 use core::{
     ops::Range,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -25,6 +25,7 @@ use crate::{
     device::Device,
     fs::ext4::{self as ext4fs, rest, Ext4Fs},
     kexec::memory::{Memory, Supply},
+    log,
     mm::frame,
     sched,
     sync::IrqSpinLock,
@@ -362,7 +363,11 @@ impl Driver for Failing {
 }
 
 fn failing() -> Result<(Arc<Ext4Fs>, Arc<Failing>), &'static str> {
-    let image = writable_image();
+    let (device, driver) = failing_disk(writable_image());
+    Ok((mount(device)?, driver))
+}
+
+fn failing_disk(image: Vec<u8>) -> (Arc<BlockDevice>, Arc<Failing>) {
     let size = image.len() as u64;
     let driver = Arc::new(Failing {
         ram: Arc::new(RamDisk {
@@ -377,7 +382,7 @@ fn failing() -> Result<(Arc<Ext4Fs>, Arc<Failing>), &'static str> {
         driver.ram.limits.call_once(|| disk.limits);
         disk.driver = Backend::Hardware(driver.clone());
     });
-    Ok((mount(device)?, driver))
+    (device, driver)
 }
 
 /// Lost data that no program has heard of keeps the files from being left,
@@ -490,6 +495,38 @@ pub(super) fn with_a_disk_that_is_silent() -> TestResult {
     before.unmounted();
     after.unmounted();
     Ok(())
+}
+
+/// A disk that nobody uses may have the same on it as one that is at rest. If
+/// it does not answer, the rest ends in time, and the log says why.
+pub(super) fn beside_a_disk_that_is_silent() -> TestResult {
+    let (fs, _) = mounted(writable_image())?;
+    let (device, disk) = failing_disk(vec![0; writable_image().len()]);
+    let entry = block::publish(None, device);
+    *disk.silent.lock() = Some(Vec::new());
+    let mut cursor = log::end();
+    let result = rest::begin();
+    let mut text = [0; 256];
+    let mut is_told = false;
+    while let Some(len) = log::next(&mut cursor, &mut text) {
+        let line = String::from_utf8_lossy(&text[..len.min(text.len())]);
+        is_told |= line.contains("ram does not answer");
+    }
+    disk.answer();
+    let went_on = fs.thaw() == Err(Errno::EINVAL);
+    let after = rest::begin().map(drop);
+    block::withdraw(&entry);
+    fs.unmounted();
+    check(
+        result.err() == Some(Errno::EIO),
+        "nobody asked a silent disk what is on it",
+    )?;
+    check(is_told, "the log does not say which disk is silent")?;
+    check(went_on, "a filesystem stayed frozen for a silent disk")?;
+    check(
+        after == Ok(()),
+        "a disk with something else on it is in the way",
+    )
 }
 
 /// With every filesystem at rest, memory for the record comes out of the clean

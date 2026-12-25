@@ -438,6 +438,7 @@ impl Transport {
             stats: Default::default(),
             sequence: 0,
             index: None,
+            origin: None,
             users: Default::default(),
             ahead: Default::default(),
             wwid: None,

@@ -17,6 +17,7 @@ mod buffer;
 pub use buffer::{Bounce, Submitted};
 pub mod cache;
 mod file;
+pub(crate) mod known;
 pub mod loop_device;
 pub mod mapper;
 mod names;
@@ -47,6 +48,7 @@ use crate::{
 pub use cache::Cache;
 pub use file::BlockFile;
 use names::{Identity, Number, Taken};
+pub(crate) use partition::name_of as partition_name;
 use partition::partitions;
 pub use partition::{uuid, Partition};
 
@@ -60,6 +62,7 @@ const ZEROS_AT_ONCE: u64 = 16384;
 /// The major number of virtio disks, which Linux assigns as the first
 /// dynamic block major.
 pub(crate) const VIRTIO_MAJOR: u32 = 254;
+pub(crate) const OPTICAL_MAJOR: u32 = 11;
 /// The major numbers of SCSI disks, for 16 disks each.
 pub(crate) const SCSI_MAJORS: [u32; 16] = [
     8, 65, 66, 67, 68, 69, 70, 71, 128, 129, 130, 131, 132, 133, 134, 135,
@@ -376,6 +379,13 @@ impl Default for Window {
     }
 }
 
+/// How a driver found a disk.
+pub struct Origin {
+    pub kind: Kind,
+    /// It was there when the machine started, where drivers look first.
+    pub is_probed: bool,
+}
+
 /// A disk a driver found.
 pub struct Disk {
     /// Given by [`add_disk`].
@@ -397,6 +407,8 @@ pub struct Disk {
     pub sequence: u64,
     /// Given by [`add_disk`].
     pub index: Option<Taken>,
+    /// How a driver found it.
+    pub origin: Option<Origin>,
     /// Opens of the disk and its partitions, also held over a rescan.
     pub users: Mutex<file::Users>,
     pub ahead: Window,
@@ -507,6 +519,11 @@ impl BlockDevice {
             Some(media) => media.read_only.load(Ordering::Acquire),
             None => self.disk.features.read_only,
         }
+    }
+
+    /// Whether `BLKROSET` made this very device read-only.
+    pub fn is_protected(&self) -> bool {
+        self.protection.own.load(Ordering::Acquire)
     }
 
     /// Does what `BLKROSET` asks.
@@ -1117,17 +1134,31 @@ static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Makes `disk`, which is on the device `on`, and the partitions of its GPT
 /// available as block devices, named as Linux names disks of its `kind`, in
-/// the order they arrive.
-pub fn add_disk(on: &Arc<Device>, kind: Kind, mut disk: Disk) {
+/// the order they arrive, unless the last kernel had it.
+pub fn add_disk(on: &Arc<Device>, kind: Kind, disk: Disk) {
+    if let Some((found, named)) = known::name(on, kind, disk) {
+        introduce(found, named);
+    }
+}
+
+fn introduce(found: known::Found, named: known::Named) {
+    let known::Found {
+        on,
+        kind,
+        mut disk,
+        is_probed,
+    } = found;
     let Identity {
         name,
-        numbers,
+        mut numbers,
         index,
-    } = kind.identity();
+    } = named.identity;
     disk.name = name;
     disk.index = index;
+    disk.origin = Some(Origin { kind, is_probed });
     disk.sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
     let whole = whole_disk(disk, numbers.of(0));
+    whole.protect(named.is_protected);
     let disk = &whole.disk;
     kprintln!(
         "Epitaph disk {} sectors={} sector_size={} read_only={} flush={} fua={} discard={} write_zeroes={}",
@@ -1143,12 +1174,16 @@ pub fn add_disk(on: &Arc<Device>, kind: Kind, mut disk: Disk) {
     let partitions = if kind == Kind::Optical {
         Vec::new()
     } else {
-        partitions(&whole, &numbers)
+        partitions(&whole, &mut numbers)
     };
-    let on = publish(Some(on), whole);
+    let on = publish(Some(&on), whole);
     for partition in partitions {
+        let number = partition.partition.as_ref().map(|at| at.number);
+        let is_protected = number.is_some_and(|it| named.protected_partitions.contains(&it));
+        partition.protect(is_protected);
         publish(Some(&on), partition);
     }
+    known::arrived();
 }
 
 pub(crate) fn whole_disk(disk: Disk, number: impl Into<Number>) -> Arc<BlockDevice> {
@@ -1278,6 +1313,13 @@ pub fn shut_down(how: Shutdown) {
 /// The block device numbered `dev`.
 pub fn device(dev: Dev) -> Option<Arc<BlockDevice>> {
     DEVICES.lock().get(&dev).map(|entry| entry.device.clone())
+}
+
+/// The disk that `device` is a partition of, or is itself.
+pub(crate) fn whole_of(device: &BlockDevice) -> Option<Arc<BlockDevice>> {
+    let is_it =
+        |other: &Arc<BlockDevice>| other.is_whole() && Arc::ptr_eq(&other.disk, &device.disk);
+    devices().into_iter().find(is_it)
 }
 
 /// Empties the caches of `disk` and its partitions, also of what is still
