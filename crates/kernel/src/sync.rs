@@ -672,6 +672,25 @@ impl<T: Clone> Published<T> {
             current: self.writer.lock(),
         }
     }
+
+    /// The snapshot last published, for who makes the next from it and gives
+    /// that to [`Published::replace`].
+    pub fn last(&self) -> Option<Arc<T>> {
+        self.writer.lock().clone()
+    }
+
+    /// Publishes a value by its `copies` if `seen` is still the snapshot last
+    /// published; whether it was. The next is made without a lock this way, so
+    /// that nobody waits for that and it can wait for memory. See
+    /// [`Publisher::put`] for what `copies` are then.
+    pub fn replace(&self, seen: &Arc<T>, copies: &mut Copies<T>) -> bool {
+        let mut published = self.lock();
+        let is_last = published.is_last(seen);
+        if is_last {
+            published.put(copies);
+        }
+        is_last
+    }
 }
 
 impl<T: Clone> Default for Published<T> {
@@ -690,6 +709,11 @@ impl<T: Clone> Publisher<'_, T> {
     /// The snapshot last published.
     pub fn current(&self) -> Option<&Arc<T>> {
         self.current.as_ref()
+    }
+
+    /// Whether `seen`, which [`Published::last`] gave, is still that.
+    pub fn is_last(&self, seen: &Arc<T>) -> bool {
+        self.current().is_some_and(|last| Arc::ptr_eq(last, seen))
     }
 
     /// Publishes `value`: every CPU reads it once this returns. A CPU that

@@ -76,6 +76,7 @@ pub(super) const TESTS: &[Test] = &[
     ("card_address", card_address),
     ("slow_card_address", slow_card_address),
     ("bridge_refusals", bridge_refusals),
+    ("bridge_changes_at_once", bridge_changes_at_once),
     ("pile_of_many_namespaces", pile_of_many_namespaces),
     ("failed_change_of_tunnel", failed_change_of_tunnel),
     ("last_hold_in_interrupt", last_hold_in_interrupt),
@@ -830,6 +831,40 @@ fn comes_soon(mut done: impl FnMut() -> bool) -> bool {
         sched::sleep(Duration::from_millis(1));
     }
     true
+}
+
+/// Threads that change one setting of a bridge at the same time each change what
+/// the others left.
+fn bridge_changes_at_once() -> TestResult {
+    const THREADS: u64 = 4;
+    const CHANGES: u64 = 200;
+    let port = bridge::port(false);
+    let setting = |port: &Port| {
+        let layout = bridge_of(port).map(|bridge| bridge.layout());
+        layout.map_or(0, |layout| layout.get(ifla_br::PRIORITY))
+    };
+    let before = setting(&port);
+    let join = Join::new();
+    for _ in 0..THREADS {
+        let port = port.clone();
+        join.spawn(move || {
+            let bridge = bridge_of(&port).ok_or("it is no bridge")?;
+            for _ in 0..CHANGES {
+                let more = |layout: &mut bridge::Layout| {
+                    let value = layout.get(ifla_br::PRIORITY) + 1;
+                    layout.set(ifla_br::PRIORITY, value)
+                };
+                bridge.change(more).map_err(|_| "a change failed")?;
+                sched::yield_now();
+            }
+            Ok(())
+        })?;
+    }
+    join.wait(THREADS as usize)?;
+    check(
+        setting(&port) - before == THREADS * CHANGES,
+        "a change of a bridge is lost",
+    )
 }
 
 /// A bridge refuses what it would not do and a network would miss. Linux does

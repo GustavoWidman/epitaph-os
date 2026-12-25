@@ -7,7 +7,9 @@ mod sim;
 use std::time::Duration;
 
 use net::bridge::State;
-use net::spanning_tree::{Config, Heard, Id, Message, Setup, Times, Tree, Wanted, MOST_IN_SECOND};
+use net::spanning_tree::{
+    Config, Heard, Id, Message, Room, Setup, Times, Tree, Wanted, MOST_IN_SECOND,
+};
 use net::wire::ethernet::Mac;
 use net::Instant;
 use sim::Rng;
@@ -102,7 +104,10 @@ impl Net {
 
     fn align(&mut self, at: usize) {
         let bridge = &mut self.bridges[at];
-        bridge.tree.align(bridge.setup, &bridge.ports, self.now);
+        let mut room = Room::of(bridge.ports.len());
+        bridge
+            .tree
+            .align(bridge.setup, &bridge.ports, &mut room, self.now);
         self.deliver();
     }
 
@@ -324,7 +329,10 @@ fn silence_opens_every_port_and_ends() {
     net.run(SETTLED);
     let bridge = &mut net.bridges[2];
     bridge.setup.speaks = false;
-    bridge.tree.align(bridge.setup, &bridge.ports, net.now);
+    let mut room = Room::of(bridge.ports.len());
+    bridge
+        .tree
+        .align(bridge.setup, &bridge.ports, &mut room, net.now);
     assert_eq!(bridge.tree.port(1).unwrap().state, State::Blocking);
     assert!(!bridge.tree.is_idle());
     while let Some(due) = bridge.tree.deadline() {

@@ -32,12 +32,13 @@ use core::{
     time::Duration,
 };
 
+use ::sched::heap::Place;
 use abi::Errno;
 use filter::context::Hook;
 use net::{
     bridge::{Audience, Flags, Heard, Origin, State, Station, Stations, Switch},
     netlink::{ifla_br, ifla_brport},
-    spanning_tree::Wanted,
+    spanning_tree::{Room, Wanted},
     wire::{
         ethernet::{ethertype, Mac},
         ipv6,
@@ -47,14 +48,14 @@ use net::{
 use spin::Once;
 
 pub use self::tree::{start, PortReport, Report};
-use self::tree::{Outcome, Speaker};
+use self::tree::{Next, Outcome, Speaker};
 use super::{
     above, backlog, Count, Device, Frame, Kind, Link, Offloads, Port, What, ETHERNET_MTU, MIN_MTU,
 };
 use crate::{
     inet,
     sched::timer::{self, Expiry, Slot, TimerKey},
-    sync::{IrqSpinLock, Published},
+    sync::{Copies, IrqSpinLock, Published},
 };
 
 /// The largest MTU, as on Linux.
@@ -492,6 +493,8 @@ pub struct Bridge {
     speaker: IrqSpinLock<Option<Box<Speaker>>>,
     /// The thread is to look at it, and will.
     called: AtomicBool,
+    /// Its place among those that wait for the thread.
+    turn: Place<Bridge, u64>,
     layout: Published<Layout>,
     /// An administrator chose the address or the MTU of the bridge's
     /// interface: it follows the ports no more.
@@ -529,10 +532,11 @@ impl Bridge {
     }
 
     /// Changes the ports or settings through `change`, and brings the bridge
-    /// in line.
+    /// in line. If somebody else changes them at the same time, `change` runs
+    /// again on what that left.
     pub fn change<T>(
         &self,
-        change: impl FnOnce(&mut Layout) -> Result<T, Errno>,
+        change: impl FnMut(&mut Layout) -> Result<T, Errno>,
     ) -> Result<T, Errno> {
         let result = self.lay_out(change)?;
         self.refresh();
@@ -541,41 +545,43 @@ impl Bridge {
 
     // Apart, so that the stack holds no layout while the bridge follows.
     #[inline(never)]
-    fn lay_out<T>(&self, change: impl FnOnce(&mut Layout) -> Result<T, Errno>) -> Result<T, Errno> {
-        let mut published = self.layout.lock();
-        let mut next = published
-            .current()
-            .map_or_else(Layout::new, |layout| Layout::clone(layout));
-        let result = change(&mut next)?;
-        published.publish(next);
-        Ok(result)
+    fn lay_out<T>(
+        &self,
+        mut change: impl FnMut(&mut Layout) -> Result<T, Errno>,
+    ) -> Result<T, Errno> {
+        loop {
+            let seen = self.layout.last().ok_or(Errno::ENODEV)?;
+            let mut next = Layout::clone(&seen);
+            let result = change(&mut next)?;
+            if self.layout.replace(&seen, &mut Copies::new(next)) {
+                return Ok(result);
+            }
+        }
     }
 
     /// Adds `port`, in the VLANs a new one is in. The caller has checked that
     /// it may be.
     pub(super) fn add(&self, port: &Arc<Port>) -> Result<u16, Errno> {
-        let mut published = self.layout.lock();
-        let current = published.current().ok_or(Errno::ENODEV)?;
-        let mut next = Layout::clone(current);
-        let number = next.switch.free_number().ok_or(Errno::EXFULL)?;
-        let mut added = net::bridge::Port::new(number);
-        let pvid = next.get(ifla_br::VLAN_DEFAULT_PVID) as u16;
-        if pvid != 0 {
-            added.vlans.add(pvid, true, true);
-        }
-        next.switch.add(added);
-        let at = next.switch.place(number).expect("the port added");
-        let member = Member {
-            port: port.clone(),
-            values: core::array::from_fn(|at| PORT_SETTINGS[at].initial),
-            mac: Mac::ZERO,
-            mtu: MAX_MTU,
-            works: false,
-            chosen_cost: false,
-        };
-        next.members.insert(at, member);
-        published.publish(next);
-        Ok(number)
+        self.lay_out(|next| {
+            let number = next.switch.free_number().ok_or(Errno::EXFULL)?;
+            let mut added = net::bridge::Port::new(number);
+            let pvid = next.get(ifla_br::VLAN_DEFAULT_PVID) as u16;
+            if pvid != 0 {
+                added.vlans.add(pvid, true, true);
+            }
+            next.switch.add(added);
+            let at = next.switch.place(number).expect("the port added");
+            let member = Member {
+                port: port.clone(),
+                values: core::array::from_fn(|at| PORT_SETTINGS[at].initial),
+                mac: Mac::ZERO,
+                mtu: MAX_MTU,
+                works: false,
+                chosen_cost: false,
+            };
+            next.members.insert(at, member);
+            Ok(number)
+        })
     }
 
     /// Takes the ports `numbers` away, and what was heard there.
@@ -643,84 +649,99 @@ impl Bridge {
 
     /// Brings the layout in line for [`Bridge::refresh`], and the spanning
     /// tree, which the interface `own` has if its settings say so.
+    fn follow_ports(&self, own: &Port) -> Option<Outcome> {
+        loop {
+            let seen = self.layout.last()?;
+            let mut outcome = Outcome::of(seen.members.len());
+            let next = self.follow_links(own, &seen, &mut outcome)?;
+            if self.take_step(own, &seen, Some(next), &mut outcome) {
+                return Some(outcome);
+            }
+        }
+    }
+
+    /// The layout after `seen` for how the links of the ports are, which the
+    /// spanning tree knows from here on. `None` if the interface `own` is
+    /// gone.
     // Apart, so that the stack holds no layout while others follow.
     #[inline(never)]
-    fn follow_ports(&self, own: &Port) -> Option<Outcome> {
+    fn follow_links(&self, own: &Port, seen: &Layout, outcome: &mut Outcome) -> Option<Next> {
         let link = own.link()?;
-        let mut outcome = Outcome::default();
-        {
-            let mut speaker = self.speaker.lock();
-            let mut published = self.layout.lock();
-            let mut next = Layout::clone(published.current()?);
-            let mut wanted = Vec::with_capacity(next.members.len());
-            for (port, member) in next.switch.ports.iter().zip(&mut next.members) {
-                let held = member.port.link();
-                let there = held.as_ref().is_some_and(Link::is_up) && member.port.carrier();
-                if there && !member.chosen_cost {
-                    member.put(ifla_brport::COST, cost_of(&member.port));
-                }
-                let works = link.is_up() && there;
-                let worked = core::mem::replace(&mut member.works, works);
-                wanted.push(Wanted {
-                    number: port.number,
-                    works,
-                    before: worked.then_some(port.state),
-                    cost: member.get(ifla_brport::COST) as u32,
-                    id: member.id(port.number),
-                    guard: member.get(ifla_brport::GUARD) != 0,
-                    root_block: member.get(ifla_brport::PROTECT) != 0,
-                });
-                if let Some(held) = held {
-                    member.mac = held.interface.mac;
-                    member.mtu = held.mtu;
-                }
+        let mut next = Layout::clone(seen);
+        let mut wanted = Vec::with_capacity(next.members.len());
+        for (port, member) in next.switch.ports.iter().zip(&mut next.members) {
+            let held = member.port.link();
+            let there = held.as_ref().is_some_and(Link::is_up) && member.port.carrier();
+            if there && !member.chosen_cost {
+                member.put(ifla_brport::COST, cost_of(&member.port));
             }
-            let macs = next.members.iter().map(|member| member.mac);
-            next.mac = match (self.chosen_mac.load(Ordering::Relaxed), macs.min()) {
-                (true, _) => Some(link.interface.mac),
-                // One that had no port yet keeps what it was made with.
-                (false, None) => next.mac.map(|_| Mac::ZERO),
-                (false, lowest) => lowest,
-            };
-            let mtus = next.members.iter().map(|member| member.mtu);
-            next.mtu = mtus.min().unwrap_or(ETHERNET_MTU).max(MIN_MTU);
-            self.know_own(&next, link.interface.mac);
-            if speaker.is_none() {
-                *speaker = Speaker::new(&next, &self.alarms);
+            let works = link.is_up() && there;
+            let worked = core::mem::replace(&mut member.works, works);
+            wanted.push(Wanted {
+                number: port.number,
+                works,
+                before: worked.then_some(port.state),
+                cost: member.get(ifla_brport::COST) as u32,
+                id: member.id(port.number),
+                guard: member.get(ifla_brport::GUARD) != 0,
+                root_block: member.get(ifla_brport::PROTECT) != 0,
+            });
+            if let Some(held) = held {
+                member.mac = held.interface.mac;
+                member.mtu = held.mtu;
             }
-            match speaker.as_deref_mut() {
-                Some(speaker) => {
-                    speaker.align(&next, link.is_up(), &wanted);
-                    speaker.lead(&mut next, &mut outcome);
-                    outcome.messages.extend(speaker.tree.take_messages());
-                    speaker.arm();
-                }
-                None => {
-                    // A program that speaks for the tree opens them.
-                    let first = match next.get(ifla_br::STP_STATE) {
-                        stp::USER => State::Blocking,
-                        _ => State::Forwarding,
-                    };
-                    for (at, port) in wanted.iter().enumerate() {
-                        let state = match (port.works, port.before) {
-                            (false, _) => State::Disabled,
-                            (true, before) => before.unwrap_or(first),
-                        };
-                        outcome.put(&mut next, at, state);
-                    }
-                }
-            }
-            if speaker
-                .as_ref()
-                .is_some_and(|speaker| speaker.tree.is_idle())
-            {
-                *speaker = None;
-            }
-            let carrier = next.carrier();
-            published.publish(next);
-            outcome.turned = own.note_carrier(carrier);
         }
-        Some(outcome)
+        let macs = next.members.iter().map(|member| member.mac);
+        next.mac = match (self.chosen_mac.load(Ordering::Relaxed), macs.min()) {
+            (true, _) => Some(link.interface.mac),
+            // One that had no port yet keeps what it was made with.
+            (false, None) => next.mac.map(|_| Mac::ZERO),
+            (false, lowest) => lowest,
+        };
+        let mtus = next.members.iter().map(|member| member.mtu);
+        next.mtu = mtus.min().unwrap_or(ETHERNET_MTU).max(MIN_MTU);
+        self.know_own(&next, link.interface.mac);
+        if self.lead(&mut next, link.is_up(), &wanted, outcome) {
+            return Some(next.into());
+        }
+        // A program that speaks for the tree opens them.
+        let first = match next.get(ifla_br::STP_STATE) {
+            stp::USER => State::Blocking,
+            _ => State::Forwarding,
+        };
+        for (at, port) in wanted.iter().enumerate() {
+            let state = match (port.works, port.before) {
+                (false, _) => State::Disabled,
+                (true, before) => before.unwrap_or(first),
+            };
+            outcome.put(&mut next, at, state);
+        }
+        Some(next.into())
+    }
+
+    /// Has the spanning tree know the ports `wanted`, and those of `layout`
+    /// follow it; whether there is a tree. `up` says how the bridge's
+    /// interface is.
+    fn lead(
+        &self,
+        layout: &mut Layout,
+        up: bool,
+        wanted: &[Wanted],
+        outcome: &mut Outcome,
+    ) -> bool {
+        // Made before the lock is taken, needed or not.
+        let mut new = Speaker::new(layout, &self.alarms);
+        let mut room = Room::of(wanted.len());
+        let mut speaker = self.speaker.lock();
+        if speaker.is_none() {
+            *speaker = new.take();
+        }
+        let Some(speaker) = speaker.as_deref_mut() else {
+            return false;
+        };
+        speaker.align(layout, up, wanted, &mut room);
+        speaker.lead(layout, outcome);
+        true
     }
 
     /// Makes the addresses of the bridge and of its ports, and no others,
@@ -1074,7 +1095,8 @@ impl Bridge {
 
     /// The bridge's interface is gone.
     pub(super) fn end(&self) {
-        *self.speaker.lock() = None;
+        let silent = self.silence(&mut self.speaker.lock());
+        drop(silent);
         {
             let mut sweeping = self.sweeping.lock();
             self.alarms.sweep.cancel();
@@ -1171,6 +1193,7 @@ pub fn port(chosen: bool) -> Arc<Port> {
         own: Once::new(),
         speaker: IrqSpinLock::new(None),
         called: AtomicBool::new(false),
+        turn: Place::new(),
         layout: Published::new(),
         chosen_mac: AtomicBool::new(chosen),
         chosen_mtu: AtomicBool::new(false),
