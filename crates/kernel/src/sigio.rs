@@ -37,6 +37,21 @@ pub enum Owner {
     Group(Pid),
 }
 
+impl Owner {
+    /// Whether it still has its number. A process has that until somebody has
+    /// waited for it, and a group has it for as long as anybody is in there.
+    pub fn is_there(&self) -> bool {
+        match self {
+            Self::Nobody => false,
+            Self::Thread(tid, task) => process::find_thread(*tid)
+                .is_some_and(|own| core::ptr::eq(Arc::as_ptr(&own), task.as_ptr())),
+            Self::Process(pid, process) => process::find(*pid)
+                .is_some_and(|own| core::ptr::eq(Arc::as_ptr(&own), process.as_ptr())),
+            Self::Group(pgid) => process::group::exists(*pgid),
+        }
+    }
+}
+
 /// The thread that chose the owner, and its process, whose threads no
 /// Landlock domain keeps from each other.
 struct By {

@@ -14,6 +14,7 @@ const FIOASYNC: u64 = 0x5452;
 const F_GETFL: u64 = 3;
 const F_SETFL: u64 = 4;
 const F_SETOWN: u64 = 8;
+const F_GETOWN: u64 = 9;
 const F_SETOWN_EX: u64 = 15;
 const F_GETOWN_EX: u64 = 16;
 const F_OWNER_PID: i32 = 1;
@@ -91,6 +92,32 @@ fn chosen_signal() {
     expect(cases::signals::take(SIGIO).code, 128, "default SIGIO");
 }
 
+/// A process and a group own a file until somebody has waited for the last of
+/// them.
+fn owner_that_ended() {
+    let (read, _write) = sys::pipe_pair();
+    let get = || fcntl(&read, F_GETOWN, 0).map(|owner| owner as i32);
+    let child = sys::spawn(|| 0);
+    let args = [child as u64, child as u64];
+    must(call(Sys::setpgid, args), "a group of the child's own");
+    for kind in [F_OWNER_PID, F_OWNER_PGRP] {
+        let chosen = [kind, child];
+        let address = &raw const chosen as u64;
+        must(fcntl(&read, F_SETOWN_EX, address), "F_SETOWN_EX");
+        expect(owner(&read), chosen, "a child that owns it");
+    }
+    expect(sys::exit_code(sys::wait(child)), Some(0), "the child");
+    expect(get(), Ok(0), "a group that is gone");
+    expect(owner(&read), [F_OWNER_PGRP, 0], "a group that is gone");
+
+    let child = sys::spawn(|| 0);
+    must(fcntl(&read, F_SETOWN, child as u64), "F_SETOWN");
+    expect(get(), Ok(child), "a child");
+    expect(sys::exit_code(sys::wait(child)), Some(0), "the child");
+    expect(get(), Ok(0), "a child that is gone");
+    expect(owner(&read), [F_OWNER_PID, 0], "a child that is gone");
+}
+
 fn main() {
     cases::identity::isolated(chosen_signal);
     sys::set_handler(SIGIO, heard as *const () as usize, 0);
@@ -139,6 +166,7 @@ fn main() {
     );
     let least = i64::from(i32::MIN) as u64;
     expect(fcntl(&near, F_SETOWN, least), Err(EINVAL), "no such group");
+    owner_that_ended();
     let null = ok(std::fs::File::open("/dev/null"), "/dev/null");
     expect(set_async(&null, 1), Err(ENOTTY), "a device without signals");
 }
