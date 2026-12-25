@@ -2,8 +2,10 @@
 //! the next kernel under running programs. What it says of the first process
 //! has to agree with that one's files in `/proc`. Linux has no such file.
 
-use std::fs;
+use std::ffi::{c_int, c_ulong};
+use std::fs::{self, File};
 use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::thread::sleep;
@@ -23,6 +25,13 @@ const FILE: &str = "/sys/kernel/epitaph_handover";
 /// `BPF_PROG_TYPE_SOCKET_FILTER`
 const SOCKET_FILTER: u32 = 1;
 const OTHER: &str = "it is not the first process";
+const LOOP_SET_FD: c_ulong = 0x4c00;
+const LOOP_CLR_FD: c_ulong = 0x4c01;
+const LOOP_CTL_GET_FREE: c_ulong = 0x4c82;
+
+extern "C" {
+    fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+}
 
 /// The lines about the process `pid`, without its number and name.
 fn lines(pid: u32) -> Vec<String> {
@@ -34,6 +43,46 @@ fn lines(pid: u32) -> Vec<String> {
         .filter_map(|line| line.strip_prefix(&start))
         .map(String::from)
         .collect()
+}
+
+/// A disk that is made of a file stands in the way for as long as it is.
+fn look_at_disks() {
+    let ask = |file: &File, request, argument: c_int| {
+        // SAFETY: these requests take a number.
+        let done = unsafe { ioctl(file.as_raw_fd(), request, c_ulong::from(argument as u32)) };
+        if done < 0 {
+            let why = std::io::Error::last_os_error();
+            fail(format!("{request:#x} of a loop disk: {why}"));
+        }
+        done
+    };
+    let path = "/tmp/handover-survey";
+    fs::write(path, [0; 1 << 16]).unwrap();
+    let file = File::options().read(true).write(true).open(path).unwrap();
+    let control = File::open("/dev/loop-control").unwrap();
+    let number = ask(&control, LOOP_CTL_GET_FREE, 0);
+    let options = &mut File::options();
+    let disk = options.read(true).write(true);
+    let disk = disk.open(format!("/dev/loop{number}")).unwrap();
+    let line = format!("disks: loop{number} is made of a file or of other disks");
+    let is_told = || {
+        let all = fs::read_to_string(FILE).unwrap();
+        all.lines().any(|one| one == line)
+    };
+    if is_told() {
+        fail(format!("{line}, before it is"));
+    }
+    ask(&disk, LOOP_SET_FD, file.as_raw_fd());
+    let while_it_is = is_told();
+    ask(&disk, LOOP_CLR_FD, 0);
+    drop(disk);
+    if !while_it_is {
+        fail(format!("the survey does not say that {line}"));
+    }
+    if is_told() {
+        fail(format!("{line}, after it was"));
+    }
+    fs::remove_file(path).unwrap();
 }
 
 /// Looks at the first process here and there, which it does not wait for.
@@ -199,6 +248,7 @@ fn main() {
 
         look_at_machine();
         look_at_network();
+        look_at_disks();
 
         let mut tries = 0;
         while let Err(difference) = compare() {
