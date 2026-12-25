@@ -99,6 +99,7 @@ use super::{
 mod fiemap;
 mod freeze;
 mod pressure;
+pub mod rest;
 mod shift;
 mod shutdown;
 mod trim;
