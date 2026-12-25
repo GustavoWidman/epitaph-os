@@ -6,6 +6,8 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 use cases::identity::must;
 use cases::raw::{at, call, text, Sys};
@@ -175,6 +177,25 @@ impl Look {
                 }
             }
             text.truncate(len);
+        }
+    }
+
+    /// The same once the program waits. After a start it runs for a moment,
+    /// in which its call is made again.
+    pub fn take_asleep(&mut self) {
+        let is_running = |(path, text): &(String, Vec<u8>)| {
+            path.ends_with("/status") && String::from_utf8_lossy(text).contains("R (running)")
+        };
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.take();
+            if !self.files.iter().any(is_running) {
+                return;
+            }
+            if Instant::now() > until {
+                fail(format!("{} runs for long", self.files[0].0));
+            }
+            sleep(Duration::from_millis(1));
         }
     }
 

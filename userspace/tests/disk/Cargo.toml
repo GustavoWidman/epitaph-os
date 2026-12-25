@@ -45,5 +45,9 @@ name = "goes_on"
 path = "src/goes_on.rs"
 
 [[bin]]
+name = "family"
+path = "src/family.rs"
+
+[[bin]]
 name = "direct_reads"
 path = "src/direct_reads.rs"

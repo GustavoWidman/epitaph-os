@@ -759,7 +759,7 @@ impl Image {
             Self::Kexec => KEXEC_TESTS
                 .iter()
                 .map(|test| format!("kexec::{test}"))
-                .chain([DAMAGE_TEST, PROGRAM_TEST].map(str::to_string))
+                .chain([DAMAGE_TEST, PROGRAM_TEST, FAMILY_TEST].map(str::to_string))
                 .collect(),
             Self::Swap => SWAP_TESTS
                 .iter()
@@ -1040,9 +1040,10 @@ fn swap_run(variable: &str) -> Option<String> {
 }
 
 /// The tests of the kexec boot that have a machine of their own: one whose
-/// last kernel must stop, and one whose first process goes on under each.
+/// last kernel must stop, and two whose programs go on under each.
 pub(super) const DAMAGE_TEST: &str = "kexec::damage";
 pub(super) const PROGRAM_TEST: &str = "kexec::program";
+pub(super) const FAMILY_TEST: &str = "kexec::family";
 
 /// What `/libexec/kexec` looks at once the last kernel has started.
 const KEXEC_TESTS: [&str; 8] = [
