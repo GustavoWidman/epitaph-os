@@ -276,6 +276,10 @@ const MAX_DEFERRALS: u8 = 5;
 /// socket can ask for.
 const LEAST_KEEP: Duration = Duration::from_secs(1);
 
+/// How long the timer of a connection waits if there is more to do right after
+/// it ran.
+const TIMER_PAUSE: Duration = Duration::from_millis(1);
+
 /// The listener of a connection not yet in an accept queue.
 struct Parent {
     listener: Weak<TcpSocket>,
@@ -2220,6 +2224,13 @@ impl TcpSocket {
     /// or before it is armed already; an early expiry re-arms. Whatever changes
     /// the state of the connection comes through here or [`TcpSocket::forget`].
     fn arm(&self, state: &mut State) {
+        self.arm_after(state, None);
+    }
+
+    /// [`TcpSocket::arm`], for the timer that ran at `ran`. What is still due
+    /// then waits for a moment, so that no connection keeps the CPU in its
+    /// timers.
+    fn arm_after(&self, state: &mut State, ran: Option<net::Instant>) {
         self.tally(state);
         let Phase::Connected(connection) = &state.phase else {
             return;
@@ -2235,6 +2246,10 @@ impl TcpSocket {
             .min()
         else {
             return;
+        };
+        let deadline = match ran {
+            Some(at) if deadline <= at => at + TIMER_PAUSE,
+            _ => deadline,
         };
         let deadline = super::kernel_instant(deadline);
         if let Some(key) = state.timer {
@@ -3180,7 +3195,7 @@ impl Expiry for TcpSocket {
                 self.defer_again(&mut state, &mut out)
             } else {
                 let after = self.after(&mut state, events);
-                self.arm(&mut state);
+                self.arm_after(&mut state, Some(at));
                 after
             }
         };
