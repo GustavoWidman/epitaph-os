@@ -275,6 +275,18 @@ fn run_until(
     work_dir: &Path,
     log: &Path,
 ) -> Result<String, String> {
+    run_to(boot, options, last, |_| Ok(()), work_dir, log)
+}
+
+/// The same, where `then` may still look at the machine after that.
+fn run_to(
+    boot: &Boot,
+    options: &str,
+    last: &str,
+    then: fn(&mut Child) -> Result<(), String>,
+    work_dir: &Path,
+    log: &Path,
+) -> Result<String, String> {
     let mut boot = boot.clone();
     boot.variant.options = Some(options.to_string());
     let mut machine = Session::start(&boot, work_dir)?;
@@ -287,6 +299,7 @@ fn run_until(
         &mut stderr,
         last.as_bytes(),
     );
+    let result = result.and_then(|()| then(&mut machine.child));
     let _ = machine.child.kill();
     let _ = machine.child.wait();
     let text = String::from_utf8_lossy(&console).into_owned();
@@ -297,20 +310,38 @@ fn run_until(
 
 /// Has the second kernel of the machine leave a damaged bitmap to the third,
 /// which must stop with the reason and before it has an allocator, as any page
-/// that it writes to may be a program's.
+/// that it writes to may be a program's. Nobody said what comes after a panic,
+/// and still the machine resets, which ends QEMU.
 fn run_damaged(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     const STARTS: &str = "Epitaph starts the next kernel";
     const STOPS: &str =
         "Epitaph boot failed: the last kernel left something else: bitmap: wrong checksum";
     /// What a kernel prints once it has one.
     const ENTERED: &str = "Epitaph kernel entered";
-    let text = run_until(boot, "epitaph.handover=damaged", STOPS, work_dir, log)?;
+    const RESETS: &str = "Epitaph resets in 5 s";
+    let options = "epitaph.handover=damaged";
+    let text = run_to(boot, options, RESETS, wait_for_reset, work_dir, log)?;
+    if !text.contains(STOPS) {
+        return Err("the third kernel fails for another reason".into());
+    }
     let kernels: Vec<&str> = text.split(STARTS).collect();
     let entered: Vec<bool> = kernels.iter().map(|it| it.contains(ENTERED)).collect();
     match entered[..] {
         [true, true, false] => Ok(()),
         _ => Err(format!("which kernels went past their memory: {entered:?}")),
     }
+}
+
+fn wait_for_reset(machine: &mut Child) -> Result<(), String> {
+    let deadline = Instant::now() + scaled(Duration::from_secs(30));
+    while Instant::now() < deadline {
+        match machine.try_wait() {
+            Ok(None) => thread::sleep(Duration::from_millis(50)),
+            Ok(Some(_)) => return Ok(()),
+            Err(err) => return Err(format!("failed to poll QEMU: {err}")),
+        }
+    }
+    Err("the machine does not reset".into())
 }
 
 /// Boots twice with variables that the firmware keeps. [`RESTART_TEST`]
