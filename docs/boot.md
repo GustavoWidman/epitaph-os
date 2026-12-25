@@ -2,6 +2,121 @@
 
 Both architectures boot through UEFI, in QEMU and on [a machine that runs NixOS](installed.md).
 
+## Run it in QEMU
+
+`nix develop` has the toolchain, QEMU, the UEFI firmware, systemd-boot and e2fsprogs. `cargo xtask run <arch>` builds the image and boots it with the serial console on the terminal:
+
+```sh
+cargo xtask run x86_64
+cargo xtask run aarch64 --smp 2
+```
+
+systemd-boot starts Epitaph's loader, which loads the kernel and the initramfs and jumps to the kernel. The kernel brings up every CPU that the ACPI tables list, unpacks the initramfs into tmpfs, mounts devtmpfs on `/dev` and runs `/init` as PID 1. That is Epitaph's [service manager](architecture.md#the-service-manager). The units of `userspace/console` lease an address if there is a network card, and run busybox `sh` on the console:
+
+```text
+Epitaph kernel entered version=0.252.4 entry=0xffffffff806b1cb0 memory_total_kib=497288 memory_free_kib=495216 initrd_bytes=6546716
+Epitaph cpu 0 up hardware_id=0x0 clock_hz=1000012718 realtime_s=1798153510
+Epitaph random seed_bits=256 cpu_bits=256
+Epitaph random seeded ms=2
+Epitaph cpu 1 up hardware_id=0x1 clock_skew_ns=0
+Epitaph cpu 2 up hardware_id=0x2 clock_skew_ns=0
+Epitaph cpu 3 up hardware_id=0x3 clock_skew_ns=0
+Epitaph disk vda sectors=147456 sector_size=512 read_only=false flush=true fua=false discard=true write_zeroes=true
+Epitaph partition vda1 start=2048 sectors=131072
+Epitaph disk sr0 sectors=0 sector_size=2048 read_only=true flush=false fua=false discard=false write_zeroes=false
+Epitaph e1000e 82574 0000:00:03.0 eth0 mac=52:54:00:12:34:56 queues=2
+Epitaph large stack bytes left=22832
+epitaph init started
+/ # uname -srm
+Linux 6.18.0-epitaph-0.252.4 x86_64
+/ # echo hello | tr a-z A-Z
+HELLO
+```
+
+`exit` powers the machine off, and Ctrl-A X ends QEMU. Ctrl-A B and then T lists [what every task is doing](architecture.md#looking-into-a-hung-machine). If the kernel panics, QEMU ends and xtask prints the names of the functions it was in.
+
+`cargo xtask run --help` has every option. These choose the machine:
+
+```sh
+# with the machine's screen in a window
+cargo xtask run x86_64 --screen
+
+# with an Intel Ethernet card, or a USB Ethernet adapter on xHCI
+cargo xtask run aarch64 --card e1000e
+cargo xtask run x86_64 --card igb
+cargo xtask run aarch64 --card usb-net
+
+# on an emulated CPU, also where the host has the architecture and a hypervisor
+cargo xtask run aarch64 --accel emulated
+
+# with the boot disk on NVMe, virtio-scsi, SATA or USB
+cargo xtask run x86_64 --disk nvme
+cargo xtask run aarch64 --disk usb
+```
+
+On aarch64 with `--disk sata` the firmware reads a copy of the EFI partition on virtio-mmio, and Epitaph sees the boot disk and any `--with` disk on SATA.
+
+`cargo xtask image <arch>` only builds the image, and `cargo xtask flash <arch> <file>` copies it to a file, or to a disk with `--force`.
+
+### With packages of nixpkgs
+
+`--with` takes any attribute of nixpkgs. The binaries are those that NixOS gets, straight from its cache, on an ext4 disk that is made anew for every run. `--net` gives the machine a network card, and `--release` leaves out the kernel's debug assertions:
+
+```sh
+cargo xtask run aarch64 --net --release --with python3,curl,git
+```
+
+With `nix` the machine can fetch the rest by itself:
+
+```text
+$ cargo xtask run aarch64 --net --release --with nix
+epitaph:~# nix run nixpkgs#hello
+Hello, world!
+epitaph:~# nix-shell -p 'python3.withPackages (p: [ p.numpy ])'
+```
+
+Binaries that Nix did not build run as well. The disk has [nix-ld](https://github.com/nix-community/nix-ld) where they look for their loader, and the libraries they usually want, so the Pythons that uv downloads and the wheels it installs work as they are:
+
+```text
+$ cargo xtask run aarch64 --net --release --with uv
+epitaph:~# uv run --with numpy python -c 'import numpy; print(numpy.arange(4).sum())'
+6
+```
+
+`--ssh` starts an sshd in the machine and has QEMU forward a port of 127.0.0.1 to it. xtask says which one:
+
+```text
+$ cargo xtask run aarch64 --release --ssh --with python3
+log in with: ssh -p 2222 root@127.0.0.1
+epitaph init started
+```
+
+`root` has no password, as only the host can reach the port. scp and sftp work too, and the host key stays in `build/`, so ssh knows the machine the next time. A second machine gets 2223.
+
+`--nixos` boots [a NixOS machine from a module](nixos.md#boot-your-own-machine).
+
+### Services
+
+`systemctl` and `journalctl` work in all of these machines, and a unit file in `/etc/systemd/system` is a service after `systemctl daemon-reload`:
+
+```text
+/ # systemctl status dhcp
+● dhcp.service - The address of eth0
+     Loaded: loaded (/etc/systemd/system/dhcp.service)
+     Active: active (running) since Wed 2026-12-23 02:44:33 UTC; 1ms ago
+   Main PID: 2 (udhcpc)
+      Tasks: 1 (limit: 594)
+     Memory: 28.0K (peak: 640.0K)
+        CPU: 1ms
+     CGroup: /system.slice/dhcp.service
+             └─2 /bin/udhcpc -f -i eth0 -s /etc/udhcpc.script
+
+[...]
+Dec 23 02:44:33 epitaph udhcpc[2]: udhcpc: lease of 10.0.2.15 obtained from 10.0.2.2, lease time 86400
+/ # journalctl -u dhcp -n 1
+Dec 23 02:44:33 epitaph udhcpc[2]: udhcpc: lease of 10.0.2.15 obtained from 10.0.2.2, lease time 86400
+```
+
 ## UEFI path
 
 Use systemd-boot only. Both `x86_64` and `aarch64` boot from a FAT EFI system partition stored in `build/<arch>/epitaph.img`.
