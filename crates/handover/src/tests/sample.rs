@@ -375,6 +375,28 @@ fn threads() -> Vec<Thread> {
     ]
 }
 
+fn disk_filesystem() -> DiskFilesystem {
+    let file = |inode, generation, is_linkable| UnnamedFile {
+        inode,
+        generation,
+        is_linkable,
+    };
+    DiskFilesystem {
+        number: 1,
+        disk: bytes(b"vda1"),
+        device: 0xfe01,
+        len: 1 << 30,
+        superblock: 0xe306_9283,
+        sequence: 77,
+        is_read_only: false,
+        is_frozen: true,
+        synchrony: 0x1_0000,
+        source: bytes(b"/dev/vda1"),
+        options: bytes(b"nogrpid,bsddf,discard,resuid=0,resgid=7"),
+        unnamed: vec![file(12, 0x1234_5678, false), file(4097, 0, true)],
+    }
+}
+
 /// All but the registers.
 fn machine_and_program() -> Record {
     Record {
@@ -443,6 +465,7 @@ fn machine_and_program() -> Record {
         threads: threads(),
         x86_registers: Vec::new(),
         aarch64_registers: Vec::new(),
+        disk_filesystems: vec![disk_filesystem()],
     }
 }
 

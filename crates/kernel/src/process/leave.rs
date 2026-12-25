@@ -359,6 +359,7 @@ pub fn machine_only(uts: &UtsNs) -> Record {
         threads: Default::default(),
         x86_registers: Default::default(),
         aarch64_registers: Default::default(),
+        disk_filesystems: Default::default(),
     }
 }
 
