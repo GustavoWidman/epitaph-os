@@ -2,16 +2,19 @@
 //! program waits, and one in each state that it can be in as a kernel starts
 //! the next.
 
+use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
 use std::thread;
 use std::time::Duration;
 
+use cases::ev::{epoll_events, EPOLLET, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP};
 use cases::fail;
 use cases::identity::{expect, must};
 use cases::raw::{call, Sys, EADDRINUSE, EINPROGRESS};
 use cases::sys::{self, Pid};
+use disk::objects::{epoll, watch};
 use disk::together::{at, out, send, Answer, Waiter, Words, Worker};
 use disk::written::Rng;
 
@@ -94,7 +97,7 @@ pub struct Moments(Vec<Look>);
 impl Moments {
     /// They come to be in their states. While `/proc` is mounted.
     pub fn new(rng: &mut Rng) -> Self {
-        let cases: [fn(&mut Rng) -> Look; 10] = [
+        let cases: [fn(&mut Rng) -> Look; 14] = [
             |rng| full(LOCALHOST, rng),
             |rng| full(LOCALHOST6, rng),
             not_accepted,
@@ -105,6 +108,10 @@ impl Moments {
             urgent,
             connecting,
             many,
+            watched_by_level,
+            |_| watched_by_edge(true),
+            |_| watched_by_edge(false),
+            writable_again,
         ];
         Self(cases.into_iter().map(|case| case(rng)).collect())
     }
@@ -297,6 +304,98 @@ fn many(rng: &mut Rng) -> Look {
     })
 }
 
+/// The next events that `epoll` tells of its only file, within `millis`.
+fn told(epoll: &File, millis: i32) -> Option<u32> {
+    match epoll_events(epoll.as_raw_fd(), millis)[..] {
+        [] => None,
+        [(events, 0)] => Some(events),
+        ref all => fail(format!("an epoll tells of {all:x?}")),
+    }
+}
+
+/// Long enough for what has to come.
+const SOON: i32 = 20_000;
+
+/// An epoll tells of bytes for as long as they are there.
+fn watched_by_level(_: &mut Rng) -> Look {
+    let [mut far, near] = pair(LOCALHOST);
+    let epoll = epoll();
+    watch(&epoll, &near, EPOLLIN | EPOLLRDHUP, 0);
+    must(far.write_all(b"before"), "write");
+    expect(told(&epoll, SOON), Some(EPOLLIN), "bytes by their level");
+    Box::new(move || {
+        for _ in 0..2 {
+            expect(told(&epoll, 0), Some(EPOLLIN), "bytes that nobody read");
+        }
+        receive(&near, b"before", "what an epoll told of");
+        watched_until_its_end(epoll, far, near, false);
+    })
+}
+
+/// An epoll has told of bytes by their edge. If some are left, the next kernel
+/// tells of them once more, and else of nothing.
+fn watched_by_edge(is_read: bool) -> Look {
+    let [mut far, near] = pair(LOCALHOST);
+    let epoll = epoll();
+    watch(&epoll, &near, EPOLLIN | EPOLLRDHUP | EPOLLET, 0);
+    must(far.write_all(b"before"), "write");
+    expect(told(&epoll, SOON), Some(EPOLLIN), "an edge");
+    if is_read {
+        receive(&near, b"before", "what an edge was of");
+    }
+    expect(told(&epoll, 0), None, "an edge a second time");
+    Box::new(move || {
+        if !is_read {
+            expect(told(&epoll, 0), Some(EPOLLIN), "an edge once more");
+            expect(told(&epoll, 0), None, "an edge after that");
+            receive(&near, b"before", "what an edge was of");
+        }
+        watched_until_its_end(epoll, far, near, is_read);
+    })
+}
+
+/// `epoll` tells of what `far` sends to `near`, which has nothing now, and of
+/// the end of each, whether `far` is closed or has only shut down its side.
+fn watched_until_its_end(epoll: File, mut far: TcpStream, near: TcpStream, is_closed: bool) {
+    const ENDED: u32 = EPOLLIN | EPOLLRDHUP;
+    expect(told(&epoll, 0), None, "an epoll with nothing to tell");
+    must(far.write_all(b"after"), "write");
+    expect(told(&epoll, SOON), Some(EPOLLIN), "new bytes");
+    receive(&near, b"after", "what came after a start");
+    expect(told(&epoll, 0), None, "bytes that were read");
+    match is_closed {
+        true => drop(far),
+        false => must(far.shutdown(Shutdown::Write), "shutdown"),
+    }
+    expect(told(&epoll, SOON), Some(ENDED), "the end of the far side");
+    must(near.shutdown(Shutdown::Write), "shutdown");
+    let events = told(&epoll, SOON);
+    expect(events, Some(ENDED | EPOLLHUP), "the end of both sides");
+}
+
+/// An epoll tells by the edge once a queue that was full has room.
+fn writable_again(rng: &mut Rng) -> Look {
+    let [far, near] = pair(LOCALHOST);
+    let epoll = epoll();
+    watch(&epoll, &near, EPOLLOUT | EPOLLET, 0);
+    let sent = fill_all(&epoll, &near, rng);
+    Box::new(move || {
+        expect(told(&epoll, 20), None, "a queue that is full");
+        receive(&far, &sent, "what a full queue had");
+        expect(told(&epoll, SOON), Some(EPOLLOUT), "a queue with room");
+        exchange(near, far);
+    })
+}
+
+/// Writes for as long as `epoll` tells of room, and returns what it wrote.
+fn fill_all(epoll: &File, stream: &TcpStream, rng: &mut Rng) -> Vec<u8> {
+    let mut sent = Vec::new();
+    while told(epoll, 20).is_some() {
+        sent.extend(fill(stream, rng));
+    }
+    sent
+}
+
 /// Those that wait at a connection for as long as the test runs.
 pub fn waiters() -> Vec<Waiter> {
     const LARGE: usize = 12 << 20;
@@ -331,6 +430,13 @@ pub fn waiters() -> Vec<Waiter> {
         let mut polled = [stream.as_raw_fd() as u32, 1];
         call(Sys::ppoll, [out(&mut polled), 1, 0, 0, 0])
     };
+    let watch_by = |by_edge: u32| {
+        move |stream: &TcpStream| {
+            let epoll = epoll();
+            watch(&epoll, stream, EPOLLIN | by_edge, 0);
+            Ok(told(&epoll, -1).unwrap_or(0).into())
+        }
+    };
     let write = |stream: &TcpStream| {
         let bytes = Rng(9).bytes(LARGE);
         call(Sys::write, [number(stream), at(&bytes[..]), LARGE as u64])
@@ -351,8 +457,12 @@ pub fn waiters() -> Vec<Waiter> {
     let part = Waiter::new("recv of all", Ok(10), || part(&there), give);
     drop(there);
     let polled = of("poll of a stream", Ok(1), poll, say(b"now"));
+    let input = Ok(EPOLLIN.into());
+    let level = of("epoll_wait at a stream", input, watch_by(0), say(b"now"));
+    let name = "epoll_wait at a stream by its edge";
+    let edge = of(name, input, watch_by(EPOLLET), say(b"now"));
     let wrote = of("write of a stream", Ok(LARGE as u64), write, take);
-    vec![waiter, ended, part, polled, wrote]
+    vec![waiter, ended, part, polled, level, edge, wrote]
 }
 
 /// Streams that never stop: what one process writes another reads, and each
