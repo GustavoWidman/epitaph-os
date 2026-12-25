@@ -43,6 +43,13 @@ pub fn report() -> Result<String, Errno> {
         }
         reschedule_if_needed();
     }
+    let mut lines = Lines {
+        all: &mut all,
+        about: String::from("files"),
+    };
+    fs::ext4::rest::in_the_way()
+        .iter()
+        .for_each(|why| lines.add(why));
     Ok(all)
 }
 

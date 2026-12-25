@@ -27,7 +27,9 @@ use crate::cmdline;
 use crate::{
     arch::kexec::{mask_lines, quiet_cpu, quiet_platform},
     block::Shutdown,
-    console, device, fatal, kprintln, log,
+    console, device, fatal,
+    fs::ext4::rest::{self, Rest},
+    kprintln, log,
     namespace::UtsNs,
     percpu::{self, CpuSet},
     power, process, sched,
@@ -157,8 +159,14 @@ pub fn start() -> Errno {
     let Some(mut next) = NEXT.lock().take() else {
         return Errno::EINVAL;
     };
-    // While everything still runs: what fails here changes nothing.
-    let _programs = match next.leave_programs(find_programs) {
+    // While everything still runs: what fails here changes nothing. The files
+    // are at rest from before the record is written to the end.
+    let mut files = None;
+    let programs = next.leave_programs(|| {
+        rest::write_ahead()?;
+        find_programs(&mut files)
+    });
+    let _programs = match programs {
         #[cfg(feature = "handover")]
         Ok(Some(mut programs)) if cmdline::value("epitaph.handover") == Some("damaged") => {
             programs.damage();
@@ -166,6 +174,7 @@ pub fn start() -> Errno {
         }
         Ok(programs) => programs,
         Err(why) => {
+            drop(files);
             *NEXT.lock() = Some(next);
             return why;
         }
@@ -190,12 +199,14 @@ pub fn start() -> Errno {
     unsafe { next.enter() }
 }
 
-/// What the next kernel gets to go on with. `EBUSY` if there is something
-/// that it cannot take, which the log names.
-fn find_programs() -> Result<Holding, Errno> {
+/// What the next kernel gets to go on with, with the filesystems at rest in
+/// `files`. `EBUSY` if there is something that it cannot take, which the log
+/// names.
+fn find_programs(files: &mut Option<Rest>) -> Result<Holding, Errno> {
     // Tests of the way alone, with whatever runs.
     #[cfg(feature = "handover")]
     if let Some("nothing" | "damaged") = cmdline::value("epitaph.handover") {
+        *files = Some(rest::begin()?);
         return Ok(process::leave::nothing(&UtsNs::current()));
     }
     let in_the_way = process::survey::report()?;
@@ -205,6 +216,7 @@ fn find_programs() -> Result<Holding, Errno> {
         }
         return Err(Errno::EBUSY);
     }
+    *files = Some(rest::begin()?);
     let current = process::current();
     let registers = process::leave::own_registers(current.task());
     process::leave::programs(current.task(), &registers, &UtsNs::current())
