@@ -1,6 +1,7 @@
 //! All objects of a record at once.
 
 use alloc::vec::Vec;
+use core::mem;
 
 use crate::{
     parts::{
@@ -9,7 +10,7 @@ use crate::{
         Pipe, Places, Process, Run, Runs, Setting, Space, Terminal, Thread, TimerFd, Waiting,
         X86Registers, READS,
     },
-    section::{Found, Section, Sink, Source, Sum, Writer},
+    section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
 };
 
@@ -97,36 +98,48 @@ impl Record {
     }
 
     pub fn write<S: Sink>(&self, sink: S) -> Result<(S, Sum), Error> {
-        fn all<S: Sink, T: Section>(writer: &mut Writer<S>, sections: &[T]) -> Result<(), Error> {
-            sections.iter().try_for_each(|section| writer.add(section))
-        }
         let mut writer = Writer::new(sink);
-        writer.add(&self.machine)?;
-        writer.add(&self.clock)?;
-        all(&mut writer, &self.settings)?;
-        all(&mut writer, &self.objects)?;
-        all(&mut writer, &self.spaces)?;
-        all(&mut writer, &self.runs)?;
-        all(&mut writer, &self.terminals)?;
-        all(&mut writer, &self.pipes)?;
-        all(&mut writer, &self.eventfds)?;
-        all(&mut writer, &self.timerfds)?;
-        all(&mut writer, &self.files)?;
-        all(&mut writer, &self.credentials)?;
-        all(&mut writer, &self.handlers)?;
-        all(&mut writer, &self.places)?;
-        all(&mut writer, &self.descriptors)?;
-        all(&mut writer, &self.processes)?;
-        all(&mut writer, &self.threads)?;
-        all(&mut writer, &self.x86_registers)?;
-        all(&mut writer, &self.aarch64_registers)?;
-        all(&mut writer, &self.disk_filesystems)?;
-        all(&mut writer, &self.memory_filesystems)?;
-        all(&mut writer, &self.memory_inodes)?;
-        all(&mut writer, &self.memory_names)?;
-        all(&mut writer, &self.memory_attributes)?;
-        all(&mut writer, &self.waiting)?;
+        self.each(&mut writer)?;
         Ok(writer.finish())
+    }
+
+    /// How many bytes the record will have, without making them.
+    pub fn length(&self) -> Result<u64, Error> {
+        let mut len = Length(0);
+        self.each(&mut len)?;
+        Ok(len.0)
+    }
+
+    /// Hands out all sections in the order that a record has.
+    fn each(&self, taker: &mut impl Taker) -> Result<(), Error> {
+        fn all<T: Section>(taker: &mut impl Taker, sections: &[T]) -> Result<(), Error> {
+            sections.iter().try_for_each(|section| taker.take(section))
+        }
+        taker.take(&self.machine)?;
+        taker.take(&self.clock)?;
+        all(taker, &self.settings)?;
+        all(taker, &self.objects)?;
+        all(taker, &self.spaces)?;
+        all(taker, &self.runs)?;
+        all(taker, &self.terminals)?;
+        all(taker, &self.pipes)?;
+        all(taker, &self.eventfds)?;
+        all(taker, &self.timerfds)?;
+        all(taker, &self.files)?;
+        all(taker, &self.credentials)?;
+        all(taker, &self.handlers)?;
+        all(taker, &self.places)?;
+        all(taker, &self.descriptors)?;
+        all(taker, &self.processes)?;
+        all(taker, &self.threads)?;
+        all(taker, &self.x86_registers)?;
+        all(taker, &self.aarch64_registers)?;
+        all(taker, &self.disk_filesystems)?;
+        all(taker, &self.memory_filesystems)?;
+        all(taker, &self.memory_inodes)?;
+        all(taker, &self.memory_names)?;
+        all(taker, &self.memory_attributes)?;
+        all(taker, &self.waiting)
     }
 
     /// Reads a record that has to be the one that `sum` is of. It is in these
@@ -136,31 +149,89 @@ impl Record {
         pieces: impl Iterator<Item = &'a [u8]> + Clone,
         sum: Sum,
     ) -> Result<Self, Error> {
-        let mut found = Sum::default();
-        pieces.clone().for_each(|piece| found.add(piece));
-        match found == sum {
-            true => Self::parse(pieces),
-            false => Err(Why::Checksum.of("record")),
-        }
+        check_sum(pieces.clone(), sum)?;
+        Self::parse(pieces)
+    }
+
+    /// Whether these `pieces`, which `sum` is of, read as this very record. The
+    /// bytes that wait somewhere may be many, so only one part of them is there
+    /// a second time.
+    pub fn is_in<'a>(
+        &mut self,
+        pieces: impl Iterator<Item = &'a [u8]> + Clone,
+        sum: Sum,
+    ) -> Result<bool, Error> {
+        check_sum(pieces.clone(), sum)?;
+        let waiting = mem::take(&mut self.waiting);
+        let (mut parts, mut wanted) = (Parts::default(), waiting.iter());
+        let mut is_same = true;
+        let read = for_each_section(pieces, |found| {
+            if found.kind == Waiting::KIND {
+                is_same &= wanted.next() == Some(&found.read()?);
+                return Ok(());
+            }
+            parts.take(found)
+        });
+        is_same &= wanted.next().is_none();
+        let read = read.and_then(|()| parts.are_of(self));
+        self.waiting = waiting;
+        Ok(read? && is_same)
     }
 
     pub(crate) fn parse<'a>(pieces: impl Iterator<Item = &'a [u8]>) -> Result<Self, Error> {
-        let mut source = Source::new(pieces);
-        let mut last = None;
         let mut parts = Parts::default();
-        while !source.is_at_end() {
-            let found = Found::next(&mut source)?;
-            // One of an unknown kind may be anywhere.
-            let place = READS.iter().position(|reads| reads.kind == found.kind);
-            if place.is_some() {
-                if place < last {
-                    return Err(Why::Value("sections out of order").of("record"));
-                }
-                last = place;
-            }
-            parts.take(found)?;
-        }
+        for_each_section(pieces, |found| parts.take(found))?;
         parts.whole()
+    }
+}
+
+fn check_sum<'a>(pieces: impl Iterator<Item = &'a [u8]>, sum: Sum) -> Result<(), Error> {
+    let mut found = Sum::default();
+    pieces.for_each(|piece| found.add(piece));
+    match found == sum {
+        true => Ok(()),
+        false => Err(Why::Checksum.of("record")),
+    }
+}
+
+fn for_each_section<'a>(
+    pieces: impl Iterator<Item = &'a [u8]>,
+    mut take: impl FnMut(Found<'_>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut source = Source::new(pieces);
+    let mut last = None;
+    while !source.is_at_end() {
+        let found = Found::next(&mut source)?;
+        // One of an unknown kind may be anywhere.
+        let place = READS.iter().position(|reads| reads.kind == found.kind);
+        if place.is_some() {
+            if place < last {
+                return Err(Why::Value("sections out of order").of("record"));
+            }
+            last = place;
+        }
+        take(found)?;
+    }
+    Ok(())
+}
+
+/// Who gets each section of a record.
+trait Taker {
+    fn take<T: Section>(&mut self, section: &T) -> Result<(), Error>;
+}
+
+impl<S: Sink> Taker for Writer<S> {
+    fn take<T: Section>(&mut self, section: &T) -> Result<(), Error> {
+        self.add(section)
+    }
+}
+
+struct Length(u64);
+
+impl Taker for Length {
+    fn take<T: Section>(&mut self, section: &T) -> Result<(), Error> {
+        self.0 += len_of(section)?;
+        Ok(())
     }
 }
 
@@ -224,6 +295,12 @@ impl Parts {
             Waiting::KIND => push(&mut self.waiting, found),
             _ => found.skip(),
         }
+    }
+
+    /// Whether they make up `record`.
+    #[inline(never)]
+    fn are_of(self, record: &Record) -> Result<bool, Error> {
+        Ok(self.whole()? == *record)
     }
 
     fn whole(self) -> Result<Record, Error> {

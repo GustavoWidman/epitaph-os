@@ -18,24 +18,44 @@ pub trait Field: Sized {
 
 /// The bytes of one section, until they are complete.
 #[derive(Default)]
-pub struct Output(Vec<u8>);
+pub struct Output {
+    len: usize,
+    /// None if only their number counts.
+    bytes: Option<Vec<u8>>,
+}
 
 impl Output {
+    pub fn new() -> Self {
+        Self {
+            len: 0,
+            bytes: Some(Vec::new()),
+        }
+    }
+
     pub fn add(&mut self, bytes: &[u8]) -> Result<(), Why> {
-        if self.0.len() + bytes.len() > MOST_BYTES {
+        let len = self.len + bytes.len();
+        if len > MOST_BYTES {
             return Err(TOO_LONG);
         }
-        self.0.try_reserve(bytes.len()).map_err(|_| Why::NoMemory)?;
-        self.0.extend_from_slice(bytes);
+        if let Some(all) = &mut self.bytes {
+            all.try_reserve(bytes.len()).map_err(|_| Why::NoMemory)?;
+            all.extend_from_slice(bytes);
+        }
+        self.len = len;
         Ok(())
     }
 
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
     pub fn bytes(&self) -> &[u8] {
-        &self.0
+        self.bytes.as_deref().unwrap_or_default()
     }
 
     pub fn clear(&mut self) {
-        self.0.clear();
+        self.len = 0;
+        self.bytes.iter_mut().for_each(Vec::clear);
     }
 }
 

@@ -90,7 +90,7 @@ impl<S: Sink> Writer<S> {
         Self {
             sink,
             sum: Sum::default(),
-            body: Output::default(),
+            body: Output::new(),
         }
     }
 
@@ -106,7 +106,7 @@ impl<S: Sink> Writer<S> {
         head[0..4].copy_from_slice(&T::KIND.to_le_bytes());
         head[4..6].copy_from_slice(&T::VERSION.to_le_bytes());
         head[6..8].copy_from_slice(&REQUIRED.to_le_bytes());
-        head[8..].copy_from_slice(&(self.body.bytes().len() as u64).to_le_bytes());
+        head[8..].copy_from_slice(&(self.body.len() as u64).to_le_bytes());
         for bytes in [&head[..], self.body.bytes()] {
             self.sink.add(bytes)?;
             self.sum.add(bytes);
@@ -117,6 +117,13 @@ impl<S: Sink> Writer<S> {
     pub fn finish(self) -> (S, Sum) {
         (self.sink, self.sum)
     }
+}
+
+/// How many bytes `section` takes in a record.
+pub(crate) fn len_of<T: Section>(section: &T) -> Result<u64, Error> {
+    let mut body = Output::default();
+    section.put(&mut body).map_err(|why| why.of(T::NAME))?;
+    Ok((Head::LEAST + body.len()) as u64)
 }
 
 crate::wire::fields! {
