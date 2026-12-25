@@ -24,6 +24,7 @@ pub(super) const TESTS: &[Test] = &[
     ("heap_churn", heap_churn),
     ("heap_objects", heap_objects),
     ("frame_blocks", frame_blocks),
+    ("page_at_zero", page_at_zero),
     ("scattered_buffers", scattered_buffers),
     ("largest_buffers", largest_buffers),
     ("asked_memory", asked_memory),
@@ -298,6 +299,19 @@ fn frame_blocks() -> TestResult {
         }
     }
     Ok(())
+}
+
+/// Nobody can get the page at address 0, which stands for none.
+fn page_at_zero() -> TestResult {
+    let map = mm::memory_map(mm::boot_info());
+    if !epitaph_boot::map::is_ram(map, 0, PAGE_SIZE as u64) {
+        return Ok(());
+    }
+    let state = frame::page_info(PhysAddr::new(0)).state();
+    check(
+        state == FrameState::Reserved,
+        "the allocator has the page at address 0",
+    )
 }
 
 /// Runs `work` while every free block of memory is a single frame, so that
