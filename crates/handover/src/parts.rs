@@ -329,6 +329,29 @@ fields! {
         pub overrun: i32,
     }
 
+    /// Options of a socket of any family that mean something to those of the
+    /// Internet alone.
+    pub struct KeptOptions {
+        /// A bit for each that is on, by its number.
+        pub on: u32,
+        pub linger: [i32; 2],
+        pub priority: u32,
+        /// The number of the interface of `SO_BINDTODEVICE`, or 0.
+        pub device: u32,
+    }
+
+    /// `SO_TIMESTAMP` and its relatives.
+    pub struct StampOptions {
+        /// The number of the one that is on.
+        pub legacy: Option<u32>,
+        /// Those of `SO_TIMESTAMPING`, and whether they came by its newer
+        /// number.
+        pub flags: u32,
+        pub is_new: bool,
+        /// `SIOCGSTAMP` asked before.
+        pub was_asked: bool,
+    }
+
     /// An open file, which several descriptors may name.
     pub struct File {
         pub number: u32,
