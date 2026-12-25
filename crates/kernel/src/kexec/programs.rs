@@ -19,7 +19,7 @@ use epitaph_boot::{
 use handover::{
     bitmap, copied_frames,
     page::{self, Handover, Piece, Place, LISTED},
-    parts::{Run, RunMarks},
+    parts::{DiskFilesystem, Run, RunMarks},
     section::{Sink, Sum},
     Costs, Record, Surroundings, Why,
 };
@@ -91,6 +91,12 @@ impl Holding {
         let runs = holding.record.runs.iter().flat_map(|runs| &runs.runs);
         holding.copied = copied_frames(runs.cloned()).map_err(|_| Errno::ENOMEM)?;
         Ok(holding)
+    }
+
+    /// Adds the mounted filesystems that are at rest.
+    pub fn with_files(mut self, filesystems: Vec<DiskFilesystem>) -> Self {
+        self.record.disk_filesystems = filesystems;
+        self
     }
 
     pub fn record(&self) -> &Record {

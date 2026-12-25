@@ -12,13 +12,15 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use core::{sync::atomic::Ordering, time::Duration};
+use core::{mem, sync::atomic::Ordering, time::Duration};
 
 use abi::Errno;
+use handover::parts::{DiskFilesystem, UnnamedFile};
 
-use super::{mounted, report, Shared, DIRTY, ROOT_INO};
+use super::{mounted, report, resume, Shared, DIRTY, ROOT_INO};
 use crate::{
     block::loop_device,
+    kexec::memory::{bytes_of, list_of, push},
     log,
     mm::PAGE_SIZE,
     sched::{self, WaitQueue},
@@ -59,10 +61,20 @@ pub fn write_ahead() -> Result<(), Errno> {
 }
 
 /// The filesystems at rest. Dropped, it lets them go on.
+#[derive(Default)]
 pub struct Rest {
     /// In the order in which they came to rest, without those that a program
     /// froze.
     frozen: Vec<Arc<Shared>>,
+    /// All of them, in that order.
+    parts: Vec<DiskFilesystem>,
+}
+
+impl Rest {
+    /// What the next kernel needs to go on with them, for its record.
+    pub fn take_parts(&mut self) -> Vec<DiskFilesystem> {
+        mem::take(&mut self.parts)
+    }
 }
 
 impl Drop for Rest {
@@ -83,7 +95,7 @@ pub fn begin() -> Result<Rest, Errno> {
     let start = time::now();
     let trial = Arc::new(Trial {
         state: SpinLock::new(State {
-            frozen: Some(Vec::with_capacity(all.len())),
+            rest: Some(Rest::default()),
             at: None,
             result: None,
         }),
@@ -99,11 +111,10 @@ pub fn begin() -> Result<Rest, Errno> {
     let deadline = Some(start + LIMIT);
     let is_over = || trial.state.lock().result;
     let result = trial.over.wait_until_deadline(deadline, is_over);
-    let (frozen, at) = {
+    let (rest, at) = {
         let mut state = trial.state.lock();
-        (state.frozen.take().unwrap_or_default(), state.at.take())
+        (state.rest.take().unwrap_or_default(), state.at.take())
     };
-    let rest = Rest { frozen };
     match (result, at) {
         (Some(result), _) => result?,
         (None, Some(shared)) => {
@@ -125,8 +136,8 @@ struct Trial {
 }
 
 struct State {
-    /// Those at rest, for [`Rest`]. `None` once nobody waits for the thread.
-    frozen: Option<Vec<Arc<Shared>>>,
+    /// Those at rest. `None` once nobody waits for the thread.
+    rest: Option<Rest>,
     /// The one on its way there.
     at: Option<Arc<Shared>>,
     result: Option<Result<(), Errno>>,
@@ -142,27 +153,33 @@ impl Trial {
                 let why = format!("{name}, which is on it, does not come to rest");
                 refused(shared, &why, Errno::EBUSY)
             })?;
-            match shared.freeze() {
-                Ok(()) => self.is_frozen(shared)?,
+            let is_frozen = match shared.freeze() {
+                Ok(()) => self.is_at_rest(shared).map(|()| false)?,
                 // A program did it.
-                Err(Errno::EBUSY) => {}
+                Err(Errno::EBUSY) => true,
                 Err(err) => return Err(refused_with(shared, err)),
-            }
+            };
             // What was lost on the way there counts as well.
             shared.may_rest()?;
-            let is_written = !shared.read_only.load(Ordering::Relaxed);
-            if is_written {
-                let checked = shared.fs.read().check_rest().map_err(report);
+            let checked = shared.fs.read().check_rest().map_err(report);
+            let known =
                 checked.map_err(|err| refused(shared, "is not at rest on its disk", err))?;
+            let mut part = shared.part(known, is_frozen)?;
+            // As the next kernel will. It could not go back.
+            let read = resume::open(&shared.device, &part);
+            read.map_err(|why| refused(shared, &why, Errno::EIO))?;
+            if let Some(rest) = &mut self.state.lock().rest {
+                part.number = rest.parts.len() as u32 + 1;
+                push(&mut rest.parts, part)?;
             }
         }
         Ok(())
     }
 
     /// Takes note of `shared`, or lets it go on if that is too late.
-    fn is_frozen(&self, shared: &Arc<Shared>) -> Result<(), Errno> {
-        if let Some(frozen) = &mut self.state.lock().frozen {
-            frozen.push(shared.clone());
+    fn is_at_rest(&self, shared: &Arc<Shared>) -> Result<(), Errno> {
+        if let Some(rest) = &mut self.state.lock().rest {
+            rest.frozen.push(shared.clone());
             return Ok(());
         }
         shared.thaw()?;
@@ -248,6 +265,39 @@ fn may_wait_for_disks(all: &[Arc<Shared>]) -> Result<(), Errno> {
 }
 
 impl Shared {
+    /// What the next kernel needs to go on with this filesystem, whose disk is
+    /// known by `known`. A program froze it if it `is_frozen`.
+    fn part(&self, known: ext4::Rest, is_frozen: bool) -> Result<DiskFilesystem, Errno> {
+        let orphans = self.fs.read().orphans();
+        let mut unnamed = list_of(orphans.len())?;
+        {
+            let nodes = self.nodes.lock();
+            for ino in orphans {
+                let node = nodes.get(&ino).ok_or(Errno::EIO)?;
+                unnamed.push(UnnamedFile {
+                    inode: ino,
+                    generation: node.raw.lock().generation,
+                    is_linkable: node.linkable.load(Ordering::Relaxed),
+                });
+            }
+        }
+        unnamed.sort_unstable_by_key(|file| file.inode);
+        Ok(DiskFilesystem {
+            number: 0,
+            disk: bytes_of(self.device.name.as_bytes())?,
+            device: self.device.dev.encode(),
+            len: self.device.bytes(),
+            superblock: known.superblock,
+            sequence: known.sequence,
+            is_read_only: self.read_only.load(Ordering::Relaxed),
+            is_frozen,
+            synchrony: self.synchrony.get(),
+            source: bytes_of(&self.source)?,
+            options: bytes_of(self.all_options().as_bytes())?,
+            unnamed,
+        })
+    }
+
     fn may_rest(&self) -> Result<(), Errno> {
         let why = self.why_no_rest();
         why.map_or(Ok(()), |why| Err(refused(self, &why, Errno::EBUSY)))
