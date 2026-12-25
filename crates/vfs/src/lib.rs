@@ -42,6 +42,7 @@ pub mod notify;
 mod page;
 mod page_index;
 mod path;
+mod pieces;
 pub mod places;
 mod position;
 mod propagation;
