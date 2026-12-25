@@ -1,6 +1,6 @@
 //! A card while there is no memory for its receive buffers, and while its
-//! device answers no command. It is on QEMU's user network, whose gateway
-//! answers ARP.
+//! device answers no command, and one without vectors. Each is on QEMU's user
+//! network, whose gateway answers ARP.
 
 use alloc::sync::Arc;
 use core::{
@@ -22,12 +22,14 @@ use spin::Once;
 use super::{rx::Left, Device, Frame, Net, Pair, ALL_MULTICAST, F_CTRL_RX, PROMISCUOUS};
 use crate::{
     device::poll,
+    irq,
     netdev::quiet::Quiet,
-    percpu::CpuSet,
+    percpu::{self, CpuSet},
     sched,
     sync::IrqSpinLock,
     test::{check, sched::Join, Test, TestResult},
     time,
+    virtio_pci::UNASKED,
 };
 
 pub(crate) const TESTS: &[Test] = &[
@@ -35,9 +37,13 @@ pub(crate) const TESTS: &[Test] = &[
     ("silent_device", silent_device),
     ("rest_beside_a_silent_device", rest_beside_a_silent_device),
     ("flood_beside_a_program", flood_beside_a_program),
+    ("no_vectors", no_vectors),
+    ("unclaimed_pin", unclaimed_pin),
 ];
 
 pub(super) static CARD: Once<Arc<Net>> = Once::new();
+/// The card that raises its interrupt pin.
+pub(super) static WITHOUT_VECTORS: Once<Arc<Net>> = Once::new();
 /// Has every request for a receive buffer fail.
 pub(super) static NO_MEMORY: AtomicBool = AtomicBool::new(false);
 /// Has every poll of the thread leave more frames.
@@ -77,9 +83,10 @@ fn is_answered(net: &Net) -> bool {
     let received = || net.port.get().map_or(0, |port| port.stats().rx_packets);
     let before = received();
     let mut body = [0; arp::LEN];
-    arp::Message::request(MAC, ADDRESS, GATEWAY).emit(&mut body);
+    let mac = net.permanent.unwrap_or(MAC);
+    arp::Message::request(mac, ADDRESS, GATEWAY).emit(&mut body);
     let packet = Packet::new(&body, Payload::new(), Checksum::Unchecked);
-    let header = Header::new(Mac::BROADCAST, MAC, ethertype::ARP);
+    let header = Header::new(Mac::BROADCAST, mac, ethertype::ARP);
     net.transmit(Frame::new(header, packet));
     poll(ANSWER, || received() != before)
 }
@@ -183,6 +190,34 @@ fn rest_beside_a_silent_device() -> TestResult {
     check(waits && failed, "nobody waited for the device")?;
     rests?;
     check(is_usual, "the device was not told what to receive")
+}
+
+/// The card that QEMU makes of `-nic user,model=virtio-net-pci` receives each
+/// time, on the root's bus.
+fn no_vectors() -> TestResult {
+    let net = WITHOUT_VECTORS.get().ok_or("no card without vectors")?;
+    match (0..5).all(|_| is_answered(net)) {
+        true => Ok(()),
+        false => Err("a frame raises no interrupt"),
+    }
+}
+
+/// A pin that stays up with nobody to quiet it costs its line and not the CPU.
+/// The card without vectors is deaf from here on.
+fn unclaimed_pin() -> TestResult {
+    let net = WITHOUT_VECTORS.get().ok_or("no card without vectors")?;
+    UNASKED.store(true, Ordering::Relaxed);
+    let heard = is_answered(net);
+    let taken = || percpu::online().iter().map(irq::count::of_devices).sum();
+    // The interrupts of the other devices go on.
+    let is_quiet = poll(ANSWER * 5, || {
+        let before: u64 = taken();
+        sched::sleep(Duration::from_millis(50));
+        taken() - before < 1000
+    });
+    UNASKED.store(false, Ordering::Relaxed);
+    check(!heard, "somebody claimed the interrupt")?;
+    check(is_quiet, "the interrupts of nobody go on")
 }
 
 /// While frames never end, the thread that takes them shares its CPU with a

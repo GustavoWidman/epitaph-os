@@ -3,6 +3,9 @@
 //! capabilities point into BARs, feature negotiation, and split queues
 //! whose areas live in frames the kernel allocates.
 
+use alloc::boxed::Box;
+#[cfg(feature = "ktest")]
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::{ops::RangeInclusive, ptr::NonNull, time::Duration};
 
 use virtio::{Layout, SplitQueue};
@@ -46,9 +49,18 @@ pub const F_VERSION_1: u64 = 1 << 32;
 /// Tells the device a queue or the configuration has no interrupt.
 pub const NO_VECTOR: u16 = 0xffff;
 
+/// Has nobody ask a device why its interrupt pin is up.
+#[cfg(feature = "ktest")]
+pub static UNASKED: AtomicBool = AtomicBool::new(false);
+
 const CFG_COMMON: u8 = 1;
 const CFG_NOTIFY: u8 = 2;
+const CFG_ISR: u8 = 3;
 const CFG_DEVICE: u8 = 4;
+
+/// What a device without vectors has to say when it raises its pin.
+pub const ISR_QUEUE: u8 = 1 << 0;
+pub const ISR_CONFIG: u8 = 1 << 1;
 
 const STATUS_ACKNOWLEDGE: u8 = 1;
 const STATUS_DRIVER: u8 = 2;
@@ -101,6 +113,7 @@ pub struct Transport {
     notify: Registers,
     notify_multiplier: u32,
     device: Config,
+    isr: Option<Registers>,
     reset_limit: Duration,
 }
 
@@ -136,6 +149,7 @@ impl Transport {
             structure(&function, CFG_NOTIFY).ok_or("no virtio notification structure")?;
         let (device, _) =
             structure(&function, CFG_DEVICE).ok_or("no virtio device configuration")?;
+        let isr = structure(&function, CFG_ISR);
         let notify_multiplier = function.read32(notify_cap + 16);
         if (common.len as usize) < COMMON_LEN {
             return Err("a short virtio common configuration");
@@ -149,6 +163,8 @@ impl Transport {
             notify: map(&notify)?,
             notify_multiplier,
             device: Config(map(&device)?),
+            // Only a device that raises its pin has a use for it.
+            isr: isr.and_then(|(isr, _)| map(&isr).ok()),
             reset_limit: RESET_LIMIT,
             function,
         };
@@ -170,6 +186,7 @@ impl Transport {
             notify: registers.clone(),
             notify_multiplier: 0,
             device: Config(registers),
+            isr: None,
             reset_limit: Duration::from_millis(500),
             function,
         }
@@ -237,6 +254,30 @@ impl Transport {
         }
         self.write16(CONFIG_MSIX_VECTOR, NO_VECTOR);
         Ok(accepted)
+    }
+
+    /// Has `handler` run on the first CPU when the device raises its interrupt
+    /// pin, with [`ISR_QUEUE`] and [`ISR_CONFIG`] for what it did that for.
+    /// Such a device takes [`NO_VECTOR`] for everything.
+    pub fn interrupt_by_pin(
+        &self,
+        device: &'static str,
+        handler: impl Fn(u8) + Send + Sync + 'static,
+    ) -> Result<(), &'static str> {
+        let isr = self.isr.clone().ok_or("no virtio interrupt status")?;
+        let ask = move || {
+            #[cfg(feature = "ktest")]
+            if UNASKED.load(Ordering::Relaxed) {
+                return false;
+            }
+            // The device takes the pin down once it was asked.
+            let why = isr.read::<u8>(0);
+            if why != 0 {
+                handler(why);
+            }
+            why != 0
+        };
+        self.function.interrupt_by_pin(device, Box::new(ask))
     }
 
     /// Has configuration changes interrupt through MSI-X entry `vector`.

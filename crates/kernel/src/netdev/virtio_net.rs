@@ -2,7 +2,9 @@
 //!
 //! The card gets one queue pair per CPU, up to what it offers and its
 //! MSI-X table holds, each queue with a vector of its own delivered to the
-//! CPU the pair belongs to.
+//! CPU the pair belongs to. With fewer than three vectors it gets one pair,
+//! whose queues share a vector, with changes of the configuration if there is
+//! no second. Without any the card raises its interrupt pin.
 //!
 //! Receiving works as Linux's NAPI does. A receive interrupt turns the
 //! queue's interrupts off and takes a budget of frames. When more
@@ -69,7 +71,7 @@ use crate::{
     random,
     sched::{self, Task, WaitQueue},
     sync::{IrqSpinLock, Mutex},
-    virtio_pci::{self, bus_address, Queue, Transport, NO_VECTOR},
+    virtio_pci::{self, bus_address, Queue, Transport, ISR_CONFIG, ISR_QUEUE, NO_VECTOR},
 };
 
 const F_CSUM: u64 = 1 << 0;
@@ -279,13 +281,10 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<(), &'stati
 
     let cpus: Vec<usize> = percpu::online().iter().collect();
     let offered = if has(F_MQ) { max_pairs.max(1) } else { 1 };
-    let entries = transport.function.vectors();
-    if entries < 3 {
-        return Err("too few MSI-X vectors");
-    }
+    let entries = transport.function.msix_entries();
     let count = usize::from(offered)
         .min(cpus.len())
-        .min((entries - 1) / 2)
+        .min(entries.saturating_sub(1) / 2)
         .max(1);
     let checksum = has(F_CSUM);
     let net = Arc::new(Net {
@@ -312,28 +311,19 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<(), &'stati
         permanent: has(F_MAC).then_some(mac),
         transport,
     });
-    let mut targets: Vec<(usize, Handler)> = Vec::with_capacity(2 * count + 1);
-    for (pair, &cpu) in cpus.iter().enumerate().take(count) {
-        let receive = net.clone();
-        targets.push((cpu, Box::new(move || receive.rx_interrupt(pair))));
-        let send = net.clone();
-        targets.push((cpu, Box::new(move || transmit::interrupt(&*send, pair))));
-    }
-    let changed = net.clone();
-    targets.push((cpus[0], Box::new(move || changed.config_interrupt())));
-    net.transport.function.interrupt(targets)?;
-    net.transport.set_config_vector(2 * count as u16)?;
+    let vectors = net.take_interrupts(entries, &cpus[..count])?;
 
     let event_index = has(virtio_pci::F_EVENT_IDX);
     let mut pairs = Vec::with_capacity(count);
     for (pair, &cpu) in cpus.iter().enumerate().take(count) {
         let rx_index = 2 * pair as u16;
-        let rx = net
-            .transport
-            .setup_queue(rx_index, QUEUE_SIZE, rx_index, event_index)?;
-        let tx = net
-            .transport
-            .setup_queue(rx_index + 1, QUEUE_SIZE, rx_index + 1, event_index)?;
+        let rx =
+            net.transport
+                .setup_queue(rx_index, QUEUE_SIZE, vectors.of(rx_index), event_index)?;
+        let tx_index = rx_index + 1;
+        let tx =
+            net.transport
+                .setup_queue(tx_index, QUEUE_SIZE, vectors.of(tx_index), event_index)?;
         let rx = Rx::new(rx, least_buffers);
         let tx = Transmit::new(Tx::new(tx, net.indirect));
         pairs.push(Pair {
@@ -388,7 +378,10 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<(), &'stati
         net.rx_interrupt(index);
     }
     #[cfg(feature = "ktest")]
-    test::CARD.call_once(|| net.clone());
+    match entries {
+        0 => test::WITHOUT_VECTORS.call_once(|| net.clone()),
+        _ => test::CARD.call_once(|| net.clone()),
+    };
     let mut names = String::new();
     for (bit, name) in FEATURE_NAMES {
         if has(bit) {
@@ -409,7 +402,86 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<(), &'stati
     Ok(())
 }
 
+/// The vectors of the data queues.
+enum Vectors {
+    /// One for each.
+    Own,
+    /// The same for all, or [`NO_VECTOR`].
+    Shared(u16),
+}
+
+impl Vectors {
+    fn of(&self, queue: u16) -> u16 {
+        match *self {
+            Vectors::Own => queue,
+            Vectors::Shared(vector) => vector,
+        }
+    }
+}
+
 impl Net {
+    /// Has the card interrupt `cpus`, each of which gets a pair of queues, by
+    /// as many of its `entries` vectors as there is use for, or else by its
+    /// pin.
+    fn take_interrupts(
+        self: &Arc<Self>,
+        entries: usize,
+        cpus: &[usize],
+    ) -> Result<Vectors, &'static str> {
+        let net = || self.clone();
+        let on = |net: Arc<Self>, run: fn(&Self)| -> (usize, Handler) {
+            (cpus[0], Box::new(move || run(&net)))
+        };
+        let (targets, vectors) = match entries {
+            0 => {
+                let net = net();
+                let handler = move |why| {
+                    if why & ISR_CONFIG != 0 {
+                        net.config_interrupt();
+                    }
+                    if why & ISR_QUEUE != 0 {
+                        net.shared_interrupt();
+                    }
+                };
+                self.transport.interrupt_by_pin("virtio-net", handler)?;
+                return Ok(Vectors::Shared(NO_VECTOR));
+            }
+            1 => {
+                let both = |net: &Self| {
+                    net.config_interrupt();
+                    net.shared_interrupt();
+                };
+                (vec![on(net(), both)], Vectors::Shared(0))
+            }
+            2 => {
+                let queues = on(net(), Self::shared_interrupt);
+                let config = on(net(), Self::config_interrupt);
+                (vec![queues, config], Vectors::Shared(0))
+            }
+            _ => {
+                let mut targets: Vec<(usize, Handler)> = Vec::with_capacity(2 * cpus.len() + 1);
+                for (pair, &cpu) in cpus.iter().enumerate() {
+                    let receive = net();
+                    targets.push((cpu, Box::new(move || receive.rx_interrupt(pair))));
+                    let send = net();
+                    targets.push((cpu, Box::new(move || transmit::interrupt(&*send, pair))));
+                }
+                targets.push(on(net(), Self::config_interrupt));
+                (targets, Vectors::Own)
+            }
+        };
+        let last = targets.len() as u16 - 1;
+        self.transport.function.interrupt(targets)?;
+        self.transport.set_config_vector(last)?;
+        Ok(vectors)
+    }
+
+    /// An interrupt that the only pair's queues share.
+    fn shared_interrupt(&self) {
+        self.rx_interrupt(0);
+        transmit::interrupt(self, 0);
+    }
+
     fn pairs(&self) -> &[Pair] {
         self.pairs.get().map_or(&[], Vec::as_slice)
     }
