@@ -208,7 +208,13 @@ pub fn init(
             }
         };
         if let Some(nameless) = arrived.in_memory.nameless() {
-            MEMFD.call_once(|| detached(&vfs, nameless));
+            MEMFD.call_once(|| {
+                let root = match arrived.internal_mount() {
+                    Some(id) => vfs.detached_as(id, nameless.clone()),
+                    None => vfs.detached(nameless.clone()),
+                };
+                (nameless, root)
+            });
         }
         (vfs, rdinit)
     });
@@ -583,12 +589,7 @@ pub fn unnamed(name: &[u8], perm: u32, cred: &Cred) -> vfs::Result<Path> {
 fn memory_files() -> &'static (Arc<Tmpfs>, Path) {
     MEMFD.call_once(|| {
         let fs = Tmpfs::unlimited(MEMFD_DEV, Arc::new(Kernel), 0o1777);
-        detached(vfs(), fs)
+        let root = vfs().detached(fs.clone());
+        (fs, root)
     })
-}
-
-/// `fs` with its root, mounted nowhere.
-fn detached(vfs: &Vfs, fs: Arc<Tmpfs>) -> (Arc<Tmpfs>, Path) {
-    let root = vfs.detached(fs.clone());
-    (fs, root)
 }

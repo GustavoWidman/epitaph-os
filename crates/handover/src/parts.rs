@@ -49,7 +49,7 @@ sections! {
     32 DiskFilesystem "disk filesystem" version 2,
     33 MemoryFilesystem "memory filesystem" version 1,
     37 KernelFilesystem "kernel filesystem" version 1,
-    38 MountedFilesystem "mounted filesystem" version 1,
+    38 MountedFilesystem "mounted filesystem" version 2,
     39 NamedFile "named file" version 1,
     40 Mount "mount" version 1,
     41 NextNumbers "next numbers" version 1,

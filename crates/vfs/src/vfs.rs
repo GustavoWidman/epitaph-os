@@ -14,7 +14,7 @@ use crate::directories::{in_turn, Held, Wait};
 use crate::file::{AccessMode, DeviceUse, OpenFile, SpecialFiles};
 use crate::flags::settle_names;
 use crate::inode::same_inode;
-use crate::mount::{cover, Mount, MountFlags, Mounted};
+use crate::mount::{self, cover, Mount, MountFlags, Mounted};
 use crate::mount_ns::{MountNs, NewMount};
 use crate::notify::{self, Happened};
 use crate::path::Path;
@@ -157,9 +157,14 @@ impl Vfs {
     /// The root of `fs` mounted nowhere in the tree, for files the kernel
     /// makes without a name, such as those of `memfd_create`.
     pub fn detached(&self, fs: Arc<dyn FileSystem>) -> Path {
+        self.detached_as(mount::next_id(), fs)
+    }
+
+    /// The same with the id that the mount had under the last kernel.
+    pub fn detached_as(&self, id: u64, fs: Arc<dyn FileSystem>) -> Path {
         let flags = MountFlags::NOSUID | MountFlags::NODEV;
         let (fs, root) = Mounted::new(fs, NewMount::default());
-        Mount::new(fs, root, flags, true).root_path()
+        Mount::numbered(id, fs, root, flags, true).root_path()
     }
 
     /// Shows the root of every mount of every namespace, as

@@ -87,6 +87,13 @@ impl Arrived {
         mounted.map(|mounted| &mounted.fs)
     }
 
+    /// The id of the mount that the last kernel had for itself, if somebody has
+    /// a file of it.
+    pub fn internal_mount(&self) -> Option<u64> {
+        let mut mounted = self.names.mounted.iter();
+        mounted.find_map(|(part, _)| part.internal)
+    }
+
     /// The location that the last kernel had at `place`.
     pub fn path(&mut self, place: &Place, files: &dyn Files) -> Result<Path, Why> {
         locate(place, &mut self.names, &self.mounts, files)
@@ -115,7 +122,7 @@ impl Names {
         if let Some(made) = made {
             return Ok((made.clone(), part.filesystem));
         }
-        let mounted = match part.is_internal {
+        let mounted = match part.internal.is_some() {
             true => {
                 let root = files.internal(part.filesystem);
                 root.ok_or(Why::Value(NO_FILESYSTEM))?.mount.fs.clone()

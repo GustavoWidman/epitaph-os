@@ -1010,7 +1010,7 @@ fn names_lead_to_files() {
 
 #[test]
 fn mounts_make_a_tree() {
-    let cases: [(&str, Damage); 25] = [
+    let cases: [(&str, Damage); 27] = [
         ("mount: numbers out of order", |record| {
             record.mounts.swap(1, 2)
         }),
@@ -1052,6 +1052,9 @@ fn mounts_make_a_tree() {
         ("mount: an id that is there twice", |record| {
             record.mounts[1].id = 0
         }),
+        ("mount: an id that is there twice", |record| {
+            record.mounted_filesystems[3].internal = Some(22)
+        }),
         ("mount: a mount before the one below", |record| {
             place(record).mount = 2
         }),
@@ -1071,6 +1074,9 @@ fn mounts_make_a_tree() {
         }),
         ("next numbers: a number that is taken", |record| {
             next(record).mount = 24
+        }),
+        ("next numbers: a number that is taken", |record| {
+            record.mounted_filesystems[3].internal = Some(next(record).mount)
         }),
         ("next numbers: a number that is taken", |record| {
             next(record).group = 6

@@ -272,6 +272,11 @@ impl Arrived {
         self.tree.as_ref().map(places::Arrived::namespace)
     }
 
+    /// The id of the mount of files without a name, if somebody has one.
+    pub fn internal_mount(&self) -> Option<u64> {
+        self.tree.as_ref()?.internal_mount()
+    }
+
     /// The file with this number in the filesystem with that one.
     pub fn file(&self, filesystem: u32, inode: u64) -> Result<Watched, Why> {
         let tree = self.tree.as_ref();
