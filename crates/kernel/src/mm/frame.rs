@@ -555,6 +555,7 @@ fn alloc_frame_once(purpose: Purpose) -> Option<PhysAddr> {
     };
     let frame = PhysAddr::from_pfn(pfn as usize);
     page_info(frame).refcount.store(1, Ordering::Release);
+    note_taken(1);
     Some(frame)
 }
 
@@ -564,6 +565,7 @@ pub(super) fn take_at_hand() -> Option<PhysAddr> {
     cache::count_cached(-1);
     let frame = PhysAddr::from_pfn(pfn as usize);
     page_info(frame).refcount.store(1, Ordering::Release);
+    note_taken(1);
     Some(frame)
 }
 
@@ -580,7 +582,17 @@ fn allocate(
     }
     let pfn = take(&mut lists, order)?;
     note_shortage(lists);
+    note_taken(1 << order);
     Some(PhysAddr::from_pfn(pfn))
+}
+
+/// Somebody has `count` more frames, or fewer if it is negative.
+#[inline]
+fn note_taken(count: isize) {
+    #[cfg(feature = "handover")]
+    super::taken::note(count);
+    #[cfg(not(feature = "handover"))]
+    let _ = count;
 }
 
 /// Has the thread that took frames see to it that the machine has some left.
@@ -641,6 +653,7 @@ fn release(pfn: usize, order: usize) {
     }
     info.object.store(0, Ordering::Relaxed);
     info.prev.store(NO_PFN, Ordering::Relaxed);
+    note_taken(-(1 << order));
     if order == 0 {
         let cached = cache::with_frames(|frames| {
             if !frames.push(pfn as u32) {

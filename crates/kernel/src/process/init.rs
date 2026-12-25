@@ -20,12 +20,14 @@ use crate::{
     cgroup::memory,
     cmdline, epoll,
     exec::{self, Strings},
-    fanotify, fs, inotify, log,
-    mm::paging::MapError,
+    fanotify, fs, inotify,
+    kexec::programs::pages_to_make,
+    log,
+    mm::{self, paging::MapError, PAGE_SIZE},
     namespace::{Identity, Namespaces},
     percpu::CpuSet,
     sched::{self, Task},
-    vdso,
+    time, vdso,
 };
 
 const INIT_ENV: [&[u8]; 3] = [b"PATH=/bin:/sbin", b"HOME=/root", b"TERM=vt100"];
@@ -91,20 +93,41 @@ fn start_first(left: Option<Record>, vfs: &Vfs, rdinit: Option<&'static str>) {
 /// Has the processes go on that the last kernel left in `record`. There is no
 /// way back: their memory is nowhere else.
 fn go_on(record: Record, vfs: &Vfs) {
-    // Each frame has one owner so far, for whoever asks for it.
-    let mut own = |frame, kind| memory::charge(frame, kind);
-    let arrived = match arrive::all(&record, vfs, &mut own) {
-        Ok(arrived) => arrived,
-        Err(error) => crate::fail(format_args!("cannot go on with the programs: {error}")),
+    let start = time::now();
+    let make = || {
+        // Each frame has one owner so far, for whoever asks for it.
+        let mut own = |frame, kind| memory::charge(frame, kind);
+        let arrived = match arrive::all(&record, vfs, &mut own) {
+            Ok(arrived) => arrived,
+            Err(error) => crate::fail(format_args!("cannot go on with the programs: {error}")),
+        };
+        vdso::keep(arrived.objects.kept());
+        pid::set_next(record.machine.next_pid);
+        arrived.enter(&record)
     };
-    vdso::keep(arrived.objects.kept());
-    pid::set_next(record.machine.next_pid);
-    let threads = arrived.enter(&record);
+    #[cfg(feature = "handover")]
+    let (threads, taken) = mm::taken::by(make);
+    #[cfg(not(feature = "handover"))]
+    let threads = make();
+    let took = time::now().saturating_duration_since(start);
+    let left = mm::stats().free_bytes;
+    let counted = pages_to_make(&record) * PAGE_SIZE as u64;
     log!(
         Info,
-        "Epitaph goes on with {} processes and {} threads",
+        "Epitaph goes on with {} processes and {} threads, made in {} us, \
+         with {} KiB counted for them and {} KiB left",
         record.processes.len(),
-        threads.len()
+        threads.len(),
+        took.as_micros(),
+        counted / 1024,
+        left / 1024
+    );
+    #[cfg(feature = "handover")]
+    log!(
+        Info,
+        "Epitaph took {} of {} KiB to make them",
+        taken * PAGE_SIZE / 1024,
+        counted / 1024
     );
     drop(record);
     threads.iter().for_each(sched::wake);

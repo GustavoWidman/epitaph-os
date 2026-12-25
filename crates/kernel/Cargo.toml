@@ -24,8 +24,9 @@ kcov = []
 check-heap = []
 # Another layout of what the kernel keeps for itself (the notes on frames, the
 # marks of mappings and the vDSO), to show that programs go on between two
-# builds that differ. With `epitaph.handover` on its command line it can also
-# leave no programs, or a damaged bitmap. For the kexec boot.
+# builds that differ. It also says how much memory it took to make the programs,
+# and with `epitaph.handover` on its command line it can leave none, or a damaged
+# bitmap. For the kexec boot.
 handover = []
 
 [dependencies]

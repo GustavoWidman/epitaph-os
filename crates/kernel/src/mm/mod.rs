@@ -16,6 +16,8 @@ mod row;
 mod scattered;
 pub mod stack;
 pub mod swap;
+#[cfg(feature = "handover")]
+pub mod taken;
 pub mod tally;
 pub mod tlb;
 pub mod user;

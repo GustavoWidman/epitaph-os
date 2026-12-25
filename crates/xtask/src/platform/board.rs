@@ -1,5 +1,5 @@
-//! The boards of QEMU's that a console script can ask for instead of the
-//! usual one of `aarch64`.
+//! The boards of QEMU's that a test can ask for instead of the usual one of
+//! its architecture. A console script names one for `aarch64`.
 
 use std::fs;
 use std::path::Path;
@@ -18,6 +18,9 @@ pub(crate) enum Board {
     /// `sbsa-ref`, which has its devices where no other board has them, and
     /// whose firmware makes its tables.
     SbsaRef,
+    /// `q35` with all memory but 512 MiB above 4 GiB, where the usual one has
+    /// none if it has less than 2.75 GiB.
+    HighMemory,
 }
 
 impl Board {
@@ -38,6 +41,7 @@ impl Board {
             Self::Unknown => "virt,gic-version=3,x-oem-id=NOBODY",
             Self::Screen => "virt,gic-version=3",
             Self::SbsaRef => "sbsa-ref",
+            Self::HighMemory => "q35,max-ram-below-4g=512M",
         }
     }
 
