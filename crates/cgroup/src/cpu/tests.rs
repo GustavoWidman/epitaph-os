@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, sync::Arc, vec::Vec};
+use std::{collections::BTreeMap, iter, sync::Arc, vec::Vec};
 
 use abi::Errno;
 use sched::{
@@ -13,11 +13,15 @@ struct Shared {
     id: Id,
     above: Option<G>,
     share: Share,
+    seats: [Seat<Shared>; 2],
 }
 
 type G = Arc<Shared>;
 
-impl Group for Shared {
+// SAFETY: nothing changes `above` and `seats`, which are the group's own.
+unsafe impl Group for Shared {
+    type Task = Task;
+
     fn id(&self) -> Id {
         self.id
     }
@@ -29,6 +33,10 @@ impl Group for Shared {
     fn share(&self) -> &Share {
         &self.share
     }
+
+    fn seat(&self, cpu: u32) -> &Seat<Shared> {
+        &self.seats[cpu as usize]
+    }
 }
 
 fn group(id: Id, above: Option<&G>, weight: u32) -> G {
@@ -36,6 +44,7 @@ fn group(id: Id, above: Option<&G>, weight: u32) -> G {
         id,
         above: above.cloned(),
         share: Share::new(weight * TASK_SHARES / 100),
+        seats: [Seat::new(), Seat::new()],
     })
 }
 
@@ -105,7 +114,7 @@ fn idler(group: Option<&G>, number: usize) -> Task {
     }
 }
 
-type Queue = RunQueue<Shared, Task>;
+type Queue = RunQueue<Shared>;
 
 fn add(queue: &mut Queue, task: Arc<Task>) {
     queue.join(task.group.as_ref(), &task);
@@ -381,7 +390,7 @@ fn a_group_that_sleeps_often_gets_no_more_than_its_part() {
 #[test]
 fn a_group_weighs_where_its_tasks_are() {
     let (a, b) = (group(2, None, 100), group(3, None, 100));
-    let mut queues = [Queue::new(0), Queue::new(0)];
+    let mut queues = [Queue::new(0), Queue::new(1)];
     // Three of the tasks of `a` are elsewhere.
     for number in 0..3 {
         add(&mut queues[1], Arc::new(busy(Some(&a), number)));
@@ -491,8 +500,8 @@ fn a_task_is_found_in_its_group_and_a_group_is_let_go() {
     let found = queue.remove(Some(&a), |task| task.number == 7);
     assert_eq!(found.map(|task| task.number), Some(7));
     assert!(queue.is_empty());
-    queue.forget(a.id());
-    queue.forget(b.id());
+    queue.forget(&a);
+    queue.forget(&b);
     assert_eq!((Arc::strong_count(&a), Arc::strong_count(&b)), (1, 1));
 }
 
@@ -784,4 +793,126 @@ fn many_groups_are_looked_at_in_turn() {
         .map(|(number, group)| Arc::new(busy(Some(group), number)))
         .collect();
     assert_eq!(queues[0].load(), level_of(&here, &groups, None));
+}
+
+/// A queue where `count` groups have a busy task each, and those groups.
+fn many_groups(count: usize) -> (Queue, Vec<G>) {
+    let groups: Vec<G> = (0..count)
+        .map(|number| group(2 + number as Id, None, 100))
+        .collect();
+    let mut queue = Queue::new(0);
+    for (number, group) in groups.iter().enumerate() {
+        add(&mut queue, Arc::new(busy(Some(group), number)));
+    }
+    (queue, groups)
+}
+
+#[test]
+fn looks_get_to_every_one_of_many_groups() {
+    const GROUPS: usize = 100;
+    let (mut queue, groups) = many_groups(GROUPS);
+    assert_eq!(queue.load(), (GROUPS as u64) << 20);
+    for group in &groups {
+        group.share.set(2 * TASK_SHARES);
+    }
+    assert!(queue.load() < (2 * GROUPS as u64) << 20);
+    assert_eq!(queue.load(), (2 * GROUPS as u64) << 20);
+    for number in [GROUPS - 1, 0, GROUPS / 2] {
+        let mut looks = (0..2).map(|_| queue.take_lighter(u64::MAX, |task| task.number == number));
+        let taken = looks.find_map(|taken| taken).unwrap();
+        assert_eq!(taken.number, number);
+    }
+}
+
+#[test]
+fn groups_go_while_others_are_looked_at() {
+    let (mut queue, groups) = many_groups(100);
+    // One goes after each look, so that some look was to begin with it.
+    for (number, group) in groups.iter().enumerate() {
+        queue.load();
+        queue.take_lighter(0, |_| true);
+        assert!(queue.remove(Some(group), |_| true).is_some());
+        assert!(queue.forget(group).is_some());
+        assert_eq!(queue.len(), 99 - number);
+        assert_eq!(Arc::strong_count(group), 1);
+    }
+    assert_eq!(queue.load(), 0);
+}
+
+#[test]
+fn a_task_is_found_however_the_groups_branch() {
+    let mut groups = std::vec![group(2, None, 100)];
+    // Each has two below it.
+    for number in 1..31 {
+        let above = groups[(number - 1) / 2].clone();
+        groups.push(group(2 + number as Id, Some(&above), 100));
+    }
+    let mut queue = Queue::new(0);
+    for (number, group) in groups.iter().enumerate() {
+        add(&mut queue, Arc::new(busy(Some(group), number)));
+    }
+    add(&mut queue, Arc::new(busy(None, 31)));
+    for number in 0..32 {
+        let found = queue.find(|task| task.number == number);
+        assert_eq!(found.map(|task| task.number), Some(number));
+    }
+    assert!(queue.find(|_| false).is_none());
+    let mut stolen: Vec<usize> = iter::from_fn(|| queue.steal(|_| true))
+        .map(|task| task.number)
+        .collect();
+    stolen.sort();
+    assert!(stolen.into_iter().eq(0..32));
+}
+
+#[test]
+fn a_deep_group_comes_and_goes() {
+    const DEPTH: usize = 1000;
+    let mut groups = std::vec![group(2, None, 100)];
+    for number in 1..DEPTH {
+        let above = groups[number - 1].clone();
+        groups.push(group(2 + number as Id, Some(&above), 100));
+    }
+    let mut queue = Queue::new(0);
+    for _ in 0..2 {
+        // The groups above get their places before the lowest does.
+        for at in [DEPTH / 2, DEPTH - 1] {
+            add(&mut queue, Arc::new(busy(Some(&groups[at]), at)));
+        }
+        let first = queue.pop(0).unwrap();
+        let group = first.group.clone();
+        queue.charge(group.as_ref(), &first, MS);
+        let second = queue.pop(0).unwrap();
+        assert!(queue.goes_before(
+            (second.group.as_ref(), &second),
+            (first.group.as_ref(), &first)
+        ));
+        for task in [first, second] {
+            queue.leave(task.group.as_ref(), &task);
+        }
+        for group in groups.iter().rev() {
+            assert_eq!(queue.count(group), 0);
+            assert!(queue.forget(group).is_some());
+        }
+    }
+    assert_eq!(Arc::strong_count(&groups[DEPTH - 1]), 1);
+}
+
+#[test]
+#[should_panic = "a group in use is let go"]
+fn a_group_stays_while_one_below_does() {
+    let above = group(2, None, 100);
+    let below = group(3, Some(&above), 100);
+    let mut queue = Queue::new(0);
+    assert!(queue.remove(Some(&below), |_| true).is_none());
+    queue.forget(&above);
+}
+
+#[test]
+#[should_panic = "another queue has the group's seat"]
+fn a_seat_is_in_one_queue() {
+    let a = group(2, None, 100);
+    let mut queues = [Queue::new(0), Queue::new(0)];
+    for queue in &mut queues {
+        queue.remove(Some(&a), |_| true);
+    }
 }

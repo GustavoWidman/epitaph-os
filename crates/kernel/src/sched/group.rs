@@ -24,7 +24,7 @@ use core::{
 
 use ::pressure::{Cpu as Pressure, Watch};
 use cgroup::{
-    cpu::{Pool, Settings, Share, SLICE as PORTION},
+    cpu::{Pool, Seat, Settings, Share, SLICE as PORTION},
     Id,
 };
 
@@ -77,6 +77,8 @@ struct Part {
     left: AtomicI64,
     /// The pressure of the group and those below it here.
     pressure: Pressure,
+    /// What the CPU's run queue has of it.
+    seat: Seat<Group>,
 }
 
 struct Budget {
@@ -112,6 +114,7 @@ impl Group {
             time: Counter::new(),
             left: AtomicI64::new(0),
             pressure: Pressure::new(),
+            seat: Seat::new(),
         };
         Arc::new(Group {
             id,
@@ -238,7 +241,8 @@ impl Group {
             above.gone.lock().add(self.time());
         }
         for cpu in percpu::all() {
-            cpu.sched.lock().queue.forget(self.id);
+            let forgotten = cpu.sched.lock().queue.forget(self);
+            drop(forgotten);
         }
     }
 
@@ -326,7 +330,11 @@ impl Expiry for Group {
     }
 }
 
-impl cgroup::cpu::Group for Group {
+// SAFETY: nothing changes `above` and `parts` before the group goes, and the
+// seats in those are the group's own.
+unsafe impl cgroup::cpu::Group for Group {
+    type Task = Task;
+
     fn id(&self) -> Id {
         self.id
     }
@@ -337,6 +345,10 @@ impl cgroup::cpu::Group for Group {
 
     fn share(&self) -> &Share {
         &self.share
+    }
+
+    fn seat(&self, cpu: u32) -> &Seat<Group> {
+        &self.parts[cpu as usize].seat
     }
 }
 
