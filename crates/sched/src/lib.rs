@@ -2,20 +2,20 @@
 //! threads and who may set them, the queue of real-time tasks, the priorities
 //! of I/O, when idle CPUs leave those of the host to others, the time that the
 //! host takes, and whether a CPU still has the registers of a thread. And lines
-//! of those that wait, and of those that sleep until a time.
+//! of those that wait, and what is due at a time.
 
 #![no_std]
 
 extern crate alloc;
 
 mod gate;
+pub mod heap;
 pub mod ioprio;
 mod load;
 mod policy;
 pub mod pv_time;
 mod realtime;
 mod registers;
-pub mod sleepers;
 mod spell;
 mod steal;
 pub mod waiters;

@@ -11,7 +11,7 @@ use ::{
     cgroup::cpu::Standing,
     order::store_first,
     sched::{
-        sleepers::{self, Sleeper},
+        heap,
         waiters::{Link, Waiter},
         Rank, Scheduling,
     },
@@ -167,7 +167,7 @@ pub struct Task {
     /// [`super::WaitQueue`].
     link: Link<Task>,
     /// Its place among those that sleep until a time.
-    pub(super) sleeps: sleepers::Place<Task, Due>,
+    pub(super) sleeps: heap::Place<Task, Due>,
     /// The control group the task is in, if not the root.
     place: IrqSpinLock<Option<Place>>,
     /// Whether there is a `place`, so that a task without one takes no
@@ -192,15 +192,6 @@ unsafe impl Sync for Task {}
 impl Waiter for Task {
     fn link(&self) -> &Link<Task> {
         &self.link
-    }
-}
-
-// SAFETY: the place is the task's own.
-unsafe impl Sleeper for Task {
-    type Key = Due;
-
-    fn place(&self) -> &sleepers::Place<Task, Due> {
-        &self.sleeps
     }
 }
 
@@ -264,7 +255,7 @@ impl Task {
             queued: Queued::new(),
             busy: AtomicBool::new(false),
             link: Link::new(),
-            sleeps: sleepers::Place::new(),
+            sleeps: heap::Place::new(),
             place: IrqSpinLock::new(None),
             placed: AtomicBool::new(false),
             stalls: Stalls::new(),
@@ -308,7 +299,7 @@ impl Task {
             queued: Queued::new(),
             busy: AtomicBool::new(false),
             link: Link::new(),
-            sleeps: sleepers::Place::new(),
+            sleeps: heap::Place::new(),
             place: IrqSpinLock::new(None),
             placed: AtomicBool::new(false),
             stalls: Stalls::new(),
