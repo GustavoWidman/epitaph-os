@@ -816,7 +816,7 @@ fn liburing_tests(target: Target) -> Result<PathBuf, String> {
     nix_store::build(&format!("liburing-tests-{}", target.as_str()))
 }
 
-const DISK_PROGRAMS: [&str; 10] = [
+const DISK_PROGRAMS: [&str; 11] = [
     "crash",
     "pressure",
     "out_of_memory",
@@ -827,6 +827,7 @@ const DISK_PROGRAMS: [&str; 10] = [
     "kexec",
     "goes_on",
     "family",
+    "disks_again",
 ];
 
 /// What the replay boots run, on the disk of the xfstests boot, which has

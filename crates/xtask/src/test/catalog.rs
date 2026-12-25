@@ -759,7 +759,7 @@ impl Image {
             Self::Kexec => KEXEC_TESTS
                 .iter()
                 .map(|test| format!("kexec::{test}"))
-                .chain([DAMAGE_TEST, PROGRAM_TEST, FAMILY_TEST].map(str::to_string))
+                .chain([DAMAGE_TEST, PROGRAM_TEST, FAMILY_TEST, DISKS_TEST].map(str::to_string))
                 .collect(),
             Self::Swap => SWAP_TESTS
                 .iter()
@@ -1041,10 +1041,12 @@ fn swap_run(variable: &str) -> Option<String> {
 }
 
 /// The tests of the kexec boot that have a machine of their own: one whose
-/// last kernel must stop, and two whose programs go on under each.
+/// last kernel must stop, two whose programs go on under each, and one whose
+/// disks change.
 pub(super) const DAMAGE_TEST: &str = "kexec::damage";
 pub(super) const PROGRAM_TEST: &str = "kexec::program";
 pub(super) const FAMILY_TEST: &str = "kexec::family";
+pub(super) const DISKS_TEST: &str = "kexec::disks_again";
 
 /// What `/libexec/kexec` looks at once the last kernel has started.
 const KEXEC_TESTS: [&str; 8] = [
@@ -1056,7 +1058,7 @@ pub(crate) const KEXEC_DISKS: [(DiskDevice, u64); 4] = [
     (DiskDevice::VirtioScsi, 16),
     (DiskDevice::Nvme, 17),
     (DiskDevice::Sata, 18),
-    (DiskDevice::Usb, 19),
+    (DiskDevice::Usb, 15),
 ];
 
 /// The cases of `/libexec/swap` that the swap boot runs, in order.

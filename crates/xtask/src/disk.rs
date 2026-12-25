@@ -639,6 +639,19 @@ fn filesystem(image: &Path) -> Result<String, String> {
     Ok(format!("{}?offset={GPT_BYTES}", path_as_str(image)?))
 }
 
+/// Makes an empty ext4 filesystem of `bytes` bytes in the new file `image`.
+pub(crate) fn make_small(image: &Path, bytes: u64) -> Result<(), String> {
+    let journal = format!("size={EMPTY_JOURNAL_MIB}");
+    make_filesystem(image, 0, bytes, &Tree::default(), &["-J", &journal]).map(drop)
+}
+
+/// Checks the ext4 filesystem in the file `image` from `offset` on, which was
+/// unmounted.
+pub(crate) fn fsck_at(image: &Path, offset: u64) -> Result<(), String> {
+    let fs = format!("{}?offset={offset}", path_as_str(image)?);
+    e2fsck(&fs, "-fn", &[0])
+}
+
 /// A read-only fsck skips journal replay and can succeed on an unclean
 /// shutdown. Check s_feature_incompat in the primary ext4 superblock too.
 pub(crate) fn fsck(image: &Path) -> Result<(), String> {
