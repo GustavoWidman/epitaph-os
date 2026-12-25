@@ -378,8 +378,8 @@ mod tests {
             count(|costs| costs.mapping = 1),
             lens(&mut record.spaces.iter().map(|space| space.mappings.len()))
         );
-        // One is mapped and not open.
-        let files = record.files.len() as u64 + 1;
+        // Two are mapped.
+        let files = record.files.len() as u64 + 2;
         assert_eq!(count(|costs| costs.file = 1), files);
         let locks = lens(&mut record.locks.iter().map(|own| own.locks.len()));
         assert_eq!(count(|costs| costs.lock = 1), locks);

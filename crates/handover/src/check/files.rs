@@ -1,14 +1,15 @@
-//! Whether what is about open files names what is there, and whether the locks
-//! on a file and the watches of an instance are in order.
+//! Whether what is about open files names what is there, whether the locks on a
+//! file and the watches of an instance are in order, and whether whoever stores to
+//! a file through a mapping may.
 
 use super::{
     each, exists, find, mounts::is_disk_or_memory, Checked, NO_CREDENTIALS, NO_EPOLL, NO_FILE,
-    NO_PROCESS, NO_TERMINAL, NO_THREAD, SIGNALS,
+    NO_OBJECT, NO_PROCESS, NO_TERMINAL, NO_THREAD, SIGNALS,
 };
 use crate::{
     parts::{
-        Event, File, Heard, Hearer, Lease, Lock, Locks, Node, Notice, To, Unread, Watch, Watcher,
-        Watches,
+        Contents, Event, File, Heard, Hearer, Lease, Lock, Locks, MappedFile, Mapping, Node,
+        Notice, Protection, To, Unread, Watch, Watcher, Watches,
     },
     section::Section,
     Error, Record, Why,
@@ -16,6 +17,10 @@ use crate::{
 
 /// The last byte that a lock may have.
 const LAST_BYTE: u64 = i64::MAX as u64;
+/// `O_ACCMODE` and `O_RDWR`, which a file has to be open with for a mapping that
+/// takes stores.
+const ACCESS: u32 = 0o3;
+const READ_AND_WRITE: u32 = 0o2;
 /// The highest number of an error.
 const ERRORS: u32 = 4095;
 /// All `IN_*` of an event that a watch may ask for.
@@ -59,9 +64,47 @@ pub fn check(record: &Record) -> Result<(), Error> {
         return Err(Why::Value("events out of order").of(Heard::NAME));
     }
     each(&record.unread, |own| check_text(record, own))?;
-    match record.unread.is_sorted_by_key(|own| own.file) {
-        true => Ok(()),
-        false => Err(Why::Value("texts out of order").of(Unread::NAME)),
+    if !record.unread.is_sorted_by_key(|own| own.file) {
+        return Err(Why::Value("texts out of order").of(Unread::NAME));
+    }
+    each(&record.mapped_files, |mapped| check_mapped(record, mapped))?;
+    let rise = |one: &MappedFile, next: &MappedFile| one.object < next.object;
+    if !record.mapped_files.is_sorted_by(rise) {
+        return Err(Why::Value("objects out of order").of(MappedFile::NAME));
+    }
+    each(&record.spaces, |space| {
+        let mut shared = space.mappings.iter().filter(|mapping| mapping.is_shared);
+        shared.try_for_each(|mapping| check_shared(record, mapping))
+    })
+}
+
+fn check_mapped(record: &Record, mapped: &MappedFile) -> Checked {
+    let object = find(&record.objects, |at| at.number, mapped.object).ok_or(NO_OBJECT)?;
+    let Contents::File(place) = &object.contents else {
+        return Err("an object of no file");
+    };
+    let file = find(&record.files, |at| at.number, mapped.file).ok_or(NO_FILE)?;
+    match &file.to {
+        To::Node(node) if node.place == *place => {}
+        _ => return Err("a file at another place than its object"),
+    }
+    match mapped.takes_stores && file.flags & ACCESS != READ_AND_WRITE {
+        true => Err("stores to a file that is not open for them"),
+        false => Ok(()),
+    }
+}
+
+/// `mapping` is one that others see the stores of.
+fn check_shared(record: &Record, mapping: &Mapping) -> Checked {
+    let object = find(&record.objects, |at| at.number, mapping.object).ok_or(NO_OBJECT)?;
+    if !matches!(object.contents, Contents::File(_)) {
+        return Ok(());
+    }
+    let through = find(&record.mapped_files, |at| at.object, mapping.object);
+    let through = through.ok_or("a shared mapping of a file that is not open")?;
+    match mapping.protection.contains(Protection::WRITE) && !through.takes_stores {
+        true => Err("stores to a file that takes none"),
+        false => Ok(()),
     }
 }
 

@@ -76,6 +76,7 @@ sections! {
     44 Watches "watches" version 1,
     45 Heard "events of watches" version 1,
     46 Unread "unread text" version 1,
+    47 MappedFile "mapped file" version 1,
     9 Process "process" version 3,
     10 Thread "thread" version 3,
     23 ProcessTimer "timer" version 1,
