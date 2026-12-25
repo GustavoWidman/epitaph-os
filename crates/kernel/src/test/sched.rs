@@ -154,6 +154,7 @@ pub(super) const TESTS: &[Test] = &[
     ("quota_of_a_moved_task", quota_of_a_moved_task),
     ("quota_of_a_stolen_task", quota_of_a_stolen_task),
     ("many_timers", many_timers),
+    ("steps_of_the_wall_clock", steps_of_the_wall_clock),
     ("pressure_states", pressure_states),
     ("pressure_idle_wakes", pressure_idle_wakes),
     ("io_waits_count", io_waits_count),
@@ -732,6 +733,23 @@ fn no_yield_while_blocked() -> TestResult {
         looks(&|look| _ = sched::sleep_until_woken(soon(), look)),
         "a sleep until woken",
     )
+}
+
+/// A program that sets the wall clock ahead by some time has it ahead by
+/// exactly that, however long the call takes, and back where it was after the
+/// opposite.
+fn steps_of_the_wall_clock() -> TestResult {
+    const HOUR: i128 = 3_600_000_000_000;
+    let before = i128::from(time::params().wall_offset);
+    for nanos in [HOUR, 1, 333_333] {
+        time::wall::step(nanos).map_err(|_| "the clock was not set ahead")?;
+        let ahead = i128::from(time::params().wall_offset) - before;
+        time::wall::step(-nanos).map_err(|_| "the clock was not set back")?;
+        check(ahead == nanos, "the clock went ahead by something else")?;
+        let after = i128::from(time::params().wall_offset);
+        check(after == before, "the clock did not come back")?;
+    }
+    Ok(())
 }
 
 /// Timers beyond those a CPU keeps at hand run in order, and those taken back

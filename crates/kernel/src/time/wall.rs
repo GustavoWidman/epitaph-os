@@ -177,7 +177,12 @@ impl State {
     /// Sets the clock to `wall`, in nanoseconds. `EINVAL` before the boot
     /// would have been in 1970, or for a time in the far future.
     fn set(&mut self, wall: i128) -> Result<(), Errno> {
-        let offset = wall - i128::from(now().as_nanos());
+        self.set_ahead(wall - i128::from(now().as_nanos()))
+    }
+
+    /// Sets the clock ahead of the monotonic one by `offset` nanoseconds.
+    fn set_ahead(&mut self, offset: i128) -> Result<(), Errno> {
+        let wall = i128::from(now().as_nanos()) + offset;
         if wall / NANOS > LAST_SECOND.into() || offset < 0 {
             return Err(Errno::EINVAL);
         }
@@ -309,7 +314,8 @@ pub fn step(nanos: i128) -> Result<(), Errno> {
 
 impl State {
     fn step(&mut self, nanos: i128) -> Result<(), Errno> {
-        self.set(realtime().as_nanos() as i128 + nanos)
+        // Not from what the clock reads: it goes on until it is set.
+        self.set_ahead(i128::from(params().wall_offset) + nanos)
     }
 }
 
