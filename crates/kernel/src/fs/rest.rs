@@ -438,6 +438,7 @@ pub(super) fn part_on(device: &Arc<BlockDevice>) -> Result<DiskFilesystem, Errno
         source: bytes_of(&[])?,
         options: bytes_of(&[])?,
         unnamed: Vec::new(),
+        fat: None,
     })
 }
 

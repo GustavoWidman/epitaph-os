@@ -642,6 +642,7 @@ fn disk_filesystem() -> DiskFilesystem {
         source: bytes(b"/dev/vda1"),
         options: bytes(b"nogrpid,bsddf,discard,resuid=0,resgid=7"),
         unnamed: vec![file(12, 0x1234_5678, false), file(4097, 0, true)],
+        fat: None,
     }
 }
 

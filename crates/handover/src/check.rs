@@ -9,8 +9,8 @@ use alloc::vec::Vec;
 use crate::{
     order::sort_by_key,
     parts::{
-        Address, Clock, Contents, Countdown, Descriptors, DiskFilesystem, File, GoesOn, Gone,
-        Handlers, Host, Interest, Interests, Life, Mapping, News, Owner, Phase, Pipe, Place,
+        Address, Clock, Contents, Countdown, Descriptors, DiskFilesystem, FatVolume, File, GoesOn,
+        Gone, Handlers, Host, Interest, Interests, Life, Mapping, News, Owner, Phase, Pipe, Place,
         PortShare, Process, ProcessTimer, Run, RunMarks, Runs, Setting, Space, TcpConnection,
         TcpEnds, TcpLife, TcpSocket, TcpStage, Thread, TimerClock, TimerTells, To, Worker,
     },
@@ -743,9 +743,30 @@ fn check_filesystem(filesystem: &DiskFilesystem) -> Checked {
         return Err("a partition that is none");
     }
     let files = &filesystem.unnamed;
-    match files.is_sorted_by(|one, next| one.inode < next.inode) {
+    if !files.is_sorted_by(|one, next| one.inode < next.inode) {
+        return Err("files out of order");
+    }
+    let Some(fat) = &filesystem.fat else {
+        return Ok(());
+    };
+    match filesystem.is_frozen || !files.is_empty() {
+        true => Err("a FAT volume with what none has"),
+        false => check_fat(fat),
+    }
+}
+
+fn check_fat(fat: &FatVolume) -> Checked {
+    let files = &fat.files;
+    if !files.is_sorted_by(|one, next| one.position < next.position) {
+        return Err("files out of order");
+    }
+    let mut inodes: Vec<u64> = list_of(files.len()).map_err(|_| "too many files")?;
+    inodes.extend(files.iter().map(|file| file.inode));
+    sort_by_key(&mut inodes, |inode| *inode);
+    let is_known = |inode: &u64| (2..=fat.last_inode).contains(inode);
+    match inodes.is_sorted_by(|one, next| one < next) && inodes.iter().all(is_known) {
         true => Ok(()),
-        false => Err("files out of order"),
+        false => Err("no such numbers"),
     }
 }
 

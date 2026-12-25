@@ -46,7 +46,7 @@ sections! {
     1 Machine "machine" version 3,
     2 Clock "clock" version 2,
     16 Setting "setting" version 1,
-    32 DiskFilesystem "disk filesystem" version 2,
+    32 DiskFilesystem "disk filesystem" version 3,
     33 MemoryFilesystem "memory filesystem" version 2,
     37 KernelFilesystem "kernel filesystem" version 1,
     38 MountedFilesystem "mounted filesystem" version 2,
@@ -1021,9 +1021,10 @@ fields! {
         pub is_protected: bool,
         /// The length of the partition, or of the disk, in bytes.
         pub len: u64,
-        /// What the disk is known by: the CRC-32C of the superblock without
-        /// its last four bytes, and the sequence of the journal's next
-        /// transaction.
+        /// What the disk is known by. For ext4 it is the CRC-32C of the
+        /// superblock without its last four bytes, and the sequence of the
+        /// journal's next transaction. For FAT it is that sum of the boot
+        /// sector, and of the first table.
         pub superblock: u32,
         pub sequence: u32,
         pub is_read_only: bool,
@@ -1038,6 +1039,26 @@ fields! {
         pub options: Bytes,
         /// In the order of their numbers.
         pub unnamed: Vec<UnnamedFile>,
+        /// Of a FAT volume alone, and of each.
+        pub fat: Option<FatVolume>,
+    }
+
+    /// A FAT volume has no inode numbers on its disk: its files get theirs as
+    /// somebody looks for them.
+    pub struct FatVolume {
+        /// The size of the table that a kernel keeps in memory, in bytes.
+        pub table: u32,
+        /// The last number that a file got. The root has 1.
+        pub last_inode: u64,
+        /// Those that are in memory, in the order of their positions. Others
+        /// get another number.
+        pub files: Vec<NumberedFile>,
+    }
+
+    pub struct NumberedFile {
+        /// Where the volume has the entry with the short name, in bytes.
+        pub position: u64,
+        pub inode: u64,
     }
 
     /// A file without a name that somebody has open: a deleted one, or one from
@@ -1079,6 +1100,12 @@ impl Messages {
         let largest = Message::LEAST + Sender::LEAST + 253 * u32::LEAST + 128;
         (section::MOST_BYTES - 2 * u32::LEAST) / largest
     };
+}
+
+impl FatVolume {
+    /// The most files that one section has room for beside the names and
+    /// options of the volume, which take less than a tenth of it.
+    pub const MOST: usize = section::MOST_BYTES / 10 * 9 / NumberedFile::LEAST;
 }
 
 impl Runs {
