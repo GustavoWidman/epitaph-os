@@ -11,7 +11,7 @@ use abi::{FallocFlags, Seals, Timespec};
 use handover::parts::{Contents, MemoryFilesystem, Object};
 use handover::{Bytes, Record};
 use record::empty_record;
-use vfs::tmpfs::{Arrived, Keeper, Tmpfs, Tree};
+use vfs::tmpfs::{Arrived, Huge, Keeper, Tmpfs, Tree, HUGE_PAGE_SIZE};
 use vfs::{
     flags, Acl, AclKind, Acls, Cred, Dev, Errno, FileSystem, FileType, Host, Inode, Metadata,
     NewNode, NodeKind, Page, RenameMode, Result, SetAttr, WriteAt, PAGE_SIZE,
@@ -542,14 +542,42 @@ fn a_change_under_way_refuses() {
     leave(&fs, &[]);
 }
 
+/// It has the names and lengths of files, and what it was mounted with.
+#[test]
+fn a_tree_of_huge_pages_goes_on() {
+    let dev = Dev::new(0, 1);
+    for (inodes, most, least) in [(None, None, None), (Some(9), Some(0), Some(0))] {
+        let root = SetAttr {
+            perm: Some(0o1770),
+            uid: Some(5),
+            ..SetAttr::default()
+        };
+        let huge = Huge { most, least };
+        let fs = Tmpfs::hugetlbfs(dev, host(1000), &root, &Cred::root(), inodes, huge).unwrap();
+        file(&fs.root(), b"file")
+            .setattr(&SetAttr {
+                size: Some(2 * HUGE_PAGE_SIZE),
+                ..SetAttr::default()
+            })
+            .unwrap();
+        let left = leave(&fs, &[]);
+        let next = Arrived::build(&left.filesystem, &left.tree, host(77)).unwrap();
+        let next = next.filesystem();
+        let found = next.huge().map(|huge| (huge.most, huge.least));
+        assert_eq!(found, Some((most, least)));
+        assert_eq!(next.most_inodes(), inodes);
+        assert_eq!(next.name(), "hugetlbfs");
+        let len = next.root().lookup(b"file").unwrap().metadata().size;
+        assert_eq!(len, 2 * HUGE_PAGE_SIZE);
+        let root = next.root().metadata();
+        assert_eq!((root.perm, root.uid), (0o1770, 5));
+    }
+}
+
 #[test]
 fn what_is_no_tmpfs_is_refused() {
-    let (dev, root) = (Dev::new(0, 1), SetAttr::default());
-    let huge = Tmpfs::hugetlbfs(dev, host(1000), &root, &Cred::root(), None).unwrap();
-    let left = huge.leave(1, &[], &mut Tree::default(), &mut Kept::default());
-    assert_eq!(left.err(), Some(Errno::EOPNOTSUPP));
     let mut left = leave(&mounted(""), &[]);
-    left.filesystem.kind = Bytes(b"hugetlbfs".to_vec());
+    left.filesystem.kind = Bytes(b"another".to_vec());
     let next = Arrived::build(&left.filesystem, &left.tree, host(1000));
     assert_eq!(next.err(), Some("no such kind of filesystem"));
 }

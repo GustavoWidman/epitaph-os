@@ -242,6 +242,10 @@ impl Huge {
             &options.root,
             cred,
             options.inodes,
+            vfs::tmpfs::Huge {
+                most: options.size,
+                least: options.minimum,
+            },
         )?;
         Ok(Arc::new(Self { tree, options }))
     }

@@ -12,14 +12,14 @@ use core::sync::atomic::Ordering;
 use abi::Timespec;
 use handover::{
     parts::{
-        FileTime, Limit, MemoryAttribute, MemoryAttributes, MemoryFile, MemoryFilesystem,
-        MemoryInode, MemoryInodes, MemoryName, MemoryNames, MemoryNode,
+        FileTime, HugePages, Limit, MemoryAttribute, MemoryAttributes, MemoryFile,
+        MemoryFilesystem, MemoryInode, MemoryInodes, MemoryName, MemoryNames, MemoryNode,
     },
     section::MOST_BYTES,
     Bytes,
 };
 
-use super::{Body, Node, Options, Room, Shared, State, Tmpfs, INODE_SIZE};
+use super::{Body, Huge, Node, Options, Room, Shared, State, Tmpfs, INODE_SIZE};
 use crate::{Acl, Errno, FileType, Inode, Page, Result, NAME_MAX};
 
 /// The sections of any number of filesystems.
@@ -78,10 +78,8 @@ impl Tmpfs {
             uid,
             gid,
             noswap,
+            huge,
         } = self.options;
-        if *name == "hugetlbfs" {
-            return Err(Errno::EOPNOTSUPP);
-        }
         let limit = |room: &Room, one: u64| {
             let most = room.limit() / one;
             let is_usual = most == *usual_limit;
@@ -101,7 +99,7 @@ impl Tmpfs {
             group: gid,
             is_never_swapped: noswap,
             synchrony: synchrony.get(),
-            huge: None,
+            huge: huge.map(|Huge { most, least }| HugePages { most, least }),
         };
         let mut inodes = Batches::new();
         let mut names = Batches::new();
