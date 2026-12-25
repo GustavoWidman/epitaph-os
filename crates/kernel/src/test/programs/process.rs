@@ -34,6 +34,7 @@ use crate::{
         rest::GoesOn,
         signal::{self, SI_QUEUE},
     },
+    procfs,
     sched::{self, Task},
     terminal::console,
     test::{
@@ -259,11 +260,16 @@ pub fn a_process_comes_back() -> TestResult {
         let lone = Lone::of(task);
         // It would wake the thread before all else is there.
         let is_early = lone.process.alarm().value != Duration::ZERO;
+        let (state, _) = procfs::state(&lone.process, Some(&lone.task));
         entered.set_timers(&record);
         let result = leaves(&lone, &record);
         lone.process.set_alarm(Setting::default());
         lone.end();
         check(!is_early, "an alarm runs before the programs do")?;
+        check(
+            state == 'R',
+            "a thread that nobody woke yet sleeps in no call",
+        )?;
         result
     });
     let line = console::line(Dev::decode(terminal.device)).ok_or("no console")?;

@@ -128,8 +128,9 @@ pub(super) fn limits(process: &Process) -> String {
 }
 
 /// The one-letter state that `stat` and `status` show of a thread, or of
-/// one that has ended and left only its id.
-pub(super) fn state(process: &Process, task: Option<&Arc<Task>>) -> (char, &'static str) {
+/// one that has ended and left only its id. A new one that nobody has woken
+/// yet does not wait: who sees it asleep may count on its being in a call.
+pub(crate) fn state(process: &Process, task: Option<&Arc<Task>>) -> (char, &'static str) {
     let Some(task) = task else {
         return ('Z', "Z (zombie)");
     };
@@ -144,6 +145,7 @@ pub(super) fn state(process: &Process, task: Option<&Arc<Task>>) -> (char, &'sta
     }
     match task.state() {
         sched::State::Running | sched::State::Runnable => ('R', "R (running)"),
+        sched::State::Blocked if !task.has_begun() => ('R', "R (running)"),
         sched::State::Blocked if task.waits_for_io() => ('D', "D (disk sleep)"),
         sched::State::Blocked => ('S', "S (sleeping)"),
         sched::State::Dead => ('X', "X (dead)"),
