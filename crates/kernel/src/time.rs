@@ -291,14 +291,15 @@ pub fn raw() -> Duration {
 /// moves all of them.
 static FILE_TIMES: Floor = Floor::new();
 
-/// When something happens to a file, since the Unix epoch, and never before a
-/// time that a file already has. The counter is read more cheaply than for
-/// [`realtime`], and may be some nanoseconds early.
+/// When something happens to a file, since the Unix epoch. It goes in the steps
+/// of [`coarse_realtime`], so that one change after another leaves the inode
+/// as it is, and is never before a time that a file already has. The counter is
+/// read more cheaply than for [`realtime`], and may be some nanoseconds early.
 #[inline]
 pub fn timestamp() -> Duration {
     let (params, ticks) = CURRENT.read_at(CurrentArch::timing);
-    let now = params.monotonic(ticks).as_nanos();
-    Duration::from_nanos(FILE_TIMES.at_step(now) + params.wall_offset)
+    let step = params.monotonic(ticks).coarse().as_nanos();
+    Duration::from_nanos(FILE_TIMES.at_step(step) + params.wall_offset)
 }
 
 /// A time for a file after every one that this and [`timestamp`] gave, for a

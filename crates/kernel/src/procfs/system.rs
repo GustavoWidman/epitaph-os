@@ -1481,9 +1481,10 @@ fn text(value: &str) -> String {
     format!("{value}\n")
 }
 
-/// The wall-clock time, which every procfs inode reports as its times.
+/// The time of a change to a file, which every procfs inode reports as its
+/// times.
 pub(super) fn now() -> Timespec {
-    super::timespec(time::realtime().as_nanos() as u64)
+    super::timespec(time::timestamp().as_nanos() as u64)
 }
 
 fn uptime_seconds() -> (u64, u32) {
