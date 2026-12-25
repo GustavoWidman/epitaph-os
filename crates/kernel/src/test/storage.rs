@@ -71,6 +71,7 @@ pub(super) const TESTS: &[Test] = &[
     ("ext4_read_write", ext4_read_write),
     ("ext4_commit_under_way", ext4_commit_under_way),
     ("ext4_sync_beside_commits", ext4_sync_beside_commits),
+    ("ext4_syncs_in_one_step", ext4_syncs_in_one_step),
     ("ext4_unlinked_while_open", ext4_unlinked_while_open),
     ("ext4_unmount_beside_a_look", ext4_unmount_beside_a_look),
     ("ext4_room_beside_others", ext4_room_beside_others),
@@ -1622,6 +1623,71 @@ fn ext4_unmount_beside_a_look() -> TestResult {
         is_over,
         "an unmount did not wait for who holds the filesystem",
     )
+}
+
+/// Writes in one step of the clock give a file one time, so only the `fsync`
+/// after the first has an inode to commit. If a program looked at the file in
+/// between, the next write has another time, and that is durable too.
+fn ext4_syncs_in_one_step() -> TestResult {
+    const TRIES: usize = 2000;
+    let mut builder = Builder::new(Options {
+        block_size: 1024,
+        blocks: 4096,
+        ..Options::default()
+    });
+    builder.journal(1024);
+    let (device, ram) = ram_device(builder.finish(), 128);
+    let fs = ext4fs::mount(device, b"ram".to_vec(), false)
+        .map_err(|_| "the image did not mount read-write")?;
+    let file = fs
+        .root()
+        .create(b"file", new_node(vfs::NodeKind::Regular))
+        .map_err(|_| "creating a file failed")?;
+    // What the disk was asked for by a write in place and its sync.
+    let asked = |byte: u8, datasync: bool| {
+        file.write_at(vfs::WriteAt::Offset(0), &[byte; PAGE_SIZE])
+            .map_err(|_| "writing failed")?;
+        ram.served.lock().clear();
+        file.fsync(datasync).map_err(|_| "a sync failed")?;
+        let served = ram.served.lock().iter().map(|&(op, ..)| op).collect();
+        Ok::<Vec<Op>, &'static str>(served)
+    };
+    asked(1, false)?;
+    let data_alone = asked(2, true)?;
+    check(
+        data_alone.last() == Some(&Op::Flush),
+        "an fdatasync did not flush the data it wrote",
+    )?;
+    // That may have left a new time for the next commit.
+    file.fsync(false).map_err(|_| "a sync failed")?;
+    let mut in_one = 0;
+    for _ in 0..TRIES {
+        let first = file.metadata().mtime;
+        let without_look = asked(3, false)?;
+        // Else a new step came. The kernel's own look is none of a program.
+        if file.metadata().mtime == first {
+            in_one += 1;
+            check(
+                without_look == data_alone,
+                "an fsync committed an inode that is as it was",
+            )?;
+        }
+        let shown = file.metadata_to_show();
+        let after_look = asked(4, false)?;
+        let changed = file.metadata();
+        check(
+            changed.mtime > shown.mtime && changed.ctime > shown.ctime,
+            "a write after a look at the file does not show",
+        )?;
+        check(
+            after_look.len() > data_alone.len(),
+            "an fsync did not commit a new time",
+        )?;
+        if in_one == 10 {
+            return Ok(());
+        }
+    }
+    Err("no two writes came in one step of the clock")
 }
 
 /// A file unlinked while open keeps its data until the last reference
