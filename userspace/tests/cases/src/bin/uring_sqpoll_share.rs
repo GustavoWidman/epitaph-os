@@ -7,12 +7,15 @@ use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::time::Duration;
 
+use cases::cputime::stolen;
 use cases::groups::{hog, spawn_in, used, Group};
 use cases::identity::must;
 use cases::pty;
 use cases::supervise::{end_with_parent, put_down, until};
 use cases::uring::{enter, setup, sq, Params, Ring, Sqe};
 
+/// The CPU that the poller runs on.
+const CPU: u32 = 0;
 /// How many windows of time a busy host may spoil.
 const WINDOWS: usize = 5;
 const WINDOW: Duration = Duration::from_millis(200);
@@ -33,12 +36,26 @@ fn drain_console() {
     _ = pty::control(console.as_raw_fd(), TCSBRK, 1);
 }
 
+/// What `group` had of [`CPU`] in one window, and how much the host of the
+/// virtual machine took of it at most.
+fn had_and_stolen(group: &Group) -> (Duration, Duration) {
+    /// What was stolen is told in whole ones of these.
+    const TICK: Duration = Duration::from_millis(10);
+    let before = stolen(CPU as usize);
+    let had = used([group], WINDOW)[0];
+    let taken = stolen(CPU as usize).saturating_sub(before);
+    match taken.is_zero() {
+        true => (had, taken),
+        false => (had, taken + TICK),
+    }
+}
+
 fn main() {
     let (polls, computes) = (Group::new("polls", "+cpu"), Group::new("computes", "+cpu"));
     let poller = spawn_in(&polls, || {
         end_with_parent();
         let params = Params {
-            sq_thread_cpu: 0,
+            sq_thread_cpu: CPU,
             sq_thread_idle: 60_000,
             ..Params::flags(setup::SQPOLL | setup::SQ_AFF)
         };
@@ -56,14 +73,18 @@ fn main() {
         used([&polls], Duration::from_millis(5))[0] > Duration::from_millis(1)
     });
     drain_console();
-    // What it had to itself, up to the little that ticks and the program that
-    // looks may take, which is most where the CPU is emulated.
-    let alone: Vec<_> = (0..WINDOWS).map(|_| used([&polls], WINDOW)[0]).collect();
-    if !alone.iter().any(|&time| time * 100 >= WINDOW * 97) {
-        cases::fail(format!("the poller had {alone:?} of {WINDOW:?} each"));
+    // What it had to itself, but for what the host took, up to the little that
+    // ticks and the program that looks may take, which is most where the CPU is
+    // emulated.
+    let alone: Vec<_> = (0..WINDOWS).map(|_| had_and_stolen(&polls)).collect();
+    let is_alone = |&(had, taken): &(Duration, Duration)| (had + taken) * 100 >= WINDOW * 97;
+    if !alone.iter().any(is_alone) {
+        cases::fail(format!(
+            "the poller had, and the host took, {alone:?} of {WINDOW:?} each"
+        ));
     }
     let busy = hog(&computes, true);
-    // Both are at work on CPU 0 all the time, so each has half of it. A
+    // Both are at work on that CPU all the time, so each has half of it. A
     // quarter of what the other has is far from nothing.
     let shares: Vec<_> = (0..WINDOWS)
         .map(|_| used([&polls, &computes], WINDOW))
