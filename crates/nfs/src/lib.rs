@@ -19,6 +19,7 @@ extern crate alloc;
 
 pub mod answer;
 pub mod attr;
+pub mod callback;
 pub mod handle;
 pub mod ops;
 pub mod options;
