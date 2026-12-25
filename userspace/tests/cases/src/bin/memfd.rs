@@ -105,6 +105,9 @@ fn file_like(fd: i32) {
             meta.len()
         ));
     }
+    if meta.nlink() != 0 {
+        fail(format!("a memfd has {} links", meta.nlink()));
+    }
     if seals(fd) != 0 {
         fail(format!("a new sealable memfd has seals {:#x}", seals(fd)));
     }
