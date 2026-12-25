@@ -423,7 +423,8 @@ fn timed(words: &mut Words) -> Vec<Timed> {
 fn sleep_past_alarm(length: &[u64; 2]) -> Answer {
     const ALARM: Duration = Duration::from_millis(600);
     const REAL: u64 = 0;
-    const LATE: Duration = Duration::from_millis(400);
+    /// How long it may take from the call for the alarm to that for the sleep.
+    const APART: Duration = Duration::from_millis(400);
     let handler = nothing as extern "C" fn(i32) as usize;
     sys::set_handler(SIGALRM, handler, sys::SA_RESTART);
     let once = [0, 0, 0, ALARM.as_micros() as u64];
@@ -431,11 +432,15 @@ fn sleep_past_alarm(length: &[u64; 2]) -> Answer {
     let (began, mut left) = (now(), [0u64; 2]);
     let answer = call(Sys::nanosleep, [at(length), out(&mut left)]);
     expect(answer, Err(EINTR), "a sleep that an alarm ends");
-    let sum = now() - began + Duration::new(left[0], left[1] as u32);
-    // Nothing is left if the machine stood still for longer than the sleep.
-    let is_late = sum >= TIMEOUT + LATE && left != [0; 2];
-    if sum < TIMEOUT || is_late {
-        fail(format!("a sleep and what was left of it took {sum:?}"));
+    let rest = Duration::new(left[0], left[1] as u32);
+    // The machine may stand still between the end of the call and the look at
+    // the clock, so the sum has no upper bound. But the call lasted until the
+    // alarm.
+    let sum = now() - began + rest;
+    if sum < TIMEOUT || rest > TIMEOUT - ALARM + APART {
+        fail(format!(
+            "a sleep has {rest:?} left, and took {sum:?} with that"
+        ));
     }
     call(Sys::nanosleep, [at(&left), 0])
 }
