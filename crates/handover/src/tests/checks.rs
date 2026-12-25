@@ -406,6 +406,18 @@ fn a_filesystem_is_synchronous_in_a_known_way() {
 }
 
 #[test]
+fn a_pipe_has_room_for_its_bytes() {
+    let size = "pipe: a size that no pipe has";
+    assert_eq!(after(|record| record.pipes[1].size = 0), size);
+    assert_eq!(after(|record| record.pipes[1].size = 0x800), size);
+    assert_eq!(after(|record| record.pipes[1].size = 0x3000), size);
+    let full = after(|record| record.pipes[1].waiting = 0x1_0001);
+    assert_eq!(full, "pipe: more bytes than it has room for");
+    let twice = after(|record| record.pipes[1].number = 1);
+    assert_eq!(twice, "pipe: numbers out of order");
+}
+
+#[test]
 fn a_thread_has_registers_of_one_kind() {
     let wanted = "record: not the registers of its threads";
     assert_eq!(after(|record| record.x86_registers.clear()), wanted);

@@ -7,8 +7,8 @@ use alloc::vec::Vec;
 use crate::{
     order::sort_by_key,
     parts::{
-        Clock, Descriptors, DiskFilesystem, GoesOn, Handlers, Life, Mapping, News, Owner, Process,
-        Run, RunMarks, Runs, Setting, Space, Thread,
+        Clock, Descriptors, DiskFilesystem, GoesOn, Handlers, Life, Mapping, News, Owner, Pipe,
+        Process, Run, RunMarks, Runs, Setting, Space, Thread,
     },
     record::place_of,
     section::Section,
@@ -42,6 +42,8 @@ impl Record {
         })?;
         self.check_order_of_runs()?;
         each(&self.runs, |runs| self.check_runs(runs))?;
+        each(&self.pipes, check_pipe)?;
+        self.check_waiting()?;
         each(&self.files, |file| {
             exists(&self.terminals, |at| at.number, file.terminal, NO_TERMINAL)
         })?;
@@ -82,6 +84,7 @@ impl Record {
         rising(&self.objects, |object| object.number)?;
         rising(&self.spaces, |space| space.number)?;
         rising(&self.terminals, |terminal| terminal.number)?;
+        rising(&self.pipes, |pipe| pipe.number)?;
         rising(&self.files, |file| file.number)?;
         rising(&self.credentials, |credentials| credentials.number)?;
         rising(&self.handlers, |handlers| handlers.number)?;
@@ -437,6 +440,16 @@ fn list_of<T>(count: usize) -> Result<Vec<T>, Why> {
     let mut list = Vec::new();
     list.try_reserve_exact(count).map_err(|_| Why::NoMemory)?;
     Ok(list)
+}
+
+fn check_pipe(pipe: &Pipe) -> Checked {
+    if !pipe.size.is_power_of_two() || pipe.size < PAGE {
+        return Err("a size that no pipe has");
+    }
+    match pipe.waiting <= pipe.size {
+        true => Ok(()),
+        false => Err("more bytes than it has room for"),
+    }
 }
 
 fn check_handlers(table: &Handlers) -> Checked {
