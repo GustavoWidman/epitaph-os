@@ -721,9 +721,14 @@ pub struct Copies<T> {
 impl<T: Clone> Copies<T> {
     pub fn new(value: impl Into<Arc<T>>) -> Self {
         let value = value.into();
-        let copy = |cpu| match percpu::get(cpu) {
-            Some(_) => Arc::new(T::clone(&value)),
-            None => value.clone(),
+        let copy = |cpu| {
+            let mut copy = value.clone();
+            if percpu::get(cpu).is_some() {
+                // It clones into the heap. `Arc::new` would take the clone from
+                // the stack, and a value may have a KiB and more.
+                Arc::make_mut(&mut copy);
+            }
+            copy
         };
         Copies {
             slots: (0..MAX_CPUS).map(|cpu| Some(copy(cpu))).collect(),
