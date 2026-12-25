@@ -76,9 +76,12 @@ fn count_owners(machine: &Machine, users: &[u32]) {
 /// of the owners.
 fn sent(machine: &Machine, kind: &str) -> [u64; 3] {
     let of = |user: u32| {
-        let count = packets(machine, &format!("user{user}"));
-        let groups = packets(machine, &format!("group{user}"));
-        expect(groups, count, "packets of the group");
+        let mut count = 0;
+        // One may leave between the two looks.
+        eventually("as many packets of the group", || {
+            count = packets(machine, &format!("user{user}"));
+            packets(machine, &format!("group{user}")) == count
+        });
         count
     };
     [packets(machine, kind), of(LISTENER), of(ACCEPTER)]
