@@ -597,6 +597,10 @@ pub struct Sets {
 }
 
 impl Sets {
+    pub fn is_empty(&self) -> bool {
+        self.slots.lock().iter().all(Option::is_none)
+    }
+
     pub(crate) fn available(&self, old: usize, limit: usize) -> usize {
         limit.saturating_sub(self.budget.used.load(Relaxed).saturating_sub(old))
     }

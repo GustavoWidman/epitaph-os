@@ -60,7 +60,7 @@ use alloc::{
 use core::{
     fmt,
     ops::Deref,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
 use abi::Errno;
@@ -468,6 +468,8 @@ pub struct Port {
     chosen_mac: AtomicBool,
     /// The segments that its card receives are merged.
     merges: AtomicBool,
+    /// The MTU that a card started with.
+    mtu_found: AtomicUsize,
 }
 
 /// A link in its namespace. One that moves, or gets another name or
@@ -552,6 +554,7 @@ impl Port {
             advertised: AtomicBool::new(false),
             chosen_mac: AtomicBool::new(false),
             merges: AtomicBool::new(true),
+            mtu_found: AtomicUsize::new(0),
         })
     }
 
@@ -564,10 +567,15 @@ impl Port {
         self.device()?.permanent_mac()
     }
 
+    /// Whether an administrator chose its address.
+    pub fn has_chosen_mac(&self) -> bool {
+        self.chosen_mac.load(Ordering::Relaxed)
+    }
+
     /// `NET_ADDR_*`: whether the address was the card's, or made up when it
     /// had none, or chosen.
     pub fn mac_origin(&self) -> u8 {
-        let chosen = self.chosen_mac.load(Ordering::Relaxed);
+        let chosen = self.has_chosen_mac();
         match self.what() {
             What::Card if !chosen => u8::from(self.permanent_mac().is_none()),
             _ => 3,
@@ -796,6 +804,7 @@ pub fn init() {
     let net = &Net::INITIAL;
     add_loopback(net);
     let _ = net.change(|draft| draft.set_flags(LOOPBACK, flags::UP));
+    config::start::keep(net);
 }
 
 /// Adds the `lo` of a new network namespace, down.

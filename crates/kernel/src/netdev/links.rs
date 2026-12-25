@@ -141,6 +141,7 @@ pub fn add_ethernet(
         mtu: mtu.clamp(MIN_MTU, max_mtu),
         ..Wanted::default()
     };
+    port.mtu_found.store(wanted.mtu, Ordering::Relaxed);
     let _moving = moving();
     let added = attach(&Net::INITIAL, &port, &wanted, None);
     added.expect("the first namespace takes interfaces")

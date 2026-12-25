@@ -13,7 +13,8 @@ use cases::{
     fail,
     ip_bpf::{instruction, load_for},
     namespaces::must,
-    netlink,
+    netlink::{self, RTM_NEWNEIGH},
+    networks::Machine,
     nftables::{Batch, NETLINK_NETFILTER},
     turns::is_epitaph,
 };
@@ -70,6 +71,16 @@ fn compare() -> Result<(), String> {
         check(&line, !is_line)?;
     }
 
+    for card in fs::read_dir("/sys/class/net").unwrap() {
+        let name = card.unwrap().file_name().into_string().unwrap();
+        let flags = fs::read_to_string(format!("/sys/class/net/{name}/flags")).unwrap();
+        let flags = u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16).unwrap();
+        let line = format!("the network interface {name}");
+        if name != "lo" && flags & 1 != 0 && !first.iter().any(|one| one.contains(&line)) {
+            return Err(format!("{name} is up, and nothing of it in {first:?}"));
+        }
+    }
+
     let status = fs::read_to_string("/proc/1/status").unwrap();
     let field = |name: &str| {
         let line = status.lines().find_map(|line| line.strip_prefix(name));
@@ -104,6 +115,58 @@ fn look_at_machine() {
     }
 }
 
+/// The network of the machine is told with the first process, too.
+fn look_at_network() {
+    const NAME: &str = "handover0";
+    const CREATE: u16 = netlink::NLM_F_CREATE | netlink::NLM_F_EXCL;
+    const NUD_PERMANENT: u16 = 0x80;
+    const NDA_DST: u16 = 1;
+    const NDA_LLADDR: u16 = 2;
+    let has = |line: &str| lines(1).iter().any(|one| one == line);
+    let look_for = |line: &str| {
+        if !has(line) {
+            fail(format!("{line}: that should be in {:?}", lines(1)));
+        }
+    };
+    let made = format!("the network interface {NAME} is no card");
+    let address = format!("the network interface {NAME} has the address 198.51.100.7/24");
+
+    let machine = Machine::of(1);
+    if has(&made) {
+        fail(format!("{made}, before anybody made it"));
+    }
+    if machine.add("dummy", NAME, &[], &[]) != 0 {
+        fail("no interface");
+    }
+    look_for(&made);
+    machine.raise(NAME);
+    machine.address(NAME, "198.51.100.7/24");
+    look_for(&address);
+    look_for("somebody changed the routes of the network");
+
+    let mut neighbor = [0u8; 12];
+    neighbor[0] = cases::net::AF_INET as u8;
+    neighbor[4..8].copy_from_slice(&machine.index(NAME).to_ne_bytes());
+    neighbor[8..10].copy_from_slice(&NUD_PERMANENT.to_ne_bytes());
+    let who: [(u16, &[u8]); 2] = [
+        (NDA_DST, &[198, 51, 100, 8]),
+        (NDA_LLADDR, &[2, 0, 0, 0, 0, 1]),
+    ];
+    if machine.ask(RTM_NEWNEIGH, CREATE, &neighbor, &who) != 0 {
+        fail("no neighbor");
+    }
+    look_for("there are neighbors that somebody set");
+
+    if machine.remove(NAME) != 0 {
+        fail("the interface does not go");
+    }
+    for line in [made, address] {
+        if has(&line) {
+            fail(format!("{line}, after it went"));
+        }
+    }
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("wait") {
         let _ = std::io::stdin().read(&mut [0]);
@@ -135,6 +198,7 @@ fn main() {
         child.wait().unwrap();
 
         look_at_machine();
+        look_at_network();
 
         let mut tries = 0;
         while let Err(difference) = compare() {

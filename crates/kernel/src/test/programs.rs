@@ -1,6 +1,7 @@
 //! What a kernel leaves to the next one of its programs, read again in the
 //! same kernel.
 
+mod network;
 mod process;
 
 use alloc::{sync::Arc, vec::Vec};
@@ -65,6 +66,10 @@ pub(super) const TESTS: &[Test] = &[
     (
         "an_alarm_that_runs_out_stays",
         process::an_alarm_that_runs_out_stays,
+    ),
+    (
+        "what_somebody_set_up_is_named",
+        network::what_somebody_set_up_is_named,
     ),
 ];
 
