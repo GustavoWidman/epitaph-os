@@ -1,0 +1,259 @@
+//! What the programs share that go on under one kernel after another. The
+//! machine's first kernel starts such a program from the disk, and it has a
+//! second one start in the usual way, with itself in the initramfs. From there
+//! on it loads the next kernel to keep programs. The kernels are two builds in
+//! turn, which differ in what they keep for themselves.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::Read;
+
+use cases::identity::must;
+use cases::raw::{at, call, text, Sys};
+use cases::{fail, sys};
+
+use crate::kexec::{self, CMD_KEXEC, KEEP_PROGRAMS};
+
+/// Where the root of the first kernel has the two builds.
+const INSTALLED: [&str; 2] = ["/etc/kexec-kernel", "/etc/kexec-other-kernel"];
+/// Where the initramfs has them. The first is that of the even numbers.
+const BUILDS: [&str; 2] = ["/kernel", "/other-kernel"];
+/// Where this program is there.
+pub const INIT: &str = "/init";
+const INITRAMFS: &str = "/next";
+
+pub fn say(line: &str) {
+    println!("kexec: {line}");
+}
+
+/// `SIGALRM`, which a timer sends whenever it is due.
+const ALARM: u64 = 1 << 13;
+
+/// Starts a kernel with both builds and this program in the initramfs, as
+/// programs go on only where the root is one.
+pub fn start_again() -> ! {
+    let own = std::env::args().next().expect("a program has a name");
+    let archive = archive(INSTALLED, &own);
+    must(fs::write(INITRAMFS, archive), "writing an initramfs");
+    // What is for this kernel alone. The last one has another test's kernels
+    // leave no program.
+    const NOT_OURS: [&str; 3] = ["root=", "init=", "epitaph.handover="];
+    let line = command_line();
+    let is_ours = |option: &&str| !NOT_OURS.iter().any(|name| option.starts_with(name));
+    let options: Vec<&str> = line.split_whitespace().filter(is_ours).collect();
+    load(INSTALLED[0], &options.join(" "), 0);
+    let failed = reboot();
+    fail(format!("the second kernel does not start: {failed:?}"));
+}
+
+/// `reboot` into the kernel that is loaded.
+pub fn reboot() -> Result<u64, i32> {
+    call(Sys::reboot, [0xfee1_dead, 672_274_793, CMD_KEXEC])
+}
+
+fn command_line() -> String {
+    with_proc(|| must(fs::read_to_string("/proc/cmdline"), "the command line"))
+}
+
+fn load(kernel: &str, line: &str, flags: u64) {
+    let open = |path: &str| must(File::open(path), path);
+    let loaded = kexec::load(&open(kernel), &open(INITRAMFS), line, flags);
+    must(loaded, "loading a kernel");
+}
+
+/// What each kernel loads for the next one.
+pub struct Next {
+    archive: Vec<u8>,
+    line: String,
+}
+
+impl Next {
+    /// Under the first kernel that has the initramfs.
+    pub fn found() -> Self {
+        Self {
+            archive: archive(BUILDS, INIT),
+            line: command_line(),
+        }
+    }
+
+    /// Loads the `number`th, which programs go on under.
+    pub fn load(&self, number: u32) {
+        // The root is another kernel's, and has what that one was loaded with.
+        must(fs::write(INITRAMFS, &self.archive), "writing an initramfs");
+        load(BUILDS[number as usize % 2], self.line.trim(), KEEP_PROGRAMS);
+    }
+}
+
+/// An archive of the `builds`, of `init` and of the directories to mount on.
+fn archive(builds: [&str; 2], init: &str) -> Vec<u8> {
+    const DIRECTORY: u32 = 0o040755;
+    const PROGRAM: u32 = 0o100755;
+    let mut archive = Vec::new();
+    let read = |path: &str| must(fs::read(path), path);
+    let [first, second] = builds.map(read);
+    let init = read(init);
+    let entries: [(&str, u32, &[u8]); 6] = [
+        ("dev", DIRECTORY, &[]),
+        ("proc", DIRECTORY, &[]),
+        (&BUILDS[0][1..], PROGRAM, &first),
+        (&BUILDS[1][1..], PROGRAM, &second),
+        (&INIT[1..], PROGRAM, &init),
+        ("TRAILER!!!", 0, &[]),
+    ];
+    for (number, (name, mode, data)) in entries.into_iter().enumerate() {
+        let (len, name_len) = (data.len() as u32, name.len() as u32 + 1);
+        archive.extend(b"070701");
+        for field in [
+            number as u32 + 1,
+            mode,
+            0,
+            0,
+            1,
+            0,
+            len,
+            0,
+            0,
+            0,
+            0,
+            name_len,
+            0,
+        ] {
+            archive.extend(format!("{field:08x}").as_bytes());
+        }
+        for part in [&[name.as_bytes(), &[0]].concat(), data] {
+            archive.extend(part);
+            archive.resize(archive.len().next_multiple_of(4), 0);
+        }
+    }
+    archive
+}
+
+/// Runs `look` while `/proc` is mounted. The next kernel mounts nothing that
+/// this one has mounted, so it takes no program that sees more.
+pub fn with_proc<T>(look: impl FnOnce() -> T) -> T {
+    let (kind, place) = (text("proc"), text("/proc"));
+    let args = [at(&kind), at(&place), at(&kind), 0, 0];
+    must(call(Sys::mount, args), "mounting /proc");
+    let seen = look();
+    must(call(Sys::umount2, [at(&place), 0]), "unmounting /proc");
+    seen
+}
+
+/// What the kernel says of a program and the machine. It takes no memory to
+/// read, so that the program's own does not change meanwhile.
+pub struct Look {
+    files: Vec<(String, Vec<u8>)>,
+}
+
+impl Look {
+    /// At the program `pid`, once somebody has it look.
+    pub fn at(pid: sys::Pid) -> Look {
+        let own = ["maps", "smaps", "status", "stat", "limits"];
+        let own = own.map(|name| format!("/proc/{pid}/{name}"));
+        let files = own.into_iter().chain([
+            "/proc/meminfo".to_string(),
+            "/proc/sys/kernel/random/boot_id".to_string(),
+            "/proc/sys/kernel/hostname".to_string(),
+        ]);
+        Look {
+            files: files
+                .map(|path| (path, Vec::with_capacity(64 << 10)))
+                .collect(),
+        }
+    }
+
+    pub fn take(&mut self) {
+        for (path, text) in &mut self.files {
+            text.clear();
+            let mut file = must(OpenOptions::new().read(true).open(&*path), path);
+            let room = text.capacity();
+            text.resize(room, 0);
+            let mut len = 0;
+            loop {
+                match must(file.read(&mut text[len..]), path) {
+                    0 => break,
+                    more => len += more,
+                }
+            }
+            text.truncate(len);
+        }
+    }
+
+    /// What `/proc/meminfo` says of `MemTotal`.
+    pub fn memory(&self) -> String {
+        let of = |(path, _): &&(String, Vec<u8>)| path == "/proc/meminfo";
+        let (_, text) = self.files.iter().find(of).expect("it is there");
+        let text = String::from_utf8_lossy(text);
+        text.lines().next().unwrap_or_default().to_string()
+    }
+
+    /// Names all that differs before it fails, as each try takes long.
+    pub fn compare(&self, next: &Look) {
+        let mut is_same = true;
+        for ((path, before), (_, after)) in self.files.iter().zip(&next.files) {
+            let [before, after] = [before, after].map(|text| what_stays(path, text));
+            let of_both = before.len().max(after.len());
+            for at in 0..of_both {
+                let (before, after) = (before.get(at), after.get(at));
+                if before != after {
+                    say(&format!("{path} has {after:?} and not {before:?}"));
+                    is_same = false;
+                }
+            }
+        }
+        if !is_same {
+            fail("the kernel says something else of the program");
+        }
+    }
+}
+
+/// What of the `text` of `path` is the same under the next kernel, by line or
+/// by field.
+fn what_stays(path: &str, text: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(text);
+    let lines = text.lines().map(str::to_string);
+    match path.rsplit('/').next().unwrap_or_default() {
+        // The kept pages of a file have no device and no inode.
+        "maps" => lines
+            .map(|line| {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                let name = fields.get(5..).unwrap_or_default().join(" ");
+                format!("{} {} {} {name}", fields[0], fields[1], fields[2])
+            })
+            .collect(),
+        "smaps" => lines.filter(|line| line.starts_with("VmFlags:")).collect(),
+        "status" => {
+            let changes = [
+                "VmRSS",
+                "VmHWM",
+                "VmPTE",
+                "VmPin",
+                "Rss",
+                "voluntary",
+                "nonvol",
+            ];
+            lines
+                .filter(|line| !changes.iter().any(|name| line.starts_with(name)))
+                .map(|line| match line.strip_prefix("ShdPnd:\t") {
+                    // An alarm may be due just then.
+                    Some(set) => {
+                        let set = u64::from_str_radix(set, 16).expect("a set of signals");
+                        format!("ShdPnd: {:x}", set & !ALARM)
+                    }
+                    None => line,
+                })
+                .collect()
+        }
+        // The family, the terminal, the priorities, when it started and the
+        // size of its memory.
+        "stat" => {
+            let fields: Vec<&str> = text.rsplit(')').next().unwrap().split(' ').collect();
+            // The first of them is the third, after an empty one.
+            [4, 5, 6, 7, 8, 18, 19, 20, 22, 23]
+                .map(|field| format!("{field}: {}", fields[field - 2]))
+                .to_vec()
+        }
+        // `Look::memory` looks at that.
+        "meminfo" => Vec::new(),
+        _ => lines.collect(),
+    }
+}
