@@ -14,12 +14,14 @@ use alloc::{
 };
 use core::{
     any::Any,
+    ptr,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 pub use ::ipc::mq::{Letter, Room};
 use abi::{Errno, MqAttr, OpenFlags, Siginfo, WatchMask};
 use cred::{Capability, Cred, UserNs, OVERFLOW_ID};
+use spin::Once;
 use vfs::{
     notify::{self, Happened},
     Dev, DirEntry, FileOps, FileSystem, FileType, Inode, Metadata, NameLock, NewNode, NodeKind,
@@ -51,7 +53,8 @@ const NOTIFY_REMOVED: u8 = 2;
 
 /// The queues of a namespace, which are a filesystem.
 pub struct Queues {
-    dev: Dev,
+    /// Taken once somebody asks.
+    dev: Once<Dev>,
     root: Arc<Root>,
     name_lock: NameLock,
     names: IrqSpinLock<BTreeMap<Vec<u8>, Arc<Queue>>>,
@@ -68,13 +71,39 @@ pub struct Queues {
     pub count: Limit,
 }
 
+/// The queues of the first namespace.
+pub(super) fn first() -> Arc<Queues> {
+    static FIRST: Once<Arc<Queues>> = Once::new();
+    FIRST.call_once(|| Queues::new(&UserNs::INITIAL)).clone()
+}
+
+/// The same with the number `dev`, unless somebody has asked for its own.
+pub fn arrived(dev: Dev) -> Arc<dyn FileSystem> {
+    let first = first();
+    first.dev.call_once(|| dev);
+    first
+}
+
+/// Why the next kernel cannot make `filesystem` again, if it cannot.
+pub fn why_not_left(filesystem: &dyn FileSystem) -> Option<&'static str> {
+    let first = first();
+    if !ptr::addr_eq(filesystem, &*first) {
+        return Some("the message queues of another namespace");
+    }
+    if !first.is_empty() {
+        return Some("message queues");
+    }
+    let is_new = first.root.attributes.are_new(0o1777, 0, 0);
+    (!is_new).then_some("a directory of message queues with another owner or mode")
+}
+
 impl Queues {
     /// Those of a namespace of `owner`, whose root the directory belongs to.
     pub(super) fn new(owner: &UserNs) -> Arc<Queues> {
         let uid = owner.global_uid(0).unwrap_or(OVERFLOW_ID);
         let gid = owner.global_gid(0).unwrap_or(OVERFLOW_ID);
         Arc::new_cyclic(|this| Queues {
-            dev: fs::next_dev(),
+            dev: Once::new(),
             root: Arc::new(Root {
                 queues: this.clone(),
                 attributes: Attributes::new(0o1777, uid, gid),
@@ -173,7 +202,7 @@ impl FileSystem for Queues {
     }
 
     fn dev(&self) -> Dev {
-        self.dev
+        *self.dev.call_once(fs::next_dev)
     }
 
     fn name(&self) -> &'static str {

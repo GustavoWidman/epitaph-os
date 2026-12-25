@@ -20,8 +20,8 @@ use cases::{
     ip_bpf::{instruction, load_for},
     memory::{Region, MAP_SHARED, PAGE, PROT_RW},
     namespaces::{
-        enter, mount, must, turns, umount, unshare, CLONE_NEWCGROUP, CLONE_NEWNET, CLONE_NEWNS,
-        CLONE_NEWPID, CLONE_NEWUSER, MS_BIND,
+        enter, mount, must, turns, umount, unshare, CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET,
+        CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER, MS_BIND,
     },
     net::SOCK_STREAM,
     netlink::{self, RTM_NEWNEIGH},
@@ -137,8 +137,9 @@ fn look_at_mounts() {
         let start = format!("{place}, of type {kind}, is ");
         let found = lines(1);
         let found = found.iter().find_map(|line| line.strip_prefix(&start));
-        // Another test may have control groups just then.
-        if found != wanted && found != Some("control groups") {
+        // Another test may have some of these just then.
+        let of_others = ["control groups", "message queues"].map(Some);
+        if found != wanted && !of_others.contains(&found) {
             fail(format!(
                 "of {place} the survey says {found:?}, not {wanted:?}"
             ));
@@ -154,7 +155,46 @@ fn look_at_mounts() {
         sees(place, "proc", Some(other))
     });
     with_mount("sysfs", 0, |place| sees(place, "sysfs", None));
-    with_mount("proc", 0, |place| sees(place, "proc", None));
+    let other = "the message queues of another namespace";
+    with_mount("mqueue", CLONE_NEWIPC, |place| {
+        sees(place, "mqueue", Some(other))
+    });
+    for kind in [
+        "proc",
+        "hugetlbfs",
+        "ramfs",
+        "debugfs",
+        "tracefs",
+        "fusectl",
+    ] {
+        with_mount(kind, 0, |place| sees(place, kind, None));
+    }
+
+    for (kind, usual, other) in [
+        (
+            "configfs",
+            0o755,
+            "configfs with other owners or permissions",
+        ),
+        (
+            "efivarfs",
+            0o755,
+            "efivarfs with other owners, permissions or marks",
+        ),
+        (
+            "mqueue",
+            0o1777,
+            "a directory of message queues with another owner or mode",
+        ),
+    ] {
+        with_mount(kind, 0, |place| {
+            sees(place, kind, None);
+            in_first(|| mode(place, 0o700));
+            sees(place, kind, Some(other));
+            in_first(|| mode(place, usual));
+            sees(place, kind, None);
+        });
+    }
 
     let other = "control groups with other owners or attributes";
     with_mount("cgroup2", 0, |place| {
@@ -275,9 +315,10 @@ fn compare() -> Result<(), String> {
         let (place, kind) = (fields[1], fields[2]);
         let goes_on = match kind {
             _ if place == "/" => true,
-            "ext4" | "tmpfs" | "devtmpfs" | "proc" | "sysfs" => true,
+            "ext4" | "tmpfs" | "devtmpfs" | "ramfs" | "hugetlbfs" => true,
+            "proc" | "sysfs" | "debugfs" | "tracefs" | "fusectl" => true,
             // Of these it depends on what is in them.
-            "cgroup2" | "devpts" => continue,
+            "cgroup2" | "devpts" | "mqueue" | "configfs" | "efivarfs" => continue,
             _ if place.contains('\\') => continue,
             _ => false,
         };

@@ -450,7 +450,7 @@ pub fn filesystem(name: &[u8], options: &[u8]) -> vfs::Result<Arc<dyn FileSystem
         b"efivarfs" => efivars::mount(options, &process::cred())?,
         b"autofs" => autofs::Autofs::mount(next_dev(), options)?,
         b"devtmpfs" => DEVFS.get().ok_or(Errno::ENODEV)?.clone(),
-        b"fusectl" => fuse::control(),
+        b"fusectl" => fuse::control(next_dev),
         _ => return Err(Errno::ENODEV),
     })
 }

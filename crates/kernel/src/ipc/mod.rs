@@ -44,7 +44,7 @@ pub struct Namespace {
 
 impl Namespace {
     pub fn initial() -> Arc<Namespace> {
-        Namespace::with_origin(Origin::initial(INITIAL))
+        Namespace::with_queues(Origin::initial(INITIAL), mqueue::first())
     }
 
     /// One without objects, for a thread with `cred`.
@@ -58,12 +58,17 @@ impl Namespace {
     }
 
     fn with_origin(origin: Origin) -> Arc<Namespace> {
+        let mqueue = mqueue::Queues::new(&origin.owner);
+        Namespace::with_queues(origin, mqueue)
+    }
+
+    fn with_queues(origin: Origin, mqueue: Arc<mqueue::Queues>) -> Arc<Namespace> {
         let owner = &origin.owner;
         Arc::new(Namespace {
             shm: shm::Segments::new(owner.clone()),
             sem: sem::Sets::new(owner.clone()),
             msg: msg::Queues::new(owner.clone()),
-            mqueue: mqueue::Queues::new(owner),
+            mqueue,
             origin,
             queues_root: Once::new(),
         })
