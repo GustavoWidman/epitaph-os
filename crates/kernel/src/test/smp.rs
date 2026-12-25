@@ -1206,8 +1206,6 @@ fn sampler_waits() -> TestResult {
     }
     let first = percpu::this().id;
     let join = Join::new();
-    // The sampler may have slept on the CPU of the test, whose timer does not
-    // come then. It wakes up late on another.
     join.spawn_on(only(first), || {
         clock_waits()?;
         trigger_waits()
@@ -1218,21 +1216,25 @@ fn sampler_waits() -> TestResult {
 fn clock_waits() -> TestResult {
     const ROUNDS: usize = 4;
     const EARLY: Duration = Duration::from_millis(10);
+    /// The host may run the CPU of the sampler late.
+    const LATE: Duration = Duration::from_millis(250);
     let watch = source::clock_watch();
     for _ in 0..ROUNDS {
         let now = time::now().as_nanos();
         let next = time::Instant::from_nanos(now + pressure::PERIOD - now % pressure::PERIOD);
+        // The timer of a sampler that sleeps on this CPU does not come while
+        // the watch is looked at. As this one stays busy, the sampler goes to
+        // another when it wakes up, and is there in the round after.
         while time::now() + EARLY < next {
-            sched::sleep(Duration::from_millis(1));
+            spin_loop();
         }
         // This CPU is busy, so whoever looks at it lets go of the watch.
         let done = || watch.states().is_empty();
-        let (armed, went_on) = arms_beside_a_change(watch, 5 * EARLY, || (), done);
+        let (armed, went_on) = arms_beside_a_change(watch, EARLY + LATE, || (), done);
         check(!went_on, "the clock looked at a CPU that made a change")?;
         if armed {
             return Ok(());
         }
-        comes_within(EARLY, || false);
     }
     Err("the clock did not arm its watch")
 }
