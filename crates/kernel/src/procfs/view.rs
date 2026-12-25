@@ -98,6 +98,16 @@ impl View {
         })
     }
 
+    /// One with a device number that it had under another kernel.
+    pub fn arrived(options: &[u8], dev: Dev) -> Result<View> {
+        let options = DEFAULT.with(options, &Cred::root())?;
+        Ok(View {
+            namespace: PidNs::INITIAL,
+            dev,
+            options: IrqSpinLock::new(options),
+        })
+    }
+
     pub fn reconfigure(&self, text: &[u8], cred: &Cred) -> Result<()> {
         let mut options = self.options.lock();
         *options = options.with(text, cred)?;

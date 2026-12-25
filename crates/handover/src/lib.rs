@@ -78,8 +78,13 @@ impl Why {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: ", self.part)?;
-        match self.why {
+        write!(f, "{}: {}", self.part, self.why)
+    }
+}
+
+impl fmt::Display for Why {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
             Why::NoMemory => f.write_str("no memory"),
             Why::CutOff => f.write_str("cut off"),
             Why::Rest => f.write_str("bytes after the end"),

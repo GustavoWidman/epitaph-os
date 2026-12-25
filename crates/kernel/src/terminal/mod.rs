@@ -502,6 +502,21 @@ impl TerminalFile {
         })
     }
 
+    /// One that a program had open under the last kernel.
+    pub fn arrived(terminal: Arc<Terminal>, outlives_hangup: bool) -> TerminalFile {
+        terminal.state.lock().ends.opened();
+        let hangups = terminal.hangups.load(Ordering::Acquire);
+        TerminalFile {
+            hangups: (!outlives_hangup).then_some(hangups),
+            terminal,
+        }
+    }
+
+    /// Whether it goes on after a hangup.
+    pub fn outlives_hangup(&self) -> bool {
+        self.hangups.is_none()
+    }
+
     /// Whether its terminal hung up since it was opened.
     pub fn hung_up(&self) -> bool {
         self.hangups

@@ -40,32 +40,32 @@ sections! {
     1 Machine "machine" version 2,
     2 Clock "clock" version 2,
     16 Setting "setting" version 1,
-    3 Object "object" version 2,
-    4 Space "address space" version 2,
-    5 Runs "pages" version 2,
-    6 Terminal "terminal" version 1,
-    17 Pipe "pipe" version 1,
-    18 EventFd "eventfd" version 1,
-    19 TimerFd "timerfd" version 1,
-    7 File "file" version 2,
-    8 Credentials "credentials" version 1,
-    13 Handlers "signal handlers" version 1,
-    14 Places "places" version 1,
-    15 Descriptors "descriptors" version 1,
-    9 Process "process" version 2,
-    10 Thread "thread" version 2,
-    11 X86Registers "x86_64 registers" version 2,
-    12 Aarch64Registers "aarch64 registers" version 2,
     32 DiskFilesystem "disk filesystem" version 2,
     33 MemoryFilesystem "memory filesystem" version 1,
-    34 MemoryInodes "memory inodes" version 1,
-    35 MemoryNames "memory names" version 1,
-    36 MemoryAttributes "memory attributes" version 1,
     37 KernelFilesystem "kernel filesystem" version 1,
     38 MountedFilesystem "mounted filesystem" version 1,
     39 NamedFile "named file" version 1,
     40 Mount "mount" version 1,
     41 NextNumbers "next numbers" version 1,
+    3 Object "object" version 3,
+    4 Space "address space" version 3,
+    5 Runs "pages" version 2,
+    6 Terminal "terminal" version 1,
+    17 Pipe "pipe" version 1,
+    18 EventFd "eventfd" version 1,
+    19 TimerFd "timerfd" version 1,
+    7 File "file" version 3,
+    8 Credentials "credentials" version 1,
+    13 Handlers "signal handlers" version 1,
+    14 Places "places" version 2,
+    15 Descriptors "descriptors" version 1,
+    9 Process "process" version 2,
+    10 Thread "thread" version 2,
+    11 X86Registers "x86_64 registers" version 2,
+    12 Aarch64Registers "aarch64 registers" version 2,
+    34 MemoryInodes "memory inodes" version 1,
+    35 MemoryNames "memory names" version 1,
+    36 MemoryAttributes "memory attributes" version 1,
     79 Waiting "waiting bytes" version 1,
 }
 
@@ -149,14 +149,14 @@ fields! {
         pub number: u32,
         pub contents: Contents,
         /// The length in bytes. A mapping may go on after it, where there is
-        /// nothing.
+        /// nothing. 0 for a file, which has its own.
         pub len: u64,
     }
 
     pub struct Space {
         pub number: u32,
-        /// The name of the file with its program, or nothing.
-        pub executable: Bytes,
+        /// The file with its program, if it ever ran one.
+        pub executable: Option<Place>,
         pub stack_top: u64,
         /// What the stack leaves free below its strings.
         pub below_strings: u64,
@@ -339,8 +339,10 @@ fields! {
 
     /// A terminal that was opened by a name, such as `/dev/console`.
     pub struct Line {
-        pub name: Bytes,
+        pub place: Place,
         pub terminal: u32,
+        /// It goes on after a hangup, as one of `/dev/console` does.
+        pub outlives_hangup: bool,
     }
 
     /// An end of a pipe. The flags of the file say which.
@@ -375,6 +377,8 @@ fields! {
     /// What `CLONE_FS` has threads share.
     pub struct Places {
         pub number: u32,
+        pub root: Place,
+        pub working: Place,
         pub umask: u32,
     }
 
@@ -693,8 +697,8 @@ impl Field for Timer {
 
 choices! {
     pub enum Contents {
-        /// All pages of a file that a mapping covers, by the file's name.
-        1 => File(Bytes),
+        /// A file, which has its pages itself.
+        1 => File(Place),
         /// The vDSO: the page with its data, whose layout has this version,
         /// and its code.
         2 => Vdso(u32),

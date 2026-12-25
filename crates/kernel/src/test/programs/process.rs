@@ -12,9 +12,11 @@ use handover::{
     },
     Bytes, Record,
 };
-use vfs::{Dev, FdTable, FileOps, OpenFile, PollEvents};
+use vfs::{Dev, FdTable, FileOps, OpenFile, PollEvents, Vfs};
 
-use super::{leaves_alone, machine, page, pages_in, room, Program};
+use super::{
+    by_use, leaves_alone, machine, name_at, of_programs, page, pages_in, room, Next, Program,
+};
 use crate::{
     arch::{CurrentArch, Debug, Registers, TrapFrame, User, UserFrame},
     eventfd::EventFd,
@@ -202,15 +204,15 @@ fn registers() -> Registers {
     }
 }
 
-/// The record of `lone`, which goes on at [`ENTRY`].
-fn left(lone: &Lone, names: &UtsNs) -> Result<Holding, Errno> {
+/// The record of `lone`, which goes on at [`ENTRY`] and has its files in `vfs`.
+fn left(lone: &Lone, names: &UtsNs, vfs: &Vfs) -> Result<Holding, Errno> {
     let goes_on = GoesOn::ToUser(None);
     let thread = Leaving::with(lone.task.clone(), goes_on, registers());
     let all = Everybody {
         processes: vec![lone.process.clone()],
         threads: vec![thread],
     };
-    leave::programs(all, names, Vec::new())
+    leave::programs(all, names, Vec::new(), vfs.mounts(), Vec::new())
 }
 
 /// The timer has run out and the signal is not sent yet, or it is: the record
@@ -225,7 +227,7 @@ pub fn an_alarm_that_runs_out_stays() -> TestResult {
         interval: Duration::ZERO,
     });
     let look = || {
-        let holding = left(&lone, &UtsNs::initial());
+        let holding = left(&lone, &UtsNs::initial(), &program.vfs);
         let holding = holding.map_err(|_| "the process cannot be kept")?;
         let process = &holding.record().processes[0];
         Ok::<_, &str>((process.timers[0].next != 0, process.pending.len()))
@@ -243,7 +245,7 @@ pub fn has_all_of_a_process() -> TestResult {
     let lone = first(&program, files(&program)?)?;
     let before = time::now().as_nanos();
     let result = change(&lone).and_then(|()| {
-        let holding = || left(&lone, &UtsNs::initial());
+        let holding = || left(&lone, &UtsNs::initial(), &program.vfs);
         let first = holding().map_err(|_| "the process cannot be kept")?;
         has_what_changed(first.record(), before)?;
         // That checks whether the parts of the record fit together, too.
@@ -262,7 +264,7 @@ pub fn has_all_of_a_process() -> TestResult {
 fn left_by_one(program: &Program) -> Result<Holding, &'static str> {
     let lone = first(program, files(program)?)?;
     let holding = change(&lone).and_then(|()| {
-        let holding = left(&lone, &UtsNs::initial());
+        let holding = left(&lone, &UtsNs::initial(), &program.vfs);
         holding.map_err(|_| "the process cannot be kept")
     });
     let _ = lone.process.set_alarm(Setting::default());
@@ -322,10 +324,14 @@ fn add_history(record: &mut Record) {
     terminal.window = [24, 80, 1, 2];
 }
 
-fn arrive_in(program: &Program, record: &Record) -> Result<Arrived, handover::Error> {
+/// The processes of `record` and their files.
+fn arrive_all(record: &Record) -> Result<(Arrived, Next), handover::Error> {
+    let mut next = Next::of(record)?;
     // Its pages have other owners here.
     let mut own = |frame: PhysAddr, _| frame::page_info(frame).get();
-    arrive::all(record, &program.vfs, &mut own)
+    let record = of_programs(record);
+    let arrived = arrive::all(&record, &mut next.files, &next.vfs, &mut own)?;
+    Ok((arrived, next))
 }
 
 /// A process made from a record leaves the same record.
@@ -336,19 +342,20 @@ pub fn a_process_comes_back() -> TestResult {
     let before = owners(&record);
     let terminal = record.terminals[0].clone();
     add_history(&mut record);
-    let arrived = arrive_in(&program, &record).map_err(|error| {
+    let arrived = arrive_all(&record).map_err(|error| {
         log!(Error, "ktest: {error}");
         "it cannot be made"
     });
-    let result = arrived.and_then(|arrived| {
-        let mut entered = arrived.enter();
+    let result = arrived.and_then(|(arrived, mut next)| {
+        let entered = arrived.enter(&record, &mut next.files);
+        let mut entered = entered.map_err(|_| "it has no place")?;
         let task = entered.threads.pop().ok_or("no thread")?;
         let lone = Lone::of(task);
         // It would wake the thread before all else is there.
         let is_early = lone.process.alarm().value != Duration::ZERO;
         let (state, _) = procfs::state(&lone.process, Some(&lone.task));
         entered.set_timers(&record);
-        let result = leaves(&lone, &record);
+        let result = leaves(&lone, &record, &next.vfs);
         lone.process.set_alarm(Setting::default());
         lone.end();
         check(!is_early, "an alarm runs before the programs do")?;
@@ -461,7 +468,8 @@ fn in_order(record: &Record) -> Record {
 
 /// Whether `holding` has what `record` has.
 fn is_same(holding: &Holding, record: &Record) -> TestResult {
-    let (again, record) = (&in_order(holding.record()), &in_order(record));
+    let record = &in_order(&by_use(record));
+    let again = &in_order(&by_use(holding.record()));
     let host_name = &again.machine.host_name;
     let same = [
         (again.processes == record.processes, "another process"),
@@ -469,6 +477,8 @@ fn is_same(holding: &Holding, record: &Record) -> TestResult {
         (again.credentials == record.credentials, "other credentials"),
         (again.handlers == record.handlers, "other handlers"),
         (again.places == record.places, "other places"),
+        (again.mounts == record.mounts, "other mounts"),
+        (again.named_files == record.named_files, "other files there"),
         (again.descriptors == record.descriptors, "other descriptors"),
         (again.files == record.files, "other files"),
         (again.terminals == record.terminals, "another terminal"),
@@ -555,9 +565,11 @@ fn add_family(record: &mut Record) -> TestResult {
     });
     let again = record.descriptors[0].clone();
     record.descriptors.push(Descriptors { number: 2, ..again });
+    let again = record.places[0].clone();
     record.places.push(Places {
         number: 2,
         umask: 0o77,
+        ..again
     });
     let other = |tid, process, goes_on| parts::Thread {
         tid,
@@ -623,18 +635,19 @@ pub fn a_family_comes_back() -> TestResult {
     let terminal = record.terminals[0].clone();
     add_history(&mut record);
     add_family(&mut record)?;
-    let arrived = arrive_in(&program, &record).map_err(|error| {
+    let arrived = arrive_all(&record).map_err(|error| {
         log!(Error, "ktest: {error}");
         "it cannot be made"
     });
-    let result = arrived.and_then(|arrived| {
-        let entered = arrived.enter();
+    let result = arrived.and_then(|(arrived, mut next)| {
+        let entered = arrived.enter(&record, &mut next.files);
+        let entered = entered.map_err(|_| "one has no place")?;
         entered.set_timers(&record);
         let tasks = entered.threads;
         let found = FAMILY.iter().map(|pid| process::find(*pid));
         let found: Option<Vec<_>> = found.collect();
         let result = match &found {
-            Some(processes) => leaves_family(&tasks, processes, &record),
+            Some(processes) => leaves_family(&tasks, processes, &record, &next.vfs),
             None => Err("nobody finds one of them"),
         };
         end_all(tasks, found.unwrap_or_default());
@@ -652,6 +665,7 @@ fn leaves_family(
     tasks: &[Arc<Task>],
     processes: &[Arc<process::Process>],
     record: &Record,
+    vfs: &Vfs,
 ) -> TestResult {
     let thread = |task: &Arc<Task>| {
         task.user()
@@ -675,8 +689,8 @@ fn leaves_family(
         threads: threads.collect::<Result<_, _>>()?,
     };
     let names = tasks[0].user().ok_or("no user task")?.namespaces();
-    let again =
-        leave::programs(all, &names.uts, Vec::new()).map_err(|_| "they cannot be kept again")?;
+    let again = leave::programs(all, &names.uts, Vec::new(), vfs.mounts(), Vec::new());
+    let again = again.map_err(|_| "they cannot be kept again")?;
     is_same(&again, record)?;
     // That checks whether the parts of the record fit together, too.
     let programs = Programs::leave(again, &mut page()?, &room(u64::MAX));
@@ -700,7 +714,7 @@ fn end_all(tasks: Vec<Arc<Task>>, processes: Vec<Arc<process::Process>>) {
     }
 }
 
-fn leaves(lone: &Lone, record: &Record) -> TestResult {
+fn leaves(lone: &Lone, record: &Record, vfs: &Vfs) -> TestResult {
     // SAFETY: the thread has not run, and its frame stays as long as it.
     let frame = unsafe { &*lone.task.trap_frame() };
     check([frame.pc(), frame.sp()] == [ENTRY, STACK], "another frame")?;
@@ -708,7 +722,7 @@ fn leaves(lone: &Lone, record: &Record) -> TestResult {
     check(Arc::ptr_eq(&found, &lone.process), "another first process")?;
     drop(found);
     let names = lone.thread().namespaces().uts.clone();
-    let holding = left(lone, &names);
+    let holding = left(lone, &names, vfs);
     is_same(&holding.map_err(|_| "it cannot be kept again")?, record)
 }
 
@@ -737,11 +751,9 @@ pub fn takes_no_process_that_it_cannot_run() -> TestResult {
             record.terminals[0].device ^= 1 << 8
         }),
         ("a file that is not there", |record| {
-            for file in &mut record.files {
-                if let To::Line(line) = &mut file.to {
-                    line.name = Bytes(b"/none".to_vec());
-                }
-            }
+            let mut files = record.named_files.iter_mut();
+            let console = files.find(|file| file.name.0 == b"console");
+            console.expect("the console is open").name = Bytes(b"none".to_vec())
         }),
         ("a pipe that is too large", |record| {
             record.pipes[0].size = 1 << 27
@@ -771,7 +783,7 @@ pub fn takes_no_process_that_it_cannot_run() -> TestResult {
     let result = wrong.iter().try_for_each(|(what, change)| {
         let mut record = holding.record().clone();
         change(&mut record);
-        let is_refused = arrive_in(&program, &record).is_err();
+        let is_refused = arrive_all(&record).is_err();
         if !is_refused {
             log!(Error, "ktest: takes {what}");
         }
@@ -848,12 +860,11 @@ fn has_files(record: &Record) -> TestResult {
     let write_only = OpenFlags::O_WRONLY | OpenFlags::O_NONBLOCK;
     let encoded = |flags: OpenFlags| Some(flags.encode(crate::exec::HOST_PERSONALITY));
     check(flags(second) == encoded(write_only), "other flags")?;
-    let name = Bytes(b"/console".to_vec());
-    let mut names = record.files.iter().filter_map(|file| match &file.to {
-        To::Line(line) => Some(&line.name),
+    let mut lines = record.files.iter().filter_map(|file| match &file.to {
+        To::Line(line) => Some(name_at(record, &line.place)),
         _ => None,
     });
-    let has_name = names.next() == Some(&name) && names.next() == Some(&name);
+    let has_name = lines.by_ref().take(2).eq([b"/console", b"/console"]);
     check(has_name, "another name of the console")?;
     check(record.terminals.len() == 1, "more than the console")?;
     has_objects(record, objects)

@@ -79,6 +79,12 @@ impl Attributes {
         }
     }
 
+    /// Whether they are those of a new file, but for the times.
+    pub fn are_new(&self, perm: u32, uid: u32, gid: u32) -> bool {
+        let own = *self.own.lock();
+        (own.perm, own.uid, own.gid) == (perm, uid, gid)
+    }
+
     pub fn set_perm(&self, perm: u32) {
         self.own.lock().perm = perm;
     }

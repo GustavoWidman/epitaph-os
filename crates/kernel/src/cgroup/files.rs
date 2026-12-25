@@ -77,6 +77,9 @@ fn file_number(group: Id, file: File) -> u64 {
     inode_number(group) + file as u64 + 1
 }
 
+/// What `/proc/mounts` calls it.
+pub const NAME: &str = "cgroup2";
+
 struct Filesystem {
     dev: Dev,
     root: Arc<Dir>,
@@ -108,6 +111,20 @@ pub fn filesystem(
             root: with_tree(|tree| tree.handle(from)),
         }),
     })
+}
+
+/// Why the next kernel cannot make `filesystem`, which is one of these, as it
+/// is, if it cannot.
+pub fn why_not_left(filesystem: &dyn FileSystem) -> Option<&'static str> {
+    let root = with_tree(|tree| tree.is_unused().then(|| tree.handle(ROOT)));
+    let Some(root) = root else {
+        return Some("control groups");
+    };
+    let is_new = root.attributes.are_new(0o555, 0, 0) && root.xattrs.lock().list().is_empty();
+    let shows_all = (&*filesystem.root() as &dyn Any)
+        .downcast_ref()
+        .is_some_and(|shown: &Dir| shown.id == ROOT);
+    (!is_new || !shows_all).then_some("control groups with other owners or attributes")
 }
 
 pub(crate) fn parse(text: &[u8]) -> Result<u32> {
@@ -172,7 +189,7 @@ impl FileSystem for Filesystem {
     }
 
     fn name(&self) -> &'static str {
-        "cgroup2"
+        NAME
     }
 
     fn finds_by_handle(&self, _connectable: bool) -> bool {

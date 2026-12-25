@@ -109,13 +109,34 @@ impl DevPts {
 
     /// A new instance, for `mount` with `options`.
     pub fn new(dev: Dev, options: &[u8]) -> Result<Arc<DevPts>> {
-        let cred = process::cred();
-        let options = Options::parse(options, &cred)?;
         let mounts = process::current().thread().namespaces().mounts.clone();
         let most = match Arc::ptr_eq(&mounts, vfs().mounts()) {
             true => MAX,
             false => MAX - RESERVE,
         };
+        Self::with(dev, options, &process::cred(), most)
+    }
+
+    /// The one that [`DevPts::why_not_left`] had nothing against, under the
+    /// next kernel.
+    pub fn arrived(dev: Dev, options: &[u8]) -> Result<Arc<DevPts>> {
+        Self::with(dev, options, &Cred::root(), MAX)
+    }
+
+    /// Why the next kernel cannot make it again from its options, if it cannot.
+    pub fn why_not_left(&self) -> Option<&'static str> {
+        if !self.numbers.lock().is_empty() {
+            return Some("devpts with terminals");
+        }
+        let ptmx_mode = self.options.lock().ptmx_mode;
+        let is_new = self.most == MAX
+            && self.root.attributes.are_new(0o755, 0, 0)
+            && self.ptmx.attributes.are_new(ptmx_mode, 0, 0);
+        (!is_new).then_some("devpts with other owners or permissions")
+    }
+
+    fn with(dev: Dev, options: &[u8], cred: &Cred, most: u32) -> Result<Arc<DevPts>> {
+        let options = Options::parse(options, cred)?;
         Ok(Arc::new_cyclic(|this| DevPts {
             dev,
             options: IrqSpinLock::new(options),

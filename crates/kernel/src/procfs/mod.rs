@@ -69,6 +69,17 @@ impl ProcFs {
         let view = Arc::new(View::new(namespace, options)?);
         Ok(Arc::new(ProcFs { view }))
     }
+
+    /// One of the first namespace, as it was under another kernel.
+    pub fn arrived(options: &[u8], dev: Dev) -> Result<Arc<ProcFs>> {
+        let view = Arc::new(View::arrived(options, dev)?);
+        Ok(Arc::new(ProcFs { view }))
+    }
+
+    /// Whether it shows the first namespace.
+    pub fn is_of_host(&self) -> bool {
+        self.view.namespace == PidNs::INITIAL
+    }
 }
 
 impl FileSystem for ProcFs {

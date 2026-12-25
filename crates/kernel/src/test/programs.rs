@@ -9,17 +9,19 @@ mod settings;
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use core::{iter, ops::Range};
 
-use abi::Errno;
+use abi::{Errno, OpenFlags, AT_FDCWD};
 use cred::UserNs;
 use epitaph_boot::UEFI_MEMORY_TYPE_CONVENTIONAL;
 use handover::{
-    parts::{Contents, Object, Owner, Run, RunMarks},
+    parts::{Contents, MemoryNode, Object, Owner, Place, Run, RunMarks},
     Record,
 };
-use vfs::{OpenFile, Vfs};
+use vfs::{OpenFile, Path, Vfs};
 
-use super::{check, file_map, memory::Memory as Before, Test, TestResult};
+use super::{check, file_map, memory::Memory as Before, process::as_root, Test, TestResult};
 use crate::{
+    dev,
+    fs::{memory, places},
     kexec::{
         kept::Kept,
         memory::{scarce, Memory, Supply},
@@ -99,6 +101,80 @@ fn holding() -> Result<Holding, Errno> {
     Holding::new(machine(), Kept::default(), Vec::new())
 }
 
+/// What is left of a program that has just this memory, and files in `vfs`.
+fn left(spaces: Vec<Arc<Mm>>, vfs: &Vfs) -> Result<Holding, Errno> {
+    left_by::with_files(machine(), vfs.mounts(), |_, _| Ok(spaces))
+}
+
+/// The files of a record as the next kernel has them.
+struct Next {
+    files: places::Arrived,
+    vfs: Vfs,
+}
+
+impl Next {
+    fn of(record: &Record) -> Result<Self, handover::Error> {
+        let mut record = record.clone();
+        // Here the files of the last kernel have their pages still.
+        let mut own = |frame: PhysAddr, _| frame::page_info(frame).get();
+        let in_memory = memory::arrive(&mut record, &mut own)?;
+        let mut files = places::Arrived::new(Vec::new(), in_memory);
+        files.mount(&mut record)?;
+        let mounts = files.namespace().expect("it was just made").clone();
+        let vfs = Vfs::arrived(mounts, Arc::new(dev::Devices));
+        Ok(Self { files, vfs })
+    }
+
+    fn find(&mut self) -> impl FnMut(&Place) -> Result<Path, Errno> + '_ {
+        |place| self.files.path(place).map_err(|_| Errno::ENOENT)
+    }
+}
+
+/// The part of `record` that programs have, without the pages of files.
+fn of_programs(record: &Record) -> Record {
+    let mut record = record.clone();
+    let mut own = |frame: PhysAddr, _| frame::page_info(frame).get();
+    // Those that it takes are given back at once.
+    let taken = memory::arrive(&mut record, &mut own);
+    drop(taken);
+    record
+}
+
+/// What leads to `place` in its filesystem.
+fn name_at(record: &Record, place: &Place) -> Vec<u8> {
+    let mut parts = Vec::new();
+    let mut at = place.file;
+    while let Some(index) = at.checked_sub(1) {
+        let file = &record.named_files[index as usize];
+        parts.push(&file.name.0);
+        at = file.directory;
+    }
+    parts.reverse();
+    // The first one is the root, which has no name.
+    let names = parts.iter().skip(1);
+    names.flat_map(|name| [b"/", &name[..]].concat()).collect()
+}
+
+/// The object with the pages that the one with `number` shows. Those of a file
+/// in memory are with its filesystem.
+fn with_pages(record: &Record, number: u32) -> Option<u32> {
+    let mut objects = record.objects.iter();
+    let object = objects.find(|object| object.number == number)?;
+    let Contents::File(place) = &object.contents else {
+        return Some(number);
+    };
+    let file = &record.named_files[place.file as usize - 1];
+    let filesystem = record.mounted_filesystems[file.mounted as usize - 1].filesystem;
+    let sections = record.memory_inodes.iter();
+    let mut inodes = sections
+        .filter(|section| section.filesystem == filesystem)
+        .flat_map(|section| &section.inodes);
+    match &inodes.find(|inode| Some(inode.inode) == file.inode)?.node {
+        MemoryNode::File(file) => Some(file.object),
+        _ => None,
+    }
+}
+
 /// The memory of a program with a page of each kind.
 struct Program {
     mm: Arc<Mm>,
@@ -171,7 +247,7 @@ impl Program {
     }
 
     fn holding(&self) -> Result<Holding, Errno> {
-        left_by::memory(vec![self.mm.clone()], &self.vfs.root(), machine())
+        left(vec![self.mm.clone()], &self.vfs)
     }
 
     /// Each page that is in place, with its frame.
@@ -443,7 +519,10 @@ fn names_every_page_once() -> TestResult {
         own_pages += u64::from(of_program.is_some());
         let of_object = match mapping.object {
             0 => None,
-            object => named(record, &Owner::Object(object), index)?,
+            object => {
+                let object = with_pages(record, object).ok_or("a file without its pages")?;
+                named(record, &Owner::Object(object), index)?
+            }
         };
         let is_named = match (of_program.or(of_object), frame::page_info(frame).state()) {
             (Some(run), FrameState::Kept) => run.marks == RunMarks::GUARD,
@@ -463,19 +542,20 @@ fn names_every_page_once() -> TestResult {
     check(own_pages == 9, "not the pages that were written")?;
     for object in &record.objects {
         let pages = match &object.contents {
-            Contents::File(name) => {
-                check(name.0 == b"/file", "the file has another name")?;
-                check(object.len == FILE_PAGES * PAGE, "another length")?;
-                // All but the hole.
-                FILE_PAGES - 1
+            Contents::File(place) => {
+                let name = name_at(record, place);
+                check(name == b"/file", "the file has another name")?;
+                0
             }
             Contents::Vdso(_) => object.len / PAGE,
-            Contents::Memory(_) => return Err("memory that nobody mapped"),
+            // The file has all but its hole.
+            Contents::Memory(_) => FILE_PAGES - 1,
         };
         let has = runs(&Owner::Object(object.number));
         check(has == pages, "not all pages of an object")?;
     }
-    check(record.objects.len() == 2, "not the file and the vDSO")
+    let count = record.objects.len();
+    check(count == 3, "not the file, its pages and the vDSO")
 }
 
 /// A page that came after the others were kept stands for one of a kind that
@@ -500,8 +580,13 @@ fn a_page_nobody_keeps_is_seen() -> TestResult {
 /// besides goes with it.
 fn memory_comes_back() -> TestResult {
     let program = Program::new()?;
-    let name = b"/init".to_vec();
-    program.mm.with(|space| space.image_mut().last_name = name);
+    let run = as_root(&program.vfs, |caller| {
+        let flags = OpenFlags::O_CREAT | OpenFlags::O_RDONLY;
+        let file = program.vfs.open(caller, AT_FDCWD, b"/init", flags, 0o755)?;
+        file.path().ok_or(Errno::ENOENT)?.clone().run()
+    });
+    let run = run.map_err(|_| "no file to run")?;
+    program.mm.with(|space| space.image_mut().exe = Some(run));
     let before = program.owners();
     let holding = program.holding();
     let holding = holding.map_err(|_| "the program cannot be kept")?;
@@ -509,22 +594,24 @@ fn memory_comes_back() -> TestResult {
     // The next kernel is the only owner of what it finds. Here there are
     // others, and what they are of is noted.
     let mut own = |frame: PhysAddr, _| frame::page_info(frame).get();
-    let objects = arrive::objects(record, &mut own).map_err(|_| "no objects")?;
-    let space = arrive::space(record, &record.spaces[0], &objects, &mut own);
+    let mut next = Next::of(record).map_err(|_| "no files")?;
+    let left_over = of_programs(record);
+    let mut find = next.find();
+    let objects = arrive::objects(&left_over, &mut find, &mut own).map_err(|_| "no objects")?;
+    let space = &record.spaces[0];
+    let space = arrive::space(record, space, &objects, &mut find, &mut own);
     let mm = Mm::new(space.map_err(|_| "no address space")?, UserNs::INITIAL);
-    drop(objects);
+    drop((find, objects));
     let resident = |mm: &Mm| mm.with(|space| space.resident());
     let is_resident = resident(&mm).anonymous == resident(&program.mm).anonymous;
-    let again = left_by::memory(vec![mm], &program.vfs.root(), machine());
+    let again = left(vec![mm], &next.vfs);
     let again = again.map_err(|_| "it cannot be kept again")?;
-    check(
-        again.record().spaces == record.spaces,
-        "another address space",
-    )?;
-    check(again.record().objects == record.objects, "other objects")?;
-    check(pages_in(again.record()) == pages_in(record), "other pages")?;
+    let (found, wanted) = (by_use(again.record()), by_use(record));
+    check(found.spaces == wanted.spaces, "another address space")?;
+    check(found.objects == wanted.objects, "other objects")?;
+    check(pages_in(&found) == pages_in(&wanted), "other pages")?;
     check(is_resident, "another count of pages")?;
-    drop(again);
+    drop((again, next));
     drop(holding);
     check(program.owners() == before, "a page has too many owners")
 }
@@ -576,10 +663,10 @@ fn shared_memory_comes_back() -> TestResult {
         pages.flatten().collect()
     };
     let before = owners(&both);
-    let leave = |all: &[Arc<Mm>]| left_by::memory(all.to_vec(), &program.vfs.root(), machine());
-    let holding = leave(&both).map_err(|_| "both cannot be kept")?;
+    let holding = left(both.clone(), &program.vfs).map_err(|_| "both cannot be kept")?;
     let record = holding.record();
     let has_memory = |object: &Object| object.contents == Contents::Memory(true);
+    // That of the file comes after it.
     let memory = record.objects.iter().find(|object| has_memory(object));
     let memory = Owner::Object(memory.ok_or("no shared memory in the record")?.number);
     for (page, is_there) in [(0, false), (1, true), (2, false), (3, true), (4, false)] {
@@ -598,15 +685,18 @@ fn shared_memory_comes_back() -> TestResult {
 
     let mut own = |frame: PhysAddr, _| frame::page_info(frame).get();
     let copied = Copied::of(record, &mut own).map_err(|_| "no list of frames")?;
-    let objects = arrive::objects(record, &mut own).map_err(|_| "no objects")?;
+    let mut next = Next::of(record).map_err(|_| "no files")?;
+    let left_over = of_programs(record);
+    let mut find = next.find();
+    let objects = arrive::objects(&left_over, &mut find, &mut own).map_err(|_| "no objects")?;
     let mut made = Vec::new();
     for space in &record.spaces {
-        let space = arrive::space(record, space, &objects, &mut own);
+        let space = arrive::space(record, space, &objects, &mut find, &mut own);
         let space = space.map_err(|_| "no address space")?;
         made.push(Mm::new(space, UserNs::INITIAL));
     }
-    drop((copied, objects));
-    let again = leave(&made).map_err(|_| "they cannot be kept again")?;
+    drop((copied, find, objects));
+    let again = left(made.clone(), &next.vfs).map_err(|_| "they cannot be kept again")?;
     let (found, wanted) = (by_use(again.record()), by_use(record));
     let same = [
         (found.spaces == wanted.spaces, "other spaces"),
@@ -632,7 +722,7 @@ fn shared_memory_comes_back() -> TestResult {
         check(read(&made[1], at)? == seen, "the child sees something else")?;
     }
     check(read(&program.mm, private)? == b'p', "the old page changed")?;
-    drop(made);
+    drop((made, next));
     drop(holding);
     check(owners(&both) == before, "a page has too many owners")
 }

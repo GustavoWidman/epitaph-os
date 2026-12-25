@@ -19,7 +19,7 @@ use epitaph_boot::{
 use handover::{
     bitmap, copied_frames,
     page::{self, Handover, Piece, Place, LISTED},
-    parts::{DiskFilesystem, Run, RunMarks},
+    parts::{Run, RunMarks},
     section::{Sink, Sum},
     Costs, Record, Surroundings, Why,
 };
@@ -71,6 +71,9 @@ const COSTS: Costs = Costs {
     inode: 1024,
     name: 256,
     attribute: 256,
+    mount: 1536,
+    // One on a disk has an inode as well.
+    named_file: 2048,
 };
 
 /// How many pages a kernel takes to make the programs in `record`, which has
@@ -129,12 +132,6 @@ impl Holding {
         let runs = holding.record.runs.iter().flat_map(|runs| &runs.runs);
         holding.copied = copied_frames(runs.cloned()).map_err(|_| Errno::ENOMEM)?;
         Ok(holding)
-    }
-
-    /// Adds the mounted filesystems that are at rest.
-    pub fn with_files(mut self, filesystems: Vec<DiskFilesystem>) -> Self {
-        self.record.disk_filesystems = filesystems;
-        self
     }
 
     pub fn record(&self) -> &Record {

@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::{
-    parts::{Contents, MemoryNode, Owner, Run, RunMarks},
+    parts::{Contents, MemoryNode, Object, Owner, Run, RunMarks},
     Record, PAGE_SIZE,
 };
 
@@ -18,6 +18,7 @@ pub struct Costs {
     pub thread: u64,
     pub process: u64,
     pub mapping: u64,
+    /// An open file, or one that programs map.
     pub file: u64,
     /// A pipe, an eventfd or a timerfd, without the bytes in a pipe.
     pub object: u64,
@@ -44,6 +45,11 @@ pub struct Costs {
     pub name: u64,
     /// An extended attribute, but for the bytes of it.
     pub attribute: u64,
+    /// A mount, or the filesystem that it shows.
+    pub mount: u64,
+    /// A file that a mount or a program has a place at, but for the bytes of
+    /// its name.
+    pub named_file: u64,
 }
 
 /// By how many bits of the number of a page the tables of each level differ,
@@ -51,8 +57,8 @@ pub struct Costs {
 const LEVELS: [u32; 3] = [9, 18, 27];
 
 impl Record {
-    /// The bytes that a kernel takes to make the filesystems in memory, besides
-    /// the pages that their files have.
+    /// The bytes that a kernel takes to make the mounts, and the filesystems in
+    /// memory besides the pages that their files have.
     pub fn bytes_for_files(&self, costs: &Costs) -> u64 {
         let inodes: usize = self.memory_inodes.iter().map(|all| all.inodes.len()).sum();
         let names = self.memory_names.iter().flat_map(|all| &all.names);
@@ -62,7 +68,12 @@ impl Record {
             let bytes = one.name.0.len() + one.value.0.len();
             costs.attribute + bytes as u64
         });
-        inodes as u64 * costs.inode
+        let mounts = self.mounts.len() + self.mounted_filesystems.len();
+        let named = self.named_files.iter();
+        let named = named.map(|file| costs.named_file + file.name.0.len() as u64);
+        mounts as u64 * costs.mount
+            + named.sum::<u64>()
+            + inodes as u64 * costs.inode
             + names.sum::<u64>()
             + attributes.sum::<u64>()
             + self.pages_of_files() * costs.page_of_file
@@ -118,11 +129,13 @@ impl Record {
             tables(runs.flat_map(|runs| &runs.runs))
         });
         let shared = shared.saturating_sub(self.pages_of_files());
+        let is_file = |object: &&Object| matches!(object.contents, Contents::File(_));
+        let files = self.files.len() + self.objects.iter().filter(is_file).count();
         costs.once
             + self.threads.len() as u64 * costs.thread
             + self.processes.len() as u64 * costs.process
             + mappings as u64 * costs.mapping
-            + self.files.len() as u64 * costs.file
+            + files as u64 * costs.file
             + objects as u64 * costs.object
             + pipe_pages.sum::<u64>() * costs.pipe_page
             + descriptors.sum::<u64>() * costs.descriptor
@@ -211,6 +224,8 @@ mod tests {
             inode: 0,
             name: 0,
             attribute: 0,
+            mount: 0,
+            named_file: 0,
         };
         change(&mut costs);
         costs
@@ -231,7 +246,9 @@ mod tests {
             count(|costs| costs.mapping = 1),
             lens(&mut record.spaces.iter().map(|space| space.mappings.len()))
         );
-        assert_eq!(count(|costs| costs.file = 1), record.files.len() as u64);
+        // One is mapped and not open.
+        let files = record.files.len() as u64 + 1;
+        assert_eq!(count(|costs| costs.file = 1), files);
         // Two pipes, of which one has bytes, an eventfd and a timerfd.
         assert_eq!(count(|costs| costs.object = 1), 4);
         assert_eq!(count(|costs| costs.pipe_page = 1), 1);
@@ -256,13 +273,19 @@ mod tests {
         let of_attributes = attributes
             .iter()
             .map(|one| one.name.0.len() + one.value.0.len());
-        let bytes = (bytes_of_names + of_attributes.sum::<usize>()) as u64;
+        let named = &record.named_files;
+        let bytes_of_named: usize = named.iter().map(|file| file.name.0.len()).sum();
+        let bytes = (bytes_of_names + of_attributes.sum::<usize>() + bytes_of_named) as u64;
         assert_eq!(count(|_| ()), bytes);
         let inodes = record.memory_inodes[0].inodes.len() as u64;
         assert_eq!(count(|costs| costs.inode = 1), bytes + inodes);
         assert_eq!(count(|costs| costs.name = 1), bytes + names.len() as u64);
         let of_attributes = bytes + attributes.len() as u64;
         assert_eq!(count(|costs| costs.attribute = 1), of_attributes);
+        let of_named = bytes + named.len() as u64;
+        assert_eq!(count(|costs| costs.named_file = 1), of_named);
+        let mounts = record.mounts.len() + record.mounted_filesystems.len();
+        assert_eq!(count(|costs| costs.mount = 1), bytes + mounts as u64);
         // Two of a file, and one of the memory that programs share.
         assert_eq!(count(|costs| costs.page_of_file = 1), bytes + 2);
         let programs = record.bytes_to_go_on(&costs(|costs| costs.shared_page = 1));

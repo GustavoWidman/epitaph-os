@@ -21,7 +21,7 @@ use crate::{
     cmdline, epoll,
     exec::{self, Strings},
     fanotify, fatal,
-    fs::{self, ext4::resume},
+    fs::{self, ext4::resume, places::Arrived},
     inotify,
     kexec::programs::pages_to_make,
     log,
@@ -43,7 +43,7 @@ const INIT_ENV: [&[u8]; 3] = [b"PATH=/bin:/sbin", b"HOME=/root", b"TERM=vt100"];
 pub fn start_init(mut left: Option<Record>) {
     work::start_orphans();
     // The root may be on one of their disks, and is that filesystem then.
-    let resumed = left.as_ref().map(resume::all);
+    let on_disks = left.as_ref().map(resume::all);
     // Each frame has one owner so far, for the one place that names it.
     let mut own = |frame, kind| memory::charge(frame, kind);
     let arrive = |record| fs::memory::arrive(record, &mut own);
@@ -51,23 +51,24 @@ pub fn start_init(mut left: Option<Record>) {
     let in_memory = in_memory.unwrap_or_else(|error| {
         crate::fail(format_args!("cannot go on with the files: {error}"));
     });
-    let (vfs, rdinit) = fs::init(&in_memory.unwrap_or_default());
+    let (on_disks, in_memory) = (on_disks.unwrap_or_default(), in_memory.unwrap_or_default());
+    let mut arrived = Arrived::new(on_disks, in_memory);
+    let (vfs, rdinit) = fs::init(&mut arrived, left.as_mut());
     epoll::init();
     inotify::init();
     fanotify::init();
-    start_first(left, vfs, rdinit);
-    // Those that nobody uses are unmounted.
-    drop(resumed);
+    // What nobody uses is let go of at the end.
+    start_first(left, arrived, vfs, rdinit);
 }
 
 /// Starts the first process, whose root is that of `vfs`. It is never inlined,
 /// so that the process is not in the frame of `start_init`.
 #[inline(never)]
-fn start_first(left: Option<Record>, vfs: &Vfs, rdinit: Option<&'static str>) {
+fn start_first(left: Option<Record>, arrived: Arrived, vfs: &Vfs, rdinit: Option<&'static str>) {
     let namespaces = Namespaces::initial(vfs.mounts().clone());
     if let Some(record) = left {
         if !record.processes.is_empty() {
-            return go_on(record, vfs);
+            return go_on(record, arrived, vfs);
         }
         if let Err(error) = namespaces.uts.go_on_as(&record.machine) {
             crate::fail(format_args!("cannot take the machine's names: {error:?}"));
@@ -107,22 +108,12 @@ fn start_first(left: Option<Record>, vfs: &Vfs, rdinit: Option<&'static str>) {
 
 /// Has the processes go on that the last kernel left in `record`. There is no
 /// way back: their memory is nowhere else.
-fn go_on(record: Record, vfs: &Vfs) {
+fn go_on(record: Record, mut files: Arrived, vfs: &Vfs) {
     let start = time::now();
-    let make = || {
-        // Each frame has one owner so far, for whoever asks for it.
-        let mut own = |frame, kind| memory::charge(frame, kind);
-        let arrived = match arrive::all(&record, vfs, &mut own) {
-            Ok(arrived) => arrived,
-            Err(error) => crate::fail(format_args!("cannot go on with the programs: {error}")),
-        };
-        vdso::keep(arrived.objects.kept());
-        arrived.enter()
-    };
     #[cfg(feature = "handover")]
-    let (entered, taken) = mm::taken::by(make);
+    let (entered, taken) = mm::taken::by(|| make(&record, &mut files, vfs));
     #[cfg(not(feature = "handover"))]
-    let entered = make();
+    let entered = make(&record, &mut files, vfs);
     let took = time::now().saturating_duration_since(start);
     let left = mm::stats().free_bytes;
     let counted = pages_to_make(&record) * PAGE_SIZE as u64;
@@ -161,7 +152,9 @@ fn go_on(record: Record, vfs: &Vfs) {
     // That one took one too, which is free again.
     set_next();
     entered.set_timers(&record);
-    drop(record);
+    // Among the files is a mount of each disk, which would keep that busy for a
+    // program that unmounts it at once.
+    drop((record, files));
     fatal::has_taken_over();
     entered.threads.iter().for_each(sched::wake);
 }
@@ -204,6 +197,19 @@ pub(crate) fn end_apart(process: Arc<Process>, task: Arc<Task>) {
     }
     drop(task);
     super::release(&process);
+}
+
+/// Makes them, up to where nothing but their timers and a wake is missing.
+fn make(record: &Record, files: &mut Arrived, vfs: &Vfs) -> arrive::Entered {
+    // Each frame has one owner so far, for whoever asks for it.
+    let mut own = |frame, kind| memory::charge(frame, kind);
+    let made = arrive::all(record, files, vfs, &mut own).and_then(|arrived| {
+        vdso::keep(arrived.objects.vdsos());
+        arrived.enter(record, files)
+    });
+    made.unwrap_or_else(|error| {
+        crate::fail(format_args!("cannot go on with the programs: {error}"))
+    })
 }
 
 /// A process of root's without a parent, in the address space `mm` if it is to

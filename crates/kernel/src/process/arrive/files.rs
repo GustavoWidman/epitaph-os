@@ -3,18 +3,18 @@
 
 use alloc::{sync::Arc, vec::Vec};
 
-use ::cred::Cred;
-use abi::{OpenFlags, AT_FDCWD};
+use abi::OpenFlags;
 use handover::{
     parts::{self, Line, To},
     Error, Record,
 };
-use vfs::{Caller, Dev, FdTable, FileOps, FsContext, OpenFile, Vfs};
+use vfs::{Dev, FdTable, FileOps, OpenFile};
 
 use super::{of, wrong, Made, Numbered};
 use crate::{
     eventfd::EventFd,
     exec::HOST_PERSONALITY,
+    fs::places,
     pipe::Pipe,
     process::limits::RLIMIT_NOFILE,
     signalfd::SignalFd,
@@ -56,19 +56,18 @@ pub struct Files {
     pub timers: Vec<Arc<TimerFd>>,
 }
 
-/// The open files of `record` in the tree `vfs`.
-pub fn open(record: &Record, terminals: &Terminals, vfs: &Vfs) -> Result<Files, Error> {
+/// The open files of `record`, those with a name each at its place `among`
+/// those that came along.
+pub fn open(
+    record: &Record,
+    terminals: &Terminals,
+    among: &mut places::Arrived,
+) -> Result<Files, Error> {
     let behind = Behind::of(record)?;
-    // Somebody had them open, whatever that one may open as who it is.
-    let caller = Caller {
-        fs: &FsContext::new(vfs.root()),
-        files: &FdTable::new(0),
-        cred: &Arc::new(Cred::root()),
-    };
     let all = Numbered::of(
         &record.files,
         |left| left.number,
-        |left| opened(left, terminals, &behind, vfs, &caller),
+        |left| opened(left, terminals, &behind, among),
     );
     let timers = behind.timerfds.0.into_iter().map(|(_, timer)| timer);
     Ok(Files {
@@ -134,8 +133,7 @@ fn opened(
     left: &parts::File,
     terminals: &Terminals,
     behind: &Behind,
-    vfs: &Vfs,
-    caller: &Caller<'_>,
+    among: &mut places::Arrived,
 ) -> Made<Arc<OpenFile>> {
     // Without `..`, as whoever adds a field has to see to it here.
     let parts::File {
@@ -145,7 +143,7 @@ fn opened(
     } = left;
     let flags = OpenFlags::decode(HOST_PERSONALITY, *flags);
     let ops: Arc<dyn FileOps> = match to {
-        To::Line(line) => return on_line(line, flags, terminals, vfs, caller),
+        To::Line(line) => return on_line(line, flags, terminals, among),
         To::Pipe(end) => behind.pipes.get(end.pipe)?.end_again(end, flags)?,
         To::EventFd(number) => behind.eventfds.get(*number)?,
         To::TimerFd(number) => behind.timerfds.get(*number)?,
@@ -158,17 +156,14 @@ fn on_line(
     left: &Line,
     flags: OpenFlags,
     terminals: &Terminals,
-    vfs: &Vfs,
-    caller: &Caller<'_>,
+    among: &mut places::Arrived,
 ) -> Made<Arc<OpenFile>> {
-    let Line { name, terminal } = left;
-    let flags = flags | OpenFlags::O_NOCTTY;
-    let file = vfs.open(caller, AT_FDCWD, &name.0, flags, 0);
-    let file = file.map_err(|_| wrong("one that does not open"))?;
-    let on_terminal = file.ops_as::<TerminalFile>();
-    let own = on_terminal.as_deref().map(TerminalFile::terminal);
-    match own {
-        Some(own) if Arc::ptr_eq(own, &terminals.get(*terminal)?) => Ok(file),
-        _ => Err(wrong("one that is on another terminal")),
-    }
+    let Line {
+        place,
+        terminal,
+        outlives_hangup,
+    } = left;
+    let on_terminal = TerminalFile::arrived(terminals.get(*terminal)?, *outlives_hangup);
+    let file = OpenFile::arrived(among.path(place)?, Arc::new(on_terminal), flags);
+    file.map_err(|_| wrong("one that does not open"))
 }

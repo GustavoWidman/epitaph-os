@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicU16, Ordering};
 use abi::Errno;
 use cred::{Cred, UserNs};
 use handover::{
-    parts::{self, GoesOn, Life},
+    parts::{self, GoesOn, Life, Place},
     sort_by_key, Error, Record, Why,
 };
 use vfs::{FdTable, FsContext, Vfs};
@@ -33,7 +33,7 @@ use super::{
 use crate::{
     arch::{CurrentArch, Debug, Registers},
     eventfd,
-    fs::nameless,
+    fs::{nameless, places},
     ipc::sem::Undo,
     kexec::memory::list_of,
     mm::user::arrive::{self, Copied, Own},
@@ -56,6 +56,7 @@ pub struct Arrived {
     threads: Vec<Arc<Task>>,
     /// Those behind files.
     timers: Vec<Arc<TimerFd>>,
+    places: Numbered<Arc<FsContext>>,
     /// What they map besides their own pages.
     pub objects: arrive::Objects,
 }
@@ -70,26 +71,37 @@ pub struct Entered {
 }
 
 impl Arrived {
-    /// Enters the processes where everybody finds them.
-    pub fn enter(self) -> Entered {
+    /// Enters the processes of `record` where everybody finds them, each where
+    /// it was among the `files`.
+    pub fn enter(self, record: &Record, files: &mut places::Arrived) -> Result<Entered, Error> {
         let Self {
             processes,
             threads,
             timers,
+            places,
             // Their memory has them.
             objects: _,
         } = self;
         rest::arrive();
         processes.iter().for_each(Process::publish);
+        // Some may be in the directory of a process in `/proc`.
+        for left in &record.places {
+            let own = places.get(left.number);
+            own.and_then(|own| go_to(&own, left, files))
+                .map_err(|why| Error {
+                    part: "places",
+                    why,
+                })?;
+        }
         for task in &threads {
             let process = task.user().map(Thread::process);
             process.expect("a user task").begin_with(task);
         }
-        Entered {
+        Ok(Entered {
             processes,
             threads,
             timers,
-        }
+        })
     }
 }
 
@@ -110,6 +122,19 @@ impl Entered {
         }
         self.timers.iter().for_each(|timer| timer.go_on());
     }
+}
+
+fn go_to(own: &FsContext, left: &parts::Places, files: &mut places::Arrived) -> Made<()> {
+    // Without `..`, as whoever adds a field has to see to it here.
+    let parts::Places {
+        number: _,
+        root,
+        working,
+        umask,
+    } = left;
+    own.go_on_at(files.path(root)?, files.path(working)?);
+    own.set_umask(*umask);
+    Ok(())
 }
 
 /// Things of a record by their numbers, in the order of those.
@@ -152,14 +177,20 @@ struct Parts {
     namespaces: Arc<Namespaces>,
 }
 
-/// All processes in `record`, in the tree of files `vfs`.
-pub fn all(record: &Record, vfs: &Vfs, own: Own<'_>) -> Result<Arrived, Error> {
+/// All processes in `record`, whose files are among those that have come
+/// along, in the tree `vfs`.
+pub fn all(
+    record: &Record,
+    among: &mut places::Arrived,
+    vfs: &Vfs,
+    own: Own<'_>,
+) -> Result<Arrived, Error> {
     nameless::go_on_from(record.machine.next_inode);
     eventfd::go_on_from(record.machine.next_eventfd);
     let namespaces = Namespaces::initial(vfs.mounts().clone());
     let named = namespaces.uts.go_on_as(&record.machine);
     named.map_err(|_| of("machine")(wrong("a name that is too long")))?;
-    let (spaces, objects) = memory(record, own).map_err(of("address space"))?;
+    let (spaces, objects) = memory(record, among, own).map_err(of("address space"))?;
     let credentials = Numbered::of(
         &record.credentials,
         |left| left.number,
@@ -175,15 +206,12 @@ pub fn all(record: &Record, vfs: &Vfs, own: Own<'_>) -> Result<Arrived, Error> {
     let places = Numbered::of(
         &record.places,
         |left| left.number,
-        |left| {
-            let places = FsContext::new(vfs.root());
-            places.set_umask(left.umask);
-            Ok(Arc::new(places))
-        },
+        // It gets there once it can be found itself.
+        |_| Ok(Arc::new(FsContext::new(vfs.root()))),
     )
     .map_err(of("places"))?;
     let terminals = files::Terminals::of(record).map_err(of("terminal"))?;
-    let files::Files { all: files, timers } = files::open(record, &terminals, vfs)?;
+    let files::Files { all: files, timers } = files::open(record, &terminals, among)?;
     let tables = Numbered::of(
         &record.descriptors,
         |left| left.number,
@@ -212,6 +240,7 @@ pub fn all(record: &Record, vfs: &Vfs, own: Own<'_>) -> Result<Arrived, Error> {
         processes,
         threads,
         timers,
+        places: parts.places,
         objects,
     })
 }
@@ -226,18 +255,29 @@ fn wrong(what: &'static str) -> Why {
     Why::Value(what)
 }
 
-fn memory(record: &Record, own: Own<'_>) -> Made<(Numbered<Arc<Mm>>, arrive::Objects)> {
+fn memory(
+    record: &Record,
+    among: &mut places::Arrived,
+    own: Own<'_>,
+) -> Made<(Numbered<Arc<Mm>>, arrive::Objects)> {
     let why = |errno| match errno {
         Errno::ENOMEM => Why::NoMemory,
+        Errno::ENOENT => wrong("a file that is not there"),
         _ => wrong("memory that does not fit together"),
     };
     let _copied = Copied::of(record, own).map_err(why)?;
-    let objects = arrive::objects(record, own).map_err(why)?;
-    if !objects.kept().all(|pages| vdso::knows(pages)) {
+    let mut find = |place: &Place| {
+        among.path(place).map_err(|why| match why {
+            Why::NoMemory => Errno::ENOMEM,
+            _ => Errno::ENOENT,
+        })
+    };
+    let objects = arrive::objects(record, &mut find, own).map_err(why)?;
+    if !objects.vdsos().all(|pages| vdso::knows(pages)) {
         return Err(wrong("a vDSO that this kernel does not know"));
     }
     let make = |space: &parts::Space| {
-        let made = arrive::space(record, space, &objects, own).map_err(why)?;
+        let made = arrive::space(record, space, &objects, &mut find, own).map_err(why)?;
         let mm = Mm::new(made, UserNs::INITIAL);
         let core = coredump::Choice::arrived(space.dumpable, space.dump_filter);
         let core = core.ok_or(wrong("no such choice of who may see it"))?;

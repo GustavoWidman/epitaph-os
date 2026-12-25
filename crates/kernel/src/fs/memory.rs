@@ -4,6 +4,7 @@
 //! their pages.
 
 use alloc::{
+    collections::BTreeSet,
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -17,11 +18,14 @@ use handover::{
 };
 use spin::Once;
 use vfs::{
+    places::Nameless,
     tmpfs::{self, Keeper, Tmpfs, Tree},
     Dev, FileSystem, Inode, Page,
 };
 
-use super::{Kernel, MEMFD, MEMFD_DEV, ROOT_DEV};
+#[cfg(feature = "handover")]
+use super::MEMFD;
+use super::{Kernel, DEVFS_DEV, MEMFD_DEV, ROOT_DEV};
 use crate::{
     kexec::{
         kept::{self, Kept},
@@ -39,29 +43,39 @@ const PAGE: u64 = PAGE_SIZE as u64;
 /// What the initramfs was unpacked into, for as long as something uses it.
 pub(super) static ROOT: Once<Weak<Tmpfs>> = Once::new();
 
-/// Adds the filesystems to `record`, which has those on disks already, and the
-/// pages of their files to `kept`. Nothing changes them meanwhile.
+/// Adds the filesystems to `record` that are there without a program, and that
+/// has those on disks already.
+#[cfg(feature = "handover")]
 pub fn leave(record: &mut Record, kept: &mut Kept) -> Result<(), Errno> {
     let root = ROOT.get().and_then(Weak::upgrade);
     let nameless = MEMFD.get().map(|(fs, _)| fs.clone());
-    leave_all(root.into_iter().chain(nameless), record, kept)
+    let on_disks = record.disk_filesystems.last().map_or(0, |at| at.number);
+    let all = root.into_iter().chain(nameless);
+    let all: Vec<_> = (on_disks + 1..).zip(all).collect();
+    leave_all(&all, &Vec::new(), record, kept)
 }
 
-/// The same for these.
+/// Adds these `filesystems`, each with its number, to `record`, and the pages
+/// of their files to `kept`. Files that are `nameless` go along. Nothing
+/// changes them meanwhile.
 pub(crate) fn leave_all(
-    filesystems: impl Iterator<Item = Arc<Tmpfs>>,
+    filesystems: &[(u32, Arc<Tmpfs>)],
+    nameless: &Nameless,
     record: &mut Record,
     kept: &mut Kept,
 ) -> Result<(), Errno> {
     let mut tree = Tree::default();
-    let on_disks = record.disk_filesystems.last().map_or(0, |at| at.number);
-    for (number, filesystem) in (on_disks + 1..).zip(filesystems) {
+    for (number, filesystem) in filesystems {
+        let mut held = Vec::new();
+        for (_, inode) in nameless.iter().filter(|(of, _)| of == number) {
+            push(&mut held, inode.clone())?;
+        }
         let mut keeping = Keeping {
             objects: &mut record.objects,
             kept,
         };
-        let left = filesystem.leave(number, &[], &mut tree, &mut keeping);
-        let left = left.map_err(|why| refused(&filesystem, why))?;
+        let left = filesystem.leave(*number, &held, &mut tree, &mut keeping);
+        let left = left.map_err(|why| refused(filesystem, why))?;
         push(&mut record.memory_filesystems, left)?;
     }
     record.memory_inodes = tree.inodes;
@@ -122,7 +136,7 @@ impl Keeper for Keeping<'_> {
 /// The filesystems that the last kernel had in memory. What nobody took from
 /// here is gone with this.
 #[derive(Default)]
-pub struct Arrived(Vec<tmpfs::Arrived>);
+pub struct Arrived(Vec<(u32, tmpfs::Arrived)>);
 
 impl Arrived {
     /// What an initramfs was unpacked into, under whichever kernel that was.
@@ -135,8 +149,19 @@ impl Arrived {
         self.with_dev(MEMFD_DEV)
     }
 
+    /// That of `/dev`.
+    pub(super) fn devices(&self) -> Option<Arc<Tmpfs>> {
+        self.with_dev(DEVFS_DEV)
+    }
+
+    /// The one that has this number in the record.
+    pub(super) fn with_number(&self, number: u32) -> Option<&tmpfs::Arrived> {
+        let mut all = self.0.iter();
+        Some(&all.find(|(own, _)| *own == number)?.1)
+    }
+
     pub(crate) fn with_dev(&self, dev: Dev) -> Option<Arc<Tmpfs>> {
-        let mut all = self.0.iter().map(tmpfs::Arrived::filesystem);
+        let mut all = self.0.iter().map(|(_, arrived)| arrived.filesystem());
         all.find(|filesystem| filesystem.dev() == dev).cloned()
     }
 }
@@ -156,13 +181,20 @@ pub fn arrive(record: &mut Record, own: Own<'_>) -> Result<Arrived, Error> {
             part: "files in memory",
             why,
         })?;
-        push(&mut all, arrived).map_err(|_| Error {
+        push(&mut all, (filesystem.number, arrived)).map_err(|_| Error {
             part: "files in memory",
             why: Why::NoMemory,
         })?;
     }
-    let objects = tree.inodes.iter().flat_map(|section| &section.inodes);
-    let of_files = objects.filter_map(|inode| object_of(&inode.node)).count();
+    let inodes = tree.inodes.iter().flat_map(|section| &section.inodes);
+    let of_files: BTreeSet<_> = inodes.filter_map(|at| object_of(&at.node)).collect();
+    // What is left is that of programs.
+    record.objects.retain(|at| !of_files.contains(&at.number));
+    record.runs.retain(|at| match at.owner {
+        Owner::Object(number) => !of_files.contains(&number),
+        Owner::Space(_) => true,
+    });
+    let of_files = of_files.len();
     if of_files != 0 {
         let took = time::now().saturating_duration_since(start);
         let used = free.saturating_sub(mm::stats().free_bytes);

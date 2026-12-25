@@ -401,23 +401,7 @@ pub(super) fn caller_root() -> vfs::Path {
 }
 
 pub(super) fn readlink(pid: Pid, link: Link) -> Result<Vec<u8>> {
-    match link_target(pid, link) {
-        Err(Errno::ENOENT) if matches!(link, Link::Exe) => last_name(pid),
-        target => link_text(&target?),
-    }
-}
-
-/// What the file of a program was called under the last kernel, which left the
-/// program without it.
-fn last_name(pid: Pid) -> Result<Vec<u8>> {
-    inspect(pid, |_, thread| {
-        let mm = thread.live_mm().ok_or(Errno::ENOENT)?;
-        let name = mm.with(|space| space.image().last_name.clone());
-        match name.is_empty() {
-            true => Err(Errno::ENOENT),
-            false => Ok(name),
-        }
-    })
+    link_text(&link_target(pid, link)?)
 }
 
 /// The file that `link` of process `pid` stands for.

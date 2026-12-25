@@ -47,8 +47,9 @@ fn what_is_named_is_there() {
         }),
         ("file: no such terminal", |record| {
             record.files[0].to = To::Line(Line {
-                name: Bytes(b"/dev/console".to_vec()),
+                place: Place { mount: 0, file: 9 },
                 terminal: 2,
+                outlives_hangup: false,
             })
         }),
         ("file: no such pipe", |record| {
@@ -187,7 +188,7 @@ fn pages_have_a_place() {
     let shared = after(|record| record.runs[2].runs[1].page = 0x6_1000);
     assert_eq!(shared, "pages: a page of its own in a shared mapping");
     let past = "pages: a page past the end of its object";
-    assert_eq!(run(3, 0, |run| run.count = 4), past);
+    assert_eq!(run(5, 0, |run| run.count = 4), past);
     let far = "pages: a run past the end of all pages";
     assert_eq!(run(1, 2, |run| run.page = u64::MAX), far);
     let owners = after(|record| record.runs.swap(0, 4));
@@ -200,16 +201,16 @@ fn frames_have_one_owner() {
         after(move |record| change(&mut record.runs[runs].runs[at]))
     };
     let free = "pages: a frame that was not kept, or is there twice";
-    assert_eq!(run(3, 0, |run| run.frame = 0x10e), free);
-    assert_eq!(run(3, 0, |run| run.frame = 0x1fe), free);
-    assert_eq!(run(3, 0, |run| run.frame = 0), free);
+    assert_eq!(run(5, 0, |run| run.frame = 0x10f), free);
+    assert_eq!(run(5, 0, |run| run.frame = 0x1ff), free);
+    assert_eq!(run(5, 0, |run| run.frame = 0), free);
     let far = "pages: a run past the end of all pages";
-    assert_eq!(run(3, 0, |run| run.frame = u64::MAX), far);
+    assert_eq!(run(5, 0, |run| run.frame = u64::MAX), far);
     let guard = "pages: a guard with a frame";
     assert_eq!(run(1, 1, |run| run.frame = 0x1f0), guard);
     let object = "pages: a marked page of an object";
-    assert_eq!(run(3, 0, |run| run.marks = RunMarks::GUARD), object);
-    assert_eq!(run(3, 0, |run| run.marks = RunMarks::COPIED), object);
+    assert_eq!(run(5, 0, |run| run.marks = RunMarks::GUARD), object);
+    assert_eq!(run(5, 0, |run| run.marks = RunMarks::COPIED), object);
 }
 
 /// Both address spaces have frame 0x120.
@@ -784,6 +785,51 @@ fn mounts_come_with_the_next_numbers() {
     record.mounts.clear();
     let (bytes, sum) = written(&record);
     assert_eq!(read(&bytes, sum), Ok(record));
+}
+
+/// All that a program has a file for names a mount of that and a name in it.
+#[test]
+fn programs_have_places() {
+    fn wrong(record: &mut Record, at: usize) -> &mut Place {
+        let To::Line(line) = &mut record.files[0].to else {
+            panic!("the first file is a terminal");
+        };
+        let of_object = match &mut record.objects[0].contents {
+            Contents::File(place) => place,
+            _ => panic!("the first object is a file"),
+        };
+        let places = &mut record.places[0];
+        let all = [
+            of_object,
+            record.spaces[1].executable.as_mut().unwrap(),
+            &mut line.place,
+            &mut places.root,
+            &mut places.working,
+        ];
+        all.into_iter().nth(at).unwrap()
+    }
+    let sections = ["object", "address space", "file", "places", "places"];
+    for (at, section) in sections.into_iter().enumerate() {
+        let file = after(|record| wrong(record, at).file = 10);
+        assert_eq!(file, alloc::format!("{section}: no such file"));
+        let mount = after(|record| wrong(record, at).mount = 5);
+        assert_eq!(mount, alloc::format!("{section}: no such mount"));
+        let other = after(|record| *wrong(record, at) = Place { mount: 2, file: 1 });
+        assert_eq!(
+            other,
+            alloc::format!("{section}: a file of another filesystem")
+        );
+    }
+    let none = after(|record| record.spaces[0].executable = None);
+    assert_eq!(none, "fits");
+}
+
+#[test]
+fn files_have_their_own_pages() {
+    let len = after(|record| record.objects[0].len = 1);
+    assert_eq!(len, "object: a length that is the file's");
+    let pages = after(|record| record.runs[3].owner = Owner::Object(1));
+    assert_eq!(pages, "pages: a page past the end of its object");
 }
 
 /// Two directories that are in each other have a name each, and nobody finds
