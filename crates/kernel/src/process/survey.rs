@@ -16,7 +16,7 @@ use vfs::{FdTable, OpenFile, Path};
 
 use super::{seccomp::Mode, Controls, Life, Mm, Pid, Process, Thread};
 use crate::{
-    fs,
+    block, fs,
     mm::user::{Backing, Sharing, Vma, VmaName},
     namespace::{Namespaces, Net, LINKS},
     netdev::config,
@@ -50,6 +50,10 @@ pub fn report() -> Result<String, Errno> {
     fs::ext4::rest::in_the_way()
         .iter()
         .for_each(|why| lines.add(why));
+    lines.about = String::from("disks");
+    block::made_disks()
+        .iter()
+        .for_each(|name| lines.add(format_args!("{name} is made of a file or of other disks")));
     Ok(all)
 }
 
