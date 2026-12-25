@@ -7,7 +7,7 @@ use core::sync::atomic::Ordering;
 use abi::Errno;
 use vfs::{Inode, Result};
 
-use super::{now, Node, PAGE};
+use super::{now, Node, Stamps, PAGE};
 use crate::process;
 
 impl Node {
@@ -44,7 +44,7 @@ impl Node {
                     true => fs.insert_range(self.ino, offset, len, now()),
                     false => fs.collapse(self.ino, offset, len, now()),
                 }?;
-                self.changed(fs, raw, true);
+                self.stamped(fs, raw, true, Stamps::Both);
                 self.size.store(new_size, Ordering::Release);
                 Ok(())
             })?;
@@ -58,7 +58,7 @@ impl Node {
                     mm.with(|space| space.file_punched(&inode, moved.clone()));
                 });
             }
-            *self.mtime.lock() = None;
+            self.times.lock().written = None;
         }
         self.shared.after_change();
         Ok(())

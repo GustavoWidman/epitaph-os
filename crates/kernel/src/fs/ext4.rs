@@ -72,9 +72,9 @@ use vfs::{
     dirty::Due,
     flags, AccessTimes, Acl, AclKind, Acls, Arrival, Cached, Dev, DirEntry, DirectIo, FileOps,
     FileSystem, FileType, FileUsage, FsStats, Handle, Inode, Known, LastWrites, Listing, Metadata,
-    NameLock, NewNode, Page, PageSet, PollEvents, RenameMode, RunSink, SetAttr, Tag, TimeSet, Told,
-    TrimRange, Watcher, WriteAt, WriteErrors, LISTING_END, PAGE_SIZE, S_ISGID, S_ISUID,
-    XATTR_CREATE, XATTR_REPLACE,
+    NameLock, NewNode, Page, PageSet, PollEvents, RenameMode, RunSink, SetAttr, Tag, TimeSet,
+    Times, Told, TrimRange, Watcher, WriteAt, WriteErrors, LISTING_END, PAGE_SIZE, S_ISGID,
+    S_ISUID, XATTR_CREATE, XATTR_REPLACE,
 };
 
 use crate::{
@@ -305,10 +305,18 @@ fn report(err: Error) -> Errno {
 }
 
 fn now() -> ext4::Time {
-    let now = time::timestamp();
+    ext4_time_of(time::timestamp())
+}
+
+/// A time after every one that a file has; see [`time::later_timestamp`].
+fn later() -> ext4::Time {
+    ext4_time_of(time::later_timestamp())
+}
+
+fn ext4_time_of(time: Duration) -> ext4::Time {
     ext4::Time {
-        sec: now.as_secs() as i64,
-        nsec: now.subsec_nanos(),
+        sec: time.as_secs() as i64,
+        nsec: time.subsec_nanos(),
     }
 }
 
@@ -1539,22 +1547,22 @@ impl Shared {
         fs.release(ino, now()).map_err(report)
     }
 
-    /// Takes `raw`, which a change just wrote, into its node, if one is
-    /// cached.
-    fn changed(&self, fs: &Filesystem<Source>, raw: ext4::Inode) {
+    /// Takes `raw`, which a change just wrote and gave its `ctime`, into its
+    /// node, if one is cached.
+    fn changed(&self, fs: &mut Filesystem<Source>, raw: ext4::Inode) {
         let node = self.nodes.lock().get(&raw.ino).cloned();
         if let Some(node) = node {
-            node.changed(fs, raw, false);
+            node.stamped(fs, raw, false, Stamps::Changed);
         }
     }
 
     /// Takes the newest copy of inode `ino` into its node, if one is
-    /// cached.
-    fn refresh(&self, fs: &Filesystem<Source>, ino: u32) {
+    /// cached, after a change that gave the inode its `ctime`.
+    fn refresh(&self, fs: &mut Filesystem<Source>, ino: u32) {
         let node = self.nodes.lock().get(&ino).cloned();
         if let Some(node) = node {
             if let Ok(raw) = fs.unlinked_inode(ino) {
-                node.changed(fs, raw, false);
+                node.stamped(fs, raw, false, Stamps::Changed);
             }
         }
     }
@@ -2920,12 +2928,12 @@ impl Writeback<'_> {
             let grows = self.end > node.raw.lock().size;
             // Until the inode has it, the time stays where `stat` finds it. A
             // time that a program set since has taken its place.
-            let mtime = *node.mtime.lock();
+            let mtime = node.times.lock().written;
             if grows || mtime.is_some() || self.fresh {
                 let size = if grows { self.end } else { 0 };
                 let raw = fs.written(node.ino, 0, 0, size, mtime)?;
                 node.changed(fs, raw, grows || self.fresh);
-                node.time_stored(mtime);
+                node.times.lock().stored(mtime);
             }
             Ok(())
         });
@@ -3047,9 +3055,10 @@ struct Node {
     /// A regular file's size, past `raw`'s while written data waits for
     /// writeback.
     size: AtomicU64,
-    /// A modification time not yet in the transaction: writes set it in
-    /// memory and writeback stores it, as Linux keeps the inode dirty.
-    mtime: SpinLock<Option<ext4::Time>>,
+    /// A modification time not yet in the transaction, and what programs saw
+    /// of the times. Writes set it in memory and writeback stores it, as Linux
+    /// keeps the inode dirty. Its lock comes before that of `raw`.
+    times: SpinLock<Times<ext4::Time>>,
     /// The second until which reads leave the access time as it is, or 0
     /// for one that has to look. Whatever changes the inode resets it.
     read_until: AtomicI64,
@@ -3168,6 +3177,25 @@ impl Node {
     /// cached. Which transaction changed the inode last is not known any
     /// more, so it is taken to be the running one.
     fn insert(shared: &Arc<Shared>, fs: &Filesystem<Source>, raw: ext4::Inode) -> Arc<Node> {
+        let times = match shared.nanoseconds {
+            true => Times::of_known(raw.ctime),
+            false => Times::of_new(),
+        };
+        Node::insert_with(shared, fs, raw, times)
+    }
+
+    /// [`Node::insert`] for an inode that was just made, which no program has
+    /// looked at.
+    fn insert_new(shared: &Arc<Shared>, fs: &Filesystem<Source>, raw: ext4::Inode) -> Arc<Node> {
+        Node::insert_with(shared, fs, raw, Times::of_new())
+    }
+
+    fn insert_with(
+        shared: &Arc<Shared>,
+        fs: &Filesystem<Source>,
+        raw: ext4::Inode,
+        times: Times<ext4::Time>,
+    ) -> Arc<Node> {
         let sequence = sequence_value(fs.running_sequence());
         let _for_all = ForAll::begin();
         let mut nodes = shared.nodes.lock();
@@ -3186,7 +3214,7 @@ impl Node {
             size: AtomicU64::new(raw.size),
             synchrony: AtomicU32::new(raw.flags & vfs::flags::SYNCHRONOUS),
             raw: SpinLock::new(raw),
-            mtime: SpinLock::new(None),
+            times: SpinLock::new(times),
             read_until: AtomicI64::new(0),
             pages: Pages::of_file(),
             unsaved: SpinLock::new(Unsaved::new(shared.block_size)),
@@ -3455,13 +3483,14 @@ impl Node {
             let grows = end > self.raw.lock().size;
             let size = if grows { end } else { 0 };
             let raw = fs.written(self.ino, 0, 0, size, Some(time))?;
-            self.changed(fs, raw, grows || !landing.runs.is_empty());
+            let data = grows || !landing.runs.is_empty();
+            self.stamped(fs, raw, data, Stamps::Both);
             // Not that of a buffered write since.
-            let mut waiting = self.mtime.lock();
-            if waiting.is_some_and(|waiting| waiting <= time) {
-                *waiting = None;
+            let mut times = self.times.lock();
+            if times.written.is_some_and(|written| written <= time) {
+                times.written = None;
             }
-            drop(waiting);
+            drop(times);
             self.forget_landing(landing);
             Ok(())
         })
@@ -3527,23 +3556,100 @@ impl Node {
         self.read_until.store(0, Ordering::Relaxed);
     }
 
+    /// Takes `raw` as [`Node::changed`] does, from a change that set the times
+    /// `what`. They become later ones if a program saw a `ctime` that is not
+    /// before this one, which it may have done until the change was over.
+    fn stamped(&self, fs: &mut Filesystem<Source>, raw: ext4::Inode, data: bool, what: Stamps) {
+        self.changed(fs, raw, data);
+        if !self.hides_change(what) {
+            return;
+        }
+        let time = later();
+        let again = ext4::Attr {
+            mtime: (what == Stamps::Both).then_some(time),
+            ..ext4::Attr::default()
+        };
+        // The change itself is made, and an inode that cannot be written now
+        // stops the filesystem anyway.
+        if let Ok(raw) = fs.set_attr(self.ino, again, time) {
+            self.changed(fs, raw, data);
+        }
+    }
+
+    /// Whether a program could miss the change that `raw` has, which set the
+    /// times `what`.
+    fn hides_change(&self, what: Stamps) -> bool {
+        let mut times = self.times.lock();
+        let raw = self.raw.lock();
+        // That of a write before the change has nothing to say any more.
+        if what == Stamps::Both && times.written.is_some_and(|written| written <= raw.mtime) {
+            times.written = None;
+        }
+        let (_, ctime) = times.of((raw.mtime, raw.ctime));
+        times.hides(ctime)
+    }
+
     /// Records that the file's data changed, for the writeback to store.
     fn modified(&self) {
-        *self.mtime.lock() = Some(now());
-        self.read_until.store(0, Ordering::Relaxed);
+        let mut times = self.times.lock();
+        let stored = {
+            let raw = self.raw.lock();
+            (raw.mtime, raw.ctime)
+        };
+        if times.write(stored, now(), later) {
+            self.read_until.store(0, Ordering::Relaxed);
+        }
     }
 
     /// Whether a writeback of `what` has a time to store.
     fn has_time_for(&self, what: What) -> bool {
-        what == What::DataAndTime && self.mtime.lock().is_some()
+        what == What::DataAndTime && self.times.lock().written.is_some()
     }
 
-    /// Forgets the time `stored`, which the inode has, unless a write set
-    /// another since.
-    fn time_stored(&self, stored: Option<ext4::Time>) {
-        let mut waiting = self.mtime.lock();
-        if *waiting == stored {
-            *waiting = None;
+    /// [`Inode::metadata`], which programs get to see if it is `to_show`.
+    fn metadata_for(&self, to_show: bool) -> Metadata {
+        // Blocks promised to pages count as the file's, as on Linux.
+        let delayed = self.delayed.lock().len() as u64 * (self.shared.block_size / 512);
+        let mut times = self.times.lock();
+        let raw = self.raw.lock();
+        let (mtime, ctime) = times.of((raw.mtime, raw.ctime));
+        // Whole seconds show none of what lies between.
+        if to_show && self.shared.nanoseconds {
+            times.show(ctime);
+        }
+        drop(times);
+        let mut blocks = raw.blocks + delayed;
+        // Linux counts inline data as allocated storage too.
+        if raw.is_inline() {
+            blocks += raw.size.div_ceil(512);
+        }
+        let size = match raw.file_type() {
+            ext4::FileType::Regular => self.size.load(Ordering::Acquire),
+            _ => raw.size,
+        };
+        // Not the rest of a second that is gone once the inode is read again.
+        let kept = |time| match self.shared.nanoseconds {
+            true => timespec(time),
+            false => timespec(ext4::Time { nsec: 0, ..time }),
+        };
+        Metadata {
+            ino: u64::from(raw.ino),
+            file_type: file_type(raw.file_type()),
+            perm: raw.perm(),
+            nlink: u32::from(raw.links),
+            uid: raw.uid,
+            gid: raw.gid,
+            is_decided_elsewhere: false,
+            may_have_acl: matches!(
+                self.knows_acls.load(Ordering::Acquire),
+                ACLS_UNKNOWN | ACLS_ACCESS
+            ),
+            rdev: Dev::new(raw.rdev.0, raw.rdev.1),
+            size,
+            blocks,
+            atime: kept(raw.atime),
+            mtime: kept(mtime),
+            ctime: kept(ctime),
         }
     }
 
@@ -3817,7 +3923,7 @@ impl Node {
         match result {
             Err(_) if !again => {
                 if recorded.is_err() {
-                    *self.mtime.lock() = None;
+                    self.times.lock().written = None;
                 }
                 self.lost.record(Errno::EIO);
                 self.shared.lost.record(Errno::EIO);
@@ -3871,7 +3977,7 @@ impl Node {
     /// changed meanwhile.
     fn unlisted(&self) {
         let mut listed = self.shared.dirty.lock();
-        if self.unsaved.lock().dirty.is_empty() && self.mtime.lock().is_none() {
+        if self.unsaved.lock().dirty.is_empty() && self.times.lock().written.is_none() {
             listed.remove(&self.ino);
         }
     }
@@ -4776,7 +4882,7 @@ impl Node {
             let truncated = {
                 let mut fs = self.shared.fs.write();
                 fs.truncate(self.ino, size, now)
-                    .map(|raw| self.changed(&fs, raw, true))
+                    .map(|raw| self.stamped(&mut fs, raw, true, Stamps::Both))
             };
             match truncated {
                 Ok(()) => {
@@ -4813,7 +4919,7 @@ impl Node {
                     let before = self.raw.lock();
                     size != old || raw.size != before.size || raw.blocks != before.blocks
                 };
-                self.changed(&fs, raw, data);
+                self.stamped(&mut fs, raw, data, Stamps::Both);
             })
         };
         raw.map_err(report)?;
@@ -4822,7 +4928,7 @@ impl Node {
             self.pages.remove(cut);
         }
         self.size.store(size, Ordering::Release);
-        *self.mtime.lock() = None;
+        self.times.lock().written = None;
         Ok(())
     }
 }
@@ -4855,6 +4961,15 @@ fn file_type(kind: ext4::FileType) -> FileType {
         ext4::FileType::Fifo => FileType::Fifo,
         ext4::FileType::Socket => FileType::Socket,
     }
+}
+
+/// The times that a change of an inode sets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stamps {
+    /// `ctime` alone.
+    Changed,
+    /// `mtime` too.
+    Both,
 }
 
 /// What `fallocate` does with its range.
@@ -4929,7 +5044,7 @@ impl Inode for Node {
         }
         let raw = fs.set_flags(self.ino, flags, now()).map_err(report)?;
         let synchrony = raw.flags & vfs::flags::SYNCHRONOUS;
-        self.changed(&fs, raw, false);
+        self.stamped(&mut fs, raw, false, Stamps::Changed);
         self.synchrony.store(synchrony, Ordering::Relaxed);
         drop(fs);
         self.shared.after_change();
@@ -4943,30 +5058,32 @@ impl Inode for Node {
         }
     }
 
-    fn accessed(&self, times: AccessTimes) {
+    fn accessed(&self, how: AccessTimes) {
         const DAY: i64 = 86400;
         let now = now();
         {
             // A change comes before both locks, or resets the answer.
-            let written = self.mtime.lock();
+            let times = self.times.lock();
             let raw = self.raw.lock();
+            let (mtime, ctime) = times.of((raw.mtime, raw.ctime));
             let until = if raw.flags & (vfs::flags::IMMUTABLE | vfs::flags::NOATIME) != 0
                 || !matches!(
                     raw.file_type(),
                     ext4::FileType::Regular | ext4::FileType::Directory | ext4::FileType::Symlink
                 ) {
                 i64::MAX
-            } else if raw.atime > written.unwrap_or(raw.mtime).max(raw.ctime) {
+            } else if raw.atime > mtime.max(ctime) {
                 raw.atime.sec.saturating_add(DAY)
             } else {
                 0
             };
             self.read_until.store(until, Ordering::Relaxed);
-            let is_kept = match times {
+            let is_kept = match how {
                 AccessTimes::Relative => now.sec < until,
-                AccessTimes::Strict => until == i64::MAX || raw.atime == now,
+                AccessTimes::Strict => until == i64::MAX,
             };
-            if is_kept {
+            // Many reads may come in one step of the clock.
+            if is_kept || raw.atime == now {
                 return;
             }
         }
@@ -5009,43 +5126,11 @@ impl Inode for Node {
     }
 
     fn metadata(&self) -> Metadata {
-        let mtime = *self.mtime.lock();
-        // Blocks promised to pages count as the file's, as on Linux.
-        let delayed = self.delayed.lock().len() as u64 * (self.shared.block_size / 512);
-        let raw = self.raw.lock();
-        let mut blocks = raw.blocks + delayed;
-        // Linux counts inline data as allocated storage too.
-        if raw.is_inline() {
-            blocks += raw.size.div_ceil(512);
-        }
-        let size = match raw.file_type() {
-            ext4::FileType::Regular => self.size.load(Ordering::Acquire),
-            _ => raw.size,
-        };
-        // Not the rest of a second that is gone once the inode is read again.
-        let kept = |time| match self.shared.nanoseconds {
-            true => timespec(time),
-            false => timespec(ext4::Time { nsec: 0, ..time }),
-        };
-        Metadata {
-            ino: u64::from(raw.ino),
-            file_type: file_type(raw.file_type()),
-            perm: raw.perm(),
-            nlink: u32::from(raw.links),
-            uid: raw.uid,
-            gid: raw.gid,
-            is_decided_elsewhere: false,
-            may_have_acl: matches!(
-                self.knows_acls.load(Ordering::Acquire),
-                ACLS_UNKNOWN | ACLS_ACCESS
-            ),
-            rdev: Dev::new(raw.rdev.0, raw.rdev.1),
-            size,
-            blocks,
-            atime: kept(raw.atime),
-            mtime: kept(mtime.unwrap_or(raw.mtime)),
-            ctime: kept(mtime.map_or(raw.ctime, |written| written.max(raw.ctime))),
-        }
+        self.metadata_for(false)
+    }
+
+    fn metadata_to_show(&self) -> Metadata {
+        self.metadata_for(true)
     }
 
     fn setattr(&self, attr: &SetAttr) -> vfs::Result<()> {
@@ -5093,9 +5178,13 @@ impl Inode for Node {
                 }
             }
             let raw = fs.set_attr(self.ino, change, now).map_err(report)?;
-            self.changed(&fs, raw, false);
+            let what = match attr.mtime {
+                Some(TimeSet::Now) => Stamps::Both,
+                _ => Stamps::Changed,
+            };
+            self.stamped(&mut fs, raw, false, what);
             if change.mtime.is_some() {
-                *self.mtime.lock() = None;
+                self.times.lock().written = None;
             }
         }
         self.shared.after_change();
@@ -5586,7 +5675,11 @@ impl Inode for Node {
                 };
                 match raw {
                     Ok(raw) => {
-                        self.changed(fs, raw, true);
+                        let what = match change {
+                            Change::Fill => Stamps::Changed,
+                            Change::Zero | Change::Punch => Stamps::Both,
+                        };
+                        self.stamped(fs, raw, true, what);
                         // The holes have their blocks, those of pages that
                         // waited for some too: nobody is to see them taken
                         // and promised at once.
@@ -5728,9 +5821,9 @@ impl Inode for Node {
         self.shared.room_for_names()?;
         let child = self.shared.change_names(|fs| {
             let made = fs.create(self.ino, name, new, now()).map_err(report)?;
-            self.changed(fs, made.dir, false);
+            self.stamped(fs, made.dir, false, Stamps::Both);
             self.name(name, Some(made.inode.ino));
-            let child = Node::insert(&self.shared, fs, made.inode);
+            let child = Node::insert_new(&self.shared, fs, made.inode);
             child.keep_acls(node.acls.clone());
             Ok(child)
         })?;
@@ -5753,7 +5846,7 @@ impl Inode for Node {
         };
         let file = self.shared.change_names(|fs| {
             let raw = fs.create_unnamed(self.ino, new, now()).map_err(report)?;
-            let file = Node::insert(&self.shared, fs, raw);
+            let file = Node::insert_new(&self.shared, fs, raw);
             file.keep_acls(node.acls.clone());
             file.linkable.store(linkable, Ordering::Relaxed);
             self.shared.orphans.lock().insert(file.ino);
@@ -5777,12 +5870,12 @@ impl Inode for Node {
                 return Err(Errno::ENOENT);
             }
             let linked = fs.link(self.ino, name, target.ino, now()).map_err(report)?;
-            target.changed(&fs, linked.inode, false);
+            target.stamped(&mut fs, linked.inode, false, Stamps::Changed);
             if first {
                 target.linkable.store(false, Ordering::Relaxed);
                 self.shared.orphans.lock().remove(&target.ino);
             }
-            self.changed(&fs, linked.dir, false);
+            self.stamped(&mut fs, linked.dir, false, Stamps::Both);
             self.name(name, Some(target.ino));
         }
         self.shared.after_change();
@@ -5798,8 +5891,8 @@ impl Inode for Node {
             let mut fs = self.shared.fs.write();
             let gone = fs.unlink(self.ino, name, now()).map_err(report)?;
             let (ino, links) = (gone.inode.ino, gone.inode.links);
-            self.changed(&fs, gone.dir, false);
-            self.shared.changed(&fs, gone.inode);
+            self.stamped(&mut fs, gone.dir, false, Stamps::Both);
+            self.shared.changed(&mut fs, gone.inode);
             self.name(name, None);
             if links == 0 {
                 self.shared.unlinked(&mut fs, ino)?;
@@ -5818,8 +5911,8 @@ impl Inode for Node {
             let mut fs = self.shared.fs.write();
             let gone = fs.rmdir(self.ino, name, now()).map_err(report)?;
             let ino = gone.inode.ino;
-            self.changed(&fs, gone.dir, false);
-            self.shared.changed(&fs, gone.inode);
+            self.stamped(&mut fs, gone.dir, false, Stamps::Both);
+            self.shared.changed(&mut fs, gone.inode);
             self.name(name, None);
             self.shared.unlinked(&mut fs, ino)?;
         }
@@ -5865,9 +5958,9 @@ impl Inode for Node {
             };
             self.name(old_name, renamed.left);
             target.name(new_name, Some(renamed.moved.ino));
-            self.changed(fs, renamed.from, false);
+            self.stamped(fs, renamed.from, false, Stamps::Both);
             if let Some(to) = renamed.to {
-                target.changed(fs, to, false);
+                target.stamped(fs, to, false, Stamps::Both);
             }
             self.shared.changed(fs, renamed.moved);
             if let Some(other) = renamed.other {
@@ -5985,7 +6078,7 @@ impl Inode for Node {
                 };
                 fs.set_attr(self.ino, change, now).map_err(report)?;
             }
-            self.shared.refresh(&fs, self.ino);
+            self.shared.refresh(&mut fs, self.ino);
         }
         self.shared.after_change();
         Ok(())
@@ -6028,7 +6121,7 @@ impl Inode for Node {
                 Err(Error::NameTooLong) => return Err(Errno::ERANGE),
                 Err(err) => return Err(report(err)),
             }
-            self.shared.refresh(&fs, self.ino);
+            self.shared.refresh(&mut fs, self.ino);
         }
         self.shared.after_change();
         Ok(())
@@ -6045,7 +6138,7 @@ impl Inode for Node {
                 Err(Error::NotFound) => return Err(Errno::ENODATA),
                 Err(err) => return Err(report(err)),
             }
-            self.shared.refresh(&fs, self.ino);
+            self.shared.refresh(&mut fs, self.ino);
         }
         self.shared.after_change();
         Ok(())
