@@ -233,15 +233,15 @@ pub(in crate::process) fn show_restart(
 }
 
 fn code_of(thread: &Thread, restart: Restart) -> Option<RestartCode> {
-    match restart {
+    match restart.before_rest()? {
         Restart::Sys => Some(RestartCode::Sys),
         Restart::Always => Some(RestartCode::NoInterrupt),
         Restart::NoHandler => Some(RestartCode::NoHandler),
         Restart::Resume(call) => {
-            *thread.resume.lock() = Some(call);
+            thread.set_resume(Some(call));
             Some(RestartCode::Block)
         }
-        Restart::Never => None,
+        Restart::Never | Restart::Rested(_) => None,
     }
 }
 
@@ -250,10 +250,7 @@ fn restart_of(thread: &Thread, code: RestartCode) -> Restart {
         RestartCode::Sys => Restart::Sys,
         RestartCode::NoInterrupt => Restart::Always,
         RestartCode::NoHandler => Restart::NoHandler,
-        RestartCode::Block => {
-            let call = *thread.resume.lock();
-            call.map_or(Restart::Never, Restart::Resume)
-        }
+        RestartCode::Block => thread.resume().map_or(Restart::Never, Restart::Resume),
     }
 }
 

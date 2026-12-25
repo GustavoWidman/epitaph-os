@@ -314,6 +314,10 @@ fn block_as<T>(
     restart: Option<Restart>,
     mut ready: impl FnMut() -> Option<T>,
 ) -> Result<Option<T>, Errno> {
+    let end = match restart {
+        Some(restart) => end.changed(|at| signal::deadline_of(restart, at)),
+        None => end,
+    };
     let interrupted = || restart.is_some() && signal::pending();
     loop {
         // Cleared before the check, so a wake during the check is kept.
@@ -325,7 +329,7 @@ fn block_as<T>(
             return Ok(None);
         }
         if let Some(restart) = restart.filter(|_| interrupted()) {
-            return Err(signal::interrupted(restart));
+            return Err(signal::interrupted_until(restart, end.instant()));
         }
         task.set_dozing(true);
         wall::sleep_until_woken(end, || task.is_woken() || interrupted());

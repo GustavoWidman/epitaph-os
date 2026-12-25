@@ -27,12 +27,12 @@ use crate::{
     namespace::Clock,
     process::{
         acting_as, current,
-        signal::Restart,
+        signal::{self, Restart},
         work::{self, Attending, By, Work},
     },
     sched::{self, Task},
     sync::IrqSpinLock,
-    syscall::{between_steps, poll::with_sigmask, time::deadline_after},
+    syscall::{between_steps, poll::with_sigmask},
     time::Instant,
     uaccess,
 };
@@ -226,6 +226,14 @@ impl Ring {
             _ if size != size_of::<GeteventsArg>() as u64 => return Err(Errno::EINVAL),
             _ => uaccess::read(argument)?,
         };
+        // One that goes on after a rest is as old as before. Its times say when
+        // each of its waits ends.
+        let is_timed = argument.ts != 0 || argument.min_wait_usec != 0;
+        let began = is_timed.then(signal::began);
+        let timeouts = signal::left().and_then(|left| left.timeouts);
+        let timeouts = timeouts.unwrap_or_else(|| self.ended_timeouts());
+        signal::forget_left();
+        let after = |time| began.map(|began| began + time);
         let deadline = match argument.ts {
             0 => None,
             address => {
@@ -234,27 +242,41 @@ impl Ring {
                 let nanos = time.tv_sec.saturating_mul(1_000_000_000);
                 let nanos = nanos.saturating_add(time.tv_nsec).max(0);
                 let time = Duration::from_nanos(nanos as u64);
-                Some(match flags & IORING_ENTER_ABS_TIMER {
-                    0 => deadline_after(time),
-                    _ => Clock::Monotonic.instant(time),
-                })
+                match flags & IORING_ENTER_ABS_TIMER {
+                    0 => after(time),
+                    _ => Some(Clock::Monotonic.instant(time)),
+                }
             }
         };
-        with_sigmask(argument.sigmask, argument.sigmask_sz.into(), || {
-            self.wait_twice(least, argument.min_wait_usec, deadline)
+        let first = match argument.min_wait_usec {
+            0 => None,
+            micros => after(Duration::from_micros(micros.into())),
+        };
+        let result = with_sigmask(argument.sigmask, argument.sigmask_sz.into(), || {
+            self.wait_twice(least, first, deadline, timeouts)
                 .map(|()| 0)
-        })
+        });
+        signal::keep(|left| {
+            left.began = began;
+            left.timeouts = Some(timeouts);
+        });
+        result
     }
 
-    /// Waits for `least` results, or after `min_wait` microseconds, however
-    /// soon `deadline` is, for one.
-    fn wait_twice(&self, least: u32, min_wait: u32, deadline: Option<Instant>) -> Result<()> {
-        if min_wait == 0 || least == 0 {
-            return self.wait(least, deadline);
+    /// Waits for `least` results, or after `first`, however soon `deadline` is,
+    /// for one.
+    fn wait_twice(
+        &self,
+        least: u32,
+        first: Option<Instant>,
+        deadline: Option<Instant>,
+        timeouts: u64,
+    ) -> Result<()> {
+        if first.is_none() || least == 0 {
+            return self.wait(least, deadline, timeouts);
         }
-        let first = deadline_after(Duration::from_micros(min_wait.into()));
-        match self.wait(least, Some(first)) {
-            Err(Errno::ETIME) => self.wait(1, deadline),
+        match self.wait(least, first, timeouts) {
+            Err(Errno::ETIME) => self.wait(1, deadline, timeouts),
             result => result,
         }
     }

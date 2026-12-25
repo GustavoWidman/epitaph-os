@@ -246,36 +246,49 @@ pub fn clock_nanosleep(id: i32, flags: u32, request: u64, remaining: u64) -> Res
 fn sleep(deadline: Instant, remaining: u64) -> Result {
     let slack = slack::own();
     let until = deadline + slack;
-    match sleep_until(Deadline::At(deadline).within(slack), until) {
-        Ok(()) => Ok(0),
-        Err(errno) => {
-            if remaining != 0 {
-                let left = until.saturating_duration_since(time::now());
-                uaccess::write(remaining, &timespec(left))?;
-            }
-            Err(errno)
-        }
-    }
+    sleep_until(Deadline::At(deadline).within(slack), until, remaining)
 }
 
-/// Sleeps until `end`, or until `until` if a stop interrupts it.
-fn sleep_until(end: End, until: Instant) -> Result<()> {
-    signal::sleep(end, Restart::Resume(Resume::Sleep { until }))
+/// Sleeps until `end`, or until `until` if a stop interrupts it. If a signal
+/// does, the time left goes to `remaining`.
+fn sleep_until(end: End, until: Instant, remaining: u64) -> Result {
+    let restart = Restart::Resume(Resume::Sleep { until, remaining });
+    if let Err(errno) = signal::sleep(end, restart) {
+        tell_remaining(until, remaining)?;
+        return Err(errno);
+    }
+    Ok(0)
+}
+
+/// Writes the time that is left until `until` to `remaining`, unless that is 0.
+pub(crate) fn tell_remaining(until: Instant, remaining: u64) -> Result<()> {
+    if remaining == 0 {
+        return Ok(());
+    }
+    let left = until.saturating_duration_since(time::now());
+    uaccess::write(remaining, &timespec(left))
 }
 
 /// `restart_syscall`: goes on with the call that a signal without a handler
 /// interrupted. With nothing to resume it fails with `EINTR`, as on Linux.
 pub fn restart_syscall() -> Result {
-    match current().thread().take_resume() {
-        None => Err(Errno::EINTR),
-        Some(Resume::Sleep { until }) => sleep_until(Deadline::At(until).into(), until).map(|()| 0),
-        Some(Resume::Poll { fds, count, until }) => poll::poll_until(fds, count, Some(until)),
-        Some(Resume::Futex {
+    let resume = current().thread().take_resume();
+    resume.map_or(Err(Errno::EINTR), go_on)
+}
+
+/// Goes on with a call that was interrupted, until the time it was to end.
+pub(super) fn go_on(call: Resume) -> Result {
+    match call {
+        Resume::Sleep { until, remaining } => {
+            sleep_until(Deadline::At(until).into(), until, remaining)
+        }
+        Resume::Poll { fds, count, until } => poll::poll_until(fds, count, Some(until)),
+        Resume::Futex {
             address,
             is_private,
             expected,
             until,
-        }) => futex::wait_until(address, is_private, expected, until),
+        } => futex::wait_until(address, is_private, expected, until),
     }
 }
 

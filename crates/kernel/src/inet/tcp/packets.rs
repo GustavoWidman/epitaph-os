@@ -130,7 +130,7 @@ impl<'a> Packets<'a> {
 
     fn send(&mut self, data: Data<'_>) {
         if self.sent > 0 && signal::has_arrived() {
-            self.end = Some(Ok(()));
+            self.end = Some(signal::cut_short(Ok(())));
             return;
         }
         let length = data.len();
@@ -141,6 +141,8 @@ impl<'a> Packets<'a> {
         let sent = self.socket.send(data, flags, self.nonblocking);
         match self.socket.signalled(sent) {
             Ok(sent) => {
+                // What waited before a rest is sent. The next waits anew.
+                signal::forget_left();
                 self.sent += sent;
                 if sent < length {
                     self.end = Some(Ok(()));

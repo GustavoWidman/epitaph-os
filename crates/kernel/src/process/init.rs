@@ -11,8 +11,8 @@ use handover::Record;
 use vfs::{Caller, FdTable, FsContext, Vfs};
 
 use super::{
-    arrive, clone::enter_user, exit_thread, limits, pid, table, work, Birth, Completion, Counted,
-    ExitStatus, Group, Mm, Pid, Process, Resources, SignalHandlers, Thread, ThreadSignals,
+    arrive, clone::enter_user, exit_thread, limits, pid, rest, table, work, Birth, Completion,
+    Counted, ExitStatus, Group, Mm, Pid, Process, Resources, SignalHandlers, Thread, ThreadSignals,
     NO_ALTSTACK,
 };
 use crate::{
@@ -222,6 +222,7 @@ pub(super) fn run_program(
     };
     process.publish();
     process.begin_with(&task);
+    rest::came();
     drop(process);
     sched::wake(&task);
     drop(task);

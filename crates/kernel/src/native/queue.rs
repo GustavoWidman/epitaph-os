@@ -27,7 +27,7 @@ use crate::{
     inet::tcp::{Take, TcpSocket, PIECES},
     mm::user::{Backing, Placement, Protection, Sharing, VmaName},
     netdev::doorbell,
-    process::{self, signal::Restart, RLIMIT_NOFILE},
+    process::{self, rest, signal::Restart, RLIMIT_NOFILE},
     sched::{
         self,
         timer::{self, TimerKey},
@@ -254,6 +254,7 @@ pub fn turn(
         let head = &queue.gate.head;
         match head.wait(READABLE, deadline, Restart::Never, has_some) {
             Ok(Some(())) => result = queue.step(&mut call, 0, 0),
+            Err(Errno::EINTR) if rest::stand_here(process::current().thread()) => {}
             Ok(None) | Err(Errno::EINTR) => break,
             Err(error) => result = Err(error),
         }

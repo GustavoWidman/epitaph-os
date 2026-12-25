@@ -4,7 +4,10 @@
 //! control data between user memory and the canonical types of `unix`.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::{mem::offset_of, ops::Deref};
+use core::{
+    mem::{self, offset_of},
+    ops::Deref,
+};
 
 use abi::{
     socket::*, AtFlags, Cmsghdr, Errno, Iovec, Mmsghdr, Msghdr, OpenFlags, Pod, SocketOption,
@@ -29,7 +32,10 @@ use crate::{
     namespace::Net,
     netdev::socket::Kept,
     pidfd::{self, PidFd},
-    process::{self, current},
+    process::{
+        self, current,
+        signal::{self, Room},
+    },
     stamp::Stamps,
     uaccess,
     unix::{self, Address, Ancillary, Flags, Kind, Received, Sender, Socket},
@@ -507,9 +513,13 @@ impl AnySocket {
     ) -> Result<(u64, bool)> {
         let vectors = message_vectors(header)?;
         let to = Name::read_some(header.msg_name, header.msg_namelen)?;
-        let control = Control {
-            address: header.msg_control,
-            length: header.msg_controllen,
+        // It went with the first part.
+        let control = match signal::has_moved() {
+            0 => Control {
+                address: header.msg_control,
+                length: header.msg_controllen,
+            },
+            _ => Control::default(),
         };
         let source = Source::Vectors(&vectors);
         let length = source.len() as u64;
@@ -1129,14 +1139,21 @@ pub fn sendmsg(fd: i32, message: u64, raw_flags: u32) -> Result {
 pub fn sendmmsg(fd: i32, messages: u64, count: u32, raw_flags: u32) -> Result {
     let (file, socket) = socket_of(fd)?;
     let mut sent = 0;
-    for index in 0..count.min(MAX_MESSAGES) {
+    // What the first one sent before a rest.
+    let mut before = signal::has_moved();
+    for index in 0..self::messages(count) {
         let at = messages + u64::from(index) * size_of::<Mmsghdr>() as u64;
         let result = uaccess::read::<Mmsghdr>(at)
             .and_then(|entry| socket.send_message(&file, &entry.msg_hdr, raw_flags));
         match result {
             Ok((length, cut)) => {
+                let length = mem::take(&mut before) + length;
                 uaccess::write(at + size_of::<Msghdr>() as u64, &(length as u32))?;
                 sent += 1;
+                if cut && signal::keep(|left| left.part = length as u32) {
+                    break;
+                }
+                has_moved_message();
                 // As on Linux, nothing follows a message a stream took only
                 // part of. The caller sends the rest of it first, so that
                 // the next message does not land in its middle.
@@ -1149,6 +1166,18 @@ pub fn sendmmsg(fd: i32, messages: u64, count: u32, raw_flags: u32) -> Result {
         }
     }
     Ok(sent)
+}
+
+/// How many messages a call that is given `count` moves at most.
+pub(super) fn messages(count: u32) -> u32 {
+    count.min(MAX_MESSAGES)
+}
+
+/// A call has moved one of its messages, and what a rest left of that is not
+/// the next one's.
+fn has_moved_message() {
+    current().thread().forget_restart();
+    signal::forget_left();
 }
 
 /// The control messages a receive returns, in what room there is for them.
@@ -1369,46 +1398,86 @@ pub(crate) fn write_received(address: u64, header: &Msghdr) -> Result<()> {
 
 pub fn recvmsg(fd: i32, message: u64, raw_flags: u32) -> Result {
     let (file, socket) = socket_of(fd)?;
-    let mut header: Msghdr = uaccess::read(message)?;
-    let vectors = message_vectors(&header)?;
-    let length = socket.receive_message(&file, &vectors, &mut header, raw_flags)?;
-    write_received(message, &header)?;
+    let (length, _) = receive_at(message, &file, &socket, raw_flags)?;
     Ok(length)
+}
+
+/// Receives into the message whose header is at `address`, or what is left of
+/// it after a rest. Returns how many bytes came, and whether there is room for
+/// more.
+fn receive_at(
+    address: u64,
+    file: &OpenFile,
+    socket: &AnySocket,
+    raw_flags: u32,
+) -> Result<(u64, bool)> {
+    let mut header: Msghdr = uaccess::read(address)?;
+    if let Some(room) = signal::left().and_then(|left| left.room) {
+        header.msg_namelen = room.name;
+        header.msg_controllen = room.control;
+    }
+    let room = Room {
+        name: header.msg_namelen,
+        control: header.msg_controllen,
+    };
+    let vectors = message_vectors(&header)?;
+    let length = socket.receive_message(file, &vectors, &mut header, raw_flags)?;
+    write_received(address, &header)?;
+    signal::keep(|left| left.room = Some(room));
+    Ok((length, length < super::rw::total(&vectors)))
 }
 
 /// `recvmmsg`. With `MSG_WAITFORONE`, only the first message is waited
 /// for. The timeout is checked between messages, as on Linux.
 pub fn recvmmsg(fd: i32, messages: u64, count: u32, raw_flags: u32, timeout: u64) -> Result {
     let (file, socket) = socket_of(fd)?;
-    let deadline = match timeout {
+    let times = match timeout {
         0 => None,
-        address => Some(super::time::deadline_after(super::time::read_duration(
-            address,
-        )?)),
+        address => {
+            let timeout = super::time::read_duration(address)?;
+            let began = signal::began();
+            Some((began, began + timeout))
+        }
     };
     // A flag for this call, which the sockets do not know.
     let wait_for_one = raw_flags & MSG_WAITFORONE != 0;
     let mut raw_flags = raw_flags & !MSG_WAITFORONE;
     let mut received = 0;
-    for index in 0..count.min(MAX_MESSAGES) {
+    // What the first one received before a rest.
+    let mut before = signal::has_moved();
+    let mut failed = None;
+    for index in 0..self::messages(count) {
         let at = messages + u64::from(index) * size_of::<Mmsghdr>() as u64;
-        let result = uaccess::read::<Mmsghdr>(at).and_then(|mut entry| {
-            let vectors = message_vectors(&entry.msg_hdr)?;
-            let length = socket.receive_message(&file, &vectors, &mut entry.msg_hdr, raw_flags)?;
-            write_received(at, &entry.msg_hdr)?;
-            uaccess::write(at + offset_of!(Mmsghdr, msg_len) as u64, &(length as u32))
+        let result = receive_at(at, &file, &socket, raw_flags).and_then(|(length, has_room)| {
+            let length = mem::take(&mut before) + length;
+            uaccess::write(at + offset_of!(Mmsghdr, msg_len) as u64, &(length as u32))?;
+            Ok((length, has_room))
         });
         match result {
-            Ok(()) => received += 1,
-            Err(err) if received == 0 => return Err(err),
-            Err(_) => break,
+            Ok((length, has_room)) => {
+                received += 1;
+                if has_room && signal::keep(|left| left.part = length as u32) {
+                    break;
+                }
+                has_moved_message();
+            }
+            Err(err) => {
+                failed = Some(err);
+                break;
+            }
         }
         if wait_for_one {
             raw_flags |= MSG_DONTWAIT;
         }
-        if deadline.is_some_and(|deadline| crate::time::now() >= deadline) {
+        if times.is_some_and(|(_, deadline)| crate::time::now() >= deadline) {
             break;
         }
     }
-    Ok(received)
+    if let Some((began, _)) = times {
+        signal::keep(|left| left.began = Some(began));
+    }
+    match failed {
+        Some(err) if received == 0 => Err(err),
+        _ => Ok(received),
+    }
 }

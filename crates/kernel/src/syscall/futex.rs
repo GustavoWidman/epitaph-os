@@ -34,6 +34,12 @@ const FUTEX_PRIVATE_FLAG: u32 = 128;
 const FUTEX_CLOCK_REALTIME: u32 = 256;
 const FUTEX_CMD_MASK: u32 = !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
 
+/// Whether a call of `futex` with `op` waits on one word until somebody wakes
+/// it.
+pub fn is_wait(op: u32) -> bool {
+    matches!(op & FUTEX_CMD_MASK, FUTEX_WAIT | FUTEX_WAIT_BITSET)
+}
+
 /// `futex(address, op, val, timeout, address2, val3)`. `timeout` doubles
 /// as the second count of the operations on two words, as on Linux.
 pub fn futex(address: u64, op: u32, val: u32, timeout: u64, address2: u64, val3: u32) -> Result {

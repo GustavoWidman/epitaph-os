@@ -13,7 +13,7 @@ use super::{between_steps, Result};
 use crate::{
     cgroup::memory,
     mm::asked,
-    process::{self, file, file_for_call},
+    process::{self, file, file_for_call, signal},
     sched, uaccess,
 };
 
@@ -401,7 +401,7 @@ fn write_from(
         memory::wait_for_room(len)?;
         let gather = &mut |buffer: &mut Buffer, len: usize| source.append(buffer, len);
         match at {
-            None if done > 0 => file.write_more(flags, len, gather),
+            None if done > 0 || signal::has_moved() > 0 => file.write_more(flags, len, gather),
             None => file.write_with(flags, len, gather),
             Some(at) => file.pwrite_as(flags, &vfs::gathered(len, gather)?, at),
         }
@@ -591,6 +591,7 @@ pub(crate) fn iovecs(iov: u64, count: u64) -> Result<Vec<Iovec>> {
     }
     let mut vectors = asked::filled(NOTHING, count as usize)?;
     read_vectors_at(iov, &mut vectors)?;
+    skip_moved(&mut vectors);
     Ok(vectors)
 }
 
@@ -609,6 +610,7 @@ impl CallVectors {
         let mut vectors = [NOTHING; FEW];
         let count = count as usize;
         read_vectors_at(iov, &mut vectors[..count])?;
+        skip_moved(&mut vectors[..count]);
         Ok(CallVectors::Few(vectors, count))
     }
 }
@@ -635,6 +637,20 @@ fn read_vectors_at(iov: u64, vectors: &mut [Iovec]) -> Result<()> {
         left -= vector.iov_len;
     }
     Ok(())
+}
+
+/// Leaves out of `vectors` what the call moved before a rest.
+fn skip_moved(vectors: &mut [Iovec]) {
+    let mut moved = signal::has_moved();
+    for vector in vectors {
+        if moved == 0 {
+            return;
+        }
+        let skipped = moved.min(vector.iov_len);
+        vector.iov_base = vector.iov_base.wrapping_add(skipped);
+        vector.iov_len -= skipped;
+        moved -= skipped;
+    }
 }
 
 pub(crate) fn total(vectors: &[Iovec]) -> u64 {
