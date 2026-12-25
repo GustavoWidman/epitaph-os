@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use ::sched::waiters::{Waiter, Waiters};
 
-use super::{current, sleep_until_woken, wake, Task};
+use super::{current, sleep_until_woken, wait, wake, Task};
 use crate::{
     arch::{Arch, Cpu, CurrentArch},
     process::signal,
@@ -50,6 +50,7 @@ fn wait_for(word: &AtomicU32, value: u32, killable: bool) -> bool {
     let task = current();
     let is_killed = || killable && task.user().is_some_and(signal::is_killed);
     let line = line_of(address);
+    wait::leave(&task);
     {
         // The word is read under the lock a waker takes, so one that changes
         // it and then wakes cannot slip in between.

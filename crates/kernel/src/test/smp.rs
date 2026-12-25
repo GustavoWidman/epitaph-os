@@ -38,7 +38,7 @@ use crate::{
         WaitQueue,
     },
     smp,
-    sync::{relax, IrqSpinLock, Mutex, Own, SpinLock, SplitLock},
+    sync::{relax, IrqSpinLock, Mutex, Own, RwLock, SpinLock, SplitLock},
     time, uaccess,
 };
 
@@ -72,7 +72,11 @@ pub(super) const TESTS: &[Test] = &[
     ("wakes_with_held_kicks", wakes_with_held_kicks),
     ("sleepy_mutex", sleepy_mutex),
     ("sleepy_mutex_in_order", sleepy_mutex_in_order),
+    ("mutex_in_order", mutex_in_order),
+    ("wait_within_a_wait", wait_within_a_wait),
     ("sleepy_mutex_without_memory", sleepy_mutex_without_memory),
+    ("mutex_without_memory", mutex_without_memory),
+    ("rwlock_without_memory", rwlock_without_memory),
     ("monitor_without_memory", monitor_without_memory),
     ("sleep_without_memory", sleep_without_memory),
     ("pressure_without_memory", pressure_without_memory),
@@ -431,31 +435,160 @@ fn sleepy_mutex() -> TestResult {
 /// How many threads wait for one lock where there are to be many.
 const MANY_WAITERS: usize = 650;
 
-/// Many threads that sleep for a lock get it in the order they came, beside
-/// others that sleep for another one.
 fn sleepy_mutex_in_order() -> TestResult {
+    waiters_in_order(SleepyMutex::new, |lock, work| work(&mut lock.lock()))
+}
+
+fn mutex_in_order() -> TestResult {
+    waiters_in_order(Mutex::new, |lock, work| work(&mut lock.lock()))
+}
+
+/// Runs `work` in a thread that stays on this CPU, which it is given. Another
+/// thread there runs only while this one waits or yields.
+fn on_this_cpu(work: impl FnOnce(CpuSet) -> TestResult + Send + 'static) -> TestResult {
     let here = only(percpu::this().id);
-    let locks = [(); 2].map(|()| Arc::new(SleepyMutex::new(Vec::new())));
-    let held = locks.each_ref().map(|lock| lock.lock());
     let join = Join::new();
-    for number in 0..MANY_WAITERS {
-        let lock = locks[number % 2].clone();
-        let waiter = join.spawn_on(here, move || {
-            lock.lock().push(number);
+    join.spawn_on(here, move || work(here))?;
+    join.wait(1)
+}
+
+/// Many threads that sleep for a lock get it in the order they came, beside
+/// others that sleep for another one. `with` has a lock while it runs what it
+/// is given.
+fn waiters_in_order<L: Send + Sync + 'static>(
+    new: fn(Vec<usize>) -> L,
+    with: fn(&L, Work),
+) -> TestResult {
+    on_this_cpu(move |here| {
+        let locks = [(); 2].map(|()| Arc::new(new(Vec::new())));
+        let join = Join::new();
+        let spawn = |number: usize| {
+            let lock = locks[number % 2].clone();
+            let waiter = join.spawn_on(here, move || {
+                with(&lock, &mut |came| came.push(number));
+                Ok(())
+            })?;
+            // It sleeps for nothing else.
+            while waiter.state() != sched::State::Blocked {
+                sched::yield_now();
+            }
             Ok(())
-        })?;
-        // It sleeps for nothing else.
-        while waiter.state() != sched::State::Blocked {
-            sched::yield_now();
+        };
+        let mut spawned = Ok(());
+        with(&locks[0], &mut |_| {
+            with(&locks[1], &mut |_| {
+                spawned = (0..MANY_WAITERS).try_for_each(spawn);
+            });
+        });
+        spawned?;
+        join.wait(MANY_WAITERS)?;
+        for (first, lock) in locks.iter().enumerate() {
+            let expected = (first..MANY_WAITERS).step_by(2);
+            let mut is_in_order = false;
+            with(lock, &mut |came| {
+                is_in_order = came.iter().copied().eq(expected.clone());
+            });
+            check(is_in_order, "out of turn")?;
+        }
+        Ok(())
+    })
+}
+
+/// What is done with those that had a lock.
+type Work<'a> = &'a mut dyn FnMut(&mut Vec<usize>);
+
+/// A thread whose condition has it wait for a lock is not in the queue
+/// meanwhile: one wakeup goes to the thread behind it, which can use it at
+/// once. It misses none either, as it comes back to the queue.
+fn wait_within_a_wait() -> TestResult {
+    #[derive(Default)]
+    struct Shared {
+        mutex: Mutex<()>,
+        sleepy: SleepyMutex<()>,
+        queue: WaitQueue,
+        /// What the threads wait for, each for one.
+        ready: AtomicUsize,
+        served: AtomicUsize,
+    }
+
+    impl Shared {
+        fn take(&self) -> Option<()> {
+            let less = |ready: usize| ready.checked_sub(1);
+            let taken = self
+                .ready
+                .try_update(Ordering::AcqRel, Ordering::Acquire, less);
+            taken.ok().map(drop)
+        }
+
+        /// Wakes one for one that is ready, and says whether that took it.
+        fn serve(&self) -> bool {
+            let before = self.served.load(Ordering::Acquire);
+            self.ready.fetch_add(1, Ordering::AcqRel);
+            self.queue.wake_one();
+            let end = time::now() + PATIENCE;
+            while self.served.load(Ordering::Acquire) == before && time::now() < end {
+                sched::yield_now();
+            }
+            self.served.load(Ordering::Acquire) > before
         }
     }
-    drop(held);
-    join.wait(MANY_WAITERS)?;
-    for (first, lock) in locks.iter().enumerate() {
-        let came = (first..MANY_WAITERS).step_by(2);
-        check(lock.lock().iter().copied().eq(came), "out of turn")?;
+
+    fn wait(here: CpuSet, is_sleepy: bool, limit: Option<Duration>) -> TestResult {
+        let shared = Arc::new(Shared::default());
+        let held = (shared.mutex.lock(), shared.sleepy.lock());
+        let join = Join::new();
+        // The second thread waits for nothing but the queue.
+        let threads = [true, false].map(|waits_twice| {
+            let shared = shared.clone();
+            let thread = join.spawn_on(here, move || {
+                let mut looks = 0;
+                let condition = || {
+                    looks += 1;
+                    // The second time it is in the queue.
+                    match (looks, is_sleepy) {
+                        (2, false) if waits_twice => drop(shared.mutex.lock()),
+                        (2, true) if waits_twice => drop(shared.sleepy.lock()),
+                        _ => {}
+                    }
+                    shared.take()
+                };
+                let deadline = limit.map(|limit| time::now() + limit);
+                let taken = shared.queue.wait_until_deadline(deadline, condition);
+                shared.served.fetch_add(1, Ordering::AcqRel);
+                check(taken.is_some(), "the wait ended before its deadline")
+            })?;
+            while thread.state() != sched::State::Blocked {
+                sched::yield_now();
+            }
+            Ok(thread)
+        });
+        let [first, second] = threads;
+        let first = first?;
+        second?;
+        let goes_to_the_second = shared.serve();
+        drop(held);
+        let is_back = || first.state() == sched::State::Blocked && shared.queue.any_queued();
+        while goes_to_the_second && !is_back() {
+            sched::yield_now();
+        }
+        let goes_to_the_first = shared.serve();
+        // Both end, whatever went wrong.
+        shared.ready.fetch_add(2, Ordering::AcqRel);
+        shared.queue.wake_all();
+        join.wait(2)?;
+        check(goes_to_the_second, "a wakeup went to who could not use it")?;
+        check(goes_to_the_first, "a thread did not come back to the queue")?;
+        check(!shared.queue.any_queued(), "a thread is left in the queue")
     }
-    Ok(())
+
+    let hour = Duration::from_secs(3600);
+    on_this_cpu(move |here| {
+        for limit in [None, Some(hour)] {
+            wait(here, false, limit)?;
+            wait(here, true, limit)?;
+        }
+        Ok(())
+    })
 }
 
 /// Memory that nobody else gets, as this has it.
@@ -563,6 +696,35 @@ fn sleepy_mutex_without_memory() -> TestResult {
     };
     wait_without_memory(hold, move || *taken.lock() += 1)?;
     let total = *lock.lock();
+    check(total == MANY_WAITERS, "a waiter did not get the lock")
+}
+
+/// Nor does waiting for a lock that is held across disk I/O.
+fn mutex_without_memory() -> TestResult {
+    let lock = Arc::new(Mutex::new(0));
+    let (held, taken) = (lock.clone(), lock.clone());
+    let hold = move |work: &dyn Fn()| {
+        let _held = held.lock();
+        work();
+    };
+    wait_without_memory(hold, move || *taken.lock() += 1)?;
+    let total = *lock.lock();
+    check(total == MANY_WAITERS, "a waiter did not get the lock")
+}
+
+/// Nor does it for one that has readers.
+fn rwlock_without_memory() -> TestResult {
+    let lock = Arc::new(RwLock::new(0));
+    let (held, taken) = (lock.clone(), lock.clone());
+    let hold = move |work: &dyn Fn()| {
+        let _held = held.write();
+        work();
+    };
+    wait_without_memory(hold, move || {
+        let _ = *taken.read();
+        *taken.write() += 1;
+    })?;
+    let total = *lock.read();
     check(total == MANY_WAITERS, "a waiter did not get the lock")
 }
 

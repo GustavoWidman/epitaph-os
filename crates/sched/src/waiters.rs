@@ -41,6 +41,12 @@ impl<T> Link<T> {
         self.key.load(Ordering::Acquire) != NOTHING
     }
 
+    /// What the task waits for, if it is in a line.
+    pub fn key(&self) -> Option<usize> {
+        let key = self.key.load(Ordering::Acquire);
+        (key != NOTHING).then_some(key)
+    }
+
     /// Nobody else can have it, as the line is the caller's.
     fn beside(&self) -> MutexGuard<'_, Beside<T>> {
         let beside = self.beside.try_lock();
@@ -93,6 +99,22 @@ impl<T: Waiter> Waiters<T> {
             None => self.first = Some(waiter.clone()),
         }
         link.beside().before = before;
+    }
+
+    /// Takes out the first, whatever it waits for.
+    pub fn pop(&mut self) -> Option<Left<T>> {
+        let first = self.first.take()?;
+        let behind = first.link().beside().behind.take();
+        let from_behind = match &behind {
+            Some(behind) => behind.link().beside().before.take(),
+            None => self.last.take(),
+        };
+        self.first = behind;
+        first.link().key.store(NOTHING, Ordering::Release);
+        Some(Left {
+            waiter: first,
+            _others: [from_behind, None, None],
+        })
     }
 
     /// Takes out the first that waits for `key`.
@@ -185,7 +207,7 @@ mod tests {
         for _ in 0..100_000 {
             let (number, key) = (below(TASKS), 1 + below(KEYS));
             let at = model.iter().position(|&(one, _)| one == number);
-            match (below(4), at) {
+            match (below(5), at) {
                 (0, _) => {
                     let first = model.iter().position(|&(_, one)| one == key);
                     let first = first.map(|at| model.remove(at).0);
@@ -195,6 +217,10 @@ mod tests {
                     let left = line.remove(&tasks[number]);
                     assert_eq!(number_of(left), at.map(|at| model.remove(at).0));
                 }
+                (2, _) => {
+                    let first = (!model.is_empty()).then(|| model.remove(0).0);
+                    assert_eq!(number_of(line.pop()), first);
+                }
                 (_, None) => {
                     line.push(tasks[number].clone(), key);
                     model.push((number, key));
@@ -202,8 +228,9 @@ mod tests {
                 (_, Some(_)) => {}
             }
             for task in &tasks {
-                let is_in_line = model.iter().any(|&(one, _)| one == task.number);
-                assert_eq!(task.link.is_in_line(), is_in_line);
+                let key = model.iter().find(|&&(one, _)| one == task.number);
+                assert_eq!(task.link.key(), key.map(|&(_, key)| key));
+                assert_eq!(task.link.is_in_line(), key.is_some());
             }
         }
         for key in 1..=KEYS {

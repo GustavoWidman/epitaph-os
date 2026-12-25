@@ -163,7 +163,8 @@ pub struct Task {
     /// A tick found the task running since it last blocked. Changes under
     /// the lock of the CPU the task is on.
     pub(super) busy: AtomicBool,
-    /// Its place among those that wait for a lock; see `sched::locks`.
+    /// Its place among those that wait for the same; see `sched::locks` and
+    /// [`super::WaitQueue`].
     link: Link<Task>,
     /// Its place among those that sleep until a time.
     pub(super) sleeps: sleepers::Place<Task, Due>,
