@@ -9,7 +9,7 @@ use std::hint::black_box;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cases::fail;
 use cases::identity::{expect, must};
@@ -17,14 +17,15 @@ use cases::memory::{Region, MAP_PRIVATE};
 use cases::pty::{self, TIOCSCTTY};
 use cases::raw::{call, Sys, EAGAIN, EINTR, ETIMEDOUT};
 use cases::sys::{self, Pid};
-use disk::next::{self, say, with_proc, Look, Next, INIT};
+use disk::next::{self, say, with_proc, Next, INIT};
+use disk::together::{
+    at, now, out, send, timespec, wait_for, wake, Answer, Timed, Waiter, Words, Worker, MONOTONIC,
+    TIMEOUT,
+};
 
 /// How many kernels they go on under.
 const KERNELS: u32 = 6;
 
-const FUTEX_WAIT: u64 = 0;
-const FUTEX_WAKE: u64 = 1;
-const MONOTONIC: u64 = 1;
 const ABSOLUTE: u64 = 1;
 const SIGALRM: i32 = 14;
 const SIGCHLD: u64 = 17;
@@ -37,11 +38,6 @@ const CLONE_VFORK: u64 = 0x4000;
 const SET: u64 = 1 << (sys::SIGUSR1 - 1);
 const TIOCSTI: u64 = 0x5412;
 
-/// How long a call with a timeout waits. The next kernel starts meanwhile.
-const TIMEOUT: Duration = Duration::from_secs(3);
-
-type Answer = Result<u64, i32>;
-
 fn main() {
     match std::env::args().next().as_deref() {
         Some(INIT) => go_on(),
@@ -49,106 +45,11 @@ fn main() {
     }
 }
 
-/// Words that all processes share.
-struct Words {
-    all: &'static [AtomicU64],
-    used: usize,
-}
-
-impl Words {
-    fn new() -> Self {
-        const READ_WRITE: u64 = 3;
-        const SHARED_ANONYMOUS: u64 = 0x21;
-        const BYTES: usize = 4096;
-        let args = [0, BYTES as u64, READ_WRITE, SHARED_ANONYMOUS, u64::MAX, 0];
-        let address = must(call(Sys::mmap, args), "mmap");
-        // SAFETY: the page is zero, stays mapped, and holds nothing else.
-        let all = unsafe { std::slice::from_raw_parts(address as *const AtomicU64, BYTES / 8) };
-        Self { all, used: 0 }
-    }
-
-    fn next(&mut self) -> &'static AtomicU64 {
-        self.used += 1;
-        &self.all[self.used - 1]
-    }
-}
-
-fn at<T: ?Sized>(what: &T) -> u64 {
-    (what as *const T).cast::<u8>() as u64
-}
-
-/// The place of what a call writes.
-fn out<T: ?Sized>(what: &mut T) -> u64 {
-    (what as *mut T).cast::<u8>() as u64
-}
-
-fn wait_for(word: &AtomicU64, timeout: u64) -> Answer {
-    call(Sys::futex, [at(word), FUTEX_WAIT, 0, timeout])
-}
-
-fn wake(word: &AtomicU64) {
-    word.store(1, Ordering::SeqCst);
-    must(call(Sys::futex, [at(word), FUTEX_WAKE, 100]), "futex wake");
-}
-
-fn send(pid: Pid, signal: u64) {
-    must(call(Sys::kill, [pid as u64, signal]), "kill");
-}
-
-fn timespec(time: Duration) -> [u64; 2] {
-    [time.as_secs(), time.subsec_nanos().into()]
-}
-
-fn now() -> Duration {
-    let mut now = [0u64; 2];
-    let args = [MONOTONIC, out(&mut now)];
-    must(call(Sys::clock_gettime, args), "the time");
-    Duration::new(now[0], now[1] as u32)
-}
-
 extern "C" fn nothing(_: i32) {}
 
-/// One whose call ends once the first process gives it what it waits for.
-struct Waiter {
-    name: &'static str,
-    pid: Pid,
-    give: Box<dyn FnOnce(Pid)>,
-    looks: [Look; 2],
-}
-
-impl Waiter {
-    fn new(
-        name: &'static str,
-        wanted: Answer,
-        wait: impl FnOnce() -> Answer,
-        give: impl FnOnce(Pid) + 'static,
-    ) -> Self {
-        let pid = sys::spawn(|| {
-            expect(wait(), wanted, name);
-            0
-        });
-        Self::of(name, pid, give)
-    }
-
-    fn of(name: &'static str, pid: Pid, give: impl FnOnce(Pid) + 'static) -> Self {
-        Self {
-            name,
-            pid,
-            give: Box::new(give),
-            looks: [Look::at(pid), Look::at(pid)],
-        }
-    }
-
-    fn end(self) {
-        (self.give)(self.pid);
-        let name = format!("how the one with {} ended", self.name);
-        expect(sys::wait(self.pid), 0, &name);
-    }
-}
-
 fn waiters(words: &mut Words) -> Vec<Waiter> {
-    let [word, long, behind, orphans, shares] = [(); 5].map(|()| words.next());
-    let orphan = words.next();
+    let [word, long, behind, orphans, shares] = [(); 5].map(|()| words.take());
+    let orphan = words.take();
     let day = timespec(Duration::from_secs(86_400));
     let mut all = vec![
         Waiter::new("a futex", Ok(0), || wait_for(word, 0), move |_| wake(word)),
@@ -234,10 +135,10 @@ fn waiters(words: &mut Words) -> Vec<Waiter> {
             move |_| wake(behind),
         ),
     ];
-    all.push(in_vfork(words.next()));
-    all.push(with_shared_files(shares, words.next()));
+    all.push(in_vfork(words.take()));
+    all.push(with_shared_files(shares, words.take()));
     all.push(with_an_orphan(orphans, orphan));
-    all.push(all_stopped(words.next()));
+    all.push(all_stopped(words.take()));
     all
 }
 
@@ -334,56 +235,6 @@ fn all_stopped(word: &'static AtomicU64) -> Waiter {
     })
 }
 
-/// One that does something over and over, and counts how often it did.
-struct Worker {
-    name: &'static str,
-    pid: Pid,
-    count: &'static AtomicU64,
-    is_over: &'static AtomicU64,
-    /// What the count was under the last kernel.
-    last: u64,
-}
-
-impl Worker {
-    fn new(name: &'static str, words: &mut Words, mut work: impl FnMut()) -> Self {
-        let [count, is_over] = [words.next(), words.next()];
-        let pid = sys::spawn(|| {
-            while is_over.load(Ordering::Relaxed) == 0 {
-                work();
-                count.fetch_add(1, Ordering::Relaxed);
-            }
-            0
-        });
-        Self {
-            name,
-            pid,
-            count,
-            is_over,
-            last: 0,
-        }
-    }
-
-    /// It went on since it was last looked at.
-    fn look(&mut self) {
-        let start = Instant::now();
-        let last = self.count.load(Ordering::Relaxed);
-        while self.count.load(Ordering::Relaxed) < last + 2 {
-            if start.elapsed() > Duration::from_secs(20) {
-                fail(format!("{} does not go on", self.name));
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
-        self.last = last;
-    }
-
-    fn end(self) {
-        self.is_over.store(1, Ordering::Relaxed);
-        let name = format!("how the one that {} ended", self.name);
-        expect(sys::wait(self.pid), 0, &name);
-        say(&format!("one {} times {}", self.last, self.name));
-    }
-}
-
 fn compute() {
     let (mut one, mut other) = (1u64, 3u64);
     let (mut half, mut quarter) = (1f64, 0.5f64);
@@ -465,7 +316,7 @@ impl Copies {
     fn new(words: &mut Words) -> Self {
         let pages = Region::anonymous(Self::PAGES, MAP_PRIVATE);
         (0..Self::PAGES).for_each(|page| pages.set(page, page as u8));
-        let [asked, done] = [words.next(), words.next()];
+        let [asked, done] = [words.take(), words.take()];
         let child = sys::spawn(|| {
             for number in 1.. {
                 while asked.load(Ordering::SeqCst) < number {
@@ -518,89 +369,53 @@ impl Copies {
     }
 }
 
-/// One whose call ends at its time.
-struct Timed {
-    name: &'static str,
-    pid: Pid,
-    /// When its call began, and when it ended.
-    times: [&'static AtomicU64; 2],
-}
-
-impl Timed {
-    fn all(words: &mut Words) -> Vec<Self> {
-        let length = timespec(TIMEOUT);
-        let word = words.next();
-        type Wait<'a> = Box<dyn FnOnce() -> Answer + 'a>;
-        let cases: [(&str, Answer, Wait<'_>); 6] = [
-            (
-                "a futex with a timeout",
-                Err(ETIMEDOUT),
-                Box::new(|| wait_for(word, at(&length))),
-            ),
-            (
-                "nanosleep",
-                Ok(0),
-                Box::new(|| call(Sys::nanosleep, [at(&length), 0])),
-            ),
-            (
-                "nanosleep that a handler ends",
-                Ok(0),
-                Box::new(|| sleep_past_alarm(&length)),
-            ),
-            (
-                "clock_nanosleep until a time",
-                Ok(0),
-                Box::new(|| {
-                    let until = timespec(now() + TIMEOUT);
-                    call(Sys::clock_nanosleep, [MONOTONIC, ABSOLUTE, at(&until), 0])
-                }),
-            ),
-            (
-                "ppoll",
-                Ok(0),
-                Box::new(|| {
-                    let mut left = length;
-                    call(Sys::ppoll, [0, 0, out(&mut left), 0, 0])
-                }),
-            ),
-            (
-                "rt_sigtimedwait with a timeout",
-                Err(EAGAIN),
-                Box::new(|| {
-                    must(call(Sys::rt_sigprocmask, [0, at(&SET), 0, 8]), "the mask");
-                    call(Sys::rt_sigtimedwait, [at(&SET), 0, at(&length), 8])
-                }),
-            ),
-        ];
-        let start = |(name, wanted, wait): (&'static str, Answer, Wait<'_>)| {
-            let times = [words.next(), words.next()];
-            let pid = sys::spawn(|| {
-                let time = |at: usize| times[at].store(now().as_nanos() as u64, Ordering::SeqCst);
-                time(0);
-                let answer = wait();
-                time(1);
-                expect(answer, wanted, name);
-                0
-            });
-            Self { name, pid, times }
-        };
-        let all = cases.into_iter().map(start).collect();
-        // They wait by the time that the next kernel starts.
-        thread::sleep(Duration::from_millis(300));
-        all
-    }
-
-    /// Fails if its call began anew under the kernel that started at `start`.
-    fn end(self, start: Duration) {
-        let status = sys::wait(self.pid);
-        expect(status, 0, &format!("how the one with {} ended", self.name));
-        let time = |at: usize| Duration::from_nanos(self.times[at].load(Ordering::SeqCst));
-        let (began, ended) = (time(0), time(1));
-        if ended - began < TIMEOUT || ended >= start.max(began) + TIMEOUT {
-            let took = ended - began;
-            fail(format!("{} took {took:?} of {TIMEOUT:?}", self.name));
-        }
-    }
+fn timed(words: &mut Words) -> Vec<Timed> {
+    let length = timespec(TIMEOUT);
+    let word = words.take();
+    type Wait<'a> = Box<dyn FnOnce() -> Answer + 'a>;
+    let cases: [(&str, Answer, Wait<'_>); 6] = [
+        (
+            "a futex with a timeout",
+            Err(ETIMEDOUT),
+            Box::new(|| wait_for(word, at(&length))),
+        ),
+        (
+            "nanosleep",
+            Ok(0),
+            Box::new(|| call(Sys::nanosleep, [at(&length), 0])),
+        ),
+        (
+            "nanosleep that a handler ends",
+            Ok(0),
+            Box::new(|| sleep_past_alarm(&length)),
+        ),
+        (
+            "clock_nanosleep until a time",
+            Ok(0),
+            Box::new(|| {
+                let until = timespec(now() + TIMEOUT);
+                call(Sys::clock_nanosleep, [MONOTONIC, ABSOLUTE, at(&until), 0])
+            }),
+        ),
+        (
+            "ppoll",
+            Ok(0),
+            Box::new(|| {
+                let mut left = length;
+                call(Sys::ppoll, [0, 0, out(&mut left), 0, 0])
+            }),
+        ),
+        (
+            "rt_sigtimedwait with a timeout",
+            Err(EAGAIN),
+            Box::new(|| {
+                must(call(Sys::rt_sigprocmask, [0, at(&SET), 0, 8]), "the mask");
+                call(Sys::rt_sigtimedwait, [at(&SET), 0, at(&length), 8])
+            }),
+        ),
+    ];
+    let start = |(name, wanted, wait)| Timed::new(name, wanted, words, wait);
+    cases.into_iter().map(start).collect()
 }
 
 /// Sleeps for `length`, in two parts, as an alarm that is due while the machine
@@ -638,17 +453,18 @@ fn ask_for_next() {
 fn go_on() -> ! {
     let next = Next::found();
     must(pty::set(0, TIOCSCTTY, 0), "TIOCSCTTY");
-    let mut words = Words::new();
+    let mut words = Words::shared();
     let mut waiters = waiters(&mut words);
     // Nobody waits for it until the end.
     let ended = sys::spawn(|| 42);
     let copies = Copies::new(&mut words);
     let mut workers = workers(&mut words);
-    let used = words.used;
+    let used = words.used();
     for number in 1..=KERNELS {
         next.load(number);
-        words.used = used;
-        let timed = Timed::all(&mut words);
+        let timed = timed(&mut words);
+        // They wait by the time that the next kernel starts.
+        thread::sleep(Duration::from_millis(300));
         with_proc(|| waiters.iter_mut().for_each(|it| it.looks[0].take_asleep()));
         let before = now();
         match number % 2 {
@@ -671,9 +487,7 @@ fn go_on() -> ! {
         for one in timed {
             one.end(after);
         }
-        words.all[used..]
-            .iter()
-            .for_each(|word| word.store(0, Ordering::SeqCst));
+        words.free(used);
         say(&format!("a family goes on under kernel {number}"));
     }
     waiters.into_iter().for_each(Waiter::end);

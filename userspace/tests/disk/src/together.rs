@@ -1,0 +1,227 @@
+//! What the programs share whose processes go on together under one kernel
+//! after another: those that wait in a call, and those that never stop.
+
+use std::any::Any;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use cases::fail;
+use cases::identity::{expect, must};
+use cases::raw::{call, Sys};
+use cases::sys::{self, Pid};
+
+use crate::next::{say, Look};
+
+const FUTEX_WAIT: u64 = 0;
+const FUTEX_WAKE: u64 = 1;
+/// `CLOCK_MONOTONIC`
+pub const MONOTONIC: u64 = 1;
+
+/// How long a call with a timeout waits. The next kernel starts meanwhile.
+pub const TIMEOUT: Duration = Duration::from_secs(3);
+
+/// What a call says.
+pub type Answer = Result<u64, i32>;
+
+/// Words that all processes share.
+pub struct Words {
+    all: &'static [AtomicU64],
+    used: usize,
+}
+
+impl Words {
+    pub fn shared() -> Self {
+        const READ_WRITE: u64 = 3;
+        const SHARED_ANONYMOUS: u64 = 0x21;
+        const BYTES: usize = 4096;
+        let args = [0, BYTES as u64, READ_WRITE, SHARED_ANONYMOUS, u64::MAX, 0];
+        let address = must(call(Sys::mmap, args), "mmap");
+        // SAFETY: the page is zero, stays mapped, and holds nothing else.
+        let all = unsafe { std::slice::from_raw_parts(address as *const AtomicU64, BYTES / 8) };
+        Self { all, used: 0 }
+    }
+
+    pub fn take(&mut self) -> &'static AtomicU64 {
+        self.used += 1;
+        &self.all[self.used - 1]
+    }
+
+    pub fn used(&self) -> usize {
+        self.used
+    }
+
+    /// Those after the first `used` are free again, and 0.
+    pub fn free(&mut self, used: usize) {
+        let rest = &self.all[used..];
+        rest.iter().for_each(|word| word.store(0, Ordering::SeqCst));
+        self.used = used;
+    }
+}
+
+pub fn at<T: ?Sized>(what: &T) -> u64 {
+    (what as *const T).cast::<u8>() as u64
+}
+
+/// The place of what a call writes.
+pub fn out<T: ?Sized>(what: &mut T) -> u64 {
+    (what as *mut T).cast::<u8>() as u64
+}
+
+pub fn wait_for(word: &AtomicU64, timeout: u64) -> Answer {
+    call(Sys::futex, [at(word), FUTEX_WAIT, 0, timeout])
+}
+
+pub fn wake(word: &AtomicU64) {
+    word.store(1, Ordering::SeqCst);
+    must(call(Sys::futex, [at(word), FUTEX_WAKE, 100]), "futex wake");
+}
+
+pub fn send(pid: Pid, signal: u64) {
+    must(call(Sys::kill, [pid as u64, signal]), "kill");
+}
+
+pub fn timespec(time: Duration) -> [u64; 2] {
+    [time.as_secs(), time.subsec_nanos().into()]
+}
+
+pub fn now() -> Duration {
+    let mut now = [0u64; 2];
+    let args = [MONOTONIC, out(&mut now)];
+    must(call(Sys::clock_gettime, args), "the time");
+    Duration::new(now[0], now[1] as u32)
+}
+
+/// One whose call ends once the first process gives it what it waits for.
+pub struct Waiter {
+    name: &'static str,
+    pub pid: Pid,
+    give: Box<dyn FnOnce(Pid) -> Box<dyn Any>>,
+    pub looks: [Look; 2],
+}
+
+impl Waiter {
+    /// What `give` returns stays until the call has ended, such as the other end
+    /// of a pipe.
+    pub fn new<T: 'static>(
+        name: &'static str,
+        wanted: Answer,
+        wait: impl FnOnce() -> Answer,
+        give: impl FnOnce(Pid) -> T + 'static,
+    ) -> Self {
+        let pid = sys::spawn(|| {
+            expect(wait(), wanted, name);
+            0
+        });
+        Self::of(name, pid, give)
+    }
+
+    pub fn of<T: 'static>(
+        name: &'static str,
+        pid: Pid,
+        give: impl FnOnce(Pid) -> T + 'static,
+    ) -> Self {
+        Self {
+            name,
+            pid,
+            give: Box::new(|pid| Box::new(give(pid))),
+            looks: [Look::at(pid), Look::at(pid)],
+        }
+    }
+
+    pub fn end(self) {
+        let _given = (self.give)(self.pid);
+        let name = format!("how the one with {} ended", self.name);
+        expect(sys::wait(self.pid), 0, &name);
+    }
+}
+
+/// One that does something over and over, and counts how often it did.
+pub struct Worker {
+    name: &'static str,
+    pid: Pid,
+    count: &'static AtomicU64,
+    is_over: &'static AtomicU64,
+    /// What the count was under the last kernel.
+    last: u64,
+}
+
+impl Worker {
+    pub fn new(name: &'static str, words: &mut Words, mut work: impl FnMut()) -> Self {
+        let [count, is_over] = [words.take(), words.take()];
+        let pid = sys::spawn(|| {
+            while is_over.load(Ordering::Relaxed) == 0 {
+                work();
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+            0
+        });
+        Self {
+            name,
+            pid,
+            count,
+            is_over,
+            last: 0,
+        }
+    }
+
+    /// It went on since it was last looked at.
+    pub fn look(&mut self) {
+        let start = Instant::now();
+        let last = self.count.load(Ordering::Relaxed);
+        while self.count.load(Ordering::Relaxed) < last + 2 {
+            if start.elapsed() > Duration::from_secs(20) {
+                fail(format!("{} does not go on", self.name));
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        self.last = last;
+    }
+
+    pub fn end(self) {
+        self.is_over.store(1, Ordering::Relaxed);
+        let name = format!("how the one that {} ended", self.name);
+        expect(sys::wait(self.pid), 0, &name);
+        say(&format!("one {} times {}", self.last, self.name));
+    }
+}
+
+/// One whose call ends at its time.
+pub struct Timed {
+    name: &'static str,
+    pid: Pid,
+    /// When its call began, and when it ended.
+    times: [&'static AtomicU64; 2],
+}
+
+impl Timed {
+    pub fn new(
+        name: &'static str,
+        wanted: Answer,
+        words: &mut Words,
+        wait: impl FnOnce() -> Answer,
+    ) -> Self {
+        let times = [words.take(), words.take()];
+        let pid = sys::spawn(|| {
+            let time = |at: usize| times[at].store(now().as_nanos() as u64, Ordering::SeqCst);
+            time(0);
+            let answer = wait();
+            time(1);
+            expect(answer, wanted, name);
+            0
+        });
+        Self { name, pid, times }
+    }
+
+    /// Fails if its call began anew under the kernel that started at `start`.
+    pub fn end(self, start: Duration) {
+        let status = sys::wait(self.pid);
+        expect(status, 0, &format!("how the one with {} ended", self.name));
+        let time = |at: usize| Duration::from_nanos(self.times[at].load(Ordering::SeqCst));
+        let (began, ended) = (time(0), time(1));
+        if ended - began < TIMEOUT || ended >= start.max(began) + TIMEOUT {
+            let took = ended - began;
+            fail(format!("{} took {took:?} of {TIMEOUT:?}", self.name));
+        }
+    }
+}
