@@ -95,6 +95,7 @@ numbers! {
     getdents64 217 61
     getgroups 115 158
     getitimer 36 102
+    getpeername 52 205
     getpgid 121 155
     getpid 39 172
     getppid 110 173

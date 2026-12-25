@@ -65,6 +65,10 @@ name = "pidfds"
 path = "src/pidfds.rs"
 
 [[bin]]
+name = "sockets"
+path = "src/sockets.rs"
+
+[[bin]]
 name = "pipeline"
 path = "src/pipeline.rs"
 
