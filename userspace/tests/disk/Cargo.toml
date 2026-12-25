@@ -85,5 +85,9 @@ name = "network"
 path = "src/network.rs"
 
 [[bin]]
+name = "opened_stay"
+path = "src/opened_stay.rs"
+
+[[bin]]
 name = "direct_reads"
 path = "src/direct_reads.rs"

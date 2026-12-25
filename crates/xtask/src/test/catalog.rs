@@ -759,7 +759,7 @@ impl Image {
             Self::Kexec => KEXEC_TESTS
                 .iter()
                 .map(|test| format!("kexec::{test}"))
-                .chain(KEXEC_APART.map(str::to_string))
+                .chain(KEXEC_APART.iter().map(|test| test.to_string()))
                 .collect(),
             Self::Swap => SWAP_TESTS
                 .iter()
@@ -1055,8 +1055,9 @@ pub(super) const SOCKETS_TEST: &str = "kexec::sockets";
 pub(super) const MEMORY_FILES_TEST: &str = "kexec::memory_files";
 pub(super) const MOUNTS_TEST: &str = "kexec::mounts";
 pub(super) const NETWORK_TEST: &str = "kexec::network";
+pub(super) const OPENED_TEST: &str = "kexec::opened";
 /// All of them.
-pub(super) const KEXEC_APART: [&str; 12] = [
+pub(super) const KEXEC_APART: &[&str] = &[
     DAMAGE_TEST,
     PROGRAM_TEST,
     FAMILY_TEST,
@@ -1069,6 +1070,7 @@ pub(super) const KEXEC_APART: [&str; 12] = [
     MEMORY_FILES_TEST,
     MOUNTS_TEST,
     NETWORK_TEST,
+    OPENED_TEST,
 ];
 
 /// What `/libexec/kexec` looks at once the last kernel has started.

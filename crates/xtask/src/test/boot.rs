@@ -15,9 +15,10 @@ use super::build::{
 use super::catalog::{
     Boot, BootKind, Image, Kernel, CONSOLE_TEST, DAMAGE_TEST, DISKS_TEST, EVENT_LOOP_TEST,
     FAMILY_TEST, FULL_STORE_TEST, KEXEC_APART, KEXEC_DISKS, MEMORY_FILES_TEST, MOUNTS_TEST,
-    NETWORK_TEST, NO_SCREEN, PIDFDS_TEST, PIPELINE_TEST, PROGRAM_TEST, RESTART_TEST, SCREEN_PANIC,
-    SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS, SWAP_FAILED_WRITES,
-    SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TIMERS_TEST, XFSTESTS_DISKS,
+    NETWORK_TEST, NO_SCREEN, OPENED_TEST, PIDFDS_TEST, PIPELINE_TEST, PROGRAM_TEST, RESTART_TEST,
+    SCREEN_PANIC, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
+    SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TIMERS_TEST,
+    XFSTESTS_DISKS,
 };
 use super::expect::{Script, Step};
 use super::hang;
@@ -239,6 +240,7 @@ fn run_kexec_apart(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         (MEMORY_FILES_TEST, run_memory_files),
         (MOUNTS_TEST, run_mounts),
         (NETWORK_TEST, run_network),
+        (OPENED_TEST, run_opened),
     ];
     for (name, run) in runs {
         if report.interrupted || !boot.expected.iter().any(|it| it == name) {
@@ -397,6 +399,14 @@ fn run_network(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     const DONE: &str = "kexec: sockets went on under 6 kernels";
     let options = "init=/libexec/network panic=1";
     run_until(boot, options, DONE, work_dir, log).map(drop)
+}
+
+/// Has programs go on with files that they have open.
+fn run_opened(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const DONE: &str = "kexec: files stayed open under 6 kernels";
+    let options = "init=/libexec/opened_stay panic=1";
+    run_until(boot, options, DONE, work_dir, log)?;
+    boot.kind.root_fs().fsck(&work_dir.join(DISK))
 }
 
 /// Boots `boot` with the `options` until it prints `last`, and returns what

@@ -570,7 +570,7 @@ fn build_roots(target: Target, boots: &[&Boot], suites: &Suites) -> Result<(), S
                 )?;
             }
             if disk {
-                let mut programs = programs(&DISK_PROGRAMS);
+                let mut programs = programs(DISK_PROGRAMS);
                 for (image, tests) in [(Image::Net, &suites.net), (Image::Bench, &suites.bench)] {
                     programs.extend(tests.iter().filter_map(|test| match test {
                         UserTest::Script(name, path) => {
@@ -816,7 +816,7 @@ fn liburing_tests(target: Target) -> Result<PathBuf, String> {
     nix_store::build(&format!("liburing-tests-{}", target.as_str()))
 }
 
-const DISK_PROGRAMS: [&str; 19] = [
+const DISK_PROGRAMS: &[&str] = &[
     "crash",
     "pressure",
     "out_of_memory",
@@ -836,6 +836,7 @@ const DISK_PROGRAMS: [&str; 19] = [
     "files_stay",
     "mounts_stay",
     "network",
+    "opened_stay",
 ];
 
 /// What the replay boots run, on the disk of the xfstests boot, which has
