@@ -47,7 +47,7 @@ use crate::{le16, le32, set16, set32, BlockDevice, BlockSource, Error, Filesyste
 use crate::{Time, Xattr};
 use bitmap::Runs;
 pub use commit::{Checkpoint, Commit};
-pub use rest::Rest;
+pub use rest::{NoResume, Rest, Unlinked};
 use search::Longest;
 use trim::Trims;
 pub use trim::{Trim, Trimming};
@@ -434,6 +434,24 @@ impl<S: BlockDevice> Filesystem<S> {
     /// handle, and replays the journal if it needs recovery.
     #[inline(never)]
     fn recover(source: S) -> Result<Self, Error> {
+        let fs = Self::open_writable(source)?;
+        match fs.open_journal()? {
+            Some(mut journal) if fs.sb.needs_recovery || journal.start() != 0 => {
+                fs.replay(&mut journal)?;
+                // The replay rewrote the superblock and descriptors.
+                let mut fs = Self::open(fs.source, Options { read_only: true })?;
+                // The flag stays on the disk while the filesystem is in use.
+                fs.sb.needs_recovery = false;
+                Ok(fs)
+            }
+            _ => Ok(fs),
+        }
+    }
+
+    /// Opens the filesystem on `source` as it is, and refuses what the writer
+    /// does not handle.
+    #[inline(never)]
+    fn open_writable(source: S) -> Result<Self, Error> {
         let fs = Self::open(source, Options { read_only: true })?;
         superblock::check_features(
             fs.sb.incompat & !INCOMPAT_RECOVER,
@@ -451,17 +469,7 @@ impl<S: BlockDevice> Filesystem<S> {
                 return Err(Error::Unsupported(name));
             }
         }
-        match fs.open_journal()? {
-            Some(mut journal) if fs.sb.needs_recovery || journal.start() != 0 => {
-                fs.replay(&mut journal)?;
-                // The replay rewrote the superblock and descriptors.
-                let mut fs = Self::open(fs.source, Options { read_only: true })?;
-                // The flag stays on the disk while the filesystem is in use.
-                fs.sb.needs_recovery = false;
-                Ok(fs)
-            }
-            _ => Ok(fs),
-        }
+        Ok(fs)
     }
 
     /// Starts writing: sets up the running transaction and marks the
@@ -474,6 +482,27 @@ impl<S: BlockDevice> Filesystem<S> {
             self.write_journal_superblock(journal, 0)?;
         }
         let (orphans, cut_after) = self.orphan_chain()?;
+        self.start(journal, orphans, now);
+        if let Some(last) = cut_after {
+            self.cut_orphans(last)?;
+        }
+        let has_journal = self
+            .state
+            .as_ref()
+            .is_some_and(|state| state.journal.is_some());
+        let sb = self.sb_mut()?;
+        if has_journal {
+            let incompat = le32(sb, 0x60) | INCOMPAT_RECOVER;
+            set32(sb, 0x60, incompat);
+        }
+        set32(sb, 0x2C, now.sec as u32);
+        let count = le16(sb, 0x34).wrapping_add(1);
+        set16(sb, 0x34, count);
+        self.finish_transaction()
+    }
+
+    /// Sets up the running transaction. Nothing is written.
+    fn start(&mut self, journal: Option<Journal>, orphans: Orphans, now: Time) {
         self.state = Some(State {
             txn: Txn::default(),
             committed: BTreeMap::new(),
@@ -493,21 +522,5 @@ impl<S: BlockDevice> Filesystem<S> {
             #[cfg(feature = "craft")]
             allocations_left: None,
         });
-        if let Some(last) = cut_after {
-            self.cut_orphans(last)?;
-        }
-        let has_journal = self
-            .state
-            .as_ref()
-            .is_some_and(|state| state.journal.is_some());
-        let sb = self.sb_mut()?;
-        if has_journal {
-            let incompat = le32(sb, 0x60) | INCOMPAT_RECOVER;
-            set32(sb, 0x60, incompat);
-        }
-        set32(sb, 0x2C, now.sec as u32);
-        let count = le16(sb, 0x34).wrapping_add(1);
-        set16(sb, 0x34, count);
-        self.finish_transaction()
     }
 }
