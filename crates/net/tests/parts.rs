@@ -17,7 +17,7 @@ use net::{
     tcp::{
         parts::{
             Acks, FlightParts, Newest, Parts, PeerClock, Probe, ReceiveParts, Record, Repeat,
-            Stats, Undo,
+            Stats, Undo, Waiting,
         },
         Config, Connection, Error, Output, Segment, Seq, State,
     },
@@ -275,6 +275,12 @@ fn whatever_a_peer_does() {
                 .unwrap_or_else(|wrong| panic!("seed {seed}, step {step}: {wrong}: {parts:#?}"));
             assert_eq!(made.parts(wild.now).unwrap(), parts);
             wild.connection = made;
+            if wild.connection.is_over() {
+                let waiting = wild.connection.waiting(wild.now).parts(wild.now);
+                let made = Waiting::from_parts(waiting.clone())
+                    .unwrap_or_else(|wrong| panic!("seed {seed}, step {step}: {wrong}"));
+                assert_eq!(made.parts(wild.now), waiting);
+            }
             if state == State::Closed {
                 break;
             }

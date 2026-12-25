@@ -6,12 +6,18 @@
 
 use core::time::Duration;
 
-use super::{build, conn::OBJECTION_INTERVAL, paws::PeerClock, Segment, Seq};
+use super::{
+    build,
+    conn::OBJECTION_INTERVAL,
+    parts::{check, is_past, is_within, Wrong},
+    paws::PeerClock,
+    Segment, Seq,
+};
 use crate::{
     bytes::{Packet, Payload},
     ip::Route,
     time::Instant,
-    wire::tcp::{self, Flags, Options},
+    wire::tcp::{self, Flags, Options, MAX_WINDOW_SCALE},
 };
 
 /// Linux's `TCP_TIMEWAIT_LEN`.
@@ -37,25 +43,73 @@ pub enum Reply {
     Begin(Seq),
 }
 
-pub struct Waiting {
-    pub(super) snd_nxt: Seq,
-    pub(super) rcv_nxt: Seq,
+/// Lists the fields that both have as they are.
+macro_rules! parts {
+    ($($(#[$about:meta])* $name:ident: $kind:ty,)*) => {
+        pub struct Waiting {
+            $($(#[$about])* pub(super) $name: $kind,)*
+        }
+
+        /// All that a [`Waiting`] consists of. The meaning of each part is there.
+        #[derive(Clone, Debug, PartialEq)]
+        pub struct WaitingParts {
+            /// When it was this.
+            pub at: Instant,
+            $(pub $name: $kind,)*
+        }
+
+        impl Waiting {
+            /// What it consists of at `now`.
+            pub fn parts(&self, now: Instant) -> WaitingParts {
+                let &Waiting { $($name,)* } = self;
+                WaitingParts { at: now, $($name,)* }
+            }
+
+            /// The one that consisted of `parts`, to go on as if nothing had been.
+            pub fn from_parts(parts: WaitingParts) -> Result<Waiting, Wrong> {
+                let WaitingParts { at, $($name,)* } = parts;
+                let waiting = Waiting { $($name,)* };
+                waiting.check(at)?;
+                Ok(waiting)
+            }
+        }
+    };
+}
+
+parts! {
+    snd_nxt: Seq,
+    rcv_nxt: Seq,
     /// How far past `rcv_nxt` the peer may send.
-    pub(super) window: u32,
-    pub(super) window_scale: u8,
+    window: u32,
+    window_scale: u8,
     /// The peer has not closed yet: `FIN_WAIT_2`.
-    pub(super) is_half_open: bool,
-    pub(super) timestamps: bool,
-    pub(super) ts_offset: u32,
-    pub(super) peer_clock: PeerClock,
+    is_half_open: bool,
+    timestamps: bool,
+    ts_offset: u32,
+    peer_clock: PeerClock,
     /// When both ends had closed.
-    pub(super) since: Instant,
-    pub(super) until: Instant,
+    since: Instant,
+    until: Instant,
     /// The last answer to a segment that was not as it should be.
-    pub(super) objected_at: Option<Instant>,
+    objected_at: Option<Instant>,
 }
 
 impl Waiting {
+    /// Fails if something would break that it does later on.
+    fn check(&self, now: Instant) -> Result<(), Wrong> {
+        check(self.window_scale <= MAX_WINDOW_SCALE, "window scale")?;
+        let past = [
+            Some(self.peer_clock.taken_at),
+            Some(self.since),
+            self.objected_at,
+        ];
+        let is_right = past.into_iter().flatten().all(|at| is_past(at, now));
+        check(is_right, "time of something that happened")?;
+        // A program says how long half a connection may last.
+        let is_right = self.is_half_open || is_within(self.until, now, TIME_WAIT);
+        check(is_right, "timer")
+    }
+
     /// When the wait is over.
     pub fn until(&self) -> Instant {
         self.until
@@ -246,6 +300,37 @@ mod tests {
     }
 
     const FIN: Flags = Flags(Flags::FIN.0 | Flags::ACK.0);
+
+    #[test]
+    fn goes_on_from_its_parts() {
+        for is_half_open in [false, true] {
+            let mut one = waiting(is_half_open);
+            one.input(at(50), &segment(Flags::ACK, -1, 0, 0), false);
+            let parts = one.parts(at(51));
+            let again = Waiting::from_parts(parts.clone()).unwrap();
+            assert_eq!(again.parts(at(51)), parts);
+        }
+    }
+
+    #[test]
+    fn is_not_made_of_wrong_parts() {
+        const TIME: &str = "time of something that happened";
+        let right = waiting(false).parts(at(1));
+        let refuses = |name, change: fn(&mut WaitingParts)| {
+            let mut parts = right.clone();
+            change(&mut parts);
+            assert_eq!(Waiting::from_parts(parts).err(), Some(Wrong(name)));
+        };
+        refuses("window scale", |parts| parts.window_scale = 15);
+        refuses(TIME, |parts| parts.since = at(2));
+        refuses(TIME, |parts| parts.objected_at = Some(at(2)));
+        refuses(TIME, |parts| parts.peer_clock.taken_at = at(2));
+        refuses("timer", |parts| parts.until = at(62));
+        // As long as a program likes.
+        let mut parts = waiting(true).parts(at(1));
+        parts.until = at(900);
+        assert!(Waiting::from_parts(parts).is_ok());
+    }
 
     #[test]
     fn a_fin_again_is_acknowledged_and_starts_the_wait_again() {
