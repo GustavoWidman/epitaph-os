@@ -617,7 +617,9 @@ fn sleep_past_alarm(length: &[u64; 2]) -> Answer {
     let answer = call(Sys::nanosleep, [at(length), out(&mut left)]);
     expect(answer, Err(EINTR), "a sleep that an alarm ends");
     let sum = now() - began + Duration::new(left[0], left[1] as u32);
-    if !(TIMEOUT..TIMEOUT + LATE).contains(&sum) {
+    // Nothing is left if the machine stood still for longer than the sleep.
+    let is_late = sum >= TIMEOUT + LATE && left != [0; 2];
+    if sum < TIMEOUT || is_late {
         fail(format!("a sleep and what was left of it took {sum:?}"));
     }
     call(Sys::nanosleep, [at(&left), 0])
