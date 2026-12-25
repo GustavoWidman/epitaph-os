@@ -13,11 +13,11 @@ use super::build::{
     image_path, initramfs_path, kernel_path, other_kernel_path, paths_of, PROXY_BENCH,
 };
 use super::catalog::{
-    Boot, BootKind, Image, Kernel, CONSOLE_TEST, DAMAGE_TEST, DISKS_TEST, FAMILY_TEST,
-    FULL_STORE_TEST, KEXEC_APART, KEXEC_DISKS, MEMORY_FILES_TEST, MOUNTS_TEST, NETWORK_TEST,
-    NO_SCREEN, PIPELINE_TEST, PROGRAM_TEST, RESTART_TEST, SCREEN_PANIC, SHUTDOWN_TEST,
-    SWAP_DISK_MIB, SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB,
-    SWAP_SLOW_MIB_A_SECOND, XFSTESTS_DISKS,
+    Boot, BootKind, Image, Kernel, CONSOLE_TEST, DAMAGE_TEST, DISKS_TEST, EVENT_LOOP_TEST,
+    FAMILY_TEST, FULL_STORE_TEST, KEXEC_APART, KEXEC_DISKS, MEMORY_FILES_TEST, MOUNTS_TEST,
+    NETWORK_TEST, NO_SCREEN, PIPELINE_TEST, PROGRAM_TEST, RESTART_TEST, SCREEN_PANIC,
+    SHUTDOWN_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB,
+    SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, XFSTESTS_DISKS,
 };
 use super::expect::{Script, Step};
 use super::hang;
@@ -232,6 +232,7 @@ fn run_kexec_apart(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         (FAMILY_TEST, run_family),
         (DISKS_TEST, run_disks_again),
         (PIPELINE_TEST, run_pipeline),
+        (EVENT_LOOP_TEST, run_event_loop),
         (MEMORY_FILES_TEST, run_memory_files),
         (MOUNTS_TEST, run_mounts),
         (NETWORK_TEST, run_network),
@@ -281,6 +282,13 @@ fn run_family(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
 fn run_pipeline(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     const DONE: &str = "kexec: pipes went on under 6 kernels";
     let options = "init=/libexec/pipeline panic=1";
+    run_until(boot, options, DONE, work_dir, log).map(drop)
+}
+
+/// The same with programs that wait at epolls.
+fn run_event_loop(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const DONE: &str = "kexec: epolls went on under 6 kernels";
+    let options = "init=/libexec/event_loop panic=1";
     run_until(boot, options, DONE, work_dir, log).map(drop)
 }
 
