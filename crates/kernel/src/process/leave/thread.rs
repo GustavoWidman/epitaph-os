@@ -70,6 +70,7 @@ pub fn recorded(task: &Task, thread: &Thread, umask: u32) -> Result<parts::Threa
         is_leaving: _,
         restart: _,
         may_restart: _,
+        makes_again: _,
         resume: _,
         stake: _,
         vfork: _,

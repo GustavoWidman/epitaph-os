@@ -133,6 +133,7 @@ pub fn ppoll(fds: u64, count: u64, timeout: u64, sigmask: u64, set_size: u64) ->
         0 => None,
         address => Some(deadline_after(read_duration(address)?)),
     };
+    let deadline = signal::deadline_of(Restart::Never, deadline);
     let result = with_sigmask(sigmask, set_size, || {
         with_files(|files| poll_fds(files, fds, count, deadline, Restart::NoHandler))
     });
@@ -247,7 +248,9 @@ fn write_left<T: Pod>(
         uaccess::write(address, &timeout(left)).is_ok()
     };
     match result {
-        Err(Errno::EINTR) if !is_written => Err(signal::interrupted(Restart::Never)),
+        Err(Errno::EINTR) if !is_written => {
+            Err(signal::interrupted_until(Restart::Never, Some(deadline)))
+        }
         result => result,
     }
 }
@@ -272,6 +275,7 @@ pub fn select(nfds: i32, sets: [u64; 3], timeout: u64) -> Result {
             Some(deadline_after(duration))
         }
     };
+    let deadline = signal::deadline_of(Restart::Never, deadline);
     let result = with_files(|files| select_fds(files, nfds, sets, deadline));
     let timeval = |left: Duration| Timeval {
         tv_sec: left.as_secs() as i64,
@@ -288,6 +292,7 @@ pub fn pselect6(nfds: i32, sets: [u64; 3], timeout: u64, sigmask: u64) -> Result
         0 => None,
         address => Some(deadline_after(read_duration(address)?)),
     };
+    let deadline = signal::deadline_of(Restart::Never, deadline);
     let (mask, set_size) = match sigmask {
         0 => (0, 0),
         address => uaccess::read::<[u64; 2]>(address).map(|[mask, size]| (mask, size))?,

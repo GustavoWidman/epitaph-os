@@ -29,6 +29,7 @@ pub(crate) mod leave;
 mod limits;
 pub(crate) mod membership;
 pub mod pid;
+pub mod rest;
 pub mod rseq;
 pub mod seccomp;
 pub mod signal;
@@ -84,7 +85,7 @@ pub(crate) use self::limits::{may_grow_stack, stack_limit};
 pub use self::membership::Membership;
 use self::seccomp::Seccomp;
 use self::signal::Pending;
-pub use self::signal::{Restart, Resume};
+pub use self::signal::{Like, Restart, Rested, Resume};
 use self::slack::TimerSlack;
 use self::timers::Timers;
 use self::trace::{access::Exception, Trace};
@@ -171,6 +172,12 @@ pub(crate) fn next_after(pid: Pid) -> Result<Option<Arc<Process>>, Held> {
     let after = (Bound::Excluded(pid), Bound::Unbounded);
     let next = processes.range(after).next();
     Ok(next)
+}
+
+/// The same for who has to come to every process.
+fn following(pid: Pid) -> Option<Arc<Process>> {
+    let after = (Bound::Excluded(pid), Bound::Unbounded);
+    PROCESSES.lock().range(after).next()
 }
 
 /// A lock stayed taken for longer than any is meant to.
@@ -1080,7 +1087,7 @@ impl Process {
         if let Some(frame) = task.user()?.trace.shown_frame() {
             return Some(frame);
         }
-        if Arc::ptr_eq(current().task(), task) {
+        if Arc::ptr_eq(&sched::current(), task) {
             // SAFETY: the caller's own frame stays until it leaves the kernel.
             return Some(unsafe { task.trap_frame().read_volatile() });
         }
@@ -1717,8 +1724,11 @@ pub struct Thread {
     restart: IrqSpinLock<Option<Restart>>,
     /// Whether `restart` says so, which is seldom and which every call asks.
     may_restart: AtomicBool,
-    /// The interrupted call that `restart_syscall` goes on with.
-    resume: IrqSpinLock<Option<Resume>>,
+    /// Whether the kernel makes a call of it again of which something is left.
+    /// Only the thread itself changes and reads it.
+    makes_again: AtomicBool,
+    /// The interrupted call that `restart_syscall` or the kernel goes on with.
+    resume: IrqSpinLock<Option<signal::Kept>>,
     /// `set_tid_address`: where to clear the tid and wake a futex at exit.
     clear_child_tid: AtomicU64,
     /// `set_robust_list`: the head of the robust futex list.
@@ -1813,6 +1823,7 @@ impl Thread {
             is_leaving: AtomicBool::new(false),
             restart: IrqSpinLock::new(None),
             may_restart: AtomicBool::new(false),
+            makes_again: AtomicBool::new(false),
             resume: IrqSpinLock::new(None),
             clear_child_tid: AtomicU64::new(0),
             persona: AtomicU32::new(0),
@@ -2065,8 +2076,8 @@ impl Thread {
         self.lacks_room.load(Ordering::Relaxed)
     }
 
-    /// The call that said how to restart it is made again at once.
-    fn forget_restart(&self) {
+    /// The call that said how to restart it goes on, or is made again at once.
+    pub fn forget_restart(&self) {
         self.take_restart();
     }
 
@@ -2074,6 +2085,22 @@ impl Thread {
     pub fn set_restart(&self, restart: Restart) {
         *self.restart.lock() = Some(restart);
         self.may_restart.store(true, Ordering::Relaxed);
+    }
+
+    /// Does `change` to what is left of the call, if a rest has interrupted it.
+    /// Reports whether one has.
+    fn change_left(&self, change: impl FnOnce(&mut signal::Left)) -> bool {
+        // Only the thread itself says so and asks.
+        if !self.may_restart.load(Ordering::Relaxed) {
+            return false;
+        }
+        match &mut *self.restart.lock() {
+            Some(Restart::Rested(rested)) => {
+                change(&mut rested.left);
+                true
+            }
+            _ => false,
+        }
     }
 
     #[inline]
@@ -2086,8 +2113,40 @@ impl Thread {
         self.restart.lock().take()
     }
 
+    pub fn set_resume(&self, resume: Option<Resume>) {
+        *self.resume.lock() = resume.map(signal::Kept::Resume);
+    }
+
+    /// What `restart_syscall` goes on with.
+    pub(super) fn resume(&self) -> Option<Resume> {
+        match *self.resume.lock() {
+            Some(signal::Kept::Resume(call)) => Some(call),
+            _ => None,
+        }
+    }
+
+    /// Has the thread make a call again of which this is `left`, or go on with
+    /// something else.
+    pub(crate) fn set_left(&self, left: Option<signal::Left>) {
+        self.makes_again.store(left.is_some(), Ordering::Relaxed);
+        *self.resume.lock() = left.map(signal::Kept::Left);
+    }
+
+    #[inline]
+    fn left(&self) -> Option<signal::Left> {
+        if !self.makes_again.load(Ordering::Relaxed) {
+            return None;
+        }
+        match *self.resume.lock() {
+            Some(signal::Kept::Left(left)) => Some(left),
+            _ => None,
+        }
+    }
+
     pub fn take_resume(&self) -> Option<Resume> {
-        self.resume.lock().take()
+        let resume = self.resume();
+        self.set_resume(None);
+        resume
     }
 
     pub fn set_clear_child_tid(&self, address: u64) {

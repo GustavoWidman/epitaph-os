@@ -27,6 +27,7 @@ use vfs::PollEvents;
 use super::{
     coredump, current, exit, group,
     limits::{Counted, SIGNALS},
+    rest::{self, GoesOn},
     timers::Shot,
     trace, translation, with_thread, Current, Group, Life, Notice, Pid, Process, Thread,
     ThreadSignals, NSIG, SS_DISABLE,
@@ -40,6 +41,7 @@ use crate::{
     mm::VirtAddr,
     sched::{self, Task, WaitQueue},
     sync::{Show, SignedLock, SpinLock},
+    syscall,
     time::{
         self,
         wall::{self, End},
@@ -159,6 +161,81 @@ pub enum Restart {
     Resume(Resume),
     /// Never restart, even after a stop (`EINTR`): `epoll_wait`.
     Never,
+    /// All programs came to rest, and nothing else interrupted the call. The
+    /// program is not to see any of that. So the kernel makes the call again
+    /// itself, and no filter sees it a second time. A signal that comes before
+    /// that finds a call that restarts [`as before`](Rested::before).
+    Rested(Rested),
+}
+
+/// A call that is made again once programs go on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rested {
+    pub like: Like,
+    pub left: Left,
+}
+
+/// The [`Restart`] of the same name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Like {
+    Sys,
+    Always,
+    NoHandler,
+    Resume(Resume),
+    Never,
+}
+
+/// What is left of a call that goes on, unlike one that a signal interrupts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Left {
+    /// When one that is [`Like::Never`] gives up. Made anew, it would wait all
+    /// of its timeout again.
+    pub until: Option<Instant>,
+    /// How much of what it is to move has moved, which the thread is about to
+    /// return: bytes, or whatever else the call counts.
+    pub done: u64,
+    /// For `sendmmsg` and `recvmmsg`, whose last message in `done` has moved
+    /// in part: how many bytes of it. That one goes on.
+    pub part: u32,
+    /// For `recvmsg` and `recvmmsg`, which write over that in the header.
+    pub room: Option<Room>,
+    /// When it began, for one that has more than one deadline or looks at the
+    /// time only in between.
+    pub began: Option<Instant>,
+    /// For `io_uring_enter`, which ends with the first timeout of its ring:
+    /// how many had ended when it began.
+    pub timeouts: Option<u64>,
+}
+
+/// How much room a receiver has for the sender's name and for control
+/// messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Room {
+    pub name: u32,
+    pub control: u64,
+}
+
+impl Rested {
+    /// One that has moved nothing.
+    pub fn new(like: Like) -> Rested {
+        let left = Left::default();
+        Rested { like, left }
+    }
+
+    /// How a signal finds the call. `None` for one that has moved something,
+    /// which returns that.
+    fn before(self) -> Option<Restart> {
+        if self.left.done > 0 {
+            return None;
+        }
+        Some(match self.like {
+            Like::Sys => Restart::Sys,
+            Like::Always => Restart::Always,
+            Like::NoHandler => Restart::NoHandler,
+            Like::Resume(call) => Restart::Resume(call),
+            Like::Never => Restart::Never,
+        })
+    }
 }
 
 /// What `restart_syscall` goes on with, until the time the call was to end.
@@ -166,6 +243,8 @@ pub enum Restart {
 pub enum Resume {
     Sleep {
         until: Instant,
+        /// Where the time goes that is left once a handler ends the sleep, or 0.
+        remaining: u64,
     },
     Poll {
         fds: u64,
@@ -180,6 +259,17 @@ pub enum Resume {
     },
 }
 
+/// What a thread has of a call that was interrupted.
+#[derive(Clone, Copy, Debug)]
+pub enum Kept {
+    /// For `restart_syscall`.
+    Resume(Resume),
+    /// While the kernel makes one again after a rest, what is left of that.
+    /// Here `done` is in bytes, those of the message that goes on for a call
+    /// that counts messages.
+    Left(Left),
+}
+
 impl Restart {
     /// For a call on a socket that waits until `deadline`, if its timeout
     /// gives it one. Restarted, it would wait the whole timeout again.
@@ -187,6 +277,36 @@ impl Restart {
         match deadline {
             Some(_) => Restart::Never,
             None => Restart::Sys,
+        }
+    }
+
+    /// The same for a call that only a rest interrupted, which had `until`
+    /// then.
+    fn after_rest(self, until: Option<Instant>) -> Restart {
+        let like = match self {
+            Restart::Sys => Like::Sys,
+            Restart::Always => Like::Always,
+            Restart::NoHandler => Like::NoHandler,
+            Restart::Resume(call) => Like::Resume(call),
+            Restart::Never => Like::Never,
+            Restart::Rested(_) => return self,
+        };
+        let left = Left {
+            until,
+            ..Left::default()
+        };
+        Restart::Rested(Rested { like, left })
+    }
+
+    /// How a signal finds the call, if that has not returned.
+    pub fn before_rest(self) -> Option<Restart> {
+        match self {
+            Restart::Rested(rested) => rested.before(),
+            Restart::Sys
+            | Restart::Always
+            | Restart::NoHandler
+            | Restart::Resume(_)
+            | Restart::Never => Some(self),
         }
     }
 }
@@ -1384,8 +1504,81 @@ pub fn restore_mask(thread: &Thread) {
 /// The error a wait returns when a signal interrupts it, recording how
 /// the call restarts.
 pub fn interrupted(restart: Restart) -> Errno {
-    current().thread().set_restart(restart);
+    interrupted_until(restart, None)
+}
+
+/// [`interrupted`] for a wait that had until `deadline`.
+pub fn interrupted_until(restart: Restart, until: Option<Instant>) -> Errno {
+    let current = current();
+    let thread = current.thread();
+    let restart = match rest::has_been() && !is_disturbed(thread) {
+        true => restart.after_rest(until),
+        false => restart,
+    };
+    thread.set_restart(restart);
     Errno::EINTR
+}
+
+/// Whether there is something else than a rest of all programs that interrupts
+/// `thread`, which is the caller. A rest may be over by the time that the
+/// thread asks.
+fn is_disturbed(thread: &Thread) -> bool {
+    let process = thread.process();
+    thread.exit_requested.load(Ordering::Acquire)
+        || process.detains(thread)
+        || process.membership().is_frozen_by_group()
+        || thread.trace().is_due()
+        || deliverable(thread)
+}
+
+/// When a call that ends with `restart` gives up: at `deadline`, unless the
+/// kernel makes it again after a rest.
+pub fn deadline_of(restart: Restart, deadline: Option<Instant>) -> Option<Instant> {
+    if restart != Restart::Never {
+        return deadline;
+    }
+    left().and_then(|left| left.until).or(deadline)
+}
+
+/// What is left of the call that the thread makes again after a rest, if that
+/// has moved something or waits until some time.
+#[inline]
+pub fn left() -> Option<Left> {
+    with_thread(Thread::left)
+}
+
+/// How many bytes the call, or the message that it is at, has moved before a
+/// rest. What it moves next comes after them.
+#[inline]
+pub fn has_moved() -> u64 {
+    left().map_or(0, |left| left.done)
+}
+
+/// When the call began, however often a rest has interrupted it.
+pub fn began() -> Instant {
+    let before = left().and_then(|left| left.began);
+    before.unwrap_or_else(time::now)
+}
+
+/// The call is done with what a rest interrupted: with that message, or that
+/// one of its waits. What it does next begins anew.
+pub fn forget_left() {
+    if left().is_some() {
+        with_thread(|thread| thread.set_left(None));
+    }
+}
+
+/// Has the call `keep` more of what is left of it, if a rest has just
+/// interrupted it. Reports whether one has.
+pub fn keep(keep: impl FnOnce(&mut Left)) -> bool {
+    current().thread().change_left(keep)
+}
+
+/// The answer of a call that has moved a part of what it was to, and is about
+/// to return as if a signal had come. If it was a rest, it goes on.
+pub fn cut_short<T>(moved: T) -> T {
+    let _ = interrupted(Restart::Sys);
+    moved
 }
 
 /// Waits on `queue` until `ready` returns a value or `deadline` passes
@@ -1430,6 +1623,7 @@ fn sleep_on<T>(
     restart: Restart,
     mut ready: impl FnMut() -> Option<T>,
 ) -> Result<Option<T>, Errno> {
+    let deadline = deadline_of(restart, deadline);
     let outcome = queue.wait_within(deadline, slack, || {
         if let Some(value) = ready() {
             return Some(Ok(value));
@@ -1439,7 +1633,7 @@ fn sleep_on<T>(
     match outcome {
         None => Ok(None),
         Some(Ok(value)) => Ok(Some(value)),
-        Some(Err(())) => Err(interrupted(restart)),
+        Some(Err(())) => Err(interrupted_until(restart, deadline)),
     }
 }
 
@@ -1472,12 +1666,15 @@ pub fn stack_flags(stack: &SigaltStack, sp: u64) -> i32 {
 /// The work on the way back to user mode: ends or stops the thread when
 /// its process says so, takes pending signals and sets up a handler for
 /// the first one that has one, and restarts or fails the interrupted
-/// system call `restart` describes.
-pub(crate) fn deliver(frame: &mut TrapFrame, restart: Option<Restart>) {
+/// system call `restart` describes. Returns the call if the caller has to make
+/// it again.
+#[must_use]
+pub(crate) fn deliver(frame: &mut TrapFrame, restart: Option<Restart>) -> Option<Rested> {
     // The exits run after `take_signals` has dropped every reference it
     // held, since they do not return.
     match take_signals(frame, restart) {
-        Outcome::Continue => {}
+        Outcome::Continue => None,
+        Outcome::Again(call) => Some(call),
         Outcome::ExitThread(status) => exit::exit_thread(status),
         Outcome::ExitGroup(status) => exit::exit_group(status),
     }
@@ -1486,6 +1683,8 @@ pub(crate) fn deliver(frame: &mut TrapFrame, restart: Option<Restart>) {
 /// What the thread does after taking its signals.
 enum Outcome {
     Continue,
+    /// Nothing but a rest interrupted the call.
+    Again(Rested),
     ExitThread(super::ExitStatus),
     ExitGroup(super::ExitStatus),
 }
@@ -1494,6 +1693,8 @@ fn take_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) -> Outcome 
     let current = current();
     let thread = current.thread();
     if thread.is_translated() {
+        // The translator makes the call again.
+        restart = restart.and_then(Restart::before_rest);
         if let Err(outcome) = tell_translator(&current, frame, &mut restart) {
             return outcome;
         }
@@ -1509,8 +1710,13 @@ fn take_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) -> Outcome 
     match next_handler(&current, frame, &mut restart, Handlers::Run) {
         Err(outcome) => outcome,
         Ok(None) => {
-            finish_restart(frame, restart, None);
             restore_mask(thread);
+            if let Some(Restart::Rested(call)) = restart {
+                if syscall::may_make_again(frame) {
+                    return Outcome::Again(call);
+                }
+            }
+            finish_restart(frame, restart, None);
             Outcome::Continue
         }
         Ok(Some((info, action))) => {
@@ -1571,11 +1777,17 @@ fn stand_by(
         if let Life::Exiting(status) = life {
             return Err(Outcome::ExitThread(status));
         }
+        // Before anything else that has a thread stand still, so that all of
+        // them are in one place.
+        if process.membership().is_held() {
+            rest::stand(thread, GoesOn::ToUser(*restart));
+            continue;
+        }
         if trace::trap(current.task(), frame, restart) {
             continue;
         }
         if matches!(life, Life::Stopped(_)) && process.detains(thread) {
-            wait_while_stopped(thread);
+            wait_while_stopped(thread, GoesOn::ToUser(*restart));
             continue;
         }
         if process.membership().freezing() {
@@ -1587,7 +1799,7 @@ fn stand_by(
                     core: false,
                 }));
             }
-            wait_while_frozen(thread);
+            wait_while_frozen(thread, GoesOn::ToUser(*restart));
             continue;
         }
         return Ok(());
@@ -1697,17 +1909,23 @@ fn starts_over(restart: Restart, handler: Option<u64>) -> bool {
         (Restart::Never, _) => false,
         (_, None) | (Restart::Always, _) => true,
         (Restart::Sys, Some(flags)) => flags & SigactionFlags::SA_RESTART.0 != 0,
-        (Restart::NoHandler | Restart::Resume(_), Some(_)) => false,
+        (Restart::NoHandler | Restart::Resume(_) | Restart::Rested(_), Some(_)) => false,
     }
 }
 
 /// Restarts the interrupted system call or has it fail with `EINTR`, given
 /// the flags of the handler about to run, if any.
 fn finish_restart(frame: &mut TrapFrame, restart: Option<Restart>, handler: Option<u64>) {
-    let Some(restart) = restart else {
+    let has_rested = matches!(restart, Some(Restart::Rested(_)));
+    let Some(restart) = restart.and_then(Restart::before_rest) else {
         return;
     };
     if !starts_over(restart, handler) {
+        if let (true, Restart::Resume(Resume::Sleep { until, remaining })) = (has_rested, restart) {
+            // The sleep went on during the rest, and ends here. The place took
+            // the time that was left when it began.
+            let _ = crate::syscall::time::tell_remaining(until, remaining);
+        }
         frame.set_return(abi::syscall_return(Err(Errno::EINTR)));
         return;
     }
@@ -1716,11 +1934,13 @@ fn finish_restart(frame: &mut TrapFrame, restart: Option<Restart>, handler: Opti
             let number = HOST_PERSONALITY
                 .syscall_number(Sysno::restart_syscall)
                 .expect("every personality has restart_syscall");
-            *current().thread().resume.lock() = Some(call);
+            current().thread().set_resume(Some(call));
             frame.redirect_syscall(u64::from(number));
         }
         Restart::Sys | Restart::Always | Restart::NoHandler => frame.restart_syscall(),
-        Restart::Never => unreachable!("a call that never restarts kept its EINTR"),
+        Restart::Never | Restart::Rested(_) => {
+            unreachable!("a call that never restarts kept its EINTR")
+        }
     }
 }
 
@@ -1840,8 +2060,9 @@ pub enum CallFate {
 pub fn take_for_translator(
     frame: &mut TrapFrame,
     sp: u64,
-    mut restart: Option<Restart>,
+    restart: Option<Restart>,
 ) -> (Option<SignalDelivery>, Option<CallFate>) {
+    let mut restart = restart.and_then(Restart::before_rest);
     // As in `deliver`, what ends the thread comes after the last reference.
     let outcome = {
         let current = current();
@@ -1851,7 +2072,7 @@ pub fn take_for_translator(
             let fate = restart.map(|restart| match (starts_over(restart, flags), restart) {
                 (false, _) => CallFate::Fails,
                 (true, Restart::Resume(call)) => {
-                    *thread.resume.lock() = Some(call);
+                    thread.set_resume(Some(call));
                     CallFate::Resumes
                 }
                 (true, _) => CallFate::Repeats,
@@ -1874,7 +2095,7 @@ pub fn take_for_translator(
         Ok(taken) => taken,
         Err(Outcome::ExitThread(status)) => exit::exit_thread(status),
         Err(Outcome::ExitGroup(status)) => exit::exit_group(status),
-        Err(Outcome::Continue) => (None, None),
+        Err(Outcome::Continue | Outcome::Again(_)) => (None, None),
     }
 }
 
@@ -1962,20 +2183,24 @@ fn stop(thread: &Thread, caller: &Arc<Task>, signal: Signal, continues: u64) {
 
 /// Waits until the process continues, or the thread's tracer wants to hear
 /// that it does not.
-fn wait_while_stopped(thread: &Thread) {
+fn wait_while_stopped(thread: &Thread, then: GoesOn) {
     let process = thread.process();
     let resumed = || {
         let stopped = matches!(process.life(), Life::Stopped(_));
-        (!stopped || trace::trap_is_due(thread)).then_some(())
+        let is_held = process.membership().is_held();
+        (!stopped || is_held || trace::trap_is_due(thread)).then_some(())
     };
-    thread.while_resting(|| process.resumed.wait_until(resumed));
+    rest::wait_apart(thread, then, || process.resumed.wait_until(resumed));
 }
 
 /// Waits for the thaw of the thread's control group, or for the end.
-fn wait_while_frozen(thread: &Thread) {
+fn wait_while_frozen(thread: &Thread, then: GoesOn) {
     let process = thread.process();
-    let goes_on = || (ends(thread) || !process.membership().freezing()).then_some(());
-    thread.while_resting(|| process.resumed.wait_until(goes_on));
+    let goes_on = || {
+        let membership = process.membership();
+        (ends(thread) || !membership.freezing() || membership.is_held()).then_some(())
+    };
+    rest::wait_apart(thread, then, || process.resumed.wait_until(goes_on));
 }
 
 /// Whether `thread`, which is the caller, has no more to do in user mode, at

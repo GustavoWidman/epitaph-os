@@ -12,6 +12,7 @@ use super::{
     limits::{count_new_thread, Counted},
     membership::Birthplace,
     pid,
+    rest::{self, GoesOn},
     signal::{self, SI_KERNEL},
     trace, Birth, Completion, Life, Pid, Process, Resources, Thread, ThreadSignals, NO_ALTSTACK,
 };
@@ -348,8 +349,15 @@ pub fn clone(frame: &mut TrapFrame, mut args: CloneArgs) -> Result<Pid, Errno> {
         // Signals wait until the child lets go of the address space; only
         // the end of the process or of this thread stops the wait.
         let ends = || matches!(parent.life(), Life::Exiting(_)) || signal::is_to_end(thread);
-        let over = || (vfork.is_done() || ends()).then_some(());
-        thread.while_resting(|| vfork.finished.wait_until(over));
+        let over = || vfork.is_done() || ends();
+        thread.while_resting(|| loop {
+            let changed = || (over() || rest::is_due(thread)).then_some(());
+            vfork.finished.wait_until(changed);
+            if over() {
+                break;
+            }
+            rest::stand(thread, GoesOn::WithChild(tid));
+        });
         if vfork.is_done() {
             trace::event(frame, TraceEvent::PTRACE_EVENT_VFORK_DONE, told());
         }

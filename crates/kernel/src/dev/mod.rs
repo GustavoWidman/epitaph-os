@@ -185,7 +185,7 @@ pub(crate) fn in_pieces(
         }
         sched::reschedule_if_needed();
         if signal::pending() {
-            break;
+            return Ok(signal::cut_short(done));
         }
     }
     Ok(done)

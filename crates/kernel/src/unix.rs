@@ -42,7 +42,7 @@ use buffer::Bytes;
 use cred::{Capability, UserNs};
 use landlock::{Domain, Scope};
 use spin::Once;
-use vfs::{FileOps, OpenFile, OwnedInode, Path, PollEvents, PollHead};
+use vfs::{FileOps, Gather, OpenFile, OwnedInode, Path, PollEvents, PollHead};
 
 use crate::{
     fs::nameless::socket_inode,
@@ -408,9 +408,10 @@ pub struct Settings {
 impl Settings {
     /// How many bytes a receive of up to `limit` waits for on a stream.
     fn enough(&self, limit: usize, flags: Flags) -> usize {
+        let low_water = (self.low_water as usize).saturating_sub(signal::has_moved() as usize);
         match flags.wait_all {
             true => limit,
-            false => limit.min(self.low_water as usize),
+            false => limit.min(low_water.max(1)),
         }
     }
 
@@ -1232,7 +1233,8 @@ impl Socket {
             Kind::Stream => self.send_stream(data, ancillary, nonblocking),
             Kind::SeqPacket | Kind::Datagram => self.send_message(to, data, ancillary, nonblocking),
         };
-        if self.kind == Kind::Stream && result == Err(Errno::EPIPE) && !flags.no_signal {
+        let signals = self.kind == Kind::Stream && !flags.no_signal;
+        if result == Err(Errno::EPIPE) && signals && signal::has_moved() == 0 {
             raise_sigpipe();
         }
         result
@@ -2016,6 +2018,15 @@ impl FileOps for Socket {
             Flags::default(),
             file.nonblocking(),
         )
+    }
+
+    fn write_more(&self, file: &OpenFile, len: usize, gather: Gather) -> vfs::Result<usize> {
+        let flags = Flags {
+            no_signal: true,
+            ..Flags::default()
+        };
+        let data = vfs::gathered(len, gather)?;
+        self.send_owned(data, Ancillary::default(), None, flags, file.nonblocking())
     }
 
     fn poll(&self, _file: &OpenFile) -> PollEvents {

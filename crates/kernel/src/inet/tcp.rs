@@ -54,7 +54,7 @@ use crate::{
     netdev::{config::scope_of, ioctl, LOOPBACK},
     percpu,
     poll::Head,
-    process::signal::Restart,
+    process::signal::{self, Restart},
     sched::timer::{self, Expiry, TimerKey},
     sigio::Notice,
     stamp,
@@ -1634,12 +1634,17 @@ impl TcpSocket {
         let nonblocking = nonblocking || flags.dont_wait;
         let mut deadline = None;
         let mut copied = 0;
+        let before = signal::has_moved() as usize;
+        let is_enough = |copied: usize, low_water: u32| {
+            let copied = before + copied;
+            copied > 0 && copied >= low_water as usize && !flags.wait_all
+        };
         loop {
             let mut out = Queue::new(&self.net);
             let mut pieces: [Bytes; PIECES] = Default::default();
             let (taken, waiting, low_water) = {
                 let mut state = self.look();
-                if copied > 0 && (state.has_only_failed() || state.at_mark()) {
+                if before + copied > 0 && (state.has_only_failed() || state.at_mark()) {
                     // The next call says so.
                     return Ok(copied);
                 }
@@ -1678,9 +1683,7 @@ impl TcpSocket {
                 }
                 Ok(Take::End) => return Ok(copied),
                 Ok(Take::Empty) if length == 0 => return Ok(0),
-                Ok(Take::Empty) if copied >= low_water as usize && !flags.wait_all => {
-                    return Ok(copied)
-                }
+                Ok(Take::Empty) if is_enough(copied, low_water) => return Ok(copied),
                 Ok(Take::Empty) => {}
                 Err(err) => return if copied > 0 { Ok(copied) } else { Err(err) },
             }

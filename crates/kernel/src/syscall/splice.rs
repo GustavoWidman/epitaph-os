@@ -22,7 +22,7 @@ use crate::{
     inet::tcp::{packets::Packets, TcpSocket},
     mm::asked,
     pipe::{self, Claim},
-    process::file,
+    process::{file, signal},
     uaccess,
 };
 
@@ -90,14 +90,17 @@ impl End<'_> {
     }
 
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
-        match &mut self.offset {
+        let written = match &mut self.offset {
             Some(offset) => {
                 let written = self.file.pwrite(buf, **offset)?;
                 **offset += written as i64;
-                Ok(written)
+                written
             }
-            None => self.file.write(buf),
-        }
+            None => self.file.write(buf)?,
+        };
+        // What waited before a rest is through. The next write waits anew.
+        signal::forget_left();
+        Ok(written)
     }
 
     /// Whether it takes the pieces of several pages with one write: a file

@@ -187,7 +187,7 @@ impl FileOps for MasterFile {
             }) {
                 sched::reschedule_if_needed();
                 if signal::pending() {
-                    return Ok(written);
+                    return Ok(signal::cut_short(written));
                 }
             }
             let stuck = match written == buf.len() {

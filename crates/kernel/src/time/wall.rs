@@ -337,6 +337,17 @@ impl From<Option<Instant>> for End {
 }
 
 impl End {
+    /// The same with what `change` makes of the instant, unless it is one of
+    /// the wall clock.
+    pub fn changed(self, change: impl FnOnce(Option<Instant>) -> Option<Instant>) -> End {
+        let due = match self.due {
+            Deadline::Wall(_) => self.due,
+            Deadline::Never => change(None).into(),
+            Deadline::At(at) => change(Some(at)).into(),
+        };
+        End { due, ..self }
+    }
+
     /// The instant from which on it is due, unless the clock is set.
     pub fn instant(self) -> Option<Instant> {
         self.due.instant()

@@ -19,6 +19,7 @@ pub mod vt;
 
 use alloc::{boxed::Box, sync::Arc};
 use core::{
+    cell::Cell,
     sync::atomic::{AtomicU32, AtomicU64, Ordering},
     time::Duration,
 };
@@ -515,7 +516,12 @@ impl FileOps for TerminalFile {
         }
         let terminal = &self.terminal;
         job::check_foreground(terminal, Signal::SIGTTIN)?;
-        let wait = |seen, deadline| terminal.side.wait(INPUT, seen, deadline);
+        // The first wait of a read that a rest interrupted ends when it was to.
+        let until = Cell::new(signal::left().and_then(|left| left.until));
+        let wait = |seen, deadline: Option<Instant>| {
+            let deadline = deadline.map(|deadline| until.take().unwrap_or(deadline));
+            terminal.side.wait(INPUT, seen, deadline)
+        };
         terminal.read(buf, file.nonblocking(), || self.hung_up(), wait)
     }
 
