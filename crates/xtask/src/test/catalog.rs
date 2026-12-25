@@ -1369,6 +1369,9 @@ pub(crate) struct Variant {
     pub(crate) memory_is_ready: bool,
     /// The one of [`OWN_BOOT`] that the machine is for.
     pub(crate) alone: Option<&'static str>,
+    /// Whether all programs come to rest over and over, which takes a kernel
+    /// that lets them.
+    pub(crate) rests: bool,
 }
 
 impl Boot<'_> {

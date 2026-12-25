@@ -16,6 +16,7 @@
 mod end;
 mod hang;
 mod left;
+mod rests;
 
 use std::env;
 use std::ffi::{c_char, c_int, c_ulong, c_void, CStr, OsStr, OsString};
@@ -137,6 +138,10 @@ fn main() {
     let mut left = end::Left::default();
     let options = fs::read_to_string(COMMAND_LINE_PATH).unwrap_or_default();
     let says_last_words = options.split_whitespace().any(|word| word == "last-words");
+    let rests = options
+        .split_whitespace()
+        .any(|word| word == "epitaph.handover=rest");
+    let rests = rests.then(rests::Rests::start);
     for (name, command) in discover() {
         if !wanted.has(&format!("{suite}::{name}")) {
             continue;
@@ -153,7 +158,10 @@ fn main() {
             "console_bench" => Duration::from_secs(60),
             _ => Duration::ZERO,
         };
+        let rests = rests.as_ref();
+        let no_rest = rests.and_then(|rests| rests.stay_away_from(&name));
         let (end, seen) = run(command, &path, deadline() + more);
+        drop(no_rest);
         let ms = start.elapsed().as_millis();
         profile("stop");
         let output = fs::read(OUTPUT_PATH).unwrap_or_default();
@@ -198,8 +206,9 @@ fn main() {
         return;
     }
     let ended = left.end(&mut console);
+    let rested = rests.map_or(Ok(()), |rests| rests.stop(&mut console));
     let closed = end::close_root(&mut console);
-    if let Err(reason) = ended.and(closed) {
+    if let Err(reason) = ended.and(closed).and(rested) {
         // It says nothing about Epitaph when it happens on Linux, where an
         // abort would have every test of the boot run a second time.
         if hang::is_epitaph() {

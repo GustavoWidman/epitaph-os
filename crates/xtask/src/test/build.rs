@@ -136,6 +136,21 @@ pub(crate) fn kernel_path(target: Target, kind: BootKind) -> PathBuf {
     build_path(target, parts(Kernel::Epitaph, kind).0)
 }
 
+/// The kernel and the image of `boot`, unless its variant has an image.
+pub(crate) fn paths_of(boot: &Boot) -> (PathBuf, PathBuf) {
+    let image = image_path(boot.target, boot.kind);
+    match boot.variant.rests {
+        true => (other_kernel_path(boot.target), resting(&image)),
+        false => (kernel_path(boot.target, boot.kind), image),
+    }
+}
+
+/// The image like `image` whose programs come to rest over and over.
+fn resting(image: &Path) -> PathBuf {
+    let name = image.file_name().expect("an image has a name");
+    image.with_file_name(format!("rests-{}", name.to_string_lossy()))
+}
+
 /// The kernel of another layout that the kexec boot starts as well.
 pub(crate) fn other_kernel_path(target: Target) -> PathBuf {
     build_path(target, KernelBuild::Other)
@@ -205,19 +220,23 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
             .filter(|boot| boot.kernels().contains(&Kernel::Epitaph))
             .map(|boot| boot.kind)
             .collect();
+        let rests = boots.iter().any(|boot| boot.variant.rests);
         side_by_side(vec![
             Box::new(|| build_roots(target, &boots, suites)),
-            Box::new(|| build_kernels(target, &epitaph, flavor)),
+            Box::new(|| build_kernels(target, &epitaph, flavor, rests)),
         ])?;
         epitaph.sort_by_key(|&kind| image_path(target, kind));
         epitaph.dedup_by_key(|kind| image_path(target, *kind));
         for kind in epitaph {
-            assemble(
-                target,
-                &kernel_path(target, kind),
-                initramfs_path(target, Kernel::Epitaph, kind).as_deref(),
-                &image_path(target, kind),
-            )?;
+            let (kernel, image) = match rests {
+                true => (
+                    other_kernel_path(target),
+                    resting(&image_path(target, kind)),
+                ),
+                false => (kernel_path(target, kind), image_path(target, kind)),
+            };
+            let initramfs = initramfs_path(target, Kernel::Epitaph, kind);
+            assemble(target, &kernel, initramfs.as_deref(), &image)?;
         }
     }
     Ok(())
@@ -234,15 +253,24 @@ fn uses(boots: &[&Boot], target: Target, disk: &Path) -> bool {
 }
 
 /// Builds the loader and every kernel that the boots of `kinds` need.
-fn build_kernels(target: Target, kinds: &[BootKind], flavor: Flavor) -> Result<(), String> {
+/// If they come to rest over and over, `rests`, they all have the one that
+/// lets them.
+fn build_kernels(
+    target: Target,
+    kinds: &[BootKind],
+    flavor: Flavor,
+    rests: bool,
+) -> Result<(), String> {
     if kinds.is_empty() {
         return Ok(());
     }
     build_loader(target)?;
     let package = env::var_os("EPITAPH_PACKAGE").map(PathBuf::from);
     let mut built = Vec::new();
-    let kernels = kinds.iter().map(|&kind| parts(Kernel::Epitaph, kind).0);
-    let other = kinds.contains(&BootKind::Image(Image::Kexec));
+    let kexec = kinds.contains(&BootKind::Image(Image::Kexec));
+    let other = kexec || rests;
+    let own = kinds.iter().filter(|_| !rests || kexec);
+    let kernels = own.map(|&kind| parts(Kernel::Epitaph, kind).0);
     for kernel in kernels.chain(other.then_some(KernelBuild::Other)) {
         if !built.contains(&kernel) {
             // Every kernel is built to the same output path, so each build is
