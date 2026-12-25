@@ -22,11 +22,10 @@ use crate::{
     eventfd::EventFd,
     fs::vfs,
     inotify::Inotify,
-    namespace::Clock,
     process::{self, signal::Restart, slack, work},
     signalfd::SignalFd,
     time::wall::Deadline,
-    timerfd::{Setting, TimerFd},
+    timerfd::{Setting, TimerFd, CLOCK_BOOTTIME_ALARM, CLOCK_REALTIME_ALARM},
     uaccess,
 };
 
@@ -235,24 +234,13 @@ pub fn eventfd2(initial: u32, flags: u32) -> Result {
     )
 }
 
-const CLOCK_REALTIME: i32 = 0;
-const CLOCK_MONOTONIC: i32 = 1;
-const CLOCK_BOOTTIME: i32 = 7;
-const CLOCK_REALTIME_ALARM: i32 = 8;
-const CLOCK_BOOTTIME_ALARM: i32 = 9;
-
 pub fn timerfd_create(clock: i32, flags: u32) -> Result {
     if matches!(clock, CLOCK_REALTIME_ALARM | CLOCK_BOOTTIME_ALARM) {
         process::require(Capability::WakeAlarm)?;
     }
-    let base = match clock {
-        CLOCK_REALTIME | CLOCK_REALTIME_ALARM => Clock::Realtime,
-        CLOCK_MONOTONIC => Clock::Monotonic,
-        CLOCK_BOOTTIME | CLOCK_BOOTTIME_ALARM => Clock::Boottime,
-        _ => return Err(Errno::EINVAL),
-    };
+    let timer = TimerFd::new(clock).ok_or(Errno::EINVAL)?;
     let (nonblocking, cloexec) = descriptor_flags(flags, 0)?;
-    install(TimerFd::new(base, clock), nonblocking, cloexec)
+    install(timer, nonblocking, cloexec)
 }
 
 fn timerfd(fd: i32) -> Result<Arc<TimerFd>> {

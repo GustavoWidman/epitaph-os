@@ -3,27 +3,29 @@
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::{array, sync::atomic::Ordering, time::Duration};
 
-use abi::{Errno, KernelSigaction, OpenFlags, Signal, AT_FDCWD};
+use abi::{Errno, EventFlags, KernelSigaction, OpenFlags, Signal, AT_FDCWD};
 use epitaph_boot::elf::Machine;
 use handover::{
     parts::{
-        self, Call, Descriptor, Descriptors, File, First, Handler, Handlers, Life, Like, News,
-        Places, Sleeping, Timer, Usage,
+        self, Call, Descriptor, Descriptors, End, File, First, Handler, Handlers, Holder, Life,
+        Like, Nameless, News, Phase, Places, Sleeping, Timer, To, Usage,
     },
     Bytes, Record,
 };
-use vfs::{Dev, FdTable};
+use vfs::{Dev, FdTable, FileOps, OpenFile, PollEvents};
 
-use super::{leaves_alone, page, pages_in, room, Program};
+use super::{leaves_alone, machine, page, pages_in, room, Program};
 use crate::{
     arch::{CurrentArch, Debug, Registers, TrapFrame, User, UserFrame},
+    eventfd::EventFd,
     kexec::{
         kept::has_frames,
         programs::{Holding, Programs},
     },
     log,
-    mm::{frame, PhysAddr},
+    mm::{frame, PhysAddr, PAGE_SIZE},
     namespace::UtsNs,
+    pipe::Pipe,
     process::{
         self,
         alarm::Setting,
@@ -36,6 +38,7 @@ use crate::{
     },
     procfs,
     sched::{self, Task},
+    signalfd::SignalFd,
     terminal::console,
     test::{
         check,
@@ -43,6 +46,7 @@ use crate::{
         TestResult,
     },
     time,
+    timerfd::{self, TimerFd, CLOCK_MONOTONIC, CLOCK_REALTIME},
 };
 
 const CALLS: Signal = Signal(40);
@@ -57,7 +61,8 @@ const STACK: u64 = 0x7f_f000;
 const WAIT: Duration = Duration::from_secs(1000);
 const INTERVAL: Duration = Duration::from_secs(3);
 
-/// Three descriptors for two open files, one of which goes with `execve`.
+/// Three descriptors for two open files, one of which goes with `execve`, and
+/// then [`add_objects`].
 fn files(program: &Program) -> Result<FdTable, &'static str> {
     const CONSOLE: Dev = Dev::new(5, 1);
     let files = FdTable::new(vfs::DEFAULT_NOFILE);
@@ -71,7 +76,88 @@ fn files(program: &Program) -> Result<FdTable, &'static str> {
     });
     let last = opened.map_err(|_| "the console does not open")?;
     check(last == 2, "other descriptors")?;
+    add_objects(&files)?;
     Ok(files)
+}
+
+const PIPE_SIZE: usize = 2 * PAGE_SIZE;
+
+/// All the bytes that ever were in the pipe. The first [`GONE`] have been read,
+/// and the last ones are at the start of its ring again.
+fn stream() -> Vec<u8> {
+    (0..GONE + PIPE_SIZE - 100)
+        .map(|at| at as u8 ^ (at >> 8) as u8)
+        .collect()
+}
+
+const GONE: usize = 5000;
+
+/// Both ends of a pipe, an eventfd, a signalfd, and three timers: one that
+/// runs, one that ran out and stands still, and one that setting the wall
+/// clock would cancel.
+fn add_objects(files: &FdTable) -> TestResult {
+    let add = |ops: Arc<dyn FileOps>, flags| {
+        let file = OpenFile::anonymous(ops, flags).map_err(|_| "a file does not open")?;
+        let added = files.insert(file.clone(), false);
+        added.map_err(|_| "no place for a file")?;
+        Ok::<_, &str>(file)
+    };
+    let left = parts::Pipe {
+        number: 1,
+        file: Nameless {
+            inode: 77,
+            user: 3,
+            group: 4,
+            mode: 0o640,
+        },
+        counts_for: 5,
+        size: PIPE_SIZE as u64,
+        waiting: 0,
+        readers_ever: 8,
+        writers_ever: 9,
+    };
+    let pipe = Pipe::arrived(&left, &machine()).map_err(|_| "no pipe")?;
+    let end = |flags| {
+        let left = End {
+            pipe: 1,
+            alone_since: Some(8),
+        };
+        pipe.end_again(&left, flags).map_err(|_| "no end")
+    };
+    let nonblocking = OpenFlags::O_RDONLY | OpenFlags::O_NONBLOCK;
+    let reader = add(end(nonblocking)?, nonblocking)?;
+    let writer = add(end(OpenFlags::O_WRONLY)?, OpenFlags::O_WRONLY)?;
+    let (stream, first) = (stream(), 6000);
+    let mut gone = vec![0; GONE];
+    let moved = [
+        writer.write(&stream[..first]),
+        reader.read(&mut gone),
+        writer.write(&stream[first..]),
+    ];
+    check(
+        moved == [Ok(first), Ok(GONE), Ok(stream.len() - first)],
+        "bytes do not fit in the pipe",
+    )?;
+
+    add(EventFd::new(6, true), OpenFlags::O_RDWR)?;
+    add(SignalFd::new(1 << 13), OpenFlags::O_RDWR)?;
+    let timer = |clock, value, flags| {
+        let timer = TimerFd::new(clock).ok_or("no timer")?;
+        let interval = INTERVAL;
+        timer.set(timerfd::Setting { value, interval }, flags);
+        add(timer, OpenFlags::O_RDWR)
+    };
+    let relative = EventFlags(0);
+    timer(CLOCK_MONOTONIC, WAIT, relative)?;
+    let cancels = EventFlags::TFD_TIMER_ABSTIME | EventFlags::TFD_TIMER_CANCEL_ON_SET;
+    timer(CLOCK_REALTIME, time::realtime() + WAIT, cancels)?;
+    let due = timer(CLOCK_MONOTONIC, Duration::from_nanos(1), relative)?;
+    let end = time::now() + Duration::from_secs(5);
+    while due.poll() & PollEvents::IN == PollEvents(0) {
+        check(time::now() < end, "a timer does not run out")?;
+        sched::yield_now();
+    }
+    Ok(())
 }
 
 fn change(lone: &Lone) -> TestResult {
@@ -349,6 +435,27 @@ fn in_order(record: &Record) -> Record {
     let own = record.files.iter_mut().map(|one| &mut one.number);
     own.for_each(|number| of_all(&mut files, number));
     record.files.sort_unstable_by_key(|one| one.number);
+    let (mut pipes, mut eventfds, mut timerfds) = <(Order, Order, Order)>::default();
+    for file in &mut record.files {
+        match &mut file.to {
+            To::Pipe(end) => pipes.put(&mut end.pipe),
+            To::EventFd(number) => eventfds.put(number),
+            To::TimerFd(number) => timerfds.put(number),
+            To::Line(_) | To::Signals(_) => {}
+        }
+    }
+    let own = record.pipes.iter_mut().map(|one| &mut one.number);
+    own.for_each(|number| of_all(&mut pipes, number));
+    record.pipes.sort_unstable_by_key(|one| one.number);
+    let own = record.waiting.iter_mut().map(|one| &mut one.holder.number);
+    own.for_each(|number| of_all(&mut pipes, number));
+    (record.waiting).sort_unstable_by_key(|one| (one.holder.number, one.part));
+    let own = record.eventfds.iter_mut().map(|one| &mut one.number);
+    own.for_each(|number| of_all(&mut eventfds, number));
+    record.eventfds.sort_unstable_by_key(|one| one.number);
+    let own = record.timerfds.iter_mut().map(|one| &mut one.number);
+    own.for_each(|number| of_all(&mut timerfds, number));
+    record.timerfds.sort_unstable_by_key(|one| one.number);
     record
 }
 
@@ -365,6 +472,10 @@ fn is_same(holding: &Holding, record: &Record) -> TestResult {
         (again.descriptors == record.descriptors, "other descriptors"),
         (again.files == record.files, "other files"),
         (again.terminals == record.terminals, "another terminal"),
+        (again.pipes == record.pipes, "other pipes"),
+        (again.waiting == record.waiting, "other bytes in pipes"),
+        (again.eventfds == record.eventfds, "other eventfds"),
+        (again.timerfds == record.timerfds, "other timerfds"),
         (again.spaces == record.spaces, "another address space"),
         (again.objects == record.objects, "other objects"),
         (pages_in(again) == pages_in(record), "other pages"),
@@ -606,7 +717,7 @@ type Damage = (&'static str, fn(&mut Record));
 
 /// Each of these is refused, and nothing of it stays.
 pub fn takes_no_process_that_it_cannot_run() -> TestResult {
-    let wrong: [Damage; 12] = [
+    let wrong: [Damage; 15] = [
         ("a thread of a process that ended", |record| {
             record.processes[0].life = Life::Ended(0)
         }),
@@ -626,7 +737,20 @@ pub fn takes_no_process_that_it_cannot_run() -> TestResult {
             record.terminals[0].device ^= 1 << 8
         }),
         ("a file that is not there", |record| {
-            record.files[0].name = Bytes(b"/none".to_vec())
+            for file in &mut record.files {
+                if let To::Line(line) = &mut file.to {
+                    line.name = Bytes(b"/none".to_vec());
+                }
+            }
+        }),
+        ("a pipe that is too large", |record| {
+            record.pipes[0].size = 1 << 27
+        }),
+        ("a clock that no timer has", |record| {
+            record.timerfds[0].clock = 3
+        }),
+        ("a period without a number", |record| {
+            record.timerfds[0].interval[1] = 1_000_000_000
         }),
         ("securebits", |record| {
             record.credentials[0].securebits = 1 << 31
@@ -708,10 +832,10 @@ fn has_what_changed(record: &Record, before: u64) -> TestResult {
 
 fn has_files(record: &Record) -> TestResult {
     let has = &record.descriptors[0].descriptors;
-    let [first, second, third] = &has[..] else {
+    let [first, second, third, objects @ ..] = &has[..] else {
         return Err("not three descriptors");
     };
-    let closes = has.iter().map(|one| one.is_closed_by_exec);
+    let closes = has[..3].iter().map(|one| one.is_closed_by_exec);
     check(closes.eq([false, true, false]), "others go with execve")?;
     check(
         first.file == third.file && first.file != second.file,
@@ -725,9 +849,74 @@ fn has_files(record: &Record) -> TestResult {
     let encoded = |flags: OpenFlags| Some(flags.encode(crate::exec::HOST_PERSONALITY));
     check(flags(second) == encoded(write_only), "other flags")?;
     let name = Bytes(b"/console".to_vec());
-    let has_name = record.files.iter().all(|file| file.name == name);
+    let mut names = record.files.iter().filter_map(|file| match &file.to {
+        To::Line(line) => Some(&line.name),
+        _ => None,
+    });
+    let has_name = names.next() == Some(&name) && names.next() == Some(&name);
     check(has_name, "another name of the console")?;
-    check(record.terminals.len() == 1, "more than the console")
+    check(record.terminals.len() == 1, "more than the console")?;
+    has_objects(record, objects)
+}
+
+/// What [`add_objects`] made, behind these `descriptors`.
+fn has_objects(record: &Record, descriptors: &[Descriptor]) -> TestResult {
+    let to = |descriptor: &Descriptor| {
+        let is_it = |file: &&File| file.number == descriptor.file;
+        record.files.iter().find(is_it).map(|file| &file.to)
+    };
+    let (Some(To::Pipe(reader)), Some(To::Pipe(writer))) =
+        (to(&descriptors[0]), to(&descriptors[1]))
+    else {
+        return Err("no pipe behind its descriptors");
+    };
+    check(reader == writer, "the ends are of two pipes")?;
+    check(reader.alone_since == Some(8), "another age of an end")?;
+    let pipe = &record.pipes[0];
+    let mut bytes = vec![0; pipe.waiting as usize];
+    let taken = record
+        .waiting_in(&Holder::pipe(pipe.number))
+        .take(&mut bytes);
+    check(
+        taken.is_ok() && bytes == stream()[GONE..],
+        "other bytes in the pipe",
+    )?;
+    check(
+        (pipe.file.user, pipe.file.group, pipe.file.mode) == (3, 4, 0o640),
+        "another inode of the pipe",
+    )?;
+    check(
+        (pipe.counts_for, pipe.size) == (5, PIPE_SIZE as u64),
+        "another size of the pipe",
+    )?;
+    check(
+        (record.eventfds[0].count, record.eventfds[0].is_semaphore) == (6, true),
+        "another eventfd",
+    )?;
+    check(
+        to(&descriptors[3]) == Some(&To::Signals(1 << 13)),
+        "other signals",
+    )?;
+    let timer = |descriptor| match to(descriptor) {
+        Some(To::TimerFd(number)) => Some(&record.timerfds[*number as usize - 1]),
+        _ => None,
+    };
+    let timers = [&descriptors[4], &descriptors[5], &descriptors[6]].map(timer);
+    let [Some(runs), Some(cancels), Some(due)] = timers else {
+        return Err("no timers behind their descriptors");
+    };
+    check(
+        runs.countdown.phase == Phase::Running && runs.expirations == 0,
+        "a timer does not run",
+    )?;
+    check(
+        cancels.is_walled && cancels.cancels,
+        "another kind of timer",
+    )?;
+    check(
+        due.countdown.phase == Phase::Due && due.expirations == 1,
+        "a timer that ran out does not say so",
+    )
 }
 
 fn has_registers(record: &Record) -> TestResult {

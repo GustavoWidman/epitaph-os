@@ -4,9 +4,10 @@ use alloc::vec::Vec;
 
 use crate::{
     parts::{
-        Aarch64Registers, Clock, Credentials, Descriptors, DiskFilesystem, File, Handlers, Machine,
-        MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames, Object, Owner, Pipe, Places,
-        Process, Run, Runs, Setting, Space, Terminal, Thread, Waiting, X86Registers, READS,
+        Aarch64Registers, Clock, Credentials, Descriptors, DiskFilesystem, EventFd, File, Handlers,
+        Machine, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames, Object, Owner,
+        Pipe, Places, Process, Run, Runs, Setting, Space, Terminal, Thread, TimerFd, Waiting,
+        X86Registers, READS,
     },
     section::{Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -23,6 +24,8 @@ pub struct Record {
     pub runs: Vec<Runs>,
     pub terminals: Vec<Terminal>,
     pub pipes: Vec<Pipe>,
+    pub eventfds: Vec<EventFd>,
+    pub timerfds: Vec<TimerFd>,
     pub files: Vec<File>,
     pub credentials: Vec<Credentials>,
     pub handlers: Vec<Handlers>,
@@ -73,6 +76,8 @@ impl Record {
             runs: Vec::new(),
             terminals: Vec::new(),
             pipes: Vec::new(),
+            eventfds: Vec::new(),
+            timerfds: Vec::new(),
             files: Vec::new(),
             credentials: Vec::new(),
             handlers: Vec::new(),
@@ -104,6 +109,8 @@ impl Record {
         all(&mut writer, &self.runs)?;
         all(&mut writer, &self.terminals)?;
         all(&mut writer, &self.pipes)?;
+        all(&mut writer, &self.eventfds)?;
+        all(&mut writer, &self.timerfds)?;
         all(&mut writer, &self.files)?;
         all(&mut writer, &self.credentials)?;
         all(&mut writer, &self.handlers)?;
@@ -168,6 +175,8 @@ pub(crate) struct Parts {
     runs: Vec<Runs>,
     terminals: Vec<Terminal>,
     pipes: Vec<Pipe>,
+    eventfds: Vec<EventFd>,
+    timerfds: Vec<TimerFd>,
     files: Vec<File>,
     credentials: Vec<Credentials>,
     handlers: Vec<Handlers>,
@@ -196,6 +205,8 @@ impl Parts {
             Runs::KIND => push(&mut self.runs, found),
             Terminal::KIND => push(&mut self.terminals, found),
             Pipe::KIND => push(&mut self.pipes, found),
+            EventFd::KIND => push(&mut self.eventfds, found),
+            TimerFd::KIND => push(&mut self.timerfds, found),
             File::KIND => push(&mut self.files, found),
             Credentials::KIND => push(&mut self.credentials, found),
             Handlers::KIND => push(&mut self.handlers, found),
@@ -225,6 +236,8 @@ impl Parts {
             runs: self.runs,
             terminals: self.terminals,
             pipes: self.pipes,
+            eventfds: self.eventfds,
+            timerfds: self.timerfds,
             files: self.files,
             credentials: self.credentials,
             handlers: self.handlers,

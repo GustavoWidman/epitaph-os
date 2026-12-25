@@ -6,8 +6,10 @@ use core::ops::Range;
 
 use crate::{
     parts::{Contents, MemoryNode, Owner, Run, RunMarks},
-    Record,
+    Record, PAGE_SIZE,
 };
+
+const PAGE: u64 = PAGE_SIZE as u64;
 
 /// What the next kernel takes to make each, in bytes.
 pub struct Costs {
@@ -17,6 +19,10 @@ pub struct Costs {
     pub process: u64,
     pub mapping: u64,
     pub file: u64,
+    /// A pipe, an eventfd or a timerfd, without the bytes in a pipe.
+    pub object: u64,
+    /// A page of the bytes in a pipe.
+    pub pipe_page: u64,
     /// A descriptor that a table has room for. It has that up to a power of
     /// two above its highest number.
     pub descriptor: u64,
@@ -85,6 +91,8 @@ impl Record {
             let last = table.descriptors.last();
             last.map_or(0, |last| (u64::from(last.number) + 1).next_power_of_two())
         });
+        let objects = self.pipes.len() + self.eventfds.len() + self.timerfds.len();
+        let pipe_pages = self.pipes.iter().map(|pipe| pipe.waiting.div_ceil(PAGE));
         let (mut runs, mut shared) = (0, 0);
         for part in &self.runs {
             match self.is_shared_memory(&part.owner) {
@@ -115,6 +123,8 @@ impl Record {
             + self.processes.len() as u64 * costs.process
             + mappings as u64 * costs.mapping
             + self.files.len() as u64 * costs.file
+            + objects as u64 * costs.object
+            + pipe_pages.sum::<u64>() * costs.pipe_page
             + descriptors.sum::<u64>() * costs.descriptor
             + groups as u64 * costs.group
             + signals as u64 * costs.signal
@@ -189,6 +199,8 @@ mod tests {
             process: 0,
             mapping: 0,
             file: 0,
+            object: 0,
+            pipe_page: 0,
             descriptor: 0,
             group: 0,
             signal: 0,
@@ -220,6 +232,9 @@ mod tests {
             lens(&mut record.spaces.iter().map(|space| space.mappings.len()))
         );
         assert_eq!(count(|costs| costs.file = 1), record.files.len() as u64);
+        // Two pipes, of which one has bytes, an eventfd and a timerfd.
+        assert_eq!(count(|costs| costs.object = 1), 4);
+        assert_eq!(count(|costs| costs.pipe_page = 1), 1);
         assert_eq!(
             count(|costs| costs.group = 1),
             lens(&mut record.credentials.iter().map(|own| own.others.len()))

@@ -34,7 +34,7 @@ impl SignalFd {
         current().process().signal_head().notify(PollEvents::IN);
     }
 
-    fn mask(&self) -> u64 {
+    pub fn mask(&self) -> u64 {
         self.mask.load(Ordering::Relaxed)
     }
 

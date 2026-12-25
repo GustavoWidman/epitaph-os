@@ -3,7 +3,7 @@
 
 /// Where a timer is. All times are on the timer's own clock.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Phase {
+pub enum Phase {
     #[default]
     Off,
     /// It runs out at `due`.
@@ -12,16 +12,18 @@ enum Phase {
     Due,
 }
 
+/// Its fields are for who writes it down and makes it anew from that. Anybody
+/// else has the functions.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Timer {
-    phase: Phase,
-    due: u64,
+    pub phase: Phase,
+    pub due: u64,
     /// The time between signals, 0 for a timer with only one.
-    interval: u64,
+    pub interval: u64,
     /// The periods that passed by while the signal waited.
-    passed: u64,
+    pub passed: u64,
     /// What [`Timer::overrun`] says.
-    overrun: i32,
+    pub overrun: i32,
 }
 
 impl Timer {

@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use core::iter;
 
 use crate::{
-    parts::Runs,
+    parts::{Machine, Runs},
     section::{Section, Sink, Sum, MOST_BYTES},
     Error, Record, Why,
 };
@@ -111,8 +111,8 @@ fn sections_have_an_order() {
 #[test]
 fn only_versions_in_reach_are_read() {
     let (mut bytes, _) = written(&sample::x86());
-    for version in [0, 2] {
-        bytes[4] = version;
+    for version in [Machine::VERSION - 1, Machine::VERSION + 1] {
+        bytes[4] = version as u8;
         let error = parse(&bytes).unwrap_err();
         assert_eq!(error.part, "machine");
         assert_eq!(error.why, Why::Version(version.into()));

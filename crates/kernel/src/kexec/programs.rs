@@ -53,6 +53,9 @@ const COSTS: Costs = Costs {
     process: 16 * PAGE,
     mapping: 256,
     file: 1024,
+    object: 512,
+    // Its place in the list, which may be twice as long.
+    pipe_page: PAGE + 32,
     descriptor: 40,
     // They and the pages of files are in one block, which may be twice as
     // long.

@@ -8,12 +8,25 @@ use core::{
 };
 
 use abi::Errno;
+use handover::parts;
 use vfs::{FileOps, OpenFile, PollEvents, PollHead};
 
 use crate::{poll::Head, process::signal::Restart, sync::IrqSpinLock};
 
 /// The largest value a program may write. Kernel signals can go one higher.
 const MAX: u64 = u64::MAX - 1;
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+/// The number that the next one gets.
+pub fn next() -> u64 {
+    NEXT_ID.load(Ordering::Relaxed)
+}
+
+/// Has no number below `next` given out any more.
+pub fn go_on_from(next: u64) {
+    NEXT_ID.fetch_max(next, Ordering::Relaxed);
+}
 
 pub struct EventFd {
     /// Identifies this counter across duplicated descriptors in fdinfo.
@@ -26,11 +39,43 @@ pub struct EventFd {
 
 impl EventFd {
     pub fn new(initial: u64, semaphore: bool) -> Arc<EventFd> {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         Arc::new(EventFd {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             count: IrqSpinLock::new(initial),
             semaphore,
+            head: Arc::new(Head::new()),
+        })
+    }
+
+    /// What the next kernel makes the same one of. Those who wait make their
+    /// calls again.
+    pub fn recorded(&self, number: u32) -> parts::EventFd {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let Self {
+            id,
+            count,
+            semaphore,
+            head: _,
+        } = self;
+        parts::EventFd {
+            number,
+            id: *id,
+            count: *count.lock(),
+            is_semaphore: *semaphore,
+        }
+    }
+
+    pub fn arrived(left: &parts::EventFd) -> Arc<EventFd> {
+        let parts::EventFd {
+            number: _,
+            id,
+            count,
+            is_semaphore,
+        } = *left;
+        Arc::new(EventFd {
+            id,
+            count: IrqSpinLock::new(count),
+            semaphore: is_semaphore,
             head: Arc::new(Head::new()),
         })
     }

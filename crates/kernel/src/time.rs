@@ -1,6 +1,7 @@
 //! Monotonic time since boot and the wall clock, from the CPU's counter.
 //! What steers and sets them is in [`wall`].
 
+pub mod countdown;
 mod steering;
 pub mod wall;
 

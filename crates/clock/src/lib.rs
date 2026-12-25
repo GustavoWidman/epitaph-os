@@ -9,5 +9,5 @@ mod timer;
 
 pub use self::{
     steering::{Steering, FRACTION},
-    timer::Timer,
+    timer::{Phase, Timer},
 };

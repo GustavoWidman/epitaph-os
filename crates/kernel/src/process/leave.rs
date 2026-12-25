@@ -28,6 +28,8 @@ use super::{
 };
 use crate::{
     arch::{CurrentArch, Debug, Registers, UserFrame},
+    eventfd,
+    fs::nameless,
     ipc::sem::Undo,
     kexec::{
         kept::Kept,
@@ -362,5 +364,7 @@ fn machine(uts: &UtsNs) -> Machine {
         host_name: Bytes(uts.host.get()),
         domain_name: Bytes(uts.domain.get()),
         random_generation: random::generation(),
+        next_inode: nameless::next(),
+        next_eventfd: eventfd::next(),
     }
 }

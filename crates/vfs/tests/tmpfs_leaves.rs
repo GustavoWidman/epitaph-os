@@ -150,6 +150,8 @@ impl Left {
                     host_name: nothing(),
                     domain_name: nothing(),
                     random_generation: 0,
+                    next_inode: 1,
+                    next_eventfd: 0,
                 },
                 Clock {
                     base_ticks: 0,

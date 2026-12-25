@@ -27,9 +27,25 @@ pub fn socket_inode(protocol: &'static core::ffi::CStr) -> OwnedInode {
     OwnedInode::socket(SOCKET_DEV, next_inode(), protocol)
 }
 
+/// The inode of a pipe that comes from the last kernel, with its number.
+pub fn kept_pipe_inode(ino: u64, perm: u32) -> OwnedInode {
+    OwnedInode::new(FileType::Fifo, PIPE_DEV, ino, perm)
+}
+
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
 fn next_inode() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The number that the next one gets.
+pub fn next() -> u64 {
+    NEXT.load(Ordering::Relaxed)
+}
+
+/// Has no number below `next` given out any more.
+pub fn go_on_from(next: u64) {
+    NEXT.fetch_max(next, Ordering::Relaxed);
 }
 
 /// A location for `file`, a pipe or a socket without a name. `None` for any

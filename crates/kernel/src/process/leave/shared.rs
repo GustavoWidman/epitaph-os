@@ -36,6 +36,10 @@ impl<T> Shared<T> {
         all.map(|(place, one)| (number(place), one))
     }
 
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
     pub fn into_all(self) -> Vec<Arc<T>> {
         self.0
     }

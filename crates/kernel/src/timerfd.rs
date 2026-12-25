@@ -11,6 +11,7 @@ use core::{fmt, time::Duration};
 
 use abi::{Errno, EventFlags};
 use clock::Timer;
+use handover::{parts, Why};
 use vfs::{FileOps, OpenFile, PollEvents, PollHead};
 
 use crate::{
@@ -19,9 +20,15 @@ use crate::{
     process::signal::Restart,
     sched::timer::{self, Expiry, TimerKey},
     sync::IrqSpinLock,
-    time::{self, nanos, wall, Instant},
+    time::{self, countdown, nanos, wall, Instant},
     uaccess,
 };
+
+pub const CLOCK_REALTIME: i32 = 0;
+pub const CLOCK_MONOTONIC: i32 = 1;
+const CLOCK_BOOTTIME: i32 = 7;
+pub const CLOCK_REALTIME_ALARM: i32 = 8;
+pub const CLOCK_BOOTTIME_ALARM: i32 = 9;
 
 /// A timer setting, as `timerfd_settime` takes and `timerfd_gettime`
 /// returns it: the time to the next expiry, zero when disarmed, and the
@@ -90,14 +97,102 @@ impl State {
 }
 
 impl TimerFd {
-    pub fn new(clock: Clock, clock_id: i32) -> Arc<TimerFd> {
-        Arc::new_cyclic(|me| TimerFd {
+    /// One that is off, on the clock `CLOCK_*`. `None` if there are none on
+    /// that.
+    pub fn new(clock: i32) -> Option<Arc<TimerFd>> {
+        Self::with(clock, State::default())
+    }
+
+    fn with(clock_id: i32, state: State) -> Option<Arc<TimerFd>> {
+        let clock = match clock_id {
+            CLOCK_REALTIME | CLOCK_REALTIME_ALARM => Clock::Realtime,
+            CLOCK_MONOTONIC => Clock::Monotonic,
+            CLOCK_BOOTTIME | CLOCK_BOOTTIME_ALARM => Clock::Boottime,
+            _ => return None,
+        };
+        Some(Arc::new_cyclic(|me| TimerFd {
             me: me.clone(),
             clock,
             clock_id,
-            state: IrqSpinLock::new(State::default()),
+            state: IrqSpinLock::new(state),
             head: Arc::new(Head::new()),
-        })
+        }))
+    }
+
+    /// What the next kernel makes the same one of. Those who wait make their
+    /// calls again.
+    pub fn recorded(&self, number: u32) -> parts::TimerFd {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let Self {
+            me: _,
+            // What follows from its number.
+            clock: _,
+            clock_id,
+            state,
+            head: _,
+        } = self;
+        let State {
+            timer,
+            walled,
+            // It is if the timer runs.
+            armed: _,
+            expirations,
+            interval,
+            flags,
+            cancels,
+            canceled,
+        } = *state.lock();
+        parts::TimerFd {
+            number,
+            clock: *clock_id,
+            countdown: countdown::recorded(timer),
+            is_walled: walled,
+            expirations,
+            interval: [interval.as_secs(), interval.subsec_nanos().into()],
+            flags,
+            cancels,
+            is_canceled: canceled,
+        }
+    }
+
+    /// The timer `left`, which does not run before [`TimerFd::go_on`].
+    pub fn arrived(left: &parts::TimerFd) -> Result<Arc<TimerFd>, Why> {
+        let parts::TimerFd {
+            number: _,
+            clock,
+            ref countdown,
+            is_walled,
+            expirations,
+            interval: [secs, nanos],
+            flags,
+            cancels,
+            is_canceled,
+        } = *left;
+        let nanos = u32::try_from(nanos)
+            .ok()
+            .filter(|&nanos| nanos < 1_000_000_000);
+        let nanos = nanos.ok_or(Why::Value("a period with no such nanoseconds"))?;
+        let state = State {
+            timer: countdown::arrived(countdown),
+            walled: is_walled,
+            armed: None,
+            expirations,
+            interval: Duration::new(secs, nanos),
+            flags,
+            cancels,
+            canceled: is_canceled,
+        };
+        let timer = Self::with(clock, state).ok_or(Why::Value("no such clock"))?;
+        if is_walled {
+            wall::watch(&timer);
+        }
+        Ok(timer)
+    }
+
+    /// Has a timer that runs do so under this kernel. One that was due while
+    /// the last one made way runs out at once.
+    pub fn go_on(&self) {
+        self.arm(&mut self.state.lock());
     }
 
     /// The setting. The expiries so far are counted, and the next one is an
