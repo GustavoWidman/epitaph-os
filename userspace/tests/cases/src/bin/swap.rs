@@ -1554,6 +1554,12 @@ fn killed(disk: &str) {
         let holder = sys::spawn(|| {
             end_with_parent();
             unlock();
+            let cpus = must(cpu::affinity(), "the CPUs");
+            if !is_epitaph() {
+                // A page is new to one CPU of Linux at first, and leaves it
+                // for swap only when asked on that CPU.
+                cpu::pin(cpu::current());
+            }
             let region = private(1);
             let list = region.at.cast::<List>();
             let entry = list as u64 + std::mem::offset_of!(List, next) as u64;
@@ -1570,6 +1576,7 @@ fn killed(disk: &str) {
             call(Sys::set_robust_list, [list as u64, size])
                 .unwrap_or_else(|errno| fail(format!("set_robust_list: {errno}")));
             page_out(&region, 0..1);
+            must(cpu::set_affinity(&cpus), "the CPUs again");
             let tid = call(Sys::gettid, [0; 6]).unwrap_or_default() as u32;
             futexes[me].store(tid, Ordering::SeqCst);
             loop {
