@@ -212,7 +212,18 @@ fn one_between_its_end() -> TestResult {
 
 /// It starts one after the other, and they rest as well.
 fn one_that_starts_others() -> TestResult {
+    let end = time::now() + PATIENCE;
+    // The CPU that has them rest may stand still while all of them start.
+    while !rests_while_it_starts(end)? {
+        check(time::now() < end, "it started all of them at once")?;
+    }
+    Ok(())
+}
+
+/// Whether it had started some and not all when they rested.
+fn rests_while_it_starts(end: Instant) -> Result<bool, &'static str> {
     const CHILDREN: u32 = 50;
+    let mut met = false;
     with(1, |programs| {
         let started = Arc::new(AtomicU32::new(0));
         let (shared, count) = (programs.shared.clone(), started.clone());
@@ -238,8 +249,6 @@ fn one_that_starts_others() -> TestResult {
             }
             children.into_iter().for_each(Lone::end);
         })?;
-        let mut met = 0;
-        let end = time::now() + PATIENCE;
         loop {
             let freeze = programs.freeze().map_err(|_| "they do not rest")?;
             let look = || {
@@ -251,16 +260,17 @@ fn one_that_starts_others() -> TestResult {
             check(look() == before, "one runs")?;
             check(freeze.is_whole(), "one came")?;
             drop(freeze);
-            met += u32::from((1..CHILDREN).contains(&before.0));
+            met |= (1..CHILDREN).contains(&before.0);
             if before.0 == CHILDREN {
-                return check(met > 0, "it started all of them at once");
+                return Ok(());
             }
             while started.load(Ordering::Acquire) == before.0 {
                 check(time::now() < end, "it does not get to start them")?;
                 sched::yield_now();
             }
         }
-    })
+    })?;
+    Ok(met)
 }
 
 fn no_memory_for_the_list() -> TestResult {
