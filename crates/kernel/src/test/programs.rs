@@ -91,6 +91,10 @@ pub(super) const TESTS: &[Test] = &[
         process::a_timer_that_runs_out_stays,
     ),
     (
+        "a_deleted_timer_counts_for_nobody",
+        process::a_deleted_timer_counts_for_nobody,
+    ),
+    (
         "what_somebody_set_up_is_named",
         network::what_somebody_set_up_is_named,
     ),
