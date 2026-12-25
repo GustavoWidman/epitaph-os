@@ -11,7 +11,7 @@ use vfs::{Inode, Page, PageSet, RunSink, Told, WriteAt, PAGE_SIZE};
 use super::{
     super::caches::{make_room, DIRTY, WRITING},
     disk::Disk,
-    node::Node,
+    node::{Node, Stamps},
     report,
     volume::Rounds,
     PAGE,
@@ -205,7 +205,7 @@ impl Node {
     /// write. What a write added at the end may have become a hole before a
     /// writeback, and a program may have set the time since.
     fn is_stored(&self) -> bool {
-        self.mtime.lock().is_none() && self.raw.lock().size as u64 == self.size()
+        self.times.lock().written.is_none() && self.raw.lock().size as u64 == self.size()
     }
 
     /// Takes the file off the list of files to write back, unless it
@@ -363,7 +363,7 @@ impl Node {
                     return Ok(());
                 }
                 // Whoever sets another time holds the volume too.
-                let mtime = *self.mtime.lock();
+                let mtime = self.times.lock().written;
                 let before = self.shared.writes.sent();
                 self.change_data(&mut volume, |volume| {
                     let first = run.start as usize;
@@ -396,9 +396,10 @@ impl Node {
         let old = volume
             .look(|volume| volume.inode(self.id))
             .map_err(report)?;
-        let mtime = *self.mtime.lock();
+        let mtime = self.times.lock().written;
         let is_other = old.size as u64 != size;
-        if is_other || mtime.is_some_and(|mtime| old.mtime != mtime) {
+        let lacks = |mtime| old.mtime != mtime || old.ctime < mtime;
+        if is_other || mtime.is_some_and(lacks) {
             // Whole pages at the end may have left the file for a hole, or a
             // truncate failed.
             self.change_data(&mut volume, |volume| {
@@ -412,10 +413,7 @@ impl Node {
             })?;
         }
         // A write may have set a later one meanwhile.
-        let mut left = self.mtime.lock();
-        if *left == mtime {
-            *left = None;
-        }
+        self.times.lock().stored(mtime);
         Ok(())
     }
 
@@ -467,7 +465,7 @@ impl Node {
             }
         }
         if result.is_err() && !again {
-            *self.mtime.lock() = None;
+            self.times.lock().written = None;
             self.lost.record(Errno::EIO);
             self.shared.lost.record(Errno::EIO);
         }
@@ -1018,7 +1016,8 @@ impl Node {
             if is_done {
                 zero(last, size, size.next_multiple_of(PAGE));
                 self.size.store(size, Ordering::Release);
-                *self.mtime.lock() = None;
+                self.stamped(&mut volume, true, Stamps::Both);
+                self.times.lock().written = None;
             }
             Ok(is_done)
         };
@@ -1270,6 +1269,9 @@ impl Node {
                 let first = pages.start as usize;
                 volume.store_blocks(self.id, first, &blocks, data.len(), Some(now), is_promised)
             });
+            if stored.is_ok() {
+                self.stamped(&mut volume, true, Stamps::Both);
+            }
             let old = promised.promise();
             self.shared.volume.promise_instead(old, Promise::default());
             self.gave_up();
