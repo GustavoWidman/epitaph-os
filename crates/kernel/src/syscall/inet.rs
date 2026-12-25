@@ -9,6 +9,7 @@ use multicast::{IP_MSFILTER, MCAST_JOIN_GROUP, MCAST_MSFILTER};
 use alloc::{sync::Arc, vec::Vec};
 use core::{
     net::{IpAddr, Ipv6Addr, SocketAddr},
+    num::NonZeroU16,
     sync::atomic::Ordering,
     time::Duration,
 };
@@ -1427,11 +1428,9 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
         },
         (IPPROTO_TCP, Socket::Tcp(tcp)) => {
             let number = read_int(value, length)?;
-            let seconds = |low: i32, high: i32| -> Result<Duration> {
-                if !(low..=high).contains(&number) {
-                    return Err(Errno::EINVAL);
-                }
-                Ok(Duration::from_secs(number as u64))
+            let up_to = |most: u16| -> Result<NonZeroU16> {
+                let number = u16::try_from(number).ok().filter(|number| *number <= most);
+                number.and_then(NonZeroU16::new).ok_or(Errno::EINVAL)
             };
             match name {
                 TCP_INQ => {
@@ -1445,20 +1444,20 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 TCP_NODELAY => tcp.set_options(|options| options.nodelay = number != 0),
                 TCP_CORK => tcp.set_options(|options| options.cork = number != 0),
                 TCP_KEEPIDLE => {
-                    let idle = seconds(1, 32767)?;
+                    let idle = up_to(32767)?;
                     tcp.set_options(|options| options.keep_idle = Some(idle));
                 }
                 TCP_KEEPINTVL => {
-                    let interval = seconds(1, 32767)?;
+                    let interval = up_to(32767)?;
                     tcp.set_options(|options| options.keep_interval = Some(interval));
                 }
                 TCP_KEEPCNT => {
-                    seconds(1, 127)?;
-                    tcp.set_options(|options| options.keep_count = Some(number as u8));
+                    let count = up_to(127)?.get() as u8;
+                    tcp.set_options(|options| options.keep_count = Some(count));
                 }
                 TCP_SYNCNT => {
-                    seconds(1, 127)?;
-                    tcp.set_options(|options| options.syn_count = number as u32);
+                    let count = up_to(127)?.get() as u8;
+                    tcp.set_options(|options| options.syn_count = count);
                 }
                 TCP_DEFER_ACCEPT => {
                     tcp.set_options(|options| options.defer_accept = number.max(0) as u32)

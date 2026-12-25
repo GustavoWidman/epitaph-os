@@ -17,6 +17,7 @@ use alloc::{
 };
 use core::{
     net::{IpAddr, SocketAddr},
+    num::NonZeroU16,
     ops::{Deref, DerefMut, Range},
     sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering},
     time::Duration,
@@ -50,6 +51,7 @@ use super::{
 };
 use crate::{
     fs::nameless::socket_inode,
+    mm::shared_size,
     namespace::{Net, NetNs},
     netdev::{config::scope_of, ioctl, LOOPBACK},
     percpu,
@@ -95,13 +97,13 @@ pub struct Options {
     pub common: Common,
     pub nodelay: bool,
     pub cork: bool,
-    /// When keepalive probes go, each as the network namespace says unless the
-    /// program does.
-    pub keep_idle: Option<Duration>,
-    pub keep_interval: Option<Duration>,
+    /// When keepalive probes go, in seconds, each as the network namespace says
+    /// unless the program does.
+    pub keep_idle: Option<NonZeroU16>,
+    pub keep_interval: Option<NonZeroU16>,
     pub keep_count: Option<u8>,
     pub defer_accept: u32,
-    pub syn_count: u32,
+    pub syn_count: u8,
     pub max_segment: u32,
     pub user_timeout: u32,
     /// Maximum pending Fast Open requests on a listener.
@@ -130,7 +132,7 @@ impl Default for Options {
             keep_interval: None,
             keep_count: None,
             defer_accept: 0,
-            syn_count: config.syn_retries,
+            syn_count: config.syn_retries as u8,
             max_segment: 0,
             user_timeout: 0,
             fastopen: 0,
@@ -159,12 +161,13 @@ impl Options {
     /// long after it the next one, and how many without an answer.
     pub fn keep(&self, settings: &Settings) -> (Duration, Duration, u32) {
         let number = |value: &AtomicI32| value.load(Ordering::Relaxed) as u32;
-        let time = |value| Duration::from_secs(number(value).into());
+        let time = |own: Option<NonZeroU16>, value| {
+            let own = own.map(|seconds| seconds.get().into());
+            Duration::from_secs(own.unwrap_or_else(|| number(value).into()))
+        };
         (
-            self.keep_idle
-                .unwrap_or_else(|| time(&settings.tcp_keepalive_time)),
-            self.keep_interval
-                .unwrap_or_else(|| time(&settings.tcp_keepalive_intvl)),
+            time(self.keep_idle, &settings.tcp_keepalive_time),
+            time(self.keep_interval, &settings.tcp_keepalive_intvl),
             self.keep_count
                 .map_or_else(|| number(&settings.tcp_keepalive_probes), u32::from),
         )
@@ -193,7 +196,7 @@ impl Options {
             keep_idle,
             keep_interval,
             keep_count,
-            syn_retries: self.syn_count,
+            syn_retries: self.syn_count.into(),
             // Each run of the timer looks at the setting.
             orphan_retries: 0,
             user_timeout: Duration::from_millis(self.user_timeout.into()),
@@ -383,8 +386,6 @@ struct State {
     pair: Option<Arc<End>>,
     direct: Option<Box<crate::cgroup::Direct>>,
     waiting: order::Waiting,
-    /// The CPU whose queue of a card its packets take.
-    cpu: u16,
     /// What the queues have of the memory of all TCP sockets.
     share: Share,
 }
@@ -575,13 +576,11 @@ impl State {
             Phase::Connected(connection) => connection.is_under_way(),
             _ => false,
         };
+        let transmit = &mut self.options.common.transmit;
         if !is_under_way {
-            self.cpu = percpu::this().id as u16;
+            transmit.cpu = Some(percpu::this().id as u16);
         }
-        let transmit = net::bytes::Transmit {
-            cpu: Some(self.cpu),
-            ..self.options.common.transmit
-        };
+        let transmit = *transmit;
         Sender {
             group: self.group.for_sending(),
             local: self.local_path,
@@ -682,8 +681,8 @@ pub struct TcpSocket {
     destination: turns::Destination,
 }
 
-/// With the two counts of its `Arc`, a socket just fits one of the heap's sizes.
-const _: () = assert!(size_of::<TcpSocket>() + 2 * size_of::<usize>() <= 1792);
+/// A socket just fits one of the heap's sizes.
+const _: () = assert!(shared_size::<TcpSocket>() <= 1792);
 
 /// What a send copies from.
 pub enum Data<'a> {
@@ -815,7 +814,6 @@ impl TcpSocket {
                 pair: None,
                 direct: None,
                 waiting: None,
-                cpu: 0,
                 share: Share::default(),
             }),
             head: Arc::new(Head::new()),
