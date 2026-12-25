@@ -21,6 +21,7 @@ use cases::memory::{Region, MAP_PRIVATE};
 use cases::pty::{self, TIOCSCTTY};
 use cases::raw::{at, call, text, Sys, CWD, EBUSY, EIO, ENOENT, ESRCH};
 use cases::{fail, sys};
+use disk::automounts::Automounts;
 use disk::next::{self, say, Next};
 use disk::stay::{
     self, compare, make, mount, names, unmount, Child, BIND, DETACH, NOATIME, NODEV, NOEXEC,
@@ -54,7 +55,9 @@ fn main() {
 /// Mounts one of each kind, and some that belong together.
 fn mount_all() {
     let bare = NOSUID | NODEV | NOEXEC;
-    for directory in ["/sys", "/run", "/disk", "/copy", "/slave", "/alone"] {
+    for directory in [
+        "/sys", "/run", "/disk", "/copy", "/slave", "/alone", "/wait",
+    ] {
         make(directory);
     }
     mount("devtmpfs", "/dev", "devtmpfs", NOSUID, "");
@@ -581,17 +584,21 @@ fn go_on() -> ! {
     wait_for_disks();
     let terminal = must(pty::open("/dev/tty", READ_WRITE), "/dev/tty");
     let children = children();
+    let mut automounts = Automounts::mount();
     let mut last = 0;
     for number in 1..=KERNELS {
         next.load(number);
+        let waiting = automounts.visit(number);
         let before = describe(&children);
         expect(next::reboot(), Ok(0), "starting the next kernel");
         next::look_at_count(number);
         compare(&before, &describe(&children));
         children.iter().for_each(Child::look);
+        automounts.answer(waiting);
         last = use_mounts(number, last);
         say(&format!("the mounts go on under kernel {number}"));
     }
+    drop(automounts);
     children.into_iter().for_each(Child::end);
     hang_up(terminal);
     let left = ["/slave", "/copy", "/run", "/disk", "/alone/part"];

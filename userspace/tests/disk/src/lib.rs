@@ -2,6 +2,7 @@
 //! xtask writes from the same words, and the hash xtask checks written
 //! files with.
 
+pub mod automounts;
 pub mod changes;
 pub mod next;
 pub mod objects;
