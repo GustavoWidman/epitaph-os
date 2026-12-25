@@ -8,6 +8,7 @@
 
 mod control;
 mod node;
+pub mod record;
 
 use alloc::{
     borrow::Cow,
@@ -66,11 +67,12 @@ const ROOT: u64 = 1;
 /// The name of the root in the requests for it.
 const ITSELF: &[u8] = b"";
 
+static NEXT_TOKEN: AtomicU32 = AtomicU32::new(1);
+
 /// The token of a request, which no other of any autofs has at the time.
 fn next_token() -> u32 {
-    static NEXT: AtomicU32 = AtomicU32::new(1);
     loop {
-        let token = NEXT.fetch_add(1, Ordering::Relaxed);
+        let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
         if token != 0 {
             return token;
         }
@@ -119,12 +121,17 @@ impl Autofs {
                 daemon: Some(Arc::new(daemon)),
             }),
         });
+        Ok(Autofs::of(shared))
+    }
+
+    fn of(shared: Arc<Shared>) -> Arc<Autofs> {
+        record::enter(&shared);
         let root = Arc::new(Node::root(shared.clone()));
-        Ok(Arc::new(Autofs {
+        Arc::new(Autofs {
             shared,
             root,
             name_lock: NameLock::new(),
-        }))
+        })
     }
 }
 
@@ -560,9 +567,11 @@ impl Shared {
         let thread = task.user().ok_or(Errno::EAGAIN)?;
         let node = Node::at(root).filter(|node| node.is_root());
         let node = node.ok_or(Errno::EAGAIN)?;
-        let token = match self.shown.is_indirect() {
-            true => self.expire_name(thread, root, node, how)?,
-            false => self.expire_place(thread, root, node, how)?,
+        let again = self.now.lock().state.requests.return_to_expiry();
+        let token = match again {
+            Some(token) => token,
+            None if self.shown.is_indirect() => self.expire_name(thread, root, node, how)?,
+            None => self.expire_place(thread, root, node, how)?,
         };
         self.wait(thread, token)?
     }

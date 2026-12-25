@@ -586,14 +586,18 @@ impl FileOps for End {
 pub struct Outlet {
     end: Arc<End>,
     /// Closes the end once it is gone.
-    _file: Arc<OpenFile>,
+    file: Arc<OpenFile>,
 }
 
 impl Outlet {
     /// `None` if `file` is no end of a pipe to write to.
     pub fn new(file: Arc<OpenFile>) -> Option<Outlet> {
         let end = end(&file).filter(|end| end.access.writable())?;
-        Some(Outlet { end, _file: file })
+        Some(Outlet { end, file })
+    }
+
+    pub fn file(&self) -> &Arc<OpenFile> {
+        &self.file
     }
 
     /// The inode number of the pipe.

@@ -20,6 +20,7 @@ use crate::{
     eventfd::EventFd,
     exec::HOST_PERSONALITY,
     fs::{
+        autofs,
         places::Places,
         written::{self, Written},
     },
@@ -62,7 +63,7 @@ pub struct Behind {
 }
 
 /// The files that are open in `tables`, on their way through a socket or kept open
-/// by the mappings of `spaces`, and the UNIX sockets that they lead to.
+/// by the mappings of `spaces` or by an autofs, and the UNIX sockets that they lead to.
 pub fn of(
     tables: &Shared<FdTable>,
     spaces: &[Arc<Mm>],
@@ -74,7 +75,9 @@ pub fn of(
     }
     drop(seen);
     let mapped = user::leave::kept_open(spaces)?;
-    let files = Shared::of(reached.files.into_iter().chain(mapped))?;
+    let pipes = autofs::record::pipes()?;
+    let all = reached.files.into_iter().chain(mapped).chain(pipes);
+    let files = Shared::of(all)?;
     Ok((files, Shared::of(reached.sockets.into_iter())?))
 }
 

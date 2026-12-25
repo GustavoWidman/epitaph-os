@@ -31,7 +31,7 @@ use crate::{
     arch::{CurrentArch, Debug, Registers, UserFrame},
     eventfd,
     fs::{
-        nameless,
+        autofs, nameless,
         places::{Filesystems, Places},
     },
     ipc::sem::Undo,
@@ -277,6 +277,7 @@ pub fn with_files(
     let shown = Shown::by(&spaces, &files, &mut places, &mut record, &mut kept)?;
     let nameless = places.finish(mounts, &mut record)?;
     filesystems.leave(nameless, &mut record, &mut kept)?;
+    autofs::record::leave(&mut record, |pipe| files.number_of(pipe))?;
     memory(spaces, shown, record, kept)
 }
 

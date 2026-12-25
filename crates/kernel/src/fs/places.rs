@@ -9,7 +9,7 @@ use core::{any::Any, mem, sync::atomic::Ordering};
 
 use abi::Errno;
 use handover::{
-    parts::{KernelFilesystem, Place},
+    parts::{self, KernelFilesystem, Place},
     Error, Record, Why,
 };
 use vfs::{
@@ -17,10 +17,11 @@ use vfs::{
     notify::Watched,
     places::{self, Files, Known, Nameless},
     tmpfs::Tmpfs,
-    Dev, FileSystem, Inode, MountNs, Path, NOTHING,
+    Dev, FileSystem, Inode, MountNs, OpenFile, Path, NOTHING,
 };
 
 use super::{
+    autofs::Autofs,
     devpts::DevPts,
     efivars,
     ext4::Ext4Fs,
@@ -77,6 +78,8 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
         (!sys.is_of_host()).then_some("a sysfs of another network namespace")
     } else if let Some(terminals) = any.downcast_ref::<DevPts>() {
         terminals.why_not_left()
+    } else if let Some(autofs) = any.downcast_ref::<Autofs>() {
+        autofs.why_not_left()
     } else {
         match filesystem.name() {
             // There are no files in the second unless something in the way is
@@ -156,7 +159,11 @@ impl Filesystems {
     /// Two that look the same are one to whoever uses them.
     fn number_made(&mut self, filesystem: &dyn FileSystem) -> Result<u32, Errno> {
         // With a comma before each.
-        let options = filesystem.options();
+        let any: &dyn Any = filesystem;
+        let options = match any.downcast_ref::<Autofs>() {
+            Some(autofs) => autofs.settings(),
+            None => filesystem.options(),
+        };
         let options = options.strip_prefix(',').unwrap_or(&options);
         let mut part = KernelFilesystem {
             number: 0,
@@ -263,7 +270,7 @@ impl Arrived {
     /// itself for them. Those are not in the record any more then.
     pub fn mount(&mut self, record: &mut Record) -> Result<(), Error> {
         for part in mem::take(&mut record.kernel_filesystems) {
-            let made = make(&part).map_err(|why| Error {
+            let made = make(&part, record).map_err(|why| Error {
                 part: "kernel filesystem",
                 why,
             })?;
@@ -292,6 +299,25 @@ impl Arrived {
     /// The first namespace, if the last kernel left its mounts.
     pub fn namespace(&self) -> Option<&Arc<MountNs>> {
         self.tree.as_ref().map(places::Arrived::namespace)
+    }
+
+    /// Has the daemon of an autofs that the last kernel `left` hear of visitors
+    /// again, through the pipe that `file` finds by its number.
+    pub fn go_on_with_daemon(
+        &self,
+        left: &parts::Autofs,
+        file: impl Fn(u32) -> Result<Arc<OpenFile>, Why>,
+    ) -> Result<(), Why> {
+        let Some(daemon) = &left.daemon else {
+            return Ok(());
+        };
+        let filesystem: Option<Arc<dyn Any + Send + Sync>> =
+            Files::filesystem(self, left.filesystem).map(|own| own as _);
+        let autofs = filesystem.and_then(|own| own.downcast::<Autofs>().ok());
+        let (autofs, mounts) = autofs
+            .zip(self.namespace())
+            .ok_or(Why::Value("no such filesystem"))?;
+        autofs.go_on(daemon, file(daemon.file)?, mounts)
     }
 
     /// The id of the mount of files without a name, if somebody has one.
@@ -344,10 +370,10 @@ impl Files for Arrived {
     }
 }
 
-/// The filesystem `part` as the last kernel had it.
-fn make(part: &KernelFilesystem) -> Result<Arc<dyn FileSystem>, Why> {
+/// The filesystem `part` of `record` as the last kernel had it.
+fn make(part: &KernelFilesystem, record: &Record) -> Result<Arc<dyn FileSystem>, Why> {
     let KernelFilesystem {
-        number: _,
+        number,
         kind,
         device,
         options,
@@ -360,6 +386,7 @@ fn make(part: &KernelFilesystem) -> Result<Arc<dyn FileSystem>, Why> {
         "sysfs" => Ok(SysFs::new(&Net::INITIAL)),
         "devpts" => DevPts::arrived(dev, options).map(|made| made as _),
         cgroup::files::NAME => cgroup::files::filesystem(|| dev, options, &CgroupNs::initial()),
+        "autofs" => Autofs::arrived(dev, options, *number, record).map(|made| made as _),
         "configfs" | "debugfs" | "tracefs" => pseudo::arrived(kind, options, dev),
         "efivarfs" => efivars::arrived(options, dev),
         "fusectl" => Ok(fuse::control(|| dev)),

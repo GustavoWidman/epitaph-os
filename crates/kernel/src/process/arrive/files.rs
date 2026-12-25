@@ -168,6 +168,11 @@ impl Needs<'_> {
                 .and_then(|watcher| watcher.take_events(left))
                 .map_err(of("events of watches"))?;
         }
+        for left in &record.autofs {
+            among
+                .go_on_with_daemon(left, |number| files.get(number))
+                .map_err(of("autofs"))?;
+        }
         // Once all are open, or that would break them.
         for left in &record.leases {
             let file = files.get(left.file);
