@@ -260,6 +260,16 @@ pub struct Tree {
     noticed: Option<u16>,
 }
 
+/// Memory for the ports of a tree, which [`Tree::align`] takes if it needs more
+/// than it has.
+pub struct Room(Vec<Port>);
+
+impl Room {
+    pub fn of(ports: usize) -> Room {
+        Room(Vec::with_capacity(ports))
+    }
+}
+
 impl Tree {
     /// The tree of a bridge that is down and has no ports.
     pub fn new(setup: Setup) -> Tree {
@@ -332,8 +342,12 @@ impl Tree {
     }
 
     /// Makes the bridge as `setup` says, with the ports `wanted`, which come
-    /// by number.
-    pub fn align(&mut self, setup: Setup, wanted: &[Wanted], now: Instant) {
+    /// by number. There is `room` for all of them.
+    pub fn align(&mut self, setup: Setup, wanted: &[Wanted], room: &mut Room, now: Instant) {
+        if self.ports.capacity() < wanted.len() {
+            room.0.append(&mut self.ports);
+            core::mem::swap(&mut self.ports, &mut room.0);
+        }
         let was_root = self.is_root();
         let starts = setup.speaks && !self.setup.speaks;
         if !setup.speaks && self.setup.speaks {

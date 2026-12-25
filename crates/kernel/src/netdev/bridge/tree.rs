@@ -11,13 +11,13 @@
 //! by one thread for all bridges: a bridge may have a thousand ports that
 //! open at once, each of which is announced, and any user can make one.
 
-use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{sync::atomic::Ordering, time::Duration};
 
 use net::{
     bridge::State,
     netlink::ifla_br,
-    spanning_tree::{Heard, Id, Message, Setup, Times, Tree, Wanted},
+    spanning_tree::{Heard, Id, Message, Room, Setup, Times, Tree, Wanted},
     wire::ethernet::{ethertype, Header},
     Bytes, Instant, Packet, View,
 };
@@ -40,24 +40,27 @@ struct Calls {
     come: WaitQueue,
 }
 
+/// The queue goes through the bridges, as interrupts call.
 struct Queue {
-    waiting: VecDeque<Arc<Bridge>>,
-    /// How many bridges have a speaker. There is room for each of them, as
-    /// interrupts call.
-    speakers: usize,
+    waiting: ::sched::tree::Tree<Bridge, u64>,
+    /// How many have come so far.
+    came: u64,
 }
 
 static CALLS: Calls = Calls {
     bridges: IrqSpinLock::new(Queue {
-        waiting: VecDeque::new(),
-        speakers: 0,
+        waiting: ::sched::tree::Tree::anonymous(),
+        came: 0,
     }),
     come: WaitQueue::new(),
 };
 
 /// Starts the thread that has bridges follow their trees.
 pub fn start() {
-    let next = || CALLS.bridges.lock().waiting.pop_front();
+    let next = || {
+        let first = CALLS.bridges.lock().waiting.pop_if(|_| true);
+        first.map(|(_, bridge)| bridge)
+    };
     let run = move || {
         let next = || Some(CALLS.come.wait_until(next));
         sched::serve(next, |bridge| bridge.follow_tree());
@@ -77,16 +80,8 @@ pub(super) struct Speaker {
     alarms: Arc<Alarms>,
 }
 
-impl Drop for Speaker {
-    fn drop(&mut self) {
-        CALLS.bridges.lock().speakers -= 1;
-        self.alarms.tree.cancel();
-    }
-}
-
 /// What is left to do when the ports of a bridge have followed something, and
 /// nothing is locked any more.
-#[derive(Default)]
 pub(super) struct Outcome {
     /// The ports with another state.
     pub changed: Vec<Arc<Port>>,
@@ -98,9 +93,25 @@ pub(super) struct Outcome {
     pub messages: Vec<(u16, Message)>,
 }
 
+/// The next layout of a bridge, to be published.
+pub(super) struct Next {
+    copies: Copies<Layout>,
+    /// Whether the bridge has a link then.
+    carrier: bool,
+}
+
+impl From<Layout> for Next {
+    fn from(layout: Layout) -> Next {
+        Next {
+            carrier: layout.carrier(),
+            copies: Copies::new(layout),
+        }
+    }
+}
+
 impl Outcome {
     /// With room for what `ports` ports leave.
-    fn of(ports: usize) -> Outcome {
+    pub fn of(ports: usize) -> Outcome {
         Outcome {
             changed: Vec::with_capacity(ports),
             closed: Vec::with_capacity(ports),
@@ -144,11 +155,6 @@ impl Speaker {
         if !setup.speaks {
             return None;
         }
-        let mut calls = CALLS.bridges.lock();
-        calls.speakers += 1;
-        let room = calls.speakers;
-        calls.waiting.reserve(room);
-        drop(calls);
         Some(Box::new(Speaker {
             tree: Tree::new(setup),
             timer: None,
@@ -164,9 +170,11 @@ impl Speaker {
     }
 
     /// Makes the tree as `layout` says, for a bridge whose interface is `up`
-    /// and its ports, which work or not as `wanted` says.
-    pub fn align(&mut self, layout: &Layout, up: bool, wanted: &[Wanted]) {
-        self.tree.align(setup(layout, up), wanted, inet::now());
+    /// and its ports, which work or not as `wanted` says. There is `room` for
+    /// all of them.
+    pub fn align(&mut self, layout: &Layout, up: bool, wanted: &[Wanted], room: &mut Room) {
+        self.tree
+            .align(setup(layout, up), wanted, room, inet::now());
     }
 
     fn follows(&self, layout: &Layout) -> bool {
@@ -204,7 +212,13 @@ impl Bridge {
     /// Has the thread look at the tree.
     pub(super) fn call(self: Arc<Self>) {
         if !self.called.swap(true, Ordering::AcqRel) {
-            CALLS.bridges.lock().waiting.push_back(self);
+            let mut calls = CALLS.bridges.lock();
+            calls.came += 1;
+            let turn = calls.came;
+            // SAFETY: only who sets `called` adds it, and that is reset once
+            // the bridge is out of the queue.
+            unsafe { calls.waiting.add(self, |bridge| &bridge.turn, turn, false) };
+            drop(calls);
             CALLS.come.wake_one();
         }
     }
@@ -214,8 +228,7 @@ impl Bridge {
     /// waits for that and it can wait for memory.
     fn follow_tree(self: Arc<Self>) {
         self.called.swap(false, Ordering::AcqRel);
-        let seen = self.layout.lock().current().cloned();
-        let (Some(own), Some(seen)) = (self.own(), seen) else {
+        let (Some(own), Some(seen)) = (self.own(), self.layout.last()) else {
             return;
         };
         let mut outcome = Outcome::of(seen.members.len());
@@ -227,38 +240,55 @@ impl Bridge {
             speaker.expire();
             speaker.follows(&seen)
         };
-        let mut next = None;
-        if !follows {
+        let next = (!follows).then(|| {
             let mut layout = Layout::clone(&seen);
             if let Some(speaker) = self.speaker.lock().as_deref() {
                 speaker.lead(&mut layout, &mut outcome);
             }
-            next = Some((layout.carrier(), Copies::new(layout)));
+            Next::from(layout)
+        });
+        match self.take_step(&own, &seen, next, &mut outcome) {
+            true => self.finish(&own, outcome, sched::reschedule_if_needed),
+            false => self.call(),
         }
-        {
-            let mut held = self.speaker.lock();
-            let Some(speaker) = held.as_deref_mut() else {
-                return;
-            };
-            if let Some((carrier, copies)) = &mut next {
-                let mut published = self.layout.lock();
-                let is_seen = |layout: &Arc<Layout>| Arc::ptr_eq(layout, &seen);
-                if !published.current().is_some_and(is_seen) {
-                    // Somebody changed the ports or settings meanwhile.
-                    drop(published);
-                    drop(held);
-                    return self.call();
-                }
-                published.put(copies);
-                outcome.turned = own.note_carrier(*carrier);
+    }
+
+    /// Publishes what the ports `next` are like, made from the layout `seen`, if
+    /// they changed, and takes what the tree has to say along for `outcome`.
+    /// Does nothing if somebody else changed the ports or settings since then;
+    /// returns whether nobody did.
+    pub(super) fn take_step(
+        &self,
+        own: &Port,
+        seen: &Arc<Layout>,
+        mut next: Option<Next>,
+        outcome: &mut Outcome,
+    ) -> bool {
+        let mut held = self.speaker.lock();
+        if let Some(next) = &mut next {
+            if !self.layout.replace(seen, &mut next.copies) {
+                return false;
             }
+            outcome.turned = own.note_carrier(next.carrier);
+        }
+        let mut silent = None;
+        if let Some(speaker) = held.as_deref_mut() {
             outcome.messages.extend(speaker.tree.take_messages());
             speaker.arm();
             if speaker.tree.is_idle() {
-                *held = None;
+                silent = self.silence(&mut held);
             }
         }
-        self.finish(&own, outcome, sched::reschedule_if_needed);
+        drop(held);
+        drop(silent);
+        true
+    }
+
+    /// Ends the tree of a bridge, whose speaker the caller holds and drops
+    /// what this returns without.
+    pub(super) fn silence(&self, held: &mut Option<Box<Speaker>>) -> Option<Box<Speaker>> {
+        self.alarms.tree.cancel();
+        held.take()
     }
 
     /// A frame for the group address of bridges came by port `number`.

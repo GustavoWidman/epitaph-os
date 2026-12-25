@@ -414,7 +414,7 @@ fn with_port<R>(link: &Link, then: impl FnOnce(&Layout, usize) -> R) -> Result<R
 }
 
 /// Changes something of the port `link` in the layout of its bridge.
-fn change_port(link: &Link, make: impl FnOnce(&mut Layout, usize) -> Result<()>) -> Result<()> {
+fn change_port(link: &Link, make: impl Fn(&mut Layout, usize) -> Result<()>) -> Result<()> {
     may_change(link)?;
     let (bridge, _) = link.interface.bridge().ok_or(Errno::ENODEV)?;
     let bridge = bridge_of(&bridge).ok_or(Errno::ENODEV)?;
