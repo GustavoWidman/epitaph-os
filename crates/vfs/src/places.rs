@@ -7,6 +7,7 @@ mod gone;
 mod leave;
 
 pub use arrive::{Arrived, Files};
+pub use gone::Gone;
 pub use leave::{in_the_way, Know, Known, Leaving, Nameless, MADE};
 
 use handover::Why;

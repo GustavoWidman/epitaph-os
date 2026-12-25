@@ -4,7 +4,7 @@
 mod common;
 mod record;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use abi::{OpenFlags, Seals};
 use common::*;
@@ -13,11 +13,13 @@ use handover::parts::{KernelFilesystem, NamedFile, Node, Place};
 use handover::section::Sink;
 use handover::{Bytes, Record, Why};
 use record::empty_record;
-use vfs::places::{Arrived, Files, Known, Leaving};
+use vfs::notify::Identity;
+use vfs::places::{Arrived, Files, Gone, Known, Leaving};
 use vfs::tmpfs::{self, Keeper, Tmpfs, Tree};
 use vfs::{
-    Dev, Errno, FileSystem, FileType, FsContext, Inode, Metadata, MountFlags, NewMount, OpenFile,
-    Page, Path, PeerGroups, Propagation, RenameMode, Told, Vfs, Whence, WriteErrors, NOTHING,
+    Access, Dev, Errno, FileSystem, FileType, FsContext, Inode, Metadata, MountFlags, NameLock,
+    NewMount, OpenFile, Page, Path, PeerGroups, Propagation, RenameMode, SetAttr, Told, Vfs,
+    Whence, WriteErrors, NOTHING,
 };
 
 /// The numbers that the record has the filesystem at the bottom of the tree
@@ -27,9 +29,113 @@ const INTERNAL: u32 = 50;
 /// That of one whose files the kernel makes itself.
 const MADE: u32 = 60;
 
+/// What the kernel makes itself: the directories `on` and `on/42`, which is of
+/// a process, and files in each of them.
+struct Making {
+    /// Paths that are not there, or [`A_FILE`].
+    without: Mutex<Vec<&'static str>>,
+}
+
+struct Made {
+    of: Arc<Making>,
+    path: String,
+}
+
+const DIRECTORIES: [&str; 5] = ["", "on", "on/42", "on/42/fd", "other"];
+/// Has `other` be a file.
+const A_FILE: &str = "no directory";
+const FILES: [&str; 4] = ["on/file", "on/42/status", "on/42/fd/0", "other/file"];
+
+impl Making {
+    fn new(without: &[&'static str]) -> Arc<Making> {
+        let without = Mutex::new(without.into());
+        Arc::new(Making { without })
+    }
+
+    fn remove(&self, path: &'static str) {
+        self.without.lock().unwrap().push(path);
+    }
+}
+
+/// A mount of it.
+struct Mounted(Arc<Making>);
+
+impl FileSystem for Mounted {
+    fn root(&self) -> Arc<dyn Inode> {
+        Arc::new(Made {
+            of: self.0.clone(),
+            path: String::new(),
+        })
+    }
+    fn name_lock(&self) -> Option<&NameLock> {
+        None
+    }
+    fn dev(&self) -> Dev {
+        Dev::new(0, MADE)
+    }
+    fn name(&self) -> &'static str {
+        "made"
+    }
+}
+
+impl Made {
+    fn is_directory(&self) -> bool {
+        let is_file = self.of.without.lock().unwrap().contains(&A_FILE);
+        DIRECTORIES.contains(&&*self.path) && !(is_file && self.path == "other")
+    }
+}
+
+impl Inode for Made {
+    fn metadata(&self) -> Metadata {
+        let all = DIRECTORIES.iter().chain(&FILES);
+        let place = all.zip(1..).find(|(path, _)| **path == self.path);
+        let kind = match self.is_directory() {
+            true => FileType::Directory,
+            false => FileType::Regular,
+        };
+        Metadata {
+            uid: 1000,
+            gid: 100,
+            ..Metadata::kept_by_kernel(place.unwrap().1, kind, 0o555)
+        }
+    }
+    fn identity(&self) -> Identity {
+        Identity(MADE.into(), self.metadata().ino)
+    }
+    fn is_of_process(&self) -> bool {
+        self.path.starts_with("on/42")
+    }
+    fn setattr(&self, _attr: &SetAttr) -> vfs::Result<()> {
+        Err(Errno::EPERM)
+    }
+    fn lookup(&self, name: &[u8]) -> vfs::Result<Arc<dyn Inode>> {
+        if !self.is_directory() {
+            return Err(Errno::ENOTDIR);
+        }
+        let name = str::from_utf8(name).unwrap();
+        let path = format!("{}/{name}", self.path);
+        let path = path.trim_start_matches('/');
+        let is_there = DIRECTORIES.contains(&path) || FILES.contains(&path);
+        if !is_there || self.of.without.lock().unwrap().contains(&path) {
+            return Err(Errno::ENOENT);
+        }
+        Ok(Arc::new(Made {
+            of: self.of.clone(),
+            path: path.into(),
+        }))
+    }
+    fn unlink(&self, name: &[u8]) -> vfs::Result<()> {
+        let path = format!("{}/{}", self.path, str::from_utf8(name).unwrap());
+        let file = FILES.iter().find(|file| **file == path);
+        self.of.remove(file.ok_or(Errno::ENOENT)?);
+        Ok(())
+    }
+}
+
 /// A kernel with filesystems in memory.
 struct Kernel {
     world: World,
+    made: Arc<Making>,
     filesystems: Vec<Arc<Tmpfs>>,
     internal: Path,
 }
@@ -42,6 +148,7 @@ impl Kernel {
         let vfs = Vfs::new(root.clone(), Arc::new(SpecialHandle(special.clone())));
         let internal = Tmpfs::new(Dev::new(0, INTERNAL), clock.clone(), 0o777);
         Kernel {
+            made: Making::new(&[]),
             filesystems: vec![root, internal.clone()],
             internal: vfs.detached(internal),
             world: World {
@@ -89,6 +196,13 @@ impl Kernel {
         self.world.mounts.mount(&at, filesystem, with).unwrap();
     }
 
+    /// Mounts what the kernel makes itself.
+    fn mount_made(&self, path: &str) {
+        let filesystem = Arc::new(Mounted(self.made.clone()));
+        let (at, flags) = (self.at(path), MountFlags::default());
+        self.world.mounts.mount(&at, filesystem, flags).unwrap();
+    }
+
     fn bind(&self, from: &str, to: &str) {
         let (from, to) = (self.at(from), self.at(to));
         self.world.mounts.bind(&from, &to, true).unwrap();
@@ -125,6 +239,7 @@ impl Kernel {
         let places = places.collect::<Result<Vec<_>, _>>()?;
         let mut record = empty();
         let nameless = leaving.finish(&mut record, 77)?;
+        assert!(nameless.iter().all(|(of, _)| *of != MADE));
         let mut tree = Tree::default();
         let mut filesystems = self.filesystems.clone();
         filesystems.sort_by_key(|filesystem| filesystem.dev().minor);
@@ -152,7 +267,20 @@ impl Kernel {
     }
 
     /// The same for a record of this kernel.
-    fn next_from(&self, mut record: Record, places: &[Place]) -> (Kernel, Vec<Path>) {
+    fn next_from(&self, record: Record, places: &[Place]) -> (Kernel, Vec<Path>) {
+        let (next, places, let_go) = self.next_without(record, places, &[]).unwrap();
+        assert!(let_go.is_empty());
+        (next, places)
+    }
+
+    /// The same for a kernel that does not make the files at the paths
+    /// `without`, and where it let mounts go.
+    fn next_without(
+        &self,
+        mut record: Record,
+        places: &[Place],
+        without: &[&'static str],
+    ) -> Result<(Kernel, Vec<Path>, Vec<String>), Why> {
         let tree = Tree {
             inodes: std::mem::take(&mut record.memory_inodes),
             names: std::mem::take(&mut record.memory_names),
@@ -174,20 +302,25 @@ impl Kernel {
                 Some(id) => vfs.detached_as(id, internal),
                 None => vfs.detached(internal),
             },
+            made: Making::new(without),
             filesystems,
         };
-        let mut arrived = Arrived::build(&mut record, &next).unwrap();
+        let mut arrived = Arrived::build(&mut record, &next)?;
         assert_eq!(arrived.internal_mount(), id);
+        let let_go = arrived.let_go().iter();
+        let let_go = let_go.map(|name| String::from_utf8(name.clone()).unwrap());
+        let let_go = let_go.collect();
         let special = Arc::new(Special::default());
         let vfs = Vfs::arrived(
             arrived.namespace().clone(),
             Arc::new(SpecialHandle(special.clone())),
         );
         let places = places.iter().map(|place| arrived.path(place, &next));
-        let places = places.collect::<Result<_, _>>().unwrap();
+        let places = places.collect::<Result<_, _>>()?;
         let filesystems = next.filesystems.iter().map(|at| at.filesystem().clone());
         let kernel = Kernel {
             filesystems: filesystems.collect(),
+            made: next.made.clone(),
             internal: next.internal.clone(),
             world: World {
                 clock: clock.clone(),
@@ -199,7 +332,7 @@ impl Kernel {
                 cred: Arc::new(vfs::Cred::root()),
             },
         };
-        (kernel, places)
+        Ok((kernel, places, let_go))
     }
 
     fn mounts(&self) -> Vec<Seen> {
@@ -211,6 +344,7 @@ impl Kernel {
 
 /// What the next kernel has before there are mounts.
 struct Next {
+    made: Arc<Making>,
     filesystems: Vec<tmpfs::Arrived>,
     internal: Path,
 }
@@ -226,6 +360,7 @@ impl Files for Next {
     fn filesystem(&self, number: u32) -> Option<Arc<dyn FileSystem>> {
         match number {
             BOTTOM => Some(vfs::nothing()),
+            MADE => Some(Arc::new(Mounted(self.made.clone()))),
             _ => self.find(number).map(|at| at.filesystem().clone() as _),
         }
     }
@@ -262,15 +397,17 @@ impl Keeper for Empty {
     }
 }
 
-/// A record of the filesystem at the bottom.
+/// A record of the filesystems whose files the kernel makes itself.
 fn empty() -> Record {
     let mut record = empty_record();
-    record.kernel_filesystems.push(KernelFilesystem {
-        number: BOTTOM,
-        kind: Bytes(NOTHING.into()),
-        device: 0,
-        options: Bytes(Vec::new()),
-    });
+    for (number, kind) in [(MADE, "made"), (BOTTOM, NOTHING)] {
+        record.kernel_filesystems.push(KernelFilesystem {
+            number,
+            kind: Bytes(kind.into()),
+            device: 0,
+            options: Bytes(Vec::new()),
+        });
+    }
     record
 }
 
@@ -641,13 +778,104 @@ fn some_mounts_are_refused() {
     let wanted = Why::Value("a filesystem of another user namespace");
     assert_eq!(why(&kernel, &[]), wanted);
 
-    // The next kernel makes no file that this one has removed.
+    // The next kernel has the mounts before the processes.
+    let wanted = Why::Value("a mount in the directory of a process");
+    for (from, to) in [("/b", "/c/on/42/fd"), ("/c/on/42", "/b")] {
+        let kernel = a_few_mounts();
+        kernel.mount_made("/c");
+        kernel.bind(from, to);
+        assert_eq!(why(&kernel, &[]), wanted);
+        // One that has ended is in the way of nothing.
+        kernel.made.remove("on/42");
+        kernel.leave(&[]).unwrap();
+    }
+}
+
+/// What is left of a file that the kernel does not make any more says what it
+/// was, also to the kernels after the next.
+#[test]
+fn files_that_were_made_may_be_gone() {
+    let kernel = a_few_mounts();
+    kernel.mount_made("/c");
+    let paths = ["/c/on/42/fd", "/c/on/42/status", "/c/on/file", "/c/other"];
+    let there = paths.map(|path| kernel.at(path));
+    let there = there.each_ref();
+    let (_, places) = go_on(&kernel, &there);
+    assert!(places.iter().all(|path| Gone::at(path.inode()).is_none()));
+
+    kernel.made.remove("on/42");
+    kernel.world.unlink("/c/on/file").unwrap();
+    let (record, places) = kernel.leave(&there).unwrap();
+    // One of the others is something else under the next kernel.
+    let gone = ["on/42", "on/file", A_FILE];
+    let (next, found, _) = kernel.next_without(record, &places, &gone).unwrap();
+    let errors = [Errno::ESRCH, Errno::ESRCH, Errno::ENODEV, Errno::ENODEV];
+    let check = |found: &[Path]| {
+        for ((had, path), error) in there.into_iter().zip(found).zip(errors) {
+            // Only what somebody removed says so.
+            assert_eq!(path.is_unlinked(), had.name() == b"file");
+            assert_eq!(path.is_unlinked(), had.is_unlinked());
+            assert_eq!(path.name(), had.name());
+            assert_eq!(path.metadata(), had.metadata());
+            assert_eq!(Gone::at(path.inode()).unwrap().error(), error);
+            let is_of_process = error == Errno::ESRCH;
+            assert_eq!(path.inode().is_of_process(), is_of_process);
+            let opens = path.inode().check_open(Access::READ);
+            assert_eq!(opens.err(), is_of_process.then_some(error));
+            let below = match path.metadata().is_dir() {
+                true => Errno::ENOENT,
+                false => Errno::ENOTDIR,
+            };
+            assert_eq!(path.inode().lookup(b"0").err(), Some(below));
+        }
+        // Both are in one directory that is gone as well.
+        let above = |path: &Path| path.lineage()[1].clone();
+        assert!(Arc::ptr_eq(&above(&found[1]), &found[0].lineage()[1]));
+        assert!(Gone::at(&above(&found[1])).is_some());
+        assert!(Gone::at(&above(&found[2])).is_none());
+    };
+    check(&found);
+    // They stay gone, whatever has their names under a later kernel.
+    next.made.without.lock().unwrap().clear();
+    let found: Vec<&Path> = found.iter().collect();
+    let (_, found) = next.next(&found);
+    check(&found);
+}
+
+/// A process that goes on has its files, or something is wrong.
+#[test]
+fn files_of_a_process_are_there() {
+    let kernel = a_few_mounts();
+    kernel.mount_made("/c");
+    let (record, places) = kernel.leave(&[&kernel.at("/c/on/42/status")]).unwrap();
+    for without in ["on/42", "on/42/status"] {
+        let next = kernel.next_without(record.clone(), &places, &[without]);
+        let wanted = Why::Value("a name that leads nowhere");
+        assert_eq!(next.err(), Some(wanted));
+    }
+}
+
+/// A mount on a file that the next kernel does not make goes, with all that is
+/// on it, and its files stay with those who have them.
+#[test]
+fn mounts_on_files_that_are_gone_go() {
     let mut kernel = a_few_mounts();
-    kernel.mount("/c", MADE, MountFlags::default());
-    let gone = kernel.open("/c/gone");
-    kernel.world.unlink("/c/gone").unwrap();
-    let wanted = Why::Value("a file of the kernel that is gone");
-    assert_eq!(why(&kernel, &[&gone]), wanted);
+    kernel.mount_made("/c");
+    kernel.mount("/c/other", 40, MountFlags::default());
+    kernel.directories(&["/c/other/x"]);
+    kernel.mount("/c/other/x", 41, MountFlags::default());
+    kernel.bind("/c/on", "/b");
+    let inside = kernel.open("/c/other/x/inside");
+    let (record, places) = kernel.leave(&[&inside]).unwrap();
+    let next = kernel.next_without(record, &places, &["other"]);
+    let (next, found, let_go) = next.unwrap();
+    assert_eq!(let_go, ["/c/other"]);
+    assert_eq!(found[0].metadata().ino, inside.metadata().ino);
+    assert!(found[0].namespace().is_none());
+    let mut wanted = kernel.mounts();
+    wanted.retain(|mount| !mount.at.starts_with(b"/c/other"));
+    assert_eq!(next.mounts(), wanted);
+    go_on(&next, &[&next.at("/c/on/file"), &next.at("/b/file")]);
 }
 
 /// Whoever keeps a filesystem has the one that is mounted, as another handle to
@@ -659,7 +887,7 @@ fn a_filesystem_is_the_one_that_is_mounted() {
         fn root(&self) -> Arc<dyn Inode> {
             self.0.root()
         }
-        fn name_lock(&self) -> Option<&vfs::NameLock> {
+        fn name_lock(&self) -> Option<&NameLock> {
             self.0.name_lock()
         }
         fn dev(&self) -> Dev {
@@ -706,6 +934,7 @@ fn a_place_has_the_file_that_it_had() {
     let path = kernel.open("/c/d/named");
     let (record, places) = kernel.leave(&[&path]).unwrap();
     let next = Next {
+        made: Making::new(&[]),
         filesystems: vec![],
         internal: kernel.internal.clone(),
     };
@@ -937,7 +1166,7 @@ impl FileSystem for Lossy {
             has_views: self.has_views,
         })
     }
-    fn name_lock(&self) -> Option<&vfs::NameLock> {
+    fn name_lock(&self) -> Option<&NameLock> {
         None
     }
     fn dev(&self) -> Dev {

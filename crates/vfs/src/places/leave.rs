@@ -50,8 +50,28 @@ fn why_not(mount: &Mount) -> Option<&'static str> {
     if !mount.covers.lock().is_empty() {
         return Some("a mount that covers one out of the tree");
     }
+    // The next kernel has the mounts before the processes.
+    let place = mount.mountpoint().map(|at| at.dentry.clone());
+    if place.iter().chain([&mount.root]).any(is_of_process) {
+        return Some("a mount in the directory of a process");
+    }
     let is_other = !mount.fs.owner.is_initial();
     is_other.then_some("a filesystem of another user namespace")
+}
+
+/// Whether the file at `dentry` is about a process that is there.
+fn is_of_process(dentry: &Arc<Dentry>) -> bool {
+    if !dentry.inode().is_of_process() {
+        return false;
+    }
+    let mut at = dentry.clone();
+    while let Some(directory) = at.parent() {
+        if at.is_unlinked() || !leads(&directory, &at.name(), &at).unwrap_or(true) {
+            return false;
+        }
+        at = directory;
+    }
+    true
 }
 
 /// What is known so far of the mounts and files that go into a record.
@@ -121,7 +141,7 @@ impl<'a> Leaving<'a> {
         let mut nameless = Nameless::new();
         for (dentry, part) in &self.files {
             let (_, known, _) = &self.mounted[part.mounted as usize - 1];
-            if part.is_gone {
+            if part.is_gone && !known.is_made {
                 push(&mut nameless, (known.number, dentry.inode().clone()))?;
             }
         }
@@ -277,9 +297,6 @@ impl<'a> Leaving<'a> {
             None if Arc::ptr_eq(&dentry, &mounted.root) => false,
             None => return Err(Why::Value("a file in no directory")),
         };
-        if is_gone && known.is_made {
-            return Err(Why::Value("a file of the kernel that is gone"));
-        }
         let number = number_after(self.files.len())?;
         let part = NamedFile {
             number,
