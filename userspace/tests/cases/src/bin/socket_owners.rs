@@ -158,9 +158,10 @@ fn full(net: &Network) {
     let mut server = net.accept();
     must(server.set_nonblocking(true), "nonblocking");
     let mut length = 0;
-    // Until the other end takes no more.
+    // Until the other end takes no more for 100 ms: an acknowledgement that
+    // waits for 40 ms makes room for more.
     let mut quiet = 0;
-    while quiet < 20 {
+    while quiet < 50 {
         match server.write(&[7; 4096]) {
             Ok(written) => (length, quiet) = (length + written, 0),
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
