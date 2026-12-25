@@ -9,7 +9,8 @@
 //! What goes over a connection is a row of [records](record), each a call or a
 //! reply of [ONC RPC](rpc), whose contents are in [XDR](xdr). A call of NFS is
 //! a row of [operations](ops), and its reply has [the result](answer) of each.
-//! Files have [handles](handle) and [attributes](attr).
+//! Files have [handles](handle) and [attributes](attr). [`options`] are those
+//! of a mount.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -20,6 +21,7 @@ pub mod answer;
 pub mod attr;
 pub mod handle;
 pub mod ops;
+pub mod options;
 pub mod record;
 pub mod rpc;
 pub mod status;
