@@ -6,7 +6,7 @@ use core::{fmt::Display, iter, ops::Range, ptr, slice};
 
 use abi::{Errno, OpenFlags};
 use epitaph_boot::{
-    elf::{self, KernelImage},
+    elf::{self, KernelImage, NOTE_SETTINGS},
     map::{self, Layout},
     tables::{self, Access, Frames, Native, Tables},
     BootInfo, BootRange, EfiMemoryDescriptor, BOOT_INFO_VERSION, MEMORY_TYPE_BOOT_DATA,
@@ -205,6 +205,8 @@ pub struct Next {
     /// The page that leads to the programs that go on under it, if any do.
     handover: Option<Memory>,
     room: Room,
+    /// What its file says of the settings that it takes.
+    settings: Vec<u8>,
     /// What it consists of.
     _image: Memory,
     _initramfs: Option<Memory>,
@@ -340,6 +342,7 @@ impl Next {
             entry,
             handover,
             room,
+            settings: kernel.note(NOTE_SETTINGS).unwrap_or_default().to_vec(),
             _image: image,
             _initramfs: initramfs,
             data,
@@ -347,16 +350,17 @@ impl Next {
         })
     }
 
-    /// Has the programs go on under it, if it was loaded for that. What this
-    /// returns has to stay until [`Next::enter`].
+    /// Has the programs go on under it, if it was loaded for that. `find` gets
+    /// what its file says of the settings that it takes. What this returns has
+    /// to stay until [`Next::enter`].
     pub fn leave_programs(
         &mut self,
-        find: impl FnOnce() -> Result<Holding, Errno>,
+        find: impl FnOnce(&[u8]) -> Result<Holding, Errno>,
     ) -> Result<Option<Programs>, Errno> {
         let Some(page) = &mut self.handover else {
             return Ok(None);
         };
-        Programs::leave(find()?, page, &self.room).map(Some)
+        Programs::leave(find(&self.settings)?, page, &self.room).map(Some)
     }
 
     /// Starts it.

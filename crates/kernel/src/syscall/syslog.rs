@@ -8,7 +8,9 @@ use cred::Capability;
 use super::Result;
 use crate::{
     log::{self, syslog, LEVELS},
-    process, uaccess,
+    process,
+    procfs::settings,
+    uaccess,
 };
 
 const SYSLOG_ACTION_CLOSE: i32 = 0;
@@ -35,6 +37,11 @@ pub fn syslog(action: i32, buf: u64, len: i32) -> Result {
         _ => process::require(Capability::Syslog)?,
     }
     let relaxed = Ordering::Relaxed;
+    if let SYSLOG_ACTION_CONSOLE_OFF | SYSLOG_ACTION_CONSOLE_ON | SYSLOG_ACTION_CONSOLE_LEVEL =
+        action
+    {
+        settings::keep("kernel/printk");
+    }
     match action {
         SYSLOG_ACTION_CLOSE | SYSLOG_ACTION_OPEN => {}
         SYSLOG_ACTION_READ | SYSLOG_ACTION_READ_ALL | SYSLOG_ACTION_READ_CLEAR => {

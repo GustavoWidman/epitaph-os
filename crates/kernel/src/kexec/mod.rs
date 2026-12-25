@@ -16,11 +16,12 @@ mod load;
 pub(crate) mod memory;
 pub(crate) mod programs;
 
-use alloc::boxed::Box;
+use alloc::{boxed::Box, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use ::cred::Capability;
 use abi::Errno;
+use handover::{note::has_setting, parts::Setting};
 
 #[cfg(feature = "handover")]
 use crate::cmdline;
@@ -34,6 +35,7 @@ use crate::{
     percpu::{self, CpuSet},
     power,
     process::{self, leave::Everybody, rest::Freeze},
+    procfs::settings,
     sched,
     sync::IrqSpinLock,
     time::{self, Instant},
@@ -179,9 +181,9 @@ pub fn start() -> Errno {
     };
     // What fails here changes nothing, and all goes on once `still` goes.
     let mut still = Still::default();
-    let left = next.leave_programs(|| {
+    let left = next.leave_programs(|settings| {
         rest::write_ahead()?;
-        find_programs(&mut still)
+        find_programs(&mut still, settings)
     });
     let left = left.and_then(|programs| match &still.programs {
         Some(freeze) if !freeze.is_whole() => {
@@ -245,8 +247,8 @@ struct Still {
 
 /// What the next kernel gets to go on with. From then on no program runs and no
 /// file changes until `still` is dropped. `EBUSY` if there is something that
-/// the next kernel cannot take, which the log names.
-fn find_programs(still: &mut Still) -> Result<Holding, Errno> {
+/// the next kernel cannot take, which the log names. That one takes `settings`.
+fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
     // Tests of the way alone, with whatever runs.
     #[cfg(feature = "handover")]
     if let Some("nothing" | "damaged") = cmdline::value("epitaph.handover") {
@@ -256,14 +258,15 @@ fn find_programs(still: &mut Still) -> Result<Holding, Errno> {
         return Ok(nothing.with_files(rest.take_parts()));
     }
     // While everything runs, so that what cannot go on costs no pause.
-    look_around()?;
+    look_around(settings)?;
     let current = process::current();
     still.held_from = Some(time::now());
     let freeze = Freeze::begin(current.task())?;
     let freeze = still.programs.insert(freeze);
     // Something may have come since.
     let rested = freeze.lasts().as_micros();
-    look_around().inspect_err(|_| freeze.give_up(&"something came in the way"))?;
+    let changed = look_around(settings);
+    let changed = changed.inspect_err(|_| freeze.give_up(&"something came in the way"))?;
     let looked = freeze.lasts().as_micros();
     log!(
         Info,
@@ -271,18 +274,28 @@ fn find_programs(still: &mut Still) -> Result<Holding, Errno> {
     );
     let rest = still.files.insert(rest::begin()?);
     let everybody = Everybody::at_rest(freeze, current.task())?;
-    let programs = process::leave::programs(everybody, &UtsNs::current())?;
+    let programs = process::leave::programs(everybody, &UtsNs::current(), changed)?;
     Ok(programs.with_files(rest.take_parts()))
 }
 
-/// Fails with `EBUSY` if something stands in the way of the next kernel.
-fn look_around() -> Result<(), Errno> {
+/// The settings that somebody changed. Fails with `EBUSY` if something stands in
+/// the way of the next kernel, which takes `settings`.
+fn look_around(settings: &[u8]) -> Result<Vec<Setting>, Errno> {
     let in_the_way = process::survey::report()?;
     for line in in_the_way.lines() {
         log!(Error, "Epitaph cannot leave its programs: {line}");
     }
-    match in_the_way.is_empty() {
-        true => Ok(()),
+    let changed = settings::changed()?;
+    let is_unknown = |setting: &&Setting| !has_setting(settings, &setting.path.0);
+    for setting in changed.iter().filter(is_unknown) {
+        log!(
+            Error,
+            "Epitaph cannot leave its programs: the next kernel has no /proc/sys/{}",
+            setting.path.0.escape_ascii()
+        );
+    }
+    match in_the_way.is_empty() && !changed.iter().any(|setting| is_unknown(&setting)) {
+        true => Ok(changed),
         false => Err(Errno::EBUSY),
     }
 }

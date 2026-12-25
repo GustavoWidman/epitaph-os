@@ -25,7 +25,7 @@ use crate::{
     pipe::pause,
     process::{
         self, current, group,
-        init::orphan,
+        init::{end_apart, orphan},
         membership::Birthplace,
         pid::{self, FIRST_REUSED, PID_MAX},
         signal, Mm, Process,
@@ -333,19 +333,9 @@ impl Lone {
         self.task.user().expect("a user task")
     }
 
-    /// Exits, and is reaped. The scheduler lets go of a dead task with
-    /// interrupts masked, so the last places of the thread wait for that.
-    ///
-    /// The task goes before the process. A new process takes the memory that was
-    /// freed last, so a new task finds that of the old one even if both are of
-    /// one size.
+    /// Exits, and is reaped.
     pub(super) fn end(self) {
-        self.process.remove_thread(&self.task, self.thread(), false);
-        while Arc::strong_count(&self.task) > 1 {
-            sched::yield_now();
-        }
-        drop(self.task);
-        process::release(&self.process);
+        end_apart(self.process, self.task);
         drop(self.number);
     }
 }
@@ -768,7 +758,7 @@ fn members_of_groups() -> TestResult {
 }
 
 /// Runs `body` as the thread of a process of its own on `cpu`.
-fn on_cpu(cpu: usize, body: impl FnOnce() -> TestResult + Send + 'static) -> TestResult {
+pub(super) fn on_cpu(cpu: usize, body: impl FnOnce() -> TestResult + Send + 'static) -> TestResult {
     let gone = Arc::new(Gone::default());
     let join = Join::new();
     let ends = join.clone();

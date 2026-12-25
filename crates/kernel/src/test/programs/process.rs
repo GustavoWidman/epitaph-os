@@ -124,7 +124,7 @@ fn left(lone: &Lone, names: &UtsNs) -> Result<Holding, Errno> {
         processes: vec![lone.process.clone()],
         threads: vec![thread],
     };
-    leave::programs(all, names)
+    leave::programs(all, names, Vec::new())
 }
 
 /// The timer has run out and the signal is not sent yet, or it is: the record
@@ -564,7 +564,8 @@ fn leaves_family(
         threads: threads.collect::<Result<_, _>>()?,
     };
     let names = tasks[0].user().ok_or("no user task")?.namespaces();
-    let again = leave::programs(all, &names.uts).map_err(|_| "they cannot be kept again")?;
+    let again =
+        leave::programs(all, &names.uts, Vec::new()).map_err(|_| "they cannot be kept again")?;
     is_same(&again, record)?;
     // That checks whether the parts of the record fit together, too.
     let programs = Programs::leave(again, &mut page()?, &room(u64::MAX));

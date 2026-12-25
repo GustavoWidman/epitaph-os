@@ -15,7 +15,7 @@ use core::{
 use abi::Errno;
 use cred::Cred;
 use handover::{
-    parts::{self, Clock, Machine, Space},
+    parts::{self, Clock, Machine, Setting, Space},
     sort_by_key, Bytes, Record,
 };
 use vfs::{FdTable, FsContext, Path};
@@ -213,14 +213,15 @@ impl<'a> Families<'a> {
     }
 }
 
-/// The record of `all`, on a machine whose names are in `uts`, in which
-/// [`super::survey`] found nothing in the way.
-pub fn programs(mut all: Everybody, uts: &UtsNs) -> Result<Holding, Errno> {
+/// The record of `all`, on a machine whose names are in `uts` and whose changed
+/// settings are these, in which [`super::survey`] found nothing in the way.
+pub fn programs(mut all: Everybody, uts: &UtsNs, settings: Vec<Setting>) -> Result<Holding, Errno> {
     let first = all.threads.iter().find_map(|leaving| leaving.task.user());
     let first = first.and_then(Thread::live_fs).ok_or(Errno::ESRCH)?;
     let (top, ..) = first.all();
     drop(first);
     let mut record = machine_only(uts);
+    record.settings = settings;
     sort_by_key(&mut all.threads, Leaving::tid);
     let numbers = Numbers::of(&all, &top, &mut record)?;
     for (number, cred) in numbers.credentials.all() {

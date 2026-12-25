@@ -28,6 +28,7 @@ use crate::{
     mm::{self, paging::MapError, PAGE_SIZE},
     namespace::{Identity, Namespaces},
     percpu::CpuSet,
+    procfs::settings,
     sched::{self, Task},
     time, vdso,
 };
@@ -109,7 +110,6 @@ fn go_on(record: Record, vfs: &Vfs) {
             Err(error) => crate::fail(format_args!("cannot go on with the programs: {error}")),
         };
         vdso::keep(arrived.objects.kept());
-        pid::set_next(record.machine.next_pid);
         arrived.enter()
     };
     #[cfg(feature = "handover")]
@@ -136,10 +136,67 @@ fn go_on(record: Record, vfs: &Vfs) {
         taken * PAGE_SIZE / 1024,
         counted / 1024
     );
+    let set_next = || pid::set_next(record.machine.next_pid);
+    // Until then the numbers of the programs count as free.
+    set_next();
+    let first = entered.threads.first().and_then(|task| task.user());
+    if let Some(first) = first.filter(|_| !record.settings.is_empty()) {
+        let settings = record.settings.clone();
+        let fs = Arc::new(FsContext::new(vfs.root()));
+        let is_set = run_apart(fs, first.namespaces(), move || settings::go_on(&settings));
+        if let Err(why) = is_set {
+            log!(
+                Error,
+                "Epitaph cannot set /proc/sys as it was under the last kernel: {why:?}"
+            );
+        }
+    }
+    // That one took one too, which is free again.
+    set_next();
     entered.set_timers(&record);
     drop(record);
     fatal::has_taken_over();
     entered.threads.iter().for_each(sched::wake);
+}
+
+/// Runs `body` in a process of root's that nobody finds, and that is gone when
+/// this returns.
+fn run_apart(
+    fs: Arc<FsContext>,
+    namespaces: Arc<Namespaces>,
+    body: impl FnOnce() + Send + 'static,
+) -> Result<(), Errno> {
+    let number = pid::allocate()?;
+    let done = Completion::new();
+    let tell = done.clone();
+    let files = Arc::new(FdTable::new(0));
+    let made = orphan(&number, None, files, fs, namespaces, move || {
+        body();
+        tell.complete();
+        sched::exit
+    });
+    let (process, task) = made.map_err(|_| Errno::ENOMEM)?;
+    sched::wake(&task);
+    (done.finished).wait_until(|| done.is_done().then_some(()));
+    end_apart(process, task);
+    Ok(())
+}
+
+/// Takes `process`, which nobody finds and whose only thread `task` exits or
+/// never ran, out of the way. The scheduler lets go of a dead task with
+/// interrupts masked, so the last places of the thread wait for that.
+///
+/// The task goes before the process. A new process takes the memory that was
+/// freed last, so a new task finds that of the old one even if both are of
+/// one size.
+pub(crate) fn end_apart(process: Arc<Process>, task: Arc<Task>) {
+    let thread = task.user().expect("a user task");
+    process.remove_thread(&task, thread, false);
+    while Arc::strong_count(&task) > 1 {
+        sched::yield_now();
+    }
+    drop(task);
+    super::release(&process);
 }
 
 /// A process of root's without a parent, in the address space `mm` if it is to
