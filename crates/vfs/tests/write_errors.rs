@@ -62,3 +62,16 @@ fn one_of_many_callers_hears() {
         assert_eq!(heard, 1);
     }
 }
+
+#[test]
+fn is_untold_until_somebody_hears_of_it() {
+    let (errors, told) = (WriteErrors::default(), Told::default());
+    assert!(!errors.is_untold());
+    for err in [EIO, ENOSPC] {
+        errors.record(err);
+        assert!(errors.is_untold());
+        assert_eq!(errors.tell(&told), Err(err));
+        assert!(!errors.is_untold());
+        assert_eq!(errors.tell(&told), Ok(()));
+    }
+}
