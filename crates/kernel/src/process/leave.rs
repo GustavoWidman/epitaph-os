@@ -18,7 +18,7 @@ use handover::{
     parts::{self, DiskFilesystem, Machine, Place, Setting, Space},
     sort_by_key, Bytes, Record,
 };
-use vfs::{places, FdTable, FsContext, MountNs, Path};
+use vfs::{FdTable, FsContext, MountNs};
 
 use self::shared::Shared;
 use super::{
@@ -30,14 +30,17 @@ use super::{
 use crate::{
     arch::{CurrentArch, Debug, Registers, UserFrame},
     eventfd,
-    fs::{self, nameless, places::Filesystems},
+    fs::{
+        nameless,
+        places::{Filesystems, Places},
+    },
     ipc::sem::Undo,
     kexec::{
         kept::Kept,
         memory::push,
         programs::{refused, Holding},
     },
-    mm::user::{self, leave::Locate},
+    mm::user,
     namespace::UtsNs,
     random,
     sched::{self, Task},
@@ -144,7 +147,7 @@ struct Numbers {
 impl Numbers {
     /// Adds the files of `all` to `record`, with their terminals and locks, and
     /// the timers, as those are read before any signal.
-    fn of(all: &Everybody, locate: Locate<'_>, record: &mut Record) -> Result<Self, Errno> {
+    fn of(all: &Everybody, places: &mut Places<'_>, record: &mut Record) -> Result<Self, Errno> {
         let threads = || all.threads.iter().filter_map(|leaving| leaving.task.user());
         let processes = || all.processes.iter();
         let tables = Shared::of(threads().filter_map(Thread::live_files))?;
@@ -163,7 +166,7 @@ impl Numbers {
             credentials: &credentials,
             processes: &all.processes,
         };
-        numbers.add(locate, record)?;
+        numbers.add(places, record)?;
         let (sent, timers) = Sent::with_timers(&all.processes)?;
         record.timers = timers;
         Ok(Self {
@@ -246,7 +249,7 @@ pub fn programs(
     let mut record = machine_only(uts);
     record.settings = settings;
     record.disk_filesystems = on_disks;
-    with_files(record, mounts, |locate, record| add(all, locate, record))
+    with_files(record, mounts, |places, record| add(all, places, record))
 }
 
 /// Adds `mounts` to `record`, which has the filesystems on disks, then what
@@ -254,30 +257,27 @@ pub fn programs(
 pub fn with_files(
     mut record: Box<Record>,
     mounts: &MountNs,
-    add: impl FnOnce(Locate<'_>, &mut Record) -> Result<Vec<Arc<Mm>>, Errno>,
+    add: impl FnOnce(&mut Places<'_>, &mut Record) -> Result<Vec<Arc<Mm>>, Errno>,
 ) -> Result<Holding, Errno> {
     let mut filesystems = Filesystems::of(&record)?;
     let mut know = |filesystem: &_, is_internal| filesystems.know(filesystem, is_internal);
-    let mut places = places::Leaving::new(&mut know);
-    let in_the_way = |why| fs::places::refused_at(&mounts.root(), why);
-    places.add_tree(mounts).map_err(in_the_way)?;
-    let mut locate = |path: &Path| {
-        let place = places.place(path);
-        place.map_err(|why| fs::places::refused_at(path, why))
-    };
-    let spaces = add(&mut locate, &mut record)?;
+    let mut places = Places::of(mounts, &mut know)?;
+    let spaces = add(&mut places, &mut record)?;
     let mut kept = Kept::default();
-    let shown = Shown::by(&spaces, &mut locate, &mut record, &mut kept)?;
-    let nameless = places.finish(&mut record, fs::places::next_minor());
-    let nameless = nameless.map_err(in_the_way)?;
+    let shown = Shown::by(&spaces, &mut places, &mut record, &mut kept)?;
+    let nameless = places.finish(mounts, &mut record)?;
     filesystems.leave(nameless, &mut record, &mut kept)?;
     memory(spaces, shown, record, kept)
 }
 
 /// Adds `all` to `record`, and returns the memory that they have.
-fn add(mut all: Everybody, locate: Locate<'_>, record: &mut Record) -> Result<Vec<Arc<Mm>>, Errno> {
+fn add(
+    mut all: Everybody,
+    places: &mut Places<'_>,
+    record: &mut Record,
+) -> Result<Vec<Arc<Mm>>, Errno> {
     sort_by_key(&mut all.threads, Leaving::tid);
-    let numbers = Numbers::of(&all, &mut *locate, record)?;
+    let numbers = Numbers::of(&all, places, record)?;
     for (number, cred) in numbers.credentials.all() {
         push(&mut record.credentials, thread::credentials(number, cred)?)?;
     }
@@ -289,8 +289,8 @@ fn add(mut all: Everybody, locate: Locate<'_>, record: &mut Record) -> Result<Ve
         let (root, working, umask) = own.all();
         let own = parts::Places {
             number,
-            root: locate(&root)?,
-            working: locate(&working)?,
+            root: places.place(&root)?,
+            working: places.place(&working)?,
             umask,
         };
         push(&mut record.places, own)?;
@@ -366,16 +366,19 @@ impl Shown {
     /// Adds what `spaces` show to `record`, and its pages to `kept`.
     fn by(
         spaces: &[Arc<Mm>],
-        locate: Locate<'_>,
+        places: &mut Places<'_>,
         record: &mut Record,
         kept: &mut Kept,
     ) -> Result<Self, Errno> {
         let mut programs = Vec::new();
         for mm in spaces {
             let file = mm.with(|space| space.image().exe.clone());
-            push(&mut programs, file.map(|file| locate(&file)).transpose()?)?;
+            push(
+                &mut programs,
+                file.map(|file| places.place(&file)).transpose()?,
+            )?;
         }
-        let objects = user::leave::objects(spaces, locate, record, kept)?;
+        let objects = user::leave::objects(spaces, places, record, kept)?;
         Ok(Self { objects, programs })
     }
 }

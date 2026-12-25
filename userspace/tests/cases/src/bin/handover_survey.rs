@@ -30,6 +30,7 @@ use cases::{
     sys, timers,
     turns::is_epitaph,
     unix::{pair, send_files},
+    watches::{Inotify, IN_ATTRIB},
 };
 
 const FILE: &str = "/sys/kernel/epitaph_handover";
@@ -40,7 +41,7 @@ const PR_SET_SECCOMP: u64 = 22;
 const SECCOMP_MODE_STRICT: u64 = 1;
 /// What the record has a place for, whatever filesystem that is on. Sockets are
 /// for [`look_at_sockets`], as it takes more than the link to tell.
-const KEPT: [&str; 11] = [
+const KEPT: [&str; 12] = [
     "/dev/console",
     "/dev/ttyS",
     "/dev/ttyAMA",
@@ -52,6 +53,8 @@ const KEPT: [&str; 11] = [
     "anon_inode:[signalfd]",
     "anon_inode:[eventpoll]",
     "anon_inode:[pidfd]",
+    // One on a disk or in memory may be watched.
+    "anon_inode:inotify",
 ];
 const FILTERED: &str = "seccomp filters its calls";
 const LOOP_SET_FD: c_ulong = 0x4c00;
@@ -539,6 +542,33 @@ fn look_at_threads() {
     child.wait().unwrap();
 }
 
+/// What watches a file that the next kernel does not find by its number stands
+/// in the way.
+fn look_at_watches() {
+    let inotify = Inotify::open();
+    let start = format!("descriptor {} ", inotify.fd);
+    let sees = |wanted: Option<&str>| {
+        let found = lines(std::process::id());
+        let found = found.iter().find_map(|line| line.strip_prefix(&start));
+        if found != wanted {
+            fail(format!(
+                "of a watch the survey says {found:?}, not {wanted:?}"
+            ));
+        }
+    };
+    let path = "/tmp/handover-watched";
+    fs::write(path, "").unwrap();
+    inotify.add(path, IN_ATTRIB);
+    sees(None);
+    let made = inotify.add("/proc/version", IN_ATTRIB);
+    sees(Some(
+        "watches a file on a filesystem whose files the kernel makes itself",
+    ));
+    inotify.remove(made).unwrap();
+    sees(None);
+    fs::remove_file(path).unwrap();
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("wait") {
         return wait();
@@ -560,6 +590,7 @@ fn main() {
         look_at_network();
         look_at_disks();
         look_at_mounts();
+        look_at_watches();
 
         let mut tries = 0;
         while let Err(difference) = compare() {

@@ -7,6 +7,7 @@ mod opened;
 mod process;
 mod settings;
 mod sockets;
+mod watches;
 
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use core::{iter, ops::Range};
@@ -109,6 +110,7 @@ pub(super) const TESTS: &[Test] = &[
         "what_somebody_set_up_is_named",
         network::what_somebody_set_up_is_named,
     ),
+    ("watches_come_back", watches::watches_come_back),
     ("settings_come_back", settings::settings_come_back),
 ];
 

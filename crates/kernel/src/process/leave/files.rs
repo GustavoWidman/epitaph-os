@@ -19,13 +19,14 @@ use crate::{
     },
     eventfd::EventFd,
     exec::HOST_PERSONALITY,
+    fs::places::Places,
     inet::tcp::TcpSocket,
+    inotify::Inotify,
     kexec::{
         memory::{list_of, push},
         programs::refused,
     },
     locks,
-    mm::user::leave::Locate,
     namespace::Net,
     pidfd::{self, PidFd, Target},
     pipe::{
@@ -189,7 +190,7 @@ pub struct Numbers<'a> {
 
 impl Numbers<'_> {
     /// Adds the files to `record`, with their tables, terminals and locks.
-    pub fn add(&self, locate: Locate<'_>, record: &mut Record) -> Result<(), Errno> {
+    pub fn add(&self, places: &mut Places<'_>, record: &mut Record) -> Result<(), Errno> {
         self.behind.add(self.files, self.processes, record)?;
         let pidfds = self.files.all();
         let pidfds = pidfds.filter_map(|(_, file)| file.ops_as::<PidFd>());
@@ -199,7 +200,7 @@ impl Numbers<'_> {
         let senders = senders.into_iter().map(Target::from);
         record.gone = pidfd::record::gone(pidfds.chain(senders))?;
         for (number, file) in self.files.all() {
-            let recorded = self.recorded(file, number, &mut *locate)?;
+            let recorded = self.recorded(file, number, places, record)?;
             push(&mut record.files, recorded)?;
         }
         for (number, table) in self.tables.all() {
@@ -225,21 +226,22 @@ impl Numbers<'_> {
         &self,
         file: &OpenFile,
         number: u32,
-        locate: Locate<'_>,
+        places: &mut Places<'_>,
+        record: &mut Record,
     ) -> Result<parts::File, Errno> {
-        let place = |locate: Locate<'_>| {
+        let place = |places: &mut Places<'_>| {
             let path = file.path();
-            locate(path.ok_or_else(|| refused(&"a file without a place"))?)
+            places.place(path.ok_or_else(|| refused(&"a file without a place"))?)
         };
         let to = if let Some(on_terminal) = file.ops_as::<TerminalFile>() {
             To::Line(Line {
-                place: place(locate)?,
+                place: place(places)?,
                 terminal: self.behind.terminals.number_of(on_terminal.terminal())?,
                 outlives_hangup: on_terminal.outlives_hangup(),
             })
         } else if file.path().is_some() {
             let opener = file.opener().map(|cred| self.credentials.number_of(cred));
-            let node = file.recorded(place(locate)?, opener.transpose()?.unwrap_or(0));
+            let node = file.recorded(place(places)?, opener.transpose()?.unwrap_or(0));
             To::Node(node.map_err(|why| match why {
                 Why::NoMemory => Errno::ENOMEM,
                 why => refused(&why),
@@ -261,6 +263,8 @@ impl Numbers<'_> {
             To::PidFd(pidfd.serial())
         } else if let Some(socket) = file.ops_as::<unix::Socket>() {
             To::Unix(self.behind.unix.number_of(&socket)?)
+        } else if let Some(inotify) = file.ops_as::<Inotify>() {
+            To::Watcher(inotify.recorded(number, places, record)?)
         } else {
             return Err(refused(&"a file of a kind that has no place in a record"));
         };

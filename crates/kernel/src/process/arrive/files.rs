@@ -20,6 +20,7 @@ use crate::{
     exec::HOST_PERSONALITY,
     fs::places,
     inet::tcp::{record::take_ports, TcpSocket},
+    inotify::Inotify,
     locks,
     pidfd::record::Targets,
     pipe::Pipe,
@@ -115,6 +116,16 @@ impl Needs<'_> {
             };
             table.and_then(lock).map_err(of("locks"))?;
         }
+        for left in &record.watches {
+            watcher(&files, left.file)
+                .and_then(|watcher| watcher.take_watches(left, &*among))
+                .map_err(of("watches"))?;
+        }
+        for left in &record.heard {
+            watcher(&files, left.file)
+                .and_then(|watcher| watcher.take_events(left))
+                .map_err(of("events of watches"))?;
+        }
         // Once all are open, or that would break them.
         for left in &record.leases {
             let file = files.get(left.file);
@@ -203,7 +214,7 @@ impl Needs<'_> {
             To::Epoll(number) => without_place(self.behind.epolls.get(*number)?, flags),
             To::PidFd(serial) => without_place(self.targets.pidfd(*serial)?, flags),
             To::Unix(number) => without_place(self.behind.unix.get(*number)?, flags),
-            To::Watcher(_) => Err(wrong("one that watches others")),
+            To::Watcher(watcher) => without_place(Inotify::go_on(watcher), flags),
         }?;
         let credentials = |number| self.credentials.get(number);
         sigio::record::go_on(&file, all_flags, notice.as_ref(), credentials)?;
@@ -258,6 +269,12 @@ const NOT_OPEN: &str = "one that does not open";
 
 fn without_place(ops: Arc<dyn FileOps>, flags: OpenFlags) -> Made<Arc<OpenFile>> {
     OpenFile::anonymous(ops, flags).map_err(|_| wrong(NOT_OPEN))
+}
+
+/// The instance of `inotify` that is open as `file`.
+fn watcher(files: &Numbered<Arc<OpenFile>>, file: u32) -> Made<Arc<Inotify>> {
+    let watcher = files.get(file)?.ops_as::<Inotify>();
+    watcher.ok_or(wrong("a file that watches nothing"))
 }
 
 /// Puts those of `files` into `table` that `left` names.
