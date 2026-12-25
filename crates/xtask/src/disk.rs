@@ -442,33 +442,38 @@ fn make_filesystem(
     Ok(fs)
 }
 
-/// What `debugfs` is to mend after `mke2fs` 1.47.3 filled a filesystem with
-/// `inline_data` from `tree`. It leaves out the blocks of zeros a file ends
-/// in without counting them in the file's size, and keeps a file of nothing
-/// else in the inode, where more than [`INLINE_ROOM`] bytes do not fit: such
-/// a file becomes one hole.
+/// What `debugfs` is to mend after `mke2fs` filled a filesystem from `tree`.
 fn lost_tails(tree: &Tree) -> String {
+    tree.iter()
+        .filter_map(|(path, node)| match node {
+            Node::File { data, .. } => Some(lost_tail(path, data)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What `debugfs` is to mend after e2fsprogs 1.47.3 or 1.47.4 wrote `data` to
+/// the file at `path` of a filesystem with `inline_data`. They leave out the
+/// blocks of zeros a file ends in without counting them in the file's size, and
+/// keep a file of nothing else in the inode, where more than [`INLINE_ROOM`]
+/// bytes do not fit: such a file becomes one hole.
+fn lost_tail(path: &str, data: &[u8]) -> String {
     let block = BLOCK_SIZE as usize;
     let mut commands = String::new();
-    for (path, node) in tree {
-        let Node::File { data, .. } = node else {
-            continue;
-        };
-        let is_zeros = |data: &[u8]| data.iter().all(|&byte| byte == 0);
-        if data.is_empty() || !is_zeros(&data[(data.len() - 1) / block * block..]) {
-            continue;
+    let is_zeros = |data: &[u8]| data.iter().all(|&byte| byte == 0);
+    if data.is_empty() || !is_zeros(&data[(data.len() - 1) / block * block..]) {
+        return commands;
+    }
+    let mut set = |field: &str, value: u64| {
+        let _ = writeln!(commands, "set_inode_field \"/{path}\" {field} {value:#x}");
+    };
+    set("size", data.len() as u64);
+    if data.len() > INLINE_ROOM && is_zeros(data) {
+        set("flags", u64::from(EXTENTS));
+        for (at, word) in EMPTY_EXTENTS.into_iter().enumerate() {
+            set(&format!("block[{at}]"), word);
         }
-        let mut set = |field: &str, value: u64| {
-            let _ = writeln!(commands, "set_inode_field \"/{path}\" {field} {value:#x}");
-        };
-        set("size", data.len() as u64);
-        if data.len() > INLINE_ROOM && is_zeros(data) {
-            set("flags", u64::from(EXTENTS));
-            for (at, word) in EMPTY_EXTENTS.into_iter().enumerate() {
-                set(&format!("block[{at}]"), word);
-            }
-            let _ = writeln!(commands, "ea_rm \"/{path}\" system.data");
-        }
+        let _ = writeln!(commands, "ea_rm \"/{path}\" system.data");
     }
     commands
 }
@@ -760,11 +765,9 @@ pub(crate) fn set_etc(image: &Path, scratch: &Path, files: &[(&str, &[u8])]) -> 
         write_file(&staged, contents)?;
         // `rm` fails for a name that is not there yet, which is fine.
         let _ = debugfs(&fs, true, &format!("rm /etc/{name}\n"));
-        debugfs(
-            &fs,
-            true,
-            &format!("cd /etc\nwrite {} {name}\n", path_as_str(&staged)?),
-        )?;
+        let written = format!("cd /etc\nwrite {} {name}\n", path_as_str(&staged)?);
+        let tail = lost_tail(&format!("etc/{name}"), contents);
+        debugfs(&fs, true, &(written + &tail))?;
     }
     Ok(())
 }
@@ -1402,20 +1405,42 @@ mod tests {
         fs::remove_file(image).unwrap();
     }
 
-    #[test]
-    fn a_filesystem_holds_what_its_tree_does() {
+    /// Files that e2fsprogs writes in different ways.
+    fn files() -> [(&'static str, Vec<u8>); 8] {
         let block = BLOCK_SIZE as usize;
-        let files = [
+        [
             ("empty", vec![]),
             ("inline", pattern(60)),
             ("zeros", vec![0; 100]),
             ("all-zeros", vec![0; 2 * block]),
             ("zero-tail", [pattern(block), vec![0; 8]].concat()),
             ("long-zero-tail", [pattern(10), vec![0; 3 * block]].concat()),
-            ("a name with spaces", [pattern(1), vec![0; block]].concat()),
             ("case", pattern(5000)),
             ("CASE", pattern(5001)),
-        ];
+        ]
+    }
+
+    /// Fails unless the filesystem `fs` has `data` in its file `name`.
+    fn check_file(fs: &str, name: &str, data: &[u8]) {
+        let got = Command::new("debugfs")
+            .args(["-R", &format!("cat \"/{name}\""), fs])
+            .output()
+            .unwrap();
+        let stat = stat(fs, &format!("\"/{name}\"")).unwrap();
+        assert_eq!(stat.size, data.len() as u64, "the size of /{name}");
+        // debugfs prints a file that its inode holds with zeros after it.
+        let mut got = got.stdout;
+        if data.len() <= INLINE_ROOM {
+            assert!(got[data.len()..].iter().all(|&byte| byte == 0), "/{name}");
+            got.truncate(data.len());
+        }
+        assert!(got == *data, "/{name} differs");
+    }
+
+    #[test]
+    fn a_filesystem_holds_what_its_tree_does() {
+        let spaced = [pattern(1), vec![0; BLOCK_SIZE as usize]].concat();
+        let files = [&files()[..], &[("a name with spaces", spaced)]].concat();
         let tree: Tree = files
             .iter()
             .map(|(name, data)| (name.to_string(), Node::file(0o640, data.clone())))
@@ -1426,20 +1451,34 @@ mod tests {
         let fs = make_filesystem(&image, 0, 16 * MIB, &tree, &[]).unwrap();
         e2fsck(&fs, "-fn", &[0]).unwrap();
         for (name, data) in &files {
-            let got = Command::new("debugfs")
-                .args(["-R", &format!("cat \"/{name}\""), &fs])
-                .output()
-                .unwrap();
+            check_file(&fs, name, data);
             let stat = stat(&fs, &format!("\"/{name}\"")).unwrap();
-            assert_eq!(stat.size, data.len() as u64, "the size of /{name}");
-            // debugfs prints a file that its inode holds with zeros after it.
-            let mut got = got.stdout;
-            if data.len() <= INLINE_ROOM {
-                assert!(got[data.len()..].iter().all(|&byte| byte == 0), "/{name}");
-                got.truncate(data.len());
-            }
-            assert!(got == *data, "/{name} differs");
             assert_eq!((stat.mode, stat.uid, stat.gid), (0o100640, 0, 0), "/{name}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn files_put_in_etc_are_whole() {
+        let dir = std::env::temp_dir().join(format!("epitaph-etc-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("disk.img");
+        let old = Node::file(0o644, pattern(3 * BLOCK_SIZE as usize));
+        let tree = Tree::from([
+            ("etc".into(), Node::directory(0o755)),
+            ("etc/zero-tail".into(), old),
+        ]);
+        let size = Size::of(&tree, 32 * MIB, None).unwrap();
+        let fs = write_disk(&image, &tree, &size).unwrap();
+        let files = files();
+        let given: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(name, data)| (*name, &data[..]))
+            .collect();
+        set_etc(&image, &dir, &given).unwrap();
+        e2fsck(&fs, "-fn", &[0]).unwrap();
+        for (name, data) in given {
+            check_file(&fs, &format!("etc/{name}"), data);
         }
         fs::remove_dir_all(&dir).unwrap();
     }
