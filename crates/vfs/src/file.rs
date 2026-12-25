@@ -962,6 +962,11 @@ impl OpenFile {
         self.attachment.lock().get_or_insert_with(|| make()).clone()
     }
 
+    /// The same if there is something.
+    pub fn attached(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+        self.attachment.lock().clone()
+    }
+
     /// Calls `hook.released()` when the description goes away, unless
     /// `forget_release` takes the hook back first.
     pub fn on_release(&self, hook: Arc<dyn Watcher>) {

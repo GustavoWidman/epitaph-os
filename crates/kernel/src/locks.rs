@@ -22,6 +22,7 @@
 //! Whoever does keeps the file open, so its inode's address names it.
 
 pub mod leases;
+pub mod record;
 
 use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
 use core::{cmp::Ordering, fmt::Write};

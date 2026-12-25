@@ -5,6 +5,8 @@
 //! file is asynchronous the notice watches its poll head, until the file
 //! goes away.
 
+pub mod record;
+
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
@@ -139,7 +141,7 @@ impl Notice {
     }
 
     /// The notice of `file`, made if it has none.
-    fn of(file: &OpenFile) -> Arc<Notice> {
+    pub(crate) fn of(file: &OpenFile) -> Arc<Notice> {
         let notice = file.attachment(|| {
             Arc::new(Notice {
                 signal: AtomicU32::new(0),

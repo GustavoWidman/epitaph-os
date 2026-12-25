@@ -30,6 +30,14 @@ impl<T> Shared<T> {
         place.map(number).map_err(|_| Errno::EAGAIN)
     }
 
+    /// The number of the one at `address`, if it is one of these.
+    pub fn number_at(&self, address: usize) -> Option<u32> {
+        let place = self
+            .0
+            .binary_search_by_key(&address, |one| self::address(one));
+        place.ok().map(number)
+    }
+
     /// Each with its number.
     pub fn all(&self) -> impl Iterator<Item = (u32, &Arc<T>)> {
         let all = self.0.iter().enumerate();

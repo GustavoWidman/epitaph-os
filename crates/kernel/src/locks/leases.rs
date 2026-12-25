@@ -39,14 +39,14 @@ pub(super) struct Leases {
     waiting: Vec<Breaker>,
 }
 
-struct Lease {
-    owner: Owner,
-    notice: Arc<Notice>,
-    kind: LockType,
+pub(super) struct Lease {
+    pub owner: Owner,
+    pub notice: Arc<Notice>,
+    pub kind: LockType,
     // A writer may request release while a reader is already waiting for
     // a downgrade. Each request keeps its original deadline.
-    downgrade: Option<Instant>,
-    unlock: Option<Instant>,
+    pub downgrade: Option<Instant>,
+    pub unlock: Option<Instant>,
 }
 
 impl Lease {
@@ -100,6 +100,15 @@ impl Leases {
         self.held.is_empty()
     }
 
+    pub(super) fn held(&self) -> &[Lease] {
+        &self.held
+    }
+
+    /// Adds one that the last kernel had given.
+    pub(super) fn go_on(&mut self, lease: Lease) {
+        self.held.push(lease);
+    }
+
     pub(super) fn release(&mut self, locks: &FileLocks, owner: Owner) -> Result<()> {
         let index = self
             .held
@@ -111,7 +120,7 @@ impl Leases {
         Ok(())
     }
 
-    fn expire(&mut self, locks: &FileLocks) {
+    pub(super) fn expire(&mut self, locks: &FileLocks) {
         if self.held.is_empty() {
             return;
         }
@@ -312,7 +321,7 @@ pub fn set(file: &OpenFile, fd: i32, arg: i32) -> Result<u64> {
     Ok(0)
 }
 
-fn break_leases(inode: &Arc<dyn Inode>, write: bool, nonblocking: bool) -> Result<()> {
+pub(super) fn break_leases(inode: &Arc<dyn Inode>, write: bool, nonblocking: bool) -> Result<()> {
     let Some(entry) = Entry::by_key(Arc::as_ptr(inode).addr()) else {
         return Ok(());
     };
