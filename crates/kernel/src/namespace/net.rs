@@ -23,10 +23,16 @@ use spin::Once;
 
 use super::Origin;
 use crate::{
-    inet::{self, netfilter::Netfilter},
+    inet::{
+        self, multicast,
+        netfilter::{self, Netfilter},
+        tcp,
+    },
     netdev::{self, config, neighbor, netlink, packet},
     process::{cred, current, work},
+    sched::timer::{self, Expiry, Slot, TimerKey},
     sync::IrqSpinLock,
+    time::Instant,
     unix,
 };
 
@@ -52,6 +58,75 @@ pub struct Stack {
     pub unix: unix::Sockets,
 }
 
+/// What a stack has a timer for. One that is armed keeps the stack.
+#[derive(Clone, Copy)]
+pub enum Timer {
+    /// Addresses and routes with an end.
+    Config,
+    /// The reports of multicast groups.
+    Groups,
+    /// What the filter remembers.
+    Netfilter,
+    /// A shard of the neighbors, of which there are some by then.
+    Neighbors(usize),
+    /// The closed connections of a part of the table.
+    Closed(usize),
+}
+
+impl Timer {
+    /// Where the number of the part starts in a tag.
+    const PART: u32 = 3;
+
+    fn tag(self) -> u32 {
+        let (kind, part) = match self {
+            Timer::Config => (0, 0),
+            Timer::Groups => (1, 0),
+            Timer::Netfilter => (2, 0),
+            Timer::Neighbors(shard) => (3, shard),
+            Timer::Closed(part) => (4, part),
+        };
+        kind | (part as u32) << Timer::PART
+    }
+
+    /// The one with a `tag`.
+    fn of(tag: u32) -> Timer {
+        let part = (tag >> Timer::PART) as usize;
+        match tag & ((1 << Timer::PART) - 1) {
+            0 => Timer::Config,
+            1 => Timer::Groups,
+            2 => Timer::Netfilter,
+            3 => Timer::Neighbors(part),
+            _ => Timer::Closed(part),
+        }
+    }
+
+    fn slot(self, stack: &Stack) -> &Slot {
+        match self {
+            Timer::Config => stack.config.slot(),
+            Timer::Groups => stack.inet.groups.slot(),
+            Timer::Netfilter => stack.netfilter.slot(),
+            Timer::Neighbors(shard) => {
+                let neighbors = stack.neighbors.get();
+                neighbors.expect("a timer without neighbors").slot(shard)
+            }
+            Timer::Closed(part) => stack.inet.connections.slot(part),
+        }
+    }
+}
+
+impl Expiry for Stack {
+    fn expire(self: Arc<Self>, key: TimerKey) {
+        let net = Net::of(self);
+        match Timer::of(key.tag()) {
+            Timer::Config => config::expire(&net, key),
+            Timer::Groups => multicast::expire(&net, key),
+            Timer::Netfilter => netfilter::expire(&net),
+            Timer::Neighbors(shard) => neighbor::expire(&net, shard, key),
+            Timer::Closed(part) => tcp::expire(&net, part, key),
+        }
+    }
+}
+
 impl Stack {
     fn new(origin: Origin) -> Stack {
         Stack {
@@ -73,6 +148,15 @@ impl Stack {
     #[inline(never)]
     fn shared(origin: Origin) -> Arc<Stack> {
         Arc::new(Stack::new(origin))
+    }
+
+    /// The one the system starts with.
+    #[inline(never)]
+    fn first() -> Arc<Stack> {
+        Arc::new(Stack {
+            inet: inet::Tables::of_first(),
+            ..Stack::new(Origin::initial(INITIAL))
+        })
     }
 }
 
@@ -117,6 +201,29 @@ pub struct Net(Option<Arc<Stack>>);
 
 impl Net {
     pub const INITIAL: Net = Net(None);
+
+    fn of(stack: Arc<Stack>) -> Net {
+        Net((stack.origin.inode != INITIAL).then_some(stack))
+    }
+
+    #[inline]
+    fn stack(&self) -> &Arc<Stack> {
+        static STACK: Once<Arc<Stack>> = Once::new();
+        match &self.0 {
+            Some(stack) => stack,
+            None => STACK.call_once(Stack::first),
+        }
+    }
+
+    /// Arms `timer`, which may be armed already, for `at`.
+    pub fn arm(&self, at: Instant, timer: Timer) -> TimerKey {
+        timer::arm_as(at, self.stack(), timer.tag(), |stack| timer.slot(stack))
+    }
+
+    /// Takes `timer` back if it is armed.
+    pub fn disarm(&self, timer: Timer) {
+        timer.slot(self).cancel();
+    }
 
     /// Whether it is the one that the system starts with.
     pub fn is_initial(&self) -> bool {
@@ -231,14 +338,7 @@ impl Deref for Net {
 
     #[inline]
     fn deref(&self) -> &Stack {
-        static STACK: Once<Stack> = Once::new();
-        match &self.0 {
-            Some(stack) => stack,
-            None => STACK.call_once(|| Stack {
-                inet: inet::Tables::of_first(),
-                ..Stack::new(Origin::initial(INITIAL))
-            }),
-        }
+        self.stack()
     }
 }
 

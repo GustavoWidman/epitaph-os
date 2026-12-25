@@ -37,7 +37,7 @@ use crate::{
     sched::{
         self, pressure as source,
         stolen_time::plant,
-        timer::{self, Expiry, TimerKey},
+        timer::{self, Expiry, Slot, TimerKey},
         Group, Place, WaitQueue,
     },
     smp,
@@ -1784,10 +1784,14 @@ fn wakes_with_held_kicks() -> TestResult {
             self.heads[turn as usize % 2].notify(PollEvents::IN);
         }
     }
-    struct Pass(Arc<Game>, u32);
+    struct Pass {
+        game: Arc<Game>,
+        next: AtomicU32,
+        slot: Slot,
+    }
     impl Expiry for Pass {
         fn expire(self: Arc<Self>, _: TimerKey) {
-            self.0.pass(self.1);
+            self.game.pass(self.next.load(Ordering::Acquire));
         }
     }
     let mut online = percpu::online().iter();
@@ -1798,6 +1802,11 @@ fn wakes_with_held_kicks() -> TestResult {
     let join = Join::new();
     for (side, cpu) in [one, two].into_iter().enumerate() {
         let game = game.clone();
+        let pass = Arc::new(Pass {
+            game: game.clone(),
+            next: AtomicU32::new(0),
+            slot: Slot::new(),
+        });
         join.spawn_on(only(cpu), move || {
             for turn in (side as u32..ROUNDS).step_by(2) {
                 let is_mine = || (game.turn.load(Ordering::Acquire) >= turn).then_some(());
@@ -1815,7 +1824,8 @@ fn wakes_with_held_kicks() -> TestResult {
                     game.pass(turn + 1);
                     continue;
                 }
-                timer::arm(next, Arc::new(Pass(game.clone(), turn + 1)));
+                pass.next.store(turn + 1, Ordering::Release);
+                timer::arm_in(next, &pass, |pass| &pass.slot);
                 let is_passed = || game.turn.load(Ordering::Acquire) > turn;
                 check(spin_until(is_passed), "a timer did not run")?;
             }
@@ -1914,7 +1924,7 @@ fn shootdown_in_interrupt() -> TestResult {
     /// that waits for it.
     const SILENT: Duration = Duration::from_micros(200);
     const SOON: Duration = Duration::from_micros(50);
-    struct Shoot(VirtAddr);
+    struct Shoot(VirtAddr, Slot);
     impl Expiry for Shoot {
         fn expire(self: Arc<Self>, _: TimerKey) {
             tlb::flush_page(tlb::Scope::Kernel, self.0);
@@ -1948,11 +1958,11 @@ fn shootdown_in_interrupt() -> TestResult {
     join.spawn_on(only(asks), move || {
         // Any address of the kernel does.
         let page = VirtAddr::new(Arc::as_ptr(&rounds) as u64);
-        let shoot = Arc::new(Shoot(page));
+        let shoot = Arc::new(Shoot(page, Slot::new()));
         for round in 1..=ROUNDS {
             let begun = spin_until(|| silent.load(Ordering::Acquire) == round);
             check(begun, "a pinned thread did not go on")?;
-            timer::arm(time::now() + SOON, shoot.clone());
+            timer::arm_in(time::now() + SOON, &shoot, |shoot| &shoot.1);
             tlb::flush_page(tlb::Scope::Kernel, page);
             rounds.store(round, Ordering::Release);
         }

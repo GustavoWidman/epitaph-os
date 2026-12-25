@@ -25,6 +25,7 @@ use abi::{timex::Timex, timex::ADJ_NANO, timex::ADJ_SETOFFSET, Errno};
 use clock::{Steering, FRACTION};
 
 use handover::parts;
+use spin::Once;
 
 use super::{
     instant_of, now, params, raw_params, realtime, steering, Instant, Params, CURRENT, NOMINAL,
@@ -33,10 +34,10 @@ use crate::{
     arch::{CurrentArch, Platform},
     sched::{
         self,
-        timer::{self, Expiry, TimerKey},
+        timer::{self, Expiry, Slot, TimerKey},
         Task,
     },
-    sync::IrqSpinLock,
+    sync::{IrqSpinLock, IrqSpinLockGuard},
     vdso,
 };
 
@@ -66,6 +67,12 @@ static STATE: IrqSpinLock<State> = IrqSpinLock::new(State {
     next: None,
     is_held: false,
 });
+
+fn lock() -> IrqSpinLockGuard<'static, State> {
+    // Made before, as under the lock nothing can wait for memory.
+    second();
+    STATE.lock()
+}
 
 /// How often the clock was set.
 static SETS: AtomicU64 = AtomicU64::new(0);
@@ -170,7 +177,8 @@ impl State {
         if self.steering.is_busy() && self.next.is_none() {
             let into = Duration::from_nanos(realtime().subsec_nanos().into());
             let at = now() + (Duration::from_secs(1) - into);
-            self.next = Some(timer::arm(at, Arc::new(Second)));
+            let second = second();
+            self.next = Some(timer::arm_in(at, second, |second| &second.0));
         }
     }
 
@@ -189,12 +197,19 @@ impl State {
 }
 
 /// The start of a second on the wall clock, while the steering wants it.
-struct Second;
+#[derive(Default)]
+struct Second(Slot);
+
+/// The one there is.
+fn second() -> &'static Arc<Second> {
+    static SECOND: Once<Arc<Second>> = Once::new();
+    SECOND.call_once(Arc::default)
+}
 
 impl Expiry for Second {
     fn expire(self: Arc<Self>, key: TimerKey) {
         let leapt = {
-            let mut state = STATE.lock();
+            let mut state = lock();
             if state.next != Some(key) {
                 return;
             }
@@ -212,7 +227,7 @@ impl Expiry for Second {
 /// or if it reports that it set the clock.
 fn change<R>(change: impl FnOnce(&mut State) -> Result<(R, bool), Errno>) -> Result<R, Errno> {
     let (result, set) = {
-        let mut state = STATE.lock();
+        let mut state = lock();
         let leapt = state.advance();
         match change(&mut state) {
             Ok((result, set)) => (Ok(result), set || leapt),
@@ -230,13 +245,13 @@ fn change<R>(change: impl FnOnce(&mut State) -> Result<(R, bool), Errno>) -> Res
 pub struct Held(());
 
 pub fn hold() -> Held {
-    STATE.lock().is_held = true;
+    lock().is_held = true;
     Held(())
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        STATE.lock().is_held = false;
+        lock().is_held = false;
         go_on();
     }
 }
@@ -249,7 +264,7 @@ pub fn go_on() {
 /// The clocks and what steers them, as the next kernel goes on with them. It
 /// stays right for as long as they are held.
 pub fn recorded() -> parts::Clock {
-    let state = STATE.lock();
+    let state = lock();
     let Params {
         base_ticks,
         base_nanos,
@@ -276,7 +291,7 @@ pub(super) fn steer_as(left: &parts::Steering) -> bool {
     if !steering.is_sound() {
         return false;
     }
-    let mut state = STATE.lock();
+    let mut state = lock();
     state.gain = steering.gain();
     state.armed_gain = state.gain;
     state.steering = steering;
@@ -293,7 +308,7 @@ pub fn is_settable(wall: Duration) -> bool {
 /// one.
 pub fn tell_vdso() {
     // Whoever changes the clock holds this.
-    let _state = STATE.lock();
+    let _state = lock();
     vdso::update(params());
 }
 
@@ -346,7 +361,7 @@ pub fn atomic_time() -> Duration {
 }
 
 pub fn atomic_offset() -> Duration {
-    let seconds = STATE.lock().steering.tai();
+    let seconds = lock().steering.tai();
     Duration::from_secs(u64::try_from(seconds).unwrap_or(0))
 }
 

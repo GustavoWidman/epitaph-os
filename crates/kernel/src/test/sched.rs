@@ -738,12 +738,12 @@ fn no_yield_while_blocked() -> TestResult {
 /// Timers beyond those a CPU keeps at hand run in order, and those taken back
 /// do not.
 fn many_timers() -> TestResult {
-    #[derive(Default)]
-    struct Log(IrqSpinLock<Vec<TimerKey>>);
+    type Log = IrqSpinLock<Vec<TimerKey>>;
+    struct Timer(Slot, Arc<Log>);
 
-    impl Expiry for Log {
+    impl Expiry for Timer {
         fn expire(self: Arc<Self>, key: TimerKey) {
-            self.0.lock().push(key);
+            self.1.lock().push(key);
         }
     }
 
@@ -760,24 +760,24 @@ fn many_timers() -> TestResult {
         loop {
             let log = Arc::new(Log::default());
             let start = time::now() + slack;
-            let armed: Vec<TimerKey> = (0..TIMERS)
+            let armed: Vec<(TimerKey, Arc<Timer>)> = (0..TIMERS)
                 .map(|at| {
                     let delay = Duration::from_micros(at * 7919 % TIMERS * 20);
-                    timer::arm(start + delay, log.clone())
+                    let timer = Arc::new(Timer(Slot::new(), log.clone()));
+                    let key = timer::arm_in(start + delay, &timer, |timer| &timer.0);
+                    (key, timer)
                 })
                 .collect();
             let mut kept = Vec::new();
             let mut missing = false;
-            for (at, key) in armed.into_iter().enumerate() {
+            for (at, (key, timer)) in armed.iter().enumerate() {
                 match at % 3 {
-                    0 => missing |= !timer::cancel(key),
-                    _ => kept.push(key),
+                    0 => missing |= !timer.0.cancel(),
+                    _ => kept.push(*key),
                 }
             }
             if time::now() >= start {
-                for &key in &kept {
-                    timer::cancel(key);
-                }
+                armed.iter().for_each(|(_, timer)| _ = timer.0.cancel());
                 check(slack < Duration::from_secs(1), "arming took over a second")?;
                 slack *= 2;
                 continue;
@@ -785,8 +785,9 @@ fn many_timers() -> TestResult {
             check(!missing, "an armed timer was not there")?;
             kept.sort_by_key(|key| key.deadline());
             sched::sleep(slack + SPREAD + Duration::from_millis(28));
-            let ran = log.0.lock().clone();
-            check(!kept.iter().any(|&key| timer::cancel(key)), "one never ran")?;
+            let ran = log.lock().clone();
+            let is_left = armed.iter().any(|(_, timer)| timer.0.cancel());
+            check(!is_left, "one never ran")?;
             return check(ran == kept, "they ran out of order");
         }
     })?;
@@ -794,12 +795,13 @@ fn many_timers() -> TestResult {
 }
 
 /// Timers in slots run in the order of their deadlines, those with one deadline
-/// in the order they were armed, and among those without a slot. One that is
+/// in the order they were armed. An object may have two of them. One that is
 /// armed again, here or on another CPU, runs only at its last deadline.
 fn timers_in_slots() -> TestResult {
     type Log = IrqSpinLock<Vec<TimerKey>>;
     struct Timer {
         slot: Slot,
+        other: Slot,
         log: Arc<Log>,
     }
 
@@ -814,8 +816,8 @@ fn timers_in_slots() -> TestResult {
     let log = Arc::new(Log::default());
     let timers: Vec<_> = (0..TIMERS)
         .map(|_| {
-            let (slot, log) = (Slot::new(), log.clone());
-            Arc::new(Timer { slot, log })
+            let (slot, other, log) = (Slot::new(), Slot::new(), log.clone());
+            Arc::new(Timer { slot, other, log })
         })
         .collect();
     let arm = |timer: &Arc<Timer>, at| timer::arm_in(at, timer, |timer| &timer.slot);
@@ -847,7 +849,10 @@ fn timers_in_slots() -> TestResult {
                 match at % 3 {
                     0 => are_there &= timer.slot.cancel() && !timer.slot.cancel(),
                     1 => kept.push(key),
-                    _ => kept.extend([key, timer::arm(at_time, timer.clone())]),
+                    _ => {
+                        let other = timer::arm_as(at_time, timer, 7, |timer| &timer.other);
+                        kept.extend([key, other]);
+                    }
                 }
             }
             let is_in_time = time::now() < start;
@@ -860,6 +865,7 @@ fn timers_in_slots() -> TestResult {
             // Those armed first come first in this too.
             kept.sort_by_key(|key| key.deadline());
             check(are_there, "an armed timer was not there")?;
+            // A key has the tag too.
             check(ran == kept, "they ran out of order, or not once")
         })?;
         join.wait(1)?;
@@ -1131,7 +1137,7 @@ fn disk_wait_time() -> TestResult {
 /// not as time of the CPU with a task or without one.
 fn interrupt_time() -> TestResult {
     const WORK: Duration = Duration::from_millis(20);
-    struct Spin;
+    struct Spin(Slot);
     impl Expiry for Spin {
         fn expire(self: Arc<Self>, _: TimerKey) {
             let end = time::now() + WORK;
@@ -1146,7 +1152,8 @@ fn interrupt_time() -> TestResult {
         let cpu = percpu::this();
         let work = WORK.as_nanos() as u64;
         let (before, start) = (sched::cpu_times(cpu), time::now());
-        timer::arm(start + Duration::from_millis(10), Arc::new(Spin));
+        let spin = Arc::new(Spin(Slot::new()));
+        timer::arm_in(start + Duration::from_millis(10), &spin, |spin| &spin.0);
         sched::sleep(SLEEP);
         // The clock counts until the thread gives the CPU away.
         sched::sleep(Duration::from_millis(1));
@@ -1272,7 +1279,7 @@ fn robbed_within(group: &Arc<Group>) -> TestResult {
 /// Time that the host took while the CPU had nothing to run is not idle time.
 fn stolen_idle_time() -> TestResult {
     const STOLEN: Duration = Duration::from_millis(20);
-    struct Rob;
+    struct Rob(Slot);
     impl Expiry for Rob {
         fn expire(self: Arc<Self>, _: TimerKey) {
             plant::stolen(STOLEN.as_nanos() as u64);
@@ -1287,7 +1294,8 @@ fn stolen_idle_time() -> TestResult {
             times.idle + times.iowait
         };
         let (start, before) = (time::now(), idle());
-        timer::arm(start + STOLEN * 2, Arc::new(Rob));
+        let rob = Arc::new(Rob(Slot::new()));
+        timer::arm_in(start + STOLEN * 2, &rob, |rob| &rob.0);
         sched::sleep(STOLEN * 3);
         let idle = idle() - before;
         let passed = time::now().saturating_duration_since(start).as_nanos() as u64;

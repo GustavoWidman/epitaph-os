@@ -378,9 +378,9 @@ impl FileOps for TimerFd {
 
     /// The armed timer holds the file's object; closing it stops the timer.
     fn release(&self, _file: &OpenFile) {
-        if let Some(key) = self.state.lock().armed.take() {
-            timer::cancel(key);
-        }
+        let mut state = self.state.lock();
+        state.armed = None;
+        self.slot.cancel();
     }
 
     /// Takes one snapshot of the settings and unread count for fdinfo.

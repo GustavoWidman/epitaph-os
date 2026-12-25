@@ -176,6 +176,8 @@ pub struct Peer {
     pub shake: Link<Peer>,
     received: AtomicU64,
     sent: AtomicU64,
+    /// For the timer that `state` has the key of.
+    slot: timer::Slot,
 }
 
 /// What is to be told of a peer besides its keys.
@@ -210,6 +212,7 @@ impl Peer {
             shake: Link::default(),
             received: AtomicU64::new(0),
             sent: AtomicU64::new(0),
+            slot: timer::Slot::new(),
         })
     }
 
@@ -630,9 +633,7 @@ impl Peer {
         if state.armed.is_some_and(|armed| armed.deadline() <= next) {
             return;
         }
-        if let Some(armed) = state.armed.replace(timer::arm(next, self.clone())) {
-            timer::cancel(armed);
-        }
+        state.armed = Some(timer::arm_in(next, self, |peer| &peer.slot));
     }
 
     /// The interface came up.
@@ -701,12 +702,12 @@ impl Peer {
 
     /// Takes the peer out of use for good.
     pub fn end(&self) {
-        let armed = {
+        {
             let mut state = self.state.lock();
             state.gone = true;
-            state.armed.take()
-        };
-        armed.map(timer::cancel);
+            state.armed = None;
+        }
+        self.slot.cancel();
         self.stop();
     }
 }

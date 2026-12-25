@@ -37,7 +37,7 @@ use crate::{
     cmdline, percpu,
     sched::{
         self,
-        timer::{self, Expiry, TimerKey},
+        timer::{self, Expiry, Slot, TimerKey},
         WaitQueue,
     },
     sync::{relax, IrqSpinLock, IrqSpinLockGuard},
@@ -537,8 +537,8 @@ pub(crate) fn deliver() {
     };
     if wants_timer {
         static WATCH: Once<Arc<Watch>> = Once::new();
-        let watch = WATCH.call_once(|| Arc::new(Watch)).clone();
-        timer::arm(time::now() + LOOK, watch);
+        let watch = WATCH.call_once(|| Arc::new(Watch::default()));
+        watch.arm(LOOK);
     }
     if is_awaited {
         terminal::console::sent();
@@ -547,14 +547,21 @@ pub(crate) fn deliver() {
 
 /// The timer that looks whether interrupts come while there is something to
 /// send, and sends in place of those that do not.
-struct Watch;
+#[derive(Default)]
+struct Watch(Slot);
+
+impl Watch {
+    fn arm(self: &Arc<Self>, wait: Duration) {
+        timer::arm_in(time::now() + wait, self, |watch| &watch.0);
+    }
+}
 
 impl Expiry for Watch {
     fn expire(self: Arc<Self>, _: TimerKey) {
         let (sender, next, is_awaited) = {
             // A CPU that hangs with the port is not to take this one along.
             let Some(_port) = PORT.try_lock() else {
-                timer::arm(time::now() + PACE, self);
+                self.arm(PACE);
                 return;
             };
             let served = SERVED.load(Ordering::Relaxed);
@@ -584,7 +591,7 @@ impl Expiry for Watch {
             WORK.wake_one();
         }
         if let Some(next) = next {
-            timer::arm(time::now() + next, self);
+            self.arm(next);
         }
         if is_awaited {
             terminal::console::sent();

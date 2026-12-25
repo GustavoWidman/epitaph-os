@@ -387,7 +387,7 @@ impl Starving {
         for group in self.0.iter().flat_map(Group::limits) {
             if group.budget.lock().pool.is_starving() {
                 // One that is armed here has not run yet and does for this too.
-                sched.insert_free(now, group, |group| &group.parts[cpu].returns);
+                sched.insert_free(now, group, 0, |group| &group.parts[cpu].returns);
             }
         }
     }

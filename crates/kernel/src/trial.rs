@@ -20,13 +20,17 @@
 
 use alloc::{format, string::String, sync::Arc};
 use core::{
-    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
+use spin::Once;
+
 use crate::{
-    cmdline, console, fatal, percpu, power,
-    sched::timer::{self, Expiry, TimerKey},
+    cmdline, console, fatal,
+    percpu::{self, PerCpu, MAX_CPUS},
+    power, sched,
+    sched::timer::{self, Expiry, Slot, TimerKey},
     time::{self, Instant},
 };
 
@@ -41,11 +45,10 @@ pub(crate) struct Limit {
     /// In nanoseconds of the monotonic clock, or 0 for none. The lowest bit
     /// says that the grace is used up.
     deadline: AtomicU64,
-    /// Changes when the CPUs have to watch from anew. What they armed before
-    /// that ends by itself.
-    round: AtomicU32,
     grace: Option<Duration>,
     reason: &'static str,
+    /// The timer of each CPU that watches.
+    watchers: [Once<Arc<Watcher>>; MAX_CPUS],
 }
 
 const GRANTED: u64 = 1;
@@ -54,9 +57,9 @@ impl Limit {
     pub(crate) const fn new(grace: Option<Duration>, reason: &'static str) -> Limit {
         Limit {
             deadline: AtomicU64::new(0),
-            round: AtomicU32::new(0),
             grace,
             reason,
+            watchers: [const { Once::new() }; MAX_CPUS],
         }
     }
 
@@ -69,11 +72,7 @@ impl Limit {
             _ => (now + Duration::from_secs(seconds.into())).as_nanos() & !GRANTED,
         };
         let old = self.deadline.swap(new, Ordering::AcqRel);
-        let is_missed = new != 0 && (old == 0 || new < old);
-        if is_missed {
-            self.round.fetch_add(1, Ordering::AcqRel);
-        }
-        is_missed
+        new != 0 && (old == 0 || new < old)
     }
 
     /// When to look again, if ever.
@@ -114,40 +113,50 @@ impl Limit {
 
     /// Has the calling CPU look once the time is up.
     fn watch(&'static self) {
-        if let Some(deadline) = self.next() {
-            timer::arm(deadline, Arc::new(self.watcher()));
-        }
+        let cpu = percpu::this();
+        self.watcher(cpu).arm(cpu);
     }
 
     fn watch_everywhere(&'static self) {
-        if let Some(deadline) = self.next() {
-            timer::arm_everywhere(deadline, || Arc::new(self.watcher()));
+        for cpu in percpu::all() {
+            self.watcher(cpu).arm(cpu);
         }
+        // Each sets its own timer for what it has.
+        sched::rearm_timers();
     }
 
-    fn watcher(&'static self) -> Watcher {
-        Watcher {
-            limit: self,
-            round: self.round.load(Ordering::Acquire),
-        }
+    fn watcher(&'static self, cpu: &PerCpu) -> &'static Arc<Watcher> {
+        let new = || {
+            let slot = Slot::new();
+            Arc::new(Watcher { limit: self, slot })
+        };
+        self.watchers[cpu.id].call_once(new)
     }
 }
 
 /// The timer of one CPU that looks at a limit.
 struct Watcher {
     limit: &'static Limit,
-    round: u32,
+    slot: Slot,
+}
+
+impl Watcher {
+    /// Has `cpu`, whose watcher it is, look at the time that the limit says.
+    fn arm(self: &Arc<Self>, cpu: &PerCpu) {
+        let mut armed = None;
+        // Another CPU may set an earlier one and arm this for that before it is
+        // armed here for the last.
+        while let Some(deadline) = self.limit.next().filter(|&next| armed != Some(next)) {
+            timer::arm_on(cpu, deadline, self, |watcher| &watcher.slot);
+            armed = Some(deadline);
+        }
+    }
 }
 
 impl Expiry for Watcher {
     fn expire(self: Arc<Self>, _: TimerKey) {
-        if self.limit.round.load(Ordering::Acquire) != self.round {
-            return;
-        }
         self.limit.look();
-        if let Some(deadline) = self.limit.next() {
-            timer::arm(deadline, self);
-        }
+        self.arm(percpu::this());
     }
 }
 

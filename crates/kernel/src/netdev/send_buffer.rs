@@ -15,7 +15,7 @@ use super::socket::WRITABLE;
 use crate::{
     poll::Head,
     process::signal::Restart,
-    sched::timer::{self, Expiry, TimerKey},
+    sched::timer::{self, Expiry, Slot, TimerKey},
     time,
 };
 
@@ -26,19 +26,22 @@ pub struct SendBuffer {
 }
 
 /// Those who watch the socket.
-struct Waiters(Arc<Head>);
+struct Waiters {
+    head: Arc<Head>,
+    slot: Slot,
+}
 
 impl charge::Sender for Waiters {
     /// Packets are dropped under locks that a watcher may take, so a timer
     /// that is due at once tells them.
     fn has_room(self: Arc<Self>) {
-        timer::arm(time::now(), self);
+        timer::arm_in(time::now(), &self, |waiters| &waiters.slot);
     }
 }
 
 impl Expiry for Waiters {
     fn expire(self: Arc<Self>, _key: TimerKey) {
-        self.0.notify(WRITABLE);
+        self.head.notify(WRITABLE);
     }
 }
 
@@ -46,7 +49,10 @@ impl SendBuffer {
     /// The buffer of the socket whose watchers `head` has.
     pub fn new(head: &Arc<Head>) -> SendBuffer {
         SendBuffer {
-            waiters: Arc::new(Waiters(head.clone())),
+            waiters: Arc::new(Waiters {
+                head: head.clone(),
+                slot: Slot::new(),
+            }),
             memory: Once::new(),
         }
     }
@@ -96,7 +102,7 @@ impl SendBuffer {
             let deadline = *deadline.get_or_insert_with(until);
             let restart = Restart::unless_timed(deadline);
             let ready = || ready().then_some(());
-            let waited = self.waiters.0.wait(WRITABLE, deadline, restart, ready)?;
+            let waited = self.waiters.head.wait(WRITABLE, deadline, restart, ready)?;
             waited.ok_or(Errno::EAGAIN)?;
         }
         Ok(())
