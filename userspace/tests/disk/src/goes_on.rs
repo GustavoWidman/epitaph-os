@@ -15,9 +15,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use cases::fail;
 use cases::identity::{expect, must};
-use cases::memory::{Region, MADV_DONTNEED, MAP_PRIVATE};
+use cases::memory::{Region, MADV_DONTNEED, MAP_PRIVATE, MAP_SHARED};
 use cases::pty::{self, TIOCGSID, TIOCSCTTY};
-use cases::raw::{call, Sys, EBUSY};
+use cases::raw::{call, Sys, EBUSY, ENOMEM};
 use cases::signals::{self, Taken};
 use cases::sys;
 use disk::kexec::CMD_KEXEC;
@@ -53,11 +53,89 @@ fn go_on() -> ! {
             refuse();
         }
         state.pass_to_next(number);
+        next::look_at_count();
         say(&format!("goes on under kernel {number}"));
     }
+    // That kernel leaves the one after it no page more than it counted.
+    next.load_with(KERNELS + 1, "epitaph.handover=tight");
+    squeeze();
+    next.load(KERNELS + 2);
+    let shared = Shared::new();
+    expect(next::reboot(), Ok(0), "leaving the next kernel little");
+    next::look_at_count();
+    shared.check();
+    say("goes on where the kernel has as much memory as the last one counted");
     say(&format!("the program went on under {KERNELS} kernels"));
     loop {
         thread::park();
+    }
+}
+
+/// Memory that the program may share with others. The kernel has a list of its
+/// pages, which it makes anew.
+struct Shared(Region);
+
+impl Shared {
+    /// 1 GiB.
+    const PAGES: usize = 1 << 18;
+
+    fn new() -> Shared {
+        let pages = Region::anonymous(Self::PAGES, MAP_SHARED);
+        for page in 0..Self::PAGES {
+            // SAFETY: the page is its own.
+            unsafe { pages.page(page).cast::<u64>().write_volatile(word(page)) };
+        }
+        Shared(pages)
+    }
+
+    fn check(&self) {
+        for page in 0..Self::PAGES {
+            // SAFETY: the page is its own.
+            let found = unsafe { self.0.page(page).cast::<u64>().read_volatile() };
+            expect(found, word(page), "a page of shared memory");
+        }
+    }
+}
+
+/// Goes on with as much memory in use as there can be: with more the kernel
+/// has none to write down what it leaves, and says so.
+fn squeeze() {
+    /// In pages. The small ones come last, and go first.
+    const PIECES: [usize; 2] = [1024, 4];
+    const MADV_POPULATE_WRITE: c_int = 23;
+    // Its own memory is there before it takes all of the machine's.
+    let mut pieces: Vec<(Region, usize)> = Vec::with_capacity(16384);
+    for len in PIECES {
+        loop {
+            let piece = Region::anonymous(len, MAP_PRIVATE);
+            let result = piece.advise(0..len, MADV_POPULATE_WRITE);
+            if result == Err(ENOMEM) {
+                break;
+            }
+            must(result, "MADV_POPULATE_WRITE");
+            (0..len).for_each(|page| piece.set(page, (pieces.len() + page) as u8));
+            pieces.push((piece, len));
+        }
+    }
+    let all = pieces.len();
+    loop {
+        match next::reboot() {
+            Ok(_) => break,
+            Err(ENOMEM) if pieces.pop().is_some() => {}
+            Err(other) => fail(format!("with memory in use it says {other}")),
+        }
+    }
+    let used: usize = pieces.iter().map(|(_, len)| len * PAGE).sum();
+    say(&format!(
+        "goes on with {} KiB more in use, after {} times no",
+        used >> 10,
+        all - pieces.len()
+    ));
+    expect(pieces.len() < all, true, "there was a no");
+    for (number, (piece, len)) in pieces.iter().enumerate() {
+        for page in 0..*len {
+            expect(piece.get(page), (number + page) as u8, "a page in use");
+        }
     }
 }
 

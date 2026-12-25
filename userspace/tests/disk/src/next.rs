@@ -6,6 +6,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -79,9 +80,15 @@ impl Next {
 
     /// Loads the `number`th, which programs go on under.
     pub fn load(&self, number: u32) {
+        self.load_with(number, "");
+    }
+
+    /// The same, with `options` for that kernel alone.
+    pub fn load_with(&self, number: u32, options: &str) {
         // The root is another kernel's, and has what that one was loaded with.
         must(fs::write(INITRAMFS, &self.archive), "writing an initramfs");
-        load(BUILDS[number as usize % 2], self.line.trim(), KEEP_PROGRAMS);
+        let line = format!("{} {options}", self.line.trim());
+        load(BUILDS[number as usize % 2], line.trim(), KEEP_PROGRAMS);
     }
 }
 
@@ -138,6 +145,37 @@ pub fn with_proc<T>(look: impl FnOnce() -> T) -> T {
     let seen = look();
     must(call(Sys::umount2, [at(&place), 0]), "unmounting /proc");
     seen
+}
+
+/// Fails if the kernel took more memory to make its programs than the last
+/// one counted, which its log says.
+pub fn look_at_count() {
+    const O_NONBLOCK: i32 = 0o4000;
+    let mut options = OpenOptions::new();
+    let log = options
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open("/dev/kmsg");
+    let mut log = must(log, "/dev/kmsg");
+    let mut text = [0; 4096];
+    // It ends with `EAGAIN`.
+    while let Ok(len) = log.read(&mut text) {
+        let line = String::from_utf8_lossy(&text[..len]);
+        let Some((_, memory)) = line.split_once(" us and ") else {
+            continue;
+        };
+        let words: Vec<&str> = memory.split(' ').collect();
+        let [took, "of", counted, ..] = words[..] else {
+            continue;
+        };
+        let [took, counted] = [took, counted].map(|kib| must(kib.parse::<u64>(), "a number"));
+        say(&format!("the programs took {took} KiB of {counted}"));
+        if took > counted {
+            fail("the last kernel counted too little");
+        }
+        return;
+    }
+    fail("the kernel does not say what it took");
 }
 
 /// What the kernel says of a program and the machine. It takes no memory to

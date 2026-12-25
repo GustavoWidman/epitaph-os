@@ -19,18 +19,20 @@ use epitaph_boot::{
 use handover::{
     bitmap, copied_frames,
     page::{self, Handover, Piece, Place, LISTED},
-    parts::RunMarks,
+    parts::{Run, RunMarks},
     section::{Sink, Sum},
-    Record, Surroundings, Why,
+    Costs, Record, Surroundings, Why,
 };
 
 use super::{
     kept::{frames_of, Kept},
     memory::{list_of, Memory, Supply},
 };
+#[cfg(feature = "handover")]
+use crate::cmdline;
 use crate::{
     log,
-    mm::{self, left, user, PhysAddr, PAGE_SIZE, USER_END},
+    mm::{self, left, stack::TASK_STACK_PAGES, user, PhysAddr, PAGE_SIZE, USER_END},
     process::Mm,
     sched::reschedule_if_needed,
 };
@@ -38,9 +40,34 @@ use crate::{
 const PAGE: u64 = PAGE_SIZE as u64;
 const WORD: usize = size_of::<u64>();
 
-/// How many times the length of the record the next kernel needs to read it: it
-/// has the bytes and what they say at once.
-const READING: u64 = 2;
+/// How many times the length of the record the next kernel needs to read it. It
+/// has the bytes and what they say at once, the pages take a seventh more than
+/// their bytes, and a large block may be twice as long as what is in it.
+const READING: u64 = 5;
+
+/// How many pages a kernel takes to make the programs in `record`, which has
+/// been read.
+pub fn pages_to_make(record: &Record) -> u64 {
+    let bytes = record.bytes_to_go_on(&Costs {
+        once: 64 * PAGE,
+        // The stack, and what the kernel and the CPU keep of the thread.
+        thread: (TASK_STACK_PAGES as u64 + 3) * PAGE,
+        process: 16 * PAGE,
+        mapping: 256,
+        file: 1024,
+        descriptor: 40,
+        // They and the pages of files are in one block, which may be twice as
+        // long.
+        group: 2 * size_of::<u32>() as u64,
+        signal: 256,
+        run: 2 * size_of::<Run>() as u64,
+        // A node of the tree has 7 of them, and takes 224 bytes. Those above it
+        // add a fifth.
+        shared_page: 48,
+        table: PAGE,
+    });
+    bytes.div_ceil(PAGE)
+}
 
 /// A record that has a reference to each frame that it names, and the address
 /// spaces that those are from.
@@ -85,6 +112,23 @@ impl Drop for Holding {
     }
 }
 
+/// The memory of the next kernel.
+pub struct Room {
+    /// The frames that it is not in itself, by number.
+    pub frames: Vec<Range<u64>>,
+    /// How many of them it takes before it goes on with programs.
+    pub own: u64,
+}
+
+impl Room {
+    fn pages(&self) -> u64 {
+        self.frames
+            .iter()
+            .map(|frames| frames.end - frames.start)
+            .sum()
+    }
+}
+
 /// Everything that the next kernel reads. It gives all of it back when it is
 /// dropped, and then all is as if it had not been.
 pub struct Programs {
@@ -96,9 +140,9 @@ pub struct Programs {
 
 impl Programs {
     /// Writes `holding` and what leads to it, and `page` last. Reads all of it
-    /// again as the next kernel will. That one finds `usable` pages, those of
-    /// the programs among them.
-    pub fn leave(holding: Holding, page: &mut Memory, usable: u64) -> Result<Self, Errno> {
+    /// again as the next kernel will. That one has `room` for them, which
+    /// the pages that they have are a part of.
+    pub fn leave(holding: Holding, page: &mut Memory, room: &Room) -> Result<Self, Errno> {
         let (record, record_sum) = write_record(holding.record())?;
         let mut bitmap = Bitmap::new(frames_end())?;
         let lists = [list(&record)?, list(&bitmap.memory)?];
@@ -112,15 +156,24 @@ impl Programs {
         // It could not refuse any more.
         let kept = holding.frames().chain(own.iter().cloned());
         let kept: u64 = kept.map(|frames| frames.end - frames.start).sum();
-        if usable.saturating_sub(kept) < (READING * record_sum.len).div_ceil(PAGE) {
+        let needs = (READING * record_sum.len).div_ceil(PAGE) + pages_to_make(holding.record());
+        let left = room.pages().saturating_sub(room.own + kept);
+        if left < needs {
             log!(
                 Error,
-                "Epitaph cannot leave its programs: no memory to read them again"
+                "Epitaph cannot leave its programs: the next kernel needs {} KiB for them and has {}",
+                needs * PAGE / 1024,
+                left * PAGE / 1024
             );
             return Err(Errno::ENOMEM);
         }
         for frames in holding.frames().chain(own) {
             bitmap.mark(frames)?;
+        }
+        // For a test that what it needs is enough.
+        #[cfg(feature = "handover")]
+        if cmdline::value("epitaph.handover") == Some("tight") {
+            bitmap.mark_last(&room.frames, left - needs)?;
         }
         let place = |list: &Memory, sum| Place {
             sum,
@@ -283,6 +336,23 @@ impl Bitmap {
                 u64::from_le_bytes(words[index % (PAGE_SIZE / WORD)]) & bits != 0
             })
         })
+    }
+
+    /// Marks as many as `count` of the `frames` that have none, from the last
+    /// one on.
+    #[cfg(feature = "handover")]
+    fn mark_last(&mut self, frames: &[Range<u64>], count: u64) -> Result<(), Errno> {
+        let mut left = count;
+        for frame in frames.iter().rev().flat_map(|frames| frames.clone().rev()) {
+            if left == 0 {
+                break;
+            }
+            if !self.has(frame) {
+                self.mark(frame..frame + 1)?;
+                left -= 1;
+            }
+        }
+        Ok(())
     }
 
     /// Fails if one of the frames has a mark already: it would have two

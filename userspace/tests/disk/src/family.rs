@@ -658,6 +658,7 @@ fn go_on() -> ! {
             "the next kernel took {} ms",
             (after - before).as_millis()
         ));
+        next::look_at_count();
         with_proc(|| waiters.iter_mut().for_each(|it| it.looks[1].take_asleep()));
         for waiter in &waiters {
             let [before, after] = &waiter.looks;
