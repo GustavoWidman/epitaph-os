@@ -1,7 +1,7 @@
 use abi::Errno;
 use autofs::{
     packet::Requester,
-    requests::New,
+    requests::{New, Requests},
     state::{Place, State, Step, There, Visit},
 };
 
@@ -83,7 +83,7 @@ fn all_who_come_wait_for_one_request() {
     assert_eq!(state.requests.answer_to(1), None);
     answer(&mut state, &mut place, 4, 1, Ok(()));
     assert_eq!(state.requests.answer_to(1), Some(Ok(())));
-    assert_eq!(place.owner(), USER);
+    assert_eq!(place.owner, USER);
     assert_eq!(arrive(&mut state, COVERED, 5), Step::Enter);
 }
 
@@ -115,7 +115,7 @@ fn a_failure_reaches_who_waits_and_the_next_asks_again() {
     let (mut state, mut place) = (State::new(), Place::new(0));
     arrive(&mut state, WANTED, 1);
     answer(&mut state, &mut place, 1, 1, Err(Errno::ENODEV));
-    assert_eq!(place.owner(), (0, 0));
+    assert_eq!(place.owner, (0, 0));
     assert_eq!(arrive(&mut state, WANTED, 2), Step::Ask(2));
     // Who slept through that still hears of theirs.
     answer(&mut state, &mut place, 3, 2, Ok(()));
@@ -239,4 +239,26 @@ fn who_is_below_waits_too_while_all_of_it_goes() {
     let mut expire = |now| state.expire(&mut leaf, b"tree/one", now, 2, false, || new(5));
     assert_eq!(expire(3 * SECOND), Err(Errno::EAGAIN));
     assert_eq!(expire(4 * SECOND), Ok(Step::Ask(5)));
+}
+
+/// The daemon comes back with its open files, after the autofs.
+#[test]
+fn a_state_goes_on_once_its_daemon_is_there() {
+    let (mut state, _) = mounted(0);
+    let elsewhere = Visit {
+        name: b"elsewhere",
+        ..WANTED
+    };
+    assert_eq!(arrive(&mut state, elsewhere, 2), Step::Ask(2));
+    state.requests.to_write(2);
+    state.requests.written(2, true);
+    let mut requests = Requests::default();
+    let sent = state.requests.sent_after(0).unwrap();
+    requests.go_on(sent, sent.token);
+    assert_eq!(state.requests.sent_after(sent.token), None);
+    let mut state = State::arrived(requests, state.timeout());
+    assert_eq!((state.has_daemon(), state.timeout()), (false, 10));
+    assert_eq!(state.gain_daemon(), Ok(()));
+    assert_eq!(arrive(&mut state, elsewhere, 3), Step::Wait(2));
+    assert_eq!(arrive(&mut state, WANTED, 3), Step::Ask(3));
 }

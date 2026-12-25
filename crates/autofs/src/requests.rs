@@ -33,6 +33,18 @@ pub struct New<S> {
     pub signal: S,
 }
 
+/// A request that the daemon works on, for another kernel to go on with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sent<'a> {
+    pub token: u32,
+    pub kind: Kind,
+    pub name: &'a [u8],
+    pub user: u32,
+    pub owner: (u32, u32),
+    /// How many wait with it.
+    pub visitors: usize,
+}
+
 pub struct Request<S> {
     pub kind: Kind,
     pub name: Vec<u8>,
@@ -43,6 +55,9 @@ pub struct Request<S> {
     stage: Stage,
     /// How many wait with it.
     visitors: usize,
+    /// How many of the daemon wait with it once they make their call again.
+    /// They could not find it by its name, as it keeps others from that.
+    returning: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +167,7 @@ impl<S: Clone> Requests<S> {
             signal: new.signal,
             stage,
             visitors: 1,
+            returning: 0,
         };
         self.names.insert(name.to_vec(), new.token);
         self.all.insert(new.token, request);
@@ -179,6 +195,57 @@ impl<S: Clone> Requests<S> {
             }
             _ => self.end(token, Ok(()))?.next,
         }
+    }
+
+    /// Of those that the daemon works on, the one with the next token after
+    /// `last`. Whoever waits with another makes a new one under the next kernel.
+    pub fn sent_after(&self, last: u32) -> Option<Sent<'_>> {
+        let mut later = self.all.range((Bound::Excluded(last), Bound::Unbounded));
+        let sent = later.find(|(_, request)| request.stage == Stage::Written);
+        sent.map(|(&token, request)| Sent {
+            token,
+            kind: request.kind,
+            name: &request.name,
+            user: request.user,
+            owner: request.owner,
+            visitors: request.visitors,
+        })
+    }
+
+    /// Goes on with one that another kernel sent, for a name that has none.
+    /// Those who wait are yet to come again.
+    pub fn go_on(&mut self, sent: Sent<'_>, signal: S) {
+        if sent.kind == Kind::Missing {
+            self.places += 1;
+            self.with_user(sent.user, |user| user.places += 1);
+        }
+        let request = Request {
+            kind: sent.kind,
+            name: sent.name.to_vec(),
+            // Only the packet says it.
+            requester: Requester::default(),
+            owner: sent.owner,
+            user: sent.user,
+            signal,
+            stage: Stage::Written,
+            visitors: 0,
+            returning: match sent.kind {
+                Kind::Missing => 0,
+                Kind::Expire => sent.visitors,
+            },
+        };
+        self.names.insert(sent.name.to_vec(), sent.token);
+        self.all.insert(sent.token, request);
+    }
+
+    /// Has someone wait again for a mount to expire, as they did under the last
+    /// kernel, if somebody has yet to. Returns the token.
+    pub fn return_to_expiry(&mut self) -> Option<u32> {
+        let mut all = self.all.iter_mut();
+        let (&token, request) = all.find(|(_, request)| request.returning > 0)?;
+        request.returning -= 1;
+        request.visitors += 1;
+        Some(token)
     }
 
     /// The signal of the one with `token`.

@@ -215,3 +215,90 @@ fn an_expiry_is_for_all_that_is_below() {
         assert!(!is_near(name), "{name}");
     }
 }
+
+/// The requests that the daemon works on, under another kernel.
+fn under_another(table: &Table) -> Table {
+    let mut other = Table::default();
+    let mut last = 0;
+    while let Some(sent) = table.sent_after(last) {
+        last = sent.token;
+        other.go_on(sent, last);
+    }
+    other
+}
+
+#[test]
+fn what_the_daemon_works_on_goes_on() {
+    let mut table = Table::default();
+    ask_for(&mut table, Kind::Missing, 1, "sent");
+    assert!(write(&mut table, 1));
+    ask_for(&mut table, Kind::Missing, 2, "unsent");
+    ask_for(&mut table, Kind::Missing, 3, "answered");
+    assert!(write(&mut table, 3));
+    end(&mut table, 3);
+    let mut table = under_another(&table);
+    assert_eq!(table.find(b"sent"), Some((1, Kind::Missing)));
+    assert_eq!(table.find(b"unsent"), None);
+    assert_eq!(table.find(b"answered"), None);
+    assert!(table.to_write(1).is_none(), "it is written");
+    // Whoever waited comes again, and hears of the answer.
+    table.join(1);
+    end(&mut table, 1);
+    assert_eq!(table.answer_to(1), Some(Ok(())));
+    table.leave(1);
+    assert_eq!(table.answer_to(1), None);
+}
+
+#[test]
+fn an_answer_may_come_before_who_waits() {
+    let mut table = Table::default();
+    ask(&mut table, 1, 7);
+    assert!(write(&mut table, 1));
+    let mut table = under_another(&table);
+    end(&mut table, 1);
+    assert_eq!(table.answer_to(1), None);
+    assert!(table.end(1, Ok(())).is_none());
+}
+
+#[test]
+fn places_stay_taken() {
+    let mut table = Table::default();
+    fill(&mut table, 7, 1);
+    let mut table = under_another(&table);
+    let another = 1 + MOST_OF_USER as u32;
+    ask(&mut table, another, 7);
+    assert!(!write(&mut table, another), "the user has no place left");
+    assert_eq!(end(&mut table, 1), Some(another));
+    assert!(write(&mut table, another));
+}
+
+/// Who has something unmounted finds no name whose mount is going, so it has to
+/// be led back to its own.
+#[test]
+fn who_asked_for_an_expiry_waits_for_it_again() {
+    let mut table = Table::default();
+    ask_for(&mut table, Kind::Missing, 1, "wanted");
+    assert!(write(&mut table, 1));
+    for (token, name) in [(2, "idle"), (3, "unsent")] {
+        ask_for(&mut table, Kind::Expire, token, name);
+    }
+    table.written(2, true);
+    table.join(2);
+    assert_eq!(table.return_to_expiry(), None);
+    let mut table = under_another(&table);
+    assert_eq!(table.find_expiry(b"idle/below"), Some(2));
+    assert_eq!(table.find(b"unsent"), None);
+    assert_eq!(table.return_to_expiry(), Some(2));
+    assert_eq!(table.return_to_expiry(), Some(2));
+    assert_eq!(table.return_to_expiry(), None);
+    // It took no place that it could hand on.
+    assert_eq!(end(&mut table, 2), None);
+    assert_eq!(table.leave(2), None);
+    assert_eq!(table.answer_to(2), Some(Ok(())), "for the other one");
+    // One that nobody waited for is nobody's.
+    let mut table = Table::default();
+    ask_for(&mut table, Kind::Expire, 4, "idle");
+    table.written(4, true);
+    table.leave(4);
+    assert_eq!(under_another(&table).return_to_expiry(), None);
+}

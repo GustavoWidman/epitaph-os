@@ -1,5 +1,5 @@
 use abi::Errno;
-use autofs::names::{Names, Node};
+use autofs::names::{Named, Names, Node};
 
 const ROOT: u64 = 1;
 
@@ -88,4 +88,45 @@ fn a_path_leads_through_directories() {
     for path in ["", "b", "a/", "a/b/c", "link/b"] {
         assert_eq!(names.find_at(ROOT, path.as_bytes()), None, "{path}");
     }
+}
+
+/// Another kernel has them where they were, and no place is used twice there.
+#[test]
+fn names_go_on_where_they_were() {
+    let mut names = some();
+    names.add(2, b"c", directory(4)).unwrap();
+    names.remove(2, b"c", true).unwrap();
+    let mut again = Names::arrived(ROOT, names.next_place(ROOT));
+    let mut last = None;
+    while let Some(named) = names.after(last) {
+        last = Some((named.directory, named.place));
+        let next = names.next_place(named.node.number());
+        again.put(named, next).unwrap();
+    }
+    let all = |names: &Names<File>| {
+        let mut last = None;
+        let mut all = Vec::new();
+        while let Some(named) = names.after(last) {
+            last = Some((named.directory, named.place));
+            all.push((last, named.name.to_vec(), *named.node));
+        }
+        all
+    };
+    assert_eq!(all(&again), all(&names));
+    assert_eq!(listed(&again, 0, 9), listed(&names, 0, 9));
+    assert_eq!(again.directories_in(ROOT), 1);
+    for directory in [ROOT, 2, 3] {
+        assert_eq!(again.next_place(directory), names.next_place(directory));
+    }
+    assert_eq!(names.next_place(2), 2, "after the one that is gone");
+    let new = |directory, place, name| Named {
+        directory,
+        place,
+        name,
+        node: &LINK,
+    };
+    assert_eq!(again.put(new(ROOT, 0, b"new"), 0), Err(Errno::EEXIST));
+    assert_eq!(again.put(new(ROOT, 2, b"a"), 0), Err(Errno::EEXIST));
+    assert_eq!(again.put(new(LINK.0, 0, b"new"), 0), Err(Errno::ENOENT));
+    assert_eq!(again.next_place(ROOT), names.next_place(ROOT));
 }

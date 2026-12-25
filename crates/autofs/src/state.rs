@@ -61,12 +61,12 @@ pub enum Step {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Place {
     /// The user and the group for whom something was mounted last.
-    owner: (u32, u32),
+    pub owner: (u32, u32),
     /// In nanoseconds, by a clock that does not go back.
-    last_used: u64,
+    pub last_used: u64,
     /// After how many seconds without a use it is idle, if that is not what
     /// the autofs says. 0 for never.
-    timeout: Option<u64>,
+    pub timeout: Option<u64>,
 }
 
 impl Place {
@@ -76,10 +76,6 @@ impl Place {
             last_used: now,
             timeout: None,
         }
-    }
-
-    pub fn owner(&self) -> (u32, u32) {
-        self.owner
     }
 
     /// Has it idle after `timeout` seconds, or, with [`u64::MAX`], after as
@@ -134,6 +130,15 @@ impl<S: Clone> State<S> {
             has_daemon: true,
             requests: Requests::default(),
             timeout: 0,
+        }
+    }
+
+    /// One of the last kernel, whose daemon is yet to [come](State::gain_daemon).
+    pub fn arrived(requests: Requests<S>, timeout: u64) -> State<S> {
+        State {
+            has_daemon: false,
+            requests,
+            timeout,
         }
     }
 
