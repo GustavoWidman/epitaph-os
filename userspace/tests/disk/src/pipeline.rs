@@ -9,8 +9,8 @@
 use std::any::Any;
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
-use std::io::{pipe, PipeReader, PipeWriter, Read};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::io::{PipeReader, PipeWriter, Read};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -21,16 +21,17 @@ use cases::identity::{expect, must};
 use cases::raw::{call, Sys, CWD, EAGAIN, EBUSY, ECANCELED, EPIPE};
 use cases::sys::{self, Pid};
 use disk::next::{self, say, with_proc, Next, INIT};
-use disk::together::{
-    at, now, out, send, timespec, Answer, Timed, Waiter, Words, MONOTONIC, TIMEOUT,
+use disk::objects::{
+    add, eventfd, file, keep_only, new_pipe, number, poll, read, read_all, read_count, read_signal,
+    realtime, set, signalfd, timerfd, write, ABSOLUTE, EFD_SEMAPHORE, ERR, HUP, IN, OUT,
+    O_NONBLOCK, REALTIME,
 };
+use disk::together::{at, now, out, send, timespec, Timed, Waiter, Words, MONOTONIC, TIMEOUT};
 use disk::written::{Rng, PAGE};
 
 /// How many kernels they go on under.
 const KERNELS: u32 = 6;
 
-const REALTIME: u64 = 0;
-const O_NONBLOCK: i32 = 0o4000;
 const F_GETFD: u64 = 1;
 const F_GETFL: u64 = 3;
 const F_SETFL: u64 = 4;
@@ -38,13 +39,7 @@ const F_SETOWN: u64 = 8;
 const F_SETPIPE_SZ: u64 = 1031;
 const F_GETPIPE_SZ: u64 = 1032;
 const FIONREAD: u64 = 0x541b;
-const EFD_SEMAPHORE: u64 = 1;
-const ABSOLUTE: u64 = 1;
 const CANCEL_ON_SET: u64 = 2;
-const IN: u64 = 1;
-const OUT: u64 = 4;
-const ERR: u64 = 8;
-const HUP: u64 = 0x10;
 const SIGUSR2: i32 = 12;
 /// How many bytes a new pipe has room for.
 const ROOM: usize = 1 << 16;
@@ -56,65 +51,6 @@ fn main() {
     }
 }
 
-fn number<T: AsRawFd>(file: &T) -> u64 {
-    file.as_raw_fd() as u64
-}
-
-/// A file for the descriptor that a call returned.
-fn file(made: Answer, what: &str) -> File {
-    let descriptor = must(made, what) as i32;
-    // SAFETY: the call made it for the caller alone.
-    unsafe { OwnedFd::from_raw_fd(descriptor) }.into()
-}
-
-fn read(file: &impl AsRawFd, into: &mut [u8]) -> Answer {
-    call(Sys::read, [number(file), out(into), into.len() as u64])
-}
-
-fn write(file: &impl AsRawFd, bytes: &[u8]) -> Answer {
-    call(Sys::write, [number(file), at(bytes), bytes.len() as u64])
-}
-
-/// The 64 bits that an eventfd or a timerfd has.
-fn read_count(file: &impl AsRawFd) -> Answer {
-    let mut count = [0; 8];
-    expect(read(file, &mut count)?, 8, "the length of a count");
-    Ok(u64::from_ne_bytes(count))
-}
-
-fn add(eventfd: &impl AsRawFd, count: u64) -> Answer {
-    write(eventfd, &count.to_ne_bytes())
-}
-
-/// Waits for `events`, and returns those that came.
-fn poll(file: &impl AsRawFd, events: u64) -> Answer {
-    let mut polled = [file.as_raw_fd(), events as i32];
-    let count = call(Sys::ppoll, [out(&mut polled), 1, 0, 0, 0])?;
-    expect(count, 1, "how many files are ready");
-    Ok(polled[1] as u64 >> 16)
-}
-
-fn eventfd(count: u64, flags: u64) -> File {
-    let made = file(call(Sys::eventfd2, [0, flags]), "eventfd2");
-    if count > 0 {
-        expect(add(&made, count), Ok(8), "a write to an eventfd");
-    }
-    made
-}
-
-fn timerfd(clock: u64) -> File {
-    let flags = O_NONBLOCK as u64;
-    file(call(Sys::timerfd_create, [clock, flags]), "timerfd_create")
-}
-
-/// Sets `timer` to `value`, and then every `interval`.
-fn set(timer: &File, flags: u64, value: Duration, interval: Duration) {
-    let [[a, b], [c, d]] = [interval, value].map(timespec);
-    let setting = [a, b, c, d];
-    let args = [number(timer), flags, at(&setting), 0];
-    must(call(Sys::timerfd_settime, args), "timerfd_settime");
-}
-
 /// The time that `timer` has left, and its interval.
 fn setting(timer: &File) -> [Duration; 2] {
     let mut found = [0; 4];
@@ -122,15 +58,6 @@ fn setting(timer: &File) -> [Duration; 2] {
     must(call(Sys::timerfd_gettime, args), "timerfd_gettime");
     let [a, b, c, d] = found;
     [(c, d), (a, b)].map(|(secs, nanos)| Duration::new(secs, nanos as u32))
-}
-
-fn realtime() -> Duration {
-    let mut now = [0; 2];
-    must(
-        call(Sys::clock_gettime, [REALTIME, out(&mut now)]),
-        "the time",
-    );
-    Duration::new(now[0], now[1] as u32)
 }
 
 /// Sets the wall clock to what it says.
@@ -142,41 +69,10 @@ fn set_clock() {
     );
 }
 
-fn signalfd(signal: i32, flags: i32) -> File {
-    let set = 1u64 << (signal - 1);
-    must(call(Sys::rt_sigprocmask, [0, at(&set), 0, 8]), "the mask");
-    let made = call(Sys::signalfd4, [u64::MAX, at(&set), 8, flags as u64]);
-    file(made, "signalfd4")
-}
-
-fn read_signal(signals: &File) -> Answer {
-    let mut info = [0; 128];
-    expect(read(signals, &mut info)?, 128, "the length of a signal");
-    Ok(info[0].into())
-}
-
-fn new_pipe() -> (PipeReader, PipeWriter) {
-    must(pipe(), "pipe")
-}
-
 fn full_pipe() -> (PipeReader, PipeWriter) {
     let (reader, writer) = new_pipe();
     expect(write(&writer, &[7; ROOM]), Ok(ROOM as u64), "a full pipe");
     (reader, writer)
-}
-
-fn read_all(mut reader: &PipeReader, count: usize) -> Vec<u8> {
-    let mut bytes = vec![0; count];
-    must(reader.read_exact(&mut bytes), "reading a pipe");
-    bytes
-}
-
-/// Closes all but the first three descriptors and `kept`. The end of a pipe
-/// comes only once nobody has the other side.
-fn keep_only(kept: &[u64]) {
-    for descriptor in (3..200).filter(|one| !kept.contains(one)) {
-        let _ = call(Sys::close, [descriptor]);
-    }
 }
 
 fn waiters() -> Vec<Waiter> {
