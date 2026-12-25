@@ -21,7 +21,7 @@ use cases::{
     memory::{Region, MAP_SHARED, PAGE, PROT_RW},
     namespaces::{
         enter, mount, must, turns, umount, unshare, CLONE_NEWCGROUP, CLONE_NEWNET, CLONE_NEWNS,
-        CLONE_NEWPID, CLONE_NEWUSER,
+        CLONE_NEWPID, CLONE_NEWUSER, MS_BIND,
     },
     net::SOCK_STREAM,
     netlink::{self, RTM_NEWNEIGH},
@@ -198,6 +198,28 @@ fn look_at_mounts() {
         sys::wait(pid);
         sees(place, "devpts", None);
     });
+}
+
+/// A mount in the directory of a process.
+fn look_at_mount_of_process() {
+    let place = format!("/proc/{}/task", std::process::id());
+    let has = |wanted: bool| {
+        let start = format!("{place}, of type ");
+        let end = ", is a mount in the directory of a process";
+        let found = lines(1);
+        let mut found = found.iter().filter(|line| line.starts_with(&start));
+        if found.next().is_some_and(|line| line.ends_with(end)) != wanted {
+            fail(format!("the survey lacks {place}, or has it for nothing"));
+        }
+    };
+    in_first(|| {
+        must(mount("/tmp", &place, "", MS_BIND), &place);
+    });
+    has(true);
+    in_first(|| {
+        must(umount(&place, 0), &place);
+    });
+    has(false);
 }
 
 /// Has the caller see the mounts of the first process.
@@ -601,8 +623,8 @@ fn look_at_written() {
     sees(own, &of_child, None);
     here.give();
     sys::wait(pid);
-    let gone = format!("/proc/{pid}/status, of a process that is gone");
-    sees(own, &of_child, Some(&gone));
+    // Nobody reads anything from it any more, under either kernel.
+    sees(own, &of_child, None);
 
     // Each goes back to where it was.
     let controllers = Group::root().at("cgroup.controllers");
@@ -722,6 +744,7 @@ fn main() {
         look_at_network();
         look_at_disks();
         look_at_mounts();
+        look_at_mount_of_process();
         look_at_watches();
         look_at_written();
         look_at_mappings();

@@ -10,9 +10,9 @@ use handover::{
     parts::{self, OfMemory},
     Why,
 };
-use vfs::{FileOps, Inode, OpenFile};
+use vfs::{places::Gone, FileOps, Inode, OpenFile, PollEvents};
 
-use super::text::Reading;
+use super::text::{Reading, Text};
 use crate::{cgroup, namespace::Namespaces, procfs, psi, sysfs};
 
 /// An opening of such a file.
@@ -41,7 +41,8 @@ pub struct Left {
 
 /// What `file` is an opening of, if the kernel writes that.
 pub fn of(file: &OpenFile) -> Option<Arc<dyn Written>> {
-    procfs::written::of(file)
+    let gone = file.ops_as::<GoneFile>().map(|it| it as _);
+    gone.or_else(|| procfs::written::of(file))
         .or_else(|| sysfs::written(file))
         .or_else(|| cgroup::files::written(file))
         .or_else(|| psi::written(file))
@@ -59,6 +60,9 @@ pub struct Arriving<'a> {
 
 /// Opens the file at `inode` as it was.
 pub fn go_on(inode: &Arc<dyn Inode>, arriving: Arriving<'_>) -> Result<Arc<dyn FileOps>, Why> {
+    if let Some(gone) = Gone::at(inode) {
+        return Ok(Arc::new(GoneFile::new(gone.error(), arriving)));
+    }
     if let Some(inode) = procfs::written::inode(inode) {
         return inode.go_on(arriving);
     }
@@ -68,5 +72,86 @@ pub fn go_on(inode: &Arc<dyn Inode>, arriving: Arriving<'_>) -> Result<Arc<dyn F
     match cgroup::files::node(inode) {
         Some(node) => node.go_on(arriving),
         None => Err(Why::Value("a file that the kernel does not write")),
+    }
+}
+
+/// An opening of a file that is gone.
+struct GoneFile {
+    /// What it was about to read. Nobody writes more.
+    text: Text,
+    /// All that is left to read of one about the memory of a process, which
+    /// has no end that a reader hears of as an error.
+    of_memory: Option<OfMemory>,
+    error: Errno,
+}
+
+impl GoneFile {
+    fn new(error: Errno, arriving: Arriving<'_>) -> Self {
+        let Arriving {
+            left,
+            unread,
+            opener,
+            namespaces: _,
+        } = arriving;
+        Self {
+            text: Text::arrived(opener, left, unread),
+            of_memory: left.memory.clone(),
+            error,
+        }
+    }
+}
+
+impl Written for GoneFile {
+    fn why_not_left(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn leave(&self) -> Result<Left, Errno> {
+        Ok(Left {
+            reading: self.text.leave()?,
+            has_news: false,
+            memory: self.of_memory.clone(),
+        })
+    }
+}
+
+impl FileOps for GoneFile {
+    fn read(&self, _file: &OpenFile, buf: &mut [u8]) -> Result<usize, Errno> {
+        self.read_at(0, buf)
+    }
+
+    fn write(&self, _file: &OpenFile, _buf: &[u8]) -> Result<usize, Errno> {
+        self.write_at(0, &[])
+    }
+
+    fn size(&self) -> Option<u64> {
+        Some(0)
+    }
+
+    fn seeks_addresses(&self) -> bool {
+        self.of_memory.is_some()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+        let Some(OfMemory { auxv, .. }) = &self.of_memory else {
+            return self.text.read_at(offset, buf, || Err(self.error));
+        };
+        let start = usize::try_from(offset).ok();
+        let rest = start.and_then(|start| auxv.0.get(start..));
+        let rest = rest.unwrap_or_default();
+        let len = rest.len().min(buf.len());
+        buf[..len].copy_from_slice(&rest[..len]);
+        Ok(len)
+    }
+
+    fn write_at(&self, _offset: u64, _buf: &[u8]) -> Result<usize, Errno> {
+        match self.of_memory {
+            Some(_) => Ok(0),
+            None => Err(self.error),
+        }
+    }
+
+    fn poll(&self, _file: &OpenFile) -> PollEvents {
+        PollEvents::IN | PollEvents::OUT | PollEvents::RDNORM | PollEvents::WRNORM
     }
 }
