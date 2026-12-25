@@ -6,7 +6,6 @@
 use alloc::vec::Vec;
 use core::{num::Wrapping, time::Duration};
 
-use buffer::Buffer;
 use handover::{
     parts::{
         TcpAgreed, TcpAnswers, TcpChoices, TcpClock, TcpConnection, TcpCounts, TcpEnds, TcpError,
@@ -30,7 +29,7 @@ use net::{
 
 use crate::{
     inet::record::{address, address_again},
-    kexec::memory::list_of,
+    kexec::memory::{buffer_of, list_of},
     time::nanos,
 };
 
@@ -63,7 +62,7 @@ impl Queues {
         let to_read = taken(bytes, left.receiving.ready)?;
         let mut ahead = list(left.receiving.ahead.len())?;
         for piece in &left.receiving.ahead {
-            ahead.push(buffer(bytes, piece.len as usize)?);
+            ahead.push(buffer_of(bytes, piece.len as usize)?);
         }
         Ok(Self {
             to_send,
@@ -79,16 +78,10 @@ fn taken(bytes: &mut Reader<'_>, len: u32) -> Result<Vec<Bytes>, Why> {
     let mut pieces = list(left.div_ceil(PART))?;
     while left != 0 {
         let count = left.min(PART);
-        pieces.push(buffer(bytes, count)?);
+        pieces.push(buffer_of(bytes, count)?);
         left -= count;
     }
     Ok(pieces)
-}
-
-fn buffer(bytes: &mut Reader<'_>, len: usize) -> Result<Bytes, Why> {
-    let mut buffer = Buffer::try_new(len).ok_or(Why::NoMemory)?;
-    bytes.each(len, |piece| buffer.extend(piece))?;
-    Ok(buffer.freeze())
 }
 
 fn list<T>(count: usize) -> Result<Vec<T>, Why> {
