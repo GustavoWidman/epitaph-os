@@ -8,7 +8,9 @@ use core::{
     time::Duration,
 };
 
-use abi::{Errno, EventFlags, KernelSigaction, OpenFlags, Signal, AT_FDCWD};
+use abi::{
+    EpollEvent, EpollFlags, Errno, EventFlags, KernelSigaction, OpenFlags, Signal, AT_FDCWD,
+};
 use epitaph_boot::elf::Machine;
 use handover::{
     parts::{
@@ -24,6 +26,7 @@ use super::{
 };
 use crate::{
     arch::{CurrentArch, Debug, Registers, TrapFrame, User, UserFrame},
+    epoll::{self, Control, Epoll},
     eventfd::EventFd,
     inet::{tcp::TcpSocket, Family, Owner},
     kexec::{
@@ -114,7 +117,8 @@ const GONE: usize = 5000;
 
 /// Both ends of a pipe, an eventfd, a signalfd, and three timers: one that
 /// runs, one that ran out and stands still, and one that setting the wall
-/// clock would cancel.
+/// clock would cancel. Then an epoll that watches one end and another epoll,
+/// which watches the other end and the eventfd. That told of its count, once.
 fn add_objects(files: &FdTable) -> TestResult {
     let add = |ops, flags| add(files, ops, flags);
     let left = parts::Pipe {
@@ -154,7 +158,7 @@ fn add_objects(files: &FdTable) -> TestResult {
         "bytes do not fit in the pipe",
     )?;
 
-    add(EventFd::new(6, true), OpenFlags::O_RDWR)?;
+    let counted = add(EventFd::new(6, true), OpenFlags::O_RDWR)?;
     add(SignalFd::new(1 << 13), OpenFlags::O_RDWR)?;
     let timer = |clock, value, flags| {
         let timer = TimerFd::new(clock).ok_or("no timer")?;
@@ -172,7 +176,23 @@ fn add_objects(files: &FdTable) -> TestResult {
         check(time::now() < end, "a timer does not run out")?;
         sched::yield_now();
     }
-    Ok(())
+
+    // Nobody may have an interest before that.
+    epoll::init();
+    let [outer, inner] = [6, 7].map(Epoll::new);
+    let outer_file = add(outer.clone(), OpenFlags::O_RDWR)?;
+    let inner_file = add(inner.clone(), OpenFlags::O_RDWR)?;
+    let watch = |epoll: &Arc<Epoll>, own, fd, file, events| {
+        let event = EpollEvent { events, data: DATA };
+        let added = epoll.control(own, fd, file, Control::Add(event));
+        added.map_err(|_| "an epoll does not watch a file")
+    };
+    watch(&inner, &inner_file, 5, &counted, ONCE | IN)?;
+    let told = inner.collect(9, |_| Ok(()));
+    check(told == Ok(1), "an epoll does not tell of a count")?;
+    watch(&inner, &inner_file, 3, &reader, EpollFlags::EPOLLET.0 | IN)?;
+    watch(&outer, &outer_file, 40, &writer, EpollFlags::EPOLLOUT.0)?;
+    watch(&outer, &outer_file, 11, &inner_file, IN)
 }
 
 /// Several sockets of TCP at one port, whose order says who gets a connection,
@@ -207,6 +227,11 @@ fn add_sockets(files: &FdTable) -> TestResult {
     socket.bind(place).map_err(|_| "no address")?;
     new(Family::V6).map(drop)
 }
+
+const IN: u32 = EpollFlags::EPOLLIN.0;
+const ONCE: u32 = EpollFlags::EPOLLONESHOT.0;
+/// What an epoll says of each file.
+const DATA: u64 = 0xda7a << 40;
 
 fn change(lone: &Lone) -> TestResult {
     let (process, thread) = (&lone.process, lone.thread());
@@ -488,7 +513,8 @@ fn in_order(record: &Record) -> Record {
     let own = record.files.iter_mut().map(|one| &mut one.number);
     own.for_each(|number| of_all(&mut files, number));
     record.files.sort_unstable_by_key(|one| one.number);
-    let (mut pipes, mut eventfds, mut timerfds) = <(Order, Order, Order)>::default();
+    let (mut pipes, mut eventfds) = <(Order, Order)>::default();
+    let (mut timerfds, mut epolls) = <(Order, Order)>::default();
     let mut tcp_sockets = Order::default();
     for file in &mut record.files {
         match &mut file.to {
@@ -496,9 +522,20 @@ fn in_order(record: &Record) -> Record {
             To::EventFd(number) => eventfds.put(number),
             To::TimerFd(number) => timerfds.put(number),
             To::TcpSocket(number) => tcp_sockets.put(number),
+            To::Epoll(number) => epolls.put(number),
             To::Line(_) | To::Signals(_) => {}
         }
     }
+    let own = record.epolls.iter_mut().map(|one| &mut one.number);
+    own.for_each(|number| of_all(&mut epolls, number));
+    record.epolls.sort_unstable_by_key(|one| one.number);
+    for some in &mut record.interests {
+        epolls.put(&mut some.epoll);
+        let named = some.interests.iter_mut().map(|one| &mut one.file);
+        named.for_each(|number| of_all(&mut files, number));
+        (some.interests).sort_unstable_by_key(|one| (one.descriptor, one.file));
+    }
+    record.interests.sort_unstable_by_key(|one| one.epoll);
     let own = record.pipes.iter_mut().map(|one| &mut one.number);
     own.for_each(|number| of_all(&mut pipes, number));
     record.pipes.sort_unstable_by_key(|one| one.number);
@@ -538,6 +575,8 @@ fn is_same(holding: &Holding, record: &Record) -> TestResult {
         (again.eventfds == record.eventfds, "other eventfds"),
         (again.timerfds == record.timerfds, "other timerfds"),
         (again.tcp_sockets == record.tcp_sockets, "other TCP sockets"),
+        (again.epolls == record.epolls, "other epolls"),
+        (again.interests == record.interests, "other files in epolls"),
         (again.spaces == record.spaces, "another address space"),
         (again.objects == record.objects, "other objects"),
         (pages_in(again) == pages_in(record), "other pages"),
@@ -783,7 +822,7 @@ type Damage = (&'static str, fn(&mut Record));
 
 /// Each of these is refused, and nothing of it stays.
 pub fn takes_no_process_that_it_cannot_run() -> TestResult {
-    let wrong: [Damage; 15] = [
+    let wrong: [Damage; 16] = [
         ("a thread of a process that ended", |record| {
             record.processes[0].life = Life::Ended(0)
         }),
@@ -815,6 +854,10 @@ pub fn takes_no_process_that_it_cannot_run() -> TestResult {
         }),
         ("a period without a number", |record| {
             record.timerfds[0].interval[1] = 1_000_000_000
+        }),
+        ("a descriptor that no file has", |record| {
+            record.interests[0].interests.pop();
+            record.interests[0].interests[0].descriptor = 1 << 31
         }),
         ("securebits", |record| {
             record.credentials[0].securebits = 1 << 31
@@ -979,6 +1022,33 @@ fn has_objects(record: &Record, descriptors: &[Descriptor]) -> TestResult {
     check(
         due.countdown.phase == Phase::Due && due.expirations == 1,
         "a timer that ran out does not say so",
+    )?;
+    let watched = |descriptor: &Descriptor| {
+        let Some(To::Epoll(number)) = to(descriptor) else {
+            return None;
+        };
+        let user = record.epolls[*number as usize - 1].user;
+        let some = record.interests.iter().find(|some| some.epoll == *number)?;
+        let all = some.interests.iter();
+        let all = all.map(|one| (one.descriptor, one.file, one.events, one.data));
+        Some((user, all.collect::<Vec<_>>()))
+    };
+    let file = |at: usize| descriptors[at].file;
+    // It hears of these, asked or not.
+    let always = EpollFlags::EPOLLERR.0 | EpollFlags::EPOLLHUP.0;
+    let edges = EpollFlags::EPOLLET.0 | IN | always;
+    let outer = vec![
+        (11, file(8), IN | always, DATA),
+        (40, file(1), EpollFlags::EPOLLOUT.0 | always, DATA),
+    ];
+    check(
+        watched(&descriptors[7]) == Some((6, outer)),
+        "another epoll",
+    )?;
+    let inner = vec![(3, file(0), edges, DATA), (5, file(2), ONCE, DATA)];
+    check(
+        watched(&descriptors[8]) == Some((7, inner)),
+        "another epoll in an epoll",
     )
 }
 

@@ -59,6 +59,8 @@ const COSTS: Costs = Costs {
     socket: 2560,
     // Its place in the list, which may be twice as long.
     pipe_page: PAGE + 32,
+    // With its place in the epoll, at the file, and among those who wait.
+    interest: 512,
     descriptor: 40,
     // They and the pages of files are in one block, which may be twice as
     // long.

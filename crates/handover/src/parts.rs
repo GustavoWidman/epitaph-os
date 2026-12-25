@@ -56,13 +56,15 @@ sections! {
     18 EventFd "eventfd" version 1,
     19 TimerFd "timerfd" version 1,
     72 TcpSocket "tcp socket" version 1,
-    7 File "file" version 4,
+    20 Epoll "epoll" version 1,
+    7 File "file" version 5,
     8 Credentials "credentials" version 1,
     13 Handlers "signal handlers" version 1,
     14 Places "places" version 2,
     15 Descriptors "descriptors" version 1,
     9 Process "process" version 2,
     10 Thread "thread" version 2,
+    29 Interests "interests" version 1,
     11 X86Registers "x86_64 registers" version 2,
     12 Aarch64Registers "aarch64 registers" version 2,
     34 MemoryInodes "memory inodes" version 1,
@@ -490,6 +492,34 @@ fields! {
         pub arrived_type_of_service: u8,
     }
 
+    pub struct Epoll {
+        pub number: u32,
+        /// The user whom its interests count for.
+        pub user: u32,
+    }
+
+    /// What an epoll watches. There may be several for one, one after the
+    /// other, as each has [so many](Interests::MOST) at the most.
+    pub struct Interests {
+        pub epoll: u32,
+        pub interests: Vec<Interest>,
+    }
+
+    /// One is known by its descriptor and its file, and they are in the order
+    /// of both.
+    pub struct Interest {
+        /// What the file was called when it was added.
+        pub descriptor: u32,
+        pub file: u32,
+        /// `EPOLL*`. Without those to wait for, it is off until
+        /// `EPOLL_CTL_MOD`.
+        pub events: u32,
+        pub data: u64,
+        /// For a signalfd: the process whose signals it is told of, which is the
+        /// one that added it, or 0 if that is gone. 0 for every other file.
+        pub signals_of: i32,
+    }
+
     /// An open file, which several descriptors may name.
     pub struct File {
         pub number: u32,
@@ -827,6 +857,11 @@ fields! {
     }
 }
 
+impl Interests {
+    /// The most interests that one section has room for.
+    pub const MOST: usize = (section::MOST_BYTES - 2 * u32::LEAST) / Interest::LEAST;
+}
+
 impl Runs {
     /// The most runs that one section has room for.
     pub const MOST: usize = {
@@ -877,6 +912,7 @@ choices! {
         4 => TimerFd(u32),
         /// A signalfd, for this set of signals.
         5 => Signals(u64),
+        6 => Epoll(u32),
         16 => TcpSocket(u32),
     }
 

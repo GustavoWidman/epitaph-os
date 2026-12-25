@@ -18,6 +18,7 @@ use vfs::{FdTable, FsContext, OpenFile};
 use super::{seccomp::Mode, Controls, Life, Mm, Process, Thread};
 use crate::{
     block,
+    epoll::Epoll,
     eventfd::EventFd,
     fs,
     inet::tcp::TcpSocket,
@@ -409,7 +410,8 @@ fn is_kept(file: &OpenFile) -> bool {
         || file.is_ops::<EventFd>()
         || file.is_ops::<TimerFd>()
         || file.is_ops::<SignalFd>()
-        || file.is_ops::<TcpSocket>();
+        || file.is_ops::<TcpSocket>()
+        || file.is_ops::<Epoll>();
     has_place && file.path().is_none()
 }
 

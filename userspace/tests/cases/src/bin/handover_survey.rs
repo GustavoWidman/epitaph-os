@@ -32,11 +32,12 @@ const SOCKET_FILTER: u32 = 1;
 const PR_SET_SECCOMP: u64 = 22;
 const SECCOMP_MODE_STRICT: u64 = 1;
 /// What the record has a place for besides serial lines.
-const KEPT: [&str; 4] = [
+const KEPT: [&str; 5] = [
     "pipe:[",
     "anon_inode:[eventfd]",
     "anon_inode:[timerfd]",
     "anon_inode:[signalfd]",
+    "anon_inode:[eventpoll]",
 ];
 const FILTERED: &str = "seccomp filters its calls";
 const LOOP_SET_FD: c_ulong = 0x4c00;

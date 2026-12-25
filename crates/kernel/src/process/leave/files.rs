@@ -5,13 +5,17 @@ use alloc::{sync::Arc, vec::Vec};
 
 use abi::Errno;
 use handover::{
-    parts::{self, Descriptor, Line, To},
+    parts::{self, Descriptor, Interests, Line, To},
     Record,
 };
 use vfs::{FdTable, OpenFile};
 
 use super::shared::Shared;
 use crate::{
+    epoll::{
+        record::{in_order, Watched},
+        Epoll,
+    },
     eventfd::EventFd,
     exec::HOST_PERSONALITY,
     inet::tcp::TcpSocket,
@@ -40,6 +44,7 @@ struct Behind {
     eventfds: Shared<EventFd>,
     timerfds: Shared<TimerFd>,
     tcp_sockets: Shared<TcpSocket>,
+    epolls: Shared<Epoll>,
 }
 
 /// Adds all `tables` to `record`, with the files in them and the terminals of
@@ -54,7 +59,7 @@ pub fn add(
     let files = all.flat_map(|(_, table)| survey::open_files(table));
     let files = Shared::of(files.map(|(_, file)| file))?;
     let behind = Behind::of(&files, processes)?;
-    behind.add(&files, record)?;
+    behind.add(&files, processes, record)?;
     for (number, file) in files.all() {
         push(
             &mut record.files,
@@ -94,11 +99,17 @@ impl Behind {
             eventfds: Shared::of(all().filter_map(|file| file.ops_as()))?,
             timerfds: Shared::of(all().filter_map(|file| file.ops_as()))?,
             tcp_sockets: Shared::of(all().filter_map(|file| file.ops_as()))?,
+            epolls: Shared::of(all().filter_map(|file| file.ops_as()))?,
         })
     }
 
     /// Adds all to `record`, which `files` lead to.
-    fn add(&self, files: &Shared<OpenFile>, record: &mut Record) -> Result<(), Errno> {
+    fn add(
+        &self,
+        files: &Shared<OpenFile>,
+        processes: &[Arc<Process>],
+        record: &mut Record,
+    ) -> Result<(), Errno> {
         for (number, terminal) in self.terminals.all() {
             let recorded = terminal.recorded(number);
             let recorded =
@@ -129,8 +140,45 @@ impl Behind {
                 reschedule_if_needed();
             }
         }
+        for (number, epoll) in self.epolls.all() {
+            push(&mut record.epolls, epoll.recorded(number))?;
+            add_interests(number, epoll, files, processes, &mut record.interests)?;
+        }
         Ok(())
     }
+}
+
+/// Adds what the epoll with this `number` watches, which is in `files`.
+fn add_interests(
+    number: u32,
+    epoll: &Epoll,
+    files: &Shared<OpenFile>,
+    processes: &[Arc<Process>],
+    sections: &mut Vec<Interests>,
+) -> Result<(), Errno> {
+    let known = |file: &Arc<OpenFile>| {
+        let number = files.number_of(file);
+        number.map_err(|_| refused(&"an epoll watches a file that no descriptor leads to"))
+    };
+    // A signalfd calls for the signals of whoever added it.
+    let signals_of = |watched: &Watched| {
+        let mut processes = processes
+            .iter()
+            .filter(|_| watched.file.is_ops::<SignalFd>());
+        let whose = processes.find(|process| watched.hears(process.signal_head()));
+        whose.map_or(0, |process| process.pid())
+    };
+    let all = in_order(epoll.watched()?, known, signals_of)?;
+    for some in all.chunks(Interests::MOST) {
+        let mut interests = list_of(some.len())?;
+        interests.extend_from_slice(some);
+        let section = Interests {
+            epoll: number,
+            interests,
+        };
+        push(sections, section)?;
+    }
+    Ok(())
 }
 
 fn recorded(
@@ -160,6 +208,8 @@ fn recorded(
         To::Signals(signals.mask())
     } else if let Some(socket) = file.ops_as::<TcpSocket>() {
         To::TcpSocket(behind.tcp_sockets.number_of(&socket)?)
+    } else if let Some(epoll) = file.ops_as::<Epoll>() {
+        To::Epoll(behind.epolls.number_of(&epoll)?)
     } else {
         return Err(refused(&"a file of a kind that has no place in a record"));
     };

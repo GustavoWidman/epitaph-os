@@ -211,11 +211,11 @@ pub fn all(
     )
     .map_err(of("places"))?;
     let terminals = files::Terminals::of(record).map_err(of("terminal"))?;
-    let files::Files { all: files, timers } = files::open(record, &terminals, among)?;
+    let files = files::open(record, &terminals, among)?;
     let tables = Numbered::of(
         &record.descriptors,
         |left| left.number,
-        |left| files::table(left, &files).map(Arc::new),
+        |left| files::table(left, &files.all).map(Arc::new),
     )
     .map_err(of("descriptors"))?;
     // Once the files on them are open, as one may keep others from that.
@@ -235,11 +235,13 @@ pub fn all(
     limits::count_most_threads();
     table::init();
     let processes = processes(record, &parts).map_err(of("process"))?;
+    let watched = files.watch(record, &processes);
+    watched.map_err(of("interests"))?;
     let threads = threads(record, &processes, &mut parts).map_err(of("thread"))?;
     Ok(Arrived {
         processes,
         threads,
-        timers,
+        timers: files.timers,
         places: parts.places,
         objects,
     })
