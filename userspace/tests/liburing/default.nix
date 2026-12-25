@@ -16,10 +16,14 @@ host.stdenvNoCC.mkDerivation {
   nativeBuildInputs = [ llvm.llvm ];
   # A thread of the kernel that polls the queue may be done with all of it
   # before the test, which looks at the ring in between, counts what is left.
+  # It says so only after the completions of a round, so that the count that
+  # `io_uring_submit` returns may have the entries of the last round in it.
   postPatch = ''
     substituteInPlace test/fdinfo.c \
       --replace-fail 'if (!mixed && ret != BUFFERS)' 'if (!sqthread && !mixed && ret != BUFFERS)' \
       --replace-fail 'else if (mixed && ret !=' 'else if (!sqthread && mixed && ret !='
+    substituteInPlace test/reg-fd-only.c \
+      --replace-fail 'if (ret != todo)' 'if (ret != todo && !(ring->flags & IORING_SETUP_SQPOLL))'
   '';
   # `configure` is not autoconf's.
   configurePhase = ''
