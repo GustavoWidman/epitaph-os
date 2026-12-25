@@ -137,3 +137,27 @@ fn no_part_takes_more_room_than_it_may_need() {
         assert_eq!(most, Some(PART), "in pieces of {piece}");
     }
 }
+
+/// A record is told from one with other bytes, or with fewer or more of them.
+#[test]
+fn a_record_is_told_from_another() {
+    let own = sample::x86();
+    let (bytes, sum) = written(&own);
+    let is_in = |change: fn(&mut Record)| {
+        let mut other = own.clone();
+        change(&mut other);
+        let before = other.clone();
+        let is_same = other.is_in(bytes.chunks(100), sum).unwrap();
+        assert_eq!(other, before);
+        is_same
+    };
+    assert!(is_in(|_| ()));
+    assert!(!is_in(|other| other.waiting[0].data.0[0] ^= 1));
+    assert!(!is_in(|other| other.waiting.clear()));
+    assert!(!is_in(|other| other.waiting.push(other.waiting[0].clone())));
+    assert!(!is_in(|other| other.pipes[0].readers_ever += 1));
+    let mut own = own.clone();
+    let error = own.is_in(bytes[..bytes.len() - 1].chunks(100), sum);
+    assert_eq!(error.unwrap_err().why, Why::Checksum);
+    assert!(!own.waiting.is_empty());
+}

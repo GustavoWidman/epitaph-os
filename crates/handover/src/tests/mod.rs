@@ -46,6 +46,7 @@ fn a_record_comes_back_as_it_was() {
     for record in sample::both() {
         let (bytes, sum) = written(&record);
         assert_eq!(sum, Sum::of(&bytes));
+        assert_eq!(record.length(), Ok(bytes.len() as u64));
         assert_eq!(read(&bytes, sum), Ok(record));
     }
 }

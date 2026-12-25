@@ -233,7 +233,7 @@ impl Programs {
         };
         handover.write(page.page(0));
         let [of_record, of_bitmap] = lists;
-        let programs = Self {
+        let mut programs = Self {
             holding,
             bitmap,
             others: [record, of_record, of_bitmap],
@@ -245,26 +245,28 @@ impl Programs {
     /// Reads it all as the next kernel will, and looks at the programs once
     /// more: whatever they have in place has to be among it.
     #[inline(never)]
-    fn check(&self, page: &Memory) -> Result<(), Errno> {
-        let is_marked = |frame| self.bitmap.has(frame);
-        let again = left::Left::at(mm::boot_info(), page.pieces()[0].phys)
-            .and_then(|left| left.record())
+    fn check(&mut self, page: &Memory) -> Result<(), Errno> {
+        let own = &mut self.holding.record;
+        let is_same = left::Left::at(mm::boot_info(), page.pieces()[0].phys)
+            .and_then(|left| left.has(own))
             .map_err(errno_of)?;
-        if again != *self.holding.record() {
+        if !is_same {
             return Err(refused(&"the record reads as another one"));
         }
+        let is_marked = |frame| self.bitmap.has(frame);
         if !self.marked().flatten().all(is_marked) {
             return Err(refused(&"a page of the record is not kept"));
         }
+        let own = self.holding.record();
         // No frame is there twice, or its mark would have failed.
         let take = &mut |frame| is_marked(frame);
-        let checked = match again.processes.is_empty() {
+        let checked = match own.processes.is_empty() {
             // Tests leave the memory of a program without its process, which
             // the next kernel would refuse.
             #[cfg(feature = "ktest")]
-            true if !again.spaces.is_empty() => Ok(()),
-            true => again.check_without_programs(take),
-            false => again.check(Surroundings {
+            true if !own.spaces.is_empty() => Ok(()),
+            true => own.check_without_programs(take),
+            false => own.check(Surroundings {
                 user_end: USER_END,
                 take,
             }),
@@ -321,16 +323,6 @@ fn frames_in(memory: &Memory) -> impl Iterator<Item = Range<u64>> + Clone + '_ {
     pieces.map(|piece| piece.phys / PAGE..(piece.phys + piece.len) / PAGE)
 }
 
-/// What the length of a record is found with.
-struct Length(u64);
-
-impl Sink for Length {
-    fn add(&mut self, bytes: &[u8]) -> Result<(), Why> {
-        self.0 += bytes.len() as u64;
-        Ok(())
-    }
-}
-
 struct Filling<'a> {
     memory: &'a mut Memory,
     at: u64,
@@ -345,8 +337,7 @@ impl Sink for Filling<'_> {
 }
 
 fn write_record(record: &Record) -> Result<(Memory, Sum), Errno> {
-    let (Length(len), _) = record.write(Length(0)).map_err(errno_of)?;
-    let mut memory = anywhere(len)?;
+    let mut memory = anywhere(record.length().map_err(errno_of)?)?;
     let filling = Filling {
         memory: &mut memory,
         at: 0,

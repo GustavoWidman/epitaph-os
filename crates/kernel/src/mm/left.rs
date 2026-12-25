@@ -62,6 +62,12 @@ impl<'a> Left<'a> {
         Record::read(self.bytes_in("record", place)?, place.sum)
     }
 
+    /// Whether it reads as this one.
+    pub fn has(&self, record: &mut Record) -> Result<bool, Error> {
+        let place = self.handover.record;
+        record.is_in(self.bytes_in("record", place)?, place.sum)
+    }
+
     /// Reads the record, checks it, and makes free memory of the pages that it
     /// and the bitmap are in. The frames of its programs have one owner each,
     /// which is whoever goes on with them. Only once there is a heap, and
