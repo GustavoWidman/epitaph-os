@@ -171,6 +171,11 @@ fn full(net: &Network) {
             Err(error) => panic!("a write: {error}"),
         }
     }
+    // The open socket probes a window that stays shut, first after 200 ms and
+    // then after twice as long each time. So none comes between the count and
+    // the close.
+    let filled = net.sent();
+    eventually("a probe", || net.sent()[2] > filled[2]);
     let before = net.sent();
     let fins = net.fins();
     drop(server);
