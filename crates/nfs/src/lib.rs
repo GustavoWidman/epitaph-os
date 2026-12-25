@@ -21,6 +21,7 @@ pub mod answer;
 pub mod attr;
 pub mod callback;
 pub mod handle;
+pub mod opens;
 pub mod ops;
 pub mod options;
 pub mod record;
@@ -56,4 +57,11 @@ const LAST_PAUSE: u64 = 4_000_000_000;
 /// The pause after one of `last`, which is 0 for none.
 fn next_pause(last: u64) -> u64 {
     (last * 2).clamp(FIRST_PAUSE, LAST_PAUSE)
+}
+
+/// FNV-1a.
+fn hash<'a>(bytes: impl Iterator<Item = &'a u8>) -> u64 {
+    bytes.fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+    })
 }

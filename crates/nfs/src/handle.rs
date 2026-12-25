@@ -118,6 +118,14 @@ impl StateId {
         }
     }
 
+    /// As the next change leaves it.
+    pub fn next(self) -> StateId {
+        StateId {
+            sequence: self.sequence.wrapping_add(1).max(1),
+            ..self
+        }
+    }
+
     /// Whether this is a later one than `other` of the same state. The numbers
     /// begin again at 1 after the last.
     pub fn is_after(&self, other: &StateId) -> bool {
