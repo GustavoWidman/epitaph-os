@@ -1,19 +1,14 @@
-//! Positions on the timelines that share a CPU, and the tasks that wait on
-//! one.
+//! Positions on the timelines that share a CPU.
 //!
 //! A task's position moves on as it runs, the slower the more it weighs, so
 //! whoever is furthest behind had the least of what it is due. Positions are
 //! in nanoseconds of a task that weighs [`TASK_SHARES`] and may wrap.
 
-use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
-use super::{queue::Task, TASK_SHARES};
+use sched::turn::behind;
 
-/// Whether position `a` is behind `b`.
-pub(super) fn behind(a: u64, b: u64) -> bool {
-    (a.wrapping_sub(b) as i64) < 0
-}
+use super::TASK_SHARES;
 
 pub(super) fn foremost(a: u64, b: u64) -> u64 {
     if behind(a, b) {
@@ -111,108 +106,5 @@ impl Standing {
 impl Default for Standing {
     fn default() -> Standing {
         Standing::new()
-    }
-}
-
-struct Entry<T> {
-    position: u64,
-    /// Sets those at one position in the order they came.
-    order: u64,
-    task: Arc<T>,
-}
-
-impl<T> Entry<T> {
-    fn goes_before(&self, other: &Entry<T>) -> bool {
-        match self.position == other.position {
-            true => self.order < other.order,
-            false => behind(self.position, other.position),
-        }
-    }
-}
-
-/// The tasks that wait on a timeline: a binary heap, in which no entry goes
-/// before the one at half its place.
-pub(super) struct Waiting<T> {
-    entries: Vec<Entry<T>>,
-    /// How many have come so far.
-    came: u64,
-}
-
-impl<T: Task> Waiting<T> {
-    pub(super) const fn new() -> Waiting<T> {
-        Waiting {
-            entries: Vec::new(),
-            came: 0,
-        }
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// The position of the one furthest behind.
-    pub(super) fn first(&self) -> Option<u64> {
-        self.entries.first().map(|entry| entry.position)
-    }
-
-    pub(super) fn push(&mut self, task: Arc<T>) {
-        self.entries.push(Entry {
-            position: task.standing().position(),
-            order: self.came,
-            task,
-        });
-        self.came += 1;
-        self.rise(self.entries.len() - 1);
-    }
-
-    pub(super) fn pop(&mut self) -> Option<Arc<T>> {
-        (!self.is_empty()).then(|| self.take(0))
-    }
-
-    /// The tasks with their places, in no order but that the last ones are
-    /// not next.
-    pub(super) fn iter(&self) -> impl DoubleEndedIterator<Item = (usize, &T)> {
-        let entries = self.entries.iter().enumerate();
-        entries.map(|(place, entry)| (place, &*entry.task))
-    }
-
-    /// Takes the task at `place`.
-    pub(super) fn take(&mut self, place: usize) -> Arc<T> {
-        let entry = self.entries.swap_remove(place);
-        if place < self.entries.len() {
-            self.sink(place);
-            self.rise(place);
-        }
-        entry.task
-    }
-
-    fn rise(&mut self, mut place: usize) {
-        while place > 0 {
-            let above = (place - 1) / 2;
-            if !self.entries[place].goes_before(&self.entries[above]) {
-                return;
-            }
-            self.entries.swap(place, above);
-            place = above;
-        }
-    }
-
-    fn sink(&mut self, mut place: usize) {
-        loop {
-            let below = 2 * place + 1;
-            let Some(left) = self.entries.get(below) else {
-                return;
-            };
-            let right = self.entries.get(below + 1);
-            let first = match right.is_some_and(|right| right.goes_before(left)) {
-                true => below + 1,
-                false => below,
-            };
-            if !self.entries[first].goes_before(&self.entries[place]) {
-                return;
-            }
-            self.entries.swap(place, first);
-            place = first;
-        }
     }
 }

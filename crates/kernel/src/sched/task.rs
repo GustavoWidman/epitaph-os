@@ -12,6 +12,7 @@ use ::{
     order::store_first,
     sched::{
         heap,
+        turn::{Turn, Waits},
         waiters::{Link, Waiter},
         Rank, Scheduling,
     },
@@ -168,6 +169,8 @@ pub struct Task {
     link: Link<Task>,
     /// Its place among those that sleep until a time.
     pub(super) sleeps: heap::Place<Task, Due>,
+    /// Its place among those that wait for a CPU.
+    turn_at: heap::Place<Task, Turn>,
     /// The control group the task is in, if not the root.
     place: IrqSpinLock<Option<Place>>,
     /// Whether there is a `place`, so that a task without one takes no
@@ -192,6 +195,12 @@ unsafe impl Sync for Task {}
 impl Waiter for Task {
     fn link(&self) -> &Link<Task> {
         &self.link
+    }
+}
+
+impl Waits for Task {
+    fn place(&self) -> &heap::Place<Task, Turn> {
+        &self.turn_at
     }
 }
 
@@ -256,6 +265,7 @@ impl Task {
             busy: AtomicBool::new(false),
             link: Link::new(),
             sleeps: heap::Place::new(),
+            turn_at: heap::Place::new(),
             place: IrqSpinLock::new(None),
             placed: AtomicBool::new(false),
             stalls: Stalls::new(),
@@ -300,6 +310,7 @@ impl Task {
             busy: AtomicBool::new(false),
             link: Link::new(),
             sleeps: heap::Place::new(),
+            turn_at: heap::Place::new(),
             place: IrqSpinLock::new(None),
             placed: AtomicBool::new(false),
             stalls: Stalls::new(),

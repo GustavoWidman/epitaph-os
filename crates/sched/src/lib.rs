@@ -18,6 +18,7 @@ mod realtime;
 mod registers;
 mod spell;
 mod steal;
+pub mod turn;
 pub mod waiters;
 
 pub use self::{

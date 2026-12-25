@@ -26,6 +26,13 @@ unsafe impl<T: ?Sized + Send + Sync, K: Send> Sync for Place<T, K> {}
 
 const NOWHERE: usize = 0;
 
+/// The number of a heap that is to get one.
+const UNNUMBERED: usize = usize::MAX;
+/// The number of the next that gets one.
+static NEXT: AtomicUsize = AtomicUsize::new(NUMBERS);
+/// The first of the numbers that [`Heap::new`] does not take.
+const NUMBERS: usize = 1 << 32;
+
 type At<T, K> = NonNull<Place<T, K>>;
 
 struct Node<T: ?Sized, K> {
@@ -87,7 +94,7 @@ impl<T: ?Sized, K: Copy + Ord> Heap<T, K> {
     ///
     /// # Safety
     ///
-    /// No other heap of such places has this number.
+    /// No other heap of such places has this number, which is below 1 << 32.
     pub const unsafe fn new(number: usize) -> Heap<T, K> {
         Heap {
             number,
@@ -97,6 +104,51 @@ impl<T: ?Sized, K: Copy + Ord> Heap<T, K> {
             #[cfg(test)]
             steps: 0,
         }
+    }
+
+    /// An empty heap whose places nobody asks for the number of.
+    pub const fn anonymous() -> Heap<T, K> {
+        // SAFETY: it takes a number of its own before anything is in it.
+        unsafe { Heap::new(UNNUMBERED) }
+    }
+
+    /// What has the lowest key.
+    pub fn first_owner(&self) -> Option<&Arc<T>> {
+        self.look(self.first?.1).owner.as_ref()
+    }
+
+    /// What is in the heap, in some order that has the first last.
+    pub fn iter(&self) -> impl Iterator<Item = &Arc<T>> {
+        self.keyed_iter().map(|(_, owner)| owner)
+    }
+
+    /// [`Heap::iter`] with the keys.
+    pub fn keyed_iter(&self) -> impl Iterator<Item = (K, &Arc<T>)> {
+        let mut next = self.first.map(|(_, first)| self.deepest(first));
+        core::iter::from_fn(move || {
+            let at = next?;
+            let node = self.look(at);
+            next = node.above.map(|above| match self.look(above).below {
+                [Some(one), Some(other)] if one == at => self.deepest(other),
+                _ => above,
+            });
+            Some((node.key?, node.owner.as_ref()?))
+        })
+    }
+
+    /// The first below `at` that has nothing below it.
+    fn deepest(&self, mut at: At<T, K>) -> At<T, K> {
+        while let [Some(below), _] | [None, Some(below)] = self.look(at).below {
+            at = below;
+        }
+        at
+    }
+
+    /// The node of `place`, which is in this heap.
+    fn look(&self, place: At<T, K>) -> &Node<T, K> {
+        // SAFETY: as in `node`, and nobody changes a node of a heap that is
+        // borrowed.
+        unsafe { &*place.as_ref().node.get() }
     }
 
     /// The node of `place`, which is in this heap.
@@ -132,6 +184,9 @@ impl<T: ?Sized, K: Copy + Ord> Heap<T, K> {
     ///
     /// `place` is there for as long as `owner` or a clone of it.
     pub unsafe fn push(&mut self, owner: Arc<T>, place: At<T, K>, key: K) -> Result<(), Arc<T>> {
+        if self.number == UNNUMBERED {
+            self.number = NEXT.fetch_add(1, Ordering::Relaxed);
+        }
         {
             // SAFETY: the caller sees to that.
             let heap = unsafe { &place.as_ref().heap };
@@ -306,6 +361,16 @@ mod tests {
             }
         }
         assert_eq!(found, sleepers.len());
+        let mut numbers: Vec<_> = sleepers.iter().map(|task| task.number).collect();
+        let first = sleepers.first.map(|(_, place)| place);
+        let last = sleepers
+            .iter()
+            .last()
+            .map(|task| NonNull::from(&task.place));
+        assert_eq!(first, last);
+        numbers.sort();
+        numbers.dedup();
+        assert_eq!(numbers.len(), found);
     }
 
     #[test]

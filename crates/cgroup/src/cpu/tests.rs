@@ -1,6 +1,10 @@
 use std::{collections::BTreeMap, sync::Arc, vec::Vec};
 
 use abi::Errno;
+use sched::{
+    heap::Place,
+    turn::{Turn, Waits},
+};
 
 use super::*;
 use crate::Id;
@@ -47,6 +51,13 @@ struct Task {
     gives_way: bool,
     shares: u32,
     standing: Standing,
+    place: Place<Task, Turn>,
+}
+
+impl Waits for Task {
+    fn place(&self) -> &Place<Task, Turn> {
+        &self.place
+    }
 }
 
 impl super::Task for Task {
@@ -76,6 +87,7 @@ fn busy(group: Option<&G>, number: usize) -> Task {
         gives_way: false,
         shares: TASK_SHARES,
         standing: Standing::new(),
+        place: Place::new(),
     }
 }
 
@@ -417,6 +429,7 @@ fn only_busy_tasks_are_a_load() {
     let naps = queue.pop(0).unwrap();
     let hog = Task {
         standing: Standing::new(),
+        place: Place::new(),
         ..busy(None, 0)
     };
     queue.turn_busy(None, &hog);

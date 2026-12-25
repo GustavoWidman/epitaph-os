@@ -7,3 +7,4 @@ license.workspace = true
 [dependencies]
 abi.workspace = true
 bpf.workspace = true
+sched.workspace = true

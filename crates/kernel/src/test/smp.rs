@@ -12,6 +12,7 @@ use core::{
     time::Duration,
 };
 
+use ::sched::Policy;
 use abi::{Errno, OpenFlags};
 use order::store_first;
 use vfs::{OpenFile, PollEvents, PollHead, SleepyMutex};
@@ -36,7 +37,7 @@ use crate::{
         self, pressure as source,
         stolen_time::plant,
         timer::{self, Expiry, TimerKey},
-        WaitQueue,
+        Group, Place, WaitQueue,
     },
     smp,
     sync::{relax, IrqSpinLock, Mutex, Own, RwLock, SpinLock, SplitLock},
@@ -80,6 +81,7 @@ pub(super) const TESTS: &[Test] = &[
     ("rwlock_without_memory", rwlock_without_memory),
     ("monitor_without_memory", monitor_without_memory),
     ("sleep_without_memory", sleep_without_memory),
+    ("ready_without_memory", ready_without_memory),
     ("pressure_without_memory", pressure_without_memory),
     ("watch_without_memory", watch_without_memory),
     ("end_without_memory", end_without_memory),
@@ -779,6 +781,65 @@ fn sleep_without_memory() -> TestResult {
             until(&woken, MANY_WAITERS);
         });
         begun.store(2, Ordering::Release);
+        result
+    })?;
+    join.wait(MANY_WAITERS + 1)
+}
+
+/// Making many threads of one group ready at once takes no memory, whatever
+/// their policy.
+fn ready_without_memory() -> TestResult {
+    let policies = [
+        (Policy::Other, 0),
+        (Policy::Idle, 0),
+        (Policy::RoundRobin, 10),
+    ];
+    policies.into_iter().try_for_each(|(policy, priority)| {
+        let group = Group::new(u64::MAX - 3, None);
+        let result = wake_without_memory(&group, policy, priority);
+        group.retire();
+        result
+    })
+}
+
+fn wake_without_memory(group: &Arc<Group>, policy: Policy, priority: u8) -> TestResult {
+    let here = only(percpu::this().id);
+    let bed = Arc::new(WaitQueue::new());
+    let may_wake = Arc::new(AtomicBool::new(false));
+    // The threads that went to bed, those that got up, and whether they may end.
+    let [asleep, awake, over] = [(); 3].map(|()| Arc::new(AtomicUsize::new(0)));
+    let until = |count: &AtomicUsize, least| {
+        while count.load(Ordering::Acquire) < least {
+            sched::sleep(Duration::from_millis(5));
+        }
+    };
+    let join = Join::new();
+    for _ in 0..MANY_WAITERS {
+        let (group, bed, may_wake) = (group.clone(), bed.clone(), may_wake.clone());
+        let (asleep, awake, over) = (asleep.clone(), awake.clone(), over.clone());
+        join.spawn_on(here, move || {
+            let me = sched::current();
+            let weighed = Some(group.clone());
+            sched::set_place(&me, Some(Place { group, weighed }));
+            super::sched::set_policy(&me, policy, priority);
+            asleep.fetch_add(1, Ordering::AcqRel);
+            bed.wait_until(|| may_wake.load(Ordering::Acquire).then_some(()));
+            awake.fetch_add(1, Ordering::AcqRel);
+            // With memory again it can end.
+            until(&over, 1);
+            sched::set_place(&me, None);
+            Ok(())
+        })?;
+    }
+    join.spawn_on(here, move || {
+        until(&asleep, MANY_WAITERS);
+        let result = without_memory(|_| {
+            may_wake.store(true, Ordering::Release);
+            // None runs before this thread sleeps.
+            bed.wake_all();
+            until(&awake, MANY_WAITERS);
+        });
+        over.store(1, Ordering::Release);
         result
     })?;
     join.wait(MANY_WAITERS + 1)
