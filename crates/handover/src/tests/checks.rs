@@ -206,6 +206,15 @@ fn copied_frames_are_told_once() {
 }
 
 #[test]
+fn a_setting_is_there_once() {
+    let settings = |change: fn(&mut Vec<Setting>)| after(|record| change(&mut record.settings));
+    let why = "setting: paths out of order";
+    assert_eq!(settings(|all| all.swap(0, 1)), why);
+    assert_eq!(settings(|all| all[1] = all[0].clone()), why);
+    assert_eq!(settings(|all| all[0].path.0.clear()), why);
+}
+
+#[test]
 fn a_clock_goes_on() {
     let wanted = "clock: a clock that stands still";
     assert_eq!(after(|record| record.clock.nanos_per_tick = 0), wanted);

@@ -8,7 +8,7 @@ use crate::{
     order::sort_by_key,
     parts::{
         Clock, Descriptors, DiskFilesystem, GoesOn, Handlers, Life, Mapping, News, Owner, Process,
-        Run, RunMarks, Runs, Space, Thread,
+        Run, RunMarks, Runs, Setting, Space, Thread,
     },
     section::Section,
     Error, Record, Why, PAGE_SIZE,
@@ -33,6 +33,7 @@ impl Record {
     pub fn check(&self, around: Surroundings<'_>) -> Result<(), Error> {
         self.check_numbers()?;
         self.check_clock()?;
+        self.check_settings()?;
         each(&self.spaces, |space| {
             self.check_space(space, around.user_end)
         })?;
@@ -74,6 +75,15 @@ impl Record {
         match rates.contains(&0) {
             true => Err(Why::Value("a clock that stands still").of(Clock::NAME)),
             false => Ok(()),
+        }
+    }
+
+    fn check_settings(&self) -> Result<(), Error> {
+        let is_named = |setting: &Setting| !setting.path.0.is_empty();
+        let rise = |one: &Setting, next: &Setting| one.path.0 < next.path.0;
+        match self.settings.iter().all(is_named) && self.settings.is_sorted_by(rise) {
+            true => Ok(()),
+            false => Err(Why::Value("paths out of order").of(Setting::NAME)),
         }
     }
 

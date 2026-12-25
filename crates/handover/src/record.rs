@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use crate::{
     parts::{
         Aarch64Registers, Clock, Credentials, Descriptors, DiskFilesystem, File, Handlers, Machine,
-        Object, Places, Process, Runs, Space, Terminal, Thread, X86Registers, READS,
+        Object, Places, Process, Runs, Setting, Space, Terminal, Thread, X86Registers, READS,
     },
     section::{Found, Section, Sink, Sum, Writer},
     wire::Input,
@@ -16,6 +16,8 @@ use crate::{
 pub struct Record {
     pub machine: Machine,
     pub clock: Clock,
+    /// In the order of their paths, each once.
+    pub settings: Vec<Setting>,
     pub objects: Vec<Object>,
     pub spaces: Vec<Space>,
     pub runs: Vec<Runs>,
@@ -41,6 +43,7 @@ impl Record {
         let mut writer = Writer::new(sink);
         writer.add(&self.machine)?;
         writer.add(&self.clock)?;
+        all(&mut writer, &self.settings)?;
         all(&mut writer, &self.objects)?;
         all(&mut writer, &self.spaces)?;
         all(&mut writer, &self.runs)?;
@@ -91,6 +94,7 @@ impl Record {
 pub(crate) struct Parts {
     machines: Vec<Machine>,
     clocks: Vec<Clock>,
+    settings: Vec<Setting>,
     objects: Vec<Object>,
     spaces: Vec<Space>,
     runs: Vec<Runs>,
@@ -112,6 +116,7 @@ impl Parts {
         match found.kind {
             Machine::KIND => push(&mut self.machines, found),
             Clock::KIND => push(&mut self.clocks, found),
+            Setting::KIND => push(&mut self.settings, found),
             Object::KIND => push(&mut self.objects, found),
             Space::KIND => push(&mut self.spaces, found),
             Runs::KIND => push(&mut self.runs, found),
@@ -134,6 +139,7 @@ impl Parts {
         Ok(Record {
             machine: only(self.machines)?,
             clock: only(self.clocks)?,
+            settings: self.settings,
             objects: self.objects,
             spaces: self.spaces,
             runs: self.runs,

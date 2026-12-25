@@ -33,6 +33,7 @@ macro_rules! sections {
 sections! {
     1 Machine "machine" version 1,
     2 Clock "clock" version 1,
+    16 Setting "setting" version 1,
     3 Object "object" version 2,
     4 Space "address space" version 2,
     5 Runs "pages" version 2,
@@ -76,6 +77,15 @@ fields! {
         /// The counter at the start of the first kernel, and its own rate.
         pub boot_ticks: u64,
         pub boot_nanos_per_tick: u64,
+    }
+
+    /// A file under `/proc/sys` that has another value than the kernel gave it.
+    /// Whatever takes the value from a program takes it from the record.
+    pub struct Setting {
+        /// Below `/proc/sys`, such as `vm/max_map_count`.
+        pub path: Bytes,
+        /// What the file reads as, with the newline at the end.
+        pub value: Bytes,
     }
 
     /// Pages that programs map and that are not private to an address space.
