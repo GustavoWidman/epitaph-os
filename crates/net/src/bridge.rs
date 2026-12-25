@@ -24,7 +24,7 @@ pub const LAST_VLAN: u16 = 4094;
 pub const MOST_PORTS: u16 = 1023;
 
 /// A set of VLANs.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct VlanSet([u64; 64]);
 
 impl VlanSet {
