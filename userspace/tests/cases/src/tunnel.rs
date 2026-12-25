@@ -194,6 +194,58 @@ pub fn datagram(from: (Ipv4Addr, u16), to: (Ipv4Addr, u16), data: &[u8]) -> Vec<
     packet
 }
 
+/// The flags of a TCP segment.
+pub const SYN: u8 = 2;
+pub const RST: u8 = 4;
+pub const ACK: u8 = 16;
+
+/// An IPv4 packet with a TCP segment at `at`, a sequence number and one that
+/// is acknowledged. A SYN allows selective acknowledgments.
+pub fn segment(
+    from: (Ipv4Addr, u16),
+    to: (Ipv4Addr, u16),
+    at: (u32, u32),
+    flags: u8,
+    data: &[u8],
+) -> Vec<u8> {
+    let options: &[u8] = match flags & SYN {
+        0 => &[],
+        _ => &[2, 4, 5, 180, 1, 1, 4, 2],
+    };
+    let mut upper = Vec::new();
+    upper.extend(from.1.to_be_bytes());
+    upper.extend(to.1.to_be_bytes());
+    upper.extend(at.0.to_be_bytes());
+    upper.extend(at.1.to_be_bytes());
+    upper.extend([
+        (20 + options.len() as u8) << 2,
+        flags,
+        0xff,
+        0xff,
+        0,
+        0,
+        0,
+        0,
+    ]);
+    upper.extend(options);
+    upper.extend(data);
+    let mut summed = [from.0.octets(), to.0.octets()].concat();
+    summed.extend([0, 6]);
+    summed.extend((upper.len() as u16).to_be_bytes());
+    summed.extend(&upper);
+    let sum = checksum(&summed);
+    upper[16..18].copy_from_slice(&sum.to_be_bytes());
+    let mut packet = datagram((from.0, 0), (to.0, 0), &[]);
+    packet.truncate(20);
+    packet[2..4].copy_from_slice(&(20 + upper.len() as u16).to_be_bytes());
+    packet[9] = 6;
+    packet[10..12].fill(0);
+    let sum = checksum(&packet);
+    packet[10..12].copy_from_slice(&sum.to_be_bytes());
+    packet.extend(upper);
+    packet
+}
+
 /// An IPv4 packet with an ICMP echo request from one address to the other.
 pub fn ping((from, to): (Ipv4Addr, Ipv4Addr), number: u16) -> Vec<u8> {
     let mut packet = datagram((from, 0), (to, 0), &[]);

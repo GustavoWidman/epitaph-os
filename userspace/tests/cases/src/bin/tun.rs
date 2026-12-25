@@ -5,7 +5,8 @@
 //! with the error it has.
 
 use std::fs;
-use std::net::{Ipv4Addr, UdpSocket};
+use std::io::Read;
+use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -27,6 +28,7 @@ const EEXIST: i32 = 17;
 const EINVAL: i32 = 22;
 const EBADFD: i32 = 77;
 const EOPNOTSUPP: i32 = 95;
+const ECONNRESET: i32 = 104;
 
 const IFLA_TXQLEN: u16 = 13;
 const IFLA_TUN_OWNER: u16 = 1;
@@ -56,6 +58,7 @@ fn main() {
     queues();
     taps();
     streams();
+    resets();
     moves();
 }
 
@@ -599,6 +602,43 @@ fn streams() {
     one.streams(other, "fd09::2", 8 << 20);
     let whole = longest.load(Ordering::Relaxed);
     expect(whole > 10_000, true, "super-segments over IPv6");
+}
+
+/// A peer resets connections right after data past a gap, whose acknowledgment
+/// may wait for more. A program that still has one open can go on with it.
+fn resets() {
+    let (machine, tunnel) = machine_with(IFF_NO_PI);
+    let listener = must(machine.on(|| TcpListener::bind((HERE, 0))), "a listener");
+    let here = (HERE, must(listener.local_addr(), "an address").port());
+    for port in 2000..2010 {
+        let there = (THERE, port);
+        let syn = segment(there, here, (99, 0), SYN, &[]);
+        expect(tunnel.write(&syn), Ok(syn.len()), "a SYN");
+        let mut answer = Vec::new();
+        eventually("a SYN-ACK", || {
+            answer = tunnel.read().unwrap_or_default();
+            answer.get(33) == Some(&(SYN | ACK))
+        });
+        let number = u32::from_be_bytes([answer[24], answer[25], answer[26], answer[27]]);
+        // An acknowledgment waits for a part of the round trip.
+        thread::sleep(Duration::from_millis(10));
+        let mut packets = vec![segment(there, here, (100, number + 1), ACK, &[])];
+        packets.extend((1..9).map(|piece| {
+            let at = (100 + piece * 1000, number + 1);
+            segment(there, here, at, ACK, &[7; 1000])
+        }));
+        packets.push(segment(there, here, (100, number + 1), RST | ACK, &[]));
+        for packet in &packets {
+            expect(tunnel.write(packet), Ok(packet.len()), "a segment");
+        }
+        let (socket, _) = must(listener.accept(), "a connection");
+        must(socket.set_nodelay(true), "TCP_NODELAY");
+        // The socket is there for longer than an acknowledgment waits.
+        thread::sleep(Duration::from_millis(5));
+        let error = (&socket).read(&mut [0; 16]).err();
+        let error = error.and_then(|error| error.raw_os_error());
+        expect(error, Some(ECONNRESET), "the reset");
+    }
 }
 
 /// A device that goes to another namespace stays with its program.
