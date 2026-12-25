@@ -653,6 +653,7 @@ pub fn at_once(parts: &[(&str, fn())]) {
 }
 
 /// What a receive got.
+#[derive(Debug, PartialEq)]
 pub struct Got {
     pub length: usize,
     pub from: Option<SocketAddr>,

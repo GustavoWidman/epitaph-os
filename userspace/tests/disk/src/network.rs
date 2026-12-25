@@ -1,4 +1,4 @@
-//! Programs with sockets of TCP go on together under one kernel after another.
+//! Programs with sockets of TCP and UDP go on together under one kernel after another.
 //! Some wait at a listener for as long as the test runs, and who connects
 //! comes only under the last kernel. Two never stop: one takes connections,
 //! and the other makes them and sends bytes around. The first process has
@@ -7,6 +7,7 @@
 //! first starts, once it has written down all, and nobody may see anything of
 //! that.
 
+mod datagrams;
 mod streams;
 
 use std::fs::{self, File};
@@ -44,6 +45,7 @@ const SIGKILL: u64 = 9;
 const IP: u64 = 0;
 const SOL_SOCKET: u64 = 1;
 const TCP: u64 = 6;
+const UDP: u64 = 17;
 const IPV6: u64 = 41;
 const SO_REUSEADDR: Name = (SOL_SOCKET, 2);
 const SO_REUSEPORT: Name = (SOL_SOCKET, 15);
@@ -67,7 +69,7 @@ fn main() {
     }
 }
 
-/// A socket of TCP, by its descriptor.
+/// A socket of TCP or UDP, by its descriptor.
 struct Socket(OwnedFd);
 
 /// An address as the kernel has it, and its length.
@@ -90,10 +92,21 @@ fn raw(address: SocketAddr) -> ([u8; 28], u64) {
 }
 
 impl Socket {
+    /// One of TCP.
     fn new(host: IpAddr) -> Self {
         const STREAM: u64 = 1;
+        Self::of(STREAM, host)
+    }
+
+    /// One of UDP.
+    fn datagrams(host: IpAddr) -> Self {
+        const DATAGRAMS: u64 = 2;
+        Self::of(DATAGRAMS, host)
+    }
+
+    fn of(kind: u64, host: IpAddr) -> Self {
         let family = if host.is_ipv4() { 2 } else { 10 };
-        let made = call(Sys::socket, [family, STREAM | CLOEXEC, 0]);
+        let made = call(Sys::socket, [family, kind | CLOEXEC, 0]);
         // SAFETY: the call made it for the caller alone.
         Self(unsafe { OwnedFd::from_raw_fd(must(made, "socket") as i32) })
     }
@@ -152,10 +165,14 @@ impl Socket {
         self.address().port()
     }
 
-    fn connected(self, to: SocketAddr) -> TcpStream {
+    fn connect(&self, to: SocketAddr) {
         let (raw, length) = raw(to);
         let args = [self.number(), at(&raw), length];
         must(call(Sys::connect, args), "connect");
+    }
+
+    fn connected(self, to: SocketAddr) -> TcpStream {
+        self.connect(to);
         self.0.into()
     }
 
@@ -198,7 +215,7 @@ struct Shown {
     /// Inode number, mode, user, group.
     inode: [u64; 4],
     options: Vec<(Name, Result<Vec<u8>, i32>)>,
-    /// Its line in `/proc/net/tcp` or `/proc/net/tcp6`.
+    /// Its line in `/proc/net/tcp`, `/proc/net/udp` or one of those of IPv6.
     line: Option<Vec<String>>,
 }
 
@@ -206,7 +223,13 @@ impl Shown {
     /// While `/proc` is mounted.
     fn of(socket: &Socket) -> Self {
         /// The highest number that an option of each level has.
-        const LEVELS: [(u64, u64); 4] = [(SOL_SOCKET, 90), (IP, 60), (IPV6, 90), (TCP, 45)];
+        const LEVELS: [(u64, u64); 5] = [
+            (SOL_SOCKET, 90),
+            (IP, 60),
+            (IPV6, 90),
+            (TCP, 45),
+            (UDP, 110),
+        ];
         let names = LEVELS
             .into_iter()
             .flat_map(|(level, last)| (1..=last).map(move |name| (level, name)));
@@ -237,8 +260,8 @@ impl Shown {
 /// The line of the socket with this inode: its addresses, its state, its user
 /// and the inode. The others are times and places.
 fn line_of(inode: u64) -> Option<Vec<String>> {
-    let files = ["/proc/net/tcp", "/proc/net/tcp6"];
-    let text = files.map(|path| must(fs::read_to_string(path), path));
+    let files = ["tcp", "tcp6", "udp", "udp6"].map(|name| format!("/proc/net/{name}"));
+    let text = files.map(|path| must(fs::read_to_string(&path), &path));
     let lines = text.iter().flat_map(|text| text.lines().skip(1));
     let mut lines = lines.map(|line| line.split_whitespace().collect::<Vec<_>>());
     let own = lines.find(|fields| fields[9] == inode.to_string())?;
@@ -262,6 +285,10 @@ const LISTENS: &str = "a listener";
 const BOTH: &str = "a listener of IPv6 and IPv4";
 const ONLY6: &str = "a listener of IPv6 alone";
 const ONLY4: &str = "one of IPv4 at the same port";
+const UDP_NEW: &str = "a new socket of UDP";
+const UDP_BOUND: &str = "a socket of UDP with a port";
+const UDP_BOTH: &str = "a socket of UDP for IPv6 and IPv4";
+const UDP_PEER: &str = "a socket of UDP with a peer";
 
 /// Which address a socket without a port of its own has.
 const OTHER_HOST: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
@@ -280,6 +307,11 @@ impl Kept {
         let only6 = Socket::new(EVERYWHERE6);
         only6.set(IPV6_V6ONLY, &1);
         let only4 = Socket::new(EVERYWHERE);
+        let udp = Socket::datagrams(LOCALHOST);
+        set_options(&udp, &[SOL_SOCKET, IP, UDP]);
+        let udp_both = Socket::datagrams(LOCALHOST6).bound(EVERYWHERE6, 0);
+        let udp_peer = Socket::datagrams(LOCALHOST6);
+        udp_peer.connect((LOCALHOST6, udp_both.port()).into());
         let all = [
             (NEW, Socket::new(LOCALHOST)),
             (NEW6, Socket::new(LOCALHOST6)),
@@ -293,13 +325,18 @@ impl Kept {
             ),
             (ONLY6, only6.bound(EVERYWHERE6, 4002).listening(5)),
             (ONLY4, only4.bound(EVERYWHERE, 4002).listening(5)),
+            (UDP_NEW, Socket::datagrams(LOCALHOST6)),
+            (UDP_BOUND, udp.bound(LOCALHOST, 0)),
+            (UDP_BOTH, udp_both),
+            (UDP_PEER, udp_peer),
         ];
         let all: Vec<_> = all
             .into_iter()
             .map(|(name, socket)| (name, socket, None))
             .collect();
         for (at, name) in [(0, NEW), (1, NEW6), (3, NO_PORT)] {
-            set_options(&all[at].1, name != NEW6);
+            let own = if name == NEW6 { IPV6 } else { IP };
+            set_options(&all[at].1, &[SOL_SOCKET, own, TCP]);
         }
         let member = || {
             let socket = Socket::new(LOCALHOST);
@@ -342,6 +379,11 @@ impl Kept {
             let another = Socket::new(address.ip());
             expect(another.bind(address), Err(EADDRINUSE), name);
         }
+        for name in [UDP_BOUND, UDP_BOTH, UDP_PEER] {
+            let address = self.get(name).address();
+            let another = Socket::datagrams(address.ip());
+            expect(another.bind(address), Err(EADDRINUSE), name);
+        }
         let own = self.get(LISTENS);
         own.serve(LOCALHOST);
         // Those that it accepts have its options, and tell of the largest
@@ -350,7 +392,8 @@ impl Kept {
         let server = Socket(must(own.accept(0), "accept").into());
         let is_as = |name| expect(server.get(name), own.get(name), "an option of both");
         let names = OPTIONS.iter().map(|(name, _)| *name);
-        names.filter(|name| *name != TCP_MAXSEG).for_each(is_as);
+        let names = names.filter(|&name| name != TCP_MAXSEG && name.0 != UDP);
+        names.for_each(is_as);
 
         for host in [LOCALHOST, LOCALHOST6] {
             self.get(BOTH).serve(host);
@@ -401,7 +444,7 @@ impl Kept {
 }
 
 /// Options with a value that none of them has at first.
-const OPTIONS: [(Name, u32); 25] = [
+const OPTIONS: [(Name, u32); 31] = [
     (SO_REUSEADDR, 1),
     // `SO_DONTROUTE`, `SO_SNDBUF`, `SO_RCVBUF`, `SO_KEEPALIVE`
     ((SOL_SOCKET, 5), 1),
@@ -418,6 +461,10 @@ const OPTIONS: [(Name, u32); 25] = [
     ((IP, 2), 33),
     ((IP, 10), 0),
     ((IP, 15), 1),
+    // `IPV6_UNICAST_HOPS`, `IPV6_TCLASS`, `IPV6_MTU_DISCOVER`
+    ((IPV6, 16), 44),
+    ((IPV6, 67), 0x40),
+    ((IPV6, 23), 0),
     // `TCP_NODELAY`, `TCP_MAXSEG`, `TCP_KEEPIDLE`, `TCP_KEEPINTVL`,
     // `TCP_KEEPCNT`, `TCP_SYNCNT`, `TCP_LINGER2`, `TCP_DEFER_ACCEPT`
     ((TCP, 1), 1),
@@ -434,20 +481,16 @@ const OPTIONS: [(Name, u32); 25] = [
     ((TCP, 25), 9000),
     // `SO_TIMESTAMPING`: software times of what comes in
     ((SOL_SOCKET, 37), 0x18),
+    // `UDP_CORK`, `UDP_SEGMENT`, `UDP_GRO`
+    ((UDP, 1), 1),
+    ((UDP, 103), 1000),
+    ((UDP, 104), 1),
 ];
 
-fn set_options(socket: &Socket, is_v4: bool) {
-    for (name, value) in OPTIONS {
-        if is_v4 || name.0 != IP {
-            socket.set(name, &value);
-        }
-    }
-    if !is_v4 {
-        // `IPV6_UNICAST_HOPS`, `IPV6_TCLASS`, `IPV6_MTU_DISCOVER`
-        for (name, value) in [(16, 44), (67, 0x40), (23, 0)] {
-            socket.set((IPV6, name), &value);
-        }
-    }
+/// Sets those of `levels`, which `socket` has.
+fn set_options(socket: &Socket, levels: &[u64]) {
+    let own = OPTIONS.iter().filter(|(name, _)| levels.contains(&name.0));
+    own.for_each(|(name, value)| socket.set(*name, value));
     // `SO_BINDTODEVICE`, `SO_SNDTIMEO`, `SO_LINGER`
     socket.set((SOL_SOCKET, 25), b"lo\0");
     socket.set((SOL_SOCKET, 21), &[7u64, 500_000]);
@@ -457,7 +500,7 @@ fn set_options(socket: &Socket, is_v4: bool) {
 /// One with many options and an owner.
 fn listener() -> Socket {
     let socket = Socket::new(LOCALHOST);
-    set_options(&socket, true);
+    set_options(&socket, &[SOL_SOCKET, IP, TCP]);
     let socket = socket.bound(LOCALHOST, 0).listening(7);
     must(call(Sys::fchown, [socket.number(), 12, 34]), "fchown");
     must(call(Sys::fchmod, [socket.number(), 0o640]), "fchmod");
@@ -553,7 +596,7 @@ fn start_next(wanted: Answer) -> u32 {
     }
 }
 
-/// With such a socket open they cannot go on, and all stays as it is.
+/// With such sockets open they cannot go on, and all stays as it is.
 fn refuse() {
     let labeled = Socket::new(LOCALHOST);
     let (name, value) = (c"user.name", b"value");
@@ -566,6 +609,9 @@ fn refuse() {
     ];
     must(call(Sys::fsetxattr, args), "fsetxattr");
     expect(next::reboot(), Err(EBUSY), "a socket with an attribute");
+    drop(labeled);
+    let _begun = datagrams::with_a_part();
+    expect(next::reboot(), Err(EBUSY), "a part of a datagram");
 }
 
 fn go_on() -> ! {
@@ -579,7 +625,9 @@ fn go_on() -> ! {
         send_around(to, &mut rng)
     });
     let mut endless = Endless::new(&mut words);
+    let mut asking = datagrams::Endless::new(&mut words);
     waiters.extend(streams::waiters());
+    waiters.extend(datagrams::waiters());
     let mut kept = Kept::new();
     let used = words.used();
     let mut moments_rng = Rng(6);
@@ -601,10 +649,11 @@ fn go_on() -> ! {
             kept.look();
             client.look();
             endless.look();
+            asking.look();
             kept.note();
         }
         // Its process has none of the connections that come next.
-        let timed = timed(&mut words);
+        let timed = [timed(&mut words), datagrams::timed(&mut words)];
         let moments = with_proc(|| Moments::new(&mut moments_rng));
         if number == REFUSING + 1 {
             for _ in 0..REFUSED_WITH_ALL {
@@ -626,7 +675,8 @@ fn go_on() -> ! {
         kept.look();
         client.look();
         endless.look();
-        timed.end(after);
+        asking.look();
+        timed.into_iter().for_each(|one| one.end(after));
         words.free(used);
         say(&format!(
             "sockets go on under kernel {number}, after {busy} times no"
@@ -635,6 +685,7 @@ fn go_on() -> ! {
     waiters.into_iter().for_each(Waiter::end);
     client.end();
     endless.end();
+    asking.end();
     must(call(Sys::kill, [server as u64, SIGKILL]), "kill");
     expect(sys::wait(server), SIGKILL as i32, "how the server ended");
     kept.end();
