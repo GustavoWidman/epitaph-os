@@ -4,6 +4,7 @@
 
 use alloc::{sync::Arc, vec::Vec};
 use core::{
+    cell::Cell,
     hint::spin_loop,
     ptr,
     sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
@@ -37,7 +38,7 @@ use crate::{
         WaitQueue,
     },
     smp,
-    sync::{IrqSpinLock, Own, SpinLock, SplitLock},
+    sync::{relax, IrqSpinLock, Mutex, Own, SpinLock, SplitLock},
     time, uaccess,
 };
 
@@ -59,6 +60,7 @@ pub(super) const TESTS: &[Test] = &[
     ("locked_counter", locked_counter),
     #[cfg(target_arch = "aarch64")]
     ("waited_lock", waited_lock),
+    ("lock_given_up", lock_given_up),
     ("split_lock", split_lock),
     ("store_then_look", store_then_look),
     ("passed_lock", passed_lock),
@@ -269,6 +271,64 @@ fn locked_counter() -> TestResult {
     )
 }
 
+/// The first of two that wait for a lock gives up just as the lock is let go
+/// of. The other one gets it.
+fn lock_given_up() -> TestResult {
+    let cpus: Vec<usize> = percpu::online().iter().take(2).collect();
+    let &[one, other] = &cpus[..] else {
+        return Ok(());
+    };
+    let lock = Arc::new(Mutex::new(()));
+    // The first one waits, the second one comes, and it had the lock.
+    let steps = Arc::new([const { AtomicBool::new(false) }; 3]);
+    let join = Join::new();
+    let shared = (lock.clone(), steps.clone());
+    join.spawn_on(only(other), move || {
+        let (lock, [waits, comes, had]) = (&shared.0, &*shared.1);
+        while !waits.load(Ordering::Acquire) {
+            sched::yield_now();
+        }
+        comes.store(true, Ordering::Release);
+        drop(lock.lock());
+        had.store(true, Ordering::Release);
+        Ok(())
+    })?;
+    join.spawn_on(only(one), move || {
+        let [waits, comes, had] = &*steps;
+        let held = Cell::new(Some(lock.lock()));
+        let looks = Cell::new(0);
+        let gives_up = || {
+            // It is among those that wait from the second look on.
+            if looks.replace(looks.get() + 1) == 0 {
+                return false;
+            }
+            waits.store(true, Ordering::Release);
+            let deadline = time::now() + PATIENCE;
+            while !comes.load(Ordering::Acquire) && time::now() < deadline {
+                relax();
+            }
+            // For the other one to wait as well.
+            let until = time::now() + Duration::from_millis(1);
+            while time::now() < until {
+                relax();
+            }
+            drop(held.take());
+            true
+        };
+        let has_given_up = lock.lock_unless(gives_up).is_none();
+        let deadline = time::now() + PATIENCE;
+        while !had.load(Ordering::Acquire) && time::now() < deadline {
+            sched::yield_now();
+        }
+        let is_passed_on = had.load(Ordering::Acquire);
+        // The other one ends in any case.
+        drop(lock.lock());
+        check(has_given_up, "a lock was taken that somebody else had")?;
+        check(is_passed_on, "a lock that one gave up went to nobody")
+    })?;
+    join.wait(2)
+}
+
 /// A CPU that lets go of a lock and wants it again at once leaves it to one
 /// that waited meanwhile. The host may stop the one that waits, so half of the
 /// rounds are enough. Without a rule for it, it gets there first in few.
@@ -293,7 +353,7 @@ fn waited_lock() -> TestResult {
         for round in 1..=ROUNDS {
             while begun.load(Ordering::Acquire) < round {
                 check(time::now() < deadline, "a round did not begin")?;
-                crate::sync::relax();
+                relax();
             }
             come.store(round, Ordering::Release);
             *lock.lock() = round;
@@ -309,11 +369,11 @@ fn waited_lock() -> TestResult {
             begun.store(round, Ordering::Release);
             while come.load(Ordering::Acquire) < round {
                 check(time::now() < deadline, "the other CPU did not come")?;
-                crate::sync::relax();
+                relax();
             }
             let until = time::now() + HELD;
             while time::now() < until {
-                crate::sync::relax();
+                relax();
             }
             drop(held);
             if *lock.lock() == round {
@@ -321,7 +381,7 @@ fn waited_lock() -> TestResult {
             }
             while *lock.lock() < round {
                 check(time::now() < deadline, "the other CPU got no lock")?;
-                crate::sync::relax();
+                relax();
             }
         }
         Ok(())

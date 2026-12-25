@@ -775,6 +775,20 @@ impl<T> Mutex<T> {
         MutexGuard { lock: self }
     }
 
+    /// Like `lock`, but `None` if the caller `gives_up` before it has the lock.
+    /// What makes that true has to wake it.
+    pub fn lock_unless(&self, gives_up: impl Fn() -> bool) -> Option<MutexGuard<'_, T>> {
+        let guard = self.waiters.wait_until(|| match self.try_lock() {
+            None if gives_up() => Some(None),
+            guard => guard.map(Some),
+        });
+        if guard.is_none() {
+            // Whoever let go of the lock may have woken only this one.
+            self.waiters.wake_one();
+        }
+        guard
+    }
+
     /// Takes the lock if that needs no wait.
     pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
         self.locked
