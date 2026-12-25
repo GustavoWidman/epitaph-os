@@ -44,6 +44,9 @@ const DAMAGED: &str = "epitaph.handover=damaged";
 const GOES_ON: &str = "goes on from the last kernel, with 0 programs";
 /// What a kernel logs that finds a disk which was not at rest.
 const REPLAYS: &str = ": replaying the journal";
+/// What one logs that goes on with the filesystem of the last kernel. The number
+/// of files comes next that were open and have no name.
+const RESUMES: &str = ": going on, with ";
 /// The start that loads the next kernel while no free memory is in one piece.
 const SCATTERED: u32 = 2;
 /// The length of the initramfs that it loads.
@@ -197,6 +200,7 @@ fn start() {
     if KEPT.contains(&(number + 1)) {
         let (path, bytes) = loose_file_of(number);
         must(fs::write(path, bytes), "writing a file");
+        hold_deleted_file();
     }
     LEAVES.store(true, Ordering::Relaxed);
     note_leaving(number);
@@ -332,8 +336,12 @@ fn record(number: u32) {
     let mut cards: Vec<String> = cards().into_iter().map(|card| card.mac).collect();
     cards.sort();
     let log = kernel_log();
+    let unnamed = log.iter().find_map(|record| {
+        let (_, files) = record.split_once(RESUMES)?;
+        files.split_whitespace().next()
+    });
     let text = format!(
-        "memory {}\ncpus {}\nentry {}\ngoes-on {}\nreplays {}\nunstopped {}\ndisks {}\ncards {}\n\
+        "memory {}\ncpus {}\nentry {}\ngoes-on {}\nreplays {}\nunnamed {}\nunstopped {}\ndisks {}\ncards {}\n\
          machine {:x}\nvariables {:x}\n",
         total_memory(),
         must(
@@ -344,6 +352,7 @@ fn record(number: u32) {
         entry(&log),
         log.iter().any(|record| record.contains(GOES_ON)),
         log.iter().any(|record| record.contains(REPLAYS)),
+        unnamed.unwrap_or("-"),
         unstopped(&log).join(" "),
         disks.join(" "),
         cards.join(" "),
@@ -895,6 +904,15 @@ fn loose_file_of(number: u32) -> (String, Vec<u8>) {
     (format!("{DIR}/unsynced-{number}"), bytes)
 }
 
+/// Keeps a deleted file open until the next kernel starts.
+fn hold_deleted_file() {
+    let path = format!("{DIR}/deleted");
+    let mut file = must(File::create_new(&path), "making a file");
+    must(file.write_all(&[7; MIB]), "writing a file");
+    must(fs::remove_file(&path), "deleting a file");
+    std::mem::forget(file);
+}
+
 fn leave_file(number: u32) {
     let (path, bytes) = file_of(number);
     must(durable(&path, &bytes), "leaving a file");
@@ -913,9 +931,18 @@ fn check_files() {
     if must(fs::read(&path), "reading a file") != bytes {
         fail(format!("{path} is not what was written before the record"));
     }
-    for (number, replays) in [(2, "true"), (*KEPT.end(), "false"), (LAST, "true")] {
-        if recorded(number, "replays") != replays {
-            fail(format!("start {number} did not find the root as it should"));
+    for (number, replays, unnamed) in [
+        (2, "true", "-"),
+        (*KEPT.start(), "false", "0"),
+        (*KEPT.end(), "false", "1"),
+        (LAST, "true", "-"),
+    ] {
+        let found = [recorded(number, "replays"), recorded(number, "unnamed")];
+        if found != [replays, unnamed] {
+            fail(format!(
+                "start {number} found the root with replays and open files {found:?}, \
+                 not {replays} and {unnamed}"
+            ));
         }
     }
 }
