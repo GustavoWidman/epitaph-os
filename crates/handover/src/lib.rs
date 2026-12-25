@@ -23,6 +23,7 @@ extern crate alloc;
 pub mod bitmap;
 mod check;
 pub mod note;
+mod order;
 pub mod page;
 pub mod parts;
 mod record;
@@ -34,6 +35,7 @@ mod wire;
 use core::fmt;
 
 pub use check::Surroundings;
+pub use order::sort_by_key;
 pub use record::Record;
 pub use wire::Bytes;
 
