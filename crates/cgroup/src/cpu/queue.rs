@@ -596,6 +596,15 @@ impl<G: Group, T: Task> RunQueue<G, T> {
         self.take_from(found, fits)
     }
 
+    /// Whether a task waits that `fits`.
+    pub fn holds(&self, fits: impl Fn(&T) -> bool) -> bool {
+        self.all().any(|at| {
+            let node = self.node(at);
+            let mut own = node.tasks.iter().map(|(_, task)| task);
+            own.any(&fits) || node.idlers.iter().any(|task| fits(task))
+        })
+    }
+
     /// A waiting task that `is`, which stays in the queue.
     pub fn find(&self, is: impl Fn(&T) -> bool) -> Option<&T> {
         let mut left = Vec::new();

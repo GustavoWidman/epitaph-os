@@ -945,9 +945,7 @@ pub fn set_affinity(task: &Task, cpus: CpuSet) -> bool {
     if some.is_empty() {
         return false;
     }
-    if task.store_cpus(cpus, granted) {
-        relocate(task);
-    }
+    relocate(task, cpus, granted);
     true
 }
 
@@ -960,21 +958,32 @@ pub fn grant(task: &Task, cpus: CpuSet) {
     }
     let _kicks = smp::hold_kicks();
     let _waking = task.wake_lock.lock();
-    if task.store_cpus(task.wish(), cpus) {
-        relocate(task);
-    }
+    relocate(task, task.wish(), cpus);
 }
 
-/// Has `task`, whose affinity changed under its `wake_lock`, leave a CPU that
-/// it may not run on. If it runs there, that is at its next switch, which the
-/// CPU is told to make before it goes back to user mode. A queued one may be
-/// stolen by a CPU it was not allowed on.
-fn relocate(task: &Task) {
+/// Has `task`, whose `wake_lock` the caller has, run on the CPUs of `granted`
+/// that are in `wish`, and leave one that is not among them. If it runs there,
+/// that is at its next switch, which the CPU is told to make before it goes back
+/// to user mode. A queued one may be stolen by a CPU it was not allowed on.
+fn relocate(task: &Task, wish: CpuSet, granted: CpuSet) {
+    let cpu = loop {
+        let cpu = percpu::get(task.cpu()).expect("task belongs to a CPU that is not up");
+        // Under the lock of the CPU, as those that found nothing in its queue
+        // may have to look again. The task may be on its way to it from
+        // another, which then sees the new CPUs when it queues the task.
+        let _sched = cpu.sched.lock();
+        if task.cpu() != cpu.id {
+            continue;
+        }
+        if !task.store_cpus(wish, granted) {
+            return;
+        }
+        cpu.is_of_use_to(task.affinity());
+        break cpu;
+    };
     let cpus = task.affinity();
-    let cpu = percpu::get(task.cpu()).expect("task belongs to a CPU that is not up");
-    // A CPU that switches from the task looks at its CPUs once it let go of its
-    // lock. If it missed the new ones, the task waits there by now.
-    cpu.sched.pass();
+    // A CPU that switched from the task before that did not wake an idle one
+    // for it that it may run on only now.
     if task.state() == State::Runnable {
         // An idle CPU it may run on takes it from the queue.
         kick_idle_cpu(cpus);
@@ -1089,6 +1098,11 @@ fn switch(yields: bool) {
     let timer = sched.arm();
     sched.show(cpu);
     let waiting = sched.waits();
+    // An idle CPU also takes real-time tasks, which it looks for elsewhere.
+    let no_use_to = match sched.realtime.is_empty() {
+        true => cpu.no_use_to(),
+        false => CpuSet::NONE,
+    };
     // The current task is all that waits here from now on.
     let alone = prev_state == State::Running && stays && !prev_idle && sched.waits_for_one();
 
@@ -1131,12 +1145,13 @@ fn switch(yields: bool) {
     drop(sched);
     timer.set();
     if waiting {
-        // Two that share a CPU no other may take them from wake none for it.
-        // `set_affinity` counts on the look at the CPUs after the lock.
-        kick_idle_cpu(match alone {
+        // Two that share a CPU no other may take them from wake none for it, and
+        // more of them none that has looked.
+        let cpus = match alone {
             true => prev.affinity(),
             false => CpuSet::ALL,
-        });
+        };
+        kick_idle_cpu(cpus.without(no_use_to));
     }
     if spreads {
         policy::spread(cpu);
@@ -1271,6 +1286,11 @@ fn steal(cpu: &PerCpu) -> Option<Arc<Task>> {
         if other.waiting.load(Ordering::Relaxed) <= own {
             continue;
         }
+        if other.no_use_to().contains(cpu.id) {
+            #[cfg(debug_assertions)]
+            check_no_use(other, cpu);
+            continue;
+        }
         let mut sched = other.sched.lock();
         let fits = |task: &Task| task.affinity().contains(cpu.id);
         if let Some(task) = sched.queue.steal(fits) {
@@ -1282,8 +1302,55 @@ fn steal(cpu: &PerCpu) -> Option<Arc<Task>> {
             starving.tell_here();
             return Some(task);
         }
+        other.set_no_use_to(cpu);
     }
     None
+}
+
+impl PerCpu {
+    /// The CPUs that need not look for ordinary tasks in the queue of this one.
+    /// Each task that waits there may run on none of them.
+    ///
+    /// Who looks at this without the lock of the queue may miss a task that was
+    /// just added, as with `waiting`. Whoever adds one then tells an idle CPU.
+    fn no_use_to(&self) -> CpuSet {
+        CpuSet(self.no_use_to.load(Ordering::Relaxed))
+    }
+
+    /// `other` found no task in the queue of this CPU that it may run. The
+    /// caller has had the lock of the queue since.
+    fn set_no_use_to(&self, other: &PerCpu) {
+        let cpus = self.no_use_to().0 | 1 << other.id;
+        self.no_use_to.store(cpus, Ordering::Relaxed);
+    }
+
+    /// A task that may run on `cpus` waits in the queue of this CPU, or is about
+    /// to. The caller has the lock of the queue.
+    ///
+    /// These are all the ways in which there comes to be one that another CPU
+    /// may take: a task is queued, which goes through [`CpuSched::push`]
+    /// whatever for, or it waits and may run on other CPUs from now on, which
+    /// goes through [`relocate`]. One that its group has no time for is in no
+    /// queue.
+    #[inline]
+    fn is_of_use_to(&self, cpus: CpuSet) {
+        let no_use_to = self.no_use_to();
+        if !no_use_to.intersect(cpus).is_empty() {
+            let left = no_use_to.without(cpus);
+            self.no_use_to.store(left.0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Looks through the queue of `other` all the same, which has no task that `cpu`
+/// may run.
+#[cfg(debug_assertions)]
+fn check_no_use(other: &PerCpu, cpu: &PerCpu) {
+    let sched = other.sched.lock();
+    if other.no_use_to().contains(cpu.id) {
+        let is_missed = sched.queue.holds(|task| task.affinity().contains(cpu.id));
+        assert!(!is_missed, "an idle CPU passes by a task that waits");
+    }
 }
 
 /// Takes a task from the CPU that has the most to do, when that leaves this

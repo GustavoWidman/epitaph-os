@@ -84,6 +84,7 @@ pub(super) const TESTS: &[Test] = &[
     ("root_left_to_halt", root_left_to_halt),
     ("own_value", own_value),
     ("work_stealing", work_stealing),
+    ("passed_queue_gets_work", passed_queue_gets_work),
     ("interrupt_stack", interrupt_stack),
     #[cfg(target_arch = "x86_64")]
     ("nmi_with_any_base", nmi_with_any_base),
@@ -1781,6 +1782,73 @@ fn work_stealing() -> TestResult {
         stolen && ran_on.load(Ordering::Acquire) != me,
         "a queued task stayed on a busy CPU while others were idle",
     )
+}
+
+/// A CPU passes by the queue of a busy one that has nothing for it, until there
+/// is a task that it may run: one that comes, or one that waited there and gets
+/// other CPUs, by its own wish or from its control group.
+fn passed_queue_gets_work() -> TestResult {
+    let me = percpu::this().id;
+    let Some(other) = percpu::online().iter().find(|&cpu| cpu != me) else {
+        return Ok(());
+    };
+    sched::set_affinity(&sched::current(), only(me));
+    let result = pass_and_find(me, other);
+    sched::set_affinity(&sched::current(), CpuSet::ALL);
+    result
+}
+
+fn pass_and_find(me: usize, other: usize) -> TestResult {
+    let kick = || smp::kick(percpu::get(other).expect("a CPU that is up"));
+    let ways: [fn(&Arc<sched::Task>) -> TestResult; 3] = [
+        |_| {
+            let queues = sched::quiet(CpuSet::ALL, || {});
+            queues.map_err(|_| "cannot make a thread")?();
+            Ok(())
+        },
+        |bound| {
+            sched::set_affinity(bound, CpuSet::ALL);
+            Ok(())
+        },
+        |bound| {
+            sched::grant(bound, CpuSet::ALL);
+            Ok(())
+        },
+    ];
+    for (at, change) in ways.into_iter().enumerate() {
+        let join = Join::new();
+        let over = Arc::new(AtomicBool::new(false));
+        let bound = {
+            let over = over.clone();
+            join.spawn_on(only(me), move || {
+                while !over.load(Ordering::Acquire) {
+                    sched::yield_now();
+                }
+                Ok(())
+            })?
+        };
+        if at == 2 {
+            sched::grant(&bound, only(me));
+            sched::set_affinity(&bound, CpuSet::ALL);
+        }
+        let passes = || {
+            let cpu = percpu::get(me).expect("a CPU that is up");
+            cpu.no_use_to.load(Ordering::Relaxed) & 1 << other != 0
+        };
+        // It looks when it is told that there may be something.
+        let has_passed = spin_until(|| {
+            kick();
+            passes()
+        });
+        let result = change(&bound);
+        let looks_again = !passes();
+        over.store(true, Ordering::Release);
+        join.wait(1)?;
+        result?;
+        check(has_passed, "a CPU looks again and again where nothing is")?;
+        check(looks_again, "a CPU passes by a task that it may run")?;
+    }
+    Ok(())
 }
 
 /// What a thread changes of its own is whole for those who look at it from

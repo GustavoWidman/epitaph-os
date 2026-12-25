@@ -385,7 +385,7 @@ impl CpuSched {
         }
         task.clone().in_place(|place| {
             self.queue.join(weighed(place), &task);
-            self.queue.push(weighed(place), task);
+            self.push(weighed(place), task);
         });
     }
 
@@ -400,7 +400,7 @@ impl CpuSched {
             self.queue.join(group, &task);
             let running = (others.as_ref(), current);
             let goes_first = self.queue.goes_before((group, &task), running);
-            self.queue.push(group, task);
+            self.push(group, task);
             goes_first
         })
     }
@@ -427,7 +427,14 @@ impl CpuSched {
             return self.requeue_realtime(task);
         }
         task.clone()
-            .in_place(|place| self.queue.push(weighed(place), task));
+            .in_place(|place| self.push(weighed(place), task));
+    }
+
+    /// Has the ordinary `task` of `group`, which counts here, wait for its turn.
+    fn push(&mut self, group: Option<&Arc<Group>>, task: Arc<Task>) {
+        let cpu = percpu::get(self.id).expect("a task waits for a CPU that is not up");
+        cpu.is_of_use_to(task.affinity());
+        self.queue.push(group, task);
     }
 
     /// The current task `task` turns out to be busy.

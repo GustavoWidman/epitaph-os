@@ -516,6 +516,7 @@ fn idle_cpu_hears_of_work() -> TestResult {
     let here = CpuSet(1 << percpu::this().id);
     sched::set_affinity(&sched::current(), here);
     let bound = kicks_for(here, &[here]);
+    let all_bound = kicks_for(here, &[here, here, here]);
     let bound_of_three = kicks_for(here, &[here, CpuSet::ALL, CpuSet::ALL]);
     sched::set_affinity(&sched::current(), CpuSet::ALL);
     let free = kicks_for(CpuSet::ALL, &[here]);
@@ -524,6 +525,10 @@ fn idle_cpu_hears_of_work() -> TestResult {
     check(
         bound? <= SWITCHES / 10,
         "a CPU was woken for a thread that it may not run",
+    )?;
+    check(
+        all_bound? <= SWITCHES / 10,
+        "CPUs were woken again and again for threads that they may not run",
     )?;
     check(
         bound_of_three? >= SWITCHES / 10,

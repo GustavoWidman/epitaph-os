@@ -395,6 +395,7 @@ fn moving_the_load_moves_what_fits() {
     let taken = queue.take_lighter(unit * 3, |task| task.number != 3);
     assert_eq!(number(taken), Some(2));
     assert_eq!(number(queue.take_lighter(unit, |_| true)), Some(1));
+    assert!(queue.holds(|task| task.number == 3) && !queue.holds(|task| task.number == 9));
     assert!(queue.steal(|_| true).is_some());
     assert_eq!(queue.len(), 1);
     assert_eq!(queue.count(&light) + queue.count(&heavy), 1);

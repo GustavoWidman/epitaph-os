@@ -71,6 +71,10 @@ pub struct PerCpu {
     /// How many ordinary tasks wait in the queue of `sched`, for other CPUs
     /// that look for work. It changes under that lock.
     pub(crate) waiting: AtomicU32,
+    /// The CPUs that looked for an ordinary task that waits in the queue of
+    /// `sched` and may run on them, and found none. There is none since. It
+    /// changes under that lock.
+    pub(crate) no_use_to: AtomicU64,
     pub(crate) idle: Idle,
     pub(crate) kicks: Kicks,
     /// TLB shootdown requests from other CPUs, and the user root this CPU
@@ -176,6 +180,7 @@ pub fn create(id: usize, hardware_id: u64) -> &'static PerCpu {
         current: AtomicPtr::new(null_mut()),
         sched: IrqSpinLock::new(CpuSched::new(id)),
         waiting: AtomicU32::new(0),
+        no_use_to: AtomicU64::new(0),
         idle: Idle::new(),
         kicks: Kicks::new(),
         tlb: tlb::CpuTlb::new(),
@@ -221,6 +226,7 @@ pub struct CpuSet(pub u64);
 
 impl CpuSet {
     pub const ALL: CpuSet = CpuSet(u64::MAX);
+    pub const NONE: CpuSet = CpuSet(0);
 
     pub const fn contains(self, cpu: usize) -> bool {
         cpu < MAX_CPUS && self.0 & (1 << cpu) != 0
@@ -228,6 +234,10 @@ impl CpuSet {
 
     pub const fn intersect(self, other: CpuSet) -> CpuSet {
         CpuSet(self.0 & other.0)
+    }
+
+    pub const fn without(self, other: CpuSet) -> CpuSet {
+        CpuSet(self.0 & !other.0)
     }
 
     pub const fn is_empty(self) -> bool {
