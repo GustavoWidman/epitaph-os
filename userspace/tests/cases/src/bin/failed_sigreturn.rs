@@ -1,11 +1,12 @@
 // standalone: Gives up its stack.
 //! `rt_sigreturn` without a frame raises `SIGSEGV`, and the handler finds 0 as
-//! the result of the call, whatever the register had before.
+//! the result of the call, whatever the register had before. So it does if the
+//! frame would go past the last address.
 
 use std::ffi::{c_int, c_void};
 
 use abi::{Pod, SigaltStack};
-use cases::identity::must;
+use cases::identity::{expect, must};
 use cases::raw::{call, Sys};
 use cases::{fail, sys};
 
@@ -17,6 +18,9 @@ const RESULT: usize = if cfg!(target_arch = "x86_64") {
 } else {
     184
 };
+
+/// Stack pointers without a frame, which on `x86_64` would begin 8 bytes below.
+const NOWHERE: [u64; 3] = [0x1000, 0, 0u64.wrapping_sub(16)];
 
 extern "C" fn on_fault(_signal: c_int, _info: *mut c_void, context: *mut c_void) {
     // SAFETY: the kernel's `ucontext`, which has the register there.
@@ -39,6 +43,14 @@ fn main() {
     let handler = on_fault as extern "C" fn(c_int, *mut c_void, *mut c_void);
     let flags = sys::SA_SIGINFO | SA_ONSTACK;
     sys::set_handler(sys::SIGSEGV, handler as usize, flags);
+    for stack in NOWHERE {
+        let child = sys::spawn(|| return_from(stack));
+        let name = format!("how a return from {stack:#x} ended");
+        expect(sys::wait(child), 0, &name);
+    }
+}
+
+fn return_from(stack: u64) -> ! {
     // SAFETY: the handler has a stack of its own and ends the process.
     unsafe {
         #[cfg(target_arch = "aarch64")]
@@ -48,7 +60,7 @@ fn main() {
             "mov x8, #139",
             "svc #0",
             "brk #1",
-            nowhere = in(reg) 0x1000u64,
+            nowhere = in(reg) stack,
             options(noreturn),
         );
         #[cfg(target_arch = "x86_64")]
@@ -57,7 +69,7 @@ fn main() {
             "mov eax, 15",
             "syscall",
             "ud2",
-            nowhere = in(reg) 0x1000u64,
+            nowhere = in(reg) stack,
             options(noreturn),
         );
     }

@@ -136,7 +136,8 @@ pub(super) fn push(frame: &mut TrapFrame, delivery: &SignalDelivery) -> Result<(
 
 pub(super) fn pop(frame: &mut TrapFrame) -> Result<SignalReturn, Errno> {
     let base = frame.sp;
-    if base & 15 != 0 {
+    // The program may have put its stack pointer anywhere.
+    if base & 15 != 0 || base.checked_add(FRAME_SIZE).is_none() {
         return Err(Errno::EFAULT);
     }
     let registers: [u64; REGISTER_WORDS] = read(base + SIGCONTEXT)?;
