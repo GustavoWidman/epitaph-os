@@ -17,9 +17,9 @@ use super::{Closed, Connections, Held, Key, Part};
 use crate::{
     inet::{
         now,
-        record::address,
+        record::{address, port_rights, rights_again},
         tcp::{
-            record::{clock, clock_again, key_again, port_rights, rights_again},
+            record::{clock, clock_again, key_again},
             TcpSocket,
         },
         Family,
