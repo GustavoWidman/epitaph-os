@@ -143,7 +143,7 @@ fn enter(port: &Port, mut frame: Frame, ours: bool) {
 
 /// A frame arriving on `link`: packet sockets see it, then who stands on the
 /// interface, then the protocol it is for.
-fn input(config: &config::Config, link: &Link, frame: Frame, ours: bool) {
+fn input(config: &config::Config, link: &Link, mut frame: Frame, ours: bool) {
     let interface = &link.interface;
     if !link.is_up() {
         interface.count(Count::ReceiveDropped);
@@ -160,9 +160,13 @@ fn input(config: &config::Config, link: &Link, frame: Frame, ours: bool) {
     } else {
         Direction::OtherHost
     };
-    packet::tap(interface, header, &frame.packet, direction);
-    let mut frame = frame;
     let above = interface.above();
+    // It arrived, unless it goes on from here. Whoever reads a packet socket's
+    // copy finds that it no longer takes anything of the sender's buffer.
+    if above.is_none() {
+        frame.packet.charge = None;
+    }
+    packet::tap(interface, header, &frame.packet, direction);
     if !filter::incoming(link, &mut frame, direction) {
         return;
     }
