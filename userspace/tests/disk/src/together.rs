@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use cases::fail;
 use cases::identity::{expect, must};
 use cases::raw::{call, Sys};
+use cases::supervise::{close, pidfd_open, poll, POLLIN};
 use cases::sys::{self, Pid};
 
 use crate::next::{say, Look};
@@ -130,7 +131,13 @@ impl Waiter {
     }
 
     pub fn end(self) {
+        const LONGEST: Duration = Duration::from_secs(20);
         let _given = (self.give)(self.pid);
+        let pidfd = must(pidfd_open(self.pid, 0), "pidfd_open");
+        if poll(pidfd, POLLIN, LONGEST) == 0 {
+            fail(format!("the one with {} waits on", self.name));
+        }
+        close(pidfd);
         let name = format!("how the one with {} ended", self.name);
         expect(sys::wait(self.pid), 0, &name);
     }
