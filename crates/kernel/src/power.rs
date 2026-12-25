@@ -3,21 +3,26 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use spin::Once;
+
 use crate::{
     acpi::Fadt,
     arch::{Arch, CurrentArch, Platform},
-    cmdline, console, firmware, log,
-    sync::IrqSpinLock,
-    trial,
+    cmdline, console, firmware, log, trial,
 };
 
-static FADT: IrqSpinLock<Fadt> = IrqSpinLock::new(Fadt {
+/// Read without a lock, as a CPU that stops for good may not wait for one: who
+/// has it may have stopped before.
+static FADT: Once<Fadt> = Once::new();
+
+/// What a machine without a FADT says.
+static NO_FADT: Fadt = Fadt {
     soft_off: None,
     sleep_control: None,
     psci: None,
     reset: None,
     timer: None,
-});
+};
 
 /// Where the firmware's tables start.
 static RSDP: AtomicU64 = AtomicU64::new(0);
@@ -32,7 +37,9 @@ pub fn rsdp() -> u64 {
 pub fn init(rsdp: u64) {
     RSDP.store(rsdp, Ordering::Relaxed);
     match Fadt::read(rsdp) {
-        Ok(fadt) => *FADT.lock() = fadt,
+        Ok(fadt) => {
+            FADT.call_once(|| fadt);
+        }
         Err(err) => log!(
             Warning,
             "Epitaph cannot power off: cannot read the ACPI FADT: {err:?}"
@@ -41,8 +48,8 @@ pub fn init(rsdp: u64) {
 }
 
 /// What the FADT says about power and, on aarch64, PSCI.
-pub fn fadt() -> Fadt {
-    FADT.lock().clone()
+pub fn fadt() -> &'static Fadt {
+    FADT.get().unwrap_or(&NO_FADT)
 }
 
 /// Turns the machine off once all output is sent, or halts this CPU when the
@@ -52,7 +59,7 @@ pub fn power_off() -> ! {
     trial::call_off();
     console::finish();
     let fadt = fadt();
-    CurrentArch::power_off(&fadt);
+    CurrentArch::power_off(fadt);
     // A machine that ACPI turns off may still take a moment to go.
     if fadt.soft_off.is_none() && fadt.sleep_control.is_none() {
         firmware::reset(firmware::Reset::Shutdown);
@@ -67,7 +74,7 @@ pub fn reset() -> ! {
     if cmdline::value("reboot").is_some_and(asks_firmware) {
         firmware::reset(firmware::Reset::Cold);
     }
-    CurrentArch::reset(&fadt());
+    CurrentArch::reset(fadt());
     firmware::reset(firmware::Reset::Cold);
     CurrentArch::cpu().halt()
 }

@@ -28,6 +28,8 @@ const UNASKED: i32 = 5;
 
 /// The CPU that failed first, plus one.
 static FAILED: AtomicUsize = AtomicUsize::new(0);
+/// The CPUs that are on their way to stop for it, a bit each.
+static STOPS: AtomicU64 = AtomicU64::new(0);
 /// The CPUs that stopped for it, a bit each.
 static STOPPED: AtomicU64 = AtomicU64::new(0);
 /// Whether nothing failed and the CPUs stop for the next kernel, which wants
@@ -148,11 +150,13 @@ fn stop_within(patience: Duration) -> percpu::CpuSet {
 
 /// Stops the calling CPU for good if another one failed. The handler of the
 /// interrupt between CPUs calls it, and every loop that spins with
-/// interrupts masked.
+/// interrupts masked. In such a loop on its way to stop, the CPU goes on: to
+/// start over there would take more of its stack each time around.
 #[inline]
 pub(crate) fn stop_if_asked() {
     let failed = FAILED.load(Ordering::Relaxed);
-    if failed != 0 && failed != percpu::this().id + 1 {
+    let me = percpu::this().id;
+    if failed != 0 && failed != me + 1 && STOPS.load(Ordering::Relaxed) & 1 << me == 0 {
         stop();
     }
 }
@@ -160,6 +164,7 @@ pub(crate) fn stop_if_asked() {
 #[cold]
 fn stop() -> ! {
     CurrentArch::cpu().disable_interrupts();
+    STOPS.fetch_or(1 << percpu::this().id, Ordering::Relaxed);
     let parks = PARKS.load(Ordering::Acquire);
     if parks {
         kexec::quiet_cpu();

@@ -127,7 +127,7 @@ fn write_byte(register: &Option<(ByteRegister, u8)>) {
 /// another kernel starts.
 fn count_stolen_time() {
     let fadt = power::fadt();
-    let call = |function: u32, about: u32| psci_call(&fadt, function.into(), about.into(), 0, 0);
+    let call = |function: u32, about: u32| psci_call(fadt, function.into(), about.into(), 0, 0);
     let found = pv_time::find(call).and_then(|address| map_area(PhysAddr::new(address)));
     if let Some(area) = found {
         // SAFETY: it stays mapped, and nothing else is there.

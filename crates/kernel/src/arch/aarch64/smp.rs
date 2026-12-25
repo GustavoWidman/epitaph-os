@@ -113,7 +113,7 @@ pub(super) fn start_cpu(start: CpuStart) -> Result<(), &'static str> {
         code,
         parameters,
     } = start;
-    match psci_call(&power::fadt(), PSCI_CPU_ON, hardware_id, code, parameters) {
+    match psci_call(power::fadt(), PSCI_CPU_ON, hardware_id, code, parameters) {
         0 => Ok(()),
         _ => Err("PSCI CPU_ON failed"),
     }
