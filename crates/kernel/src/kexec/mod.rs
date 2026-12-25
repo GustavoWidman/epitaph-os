@@ -32,6 +32,7 @@ use crate::{
     fs::ext4::rest::{self, Rest},
     kprintln, log,
     namespace::UtsNs,
+    netdev::quiet::Quiet,
     percpu::{self, CpuSet},
     power,
     process::{self, leave::Everybody, rest::Freeze},
@@ -240,9 +241,10 @@ fn say_how_long(held_from: Option<Instant>) {
 }
 
 /// What stands still from before the record is made until the next kernel has
-/// the machine. Files go on before the programs that use them.
+/// the machine. What programs use goes on before them.
 #[derive(Default)]
 struct Still {
+    network: Option<Quiet>,
     files: Option<Rest>,
     clock: Option<wall::Held>,
     programs: Option<Freeze>,
@@ -263,6 +265,7 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
         still.held_from = Some(time::now());
         let rest = still.files.insert(rest::begin()?);
         still.clock = Some(wall::hold());
+        still.network = Some(quiet_network()?);
         return process::leave::nothing(&UtsNs::current(), rest.take_parts());
     }
     // While everything runs, so that what cannot go on costs no pause.
@@ -282,10 +285,23 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
     );
     let rest = still.files.insert(rest::begin()?);
     still.clock = Some(wall::hold());
+    still.network = Some(quiet_network()?);
     let everybody = Everybody::at_rest(freeze, current.task())?;
     let mounts = fs::vfs().mounts();
     let names = UtsNs::current();
     process::leave::programs(everybody, &names, changed, mounts, rest.take_parts())
+}
+
+/// Fails with `EBUSY` if the network does not come to rest.
+fn quiet_network() -> Result<Quiet, Errno> {
+    let from = time::now();
+    let quiet = Quiet::begin().map_err(|why| {
+        log!(Error, "Epitaph cannot leave its programs: {why}");
+        Errno::EBUSY
+    })?;
+    let us = time::now().saturating_duration_since(from).as_micros();
+    log!(Info, "Epitaph has its network at rest after {us} us");
+    Ok(quiet)
 }
 
 /// The settings that somebody changed. Fails with `EBUSY` if something stands in
