@@ -2,19 +2,22 @@
 //! CPU interface.
 //!
 //! INTIDs: 0 the reschedule IPI (an SGI), 27 the EL1 virtual timer (a
-//! PPI), and the SPI of the serial port that ACPI names. Device MSIs are LPIs,
+//! PPI), the SPI of the serial port that ACPI names, and 35 to 38 the PCI
+//! interrupt pins of QEMU's `virt`. Device MSIs are LPIs,
 //! 8192 and up (see `its`), or where there is no ITS other SPIs (see
 //! `gicv2m`).
 
 use alloc::vec::Vec;
 use core::{
     arch::asm,
+    ops::Range,
     sync::atomic::{AtomicU32, AtomicUsize, Ordering},
 };
 
 use super::{gicv2m, its, timer, uaccess::KernelFrame};
 use crate::{
     acpi::{Madt, MPIDR_AFFINITY},
+    irq::{self, LineHandler, SLOTS},
     mm::{paging::map_mmio, PhysAddr},
     mmio,
     percpu::{self, MAX_CPUS},
@@ -26,7 +29,12 @@ pub(super) const VIRTUAL_TIMER_INTID: u32 = 27;
 const KICK_INTID: u32 = 0;
 const PRIORITY: u8 = 0xa0;
 /// INTIDs 1020 to 1023 are special: no interrupt to handle.
-const SPECIAL_INTIDS: core::ops::Range<u32> = 1020..1024;
+const SPECIAL_INTIDS: Range<u32> = 1020..1024;
+
+/// The interrupt pins of the root's bus on QEMU's `virt`.
+const PINS: Range<u32> = 35..39;
+/// The `irq` slots of messages. The pins have those after them.
+pub(super) const MESSAGES: usize = SLOTS - 4;
 
 const GICD_SIZE: usize = 0x1_0000;
 const GICD_CTLR: usize = 0x0000;
@@ -174,6 +182,33 @@ pub(super) fn enable_spi(intid: u32, affinity: u64, trigger: Trigger) {
     let router = gicd + GICD_IROUTER + intid as usize * 8;
     unsafe { mmio::write::<u64>(router, affinity) };
     write32(gicd + GICD_ISENABLER + word, bit);
+}
+
+/// Has the distributor pass the SPI `intid` on no more.
+fn disable_spi(intid: u32) {
+    let gicd = DISTRIBUTOR.load(Ordering::Relaxed);
+    let word = (intid / 32) as usize * 4;
+    write32(gicd + GICD_ICENABLER + word, 1 << (intid % 32));
+    wait_while_set(gicd + GICD_CTLR, GICD_CTLR_RWP);
+}
+
+/// Has `handler` run on the first CPU while the PCI interrupt pin `pin` of the
+/// root's bus is up. Where the pins lead is in the byte code of ACPI, which
+/// the kernel does not run, so it knows that of QEMU's `virt` alone.
+pub(super) fn serve_pin(
+    pin: u8,
+    device: &'static str,
+    handler: LineHandler,
+) -> Result<(), &'static str> {
+    if !timer::is_on_virt() {
+        return Err("no known line for the interrupt pin");
+    }
+    let first = percpu::get(0).ok_or("no first CPU")?.hardware_id;
+    let pin = pin % 4;
+    if irq::serve(MESSAGES + usize::from(pin), device, handler) {
+        enable_spi(PINS.start + u32::from(pin), first, Trigger::Level);
+    }
+    Ok(())
 }
 
 /// This CPU's redistributor: its mapping and its physical address.
@@ -360,10 +395,19 @@ pub(super) fn handle_irq(user: bool) {
             return;
         }
         _ if intid == CONSOLE_INTID.load(Ordering::Relaxed) => crate::console::on_interrupt(),
-        its::FIRST_LPI.. => crate::irq::dispatch((intid - its::FIRST_LPI) as usize),
+        its::FIRST_LPI.. => {
+            // Messages, which are nothing to turn off.
+            let _ = irq::dispatch((intid - its::FIRST_LPI) as usize);
+        }
         _ => {
-            if let Some(slot) = gicv2m::slot(intid) {
-                crate::irq::dispatch(slot);
+            let pin = || {
+                PINS.contains(&intid)
+                    .then(|| MESSAGES + (intid - PINS.start) as usize)
+            };
+            if let Some(slot) = gicv2m::slot(intid).or_else(pin) {
+                if irq::dispatch(slot) {
+                    disable_spi(intid);
+                }
             }
         }
     }

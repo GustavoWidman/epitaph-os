@@ -73,11 +73,16 @@ pub(super) fn find_clock(madt: &Madt) {
     IS_VIRT.store(madt.is_by_qemu, Ordering::Relaxed);
 }
 
+/// Whether the machine is QEMU's `virt`, by its ACPI tables.
+pub(super) fn is_on_virt() -> bool {
+    IS_VIRT.load(Ordering::Relaxed)
+}
+
 /// The time of the PL031, unless the firmware tells the time: the clock is
 /// its own then. Only the byte code of ACPI names a clock, which the kernel
 /// does not run, so it knows none but that of QEMU's `virt`.
 pub(super) fn rtc_unix_seconds() -> Option<u64> {
-    if firmware::supports(Supported::GET_TIME) || !IS_VIRT.load(Ordering::Relaxed) {
+    if firmware::supports(Supported::GET_TIME) || !is_on_virt() {
         return None;
     }
     let rtc = map_mmio(PhysAddr::new(RTC_PHYS), 4096).expect("cannot map the RTC");

@@ -11,7 +11,7 @@ use super::{gic, gicv2m, its, random, serial, smp, timer, Aarch64};
 use crate::{
     acpi::{ByteRegister, Fadt, Madt, PsciConduit},
     arch::contract::platform::{CpuStart, Platform},
-    irq::Msi,
+    irq::{LineHandler, Msi},
     mm::{
         paging::{kernel_root, map, reserve_kernel_pages, PageFlags},
         PhysAddr, VirtAddr, PAGE_SIZE,
@@ -22,6 +22,8 @@ use crate::{
 };
 
 impl Platform for Aarch64 {
+    const LINE_CONTROLLER: &'static str = "GICv3";
+
     fn init_platform(madt: &Madt) {
         timer::disarm();
         timer::find_clock(madt);
@@ -62,6 +64,15 @@ impl Platform for Aarch64 {
             true => its::allocate_msi(requester_id, cpus),
             false => gicv2m::allocate_msi(cpus),
         }
+    }
+
+    fn serve_pin(
+        pin: u8,
+        _line: u8,
+        device: &'static str,
+        handler: LineHandler,
+    ) -> Result<(), &'static str> {
+        gic::serve_pin(pin, device, handler)
     }
 
     fn io_barrier() {

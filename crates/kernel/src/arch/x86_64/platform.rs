@@ -5,7 +5,7 @@ use super::{apic, clock, cpu, exception, kvm, machine_check, paging, random, ser
 use crate::{
     acpi::{ByteRegister, Fadt, Madt},
     arch::contract::platform::{CpuStart, Platform},
-    irq::Msi,
+    irq::{LineHandler, Msi},
     percpu,
     time::{self, Instant},
 };
@@ -27,6 +27,8 @@ fn settle() {
 }
 
 impl Platform for X86_64 {
+    const LINE_CONTROLLER: &'static str = "IO-APIC";
+
     fn init_platform(madt: &Madt) {
         apic::init(madt);
         clock::calibrate();
@@ -78,6 +80,15 @@ impl Platform for X86_64 {
 
     fn allocate_msi(_requester_id: u32, cpus: &[usize]) -> Result<Vec<(Msi, usize)>, &'static str> {
         apic::allocate_msi(cpus)
+    }
+
+    fn serve_pin(
+        _pin: u8,
+        line: u8,
+        device: &'static str,
+        handler: LineHandler,
+    ) -> Result<(), &'static str> {
+        apic::serve_pin(line, device, handler)
     }
 
     /// Stores reach memory and devices in program order on x86_64.
