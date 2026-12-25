@@ -1,6 +1,8 @@
 //! xHCI enumeration runs in process context. A bus owns its devices in
 //! parent-first order, so unplug walks backwards without using the stack.
+//! Each new device has a thread that sets it up, see [`arrival`].
 #![forbid(unsafe_code)]
+mod arrival;
 mod configure;
 mod host;
 mod input;
@@ -104,14 +106,7 @@ fn enumerate(controllers: Vec<(Arc<Device>, Function)>) {
                 for port in 1..=host.ports {
                     host.update(port, topology::PORT_POWER);
                 }
-                buses.push(Bus {
-                    roots: tree::roots(&host, &on),
-                    host,
-                    on,
-                    devices: Vec::new(),
-                    failed: Vec::new(),
-                    started: false,
-                });
+                buses.push(Bus::new(host, on, false));
             }
             Err(why) => log!(Error, "Epitaph xHCI: {why}"),
         }
@@ -125,6 +120,9 @@ fn enumerate(controllers: Vec<(Arc<Device>, Function)>) {
         let mut deadline = time::Instant::NEVER;
         buses.retain_mut(|bus| {
             if bus.host.dead() {
+                if !bus.end_arrivals() {
+                    return true;
+                }
                 while let Some(device) = bus.devices.pop() {
                     Bus::remove(device);
                 }

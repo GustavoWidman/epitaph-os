@@ -1,18 +1,19 @@
 //! Enumeration owns the slot until its configuration is set. Only
 //! failures before that point may restart the port reset sequence.
+use super::arrival::{Outcome, Site};
 use super::topology::Attached;
 use super::{
-    delay, input, storage, tree, Bus, Endpoint, Error, Identity, Interface, Location, Mutex,
-    Peripheral, Pipe, Result, Ring, Setup, Shared,
+    delay, input, storage, Endpoint, Error, Identity, Interface, Location, Mutex, Peripheral, Pipe,
+    Result, Ring, Setup, Shared,
 };
-use crate::log;
+use crate::{log, sync::MutexGuard};
 use ::usb::{
     cdc, class,
     descriptor::{kind, Configuration, Descriptor, Hub},
     endpoint, port, request, rtl, speed,
     xhci::{self, trb, Trb},
 };
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::sync::atomic::AtomicBool;
 use spin::Once;
 
@@ -73,32 +74,40 @@ struct Descriptors {
     network: Option<cdc::Function>,
 }
 
-impl Bus {
-    pub(super) fn enumerate(&mut self, loc: Location) -> Result<()> {
+impl Site {
+    /// Sets up the device after its reset. Until it has an address of its own,
+    /// nobody else may use the one that all have then.
+    pub(super) fn enumerate(
+        &self,
+        loc: Location,
+        default_address: MutexGuard<'_, ()>,
+    ) -> Result<Outcome> {
         let dev = self.allocate(loc)?;
+        self.watch(&dev);
         let descriptors = match self
-            .address(&dev, loc)
+            .address(&dev, loc, default_address)
             .and_then(|()| read_and_select_configuration(&dev))
         {
             Ok(descriptors) => descriptors,
             Err(error) => {
-                dev.disconnect();
+                self.drop_device(&dev);
                 return Err(error);
             }
         };
         match self.configure(&dev, loc, descriptors) {
-            Ok(device) => self.devices.push(device),
+            Ok(device) => Ok(Outcome::Ready(Box::new(device))),
             Err(error) => {
-                dev.disconnect();
-                self.failed.push((loc.parent, loc.port));
-                log!(
-                    Warning,
-                    "Epitaph USB port {} configuration: {error}",
-                    loc.port
-                );
+                self.drop_device(&dev);
+                if !self.is_over() {
+                    log!(
+                        Warning,
+                        "Epitaph USB port {} configuration: {error}",
+                        loc.port
+                    );
+                }
+                Ok(Outcome::Failed)
             }
         }
-        Ok(())
     }
 
     fn allocate(&self, loc: Location) -> Result<Arc<Peripheral>> {
@@ -128,13 +137,19 @@ impl Bus {
             output,
             pipes: [const { Once::new() }; xhci::CONTEXTS],
             gone: AtomicBool::new(false),
+            is_given_up: AtomicBool::new(false),
             lifecycle: Mutex::new(()),
         });
         dev.add_pipe(xhci::EP0, pipe);
         Ok(dev)
     }
 
-    fn address(&self, dev: &Peripheral, loc: Location) -> Result<()> {
+    fn address(
+        &self,
+        dev: &Peripheral,
+        loc: Location,
+        default_address: MutexGuard<'_, ()>,
+    ) -> Result<()> {
         let host = &self.host;
         let input = Shared::new(host.layout.offset(xhci::CONTEXTS + 1))?;
         let write = |index, words: &[u32]| host.layout.write(&input, index, words);
@@ -158,6 +173,7 @@ impl Bus {
         command(trb::ADDRESS_DEVICE)?;
         // Slow address decoders still listen on address zero for a few ms.
         delay(10);
+        drop(default_address);
         if loc.rate == speed::FULL_KBPS {
             // Full-speed EP0 can be 8, 16, 32 or 64 bytes. Asking for all
             // 18 bytes first upsets devices with a larger packet size.
@@ -206,7 +222,7 @@ impl Bus {
             }
             delay(u64::from(info.power_ms).max(100));
         }
-        let entry = tree::publish(self, dev, loc, id, raw, &bytes)?;
+        let entry = self.publish(dev, loc, id, raw, &bytes)?;
         let report = status.and_then(|ep| dev.interrupt(ep).ok());
         let mut attached = Attached {
             entry,
@@ -220,6 +236,10 @@ impl Bus {
             hid: Vec::new(),
             network: None,
         };
+        let is_input = |function: &FunctionDriver| function.interface.class == class::HID;
+        if network.is_some() || functions.iter().any(is_input) {
+            self.wait_in_order();
+        }
         attached.bind_drivers(&functions);
         if let Some(f) = network {
             let interface = |number| {

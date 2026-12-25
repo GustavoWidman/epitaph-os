@@ -26,6 +26,9 @@ pub(super) struct Peripheral {
     /// By device context index. Enumeration sets them up.
     pub(super) pipes: [Once<Mutex<Pipe>>; xhci::CONTEXTS],
     pub(super) gone: AtomicBool,
+    /// Whether each wait for a transfer ends at once, as the device went away
+    /// while it was set up. Its slot stays until that ends too.
+    pub(super) is_given_up: AtomicBool,
     // Serialize submission and recovery with Disable Slot. A waiter never
     // holds this lock, so unplug can terminate a transfer that has no reply.
     pub(super) lifecycle: Mutex<()>,
@@ -46,7 +49,7 @@ impl Peripheral {
     pub(super) fn run(&self, dci: u8, td: &[Trb]) -> Result<usize> {
         let mut pipe = self.pipe(dci)?.lock();
         let active = self.lifecycle.lock();
-        if self.gone.load(Ordering::Acquire) {
+        if self.gone.load(Ordering::Acquire) || self.is_given_up.load(Ordering::Acquire) {
             return Err(Error::Removed);
         }
         let transfer = self.host.submit(
@@ -56,11 +59,17 @@ impl Peripheral {
             td,
             super::host::Notify::Wait,
         )?;
+        // Whoever gave it up in between did not see the transfer.
+        if self.is_given_up.load(Ordering::Acquire) {
+            self.host.end_waits(self.slot);
+        }
         drop(active);
         let event = self.host.wait(
             &transfer,
             Duration::from_secs(if dci == xhci::EP0 { 2 } else { 30 }),
         );
+        // The controller goes on with a transfer that has no event.
+        let event = event.filter(|event| event.code() != completion::INVALID);
         match event.map(Trb::code) {
             Some(completion::SUCCESS | completion::SHORT_PACKET) => {
                 Ok(transfer.remaining(event.unwrap(), td))
@@ -174,6 +183,12 @@ impl Peripheral {
             )
             .ok()?;
         ::usb::descriptor::string(&data[..received])
+    }
+    /// Has the transfers of its setup fail. It takes no lock that is held for
+    /// longer than a moment.
+    pub(super) fn give_up(&self) {
+        self.is_given_up.store(true, Ordering::Release);
+        self.host.end_waits(self.slot);
     }
     pub(super) fn disconnect(&self) {
         let _active = self.lifecycle.lock();

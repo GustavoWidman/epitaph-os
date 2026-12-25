@@ -1,7 +1,13 @@
 //! A bus owns its devices in parent-first order. Unplug removes a
 //! subtree in reverse order without recursion.
-use super::{delay, input, storage, tree, Device, Error, Host, Peripheral, Report, Result, Setup};
-use crate::{device::poll, log, time};
+use super::{
+    arrival::{Arrival, Outcome, Site, DEBOUNCE_MS},
+    delay, input, storage, tree, Device, Error, Host, Peripheral, Report, Result, Setup,
+};
+use crate::{
+    device::{poll, What},
+    log, time,
+};
 use ::usb::{
     descriptor::Hub,
     port, speed,
@@ -14,9 +20,8 @@ pub(super) const PORT_POWER: u32 = 1 << 9;
 const PORT_CHANGES: u32 = 0xfe0000;
 const CONNECT_CHANGE: u32 = 1 << 17;
 const WARM_RESET: u32 = 1 << 31;
-const ATTEMPTS: usize = 4;
-/// The contacts of a plug bounce for up to this long.
-const DEBOUNCE_MS: u64 = 100;
+/// How long to wait before another try to start a thread.
+const RETRY: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy)]
 pub(super) struct Location {
@@ -40,16 +45,44 @@ pub(super) struct Attached {
     pub(super) network: Option<Arc<super::network::Card>>,
 }
 pub(super) struct Bus {
-    pub(super) roots: Vec<tree::Root>,
+    pub(super) roots: Vec<Arc<tree::Root>>,
     pub(super) host: Arc<Host>,
     pub(super) on: Arc<Device>,
     pub(super) devices: Vec<Attached>,
+    /// The devices that are being set up, one at most for a port.
+    pub(super) arrivals: Vec<Arrival>,
     pub(super) failed: Vec<(u8, u8)>,
     /// Whether what was there at the start has been found.
-    pub(super) started: bool,
+    started: bool,
+    /// A device waits until another one is set up, which may have the last
+    /// slot of the controller.
+    is_short_of_slots: bool,
+    /// There was no memory for the thread of a device.
+    is_short_of_memory: bool,
+    /// When to try again to start that.
+    retry: Option<time::Instant>,
 }
 impl Bus {
+    pub(super) fn new(host: Arc<Host>, on: Arc<Device>, started: bool) -> Self {
+        Self {
+            roots: tree::roots(&host, &on),
+            host,
+            on,
+            devices: Vec::new(),
+            arrivals: Vec::new(),
+            failed: Vec::new(),
+            started,
+            is_short_of_slots: false,
+            is_short_of_memory: false,
+            retry: None,
+        }
+    }
+
     pub(super) fn service(&mut self) -> time::Instant {
+        self.take_outcomes();
+        if self.retry.is_some_and(|at| time::now() >= at) {
+            self.look_again();
+        }
         if self.host.changed.swap(false, Ordering::AcqRel) {
             for port in 1..=self.host.ports {
                 self.root(port);
@@ -71,7 +104,53 @@ impl Bus {
             }
             index += 1;
         }
-        deadline
+        deadline.min(self.retry.unwrap_or(time::Instant::NEVER))
+    }
+
+    /// Takes the devices that are set up, and has the ports looked at whose
+    /// events had to wait for that.
+    fn take_outcomes(&mut self) {
+        let mut has_missed = false;
+        let (devices, failed) = (&mut self.devices, &mut self.failed);
+        let short_of_slots = &mut self.is_short_of_slots;
+        self.arrivals.retain_mut(|arrival| {
+            let Some(outcome) = arrival.outcome() else {
+                if !arrival.has_port() && !arrival.is_over() {
+                    has_missed |= core::mem::take(&mut arrival.has_missed);
+                }
+                return true;
+            };
+            match outcome {
+                Outcome::Ready(device) if arrival.is_over() => Self::remove(*device),
+                Outcome::Ready(device) => devices.push(*device),
+                Outcome::Failed => failed.push(arrival.place),
+                Outcome::Gone => {}
+            }
+            has_missed |= arrival.has_missed | core::mem::take(short_of_slots);
+            false
+        });
+        if has_missed {
+            self.look_again();
+        }
+    }
+
+    /// Has every port looked at.
+    fn look_again(&mut self) {
+        self.retry = None;
+        self.host.changed.store(true, Ordering::Release);
+        for device in &mut self.devices {
+            device.first_scan = true;
+        }
+    }
+
+    /// Ends every setup, as the controller is gone. Returns whether they
+    /// have ended.
+    pub(super) fn end_arrivals(&mut self) -> bool {
+        for arrival in &mut self.arrivals {
+            arrival.end();
+        }
+        self.take_outcomes();
+        self.arrivals.is_empty()
     }
 
     pub(super) fn remove(device: Attached) {
@@ -106,6 +185,11 @@ impl Bus {
                 }
             }
             self.failed.retain(|(parent, _)| !gone.contains(parent));
+            for arrival in &mut self.arrivals {
+                if gone.contains(&arrival.place.0) {
+                    arrival.end();
+                }
+            }
             for child in (index..self.devices.len()).rev() {
                 if gone.contains(&self.devices[child].dev.slot) {
                     Self::remove(self.devices.remove(child));
@@ -115,16 +199,30 @@ impl Bus {
         !connected
     }
 
+    /// Whether the setup of a device resets the port, or waits for it to rest.
+    /// It looks at the port itself then, and what happens there has to wait.
+    fn is_taken(&mut self, place: (u8, u8)) -> bool {
+        let arrival = self
+            .arrivals
+            .iter_mut()
+            .find(|arrival| arrival.place == place);
+        arrival.is_some_and(|arrival| {
+            arrival.has_missed |= arrival.has_port();
+            arrival.has_port()
+        })
+    }
+
     fn root(&mut self, number: u8) {
-        let mut status = self.host.port(number);
+        if self.is_taken((0, number)) {
+            return;
+        }
+        let status = self.host.port(number);
+        // A reset that began since then shows in the status.
+        if self.is_taken((0, number)) {
+            return;
+        }
         let plugged = CONNECT_CHANGE | port::CONNECTED;
-        if self.started && status & plugged == plugged {
-            delay(DEBOUNCE_MS);
-            status = self.host.port(number);
-        }
-        if status & PORT_CHANGES != 0 {
-            self.host.update(number, status & PORT_CHANGES);
-        }
+        let is_bouncing = self.started && status & plugged == plugged;
         let protocol = self.host.protocols.iter().find(|cap| {
             matches!(cap, Capability::Protocol {first,count,..} if number >= *first && number - first < *count)
         });
@@ -140,7 +238,13 @@ impl Bus {
             root.slot_type = *slot_type;
             root.rates = *rates;
         }
-        self.scan(Port::Root(root), number, status);
+        let port = Port::Root(root);
+        // The one to be set up after another that went away finds out from the
+        // port that its plug may bounce.
+        let is_next = self.arrivals.iter().any(|one| one.place == (0, number));
+        let kept = if is_next { CONNECT_CHANGE } else { 0 };
+        port.clear_changes(&self.host, number, status & !kept);
+        self.scan(port, number, status, is_bouncing);
     }
 
     fn hub(&mut self, index: usize) {
@@ -167,82 +271,122 @@ impl Bus {
         let dev = device.dev.clone();
         let location = device.location;
         for number in 1..=hub.ports {
+            if self.is_taken((dev.slot, number)) {
+                continue;
+            }
             let Ok(status) = dev.port_status(number) else {
                 continue;
             };
-            for bit in 0..8 {
-                if status & (1 << (16 + bit)) != 0 {
-                    let feature = port::change(bit, hub.super_speed);
-                    let _ = dev.control(Setup::clear_port_feature(number, feature), &mut []);
-                }
+            if self.is_taken((dev.slot, number)) {
+                continue;
             }
-            self.scan(Port::Hub(&dev, location, hub.super_speed), number, status);
+            let port = Port::Hub(dev.clone(), location, hub.super_speed);
+            port.clear_changes(&self.host, number, status);
+            self.scan(port, number, status, false);
         }
     }
 
-    fn scan(&mut self, port: Port<'_>, number: u8, mut status: u32) {
-        let (parent, super_speed, change) = match &port {
-            Port::Root(root) => (0, root.super_speed, CONNECT_CHANGE),
-            Port::Hub(dev, _, ss) => (dev.slot, *ss, port::CONNECTION_CHANGE),
+    fn scan(&mut self, port: Port, number: u8, status: u32, is_bouncing: bool) {
+        let place = (port.slot(), number);
+        let change = match &port {
+            Port::Root(_) => CONNECT_CHANGE,
+            Port::Hub(..) => port::CONNECTION_CHANGE,
         };
         let connected = status & port::CONNECTED != 0;
-        let warm = super_speed && port::needs_warm_reset(status);
+        let warm = port.is_super_speed() && port::needs_warm_reset(status);
         let changed = status & change != 0;
         if changed || !connected && !warm {
-            self.failed.retain(|entry| *entry != (parent, number));
+            self.failed.retain(|entry| *entry != place);
         }
-        if self.present(parent, number, connected || warm, changed || warm)
-            || self.failed.contains(&(parent, number))
+        if let Some(arrival) = self
+            .arrivals
+            .iter_mut()
+            .find(|arrival| arrival.place == place)
+        {
+            if changed || !connected && !warm {
+                arrival.end();
+            }
+            return;
+        }
+        if self.present(place.0, number, connected || warm, changed || warm)
+            || self.failed.contains(&place)
         {
             return;
         }
-        let mut error = Error::Invalid("port reset failed");
-        for attempt in 0..ATTEMPTS {
-            if self.host.dead() {
-                return;
-            }
-            let warm =
-                super_speed && (port::needs_warm_reset(status) || status & port::CONNECTED == 0);
-            // A SuperSpeed root port trains automatically on first contact.
-            if attempt != 0 || warm || !super_speed || !port::ready(status) || parent != 0 {
-                status = match port.reset(&self.host, number, warm) {
-                    Ok(value) => value,
-                    Err(why) => {
-                        error = why;
-                        continue;
-                    }
-                };
-                if !port::ready(status) || super_speed && port::needs_warm_reset(status) {
-                    if !super_speed && status & port::CONNECTED == 0 {
-                        return;
-                    }
-                    continue;
+        // Without other setups the controller says itself that it is full.
+        if !self.arrivals.is_empty()
+            && self.devices.len() + self.arrivals.len() >= self.host.slots.into()
+        {
+            self.is_short_of_slots = true;
+            return;
+        }
+        match self.site(port, number, status) {
+            Ok(site) => match Arrival::start(site, is_bouncing) {
+                Some(arrival) => {
+                    self.arrivals.push(arrival);
+                    self.is_short_of_memory = false;
                 }
-            }
-            // A device can enable its pull-up before its control pipe works.
-            delay(20);
-            match self.enumerate(port.location(number, status)) {
-                Ok(()) => return,
-                Err(why) => error = why,
+                None => {
+                    self.retry = Some(time::now() + RETRY);
+                    if !core::mem::replace(&mut self.is_short_of_memory, true) {
+                        log!(Warning, "Epitaph USB: no memory to set up a device");
+                    }
+                }
+            },
+            Err(why) => {
+                self.failed.push(place);
+                let (slot, number) = place;
+                log!(Warning, "Epitaph USB slot {slot} port {number}: {why}");
             }
         }
-        // Our own resets also generate port events. Wait for a fresh
-        // connection before spending another four attempts on this port.
-        self.failed.push((parent, number));
-        log!(Warning, "Epitaph USB slot {parent} port {number}: {error}");
+    }
+
+    /// The port with what the setup of its device needs.
+    fn site(&self, port: Port, number: u8, status: u32) -> Result<Site> {
+        let slot = port.slot();
+        let root_port = match &port {
+            Port::Root(_) => number,
+            Port::Hub(_, hub, _) => hub.slot.root,
+        };
+        let root = self.roots.iter().find(|root| root.has(root_port));
+        let root = root.ok_or("unknown root hub")?.clone();
+        let of_devices = self
+            .devices
+            .iter()
+            .filter_map(|device| match &device.entry.what {
+                What::Usb(node) if node.bus == root.bus => Some(node.number),
+                _ => None,
+            });
+        let of_arrivals = self
+            .arrivals
+            .iter()
+            .filter(|arrival| arrival.bus == root.bus)
+            .map(|arrival| arrival.number);
+        let taken: Vec<u8> = of_devices.chain(of_arrivals).collect();
+        let address = (2..=127).find(|address| !taken.contains(address));
+        let hub = self.devices.iter().find(|device| device.dev.slot == slot);
+        Ok(Site::new(
+            &self.host,
+            &self.on,
+            root,
+            hub.map(|hub| hub.entry.clone()),
+            address.ok_or("USB bus full")?,
+            (port, number, status),
+        ))
     }
 }
 
 #[derive(Default)]
-struct RootPort {
+pub(super) struct RootPort {
     super_speed: bool,
     slot_type: u8,
     rates: [u32; 16],
 }
 
-enum Port<'a> {
+pub(super) enum Port {
     Root(RootPort),
-    Hub(&'a Peripheral, Location, bool),
+    /// The hub, where that is, and whether it is a SuperSpeed one.
+    Hub(Arc<Peripheral>, Location, bool),
 }
 
 impl Peripheral {
@@ -255,15 +399,51 @@ impl Peripheral {
     }
 }
 
-impl Port<'_> {
-    fn reset(&self, host: &Host, number: u8, warm: bool) -> Result<u32> {
+impl Port {
+    /// The slot of its hub, or 0 for the root's.
+    pub(super) fn slot(&self) -> u8 {
+        match self {
+            Self::Root(_) => 0,
+            Self::Hub(dev, ..) => dev.slot,
+        }
+    }
+
+    pub(super) fn is_super_speed(&self) -> bool {
+        match self {
+            Self::Root(root) => root.super_speed,
+            Self::Hub(.., super_speed) => *super_speed,
+        }
+    }
+
+    /// Has the port tell of the next changes, once those in `status` are seen.
+    pub(super) fn clear_changes(&self, host: &Host, number: u8, status: u32) {
+        match self {
+            Self::Root(_) if status & PORT_CHANGES != 0 => {
+                host.update(number, status & PORT_CHANGES);
+            }
+            Self::Root(_) => {}
+            Self::Hub(dev, _, super_speed) => {
+                for bit in (0..8).filter(|bit| status & 1 << (16 + bit) != 0) {
+                    let feature = port::change(bit, *super_speed);
+                    let _ = dev.control(Setup::clear_port_feature(number, feature), &mut []);
+                }
+            }
+        }
+    }
+
+    /// Resets the port and gives its status. What it says of a change is
+    /// cleared, as the reset itself can have made it. Whichever device is
+    /// there is the one to set up.
+    pub(super) fn reset(&self, host: &Host, number: u8, warm: bool) -> Result<u32> {
         match self {
             Self::Root(_) => {
                 host.update(number, if warm { WARM_RESET } else { port::RESETTING });
                 poll(Duration::from_millis(250), || {
                     port::ready(host.port(number))
                 });
-                Ok(host.port(number))
+                let status = host.port(number);
+                self.clear_changes(host, number, status);
+                Ok(status)
             }
             Self::Hub(dev, ..) => {
                 delay(DEBOUNCE_MS);
@@ -277,18 +457,13 @@ impl Port<'_> {
                         break;
                     }
                 }
-                let change = if warm {
-                    port::C_BH_RESET
-                } else {
-                    port::C_RESET
-                };
-                let _ = dev.control(Setup::clear_port_feature(number, change), &mut []);
+                self.clear_changes(host, number, status);
                 Ok(status)
             }
         }
     }
 
-    fn location(&self, number: u8, status: u32) -> Location {
+    pub(super) fn location(&self, number: u8, status: u32) -> Location {
         let (dev, parent, super_speed) = match self {
             Self::Hub(dev, parent, super_speed) => (dev, parent, super_speed),
             Self::Root(root) => {

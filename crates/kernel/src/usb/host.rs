@@ -206,6 +206,8 @@ pub struct Host {
     _scratch: Vec<Shared>,
     _table: Shared,
     commands: Mutex<Ring>,
+    /// Held while a device answers to address 0, as each does after a reset.
+    pub(super) default_address: Mutex<()>,
     pub(super) limits: Limits,
     event_ring: Shared,
     events: IrqSpinLock<Events>,
@@ -353,6 +355,7 @@ impl Host {
             _scratch: scratch,
             _table: table,
             commands: Mutex::new(commands),
+            default_address: Mutex::new(()),
             limits,
             event_ring,
             events: IrqSpinLock::new(Events {
@@ -407,6 +410,18 @@ impl Host {
     pub fn cancel(&self, slot: Option<u8>) {
         self.events.lock().active.retain(|transfer| {
             if slot.is_some_and(|s| transfer.slot != s) {
+                return true;
+            }
+            *transfer.answer.lock() = Some(Trb::default());
+            transfer.notify();
+            false
+        });
+    }
+    /// Ends the waits for transfers of `slot`, which the controller may still
+    /// be at.
+    pub(super) fn end_waits(&self, slot: u8) {
+        self.events.lock().active.retain(|transfer| {
+            if transfer.slot != slot || !matches!(transfer.notify, Notify::Wait) {
                 return true;
             }
             *transfer.answer.lock() = Some(Trb::default());
