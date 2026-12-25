@@ -69,6 +69,25 @@ pub fn pages_to_make(record: &Record) -> u64 {
     bytes.div_ceil(PAGE)
 }
 
+/// What a mounted ext4 filesystem takes at most, in bytes: 128 KiB of it are
+/// the checks that passed, and the rest its flusher and what it reads first.
+const FILESYSTEM: u64 = 512 << 10;
+/// The same for each MiB of its disk. A group takes 20 bytes, and is as small
+/// as 8 MiB.
+const FOR_MIB: u64 = 4;
+/// A file without a name.
+const UNNAMED_FILE: u64 = 2048;
+
+/// How many pages a kernel takes to go on with the filesystems in `record`,
+/// which has been read.
+pub fn pages_to_mount(record: &Record) -> u64 {
+    let bytes = record.disk_filesystems.iter().map(|part| {
+        let of_disk = part.len.div_ceil(1 << 20) * FOR_MIB;
+        FILESYSTEM + of_disk + part.unnamed.len() as u64 * UNNAMED_FILE
+    });
+    bytes.sum::<u64>().div_ceil(PAGE)
+}
+
 /// A record that has a reference to each frame that it names, and the address
 /// spaces that those are from.
 pub struct Holding {
@@ -162,7 +181,9 @@ impl Programs {
         // It could not refuse any more.
         let kept = holding.frames().chain(own.iter().cloned());
         let kept: u64 = kept.map(|frames| frames.end - frames.start).sum();
-        let needs = (READING * record_sum.len).div_ceil(PAGE) + pages_to_make(holding.record());
+        let needs = (READING * record_sum.len).div_ceil(PAGE)
+            + pages_to_mount(holding.record())
+            + pages_to_make(holding.record());
         let left = room.pages().saturating_sub(room.own + kept);
         if left < needs {
             log!(
