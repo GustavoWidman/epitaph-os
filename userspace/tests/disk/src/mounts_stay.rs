@@ -12,13 +12,14 @@ use std::io::{Read, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
-use std::time::Duration;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 use cases::identity::{expect, must};
 use cases::memory::{Region, MAP_PRIVATE};
 use cases::pty::{self, TIOCSCTTY};
 use cases::raw::{at, call, text, Sys, CWD, EBUSY, EIO, ENOENT};
-use cases::sys;
+use cases::{fail, sys};
 use disk::next::{self, say, Next};
 use disk::stay::{
     self, compare, make, mount, names, unmount, Child, BIND, DETACH, NOATIME, NODEV, NOEXEC,
@@ -30,6 +31,8 @@ use disk::written::PAGE;
 const KERNELS: u32 = 6;
 /// What the root is on.
 const DISK: &str = "/dev/vda1";
+/// The size of each of the machine's other disks in sectors, a line each.
+const DISKS: &str = "/etc/kexec-disks";
 /// This program there, under another name.
 const ON_DISK: &str = "/disk/program";
 /// This program in memory, where it is removed once it runs.
@@ -92,6 +95,26 @@ fn mount_all() {
     for name in ["lower", "upper"] {
         mount(name, "/alone/twice", "tmpfs", 0, "");
         make(&format!("/alone/twice/{name}"));
+    }
+}
+
+/// Waits until all disks of the machine have their files. USB finds its own after
+/// the kernel has started, and the files that there are are compared later.
+fn wait_for_disks() {
+    let wanted = must(fs::read_to_string(DISKS), DISKS);
+    let is_there = |wanted: &str| {
+        names("/sys/block").iter().any(|name| {
+            let size = Path::new("/sys/block").join(name).join("size");
+            let size = fs::read_to_string(size).unwrap_or_default();
+            size.trim() == wanted && Path::new("/dev").join(name).exists()
+        })
+    };
+    let start = Instant::now();
+    while !wanted.lines().all(is_there) {
+        if start.elapsed() > Duration::from_secs(30) {
+            fail("the disks take too long");
+        }
+        sleep(Duration::from_millis(20));
     }
 }
 
@@ -496,6 +519,7 @@ fn go_on() -> ! {
     must(pty::set(0, TIOCSCTTY, 0), "TIOCSCTTY");
     stay::begin();
     mount_all();
+    wait_for_disks();
     let terminal = must(pty::open("/dev/tty", READ_WRITE), "/dev/tty");
     let children = children();
     let mut last = 0;
@@ -532,6 +556,6 @@ fn go_on() -> ! {
     mount("none", "/", "", REMOUNT | RDONLY, "");
     say(&format!("the mounts went on under {KERNELS} kernels"));
     loop {
-        std::thread::sleep(Duration::from_secs(1000));
+        sleep(Duration::from_secs(1000));
     }
 }
