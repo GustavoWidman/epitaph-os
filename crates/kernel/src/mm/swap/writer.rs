@@ -18,7 +18,7 @@ use crate::{
     cgroup::memory::{self, Account, Choice, Looks},
     log,
     mm::frame,
-    process::{self, Mm},
+    process::{self, signal::caller_is_killed, Mm},
     sched::{self, WaitQueue},
     sync::Mutex,
     time,
@@ -93,7 +93,7 @@ impl Hand {
         let (mut place, mut from) = self.get();
         let mut out = Vec::new();
         let (mut freed, mut turns) = (0, 0);
-        while freed < pages {
+        while freed < pages && !caller_is_killed() {
             // Held only for one scan: an address space that its program let
             // go of meanwhile goes with its slots in swap then, not when this
             // reclaim ends, after it waited for writes.
@@ -278,7 +278,8 @@ fn make_room() -> bool {
 /// has, and returns how many frames that freed: first those that only the swap
 /// cache has, then those that were not used since the clock last came by, for
 /// [`TURNS`] of it at most. Called with nothing held; waits for the writes,
-/// and for another reclaim that runs.
+/// and for another reclaim that runs, but only until the caller is killed, as
+/// it has no use for the memory then.
 pub fn reclaim(choice: &Choice, pages: u64) -> u64 {
     take(choice, pages, false)
 }
@@ -295,7 +296,9 @@ fn take(choice: &Choice, pages: u64, takes_rest: bool) -> u64 {
     }
     let account = choice.account();
     let users = account.map(memory::users_of);
-    let _scanning = SCANNING.lock();
+    let Some(_scanning) = SCANNING.lock_unless(caller_is_killed) else {
+        return 0;
+    };
     let mut freed = shrink_cache(choice, pages);
     if freed >= pages {
         return freed;
@@ -306,6 +309,9 @@ fn take(choice: &Choice, pages: u64, takes_rest: bool) -> u64 {
     }
     let hand = account.map_or(&HAND, |account| &account.owner.hand);
     freed += hand.go_on(choice, users.as_deref(), pages - freed);
+    if caller_is_killed() {
+        return freed;
+    }
     if account.is_some() && freed == 0 && may_take(account) {
         // What processes that went to other groups left charged here.
         freed = hand.go_on(choice, None, pages);

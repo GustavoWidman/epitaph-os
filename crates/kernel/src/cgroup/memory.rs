@@ -1652,6 +1652,10 @@ fn room_for(short: Short, pages: u64, busy: bool, servers: &mut Option<Instant>)
     if !busy && may_come_back(short, servers) {
         return Room::Soon;
     }
+    // One that is killed needs no room, and may have broken its look off.
+    if signal::caller_is_killed() {
+        return Room::Soon;
+    }
     end_for(short, pages, areas)
 }
 
