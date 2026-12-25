@@ -1,6 +1,7 @@
 //! What a kernel leaves to the next one of its programs, read again in the
 //! same kernel.
 
+mod files;
 mod network;
 mod process;
 mod settings;
@@ -60,6 +61,18 @@ pub(super) const TESTS: &[Test] = &[
     ("a_page_nobody_keeps_is_seen", a_page_nobody_keeps_is_seen),
     ("memory_comes_back", memory_comes_back),
     ("shared_memory_comes_back", shared_memory_comes_back),
+    (
+        "files_in_memory_come_back",
+        files::files_in_memory_come_back,
+    ),
+    (
+        "no_memory_leaves_files_alone",
+        files::no_memory_leaves_files_alone,
+    ),
+    (
+        "a_file_is_in_the_record_once",
+        files::a_file_is_in_the_record_once,
+    ),
     ("has_all_of_a_process", process::has_all_of_a_process),
     ("a_process_comes_back", process::a_process_comes_back),
     ("a_family_comes_back", process::a_family_comes_back),

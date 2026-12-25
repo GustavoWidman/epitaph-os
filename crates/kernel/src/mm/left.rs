@@ -72,11 +72,13 @@ impl<'a> Left<'a> {
             why: Why::Value(why),
         };
         let record = self.record()?;
-        if !record.processes.is_empty() {
-            record.check(Surroundings {
+        let take = &mut self.programs_frames();
+        match record.processes.is_empty() {
+            true => record.check_without_programs(take)?,
+            false => record.check(Surroundings {
                 user_end: USER_END,
-                take: &mut self.programs_frames(),
-            })?;
+                take,
+            })?,
         }
         // The lists are read to the end before the first page of them is free.
         let mut own = Vec::new();

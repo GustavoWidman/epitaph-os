@@ -336,10 +336,18 @@ fn space(
     })
 }
 
-/// What a machine without a program leaves, whose names are in `uts`.
+/// What a machine without a program leaves, whose names are in `uts`: its
+/// `filesystems` on disks and those in memory.
 #[cfg(feature = "handover")]
-pub fn nothing(uts: &UtsNs) -> Result<Holding, Errno> {
-    Holding::new(machine_only(uts), Kept::default(), Default::default())
+pub fn nothing(
+    uts: &UtsNs,
+    filesystems: alloc::vec::Vec<handover::parts::DiskFilesystem>,
+) -> Result<Holding, Errno> {
+    let mut record = machine_only(uts);
+    record.disk_filesystems = filesystems;
+    let mut kept = Kept::default();
+    crate::fs::memory::leave(&mut record, &mut kept)?;
+    Holding::new(record, kept, Default::default())
 }
 
 /// The record of a machine without a program, whose names are in `uts`.

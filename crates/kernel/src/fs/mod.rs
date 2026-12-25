@@ -11,6 +11,7 @@ pub(crate) mod disk;
 mod efivars;
 pub mod ext4;
 pub mod fuse;
+pub mod memory;
 mod mounts;
 pub mod nameless;
 pub mod nsfs;
@@ -122,20 +123,27 @@ impl Host for Kernel {
     }
 }
 
-/// Returns the initial VFS and the executable from the archive, if any.
-pub fn init() -> (&'static Vfs, Option<&'static str>) {
+/// What a filesystem in memory gets its pages from.
+#[cfg(feature = "ktest")]
+pub(crate) fn host() -> Arc<dyn Host> {
+    Arc::new(Kernel)
+}
+
+/// Returns the initial VFS and the executable from the archive, if any. What
+/// an earlier kernel unpacked its archive into, which has `arrived`, goes on as
+/// the root in place of this one's. One without a first program, which whoever
+/// moves on to a disk leaves empty, is of no use to anyone.
+pub fn init(arrived: &memory::Arrived) -> (&'static Vfs, Option<&'static str>) {
     let (vfs, rdinit) = VFS.call_once(|| {
         let host: Arc<dyn Host> = Arc::new(Kernel);
         let archive = initrd::archive();
-        let root = (!archive.is_empty()).then(|| {
+        let unpacked = || {
             let root = Tmpfs::new(ROOT_DEV, host.clone(), 0o755);
             if let Err(err) = unpack_initramfs(&root.root(), archive) {
                 log!(Error, "Epitaph initramfs unpack failed: {err}");
             }
             root
-        });
-        // SAFETY: the archive was only read by the unpacking above.
-        unsafe { initrd::release() };
+        };
         vfs::set_pause(|| {
             check_unlocked();
             crate::sched::reschedule_if_needed();
@@ -149,11 +157,24 @@ pub fn init() -> (&'static Vfs, Option<&'static str>) {
         let names = mm::stats().total_bytes as usize / NAMES_SHARE;
         vfs::init_names(names.min(MOST_NAMES));
         crate::mm::frame::set_reclaim(caches::reclaim_at_once);
-        let (vfs, rdinit) = root
-            .and_then(archive_root)
-            .unwrap_or_else(|| (root::mount(), None));
+        let used = |root: Arc<Tmpfs>| {
+            let this = Arc::downgrade(&root);
+            let used = archive_root(root)?;
+            memory::ROOT.call_once(|| this);
+            Some(used)
+        };
+        let used = arrived
+            .root()
+            .and_then(used)
+            .or_else(|| (!archive.is_empty()).then(unpacked).and_then(used));
+        // SAFETY: the archive was only read by the unpacking above.
+        unsafe { initrd::release() };
+        let (vfs, rdinit) = used.unwrap_or_else(|| (root::mount(), None));
         if let Err(err) = mount_devfs(&vfs, host) {
             fail(format_args!("cannot mount devtmpfs on /dev: {err:?}"));
+        }
+        if let Some(nameless) = arrived.nameless() {
+            MEMFD.call_once(|| detached(&vfs, nameless));
         }
         (vfs, rdinit)
     });
@@ -531,7 +552,12 @@ pub fn unnamed(name: &[u8], perm: u32, cred: &Cred) -> vfs::Result<Path> {
 fn memory_files() -> &'static (Arc<Tmpfs>, Path) {
     MEMFD.call_once(|| {
         let fs = Tmpfs::unlimited(MEMFD_DEV, Arc::new(Kernel), 0o1777);
-        let root = vfs().detached(fs.clone());
-        (fs, root)
+        detached(vfs(), fs)
     })
+}
+
+/// `fs` with its root, mounted nowhere.
+fn detached(vfs: &Vfs, fs: Arc<Tmpfs>) -> (Arc<Tmpfs>, Path) {
+    let root = vfs.detached(fs.clone());
+    (fs, root)
 }
