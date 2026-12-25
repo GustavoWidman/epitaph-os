@@ -1,22 +1,23 @@
 //! What keeps programs from going on under the next kernel. The record of
-//! them that the next one takes holds a process with one thread, alone on a
-//! serial line and an initramfs. Whatever else there is stands in the way,
-//! and each thing gets a line here.
+//! them that the next one takes holds processes with their threads and their
+//! memory, on serial lines and an initramfs. Whatever else there is stands in
+//! the way, and each thing gets a line here.
 //!
 //! The patterns here name every field and have no `..`. A new field does not
 //! compile until it stands with those that the record has, with those that
 //! get a line, or with those that the next kernel makes anew.
 
 use alloc::{format, string::String, sync::Arc, vec::Vec};
-use core::{fmt::Display, iter};
+use core::{fmt::Display, iter, mem};
 
 use ::cgroup::ROOT;
 use abi::Errno;
-use vfs::{FdTable, OpenFile, Path};
+use vfs::{FdTable, OpenFile};
 
-use super::{seccomp::Mode, Controls, Life, Mm, Pid, Process, Thread};
+use super::{seccomp::Mode, Controls, Life, Mm, Process, Thread};
 use crate::{
     block, fs,
+    kexec::memory::list_of,
     mm::user::{Backing, Sharing, Vma, VmaName},
     namespace::{Namespaces, Net, LINKS},
     netdev::config,
@@ -25,21 +26,41 @@ use crate::{
     terminal::{job, TerminalFile},
 };
 
-const FIRST: Pid = 1;
-
-/// One line for each thing, and nothing if there is none.
+/// One line for each thing, and nothing if there is none. What no process has
+/// for itself gets its line with the first one.
 pub fn report() -> Result<String, Errno> {
     let mut all = String::new();
     let mut last = 0;
+    let mut has_machine = false;
     while let Some(process) = super::next_after(last).map_err(|_| Errno::EAGAIN)? {
         last = process.pid();
         let mut lines = Lines {
             all: &mut all,
             about: format!("{last} {}", shown(&process.comm())),
         };
-        match last {
-            FIRST => look_at(&process, &mut lines),
-            _ => lines.add("it is not the first process"),
+        look_at(&process, &mut lines);
+        let threads = process.with_threads(|threads| {
+            let mut all = list_of(threads.len())?;
+            all.extend(threads.iter().cloned());
+            Ok::<_, Errno>(all)
+        })?;
+        let mut seen = Seen::default();
+        for thread in threads.iter().filter_map(|task| task.user()) {
+            let name = format!("{last} {}", shown(&process.comm()));
+            lines.about = match thread.tid() {
+                tid if tid == last => name,
+                tid => format!("{name}, thread {tid}"),
+            };
+            look_at_thread(thread, &mut lines);
+            look_at_files(thread, &mut seen, &mut lines);
+            look_at_memory(thread, &mut seen, &mut lines);
+            if let Some(namespaces) = thread.live_namespaces() {
+                look_at_places(&process, thread, &namespaces, &mut lines);
+                if !mem::replace(&mut has_machine, true) {
+                    look_at_machine(&namespaces, &mut lines);
+                }
+            }
+            reschedule_if_needed();
         }
         reschedule_if_needed();
     }
@@ -55,6 +76,19 @@ pub fn report() -> Result<String, Errno> {
         .iter()
         .for_each(|name| lines.add(format_args!("{name} is made of a file or of other disks")));
     Ok(all)
+}
+
+/// What a thread of the process had that another one shares with it.
+#[derive(Default)]
+struct Seen {
+    files: Option<Arc<FdTable>>,
+    memory: Option<Arc<Mm>>,
+}
+
+/// Whether `last` is another one than `this`, which takes its place.
+fn is_new<T>(last: &mut Option<Arc<T>>, this: &Arc<T>) -> bool {
+    let old = last.replace(this.clone());
+    !old.is_some_and(|old| Arc::ptr_eq(&old, this))
 }
 
 struct Lines<'a> {
@@ -83,6 +117,8 @@ fn look_at(process: &Arc<Process>, lines: &mut Lines<'_>) {
     let Process {
         // The record has these.
         pid: _,
+        autoreap: _,
+        mother: _,
         started: _,
         group: _,
         family: _,
@@ -96,27 +132,26 @@ fn look_at(process: &Arc<Process>, lines: &mut Lines<'_>) {
         alarm: _,
         account: _,
         controlling: _,
-        // These get a line.
+        last_comm: _,
+        last_guard: _,
+        last_login: _,
+        // These get a line, or what is in them does.
         is_native: _,
         timers: _,
         membership,
-        state: _,
-        threads,
-        // Of the first process they are always the same.
-        autoreap: _,
+        state,
+        threads: _,
+        // Those of the first process are always the same, and so are those of
+        // others.
         spared: _,
         own_ppid: _,
-        mother: _,
         // What follows from the above.
         identity: _,
         holds_numbers: _,
         cred: _,
         counted: _,
         serial: _,
-        // For the time after the end, and for those that wait for something.
-        last_comm: _,
-        last_guard: _,
-        last_login: _,
+        // For those that wait for something.
         continues: _,
         child_events: _,
         child_head: _,
@@ -139,23 +174,17 @@ fn look_at(process: &Arc<Process>, lines: &mut Lines<'_>) {
         // For the time after the end.
         dumped: _,
     } = controls;
-    lines.add_if(process.life() != Life::Running, "it is stopped or ends");
+    let is_traced = {
+        let state = state.lock();
+        // That of a living one has a thread that is attached.
+        matches!(state.life, Life::Zombie(_)) && state.tracer.is_some()
+    };
+    lines.add_if(is_traced, "it is traced");
     lines.add_if(process.is_native(), "it makes calls of Epitaph's own");
     lines.add_if(process.has_timers(), "it has timers of timer_create");
     lines.add_if(membership.group() != ROOT, "it is in a control group");
     let is_elsewhere = job::of(process).is_some_and(|terminal| !terminal.is_on_line());
     lines.add_if(is_elsewhere, "its terminal is not a serial line");
-    let (count, first) = {
-        let threads = threads.lock();
-        (threads.len(), threads.first().cloned())
-    };
-    lines.add_if(count > 1, "it has more than one thread");
-    if let Some(thread) = first.as_ref().and_then(|task| task.user()) {
-        look_at_thread(thread, lines);
-        look_at_places(process, thread, lines);
-        look_at_files(thread, lines);
-        look_at_memory(thread, lines);
-    }
 }
 
 fn look_at_thread(thread: &Thread, lines: &mut Lines<'_>) {
@@ -180,6 +209,9 @@ fn look_at_thread(thread: &Thread, lines: &mut Lines<'_>) {
         io: _,
         comm: _,
         context: _,
+        restart: _,
+        resume: _,
+        vfork: _,
         // These get a line, or what is in them does.
         keyrings,
         seccomp: _,
@@ -196,8 +228,9 @@ fn look_at_thread(thread: &Thread, lines: &mut Lines<'_>) {
         shown_time: _,
         places: _,
         parked: _,
-        // What the thread is about to do or waits for. The one that asks for
-        // the next kernel is in that call and has nothing of these.
+        // What the thread is about to do or waits for. One that rests has
+        // nothing of these, and neither has the one that asks for the next
+        // kernel.
         notify: _,
         owes_memory: _,
         lacks_room: _,
@@ -205,12 +238,9 @@ fn look_at_thread(thread: &Thread, lines: &mut Lines<'_>) {
         resting: _,
         work: _,
         is_leaving: _,
-        restart: _,
         may_restart: _,
         makes_again: _,
-        resume: _,
         stake: _,
-        vfork: _,
         end: _,
     } = thread;
     lines.add_if(trace.is_attached(), "it is traced");
@@ -229,11 +259,13 @@ fn look_at_thread(thread: &Thread, lines: &mut Lines<'_>) {
     );
 }
 
-/// Where the process is and what it sees the system through.
-fn look_at_places(process: &Process, thread: &Thread, lines: &mut Lines<'_>) {
-    let Some(namespaces) = thread.live_namespaces() else {
-        return;
-    };
+/// Where the thread is and what it sees the system through.
+fn look_at_places(
+    process: &Process,
+    thread: &Thread,
+    namespaces: &Namespaces,
+    lines: &mut Lines<'_>,
+) {
     let cred = thread.cred();
     for (index, name) in LINKS.iter().enumerate() {
         let is_first = namespaces.link(index, process, &cred).is_initial();
@@ -250,14 +282,18 @@ fn look_at_places(process: &Process, thread: &Thread, lines: &mut Lines<'_>) {
             }
         }
     }
-    look_at_mounts(&namespaces, &top, lines);
-    look_at_ipc(&namespaces, lines);
+}
+
+fn look_at_machine(namespaces: &Namespaces, lines: &mut Lines<'_>) {
+    look_at_mounts(namespaces, lines);
+    look_at_ipc(namespaces, lines);
     look_at_network(lines);
     lines.add_if(bpf::has_programs(), "there are BPF programs");
 }
 
 /// The next kernel mounts its initramfs and devtmpfs, and nothing else.
-fn look_at_mounts(namespaces: &Namespaces, top: &Path, lines: &mut Lines<'_>) {
+fn look_at_mounts(namespaces: &Namespaces, lines: &mut Lines<'_>) {
+    let top = &namespaces.mounts.root();
     lines.add_if(!fs::is_initramfs(top), "the root is no initramfs");
     let mut others = Vec::new();
     let mut has_devices = false;
@@ -314,10 +350,13 @@ fn look_at_ipc(namespaces: &Namespaces, lines: &mut Lines<'_>) {
     );
 }
 
-fn look_at_files(thread: &Thread, lines: &mut Lines<'_>) {
+fn look_at_files(thread: &Thread, seen: &mut Seen, lines: &mut Lines<'_>) {
     let Some(files) = thread.live_files() else {
         return;
     };
+    if !is_new(&mut seen.files, &files) {
+        return;
+    }
     for (number, file) in open_files(&files) {
         if let Some(why) = why_no_file(&file) {
             lines.add(format_args!("descriptor {number} {why}"));
@@ -351,10 +390,13 @@ fn why_no_file(file: &OpenFile) -> Option<&'static str> {
     (file.has_attachments()).then_some("has a lock, or somebody to signal")
 }
 
-fn look_at_memory(thread: &Thread, lines: &mut Lines<'_>) {
+fn look_at_memory(thread: &Thread, seen: &mut Seen, lines: &mut Lines<'_>) {
     let Some(mm) = thread.live_mm() else {
         return;
     };
+    if !is_new(&mut seen.memory, &mm) {
+        return;
+    }
     let Mm {
         // The record has these.
         core: _,
@@ -401,10 +443,9 @@ fn why_not(vma: &Vma) -> Option<&'static str> {
     if matches!(name, VmaName::Vdso | VmaName::Vvar) {
         return None;
     }
-    if *sharing == Sharing::Shared {
-        return Some("is mapped as shared");
-    }
     match backing {
+        Backing::Object { object, .. } if object.memory().is_some() => None,
+        _ if *sharing == Sharing::Shared => Some("is mapped as shared"),
         Backing::Anonymous => None,
         Backing::Object { object, .. } if object.kept().is_some() => None,
         Backing::Object { object, .. } => match object.file() {

@@ -11,6 +11,7 @@ use core::ops::Range;
 use abi::{Errno, ProtFlags};
 use cgroup::memory::Kind;
 use handover::{
+    copied_frames,
     parts::{Contents, Mapping, Marks, Name, Owner, Run, RunMarks, Space},
     Record,
 };
@@ -19,7 +20,7 @@ use vfs::Serial;
 use super::{
     layout::{Layout, STACK_LIMIT},
     leave::MARKS,
-    object::{guard_page, shared_ref, zero_page},
+    object::{guard_page, shared_ref, zero_page, SharedAnonymous},
     page_flags, AddressSpace, Backing, Counts, Fault, Image, MemoryObject, Protection, Resident,
     Sharing, Traits, Vma, VmaName,
 };
@@ -116,7 +117,8 @@ impl MemoryObject for KeptPages {
         }
     }
 
-    /// Only private mappings have come along, and nobody can open the file.
+    /// Only private mappings of it have come along, and nobody can open the
+    /// file.
     fn writable(&self) -> bool {
         false
     }
@@ -143,31 +145,90 @@ fn frames_of(run: &Run) -> impl Iterator<Item = PhysAddr> {
 }
 
 /// The objects of a record, in the order of their numbers.
-pub struct Objects(Vec<(u32, Arc<KeptPages>)>);
+pub struct Objects(Vec<(u32, One)>);
+
+enum One {
+    Kept(Arc<KeptPages>),
+    Memory(Arc<SharedAnonymous>),
+}
 
 impl Objects {
-    pub fn all(&self) -> impl Iterator<Item = &Arc<KeptPages>> {
-        self.0.iter().map(|(_, object)| object)
+    /// Those that are read only.
+    pub fn kept(&self) -> impl Iterator<Item = &Arc<KeptPages>> {
+        self.0.iter().filter_map(|(_, object)| match object {
+            One::Kept(pages) => Some(pages),
+            One::Memory(_) => None,
+        })
     }
 
-    fn get(&self, number: u32) -> Result<Arc<KeptPages>, Errno> {
+    fn get(&self, number: u32) -> Result<Arc<dyn MemoryObject>, Errno> {
         let at = self.0.binary_search_by_key(&number, |(number, _)| *number);
-        at.map(|at| self.0[at].1.clone()).map_err(|_| Errno::EINVAL)
+        Ok(match &self.0[at.map_err(|_| Errno::EINVAL)?].1 {
+            One::Kept(pages) => pages.clone(),
+            One::Memory(memory) => memory.clone(),
+        })
     }
 }
 
 pub fn objects(record: &Record, own: Own<'_>) -> Result<Objects, Errno> {
     let mut objects = list_of(record.objects.len())?;
     for object in &record.objects {
-        let mut runs = Vec::new();
-        for some in runs_of(record, Owner::Object(object.number)) {
-            make_room(&mut runs, some.len())?;
-            runs.extend_from_slice(some);
-        }
-        let pages = KeptPages::new(object.contents.clone(), object.len, runs, own);
-        objects.push((object.number, Arc::new(pages)));
+        let runs = || runs_of(record, Owner::Object(object.number));
+        let made = match &object.contents {
+            Contents::Memory(writable) => {
+                let pages = object.len.div_ceil(PAGE);
+                let frames = runs().flatten().flat_map(|run| {
+                    let frames = frames_of(run).enumerate();
+                    frames.map(|(within, frame)| (run.page + within as u64, frame))
+                });
+                let frames = frames.inspect(|(_, frame)| {
+                    own(*frame, Kind::Shared);
+                    reschedule_if_needed();
+                });
+                let memory = SharedAnonymous::arrived(pages, *writable, frames);
+                One::Memory(Arc::new(memory))
+            }
+            Contents::File(_) | Contents::Vdso(_) => {
+                let mut all = Vec::new();
+                for some in runs() {
+                    make_room(&mut all, some.len())?;
+                    all.extend_from_slice(some);
+                }
+                let pages = KeptPages::new(object.contents.clone(), object.len, all, own);
+                One::Kept(Arc::new(pages))
+            }
+        };
+        objects.push((object.number, made));
     }
     Ok(Objects(objects))
+}
+
+/// The frames that several address spaces have, with a reference to each until
+/// all of those are made.
+pub struct Copied(Vec<Range<u64>>);
+
+impl Copied {
+    pub fn of(record: &Record, own: Own<'_>) -> Result<Self, Errno> {
+        let runs = record.runs.iter().flat_map(|runs| &runs.runs);
+        let frames = copied_frames(runs.cloned()).map_err(|_| Errno::ENOMEM)?;
+        let copied = Self(frames);
+        for frame in copied.all() {
+            own(frame, Kind::Private);
+            reschedule_if_needed();
+        }
+        Ok(copied)
+    }
+
+    fn all(&self) -> impl Iterator<Item = PhysAddr> + '_ {
+        let frames = self.0.iter().cloned().flatten();
+        frames.map(|frame| PhysAddr::from_pfn(frame as usize))
+    }
+}
+
+impl Drop for Copied {
+    fn drop(&mut self) {
+        self.all().for_each(frame::put_frames);
+    }
 }
 
 fn runs_of(record: &Record, owner: Owner) -> impl Iterator<Item = &[Run]> {
@@ -200,6 +261,7 @@ fn mapping_of(mapping: &Mapping, objects: &Objects) -> Result<Vma, Errno> {
         protection,
         marks,
         object,
+        is_shared,
         first_page,
         name,
     } = mapping;
@@ -207,7 +269,10 @@ fn mapping_of(mapping: &Mapping, objects: &Objects) -> Result<Vma, Errno> {
         start: VirtAddr::new(*start),
         end: VirtAddr::new(*end),
         protection: Protection::from_prot(ProtFlags(protection.0)),
-        sharing: Sharing::Private,
+        sharing: match is_shared {
+            true => Sharing::Shared,
+            false => Sharing::Private,
+        },
         backing: match *object {
             0 => Backing::Anonymous,
             number => Backing::Object {
@@ -292,15 +357,20 @@ impl AddressSpace {
         self.vmas.insert(vma.start.as_u64(), vma);
     }
 
-    /// Puts the pages of `run`, which one mapping covers, in their places.
+    /// Puts the pages of `run`, which one mapping covers, in their places. The
+    /// caller has a reference to those that others have too.
     fn map_run(&mut self, run: &Run, own: Own<'_>) -> Result<(), Errno> {
         let vma = self.vma_at(VirtAddr::new(run.page * PAGE));
         let protection = vma.ok_or(Errno::EINVAL)?.protection;
         let is_guard = run.marks.contains(RunMarks::GUARD);
+        let is_copied = run.marks.contains(RunMarks::COPIED);
         let flags = match is_guard {
             true => PageFlags::READ | PageFlags::NO_ACCESS,
-            // The page is the program's alone.
-            false => page_flags(protection, protection.contains(Protection::WRITE)),
+            // The page is the program's alone, or a store makes it a copy.
+            false => page_flags(
+                protection,
+                protection.contains(Protection::WRITE) && !is_copied,
+            ),
         };
         let mut table: Option<LeafTable> = None;
         let mut come = Resident::default();
@@ -315,8 +385,13 @@ impl AddressSpace {
                 true => shared_ref(guard_page()),
                 false => {
                     let frame = PhysAddr::from_pfn((run.frame + within) as usize);
-                    own(frame, Kind::Private);
-                    frame
+                    match is_copied {
+                        true => shared_ref(frame),
+                        false => {
+                            own(frame, Kind::Private);
+                            frame
+                        }
+                    }
                 }
             };
             let table = table.as_mut().expect("made above");

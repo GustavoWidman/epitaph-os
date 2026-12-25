@@ -1,30 +1,40 @@
-//! The first process as the last kernel left it, from the record that
-//! [`super::leave`] writes. It goes on where its call to start this kernel
-//! returns.
+//! The processes as the last kernel left them, from the record that
+//! [`super::leave`] writes. Each thread goes on where it came to rest, and the
+//! one that asked for this kernel where its call returns.
 //!
 //! The record has been [checked](Record::check), so what an object names is
 //! there. The patterns here name every field and have no `..`: what the record
 //! has does not compile until somebody goes on with it.
 
+mod call;
 mod files;
 mod process;
 mod thread;
 
-use alloc::sync::Arc;
-use core::sync::atomic::Ordering;
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicU16, Ordering};
 
 use abi::Errno;
-use cred::UserNs;
-use handover::{parts, Error, Record, Why};
-use vfs::{FsContext, Vfs};
+use cred::{Cred, UserNs};
+use handover::{
+    parts::{self, GoesOn, Life},
+    sort_by_key, Error, Record, Why,
+};
+use vfs::{FdTable, FsContext, Vfs};
 
 use super::{
-    clone::enter_user, coredump, limits, pid, rseq::Registration, table, Mm, Process, Resources,
-    Thread,
+    clone::{self, Behind},
+    coredump, limits, rest,
+    rseq::Registration,
+    table,
+    usage::Usage,
+    Completion, Group, Mm, Pid, Process, Resources, SignalHandlers, Thread,
 };
 use crate::{
     arch::{CurrentArch, Debug, Registers},
-    mm::user::arrive::{self, Own},
+    ipc::sem::Undo,
+    kexec::memory::list_of,
+    mm::user::arrive::{self, Copied, Own},
     namespace::Namespaces,
     percpu::{self, CpuSet},
     sched::{self, Task},
@@ -34,88 +44,143 @@ use crate::{
 
 type Made<T> = Result<T, Why>;
 
-/// A process that is made and that nothing finds yet.
+/// Processes that are made and that nothing finds yet.
 pub struct Arrived {
-    pub process: Arc<Process>,
-    pub task: Arc<Task>,
-    pub(crate) number: pid::NewPid,
-    /// What it maps besides its own pages.
+    /// In the order of the record.
+    processes: Vec<Arc<Process>>,
+    /// The first one of each process before its others, and those in the order
+    /// in which they started.
+    threads: Vec<Arc<Task>>,
+    /// What they map besides their own pages.
     pub objects: arrive::Objects,
-    timers: [parts::Timer; 3],
 }
 
 impl Arrived {
-    /// Enters the process where everybody finds it and has its timers go on.
-    /// Its thread, which it returns, runs once it is woken.
-    pub fn enter(self) -> Arc<Task> {
+    /// Enters the processes of `record` where everybody finds them and has
+    /// their timers go on. The threads, which it returns, run once they are
+    /// woken.
+    pub fn enter(self, record: &Record) -> Vec<Arc<Task>> {
         let Self {
-            process,
-            task,
-            timers: [alarm, cpu @ ..],
-            number,
-            // Its memory has them.
+            processes,
+            threads,
+            // Their memory has them.
             objects: _,
         } = self;
-        process.publish();
-        // The table of processes has it from here on.
-        drop(number);
-        process.begin_with(&task);
-        process.go_on_with_recorded_alarm(&alarm);
-        process.go_on_with_recorded_cpu_timers(&cpu);
-        task
+        rest::arrive();
+        processes.iter().for_each(Process::publish);
+        for task in &threads {
+            let process = task.user().map(Thread::process);
+            process.expect("a user task").begin_with(task);
+        }
+        for (process, left) in processes.iter().zip(&record.processes) {
+            let [alarm, cpu @ ..] = &left.timers;
+            process.go_on_with_recorded_alarm(alarm);
+            process.go_on_with_recorded_cpu_timers(cpu);
+        }
+        threads
     }
 }
 
-/// The only process in `record`, which is the first one and has one thread,
-/// in the tree of files `vfs`.
-pub fn first(record: &Record, vfs: &Vfs, own: Own<'_>) -> Result<Arrived, Error> {
-    let ([left], [thread], [credentials], [space]) = (
-        &record.processes[..],
-        &record.threads[..],
-        &record.credentials[..],
-        &record.spaces[..],
-    ) else {
-        return Err(part("record", wrong("not one process with one thread")));
-    };
-    let of = |name| move |why| part(name, why);
-    let cred = Arc::new(thread::credentials(credentials).map_err(of("credentials"))?);
-    let number = pid::claim(left.pid).map_err(|_| part("process", wrong("its number is taken")))?;
-    let fs = Arc::new(FsContext::new(vfs.root()));
-    fs.set_umask(thread.umask);
+/// Things of a record by their numbers, in the order of those.
+struct Numbered<T>(Vec<(u32, T)>);
 
-    let (mm, objects) = memory(record, space, own).map_err(of("address space"))?;
-    let terminals = files::Terminals::of(record).map_err(of("terminal"))?;
-    let files = files::table(record, left, &terminals, vfs, &fs).map_err(of("file"))?;
-    terminals.go_on(record).map_err(of("terminal"))?;
-
-    let process = process::made(left, thread, &cred).map_err(of("process"))?;
-    if let Some(terminal) = terminals.get(left.terminal) {
-        job::go_on(terminal, &process);
+impl<T: Clone> Numbered<T> {
+    /// Makes one of each of `left`.
+    fn of<L>(
+        left: &[L],
+        number: impl Fn(&L) -> u32,
+        mut make: impl FnMut(&L) -> Made<T>,
+    ) -> Made<Self> {
+        let mut made = list_of(left.len()).map_err(|_| Why::NoMemory)?;
+        for left in left {
+            made.push((number(left), make(left)?));
+        }
+        Ok(Self(made))
     }
-    let Registers { frame, context } =
-        CurrentArch::recorded(record, thread.tid).map_err(|why| part("registers", wrong(why)))?;
-    limits::count_most_threads();
-    table::init();
+
+    fn get(&self, number: u32) -> Made<T> {
+        let at = self.0.binary_search_by_key(&number, |(number, _)| *number);
+        let at = at.map_err(|_| wrong("something that is not there"))?;
+        Ok(self.0[at].1.clone())
+    }
+}
+
+/// What the threads and processes of a record name, some of it together.
+struct Parts {
+    spaces: Numbered<Arc<Mm>>,
+    credentials: Numbered<Arc<Cred>>,
+    handlers: Numbered<Arc<SignalHandlers>>,
+    places: Numbered<Arc<FsContext>>,
+    tables: Numbered<Arc<FdTable>>,
+    terminals: files::Terminals,
+    /// Those of the I/O of threads.
+    priorities: BTreeMap<u32, Arc<AtomicU16>>,
+    undos: BTreeMap<u32, Arc<Undo>>,
+    /// What parents wait for, by the thread that they made.
+    behind: BTreeMap<Pid, Arc<Completion>>,
+    namespaces: Arc<Namespaces>,
+}
+
+/// All processes in `record`, in the tree of files `vfs`.
+pub fn all(record: &Record, vfs: &Vfs, own: Own<'_>) -> Result<Arrived, Error> {
+    let of = |name| move |why| Error { part: name, why };
     let namespaces = Namespaces::initial(vfs.mounts().clone());
     let named = namespaces.uts.go_on_as(&record.machine);
-    named.map_err(|_| part("machine", wrong("a name that is too long")))?;
-    let resources = Resources::new(Some(mm), Arc::new(files), fs, namespaces);
-    let made = thread::made(thread, &process, cred, resources, context);
-    let task = task(made.map_err(of("thread"))?, thread).map_err(of("thread"))?;
-    // SAFETY: the place at the top of the stack of a task that has not run is
-    // for this, and nobody else writes it.
-    unsafe { task.trap_frame().write(frame) };
+    named.map_err(|_| of("machine")(wrong("a name that is too long")))?;
+    let (spaces, objects) = memory(record, own).map_err(of("address space"))?;
+    let credentials = Numbered::of(
+        &record.credentials,
+        |left| left.number,
+        |left| thread::credentials(left).map(Arc::new),
+    )
+    .map_err(of("credentials"))?;
+    let handlers = Numbered::of(
+        &record.handlers,
+        |left| left.number,
+        |left| Ok(process::actions(&left.handlers)),
+    )
+    .map_err(of("signal handlers"))?;
+    let places = Numbered::of(
+        &record.places,
+        |left| left.number,
+        |left| {
+            let places = FsContext::new(vfs.root());
+            places.set_umask(left.umask);
+            Ok(Arc::new(places))
+        },
+    )
+    .map_err(of("places"))?;
+    let terminals = files::Terminals::of(record).map_err(of("terminal"))?;
+    let files = files::open(record, &terminals, vfs).map_err(of("file"))?;
+    let tables = Numbered::of(
+        &record.descriptors,
+        |left| left.number,
+        |left| files::table(left, &files).map(Arc::new),
+    )
+    .map_err(of("descriptors"))?;
+    // Once the files on them are open, as one may keep others from that.
+    terminals.go_on(record).map_err(of("terminal"))?;
+    let mut parts = Parts {
+        spaces,
+        credentials,
+        handlers,
+        places,
+        tables,
+        terminals,
+        priorities: BTreeMap::new(),
+        undos: BTreeMap::new(),
+        behind: BTreeMap::new(),
+        namespaces,
+    };
+    limits::count_most_threads();
+    table::init();
+    let processes = processes(record, &parts).map_err(of("process"))?;
+    let threads = threads(record, &processes, &mut parts).map_err(of("thread"))?;
     Ok(Arrived {
-        process,
-        task,
-        number,
+        processes,
+        threads,
         objects,
-        timers: left.timers,
     })
-}
-
-fn part(part: &'static str, why: Why) -> Error {
-    Error { part, why }
 }
 
 /// Something that no kernel writes, or that this one has no place for.
@@ -123,27 +188,173 @@ fn wrong(what: &'static str) -> Why {
     Why::Value(what)
 }
 
-fn memory(record: &Record, space: &parts::Space, own: Own<'_>) -> Made<(Arc<Mm>, arrive::Objects)> {
+fn memory(record: &Record, own: Own<'_>) -> Made<(Numbered<Arc<Mm>>, arrive::Objects)> {
     let why = |errno| match errno {
         Errno::ENOMEM => Why::NoMemory,
         _ => wrong("memory that does not fit together"),
     };
+    let _copied = Copied::of(record, own).map_err(why)?;
     let objects = arrive::objects(record, own).map_err(why)?;
-    if !objects.all().all(|pages| vdso::knows(pages)) {
+    if !objects.kept().all(|pages| vdso::knows(pages)) {
         return Err(wrong("a vDSO that this kernel does not know"));
     }
-    let made = arrive::space(record, space, &objects, own).map_err(why)?;
-    let mm = Mm::new(made, UserNs::INITIAL);
-    let core = coredump::Choice::arrived(space.dumpable, space.dump_filter);
-    let core = core.ok_or(wrong("no such choice of who may see it"))?;
-    mm.core.inherit(&core);
-    mm.barriers().store(space.barriers, Ordering::Relaxed);
-    Ok((mm, objects))
+    let make = |space: &parts::Space| {
+        let made = arrive::space(record, space, &objects, own).map_err(why)?;
+        let mm = Mm::new(made, UserNs::INITIAL);
+        let core = coredump::Choice::arrived(space.dumpable, space.dump_filter);
+        let core = core.ok_or(wrong("no such choice of who may see it"))?;
+        mm.core.inherit(&core);
+        mm.barriers().store(space.barriers, Ordering::Relaxed);
+        Ok(mm)
+    };
+    let spaces = Numbered::of(&record.spaces, |space| space.number, make)?;
+    Ok((spaces, objects))
 }
 
-/// The task of `thread`, which goes on in user mode with the registers that
-/// its frame has by then.
-fn task(thread: Thread, left: &parts::Thread) -> Made<Arc<Task>> {
+/// All processes, without their threads.
+fn processes(record: &Record, parts: &Parts) -> Made<Vec<Arc<Process>>> {
+    let left = &record.processes;
+    let place_of = |pid: Pid| {
+        let at = left.binary_search_by_key(&pid, |left| left.pid);
+        at.map_err(|_| wrong("no such process"))
+    };
+    let mut used = list_of(left.len()).map_err(|_| Why::NoMemory)?;
+    used.resize(left.len(), Usage::default());
+    for thread in &record.threads {
+        used[place_of(thread.process)?].add(thread::usage(&thread.used));
+    }
+    let mut made = list_of(left.len()).map_err(|_| Why::NoMemory)?;
+    for (left, used) in left.iter().zip(&used) {
+        let cred = parts.credentials.get(left.credentials)?;
+        let handlers = parts.handlers.get(left.handlers)?;
+        let process = process::made(left, used, &cred, handlers)?;
+        let terminal = match left.terminal {
+            0 => None,
+            number => Some(parts.terminals.get(number)?),
+        };
+        let hung_up = left.hung_up.map(|[pgid, sid]| Group { pgid, sid });
+        job::go_on(&process, terminal, hung_up);
+        made.push(process);
+    }
+    let mut children = list_of(left.len()).map_err(|_| Why::NoMemory)?;
+    for (at, left) in left.iter().enumerate() {
+        if left.parent != 0 {
+            children.push((place_of(left.parent)?, left.place, at));
+        }
+        if left.tracer > 0 {
+            process::trust(&made[at], &made[place_of(left.tracer)?]);
+        }
+    }
+    sort_by_key(&mut children, |child| *child);
+    for (parent, _, child) in children {
+        process::join(&made[child], &made[parent]);
+    }
+    Ok(made)
+}
+
+/// The threads of the `processes`, in the order in which they come to those.
+fn threads(record: &Record, processes: &[Arc<Process>], parts: &mut Parts) -> Made<Vec<Arc<Task>>> {
+    for thread in &record.threads {
+        if let GoesOn::BehindChild(child) = thread.goes_on {
+            parts.behind.insert(child, Completion::new());
+        }
+    }
+    // In the order of their ids, as those of the record are.
+    let mut made = list_of(record.threads.len()).map_err(|_| Why::NoMemory)?;
+    for left in &record.threads {
+        let at = processes.binary_search_by_key(&left.process, |process| process.pid());
+        let process = &processes[at.map_err(|_| wrong("no such process"))?];
+        made.push(one(record, left, process, parts)?);
+        sched::reschedule_if_needed();
+    }
+    for (process, left) in processes.iter().zip(&record.processes) {
+        if left.mother != 0 {
+            let at = record
+                .threads
+                .binary_search_by_key(&left.mother, |thread| thread.tid);
+            let at = at.map_err(|_| wrong("no such thread"))?;
+            *process.mother.lock() = Arc::downgrade(&made[at]);
+        }
+    }
+    sort_by_key(&mut made, |task| {
+        let thread = task.user().expect("a user task");
+        let process = thread.process().pid();
+        (
+            process,
+            thread.tid() != process,
+            thread.started,
+            thread.tid(),
+        )
+    });
+    Ok(made)
+}
+
+/// The thread `left` of `process`, with its registers in its frame.
+fn one(
+    record: &Record,
+    left: &parts::Thread,
+    process: &Arc<Process>,
+    parts: &mut Parts,
+) -> Made<Arc<Task>> {
+    let Registers { frame, context } = CurrentArch::recorded(record, left.tid).map_err(wrong)?;
+    let leader = record
+        .processes
+        .binary_search_by_key(&left.process, |process| process.pid);
+    let leader = &record.processes[leader.map_err(|_| wrong("no such process"))?];
+    if matches!(leader.life, Life::Ended(_)) {
+        return Err(wrong("one of a process that ended"));
+    }
+    let tables = parts.tables.get(left.descriptors)?;
+    files::set_limit(&tables, leader);
+    let places = parts.places.get(left.places)?;
+    if Arc::strong_count(&places) > 2 {
+        places.share();
+    }
+    let mut resources = Resources::new(
+        Some(parts.spaces.get(leader.space)?),
+        tables,
+        places,
+        parts.namespaces.clone(),
+    );
+    if left.semaphores != 0 {
+        let ipc = &parts.namespaces.ipc;
+        let undo = parts.undos.entry(left.semaphores);
+        resources.undo = Some(undo.or_insert_with(|| Undo::new(ipc.clone())).clone());
+    }
+    let cred = parts.credentials.get(left.credentials)?;
+    let thread = thread::made(left, process, cred, resources, context)?;
+    let priority = u16::try_from(left.io_priority).map_err(|_| wrong("no such I/O priority"))?;
+    if left.io_context == 0 {
+        if priority != 0 {
+            return Err(wrong("an I/O priority that no context has"));
+        }
+    } else {
+        let shared = parts.priorities.entry(left.io_context);
+        let shared = shared.or_insert_with(|| Arc::new(priority.into()));
+        thread.io_context.call_once(|| shared.clone());
+    }
+    *thread.vfork.lock() = parts.behind.get(&left.tid).cloned();
+    let behind = match &left.goes_on {
+        GoesOn::InUserMode => None,
+        GoesOn::InCall(call) => {
+            thread.set_restart(call::restart(call)?);
+            None
+        }
+        GoesOn::BehindChild(child) => Some(Behind {
+            child: *child,
+            runs: parts.behind[child].clone(),
+        }),
+    };
+    let task = task(thread, left, behind)?;
+    // SAFETY: the place at the top of the stack of a task that has not run is
+    // for this, and nobody else writes it.
+    unsafe { task.trap_frame().write(frame) };
+    Ok(task)
+}
+
+/// The task of `thread`, which goes on with the registers that its frame has
+/// by then, once it is not `behind` its child any more.
+fn task(thread: Thread, left: &parts::Thread, behind: Option<Behind>) -> Made<Arc<Task>> {
     let cpus = CpuSet(left.affinity);
     let is_there = percpu::all().any(|cpu| cpus.contains(cpu.id));
     // As on Linux, where a CPU goes away that was the last one of a thread.
@@ -151,8 +362,12 @@ fn task(thread: Thread, left: &parts::Thread) -> Made<Arc<Task>> {
     let scheduling = thread::scheduling(left)?;
     let used = thread::usage(&left.used);
     let stack = sched::user_stack().map_err(|_| Why::NoMemory)?;
-    let body = || enter_user as sched::Next;
-    let task = sched::new_user_task("init", stack, thread, cpus, body);
+    let name = if left.tid == 1 { "init" } else { "user" };
+    let body = || {
+        behind.into_iter().for_each(Behind::wait);
+        clone::go_on as sched::Next
+    };
+    let task = sched::new_user_task(name, stack, thread, cpus, body);
     sched::set_scheduling(&task, |_| Ok(scheduling)).map_err(|_| wrong("another policy"))?;
     task.count_on_from(used.time.sample(), used.events.switches);
     Ok(task)

@@ -207,7 +207,13 @@ pub(super) fn came() {
     LIST.lock().changes += 1;
 }
 
-/// Whether programs ever came to rest under this kernel.
+/// Programs come that rested under the last kernel.
+pub(super) fn arrive() {
+    ROUND.fetch_max(1, Ordering::Relaxed);
+}
+
+/// Whether programs ever came to rest under this kernel, or go on from the
+/// last one.
 #[inline]
 pub(super) fn has_been() -> bool {
     ROUND.load(Ordering::Relaxed) != 0

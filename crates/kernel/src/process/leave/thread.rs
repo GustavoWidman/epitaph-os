@@ -7,18 +7,27 @@ use abi::{ptrace::RseqConfiguration, Errno, SigaltStack};
 use cred::Cred;
 use handover::parts;
 
-use super::process::recorded_usage;
+use super::{call, process::recorded_usage, Leaving, Numbers};
 use crate::{
-    kexec::memory::list_of,
-    process::{cred::Login, signal, Thread, ThreadSignals},
+    kexec::{memory::list_of, programs::refused},
+    process::{
+        cred::Login,
+        signal::{self, Kept},
+        usage::{events_of, Usage},
+        Thread, ThreadSignals,
+    },
     sched::Task,
 };
 
-/// The number of the only credentials.
-const CREDENTIALS: u32 = 1;
-
-/// `thread`, which is the one of `task`.
-pub fn recorded(task: &Task, thread: &Thread, umask: u32) -> Result<parts::Thread, Errno> {
+/// The thread that is `leaving`. `is_behind` says of a child whether its parent
+/// still waits for it.
+pub fn recorded(
+    leaving: &Leaving,
+    numbers: &Numbers,
+    is_behind: impl FnOnce(i32) -> bool,
+) -> Result<parts::Thread, Errno> {
+    let task = &*leaving.task;
+    let thread = task.user().ok_or(Errno::ESRCH)?;
     // Without `..`, as whoever adds a field has to see to it here.
     let Thread {
         started,
@@ -59,8 +68,8 @@ pub fn recorded(task: &Task, thread: &Thread, umask: u32) -> Result<parts::Threa
         cpu_next: _,
         places: _,
         parked: _,
-        // What the thread is about to do or waits for. The one that asks for
-        // the next kernel is in that call and has nothing of these.
+        // What the thread is about to do or waits for. One that rests has done
+        // all that it had to, and is told to look for more when it goes on.
         notify: _,
         owes_memory: _,
         lacks_room: _,
@@ -68,16 +77,21 @@ pub fn recorded(task: &Task, thread: &Thread, umask: u32) -> Result<parts::Threa
         resting: _,
         work: _,
         is_leaving: _,
+        // It rests with that, and `Leaving` says so.
         restart: _,
         may_restart: _,
         makes_again: _,
-        resume: _,
+        resume,
         stake: _,
         vfork: _,
         end: _,
     } = thread;
     let pending = signal::recorded(signals, |signals| &signals.pending)?;
-    let (blocked, alternate_stack) = blocked(&signals.lock());
+    let Blocked {
+        blocked,
+        blocked_before,
+        alternate_stack,
+    } = blocked(&signals.lock());
     let RseqConfiguration {
         rseq_abi_pointer,
         rseq_abi_size,
@@ -93,17 +107,31 @@ pub fn recorded(task: &Task, thread: &Thread, umask: u32) -> Result<parts::Threa
     } = task.scheduling();
     let Login { uid, session } = *login.lock();
     let memory_policy = policy.load(Ordering::Relaxed);
+    let resumes = match *resume.lock() {
+        Some(Kept::Resume(call)) => Some(call),
+        // Only while the kernel makes the call, and then nothing rests.
+        Some(Kept::Left(_)) => return Err(refused(&"a call that is being made again")),
+        None => None,
+    };
+    let gone = Errno::ESRCH;
+    let undo = thread.live_undo();
     Ok(parts::Thread {
         tid: thread.tid(),
         process: process.pid(),
-        credentials: CREDENTIALS,
-        umask,
+        goes_on: call::goes_on(leaving.goes_on, is_behind)?,
+        resumes: resumes.map(call::resume).transpose()?,
+        credentials: numbers.credentials.number_of(&thread.own_cred())?,
+        places: numbers.places.number_of(&thread.live_fs().ok_or(gone)?)?,
+        descriptors: numbers
+            .tables
+            .number_of(&thread.live_files().ok_or(gone)?)?,
         started: started.as_nanos(),
         name: thread.padded_comm(),
         clear_child_tid: clear_child_tid.load(Ordering::Relaxed),
         robust_list: robust_list.load(Ordering::Relaxed),
         rseq: [rseq_abi_pointer, rseq_abi_size.into(), signature.into()],
         blocked,
+        blocked_before,
         alternate_stack,
         pending,
         policy: way.number(),
@@ -119,23 +147,43 @@ pub fn recorded(task: &Task, thread: &Thread, umask: u32) -> Result<parts::Threa
         io_priority: io_context
             .get()
             .map_or(0, |priority| priority.load(Ordering::Relaxed).into()),
+        io_context: io_context
+            .get()
+            .map_or(Ok(0), |priority| numbers.priorities.number_of(priority))?,
+        semaphores: undo.map_or(Ok(0), |undo| numbers.undos.number_of(&undo))?,
         has_no_new_privs: thread.no_new_privs(),
         is_over_limit: over_nproc.load(Ordering::Relaxed),
         persona: persona.load(Ordering::Relaxed),
         login: [uid, session],
-        used: recorded_usage(&thread.usage(task)),
+        used: recorded_usage(&used(task, thread)),
     })
 }
 
+/// What `thread`, which is that of `task`, used itself.
+pub fn used(task: &Task, thread: &Thread) -> Usage {
+    Usage {
+        time: thread.cpu_time(task),
+        events: events_of(task),
+        // The process has it.
+        most_resident: 0,
+    }
+}
+
 /// The signals that it blocks, and its `sigaltstack`.
-fn blocked(signals: &ThreadSignals) -> (u64, [u64; 3]) {
+struct Blocked {
+    blocked: u64,
+    blocked_before: Option<u64>,
+    alternate_stack: [u64; 3],
+}
+
+fn blocked(signals: &ThreadSignals) -> Blocked {
     // Without `..`, as whoever adds a field has to see to it here.
     let ThreadSignals {
         mask,
         altstack,
+        saved_mask,
         pending: _,
-        // For calls that wait with another mask.
-        saved_mask: _,
+        // For a call that waits, and nobody rests in one.
         awaited: _,
     } = signals;
     let SigaltStack {
@@ -144,10 +192,14 @@ fn blocked(signals: &ThreadSignals) -> (u64, [u64; 3]) {
         ss_size,
         _pad: _,
     } = *altstack;
-    (*mask, [ss_sp, ss_flags as u32 as u64, ss_size])
+    Blocked {
+        blocked: *mask,
+        blocked_before: *saved_mask,
+        alternate_stack: [ss_sp, ss_flags as u32 as u64, ss_size],
+    }
 }
 
-pub fn credentials(cred: &Cred) -> Result<parts::Credentials, Errno> {
+pub fn credentials(number: u32, cred: &Cred) -> Result<parts::Credentials, Errno> {
     // Without `..`, as whoever adds a field has to see to it here.
     let Cred {
         uid,
@@ -172,7 +224,7 @@ pub fn credentials(cred: &Cred) -> Result<parts::Credentials, Errno> {
     let mut others = list_of(groups.len())?;
     others.extend_from_slice(groups);
     Ok(parts::Credentials {
-        number: CREDENTIALS,
+        number,
         users: [*uid, *euid, *suid, *fsuid],
         groups: [*gid, *egid, *sgid, *fsgid],
         others,

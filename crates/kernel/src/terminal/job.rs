@@ -37,6 +37,16 @@ pub struct Controlling {
     left: Option<Group>,
 }
 
+impl Controlling {
+    /// The terminal, and the groups that hear of the end of a leader whose
+    /// terminal hung up.
+    pub fn recorded(&self) -> (Option<Arc<Terminal>>, Option<Group>) {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let Self { terminal, left } = self;
+        (terminal.clone(), *left)
+    }
+}
+
 /// The calling process's controlling terminal.
 pub fn controlling() -> Option<Arc<Terminal>> {
     of(process::current().process())
@@ -113,13 +123,10 @@ fn give(terminal: &Arc<Terminal>, process: &Process) {
 }
 
 /// `terminal`, which knows its session, controls `process`, as it did under
-/// the last kernel.
-pub fn go_on(terminal: &Arc<Terminal>, process: &Process) {
+/// the last kernel, or `left` is what [`Controlling::recorded`] had there.
+pub fn go_on(process: &Process, terminal: Option<Arc<Terminal>>, left: Option<Group>) {
     let _relations = RELATIONS.lock();
-    *process.controlling.lock() = Controlling {
-        terminal: Some(terminal.clone()),
-        left: None,
-    };
+    *process.controlling.lock() = Controlling { terminal, left };
 }
 
 /// What opening a terminal does for a session leader without one.

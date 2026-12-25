@@ -45,6 +45,7 @@ static KEEPS_POINTERS: AtomicBool = AtomicBool::new(false);
 struct Line([u8; 64]);
 
 /// The registers while the CPU has others.
+#[derive(Clone)]
 pub struct Area(Box<[Line]>);
 
 /// Room for the registers of a CPU, for a check that may not allocate.

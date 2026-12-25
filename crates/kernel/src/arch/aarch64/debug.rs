@@ -161,6 +161,8 @@ impl Debug for Aarch64 {
         let registers = Aarch64Registers {
             thread,
             general,
+            call: [frame.number, frame.orig_x0],
+            fault: [frame.syndrome, frame.fault_address],
             thread_pointer: *tls,
             vectors: array::from_fn(|half| (v[half / 2] >> (64 * (half % 2))) as u64),
             fpsr: *fpsr as u32,
@@ -176,6 +178,8 @@ impl Debug for Aarch64 {
         let Aarch64Registers {
             thread: _,
             general,
+            call: [number, orig_x0],
+            fault: [syndrome, fault_address],
             thread_pointer,
             vectors,
             fpsr,
@@ -202,6 +206,9 @@ impl Debug for Aarch64 {
             Self::write_set(note, &mut registers, &mut breakpoints, bytes)
                 .map_err(|_| "registers that no program has")?;
         }
+        let frame = &mut registers.frame;
+        (frame.number, frame.orig_x0) = (*number, *orig_x0);
+        (frame.syndrome, frame.fault_address) = (*syndrome, *fault_address);
         Ok(registers)
     }
 

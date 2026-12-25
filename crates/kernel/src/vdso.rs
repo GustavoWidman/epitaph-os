@@ -223,7 +223,7 @@ pub fn knows(pages: &KeptPages) -> bool {
         Contents::Vdso(version) => {
             (VDSO_DATA.oldest.into()..=VDSO_DATA.newest.into()).contains(version)
         }
-        Contents::File(_) => true,
+        Contents::File(_) | Contents::Memory(_) => true,
     }
 }
 
@@ -301,7 +301,7 @@ pub fn versions() -> Vec<u16> {
     let kept = KEPT.get().into_iter().flatten();
     let kept = kept.filter_map(|(pages, _)| match pages.contents() {
         Contents::Vdso(version) => u16::try_from(*version).ok(),
-        Contents::File(_) => None,
+        Contents::File(_) | Contents::Memory(_) => None,
     });
     kept.chain([VDSO_DATA.newest]).collect()
 }

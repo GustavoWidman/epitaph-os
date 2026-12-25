@@ -3,7 +3,7 @@
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 
-use ::cred::Cred;
+use ::cred::{Cred, UserNs};
 use abi::{KernelSigaction, Rlimit, Signal};
 use handover::parts;
 
@@ -17,26 +17,37 @@ use crate::{
     mm::PAGE_SIZE,
     namespace::Identity,
     process::{
-        coredump::Told, cputime::Account, limits::RLIMIT_CPU, trace::access::Exception,
-        usage::Usage, Birth, Controls, Group, Process, SignalHandlers,
+        coredump::Told, cputime::Account, cred::Login, limits::RLIMIT_CPU,
+        trace::access::Exception, usage::Usage, Birth, Controls, Counted, ExitStatus, Group, Life,
+        Notice, Process, SignalHandlers,
     },
-    sync::{IrqSpinLock, SignedLock},
+    sync::{IrqSpinLock, SignedLock, SpinLock},
     time::Instant,
 };
 
-/// The process `left`, whose only thread is `thread` and has `cred`. Its
-/// timers and its terminal have functions of their own.
-pub fn made(left: &parts::Process, thread: &parts::Thread, cred: &Arc<Cred>) -> Made<Arc<Process>> {
+/// The process `left` with `cred`, whose threads used what is in `used`. Its
+/// relatives, its timers and its terminal have functions of their own.
+pub fn made(
+    left: &parts::Process,
+    used: &Usage,
+    cred: &Arc<Cred>,
+    signal_handlers: Arc<SignalHandlers>,
+) -> Made<Arc<Process>> {
     // Without `..`, as whoever adds a field has to see to it here.
     let parts::Process {
         pid,
-        parent,
+        exit_signal,
+        parent_programs,
+        leaves_no_zombie,
         group,
         session,
+        life,
+        news,
+        stops,
+        last_stop,
         machine,
         started,
         limits,
-        handlers,
         pending: waiting,
         death_signal,
         tracer,
@@ -47,24 +58,28 @@ pub fn made(left: &parts::Process, thread: &parts::Thread, cred: &Arc<Cred>) -> 
         ended,
         children,
         most_resident,
+        first,
         // The caller sees to them.
+        parent: _,
+        place: _,
+        mother: _,
         space: _,
+        credentials: _,
+        handlers: _,
         terminal: _,
+        hung_up: _,
         timers: _,
-        descriptors: _,
     } = left;
-    if *parent != 0 {
-        return Err(wrong("a parent of the first one"));
-    }
-    if *machine != HOST_PERSONALITY.elf_machine() {
+    let has_ended = matches!(life, parts::Life::Ended(_));
+    if !has_ended && *machine != HOST_PERSONALITY.elf_machine() {
         return Err(wrong("a program of another architecture"));
     }
     let birth = Birth {
-        autoreap: false,
+        autoreap: *leaves_no_zombie,
         parent: Weak::new(),
         mother: Weak::new(),
-        exit_signal: None,
-        parent_execs: 0,
+        exit_signal: (*exit_signal != 0).then_some(Signal(*exit_signal)),
+        parent_execs: *parent_programs,
         group: Group {
             pgid: *group,
             sid: *session,
@@ -73,7 +88,7 @@ pub fn made(left: &parts::Process, thread: &parts::Thread, cred: &Arc<Cred>) -> 
         personality: HOST_PERSONALITY,
         is_native: false,
         rlimits: limits.map(|[rlim_cur, rlim_max]| Rlimit { rlim_cur, rlim_max }),
-        signal_handlers: actions(handlers),
+        signal_handlers,
     };
     let limit = birth.rlimits[RLIMIT_CPU];
     let [ended, children] =
@@ -97,18 +112,59 @@ pub fn made(left: &parts::Process, thread: &parts::Thread, cred: &Arc<Cred>) -> 
     };
     let preference = Preference::arrived(*oom_score_adj);
     made.oom = preference.ok_or(wrong("no such oom_score_adj"))?;
-    made.account = Account::arrived(limit, &ended, &usage(&thread.used), children);
-    made.state.lock().randomized = *is_randomized;
-    if *tracer > 0 {
-        // The only process that there is.
-        let itself = Exception::Process(Arc::downgrade(&process));
-        *process.controls.exception.lock() = Some(itself);
+    made.account = Account::arrived(limit, &ended, used, children);
+    if let Some(first) = first {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let parts::First {
+            name,
+            login: [uid, session],
+            is_guarded,
+        } = *first;
+        made.last_comm = IrqSpinLock::new(name);
+        made.last_login = SpinLock::new(Login { uid, session });
+        made.last_guard = IrqSpinLock::new(is_guarded.then_some(UserNs::INITIAL)).into();
+    }
+    if has_ended {
+        made.counted = IrqSpinLock::new(Some(Counted::thread(cred.uid)));
+        made.family.lock().closed = true;
+    }
+    {
+        let mut state = made.state.lock();
+        state.randomized = *is_randomized;
+        state.stops = *stops;
+        state.last_stop = Signal(*last_stop);
+        state.notice = match *news {
+            parts::News::Nothing => None,
+            parts::News::Stopped(signal) => Some(Notice::Stopped(Signal(signal))),
+            parts::News::Continued => Some(Notice::Continued),
+        };
+        state.life = match *life {
+            parts::Life::Runs => Life::Running,
+            parts::Life::Stopped(signal) => Life::Stopped(Signal(signal)),
+            parts::Life::Ended(status) => {
+                let status = ExitStatus::arrived(status);
+                Life::Zombie(status.ok_or(wrong("no such end"))?)
+            }
+        };
+        state.over = has_ended;
     }
     Ok(process)
 }
 
+/// `process` lets `tracer` trace it.
+pub fn trust(process: &Process, tracer: &Arc<Process>) {
+    let tracer = Exception::Process(Arc::downgrade(tracer));
+    *process.controls.exception.lock() = Some(tracer);
+}
+
+/// Makes `child` the last of the children of `parent`.
+pub fn join(child: &Arc<Process>, parent: &Arc<Process>) {
+    child.set_parent(&mut child.family.lock(), parent);
+    parent.family.lock().children.push(child.clone());
+}
+
 /// All others are as a program finds them that changed none.
-fn actions(handlers: &[parts::Handler]) -> Arc<SignalHandlers> {
+pub fn actions(handlers: &[parts::Handler]) -> Arc<SignalHandlers> {
     let actions = SignalHandlers::new();
     for handler in handlers {
         // Without `..`, as whoever adds a field has to see to it here.

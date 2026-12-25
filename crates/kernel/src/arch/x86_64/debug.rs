@@ -116,6 +116,7 @@ impl Debug for X86_64 {
             general: array::from_fn(|_| {
                 u64::from_le_bytes(*words.next().expect("as many as the record has"))
             }),
+            fault: [registers.frame.vector, registers.frame.error_code],
             features: layout.map_or(0, |layout| layout.features()),
             extended: Bytes(Self::read_set(note, registers, &DebugRegisters::default())),
         };
@@ -129,6 +130,7 @@ impl Debug for X86_64 {
         let X86Registers {
             thread: _,
             general,
+            fault: [vector, error_code],
             features,
             extended,
         } = left.ok_or("the registers of another architecture")?;
@@ -156,6 +158,8 @@ impl Debug for X86_64 {
             None => set(NoteType::NT_PRFPREG, &extended.0),
         };
         extended.map_err(|_| "vector registers that no program has")?;
+        let frame = &mut registers.frame;
+        (frame.vector, frame.error_code) = (*vector, *error_code);
         Ok(registers)
     }
 
