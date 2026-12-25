@@ -168,6 +168,8 @@ pub(super) fn push(frame: &mut TrapFrame, delivery: &SignalDelivery) -> Result<(
 pub(super) fn pop(frame: &mut TrapFrame) -> Result<SignalReturn, Errno> {
     // The handler's `ret` popped `pretcode`.
     let base = frame.rsp.wrapping_sub(8);
+    // The program may have put its stack pointer anywhere.
+    base.checked_add(FRAME_SIZE).ok_or(Errno::EFAULT)?;
     let ucontext: Ucontext = read(base + UCONTEXT_OFFSET)?;
     let sc = ucontext.uc_mcontext;
     check_user_pc(sc.rip)?;
