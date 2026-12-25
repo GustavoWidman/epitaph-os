@@ -61,7 +61,8 @@ pub fn add(
     let files = Shared::of(files.map(|(_, file)| file))?;
     let behind = Behind::of(&files, processes)?;
     behind.add(&files, processes, record)?;
-    record.gone = pidfd::record::gone(files.all().map(|(_, file)| file.clone()))?;
+    let pidfds = files.all().filter_map(|(_, file)| file.ops_as::<PidFd>());
+    record.gone = pidfd::record::gone(pidfds.map(|pidfd| pidfd.target().clone()))?;
     for (number, file) in files.all() {
         push(
             &mut record.files,
