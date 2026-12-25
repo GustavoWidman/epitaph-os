@@ -196,6 +196,22 @@ impl Link {
         }
     }
 
+    /// Gives the link, which is new, the settings that new ones have in
+    /// `config`.
+    fn take_settings(&mut self, config: &Config) {
+        self.conf4 = config.conf4.of_new();
+        self.conf6 = config.conf6.of_new();
+        self.conf6.set(V6::Mtu, self.mtu as i32);
+        self.secret = config.default_secret;
+        if self.secret.is_some() {
+            self.conf6.set(V6::AddrGenMode, 2);
+        }
+        if self.interface.kind == Kind::Bare {
+            self.conf6.set(V6::AcceptDad, -1);
+            self.conf6.set(V6::UseTempaddr, -1);
+        }
+    }
+
     fn members(&mut self, membership: Membership) -> &mut u32 {
         match membership {
             Membership::Promiscuous => &mut self.promiscuity,
@@ -958,17 +974,7 @@ impl Draft {
     }
 
     pub fn add_link(&mut self, mut link: Link) {
-        link.conf4 = self.config.conf4.of_new();
-        link.conf6 = self.config.conf6.of_new();
-        link.conf6.set(V6::Mtu, link.mtu as i32);
-        link.secret = self.config.default_secret;
-        if link.secret.is_some() {
-            link.conf6.set(V6::AddrGenMode, 2);
-        }
-        if link.interface.kind == Kind::Bare {
-            link.conf6.set(V6::AcceptDad, -1);
-            link.conf6.set(V6::UseTempaddr, -1);
-        }
+        link.take_settings(&self.config);
         let index = link.index();
         let links = &mut self.config.links;
         links.insert(links.partition_point(|link| link.index() < index), link);
