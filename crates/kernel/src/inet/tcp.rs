@@ -892,9 +892,21 @@ impl TcpSocket {
             && state.local_path == Some(self.net.generation())
     }
 
-    /// Whether `poll` reports the socket writable.
-    fn is_writable(&self, state: &State, connection: &Connection) -> bool {
-        let Some(pair) = state.pair.as_ref().filter(|_| self.goes_straight(state)) else {
+    /// Whether `poll` reports the socket writable. One that has no room is
+    /// called once it has some.
+    fn is_writable(&self, state: &mut State) -> bool {
+        let is_straight = self.goes_straight(state)
+            || state.pair.is_some() && {
+                self.renew_path(state);
+                self.goes_straight(state)
+            };
+        let Phase::Connected(connection) = &state.phase else {
+            return true;
+        };
+        if !connection.can_send() {
+            return true;
+        }
+        let Some(pair) = state.pair.as_ref().filter(|_| is_straight) else {
             let limit = state.options.notsent_lowat;
             return connection.writable()
                 && (limit == 0 || connection.unsent().saturating_mul(2) < limit as usize);
@@ -2184,6 +2196,7 @@ impl TcpSocket {
 
     fn poll_events(&self) -> PollEvents {
         let mut state = self.look();
+        let is_writable = self.is_writable(&mut state);
         let read_shut = state.read_shut;
         let mut ready = PollEvents(0);
         let mut no_space = false;
@@ -2214,7 +2227,7 @@ impl TcpSocket {
                     if connection.fin_received() || read_shut {
                         ready = ready | PollEvents::RDHUP;
                     }
-                    if !connection.can_send() || self.is_writable(&state, connection) {
+                    if is_writable {
                         ready = ready | WRITABLE;
                     } else {
                         no_space = true;

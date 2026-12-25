@@ -196,12 +196,7 @@ impl TcpSocket {
     /// some more room than none.
     pub fn is_caught_up(&self) -> bool {
         let mut state = self.look();
-        let is_caught_up = match &state.phase {
-            Phase::Connected(connection) => {
-                !connection.can_send() || self.is_writable(&state, connection)
-            }
-            _ => true,
-        };
+        let is_caught_up = self.is_writable(&mut state);
         state.no_space |= !is_caught_up;
         is_caught_up
     }

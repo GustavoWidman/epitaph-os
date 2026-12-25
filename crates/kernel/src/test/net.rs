@@ -100,6 +100,7 @@ pub(super) const TESTS: &[Test] = &[
     ("acknowledgments_that_wait", acknowledgments_that_wait),
     ("reset_leaves_last", reset_leaves_last),
     ("connection_keeps_its_queue", connection_keeps_its_queue),
+    ("full_pair_stays_full", full_pair_stays_full),
     ("quiet_lets_nothing_pass", quiet_lets_nothing_pass),
     ("quiet_waits_for_work", quiet_waits_for_work),
 ];
@@ -577,6 +578,45 @@ fn config_on_every_cpu() -> TestResult {
         join.wait(online.len())?;
     }
     Ok(())
+}
+
+/// A connection inside this machine that is full has no room either once the
+/// configuration of the network is another.
+fn full_pair_stays_full() -> TestResult {
+    let new = || {
+        TcpSocket::opened(
+            Family::V4,
+            Owner::default(),
+            NetNs::INITIAL,
+            Arc::default(),
+            None,
+        )
+    };
+    let (listener, client) = (new(), new());
+    let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    listener.bind(any).map_err(|_| "no port")?;
+    listener.listen(1).map_err(|_| "it does not listen")?;
+    client
+        .connect(listener.local_address(), false)
+        .map_err(|_| "it does not connect")?;
+    let is_empty = client.is_caught_up();
+    let bytes = vec![7; 1 << 16];
+    let send = || client.send(Data::Slice(&bytes), SendFlags::default(), true);
+    while send().is_ok() {}
+    let is_full = !client.is_caught_up();
+    let length = {
+        let config = Net::INITIAL.config();
+        config.link(LOOPBACK).map_or(0, |lo| lo.queue_len)
+    };
+    let stays_full = [length + 1, length].map(|length| {
+        let changed = Net::INITIAL.change(|draft| draft.set_queue_len(LOOPBACK, length));
+        changed.is_ok() && !client.is_caught_up()
+    });
+    client.release();
+    listener.release();
+    check(is_empty, "a new connection has no room")?;
+    check(is_full, "a full connection has room")?;
+    check(stays_full == [true; 2], "it has room once `lo` is another")
 }
 
 /// While the network is quiet nothing comes to a socket, and nobody sees
