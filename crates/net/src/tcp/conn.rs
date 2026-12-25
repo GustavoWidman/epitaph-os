@@ -766,6 +766,7 @@ impl Connection {
         self.keepalive_at = None;
         self.close_at = None;
         self.cork_at = None;
+        self.acks.let_go();
         self.flight = Flight::new(self.snd_max);
         // Nothing goes out any more, but the program may keep the socket.
         self.send = SendQueue::default();
@@ -782,6 +783,7 @@ impl Connection {
         self.persist_at = None;
         self.keepalive_at = None;
         self.cork_at = None;
+        self.acks.let_go();
         self.close_at = Some(now + TIME_WAIT);
     }
 
@@ -2589,6 +2591,37 @@ mod tests {
         tx.output(now, &mut sent);
         assert_eq!(sent.len(), count);
         sent.into_iter().map(segment).collect()
+    }
+
+    /// An acknowledgment that waits for more data past a gap does not keep the
+    /// timer of a connection that ends before.
+    #[test]
+    fn no_acknowledgment_waits_once_a_connection_ended() {
+        for is_reset in [true, false] {
+            let (mut tx, mut rx) = connected(Config::default());
+            let mut sent = stream(&mut tx, 8);
+            let mut wire = Vec::new();
+            rx.shutdown();
+            rx.output(LATER, &mut wire);
+            for sent in &sent[1..] {
+                rx.input(LATER, sent, &mut wire);
+            }
+            assert!(rx.acks.held_until().is_some());
+            let mut last = sent.remove(0);
+            last.header.ack = rx.snd_max.0;
+            let ended = if is_reset {
+                last.header.flags = Flags::RST;
+                last.payload = Payload::new();
+                State::Closed
+            } else {
+                // All again, and the end.
+                last.header.flags = last.header.flags | Flags::FIN;
+                last.payload = Payload::from_bytes(Bytes::from_vec(vec![42; 8 * tx.mss()]));
+                State::TimeWait
+            };
+            rx.input(LATER, &last, &mut wire);
+            assert_eq!((rx.state(), rx.deadline()), (ended, rx.close_at));
+        }
     }
 
     /// A receiver knows of a super-segment what it knows of the segments it is

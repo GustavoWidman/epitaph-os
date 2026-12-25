@@ -220,6 +220,12 @@ impl Acks {
         }
     }
 
+    /// Nothing waits any more to go out with the next one.
+    pub fn let_go(&mut self) {
+        self.held_back = 0;
+        self.held_until = Instant(0);
+    }
+
     /// In microseconds.
     pub fn patience(&self) -> u32 {
         self.patience.min(MOST)
