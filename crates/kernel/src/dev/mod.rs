@@ -163,6 +163,16 @@ pub fn nodes() -> impl Iterator<Item = &'static Node> {
     NODES.iter().chain(serial)
 }
 
+/// Whether every kernel has the node `name` for `dev` in `/dev`, and anybody who
+/// opens it gets the same. `/dev/tty` is another terminal for each session.
+pub fn is_there_anew(name: &[u8], dev: Dev) -> bool {
+    let is_named = |node: &Node| {
+        let own = name.strip_prefix(b"/dev/");
+        node.dev == dev && own.is_some_and(|own| own == node.name)
+    };
+    dev != TTY && nodes().chain([&hvc::NODE]).any(is_named)
+}
+
 /// Calls `piece` with sizes of at most a page that make up `len`, until it
 /// does less than it was asked, or a signal comes in. Returns what it did in
 /// all, and its error if that is nothing.

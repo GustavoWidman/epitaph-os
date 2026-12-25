@@ -47,7 +47,7 @@ use crate::{
 /// `/dev/hvc0`
 pub(crate) const DEV: Dev = Dev::new(229, 0);
 pub(crate) const NAME: &str = "hvc0";
-static NODE: Node = Node {
+pub(crate) static NODE: Node = Node {
     name: NAME.as_bytes(),
     dev: DEV,
     perm: 0o600,
