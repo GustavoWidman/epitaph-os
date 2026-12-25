@@ -184,6 +184,9 @@ impl Connection {
         let is_right = scales.iter().all(|&scale| scale <= MAX_WINDOW_SCALE);
         check(is_right, "window scale")?;
         check(self.config.mtu >= LEAST_MTU, "MTU of the path")?;
+        // Its timer would go off for ever at the same moment.
+        let is_right = !self.config.keep_interval.is_zero();
+        check(is_right, "keepalive interval")?;
         let overhead = if self.timestamps { TIMESTAMP_LEN } else { 0 };
         let most = advertised_mss(self.remote, self.config.mtu) - overhead;
         check((1..=most).contains(&self.mss), "segment size")
