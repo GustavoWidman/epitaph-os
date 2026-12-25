@@ -57,7 +57,7 @@ use crate::{
     percpu,
     poll::Head,
     process::signal::{self, Restart},
-    sched::timer::{self, Expiry, TimerKey},
+    sched::timer::{self, Expiry, Slot, TimerKey},
     sigio::Notice,
     stamp,
     sync::{IrqSpinLock, IrqSpinLockGuard},
@@ -367,7 +367,8 @@ struct State {
     read_shut: bool,
     /// A writer found no room: the next room made is announced.
     no_space: bool,
-    timer: Option<TimerKey>,
+    /// The timer runs by then, if there is one.
+    timer: time::Instant,
     /// A passive open waiting for its first data before it goes to accept.
     defer_until: Option<net::Instant>,
     /// How often it waited long enough and found the accept queue full.
@@ -670,6 +671,9 @@ pub struct TcpSocket {
     me: Weak<TcpSocket>,
     pub net: Net,
     state: StateLock,
+    /// Where the timer is armed, for a deadline of the connection or as there
+    /// is room to send.
+    slot: Slot,
     head: Arc<Head>,
     /// The pair that a connection from this machine made here, until the other
     /// end takes it.
@@ -803,7 +807,7 @@ impl TcpSocket {
                 local_path: None,
                 read_shut: false,
                 no_space: false,
-                timer: None,
+                timer: time::Instant::NEVER,
                 defer_until: None,
                 deferrals: 0,
                 notice: Weak::new(),
@@ -816,6 +820,7 @@ impl TcpSocket {
                 waiting: None,
                 share: Share::default(),
             }),
+            slot: Slot::new(),
             head: Arc::new(Head::new()),
             offer: IrqSpinLock::new(None),
             memory: Once::new(),
@@ -2270,13 +2275,9 @@ impl TcpSocket {
             _ => deadline,
         };
         let deadline = super::kernel_instant(deadline);
-        if let Some(key) = state.timer {
-            if key.deadline() <= deadline {
-                return;
-            }
-            timer::cancel(key);
+        if deadline < state.timer {
+            state.timer = timer::arm_by(deadline, &self.this(), |socket| &socket.slot);
         }
-        state.timer = Some(timer::arm(deadline, self.this()));
     }
 
     /// What a change of the connection leaves to do outside the lock.
@@ -2408,9 +2409,8 @@ impl TcpSocket {
             // It has the port as it was bound again.
             let _ = ports.update(bound.port(), self, |held| held.hold.addr = bound.ip());
         }
-        if let Some(key) = state.timer.take() {
-            timer::cancel(key);
-        }
+        self.slot.cancel();
+        state.timer = time::Instant::NEVER;
     }
 
     fn finish(&self, after: After) {
@@ -2563,7 +2563,7 @@ impl TcpSocket {
     /// or drops it silently when migration is off or no peer remains.
     /// Returns false if it dropped the connection, which leaves the timer
     /// nothing to do.
-    fn migrate_half_open_on_timer(&self, key: TimerKey) -> bool {
+    fn migrate_half_open_on_timer(&self) -> bool {
         let (group, local, remote, old_ptr, old_gate) = {
             let mut state = self.state.lock();
             let Phase::Connected(connection) = &state.phase else {
@@ -2583,9 +2583,7 @@ impl TcpSocket {
                 if status == STOPPED_MIGRATE && parent.group.is_some() {
                     self.net.inet.stats.count(false, Stat::TcpMigrateReqFailure);
                 }
-                if state.timer == Some(key) {
-                    state.timer = None;
-                }
+                state.timer = time::Instant::NEVER;
                 let events = match &mut state.phase {
                     Phase::Connected(connection) => connection.abort(&mut DropOutput),
                     _ => Events::NONE,
@@ -2668,9 +2666,7 @@ impl TcpSocket {
             if !still_same {
                 return true;
             }
-            if state.timer == Some(key) {
-                state.timer = None;
-            }
+            state.timer = time::Instant::NEVER;
             let events = match &mut state.phase {
                 Phase::Connected(connection) => connection.abort(&mut DropOutput),
                 _ => Events::NONE,
@@ -3166,13 +3162,13 @@ impl charge::Sender for TcpSocket {
     /// Packets are dropped under all kinds of locks, so a timer that is due at
     /// once goes on.
     fn has_room(self: Arc<Self>) {
-        timer::arm(time::now(), self);
+        timer::arm_by(time::now(), &self, |socket| &socket.slot);
     }
 }
 
 impl Expiry for TcpSocket {
     /// A deadline of the connection, or room for data that waited for it.
-    fn expire(self: Arc<Self>, key: TimerKey) {
+    fn expire(self: Arc<Self>, _key: TimerKey) {
         let mut out = Queue::new(&self.net);
         let after = {
             let mut state = self.look();
@@ -3182,15 +3178,13 @@ impl Expiry for TcpSocket {
             };
             if stopped(&state) {
                 drop(state);
-                if !self.migrate_half_open_on_timer(key) {
+                if !self.migrate_half_open_on_timer() {
                     return;
                 }
                 state = self.look();
             }
             let sender = state.sender();
-            if state.timer == Some(key) {
-                state.timer = None;
-            }
+            state.timer = time::Instant::NEVER;
             let is_orphan = state.orphan.is_some();
             let settings = &self.net.inet.settings;
             let keep = state.options.keep_times(settings);

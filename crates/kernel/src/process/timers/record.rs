@@ -21,7 +21,7 @@ use super::{Armed, Clock, Notify, PosixTimer, Shot, State, Table, Timers};
 use crate::{
     kexec::{memory::push, programs::refused},
     process::{cputime::CpuClock, limits::SIGNALS, Pid, Process},
-    sched::Task,
+    sched::{timer::Slot, Task},
     sync::IrqSpinLock,
     time::{countdown, wall},
 };
@@ -130,6 +130,8 @@ impl PosixTimer {
             clock_id,
             notify,
             state,
+            // As it is armed anew.
+            slot: _,
         } = self;
         let Notify {
             signal: heard,
@@ -269,6 +271,7 @@ pub fn arrive(
             number,
         },
         state: IrqSpinLock::new(state),
+        slot: Slot::new(),
     });
     if is_watched {
         wall::watch(&timer);

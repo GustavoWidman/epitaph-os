@@ -18,7 +18,7 @@ use crate::{
     sched::{
         self, pressure, quiet,
         stolen_time::plant,
-        timer::{self, Expiry, TimerKey},
+        timer::{self, Expiry, Slot, TimerKey},
         Group, Place, Sample, Split, Task, WaitQueue, KICKS,
     },
     sync::IrqSpinLock,
@@ -154,6 +154,7 @@ pub(super) const TESTS: &[Test] = &[
     ("quota_of_a_moved_task", quota_of_a_moved_task),
     ("quota_of_a_stolen_task", quota_of_a_stolen_task),
     ("many_timers", many_timers),
+    ("timers_in_slots", timers_in_slots),
     ("pressure_states", pressure_states),
     ("pressure_idle_wakes", pressure_idle_wakes),
     ("io_waits_count", io_waits_count),
@@ -790,6 +791,84 @@ fn many_timers() -> TestResult {
         }
     })?;
     join.wait(1)
+}
+
+/// Timers in slots run in the order of their deadlines, those with one deadline
+/// in the order they were armed, and among those without a slot. One that is
+/// armed again, here or on another CPU, runs only at its last deadline.
+fn timers_in_slots() -> TestResult {
+    type Log = IrqSpinLock<Vec<TimerKey>>;
+    struct Timer {
+        slot: Slot,
+        log: Arc<Log>,
+    }
+
+    impl Expiry for Timer {
+        fn expire(self: Arc<Self>, key: TimerKey) {
+            self.log.lock().push(key);
+        }
+    }
+
+    const TIMERS: u64 = 300;
+    const SPREAD: Duration = Duration::from_millis(3);
+    let log = Arc::new(Log::default());
+    let timers: Vec<_> = (0..TIMERS)
+        .map(|_| {
+            let (slot, log) = (Slot::new(), log.clone());
+            Arc::new(Timer { slot, log })
+        })
+        .collect();
+    let arm = |timer: &Arc<Timer>, at| timer::arm_in(at, timer, |timer| &timer.slot);
+    let hour = Duration::from_secs(3600);
+    // Twice as long each time, if a slow CPU arms them for longer than that.
+    for slack in (0..6).map(|round| Duration::from_millis(20 << round)) {
+        let on_last = percpu::online().iter().last().unwrap_or(0);
+        for (cpu, late) in [(on_last, hour), (0, hour * 2)] {
+            let (timers, join) = (timers.clone(), Join::new());
+            join.spawn_on(CpuSet(1 << cpu), move || {
+                let now = time::now();
+                timers.iter().for_each(|timer| _ = arm(timer, now + late));
+                Ok(())
+            })?;
+            join.wait(1)?;
+        }
+        let (all, log, join) = (timers.clone(), log.clone(), Join::new());
+        let is_over = Arc::new(AtomicBool::new(false));
+        let over = is_over.clone();
+        join.spawn_on(CpuSet(1), move || {
+            let start = time::now() + slack;
+            let mut kept = Vec::new();
+            let mut are_there = true;
+            for (at, timer) in all.iter().enumerate() {
+                // Four have each of the deadlines.
+                let step = at as u32 * 7919 % (TIMERS as u32 / 4);
+                let at_time = start + SPREAD / (TIMERS as u32 / 4) * step;
+                let key = arm(timer, at_time);
+                match at % 3 {
+                    0 => are_there &= timer.slot.cancel() && !timer.slot.cancel(),
+                    1 => kept.push(key),
+                    _ => kept.extend([key, timer::arm(at_time, timer.clone())]),
+                }
+            }
+            let is_in_time = time::now() < start;
+            sched::sleep(slack + SPREAD + Duration::from_millis(28));
+            let ran = core::mem::take(&mut *log.lock());
+            if !is_in_time {
+                return Ok(());
+            }
+            over.store(true, Ordering::Release);
+            // Those armed first come first in this too.
+            kept.sort_by_key(|key| key.deadline());
+            check(are_there, "an armed timer was not there")?;
+            check(ran == kept, "they ran out of order, or not once")
+        })?;
+        join.wait(1)?;
+        if is_over.load(Ordering::Acquire) {
+            let is_free = timers.iter().all(|timer| !timer.slot.cancel());
+            return check(is_free, "one is still armed");
+        }
+    }
+    Err("arming took over half a second")
 }
 
 /// How long one stage of [`pressure_states`] lasts.

@@ -25,6 +25,7 @@ use crate::{
     },
     kexec::{memory::list_of, programs::refused},
     namespace::NetNs,
+    time::Instant,
 };
 
 /// In nanoseconds.
@@ -77,6 +78,7 @@ impl TcpSocket {
             offer: _,
             memory: _,
             destination: _,
+            slot: _,
         } = self;
         let meta = inode.metadata();
         let file = Nameless {
@@ -127,7 +129,7 @@ impl TcpSocket {
             || *read_shut
             || orphan.is_some()
             || hashed.is_some()
-            || timer.is_some()
+            || *timer != Instant::NEVER
             || parent.is_some()
             || pair.is_some()
             || waiting.is_some();

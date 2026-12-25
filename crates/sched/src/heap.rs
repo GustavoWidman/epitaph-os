@@ -165,6 +165,11 @@ impl<T: ?Sized, K: Copy + Ord> Heap<T, K> {
         (key.expect("a place in a heap has a key"), place)
     }
 
+    /// What [`Heap::new`] was given.
+    pub fn number(&self) -> usize {
+        self.number
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
@@ -220,6 +225,12 @@ impl<T: ?Sized, K: Copy + Ord> Heap<T, K> {
     pub fn pop_if(&mut self, is_due: impl FnOnce(&K) -> bool) -> Option<(K, Arc<T>)> {
         let (key, first) = self.first.filter(|(key, _)| is_due(key))?;
         Some((key, self.take_out(first)))
+    }
+
+    /// The key of what has `place`, if that is in this heap.
+    pub fn key(&self, place: &Place<T, K>) -> Option<K> {
+        let is_here = place.heap() == Some(self.number);
+        is_here.then(|| self.look(NonNull::from(place)).key)?
     }
 
     /// Takes out what has `place`, unless somebody else did. It is in no other

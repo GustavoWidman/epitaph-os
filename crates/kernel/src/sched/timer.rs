@@ -3,12 +3,16 @@
 
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{
+    num::NonZeroU64,
+    ptr::NonNull,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
+use ::sched::heap::{Heap, Place};
+
 use super::CpuSched;
-use crate::{irq, percpu, time::Instant};
+use crate::{irq, percpu, sync::IrqSpinLockGuard, time::Instant};
 
 /// Longer than another CPU holds a scheduler, even one of a virtual machine
 /// whose host is busy.
@@ -23,20 +27,90 @@ pub trait Expiry: Send + Sync {
 /// One arming of a timer; `cancel` takes it back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TimerKey {
-    deadline: Instant,
-    id: u64,
+    due: Due,
     cpu: usize,
 }
 
+/// When a timer runs. Of those with one deadline the one that was armed first
+/// runs first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Due {
+    deadline: Instant,
+    id: NonZeroU64,
+}
+
+impl Due {
+    fn new(deadline: Instant) -> Due {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NonZeroU64::new(NEXT.fetch_add(1, Ordering::Relaxed));
+        let id = id.expect("more timers than anybody can arm");
+        Due { deadline, id }
+    }
+}
+
 impl TimerKey {
+    /// A new one on the CPU `cpu`.
+    fn new(deadline: Instant, cpu: usize) -> TimerKey {
+        let due = Due::new(deadline);
+        TimerKey { due, cpu }
+    }
+
     pub fn deadline(self) -> Instant {
-        self.deadline
+        self.due.deadline
+    }
+}
+
+/// What an object has for being armed with [`arm_in`], once at a time.
+#[derive(Default)]
+pub struct Slot(Place<dyn Expiry, Due>);
+
+impl Slot {
+    pub const fn new() -> Slot {
+        Slot(Place::new())
+    }
+
+    /// Takes back what is armed and has not run; reports whether there was
+    /// anything.
+    pub fn cancel(&self) -> bool {
+        // It may be armed on another CPU meanwhile.
+        while let Some(cpu) = self.0.heap() {
+            let cpu = percpu::get(cpu).expect("a timer belongs to a CPU that is up");
+            let removed = cpu.sched.lock().timers.slots.remove(&self.0);
+            // Never the last reference, as whoever lends the slot has one.
+            if removed.is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// For when it is armed, if not for later than `deadline`. Takes that back
+    /// otherwise.
+    fn armed_by(&self, deadline: Instant) -> Option<Instant> {
+        while let Some(cpu) = self.0.heap() {
+            let cpu = percpu::get(cpu).expect("a timer belongs to a CPU that is up");
+            let mut sched = cpu.sched.lock();
+            let slots = &mut sched.timers.slots;
+            let Some(due) = slots.key(&self.0) else {
+                continue;
+            };
+            if due.deadline <= deadline {
+                return Some(due.deadline);
+            }
+            let removed = slots.remove(&self.0);
+            drop(sched);
+            drop(removed);
+            return None;
+        }
+        None
     }
 }
 
 /// A CPU's armed timers. A program may have a hundred thousand of them, most
 /// of which are far off.
 pub(super) struct Timers {
+    /// Those that are armed in a [`Slot`].
+    slots: Heap<dyn Expiry, Due>,
     /// The next ones, latest first, so that one that is due is popped from the
     /// end. The list keeps its room, so re-arming a periodic timer does not
     /// allocate.
@@ -51,15 +125,27 @@ impl Timers {
     /// The most that are near.
     const NEAR: usize = 64;
 
-    pub(super) const fn new() -> Timers {
+    /// Those of the CPU `number`.
+    ///
+    /// # Safety
+    ///
+    /// No other timers have this number.
+    pub(super) const unsafe fn new(number: usize) -> Timers {
         Timers {
+            // SAFETY: as the caller says.
+            slots: unsafe { Heap::new(number) },
             near: Vec::new(),
             far: BTreeMap::new(),
         }
     }
 
     pub(super) fn next(&self) -> Option<Instant> {
-        self.near.last().map(|(key, _)| key.deadline)
+        let first = self.slots.first().into_iter().chain(self.next_listed());
+        first.min().map(|due| due.deadline)
+    }
+
+    fn next_listed(&self) -> Option<Due> {
+        self.near.last().map(|(key, _)| key.due)
     }
 
     fn insert(&mut self, key: TimerKey, expiry: Arc<dyn Expiry>) {
@@ -95,7 +181,13 @@ impl Timers {
     }
 
     fn pop_due(&mut self, now: Instant) -> Option<Armed> {
-        let due = self.near.pop_if(|(key, _)| key.deadline <= now);
+        let listed = self.next_listed();
+        let is_due = |due: &Due| due.deadline <= now && listed.is_none_or(|listed| *due < listed);
+        if let Some((due, expiry)) = self.slots.pop_if(is_due) {
+            let cpu = self.slots.number();
+            return Some((TimerKey { due, cpu }, expiry));
+        }
+        let due = self.near.pop_if(|(key, _)| key.due.deadline <= now);
         self.bring_near();
         due
     }
@@ -118,16 +210,69 @@ impl Timers {
 /// it drops a packet or anything else that may arm a timer. So whoever does
 /// may hold any other.
 pub fn arm(deadline: Instant, expiry: Arc<dyn Expiry>) -> TimerKey {
+    let mut sched = lock_own();
+    let key = sched.insert_timer(deadline, expiry);
+    super::let_go(sched);
+    key
+}
+
+/// [`arm`] by the `slot` of `expiry`, which takes no memory. What is armed in
+/// that already is taken back.
+pub fn arm_in<E: Expiry + 'static>(
+    deadline: Instant,
+    expiry: &Arc<E>,
+    slot: for<'a> fn(&'a E) -> &'a Slot,
+) -> TimerKey {
+    loop {
+        slot(expiry).cancel();
+        // Another CPU may arm it meanwhile.
+        if let Some(key) = arm_free(deadline, expiry, slot) {
+            return key;
+        }
+    }
+}
+
+/// [`arm_in`], but what is armed for earlier stays. Returns for when it is
+/// armed.
+pub fn arm_by<E: Expiry + 'static>(
+    deadline: Instant,
+    expiry: &Arc<E>,
+    slot: for<'a> fn(&'a E) -> &'a Slot,
+) -> Instant {
+    loop {
+        if let Some(armed) = slot(expiry).armed_by(deadline) {
+            return armed;
+        }
+        if arm_free(deadline, expiry, slot).is_some() {
+            return deadline;
+        }
+    }
+}
+
+/// [`arm_in`] if nothing is armed in the slot.
+fn arm_free<E: Expiry + 'static>(
+    deadline: Instant,
+    expiry: &Arc<E>,
+    slot: for<'a> fn(&'a E) -> &'a Slot,
+) -> Option<TimerKey> {
+    let mut sched = lock_own();
+    let key = TimerKey::new(deadline, sched.id);
+    let place = NonNull::from(&slot(expiry).0);
+    // SAFETY: the slot is borrowed from `expiry`, so it is there as long as
+    // that.
+    let pushed = unsafe { sched.timers.slots.push(expiry.clone(), place, key.due) };
+    super::let_go(sched);
+    pushed.is_ok().then_some(key)
+}
+
+fn lock_own() -> IrqSpinLockGuard<'static, CpuSched> {
     let sched = &percpu::this().sched;
-    let mut sched = match cfg!(debug_assertions) {
+    match cfg!(debug_assertions) {
         true => sched
             .lock_within(FOREVER)
             .expect("a timer armed by who holds the scheduler"),
         false => sched.lock(),
-    };
-    let key = sched.insert_timer(deadline, expiry);
-    super::let_go(sched);
-    key
+    }
 }
 
 /// [`arm`] on every CPU, each with an `expiry` of its own.
@@ -143,12 +288,7 @@ pub fn arm_everywhere(deadline: Instant, expiry: impl Fn() -> Arc<dyn Expiry>) {
 
 impl CpuSched {
     pub(super) fn insert_timer(&mut self, deadline: Instant, expiry: Arc<dyn Expiry>) -> TimerKey {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let key = TimerKey {
-            deadline,
-            id: NEXT.fetch_add(1, Ordering::Relaxed),
-            cpu: self.id,
-        };
+        let key = TimerKey::new(deadline, self.id);
         self.timers.insert(key, expiry);
         key
     }

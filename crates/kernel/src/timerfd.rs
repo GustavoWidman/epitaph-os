@@ -18,7 +18,7 @@ use crate::{
     namespace::Clock,
     poll::Head,
     process::signal::Restart,
-    sched::timer::{self, Expiry, TimerKey},
+    sched::timer::{self, Expiry, Slot, TimerKey},
     sync::IrqSpinLock,
     time::{self, countdown, nanos, wall, Instant},
     uaccess,
@@ -46,6 +46,8 @@ pub struct TimerFd {
     /// The number passed to timerfd_create, including the alarm variants.
     clock_id: i32,
     state: IrqSpinLock<State>,
+    /// Where it is armed, which changes under the lock of the `state`.
+    slot: Slot,
     /// Readers and pollers wait for `IN`.
     head: Arc<Head>,
 }
@@ -115,6 +117,7 @@ impl TimerFd {
             clock,
             clock_id,
             state: IrqSpinLock::new(state),
+            slot: Slot::new(),
             head: Arc::new(Head::new()),
         }))
     }
@@ -129,6 +132,8 @@ impl TimerFd {
             clock: _,
             clock_id,
             state,
+            // As the timer is armed anew.
+            slot: _,
             head: _,
         } = self;
         let State {
@@ -235,17 +240,15 @@ impl TimerFd {
 
     /// Arms the timer for when it is due, if it runs.
     fn arm(&self, state: &mut State) {
-        if let Some(key) = state.armed.take() {
-            timer::cancel(key);
-        }
+        self.slot.cancel();
         state.armed = state.timer.due().map(|due| {
             let deadline = if state.walled {
                 time::instant_of(Duration::from_nanos(due))
             } else {
                 Instant::from_nanos(due)
             };
-            let me: Arc<dyn Expiry> = self.me.upgrade().expect("a timer is alive while set");
-            timer::arm(deadline, me)
+            let me = self.me.upgrade().expect("a timer is alive while set");
+            timer::arm_in(deadline, &me, |timer| &timer.slot)
         });
     }
 
@@ -264,8 +267,9 @@ impl TimerFd {
     fn take(&self) -> Option<vfs::Result<u64>> {
         let mut state = self.state.lock();
         // The interrupt may be yet to come, on a virtual CPU that did not run.
-        if let Some(key) = state.armed.filter(|key| key.deadline() <= time::now()) {
-            timer::cancel(key);
+        let now = time::now();
+        if state.armed.is_some_and(|key| key.deadline() <= now) {
+            self.slot.cancel();
             state.expire();
         }
         let ready = state.expirations != 0;
