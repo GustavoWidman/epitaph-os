@@ -10,12 +10,14 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::net::UnixStream;
 use std::process;
 
 use cases::identity::{expect, must};
 use cases::pty::{self, TIOCSCTTY};
 use cases::raw::{at, call, text, Sys, CWD, EAGAIN, EBADF, ENOENT, ENOSPC};
 use cases::sys::{self, Pid};
+use cases::unix::{receive_files, send_files};
 use disk::next::{self, say, Next};
 use disk::stay::{
     self, compare, make, mount, names, unmount, Child, DETACH, NODEV, NOEXEC, NOSUID, RDONLY,
@@ -127,6 +129,8 @@ fn children() -> Vec<Child> {
         Child::new("with locks in memory", || locked(memory)),
         Child::new("with leases on a disk", || leased(disk)),
         Child::new("with leases in memory", || leased(memory)),
+        Child::new("that sends files of a disk", || sent(disk)),
+        Child::new("that sends files in memory", || sent(memory)),
         Child::new("that shares a file", shared),
         Child::new("with devices", devices),
         Child::new("with places", places),
@@ -405,6 +409,65 @@ fn leased(place: &str) -> impl FnMut() {
             sleeps(pid);
             waiting = Some(pid);
         }
+    }
+}
+
+/// Has files open that only a message has, one with locks and one with a lease.
+/// They keep others out meanwhile, until whoever receives them closes them.
+fn sent(place: &str) -> impl FnMut() {
+    let [path, lent] = ["sent", "lent"].map(|name| format!("{place}/{name}"));
+    must(fs::write(&path, "0123456789"), &path);
+    must(fs::write(&lent, "lent"), &lent);
+    let (near, far) = must(UnixStream::pair(), "two sockets");
+    let (near, far) = (OwnedFd::from(near), OwnedFd::from(far));
+    let other = new(&path);
+    let send = {
+        let (path, lent) = (path.clone(), lent.clone());
+        move |number: u32| {
+            let mut file = new(&path);
+            let mut read = vec![0; number as usize];
+            must(file.read_exact(&mut read), "reading");
+            must(flock(&file, LOCK_EX | LOCK_NB), "flock");
+            let mut own = span(F_WRLCK, 3, 2);
+            must(lock(&file, F_OFD_SETLK, &mut own), "F_OFD_SETLK");
+            let leased = open(&lent, File::options().read(true));
+            must(control(&leased, F_SETLEASE, F_RDLCK), "F_SETLEASE");
+            must(control(&leased, F_SETSIG, TOLD as u64), "F_SETSIG");
+            send_files(&near, b".", &[&file.into(), &leased.into()]);
+        }
+    };
+    let mut number = 0;
+    move || {
+        if number > 0 {
+            expect(flock(&other, LOCK_EX | LOCK_NB), Err(EAGAIN), "flock");
+            let mut found = span(F_WRLCK, 4, 1);
+            must(lock(&other, F_OFD_GETLK, &mut found), "F_OFD_GETLK");
+            let [kind, start, len, _] = found;
+            let found = (kind & 0xffff, start, len);
+            expect(found, (F_WRLCK, 3, 2), "who has a byte");
+            let options = &mut File::options();
+            let options = options.write(true).custom_flags(O_NONBLOCK);
+            let written = options.open(&lent).map_err(|why| why.raw_os_error());
+            expect(written.err(), Some(Some(EAGAIN)), "a lease");
+            cases::signals::take(TOLD);
+
+            let (_, _, files) = receive_files(&far, &mut [0], 64, 0);
+            let Ok([file, leased]) = <[_; 2]>::try_from(files) else {
+                cases::fail("a message without its files");
+            };
+            let mut read = String::new();
+            must(File::from(file).read_to_string(&mut read), "reading");
+            expect(read, "0123456789"[number as usize..].into(), "the rest");
+            let leased = File::from(leased);
+            expect(control(&leased, F_GETLEASE, 0), Ok(F_UNLCK), "a lease");
+            drop(leased);
+
+            must(flock(&other, LOCK_EX | LOCK_NB), "a file that is closed");
+            must(flock(&other, LOCK_UN), "flock");
+            open(&lent, File::options().write(true));
+        }
+        number += 1;
+        send(number);
     }
 }
 
