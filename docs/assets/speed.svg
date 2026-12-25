@@ -12,7 +12,7 @@ line { stroke: #d1d9e0; }
 <text x="16.0" y="14.5">epitaph 0.252 is faster</text>
 <rect x="187.8" y="5" width="10" height="10" rx="2" fill="#eb6263"/>
 <text x="203.8" y="14.5">slower</text>
-<rect x="263.4" y="5" width="10" height="10" rx="2" fill="#8f8f8f"/>
+<rect x="263.4" y="5" width="10" height="10" rx="2" fill="#bfc7d0"/>
 <text x="279.4" y="14.5">rounds overlap</text>
 <line x1="311.3" x2="311.3" y1="38" y2="472"/>
 <text x="311.3" y="488.5" class="muted middle">¼×</text>
@@ -54,16 +54,16 @@ line { stroke: #d1d9e0; }
 <path fill="#338ced" d="M458.0 235.0H470.3a4.0 4.0 0 0 1 4.0 4.0V245.0a4.0 4.0 0 0 1 -4.0 4.0H458.0Z"/>
 <text x="480.3" y="246.5">1.2×</text>
 <text x="240.0" y="270.5" class="end">start python and quit</text>
-<path fill="#8f8f8f" d="M458.0 259.0H458.0a3.6 3.6 0 0 1 3.6 3.6V269.4a3.6 3.6 0 0 1 -3.6 3.6H458.0Z"/>
+<path fill="#bfc7d0" d="M458.0 259.0H458.0a3.6 3.6 0 0 1 3.6 3.6V269.4a3.6 3.6 0 0 1 -3.6 3.6H458.0Z"/>
 <text x="467.6" y="270.5">1.0×</text>
 <text x="240.0" y="294.5" class="end">nix-build ten derivations</text>
-<path fill="#8f8f8f" d="M458.0 283.0H458.0a2.0 2.0 0 0 1 2.0 2.0V295.0a2.0 2.0 0 0 1 -2.0 2.0H458.0Z"/>
+<path fill="#bfc7d0" d="M458.0 283.0H458.0a2.0 2.0 0 0 1 2.0 2.0V295.0a2.0 2.0 0 0 1 -2.0 2.0H458.0Z"/>
 <text x="464.0" y="294.5">1.0×</text>
 <text x="240.0" y="318.5" class="end">tcp through a user tunnel</text>
 <path fill="#eb6263" d="M458.0 307.0H432.7a4.0 4.0 0 0 0 -4.0 4.0V317.0a4.0 4.0 0 0 0 4.0 4.0H458.0Z"/>
 <text x="422.7" y="318.5" class="end">0.76×</text>
 <text x="240.0" y="342.5" class="end">read the disk, not cached</text>
-<path fill="#8f8f8f" d="M458.0 331.0H420.0a4.0 4.0 0 0 0 -4.0 4.0V341.0a4.0 4.0 0 0 0 4.0 4.0H458.0Z"/>
+<path fill="#bfc7d0" d="M458.0 331.0H420.0a4.0 4.0 0 0 0 -4.0 4.0V341.0a4.0 4.0 0 0 0 4.0 4.0H458.0Z"/>
 <text x="410.0" y="342.5" class="end">0.67×</text>
 <text x="240.0" y="366.5" class="end">signal round trip</text>
 <path fill="#eb6263" d="M458.0 355.0H419.1a4.0 4.0 0 0 0 -4.0 4.0V365.0a4.0 4.0 0 0 0 4.0 4.0H458.0Z"/>

@@ -30,6 +30,8 @@ pub(super) struct Look {
     text: &'static str,
     muted: &'static str,
     grid: &'static str,
+    /// The bars of rounds that overlap. The gray of Linux would say that it won.
+    even: &'static str,
     /// The page behind it, which keeps the lines of the axis off the text.
     page: &'static str,
 }
@@ -43,6 +45,7 @@ impl Look {
         text: "#1f2328",
         muted: "#59636e",
         grid: "#d1d9e0",
+        even: "#bfc7d0",
         page: "#ffffff",
     };
     pub(super) const WIDE_DARK: Look = Look {
@@ -50,6 +53,7 @@ impl Look {
         text: "#f0f6fc",
         muted: "#9198a1",
         grid: "#3d444d",
+        even: "#5d6673",
         page: "#0d1117",
         ..Look::WIDE
     };
@@ -151,7 +155,11 @@ impl<'a> Chart<'a> {
         let per_doubling = (look.right() + 18.0 - look.left) / (FASTEST / SLOWEST).log2();
         let x = |speed: f64| look.left + (speed / SLOWEST).log2() * per_doubling;
         let faster = format!("epitaph {} is faster", self.numbers.fact("epitaph"));
-        let mut body = legend(&[(BLUE, &faster), (RED, "slower"), (GRAY, "rounds overlap")]);
+        let mut body = legend(&[
+            (BLUE, &faster),
+            (RED, "slower"),
+            (look.even, "rounds overlap"),
+        ]);
         for (speed, label) in [
             (0.25, "¼×"),
             (0.5, "½×"),
@@ -168,7 +176,7 @@ impl<'a> Chart<'a> {
             let color = match row.verdict {
                 Some(Verdict::Better) => BLUE,
                 Some(Verdict::Worse) => RED,
-                _ => GRAY,
+                _ => look.even,
             };
             text(&mut body, look.left - 10.0, y, "end", label);
             bar(&mut body, x(1.0), x(speed), y, color);
