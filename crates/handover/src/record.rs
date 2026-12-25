@@ -6,9 +6,9 @@ use core::mem;
 use crate::{
     parts::{
         Aarch64Registers, Clock, Credentials, Descriptors, DiskFilesystem, EventFd, File, Handlers,
-        Machine, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames, Object, Owner,
-        Pipe, Places, Process, Run, Runs, Setting, Space, Terminal, Thread, TimerFd, Waiting,
-        X86Registers, READS,
+        KernelFilesystem, Machine, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames,
+        Mount, MountedFilesystem, NamedFile, NextNumbers, Object, Owner, Pipe, Places, Process,
+        Run, Runs, Setting, Space, Terminal, Thread, TimerFd, Waiting, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -42,6 +42,12 @@ pub struct Record {
     pub memory_inodes: Vec<MemoryInodes>,
     pub memory_names: Vec<MemoryNames>,
     pub memory_attributes: Vec<MemoryAttributes>,
+    pub kernel_filesystems: Vec<KernelFilesystem>,
+    pub mounted_filesystems: Vec<MountedFilesystem>,
+    pub named_files: Vec<NamedFile>,
+    pub mounts: Vec<Mount>,
+    /// There if there are mounts.
+    pub next_numbers: Option<NextNumbers>,
     /// By their holders, and then in order.
     pub waiting: Vec<Waiting>,
 }
@@ -93,6 +99,11 @@ impl Record {
             memory_inodes: Vec::new(),
             memory_names: Vec::new(),
             memory_attributes: Vec::new(),
+            kernel_filesystems: Vec::new(),
+            mounted_filesystems: Vec::new(),
+            named_files: Vec::new(),
+            mounts: Vec::new(),
+            next_numbers: None,
             waiting: Vec::new(),
         }
     }
@@ -139,6 +150,11 @@ impl Record {
         all(taker, &self.memory_inodes)?;
         all(taker, &self.memory_names)?;
         all(taker, &self.memory_attributes)?;
+        all(taker, &self.kernel_filesystems)?;
+        all(taker, &self.mounted_filesystems)?;
+        all(taker, &self.named_files)?;
+        all(taker, &self.mounts)?;
+        all(taker, self.next_numbers.as_slice())?;
         all(taker, &self.waiting)
     }
 
@@ -262,6 +278,11 @@ pub(crate) struct Parts {
     memory_inodes: Vec<MemoryInodes>,
     memory_names: Vec<MemoryNames>,
     memory_attributes: Vec<MemoryAttributes>,
+    kernel_filesystems: Vec<KernelFilesystem>,
+    mounted_filesystems: Vec<MountedFilesystem>,
+    named_files: Vec<NamedFile>,
+    mounts: Vec<Mount>,
+    next_numbers: Vec<NextNumbers>,
     waiting: Vec<Waiting>,
 }
 
@@ -292,6 +313,11 @@ impl Parts {
             MemoryInodes::KIND => push(&mut self.memory_inodes, found),
             MemoryNames::KIND => push(&mut self.memory_names, found),
             MemoryAttributes::KIND => push(&mut self.memory_attributes, found),
+            KernelFilesystem::KIND => push(&mut self.kernel_filesystems, found),
+            MountedFilesystem::KIND => push(&mut self.mounted_filesystems, found),
+            NamedFile::KIND => push(&mut self.named_files, found),
+            Mount::KIND => push(&mut self.mounts, found),
+            NextNumbers::KIND => push(&mut self.next_numbers, found),
             Waiting::KIND => push(&mut self.waiting, found),
             _ => found.skip(),
         }
@@ -329,6 +355,14 @@ impl Parts {
             memory_inodes: self.memory_inodes,
             memory_names: self.memory_names,
             memory_attributes: self.memory_attributes,
+            kernel_filesystems: self.kernel_filesystems,
+            mounted_filesystems: self.mounted_filesystems,
+            named_files: self.named_files,
+            next_numbers: match self.mounts.is_empty() && self.next_numbers.is_empty() {
+                true => None,
+                false => Some(only(self.next_numbers)?),
+            },
+            mounts: self.mounts,
             waiting: self.waiting,
         })
     }

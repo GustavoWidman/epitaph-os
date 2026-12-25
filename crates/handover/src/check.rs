@@ -15,6 +15,7 @@ use crate::{
     Error, Record, Why, PAGE_SIZE,
 };
 
+mod mounts;
 mod tmpfs;
 
 const PAGE: u64 = PAGE_SIZE as u64;
@@ -122,7 +123,8 @@ impl Record {
                 None => Ok(()),
             }
         })?;
-        tmpfs::check(self)
+        tmpfs::check(self)?;
+        mounts::check(self)
     }
 
     fn check_clock(&self) -> Result<(), Error> {
