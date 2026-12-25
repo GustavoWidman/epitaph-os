@@ -6,6 +6,8 @@
 //! A FIFO in a filesystem has a pipe while anyone has it open. Opening one
 //! end waits for the other, unless the caller does not wait.
 
+pub mod record;
+
 use alloc::{
     boxed::Box,
     collections::BTreeMap,
@@ -238,7 +240,7 @@ fn add_pages(pages: &mut Vec<Box<[u8; PAGE_SIZE]>>, count: usize) -> Result<(), 
     Ok(())
 }
 
-struct Pipe {
+pub struct Pipe {
     ring: IrqSpinLock<Ring>,
     /// Its part of the pages the pipes of its maker have.
     counted: IrqSpinLock<Counted>,
@@ -325,7 +327,7 @@ const FILLED: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
 const DRAINED: PollEvents = PollEvents(PollEvents::OUT.0 | PollEvents::WRNORM.0);
 
 /// One end of a pipe, as the `FileOps` of its open file.
-struct End {
+pub struct End {
     pipe: Arc<Pipe>,
     /// Both, for a FIFO opened so.
     access: AccessMode,

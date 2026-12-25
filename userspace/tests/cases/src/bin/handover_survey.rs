@@ -6,8 +6,8 @@
 use std::ffi::{c_int, c_ulong};
 use std::fs::{self, File};
 use std::io::Read;
-use std::os::fd::AsRawFd;
-use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::{fs::PermissionsExt, net::UnixStream, process::CommandExt};
 use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
@@ -28,7 +28,13 @@ const FILE: &str = "/sys/kernel/epitaph_handover";
 const SOCKET_FILTER: u32 = 1;
 const PR_SET_SECCOMP: u64 = 22;
 const SECCOMP_MODE_STRICT: u64 = 1;
-const PIPED: &str = "descriptor 0 is not on a serial line";
+/// What the record has a place for besides serial lines.
+const KEPT: [&str; 4] = [
+    "pipe:[",
+    "anon_inode:[eventfd]",
+    "anon_inode:[timerfd]",
+    "anon_inode:[signalfd]",
+];
 const FILTERED: &str = "seccomp filters its calls";
 const LOOP_SET_FD: c_ulong = 0x4c00;
 const LOOP_CLR_FD: c_ulong = 0x4c01;
@@ -124,8 +130,11 @@ fn compare() -> Result<(), String> {
         let is_line = ["/dev/console", "/dev/ttyS", "/dev/ttyAMA", "/dev/hvc"]
             .iter()
             .any(|line| target.starts_with(line));
-        let line = format!("descriptor {number} is not on a serial line");
-        check(&line, !is_line)?;
+        let is_kept = is_line || KEPT.iter().any(|kept| target.starts_with(kept));
+        let about = format!("descriptor {number} ");
+        if first.iter().any(|one| one.starts_with(&about)) == is_kept {
+            return Err(format!("{target} as {number}, in {first:?}"));
+        }
     }
 
     for card in fs::read_dir("/sys/class/net").unwrap() {
@@ -238,12 +247,13 @@ fn wait() {
 
 /// A process gets its lines, and a thread those in which it differs.
 fn look_at_threads() {
+    let (socket, _other) = UnixStream::pair().unwrap();
     // A program with many tests in it knows by its name which one it is.
     let own = std::env::args_os().next().unwrap();
     let mut child = Command::new("/proc/self/exe")
         .arg0(own)
         .arg("wait")
-        .stdin(Stdio::piped())
+        .stdin(OwnedFd::from(socket))
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -252,12 +262,14 @@ fn look_at_threads() {
     out.read_exact(&mut number).unwrap();
     let thread = format!(", thread {}", u32::from_ne_bytes(number));
     let (of_child, of_thread) = (lines(child.id()), lines_with(child.id(), &thread));
-    let has = |lines: &[String], line: &str| lines.iter().any(|one| one == line);
-    if !has(&of_child, PIPED) || has(&of_child, FILTERED) {
+    let has = |lines: &[String], line: &str| lines.iter().any(|one| one.starts_with(line));
+    let on_socket = "descriptor 0 leads to socket:[";
+    let on_pipe = "descriptor 1 ";
+    if !has(&of_child, on_socket) || has(&of_child, on_pipe) || has(&of_child, FILTERED) {
         fail(format!("of a child the survey says {of_child:?}"));
     }
     // The descriptors are those of the process.
-    if !has(&of_thread, FILTERED) || has(&of_thread, PIPED) {
+    if !has(&of_thread, FILTERED) || has(&of_thread, on_socket) {
         fail(format!("of its thread the survey says {of_thread:?}"));
     }
     child.kill().unwrap();

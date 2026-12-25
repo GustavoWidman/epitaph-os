@@ -531,6 +531,46 @@ fn pipe(number: u32, waiting: u64) -> Pipe {
     }
 }
 
+fn timerfd() -> TimerFd {
+    TimerFd {
+        number: 1,
+        clock: 7,
+        countdown: Countdown {
+            phase: Phase::Due,
+            due: 6_900_000_100,
+            interval: 1_000_000,
+            passed: 3,
+            overrun: 2,
+        },
+        is_walled: false,
+        expirations: 4,
+        interval: [0, 1_000_001],
+        flags: 1,
+        cancels: false,
+        is_canceled: true,
+    }
+}
+
+/// One of each.
+fn files() -> Vec<File> {
+    let line = To::Line(Line {
+        name: bytes(b"/dev/console"),
+        terminal: 1,
+    });
+    let end = |pipe, alone_since| To::Pipe(End { pipe, alone_since });
+    let to = [
+        (0o2, line),
+        (0, end(1, Some(0))),
+        (0o4001, end(3, None)),
+        (0o2, To::EventFd(1)),
+        (0o4002, To::TimerFd(1)),
+        (0o2, To::Signals(1 << 14)),
+    ];
+    let numbered = (1..).zip(to);
+    let file = |(number, (flags, to))| File { number, flags, to };
+    numbered.map(file).collect()
+}
+
 /// All but the registers.
 fn machine_and_program() -> Record {
     let (filesystem, memory_inodes, memory_names, memory_attributes) = memory_filesystem();
@@ -541,6 +581,8 @@ fn machine_and_program() -> Record {
             host_name: bytes(b"tomb"),
             domain_name: bytes(b"(none)"),
             random_generation: 9,
+            next_inode: 78,
+            next_eventfd: 12,
         },
         clock: Clock {
             base_ticks: 7_000_000_000,
@@ -604,14 +646,14 @@ fn machine_and_program() -> Record {
         runs: runs(),
         terminals: vec![terminal()],
         pipes: vec![pipe(1, 5), pipe(3, 0)],
-        files: [(1, 0o2), (2, 0o2001)]
-            .map(|(number, flags)| File {
-                number,
-                name: bytes(b"/dev/console"),
-                terminal: 1,
-                flags,
-            })
-            .to_vec(),
+        eventfds: vec![EventFd {
+            number: 1,
+            id: 11,
+            count: 5,
+            is_semaphore: true,
+        }],
+        timerfds: vec![timerfd()],
+        files: files(),
         credentials: vec![Credentials {
             number: 1,
             users: [0, 1, 2, 3],

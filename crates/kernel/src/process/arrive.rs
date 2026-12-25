@@ -32,6 +32,8 @@ use super::{
 };
 use crate::{
     arch::{CurrentArch, Debug, Registers},
+    eventfd,
+    fs::nameless,
     ipc::sem::Undo,
     kexec::memory::list_of,
     mm::user::arrive::{self, Copied, Own},
@@ -39,6 +41,7 @@ use crate::{
     percpu::{self, CpuSet},
     sched::{self, Task},
     terminal::job,
+    timerfd::TimerFd,
     vdso,
 };
 
@@ -51,6 +54,8 @@ pub struct Arrived {
     /// The first one of each process before its others, and those in the order
     /// in which they started.
     threads: Vec<Arc<Task>>,
+    /// Those behind files.
+    timers: Vec<Arc<TimerFd>>,
     /// What they map besides their own pages.
     pub objects: arrive::Objects,
 }
@@ -61,6 +66,7 @@ pub struct Entered {
     processes: Vec<Arc<Process>>,
     /// They run once they are woken.
     pub threads: Vec<Arc<Task>>,
+    timers: Vec<Arc<TimerFd>>,
 }
 
 impl Arrived {
@@ -69,6 +75,7 @@ impl Arrived {
         let Self {
             processes,
             threads,
+            timers,
             // Their memory has them.
             objects: _,
         } = self;
@@ -78,14 +85,18 @@ impl Arrived {
             let process = task.user().map(Thread::process);
             process.expect("a user task").begin_with(task);
         }
-        Entered { processes, threads }
+        Entered {
+            processes,
+            threads,
+            timers,
+        }
     }
 }
 
 impl Entered {
-    /// Has the timers of the processes go on as `record` has them. An alarm
-    /// that runs out wakes a thread for its signal, so nothing that has to
-    /// come before the programs may be left to do.
+    /// Has the timers of the processes and those behind their files go on as
+    /// `record` has them. An alarm that runs out wakes a thread for its signal,
+    /// so nothing that has to come before the programs may be left to do.
     pub fn set_timers(&self, record: &Record) {
         let all = || self.processes.iter().zip(&record.processes);
         // Those do not run out before a thread runs, which may set them anew.
@@ -97,6 +108,7 @@ impl Entered {
             let [alarm, ..] = &left.timers;
             process.go_on_with_recorded_alarm(alarm);
         }
+        self.timers.iter().for_each(|timer| timer.go_on());
     }
 }
 
@@ -142,7 +154,8 @@ struct Parts {
 
 /// All processes in `record`, in the tree of files `vfs`.
 pub fn all(record: &Record, vfs: &Vfs, own: Own<'_>) -> Result<Arrived, Error> {
-    let of = |name| move |why| Error { part: name, why };
+    nameless::go_on_from(record.machine.next_inode);
+    eventfd::go_on_from(record.machine.next_eventfd);
     let namespaces = Namespaces::initial(vfs.mounts().clone());
     let named = namespaces.uts.go_on_as(&record.machine);
     named.map_err(|_| of("machine")(wrong("a name that is too long")))?;
@@ -170,7 +183,7 @@ pub fn all(record: &Record, vfs: &Vfs, own: Own<'_>) -> Result<Arrived, Error> {
     )
     .map_err(of("places"))?;
     let terminals = files::Terminals::of(record).map_err(of("terminal"))?;
-    let files = files::open(record, &terminals, vfs).map_err(of("file"))?;
+    let files::Files { all: files, timers } = files::open(record, &terminals, vfs)?;
     let tables = Numbered::of(
         &record.descriptors,
         |left| left.number,
@@ -198,8 +211,14 @@ pub fn all(record: &Record, vfs: &Vfs, own: Own<'_>) -> Result<Arrived, Error> {
     Ok(Arrived {
         processes,
         threads,
+        timers,
         objects,
     })
+}
+
+/// The error that says why there is no section with this name.
+fn of(part: &'static str) -> impl Fn(Why) -> Error {
+    move |why| Error { part, why }
 }
 
 /// Something that no kernel writes, or that this one has no place for.

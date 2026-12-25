@@ -35,7 +35,7 @@ macro_rules! sections {
 }
 
 sections! {
-    1 Machine "machine" version 1,
+    1 Machine "machine" version 2,
     2 Clock "clock" version 2,
     16 Setting "setting" version 1,
     3 Object "object" version 2,
@@ -43,7 +43,9 @@ sections! {
     5 Runs "pages" version 2,
     6 Terminal "terminal" version 1,
     17 Pipe "pipe" version 1,
-    7 File "file" version 1,
+    18 EventFd "eventfd" version 1,
+    19 TimerFd "timerfd" version 1,
+    7 File "file" version 2,
     8 Credentials "credentials" version 1,
     13 Handlers "signal handlers" version 1,
     14 Places "places" version 1,
@@ -72,6 +74,10 @@ fields! {
         /// How often the random generator started anew. The vDSO's data page
         /// shows it to programs, so it only ever goes up.
         pub random_generation: u64,
+        /// The inode number of the next pipe or socket without a name.
+        pub next_inode: u64,
+        /// The number of the next eventfd under `/proc/<pid>/fdinfo`.
+        pub next_eventfd: u64,
     }
 
     /// The clock, by the counter of the CPUs, which runs on through the
@@ -276,14 +282,66 @@ fields! {
         pub data: Bytes,
     }
 
+    pub struct EventFd {
+        pub number: u32,
+        /// What `/proc/<pid>/fdinfo` calls it.
+        pub id: u64,
+        pub count: u64,
+        /// Whether a read takes 1 of the count and not all.
+        pub is_semaphore: bool,
+    }
+
+    pub struct TimerFd {
+        pub number: u32,
+        /// `CLOCK_*`, as `timerfd_create` had it.
+        pub clock: i32,
+        pub countdown: Countdown,
+        /// Whether its times are on the wall clock.
+        pub is_walled: bool,
+        /// How often it ran out since the last read.
+        pub expirations: u64,
+        /// The period asked for, in seconds and nanoseconds.
+        pub interval: [u64; 2],
+        /// Those of the last `timerfd_settime`.
+        pub flags: u32,
+        /// Whether setting the wall clock cancels it, and whether that
+        /// happened and nobody read it yet.
+        pub cancels: bool,
+        pub is_canceled: bool,
+    }
+
+    /// A timer that somebody has to take notice of each time that it runs out.
+    pub struct Countdown {
+        pub phase: Phase,
+        pub due: u64,
+        /// 0 for one that runs out once.
+        pub interval: u64,
+        /// The periods that passed by while it stood still.
+        pub passed: u64,
+        /// What `timer_getoverrun` says.
+        pub overrun: i32,
+    }
+
     /// An open file, which several descriptors may name.
     pub struct File {
         pub number: u32,
-        /// What it was opened as, such as `/dev/console`.
-        pub name: Bytes,
-        pub terminal: u32,
         /// `O_*`.
         pub flags: u32,
+        pub to: To,
+    }
+
+    /// A terminal that was opened by a name, such as `/dev/console`.
+    pub struct Line {
+        pub name: Bytes,
+        pub terminal: u32,
+    }
+
+    /// An end of a pipe. The flags of the file say which.
+    pub struct End {
+        pub pipe: u32,
+        /// How many writers the pipe had had when this end was opened, if none
+        /// was left.
+        pub alone_since: Option<u64>,
     }
 
     pub struct Credentials {
@@ -637,6 +695,23 @@ choices! {
         /// is in none of the runs is zeroes, and nobody may store to it if this
         /// says no.
         3 => Memory(bool),
+    }
+
+    /// What an open file leads to.
+    pub enum To {
+        1 => Line(Line),
+        2 => Pipe(End),
+        3 => EventFd(u32),
+        4 => TimerFd(u32),
+        /// A signalfd, for this set of signals.
+        5 => Signals(u64),
+    }
+
+    pub enum Phase {
+        0 => Off,
+        1 => Running,
+        /// It ran out, and stands still until somebody takes notice.
+        2 => Due,
     }
 
     /// What `/proc/<pid>/maps` calls a mapping.

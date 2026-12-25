@@ -32,7 +32,7 @@ type Damage = fn(&mut Record);
 
 #[test]
 fn what_is_named_is_there() {
-    let cases: [(&str, Damage); 17] = [
+    let cases: [(&str, Damage); 20] = [
         ("address space: no such object", |record| {
             record.spaces[0].mappings[0].object = 5
         }),
@@ -46,7 +46,22 @@ fn what_is_named_is_there() {
             )
         }),
         ("file: no such terminal", |record| {
-            record.files[1].terminal = 2
+            record.files[0].to = To::Line(Line {
+                name: Bytes(b"/dev/console".to_vec()),
+                terminal: 2,
+            })
+        }),
+        ("file: no such pipe", |record| {
+            record.files[1].to = To::Pipe(End {
+                pipe: 2,
+                alone_since: None,
+            })
+        }),
+        ("file: no such eventfd", |record| {
+            record.files[1].to = To::EventFd(3)
+        }),
+        ("file: no such timerfd", |record| {
+            record.files[1].to = To::TimerFd(0)
         }),
         ("process: no such address space", |record| {
             record.processes[0].space = 3
@@ -70,7 +85,7 @@ fn what_is_named_is_there() {
             record.processes[1].mother = 3
         }),
         ("descriptors: no such file", |record| {
-            record.descriptors[0].descriptors[3].file = 3
+            record.descriptors[0].descriptors[3].file = 7
         }),
         ("thread: no such credentials", |record| {
             record.threads[0].credentials = 2
@@ -111,6 +126,10 @@ fn files_go_on_without_a_program() {
         record.processes.clear();
         record.threads.clear();
         record.terminals.clear();
+        record.pipes.clear();
+        record.eventfds.clear();
+        record.timerfds.clear();
+        record.waiting.clear();
         record.files.clear();
         record.spaces.clear();
         record
@@ -122,8 +141,16 @@ fn files_go_on_without_a_program() {
     };
     assert_eq!(without(|_| {}), Ok(()));
     let wrong = |change| without(change).unwrap_err();
-    let space = wrong(|record| record.spaces = sample::x86().spaces);
-    assert_eq!(space, "record: something of a program");
+    let of_a_program: [fn(&mut Record); 5] = [
+        |record| record.spaces = sample::x86().spaces,
+        |record| record.pipes = sample::x86().pipes,
+        |record| record.eventfds = sample::x86().eventfds,
+        |record| record.timerfds = sample::x86().timerfds,
+        |record| record.waiting = sample::x86().waiting,
+    ];
+    for change in of_a_program {
+        assert_eq!(wrong(change), "record: something of a program");
+    }
     let twice = wrong(|record| record.runs[2].runs[0].frame = 0x161);
     assert_eq!(twice, "pages: a frame that was not kept, or is there twice");
     let inode = wrong(|record| inodes(record)[1].links = 1);
@@ -415,6 +442,15 @@ fn a_pipe_has_room_for_its_bytes() {
     assert_eq!(full, "pipe: more bytes than it has room for");
     let twice = after(|record| record.pipes[1].number = 1);
     assert_eq!(twice, "pipe: numbers out of order");
+}
+
+#[test]
+fn only_a_timer_that_stands_still_has_periods_pass() {
+    let wanted = "timerfd: periods that no pause can have had";
+    let running = after(|record| record.timerfds[0].countdown.phase = Phase::Running);
+    assert_eq!(running, wanted);
+    let once = after(|record| record.timerfds[0].countdown.interval = 0);
+    assert_eq!(once, wanted);
 }
 
 #[test]

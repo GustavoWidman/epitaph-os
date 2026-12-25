@@ -7,8 +7,8 @@ use alloc::vec::Vec;
 use crate::{
     order::sort_by_key,
     parts::{
-        Clock, Descriptors, DiskFilesystem, GoesOn, Handlers, Life, Mapping, News, Owner, Pipe,
-        Process, Run, RunMarks, Runs, Setting, Space, Thread,
+        Clock, Countdown, Descriptors, DiskFilesystem, GoesOn, Handlers, Life, Mapping, News,
+        Owner, Phase, Pipe, Process, Run, RunMarks, Runs, Setting, Space, Thread, To,
     },
     record::place_of,
     section::Section,
@@ -44,8 +44,17 @@ impl Record {
         each(&self.runs, |runs| self.check_runs(runs))?;
         each(&self.pipes, check_pipe)?;
         self.check_waiting()?;
-        each(&self.files, |file| {
-            exists(&self.terminals, |at| at.number, file.terminal, NO_TERMINAL)
+        each(&self.timerfds, |timer| check_countdown(&timer.countdown))?;
+        each(&self.files, |file| match &file.to {
+            To::Line(line) => exists(&self.terminals, |at| at.number, line.terminal, NO_TERMINAL),
+            To::Pipe(end) => exists(&self.pipes, |pipe| pipe.number, end.pipe, "no such pipe"),
+            To::EventFd(number) => {
+                exists(&self.eventfds, |at| at.number, *number, "no such eventfd")
+            }
+            To::TimerFd(number) => {
+                exists(&self.timerfds, |at| at.number, *number, "no such timerfd")
+            }
+            To::Signals(_) => Ok(()),
         })?;
         each(&self.handlers, check_handlers)?;
         each(&self.descriptors, |table| self.check_descriptors(table))?;
@@ -68,7 +77,11 @@ impl Record {
             && self.threads.is_empty()
             && self.spaces.is_empty()
             && self.files.is_empty()
-            && self.terminals.is_empty();
+            && self.terminals.is_empty()
+            && self.pipes.is_empty()
+            && self.eventfds.is_empty()
+            && self.timerfds.is_empty()
+            && self.waiting.is_empty();
         if !has_none {
             return Err(Why::Value("something of a program").of("record"));
         }
@@ -85,6 +98,8 @@ impl Record {
         rising(&self.spaces, |space| space.number)?;
         rising(&self.terminals, |terminal| terminal.number)?;
         rising(&self.pipes, |pipe| pipe.number)?;
+        rising(&self.eventfds, |eventfd| eventfd.number)?;
+        rising(&self.timerfds, |timerfd| timerfd.number)?;
         rising(&self.files, |file| file.number)?;
         rising(&self.credentials, |credentials| credentials.number)?;
         rising(&self.handlers, |handlers| handlers.number)?;
@@ -449,6 +464,14 @@ fn check_pipe(pipe: &Pipe) -> Checked {
     match pipe.waiting <= pipe.size {
         true => Ok(()),
         false => Err("more bytes than it has room for"),
+    }
+}
+
+fn check_countdown(countdown: &Countdown) -> Checked {
+    // Only a pause has periods pass by.
+    match countdown.phase == Phase::Due && countdown.interval != 0 || countdown.passed == 0 {
+        true => Ok(()),
+        false => Err("periods that no pause can have had"),
     }
 }
 

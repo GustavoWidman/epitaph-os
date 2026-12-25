@@ -1,7 +1,8 @@
 //! What keeps programs from going on under the next kernel. The record of
 //! them that the next one takes holds processes with their threads and their
-//! memory, on serial lines and an initramfs. Whatever else there is stands in
-//! the way, and each thing gets a line here.
+//! memory, on serial lines and an initramfs, and pipes and the like between
+//! them. Whatever else there is stands in the way, and each thing gets a line
+//! here.
 //!
 //! The patterns here name every field and have no `..`. A new field does not
 //! compile until it stands with those that the record has, with those that
@@ -16,14 +17,19 @@ use vfs::{FdTable, FsContext, OpenFile, Path};
 
 use super::{seccomp::Mode, Controls, Life, Mm, Process, Thread};
 use crate::{
-    block, dev, fs,
+    block, dev,
+    eventfd::EventFd,
+    fs,
     kexec::memory::list_of,
     mm::user::{Backing, Sharing, Vma, VmaName},
     namespace::{Namespaces, Net, LINKS},
     netdev::config,
+    pipe,
     sched::reschedule_if_needed,
+    signalfd::SignalFd,
     syscall::bpf,
     terminal::{job, TerminalFile},
+    timerfd::TimerFd,
 };
 
 /// One line for each thing, and nothing if there is none. What no process has
@@ -378,24 +384,43 @@ pub(super) fn open_files(files: &FdTable) -> impl Iterator<Item = (i32, Arc<Open
 
 /// What the record has no place for in an open file, whose name is one from the
 /// root of `fs`.
-fn why_no_file(file: &OpenFile, fs: &FsContext) -> Option<&'static str> {
-    let Some(on_terminal) = file.ops_as::<TerminalFile>() else {
-        return Some("is not on a serial line");
+fn why_no_file(file: &OpenFile, fs: &FsContext) -> Option<String> {
+    let (root, ..) = fs.all();
+    let why = match file.ops_as::<TerminalFile>() {
+        Some(on_terminal) => why_no_line(file, &on_terminal, &root).map(String::from),
+        None if is_kept(file) => None,
+        None => {
+            let name = file.path().map(|path| path.name_from(&root));
+            let name = name.unwrap_or_else(|| file.anonymous_name());
+            Some(format!("leads to {}", shown(&name)))
+        }
     };
+    let has_more = || file.has_attachments();
+    why.or_else(|| has_more().then(|| "has a lock, or somebody to signal".into()))
+}
+
+fn why_no_line(file: &OpenFile, on_terminal: &TerminalFile, root: &Path) -> Option<&'static str> {
     if !on_terminal.terminal().is_on_line() {
-        return Some("is not on a serial line");
+        return Some("is on a terminal that is no serial line");
     }
     if on_terminal.hung_up() {
         return Some("is of a terminal that hung up");
     }
     // The next kernel opens it by its name, when it can no longer refuse.
-    let (root, ..) = fs.all();
     let is_there_anew =
-        |path: &Path| dev::is_there_anew(&path.name_from(&root), path.metadata().rdev);
-    if !file.path().is_some_and(is_there_anew) {
-        return Some("is on a serial line, but not by the line's own name");
-    }
-    (file.has_attachments()).then_some("has a lock, or somebody to signal")
+        |path: &Path| dev::is_there_anew(&path.name_from(root), path.metadata().rdev);
+    let has_name = file.path().is_some_and(is_there_anew);
+    (!has_name).then_some("is on a serial line, but not by the line's own name")
+}
+
+/// Whether the record has a place for what `file` leads to, which is not a
+/// terminal. A pipe with a path is a FIFO.
+fn is_kept(file: &OpenFile) -> bool {
+    let has_place = pipe::is_pipe(file)
+        || file.is_ops::<EventFd>()
+        || file.is_ops::<TimerFd>()
+        || file.is_ops::<SignalFd>();
+    has_place && file.path().is_none()
 }
 
 fn look_at_memory(thread: &Thread, seen: &mut Seen, lines: &mut Lines<'_>) {

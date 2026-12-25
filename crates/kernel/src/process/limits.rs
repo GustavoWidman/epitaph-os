@@ -165,6 +165,10 @@ impl Census {
 }
 
 impl Counted {
+    pub fn uid(&self) -> u32 {
+        self.uid
+    }
+
     /// One more thread of `uid`, whatever the limit.
     pub(super) fn thread(uid: u32) -> Counted {
         let counted = THREADS.count(uid, u64::MAX);
