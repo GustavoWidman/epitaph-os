@@ -11,7 +11,7 @@ use core::{
     time::Duration,
 };
 
-use clock::Steering;
+use clock::{Floor, Steering};
 use handover::parts::Clock;
 
 use crate::{
@@ -200,6 +200,10 @@ pub fn init(left: Option<&Clock>) {
         nanos_per_tick,
         wall_offset,
     });
+    if left.is_some() {
+        // Files have times of the last kernel, between two steps too.
+        later_timestamp();
+    }
     // From here on `runs` says so, and whoever waits for a time gets there.
     NOMINAL.store(boot_nanos_per_tick, Ordering::Release);
 }
@@ -283,11 +287,28 @@ pub fn raw() -> Duration {
     Duration::from_nanos(ticks_to_nanos(ticks))
 }
 
-/// When something happens to a file, since the Unix epoch. It is read more
-/// cheaply than [`realtime`], and may be some nanoseconds early.
+/// Of the times that files get, by the monotonic clock: setting the wall clock
+/// moves all of them.
+static FILE_TIMES: Floor = Floor::new();
+
+/// When something happens to a file, since the Unix epoch, and never before a
+/// time that a file already has. The counter is read more cheaply than for
+/// [`realtime`], and may be some nanoseconds early.
+#[inline]
 pub fn timestamp() -> Duration {
     let (params, ticks) = CURRENT.read_at(CurrentArch::timing);
-    wall_time(&params, ticks)
+    let now = params.monotonic(ticks).as_nanos();
+    Duration::from_nanos(FILE_TIMES.at_step(now) + params.wall_offset)
+}
+
+/// A time for a file after every one that this and [`timestamp`] gave, for a
+/// change that a program could miss otherwise. Unless the wall clock is set
+/// back, that is.
+pub fn later_timestamp() -> Duration {
+    let (params, ticks) = CURRENT.read();
+    let now = params.monotonic(ticks);
+    let time = FILE_TIMES.after_all(now.as_nanos(), now.coarse().as_nanos());
+    Duration::from_nanos(time + params.wall_offset)
 }
 
 /// Time since the Unix epoch (CLOCK_REALTIME).
