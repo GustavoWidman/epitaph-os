@@ -146,7 +146,8 @@ impl CpuSched {
             realtime: policy::Realtime::new(),
             // SAFETY: a CPU has one scheduler, and no other has its number.
             sleepers: unsafe { Tree::new(id) },
-            timers: timer::Timers::new(),
+            // SAFETY: as above.
+            timers: unsafe { timer::Timers::new(id) },
             began: Instant::from_nanos(0),
             slice_end: None,
             idle: None,

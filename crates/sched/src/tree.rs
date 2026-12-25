@@ -125,6 +125,11 @@ impl<T: ?Sized, K: Copy + Ord> Tree<T, K> {
         unsafe { Tree::new(UNNUMBERED) }
     }
 
+    /// What [`Tree::new`] was given.
+    pub fn number(&self) -> usize {
+        self.number
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
@@ -355,6 +360,12 @@ impl<T: ?Sized, K: Copy + Ord> Tree<T, K> {
     pub fn pop_if(&mut self, is_due: impl FnOnce(&K) -> bool) -> Option<(K, Arc<T>)> {
         let (key, first) = self.first.filter(|(key, _)| is_due(key))?;
         Some((key, self.take_out(first)))
+    }
+
+    /// The key of what has `place`, if that is in this tree.
+    pub fn key_of(&self, place: &Place<T, K>) -> Option<K> {
+        let is_here = place.tree() == Some(self.number);
+        is_here.then(|| self.key(NonNull::from(place)))
     }
 
     /// Takes out what has `place`, unless somebody else did. It is in no other

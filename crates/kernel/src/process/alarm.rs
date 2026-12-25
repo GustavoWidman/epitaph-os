@@ -13,29 +13,25 @@ use super::{
     Process,
 };
 use crate::{
-    sched::timer::{self, Expiry, TimerKey},
+    sched::timer::{self, Expiry, Slot, TimerKey},
     sync::IrqSpinLock,
     time::{self, Instant},
 };
 
-pub struct Alarm(IrqSpinLock<State>);
+#[derive(Default)]
+pub struct Alarm {
+    state: IrqSpinLock<State>,
+    /// Where the timer is armed, which changes under the lock of the `state`.
+    slot: Slot,
+}
 
+#[derive(Default)]
 struct State {
     interval: Duration,
     /// The timer, until it has sent its signal.
     armed: Option<TimerKey>,
     /// When the timer ran out, while its signal is not taken yet.
     ran_out: Option<Instant>,
-}
-
-impl Default for Alarm {
-    fn default() -> Alarm {
-        Alarm(IrqSpinLock::new(State {
-            interval: Duration::ZERO,
-            armed: None,
-            ran_out: None,
-        }))
-    }
 }
 
 /// The time to the next signal, zero when there is none, and the time
@@ -63,7 +59,7 @@ impl State {
 
 impl Process {
     pub fn alarm(&self) -> Setting {
-        self.alarm.0.lock().setting()
+        self.alarm.state.lock().setting()
     }
 
     /// It in the form that the next kernel reads.
@@ -72,7 +68,7 @@ impl Process {
             interval,
             armed,
             ran_out,
-        } = &*self.alarm.0.lock();
+        } = &*self.alarm.state.lock();
         let next = match (armed, ran_out) {
             (Some(key), _) => key.deadline().as_nanos(),
             // It stands still until its signal is taken. It runs out again at
@@ -90,23 +86,22 @@ impl Process {
     /// none. One that is due runs out at once.
     pub(super) fn go_on_with_recorded_alarm(self: &Arc<Self>, left: &handover::parts::Timer) {
         let handover::parts::Timer { next, interval } = *left;
-        let mut state = self.alarm.0.lock();
+        let mut state = self.alarm.state.lock();
         state.interval = Duration::from_nanos(interval);
-        state.armed = (next != 0).then(|| timer::arm(Instant::from_nanos(next), self.clone()));
+        state.armed = (next != 0).then(|| self.arm_alarm(Instant::from_nanos(next)));
     }
 
     /// Sets the alarm, or takes it back for a zero value, and returns the
     /// old setting.
     pub fn set_alarm(self: &Arc<Self>, new: Setting) -> Setting {
-        let mut state = self.alarm.0.lock();
+        let mut state = self.alarm.state.lock();
         let old = state.setting();
-        if let Some(key) = state.armed.take() {
-            timer::cancel(key);
-        }
+        self.alarm.slot.cancel();
+        state.armed = None;
         state.ran_out = None;
         state.interval = new.interval;
         if new.value != Duration::ZERO {
-            state.armed = Some(timer::arm(time::now() + new.value, self.clone()));
+            state.armed = Some(self.arm_alarm(time::now() + new.value));
         }
         old
     }
@@ -114,7 +109,7 @@ impl Process {
     /// The process takes a `SIGALRM`: a timer with an interval goes on, at
     /// the next of its times that is still to come.
     pub(super) fn go_on_with_alarm(self: &Arc<Self>) {
-        let mut state = self.alarm.0.lock();
+        let mut state = self.alarm.state.lock();
         let Some(ran_out) = state.ran_out.take() else {
             return;
         };
@@ -124,16 +119,20 @@ impl Process {
             .checked_div(interval)
             .map(|missed| {
                 let next = ran_out + Duration::from_nanos((1 + missed) * interval);
-                timer::arm(next, self.clone())
+                self.arm_alarm(next)
             });
     }
 }
 
 impl Process {
+    fn arm_alarm(self: &Arc<Self>, at: Instant) -> TimerKey {
+        timer::arm_in(at, self, |process| &process.alarm.slot)
+    }
+
     /// The timer `key` ran out. Does `first` before it sends the signal.
     fn run_out(self: &Arc<Self>, key: TimerKey, first: impl FnOnce()) {
         {
-            let mut state = self.alarm.0.lock();
+            let mut state = self.alarm.state.lock();
             if state.armed != Some(key) {
                 return;
             }
@@ -143,7 +142,7 @@ impl Process {
         let _ = signal::send_process(self, signal::info(Signal::SIGALRM, SI_KERNEL));
         // Only now, so that whoever sees no timer finds the signal. The
         // process may have taken that and set another one since.
-        let mut state = self.alarm.0.lock();
+        let mut state = self.alarm.state.lock();
         if state.armed == Some(key) {
             state.armed = None;
         }
@@ -153,9 +152,9 @@ impl Process {
     /// signal.
     #[cfg(feature = "ktest")]
     pub(crate) fn run_out_now(self: &Arc<Self>, first: impl FnOnce()) {
-        let armed = self.alarm.0.lock().armed;
+        let armed = self.alarm.state.lock().armed;
         if let Some(key) = armed {
-            timer::cancel(key);
+            self.alarm.slot.cancel();
             self.run_out(key, first);
         }
     }

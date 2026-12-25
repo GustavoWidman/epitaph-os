@@ -38,7 +38,7 @@ use crate::{
     },
     sched::{
         self,
-        timer::{self, Expiry, TimerKey},
+        timer::{self, Expiry, Slot, TimerKey},
         Task,
     },
     sync::IrqSpinLock,
@@ -162,7 +162,7 @@ pub struct Request {
     /// Its thread ends, so what it waits for calls the kernel's.
     is_orphan: AtomicBool,
     body: IrqSpinLock<Option<Body>>,
-    timer: IrqSpinLock<Option<TimerKey>>,
+    timer: Slot,
     /// The bytes that it has of the ring's stock.
     room: u64,
 }
@@ -265,7 +265,7 @@ impl Request {
             is_echo: AtomicBool::new(false),
             is_orphan: AtomicBool::new(false),
             body: IrqSpinLock::new(None),
-            timer: IrqSpinLock::new(None),
+            timer: Slot::new(),
             room,
         });
         ring.pending.lock().insert(request.clone());
@@ -404,8 +404,6 @@ impl Request {
                     if let Some(until) = until {
                         self.ring.count_for(self, until);
                     }
-                    // One is still armed if something else called it.
-                    self.stop_timer();
                     self.arm(deadline);
                 }
                 Flow::Enlist => {
@@ -432,7 +430,7 @@ impl Request {
                 return self.clone().leave();
             }
             body = self.take_body();
-            self.stop_timer();
+            self.timer.cancel();
         }
     }
 
@@ -497,16 +495,9 @@ impl Request {
         }
     }
 
+    /// In place of the timer that is still armed if something else called it.
     fn arm(self: &Arc<Self>, deadline: time::Instant) {
-        let timer = timer::arm(deadline, self.clone());
-        *self.timer.lock() = Some(timer);
-    }
-
-    fn stop_timer(&self) {
-        let timer = self.timer.lock().take();
-        if let Some(timer) = timer {
-            timer::cancel(timer);
-        }
+        timer::arm_in(deadline, self, |request| &request.timer);
     }
 
     /// Waits for the disk, and keeps the request meanwhile: nothing takes a
@@ -566,7 +557,7 @@ impl Request {
     fn end(self: &Arc<Self>, mut body: Body, outcome: Outcome, is_owner: bool) {
         let ring = &self.ring;
         self.unwatch(&mut body);
-        self.stop_timer();
+        self.timer.cancel();
         if let Action::Timeout(timeout) = &body.action {
             if let Some(until) = timeout.until() {
                 ring.stop_counting(self, until);
@@ -699,7 +690,7 @@ impl Request {
     /// instead. It does so from here on, whenever its thread runs next, so that
     /// what follows in the same submission finds it waiting.
     pub(super) fn wait_until(self: &Arc<Self>, body: Body, deadline: time::Instant) {
-        self.stop_timer();
+        self.timer.cancel();
         // The other deadline may have passed since.
         self.state.fetch_and(!CALLED, Ordering::AcqRel);
         self.arm(deadline);

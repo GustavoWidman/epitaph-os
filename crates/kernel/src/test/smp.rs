@@ -13,7 +13,7 @@ use core::{
 };
 
 use ::sched::Policy;
-use abi::{Errno, OpenFlags};
+use abi::{Errno, EventFlags, OpenFlags};
 use order::store_first;
 use vfs::{OpenFile, PollEvents, PollHead, SleepyMutex};
 
@@ -41,7 +41,9 @@ use crate::{
     },
     smp,
     sync::{relax, IrqSpinLock, Mutex, Own, RwLock, SpinLock, SplitLock},
-    time, uaccess,
+    time,
+    timerfd::{Setting, TimerFd},
+    uaccess,
 };
 
 /// Threads per CPU that share the counter, and increments by each.
@@ -81,6 +83,7 @@ pub(super) const TESTS: &[Test] = &[
     ("rwlock_without_memory", rwlock_without_memory),
     ("monitor_without_memory", monitor_without_memory),
     ("sleep_without_memory", sleep_without_memory),
+    ("arm_without_memory", arm_without_memory),
     ("ready_without_memory", ready_without_memory),
     ("pressure_without_memory", pressure_without_memory),
     ("watch_without_memory", watch_without_memory),
@@ -784,6 +787,37 @@ fn sleep_without_memory() -> TestResult {
         result
     })?;
     join.wait(MANY_WAITERS + 1)
+}
+
+/// Arming a timer takes no memory, however many there are, and nor does taking
+/// it back.
+fn arm_without_memory() -> TestResult {
+    const TIMERS: u64 = 5000;
+    let clock = 1;
+    let timers = (0..TIMERS).map(|_| TimerFd::new(clock).ok_or("no such clock"));
+    let timers = timers.collect::<Result<Vec<_>, _>>()?;
+    // Another CPU may have memory still.
+    let join = Join::new();
+    join.spawn_on(only(percpu::this().id), move || {
+        let relative = EventFlags(0);
+        let mut are_armed = true;
+        without_memory(|_| {
+            for (at, timer) in timers.iter().enumerate() {
+                let minutes = 60 + at as u64 * 7919 % TIMERS;
+                let setting = Setting {
+                    value: Duration::from_secs(minutes * 60),
+                    interval: Duration::ZERO,
+                };
+                timer.set(setting, relative);
+            }
+            for timer in &timers {
+                let old = timer.set(Setting::default(), relative);
+                are_armed &= old.value > Duration::from_secs(59 * 60);
+            }
+        })?;
+        check(are_armed, "a timer was not armed")
+    })?;
+    join.wait(1)
 }
 
 /// Making many threads of one group ready at once takes no memory, whatever

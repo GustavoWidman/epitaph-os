@@ -41,7 +41,7 @@ use crate::{
     namespace,
     procfs::Lines,
     sched::{
-        timer::{self as alarms, Expiry, TimerKey},
+        timer::{self as alarms, Expiry, Slot, TimerKey},
         Task,
     },
     sync::IrqSpinLock,
@@ -125,6 +125,8 @@ pub struct PosixTimer {
     clock_id: i32,
     notify: Notify,
     state: IrqSpinLock<State>,
+    /// Where it is armed, which changes under the lock of the `state`.
+    slot: Slot,
 }
 
 struct State {
@@ -227,15 +229,19 @@ impl PosixTimer {
                 return false;
             }
         };
-        state.armed = Armed::Time(alarms::arm(at, self.clone()));
+        state.armed = Armed::Time(self.arm_at(at));
         false
+    }
+
+    fn arm_at(self: &Arc<Self>, at: Instant) -> TimerKey {
+        alarms::arm_in(at, self, |timer| &timer.slot)
     }
 
     fn disarm(self: &Arc<Self>, state: &mut State) {
         match core::mem::replace(&mut state.armed, Armed::No) {
             Armed::No => {}
-            Armed::Time(key) => {
-                alarms::cancel(key);
+            Armed::Time(_) => {
+                self.slot.cancel();
             }
             Armed::Cpu(due) => {
                 if let Clock::Cpu(clock) = &state.base {
@@ -325,7 +331,7 @@ impl PosixTimer {
                 // The timer still stands where it ran out, so the periods
                 // until then count as overruns.
                 Err(_) => {
-                    let again = alarms::arm(time::now() + RETRY, self.clone());
+                    let again = self.arm_at(time::now() + RETRY);
                     state.armed = Armed::Time(again);
                     true
                 }
@@ -481,6 +487,7 @@ impl Process {
             clock_id,
             notify,
             state: IrqSpinLock::new(state),
+            slot: Slot::new(),
         };
         table.timers.insert(id, Arc::new(timer));
         Ok(id)
