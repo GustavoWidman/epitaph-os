@@ -1,9 +1,11 @@
-//! Has the interfaces of a machine go on under one kernel after another. The
-//! first process sets something of each card, and looks under each kernel
-//! whether the kernel says the same of all of them. It changes something under
-//! each as well, so that what goes on is not only what the first one had.
+//! Has the interfaces of a machine go on under one kernel after another, with
+//! their addresses and the routes by them. The first process sets something of
+//! each card, and looks under each kernel whether the kernel says the same of
+//! all of them. It changes something under each as well, so that what goes on
+//! is not only what the first one had.
 
 use std::collections::BTreeMap;
+use std::fmt::Debug;
 use std::fs;
 use std::thread;
 
@@ -14,11 +16,15 @@ use cases::netlink::{IFLA_ADDRESS, IFLA_IFNAME, IFLA_MTU, RTM_NEWLINK};
 use cases::networks::{eventually, link_body, Machine};
 use cases::raw::EBUSY;
 use disk::next::{self, say, with_proc, Next, INIT};
+use disk::paths::{self, Said};
 
 /// How many kernels they go on under.
 const KERNELS: u32 = 6;
 /// How many cards the machine has.
 const CARDS: usize = 4;
+
+/// The most seconds that go by from one look to the next.
+const BETWEEN_LOOKS: u32 = 900;
 
 const IFF_NOARP: u32 = 0x80;
 const IFF_PROMISC: u32 = 0x100;
@@ -44,11 +50,12 @@ fn on_machine<T>(ask: impl FnOnce(&Machine) -> T) -> T {
     with_proc(|| ask(&Machine::of(1)))
 }
 
-/// All that the kernel says of the interfaces and of their settings, by what
-/// it is.
-fn look() -> BTreeMap<String, String> {
+/// All that the kernel says of the interfaces, of their settings and of where
+/// packets go.
+fn look() -> Said {
     on_machine(|machine| {
-        let mut said = BTreeMap::new();
+        let mut all = paths::look(machine);
+        let said = &mut all.same;
         for name in machine.names() {
             let link = machine.link(&name);
             let word = |at: usize| u32::from_ne_bytes(link.body[at..at + 4].try_into().unwrap());
@@ -77,20 +84,40 @@ fn look() -> BTreeMap<String, String> {
         for path in ["/proc/net/dev_mcast", "/proc/sys/net/ipv4/ip_forward"] {
             said.insert(path.into(), must(fs::read_to_string(path), path));
         }
-        said
+        all
     })
 }
 
-fn compare(before: &BTreeMap<String, String>, after: &BTreeMap<String, String>) {
+/// Names what is another in `after` than in `before`, and returns whether
+/// nothing is.
+fn is_same<T: Debug>(
+    before: &BTreeMap<String, T>,
+    after: &BTreeMap<String, T>,
+    fits: impl Fn(&T, &T) -> bool,
+) -> bool {
     let mut is_same = true;
     for name in before.keys().chain(after.keys()) {
         let (before, after) = (before.get(name), after.get(name));
-        if before != after {
+        if !before
+            .zip(after)
+            .is_some_and(|(before, after)| fits(before, after))
+        {
             say(&format!("{name} is {after:?} and not {before:?}"));
             is_same = false;
         }
     }
-    if !is_same {
+    is_same
+}
+
+fn compare(before: &Said, after: &Said) {
+    let same = is_same(&before.same, &after.same, |before, after| before == after);
+    // What lasts for ever, or is over, stays so.
+    let runs_on = |before: &u32, after: &u32| match *before {
+        0 | u32::MAX => before == after,
+        before => (before.saturating_sub(BETWEEN_LOOKS)..=before).contains(after),
+    };
+    let on_time = is_same(&before.seconds, &after.seconds, runs_on);
+    if !(same && on_time) {
         fail("the network is not as it was");
     }
 }
@@ -117,9 +144,10 @@ fn set_up(machine: &Machine, cards: &[String]) {
     change(first, IFLA_GROUP, &7u32.to_ne_bytes());
     change(first, IFLA_TXQLEN, &321u32.to_ne_bytes());
     rename(first, "lan0");
-    // No address of its own stands in the way then.
-    for name in [second, third] {
-        machine.set(&format!("ipv6/conf/{name}/disable_ipv6"), 1);
+    machine.set(&format!("ipv6/conf/{second}/disable_ipv6"), 1);
+    // A router may say something at any time.
+    for name in ["lan0", third] {
+        machine.set(&format!("ipv6/conf/{name}/accept_ra"), 0);
     }
     set_flags(second, IFF_NOARP | IFF_PROMISC);
     machine.raise(second);
@@ -128,10 +156,13 @@ fn set_up(machine: &Machine, cards: &[String]) {
     machine.set(&format!("ipv6/conf/{third}/hop_limit"), 7);
     let secret = "ipv6/conf/lan0/stable_secret";
     machine.set(secret, "2001:db8::1:2:3:4");
+    machine.set("ipv6/conf/lan0/use_tempaddr", 2);
+    machine.raise("lan0");
     // They trade their names.
     rename(third, "other");
     rename(fourth, third);
     rename("other", fourth);
+    paths::set_up(machine, "lan0", fourth);
 
     change("lo", IFLA_MTU, &60000u32.to_ne_bytes());
     change("lo", IFLA_IFALIAS, b"home");
@@ -141,8 +172,9 @@ fn set_up(machine: &Machine, cards: &[String]) {
     machine.set("ipv6/conf/all/use_tempaddr", 2);
 }
 
-/// Changes something under the `number`th kernel.
-fn change(machine: &Machine, number: u32, third: &str) {
+/// Changes something under the `number`th kernel. `nexthop` is the last one
+/// that a kernel gave a number, and the new one is returned.
+fn change(machine: &Machine, number: u32, third: &str, nexthop: Option<u32>) -> u32 {
     let mtu = 1400 + number;
     let error = machine.change("lan0", &[(IFLA_MTU, &mtu.to_ne_bytes())]);
     expect(error, 0, "another MTU");
@@ -151,12 +183,14 @@ fn change(machine: &Machine, number: u32, third: &str) {
         machine.lower(third);
     } else {
         machine.raise(third);
+        paths::settle(machine, third);
     }
     let flags = machine.flags(third) & IFF_UP;
     expect(flags == 0, is_lowered, "whether a card is down");
     machine.set("ipv4/conf/all/rp_filter", number % 3);
     // What nobody set of an interface follows this.
     machine.set("ipv4/conf/default/arp_ignore", number % 3);
+    paths::change(machine, number, "lan0", nexthop)
 }
 
 /// With an interface that is no card they cannot go on.
@@ -181,6 +215,7 @@ fn go_on() -> ! {
         cards.retain(|name| name != "lo");
         cards.len() >= CARDS
     });
+    let mut nexthop = None;
     for number in 1..=KERNELS {
         next.load(number);
         if number == 1 {
@@ -188,7 +223,9 @@ fn go_on() -> ! {
             on_machine(|machine| set_up(machine, &cards));
         }
         // By now it has the name of the fourth.
-        on_machine(|machine| change(machine, number, &cards[3]));
+        nexthop = Some(on_machine(|machine| {
+            change(machine, number, &cards[3], nexthop)
+        }));
         let before = look();
         expect(next::reboot(), Ok(0), "starting the next kernel");
         compare(&before, &look());

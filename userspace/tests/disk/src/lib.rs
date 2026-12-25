@@ -6,6 +6,7 @@ pub mod automounts;
 pub mod changes;
 pub mod next;
 pub mod objects;
+pub mod paths;
 pub mod settings;
 pub mod stay;
 pub mod steering;
