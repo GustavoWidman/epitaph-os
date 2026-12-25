@@ -69,6 +69,10 @@ name = "sockets"
 path = "src/sockets.rs"
 
 [[bin]]
+name = "interfaces"
+path = "src/interfaces.rs"
+
+[[bin]]
 name = "pipeline"
 path = "src/pipeline.rs"
 
