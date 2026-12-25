@@ -22,6 +22,7 @@ use spin::Once;
 use super::{rx::Left, Device, Frame, Net, Pair, ALL_MULTICAST, F_CTRL_RX, PROMISCUOUS};
 use crate::{
     device::poll,
+    netdev::quiet::Quiet,
     percpu::CpuSet,
     sched,
     sync::IrqSpinLock,
@@ -32,6 +33,7 @@ use crate::{
 pub(crate) const TESTS: &[Test] = &[
     ("no_memory_to_receive", no_memory_to_receive),
     ("silent_device", silent_device),
+    ("rest_beside_a_silent_device", rest_beside_a_silent_device),
     ("flood_beside_a_program", flood_beside_a_program),
 ];
 
@@ -157,6 +159,30 @@ fn silent_device() -> TestResult {
         true => Ok(()),
         false => Err("the device was not told what to receive"),
     }
+}
+
+/// The network comes to rest for the next kernel while a device is waited for
+/// that does not answer.
+fn rest_beside_a_silent_device() -> TestResult {
+    let net = CARD.get().ok_or("no virtio network card")?;
+    if net.features & F_CTRL_RX == 0 {
+        return Ok(());
+    }
+    let ctrl = net.ctrl.get().ok_or("no control queue")?;
+    let told = || net.filter.told.load(Ordering::Acquire);
+    let usual = net.filter.mode.load(Ordering::Acquire);
+    SILENT.store(true, Ordering::Relaxed);
+    // The first command of it is the table of the groups.
+    net.set_receive_mode(false, false);
+    let waits = poll(ANSWER, || ctrl.try_lock().is_none());
+    let rests = Quiet::begin().map(drop);
+    let failed = poll(ANSWER * 2, || told() == REFUSED);
+    SILENT.store(false, Ordering::Relaxed);
+    net.set_receive_mode(usual & PROMISCUOUS != 0, usual & ALL_MULTICAST != 0);
+    let is_usual = poll(ANSWER, || told() == usual);
+    check(waits && failed, "nobody waited for the device")?;
+    rests?;
+    check(is_usual, "the device was not told what to receive")
 }
 
 /// While frames never end, the thread that takes them shares its CPU with a
