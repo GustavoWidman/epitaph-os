@@ -43,6 +43,7 @@ const PLACE: i32 = 4;
 const LEASED: i32 = 5;
 const BROKEN: i32 = 6;
 const GONE: i32 = 7;
+const SHARED: i32 = 8;
 
 const TEXT: &[u8] = b"0123456789";
 /// What tells of the lease.
@@ -69,7 +70,9 @@ fn open_all(vfs: &Vfs, files: &FdTable) -> Result<(), Errno> {
         }
         files.insert(open(b"/gone", created)?, false)?;
         files.get(GONE)?.write(TEXT)?;
-        vfs.unlinkat(caller, AT_FDCWD, b"/gone", AtFlags::empty())
+        vfs.unlinkat(caller, AT_FDCWD, b"/gone", AtFlags::empty())?;
+        files.insert(open(b"/shared", created)?, false)?;
+        Ok(())
     })
 }
 
@@ -117,29 +120,35 @@ fn ask(vfs: &Vfs, lone: &Lone, files: &FdTable) -> Result<(), Errno> {
             process: 1,
         }),
     };
-    let lease = Lease {
-        file: 0,
-        process: 1,
-        is_exclusive: false,
-        shared_at: None,
-        over_at: None,
-    };
-    for file in [LEASED, BROKEN] {
-        let file = files.get(file)?;
+    for descriptor in [LEASED, BROKEN, SHARED] {
+        let lease = Lease {
+            file: 0,
+            process: 1,
+            is_exclusive: descriptor == SHARED,
+            shared_at: None,
+            over_at: None,
+        };
+        let file = files.get(descriptor)?;
         let root = |_| Ok(Arc::new(Cred::root()));
         sigio::record::go_on(&file, file.flags(), Some(&notice), root)
             .and_then(|()| locks::record::go_on_with_lease(&lease, &file))
             .map_err(|_| Errno::EAGAIN)?;
     }
-    // It has some time to go, as nobody who writes is let in at once.
-    match write_to(vfs, b"/broken") {
-        Err(Errno::EAGAIN) => Ok(()),
+    // They have some time to go, as nobody is let in at once: one goes for who
+    // writes, and one is shared with who reads.
+    let read = open_at_once(vfs, b"/shared", OpenFlags::O_RDONLY);
+    match (write_to(vfs, b"/broken"), read) {
+        (Err(Errno::EAGAIN), Err(Errno::EAGAIN)) => Ok(()),
         _ => Err(Errno::EINVAL),
     }
 }
 
 fn write_to(vfs: &Vfs, name: &[u8]) -> Result<Arc<OpenFile>, Errno> {
-    let flags = OpenFlags::O_WRONLY | OpenFlags::O_NONBLOCK;
+    open_at_once(vfs, name, OpenFlags::O_WRONLY)
+}
+
+fn open_at_once(vfs: &Vfs, name: &[u8], access: OpenFlags) -> Result<Arc<OpenFile>, Errno> {
+    let flags = access | OpenFlags::O_NONBLOCK;
     as_root(vfs, |caller| vfs.open(caller, AT_FDCWD, name, flags, 0))
 }
 
@@ -206,13 +215,16 @@ fn has_what_it_asked_for(record: &Record) -> TestResult {
     };
     check(own(false, written), "no lock of an open file")?;
     check(own(true, file(READ).number), "no lock of a whole file")?;
-    let [leased, broken] = [LEASED, BROKEN].map(|descriptor| {
+    let [leased, broken, shared] = [LEASED, BROKEN, SHARED].map(|descriptor| {
         let number = file(descriptor).number;
         record.leases.iter().find(|lease| lease.file == number)
     });
     let is_over = |lease: &handover::parts::Lease| lease.over_at.is_some();
     check(leased.map(is_over) == Some(false), "no lease")?;
     check(broken.map(is_over) == Some(true), "no end of a lease")?;
+    let is_to_share = |lease: &handover::parts::Lease| lease.shared_at.is_some();
+    let ends = shared.map(|lease| (is_to_share(lease), is_over(lease)));
+    check(ends == Some((true, false)), "a lease that is not shared")?;
     let notice = file(LEASED).notice.as_ref().ok_or("nobody to signal")?;
     check(
         (notice.signal, &notice.to) == (TOLD.0, &Hearer::Process(1)),
@@ -264,6 +276,9 @@ fn look(vfs: &Vfs, files: &FdTable) -> Result<TestResult, Errno> {
     let of = |descriptor| leases::get(&*files.get(descriptor)?);
     if of(LEASED)? != LockType::F_RDLCK.0 as u64 || of(BROKEN)? != LockType::F_UNLCK.0 as u64 {
         return Ok(Err("another lease"));
+    }
+    if of(SHARED)? != LockType::F_RDLCK.0 as u64 {
+        return Ok(Err("a lease that nobody is to share"));
     }
     Ok(Ok(()))
 }

@@ -14,8 +14,8 @@ use handover::{Bytes, Record, Why};
 use vfs::places::{Arrived, Files, Known, Leaving};
 use vfs::tmpfs::{self, Keeper, Tmpfs, Tree};
 use vfs::{
-    Dev, Errno, FileSystem, FsContext, Inode, MountFlags, NewMount, OpenFile, Page, Path,
-    PeerGroups, Propagation, RenameMode, Vfs, Whence, NOTHING,
+    Dev, Errno, FileSystem, FileType, FsContext, Inode, Metadata, MountFlags, NewMount, OpenFile,
+    Page, Path, PeerGroups, Propagation, RenameMode, Told, Vfs, Whence, WriteErrors, NOTHING,
 };
 
 /// The numbers that the record has the filesystem at the bottom of the tree
@@ -52,6 +52,21 @@ impl Kernel {
                 cred: Arc::new(vfs::Cred::root()),
             },
         }
+    }
+
+    /// One with this filesystem at `/disk`.
+    fn on(filesystem: Arc<dyn FileSystem>) -> Kernel {
+        let kernel = Kernel::new();
+        kernel.directories(&["/disk"]);
+        let (at, flags) = (kernel.at("/disk"), MountFlags::default());
+        let mounts = &kernel.world.mounts;
+        mounts.mount(&at, filesystem, flags).unwrap();
+        kernel
+    }
+
+    fn open_directory(&self, path: &str) -> Arc<OpenFile> {
+        let flags = RDONLY | OpenFlags::O_DIRECTORY;
+        self.world.file(self.world.open(path, flags, 0).unwrap())
     }
 
     fn at(&self, path: &str) -> Path {
@@ -880,6 +895,109 @@ fn a_listing_goes_on_where_it_was() {
     }
 }
 
+/// A directory that lost data, on a disk that did.
+#[derive(Default)]
+struct Lossy {
+    own: Arc<WriteErrors>,
+    all: WriteErrors,
+    /// Whether each description has its data from elsewhere.
+    has_views: bool,
+}
+
+struct LossyRoot {
+    lost: Arc<WriteErrors>,
+    has_views: bool,
+}
+
+impl FileSystem for Lossy {
+    fn root(&self) -> Arc<dyn Inode> {
+        Arc::new(LossyRoot {
+            lost: self.own.clone(),
+            has_views: self.has_views,
+        })
+    }
+    fn name_lock(&self) -> Option<&vfs::NameLock> {
+        None
+    }
+    fn dev(&self) -> Dev {
+        Dev::new(0, 70)
+    }
+    fn name(&self) -> &'static str {
+        "lossy"
+    }
+    fn lost(&self) -> Option<&WriteErrors> {
+        Some(&self.all)
+    }
+}
+
+impl Inode for LossyRoot {
+    fn metadata(&self) -> Metadata {
+        Metadata::kept_by_kernel(1, FileType::Directory, 0o755)
+    }
+    fn setattr(&self, _: &vfs::SetAttr) -> vfs::Result<()> {
+        Err(Errno::EPERM)
+    }
+    fn lookup(&self, _: &[u8]) -> vfs::Result<Arc<dyn Inode>> {
+        Err(Errno::ENOENT)
+    }
+    fn lost(&self) -> Option<&WriteErrors> {
+        Some(&self.lost)
+    }
+    fn told(&self) -> Told {
+        self.lost.told()
+    }
+    fn open_view(&self, _: OpenFlags) -> vfs::Result<Option<Arc<dyn Inode>>> {
+        let (lost, has_views) = (self.lost.clone(), false);
+        let view = || Arc::new(LossyRoot { lost, has_views }) as _;
+        Ok(self.has_views.then(view))
+    }
+}
+
+/// Whoever did not ask before hears of the lost data under the next kernel, and
+/// nobody hears twice.
+#[test]
+fn an_open_file_hears_of_lost_data_once() {
+    let place = || Place { mount: 1, file: 1 };
+    let disk = Arc::new(Lossy::default());
+    let kernel = Kernel::on(disk.clone());
+    let (early, asked) = (
+        kernel.open_directory("/disk"),
+        kernel.open_directory("/disk"),
+    );
+    disk.own.record(Errno::EIO);
+    disk.all.record(Errno::ENOSPC);
+    let left = |file: &OpenFile| file.recorded(place(), 0).unwrap();
+    let lost = [Errno::EIO as u32, Errno::ENOSPC as u32];
+    assert_eq!(left(&asked).errors, lost);
+    assert_eq!(asked.sync_filesystem(), Err(Errno::ENOSPC));
+    let (early, asked) = (left(&early), left(&asked));
+    assert_eq!(early.errors, lost);
+    assert_eq!(asked.errors, [Errno::EIO as u32, 0]);
+
+    let kernel = Kernel::on(Arc::new(Lossy::default()));
+    let heard = Node {
+        errors: [0; 2],
+        ..asked.clone()
+    };
+    let all = [early, asked, heard];
+    let there = all.each_ref().map(|left| {
+        let flags = RDONLY | OpenFlags::O_DIRECTORY;
+        OpenFile::go_on(kernel.at("/disk"), None, flags, None, left).unwrap()
+    });
+    for (file, left) in there.iter().zip(&all) {
+        file.lose(left).unwrap();
+    }
+    for (file, left) in there.iter().zip(&all) {
+        file.hear(left);
+        assert_eq!(file.recorded(place(), 0).as_ref(), Ok(left));
+    }
+    let no_error = Node {
+        errors: [70_000, 0],
+        ..all[0].clone()
+    };
+    assert_eq!(there[0].lose(&no_error), Err(Errno::EINVAL));
+}
+
 /// What the kernel only found itself, and what another has the bytes of.
 #[test]
 fn some_open_files_are_refused() {
@@ -888,5 +1006,14 @@ fn some_open_files_are_refused() {
     let wanted = "a tree of mounts that is in no place";
     assert_eq!(naming.why_not_left(), Some(wanted));
     let place = Place { mount: 1, file: 1 };
-    assert_eq!(naming.recorded(place, 0), Err(Why::Value(wanted)));
+    assert_eq!(naming.recorded(place.clone(), 0), Err(Why::Value(wanted)));
+
+    let elsewhere = Kernel::on(Arc::new(Lossy {
+        has_views: true,
+        ..Lossy::default()
+    }));
+    let file = elsewhere.open_directory("/disk");
+    let wanted = "a file whose data is elsewhere";
+    assert_eq!(file.why_not_left(), Some(wanted));
+    assert_eq!(file.recorded(place, 0), Err(Why::Value(wanted)));
 }
