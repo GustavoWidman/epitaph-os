@@ -55,10 +55,10 @@ static CLOCK_LAST: AtomicU64 = AtomicU64::new(0);
 static BEHIND: AtomicI64 = AtomicI64::new(0);
 static AHEAD: AtomicI64 = AtomicI64::new(0);
 
-/// The IPIs that a CPU puts off. Only the CPU itself touches them, with
-/// interrupts masked.
+/// The IPIs that a CPU puts off. Only the CPU itself touches them.
 pub(crate) struct Kicks {
-    /// How many [`HeldKicks`] there are, one inside another.
+    /// How many [`HeldKicks`] and [`GatheredKicks`] there are, one inside
+    /// another.
     held: AtomicU32,
     /// A bit for each CPU that is to get one.
     waiting: AtomicU64,
@@ -129,15 +129,78 @@ impl Drop for HeldKicks {
         if !self.holds {
             return;
         }
-        let Kicks { held, waiting } = &percpu::this().kicks;
+        let held = &percpu::this().kicks.held;
         let others = held.load(Ordering::Relaxed) - 1;
         held.store(others, Ordering::Relaxed);
-        let cpus = waiting.load(Ordering::Relaxed);
-        if others == 0 && cpus != 0 {
-            waiting.store(0, Ordering::Relaxed);
-            send_kicks(cpus);
+        if others == 0 {
+            send_waiting_kicks();
         }
         CurrentArch::cpu().restore_interrupts(self.interrupts_enabled);
+    }
+}
+
+/// While one lives, the calling CPU puts off the IPIs of [`kick`] as it does
+/// for [`HeldKicks`], but goes on to take interrupts. The IPIs go out once it is
+/// dropped, and before that at the end of each interrupt, so that what an
+/// interrupt wakes does not wait for whom it interrupted.
+///
+/// Who has many things in a row for programs on other CPUs makes one, and is
+/// done with them soon. If each thing sent its own IPI, a program that is
+/// quicker than an IPI would take each alone, and sleep and be woken for every
+/// one of them. The caller does not sleep meanwhile.
+#[must_use]
+pub struct GatheredKicks {
+    /// It counts in [`Kicks::held`].
+    holds: bool,
+    /// It belongs to the CPU it was made on.
+    _of_this_cpu: PhantomData<*const ()>,
+}
+
+pub fn gather_kicks() -> GatheredKicks {
+    let holds = percpu::has_several();
+    if holds {
+        percpu::this().kicks.held.fetch_add(1, Ordering::Relaxed);
+    }
+    GatheredKicks {
+        holds,
+        _of_this_cpu: PhantomData,
+    }
+}
+
+impl Drop for GatheredKicks {
+    fn drop(&mut self) {
+        if self.holds && percpu::this().kicks.held.fetch_sub(1, Ordering::Relaxed) == 1 {
+            let enabled = CurrentArch::cpu().disable_interrupts();
+            send_waiting_kicks();
+            CurrentArch::cpu().restore_interrupts(enabled);
+        }
+    }
+}
+
+/// Sends the IPIs that the calling CPU has put off, with interrupts masked.
+#[inline]
+pub(crate) fn send_waiting_kicks() {
+    let waiting = &percpu::this().kicks.waiting;
+    let cpus = waiting.load(Ordering::Relaxed);
+    if cpus != 0 {
+        waiting.store(0, Ordering::Relaxed);
+        send_kicks(cpus);
+    }
+}
+
+/// Whether the calling CPU has put off an IPI.
+#[cfg(feature = "ktest")]
+pub(crate) fn has_waiting_kicks() -> bool {
+    percpu::this().kicks.waiting.load(Ordering::Relaxed) != 0
+}
+
+/// Fails if the CPU still puts IPIs off, where its task gives the CPU up.
+#[inline]
+pub(crate) fn check_kicks() {
+    #[cfg(debug_assertions)]
+    {
+        let held = percpu::this().kicks.held.load(Ordering::Relaxed);
+        assert_eq!(held, 0, "a task may wait while it holds IPIs back");
     }
 }
 
@@ -161,8 +224,8 @@ pub fn kick(cpu: &PerCpu) {
     if held.load(Ordering::Relaxed) == 0 {
         CurrentArch::send_kick(cpu.hardware_id);
     } else {
-        let others = waiting.load(Ordering::Relaxed);
-        waiting.store(others | 1 << cpu.id, Ordering::Relaxed);
+        // With [`GatheredKicks`] an interrupt may come in between.
+        waiting.fetch_or(1 << cpu.id, Ordering::Relaxed);
     }
 }
 
