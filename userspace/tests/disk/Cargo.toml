@@ -53,6 +53,10 @@ name = "family"
 path = "src/family.rs"
 
 [[bin]]
+name = "pipeline"
+path = "src/pipeline.rs"
+
+[[bin]]
 name = "files_stay"
 path = "src/files_stay.rs"
 
