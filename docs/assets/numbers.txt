@@ -1,0 +1,79 @@
+# The timings that the documents show. `cargo xtask numbers` writes their tables
+# and charts from this file, and a test of xtask fails if one is out of date.
+#
+# A line is a row of a table: what was timed, linux, epitaph, and what the
+# rounds say of epitaph: `better`, `worse`, or `same` if those of the two
+# overlap. A fifth field puts the row into a chart under a shorter name. The
+# speed chart has better, worse and same rows in the proportion of all results.
+
+linux 7.3.9
+epitaph 0.252
+better 351
+worse 211
+same 105
+
+[speed]
+= processes and threads
+round trip through a pipe between two cpus | 11.2 µs | 2.3 µs | better | speed: round trip through a pipe
+start a thread and join it | 24.7 µs | 6.7 µs | better
+null system call | 101 ns | 54 ns | better | speed: null system call
+fork, exit and wait | 35 µs | 20 µs | better | speed: fork, exit and wait
+spawn `true` and wait for it | 44 µs | 32 µs | better
+switch between two processes | 0.6 µs | 0.5 µs | better
+pipe throughput | 4.3 GiB/s | 4.5 GiB/s | same
+start python and quit | 6.0 ms | 5.8 ms | same | speed: start python and quit
+take and release a futex lock that four threads want | 28 million/s | 25 million/s | worse
+signal round trip | 0.4 µs | 0.6 µs | worse | speed: signal round trip
+= memory
+touch fresh memory, per page | 320 ns | 46 ns | better | speed: touch fresh memory
+map a page and unmap it | 593 ns | 247 ns | better
+memory an idle nixos with nginx has touched | 352 MiB | 200 MiB | better
+write to a page shared by a fork | 606 ns | 437 ns | better
+memory of an idle tcp connection | 6.4 KiB | 5.6 KiB | better
+memory of an epoll instance | 0.3 KiB | 0.6 KiB | worse
+= files on ext4
+list a directory of 10,000 files | 0.71 ms | 0.49 ms | better | speed: list 10,000 files
+`open` and `close` | 0.4 µs | 0.3 µs | better
+copy 64 MiB with `copy_file_range` | 4.1 ms | 3.4 ms | better
+append 4 KiB and `fsync` | 166 µs | 149 µs | better
+`stat` 10,000 files | 2.2 ms | 2.0 ms | better
+create a file of 64 KiB | 15 µs | 14 µs | same
+unpack coreutils and its libraries | 45 ms | 40 ms | same
+read from the disk, nothing cached in the guest | 11.3 GiB/s | 7.6 GiB/s | same | speed: read the disk, not cached
+`find` over an overlay of 20 layers, nothing cached in the guest | 48 ms | 81 ms | worse | speed: find over 20 overlay layers
+overwrite 4 KiB and `fsync` | 33 µs | 77 µs | worse | speed: overwrite 4 KiB and fsync
+create a file of 4 KiB, four threads in a directory each | 4.0 µs | 10.2 µs | worse
+`stat` through a symlink, four threads in one directory | 278 ns | 727 ns | worse | speed: stat by symlink, 4 threads
+rename a file, four threads in a directory each | 3.6 µs | 12.2 µs | worse | speed: rename files, 4 threads
+= network
+udp round trip over loopback | 12.7 µs | 3.0 µs | better
+tcp over loopback, one stream | 15.8 GiB/s | 38.8 GiB/s | better | speed: tcp over loopback
+python's http server, a new connection each time | 15,000 requests/s | 23,900 requests/s | better | speed: python's http server
+open and close a tcp connection | 220,000/s | 274,000/s | better
+download from the host with curl | 1,377 MiB/s | 1,290 MiB/s | same
+send 100 bytes to a unix socket by its path | 540 ns | 711 ns | same
+upload to the host with curl | 514 MiB/s | 465 MiB/s | worse
+tcp through a tunnel in user space | 992 MiB/s | 752 MiB/s | worse | speed: tcp through a user tunnel
+= boot, services and containers
+from the start of the kernel to a dhcp address | 220 ms | 10 ms | better | wait: kernel to a dhcp address
+`ssh localhost true` | 132 ms | 29 ms | better | wait: ssh localhost true
+`podman run` of a small image | 46 ms | 13 ms | better | wait: podman run, small image
+from the start of the kernel to nginx on nixos | 483 ms | 156 ms | better | wait: kernel to nginx, on nixos
+memory of a network namespace | 259 KiB | 107 KiB | better
+start a sandboxed systemd service | 470 µs | 403 µs | better | speed: start a sandboxed service
+= nix
+evaluate a sum over 300,000 numbers | 23 ms | 19 ms | better | speed: evaluate a sum with nix
+`nix-build` of ten derivations | 54 ms | 54 ms | same | speed: nix-build ten derivations
+`nix-build` with nothing to do | 7 ms | 7 ms | same
+
+[proxy]
+= answers of 1 KiB
+upstreamer 0.12.0 for epitaph | | 698,000 | | proxy: upstreamer for epitaph
+upstreamer 0.11.0 | 282,000 | 479,000 | better | proxy: upstreamer
+nginx 1.30.9 | 220,000 | 356,000 | better | proxy: nginx
+haproxy 3.5.0 | 203,000 | 319,000 | better | proxy: haproxy
+= answers of 1 MiB
+upstreamer 0.12.0 for epitaph | | at least 34,100 |
+upstreamer 0.11.0 | 8,230 | 18,500 | better
+haproxy 3.5.0 | 5,940 | 10,300 | better
+nginx 1.30.9 | 3,000 | 7,100 | better

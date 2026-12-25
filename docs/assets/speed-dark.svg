@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="712" height="496" viewBox="0 0 712 496" role="img">
+<title>how many times as fast epitaph is as linux. touch fresh memory 7.0×, round trip through a pipe 4.9×, tcp over loopback 2.5×, null system call 1.9×, fork, exit and wait 1.8×, python's http server 1.6×, list 10,000 files 1.4×, evaluate a sum with nix 1.2×, start a sandboxed service 1.2×, start python and quit 1.0×, nix-build ten derivations 1.0×, tcp through a user tunnel 0.76×, read the disk, not cached 0.67×, signal round trip 0.67×, find over 20 overlay layers 0.59×, overwrite 4 KiB and fsync 0.43×, stat by symlink, 4 threads 0.38×, rename files, 4 threads 0.30×.</title>
+<style>
+text { font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: #f0f6fc; stroke: #0d1117; stroke-width: 4px; stroke-linejoin: round; paint-order: stroke; }
+.muted { font-size: 12px; fill: #9198a1; }
+.end { text-anchor: end; }
+.middle { text-anchor: middle; }
+line { stroke: #3d444d; }
+.base { stroke: #9198a1; }
+</style>
+<rect x="0.0" y="5" width="10" height="10" rx="2" fill="#338ced"/>
+<text x="16.0" y="14.5">epitaph 0.252 is faster</text>
+<rect x="187.8" y="5" width="10" height="10" rx="2" fill="#eb6263"/>
+<text x="203.8" y="14.5">slower</text>
+<rect x="263.4" y="5" width="10" height="10" rx="2" fill="#8f8f8f"/>
+<text x="279.4" y="14.5">rounds overlap</text>
+<line x1="311.3" x2="311.3" y1="38" y2="472"/>
+<text x="311.3" y="488.5" class="muted middle">¼×</text>
+<line x1="384.7" x2="384.7" y1="38" y2="472"/>
+<text x="384.7" y="488.5" class="muted middle">½×</text>
+<line x1="458.0" x2="458.0" y1="38" y2="472" class="base"/>
+<text x="458.0" y="488.5" class="muted middle">same</text>
+<line x1="531.3" x2="531.3" y1="38" y2="472"/>
+<text x="531.3" y="488.5" class="muted middle">2×</text>
+<line x1="604.7" x2="604.7" y1="38" y2="472"/>
+<text x="604.7" y="488.5" class="muted middle">4×</text>
+<line x1="678.0" x2="678.0" y1="38" y2="472"/>
+<text x="678.0" y="488.5" class="muted middle">8×</text>
+<text x="240.0" y="54.5" class="end">touch fresh memory</text>
+<path fill="#338ced" d="M458.0 43.0H659.2a4.0 4.0 0 0 1 4.0 4.0V53.0a4.0 4.0 0 0 1 -4.0 4.0H458.0Z"/>
+<text x="669.2" y="54.5">7.0×</text>
+<text x="240.0" y="78.5" class="end">round trip through a pipe</text>
+<path fill="#338ced" d="M458.0 67.0H621.5a4.0 4.0 0 0 1 4.0 4.0V77.0a4.0 4.0 0 0 1 -4.0 4.0H458.0Z"/>
+<text x="631.5" y="78.5">4.9×</text>
+<text x="240.0" y="102.5" class="end">tcp over loopback</text>
+<path fill="#338ced" d="M458.0 91.0H549.1a4.0 4.0 0 0 1 4.0 4.0V101.0a4.0 4.0 0 0 1 -4.0 4.0H458.0Z"/>
+<text x="559.1" y="102.5">2.5×</text>
+<text x="240.0" y="126.5" class="end">null system call</text>
+<path fill="#338ced" d="M458.0 115.0H520.2a4.0 4.0 0 0 1 4.0 4.0V125.0a4.0 4.0 0 0 1 -4.0 4.0H458.0Z"/>
+<text x="530.2" y="126.5">1.9×</text>
+<text x="240.0" y="150.5" class="end">fork, exit and wait</text>
+<path fill="#338ced" d="M458.0 139.0H513.2a4.0 4.0 0 0 1 4.0 4.0V149.0a4.0 4.0 0 0 1 -4.0 4.0H458.0Z"/>
+<text x="523.2" y="150.5">1.8×</text>
+<text x="240.0" y="174.5" class="end">python's http server</text>
+<path fill="#338ced" d="M458.0 163.0H503.3a4.0 4.0 0 0 1 4.0 4.0V173.0a4.0 4.0 0 0 1 -4.0 4.0H458.0Z"/>
+<text x="513.3" y="174.5">1.6×</text>
+<text x="240.0" y="198.5" class="end">list 10,000 files</text>
+<path fill="#338ced" d="M458.0 187.0H493.2a4.0 4.0 0 0 1 4.0 4.0V197.0a4.0 4.0 0 0 1 -4.0 4.0H458.0Z"/>
+<text x="503.2" y="198.5">1.4×</text>
+<text x="240.0" y="222.5" class="end">evaluate a sum with nix</text>
+<path fill="#338ced" d="M458.0 211.0H474.2a4.0 4.0 0 0 1 4.0 4.0V221.0a4.0 4.0 0 0 1 -4.0 4.0H458.0Z"/>
+<text x="484.2" y="222.5">1.2×</text>
+<text x="240.0" y="246.5" class="end">start a sandboxed service</text>
+<path fill="#338ced" d="M458.0 235.0H470.3a4.0 4.0 0 0 1 4.0 4.0V245.0a4.0 4.0 0 0 1 -4.0 4.0H458.0Z"/>
+<text x="480.3" y="246.5">1.2×</text>
+<text x="240.0" y="270.5" class="end">start python and quit</text>
+<path fill="#8f8f8f" d="M458.0 259.0H458.0a3.6 3.6 0 0 1 3.6 3.6V269.4a3.6 3.6 0 0 1 -3.6 3.6H458.0Z"/>
+<text x="467.6" y="270.5">1.0×</text>
+<text x="240.0" y="294.5" class="end">nix-build ten derivations</text>
+<path fill="#8f8f8f" d="M458.0 283.0H458.0a2.0 2.0 0 0 1 2.0 2.0V295.0a2.0 2.0 0 0 1 -2.0 2.0H458.0Z"/>
+<text x="464.0" y="294.5">1.0×</text>
+<text x="240.0" y="318.5" class="end">tcp through a user tunnel</text>
+<path fill="#eb6263" d="M458.0 307.0H432.7a4.0 4.0 0 0 0 -4.0 4.0V317.0a4.0 4.0 0 0 0 4.0 4.0H458.0Z"/>
+<text x="422.7" y="318.5" class="end">0.76×</text>
+<text x="240.0" y="342.5" class="end">read the disk, not cached</text>
+<path fill="#8f8f8f" d="M458.0 331.0H420.0a4.0 4.0 0 0 0 -4.0 4.0V341.0a4.0 4.0 0 0 0 4.0 4.0H458.0Z"/>
+<text x="410.0" y="342.5" class="end">0.67×</text>
+<text x="240.0" y="366.5" class="end">signal round trip</text>
+<path fill="#eb6263" d="M458.0 355.0H419.1a4.0 4.0 0 0 0 -4.0 4.0V365.0a4.0 4.0 0 0 0 4.0 4.0H458.0Z"/>
+<text x="409.1" y="366.5" class="end">0.67×</text>
+<text x="240.0" y="390.5" class="end">find over 20 overlay layers</text>
+<path fill="#eb6263" d="M458.0 379.0H406.6a4.0 4.0 0 0 0 -4.0 4.0V389.0a4.0 4.0 0 0 0 4.0 4.0H458.0Z"/>
+<text x="396.6" y="390.5" class="end">0.59×</text>
+<text x="240.0" y="414.5" class="end">overwrite 4 KiB and fsync</text>
+<path fill="#eb6263" d="M458.0 403.0H372.4a4.0 4.0 0 0 0 -4.0 4.0V413.0a4.0 4.0 0 0 0 4.0 4.0H458.0Z"/>
+<text x="362.4" y="414.5" class="end">0.43×</text>
+<text x="240.0" y="438.5" class="end">stat by symlink, 4 threads</text>
+<path fill="#eb6263" d="M458.0 427.0H360.3a4.0 4.0 0 0 0 -4.0 4.0V437.0a4.0 4.0 0 0 0 4.0 4.0H458.0Z"/>
+<text x="350.3" y="438.5" class="end">0.38×</text>
+<text x="240.0" y="462.5" class="end">rename files, 4 threads</text>
+<path fill="#eb6263" d="M458.0 451.0H332.9a4.0 4.0 0 0 0 -4.0 4.0V461.0a4.0 4.0 0 0 0 4.0 4.0H458.0Z"/>
+<text x="322.9" y="462.5" class="end">0.30×</text>
+</svg>

@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="712" height="248" viewBox="0 0 712 248" role="img">
+<title>requests per second through a reverse proxy, answers of 1 KiB. upstreamer for epitaph: epitaph 698,000; upstreamer: linux 282,000, epitaph 479,000; nginx: linux 220,000, epitaph 356,000; haproxy: linux 203,000, epitaph 319,000.</title>
+<style>
+text { font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: #1f2328; stroke: #ffffff; stroke-width: 4px; stroke-linejoin: round; paint-order: stroke; }
+.muted { font-size: 12px; fill: #59636e; }
+.end { text-anchor: end; }
+.middle { text-anchor: middle; }
+line { stroke: #d1d9e0; }
+.base { stroke: #59636e; }
+</style>
+<rect x="0.0" y="5" width="10" height="10" rx="2" fill="#8f8f8f"/>
+<text x="16.0" y="14.5">linux 7.3.9</text>
+<rect x="108.6" y="5" width="10" height="10" rx="2" fill="#338ced"/>
+<text x="124.6" y="14.5">epitaph 0.252</text>
+<line x1="250.0" x2="250.0" y1="38" y2="224" class="base"/>
+<text x="250.0" y="240.5" class="muted middle">0</text>
+<line x1="367.5" x2="367.5" y1="38" y2="224"/>
+<text x="367.5" y="240.5" class="muted middle">200K</text>
+<line x1="485.0" x2="485.0" y1="38" y2="224"/>
+<text x="485.0" y="240.5" class="muted middle">400K</text>
+<line x1="602.4" x2="602.4" y1="38" y2="224"/>
+<text x="602.4" y="240.5" class="muted middle">600K</text>
+<text x="240.0" y="65.5" class="end">upstreamer for epitaph</text>
+<path fill="#338ced" d="M250.0 54.0H656.0a4.0 4.0 0 0 1 4.0 4.0V64.0a4.0 4.0 0 0 1 -4.0 4.0H250.0Z"/>
+<text x="666.0" y="65.5">698K</text>
+<text x="240.0" y="111.5" class="end">upstreamer</text>
+<path fill="#8f8f8f" d="M250.0 92.0H411.6a4.0 4.0 0 0 1 4.0 4.0V102.0a4.0 4.0 0 0 1 -4.0 4.0H250.0Z"/>
+<text x="421.6" y="103.5">282K</text>
+<path fill="#338ced" d="M250.0 108.0H527.4a4.0 4.0 0 0 1 4.0 4.0V118.0a4.0 4.0 0 0 1 -4.0 4.0H250.0Z"/>
+<text x="537.4" y="119.5">479K</text>
+<text x="240.0" y="157.5" class="end">nginx</text>
+<path fill="#8f8f8f" d="M250.0 138.0H375.2a4.0 4.0 0 0 1 4.0 4.0V148.0a4.0 4.0 0 0 1 -4.0 4.0H250.0Z"/>
+<text x="385.2" y="149.5">220K</text>
+<path fill="#338ced" d="M250.0 154.0H455.1a4.0 4.0 0 0 1 4.0 4.0V164.0a4.0 4.0 0 0 1 -4.0 4.0H250.0Z"/>
+<text x="465.1" y="165.5">356K</text>
+<text x="240.0" y="203.5" class="end">haproxy</text>
+<path fill="#8f8f8f" d="M250.0 184.0H365.2a4.0 4.0 0 0 1 4.0 4.0V194.0a4.0 4.0 0 0 1 -4.0 4.0H250.0Z"/>
+<text x="375.2" y="195.5">203K</text>
+<path fill="#338ced" d="M250.0 200.0H433.4a4.0 4.0 0 0 1 4.0 4.0V210.0a4.0 4.0 0 0 1 -4.0 4.0H250.0Z"/>
+<text x="443.4" y="211.5">319K</text>
+</svg>
