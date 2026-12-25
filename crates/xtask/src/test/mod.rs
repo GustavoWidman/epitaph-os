@@ -98,6 +98,10 @@ pub(crate) struct Options {
     /// freed twice or in a wrong layout, or written to while it is free.
     #[arg(long, conflicts_with_all = ["release", "profile"])]
     check_heap: bool,
+    /// Have every program of Epitaph come to rest and go on every few
+    /// milliseconds, as before another kernel takes over. No test may see it.
+    #[arg(long, conflicts_with = "profile")]
+    rests: bool,
     /// Leave the disks of the boots in `build/test-runs`, for a look at what
     /// the machines wrote.
     #[arg(long)]
@@ -299,6 +303,20 @@ pub(crate) fn run(mut options: Options) -> Result<(), String> {
         }
         return Ok(());
     }
+    if options.rests {
+        const STARTS_NOTHING: &str = "user::kexec_refusals";
+        // The kernel's own tests are no programs.
+        boots.retain(|boot| {
+            boot.kernel == Kernel::Epitaph
+                && !matches!(boot.kind, BootKind::Image(catalog::Image::Ktest))
+        });
+        for boot in &mut boots {
+            boot.variant.rests = true;
+            // The kernel has programs rest for whoever asks for the next one.
+            boot.without.push(STARTS_NOTHING.to_string());
+            boot.expected.retain(|name| name != STARTS_NOTHING);
+        }
+    }
     if options.is_soak() {
         return soak::run(
             &options,
@@ -336,7 +354,7 @@ pub(crate) fn run(mut options: Options) -> Result<(), String> {
         .or(options.profile.then_some(1))
         .or_else(|| thread::available_parallelism().ok().map(|n| n.get()))
         .unwrap_or(1)
-        .clamp(1, boots.len());
+        .clamp(1, boots.len().max(1));
     println!("\nrunning {} boots, {jobs} at a time", boots.len());
     for (target, accel) in &targets {
         println!("{} CPUs: {}", target.as_str(), accel.as_str());
