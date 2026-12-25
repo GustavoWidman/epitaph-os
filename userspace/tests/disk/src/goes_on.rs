@@ -23,6 +23,7 @@ use cases::sys;
 use disk::kexec::CMD_KEXEC;
 use disk::next::{self, say, with_proc, Look, Next, INIT};
 use disk::settings;
+use disk::steering::Steered;
 use disk::written::PAGE;
 
 /// How many kernels it goes on under.
@@ -52,6 +53,7 @@ fn main() {
 fn go_on() -> ! {
     let next = Next::found();
     let mut state = State::new();
+    let mut clock = Steered::new();
     for number in 1..=KERNELS {
         next.load(number);
         if number == 1 {
@@ -62,6 +64,7 @@ fn go_on() -> ! {
         state.pass_to_next(number);
         next::look_at_count(number);
         settings::check();
+        clock.check();
         say(&format!("goes on under kernel {number}"));
     }
     // That kernel leaves the one after it no page more than it counted.
@@ -70,9 +73,11 @@ fn go_on() -> ! {
     next::look_at_count(FULL);
     next.load(TIGHT);
     let shared = Shared::new();
+    clock.change_little();
     expect(next::reboot(), Ok(0), "leaving the next kernel little");
     next::look_at_count(TIGHT);
     shared.check();
+    clock.check_little();
     say("goes on where the kernel has as much memory as the last one counted");
     say(&format!("the program went on under {KERNELS} kernels"));
     loop {

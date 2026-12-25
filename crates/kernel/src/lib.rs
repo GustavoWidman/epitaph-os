@@ -238,6 +238,7 @@ fn finish_boot(_left: Option<Record>) {
         arch::run_probe()
     }
     dev::rtc::set_wall_clock();
+    time::wall::go_on();
     console::port::start_queue();
     checksum_with_instructions();
     device::probe();
@@ -253,6 +254,7 @@ fn finish_boot(_left: Option<Record>) {
 #[cfg(not(feature = "ktest"))]
 fn finish_boot(left: Option<Record>) {
     dev::rtc::set_wall_clock();
+    time::wall::go_on();
     console::port::start_queue();
     checksum_with_instructions();
     device::probe();

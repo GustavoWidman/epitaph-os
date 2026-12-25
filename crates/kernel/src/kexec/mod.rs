@@ -38,7 +38,7 @@ use crate::{
     procfs::settings,
     sched,
     sync::IrqSpinLock,
-    time::{self, Instant},
+    time::{self, wall, Instant},
     uaccess,
 };
 use load::Next;
@@ -241,6 +241,7 @@ fn say_how_long(held_from: Option<Instant>) {
 #[derive(Default)]
 struct Still {
     files: Option<Rest>,
+    clock: Option<wall::Held>,
     programs: Option<Freeze>,
     held_from: Option<Instant>,
 }
@@ -254,6 +255,7 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
     if let Some("nothing" | "damaged") = cmdline::value("epitaph.handover") {
         still.held_from = Some(time::now());
         let rest = still.files.insert(rest::begin()?);
+        still.clock = Some(wall::hold());
         let nothing = process::leave::nothing(&UtsNs::current())?;
         return Ok(nothing.with_files(rest.take_parts()));
     }
@@ -273,6 +275,7 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
         "Epitaph has its programs at rest after {rested} us, and nothing in the way after {looked} us"
     );
     let rest = still.files.insert(rest::begin()?);
+    still.clock = Some(wall::hold());
     let everybody = Everybody::at_rest(freeze, current.task())?;
     let programs = process::leave::programs(everybody, &UtsNs::current(), changed)?;
     Ok(programs.with_files(rest.take_parts()))

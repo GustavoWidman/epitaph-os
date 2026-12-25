@@ -53,30 +53,33 @@ const FLL_MAX: i64 = 2048;
 const ADJTIME: u32 = ADJ_OFFSET_SINGLESHOT & !ADJ_OFFSET;
 const READ_ONLY: u32 = ADJ_OFFSET_SS_READ & !ADJ_OFFSET_SINGLESHOT;
 
+/// Its fields are for who writes it down and makes it anew from that. Anybody
+/// else has the functions.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Steering {
-    status: i32,
+    pub status: i32,
     /// `TIME_OK` and its relatives.
-    state: i32,
+    pub state: i32,
     /// The second at whose start the leap is.
-    leap: i64,
+    pub leap: i64,
     /// What is left to gain, and the piece of it for a second.
-    offset: i64,
-    piece: i64,
+    pub offset: i64,
+    pub piece: i64,
     /// The same for `adjtime`, which does without the loop.
-    adjustment: i128,
-    adjustment_piece: i64,
-    frequency: i64,
-    constant: i64,
-    tick: i64,
-    max_error: i64,
-    estimated_error: i64,
+    pub adjustment: i128,
+    pub adjustment_piece: i64,
+    pub frequency: i64,
+    pub constant: i64,
+    pub tick: i64,
+    pub max_error: i64,
+    pub estimated_error: i64,
     /// Second of the last offset.
-    reference: i64,
-    tai: i32,
+    pub reference: i64,
+    pub tai: i32,
     /// When `advance` was last called: on the monotonic clock, and the
     /// second on the wall clock.
-    last: u64,
-    second: i64,
+    pub last: u64,
+    pub second: i64,
 }
 
 impl Steering {
@@ -99,6 +102,25 @@ impl Steering {
             last: 0,
             second: 0,
         }
+    }
+
+    /// Whether the functions here can work with what is in it. They leave
+    /// nothing with which they cannot.
+    pub fn is_sound(&self) -> bool {
+        let up_to = |value: i64, most: i64| (-most..=most).contains(&value);
+        // An offset that a pause of the machine made longer goes on as well.
+        up_to(self.offset, i64::MAX)
+            && up_to(self.piece, i64::MAX / 4 + 1)
+            && self.adjustment.unsigned_abs() <= i128::MAX as u128 / 2
+            && up_to(self.adjustment_piece, MAX_ADJUSTMENT)
+            && up_to(self.frequency, MAX_FREQUENCY)
+            && (0..=MAX_CONSTANT).contains(&self.constant)
+            && up_to(self.tick.saturating_sub(TICK), MAX_TICK_ERROR)
+            && (0..=MAX_ERROR).contains(&self.max_error)
+            && [self.second, self.reference]
+                .into_iter()
+                .all(|second| up_to(second, i64::MAX / 4))
+            && self.tai.unsigned_abs() <= i32::MAX as u32 / 2
     }
 
     /// What the clock gains in each second of its own nominal rate, in
@@ -598,5 +620,45 @@ mod tests {
         assert_eq!((timex.offset, timex.freq), (0, 1 << 16));
         assert_ne!(timex.status & STA_UNSYNC, 0);
         assert!(!steering.is_busy());
+    }
+
+    #[test]
+    fn every_state_that_programs_leave_is_sound() {
+        let mut steering = steering(1_790_000_000);
+        assert!(steering.is_sound());
+        follow(&mut steering);
+        let mut timex = request(ADJ_OFFSET | ADJ_FREQUENCY | ADJ_TICK | ADJ_TAI | ADJ_NANO);
+        (timex.offset, timex.freq) = (i64::MIN, i64::MIN / PPM);
+        (timex.tick, timex.constant) = (TICK - MAX_TICK_ERROR, MAX_TAI);
+        steering.adjust(&mut timex);
+        assert!(steering.is_sound());
+        let mut timex = request(ADJ_OFFSET_SINGLESHOT);
+        timex.offset = i64::MIN;
+        steering.adjust(&mut timex);
+        assert!(steering.is_sound());
+        // The machine stood still for an hour, with its clock too fast.
+        steering.advance(3600 * SECOND, 1_790_003_600);
+        assert!(steering.is_sound());
+        steering.gain();
+    }
+
+    #[test]
+    fn a_state_that_nobody_leaves_is_not_sound() {
+        let changes: [fn(&mut Steering); 9] = [
+            |it| it.offset = i64::MIN,
+            |it| it.piece = i64::MAX,
+            |it| it.adjustment = i128::MIN,
+            |it| it.adjustment_piece = i64::MAX,
+            |it| it.frequency = i64::MIN,
+            |it| it.constant = -3,
+            |it| it.tick = i64::MIN,
+            |it| it.second = i64::MIN,
+            |it| it.tai = i32::MIN,
+        ];
+        for change in changes {
+            let mut steering = steering(0);
+            change(&mut steering);
+            assert!(!steering.is_sound(), "{steering:?}");
+        }
     }
 }

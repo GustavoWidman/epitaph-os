@@ -1,6 +1,7 @@
 //! Monotonic time since boot and the wall clock, from the CPU's counter.
 //! What steers and sets them is in [`wall`].
 
+mod steering;
 pub mod wall;
 
 use core::{
@@ -9,6 +10,7 @@ use core::{
     time::Duration,
 };
 
+use clock::Steering;
 use handover::parts::Clock;
 
 use crate::{
@@ -181,10 +183,14 @@ pub fn init(left: Option<&Clock>) {
         wall_offset,
         boot_ticks,
         boot_nanos_per_tick,
+        steering,
     } = match left {
         Some(left) => left.clone(),
         None => from_the_start(clock.unwrap_or(0) * NANOS_PER_SECOND),
     };
+    if !wall::steer_as(&steering) {
+        crate::fail("cannot go on with what steers the clock");
+    }
     GOES_ON.store(left.is_some(), Ordering::Relaxed);
     BOOT_TICKS.store(boot_ticks, Ordering::Relaxed);
     CURRENT.write(Params {
@@ -209,6 +215,7 @@ fn from_the_start(wall: u64) -> Clock {
         wall_offset: wall,
         boot_ticks: boot,
         boot_nanos_per_tick: nominal,
+        steering: steering::recorded(&Steering::new()),
     }
 }
 

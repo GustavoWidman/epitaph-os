@@ -32,7 +32,7 @@ macro_rules! sections {
 
 sections! {
     1 Machine "machine" version 1,
-    2 Clock "clock" version 1,
+    2 Clock "clock" version 2,
     16 Setting "setting" version 1,
     3 Object "object" version 2,
     4 Space "address space" version 2,
@@ -77,6 +77,39 @@ fields! {
         /// The counter at the start of the first kernel, and its own rate.
         pub boot_ticks: u64,
         pub boot_nanos_per_tick: u64,
+        pub steering: Steering,
+    }
+
+    /// What `adjtimex` and `adjtime` had the clock do. An amount of time to gain,
+    /// and what is gained in a second, are nanoseconds with 32 bits after the
+    /// point.
+    pub struct Steering {
+        /// `STA_*`, and `TIME_*` as if the clock were right.
+        pub status: i32,
+        pub state: i32,
+        /// The second at whose start the leap second is, or the last there is.
+        pub leap: i64,
+        /// What is left to gain of an offset, and how much of it goes in a
+        /// second.
+        pub offset: i64,
+        pub piece: i64,
+        /// The same for `adjtime`.
+        pub adjustment: i128,
+        pub adjustment_piece: i64,
+        pub frequency: i64,
+        /// As `struct timex` has these four.
+        pub constant: i64,
+        pub tick: i64,
+        pub max_error: i64,
+        pub estimated_error: i64,
+        /// The second of the last offset, on the wall clock.
+        pub reference: i64,
+        /// The seconds that international atomic time is ahead.
+        pub tai: i32,
+        /// When what is left was worked out: on the monotonic clock, and the
+        /// second on the wall clock.
+        pub last: u64,
+        pub second: i64,
     }
 
     /// A file under `/proc/sys` that has another value than the kernel gave it.
