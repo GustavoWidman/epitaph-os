@@ -47,6 +47,7 @@ sections! {
     39 NamedFile "named file" version 1,
     40 Mount "mount" version 1,
     41 NextNumbers "next numbers" version 1,
+    64 Network "network" version 1,
     3 Object "object" version 3,
     4 Space "address space" version 3,
     5 Runs "pages" version 2,
@@ -142,6 +143,15 @@ fields! {
         pub path: Bytes,
         /// What the file reads as, with the newline at the end.
         pub value: Bytes,
+    }
+
+    /// What all sockets have together.
+    pub struct Network {
+        /// Of the hashes that others see: where the sequence numbers, the
+        /// timestamps and the ports of connections start.
+        pub key: [u64; 2],
+        /// Since when no packet came or went.
+        pub quiet_since: u64,
     }
 
     /// Pages that programs map and that are not private to an address space.

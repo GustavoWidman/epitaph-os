@@ -152,11 +152,21 @@ fn go_on(record: Record, mut files: Arrived, vfs: &Vfs) {
     // That one took one too, which is free again.
     set_next();
     entered.set_timers(&record);
+    let quiet_since = record.network.as_ref().map(|left| left.quiet_since);
+    let quiet_since = quiet_since.map(time::Instant::from_nanos);
     // Among the files is a mount of each disk, which would keep that busy for a
     // program that unmounts it at once.
     drop((record, files));
     fatal::has_taken_over();
     entered.threads.iter().for_each(sched::wake);
+    if let Some(since) = quiet_since {
+        let quiet = time::now().saturating_duration_since(since);
+        log!(
+            Info,
+            "Epitaph has the network go on after {} us",
+            quiet.as_micros()
+        );
+    }
 }
 
 /// Runs `body` in a process of root's that nobody finds, and that is gone when

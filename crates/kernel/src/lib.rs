@@ -171,6 +171,9 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
             record.processes.len(),
         );
         random::go_on_from(&record.machine);
+        if let Some(network) = &record.network {
+            inet::go_on_from(network);
+        }
     }
 
     terminal::console::init();

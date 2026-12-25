@@ -30,7 +30,7 @@ use crate::{
     block::Shutdown,
     console, device, fatal, fs,
     fs::ext4::rest::{self, Rest},
-    kprintln, log,
+    inet, kprintln, log,
     namespace::UtsNs,
     netdev::quiet::Quiet,
     percpu::{self, CpuSet},
@@ -265,8 +265,10 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
         still.held_from = Some(time::now());
         let rest = still.files.insert(rest::begin()?);
         still.clock = Some(wall::hold());
-        still.network = Some(quiet_network()?);
-        return process::leave::nothing(&UtsNs::current(), rest.take_parts());
+        let quiet = still.network.insert(quiet_network()?);
+        let network = inet::record::recorded(quiet.since());
+        let nothing = process::leave::nothing(&UtsNs::current(), rest.take_parts())?;
+        return Ok(nothing.with_network(network));
     }
     // While everything runs, so that what cannot go on costs no pause.
     look_around(settings)?;
@@ -285,11 +287,13 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
     );
     let rest = still.files.insert(rest::begin()?);
     still.clock = Some(wall::hold());
-    still.network = Some(quiet_network()?);
+    let quiet = still.network.insert(quiet_network()?);
+    let network = inet::record::recorded(quiet.since());
     let everybody = Everybody::at_rest(freeze, current.task())?;
     let mounts = fs::vfs().mounts();
     let names = UtsNs::current();
-    process::leave::programs(everybody, &names, changed, mounts, rest.take_parts())
+    let programs = process::leave::programs(everybody, &names, changed, mounts, rest.take_parts())?;
+    Ok(programs.with_network(network))
 }
 
 /// Fails with `EBUSY` if the network does not come to rest.

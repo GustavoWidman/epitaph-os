@@ -19,7 +19,7 @@ use epitaph_boot::{
 use handover::{
     bitmap, copied_frames,
     page::{self, Handover, Piece, Place, LISTED},
-    parts::{Run, RunMarks},
+    parts::{Network, Run, RunMarks},
     section::{Sink, Sum},
     Costs, Record, Surroundings, Why,
 };
@@ -132,6 +132,12 @@ impl Holding {
         let runs = holding.record.runs.iter().flat_map(|runs| &runs.runs);
         holding.copied = copied_frames(runs.cloned()).map_err(|_| Errno::ENOMEM)?;
         Ok(holding)
+    }
+
+    /// Adds what the network leaves, which is at rest.
+    pub fn with_network(mut self, network: Network) -> Self {
+        self.record.network = Some(network);
+        self
     }
 
     pub fn record(&self) -> &Record {
