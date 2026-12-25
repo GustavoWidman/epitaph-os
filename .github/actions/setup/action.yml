@@ -21,6 +21,12 @@ runs:
       run: >-
         sudo sysctl vm.dirty_ratio=80 vm.dirty_background_ratio=60
         vm.dirty_expire_centisecs=60000 vm.dirty_writeback_centisecs=60000
+    # QEMU 11.1 waits for its descriptors through io_uring where it can, and
+    # then sees the first request to a disk that a kernel has set up only after
+    # a second, now and then. Without io_uring it polls them.
+    - name: Have QEMU notice new disks at once
+      shell: bash
+      run: sudo sysctl kernel.io_uring_disabled=2
     # nixpkgs marks the small files it generates as not worth a download. Those
     # for aarch64 are nothing else here, where nothing builds for it.
     - uses: nixbuild/nix-quick-install-action@e0ea8f6061c766e5c1d927cea8be769a1c5108a9 # v36
