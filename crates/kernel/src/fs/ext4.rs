@@ -2121,6 +2121,9 @@ fn open_as_it_is(
         );
         return Err(Errno::EROFS);
     }
+    if replays {
+        log!(Info, "Epitaph ext4: {}: replaying the journal", device.name);
+    }
     if !read_only || replays {
         return Ok(None);
     }
