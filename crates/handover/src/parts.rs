@@ -8,10 +8,12 @@
 //! Times are in nanoseconds of the monotonic clock, unless they say
 //! otherwise. Pages and frames are numbers and not addresses.
 
+mod interfaces;
 mod tcp;
 
 use alloc::vec::Vec;
 
+pub use interfaces::*;
 pub use tcp::*;
 
 use crate::{
@@ -54,6 +56,8 @@ sections! {
     40 Mount "mount" version 1,
     41 NextNumbers "next numbers" version 1,
     64 Network "network" version 1,
+    71 Interfaces "interfaces" version 1,
+    65 Interface "interface" version 1,
     3 Object "object" version 3,
     4 Space "address space" version 3,
     5 Runs "pages" version 2,

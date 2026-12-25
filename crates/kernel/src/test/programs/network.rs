@@ -1,12 +1,13 @@
 //! What somebody set up in the network stands in the way of the next kernel,
 //! and what this one started with does not.
 
-use alloc::{string::String, vec, vec::Vec};
+use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use core::{
     cell::Cell,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
+use abi::Errno;
 use handover::parts::{
     Address as Place, Host, TcpAgreed, TcpAnswers, TcpChoices, TcpClock, TcpClosed, TcpConnection,
     TcpCounts, TcpEnds, TcpError, TcpFlight, TcpMarks, TcpNewest, TcpPace, TcpPiece, TcpProbe,
@@ -14,9 +15,10 @@ use handover::parts::{
     TcpStretch, TcpTimers, TcpUndo,
 };
 use net::{
-    conf::V6,
+    conf::{Whose, V4, V6},
     nexthop::{Nexthop, Way},
     route::{table, Action, Insert, Kind, Prefix, Route, Rule},
+    wire::ethernet::Mac,
 };
 
 use crate::{
@@ -29,7 +31,12 @@ use crate::{
     },
     log,
     namespace::Net,
-    netdev::{config::start, Address, Config, LOOPBACK},
+    netdev::{
+        self,
+        config::{record, start},
+        flags, known, links, Address, Config, Count, Device, Frame, Interface, Offloads,
+        ETHERNET_MTU, LOOPBACK,
+    },
     test::{check, TestResult},
 };
 
@@ -51,37 +58,6 @@ const CHANGES: &[(&str, Change)] = &[
         "the network interface lo lacks the address 127.0.0.1/8",
         |config| {
             config.addresses.retain(|it| !it.addr.is_ipv4());
-        },
-    ),
-    (
-        "somebody set up the network interface lo: flags",
-        |config| {
-            config.links[0].flags = 0;
-        },
-    ),
-    (
-        "somebody set up the network interface lo: MTU, group",
-        |config| {
-            config.links[0].mtu -= 1;
-            config.links[0].group = 1;
-        },
-    ),
-    (
-        "somebody set up the network interface lo: alias",
-        |config| {
-            config.links[0].alias = (*b"home").into();
-        },
-    ),
-    (
-        "somebody set up the network interface lo: queue length",
-        |config| {
-            config.links[0].queue_len += 1;
-        },
-    ),
-    (
-        "somebody set up the network interface lo: settings",
-        |config| {
-            config.links[0].conf6.set(V6::HopLimit, 7);
         },
     ),
     ("somebody changed the routes of the network", |config| {
@@ -106,12 +82,6 @@ const CHANGES: &[(&str, Change)] = &[
     ("the machine answers for neighbors", |config| {
         config.proxies.push((LOOPBACK, FAR));
     }),
-    (
-        "somebody changed the settings of all network interfaces",
-        |config| {
-            config.conf6.default.set(V6::HopLimit, 7);
-        },
-    ),
 ];
 
 fn to_far() -> Route {
@@ -139,6 +109,122 @@ pub fn what_somebody_set_up_is_named() -> TestResult {
     let queue = "the network interface lo has a queue of tc";
     check_lines("tc", &lines, &[queue])?;
     check_lines("nobody set up any more", &start::changes(), &[])
+}
+
+/// All that somebody set of a card is there when another kernel finds it, and
+/// a card that nobody had gets another name and number.
+pub fn a_card_is_known_again() -> TestResult {
+    let net = &Net::INITIAL;
+    let first = netdev::add_ethernet(Arc::new(Nowhere), MAC, ETHERNET_MTU, ETHERNET_MTU);
+    let index = first.index;
+    let set = net.change(|draft| {
+        draft.set_mtu(index, 1400)?;
+        draft.set_flags(index, flags::MULTICAST | flags::NOARP | flags::PROMISC)?;
+        draft.set_group(index, 7)?;
+        draft.set_alias(index, b"to the router")?;
+        draft.set_queue_len(index, 500)?;
+        draft.global_multicast(index, Mac([1, 0, 0x5e, 0, 0, 9]), true)?;
+        draft.configure_v4(Whose::Interface(index), V4::RpFilter, 2)?;
+        draft.configure_v6(Whose::Interface(index), V6::HopLimit, 7)?;
+        draft.set_secret(Whose::Interface(index), Ipv6Addr::LOCALHOST)
+    });
+    set.map_err(|_: Errno| "cannot set up a card")?;
+    links::set_mac(net, index, OTHER_MAC, None, |draft| {
+        draft.set_mac(index, OTHER_MAC)
+    })
+    .map_err(|_: Errno| "cannot give a card another address")?;
+    first.set_merges(false);
+    first.set_carrier(true);
+    first.count(Count::Received(100));
+    first.count(Count::SendDropped);
+    let of_card = || {
+        let (all, mut each) = record::recorded();
+        each.retain(|left| left.number == index);
+        (all, each)
+    };
+    let (all, left) = of_card();
+    // A new card would get it if nobody kept it for this one.
+    let name = first.name;
+    let goes = |card: &Interface| {
+        links::unplug(&card.port);
+        net.config().link(card.index).is_none()
+    };
+    check(goes(&first), "a card does not go")?;
+    drop(first);
+
+    known::expect(&all, &left).map_err(|_| "cannot wait for a card")?;
+    let other = netdev::add_ethernet(Arc::new(At), MAC, ETHERNET_MTU, ETHERNET_MTU);
+    let again = netdev::add_ethernet(Arc::new(Nowhere), MAC, ETHERNET_MTU, ETHERNET_MTU);
+    let (_, found) = of_card();
+    let places = (other.index, other.name, again.index, again.name);
+    let gone = [&other, &again].map(|card| goes(card));
+    if found != left {
+        log!(Error, "ktest: {found:?} and not {left:?}");
+    }
+    check(found == left, "the card is not as it was")?;
+    check(
+        places.0 != index && places.1 != name && (places.2, places.3) == (index, name),
+        "another card is taken for it",
+    )?;
+    check(gone == [true; 2], "the cards do not go")
+}
+
+const MAC: Mac = Mac([0x02, 0, 0, 0, 0, 0x31]);
+const OTHER_MAC: Mac = Mac([0x02, 0, 0, 0, 0, 0x32]);
+
+/// A card at no place, which has no address of its own.
+struct Nowhere;
+
+/// Another one, which has.
+struct At;
+
+impl Device for Nowhere {
+    fn transmit(&self, _frame: Frame) {}
+
+    fn offloads(&self) -> Offloads {
+        Offloads::default()
+    }
+
+    fn set_mac(&self, _mac: Mac) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    fn set_receive_mode(&self, _promiscuous: bool, _all_multicast: bool) {}
+}
+
+impl Device for At {
+    fn transmit(&self, _frame: Frame) {}
+
+    fn offloads(&self) -> Offloads {
+        Offloads::default()
+    }
+
+    fn permanent_mac(&self) -> Option<Mac> {
+        Some(MAC)
+    }
+
+    fn set_receive_mode(&self, _promiscuous: bool, _all_multicast: bool) {}
+}
+
+/// The place of a card is the same whatever was found before it.
+pub fn a_place_has_no_number_of_its_turn() -> TestResult {
+    let places = [
+        (
+            "devices/pci0000:00/0000:00:03.0/virtio4",
+            "devices/pci0000:00/0000:00:03.0/virtio",
+        ),
+        (
+            "devices/pci0000:00/0000:00:14.0/usb2/2-1/2-1.4/2-1.4:1.0",
+            "devices/pci0000:00/0000:00:14.0/usb/-1/-1.4/-1.4:1.0",
+        ),
+        (
+            "devices/pci0000:00/0000:01:00.1",
+            "devices/pci0000:00/0000:01:00.1",
+        ),
+        ("", ""),
+    ];
+    let is_so = |&(path, place): &(&str, &str)| record::place_of(path) == place.as_bytes();
+    check(places.iter().all(is_so), "a place with another path")
 }
 
 fn check_lines(what: &'static str, lines: &Vec<String>, wanted: &[&str]) -> TestResult {

@@ -20,6 +20,7 @@ use crate::{
 };
 
 mod files;
+mod interfaces;
 mod mounts;
 mod tmpfs;
 
@@ -45,6 +46,7 @@ impl Record {
         self.check_numbers()?;
         self.check_clock()?;
         self.check_settings()?;
+        interfaces::check(self)?;
         self.check_filesystems()?;
         self.check_places()?;
         each(&self.spaces, |space| {
@@ -108,6 +110,7 @@ impl Record {
         }
         self.check_numbers()?;
         self.check_clock()?;
+        interfaces::check(self)?;
         self.check_order_of_runs()?;
         each(&self.runs, |runs| self.check_runs(runs))?;
         self.check_filesystems()?;

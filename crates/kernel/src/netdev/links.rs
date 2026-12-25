@@ -1,7 +1,7 @@
 //! Interfaces that come, go, stand on others and move between network
 //! namespaces.
 
-use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
+use alloc::{collections::VecDeque, string::String, sync::Arc, vec::Vec};
 use core::{mem, sync::atomic::Ordering};
 
 use abi::Errno;
@@ -9,10 +9,11 @@ use net::wire::ethernet::Mac;
 
 use super::{
     above::{self, MOST_LAYERS},
-    config::{Draft, Membership, Origin, QUEUE_LEN},
+    config::{record, Draft, Membership, Origin, QUEUE_LEN},
+    known,
     macvlan::mode,
-    neighbor, veth, wireguard, Device, Interface, Kind, Link, Place, Port, What, ETHERNET_MTU,
-    MIN_MTU,
+    neighbor, veth, wireguard, Device, Interface, Kind, Link, Name, Place, Port, What,
+    ETHERNET_MTU, MIN_MTU,
 };
 use crate::{
     log,
@@ -73,6 +74,8 @@ static FOLLOWED: [IrqSpinLock<Followed>; MAX_CPUS] = [const {
 pub struct Wanted<'a> {
     /// Its name; with a `%d` in it, for the first number that is free.
     pub name: &'a [u8],
+    /// Names that the number must not make.
+    pub not: &'a [Name],
     /// Its index, if it must have that one.
     pub index: Option<u32>,
     pub mac: Mac,
@@ -86,6 +89,7 @@ impl Default for Wanted<'_> {
     fn default() -> Self {
         Wanted {
             name: b"dev%d",
+            not: &[],
             index: None,
             mac: Mac::ZERO,
             mtu: ETHERNET_MTU,
@@ -107,7 +111,8 @@ fn attach(
         return Err(Errno::EINVAL);
     }
     net.change_from(origin, |draft| {
-        let name = draft.config().free_name(wanted.name)?;
+        let name = draft.config();
+        let name = name.free_name_besides(wanted.name, wanted.not)?;
         let index = draft.take_index(wanted.index)?;
         let place = Place {
             net: net.clone(),
@@ -127,7 +132,7 @@ fn attach(
 
 /// Adds an Ethernet interface for `device`, named `eth0`, `eth1` and on in
 /// the order the cards are found, down until an administrator brings it
-/// up, as on Linux.
+/// up, as on Linux. One that the last kernel had is as it was there.
 pub fn add_ethernet(
     device: Arc<dyn Device>,
     mac: Mac,
@@ -135,16 +140,59 @@ pub fn add_ethernet(
     max_mtu: usize,
 ) -> Arc<Interface> {
     let port = Port::new(Kind::Ethernet, max_mtu, Some(device));
+    let mtu = mtu.clamp(MIN_MTU, max_mtu);
+    let _moving = moving();
+    if let Some(left) = known::of(&record::card_of(&port)) {
+        match add_again(&port, &left, mac, mtu) {
+            Ok(interface) => return interface,
+            // Whoever waits for it says that it is missing.
+            Err(why) => log!(
+                Error,
+                "Epitaph cannot have a card be as it was, the network interface {}: {why:?}",
+                String::from_utf8_lossy(&left.name.0)
+            ),
+        }
+    }
     let wanted = Wanted {
         name: b"eth%d",
+        not: &known::names(),
         mac,
-        mtu: mtu.clamp(MIN_MTU, max_mtu),
+        mtu,
         ..Wanted::default()
     };
-    port.mtu_found.store(wanted.mtu, Ordering::Relaxed);
-    let _moving = moving();
     let added = attach(&Net::INITIAL, &port, &wanted, None);
     added.expect("the first namespace takes interfaces")
+}
+
+/// Adds the card at `port`, which found it with the address `mac` and with
+/// `mtu`, as the last kernel left it, but down.
+fn add_again(
+    port: &Arc<Port>,
+    left: &handover::parts::Interface,
+    mac: Mac,
+    mtu: usize,
+) -> Result<Arc<Interface>, Errno> {
+    let chosen = left.address.map(Mac);
+    if let Some(chosen) = chosen {
+        port.device().ok_or(Errno::ENODEV)?.set_mac(chosen)?;
+    }
+    let wanted = Wanted {
+        name: &left.name.0,
+        index: Some(left.number),
+        mac: chosen.unwrap_or(mac),
+        mtu,
+        ..Wanted::default()
+    };
+    let interface = attach(&Net::INITIAL, port, &wanted, None)?;
+    let index = interface.index;
+    let changed = Net::INITIAL.change(|draft| draft.take_link_again(index, left));
+    if let Err(why) = changed {
+        let _ = detach(&interface, None);
+        return Err(why);
+    }
+    port.go_on_from(left);
+    known::arrived(left);
+    Ok(interface)
 }
 
 /// Adds the two ends of a `veth`, each with the namespace it goes to: the
@@ -683,6 +731,7 @@ pub fn relocate(
     let link = detach(interface, Some(origin))?;
     let wanted = Wanted {
         name,
+        not: &[],
         index: config.link(link.index()).is_none().then(|| link.index()),
         mac: link.interface.mac,
         mtu: link.mtu,

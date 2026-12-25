@@ -6,8 +6,8 @@ use core::mem;
 use crate::{
     parts::{
         Aarch64Registers, Clock, Credentials, Descriptors, DiskFilesystem, Epoll, EventFd, File,
-        Gone, Handlers, Heard, Interests, KernelFilesystem, Lease, Locks, Machine,
-        MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames, Messages, Mount,
+        Gone, Handlers, Heard, Interests, Interface, Interfaces, KernelFilesystem, Lease, Locks,
+        Machine, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames, Messages, Mount,
         MountedFilesystem, NamedFile, Network, NextNumbers, Object, Owner, Pipe, Places, Process,
         ProcessTimer, Run, Runs, Setting, Space, TcpClosed, TcpConnection, TcpSocket, Terminal,
         Thread, TimerFd, UnixSocket, Unread, Waiting, Watches, X86Registers, READS,
@@ -24,6 +24,10 @@ pub struct Record {
     pub settings: Vec<Setting>,
     /// None from a kernel that keeps no sockets.
     pub network: Option<Network>,
+    /// There if there are any.
+    pub all_interfaces: Option<Interfaces>,
+    /// In the order of their numbers, `lo` first.
+    pub interfaces: Vec<Interface>,
     pub objects: Vec<Object>,
     pub spaces: Vec<Space>,
     pub runs: Vec<Runs>,
@@ -100,6 +104,8 @@ impl Record {
             clock,
             settings: Vec::new(),
             network: None,
+            all_interfaces: None,
+            interfaces: Vec::new(),
             objects: Vec::new(),
             spaces: Vec::new(),
             runs: Vec::new(),
@@ -173,6 +179,8 @@ impl Record {
         all(taker, &self.mounts)?;
         all(taker, self.next_numbers.as_slice())?;
         all(taker, self.network.as_slice())?;
+        all(taker, self.all_interfaces.as_slice())?;
+        all(taker, &self.interfaces)?;
         all(taker, &self.objects)?;
         all(taker, &self.spaces)?;
         all(taker, &self.runs)?;
@@ -309,6 +317,8 @@ pub(crate) struct Parts {
     clocks: Vec<Clock>,
     settings: Vec<Setting>,
     networks: Vec<Network>,
+    all_interfaces: Vec<Interfaces>,
+    interfaces: Vec<Interface>,
     objects: Vec<Object>,
     spaces: Vec<Space>,
     runs: Vec<Runs>,
@@ -359,6 +369,8 @@ impl Parts {
             Clock::KIND => push(&mut self.clocks, found),
             Setting::KIND => push(&mut self.settings, found),
             Network::KIND => push(&mut self.networks, found),
+            Interfaces::KIND => push(&mut self.all_interfaces, found),
+            Interface::KIND => push(&mut self.interfaces, found),
             Object::KIND => push(&mut self.objects, found),
             Space::KIND => push(&mut self.spaces, found),
             Runs::KIND => push(&mut self.runs, found),
@@ -419,6 +431,11 @@ impl Parts {
                 true => None,
                 false => Some(only(self.networks)?),
             },
+            all_interfaces: match self.interfaces.is_empty() && self.all_interfaces.is_empty() {
+                true => None,
+                false => Some(only(self.all_interfaces)?),
+            },
+            interfaces: self.interfaces,
             objects: self.objects,
             spaces: self.spaces,
             runs: self.runs,

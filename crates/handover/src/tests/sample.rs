@@ -34,6 +34,71 @@ fn bytes(text: &[u8]) -> Bytes {
     Bytes(text.to_vec())
 }
 
+/// Whose numbers go up from `first`.
+fn interface_settings(first: i32) -> InterfaceSettings {
+    InterfaceSettings {
+        v4: core::array::from_fn(|at| first + at as i32),
+        chosen4: 0x5,
+        v6: core::array::from_fn(|at| first + 50 + at as i32),
+        chosen6: 0x801,
+    }
+}
+
+fn interface(number: u32, name: &[u8]) -> Interface {
+    let traffic = |first: u64| InterfaceTraffic {
+        packets: first,
+        bytes: first * 1000,
+        errors: first + 1,
+        dropped: first + 2,
+    };
+    let number_of = u64::from(number);
+    Interface {
+        number,
+        name: bytes(name),
+        card: None,
+        marks: InterfaceMarks::UP,
+        mtu: 65536,
+        address: None,
+        group: 0,
+        alias: bytes(b""),
+        queue_len: 1000,
+        groups: vec![],
+        settings: interface_settings(300 * number as i32),
+        secret: None,
+        desync: None,
+        carrier_changes: [0, 0],
+        counts: InterfaceCounts {
+            received: traffic(number_of * 10),
+            received_multicast: number_of * 10 + 5,
+            sent: traffic(number_of * 20),
+        },
+    }
+}
+
+fn interfaces() -> Vec<Interface> {
+    let marks = InterfaceMarks::UP
+        .with(InterfaceMarks::MULTICAST)
+        .with(InterfaceMarks::MERGES);
+    let card = Interface {
+        card: Some(Card {
+            place: bytes(b"devices/pci0000:00/0000:00:03.0/virtio"),
+            address: Some([0x52, 0x54, 0, 1, 2, 3]),
+        }),
+        marks,
+        mtu: 1400,
+        address: Some([0x52, 0x54, 0, 4, 5, 6]),
+        group: 7,
+        alias: bytes(b"to the router"),
+        queue_len: 500,
+        groups: vec![[1, 0, 0x5e, 0, 0, 9], [1, 0, 0x5e, 0, 0, 7]],
+        secret: Some([0x3c; 16]),
+        desync: Some(345),
+        carrier_changes: [2, 1],
+        ..interface(3, b"lan0")
+    };
+    vec![interface(1, b"lo"), card]
+}
+
 fn run(page: u64, frame: u64, count: u32) -> Run {
     Run {
         page,
@@ -1241,6 +1306,13 @@ fn machine_and_program() -> Record {
             key: [0x1234, 0x5678],
             quiet_since: 6_895_000_000,
         }),
+        all_interfaces: Some(Interfaces {
+            last_number: 5,
+            all: interface_settings(100),
+            new: interface_settings(200),
+            secret: Some([0x5a; 16]),
+        }),
+        interfaces: interfaces(),
         objects: vec![
             Object {
                 number: 1,

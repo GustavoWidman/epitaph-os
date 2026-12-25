@@ -35,7 +35,7 @@ use crate::{
     fs::ext4::rest::{self, Rest},
     inet, kprintln, log,
     namespace::UtsNs,
-    netdev::quiet::Quiet,
+    netdev::{config, quiet::Quiet},
     percpu::{self, CpuSet},
     power,
     process::{self, leave::Everybody, rest::Freeze},
@@ -320,7 +320,8 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
         bytes.map(u64::from).sum::<u64>(),
         programs.record().tcp_closed.len()
     );
-    Ok(programs.with_network(network))
+    let interfaces = config::record::recorded();
+    Ok(programs.with_network(network).with_interfaces(interfaces))
 }
 
 /// Fails with `EBUSY` if the network does not come to rest.

@@ -41,6 +41,20 @@ impl<S, const N: usize> Values<S, N> {
         self.chosen = (1 << N) - 1;
     }
 
+    /// All numbers, in the order of the settings, and a bit for each that
+    /// somebody set.
+    pub fn parts(&self) -> ([i32; N], u64) {
+        (self.values, self.chosen)
+    }
+
+    pub fn from_parts(values: [i32; N], chosen: u64) -> Self {
+        Values {
+            values,
+            chosen,
+            of: PhantomData,
+        }
+    }
+
     /// The same numbers for an interface that nobody set anything of.
     fn fresh(&self) -> Values<S, N> {
         Values {
@@ -369,6 +383,74 @@ mod tests {
         for (at, setting) in V6::ALL.iter().enumerate() {
             assert_eq!(*setting as usize, at);
         }
+    }
+
+    /// The next kernel takes the numbers of the last one in this order, so
+    /// another order needs another version of the sections with them.
+    #[test]
+    fn the_order_stays() {
+        let v4 = V4::ALL.iter().map(|setting| setting.name());
+        let v6 = V6::ALL.iter().map(|setting| setting.name());
+        assert!(v4.eq([
+            "forwarding",
+            "rp_filter",
+            "send_redirects",
+            "accept_redirects",
+            "secure_redirects",
+            "shared_media",
+            "accept_source_route",
+            "src_valid_mark",
+            "log_martians",
+            "route_localnet",
+            "accept_local",
+            "proxy_arp",
+            "promote_secondaries",
+            "arp_accept",
+            "arp_announce",
+            "arp_filter",
+            "arp_ignore",
+            "arp_notify",
+            "ignore_routes_with_linkdown",
+        ]));
+        assert!(v6.eq([
+            "forwarding",
+            "accept_ra",
+            "accept_ra_defrtr",
+            "accept_ra_pinfo",
+            "accept_redirects",
+            "autoconf",
+            "disable_ipv6",
+            "router_solicitations",
+            "addr_gen_mode",
+            "proxy_ndp",
+            "accept_dad",
+            "enhanced_dad",
+            "optimistic_dad",
+            "use_optimistic",
+            "hop_limit",
+            "mtu",
+            "dad_transmits",
+            "accept_ra_mtu",
+            "accept_ra_rtr_pref",
+            "accept_source_route",
+            "keep_addr_on_down",
+            "use_tempaddr",
+            "temp_valid_lft",
+            "temp_prefered_lft",
+            "regen_max_retry",
+            "regen_min_advance",
+            "max_desync_factor",
+            "max_addresses",
+        ]));
+    }
+
+    #[test]
+    fn parts_make_the_same_settings() {
+        let mut shared = Shared::<Values4>::default();
+        shared.write(Whose::Default, V4::RpFilter, 2, [].into_iter());
+        let (values, chosen) = shared.default.parts();
+        assert_eq!(chosen, 1 << V4::RpFilter as u32);
+        assert_eq!(Values4::from_parts(values, chosen), shared.default);
     }
 
     #[test]

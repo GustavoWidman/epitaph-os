@@ -27,6 +27,7 @@ use crate::{
     log,
     mm::{self, paging::MapError, PAGE_SIZE},
     namespace::{Identity, Namespaces},
+    netdev::known,
     percpu::CpuSet,
     procfs::settings,
     sched::{self, Task},
@@ -109,6 +110,9 @@ fn start_first(left: Option<Record>, arrived: Arrived, vfs: &Vfs, rdinit: Option
 /// Has the processes go on that the last kernel left in `record`. There is no
 /// way back: their memory is nowhere else.
 fn go_on(record: Record, mut files: Arrived, vfs: &Vfs) {
+    if let Err(why) = known::wait_for_all() {
+        crate::fail(format_args!("cannot go on with the network: {why}"));
+    }
     let start = time::now();
     #[cfg(feature = "handover")]
     let (entered, taken) = mm::taken::by(|| make(&record, &mut files, vfs));
