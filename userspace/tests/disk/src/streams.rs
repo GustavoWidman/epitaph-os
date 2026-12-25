@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::thread;
 use std::time::Duration;
 
@@ -97,7 +98,7 @@ pub struct Moments(Vec<Look>);
 impl Moments {
     /// They come to be in their states. While `/proc` is mounted.
     pub fn new(rng: &mut Rng) -> Self {
-        let cases: [fn(&mut Rng) -> Look; 14] = [
+        let cases: [fn(&mut Rng) -> Look; 15] = [
             |rng| full(LOCALHOST, rng),
             |rng| full(LOCALHOST6, rng),
             not_accepted,
@@ -112,6 +113,7 @@ impl Moments {
             |_| watched_by_edge(true),
             |_| watched_by_edge(false),
             writable_again,
+            in_a_unix_socket,
         ];
         Self(cases.into_iter().map(|case| case(rng)).collect())
     }
@@ -384,6 +386,18 @@ fn writable_again(rng: &mut Rng) -> Look {
         receive(&far, &sent, "what a full queue had");
         expect(told(&epoll, SOON), Some(EPOLLOUT), "a queue with room");
         exchange(near, far);
+    })
+}
+
+/// Bytes wait in a UNIX socket too, while others do in the connections.
+fn in_a_unix_socket(rng: &mut Rng) -> Look {
+    let (mut near, mut far) = must(UnixStream::pair(), "socketpair");
+    let sent = rng.bytes(9_000);
+    must(near.write_all(&sent), "write to a UNIX socket");
+    Box::new(move || {
+        let mut came = vec![0; sent.len()];
+        must(far.read_exact(&mut came), "read from a UNIX socket");
+        expect(came == sent, true, "whether a UNIX socket has its bytes");
     })
 }
 
