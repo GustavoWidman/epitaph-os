@@ -51,6 +51,7 @@
 use alloc::{
     boxed::Box,
     collections::{BTreeMap, BTreeSet},
+    format,
     string::String,
     sync::{Arc, Weak},
     vec::Vec,
@@ -100,6 +101,7 @@ mod fiemap;
 mod freeze;
 mod pressure;
 pub mod rest;
+pub mod resume;
 mod shift;
 mod shutdown;
 mod trim;
@@ -701,6 +703,28 @@ impl Shared {
         if let Some(gid) = options.resgid {
             self.resgid.store(gid, Ordering::Relaxed);
         }
+    }
+
+    /// All that [`Shared::configure`] sets and the data mode, as
+    /// [`MountOptions::parse`] reads them.
+    fn all_options(&self) -> String {
+        let is = |option: &AtomicBool| option.load(Ordering::Relaxed);
+        let either = |is_set, yes, no| if is_set { yes } else { no };
+        let mut text = format!(
+            "{},{},{},resuid={},resgid={}",
+            either(is(&self.grpid), "grpid", "nogrpid"),
+            either(is(&self.minixdf), "minixdf", "bsddf"),
+            either(is(&self.discard), "discard", "nodiscard"),
+            self.resuid.load(Ordering::Relaxed),
+            self.resgid.load(Ordering::Relaxed),
+        );
+        text.push_str(match self.data {
+            Some(DataMode::Journal) => ",data=journal",
+            Some(DataMode::Ordered) => ",data=ordered",
+            Some(DataMode::Writeback) => ",data=writeback",
+            None => "",
+        });
+        text
     }
 
     /// How many free blocks the calling thread has to leave: those reserved
@@ -2049,7 +2073,7 @@ pub fn mount_with(
     let claim = BlockFile::open(device, true)?;
     let _for_all = ForAll::begin();
     let fs = open(&claim.device, read_only, options.noload)?;
-    start(fs, claim, source, read_only, options)
+    start(share(fs, claim, source, read_only, options))
 }
 
 /// Opens the filesystem on `device` for [`mount`]: replays the journal
@@ -2173,15 +2197,15 @@ fn source_of(device: &Arc<BlockDevice>) -> Source {
     }
 }
 
-/// Wraps the opened `fs` for [`mount`] and starts its flusher.
+/// Wraps the opened `fs` for [`start`].
 #[inline(never)]
-fn start(
+fn share(
     fs: Filesystem<Source>,
     claim: BlockFile,
     source: Vec<u8>,
     read_only: bool,
     options: MountOptions,
-) -> Result<Arc<Ext4Fs>, Errno> {
+) -> Arc<Shared> {
     let stats = fs.stats();
     let defaults = MountOptions::of_superblock(&fs.defaults(), &claim.device.name);
     let data = options.data.or(defaults.data);
@@ -2236,6 +2260,11 @@ fn start(
     });
     shared.configure(&defaults);
     shared.configure(&options);
+    shared
+}
+
+/// Has `shared` mounted for the first time, with its flusher.
+fn start(shared: Arc<Shared>) -> Result<Arc<Ext4Fs>, Errno> {
     match run(&shared) {
         Ok(root) => {
             MOUNTED.lock().push(Arc::downgrade(&shared));

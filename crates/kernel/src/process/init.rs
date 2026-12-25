@@ -20,7 +20,9 @@ use crate::{
     cgroup::memory,
     cmdline, epoll,
     exec::{self, Strings},
-    fanotify, fs, inotify,
+    fanotify,
+    fs::{self, ext4::resume},
+    inotify,
     kexec::programs::pages_to_make,
     log,
     mm::{self, paging::MapError, PAGE_SIZE},
@@ -39,11 +41,16 @@ const INIT_ENV: [&[u8]; 3] = [b"PATH=/bin:/sbin", b"HOME=/root", b"TERM=vt100"];
 /// instead.
 pub fn start_init(left: Option<Record>) {
     work::start_orphans();
+    // The root may be on one of their disks, and is that filesystem then.
+    let filesystems = left.as_ref().map(|record| &record.disk_filesystems[..]);
+    let resumed = resume::all(filesystems.unwrap_or_default());
     let (vfs, rdinit) = fs::init();
     epoll::init();
     inotify::init();
     fanotify::init();
     start_first(left, vfs, rdinit);
+    // Those that nobody uses are unmounted.
+    drop(resumed);
 }
 
 /// Starts the first process, whose root is that of `vfs`. It is never inlined,

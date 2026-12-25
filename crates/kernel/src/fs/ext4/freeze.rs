@@ -138,6 +138,14 @@ impl Freezing {
         self.frozen.load(Ordering::Acquire)
     }
 
+    /// Freezes a filesystem that nobody uses yet and whose disk is at rest.
+    pub(super) fn go_on_frozen(&self) {
+        for gate in [&self.outer, &self.inner] {
+            gate.closed.store(true, Ordering::SeqCst);
+        }
+        self.frozen.store(true, Ordering::Release);
+    }
+
     fn end(&self) {
         self.frozen.store(false, Ordering::Release);
         for gate in [&self.inner, &self.outer] {

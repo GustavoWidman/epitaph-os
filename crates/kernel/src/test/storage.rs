@@ -5,6 +5,7 @@
 //! and never a panic.
 
 mod rest;
+mod resume;
 
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
 use core::{
@@ -103,6 +104,10 @@ pub(super) const TESTS: &[Test] = &[
         rest::with_a_disk_that_is_silent,
     ),
     ("rests_with_little_memory", rest::with_little_memory),
+    ("resumes_with_open_files", resume::with_open_files),
+    ("resumes_as_it_was_mounted", resume::as_it_was_mounted),
+    ("resumes_ten_times_in_a_row", resume::ten_times_in_a_row),
+    ("resumes_no_other_disk", resume::no_other_disk),
 ];
 
 const PAGE: u64 = PAGE_SIZE as u64;
