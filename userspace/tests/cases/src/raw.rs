@@ -395,6 +395,7 @@ pub const EBADFD: i32 = 77;
 pub const EUSERS: i32 = 87;
 pub const EMSGSIZE: i32 = 90;
 pub const EOPNOTSUPP: i32 = 95;
+pub const EADDRINUSE: i32 = 98;
 pub const EADDRNOTAVAIL: i32 = 99;
 pub const ETIMEDOUT: i32 = 110;
 pub const EALREADY: i32 = 114;

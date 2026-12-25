@@ -187,6 +187,11 @@ pub fn start() -> Errno {
         find_programs(&mut still, settings)
     });
     let left = left.and_then(|programs| match &still.programs {
+        #[cfg(feature = "handover")]
+        Some(freeze) if is_given_up() => {
+            freeze.give_up(&"this is a test of that");
+            Err(Errno::ECANCELED)
+        }
         Some(freeze) if !freeze.is_whole() => {
             freeze.give_up(&"a program ended meanwhile");
             Err(Errno::EBUSY)
@@ -230,6 +235,16 @@ pub fn start() -> Errno {
     }
     // SAFETY: nothing else runs, and nothing outside the CPU writes to memory.
     unsafe { next.enter() }
+}
+
+/// For tests of a start that fails once all is written down, of which
+/// `epitaph.handover=refuses:300` has the first 300.
+#[cfg(feature = "handover")]
+fn is_given_up() -> bool {
+    static DONE: AtomicU32 = AtomicU32::new(0);
+    let wanted = cmdline::value("epitaph.handover").and_then(|it| it.strip_prefix("refuses:"));
+    let wanted = wanted.and_then(|count| count.parse().ok()).unwrap_or(0);
+    DONE.fetch_add(1, Ordering::Relaxed) < wanted
 }
 
 /// Logs how long programs stood still, whether the next kernel starts or not.
