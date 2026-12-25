@@ -3226,9 +3226,13 @@ impl Node {
     }
 
     /// Whether nothing but the filesystem's list, which is locked, holds the
-    /// node, and nothing needs it there.
+    /// node, and nothing needs it there. One whose data was lost stays until
+    /// somebody has heard of it, who may still open the file.
     fn is_unused(self: &Arc<Node>) -> bool {
-        Arc::strong_count(self) == 1 && self.ino != ROOT_INO && self.raw.lock().links != 0
+        Arc::strong_count(self) == 1
+            && self.ino != ROOT_INO
+            && !self.lost.is_untold()
+            && self.raw.lock().links != 0
     }
 
     fn raw(&self) -> ext4::Inode {
