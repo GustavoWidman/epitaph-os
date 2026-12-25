@@ -415,6 +415,16 @@ fn machine_and_program() -> Record {
             boot_ticks: 100_000_000,
             boot_nanos_per_tick: 0x1_0000_0000,
         },
+        settings: vec![
+            Setting {
+                path: bytes(b"kernel/core_pattern"),
+                value: bytes(b"/tmp/core.%p\n"),
+            },
+            Setting {
+                path: bytes(b"vm/max_map_count"),
+                value: bytes(b"262144\n"),
+            },
+        ],
         objects: vec![
             Object {
                 number: 1,

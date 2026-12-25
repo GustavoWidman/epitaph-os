@@ -346,6 +346,7 @@ pub fn machine_only(uts: &UtsNs) -> Record {
     Record {
         machine: machine(uts),
         clock: clock(),
+        settings: Default::default(),
         objects: Default::default(),
         spaces: Default::default(),
         runs: Default::default(),
