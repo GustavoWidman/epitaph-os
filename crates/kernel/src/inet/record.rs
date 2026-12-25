@@ -32,7 +32,7 @@ pub fn recorded(quiet_since: Instant) -> Network {
 
 /// Whether the next kernel finds the interface `index` under that number, or
 /// it stands for none.
-fn is_there_anew(index: u32) -> bool {
+pub fn is_there_anew(index: u32) -> bool {
     index <= LOOPBACK
 }
 

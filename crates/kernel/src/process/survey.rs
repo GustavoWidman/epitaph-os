@@ -21,7 +21,7 @@ use crate::{
     epoll::Epoll,
     eventfd::EventFd,
     fs,
-    inet::tcp::TcpSocket,
+    inet::tcp::{self, TcpSocket},
     inotify::Inotify,
     kexec::memory::list_of,
     mm::user::{Backing, Sharing, Vma, VmaName},
@@ -335,6 +335,12 @@ fn look_at_network(lines: &mut Lines<'_>) {
     lines.add_if(has_rules, "there are rules of a packet filter");
     let has_sets = !filter.ipsets.is_empty();
     lines.add_if(has_sets, "there are sets of a packet filter");
+    match tcp::record::in_the_way() {
+        Ok(all) => all
+            .iter()
+            .for_each(|why| lines.add(format_args!("there is a connection {why}"))),
+        Err(_) => lines.add("there are connections that come and go"),
+    }
 }
 
 fn look_at_ipc(namespaces: &Namespaces, lines: &mut Lines<'_>) {

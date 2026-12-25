@@ -60,6 +60,15 @@ const COSTS: Costs = Costs {
     // Itself, who waits for it, and its place at a port, whose list may be
     // twice as long.
     socket: 2560,
+    // Its places in the table and in the queue of a listener, its pair, and
+    // the memory of what it has under way that is not in a list of its own.
+    connection: 1536,
+    // The same without a socket, and the time of its end.
+    closed_connection: 512,
+    // Its place in a list, which may be twice as long.
+    sent: 48,
+    buffer: 64,
+    buffer_byte: 1,
     // Its place in the list, which may be twice as long.
     pipe_page: PAGE + 32,
     // With its place in the epoll, at the file, and among those who wait.

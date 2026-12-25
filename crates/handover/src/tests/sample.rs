@@ -830,14 +830,15 @@ fn listener() -> TcpSocket {
             flow: 17,
             scope: 18,
         }),
-        hold: Some(PortHold {
+        hold: Some(PortShare::Own(PortHold {
             place: 1,
-            user: 4,
-            device: 1,
-            marks: HoldMarks::V6_ONLY.with(HoldMarks::REUSE_PORT),
-        }),
+            rights: super::tcp::rights(),
+        })),
         has_chosen_port: true,
-        life: TcpLife::Listens(TcpListener { backlog: 128 }),
+        life: TcpLife::Listens(TcpListener {
+            backlog: 128,
+            queue: Vec::new(),
+        }),
     }
 }
 
@@ -1253,6 +1254,8 @@ fn machine_and_program() -> Record {
         }],
         timerfds: vec![timerfd()],
         tcp_sockets: vec![listener(), new_socket()],
+        tcp_connections: Vec::new(),
+        tcp_closed: Vec::new(),
         epolls: vec![
             Epoll { number: 1, user: 0 },
             Epoll {
@@ -1323,6 +1326,12 @@ fn machine_and_program() -> Record {
     }
 }
 
+fn with_connections() -> Record {
+    let mut record = machine_and_program();
+    super::tcp::add(&mut record);
+    record
+}
+
 pub fn x86() -> Record {
     Record {
         x86_registers: TIDS
@@ -1334,7 +1343,7 @@ pub fn x86() -> Record {
                 extended: Bytes((0..832 / thread).map(|at| at as u8).collect()),
             })
             .to_vec(),
-        ..machine_and_program()
+        ..with_connections()
     }
 }
 
@@ -1352,7 +1361,7 @@ pub fn aarch64() -> Record {
                 fpcr: 0x20,
             })
             .to_vec(),
-        ..machine_and_program()
+        ..with_connections()
     }
 }
 

@@ -15,8 +15,8 @@ use epitaph_boot::elf::Machine;
 use handover::{
     parts::{
         self, Call, Descriptor, Descriptors, Dump, End, Ended, File, First, Gone, Handler,
-        Handlers, Holder, Life, Like, Nameless, News, Phase, Place, Places, Sleeping, Timer,
-        TimerClock, TimerTells, To, Usage, Waiting, Worker,
+        Handlers, Holder, Life, Like, Nameless, News, Phase, Place, Places, Sleeping, TcpLife,
+        Timer, TimerClock, TimerTells, To, Usage, Worker,
     },
     Bytes, Record,
 };
@@ -30,7 +30,10 @@ use crate::{
     arch::{CurrentArch, Debug, Registers, TrapFrame, User, UserFrame},
     epoll::{self, Control, Epoll},
     eventfd::EventFd,
-    inet::{tcp::TcpSocket, Family, Owner},
+    inet::{
+        tcp::{Data, SendFlags, TcpSocket},
+        Family, Owner,
+    },
     kexec::{
         kept::has_frames,
         programs::{Holding, Programs},
@@ -234,7 +237,28 @@ fn add_sockets(files: &FdTable) -> TestResult {
     });
     let place = SocketAddr::from((Ipv6Addr::LOCALHOST, 0));
     socket.bind(place).map_err(|_| "no address")?;
-    new(Family::V6).map(drop)
+    new(Family::V6)?;
+
+    // Two clients of a listener, whose ends are in its queue with what the
+    // clients sent. All go away without a trace.
+    let without_trace = |socket: &TcpSocket| {
+        socket.set_options(|options| options.common.linger = Some(0));
+    };
+    let listener = new(Family::V4)?;
+    without_trace(&listener);
+    let listens = listener.listen(5);
+    listens.map_err(|_| "it does not listen")?;
+    let port = listener.local_address().port();
+    let place = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    for sent in [70_000, 9] {
+        let client = new(Family::V4)?;
+        without_trace(&client);
+        client.connect(place, false).map_err(|_| "no connection")?;
+        let bytes = &stream().repeat(8)[..sent];
+        let count = client.send(Data::Slice(bytes), SendFlags::default(), true);
+        check(count == Ok(sent), "a client has no room for its bytes")?;
+    }
+    Ok(())
 }
 
 const IN: u32 = EpollFlags::EPOLLIN.0;
@@ -738,21 +762,41 @@ fn in_order(record: &Record) -> Record {
     let own = record.pipes.iter_mut().map(|one| &mut one.number);
     own.for_each(|number| of_all(&mut pipes, number));
     record.pipes.sort_unstable_by_key(|one| one.number);
-    let of_pipes = Holder::pipe(0).kind;
-    let own = record.waiting.iter_mut().map(|one| &mut one.holder);
-    own.filter(|holder| holder.kind == of_pipes)
-        .for_each(|holder| pipes.put(&mut holder.number));
-    let place = |one: &Waiting| (one.holder.kind, one.holder.number, one.part);
-    record.waiting.sort_unstable_by_key(place);
     let own = record.eventfds.iter_mut().map(|one| &mut one.number);
     own.for_each(|number| of_all(&mut eventfds, number));
     record.eventfds.sort_unstable_by_key(|one| one.number);
     let own = record.timerfds.iter_mut().map(|one| &mut one.number);
     own.for_each(|number| of_all(&mut timerfds, number));
     record.timerfds.sort_unstable_by_key(|one| one.number);
+    // Those in the queues of listeners have no file.
+    let place = |number: u32| tcp_sockets.0.iter().position(|old| *old == number);
+    (record.tcp_sockets).sort_by_key(|one| place(one.number));
+    for socket in &mut record.tcp_sockets {
+        if let TcpLife::Listens(listener) = &mut socket.life {
+            let queue = listener.queue.iter_mut();
+            queue.for_each(|number| tcp_sockets.put(number));
+        }
+    }
     let own = record.tcp_sockets.iter_mut().map(|one| &mut one.number);
     own.for_each(|number| of_all(&mut tcp_sockets, number));
     record.tcp_sockets.sort_unstable_by_key(|one| one.number);
+    for connection in &mut record.tcp_connections {
+        tcp_sockets.put(&mut connection.socket);
+        // It is that of the look.
+        connection.at = 0;
+    }
+    record
+        .tcp_connections
+        .sort_unstable_by_key(|one| one.socket);
+    for part in &mut record.waiting {
+        let number = part.holder.number;
+        if part.holder == Holder::pipe(number) {
+            pipes.put(&mut part.holder.number);
+        } else if part.holder == Holder::connection(number) {
+            tcp_sockets.put(&mut part.holder.number);
+        }
+    }
+    (record.waiting).sort_unstable_by_key(|one| (one.holder.kind, one.holder.number, one.part));
     for file in &mut record.files {
         if let To::Node(node) = &mut file.to {
             credentials.put(&mut node.opener);
@@ -889,6 +933,10 @@ fn is_same(holding: &Holding, record: &Record) -> TestResult {
         (again.eventfds == record.eventfds, "other eventfds"),
         (again.timerfds == record.timerfds, "other timerfds"),
         (again.tcp_sockets == record.tcp_sockets, "other TCP sockets"),
+        (
+            again.tcp_connections == record.tcp_connections,
+            "other connections",
+        ),
         (again.epolls == record.epolls, "other epolls"),
         (again.interests == record.interests, "other files in epolls"),
         (again.spaces == record.spaces, "another address space"),
@@ -1113,7 +1161,10 @@ pub fn a_family_comes_back() -> TestResult {
     });
     let result = arrived.and_then(|(arrived, mut next)| {
         let entered = arrived.enter(&record, &mut next.files);
-        let entered = entered.map_err(|_| "one has no place")?;
+        let entered = entered.map_err(|error| {
+            log!(Error, "ktest: {error}");
+            "one has no place"
+        })?;
         entered.set_timers(&record);
         let tasks = entered.threads;
         let found = FAMILY.iter().map(|pid| process::find(*pid));

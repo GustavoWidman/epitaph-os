@@ -8,7 +8,11 @@
 //! Times are in nanoseconds of the monotonic clock, unless they say
 //! otherwise. Pages and frames are numbers and not addresses.
 
+mod tcp;
+
 use alloc::vec::Vec;
+
+pub use tcp::*;
 
 use crate::{
     section::{self, Section},
@@ -57,7 +61,9 @@ sections! {
     17 Pipe "pipe" version 1,
     18 EventFd "eventfd" version 1,
     19 TimerFd "timerfd" version 1,
-    72 TcpSocket "tcp socket" version 1,
+    72 TcpSocket "tcp socket" version 2,
+    73 TcpConnection "tcp connection" version 1,
+    74 TcpClosed "closed tcp connection" version 1,
     20 Epoll "epoll" version 1,
     21 UnixSocket "UNIX socket" version 1,
     8 Credentials "credentials" version 1,
@@ -377,7 +383,8 @@ fields! {
         pub was_asked: bool,
     }
 
-    /// A socket of TCP that some file is open for.
+    /// A socket of TCP. Those that no file is open for have a connection, which
+    /// says why they are there.
     pub struct TcpSocket {
         pub number: u32,
         pub file: Nameless,
@@ -389,8 +396,9 @@ fields! {
         pub groups: Vec<u32>,
         /// What it is bound to.
         pub local: Option<Address>,
-        /// None if it is bound to an address alone, or to nothing.
-        pub hold: Option<PortHold>,
+        /// None if it is bound to an address alone, or to nothing, and for most
+        /// connections that are over.
+        pub hold: Option<PortShare>,
         /// A program chose the port and not the kernel.
         pub has_chosen_port: bool,
         pub life: TcpLife,
@@ -405,12 +413,17 @@ fields! {
         pub scope: u32,
     }
 
-    /// How a socket has its port. That stays as it was when it took the port,
-    /// whatever became of its options since.
+    /// How a socket has a port that it is bound to or listens on.
     pub struct PortHold {
         /// Its place among all that have the port. Of several that could get a
         /// packet it says who does.
         pub place: u32,
+        pub rights: PortRights,
+    }
+
+    /// Who else may have a port that somebody has. That stays as it was when the
+    /// port was taken, whatever became of the options of the socket since.
+    pub struct PortRights {
         pub user: u32,
         /// The only interface that it takes packets from, or 0.
         pub device: u32,
@@ -420,6 +433,8 @@ fields! {
     pub struct TcpListener {
         /// How many connections may wait for `accept`.
         pub backlog: u32,
+        /// The numbers of the sockets that do, the oldest first.
+        pub queue: Vec<u32>,
     }
 
     /// The options that every socket of the Internet has. Most are 0 if nobody
@@ -1133,6 +1148,15 @@ choices! {
         /// It has no connection and does not listen.
         0 => New,
         1 => Listens(TcpListener),
+        /// It has a connection, or had one.
+        2 => Connected,
+    }
+
+    pub enum PortShare {
+        /// It is in the list of those that have the port.
+        1 => Own(PortHold),
+        /// It is one of the connections that are only counted there.
+        2 => Counted(PortRights),
     }
 
     /// The numbers of `SOCK_*`.

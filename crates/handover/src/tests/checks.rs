@@ -200,12 +200,14 @@ fn files_go_on_without_a_program() {
     };
     assert_eq!(without(|_| {}), Ok(()));
     let wrong = |change| without(change).unwrap_err();
-    let of_a_program: [fn(&mut Record); 12] = [
+    let of_a_program: [fn(&mut Record); 14] = [
         |record| record.spaces = sample::x86().spaces,
         |record| record.pipes = sample::x86().pipes,
         |record| record.eventfds = sample::x86().eventfds,
         |record| record.timerfds = sample::x86().timerfds,
         |record| record.tcp_sockets = sample::x86().tcp_sockets,
+        |record| record.tcp_connections = sample::x86().tcp_connections,
+        |record| record.tcp_closed = sample::x86().tcp_closed,
         |record| record.waiting = sample::x86().waiting,
         |record| record.epolls = sample::x86().epolls,
         |record| record.interests = sample::x86().interests,
@@ -345,7 +347,8 @@ fn a_clock_goes_on() {
 fn without_sockets(record: &mut Record) {
     record.unix_sockets.clear();
     record.messages.clear();
-    record.waiting.truncate(1);
+    let has_socket = |one: &Waiting| one.holder == Holder::unix(one.holder.number);
+    record.waiting.retain(|one| !has_socket(one));
 }
 
 /// The first process and two more, whose parents these are.
@@ -548,6 +551,10 @@ fn epolls_may_be_in_one_another_so_deep() {
             record.leases.clear();
             record.watches.clear();
             record.heard.clear();
+            record.tcp_connections.clear();
+            record
+                .waiting
+                .retain(|at| at.holder != Holder::connection(3));
             for table in &mut record.descriptors {
                 table.descriptors.clear();
             }
@@ -1177,13 +1184,16 @@ fn a_socket_fits_its_port() {
     assert_eq!(nowhere, "tcp socket: one that listens nowhere");
     let second = |place| {
         after(move |record| {
-            let [first, second] = &mut record.tcp_sockets[..] else {
+            let [first, second, ..] = &mut record.tcp_sockets[..] else {
                 panic!("a sample with others");
             };
             second.local = first.local.clone();
             second.is_v6 = true;
             second.hold = first.hold.clone();
-            second.hold.iter_mut().for_each(|hold| hold.place = place);
+            let Some(PortShare::Own(hold)) = &mut second.hold else {
+                panic!("a sample with another port");
+            };
+            hold.place = place;
         })
     };
     assert_eq!(second(0), "fits");
@@ -1196,7 +1206,7 @@ fn a_socket_has_one_file() {
     let to = |file: usize, to: fn() -> To| after(move |record| record.files[file].to = to());
     assert_eq!(to(6, || To::TcpSocket(1)), wanted);
     assert_eq!(to(6, || To::Signals(0)), wanted);
-    let none = to(6, || To::TcpSocket(3));
+    let none = to(6, || To::TcpSocket(9));
     assert_eq!(none, "file: no such socket");
 }
 

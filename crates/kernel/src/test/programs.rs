@@ -110,6 +110,14 @@ pub(super) const TESTS: &[Test] = &[
         "what_somebody_set_up_is_named",
         network::what_somebody_set_up_is_named,
     ),
+    (
+        "connections_are_the_same_again",
+        network::connections_are_the_same_again,
+    ),
+    (
+        "closed_ones_of_a_card_do_not_go_on",
+        network::closed_ones_of_a_card_do_not_go_on,
+    ),
     ("watches_come_back", watches::watches_come_back),
     ("settings_come_back", settings::settings_come_back),
 ];

@@ -20,7 +20,7 @@ use crate::{
     eventfd::EventFd,
     exec::HOST_PERSONALITY,
     fs::places::Places,
-    inet::tcp::TcpSocket,
+    inet::tcp::{self, TcpSocket},
     inotify::Inotify,
     kexec::{
         memory::{list_of, push},
@@ -95,7 +95,7 @@ impl Behind {
             pipes: Shared::of(all().filter_map(|file| pipe::record::behind(file)))?,
             eventfds: Shared::of(all().filter_map(|file| file.ops_as()))?,
             timerfds: Shared::of(all().filter_map(|file| file.ops_as()))?,
-            tcp_sockets: Shared::of(all().filter_map(|file| file.ops_as()))?,
+            tcp_sockets: sockets(all().filter_map(|file| file.ops_as()))?,
             epolls: Shared::of(all().filter_map(|file| file.ops_as()))?,
             unix,
         })
@@ -134,15 +134,18 @@ impl Behind {
         if self.tcp_sockets.len() != 0 {
             let places = Net::INITIAL.inet.tcp.places()?;
             for (number, socket) in self.tcp_sockets.all() {
-                push(&mut record.tcp_sockets, socket.recorded(number, &places)?)?;
+                socket.record(number, &places, &self.tcp_sockets, record)?;
                 reschedule_if_needed();
             }
         }
+        record.tcp_closed = Net::INITIAL.inet.connections.recorded_closed()?;
         for (number, epoll) in self.epolls.all() {
             push(&mut record.epolls, epoll.recorded(number))?;
             add_interests(number, epoll, files, processes, &mut record.interests)?;
         }
-        unix::record::add(&unix::record::Numbers::of(files, &self.unix)?, record)
+        unix::record::add(&unix::record::Numbers::of(files, &self.unix)?, record)?;
+        record.sort_waiting();
+        Ok(())
     }
 }
 
@@ -177,6 +180,29 @@ fn add_interests(
         push(sections, section)?;
     }
     Ok(())
+}
+
+/// The sockets of TCP that go on: those `of_files`, all that have a connection,
+/// and those in the queues of one that listens, whose connection may be over.
+fn sockets(of_files: impl Iterator<Item = Arc<TcpSocket>>) -> Result<Shared<TcpSocket>, Errno> {
+    let open = Net::INITIAL.inet.connections.open()?;
+    let all = Shared::of(of_files.chain(open))?;
+    let mut queued = Vec::new();
+    for (_, socket) in all.all() {
+        for child in socket.accept_queue()? {
+            push(&mut queued, child)?;
+        }
+    }
+    match queued.is_empty() {
+        true => Ok(all),
+        false => Shared::of(all.into_all().into_iter().chain(queued)),
+    }
+}
+
+impl tcp::record::Numbers for Shared<TcpSocket> {
+    fn number_of(&self, socket: &Arc<TcpSocket>) -> Result<u32, Errno> {
+        Shared::number_of(self, socket)
+    }
 }
 
 /// What open files name, and what names them.

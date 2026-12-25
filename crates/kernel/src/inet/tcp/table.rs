@@ -8,6 +8,8 @@
 //! alone, so that nobody takes the room of the machine's connections. Past a
 //! limit a connection ends at once, as on Linux.
 
+mod record;
+
 use alloc::{boxed::Box, collections::BTreeSet, sync::Arc, vec::Vec};
 use core::{
     mem,

@@ -19,7 +19,7 @@ use crate::{
     eventfd::EventFd,
     exec::HOST_PERSONALITY,
     fs::places,
-    inet::tcp::{record::take_ports, TcpSocket},
+    inet::tcp::{record::enter, TcpSocket},
     inotify::Inotify,
     locks,
     pidfd::record::Targets,
@@ -324,10 +324,13 @@ impl Behind {
         );
         let timerfds = Numbered::of(&record.timerfds, |left| left.number, TimerFd::arrived);
         let sockets = &record.tcp_sockets;
-        let tcp_sockets = Numbered::of(sockets, |left| left.number, TcpSocket::arrived);
+        let tcp_sockets = Numbered::of(
+            sockets,
+            |left| left.number,
+            |left| TcpSocket::arrived(left, record),
+        );
         let tcp_sockets = tcp_sockets.and_then(|made| {
-            let made_ones = made.0.iter().map(|(_, socket)| socket);
-            take_ports(sockets.iter().zip(made_ones))?;
+            enter(record, &made.0)?;
             Ok(made)
         });
         let epolls = Numbered::of(
@@ -345,10 +348,12 @@ impl Behind {
         })
     }
 
-    /// Those that do not run yet.
-    pub fn into_timers(self) -> Vec<Arc<TimerFd>> {
+    /// What does not run yet: the timers, and all sockets of TCP, also those
+    /// that no file is of.
+    pub fn into_waiting(self) -> (Vec<Arc<TimerFd>>, Numbered<Arc<TcpSocket>>) {
         let timers = self.timerfds.0.into_iter();
-        timers.map(|(_, timer)| timer).collect()
+        let timers = timers.map(|(_, timer)| timer).collect();
+        (timers, self.tcp_sockets)
     }
 }
 

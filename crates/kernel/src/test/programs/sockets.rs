@@ -222,6 +222,7 @@ pub fn add(record: &mut Record, [peer, sender]: [u64; 2]) {
     };
     let own = [waiting(1, b"some and"), waiting(6, b"one")];
     record.waiting.extend(own);
+    record.sort_waiting();
 }
 
 /// Closes the sockets in `files`. One of them has a message with itself in it,

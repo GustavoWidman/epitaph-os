@@ -11,8 +11,8 @@ use crate::{
     parts::{
         Address, Clock, Contents, Countdown, Descriptors, DiskFilesystem, File, GoesOn, Gone,
         Handlers, Host, Interest, Interests, Life, Mapping, News, Owner, Phase, Pipe, Place,
-        Process, ProcessTimer, Run, RunMarks, Runs, Setting, Space, TcpLife, TcpSocket, Thread,
-        TimerClock, TimerTells, To, Worker,
+        PortShare, Process, ProcessTimer, Run, RunMarks, Runs, Setting, Space, TcpConnection,
+        TcpEnds, TcpLife, TcpSocket, TcpStage, Thread, TimerClock, TimerTells, To, Worker,
     },
     record::place_of,
     section::Section,
@@ -57,6 +57,7 @@ impl Record {
         each(&self.timerfds, |timer| check_countdown(&timer.countdown))?;
         each(&self.tcp_sockets, check_socket)?;
         self.check_ports()?;
+        self.check_connections()?;
         each(&self.handlers, check_handlers)?;
         each(&self.descriptors, |table| self.check_descriptors(table))?;
         let is_first = |first: &Process| first.pid == 1 && !matches!(first.life, Life::Ended(_));
@@ -92,6 +93,8 @@ impl Record {
             && self.eventfds.is_empty()
             && self.timerfds.is_empty()
             && self.tcp_sockets.is_empty()
+            && self.tcp_connections.is_empty()
+            && self.tcp_closed.is_empty()
             && self.waiting.is_empty()
             && self.epolls.is_empty()
             && self.interests.is_empty()
@@ -118,6 +121,7 @@ impl Record {
         rising(&self.eventfds, |eventfd| eventfd.number)?;
         rising(&self.timerfds, |timerfd| timerfd.number)?;
         rising(&self.tcp_sockets, |socket| socket.number)?;
+        rising(&self.tcp_connections, |connection| connection.socket)?;
         rising(&self.epolls, |epoll| epoll.number)?;
         rising(&self.files, |file| file.number)?;
         rising(&self.credentials, |credentials| credentials.number)?;
@@ -392,7 +396,9 @@ impl Record {
         let wrong = |why: Why| why.of(TcpSocket::NAME);
         let mut places = list_of(self.tcp_sockets.len()).map_err(wrong)?;
         places.extend(self.tcp_sockets.iter().filter_map(|socket| {
-            let hold = socket.hold.as_ref()?;
+            let PortShare::Own(hold) = socket.hold.as_ref()? else {
+                return None;
+            };
             Some((socket.local.as_ref()?.port, hold.place))
         }));
         sort_by_key(&mut places, |place| *place);
@@ -402,8 +408,72 @@ impl Record {
         }
     }
 
-    /// Each has the one file that it was made with.
+    /// Whoever has a connection says so, and is there.
+    fn check_connections(&self) -> Result<(), Error> {
+        let is_connected = |socket: &&TcpSocket| matches!(socket.life, TcpLife::Connected);
+        let connected = self.tcp_sockets.iter().filter(is_connected);
+        let own = self.tcp_connections.iter().map(|at| at.socket);
+        if !connected.map(|socket| socket.number).eq(own) {
+            let why = Why::Value("not one for each socket that has one");
+            return Err(why.of(TcpConnection::NAME));
+        }
+        each(&self.tcp_connections, |connection| {
+            match &connection.stage {
+                TcpStage::Begins(handshake) => {
+                    let listener = find(&self.tcp_sockets, |at| at.number, handshake.listener);
+                    match listener.map(|listener| &listener.life) {
+                        Some(TcpLife::Listens(_)) => Ok(()),
+                        _ => Err("one that nobody listens for"),
+                    }
+                }
+                TcpStage::Open | TcpStage::Waits | TcpStage::Orphan => Ok(()),
+            }
+        })?;
+        self.check_queues()?;
+        self.check_places_of_connections()
+    }
+
+    /// Who waits for `accept` does so at one place.
+    fn check_queues(&self) -> Result<(), Error> {
+        let wrong = |why: Why| why.of(TcpSocket::NAME);
+        let queues = self.tcp_sockets.iter().filter_map(|at| match &at.life {
+            TcpLife::Listens(listener) => Some(&listener.queue),
+            TcpLife::New | TcpLife::Connected => None,
+        });
+        let count = queues.clone().map(Vec::len).sum();
+        let mut queued = list_of(count).map_err(wrong)?;
+        queued.extend(queues.flatten().copied());
+        sort_by_key(&mut queued, |number| *number);
+        let waits = |at: &&TcpConnection| at.stage == TcpStage::Waits;
+        let waiting = self.tcp_connections.iter().filter(waits);
+        match waiting.map(|at| at.socket).eq(queued) {
+            true => Ok(()),
+            false => Err(wrong(Why::Value("a queue of others than those that wait"))),
+        }
+    }
+
+    /// A segment finds one connection only.
+    fn check_places_of_connections(&self) -> Result<(), Error> {
+        let wrong = |why: Why| why.of(TcpConnection::NAME);
+        let count = self.tcp_connections.len() + self.tcp_closed.len();
+        let mut places = list_of(count).map_err(wrong)?;
+        let open = self.tcp_connections.iter();
+        places.extend(open.filter_map(|at| at.found_at.as_ref()).map(order_of));
+        places.extend(self.tcp_closed.iter().map(|at| order_of(&at.found_at)));
+        sort_by_key(&mut places, |place| *place);
+        match places.is_sorted_by(|one, next| one < next) {
+            true => Ok(()),
+            false => Err(wrong(Why::Value("two with the same addresses"))),
+        }
+    }
+
+    /// Each has the one file that it was made with, unless its connection is
+    /// there without a program.
     fn check_files_of_sockets(&self) -> Result<(), Error> {
+        let is_open = |socket: &&TcpSocket| {
+            let own = find(&self.tcp_connections, |at| at.socket, socket.number);
+            own.is_none_or(|own| own.stage == TcpStage::Open)
+        };
         let mut numbers = list_of(self.files.len()).map_err(|why| why.of(File::NAME))?;
         numbers.extend(self.files.iter().filter_map(|file| match file.to {
             To::TcpSocket(number) => Some(number),
@@ -412,7 +482,7 @@ impl Record {
         sort_by_key(&mut numbers, |number| *number);
         match numbers
             .iter()
-            .eq(self.tcp_sockets.iter().map(|at| &at.number))
+            .eq(self.tcp_sockets.iter().filter(is_open).map(|at| &at.number))
         {
             true => Ok(()),
             false => Err(Why::Value("not one file for each socket").of(File::NAME)),
@@ -726,13 +796,28 @@ fn check_socket(socket: &TcpSocket) -> Checked {
         return Err("an address of another family");
     }
     let has_port = socket.local.as_ref().is_some_and(|local| local.port != 0);
-    if has_port != socket.hold.is_some() {
-        return Err("a port that it does not have");
-    }
+    let is_right = match (&socket.life, &socket.hold) {
+        (TcpLife::Listens(_) | TcpLife::New, Some(PortShare::Counted(_))) => false,
+        (TcpLife::Listens(_) | TcpLife::New, hold) => hold.is_some() == has_port,
+        // Once its connection is over it may know its port and have it no more.
+        (TcpLife::Connected, hold) => hold.is_none() || has_port,
+    };
     match socket.life {
+        _ if !is_right => Err("a port that it does not have"),
         TcpLife::Listens(_) if !has_port => Err("one that listens nowhere"),
-        TcpLife::Listens(_) | TcpLife::New => Ok(()),
+        TcpLife::Listens(_) | TcpLife::New | TcpLife::Connected => Ok(()),
     }
+}
+
+/// What tells the place of a connection from others, with an order.
+fn order_of(ends: &TcpEnds) -> [(bool, [u8; 16], u16, u32); 2] {
+    [&ends.local, &ends.remote].map(|end| {
+        let (is_v6, host) = match end.host {
+            Host::V4([a, b, c, d]) => (false, [a, b, c, d, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            Host::V6(host) => (true, host),
+        };
+        (is_v6, host, end.port, end.scope)
+    })
 }
 
 fn check_countdown(countdown: &Countdown) -> Checked {
