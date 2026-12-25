@@ -999,7 +999,8 @@ fn idle_watch() -> TestResult {
 /// A thread that does as another one says.
 #[derive(Default)]
 struct Sleeper {
-    task: AtomicU32,
+    /// How often it was woken, with what it is to do in the lowest bits. In one
+    /// word, or one that wakes late would do what the next turn is for twice.
     turn: AtomicU32,
     queue: WaitQueue,
     /// Odd during a nap.
@@ -1012,6 +1013,7 @@ impl Sleeper {
     /// The host takes its CPU for much of the time.
     const IS_ROBBED: u32 = 2;
     const ENDS: u32 = 3;
+    const TASKS: u32 = 4;
     /// Together far more than a CPU wants between two looks at what the host
     /// took.
     const ROBS: u32 = 30;
@@ -1021,8 +1023,9 @@ impl Sleeper {
     const NAPS: u32 = 10;
 
     fn wake(&self, task: u32) {
-        self.task.store(task, Ordering::Release);
-        self.turn.fetch_add(1, Ordering::Release);
+        let last = self.turn.load(Ordering::Relaxed);
+        let next = (last - last % Sleeper::TASKS).wrapping_add(Sleeper::TASKS);
+        self.turn.store(next + task, Ordering::Release);
         self.queue.wake_one();
     }
 
@@ -1033,7 +1036,7 @@ impl Sleeper {
             last = self
                 .queue
                 .wait_until(|| turn().filter(|&turn| turn != last));
-            match self.task.load(Ordering::Acquire) {
+            match last % Sleeper::TASKS {
                 Sleeper::WAITS => (),
                 Sleeper::SLEEPS => {
                     for _ in 0..Sleeper::NAPS {
