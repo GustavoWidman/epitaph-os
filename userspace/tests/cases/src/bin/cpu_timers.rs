@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cases::cputime::{clock, clock_of, compute, CLOCK_PROCESS, CLOCK_THREAD};
+use cases::cputime::{clock, clock_of, clock_of_thread, compute, CLOCK_PROCESS, CLOCK_THREAD};
 use cases::identity::{expect, must};
 use cases::raw::{call, Sys};
 use cases::signals::{block, pending, take, take_within};
@@ -60,11 +60,6 @@ impl Drop for Timer {
     fn drop(&mut self) {
         let _ = call(Sys::timer_delete, [self.0 as u64]);
     }
-}
-
-/// The thread's clock for others, as `pthread_getcpuclockid` makes it.
-fn clock_of_thread(tid: i32) -> i32 {
-    (!tid << 3) | 6
 }
 
 /// Computes until a timer has run out.
