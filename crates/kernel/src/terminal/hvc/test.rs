@@ -221,7 +221,8 @@ fn read_at_last() -> TestResult {
 }
 
 /// The end of the machine sends more of the output than the queue has room
-/// for, and what the log says, with no interrupt and no thread of the console.
+/// for, and behind it what the log says, with no interrupt and no thread of the
+/// console.
 fn finish() -> TestResult {
     const MARK: &str = "ktest: the last words of the log";
     let mut host = Simulated::new()?;
@@ -236,10 +237,8 @@ fn finish() -> TestResult {
     let line = format!("{MARK}\r\n").into_bytes();
     let at = got.windows(line.len()).position(|part| part == line);
     let at = at.ok_or("the log was not sent")?;
-    got.drain(at..at + line.len());
-    // Other messages may have come.
-    let digits = got.into_iter().filter(u8::is_ascii_digit);
-    check(digits.take(wanted.len()).eq(wanted), "output was lost")
+    check(at >= wanted.len(), "the log came between the output")?;
+    check(got[..wanted.len()] == wanted, "output was lost")
 }
 
 /// A host that reads nothing holds up the end of the machine once, though
