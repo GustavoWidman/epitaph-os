@@ -222,6 +222,7 @@ numbers! {
     remap_file_pages 216 234
     renameat2 316 276
     request_key 249 218
+    restart_syscall 219 128
     rseq 334 293
     rt_sigaction 13 134
     rt_sigpending 127 136
