@@ -6,6 +6,7 @@
 use std::fs;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{chown, MetadataExt};
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 
@@ -15,6 +16,7 @@ use cases::identity::{become_user, expect, isolated, must};
 use cases::raw::*;
 use cases::supervise::*;
 use cases::sys::{self, Pid};
+use cases::turns::is_epitaph;
 use cases::uring::{enter, register, set_up, setup, sq, Params, Ring, Sqe};
 
 const ERANGE: i32 = 34;
@@ -538,6 +540,7 @@ fn rings() {
 
     // A poller notes its CPU each time it wakes, so this one sleeps at once.
     group.set("cpuset.cpus", "0-1");
+    let [served] = shared();
     let child = spawn_in(&group, || {
         end_with_parent();
         let params = Params {
@@ -550,9 +553,15 @@ fn rings() {
             ring.push(Sqe::nop(0));
             must(ring.enter(0, 0, enter::SQ_WAKEUP), "wake the poller");
             ring.wait();
+            served.fetch_add(1, Ordering::Relaxed);
             thread::sleep(Duration::from_millis(5));
         }
     });
+    // On Linux a poller goes to the CPU it was made for when it starts, also
+    // if the group has lost that one since. The ring names the CPU before.
+    if !is_epitaph() {
+        until_counted("the poller starts", served);
+    }
     until("the poller is on CPU 1", || polls_on(child) == Some(1));
     for cpu in [0, 1] {
         group.set("cpuset.cpus", cpu);
@@ -577,6 +586,10 @@ fn rings() {
         ring.push(Sqe::nop(0));
         if ring.flags() & sq::NEED_WAKEUP != 0 {
             must(ring.enter(0, 0, enter::SQ_WAKEUP), "wake the poller");
+        }
+        if !is_epitaph() {
+            // This poller has to have started as well.
+            ring.wait();
         }
         cpu::pin(0);
         loop {
