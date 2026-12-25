@@ -21,7 +21,7 @@ use cases::raw::{at, call, text, Sys, EAGAIN, EBUSY};
 use cases::sys;
 use disk::next::{self, say, Next};
 use disk::stay::{
-    self, compare, make, mount, unmount, Child, NODEV, NOEXEC, NOSUID, RDONLY, REMOUNT,
+    self, compare, entries, make, mount, unmount, Child, NODEV, NOEXEC, NOSUID, RDONLY, REMOUNT,
 };
 use disk::written::Rng;
 
@@ -201,31 +201,11 @@ fn lists() -> impl FnMut() {
         must(File::create(&path), &path);
     }
     let directory = must(File::open(&path), &path);
-    let read = move || {
-        let mut entries = vec![0u8; PART];
-        let args = [
-            directory.as_raw_fd() as u64,
-            entries.as_mut_ptr() as u64,
-            entries.len() as u64,
-        ];
-        let len = must(call(Sys::getdents64, args), "getdents64") as usize;
-        entries.truncate(len);
-        let mut left = &entries[..];
-        let mut names = Vec::new();
-        while !left.is_empty() {
-            let len = u16::from_ne_bytes([left[16], left[17]]) as usize;
-            let mut name = left[19..len].split(|&byte| byte == 0);
-            let name = name.next().unwrap_or_default();
-            names.push(String::from_utf8_lossy(name).into_owned());
-            left = &left[len..];
-        }
-        names
-    };
     let (mut number, mut all) = (0, Vec::new());
     move || {
         number += 1;
         loop {
-            let names = read();
+            let names = entries(&directory, PART);
             let is_over = names.is_empty();
             all.extend(names);
             if number <= KERNELS || is_over {

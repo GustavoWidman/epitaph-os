@@ -4,7 +4,8 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, File};
+use std::os::fd::AsRawFd;
 
 use cases::fail;
 use cases::identity::{expect, must};
@@ -44,6 +45,27 @@ pub fn names(directory: &str) -> BTreeSet<OsString> {
     entries
         .map(|entry| must(entry, "an entry").file_name())
         .collect()
+}
+
+/// The next names in the open `directory`, as many as `room` bytes take.
+pub fn entries(directory: &File, room: usize) -> Vec<String> {
+    let mut entries = vec![0u8; room];
+    let args = [
+        directory.as_raw_fd() as u64,
+        entries.as_mut_ptr() as u64,
+        room as u64,
+    ];
+    let len = must(call(Sys::getdents64, args), "getdents64") as usize;
+    let mut left = &entries[..len];
+    let mut names = Vec::new();
+    while !left.is_empty() {
+        let len = u16::from_ne_bytes([left[16], left[17]]) as usize;
+        let mut name = left[19..len].split(|&byte| byte == 0);
+        let name = name.next().unwrap_or_default();
+        names.push(String::from_utf8_lossy(name).into_owned());
+        left = &left[len..];
+    }
+    names
 }
 
 /// Has the caller ask others and answer. Its children do so from the start.
