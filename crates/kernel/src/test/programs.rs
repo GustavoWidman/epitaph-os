@@ -3,6 +3,7 @@
 
 mod network;
 mod process;
+mod settings;
 
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::{iter, ops::Range};
@@ -74,6 +75,7 @@ pub(super) const TESTS: &[Test] = &[
         "what_somebody_set_up_is_named",
         network::what_somebody_set_up_is_named,
     ),
+    ("settings_come_back", settings::settings_come_back),
 ];
 
 fn machine() -> Record {

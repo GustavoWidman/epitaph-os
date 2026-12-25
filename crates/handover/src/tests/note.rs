@@ -1,5 +1,5 @@
 use crate::{
-    note::{check, Accepts, Unfit, VDSO_DATA},
+    note::{check, has_setting, Accepts, Unfit, VDSO_DATA},
     parts::{Aarch64Registers, Clock, X86Registers, READS},
     section::{Reads, Section},
 };
@@ -114,4 +114,20 @@ fn each_vdso_counts() {
         why,
         "it reads the vDSO's data page 2 to 4, and this kernel writes 1"
     );
+}
+
+#[test]
+fn a_setting_goes_by_its_whole_path() {
+    let paths = b"kernel/sem\nvm/dirty_bytes\n\0\0";
+    assert!(has_setting(paths, b"kernel/sem"));
+    assert!(has_setting(paths, b"vm/dirty_bytes"));
+    for path in [
+        &b"kernel/se"[..],
+        b"sem",
+        b"dirty_bytes",
+        b"vm/dirty_bytes_",
+    ] {
+        assert!(!has_setting(paths, path));
+        assert!(!has_setting(&[], path));
+    }
 }

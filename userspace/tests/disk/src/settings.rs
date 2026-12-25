@@ -1,0 +1,68 @@
+//! Values under `/proc/sys` that go on under the next kernel.
+
+use std::fs;
+
+use cases::fail;
+use cases::identity::{expect, must};
+use cases::raw::EBUSY;
+
+use crate::next::{self, with_proc};
+
+/// One of each sort: a number, several, a name with a space, one in a file whose
+/// writes go on where the last ended, a limit of the user namespace, one of the
+/// network, and one that takes another to zero.
+const VALUES: [(&str, &str); 7] = [
+    ("fs/pipe-max-size", "524288"),
+    ("kernel/core_pattern", "/tmp/core of %e"),
+    ("kernel/modprobe", "/bin/another"),
+    ("kernel/sem", "250\t32000\t100\t200"),
+    ("net/ipv4/tcp_keepalive_time", "100"),
+    ("user/max_net_namespaces", "77"),
+    ("vm/dirty_bytes", "8388608"),
+];
+
+/// Seconds that run down, more than any test takes.
+const WATCHDOG: &str = "kernel/epitaph_watchdog";
+const LONG: u64 = 100_000;
+
+/// The build with the feature `handover` does not say that it knows this one.
+const UNKNOWN: &str = "net/ipv4/tcp_rfc1337";
+
+fn read(path: &str) -> String {
+    let text = must(fs::read_to_string(format!("/proc/sys/{path}")), path);
+    text.trim_end().to_string()
+}
+
+fn write(path: &str, value: &str) {
+    must(fs::write(format!("/proc/sys/{path}"), value), path);
+}
+
+pub fn change() {
+    with_proc(|| {
+        for (path, value) in VALUES {
+            expect(read(path) != value, true, "a value of the test's own");
+            write(path, value);
+        }
+        write(WATCHDOG, &LONG.to_string());
+    });
+}
+
+pub fn check() {
+    with_proc(|| {
+        for (path, value) in VALUES {
+            expect(read(path), value.to_string(), path);
+        }
+        expect(read("vm/dirty_ratio"), "0".to_string(), "vm/dirty_ratio");
+        let left = must(read(WATCHDOG).parse::<u64>(), WATCHDOG);
+        if !(LONG / 2..=LONG).contains(&left) {
+            fail(format!("the watchdog has {left} s"));
+        }
+    });
+}
+
+/// A changed setting that the next kernel does not know stands in the way.
+pub fn refuse() {
+    with_proc(|| write(UNKNOWN, "1"));
+    expect(next::reboot(), Err(EBUSY), "leaving an unknown setting");
+    with_proc(|| write(UNKNOWN, "0"));
+}

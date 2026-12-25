@@ -22,6 +22,7 @@ use cases::signals::{self, Taken};
 use cases::sys;
 use disk::kexec::CMD_KEXEC;
 use disk::next::{self, say, with_proc, Look, Next, INIT};
+use disk::settings;
 use disk::written::PAGE;
 
 /// How many kernels it goes on under.
@@ -55,9 +56,12 @@ fn go_on() -> ! {
         next.load(number);
         if number == 1 {
             refuse();
+            settings::refuse();
+            settings::change();
         }
         state.pass_to_next(number);
         next::look_at_count(number);
+        settings::check();
         say(&format!("goes on under kernel {number}"));
     }
     // That kernel leaves the one after it no page more than it counted.

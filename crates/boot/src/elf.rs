@@ -27,6 +27,9 @@ pub const NOTE_BOOT_VERSION: u32 = 1;
 /// The type of the note that says which programs of another kernel go on under
 /// this one. The `handover` crate has what it holds.
 pub const NOTE_HANDOVER: u32 = 2;
+/// The type of the note with the paths below `/proc/sys` that the kernel sets as
+/// another one had them, as the `handover` crate reads them.
+pub const NOTE_SETTINGS: u32 = 3;
 
 /// A note in a kernel's file. Who starts the kernel cannot ask it once it
 /// runs.
@@ -558,6 +561,6 @@ mod tests {
         let notes = [&first[..], &second[..]].concat();
         assert_eq!(note_in(&notes, NOTE_HANDOVER), Some(&first[20..]));
         assert_eq!(note_in(&notes, NOTE_BOOT_VERSION), Some(&second[20..]));
-        assert_eq!(note_in(&notes, 3), None);
+        assert_eq!(note_in(&notes, NOTE_SETTINGS), None);
     }
 }

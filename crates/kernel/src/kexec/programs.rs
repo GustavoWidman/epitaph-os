@@ -48,11 +48,18 @@ const READING: u64 = 5;
 /// How many pages a kernel takes to make the programs in `record`, which has
 /// been read.
 pub fn pages_to_make(record: &Record) -> u64 {
+    // The stack, and what the kernel and the CPU keep of the thread.
+    let thread = (TASK_STACK_PAGES as u64 + 3) * PAGE;
+    let process = 16 * PAGE;
+    // A process of the kernel's own sets them.
+    let settings = match record.settings.is_empty() {
+        true => 0,
+        false => thread + process,
+    };
     let bytes = record.bytes_to_go_on(&Costs {
-        once: 64 * PAGE,
-        // The stack, and what the kernel and the CPU keep of the thread.
-        thread: (TASK_STACK_PAGES as u64 + 3) * PAGE,
-        process: 16 * PAGE,
+        once: 64 * PAGE + settings,
+        thread,
+        process,
         mapping: 256,
         file: 1024,
         descriptor: 40,

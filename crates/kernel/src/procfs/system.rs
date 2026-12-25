@@ -111,7 +111,7 @@ pub(super) static PRESSURE: Table = Table {
     ],
 };
 
-static SYS: Table = Table {
+pub(super) static SYS: Table = Table {
     id: 2,
     entries: &[
         ("fs", Entry::Dir(&SYS_FS)),

@@ -108,6 +108,13 @@ static HANDOVER_NOTE: Note<handover::note::Accepts> = Note::new(
     handover::note::Accepts::new(epitaph_boot::map::FRAME_NOTE_SIZE as u32),
 );
 
+/// Tells it which settings of the last kernel this one takes.
+#[cfg(target_os = "none")]
+#[used]
+#[unsafe(link_section = ".note.epitaph")]
+static SETTINGS_NOTE: Note<[u8; procfs::settings::PATHS.len()]> =
+    Note::new(epitaph_boot::elf::NOTE_SETTINGS, procfs::settings::PATHS);
+
 /// The kernel's high entry. The loader jumps to `_start` with the
 /// direct-map address of the boot info; `_start` switches to the boot stack
 /// and calls this.

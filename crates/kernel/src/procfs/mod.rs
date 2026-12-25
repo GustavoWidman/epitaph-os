@@ -14,6 +14,7 @@ pub mod mounts;
 mod next_id;
 mod pid;
 mod recent;
+pub mod settings;
 mod system;
 mod text;
 mod thread;
@@ -606,6 +607,33 @@ impl Node {
         Ok(())
     }
 
+    /// Has the setting take what `opener` writes.
+    fn set(self, opener: &Opener, offset: u64, buf: &[u8]) -> Result<()> {
+        match self {
+            Node::File(File::System {
+                write: Some(write), ..
+            })
+            | Node::File(File::Private { write, .. } | File::Trigger { write, .. }) => write(buf),
+            Node::File(File::Command { which, .. }) => {
+                which.write(offset, buf);
+                Ok(())
+            }
+            Node::File(File::NextId { whose, .. }) => whose.set(buf),
+            Node::File(File::Name { which, .. }) => which(&UtsNs::current()).set_line(buf),
+            Node::File(File::NetSetting { write, .. }) => write(opener.net()?, buf),
+            Node::File(File::Conf(family, whose, at)) => {
+                conf::write(opener.net()?, family, whose, at, buf)
+            }
+            Node::File(File::Limit { kind, .. }) => {
+                let limit = number::int(number::trimmed(buf)?)?;
+                let limit = u32::try_from(limit).map_err(|_| Errno::EINVAL)?;
+                opener.cred.user_ns.set_limit(kind, limit);
+                Ok(())
+            }
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
     /// The text of any other file, with processes as `view` numbers them.
     fn text(self, view: &PidNs, opener: &Opener) -> Result<Vec<u8>> {
         match self {
@@ -796,10 +824,7 @@ impl Inode for ProcInode {
             inode: self.clone(),
             text: Text::new(cred),
             seen: AtomicU64::new(self.node.changes()),
-            opener: Opener {
-                cred: process::cred(),
-                net: self.node.is_of_net().then(|| Net::clone(&Net::current())),
-            },
+            opener: Opener::of_caller(self.node),
         })))
     }
 
@@ -1064,6 +1089,14 @@ struct Opener {
 }
 
 impl Opener {
+    /// The caller, who opens `node`.
+    fn of_caller(node: Node) -> Self {
+        Self {
+            cred: process::cred(),
+            net: node.is_of_net().then(|| Net::clone(&Net::current())),
+        }
+    }
+
     fn net(&self) -> Result<&Net> {
         self.net.as_ref().ok_or(Errno::EINVAL)
     }
@@ -1146,25 +1179,6 @@ impl FileOps for Opened {
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize> {
         self.check_setter()?;
         match self.inode.live()? {
-            Node::File(File::System {
-                write: Some(write), ..
-            })
-            | Node::File(File::Private { write, .. } | File::Trigger { write, .. }) => write(buf)?,
-            Node::File(File::Command { which, .. }) => {
-                which.write(offset, buf);
-                self.text.invalidate();
-            }
-            Node::File(File::NextId { whose, .. }) => whose.set(buf)?,
-            Node::File(File::Name { which, .. }) => which(&UtsNs::current()).set_line(buf)?,
-            Node::File(File::NetSetting { write, .. }) => write(self.opener.net()?, buf)?,
-            Node::File(File::Conf(family, whose, at)) => {
-                conf::write(self.opener.net()?, family, whose, at, buf)?
-            }
-            Node::File(File::Limit { kind, .. }) => {
-                let limit = number::int(number::trimmed(buf)?)?;
-                let limit = u32::try_from(limit).map_err(|_| Errno::EINVAL)?;
-                self.opener.cred.user_ns.set_limit(kind, limit);
-            }
             Node::File(File::Pid(pid, file)) => {
                 let writing = pid::Writing {
                     opener: &self.opener.cred,
@@ -1172,7 +1186,12 @@ impl FileOps for Opened {
                 };
                 pid::write(pid, file, buf, writing)?;
             }
-            _ => return Err(Errno::EINVAL),
+            node => {
+                settings::write(node, &self.opener, offset, buf)?;
+                if matches!(node, Node::File(File::Command { .. })) {
+                    self.text.invalidate();
+                }
+            }
         }
         Ok(buf.len())
     }

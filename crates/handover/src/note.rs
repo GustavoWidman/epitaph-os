@@ -83,6 +83,13 @@ impl Accepts {
     }
 }
 
+/// Whether a kernel sets the file at `path` below `/proc/sys` as another one had
+/// it. Its file has a note of its own with the `paths` of all, each with a newline
+/// after it, and zeroes up to the next word.
+pub fn has_setting(paths: &[u8], path: &[u8]) -> bool {
+    paths.split(|&byte| byte == b'\n').any(|own| own == path)
+}
+
 /// Why programs cannot go on under another kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unfit {
