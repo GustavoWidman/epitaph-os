@@ -53,7 +53,7 @@ pub fn reboot() -> Result<u64, i32> {
     call(Sys::reboot, [0xfee1_dead, 672_274_793, CMD_KEXEC])
 }
 
-fn command_line() -> String {
+pub fn command_line() -> String {
     with_proc(|| must(fs::read_to_string("/proc/cmdline"), "the command line"))
 }
 
@@ -94,21 +94,25 @@ impl Next {
 
 /// An archive of the `builds`, of `init` and of the directories to mount on.
 fn archive(builds: [&str; 2], init: &str) -> Vec<u8> {
-    const DIRECTORY: u32 = 0o040755;
-    const PROGRAM: u32 = 0o100755;
-    let mut archive = Vec::new();
     let read = |path: &str| must(fs::read(path), path);
     let [first, second] = builds.map(read);
     let init = read(init);
-    let entries: [(&str, u32, &[u8]); 6] = [
-        ("dev", DIRECTORY, &[]),
-        ("proc", DIRECTORY, &[]),
-        (&BUILDS[0][1..], PROGRAM, &first),
-        (&BUILDS[1][1..], PROGRAM, &second),
-        (&INIT[1..], PROGRAM, &init),
-        ("TRAILER!!!", 0, &[]),
-    ];
-    for (number, (name, mode, data)) in entries.into_iter().enumerate() {
+    archive_of(&[(BUILDS[0], &first), (BUILDS[1], &second), (INIT, &init)])
+}
+
+/// An archive of the directories to mount on and of `files`, which have paths
+/// from the root and may run.
+pub fn archive_of(files: &[(&str, &[u8])]) -> Vec<u8> {
+    const DIRECTORY: u32 = 0o040755;
+    const PROGRAM: u32 = 0o100755;
+    let mut archive = Vec::new();
+    let directories = ["dev", "proc"].map(|name| (name, DIRECTORY, &[][..]));
+    let files = files
+        .iter()
+        .map(|(path, data)| (&path[1..], PROGRAM, *data));
+    let end = [("TRAILER!!!", 0, &[][..])];
+    let entries = directories.into_iter().chain(files).chain(end);
+    for (number, (name, mode, data)) in entries.enumerate() {
         let (len, name_len) = (data.len() as u32, name.len() as u32 + 1);
         archive.extend(b"070701");
         for field in [

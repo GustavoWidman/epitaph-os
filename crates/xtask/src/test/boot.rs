@@ -14,9 +14,9 @@ use super::build::{
 };
 use super::catalog::{
     Boot, BootKind, Image, Kernel, CONSOLE_TEST, DAMAGE_TEST, DISKS_TEST, FAMILY_TEST,
-    FULL_STORE_TEST, KEXEC_DISKS, NO_SCREEN, PROGRAM_TEST, RESTART_TEST, SCREEN_PANIC,
-    SHUTDOWN_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB,
-    SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, XFSTESTS_DISKS,
+    FULL_STORE_TEST, KEXEC_APART, KEXEC_DISKS, MEMORY_FILES_TEST, NO_SCREEN, PROGRAM_TEST,
+    RESTART_TEST, SCREEN_PANIC, SHUTDOWN_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
+    SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, XFSTESTS_DISKS,
 };
 use super::expect::{Script, Step};
 use super::hang;
@@ -204,7 +204,7 @@ fn run_once(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
 /// Whether the test `name` of the kexec boot is not of the machine that the
 /// others look at.
 fn has_own_machine(name: &str) -> bool {
-    [DAMAGE_TEST, PROGRAM_TEST, FAMILY_TEST, DISKS_TEST].contains(&name)
+    KEXEC_APART.contains(&name)
 }
 
 /// Runs the tests of the kexec boot that have a machine of their own after
@@ -221,11 +221,12 @@ fn run_kexec_apart(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         false => run_once(&ordinary, work_dir, log),
     };
     type Run = fn(&Boot, &Path, &Path) -> Result<(), String>;
-    let runs: [(&str, Run); 4] = [
+    let runs: [(&str, Run); 5] = [
         (DAMAGE_TEST, run_damaged),
         (PROGRAM_TEST, run_program),
         (FAMILY_TEST, run_family),
         (DISKS_TEST, run_disks_again),
+        (MEMORY_FILES_TEST, run_memory_files),
     ];
     for (name, run) in runs {
         if report.interrupted || !boot.expected.iter().any(|it| it == name) {
@@ -325,6 +326,14 @@ fn run_disks_again(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), Strin
     ];
     let mut filesystems = filesystems.into_iter();
     filesystems.try_for_each(|(device, start)| disk::fsck_at(&image(device), start * MIB))
+}
+
+/// Has the files of an initramfs go on under one kernel after another. The
+/// first process of each looks at them.
+fn run_memory_files(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const DONE: &str = "kexec: the files went on under 6 kernels";
+    let options = "init=/libexec/files_stay panic=1";
+    run_until(boot, options, DONE, work_dir, log).map(drop)
 }
 
 /// Boots `boot` with the `options` until it prints `last`, and returns what
