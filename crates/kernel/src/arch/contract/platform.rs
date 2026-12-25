@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 
 use crate::{
     acpi::{Fadt, Madt},
-    irq::Msi,
+    irq::{LineHandler, Msi},
     time::Instant,
 };
 
@@ -59,6 +59,19 @@ pub trait Platform {
     /// kernel number. Each comes with the slot `irq::dispatch` runs when it
     /// arrives.
     fn allocate_msi(requester_id: u32, cpus: &[usize]) -> Result<Vec<(Msi, usize)>, &'static str>;
+
+    /// What Linux calls the interrupt controller that the lines end at.
+    const LINE_CONTROLLER: &'static str;
+
+    /// Has `handler` run on the first CPU while the PCI interrupt pin `pin`
+    /// of a root's bus is up, which is one of four. `line` is what the
+    /// firmware says of where it leads. Others may share it.
+    fn serve_pin(
+        pin: u8,
+        line: u8,
+        device: &'static str,
+        handler: LineHandler,
+    ) -> Result<(), &'static str>;
 
     /// Orders this CPU's earlier stores to memory before its next store
     /// to a device register, such as the doorbell that tells a device to

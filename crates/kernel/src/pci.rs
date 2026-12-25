@@ -1,6 +1,6 @@
 //! PCI: configuration space through the ACPI MCFG windows, bus
 //! enumeration, memory BARs as the firmware assigned them, capabilities and
-//! interrupts by message, MSI-X or else MSI.
+//! interrupts, by message, MSI-X or else MSI, or by a pin.
 //!
 //! The firmware has already assigned every BAR, so the kernel only reads
 //! them. Each bus's configuration space is mapped, 1 MiB at a time, the
@@ -12,7 +12,8 @@ use spin::Once;
 
 use crate::{
     acpi::{self, EcamWindow},
-    irq::{self, Handler, Msi},
+    arch::{CurrentArch, Platform},
+    irq::{self, Handler, LineHandler, Msi},
     log,
     mm::{paging::map_mmio, PhysAddr},
     mmio::{self, Registers},
@@ -32,6 +33,7 @@ const SECONDARY_BUS: u16 = 0x19;
 const CAPABILITIES: u16 = 0x34;
 const SUBSYSTEM: u16 = 0x2c;
 const INTERRUPT_LINE: u16 = 0x3c;
+const INTERRUPT_PIN: u16 = 0x3d;
 const COMMAND_IO: u16 = 1 << 0;
 const COMMAND_MEMORY: u16 = 1 << 1;
 const COMMAND_BUS_MASTER: u16 = 1 << 2;
@@ -124,6 +126,9 @@ pub struct Function {
     /// The function that bridges to its bus, unless that is a root's.
     pub bridge: Option<Address>,
     pub regions: [Region; BARS],
+    /// Its device number and those of the bridges above it, added up without
+    /// the carry.
+    places: u8,
     /// Whether it might reach memory when it was found, before anything here
     /// changed that.
     pub was_bus_master: bool,
@@ -155,6 +160,7 @@ impl Function {
             config_len: CONFIG_SMALL,
             bridge: None,
             regions: [Region::default(); BARS],
+            places: 31,
             was_bus_master: true,
             config: PhysAddr::new(config.address(0)).to_virt().as_u64() as usize,
         }
@@ -190,7 +196,7 @@ impl Function {
     }
 
     /// Turns on memory decoding and bus mastering, so the device answers
-    /// at its BARs and may reach memory, with legacy interrupts off.
+    /// at its BARs and may reach memory, with its interrupt pin off.
     pub fn enable(&self) {
         let command = self.read16(COMMAND);
         self.write16(
@@ -238,6 +244,33 @@ impl Function {
     /// The line of its legacy interrupt, as the firmware set it.
     pub fn interrupt_line(&self) -> u8 {
         self.read8(INTERRUPT_LINE)
+    }
+
+    /// Which of the four interrupt pins of the root's bus its own leads to, if
+    /// it has one. Each bus on the way turns them by the place of a device.
+    fn root_pin(&self) -> Option<u8> {
+        let pin = self.read8(INTERRUPT_PIN).checked_sub(1)?;
+        (pin < 4).then(|| pin.wrapping_add(self.places) % 4)
+    }
+
+    /// Has `handler` run on the first CPU while the function has its interrupt
+    /// pin up. It runs for other functions as well, as these share where their
+    /// pins lead.
+    pub fn interrupt_by_pin(
+        &self,
+        device: &'static str,
+        handler: LineHandler,
+    ) -> Result<(), &'static str> {
+        let pin = self.root_pin().ok_or("no interrupt pin")?;
+        CurrentArch::serve_pin(pin, self.interrupt_line(), device, handler)?;
+        self.write16(COMMAND, self.read16(COMMAND) & !COMMAND_INTX_DISABLE);
+        Ok(())
+    }
+
+    /// Turns its interrupt pin off. One that stays up without a handler would
+    /// cost the others their line.
+    fn quiet_pin(&self) {
+        self.write16(COMMAND, self.read16(COMMAND) | COMMAND_INTX_DISABLE);
     }
 
     /// Keeps what its registers say it is. That never changes, and each read
@@ -459,9 +492,9 @@ impl Function {
 pub fn functions() -> Vec<Function> {
     let mut found = Vec::new();
     for window in WINDOWS.get().into_iter().flatten() {
-        let mut buses = alloc::vec![(window.first_bus, None)];
+        let mut buses = alloc::vec![(window.first_bus, None, 0u8)];
         let mut seen = [false; 256];
-        while let Some((bus, bridge)) = buses.pop() {
+        while let Some((bus, bridge, places)) = buses.pop() {
             if core::mem::replace(&mut seen[usize::from(bus)], true) {
                 continue;
             }
@@ -480,6 +513,8 @@ pub fn functions() -> Vec<Function> {
                         continue;
                     };
                     found_function.bridge = bridge;
+                    found_function.places = places.wrapping_add(device);
+                    found_function.quiet_pin();
                     found_function.find_regions();
                     let header = found_function.read8(HEADER_TYPE);
                     if found_function.is_bridge() {
@@ -491,7 +526,7 @@ pub fn functions() -> Vec<Function> {
                             // kernel before this one took it away. Without it
                             // nothing behind the bridge reaches memory.
                             found_function.enable();
-                            buses.push((secondary, Some(address)));
+                            buses.push((secondary, Some(address), found_function.places));
                         }
                     }
                     found.push(found_function);
@@ -537,6 +572,7 @@ fn probe(window: &EcamWindow, address: Address) -> Option<Function> {
         config_len: CONFIG_SMALL,
         bridge: None,
         regions: Default::default(),
+        places: address.device,
         was_bus_master: false,
         config,
     };

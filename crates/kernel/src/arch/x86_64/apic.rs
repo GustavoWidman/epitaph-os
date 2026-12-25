@@ -5,7 +5,7 @@
 //! MSIs, 0xf0 the local APIC timer, 0xf1 the reschedule IPI, 0xff the
 //! local APIC spurious vector.
 
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use core::{
     arch::asm,
     ops::{Range, RangeInclusive},
@@ -20,10 +20,11 @@ use super::{
 };
 use crate::{
     acpi::{IoApic, IsaOverride, Madt},
-    irq::{self, Handler, Msi},
+    irq::{self, Handler, LineHandler, Msi},
     log,
     mm::{paging::map_mmio, PhysAddr},
     mmio, percpu,
+    sync::IrqSpinLock,
 };
 
 const PIC_VECTORS: RangeInclusive<u8> = 0x20..=0x2f;
@@ -93,6 +94,8 @@ static XAPIC_BASE: AtomicUsize = AtomicUsize::new(0);
 static TIMER_TAKES_DEADLINES: AtomicBool = AtomicBool::new(false);
 static CONSOLE_VECTOR: AtomicU8 = AtomicU8::new(0);
 static LINES: Once<Lines> = Once::new();
+/// Held while an I/O APIC is told a register and then what to do with it.
+static SELECTED: IrqSpinLock<()> = IrqSpinLock::new(());
 static NEXT_MSI_VECTOR: AtomicU8 = AtomicU8::new(MSI_VECTORS.start);
 
 pub(super) fn init(madt: &Madt) {
@@ -230,8 +233,37 @@ pub(super) fn serve_line(
     handler: Handler,
 ) -> Result<(), &'static str> {
     let (input, vector) = find_line(isa_irq)?;
-    irq::serve(usize::from(vector), device, handler)?;
-    input.lead_to(vector);
+    let handler = move || {
+        handler();
+        true
+    };
+    if irq::serve(usize::from(vector), device, Box::new(handler)) {
+        input.lead_to(vector, id());
+    }
+    Ok(())
+}
+
+/// Has `handler` run on the first CPU for the PCI interrupt pins that lead to
+/// `isa_irq`, by what the firmware left in the functions' configuration.
+///
+/// The inputs of the I/O APIC that the pins have for themselves are in the
+/// byte code of ACPI, which the kernel does not run. QEMU's chipsets raise the
+/// line of a PC as well, and its tables say of the lines that pins lead to
+/// that a level raises them. Without that nothing may ever come.
+pub(super) fn serve_pin(
+    isa_irq: u8,
+    device: &'static str,
+    handler: LineHandler,
+) -> Result<(), &'static str> {
+    const UNKNOWN: &str = "no known line for the interrupt pin";
+    let (input, vector) = find_line(isa_irq).map_err(|_| UNKNOWN)?;
+    if input.signal & REDIRECT_LEVEL == 0 {
+        return Err(UNKNOWN);
+    }
+    let first = percpu::get(0).ok_or("no first CPU")?.hardware_id;
+    if irq::serve(usize::from(vector), device, handler) {
+        input.lead_to(vector, first as u32);
+    }
     Ok(())
 }
 
@@ -243,11 +275,28 @@ struct Input {
 }
 
 impl Input {
-    /// Sends what comes in to this CPU.
-    fn lead_to(&self, vector: u8) {
+    /// Sends what comes in to the CPU with the local APIC `apic_id`.
+    fn lead_to(&self, vector: u8, apic_id: u32) {
         let entry = IOREDTBL + 2 * self.number;
-        io_apic_write(self.mmio, entry + 1, id() << 24);
+        let _selected = SELECTED.lock();
+        io_apic_write(self.mmio, entry + 1, apic_id << 24);
         io_apic_write(self.mmio, entry, u32::from(vector) | self.signal);
+    }
+}
+
+/// Has the line that raises `vector` interrupt no more, on whichever CPU that
+/// was.
+fn mask_line(vector: u8) {
+    let gsi = u32::from(vector - GSI_VECTOR_BASE);
+    let io_apics = LINES.get().into_iter().flat_map(|lines| &lines.io_apics);
+    for io_apic in io_apics {
+        let input = gsi.checked_sub(io_apic.gsi_base);
+        if let Some(input) = input.filter(|&input| input < io_apic.inputs) {
+            let entry = IOREDTBL + 2 * input;
+            let _selected = SELECTED.lock();
+            let now = io_apic_read(io_apic.mmio, entry);
+            io_apic_write(io_apic.mmio, entry, now | REDIRECT_MASKED);
+        }
     }
 }
 
@@ -294,7 +343,7 @@ fn route_console() {
     match find_line(COM1_ISA_IRQ) {
         Ok((input, vector)) => {
             CONSOLE_VECTOR.store(vector, Ordering::Relaxed);
-            input.lead_to(vector);
+            input.lead_to(vector, id());
         }
         Err(why) => log!(Warning, "Epitaph serial input: {why}"),
     }
@@ -402,8 +451,8 @@ pub(super) fn handle_irq(vector: u8, user: bool) {
         return;
     } else if vector == CONSOLE_VECTOR.load(Ordering::Relaxed) {
         crate::console::on_interrupt();
-    } else {
-        irq::dispatch(usize::from(vector));
+    } else if irq::dispatch(usize::from(vector)) {
+        mask_line(vector);
     }
     acknowledge();
 }

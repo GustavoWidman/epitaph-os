@@ -4,33 +4,102 @@
 //! The architecture turns each message into an interrupt number of its own,
 //! a local APIC vector or a GIC LPI, and names it by a slot in one table of
 //! handlers. A slot's handler is set once, before the device learns the
-//! message, and is read without a lock when the interrupt arrives.
+//! message, and is read without a lock when the interrupt arrives. Devices
+//! that share a line each have a handler in the slot of the line.
 
 pub mod count;
 pub mod time;
 
 use alloc::{boxed::Box, vec::Vec};
-use core::ptr;
+use core::{
+    fmt, iter, ptr,
+    sync::atomic::{AtomicU32, Ordering::Relaxed},
+};
 
 use spin::Once;
 
 use crate::{
     arch::{Arch, Context, Cpu, CurrentArch, Platform},
-    percpu,
+    log, percpu,
     profile::{self, Interrupt, Interrupted},
 };
 
 pub type Handler = Box<dyn Fn() + Send + Sync>;
+/// One for a line, which quiets its device if the interrupt is of that and
+/// returns whether it was.
+pub type LineHandler = Box<dyn Fn() -> bool + Send + Sync>;
 
-/// How many message-signalled interrupts the kernel hands out.
+/// How many interrupts the kernel hands out by slot.
 pub const SLOTS: usize = 256;
 
 static HANDLERS: [Once<Served>; SLOTS] = [const { Once::new() }; SLOTS];
 
-struct Served {
-    handler: Handler,
-    /// The device, where the interrupt is a line of it.
-    line_of: Option<&'static str>,
+enum Served {
+    Message(Handler),
+    Line(Line),
+}
+
+struct Line {
+    first: Sharer,
+    claims: Claims,
+}
+
+/// One of the devices on a line.
+struct Sharer {
+    device: &'static str,
+    handler: LineHandler,
+    next: Once<Box<Sharer>>,
+}
+
+impl Line {
+    fn sharers(&self) -> impl Iterator<Item = &Sharer> {
+        iter::successors(Some(&self.first), |it| it.next.get().map(Box::as_ref))
+    }
+}
+
+/// The devices on it. The interrupt that turns a line off names them, which
+/// takes no memory.
+impl fmt::Display for Line {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(self.first.device)?;
+        for sharer in self.sharers().skip(1) {
+            write!(out, ", {}", sharer.device)?;
+        }
+        Ok(())
+    }
+}
+
+/// Counts the interrupts of a line that are of no device with a handler. A
+/// level that stays up for another device would keep a CPU for ever.
+struct Claims {
+    all: AtomicU32,
+    missing: AtomicU32,
+}
+
+impl Claims {
+    /// The line is hopeless when of so many interrupts all but a few are of
+    /// nobody. A device that spoke before its handler looked is no such case.
+    const WINDOW: u32 = 10_000;
+    const CLAIMED: u32 = 100;
+
+    const fn new() -> Self {
+        Self {
+            all: AtomicU32::new(0),
+            missing: AtomicU32::new(0),
+        }
+    }
+
+    /// Counts an interrupt. Returns whether the line is hopeless.
+    fn count(&self, is_claimed: bool) -> bool {
+        // One CPU serves a line.
+        let all = self.all.load(Relaxed) + 1;
+        let missing = self.missing.load(Relaxed) + u32::from(!is_claimed);
+        let is_over = all == Self::WINDOW;
+        self.all.store(if is_over { 0 } else { all }, Relaxed);
+        self.missing
+            .store(if is_over { 0 } else { missing }, Relaxed);
+        is_over && missing > Self::WINDOW - Self::CLAIMED
+    }
 }
 
 /// What a device writes to raise one interrupt: `data` to `address`.
@@ -50,36 +119,69 @@ pub fn allocate_msi(
     let cpus: Vec<usize> = targets.iter().map(|&(cpu, _)| cpu).collect();
     let vectors = CurrentArch::allocate_msi(requester_id, &cpus)?;
     for (&(_, slot), (_, handler)) in vectors.iter().zip(targets) {
-        HANDLERS[slot].call_once(|| Served {
-            handler,
-            line_of: None,
-        });
+        HANDLERS[slot].call_once(|| Served::Message(handler));
     }
     Ok(vectors.into_iter().map(|(msi, _)| msi).collect())
 }
 
-/// Has `handler` run for the interrupt `slot`, which is a line of `device`.
-pub fn serve(slot: usize, device: &'static str, handler: Handler) -> Result<(), &'static str> {
-    let mut taken = true;
-    HANDLERS[slot].call_once(|| {
-        taken = false;
-        Served {
-            handler,
-            line_of: Some(device),
-        }
+/// Has `handler` run for the interrupt `slot`, which is a line of `device`,
+/// after the handlers of those that share the line. Returns whether it is the
+/// first.
+pub fn serve(slot: usize, device: &'static str, handler: LineHandler) -> bool {
+    let mut new = Some(Sharer {
+        device,
+        handler,
+        next: Once::new(),
     });
-    match taken {
-        true => Err("the line has a handler"),
-        false => Ok(()),
+    let served = HANDLERS[slot].call_once(|| {
+        Served::Line(Line {
+            first: new.take().expect("made once"),
+            claims: Claims::new(),
+        })
+    });
+    let Served::Line(line) = served else {
+        panic!("interrupt {slot} is a message and a line");
+    };
+    if new.is_none() {
+        return true;
     }
+    let mut last = &line.first;
+    while new.is_some() {
+        last = last
+            .next
+            .call_once(|| Box::new(new.take().expect("made once")));
+    }
+    false
 }
 
-/// Runs the handler of `slot`, from the architecture's interrupt entry.
-pub fn dispatch(slot: usize) {
-    if let Some(served) = HANDLERS.get(slot).and_then(Once::get) {
-        count::of_device(slot);
-        (served.handler)();
+/// Runs the handlers of `slot`, from the architecture's interrupt entry.
+/// Returns whether that is to turn the interrupt off: it is a line that keeps
+/// coming, and no device with a handler has anything to say.
+#[must_use]
+pub fn dispatch(slot: usize) -> bool {
+    let Some(served) = HANDLERS.get(slot).and_then(Once::get) else {
+        return false;
+    };
+    count::of_device(slot);
+    let line = match served {
+        Served::Message(handler) => {
+            handler();
+            return false;
+        }
+        Served::Line(line) => line,
+    };
+    let mut is_claimed = false;
+    for sharer in line.sharers() {
+        is_claimed |= (sharer.handler)();
     }
+    let is_hopeless = line.claims.count(is_claimed);
+    if is_hopeless {
+        log!(
+            Error,
+            "Epitaph interrupt {slot} is off, as none of {line} raises it"
+        );
+    }
+    is_hopeless
 }
 
 /// Runs `handle`, which serves one interrupt that found the CPU where `from`
@@ -159,5 +261,27 @@ unsafe fn switch_stack<F: FnMut()>(handle: &mut F) {
         // the CPU's calls from outside. The stack stays 16-byte aligned.
         ptr::with_exposed_provenance_mut::<usize>(top - 8).write_volatile(handle);
         CurrentArch::call_on_stack(top - 16, enter::<F>, handle);
+    }
+}
+
+#[cfg(feature = "ktest")]
+pub(crate) mod test {
+    use super::Claims;
+    use crate::test::{check, Test, TestResult};
+
+    pub(crate) const TESTS: &[Test] = &[("unclaimed_line", unclaimed_line)];
+
+    /// A line goes off for interrupts of nobody, and not for a few of those
+    /// among others or once in a while.
+    fn unclaimed_line() -> TestResult {
+        let nobody = Claims::new();
+        let first = (1..=Claims::WINDOW).find(|_| nobody.count(false));
+        check(first == Some(Claims::WINDOW), "a storm goes on")?;
+        let shared = Claims::new();
+        let mut each = 0..2 * Claims::WINDOW;
+        check(
+            !each.any(|number| shared.count(number % 50 == 0)),
+            "a line in use went off",
+        )
     }
 }

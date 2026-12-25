@@ -2,6 +2,7 @@
 //! identify local sources, the rest name the slots of devices.
 
 use crate::{
+    arch::{CurrentArch, Platform},
     percpu::{self, MAX_CPUS},
     procfs::Lines,
 };
@@ -60,6 +61,12 @@ pub fn kicks(cpu: usize) -> u64 {
 #[cfg(feature = "ktest")]
 pub fn consoles(cpu: usize) -> u64 {
     COUNTS[cpu].hard(2)
+}
+
+/// How many interrupts of devices `cpu` took.
+#[cfg(feature = "ktest")]
+pub fn of_devices(cpu: usize) -> u64 {
+    (LOCAL.len()..HARD).map(|slot| COUNTS[cpu].hard(slot)).sum()
 }
 
 /// How many NMIs `cpu` took.
@@ -132,9 +139,11 @@ pub fn interrupts(out: &mut Lines) {
             let _ = writeln!(out, "  local  {name}");
         } else {
             let slot = i - LOCAL.len();
-            let _ = match served.and_then(|served| served.line_of) {
-                Some(device) => writeln!(out, "  IO-APIC  {device}"),
-                None => writeln!(out, "  PCI-MSI  msi-{slot}"),
+            let _ = match served {
+                Some(super::Served::Line(line)) => {
+                    writeln!(out, "  {}  {line}", CurrentArch::LINE_CONTROLLER)
+                }
+                _ => writeln!(out, "  PCI-MSI  msi-{slot}"),
             };
         }
     }

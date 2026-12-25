@@ -25,11 +25,11 @@ use epitaph_boot::{map::is_all, MEMORY_TYPE_INTERRUPT_TABLES};
 use spin::Once;
 
 use super::{
-    gic::{GICR_CTLR, GICR_CTLR_RWP},
+    gic::{GICR_CTLR, GICR_CTLR_RWP, MESSAGES},
     timer,
 };
 use crate::{
-    irq::{Msi, SLOTS},
+    irq::Msi,
     log,
     mm::{self, frame, paging::map_mmio, PhysAddr},
     mmio,
@@ -180,7 +180,7 @@ fn pending_order(id_bits: u32) -> usize {
 /// it for this one. That kernel may have used more LPIs than this one does,
 /// and the redistributors go by its number. Every such table has enough.
 fn kept_properties(propbaser: u64) -> Option<(PhysAddr, u32)> {
-    const { assert!(SLOTS + FIRST_LPI as usize <= 1 << MIN_ID_BITS) };
+    const { assert!(MESSAGES + FIRST_LPI as usize <= 1 << MIN_ID_BITS) };
     let id_bits = (propbaser & PROPBASER_ID_BITS) as u32 + 1;
     if id_bits < MIN_ID_BITS {
         return None;
@@ -430,7 +430,7 @@ pub(super) fn allocate_msi(
     let first_lpi = NEXT_LPI
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
             next.checked_add(count)
-                .filter(|&end| (end - FIRST_LPI) as usize <= SLOTS)
+                .filter(|&end| (end - FIRST_LPI) as usize <= MESSAGES)
         })
         .map_err(|_| "out of LPIs")?;
     let properties = PhysAddr::new(PROPERTIES.load(Ordering::Relaxed)).to_virt();
@@ -444,7 +444,7 @@ pub(super) fn allocate_msi(
         let lpi = first_lpi + index as u32;
         let event = first_event + index as u32;
         // SAFETY: the configuration table holds a byte for every LPI below
-        // `1 << MIN_ID_BITS`, which `SLOTS` keeps `lpi` under.
+        // `1 << MIN_ID_BITS`, which `MESSAGES` keeps `lpi` under.
         unsafe {
             properties
                 .as_ptr::<u8>()

@@ -15,10 +15,10 @@ use core::{
 
 use spin::Once;
 
-use super::gic::{self, Trigger};
+use super::gic::{self, Trigger, MESSAGES};
 use crate::{
     acpi::MsiFrame,
-    irq::{Msi, SLOTS},
+    irq::Msi,
     mm::{paging::map_mmio, PhysAddr},
     mmio, percpu,
 };
@@ -68,7 +68,7 @@ pub(super) fn init(frames: &[MsiFrame]) {
 pub(super) fn allocate_msi(cpus: &[usize]) -> Result<Vec<(Msi, usize)>, &'static str> {
     let frame = FRAME.get().ok_or("neither a GIC ITS nor a GICv2m frame")?;
     let count = u32::try_from(cpus.len()).map_err(|_| "too many MSIs")?;
-    let end = frame.spis.end.min(frame.spis.start + SLOTS as u32);
+    let end = frame.spis.end.min(frame.spis.start + MESSAGES as u32);
     let first = frame
         .next
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {

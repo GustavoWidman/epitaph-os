@@ -41,7 +41,7 @@ use core::{
 };
 
 use crate::{
-    block, cmdline, console::print_unlocked, fs::fuse, kprintln, netdev::virtio_net, power,
+    block, cmdline, console::print_unlocked, fs::fuse, irq, kprintln, netdev::virtio_net, power,
     profile, terminal::hvc, time, usb,
 };
 
@@ -76,6 +76,7 @@ const SUITES: &[(&str, &[Test])] = &[
     ("net", net::TESTS),
     ("virtio_net", virtio_net::test::TESTS),
     ("unix", unix::TESTS),
+    ("irq", irq::test::TESTS),
     ("usb", usb::TESTS),
     ("hvc", hvc::test::TESTS),
     ("fuse", fuse::test::TESTS),
