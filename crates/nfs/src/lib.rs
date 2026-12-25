@@ -6,8 +6,8 @@
 //! here panics, reads past the end or asks for memory in proportion to a
 //! number that it only claims.
 //!
-//! What goes over a connection is a row of [records](record), whose contents
-//! are in [XDR](xdr).
+//! What goes over a connection is a row of [records](record), each a call or a
+//! reply of [ONC RPC](rpc), whose contents are in [XDR](xdr).
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -15,6 +15,7 @@
 extern crate alloc;
 
 pub mod record;
+pub mod rpc;
 pub mod xdr;
 
 use alloc::collections::TryReserveError;
