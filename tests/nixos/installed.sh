@@ -130,23 +130,24 @@ to() {
     test "${PIPESTATUS[0]}" = 0
 }
 
-next() {
-    echo "$1" > $test/step
-    sync
-    echo "installed: $step passed"
-}
-
 # say WORD: that the step passed, or hangs. The service manager writes to the
-# console when that has room, and a crash leaves no time for it. So this line
-# goes there directly. stty waits until the port has sent it.
+# console when that has room. A crash leaves no time for it, and a shutdown that
+# stops the getty throws away what the port has not sent. So this line goes there
+# directly. stty waits until the port has sent it.
 say() {
     echo "installed: $step $1" > /dev/console
     stty -F /dev/console "$(stty -F /dev/console -g)"
 }
 
+# next STEP: this one passed, and STEP comes after the next start.
+next() {
+    echo "$1" > $test/step
+    sync
+    say passed
+}
+
 crash() {
     journalctl --sync
-    say passed
     echo c > /proc/sysrq-trigger
     sleep infinity
 }
