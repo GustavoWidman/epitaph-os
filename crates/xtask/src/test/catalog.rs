@@ -1050,11 +1050,12 @@ pub(super) const DISKS_TEST: &str = "kexec::disks_again";
 pub(super) const PIPELINE_TEST: &str = "kexec::pipeline";
 pub(super) const EVENT_LOOP_TEST: &str = "kexec::event_loop";
 pub(super) const TIMERS_TEST: &str = "kexec::timers";
+pub(super) const PIDFDS_TEST: &str = "kexec::pidfds";
 pub(super) const MEMORY_FILES_TEST: &str = "kexec::memory_files";
 pub(super) const MOUNTS_TEST: &str = "kexec::mounts";
 pub(super) const NETWORK_TEST: &str = "kexec::network";
 /// All of them.
-pub(super) const KEXEC_APART: [&str; 10] = [
+pub(super) const KEXEC_APART: [&str; 11] = [
     DAMAGE_TEST,
     PROGRAM_TEST,
     FAMILY_TEST,
@@ -1062,6 +1063,7 @@ pub(super) const KEXEC_APART: [&str; 10] = [
     PIPELINE_TEST,
     EVENT_LOOP_TEST,
     TIMERS_TEST,
+    PIDFDS_TEST,
     MEMORY_FILES_TEST,
     MOUNTS_TEST,
     NETWORK_TEST,
