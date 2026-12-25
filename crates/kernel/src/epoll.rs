@@ -26,6 +26,7 @@
 //! lock, which keeps interrupts off, after every few.
 
 mod list;
+pub mod record;
 mod user;
 
 use alloc::{
@@ -330,6 +331,15 @@ impl Interest {
         true
     }
 
+    /// Has the file's head call it from here on.
+    fn listen(&self) {
+        let shared = match self.flag(EpollFlags::EPOLLEXCLUSIVE) {
+            true => PollEvents::SHARED,
+            false => PollEvents(0),
+        };
+        self.head.watch(self.watcher(), self.wanted() | shared);
+    }
+
     /// It may be ready: puts it on the ready list unless it is there.
     fn stir(self: &Arc<Self>, state: &mut State) {
         state.clock += 1;
@@ -487,29 +497,8 @@ impl Epoll {
             return Err(Errno::ENOSPC);
         }
         let events = event.events | PollEvents::ERR.0 | PollEvents::HUP.0;
-        let interest = Arc::new_cyclic(|me| Interest {
-            me: me.clone(),
-            epoll: Arc::downgrade(self),
-            gate: self.gate.clone(),
-            file: Arc::downgrade(file),
-            inner: inner.as_ref().map(Arc::downgrade),
-            key,
-            head: head.clone(),
-            events: AtomicU32::new(events),
-            data: AtomicU64::new(event.data),
-            ready: Link::default(),
-            called: Link::default(),
-            is_called: AtomicBool::new(false),
-            placed: AtomicU64::new(0),
-            stirred: AtomicU64::new(0),
-        });
-        self.state.lock().interest.insert(key, interest.clone());
-        if let Some(inner) = &inner {
-            self.state.lock().inner.add(inner);
-            inner.outer.lock().add(self);
-        }
-        let watcher: Arc<dyn Watcher> = interest.clone();
-        file.on_release(watcher.clone());
+        let event = EpollEvent { events, ..event };
+        let interest = self.insert(key, file, head, event, inner.as_ref());
         // Whichever of two comes last, an interest or an epoll around its
         // epoll, sees the other here.
         let checked = match &inner {
@@ -521,17 +510,53 @@ impl Epoll {
             }
         };
         if let Err(err) = checked {
-            file.forget_release(&watcher);
+            file.forget_release(&interest.watcher());
             self.forget(&interest);
             return Err(err);
         }
-        let shared = match event.events & EpollFlags::EPOLLEXCLUSIVE.0 {
-            0 => PollEvents(0),
-            _ => PollEvents::SHARED,
-        };
-        head.watch(watcher, PollEvents(events & !PRIVATE) | shared);
-        self.check_now(&interest, file);
+        self.begin(&interest, file);
         Ok(())
+    }
+
+    /// Puts an interest in `file` among the others, which goes with the file.
+    /// It counts for the user already, and hears of no event yet.
+    fn insert(
+        self: &Arc<Self>,
+        key: Key,
+        file: &Arc<OpenFile>,
+        head: Arc<dyn PollHead>,
+        event: EpollEvent,
+        inner: Option<&Arc<Epoll>>,
+    ) -> Arc<Interest> {
+        let interest = Arc::new_cyclic(|me| Interest {
+            me: me.clone(),
+            epoll: Arc::downgrade(self),
+            gate: self.gate.clone(),
+            file: Arc::downgrade(file),
+            inner: inner.map(Arc::downgrade),
+            key,
+            head,
+            events: AtomicU32::new(event.events),
+            data: AtomicU64::new(event.data),
+            ready: Link::default(),
+            called: Link::default(),
+            is_called: AtomicBool::new(false),
+            placed: AtomicU64::new(0),
+            stirred: AtomicU64::new(0),
+        });
+        self.state.lock().interest.insert(key, interest.clone());
+        if let Some(inner) = inner {
+            self.state.lock().inner.add(inner);
+            inner.outer.lock().add(self);
+        }
+        file.on_release(interest.watcher());
+        interest
+    }
+
+    /// Has `interest` hear of what happens to `file`, and of what did.
+    fn begin(&self, interest: &Arc<Interest>, file: &OpenFile) {
+        interest.listen();
+        self.check_now(interest, file);
     }
 
     fn modify(&self, key: Key, file: &Arc<OpenFile>, event: EpollEvent) -> Result<(), Errno> {

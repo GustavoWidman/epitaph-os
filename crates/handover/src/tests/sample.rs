@@ -675,6 +675,8 @@ fn files() -> Vec<File> {
         (0o2, To::Signals(1 << 14)),
         (0o4002, To::TcpSocket(2)),
         (0o2, To::TcpSocket(1)),
+        (0o2, To::Epoll(1)),
+        (0o4002, To::Epoll(2)),
     ];
     let numbered = (1..).zip(to);
     let file = |(number, (flags, to))| File { number, flags, to };
@@ -755,6 +757,35 @@ fn mounts() -> Vec<Mount> {
             ..mount(3, 1, 7, on(1, 3))
         },
         mount(4, 1, 5, None),
+    ]
+}
+
+/// The second epoll is in the first.
+fn interests() -> Vec<Interests> {
+    let interest = |descriptor, file, events, data| Interest {
+        descriptor,
+        file,
+        events,
+        data,
+        signals_of: 0,
+    };
+    vec![
+        Interests {
+            epoll: 1,
+            interests: vec![
+                interest(3, 4, 0x19, 0xdead_beef),
+                interest(3, 10, 0x19, u64::MAX),
+                interest(9, 2, 1 << 31, 9),
+                Interest {
+                    signals_of: 2,
+                    ..interest(12, 6, 0x19, 12)
+                },
+            ],
+        },
+        Interests {
+            epoll: 2,
+            interests: vec![interest(9, 2, 0x8000_0019, 1 << 40)],
+        },
     ]
 }
 
@@ -845,7 +876,15 @@ fn machine_and_program() -> Record {
         }],
         timerfds: vec![timerfd()],
         tcp_sockets: vec![listener(), new_socket()],
+        epolls: vec![
+            Epoll { number: 1, user: 0 },
+            Epoll {
+                number: 2,
+                user: 1000,
+            },
+        ],
         files: files(),
+        interests: interests(),
         credentials: vec![Credentials {
             number: 1,
             users: [0, 1, 2, 3],

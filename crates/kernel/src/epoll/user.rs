@@ -48,6 +48,10 @@ impl User {
         user
     }
 
+    pub fn uid(&self) -> u32 {
+        self.uid
+    }
+
     /// Counts one interest more, unless the user has `limit`. Near that all
     /// CPUs are asked, one call at a time. A CPU that looked at the count when
     /// it was further away may still add its one.

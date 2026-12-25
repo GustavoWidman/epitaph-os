@@ -776,8 +776,8 @@ fn refuse() {
         ("sockets", || {
             Box::new(must(UnixStream::pair(), "two sockets"))
         }),
-        ("an epoll", || {
-            Box::new(file(call(Sys::epoll_create1, [0]), "epoll_create1"))
+        ("a pidfd", || {
+            Box::new(file(call(Sys::pidfd_open, [1, 0]), "pidfd_open"))
         }),
     ];
     for (name, open) in cases {

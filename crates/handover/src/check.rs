@@ -8,8 +8,8 @@ use crate::{
     order::sort_by_key,
     parts::{
         Address, Clock, Contents, Countdown, Descriptors, DiskFilesystem, File, GoesOn, Handlers,
-        Host, Life, Mapping, News, Owner, Phase, Pipe, Place, Process, Run, RunMarks, Runs,
-        Setting, Space, TcpLife, TcpSocket, Thread, To,
+        Host, Interest, Interests, Life, Mapping, News, Owner, Phase, Pipe, Place, Process, Run,
+        RunMarks, Runs, Setting, Space, TcpLife, TcpSocket, Thread, To,
     },
     record::place_of,
     section::Section,
@@ -20,6 +20,8 @@ mod mounts;
 mod tmpfs;
 
 const PAGE: u64 = PAGE_SIZE as u64;
+/// How many epolls may be around another.
+pub const MOST_AROUND: usize = 4;
 /// The highest number of a signal.
 const SIGNALS: u32 = 64;
 
@@ -62,6 +64,7 @@ impl Record {
             To::TcpSocket(number) => {
                 exists(&self.tcp_sockets, |at| at.number, *number, "no such socket")
             }
+            To::Epoll(number) => exists(&self.epolls, |at| at.number, *number, NO_EPOLL),
         })?;
         each(&self.tcp_sockets, check_socket)?;
         self.check_ports()?;
@@ -75,6 +78,7 @@ impl Record {
         each(&self.processes, |process| self.check_process(process))?;
         self.check_who_has_threads()?;
         each(&self.threads, |thread| self.check_thread(thread))?;
+        self.check_interests()?;
         self.check_registers()?;
         self.check_frames(around.take)
     }
@@ -91,7 +95,9 @@ impl Record {
             && self.eventfds.is_empty()
             && self.timerfds.is_empty()
             && self.tcp_sockets.is_empty()
-            && self.waiting.is_empty();
+            && self.waiting.is_empty()
+            && self.epolls.is_empty()
+            && self.interests.is_empty();
         if !has_none {
             return Err(Why::Value("something of a program").of("record"));
         }
@@ -111,6 +117,7 @@ impl Record {
         rising(&self.eventfds, |eventfd| eventfd.number)?;
         rising(&self.timerfds, |timerfd| timerfd.number)?;
         rising(&self.tcp_sockets, |socket| socket.number)?;
+        rising(&self.epolls, |epoll| epoll.number)?;
         rising(&self.files, |file| file.number)?;
         rising(&self.credentials, |credentials| credentials.number)?;
         rising(&self.handlers, |handlers| handlers.number)?;
@@ -150,9 +157,12 @@ impl Record {
         })?;
         each(&self.files, |file| match &file.to {
             To::Line(line) => is_there(&line.place),
-            To::Pipe(_) | To::EventFd(_) | To::TimerFd(_) | To::TcpSocket(_) | To::Signals(_) => {
-                Ok(())
-            }
+            To::Pipe(_)
+            | To::EventFd(_)
+            | To::TimerFd(_)
+            | To::TcpSocket(_)
+            | To::Signals(_)
+            | To::Epoll(_) => Ok(()),
         })?;
         each(&self.places, |places| {
             is_there(&places.root)?;
@@ -201,6 +211,73 @@ impl Record {
                 last.ok_or("a mapping past the end of all pages")?;
             } else if mapping.is_shared {
                 return Err("a shared mapping of nothing");
+            }
+        }
+        Ok(())
+    }
+
+    /// Each interest is there once, and no epoll leads to itself.
+    fn check_interests(&self) -> Result<(), Error> {
+        let mut last = None;
+        each(&self.interests, |some| {
+            exists(&self.epolls, |at| at.number, some.epoll, NO_EPOLL)?;
+            for interest in &some.interests {
+                exists(&self.files, |at| at.number, interest.file, NO_FILE)?;
+                let key = Some((some.epoll, interest.descriptor, interest.file));
+                if key <= last {
+                    return Err("interests out of order");
+                }
+                last = key;
+                self.check_whose_signals(interest)?;
+            }
+            Ok(())
+        })?;
+        self.check_nesting().map_err(|why| why.of(Interests::NAME))
+    }
+
+    fn check_whose_signals(&self, interest: &Interest) -> Checked {
+        let process = interest.signals_of;
+        if process == 0 {
+            return Ok(());
+        }
+        let file = find(&self.files, |at| at.number, interest.file);
+        match file.map(|file| &file.to) {
+            Some(To::Signals(_)) => exists(&self.processes, |at| at.pid, process, NO_PROCESS),
+            _ => Err("signals of a file that has none"),
+        }
+    }
+
+    /// Whoever looks at an epoll looks at those in it, and at those in them.
+    fn check_nesting(&self) -> Result<(), Why> {
+        let place = |number| {
+            let at = self.epolls.binary_search_by_key(&number, |at| at.number);
+            at.map_err(|_| Why::Value(NO_EPOLL))
+        };
+        const TOO_DEEP: Why = Why::Value("epolls in a circle, or too many in one another");
+        // How many epolls are in one another in each.
+        let mut depths = list_of(self.epolls.len())?;
+        depths.resize(self.epolls.len(), 0);
+        let mut has_changed = true;
+        // Each round but the last finds one deeper than before, and there is a
+        // most.
+        while has_changed {
+            has_changed = false;
+            for some in &self.interests {
+                let outer = place(some.epoll)?;
+                for interest in &some.interests {
+                    let file = find(&self.files, |at| at.number, interest.file);
+                    let Some(To::Epoll(inner)) = file.map(|file| &file.to) else {
+                        continue;
+                    };
+                    let depth = depths[place(*inner)?] + 1;
+                    if depth > MOST_AROUND {
+                        return Err(TOO_DEEP);
+                    }
+                    if depth > depths[outer] {
+                        depths[outer] = depth;
+                        has_changed = true;
+                    }
+                }
             }
         }
         Ok(())
@@ -318,7 +395,7 @@ impl Record {
         }
         descriptors
             .iter()
-            .try_for_each(|at| exists(&self.files, |file| file.number, at.file, "no such file"))
+            .try_for_each(|at| exists(&self.files, |file| file.number, at.file, NO_FILE))
     }
 
     fn check_process(&self, process: &Process) -> Checked {
@@ -495,6 +572,8 @@ fn check_filesystem(filesystem: &DiskFilesystem) -> Checked {
 const NO_OBJECT: &str = "no such object";
 const NO_SPACE: &str = "no such address space";
 const NO_TERMINAL: &str = "no such terminal";
+const NO_FILE: &str = "no such file";
+const NO_EPOLL: &str = "no such epoll";
 const NO_PROCESS: &str = "no such process";
 const NO_THREAD: &str = "no such thread";
 const NO_CREDENTIALS: &str = "no such credentials";

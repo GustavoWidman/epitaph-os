@@ -32,7 +32,7 @@ type Damage = fn(&mut Record);
 
 #[test]
 fn what_is_named_is_there() {
-    let cases: [(&str, Damage); 20] = [
+    let cases: [(&str, Damage); 30] = [
         ("address space: no such object", |record| {
             record.spaces[0].mappings[0].object = 5
         }),
@@ -64,6 +64,38 @@ fn what_is_named_is_there() {
         ("file: no such timerfd", |record| {
             record.files[1].to = To::TimerFd(0)
         }),
+        ("file: no such epoll", |record| {
+            record.files[1].to = To::Epoll(3)
+        }),
+        ("interests: no such epoll", |record| {
+            record.interests[1].epoll = 3
+        }),
+        ("interests: no such file", |record| {
+            record.interests[1].interests[0].file = 11
+        }),
+        ("interests: interests out of order", |record| {
+            record.interests[0].interests.swap(0, 1)
+        }),
+        ("interests: interests out of order", |record| {
+            record.interests[0].interests[1].file = 4
+        }),
+        ("interests: interests out of order", |record| {
+            record.interests.swap(0, 1)
+        }),
+        (
+            "interests: epolls in a circle, or too many in one another",
+            |record| record.interests[1].interests[0].file = 9,
+        ),
+        (
+            "interests: epolls in a circle, or too many in one another",
+            |record| record.interests[1].interests[0].file = 10,
+        ),
+        ("interests: no such process", |record| {
+            record.interests[0].interests[3].signals_of = 7
+        }),
+        ("interests: signals of a file that has none", |record| {
+            record.interests[0].interests[0].signals_of = 1
+        }),
         ("process: no such address space", |record| {
             record.processes[0].space = 3
         }),
@@ -86,7 +118,7 @@ fn what_is_named_is_there() {
             record.processes[1].mother = 3
         }),
         ("descriptors: no such file", |record| {
-            record.descriptors[0].descriptors[3].file = 9
+            record.descriptors[0].descriptors[3].file = 11
         }),
         ("thread: no such credentials", |record| {
             record.threads[0].credentials = 2
@@ -123,17 +155,22 @@ fn the_first_process_is_there() {
 #[test]
 fn files_go_on_without_a_program() {
     let without = |change: fn(&mut Record)| {
-        let mut record = sample::x86();
-        record.processes.clear();
-        record.threads.clear();
-        record.terminals.clear();
-        record.pipes.clear();
-        record.eventfds.clear();
-        record.timerfds.clear();
-        record.tcp_sockets.clear();
-        record.waiting.clear();
-        record.files.clear();
-        record.spaces.clear();
+        let all = sample::x86();
+        let mut record = Record {
+            objects: all.objects,
+            runs: all.runs,
+            disk_filesystems: all.disk_filesystems,
+            memory_filesystems: all.memory_filesystems,
+            memory_inodes: all.memory_inodes,
+            memory_names: all.memory_names,
+            memory_attributes: all.memory_attributes,
+            kernel_filesystems: all.kernel_filesystems,
+            mounted_filesystems: all.mounted_filesystems,
+            named_files: all.named_files,
+            mounts: all.mounts,
+            next_numbers: all.next_numbers,
+            ..Record::of_machine(all.machine, all.clock)
+        };
         record
             .runs
             .retain(|at| matches!(at.owner, Owner::Object(_)));
@@ -143,13 +180,15 @@ fn files_go_on_without_a_program() {
     };
     assert_eq!(without(|_| {}), Ok(()));
     let wrong = |change| without(change).unwrap_err();
-    let of_a_program: [fn(&mut Record); 6] = [
+    let of_a_program: [fn(&mut Record); 8] = [
         |record| record.spaces = sample::x86().spaces,
         |record| record.pipes = sample::x86().pipes,
         |record| record.eventfds = sample::x86().eventfds,
         |record| record.timerfds = sample::x86().timerfds,
         |record| record.tcp_sockets = sample::x86().tcp_sockets,
         |record| record.waiting = sample::x86().waiting,
+        |record| record.epolls = sample::x86().epolls,
+        |record| record.interests = sample::x86().interests,
     ];
     for change in of_a_program {
         assert_eq!(wrong(change), "record: something of a program");
@@ -445,6 +484,51 @@ fn a_pipe_has_room_for_its_bytes() {
     assert_eq!(full, "pipe: more bytes than it has room for");
     let twice = after(|record| record.pipes[1].number = 1);
     assert_eq!(twice, "pipe: numbers out of order");
+}
+
+/// The one with the highest number is around all others, or within them.
+#[test]
+fn epolls_may_be_in_one_another_so_deep() {
+    let nested = |count: u32, is_last_outside: bool| {
+        after(|record| {
+            let numbers = 1..=count;
+            record.epolls = (numbers.clone())
+                .map(|number| Epoll { number, user: 0 })
+                .collect();
+            let file = |number| File {
+                number,
+                flags: 2,
+                to: To::Epoll(number),
+            };
+            record.files = numbers.clone().map(file).collect();
+            record.tcp_sockets.clear();
+            for table in &mut record.descriptors {
+                table.descriptors.clear();
+            }
+            let within = |epoll: u32| match is_last_outside {
+                true => epoll - 1,
+                false => epoll + 1,
+            };
+            let interests = |epoll| Interests {
+                epoll,
+                interests: vec![Interest {
+                    descriptor: 3,
+                    file: within(epoll),
+                    events: 1,
+                    data: 0,
+                    signals_of: 0,
+                }],
+            };
+            let around = numbers.filter(|&epoll| (1..=count).contains(&within(epoll)));
+            record.interests = around.map(interests).collect();
+        })
+    };
+    for is_last_outside in [true, false] {
+        assert_eq!(nested(5, is_last_outside), "fits");
+        let wanted = "interests: epolls in a circle, or too many in one another";
+        assert_eq!(nested(6, is_last_outside), wanted);
+        assert_eq!(nested(9, is_last_outside), wanted);
+    }
 }
 
 #[test]
