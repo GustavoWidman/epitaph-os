@@ -1,10 +1,7 @@
-//! Going on with the filesystems that the last kernel left at rest, before
-//! anything is mounted. A mount of one of their disks, such as the root's, then
-//! finds it in use by that same filesystem.
+//! Going on with an ext4 filesystem that the last kernel left at rest.
 //!
-//! Nothing is written: a disk stays at rest until the first change. If the
-//! machine loses power before that, the next ordinary mount finds what one
-//! after an unmount does, and frees the files that have no name.
+//! If the machine loses power before the first change, the next ordinary mount
+//! finds what one after an unmount does, and frees the files that have no name.
 
 use alloc::{
     format,
@@ -15,19 +12,17 @@ use alloc::{
 use core::sync::atomic::Ordering;
 
 use ext4::{Filesystem, NoResume, Rest, Unlinked};
-use handover::{parts::DiskFilesystem, Record};
+use handover::parts::DiskFilesystem;
 use vfs::{FileSystem, Inode};
 
 use super::{
     super::mounts::Mount, now, share, source_of, start, Ext4Fs, MountOptions, Node, Source,
 };
 use crate::{
-    block::{self, known, BlockDevice, BlockFile},
+    block::{BlockDevice, BlockFile},
     cgroup::memory::ForAll,
-    fail,
-    kexec::programs::pages_to_mount,
+    fs::resume::has_room,
     log,
-    mm::{self, PAGE_SIZE},
 };
 
 /// A filesystem of the last kernel, which stays mounted for as long as this is
@@ -73,60 +68,6 @@ impl Resumed {
     }
 }
 
-/// Goes on with all filesystems in `record`, of which each comes before those
-/// that it is on, and returns them with their numbers. There is no way back:
-/// if that fails, the machine stops with the reason, and its disks are at
-/// rest.
-pub fn all(record: &Record) -> Vec<(u32, Resumed)> {
-    let free = mm::stats().free_bytes;
-    let lower_first = record.disk_filesystems.iter().rev();
-    let resumed = lower_first.map(|part| {
-        let resumed = known::find(part).and_then(|device| one(device, part));
-        let resumed = resumed.unwrap_or_else(|why| {
-            let disk = name_of(part);
-            fail(format_args!("cannot go on with the files of {disk}: {why}"))
-        });
-        (part.number, resumed)
-    });
-    let resumed: Vec<_> = resumed.collect();
-    known::all_are_found();
-    if !resumed.is_empty() {
-        let took = free.saturating_sub(mm::stats().free_bytes);
-        log!(
-            Info,
-            "Epitaph goes on with {} filesystems, in {} of {} KiB",
-            resumed.len(),
-            took / 1024,
-            pages_to_mount(record) * PAGE_SIZE as u64 / 1024
-        );
-    }
-    resumed
-}
-
-/// The name of the disk or partition of `part`.
-fn name_of(part: &DiskFilesystem) -> String {
-    let disk = String::from_utf8_lossy(&part.disk.0);
-    match part.partition {
-        0 => disk.into(),
-        number => block::partition_name(&disk, number),
-    }
-}
-
-/// Fails, with the reason, unless `device` has a filesystem of `len` bytes that
-/// was left at `rest`, and nobody used it since. It may have room for more.
-pub(crate) fn is_left_on(device: &Arc<BlockDevice>, len: u64, rest: Rest) -> Result<(), String> {
-    has_room(device, len)?;
-    let opened = Filesystem::resume_to_read(source_of(device), rest);
-    opened.map(drop).map_err(said)
-}
-
-fn has_room(device: &BlockDevice, len: u64) -> Result<(), String> {
-    match device.bytes() {
-        bytes if bytes < len => Err(format!("the disk has {bytes} bytes, not {len}")),
-        _ => Ok(()),
-    }
-}
-
 /// Goes on with the filesystem `part` on `device`.
 pub fn one(device: Arc<BlockDevice>, part: &DiskFilesystem) -> Result<Resumed, String> {
     let claim = BlockFile::open(device, true).map_err(|err| format!("it is in use: {err:?}"))?;
@@ -163,6 +104,13 @@ pub fn one(device: Arc<BlockDevice>, part: &DiskFilesystem) -> Result<Resumed, S
         resumed.unnamed.len()
     );
     Ok(resumed)
+}
+
+/// Fails, with the reason, unless `device` has a filesystem that was left at
+/// `rest`, and nobody used it since.
+pub fn is_left_on(device: &Arc<BlockDevice>, rest: Rest) -> Result<(), String> {
+    let opened = Filesystem::resume_to_read(source_of(device), rest);
+    opened.map(drop).map_err(said)
 }
 
 /// The filesystem `part` as it is on `device`, if the disk is as it was left,
