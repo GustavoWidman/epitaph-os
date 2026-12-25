@@ -131,6 +131,9 @@ pub struct Task {
     /// Serializes wakeups of the task, so one waker decides where it goes.
     pub(super) wake_lock: IrqSpinLock<()>,
     state: AtomicU8,
+    /// Set once the task has run. Until somebody wakes a new one, its state
+    /// is [`State::Blocked`].
+    has_begun: AtomicBool,
     /// The stack pointer `switch` saved; meaningful only while switched out.
     saved_sp: UnsafeCell<usize>,
     kernel_stack_top: usize,
@@ -244,6 +247,7 @@ impl Task {
             on_cpu: AtomicBool::new(false),
             wake_lock: IrqSpinLock::new(()),
             state: AtomicU8::new(State::Blocked as u8),
+            has_begun: AtomicBool::new(false),
             saved_sp: UnsafeCell::new(saved_sp),
             kernel_stack_top: top,
             kernel_stack: IrqSpinLock::new(Some(stack)),
@@ -287,6 +291,7 @@ impl Task {
             on_cpu: AtomicBool::new(true),
             wake_lock: IrqSpinLock::new(()),
             state: AtomicU8::new(State::Running as u8),
+            has_begun: AtomicBool::new(true),
             saved_sp: UnsafeCell::new(0),
             kernel_stack_top: 0,
             kernel_stack: IrqSpinLock::new(None),
@@ -433,6 +438,17 @@ impl Task {
             2 => State::Blocked,
             _ => State::Dead,
         }
+    }
+
+    /// Whether the task has run at all. One that has not waits for nothing,
+    /// whatever its state is.
+    pub fn has_begun(&self) -> bool {
+        self.has_begun.load(Ordering::Acquire)
+    }
+
+    /// The task itself says so, before it does anything else.
+    pub(super) fn begin(&self) {
+        self.has_begun.store(true, Ordering::Release);
     }
 
     pub(super) fn set_state(&self, state: State) {
