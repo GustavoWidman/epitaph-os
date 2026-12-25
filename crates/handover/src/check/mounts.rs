@@ -5,13 +5,17 @@ use alloc::vec::Vec;
 use super::{each, find, list_of, rising, Checked};
 use crate::{
     order::sort_by_key,
-    parts::{Mount, MountedFilesystem, NamedFile, NextNumbers, Place},
+    parts::{Made, Mount, MountedFilesystem, NamedFile, NextNumbers, Place},
     section::Section,
     Error, Record, Why,
 };
 
 /// All `MNT_*` of a mount that `statfs` shows.
 const FLAGS: u32 = 0x3c0f;
+/// What the kernel makes itself is one of these.
+const DIRECTORY: u32 = 0o4;
+const REGULAR: u32 = 0o10;
+const LINK: u32 = 0o12;
 const NO_FILESYSTEM: &str = "no such filesystem";
 const NO_FILE: &str = "no such file";
 
@@ -59,11 +63,16 @@ fn named(record: &Record, number: u32) -> Result<&NamedFile, &'static str> {
 
 fn check_file(record: &Record, file: &NamedFile) -> Checked {
     let mounted = mounted(record, file.mounted)?;
-    if file.inode.is_none() != is_made(record, mounted.filesystem) {
+    let is_made = is_made(record, mounted.filesystem);
+    if file.inode.is_none() != is_made || file.made.is_some() != is_made {
         return Err("an inode where there is none, or none");
     }
-    if file.is_gone && file.inode.is_none() {
-        return Err("a file that nothing leads to");
+    let is_kind = |made: &Made| matches!(made.mode >> 12, DIRECTORY | REGULAR | LINK);
+    if !file.made.as_ref().is_none_or(is_kind) {
+        return Err("no such mode");
+    }
+    if file.made.as_ref().is_some_and(|made| made.is_removed) && !file.is_gone {
+        return Err("a file that is removed and there");
     }
     let name = &file.name.0[..];
     if file.directory == 0 {
@@ -98,6 +107,14 @@ fn check_mount(record: &Record, mount: &Mount) -> Checked {
     }
     if named(record, mount.root)?.mounted != mount.mounted {
         return Err("a file of another filesystem");
+    }
+    // The mounts are there before the processes.
+    let at = mount.place.iter().map(|place| place.file);
+    for file in at.chain([mount.root]) {
+        let file = named(record, file)?;
+        if !file.is_gone && file.made.as_ref().is_some_and(|made| made.is_of_process) {
+            return Err("a file of a process");
+        }
     }
     if (mount.flags | mount.kept_flags) & !FLAGS != 0 {
         return Err("no such flags");

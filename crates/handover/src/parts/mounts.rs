@@ -43,8 +43,25 @@ fields! {
         pub name: Bytes,
         /// Nothing for one that the kernel makes itself.
         pub inode: Option<u64>,
+        /// Only of one that the kernel makes itself.
+        pub made: Option<Made>,
         /// The name does not lead to the file, or not any more.
         pub is_gone: bool,
+    }
+
+    /// What `stat` says of a file that the kernel makes itself. The next one
+    /// may have none of that name, as a device can be gone.
+    pub struct Made {
+        pub inode: u64,
+        pub mode: u32,
+        pub user: u32,
+        pub group: u32,
+        /// It is there as long as a process is. Those go on, so it can only be
+        /// gone already.
+        pub is_of_process: bool,
+        /// Somebody removed it, as the name of the open file says. One that is
+        /// gone with its process or its device has its name.
+        pub is_removed: bool,
     }
 
     /// Each comes after the one it is on. Of two on one mount the first is

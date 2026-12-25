@@ -862,6 +862,11 @@ pub trait Inode: Any + Send + Sync {
         self.metadata().nlink == 0
     }
 
+    /// Whether it says something of a process and is there as long as that is.
+    fn is_of_process(&self) -> bool {
+        false
+    }
+
     /// Whether the umask is taken from the permissions of what is made in
     /// the directory. Not where who makes it does so.
     fn heeds_umask(&self) -> bool {
