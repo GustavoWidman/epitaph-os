@@ -116,6 +116,20 @@ impl Status {
         reader.u32().map(Status)
     }
 
+    /// Whether it says that the server does not have the state that was named.
+    pub fn has_lost_state(self) -> bool {
+        self.has_revoked_state() || matches!(self, Status::STALE_STATEID | Status::BAD_STATEID)
+    }
+
+    /// Whether it says that the server took away the state that was named. It
+    /// remembers that until the client frees it.
+    pub fn has_revoked_state(self) -> bool {
+        matches!(
+            self,
+            Status::EXPIRED | Status::ADMIN_REVOKED | Status::DELEG_REVOKED
+        )
+    }
+
     /// What a program hears of an operation that failed for good. Failures
     /// that the client deals with itself are errors of input and output if they
     /// ever get this far.
