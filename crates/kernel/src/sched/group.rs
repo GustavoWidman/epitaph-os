@@ -15,7 +15,7 @@
 //! mode, its workers and the pollers of its rings, stop between two pieces of
 //! work.
 
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc};
 use core::{
     ptr,
     sync::atomic::{AtomicBool, AtomicI64, Ordering},
@@ -31,7 +31,7 @@ use cgroup::{
 use super::{
     cputime::Counter,
     current, let_go, pressure, schedule,
-    timer::{self, Expiry, TimerKey},
+    timer::{self, Expiry, Slot, TimerKey},
     CpuSched, Sample, Split, State, Task, WaitQueue, SLICE,
 };
 use crate::{
@@ -54,6 +54,8 @@ pub struct Group {
     /// Whether the group has a quota.
     limited: AtomicBool,
     budget: IrqSpinLock<Budget>,
+    /// The timer that lets tasks go on.
+    release: Slot,
     /// Tasks that stopped until there is time again.
     stopped: WaitQueue,
     /// What groups below that are gone used.
@@ -79,11 +81,13 @@ struct Part {
     pressure: Pressure,
     /// What the CPU's run queue has of it.
     seat: Seat<Group>,
+    /// The CPU's timer for giving time that came back to one that waits.
+    returns: Slot,
 }
 
 struct Budget {
     pool: Pool,
-    /// When the timer comes that lets tasks go on.
+    /// When a period ends whose tasks a timer lets go on, then or before.
     armed: Option<u64>,
 }
 
@@ -115,6 +119,7 @@ impl Group {
             left: AtomicI64::new(0),
             pressure: Pressure::new(),
             seat: Seat::new(),
+            returns: Slot::new(),
         };
         Arc::new(Group {
             id,
@@ -126,6 +131,7 @@ impl Group {
                 pool: Pool::new(),
                 armed: None,
             }),
+            release: Slot::new(),
             stopped: WaitQueue::new(),
             gone: IrqSpinLock::new(Sample::default()),
             shown: IrqSpinLock::new(Split::default()),
@@ -266,6 +272,12 @@ impl Group {
         budget.pool.is_starving()
     }
 
+    /// Has the timer come at `end`, unless it comes before that. It looks then
+    /// whether it has to come again.
+    fn release_by(self: &Arc<Self>, end: u64) {
+        timer::arm_by(Instant::from_nanos(end), self, |group| &group.release);
+    }
+
     /// Gets this CPU a slice. Without one, returns how often tasks were let
     /// go on until now.
     fn refill(self: &Arc<Self>) -> Result<(), u64> {
@@ -293,7 +305,7 @@ impl Group {
             budget.armed = Some(end);
             (end, releases)
         };
-        timer::arm(Instant::from_nanos(end), self.clone());
+        self.release_by(end);
         Err(releases)
     }
 }
@@ -304,7 +316,7 @@ impl Expiry for Group {
         let again = {
             let mut budget = self.budget.lock();
             let now = time::now().as_nanos();
-            budget.armed = budget.armed.filter(|&armed| armed > now);
+            budget.armed = None;
             if !budget.pool.is_starving() {
                 return;
             }
@@ -313,16 +325,12 @@ impl Expiry for Group {
                 budget.pool.release(now);
                 None
             } else {
-                let end = budget.pool.end();
-                let again = budget.armed.is_none().then_some(end);
-                budget.armed = budget.armed.or(again);
-                again
+                budget.armed = Some(budget.pool.end());
+                budget.armed
             }
         };
         match again {
-            Some(end) => {
-                timer::arm(Instant::from_nanos(end), self);
-            }
+            Some(end) => self.release_by(end),
             None => {
                 self.stopped.wake_all();
             }
@@ -365,23 +373,28 @@ fn weighed(place: Option<&Place>) -> Option<&Arc<Group>> {
     place?.weighed.as_ref()
 }
 
-/// Groups that got time back which another CPU waits for.
+/// The lowest of the groups of a task that got time back which another CPU
+/// waits for, if any did. Those above it may have too.
 #[derive(Default)]
 #[must_use]
-pub(super) struct Starving(Vec<Arc<Group>>);
+pub(super) struct Starving(Option<Arc<Group>>);
 
 impl Starving {
     /// Has the calling CPU, whose scheduler `sched` is, see to them once the
     /// caller has set the timer.
-    pub(super) fn tell(self, sched: &mut CpuSched, now: Instant) {
-        for group in self.0 {
-            sched.insert_timer(now, group);
+    pub(super) fn tell(&self, sched: &mut CpuSched, now: Instant) {
+        let cpu = sched.id;
+        for group in self.0.iter().flat_map(Group::limits) {
+            if group.budget.lock().pool.is_starving() {
+                // One that is armed here has not run yet and does for this too.
+                sched.insert_free(now, group, |group| &group.parts[cpu].returns);
+            }
         }
     }
 
     /// [`Starving::tell`] for a caller that has no scheduler's lock.
     pub(super) fn tell_here(self) {
-        if !self.0.is_empty() {
+        if self.0.is_some() {
             let mut sched = percpu::this().sched.lock();
             self.tell(&mut sched, time::now());
             let_go(sched);
@@ -472,11 +485,11 @@ impl CpuSched {
         task.in_place(|place| {
             let limits = weighed(place).into_iter().flat_map(Group::limits);
             let left = limits.filter(|group| self.queue.count(group) == 0);
-            Starving(
-                left.filter(|group| group.give_back(self.id))
-                    .cloned()
-                    .collect(),
-            )
+            let mut starving = Starving::default();
+            for group in left.filter(|group| group.give_back(self.id)) {
+                starving.0.get_or_insert_with(|| group.clone());
+            }
+            starving
         })
     }
 

@@ -256,13 +256,9 @@ fn arm_free<E: Expiry + 'static>(
     slot: for<'a> fn(&'a E) -> &'a Slot,
 ) -> Option<TimerKey> {
     let mut sched = lock_own();
-    let key = TimerKey::new(deadline, sched.id);
-    let place = NonNull::from(&slot(expiry).0);
-    // SAFETY: the slot is borrowed from `expiry`, so it is there as long as
-    // that.
-    let pushed = unsafe { sched.timers.slots.push(expiry.clone(), place, key.due) };
+    let key = sched.insert_free(deadline, expiry, slot);
     super::let_go(sched);
-    pushed.is_ok().then_some(key)
+    key
 }
 
 fn lock_own() -> IrqSpinLockGuard<'static, CpuSched> {
@@ -291,6 +287,21 @@ impl CpuSched {
         let key = TimerKey::new(deadline, self.id);
         self.timers.insert(key, expiry);
         key
+    }
+
+    /// Arms the `slot` of `expiry` here if nothing is armed in it.
+    pub(super) fn insert_free<E: Expiry + 'static>(
+        &mut self,
+        deadline: Instant,
+        expiry: &Arc<E>,
+        slot: impl for<'a> FnOnce(&'a E) -> &'a Slot,
+    ) -> Option<TimerKey> {
+        let key = TimerKey::new(deadline, self.id);
+        let place = NonNull::from(&slot(expiry).0);
+        // SAFETY: the slot is borrowed from `expiry`, so it is there as long as
+        // that.
+        let pushed = unsafe { self.timers.slots.push(expiry.clone(), place, key.due) };
+        pushed.is_ok().then_some(key)
     }
 }
 
