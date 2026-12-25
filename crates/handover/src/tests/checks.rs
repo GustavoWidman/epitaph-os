@@ -546,6 +546,8 @@ fn epolls_may_be_in_one_another_so_deep() {
             without_sockets(record);
             record.locks.clear();
             record.leases.clear();
+            record.watches.clear();
+            record.heard.clear();
             for table in &mut record.descriptors {
                 table.descriptors.clear();
             }
@@ -1315,4 +1317,108 @@ fn a_section_has_room_for_so_many_locks() {
     record.locks[1].locks.push(lock);
     let error = record.write(Whole::default()).err().unwrap().to_string();
     assert_eq!(error, "locks: longer than a section may be");
+}
+
+fn watch(record: &mut Record) -> &mut Watch {
+    &mut record.watches[0].watches[0]
+}
+
+fn event(record: &mut Record, at: usize) -> &mut Event {
+    &mut record.heard[0].events[at]
+}
+
+#[test]
+fn watches_are_of_an_instance() {
+    let cases: [(&str, Damage); 21] = [
+        ("file: a descriptor below 0", |record| {
+            let To::Watcher(watcher) = &mut record.files[20].to else {
+                unreachable!()
+            };
+            watcher.last = -1;
+        }),
+        ("watches: no such file", |record| {
+            record.watches[1].file = 99
+        }),
+        ("watches: a file that watches nothing", |record| {
+            record.watches[0].file = 3
+        }),
+        ("watches: descriptors out of order", |record| {
+            watch(record).descriptor = 0
+        }),
+        ("watches: descriptors out of order", |record| {
+            watch(record).descriptor = 10
+        }),
+        ("watches: descriptors out of order", |record| {
+            record.watches[0].watches.clear()
+        }),
+        ("watches: descriptors out of order", |record| {
+            let same = watch(record).clone();
+            record.watches[0].watches.push(same);
+        }),
+        ("watches: no such events", |record| {
+            watch(record).mask |= 1 << 12
+        }),
+        ("watches: no such events", |record| {
+            watch(record).mask |= 1 << 30
+        }),
+        ("watches: no such filesystem", |record| {
+            watch(record).filesystem = 3
+        }),
+        ("watches: a filesystem that is mounted nowhere", |record| {
+            let mut other = record.disk_filesystems[0].clone();
+            (other.number, other.device) = (4, other.device + 1);
+            record.disk_filesystems.push(other);
+            watch(record).filesystem = 4
+        }),
+        ("watches: watches out of order", |record| {
+            watch(record).descriptor = 5
+        }),
+        ("events of watches: a file that watches nothing", |record| {
+            record.heard[0].file = 1
+        }),
+        ("events of watches: no events", |record| {
+            record.heard[0].events.clear()
+        }),
+        ("events of watches: an event of no watch", |record| {
+            event(record, 0).watch = 10
+        }),
+        ("events of watches: an event of no watch", |record| {
+            event(record, 0).watch = 0
+        }),
+        ("events of watches: an event of no watch", |record| {
+            event(record, 1).watch = -1
+        }),
+        ("events of watches: an event of no watch", |record| {
+            event(record, 2).watch = 5
+        }),
+        ("events of watches: no such event", |record| {
+            event(record, 1).mask |= 1 << 31
+        }),
+        ("events of watches: no such name", |record| {
+            event(record, 1).name.0[1] = 0
+        }),
+        ("events of watches: no such name", |record| {
+            event(record, 1).name.0 = vec![b'x'; Event::NAME + 1]
+        }),
+    ];
+    for (wanted, change) in cases {
+        assert_eq!(after(change), wanted);
+    }
+}
+
+/// So that whoever leaves them knows where to go on in another.
+#[test]
+fn a_section_has_room_for_so_many_watches_and_events() {
+    let mut record = sample::x86();
+    let one = watch(&mut record).clone();
+    record.watches[0].watches = vec![one.clone(); Watches::MOST];
+    let longest = Event {
+        name: Bytes(vec![b'x'; Event::NAME]),
+        ..event(&mut record, 1).clone()
+    };
+    record.heard[0].events = vec![longest; Heard::MOST];
+    assert!(record.write(Whole::default()).is_ok());
+    record.watches[0].watches.push(one);
+    let error = record.write(Whole::default()).err().unwrap().to_string();
+    assert_eq!(error, "watches: longer than a section may be");
 }

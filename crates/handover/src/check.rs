@@ -85,6 +85,8 @@ impl Record {
             && self.files.is_empty()
             && self.locks.is_empty()
             && self.leases.is_empty()
+            && self.watches.is_empty()
+            && self.heard.is_empty()
             && self.terminals.is_empty()
             && self.pipes.is_empty()
             && self.eventfds.is_empty()
@@ -165,7 +167,8 @@ impl Record {
             | To::Signals(_)
             | To::Epoll(_)
             | To::PidFd(_)
-            | To::Unix(_) => Ok(()),
+            | To::Unix(_)
+            | To::Watcher(_) => Ok(()),
         })?;
         each(&self.places, |places| {
             is_there(&places.root)?;

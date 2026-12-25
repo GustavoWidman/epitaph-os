@@ -39,7 +39,7 @@ pub fn check(record: &Record) -> Result<(), Error> {
 }
 
 /// Whether a filesystem of a disk or in memory has this number.
-fn is_disk_or_memory(record: &Record, number: u32) -> bool {
+pub fn is_disk_or_memory(record: &Record, number: u32) -> bool {
     find(&record.disk_filesystems, |at| at.number, number).is_some()
         || find(&record.memory_filesystems, |at| at.number, number).is_some()
 }

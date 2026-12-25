@@ -70,6 +70,10 @@ const COSTS: Costs = Costs {
     // Its buffer may be twice as long.
     message_byte: 2,
     message_file: 16,
+    // With the inode that it keeps, and its share of two trees.
+    watch: 1536,
+    // They are in one block, which may be twice as long.
+    event: 128,
     descriptor: 40,
     // They and the pages of files are in one block, which may be twice as
     // long.

@@ -260,8 +260,8 @@ fn terminal() -> Terminal {
     }
 }
 
-/// One of each, the terminal a second time, and a file on the disk that no table
-/// has.
+/// One of each, the terminal a second time, a file on the disk that no table has,
+/// and an instance of `inotify`.
 fn files() -> Vec<File> {
     let line = |outlives_hangup| {
         To::Line(Line {
@@ -296,6 +296,11 @@ fn files() -> Vec<File> {
         is_unheard: false,
         errors: [5, 28],
     });
+    let watcher = Watcher {
+        user: 1000,
+        limit: 16384,
+        last: 9,
+    };
     let to = [
         (0o2, None, line(true)),
         (0, None, end(1, Some(0))),
@@ -317,6 +322,7 @@ fn files() -> Vec<File> {
         (0o2, None, To::Unix(6)),
         (0o2001, Some(of_group), line(false)),
         (0o100_002, Some(of_process), node),
+        (0o4000, None, To::Watcher(watcher)),
     ];
     let numbered = (1..).zip(to);
     let file = |(number, (flags, notice, to))| File {
@@ -326,6 +332,38 @@ fn files() -> Vec<File> {
         to,
     };
     numbered.map(file).collect()
+}
+
+/// A file on the disk and one in memory, in two parts.
+fn watches() -> Vec<Watches> {
+    let of = |descriptor, mask, filesystem, inode| Watches {
+        file: 21,
+        watches: vec![Watch {
+            descriptor,
+            mask,
+            filesystem,
+            inode,
+        }],
+    };
+    vec![of(3, 0x8000_0fff, 1, 12), of(5, 0x400_0100, 2, 7)]
+}
+
+/// One of a watch that is over, one with a name, and that of those lost.
+fn heard() -> Vec<Heard> {
+    let event = |watch, mask, cookie, name| Event {
+        watch,
+        mask,
+        cookie,
+        name: bytes(name),
+    };
+    vec![Heard {
+        file: 21,
+        events: vec![
+            event(8, 0x8000, 0, b""),
+            event(5, 0x4000_0040, 77, b"from"),
+            event(-1, 0x4000, 0, b""),
+        ],
+    }]
 }
 
 /// The file's own, and what the first process has on a part of it.
@@ -1254,6 +1292,8 @@ fn machine_and_program() -> Record {
             shared_at: Some(75_000_000_000),
             over_at: None,
         }],
+        watches: watches(),
+        heard: heard(),
         processes: processes(),
         threads: threads(),
         timers: timers(),

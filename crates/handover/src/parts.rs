@@ -61,12 +61,14 @@ sections! {
     20 Epoll "epoll" version 1,
     21 UnixSocket "UNIX socket" version 1,
     8 Credentials "credentials" version 1,
-    7 File "file" version 7,
+    7 File "file" version 8,
     13 Handlers "signal handlers" version 1,
     14 Places "places" version 2,
     15 Descriptors "descriptors" version 1,
     42 Locks "locks" version 1,
     43 Lease "lease" version 1,
+    44 Watches "watches" version 1,
+    45 Heard "events of watches" version 1,
     9 Process "process" version 3,
     10 Thread "thread" version 3,
     23 ProcessTimer "timer" version 1,
@@ -1119,6 +1121,7 @@ choices! {
         8 => Unix(u32),
         16 => TcpSocket(u32),
         32 => Node(Node),
+        33 => Watcher(Watcher),
     }
 
     pub enum Host {

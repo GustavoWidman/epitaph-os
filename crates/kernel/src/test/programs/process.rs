@@ -709,7 +709,7 @@ fn in_order(record: &Record) -> Record {
             To::TimerFd(number) => timerfds.put(number),
             To::TcpSocket(number) => tcp_sockets.put(number),
             To::Epoll(number) => epolls.put(number),
-            To::Line(_) | To::Signals(_) | To::PidFd(_) | To::Node(_) => {}
+            To::Line(_) | To::Signals(_) | To::PidFd(_) | To::Node(_) | To::Watcher(_) => {}
             // `sockets` has its own.
             To::Unix(_) => {}
         }
@@ -779,6 +779,12 @@ fn in_order(record: &Record) -> Record {
     let leases = record.leases.iter_mut();
     leases.for_each(|lease| files.put(&mut lease.file));
     record.leases.sort_unstable_by_key(|lease| lease.file);
+    let watches = record.watches.iter_mut();
+    watches.for_each(|own| files.put(&mut own.file));
+    record.watches.sort_by_key(|own| own.file);
+    let heard = record.heard.iter_mut();
+    heard.for_each(|own| files.put(&mut own.file));
+    record.heard.sort_by_key(|own| own.file);
     record
 }
 
@@ -835,7 +841,8 @@ fn by_name(record: &Record) -> Record {
             | To::Epoll(_)
             | To::PidFd(_)
             | To::TcpSocket(_)
-            | To::Unix(_) => None,
+            | To::Unix(_)
+            | To::Watcher(_) => None,
         });
     let all = programs.chain(own).chain(open);
     all.for_each(|place| new(&mut place.file));
