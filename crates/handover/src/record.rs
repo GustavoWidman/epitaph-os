@@ -5,12 +5,13 @@ use core::mem;
 
 use crate::{
     parts::{
-        Aarch64Registers, Clock, Credentials, Descriptors, DiskFilesystem, Epoll, EventFd, File,
-        Gone, Handlers, Heard, Interests, KernelFilesystem, Lease, Locks, Machine, MappedFile,
-        MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames, Messages, Mount,
-        MountedFilesystem, NamedFile, Network, NextNumbers, Object, Owner, Pipe, Places, Process,
-        ProcessTimer, Run, Runs, Setting, Space, TcpClosed, TcpConnection, TcpSocket, Terminal,
-        Thread, TimerFd, UnixSocket, Unread, Waiting, Watches, X86Registers, READS,
+        Aarch64Registers, Autofs, AutofsFiles, Clock, Credentials, Descriptors, DiskFilesystem,
+        Epoll, EventFd, File, Gone, Handlers, Heard, Interests, KernelFilesystem, Lease, Locks,
+        Machine, MappedFile, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames,
+        Messages, Mount, MountedFilesystem, NamedFile, Network, NextNumbers, Object, Owner, Pipe,
+        Places, Process, ProcessTimer, Run, Runs, Setting, Space, TcpClosed, TcpConnection,
+        TcpSocket, Terminal, Thread, TimerFd, UnixSocket, Unread, Waiting, Watches, X86Registers,
+        READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -51,6 +52,8 @@ pub struct Record {
     pub heard: Vec<Heard>,
     pub unread: Vec<Unread>,
     pub mapped_files: Vec<MappedFile>,
+    pub autofs: Vec<Autofs>,
+    pub autofs_files: Vec<AutofsFiles>,
     pub processes: Vec<Process>,
     pub threads: Vec<Thread>,
     /// In the order of their processes and ids.
@@ -126,6 +129,8 @@ impl Record {
             heard: Vec::new(),
             unread: Vec::new(),
             mapped_files: Vec::new(),
+            autofs: Vec::new(),
+            autofs_files: Vec::new(),
             processes: Vec::new(),
             threads: Vec::new(),
             timers: Vec::new(),
@@ -198,6 +203,8 @@ impl Record {
         all(taker, &self.heard)?;
         all(taker, &self.unread)?;
         all(taker, &self.mapped_files)?;
+        all(taker, &self.autofs)?;
+        all(taker, &self.autofs_files)?;
         all(taker, &self.processes)?;
         all(taker, &self.threads)?;
         all(taker, &self.timers)?;
@@ -337,6 +344,8 @@ pub(crate) struct Parts {
     heard: Vec<Heard>,
     unread: Vec<Unread>,
     mapped_files: Vec<MappedFile>,
+    autofs: Vec<Autofs>,
+    autofs_files: Vec<AutofsFiles>,
     processes: Vec<Process>,
     threads: Vec<Thread>,
     timers: Vec<ProcessTimer>,
@@ -388,6 +397,8 @@ impl Parts {
             Heard::KIND => push(&mut self.heard, found),
             Unread::KIND => push(&mut self.unread, found),
             MappedFile::KIND => push(&mut self.mapped_files, found),
+            Autofs::KIND => push(&mut self.autofs, found),
+            AutofsFiles::KIND => push(&mut self.autofs_files, found),
             Process::KIND => push(&mut self.processes, found),
             Thread::KIND => push(&mut self.threads, found),
             ProcessTimer::KIND => push(&mut self.timers, found),
@@ -449,6 +460,8 @@ impl Parts {
             heard: self.heard,
             unread: self.unread,
             mapped_files: self.mapped_files,
+            autofs: self.autofs,
+            autofs_files: self.autofs_files,
             processes: self.processes,
             threads: self.threads,
             timers: self.timers,

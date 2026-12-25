@@ -184,7 +184,8 @@ fn files_go_on_without_a_program() {
             memory_inodes: all.memory_inodes,
             memory_names: all.memory_names,
             memory_attributes: all.memory_attributes,
-            kernel_filesystems: all.kernel_filesystems,
+            // An autofs has a program behind it.
+            kernel_filesystems: all.kernel_filesystems[..1].to_vec(),
             mounted_filesystems: all.mounted_filesystems,
             named_files: all.named_files,
             mounts: all.mounts,
@@ -200,7 +201,7 @@ fn files_go_on_without_a_program() {
     };
     assert_eq!(without(|_| {}), Ok(()));
     let wrong = |change| without(change).unwrap_err();
-    let of_a_program: [fn(&mut Record); 14] = [
+    let of_a_program: [fn(&mut Record); 16] = [
         |record| record.spaces = sample::x86().spaces,
         |record| record.pipes = sample::x86().pipes,
         |record| record.eventfds = sample::x86().eventfds,
@@ -215,6 +216,8 @@ fn files_go_on_without_a_program() {
         |record| record.gone = sample::x86().gone,
         |record| record.unix_sockets = sample::x86().unix_sockets,
         |record| record.messages = sample::x86().messages,
+        |record| record.autofs = sample::x86().autofs,
+        |record| record.autofs_files = sample::x86().autofs_files,
     ];
     for change in of_a_program {
         assert_eq!(wrong(change), "record: something of a program");
@@ -223,6 +226,8 @@ fn files_go_on_without_a_program() {
     assert_eq!(twice, "pages: a frame that was not kept, or is there twice");
     let inode = wrong(|record| inodes(record)[1].links = 1);
     assert_eq!(inode, "memory inodes: not as many links as names");
+    let autofs = wrong(|record| record.kernel_filesystems = sample::x86().kernel_filesystems);
+    assert_eq!(autofs, "kernel filesystem: an autofs without its state");
 }
 
 #[test]
@@ -612,6 +617,8 @@ fn epolls_may_be_in_one_another_so_deep() {
                 .waiting
                 .retain(|at| at.holder != Holder::connection(3));
             record.unread.clear();
+            record.autofs[0].daemon = None;
+            record.autofs[0].requests.clear();
             record.mapped_files.clear();
             record.spaces[1]
                 .mappings
@@ -1625,4 +1632,143 @@ fn a_mapped_file_is_open_at_its_place() {
         record.spaces[1].mappings[5].protection = Protection::READ;
     });
     assert_eq!(reads, "fits");
+}
+
+/// The names of the sample, those of its second part last.
+fn in_autofs(record: &mut Record, at: usize) -> &mut AutofsFile {
+    let mut files = record
+        .autofs_files
+        .iter_mut()
+        .flat_map(|all| &mut all.files);
+    files.nth(at).expect("there are three")
+}
+
+#[test]
+fn an_autofs_has_all_its_names() {
+    let cases: [(&str, Damage); 32] = [
+        ("kernel filesystem: an autofs without its state", |record| {
+            record.autofs.clear()
+        }),
+        ("autofs: numbers out of order", |record| {
+            record.autofs.push(record.autofs[0].clone())
+        }),
+        ("autofs: no such filesystem", |record| {
+            let another = Autofs {
+                filesystem: 7,
+                ..record.autofs[0].clone()
+            };
+            record.autofs.push(another);
+        }),
+        ("autofs: no such filesystem", |record| {
+            let another = Autofs {
+                filesystem: 3,
+                ..record.autofs[0].clone()
+            };
+            record.autofs.insert(0, another);
+        }),
+        ("autofs: no such permissions", |record| {
+            record.autofs[0].root.mode = 0o40_755
+        }),
+        ("autofs: a number that is taken", |record| {
+            record.autofs[0].next_inode = AUTOFS_ROOT
+        }),
+        ("autofs: no such file", |record| {
+            record.autofs[0].daemon.as_mut().unwrap().file = 99
+        }),
+        ("autofs: a daemon without a pipe to write to", |record| {
+            record.autofs[0].daemon.as_mut().unwrap().file = 4
+        }),
+        ("autofs: a daemon without a pipe to write to", |record| {
+            record.autofs[0].daemon.as_mut().unwrap().file = 2
+        }),
+        ("autofs: a request to nobody", |record| {
+            record.autofs[0].daemon = None
+        }),
+        ("autofs: requests out of order", |record| {
+            record.autofs[0].requests.swap(0, 1)
+        }),
+        ("autofs: requests out of order", |record| {
+            record.autofs[0].requests[0].token = 0
+        }),
+        ("autofs: no name for a request", |record| {
+            record.autofs[0].requests[1].name.0 = vec![b'x'; 256]
+        }),
+        ("files of an autofs: a name that is there twice", |record| {
+            let name = record.autofs[0].requests[1].name.clone();
+            record.autofs[0].requests[0].name = name;
+        }),
+        ("files of an autofs: names out of order", |record| {
+            record.autofs_files.swap(0, 1)
+        }),
+        ("files of an autofs: names out of order", |record| {
+            in_autofs(record, 1).place = 0
+        }),
+        ("files of an autofs: no such filesystem", |record| {
+            record.autofs_files[1].filesystem = 7
+        }),
+        (
+            "files of an autofs: a number that is still free",
+            |record| in_autofs(record, 2).inode = 6,
+        ),
+        (
+            "files of an autofs: a number that is still free",
+            |record| in_autofs(record, 0).inode = AUTOFS_ROOT,
+        ),
+        (
+            "files of an autofs: a directory after what is in it",
+            |record| in_autofs(record, 2).directory = 5,
+        ),
+        ("files of an autofs: no such name", |record| {
+            in_autofs(record, 0).name.0.clear()
+        }),
+        ("files of an autofs: no such name", |record| {
+            in_autofs(record, 0).name.0 = b"..".to_vec()
+        }),
+        ("files of an autofs: no such name", |record| {
+            in_autofs(record, 0).name.0 = b"a/b".to_vec()
+        }),
+        ("files of an autofs: no such name", |record| {
+            in_autofs(record, 0).name.0 = vec![b'x'; 256]
+        }),
+        ("files of an autofs: no such link", |record| {
+            in_autofs(record, 1).node = AutofsNode::Link(Bytes(vec![b'x'; 4096]))
+        }),
+        ("files of an autofs: a time past its second", |record| {
+            in_autofs(record, 2).own.modified.nanos = 1_000_000_000
+        }),
+        ("files of an autofs: a file that is there twice", |record| {
+            in_autofs(record, 1).inode = 5
+        }),
+        ("files of an autofs: no such directory", |record| {
+            in_autofs(record, 2).directory = 3
+        }),
+        ("files of an autofs: no such directory", |record| {
+            in_autofs(record, 2).directory = 4
+        }),
+        ("files of an autofs: a place that is still free", |record| {
+            in_autofs(record, 2).place = 1
+        }),
+        ("files of an autofs: a place that is still free", |record| {
+            record.autofs[0].next_place = 2
+        }),
+        ("files of an autofs: a name that is there twice", |record| {
+            in_autofs(record, 1).name.0 = b"srv".to_vec()
+        }),
+    ];
+    for (wanted, change) in cases {
+        assert_eq!(after(change), wanted);
+    }
+    // One whose daemon is gone, with the longest names in a section.
+    let mut record = sample::x86();
+    record.autofs[0].daemon = None;
+    record.autofs[0].requests.clear();
+    let longest = AutofsFile {
+        name: Bytes(vec![b'x'; 255]),
+        node: AutofsNode::Link(Bytes(vec![b'y'; 4095])),
+        ..in_autofs(&mut record, 1).clone()
+    };
+    record.autofs_files[0].files[1] = longest.clone();
+    assert_eq!(sample::check(&record), Ok(()));
+    record.autofs_files[0].files = vec![longest; AutofsFiles::MOST];
+    assert!(record.write(Whole::default()).is_ok());
 }
