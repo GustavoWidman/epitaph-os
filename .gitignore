@@ -5,3 +5,4 @@
 /crates/cairn/fuzz/target
 /crates/cairn/fuzz/artifacts
 /crates/cairn/fuzz/corpus
+/docs/assets/*.cast

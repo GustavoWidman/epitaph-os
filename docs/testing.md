@@ -125,6 +125,16 @@ Two cards of one machine on a QEMU `hubport` are no measure of what a kernel sen
 
 [docs/assets/numbers.txt](assets/numbers.txt) has the timings that the readme and the other documents show, with what the rounds say of each: better, worse, or the same where they overlap. `cargo xtask numbers` writes the tables between `<!-- table: NAME -->` and `<!-- end -->` from it, the pictures between `<!-- chart: NAME -->` and `<!-- end -->`, and the charts in `docs/assets/`, each for light and dark pages and for wide and narrow ones. A host test fails if a table or a chart is out of date. Another fails if the speed chart shows a better or a worse picture than all results together.
 
+### The recording in the readme
+
+[docs/assets/session.py](assets/session.py) records `docs/assets/session.gif`. It boots the NixOS of `docs/assets/session.nix` with `cargo xtask run`, types a few commands on its console and keeps what comes out with the time it came. Nothing is sped up, but what comes before Epitaph's loader is cut. The container's image comes from Docker Hub, so this needs the internet:
+
+```sh
+nix develop -c nix shell --inputs-from . nixpkgs#asciinema-agg -c python3 docs/assets/session.py
+```
+
+Beside the picture it leaves the recording as `session.cast`, and as `session.whole.cast` with the build in it, which git ignores.
+
 ### The same code in other places
 
 Some code gets slower or faster by where it lies alone: how it falls on cache lines and in the tables that predict branches changes with everything linked before it. So two kernels can differ by a few percent on some CPUs without the change having a part in it, and more rounds don't show that. `--layouts` does:
