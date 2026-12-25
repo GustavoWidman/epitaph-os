@@ -17,6 +17,7 @@ use crate::{
     exec::HOST_PERSONALITY,
     fs::places,
     inet::tcp::{record::take_ports, TcpSocket},
+    pidfd::record::Targets,
     pipe::Pipe,
     poll::Head,
     process::{limits::RLIMIT_NOFILE, Pid, Process},
@@ -98,13 +99,14 @@ fn signals_of(pid: Pid, processes: &[Arc<Process>]) -> Arc<dyn PollHead> {
 pub fn open(
     record: &Record,
     terminals: &Terminals,
+    targets: &Targets,
     among: &mut places::Arrived,
 ) -> Result<Files, Error> {
     let behind = Behind::of(record)?;
     let all = Numbered::of(
         &record.files,
         |left| left.number,
-        |left| opened(left, terminals, &behind, among),
+        |left| opened(left, terminals, targets, &behind, among),
     );
     let timers = behind.timerfds.0.into_iter().map(|(_, timer)| timer);
     Ok(Files {
@@ -186,6 +188,7 @@ impl Behind {
 fn opened(
     left: &parts::File,
     terminals: &Terminals,
+    targets: &Targets,
     behind: &Behind,
     among: &mut places::Arrived,
 ) -> Made<Arc<OpenFile>> {
@@ -204,6 +207,7 @@ fn opened(
         To::Signals(mask) => SignalFd::new(*mask),
         To::TcpSocket(number) => behind.tcp_sockets.get(*number)?,
         To::Epoll(number) => behind.epolls.get(*number)?,
+        To::PidFd(serial) => targets.pidfd(*serial)?,
     };
     OpenFile::anonymous(ops, flags).map_err(|_| wrong("one that does not open"))
 }

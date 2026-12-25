@@ -37,7 +37,7 @@ macro_rules! sections {
 }
 
 sections! {
-    1 Machine "machine" version 2,
+    1 Machine "machine" version 3,
     2 Clock "clock" version 2,
     16 Setting "setting" version 1,
     32 DiskFilesystem "disk filesystem" version 2,
@@ -65,6 +65,7 @@ sections! {
     9 Process "process" version 3,
     10 Thread "thread" version 3,
     23 ProcessTimer "timer" version 1,
+    28 Gone "something that is gone" version 1,
     29 Interests "interests" version 1,
     11 X86Registers "x86_64 registers" version 2,
     12 Aarch64Registers "aarch64 registers" version 2,
@@ -90,6 +91,8 @@ fields! {
         pub next_inode: u64,
         /// The number of the next eventfd under `/proc/<pid>/fdinfo`.
         pub next_eventfd: u64,
+        /// The next number that tells processes and threads apart.
+        pub next_serial: u64,
     }
 
     /// The clock, by the counter of the CPUs, which runs on through the
@@ -642,6 +645,33 @@ fields! {
         pub most_resident: [u64; 2],
         /// The name and the login of its first thread, if that ended.
         pub first: Option<First>,
+        /// Tells it from every other process and thread that there was, or 0 if
+        /// nobody asked. A pidfd has it as its inode number.
+        pub serial: u64,
+        /// The core dump that somebody got of it.
+        pub dump: Option<Dump>,
+    }
+
+    pub struct Dump {
+        /// The signal and `si_code` that it is for.
+        pub signal: u32,
+        pub code: u32,
+        /// As `PR_GET_DUMPABLE` has it.
+        pub dumpable: u32,
+    }
+
+    /// A process that somebody waited for, or a thread that has ended. Only
+    /// pidfds still name it.
+    pub struct Gone {
+        pub serial: u64,
+        /// None for a thread, of which there is nothing more to tell.
+        pub process: Option<Ended>,
+    }
+
+    pub struct Ended {
+        /// As `wait4` had it.
+        pub status: u32,
+        pub dump: Option<Dump>,
     }
 
     /// What is left of a thread that gave its process the number.
@@ -772,6 +802,8 @@ fields! {
         /// The user and the session of the login.
         pub login: [u32; 2],
         pub used: Usage,
+        /// As that of a process. A pidfd of the first thread names the process.
+        pub serial: u64,
     }
 
     /// A call that was interrupted, or moved a part of what it was to move. The
@@ -965,6 +997,9 @@ choices! {
         /// A signalfd, for this set of signals.
         5 => Signals(u64),
         6 => Epoll(u32),
+        /// A pidfd of the process or thread with this serial number, which may be
+        /// gone.
+        7 => PidFd(u64),
         16 => TcpSocket(u32),
     }
 

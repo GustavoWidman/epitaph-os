@@ -26,6 +26,7 @@ use crate::{
     mm::user::{Backing, Sharing, Vma, VmaName},
     namespace::{Namespaces, Net, LINKS},
     netdev::config,
+    pidfd::{self, PidFd},
     pipe,
     sched::reschedule_if_needed,
     signalfd::SignalFd,
@@ -378,6 +379,9 @@ pub(super) fn open_files(files: &FdTable) -> impl Iterator<Item = (i32, Arc<Open
 /// What the record has no place for in an open file, whose name is one from the
 /// root of `fs`.
 fn why_no_file(file: &OpenFile, fs: &FsContext) -> Option<String> {
+    if pidfd::record::is_of_another_group(file) {
+        return Some("names a process that ended in a control group".into());
+    }
     let why = match file.ops_as::<TerminalFile>() {
         Some(on_terminal) => why_no_line(&on_terminal).map(String::from),
         None if is_kept(file) => {
@@ -412,6 +416,7 @@ fn is_kept(file: &OpenFile) -> bool {
     let has_place = pipe::is_pipe(file)
         || file.is_ops::<EventFd>()
         || file.is_ops::<TimerFd>()
+        || file.is_ops::<PidFd>()
         || file.is_ops::<SignalFd>()
         || file.is_ops::<TcpSocket>()
         || file.is_ops::<Epoll>();

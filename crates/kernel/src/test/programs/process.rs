@@ -14,9 +14,9 @@ use abi::{
 use epitaph_boot::elf::Machine;
 use handover::{
     parts::{
-        self, Call, Descriptor, Descriptors, End, File, First, Handler, Handlers, Holder, Life,
-        Like, Nameless, News, Phase, Places, Sleeping, Timer, TimerClock, TimerTells, To, Usage,
-        Worker,
+        self, Call, Descriptor, Descriptors, Dump, End, Ended, File, First, Gone, Handler,
+        Handlers, Holder, Life, Like, Nameless, News, Phase, Places, Sleeping, Timer, TimerClock,
+        TimerTells, To, Usage, Worker,
     },
     Bytes, Record,
 };
@@ -687,7 +687,7 @@ fn in_order(record: &Record) -> Record {
             To::TimerFd(number) => timerfds.put(number),
             To::TcpSocket(number) => tcp_sockets.put(number),
             To::Epoll(number) => epolls.put(number),
-            To::Line(_) | To::Signals(_) => {}
+            To::Line(_) | To::Signals(_) | To::PidFd(_) => {}
         }
     }
     let own = record.epolls.iter_mut().map(|one| &mut one.number);
@@ -727,6 +727,7 @@ fn is_same(holding: &Holding, record: &Record) -> TestResult {
         (again.processes == record.processes, "another process"),
         (again.threads == record.threads, "another thread"),
         (again.timers == record.timers, "other timers"),
+        (again.gone == record.gone, "others are gone"),
         (again.credentials == record.credentials, "other credentials"),
         (again.handlers == record.handlers, "other handlers"),
         (again.places == record.places, "other places"),
@@ -771,6 +772,54 @@ fn is_same(holding: &Holding, record: &Record) -> TestResult {
 /// stopped, and a child of 20001 that has ended is 20004.
 const FAMILY: [i32; 4] = [1, 20001, 20004, 20005];
 
+/// Gives the table of the first process pidfds of others, some of which are
+/// gone.
+fn add_pidfds(record: &mut Record) {
+    let first = record.machine.next_serial;
+    record.machine.next_serial += 5;
+    let serials = first..record.machine.next_serial;
+    for process in &mut record.processes {
+        process.serial = match process.pid {
+            20001 => first,
+            20004 => first + 1,
+            _ => 0,
+        };
+    }
+    for thread in record.threads.iter_mut().filter(|at| at.tid == 20003) {
+        thread.serial = first + 2;
+    }
+    let dump = Some(Dump {
+        signal: 11,
+        code: 1,
+        dumpable: 2,
+    });
+    let status = 0x8b;
+    record.gone = vec![
+        Gone {
+            serial: first + 3,
+            process: Some(Ended { status, dump }),
+        },
+        Gone {
+            serial: first + 4,
+            process: None,
+        },
+    ];
+    let descriptors = &mut record.descriptors[0].descriptors;
+    for serial in serials {
+        let file = record.files.last().map_or(1, |last| last.number + 1);
+        record.files.push(File {
+            number: file,
+            flags: OpenFlags::O_RDWR.0,
+            to: To::PidFd(serial),
+        });
+        descriptors.push(Descriptor {
+            number: descriptors.last().map_or(0, |last| last.number + 1),
+            is_closed_by_exec: true,
+            file,
+        });
+    }
+}
+
 /// Makes the family of the one process in `record`.
 fn add_family(record: &mut Record) -> TestResult {
     let ([process], [thread]) = (&record.processes[..], &record.threads[..]) else {
@@ -802,6 +851,11 @@ fn add_family(record: &mut Record) -> TestResult {
         },
         parts::Process {
             space: 0,
+            dump: Some(Dump {
+                signal: 11,
+                code: 2,
+                dumpable: 1,
+            }),
             exit_signal: 10,
             first: Some(First {
                 name: *b"gone\0\0\0\0\0\0\0\0\0\0\0\0",
@@ -895,6 +949,7 @@ pub fn a_family_comes_back() -> TestResult {
     let terminal = record.terminals[0].clone();
     add_history(&mut record);
     add_family(&mut record)?;
+    add_pidfds(&mut record);
     let arrived = arrive_all(&record).map_err(|error| {
         log!(Error, "ktest: {error}");
         "it cannot be made"
@@ -992,7 +1047,7 @@ type Damage = (&'static str, fn(&mut Record));
 
 /// Each of these is refused, and nothing of it stays.
 pub fn takes_no_process_that_it_cannot_run() -> TestResult {
-    let wrong: [Damage; 17] = [
+    let wrong: [Damage; 18] = [
         ("a thread of a process that ended", |record| {
             record.processes[0].life = Life::Ended(0)
         }),
@@ -1029,6 +1084,15 @@ pub fn takes_no_process_that_it_cannot_run() -> TestResult {
             if let TimerClock::Cpu(time) = &mut record.timers[2].clock {
                 time.of = Worker::Thread(7);
             }
+        }),
+        ("something gone that did not end", |record| {
+            record.gone.push(Gone {
+                serial: 1,
+                process: Some(Ended {
+                    status: 0x7e,
+                    dump: None,
+                }),
+            });
         }),
         ("a descriptor that no file has", |record| {
             record.interests[0].interests.pop();

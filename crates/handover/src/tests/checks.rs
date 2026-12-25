@@ -32,7 +32,7 @@ type Damage = fn(&mut Record);
 
 #[test]
 fn what_is_named_is_there() {
-    let cases: [(&str, Damage); 30] = [
+    let cases: [(&str, Damage); 36] = [
         ("address space: no such object", |record| {
             record.spaces[0].mappings[0].object = 5
         }),
@@ -71,7 +71,7 @@ fn what_is_named_is_there() {
             record.interests[1].epoll = 3
         }),
         ("interests: no such file", |record| {
-            record.interests[1].interests[0].file = 11
+            record.interests[1].interests[0].file = 19
         }),
         ("interests: interests out of order", |record| {
             record.interests[0].interests.swap(0, 1)
@@ -96,6 +96,27 @@ fn what_is_named_is_there() {
         ("interests: signals of a file that has none", |record| {
             record.interests[0].interests[0].signals_of = 1
         }),
+        ("file: a pidfd of nobody", |record| {
+            record.files[10].to = To::PidFd(72)
+        }),
+        ("file: a pidfd of nobody", |record| {
+            record.files[10].to = To::PidFd(0)
+        }),
+        (
+            "something that is gone: a serial number that is not its own",
+            |record| record.gone[1].serial = 90,
+        ),
+        (
+            "something that is gone: a serial number that is not its own",
+            |record| record.machine.next_serial = 89,
+        ),
+        (
+            "something that is gone: a serial number that is not its own",
+            |record| record.threads[2].serial = 71,
+        ),
+        ("something that is gone: numbers out of order", |record| {
+            record.gone[0].serial = 0
+        }),
         ("process: no such address space", |record| {
             record.processes[0].space = 3
         }),
@@ -118,7 +139,7 @@ fn what_is_named_is_there() {
             record.processes[1].mother = 3
         }),
         ("descriptors: no such file", |record| {
-            record.descriptors[0].descriptors[3].file = 11
+            record.descriptors[0].descriptors[3].file = 19
         }),
         ("thread: no such credentials", |record| {
             record.threads[0].credentials = 2
@@ -180,7 +201,7 @@ fn files_go_on_without_a_program() {
     };
     assert_eq!(without(|_| {}), Ok(()));
     let wrong = |change| without(change).unwrap_err();
-    let of_a_program: [fn(&mut Record); 9] = [
+    let of_a_program: [fn(&mut Record); 10] = [
         |record| record.spaces = sample::x86().spaces,
         |record| record.pipes = sample::x86().pipes,
         |record| record.eventfds = sample::x86().eventfds,
@@ -190,6 +211,7 @@ fn files_go_on_without_a_program() {
         |record| record.epolls = sample::x86().epolls,
         |record| record.interests = sample::x86().interests,
         |record| record.timers = sample::x86().timers,
+        |record| record.gone = sample::x86().gone,
     ];
     for change in of_a_program {
         assert_eq!(wrong(change), "record: something of a program");
@@ -325,6 +347,9 @@ fn family(record: &mut Record, parents: [i32; 3]) {
     record.processes.clear();
     record.threads.clear();
     record.timers.clear();
+    // The pidfds are of others.
+    record.files.truncate(10);
+    record.gone.clear();
     record.x86_registers.clear();
     for (pid, parent) in (1..).zip(parents) {
         record.processes.push(Process {
@@ -332,12 +357,14 @@ fn family(record: &mut Record, parents: [i32; 3]) {
             parent,
             mother: 0,
             pending: Vec::new(),
+            serial: 0,
             ..process.clone()
         });
         record.threads.push(Thread {
             tid: pid,
             process: pid,
             goes_on: GoesOn::InUserMode,
+            serial: 0,
             ..thread.clone()
         });
         record.x86_registers.push(X86Registers {

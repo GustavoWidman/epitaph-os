@@ -7,10 +7,10 @@ use alloc::vec::Vec;
 use crate::{
     order::sort_by_key,
     parts::{
-        Address, Clock, Contents, Countdown, Descriptors, DiskFilesystem, File, GoesOn, Handlers,
-        Host, Interest, Interests, Life, Mapping, News, Owner, Phase, Pipe, Place, Process,
-        ProcessTimer, Run, RunMarks, Runs, Setting, Space, TcpLife, TcpSocket, Thread, TimerClock,
-        TimerTells, To, Worker,
+        Address, Clock, Contents, Countdown, Descriptors, DiskFilesystem, File, GoesOn, Gone,
+        Handlers, Host, Interest, Interests, Life, Mapping, News, Owner, Phase, Pipe, Place,
+        Process, ProcessTimer, Run, RunMarks, Runs, Setting, Space, TcpLife, TcpSocket, Thread,
+        TimerClock, TimerTells, To, Worker,
     },
     record::place_of,
     section::Section,
@@ -66,6 +66,8 @@ impl Record {
                 exists(&self.tcp_sockets, |at| at.number, *number, "no such socket")
             }
             To::Epoll(number) => exists(&self.epolls, |at| at.number, *number, NO_EPOLL),
+            // Whoever has it comes after the files.
+            To::PidFd(_) => Ok(()),
         })?;
         each(&self.tcp_sockets, check_socket)?;
         self.check_ports()?;
@@ -80,6 +82,7 @@ impl Record {
         self.check_who_has_threads()?;
         each(&self.threads, |thread| self.check_thread(thread))?;
         self.check_timers()?;
+        self.check_serials()?;
         self.check_interests()?;
         self.check_registers()?;
         self.check_frames(around.take)
@@ -100,7 +103,8 @@ impl Record {
             && self.waiting.is_empty()
             && self.epolls.is_empty()
             && self.interests.is_empty()
-            && self.timers.is_empty();
+            && self.timers.is_empty()
+            && self.gone.is_empty();
         if !has_none {
             return Err(Why::Value("something of a program").of("record"));
         }
@@ -127,7 +131,8 @@ impl Record {
         rising(&self.places, |places| places.number)?;
         rising(&self.descriptors, |descriptors| descriptors.number)?;
         rising(&self.processes, |process| process.pid)?;
-        rising(&self.threads, |thread| thread.tid)
+        rising(&self.threads, |thread| thread.tid)?;
+        rising(&self.gone, |gone| gone.serial)
     }
 
     /// The part of [`Record::check`] that is about filesystems, which need
@@ -165,11 +170,35 @@ impl Record {
             | To::TimerFd(_)
             | To::TcpSocket(_)
             | To::Signals(_)
-            | To::Epoll(_) => Ok(()),
+            | To::Epoll(_)
+            | To::PidFd(_) => Ok(()),
         })?;
         each(&self.places, |places| {
             is_there(&places.root)?;
             is_there(&places.working)
+        })
+    }
+
+    /// No two have the same serial number, and no pidfd one that nobody has.
+    fn check_serials(&self) -> Result<(), Error> {
+        let known = self.processes.len() + self.threads.len() + self.gone.len();
+        let mut all = list_of(known).map_err(|why| why.of(Gone::NAME))?;
+        let of_processes = self.processes.iter().map(|process| process.serial);
+        let of_threads = self.threads.iter().map(|thread| thread.serial);
+        let of_living = of_processes.chain(of_threads);
+        all.extend(of_living.filter(|&serial| serial != 0));
+        all.extend(self.gone.iter().map(|gone| gone.serial));
+        sort_by_key(&mut all, |serial| *serial);
+        let is_whole = all.is_sorted_by(|one, next| one < next)
+            && all
+                .last()
+                .is_none_or(|&last| last < self.machine.next_serial);
+        if !is_whole {
+            return Err(Why::Value("a serial number that is not its own").of(Gone::NAME));
+        }
+        each(&self.files, |file| match &file.to {
+            To::PidFd(serial) if all.binary_search(serial).is_err() => Err("a pidfd of nobody"),
+            _ => Ok(()),
         })
     }
 

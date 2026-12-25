@@ -45,6 +45,7 @@ pub fn recorded(
         io_context,
         policy,
         timer_slack,
+        end,
         comm: _,
         // `Thread::usage` has them.
         faults: _,
@@ -84,7 +85,6 @@ pub fn recorded(
         resume,
         stake: _,
         vfork: _,
-        end: _,
     } = thread;
     let pending = signal::recorded(signals, |signals| &signals.pending, &numbers.sent)?;
     let Blocked {
@@ -156,6 +156,7 @@ pub fn recorded(
         persona: persona.load(Ordering::Relaxed),
         login: [uid, session],
         used: recorded_usage(&used(task, thread)),
+        serial: end.lock().as_ref().map_or(0, |end| end.serial),
     })
 }
 

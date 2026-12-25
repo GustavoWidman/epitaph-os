@@ -6,7 +6,7 @@ use core::mem;
 use crate::{
     parts::{
         Aarch64Registers, Clock, Credentials, Descriptors, DiskFilesystem, Epoll, EventFd, File,
-        Handlers, Interests, KernelFilesystem, Machine, MemoryAttributes, MemoryFilesystem,
+        Gone, Handlers, Interests, KernelFilesystem, Machine, MemoryAttributes, MemoryFilesystem,
         MemoryInodes, MemoryNames, Mount, MountedFilesystem, NamedFile, Network, NextNumbers,
         Object, Owner, Pipe, Places, Process, ProcessTimer, Run, Runs, Setting, Space, TcpSocket,
         Terminal, Thread, TimerFd, Waiting, X86Registers, READS,
@@ -42,6 +42,7 @@ pub struct Record {
     pub threads: Vec<Thread>,
     /// In the order of their processes and ids.
     pub timers: Vec<ProcessTimer>,
+    pub gone: Vec<Gone>,
     /// One for each thread, of the one kind or the other.
     pub x86_registers: Vec<X86Registers>,
     pub aarch64_registers: Vec<Aarch64Registers>,
@@ -105,6 +106,7 @@ impl Record {
             processes: Vec::new(),
             threads: Vec::new(),
             timers: Vec::new(),
+            gone: Vec::new(),
             x86_registers: Vec::new(),
             aarch64_registers: Vec::new(),
             disk_filesystems: Vec::new(),
@@ -167,6 +169,7 @@ impl Record {
         all(taker, &self.processes)?;
         all(taker, &self.threads)?;
         all(taker, &self.timers)?;
+        all(taker, &self.gone)?;
         all(taker, &self.interests)?;
         all(taker, &self.x86_registers)?;
         all(taker, &self.aarch64_registers)?;
@@ -294,6 +297,7 @@ pub(crate) struct Parts {
     processes: Vec<Process>,
     threads: Vec<Thread>,
     timers: Vec<ProcessTimer>,
+    gone: Vec<Gone>,
     x86_registers: Vec<X86Registers>,
     aarch64_registers: Vec<Aarch64Registers>,
     disk_filesystems: Vec<DiskFilesystem>,
@@ -334,6 +338,7 @@ impl Parts {
             Process::KIND => push(&mut self.processes, found),
             Thread::KIND => push(&mut self.threads, found),
             ProcessTimer::KIND => push(&mut self.timers, found),
+            Gone::KIND => push(&mut self.gone, found),
             X86Registers::KIND => push(&mut self.x86_registers, found),
             Aarch64Registers::KIND => push(&mut self.aarch64_registers, found),
             DiskFilesystem::KIND => push(&mut self.disk_filesystems, found),
@@ -384,6 +389,7 @@ impl Parts {
             processes: self.processes,
             threads: self.threads,
             timers: self.timers,
+            gone: self.gone,
             x86_registers: self.x86_registers,
             aarch64_registers: self.aarch64_registers,
             disk_filesystems: self.disk_filesystems,
