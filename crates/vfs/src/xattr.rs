@@ -35,6 +35,11 @@ impl Xattrs {
         self.0.iter().map(|(name, value)| room(name, value)).sum()
     }
 
+    /// Each with its value, in the order of their names.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
+        self.0.iter().map(|(name, value)| (&name[..], &value[..]))
+    }
+
     pub fn contains(&self, name: &[u8]) -> bool {
         self.0.contains_key(name)
     }

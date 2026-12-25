@@ -66,6 +66,11 @@ impl Pages {
         self.pages.insert(index, page);
     }
 
+    /// Puts `page` in a hole, for which the caller has accounted already.
+    pub fn add_counted(&mut self, index: u64, page: Page) {
+        self.pages.insert(index, Arc::new(page));
+    }
+
     /// Zeroes the bytes of `range` in the page at `index`, if there is one.
     pub fn zero(&self, index: u64, range: Range<usize>) {
         if let Some(page) = self.pages.get(index) {

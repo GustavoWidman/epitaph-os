@@ -27,6 +27,16 @@ impl Target {
         Ok(Target { text, page_of })
     }
 
+    /// The target of a link that is there already.
+    pub fn left(fs: &Arc<Shared>, text: &[u8]) -> Target {
+        let page_of = (text.len() > SHORT).then(|| fs.clone());
+        if page_of.is_some() {
+            fs.pages.add(1);
+        }
+        let text = text.to_vec();
+        Target { text, page_of }
+    }
+
     /// Its room in blocks of 512 bytes.
     pub fn blocks(&self) -> u64 {
         match self.page_of {

@@ -60,6 +60,13 @@ impl Room {
         taken.is_ok()
     }
 
+    /// Counts what is there already, whether or not the limit covers it.
+    pub fn add(&self, count: u64) {
+        if self.limit() != 0 {
+            self.used.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
     /// Gives back `count` of what was taken.
     pub fn give(&self, count: u64) {
         if self.limit() != 0 && count != 0 {
