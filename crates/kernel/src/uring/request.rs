@@ -380,9 +380,10 @@ impl Request {
                 Flow::Done(outcome) => return self.conclude(body, outcome),
                 Flow::Ready(events) => match self.watch(&mut body, events) {
                     // What came before it began to watch called nobody.
-                    Some(true) => continue,
-                    Some(false) => {}
-                    None => return self.hand_in(body, Class::Unbounded),
+                    Ok(Some(true)) => continue,
+                    Ok(Some(false)) => {}
+                    Ok(None) => return self.hand_in(body, Class::Unbounded),
+                    Err(err) => return self.conclude(body, Outcome::error(err)),
                 },
                 Flow::Arrival(offset) => {
                     let watcher: Arc<dyn Watcher> = self.clone();
@@ -476,15 +477,17 @@ impl Request {
 
     /// Watches the file for `events`, and reports whether it only began to.
     /// `None` if the file never announces any.
-    fn watch(self: &Arc<Self>, body: &mut Body, events: PollEvents) -> Option<bool> {
+    fn watch(self: &Arc<Self>, body: &mut Body, events: PollEvents) -> Result<Option<bool>> {
         if matches!(body.watched, Some((_, watched)) if watched == events) {
-            return Some(false);
+            return Ok(Some(false));
         }
-        let head = body.file.as_ref()?.poll_head()?;
+        let Some(head) = body.file.as_ref().and_then(|file| file.poll_head()) else {
+            return Ok(None);
+        };
         self.unwatch(body);
-        head.watch(self.clone(), events);
+        head.watch(self.clone(), events)?;
         body.watched = Some((head, events));
-        Some(true)
+        Ok(Some(true))
     }
 
     fn unwatch(self: &Arc<Self>, body: &mut Body) {

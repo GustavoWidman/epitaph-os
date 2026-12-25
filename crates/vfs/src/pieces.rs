@@ -236,18 +236,21 @@ impl<K: Copy + Ord, V> Pieces<K, V> {
         Some(&mut piece[place].1)
     }
 
-    /// Hands the first `most` values that `is_meant`, which leave, to `each` in
-    /// order, and returns how many that were.
+    /// Hands the first `most` values from the key `start` on that `is_meant`,
+    /// which leave, to `each` in order, and returns how many that were.
     pub fn extract(
         &mut self,
+        start: &K,
         most: u32,
         is_meant: impl Fn(&V) -> bool,
         mut each: impl FnMut(V),
     ) -> u32 {
         let mut count = 0;
-        let mut at = 0;
+        let mut at = self.piece_of(start);
         while at < self.pieces.len() && count < most {
-            let meant = self.pieces[at].extract_if(.., |(_, value)| is_meant(value));
+            let piece = &mut self.pieces[at];
+            let first = piece.partition_point(|(key, _)| key < start);
+            let meant = piece.extract_if(first.., |(_, value)| is_meant(value));
             for (_, value) in meant.take((most - count) as usize) {
                 count += 1;
                 self.len -= 1;
@@ -312,9 +315,10 @@ mod tests {
                 }
                 2 if below(100) == 0 => {
                     let (most, part) = (below(500), below(5));
+                    let is_meant = |value: &u32| *value % 5 == part;
                     let mut got = Vec::new();
-                    let count = pieces.extract(most, |value| value % 5 == part, |v| got.push(v));
-                    let meant = model.extract_if(.., |_, value| *value % 5 == part);
+                    let count = pieces.extract(&key, most, is_meant, |value| got.push(value));
+                    let meant = model.extract_if(key.., |_, value| is_meant(value));
                     let want: Vec<_> = meant.take(most as usize).map(|(_, value)| value).collect();
                     assert_eq!((count as usize, got), (want.len(), want));
                 }

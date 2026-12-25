@@ -144,7 +144,8 @@ impl Epoll {
         let _ = self.gate.user.add(u64::MAX);
         let inner = file.ops_as::<Epoll>();
         let interest = self.insert(key, file, head, EpollEvent { events, data }, inner.as_ref());
-        interest.listen();
+        let listens = interest.listen();
+        listens.map_err(|_| "no memory to watch a file")?;
         if interest.wanted() != PollEvents(0) {
             interest.stir(&mut self.settled());
         }

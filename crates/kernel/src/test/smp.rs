@@ -6,6 +6,7 @@ use alloc::{sync::Arc, vec::Vec};
 use core::{
     cell::Cell,
     hint::spin_loop,
+    ops::RangeInclusive,
     ptr,
     sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
@@ -13,7 +14,7 @@ use core::{
 
 use abi::{Errno, OpenFlags};
 use order::store_first;
-use vfs::{OpenFile, PollEvents, SleepyMutex};
+use vfs::{OpenFile, PollEvents, PollHead, SleepyMutex};
 
 use super::{check, sched::Join, Test, TestResult};
 use crate::{
@@ -80,6 +81,7 @@ pub(super) const TESTS: &[Test] = &[
     ("monitor_without_memory", monitor_without_memory),
     ("sleep_without_memory", sleep_without_memory),
     ("pressure_without_memory", pressure_without_memory),
+    ("watch_without_memory", watch_without_memory),
     ("end_without_memory", end_without_memory),
     ("tlb_shootdown", tlb_shootdown),
     ("shootdown_in_interrupt", shootdown_in_interrupt),
@@ -592,7 +594,7 @@ fn wait_within_a_wait() -> TestResult {
 }
 
 /// Memory that nobody else gets, as this has it.
-struct Taken {
+pub(super) struct Taken {
     frames: Vec<PhysAddr>,
     objects: Vec<Vec<u8>>,
 }
@@ -622,6 +624,16 @@ impl Taken {
         }
         self.objects.len() < self.objects.capacity()
     }
+
+    /// Gives back an object of each of `sizes` that is a multiple of 16.
+    pub(super) fn give_some(&mut self, sizes: RangeInclusive<usize>) {
+        for size in sizes.step_by(16) {
+            let found = self.objects.iter().position(|one| one.capacity() == size);
+            if let Some(found) = found {
+                self.objects.swap_remove(found);
+            }
+        }
+    }
 }
 
 impl Drop for Taken {
@@ -635,7 +647,7 @@ impl Drop for Taken {
 
 /// Takes all memory there is on this CPU while `work` runs, which may take
 /// what others give back meanwhile.
-fn without_memory(work: impl FnOnce(&mut Taken)) -> TestResult {
+pub(super) fn without_memory(work: impl FnOnce(&mut Taken)) -> TestResult {
     let mut taken = Taken::nothing();
     let is_all = taken.take();
     work(&mut taken);
@@ -827,6 +839,69 @@ fn triggers_without_memory() -> TestResult {
     let (file, error) = refused.ok_or("room for every trigger")?;
     check(error == Errno::ENOMEM, "another error than ENOMEM")?;
     check(set(file).is_ok(), "no trigger after a refusal")
+}
+
+/// Waiting for a file takes no memory that a thread cannot do without: many that
+/// begin to when there is none all hear of a change. Who asks to be told in
+/// another way is refused then, and not later.
+fn watch_without_memory() -> TestResult {
+    let here = only(percpu::this().id);
+    let head = Arc::new(Head::new());
+    let is_ready = Arc::new(AtomicBool::new(false));
+    let [begun, waiting, done] = [(); 3].map(|()| Arc::new(AtomicUsize::new(0)));
+    let until = |count: &AtomicUsize, least| {
+        while count.load(Ordering::Acquire) < least {
+            sched::yield_now();
+        }
+    };
+    let join = Join::new();
+    for _ in 0..MANY_WAITERS {
+        let (head, is_ready) = (head.clone(), is_ready.clone());
+        let (begun, waiting, done) = (begun.clone(), waiting.clone(), done.clone());
+        join.spawn_on(here, move || {
+            until(&begun, 1);
+            waiting.fetch_add(1, Ordering::AcqRel);
+            head.wait_kernel(PollEvents::IN, None, || {
+                is_ready.load(Ordering::Acquire).then_some(())
+            });
+            done.fetch_add(1, Ordering::AcqRel);
+            // With memory again it can end.
+            until(&begun, 2);
+            Ok(())
+        })?;
+    }
+    let watched = head.clone();
+    join.spawn_on(here, move || {
+        let watcher: Arc<dyn vfs::Watcher> = sched::current();
+        let heads: Vec<_> = (0..MANY_WAITERS).map(|_| Head::new()).collect();
+        let mut refused = None;
+        let result = without_memory(|_| {
+            refused = heads.iter().find_map(|head| {
+                let error = head.watch(watcher.clone(), PollEvents::IN).err()?;
+                Some((head, error))
+            });
+            begun.store(1, Ordering::Release);
+            until(&waiting, MANY_WAITERS);
+            (0..100).for_each(|_| sched::yield_now());
+            is_ready.store(true, Ordering::Release);
+            watched.notify(PollEvents::IN);
+            until(&done, MANY_WAITERS);
+        });
+        begun.store(2, Ordering::Release);
+        result?;
+        let (head, error) = refused.ok_or("there was memory for every watcher")?;
+        check(error == Errno::ENOMEM, "another error than ENOMEM")?;
+        check(!head.is_watched(), "a watcher that was refused stayed")?;
+        let again = head.watch(watcher.clone(), PollEvents::IN);
+        check(
+            again.is_ok() && head.is_watched(),
+            "no watcher after a refusal",
+        )?;
+        heads.iter().for_each(|head| head.unwatch(&watcher));
+        Ok(())
+    })?;
+    join.wait(MANY_WAITERS + 1)?;
+    check(!head.is_watched(), "a thread still watches")
 }
 
 /// Threads that end give their stacks back, which takes no memory.

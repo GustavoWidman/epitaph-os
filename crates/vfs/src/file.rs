@@ -370,8 +370,12 @@ impl OwnedInode {
 /// and the VFS only hands out.
 pub trait PollHead: Send + Sync {
     /// Calls `watcher` whenever one of `events`, or `ERR` or `HUP`, may have
-    /// become ready, until `unwatch`.
-    fn watch(&self, watcher: Arc<dyn Watcher>, events: PollEvents);
+    /// become ready, until `unwatch`. `ENOMEM` if there is no memory for it.
+    /// The caller holds no lock that nobody may wait for memory with.
+    fn watch(&self, watcher: Arc<dyn Watcher>, events: PollEvents) -> Result<()>;
+
+    /// Calls `watcher`, which watches already, for `events` instead.
+    fn change(&self, watcher: &Arc<dyn Watcher>, events: PollEvents);
 
     /// Stops every call to `watcher`, known by its address.
     fn unwatch(&self, watcher: &Arc<dyn Watcher>);

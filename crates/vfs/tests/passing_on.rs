@@ -7,7 +7,7 @@ use std::sync::{
     Arc,
 };
 
-use vfs::{PollEvents, Watcher, Watchers};
+use vfs::{PollEvents, Watcher, WatcherRoom, Watchers};
 
 /// Small deterministic pseudo-random numbers (xorshift).
 struct Random(u64);
@@ -66,6 +66,13 @@ struct Waiter {
     interrupted: bool,
 }
 
+fn watch(watchers: &mut Watchers, watcher: &Arc<dyn Watcher>, events: PollEvents) {
+    let mut room = WatcherRoom::new();
+    while !watchers.add(watcher, events, &mut room) {
+        room.make().unwrap();
+    }
+}
+
 struct Pipe {
     watchers: Watchers,
     waiters: Vec<Waiter>,
@@ -87,7 +94,11 @@ impl Pipe {
     fn come(&mut self, needs: usize) {
         let task = Arc::new(Task::default());
         let events = PollEvents::IN | PollEvents::SHARED;
-        self.watchers.add(task.clone(), events);
+        watch(
+            &mut self.watchers,
+            &(task.clone() as Arc<dyn Watcher>),
+            events,
+        );
         self.waiters.push(Waiter {
             task,
             needs,
@@ -142,7 +153,7 @@ impl Pipe {
             // Somebody who did not wait may have come first.
             Step::Takes if self.amount < waiter.needs => {
                 let events = PollEvents::IN | PollEvents::SHARED;
-                self.watchers.add(watcher, events);
+                watch(&mut self.watchers, &watcher, events);
                 Step::Looks
             }
             Step::Takes => {

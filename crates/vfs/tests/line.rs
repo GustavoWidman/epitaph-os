@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use vfs::{Line, PollEvents, Watcher, Watchers};
+use vfs::{Line, PollEvents, Room, Watcher, WatcherRoom, Watchers};
 
 /// Small deterministic pseudo-random numbers (xorshift).
 struct Random(u64);
@@ -14,6 +14,29 @@ impl Random {
         self.0 ^= self.0 << 17;
         (self.0 % limit as u64) as usize
     }
+}
+
+/// Adds `member` as the owner of a lock does.
+fn push(line: &mut Line<u64>, member: u64) -> u64 {
+    let mut room = Room::new();
+    for _ in 0..3 {
+        match line.push(member, &mut room) {
+            Ok(place) => return place,
+            Err(_) => room.make().unwrap(),
+        }
+    }
+    panic!("the line needs more and more");
+}
+
+fn add(watchers: &mut Watchers, watcher: &Arc<dyn Watcher>, events: PollEvents) {
+    let mut room = WatcherRoom::new();
+    for _ in 0..4 {
+        if watchers.add(watcher, events, &mut room) {
+            return;
+        }
+        room.make().unwrap();
+    }
+    panic!("the watchers need more and more");
 }
 
 #[test]
@@ -29,10 +52,16 @@ fn members_leave_from_anywhere() {
             0 => {
                 let most = [random.below(4), 300][usize::from(random.below(64) == 0)];
                 let part = random.below(7) as u64;
+                let start = match random.below(2) {
+                    0 => 0,
+                    _ => line.next_place() - random.below(model.len() + 1) as u64,
+                };
+                let is_meant = |one: &u64| one % 7 == part;
                 let mut got = Vec::new();
-                let count = line.extract(most as u32, |one| one % 7 == part, |one| got.push(one));
+                let count = line.extract(start, most as u32, is_meant, |one| got.push(one));
                 let want: Vec<u64> = model
                     .iter()
+                    .filter(|(place, _)| *place >= start)
                     .map(|&(_, one)| one)
                     .filter(|one| one % 7 == part)
                     .take(most)
@@ -41,7 +70,7 @@ fn members_leave_from_anywhere() {
                 model.retain(|(_, one)| !want.contains(one));
             }
             choice if (choice < 7) == grows || model.is_empty() => {
-                model.push((line.push(round), round));
+                model.push((push(&mut line, round), round));
             }
             _ => {
                 let (place, one) = model.remove(random.below(model.len()));
@@ -86,10 +115,18 @@ fn watchers_are_found_by_what_they_are() {
                 false => Arc::new(Ear::default()),
             };
             let events = [PollEvents::IN, PollEvents::OUT][random.below(2)];
-            watchers.add(one.clone(), events);
+            add(&mut watchers, &one, events);
             model.push((one, events));
         } else {
             let one = model[random.below(model.len())].0.clone();
+            if random.below(4) == 0 {
+                watchers.change(&one, PollEvents::OUT);
+                let own = model
+                    .iter_mut()
+                    .filter(|(it, _)| vfs::same_watcher(it, &one));
+                own.for_each(|(_, events)| *events = PollEvents::OUT);
+                continue;
+            }
             watchers.remove(&one);
             model.retain(|(other, _)| !vfs::same_watcher(other, &one));
         }
@@ -134,9 +171,11 @@ fn one_of_those_that_share_is_enough() {
     });
     let mut watchers = Watchers::new();
     for sharer in &sharers {
-        watchers.add(sharer.clone(), both | PollEvents::SHARED);
+        let sharer: Arc<dyn Watcher> = sharer.clone();
+        add(&mut watchers, &sharer, both | PollEvents::SHARED);
     }
-    watchers.add(alone.clone(), both);
+    let ear: Arc<dyn Watcher> = alone.clone();
+    add(&mut watchers, &ear, both);
     let heard = || sharers.each_ref().map(|one| *one.heard.lock().unwrap());
     watchers.wake(PollEvents::IN);
     assert_eq!(heard(), [1, 1, 0, 0]);

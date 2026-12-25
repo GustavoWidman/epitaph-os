@@ -1137,8 +1137,12 @@ impl Process {
 
 /// What becomes ready is the end of the process.
 impl PollHead for Process {
-    fn watch(&self, watcher: Arc<dyn Watcher>, events: PollEvents) {
-        self.ended.watch(watcher, events);
+    fn watch(&self, watcher: Arc<dyn Watcher>, events: PollEvents) -> Result<(), Errno> {
+        self.ended.watch(watcher, events)
+    }
+
+    fn change(&self, watcher: &Arc<dyn Watcher>, events: PollEvents) {
+        self.ended.change(watcher, events);
     }
 
     fn unwatch(&self, watcher: &Arc<dyn Watcher>) {

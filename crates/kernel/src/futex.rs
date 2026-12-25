@@ -18,16 +18,18 @@ pub mod pi;
 
 use alloc::{sync::Arc, vec::Vec};
 use core::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    ops::Range,
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 use abi::{futex::*, Errno, Pod};
-use vfs::{Line, PollEvents, Watcher};
+use vfs::{Line, PollEvents, Room, Watcher};
 
 use crate::{
     cgroup::memory,
     mm::VirtAddr,
+    poll::PAUSE,
     process::{
         self,
         signal::{self, Restart},
@@ -168,7 +170,8 @@ fn bring_word(address: u64) -> Result<(), Errno> {
 
 /// `FUTEX_WAIT`: sleeps while the word at `address` holds `expected`,
 /// until a wake that matches `bitset`, `deadline`, or a signal, which has the
-/// call restart as `restart` says.
+/// call restart as `restart` says. It may also return when nobody woke it, as it
+/// does before long when there is no memory to wait with.
 pub fn wait(
     address: u64,
     key: Key,
@@ -178,13 +181,15 @@ pub fn wait(
     restart: Restart,
 ) -> Result<u64, Errno> {
     memory::settle_before_sleep();
-    let ticket = enqueue(
-        address,
-        key,
-        expected,
-        bitset,
-        Sleeper::Task(sched::current()),
-    )?;
+    let sleeper = Sleeper::Task(sched::current());
+    let ticket = match enqueue(address, key, expected, bitset, sleeper) {
+        // Nobody could wake the thread, so that it is to look again soon.
+        Err(Errno::ENOMEM) => {
+            sched::sleep(PAUSE);
+            return Ok(0);
+        }
+        ticket => ticket?,
+    };
     // Another thread may take the signal, or `SIGCONT` end the stop, before
     // this one could look again.
     let is_interrupted = wall::sleep_until_woken(deadline.within(slack::own()), || {
@@ -265,38 +270,65 @@ fn enqueue(
         return Err(Errno::EINVAL);
     }
     let ticket = Ticket::new(sleeper, key);
+    let mut room = Room::new();
     // The word is read under the lock a waker takes, so a waker that changes
     // it and then wakes cannot slip in between.
-    let mut waiters = loop {
-        let waiters = WAITERS[key.bucket()].lock();
-        match read_word(address) {
+    loop {
+        let mut waiters = WAITERS[key.bucket()].lock();
+        let is_here = match read_word(address) {
             Some(word) if word? != expected => return Err(Errno::EAGAIN),
-            Some(_) => break waiters,
-            None => {
-                drop(waiters);
-                bring_word(address)?;
-            }
+            word => word.is_some(),
+        };
+        if is_here && push(&mut waiters, key, bitset, &ticket, &mut room) {
+            return Ok(ticket);
         }
-    };
-    push(&mut waiters, key, bitset, &ticket);
-    Ok(ticket)
+        drop(waiters);
+        match is_here {
+            true => room.make()?,
+            false => bring_word(address)?,
+        }
+    }
 }
 
-fn push(waiters: &mut Line<Waiter>, key: Key, bitset: u32, ticket: &Arc<Ticket>) {
-    let place = waiters.push(Waiter {
-        key,
-        bitset,
-        ticket: ticket.clone(),
-    });
+/// Adds the waiter that `ticket` is of, unless that takes memory that `room` has
+/// not.
+fn push(
+    waiters: &mut Line<Waiter>,
+    key: Key,
+    bitset: u32,
+    ticket: &Arc<Ticket>,
+    room: &mut Room<Waiter>,
+) -> bool {
+    if !waiters.fits(room) {
+        return false;
+    }
+    let ticket = ticket.clone();
+    put(
+        waiters,
+        Waiter {
+            key,
+            bitset,
+            ticket,
+        },
+        room,
+    );
+    true
+}
+
+/// Adds `waiter`, for whom there is room.
+fn put(waiters: &mut Line<Waiter>, waiter: Waiter, room: &mut Room<Waiter>) {
+    // Whoever takes it out looks at the place under the lock that is held.
+    let ticket = waiter.ticket.clone();
+    let place = waiters.push(waiter, room);
+    let place = place.unwrap_or_else(|_| unreachable!("there was room"));
     ticket.place.store(place, Ordering::Relaxed);
 }
 
-/// Has the calls that wake or move waiters on `key` fail, as `task` waits for
-/// [`pi`] to hand it that futex, until [`dequeue`] takes the mark away.
-fn mark(key: Key, task: Arc<Task>) -> Arc<Ticket> {
-    let ticket = Ticket::new(Sleeper::Task(task), key);
-    push(&mut WAITERS[key.bucket()].lock(), key, MARK, &ticket);
-    ticket
+/// Has the calls that wake or move waiters on `key` fail, as the task of `ticket`
+/// waits for [`pi`] to hand it that futex, until [`dequeue`] takes the mark
+/// away. Returns false if that takes memory that `room` has not.
+fn mark(key: Key, ticket: &Arc<Ticket>, room: &mut Room<Waiter>) -> bool {
+    push(&mut WAITERS[key.bucket()].lock(), key, MARK, ticket, room)
 }
 
 /// Whether anybody waits on `key` for a wake.
@@ -338,28 +370,59 @@ pub fn wake(key: Key, count: u32, bitset: u32) -> Result<u64, Errno> {
     if bitset == 0 {
         return Err(Errno::EINVAL);
     }
-    let taken = Taken::out_of(&mut WAITERS[key.bucket()].lock(), key, count, bitset);
-    taken.wake()
+    let bucket = &WAITERS[key.bucket()];
+    let mut woken = 0;
+    // Who comes from here on is not among them.
+    let mut among = None;
+    loop {
+        let taken = {
+            let mut waiters = bucket.lock();
+            let among = among.get_or_insert(0..waiters.next_place());
+            Taken::out_of(&mut waiters, key, count - woken, bitset, among)
+        };
+        let is_all = !taken.is_full();
+        woken += taken.wake()?;
+        if is_all || woken == count {
+            return Ok(woken.into());
+        }
+    }
 }
 
 /// Waiters taken out of their bucket. They are woken once its lock is free,
 /// so that none runs only to wait for it.
 #[derive(Default)]
 struct Taken {
-    first: Option<Arc<Ticket>>,
-    /// Allocates nothing for the one waiter that most wakes are for.
-    others: Vec<Arc<Ticket>>,
+    tickets: [Option<Arc<Ticket>>; Taken::MOST],
+    count: usize,
     /// A [`mark`] was among them.
     met_mark: bool,
 }
 
 impl Taken {
-    /// Takes the oldest `count` waiters on `key` whose bitset meets `bitset`.
-    fn out_of(waiters: &mut Line<Waiter>, key: Key, count: u32, bitset: u32) -> Taken {
+    /// The most that are taken at once, as under the lock there is no memory
+    /// for more.
+    const MOST: usize = 16;
+
+    /// Whether there may be more to take.
+    fn is_full(&self) -> bool {
+        self.count == Taken::MOST
+    }
+
+    /// Takes the oldest `count` waiters on `key` whose bitset meets `bitset`, or
+    /// some of them, of those at the places `among`. Those that are left begin
+    /// behind the last it took, so that the next call goes on there.
+    fn out_of(
+        waiters: &mut Line<Waiter>,
+        key: Key,
+        count: u32,
+        bitset: u32,
+        among: &mut Range<u64>,
+    ) -> Taken {
+        let Range { start, end } = among;
         let mut taken = Taken::default();
         let met_mark = Cell::new(false);
         let is_meant = |waiter: &Waiter| {
-            if waiter.key != key {
+            if waiter.key != key || waiter.ticket.place.load(Ordering::Relaxed) >= *end {
                 return false;
             }
             if waiter.bitset == MARK {
@@ -367,12 +430,11 @@ impl Taken {
             }
             waiter.bitset & bitset != 0
         };
-        waiters.extract(count, is_meant, |waiter| {
+        waiters.extract(*start, count.min(Taken::MOST as u32), is_meant, |waiter| {
+            *start = waiter.ticket.place.load(Ordering::Relaxed) + 1;
             waiter.ticket.queued.store(false, Ordering::Release);
-            match taken.first {
-                None => taken.first = Some(waiter.ticket),
-                Some(_) => taken.others.push(waiter.ticket),
-            }
+            taken.tickets[taken.count] = Some(waiter.ticket);
+            taken.count += 1;
         });
         taken.met_mark = met_mark.get();
         taken
@@ -380,18 +442,16 @@ impl Taken {
 
     /// Wakes them, and returns how many there are if no [`mark`] was among
     /// them.
-    fn wake(self) -> Result<u64, Errno> {
-        let mut woken = 0;
-        for ticket in self.first.iter().chain(&self.others) {
+    fn wake(self) -> Result<u32, Errno> {
+        for ticket in self.tickets.iter().take(self.count).flatten() {
             match &ticket.sleeper {
                 Sleeper::Task(task) => sched::wake(task),
                 Sleeper::Watcher(watcher) => watcher.clone().wake(PollEvents::IN),
             }
-            woken += 1;
         }
         match self.met_mark {
             true => Err(Errno::EINVAL),
-            false => Ok(woken),
+            false => Ok(self.count as u32),
         }
     }
 }
@@ -399,7 +459,8 @@ impl Taken {
 /// `FUTEX_REQUEUE` and `FUTEX_CMP_REQUEUE`: wakes up to `wake_count`
 /// waiters on `from` and moves up to `requeue_count` more to `to`. With
 /// `expected`, fails with `EAGAIN` unless the word at `address` holds it.
-/// Returns how many were woken or moved.
+/// Returns how many were woken or moved. Those that there is no memory to move
+/// are woken, and look at what they wait for themselves.
 pub fn requeue(
     address: u64,
     from: Key,
@@ -408,52 +469,133 @@ pub fn requeue(
     requeue_count: u32,
     expected: Option<u32>,
 ) -> Result<u64, Errno> {
-    let (from_bucket, to_bucket) = (from.bucket(), to.bucket());
-    // Locked in index order, and released the other way round, which also
-    // restores the interrupt state each lock saved.
-    let (mut low, mut high) = loop {
-        let low = WAITERS[from_bucket.min(to_bucket)].lock();
-        let high = (from_bucket != to_bucket).then(|| WAITERS[from_bucket.max(to_bucket)].lock());
-        let Some(expected) = expected else {
-            break (low, high);
-        };
-        match read_word(address) {
-            Some(word) if word? != expected => return Err(Errno::EAGAIN),
-            Some(_) => break (low, high),
-            None => {
-                drop(high);
-                drop(low);
+    let mut requeue = Requeue {
+        from,
+        to,
+        wakes: wake_count,
+        moves: requeue_count,
+        among: None,
+        is_unmarked: false,
+        room: Room::new(),
+    };
+    let mut done = 0;
+    loop {
+        let (count, goes_on) = match requeue.step(address, expected)? {
+            Step::Absent => {
                 bring_word(address)?;
+                continue;
+            }
+            Step::Moved(taken, moved, goes_on) => (taken.wake()? + moved, goes_on),
+        };
+        done += u64::from(count);
+        if !goes_on {
+            return Ok(done);
+        }
+        if requeue.room.make().is_err() {
+            requeue.wakes = requeue.wakes.saturating_add(requeue.moves);
+            requeue.moves = 0;
+        }
+    }
+}
+
+/// What is left of a call of [`requeue`].
+struct Requeue {
+    from: Key,
+    to: Key,
+    wakes: u32,
+    moves: u32,
+    /// The places on `from` where those are that the call is about and that it
+    /// has not come by.
+    among: Option<Range<u64>>,
+    /// No [`mark`] is among them.
+    is_unmarked: bool,
+    room: Room<Waiter>,
+}
+
+/// What came of a step of [`requeue`].
+enum Step {
+    /// The word has to be brought into memory.
+    Absent,
+    /// Those to wake, how many others were moved, and whether there may be
+    /// more to do once there is room.
+    Moved(Taken, u32, bool),
+}
+
+impl Requeue {
+    /// Wakes and moves as many as can be without memory being made.
+    fn step(&mut self, address: u64, expected: Option<u32>) -> Result<Step, Errno> {
+        let (from, to) = (self.from, self.to);
+        let (from_bucket, to_bucket) = (from.bucket(), to.bucket());
+        // Locked in index order, and released the other way round, which also
+        // restores the interrupt state each lock saved.
+        let mut low = WAITERS[from_bucket.min(to_bucket)].lock();
+        let mut high =
+            (from_bucket != to_bucket).then(|| WAITERS[from_bucket.max(to_bucket)].lock());
+        // The call is about those that were there while the word held that, so
+        // what it changes to between two steps makes no difference.
+        if let Some(expected) = expected.filter(|_| self.among.is_none()) {
+            match read_word(address) {
+                Some(word) if word? != expected => return Err(Errno::EAGAIN),
+                Some(_) => {}
+                None => return Ok(Step::Absent),
             }
         }
-    };
-    let (source, mut target) = match high.as_mut() {
-        Some(high) if from_bucket > to_bucket => (high, Some(&mut low)),
-        high => (&mut low, high),
-    };
-    let mut taken = Taken::out_of(source, from, wake_count, MATCH_ANY);
-    taken.met_mark |= source
-        .iter()
-        .any(|(_, waiter)| waiter.key == from && waiter.bitset == MARK);
-    let requeue_count = if taken.met_mark { 0 } else { requeue_count };
-    let is_meant = |waiter: &Waiter| waiter.key == from;
-    let moved = match target.as_mut() {
-        None => {
-            let waiters = source.iter_mut().filter(|waiter| is_meant(waiter));
-            let moved = waiters.take(requeue_count as usize);
-            moved.map(|waiter| waiter.key = to).count() as u32
+        let (source, target) = match high.as_mut() {
+            Some(high) if from_bucket > to_bucket => (high, Some(&mut low)),
+            high => (&mut low, high),
+        };
+        let among = self.among.get_or_insert(0..source.next_place());
+        let mut taken = Taken::out_of(source, from, self.wakes, MATCH_ANY, among);
+        self.wakes -= taken.count as u32;
+        if taken.is_full() && self.wakes > 0 && !taken.met_mark {
+            return Ok(Step::Moved(taken, 0, true));
         }
-        Some(target) => source.extract(requeue_count, is_meant, |mut waiter| {
-            let ticket = waiter.ticket.clone();
-            waiter.key = to;
-            // Whoever takes it out looks at both under the locks held here.
-            ticket.bucket.store(to_bucket, Ordering::Release);
-            ticket.place.store(target.push(waiter), Ordering::Relaxed);
-        }),
-    };
-    drop(high);
-    drop(low);
-    Ok(taken.wake()? + u64::from(moved))
+        let Range { start, end } = among;
+        // Nobody comes to those places any more, so one look is enough.
+        if !self.is_unmarked {
+            let is_mark = |(place, waiter): (u64, &Waiter)| {
+                place < *end && waiter.key == from && waiter.bitset == MARK
+            };
+            taken.met_mark |= source.iter().any(is_mark);
+            self.is_unmarked = true;
+        }
+        if taken.met_mark {
+            return Ok(Step::Moved(taken, 0, false));
+        }
+        let is_meant = |waiter: &Waiter| {
+            waiter.key == from && waiter.ticket.place.load(Ordering::Relaxed) < *end
+        };
+        let is_full = Cell::new(false);
+        let moved = match target {
+            None => {
+                let waiters = source.iter_mut().filter(|waiter| is_meant(waiter));
+                let moved = waiters.take(self.moves as usize);
+                moved.map(|waiter| waiter.key = to).count() as u32
+            }
+            Some(target) => {
+                let target = RefCell::new((&mut **target, &mut self.room));
+                let fits = |waiter: &Waiter| {
+                    if is_full.get() || !is_meant(waiter) {
+                        return false;
+                    }
+                    let (target, room) = &mut *target.borrow_mut();
+                    is_full.set(!target.fits(room));
+                    !is_full.get()
+                };
+                source.extract(*start, self.moves, fits, |mut waiter| {
+                    waiter.key = to;
+                    *start = waiter.ticket.place.load(Ordering::Relaxed) + 1;
+                    // Whoever takes it out looks at both under the locks held
+                    // here.
+                    waiter.ticket.bucket.store(to_bucket, Ordering::Release);
+                    let (target, room) = &mut *target.borrow_mut();
+                    put(target, waiter, room);
+                })
+            }
+        };
+        self.moves -= moved;
+        Ok(Step::Moved(taken, moved, is_full.get()))
+    }
 }
 
 /// Wakes `count` waiters on the word at `address`, for a thread's

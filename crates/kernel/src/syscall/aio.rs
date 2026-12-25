@@ -526,8 +526,12 @@ fn poll(reply: Reply, file: Arc<OpenFile>, iocb: &Iocb) -> Result<()> {
     if !context.allow_cancel(poll.clone()) {
         return Err(Errno::EINVAL);
     }
-    head.watch(poll.clone(), poll.events);
+    let watched = head.watch(poll.clone(), poll.events);
     if poll.claim() {
+        if let Err(error) = watched {
+            poll.end(Err(error));
+            return Ok(());
+        }
         poll.look();
     }
     Ok(())
@@ -544,7 +548,7 @@ impl Poll {
         loop {
             let ready = self.file.poll() & self.events;
             if ready.0 != 0 {
-                return self.end(ready);
+                return self.end(Ok(ready));
             }
             // What was announced meanwhile found it claimed. What is announced
             // after the next look must not.
@@ -555,7 +559,7 @@ impl Poll {
         }
     }
 
-    fn end(self: &Arc<Self>, ready: PollEvents) {
+    fn end(self: &Arc<Self>, ready: Result<PollEvents>) {
         if let Some(head) = self.file.poll_head() {
             let watcher: Arc<dyn Watcher> = self.clone();
             head.unwatch(&watcher);
@@ -564,7 +568,7 @@ impl Poll {
         if let Some(reply) = reply {
             let request: Arc<dyn Cancel> = self.clone();
             reply.context.disallow_cancel(&request);
-            reply.send(Ok(ready.0.into()));
+            reply.send(ready.map(|ready| ready.0.into()));
         }
     }
 }
@@ -584,7 +588,7 @@ impl Work for Poll {
             By::Owner | By::Leaver => self.look(),
             By::Kernel => {
                 let announced = PollEvents(self.announced.load(Ordering::Relaxed));
-                self.end(announced & self.events);
+                self.end(Ok(announced & self.events));
             }
         }
     }
@@ -598,7 +602,7 @@ impl Cancel for Poll {
     fn cancel(self: Arc<Self>) -> bool {
         let claimed = self.claim();
         if claimed {
-            self.end(PollEvents(0));
+            self.end(Ok(PollEvents(0)));
         }
         claimed
     }

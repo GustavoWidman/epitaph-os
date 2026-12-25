@@ -99,7 +99,10 @@ fn wait(targets: &mut [Target], deadline: Option<Instant>, restart: Restart) -> 
             }
         }
         if let Some(head) = target.file.as_ref().and_then(|file| file.poll_head()) {
-            head.watch(watcher.clone(), target.events);
+            watched = head.watch(watcher.clone(), target.events);
+            if watched.is_err() {
+                break;
+            }
             heads.push(head);
         }
     }
