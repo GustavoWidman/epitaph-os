@@ -159,6 +159,10 @@ impl Host {
                 begin = Some(iss);
                 self.connections.remove(&key);
             } else {
+                let parts = connection.parts(now).unwrap();
+                let end = segment.seq() + segment.payload.len();
+                let is_inside = !parts.state.synchronized() || end <= parts.rcv_adv;
+                assert!(is_inside || segment.payload.is_empty());
                 let events = connection.input(now, &segment, out);
                 self.record(key, events);
                 return;
@@ -210,7 +214,10 @@ impl Host {
             .map(|(k, _)| *k)
             .collect();
         for key in due {
-            let events = self.conn(key).on_timer(now, out);
+            let connection = self.conn(key);
+            let events = connection.on_timer(now, out);
+            // Or the timer would go off for ever.
+            assert!(connection.deadline().is_none_or(|at| at > now));
             self.record(key, events);
         }
     }
@@ -302,6 +309,8 @@ pub struct Net {
     pub super_segments: Vec<(usize, usize)>,
     /// The link takes super-segments whole, as a pair of `veth` does.
     pub whole: bool,
+    /// The host that hears nothing: whether that is a.
+    absent: Option<bool>,
 }
 
 pub mod tcp_trace {
@@ -339,6 +348,7 @@ impl Net {
             filter: None,
             super_segments: Vec::new(),
             whole: false,
+            absent: None,
         }
     }
 
@@ -444,6 +454,10 @@ impl Net {
                     .map(|(i, _)| i)
                     .expect("a packet");
                 let packet = self.queue.swap_remove(index);
+                if self.absent == Some(!packet.to_b) {
+                    self.dropped += 1;
+                    continue;
+                }
                 self.delivered += 1;
                 let mut out = Vec::new();
                 let wire = Packet::from_wire(Bytes::from_vec(packet.bytes));
@@ -465,6 +479,32 @@ impl Net {
                 self.send(false, out);
             }
         }
+    }
+
+    /// Host `a` hears and sends nothing for `pause`, as while its next kernel
+    /// starts, which then goes on with the connections it had. The other one
+    /// goes on all the time, and its program does `step` after every event.
+    pub fn restart(&mut self, a: bool, pause: Duration, mut step: impl FnMut(&mut Net)) {
+        let quiet = self.now;
+        let connections = std::mem::take(&mut self.host(a).connections);
+        let parts = |(key, connection): (Key, Connection)| (key, connection.parts(quiet).unwrap());
+        let parts: Vec<_> = connections.into_iter().map(parts).collect();
+        // What it sent before is still on its way.
+        self.absent = Some(a);
+        self.run(pause, |net| {
+            step(net);
+            false
+        });
+        self.absent = None;
+        self.now = quiet + pause;
+        let now = self.now;
+        let mut out = Vec::new();
+        for (key, parts) in parts {
+            let mut made = Connection::from_parts(parts).unwrap();
+            made.resume(quiet, now, &mut out);
+            self.host(a).connections.insert(key, made);
+        }
+        self.send(a, out);
     }
 
     pub fn host(&mut self, a: bool) -> &mut Host {

@@ -1236,3 +1236,237 @@ fn data_handed_over_between_segments() {
         }
     }
 }
+
+/// A stream from a to b and one back, both ended by their program, while one
+/// host or the other restarts now and then.
+#[test]
+fn streams_are_whole_whenever_a_host_restarts() {
+    for seed in 0..400 {
+        let mut rng = Rng::new(seed);
+        let faults = Faults {
+            loss: [0.0, 0.01, 0.05][rng.below(3) as usize],
+            duplicate: [0.0, 0.02][rng.below(2) as usize],
+            jitter: Duration::from_millis([0, 3][rng.below(2) as usize]),
+            ..Faults::default()
+        };
+        let config = Config {
+            receive_buffer: 16 << (10 + rng.below(5)),
+            nodelay: rng.chance(0.5),
+            segment_limit: [0, 60_000][rng.below(2) as usize],
+            ..config()
+        };
+        let mut net = Net::new(v4(1), v4(2), config, faults, seed);
+        let (client, server) = handshake(&mut net);
+        let data = [seed, seed + 1].map(|seed| pattern(rng.below(400_000) as usize, seed));
+        let mut written = [0; 2];
+        let mut got = [Vec::new(), Vec::new()];
+        let mut step = |net: &mut Net, absent: Option<bool>| {
+            for (index, a, key) in [(0, true, client), (1, false, server)] {
+                if absent == Some(a) {
+                    continue;
+                }
+                net.act(a, |host, now, out| {
+                    if host.connections.contains_key(&key) {
+                        host.write(now, key, &data[index], &mut written[index], out);
+                        if written[index] == data[index].len() {
+                            host.conn(key).shutdown();
+                            host.conn(key).output(now, out);
+                        }
+                        host.read(now, key, &mut got[index], out);
+                    }
+                });
+            }
+            got[0].len() == data[1].len() && got[1].len() == data[0].len()
+        };
+        for _ in 0..1 + rng.below(4) {
+            let mut left = rng.below(300);
+            net.run(Duration::from_secs(100), |net| {
+                step(net, None);
+                left = left.saturating_sub(1);
+                left == 0
+            });
+            let (a, pause) = (rng.chance(0.5), Duration::from_millis(1 + rng.below(3000)));
+            net.restart(a, pause, |net| {
+                step(net, Some(a));
+            });
+        }
+        let done = net.run(Duration::from_secs(200), |net| step(net, None));
+        assert!(
+            done,
+            "seed {seed}: {:?} {:?}",
+            states(&net.a),
+            states(&net.b)
+        );
+        assert!(got[0] == data[1] && got[1] == data[0], "seed {seed}");
+        assert_eq!(
+            (net.a.resets_sent, net.b.resets_sent),
+            (0, 0),
+            "seed {seed}"
+        );
+    }
+}
+
+/// No loss is seen in what the peer had acknowledged while nobody listened, so
+/// the stream goes on as fast as before.
+#[test]
+fn a_restart_does_not_narrow_the_congestion_window() {
+    for events in 0..150 {
+        let mut net = Net::new(v4(1), v4(2), config(), Faults::default(), 3);
+        let (client, server) = handshake(&mut net);
+        let data = pattern(3_000_000, 4);
+        let (mut written, mut got) = (0, Vec::new());
+        let mut step = |net: &mut Net, listens: bool| {
+            if listens {
+                net.act(true, |host, now, out| {
+                    host.write(now, client, &data, &mut written, out)
+                });
+            }
+            net.act(false, |host, now, out| {
+                host.read(now, server, &mut got, out)
+            });
+            got.len() == data.len()
+        };
+        let mut left = events;
+        net.run(Duration::from_secs(1), |net| {
+            step(net, true);
+            left -= 1;
+            left <= 0
+        });
+        let before = net.a.conn(client).info(net.now);
+        net.restart(true, Duration::from_millis(1300), |net| {
+            step(net, false);
+        });
+        let start = net.now;
+        net.run(Duration::from_millis(100), |net| step(net, true));
+        let after = net.a.conn(client).info(net.now);
+        assert!(
+            after.snd_cwnd >= before.snd_cwnd,
+            "{events}: {before:?} {after:?}"
+        );
+        assert_eq!(after.ca_state, 0);
+        assert!(after.total_retrans <= before.total_retrans + 1);
+        assert!(after.rtt_us < 30_000, "{events}: {after:?}");
+        let done = net.run(Duration::from_secs(20), |net| step(net, true));
+        assert!(done);
+        assert!(net.now.since(start) < Duration::from_secs(2));
+    }
+}
+
+/// What measures how long the peer is silent does not count the time in which
+/// it was this end that did not listen.
+#[test]
+fn a_long_restart_is_not_the_silence_of_the_peer() {
+    let second = Duration::from_secs(1);
+    let config = Config {
+        user_timeout: 2 * second,
+        keepalive: true,
+        keep_idle: second,
+        keep_interval: second,
+        keep_count: 2,
+        ..config()
+    };
+    for is_idle in [true, false] {
+        let mut net = Net::new(v4(1), v4(2), config, Faults::default(), 5);
+        let (client, server) = handshake(&mut net);
+        // The other end asks as well, and would give up.
+        net.b.conn(server).config.keepalive = false;
+        let now = net.now;
+        net.b.conn(server).keepalive_changed(now);
+        net.run(Duration::from_millis(500), |_| false);
+        if !is_idle {
+            net.act(true, |host, now, out| {
+                host.write(now, client, &[7; 5000], &mut 0, out)
+            });
+        }
+        let sent = net.trace.len();
+        net.restart(true, 60 * second, |_| {});
+        // One segment asks for what is on its way, and nothing goes for nothing.
+        let from_a = net.trace[sent..].iter().filter(|segment| segment.0);
+        assert_eq!(from_a.count(), usize::from(!is_idle));
+        assert!(!net.run(10 * second, |net| {
+            net.a.conn(client).state() != State::Established
+        }));
+        assert!(!net.a.conn(client).is_under_way());
+    }
+}
+
+/// The peer says once that its window opened. If nobody listened then, a probe
+/// finds out at once.
+#[test]
+fn a_window_that_opened_during_a_restart() {
+    let (mut net, client, server) = shut_window(6);
+    // The next probe is due in a long time.
+    net.run(Duration::from_secs(300), |_| false);
+    net.restart(true, Duration::from_secs(1), |net| {
+        net.act(false, |host, now, out| {
+            host.read(now, server, &mut Vec::new(), out)
+        });
+    });
+    let start = net.now;
+    let done = net.run(Duration::from_secs(100), |net| {
+        net.act(false, |host, now, out| {
+            host.read(now, server, &mut Vec::new(), out)
+        });
+        net.a.conn(client).queued() == 0
+    });
+    assert!(done);
+    assert!(net.now.since(start) < Duration::from_millis(300));
+}
+
+/// A path that swallows large packets says so once. The connection goes on with
+/// what it learned then, though nobody tells it again.
+#[test]
+fn a_restart_keeps_the_size_of_packets() {
+    let mut net = Net::new(v4(1), v4(2), config(), Faults::default(), 7);
+    let (client, server) = handshake(&mut net);
+    let data = pattern(300_000, 8);
+    let (mut written, mut got) = (0, Vec::new());
+    net.act(true, |host, now, out| {
+        host.write(now, client, &data, &mut written, out);
+        let una = host.conn(client).parts(now).unwrap().snd_una;
+        assert!(host.conn(client).path_mtu(una, 1000));
+        host.conn(client).output(now, out);
+    });
+    net.filter = Some(Box::new(|to_b, seen| to_b && seen.len > 948));
+    net.restart(true, Duration::from_secs(1), |_| {});
+    let start = net.now;
+    let done = net.run(Duration::from_secs(30), |net| {
+        net.act(true, |host, now, out| {
+            host.write(now, client, &data, &mut written, out)
+        });
+        net.act(false, |host, now, out| {
+            host.read(now, server, &mut got, out)
+        });
+        got.len() == data.len()
+    });
+    assert!(done && got == data);
+    assert_eq!(net.a.conn(client).mss(), 948);
+    assert!(net.now.since(start) < Duration::from_millis(500));
+}
+
+/// A handshake goes on wherever it was, on either side.
+#[test]
+fn a_restart_during_the_handshake() {
+    for (a, delay) in [true, false]
+        .into_iter()
+        .flat_map(|a| (0..16).map(move |ms| (a, ms)))
+    {
+        let mut net = Net::new(v4(1), v4(2), config(), Faults::default(), 9);
+        net.b.listen(SERVER_PORT, 16);
+        let server = SocketAddr::new(net.b.addr, SERVER_PORT);
+        let client = net.act(true, |host, now, out| {
+            host.connect(now, CLIENT_PORT, server, out)
+        });
+        net.run(Duration::from_millis(delay), |_| false);
+        net.now = net
+            .now
+            .max(net::Instant(1_000_000_000) + Duration::from_millis(delay));
+        // The listener is there all the time, and drops what comes.
+        net.restart(a, Duration::from_millis(1500), |_| {});
+        let done = net.run(Duration::from_secs(10), |net| {
+            net.a.conn(client).state() == State::Established && net.b.accept(SERVER_PORT).is_some()
+        });
+        assert!(done, "{a} {delay}");
+        assert_eq!((net.a.resets_sent, net.b.resets_sent), (0, 0));
+    }
+}
