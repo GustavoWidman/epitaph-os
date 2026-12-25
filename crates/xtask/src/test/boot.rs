@@ -9,7 +9,9 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use super::build::{image_path, initramfs_path, kernel_path, other_kernel_path, PROXY_BENCH};
+use super::build::{
+    image_path, initramfs_path, kernel_path, other_kernel_path, paths_of, PROXY_BENCH,
+};
 use super::catalog::{
     Boot, BootKind, Image, Kernel, CONSOLE_TEST, DAMAGE_TEST, FULL_STORE_TEST, KEXEC_DISKS,
     NO_SCREEN, PROGRAM_TEST, RESTART_TEST, SCREEN_PANIC, SHUTDOWN_TEST, SWAP_DISK_MIB,
@@ -35,6 +37,7 @@ use crate::commands::{
 use crate::disk::{
     self, spare_faults_path, spare_image_path, RootFs, ROOT_LABEL, ROOT_PARTUUID, ROOT_UUID,
 };
+use crate::elf::loadable_kernel;
 use crate::gdbstub::GdbSocket;
 use crate::image::set_kernel_options;
 use crate::monitor::Monitor;
@@ -655,6 +658,10 @@ impl Session {
         let kexec = boot.kind == BootKind::Image(Image::Kexec);
         // Its third kernel leaves a record without a program, whatever runs.
         let first = kexec.then(|| "init=/libexec/kexec epitaph.handover=nothing".to_string());
+        let rests = boot
+            .variant
+            .rests
+            .then(|| "epitaph.handover=rest".to_string());
         let more = boot.variant.options.clone();
         let options = root.into_iter().chain(tests).chain(without);
         // The services fixture is no NixOS system, which would have journal
@@ -672,6 +679,7 @@ impl Session {
             .chain(journal)
             .chain(first)
             .chain(mounts)
+            .chain(rests)
             .chain(more);
         let options: Vec<String> = options.collect();
         let mut options = options.join(" ");
@@ -715,7 +723,7 @@ impl Session {
                     None => prepare_firmware_vars(boot.target, work_dir)?,
                 };
                 let built = boot.variant.image.clone();
-                let built = built.unwrap_or_else(|| image_path(boot.target, boot.kind));
+                let built = built.unwrap_or_else(|| paths_of(boot).1);
                 let image = prepare_runtime_image(work_dir, &built)?;
                 let has_console = options
                     .split_whitespace()
@@ -848,7 +856,7 @@ impl Session {
             unreachable!("exception and crash boots have their own drivers")
         };
         let limit = scaled(image.boot_timeout());
-        let kernel = kernel_path(boot.target, boot.kind);
+        let (kernel, _) = paths_of(boot);
         let idle = scaled(image.idle_timeout());
         // A boot that a script has for itself never comes to the end of the
         // suite if the script ends in a reset.
@@ -1321,8 +1329,10 @@ fn set_next_kernels(boot: &Boot, disk: &Path, work_dir: &Path) -> Result<(), Str
     let read = |path: &Path| {
         fs::read(path).map_err(|err| format!("failed to read {}: {err}", path.display()))
     };
-    let kernel = kernel_path(boot.target, boot.kind);
-    let other = other_kernel_path(boot.target);
+    // Their debug information would be most of what each start reads.
+    let load = |path: &Path| loadable_kernel(&read(path)?);
+    let kernel = load(&kernel_path(boot.target, boot.kind))?;
+    let other = load(&other_kernel_path(boot.target))?;
     let initramfs =
         initramfs_path(boot.target, boot.kernel, boot.kind).expect("a disk boot has an initramfs");
     let (_, manager) = service_manager(boot.target);
@@ -1344,8 +1354,8 @@ fn set_next_kernels(boot: &Boot, disk: &Path, work_dir: &Path) -> Result<(), Str
         disk,
         work_dir,
         &[
-            ("kexec-kernel", &read(&kernel)?),
-            ("kexec-other-kernel", &read(&other)?),
+            ("kexec-kernel", &kernel),
+            ("kexec-other-kernel", &other),
             ("kexec-initramfs", &read(&initramfs)?),
             ("kexec-manager", &read(&manager)?),
             ("kexec-units", units.as_bytes()),

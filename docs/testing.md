@@ -47,6 +47,7 @@ nix develop -c cargo xtask test --json build/results.json
 | `--keep` | | Leave the disks of the boots in `build/test-runs/<boot>/`, to look at what the machines wrote: a journal, a core, a database |
 | `--profile` | | Report where each test's time went, one machine at a time unless `--jobs` says otherwise. See [Profiles](#profiles) |
 | `--check-heap` | | Boot Epitaph kernels whose heap checks its small objects. See [Soak testing](#soak-testing) |
+| `--rests` | | Boot only Epitaph, and have all programs come to rest and go on every few milliseconds, as they do before another kernel takes over. No test may see it, but for those that measure times, look at the order of waiters or trace others, which run between two rests |
 | `--repeat N` | none | Repeat the selected tests N rounds on fresh boots. See [Soak testing](#soak-testing) |
 | `--for DURATION` | none | Repeat the selected tests on fresh boots until DURATION elapses (`30s`, `30m`, `8h`, `1h30m`). See [Soak testing](#soak-testing) |
 | `--vary-smp` | | Rotate each soak round through 1, 2, 4 and 8 CPUs, capped at the host CPU count. Requires `--repeat` or `--for` and conflicts with `--cpus` |
