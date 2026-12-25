@@ -232,12 +232,12 @@ fn robust() {
         futexes[0].store(tid, SeqCst);
         futexes[1].store(tid | WAITERS, SeqCst);
         futexes[2].store(tid, SeqCst);
-        futexes[3].store(1, SeqCst);
         let wrong = call(Sys::set_robust_list, [start, HEAD - 1]);
         expect(wrong, Err(EINVAL), "a head of another size");
         must(call(Sys::set_robust_list, [start, HEAD]), "set_robust_list");
         expect(robust_list(0), Ok((start, HEAD)), "the list that was set");
-        tid
+        // Whoever sees it may end this process.
+        futexes[3].store(1, SeqCst);
     };
     let left = |what: &str| {
         let values = futexes.map(|futex| futex.load(SeqCst));
