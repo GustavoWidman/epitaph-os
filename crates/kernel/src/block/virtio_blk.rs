@@ -219,6 +219,7 @@ pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static st
         driver: crate::block::Backend::Hardware(blk),
         stats: Default::default(),
         sequence: 0,
+        index: None,
         users: Default::default(),
         ahead: Default::default(),
         wwid: None,

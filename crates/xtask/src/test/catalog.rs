@@ -881,7 +881,7 @@ const CAIRN_TESTS: [&str; 75] = [
 
 /// The files of the disk suite that the boot on Cairn leaves out, and why.
 #[cfg(test)]
-const NOT_ON_CAIRN: [(&str, &str); 59] = [
+const NOT_ON_CAIRN: [(&str, &str); 60] = [
     (
         "block_device.sh",
         "looks for ext4's superblock; the other devices run it",
@@ -946,6 +946,7 @@ const NOT_ON_CAIRN: [(&str, &str); 59] = [
         "its own ext4 and FAT, on a disk that it suspends",
     ),
     ("nowait_sync.sh", "the block bitmaps of ext4"),
+    ("partition_numbers.sh", "partitions of loop devices"),
     ("quotactl", "ext4 with its quotas off; Cairn has none"),
     ("raw_disk_writes", "about the device, not its filesystem"),
     ("raw_names.sh", "ext4 in a loop device"),

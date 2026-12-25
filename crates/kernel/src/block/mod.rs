@@ -19,6 +19,7 @@ pub mod cache;
 mod file;
 pub mod loop_device;
 pub mod mapper;
+mod names;
 pub mod nvme;
 pub mod pages;
 mod partition;
@@ -29,7 +30,7 @@ pub mod virtio_blk;
 pub mod virtio_scsi;
 pub mod watchdog;
 
-use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use abi::Errno;
@@ -45,6 +46,7 @@ use crate::{
 
 pub use cache::Cache;
 pub use file::BlockFile;
+use names::{Identity, Number, Taken};
 use partition::partitions;
 pub use partition::{uuid, Partition};
 
@@ -62,9 +64,8 @@ pub(crate) const VIRTIO_MAJOR: u32 = 254;
 pub(crate) const SCSI_MAJORS: [u32; 16] = [
     8, 65, 66, 67, 68, 69, 70, 71, 128, 129, 130, 131, 132, 133, 134, 135,
 ];
-/// The major number whose minors go one by one to the devices that have no
-/// numbers of their own: NVMe namespaces, and partitions past a disk's
-/// 15th.
+/// The major number whose minors go to the devices that have no numbers of
+/// their own: NVMe namespaces, and partitions past a disk's 15th.
 pub(crate) const EXTENDED_MAJOR: u32 = 259;
 /// Minor numbers a virtio or SCSI disk takes: the disk and 15 partitions.
 const MINORS_PER_DISK: u32 = 16;
@@ -394,6 +395,8 @@ pub struct Disk {
     /// Tells the disk from every other that was there before, given by
     /// [`add_disk`].
     pub sequence: u64,
+    /// Given by [`add_disk`].
+    pub index: Option<Taken>,
     /// Opens of the disk and its partitions, also held over a rescan.
     pub users: Mutex<file::Users>,
     pub ahead: Window,
@@ -435,6 +438,8 @@ pub struct BlockDevice {
     pub disk: Arc<Disk>,
     pub name: String,
     pub dev: Dev,
+    /// Its minor number, if that is an extended one.
+    pub minor: Option<Taken>,
     /// Where it starts on the disk, and its length, in sectors.
     pub start: u64,
     pub sectors: u64,
@@ -1101,100 +1106,26 @@ struct Published {
 }
 
 static DEVICES: IrqSpinLock<BTreeMap<Dev, Published>> = IrqSpinLock::new(BTreeMap::new());
-/// How many disks of each family were named, and the extended minors given.
-static VIRTIO_DISKS: AtomicU32 = AtomicU32::new(0);
-static OPTICAL: AtomicU32 = AtomicU32::new(0);
 static HOSTS: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn next_host() -> u32 {
     HOSTS.fetch_add(1, Ordering::Relaxed)
 }
 
-static SCSI_DISKS: AtomicU32 = AtomicU32::new(0);
-static EXTENDED_MINORS: AtomicU32 = AtomicU32::new(0);
 /// The sequence number last given to a disk.
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-/// The numbers of a disk and its partitions.
-enum Numbers {
-    /// A range of [`MINORS_PER_DISK`] minors that starts with the disk's.
-    Range(Dev),
-    /// Whichever extended minor comes next, for each device.
-    Extended,
-}
-
-impl Numbers {
-    /// Those of a disk that is numbered `disk` itself.
-    fn starting_at(disk: Dev) -> Self {
-        match disk.major {
-            VIRTIO_MAJOR => Numbers::Range(disk),
-            major if SCSI_MAJORS.contains(&major) => Numbers::Range(disk),
-            _ => Numbers::Extended,
-        }
-    }
-
-    /// The number of partition `partition`, or of the disk itself for 0.
-    fn of(&self, partition: u32) -> Dev {
-        match self {
-            Numbers::Range(first) if partition < MINORS_PER_DISK => {
-                Dev::new(first.major, first.minor + partition)
-            }
-            _ => Dev::new(
-                EXTENDED_MAJOR,
-                EXTENDED_MINORS.fetch_add(1, Ordering::Relaxed),
-            ),
-        }
-    }
-}
-
-impl Kind {
-    /// The name and the numbers of the next disk of this kind, as Linux
-    /// gives them.
-    fn identity(self) -> (String, Numbers) {
-        match self {
-            Kind::Virtio => {
-                let index = VIRTIO_DISKS.fetch_add(1, Ordering::Relaxed);
-                let first = Dev::new(VIRTIO_MAJOR, index * MINORS_PER_DISK);
-                (format!("vd{}", letters(index)), Numbers::Range(first))
-            }
-            Kind::Optical => {
-                let index = OPTICAL.fetch_add(1, Ordering::Relaxed);
-                (format!("sr{index}"), Numbers::Range(Dev::new(11, index)))
-            }
-            Kind::Scsi => {
-                let index = SCSI_DISKS.fetch_add(1, Ordering::Relaxed);
-                let numbers = match SCSI_MAJORS.get(index as usize / 16) {
-                    Some(&major) => Numbers::Range(Dev::new(major, index % 16 * MINORS_PER_DISK)),
-                    None => Numbers::Extended,
-                };
-                (format!("sd{}", letters(index)), numbers)
-            }
-            Kind::Nvme {
-                controller,
-                namespace,
-            } => (format!("nvme{controller}n{namespace}"), Numbers::Extended),
-        }
-    }
-}
-
-/// `a` to `z`, then `aa` and on: the name of the disk numbered `index`.
-fn letters(mut index: u32) -> String {
-    let mut name = String::new();
-    loop {
-        name.insert(0, char::from(b'a' + (index % 26) as u8));
-        if index < 26 {
-            return name;
-        }
-        index = index / 26 - 1;
-    }
-}
 
 /// Makes `disk`, which is on the device `on`, and the partitions of its GPT
 /// available as block devices, named as Linux names disks of its `kind`, in
 /// the order they arrive.
 pub fn add_disk(on: &Arc<Device>, kind: Kind, mut disk: Disk) {
-    let (name, numbers) = kind.identity();
+    let Identity {
+        name,
+        numbers,
+        index,
+    } = kind.identity();
     disk.name = name;
+    disk.index = index;
     disk.sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
     let whole = whole_disk(disk, numbers.of(0));
     let disk = &whole.disk;
@@ -1220,12 +1151,14 @@ pub fn add_disk(on: &Arc<Device>, kind: Kind, mut disk: Disk) {
     }
 }
 
-pub(crate) fn whole_disk(disk: Disk, dev: Dev) -> Arc<BlockDevice> {
+pub(crate) fn whole_disk(disk: Disk, number: impl Into<Number>) -> Arc<BlockDevice> {
+    let Number { dev, minor } = number.into();
     let disk = Arc::new(disk);
     Arc::new(BlockDevice {
         disk: disk.clone(),
         name: disk.name.clone(),
         dev,
+        minor,
         start: 0,
         sectors: disk.sectors,
         partition: None,

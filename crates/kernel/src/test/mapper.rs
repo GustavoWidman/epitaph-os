@@ -186,6 +186,7 @@ fn below_with(sectors: usize, features: Features, block: u32, limits: Limits) ->
         driver: Backend::Hardware(ram.clone()),
         stats: Default::default(),
         sequence: 0,
+        index: None,
         users: Default::default(),
         ahead: Default::default(),
         wwid: None,
