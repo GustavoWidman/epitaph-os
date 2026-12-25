@@ -36,6 +36,7 @@ pub mod outer;
 mod pair;
 pub mod ports;
 pub mod proc;
+pub mod record;
 pub mod settings;
 pub mod stats;
 pub mod tcp;
@@ -1006,31 +1007,32 @@ pub fn scoped(mut address: SocketAddr, index: u32) -> SocketAddr {
     address
 }
 
-/// The keys of the hashes, chosen at first use.
-struct Keys {
-    /// For tables and other choices that only this machine knows of.
-    tables: Secret,
-    /// For what goes out to others.
-    sent: Secret,
+/// The key of the hashes that go out to others, chosen at first use.
+static SENT: Once<Secret> = Once::new();
+
+fn sent_key() -> &'static Secret {
+    SENT.call_once(new_key)
 }
 
-fn keys() -> &'static Keys {
-    static KEYS: Once<Keys> = Once::new();
-    KEYS.call_once(|| {
-        let mut bytes = [0u8; 32];
-        random::fill(&mut bytes);
-        let word =
-            |at: usize| u64::from_le_bytes(core::array::from_fn(|byte| bytes[at * 8 + byte]));
-        Keys {
-            tables: Secret([word(0), word(1)]),
-            sent: Secret([word(2), word(3)]),
-        }
-    })
+/// Has others see the hashes of the last kernel, before anybody asks for one:
+/// the sequence numbers and the timestamps of a new connection have to begin
+/// past those of the one before it between the same ends.
+pub fn go_on_from(left: &handover::parts::Network) {
+    SENT.call_once(|| Secret(left.key));
 }
 
-/// The key of hashes that never leave the machine.
+/// The key of hashes that never leave the machine: for tables and other
+/// choices that only it knows of. It is chosen at first use.
 pub(crate) fn secret() -> &'static Secret {
-    &keys().tables
+    static TABLES: Once<Secret> = Once::new();
+    TABLES.call_once(new_key)
+}
+
+fn new_key() -> Secret {
+    let mut bytes = [0; 16];
+    random::fill(&mut bytes);
+    let (words, _) = bytes.as_chunks();
+    Secret([words[0], words[1]].map(u64::from_le_bytes))
 }
 
 /// What the hash of a connection's ends finds or chooses here. Each has hashes
@@ -1067,7 +1069,7 @@ pub enum Sent {
 /// nothing of the hash of any other connection.
 pub fn sent_hash(local: SocketAddr, remote: SocketAddr, sent: Sent) -> u64 {
     let ends = Ends::new(local, remote, sent as u32);
-    keys().sent.shown(ends.words())
+    sent_key().shown(ends.words())
 }
 
 /// Which of the limiter's slots a peer has.

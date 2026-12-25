@@ -1,6 +1,6 @@
 use alloc::{string::ToString, vec, vec::Vec};
 
-use super::{read, sample, written};
+use super::{parse, read, sample, written};
 use crate::{parts::*, Bytes, Record};
 
 /// What the checks say of a record after `change`.
@@ -860,4 +860,11 @@ fn directories_lead_to_the_root() {
         inodes(record)[0].links = 4;
     });
     assert_eq!(two_names, "memory inodes: a directory with two names");
+}
+
+#[test]
+fn there_is_one_network() {
+    let mut record = sample::x86();
+    record.network = None;
+    assert_eq!(parse(&written(&record).0), Ok(record));
 }

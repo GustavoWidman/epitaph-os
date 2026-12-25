@@ -697,6 +697,10 @@ fn machine_and_program() -> Record {
                 value: bytes(b"262144\n"),
             },
         ],
+        network: Some(Network {
+            key: [0x1234, 0x5678],
+            quiet_since: 6_895_000_000,
+        }),
         objects: vec![
             Object {
                 number: 1,

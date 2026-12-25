@@ -7,8 +7,9 @@ use crate::{
     parts::{
         Aarch64Registers, Clock, Credentials, Descriptors, DiskFilesystem, EventFd, File, Handlers,
         KernelFilesystem, Machine, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames,
-        Mount, MountedFilesystem, NamedFile, NextNumbers, Object, Owner, Pipe, Places, Process,
-        Run, Runs, Setting, Space, Terminal, Thread, TimerFd, Waiting, X86Registers, READS,
+        Mount, MountedFilesystem, NamedFile, Network, NextNumbers, Object, Owner, Pipe, Places,
+        Process, Run, Runs, Setting, Space, Terminal, Thread, TimerFd, Waiting, X86Registers,
+        READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -20,6 +21,8 @@ pub struct Record {
     pub clock: Clock,
     /// In the order of their paths, each once.
     pub settings: Vec<Setting>,
+    /// None from a kernel that keeps no sockets.
+    pub network: Option<Network>,
     pub objects: Vec<Object>,
     pub spaces: Vec<Space>,
     pub runs: Vec<Runs>,
@@ -78,6 +81,7 @@ impl Record {
             machine,
             clock,
             settings: Vec::new(),
+            network: None,
             objects: Vec::new(),
             spaces: Vec::new(),
             runs: Vec::new(),
@@ -136,6 +140,7 @@ impl Record {
         all(taker, &self.named_files)?;
         all(taker, &self.mounts)?;
         all(taker, self.next_numbers.as_slice())?;
+        all(taker, self.network.as_slice())?;
         all(taker, &self.objects)?;
         all(taker, &self.spaces)?;
         all(taker, &self.runs)?;
@@ -257,6 +262,7 @@ pub(crate) struct Parts {
     machines: Vec<Machine>,
     clocks: Vec<Clock>,
     settings: Vec<Setting>,
+    networks: Vec<Network>,
     objects: Vec<Object>,
     spaces: Vec<Space>,
     runs: Vec<Runs>,
@@ -292,6 +298,7 @@ impl Parts {
             Machine::KIND => push(&mut self.machines, found),
             Clock::KIND => push(&mut self.clocks, found),
             Setting::KIND => push(&mut self.settings, found),
+            Network::KIND => push(&mut self.networks, found),
             Object::KIND => push(&mut self.objects, found),
             Space::KIND => push(&mut self.spaces, found),
             Runs::KIND => push(&mut self.runs, found),
@@ -334,6 +341,10 @@ impl Parts {
             machine: only(self.machines)?,
             clock: only(self.clocks)?,
             settings: self.settings,
+            network: match self.networks.is_empty() {
+                true => None,
+                false => Some(only(self.networks)?),
+            },
             objects: self.objects,
             spaces: self.spaces,
             runs: self.runs,
