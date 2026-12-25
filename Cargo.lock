@@ -2453,6 +2453,7 @@ dependencies = [
  "buffer",
  "cpio",
  "cred",
+ "handover",
  "landlock",
  "lock",
  "spin",

@@ -25,7 +25,11 @@ use abi::{FallocFlags, Seals, Timespec};
 use cred::{Cred, FILE_CAPS_XATTR};
 use lock::{Mutex, MutexGuard};
 
-pub use self::options::ramfs_mode;
+pub use self::{
+    arrive::Arrived,
+    leave::{Keeper, Tree},
+    options::ramfs_mode,
+};
 use self::{
     options::{Asked, INODE_SIZE},
     pages::Pages,
@@ -40,6 +44,8 @@ use crate::{
     S_ISGID, S_ISUID, WHITEOUT_DEV,
 };
 
+mod arrive;
+mod leave;
 mod options;
 mod pages;
 mod room;
@@ -96,6 +102,9 @@ struct Shared {
     /// In bytes: [`INODE_SIZE`] for each inode and for each further name it
     /// has, and what their extended attributes take.
     inodes: Room,
+    /// What [`default_limit`] said when it was made. The options do not name a
+    /// limit that is this.
+    usual_limit: u64,
     /// The inodes that gave a handle, by their numbers.
     handed_out: Mutex<BTreeMap<u64, Weak<Node>>>,
 }
@@ -205,6 +214,7 @@ impl Tmpfs {
             synchrony: Synchrony::default(),
             dev,
             uuid: host.uuid(),
+            usual_limit: default_limit(&*host),
             host,
             next_ino: AtomicU64::new(1),
             name_lock: NameLock::new(),
@@ -351,7 +361,7 @@ impl FileSystem for Tmpfs {
             }
             return text;
         }
-        let usual = default_limit(&*self.shared.host);
+        let usual = self.shared.usual_limit;
         let pages = self.shared.pages.limit();
         if pages != usual {
             text += &format!(",size={}k", pages.saturating_mul(PAGE_SIZE as u64 / 1024));
@@ -636,35 +646,57 @@ impl Node {
             return Err(Errno::ENOSPC);
         }
         let now = fs.host.now();
-        Ok(Arc::new_cyclic(|this| Node {
-            birth: now,
+        let ino = fs.next_ino.fetch_add(1, Ordering::Relaxed);
+        let state = State {
+            flags: 0,
+            perm,
+            nlink: 1,
+            linkable: false,
+            above: Weak::new(),
+            uid,
+            gid,
+            atime: now,
+            mtime: now,
+            ctime: now,
+            xattrs: Xattrs::new(),
+            acls: Acls::default(),
+            body,
+        };
+        Ok(Node::with(fs, ino, now, file_type, state))
+    }
+
+    /// A node that has taken its room.
+    fn with(
+        fs: &Arc<Shared>,
+        ino: u64,
+        birth: Timespec,
+        file_type: FileType,
+        state: State,
+    ) -> Arc<Node> {
+        Arc::new_cyclic(|this| Node {
+            birth,
             this: this.clone(),
-            ino: fs.next_ino.fetch_add(1, Ordering::Relaxed),
+            ino,
             file_type,
             fs: fs.clone(),
             writer: SleepyMutex::new(()),
             entries: SleepyMutex::new(()),
-            state: Mutex::new(State {
-                flags: 0,
-                perm,
-                nlink: 1,
-                linkable: false,
-                above: Weak::new(),
-                uid,
-                gid,
-                atime: now,
-                mtime: now,
-                ctime: now,
-                xattrs: Xattrs::new(),
-                acls: Acls::default(),
-                body,
-            }),
+            state: Mutex::new(state),
             read_until: AtomicI64::new(0),
             usage: FileUsage::default(),
             handed_out: AtomicBool::new(false),
             known: Known::default(),
             tag: Tag::default(),
-        }))
+        })
+    }
+
+    /// Has handles find the node.
+    fn hand_out(&self) {
+        if !self.handed_out.load(Ordering::Acquire) {
+            let mut handed_out = self.fs.handed_out.lock();
+            handed_out.insert(self.ino, self.this.clone());
+            self.handed_out.store(true, Ordering::Release);
+        }
     }
 
     fn now(&self) -> Timespec {
@@ -1061,11 +1093,7 @@ impl Inode for Node {
     }
 
     fn handle(&self) -> Option<Handle> {
-        if !self.handed_out.load(Ordering::Acquire) {
-            let mut handed_out = self.fs.handed_out.lock();
-            handed_out.insert(self.ino, self.this.clone());
-            self.handed_out.store(true, Ordering::Release);
-        }
+        self.hand_out();
         let bytes = [&GENERATION[..], &self.ino.to_le_bytes()].concat();
         Some(Handle { kind: 1, bytes })
     }
