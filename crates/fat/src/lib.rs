@@ -10,11 +10,13 @@ use alloc::{collections::BTreeSet, vec, vec::Vec};
 mod dir;
 mod file;
 mod names;
+mod rest;
 mod time;
 mod trim;
 
 pub use dir::{Entry, File};
 pub use names::{CodePage, ShortName};
+pub use rest::{NoResume, Rest};
 pub use trim::Trimming;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +93,8 @@ pub struct Filesystem<D> {
     /// The boot sector said the volume was in use or damaged before this
     /// mount. Leave it marked for fsck, as Linux does.
     unclean: bool,
+    /// The disk may be as after an unmount, which the next change has to end.
+    is_at_rest: bool,
     short: ShortName,
     page: CodePage,
 }
@@ -238,6 +242,16 @@ pub fn identity(
 
 impl<D: BlockDevice> Filesystem<D> {
     pub fn mount(device: D, writable: bool, short: ShortName) -> Result<Self> {
+        let (mut fs, _) = Self::read_from(device, short)?;
+        if writable {
+            fs.writable = true;
+            fs.mark_clean(false)?;
+        }
+        Ok(fs)
+    }
+
+    /// The volume on `device`, to read only, and its boot sector.
+    fn read_from(device: D, short: ShortName) -> Result<(Self, Vec<u8>)> {
         if device.bytes() < 512 {
             return Err(Error::Invalid);
         }
@@ -297,8 +311,9 @@ impl<D: BlockDevice> Filesystem<D> {
             root,
             fixed_root,
             data: u64::from(data_sector) * sector as u64,
-            writable,
+            writable: false,
             unclean: b[if fat32 { 65 } else { 37 }] & 1 != 0,
+            is_at_rest: false,
             short,
             page: CodePage::default(),
             stats: Stats {
@@ -310,10 +325,7 @@ impl<D: BlockDevice> Filesystem<D> {
         };
         fs.stats.free = (2..clusters + 2).filter(|&n| fs.get(n) == 0).count() as u32;
         fs.directory(root)?;
-        if writable {
-            fs.mark_clean(false)?;
-        }
-        Ok(fs)
+        Ok((fs, b))
     }
 
     pub fn set_code_page(&mut self, page: CodePage) {
@@ -329,11 +341,23 @@ impl<D: BlockDevice> Filesystem<D> {
     pub fn writable(&self) -> bool {
         self.writable
     }
-    fn check_write(&self) -> Result<()> {
-        if self.writable {
-            Ok(())
-        } else {
-            Err(Error::ReadOnly)
+    /// Every change comes by here first.
+    fn check_write(&mut self) -> Result<()> {
+        if !self.writable {
+            return Err(Error::ReadOnly);
+        }
+        if self.is_at_rest {
+            self.mark_clean(false)?;
+            self.is_at_rest = false;
+        }
+        Ok(())
+    }
+    /// Where the boot sector says whether the volume is in use, which Linux and
+    /// dosfstools look at as well as at the table.
+    fn mark_at(&self) -> u64 {
+        match self.bits {
+            32 => 65,
+            _ => 37,
         }
     }
     fn mark_clean(&mut self, clean: bool) -> Result<()> {
@@ -355,8 +379,7 @@ impl<D: BlockDevice> Filesystem<D> {
                 },
             );
         }
-        // Linux and dosfstools also look at the extended BPB state byte.
-        let at = if self.bits == 32 { 65 } else { 37 };
+        let at = self.mark_at();
         let mut state = [0];
         self.device.read(at, &mut state)?;
         state[0] = state[0] & !1 | u8::from(!clean);
@@ -382,6 +405,7 @@ impl<D: BlockDevice> Filesystem<D> {
             return Err(error);
         }
         self.writable = writable;
+        self.is_at_rest = false;
         Ok(())
     }
     pub fn unmount(&mut self) -> Result<()> {

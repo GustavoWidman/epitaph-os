@@ -670,6 +670,9 @@ dependencies = [
 [[package]]
 name = "fat"
 version = "0.0.0"
+dependencies = [
+ "checksum",
+]
 
 [[package]]
 name = "ff"
