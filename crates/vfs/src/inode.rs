@@ -545,6 +545,18 @@ impl FileUsage {
         inode.usage().ok_or(Errno::EINVAL)?.check(exclusive, &hook)
     }
 
+    /// Has opens of `inode` go through `check` for a lease that another kernel
+    /// gave. `EINVAL` if nobody counts them.
+    pub fn keep_lease(inode: &Arc<dyn Inode>, check: BreakLeases) -> Result<()> {
+        let hook = Hook {
+            view: Arc::downgrade(inode),
+            check,
+        };
+        let usage = inode.usage().ok_or(Errno::EINVAL)?;
+        usage.opens.lock().register(&hook);
+        Ok(())
+    }
+
     fn check(&self, exclusive: bool, hook: &Hook) -> Result<()> {
         let mut opens = self.opens.lock();
         let conflict = if exclusive {
