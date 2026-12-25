@@ -4,6 +4,7 @@
 //! files and symlinks, then damaged to check that bad metadata is an error
 //! and never a panic.
 
+mod known;
 mod rest;
 mod resume;
 
@@ -103,11 +104,19 @@ pub(super) const TESTS: &[Test] = &[
         "rests_with_a_disk_that_is_silent",
         rest::with_a_disk_that_is_silent,
     ),
+    (
+        "rests_beside_a_disk_that_is_silent",
+        rest::beside_a_disk_that_is_silent,
+    ),
     ("rests_with_little_memory", rest::with_little_memory),
     ("resumes_with_open_files", resume::with_open_files),
     ("resumes_as_it_was_mounted", resume::as_it_was_mounted),
     ("resumes_ten_times_in_a_row", resume::ten_times_in_a_row),
     ("resumes_no_other_disk", resume::no_other_disk),
+    ("finds_disks_by_what_is_on_them", known::by_what_is_on_it),
+    ("finds_disks_among_copies", known::among_copies),
+    ("finds_disks_with_their_numbers", known::with_its_numbers),
+    ("names_no_two_disks_alike", known::beside_others),
 ];
 
 const PAGE: u64 = PAGE_SIZE as u64;
@@ -410,6 +419,7 @@ pub(super) fn ram_device_with(
         stats: Default::default(),
         sequence: 0,
         index: None,
+        origin: None,
         users: Default::default(),
         ahead: Default::default(),
         wwid: None,

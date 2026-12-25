@@ -220,6 +220,7 @@ pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static st
         stats: Default::default(),
         sequence: 0,
         index: None,
+        origin: None,
         users: Default::default(),
         ahead: Default::default(),
         wwid: None,

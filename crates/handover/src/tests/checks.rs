@@ -1,7 +1,7 @@
 use alloc::{string::ToString, vec, vec::Vec};
 
 use super::sample;
-use crate::{parts::*, Record};
+use crate::{parts::*, Bytes, Record};
 
 /// What the checks say of a record after `change`.
 fn after(change: impl FnOnce(&mut Record)) -> alloc::string::String {
@@ -333,6 +333,42 @@ fn a_file_without_a_name_is_there_once() {
     assert_eq!(after(twice), wanted);
     let none = after(|record| record.disk_filesystems[0].number = 0);
     assert_eq!(none, "disk filesystem: numbers out of order");
+}
+
+#[test]
+fn the_disks_of_filesystems_fit_together() {
+    fn with_two(change: impl Fn(&mut DiskFilesystem)) -> String {
+        after(|record| {
+            let mut other = record.disk_filesystems[0].clone();
+            other.number += 1;
+            (other.partition, other.device) = (2, other.device + 1);
+            change(&mut other);
+            record.disk_filesystems.push(other);
+        })
+    }
+    assert_eq!(with_two(|_| ()), "fits");
+    let same = with_two(|other| other.device -= 1);
+    assert_eq!(same, "disk filesystem: a disk that another one is on");
+    let whole = with_two(|other| {
+        (other.partition, other.device) = (0, other.disk_device);
+        other.is_protected = false;
+    });
+    let wanted = "disk filesystem: a disk that has another one on a partition";
+    assert_eq!(whole, wanted);
+    let wanted = "disk filesystem: a disk that is two";
+    assert_eq!(with_two(|other| other.disk_device += 16), wanted);
+    assert_eq!(
+        with_two(|other| other.disk = Bytes(b"vdb".to_vec())),
+        wanted
+    );
+    assert_eq!(with_two(|other| other.is_disk_protected = true), wanted);
+    let alone = after(|record| record.disk_filesystems[0].partition = 0);
+    assert_eq!(alone, "disk filesystem: a partition that is its disk");
+    let whole = after(|record| {
+        let filesystem = &mut record.disk_filesystems[0];
+        (filesystem.partition, filesystem.device) = (0, filesystem.disk_device);
+    });
+    assert_eq!(whole, "disk filesystem: a partition that is none");
 }
 
 #[test]

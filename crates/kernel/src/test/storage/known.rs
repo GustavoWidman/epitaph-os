@@ -1,0 +1,234 @@
+//! Which of the disks that a kernel finds are those of the last one.
+
+use alloc::{string::String, sync::Arc, vec, vec::Vec};
+
+use handover::parts::DiskFilesystem;
+use vfs::{Dev, FileSystem, PAGE_SIZE};
+
+use super::{
+    pattern, ram_device,
+    rest::{begin, mounted, write},
+    writable_image,
+};
+use crate::{
+    block::{
+        known::{name_each, recognize, Candidate, KnownDisk},
+        BlockDevice, Kind, SECTOR_SIZE,
+    },
+    test::{check, TestResult},
+};
+
+/// Where the partition of [`partitioned`] starts.
+const START: u32 = 64;
+const PARTITION: u32 = 2;
+
+/// A filesystem at rest, as the record and the disk have it. Those with files
+/// of another length are no copies of each other.
+fn left(len: usize) -> Result<(DiskFilesystem, Vec<u8>), &'static str> {
+    let (fs, ram) = mounted(writable_image())?;
+    write(&fs.root(), b"file", &pattern(1, len))?;
+    let mut parts = begin()?.take_parts();
+    fs.unmounted();
+    let part = parts.pop().ok_or("no filesystem is in the record")?;
+    let image = ram.bytes.lock().clone();
+    Ok((part, image))
+}
+
+/// `part` on the disk `name` with the number `disk`.
+fn on(part: &DiskFilesystem, name: &str, disk: Dev) -> DiskFilesystem {
+    let mut part = part.clone();
+    part.disk.0 = name.into();
+    part.disk_device = disk.encode();
+    part.device = part.disk_device;
+    part
+}
+
+/// The same on partition [`PARTITION`] of it, which has the number `device`.
+fn on_partition(part: &DiskFilesystem, name: &str, disk: Dev, device: Dev) -> DiskFilesystem {
+    let mut part = on(part, name, disk);
+    part.partition = PARTITION;
+    part.device = device.encode();
+    part
+}
+
+/// A disk with a DOS table, in which partition [`PARTITION`] has `sectors` from
+/// `start` on. What is on it, `image`, is at [`START`].
+fn partitioned(image: &[u8], start: u32, sectors: u32) -> Vec<u8> {
+    let mut disk = vec![0; START as usize * SECTOR_SIZE as usize];
+    disk.extend_from_slice(image);
+    disk.extend_from_slice(&[0; 1 << 16]);
+    let entry = &mut disk[446 + 16 * (PARTITION as usize - 1)..][..16];
+    entry[4] = 0x83;
+    entry[8..12].copy_from_slice(&start.to_le_bytes());
+    entry[12..].copy_from_slice(&sectors.to_le_bytes());
+    disk[510..512].copy_from_slice(&[0x55, 0xaa]);
+    disk
+}
+
+/// The disks, which a kernel would give these names.
+fn found(disks: &[(&str, &[u8])]) -> Vec<Option<Candidate>> {
+    let candidate = |(name, image): &(&str, &[u8])| {
+        let (device, _): (Arc<BlockDevice>, _) = ram_device(image.to_vec(), 128);
+        Candidate::new(&device.disk, String::from(*name))
+    };
+    disks.iter().map(candidate).collect()
+}
+
+/// The names that `disks` get which the last kernel had, and how many of those
+/// in `record` are none of them.
+fn named(
+    record: &[DiskFilesystem],
+    disks: &[(&str, &[u8])],
+) -> Result<(Vec<Option<String>>, usize), String> {
+    let mut known = KnownDisk::all_of(record)?;
+    let given = recognize(&mut known, &found(disks))?;
+    let names = given.iter().map(|disk| Some(disk.as_ref()?.name().into()));
+    Ok((names.collect(), known.len()))
+}
+
+const SDQ: Dev = Dev::new(65, 0);
+const NVME: Dev = Dev::new(259, 700);
+
+/// A disk is found under whatever name, by all that is on it, and its room
+/// may have grown.
+pub(super) fn by_what_is_on_it() -> TestResult {
+    let (part, image) = left(PAGE_SIZE)?;
+    let (other, other_image) = left(3 * PAGE_SIZE)?;
+    let sectors = (image.len() as u64 / SECTOR_SIZE) as u32;
+    let table = partitioned(&image, START, sectors);
+    let empty = vec![0; image.len()];
+
+    let whole = on(&part, "sdq", SDQ);
+    let mut longer = image.clone();
+    longer.resize(image.len() + (1 << 20), 0);
+    for disk in [&image, &longer] {
+        let names = named(
+            core::slice::from_ref(&whole),
+            &[("vda", &other_image), ("sdq", &empty), ("sda", disk)],
+        );
+        check(
+            names == Ok((vec![None, None, Some("sdq".into())], 0)),
+            "a disk under another name is not found",
+        )?;
+    }
+    let shorter = &image[..image.len() - PAGE_SIZE];
+    let names = named(core::slice::from_ref(&whole), &[("sdq", shorter)]);
+    check(names == Ok((vec![None], 1)), "a shorter disk is taken")?;
+
+    let on_nvme = on_partition(&part, "nvme9n1", NVME, Dev::new(259, 701));
+    let has = |disk: &[u8]| named(core::slice::from_ref(&on_nvme), &[("nvme0n1", disk)]);
+    let is_it = Ok((vec![Some("nvme9n1".into())], 0));
+    let is_not = Ok((vec![None], 1));
+    check(has(&table) == is_it, "a partition is not found")?;
+    let longer = partitioned(&image, START, sectors + 8);
+    check(has(&longer) == is_it, "a longer partition is not found")?;
+    let changes = [
+        (partitioned(&image, START, sectors - 8), "is shorter"),
+        (partitioned(&image, START + 8, sectors - 8), "has moved"),
+        (partitioned(&image, START, 0), "is gone"),
+        (image.clone(), "is a disk"),
+    ];
+    for (disk, why) in changes {
+        check(has(&disk) == is_not, why)?;
+    }
+
+    // All that was on a disk has to be there.
+    let mut two = partitioned(&image, START, sectors);
+    let second = (two.len() as u64 / SECTOR_SIZE) as u32;
+    two.extend_from_slice(&other_image);
+    let entry = 446 + 16 * PARTITION as usize;
+    two[entry + 4] = 0x83;
+    two[entry + 8..entry + 12].copy_from_slice(&second.to_le_bytes());
+    two[entry + 12..entry + 16].copy_from_slice(&sectors.to_le_bytes());
+    let mut both = [
+        on_partition(&part, "sdq", SDQ, Dev::new(65, 2)),
+        on_partition(&other, "sdq", SDQ, Dev::new(65, 3)),
+    ];
+    both[1].partition = PARTITION + 1;
+    let names = named(&both, &[("sda", &table), ("sdb", &two)]);
+    check(
+        names == Ok((vec![None, Some("sdq".into())], 0)),
+        "a disk with one of two filesystems is taken",
+    )
+}
+
+/// Of disks with the same on them the name says which one it is, and without
+/// that nobody can.
+pub(super) fn among_copies() -> TestResult {
+    let (part, image) = left(PAGE_SIZE)?;
+    let part = [on(&part, "sdq", SDQ)];
+    let names = named(&part, &[("sda", &image), ("sdq", &image), ("sdr", &image)]);
+    check(
+        names == Ok((vec![None, Some("sdq".into()), None], 0)),
+        "the name does not decide between copies",
+    )?;
+    let names = named(&part, &[("sda", &image), ("sdb", &image)]);
+    check(
+        names == Err("2 disks have what was on sdq".into()),
+        "one of two copies is taken",
+    )
+}
+
+/// While a disk of the last kernel is not there, its numbers are nobody
+/// else's, and it cannot have those of another one.
+pub(super) fn with_its_numbers() -> TestResult {
+    let (part, _) = left(PAGE_SIZE)?;
+    let of_nvme = |minor| on_partition(&part, "nvme9n1", NVME, Dev::new(259, minor));
+    let partition = on_partition(&part, "sdq", SDQ, Dev::new(65, 2));
+    for record in [partition, of_nvme(701)] {
+        let record = [record];
+        let known = KnownDisk::all_of(&record);
+        let known = known.map_err(|_| "a disk cannot have its number again")?;
+        check(
+            KnownDisk::all_of(&record).is_err(),
+            "two disks have the same number",
+        )?;
+        drop(known);
+        check(
+            KnownDisk::all_of(&record).is_ok(),
+            "a number is not given back",
+        )?;
+    }
+    let wrong = [
+        on(&part, "sdq", Dev::new(65, 16)),
+        on(&part, "sdq", NVME),
+        on(&part, "nvme9n1", SDQ),
+        on(&part, "sd", SDQ),
+        on(&part, "sdQ", SDQ),
+        on(&part, "loop0", Dev::new(7, 0)),
+        on(&part, "", SDQ),
+        on_partition(&part, "sdq", SDQ, Dev::new(65, 3)),
+        of_nvme(700),
+    ];
+    let mut wrong = wrong.iter().map(core::slice::from_ref);
+    check(
+        wrong.all(|record| KnownDisk::all_of(record).is_err()),
+        "a disk has a number that is not its own",
+    )
+}
+
+/// NVMe disks are called after their controllers. Where one has the name of
+/// another, that and all after it get others, and no two the same.
+pub(super) fn beside_others() -> TestResult {
+    let (part, _) = left(PAGE_SIZE)?;
+    let record = [
+        on(&part, "nvme1n1", NVME),
+        on(&part, "nvme3n1", Dev::new(259, 701)),
+    ];
+    let known = KnownDisk::all_of(&record);
+    let mut known = known.map_err(|_| "the disks cannot have their numbers")?;
+    let missing = known.split_off(1);
+    let mut given: Vec<Option<KnownDisk>> = vec![known.pop()];
+    given.resize_with(5, || None);
+    let nvme = |controller| Kind::Nvme {
+        controller,
+        namespace: 1,
+    };
+    let kinds: Vec<Kind> = (0..5).map(nvme).collect();
+    let named = name_each(&kinds, given, &missing);
+    let names: Vec<&str> = named.iter().map(|named| named.name()).collect();
+    check(
+        names == ["nvme1n1", "nvme2n1", "nvme4n1", "nvme5n1", "nvme6n1"],
+        "two disks have the same name, or one that another has to get",
+    )
+}

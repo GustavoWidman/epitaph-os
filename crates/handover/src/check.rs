@@ -52,7 +52,7 @@ impl Record {
         self.check_who_has_threads()?;
         each(&self.threads, |thread| self.check_thread(thread))?;
         self.check_registers()?;
-        each(&self.disk_filesystems, check_filesystem)?;
+        self.check_filesystems()?;
         self.check_frames(around.take)
     }
 
@@ -319,11 +319,47 @@ impl Record {
     }
 }
 
+impl Record {
+    /// Several may be on partitions of one disk.
+    fn check_filesystems(&self) -> Result<(), Error> {
+        each(&self.disk_filesystems, |filesystem| {
+            check_filesystem(filesystem)?;
+            let others = self.disk_filesystems.iter();
+            let others = others.take_while(|other| other.number != filesystem.number);
+            for other in others {
+                if other.device == filesystem.device {
+                    return Err("a disk that another one is on");
+                }
+                let is_same = [
+                    other.disk == filesystem.disk,
+                    other.disk_device == filesystem.disk_device,
+                ];
+                match is_same {
+                    [false, false] => {}
+                    [true, true] if other.partition == 0 || filesystem.partition == 0 => {
+                        return Err("a disk that has another one on a partition");
+                    }
+                    [true, true] if other.is_disk_protected == filesystem.is_disk_protected => {}
+                    _ => return Err("a disk that is two"),
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
 fn check_filesystem(filesystem: &DiskFilesystem) -> Checked {
     /// The inode flags `SYNC` and `DIRSYNC`.
     const SYNCHRONOUS: u32 = 0x1_0008;
     if filesystem.synchrony & !SYNCHRONOUS != 0 {
         return Err("no such synchrony");
+    }
+    let is_whole = filesystem.partition == 0;
+    if is_whole != (filesystem.device == filesystem.disk_device) {
+        return Err("a partition that is its disk");
+    }
+    if is_whole && filesystem.is_protected {
+        return Err("a partition that is none");
     }
     let files = &filesystem.unnamed;
     match files.is_sorted_by(|one, next| one.inode < next.inode) {

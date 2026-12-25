@@ -21,7 +21,7 @@ use handover::parts::{DiskFilesystem, UnnamedFile};
 
 use super::{mounted, report, resume, Shared, DIRTY, ROOT_INO};
 use crate::{
-    block::loop_device,
+    block::{self, known, loop_device},
     kexec::memory::{bytes_of, list_of},
     log,
     mm::PAGE_SIZE,
@@ -104,6 +104,8 @@ pub fn begin() -> Result<Rest, Errno> {
             }),
             left: Vec::new(),
             at: list_of(count)?,
+            at_rest: list_of(count)?,
+            asked: None,
             error: None,
             result: None,
         }),
@@ -119,14 +121,19 @@ pub fn begin() -> Result<Rest, Errno> {
     let deadline = Some(start + LIMIT);
     let is_over = || trial.state.lock().result;
     let result = trial.over.wait_until_deadline(deadline, is_over);
-    let (rest, at) = {
+    let (rest, at, asked) = {
         let mut state = trial.state.lock();
-        (state.rest.take().unwrap_or_default(), state.at.clone())
+        let rest = state.rest.take().unwrap_or_default();
+        (rest, state.at.clone(), state.asked.take())
     };
     let Some(result) = result else {
         let why = format!("does not come to rest in {} s", LIMIT.as_secs());
         for shared in &at {
             refused(shared, &why, Errno::EIO);
+        }
+        if let Some((shared, disk)) = asked {
+            let why = format!("{disk} does not answer, and may have the same on it");
+            refused(&shared, &why, Errno::EIO);
         }
         return Err(Errno::EIO);
     };
@@ -155,6 +162,11 @@ struct State {
     left: Vec<Arc<Shared>>,
     /// The ones on their way there.
     at: Vec<Arc<Shared>>,
+    /// The ones that are there, and what each disk is known by.
+    at_rest: Vec<(Arc<Shared>, ext4::Rest)>,
+    /// One of those, and the disk that is read for whether it has the same on
+    /// it.
+    asked: Option<(Arc<Shared>, String)>,
     /// The first failure, after which no thread begins with another one.
     error: Option<Errno>,
     result: Option<Result<(), Errno>>,
@@ -177,6 +189,17 @@ impl Trial {
             let is_over = || self.state.lock().at.is_empty().then_some(());
             self.over.wait_until(is_over);
             self.state.lock().error.map_or(Ok(()), Err)?;
+        }
+        // Another one may have come to rest just like it.
+        let all = mem::take(&mut self.state.lock().at_rest);
+        for (shared, known) in &all {
+            let asks = |disk: &str| {
+                let asked = Some((shared.clone(), disk.into()));
+                self.state.lock().asked = asked;
+            };
+            let device = &shared.device;
+            let sure = known::is_unmistakable(device, device.bytes(), *known, asks);
+            sure.map_err(|why| refused(shared, &why, Errno::EBUSY))?;
         }
         Ok(())
     }
@@ -226,8 +249,11 @@ impl Trial {
         let mut part = shared.part(known, is_frozen)?;
         // As the next kernel will. It could not go back.
         let read = resume::open(&shared.device, &part);
+        let read = read.and_then(|_| known::is_in_table(&shared.device, part.len));
         read.map_err(|why| refused(shared, &why, Errno::EIO))?;
-        if let Some(rest) = &mut self.state.lock().rest {
+        let state = &mut *self.state.lock();
+        if let Some(rest) = &mut state.rest {
+            state.at_rest.push((shared.clone(), known));
             part.number = rest.parts.len() as u32 + 1;
             rest.parts.push(part);
         }
@@ -345,10 +371,19 @@ impl Shared {
             }
         }
         unnamed.sort_unstable_by_key(|file| file.inode);
+        let partition = self.device.partition.as_ref().map_or(0, |at| at.number);
+        let whole = match partition {
+            0 => self.device.clone(),
+            _ => block::whole_of(&self.device).ok_or(Errno::ENXIO)?,
+        };
         Ok(DiskFilesystem {
             number: 0,
-            disk: bytes_of(self.device.name.as_bytes())?,
+            disk: bytes_of(self.device.disk.name.as_bytes())?,
+            disk_device: whole.dev.encode(),
+            is_disk_protected: whole.is_protected(),
+            partition,
             device: self.device.dev.encode(),
+            is_protected: partition != 0 && self.device.is_protected(),
             len: self.device.bytes(),
             superblock: known.superblock,
             sequence: known.sequence,

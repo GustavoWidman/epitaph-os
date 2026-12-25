@@ -383,8 +383,12 @@ fn disk_filesystem() -> DiskFilesystem {
     };
     DiskFilesystem {
         number: 1,
-        disk: bytes(b"vda1"),
+        disk: bytes(b"vda"),
+        disk_device: 0xfe00,
+        is_disk_protected: false,
+        partition: 1,
         device: 0xfe01,
+        is_protected: true,
         len: 1 << 30,
         superblock: 0xe306_9283,
         sequence: 77,

@@ -147,6 +147,7 @@ fn add(disks: &mut BTreeMap<u32, Arc<Device>>, number: u32) -> Result<u64> {
         stats: Default::default(),
         sequence: 0,
         index: None,
+        origin: None,
         users: Default::default(),
         ahead: Default::default(),
         wwid: None,
