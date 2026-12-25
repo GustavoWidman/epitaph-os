@@ -16,6 +16,7 @@ extern crate alloc;
 
 pub mod record;
 pub mod rpc;
+pub mod status;
 pub mod xdr;
 
 use alloc::collections::TryReserveError;
