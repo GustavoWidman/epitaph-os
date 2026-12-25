@@ -42,8 +42,7 @@ const INIT_ENV: [&[u8]; 3] = [b"PATH=/bin:/sbin", b"HOME=/root", b"TERM=vt100"];
 pub fn start_init(left: Option<Record>) {
     work::start_orphans();
     // The root may be on one of their disks, and is that filesystem then.
-    let filesystems = left.as_ref().map(|record| &record.disk_filesystems[..]);
-    let resumed = resume::all(filesystems.unwrap_or_default());
+    let resumed = left.as_ref().map(resume::all);
     let (vfs, rdinit) = fs::init();
     epoll::init();
     inotify::init();
