@@ -13,7 +13,7 @@ use cases::ev::{epoll_add, epoll_events};
 use cases::identity::{capset, expect, must};
 use cases::memory::{Region, MAP_PRIVATE};
 use cases::pty;
-use cases::raw::{call, Sys};
+use cases::raw::{call, Sys, ENODEV, ESRCH};
 use cases::sys::{self, Pid, SIGUSR1};
 use disk::stay::{make, mount, unmount};
 use disk::written::PAGE;
@@ -312,6 +312,44 @@ pub fn memory() -> impl FnMut() {
         let nothing = gone.read_at(&mut byte, at).ok();
         expect(nothing, Some(0), "memory that is gone");
         look_at_table();
+    }
+}
+
+/// Files about a process that has ended and of a control group that is
+/// removed.
+pub fn gone() -> impl FnMut() {
+    const GROUP: &str = "/sys/fs/cgroup/gone";
+    let read = |path: String| {
+        let file = open(&path, File::options().read(true));
+        (file, path)
+    };
+    let pid = other();
+    let of_process = |name: &str| read(format!("/proc/{pid}/{name}"));
+    let names = ["status", "cmdline", "maps", "smaps_rollup"];
+    let mut wrong = Vec::from(names.map(|name| (of_process(name), ESRCH)));
+    let empty = ["environ", "mem"].map(of_process);
+    let (vector, path) = of_process("auxv");
+    let bytes = must(fs::read(&path), &path);
+    must(fs::create_dir(GROUP), GROUP);
+    wrong.push((read(format!("{GROUP}/cgroup.procs")), ENODEV));
+    must(fs::remove_dir(GROUP), GROUP);
+    must(call(Sys::kill, [pid as u64, 9]), "kill");
+    sys::wait(pid);
+
+    move || {
+        let start = |file: &File| {
+            let mut text = vec![0; 1024];
+            let len = file.read_at(&mut text, 0);
+            text.truncate(len.as_ref().copied().unwrap_or(0));
+            len.map(|_| text).map_err(|why| why.raw_os_error())
+        };
+        for ((file, path), errno) in &wrong {
+            expect(start(file), Err(Some(*errno)), path);
+        }
+        for (file, path) in &empty {
+            expect(start(file), Ok(Vec::new()), path);
+        }
+        expect(start(&vector) == Ok(bytes.clone()), true, "an old vector");
     }
 }
 

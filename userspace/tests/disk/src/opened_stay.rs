@@ -163,6 +163,7 @@ fn children() -> Vec<Child> {
         Child::new("that hears of news", reading::news),
         Child::new("that sets something", reading::settings),
         Child::new("that looks into memory", reading::memory),
+        Child::new("with files that are gone", reading::gone),
         Child::new("that maps files of a disk", || mapped::stores(disk)),
         Child::new("that maps files in memory", || mapped::stores(memory)),
         Child::new("that keeps files open on a disk", || {
