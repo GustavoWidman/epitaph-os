@@ -21,6 +21,7 @@ use cases::namespaces::{
 };
 use cases::raw::{at, call, text, Sys, CWD};
 use cases::supervise::{ready, POLLIN};
+use cases::turns::is_epitaph;
 use cases::watches::{Inotify, IN_ALL_EVENTS};
 use cases::{fail, sys};
 
@@ -596,14 +597,16 @@ fn who() {
 
 /// An event that nobody reads keeps no process in memory that is gone. Other
 /// memory comes and goes, so one group that took little will do, while those
-/// before it hold on to what they took.
+/// before it hold on to what they took. On Linux that other memory is often
+/// more than what is measured, so there it takes more groups to find one.
 fn unread() {
     const MOST: u64 = 1024;
     const PROCESSES: u64 = 1000;
+    let tries = if is_epitaph() { 5 } else { 30 };
     let file = touch("file");
     let (mut groups, mut costs) = (Vec::new(), Vec::new());
     while costs.last().is_none_or(|&each| each > MOST) {
-        if costs.len() == 5 {
+        if costs.len() == tries {
             fail(format!("each process that is gone keeps {costs:?} bytes"));
         }
         let group = Fanotify::open(BY_ALL);
