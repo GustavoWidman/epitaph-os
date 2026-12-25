@@ -40,11 +40,18 @@ const INIT_ENV: [&[u8]; 3] = [b"PATH=/bin:/sbin", b"HOME=/root", b"TERM=vt100"];
 /// console is nobody's controlling terminal until a session leader asks
 /// for it with `TIOCSCTTY`. If the last kernel `left` PID 1, that one goes on
 /// instead.
-pub fn start_init(left: Option<Record>) {
+pub fn start_init(mut left: Option<Record>) {
     work::start_orphans();
     // The root may be on one of their disks, and is that filesystem then.
     let resumed = left.as_ref().map(resume::all);
-    let (vfs, rdinit) = fs::init();
+    // Each frame has one owner so far, for the one place that names it.
+    let mut own = |frame, kind| memory::charge(frame, kind);
+    let arrive = |record| fs::memory::arrive(record, &mut own);
+    let in_memory = left.as_mut().map(arrive).transpose();
+    let in_memory = in_memory.unwrap_or_else(|error| {
+        crate::fail(format_args!("cannot go on with the files: {error}"));
+    });
+    let (vfs, rdinit) = fs::init(&in_memory.unwrap_or_default());
     epoll::init();
     inotify::init();
     fanotify::init();

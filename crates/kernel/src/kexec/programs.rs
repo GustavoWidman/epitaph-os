@@ -242,14 +242,20 @@ impl Programs {
         if !self.marked().flatten().all(is_marked) {
             return Err(refused(&"a page of the record is not kept"));
         }
-        if !again.processes.is_empty() {
-            // No frame is there twice, or its mark would have failed.
-            let around = Surroundings {
+        // No frame is there twice, or its mark would have failed.
+        let take = &mut |frame| is_marked(frame);
+        let checked = match again.processes.is_empty() {
+            // Tests leave the memory of a program without its process, which
+            // the next kernel would refuse.
+            #[cfg(feature = "ktest")]
+            true if !again.spaces.is_empty() => Ok(()),
+            true => again.check_without_programs(take),
+            false => again.check(Surroundings {
                 user_end: USER_END,
-                take: &mut |frame| is_marked(frame),
-            };
-            again.check(around).map_err(errno_of)?;
-        }
+                take,
+            }),
+        };
+        checked.map_err(errno_of)?;
         let spaces = &self.holding.spaces;
         spaces
             .iter()

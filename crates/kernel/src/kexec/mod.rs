@@ -256,8 +256,7 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
         still.held_from = Some(time::now());
         let rest = still.files.insert(rest::begin()?);
         still.clock = Some(wall::hold());
-        let nothing = process::leave::nothing(&UtsNs::current())?;
-        return Ok(nothing.with_files(rest.take_parts()));
+        return process::leave::nothing(&UtsNs::current(), rest.take_parts());
     }
     // While everything runs, so that what cannot go on costs no pause.
     look_around(settings)?;

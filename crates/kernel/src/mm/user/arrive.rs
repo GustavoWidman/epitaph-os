@@ -173,7 +173,7 @@ impl Objects {
 pub fn objects(record: &Record, own: Own<'_>) -> Result<Objects, Errno> {
     let mut objects = list_of(record.objects.len())?;
     for object in &record.objects {
-        let runs = || runs_of(record, Owner::Object(object.number));
+        let runs = || record.runs_of(Owner::Object(object.number));
         let made = match &object.contents {
             Contents::Memory(writable) => {
                 let pages = object.len.div_ceil(PAGE);
@@ -231,11 +231,6 @@ impl Drop for Copied {
     }
 }
 
-fn runs_of(record: &Record, owner: Owner) -> impl Iterator<Item = &[Run]> {
-    let of_owner = record.runs.iter().filter(move |runs| runs.owner == owner);
-    of_owner.map(|runs| &runs.runs[..])
-}
-
 /// The address space `space` of `record`, but for what `Mm` has of it.
 pub fn space(
     record: &Record,
@@ -247,7 +242,7 @@ pub fn space(
     for mapping in &space.mappings {
         made.insert(mapping_of(mapping, objects)?);
     }
-    for run in runs_of(record, Owner::Space(space.number)).flatten() {
+    for run in record.runs_of(Owner::Space(space.number)).flatten() {
         made.map_run(run, own)?;
     }
     Ok(made)
