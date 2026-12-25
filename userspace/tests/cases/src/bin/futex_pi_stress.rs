@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 
 use cases::cputime::clock;
 use cases::identity::{isolated, must};
+use cases::networks::eventually_or;
 use cases::raw::{call, Sys, ETIMEDOUT};
 use cases::sched::{set, FIFO, OTHER};
-use cases::supervise::{put_down, shared, until};
+use cases::supervise::{put_down, shared};
 use cases::{fail, sys};
 
 const UNLOCK_PI: u64 = 7;
@@ -135,8 +136,14 @@ fn storm() {
     // Every one still gets it.
     let had = || counts.iter().map(|count| count.load(SeqCst));
     let before: Vec<u64> = had().collect();
-    until("each has it again", || {
-        had().zip(&before).all(|(now, before)| now > *before)
+    let again = || had().zip(&before).all(|(now, before)| now > *before);
+    eventually_or("each has it again", again, || {
+        format!(
+            ", as {} of {children:?} has it, whose word is {:#x}: {before:?} became {:?}",
+            mutex.holder.load(SeqCst),
+            mutex.word.load(SeqCst),
+            had().collect::<Vec<_>>(),
+        )
     });
     children.into_iter().for_each(put_down);
 }
