@@ -14,7 +14,6 @@ pub mod fuse;
 pub mod memory;
 mod mounts;
 pub mod nameless;
-#[expect(dead_code, reason = "for a mount to come")]
 pub mod nfs;
 pub mod nsfs;
 pub mod places;
@@ -496,6 +495,7 @@ pub fn check_option(kind: &[u8], text: &[u8]) -> vfs::Result<()> {
         b"cgroup2" => cgroup::files::parse(text).map(drop),
         b"ramfs" => vfs::tmpfs::ramfs_mode(text).map(drop),
         b"fuse" | b"fuseblk" => fuse::check_options(text, kind == b"fuseblk"),
+        b"nfs4" | b"nfs" => nfs::check_options(text),
         _ => Err(abi::Errno::EINVAL),
     }
 }

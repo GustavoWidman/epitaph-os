@@ -9,7 +9,7 @@ use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -49,6 +49,8 @@ const SLOTS: u32 = 64;
 /// The ports that only a privileged program can have, from the last one down
 /// to the first that Linux takes for this.
 const RESERVED: core::ops::RangeInclusive<u16> = 665..=1023;
+/// How long a server has to hear that the client goes.
+const LEAVING: Duration = Duration::from_secs(5);
 /// How much of what arrived the thread takes at a time.
 const ARRIVED: usize = 1 << 18;
 const EVENTS: PollEvents =
@@ -121,7 +123,8 @@ pub struct Server {
     /// Announces that a request may go that could not before.
     room: Head,
     bell: Arc<Bell>,
-    is_over: AtomicBool,
+    /// The thread ends then, whatever the server says.
+    ends_at: AtomicU64,
 }
 
 /// Wakes the thread of a server.
@@ -172,7 +175,7 @@ impl Server {
                 waits: WaitQueue::new(),
                 has_rung: AtomicBool::new(false),
             }),
-            is_over: AtomicBool::new(false),
+            ends_at: AtomicU64::new(u64::MAX),
         });
         let own = server.clone();
         sched::spawn("nfs", move || own.serve()).map_err(|_| Errno::ENOMEM)?;
@@ -182,13 +185,15 @@ impl Server {
     /// Lets go of what the server has for this client, if the server is there
     /// to be told, and ends the thread.
     pub fn leave(&self) {
+        let end = time::now() + LEAVING;
+        self.ends_at.fetch_min(end.as_nanos(), Ordering::Release);
         self.state.lock().client.leave();
         self.bell.ring();
     }
 
     /// Ends the thread whatever the server says.
     pub fn abandon(&self) {
-        self.is_over.store(true, Ordering::Release);
+        self.ends_at.store(0, Ordering::Release);
         self.bell.ring();
     }
 
@@ -298,13 +303,19 @@ impl Server {
 
     fn serve(self: Arc<Server>) {
         let mut link = None;
-        while !self.is_over.load(Ordering::Acquire) {
+        loop {
+            let ends_at = self.ends_at.load(Ordering::Acquire);
+            if now() >= ends_at {
+                break;
+            }
             self.receive(&mut link);
             if self.poll(&mut link) {
                 break;
             }
             let next = self.state.lock().client.next_time();
-            let deadline = next.map(time::Instant::from_nanos);
+            let deadline = next.into_iter().chain([ends_at]).min();
+            let deadline = deadline.filter(|&at| at != u64::MAX);
+            let deadline = deadline.map(time::Instant::from_nanos);
             let bell = &self.bell;
             let has_rung = || bell.has_rung.swap(false, Ordering::AcqRel).then_some(());
             bell.waits.wait_until_deadline(deadline, has_rung);
