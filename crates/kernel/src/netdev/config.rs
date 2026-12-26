@@ -251,6 +251,11 @@ impl Link {
         self.flags & (flags::UP | flags::QUIET) == flags::UP
     }
 
+    /// Whether what comes in by it comes from another machine.
+    pub(super) fn is_of_card(&self) -> bool {
+        matches!(self.interface.what(), What::Card) && self.interface.kind != Kind::Loopback
+    }
+
     /// Whether this machine is one of the routers on the link. A link that
     /// has no multicast has no group of them.
     pub fn is_among_routers(&self) -> bool {
@@ -2809,34 +2814,38 @@ impl Net {
         }
     }
 
-    /// Has no packet come in, or go out for a socket, whoever reads the
-    /// configuration from here on. Nobody is told, as the interfaces stay what
-    /// they are. Returns what others still have while they work with an earlier
-    /// configuration.
-    pub(super) fn close(&self) -> Weak<()> {
+    /// Has no packet come in by the links that `which` picks, or go out by them
+    /// for a socket, whoever reads the configuration from here on. Nobody is
+    /// told, as the interfaces stay what they are. Returns what others still
+    /// have while they work with an earlier configuration.
+    pub(super) fn close(&self, which: impl Fn(&Link) -> bool) -> Weak<()> {
         let mut earlier = Weak::new();
         self.mark(|config| {
             earlier = Arc::downgrade(&mem::take(&mut config.era));
-            flags::QUIET
+            which
         });
         earlier
     }
 
     /// Ends what [`Net::close`] began.
     pub(super) fn open(&self) {
-        self.mark(|_| 0);
+        self.mark(|_| |_: &Link| false);
     }
 
-    /// Publishes the configuration with what `begin` says as the mark of each
-    /// link.
-    fn mark(&self, begin: impl FnOnce(&mut Config) -> u32) {
+    /// Publishes the configuration with those links closed that `begin` has a
+    /// function pick, and no others.
+    fn mark<F: Fn(&Link) -> bool>(&self, begin: impl FnOnce(&mut Config) -> F) {
         let mut published = self.config.published.lock();
         let Some(current) = published.current() else {
             return;
         };
         let mut config = Box::new(Config::clone(current));
-        let mark = begin(&mut config);
+        let is_closed = begin(&mut config);
         config.links.edit(0, |link| {
+            let mark = match is_closed(link) {
+                true => flags::QUIET,
+                false => 0,
+            };
             Edit::Replace(Link {
                 flags: link.flags & !flags::QUIET | mark,
                 ..link.clone()
