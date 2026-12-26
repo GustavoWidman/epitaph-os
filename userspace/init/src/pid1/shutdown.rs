@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use unit::config::EmergencyAction;
 use unit::manager::SwapArea;
 use unit::mount_table;
-use unit::progress::{self, Progress};
+use unit::progress::{Progress, State};
 use unit::value::{SIGKILL, SIGTERM};
 
 use super::log::Log;
@@ -110,11 +110,12 @@ fn any_left() -> bool {
 }
 
 /// Does `work`, which may wait for a disk that no longer answers. `None` once
-/// nothing has got any less for a while: a thread of its own hangs in it then.
+/// it has got nowhere for a while: a thread of its own hangs in it then.
 fn patiently<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-    let left = || progress::left(&fs::read_to_string("/proc/meminfo").unwrap_or_default());
+    let read = |file| fs::read_to_string(file).unwrap_or_default();
+    let state = || State::read(&read("/proc/meminfo"), &read("/proc/diskstats"));
     let begin = Instant::now();
-    let mut progress = Progress::new(left(), begin.elapsed());
+    let mut progress = Progress::new(state(), begin.elapsed());
     let (done, end) = mpsc::channel();
     let work = Arc::new(Mutex::new(Some(work)));
     let its = work.clone();
@@ -134,7 +135,7 @@ fn patiently<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Op
             Err(RecvTimeoutError::Disconnected) => return None,
             Err(RecvTimeoutError::Timeout) => {}
         }
-        if !progress.goes_on(left(), begin.elapsed()) {
+        if !progress.goes_on(state(), begin.elapsed()) {
             return None;
         }
     }
