@@ -11,6 +11,7 @@ refused = [
     "watches a file on a filesystem whose files the kernel makes itself",
     "leads to a file, of another network namespace",
     "leads to a TUN device of another network namespace",
+    "leads to a file, on an autofs of another mount namespace",
     # A message queue.
     "leads to a file in /",
     "leads to /dev/fuse",
@@ -72,7 +73,6 @@ refused = [
     "its terminal is not a serial line",
     "its cgroup namespace is a new one",
     "its ipc namespace is a new one",
-    "its mnt namespace is a new one",
     "its net namespace is a new one",
     "its pid namespace is a new one",
     "its pid_for_children namespace is a new one",
@@ -82,6 +82,7 @@ refused = [
     # What the machine has.
     "a mount of type debugfs, is files of debugfs with other owners or permissions",
     "a mount of type devpts, is devpts with terminals",
+    "a mount of type fuse, is a filesystem that the next kernel cannot make again",
     "a mount of type mqueue, is message queues",
     "a mount of type nfs4, is a filesystem that the next kernel cannot make again",
     "a mount of type nsfs, is a filesystem that the next kernel cannot make again",

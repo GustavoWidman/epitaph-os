@@ -308,7 +308,7 @@ pub fn all(
     eventfd::go_on_from(record.machine.next_eventfd);
     NEXT_SERIAL.store(record.machine.next_serial, Ordering::Relaxed);
     let users = among.users();
-    let views = Views::of(record, &users, vfs.mounts().clone())?;
+    let views = Views::of(record, &users, among, vfs.mounts().clone())?;
     let credentials = Numbered::of(
         &record.credentials,
         |left| left.number,

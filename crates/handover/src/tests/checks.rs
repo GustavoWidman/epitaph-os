@@ -186,10 +186,10 @@ fn files_go_on_without_a_program() {
             memory_attributes: all.memory_attributes,
             // An autofs has a program behind it.
             kernel_filesystems: all.kernel_filesystems[..1].to_vec(),
+            user_namespaces: all.user_namespaces,
             mounted_filesystems: all.mounted_filesystems,
             named_files: all.named_files,
-            mounts: all.mounts,
-            user_namespaces: all.user_namespaces,
+            mounts: all.mounts[..4].to_vec(),
             next_numbers: all.next_numbers,
             ..Record::of_machine(all.machine, all.clock)
         };
@@ -1036,13 +1036,16 @@ fn file(object: u32) -> MemoryNode {
 
 #[test]
 fn names_lead_to_files() {
-    let cases: [(&str, Damage); 25] = [
+    let cases: [(&str, Damage); 26] = [
         (
             "kernel filesystem: the number of another filesystem",
             |record| record.kernel_filesystems[0].number = 2,
         ),
         ("mounted filesystem: no such filesystem", |record| {
             record.mounted_filesystems[2].filesystem = 4
+        }),
+        ("mounted filesystem: no such user namespace", |record| {
+            record.mounted_filesystems[2].owner = 3
         }),
         ("mounted filesystem: numbers out of order", |record| {
             record.mounted_filesystems[1].number = 1
@@ -1128,7 +1131,7 @@ fn names_lead_to_files() {
 
 #[test]
 fn mounts_make_a_tree() {
-    let cases: [(&str, Damage); 33] = [
+    let cases: [(&str, Damage); 40] = [
         ("mount: numbers out of order", |record| {
             record.mounts.swap(1, 2)
         }),
@@ -1177,17 +1180,41 @@ fn mounts_make_a_tree() {
         ("mount: no such propagation", |record| {
             record.mounts[0].master = 6
         }),
-        ("mount: a tree without one bottom", |record| {
-            record.mounts[0].is_in_tree = false
+        ("mount: a place out of the tree", |record| {
+            record.mounts[0].tree = None
         }),
         ("mount: a tree without one bottom", |record| {
             record.mounts[2].place = None
         }),
         ("mount: a tree without one bottom", |record| {
-            record.mounts[3].is_in_tree = true
+            record.mounts[3].tree = Some(INITIAL)
+        }),
+        ("mount: a tree without one bottom", |record| {
+            record.mounts[3].tree = Some(2)
+        }),
+        ("mount: a tree without one bottom", |record| {
+            record.mounts.truncate(4)
+        }),
+        ("mount: a tree without one bottom", |record| {
+            let trees = record.mounts.iter_mut();
+            trees
+                .filter_map(|mount| mount.tree.as_mut())
+                .for_each(|tree| *tree ^= 2)
+        }),
+        ("mount: no such namespace", |record| {
+            record.mounts[4].tree = Some(1)
+        }),
+        ("mount: no such namespace", |record| {
+            record.mounts[4].tree = Some(3)
         }),
         ("mount: a place out of the tree", |record| {
-            record.mounts[1].is_in_tree = false
+            record.mounts[1].tree = None
+        }),
+        ("mount: a place out of the tree", |record| {
+            record.mounts[5].tree = Some(INITIAL)
+        }),
+        ("mount: a place out of the tree", |record| {
+            record.mounts[5].place = Some(Place { mount: 4, file: 6 })
         }),
         ("mount: an id that is there twice", |record| {
             record.mounts[1].id = record.mounts[3].id
@@ -1280,7 +1307,7 @@ fn programs_have_places() {
     for (at, section) in sections.into_iter().enumerate() {
         let file = after(|record| wrong(record, at).file = 12);
         assert_eq!(file, alloc::format!("{section}: no such file"));
-        let mount = after(|record| wrong(record, at).mount = 5);
+        let mount = after(|record| wrong(record, at).mount = 7);
         assert_eq!(mount, alloc::format!("{section}: no such mount"));
         let other = after(|record| *wrong(record, at) = Place { mount: 2, file: 1 });
         assert_eq!(
@@ -2693,7 +2720,7 @@ fn user_namespaces_fit_together() {
     fn map(record: &mut Record) -> &mut Vec<Extent> {
         record.user_namespaces[0].users.as_mut().unwrap()
     }
-    let cases: [(&str, Damage); 22] = [
+    let cases: [(&str, Damage); 23] = [
         ("user namespace: numbers out of order", |record| {
             record.user_namespaces[0].number = INITIAL
         }),
@@ -2752,6 +2779,9 @@ fn user_namespaces_fit_together() {
         }),
         ("view: no such namespace", |record| {
             record.views[1].names = 2
+        }),
+        ("view: no such namespace", |record| {
+            record.views[0].mounts = 1
         }),
         ("view: numbers out of order", |record| {
             record.views[1].number = 1

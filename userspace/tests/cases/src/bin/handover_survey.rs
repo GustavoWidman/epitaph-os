@@ -25,7 +25,7 @@ use cases::{
     memory::{Region, MAP_PRIVATE, MAP_SHARED, PAGE, PROT_READ, PROT_RW},
     namespaces::{
         enter, mount, must, turns, umount, unshare, CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET,
-        CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER, CLONE_NEWUTS, MS_BIND,
+        CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER, CLONE_NEWUTS, MS_BIND, MS_PRIVATE, MS_REC,
     },
     net::{socket_of, AF_INET, SOCK_RAW, SOCK_STREAM},
     netlink::{self, RTM_NEWNEIGH},
@@ -319,6 +319,47 @@ fn look_at_autofs() {
         file.into_raw_fd()
     });
     assert_eq!(fifo, None);
+}
+
+/// Whoever is alone in a mount namespace is told of what is in the way there.
+fn look_at_other_mounts() {
+    const PLACE: &str = "/tmp/handover-own";
+    let (here, there) = turns();
+    let pid = sys::spawn(|| {
+        must(fs::create_dir_all(PLACE), PLACE);
+        must(unshare(CLONE_NEWNS), "a mount namespace");
+        must(mount("", "/", "", MS_REC | MS_PRIVATE), "private mounts");
+        there.pass();
+        must(mount("tmpfs", PLACE, "tmpfs", 0), "a tmpfs");
+        there.pass();
+        must(mount("devpts", PLACE, "devpts", 0), "a devpts");
+        there.pass();
+        let options = format!("fd={},minproto=5,maxproto=5,direct", sys::pipe_pair().1);
+        must(mount_autofs(PLACE, &options), "an autofs");
+        there.pass();
+        0
+    });
+    let told = || {
+        let mut all = lines(pid as u32);
+        // Of the machine's own mounts another test may have some.
+        all.retain(|line| line.starts_with(PLACE) || line.contains(" namespace is "));
+        all
+    };
+    let own = |kind: &str| format!("{PLACE}, of type {kind}, is ");
+    let mut wanted = Vec::new();
+    for more in [
+        None,
+        None,
+        Some(own("devpts") + "devpts of another mount namespace"),
+        Some(own("autofs") + "an autofs of another mount namespace"),
+    ] {
+        here.take();
+        wanted.extend(more);
+        assert_eq!(told(), wanted);
+        here.give();
+    }
+    expect_success(pid, "in a mount namespace of its own");
+    must(fs::remove_dir(PLACE), PLACE);
 }
 
 /// A mount in the directory of a process.
@@ -1146,6 +1187,7 @@ fn main() {
         look_at_disks();
         look_at_mounts();
         look_at_autofs();
+        look_at_other_mounts();
         look_at_mount_of_process();
         look_at_watches();
         look_at_written();

@@ -10,7 +10,7 @@ use abi::{OpenFlags, Seals};
 use common::*;
 use cred::record::{Arrived as Users, Leaving as LeavingUsers};
 use cred::{IdKind, NsKind, UserNs};
-use handover::parts::{KernelFilesystem, NamedFile, Node, Place};
+use handover::parts::{KernelFilesystem, Kind, NamedFile, Namespace, Node, Place, INITIAL};
 use handover::section::Sink;
 use handover::{Bytes, Record, Why};
 use record::empty_record;
@@ -18,9 +18,9 @@ use vfs::notify::Identity;
 use vfs::places::{Arrived, Files, Gone, Known, Leaving};
 use vfs::tmpfs::{self, Keeper, Tmpfs, Tree};
 use vfs::{
-    Access, Dev, Errno, FileSystem, FileType, FsContext, Inode, Metadata, MountFlags, NameLock,
-    NewMount, OpenFile, Page, Path, PeerGroups, Propagation, RenameMode, SetAttr, Told, Vfs,
-    Whence, WriteErrors, NOTHING,
+    Access, Caller, Dev, Errno, FileSystem, FileType, FsContext, Inode, Metadata, MountFlags,
+    MountNs, NameLock, NewMount, OpenFile, Page, Path, PeerGroups, Propagation, RenameMode,
+    SetAttr, Told, Vfs, Whence, WriteErrors, NOTHING,
 };
 
 /// The numbers that the record has the filesystem at the bottom of the tree
@@ -136,6 +136,8 @@ impl Inode for Made {
 /// A kernel with filesystems in memory.
 struct Kernel {
     world: World,
+    /// The namespaces that were made from the first one.
+    others: Vec<Arc<MountNs>>,
     made: Arc<Making>,
     filesystems: Vec<Arc<Tmpfs>>,
     internal: Path,
@@ -152,6 +154,7 @@ impl Kernel {
             made: Making::new(&[]),
             filesystems: vec![root, internal.clone()],
             internal: vfs.detached(internal),
+            others: Vec::new(),
             world: World {
                 clock,
                 special,
@@ -239,12 +242,24 @@ impl Kernel {
             }
         };
         let mut leaving = Leaving::new(&mut know);
-        leaving.add_tree(&self.world.mounts)?;
+        leaving.add_tree(&self.world.mounts, INITIAL)?;
+        for (number, other) in (1..).zip(&self.others) {
+            leaving.add_tree(other, number)?;
+        }
         let places = paths.iter().map(|path| leaving.place(path));
         let places = places.collect::<Result<Vec<_>, _>>()?;
         let mut record = empty();
         let mut users = LeavingUsers::default();
         let nameless = leaving.finish(&mut record, &mut users, 77)?;
+        for (number, other) in (1..).zip(&self.others) {
+            record.namespaces.push(Namespace {
+                number,
+                inode: other.inode(),
+                owner: users.number_of(other.owner()).unwrap(),
+                maker: other.maker(),
+                kind: Kind::Mounts,
+            });
+        }
         record.user_namespaces = users.record().unwrap();
         record.machine.next_namespace = u64::MAX;
         assert!(nameless.iter().all(|(of, _)| *of != MADE));
@@ -264,7 +279,9 @@ impl Kernel {
         let mut bytes = Vec::new();
         let (_, sum) = record.write(Buffer(&mut bytes)).unwrap();
         let record = Record::read(std::iter::once(&bytes[..]), sum).unwrap();
-        assert_eq!(record.check_without_programs(&mut |_| true), Ok(()));
+        if self.others.is_empty() {
+            assert_eq!(record.check_without_programs(&mut |_| true), Ok(()));
+        }
         Ok((record, places))
     }
 
@@ -315,6 +332,9 @@ impl Kernel {
         };
         let users = Users::of(&record.user_namespaces)?;
         let mut arrived = Arrived::build(&mut record, &next, &users)?;
+        let others = record.namespaces.iter();
+        let others = others.map(|left| arrived.with_number(left.number).unwrap().clone());
+        let others = others.collect();
         assert_eq!(arrived.internal_mount(), id);
         let let_go = arrived.let_go().iter();
         let let_go = let_go.map(|name| String::from_utf8(name.clone()).unwrap());
@@ -331,6 +351,7 @@ impl Kernel {
             filesystems: filesystems.collect(),
             made: next.made.clone(),
             internal: next.internal.clone(),
+            others,
             world: World {
                 clock: clock.clone(),
                 special,
@@ -345,10 +366,34 @@ impl Kernel {
     }
 
     fn mounts(&self) -> Vec<Seen> {
-        let root = self.world.mounts.root();
-        let roots = self.world.mounts.mount_roots();
-        roots.iter().map(|mount| Seen::of(mount, &root)).collect()
+        seen_in(&self.world.mounts)
     }
+
+    /// Makes a namespace like the first one for a user of `owner`.
+    fn copy(&mut self, owner: &UserNs, inode: u64) -> Arc<MountNs> {
+        let counted = owner.count(NsKind::Mount, 7).unwrap().named(inode);
+        let fs = self.world.fs.fork();
+        let mounts = &self.world.mounts;
+        let other = mounts.copy(owner.clone(), inode, counted, &fs).unwrap();
+        self.others.push(other.clone());
+        other
+    }
+}
+
+fn seen_in(mounts: &MountNs) -> Vec<Seen> {
+    let root = mounts.root();
+    let roots = mounts.mount_roots();
+    roots.iter().map(|mount| Seen::of(mount, &root)).collect()
+}
+
+/// The user namespace of a user of the first one.
+fn lesser() -> UserNs {
+    let root = vfs::Cred::root();
+    let lesser = root.enter_new_user_ns(9).unwrap().user_ns;
+    for kind in [IdKind::User, IdKind::Group] {
+        lesser.set_map(kind, b"0 5000 10", &root, &root).unwrap();
+    }
+    lesser
 }
 
 /// What the next kernel has before there are mounts.
@@ -719,6 +764,114 @@ fn mounts_hear_of_the_same_changes() {
     assert!(new.shared.is_some() && !before.contains(&new.shared));
 }
 
+/// Each namespace has its tree again, and hears of the changes in others that it
+/// heard of before.
+#[test]
+fn every_namespace_has_its_tree() {
+    let mut kernel = a_few_mounts();
+    let lesser = lesser();
+    kernel.set("/", Propagation::Shared);
+    kernel.set("/a", Propagation::Shared);
+    kernel.copy(&UserNs::INITIAL, 1001);
+    let slave = kernel.copy(&lesser, 1002);
+    let alone = kernel.copy(&UserNs::INITIAL, 1003);
+    let (vfs, files, cred) = {
+        let World {
+            vfs, files, cred, ..
+        } = World::new();
+        (vfs, files, cred)
+    };
+    let within = |mounts: &MountNs, path: &str| {
+        let fs = FsContext::new(mounts.root());
+        let caller = Caller {
+            fs: &fs,
+            files: &files,
+            cred: &cred,
+        };
+        let found = vfs.lookup(
+            &caller,
+            abi::AT_FDCWD,
+            path.as_bytes(),
+            abi::AtFlags::empty(),
+        );
+        found.unwrap()
+    };
+    for path in ["/", "/a"] {
+        let at = within(&alone, path);
+        alone
+            .set_propagation(&at, Propagation::Private, false)
+            .unwrap();
+    }
+    // One that a user of the other namespace mounted there.
+    let own = kernel.world.tmpfs(31);
+    kernel.filesystems.push(own.clone());
+    let with = NewMount {
+        owner: lesser.clone(),
+        ..NewMount::default()
+    };
+    slave.mount(&within(&slave, "/c"), own, with).unwrap();
+    let file = within(&slave, "/a/x/one");
+    let (record, places) = kernel.leave(&[&file]).unwrap();
+    let all = |kernel: &Kernel| -> Vec<Vec<Seen>> {
+        let others = kernel.others.iter().map(|other| seen_in(other));
+        std::iter::once(kernel.mounts()).chain(others).collect()
+    };
+
+    let (mut next, paths) = kernel.next_from(record.clone(), &places);
+    assert_eq!(all(&next), all(&kernel));
+    assert_eq!(Had::of(&paths[0], &next.others[1].root()), {
+        Had::of(&file, &slave.root())
+    });
+    let about = |other: &Arc<MountNs>| (other.inode(), other.maker(), other.owner().inode());
+    let before: Vec<_> = kernel.others.iter().map(about).collect();
+    assert_eq!(next.others.iter().map(about).collect::<Vec<_>>(), before);
+    assert!(next.others.iter().all(|other| other.changes() == 0));
+    let first = std::iter::once(&next.world.mounts);
+    assert!(first
+        .chain(&next.others)
+        .is_sorted_by(|one, other| one.serial() < other.serial()));
+    let (again, _) = next.leave(&[&paths[0]]).unwrap();
+    assert_eq!(again.mounts, record.mounts);
+    assert_eq!(again.mounted_filesystems, record.mounted_filesystems);
+    assert_eq!(again.namespaces, record.namespaces);
+    assert_eq!(again.user_namespaces, record.user_namespaces);
+
+    let [peer_after, slave_after, alone_after] = [0, 1, 2].map(|at| next.others[at].clone());
+    next.directories(&["/a/new"]);
+    next.mount("/a/new", 32, MountFlags::default());
+    let minor = |mounts: &MountNs| within(mounts, "/a/new").dev().minor;
+    assert_eq!([&peer_after, &slave_after].map(|own| minor(own)), [32; 2]);
+    assert_eq!(minor(&alone_after), 20);
+    // What the lesser user got to see is not theirs to uncover.
+    let covered = within(&slave_after, "/a/x");
+    assert_eq!(slave_after.unmount(covered, true), Err(Errno::EINVAL));
+    slave_after
+        .unmount(within(&slave_after, "/c"), true)
+        .unwrap();
+    assert_eq!(next.at("/a/new").dev().minor, 32);
+
+    // Each counts for its user until nobody has it any more.
+    let owner = slave_after.owner().clone();
+    owner.set_limit(NsKind::Mount, 1);
+    assert!(owner.count(NsKind::Mount, 7).is_err());
+    drop((slave, slave_after, paths));
+    next.others.remove(1);
+    owner.count(NsKind::Mount, 7).unwrap();
+}
+
+/// A tree that only a descriptor holds has no place in a record.
+#[test]
+fn a_tree_of_nobody_is_refused() {
+    let kernel = a_few_mounts();
+    let (root, _apart) = kernel
+        .world
+        .mounts
+        .copy_apart(&kernel.at("/a"), true)
+        .unwrap();
+    let wanted = Why::Value("a mount of a namespace that nobody is in");
+    assert_eq!(kernel.leave(&[&root]).unwrap_err(), wanted);
+}
+
 /// `..` from a directory that was moved out of what a mount shows leads
 /// nowhere.
 #[test]
@@ -816,7 +969,7 @@ fn some_mounts_are_refused() {
         .mounts
         .copy(UserNs::INITIAL, 2, counted, &fs)
         .unwrap();
-    let wanted = Why::Value("a mount of another namespace");
+    let wanted = Why::Value("a mount of a namespace that nobody is in");
     assert_eq!(why(&kernel, &[&other.root()]), wanted);
 
     // What others may not uncover stays covered after the end of the tree.
@@ -827,16 +980,6 @@ fn some_mounts_are_refused() {
     drop(copy);
     let wanted = Why::Value("a mount that covers one out of the tree");
     assert_eq!(why(&kernel, &[&covered]), wanted);
-
-    let mut kernel = a_few_mounts();
-    let owner = vfs::Cred::root().enter_new_user_ns(9).unwrap().user_ns;
-    let with = NewMount {
-        owner,
-        ..NewMount::default()
-    };
-    kernel.mount("/c", 30, with);
-    let wanted = Why::Value("a filesystem of another user namespace");
-    assert_eq!(why(&kernel, &[]), wanted);
 
     // The next kernel has the mounts before the processes.
     let wanted = Why::Value("a mount in the directory of a process");

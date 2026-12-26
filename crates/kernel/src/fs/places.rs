@@ -10,7 +10,7 @@ use core::{any::Any, mem, sync::atomic::Ordering};
 use abi::Errno;
 use cred::record;
 use handover::{
-    parts::{self, KernelFilesystem, Place, CONTROL_GROUPS, VARIABLES},
+    parts::{self, KernelFilesystem, Place, CONTROL_GROUPS, INITIAL, VARIABLES},
     Error, Record, Why,
 };
 use vfs::{
@@ -211,10 +211,16 @@ pub struct Places<'a>(places::Leaving<'a>);
 impl<'a> Places<'a> {
     /// With all mounts of `namespace`, whose filesystems `know` numbers.
     pub fn of(namespace: &MountNs, know: &'a mut places::Know<'a>) -> Result<Self, Errno> {
-        let mut places = places::Leaving::new(know);
-        let added = places.add_tree(namespace);
-        added.map_err(|why| refused_at(&namespace.root(), why))?;
-        Ok(Self(places))
+        let mut places = Self(places::Leaving::new(know));
+        places.add_tree(namespace, INITIAL)?;
+        Ok(places)
+    }
+
+    /// Adds the mounts of another namespace, which has this `number`, before
+    /// anybody has a place in one.
+    pub fn add_tree(&mut self, namespace: &MountNs, number: u32) -> Result<(), Errno> {
+        let added = self.0.add_tree(namespace, number);
+        added.map_err(|why| refused_at(&namespace.root(), why))
     }
 
     pub fn place(&mut self, path: &Path) -> Result<Place, Errno> {
@@ -334,6 +340,13 @@ impl Arrived {
     /// The first namespace, if the last kernel left its mounts.
     pub fn namespace(&self) -> Option<&Arc<MountNs>> {
         self.tree.as_ref().map(places::Arrived::namespace)
+    }
+
+    /// The one with this number in the record.
+    pub fn with_number(&self, number: u32) -> Result<Arc<MountNs>, Why> {
+        let own = self.tree.as_ref();
+        let own = own.and_then(|tree| tree.with_number(number));
+        own.cloned().ok_or(Why::Value("no such mount namespace"))
     }
 
     /// Has the daemon of an autofs that the last kernel `left` hear of visitors

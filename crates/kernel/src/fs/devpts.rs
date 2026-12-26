@@ -128,9 +128,11 @@ impl DevPts {
         if !self.numbers.lock().is_empty() {
             return Some("devpts with terminals");
         }
+        if self.most != MAX {
+            return Some("devpts of another mount namespace");
+        }
         let ptmx_mode = self.options.lock().ptmx_mode;
-        let is_new = self.most == MAX
-            && self.root.attributes.are_new(0o755, 0, 0)
+        let is_new = self.root.attributes.are_new(0o755, 0, 0)
             && self.ptmx.attributes.are_new(ptmx_mode, 0, 0);
         (!is_new).then_some("devpts with other owners or permissions")
     }

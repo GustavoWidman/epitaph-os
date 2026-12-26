@@ -187,6 +187,8 @@ impl Numbers {
             let of_files = files.all().flat_map(|(_, file)| files::credentials(file));
             Shared::of(of_threads.chain(of_processes).chain(of_files))?
         };
+        let views = Views::of(threads())?;
+        views.add_trees(places)?;
         let behind = files::Behind::of(&files, sockets, &all.processes)?;
         let numbers = files::Numbers {
             files: &files,
@@ -201,7 +203,7 @@ impl Numbers {
         Ok(Self {
             spaces,
             files,
-            views: Views::of(threads())?,
+            views,
             credentials,
             handlers: Shared::of(processes().map(|process| process.signal_handlers()))?,
             places: Shared::of(threads().filter_map(Thread::live_fs))?,

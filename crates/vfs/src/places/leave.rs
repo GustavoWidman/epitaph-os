@@ -1,4 +1,4 @@
-//! The mounts of the first namespace, and where in them somebody has a file.
+//! The mounts of all namespaces, and where in them somebody has a file.
 //!
 //! Nothing changes a tree or a directory meanwhile.
 
@@ -52,11 +52,8 @@ fn why_not(mount: &Mount) -> Option<&'static str> {
     }
     // The next kernel has the mounts before the processes.
     let place = mount.mountpoint().map(|at| at.dentry.clone());
-    if place.iter().chain([&mount.root]).any(is_of_process) {
-        return Some("a mount in the directory of a process");
-    }
-    let is_other = !mount.fs.owner.is_initial();
-    is_other.then_some("a filesystem of another user namespace")
+    let is_in_one = place.iter().chain([&mount.root]).any(is_of_process);
+    is_in_one.then_some("a mount in the directory of a process")
 }
 
 /// Whether the file at `dentry` is about a process that is there.
@@ -104,13 +101,16 @@ impl<'a> Leaving<'a> {
         }
     }
 
-    /// Adds all mounts of `namespace`, which come before any other.
-    pub fn add_tree(&mut self, namespace: &MountNs) -> Result<(), Why> {
+    /// Adds all mounts of `namespace`, which has this `number`. Those of the
+    /// first one come before any other, and those of all namespaces before any
+    /// place.
+    pub fn add_tree(&mut self, namespace: &MountNs, number: u32) -> Result<(), Why> {
         let all = {
             let _tree = tree();
             namespace.bottom().tree().map_err(no_memory)?
         };
-        all.iter().try_for_each(|mount| self.add_mount(mount, true))
+        all.iter()
+            .try_for_each(|mount| self.add_mount(mount, Some(number)))
     }
 
     /// Where a program has the file at `path`.
@@ -118,9 +118,9 @@ impl<'a> Leaving<'a> {
         let mount: &Arc<Mount> = &path.mount;
         if !mount.internal && !self.ids.contains_key(&mount.id) {
             if mount.ns().is_some() {
-                return Err(Why::Value("a mount of another namespace"));
+                return Err(Why::Value("a mount of a namespace that nobody is in"));
             }
-            self.add_mount(mount, false)?;
+            self.add_mount(mount, None)?;
         }
         Ok(Place {
             mount: self.ids.get(&mount.id).copied().unwrap_or(0),
@@ -137,16 +137,19 @@ impl<'a> Leaving<'a> {
         }
     }
 
-    /// Puts everything into `record`, with the user namespaces of mounts among
-    /// `users`. The next filesystem without a disk gets the minor number
-    /// `device`. Returns the files that no name leads to, each with the number
-    /// of its filesystem.
+    /// Puts everything into `record`, with the user namespaces of mounts and of
+    /// filesystems among `users`. The next filesystem without a disk gets the
+    /// minor number `device`. Returns the files that no name leads to, each with
+    /// the number of its filesystem.
     pub fn finish(
         mut self,
         record: &mut Record,
         users: &mut UserNamespaces,
         device: u32,
     ) -> Result<Nameless, Why> {
+        for (mounted, _, part) in &mut self.mounted {
+            part.owner = users.number_of(&mounted.owner).map_err(no_memory)?;
+        }
         for (at, owners) in &self.owners {
             self.mounts[*at].owners = users.number_of(owners).map_err(no_memory)?;
         }
@@ -173,7 +176,7 @@ impl<'a> Leaving<'a> {
         Ok(nameless)
     }
 
-    fn add_mount(&mut self, mount: &Arc<Mount>, is_in_tree: bool) -> Result<(), Why> {
+    fn add_mount(&mut self, mount: &Arc<Mount>, tree: Option<u32>) -> Result<(), Why> {
         // Without `..`, as whoever adds a field has to see to it here.
         let Mount {
             id,
@@ -218,7 +221,7 @@ impl<'a> Leaving<'a> {
             mounted: self.mounted(fs, None)?,
             root,
             place,
-            is_in_tree,
+            tree,
             flags: usage.flags().0,
             kept_flags: kept_flags.load(Ordering::Relaxed),
             is_locked: locked.load(Ordering::Relaxed),
@@ -253,7 +256,7 @@ impl<'a> Leaving<'a> {
             fs,
             // The first of its files.
             root: _,
-            // `why_not` looks at it.
+            // `finish` asks for its number.
             owner: _,
             source,
             usage,
@@ -268,6 +271,7 @@ impl<'a> Leaving<'a> {
         let part = MountedFilesystem {
             number,
             filesystem: known.number,
+            owner: INITIAL,
             source: source.as_deref().map(bytes_of).transpose()?,
             is_read_only: usage.flags().contains(MountFlags::RDONLY),
             has_strays: strays.load(Ordering::Relaxed) != 0,

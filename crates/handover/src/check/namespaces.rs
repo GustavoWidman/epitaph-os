@@ -43,13 +43,17 @@ fn is_given(record: &Record, inode: u64) -> Checked {
 }
 
 fn check_view(record: &Record, own: &View) -> Checked {
-    if own.names == INITIAL {
-        return Ok(());
-    }
-    let names = find(&record.namespaces, |at| at.number, own.names);
-    match names.map(|names| &names.kind) {
-        Some(Kind::Names(_)) => Ok(()),
-        None => Err("no such namespace"),
+    let names = |kind: &Kind| matches!(kind, Kind::Names(_));
+    is_of_kind(record, own.names, names)?;
+    is_of_kind(record, own.mounts, |kind| *kind == Kind::Mounts)
+}
+
+/// Whether `number` stands for a namespace of the right kind.
+pub fn is_of_kind(record: &Record, number: u32, is_right: impl Fn(&Kind) -> bool) -> Checked {
+    let own = find(&record.namespaces, |at| at.number, number);
+    match number == INITIAL || own.is_some_and(|own| is_right(&own.kind)) {
+        true => Ok(()),
+        false => Err("no such namespace"),
     }
 }
 

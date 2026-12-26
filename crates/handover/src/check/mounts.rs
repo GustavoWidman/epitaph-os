@@ -1,12 +1,13 @@
 //! Whether mounts make a tree, and what they show is there.
 
 use alloc::vec::Vec;
+use core::iter;
 
 use super::{each, find, list_of, namespaces, rising, Checked};
 use crate::{
     order::sort_by_key,
     parts::{
-        Made, Mount, MountedFilesystem, NamedFile, NextNumbers, Place, VariableFile,
+        Kind, Made, Mount, MountedFilesystem, NamedFile, NextNumbers, Place, VariableFile,
         CONTROL_GROUPS, INITIAL, VARIABLES,
     },
     section::Section,
@@ -40,13 +41,15 @@ pub fn check(record: &Record) -> Result<(), Error> {
     rising(&record.mounted_filesystems, |at| at.number)?;
     each(&record.mounted_filesystems, |at| {
         let has = is_disk_or_memory(record, at.filesystem) || is_made(record, at.filesystem);
-        has.then_some(()).ok_or(NO_FILESYSTEM)
+        has.then_some(()).ok_or(NO_FILESYSTEM)?;
+        namespaces::exists(record, at.owner)
     })?;
     rising(&record.named_files, |file| file.number)?;
     each(&record.named_files, |file| check_file(record, file))?;
     rising(&record.mounts, |mount| mount.number)?;
     each(&record.mounts, |mount| check_mount(record, mount))?;
     check_once(record)?;
+    check_trees(record).map_err(|why| why.of(Mount::NAME))?;
     each(record.next_numbers.as_slice(), |next| {
         check_next(record, next)
     })
@@ -156,18 +159,17 @@ fn check_mount(record: &Record, mount: &Mount) -> Checked {
     if mount.peers != 0 && (mount.is_unbindable || mount.peers <= mount.master) {
         return Err("no such propagation");
     }
-    let is_bottom = record.mounts.first().is_some_and(|first| first == mount);
+    if let Some(tree) = mount.tree {
+        namespaces::is_of_kind(record, tree, |kind| *kind == Kind::Mounts)?;
+    }
     let Some(place) = &mount.place else {
-        return match mount.is_in_tree == is_bottom {
-            true => Ok(()),
-            false => Err("a tree without one bottom"),
-        };
+        return Ok(());
     };
     if place.mount >= mount.number {
         return Err("a mount before the one below");
     }
     let below = check_place(record, place)?.ok_or("no such mount")?;
-    match below.is_in_tree && mount.is_in_tree {
+    match below.tree.is_some() && below.tree == mount.tree {
         true => Ok(()),
         false => Err("a place out of the tree"),
     }
@@ -180,6 +182,26 @@ pub fn inode_at(record: &Record, place: &Place) -> Result<(u32, u64), &'static s
     let filesystem = mounted(record, file.mounted)?.filesystem;
     let inode = file.inode.ok_or("a file that the kernel makes itself")?;
     Ok((filesystem, inode))
+}
+
+/// Whether each tree has one bottom, and the first tree that of the machine.
+fn check_trees(record: &Record) -> Result<(), Why> {
+    let Some(first) = record.mounts.first() else {
+        return Ok(());
+    };
+    let bottoms = record.mounts.iter().filter(|mount| mount.place.is_none());
+    let mut trees = list_of(record.mounts.len())?;
+    trees.extend(bottoms.filter_map(|mount| mount.tree));
+    sort_by_key(&mut trees, |tree| *tree);
+    let of_mounts = record
+        .namespaces
+        .iter()
+        .filter(|own| own.kind == Kind::Mounts);
+    let wanted = iter::once(INITIAL).chain(of_mounts.map(|own| own.number));
+    match first.tree == Some(INITIAL) && trees.into_iter().eq(wanted) {
+        true => Ok(()),
+        false => Err(Why::Value("a tree without one bottom")),
+    }
 }
 
 /// Whether the place is there. Returns its mount if it has one.
