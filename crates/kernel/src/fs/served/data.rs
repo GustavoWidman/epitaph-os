@@ -11,9 +11,9 @@ use core::{
 };
 
 use abi::Errno;
-use fuse::spans::Spans;
 use vfs::{
     ahead::{Faults, Marks, Reads},
+    spans::Spans,
     Cached, Page, PageSet, Watcher, WriteErrors, PAGE_SIZE,
 };
 

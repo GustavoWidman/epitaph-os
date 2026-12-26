@@ -47,6 +47,7 @@ mod position;
 mod propagation;
 mod shared_dirs;
 mod sleepy;
+pub mod spans;
 mod synchrony;
 mod tag;
 mod times;
