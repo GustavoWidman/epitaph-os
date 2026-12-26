@@ -14,6 +14,7 @@ use vfs::{Access, FdTable, MountNs, OpenFile, Result};
 use ::{
     cgroup::number as numeral,
     coredump::Filter,
+    paged::Row,
     sched::{Rank, Scheduling},
 };
 
@@ -217,10 +218,11 @@ fn process(pid: Pid) -> Result<Arc<Process>> {
 /// The ids of the threads of `process`: those that live, and its own, which
 /// stays when its first thread ends.
 pub(super) fn tids(process: &Process) -> Vec<Pid> {
-    let mut tids = process.with_threads(|threads| {
+    let living: Row<Pid> = process.with_threads(|threads| {
         let threads = threads.iter().filter_map(|task| task.user());
-        threads.map(Thread::tid).collect::<Vec<Pid>>()
+        threads.map(Thread::tid).collect()
     });
+    let mut tids: Vec<Pid> = living.iter().copied().collect();
     if !tids.contains(&process.pid()) {
         tids.insert(0, process.pid());
     }
