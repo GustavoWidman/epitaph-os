@@ -1116,6 +1116,7 @@ pub(super) const FAR_END_TEST: &str = "kexec::far_end";
 pub(super) const FILTER_TEST: &str = "kexec::filter";
 pub(super) const BPF_TEST: &str = "kexec::bpf";
 pub(super) const CONFINED_TEST: &str = "kexec::confined";
+pub(super) const NAMESPACES_TEST: &str = "kexec::namespaces";
 /// All of them.
 pub(super) const KEXEC_APART: &[&str] = &[
     DAMAGE_TEST,
@@ -1138,6 +1139,7 @@ pub(super) const KEXEC_APART: &[&str] = &[
     FILTER_TEST,
     BPF_TEST,
     CONFINED_TEST,
+    NAMESPACES_TEST,
 ];
 
 /// What `/libexec/kexec` looks at once the last kernel has started.

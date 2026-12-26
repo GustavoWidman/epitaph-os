@@ -40,6 +40,24 @@ pub fn unshare(flags: u64) -> Result<u64, i32> {
     call(Sys::unshare, [flags])
 }
 
+/// `listns`: the first `count` namespaces after the one with the ID `after`,
+/// of these kinds, or all for 0, and of the user namespace `owner`, or any for 0.
+pub fn listns(after: u64, kind: u64, owner: u64, count: usize) -> Result<Vec<u64>, i32> {
+    let request = [32, after, kind, owner];
+    let mut ids = vec![0; count];
+    let n = call(
+        Sys::listns,
+        [
+            request.as_ptr() as u64,
+            ids.as_mut_ptr() as u64,
+            count as u64,
+            0,
+        ],
+    )?;
+    ids.truncate(n as usize);
+    Ok(ids)
+}
+
 /// Runs `body` in a child that is in new namespaces of the kinds `flags`
 /// asks for, with no mount of it shared with the test's.
 pub fn inside(flags: u64, body: impl FnOnce()) {

@@ -119,3 +119,7 @@ path = "src/confined.rs"
 [[bin]]
 name = "direct_reads"
 path = "src/direct_reads.rs"
+
+[[bin]]
+name = "namespaces"
+path = "src/namespaces.rs"

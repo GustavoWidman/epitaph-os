@@ -93,6 +93,8 @@ numbers! {
     getdents 78 -1
     getcwd 79 17
     getdents64 217 61
+    geteuid 107 175
+    getgid 104 176
     getgroups 115 158
     getitimer 36 102
     getpeername 52 205
