@@ -37,7 +37,7 @@ pub(super) const TESTS: &[Test] = &[
 
 fn returns_memory() -> TestResult {
     let busybox = find_busybox()?;
-    let before = Memory::now();
+    let before = Memory::at_rest()?;
     static_busybox(busybox)?;
     pie_with_interpreter(busybox)?;
     script()?;

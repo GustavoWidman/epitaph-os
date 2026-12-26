@@ -37,7 +37,7 @@ pub(super) const TESTS: &[Test] = &[
 ];
 
 fn returns_memory() -> TestResult {
-    let before = Memory::now();
+    let before = Memory::at_rest()?;
     {
         let mut space = AddressSpace::new().map_err(|_| "no memory for an address space")?;
         demand_zero(&mut space)?;
@@ -488,7 +488,7 @@ fn cow_returns_memory() -> TestResult {
     // A first fork allocates the intermediate tables of the dynamic region
     // that stay for good, so it runs before the baseline is taken.
     drop(AddressSpace::new().map_err(|_| "no memory for an address space")?);
-    let before = Memory::now();
+    let before = Memory::at_rest()?;
     {
         let mut parent = AddressSpace::new().map_err(|_| "no memory for an address space")?;
         let pages = anonymous(&mut parent, Placement::Anywhere, 4, RW, Sharing::Private)?;

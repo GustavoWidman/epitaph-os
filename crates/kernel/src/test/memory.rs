@@ -1,6 +1,7 @@
 //! Whether a test gives back the memory it takes, and who has what is missing.
 
 use alloc::{format, string::String, vec::Vec};
+use core::time::Duration;
 
 use cgroup::memory::Kind;
 
@@ -12,8 +13,17 @@ use crate::{
         tally::{pages, Use},
         PAGE_SIZE,
     },
-    sched::report::kernel_threads,
+    sched::{self, report::kernel_threads},
+    time,
 };
+
+/// How far apart the looks are before a test, and how many in a row have to find
+/// what the one before them did. On a busy host a thread that ends may stand
+/// still for some milliseconds with memory in its hands.
+const APART: Duration = Duration::from_millis(5);
+const SAME: u32 = 10;
+/// How long what others began before a test may go on.
+const LIMIT: Duration = Duration::from_secs(2);
 
 const SLABS: &str = "slabs";
 
@@ -22,6 +32,7 @@ type Uses = [(&'static str, u64); 7];
 
 /// Free memory and who has the rest, with nothing in the caches of the CPUs.
 /// Its own text and lists would count, so it takes no memory.
+#[derive(PartialEq)]
 pub(super) struct Memory {
     free: u64,
     uses: Uses,
@@ -30,7 +41,30 @@ pub(super) struct Memory {
 }
 
 impl Memory {
-    pub(super) fn now() -> Memory {
+    /// What there is once nobody takes or gives back any: a thread that an
+    /// earlier test ended may still hold some. Fails if that goes on.
+    pub(super) fn at_rest() -> Result<Memory, &'static str> {
+        let deadline = time::now() + LIMIT;
+        let (mut last, mut same) = (Memory::now(), 0);
+        while same < SAME {
+            sched::sleep(APART);
+            let now = Memory::now();
+            if now == last {
+                same += 1;
+                continue;
+            }
+            if time::now() >= deadline {
+                let changes = last.changes(&now);
+                return Err(String::leak(format!(
+                    "others take or give back memory before the test: {changes}"
+                )));
+            }
+            (last, same) = (now, 0);
+        }
+        Ok(last)
+    }
+
+    fn now() -> Memory {
         let free = mm::settled_stats().free_bytes / PAGE_SIZE as u64;
         Memory {
             free,

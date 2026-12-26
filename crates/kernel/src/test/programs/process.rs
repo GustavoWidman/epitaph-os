@@ -1384,7 +1384,7 @@ fn leaves_family(
     let mut page = page()?;
     let programs = Programs::leave(first, &mut page, &room(u64::MAX));
     drop(programs.map_err(|_| "leaving them failed")?);
-    let before = Before::now();
+    let before = Before::at_rest()?;
     each_request_fails(&mut page, again, || before.is_back())
 }
 

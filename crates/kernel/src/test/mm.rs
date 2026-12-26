@@ -121,7 +121,7 @@ fn returns_memory() -> TestResult {
     // that stay for good, so it runs before the baseline is taken.
     map_round_trip()?;
     in_one_round(|| {
-        let before = Memory::now();
+        let before = Memory::at_rest()?;
 
         heap_churn()?;
         heap_objects()?;
@@ -139,7 +139,7 @@ fn one_object_left() -> TestResult {
     let new = || black_box(Box::new([0u64; 40]));
     in_one_round(|| {
         let old = new();
-        let before = Memory::now();
+        let before = Memory::at_rest()?;
         // The first ones go to slabs that have room, and the last to a new one.
         let mut taken: Vec<_> = (0..1000).map(|_| new()).collect();
         let last = taken.pop();
