@@ -23,7 +23,7 @@ use ::cred::Capability;
 use abi::Errno;
 use handover::{
     note::has_setting,
-    parts::{Setting, TcpConnection},
+    parts::{Network, Setting, TcpConnection},
 };
 
 #[cfg(feature = "handover")]
@@ -315,6 +315,14 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
     let mounts = fs::vfs().mounts();
     let names = UtsNs::current();
     let programs = process::leave::programs(everybody, &names, changed, mounts, rest.take_parts())?;
+    with_the_rest(programs, network)
+}
+
+/// Adds to `programs` what is not theirs, such as the interfaces. Never inlined,
+/// so that nothing of it lies on the stack while the programs are recorded,
+/// which goes deep.
+#[inline(never)]
+fn with_the_rest(programs: Holding, network: Network) -> Result<Holding, Errno> {
     let connections = &programs.record().tcp_connections;
     let bytes = connections.iter().flat_map(TcpConnection::queues);
     log!(
