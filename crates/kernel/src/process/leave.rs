@@ -288,19 +288,34 @@ pub fn with_files(
     let mut places = Places::of(mounts, &mut know)?;
     let (spaces, files) = add(&mut places, &mut record)?;
     let mut kept = Kept::default();
-    let shown = Shown::by(&spaces, &files, &mut places, &mut record, &mut kept)?;
-    let ring = |ring: &_| shown.objects.ring(ring);
-    aio::record::leave(&spaces, &files, ring, &mut record)?;
+    let shown = show(&spaces, &files, &mut places, &mut record, &mut kept)?;
     let nameless = places.finish(mounts, &mut record)?;
     filesystems.leave(nameless, &mut record, &mut kept)?;
     autofs::record::leave(&mut record, |pipe| files.number_of(pipe))?;
     memory(spaces, shown, record, kept)
 }
 
+/// Adds what the memory of `spaces` shows, with the requests of `io_submit` in
+/// it. Never inlined, as the files of `add` need the stack.
+#[inline(never)]
+fn show<'a>(
+    spaces: &[Arc<Mm>],
+    files: &'a Shared<OpenFile>,
+    places: &mut Places<'_>,
+    record: &mut Record,
+    kept: &mut Kept,
+) -> Result<Shown<'a>, Errno> {
+    let shown = Shown::by(spaces, files, places, record, kept)?;
+    let ring = |ring: &_| shown.objects.ring(ring);
+    aio::record::leave(spaces, files, ring, record)?;
+    Ok(shown)
+}
+
 /// Adds `all` to `record`, but for the memory that they have.
 ///
 /// The open files take the most room on the stack, and nothing of what the
 /// others need lies there meanwhile.
+#[inline(never)]
 fn add(mut all: Everybody, places: &mut Places<'_>, record: &mut Record) -> Result<Added, Errno> {
     sort_by_key(&mut all.threads, Leaving::tid);
     let numbers = Numbers::of(&all, places, record)?;
@@ -492,6 +507,10 @@ pub fn nothing(uts: &UtsNs, filesystems: Vec<DiskFilesystem>) -> Result<Holding,
 }
 
 /// The record of a machine without a program, whose names are in `uts`.
+///
+/// Never inlined, as a record is large and lies on the stack until it is in its
+/// box.
+#[inline(never)]
 pub fn machine_only(uts: &UtsNs) -> Box<Record> {
     Box::new(Record::of_machine(machine(uts), wall::recorded()))
 }
