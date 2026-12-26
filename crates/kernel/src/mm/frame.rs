@@ -18,7 +18,9 @@ use super::{cache, left::Left, InitError, MemoryStats, PhysAddr, PAGE_SIZE};
 use crate::{
     arch::{Arch, Cpu, CurrentArch},
     cgroup::memory,
+    percpu,
     sync::{relax, IrqSpinLock, IrqSpinLockGuard},
+    time,
 };
 
 /// Largest block is `2^MAX_ORDER` frames (4 MiB).
@@ -229,7 +231,12 @@ struct FreeLists {
 /// ones.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Purpose {
+    /// What the kernel has to have. It leaves the last of them to
+    /// [`Purpose::Urgent`] for as long as other memory can go instead.
     Kernel,
+    /// What the kernel has to have at once: it may not wait, or nothing else
+    /// went. A [`Purpose::Kernel`] becomes one on its own.
+    Urgent,
     /// What a file, a pipe or a socket holds, and the stack of a program's
     /// thread, so that programs that only start others leave some, too.
     Contents,
@@ -449,10 +456,10 @@ pub fn set_reclaim(reclaim: Reclaim) {
 /// neither the frame lists nor the heap, which freeing takes.
 pub(super) fn reclaim_for(order: usize) -> bool {
     let hook = RECLAIM.load(Ordering::Acquire);
-    if hook == 0 || !crate::percpu::ready() {
+    if hook == 0 || !percpu::ready() {
         return false;
     }
-    let me = crate::percpu::this().id + 1;
+    let me = percpu::this().id + 1;
     match RECLAIMING.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed) {
         Ok(_) => {}
         Err(owner) if owner == me => return false,
@@ -469,7 +476,16 @@ pub(super) fn reclaim_for(order: usize) -> bool {
     let hook: Reclaim = unsafe { core::mem::transmute::<usize, Reclaim>(hook) };
     // Enough for the request and some slack, so the next allocations do
     // not land here at once.
-    let freed = crate::sched::memory_stall(|| hook((1usize << order).max(256)));
+    let wanted = (1usize << order).max(256);
+    let began = time::now();
+    let freed = crate::sched::memory_stall(|| hook(wanted));
+    if freed < wanted {
+        let now = time::now();
+        let next = now + now.saturating_duration_since(began) * REST;
+        percpu::this()
+            .next_reclaim
+            .store(next.as_nanos(), Ordering::Relaxed);
+    }
     RECLAIMING.store(0, Ordering::Release);
     freed > 0
 }
@@ -495,13 +511,15 @@ pub fn shortage() -> usize {
 /// are none, the cache gives clean pages back and the allocation tries
 /// once more.
 pub fn alloc_frames(order: usize) -> Option<PhysAddr> {
-    reclaiming(order, Purpose::Kernel, || alloc_frames_once(order))
+    reclaiming(order, Purpose::Kernel, |purpose| {
+        alloc_block_once(order, purpose)
+    })
 }
 
 /// A single frame like those of [`alloc_frames`], unless only those are left
 /// that are not for `purpose`.
 pub fn alloc_frame(purpose: Purpose) -> Option<PhysAddr> {
-    reclaiming(0, purpose, || alloc_frame_once(purpose))
+    reclaiming(0, purpose, alloc_frame_once)
 }
 
 /// Like [`alloc_frame`], filled with zeroes.
@@ -516,8 +534,8 @@ pub fn alloc_zeroed_frame(purpose: Purpose) -> Option<PhysAddr> {
 /// not preempted.
 pub(super) fn set_aside(pages: usize, purpose: Purpose) -> bool {
     let order = pages.next_power_of_two().trailing_zeros() as usize;
-    let serves = || FRAMES.lock().serves(purpose, pages);
-    let promised = || {
+    let promised = |purpose| {
+        let serves = || FRAMES.lock().serves(purpose, pages);
         let stocked = cache::with_frames(|frames| stock(frames, pages, purpose));
         stocked.unwrap_or_else(serves).then_some(())
     };
@@ -543,23 +561,53 @@ fn stock(
     added == wanted
 }
 
-/// What `alloc` returns, with reclaims in between until that is something. A
-/// packet is not worth one where nobody may wait.
+/// What `alloc` returns for `purpose`, with reclaims in between until that is
+/// something.
 pub(super) fn reclaiming<T>(
     order: usize,
     purpose: Purpose,
-    alloc: impl Fn() -> Option<T>,
+    alloc: impl Fn(Purpose) -> Option<T>,
 ) -> Option<T> {
-    for _ in 0..RECLAIM_TRIES {
-        if let Some(frames) = alloc() {
-            return Some(frames);
-        }
-        if purpose == Purpose::Spare && !may_wait() || !reclaim_for(order) {
-            return None;
-        }
-    }
-    alloc()
+    alloc(purpose).or_else(|| after_reclaiming(order, purpose, alloc))
 }
+
+/// [`reclaiming`] for an `alloc` that found nothing. What the kernel has to
+/// have it gets of the last pages in the end, or at once where it may not wait
+/// or a reclaim gives little. What can be done without is not worth a reclaim
+/// there.
+#[cold]
+pub(super) fn after_reclaiming<T>(
+    order: usize,
+    purpose: Purpose,
+    alloc: impl Fn(Purpose) -> Option<T>,
+) -> Option<T> {
+    let takes_turns = matches!(purpose, Purpose::Kernel | Purpose::Spare);
+    let tries = |purpose, is_worth_it: &dyn Fn() -> bool| {
+        for _ in 0..RECLAIM_TRIES {
+            if !is_worth_it() || !reclaim_for(order) {
+                return None;
+            }
+            if let Some(got) = alloc(purpose) {
+                return Some(got);
+            }
+        }
+        None
+    };
+    let got = tries(purpose, &|| !takes_turns || may_wait() && !reclaims_rest());
+    if got.is_some() || purpose != Purpose::Kernel {
+        return got;
+    }
+    alloc(Purpose::Urgent).or_else(|| tries(Purpose::Urgent, &|| true))
+}
+
+/// Whether this CPU came by with little from a reclaim a moment ago.
+fn reclaims_rest() -> bool {
+    percpu::ready() && time::now().as_nanos() < percpu::this().next_reclaim.load(Ordering::Relaxed)
+}
+
+/// For how many times as long as it took a reclaim that gave little is the last
+/// one of its CPU.
+const REST: u32 = 16;
 
 /// Whether interrupts are let in, which they are not under a lock that a
 /// handler may take, nor in a handler.
@@ -572,14 +620,9 @@ fn may_wait() -> bool {
 /// How many reclaims an allocation waits for before it fails.
 pub(super) const RECLAIM_TRIES: usize = 4;
 
-/// Like `alloc_frames` without reclaiming, for the heap, which holds its
-/// lock while it asks for a frame.
-pub(super) fn alloc_frames_once(order: usize) -> Option<PhysAddr> {
-    alloc_block_once(order, Purpose::Kernel)
-}
-
-/// [`alloc_frames_once`], unless only those are left that are not for
-/// `purpose`.
+/// Like [`alloc_frames`] without reclaiming, for the heap, which holds its
+/// lock while it asks for a frame. `None` if only those are left that are not
+/// for `purpose`.
 pub(super) fn alloc_block_once(order: usize, purpose: Purpose) -> Option<PhysAddr> {
     match order {
         0 => alloc_frame_once(purpose),
@@ -719,9 +762,9 @@ pub fn alloc_zeroed_frames(order: usize) -> Option<PhysAddr> {
     alloc_frames(order).map(|frames| zeroed(frames, order))
 }
 
-/// A frame filled with zeroes, without reclaiming for it.
-pub(super) fn alloc_zeroed_frame_once() -> Option<PhysAddr> {
-    alloc_frames_once(0).map(|frame| zeroed(frame, 0))
+/// Like [`alloc_zeroed_frame`], without reclaiming for it.
+pub(super) fn alloc_zeroed_frame_once(purpose: Purpose) -> Option<PhysAddr> {
+    alloc_frame_once(purpose).map(|frame| zeroed(frame, 0))
 }
 
 /// Fills a new block with zeroes.
@@ -820,8 +863,9 @@ impl FreeLists {
     /// Whether `pages` may go to `purpose`.
     fn serves(&self, purpose: Purpose, pages: usize) -> bool {
         let kept = match purpose {
-            Purpose::Kernel => 0,
-            Purpose::Spare => self.low / 8,
+            Purpose::Urgent => 0,
+            Purpose::Kernel => self.low / 8,
+            Purpose::Spare => self.low / 16 * 3,
             Purpose::Contents => self.low / 4,
             Purpose::Program => self.low / 2,
         };
