@@ -170,7 +170,7 @@ fn born(family: &Family) -> Born {
         parent_execs,
         // Each of them says so.
         children: _,
-        // The survey found none.
+        // The survey found none, neither those that run nor those that ended.
         tracees: _,
         // It has ended.
         closed: _,

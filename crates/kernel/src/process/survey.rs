@@ -141,7 +141,6 @@ fn look_at(process: &Arc<Process>, lines: &mut Lines<'_>) {
         mother: _,
         started: _,
         group: _,
-        family: _,
         personality: _,
         rlimits: _,
         signal_handlers: _,
@@ -157,6 +156,7 @@ fn look_at(process: &Arc<Process>, lines: &mut Lines<'_>) {
         last_guard: _,
         last_login: _,
         // These get a line, or what is in them does.
+        family,
         is_native: _,
         timers: _,
         state,
@@ -200,6 +200,13 @@ fn look_at(process: &Arc<Process>, lines: &mut Lines<'_>) {
         matches!(state.life, Life::Zombie(_)) && state.tracer.is_some()
     };
     lines.add_if(is_traced, "it is traced");
+    // No process has it among its threads any more.
+    let has_gone = {
+        let family = family.lock();
+        let mut threads = family.tracees.iter().filter_map(|task| task.user());
+        threads.any(|thread| thread.trace().is_gone())
+    };
+    lines.add_if(has_gone, "it has yet to collect a thread that it traced");
     lines.add_if(process.is_native(), "it makes calls of Epitaph's own");
     lines.add_if(
         process.times_the_gone(),
