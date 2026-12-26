@@ -3,7 +3,8 @@
 boot default
 kernel epitaph
 options reboot=efi loglevel=7
-expect # $
+# A message of the kernel may follow the prompt.
+expect ^/ #\s
 send busybox reboot -f
 expect ^.*efi: the firmware stops the machine: Cold$
 reset
