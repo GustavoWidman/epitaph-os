@@ -172,7 +172,10 @@ fn main() {
             // 40 us for a byte.
             "console_bench" => Duration::from_secs(60),
             // It serves until the machine beside it is done.
-            "nfs_files" if serves => Duration::from_secs(600),
+            name if serves && name.starts_with("nfs_") => Duration::from_secs(600),
+            // It waits for a server that is away, and until the client notices
+            // that it is back.
+            "nfs_away" => Duration::from_secs(150),
             // The server lets nobody open files for ten seconds after it
             // restarts, however fast the machine is.
             "nfs_files" => Duration::from_secs(20),

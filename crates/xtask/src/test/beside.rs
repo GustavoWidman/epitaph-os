@@ -16,7 +16,7 @@ use crate::commands::{scaled, wait_for_serial_contains, QemuOutput};
 use crate::net::Cable;
 
 /// What the other machine says once it serves.
-const READY: &str = "nfs_files: serves";
+const READY: &str = "nfs_beside: serves";
 const CPUS: u32 = 2;
 
 /// Where a cable goes, which nobody else has. The directory of the boot may have

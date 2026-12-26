@@ -1,6 +1,9 @@
 //! Two machines on one cable: Linux's NFS server on one, and on the other the
 //! test that mounts what it serves. The test has the server's machine do things
 //! by a connection of its own.
+//!
+//! The machine of the server runs the same test, with `serves` on the kernel's
+//! command line.
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -10,15 +13,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::fail;
-use crate::namespaces::must;
+use crate::namespaces::{must, MS_RDONLY};
 use crate::networks::Machine;
 use crate::nfsd::{Nfsd, FILES};
+use crate::raw::{call, Sys};
 use crate::sys;
 
 pub const SERVER: &str = "10.9.0.1";
 pub const CLIENT: &str = "10.9.0.2";
 /// The directory of the export with another filesystem in it.
 pub const BELOW: &str = "below";
+/// Where the test mounts it.
+pub const AT: &str = "/tmp/nfs";
 /// Where the server's machine hears what it is to do.
 const PORT: u16 = 4000;
 const CARD: &str = "eth0";
@@ -48,7 +54,7 @@ pub fn serve() {
     server.export_below(BELOW);
     let listener = must(TcpListener::bind((SERVER, PORT)), "a port for orders");
     must(
-        fs::write("/dev/console", "nfs_files: serves\n"),
+        fs::write("/dev/console", "nfs_beside: serves\n"),
         "/dev/console",
     );
     for stream in listener.incoming() {
@@ -72,6 +78,19 @@ fn obey(server: &Nfsd, order: &str) -> String {
         "forget" => server.forget(),
         "revoke" => server.revoke(),
         "expire" => server.expire(),
+        // The cable is as good as cut for so many seconds, and nobody at the
+        // other end is told.
+        silent if silent.starts_with("silent ") => {
+            let seconds = silent[7..].parse().unwrap_or_else(|_| fail(silent));
+            thread::spawn(move || {
+                // The answer to this goes over the same cable.
+                thread::sleep(Duration::from_millis(300));
+                let here = Machine::of(unsafe { sys::getpid() });
+                here.lower(CARD);
+                thread::sleep(Duration::from_secs(seconds));
+                here.raise(CARD);
+            });
+        }
         "clients" => return server.clients().to_string(),
         "opened" => {
             let opened = server.opened().into_iter();
@@ -142,5 +161,46 @@ impl Beside {
             Some(why) => fail(format!("at the server, {order}: {why}")),
             None => answer,
         }
+    }
+}
+
+/// Mounts `path` of the server at `server` at `at`.
+pub fn try_mount_of(
+    (server, path): (&str, &str),
+    at: &str,
+    options: &str,
+    flags: u64,
+) -> Result<u64, i32> {
+    let text = |text: &str| format!("{text}\0");
+    let (source, at, kind) = (text(&format!("{server}:{path}")), text(at), text("nfs4"));
+    let options = text(&format!("{options},addr={server},clientaddr={CLIENT}"));
+    let place = |text: &String| text.as_ptr() as u64;
+    let args = [
+        place(&source),
+        place(&at),
+        place(&kind),
+        flags,
+        place(&options),
+    ];
+    call(Sys::mount, args)
+}
+
+/// Mounts `path` of the machine beside where the test looks for it.
+pub fn try_mount(path: &str, options: &str, flags: u64) -> Result<u64, i32> {
+    try_mount_of((SERVER, path), AT, options, flags)
+}
+
+/// Mounts `path` of the machine beside to be read.
+pub fn mount(path: &str, options: &str) {
+    if let Err(err) = try_mount(path, options, MS_RDONLY) {
+        fail(format!("mount of {path} with {options}: {err}"));
+    }
+}
+
+/// The error of `result`, or 0.
+pub fn error<T>(result: io::Result<T>) -> i32 {
+    match result {
+        Ok(_) => 0,
+        Err(err) => err.raw_os_error().unwrap_or(-1),
     }
 }
