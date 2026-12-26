@@ -1815,7 +1815,9 @@ fn stand_by(
             wait_while_stopped(thread, GoesOn::ToUser(*restart));
             continue;
         }
-        if process.membership().freezing() {
+        // Not whether anybody has it rest: the kernel may have begun to since it
+        // was asked about that above, and that interrupts no call.
+        if process.membership().is_frozen_by_group() {
             // Signals wait for the thaw, but for one that ends the process
             // and takes no time to.
             if let Some(signal) = deadly(thread) {
