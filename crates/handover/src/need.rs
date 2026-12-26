@@ -196,6 +196,12 @@ impl Record {
             + self.neighbors.len() as u64 * costs.neighbor
     }
 
+    /// The bytes that a kernel takes to make the packet filter, over what it
+    /// takes for all that it reads.
+    pub fn bytes_for_packets(&self) -> u64 {
+        self.packet_filter.iter().map(|part| part.memory).sum()
+    }
+
     /// Of files in memory.
     fn pages_of_files(&self) -> u64 {
         let inodes = self.memory_inodes.iter().flat_map(|all| &all.inodes);

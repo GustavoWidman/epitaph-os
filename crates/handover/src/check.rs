@@ -29,6 +29,7 @@ mod interfaces;
 mod links;
 mod log;
 mod mounts;
+mod netfilter;
 mod raw;
 mod requests;
 mod routes;
@@ -93,6 +94,7 @@ impl Record {
         raw::check(self)?;
         datagrams::check(self)?;
         links::check(self)?;
+        netfilter::check(self)?;
         filters::check(self)?;
         each(&self.processes, |process| self.check_process(process))?;
         self.check_who_has_threads()?;
@@ -153,7 +155,8 @@ impl Record {
             && self.messages.is_empty()
             && self.datagrams.is_empty()
             && self.sent_datagrams.is_empty()
-            && self.socket_filters.is_empty();
+            && self.socket_filters.is_empty()
+            && self.packet_filter.is_empty();
         if !has_none {
             return Err(Why::Value("something of a program").of("record"));
         }

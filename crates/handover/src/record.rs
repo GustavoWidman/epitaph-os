@@ -10,11 +10,11 @@ use crate::{
         InterfaceAddress, Interfaces, KernelFilesystem, Lease, Locks, Log, LogReader, Machine,
         MappedFile, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames, Messages, Mount,
         MountedFilesystem, NamedFile, Neighbor, NetlinkSocket, Network, NextNumbers, Nexthop,
-        Notices, Object, Owner, PacketSocket, Payers, Pipe, Places, Process, ProcessTimer,
-        RawSocket, Requests, Route, RouteRule, Routing, Run, Runs, SentDatagram, Setting,
-        SocketFilter, Space, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread, TimedRoute,
-        TimerFd, UdpSocket, UnixSocket, Unread, VariableFile, Waiting, Watches, X86Registers,
-        READS,
+        Notices, Object, Owner, PacketFilter, PacketSocket, Payers, Pipe, Places, Process,
+        ProcessTimer, RawSocket, Requests, Route, RouteRule, Routing, Run, Runs, SentDatagram,
+        Setting, SocketFilter, Space, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread,
+        TimedRoute, TimerFd, UdpSocket, UnixSocket, Unread, VariableFile, Waiting, Watches,
+        X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -69,6 +69,8 @@ pub struct Record {
     /// By their sockets, and those of one in their order.
     pub frames: Vec<Frames>,
     pub netlink_sockets: Vec<NetlinkSocket>,
+    /// Its parts, in order.
+    pub packet_filter: Vec<PacketFilter>,
     /// By their sockets, and those of one in their order.
     pub notices: Vec<Notices>,
     pub epolls: Vec<Epoll>,
@@ -181,6 +183,7 @@ impl Record {
             packet_sockets: Vec::new(),
             frames: Vec::new(),
             netlink_sockets: Vec::new(),
+            packet_filter: Vec::new(),
             notices: Vec::new(),
             epolls: Vec::new(),
             unix_sockets: Vec::new(),
@@ -290,6 +293,7 @@ impl Record {
         all(taker, &self.unix_sockets)?;
         all(taker, &self.credentials)?;
         all(taker, &self.netlink_sockets)?;
+        all(taker, &self.packet_filter)?;
         all(taker, &self.files)?;
         all(taker, &self.handlers)?;
         all(taker, &self.places)?;
@@ -477,6 +481,7 @@ pub(crate) struct Parts {
     packet_sockets: Vec<PacketSocket>,
     frames: Vec<Frames>,
     netlink_sockets: Vec<NetlinkSocket>,
+    packet_filter: Vec<PacketFilter>,
     notices: Vec<Notices>,
     epolls: Vec<Epoll>,
     unix_sockets: Vec<UnixSocket>,
@@ -561,6 +566,7 @@ impl Parts {
             PacketSocket::KIND => push(&mut self.packet_sockets, found),
             Frames::KIND => push(&mut self.frames, found),
             NetlinkSocket::KIND => push(&mut self.netlink_sockets, found),
+            PacketFilter::KIND => push(&mut self.packet_filter, found),
             Notices::KIND => push(&mut self.notices, found),
             Epoll::KIND => push(&mut self.epolls, found),
             UnixSocket::KIND => push(&mut self.unix_sockets, found),
@@ -664,6 +670,7 @@ impl Parts {
             packet_sockets: self.packet_sockets,
             frames: self.frames,
             netlink_sockets: self.netlink_sockets,
+            packet_filter: self.packet_filter,
             notices: self.notices,
             epolls: self.epolls,
             unix_sockets: self.unix_sockets,
