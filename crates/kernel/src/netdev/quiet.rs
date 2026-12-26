@@ -19,6 +19,7 @@ use core::{
 
 use super::Link;
 use crate::{
+    inet::netfilter,
     namespace::Net,
     percpu, sched,
     time::{self, Instant},
@@ -59,6 +60,7 @@ impl Quiet {
         fence(Ordering::Acquire);
         // They may have left something to do at a connection.
         all_arrive()?;
+        netfilter::rest(&Net::INITIAL);
         Ok(quiet)
     }
 
@@ -71,6 +73,7 @@ impl Drop for Quiet {
     fn drop(&mut self) {
         Net::INITIAL.open();
         Net::INITIAL.release_expiry();
+        netfilter::go_on(&Net::INITIAL);
     }
 }
 

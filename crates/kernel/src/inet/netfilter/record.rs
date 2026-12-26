@@ -1,5 +1,5 @@
 //! The packet filter in the record of the programs that the next kernel goes on
-//! with: its rules, its sets, and the lists of `recent`.
+//! with: its rules, its sets, the lists of `recent` and the connections.
 //!
 //! What it says is the `filter` crate's, which [describes](::filter::record) it.
 //! A kernel that cannot make the rules anew must not go on, as a machine
@@ -8,14 +8,25 @@
 //! much time and memory as the rules did when they came: programs run
 //! meanwhile. At rest it only looks again if somebody has changed anything.
 //!
+//! [Connections](::filter::conntrack::record) come and go with every packet, so
+//! they are written down at rest only. All of them can be, and what may be
+//! missing is memory: then the start fails and this kernel goes on.
+//!
 //! The next kernel makes the filter before it looks for the first card.
 
 use alloc::{format, string::String, vec::Vec};
 use core::sync::atomic::Ordering;
 
 use abi::Errno;
-use filter::record::{self, Unfit};
-use handover::{parts::PacketFilter, sort_by_key, Bytes};
+use filter::{
+    conntrack::record as connections,
+    record::{self, Unfit},
+    ruleset::Ruleset,
+};
+use handover::{
+    parts::{PacketFilter, TrackedConnections},
+    sort_by_key, Bytes, Record,
+};
 
 use super::{limits, Machine, Netfilter};
 use crate::{
@@ -25,7 +36,8 @@ use crate::{
     },
     log,
     namespace::Net,
-    time,
+    netdev::netlink,
+    time::{self, Instant},
 };
 
 /// How often to write it down while packets take away what is half written.
@@ -78,9 +90,6 @@ impl Netfilter {
 pub fn in_the_way() -> Option<String> {
     let net = &Net::INITIAL;
     let filter = &net.netfilter;
-    if filter.space.count() != 0 {
-        return Some("there are connections that a packet filter looks after".into());
-    }
     if filter.is_new() {
         return None;
     }
@@ -93,27 +102,37 @@ pub fn in_the_way() -> Option<String> {
     }
 }
 
+/// What a kernel leaves of its filter.
+#[derive(PartialEq)]
+pub struct Left {
+    pub filter: Vec<PacketFilter>,
+    pub connections: Vec<TrackedConnections>,
+}
+
 /// The filter of the first namespace, once no program runs and no packet comes.
-pub fn recorded() -> Result<Vec<PacketFilter>, Errno> {
+pub fn recorded() -> Result<Left, Errno> {
+    let filter = &Net::INITIAL.netfilter;
+    // Who rests in the middle of a change does not end it.
+    let Some(_writer) = filter.writer.try_lock() else {
+        return Err(refused(&"somebody is changing the packet filter"));
+    };
+    Ok(Left {
+        filter: recorded_rules()?,
+        connections: recorded_connections()?,
+    })
+}
+
+fn recorded_rules() -> Result<Vec<PacketFilter>, Errno> {
     let net = &Net::INITIAL;
     let filter = &net.netfilter;
     if filter.is_new() {
         return Ok(Vec::new());
     }
     let from = time::now();
-    // Who rests in the middle of a change does not end it.
-    let Some(_writer) = filter.writer.try_lock() else {
-        return Err(refused(&"somebody is changing the packet filter"));
-    };
-    let is_checked =
-        filter.checked.load(Ordering::Relaxed) == filter.changes.load(Ordering::Relaxed);
-    if !is_checked || filter.space.count() != 0 {
+    if filter.checked.load(Ordering::Relaxed) != filter.changes.load(Ordering::Relaxed) {
         return Err(refused(&"the packet filter changed"));
     }
-    let (pieces, need) = filter.written(net).map_err(|why| match why {
-        Unfit::Errno(errno) => errno,
-        Unfit::Because(why) => refused(&why),
-    })?;
+    let (pieces, need) = filter.written(net).map_err(errno_of)?;
     let ruleset = filter.ruleset();
     let mut owners = list_of(ruleset.owners().count())?;
     owners.extend(ruleset.owners());
@@ -129,48 +148,130 @@ pub fn recorded() -> Result<Vec<PacketFilter>, Errno> {
             messages: Bytes(messages),
         });
     }
-    let us = time::now().saturating_duration_since(from).as_micros();
     log!(
         Info,
-        "Epitaph leaves a packet filter of {bytes} bytes, which took {us} us and takes {need} bytes"
+        "Epitaph leaves a packet filter of {bytes} bytes, which took {} us and takes {need} bytes",
+        since(from)
     );
     Ok(parts)
 }
 
-/// Goes on with the filter that the last kernel left, before any packet comes.
-/// Without it this one must not go on.
-pub fn go_on(left: &[PacketFilter]) -> Result<(), String> {
-    let Some(first) = left.first() else {
-        return Ok(());
-    };
+/// The connections. How many there are changes until the last packet, so only
+/// here it shows whether there is memory for them.
+fn recorded_connections() -> Result<Vec<TrackedConnections>, Errno> {
+    let filter = &Net::INITIAL.netfilter;
     let from = time::now();
+    let mut parts = Vec::new();
+    let mut bytes = 0;
+    let mut take = |piece: Vec<u8>| {
+        bytes += piece.len();
+        let part = TrackedConnections {
+            memory: 0,
+            connections: Bytes(piece),
+        };
+        Ok(push(&mut parts, part)?)
+    };
+    let mut room = |bytes| Ok(list_of(bytes)?);
+    let ruleset = filter.ruleset();
+    let need = connections::write(&filter.space, &ruleset, &mut room, &mut take);
+    let need = need.map_err(errno_of)?;
+    let Some(first) = parts.first_mut() else {
+        return Ok(parts);
+    };
+    first.memory = need as u64;
+    log!(
+        Info,
+        "Epitaph leaves {} connections of its packet filter in {bytes} bytes, \
+         which took {} us and take {need} bytes",
+        filter.space.count(),
+        since(from)
+    );
+    Ok(parts)
+}
+
+fn errno_of(why: Unfit) -> Errno {
+    match why {
+        Unfit::Errno(errno) => errno,
+        Unfit::Because(why) => refused(&why),
+    }
+}
+
+fn reason_of(why: Unfit) -> String {
+    match why {
+        Unfit::Because(why) => why,
+        Unfit::Errno(errno) => format!("{errno:?}"),
+    }
+}
+
+/// In microseconds.
+fn since(from: Instant) -> u128 {
+    time::now().saturating_duration_since(from).as_micros()
+}
+
+/// Goes on with the filter and the connections that the last kernel left, before
+/// any packet comes. Without them this one must not go on. They
+/// [rest](super::rest) until the network goes on.
+pub fn go_on(record: &Record) -> Result<(), String> {
     let net = &Net::INITIAL;
     let filter = &net.netfilter;
+    super::rest(net);
     let _writer = filter.writer();
-    let ruleset = {
-        let config = net.config();
-        let machine = Machine::of(net, &config);
-        let pieces = left.iter().map(|part| &part.messages.0[..]);
-        let made = record::read(
-            pieces,
-            &filter.ipsets,
-            &filter.recent,
-            &machine,
-            limits(net),
+    let from = time::now();
+    let rules = made_of(&record.packet_filter)?;
+    if rules.is_some() {
+        log!(
+            Info,
+            "Epitaph has its packet filter again after {} us",
+            since(from)
         );
-        made.map_err(|why| match why {
-            Unfit::Because(why) => why,
-            Unfit::Errno(errno) => format!("{errno:?}"),
-        })?
-    };
-    if ruleset.owners().any(|port| !first.owners.contains(&port)) {
-        return Err("a table belongs to a socket that nobody named".into());
     }
-    filter.publish(net, filter.ruleset(), ruleset);
-    if filter.ipsets.timed() {
+    let from = time::now();
+    if !record.tracked_connections.is_empty() {
+        let pieces = record.tracked_connections.iter();
+        let pieces = pieces.map(|part| &part.connections.0[..]);
+        let old = filter.ruleset();
+        let ruleset = rules.as_ref().unwrap_or(&old);
+        connections::read(pieces, &filter.space, ruleset).map_err(reason_of)?;
+        log!(
+            Info,
+            "Epitaph has {} connections of its packet filter again after {} us",
+            filter.space.count(),
+            since(from)
+        );
+    }
+    // What happens until the sockets are there is told to them later.
+    let sockets = record.netlink_sockets.iter();
+    filter.space.listen(netlink::listening(sockets));
+    if let Some(ruleset) = rules {
+        filter.publish(net, filter.ruleset(), ruleset);
+    }
+    if filter.ipsets.timed() || filter.space.count() != 0 {
         filter.sweep(net);
     }
-    let us = time::now().saturating_duration_since(from).as_micros();
-    log!(Info, "Epitaph has its packet filter again after {us} us");
     Ok(())
+}
+
+/// The rules in a record, if it has any, and the sets that they ask, which are
+/// the machine's by then.
+fn made_of(left: &[PacketFilter]) -> Result<Option<Ruleset>, String> {
+    let Some(first) = left.first() else {
+        return Ok(None);
+    };
+    let net = &Net::INITIAL;
+    let filter = &net.netfilter;
+    let config = net.config();
+    let machine = Machine::of(net, &config);
+    let ruleset = record::read(
+        left.iter().map(|part| &part.messages.0[..]),
+        &filter.ipsets,
+        &filter.recent,
+        &machine,
+        limits(net),
+    );
+    let ruleset = ruleset.map_err(reason_of)?;
+    let is_unnamed = ruleset.owners().any(|port| !first.owners.contains(&port));
+    if is_unnamed {
+        return Err("a table belongs to a socket that nobody named".into());
+    }
+    Ok(Some(ruleset))
 }

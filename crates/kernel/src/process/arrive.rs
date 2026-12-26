@@ -46,7 +46,7 @@ use crate::{
     cgroup::record::Making,
     eventfd,
     fs::{nameless, places},
-    inet::{icmp, tcp, udp},
+    inet::{icmp, netfilter, tcp, udp},
     ipc::sem::Undo,
     kexec::memory::list_of,
     mm::{
@@ -233,6 +233,7 @@ impl Entered {
             crate::fail(format_args!("cannot go on with netlink: {why:?}"));
         }
         Net::INITIAL.release_expiry();
+        netfilter::go_on(&Net::INITIAL);
     }
 }
 
