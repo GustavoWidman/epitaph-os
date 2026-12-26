@@ -187,8 +187,8 @@ const XTABLES: [&str; 73] = [
 ];
 /// What the user boot loads: the packet sockets its tests open, the interfaces
 /// they make, mounts of autofs, overlay, FUSE and configfs, some extensions of
-/// iptables, what lists sockets, and the virtio console.
-pub(crate) const USER: [&str; 46] = [
+/// iptables, what lists sockets, the virtio console, and the NFS server.
+pub(crate) const USER: [&str; 47] = [
     "autofs4",
     "virtio_pci",
     "virtio_console",
@@ -235,6 +235,7 @@ pub(crate) const USER: [&str; 46] = [
     "unix_diag",
     "netlink_diag",
     "af_packet_diag",
+    "nfsd",
 ];
 
 /// All that a boot from a disk loads, in an order that works.
