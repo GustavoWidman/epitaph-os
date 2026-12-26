@@ -149,6 +149,63 @@ fn idle_threads_give_way(one: usize) {
     });
 }
 
+/// What a thread changes, and how it does so there and back.
+type Change<'a> = (&'a str, &'a dyn Fn(), &'a dyn Fn());
+
+/// A thread that never waits leaves the CPU to another one, however often it
+/// changes how it is scheduled.
+fn changes_keep_nobody_waiting(one: usize) {
+    let set_nice = |nice: i64| {
+        must(call(Sys::setpriority, [0, 0, nice as u64]), "setpriority");
+    };
+    let policy = |policy, priority| {
+        must(set(0, policy, priority), "sched_setscheduler");
+    };
+    let changes: [Change; 5] = [
+        ("its priority", &|| policy(FIFO, 1), &|| policy(FIFO, 2)),
+        ("SCHED_RR", &|| policy(FIFO, 1), &|| policy(RR, 1)),
+        ("SCHED_OTHER", &|| policy(FIFO, 1), &|| policy(OTHER, 0)),
+        (
+            "SCHED_OTHER for moments",
+            &|| {
+                policy(FIFO, 1);
+                compute(Duration::from_millis(2));
+            },
+            &|| policy(OTHER, 0),
+        ),
+        ("its nice value", &|| set_nice(0), &|| set_nice(1)),
+    ];
+    let mut kept = Vec::new();
+    for (what, there, back) in changes {
+        let ran = AtomicBool::new(false);
+        thread::scope(|scope| {
+            // More than one slice of an ordinary thread.
+            let wake = poised(scope, one, (OTHER, 0), || {
+                compute(WHILE);
+                ran.store(true, SeqCst);
+            });
+            wake();
+            let start = clock(CLOCK_THREAD);
+            while !ran.load(SeqCst) {
+                there();
+                back();
+                if clock(CLOCK_THREAD) - start > Duration::from_secs(2) {
+                    kept.push(what);
+                    break;
+                }
+            }
+            policy(OTHER, 0);
+            set_nice(0);
+        });
+    }
+    if !kept.is_empty() {
+        fail(format!(
+            "a thread kept the CPU as it changed {}",
+            kept.join(", ")
+        ));
+    }
+}
+
 /// Real-time threads that may run anywhere do not wait for one another while
 /// a CPU has something lower to run, or nothing.
 fn each_finds_a_cpu(cpus: &[usize]) {
@@ -177,6 +234,7 @@ fn main() {
             equals_wait_for_their_turn(one);
             round_robin_rotates(one);
             idle_threads_give_way(one);
+            changes_keep_nobody_waiting(one);
         });
     });
     each_finds_a_cpu(&cpus);
