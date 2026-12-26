@@ -69,7 +69,8 @@ fn swap_target_pulls_in_the_automatic_entries() {
     assert_eq!(tree.load(device).job_timeout, 7 * SEC);
     let mut unit = tree.load(label);
     unit.add_defaults(unit::defaults::Barriers::Systemd, &|_| false);
-    assert!(unit.deps(Dep::BindsTo).contains(&Name::new(device)));
+    assert!(unit.deps(Dep::Requires).contains(&Name::new(device)));
+    assert!(unit.deps(Dep::BindsTo).is_empty());
     assert!(unit.deps(Dep::After).contains(&Name::new(device)));
     assert!(unit.deps(Dep::Before).contains(&Name::new("swap.target")));
     assert!(unit.deps(Dep::Before).contains(&Name::new("umount.target")));
@@ -175,7 +176,7 @@ fn external_changes_and_reload_preserve_the_kernel_state() {
 }
 
 #[test]
-fn a_device_must_arrive_and_unplugging_stops_the_swap() {
+fn a_device_must_arrive_and_the_swap_stays_without_its_name() {
     let unit = "dev-vdb.swap";
     let mut world = World::new(&[(unit, "[Swap]\nWhat=/dev/vdb")]);
     world.start(unit);
@@ -191,8 +192,10 @@ fn a_device_must_arrive_and_unplugging_stops_the_swap() {
         unit: device,
         present: false,
     });
-    assert_eq!(world.running(unit)[0].command, "swapoff /dev/vdb");
-    finish(&mut world, unit, Exit::SUCCESS);
+    assert_eq!(world.state("dev-vdb.device"), "inactive (dead)");
+    assert_eq!(world.state(unit), "active (active)");
+    assert!(world.running(unit).is_empty());
+    world.event(Event::Swaps(Vec::new()));
     assert_eq!(world.state(unit), "inactive (dead)");
 }
 
@@ -236,8 +239,12 @@ fn a_mapped_disk_is_there_once_udev_says_so() {
         assert_eq!(world.running(unit)[0].command, "swapon /dev/mapper/a 0x0");
         finish(&mut world, unit, Exit::SUCCESS);
         assert_eq!(world.state(unit), "active (active)");
-        world.event(report(Some(false)));
-        assert_eq!(world.running(unit)[0].command, "swapoff /dev/mapper/a");
+        for report in [report(Some(false)), report(None)] {
+            world.event(report);
+            assert_eq!(world.state("dev-mapper-a.device"), "inactive (dead)");
+            assert_eq!(world.state(unit), "active (active)");
+            assert_eq!(world.started.len(), 2);
+        }
     }
 }
 
