@@ -120,7 +120,7 @@ impl Arrived {
         self.processes.iter().for_each(Process::publish);
         for task in &self.threads {
             let process = task.user().map(Thread::process);
-            process.expect("a user task").begin_with(task);
+            process.expect("a user task").go_on_with(task);
         }
         // Some may be in the directory of a process in `/proc`.
         for left in &record.places {
@@ -406,6 +406,8 @@ fn processes(
         let cred = credentials.get(left.credentials)?;
         let handlers = handlers.get(left.handlers)?;
         let process = process::made(left, used, &cred, handlers)?;
+        let has_ended = matches!(left.life, Life::Ended(_));
+        process.go_on_in(left.control_group, has_ended);
         let terminal = match left.terminal {
             0 => None,
             number => Some(terminals.get(number)?),

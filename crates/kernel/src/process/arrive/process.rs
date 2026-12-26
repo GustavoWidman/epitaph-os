@@ -72,7 +72,6 @@ pub fn made(
         terminal: _,
         hung_up: _,
         timers: _,
-        // No kernel leaves one in another group than the root.
         control_group: _,
     } = left;
     let has_ended = matches!(life, parts::Life::Ended(_));

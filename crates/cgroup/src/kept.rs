@@ -104,6 +104,12 @@ impl<T: Clone> Tree<T> {
         group.starting == 0 && group.viewpoints == 0
     }
 
+    /// Whether each thread of group `id` rests if the group is to. Another
+    /// kernel has them rest from its start and tells nobody of a change.
+    pub fn is_settled(&self, id: Id) -> bool {
+        self.group(id).frozen || !self.freezing(id)
+    }
+
     /// Has no group get a number up to `last`, the [`Tree::last`] of another
     /// kernel.
     pub fn go_on_after(&mut self, last: Id) {

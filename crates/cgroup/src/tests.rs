@@ -216,7 +216,9 @@ fn a_group_is_frozen_once_every_thread_below_rests() {
     assert_eq!(read(&tree, b, File::Freeze), "0\n");
     tree.rest(b, true);
     assert!(tree.take_changed().is_empty());
+    assert!(!tree.is_settled(b));
     tree.rest(b, true);
+    assert!(tree.is_settled(b));
     assert_eq!(tree.take_changed(), [(b, File::Events), (a, File::Events)]);
     // One that a signal kills goes while it rests.
     let resting = Members {

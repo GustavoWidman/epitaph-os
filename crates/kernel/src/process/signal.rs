@@ -2218,7 +2218,7 @@ fn wait_while_stopped(thread: &Thread, then: GoesOn) {
 }
 
 /// Waits for the thaw of the thread's control group, or for the end.
-fn wait_while_frozen(thread: &Thread, then: GoesOn) {
+pub(super) fn wait_while_frozen(thread: &Thread, then: GoesOn) {
     let process = thread.process();
     let goes_on = || {
         let membership = process.membership();

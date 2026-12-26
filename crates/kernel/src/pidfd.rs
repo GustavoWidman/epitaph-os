@@ -50,6 +50,8 @@ pub enum Target {
 /// ended.
 pub struct Gone {
     serial: u64,
+    /// The control group that it was in last.
+    group: cgroup::Id,
     /// None for a thread.
     process: Option<End>,
     /// Nothing comes there any more.
