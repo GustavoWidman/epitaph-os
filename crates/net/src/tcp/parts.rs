@@ -9,7 +9,6 @@
 //! [`Connection::parts`]: super::Connection::parts
 //! [`Connection::from_parts`]: super::Connection::from_parts
 
-use alloc::{collections::TryReserveError, vec::Vec};
 use core::{fmt, time::Duration};
 
 use super::Seq;
@@ -72,14 +71,4 @@ pub(super) fn are_in_order(
         least = far(at) + length + apart;
     }
     true
-}
-
-/// `items` in a list, if there is memory for it.
-pub(super) fn listed<T>(
-    items: impl ExactSizeIterator<Item = T>,
-) -> Result<Vec<T>, TryReserveError> {
-    let mut list = Vec::new();
-    list.try_reserve_exact(items.len())?;
-    list.extend(items);
-    Ok(list)
 }

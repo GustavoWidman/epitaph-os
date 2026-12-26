@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use net::tcp::{Config, Error, Events, Seq, State};
 use net::Bytes;
-use sim::{pattern, v4, v6, Faults, Key, Net, Rng};
+use sim::{parts_of, pattern, v4, v6, Faults, Key, Net, Rng};
 
 const SERVER_PORT: u16 = 80;
 const CLIENT_PORT: u16 = 40000;
@@ -1423,7 +1423,7 @@ fn a_restart_keeps_the_size_of_packets() {
     let (mut written, mut got) = (0, Vec::new());
     net.act(true, |host, now, out| {
         host.write(now, client, &data, &mut written, out);
-        let una = host.conn(client).parts(now).unwrap().snd_una;
+        let una = parts_of(host.conn(client), now).snd_una;
         assert!(host.conn(client).path_mtu(una, 1000));
         host.conn(client).output(now, out);
     });

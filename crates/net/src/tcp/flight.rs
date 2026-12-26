@@ -7,17 +7,14 @@
 //! segment that is lost too needs no timeout. What the peer selectively
 //! acknowledged tells what arrived.
 
-use alloc::{
-    boxed::Box,
-    collections::{TryReserveError, VecDeque},
-    vec::Vec,
-};
+use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use core::time::Duration;
 
 use super::{
-    parts::{are_in_order, check, is_past, listed, Wrong},
+    parts::{are_in_order, check, is_past, Wrong},
     ranges::Ranges,
     records::{Record, Records},
+    room::Room,
     seq::Seq,
 };
 use crate::time::Instant;
@@ -143,7 +140,23 @@ pub struct FlightParts {
 }
 
 impl Flight {
-    pub fn parts(&self) -> Result<FlightParts, TryReserveError> {
+    pub fn fits(&self, room: &mut Room) -> bool {
+        let Gaps {
+            sacked,
+            lost,
+            repeats,
+        } = self.gaps();
+        let fits = [
+            room.records.fits(self.records.len()),
+            room.sacked.fits(sacked.as_slice().len()),
+            room.lost.fits(lost.as_slice().len()),
+            room.repeats.fits(repeats.len()),
+        ];
+        fits == [true; 4]
+    }
+
+    /// What it has, whose lists [fit](Flight::fits).
+    pub fn parts(&self, room: &mut Room) -> FlightParts {
         let &Flight {
             una,
             end,
@@ -165,14 +178,14 @@ impl Flight {
             lost,
             repeats,
         } = self.gaps();
-        Ok(FlightParts {
+        FlightParts {
             una,
             end,
             last_begins,
-            records: records.to_vec()?,
-            sacked: listed(sacked.as_slice().iter().copied())?,
-            lost: listed(lost.as_slice().iter().copied())?,
-            repeats: listed(repeats.iter().copied())?,
+            records: room.records.take(records.iter().copied()),
+            sacked: room.sacked.take(sacked.as_slice().iter().copied()),
+            lost: room.lost.take(lost.as_slice().iter().copied()),
+            repeats: room.repeats.take(repeats.iter().copied()),
             judged,
             newest,
             min_rtt,
@@ -182,7 +195,7 @@ impl Flight {
             lateness_until,
             careful,
             repeated,
-        })
+        }
     }
 
     /// What was on its way at `now`.

@@ -13,9 +13,21 @@ use std::time::Duration;
 
 use net::gso;
 use net::ip;
-use net::tcp::{self, waiting::Reply, Config, Connection, Events, Segment, Seq, State};
+use net::tcp::{
+    self, parts::Parts, waiting::Reply, Config, Connection, Events, Room, Segment, Seq, State,
+};
 use net::wire::tcp::Flags;
 use net::{Bytes, Instant, Packet};
+
+/// What `connection` consists of. Its lists fit once the room has grown for them.
+pub fn parts_of(connection: &Connection, now: Instant) -> Parts {
+    let mut room = Room::default();
+    let parts = connection.parts(now, &mut room).or_else(|| {
+        room.grow().expect("memory for the parts");
+        connection.parts(now, &mut room)
+    });
+    parts.expect("room for the parts")
+}
 
 /// A deterministic generator, xorshift64*.
 pub struct Rng(u64);

@@ -21,6 +21,7 @@ mod paws;
 mod ranges;
 mod records;
 pub mod recv;
+mod room;
 pub mod send;
 pub mod seq;
 pub mod waiting;
@@ -29,6 +30,7 @@ use alloc::vec::Vec;
 use core::{net::SocketAddr, time::Duration};
 
 pub use conn::{Connection, LEAST_SEND};
+pub use room::Room;
 pub use seq::Seq;
 
 use crate::{

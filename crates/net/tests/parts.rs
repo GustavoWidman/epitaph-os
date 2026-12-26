@@ -24,7 +24,7 @@ use net::{
     wire::tcp::{Flags, Header, Options},
     Bytes, Instant, Packet, Payload,
 };
-use sim::Rng;
+use sim::{parts_of, Rng};
 
 const LOCAL: &str = "192.0.2.1:80";
 const REMOTE: &str = "192.0.2.2:5678";
@@ -90,7 +90,7 @@ impl Wild {
 
     /// A segment that is about right, but in some way.
     fn segment(&mut self) -> Segment {
-        let parts = self.connection.parts(self.now).unwrap();
+        let parts = parts_of(&self.connection, self.now);
         let near = |rng: &mut Rng| match rng.below(4) {
             0 => rng.below(5000) as u32,
             1 => (rng.below(5000) as u32).wrapping_neg(),
@@ -204,7 +204,7 @@ impl Wild {
                     connection.output(now, out);
                 }
                 2 => {
-                    let una = connection.parts(now).unwrap().snd_una;
+                    let una = parts_of(&connection, now).snd_una;
                     connection.path_mtu(una, 600 + self.rng.below(900) as usize);
                     connection.output(now, out);
                 }
@@ -222,7 +222,7 @@ impl Wild {
                 connection.handed_over(now, 1 + self.rng.below(9000) as usize);
             }
             23 if connection.state() == State::Established => {
-                let parts = connection.parts(now).unwrap();
+                let parts = parts_of(&connection, now);
                 if parts.receive.ahead.is_empty() {
                     let bytes = vec![7; 1 + self.rng.below(9000) as usize];
                     connection.take_over(now, Bytes::from_vec(bytes));
@@ -265,7 +265,7 @@ fn whatever_a_peer_does() {
         let mut wild = Wild::new(seed);
         for step in 0..150 {
             wild.step();
-            let parts = wild.connection.parts(wild.now).unwrap();
+            let parts = parts_of(&wild.connection, wild.now);
             let state = parts.state;
             for (what, is_so) in oddities(&parts) {
                 *seen.entry(what).or_insert(0) += usize::from(is_so);
@@ -273,7 +273,7 @@ fn whatever_a_peer_does() {
             *seen.entry(format!("{state:?}")).or_insert(0) += 1;
             let made = Connection::from_parts(parts.clone())
                 .unwrap_or_else(|wrong| panic!("seed {seed}, step {step}: {wrong}: {parts:#?}"));
-            assert_eq!(made.parts(wild.now).unwrap(), parts);
+            assert_eq!(parts_of(&made, wild.now), parts);
             wild.connection = made;
             if wild.connection.is_over() {
                 let waiting = wild.connection.waiting(wild.now).parts(wild.now);
@@ -586,7 +586,7 @@ fn samples(count: usize) -> Vec<Parts> {
         for _ in 0..20 + seed % 60 {
             wild.step();
         }
-        let parts = wild.connection.parts(wild.now).unwrap();
+        let parts = parts_of(&wild.connection, wild.now);
         let is_rare = parts.state != State::Established || !parts.flight.records.is_empty();
         if is_rare {
             samples.push(parts);
@@ -685,7 +685,7 @@ fn damaged_parts() {
             }
             match Connection::from_parts(parts.clone()) {
                 Ok(connection) => {
-                    assert_eq!(connection.parts(parts.at).unwrap(), parts);
+                    assert_eq!(parts_of(&connection, parts.at), parts);
                     go_on(&parts, connection, rng.next());
                     false
                 }

@@ -1,6 +1,6 @@
 //! [`Connection`] as its parts, and back.
 
-use alloc::{collections::TryReserveError, vec::Vec};
+use alloc::vec::Vec;
 use core::{net::SocketAddr, time::Duration};
 
 use super::{
@@ -16,7 +16,7 @@ use crate::{
         recv::{ReceiveParts, ReceiveQueue},
         send::SendQueue,
         waiting::TIME_WAIT,
-        Config, Error, Seq, State,
+        Config, Error, Room, Seq, State,
     },
     time::Instant,
     wire::tcp::MAX_WINDOW_SCALE,
@@ -38,8 +38,10 @@ macro_rules! parts {
         }
 
         impl Connection {
-            /// What it consists of at `now`. Its bytes are shared, not copied.
-            pub fn parts(&self, now: Instant) -> Result<Parts, TryReserveError> {
+            /// What it consists of at `now`, with its lists in `room`, or
+            /// nothing if that has to grow for them. Its bytes are shared, not
+            /// copied.
+            pub fn parts(&self, now: Instant, room: &mut Room) -> Option<Parts> {
                 let &Connection {
                     $($name,)*
                     // Whoever has data for one says so before.
@@ -48,12 +50,13 @@ macro_rules! parts {
                     ref receive,
                     ref flight,
                 } = self;
-                Ok(Parts {
+                let fits = [send.fits(room), receive.fits(room), flight.fits(room)];
+                (fits == [true; 3]).then(|| Parts {
                     at: now,
                     $($name,)*
-                    send: send.to_vec()?,
-                    receive: receive.parts()?,
-                    flight: flight.parts()?,
+                    send: send.to_vec(room),
+                    receive: receive.parts(room),
+                    flight: flight.parts(room),
                 })
             }
 
