@@ -38,6 +38,7 @@ use crate::{
     sched::reschedule_if_needed,
     sigio,
     signalfd::SignalFd,
+    syscall::bpf,
     terminal::{console, Terminal, TerminalFile},
     timerfd::TimerFd,
     unix,
@@ -288,9 +289,14 @@ impl Needs<'_> {
             To::PidFd(serial) => without_place(self.targets.pidfd(*serial)?, flags),
             To::Unix(number) => without_place(self.behind.unix.get(*number)?, flags),
             To::Watcher(watcher) => without_place(Inotify::go_on(watcher), flags),
-            // No kernel leaves one yet.
-            To::BpfProgram(_) => Err(wrong("no such program")),
-            To::BpfMap(_) => Err(wrong("no such map")),
+            To::BpfProgram(number) => {
+                let program = self.behind.bpf.program(*number);
+                without_place(program.ok_or(wrong("no such program"))?, flags)
+            }
+            To::BpfMap(number) => {
+                let map = self.behind.bpf.map(*number);
+                without_place(map.ok_or(wrong("no such map"))?, flags)
+            }
         }?;
         let credentials = |number| self.credentials.get(number);
         sigio::record::go_on(&file, all_flags, notice.as_ref(), credentials)?;
@@ -428,10 +434,13 @@ pub struct Behind {
     udp_sockets: Numbered<Arc<UdpSocket>>,
     epolls: Numbered<Arc<Epoll>>,
     unix: Numbered<Arc<unix::Socket>>,
+    bpf: bpf::record::Arrived,
 }
 
 impl Behind {
     pub fn of(record: &Record, targets: &Targets) -> Result<Self, Error> {
+        // A socket looks for the programs of its control group.
+        let bpf = bpf::record::Arrived::of(record)?;
         let pipes = Numbered::of(
             &record.pipes,
             |left| left.number,
@@ -475,6 +484,7 @@ impl Behind {
             timerfds: timerfds.map_err(of("timerfd"))?,
             epolls: epolls.map_err(of("epoll"))?,
             unix: unix_sockets(record, targets).map_err(of(UnixSocket::NAME))?,
+            bpf,
         })
     }
 

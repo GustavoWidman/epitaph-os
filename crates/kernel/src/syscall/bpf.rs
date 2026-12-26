@@ -1,7 +1,8 @@
 //! The BPF programs of control groups and their maps.
 
 mod links;
-mod maps;
+pub mod maps;
+pub mod record;
 
 use alloc::{collections::BTreeMap, format, sync::Arc, sync::Weak, vec::Vec};
 use core::{
@@ -162,12 +163,6 @@ static LOADED: SpinLock<Loaded> = SpinLock::new(Loaded {
 struct Loaded {
     programs: BTreeMap<u32, Weak<Filter>>,
     last: u32,
-}
-
-/// Whether a descriptor, a control group or a link holds a program.
-pub(crate) fn has_programs() -> bool {
-    let programs = &LOADED.lock().programs;
-    programs.values().any(|program| program.strong_count() > 0)
 }
 
 /// `union bpf_attr` or `struct bpf_prog_info`, at `address`.

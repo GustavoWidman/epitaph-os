@@ -40,6 +40,16 @@ struct Links {
     last: u32,
 }
 
+/// The number of the last one that somebody made.
+pub(super) fn last() -> u32 {
+    LINKS.lock().last
+}
+
+/// Has no link get a number up to `last`.
+pub(super) fn go_on_from(last: u32) {
+    LINKS.lock().last = last;
+}
+
 pub(super) struct Link {
     id: u32,
     group: Id,

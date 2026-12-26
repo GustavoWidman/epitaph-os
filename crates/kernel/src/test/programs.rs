@@ -1,6 +1,7 @@
 //! What a kernel leaves to the next one of its programs, read again in the
 //! same kernel.
 
+mod bpf;
 mod datagrams;
 mod files;
 mod network;
@@ -75,6 +76,7 @@ pub(super) const TESTS: &[Test] = &[
         "no_memory_leaves_a_program_alone",
         no_memory_leaves_a_program_alone,
     ),
+    ("bpf_maps_come_back", bpf::bpf_maps_come_back),
     ("names_every_page_once", names_every_page_once),
     ("a_page_nobody_keeps_is_seen", a_page_nobody_keeps_is_seen),
     ("memory_comes_back", memory_comes_back),

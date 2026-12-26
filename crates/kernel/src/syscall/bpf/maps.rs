@@ -1,11 +1,17 @@
 //! Array, hash and longest-prefix maps held by descriptors and loaded programs.
 
-use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+pub mod record;
+
+use alloc::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::{
     cmp::Reverse,
     fmt,
     ops::Bound,
-    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use abi::{Errno, OpenFlags};
@@ -14,7 +20,12 @@ use cred::Capability;
 use vfs::{FileOps, OpenFile, PollEvents, PollHead};
 
 use super::{capable, file, name, Attributes, Fields, Result};
-use crate::{mm::asked, poll, process, sync::IrqSpinLock, uaccess};
+use crate::{
+    mm::asked,
+    poll, process,
+    sync::{IrqSpinLock, SpinLock},
+    uaccess,
+};
 
 const HASH: u32 = 1;
 const ARRAY: u32 = 2;
@@ -27,9 +38,18 @@ const LONGEST_KEY: usize = 512;
 const NOEXIST: u64 = 1;
 const EXIST: u64 = 2;
 
-static LAST: AtomicU32 = AtomicU32::new(0);
+/// The maps there are, by number.
+static MAPS: SpinLock<Maps> = SpinLock::new(Maps {
+    known: BTreeMap::new(),
+    last: 0,
+});
 
-pub(super) struct Table {
+struct Maps {
+    known: BTreeMap<u32, Weak<Table>>,
+    last: u32,
+}
+
+pub struct Table {
     id: u32,
     name: [u8; 16],
     key: usize,
@@ -148,6 +168,24 @@ impl Map for Table {
 }
 
 impl Table {
+    /// `EINVAL` or `E2BIG` unless there is such a map.
+    fn check(kind: u32, key: usize, value: usize, limit: u32, flags: u32) -> Result<()> {
+        if limit == 0 || value == 0 {
+            return Err(Errno::EINVAL);
+        }
+        match (kind, flags) {
+            (ARRAY, _) if key == 4 && flags & !READ_ONLY == 0 => Ok(()),
+            (HASH, _) if key != 0 && flags & !(NO_PREALLOC | READ_ONLY) == 0 => {
+                match key > LONGEST_KEY || value > 65536 {
+                    true => Err(Errno::E2BIG),
+                    false => Ok(()),
+                }
+            }
+            (LPM_TRIE, NO_PREALLOC) if (5..=20).contains(&key) && value <= 65536 => Ok(()),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
     fn update(&self, key: &[u8], value: &[u8], flags: u64) -> Result {
         if flags > EXIST {
             return Err(Errno::EINVAL);
@@ -338,19 +376,10 @@ pub(super) fn create(attr: &Attributes) -> Result {
         attr.word(12),
         attr.word(16),
     );
-    if limit == 0 || value == 0 || attr.long(20) != 0 {
+    if attr.long(20) != 0 {
         return Err(Errno::EINVAL);
     }
-    match (kind, flags) {
-        (ARRAY, _) if key == 4 && flags & !READ_ONLY == 0 => {}
-        (HASH, _) if key != 0 && flags & !(NO_PREALLOC | READ_ONLY) == 0 => {
-            if key > LONGEST_KEY || value > 65536 {
-                return Err(Errno::E2BIG);
-            }
-        }
-        (LPM_TRIE, NO_PREALLOC) if (5..=20).contains(&key) && value <= 65536 => {}
-        _ => return Err(Errno::EINVAL),
-    }
+    Table::check(kind, key, value, limit, flags)?;
     if !capable(Capability::Bpf) && (super::unprivileged_disabled() != 0 || kind == LPM_TRIE) {
         return Err(Errno::EPERM);
     }
@@ -367,18 +396,29 @@ pub(super) fn create(attr: &Attributes) -> Result {
         HASH => Data::Hash(IrqSpinLock::default(), Arc::default()),
         _ => Data::Trie(IrqSpinLock::default(), Arc::default()),
     };
-    let id = LAST.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-    let table = Arc::new(Table {
-        id,
-        name,
-        key,
-        value,
-        limit,
-        flags,
-        frozen: IrqSpinLock::new(false),
-        data,
-        head: Arc::default(),
-    });
+    let table = {
+        let mut maps = MAPS.lock();
+        maps.known.retain(|_, map| map.strong_count() > 0);
+        let id = loop {
+            maps.last = maps.last % (i32::MAX as u32) + 1;
+            if !maps.known.contains_key(&maps.last) {
+                break maps.last;
+            }
+        };
+        let table = Arc::new(Table {
+            id,
+            name,
+            key,
+            value,
+            limit,
+            flags,
+            frozen: IrqSpinLock::new(false),
+            data,
+            head: Arc::default(),
+        });
+        maps.known.insert(id, Arc::downgrade(&table));
+        table
+    };
     let file = OpenFile::anonymous(table, OpenFlags::O_RDWR)?;
     Ok(process::install(file, true)? as u64)
 }

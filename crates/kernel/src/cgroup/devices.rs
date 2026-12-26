@@ -3,7 +3,7 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use bpf::device::Request;
-use cgroup::devices::{Hook, Program};
+use cgroup::devices::{Attached, Hook, Program};
 use vfs::{Access, Dev, DeviceUse, Errno, FileType, Path};
 
 use super::{files::Dir, with_tree, Id, Tree};
@@ -37,6 +37,17 @@ pub fn permit_device(kind: FileType, rdev: Dev, what: DeviceUse) -> vfs::Result<
         true => Ok(()),
         false => Err(Errno::EPERM),
     }
+}
+
+/// Has group `id` go on with the programs that it had at `hook` under the last
+/// kernel, before anybody is in one or has a socket.
+pub fn go_on_with_filters(id: Id, hook: Hook, attached: Attached) -> vfs::Result<()> {
+    IN_USE.store(true, Ordering::Relaxed);
+    with_tree(|tree| {
+        tree.go_on_with_filters(id, hook, attached)?;
+        super::refresh(tree, id, hook);
+        Ok(())
+    })
 }
 
 /// Runs `f` on the hierarchy and the group whose directory is at `path`, to

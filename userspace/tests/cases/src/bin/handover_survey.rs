@@ -6,7 +6,7 @@
 use std::ffi::{c_int, c_ulong};
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::net::UdpSocket;
+use std::net::{TcpListener, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::{fs::PermissionsExt, net::UnixListener, process::CommandExt};
 use std::process::{Command, Stdio};
@@ -18,7 +18,7 @@ use cases::{
     cputime::clock_of,
     fail,
     groups::Group,
-    ip_bpf::{instruction, load_for},
+    ip_bpf::{bpf, change, info, instruction, load, load_for, map, ARRAY, EXIT, MULTI, OUT},
     memory::{Region, MAP_SHARED, PAGE, PROT_READ, PROT_RW},
     namespaces::{
         enter, mount, must, turns, umount, unshare, CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET,
@@ -39,15 +39,18 @@ use cases::{
 const FILE: &str = "/sys/kernel/epitaph_handover";
 /// One that a child in a user namespace of its own opens.
 const FILE_OF_ANOTHER: &str = "/tmp/handover-of-another";
-/// `BPF_PROG_TYPE_SOCKET_FILTER`
-const SOCKET_FILTER: u32 = 1;
+/// `BPF_PROG_TYPE_CGROUP_DEVICE` and where a control group has it.
+const FOR_DEVICES: u32 = 15;
+const DEVICES: u32 = 6;
+const LINK_CREATE: u64 = 28;
+const ATTACH: u64 = 8;
 const LOCK_EX: u64 = 2;
 const MSG_MORE: u64 = 0x8000;
 const PR_SET_SECCOMP: u64 = 22;
 const SECCOMP_MODE_STRICT: u64 = 1;
 /// What the record has a place for, whatever filesystem that is on. Sockets are
 /// for [`look_at_sockets`], as it takes more than the link to tell.
-const KEPT: [&str; 12] = [
+const KEPT: [&str; 14] = [
     "/dev/console",
     "/dev/ttyS",
     "/dev/ttyAMA",
@@ -61,6 +64,8 @@ const KEPT: [&str; 12] = [
     "anon_inode:[pidfd]",
     // One on a disk or in memory may be watched.
     "anon_inode:inotify",
+    "anon_inode:bpf-prog",
+    "anon_inode:bpf-map",
 ];
 const FILTERED: &str = "seccomp filters its calls";
 const LOOP_SET_FD: c_ulong = 0x4c00;
@@ -420,6 +425,74 @@ fn compare() -> Result<(), String> {
     check("it is traced", field("TracerPid:") != "0")
 }
 
+/// Maps and programs may be there, but no map with more than the record has
+/// room for, and no link.
+fn look_at_bpf() {
+    let group = Group::new("handover-bpf", "");
+    let own = std::process::id();
+    let says = |line: &str, wanted: bool, pid: u32| {
+        let found = lines(pid);
+        if found.iter().any(|one| one == line) != wanted {
+            fail(format!("{line}: that should be {wanted} in {found:?}"));
+        }
+    };
+    let programs = [instruction(0xb7, 0, 0, 0, 0), EXIT];
+    let program = must(load_for(FOR_DEVICES, 0, &programs), "BPF_PROG_LOAD");
+    // A record has room for 1 MiB with what is said of the map.
+    let entries = 1 << 17;
+    let largest = must(map(ARRAY, 4, entries - 64), "BPF_MAP_CREATE");
+    let larger = must(map(ARRAY, 4, entries), "BPF_MAP_CREATE");
+    for (fd, name) in [(program, "prog"), (largest, "map"), (larger, "map")] {
+        let line = format!("descriptor {fd} leads to anon_inode:bpf-{name}");
+        says(&line, false, own);
+    }
+    for (fd, is_told) in [(largest, false), (larger, true)] {
+        let line = format!("BPF map {} is too large", info(fd)[1]);
+        says(&line, is_told, 1);
+    }
+    let dir = group.open();
+    let mut attributes = [0; 36];
+    attributes[..3].copy_from_slice(&[program as u32, dir.as_raw_fd() as u32, DEVICES]);
+    let link = must(bpf(LINK_CREATE, &mut attributes), "BPF_LINK_CREATE");
+    let line = format!("descriptor {link} leads to anon_inode:bpf_link");
+    says(&line, true, own);
+    for fd in [link as i32, larger, largest, program] {
+        cases::supervise::close(fd);
+    }
+    group.remove();
+}
+
+/// A socket keeps to the programs of its control group once that is gone, and
+/// nothing names those any more.
+fn look_at_sockets_of_gone() {
+    let own = std::process::id();
+    for has_program in [false, true] {
+        let group = Group::new("handover-gone", "");
+        if has_program {
+            let programs = [instruction(0xb7, 0, 0, 0, 1), EXIT];
+            let program = must(load(&programs), "BPF_PROG_LOAD");
+            let attached = change(ATTACH, &group.open(), program, OUT, MULTI);
+            must(attached, "BPF_PROG_ATTACH");
+            cases::supervise::close(program);
+        }
+        group.set("cgroup.procs", own);
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        Group::root().set("cgroup.procs", own);
+        group.remove();
+        for (fd, kind) in [(udp.as_raw_fd(), "UDP"), (tcp.as_raw_fd(), "TCP")] {
+            let line = format!(
+                "descriptor {fd} leads to a {kind} socket that keeps to the BPF programs of a \
+                 control group that is gone"
+            );
+            let found = lines(own);
+            if found.contains(&line) != has_program {
+                fail(format!("{line}: that should be {has_program} in {found:?}"));
+            }
+        }
+    }
+}
+
 /// What no process has for itself is told with the first one.
 fn look_at_machine() {
     let look_for = |line: &str| {
@@ -428,11 +501,6 @@ fn look_at_machine() {
             fail(format!("{line}: that should be in {first:?}"));
         }
     };
-    let give_nothing = [instruction(0xb7, 0, 0, 0, 0), instruction(0x95, 0, 0, 0, 0)];
-    let program = must(load_for(SOCKET_FILTER, 0, &give_nothing), "BPF_PROG_LOAD");
-    look_for("there are BPF programs");
-    cases::supervise::close(program);
-
     let socket = netlink::open_of(NETLINK_NETFILTER, 0);
     let added = Batch::new().table().send(&socket);
     look_for("there are rules of a packet filter");
@@ -873,6 +941,8 @@ fn main() {
         look_at_openers();
         look_at_timers();
         look_at_machine();
+        look_at_bpf();
+        look_at_sockets_of_gone();
         look_at_network();
         look_at_disks();
         look_at_mounts();

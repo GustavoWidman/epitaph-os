@@ -42,6 +42,7 @@ use crate::{
     procfs::settings,
     sched,
     sync::IrqSpinLock,
+    syscall::bpf,
     time::{self, wall, Instant},
     uaccess,
 };
@@ -290,6 +291,7 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
     }
     // While everything runs, so that what cannot go on costs no pause.
     look_around(settings)?;
+    bpf::record::try_programs()?;
     let current = process::current();
     still.held_from = Some(time::now());
     let freeze = Freeze::begin(current.task())?;

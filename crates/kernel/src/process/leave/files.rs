@@ -47,6 +47,7 @@ use crate::{
     sched::reschedule_if_needed,
     sigio,
     signalfd::SignalFd,
+    syscall::bpf,
     terminal::{job, Terminal, TerminalFile},
     timerfd::TimerFd,
     unix::{
@@ -321,6 +322,8 @@ impl Numbers<'_> {
             To::Unix(self.behind.unix.number_of(&socket)?)
         } else if let Some(inotify) = file.ops_as::<Inotify>() {
             To::Watcher(inotify.recorded(number, places, record)?)
+        } else if let Some(to) = bpf::record::behind(file) {
+            to
         } else {
             return Err(refused(&"a file of a kind that has no place in a record"));
         };

@@ -44,6 +44,9 @@ impl UdpSocket {
         if self.inode.socket_xattrs().is_some_and(|all| all.has_more()) {
             return Some("has attributes that a program set");
         }
+        if self.group.is_lost() {
+            return Some("keeps to the BPF programs of a control group that is gone");
+        }
         let state = self.state.lock();
         if state.filter.is_set() || state.filter.locked() {
             return Some("has a filter");
@@ -91,8 +94,7 @@ impl UdpSocket {
             // It is the first one.
             net: _,
             _hold: _,
-            // The next kernel knows it by its number. Its programs would stand in
-            // the way.
+            // The next kernel knows it by its number, and has its programs.
             group,
             groups,
             state: _,
