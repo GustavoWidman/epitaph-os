@@ -266,8 +266,8 @@ fn session_to_parent() -> Result {
     let ring = with_keys(|mut keys| keys.session_to_give())?;
     let cred = process::cred();
     let parent = current().process().parent().ok_or(Errno::EPERM)?;
-    let only = parent.with_threads(|threads| match threads {
-        [task] => Some(task.clone()),
+    let only = parent.with_threads(|threads| match threads.len() {
+        1 => threads.first().cloned(),
         _ => None,
     });
     let only = only.filter(|_| parent.pid() > 1).ok_or(Errno::EPERM)?;
