@@ -4,8 +4,10 @@ use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Keeps the times of a clock that steps in order with exact ones that some
 /// get between two steps: whoever asks after one was given gets no earlier
-/// one. All are nanoseconds of the same clock, which never goes back.
+/// one. All are nanoseconds of the same clock, which never goes back. It has a
+/// cache line to itself, as every CPU may change it at any time.
 #[derive(Debug, Default)]
+#[repr(align(64))]
 pub struct Floor(AtomicU64);
 
 impl Floor {

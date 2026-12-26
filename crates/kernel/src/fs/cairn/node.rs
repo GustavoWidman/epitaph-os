@@ -26,7 +26,7 @@ use super::{
     disk::Disk,
     errno,
     file::{Promised, Unsaved, UNIT},
-    later, now, report, Shared, INO64_GENERATION, PAGE,
+    later, now, report, since_1970, Shared, INO64_GENERATION, PAGE,
 };
 use crate::{
     block::{
@@ -36,6 +36,7 @@ use crate::{
     cgroup::memory::{Account, Choice, ForAll},
     sched,
     sync::{Mutex, RwLock, SpinLock, SpinLockGuard, WriteGuard},
+    time,
 };
 
 const SECOND: i64 = 1_000_000_000;
@@ -73,7 +74,7 @@ pub(super) struct Node {
     /// A modification time that the volume does not have yet, and what programs
     /// saw of the times. Writes set it in memory and writeback stores it, as
     /// Linux keeps the inode dirty. Its lock comes before that of `raw`.
-    pub(super) times: SpinLock<Times<i64>>,
+    pub(super) times: SpinLock<Times<i64, time::Step>>,
     /// The blocks that the volume has of a file.
     pub(super) blocks: AtomicU64,
     /// The second until which reads leave the access time as it is, or 0
@@ -213,7 +214,7 @@ impl Node {
         volume: &Volume<Disk>,
         id: u64,
         raw: cairn::Inode,
-        times: Times<i64>,
+        times: Times<i64, time::Step>,
     ) -> cairn::Result<Arc<Node>> {
         let blocks = match raw.kind {
             Kind::File => volume.blocks(id)?,
@@ -407,11 +408,14 @@ impl Node {
     /// Records that the file's data changed, for the writeback to store.
     pub(super) fn modified(&self) {
         let mut times = self.times.lock();
-        let stored = {
+        let stored = || {
             let raw = self.raw.lock();
             (raw.mtime, raw.ctime)
         };
-        if times.write(stored, now(), later) {
+        let of = |(time, step)| (since_1970(time), step);
+        let now = || of(time::timestamp_in_step());
+        let later = || of(time::later_in_step());
+        if times.write(stored, time::Step::lasts, now, later) {
             self.read_until.store(0, Ordering::Relaxed);
         }
     }

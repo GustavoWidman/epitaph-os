@@ -134,6 +134,13 @@ impl Current {
 
     #[inline(always)]
     fn read_at(&self, counter: impl Fn() -> u64) -> (Params, u64) {
+        let (_, params, ticks) = self.read_with_seq(counter);
+        (params, ticks)
+    }
+
+    /// [`Current::read_at`], with the sequence in which the parameters hold.
+    #[inline(always)]
+    fn read_with_seq(&self, counter: impl Fn() -> u64) -> (u32, Params, u64) {
         loop {
             let seq = self.seq.load(Ordering::Acquire);
             let ticks = counter();
@@ -145,7 +152,7 @@ impl Current {
                 wall_offset: self.wall_offset.load(Ordering::Acquire),
             };
             if seq & 1 == 0 && self.seq.load(Ordering::Relaxed) == seq {
-                return (params, ticks);
+                return (seq, params, ticks);
             }
             core::hint::spin_loop();
         }
@@ -291,25 +298,79 @@ pub fn raw() -> Duration {
 /// moves all of them.
 static FILE_TIMES: Floor = Floor::new();
 
+/// How long [`timestamp`] gives one time: until the step of the clock ends, the
+/// clock is set or steered, or a file gets a later time. By default it is over.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Step {
+    /// The time by the monotonic clock.
+    time: u64,
+    /// The counter at the end of the step, or a tick before.
+    end: u64,
+    /// The sequence of the parameters.
+    seq: u32,
+}
+
+impl Step {
+    /// That of `time`, which was given when the counter read `ticks` and the
+    /// monotonic clock `now`.
+    #[inline(always)]
+    fn of(time: u64, now: Instant, (seq, params, ticks): (u32, Params, u64)) -> Step {
+        let left = COARSE_STEP - 1 - now.0 % COARSE_STEP;
+        // The rate is 0 until the clock starts.
+        let left = (left << 32).checked_div(params.nanos_per_tick);
+        Step {
+            time,
+            end: ticks.saturating_add(left.unwrap_or(0)),
+            seq,
+        }
+    }
+
+    /// Whether [`timestamp`] would give that time again.
+    #[inline(always)]
+    pub fn lasts(&self) -> bool {
+        CurrentArch::timing() < self.end
+            && CURRENT.seq.load(Ordering::Relaxed) == self.seq
+            && FILE_TIMES.at_step(self.time) == self.time
+    }
+}
+
 /// When something happens to a file, since the Unix epoch. It goes in the steps
 /// of [`coarse_realtime`], so that one change after another leaves the inode
 /// as it is, and is never before a time that a file already has. The counter is
 /// read more cheaply than for [`realtime`], and may be some nanoseconds early.
 #[inline]
 pub fn timestamp() -> Duration {
-    let (params, ticks) = CURRENT.read_at(CurrentArch::timing);
-    let step = params.monotonic(ticks).coarse().as_nanos();
-    Duration::from_nanos(FILE_TIMES.at_step(step) + params.wall_offset)
+    timestamp_in_step().0
+}
+
+/// [`timestamp`], and how long it stays that.
+#[inline]
+pub fn timestamp_in_step() -> (Duration, Step) {
+    let read = CURRENT.read_with_seq(CurrentArch::timing);
+    let (_, params, ticks) = read;
+    let now = params.monotonic(ticks);
+    let time = FILE_TIMES.at_step(now.coarse().as_nanos());
+    let since_1970 = Duration::from_nanos(time + params.wall_offset);
+    (since_1970, Step::of(time, now, read))
 }
 
 /// A time for a file after every one that this and [`timestamp`] gave, for a
 /// change that a program could miss otherwise. Unless the wall clock is set
-/// back, that is.
+/// back, that is. The counter is not read ahead of the instructions before, as
+/// the time that the program saw may be from another CPU, a moment ago.
 pub fn later_timestamp() -> Duration {
-    let (params, ticks) = CURRENT.read();
+    later_in_step().0
+}
+
+/// [`later_timestamp`], and how long [`timestamp`] gives the same: nothing is
+/// before it.
+pub fn later_in_step() -> (Duration, Step) {
+    let read = CURRENT.read_with_seq(CurrentArch::clock_ticks);
+    let (_, params, ticks) = read;
     let now = params.monotonic(ticks);
     let time = FILE_TIMES.after_all(now.as_nanos(), now.coarse().as_nanos());
-    Duration::from_nanos(time + params.wall_offset)
+    let since_1970 = Duration::from_nanos(time + params.wall_offset);
+    (since_1970, Step::of(time, now, read))
 }
 
 /// Time since the Unix epoch (CLOCK_REALTIME).

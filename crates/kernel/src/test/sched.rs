@@ -155,6 +155,7 @@ pub(super) const TESTS: &[Test] = &[
     ("quota_of_a_stolen_task", quota_of_a_stolen_task),
     ("many_timers", many_timers),
     ("steps_of_the_wall_clock", steps_of_the_wall_clock),
+    ("steps_of_file_times", steps_of_file_times),
     ("pressure_states", pressure_states),
     ("pressure_idle_wakes", pressure_idle_wakes),
     ("io_waits_count", io_waits_count),
@@ -748,6 +749,45 @@ fn steps_of_the_wall_clock() -> TestResult {
         check(ahead == nanos, "the clock went ahead by something else")?;
         let after = i128::from(time::params().wall_offset);
         check(after == before, "the clock did not come back")?;
+    }
+    Ok(())
+}
+
+/// A step of the times that files get is over when the clock would give another
+/// one, and most of them last for long.
+fn steps_of_file_times() -> TestResult {
+    const STEPS: usize = 20;
+    let mut seen = 0;
+    for _ in 0..STEPS {
+        let (given, step) = time::timestamp_in_step();
+        loop {
+            let again = time::timestamp();
+            if !step.lasts() {
+                break;
+            }
+            // It lasted before too.
+            check(again == given, "a file got another time in one step")?;
+            seen += 1;
+        }
+    }
+    check(seen > 10 * STEPS, "no step lasts")?;
+
+    for _ in 0..20 {
+        let (given, step) = time::timestamp_in_step();
+        let (later, own) = time::later_in_step();
+        check(
+            later > given && !step.lasts(),
+            "a step outlasts a later time",
+        )?;
+        let again = time::timestamp();
+        check(
+            again == later || !own.lasts(),
+            "a later time is not the last",
+        )?;
+        time::wall::step(1).map_err(|_| "the clock was not set ahead")?;
+        let is_over = !own.lasts();
+        time::wall::step(-1).map_err(|_| "the clock was not set back")?;
+        check(is_over, "a step outlasts a change of the clock")?;
     }
     Ok(())
 }
