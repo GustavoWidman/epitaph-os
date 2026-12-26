@@ -383,6 +383,47 @@ fn seccomp_loads() {
     assert_eq!(length.expect("a valid program").run(&data), 64);
 }
 
+/// The program that the instructions of `program` make.
+fn again(program: &Program) -> Program {
+    let raw: Vec<Instruction> = program.instructions().collect();
+    Program::for_packets(&raw).expect("a valid program")
+}
+
+/// Each instruction that there is comes back, and those of the programs here
+/// as they were.
+#[test]
+fn instructions_come_back() {
+    let mut passed = 0;
+    for code in 0..=u8::MAX {
+        for k in [1, 15, 0xffff_f000, 0xffff_f03c] {
+            let raw = [
+                op(ST, 1),
+                op(ST, 15),
+                branch(code.into(), k, 1, 0),
+                op(RET_A, 0),
+                op(RET_K, 7),
+            ];
+            let Ok(program) = Program::for_packets(&raw) else {
+                continue;
+            };
+            passed += 1;
+            assert_eq!(again(&program), program, "{code:#x} with {k:#x}");
+        }
+    }
+    assert!(passed > 100, "only {passed} instructions passed");
+    let raw = [
+        op(LD_H_ABS, 12),
+        branch(JEQ_K, 0x0800, 0, 3),
+        op(LD_W_ABS, 0xffff_f004),
+        branch(0x4d, 0, 1, 0),
+        op(RET_K, 96),
+        op(RET_K, 0),
+    ];
+    let program = Program::for_packets(&raw).expect("a valid program");
+    assert_eq!(program.instructions().len(), raw.len());
+    assert!(program.instructions().eq(raw));
+}
+
 /// Every program the checks pass runs to an end within bounds, whatever is
 /// in it.
 #[test]
@@ -414,6 +455,7 @@ fn random_programs() {
         if let Ok(program) = Program::for_packets(&raw) {
             passed += 1;
             program.run(&packet[..]);
+            assert_eq!(again(&program), program);
         }
         if let Ok(program) = Program::for_seccomp(&raw) {
             program.run(&data);
