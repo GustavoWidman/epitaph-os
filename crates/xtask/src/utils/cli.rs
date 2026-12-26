@@ -6,6 +6,7 @@ use crate::test;
 
 use crate::commands::{self, Flavor};
 use crate::gen_abi;
+use crate::numbers;
 use crate::platform::Target;
 
 /// Bytes in a QEMU size such as `512M` or `2G`.
@@ -62,6 +63,7 @@ impl Cli {
             CommandLine::Lint => commands::lint(),
             CommandLine::Host { part } => commands::host(part),
             CommandLine::GenAbi => gen_abi::gen_abi(),
+            CommandLine::Numbers => numbers::numbers(),
         }
     }
 }
@@ -117,6 +119,8 @@ enum CommandLine {
         about = "Generate the abi crate tables from the Linux headers"
     )]
     GenAbi,
+    #[command(about = "Write the tables and charts of the documents from their numbers")]
+    Numbers,
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@ mod names;
 mod net;
 mod nix_store;
 mod nixos;
+mod numbers;
 mod picture;
 mod platform;
 mod ssh;

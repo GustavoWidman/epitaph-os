@@ -121,6 +121,20 @@ A range that overlaps that of the other side is no difference. Linux guards syst
 
 Two cards of one machine on a QEMU `hubport` are no measure of what a kernel sends again. While the receiving card has no buffers, frames wait both in its queue and at the entrance of the hub, and QEMU empties the entrance first, so some pass others. A stream of Linux has gaps there as well. Cards joined by `-netdev dgram` over two unix sockets keep the order, but take only about 130 MiB/s.
 
+### The numbers in the documents
+
+[docs/assets/numbers.txt](assets/numbers.txt) has the timings that the readme and the other documents show, with what the rounds say of each: better, worse, or the same where they overlap. `cargo xtask numbers` writes the tables between `<!-- table: NAME -->` and `<!-- end -->` from it, the pictures between `<!-- chart: NAME -->` and `<!-- end -->`, and the charts in `docs/assets/`, each for light and dark pages and for wide and narrow ones. A host test fails if a table or a chart is out of date. Another fails if the speed chart shows a better or a worse picture than all results together.
+
+### The recording in the readme
+
+[docs/assets/session.py](assets/session.py) records `docs/assets/session.gif`. It boots the NixOS of `docs/assets/session.nix` with `cargo xtask run`, types a few commands on its console and keeps what comes out with the time it came. Nothing is sped up, but what comes before Epitaph's loader is cut. The container's image comes from Docker Hub, so this needs the internet:
+
+```sh
+nix develop -c nix shell --inputs-from . nixpkgs#asciinema-agg -c python3 docs/assets/session.py
+```
+
+Beside the picture it leaves the recording as `session.cast`, and as `session.whole.cast` with the build in it, which git ignores.
+
 ### The same code in other places
 
 Some code gets slower or faster by where it lies alone: how it falls on cache lines and in the tables that predict branches changes with everything linked before it. So two kernels can differ by a few percent on some CPUs without the change having a part in it, and more rounds don't show that. `--layouts` does:
@@ -698,7 +712,7 @@ FAIL   epitaph x86_64  smp1  ktest::sched::sleep                    212 ms  a 50
 xfail  epitaph x86_64  smp4  user::pipe_echo                          0 ms  could not run: Function not implemented (os error 38)
 ```
 
-Outcomes are `pass`, `FAIL`, `flaky`, `skip`, `xfail` and `XPASS`. The summary lists every failure, and every test that passed on Linux only the second time, with its reason, its log and the last 20 lines on the console while it ran. The `smpN` column is the CPU count of the boot. When both kernels ran, a table puts each test's outcomes side by side, a column per kernel and CPU count: `linux smp4`, `epitaph smp4`, `epitaph smp1`. xtask exits nonzero on any `FAIL` or `XPASS`.
+Outcomes are `pass`, `FAIL`, `flaky`, `skip`, `xfail` and `XPASS`. The summary lists every failure, and every test that passed on Linux only the second time, with its reason, its log and the last 20 lines on the console while it ran. The `smpN` column is the CPU count of the boot. The time of a `boot::` row runs until the machine is off, its tests included. When both kernels ran, a table puts each test's outcomes side by side, a column per kernel and CPU count: `linux smp4`, `epitaph smp4`, `epitaph smp1`. xtask exits nonzero on any `FAIL` or `XPASS`.
 
 The full console log of every boot is in `build/test-logs/<kernel>-<arch>-smp<N>-<boot>.log`, such as `epitaph-x86_64-smp1-boot-user.log`. `--json` writes an array of objects with `kernel`, `arch`, `cpus`, `name`, `outcome`, `duration_ms`, `reason` and `log`.
 
@@ -1503,6 +1517,8 @@ nix develop -c cargo xtask lint    # the format, clippy on every target and feat
 | `xfstests on x86_64` | The `short` tests of [xfstests](#xfstests) on Epitaph. In a pull request only if it touches `crates/ext4`, `crates/vfs`, `fs` or `block` in `crates/kernel/src`, `userspace/tests/xfstests` or the workflow, which the job `changes` finds out. |
 | `Mail servers on x86_64` | The [`mail-epitaph`](#a-test-with-mail-servers) boot without `bench`, and `reset` in a boot of its own. In a pull request only if `xfstests` runs or it touches the service manager or compiled activation (`crates/activation`, `dbus`, `service-script` or `unit`, `userspace/epitaph`, `init` or `journal`), a file directly in `nixos` other than `server.nix`, `userspace/tests/mail` or `flake.lock`. |
 | `host tests`, `qemu tests` | Nothing: they pass when the jobs above did, and are what the branch rules ask for |
+
+A pull request also has to raise the workspace version in `Cargo.toml` and `Cargo.lock`, unless it has the label `no-release`; `.github/workflows/version-check.yml` looks at that.
 
 No job may take more than 15 minutes, which its `timeout-minutes` enforces, and the whole should take about five. `.github/workflows/reference.yml` runs the `aarch64` suite on Linux after a merge that touches the tests, and builds the flake's package `epitaph` from source. `.github/workflows/release-kernel.yml` boots the `user` and `disk` tests on `x86_64` with the kernel of a release after a merge that touches code.
 
