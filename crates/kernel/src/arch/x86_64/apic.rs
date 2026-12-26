@@ -165,13 +165,7 @@ pub(super) fn init_local_apic() {
         }
     }
     write(LVT_LINT0, LVT_MASKED);
-    write(
-        LVT_LINT1,
-        match percpu::this().id {
-            0 => LVT_NMI,
-            _ => LVT_MASKED,
-        },
-    );
+    write(LVT_LINT1, LVT_MASKED);
     write(LVT_ERROR, LVT_MASKED);
     // Older local APICs lack these two.
     let entries = (read(VERSION) >> 16) & 0xff;
@@ -185,6 +179,11 @@ pub(super) fn init_local_apic() {
     write(LVT_TIMER, LVT_MASKED | u32::from(TIMER_VECTOR));
     write(TIMER_DIVIDE, DIVIDE_BY_16);
     write(SPURIOUS, SOFTWARE_ENABLE | u32::from(SPURIOUS_VECTOR));
+    // Off, as a kernel leaves it that starts another one, the APIC keeps every
+    // entry masked whatever is written there.
+    if percpu::this().id == 0 {
+        write(LVT_LINT1, LVT_NMI);
+    }
     end_served();
 }
 
