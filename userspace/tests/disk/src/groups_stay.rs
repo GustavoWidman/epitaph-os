@@ -8,6 +8,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
 use std::time::Duration;
 
+use cases::cputime::{clock, clock_of};
 use cases::groups::{hog, map, memfd, spawn_in, touch, usage, Group};
 use cases::identity::{expect, must};
 use cases::pty::{self, TIOCSCTTY};
@@ -438,8 +439,14 @@ const PRESSURE: &str = "/proc/pressure/cpu";
 impl Busy {
     fn new(above: &Group) -> Self {
         let group = above.below("busy");
-        group.set("cpu.max", "5000 100000");
         let pids = [hog(&group, true), hog(&group, true)];
+        // By then they have freed the memory that they began with. With a limit
+        // they may stop before that, and the numbers of a kernel would have it.
+        until("two that compute", || {
+            pids.iter()
+                .all(|&pid| clock(clock_of(pid)) > Duration::from_millis(50))
+        });
+        group.set("cpu.max", "5000 100000");
         let triggers = [&*group.at("cpu.pressure"), PRESSURE].map(|path| {
             let mut options = OpenOptions::new();
             let mut trigger = must(options.read(true).write(true).open(path), path);
