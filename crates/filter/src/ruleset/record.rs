@@ -29,9 +29,18 @@ use crate::{
     data::{write_value, Value},
     expr::{self, need, Counter, Expression, Keeps},
     record::{attribute, because, text, Out},
-    set::{Element, Elements, Fixed, Set},
+    set::{flag, Element, Elements, Fixed, Set},
     wire::{Asker, Attrs, Generic, Put, Result},
 };
+
+/// What it takes to make each, over what the things in it count for. The rest is
+/// what packets find those by.
+const TABLE: usize = 1024;
+const CHAIN: usize = 1024;
+const SET: usize = 4096;
+/// An element in one field of a set of boxes: the bits of two stretches, and
+/// where they start.
+const BOX: usize = 512;
 
 type Recorded = crate::record::Result<()>;
 
@@ -59,8 +68,9 @@ fn needs_connections(needs: u32) -> bool {
 }
 
 /// Fails, and says that it is because of `whose`, if a record can not say all of
-/// `expressions`.
+/// `expressions`. Counts what it takes to make those anew if it can.
 fn check<'a>(
+    out: &mut Out,
     whose: &dyn Display,
     expressions: impl IntoIterator<Item = &'a Arc<dyn Expression>>,
 ) -> Recorded {
@@ -77,6 +87,9 @@ fn check<'a>(
                 one.title()
             ));
         }
+        if one.name() == "counter" {
+            out.need += Counter::size();
+        }
     }
     Ok(())
 }
@@ -85,6 +98,11 @@ impl Ruleset {
     /// What it counts for, but for elements that come and go without a batch.
     pub(crate) fn cost(&self) -> usize {
         self.cost
+    }
+
+    /// What the elements that come and go without a batch count for.
+    pub(crate) fn live(&self) -> usize {
+        self.live.load(Relaxed)
     }
 
     pub(crate) fn record(&self, out: &mut Out) -> Recorded {
@@ -131,7 +149,9 @@ impl Table {
             write::describe_table(out, header, self);
             out.be64(attribute::LAST, *last);
         })?;
+        out.need += TABLE;
         for (_, chain) in chains.since(0) {
+            out.need += CHAIN + Counter::size();
             if chain
                 .base
                 .as_ref()
@@ -151,7 +171,11 @@ impl Table {
         }
         for (_, set) in sets.since(0) {
             let whose = format!("set {} of {of}", text(&set.name));
-            check(&whose, &*set.expressions)?;
+            check(out, &whose, &*set.expressions)?;
+            out.need += SET;
+            if set.is(flag::INTERVAL) && set.fields.len() > 1 {
+                out.need += set.len() * set.fields.len() * BOX;
+            }
             if needs_connections(set.needs()) {
                 return because(format!(
                     "{whose} has elements that need tracked connections"
@@ -186,7 +210,7 @@ impl Table {
                     break;
                 }
                 for element in &some {
-                    check(&whose, &element.expressions)?;
+                    check(out, &whose, &element.expressions)?;
                 }
                 out.message(SUBSYSTEM, kind::NEW_ELEMENT, *family, |out| {
                     out.string(a::elements::TABLE, name);
@@ -204,7 +228,7 @@ impl Table {
                     rule.handle,
                     text(&chain.name)
                 );
-                check(&whose, &rule.expressions)?;
+                check(out, &whose, &rule.expressions)?;
                 out.message(SUBSYSTEM, kind::NEW_RULE, *family, |out| {
                     out.string(a::rule::TABLE, name);
                     out.string(a::rule::CHAIN, &chain.name);
@@ -226,7 +250,7 @@ impl Object {
             userdata,
             uses: _,
         } = self;
-        check(&whose, [state])?;
+        check(out, &whose, [state])?;
         out.message(SUBSYSTEM, kind::NEW_OBJECT, table.family, |out| {
             out.string(a::object::TABLE, &table.name);
             out.string(a::object::NAME, name);

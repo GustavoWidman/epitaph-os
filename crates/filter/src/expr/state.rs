@@ -45,6 +45,11 @@ impl Counter {
     const BYTES: u16 = 1;
     const PACKETS: u16 = 2;
 
+    /// How many bytes one takes.
+    pub fn size() -> usize {
+        PerCpu::<(AtomicU64, AtomicU64)>::size()
+    }
+
     pub fn parse(attrs: &Attrs) -> Result<Counter> {
         let counter = Counter::default();
         let packets = attrs.be64(Self::PACKETS)?.unwrap_or(0);

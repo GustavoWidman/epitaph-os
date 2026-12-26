@@ -650,6 +650,11 @@ impl Sets {
         }
     }
 
+    /// What all sets and lists count for.
+    pub(crate) fn used(&self) -> usize {
+        self.budget.used.load(Relaxed)
+    }
+
     pub(crate) fn rules(&self, old: usize, new: usize, limit: usize) -> bool {
         self.budget.change(old, new, limit).is_ok()
     }

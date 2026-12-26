@@ -100,6 +100,8 @@ pub(crate) struct Out<'a> {
     host: &'a dyn Host,
     writer: Writer,
     hand_on: &'a mut dyn FnMut(Vec<u8>) -> Result<()>,
+    /// About how many bytes it takes to make all of it again.
+    pub need: usize,
 }
 
 impl Out<'_> {
@@ -142,7 +144,8 @@ impl Out<'_> {
     }
 }
 
-/// Writes a filter down, and gives `hand_on` one piece after another. Nobody
+/// Writes a filter down, and gives `hand_on` one piece after another. Says about
+/// how many bytes a kernel takes to make it, with as many CPUs as this. Nobody
 /// changes the rules or the headers of sets meanwhile. Packets may, and if they
 /// take something away of which a part is written, it fails with `EAGAIN`.
 pub fn write(
@@ -151,16 +154,21 @@ pub fn write(
     lists: &Lists,
     host: &dyn Host,
     hand_on: &mut dyn FnMut(Vec<u8>) -> Result<()>,
-) -> Result<()> {
+) -> Result<usize> {
+    const ONCE: usize = 128 << 10;
+    // Things count for what is in them, and lie in larger blocks.
+    let counted = sets.used() + ruleset.live();
     let mut out = Out {
         host,
         writer: Writer::new(0),
         hand_on,
+        need: ONCE + counted / 2 * 3,
     };
     sets.record(&mut out)?;
     lists.record(&mut out)?;
     ruleset.record(&mut out)?;
-    out.end()
+    out.end()?;
+    Ok(out.need)
 }
 
 /// Makes the filter that `pieces` tell of, whose sets and lists go to `sets` and
