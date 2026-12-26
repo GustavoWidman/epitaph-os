@@ -8,7 +8,9 @@ mod common;
 use std::any::Any;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use abi::{
     FanFlags, FanInfo, FanMarkFlags, FanMask, FanotifyEventMetadata, FanotifyInfoFid, FileHandle,
@@ -552,24 +554,6 @@ fn the_end_of_a_file_is_told_once_and_ends_its_mark() {
 }
 
 #[test]
-fn an_evictable_mark_does_not_hold_its_file() {
-    let world = world();
-    world.write_file("/file", b"");
-    let evictable = FanMarkFlags::FAN_MARK_EVICTABLE;
-    let open = FanMask::FAN_OPEN;
-    let inode = Arc::downgrade(world.lookup("/file").unwrap().inode());
-    let holders = inode.strong_count();
-    let group = group(USER, FID);
-    let set = |flags| mark(&world, &group, "/file", Extent::File, open, flags);
-    set(evictable).unwrap();
-    assert_eq!(inode.strong_count(), holders);
-    set(evictable).unwrap();
-    set(ADD).unwrap();
-    assert_eq!(inode.strong_count(), holders + 1);
-    assert_eq!(set(evictable), Err(Errno::EEXIST));
-}
-
-#[test]
 fn a_mark_goes_with_the_last_it_wants() {
     let world = world();
     world.write_file("/file", b"");
@@ -826,19 +810,68 @@ impl Inode for Passer {
     }
 }
 
-#[test]
-fn marks_on_what_left_memory_make_room() {
-    let _alone = AT_LIMITS.lock();
+/// Has the files of a [`Passing`] at `/on`.
+fn with_passing() -> (World, Path) {
     let world = world();
     world.mkdir("/on").unwrap();
     let at = world.lookup("/on").unwrap();
     let flags = MountFlags::default();
     world.mounts.mount(&at, Arc::new(Passing), flags).unwrap();
     let on = world.lookup("/on").unwrap();
+    (world, on)
+}
+
+/// A file that nobody else has.
+fn passing_file(world: &World, on: &Path) -> Path {
+    let bytes = 1u64.to_ne_bytes().to_vec();
+    let path = world.vfs.by_handle(on, &Handle { kind: 1, bytes });
+    path.unwrap()
+}
+
+/// Whether `inode` leaves memory. Another test may hold it for a moment, as it
+/// goes through the marks of all groups.
+fn leaves_memory(inode: &Weak<dyn Inode>) -> bool {
+    let start = Instant::now();
+    while inode.strong_count() > 0 {
+        if start.elapsed() > Duration::from_secs(10) {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+#[test]
+fn an_evictable_mark_does_not_hold_its_file() {
+    let (world, on) = with_passing();
+    let group = group(USER, FID);
+    let set = |file: &Path, flags| group.mark(file, Extent::File, FanMask::FAN_OPEN, flags, FSID);
+    let evictable = FanMarkFlags::FAN_MARK_EVICTABLE;
+
+    let file = passing_file(&world, &on);
+    set(&file, evictable).unwrap();
+    set(&file, evictable).unwrap();
+    let inode = Arc::downgrade(file.inode());
+    drop(file);
+    assert!(leaves_memory(&inode), "an evictable mark holds its file");
+
+    let file = passing_file(&world, &on);
+    set(&file, evictable).unwrap();
+    set(&file, ADD).unwrap();
+    assert_eq!(set(&file, evictable), Err(Errno::EEXIST));
+    let inode = Arc::downgrade(file.inode());
+    drop(file);
+    assert!(inode.upgrade().is_some(), "a mark lets go of its file");
+    drop(group);
+    assert!(leaves_memory(&inode), "a mark that is gone holds its file");
+}
+
+#[test]
+fn marks_on_what_left_memory_make_room() {
+    let _alone = AT_LIMITS.lock();
+    let (world, on) = with_passing();
     let mark_next = |group: &Group| {
-        let bytes = 1u64.to_ne_bytes().to_vec();
-        let path = world.vfs.by_handle(&on, &Handle { kind: 1, bytes });
-        let path = path.unwrap();
+        let path = passing_file(&world, &on);
         let evictable = FanMarkFlags::FAN_MARK_EVICTABLE;
         let marked = group.mark(&path, Extent::File, FanMask::FAN_OPEN, evictable, FSID);
         marked.map(|()| path)
