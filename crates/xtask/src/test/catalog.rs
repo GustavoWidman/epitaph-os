@@ -1562,6 +1562,16 @@ impl Boot<'_> {
         }
     }
 
+    /// What it is likely to take, by which the longest starts first. The limit
+    /// is for a whole suite, and a boot with one test of it ends much sooner.
+    pub(super) fn likely_time(&self) -> Duration {
+        let limit = self.time_limit();
+        match self.variant.alone {
+            Some(_) => limit.min(Image::Default.boot_timeout()),
+            None => limit,
+        }
+    }
+
     /// Derive hardware after filtering, including on a second boot.
     pub(super) fn console(&self) -> Console {
         let mut console = Console::default();

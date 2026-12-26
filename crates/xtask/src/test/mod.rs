@@ -510,7 +510,7 @@ impl Runner<'_> {
     fn run(&self, boots: &[Boot], suffix: &str) -> Vec<Vec<Entry>> {
         let mut queue: Vec<(usize, &Boot)> = boots.iter().enumerate().collect();
         // One that takes long and starts last would run on alone at the end.
-        queue.sort_by_key(|(_, boot)| Reverse(boot.time_limit()));
+        queue.sort_by_key(|(_, boot)| Reverse(boot.likely_time()));
         let queue = Mutex::new(VecDeque::from(queue));
         let room = Room {
             free: Mutex::new(self.jobs),
