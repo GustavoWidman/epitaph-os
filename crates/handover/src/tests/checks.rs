@@ -201,7 +201,7 @@ fn files_go_on_without_a_program() {
     };
     assert_eq!(without(|_| {}), Ok(()));
     let wrong = |change| without(change).unwrap_err();
-    let of_a_program: [fn(&mut Record); 16] = [
+    let of_a_program: [fn(&mut Record); 18] = [
         |record| record.spaces = sample::x86().spaces,
         |record| record.pipes = sample::x86().pipes,
         |record| record.eventfds = sample::x86().eventfds,
@@ -218,6 +218,8 @@ fn files_go_on_without_a_program() {
         |record| record.messages = sample::x86().messages,
         |record| record.autofs = sample::x86().autofs,
         |record| record.autofs_files = sample::x86().autofs_files,
+        |record| record.log = sample::x86().log,
+        |record| record.log_readers = sample::x86().log_readers,
     ];
     for change in of_a_program {
         assert_eq!(wrong(change), "record: something of a program");
@@ -619,6 +621,7 @@ fn epolls_may_be_in_one_another_so_deep() {
             record.unread.clear();
             record.autofs[0].daemon = None;
             record.autofs[0].requests.clear();
+            record.log_readers.clear();
             record.mapped_files.clear();
             record.spaces[1]
                 .mappings
@@ -1581,6 +1584,56 @@ fn text_is_of_a_file_that_somebody_reads() {
     let mut record = sample::x86();
     record.unread[0].text.0 = vec![b'x'; Unread::MOST];
     assert!(record.write(Whole::default()).is_ok());
+}
+
+#[test]
+fn readers_of_the_log_are_where_it_was() {
+    fn log(record: &mut Record) -> &mut Log {
+        record.log.as_mut().expect("the log of the sample")
+    }
+    const PAST: &str = "log: a reader past the end";
+    let cases: [(&str, Damage); 11] = [
+        ("log: more messages than there were", |record| {
+            log(record).next = 1
+        }),
+        (PAST, |record| log(record).shown_from = 10),
+        (PAST, |record| log(record).read_from = 10),
+        ("log: a part of no message", |record| {
+            log(record).read_from = 9
+        }),
+        ("log: a message that is too long", |record| {
+            log(record).messages[1].text.0 = vec![b'x'; LogMessage::TEXT + 1]
+        }),
+        ("reader of the log: no such file", |record| {
+            record.log_readers[0].file = 99
+        }),
+        ("reader of the log: a file without a place", |record| {
+            record.log_readers[0].file = 21
+        }),
+        ("reader of the log: a reader past the end", |record| {
+            record.log_readers[0].next = 10
+        }),
+        ("reader of the log: no log", |record| record.log = None),
+        ("reader of the log: readers out of order", |record| {
+            let one = record.log_readers[0].clone();
+            record.log_readers.push(one);
+        }),
+        ("reader of the log: readers out of order", |record| {
+            let mut one = record.log_readers[0].clone();
+            one.file = 22;
+            record.log_readers.insert(0, one);
+        }),
+    ];
+    for (wanted, change) in cases {
+        assert_eq!(after(change), wanted);
+    }
+    // All of these are at the end, and the first of all messages is there.
+    let mut record = sample::x86();
+    let log = log(&mut record);
+    (log.next, log.shown_from, log.read_from, log.had) = (2, 2, 2, 0);
+    log.messages[0].text.0 = vec![b'x'; LogMessage::TEXT];
+    record.log_readers[0].next = 2;
+    assert_eq!(sample::check(&record), Ok(()));
 }
 
 #[test]

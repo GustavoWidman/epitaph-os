@@ -382,6 +382,25 @@ fn watches() -> Vec<Watches> {
     vec![of(3, 0x8000_0fff, 1, 12), of(5, 0x400_0100, 2, 7)]
 }
 
+/// One of the kernel's and one of a program's, of which the reader has a part.
+fn log() -> Log {
+    let message = |nanos, priority, text| LogMessage {
+        nanos,
+        priority,
+        text: bytes(text),
+    };
+    Log {
+        next: 9,
+        messages: vec![
+            message(6_880_000_000, 6, b"the kernel\nsays"),
+            message(6_890_000_000, 30, b"a program says"),
+        ],
+        shown_from: 4,
+        read_from: 8,
+        had: 5,
+    }
+}
+
 /// One of a watch that is over, one with a name, and that of those lost.
 fn heard() -> Vec<Heard> {
     let event = |watch, mask, cookie, name| Event {
@@ -1326,6 +1345,7 @@ fn machine_and_program() -> Record {
                 value: bytes(b"262144\n"),
             },
         ],
+        log: Some(log()),
         network: Some(Network {
             key: [0x1234, 0x5678],
             quiet_since: 6_895_000_000,
@@ -1448,6 +1468,13 @@ fn machine_and_program() -> Record {
         ],
         autofs: vec![autofs()],
         autofs_files: autofs_files(),
+        log_readers: vec![LogReader {
+            file: 20,
+            next: 6,
+            since: Some(6_889_000_000),
+            spoke: 10,
+            missed: 3,
+        }],
         mounted_filesystems: mounted_filesystems(),
         named_files: named_files(),
         mounts: mounts(),

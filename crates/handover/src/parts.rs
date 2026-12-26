@@ -21,11 +21,13 @@ use crate::{
 
 mod autofs;
 mod files;
+mod log;
 mod mounts;
 mod tmpfs;
 
 pub use autofs::*;
 pub use files::*;
+pub use log::*;
 pub use mounts::*;
 pub use tmpfs::*;
 
@@ -48,6 +50,7 @@ sections! {
     1 Machine "machine" version 3,
     2 Clock "clock" version 2,
     16 Setting "setting" version 1,
+    50 Log "log" version 1,
     32 DiskFilesystem "disk filesystem" version 3,
     33 MemoryFilesystem "memory filesystem" version 2,
     37 KernelFilesystem "kernel filesystem" version 1,
@@ -81,6 +84,7 @@ sections! {
     47 MappedFile "mapped file" version 1,
     48 Autofs "autofs" version 1,
     49 AutofsFiles "files of an autofs" version 1,
+    51 LogReader "reader of the log" version 1,
     9 Process "process" version 3,
     10 Thread "thread" version 3,
     23 ProcessTimer "timer" version 1,

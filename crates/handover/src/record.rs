@@ -7,11 +7,11 @@ use crate::{
     parts::{
         Aarch64Registers, Autofs, AutofsFiles, Clock, Credentials, Descriptors, DiskFilesystem,
         Epoll, EventFd, File, Gone, Handlers, Heard, Interests, KernelFilesystem, Lease, Locks,
-        Machine, MappedFile, MemoryAttributes, MemoryFilesystem, MemoryInodes, MemoryNames,
-        Messages, Mount, MountedFilesystem, NamedFile, Network, NextNumbers, Object, Owner, Pipe,
-        Places, Process, ProcessTimer, Run, Runs, Setting, Space, TcpClosed, TcpConnection,
-        TcpSocket, Terminal, Thread, TimerFd, UnixSocket, Unread, Waiting, Watches, X86Registers,
-        READS,
+        Log, LogReader, Machine, MappedFile, MemoryAttributes, MemoryFilesystem, MemoryInodes,
+        MemoryNames, Messages, Mount, MountedFilesystem, NamedFile, Network, NextNumbers, Object,
+        Owner, Pipe, Places, Process, ProcessTimer, Run, Runs, Setting, Space, TcpClosed,
+        TcpConnection, TcpSocket, Terminal, Thread, TimerFd, UnixSocket, Unread, Waiting, Watches,
+        X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -23,6 +23,8 @@ pub struct Record {
     pub clock: Clock,
     /// In the order of their paths, each once.
     pub settings: Vec<Setting>,
+    /// None if no program goes on.
+    pub log: Option<Log>,
     /// None from a kernel that keeps no sockets.
     pub network: Option<Network>,
     pub objects: Vec<Object>,
@@ -54,6 +56,7 @@ pub struct Record {
     pub mapped_files: Vec<MappedFile>,
     pub autofs: Vec<Autofs>,
     pub autofs_files: Vec<AutofsFiles>,
+    pub log_readers: Vec<LogReader>,
     pub processes: Vec<Process>,
     pub threads: Vec<Thread>,
     /// In the order of their processes and ids.
@@ -103,6 +106,7 @@ impl Record {
             machine,
             clock,
             settings: Vec::new(),
+            log: None,
             network: None,
             objects: Vec::new(),
             spaces: Vec::new(),
@@ -131,6 +135,7 @@ impl Record {
             mapped_files: Vec::new(),
             autofs: Vec::new(),
             autofs_files: Vec::new(),
+            log_readers: Vec::new(),
             processes: Vec::new(),
             threads: Vec::new(),
             timers: Vec::new(),
@@ -172,6 +177,7 @@ impl Record {
         taker.take(&self.machine)?;
         taker.take(&self.clock)?;
         all(taker, &self.settings)?;
+        all(taker, self.log.as_slice())?;
         all(taker, &self.disk_filesystems)?;
         all(taker, &self.memory_filesystems)?;
         all(taker, &self.kernel_filesystems)?;
@@ -205,6 +211,7 @@ impl Record {
         all(taker, &self.mapped_files)?;
         all(taker, &self.autofs)?;
         all(taker, &self.autofs_files)?;
+        all(taker, &self.log_readers)?;
         all(taker, &self.processes)?;
         all(taker, &self.threads)?;
         all(taker, &self.timers)?;
@@ -318,6 +325,7 @@ pub(crate) struct Parts {
     machines: Vec<Machine>,
     clocks: Vec<Clock>,
     settings: Vec<Setting>,
+    logs: Vec<Log>,
     networks: Vec<Network>,
     objects: Vec<Object>,
     spaces: Vec<Space>,
@@ -346,6 +354,7 @@ pub(crate) struct Parts {
     mapped_files: Vec<MappedFile>,
     autofs: Vec<Autofs>,
     autofs_files: Vec<AutofsFiles>,
+    log_readers: Vec<LogReader>,
     processes: Vec<Process>,
     threads: Vec<Thread>,
     timers: Vec<ProcessTimer>,
@@ -371,6 +380,7 @@ impl Parts {
             Machine::KIND => push(&mut self.machines, found),
             Clock::KIND => push(&mut self.clocks, found),
             Setting::KIND => push(&mut self.settings, found),
+            Log::KIND => push(&mut self.logs, found),
             Network::KIND => push(&mut self.networks, found),
             Object::KIND => push(&mut self.objects, found),
             Space::KIND => push(&mut self.spaces, found),
@@ -399,6 +409,7 @@ impl Parts {
             MappedFile::KIND => push(&mut self.mapped_files, found),
             Autofs::KIND => push(&mut self.autofs, found),
             AutofsFiles::KIND => push(&mut self.autofs_files, found),
+            LogReader::KIND => push(&mut self.log_readers, found),
             Process::KIND => push(&mut self.processes, found),
             Thread::KIND => push(&mut self.threads, found),
             ProcessTimer::KIND => push(&mut self.timers, found),
@@ -431,6 +442,10 @@ impl Parts {
             machine: only(self.machines)?,
             clock: only(self.clocks)?,
             settings: self.settings,
+            log: match self.logs.is_empty() {
+                true => None,
+                false => Some(only(self.logs)?),
+            },
             network: match self.networks.is_empty() {
                 true => None,
                 false => Some(only(self.networks)?),
@@ -462,6 +477,7 @@ impl Parts {
             mapped_files: self.mapped_files,
             autofs: self.autofs,
             autofs_files: self.autofs_files,
+            log_readers: self.log_readers,
             processes: self.processes,
             threads: self.threads,
             timers: self.timers,
