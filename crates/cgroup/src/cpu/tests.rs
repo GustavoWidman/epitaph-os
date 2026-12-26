@@ -186,7 +186,7 @@ fn nice_values_share_a_cpu() {
 /// first.
 fn comes_before(queue: &mut Queue, task: &Arc<Task>, other: &Task) -> bool {
     add(queue, task.clone());
-    queue.goes_before((task.group.as_ref(), task), (other.group.as_ref(), other))
+    queue.lag((task.group.as_ref(), task), (other.group.as_ref(), other)) >= 0
 }
 
 #[test]
@@ -217,7 +217,7 @@ fn whoever_had_less_than_its_part_goes_first() {
     queue.charge(None, &hog, 2 * MS);
     assert!(!comes_before(&mut queue, &naps, &hog));
     queue.charge(None, &hog, 3 * MS);
-    assert!(queue.goes_before((None, &naps), (None, &hog)));
+    assert!(queue.lag((None, &naps), (None, &hog)) >= 0);
 }
 
 #[test]
@@ -234,12 +234,12 @@ fn groups_decide_who_goes_first_between_their_tasks() {
     }
     queue.charge(Some(&low), &hog, 10 * MS);
     // One of `a` had nothing yet, and neither had `b`.
-    assert!(queue.goes_before((Some(&a), &other), (Some(&low), &hog)));
+    assert!(queue.lag((Some(&a), &other), (Some(&low), &hog)) >= 0);
     let fresh = Arc::new(busy(Some(&b), 2));
     assert!(comes_before(&mut queue, &fresh, &hog));
     queue.charge(Some(&b), &fresh, 11 * MS);
-    assert!(!queue.goes_before((Some(&b), &fresh), (Some(&low), &hog)));
-    assert!(queue.goes_before((Some(&low), &hog), (Some(&b), &fresh)));
+    assert!(queue.lag((Some(&b), &fresh), (Some(&low), &hog)) < 0);
+    assert!(queue.lag((Some(&low), &hog), (Some(&b), &fresh)) >= 0);
 }
 
 #[test]
@@ -257,7 +257,7 @@ fn a_task_takes_its_lead_to_another_queue() {
     queues[1].charge(None, &hog, 100 * MS);
     assert!(!comes_before(&mut queues[1], &first, &hog));
     queues[1].charge(None, &hog, 7 * MS);
-    assert!(queues[1].goes_before((None, &first), (None, &hog)));
+    assert!(queues[1].lag((None, &first), (None, &hog)) >= 0);
     // Half the weight makes the lead twice as long.
     let first = queues[1].remove(None, |task| task.number == 0).unwrap();
     queues[0].join(None, &first);

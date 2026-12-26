@@ -1,7 +1,7 @@
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::{
     hint::black_box,
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -216,6 +216,10 @@ pub(super) const TESTS: &[Test] = &[
     ("interrupt_time", interrupt_time),
     ("endless_work", endless_work),
     ("share_of_endless_work", share_of_endless_work),
+    ("share_of_short_sleeps", share_of_short_sleeps),
+    ("wakes_beside_a_busy_thread", wakes_beside_a_busy_thread),
+    ("waits_with_nothing_to_give", waits_with_nothing_to_give),
+    ("waits_for_one_that_slept", waits_for_one_that_slept),
     ("stolen_time", stolen_time),
     ("stolen_idle_time", stolen_idle_time),
     ("stolen_time_from_outside", stolen_time_from_outside),
@@ -253,6 +257,261 @@ fn share_of_endless_work() -> TestResult {
     check(
         one >= other / 4 && other >= one / 4,
         "one of two busy threads had the CPU",
+    )
+}
+
+/// Runs on the caller's CPU until `end`, and lets others run there.
+fn compute_until(end: Instant) {
+    while time::now() < end {
+        sched::reschedule_if_needed();
+    }
+}
+
+/// A thread that sleeps just long enough to take the CPU at once each time
+/// that it wakes up gets no more of it than one that never sleeps, neither
+/// beside it nor from a group of the same weight.
+fn share_of_short_sleeps() -> TestResult {
+    let groups = [4, 6].map(|number| Group::new(u64::MAX - number, None));
+    let place = |group: &Arc<Group>| Place {
+        group: group.clone(),
+        weighed: Some(group.clone()),
+    };
+    let alone = share_with_short_sleeps([None, None]);
+    let grouped = share_with_short_sleeps(groups.each_ref().map(|group| Some(place(group))));
+    groups.iter().for_each(|group| group.retire());
+    alone.and(grouped)
+}
+
+fn share_with_short_sleeps(places: [Option<Place>; 2]) -> TestResult {
+    const REST: Duration = Duration::from_micros(600);
+    /// How long it computes between two sleeps, in turn. It asks for half of
+    /// the CPU, for more, and for most of it.
+    const WORK: [Duration; 3] = [
+        Duration::from_micros(600),
+        Duration::from_millis(1),
+        Duration::from_millis(3),
+    ];
+    let here = CpuSet(1 << percpu::this().id);
+    let (join, end) = (Join::new(), time::now() + Duration::from_secs(1));
+    let sleeps = join.spawn_on(here, move || {
+        for work in WORK.into_iter().cycle() {
+            if time::now() >= end {
+                return Ok(());
+            }
+            compute_until(time::now() + work);
+            sched::sleep(REST);
+        }
+        Ok(())
+    })?;
+    let computes = join.spawn_on(here, move || {
+        compute_until(end);
+        Ok(())
+    })?;
+    let tasks = [sleeps, computes];
+    for (task, place) in tasks.iter().zip(places) {
+        sched::set_place(task, place);
+    }
+    let result = join.wait(2);
+    tasks.iter().for_each(|task| sched::set_place(task, None));
+    result?;
+    let [sleeps, computes] = tasks.map(|task| task.time().ran);
+    check(
+        sleeps <= computes + computes / 8,
+        "one that sleeps often got more than its share",
+    )
+}
+
+/// A thread that has not computed since it slept keeps the CPU for a while
+/// from one that wakes up far behind it.
+///
+/// It wakes the other one itself, in the middle of its work. A timer for each
+/// would tell nothing on a slow machine: one interrupt that comes late wakes
+/// both, and then the one behind goes first without anyone to interrupt.
+fn waits_for_one_that_slept() -> TestResult {
+    /// So that no tick has found it since. It lets the other one run too.
+    const REST: Duration = Duration::from_millis(1);
+    /// How long it works before it wakes the other one, and in all, which
+    /// gets it ahead.
+    const BEFORE: Duration = Duration::from_micros(100);
+    const WORK: Duration = Duration::from_millis(1);
+    /// The rounds that are to count, and those that have to.
+    const WANTED: u32 = 100;
+    const LEAST: u32 = 20;
+    /// After these the test ends. Those in which the machine stood still or a
+    /// tick came do not count.
+    const MOST: u32 = 1000;
+    let here = CpuSet(1 << percpu::this().id);
+    let (join, queue) = (Join::new(), Arc::new(WaitQueue::new()));
+    let (asked, over) = (AtomicBool::new(false), AtomicBool::new(false));
+    let shared = Arc::new((asked, over, AtomicU32::new(0)));
+    let (its, its_queue) = (shared.clone(), queue.clone());
+    join.spawn_on(here, move || {
+        let (asked, over, runs) = &*its;
+        while !over.load(Ordering::Acquire) {
+            its_queue.wait_until(|| asked.swap(false, Ordering::AcqRel).then_some(()));
+            runs.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(())
+    })?;
+    join.spawn_on(here, move || {
+        let (asked, over, runs) = &*shared;
+        let ask = || {
+            asked.store(true, Ordering::Release);
+            queue.wake_one();
+        };
+        let me = sched::current();
+        let (mut counted, mut interrupted) = (0, 0);
+        for _ in 0..MOST {
+            sched::sleep(REST);
+            let start = time::now();
+            compute_until(start + BEFORE);
+            let before = runs.load(Ordering::Acquire);
+            ask();
+            sched::reschedule_if_needed();
+            let ran = runs.load(Ordering::Acquire) != before;
+            let is_new = time::now().saturating_duration_since(start) < AT_ONCE;
+            if is_new && !me.was_found_busy() {
+                counted += 1;
+                interrupted += u32::from(ran);
+            }
+            if counted == WANTED {
+                break;
+            }
+            compute_until(start + WORK);
+        }
+        over.store(true, Ordering::Release);
+        ask();
+        check(counted >= LEAST, "hardly any round counts")?;
+        check(interrupted <= counted / 10, "it was interrupted")
+    })?;
+    join.wait(2)
+}
+
+/// Well below what a thread runs at the least before one that is not far
+/// behind takes its CPU.
+const AT_ONCE: Duration = Duration::from_micros(250);
+
+/// How often a thread wakes up beside one that computes, and how often at the
+/// most to see that it goes first.
+const ROUNDS: usize = 101;
+pub(super) const MANY_ROUNDS: usize = 10_000;
+
+/// What a thread that hardly runs finds each time that it wakes up on the CPU
+/// of one that computes and got it back only a moment ago.
+#[derive(Clone, Copy)]
+pub(super) struct Wakes {
+    /// How long the other one goes on, in three of four times.
+    late: Duration,
+    /// How often the thread cut in on the other sooner than [`sched::GUARD`]
+    /// after the last time. One that gives nobody anything to do never does,
+    /// however slow the machine is.
+    again: usize,
+}
+
+impl Wakes {
+    /// Whether the thread goes first at once each time. How long the other one
+    /// goes on says nothing on a machine whose host does not tell what it takes
+    /// from it, such as an emulated one.
+    pub(super) fn go_first(self) -> TestResult {
+        check(self.again > 0, "it cut in only now and then")?;
+        check(
+            !plant::host_tells() || self.late < AT_ONCE,
+            "it waited for the busy one",
+        )
+    }
+}
+
+/// Has a thread wake up again and again beside one that computes. It does
+/// `act` each time. If it has not cut in again soon after the last time by
+/// then, it goes on until it does, but wakes up `most` times at the most: on a
+/// slow machine little happens soon.
+pub(super) fn wake_beside_a_busy_thread(
+    most: usize,
+    mut act: impl FnMut() -> TestResult + Send + 'static,
+) -> Result<Wakes, &'static str> {
+    const REST: Duration = Duration::from_micros(100);
+    let here = CpuSet(1 << percpu::this().id);
+    let (join, over) = (Join::new(), Arc::new(AtomicBool::new(false)));
+    let (ends, found) = (over.clone(), Arc::new(Once::new()));
+    let tells = found.clone();
+    let busy = join.spawn_on(here, move || {
+        while !ends.load(Ordering::Acquire) {
+            sched::reschedule_if_needed();
+        }
+        Ok(())
+    })?;
+    join.spawn_on(here, move || {
+        // The other one gets ahead.
+        sched::sleep(Duration::from_millis(20));
+        let me = sched::current();
+        let (mut again, mut late) = (0, Vec::new());
+        let mut wake = || {
+            let (before, last) = (busy.time().ran, me.last_cut_in());
+            sched::sleep(REST);
+            // By the clock it would count what the host takes from the CPU.
+            let ran = Duration::from_nanos(busy.time().ran - before);
+            let since = Duration::from_nanos(me.last_cut_in() - last);
+            again += usize::from(!since.is_zero() && since < sched::GUARD);
+            late.push(ran.saturating_sub(REST));
+            act().map(|()| late.len() < ROUNDS || again == 0 && late.len() < most)
+        };
+        let result = loop {
+            match wake() {
+                Ok(true) => {}
+                Ok(false) => break Ok(()),
+                Err(err) => break Err(err),
+            }
+        };
+        over.store(true, Ordering::Release);
+        result?;
+        late.sort_unstable();
+        let late = late[late.len() * 3 / 4];
+        tells.call_once(|| Wakes { late, again });
+        Ok(())
+    })?;
+    join.wait(2)?;
+    found.get().copied().ok_or("nobody told how late it was")
+}
+
+/// A thread that wakes another each time has the CPU as soon as it wakes up.
+fn wakes_beside_a_busy_thread() -> TestResult {
+    let here = CpuSet(1 << percpu::this().id);
+    let (join, queue) = (Join::new(), Arc::new(WaitQueue::new()));
+    let (asked, over) = (AtomicBool::new(false), AtomicBool::new(false));
+    let shared = Arc::new((asked, over));
+    let (other, its_queue) = (shared.clone(), queue.clone());
+    join.spawn_on(here, move || {
+        let (asked, over) = &*other;
+        while !over.load(Ordering::Acquire) {
+            its_queue.wait_until(|| asked.swap(false, Ordering::AcqRel).then_some(()));
+        }
+        Ok(())
+    })?;
+    let ask = {
+        let (shared, queue) = (shared.clone(), queue.clone());
+        move || {
+            shared.0.store(true, Ordering::Release);
+            queue.wake_one();
+        }
+    };
+    let asks = ask.clone();
+    let wakes = wake_beside_a_busy_thread(MANY_ROUNDS, move || {
+        asks();
+        Ok(())
+    });
+    shared.1.store(true, Ordering::Release);
+    ask();
+    join.wait(1)?;
+    wakes?.go_first()
+}
+
+/// A thread that gives nobody anything to do interrupts the one that computes
+/// only now and then.
+fn waits_with_nothing_to_give() -> TestResult {
+    let wakes = wake_beside_a_busy_thread(ROUNDS, || Ok(()))?;
+    check(
+        wakes.again == 0 && wakes.late >= AT_ONCE,
+        "it interrupted the busy one each time",
     )
 }
 
