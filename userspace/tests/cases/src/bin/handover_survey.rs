@@ -19,7 +19,7 @@ use cases::{
     fail,
     groups::Group,
     ip_bpf::{instruction, load_for},
-    memory::{Region, MAP_SHARED, PAGE, PROT_RW},
+    memory::{Region, MAP_SHARED, PAGE, PROT_READ, PROT_RW},
     namespaces::{
         enter, mount, must, turns, umount, unshare, CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET,
         CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER, MS_BIND,
@@ -37,6 +37,8 @@ use cases::{
 };
 
 const FILE: &str = "/sys/kernel/epitaph_handover";
+/// One that a child in a user namespace of its own opens.
+const FILE_OF_ANOTHER: &str = "/tmp/handover-of-another";
 /// `BPF_PROG_TYPE_SOCKET_FILTER`
 const SOCKET_FILTER: u32 = 1;
 const LOCK_EX: u64 = 2;
@@ -191,6 +193,13 @@ fn look_at_mounts() {
             sees(place, kind, None);
         });
     }
+
+    with_mount("mqueue", 0, |place| {
+        let queue = format!("{place}/handover-survey");
+        in_first(|| drop(must(File::create(&queue), &queue)));
+        sees(place, "mqueue", Some("message queues"));
+        in_first(|| must(fs::remove_file(&queue), &queue));
+    });
 
     with_mount("efivarfs", 0, |place| {
         in_first(|| mode(place, 0o700));
@@ -491,7 +500,7 @@ fn look_at_network() {
 /// A file remembers who opened it, and the record has no other user namespace.
 fn look_at_openers() {
     let own = std::process::id();
-    let taken = opened_by_another();
+    let taken = opened_by_another("/dev/null");
     let line = format!(
         "descriptor {} was opened by somebody that the next kernel does not know",
         taken.as_raw_fd()
@@ -504,14 +513,37 @@ fn look_at_openers() {
     if is_told() {
         fail(format!("{line}, after it was closed"));
     }
+    look_at_mapping_of_another();
+}
+
+/// The same of a file that nothing but a mapping has open.
+fn look_at_mapping_of_another() {
+    let line = "maps a file that was opened by somebody that the next kernel does not know";
+    must(fs::write(FILE_OF_ANOTHER, [1; PAGE]), FILE_OF_ANOTHER);
+    let file = opened_by_another(FILE_OF_ANOTHER);
+    let mapped = Region::map(1, PROT_READ, MAP_SHARED, file.as_raw_fd());
+    let mapped = must(mapped, "mmap");
+    drop(file);
+    let is_told = || {
+        let mut lines = lines(std::process::id()).into_iter();
+        lines.any(|found| found.ends_with(line))
+    };
+    if !is_told() {
+        fail(format!("nothing says that somebody {line}"));
+    }
+    drop(mapped);
+    if is_told() {
+        fail(format!("somebody {line}, after it went"));
+    }
+    must(fs::remove_file(FILE_OF_ANOTHER), FILE_OF_ANOTHER);
 }
 
 /// A file that a child opened within a user namespace of its own.
-fn opened_by_another() -> OwnedFd {
+fn opened_by_another(path: &str) -> OwnedFd {
     let (here, there) = turns();
     let child = sys::spawn(|| {
         must(unshare(CLONE_NEWUSER), "a user namespace");
-        let _file = must(File::open("/dev/null"), "/dev/null");
+        let _file = must(File::open(path), path);
         there.pass();
         0
     });
@@ -592,7 +624,7 @@ fn look_at_sockets() {
     send_files(&other, b".", &[&locked]);
     drop(locked);
     look_for(&on_way, &[&line]);
-    send_files(&other, b".", &[&opened_by_another()]);
+    send_files(&other, b".", &[&opened_by_another("/dev/null")]);
     let of_another = format!(
         "a file on its way through descriptor {number} was opened by somebody that the next kernel does not know"
     );
