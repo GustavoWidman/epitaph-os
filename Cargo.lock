@@ -1921,6 +1921,7 @@ version = "0.0.0"
 dependencies = [
  "abi",
  "lock",
+ "paged",
 ]
 
 [[package]]
