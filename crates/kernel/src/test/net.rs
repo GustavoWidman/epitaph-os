@@ -616,15 +616,46 @@ fn full_pair_stays_full() -> TestResult {
         let config = Net::INITIAL.config();
         config.link(LOOPBACK).map_or(0, |lo| lo.queue_len)
     };
-    let stays_full = [length + 1, length].map(|length| {
+    let change = move |length| {
         let changed = Net::INITIAL.change(|draft| draft.set_queue_len(LOOPBACK, length));
-        changed.is_ok() && !client.is_caught_up()
-    });
+        changed.is_ok()
+    };
+    let stays_full = [length + 1, length].map(|length| change(length) && !client.is_caught_up());
+    let looked = stays_full_meanwhile(&client, move |at| change(length + at % 2));
     client.release();
     listener.release();
     check(is_empty, "a new connection has no room")?;
     check(is_full, "a full connection has room")?;
-    check(stays_full == [true; 2], "it has room once `lo` is another")
+    check(stays_full == [true; 2], "it has room once `lo` is another")?;
+    looked
+}
+
+/// The same while another CPU makes one change after another.
+fn stays_full_meanwhile(
+    client: &Arc<TcpSocket>,
+    change: impl Fn(u32) -> bool + Send + 'static,
+) -> TestResult {
+    if percpu::online().len() < 2 {
+        return Ok(());
+    }
+    let (join, is_over) = (Join::new(), Arc::new(AtomicBool::new(false)));
+    let (tell, client) = (is_over.clone(), client.clone());
+    join.spawn_on(CpuSet(1 << 1), move || {
+        // An even count, so that the last one takes the first one back.
+        let all_done = (1..=10_000).all(change);
+        tell.store(true, Ordering::Release);
+        check(all_done, "`lo` takes no other queue")
+    })?;
+    let looked = join.spawn_on(CpuSet(1), move || {
+        let mut had_room = 0;
+        while !is_over.load(Ordering::Acquire) {
+            had_room += u32::from(client.is_caught_up());
+            sched::reschedule_if_needed();
+        }
+        check(had_room == 0, "it has room while the network changes")
+    });
+    join.wait(1 + usize::from(looked.is_ok()))?;
+    looked.map(drop)
 }
 
 /// While the network is quiet nothing comes to a socket, and nobody sees

@@ -48,9 +48,9 @@ use crate::{
     time::nanos,
 };
 
-/// A generation that no configuration of a kernel has. What was found with it
-/// is looked for again.
-const NO_GENERATION: u64 = u64::MAX;
+/// A generation before that of any configuration of a kernel. What was found
+/// with it is looked for again.
+const NO_GENERATION: u64 = 0;
 
 /// Lines for the connections that no program has and that the record has no
 /// place for.
