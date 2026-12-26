@@ -17,6 +17,7 @@ use crate::{
         text::Text,
         written::{Arriving, Left, Written},
     },
+    log::syslog,
     process::{current, Mm, Pid},
 };
 
@@ -31,6 +32,7 @@ pub fn of(file: &OpenFile) -> Option<Arc<dyn Written>> {
         .or_else(|| file.ops_as::<memory_files::Opened>().map(|it| it as _))
         .or_else(|| file.ops_as::<thread::Memory>().map(|it| it as _))
         .or_else(|| file.ops_as::<thread::PageMap>().map(|it| it as _))
+        .or_else(|| file.ops_as::<syslog::File>().map(|it| it as _))
 }
 
 /// The file at `inode`, if it is one of these.
@@ -176,7 +178,8 @@ impl ProcInode {
                     let opened = monitor.open(resource, opener, crate::psi::Interface::Proc, text);
                     opened.map_err(|_| Why::Value("pressure that nobody measures"))
                 }
-                Node::File(File::Own { .. } | File::Recent(..)) | Node::Dir(_) | Node::Link(_) => {
+                Node::File(File::Own { open, .. }) => Ok(open()),
+                Node::File(File::Recent(..)) | Node::Dir(_) | Node::Link(_) => {
                     Err(Why::Value("a file that is not written"))
                 }
                 Node::File(_) => Ok(Arc::new(Opened {

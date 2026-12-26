@@ -184,9 +184,13 @@ pub fn look_at_count(number: u32) {
         .open("/dev/kmsg");
     let mut log = must(log, "/dev/kmsg");
     let mut text = [0; 4096];
-    // It ends with `EAGAIN`.
+    let mut found = None;
+    // It ends with `EAGAIN`, and begins with what earlier kernels said.
     while let Ok(len) = log.read(&mut text) {
         let line = String::from_utf8_lossy(&text[..len]);
+        if line.contains(";Epitaph kernel entered ") {
+            found = None;
+        }
         let Some((_, memory)) = line.split_once(";Epitaph took ") else {
             continue;
         };
@@ -194,14 +198,15 @@ pub fn look_at_count(number: u32) {
         let [took, "of", counted, ..] = words[..] else {
             continue;
         };
-        let [took, counted] = [took, counted].map(|kib| must(kib.parse::<u64>(), "a number"));
-        say(&format!("the programs took {took} KiB of {counted}"));
-        if took > counted {
-            fail("the last kernel counted too little");
-        }
-        return;
+        found = Some([took, counted].map(|kib| must(kib.parse::<u64>(), "a number")));
     }
-    fail("the kernel does not say what it took");
+    let Some([took, counted]) = found else {
+        fail("the kernel does not say what it took");
+    };
+    say(&format!("the programs took {took} KiB of {counted}"));
+    if took > counted {
+        fail("the last kernel counted too little");
+    }
 }
 
 /// What the kernel says of a program and the machine. It takes no memory to

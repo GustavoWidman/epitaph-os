@@ -206,13 +206,11 @@ fn of_nobody(rdev: Dev) -> Option<Arc<dyn FileOps>> {
     })
 }
 
-/// What a file with these `flags` had open under the last kernel, if that is a
-/// device that is no other one here. Who only writes to `/dev/kmsg` has no place
-/// in the log.
-pub fn opened_before(rdev: Dev, flags: OpenFlags) -> Option<Arc<dyn FileOps>> {
-    let writes_only = flags & OpenFlags::O_ACCMODE == OpenFlags::O_WRONLY;
+/// What a file had open under the last kernel, if that is a device that is no
+/// other one here. The record has the places of those that read the log.
+pub fn opened_before(rdev: Dev) -> Option<Arc<dyn FileOps>> {
     match rdev {
-        KMSG if writes_only => Some(Arc::new(Kmsg::opened())),
+        KMSG => Some(Arc::new(Kmsg::opened())),
         rdev => of_nobody(rdev),
     }
 }

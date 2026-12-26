@@ -166,6 +166,9 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
     );
     let left = mm::left::take();
     if let Some(record) = &left {
+        if let Some(left) = &record.log {
+            log::record::go_on_from(left);
+        }
         kprintln!(
             "Epitaph goes on from the last kernel, with {} programs",
             record.processes.len(),
